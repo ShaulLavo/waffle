@@ -8,7 +8,9 @@ import {
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SEEK,
+  FD_RIGHT_SET_FLAGS,
   FD_RIGHT_SOCK,
+  FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
@@ -30,7 +32,9 @@ export {
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SEEK,
+  FD_RIGHT_SET_FLAGS,
   FD_RIGHT_SOCK,
+  FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
@@ -50,7 +54,27 @@ const FD_RIGHTS_ALL =
   FD_RIGHT_LOCK |
   FD_RIGHT_IOCTL |
   FD_RIGHT_POLL |
-  FD_RIGHT_SOCK;
+  FD_RIGHT_SOCK |
+  FD_RIGHT_SOCK_SHUTDOWN |
+  FD_RIGHT_SET_FLAGS;
+
+/** Default kernel descriptor rights for an open of a regular file or directory. */
+export function openRightsForAccess(
+  access: "read" | "write" | "readwrite" | "search",
+  includeIoctl = false,
+): bigint {
+  let rights =
+    FD_RIGHT_SEEK |
+    FD_RIGHT_STAT |
+    FD_RIGHT_SET_FLAGS |
+    FD_RIGHT_LOCK |
+    FD_RIGHT_SYNC |
+    FD_RIGHT_POLL;
+  if (includeIoctl && access !== "search") rights |= FD_RIGHT_IOCTL;
+  if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
+  if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
+  return rights;
+}
 
 export const FD_FLAG_CLOEXEC = 1;
 const STATUS_FLAG_RDONLY = 0x0;
@@ -101,6 +125,7 @@ export interface CanonicalOfdOptions {
   readonly label?: string;
   readonly nonBlock?: boolean;
   readonly pinRegistry?: PinWordRegistry;
+  readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
 }
 
@@ -115,7 +140,9 @@ const SLOT_ACCESS_ALL =
   SlotAccess.CONNECT |
   SlotAccess.SYNC |
   SlotAccess.POLL |
-  SlotAccess.LOCK;
+  SlotAccess.LOCK |
+  SlotAccess.SHUTDOWN |
+  SlotAccess.SET_FLAGS;
 
 let nextCanonicalOfdId = 1n;
 let nextSlotDescId = 1;
@@ -230,6 +257,7 @@ export class CanonicalOfd {
   private dropped = false;
   private resourceClosed = false;
   private pinRegistry: PinWordRegistry | undefined;
+  private onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
   private onLastRef: ((drop: LastRefDrop) => void) | undefined;
   private ioPinsZeroResolvers: (() => void)[] = [];
   private directPlaneClosePromise: Promise<void> | undefined;
@@ -240,19 +268,22 @@ export class CanonicalOfd {
     this.label = options?.label ?? `${resource.kind}:${this.id.toString(16)}`;
     this.nonBlock = Boolean(options?.nonBlock);
     this.pinRegistry = options?.pinRegistry;
+    this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
     if (resource.kind === "socket") {
       resource.socket.bindOwnerOfd?.(this);
     }
   }
 
-  /** Attach default pin registry and last-reference callback when installed into a context table. */
+  /** Attach default pin registry and close/drop callbacks when installed into a context table. */
   attachDropHooks(
     pinRegistry: PinWordRegistry | undefined,
     onLastRef: ((drop: LastRefDrop) => void) | undefined,
+    onLastFdClosed?: (drop: LastRefDrop) => void,
   ): void {
     if (!this.pinRegistry && pinRegistry) this.pinRegistry = pinRegistry;
     if (!this.onLastRef && onLastRef) this.onLastRef = onLastRef;
+    if (!this.onLastFdClosed && onLastFdClosed) this.onLastFdClosed = onLastFdClosed;
   }
 
   /** Track a slot-table-backed descriptor entry referencing this OFD for shared flag updates. */
@@ -353,6 +384,8 @@ export class CanonicalOfd {
       }
       return;
     }
+    const closing = buildLastRefDrop(this);
+    if (closing) this.onLastFdClosed?.(closing);
     await this.finishDirectPlaneClose();
   }
 
@@ -412,6 +445,10 @@ export class CanonicalOfd {
 export interface ProcessFdEntry {
   readonly fd: number;
   readonly slotId: bigint;
+  /** Non-zero 32-bit grant incarnation published in `SLOT_INCARNATION`. Preserved across `fork()`
+   * so Phase 1 fork child rebinding atomically verifies the exact parent grant snapshotted by
+   * `cloneForFork`; every open, dup, dup2, exec, and spawn allocates a fresh incarnation. */
+  readonly slotIncarnation: number;
   readonly ofd: CanonicalOfd;
   cloexec: boolean;
   rights: bigint;
@@ -449,7 +486,7 @@ function accessStatusBits(ofd: CanonicalOfd): number {
 }
 
 /** Non-zero 32-bit slot incarnation derived from a monotonic 64-bit `ProcessFdEntry.slotId`. */
-function slotIncarnationOf(slotId: bigint): number {
+export function slotIncarnationOf(slotId: bigint): number {
   return Number(((slotId - 1n) % 0xffff_ffffn) + 1n);
 }
 
@@ -457,6 +494,7 @@ export interface ProcessFdTableOptions {
   readonly lockOwnerPid?: number;
   readonly slotTable?: SharedSlotTableWriter;
   readonly pinRegistry?: PinWordRegistry;
+  readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
 }
 
@@ -474,6 +512,7 @@ export class ProcessFdTable {
   private readonly reserved = new Set<number>();
   private readonly locks: VfsLockManager | undefined;
   private readonly pinRegistry: PinWordRegistry | undefined;
+  private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
   private _slotTable: SharedSlotTableWriter | undefined;
   private dirtySlots: Set<number> | undefined;
@@ -488,6 +527,7 @@ export class ProcessFdTable {
     this.locks = locks;
     this._slotTable = options?.slotTable;
     this.pinRegistry = options?.pinRegistry;
+    this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
     this.maxFds = this._slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, this._slotTable.capacity)
@@ -642,6 +682,25 @@ export class ProcessFdTable {
     return entry;
   }
 
+  private requireGrant(
+    fd: number,
+    requiredRight?: bigint,
+    expectedIncarnation?: number,
+  ): ProcessFdEntry {
+    const entry = this.require(fd);
+    if (
+      expectedIncarnation !== undefined &&
+      expectedIncarnation !== 0 &&
+      entry.slotIncarnation !== expectedIncarnation
+    ) {
+      throw new VfsErrnoError(Errno.ESTALE, `Descriptor ${fd} slot incarnation mismatch`);
+    }
+    if (requiredRight !== undefined && (entry.rights & requiredRight) !== requiredRight) {
+      throw new VfsErrnoError(Errno.EACCES, `Descriptor ${fd} lacks required right`);
+    }
+    return entry;
+  }
+
   listEntries(): readonly ProcessFdEntry[] {
     return Array.from(this.entries.values()).sort((a, b) => a.fd - b.fd);
   }
@@ -665,10 +724,12 @@ export class ProcessFdTable {
         }
         this.reserved.delete(fd);
         if (options?.retain) ofd.retain();
-        ofd.attachDropHooks(this.pinRegistry, this.onLastRef);
+        ofd.attachDropHooks(this.pinRegistry, this.onLastRef, this.onLastFdClosed);
+        const slotId = allocateFdSlotId();
         const entry: ProcessFdEntry = {
           fd,
-          slotId: allocateFdSlotId(),
+          slotId,
+          slotIncarnation: slotIncarnationOf(slotId),
           ofd,
           cloexec: Boolean(options?.cloexec),
           rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -741,11 +802,13 @@ export class ProcessFdTable {
       throw new VfsErrnoError(Errno.EBUSY, `Descriptor ${targetFd} is currently reserved`);
     }
     if (options?.retain) ofd.retain();
-    ofd.attachDropHooks(this.pinRegistry, this.onLastRef);
+    ofd.attachDropHooks(this.pinRegistry, this.onLastRef, this.onLastFdClosed);
     const prev = this.entries.get(targetFd);
+    const slotId = allocateFdSlotId();
     const next: ProcessFdEntry = {
       fd: targetFd,
-      slotId: allocateFdSlotId(),
+      slotId,
+      slotIncarnation: slotIncarnationOf(slotId),
       ofd,
       cloexec: Boolean(options?.cloexec),
       rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -760,28 +823,43 @@ export class ProcessFdTable {
     return targetFd;
   }
 
-  /** `dup` / `F_DUPFD` / `F_DUPFD_CLOEXEC`: share OFD with independent per-FD cloexec flag. */
-  dup(oldFd: number, options?: { readonly minFd?: number; readonly cloexec?: boolean }): number {
-    const src = this.require(oldFd);
+  /** `dup` / `F_DUPFD` / `F_DUPFD_CLOEXEC`: share OFD with optional source-incarnation check and atomic rights attenuation. */
+  dup(
+    oldFd: number,
+    options?: {
+      readonly minFd?: number;
+      readonly cloexec?: boolean;
+      readonly expectedSrcIncarnation?: number;
+      readonly attenuateRights?: bigint;
+    },
+  ): number {
+    const src = this.requireGrant(oldFd, undefined, options?.expectedSrcIncarnation);
+    const rights =
+      options?.attenuateRights !== undefined ? src.rights & options.attenuateRights : src.rights;
     return this.install(src.ofd, {
       minFd: options?.minFd ?? 0,
       cloexec: options?.cloexec ?? false,
-      rights: src.rights,
+      rights,
       retain: true,
     });
   }
 
-  /** `dup2` / `dup3`: atomically replace `newFd` sharing `oldFd`'s OFD. */
+  /** `dup2` / `dup3`: atomically replace `newFd` sharing `oldFd`'s OFD, verifying source and optional dest incarnations. */
   async dup2(
     oldFd: number,
     newFd: number,
     options?: {
       readonly cloexec?: boolean;
       readonly isDup3?: boolean;
+      readonly expectedSrcIncarnation?: number;
       readonly expectedDestIncarnation?: number;
     },
   ): Promise<number> {
     const src = this.require(oldFd);
+    const expectedSrc = options?.expectedSrcIncarnation;
+    if (expectedSrc !== undefined && expectedSrc !== 0 && src.slotIncarnation !== expectedSrc) {
+      throw new VfsErrnoError(Errno.EBADF, `Source descriptor ${oldFd} slot incarnation mismatch`);
+    }
     if (oldFd === newFd) {
       if (options?.isDup3) {
         throw new VfsErrnoError(Errno.EINVAL, "dup3 forbids oldFd === newFd");
@@ -791,7 +869,7 @@ export class ProcessFdTable {
     const expectedDest = options?.expectedDestIncarnation;
     if (expectedDest !== undefined && expectedDest !== 0) {
       const prev = this.entries.get(newFd);
-      if (!prev || slotIncarnationOf(prev.slotId) !== expectedDest) {
+      if (!prev || prev.slotIncarnation !== expectedDest) {
         throw new VfsErrnoError(
           Errno.ESTALE,
           `Target descriptor ${newFd} slot incarnation mismatch`,
@@ -818,8 +896,8 @@ export class ProcessFdTable {
   }
 
   /** Monotonically attenuate descriptor rights (Zircon/WASI rule: never escalate). */
-  attenuateRights(fd: number, keepMask: bigint): bigint {
-    const entry = this.require(fd);
+  attenuateRights(fd: number, keepMask: bigint, expectedIncarnation?: number): bigint {
+    const entry = this.requireGrant(fd, undefined, expectedIncarnation);
     entry.rights = entry.rights & keepMask;
     this.syncSlot(entry);
     return entry.rights;
@@ -829,8 +907,8 @@ export class ProcessFdTable {
     return this.require(fd).cloexec ? FD_FLAG_CLOEXEC : 0;
   }
 
-  setFdFlags(fd: number, flags: number): void {
-    const entry = this.require(fd);
+  setFdFlags(fd: number, flags: number, expectedIncarnation?: number): void {
+    const entry = this.requireGrant(fd, undefined, expectedIncarnation);
     entry.cloexec = (flags & FD_FLAG_CLOEXEC) !== 0;
     this.syncSlot(entry);
   }
@@ -846,8 +924,8 @@ export class ProcessFdTable {
     return flags;
   }
 
-  setStatusFlags(fd: number, flags: number): void {
-    const ofd = this.require(fd).ofd;
+  setStatusFlags(fd: number, flags: number, expectedIncarnation?: number): void {
+    const ofd = this.requireGrant(fd, FD_RIGHT_SET_FLAGS, expectedIncarnation).ofd;
     ofd.nonBlock = (flags & STATUS_FLAG_NONBLOCK) !== 0;
     if (ofd.resource.kind === "vfs") {
       ofd.resource.file.setAppend((flags & STATUS_FLAG_APPEND) !== 0);
@@ -908,12 +986,19 @@ export class ProcessFdTable {
    * POSIX record locks are NOT inherited, while OFD/flock locks and status flags stay shared).
    */
   cloneForFork(childPid: number, options?: ProcessFdTableOptions): ProcessFdTable {
-    return this.retainInto(childPid, this.listEntries(), false, {
-      lockOwnerPid: options?.lockOwnerPid ?? childPid,
-      slotTable: options?.slotTable,
-      pinRegistry: options?.pinRegistry ?? this.pinRegistry,
-      onLastRef: options?.onLastRef ?? this.onLastRef,
-    });
+    return this.retainInto(
+      childPid,
+      this.listEntries(),
+      false,
+      {
+        lockOwnerPid: options?.lockOwnerPid ?? childPid,
+        slotTable: options?.slotTable,
+        pinRegistry: options?.pinRegistry ?? this.pinRegistry,
+        onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
+        onLastRef: options?.onLastRef ?? this.onLastRef,
+      },
+      true,
+    );
   }
 
   /**
@@ -930,18 +1015,19 @@ export class ProcessFdTable {
       lockOwnerPid: childLockOwnerPid,
       slotTable: childSlotTable,
       pinRegistry: this.pinRegistry,
+      onLastFdClosed: this.onLastFdClosed,
       onLastRef: this.onLastRef,
     });
   }
 
   /**
-   * Spawn: a fresh table holding the listed file and directory descriptors at fds 0..n-1,
-   * keeping each entry's own rights. Every entry is checked before any OFD is retained.
+   * Spawn: a fresh table holding the listed file, directory, and canonical socket descriptors at
+   * fds 0..n-1, keeping each entry's own rights. Every entry is checked before any OFD is retained.
    */
   cloneSelected(
     childPid: number,
     fds: readonly number[],
-    options?: ProcessFdTableOptions,
+    options?: ProcessFdTableOptions & { readonly expectedIncarnations?: readonly number[] },
   ): ProcessFdTable {
     const limit = options?.slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, options.slotTable.capacity)
@@ -949,9 +1035,15 @@ export class ProcessFdTable {
     if (fds.length > limit) {
       throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
     }
-    const entries = fds.map((fd) => {
+    const expectedIncarnations = options?.expectedIncarnations;
+    const entries = fds.map((fd, index) => {
       const entry = this.require(fd);
-      if (entry.ofd.resource.kind !== "vfs") {
+      const expectedInc = expectedIncarnations?.[index];
+      if (expectedInc !== undefined && expectedInc !== 0 && entry.slotIncarnation !== expectedInc) {
+        throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`);
+      }
+      const kind = entry.ofd.resource.kind;
+      if (kind !== "vfs" && kind !== "socket-end") {
         throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
       }
       return entry;
@@ -960,6 +1052,7 @@ export class ProcessFdTable {
       lockOwnerPid: options?.lockOwnerPid ?? childPid,
       slotTable: options?.slotTable,
       pinRegistry: options?.pinRegistry ?? this.pinRegistry,
+      onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
       onLastRef: options?.onLastRef ?? this.onLastRef,
     });
   }
@@ -970,6 +1063,7 @@ export class ProcessFdTable {
     entries: readonly ProcessFdEntry[],
     renumber: boolean,
     options?: ProcessFdTableOptions,
+    preserveIncarnation = false,
   ): ProcessFdTable {
     const child = new ProcessFdTable(childPid, this.locks, options);
     for (let index = 0; index < entries.length; index++) {
@@ -981,11 +1075,13 @@ export class ProcessFdTable {
     }
     entries.forEach((entry, index) => {
       entry.ofd.retain();
-      entry.ofd.attachDropHooks(child.pinRegistry, child.onLastRef);
+      entry.ofd.attachDropHooks(child.pinRegistry, child.onLastRef, child.onLastFdClosed);
       const fd = renumber ? index : entry.fd;
+      const slotId = allocateFdSlotId();
       const cloned: ProcessFdEntry = {
         fd,
-        slotId: allocateFdSlotId(),
+        slotId,
+        slotIncarnation: preserveIncarnation ? entry.slotIncarnation : slotIncarnationOf(slotId),
         ofd: entry.ofd,
         cloexec: !renumber && entry.cloexec,
         rights: entry.rights,
@@ -1047,7 +1143,7 @@ export class ProcessFdTable {
     if (
       expectedIncarnation !== undefined &&
       expectedIncarnation !== 0 &&
-      slotIncarnationOf(entry.slotId) !== expectedIncarnation
+      entry.slotIncarnation !== expectedIncarnation
     ) {
       throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`);
     }
@@ -1141,7 +1237,8 @@ export class ProcessFdTable {
       nonBlock: entry.ofd.nonBlock,
       append: meta.append,
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
-      endpointId: meta.kind === SlotKind.VFS ? slotIncarnationOf(entry.slotId) : meta.endpointId,
+      endpointId: meta.endpointId,
+      slotIncarnation: entry.slotIncarnation,
     });
   }
 

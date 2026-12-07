@@ -11,6 +11,7 @@ import {
   type RuntimeReservations,
 } from "../memory/reservations.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
+import type { LastRefDrop } from "../vfs/kernel/ofd.js";
 import type {
   FilesystemRuntimeOptions,
   MountManager,
@@ -947,6 +948,7 @@ export class SharedFilesystem {
     source: VfsIdentity,
     keptFds: readonly number[],
     cwd?: string,
+    keptIncarnations?: readonly number[],
   ): Promise<StagedSuccessor> {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
@@ -982,7 +984,7 @@ export class SharedFilesystem {
     };
     try {
       const kernelFds = keptFds.length
-        ? await this.host.spawnFds(source.pid, identity.pid, keptFds)
+        ? await this.host.spawnFds(source.pid, identity.pid, keptFds, keptIncarnations)
         : [];
       attaching = true;
       const attachGeneration = beginLaneAttach(identity.sab);
@@ -1973,6 +1975,16 @@ export class SharedFilesystem {
       rootIno: opened.rootIno,
       client: createSocketScopeClient(this.host, opened.scopeId),
     };
+  }
+
+  /** Subscribe to immediate `refs: 1 -> 0` descriptor close notifications from the fs kernel. */
+  onLastFdClosed(listener: (drop: LastRefDrop) => void): () => void {
+    return this.host.onLastFdClosed(listener);
+  }
+
+  /** Subscribe to post-unpin `onLastRef` teardown notifications from the fs kernel. */
+  onLastRefDrop(listener: (drop: LastRefDrop) => void): () => void {
+    return this.host.onLastRefDrop(listener);
   }
 
   private transitionState(next: SharedFilesystemState): void {

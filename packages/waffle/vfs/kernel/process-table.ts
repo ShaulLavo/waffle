@@ -5,15 +5,9 @@ import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js";
 import { ROOT_CALLER, type BytePath, type CallerContext, type OpenOptions } from "../types.js";
 import {
   CanonicalOfd,
-  FD_RIGHT_LOCK,
-  FD_RIGHT_POLL,
-  FD_RIGHT_READ,
-  FD_RIGHT_SEEK,
-  FD_RIGHT_STAT,
-  FD_RIGHT_SYNC,
-  FD_RIGHT_WRITE,
   MAX_OPEN_FDS_PER_PROCESS,
   ProcessFdTable,
+  openRightsForAccess,
   type LastRefDrop,
 } from "./ofd.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
@@ -56,12 +50,16 @@ export interface CreateProcessOptions {
   readonly cwdRef?: RetainedDirRef;
   readonly slotTable?: SharedSlotTableWriter;
   readonly pinRegistry?: PinWordRegistry;
+  readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
 }
 
 export interface KernelProcessTableOptions {
   readonly pinRegistry?: PinWordRegistry;
+  readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
+  readonly onContextInherited?: (sourcePid: number, childPid: number) => void;
+  readonly onContextRetired?: (pid: number) => void;
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -88,6 +86,12 @@ export interface StagePreopenSpec {
   readonly rights?: bigint;
 }
 
+/** Expected parent grant `(fd, slotIncarnation)` verified atomically before `stageContext` clones. */
+export interface StageExpectedGrant {
+  readonly fd: number;
+  readonly slotIncarnation: number;
+}
+
 /** Full context staging request: snapshot all descriptors, apply file actions, drop CLOEXEC, install preopens. */
 export interface StageContextRequest {
   readonly parentPid?: number;
@@ -98,13 +102,14 @@ export interface StageContextRequest {
   readonly dropCloexec?: boolean;
   readonly actions?: readonly StageFileAction[];
   readonly preopens?: readonly StagePreopenSpec[];
+  readonly expectedGrants?: readonly StageExpectedGrant[];
   readonly port: number;
 }
 
-/** Final staged kernel VFS descriptor returned by `STAGE_CONTEXT` for guest binding synthesis. */
+/** Final staged kernel descriptor returned by `STAGE_CONTEXT` for guest binding synthesis. */
 export interface StageVfsEntry {
   readonly fd: number;
-  readonly resource: "file" | "directory";
+  readonly resource: "file" | "directory" | "socket";
   readonly rights: bigint;
 }
 
@@ -129,18 +134,19 @@ interface ForkChildRecord {
   readonly borrowedSlotTable: SharedSlotTableWriter | undefined;
 }
 
-function openRightsForAccess(access: OpenOptions["access"]): bigint {
-  let rights = FD_RIGHT_SEEK | FD_RIGHT_STAT | FD_RIGHT_LOCK | FD_RIGHT_SYNC | FD_RIGHT_POLL;
-  if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
-  if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
-  return rights;
-}
-
 async function collectStagedVfsEntries(staged: KernelProcessState): Promise<StageVfsEntry[]> {
   const vfsEntries: StageVfsEntry[] = [];
   const entries = staged.fds.listEntries();
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
+    if (entry.ofd.resource.kind === "socket-end") {
+      vfsEntries.push({
+        fd: entry.fd,
+        resource: "socket",
+        rights: entry.rights,
+      });
+      continue;
+    }
     if (entry.ofd.resource.kind !== "vfs") continue;
     const st = await entry.ofd.resource.file.stat();
     vfsEntries.push({
@@ -210,8 +216,12 @@ export class KernelProcessTable {
   private readonly liveTaskCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
   private readonly exitListeners = new Set<(pid: number, incarnation: bigint) => void>();
+  private readonly contextReleaseListeners = new Set<(contextKey: bigint) => void>();
   private readonly pinRegistry: PinWordRegistry | undefined;
+  private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
+  private readonly onContextInherited: ((sourcePid: number, childPid: number) => void) | undefined;
+  private readonly onContextRetired: ((pid: number) => void) | undefined;
   private nextContextKey = 1n;
   private nextIncarnation = 1n;
   private nextGeneration = 1n;
@@ -221,7 +231,10 @@ export class KernelProcessTable {
     options?: KernelProcessTableOptions,
   ) {
     this.pinRegistry = options?.pinRegistry;
+    this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
+    this.onContextInherited = options?.onContextInherited;
+    this.onContextRetired = options?.onContextRetired;
   }
 
   onSignalDelivered(listener: (pid: number, signal: number) => void): () => void {
@@ -238,15 +251,26 @@ export class KernelProcessTable {
     };
   }
 
+  onContextRelease(listener: (contextKey: bigint) => void): () => void {
+    this.contextReleaseListeners.add(listener);
+    return () => {
+      this.contextReleaseListeners.delete(listener);
+    };
+  }
+
   createProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
     return this.commitChild(this.buildProcess(options, fds));
   }
 
   /** A spawn or exec successor's record: it reserves its ids but joins nothing until published. */
-  private createStaged(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
+  private createStaged(
+    options: CreateProcessOptions,
+    fds?: ProcessFdTable,
+    sourcePid?: number,
+  ): KernelProcessState {
     const proc = this.buildProcess(options, fds);
     proc.staged = true;
-    return this.commitChild(proc);
+    return this.commitChild(proc, sourcePid);
   }
 
   private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
@@ -278,6 +302,7 @@ export class KernelProcessTable {
           lockOwnerPid: taskPid,
           slotTable: options.slotTable,
           pinRegistry: options.pinRegistry ?? this.pinRegistry,
+          onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
           onLastRef: options.onLastRef ?? this.onLastRef,
         }),
       threadCancels: new Map(),
@@ -297,12 +322,16 @@ export class KernelProcessTable {
     fds: readonly number[],
     port: number,
     taskPid?: number,
+    expectedIncarnations?: readonly number[],
   ): number[] {
     const parent = this.requireProcess(parentPid);
     this.assertUnusedPid(childPid);
     this.assertPidAvailable(childPid);
     const childTaskPid = taskPid ?? childPid;
-    const table = parent.fds.cloneSelected(childPid, fds, { lockOwnerPid: childTaskPid });
+    const table = parent.fds.cloneSelected(childPid, fds, {
+      lockOwnerPid: childTaskPid,
+      ...(expectedIncarnations ? { expectedIncarnations } : {}),
+    });
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
       const child = this.createStaged(
@@ -314,6 +343,7 @@ export class KernelProcessTable {
           cwdRef: childCwd,
         },
         table,
+        parentPid,
       );
       child.pendingPort = port;
       return Array.from(fds, (_fd, index) => index);
@@ -346,13 +376,17 @@ export class KernelProcessTable {
     const umask = parent?.caller.umask ?? caller.umask;
     const childCwd = parent?.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
-      return this.createStaged({
-        pid,
-        taskPid,
+      return this.createStaged(
+        {
+          pid,
+          taskPid,
+          ppid,
+          caller: { ...caller, umask },
+          cwdRef: childCwd,
+        },
+        undefined,
         ppid,
-        caller: { ...caller, umask },
-        cwdRef: childCwd,
-      });
+      );
     } catch (err) {
       if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
       throw err;
@@ -370,6 +404,15 @@ export class KernelProcessTable {
     const parent = this.resolveStageParent(req);
     this.assertUnusedPid(req.childPid);
     this.assertPidAvailable(req.childPid);
+    if (req.expectedGrants && req.expectedGrants.length > 0) {
+      for (let i = 0; i < req.expectedGrants.length; i++) {
+        const grant = req.expectedGrants[i]!;
+        const entry = parent.fds.require(grant.fd);
+        if (grant.slotIncarnation !== 0 && entry.slotIncarnation !== grant.slotIncarnation) {
+          throw new VfsErrnoError(Errno.EBADF, `Descriptor ${grant.fd} slot incarnation mismatch`);
+        }
+      }
+    }
     const childTaskPid = req.sameTask ? parent.taskPid : (req.taskPid ?? req.childPid);
     const childFds = parent.fds.cloneForFork(req.childPid, { lockOwnerPid: childTaskPid });
     childFds.setStaged(true);
@@ -387,6 +430,7 @@ export class KernelProcessTable {
           cwdRef: childCwd,
         },
         childFds,
+        parent.pid,
       );
       staged.cmdline = new Uint8Array(parent.cmdline);
       staged.pendingPort = req.port;
@@ -478,6 +522,7 @@ export class KernelProcessTable {
         label: action.path,
         nonBlock: action.nonBlock,
         pinRegistry: this.pinRegistry,
+        onLastFdClosed: this.onLastFdClosed,
         onLastRef: this.onLastRef,
       },
     );
@@ -512,7 +557,12 @@ export class KernelProcessTable {
       );
       const ofd = new CanonicalOfd(
         { kind: "vfs", file },
-        { label: spec.path, pinRegistry: this.pinRegistry, onLastRef: this.onLastRef },
+        {
+          label: spec.path,
+          pinRegistry: this.pinRegistry,
+          onLastFdClosed: this.onLastFdClosed,
+          onLastRef: this.onLastRef,
+        },
       );
       try {
         if (!staged.alive) {
@@ -565,6 +615,7 @@ export class KernelProcessTable {
           cwdRef: childCwd,
         },
         childFds,
+        parentPid,
       );
       child.cmdline = new Uint8Array(parent.cmdline);
       child.pendingPort = authorityTag;
@@ -627,6 +678,7 @@ export class KernelProcessTable {
     }
     beforeRetire?.(record.parentContextKey);
     if (!child) {
+      this.onContextRetired?.(record.childPid);
       return this.retiringByKey.get(childContextKey) ?? Promise.resolve();
     }
     if (mode === "exec-commit") {
@@ -919,7 +971,7 @@ export class KernelProcessTable {
         threadCancels: new Map(),
         alive: true,
       };
-      return this.commitChild(child);
+      return this.commitChild(child, parentPid);
     } catch (err) {
       if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
       throw err;
@@ -953,6 +1005,7 @@ export class KernelProcessTable {
           slotTable: opts?.slotTable,
         },
         nextFds,
+        prev.pid,
       );
       successor.cmdline = new Uint8Array(prev.cmdline);
       return successor;
@@ -973,7 +1026,10 @@ export class KernelProcessTable {
     this.retired.add(pid);
     this.retiredContexts.add(pid);
     const proc = this.processes.get(pid);
-    if (!proc) return Promise.resolve();
+    if (!proc) {
+      this.onContextRetired?.(pid);
+      return Promise.resolve();
+    }
     return this.startRelease(proc, "retire");
   }
 
@@ -1063,6 +1119,9 @@ export class KernelProcessTable {
     proc.alive = false;
     this.processes.delete(pid);
     this.contextsByKey.delete(proc.contextKey);
+    for (const listener of Array.from(this.contextReleaseListeners)) {
+      listener(proc.contextKey);
+    }
     adjustCount(this.liveTaskCounts, proc.taskPid, -1);
     const cwdRef = proc.cwdRef;
     proc.cwdRef = undefined;
@@ -1079,6 +1138,7 @@ export class KernelProcessTable {
     const proc = this.processes.get(pid);
     if (!proc) {
       this.retired.add(pid);
+      this.onContextRetired?.(pid);
       return Promise.resolve();
     }
     return this.startRelease(proc, "exit");
@@ -1113,6 +1173,9 @@ export class KernelProcessTable {
     const pid = proc.pid;
     proc.alive = false;
     this.contextsByKey.delete(proc.contextKey);
+    for (const listener of Array.from(this.contextReleaseListeners)) {
+      listener(proc.contextKey);
+    }
     adjustCount(this.liveTaskCounts, proc.taskPid, -1);
     const isLastLiveForTask = !this.liveTaskCounts.has(proc.taskPid);
     const releaseCloexecLocks = options?.releaseCloexecLocks ?? !proc.staged;
@@ -1120,6 +1183,7 @@ export class KernelProcessTable {
       mode === "exit" || isLastLiveForTask
         ? proc.fds.detachAllForExit({ releaseTaskLocks: isLastLiveForTask })
         : proc.fds.detachAllForContextRetire({ releaseCloexecLocks });
+    this.onContextRetired?.(pid);
     for (const listener of Array.from(this.exitListeners)) {
       listener(pid, proc.incarnation);
     }
@@ -1177,10 +1241,11 @@ export class KernelProcessTable {
   }
 
   /** Publish a fully built record: shared by create, fork and spawn. */
-  private commitChild(proc: KernelProcessState): KernelProcessState {
+  private commitChild(proc: KernelProcessState, sourcePid?: number): KernelProcessState {
     this.processes.set(proc.pid, proc);
     this.contextsByKey.set(proc.contextKey, proc);
     adjustCount(this.liveTaskCounts, proc.taskPid, 1);
+    if (sourcePid !== undefined) this.onContextInherited?.(sourcePid, proc.pid);
     return proc;
   }
 

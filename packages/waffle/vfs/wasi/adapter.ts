@@ -180,6 +180,11 @@ export class VfsWasiFileSystem implements FileSystem {
         if (rec?.kind === "open") rec.refCount++;
       },
       releaseOpenHandle: (handle) => this.release(handle),
+      discardOpenHandle: (handle) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind === "open") this.dropIncarnationCaches(rec.fd);
+        this.handles.delete(handle);
+      },
       adoptDuplicatedFd: (fd, nodeKind) => this.registerOpen(this.adoptFd(fd), nodeKind, 1),
       replaceAfterDup2: (dstHandle, newFd, nodeKind) => {
         const prev = this.handles.get(dstHandle);
@@ -797,11 +802,13 @@ export class VfsWasiFileSystem implements FileSystem {
   setFileFlags(handle: FileHandle, flags: number): number {
     const fd = this.requireOpenFd(handle);
     if (fd === null) return this.unopenedErrno(handle);
+    const rec = this.handles.get(handle);
+    const expectedIncarnation = rec?.kind === "open" ? (rec.slotIncarnation ?? 0) : 0;
     let statusFlags = 0;
     if ((flags & FDFLAG_APPEND) !== 0) statusFlags |= STATUS_FLAG_APPEND;
     if ((flags & FDFLAG_NONBLOCK) !== 0) statusFlags |= STATUS_FLAG_NONBLOCK;
     try {
-      this.client.fcntlFdSync(fd, FcntlFdCmd.F_SETFL, BigInt(statusFlags));
+      this.client.fcntlFdSync(fd, FcntlFdCmd.F_SETFL, BigInt(statusFlags), expectedIncarnation);
       return 0;
     } catch (err) {
       return mapErrno(err);

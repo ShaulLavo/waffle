@@ -220,6 +220,7 @@ const RESOURCE_TTY = 3;
 const RESOURCE_MACHINE_ID_FILE = 4;
 const RESOURCE_PLAIN = 5;
 const RESOURCE_PLAIN_ATTACHED = 6;
+const RESOURCE_SOCKET = 7;
 
 const VALUE_UNDEFINED = 0;
 const VALUE_NULL = 1;
@@ -457,13 +458,28 @@ function readPipe(reader: Reader): WirePipe {
   };
 }
 
+function writeOptionalIncarnation(writer: Writer, value: number | undefined): void {
+  if (value === undefined) {
+    writer.u32(0);
+    return;
+  }
+  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) throw malformed();
+  writer.u32(value);
+}
+
 function writeResource(writer: Writer, resource: WireResource): void {
   if (resource.kind === "vfs") {
     if (resource.resource !== "file" && resource.resource !== "directory") throw malformed();
     writer.u8(RESOURCE_VFS);
     writer.u8(resource.resource === "file" ? 0 : 1);
     // Any non-negative integer: the owner, not the codec, refuses one SPAWN_FDS cannot carry.
-    return writeIndex(writer, resource.kernelFd);
+    writeIndex(writer, resource.kernelFd);
+    return writeOptionalIncarnation(writer, resource.slotIncarnation);
+  }
+  if (resource.kind === "socket") {
+    writer.u8(RESOURCE_SOCKET);
+    writeIndex(writer, resource.kernelFd);
+    return writeOptionalIncarnation(writer, resource.slotIncarnation);
   }
   if (resource.kind === "machine-id-file") {
     writer.u8(RESOURCE_MACHINE_ID_FILE);
@@ -492,7 +508,23 @@ function readResource(reader: Reader): WireResource {
   const kind = reader.u8();
   if (kind === RESOURCE_VFS) {
     const resource = readEnum(reader, "file", "directory");
-    return { kind: "vfs", resource, kernelFd: readIndex(reader) };
+    const kernelFd = readIndex(reader);
+    const slotIncarnation = reader.u32();
+    return {
+      kind: "vfs",
+      resource,
+      kernelFd,
+      ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
+    };
+  }
+  if (kind === RESOURCE_SOCKET) {
+    const kernelFd = readIndex(reader);
+    const slotIncarnation = reader.u32();
+    return {
+      kind: "socket",
+      kernelFd,
+      ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
+    };
   }
   if (kind === RESOURCE_MACHINE_ID_FILE)
     return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };

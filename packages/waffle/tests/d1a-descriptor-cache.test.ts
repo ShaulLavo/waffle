@@ -34,7 +34,9 @@ import {
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SEEK,
+  FD_RIGHT_SET_FLAGS,
   FD_RIGHT_SOCK,
+  FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
@@ -63,7 +65,9 @@ const ALL_KERNEL_RIGHTS =
   FD_RIGHT_LOCK |
   FD_RIGHT_IOCTL |
   FD_RIGHT_POLL |
-  FD_RIGHT_SOCK;
+  FD_RIGHT_SOCK |
+  FD_RIGHT_SOCK_SHUTDOWN |
+  FD_RIGHT_SET_FLAGS;
 
 const descriptorGuestModule = guestModule("wasi_snapshot_preview1", [
   { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },

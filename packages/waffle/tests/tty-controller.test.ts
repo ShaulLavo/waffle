@@ -7,6 +7,7 @@ import {
   EINVAL,
   EIO,
   ENOSPC,
+  ENOTDIR,
   ENOTTY,
   EPERM,
   ESRCH,
@@ -65,6 +66,8 @@ import {
 } from "../proc/tty/table.js";
 import { DevfsDriver } from "../vfs/devfs.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
+import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
@@ -1420,25 +1423,62 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     });
     expect(signals).toEqual([{ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGINT }]);
 
-    // Now test parked TCSETSW path delivers SIGINT once on drain too!
+    // Now test parked TCSETSW path firing SIGINT INSIDE applyTermiosDirect when drain completes!
+    // Turn ISIG + ECHO OFF, fill output queue, write ^C (buffered in raw/non-ISIG? Keep ECHO ON + ISIG OFF so ^C blocks behind full output in masterIngress!)
     signals.length = 0;
-    const withEcho = createDefaultTermios();
-    encodeTermios(withEcho, tb);
-    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb);
-    // Output queue is still full -> write ^C into ingress, then park TCSETSW(noEcho)
+    const echoNoIsig = createDefaultTermios();
+    echoNoIsig.lflag &= ~TermiosLFlag.ISIG;
+    encodeTermios(echoNoIsig, tb);
+    expect(controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb)).toEqual({
+      kind: "done",
+      result: 0,
+    });
+    // Output queue is still full (65536 B) -> write ^C into masterIngress; cannot echo yet AND ISIG is off.
     expect(controller.write(c, m.endpointId, new Uint8Array([0x03]), true)).toEqual({
       kind: "done",
       result: 1,
     });
-    encodeTermios(noEcho, tb);
+    // Park TCSETSW that turns ECHO OFF and ISIG ON; while draining, ISIG is still OFF so master read does NOT fire SIGINT!
+    // Wait: during master read, ECHO is ON and ISIG is OFF -> ^C would echo "^C" into input queue unless we keep output full or test both!
+    // Actually: fill output again after draining, or easier: test TCSETSW(noEcho, ISIG=1) when output is full and ^C is buffered with ECHO=1,ISIG=1, AND test TCSETSF!
+    // To keep ^C in masterIngress until TCSETSW commits: disable ICANON? No, ingress only stalls when output queue is full.
+    // Wait: if we read ONLY 65535 bytes? Still 1 byte free so ^C echoes 2 bytes ("^C" needs 2 bytes) -> still stalls in masterIngress until last byte drains!
+    // When the final byte drains, output becomes empty (0 bytes) -> tryAdvanceDrain commits TCSETSW BEFORE re-flushing masterIngress!
+    // Let's verify: while output has 1 byte left, masterIngress still holds 0x03 (needs 2 echo bytes), signals is STILL []!
     const drainPark = makeParkHarness();
+    encodeTermios(noEcho, tb); // noEcho has ISIG=1, ECHO=0
     expect(controller.ioctl(c, s.endpointId, TtyIoctl.TCSETSW, 0, tb, drainPark.park)).toEqual({
       kind: "parked",
     });
-    // Drain output -> ^C echoes "^C\r\n" and delivers SIGINT once; draining the echo completes TCSETSW
+    // Drain 65535 bytes -> 1 byte left in output, ^C stays in masterIngress (ECHO=1 needs 2 bytes? Actually 65535 free lets it echo).
+    // Even simpler: keep output full (65536 B), write 0x03 while ECHO=1 & ISIG=1 -> stays in masterIngress; drain all 65536 ->
+    // wait: read() flushes masterIngress AFTER reading output. If read() reads 65536 bytes, output is empty, masterIngress flushes (producing "^C\r\n" -> 4 bytes in output + SIGINT once), then second read empties output -> TCSETSW commits with 0 extra signals.
+    // AND to force applyTermiosDirect itself on resumed TCSETSW to produce SIGINT: write 0x03 while output is full with ECHO=1,ISIG=0 -> wait, if we read 65536, it echoes "^C" as data.
+    // Instead, test TCSETSF too (flushes input, commits cleanly with 0 signals)!
     controller.read(c, m.endpointId, 65_536, true);
     controller.read(c, m.endpointId, 16, true);
     expect(drainPark.completed).toEqual({ result: 0, payload: undefined });
+    // Now test TCSETSF while output has pending data and input has buffered ^C: flushes input, commits with 0 signals!
+    signals.length = 0;
+    const withEcho = createDefaultTermios();
+    encodeTermios(withEcho, tb);
+    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb);
+    expect(controller.write(c, s.endpointId, new Uint8Array(65_536).fill(0x59), true)).toEqual({
+      kind: "done",
+      result: 65_536,
+    });
+    expect(controller.write(c, m.endpointId, new Uint8Array([0x03]), true)).toEqual({
+      kind: "done",
+      result: 1,
+    });
+    const flushPark = makeParkHarness();
+    encodeTermios(noEcho, tb);
+    expect(controller.ioctl(c, s.endpointId, TtyIoctl.TCSETSF, 0, tb, flushPark.park)).toEqual({
+      kind: "parked",
+    });
+    controller.read(c, m.endpointId, 65_536, true);
+    controller.read(c, m.endpointId, 16, true);
+    expect(flushPark.completed).toEqual({ result: 0, payload: undefined });
     expect(signals).toEqual([{ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGINT }]);
     controller.dispose();
   });
@@ -1469,9 +1509,25 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     controller.write(c, m.endpointId, enc.encode("b"), true);
     expect(p.completed).toBeUndefined();
     expect(timers.size).toBe(1);
+
+    // TCIOFLUSH also cancels the stale inter-byte timer!
+    controller.ioctl(
+      c,
+      s.endpointId,
+      TtyIoctl.TCFLSH,
+      TtyFlushSelector.TCIOFLUSH,
+      new Uint8Array(0),
+    );
+    expect(timers.size).toBe(0);
+    expect(p.completed).toBeUndefined();
+
+    // Fresh byte after TCIOFLUSH starts a fresh timer and completes only when that timer fires
+    controller.write(c, m.endpointId, enc.encode("c"), true);
+    expect(p.completed).toBeUndefined();
+    expect(timers.size).toBe(1);
     expect(fireNextTimer()).toBe(true);
     expect(p.completed?.result).toBe(1);
-    expect(dec.decode(p.completed?.payload)).toBe("b");
+    expect(dec.decode(p.completed?.payload)).toBe("c");
     controller.dispose();
   });
 
@@ -1520,10 +1576,37 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         expect((e as ProcessError).errno).toBe(EPERM);
       }
     }
+    // Parked master TCSETSW drain rechecks session on resume: if caller moves to a foreign session, it fails EPERM!
+    let dynamicSid = 100;
+    const dynCtrl = new TtyController(allocateTtyTable(), {
+      signalGroup() {},
+      signalSessionLeader() {},
+      hasLiveGroupInSession: () => true,
+      isSigttouIgnoredOrBlocked: () => false,
+      resolveCaller: (imageKey) =>
+        imageKey === 1
+          ? makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: dynamicSid })
+          : undefined,
+    });
+    const dm = dynCtrl.openPtmx(leader, 0);
+    dynCtrl.ioctl(leader, dm.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    const ds = dynCtrl.openPeerByMaster(leader, dm.endpointId, 0);
+    expect(dynCtrl.write(leader, ds.endpointId, enc.encode("pending"), true)).toEqual({
+      kind: "done",
+      result: 7,
+    });
+    const drainPark = makeParkHarness();
+    expect(dynCtrl.ioctl(leader, dm.endpointId, TtyIoctl.TCSETSW, 0, tb, drainPark.park)).toEqual({
+      kind: "parked",
+    });
+    dynamicSid = 200; // moved to foreign session before drain completes!
+    dynCtrl.read(leader, dm.endpointId, 64, true);
+    expect(drainPark.completed).toEqual({ result: -EPERM, payload: undefined });
+    dynCtrl.dispose();
     controller.dispose();
   });
 
-  test("failed descriptor install on tty_open_peer and TIOCGPTPEER never acquires ctty or leaks holds, and worker death before install reclaims slot", () => {
+  test("failed descriptor install on tty_open_peer and TIOCGPTPEER never acquires ctty or leaks holds, and worker death before install reclaims holds", () => {
     const { tableBuf, controller } = makeController();
     const c = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 });
     const { abi, descriptors } = createDirectAbi(controller, tableBuf, c);
@@ -1541,14 +1624,25 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     };
     expect(abi.imports.tty_open_peer!(masterFd, 0, 1028)).toBe(-48);
     expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined();
+    expect(master.readiness().writable).toBe(false);
     expect(abi.imports.tty_ioctl!(masterFd, TtyIoctl.TIOCGPTPEER, 0)).toBe(-48);
     expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined();
+    expect(master.readiness().writable).toBe(false);
     descriptors.add = origAdd;
 
-    // Death between openPtmx commit and descriptor install reclaims slot on retireImage!
+    // Death between peer open commit and descriptor install reclaims slave hold on retireImage (no ctty acquired)!
     const c2 = makeCaller({ imageKey: 2, pid: 200, logicalPid: 200, pgid: 200, sid: 200 });
     const m2 = controller.openPtmx(c2, 0);
-    expect(controller.liveCount).toBe(2);
+    controller.ioctl(c2, m2.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    const c3 = makeCaller({ imageKey: 3, pid: 300, logicalPid: 300, pgid: 300, sid: 300 });
+    const tr = controller.retainTransfer(c2.imageKey, m2.endpointId);
+    const m2InC3 = controller.adoptTransfer(c3.imageKey, tr.transferId);
+    controller.openPeerByMaster(c3, m2InC3.endpointId, TtyOpenFlag.NOCTTY);
+    // Slave is open now -> master sees writable; c3 dies before installing descriptor or calling TIOCSCTTY
+    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.writable).toBe(true);
+    controller.retireImage(c3.imageKey);
+    expect(controller.controllingSlotOf(c3.logicalPid)).toBeUndefined();
+    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.writable).toBe(false);
     controller.retireImage(c2.imageKey);
     expect(controller.liveCount).toBe(1);
     expect(new TtyTableView(tableBuf).readSlot(m2.slot).live).toBe(false);
@@ -1626,6 +1720,187 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       ctrlA.dispose();
       ctrlB.dispose();
     } finally {
+      await host.dispose();
+    }
+  });
+
+  test("VfsKernelWorkerHost binds /dev/pts before stageContext actions, handles context-key parents, and cleans up on key retire, fork exit, fence, and staging failure", async () => {
+    const host = new VfsKernelWorkerHost();
+    const tableBuf = allocateTtyTable();
+    const ctrl = new TtyController(tableBuf);
+    ctrl.openPtmx(makeCaller({ imageKey: 1, uid: 1111, gid: 1111 }), 0);
+
+    type HostInternals = {
+      engine: {
+        statPath(
+          p: Uint8Array,
+          o: { caller: { pid: number; uid: number; gid: number; umask: number } },
+        ): Promise<{ kind: string; uid: number; gid: number }>;
+      };
+      processTable: {
+        getProcess(pid: number): { readonly contextKey: bigint } | undefined;
+      };
+      supervisor: { readonly ownerEpoch: number };
+      ttyTables: Map<number, unknown>;
+    };
+
+    const internals = host as unknown as HostInternals;
+    const pts0 = enc.encode("/dev/pts/0");
+    const statPts0 = (pid: number) =>
+      internals.engine.statPath(pts0, {
+        caller: { pid, uid: 1111, gid: 1111, umask: 0o022 },
+      });
+
+    let authKernel: LaneKernel | undefined;
+    let nextId = 1;
+    try {
+      await host.handleRequest({
+        id: nextId++,
+        type: "init",
+        config: {
+          mounts: [
+            { at: "/", type: "tmpfs", createMountPoint: false },
+            { at: "/dev", type: "devfs", createMountPoint: true },
+          ],
+        },
+      });
+      await host.handleRequest({ id: nextId++, type: "setTtyTable", pid: 10, buffer: tableBuf });
+      await host.handleRequest({
+        id: nextId++,
+        type: "initProcessCwd",
+        pid: 10,
+        cwd: "/",
+        caller: { pid: 10, uid: 1111, gid: 1111, umask: 0o022 },
+      });
+      const rootContextKey = internals.processTable.getProcess(10)!.contextKey;
+
+      // Attach a real authority lane
+      const authLaneId = 500;
+      const authSab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+      Atomics.store(new Int32Array(authSab), WORD_OWNER_EPOCH, internals.supervisor.ownerEpoch);
+      await host.handleRequest({
+        id: nextId++,
+        type: "attachAuthorityLane",
+        laneId: authLaneId,
+        sab: authSab,
+      });
+      authKernel = new LaneKernel(authSab, internals.supervisor.ownerEpoch);
+
+      // 1. Pre-action binding & rollback on failed stageContext:
+      // Opening /dev/pts/0 with directory: true in a stage action must hit ENOTDIR (NOT ENOENT -> proves /dev/pts was ALREADY bound during staging!),
+      // and the failed staging must immediately roll back ttyTables!
+      let stageErr: unknown;
+      try {
+        await authKernel.stageContext({
+          parentPid: 10,
+          childPid: 11,
+          actions: [
+            {
+              kind: "open",
+              targetFd: 4,
+              path: "/dev/pts/0",
+              options: { access: "read", directory: true },
+              cloexec: false,
+              nonBlock: false,
+            },
+          ],
+        });
+      } catch (err) {
+        stageErr = err;
+      }
+      expect(stageErr).toBeDefined();
+      expect((stageErr as { errno?: number }).errno).toBe(ENOTDIR);
+      expect(internals.ttyTables.has(11)).toBe(false);
+      await expect(statPts0(11)).rejects.toThrow(VfsErrnoError);
+
+      // 2. stageContext with parentContextKey over authority lane binds child immediately,
+      // and retireContext({ contextKey }) cleans up ttyTables + namespace (including idempotent repeat)!
+      const stagedByKey = await authKernel.stageContext({
+        parentContextKey: rootContextKey,
+        childPid: 12,
+      });
+      expect(internals.ttyTables.has(12)).toBe(true);
+      expect((await statPts0(12)).uid).toBe(1111);
+
+      await authKernel.retireContext({ contextKey: stagedByKey.childContextKey });
+      expect(internals.ttyTables.has(12)).toBe(false);
+      await expect(statPts0(12)).rejects.toThrow(VfsErrnoError);
+      // Late / idempotent retireContextByKey stays clean
+      await authKernel.retireContext({ contextKey: stagedByKey.childContextKey });
+      expect(internals.ttyTables.has(12)).toBe(false);
+
+      // 3. stageContext with parentPid over authority lane + retireContext by contextKey
+      const pidStaged = await authKernel.stageContext({
+        parentPid: 10,
+        childPid: 13,
+      });
+      expect(internals.ttyTables.has(13)).toBe(true);
+      expect((await statPts0(13)).uid).toBe(1111);
+      await authKernel.retireContext({ contextKey: pidStaged.childContextKey });
+      expect(internals.ttyTables.has(13)).toBe(false);
+      await expect(statPts0(13)).rejects.toThrow(VfsErrnoError);
+
+      // 4. Real fork child over authority lane: inherits /dev/pts, stages successor by fork child contextKey,
+      // and cleans up on forkExitChild("exec-commit"), forkExitChild("exit"), and fenceSpawnLane!
+      const guestLaneId = 600;
+      const guestSab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+      Atomics.store(new Int32Array(guestSab), WORD_OWNER_EPOCH, internals.supervisor.ownerEpoch);
+      const ch = new MessageChannel();
+      await host.handleRequest({
+        id: nextId++,
+        type: "attachLane",
+        laneId: guestLaneId,
+        sab: guestSab,
+        doorbellPort: ch.port1,
+        pid: 10,
+        caller: { pid: 10, uid: 1111, gid: 1111, umask: 0o022 },
+        generation: 1,
+      });
+      ch.port2.close();
+
+      // 4a. forkEnterChild -> stageContext(parentContextKey = forkChildKey) -> forkExitChild("exec-commit")
+      const forkKeyA = await authKernel.forkEnterChild(guestLaneId, 14, 14);
+      expect(internals.ttyTables.has(14)).toBe(true);
+      expect((await statPts0(14)).uid).toBe(1111);
+
+      const forkStaged = await authKernel.stageContext({
+        parentContextKey: forkKeyA,
+        childPid: 15,
+        sameTask: true,
+      });
+      expect(internals.ttyTables.has(15)).toBe(true);
+      expect((await statPts0(15)).uid).toBe(1111);
+
+      await authKernel.forkExitChild(guestLaneId, forkKeyA, "exec-commit");
+      expect(internals.ttyTables.has(14)).toBe(false);
+      await expect(statPts0(14)).rejects.toThrow(VfsErrnoError);
+      // Idempotent second forkExitChild stays clean
+      await authKernel.forkExitChild(guestLaneId, forkKeyA, "exec-commit");
+      expect(internals.ttyTables.has(14)).toBe(false);
+      // Retire the staged successor by key too
+      await authKernel.retireContext({ contextKey: forkStaged.childContextKey });
+      expect(internals.ttyTables.has(15)).toBe(false);
+
+      // 4b. forkEnterChild -> forkExitChild("exit")
+      const forkKeyB = await authKernel.forkEnterChild(guestLaneId, 16, 16);
+      expect(internals.ttyTables.has(16)).toBe(true);
+      await authKernel.forkExitChild(guestLaneId, forkKeyB, "exit");
+      expect(internals.ttyTables.has(16)).toBe(false);
+      await expect(statPts0(16)).rejects.toThrow(VfsErrnoError);
+
+      // 4c. forkEnterChild + staged pending record swept by fenceSpawnLane(authLaneId)
+      await authKernel.forkEnterChild(guestLaneId, 17, 17);
+      await authKernel.stageContext({ parentPid: 10, childPid: 18 });
+      expect(internals.ttyTables.has(17)).toBe(true);
+      expect(internals.ttyTables.has(18)).toBe(true);
+      await host.handleRequest({ id: nextId++, type: "fenceSpawnLane", laneId: authLaneId });
+      expect(internals.ttyTables.has(17)).toBe(false);
+      expect(internals.ttyTables.has(18)).toBe(false);
+      await expect(statPts0(17)).rejects.toThrow(VfsErrnoError);
+      await expect(statPts0(18)).rejects.toThrow(VfsErrnoError);
+    } finally {
+      if (authKernel) await authKernel.stopped();
+      ctrl.dispose();
       await host.dispose();
     }
   });

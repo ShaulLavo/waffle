@@ -25,6 +25,23 @@ export interface HandledRequest {
   readonly settle?: (delivered: boolean) => void | Promise<void>;
 }
 
+export function okResponse(
+  id: number,
+  result?: unknown,
+  onUndelivered?: () => void | Promise<void>,
+): HandledRequest {
+  const response = { id, ok: true, result } as const;
+  if (!onUndelivered) return { response };
+  return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
+}
+
+export function reportPageReplyFailure(error: unknown): void {
+  // Surface a failed fallback through Worker.onerror, which fences all pending calls.
+  queueMicrotask(() => {
+    throw error;
+  });
+}
+
 export function formatErrorResponse(
   id: number,
   err: unknown,

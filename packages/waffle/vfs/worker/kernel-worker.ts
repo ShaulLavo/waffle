@@ -9,6 +9,7 @@ import { VfsEngine } from "../engine.js";
 import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
+import type { LastRefDrop } from "../kernel/ofd.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { PinWordRegistry } from "../kernel/slot-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
@@ -68,7 +69,13 @@ import {
 import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { mainThreadGrace } from "./main-thread-grace.js";
-import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
+import {
+  formatErrorResponse,
+  okResponse as ok,
+  postPageReply,
+  reportPageReplyFailure,
+  type HandledRequest,
+} from "./page-replies.js";
 import {
   type HostResolvedPath,
   type HostWatchNotification,
@@ -81,6 +88,7 @@ import {
   type RemoteValue,
 } from "./protocol.js";
 import { RemoteObjectTable } from "./remote-objects.js";
+import { SocketReservationTracker } from "./socket-reservations.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
 import {
   WorkspaceTakeover,
@@ -163,6 +171,7 @@ export class VfsKernelWorkerHost {
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
   private readonly ttyTables = new Map<number, TtyTableView>();
+  private readonly socketReservations: SocketReservationTracker;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
   /** Unmounted volumes a detached reference still holds, each with the retirement closing it. */
@@ -211,7 +220,32 @@ export class VfsKernelWorkerHost {
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
     this.pinRegistry = new PinWordRegistry();
-    this.processTable = new KernelProcessTable(this.engine, { pinRegistry: this.pinRegistry });
+    const onLastFdClosed = (drop: LastRefDrop) => {
+      if (this.disposed) return;
+      this.emitEvent?.({ type: "last-fd-closed", drop });
+    };
+    const onLastRef = (drop: LastRefDrop) => {
+      if (this.disposed) return;
+      this.emitEvent?.({ type: "last-ref-drop", drop });
+    };
+    this.processTable = new KernelProcessTable(this.engine, {
+      pinRegistry: this.pinRegistry,
+      onLastFdClosed,
+      onLastRef,
+      onContextInherited: (sourcePid, childPid) => {
+        const parentTable = this.ttyTables.get(sourcePid);
+        if (parentTable) this.ttyTables.set(childPid, parentTable);
+      },
+      onContextRetired: (pid) => {
+        this.ttyTables.delete(pid);
+      },
+    });
+    this.socketReservations = new SocketReservationTracker({
+      processTable: this.processTable,
+      pinRegistry: this.pinRegistry,
+      onLastFdClosed,
+      onLastRef,
+    });
     this.dispatcher = new VfsKernelDispatcher(this.engine, this.supervisor, {
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
@@ -221,13 +255,6 @@ export class VfsKernelWorkerHost {
       supervisor: this.supervisor,
       dispatcher: this.dispatcher,
       processTable: this.processTable,
-      onInheritProcess: (parentPid, childPid) => {
-        const parentTable = this.ttyTables.get(parentPid);
-        if (parentTable) this.ttyTables.set(childPid, parentTable);
-      },
-      onExitProcess: (pid) => {
-        this.ttyTables.delete(pid);
-      },
     });
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
     this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
@@ -335,7 +362,7 @@ export class VfsKernelWorkerHost {
       await this.joinAdmitted();
       return { response: { id: req.id, ok: true } };
     }
-    const result = await this.dispatchSpecRequest(req);
+    const result = (await this.dispatchSpecRequest(req)) ?? this.socketReservations.dispatch(req);
     if (result) return result;
     return this.dispatchHostRequest(req);
   }
@@ -410,12 +437,7 @@ export class VfsKernelWorkerHost {
         return ok(req.id, await this.spawns.handle(req, 0));
       case "spawnFds": {
         const result = await this.spawns.handle(req, 0);
-        const parentTable = this.ttyTables.get(req.parentPid);
-        if (parentTable) this.ttyTables.set(req.childPid, parentTable);
-        return ok(req.id, result, () => {
-          this.ttyTables.delete(req.childPid);
-          this.processTable.exitProcess(req.childPid);
-        });
+        return ok(req.id, result, () => this.processTable.exitProcess(req.childPid));
       }
       case "attachSpawnedLane":
       case "publishProcess":
@@ -426,7 +448,6 @@ export class VfsKernelWorkerHost {
         else this.ttyTables.delete(req.pid);
         return { response: { id: req.id, ok: true } };
       case "exitProcess":
-        this.ttyTables.delete(req.pid);
         await this.spawns.handle(req, 0);
         // The acknowledgement proves no request of the process can still write its lanes.
         await this.dispatcher.processExitSettled(req.pid);
@@ -783,7 +804,7 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === "procfs"
           ? new ProcfsDriver(this.processTable.createProcfsHooks())
-          : new DevfsDriver({ ttyTable: (caller) => this.resolveTtyTable(caller) });
+          : new DevfsDriver({ ttyTable: (caller) => this.ttyTables.get(caller.pid) });
       return this.engine.mount({
         at: spec.at,
         driver,
@@ -792,10 +813,6 @@ export class VfsKernelWorkerHost {
       });
     }
     return this.mountDiskfs(spec, config);
-  }
-
-  private resolveTtyTable(caller: CallerContext): TtyTableView | undefined {
-    return this.ttyTables.get(caller.pid);
   }
 
   private async mountDiskfs(
@@ -1653,7 +1670,9 @@ export class VfsKernelWorkerHost {
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());
     await attempt(() => this.socketScopes.closeAll());
+    this.socketReservations.dispose();
     await attempt(() => this.dispatcher.close());
+    this.ttyTables.clear();
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
     failures.push(...(await closeDisks(this.mountedDisks, this.retiringDisks)));
@@ -1663,16 +1682,6 @@ export class VfsKernelWorkerHost {
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, "VFS kernel disposal failed");
   }
-}
-
-function ok(
-  id: number,
-  result?: unknown,
-  onUndelivered?: () => void | Promise<void>,
-): HandledRequest {
-  const response = { id, ok: true, result } as const;
-  if (!onUndelivered) return { response };
-  return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
 }
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
@@ -1689,11 +1698,4 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
       .catch(reportPageReplyFailure);
   });
   return host;
-}
-
-function reportPageReplyFailure(error: unknown): void {
-  // Surface a failed fallback through Worker.onerror, which fences all pending calls.
-  queueMicrotask(() => {
-    throw error;
-  });
 }

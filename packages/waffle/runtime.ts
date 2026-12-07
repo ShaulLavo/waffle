@@ -139,6 +139,8 @@ export type RuntimeFilesystem = Omit<
   | "rootIdentity"
   | "dispose"
   | "attachSocketScope"
+  | "onLastFdClosed"
+  | "onLastRefDrop"
   | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
