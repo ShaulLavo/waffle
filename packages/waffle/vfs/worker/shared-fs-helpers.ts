@@ -1,11 +1,13 @@
 import { validateMachineId } from "../../core/devices.js";
-import type { WatchBatch } from "../../core/filesystem.js";
+import { FilesystemError, type FileHandle, type WatchBatch } from "../../core/filesystem.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
 import {
+  FileSizeLimitError,
   UnsupportedFormatError,
   VfsError,
   type FilesystemWatchHandle,
   type FilesystemWatchOptions,
+  type ReadFileOptions,
 } from "../runtime-bridge.js";
 import type { PathStat as VfsPathStat } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
@@ -65,7 +67,7 @@ function mapKind(kind: VfsPathStat["kind"]): PathStat["kind"] {
   return "file";
 }
 
-export function toPublicPathStat(st: VfsPathStat): PathStat {
+function toPublicPathStat(st: VfsPathStat): PathStat {
   return {
     kind: mapKind(st.kind),
     ino: Number(st.ino),
@@ -207,6 +209,134 @@ export function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: numb
       if (disposed) return;
       disposed = true;
       void host.closeSocketScope(scopeId).catch(() => {});
+    },
+  };
+}
+
+export async function statFileOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  follow = true,
+): Promise<PathStat | undefined> {
+  await readyPromise;
+  const norm = absolutePath(path);
+  let stat: PathStat;
+  try {
+    stat = toPublicPathStat(await host.stat(norm, follow));
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
+    throw err;
+  }
+  if (stat.kind !== "symlink") return stat;
+  return { ...stat, target: await host.readlink(norm) };
+}
+
+export async function readFileOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  options: ReadFileOptions,
+): Promise<Uint8Array | undefined> {
+  if (
+    options.maxBytes !== undefined &&
+    (!Number.isInteger(options.maxBytes) || options.maxBytes < 0)
+  ) {
+    throw new RangeError(`maxBytes must be a non-negative integer, got ${options.maxBytes}`);
+  }
+  options.signal?.throwIfAborted();
+  await readyPromise;
+  options.signal?.throwIfAborted();
+  const norm = absolutePath(path);
+  try {
+    const bytes = await host.readFile(norm, options.maxBytes);
+    options.signal?.throwIfAborted();
+    return bytes;
+  } catch (err) {
+    if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
+      return undefined;
+    }
+    if (isVfsErrnoError(err) && err.errno === Errno.ERANGE && options.maxBytes !== undefined) {
+      const st = await statFileOnHost(host, readyPromise, norm, true);
+      throw new FileSizeLimitError(norm, st?.size ?? options.maxBytes + 1, options.maxBytes);
+    }
+    throw err;
+  }
+}
+
+export async function removePathOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  condition?: { readonly ifContent: Uint8Array },
+): Promise<boolean> {
+  if (
+    condition !== undefined &&
+    condition.ifContent !== undefined &&
+    !(condition.ifContent instanceof Uint8Array)
+  ) {
+    throw new TypeError("remove condition ifContent must be a Uint8Array");
+  }
+  const expected =
+    condition?.ifContent !== undefined ? new Uint8Array(condition.ifContent) : undefined;
+  await readyPromise;
+  const norm = absolutePath(path);
+  try {
+    await host.remove(norm, {
+      recursive: true,
+      ...(expected !== undefined ? { ifContent: expected } : {}),
+    });
+    return true;
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return false;
+    if (isVfsErrnoError(err) && condition?.ifContent !== undefined && err.errno === Errno.EAGAIN) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+export async function movePathOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  from: string,
+  to: string,
+): Promise<void> {
+  await readyPromise;
+  const dst = absolutePath(to);
+  const parent = parentDirOf(dst);
+  if (parent !== "/") {
+    await host.mkdir(parent, { recursive: true, mode: 0o755 });
+  }
+  await host.rename(absolutePath(from), dst);
+}
+
+export async function openDirectoryHandleOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<{ readonly handle: FileHandle; release(): void }> {
+  await readyPromise;
+  const target = path.startsWith("/") ? path : `/${path}`;
+  let opened: { readonly handle: number; readonly ino: number };
+  try {
+    opened = await host.openDirHandle(target);
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) {
+      throw new FilesystemError(44, `No such directory: ${path}`);
+    }
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOTDIR) {
+      throw new FilesystemError(54, `Not a directory: ${path}`);
+    }
+    throw err;
+  }
+  let released = false;
+  return {
+    handle: opened.handle,
+    release() {
+      if (released) return;
+      released = true;
+      void host.closeDirHandle(opened.handle).catch(() => {});
     },
   };
 }

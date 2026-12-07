@@ -14,6 +14,7 @@ import {
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
 import { VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { MAX_OPEN_FDS_PER_PROCESS, slotTableByteLength } from "./kernel/slot-table.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
   DoorbellState,
@@ -26,6 +27,7 @@ import {
   WORD_ERRNO,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
+  WORD_PIN_DESC_ID,
   WORD_STATE,
   WORD_TARGET_GENERATION,
   maxAttachGeneration,
@@ -41,6 +43,7 @@ import { UnsupportedFormatError } from "./worker/protocol.js";
 export { UnsupportedFormatError };
 
 export const VFS_LANE_BYTES = LANE_TOTAL_BYTES;
+export const VFS_SLOT_TABLE_BYTES = slotTableByteLength(MAX_OPEN_FDS_PER_PROCESS);
 export const VFS_PAGE_BYTES = 4096;
 
 export type VfsErrorCode =
@@ -128,6 +131,7 @@ export interface VfsIdentity {
   readonly pid: number;
   readonly ownerEpoch: number;
   readonly sab: SharedArrayBuffer;
+  readonly slotTable: SharedArrayBuffer;
   readonly ownerStates: SharedArrayBuffer;
   readonly sections: SharedArrayBuffer;
   readonly revocations: readonly SharedArrayBuffer[];
@@ -152,6 +156,8 @@ const VFS_OWNER_STATE_SLOTS = 4096;
 
 /** Returns one fresh `VFS_LANE_BYTES` shared buffer for a guest lane. */
 export type LaneAllocator = () => SharedArrayBuffer;
+/** Returns one fresh `VFS_SLOT_TABLE_BYTES` shared buffer for a context descriptor slot table. */
+export type SlotTableAllocator = () => SharedArrayBuffer;
 
 /** One idle lane serving `ownerEpoch`, from `allocateLane` or, without a ledger, fresh. */
 export function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
@@ -165,6 +171,17 @@ export function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpo
   atomicsStore(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
   atomicsStore(ctrl, WORD_ATTACH_GENERATION, 0);
   atomicsStore(ctrl, WORD_TARGET_GENERATION, 0);
+  atomicsStore(ctrl, WORD_PIN_DESC_ID, 0);
+  return sab;
+}
+
+function initializeSlotTable(allocateSlotTable: SlotTableAllocator | undefined): SharedArrayBuffer {
+  const sab = allocateSlotTable
+    ? allocateSlotTable()
+    : new SharedArrayBufferConstructor(VFS_SLOT_TABLE_BYTES);
+  if (sharedArrayBufferByteLength(sab) !== VFS_SLOT_TABLE_BYTES) {
+    throw new RangeError("VFS slot table has the wrong size");
+  }
   return sab;
 }
 
@@ -210,11 +227,22 @@ export function allocateVfsIdentity(options: {
   readonly caller?: Partial<CallerContext>;
   /** Supplies the 68 KiB lane, e.g. from the runtime's shared-memory ledger. */
   readonly allocateLane?: LaneAllocator;
+  /** Supplies the 64 KiB shared slot table, e.g. from the runtime's shared-memory ledger. */
+  readonly allocateSlotTable?: SlotTableAllocator;
+  /** Releases a freshly allocated lane if `allocateSlotTable` throws before IDs are drawn. */
+  readonly releaseLaneOnRollback?: (sab: SharedArrayBuffer) => void;
   /** A pid already drawn from `allocator`, such as one the process owner issued. */
   readonly pid?: number;
 }): VfsIdentity {
-  // Allocate before taking ids, so a refused reservation consumes nothing.
+  // Allocate both shared backings before taking ids, so a refused reservation consumes nothing.
   const sab = initializeLane(options.allocateLane, options.ownerEpoch);
+  let slotTable: SharedArrayBuffer;
+  try {
+    slotTable = initializeSlotTable(options.allocateSlotTable);
+  } catch (error) {
+    options.releaseLaneOnRollback?.(sab);
+    throw error;
+  }
   const counter = new Int32ArrayConstructor(options.allocator);
   const laneId = atomicsAdd(counter, 0, 1);
   const pid = options.pid ?? atomicsAdd(counter, 1, 1);
@@ -236,6 +264,7 @@ export function allocateVfsIdentity(options: {
     pid,
     ownerEpoch: options.ownerEpoch,
     sab,
+    slotTable,
     ownerStates,
     sections,
     revocations: [options.rootRevocation, ownRevocation],
@@ -247,14 +276,18 @@ export function allocateVfsIdentity(options: {
 
 /**
  * Mint an exec successor's `VfsIdentity` from its source's allocator, on the page. The page
- * passes its own reservation as `allocateLane`, so the lane is charged to the runtime ledger.
+ * passes its own reservations as `allocateLane` and `allocateSlotTable`, so both are charged.
  */
 export function createProcessVfsIdentity(
   parent: VfsIdentity,
   allocateLane?: LaneAllocator,
+  allocateSlotTable?: SlotTableAllocator,
+  releaseLaneOnRollback?: (sab: SharedArrayBuffer) => void,
 ): VfsIdentity {
   return allocateVfsIdentity({
     ...(allocateLane ? { allocateLane } : {}),
+    ...(allocateSlotTable ? { allocateSlotTable } : {}),
+    ...(releaseLaneOnRollback ? { releaseLaneOnRollback } : {}),
     allocator: parent.allocator,
     ownerEpoch: parent.ownerEpoch,
     rootRevocation: parent.revocations[0]!,
@@ -273,9 +306,13 @@ export function createSpawnedVfsIdentity(
   pid: number,
   caller: CallerContext,
   allocateLane?: LaneAllocator,
+  allocateSlotTable?: SlotTableAllocator,
+  releaseLaneOnRollback?: (sab: SharedArrayBuffer) => void,
 ): VfsIdentity {
   return allocateVfsIdentity({
     ...(allocateLane ? { allocateLane } : {}),
+    ...(allocateSlotTable ? { allocateSlotTable } : {}),
+    ...(releaseLaneOnRollback ? { releaseLaneOnRollback } : {}),
     allocator: template.allocator,
     ownerEpoch: template.ownerEpoch,
     rootRevocation: template.revocations[0]!,
@@ -300,6 +337,7 @@ export function createSiblingVfsIdentity(
     pid: parent.pid,
     ownerEpoch: parent.ownerEpoch,
     sab,
+    slotTable: parent.slotTable,
     ownerStates: parent.ownerStates,
     sections: parent.sections,
     revocations: parent.revocations,
@@ -420,6 +458,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
       ownerEpoch: connection.ownerEpoch,
       caller: connection.caller,
       attachGeneration: connection.attachGeneration,
+      slotTable: connection.slotTable,
     });
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
     this.connection = connection;

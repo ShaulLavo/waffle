@@ -57,6 +57,7 @@ export type ReservationShape =
   | { readonly kind: "guest"; readonly memories: readonly MemoryDeclaration[] };
 export type RuntimeBufferLabel =
   | "filesystem-root"
+  | "filesystem-slot-table"
   | "owner-states"
   | "workspace-publication"
   | "pipe-registry"
@@ -450,7 +451,12 @@ function refundable(holder: Holder, unproven: boolean): boolean {
   if (holder.exposed || holder.unproven) return false;
   if (holder.label === "memory-group")
     return holder.state === "idle" || holder.state === "awaiting-collection";
-  if (holder.label !== "filesystem-root" && holder.label !== "request-arena") return false;
+  if (
+    holder.label !== "filesystem-root" &&
+    holder.label !== "filesystem-slot-table" &&
+    holder.label !== "request-arena"
+  )
+    return false;
   return !unproven;
 }
 

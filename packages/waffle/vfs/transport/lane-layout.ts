@@ -57,6 +57,8 @@ export const WORD_TARGET_GENERATION = 27;
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28;
 const WORD_WATCH_SEQ = 31;
+/** Guest-published hazard-pointer pin word holding the active direct-plane `slotDescId` (`0` = unpinned). */
+export const WORD_PIN_DESC_ID = 32;
 
 export const LaneState = {
   IDLE: 0,

@@ -1,3 +1,39 @@
+/** Default per-process descriptor limit and shared slot-table capacity. */
+export const MAX_OPEN_FDS_PER_PROCESS = 4096;
+import {
+  Int32ArrayConstructor,
+  atomicsCompareExchange,
+  atomicsExchange,
+  atomicsLoad,
+  atomicsStore,
+  descriptor,
+  numberIsInteger,
+  reflectApply,
+  typedArrayBuffer,
+  typedArrayByteOffset,
+  typedArrayLength,
+} from "../../proc/intrinsics/core.js";
+
+const NativeRangeError = RangeError;
+const NativeSharedArrayBuffer =
+  typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : undefined;
+const sabByteLengthGetter = NativeSharedArrayBuffer
+  ? descriptor(NativeSharedArrayBuffer.prototype, "byteLength")?.get
+  : undefined;
+
+/**
+ * Return `value`'s byte length if it is a genuine `SharedArrayBuffer`, or `undefined` otherwise,
+ * using the captured `SharedArrayBuffer.prototype.byteLength` getter (immune to global tampering).
+ */
+export function sharedArrayBufferByteLength(value: unknown): number | undefined {
+  if (!sabByteLengthGetter || typeof value !== "object" || value === null) return undefined;
+  try {
+    return reflectApply(sabByteLengthGetter, value, []) as number;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Number of 32-bit words per descriptor slot in the shared slot table. */
 export const SLOT_WORDS = 4;
 /** Byte size of one descriptor slot (`SLOT_WORDS * 4`). */
@@ -51,6 +87,7 @@ const RIGHT_BIT_IOCTL = 1n << 6n;
 const RIGHT_BIT_SOCK = 1n << 8n;
 
 const DEFAULT_PIN_POLL_MS = 2;
+const DEFAULT_SEQLOCK_MAX_RETRIES = 1024;
 
 export interface SharedSlotEntry {
   readonly descId: number;
@@ -80,8 +117,8 @@ export function rightsToSlotAccess(rights: bigint): number {
 
 /** Required byte length for a shared slot table backing `maxFds` descriptor slots. */
 export function slotTableByteLength(maxFds: number): number {
-  if (!Number.isInteger(maxFds) || maxFds < 1) {
-    throw new RangeError(`Invalid slot table capacity ${maxFds}`);
+  if (!numberIsInteger(maxFds) || maxFds < 1) {
+    throw new NativeRangeError(`Invalid slot table capacity ${maxFds}`);
   }
   return maxFds * SLOT_BYTES;
 }
@@ -123,75 +160,97 @@ export class SharedSlotTableWriter {
   readonly capacity: number;
 
   constructor(sab: SharedArrayBuffer) {
-    if (
-      !(sab instanceof SharedArrayBuffer) ||
-      sab.byteLength < SLOT_BYTES ||
-      sab.byteLength % SLOT_BYTES !== 0
-    ) {
-      throw new RangeError(
+    const byteLength = sharedArrayBufferByteLength(sab);
+    if (byteLength === undefined || byteLength < SLOT_BYTES || byteLength % SLOT_BYTES !== 0) {
+      throw new NativeRangeError(
         `Shared slot table backing must be a non-empty multiple of ${SLOT_BYTES} bytes`,
       );
     }
     this.sab = sab;
-    this.cells = new Int32Array(sab);
-    this.capacity = sab.byteLength / SLOT_BYTES;
+    this.cells = new Int32ArrayConstructor(sab);
+    this.capacity = byteLength / SLOT_BYTES;
   }
 
   writeSlot(fd: number, entry: SharedSlotEntry): void {
     this.assertFdInBounds(fd);
-    if (!Number.isInteger(entry.descId) || entry.descId <= 0) {
-      throw new RangeError(`Shared slot descId must be a positive 32-bit integer`);
+    if (!numberIsInteger(entry.descId) || entry.descId <= 0) {
+      throw new NativeRangeError(`Shared slot descId must be a positive 32-bit integer`);
     }
     const base = fd * SLOT_WORDS;
-    const g = Atomics.load(this.cells, base + SLOT_GEN);
-    Atomics.store(this.cells, base + SLOT_GEN, (g + 1) | 0);
-    Atomics.store(this.cells, base + SLOT_DESC_ID, entry.descId | 0);
-    Atomics.store(this.cells, base + SLOT_FLAGS, packSlotFlags(entry));
-    Atomics.store(this.cells, base + SLOT_ENDPOINT, entry.endpointId | 0);
-    Atomics.store(this.cells, base + SLOT_GEN, (g + 2) | 0);
+    const g = atomicsLoad(this.cells, base + SLOT_GEN);
+    atomicsStore(this.cells, base + SLOT_GEN, (g + 1) | 0);
+    atomicsStore(this.cells, base + SLOT_DESC_ID, entry.descId | 0);
+    atomicsStore(this.cells, base + SLOT_FLAGS, packSlotFlags(entry));
+    atomicsStore(this.cells, base + SLOT_ENDPOINT, entry.endpointId | 0);
+    atomicsStore(this.cells, base + SLOT_GEN, (g + 2) | 0);
   }
 
   clearSlot(fd: number): void {
     this.assertFdInBounds(fd);
     const base = fd * SLOT_WORDS;
-    const g = Atomics.load(this.cells, base + SLOT_GEN);
-    Atomics.store(this.cells, base + SLOT_GEN, (g + 1) | 0);
-    Atomics.store(this.cells, base + SLOT_DESC_ID, 0);
-    Atomics.store(this.cells, base + SLOT_FLAGS, 0);
-    Atomics.store(this.cells, base + SLOT_ENDPOINT, 0);
-    Atomics.store(this.cells, base + SLOT_GEN, (g + 2) | 0);
+    const g = atomicsLoad(this.cells, base + SLOT_GEN);
+    atomicsStore(this.cells, base + SLOT_GEN, (g + 1) | 0);
+    atomicsStore(this.cells, base + SLOT_DESC_ID, 0);
+    atomicsStore(this.cells, base + SLOT_FLAGS, 0);
+    atomicsStore(this.cells, base + SLOT_ENDPOINT, 0);
+    atomicsStore(this.cells, base + SLOT_GEN, (g + 2) | 0);
   }
 
   clearAll(): void {
     for (let fd = 0; fd < this.capacity; fd++) {
-      if (Atomics.load(this.cells, fd * SLOT_WORDS + SLOT_DESC_ID) === 0) continue;
+      if (atomicsLoad(this.cells, fd * SLOT_WORDS + SLOT_DESC_ID) === 0) continue;
       this.clearSlot(fd);
     }
   }
 
   private assertFdInBounds(fd: number): void {
-    if (!Number.isInteger(fd) || fd < 0 || fd >= this.capacity) {
-      throw new RangeError(`Descriptor ${fd} out of slot table bounds [0, ${this.capacity})`);
+    if (!numberIsInteger(fd) || fd < 0 || fd >= this.capacity) {
+      throw new NativeRangeError(`Descriptor ${fd} out of slot table bounds [0, ${this.capacity})`);
     }
   }
 }
 
+/**
+ * Determine whether two `SharedSlotTableWriter` instances reference the same underlying
+ * `SharedArrayBuffer` backing, including across `postMessage` structured clones.
+ * Probes the highest slot's generation word on `a` (owned by the single-writer fs kernel)
+ * and restores it unchanged without disturbing hot low-fd slots.
+ */
+export function sameSlotTableBacking(a: SharedSlotTableWriter, b: SharedSlotTableWriter): boolean {
+  if (a.sab === b.sab) return true;
+  if (sharedArrayBufferByteLength(a.sab) !== sharedArrayBufferByteLength(b.sab)) return false;
+  const probeWord = (a.capacity - 1) * SLOT_WORDS + SLOT_GEN;
+  const g = atomicsLoad(a.cells, probeWord);
+  if (atomicsLoad(b.cells, probeWord) !== g) return false;
+  const probe = (g + 1) | 0;
+  atomicsStore(a.cells, probeWord, probe);
+  const aliased = atomicsLoad(b.cells, probeWord) === probe;
+  atomicsStore(a.cells, probeWord, g);
+  return aliased;
+}
+
 /** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */
-export function readSharedSlot(cells: Int32Array, fd: number): SharedSlotSnapshot | undefined {
-  if (!Number.isInteger(fd) || fd < 0) return undefined;
+export function readSharedSlot(
+  cells: Int32Array,
+  fd: number,
+  shouldContinue?: () => boolean,
+): SharedSlotSnapshot | undefined {
+  if (!numberIsInteger(fd) || fd < 0) return undefined;
   const base = fd * SLOT_WORDS;
-  if (base + SLOT_WORDS > cells.length) return undefined;
-  for (;;) {
-    const g1 = Atomics.load(cells, base + SLOT_GEN);
+  if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
+  for (let attempt = 0; attempt < DEFAULT_SEQLOCK_MAX_RETRIES; attempt++) {
+    if (attempt > 0 && shouldContinue && !shouldContinue()) return undefined;
+    const g1 = atomicsLoad(cells, base + SLOT_GEN);
     if ((g1 & 1) !== 0) continue;
-    const descId = Atomics.load(cells, base + SLOT_DESC_ID);
-    const flags = Atomics.load(cells, base + SLOT_FLAGS);
-    const endpointId = Atomics.load(cells, base + SLOT_ENDPOINT) >>> 0;
-    const g2 = Atomics.load(cells, base + SLOT_GEN);
+    const descId = atomicsLoad(cells, base + SLOT_DESC_ID);
+    const flags = atomicsLoad(cells, base + SLOT_FLAGS);
+    const endpointId = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;
+    const g2 = atomicsLoad(cells, base + SLOT_GEN);
     if (g2 !== g1) continue;
     if (descId === 0) return undefined;
     return unpackSlotSnapshot(g1, descId, flags, endpointId);
   }
+  return undefined;
 }
 
 /**
@@ -206,30 +265,33 @@ export function pinSharedSlot(
   pinIndex: number,
   requiredKind?: SlotKindValue,
   requiredAccess = 0,
+  shouldContinue?: () => boolean,
 ): SharedSlotSnapshot | undefined {
-  if (!Number.isInteger(fd) || fd < 0) return undefined;
+  if (!numberIsInteger(fd) || fd < 0) return undefined;
   const base = fd * SLOT_WORDS;
-  if (base + SLOT_WORDS > cells.length) return undefined;
-  for (;;) {
-    const snapshot = readSharedSlot(cells, fd);
+  if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
+  for (let attempt = 0; attempt < DEFAULT_SEQLOCK_MAX_RETRIES; attempt++) {
+    if (shouldContinue && !shouldContinue()) return undefined;
+    const snapshot = readSharedSlot(cells, fd, shouldContinue);
     if (!snapshot) return undefined;
     if (requiredKind !== undefined && snapshot.kind !== requiredKind) return undefined;
     if (requiredAccess !== 0 && (snapshot.access & requiredAccess) !== requiredAccess) {
       return undefined;
     }
-    Atomics.store(pinWords, pinIndex, snapshot.descId);
-    const genAfter = Atomics.load(cells, base + SLOT_GEN);
-    const descAfter = Atomics.load(cells, base + SLOT_DESC_ID);
+    atomicsStore(pinWords, pinIndex, snapshot.descId);
+    const genAfter = atomicsLoad(cells, base + SLOT_GEN);
+    const descAfter = atomicsLoad(cells, base + SLOT_DESC_ID);
     if (genAfter === snapshot.generation && descAfter === snapshot.descId) {
       return snapshot;
     }
-    Atomics.store(pinWords, pinIndex, 0);
+    atomicsStore(pinWords, pinIndex, 0);
   }
+  return undefined;
 }
 
 /** Release a direct-plane hazard-pointer pin published by `pinSharedSlot`. */
 export function unpinSharedSlot(pinWords: Int32Array, pinIndex: number): void {
-  Atomics.store(pinWords, pinIndex, 0);
+  atomicsStore(pinWords, pinIndex, 0);
 }
 
 interface LanePinBinding {
@@ -254,14 +316,15 @@ export class PinWordRegistry {
   private nextProbeSentinel = -1;
 
   register(laneId: number, pinWords: Int32Array, pinIndex: number): () => void {
-    if (!Number.isInteger(pinIndex) || pinIndex < 0 || pinIndex >= pinWords.length) {
-      throw new RangeError(`Pin word index ${pinIndex} out of bounds`);
+    if (!numberIsInteger(pinIndex) || pinIndex < 0 || pinIndex >= typedArrayLength(pinWords)) {
+      throw new NativeRangeError(`Pin word index ${pinIndex} out of bounds`);
     }
     if (this.lanes.has(laneId)) {
-      throw new RangeError(`Pin word lane ${laneId} is already registered`);
+      throw new NativeRangeError(`Pin word lane ${laneId} is already registered`);
     }
-    const byteOffset = pinWords.byteOffset + pinIndex * Int32Array.BYTES_PER_ELEMENT;
-    const bufferByteLength = pinWords.buffer.byteLength;
+    const byteOffset = typedArrayByteOffset(pinWords) + pinIndex * Int32Array.BYTES_PER_ELEMENT;
+    const buffer = typedArrayBuffer(pinWords);
+    const bufferByteLength = sharedArrayBufferByteLength(buffer) ?? buffer.byteLength;
     this.assertUniquePinWord(pinWords, pinIndex, byteOffset, bufferByteLength);
     const binding: LanePinBinding = { pinWords, pinIndex, byteOffset, bufferByteLength };
     this.lanes.set(laneId, binding);
@@ -270,7 +333,7 @@ export class PinWordRegistry {
       if (!active || this.lanes.get(laneId) !== binding) return;
       active = false;
       this.lanes.delete(laneId);
-      const prev = Atomics.exchange(pinWords, pinIndex, 0);
+      const prev = atomicsExchange(pinWords, pinIndex, 0);
       if (prev !== 0) {
         this.notifyReleased(prev);
         return;
@@ -289,32 +352,33 @@ export class PinWordRegistry {
     byteOffset: number,
     bufferByteLength: number,
   ): void {
+    const incomingBuffer = typedArrayBuffer(pinWords);
     const candidates: LanePinBinding[] = [];
     for (const existing of this.lanes.values()) {
       if (existing.byteOffset !== byteOffset || existing.bufferByteLength !== bufferByteLength) {
         continue;
       }
-      if (existing.pinWords.buffer === pinWords.buffer) {
-        throw new RangeError(`Pin word at byte offset ${byteOffset} is already registered`);
+      if (typedArrayBuffer(existing.pinWords) === incomingBuffer) {
+        throw new NativeRangeError(`Pin word at byte offset ${byteOffset} is already registered`);
       }
       candidates.push(existing);
     }
     if (candidates.length === 0) return;
     const probe = this.allocateProbeSentinel();
-    const initial = Atomics.compareExchange(pinWords, pinIndex, 0, probe);
+    const initial = atomicsCompareExchange(pinWords, pinIndex, 0, probe);
     if (initial !== 0) {
-      throw new RangeError(`Pin word at byte offset ${byteOffset} is already active`);
+      throw new NativeRangeError(`Pin word at byte offset ${byteOffset} is already active`);
     }
     let aliased = false;
     for (const candidate of candidates) {
-      if (Atomics.load(candidate.pinWords, candidate.pinIndex) === probe) {
+      if (atomicsLoad(candidate.pinWords, candidate.pinIndex) === probe) {
         aliased = true;
         break;
       }
     }
-    const restored = Atomics.compareExchange(pinWords, pinIndex, probe, 0);
+    const restored = atomicsCompareExchange(pinWords, pinIndex, probe, 0);
     if (aliased || restored !== probe) {
-      throw new RangeError(`Pin word at byte offset ${byteOffset} aliases a registered lane`);
+      throw new NativeRangeError(`Pin word at byte offset ${byteOffset} aliases a registered lane`);
     }
   }
 
@@ -327,7 +391,7 @@ export class PinWordRegistry {
   isPinned(descId: number): boolean {
     if (descId === 0) return false;
     for (const lane of this.lanes.values()) {
-      if (Atomics.load(lane.pinWords, lane.pinIndex) === descId) {
+      if (atomicsLoad(lane.pinWords, lane.pinIndex) === descId) {
         return true;
       }
     }

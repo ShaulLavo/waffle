@@ -3,13 +3,16 @@ import type { VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
 import { PollEvent, ReadinessNotifier } from "./readiness.js";
 import {
+  MAX_OPEN_FDS_PER_PROCESS,
   SlotAccess,
   SlotKind,
   rightsToSlotAccess,
+  sameSlotTableBacking,
   type PinWordRegistry,
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js";
+export { MAX_OPEN_FDS_PER_PROCESS };
 
 /** Default full monotonic descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
 export const FD_RIGHT_READ = 1n << 0n;
@@ -40,7 +43,6 @@ export const STATUS_FLAG_APPEND = 0x400;
 export const STATUS_FLAG_NONBLOCK = 0x800;
 export const STATUS_FLAG_SYNC = 0x101000;
 
-export const MAX_OPEN_FDS_PER_PROCESS = 4096;
 export const PIPE_BUF = 4096;
 
 /** Structural interface implemented by canonical AF_UNIX socket resources (avoids cycles). */
@@ -599,25 +601,66 @@ export interface ProcessFdTableOptions {
  */
 export class ProcessFdTable {
   readonly lockOwnerPid: number;
-  readonly slotTable: SharedSlotTableWriter | undefined;
 
   private readonly entries = new Map<number, ProcessFdEntry>();
   private readonly reserved = new Set<number>();
   private readonly locks: VfsLockManager | undefined;
   private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
-  private readonly maxFds: number;
+  private _slotTable: SharedSlotTableWriter | undefined;
+  private maxFds: number;
   private exited = false;
 
   constructor(pid: number, locks?: VfsLockManager, options?: ProcessFdTableOptions) {
     this.lockOwnerPid = options?.lockOwnerPid ?? pid;
     this.locks = locks;
-    this.slotTable = options?.slotTable;
+    this._slotTable = options?.slotTable;
     this.pinRegistry = options?.pinRegistry;
     this.onLastRef = options?.onLastRef;
-    this.maxFds = this.slotTable
-      ? Math.min(MAX_OPEN_FDS_PER_PROCESS, this.slotTable.capacity)
+    this.maxFds = this._slotTable
+      ? Math.min(MAX_OPEN_FDS_PER_PROCESS, this._slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS;
+  }
+
+  get slotTable(): SharedSlotTableWriter | undefined {
+    return this._slotTable;
+  }
+
+  /**
+   * Attach a shared slot table to a process table created before its lane arrived (e.g. staged
+   * spawn/exec) and hydrate every existing descriptor into it before acknowledging attach.
+   */
+  attachSlotTable(writer: SharedSlotTableWriter): void {
+    if (this.exited) {
+      throw new VfsErrnoError(Errno.ESRCH, "Process has exited");
+    }
+    if (this._slotTable !== undefined) {
+      if (sameSlotTableBacking(this._slotTable, writer)) return;
+      throw new VfsErrnoError(
+        Errno.EEXIST,
+        "Process FD table already has a different slot table attached",
+      );
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.fd >= writer.capacity) {
+        throw new VfsErrnoError(Errno.EMFILE, "Slot table capacity smaller than open descriptors");
+      }
+    }
+    for (const fd of this.reserved) {
+      if (fd >= writer.capacity) {
+        throw new VfsErrnoError(
+          Errno.EMFILE,
+          "Slot table capacity smaller than reserved descriptors",
+        );
+      }
+    }
+    this._slotTable = writer;
+    this.maxFds = Math.min(MAX_OPEN_FDS_PER_PROCESS, writer.capacity);
+    writer.clearAll();
+    for (const entry of this.entries.values()) {
+      entry.ofd.bindSlotTable(this);
+      this.syncSlot(entry);
+    }
   }
 
   get size(): number {
@@ -1034,10 +1077,11 @@ export class ProcessFdTable {
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
-    this.slotTable?.clearAll();
+    this._slotTable?.clearAll();
     for (const entry of all) {
       entry.ofd.unbindSlotTable(this);
     }
+    this._slotTable = undefined;
     this.locks?.releaseAllForProcess(this.lockOwnerPid);
     return all;
   }
@@ -1055,11 +1099,12 @@ export class ProcessFdTable {
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
-    this.slotTable?.clearAll();
+    this._slotTable?.clearAll();
     for (const entry of all) {
       entry.ofd.unbindSlotTable(this);
       this.cancelWaitersForEntry(entry);
     }
+    this._slotTable = undefined;
     if (options?.releaseCloexecLocks) {
       for (const entry of all) {
         if (entry.cloexec) this.releasePosixLocksForEntry(entry);

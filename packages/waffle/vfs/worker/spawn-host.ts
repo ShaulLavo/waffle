@@ -70,6 +70,7 @@ export class SpawnHost {
       await dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
         caller: proc.caller,
         generation: req.generation,
+        ...(req.slotTable ? { slotTable: req.slotTable } : {}),
       });
       proc.pendingPort = undefined;
     } catch (err) {

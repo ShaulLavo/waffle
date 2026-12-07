@@ -23,8 +23,8 @@ import type {
 } from "../vfs/public/types.js";
 import {
   DurableWriteError,
-  FileSizeLimitError,
   VFS_LANE_BYTES,
+  VFS_SLOT_TABLE_BYTES,
   allocateVfsIdentity,
   beginLaneAttach,
   createIdentityAllocator,
@@ -48,6 +48,7 @@ import {
   type LaneAllocator,
   type ReadFileOptions,
   type RuntimeStartupObserver,
+  type SlotTableAllocator,
   type VfsConnection,
   type VfsDescriptor,
   type VfsIdentity,
@@ -74,11 +75,14 @@ import {
   createSocketScopeClient,
   createWatchHandle,
   machineIdFor,
+  movePathOnHost,
   normalizeError,
-  parentDirOf,
+  openDirectoryHandleOnHost,
+  readFileOnHost,
+  removePathOnHost,
   reportFailure,
   resolveStorageKind,
-  toPublicPathStat,
+  statFileOnHost,
   type PathStat,
   type StorageKind,
 } from "../vfs/worker/shared-fs-helpers.js";
@@ -223,9 +227,10 @@ interface ChargedLane {
   pinned?: SharedArrayBuffer;
 }
 
-/** A process's charged lanes, and the kernel's release of its pid once one was asked for. */
+/** A process's charged lanes, context slot table, and the kernel's release of its pid. */
 interface ChargedLanes {
   readonly lanes: Map<number, ChargedLane>;
+  slotTable?: ChargedLane;
   kernel?: Promise<void>;
   kernelReleased?: boolean;
 }
@@ -416,8 +421,9 @@ export class SharedFilesystem {
   private readonly allocateAuthorityLane: LaneAllocator | undefined;
   private readonly releaseAuthorityLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private readonly reservations: RuntimeReservations | undefined;
-  /** Rolled-back successor lanes, reused before the ledger is charged for a new one. */
+  /** Rolled-back successor lanes and slot tables, reused before the ledger is charged anew. */
   private readonly spareLanes: SharedArrayBuffer[] = [];
+  private readonly spareSlotTables: SharedArrayBuffer[] = [];
   /**
    * Ledger lane charge handles by the VFS pid whose Workers they were posted to, pinning each
    * buffer only while the kernel may still map it so finalization stays the backstop once the
@@ -686,23 +692,65 @@ export class SharedFilesystem {
   }
 
   /**
-   * A new process identity for the caller to hand to its own process. Its lane leaves the
-   * runtime with it, so disposal leaves that lane's charge to finalization.
+   * A new process identity for the caller to hand to its own process. Its lane and slot table
+   * leave the runtime with it, so disposal leaves their charges to finalization.
    */
   createIdentity(): VfsIdentity {
     const identity = this.mintIdentity();
     this.reservations?.expose(identity.sab);
+    this.reservations?.expose(identity.slotTable);
     return identity;
   }
 
+  private mintBackings():
+    | {
+        readonly allocateLane: LaneAllocator;
+        readonly allocateSlotTable: SlotTableAllocator;
+        readonly releaseLaneOnRollback: (sab: SharedArrayBuffer) => void;
+      }
+    | undefined {
+    const reservations = this.reservations;
+    if (!reservations) return undefined;
+    let laneFromSpare = false;
+    return {
+      allocateLane: () => {
+        const spare = this.spareLanes.pop();
+        if (spare) {
+          laneFromSpare = true;
+          return spare;
+        }
+        laneFromSpare = false;
+        return reservations.buffer("filesystem-root", {
+          kind: "fixed-buffer",
+          length: bytes(VFS_LANE_BYTES),
+        });
+      },
+      allocateSlotTable: () =>
+        this.spareSlotTables.pop() ??
+        reservations.buffer("filesystem-slot-table", {
+          kind: "fixed-buffer",
+          length: bytes(VFS_SLOT_TABLE_BYTES),
+        }),
+      releaseLaneOnRollback: (sab) => {
+        if (laneFromSpare && !this.disposed && this.spareLanes.length < SPARE_LANES) {
+          new Uint8Array(sab).fill(0);
+          this.spareLanes.push(sab);
+          return;
+        }
+        reservations.release("filesystem-root", sab);
+      },
+    };
+  }
+
   private mintIdentity(): VfsIdentity {
+    const backings = this.mintBackings();
     return allocateVfsIdentity({
       allocator: this.allocator,
       ownerEpoch: this.ownerEpoch,
       rootRevocation: this.rootRevocation,
       ownerStates: this.ownerStates,
       caller: { uid: 1000, gid: 1000, umask: 0o022 },
-      ...(this.allocateLane ? { allocateLane: this.allocateLane } : {}),
+      ...backings,
       ...(this.machineId !== undefined ? { machineId: this.machineId } : {}),
     });
   }
@@ -715,15 +763,22 @@ export class SharedFilesystem {
     return this.chargeLane(this.mintIdentity());
   }
 
-  /** Record a ledger lane under the process whose Workers will hold it. */
-  private chargeLane(identity: VfsIdentity): VfsIdentity {
+  /** Record a ledger lane (and optional context slot table) under the process holding it. */
+  private chargeLane(identity: VfsIdentity, chargeSlotTable = true): VfsIdentity {
     const charge = this.reservations?.charge("filesystem-root", identity.sab);
-    if (!charge) return identity;
-    const charged = this.chargedLanes.get(identity.pid) ?? { lanes: new Map() };
+    const slotTableCharge = chargeSlotTable
+      ? this.reservations?.charge("filesystem-slot-table", identity.slotTable)
+      : undefined;
+    if (!charge && !slotTableCharge) return identity;
+    const charged: ChargedLanes = this.chargedLanes.get(identity.pid) ?? { lanes: new Map() };
     this.pruneDetachedLanes(charged);
-    charged.lanes.set(identity.laneId, { charge });
+    if (charge) charged.lanes.set(identity.laneId, { charge });
+    if (slotTableCharge && !charged.slotTable) charged.slotTable = { charge: slotTableCharge };
     this.chargedLanes.set(identity.pid, charged);
-    if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) charge.expose();
+    if (this.lanesHandedOut || this.exposedPids.has(identity.pid)) {
+      charge?.expose();
+      slotTableCharge?.expose();
+    }
     return identity;
   }
 
@@ -734,6 +789,9 @@ export class SharedFilesystem {
   private pruneDetachedLanes(charged: ChargedLanes): void {
     for (const [laneId, lane] of charged.lanes) {
       if (!lane.pinned && !lane.charge.charged) charged.lanes.delete(laneId);
+    }
+    if (charged.slotTable && !charged.slotTable.pinned && !charged.slotTable.charge.charged) {
+      charged.slotTable = undefined;
     }
   }
 
@@ -746,11 +804,13 @@ export class SharedFilesystem {
     const charged = this.chargedLanes.get(pid);
     if (!charged) return;
     const entry = charged.lanes.get(laneId);
-    if (!entry) return;
-    entry.pinned = undefined;
-    if (this.laneCanRefund(pid)) return;
-    charged.lanes.delete(laneId);
-    if (charged.lanes.size === 0 && !charged.kernel) this.chargedLanes.delete(pid);
+    if (entry) {
+      entry.pinned = undefined;
+      if (!this.laneCanRefund(pid)) charged.lanes.delete(laneId);
+    }
+    if (charged.lanes.size === 0 && !charged.slotTable && !charged.kernel) {
+      this.chargedLanes.delete(pid);
+    }
   }
 
   /**
@@ -763,10 +823,13 @@ export class SharedFilesystem {
    */
   private postingLane(identity: VfsIdentity): void {
     if (!this.host.accepting) return;
-    const entry = this.chargedLanes.get(identity.pid)?.lanes.get(identity.laneId);
+    const charged = this.chargedLanes.get(identity.pid);
+    const entry = charged?.lanes.get(identity.laneId);
     if (entry) entry.pinned = identity.sab;
+    if (charged?.slotTable) charged.slotTable.pinned = identity.slotTable;
     if (!this.embedderKernel) return;
     this.reservations?.expose(identity.sab);
+    this.reservations?.expose(identity.slotTable);
     this.postedPids.add(identity.pid);
   }
 
@@ -791,7 +854,13 @@ export class SharedFilesystem {
       lane.charge.expose();
       if (!lane.pinned) charged.lanes.delete(laneId);
     }
-    if (charged.lanes.size === 0 && !charged.kernel) this.chargedLanes.delete(pid);
+    if (charged.slotTable) {
+      charged.slotTable.charge.expose();
+      if (!charged.slotTable.pinned) charged.slotTable = undefined;
+    }
+    if (charged.lanes.size === 0 && !charged.slotTable && !charged.kernel) {
+      this.chargedLanes.delete(pid);
+    }
   }
 
   /**
@@ -804,9 +873,18 @@ export class SharedFilesystem {
     charged.kernel = pending.then(() => {
       charged.kernelReleased = true;
       for (const lane of charged.lanes.values()) lane.pinned = undefined;
+      if (charged.slotTable) charged.slotTable.pinned = undefined;
     });
     charged.kernel.catch(() => {});
     return pending;
+  }
+
+  private releaseChargeOnKernel(charged: ChargedLanes | undefined, refund: () => void): void {
+    if (!charged) return;
+    if (this.kernelStopped || charged.kernelReleased) return refund();
+    const exited = () => this.kernelRetirement.promise.then(refund);
+    if (charged.kernel) void charged.kernel.then(refund, exited);
+    else void exited();
   }
 
   /**
@@ -823,13 +901,10 @@ export class SharedFilesystem {
     const exposed = this.exposedPids.delete(identity.pid);
     const posted = this.postedPids.delete(identity.pid);
     if (!unmapped || this.lanesHandedOut || exposed || posted || !charged) return;
-    const refund = () => {
+    this.releaseChargeOnKernel(charged, () => {
       for (const lane of charged.lanes.values()) lane.charge.release();
-    };
-    if (this.kernelStopped || charged.kernelReleased) return refund();
-    const exited = () => this.kernelRetirement.promise.then(refund);
-    if (charged.kernel) void charged.kernel.then(refund, exited);
-    else void exited();
+      charged.slotTable?.charge.release();
+    });
   }
 
   /**
@@ -861,6 +936,7 @@ export class SharedFilesystem {
         channel.port1,
         identity.caller,
         attachGeneration,
+        identity.slotTable,
       )
       .catch((error: unknown) => {
         if (laneTargetGeneration(identity.sab) !== attachGeneration) return;
@@ -887,7 +963,15 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const identity = this.chargeLane(createProcessVfsIdentity(source, this.allocateLane));
+    const backings = this.mintBackings();
+    const identity = this.chargeLane(
+      createProcessVfsIdentity(
+        source,
+        backings?.allocateLane,
+        backings?.allocateSlotTable,
+        backings?.releaseLaneOnRollback,
+      ),
+    );
     // Exec admits a new transport, but under the same pid and over the same process directory,
     // which an embedder that held the source can still reach: exposure carries over.
     if (this.exposedPids.has(source.pid)) this.exposeProcess(identity.pid);
@@ -924,6 +1008,7 @@ export class SharedFilesystem {
         source.pid,
         source.caller,
         attachGeneration,
+        identity.slotTable,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
@@ -952,8 +1037,16 @@ export class SharedFilesystem {
     try {
       if (this.disposed || isVfsTemplateRevoked(template))
         throw new FilesystemError(11, "Filesystem is revoked or disposed");
+      const backings = this.mintBackings();
       identity = this.chargeLane(
-        createSpawnedVfsIdentity(template, child.pid, child.parentCaller, this.allocateLane),
+        createSpawnedVfsIdentity(
+          template,
+          child.pid,
+          child.parentCaller,
+          backings?.allocateLane,
+          backings?.allocateSlotTable,
+          backings?.releaseLaneOnRollback,
+        ),
       );
     } catch (error) {
       await this.exitSpawned(child.pid).catch((cleanup: unknown) => {
@@ -987,6 +1080,7 @@ export class SharedFilesystem {
         child.parentPid,
         child.parentCaller,
         attachGeneration,
+        identity.slotTable,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
@@ -1107,9 +1201,34 @@ export class SharedFilesystem {
   }
 
   /**
-   * Keep a rolled-back lane for the next one, so its reservation is capacity this facade can
-   * use again at once. The ledger still charges it: the buffer stays reachable from here.
+   * Keep a rolled-back backing for the next one only when it was never posted to the kernel or
+   * the kernel confirmed release / physically stopped. Otherwise hold its charge until witness
+   * without zeroing or pooling a potentially still-mapped buffer (I13).
    */
+  private recycleOrRelease(
+    pool: SharedArrayBuffer[],
+    sab: SharedArrayBuffer,
+    posted: boolean,
+    charged: ChargedLanes | undefined,
+    refund: () => void,
+  ): void {
+    if (!posted) {
+      if (pool.length < SPARE_LANES) {
+        new Uint8Array(sab).fill(0);
+        pool.push(sab);
+        return;
+      }
+      refund();
+      return;
+    }
+    if ((this.kernelStopped || Boolean(charged?.kernelReleased)) && pool.length < SPARE_LANES) {
+      new Uint8Array(sab).fill(0);
+      pool.push(sab);
+      return;
+    }
+    this.releaseChargeOnKernel(charged, refund);
+  }
+
   private spareLane(identity: VfsIdentity): void {
     // A rollback that settles after disposal began must not refill the emptied pool.
     if (!this.allocateLane || this.disposed) return;
@@ -1119,14 +1238,27 @@ export class SharedFilesystem {
       return;
     }
     // No Worker ever held an unclaimed lane, so one the pool cannot keep returns at once.
-    if (this.spareLanes.length >= SPARE_LANES) {
+    if (this.spareLanes.length >= SPARE_LANES && this.spareSlotTables.length >= SPARE_LANES) {
       this.releaseLanes(identity);
       return;
     }
     // A spare belongs to the next identity that takes it; this pid had no other lane.
+    const charged = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
-    new Uint8Array(identity.sab).fill(0);
-    this.spareLanes.push(identity.sab);
+    const lanePosted = Boolean(charged?.lanes.get(identity.laneId)?.pinned);
+    const slotTablePosted = Boolean(charged?.slotTable?.pinned);
+    this.recycleOrRelease(this.spareLanes, identity.sab, lanePosted, charged, () => {
+      for (const lane of charged?.lanes.values() ?? []) lane.charge.release();
+    });
+    this.recycleOrRelease(
+      this.spareSlotTables,
+      identity.slotTable,
+      slotTablePosted,
+      charged,
+      () => {
+        charged?.slotTable?.charge.release();
+      },
+    );
   }
 
   private dropStagedPort(laneId: number): void {
@@ -1146,7 +1278,7 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const sibling = this.chargeLane(createSiblingVfsIdentity(identity, this.allocateLane));
+    const sibling = this.chargeLane(createSiblingVfsIdentity(identity, this.allocateLane), false);
     let lanes = this.siblingLanes.get(identity.pid);
     if (!lanes) {
       lanes = new Map();
@@ -1165,6 +1297,7 @@ export class SharedFilesystem {
         channel.port1,
         sibling.caller,
         attachGeneration,
+        sibling.slotTable,
       )
       .catch((error: unknown) => {
         if (laneTargetGeneration(sibling.sab) !== attachGeneration) return;
@@ -1185,7 +1318,7 @@ export class SharedFilesystem {
   detachSibling(sibling: VfsIdentity): void {
     const lane = this.forgetSibling(sibling) ?? sibling;
     wakeVfsLaneLost(lane);
-    const detach = this.track(this.host.detachGuestLane(lane.laneId));
+    const detach = this.track(this.host.detachGuestLane(lane.laneId, { releasePin: true }));
     void detach.then(
       () => this.unpinLane(lane.pid, lane.laneId),
       () => {},
@@ -1219,7 +1352,10 @@ export class SharedFilesystem {
     for (const sibling of this.siblingLanes.get(identity.pid)?.values() ?? []) {
       wakeVfsLaneLost(sibling);
     }
-    void this.track(this.host.detachGuestLane(identity.laneId)).catch(() => {});
+    // Logical revocation fences RPCs without proving direct-plane I/O stopped (I1).
+    void this.track(this.host.detachGuestLane(identity.laneId, { releasePin: false })).catch(
+      () => {},
+    );
   }
 
   reap(identity: VfsIdentity): void {
@@ -1255,9 +1391,11 @@ export class SharedFilesystem {
     if (this.ownershipLost || this._state.status !== "ready") return;
     const detach = async () => {
       await Promise.all(
-        Array.from(siblings, (sibling) => this.host.detachGuestLane(sibling.laneId)),
+        Array.from(siblings, (sibling) =>
+          this.host.detachGuestLane(sibling.laneId, { releasePin: true }),
+        ),
       );
-      await this.host.detachGuestLane(identity.laneId);
+      await this.host.detachGuestLane(identity.laneId, { releasePin: true });
       await this.host.exitProcess(identity.pid);
     };
     await this.released(this.kernelReleasing(identity.pid, detach()));
@@ -1491,6 +1629,7 @@ export class SharedFilesystem {
       this.kernelStopped = true;
       this.kernelRetirement.resolve();
       this.spareLanes.length = 0;
+      this.spareSlotTables.length = 0;
       this.chargedLanes.clear();
       unprovenKernelStops.delete(this);
       this.kernelExited();
@@ -1568,18 +1707,8 @@ export class SharedFilesystem {
   }
 
   /** Metadata for one path without reading file bytes; `undefined` when it does not exist. */
-  private async statOp(path: string, options: StatOptions): Promise<PathStat | undefined> {
-    await this.readyPromise;
-    const norm = absolutePath(path);
-    let stat: PathStat;
-    try {
-      stat = toPublicPathStat(await this.host.stat(norm, options.follow ?? true));
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
-      throw err;
-    }
-    if (stat.kind !== "symlink") return stat;
-    return { ...stat, target: await this.host.readlink(norm) };
+  private statOp(path: string, options: StatOptions): Promise<PathStat | undefined> {
+    return statFileOnHost(this.host, this.readyPromise, path, options.follow ?? true);
   }
 
   private async lookupOp(path: string): Promise<Entry | undefined> {
@@ -1613,31 +1742,8 @@ export class SharedFilesystem {
     await this.host.chmod(absolutePath(path), mode);
   }
 
-  private async readOp(path: string, options: ReadFileOptions): Promise<Uint8Array | undefined> {
-    if (
-      options.maxBytes !== undefined &&
-      (!Number.isInteger(options.maxBytes) || options.maxBytes < 0)
-    ) {
-      throw new RangeError(`maxBytes must be a non-negative integer, got ${options.maxBytes}`);
-    }
-    options.signal?.throwIfAborted();
-    await this.readyPromise;
-    options.signal?.throwIfAborted();
-    const norm = absolutePath(path);
-    try {
-      const bytes = await this.host.readFile(norm, options.maxBytes);
-      options.signal?.throwIfAborted();
-      return bytes;
-    } catch (err) {
-      if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
-        return undefined;
-      }
-      if (isVfsErrnoError(err) && err.errno === Errno.ERANGE && options.maxBytes !== undefined) {
-        const st = await this.statOp(norm, {});
-        throw new FileSizeLimitError(norm, st?.size ?? options.maxBytes + 1, options.maxBytes);
-      }
-      throw err;
-    }
+  private readOp(path: string, options: ReadFileOptions): Promise<Uint8Array | undefined> {
+    return readFileOnHost(this.host, this.readyPromise, path, options);
   }
 
   async readText(path: string, options: ReadFileOptions = {}): Promise<string | undefined> {
@@ -1705,45 +1811,12 @@ export class SharedFilesystem {
     });
   }
 
-  private async removeOp(path: string, condition?: RemoveCondition): Promise<boolean> {
-    if (
-      condition !== undefined &&
-      condition.ifContent !== undefined &&
-      !(condition.ifContent instanceof Uint8Array)
-    ) {
-      throw new TypeError("remove condition ifContent must be a Uint8Array");
-    }
-    const expected =
-      condition?.ifContent !== undefined ? new Uint8Array(condition.ifContent) : undefined;
-    await this.readyPromise;
-    const norm = absolutePath(path);
-    try {
-      await this.host.remove(norm, {
-        recursive: true,
-        ...(expected !== undefined ? { ifContent: expected } : {}),
-      });
-      return true;
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return false;
-      if (
-        isVfsErrnoError(err) &&
-        condition?.ifContent !== undefined &&
-        err.errno === Errno.EAGAIN
-      ) {
-        return false;
-      }
-      throw err;
-    }
+  private removeOp(path: string, condition?: RemoveCondition): Promise<boolean> {
+    return removePathOnHost(this.host, this.readyPromise, path, condition);
   }
 
-  private async moveOp(from: string, to: string): Promise<void> {
-    await this.readyPromise;
-    const dst = absolutePath(to);
-    const parent = parentDirOf(dst);
-    if (parent !== "/") {
-      await this.host.mkdir(parent, { recursive: true, mode: 0o755 });
-    }
-    await this.host.rename(absolutePath(from), dst);
+  private moveOp(from: string, to: string): Promise<void> {
+    return movePathOnHost(this.host, this.readyPromise, from, to);
   }
 
   flush(_path?: string): Promise<void> {
@@ -1893,34 +1966,7 @@ export class SharedFilesystem {
   }
 
   directoryHandle(path: string): Promise<DirectoryHandleLease> {
-    return this.admit(() => this.directoryOp(path));
-  }
-
-  private async directoryOp(path: string): Promise<DirectoryHandleLease> {
-    await this.readyPromise;
-    const target = path.startsWith("/") ? path : `/${path}`;
-    let opened: { readonly handle: number; readonly ino: number };
-    try {
-      opened = await this.host.openDirHandle(target);
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) {
-        throw new FilesystemError(44, `No such directory: ${path}`);
-      }
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOTDIR) {
-        throw new FilesystemError(54, `Not a directory: ${path}`);
-      }
-      throw err;
-    }
-    let released = false;
-    const host = this.host;
-    return {
-      handle: opened.handle,
-      release() {
-        if (released) return;
-        released = true;
-        void host.closeDirHandle(opened.handle).catch(() => {});
-      },
-    };
+    return this.admit(() => openDirectoryHandleOnHost(this.host, this.readyPromise, path));
   }
 
   watch(path: string, options: FilesystemWatchOptions = {}): FilesystemWatchHandle {

@@ -19,7 +19,7 @@ const boundaries: Readonly<Record<string, string>> = {
   "vfs/transport/supervisor.ts":
     "Fixed 68 KiB non-growable VFS SAB transport lane allocator bounded by maxLanes.",
   "vfs/runtime-bridge.ts":
-    "Fixed non-growable 68 KiB per-process VFS lane, shared 16 KiB ownerStates table, and 4 B revocation/section cells.",
+    "Fixed non-growable 68 KiB per-process VFS lane, 64 KiB per-context slot table, shared 16 KiB ownerStates table, and 4 B revocation/section cells.",
 };
 const roots = ["memory", "core", "vfs", "proc", "browser", "group", "link", "interrupt"];
 const nativeConstruction =
