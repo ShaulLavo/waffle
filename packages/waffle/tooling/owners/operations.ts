@@ -342,6 +342,34 @@ function encoderCallOpcodes(
   }));
 }
 
+/**
+ * Syntactic index of `expr.method(...)` calls keyed by `method` name on each parsed `ts.SourceFile`.
+ * Derived from the exact `ts.SourceFile` AST (matching `visitClientCalls` identically, including
+ * UTF-16LE sources and ambient receivers) so repeated `opcodeSenders` scans avoid re-walking
+ * every AST node across unchanged files.
+ */
+const propertyCallIndex = new WeakMap<
+  ts.SourceFile,
+  ReadonlyMap<string, readonly ts.CallExpression[]>
+>();
+
+function propertyCallsByName(
+  file: ts.SourceFile,
+): ReadonlyMap<string, readonly ts.CallExpression[]> {
+  const cached = propertyCallIndex.get(file);
+  if (cached) return cached;
+  const byName = new Map<string, ts.CallExpression[]>();
+  walkTs(file, (node) => {
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
+    const name = node.expression.name.text;
+    const bucket = byName.get(name);
+    if (bucket) bucket.push(node);
+    else byName.set(name, [node]);
+  });
+  propertyCallIndex.set(file, byName);
+  return byName;
+}
+
 function visitClientCalls(
   root: ts.Node,
   clientSymbol: ts.Symbol,
@@ -357,6 +385,28 @@ function visitClientCalls(
     if (!hasSymbol(recvType, clientSymbol)) return;
     onCall(node, methodName);
   });
+}
+
+function visitFileClientCalls(
+  file: ts.SourceFile,
+  clientSymbol: ts.Symbol,
+  methodNames: ReadonlySet<string>,
+  checker: ts.TypeChecker,
+  onCall: (call: ts.CallExpression, methodName: string) => void,
+): void {
+  const byName = propertyCallsByName(file);
+  const matched: ts.CallExpression[] = [];
+  for (const methodName of methodNames) {
+    const calls = byName.get(methodName);
+    if (calls) matched.push(...calls);
+  }
+  if (matched.length > 1) matched.sort((left, right) => left.pos - right.pos);
+  for (const call of matched) {
+    const expr = call.expression as ts.PropertyAccessExpression;
+    const recvType = checker.getTypeAtLocation(expr.expression);
+    if (!hasSymbol(recvType, clientSymbol)) continue;
+    onCall(call, expr.name.text);
+  }
 }
 
 function expandLiveClientMethods(
@@ -407,7 +457,7 @@ function opcodeSenders(
     if (relPath === row.senders[0]) continue;
     const file = sourceFile(program, relPath);
     if (!file) continue;
-    visitClientCalls(file, clientSymbol, methodNames, checker, (call, methodName) => {
+    visitFileClientCalls(file, clientSymbol, methodNames, checker, (call, methodName) => {
       live.add(methodName);
       external.push(
         ...encoderCallOpcodes(
@@ -621,7 +671,7 @@ function messageSenders(
   const sites: Site[] = [];
   for (const file of senderFiles) {
     walkTs(file, (node) => {
-      if (ts.isCallExpression(node))
+      if (ts.isCallExpression(node) && node.arguments.length > 0)
         collectCallMessageSenders(file, node, allowedDecls, declared, unionSymbol, checker, sites);
     });
   }

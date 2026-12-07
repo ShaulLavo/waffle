@@ -490,7 +490,57 @@ async function manifestWith(extraExports: Record<string, unknown>): Promise<stri
   return probeManifest;
 }
 
-/** The owners check with a seeded transport and a real manifest carrying `extraExports`. */
+/** Minimal valid owners map containing only one synthetic operation-set row. */
+async function minimalProbeMap(operationRow: string): Promise<string> {
+  const markdown = [
+    "## Parties",
+    "| Party | Files |",
+    "| --- | --- |",
+    "",
+    "## Owners",
+    "| Concept | Owner | Callers | State | Change |",
+    "| --- | --- | --- | --- | --- |",
+    "",
+    "## Changes",
+    "| Change | Effect |",
+    "| --- | --- |",
+    "",
+    "## Retired imports",
+    "| Entry | Names | Change |",
+    "| --- | --- | --- |",
+    "",
+    "## Retired import exemptions",
+    "| Importer | Entry | Names |",
+    "| --- | --- | --- |",
+    "",
+    "## Operation sets",
+    "| Operations | Declared | Senders | Handlers |",
+    "| --- | --- | --- | --- |",
+    operationRow,
+    "",
+    "## Known violations",
+    "| Violation | Change |",
+    "| --- | --- |",
+    "",
+    "## Operation violations",
+    "| Violation | Change |",
+    "| --- | --- |",
+    "",
+  ].join("\n");
+  await writeFile(ownersMap, markdown);
+  return ownersMap;
+}
+
+/** Writes a minimal manifest carrying only the synthetic probe's export conditions. */
+async function minimalManifest(exportsField: Record<string, unknown>): Promise<string> {
+  await writeFile(
+    probeManifest,
+    JSON.stringify({ name: "@waffle-os/runtime", type: "module", exports: exportsField }, null, 2),
+  );
+  return probeManifest;
+}
+
+/** The owners check with a seeded transport and a projected manifest carrying `extraExports`. */
 async function seedTransport(
   handler: string,
   caller: string,
@@ -501,10 +551,10 @@ async function seedTransport(
   await writeFile(join(transportSeed, "client.ts"), probeClient());
   await writeFile(join(transportSeed, "dispatch.ts"), handler);
   await writeFile(join(transportSeed, "caller.ts"), caller);
-  const map = await seededMap({
-    "Operation sets": `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
-  });
-  const manifest = await manifestWith(extraExports);
+  const map = await minimalProbeMap(
+    `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
+  );
+  const manifest = await minimalManifest(extraExports);
   return { mapPath: map, baseMapPath: map, manifestPath: manifest };
 }
 
@@ -579,14 +629,14 @@ async function opcodeProbes(): Promise<void> {
   await ownersMustFail(
     "a caller referenced only by a types-only export condition",
     await seedTransport(probeHandler(both), "export {};\n", {
-      "./probe-types-only": { types: `./${testingRel}`, bun: "./testing/filesystem.ts" },
+      "./probe-types-only": { types: `./${testingRel}`, bun: `./${seeded()}/caller.ts` },
     }),
     "handles ProbeOp.A with no production sender",
   );
   await ownersMustFail(
     "a caller under a shadowed export condition after default",
     await seedTransport(probeHandler(both), "export {};\n", {
-      "./probe-shadowed": { default: "./testing/filesystem.ts", bun: `./${testingRel}` },
+      "./probe-shadowed": { default: `./${seeded()}/caller.ts`, bun: `./${testingRel}` },
     }),
     "handles ProbeOp.A with no production sender",
   );
@@ -658,10 +708,10 @@ async function messageProbes(): Promise<void> {
       ])
       .join("\n"),
   );
-  const map = await seededMap({
-    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.send\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
-  });
-  const manifest = await manifestWith({ "./probe-post": `./${seeded()}/post.ts` });
+  const map = await minimalProbeMap(
+    `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.send\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
+  );
+  const manifest = await minimalManifest({ "./probe-post": `./${seeded()}/post.ts` });
   const messageOpts: CheckOwnersOptions = {
     mapPath: map,
     baseMapPath: map,
@@ -818,17 +868,17 @@ async function messageProbes(): Promise<void> {
     "ProbeMessage.b is declared",
   );
   await writeFile(receiveFile, fullReceiver);
-  const badSenderMap = await seededMap({
-    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.sends\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
-  });
+  const badSenderMap = await minimalProbeMap(
+    `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.sends\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,
+  );
   await ownersMustFail(
     "a misspelled outbound message sender symbol",
     { mapPath: badSenderMap, baseMapPath: badSenderMap, manifestPath: manifest },
     "outbound sender Sender.sends not found",
   );
-  const badHandlerMap = await seededMap({
-    "Operation sets": `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.send\` | \`${seeded()}/receive.ts\` \`Receiver.handles\` |`,
-  });
+  const badHandlerMap = await minimalProbeMap(
+    `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.send\` | \`${seeded()}/receive.ts\` \`Receiver.handles\` |`,
+  );
   await ownersMustFail(
     "a misspelled message entry dispatcher symbol",
     { mapPath: badHandlerMap, baseMapPath: badHandlerMap, manifestPath: manifest },
@@ -927,63 +977,82 @@ async function runtimeImportProbes(): Promise<void> {
   console.log("PASS quality probe: live runtime_shm Worker/Wasi namespace linking");
 }
 
-/** Executable import-table probes run in fresh subprocesses so Bun's module registry never goes stale. */
+/**
+ * Single-file import-table probes use unique filenames in-process with a minimal probe map;
+ * the re-exported helper positive/negative pair runs on the cold CLI path so Bun's module registry
+ * reloads the changed helper fresh.
+ */
 async function importProbes(): Promise<void> {
   await writeFile(join(transportSeed, "abi.md"), "- `probe_mod`: `a`, `b`\n");
-  const map = await seededMap({
-    "Operation sets": `| Probe imports | \`${seeded()}/abi.md\` \`probe_mod\` | \`${seeded()}/\` | \`${seeded()}/imports.ts\` \`probeImports\` |`,
-  });
   const table = "{ a: () => 0, b: () => 0 }";
-  const imports = join(transportSeed, "imports.ts");
-  await writeFile(imports, `export const probeImports: Record<string, () => number> = ${table};\n`);
-  await mustPass("one import table that matches its index", ownersCheck(map));
-  await writeFile(
-    imports,
-    `export const probeImports: Record<string, () => number> = ${table};\ndelete probeImports.b;\n`,
+  const emptyManifest = await minimalManifest({});
+  const inProcessImport = async (
+    fileName: string,
+    content: string,
+  ): Promise<CheckOwnersOptions> => {
+    await writeFile(join(transportSeed, fileName), content);
+    const map = await minimalProbeMap(
+      `| Probe imports | \`${seeded()}/abi.md\` \`probe_mod\` | \`${seeded()}/\` | \`${seeded()}/${fileName}\` \`probeImports\` |`,
+    );
+    return { mapPath: map, baseMapPath: map, manifestPath: emptyManifest };
+  };
+
+  await ownersMustPass(
+    "one import table that matches its index",
+    await inProcessImport(
+      "imports-1.ts",
+      `export const probeImports: Record<string, () => number> = ${table};\n`,
+    ),
   );
-  await mustFail(
+  await ownersMustFail(
     "an import key deleted after the table literal",
-    ownersCheck(map),
+    await inProcessImport(
+      "imports-2.ts",
+      `export const probeImports: Record<string, () => number> = ${table};\ndelete probeImports.b;\n`,
+    ),
     "probe_mod.b is declared",
   );
-  await writeFile(
-    imports,
-    `export const probeImports: Record<string, () => number> = ${table};\nconst alias = probeImports;\nalias.c = () => 0;\n`,
-  );
-  await mustFail(
+  await ownersMustFail(
     "an undocumented import key assigned through a local alias",
-    ownersCheck(map),
+    await inProcessImport(
+      "imports-3.ts",
+      `export const probeImports: Record<string, () => number> = ${table};\nconst alias = probeImports;\nalias.c = () => 0;\n`,
+    ),
     "handles probe_mod.c, which",
   );
-  await writeFile(
-    imports,
-    `export const probeImports: Record<string, () => number> = ${table};\nObject.assign(probeImports, { c: () => 0 });\n`,
-  );
-  await mustFail(
+  await ownersMustFail(
     "an undocumented import key added with Object.assign",
-    ownersCheck(map),
+    await inProcessImport(
+      "imports-4.ts",
+      `export const probeImports: Record<string, () => number> = ${table};\nObject.assign(probeImports, { c: () => 0 });\n`,
+    ),
     "handles probe_mod.c, which",
   );
-  await writeFile(
-    imports,
-    `export function bind(flag: boolean) {\n  const probeImports = flag ? ${table} : ${table};\n  return probeImports;\n}\n`,
-  );
-  await mustFail(
+  await ownersMustFail(
     "a second conditional import table in the same file",
-    ownersCheck(map),
+    await inProcessImport(
+      "imports-5.ts",
+      `export function bind(flag: boolean) {\n  const probeImports = flag ? ${table} : ${table};\n  return probeImports;\n}\n`,
+    ),
     "probe_mod.a is handled at",
   );
+
+  const cliMap = await minimalProbeMap(
+    `| Probe imports | \`${seeded()}/abi.md\` \`probe_mod\` | \`${seeded()}/\` | \`${seeded()}/imports.ts\` \`probeImports\` |`,
+  );
+  const cliArgs = ownersCheck(cliMap).concat(["--manifest", emptyManifest]);
+  const imports = join(transportSeed, "imports.ts");
   const tableFile = join(transportSeed, "table.ts");
   await writeFile(tableFile, `export const table: Record<string, () => number> = ${table};\n`);
   await writeFile(imports, 'export { table as probeImports } from "./table.ts";\n');
-  await mustPass("an import table re-exported from a helper module", ownersCheck(map));
+  await mustPass("an import table re-exported from a helper module", cliArgs);
   await writeFile(
     tableFile,
     "export const table: Record<string, () => number> = { a: () => 0 };\n",
   );
   await mustFail(
     "a changed table imported by an unchanged handler",
-    ownersCheck(map),
+    cliArgs,
     "probe_mod.b is declared",
   );
 }
@@ -1106,6 +1175,13 @@ async function extensionlessResolutionParityProbes(
     1,
     `loads vfs/worker/${extName}/index.ts`,
   );
+  await writeFile(extFile, "export type Target = number;\n");
+  await assertOwnersParity(
+    "byte-identical importer after re-adding sibling file target",
+    ownersOptions(extMap),
+    0,
+  );
+  await rm(extFile);
   await rm(kernelSeed);
 }
 
@@ -1135,10 +1211,10 @@ async function depResolutionAndManifestParityProbes(): Promise<void> {
     join(transportSeed, "caller.ts"),
     'import type { DepClient } from "probe-dep";\nexport function reach(client: DepClient): number {\n  return client.sendA() + client.sendB();\n}\n',
   );
-  const map = await seededMap({
-    "Operation sets": `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
-  });
-  const reachableManifest = await manifestWith({ "./probe-caller": `./${seeded()}/caller.ts` });
+  const map = await minimalProbeMap(
+    `| Probe | \`${seeded()}/operations.ts\` \`ProbeOp\` | \`${seeded()}/client.ts\` \`ProbeClient\` \`send\` | \`${seeded()}/dispatch.ts\` \`handle\` |`,
+  );
+  const reachableManifest = await minimalManifest({ "./probe-caller": `./${seeded()}/caller.ts` });
   await assertOwnersParity(
     "byte-identical importer with dep types -> ProbeClient",
     { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
@@ -1215,16 +1291,46 @@ async function depResolutionAndManifestParityProbes(): Promise<void> {
     { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
     0,
   );
-  const emptyManifest = await manifestWith({});
+
+  // Ambient-global receiver parity control: no import of client.ts in caller.ts.
+  await writeFile(
+    join(transportSeed, "ambient-global.d.ts"),
+    'import type { ProbeClient } from "./client.ts";\ndeclare global {\n  var qualityProbeGlobalClient: ProbeClient;\n}\nexport {};\n',
+  );
+  await writeFile(
+    join(transportSeed, "caller.ts"),
+    '/// <reference path="./ambient-global.d.ts" />\nexport function reach(): number {\n  return qualityProbeGlobalClient.sendA() + qualityProbeGlobalClient.sendB();\n}\n',
+  );
+  await assertOwnersParity(
+    "reachable caller with ambient global ProbeClient receiver",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    0,
+  );
+
+  // UTF-16LE BOM call-site parity control: the file containing the calls itself is UTF-16LE.
+  const utf16Caller =
+    'import type { ProbeClient } from "./client.ts";\nexport function reach(client: ProbeClient): number {\n  return client.sendA() + client.sendB();\n}\n';
+  await writeFile(
+    join(transportSeed, "caller.ts"),
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16Caller, "utf16le")]),
+  );
+  await assertOwnersParity(
+    "reachable caller call site encoded as UTF-16LE with BOM",
+    { mapPath: map, baseMapPath: map, manifestPath: reachableManifest },
+    0,
+  );
+
+  const emptyProbeManifest = await minimalManifest({});
   await assertOwnersParity(
     "changed manifest removing caller reachability",
-    { mapPath: map, baseMapPath: map, manifestPath: emptyManifest },
+    { mapPath: map, baseMapPath: map, manifestPath: emptyProbeManifest },
     1,
     "handles ProbeOp.A with no production sender",
   );
+  const fullManifest = await manifestWith({});
   await assertOwnersParity(
     "removed probe operation set",
-    { mapPath: realMap, baseMapPath: realMap, manifestPath: emptyManifest },
+    { mapPath: realMap, baseMapPath: realMap, manifestPath: fullManifest },
     0,
   );
 }

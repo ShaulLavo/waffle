@@ -1,14 +1,16 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
-import { startOwned } from "./owned-command.ts";
+import { confirmsRetirement, retireCommandGroup, startOwned } from "./owned-command.ts";
 
 export interface QualityStep {
   readonly gate: string;
   readonly command: readonly string[];
   readonly standardsNative: boolean;
   readonly isolateReportDir?: boolean;
+  /** Runs alone in its own serial phase after all preceding phases complete and drain. */
+  readonly exclusive?: boolean;
 }
 
 export interface RunQualityOptions {
@@ -17,6 +19,8 @@ export interface RunQualityOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly standardsBin?: string;
   readonly recordTimeoutMs?: number;
+  readonly concurrency?: number;
+  readonly signal?: AbortSignal;
   readonly stdout?: Pick<NodeJS.WriteStream, "write">;
   readonly stderr?: Pick<NodeJS.WriteStream, "write">;
 }
@@ -26,6 +30,7 @@ interface ResolvedOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly standardsBin: string;
   readonly recordTimeoutMs: number;
+  readonly concurrency: number;
   readonly stdout: Pick<NodeJS.WriteStream, "write">;
   readonly stderr: Pick<NodeJS.WriteStream, "write">;
 }
@@ -37,6 +42,8 @@ const MAX_TAIL_LINES = 30;
 const MAX_TAIL_CHARS = 2000;
 const MAX_SUMMARY_LINE_CHARS = 512;
 const DEFAULT_RECORD_TIMEOUT_MS = 15_000;
+const DEFAULT_CONCURRENCY = 6;
+const INTERRUPT_GRACE_MS = 2000;
 
 export const defaultSteps: readonly QualityStep[] = [
   { gate: "check:gpu-stream", command: ["bun", "run", "check:gpu-stream"], standardsNative: false },
@@ -61,6 +68,7 @@ export const defaultSteps: readonly QualityStep[] = [
     command: ["bun", "tooling/quality-probes.ts"],
     standardsNative: false,
     isolateReportDir: true,
+    exclusive: true,
   },
 ];
 
@@ -238,64 +246,117 @@ function stepEnv(step: QualityStep, baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessE
   return env;
 }
 
-function spawnExitCode(
-  command: string,
-  args: readonly string[],
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-): Promise<number> {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, { cwd, env, stdio: "inherit" });
-    let settled = false;
-    const finish = (code: number): void => {
-      if (settled) return;
-      settled = true;
-      resolve(code);
-    };
-    child.on("error", () => finish(1));
-    child.on("close", (code) => finish(code ?? 1));
-  });
+class BufferedOutput {
+  private readonly chunks: {
+    readonly stream: "stdout" | "stderr";
+    readonly data: Uint8Array | string;
+  }[] = [];
+
+  readonly stdout: Pick<NodeJS.WriteStream, "write"> = {
+    write: (data: Uint8Array | string): boolean => {
+      this.chunks.push({ stream: "stdout", data });
+      return true;
+    },
+  };
+
+  readonly stderr: Pick<NodeJS.WriteStream, "write"> = {
+    write: (data: Uint8Array | string): boolean => {
+      this.chunks.push({ stream: "stderr", data });
+      return true;
+    },
+  };
+
+  flushTo(
+    stdout: Pick<NodeJS.WriteStream, "write">,
+    stderr: Pick<NodeJS.WriteStream, "write">,
+  ): void {
+    for (const chunk of this.chunks) {
+      if (chunk.stream === "stdout") stdout.write(chunk.data);
+      else stderr.write(chunk.data);
+    }
+    this.chunks.length = 0;
+  }
 }
 
-function spawnStreaming(
+function signalProcess(pid: number, detached: boolean, signal: NodeJS.Signals): void {
+  try {
+    process.kill(detached ? -pid : pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+function spawnStep(
   step: QualityStep,
   options: ResolvedOptions,
-  capture: OutputCapture,
+  capture: OutputCapture | undefined,
+  signal: AbortSignal,
 ): Promise<number> {
   return new Promise((resolve) => {
     const command = step.command[0];
     if (!command) {
-      capture.pushError(`${step.gate}: empty command`);
+      capture?.pushError(`${step.gate}: empty command`);
       resolve(1);
       return;
     }
+    if (signal.aborted) {
+      resolve(1);
+      return;
+    }
+    const detached = confirmsRetirement();
     const child = spawn(command, step.command.slice(1), {
       cwd: options.cwd,
       env: stepEnv(step, options.env),
-      stdio: ["inherit", "pipe", "pipe"],
+      detached,
+      stdio: ["ignore", "pipe", "pipe"],
     });
     let settled = false;
+    let aborted = false;
+    let escalation: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => {
+      if (settled || aborted || child.pid === undefined) return;
+      aborted = true;
+      signalProcess(child.pid, detached, "SIGTERM");
+      escalation = setTimeout(() => {
+        if (child.pid !== undefined) signalProcess(child.pid, detached, "SIGKILL");
+      }, INTERRUPT_GRACE_MS);
+    };
     const finish = (code: number): void => {
       if (settled) return;
       settled = true;
-      capture.flush();
-      resolve(code);
+      clearTimeout(escalation);
+      signal.removeEventListener("abort", onAbort);
+      const pid = child.pid;
+      const done = (): void => {
+        capture?.flush();
+        resolve(aborted ? 1 : code);
+      };
+      if (aborted && detached && pid !== undefined) {
+        void retireCommandGroup(pid).then(done, done);
+        return;
+      }
+      done();
     };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
     child.stdout.on("data", (chunk: Uint8Array) => {
       options.stdout.write(chunk);
-      capture.pushStdout(chunk);
+      capture?.pushStdout(chunk);
     });
     child.stderr.on("data", (chunk: Uint8Array) => {
       options.stderr.write(chunk);
-      capture.pushStderr(chunk);
+      capture?.pushStderr(chunk);
     });
     child.on("error", (error: Error) => {
       const detail = `${step.gate}: ${error.message}`;
       options.stderr.write(`${detail}\n`);
-      capture.pushError(detail);
+      capture?.pushError(detail);
       finish(1);
     });
-    child.on("close", (code) => finish(code ?? 1));
+    child.on("close", (code, closeSignal) => {
+      const exitCode = closeSignal ? 128 + constants.signals[closeSignal] : (code ?? 1);
+      finish(exitCode);
+    });
   });
 }
 
@@ -321,6 +382,7 @@ async function recordCustomStep(
   durationMs: number,
   capture: OutputCapture,
   options: ResolvedOptions,
+  signal: AbortSignal,
 ): Promise<void> {
   const status = exitCode === 0 ? "pass" : "failed";
   const summary = capture.summarize(step.gate, exitCode);
@@ -352,6 +414,7 @@ async function recordCustomStep(
       cwd: options.cwd,
       env: options.env,
       timeoutMs: options.recordTimeoutMs,
+      signal,
     }).result;
     if (result.timedOut) {
       options.stderr.write(
@@ -372,19 +435,95 @@ async function recordCustomStep(
   }
 }
 
-function runInherited(step: QualityStep, options: ResolvedOptions): Promise<number> {
-  const command = step.command[0];
-  if (!command) return Promise.resolve(1);
-  return spawnExitCode(command, step.command.slice(1), options.cwd, stepEnv(step, options.env));
+interface StepOutcome {
+  readonly exitCode: number;
+  readonly buffer?: BufferedOutput;
 }
 
-async function runRecorded(step: QualityStep, options: ResolvedOptions): Promise<number> {
+async function runSingleStep(
+  step: QualityStep,
+  options: ResolvedOptions,
+  recording: boolean,
+  signal: AbortSignal,
+  buffered: boolean,
+): Promise<StepOutcome> {
+  const buffer = buffered ? new BufferedOutput() : undefined;
+  const stepOptions = buffer
+    ? { ...options, stdout: buffer.stdout, stderr: buffer.stderr }
+    : options;
+  if (!recording || step.standardsNative) {
+    const exitCode = await spawnStep(step, stepOptions, undefined, signal);
+    return { exitCode, buffer };
+  }
   const startedAt = Date.now();
   const capture = new OutputCapture();
-  const exitCode = await spawnStreaming(step, options, capture);
+  const exitCode = await spawnStep(step, stepOptions, capture, signal);
   const durationMs = Date.now() - startedAt;
-  await recordCustomStep(step, exitCode, durationMs, capture, options);
-  return exitCode;
+  if (!signal.aborted) {
+    await recordCustomStep(step, exitCode, durationMs, capture, stepOptions, signal);
+  }
+  return { exitCode, buffer };
+}
+
+function partitionPhases(steps: readonly QualityStep[]): QualityStep[][] {
+  const phases: QualityStep[][] = [];
+  let current: QualityStep[] = [];
+  for (const step of steps) {
+    if (step.exclusive) {
+      if (current.length > 0) {
+        phases.push(current);
+        current = [];
+      }
+      phases.push([step]);
+      continue;
+    }
+    current.push(step);
+  }
+  if (current.length > 0) phases.push(current);
+  return phases;
+}
+
+async function runPhase(
+  steps: readonly QualityStep[],
+  options: ResolvedOptions,
+  recording: boolean,
+  signal: AbortSignal,
+): Promise<number> {
+  const limit = Math.max(1, Math.min(options.concurrency, steps.length));
+  const buffered = limit > 1;
+  const outcomes: (StepOutcome | undefined)[] = Array.from({ length: steps.length });
+  let nextIndex = 0;
+  let nextFlush = 0;
+  let failed = false;
+
+  const flushReady = (): void => {
+    while (nextFlush < outcomes.length && outcomes[nextFlush] !== undefined) {
+      outcomes[nextFlush]!.buffer?.flushTo(options.stdout, options.stderr);
+      nextFlush += 1;
+    }
+  };
+
+  const worker = async (): Promise<void> => {
+    while (!failed && !signal.aborted && nextIndex < steps.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      const outcome = await runSingleStep(steps[index]!, options, recording, signal, buffered);
+      outcomes[index] = outcome;
+      if (outcome.exitCode !== 0) failed = true;
+      flushReady();
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  for (let index = nextFlush; index < outcomes.length; index += 1) {
+    outcomes[index]?.buffer?.flushTo(options.stdout, options.stderr);
+  }
+  const firstFailure = outcomes.find((outcome) => outcome !== undefined && outcome.exitCode !== 0);
+  return firstFailure?.exitCode ?? 0;
+}
+
+function interruptedExitCode(signal: NodeJS.Signals | undefined, fallback: number): number {
+  return signal !== undefined ? 128 + constants.signals[signal] : fallback;
 }
 
 export async function runQualitySteps(options: RunQualityOptions = {}): Promise<number> {
@@ -393,19 +532,40 @@ export async function runQualitySteps(options: RunQualityOptions = {}): Promise<
     env: options.env ?? process.env,
     standardsBin: options.standardsBin ?? defaultStandardsBin,
     recordTimeoutMs: options.recordTimeoutMs ?? DEFAULT_RECORD_TIMEOUT_MS,
+    concurrency: options.concurrency ?? DEFAULT_CONCURRENCY,
     stdout: options.stdout ?? process.stdout,
     stderr: options.stderr ?? process.stderr,
   };
   const stepList = options.steps ?? defaultSteps;
   const recording = Boolean(resolved.env.STANDARDS_REPORT_DIR?.trim());
-  for (const step of stepList) {
-    const exitCode =
-      recording && !step.standardsNative
-        ? await runRecorded(step, resolved)
-        : await runInherited(step, resolved);
-    if (exitCode !== 0) return exitCode;
+  const controller = new AbortController();
+  let interruptedSignal: NodeJS.Signals | undefined;
+  const onInt = (): void => {
+    interruptedSignal ??= "SIGINT";
+    controller.abort();
+  };
+  const onTerm = (): void => {
+    interruptedSignal ??= "SIGTERM";
+    controller.abort();
+  };
+  const onExternalAbort = (): void => controller.abort();
+  process.on("SIGINT", onInt);
+  process.on("SIGTERM", onTerm);
+  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+  if (options.signal?.aborted) controller.abort();
+
+  try {
+    for (const phase of partitionPhases(stepList)) {
+      if (controller.signal.aborted) break;
+      const exitCode = await runPhase(phase, resolved, recording, controller.signal);
+      if (exitCode !== 0) return interruptedExitCode(interruptedSignal, exitCode);
+    }
+    return interruptedExitCode(interruptedSignal, controller.signal.aborted ? 1 : 0);
+  } finally {
+    process.removeListener("SIGINT", onInt);
+    process.removeListener("SIGTERM", onTerm);
+    options.signal?.removeEventListener("abort", onExternalAbort);
   }
-  return 0;
 }
 
 if (import.meta.main) {
