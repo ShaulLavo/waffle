@@ -16,7 +16,6 @@ import {
   type ProcessKind,
   ProcessErrno,
   ProcessError,
-  Signal,
   type ProcessExit,
   type JobLifetime,
 } from "./types.js";
@@ -24,7 +23,6 @@ import {
   initializeSpawnSignals,
   requestSignal,
   signalMask,
-  terminateSignal,
   type SignalTransport,
 } from "./signals.js";
 import {
@@ -36,7 +34,6 @@ import {
   atomicsStore,
   BigInt64ArrayConstructor,
   Int32ArrayConstructor,
-  NumberConstructor,
   Uint32ArrayConstructor,
   cryptoGetRandomValues,
   typedArraySet,
@@ -73,9 +70,7 @@ const PROCESS_PGID = PROCESS_ID + 4;
 const PROCESS_SID = PROCESS_ID + 5;
 // Set to 1 by proc/owner/ when exec-commit succeeds; zeroed automatically on row reuse.
 const PROCESS_EXEC_COMMITTED = PROCESS_ID + 6;
-// Non-zero terminating signal once this row enters process-wide fatal retirement; zeroed on reuse.
-const PROCESS_FATAL_SIGNAL = PROCESS_ID + 7;
-const PROCESS_WORDS = PROCESS_ID + 8;
+const PROCESS_WORDS = PROCESS_ID + 7;
 const JOB_WORDS = 10;
 const INTENT_STEP = 0x100000000n;
 
@@ -362,10 +357,6 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     /** Set to 1 by proc/owner/ on exec-commit; cleared on row publication/reuse. */
     get execCommitted() {
       return liveCells(raw, pid, PROCESS_EXEC_COMMITTED);
-    },
-    /** Non-zero terminating signal once this row enters process-wide fatal retirement. */
-    get fatalSignal() {
-      return liveCells(raw, pid, PROCESS_FATAL_SIGNAL);
     },
     job,
     jobSlot,
@@ -885,81 +876,6 @@ export function reserveDirectoryProcess(
   }
 }
 
-/** Record that `handle` entered process-wide fatal retirement before scanning siblings. */
-export function markDirectoryFatalSignal(handle: DirectoryHandle, signal: number): void {
-  try {
-    controlCas(directoryState(handle).fatalSignal, 0, 0, signal);
-  } catch (error) {
-    rethrowUnlessCollected(error);
-  }
-}
-/** Inspect logical process fatal-retirement state and leader liveness in one directory scan. */
-export function directoryLogicalFatalState(
-  directory: SharedArrayBuffer,
-  logicalPid: number,
-  excludePid = 0,
-): { readonly fatal: number; readonly liveLeader: boolean } {
-  const members = directoryLogicalMembers(directory, logicalPid);
-  let liveLeader = false;
-  for (let index = 0; index < members.length; index++) {
-    const member = members[index]!;
-    if (member.pid === excludePid) continue;
-    try {
-      const fatal = controlLoad(member.fatalSignal);
-      if (fatal !== 0) return { fatal, liveLeader: false };
-      if (member.processKind !== "process") continue;
-      const outcome = readOutcome(member.signals.outcome);
-      if (outcome === null) liveLeader = true;
-      else if (outcome.kind === "signaled") return { fatal: outcome.code, liveLeader: false };
-    } catch (error) {
-      rethrowUnlessCollected(error);
-    }
-  }
-  return { fatal: 0, liveLeader };
-}
-function collectedParentSignal(handle: DirectoryHandle): number | undefined {
-  const raw = row(handle.directory, handle.slot);
-  const before = atomicsLoad(raw, 0);
-  if (NumberConstructor(before >> 32n) !== handle.pid) return undefined;
-  const encoded = atomicsLoad(raw, 5);
-  if (atomicsLoad(raw, 0) !== before || (encoded & 3n) === 0n) return undefined;
-  return (encoded & 3n) === 2n ? NumberConstructor(encoded >> 3n) : 0;
-}
-function parentFatalSignal(
-  handle: DirectoryHandle,
-  parent: DirectoryCaller,
-  liveLeader: boolean,
-): number {
-  if (!parent) return 0;
-  let signal = 0;
-  try {
-    const outcome = readOutcome(parent.signals.outcome);
-    signal = outcome?.kind === "signaled" ? outcome.code : 0;
-  } catch (error) {
-    rethrowUnlessCollected(error);
-    const collected = collectedParentSignal(handle);
-    signal = collected === undefined ? Signal.SIGKILL : collected;
-  }
-  if (signal === 0) return 0;
-  return parent.processKind === "process" || !liveLeader ? signal : 0;
-}
-function reconcilePublishedThread(
-  handle: DirectoryHandle,
-  parent: DirectoryCaller,
-  logicalPid: number,
-  published: DirectoryHandle,
-): void {
-  const state = directoryLogicalFatalState(handle.directory, logicalPid, published.pid);
-  const fatal = state.fatal || parentFatalSignal(handle, parent, state.liveLeader);
-  if (fatal === 0) return;
-  try {
-    terminateSignal(directoryState(published).signals, fatal);
-    wakeDirectory(handle.directory);
-  } catch (error) {
-    rethrowUnlessCollected(error);
-  }
-}
-
 export interface DirectoryMembership {
   readonly pgid: number;
   readonly sid: number;
@@ -1075,15 +991,7 @@ function reserveDirectoryProcessIntent(
     // No fallible allocation remains once other workers can join the published job.
     if (created) atomicsStore(created.raw, 0, packedControl(job, 1));
     atomicsStore(raw, 0, packedControl(pid, 1));
-    const published = {
-      kind: "directory" as const,
-      directory: handle.directory,
-      slot: reserved.slot,
-      pid,
-      lifetime,
-    };
-    if (kind === "thread") reconcilePublishedThread(handle, parent, processIdentity.pid, published);
-    return published;
+    return { kind: "directory", directory: handle.directory, slot: reserved.slot, pid, lifetime };
   } catch (error) {
     if (reserved) atomicsCompareExchange(reserved.raw, 0, packedControl(pid, 2), 0n);
     if (created) atomicsCompareExchange(created.raw, 0, packedControl(job, 2), 0n);

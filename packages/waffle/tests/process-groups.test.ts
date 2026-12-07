@@ -9,10 +9,7 @@ import {
   confirmDirectoryProcess,
   directoryMembershipSequence,
   directorySlots,
-  directoryState,
-  markDirectoryFatalSignal,
   readDirectoryMembership,
-  reserveDirectorySpawn,
   returnDirectoryProcess,
 } from "../proc/directory.js";
 import { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.js";
@@ -1196,58 +1193,63 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
   expect(terminated).not.toContain(liveThreadB);
 });
 
-test("row-local thread kill does not poison later thread publication after leader exits normally, while no-leader fatal retirement does", async () => {
-  const tree = createProcessTree();
-  const root = tree.root.pid;
-  const leader = await tree.spawn(root, { pgroup: 0 });
-  const thread1 = await tree.spawn(leader, { processKind: "thread", job: -1 });
-  const thread2 = await tree.spawn(leader, { processKind: "thread", job: -1 });
-  const leaderTransport = tree.transport(leader);
-  const thread1Transport = tree.transport(thread1);
-  const thread2Transport = tree.transport(thread2);
+function workerSpawnSpec(processKind?: "process" | "thread"): SpawnRequest {
+  return {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    ...(processKind ? { processKind } : {}),
+    fds: [],
+  };
+}
 
-  // Row-local kill of thread1 while leader is live leaves fatalSignal unset (0).
-  claimOutcome(workerProcessState(thread1Transport).signals.outcome, {
-    kind: "signaled",
-    code: SIGKILL,
+test("row-local thread kill does not poison later thread starts after leader exits normally, while no-leader fatal retirement does", async () => {
+  const launched: number[] = [];
+  const registry = new ExecutableRegistry();
+  const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  registry.register("/bin/worker", { module: emptyModule, adapter: "test" });
+  const supervisor = new ProcessSupervisor({
+    registry,
+    launch: (context) => {
+      launched.push(context.pid);
+      return { terminate() {} };
+    },
   });
-  expect(controlLoad(workerProcessState(thread1Transport).fatalSignal)).toBe(0);
+  cleanup.push(() => supervisor.dispose());
+  const supRoot = supervisor.createRoot();
 
-  // Leader then exits normally; thread2 publishing thread3 must NOT be falsely signaled.
-  claimOutcome(workerProcessState(leaderTransport).signals.outcome, { kind: "exited", code: 0 });
-  const thread3Handle = reserveDirectorySpawn(
-    thread2Transport,
-    9201,
-    9301,
-    thread2,
-    undefined,
-    false,
-    "independent",
-    "thread",
-    { pgid: leader, sid: root },
-  );
-  expect(readOutcome(directoryState(thread3Handle).signals.outcome)).toBeNull();
+  const main = supervisor.spawn(supRoot, workerSpawnSpec());
+  await supervisor.start(main);
+  const threadA = supervisor.spawn(main, workerSpawnSpec("thread"));
+  const threadB = supervisor.spawn(main, workerSpawnSpec("thread"));
+  await supervisor.start(threadA);
+  await supervisor.start(threadB);
 
-  // When thread2 enters process-wide fatal retirement with no live leader, a racing publication
-  // after thread2's scan immediately receives the fatal signal.
-  claimOutcome(workerProcessState(thread2Transport).signals.outcome, {
-    kind: "signaled",
-    code: SIGTERM,
+  // Row-local kill of threadA while main is live must NOT record a logical-process fatal signal.
+  supervisor.kill(threadA, SIGKILL);
+  expect(readOutcome(supervisor.get(main)!.outcome)).toBeNull();
+
+  // Main then exits normally; threadB spawning threadC must launch normally.
+  supervisor.exit(main, 0);
+  const threadC = supervisor.spawn(threadB, workerSpawnSpec("thread"));
+  await supervisor.start(threadC);
+  expect(launched).toContain(threadC);
+  expect(readOutcome(supervisor.get(threadC)!.outcome)).toBeNull();
+
+  // When threadB takes fatal SIGTERM with no live leader, a pre-reserved threadD must NOT launch
+  // and receives the exact SIGTERM outcome.
+  const threadD = supervisor.reserveSpawn(threadC, workerSpawnSpec("thread"));
+  const threadDExits: { readonly pid: number; readonly result: unknown }[] = [];
+  const offExit = supervisor.onChildExit((event) => {
+    if (event.pid === threadD) threadDExits.push(event);
   });
-  markDirectoryFatalSignal(thread2Transport, SIGTERM);
-  const thread4Handle = reserveDirectorySpawn(
-    thread3Handle,
-    9202,
-    9302,
-    thread3Handle.pid,
-    undefined,
-    false,
-    "independent",
-    "thread",
-    { pgid: leader, sid: root },
-  );
-  expect(readOutcome(directoryState(thread4Handle).signals.outcome)).toMatchObject({
-    kind: "signaled",
-    code: SIGTERM,
-  });
+  cleanup.push(offExit);
+  supervisor.defaultSignal(threadB, SIGTERM);
+  await supervisor.start(threadD);
+  expect(launched).not.toContain(threadD);
+  expect(threadDExits).toMatchObject([
+    { pid: threadD, result: { kind: "signaled", code: SIGTERM } },
+  ]);
 });

@@ -2,8 +2,8 @@ import { controlLoad } from "./control.js";
 import {
   directoryHasProcessSibling,
   directoryLogicalMembers,
+  idleDirectoryAdmission,
   isCollectedProcess,
-  markDirectoryFatalSignal,
 } from "./directory.js";
 import { claimOutcome, readOutcome, startStatus, type OutcomeWord } from "./outcome.js";
 import type { CommandPrograms } from "./registry.js";
@@ -113,6 +113,12 @@ export class ProcessRetirement {
   private readonly startListeners = new Map<number, Set<() => void>>();
   /** Per-process cleanup fences registered before exit publication (e.g. failed admission rollback). */
   private readonly processQuiescence = new Map<number, Promise<void>>();
+  /** Process-wide fatal signal for each retired logical PID, kept across row collection and slot
+   * reuse until consumers retire and directory admission is idle. */
+  private readonly fatalLogicalSignals = new Map<
+    number,
+    { readonly signal: number; readonly directory: SharedArrayBuffer | undefined }
+  >();
 
   constructor(
     private readonly table: ProcessTable,
@@ -226,11 +232,19 @@ export class ProcessRetirement {
   cancelStartupDrains(): void {
     for (const cancel of Array.from(this.startupDrains.values())) cancel();
   }
+  fatalLogicalSignal(logicalPid: number): number | undefined {
+    return this.fatalLogicalSignals.get(logicalPid)?.signal;
+  }
+  clearLogicalFatal(logicalPid: number): void {
+    this.fatalLogicalSignals.delete(logicalPid);
+    this.pruneFatalLogicalSignals();
+  }
   clearLogicalListeners(): void {
     this.listeners.clear();
     this.quiescentListeners.clear();
     this.jobListeners.clear();
     this.startListeners.clear();
+    this.fatalLogicalSignals.clear();
   }
   notifyStart(pid: number): void {
     const listeners = this.startListeners.get(pid);
@@ -491,17 +505,13 @@ export class ProcessRetirement {
   private terminateLogicalSiblings(record: ProcessRecord, signal: number): ProcessRecord[] {
     const directory =
       record.observation.kind === "directory" ? record.observation.directory : undefined;
-    const preMarkMembers = directory
-      ? directoryLogicalMembers(directory, record.processIdentity.pid)
-      : [];
-    if (this.hasLiveProcessLeader(record, preMarkMembers)) return [];
-    // Publish fatalSignal before scanning siblings so any thread publishing concurrently
-    // either appears in this scan or observes fatalSignal right after its phase-1 store.
-    if (record.observation.kind === "directory")
-      markDirectoryFatalSignal(record.observation, signal);
     const directoryMembers = directory
       ? directoryLogicalMembers(directory, record.processIdentity.pid)
       : [];
+    if (this.hasLiveProcessLeader(record, directoryMembers)) return [];
+    if (!this.fatalLogicalSignals.has(record.processIdentity.pid)) {
+      this.fatalLogicalSignals.set(record.processIdentity.pid, { signal, directory });
+    }
     const siblings: ProcessRecord[] = [];
     for (const candidate of this.table.values()) {
       if (
@@ -627,11 +637,30 @@ export class ProcessRetirement {
    * ones, and page shutdown only stops still pending. Dropping the record here lets a
    * long-lived job's finished members (and their transferred pipe buffers) be collected at
    * reap instead of when the whole job ends. External roots and failed stops stay tracked. */
+  private hasLogicalConsumer(logicalPid: number): boolean {
+    for (const record of this.table.values()) {
+      if (record.processIdentity.pid === logicalPid) return true;
+    }
+    for (const records of this.consumers.values()) {
+      for (const record of records) {
+        if (record.processIdentity.pid === logicalPid) return true;
+      }
+    }
+    return false;
+  }
+  private pruneFatalLogicalSignals(): void {
+    if (this.fatalLogicalSignals.size === 0) return;
+    for (const [logicalPid, entry] of Array.from(this.fatalLogicalSignals)) {
+      if (this.hasLogicalConsumer(logicalPid)) continue;
+      if (entry.directory && idleDirectoryAdmission(entry.directory) === undefined) continue;
+      this.fatalLogicalSignals.delete(logicalPid);
+    }
+  }
   private releaseRetiredConsumer(record: ProcessRecord): void {
     if (record.retirement?.kind !== "complete") return;
     const consumers = this.consumers.get(record.job);
-    if (!consumers?.delete(record) || consumers.size !== 0) return;
-    this.consumers.delete(record.job);
+    if (consumers?.delete(record) && consumers.size === 0) this.consumers.delete(record.job);
+    this.pruneFatalLogicalSignals();
   }
   private notifyRetirement(job: number): void {
     for (const listener of this.retireListeners) this.host.safely(() => listener(job));

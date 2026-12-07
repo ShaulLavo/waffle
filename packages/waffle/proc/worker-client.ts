@@ -63,7 +63,6 @@ import { MAX_ACCESS_REQUESTS } from "./access.js";
 import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
   createDirectory,
-  directoryLogicalFatalState,
   directoryLogicalMembers,
   directoryMembershipEligible,
   directoryState,
@@ -75,7 +74,6 @@ import {
   probeDirectoryLogicalPid,
   directoryControls,
   isCollectedProcess,
-  markDirectoryFatalSignal,
   readDirectoryMembership,
   reserveDirectoryProcess,
   confirmDirectoryProcess,
@@ -1422,7 +1420,7 @@ export class WorkerProcessClient {
     }
     const siblings =
       winner.kind === "signaled"
-        ? terminateDirectorySiblings(transport, logicalPid, processKind, winner.code)
+        ? terminateDirectorySiblings(transport.directory, logicalPid, pid, processKind, winner.code)
         : [];
     settleDirectoryJobLifetimes(transport.directory);
     this.retireAccesses();
@@ -1538,26 +1536,33 @@ export class WorkerProcessClient {
 }
 
 function terminateDirectorySiblings(
-  self: WorkerProcessTransport,
+  directory: SharedArrayBuffer,
   logicalPid: number,
+  excludePid: number,
   selfKind: ProcessKind,
   signal: number,
 ): number[] {
-  if (
-    selfKind === "thread" &&
-    directoryLogicalFatalState(self.directory, logicalPid, self.pid).liveLeader
-  )
-    return [];
-  // Publish fatalSignal before scanning siblings so racing thread publications observe it.
-  markDirectoryFatalSignal(self, signal);
-  const members = directoryLogicalMembers(self.directory, logicalPid);
-  const signaled: number[] = [];
+  const members = directoryLogicalMembers(directory, logicalPid);
+  const targets: ReturnType<typeof directoryState>[] = [];
   for (let index = 0; index < members.length; index++) {
     const member = members[index]!;
-    if (member.pid === self.pid) continue;
+    if (member.pid === excludePid) continue;
+    let settled: ProcessExit | null;
     try {
-      if (readOutcome(member.signals.outcome) === null && terminateSignal(member.signals, signal))
-        arrayAppend(signaled, member.pid);
+      settled = readOutcome(member.signals.outcome);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+      continue;
+    }
+    if (settled !== null) continue;
+    if (selfKind === "thread" && member.processKind === "process") return [];
+    arrayAppend(targets, member);
+  }
+  const signaled: number[] = [];
+  for (let index = 0; index < targets.length; index++) {
+    const target = targets[index]!;
+    try {
+      if (terminateSignal(target.signals, signal)) arrayAppend(signaled, target.pid);
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }

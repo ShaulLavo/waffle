@@ -1,6 +1,5 @@
 import { admitProcessObservation, captureNativeReturn } from "./observation.js";
 import {
-  directoryLogicalFatalState,
   directoryState,
   peekDirectoryJob,
   peekDirectoryProcess,
@@ -523,6 +522,7 @@ export class ProcessSupervisor {
       options.outcome instanceof OutcomeCell,
     );
     this.retirement.trackConsumer(this.table.require(pid));
+    this.retirement.clearLogicalFatal(pid);
     return pid;
   }
   reserveSpawn(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation = {}): number {
@@ -648,7 +648,13 @@ export class ProcessSupervisor {
         },
         admitted,
       );
-      this.retirement.trackConsumer(this.table.require(pid));
+      const inserted = this.table.require(pid);
+      this.retirement.trackConsumer(inserted);
+      if (processKind === "process") this.retirement.clearLogicalFatal(processIdentity.pid);
+      else {
+        const fatal = this.retirement.fatalLogicalSignal(processIdentity.pid);
+        if (fatal !== undefined) terminateSignal(inserted, fatal);
+      }
     } catch (error) {
       this.disposeDescriptors(descriptors);
       if (createdJob) this.table.removeEmptyJob(job);
@@ -792,13 +798,9 @@ export class ProcessSupervisor {
       this.retirement.finish(pid, settled);
       return Promise.resolve();
     }
-    if (record.processKind === "thread" && record.observation.kind === "directory") {
-      const { fatal } = directoryLogicalFatalState(
-        record.observation.directory,
-        record.processIdentity.pid,
-        pid,
-      );
-      if (fatal !== 0) {
+    if (record.processKind === "thread") {
+      const fatal = this.retirement.fatalLogicalSignal(record.processIdentity.pid);
+      if (fatal !== undefined) {
         terminateSignal(record, fatal);
         this.retirement.finish(
           pid,

@@ -777,6 +777,9 @@ export class WorkerProcessBroker {
     if (gate) return gate;
     const state = workerProcessState(transport);
     const supervisor = this.supervisor!;
+    // Reconcile pending guest-side fatal outcomes before reserving an admitted thread so
+    // process-wide retirement is recorded in fatalLogicalSignals before start() runs.
+    this.pump();
     let codec: WorkerDescriptorCodec | undefined;
     let reason: ProcessAdmissionEvent["reason"] = "admission-failed";
     try {
