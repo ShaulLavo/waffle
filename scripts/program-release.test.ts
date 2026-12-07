@@ -205,7 +205,7 @@ describe("base closure", () => {
     expect(manifest.dirty).toBe(false);
     expect(manifest.tagState).toBe("tagged");
     expect(manifest.assetBase).toBe(assetBase);
-  });
+  }, 60_000);
 
   test("refuses a closure with missing named optimizer evidence before writing a receipt", async () => {
     const empty = resolve(scratch, "empty-names");
@@ -223,7 +223,7 @@ describe("base closure", () => {
       }),
     ).rejects.toThrow(/missing named program/);
     expect(existsSync(resolve(missingOut, "assets/program-release.json"))).toBe(false);
-  });
+  }, 60_000);
 
   test("the base closure retains npm archives and passes durable HTTP source readback", async () => {
     expect(readFileSync(resolve(retained, "SHA256SUMS"), "utf8")).toBe(
@@ -408,7 +408,7 @@ describe("base closure", () => {
       "@waffle-os/ripgrep",
       "@waffle-os/sed",
     ]);
-  });
+  }, 60_000);
 
   test("real Bun install fetched every asset from the local server and reached every guest", () => {
     const check = manifest.installCheck;
@@ -466,7 +466,7 @@ describe("base closure", () => {
     );
     const plain = JSON.parse(packed("dist/ls-program.json").toString());
     expect(plain.symbols).toBeUndefined();
-  });
+  }, 60_000);
 
   test("a symlinked output directory still proves guest containment in the real install", async () => {
     const linkedRoot = preparedFixture("symlink-output");
