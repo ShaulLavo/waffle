@@ -85,16 +85,16 @@ export const SlotAccess = {
   LOCK: 1 << 17,
 } as const;
 
-// Bit positions mirror `FD_RIGHT_*` in `vfs/kernel/ofd.ts` without introducing an import cycle.
-const RIGHT_BIT_READ = 1n << 0n;
-const RIGHT_BIT_WRITE = 1n << 1n;
-const RIGHT_BIT_SEEK = 1n << 2n;
-const RIGHT_BIT_STAT = 1n << 3n;
-const RIGHT_BIT_SYNC = 1n << 4n;
-const RIGHT_BIT_LOCK = 1n << 5n;
-const RIGHT_BIT_IOCTL = 1n << 6n;
-const RIGHT_BIT_POLL = 1n << 7n;
-const RIGHT_BIT_SOCK = 1n << 8n;
+/** Canonical kernel descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
+export const FD_RIGHT_READ = 1n << 0n;
+export const FD_RIGHT_WRITE = 1n << 1n;
+export const FD_RIGHT_SEEK = 1n << 2n;
+export const FD_RIGHT_STAT = 1n << 3n;
+export const FD_RIGHT_SYNC = 1n << 4n;
+export const FD_RIGHT_LOCK = 1n << 5n;
+export const FD_RIGHT_IOCTL = 1n << 6n;
+export const FD_RIGHT_POLL = 1n << 7n;
+export const FD_RIGHT_SOCK = 1n << 8n;
 
 const DEFAULT_PIN_POLL_MS = 2;
 const DEFAULT_SEQLOCK_MAX_RETRIES = 1024;
@@ -118,15 +118,15 @@ export interface SharedSlotSnapshot extends SharedSlotEntry {
 /** Map canonical `FD_RIGHT_*` bitmask into `SLOT_FLAGS` direct-plane `SlotAccess` bits. */
 export function rightsToSlotAccess(rights: bigint): number {
   let access: number = SlotAccess.DUP;
-  if ((rights & RIGHT_BIT_READ) !== 0n) access |= SlotAccess.READ;
-  if ((rights & RIGHT_BIT_WRITE) !== 0n) access |= SlotAccess.WRITE;
-  if ((rights & RIGHT_BIT_SEEK) !== 0n) access |= SlotAccess.SEEK;
-  if ((rights & RIGHT_BIT_STAT) !== 0n) access |= SlotAccess.STAT;
-  if ((rights & RIGHT_BIT_SYNC) !== 0n) access |= SlotAccess.SYNC;
-  if ((rights & RIGHT_BIT_LOCK) !== 0n) access |= SlotAccess.LOCK;
-  if ((rights & RIGHT_BIT_IOCTL) !== 0n) access |= SlotAccess.IOCTL;
-  if ((rights & RIGHT_BIT_POLL) !== 0n) access |= SlotAccess.POLL;
-  if ((rights & RIGHT_BIT_SOCK) !== 0n) access |= SlotAccess.CONNECT;
+  if ((rights & FD_RIGHT_READ) !== 0n) access |= SlotAccess.READ;
+  if ((rights & FD_RIGHT_WRITE) !== 0n) access |= SlotAccess.WRITE;
+  if ((rights & FD_RIGHT_SEEK) !== 0n) access |= SlotAccess.SEEK;
+  if ((rights & FD_RIGHT_STAT) !== 0n) access |= SlotAccess.STAT;
+  if ((rights & FD_RIGHT_SYNC) !== 0n) access |= SlotAccess.SYNC;
+  if ((rights & FD_RIGHT_LOCK) !== 0n) access |= SlotAccess.LOCK;
+  if ((rights & FD_RIGHT_IOCTL) !== 0n) access |= SlotAccess.IOCTL;
+  if ((rights & FD_RIGHT_POLL) !== 0n) access |= SlotAccess.POLL;
+  if ((rights & FD_RIGHT_SOCK) !== 0n) access |= SlotAccess.CONNECT;
   return access;
 }
 

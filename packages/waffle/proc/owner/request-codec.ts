@@ -21,6 +21,8 @@ import {
   typedArrayBuffer,
   Uint8ArrayConstructor,
 } from "../intrinsics.ts";
+import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js";
+import type { OpenOptions } from "../../vfs/types.js";
 import { ProcessErrno, ProcessError, type JobLifetime, type ProcessKind } from "../types.js";
 import {
   isPlainObject,
@@ -65,6 +67,10 @@ export interface OwnerRequestBody {
   readonly resources: WireResource[];
   /** The executor's launch data travels in the attachment. */
   readonly launchData: boolean;
+  /** Optional ordered `posix_spawn` file actions staged via `STAGE_CONTEXT` (I6). */
+  readonly stageActions?: readonly StageFileAction[];
+  /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
+  readonly stagePreopens?: readonly StagePreopenSpec[];
 }
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
@@ -75,8 +81,54 @@ const FLAG_JOB_LIFETIME = 2;
 const FLAG_WORKER = 4;
 const FLAG_CGROUP = 8;
 const FLAG_LAUNCH_DATA = 16;
-const FLAGS = FLAG_PROCESS_KIND | FLAG_JOB_LIFETIME | FLAG_WORKER | FLAG_CGROUP | FLAG_LAUNCH_DATA;
+const FLAG_STAGE_ACTIONS = 32;
+const FLAG_STAGE_PREOPENS = 64;
+const FLAGS =
+  FLAG_PROCESS_KIND |
+  FLAG_JOB_LIFETIME |
+  FLAG_WORKER |
+  FLAG_CGROUP |
+  FLAG_LAUNCH_DATA |
+  FLAG_STAGE_ACTIONS |
+  FLAG_STAGE_PREOPENS;
 const FLAG_PREOPEN = 1;
+
+const ACTION_OPEN = 1;
+const ACTION_CLOSE = 2;
+const ACTION_DUP2 = 3;
+const ACTION_CHDIR = 4;
+const ACTION_FCHDIR = 5;
+const ACTION_CLOSEFROM = 6;
+
+const OPEN_CREATE = 1;
+const OPEN_EXCLUSIVE = 2;
+const OPEN_TRUNCATE = 4;
+const OPEN_APPEND = 8;
+const OPEN_SYNC = 16;
+const OPEN_NOFOLLOW = 32;
+const OPEN_DIRECTORY = 64;
+const OPEN_HAS_MODE = 128;
+const OPEN_CLOEXEC = 256;
+const OPEN_NONBLOCK = 512;
+const OPEN_HAS_RIGHTS = 1024;
+const OPEN_FLAGS_ALL =
+  OPEN_CREATE |
+  OPEN_EXCLUSIVE |
+  OPEN_TRUNCATE |
+  OPEN_APPEND |
+  OPEN_SYNC |
+  OPEN_NOFOLLOW |
+  OPEN_DIRECTORY |
+  OPEN_HAS_MODE |
+  OPEN_CLOEXEC |
+  OPEN_NONBLOCK |
+  OPEN_HAS_RIGHTS;
+
+const PREOPEN_HAS_MIN_FD = 1;
+const PREOPEN_HAS_RIGHTS = 2;
+const PREOPEN_FLAGS_ALL = PREOPEN_HAS_MIN_FD | PREOPEN_HAS_RIGHTS;
+const MAX_STAGE_FD = 0x7fffffff;
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 
 const RESOURCE_VFS = 1;
 const RESOURCE_PIPE = 2;
@@ -388,18 +440,191 @@ function own(object: object, key: string): unknown {
   return objectHasOwn(object, key) ? reflectGet(object, key) : undefined;
 }
 
+function writeStageFd(writer: Writer, value: unknown): void {
+  if (!isInteger(value) || value < 0 || value > MAX_STAGE_FD) throw malformed();
+  writer.i32(value);
+}
+
+function readStageFd(reader: Reader): number {
+  const fd = reader.i32();
+  if (fd < 0) throw malformed();
+  return fd;
+}
+
+function writeStageRights(writer: Writer, value: unknown): void {
+  if (typeof value !== "bigint" || value < 0n || value > MAX_U64) throw malformed();
+  writer.u64(value);
+}
+
+function writeAccess(writer: Writer, value: unknown): void {
+  if (value === "read") return writer.u8(0);
+  if (value === "write") return writer.u8(1);
+  if (value === "readwrite") return writer.u8(2);
+  if (value === "search") return writer.u8(3);
+  throw malformed();
+}
+
+function readAccess(reader: Reader): OpenOptions["access"] {
+  const tag = reader.u8();
+  if (tag === 0) return "read";
+  if (tag === 1) return "write";
+  if (tag === 2) return "readwrite";
+  if (tag === 3) return "search";
+  throw malformed();
+}
+
+function optionalBool(object: object, key: string): boolean {
+  const value = own(object, key);
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") throw malformed();
+  return value;
+}
+
+function writeOpenAction(writer: Writer, action: object): void {
+  const options = own(action, "options");
+  if (!options || typeof options !== "object") throw malformed();
+  const cloexec = own(action, "cloexec");
+  const nonBlock = own(action, "nonBlock");
+  if (typeof cloexec !== "boolean" || typeof nonBlock !== "boolean") throw malformed();
+  const mode = own(options, "mode");
+  if (mode !== undefined && (!isInteger(mode) || mode < 0 || mode > 0xffff)) throw malformed();
+  const rights = own(action, "rights");
+  let openFlags = 0;
+  if (optionalBool(options, "create")) openFlags |= OPEN_CREATE;
+  if (optionalBool(options, "exclusive")) openFlags |= OPEN_EXCLUSIVE;
+  if (optionalBool(options, "truncate")) openFlags |= OPEN_TRUNCATE;
+  if (optionalBool(options, "append")) openFlags |= OPEN_APPEND;
+  if (optionalBool(options, "sync")) openFlags |= OPEN_SYNC;
+  if (optionalBool(options, "noFollow")) openFlags |= OPEN_NOFOLLOW;
+  if (optionalBool(options, "directory")) openFlags |= OPEN_DIRECTORY;
+  if (mode !== undefined) openFlags |= OPEN_HAS_MODE;
+  if (cloexec) openFlags |= OPEN_CLOEXEC;
+  if (nonBlock) openFlags |= OPEN_NONBLOCK;
+  if (rights !== undefined) openFlags |= OPEN_HAS_RIGHTS;
+  writer.u8(ACTION_OPEN);
+  writeStageFd(writer, own(action, "targetFd"));
+  writeAccess(writer, own(options, "access"));
+  writer.u32(openFlags);
+  if (mode !== undefined) writer.u32(mode);
+  if (rights !== undefined) writeStageRights(writer, rights);
+  writer.string(own(action, "path") as string);
+}
+
+function readOpenAction(reader: Reader): StageFileAction {
+  const targetFd = readStageFd(reader);
+  const access = readAccess(reader);
+  const openFlags = reader.u32();
+  if (openFlags & ~OPEN_FLAGS_ALL) throw malformed();
+  const mode = openFlags & OPEN_HAS_MODE ? reader.u32() : undefined;
+  if (mode !== undefined && mode > 0xffff) throw malformed();
+  const rights = openFlags & OPEN_HAS_RIGHTS ? reader.u64() : undefined;
+  const path = reader.string();
+  const options: OpenOptions = {
+    access,
+    ...(openFlags & OPEN_CREATE ? { create: true } : {}),
+    ...(openFlags & OPEN_EXCLUSIVE ? { exclusive: true } : {}),
+    ...(openFlags & OPEN_TRUNCATE ? { truncate: true } : {}),
+    ...(openFlags & OPEN_APPEND ? { append: true } : {}),
+    ...(openFlags & OPEN_SYNC ? { sync: true } : {}),
+    ...(openFlags & OPEN_NOFOLLOW ? { noFollow: true } : {}),
+    ...(openFlags & OPEN_DIRECTORY ? { directory: true } : {}),
+    ...(mode === undefined ? {} : { mode }),
+  };
+  return {
+    kind: "open",
+    targetFd,
+    path,
+    options,
+    cloexec: (openFlags & OPEN_CLOEXEC) !== 0,
+    nonBlock: (openFlags & OPEN_NONBLOCK) !== 0,
+    ...(rights === undefined ? {} : { rights }),
+  };
+}
+
+function writeStageAction(writer: Writer, raw: unknown): void {
+  if (!raw || typeof raw !== "object") throw malformed();
+  const kind = own(raw, "kind");
+  if (kind === "open") return writeOpenAction(writer, raw);
+  if (kind === "close") {
+    writer.u8(ACTION_CLOSE);
+    return writeStageFd(writer, own(raw, "fd"));
+  }
+  if (kind === "dup2") {
+    writer.u8(ACTION_DUP2);
+    writeStageFd(writer, own(raw, "oldFd"));
+    return writeStageFd(writer, own(raw, "newFd"));
+  }
+  if (kind === "chdir") {
+    writer.u8(ACTION_CHDIR);
+    return writer.string(own(raw, "path") as string);
+  }
+  if (kind === "fchdir") {
+    writer.u8(ACTION_FCHDIR);
+    return writeStageFd(writer, own(raw, "fd"));
+  }
+  if (kind === "closefrom") {
+    writer.u8(ACTION_CLOSEFROM);
+    return writeStageFd(writer, own(raw, "lowFd"));
+  }
+  throw malformed();
+}
+
+function readStageAction(reader: Reader): StageFileAction {
+  const tag = reader.u8();
+  if (tag === ACTION_OPEN) return readOpenAction(reader);
+  if (tag === ACTION_CLOSE) return { kind: "close", fd: readStageFd(reader) };
+  if (tag === ACTION_DUP2)
+    return { kind: "dup2", oldFd: readStageFd(reader), newFd: readStageFd(reader) };
+  if (tag === ACTION_CHDIR) return { kind: "chdir", path: reader.string() };
+  if (tag === ACTION_FCHDIR) return { kind: "fchdir", fd: readStageFd(reader) };
+  if (tag === ACTION_CLOSEFROM) return { kind: "closefrom", lowFd: readStageFd(reader) };
+  throw malformed();
+}
+
+function writeStagePreopen(writer: Writer, raw: unknown): void {
+  if (!raw || typeof raw !== "object") throw malformed();
+  const minFd = own(raw, "minFd");
+  const rights = own(raw, "rights");
+  let preopenFlags = 0;
+  if (minFd !== undefined) preopenFlags |= PREOPEN_HAS_MIN_FD;
+  if (rights !== undefined) preopenFlags |= PREOPEN_HAS_RIGHTS;
+  writer.u8(preopenFlags);
+  if (minFd !== undefined) writeStageFd(writer, minFd);
+  if (rights !== undefined) writeStageRights(writer, rights);
+  writer.string(own(raw, "path") as string);
+}
+
+function readStagePreopen(reader: Reader): StagePreopenSpec {
+  const preopenFlags = reader.u8();
+  if (preopenFlags & ~PREOPEN_FLAGS_ALL) throw malformed();
+  const minFd = preopenFlags & PREOPEN_HAS_MIN_FD ? readStageFd(reader) : undefined;
+  const rights = preopenFlags & PREOPEN_HAS_RIGHTS ? reader.u64() : undefined;
+  const path = reader.string();
+  return {
+    path,
+    ...(minFd === undefined ? {} : { minFd }),
+    ...(rights === undefined ? {} : { rights }),
+  };
+}
+
 export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   const writer = new Writer();
   const processKind = own(request, "processKind") as ProcessKind | undefined;
   const jobLifetime = own(request, "jobLifetime") as JobLifetime | undefined;
   const worker = own(request, "worker");
   const cgroup = own(request, "cgroup") as string | undefined;
+  const stageActions = own(request, "stageActions");
+  const stagePreopens = own(request, "stagePreopens");
+  if (stageActions !== undefined && !arrayIsArray(stageActions)) throw malformed();
+  if (stagePreopens !== undefined && !arrayIsArray(stagePreopens)) throw malformed();
   const flags =
     (processKind === undefined ? 0 : FLAG_PROCESS_KIND) |
     (jobLifetime === undefined ? 0 : FLAG_JOB_LIFETIME) |
     (worker === undefined ? 0 : FLAG_WORKER) |
     (cgroup === undefined ? 0 : FLAG_CGROUP) |
-    (own(request, "launchData") === true ? FLAG_LAUNCH_DATA : 0);
+    (own(request, "launchData") === true ? FLAG_LAUNCH_DATA : 0) |
+    (stageActions === undefined ? 0 : FLAG_STAGE_ACTIONS) |
+    (stagePreopens === undefined ? 0 : FLAG_STAGE_PREOPENS);
   writer.u32(flags);
   writer.string(request.executable);
   if (processKind !== undefined) writer.u8(processKind === "thread" ? 1 : 0);
@@ -435,6 +660,16 @@ export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   writer.u32(request.resources.length);
   for (let index = 0; index < request.resources.length; index++)
     writeResource(writer, request.resources[index]!);
+  if (stageActions !== undefined) {
+    writer.u32(stageActions.length);
+    for (let index = 0; index < stageActions.length; index++)
+      writeStageAction(writer, stageActions[index]);
+  }
+  if (stagePreopens !== undefined) {
+    writer.u32(stagePreopens.length);
+    for (let index = 0; index < stagePreopens.length; index++)
+      writeStagePreopen(writer, stagePreopens[index]);
+  }
   return writer.finish();
 }
 
@@ -473,6 +708,20 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
   // A `plain-attached` resource encodes to one tag byte; inline `plain` scalars encode to two.
   const resourceCount = reader.count(1);
   for (let index = 0; index < resourceCount; index++) arrayAppend(resources, readResource(reader));
+  let stageActions: StageFileAction[] | undefined;
+  if (flags & FLAG_STAGE_ACTIONS) {
+    stageActions = [];
+    const actionCount = reader.count(5);
+    for (let index = 0; index < actionCount; index++)
+      arrayAppend(stageActions, readStageAction(reader));
+  }
+  let stagePreopens: StagePreopenSpec[] | undefined;
+  if (flags & FLAG_STAGE_PREOPENS) {
+    stagePreopens = [];
+    const preopenCount = reader.count(5);
+    for (let index = 0; index < preopenCount; index++)
+      arrayAppend(stagePreopens, readStagePreopen(reader));
+  }
   reader.end();
   return {
     executable,
@@ -488,6 +737,8 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
     bindings,
     resources,
     launchData: (flags & FLAG_LAUNCH_DATA) !== 0,
+    ...(stageActions === undefined ? {} : { stageActions }),
+    ...(stagePreopens === undefined ? {} : { stagePreopens }),
   };
 }
 

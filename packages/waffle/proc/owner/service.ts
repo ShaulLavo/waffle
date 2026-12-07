@@ -283,6 +283,39 @@ export class ProcessOwnerService {
     return this.roots.get(root.key) === root;
   }
 
+  /** Enter Phase 1 fork child mode on `imageKey`'s guest lane via the filesystem authority lane (I7). */
+  async enterForkChild(
+    imageKey: number,
+    parentLaneId: number,
+    childVfsPid: number,
+    childTaskPid: number,
+  ): Promise<bigint> {
+    const image = this.images.get(imageKey);
+    if (!image || image.retired || this.faulted || !this.live(image.root)) {
+      throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
+    }
+    if (!this.kernel) throw new ProcessError(ProcessErrno.BADF, "runtime has no filesystem kernel");
+    if (image.activeForkChild) {
+      throw new ProcessError(ProcessErrno.AGAIN, "image is already in fork child mode");
+    }
+    const childContextKey = await this.kernel.forkEnterChild(
+      parentLaneId,
+      childVfsPid,
+      childTaskPid,
+    );
+    image.activeForkChild = { parentLaneId, childContextKey, childVfsPid, childTaskPid };
+    return childContextKey;
+  }
+
+  /** Idempotently exit Phase 1 fork child mode for `imageKey` (I7). */
+  async exitForkChild(imageKey: number, mode: "exit" | "exec-commit"): Promise<void> {
+    const image = this.images.get(imageKey);
+    const active = image?.activeForkChild;
+    if (!image || !active) return;
+    image.activeForkChild = undefined;
+    await this.kernel?.forkExitChild(active.parentLaneId, active.childContextKey, mode);
+  }
+
   /** Closed to new claims at once; a turn already accepted finishes and its reply goes nowhere. */
   private retire(key: number): void {
     const image = this.images.get(key);
@@ -293,6 +326,17 @@ export class ProcessOwnerService {
     this.received.delete(key);
     this.fence.changed();
     const requests = Array.from(this.inflight.get(key) ?? []);
+    const activeFork = image?.activeForkChild;
+    if (image && activeFork) {
+      image.activeForkChild = undefined;
+      if (this.kernel) {
+        requests.push(
+          this.kernel
+            .forkExitChild(activeFork.parentLaneId, activeFork.childContextKey, "exit")
+            .catch(() => {}),
+        );
+      }
+    }
     void Promise.allSettled(requests).then(() => {
       this.images.delete(key);
       this.inflight.delete(key);

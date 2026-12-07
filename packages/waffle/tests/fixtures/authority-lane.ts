@@ -27,11 +27,15 @@ export function fakeKernelLane(kernel: FakeKernel): SpawnLane & { close(): void 
   const laneId = 1;
   const sab = laneBuffer(supervisor.ownerEpoch);
   const admitted = supervisor.registerExternalLane(laneId, sab);
-  dispatcher.attachAuthorityLane(admitted.view, (request) =>
-    request.type === "spawnFds"
-      ? kernel.spawnFds(request.parentPid, request.childPid, request.fds)
-      : kernel.exitProcess(request.pid),
-  );
+  dispatcher.attachAuthorityLane(admitted.view, (request) => {
+    if (request.type === "spawnFds") {
+      return kernel.spawnFds(request.parentPid, request.childPid, request.fds);
+    }
+    if (request.type === "exitProcess") {
+      return kernel.exitProcess(request.pid);
+    }
+    return Promise.reject(new Error(`Unsupported fake authority request: ${request.type}`));
+  });
   return {
     laneId,
     sab,

@@ -20,7 +20,7 @@ export {
   type LastRefDrop,
   type ProcessFdEntry,
 } from "./ofd.js";
-export { KernelProcessTable } from "./process-table.js";
+export { KernelProcessTable, type EnterForkChildResult } from "./process-table.js";
 export { KernelPtyEndpoint, TermiosLFlag, type TermiosState } from "./pty.js";
 export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js";
 export {
