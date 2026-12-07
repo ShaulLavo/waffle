@@ -34,7 +34,7 @@ const MAX_TAIL_LINES = 30;
 const MAX_TAIL_CHARS = 2000;
 const MAX_SUMMARY_LINE_CHARS = 512;
 
-const defaultSteps: readonly QualityStep[] = [
+export const defaultSteps: readonly QualityStep[] = [
   { gate: "check:gpu-stream", command: ["bun", "run", "check:gpu-stream"], standardsNative: false },
   { gate: "check:source", command: ["bun", "run", "check:source"], standardsNative: false },
   { gate: "check:exports", command: ["bun", "run", "check:exports"], standardsNative: false },

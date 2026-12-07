@@ -2752,6 +2752,7 @@ jobs:
     name: Publish CI report
     needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, gate]
     if: always()
+    continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

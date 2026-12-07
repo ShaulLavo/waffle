@@ -2146,6 +2146,7 @@ test("CI keeps reporting advisory, confines PR-write tokens to publish-report, a
     "gate",
   ]);
   expect(publishReport.if).toBe("always()");
+  expect(publishReport["continue-on-error"]).toBe(true);
   expect(publishReport["timeout-minutes"]).toBe(5);
   expect(record(publishReport.permissions)).toEqual({
     contents: "read",
