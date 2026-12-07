@@ -1,9 +1,7 @@
 import {
-  confirmDirectoryProcess,
   directoryState,
   isCollectedProcess,
   releaseDirectoryStampUnit,
-  returnDirectoryProcess,
   type DirectoryHandle,
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
@@ -95,6 +93,13 @@ interface Waiter {
   reject(error: unknown): void;
 }
 
+interface FailedFallback {
+  readonly outcome: ProcessExit;
+  exited: boolean;
+  exiting?: Promise<boolean>;
+  admitting?: Promise<void>;
+}
+
 interface SpawnReceived {
   readonly kind: "spawn";
   readonly pid: number;
@@ -108,7 +113,7 @@ interface SpawnReceived {
    */
   readonly reservations: Set<PipeReservation>;
   finalizer?: SpawnFinalizer;
-  failedFallback?: { readonly outcome: ProcessExit; exited: boolean };
+  failedFallback?: FailedFallback;
   settled?: Promise<void>;
   released: boolean;
   abandoned: boolean;
@@ -332,11 +337,20 @@ export class SpawnReceipts {
     return this.dropSpawn(entry);
   }
 
+  private async ensureFallbackExited(entry: SpawnReceived, failed: FailedFallback): Promise<void> {
+    if (failed.exited) return;
+    failed.exiting ??= this.exitFallback(entry).finally(() => {
+      failed.exiting = undefined;
+    });
+    if (await failed.exiting) failed.exited = true;
+  }
+
   private async retryFailedFallback(entry: SpawnReceived, abandon: boolean): Promise<void> {
     const failed = entry.failedFallback!;
     const cleanupErrors = this.cleanupNoLifetimeResources(entry);
-    if (!failed.exited) failed.exited = await this.exitFallback(entry);
-    if (abandon) {
+    await this.ensureFallbackExited(entry, failed);
+    if (abandon || entry.abandoned) {
+      if (failed.admitting) await failed.admitting.catch(() => {});
       this.release(entry);
       return;
     }
@@ -344,14 +358,24 @@ export class SpawnReceipts {
     if (cleanupErrors.length > 1)
       throw new AggregateError(cleanupErrors, "No-lifetime fallback cleanup failed");
     if (!failed.exited) throw new Error("No-lifetime fallback filesystem exit failed");
-    returnDirectoryProcess(entry.payload.transport);
-    this.settleStamp(entry);
-    try {
-      confirmDirectoryProcess(entry.payload.transport);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+    if (!this.host.open()) {
+      // Admission closed (e.g. suspend() during teardown): explicitly abandon without publishing
+      // a directory-only confirmation that lacks matching page child/job bookkeeping.
+      this.release(entry);
+      return;
     }
-    this.untrack(entry);
+    failed.admitting ??= this.host
+      .admitPresetOutcome(
+        entry.payload.transport,
+        failed.outcome,
+        entry.payload.stamp,
+        () => this.markSettledAndUntrack(entry),
+        () => this.host.open() && !entry.abandoned,
+      )
+      .finally(() => {
+        failed.admitting = undefined;
+      });
+    await failed.admitting;
   }
 
   private async admitPreset(entry: PresetReceived): Promise<void> {
@@ -381,8 +405,9 @@ export class SpawnReceipts {
     } catch (error) {
       const cleanupErrors = this.cleanupNoLifetimeResources(entry);
       const exited = await this.exitFallback(entry);
-      if (cleanupErrors.length === 0 || entry.abandoned) this.release(entry);
-      else entry.failedFallback = { outcome: startFailure(ticketError), exited };
+      if (cleanupErrors.length > 0)
+        entry.failedFallback = { outcome: startFailure(ticketError), exited };
+      else this.release(entry);
       if (isCollectedProcess(error)) return;
       throw error;
     }
@@ -394,16 +419,12 @@ export class SpawnReceipts {
     }
     const cleanupErrors = this.cleanupNoLifetimeResources(entry);
     const exited = await this.exitFallback(entry);
-    if (entry.abandoned) {
-      this.release(entry);
-      return;
-    }
     if (cleanupErrors.length > 0) {
-      // Retain failed cleanup for disposal/fault retry; never confirm words 78/71/72 yet.
+      // Keep failed cleanup reachable for disposal or abandonment retry; never confirm yet.
       entry.failedFallback = { outcome: finalOutcome, exited };
       return;
     }
-    if (!exited || !this.host.open()) {
+    if (entry.abandoned || !exited || !this.host.open()) {
       this.release(entry);
       return;
     }

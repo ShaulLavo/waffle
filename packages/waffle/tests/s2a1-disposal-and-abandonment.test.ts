@@ -18,6 +18,7 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
+import type { SpawnFinalizer } from "../proc/supervisor/spawn-finalizer.js";
 import { ProcessTable } from "../proc/table.js";
 import {
   createWorkerProcessTransport,
@@ -226,8 +227,11 @@ function receiveSyntheticSpawn(
   options: {
     readonly executable?: string;
     readonly vfsPid: number;
+    readonly sourceImage?: number;
     readonly attachment?: boolean;
     readonly id?: number;
+    readonly commandTransfer?: boolean;
+    readonly beforeReceive?: (pid: number) => void;
     readonly bindings?: readonly {
       fd: number;
       reference: number;
@@ -245,10 +249,11 @@ function receiveSyntheticSpawn(
   const raw = rowWords(root.directory, child.slot);
   const owners: OwnerRoots = Reflect.get(f.broker, "owners");
   const rootKey = owners.rootKey(root.pid)!;
+  options.beforeReceive?.(childPid);
   owners.receipts.receive({
     kind: "spawn",
     root: rootKey,
-    sourceImage: 1,
+    sourceImage: options.sourceImage ?? 1,
     id: options.id ?? 1,
     attachment: options.attachment ?? false,
     transport: {
@@ -258,6 +263,7 @@ function receiveSyntheticSpawn(
       pid: childPid,
       generation: 1,
       identity: root.identity,
+      ...(options.commandTransfer ? { commandTransfer: { pid: root.pid, id: 1 } } : {}),
       bindings: options.bindings ? Array.from(options.bindings) : [],
       resources: options.resources ? Array.from(options.resources) : [],
       cwd: "/",
@@ -1072,3 +1078,150 @@ test("Sol R12 check #2: runtime.dispose() distinguishes non-ended groups (keeps 
     `,
   );
 }, 30_000);
+
+test("Gate 4: BrowserProcessBroker disposal (suspend + fence(false)) cleans a retained no-lifetime fallback without directory-only confirmation and seals memory groups", async () => {
+  const controlled = createControlledOwnerWorker({ armed: true });
+  const f = createBrokerFixture({ ownerSource: controlled.source });
+  const { root, member } = await adoptGroupRoot(f);
+  f.broker.processOwner(root.pid);
+
+  // Force lifetime ticketing failure so the spawn enters admitNoLifetime().
+  const images = Reflect.get(f.broker, "images") as {
+    allocateLifetime: (directory: SharedArrayBuffer, pid: number) => never;
+  };
+  images.allocateLifetime = () => {
+    throw new RangeError("shared memory budget exhausted");
+  };
+
+  let failDiscard = true;
+  const discarded: unknown[] = [];
+  const descriptors = Reflect.get(f.broker, "descriptors") as {
+    discard: () => { discard(token: unknown): void };
+  };
+  const origDiscard = descriptors.discard.bind(descriptors);
+  descriptors.discard = () => ({
+    discard(token: unknown) {
+      if (typeof token === "object" && token && "teardownToken" in token) {
+        if (failDiscard) throw new Error("initial discard failed");
+        discarded.push(token);
+        return;
+      }
+      origDiscard().discard(token);
+    },
+  });
+
+  const token = { teardownToken: true };
+  const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
+    vfsPid: 260,
+    resources: [{ kind: "plain", token }],
+  });
+  await owners.receipts.admitted(childPid);
+  expect(owners.receipts.knows(childPid)).toBe(true);
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 1));
+
+  // Real broker disposal runs suspend() (closing admission & transport broker) before fence(false).
+  failDiscard = false;
+  member.stopped();
+  const disposing = f.broker.dispose();
+  await controlled.terminated();
+  controlled.triggerClose();
+  await disposing;
+
+  expect(discarded).toContain(token);
+  expect(owners.receipts.knows(childPid)).toBe(false);
+  expect(f.broker.unendedMemoryGroups()).toBe(0);
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 0));
+  expect(admissionActive(root.directory)).toBe(0n);
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+  f.reservations.dispose();
+});
+
+for (const mode of ["non-command", "command-transfer", "disposal-during-stop"] as const) {
+  test(`Gate 4: controller stop rejection after closed-root abandonment (${mode}) routes through finishAbandonedRejected() without stranding receipt or dropping stop error`, async () => {
+    const f = createBrokerFixture({});
+    const { root, member } = await adoptGroupRoot(f);
+    member.stopped();
+
+    const stopEntered = Promise.withResolvers<void>();
+    const stopGate = Promise.withResolvers<void>();
+    const stopFailure = new Error(`captured stop failed (${mode})`);
+
+    const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
+      sourceImage: 999,
+      attachment: true,
+      commandTransfer: mode === "command-transfer",
+      vfsPid: 270,
+      beforeReceive: (pid) => {
+        f.broker.registerController(pid, {
+          async stop() {
+            stopEntered.resolve();
+            await stopGate.promise;
+            throw stopFailure;
+          },
+        });
+      },
+    });
+
+    await stopEntered.promise;
+    const noWorkerFinalizers = Reflect.get(f.broker, "noWorkerFinalizers") as Set<SpawnFinalizer>;
+    const finalizer = Array.from(noWorkerFinalizers)[0];
+    expect(finalizer).toBeDefined();
+    expect(owners.receipts.knows(childPid)).toBe(true);
+    expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 1));
+    expect(admissionActive(root.directory)).toBe(1n);
+
+    // Claim closed-root abandonment while the captured controller stop is held in flight.
+    const fencing = owners.receipts.fence(true);
+    expect(finalizer!.state).toBe("abandoned");
+    expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 0));
+    expect(admissionActive(root.directory)).toBe(0n);
+    expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+
+    let disposalPromise: Promise<void> | undefined;
+    if (mode === "disposal-during-stop") {
+      // Even if transport disposal runs while stop() is still held, it MUST NOT resolve
+      // finalizer.done from descriptor discard alone and drop the pending stop error!
+      disposalPromise = f.broker.dispose();
+      await flushMicrotasks();
+    }
+
+    stopGate.resolve();
+    await fencing;
+
+    expect(owners.receipts.knows(childPid)).toBe(false);
+    let doneError: unknown;
+    try {
+      await finalizer!.done;
+    } catch (error) {
+      doneError = error;
+    }
+    expect(doneError).toBe(stopFailure);
+
+    const obsOwners = Reflect.get(f.broker, "observationOwners") as Map<
+      number,
+      NativeObservationOwner
+    >;
+    const controllers = Reflect.get(f.broker, "controllers") as Map<number, unknown>;
+    expect(obsOwners.has(childPid)).toBe(true);
+    expect(controllers.has(childPid)).toBe(true);
+    expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+    expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+    expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+
+    // Later broker disposal reports the retained physical stop failure and never confirms words 78/71/72.
+    let disposalError: unknown;
+    try {
+      await (disposalPromise ?? f.broker.dispose());
+    } catch (error) {
+      disposalError = error;
+    }
+    expect(disposalError).toBeInstanceOf(AggregateError);
+    expect((disposalError as AggregateError).errors).toContain(stopFailure);
+    expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+    expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+    expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+    f.reservations.dispose();
+  });
+}

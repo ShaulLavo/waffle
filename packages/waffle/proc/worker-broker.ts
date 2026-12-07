@@ -1152,13 +1152,7 @@ export class WorkerProcessBroker {
     if (transport.commandTransfer) {
       await this.fenceRejectedCommand(transport, state.pid, errors, cleanup.finalizer);
     } else {
-      try {
-        await this.options.quiesce?.(state.pid, transport);
-        await this.options.retireRejected?.(transport);
-      } catch (error) {
-        cleanup.finalizer.fail(error);
-        throw error;
-      }
+      await this.fenceRejectedNonCommand(transport, state.pid, errors, cleanup.finalizer);
     }
     if (cleanup.finalizer.abandoned) {
       this.finishAbandonedRejected(state.pid, cleanup.finalizer, cleanupError);
@@ -1177,6 +1171,28 @@ export class WorkerProcessBroker {
     this.rejectedCleanup.delete(pid);
     finalizer.settleAbandoned(error);
   }
+  private failOrAbandonRejected(pid: number, finalizer: SpawnFinalizer, error: unknown): void {
+    if (finalizer.abandoned) {
+      this.finishAbandonedRejected(pid, finalizer, error);
+      return;
+    }
+    finalizer.fail(error);
+  }
+  private async fenceRejectedNonCommand(
+    transport: WorkerProcessTransport,
+    pid: number,
+    errors: unknown[],
+    finalizer: SpawnFinalizer,
+  ): Promise<void> {
+    try {
+      await this.options.quiesce?.(pid, transport);
+      await this.options.retireRejected?.(transport);
+    } catch (error) {
+      const failure = combineCleanupErrors(errors.concat(error), "Spawn transfer cleanup failed");
+      this.failOrAbandonRejected(pid, finalizer, failure);
+      throw failure;
+    }
+  }
   private async fenceRejectedCommand(
     transport: WorkerProcessTransport,
     pid: number,
@@ -1190,13 +1206,13 @@ export class WorkerProcessBroker {
     }
     const failure = combineCleanupErrors(errors, "Spawn transfer cleanup failed");
     if (failure !== undefined) {
-      finalizer.fail(failure);
+      this.failOrAbandonRejected(pid, finalizer, failure);
       throw failure;
     }
     try {
       await this.options.retireRejected?.(transport);
     } catch (error) {
-      finalizer.fail(error);
+      this.failOrAbandonRejected(pid, finalizer, error);
       throw error;
     }
   }
@@ -1351,7 +1367,16 @@ export class WorkerProcessBroker {
       transport.resources = [];
     }
     if (finalizer?.state === "abandoned") {
-      finalizer.settleAbandoned(discardFailure);
+      if (rejected && !rejected.fenced) {
+        wakeWorkerProcess(transport);
+        return;
+      }
+      const abandonErrors = rejected?.rollbackFailure
+        ? [rejected.rollbackFailure.error].concat(discardErrors)
+        : discardErrors;
+      finalizer.settleAbandoned(
+        combineCleanupErrors(abandonErrors, "Process transport disposal discard failed"),
+      );
       wakeWorkerProcess(transport);
       return;
     }

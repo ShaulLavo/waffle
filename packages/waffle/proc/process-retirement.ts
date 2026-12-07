@@ -667,7 +667,8 @@ export class ProcessRetirement {
     // Page shutdown can complete the physical stop before a late fence rejects. Keep the
     // failure visible to job waits exactly as if the completed record had never been dropped.
     if (this.table.job(record.job) || this.consumers.has(record.job)) this.trackConsumer(record);
-    record.finalizer?.fail(error);
+    if (record.finalizer?.abandoned) record.finalizer.settleAbandoned(error);
+    else record.finalizer?.fail(error);
     this.host.report(error);
     this.notifyRetirement(record.job);
   }
@@ -705,7 +706,8 @@ export class ProcessRetirement {
       },
       (error) => {
         record.retirement = { kind: "failed", error };
-        record.finalizer?.fail(error);
+        if (record.finalizer?.abandoned) record.finalizer.settleAbandoned(error);
+        else record.finalizer?.fail(error);
         this.host.report(error);
         this.notifyRetirement(record.job);
       },
