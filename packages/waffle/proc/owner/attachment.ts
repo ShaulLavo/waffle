@@ -61,7 +61,7 @@ export type CommittedResource =
 
 /** The shared part of one description, by the same reference index as the request. */
 export type AttachmentEntry =
-  | { readonly kind: "vfs"; readonly offset?: SharedArrayBuffer; readonly ofd?: SharedArrayBuffer }
+  | { readonly kind: "vfs"; readonly fdflags?: number; readonly ofd?: SharedArrayBuffer }
   | { readonly kind: "pipe"; readonly fdflags: SharedArrayBuffer }
   | {
       readonly kind: "pty";
@@ -256,14 +256,14 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
     const file = token as {
       resource: "file" | "directory";
       kernelFd: number;
-      offset?: SharedArrayBuffer;
+      fdflags?: number;
       ofd?: SharedArrayBuffer;
     };
     return {
       resource: { kind: "vfs", resource: file.resource, kernelFd: file.kernelFd },
       entry: {
         kind: "vfs",
-        ...(file.offset ? { offset: file.offset } : {}),
+        ...(file.fdflags !== undefined ? { fdflags: file.fdflags } : {}),
         ...(file.ofd ? { ofd: file.ofd } : {}),
       },
     };
@@ -350,6 +350,12 @@ function checkedCell(value: unknown, bytes: number, label: string): SharedArrayB
   return value;
 }
 
+function checkedFdflags(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffff)
+    throw malformed("malformed launch attachment: fdflags");
+  return value;
+}
+
 /**
  * Join a committed resource list with its attachment, one entry per reference, of the right
  * kind and shape. `bind` turns one reservation into the child's endpoint handle; the caller
@@ -395,13 +401,13 @@ function joinResource(
   }
   if (resource.kind === "vfs") {
     const vfs = requireEntry(entry, "vfs");
-    const offset = vfs.offset === undefined ? undefined : checkedCell(vfs.offset, 8, "offset");
+    const fdflags = vfs.fdflags === undefined ? undefined : checkedFdflags(vfs.fdflags);
     const ofd = vfs.ofd === undefined ? undefined : checkedCell(vfs.ofd, 4, "ofd");
     return {
       kind: "filesystem",
       resource: resource.resource,
       kernelFd: resource.kernelFd,
-      ...(offset ? { offset } : {}),
+      ...(fdflags !== undefined ? { fdflags } : {}),
       ...(ofd ? { ofd } : {}),
     };
   }

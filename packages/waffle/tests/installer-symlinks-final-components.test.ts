@@ -218,7 +218,7 @@ test.each([
   rejectOpen(f, f.candidate + suffix, follow, oflags, errno);
   expect(fileResource(f, f.fd)).toBe(source);
   expect(f.wasi.descriptors.get(f.fd)?.description).toBe(description);
-  expect(source.offset).toBe(0);
+  expect(f.fs.seek(source.handle, 0n, "current")).toBe(0n);
   expect(source.fdflags).toBe(0);
 });
 
@@ -238,14 +238,17 @@ test("D2 explicit follow and direct virtual aliases keep identity, flags and ind
   expect(f.read(f.fd, 2)).toBe("or");
   expect(f.open(f.candidate, true, 0, 5)).toBe(0);
   const followed = f.view.getUint32(128, true);
-  expect(fileResource(f, followed).handle).toBe(fileResource(f, f.fd).handle);
+  expect(f.fs.stat(fileResource(f, followed).handle).ino).toBe(
+    f.fs.stat(fileResource(f, f.fd).handle).ino,
+  );
+  expect(fileResource(f, followed).handle).not.toBe(fileResource(f, f.fd).handle);
   expect(fileResource(f, followed).fdflags).toBe(5);
   expect(fileResource(f, f.fd).fdflags).toBe(0);
   expect(f.wasi.descriptors.get(followed)?.description).not.toBe(
     f.wasi.descriptors.get(f.fd)?.description,
   );
   expect(f.read(followed, 8)).toBe("ordinary");
-  expect(fileResource(f, f.fd).offset).toBe(2);
+  expect(f.fs.seek(fileResource(f, f.fd).handle, 0n, "current")).toBe(2n);
   expect(f.open(`dev/fd/${f.fd}`, false)).toBe(0);
   expect(f.read(f.view.getUint32(128, true), 8)).toBe("ordinary");
   rejectOpen(f, `dev/fd/${f.fd}`, false, 5, 28);

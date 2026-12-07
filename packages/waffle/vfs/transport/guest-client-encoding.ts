@@ -1,6 +1,6 @@
 import { Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
 import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js";
-import type { PathStat } from "../types.js";
+import type { CallerContext, PathStat } from "../types.js";
 import { FcntlLockCmd, OpenFlagBit, SockFlagBit } from "./lane-layout.js";
 
 const NativeRangeError = RangeError;
@@ -37,7 +37,7 @@ export function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
-export function encodeOpenFlags(options: {
+export interface GuestOpenOptions {
   readonly access: "read" | "write" | "readwrite";
   readonly create?: boolean;
   readonly exclusive?: boolean;
@@ -49,7 +49,27 @@ export function encodeOpenFlags(options: {
   readonly cloexec?: boolean;
   readonly nonBlock?: boolean;
   readonly noctty?: boolean;
-}): number {
+  readonly mode?: number;
+}
+
+export interface FcntlLockOptions {
+  readonly style: "posix" | "ofd";
+  readonly type: "unlock" | "shared" | "exclusive";
+  readonly whence?: "set" | "current" | "end";
+  readonly start?: bigint;
+  readonly length?: bigint;
+  readonly wait?: boolean;
+}
+
+export interface FcntlGetLockOptions {
+  readonly style: "posix" | "ofd";
+  readonly type: "shared" | "exclusive";
+  readonly whence?: "set" | "current" | "end";
+  readonly start?: bigint;
+  readonly length?: bigint;
+}
+
+export function encodeOpenFlags(options: GuestOpenOptions): number {
   let flags = 0;
   if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
   if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
@@ -90,6 +110,7 @@ export function encodeFcntlLockFlags(
   style: "posix" | "ofd",
   type: "unlock" | "shared" | "exclusive",
   wait: boolean,
+  whence: "set" | "current" | "end" = "set",
 ): number {
   let cmd: number;
   if (style === "ofd") {
@@ -97,7 +118,69 @@ export function encodeFcntlLockFlags(
   } else {
     cmd = wait ? FcntlLockCmd.POSIX_SETLKW : FcntlLockCmd.POSIX_SETLK;
   }
-  return cmd | (FLOCK_MODE_CODE[type] << 8);
+  return cmd | (FLOCK_MODE_CODE[type] << 8) | (SEEK_WHENCE_CODE[whence] << 16);
+}
+
+export function encodeFcntlGetLockFlags(
+  style: "posix" | "ofd",
+  type: "shared" | "exclusive",
+  whence: "set" | "current" | "end" = "set",
+): number {
+  const cmd = style === "ofd" ? FcntlLockCmd.OFD_GETLK : FcntlLockCmd.POSIX_GETLK;
+  return cmd | (FLOCK_MODE_CODE[type] << 8) | (SEEK_WHENCE_CODE[whence] << 16);
+}
+
+export interface GuestClientOptions {
+  readonly laneId: number;
+  readonly sab: SharedArrayBuffer;
+  readonly doorbellPort: MessagePort;
+  readonly ownerEpoch: number;
+  readonly caller: CallerContext;
+  /** Maximum entries in the bounded guest-local stat/ENOENT cache (0 disables cache). */
+  readonly maxStatCacheEntries?: number;
+  /** Monotonic attachment generation this client waits for before publishing on the lane. */
+  readonly attachGeneration?: number | undefined;
+  /** Per-context shared descriptor slot table for lock-free direct-plane validation and pinning. */
+  readonly slotTable?: SharedArrayBuffer | undefined;
+}
+
+export interface AppendResult {
+  readonly written: number;
+  /** Offset just past the appended bytes. */
+  readonly offset: number;
+}
+
+export interface FcntlLockConflict {
+  readonly type: "shared" | "exclusive";
+  readonly pid: number;
+  readonly start: bigint;
+  readonly length: bigint;
+}
+
+export type CachedStatEntry =
+  | { readonly kind: "stat"; readonly stat: PathStat }
+  | { readonly kind: "enoent" };
+
+export interface TerminalReply {
+  readonly errno: number;
+  readonly res: bigint;
+  readonly payload: Uint8Array;
+  readonly replyFlags: number;
+  readonly replyEpoch: number;
+}
+
+export function decodeFcntlGetLockReply(reply: {
+  readonly res: bigint;
+  readonly payload: Uint8Array;
+}): FcntlLockConflict | undefined {
+  if (reply.res === 0n || reply.payload.byteLength < 24) return undefined;
+  const v = new DataView(reply.payload.buffer, reply.payload.byteOffset, 24);
+  return {
+    type: v.getInt32(0, true) === 2 ? "exclusive" : "shared",
+    pid: v.getInt32(4, true),
+    start: v.getBigInt64(8, true),
+    length: v.getBigInt64(16, true),
+  };
 }
 
 export function encodeSockFlags(options?: {

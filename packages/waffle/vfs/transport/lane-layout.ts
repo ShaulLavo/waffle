@@ -202,6 +202,8 @@ export const OpenFlagBit = {
   ROOTED: 1 << 12,
   /** POSIX `O_SEARCH`: open a directory for traversal/lookup only (checks `ACCESS_EXEC`, not `ACCESS_READ`). */
   SEARCH: 1 << 13,
+  /** Reopen `arg0`'s open inode as a fresh independent OFD (`payload` must be empty). */
+  EMPTY_PATH: 1 << 14,
 } as const;
 
 export const FcntlFdCmd = {

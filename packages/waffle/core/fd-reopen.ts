@@ -116,7 +116,45 @@ export function reopenDescriptor(
   base &= ~unavailableBaseMode;
   inheriting &= ~unavailableInheritingMode;
   if (oflags & 8 && !(root.rightsBase & PATH_RESIZE)) return -76;
-  return openInode(table, fs, source.resource.handle, "file", oflags, fdflags, base, inheriting);
+  return reopenInode(table, fs, source.resource.handle, oflags, fdflags, base, inheriting);
+}
+
+/** Reopen an existing file handle as a fresh independent open file description. */
+function reopenInode(
+  table: DescriptorTable,
+  fs: FileSystem,
+  sourceHandle: number,
+  oflags: number,
+  fdflags: number,
+  base: bigint,
+  inheriting: bigint,
+): number {
+  if (!fs.reopen) {
+    return openInode(table, fs, sourceHandle, "file", oflags, fdflags, base, inheriting);
+  }
+  const stat = fs.stat(sourceHandle);
+  if (stat.kind === "socket") return -60;
+  if (deniesAccess(fs, sourceHandle, base)) return -2;
+  if (oflags & 2) return -54;
+  const handle = fs.reopen(sourceHandle, retainIntent(base, fdflags, (oflags & 8) !== 0));
+  let owned = false;
+  try {
+    if (oflags & 8) {
+      const error = fs.resize(handle, 0, true);
+      if (error) return -error;
+    }
+    const resource = {
+      kind: "file" as const,
+      handle,
+      append: (fdflags & FDFLAG_APPEND) !== 0,
+      fdflags,
+    };
+    const fd = table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
+    owned = true;
+    return fd;
+  } finally {
+    if (!owned) fs.release(handle);
+  }
 }
 
 /** A new open description owns its flags, offset and one inode reference. */
@@ -145,7 +183,7 @@ export function openInode(
   const resource =
     kind === "directory"
       ? ({ kind, handle } as const)
-      : { kind, handle, offset: 0, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
+      : { kind, handle, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
 }
 

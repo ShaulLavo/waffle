@@ -28,7 +28,7 @@ import {
 import { validateMachineId } from "../../core/devices.js";
 import { atomicsLoad } from "../../proc/intrinsics/core.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
-import { Errno } from "../errno.js";
+import { Errno, VfsErrnoError } from "../errno.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import type {
@@ -36,7 +36,6 @@ import type {
   SerializedGuestWatchEntry,
 } from "../transport/kernel-ops-wasi-ext.js";
 import {
-  FcntlLockCmd,
   FtruncateFlagBit,
   LaneState,
   NAMESPACE_EPOCH_DISABLED,
@@ -216,25 +215,41 @@ export class VfsWasiFileSystem implements FileSystem {
   async readAsync(
     handle: FileHandle,
     count: number,
-    offset: number,
+    offset?: number,
     client: VfsGuestClient = this.client,
   ): Promise<Uint8Array> {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");
     const buf = new Uint8Array(Math.max(0, count));
-    const n = await client.readv(fd, [buf], BigInt(offset));
+    const n = await client.readv(fd, [buf], offset !== undefined ? BigInt(offset) : undefined);
     return n === buf.byteLength ? buf : buf.subarray(0, n);
   }
 
   async writeAsync(
     handle: FileHandle,
     bytes: Uint8Array,
-    offset: number,
+    offset?: number,
     client: VfsGuestClient = this.client,
   ): Promise<number> {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");
-    return client.writev(fd, [bytes], BigInt(offset));
+    return client.writev(fd, [bytes], offset !== undefined ? BigInt(offset) : undefined);
+  }
+
+  async seekAsync(
+    handle: FileHandle,
+    offset: bigint,
+    whence: "set" | "current" | "end",
+    client: VfsGuestClient = this.client,
+  ): Promise<bigint> {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    try {
+      return await client.seek(fd, offset, whence);
+    } catch (err) {
+      if (err instanceof VfsErrnoError) throw new FilesystemError(posixToWasiErrno(err.errno));
+      throw err;
+    }
   }
 
   async appendAsync(
@@ -286,6 +301,24 @@ export class VfsWasiFileSystem implements FileSystem {
       cachedStat: rec.stat,
       cachedEpoch: rec.epoch,
     });
+  }
+
+  reopen(handle: FileHandle, intent?: RetainIntent): FileHandle {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    let flags = OpenFlagBit.EMPTY_PATH;
+    const access = intent?.access ?? "read";
+    if (access === "read" || access === "readwrite") flags |= OpenFlagBit.READ;
+    if (access === "write" || access === "readwrite") flags |= OpenFlagBit.WRITE;
+    if (intent?.sync) flags |= OpenFlagBit.SYNC;
+    if (intent?.nonblock) flags |= OpenFlagBit.NONBLOCK;
+    let reply = this.client.invokeSync(VfsOpcode.OPENAT, flags, BigInt(fd), 0n, 0n);
+    if (reply.errno === Errno.EACCES && intent === undefined) {
+      const writeFlags = (flags & ~OpenFlagBit.READ) | OpenFlagBit.WRITE;
+      reply = this.client.invokeSync(VfsOpcode.OPENAT, writeFlags, BigInt(fd), 0n, 0n);
+    }
+    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+    return this.registerOpen(this.adoptFd(Number(reply.res)), "file");
   }
 
   release(handle: FileHandle): void {
@@ -578,31 +611,44 @@ export class VfsWasiFileSystem implements FileSystem {
     }
   }
 
-  read(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+  read(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number {
     const rec = this.handles.get(handle);
     if (!rec) return -8;
     const fd = rec.kind === "open" ? rec.fd : this.requireOpenFd(handle);
     if (fd === null) return -this.unopenedErrno(handle);
-    if (rec.kind === "open" && rec.nodeKind === "file" && rec.cachedStat) {
-      const epoch = this.syncCacheEpoch();
-      if (epoch !== NAMESPACE_EPOCH_DISABLED && rec.cachedEpoch === epoch) {
-        const fileSize = Number(rec.cachedStat.size);
-        if (offset >= fileSize) return 0;
-        const contentKey = `${rec.cachedStat.dev}:${rec.cachedStat.ino}`;
-        const cached = this.fileContentCache.get(contentKey);
-        if (cached && this.client.currentNamespaceEpoch === epoch) {
-          return copySliceIntoChunks(cached, offset, chunks);
-        }
-        if (offset === 0 && fileSize > 0 && fileSize <= MAX_CACHED_FILE_BYTES) {
-          return this.readAndCacheSmallFile(fd, chunks, fileSize, contentKey, epoch);
-        }
-      }
+    // Bypass fileContentCache for sequential reads so the kernel OFD cursor advances.
+    if (offset !== undefined && rec.kind === "open" && rec.nodeKind === "file" && rec.cachedStat) {
+      const cached = this.tryCachedPositionedRead(rec, fd, chunks, offset);
+      if (cached !== undefined) return cached;
     }
     try {
-      return this.client.readvSync(fd, chunks, BigInt(offset));
+      return this.client.readvSync(fd, chunks, offset !== undefined ? BigInt(offset) : undefined);
     } catch (err) {
       return -mapErrno(err);
     }
+  }
+
+  private tryCachedPositionedRead(
+    rec: Extract<HandleRecord, { kind: "open" }>,
+    fd: number,
+    chunks: readonly Uint8Array[],
+    offset: number,
+  ): number | undefined {
+    const cachedStat = rec.cachedStat;
+    if (!cachedStat) return undefined;
+    const epoch = this.syncCacheEpoch();
+    if (epoch === NAMESPACE_EPOCH_DISABLED || rec.cachedEpoch !== epoch) return undefined;
+    const fileSize = Number(cachedStat.size);
+    if (offset >= fileSize) return 0;
+    const contentKey = `${cachedStat.dev}:${cachedStat.ino}`;
+    const cached = this.fileContentCache.get(contentKey);
+    if (cached && this.client.currentNamespaceEpoch === epoch) {
+      return copySliceIntoChunks(cached, offset, chunks);
+    }
+    if (offset === 0 && fileSize > 0 && fileSize <= MAX_CACHED_FILE_BYTES) {
+      return this.readAndCacheSmallFile(fd, chunks, fileSize, contentKey, epoch);
+    }
+    return undefined;
   }
 
   private readAndCacheSmallFile(
@@ -646,13 +692,23 @@ export class VfsWasiFileSystem implements FileSystem {
     this.fileContentCacheBytes += bytes.byteLength;
   }
 
-  write(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+  write(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number {
     const fd = this.requireOpenFd(handle);
     if (fd === null) return -this.unopenedErrno(handle);
     try {
-      return this.client.writevSync(fd, chunks, BigInt(offset));
+      return this.client.writevSync(fd, chunks, offset !== undefined ? BigInt(offset) : undefined);
     } catch (err) {
       return -mapErrno(err);
+    }
+  }
+
+  seek(handle: FileHandle, offset: bigint, whence: "set" | "current" | "end"): bigint {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(this.unopenedErrno(handle));
+    try {
+      return this.client.seekSync(fd, offset, whence);
+    } catch (err) {
+      throw new FilesystemError(mapErrno(err));
     }
   }
 
@@ -669,7 +725,7 @@ export class VfsWasiFileSystem implements FileSystem {
     }
   }
 
-  tryWrite(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {
+  tryWrite(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number {
     return this.write(handle, chunks, offset);
   }
 
@@ -1440,6 +1496,7 @@ export class VfsWasiFileSystem implements FileSystem {
           this.client.fcntlLockSync(fd, {
             style: ofdId ? "ofd" : "posix",
             type,
+            ...(range.whence ? { whence: range.whence } : {}),
             start: BigInt(range.start),
             length: BigInt(range.len),
             wait: blocking,
@@ -1455,26 +1512,26 @@ export class VfsWasiFileSystem implements FileSystem {
         if (fd === null) return 8;
         const type = decodeRangeLockType(range.type);
         if (!type || type === "unlock") return 28;
-        const cmd = ofdId ? FcntlLockCmd.OFD_GETLK : FcntlLockCmd.POSIX_GETLK;
-        const modeCode = type === "exclusive" ? 2 : 1;
-        const reply = this.client.invokeSync(
-          VfsOpcode.FCNTL_LOCK,
-          cmd | (modeCode << 8),
-          BigInt(fd),
-          BigInt(range.start),
-          BigInt(range.len),
-        );
-        if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
-        if (reply.res === 0n || reply.payload.byteLength < 24) {
-          return { type: F_UNLCK, pid: 0, start: range.start, len: range.len };
+        try {
+          const conflict = this.client.fcntlGetLockSync(fd, {
+            style: ofdId ? "ofd" : "posix",
+            type,
+            ...(range.whence ? { whence: range.whence } : {}),
+            start: BigInt(range.start),
+            length: BigInt(range.len),
+          });
+          if (!conflict) {
+            return { type: F_UNLCK, pid: 0, start: Number(range.start), len: Number(range.len) };
+          }
+          return {
+            type: conflict.type === "exclusive" ? F_WRLCK : F_RDLCK,
+            pid: conflict.pid,
+            start: Number(conflict.start),
+            len: Number(conflict.length),
+          };
+        } catch (err) {
+          return lockErrno(err);
         }
-        const v = new DataView(reply.payload.buffer, reply.payload.byteOffset, 24);
-        return {
-          type: v.getInt32(0, true) === 2 ? F_WRLCK : F_RDLCK,
-          pid: v.getInt32(4, true),
-          start: Number(v.getBigInt64(8, true)),
-          len: Number(v.getBigInt64(16, true)),
-        };
       },
       releaseOfd: () => {},
       // POSIX close semantics: closing any descriptor drops the process's record locks on the

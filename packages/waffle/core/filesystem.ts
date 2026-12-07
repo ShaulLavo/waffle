@@ -175,6 +175,8 @@ export interface FileSystem {
   preopen(path: string): FileHandle;
   /** One retain/release pair per open description; duplicates share that lifetime. */
   retain(handle: FileHandle, intent?: RetainIntent): void;
+  /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */
+  reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle;
   release(handle: FileHandle): void;
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target
    * restarts at the filesystem root and `..` climbs above `directory`, stopping at the root.
@@ -218,10 +220,12 @@ export interface FileSystem {
   /** POSIX `umask`: set the calling process's file-creation mask and return the previous one.
    * Absent means the filesystem keeps no mask. */
   umask?(mask: number): number;
-  /** Bytes transferred, or negative WASI errno; errors must not advance the open offset. */
-  read(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number;
-  /** Bytes transferred, or negative WASI errno; partial success returns its byte count. */
-  write(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number;
+  /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */
+  read(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
+  /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */
+  write(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
+  /** Move or query the open file cursor. Throws FilesystemError on failure. */
+  seek(handle: FileHandle, offset: bigint, whence: "set" | "current" | "end"): bigint;
   /** Select EOF and write all chunks atomically. Success includes the resulting description offset;
    * failure is negative WASI errno. A partial write reports only its committed bytes and offset. */
   append(
@@ -289,9 +293,10 @@ export const F_UNLCK = 2;
 
 interface FileLockRange {
   readonly type: 0 | 1 | 2;
-  readonly start: number;
+  readonly whence?: "set" | "current" | "end";
+  readonly start: number | bigint;
   /** Length in bytes; 0 means to EOF (infinity). */
-  readonly len: number;
+  readonly len: number | bigint;
 }
 
 export interface FileLockConflict {

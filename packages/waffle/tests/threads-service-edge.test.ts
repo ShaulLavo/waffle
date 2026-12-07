@@ -35,7 +35,7 @@ for (const spans of [[], [{ address: 64, length: 0 }]]) {
       expect(
         await value.service.submit(value.call(), { kind: "write", fd: value.fd, spans }),
       ).toEqual({ kind: "ok", value: 0 });
-      expect(value.resource.offset).toBe(0);
+      expect(value.client.seek(value.resource.handle, 0n, "current")).toBe(0n);
       expect((await value.client.statAsync(value.resource.handle)).size).toBe(65536);
     } finally {
       await value.dispose();

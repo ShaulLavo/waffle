@@ -12,7 +12,7 @@ export type FdServiceEvent =
       call: CallKey;
       request: ThreadOperation;
       result: ThreadResult;
-      original: { references: number; offset: number | undefined } | undefined;
+      original: { references: number } | undefined;
     }
   | { kind: "fd-rebound"; references: number };
 
@@ -54,7 +54,6 @@ ThreadService.prototype.submit = function (call, request) {
       const resource = file?.resource;
       if (resource?.kind === "file") resource.fdflags = 4;
     }
-    const pin = original?.resource;
     self.postMessage({
       kind: "fd-completed",
       call,
@@ -62,7 +61,6 @@ ThreadService.prototype.submit = function (call, request) {
       result,
       original: original && {
         references: original.references,
-        offset: pin?.kind === "file" ? pin.offset : undefined,
       },
     });
     return result;

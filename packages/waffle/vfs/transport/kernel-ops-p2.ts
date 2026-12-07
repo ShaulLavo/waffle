@@ -52,6 +52,7 @@ export interface Phase2DispatchHost {
 }
 
 const LOCK_TYPE_BY_CODE = ["unlock", "shared", "exclusive"] as const;
+const LOCK_WHENCE_BY_CODE = ["set", "current", "end"] as const;
 
 function requireSocketOfd(ofd: CanonicalOfd): UnixSocketEndpoint {
   if (ofd.resource.kind !== "socket" || !(ofd.resource.socket instanceof UnixSocketEndpoint)) {
@@ -229,8 +230,14 @@ async function handleFcntlLock(
   }
   const cmd = req.flags & 0xff;
   const typeCode = (req.flags >>> 8) & 0xff;
+  const whenceCode = (req.flags >>> 16) & 0x3;
+  const extraBits = req.flags >>> 18;
   const lockType = LOCK_TYPE_BY_CODE[typeCode];
   if (!lockType) throw new VfsErrnoError(Errno.EINVAL, `Invalid fcntl lock type ${typeCode}`);
+  const whence = extraBits === 0 ? LOCK_WHENCE_BY_CODE[whenceCode] : undefined;
+  if (!whence) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid fcntl lock whence ${req.flags >>> 16}`);
+  }
   const isPosixCmd =
     cmd === FcntlLockCmd.POSIX_SETLK ||
     cmd === FcntlLockCmd.POSIX_SETLKW ||
@@ -243,14 +250,49 @@ async function handleFcntlLock(
     throw new VfsErrnoError(Errno.EINVAL, `Unsupported fcntl lock cmd ${cmd}`);
   }
   const style: "posix" | "ofd" = isOfdCmd ? "ofd" : "posix";
-  const start = req.arg1;
-  const length = req.arg2;
+  const start = BigInt.asIntN(64, req.arg1);
+  const length = BigInt.asIntN(64, req.arg2);
   const file = entry.ofd.resource.file;
   const holder = { pid: proc.taskPid, fdId: entry.slotId };
 
   if (cmd === FcntlLockCmd.POSIX_GETLK || cmd === FcntlLockCmd.OFD_GETLK) {
     if (lockType === "unlock") throw new VfsErrnoError(Errno.EINVAL, "F_GETLK forbids unlock");
-    const conflict = file.getLock({ style, type: lockType, start, length }, holder);
+    await handleFcntlGetLock(
+      host,
+      entry.ofd,
+      file,
+      { style, type: lockType, whence, start, length },
+      holder,
+    );
+    return;
+  }
+
+  const wait = cmd === FcntlLockCmd.POSIX_SETLKW || cmd === FcntlLockCmd.OFD_SETLKW;
+  entry.ofd.pinIo();
+  try {
+    await file.lock({ style, type: lockType, whence, start, length, wait, signal }, holder);
+    host.finishOk(0n, 0);
+  } finally {
+    await entry.ofd.unpinIo();
+  }
+}
+
+async function handleFcntlGetLock(
+  host: Phase2DispatchHost,
+  ofd: CanonicalOfd,
+  file: Extract<CanonicalOfd["resource"], { readonly kind: "vfs" }>["file"],
+  request: {
+    readonly style: "posix" | "ofd";
+    readonly type: "shared" | "exclusive";
+    readonly whence: "set" | "current" | "end";
+    readonly start: bigint;
+    readonly length: bigint;
+  },
+  holder: { readonly pid: number; readonly fdId: bigint },
+): Promise<void> {
+  ofd.pinIo();
+  try {
+    const conflict = await file.getLock(request, holder);
     if (!conflict) {
       host.finishOk(0n, 0);
       return;
@@ -262,16 +304,8 @@ async function handleFcntlLock(
     view.setBigInt64(8, conflict.start, true);
     view.setBigInt64(16, conflict.length, true);
     host.finishOk(1n, 24);
-    return;
-  }
-
-  const wait = cmd === FcntlLockCmd.POSIX_SETLKW || cmd === FcntlLockCmd.OFD_SETLKW;
-  entry.ofd.pinIo();
-  try {
-    await file.lock({ style, type: lockType, start, length, wait, signal }, holder);
-    host.finishOk(0n, 0);
   } finally {
-    await entry.ofd.unpinIo();
+    await ofd.unpinIo();
   }
 }
 

@@ -26,12 +26,10 @@ import {
   ENOBUFS,
   ENOTCAPABLE,
   ENOTSUP,
-  EOVERFLOW,
   EVENTRWFLAGS_HANGUP,
   EVENTTYPE_CLOCK,
   EVENTTYPE_FD_READ,
   isSupportedClock,
-  MAX_FILE_SIZE,
   nowNs,
   pollHangup,
   pollMemoryError,
@@ -141,44 +139,7 @@ function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
   };
 }
 
-function resolveRangeBase(
-  opts: WasiOptions,
-  resource: Extract<Resource, { kind: "file" | "directory" }>,
-  whence: number,
-): bigint | null {
-  switch (whence) {
-    case 0:
-      return 0n;
-    case 1:
-      return BigInt(resource.kind === "file" ? resource.offset : 0);
-    case 2:
-      return BigInt(opts.fs.stat(resource.handle).size);
-    default:
-      return null;
-  }
-}
-
-function resolveRange(
-  opts: WasiOptions,
-  resource: Extract<Resource, { kind: "file" | "directory" }>,
-  whence: number,
-  start: bigint,
-  len: bigint,
-): { readonly start: number; readonly len: number } | number {
-  const base = resolveRangeBase(opts, resource, whence);
-  if (base === null) return EINVAL;
-  const pos = base + start;
-  if (len === 0n) {
-    if (pos < 0n) return EINVAL;
-    if (pos > MAX_FILE_SIZE) return EOVERFLOW;
-    return { start: Number(pos), len: 0 };
-  }
-  const rangeStart = len > 0n ? pos : pos + len;
-  const rangeEnd = len > 0n ? pos + len : pos;
-  if (rangeStart < 0n || rangeEnd < 0n) return EINVAL;
-  if (rangeStart > MAX_FILE_SIZE || rangeEnd > MAX_FILE_SIZE) return EOVERFLOW;
-  return { start: Number(rangeStart), len: Number(rangeEnd - rangeStart) };
-}
+const LOCK_WHENCE = ["set", "current", "end"] as const;
 
 export function releasePosixHandle(state: WasiState, resource: Resource): void {
   if (resource.kind !== "file" && resource.kind !== "directory") return;
@@ -270,7 +231,8 @@ export function fdLock(
 ): number {
   if (cmd < F_GETLK || cmd > F_OFD_SETLKW) return EINVAL;
   if (type !== F_RDLCK && type !== F_WRLCK && type !== F_UNLCK) return EINVAL;
-  if (whence < 0 || whence > 2) return EINVAL;
+  const seekWhence = LOCK_WHENCE[whence];
+  if (!seekWhence) return EINVAL;
   const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
   const out = outPtr >>> 0;
   if (isGet && out + 24 > state.memory.bytes().length) return EFAULT;
@@ -278,12 +240,10 @@ export function fdLock(
   if (typeof resource === "number") return resource;
   const locks = state.opts.fs.locks;
   if (!locks) return ENOTSUP;
-  const resolved = resolveRange(state.opts, resource, whence, start, len);
-  if (typeof resolved === "number") return resolved;
   const owner = locks.owner ?? 0;
   const isOfd = cmd === F_OFD_GETLK || cmd === F_OFD_SETLK || cmd === F_OFD_SETLKW;
   const ofdId = isOfd ? resourceOfdId(resource, owner) : undefined;
-  const range = { type, start: resolved.start, len: resolved.len } as const;
+  const range = { type, whence: seekWhence, start, len } as const;
   const pid = state.opts.pid ?? 1;
   if (isGet) {
     const conflict = locks.getRangeLock(resource.handle, ofdId, range, pid);
@@ -312,6 +272,12 @@ function isInterruptPending(opts: WasiOptions): boolean {
   return opts.interrupt !== undefined && controlLoad(opts.interrupt, 0) !== 0;
 }
 
+function fileReadableBytes(state: WasiState, handle: number): number {
+  const size = state.opts.fs.stat(handle).size;
+  const offset = Number(state.opts.fs.seek(handle, 0n, "current"));
+  return Math.max(0, size - offset);
+}
+
 function pollFdEvent(state: WasiState, sub: { userdata: bigint; type: number; fd: number }) {
   const entry = state.descriptors.get(sub.fd);
   if (!entry) return { ...sub, error: EBADF, nbytes: 0n, flags: 0 };
@@ -325,8 +291,8 @@ function pollFdEvent(state: WasiState, sub: { userdata: bigint; type: number; fd
           writable: true,
           hangup: false,
           nbytes:
-            resource.kind === "file"
-              ? Math.max(0, state.opts.fs.stat(resource.handle).size - resource.offset)
+            resource.kind === "file" && sub.type === EVENTTYPE_FD_READ
+              ? fileReadableBytes(state, resource.handle)
               : 0,
         }
       : resource.readiness();

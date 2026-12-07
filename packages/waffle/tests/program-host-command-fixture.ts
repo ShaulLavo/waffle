@@ -104,7 +104,7 @@ export async function commandShell(
         throw new Error("missing file");
       const handle = resolved.node;
       filesystem.retain(handle);
-      descriptors.openAt(fd, { kind: "file", handle, offset: 0, append }, 2n | 64n, 0n, () =>
+      descriptors.openAt(fd, { kind: "file", handle, append }, 2n | 64n, 0n, () =>
         filesystem.release(handle),
       );
     },

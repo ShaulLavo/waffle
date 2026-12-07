@@ -73,7 +73,6 @@ import {
   type PosixTeardownMode,
 } from "./worker/stdio.js";
 import { drainDiagnostic } from "./diagnostic.js";
-import { withFileOffset } from "../core/open-file.js";
 import type { ProcessABI } from "../proc/abi.js";
 
 import { ExecutableFormatError, startFailure, type StartFailure } from "../proc/start-failure.js";
@@ -1110,34 +1109,17 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       if (resource.kind !== "file")
         return immediate ? (resource.tryWrite?.([data]) ?? -58) : resource.write([data]);
       if (immediate) {
-        return withFileOffset(
-          resource,
-          () => {
-            if (resource.append) {
-              const result = fs.tryAppend(resource.handle, [data]);
-              if (typeof result === "number") return result;
-              resource.offset = result.offset;
-              return result.written;
-            }
-            const written = fs.tryWrite(resource.handle, [data], resource.offset);
-            if (written >= 0) resource.offset += written;
-            return written;
-          },
-          true,
-        );
-      }
-      const written = withFileOffset(resource, () => {
         if (resource.append) {
-          const result = fs.append(resource.handle, [data]);
-          if (typeof result === "number") return result;
-          resource.offset = result.offset;
-          return result.written;
+          const result = fs.tryAppend(resource.handle, [data]);
+          return typeof result === "number" ? result : result.written;
         }
-        const written = fs.write(resource.handle, [data], resource.offset);
-        if (written >= 0) resource.offset += written;
-        return written;
-      });
-      return written;
+        return fs.tryWrite(resource.handle, [data]);
+      }
+      if (resource.append) {
+        const result = fs.append(resource.handle, [data]);
+        return typeof result === "number" ? result : result.written;
+      }
+      return fs.write(resource.handle, [data]);
     };
     writeDiagnostic = (data) => {
       diagnosticWrite = true;

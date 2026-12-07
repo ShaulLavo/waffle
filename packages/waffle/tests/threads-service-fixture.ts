@@ -95,7 +95,7 @@ export async function serviceFixture(
       throw new Error(`thread fixture file is missing: ${String(resolved)}`);
     const handle = resolved.node;
     client.retain(handle);
-    const resource = { kind: "file" as const, handle, offset: 0, append: false };
+    const resource = { kind: "file" as const, handle, append: false };
     const fd = descriptors.open(resource, RIGHTS_ALL, RIGHTS_ALL, () => client.release(handle));
     const writer = pipe.retain(1, "write");
     const writerFd = descriptors.open(writer, RIGHTS_ALL, RIGHTS_ALL);

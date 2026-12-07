@@ -351,7 +351,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await f1a.lock({ style: "flock", type: "unlock" });
 
     // POSIX record lock: F_GETLK reports conflict with pid 202
-    const conflict = f1a.getLock({ style: "posix", type: "shared", start: 5n, length: 10n });
+    const conflict = await f1a.getLock({ style: "posix", type: "shared", start: 5n, length: 10n });
     expect(conflict).toEqual({ type: "exclusive", pid: 202, start: 0n, length: 10n });
 
     // POSIX deadlock detection (P1 holds [100..110), P2 holds [0..10); P1 waits on [0..10), P2 requests [100..110) -> EDEADLK)
@@ -375,7 +375,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     // Closing ANY FD of P1 for that inode releases P1's POSIX locks (f1b closes -> f1a's POSIX lock released!)
     await f1b.close();
     expect(
-      f2.getLock({ style: "posix", type: "exclusive", start: 100n, length: 10n }),
+      await f2.getLock({ style: "posix", type: "exclusive", start: 100n, length: 10n }),
     ).toBeUndefined();
 
     // OFD record locks survive closing a duplicate FD until the final OFD reference closes

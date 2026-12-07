@@ -17,7 +17,6 @@ import {
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js";
 import { collectDirectoryJob, confirmDirectoryProcess } from "../proc/directory.js";
-import { shareFileResource } from "../core/open-file.js";
 import { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
 import {
@@ -294,21 +293,16 @@ test("runtime diagnostics claim the execution failure before a queued signal can
 });
 
 for (const append of [false, true])
-  test(`file stderr diagnostics bound shared-offset waits (append=${append})`, async () => {
-    let lock!: SharedArrayBuffer;
+  test(`file stderr diagnostics bound EAGAIN waits (append=${append})`, async () => {
     let blockingWrites = 0;
     const started = performance.now();
     const result = await fixture({
       instantiated({ wasi, fs }) {
-        const resource = { kind: "file" as const, handle: 17, offset: 0, append };
-        lock = shareFileResource(resource, fs.connection);
+        const resource = { kind: "file" as const, handle: 17, append };
         const alias = wasi.descriptors.open(resource, 1n << 6n, 0n);
         wasi.descriptors.close(2);
         wasi.descriptors.inherit(2, wasi.descriptors.get(alias)!);
         wasi.descriptors.close(alias);
-        // A live owner makes blocking withFileOffset wait indefinitely. Immediate mode must
-        // return EAGAIN to the shared drain instead, so the five-second deadline still applies.
-        Atomics.store(new Int32Array(lock), 0, fs.connection.owner);
         fs.write = () => {
           blockingWrites++;
           return -64;
@@ -325,7 +319,6 @@ for (const append of [false, true])
       },
     });
     const elapsed = performance.now() - started;
-    Atomics.store(new Int32Array(lock), 0, 0);
     expect(elapsed).toBeLessThan(6_000);
     expect(blockingWrites).toBe(0);
     expect(result.messages.filter((message) => message.type === "error")).toMatchObject([
@@ -344,16 +337,15 @@ for (const append of [false, true])
     const expected = new TextEncoder().encode("Error: file diagnostic\n");
     const result = await fixture({
       instantiated({ wasi, fs }) {
-        const resource = { kind: "file" as const, handle: 17, offset: 4, append };
+        const resource = { kind: "file" as const, handle: 17, append };
         const alias = wasi.descriptors.open(resource, 1n << 6n, 0n);
-        shareFileResource(resource, fs.connection);
         wasi.descriptors.inherit(2, wasi.descriptors.get(alias)!);
         fs.write = fs.append = () => {
           throw new Error("blocking diagnostic file I/O");
         };
         fs.tryWrite = (_handle, data, offset) => {
           expect(append).toBe(false);
-          expect(offset).toBe(4 + chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+          expect(offset).toBeUndefined();
           const part = data[0]!.slice(0, 3);
           chunks.push(part);
           return part.length;
@@ -704,15 +696,15 @@ test("descriptor release failures drain the table and filesystem but require the
     {
       instantiated({ wasi }) {
         descriptors = wasi.descriptors;
-        wasi.descriptors.open({ kind: "file", handle: 2, offset: 0, append: false }, 0n, 0n, () => {
+        wasi.descriptors.open({ kind: "file", handle: 2, append: false }, 0n, 0n, () => {
           released.push("first");
           throw new Error("first descriptor failed");
         });
-        wasi.descriptors.open({ kind: "file", handle: 3, offset: 0, append: false }, 0n, 0n, () => {
+        wasi.descriptors.open({ kind: "file", handle: 3, append: false }, 0n, 0n, () => {
           released.push("second");
           throw new Error("second descriptor failed");
         });
-        wasi.descriptors.open({ kind: "file", handle: 4, offset: 0, append: false }, 0n, 0n, () => {
+        wasi.descriptors.open({ kind: "file", handle: 4, append: false }, 0n, 0n, () => {
           released.push("last");
         });
       },
@@ -1485,14 +1477,12 @@ test("beforeBindings can release default stdio while fd3 inheritance preserves t
 });
 
 for (const append of [false, true])
-  test(`executor post follows live files and shared offsets (append=${append})`, async () => {
-    const { shareFileResource } = await import("../core/open-file.js");
-    const writes: [number, string][] = [];
+  test(`executor post follows live files with sequential kernel I/O (append=${append})`, async () => {
+    const writes: [number | undefined, string][] = [];
     const result = await fixture({
       instantiated({ wasi, fs, post }) {
-        const resource = { kind: "file" as const, handle: 17, offset: 4, append };
+        const resource = { kind: "file" as const, handle: 17, append };
         const alias = wasi.descriptors.open(resource, 1n << 6n, 0n);
-        shareFileResource(resource, fs.connection);
         fs.write = (_handle, chunks, offset) => {
           writes.push([offset, new TextDecoder().decode(chunks[0])]);
           return chunks[0]!.length;
@@ -1504,12 +1494,9 @@ for (const append of [false, true])
         wasi.descriptors.inherit(1, wasi.descriptors.get(alias)!);
         wasi.descriptors.inherit(2, wasi.descriptors.get(alias)!);
         expect(post("stdout", new Uint8Array())).toBe(true);
-        expect(resource.offset).toBe(4);
         expect(writes).toEqual([]);
         expect(post("stdout", new Uint8Array([65]))).toBe(true);
-        expect(resource.offset).toBe(append ? 100 : 5);
         expect(post("stderr", new Uint8Array([66]))).toBe(true);
-        expect(resource.offset).toBe(append ? 100 : 6);
         wasi.descriptors.close(1);
         expect(post("stdout", new Uint8Array([67]))).toBe(false);
       },
@@ -1522,8 +1509,8 @@ for (const append of [false, true])
             [99, "B"],
           ]
         : [
-            [4, "A"],
-            [5, "B"],
+            [undefined, "A"],
+            [undefined, "B"],
           ],
     );
     expect(
@@ -1583,11 +1570,7 @@ test("an inherited terminal alias keeps its destination when that target fd is r
         fs.write = () => {
           throw new Error("terminal provenance must not follow fd1's file redirect");
         };
-        const file = wasi.descriptors.open(
-          { kind: "file", handle: 17, offset: 0, append: false },
-          0n,
-          0n,
-        );
+        const file = wasi.descriptors.open({ kind: "file", handle: 17, append: false }, 0n, 0n);
         wasi.descriptors.inherit(1, wasi.descriptors.get(file)!);
         expect(post("stderr", new Uint8Array([65]))).toBe(true);
       },

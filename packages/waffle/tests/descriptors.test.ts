@@ -7,21 +7,20 @@ import {
 } from "../core/descriptors";
 
 const rights = { rightsBase: 7n, rightsInheriting: 3n };
-test("duplicates share file offset and flags but not capability rights", () => {
+test("duplicates share file flags and open description but not capability rights", () => {
   const table = new DescriptorTable();
   const file: Extract<Resource, { kind: "file" }> = {
     kind: "file",
     handle: 9,
-    offset: 0,
     append: false,
   };
   const description = new OpenDescription(file);
   const fd = table.add(description, rights);
   const dup = table.dup(fd);
-  file.offset = 17;
+  file.append = true;
   table.get(dup)!.rightsBase = 1n;
   expect(table.get(dup)!.description.resource).toBe(file);
-  expect(file.offset).toBe(17);
+  expect(file.append).toBe(true);
   expect(table.get(fd)!.rightsBase).toBe(7n);
   expect(description.references).toBe(2);
 });

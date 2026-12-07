@@ -10,7 +10,7 @@ import {
   FD_RIGHT_WRITE,
 } from "../kernel/index.js";
 import type { OpenOptions } from "../types.js";
-import { openAtDir, readdirOpenDir } from "../engine-wasi-ops.js";
+import { openAtDir, readdirOpenDir, reopenOpenFile } from "../engine-wasi-ops.js";
 import { encodeDirectoryEntries } from "./codec.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
@@ -70,10 +70,36 @@ async function handleOpenAt(
   const proc = host.processTable.requireProcess(pid);
   const dirFd = Number(req.arg0);
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
+  const emptyPath = (req.flags & OpenFlagBit.EMPTY_PATH) !== 0;
   if (dirEntry.ofd.resource.kind !== "vfs") {
-    throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${dirFd} is not a directory`);
+    throw new VfsErrnoError(
+      emptyPath ? Errno.EBADF : Errno.ENOTDIR,
+      `Descriptor ${dirFd} is not a VFS handle`,
+    );
   }
-  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, req);
+  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, req, emptyPath);
+}
+
+async function openAtTargetFile(
+  host: Phase2DispatchHost,
+  dirOfd: CanonicalOfd,
+  req: Phase2OpRequest,
+  options: OpenOptions,
+  emptyPath: boolean,
+) {
+  if (dirOfd.resource.kind !== "vfs") throw new VfsErrnoError(Errno.EBADF, "Not a VFS handle");
+  const dirFile = dirOfd.resource.file;
+  if (emptyPath) {
+    if (req.payload.byteLength !== 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "O_EMPTY_PATH requires an empty path");
+    }
+    return reopenOpenFile(host.engine, dirFile, options, req.caller);
+  }
+  return openAtDir(host.engine, req.payload, options, {
+    caller: req.caller,
+    cwd: { mountId: dirFile.mountId, dirIno: dirFile.inode },
+    rooted: (req.flags & OpenFlagBit.ROOTED) !== 0,
+  });
 }
 
 async function handleOpenAtVfsDir(
@@ -81,22 +107,17 @@ async function handleOpenAtVfsDir(
   proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
   dirOfd: CanonicalOfd,
   req: Phase2OpRequest,
+  emptyPath: boolean,
 ): Promise<void> {
   if (dirOfd.resource.kind !== "vfs") return;
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
-  const rooted = (req.flags & OpenFlagBit.ROOTED) !== 0;
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const slot = proc.fds.reserveSlot(0);
   dirOfd.pinIo();
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
   try {
-    const dirFile = dirOfd.resource.file;
-    const file = await openAtDir(host.engine, req.payload, options, {
-      caller: req.caller,
-      cwd: { mountId: dirFile.mountId, dirIno: dirFile.inode },
-      rooted,
-    });
+    const file = await openAtTargetFile(host, dirOfd, req, options, emptyPath);
     openedOfd = new CanonicalOfd(
       { kind: "vfs", file },
       { nonBlock: (req.flags & OpenFlagBit.NONBLOCK) !== 0 },

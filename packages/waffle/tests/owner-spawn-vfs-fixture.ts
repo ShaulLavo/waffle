@@ -3,7 +3,6 @@ import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
-import { shareFileResource } from "../core/open-file.js";
 import { declareModuleMemory } from "../memory/declarations.js";
 import { bytes } from "../memory/reservations.js";
 import { runCommand } from "../proc/command-runner.js";
@@ -78,7 +77,7 @@ export interface OwnerVfsOptions {
 }
 
 /** Describes descriptors as a guest's codec does: kernel fds, never transfer tokens. */
-function describing(identity: VfsIdentity): WorkerDescriptorCodec {
+function describing(): WorkerDescriptorCodec {
   return {
     export(descriptor) {
       const resource: Resource = descriptor.resource;
@@ -87,7 +86,7 @@ function describing(identity: VfsIdentity): WorkerDescriptorCodec {
           kind: "filesystem",
           resource: "file",
           kernelFd: resource.handle,
-          offset: shareFileResource(resource, identity),
+          fdflags: resource.fdflags ?? (resource.append ? 1 : 0),
         };
       if (resource.kind === "directory")
         return { kind: "filesystem", resource: "directory", kernelFd: resource.handle };
@@ -214,7 +213,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   const rootClient = new WorkerProcessClient({
     transport: root,
     descriptors: new DescriptorTable(),
-    codec: describing((root.data as { filesystem: VfsIdentity }).filesystem),
+    codec: describing(),
     postMessage: (message) => notices.push([message, root.pid]),
     registerRevocation: () => () => {},
     processOwner: broker.processOwner(root.pid),
@@ -258,10 +257,10 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     const client = new WorkerProcessClient({
       transport,
       descriptors,
-      codec: describing(identity),
+      codec: describing(),
       postMessage: (message) => notices.push([message, pid]),
       registerRevocation: () => () => {},
-      describeSpawn: () => ({ codec: describing(identity) }),
+      describeSpawn: () => ({ codec: describing() }),
       ...(worker.request.processOwner ? { processOwner: worker.request.processOwner } : {}),
     });
     const unwound = () => worker.emit({ type: "exit", code: 137, signal: 9, sleep: "atomics" });
@@ -306,12 +305,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
       append,
       mode: 0o644,
     });
-    parent.descriptors.openAt(
-      fd,
-      { kind: "file", handle, offset: 0, append },
-      ALL_RIGHTS,
-      ALL_RIGHTS,
-    );
+    parent.descriptors.openAt(fd, { kind: "file", handle, append }, ALL_RIGHTS, ALL_RIGHTS);
     return handle;
   }
 
