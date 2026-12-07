@@ -15,6 +15,7 @@ import {
   stampDirectoryAdmission,
 } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { claimOutcome } from "../proc/outcome.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
@@ -231,6 +232,7 @@ function receiveSyntheticSpawn(
     readonly attachment?: boolean;
     readonly id?: number;
     readonly commandTransfer?: boolean;
+    readonly preselectExitCode?: number;
     readonly beforeReceive?: (pid: number) => void;
     readonly bindings?: readonly {
       fd: number;
@@ -244,6 +246,12 @@ function receiveSyntheticSpawn(
   const childPid = f.identities.pid();
   const childJob = f.identities.job();
   const child = reserveDirectoryProcess(root, childPid, root.pid, childJob, root.pid);
+  if (options.preselectExitCode !== undefined) {
+    claimOutcome(directoryState(child).signals.outcome, {
+      kind: "exited",
+      code: options.preselectExitCode,
+    });
+  }
   stampDirectoryAdmission(root.directory);
   const stamp = armDirectoryStampUnit(root.directory, child.slot, childPid);
   const raw = rowWords(root.directory, child.slot);
@@ -1222,6 +1230,112 @@ for (const mode of ["non-command", "command-transfer", "disposal-during-stop"] a
     expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
     expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
     expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+    f.reservations.dispose();
+  });
+}
+
+for (const mode of ["fence-only", "fence-plus-discard", "discard-only-fence-ok"] as const) {
+  test(`Gate 4 (P2): admitted no-Worker disposal leaves abandoned finalizer with ProcessRetirement until async quiescence fence settles (${mode})`, async () => {
+    const fenceEntered = Promise.withResolvers<void>();
+    const fenceGate = Promise.withResolvers<void>();
+    const fenceError = new Error(`admitted quiescence fence failed (${mode})`);
+    const discardError = new Error(`admitted disposal discard failed (${mode})`);
+    const targetVfsPid = 280;
+    const baseFs = defaultTestFilesystem();
+    const filesystem: ProcessFilesystem = {
+      ...baseFs,
+      async quiesce(identity) {
+        if (identity.pid !== targetVfsPid) return;
+        fenceEntered.resolve();
+        await fenceGate.promise;
+        if (mode !== "discard-only-fence-ok") throw fenceError;
+      },
+    };
+    const f = createBrokerFixture({ filesystem });
+    const { root, member } = await adoptGroupRoot(f);
+    member.stopped();
+
+    if (mode !== "fence-only") {
+      const descriptors = Reflect.get(f.broker, "descriptors") as {
+        discard: () => { discard(token: unknown): void };
+      };
+      const origDiscard = descriptors.discard.bind(descriptors);
+      descriptors.discard = () => ({
+        discard(token: unknown) {
+          if (typeof token === "object" && token && "failAdmittedDiscard" in token)
+            throw discardError;
+          origDiscard().discard(token);
+        },
+      });
+    }
+
+    const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
+      vfsPid: targetVfsPid,
+      preselectExitCode: 0,
+      resources:
+        mode === "fence-only" ? [] : [{ kind: "plain", token: { failAdmittedDiscard: true } }],
+    });
+
+    await owners.receipts.admitted(childPid);
+    await fenceEntered.promise;
+    const noWorkerFinalizers = Reflect.get(f.broker, "noWorkerFinalizers") as Set<SpawnFinalizer>;
+    const finalizer = Array.from(noWorkerFinalizers)[0];
+    expect(finalizer).toBeDefined();
+    expect(owners.receipts.knows(childPid)).toBe(true);
+    expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 1));
+    expect(admissionActive(root.directory)).toBe(1n);
+
+    // Claim closed-root abandonment while ProcessRetirement awaits the async quiescence fence.
+    await owners.receipts.fence(true);
+    expect(finalizer!.state).toBe("abandoned");
+    expect(owners.receipts.knows(childPid)).toBe(true);
+    expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 0));
+    expect(admissionActive(root.directory)).toBe(0n);
+    expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+
+    // Suspend/dispose transport BEFORE the pending fence settles: disposeBindingResources() MUST
+    // NOT resolve finalizer.done early from descriptor discard alone.
+    let doneSettled = false;
+    let doneError: unknown;
+    const observingDone = finalizer!.done.then(
+      () => {
+        doneSettled = true;
+      },
+      (error) => {
+        doneSettled = true;
+        doneError = error;
+      },
+    );
+    const disposalPromise = f.broker.dispose();
+    await flushMicrotasks();
+    expect(doneSettled).toBe(false);
+    expect(owners.receipts.knows(childPid)).toBe(true);
+
+    // Release the held quiescence fence; ProcessRetirement settles abandonment with the real error(s).
+    fenceGate.resolve();
+    await observingDone;
+    expect(doneSettled).toBe(true);
+    if (mode === "fence-only") {
+      expect(doneError).toBe(fenceError);
+    } else if (mode === "discard-only-fence-ok") {
+      expect(doneError).toBe(discardError);
+    } else {
+      expect(doneError).toBeInstanceOf(AggregateError);
+      expect((doneError as AggregateError).errors).toContain(discardError);
+      expect((doneError as AggregateError).errors).toContain(fenceError);
+    }
+    expect(owners.receipts.knows(childPid)).toBe(false);
+    expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+    expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+    expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+
+    let disposalError: unknown;
+    try {
+      await disposalPromise;
+    } catch (error) {
+      disposalError = error;
+    }
+    expect(disposalError).toBeDefined();
     f.reservations.dispose();
   });
 }

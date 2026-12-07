@@ -152,6 +152,10 @@ export class ProcessSupervisor {
   onJobRetirement(listener: (job: number) => void): () => void {
     return this.retirement.onJobRetirement(listener);
   }
+  /** True while `pid` has an in-flight retirement fence or physical stop owned by `ProcessRetirement`. */
+  hasPendingRetirement(pid: number): boolean {
+    return this.retirement.hasPendingRetirement(pid);
+  }
   /** Page-owner shutdown hook. The caller has already fenced every consumer's filesystem
    * and adapter work. Start physical stops without waiting for parent result publication. */
   retireFencedProcesses(): Promise<void> {

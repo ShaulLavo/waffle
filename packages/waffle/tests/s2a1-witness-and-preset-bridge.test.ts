@@ -753,6 +753,8 @@ function createNoLifetimeReceipts(
     readonly exitSpawned?: () => Promise<void>;
     readonly discard: (token: unknown) => void;
     readonly releasePipe: (reservation: PipeReservation) => void;
+    readonly releaseTtyTransfer?: (root: number, transferId: number) => void;
+    readonly collectProcess?: (pid: number, directory: string) => void;
     readonly report: (error: unknown) => void;
   },
 ) {
@@ -764,6 +766,7 @@ function createNoLifetimeReceipts(
       throw new RangeError("shared memory budget exhausted");
     },
     discard: options.discard,
+    ...(options.collectProcess ? { collectProcess: options.collectProcess } : {}),
     admitPresetOutcome: (handle, outcome, stamp, untrack, isOpen) =>
       broker.admitPresetOutcome(handle, outcome, stamp, untrack, isOpen),
     admit: () => {
@@ -777,7 +780,7 @@ function createNoLifetimeReceipts(
       throw new Error("unused");
     },
     releasePipe: options.releasePipe,
-    releaseTtyTransfer() {},
+    releaseTtyTransfer: options.releaseTtyTransfer ?? (() => {}),
     rollback: async () => {},
     handedOut: () => false,
     report: options.report,
@@ -790,11 +793,17 @@ test("Gate 4: no-lifetime fallback retry routes through preset reap bridge when 
     "no-lifetime fallback must never launch a Worker",
   );
   const reports: unknown[] = [];
+  const releasedTtys: number[] = [];
+  const collectedPids: number[] = [];
   const discardError = new Error("codec discard failed in no-lifetime fallback");
   const pipeError = new Error("pipe release failed in no-lifetime fallback");
+  const ttyError = new Error("tty transfer release failed in no-lifetime fallback");
+  const collectError = new Error("process collection failed in no-lifetime fallback");
   let open = true;
   let failDiscard = true;
   let failPipe = true;
+  let failTty = true;
+  let failCollect = false;
 
   const receipts = createNoLifetimeReceipts(broker, {
     open: () => open,
@@ -803,6 +812,14 @@ test("Gate 4: no-lifetime fallback retry routes through preset reap bridge when 
     },
     releasePipe: () => {
       if (failPipe) throw pipeError;
+    },
+    releaseTtyTransfer: (_root, transferId) => {
+      if (failTty) throw ttyError;
+      releasedTtys.push(transferId);
+    },
+    collectProcess: (pid) => {
+      if (failCollect) throw collectError;
+      collectedPids.push(pid);
     },
     report: (error) => void reports.push(error),
   });
@@ -857,8 +874,9 @@ test("Gate 4: no-lifetime fallback retry routes through preset reap bridge when 
   expect(broker.hasBinding(s1.pid)).toBe(false);
   expect(() => supervisor.wait(root.pid, s1.pid)).toThrow();
 
-  // 2. New-job spawn + preselected SIGTERM + pipe release fails -> retry adopts shared job,
-  // installs page record & reap binding, and satisfies both wait() and waitJob().
+  // 2. New-job spawn + preselected SIGTERM + pipe/TTY/collect failures -> retry releases all,
+  // adopts shared job, installs page record & reap binding, and satisfies both wait() and waitJob().
+  failCollect = true;
   const child2Job = identities.job();
   const pipeRes2: PipeReservation = {
     pipeId: "p2",
@@ -871,13 +889,20 @@ test("Gate 4: no-lifetime fallback retry routes through preset reap bridge when 
     job: child2Job,
     id: 2,
     vfsPid: 602,
-    resources: [{ kind: "pipe", reservation: pipeRes2 }],
+    resources: [
+      { kind: "pipe", reservation: pipeRes2 },
+      { kind: "tty", slot: 0, generation: 1, endpointId: 1, role: "slave", transferId: 77 },
+    ],
     preselectSignal: 15,
   });
   receipts.receive(s2.payload);
   await receipts.admitted(s2.pid);
 
   expect(reports).toContain(pipeError);
+  expect(reports).toContain(ttyError);
+  expect(reports).toContain(collectError);
+  expect(releasedTtys).toEqual([]);
+  expect(collectedPids).toEqual([s1.pid]);
   expect(readOutcome(directoryState(s2.child).signals.outcome)).toMatchObject({
     kind: "signaled",
     code: 15,
@@ -887,7 +912,16 @@ test("Gate 4: no-lifetime fallback retry routes through preset reap bridge when 
   expect(Atomics.load(s2.raw, 72)).toBe(packedControl(s2.pid, 0));
 
   failPipe = false;
+  // TTY transfer and process collection failures alone still block confirmation until cleared.
+  await expect(receipts.fence(false)).rejects.toThrow("No-lifetime fallback cleanup failed");
+  expect(Atomics.load(s2.raw, 78)).toBe(packedControl(s2.pid, 0));
+  expect(broker.hasBinding(s2.pid)).toBe(false);
+
+  failTty = false;
+  failCollect = false;
   await receipts.fence(false);
+  expect(releasedTtys).toEqual([77]);
+  expect(collectedPids).toEqual([s1.pid, s2.pid]);
   expect(Atomics.load(s2.raw, 78)).toBe(packedControl(s2.pid, 1));
   expect(Atomics.load(s2.raw, 71)).toBe(packedControl(s2.pid, 1));
   expect(Atomics.load(s2.raw, 72)).toBe(packedControl(s2.pid, 1));
@@ -935,8 +969,11 @@ test("Gate 4: no-lifetime fallback keeps failed resources reachable for fence(tr
   const reports: unknown[] = [];
   const discarded: unknown[] = [];
   const releasedPipes: PipeReservation[] = [];
+  const releasedTtys: number[] = [];
+  const collectedPids: number[] = [];
   let failDiscard = true;
   let failPipe = true;
+  let failTty = true;
   let exitBehavior: () => Promise<void> = async () => {};
 
   const receipts = createNoLifetimeReceipts(broker, {
@@ -949,6 +986,11 @@ test("Gate 4: no-lifetime fallback keeps failed resources reachable for fence(tr
       if (failPipe) throw new Error("transient pipe release failure");
       releasedPipes.push(reservation);
     },
+    releaseTtyTransfer: (_root, transferId) => {
+      if (failTty) throw new Error("transient tty release failure");
+      releasedTtys.push(transferId);
+    },
+    collectProcess: (pid) => void collectedPids.push(pid),
     report: (error) => void reports.push(error),
   });
 
@@ -977,6 +1019,14 @@ test("Gate 4: no-lifetime fallback keeps failed resources reachable for fence(tr
     resources: [
       { kind: "plain" as const, token: tokenA },
       { kind: "pipe" as const, reservation: pipeA },
+      {
+        kind: "tty" as const,
+        slot: 0,
+        generation: 1,
+        endpointId: 1,
+        role: "slave",
+        transferId: 88,
+      },
     ],
   });
   receipts.receive(sA.payload);
@@ -986,11 +1036,14 @@ test("Gate 4: no-lifetime fallback keeps failed resources reachable for fence(tr
   const abandoning = receipts.fence(true);
   failDiscard = false;
   failPipe = false;
+  failTty = false;
   exit1Gate.resolve();
   await abandoning;
 
   expect(discarded).toContain(tokenA);
   expect(releasedPipes).toContain(pipeA);
+  expect(releasedTtys).toEqual([88]);
+  expect(collectedPids).toEqual([sA.pid]);
   expect(sA.transport.resources).toEqual([]);
   expect(receipts.knows(sA.pid)).toBe(false);
   expect(broker.hasBinding(sA.pid)).toBe(false);

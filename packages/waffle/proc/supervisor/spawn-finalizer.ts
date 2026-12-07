@@ -24,6 +24,7 @@ export interface SpawnFinalizerHooks {
 export class SpawnFinalizer {
   #state: SpawnFinalizerState = "pending";
   #settled = false;
+  readonly #abandonedErrors: unknown[] = [];
   readonly #done = Promise.withResolvers<void>();
 
   constructor(private readonly hooks: SpawnFinalizerHooks) {
@@ -120,14 +121,28 @@ export class SpawnFinalizer {
     return true;
   }
 
+  /** Record a cleanup error while another owner still holds abandonment settlement. */
+  recordAbandonedError(error: unknown): void {
+    if (this.#state !== "abandoned" || this.#settled || error === undefined) return;
+    if (!this.#abandonedErrors.includes(error)) this.#abandonedErrors.push(error);
+  }
+
   /** Settle `done` once an abandoned continuation finishes discarding resources and abandoning observation. */
   settleAbandoned(error?: unknown): void {
     if (this.#state !== "abandoned" || this.#settled) return;
     this.#settled = true;
     this.hooks.abandonObservation?.();
     this.hooks.untrack();
-    if (error !== undefined) {
-      this.#done.reject(error);
+    const errors =
+      error !== undefined && !this.#abandonedErrors.includes(error)
+        ? this.#abandonedErrors.concat(error)
+        : this.#abandonedErrors;
+    if (errors.length > 0) {
+      const failure =
+        errors.length === 1
+          ? errors[0]
+          : new AggregateError(errors, "Abandoned spawn cleanup failed");
+      this.#done.reject(failure);
       return;
     }
     this.hooks.onSettled?.(this);

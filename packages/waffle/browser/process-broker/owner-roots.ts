@@ -72,6 +72,8 @@ export interface OwnerRootsHost {
   allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer;
   releaseLifetime(lifetime: SharedArrayBuffer): void;
   discard(token: unknown): void;
+  /** Retire owner-side process state (pipe registry enrollment and TTY mapping) for a refused spawn. */
+  collectProcess(pid: number, directory: string): void;
   admitPresetOutcome(
     handle: DirectoryHandle,
     outcome: ProcessExit,
@@ -155,6 +157,7 @@ export class OwnerRoots {
       allocateLifetime: (directory, pid) => broker.allocateLifetime(directory, pid),
       releaseLifetime: (lifetime) => broker.releaseLifetime(lifetime),
       discard: (token) => broker.discard(token),
+      collectProcess: (pid, directory) => broker.collectProcess(pid, directory),
       advanceDisposed: (sourceImage, id) => this.host.joins.advanceDisposed(sourceImage, id),
       admitPresetOutcome: (handle, outcome, stamp, untrack, open) =>
         broker.admitPresetOutcome(handle, outcome, stamp, untrack, open),
@@ -168,8 +171,8 @@ export class OwnerRoots {
       releasePipe: (reservation) => broker.releasePipe(reservation),
       trackTtyTransfers: (root, ids) => this.trackTtyTransfers(root, ids),
       releaseTtyTransfer: (root, transferId) => {
-        this.ttyTransferRoots.delete(transferId);
         this.host.releaseTtyTransfer(root, transferId);
+        this.ttyTransferRoots.delete(transferId);
       },
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
       handedOut: (transport) => broker.handedOut(transport),

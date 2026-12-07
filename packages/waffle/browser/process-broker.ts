@@ -220,6 +220,7 @@ export class BrowserProcessBroker {
       allocateLifetime: (directory, pid) => this.images.allocateLifetime(directory, pid),
       releaseLifetime: (lifetime) => this.images.releaseLifetime(lifetime),
       discard: (token) => this.descriptors.discard().discard(token),
+      collectProcess: (pid, directory) => this.collectRuntimeProcess(pid, directory),
       admitPresetOutcome: (handle, outcome, stamp, untrack, open) =>
         this.transport
           .admitPresetOutcome(handle, outcome, stamp, untrack, open)

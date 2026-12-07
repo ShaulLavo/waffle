@@ -1121,8 +1121,11 @@ export class WorkerProcessBroker {
     }
     this.supervisor!.failStart(state.pid, error);
     if (finalizer.state === "abandoned") {
-      if (errors.length > 0 || !this.supervisor?.get(state.pid))
-        finalizer.settleAbandoned(cleanupError);
+      if (this.supervisor?.hasPendingRetirement(state.pid)) {
+        if (cleanupError !== undefined) finalizer.recordAbandonedError(cleanupError);
+        return;
+      }
+      finalizer.settleAbandoned(cleanupError);
       return;
     }
     if (transport.commandTransfer) this.throwCleanupErrors(errors, "Spawn transfer cleanup failed");
@@ -1367,16 +1370,7 @@ export class WorkerProcessBroker {
       transport.resources = [];
     }
     if (finalizer?.state === "abandoned") {
-      if (rejected && !rejected.fenced) {
-        wakeWorkerProcess(transport);
-        return;
-      }
-      const abandonErrors = rejected?.rollbackFailure
-        ? [rejected.rollbackFailure.error].concat(discardErrors)
-        : discardErrors;
-      finalizer.settleAbandoned(
-        combineCleanupErrors(abandonErrors, "Process transport disposal discard failed"),
-      );
+      this.disposeAbandonedBinding(pid, finalizer, rejected, discardErrors);
       wakeWorkerProcess(transport);
       return;
     }
@@ -1387,6 +1381,23 @@ export class WorkerProcessBroker {
     }
     if (rejected) this.disposeRejectedBinding(pid, transport, rejected, released, discardFailure);
     wakeWorkerProcess(transport);
+  }
+  private disposeAbandonedBinding(
+    pid: number,
+    finalizer: SpawnFinalizer,
+    rejected: RejectedCleanup | undefined,
+    discardErrors: readonly unknown[],
+  ): void {
+    if ((rejected && !rejected.fenced) || this.supervisor?.hasPendingRetirement(pid)) {
+      for (const error of discardErrors) finalizer.recordAbandonedError(error);
+      return;
+    }
+    const abandonErrors = rejected?.rollbackFailure
+      ? [rejected.rollbackFailure.error].concat(discardErrors)
+      : discardErrors;
+    finalizer.settleAbandoned(
+      combineCleanupErrors(abandonErrors, "Process transport disposal discard failed"),
+    );
   }
   private disposeRejectedBinding(
     pid: number,

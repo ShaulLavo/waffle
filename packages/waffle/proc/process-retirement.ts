@@ -157,6 +157,17 @@ export class ProcessRetirement {
       this.retireListeners.delete(listener);
     };
   }
+  /** True while `pid` has an in-flight retirement fence or physical stop that will settle its finalizer. */
+  hasPendingRetirement(pid: number): boolean {
+    const finishing = this.finishing.get(pid);
+    if (finishing && !finishing.retirement) return true;
+    for (const records of this.consumers.values()) {
+      for (const record of records) {
+        if (record.pid === pid && record.stopping && !record.retirement) return true;
+      }
+    }
+    return false;
+  }
   retireFencedProcesses(): Promise<void> {
     const handles: Promise<void>[] = [];
     for (const records of this.consumers.values()) this.addFencedHandles(records, handles);
@@ -702,6 +713,7 @@ export class ProcessRetirement {
         record.retirement =
           record.image.request === null ? { kind: "external" } : { kind: "complete" };
         this.releaseRetiredConsumer(record);
+        if (record.finalizer?.abandoned) record.finalizer.settleAbandoned();
         this.notifyRetirement(record.job);
       },
       (error) => {

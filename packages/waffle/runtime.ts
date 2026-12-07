@@ -188,6 +188,7 @@ export type RuntimeSupervisor = Omit<
   | "admitPresetRecord"
   | "finalizePresetRecord"
   | "completeDisposedNoWorkerRetirement"
+  | "hasPendingRetirement"
 >;
 export type ProcessService = Omit<
   BrowserProcessBroker,

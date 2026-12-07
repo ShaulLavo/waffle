@@ -33,7 +33,7 @@ import {
   type SpawnRequest,
 } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
-import { type WorkerProcessTransport } from "../../proc/worker-client.js";
+import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
@@ -60,6 +60,8 @@ export interface SpawnReceiptsHost {
     untrack: () => void,
     open: () => boolean,
   ): Promise<void>;
+  /** Retire owner-side process state (pipe registry enrollment and TTY mapping) for a refused spawn. */
+  collectProcess?(pid: number, directory: string): void;
   /** Route kernel-loss errors during no-lifetime cleanup to the fault fence without confirming. */
   kernelLost?(error: unknown): void;
   admit(
@@ -121,6 +123,7 @@ interface SpawnReceived {
   readonly ttyTransfers: Set<number>;
   finalizer?: SpawnFinalizer;
   failedFallback?: FailedFallback;
+  processCollected: boolean;
   settled?: Promise<void>;
   released: boolean;
   abandoned: boolean;
@@ -232,6 +235,7 @@ export class SpawnReceipts {
       committed,
       reservations: new Set(committedReservations(committed)),
       ttyTransfers: new Set(ttyTransferIds),
+      processCollected: false,
       released: false,
       abandoned: false,
     };
@@ -451,7 +455,20 @@ export class SpawnReceipts {
     const reservationErrors = this.releaseReservations(entry);
     const discarded = this.discardPlain(entry.payload.transport.resources);
     entry.payload.transport.resources = discarded.remaining;
-    return reservationErrors.concat(discarded.errors);
+    const collectErrors = this.collectNoLifetimeProcess(entry);
+    return reservationErrors.concat(discarded.errors, collectErrors);
+  }
+
+  private collectNoLifetimeProcess(entry: SpawnReceived): unknown[] {
+    if (entry.processCollected || !this.host.collectProcess) return [];
+    try {
+      this.host.collectProcess(entry.pid, workerProcessDirectoryId(entry.payload.transport));
+      entry.processCollected = true;
+      return [];
+    } catch (error) {
+      this.host.report(error);
+      return [error];
+    }
   }
 
   private async exitFallback(entry: SpawnReceived): Promise<boolean> {
