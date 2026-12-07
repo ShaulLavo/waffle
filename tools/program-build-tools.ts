@@ -53,11 +53,15 @@ export interface WasiBuildRecipe {
 export interface WasiBuildOptions {
   /** Link Waffle's shared Preview 1 command-cwd startup object (`waffle-command-cwd.o`). */
   readonly commandCwd?: boolean;
+  /** Opt into Waffle's Phase 1 C fork-to-exec profile (`-D_WAFFLE_FORK_PROFILE`, `waffle-process.o`, `waffle-fork.o`). */
+  readonly forkProfile?: boolean;
 }
 
 export type CommandCwdVerification = "shared" | "none";
 
 export type RuntimeProcVerification = "none" | "signals";
+
+export type ForkProfileVerification = "required" | "none";
 
 export interface WasiGuestVerification {
   readonly sdk?: string;
@@ -84,6 +88,15 @@ export interface WasiGuestVerification {
    *   resolves it. `commandCwd: "shared"` implies this check whenever `abort` is linked.
    */
   readonly runtimeProc?: RuntimeProcVerification;
+  /**
+   * Layer 3 verification for Waffle's opt-in C fork-to-exec profile:
+   * - `"required"`: module imports `runtime_proc.fork_{begin,restore,exit}`, uses standard
+   *   exnref exception handling (tag present, zero legacy EH opcodes), keeps `__stack_pointer`
+   *   as the sole mutable global with no passive data segments or table mutations, and its
+   *   landing path reads nothing from a frame allocated after the snapshot.
+   * - `"none"`: module imports none of `runtime_proc.fork_{begin,restore,exit}`.
+   */
+  readonly forkProfile?: ForkProfileVerification;
 }
 
 export const wasiLibcBuildInputs = [
@@ -98,6 +111,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/process-groups.patch",
   "patches/wasi-libc/tty.patch",
   "patches/wasi-libc/posix-spawn-exec.patch",
+  "patches/wasi-libc/fork-profile.patch",
 ] as const;
 
 /**
@@ -144,8 +158,14 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const directory = dirname(sysroot);
   const linker = resolve(sdk, "bin/clang");
   const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
-  const cFlags: readonly string[] = wasiSjljCompileFlags;
-  const cLinkFlags = (options.commandCwd ? [commandCwdObject] : []).concat(wasiSjljLinkFlags);
+  const processObject = resolve(sysroot, "lib", wasiTarget, "waffle-process.o");
+  const forkObject = resolve(sysroot, "lib", wasiTarget, "waffle-fork.o");
+  const cFlags: readonly string[] = options.forkProfile
+    ? (wasiSjljCompileFlags as readonly string[]).concat("-D_WAFFLE_FORK_PROFILE")
+    : wasiSjljCompileFlags;
+  const cLinkFlags = (options.commandCwd ? [commandCwdObject] : [])
+    .concat(options.forkProfile ? [processObject, forkObject] : [])
+    .concat(wasiSjljLinkFlags);
   const rustflags = [
     "-C",
     "link-self-contained=no",
@@ -169,6 +189,8 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     sysroot,
     linker,
     commandCwdObject,
+    processObject,
+    forkObject,
     cFlags,
     cLinkFlags,
     rustflags,
@@ -182,6 +204,7 @@ const wasiSysrootOutputs = [
   "waffle-command-cwd.o",
   "waffle-process.o",
   "waffle-locks.o",
+  "waffle-fork.o",
 ] as const;
 
 function hasSysrootOutputs(sysroot: string): boolean {
@@ -974,6 +997,282 @@ function verifyRuntimeProc(
   );
 }
 
+const forkProfileImports = ["fork_begin", "fork_restore", "fork_exit"] as const;
+
+function skipSignedLeb(reader: Reader): void {
+  for (let count = 0; count < 10; count++) {
+    const byte = reader.slice(1)[0]!;
+    if (!(byte & 0x80)) return;
+  }
+  throw new Error("oversized signed Wasm integer");
+}
+
+function skipConstExpr(reader: Reader, path: string): void {
+  for (;;) {
+    const opcode = reader.slice(1)[0]!;
+    if (opcode === 0x0b) return;
+    if (opcode === 0x41 || opcode === 0x42 || opcode === 0xd0) {
+      skipSignedLeb(reader);
+      continue;
+    }
+    if (opcode === 0x43) {
+      reader.slice(4);
+      continue;
+    }
+    if (opcode === 0x44) {
+      reader.slice(8);
+      continue;
+    }
+    if (opcode === 0x23 || opcode === 0xd2) {
+      reader.integer();
+      continue;
+    }
+    if (
+      opcode === 0x6a ||
+      opcode === 0x6b ||
+      opcode === 0x6c ||
+      opcode === 0x7c ||
+      opcode === 0x7d ||
+      opcode === 0x7e
+    ) {
+      continue;
+    }
+    throw new Error(`${path}: unsupported constant-expression opcode 0x${opcode.toString(16)}`);
+  }
+}
+
+function inspectGlobalSection(path: string, section: Reader): number {
+  const count = section.integer();
+  let mutableIndex = -1;
+  for (let index = 0; index < count; index++) {
+    const valueType = section.slice(1)[0]!;
+    const mutable = section.slice(1)[0]!;
+    skipConstExpr(section, path);
+    if (mutable === 0) continue;
+    assert.equal(
+      mutableIndex,
+      -1,
+      `${path}: fork profile allows only __stack_pointer as a mutable global (found second mutable global ${index})`,
+    );
+    assert.equal(
+      valueType,
+      0x7f,
+      `${path}: fork profile mutable global ${index} must be i32 __stack_pointer`,
+    );
+    mutableIndex = index;
+  }
+  return mutableIndex;
+}
+
+function inspectDataSection(path: string, section: Reader): void {
+  const count = section.integer();
+  for (let index = 0; index < count; index++) {
+    const flags = section.integer();
+    assert.notEqual(flags, 1, `${path}: fork profile forbids passive data segments`);
+    if (flags === 2) section.integer();
+    if (flags === 0 || flags === 2) skipConstExpr(section, path);
+    section.slice(section.integer());
+  }
+}
+
+function inspectForkBinarySections(path: string, bytes: Uint8Array) {
+  const reader = new Reader(bytes);
+  reader.slice(8);
+  let hasTagSection = false;
+  let stackPointerGlobal = -1;
+  while (reader.offset < bytes.length) {
+    const kind = reader.integer();
+    const section = new Reader(reader.slice(reader.integer()));
+    if (kind === 6) stackPointerGlobal = inspectGlobalSection(path, section);
+    else if (kind === 11) inspectDataSection(path, section);
+    else if (kind === 13) hasTagSection = true;
+  }
+  return { hasTagSection, stackPointerGlobal };
+}
+
+interface DisassembledFunction {
+  readonly name: string;
+  readonly lines: readonly string[];
+}
+
+function splitDisassemblyFunctions(disassembly: string): DisassembledFunction[] {
+  const functions: DisassembledFunction[] = [];
+  let current: { name: string; lines: string[] } | undefined;
+  for (const rawLine of disassembly.split("\n")) {
+    const header = /^[0-9a-f]+\s+<([^>]+)>:\s*$/.exec(rawLine);
+    if (header) {
+      current = { name: header[1]!, lines: [] };
+      functions.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const stripped = rawLine.replace(/#.*$/, "");
+    current.lines.push(stripped);
+  }
+  return functions;
+}
+
+const legacyEhMnemonics = new Set(["try", "catch", "catch_all", "delegate", "rethrow"]);
+const tableMutationMnemonics = new Set([
+  "table.set",
+  "table.grow",
+  "table.init",
+  "table.copy",
+  "table.fill",
+]);
+const landingBlockStartMnemonics = new Set([
+  "if",
+  "else",
+  "block",
+  "loop",
+  "try_table",
+  "try",
+  "catch",
+]);
+const landingBlockEndMnemonics = new Set([
+  "return",
+  "br",
+  "br_if",
+  "br_table",
+  "end",
+  "else",
+  "unreachable",
+]);
+const landingMemoryLoadPattern = /^(?:i32|i64|f32|f64|v128)\.load/;
+
+function instructionMnemonic(line: string): string | undefined {
+  const tabMatch = /\t([a-z][a-z0-9_.]*)\b/.exec(line);
+  if (tabMatch) return tabMatch[1];
+  const plainMatch = /^\s*([a-z][a-z0-9_.]*)\b/.exec(line);
+  return plainMatch?.[1];
+}
+
+function checkLandingSite(
+  path: string,
+  fnName: string,
+  lines: readonly string[],
+  callIndex: number,
+  spSetPattern: RegExp | undefined,
+): void {
+  if (spSetPattern) {
+    for (let index = callIndex - 1; index >= 0; index--) {
+      const line = lines[index]!;
+      const mnemonic = instructionMnemonic(line);
+      if (mnemonic !== undefined && landingBlockStartMnemonics.has(mnemonic)) break;
+      assert.ok(
+        !spSetPattern.test(line),
+        `${path}: fork landing site in ${fnName} allocates a frame before fork_restore`,
+      );
+    }
+  }
+  for (let index = callIndex + 1; index < lines.length; index++) {
+    const line = lines[index]!;
+    const mnemonic = instructionMnemonic(line);
+    if (mnemonic !== undefined && landingBlockEndMnemonics.has(mnemonic)) break;
+    assert.ok(
+      mnemonic === undefined || !landingMemoryLoadPattern.test(mnemonic),
+      `${path}: fork landing site in ${fnName} reads linear memory after fork_restore`,
+    );
+    if (spSetPattern) {
+      assert.ok(
+        !spSetPattern.test(line),
+        `${path}: fork landing site in ${fnName} mutates __stack_pointer after fork_restore`,
+      );
+    }
+  }
+}
+
+function verifyForkLandingFunctions(
+  path: string,
+  disassembly: string,
+  forkRestoreIndex: number,
+  stackPointerGlobal: number,
+): void {
+  const functions = splitDisassemblyFunctions(disassembly);
+  for (const fn of functions) {
+    for (const line of fn.lines) {
+      const mnemonic = instructionMnemonic(line);
+      if (mnemonic === undefined) continue;
+      assert.ok(
+        !legacyEhMnemonics.has(mnemonic),
+        `${path}: fork profile forbids legacy EH opcodes; compile and link with -wasm-use-legacy-eh=false`,
+      );
+      assert.ok(
+        !tableMutationMnemonics.has(mnemonic),
+        `${path}: fork profile forbids mutable table instructions`,
+      );
+    }
+  }
+  const callRestorePattern = new RegExp(`\\bcall\\s+${forkRestoreIndex}(?:\\s|$)`);
+  const spSetPattern =
+    stackPointerGlobal >= 0
+      ? new RegExp(`\\bglobal\\.set\\s+${stackPointerGlobal}(?:\\s|$)`)
+      : undefined;
+  let restoreCallers = 0;
+  for (const fn of functions) {
+    const callLines: number[] = [];
+    for (let index = 0; index < fn.lines.length; index++) {
+      if (callRestorePattern.test(fn.lines[index]!)) callLines.push(index);
+    }
+    if (callLines.length === 0) continue;
+    restoreCallers++;
+    const isInlinedForkSite = fn.lines.some((line) => instructionMnemonic(line) === "try_table");
+    if (!isInlinedForkSite && spSetPattern) {
+      assert.ok(
+        !fn.lines.some((line) => spSetPattern.test(line)),
+        `${path}: fork landing helper ${fn.name} allocates a post-snapshot stack frame`,
+      );
+    }
+    for (const callLine of callLines) {
+      checkLandingSite(path, fn.name, fn.lines, callLine, spSetPattern);
+    }
+  }
+  assert.ok(restoreCallers > 0, `${path}: no function calls runtime_proc.fork_restore`);
+}
+
+function verifyForkProfile(
+  path: string,
+  sdk: string,
+  bytes: Uint8Array,
+  module: WebAssembly.Module,
+  mode?: ForkProfileVerification,
+): void {
+  if (mode === undefined) return;
+  const imported = runtimeProcImports(module);
+  if (mode === "none") {
+    for (const name of forkProfileImports) {
+      assert.ok(
+        !imported.includes(name),
+        `${path}: non-fork guest must not import runtime_proc.${name}`,
+      );
+    }
+    return;
+  }
+  for (const name of forkProfileImports) {
+    assert.ok(imported.includes(name), `${path}: fork guest is missing runtime_proc.${name}`);
+  }
+  const imports = WebAssembly.Module.imports(module);
+  for (const entry of imports) {
+    assert.ok(
+      entry.kind !== "table" && entry.kind !== "global",
+      `${path}: fork profile forbids imported ${entry.kind} ${entry.module}.${entry.name}`,
+    );
+  }
+  const functionImports = imports.filter((entry) => entry.kind === "function");
+  const forkRestoreIndex = functionImports.findIndex(
+    (entry) => entry.module === "runtime_proc" && entry.name === "fork_restore",
+  );
+  const sections = inspectForkBinarySections(path, bytes);
+  const hasTag = sections.hasTagSection || imports.some((entry) => String(entry.kind) === "tag");
+  assert.ok(hasTag, `${path}: fork guest is missing a Wasm exception tag for SjLj`);
+  const disassembly = execFileSync(resolve(sdk, "bin/llvm-objdump"), ["-d", path], {
+    encoding: "utf8",
+    timeout: 60_000,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  verifyForkLandingFunctions(path, disassembly, forkRestoreIndex, sections.stackPointerGlobal);
+}
+
 export interface StandaloneWasiVerification {
   /** Allow explicit low-level ABI probe fixtures that declare their own `runtime_proc.cwd` import. */
   readonly allowDirectAbiProbe?: boolean;
@@ -1039,6 +1338,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const commandAbort = options.commandCwd === "shared" && names.has("abort");
   const runtimeProc = options.runtimeProc ?? (commandAbort ? "signals" : undefined);
   verifyRuntimeProc(path, module, names, runtimeProc);
+  verifyForkProfile(path, sdk, bytes, module, options.forkProfile);
   verifyCappedMemory(path, bytes);
   const cwdSummary = commandCwdSummary(options.commandCwd);
   process.stdout.write(

@@ -30,6 +30,7 @@ const defaultSysrootLibraries = [
   "waffle-command-cwd.o",
   "waffle-process.o",
   "waffle-locks.o",
+  "waffle-fork.o",
 ] as const;
 
 export interface ReceiptedWasiRecipeOptions {

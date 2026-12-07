@@ -1,0 +1,128 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { rewriteInterrupts } from "../interrupt/rewriter.ts";
+import { createRuntime } from "../runtime.ts";
+
+const fixtures = process.env.WAFFLE_LIBC_FIXTURES;
+const decoder = new TextDecoder();
+
+const s2qVariants = [
+  "libc-fork-s2q-O0.wasm",
+  "libc-fork-s2q-O2.wasm",
+  "libc-fork-s2q-Oz-lto.wasm",
+  "libc-fork-s2q-O0-opt.wasm",
+  "libc-fork-s2q-O2-opt.wasm",
+  "libc-fork-s2q-Oz-lto-opt.wasm",
+] as const;
+
+// Minimal valid Wasm module with exported memory but no _start export (precommit ENOEXEC).
+const noStartWasm = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x0a, 0x01,
+  0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+]);
+
+async function runForkFixture(
+  fileName: string,
+  args: readonly string[] = [],
+  extraPrograms: Readonly<Record<string, Uint8Array>> = {},
+) {
+  const source = new Uint8Array(readFileSync(join(fixtures!, fileName)));
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: {
+      fs: new URL("../browser/fs-worker.ts", import.meta.url),
+      notification: new URL("../browser/notification-worker.ts", import.meta.url),
+      processOwner: new URL("../browser/process-owner-worker.ts", import.meta.url),
+    },
+  });
+  try {
+    const preview1 = new URL("../browser/preview1-worker.ts", import.meta.url).href;
+    runtime.registerAdapter("fork-libc", (context, service) =>
+      service.launchWorker(context, {
+        worker: preview1,
+        request: {
+          module: context.module,
+          args: context.request.argv,
+          env: context.request.env,
+          interruptible: context.interruptible,
+        },
+      }),
+    );
+    const path = `/${fileName}`;
+    await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
+    runtime.registerProgram(path, { adapter: "fork-libc", source });
+    for (const [extraPath, extraBytes] of Object.entries(extraPrograms)) {
+      await runtime.filesystem.writeFile(extraPath, extraBytes, { mode: 0o755 });
+      runtime.registerProgram(extraPath, { adapter: "fork-libc", source: extraBytes });
+    }
+    const result = await runtime.run(path, Array.from(args), { deadlineMs: 60_000 });
+    return {
+      stdout: decoder.decode(result.stdout.bytes),
+      stderr: decoder.decode(result.stderr.bytes),
+      exit: result.exit,
+    };
+  } finally {
+    await runtime.dispose();
+  }
+}
+
+describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_command E2E", () => {
+  const s2qExpected = readFileSync(
+    join(import.meta.dir, "fixtures/libc-fork-s2q.expected"),
+    "utf8",
+  );
+  const startCommandExpected = readFileSync(
+    join(import.meta.dir, "fixtures/libc-fork-start-command.expected"),
+    "utf8",
+  );
+
+  for (const variant of s2qVariants) {
+    test(`S2q single-call fork() matrix passes on real Workers (${variant})`, async () => {
+      const bytes = new Uint8Array(readFileSync(join(fixtures!, variant)));
+      rewriteInterrupts(bytes);
+      const result = await runForkFixture(variant);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).toBe(s2qExpected);
+      expect(result.exit).toMatchObject({ kind: "exited", code: 0 });
+    }, 60_000);
+  }
+
+  test("S2q wrapper negative control fails cleanly on uncaught longjmp past fork frame", async () => {
+    for (const variant of ["libc-fork-s2q-O2.wasm", "libc-fork-s2q-Oz-lto-opt.wasm"]) {
+      const result = await runForkFixture(variant, ["wrapper"]);
+      expect(result.stdout).not.toContain("UNEXPECTED wrapper landed");
+      const cleanZeroExit = result.exit?.kind === "exited" && result.exit.code === 0;
+      expect(cleanZeroExit).toBe(false);
+    }
+  }, 60_000);
+
+  const badWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0xff, 0xff, 0xff, 0xff]);
+
+  test("Git start_command-shaped E2E passes on real Workers including ENOEXEC retries", async () => {
+    const result = await runForkFixture(
+      "libc-fork-start-command.wasm",
+      ["--enoexec-targets", "/bin/no-start", "/bin/bad-wasm"],
+      { "/bin/no-start": noStartWasm, "/bin/bad-wasm": badWasm },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe(startCommandExpected);
+    expect(result.exit).toMatchObject({ kind: "exited", code: 0 });
+  }, 60_000);
+
+  test("non-fork libc builds import zero runtime_proc.fork_* symbols", () => {
+    const forkImports = new Set(["fork_begin", "fork_restore", "fork_exit"]);
+    for (const file of [
+      "libc-cloexec-stock.wasm",
+      "abort-guest.wasm",
+      "libc-process.wasm",
+      "libc-posix-spawn-exec.wasm",
+    ]) {
+      const module = new WebAssembly.Module(readFileSync(join(fixtures!, file)));
+      const found = WebAssembly.Module.imports(module).filter(
+        (entry) => entry.module === "runtime_proc" && forkImports.has(entry.name),
+      );
+      expect(found, file).toEqual([]);
+    }
+  });
+});

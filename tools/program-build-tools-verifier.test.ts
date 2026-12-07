@@ -472,3 +472,161 @@ for (const retiredName of ["fd_filestat_get_ext", "path_filestat_get_ext"] as co
     });
   });
 }
+
+function forkProfileModuleBytes(options: {
+  readonly forkImports?: readonly string[];
+  readonly includeTag?: boolean;
+  readonly mutableGlobals?: number;
+  readonly passiveData?: boolean;
+}) {
+  const {
+    forkImports = ["fork_begin", "fork_restore", "fork_exit"],
+    includeTag = true,
+    mutableGlobals = 1,
+    passiveData = false,
+  } = options;
+  const imports = integer(forkImports.length).concat(
+    forkImports.flatMap((name) => text("runtime_proc").concat(text(name), [0, 0])),
+  );
+  const globals: number[] = [];
+  for (let index = 0; index < mutableGlobals; index++) {
+    globals.push(0x7f, 1, 0x41, 0, 0x0b);
+  }
+  globals.push(0x7f, 0, 0x41, 0, 0x0b);
+  const globalSection = section(6, integer(mutableGlobals + 1).concat(globals));
+  const tagSection = includeTag ? section(13, [1, 0, 0]) : [];
+  const dataSection = passiveData ? section(11, [1, 1, 1, 0x41]) : [];
+  const dataCountSection = passiveData ? section(12, [1]) : [];
+  return new Uint8Array(
+    [0, 97, 115, 109, 1, 0, 0, 0].concat(
+      section(1, [1, 0x60, 0, 0]),
+      section(2, imports),
+      section(3, [1, 0]),
+      section(5, [1, 1, 1].concat(integer(4096))),
+      tagSection,
+      globalSection,
+      dataCountSection,
+      section(10, [1, 2, 0, 0x0b]),
+      dataSection,
+    ),
+  );
+}
+
+test("Layer 3 fork profile verifier checks imports, standard EH, globals, data segments, and landing paths", () => {
+  fixture((path, sdk, setDisassembly) => {
+    const cleanHelper = [
+      "00000001 <__waffle_fork>:",
+      "  local.get 0",
+      "  if",
+      "    call 1",
+      "    return",
+      "  end",
+      "  call 0",
+      "  end",
+    ].join("\n");
+    const cleanInlined = [
+      "00000001 <main>:",
+      "  try_table (catch 0 0)",
+      "  local.get 0",
+      "  if",
+      "    call 1",
+      "    br 1",
+      "  end",
+      "  call 0",
+      "  end",
+    ].join("\n");
+
+    writeFileSync(path, forkProfileModuleBytes({}));
+    setDisassembly(cleanHelper);
+    verifyWasiGuest(path, { sdk, forkProfile: "required" });
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "none" }),
+      /non-fork guest must not import runtime_proc\.fork_begin/,
+    );
+
+    setDisassembly(cleanInlined);
+    verifyWasiGuest(path, { sdk, forkProfile: "required" });
+
+    // Legacy EH opcodes fail Layer 3.
+    setDisassembly(["00000001 <__waffle_fork>:", "  try", "  call 1", "  catch 0", "  end"].join("\n"));
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+      /forbids legacy EH opcodes/,
+    );
+
+    // Post-snapshot stack frame in landing helper fails Layer 3.
+    setDisassembly(
+      [
+        "00000001 <__waffle_fork>:",
+        "  global.get 0",
+        "  i32.const 16",
+        "  i32.sub",
+        "  global.set 0",
+        "  call 1",
+        "  return",
+      ].join("\n"),
+    );
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+      /allocates a post-snapshot stack frame/,
+    );
+
+    // Memory load after fork_restore on an inlined landing arm fails Layer 3.
+    setDisassembly(
+      [
+        "00000001 <main>:",
+        "  try_table (catch 0 0)",
+        "  if",
+        "    call 1",
+        "    local.get 0",
+        "    i32.load 0",
+        "    return",
+        "  end",
+      ].join("\n"),
+    );
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+      /reads linear memory after fork_restore/,
+    );
+
+    // Table mutation instruction fails Layer 3.
+    setDisassembly(`${cleanHelper}\n00000020 <mut>:\n  table.set 0\n  end`);
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+      /forbids mutable table instructions/,
+    );
+
+    // Missing fork import fails Layer 3.
+    setDisassembly(cleanHelper);
+    writeFileSync(path, forkProfileModuleBytes({ forkImports: ["fork_begin", "fork_restore"] }));
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+      /missing runtime_proc\.fork_exit/,
+    );
+
+    // Missing exception tag fails Layer 3.
+    writeFileSync(path, forkProfileModuleBytes({ includeTag: false }));
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+      /missing a Wasm exception tag/,
+    );
+
+    // Extra mutable global fails Layer 3.
+    writeFileSync(path, forkProfileModuleBytes({ mutableGlobals: 2 }));
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+      /allows only __stack_pointer as a mutable global/,
+    );
+
+    // Passive data segment fails Layer 3.
+    writeFileSync(path, forkProfileModuleBytes({ passiveData: true }));
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+      /forbids passive data segments/,
+    );
+
+    // Non-fork module passes forkProfile: "none".
+    writeFileSync(path, forkProfileModuleBytes({ forkImports: [], includeTag: false }));
+    verifyWasiGuest(path, { sdk, forkProfile: "none" });
+  });
+});

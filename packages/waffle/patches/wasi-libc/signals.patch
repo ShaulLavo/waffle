@@ -248,7 +248,7 @@ new file mode 100644
 index 0000000..97c8d5c
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle-signal.c
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,195 @@
 +// Signal dispositions, the signal mask and handler dispatch over Waffle's kernel.
 +//
 +// The kernel owns each signal's disposition, its pending delivery and whether the process
@@ -276,6 +276,10 @@ index 0000000..97c8d5c
 +// The signals that are both blocked and pending.
 +WAFFLE_IMPORT(signal_pending) int __waffle_runtime_signal_pending(uint64_t *set);
 +
++// Defined in waffle-fork.o when the fork profile is linked. Outside the fork profile this
++// stays unresolved (null) so non-fork builds keep zero fork imports and zero setjmp links.
++extern void __waffle_fork_longjmp(void) __attribute__((__weak__));
++
 +__attribute__((__visibility__("hidden"))) int __sigaction(int, const struct sigaction *,
 +                                                          struct sigaction *);
 +
@@ -293,6 +297,13 @@ index 0000000..97c8d5c
 +  if (result >= 0) return result;
 +  errno = -result;
 +  return -1;
++}
++
++// Child-mode terminal signal/mask imports return +1 to latch a pending parent landing.
++// Every terminal-capable raw import routes through this helper before any further import.
++static int check_fork_landing(int rc) {
++  if (rc > 0 && __waffle_fork_longjmp) __waffle_fork_longjmp();
++  return rc;
 +}
 +
 +static int valid_signal(int sig) {
@@ -329,14 +340,14 @@ index 0000000..97c8d5c
 +  uint64_t block = low_bits(&action.sa_mask);
 +  if (!(action.sa_flags & SA_NODEFER)) block |= UINT64_C(1) << (sig - 1);
 +  uint64_t old;
-+  __waffle_runtime_signal_mask(SIG_BLOCK, &block, &old);
++  check_fork_landing(__waffle_runtime_signal_mask(SIG_BLOCK, &block, &old));
 +  // Reset only once the handler mask holds: another delivery of this signal that arrived after
 +  // the dequeue then stays pending until the mask is restored, instead of ending the process
 +  // before this handler runs.
 +  if (action.sa_flags & SA_RESETHAND) {
 +    actions[sig].sa_handler = SIG_DFL;
 +    actions[sig].sa_flags &= ~SA_SIGINFO;
-+    __waffle_runtime_signal(sig, 0);
++    check_fork_landing(__waffle_runtime_signal(sig, 0));
 +  }
 +  if (action.sa_flags & SA_SIGINFO) {
 +    siginfo_t info;
@@ -348,7 +359,7 @@ index 0000000..97c8d5c
 +    action.sa_handler(sig);
 +  }
 +  // Restoring the mask may unblock a pending terminating signal, which ends the process here.
-+  __waffle_runtime_signal_mask(SIG_SETMASK, &old, 0);
++  check_fork_landing(__waffle_runtime_signal_mask(SIG_SETMASK, &old, 0));
 +}
 +
 +// Run every handled signal that is pending and not blocked. Exported hidden so
@@ -375,7 +386,9 @@ index 0000000..97c8d5c
 +  }
 +  if (sa) {
 +    actions[sig] = *sa;
-+    int result = stop_signal(sig) ? 0 : __waffle_runtime_signal(sig, kernel_mode(sa->sa_handler));
++    int result = stop_signal(sig)
++                     ? 0
++                     : check_fork_landing(__waffle_runtime_signal(sig, kernel_mode(sa->sa_handler)));
 +    if (result < 0) {
 +      actions[sig] = previous;
 +      return fail(result);
@@ -390,7 +403,7 @@ index 0000000..97c8d5c
 +int pthread_sigmask(int how, const sigset_t *restrict set, sigset_t *restrict old) {
 +  if (set && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) return EINVAL;
 +  uint64_t bits = set ? low_bits(set) : 0, previous;
-+  int result = __waffle_runtime_signal_mask(how, set ? &bits : 0, &previous);
++  int result = check_fork_landing(__waffle_runtime_signal_mask(how, set ? &bits : 0, &previous));
 +  if (result < 0) return -result;
 +  if (old) store_bits(old, previous);
 +  // Deliver every handled signal this change unblocked before returning.
@@ -412,7 +425,7 @@ index 0000000..97c8d5c
 +    return -1;
 +  }
 +  // A terminating default ends the process inside the call. A handled signal runs here.
-+  int result = __waffle_runtime_signal(sig, 3);
++  int result = check_fork_landing(__waffle_runtime_signal(sig, 3));
 +  if (result < 0) return fail(result);
 +  __waffle_signal_dispatch();
 +  return 0;
@@ -425,11 +438,11 @@ index 0000000..97c8d5c
 +void __waffle_abort(void) {
 +  raise(SIGABRT);
 +  uint64_t all = ~UINT64_C(0), abrt = UINT64_C(1) << (SIGABRT - 1);
-+  __waffle_runtime_signal_mask(SIG_BLOCK, &all, 0);
++  check_fork_landing(__waffle_runtime_signal_mask(SIG_BLOCK, &all, 0));
 +  actions[SIGABRT].sa_handler = SIG_DFL;
-+  __waffle_runtime_signal(SIGABRT, 0);
-+  __waffle_runtime_signal(SIGABRT, 3);
-+  __waffle_runtime_signal_mask(SIG_UNBLOCK, &abrt, 0);
++  check_fork_landing(__waffle_runtime_signal(SIGABRT, 0));
++  check_fork_landing(__waffle_runtime_signal(SIGABRT, 3));
++  check_fork_landing(__waffle_runtime_signal_mask(SIG_UNBLOCK, &abrt, 0));
 +}
 diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
 index b74da3a..a3e40f4 100644

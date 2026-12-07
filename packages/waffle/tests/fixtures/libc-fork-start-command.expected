@@ -1,0 +1,10 @@
+start_command: ok
+error-pipe: ENOENT
+record-lock: preserved
+exact-table: ok
+abort: SIGABRT
+epilogue-landing: SIGTERM
+child-kill: ok
+pending-sigint: 1
+pending-sigint-reap: SIGINT
+nested-fork: EAGAIN
