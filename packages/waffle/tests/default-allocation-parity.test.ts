@@ -236,6 +236,16 @@ function withKernelLanes(expected: string[], fallback: boolean) {
   give(remaining, ["startup"], fixed(16384));
   return remaining.sort();
 }
+/**
+ * Each filesystem context identity adds its fixed 64 KiB shared descriptor slot table
+ * (`VFS_SLOT_TABLE_BYTES`, 4,096 x 16 B slots) alongside its 68 KiB kernel lane.
+ */
+function withKernelSlotTables(expected: string[]) {
+  const identities = ["startup", "connection", "connection", "fork", "group", "guest"];
+  const events = expected.slice();
+  give(events, identities, fixed(65536));
+  return events.sort();
+}
 for (const [mode, agent] of [
   ["normal", "desktop"],
   ["fallback", "desktop"],
@@ -293,21 +303,23 @@ for (const [mode, agent] of [
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(multiset(current)).toEqual(
-        withOwnerRequestAreas(
-          withOwnerLaneWatermarks(
-            withKernelLanes(
-              withProcessOwner(
-                withPublisherFilesystemWorker(
-                  withReusableRegistryCells(
-                    withGroupMemberCells(
-                      withBootstrapClaims(
-                        withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+        withKernelSlotTables(
+          withOwnerRequestAreas(
+            withOwnerLaneWatermarks(
+              withKernelLanes(
+                withProcessOwner(
+                  withPublisherFilesystemWorker(
+                    withReusableRegistryCells(
+                      withGroupMemberCells(
+                        withBootstrapClaims(
+                          withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                        ),
                       ),
                     ),
                   ),
                 ),
+                mode === "fallback",
               ),
-              mode === "fallback",
             ),
           ),
         ),

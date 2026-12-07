@@ -18,6 +18,8 @@ import {
   KernelProcessTable,
   PinWordRegistry,
   ProcessFdTable,
+  SLOT_GEN,
+  SLOT_WORDS,
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
   SharedSlotTableWriter,
@@ -206,9 +208,12 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     staged.attachSlotTable(new SharedSlotTableWriter(clonedChildSab));
     expect(readSharedSlot(childWriter.cells, parentVfsFd)!.generation).toBe(sameBackingGen);
 
-    // Re-attaching an equal-sized different SAB fails EEXIST without mutating existing table or fd 0 generation.
+    // Re-attaching an equal-sized different SAB (fresh or structured-cloned) fails EEXIST without
+    // mutating existing table or fd 0 generation.
     const conflicting = makeSlotWriter(16);
     expectErrnoSync(() => staged.attachSlotTable(conflicting), Errno.EEXIST);
+    const clonedConflicting = new SharedSlotTableWriter(structuredClone(conflicting.sab));
+    expectErrnoSync(() => staged.attachSlotTable(clonedConflicting), Errno.EEXIST);
     expect(staged.slotTable).toBe(childWriter);
     expect(readSharedSlot(childWriter.cells, parentVfsFd)!.generation).toBe(sameBackingGen);
     expect(readSharedSlot(conflicting.cells, parentVfsFd)).toBeUndefined();
@@ -305,7 +310,8 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(drops).toHaveLength(2);
     expect(drops[1]).toMatchObject({ kind: "pipe-end", endpointId: 202 });
 
-    // 3. Unadmitted sibling lane (WORD_ATTACH_GENERATION != target) cannot publish a pin (I1).
+    // 3. Unadmitted sibling lane (both target=1/ack=0 AND omitted-generation target=0/ack=0)
+    // cannot publish a pin before the kernel acknowledges attachment (I1).
     const unattachedSab = new SharedArrayBuffer(VFS_LANE_BYTES);
     const unattachedCtrl = new Int32Array(unattachedSab, 0, 64);
     Atomics.store(unattachedCtrl, WORD_OWNER_EPOCH, supervisor.ownerEpoch);
@@ -320,13 +326,25 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       attachGeneration: 1,
       slotTable: slotTableSab,
     });
+    const omittedGenCh = new MessageChannel();
+    const omittedGenClient = new VfsGuestClient({
+      laneId: 1000,
+      sab: unattachedSab,
+      doorbellPort: omittedGenCh.port2,
+      ownerEpoch: supervisor.ownerEpoch,
+      caller,
+      slotTable: slotTableSab,
+    });
     cleanups.push(() => {
       unadmittedSibling.close();
+      omittedGenClient.close();
       unattachedCh.port1.close();
+      omittedGenCh.port1.close();
     });
     const probePipe = new CanonicalOfd({ kind: "pipe-end", endpointId: 250, direction: "write" });
     const probeFd = proc.fds.install(probePipe, { rights: FD_RIGHT_WRITE });
     expect(unadmittedSibling.pinSlot(probeFd, SlotKind.PIPE, SlotAccess.WRITE)).toBeUndefined();
+    expect(omittedGenClient.pinSlot(probeFd, SlotKind.PIPE, SlotAccess.WRITE)).toBeUndefined();
     expect(Atomics.load(unattachedCtrl, WORD_PIN_DESC_ID)).toBe(0);
     await proc.fds.close(probeFd);
 
@@ -408,6 +426,37 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     await close4;
     expect(drops).toHaveLength(5);
     expect(drops[4]).toMatchObject({ kind: "pipe-end", endpointId: 404 });
+
+    // 7. A stuck odd SLOT_GEN (kernel stopped mid-update) never spins readSharedSlot or pinSlot forever.
+    Atomics.store(lane.view.ctrl, WORD_OWNER_EPOCH, supervisor.ownerEpoch);
+    Atomics.store(lane.view.ctrl, WORD_STATE, LaneState.IDLE);
+    const reAdmitted3 = supervisor.registerExternalLane(lane.view.laneId, lane.view.sab);
+    const ch4 = new MessageChannel();
+    await dispatcher.attachLaneSettled(reAdmitted3.view, ch4.port1, {
+      caller,
+      generation: 4,
+      slotTable: slotTableSab,
+    });
+    const client4 = new VfsGuestClient({
+      laneId: reAdmitted3.view.laneId,
+      sab: reAdmitted3.view.sab,
+      doorbellPort: ch4.port2,
+      ownerEpoch: supervisor.ownerEpoch,
+      caller,
+      attachGeneration: 4,
+      slotTable: slotTableSab,
+    });
+    cleanups.push(() => client4.close());
+    const pipe5 = new CanonicalOfd({ kind: "pipe-end", endpointId: 505, direction: "write" });
+    const fd5 = proc.fds.install(pipe5, { rights: FD_RIGHT_WRITE });
+    const slotCells = new Int32Array(slotTableSab);
+    const oddGen = (Atomics.load(slotCells, fd5 * SLOT_WORDS + SLOT_GEN) + 1) | 0;
+    Atomics.store(slotCells, fd5 * SLOT_WORDS + SLOT_GEN, oddGen);
+    expect(readSharedSlot(slotCells, fd5)).toBeUndefined();
+    expect(client4.pinSlot(fd5, SlotKind.PIPE, SlotAccess.WRITE)).toBeUndefined();
+    expect(Atomics.load(reAdmitted3.view.ctrl, WORD_PIN_DESC_ID)).toBe(0);
+    Atomics.store(slotCells, fd5 * SLOT_WORDS + SLOT_GEN, (oddGen + 1) | 0);
+    await proc.fds.close(fd5);
   });
 
   test("guest-reachable slot-table pin/unpin paths resist tampered Atomics and SharedArrayBuffer builtins", async () => {

@@ -87,6 +87,7 @@ const RIGHT_BIT_IOCTL = 1n << 6n;
 const RIGHT_BIT_SOCK = 1n << 8n;
 
 const DEFAULT_PIN_POLL_MS = 2;
+const DEFAULT_SEQLOCK_MAX_RETRIES = 1024;
 
 export interface SharedSlotEntry {
   readonly descId: number;
@@ -229,11 +230,16 @@ export function sameSlotTableBacking(a: SharedSlotTableWriter, b: SharedSlotTabl
 }
 
 /** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */
-export function readSharedSlot(cells: Int32Array, fd: number): SharedSlotSnapshot | undefined {
+export function readSharedSlot(
+  cells: Int32Array,
+  fd: number,
+  shouldContinue?: () => boolean,
+): SharedSlotSnapshot | undefined {
   if (!numberIsInteger(fd) || fd < 0) return undefined;
   const base = fd * SLOT_WORDS;
   if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
-  for (;;) {
+  for (let attempt = 0; attempt < DEFAULT_SEQLOCK_MAX_RETRIES; attempt++) {
+    if (attempt > 0 && shouldContinue && !shouldContinue()) return undefined;
     const g1 = atomicsLoad(cells, base + SLOT_GEN);
     if ((g1 & 1) !== 0) continue;
     const descId = atomicsLoad(cells, base + SLOT_DESC_ID);
@@ -244,6 +250,7 @@ export function readSharedSlot(cells: Int32Array, fd: number): SharedSlotSnapsho
     if (descId === 0) return undefined;
     return unpackSlotSnapshot(g1, descId, flags, endpointId);
   }
+  return undefined;
 }
 
 /**
@@ -258,12 +265,14 @@ export function pinSharedSlot(
   pinIndex: number,
   requiredKind?: SlotKindValue,
   requiredAccess = 0,
+  shouldContinue?: () => boolean,
 ): SharedSlotSnapshot | undefined {
   if (!numberIsInteger(fd) || fd < 0) return undefined;
   const base = fd * SLOT_WORDS;
   if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
-  for (;;) {
-    const snapshot = readSharedSlot(cells, fd);
+  for (let attempt = 0; attempt < DEFAULT_SEQLOCK_MAX_RETRIES; attempt++) {
+    if (shouldContinue && !shouldContinue()) return undefined;
+    const snapshot = readSharedSlot(cells, fd, shouldContinue);
     if (!snapshot) return undefined;
     if (requiredKind !== undefined && snapshot.kind !== requiredKind) return undefined;
     if (requiredAccess !== 0 && (snapshot.access & requiredAccess) !== requiredAccess) {
@@ -277,6 +286,7 @@ export function pinSharedSlot(
     }
     atomicsStore(pinWords, pinIndex, 0);
   }
+  return undefined;
 }
 
 /** Release a direct-plane hazard-pointer pin published by `pinSharedSlot`. */

@@ -222,6 +222,7 @@ export class VfsGuestClient {
       WORD_PIN_DESC_ID,
       requiredKind,
       requiredAccess,
+      () => this.isLaneAdmitted(),
     );
     if (!snapshot) return undefined;
     if (!this.isLaneAdmitted()) {
@@ -245,13 +246,19 @@ export class VfsGuestClient {
     }
   }
 
+  /** Direct-plane pinning requires a live owner epoch and a nonzero matching attach acknowledgement. */
   private isLaneAdmitted(): boolean {
     if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
     if (atomicsLoad(this.pinCtrl, WORD_STATE) === LaneState.OWNER_LOST) return false;
-    if (this.attachGeneration === 0) return true;
-    if (atomicsLoad(this.pinCtrl, WORD_ATTACH_GENERATION) !== this.attachGeneration) return false;
-    this.attachReady = true;
-    return true;
+    const attached = atomicsLoad(this.pinCtrl, WORD_ATTACH_GENERATION);
+    if (attached === 0) return false;
+    if (this.attachGeneration !== 0) {
+      if (attached !== this.attachGeneration) return false;
+      this.attachReady = true;
+      return true;
+    }
+    const target = atomicsLoad(this.pinCtrl, WORD_TARGET_GENERATION);
+    return target === 0 || attached === target;
   }
 
   close(): void {

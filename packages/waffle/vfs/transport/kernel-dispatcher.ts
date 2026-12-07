@@ -393,7 +393,7 @@ export class VfsKernelDispatcher {
     if (pending) this.retireLaneState(pending, false, true);
     this.releaseRetainedPin(view.laneId);
     const attachGeneration =
-      options.generation !== undefined
+      options.generation !== undefined && (options.generation | 0) !== 0
         ? options.generation | 0
         : nextAttachGeneration(
             maxAttachGeneration(
