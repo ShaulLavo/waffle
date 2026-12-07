@@ -28,12 +28,24 @@ interface SignalHost {
 
 /** Selects and publishes all winners before handing control back to the supervisor. */
 export class SignalDispatch {
+  /**
+   * Tagged synchronous revocation failures for signaled owner-managed processes whose
+   * ProcessRecord was reaped before a racing fatal `signal-notice` arrived, bounded by root
+   * lifetime and broker disposal.
+   */
+  private readonly removedRevocationFailures = new Map<
+    number,
+    { readonly rootPid: number; readonly error: unknown }
+  >();
+  private readonly stopTrackingRemoved: () => void;
   constructor(
     private readonly options: { readonly table: ProcessTable },
     private readonly rootDirectories: RootDirectories,
     private readonly owners: OwnerRoots,
     private readonly host: SignalHost,
-  ) {}
+  ) {
+    this.stopTrackingRemoved = options.table.onRemove((record) => this.recordRemoved(record));
+  }
 
   states() {
     return Array.from(this.rootDirectories.transports()).flatMap((root) =>
@@ -125,6 +137,28 @@ export class SignalDispatch {
     }
     return this.dispatchJob(job, sig, reserved, true);
   }
+  private recordRemoved(record: ProcessRecord): void {
+    if (
+      !record.revocationFailure ||
+      record.rootPid === undefined ||
+      record.result?.kind !== "signaled" ||
+      !(record.outcome instanceof OutcomeCell) ||
+      this.owners.rootKey(record.rootPid) === undefined
+    )
+      return;
+    this.removedRevocationFailures.set(record.pid, {
+      rootPid: record.rootPid,
+      error: record.revocationFailure.error,
+    });
+  }
+  clearRoot(rootPid: number): void {
+    for (const [pid, entry] of this.removedRevocationFailures)
+      if (entry.rootPid === rootPid) this.removedRevocationFailures.delete(pid);
+  }
+  clear(): void {
+    this.removedRevocationFailures.clear();
+    this.stopTrackingRemoved();
+  }
   private async dispatchJob(
     job: number,
     sig: number,
@@ -136,10 +170,11 @@ export class SignalDispatch {
     const ownerResults: { readonly rootPid: number; readonly result: OwnerSignalResult }[] = [];
     const published = new Set<number>();
     const releaseHold = roots.length > 0 ? this.host.holdJobObservation(job) : undefined;
-    // Publish disjoint non-owner targets before signaling the owner so neither the periodic pump
-    // nor a fast managed worker exit can trigger revocations while plain targets lack an outcome.
-    let shouldWake = this.publishDirectJobTargets(job, sig, published, reserved, roots.length > 0);
+    let shouldWake = false;
     try {
+      // Publish disjoint non-owner targets before signaling the owner so neither the periodic pump
+      // nor a fast managed worker exit can trigger revocations while plain targets lack an outcome.
+      shouldWake = this.publishDirectJobTargets(job, sig, published, reserved, roots.length > 0);
       const pending = roots.map((rootPid) =>
         this.signalOwnerJob(rootPid, job, sig).then((result) => ({ rootPid, result })),
       );
@@ -287,10 +322,24 @@ export class SignalDispatch {
   ): void {
     const recordFailure = (error: unknown) => failures.push(error);
     for (const pid of pids) {
-      this.runRequired(() => {
-        if (supervisor.get(pid)) supervisor.observeSignal(pid, signal, recordFailure);
-      }, failures);
+      this.runRequired(
+        () => this.observeTargetSafely(supervisor, pid, signal, recordFailure),
+        failures,
+      );
     }
+  }
+  private observeTargetSafely(
+    supervisor: ProcessSupervisor,
+    pid: number,
+    signal: number,
+    onFailure: (error: unknown) => void,
+  ): void {
+    if (supervisor.get(pid)) {
+      supervisor.observeSignal(pid, signal, onFailure);
+      return;
+    }
+    const removed = this.removedRevocationFailures.get(pid);
+    if (removed) onFailure(removed.error);
   }
   private runRequired(step: () => void, failures: unknown[]): void {
     try {

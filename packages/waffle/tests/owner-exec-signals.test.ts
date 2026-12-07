@@ -19,7 +19,7 @@ import type { HostCommand, SignalSend } from "../proc/command.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
-import { outcomeWord, readOutcome } from "../proc/outcome.js";
+import { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.js";
 import {
   allocateOwnerRequestArea,
   OWNER_DOORBELL_BYTES,
@@ -1555,6 +1555,38 @@ test("mixed job signal delivery reaches owner-managed, plain, and reserved targe
   });
 });
 
+test("failed direct mixed-job publication releases the broker observation hold", async () => {
+  const f = await createBrokerFixture();
+  const managed = await f.spawnGuest("source", -1);
+  const managedState = workerProcessState(managed.transport);
+  const job = managedState.job;
+
+  const plainPid = f.identities.pid();
+  const plainSignals = createPlainSignals();
+  f.supervisor.createRoot({ pid: plainPid, job, ...plainSignals });
+  // Write an invalid SignalDisposition (3) so direct publication throws before owner dispatch.
+  controlStore(plainSignals.signalState, Signal.SIGWINCH, 3);
+
+  await expect(f.broker.killJob(job, Signal.SIGWINCH)).rejects.toThrow();
+
+  // The observation hold must be released so a later pump observes an independently published exit.
+  let revocationRan = false;
+  f.supervisor.registerRevocation(managed.pid, () => {
+    revocationRan = true;
+  });
+  claimOutcome(managedState.signals.outcome, { kind: "signaled", code: Signal.SIGINT });
+  (Reflect.get(f.broker, "transport") as WorkerProcessBroker).pump();
+  expect(revocationRan).toBe(true);
+  await until(
+    () => f.supervisor.get(managed.pid)?.result !== null,
+    "managed exit observed after failed direct mixed-job publication",
+  );
+  expect(f.supervisor.get(managed.pid)?.result).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGINT,
+  });
+});
+
 test("failed owner result and notice posts fault the owner and wake pending page and guest waiters", async () => {
   // 1. Direct ProcessOwnerService: failed exec-committed post does not emit a fake operation error
   //    reply, and when the fault post also throws, reportError receives the transport failure.
@@ -1863,6 +1895,52 @@ test("fatal guest signal isolates throwing wake callbacks and rejects ack on fai
     f6.diagnostics.some(
       (error) =>
         error instanceof Error && error.message.includes(`observer failed for ${child6b.pid}`),
+    ),
+  ).toBe(true);
+
+  // 7. Reaping the target after pump before the held fatal signal-notice arrives still retains
+  //    the tagged synchronous revocation failure until acknowledgement.
+  const ackMessages7: Extract<OwnerControlMessage, { type: "signal-ack" }>[] = [];
+  let heldNotice7: (() => void) | undefined;
+  const f7 = await createBrokerFixture({
+    hooks: {
+      onControl(message, forward) {
+        if (message.type === "signal-ack") ackMessages7.push(message);
+        forward(message);
+      },
+      onPage(message, forward) {
+        if (message.type === "signal-notice" && heldNotice7 === undefined) {
+          heldNotice7 = () => forward(message);
+          return;
+        }
+        forward(message);
+      },
+    },
+  });
+  const child7 = await f7.spawnGuest("source");
+  f7.supervisor.registerRevocation(child7.pid, () => {
+    throw new Error("reaped revocation failure");
+  });
+
+  const pendingKill7 = f7.rootClient.killAsync(child7.pid, Signal.SIGINT);
+  await until(() => heldNotice7 !== undefined, "held fatal signal-notice before reap");
+  (Reflect.get(f7.broker, "transport") as WorkerProcessBroker).pump();
+  await until(
+    () => f7.supervisor.get(child7.pid)?.result?.kind === "signaled",
+    "child7 signaled result before reap",
+  );
+  const reaped7 = f7.supervisor.reap(f7.root.pid, child7.pid);
+  expect(reaped7).toMatchObject({ kind: "signaled", code: Signal.SIGINT });
+  expect(f7.supervisor.get(child7.pid)).toBeUndefined();
+
+  heldNotice7!();
+  await expect(pendingKill7).rejects.toMatchObject({ errno: WASI_EIO });
+  expect(ackMessages7).toHaveLength(1);
+  expect(ackMessages7[0]!.ok).toBe(false);
+  expect(ackMessages7[0]!.errno).toBe(WASI_EIO);
+  expect(
+    f7.diagnostics.some(
+      (error) => error instanceof Error && error.message.includes("reaped revocation failure"),
     ),
   ).toBe(true);
 });

@@ -636,6 +636,7 @@ export class BrowserProcessBroker {
       this.quiescedControllers.delete(pid);
       this.revokedControllers.delete(pid);
       this.images.rootRetired(pid, command, this.owners.release(pid));
+      this.signals.clearRoot(pid);
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
       this.rootDirectories.forgetRegistry(pid);
@@ -1318,13 +1319,12 @@ export class BrowserProcessBroker {
   private wake(): void {
     for (const root of this.rootDirectories.transports()) wakeWorkerProcess(root);
     this.images.wake();
-    for (const controller of this.controllers.values()) this.wakeController(controller);
-  }
-  private wakeController(controller: ProcessController): void {
-    try {
-      controller.wake?.();
-    } catch (error) {
-      this.report(error);
+    for (const controller of this.controllers.values()) {
+      try {
+        controller.wake?.();
+      } catch (error) {
+        this.report(error);
+      }
     }
   }
   async rootExit(pid: number, code: number): Promise<void> {
@@ -1578,6 +1578,7 @@ export class BrowserProcessBroker {
     this.membership.closeWatches();
     for (const owner of this.observationOwners.values()) owner.close();
     this.terminalLifetimes.clear();
+    this.signals.clear();
     this.stopTrackingConsumers();
   }
   private report(error: unknown): void {
