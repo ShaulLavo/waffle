@@ -45,6 +45,33 @@ function drainPipe(reader: PipeEndpoint): string {
   return text;
 }
 
+async function awaitGuestExitDebt(
+  runtime: ReturnType<typeof createThreadRuntime>,
+  descriptor: boolean,
+): Promise<void> {
+  try {
+    await until(() => guestExitDebtSettled(runtime.sharedMemory.snapshot(), descriptor));
+  } catch {
+    // Let the caller's assertions report the exact remaining debt.
+  }
+}
+
+function guestExitDebtSettled(
+  snapshot: ReturnType<ReturnType<typeof createThreadRuntime>["sharedMemory"]["snapshot"]>,
+  descriptor: boolean,
+): boolean {
+  const debts = snapshot.holders.filter((holder) => holder.state === "debt");
+  const controlOnly =
+    debts.every((holder) => holder.label === "guest-control") &&
+    debts.reduce((sum, holder) => sum + holder.declaredBytes, 0) === snapshot.debtBytes;
+  if (!controlOnly || !descriptor) return controlOnly;
+  const debtSizes = debts
+    .map((holder) => holder.declaredBytes)
+    .toSorted((a, b) => a - b)
+    .join(",");
+  return debtSizes === "88,88" || debtSizes === "4,88,88";
+}
+
 function checkStockBackings(
   observations: readonly (readonly SharedGuestSnapshot[])[],
   retired: readonly SharedGuestSnapshot[],
@@ -529,6 +556,8 @@ export async function runThreadsRuntime(
       "filesystem continued after thread terminal",
     );
     await deadline(runtime.dispose(), "Runtime disposal deadline");
+    // Terminated non-group guest Workers settle exit-proof refunds asynchronously after stop.
+    await awaitGuestExitDebt(runtime, Boolean(descriptor));
     if (descriptor) regression = { ...regression, ...descriptor.checkDisposal() };
     check(errors.length === 0, errors.join("\n"));
     const snapshot = runtime.sharedMemory.snapshot();
