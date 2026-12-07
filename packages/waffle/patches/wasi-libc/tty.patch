@@ -1,0 +1,726 @@
+diff --git i/libc-bottom-half/CMakeLists.txt w/libc-bottom-half/CMakeLists.txt
+index 24ea7b7..4923984 100644
+--- i/libc-bottom-half/CMakeLists.txt
++++ w/libc-bottom-half/CMakeLists.txt
+@@ -151,6 +151,8 @@ if (WASI STREQUAL "p1")
+     sources/waffle_chmod.c
+     sources/waffle_identity.c
+     sources/waffle_modes.c
++    sources/waffle-tty.c
++    sources/waffle-tty-hooks.c
+   )
+ else()
+   list(APPEND bottom_half_sources
+diff --git i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c w/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
+index c6e9342..2e62068 100644
+--- i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
++++ w/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
+@@ -108,17 +108,19 @@ int __wasilibc_nocwd_openat_nomode(int fd, const char *path, int oflag) {
+   __wasi_rights_t fs_rights_base = max & fsb_cur.fs_rights_inheriting;
+   __wasi_rights_t fs_rights_inheriting = fsb_cur.fs_rights_inheriting;
+   __wasi_fd_t newfd;
++  __wasi_oflags_t base_oflags = (__wasi_oflags_t)((oflag >> 12) & 0xfff);
++  bool want_noctty = (oflag & O_NOCTTY) != 0;
++  __wasi_oflags_t hook_oflags =
++      base_oflags | (want_noctty ? __WAFFLE_OFLAGS_NOCTTY : 0);
+   error = __WASI_ERRNO_NOSYS;
+-  if (with_mode && __waffle_path_open_hook)
+-    error = __waffle_path_open_hook(fd, lookup_flags, path,
+-                                    (oflag >> 12) & 0xfff, fs_rights_base,
+-                                    fs_rights_inheriting, fs_flags,
+-                                    mode & 07777, &newfd);
++  if ((with_mode || want_noctty) && __waffle_path_open_hook)
++    error = __waffle_path_open_hook(fd, lookup_flags, path, hook_oflags,
++                                    fs_rights_base, fs_rights_inheriting,
++                                    fs_flags, mode & 07777, &newfd);
+   if (error == __WASI_ERRNO_NOSYS)
+-    error = __wasi_path_open(fd, lookup_flags, path,
+-                                   (oflag >> 12) & 0xfff,
+-                                   fs_rights_base, fs_rights_inheriting, fs_flags,
+-                                   &newfd);
++    error = __wasi_path_open(fd, lookup_flags, path, base_oflags,
++                             fs_rights_base, fs_rights_inheriting, fs_flags,
++                             &newfd);
+   if (error != 0) {
+     errno = error;
+     return -1;
+diff --git i/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c w/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
+index 8da1a6b..30257f7 100644
+--- i/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
++++ w/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
+@@ -9,14 +9,67 @@
+ #include <wasi/api.h>
+ #include <wasi/descriptor_table.h>
+ 
+-#ifndef __wasip1__
++#if defined(__wasip1__)
++#include <fcntl.h>
++#include <stdint.h>
++#include <wasi/waffle_tty.h>
++
++static int waffle_tty_ioctl(int fd, uint32_t req, uint32_t arg) {
++  if (!__waffle_tty_ioctl_hook) {
++    errno = ENOTTY;
++    return -1;
++  }
++  int32_t res = __waffle_tty_ioctl_hook(fd, req, arg);
++  if (res < 0) {
++    errno = -res;
++    return -1;
++  }
++  return res;
++}
++
++static int waffle_translate_peer_flags(int oflags, uint32_t *out) {
++  const int allowed = O_ACCMODE | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
++  if ((oflags & ~allowed) != 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  uint32_t flags = 0;
++  if ((oflags & O_CLOEXEC) != 0)
++    flags |= __WAFFLE_TTY_OPEN_CLOEXEC;
++  if ((oflags & O_NONBLOCK) != 0)
++    flags |= __WAFFLE_TTY_OPEN_NONBLOCK;
++  if ((oflags & O_NOCTTY) != 0)
++    flags |= __WAFFLE_TTY_OPEN_NOCTTY;
++  *out = flags;
++  return 0;
++}
++#else
+ #include <stddefer.h>
+ #endif
+ 
+ int ioctl(int fildes, int request, ...) {
+-  switch (request) {
+-    case FIONREAD: {
++  switch ((unsigned int)request) {
++    case FIONREAD:
+ #if defined(__wasip1__)
++    case TIOCINQ: {
++      va_list ap;
++      va_start(ap, request);
++      int *result = va_arg(ap, int *);
++      va_end(ap);
++      if (!result) {
++        errno = EFAULT;
++        return -1;
++      }
++      if (__waffle_tty_ioctl_hook) {
++        int32_t tty_res =
++            __waffle_tty_ioctl_hook(fildes, TIOCINQ, (uint32_t)(uintptr_t)result);
++        if (tty_res == 0)
++          return 0;
++        if (tty_res != -ENOTTY && tty_res != -ENOSYS) {
++          errno = -tty_res;
++          return -1;
++        }
++      }
+       // Poll the file descriptor to determine how many bytes can be read.
+       __wasi_subscription_t subscriptions[2] = {
+           {
+@@ -37,12 +90,6 @@ int ioctl(int fildes, int request, ...) {
+         return -1;
+       }
+ 
+-      // Location where result should be written.
+-      va_list ap;
+-      va_start(ap, request);
+-      int *result = va_arg(ap, int *);
+-      va_end(ap);
+-
+       // Extract number of bytes for reading from poll results.
+       for (size_t i = 0; i < nevents; ++i) {
+         __wasi_event_t *event = &events[i];
+@@ -59,14 +106,16 @@ int ioctl(int fildes, int request, ...) {
+       // No data available for reading.
+       *result = 0;
+       return 0;
++    }
+ #elif defined(__wasip2__) || defined(__wasip3__)
++    {
+       // wasip{2,3} doesn't support this operation
+       errno = ENOTSUP;
+       return -1;
++    }
+ #else
+ # error "Unknown WASI version"
+ #endif
+-    }
+     case FIONBIO: {
+ #if defined(__wasip1__)
+       // Obtain the current file descriptor flags.
+@@ -112,6 +161,52 @@ int ioctl(int fildes, int request, ...) {
+ # error "Unknown WASI version"
+ #endif
+     }
++#if defined(__wasip1__)
++    case TCGETS:
++    case TCSETS:
++    case TCSETSW:
++    case TCSETSF:
++    case TIOCGWINSZ:
++    case TIOCSWINSZ:
++    case TIOCGPGRP:
++    case TIOCSPGRP:
++    case TIOCGSID:
++    case TIOCGPTN:
++    case TIOCSPTLCK: {
++      va_list ap;
++      va_start(ap, request);
++      void *ptr = va_arg(ap, void *);
++      va_end(ap);
++      if (!ptr) {
++        errno = EFAULT;
++        return -1;
++      }
++      return waffle_tty_ioctl(fildes, (unsigned int)request,
++                              (uint32_t)(uintptr_t)ptr);
++    }
++    case TIOCSCTTY:
++    case TCFLSH:
++    case TCSBRK:
++    case TCXONC: {
++      va_list ap;
++      va_start(ap, request);
++      int arg = va_arg(ap, int);
++      va_end(ap);
++      return waffle_tty_ioctl(fildes, (unsigned int)request, (uint32_t)arg);
++    }
++    case TIOCNOTTY:
++      return waffle_tty_ioctl(fildes, (unsigned int)request, 0);
++    case TIOCGPTPEER: {
++      va_list ap;
++      va_start(ap, request);
++      int oflags = va_arg(ap, int);
++      va_end(ap);
++      uint32_t flags = 0;
++      if (waffle_translate_peer_flags(oflags, &flags) < 0)
++        return -1;
++      return waffle_tty_ioctl(fildes, (unsigned int)request, flags);
++    }
++#endif
+     default:
+       // Invalid request.
+       errno = EINVAL;
+diff --git i/libc-bottom-half/crt/waffle-command-cwd.c w/libc-bottom-half/crt/waffle-command-cwd.c
+index 41a16ca..135041f 100644
+--- i/libc-bottom-half/crt/waffle-command-cwd.c
++++ w/libc-bottom-half/crt/waffle-command-cwd.c
+@@ -101,6 +101,12 @@ __attribute__((noinline)) void __waffle_init_command_cwd(void) {
+ extern void __waffle_abort(void);
+ __attribute__((__visibility__("hidden"))) void (*const __waffle_abort_link)(void) = __waffle_abort;
+ 
++// Pull libc's TTY hooks object when a Waffle command is linked; --gc-sections
++// drops this pointer and any unused runtime_proc.tty_* imports.
++extern int32_t __waffle_tty_ioctl_hook(int32_t fd, uint32_t request, uint32_t arg);
++__attribute__((__visibility__("hidden"))) int32_t (*const __waffle_cwd_tty_hooks_link)(
++    int32_t, uint32_t, uint32_t) = __waffle_tty_ioctl_hook;
++
+ // The Waffle profile's hooks (wasi/waffle_posix.h) over runtime_fs. See
+ // docs/host-abi.md in the Waffle repository.
+ 
+diff --git i/libc-bottom-half/headers/private/wasi/waffle_posix.h w/libc-bottom-half/headers/private/wasi/waffle_posix.h
+index 94faba0..97d7df7 100644
+--- i/libc-bottom-half/headers/private/wasi/waffle_posix.h
++++ w/libc-bottom-half/headers/private/wasi/waffle_posix.h
+@@ -26,6 +26,7 @@ typedef struct __waffle_filestat_ext {
+ #define __WAFFLE_FILESTAT_EXT_MODE 1u
+ #define __WAFFLE_FILESTAT_EXT_OWNER 2u
+ #define __WAFFLE_FILESTAT_EXT_BLOCKS 4u
++#define __WAFFLE_OFLAGS_NOCTTY 16u
+ 
+ // The Waffle profile's hooks. waffle-command-cwd.o defines each over a
+ // runtime_fs import; a plain link leaves them null and imports nothing new.
+diff --git i/libc-bottom-half/headers/private/wasi/waffle_tty.h w/libc-bottom-half/headers/private/wasi/waffle_tty.h
+new file mode 100644
+index 0000000..af5db7a
+--- /dev/null
++++ w/libc-bottom-half/headers/private/wasi/waffle_tty.h
+@@ -0,0 +1,30 @@
++#ifndef __wasi_waffle_tty_h
++#define __wasi_waffle_tty_h
++
++// Waffle's POSIX TTY hooks over runtime_proc.tty_{openpt,open_peer,ioctl}.
++// waffle-tty-hooks.o (pulled from libc.a by waffle-command-cwd.o or
++// waffle-process.o) defines strong hooks; plain stock WASI links leave them
++// null and import nothing from runtime_proc.
++
++#include <stdint.h>
++
++#define __WAFFLE_TTY_OPEN_CLOEXEC 1u
++#define __WAFFLE_TTY_OPEN_NONBLOCK 2u
++#define __WAFFLE_TTY_OPEN_NOCTTY 4u
++
++#ifdef __WAFFLE_TTY_HOOKS_DEFINED
++#define __WAFFLE_TTY_HOOK
++#else
++#define __WAFFLE_TTY_HOOK __attribute__((__weak__))
++#endif
++
++__WAFFLE_TTY_HOOK extern int32_t __waffle_tty_openpt_hook(uint32_t flags,
++                                                          int32_t *out_fd);
++__WAFFLE_TTY_HOOK extern int32_t __waffle_tty_open_peer_hook(int32_t master_fd,
++                                                             uint32_t flags,
++                                                             int32_t *out_fd);
++__WAFFLE_TTY_HOOK extern int32_t __waffle_tty_ioctl_hook(int32_t fd,
++                                                         uint32_t request,
++                                                         uint32_t arg);
++
++#endif
+diff --git i/libc-bottom-half/headers/public/__header_fcntl.h w/libc-bottom-half/headers/public/__header_fcntl.h
+index 52a83ee..543ab47 100644
+--- i/libc-bottom-half/headers/public/__header_fcntl.h
++++ w/libc-bottom-half/headers/public/__header_fcntl.h
+@@ -32,7 +32,12 @@
+  */
+ #define O_TTY_INIT (0)
+ 
+-#define O_NOCTTY (0)
++/*
++ * O_NOCTTY prevents opening a terminal device from making it the process's
++ * controlling terminal. Carried through Waffle's path_open_mode hook; stock
++ * WASI hosts without that hook fall back to plain Preview 1 path_open.
++ */
++#define O_NOCTTY (0x40000000)
+ 
+ #define O_RDWR (O_RDONLY | O_WRONLY)
+ #define O_ACCMODE (O_EXEC | O_RDWR | O_SEARCH)
+diff --git i/libc-bottom-half/headers/public/__header_sys_ioctl.h w/libc-bottom-half/headers/public/__header_sys_ioctl.h
+index f2cf4ee..e4e6ccf 100644
+--- i/libc-bottom-half/headers/public/__header_sys_ioctl.h
++++ w/libc-bottom-half/headers/public/__header_sys_ioctl.h
+@@ -1,9 +1,31 @@
+ #ifndef __wasilibc___header_sys_ioctl_h
+ #define __wasilibc___header_sys_ioctl_h
+ 
++#define __NEED_struct_winsize
++#include <bits/alltypes.h>
++
+ #define FIONREAD 1
+ #define FIONBIO 2
+ 
++#define TCGETS       0x5401
++#define TCSETS       0x5402
++#define TCSETSW      0x5403
++#define TCSETSF      0x5404
++#define TCSBRK       0x5409
++#define TCXONC       0x540a
++#define TCFLSH       0x540b
++#define TIOCSCTTY    0x540e
++#define TIOCGPGRP    0x540f
++#define TIOCSPGRP    0x5410
++#define TIOCGWINSZ   0x5413
++#define TIOCSWINSZ   0x5414
++#define TIOCINQ      0x541b
++#define TIOCNOTTY    0x5422
++#define TIOCGSID     0x5429
++#define TIOCGPTN     0x80045430
++#define TIOCSPTLCK   0x40045431
++#define TIOCGPTPEER  0x5441
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+diff --git i/libc-bottom-half/sources/waffle-process.c w/libc-bottom-half/sources/waffle-process.c
+index acb4b3d..2fd8a3a 100644
+--- i/libc-bottom-half/sources/waffle-process.c
++++ w/libc-bottom-half/sources/waffle-process.c
+@@ -51,6 +51,14 @@ RUNTIME_PROC("poll") extern int32_t __waffle_rp_poll(const void *subscriptions,
+ __attribute__((__visibility__("hidden"))) extern void
+ __waffle_signal_dispatch(void);
+ 
++// Pull libc's TTY hooks object when waffle-process.o is linked; --gc-sections
++// drops this pointer and any unused runtime_proc.tty_* imports.
++extern int32_t __waffle_tty_ioctl_hook(int32_t fd, uint32_t request,
++                                       uint32_t arg);
++__attribute__((__visibility__("hidden"))) int32_t (
++    *const __waffle_proc_tty_hooks_link)(int32_t, uint32_t, uint32_t) =
++    __waffle_tty_ioctl_hook;
++
+ // runtime_proc flag bits (docs/host-abi.md, "Descriptor flags").
+ #define RP_CLOEXEC 1u
+ #define RP_DUP_EXACT 2u
+diff --git i/libc-bottom-half/sources/waffle-tty-hooks.c w/libc-bottom-half/sources/waffle-tty-hooks.c
+new file mode 100644
+index 0000000..86208b1
+--- /dev/null
++++ w/libc-bottom-half/sources/waffle-tty-hooks.c
+@@ -0,0 +1,31 @@
++#if defined(__wasip1__)
++// Strong TTY hook definitions pulled from libc.a when waffle-command-cwd.o or
++// waffle-process.o is linked. Plain stock WASI links never pull this object and
++// emit zero runtime_proc.tty_* imports.
++#define __WAFFLE_TTY_HOOKS_DEFINED
++#include <stdint.h>
++#include <wasi/waffle_tty.h>
++
++#define RUNTIME_PROC(name) \
++  __attribute__((import_module("runtime_proc"), import_name(name)))
++
++RUNTIME_PROC("tty_openpt") extern int32_t
++__waffle_rp_tty_openpt(uint32_t flags, int32_t *out_fd);
++RUNTIME_PROC("tty_open_peer") extern int32_t
++__waffle_rp_tty_open_peer(int32_t master_fd, uint32_t flags, int32_t *out_fd);
++RUNTIME_PROC("tty_ioctl") extern int32_t
++__waffle_rp_tty_ioctl(int32_t fd, uint32_t request, uint32_t arg);
++
++int32_t __waffle_tty_openpt_hook(uint32_t flags, int32_t *out_fd) {
++  return __waffle_rp_tty_openpt(flags, out_fd);
++}
++
++int32_t __waffle_tty_open_peer_hook(int32_t master_fd, uint32_t flags,
++                                    int32_t *out_fd) {
++  return __waffle_rp_tty_open_peer(master_fd, flags, out_fd);
++}
++
++int32_t __waffle_tty_ioctl_hook(int32_t fd, uint32_t request, uint32_t arg) {
++  return __waffle_rp_tty_ioctl(fd, request, arg);
++}
++#endif
+diff --git i/libc-bottom-half/sources/waffle-tty.c w/libc-bottom-half/sources/waffle-tty.c
+new file mode 100644
+index 0000000..f89de24
+--- /dev/null
++++ w/libc-bottom-half/sources/waffle-tty.c
+@@ -0,0 +1,224 @@
++#if defined(__wasip1__)
++// Waffle POSIX TTY & PTY library functions over ioctl and runtime_proc.tty_*.
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <pty.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <termios.h>
++#include <unistd.h>
++#include <wasi/waffle_tty.h>
++
++_Static_assert(sizeof(struct termios) == 60, "struct termios must be 60 bytes");
++_Static_assert(offsetof(struct termios, c_iflag) == 0, "c_iflag offset");
++_Static_assert(offsetof(struct termios, c_oflag) == 4, "c_oflag offset");
++_Static_assert(offsetof(struct termios, c_cflag) == 8, "c_cflag offset");
++_Static_assert(offsetof(struct termios, c_lflag) == 12, "c_lflag offset");
++_Static_assert(offsetof(struct termios, c_line) == 16, "c_line offset");
++_Static_assert(offsetof(struct termios, c_cc) == 17, "c_cc offset");
++_Static_assert(offsetof(struct termios, __c_ispeed) == 52, "__c_ispeed offset");
++_Static_assert(offsetof(struct termios, __c_ospeed) == 56, "__c_ospeed offset");
++_Static_assert(sizeof(struct winsize) == 8, "struct winsize must be 8 bytes");
++_Static_assert(offsetof(struct winsize, ws_row) == 0, "ws_row offset");
++_Static_assert(offsetof(struct winsize, ws_col) == 2, "ws_col offset");
++_Static_assert(offsetof(struct winsize, ws_xpixel) == 4, "ws_xpixel offset");
++_Static_assert(offsetof(struct winsize, ws_ypixel) == 6, "ws_ypixel offset");
++
++// setsid lives in waffle-process.o; keep weak so login_tty still links if
++// waffle-process.o is absent.
++__attribute__((__weak__)) extern pid_t setsid(void);
++
++static int translate_openpt_flags(int oflags, uint32_t *out_flags) {
++  const int allowed = O_ACCMODE | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
++  if ((oflags & ~allowed) != 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  uint32_t flags = 0;
++  if ((oflags & O_CLOEXEC) != 0)
++    flags |= __WAFFLE_TTY_OPEN_CLOEXEC;
++  if ((oflags & O_NONBLOCK) != 0)
++    flags |= __WAFFLE_TTY_OPEN_NONBLOCK;
++  if ((oflags & O_NOCTTY) != 0)
++    flags |= __WAFFLE_TTY_OPEN_NOCTTY;
++  *out_flags = flags;
++  return 0;
++}
++
++int tcdrain(int fd) { return ioctl(fd, TCSBRK, 1); }
++
++int tcgetwinsize(int fd, struct winsize *wsz) {
++  return ioctl(fd, TIOCGWINSZ, wsz);
++}
++
++int tcsetwinsize(int fd, const struct winsize *wsz) {
++  return ioctl(fd, TIOCSWINSZ, wsz);
++}
++
++pid_t tcgetpgrp(int fd) {
++  int pgrp = 0;
++  if (ioctl(fd, TIOCGPGRP, &pgrp) < 0)
++    return -1;
++  return (pid_t)pgrp;
++}
++
++int tcsetpgrp(int fd, pid_t pgrp) {
++  int p = (int)pgrp;
++  return ioctl(fd, TIOCSPGRP, &p);
++}
++
++int posix_openpt(int oflags) {
++  uint32_t flags = 0;
++  if (translate_openpt_flags(oflags, &flags) < 0)
++    return -1;
++  if (!__waffle_tty_openpt_hook) {
++    errno = ENOSYS;
++    return -1;
++  }
++  int32_t fd = -1;
++  int32_t res = __waffle_tty_openpt_hook(flags, &fd);
++  if (res < 0) {
++    errno = -res;
++    return -1;
++  }
++  return fd;
++}
++
++int grantpt(int fd) {
++  (void)fd;
++  return 0;
++}
++
++int unlockpt(int fd) {
++  int unlock = 0;
++  return ioctl(fd, TIOCSPTLCK, &unlock);
++}
++
++int ptsname_r(int fd, char *buf, size_t len) {
++  unsigned int pty = 0;
++  if (!buf) {
++    errno = EINVAL;
++    return EINVAL;
++  }
++  if (ioctl(fd, TIOCGPTN, &pty) < 0)
++    return errno;
++  int needed = snprintf(buf, len, "/dev/pts/%u", pty);
++  if (needed < 0)
++    return errno;
++  if ((size_t)needed >= len) {
++    errno = ERANGE;
++    return ERANGE;
++  }
++  return 0;
++}
++
++char *ptsname(int fd) {
++  static char buf[32];
++  int err = ptsname_r(fd, buf, sizeof(buf));
++  if (err != 0) {
++    errno = err;
++    return NULL;
++  }
++  return buf;
++}
++
++static int copy_tty_path(const char *path, char *buf, size_t len) {
++  size_t needed = strlen(path) + 1;
++  if (needed > len)
++    return ERANGE;
++  memcpy(buf, path, needed);
++  return 0;
++}
++
++int ttyname_r(int fd, char *buf, size_t len) {
++  if (!buf)
++    return EINVAL;
++  struct stat st;
++  if (fstat(fd, &st) < 0)
++    return errno;
++  if (!isatty(fd))
++    return errno;
++  struct termios tio;
++  if (ioctl(fd, TCGETS, &tio) < 0)
++    return errno;
++  uint64_t ino = (uint64_t)st.st_ino;
++  uint32_t gen = (uint32_t)(ino >> 32);
++  uint32_t slot = (uint32_t)(ino & 0xffffffffu);
++  struct stat cand;
++  if (gen > 0 && slot < 64) {
++    char path[32];
++    snprintf(path, sizeof(path), "/dev/pts/%u", (unsigned)slot);
++    if (stat(path, &cand) == 0 && S_ISCHR(cand.st_mode) &&
++        (uint64_t)cand.st_ino == ino) {
++      return copy_tty_path(path, buf, len);
++    }
++    return ENODEV;
++  }
++  if (ino != 0 && stat("/dev/ptmx", &cand) == 0 && S_ISCHR(cand.st_mode) &&
++      (uint64_t)cand.st_ino == ino) {
++    return copy_tty_path("/dev/ptmx", buf, len);
++  }
++  return ENODEV;
++}
++
++char *ttyname(int fd) {
++  static char buf[32];
++  int err = ttyname_r(fd, buf, sizeof(buf));
++  if (err != 0) {
++    errno = err;
++    return NULL;
++  }
++  return buf;
++}
++
++int openpty(int *amaster, int *aslave, char *name,
++            const struct termios *termp, const struct winsize *winp) {
++  int master = posix_openpt(O_RDWR | O_NOCTTY);
++  if (master < 0)
++    return -1;
++  int slave = -1;
++  if (grantpt(master) < 0 || unlockpt(master) < 0)
++    goto fail;
++  char nbuf[32];
++  if (name && ptsname_r(master, nbuf, sizeof(nbuf)) != 0)
++    goto fail;
++  slave = ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY);
++  if (slave < 0)
++    goto fail;
++  if (termp && tcsetattr(slave, TCSANOW, termp) < 0)
++    goto fail;
++  if (winp && ioctl(slave, TIOCSWINSZ, winp) < 0)
++    goto fail;
++  if (name)
++    strcpy(name, nbuf);
++  *amaster = master;
++  *aslave = slave;
++  return 0;
++fail: {
++  int saved = errno;
++  if (slave >= 0)
++    close(slave);
++  close(master);
++  errno = saved;
++  return -1;
++}
++}
++
++int login_tty(int fd) {
++  if (setsid)
++    (void)setsid();
++  if (ioctl(fd, TIOCSCTTY, 0) < 0)
++    return -1;
++  if (dup2(fd, 0) < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0)
++    return -1;
++  if (fd > 2)
++    close(fd);
++  return 0;
++}
++#endif
+diff --git i/libc-top-half/CMakeLists.txt w/libc-top-half/CMakeLists.txt
+index b179a29..98c9d0f 100644
+--- i/libc-top-half/CMakeLists.txt
++++ w/libc-top-half/CMakeLists.txt
+@@ -82,7 +82,6 @@ list(REMOVE_ITEM globbed_headers
+   musl/arch/generic/bits/shm.h
+   musl/arch/generic/bits/soundcard.h
+   musl/arch/generic/bits/statfs.h
+-  musl/arch/generic/bits/termios.h
+   musl/arch/generic/bits/vt.h
+   musl/include/aio.h
+   musl/include/elf.h
+@@ -98,7 +97,6 @@ list(REMOVE_ITEM globbed_headers
+   musl/include/netinet/ether.h
+   musl/include/netinet/if_ether.h
+   musl/include/paths.h
+-  musl/include/pty.h
+   musl/include/resolv.h
+   musl/include/scsi/scsi.h
+   musl/include/scsi/scsi_ioctl.h
+@@ -135,7 +133,6 @@ list(REMOVE_ITEM globbed_headers
+   musl/include/sys/swap.h
+   musl/include/sys/syslog.h
+   musl/include/sys/sysmacros.h
+-  musl/include/sys/termios.h
+   musl/include/sys/timerfd.h
+   musl/include/sys/ucontext.h
+   musl/include/sys/user.h
+@@ -143,7 +140,6 @@ list(REMOVE_ITEM globbed_headers
+   musl/include/sys/vt.h
+   musl/include/sys/xattr.h
+   musl/include/syslog.h
+-  musl/include/termios.h
+   musl/include/ucontext.h
+   musl/include/ulimit.h
+   musl/include/utmp.h
+@@ -207,6 +203,17 @@ set(top_half_sources
+   musl/src/temp/mkstemp.c
+   musl/src/temp/mkstemps.c
+   musl/src/temp/mktemp.c
++  musl/src/termios/cfgetospeed.c
++  musl/src/termios/cfmakeraw.c
++  musl/src/termios/cfsetospeed.c
++  musl/src/termios/cfsetspeed.c
++  musl/src/termios/tcflow.c
++  musl/src/termios/tcflush.c
++  musl/src/termios/tcgetattr.c
++  musl/src/termios/tcgetsid.c
++  musl/src/termios/tcsendbreak.c
++  musl/src/termios/tcsetattr.c
++  musl/src/unistd/ctermid.c
+   musl/src/fenv/fegetexceptflag.c
+   musl/src/fenv/feholdexcept.c
+   musl/src/fenv/fenv.c
+diff --git i/libc-top-half/musl/include/pty.h w/libc-top-half/musl/include/pty.h
+index db63853..947f49a 100644
+--- i/libc-top-half/musl/include/pty.h
++++ w/libc-top-half/musl/include/pty.h
+@@ -9,7 +9,10 @@ extern "C" {
+ #include <sys/ioctl.h>
+ 
+ int openpty(int *, int *, char *, const struct termios *, const struct winsize *);
++int login_tty(int);
++#ifdef __wasilibc_unmodified_upstream /* forkpty waits for fork() */
+ int forkpty(int *, char *, const struct termios *, const struct winsize *);
++#endif
+ 
+ #ifdef __cplusplus
+ }
+diff --git i/libc-top-half/musl/include/stdlib.h w/libc-top-half/musl/include/stdlib.h
+index eae532e..2371fbc 100644
+--- i/libc-top-half/musl/include/stdlib.h
++++ w/libc-top-half/musl/include/stdlib.h
+@@ -132,12 +132,10 @@ void srandom (unsigned int);
+ char *initstate (unsigned int, char *, size_t);
+ char *setstate (char *);
+ int putenv (char *);
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no pseudo-terminals */
+ int posix_openpt (int);
+ int grantpt (int);
+ int unlockpt (int);
+ char *ptsname (int);
+-#endif
+ char *l64a (long);
+ long a64l (const char *);
+ void setkey (const char *);
+@@ -172,9 +170,7 @@ void qsort_r (void *, size_t, size_t, int (*)(const void *, const void *, void *
+ #endif
+ 
+ #ifdef _GNU_SOURCE
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no pseudo-terminals */
+ int ptsname_r(int, char *, size_t);
+-#endif
+ char *ecvt(double, int, int *, int *);
+ char *fcvt(double, int, int *, int *);
+ char *gcvt(double, int, char *);
+diff --git i/libc-top-half/musl/include/unistd.h w/libc-top-half/musl/include/unistd.h
+index f7b3e0b..ca5f2b9 100644
+--- i/libc-top-half/musl/include/unistd.h
++++ w/libc-top-half/musl/include/unistd.h
+@@ -152,15 +152,11 @@ pid_t getpgid(pid_t);
+ int setpgid(pid_t, pid_t);
+ pid_t setsid(void);
+ pid_t getsid(pid_t);
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no ttyname */
+ char *ttyname(int);
+ int ttyname_r(int, char *, size_t);
+-#endif
+ int isatty(int);
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no process groups */
+ pid_t tcgetpgrp(int);
+ int tcsetpgrp(int, pid_t);
+-#endif
+ 
+ uid_t getuid(void);
+ uid_t geteuid(void);

@@ -6,9 +6,11 @@ import {
   EINTR,
   EINVAL,
   EIO,
+  ENOENT,
   ENOSPC,
   ENOTDIR,
   ENOTTY,
+  ENXIO,
   EPERM,
   ESRCH,
 } from "../core/control/errno.ts";
@@ -19,7 +21,9 @@ import { allocateOwnerRequestArea, OwnerLaneView, OwnerRequestLane } from "../pr
 import {
   encodeOwnerTtyClose,
   encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenCtty,
   encodeOwnerTtyOpenPeer,
+  encodeOwnerTtyOpenSlave,
   encodeOwnerTtyOpenpt,
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
@@ -812,13 +816,16 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         return { result: result!, payload: lane.reply(id) };
       };
 
+      // No controlling terminal yet -> /dev/tty open returns -ENXIO
+      expect((await call(encodeOwnerTtyOpenCtty(0))).result).toBe(-ENXIO);
+
       // Open master
       const opened = await call(encodeOwnerTtyOpenpt(0));
       expect(opened.result).toBe(0);
       const master = decodeTtyEndpointReply(opened.payload);
       expect(master.role).toBe("master");
 
-      // Unlock + open peer
+      // Unlock + open slave by checked (slot, generation) with O_NOCTTY
       expect(
         (
           await call(
@@ -826,10 +833,35 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
           )
         ).result,
       ).toBe(0);
+      expect(
+        (
+          await call(
+            encodeOwnerTtyOpenSlave(master.slot, master.generation + 1, TtyOpenFlag.NOCTTY),
+          )
+        ).result,
+      ).toBe(-ENOENT);
+      const bySlotReply = await call(
+        encodeOwnerTtyOpenSlave(master.slot, master.generation, TtyOpenFlag.NOCTTY),
+      );
+      expect(bySlotReply.result).toBe(0);
+      const slaveBySlot = decodeTtyEndpointReply(bySlotReply.payload);
+      expect(slaveBySlot.role).toBe("slave");
+      expect(slaveBySlot.slot).toBe(master.slot);
+      expect(slaveBySlot.generation).toBe(master.generation);
+      // O_NOCTTY kept the session without a controlling terminal
+      expect((await call(encodeOwnerTtyOpenCtty(0))).result).toBe(-ENXIO);
+
+      // Open peer without O_NOCTTY -> acquires controlling terminal -> TTY_OPEN_CTTY succeeds
       const peerReply = await call(encodeOwnerTtyOpenPeer(master.endpointId, 0));
       expect(peerReply.result).toBe(0);
       const slave = decodeTtyEndpointReply(peerReply.payload);
       expect(slave.role).toBe("slave");
+      const cttyReply = await call(encodeOwnerTtyOpenCtty(0));
+      expect(cttyReply.result).toBe(0);
+      const ctty = decodeTtyEndpointReply(cttyReply.payload);
+      expect(ctty.role).toBe("slave");
+      expect(ctty.slot).toBe(master.slot);
+      expect(ctty.generation).toBe(master.generation);
 
       // Write from master -> read from slave + echo on master
       expect(
@@ -848,7 +880,9 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       ).toBe(-EBADF);
       expect(errors).toEqual([]);
 
-      // Close both endpoints
+      // Close all endpoints
+      expect((await call(encodeOwnerTtyClose(ctty.endpointId))).result).toBe(0);
+      expect((await call(encodeOwnerTtyClose(slaveBySlot.endpointId))).result).toBe(0);
       expect((await call(encodeOwnerTtyClose(slave.endpointId))).result).toBe(0);
       expect((await call(encodeOwnerTtyClose(master.endpointId))).result).toBe(0);
       expect(errors).toEqual([]);

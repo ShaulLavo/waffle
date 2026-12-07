@@ -7,7 +7,13 @@ import {
 } from "./rights.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
 import { createMachineIdFile } from "./devices.js";
-import type { FileStat, FileSystem, ResolvedPath, RetainIntent } from "./filesystem.js";
+import type {
+  FileStat,
+  FileSystem,
+  ResolvedPath,
+  RetainIntent,
+  TtyDeviceIdentity,
+} from "./filesystem.js";
 import { releaseOriginOfd } from "./open-file.js";
 import { normalize } from "./path.js";
 import {
@@ -43,6 +49,7 @@ export type DescriptorPath =
   | { source: number }
   | { device: "null" }
   | { virtualFile: "machine-id" }
+  | { ttyDevice: TtyDeviceIdentity; readonly mode?: number }
   | { resolved: ResolvedPath };
 
 function resolveNonFileRights(

@@ -31,10 +31,11 @@ export class DataViewFilestatWriter implements FilestatWriter {
   }
 }
 
-function filetype(kind: FileStat["kind"]): number {
-  if (kind === "directory") return 3;
-  if (kind === "symlink") return 7;
-  if (kind === "socket") return 6;
+function filetype(node: FileStat): number {
+  if (node.kind === "directory") return 3;
+  if (node.kind === "symlink") return 7;
+  if (node.kind === "socket") return 6;
+  if (node.ttyDevice !== undefined) return 2;
   return 4;
 }
 
@@ -51,7 +52,7 @@ export function encodeFilestat(
   write.u64(ptr, 0n); // dev
   write.u64Number(ptr + 8, node?.ino ?? 0);
   // filetype is one byte, followed by seven padding bytes.
-  write.u64Number(ptr + 16, node ? filetype(node.kind) : streamType);
+  write.u64Number(ptr + 16, node ? filetype(node) : streamType);
   write.u64Number(ptr + 24, node?.nlink ?? 1);
   write.u64Number(ptr + 32, node?.size ?? 0);
   write.u64(ptr + 40, node?.atime ?? 0n);

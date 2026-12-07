@@ -39,7 +39,7 @@ function scratchBase(): string {
   return existsSync(configured) ? configured : tmpdir();
 }
 
-test("clear source lock, license, patch, and termios shim match pinned ncurses 6.6", () => {
+test("clear source lock, license, and patch match pinned ncurses 6.6", () => {
   verifyClearSourceFiles();
   assert.equal(clearSourceLock.upstream.name, "ncurses");
   assert.equal(clearSourceLock.upstream.version, "6.6");
@@ -70,13 +70,7 @@ test("clear patch stays bounded to terminfo alias and stdout flush without a pri
   const touched = Array.from(patch.matchAll(/^diff --git a\/([^\s]+) b\/([^\s]+)$/gm), (m) => m[1]);
   assert.deepEqual(touched, ["misc/terminfo.src", "progs/clear.c"]);
   assert.doesNotMatch(patch, /chdir|PWD|runtime_proc/);
-  const shim = readFileSync(
-    resolve(packageRoot, clearSourceLock.localFiles.termiosShim.path),
-    "utf8",
-  );
-  assert.match(shim, /ENOTTY/);
-  assert.match(shim, /cfgetospeed/);
-  assert.doesNotMatch(shim, /chdir|PWD|runtime_proc/);
+  assert.equal(existsSync(resolve(packageRoot, "clear/compat/termios.h")), false);
 });
 
 test("obsolete Rust clear producer is removed and clear uses the common wasi-libc C route", () => {

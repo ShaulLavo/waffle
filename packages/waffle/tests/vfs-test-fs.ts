@@ -123,7 +123,12 @@ export class TestVfs extends VfsWasiFileSystem {
   private readonly nodeCache = new Map<number, TestVfsNode>();
   private disposed = false;
 
-  constructor(options: VfsWasiFileSystemOptions & { readonly backend?: "tmpfs" | "diskfs" } = {}) {
+  constructor(
+    options: VfsWasiFileSystemOptions & {
+      readonly backend?: "tmpfs" | "diskfs";
+      readonly ttyTable?: SharedArrayBuffer;
+    } = {},
+  ) {
     const instanceId = nextInstanceId++;
     const laneId = instanceId;
     const pid = instanceId;
@@ -141,6 +146,7 @@ export class TestVfs extends VfsWasiFileSystem {
         pid,
         sab,
         slotTable,
+        ...(options.ttyTable ? { ttyTable: options.ttyTable } : {}),
         port: channel.port1,
       },
       [channel.port1],

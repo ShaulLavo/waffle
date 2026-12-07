@@ -161,6 +161,22 @@ function retainInode(
   }
 }
 
+function ttyDeviceLease(
+  stat: FileStat,
+  trailingSlash: boolean,
+): CooperativePathLease | number | undefined {
+  if (!stat.ttyDevice) return undefined;
+  if (trailingSlash) return 54;
+  return {
+    result: {
+      kind: "tty-device",
+      device: stat.ttyDevice,
+      ...(stat.mode !== undefined ? { mode: stat.mode } : {}),
+    },
+    release() {},
+  };
+}
+
 function resolvePinnedLeaf(
   fs: FileSystem,
   rootHandle: FileHandle,
@@ -173,6 +189,10 @@ function resolvePinnedLeaf(
   try {
     const resolved = fs.resolve(pinned.handle, leaf, false, true);
     if (typeof resolved === "number") return resolved;
+    if (resolved.node !== undefined) {
+      const ttyLease = ttyDeviceLease(fs.stat(resolved.node), trailingSlash);
+      if (ttyLease !== undefined) return ttyLease;
+    }
     return retainInode(fs, resolved, trailingSlash);
   } finally {
     if (pinned.handle !== rootHandle) fs.release(pinned.handle);
@@ -203,7 +223,9 @@ function tryOrdinaryFastPath(
     if (parentRel !== "" && fs.realpath(pinned.handle, ".", true) !== parentLex) return undefined;
     const raw = fs.resolve(pinned.handle, leaf, false, true);
     if (typeof raw === "number") return undefined;
-    const kind = raw.node === undefined ? undefined : fs.stat(raw.node).kind;
+    const stat = raw.node === undefined ? undefined : fs.stat(raw.node);
+    const kind = stat?.kind;
+    if (stat?.ttyDevice) return undefined;
     if (kind === "symlink" && (followFinal || trailingSlash)) return undefined;
     if (trailingSlash && kind !== undefined && kind !== "directory") return undefined;
     return retainInode(fs, raw, trailingSlash);

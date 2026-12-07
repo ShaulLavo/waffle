@@ -819,6 +819,27 @@ export class ProcessOwnerService {
           replyPayload = encodeTtyDescriptorReply(desc);
           break;
         }
+        case OwnerRequestKind.TTY_OPEN_SLAVE: {
+          emitRefused = false;
+          isTtyOp = true;
+          const desc = image.root.ttys.openSlaveBySlot(
+            this.ttyCallerOf(image),
+            frame.slot,
+            frame.generation,
+            frame.flags,
+          );
+          result = 0;
+          replyPayload = encodeTtyDescriptorReply(desc);
+          break;
+        }
+        case OwnerRequestKind.TTY_OPEN_CTTY: {
+          emitRefused = false;
+          isTtyOp = true;
+          const desc = image.root.ttys.openControllingTty(this.ttyCallerOf(image), frame.flags);
+          result = 0;
+          replyPayload = encodeTtyDescriptorReply(desc);
+          break;
+        }
         case OwnerRequestKind.TTY_READ: {
           emitRefused = false;
           isTtyOp = true;

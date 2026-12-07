@@ -91,7 +91,7 @@ assert.equal(
   clearSource.license.sha256,
   "Pinned ncurses license digest",
 );
-output += `## ${clearSource.upstream.name} ${clearSource.upstream.version} / ${clearSource.license.upstreamPath}\n\nSource archive: ${clearSource.upstream.archive} (SHA-256 ${clearSource.upstream.archiveSha256}).\nLocal WASI adaptations are recorded in ${clearSource.localFiles.patch.path} and ${clearSource.localFiles.termiosShim.path}.\n\n${clearLicense
+output += `## ${clearSource.upstream.name} ${clearSource.upstream.version} / ${clearSource.license.upstreamPath}\n\nSource archive: ${clearSource.upstream.archive} (SHA-256 ${clearSource.upstream.archiveSha256}).\nLocal WASI adaptations are recorded in ${clearSource.localFiles.patch.path}.\n\n${clearLicense
   .toString("utf8")
   .replaceAll("\r\n", "\n")
   .replace(/[ \t]+$/gm, "")}\n\n`;

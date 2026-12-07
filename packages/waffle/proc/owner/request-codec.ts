@@ -94,6 +94,8 @@ export const OwnerRequestKind = objectFreeze({
   TTY_WRITE: TtyOwnerRequestKind.TTY_WRITE,
   TTY_IOCTL: TtyOwnerRequestKind.TTY_IOCTL,
   TTY_CLOSE: TtyOwnerRequestKind.TTY_CLOSE,
+  TTY_OPEN_SLAVE: TtyOwnerRequestKind.TTY_OPEN_SLAVE,
+  TTY_OPEN_CTTY: TtyOwnerRequestKind.TTY_OPEN_CTTY,
 } as const);
 
 /** Decoded request frame from an image's `OwnerRequestLane`. */
@@ -151,6 +153,16 @@ export type DecodedOwnerRequest =
   | {
       readonly kind: typeof OwnerRequestKind.TTY_CLOSE;
       readonly endpointId: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_OPEN_SLAVE;
+      readonly slot: number;
+      readonly generation: number;
+      readonly flags: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_OPEN_CTTY;
+      readonly flags: number;
     };
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
@@ -897,7 +909,9 @@ export function encodeOwnerKillGroup(pgid: number, signal: number): Uint8Array {
 export {
   encodeOwnerTtyClose,
   encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenCtty,
   encodeOwnerTtyOpenPeer,
+  encodeOwnerTtyOpenSlave,
   encodeOwnerTtyOpenpt,
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
@@ -988,6 +1002,18 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest 
       const endpointId = reader.u32();
       reader.end();
       return { kind: OwnerRequestKind.TTY_CLOSE, endpointId };
+    }
+    case OwnerRequestKind.TTY_OPEN_SLAVE: {
+      const slot = reader.u32();
+      const generation = reader.u32();
+      const flags = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_OPEN_SLAVE, slot, generation, flags };
+    }
+    case OwnerRequestKind.TTY_OPEN_CTTY: {
+      const flags = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_OPEN_CTTY, flags };
     }
     default:
       throw malformed();

@@ -822,7 +822,7 @@ describe("content-addressed corresponding source archive", () => {
     expect(inputPaths.has("packages/process-consumer/Cargo.toml")).toBe(true);
     expect(inputPaths.has("packages/coreutils/crates/echo/Cargo.toml")).toBe(true);
     expect(inputPaths.has("packages/coreutils/clear/LICENSE.ncurses")).toBe(true);
-    expect(inputPaths.has("packages/coreutils/clear/compat/termios.h")).toBe(true);
+    expect(inputPaths.has("packages/coreutils/clear/compat/termios.h")).toBe(false);
     expect(inputPaths.has("packages/coreutils/clear/patches/clear-wasi.patch")).toBe(true);
     expect(inputPaths.has("packages/waffle/package.json")).toBe(true);
     expect(inputPaths.has("packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
@@ -851,6 +851,10 @@ describe("content-addressed corresponding source archive", () => {
     expect(
       manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/process-groups.patch"],
     ).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/tty.patch")).toBe(true);
+    expect(manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/tty.patch"]).toMatch(
+      /^[a-f0-9]{64}$/,
+    );
     expect(
       manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/signals.patch"],
     ).toMatch(/^[a-f0-9]{64}$/);

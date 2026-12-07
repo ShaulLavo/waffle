@@ -2,6 +2,7 @@ import {
   requireBootstrapClaim,
   type BootstrapClaimed,
 } from "../../core/control/bootstrap-claim.ts";
+import type { TtyDeviceIdentity } from "../../core/filesystem.js";
 import { EINTR } from "../../core/control/errno.ts";
 import { ProcessErrno, ProcessError } from "../../core/control/errors.ts";
 import { type ControlCells, controlLoad } from "../control.js";
@@ -123,4 +124,14 @@ export function createWorkerTtyClientTransport(
     (body, interruptible) => runOwnerTtyLaneBlocking(context(), body, interruptible),
     allocateShared,
   );
+}
+
+export function openWorkerTtyDevice(
+  tty: OwnerTtyClientTransport,
+  device: TtyDeviceIdentity,
+  flags: number,
+) {
+  if (device.kind === "ptmx") return tty.openpt(flags);
+  if (device.kind === "tty") return tty.openCtty(flags);
+  return tty.openSlave(device.slot, device.generation, flags);
 }

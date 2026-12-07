@@ -1,6 +1,6 @@
 import { type Descriptor } from "../descriptors.js";
 import { createMachineIdFile, createNullDevice } from "../devices.js";
-import { descriptorFlagError } from "../fd-flags.js";
+import { descriptorFlagError, FDFLAG_NONBLOCK } from "../fd-flags.js";
 import {
   openInode,
   reopenDescriptor,
@@ -14,6 +14,7 @@ import {
   type FileHandle,
   type FileStat,
   type ResolvedPath,
+  type TtyDeviceIdentity,
 } from "../filesystem.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
@@ -34,6 +35,7 @@ import {
   ELOOP,
   ENOBUFS,
   ENOENT,
+  ENOSYS,
   ENOTCAPABLE,
   ENOTDIR,
   ENOTSUP,
@@ -43,9 +45,11 @@ import {
   O_CREAT,
   O_DIRECTORY,
   O_EXCL,
+  O_NOCTTY,
   O_TRUNC,
   PROBE_KINDS,
   probePathnames,
+  RIGHTS_TTY,
   SUCCESS,
   WASI_AT_FDCWD,
   wasiMachineId,
@@ -107,6 +111,56 @@ function relativeVirtualMachineId(state: WasiState, handle: FileHandle): string 
   )
     return "etc/machine-id";
   return "machine-id";
+}
+
+const TTY_OPEN_NONBLOCK = 2;
+const TTY_OPEN_NOCTTY = 4;
+
+/**
+ * Single device-open boundary for devfs TTY identities (`ptmx`, `tty`, `pts`).
+ * Ordinary Preview 1 `path_open`, `runtime_fs.path_open_mode`, and `runtime_fs.path_open_cooperative`
+ * all converge here with zero VFS file handle retained.
+ */
+function openTtyDevice(
+  state: WasiState,
+  device: TtyDeviceIdentity,
+  oflags: number,
+  fdflags: number,
+  base: bigint,
+  out: number,
+  trailingSlash: boolean,
+  noctty: boolean,
+): number {
+  out >>>= 0;
+  if (out + 4 > state.memory.bytes().length) return EFAULT;
+  if (trailingSlash || (oflags & O_DIRECTORY) !== 0) return ENOTDIR;
+  if ((oflags & O_CREAT) !== 0 && (oflags & O_EXCL) !== 0) return EEXIST;
+  if ((oflags & ~15) !== 0) return EINVAL;
+  const opener = state.openTtyDevice ?? state.opts.openTtyDevice;
+  if (!opener) return ENOSYS;
+  // Defer controlling-terminal acquisition until descriptor install and guest fdOut write succeed.
+  const openFlags = ((fdflags & FDFLAG_NONBLOCK) !== 0 ? TTY_OPEN_NONBLOCK : 0) | TTY_OPEN_NOCTTY;
+  const opened = opener(device, openFlags);
+  if (typeof opened === "number") return opened;
+  let fd: number | undefined;
+  try {
+    fd = state.descriptors.open(opened, base & RIGHTS_TTY, 0n, () => opened.close?.());
+    if (fd < 0) {
+      opened.close?.();
+      return -fd;
+    }
+    if (out + 4 > state.memory.bytes().length) {
+      state.descriptors.close(fd);
+      return EFAULT;
+    }
+    state.memory.view().setUint32(out, fd, true);
+    if (device.kind === "pts" && !noctty) opened.acquireControllingTty?.();
+    return SUCCESS;
+  } catch (error) {
+    if (fd !== undefined && fd >= 0) state.descriptors.close(fd);
+    else opened.close?.();
+    throw error;
+  }
 }
 
 function openDevice(
@@ -352,7 +406,7 @@ export function pathOpenCooperative(
   expected: bigint,
   out: number,
 ): number {
-  if (expected < -1n || expected > 0xffff_ffffn || dirflags & ~1 || oflags & ~15) return EINVAL;
+  if (expected < -1n || expected > 0xffff_ffffn || dirflags & ~1 || oflags & ~31) return EINVAL;
   if (expected !== -1n && oflags & (O_CREAT | O_EXCL)) return EINVAL;
   return pathOpen(
     state,
@@ -367,6 +421,7 @@ export function pathOpenCooperative(
     out,
     undefined,
     expected === -1n ? null : Number(expected),
+    true,
   );
 }
 
@@ -383,7 +438,11 @@ export function pathOpen(
   fdOut: number,
   mode?: number,
   expectedAlias?: number | null,
+  allowNoctty = false,
 ): number {
+  if (oflags & ~(allowNoctty ? 31 : 15)) return EINVAL;
+  const noctty = (oflags & O_NOCTTY) !== 0;
+  const baseOflags = oflags & ~O_NOCTTY;
   const target = resolvePathDir(state, fd);
   if (typeof target === "number") return target;
   const { entry: dir, handle } = target;
@@ -395,14 +454,14 @@ export function pathOpen(
     (rightsInheriting & dir.rightsInheriting) !== rightsInheriting
   )
     return ENOTCAPABLE;
-  if (oflags & O_CREAT && !(dir.rightsBase & RIGHT_PATH_CREATE_FILE)) return ENOTCAPABLE;
-  if (oflags & O_TRUNC && !(dir.rightsBase & RIGHT_PATH_FILESTAT_SET_SIZE)) return ENOTCAPABLE;
+  if (baseOflags & O_CREAT && !(dir.rightsBase & RIGHT_PATH_CREATE_FILE)) return ENOTCAPABLE;
+  if (baseOflags & O_TRUNC && !(dir.rightsBase & RIGHT_PATH_FILESTAT_SET_SIZE)) return ENOTCAPABLE;
   const invalidFlags = descriptorFlagError(fdflags);
   if (invalidFlags) return invalidFlags;
   fdOut >>>= 0;
   if (expectedAlias !== undefined && fdOut + 8 > state.memory.bytes().length) return EFAULT;
   const name = wasiReadPathname(state, ptr, len);
-  const exclusive = (oflags & O_CREAT && oflags & O_EXCL) !== 0;
+  const exclusive = (baseOflags & O_CREAT && baseOflags & O_EXCL) !== 0;
   const follow = !exclusive && followsFinal(lookupFlags(dirflags), name);
   if (expectedAlias !== undefined) {
     if (fd >>> 0 === WASI_AT_FDCWD || dir !== state.descriptors.rootPreopen()) return ENOTCAPABLE;
@@ -411,12 +470,13 @@ export function pathOpen(
       handle,
       name,
       follow,
-      oflags,
+      baseOflags,
       rightsBase,
       rightsInheriting,
       fdflags,
       fdOut,
       expectedAlias,
+      noctty,
     );
   }
   let finalLink: "exclusive-create" | "follow" | "nofollow" = "nofollow";
@@ -437,13 +497,14 @@ export function pathOpen(
     handle,
     name,
     follow,
-    oflags,
+    baseOflags,
     rightsBase,
     rightsInheriting,
     fdflags,
     fdOut,
     alias,
     mode,
+    noctty,
   );
 }
 
@@ -458,6 +519,7 @@ function openCooperativePath(
   fdflags: number,
   out: number,
   expectedAlias: number | null,
+  noctty: boolean,
 ): number {
   const lease = state.opts.fs.resolveCooperative?.(handle, name, follow, {
     expectedAlias,
@@ -478,6 +540,12 @@ function openCooperativePath(
     let resolved: DescriptorPath = { device: "null" };
     if (result.kind === "inode") resolved = { resolved: result };
     if (result.kind === "machine-id") resolved = { virtualFile: "machine-id" };
+    if (result.kind === "tty-device") {
+      resolved = {
+        ttyDevice: result.device,
+        ...(result.mode === undefined ? {} : { mode: result.mode }),
+      };
+    }
     const error = openResolvedPath(
       state,
       handle,
@@ -489,6 +557,8 @@ function openCooperativePath(
       fdflags,
       out + 4,
       resolved,
+      undefined,
+      noctty,
     );
     if (error === SUCCESS) state.memory.view().setUint32(out, 0, true);
     return error;
@@ -509,9 +579,22 @@ function openResolvedPath(
   fdOut: number,
   alias: DescriptorPath | number | undefined,
   mode?: number,
+  noctty = false,
 ): number {
   if (typeof alias === "number") return alias;
   if (alias !== undefined && !("resolved" in alias)) {
+    if ("ttyDevice" in alias) {
+      return openTtyDevice(
+        state,
+        alias.ttyDevice,
+        oflags,
+        fdflags,
+        rightsBase,
+        fdOut,
+        false,
+        noctty,
+      );
+    }
     if ("virtualFile" in alias) {
       if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
       return openVirtualMachineId(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
@@ -541,6 +624,18 @@ function openResolvedPath(
   const stat = node === undefined ? undefined : state.opts.fs.stat(node);
   const refused = refusedOpen(path, stat, oflags);
   if (refused !== undefined) return refused;
+  if (stat?.ttyDevice !== undefined) {
+    return openTtyDevice(
+      state,
+      stat.ttyDevice,
+      oflags,
+      fdflags,
+      rightsBase,
+      fdOut,
+      path.trailingSlash === true,
+      noctty,
+    );
+  }
   fdOut >>>= 0;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
   if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && (stat === undefined || stat.kind === "file")) {
