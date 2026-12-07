@@ -24,6 +24,7 @@ import {
   initializeSpawnSignals,
   signalMask,
   resetImageSignals,
+  registerLocalSignalScope,
   requestSignal,
   terminateSignal,
 } from "./signals.js";
@@ -130,6 +131,10 @@ export class ProcessSupervisor {
       report: (error) => this.report(error),
     });
     fatalPruners.set(this, () => this.retirement.pruneFatalLogicalSignals());
+    registerLocalSignalScope(this, (pid) => {
+      const record = this.table.get(pid);
+      return record ? this.retirement.isLocalSignalScope(record) : false;
+    });
   }
   get(pid: number): ProcessRecord | undefined {
     return this.table.get(pid);
@@ -1277,9 +1282,13 @@ export class ProcessSupervisor {
     this.recordSignal(record, Signal.SIGKILL);
   }
   /** Direct SIGKILL, or non-owner fallback for standalone/Node records without a process owner. */
-  private recordSignal(record: ProcessRecord, signal: number): void {
+  private recordSignal(
+    record: ProcessRecord,
+    signal: number,
+    localSignal = this.retirement.isLocalSignalScope(record),
+  ): void {
     if (record.result) return;
-    const delivery = requestSignal(record, signal);
+    const delivery = requestSignal(record, signal, localSignal);
     if (delivery.action === "default" || delivery.action === "handled")
       record.signal = controlLoad(record.requestedSignal, 0);
     if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
@@ -1299,10 +1308,16 @@ export class ProcessSupervisor {
     );
     const killed = controlLoad(record.requestedSignal, 0) === Signal.SIGKILL;
     if (!killed && !defaultSignalTerminates(sig)) return;
-    const winner = claimOutcome(record.outcome, {
-      kind: "signaled",
-      code: killed ? Signal.SIGKILL : sig,
-    });
+    const winner = claimOutcome(
+      record.outcome,
+      {
+        kind: "signaled",
+        code: killed ? Signal.SIGKILL : sig,
+      },
+      undefined,
+      undefined,
+      this.retirement.isLocalSignalScope(record),
+    );
     this.retirement.finish(pid, winner);
   }
   killJob(jobId: number, signal: number): void {
@@ -1325,7 +1340,7 @@ export class ProcessSupervisor {
   }
   private recordJobTarget(record: ProcessRecord, signal: number): void {
     try {
-      this.recordSignal(record, signal);
+      this.recordSignal(record, signal, false);
     } catch (error) {
       if (!isMissingRecordError(error)) throw error;
     }

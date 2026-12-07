@@ -2,7 +2,6 @@ import { commandTransferFailed } from "../command-transfer.js";
 import { controlLoad, controlStore } from "../control.js";
 import {
   directoryControls,
-  directoryLogicalMembers,
   directoryProcesses,
   directoryState,
   findDirectoryJob,
@@ -12,12 +11,10 @@ import {
   wakeDirectory,
   type DirectoryHandle,
 } from "../directory.js";
+import { hasLiveDirectoryLeader } from "./directory-siblings.js";
 import { readOutcome } from "../outcome.js";
 import {
-  SIGNAL_SCOPE_LOCAL,
-  SIGNAL_SCOPE_PROCESS,
   checkedSignalNumber,
-  recordSignalScope,
   requestSignal,
   resetImageSignals,
   terminateSignal,
@@ -124,37 +121,17 @@ function deliverOne(
   target: DirectoryProcess,
   signal: number,
   collective: boolean,
+  localSignal: boolean,
 ): SignalRequestResult | undefined {
   try {
-    return requestSignal(target.signals, signal);
+    return requestSignal(target.signals, signal, localSignal);
   } catch (error) {
     if (!collective || !isCollectedProcess(error)) throw error;
     return undefined;
   }
 }
 
-function recordTargetScope(target: DirectoryProcess, scope: number): void {
-  try {
-    recordSignalScope(target.signals.signalState, scope);
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-  }
-}
-
-function hasLiveLogicalLeader(directory: SharedArrayBuffer, target: DirectoryProcess): boolean {
-  for (const member of directoryLogicalMembers(directory, target.processIdentity.pid)) {
-    if (member.pid === target.pid || member.processKind !== "process") continue;
-    try {
-      if (readOutcome(member.signals.outcome) === null) return true;
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
-  }
-  return false;
-}
-
 function terminateMember(target: DirectoryProcess, signal: number): boolean {
-  recordTargetScope(target, SIGNAL_SCOPE_PROCESS);
   try {
     return terminateSignal(target.signals, signal) || isFatalTarget(target, true);
   } catch (error) {
@@ -198,15 +175,12 @@ function deliverOwnerTargets(
   let delivered = false;
   for (const target of targets) {
     pids.push(target.pid);
-    const result = deliverOne(target, signal, collective);
+    const localSignal =
+      !collective &&
+      target.processKind === "thread" &&
+      hasLiveDirectoryLeader(root.directory, target.processIdentity.pid, target.pid);
+    const result = deliverOne(target, signal, collective, localSignal);
     if (result && result.action !== "settled") delivered = true;
-    if (result?.action === "default" && target.processKind === "thread") {
-      const scope =
-        !collective && hasLiveLogicalLeader(root.directory, target)
-          ? SIGNAL_SCOPE_LOCAL
-          : SIGNAL_SCOPE_PROCESS;
-      recordTargetScope(target, scope);
-    }
   }
   const postSwept = sweepRoot(root);
   const fatalSet = new Set<number>(preSwept);
@@ -229,11 +203,10 @@ function deliverLogicalTarget(
     target.members.filter((member) => member.pid !== target.primary.pid),
   );
   for (const candidate of candidates) {
-    const result = deliverOne(candidate, signal, true);
+    const result = deliverOne(candidate, signal, true, false);
     if (!result || result.action === "settled") continue;
     pids.push(candidate.pid);
     if (result.action === "default" && result.outcome?.kind === "signaled") {
-      recordTargetScope(candidate, SIGNAL_SCOPE_PROCESS);
       fatalSet.add(candidate.pid);
       terminateLogicalSiblings(target.members, candidate.pid, result.outcome.code, pids, fatalSet);
     }

@@ -9,6 +9,9 @@ import {
   objectFreeze,
   typedArrayBuffer,
   typedArrayLength,
+  WeakMapConstructor,
+  weakMapGet,
+  weakMapSet,
 } from "./intrinsics.ts";
 import {
   type ControlCells,
@@ -31,17 +34,15 @@ import { ProcessErrno, ProcessError, Signal, checkedSignal, type ProcessExit } f
 export const SignalDisposition = objectFreeze({ DEFAULT: 0, IGNORE: 1, HANDLE: 2 });
 export const SIGNAL_PENDING = 4;
 export const SIGNAL_BLOCKED = 8;
-/** Reserved cell 0 records the sibling-termination scope decided when a thread's signaled outcome
- * was chosen: 0 = undecided, 1 = row-local (leader was live), 2 = process-wide. */
-export const SIGNAL_SCOPE_LOCAL = 1;
-export const SIGNAL_SCOPE_PROCESS = 2;
 const DISPOSITION_MASK = 3;
-export function recordSignalScope(state: ControlCells, scope: number): number {
-  const previous = controlCas(state, 0, 0, scope);
-  return previous === 0 ? scope : previous;
+const localSignalScopes = new WeakMapConstructor<object, (pid: number) => boolean>();
+/** Register a process service's predicate for whether a self-signal on `pid` is row-local. */
+export function registerLocalSignalScope(service: object, check: (pid: number) => boolean): void {
+  weakMapSet(localSignalScopes, service, check);
 }
-export function readSignalScope(state: ControlCells): number {
-  return controlLoad(state, 0);
+export function isLocalSignalScopeFor(service: object, pid: number): boolean {
+  const check = weakMapGet(localSignalScopes, service);
+  return check ? check(pid) : false;
 }
 /** 32 and 33 own no signal; mask scans skip them. */
 function signalCell(signal: number): boolean {
@@ -407,13 +408,19 @@ function publishWord(word: ControlCells, signal: number): number {
     if (controlCas(word, 0, previous, signal) === previous) return signal;
   }
 }
-function publishWake(transport: SignalTransport, signal: number): void {
+function publishWake(transport: SignalTransport, signal: number, localSignal = false): void {
   let delivered = publishWord(transport.requestedSignal, signal);
   if (controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL) delivered = Signal.SIGKILL;
   delivered = publishWord(transport.interrupt, delivered);
   if (controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL) delivered = Signal.SIGKILL;
   if (delivered === Signal.SIGKILL) {
-    claimOutcome(transport.outcome, { kind: "signaled", code: Signal.SIGKILL });
+    claimOutcome(
+      transport.outcome,
+      { kind: "signaled", code: Signal.SIGKILL },
+      undefined,
+      undefined,
+      localSignal,
+    );
     publishWord(transport.requestedSignal, Signal.SIGKILL);
     publishWord(transport.interrupt, Signal.SIGKILL);
   }
@@ -431,12 +438,16 @@ function reconcileHandledWake(transport: SignalTransport, signal: number): void 
 /** One authoritative delivery, usable before supervisor activation. No callbacks or teardown.
  * Publish all job members before observing outcomes to avoid reentrant sibling exits/spawns.
  */
-export function requestSignal(transport: SignalTransport, signal: number): SignalRequestResult {
+export function requestSignal(
+  transport: SignalTransport,
+  signal: number,
+  localSignal = false,
+): SignalRequestResult {
   checkedSignalNumber(signal);
   const settled = readOutcome(transport.outcome);
   if (settled) {
     if (settled.kind === "signaled" && settled.code === Signal.SIGKILL)
-      publishWake(transport, Signal.SIGKILL);
+      publishWake(transport, Signal.SIGKILL, localSignal);
     return { action: "settled", outcome: settled };
   }
   if (controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL) signal = Signal.SIGKILL;
@@ -445,11 +456,17 @@ export function requestSignal(transport: SignalTransport, signal: number): Signa
   if (action === "ignore" || action === "blocked")
     return { action, outcome: readOutcome(transport.outcome) };
   if (action === "default") {
-    const outcome = claimOutcome(transport.outcome, { kind: "signaled", code: signal });
+    const outcome = claimOutcome(
+      transport.outcome,
+      { kind: "signaled", code: signal },
+      undefined,
+      undefined,
+      localSignal,
+    );
     if (outcome.kind !== "signaled" || outcome.code !== signal)
       return { action: "settled", outcome };
   }
-  publishWake(transport, signal);
+  publishWake(transport, signal, localSignal);
   if (action === "handled") reconcileHandledWake(transport, signal);
   return { action, outcome: readOutcome(transport.outcome) };
 }

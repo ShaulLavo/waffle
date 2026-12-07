@@ -5,16 +5,15 @@ import {
   idleDirectoryAdmission,
   isCollectedProcess,
 } from "./directory.js";
-import { claimOutcome, readOutcome, startStatus, type OutcomeWord } from "./outcome.js";
-import type { CommandPrograms } from "./registry.js";
 import {
-  SIGNAL_SCOPE_LOCAL,
-  SIGNAL_SCOPE_PROCESS,
-  readSignalScope,
-  recordSignalScope,
-  requestSignal,
-  terminateSignal,
-} from "./signals.js";
+  claimOutcome,
+  readOutcome,
+  readOutcomeLocalSignal,
+  startStatus,
+  type OutcomeWord,
+} from "./outcome.js";
+import type { CommandPrograms } from "./registry.js";
+import { requestSignal, terminateSignal } from "./signals.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import {
   retainReplacementCleanup,
@@ -98,20 +97,12 @@ function terminateDirectoryRow(
   }
 }
 
-function readRecordSignalScope(record: ProcessRecord): number {
+function readRecordLocalSignal(record: ProcessRecord): boolean {
   try {
-    return readSignalScope(record.signalState);
+    return readOutcomeLocalSignal(record.outcome);
   } catch (error) {
-    if (isCollectedProcess(error)) return 0;
+    if (isCollectedProcess(error)) return false;
     throw error;
-  }
-}
-
-function recordSignalScopeSafe(state: ProcessRecord["signalState"], scope: number): void {
-  try {
-    recordSignalScope(state, scope);
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
   }
 }
 
@@ -281,9 +272,18 @@ export class ProcessRetirement {
     if (this.retirementSettled(jobId)) this.consumers.delete(jobId);
     else if (job?.lifetimeState === "attached") this.collectedOwned.set(jobId, job);
   }
+  isLocalSignalScope(record: ProcessRecord): boolean {
+    if (record.processKind !== "thread") return false;
+    const directory =
+      record.observation.kind === "directory" ? record.observation.directory : undefined;
+    const directoryMembers = directory
+      ? directoryLogicalMembers(directory, record.processIdentity.pid)
+      : [];
+    return this.hasLiveProcessLeader(record, directoryMembers);
+  }
   private publishKill(record: ProcessRecord): void {
     record.signal = Signal.SIGKILL;
-    requestSignal(record, Signal.SIGKILL);
+    requestSignal(record, Signal.SIGKILL, this.isLocalSignalScope(record));
   }
   finish(
     pid: number,
@@ -305,12 +305,14 @@ export class ProcessRetirement {
     const ownClaim = () => {
       claimed = true;
     };
+    const localSignal = result.kind === "signaled" ? this.isLocalSignalScope(record) : false;
     try {
       winner = claimOutcome(
         record.outcome,
         result,
         ownClaim,
         result.kind === "start-failed" ? describeStartError(startError) : undefined,
+        localSignal,
       );
     } catch (error) {
       // Entry and a host-side setup error can race. Entry's CAS changes this into an
@@ -529,18 +531,12 @@ export class ProcessRetirement {
     return false;
   }
   private terminateLogicalSiblings(record: ProcessRecord, signal: number): ProcessRecord[] {
-    const scope = readRecordSignalScope(record);
-    if (record.processKind === "thread" && scope === SIGNAL_SCOPE_LOCAL) return [];
+    if (record.processKind === "thread" && readRecordLocalSignal(record)) return [];
     const directory =
       record.observation.kind === "directory" ? record.observation.directory : undefined;
     const directoryMembers = directory
       ? directoryLogicalMembers(directory, record.processIdentity.pid)
       : [];
-    if (scope === 0 && this.hasLiveProcessLeader(record, directoryMembers)) {
-      recordSignalScopeSafe(record.signalState, SIGNAL_SCOPE_LOCAL);
-      return [];
-    }
-    recordSignalScopeSafe(record.signalState, SIGNAL_SCOPE_PROCESS);
     if (!this.fatalLogicalSignals.has(record.processIdentity.pid)) {
       this.fatalLogicalSignals.set(record.processIdentity.pid, { signal, directory });
     }
@@ -558,13 +554,9 @@ export class ProcessRetirement {
     }
     for (const member of directoryMembers) {
       if (member.pid === record.pid || !isAuthoritativelyLive(member.signals.outcome)) continue;
-      recordSignalScopeSafe(member.signals.signalState, SIGNAL_SCOPE_PROCESS);
       terminateDirectoryRow(member, signal);
     }
-    for (const sibling of siblings) {
-      recordSignalScopeSafe(sibling.signalState, SIGNAL_SCOPE_PROCESS);
-      terminateSignal(sibling, signal);
-    }
+    for (const sibling of siblings) terminateSignal(sibling, signal);
     return siblings;
   }
   private runRevocation(record: ProcessRecord, operation: () => void): void {

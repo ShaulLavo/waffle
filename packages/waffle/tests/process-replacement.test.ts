@@ -49,15 +49,22 @@ import type { SupervisorOptions } from "../proc/supervisor.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureProcessObserver } from "../proc/observation.js";
-import { claimOutcome, readOutcome, type OutcomeWord } from "../proc/outcome.js";
+import {
+  claimOutcome,
+  readOutcome,
+  readOutcomeLocalSignal,
+  type OutcomeWord,
+} from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import {
   changeSignalMask,
+  isLocalSignalScopeFor,
   setSignalDisposition,
   SignalDisposition,
   SignalMaskHow,
   signalDisposition,
   requestSignal,
+  terminateSignal,
 } from "../proc/signals.js";
 import { ProcessTable } from "../proc/table.js";
 import {
@@ -2695,19 +2702,7 @@ test("row-local thread kill followed by normal leader exit does not poison an in
 test("delayed host reconciliation of a guest thread-local exit after normal leader exit spares surviving and in-flight siblings", async () => {
   const f = await fixture();
   try {
-    const thread1 = f.caller.service.spawn(f.pid, {
-      ...request({ cwd: "/" }),
-      job: -1,
-      processKind: "thread",
-    });
-    const thread2 = f.caller.service.spawn(f.pid, {
-      ...request({ cwd: "/" }),
-      job: -1,
-      processKind: "thread",
-    });
-    await f.flush(f.pid);
-    await until(() => f.workers.length === 3);
-    const thread1Client = f.client(f.workers[1]!.request.runtimeProcess!);
+    const { thread1, thread2, thread1Client } = await spawnSiblingThreads(f);
 
     // Thread1 starts spawning thread3; launch notice stays in flight.
     f.holdLaunches();
@@ -2756,6 +2751,134 @@ test("delayed host reconciliation of a guest thread-local exit after normal lead
     } finally {
       offExit();
     }
+  } finally {
+    await f.close();
+  }
+});
+
+async function spawnSiblingThreads(f: Awaited<ReturnType<typeof fixture>>) {
+  const thread1 = f.caller.service.spawn(f.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    processKind: "thread",
+  });
+  const thread2 = f.caller.service.spawn(f.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    processKind: "thread",
+  });
+  await f.flush(f.pid);
+  await until(() => f.workers.length === 3);
+  return { thread1, thread2, thread1Client: f.client(f.workers[1]!.request.runtimeProcess!) };
+}
+
+test("atomic outcome-word signal scope survives pause immediately after claim before normal leader exit", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2, thread1Client } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+    expect(isLocalSignalScopeFor(thread1Client.service, thread1)).toBe(true);
+    expect(isLocalSignalScopeFor(f.supervisor, thread1)).toBe(true);
+
+    // Claim SIGKILL atomically with row-local scope and pause immediately after the CAS,
+    // without running completeSelectedOutcome or any second shared-memory write.
+    const delivery = requestSignal(
+      thread1Record,
+      Signal.SIGKILL,
+      isLocalSignalScopeFor(thread1Client.service, thread1),
+    );
+    expect(delivery.action).toBe("default");
+    expect(readOutcomeLocalSignal(thread1Record.outcome)).toBe(true);
+    expect(captureProcessObserver(thread1Record.observation).read()).toEqual({
+      kind: "selected",
+      result: { kind: "signaled", code: Signal.SIGKILL, status: 137 },
+    });
+
+    // Leader exits normally before the page reconciles thread1's already-visible outcome.
+    f.workers[0]!.emit({ type: "exit", code: 0 });
+    await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+    expect(isLocalSignalScopeFor(f.supervisor, thread1)).toBe(false);
+
+    // Page reconciles thread1's already-visible outcome: thread2 must survive.
+    f.supervisor.defaultSignal(thread1, Signal.SIGKILL);
+    await until(() => thread1Record.result?.kind === "signaled");
+    expect(readOutcome(thread2Record.outcome)).toBeNull();
+    expect(thread2Record.result).toBeNull();
+    const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+      f.supervisor,
+      "retirement",
+    );
+    expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+test("competing row-local thread death and process-wide leader SIGTERM preserve SIGTERM for surviving siblings", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2 } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+
+    // Thread1 claims a row-local SIGKILL while leader is live, then leader claims SIGTERM.
+    claimOutcome(
+      thread1Record.outcome,
+      { kind: "signaled", code: Signal.SIGKILL },
+      undefined,
+      undefined,
+      true,
+    );
+    claimOutcome(f.table.require(f.pid).outcome, { kind: "signaled", code: Signal.SIGTERM });
+
+    // Reconciling thread1 first must neither kill thread2 nor record SIGKILL as logical-wide
+    // (terminateLogicalSiblings runs synchronously inside defaultSignal -> finish -> complete).
+    f.supervisor.defaultSignal(thread1, Signal.SIGKILL);
+    expect(readOutcome(thread2Record.outcome)).toBeNull();
+    const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+      f.supervisor,
+      "retirement",
+    );
+    expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+
+    // Reconciling leader next terminates thread2 with SIGTERM (143), not SIGKILL (137).
+    f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+    await until(
+      () => thread1Record.result?.kind === "signaled" && thread2Record.result?.kind === "signaled",
+    );
+    expect(thread2Record.result).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
+    expect(retirement.fatalLogicalSignal(f.pid)).toBe(Signal.SIGTERM);
+  } finally {
+    await f.close();
+  }
+});
+
+test("process-wide termination winning a thread outcome over a racing local claim stays process-wide", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2 } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+
+    f.workers[0]!.emit({ type: "exit", code: 0 });
+    await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+
+    // Process-wide SIGTERM wins thread1's outcome before a racing row-local SIGKILL CAS runs.
+    expect(terminateSignal(thread1Record, Signal.SIGTERM)).toBe(true);
+    const loser = claimOutcome(
+      thread1Record.outcome,
+      { kind: "signaled", code: Signal.SIGKILL },
+      undefined,
+      undefined,
+      true,
+    );
+    expect(loser).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
+    expect(readOutcomeLocalSignal(thread1Record.outcome)).toBe(false);
+
+    f.supervisor.defaultSignal(thread1, Signal.SIGTERM);
+    await until(() => thread2Record.result?.kind === "signaled");
+    expect(thread2Record.result).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
   } finally {
     await f.close();
   }

@@ -48,6 +48,7 @@ import {
   changeSignalMask,
   checkedSignalNumber,
   defaultSignalTerminates,
+  isLocalSignalScopeFor,
   requestSignal,
   setSignalDisposition,
   signalDisposition,
@@ -991,7 +992,11 @@ export class ProcessABI {
       )
         return -ProcessErrno.INVAL;
       if (mode === 3) {
-        const result = requestSignal(this.options.signals, signal);
+        const result = requestSignal(
+          this.options.signals,
+          signal,
+          isLocalSignalScopeFor(this.options.service, this.options.pid),
+        );
         if (result.action === "default" && result.outcome?.kind === "signaled")
           this.defaultSignal(result.outcome.code);
       } else if (

@@ -102,14 +102,11 @@ import {
   readStartDiagnostic,
   OutcomeCell,
 } from "./outcome.js";
+import { hasLiveDirectoryLeader, terminateDirectorySiblings } from "./owner/directory-siblings.js";
 import {
-  SIGNAL_SCOPE_LOCAL,
-  SIGNAL_SCOPE_PROCESS,
   defaultSignalTerminates,
-  readSignalScope,
-  recordSignalScope,
+  registerLocalSignalScope,
   requestSignal,
-  terminateSignal,
   type SignalTransport,
 } from "./signals.js";
 import {
@@ -571,6 +568,14 @@ export class WorkerProcessClient {
         if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
         return options.registerRevocation!(hook);
       };
+    registerLocalSignalScope(this, (pid) => {
+      if (pid !== this.completion.pid || this.completion.processKind !== "thread") return false;
+      return hasLiveDirectoryLeader(
+        this.completion.transport.directory,
+        this.completion.logicalPid,
+        this.completion.pid,
+      );
+    });
   }
   cwd(pid: number): string {
     this.admit();
@@ -1297,12 +1302,16 @@ export class WorkerProcessClient {
     return target.slot === this.options.transport.slot && target.pid === this.pid;
   }
   /** Direct self-delivery or direct single-PID SIGKILL to an already-identified target. */
-  private deliverDirect(
-    target: { slot: number; pid: number; parentPid: number; signals: SignalTransport },
-    signal: number,
-  ): void {
+  private deliverDirect(target: ReturnType<WorkerProcessClient["find"]>, signal: number): void {
     this.admit();
-    requestSignal(target.signals, signal);
+    const localSignal =
+      target.processKind === "thread" &&
+      hasLiveDirectoryLeader(
+        this.options.transport.directory,
+        target.processIdentity.pid,
+        target.pid,
+      );
+    requestSignal(target.signals, signal, localSignal);
     settleDirectoryJobLifetimes(this.options.transport.directory);
     if (readOutcome(target.signals.outcome)?.kind === "signaled")
       this.options.revokeProcess?.(target.pid, this.options.transport);
@@ -1390,14 +1399,22 @@ export class WorkerProcessClient {
   }
   /** Null when the signal's default action leaves an unsettled, unkilled process running. */
   private defaultSignalWinner(signal: number): ProcessExit | null {
-    const { outcome, requestedSignal } = this.completion;
+    const { outcome, requestedSignal, transport, logicalPid, pid, processKind } = this.completion;
     const settled = readOutcome(outcome);
     const killed = controlLoad(requestedSignal, 0) === 9;
     if (!settled && !killed && !defaultSignalTerminates(signal)) return null;
-    return claimOutcome(outcome, {
-      kind: "signaled",
-      code: controlLoad(requestedSignal, 0) === 9 ? 9 : signal,
-    });
+    const localSignal =
+      processKind === "thread" && hasLiveDirectoryLeader(transport.directory, logicalPid, pid);
+    return claimOutcome(
+      outcome,
+      {
+        kind: "signaled",
+        code: controlLoad(requestedSignal, 0) === 9 ? 9 : signal,
+      },
+      undefined,
+      undefined,
+      localSignal,
+    );
   }
   /** @internal Bootstrap already authenticated this immutable outcome before bookkeeping. */
   completeSelectedOutcome(winner: ProcessExit): boolean {
@@ -1484,7 +1501,14 @@ export class WorkerProcessClient {
    */
   exit(request: WorkerExitRequest): ProcessExit {
     const result = checkedExitRequest(request);
-    return this.complete(() => claimOutcome(this.completion.outcome, result))!;
+    return this.complete(() => {
+      const { outcome, transport, logicalPid, pid, processKind } = this.completion;
+      const localSignal =
+        result.kind === "signaled" &&
+        processKind === "thread" &&
+        hasLiveDirectoryLeader(transport.directory, logicalPid, pid);
+      return claimOutcome(outcome, result, undefined, undefined, localSignal);
+    })!;
   }
   /**
    * The one completion path behind `exit` and `defaultSignal`. Only selection runs inside the
@@ -1537,60 +1561,4 @@ export class WorkerProcessClient {
       /* Diagnostics never own cleanup. */
     }
   }
-}
-
-function setDirectorySignalScope(state: ControlCells, scope: number): void {
-  try {
-    recordSignalScope(state, scope);
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-  }
-}
-
-function terminateDirectorySiblings(
-  self: WorkerProcessTransport,
-  logicalPid: number,
-  selfKind: ProcessKind,
-  signal: number,
-): number[] {
-  let selfSignals: SignalTransport | undefined;
-  try {
-    selfSignals = directoryState(self).signals;
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return [];
-  }
-  if (selfKind === "thread" && readSignalScope(selfSignals.signalState) === SIGNAL_SCOPE_LOCAL)
-    return [];
-  const members = directoryLogicalMembers(self.directory, logicalPid);
-  const targets: ReturnType<typeof directoryState>[] = [];
-  for (let index = 0; index < members.length; index++) {
-    const member = members[index]!;
-    if (member.pid === self.pid) continue;
-    let settled: ProcessExit | null;
-    try {
-      settled = readOutcome(member.signals.outcome);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-      continue;
-    }
-    if (settled !== null) continue;
-    if (selfKind === "thread" && member.processKind === "process") {
-      setDirectorySignalScope(selfSignals.signalState, SIGNAL_SCOPE_LOCAL);
-      return [];
-    }
-    arrayAppend(targets, member);
-  }
-  setDirectorySignalScope(selfSignals.signalState, SIGNAL_SCOPE_PROCESS);
-  const signaled: number[] = [];
-  for (let index = 0; index < targets.length; index++) {
-    const target = targets[index]!;
-    setDirectorySignalScope(target.signals.signalState, SIGNAL_SCOPE_PROCESS);
-    try {
-      if (terminateSignal(target.signals, signal)) arrayAppend(signaled, target.pid);
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
-  }
-  return signaled;
 }
