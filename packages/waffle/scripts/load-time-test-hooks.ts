@@ -14,13 +14,11 @@ import ts from "typescript-api";
  * the hook from their calling test file (typed via `import type { afterEach } from "bun:test"`).
  */
 export interface LoadTimeHookSources {
-  /** Repository root (retained for caller symmetry). */
-  readonly repository: string;
   /** Repository-relative TypeScript paths and their sources. */
   readonly sources: ReadonlyMap<string, string>;
 }
 
-const lifecycleHooks = new Set(["afterAll", "afterEach", "beforeAll", "beforeEach"]);
+const disallowedBindings = new Set(["afterAll", "afterEach", "beforeAll", "beforeEach", "default"]);
 const testFileName = /[._](?:test|spec)\.tsx?$/;
 // Direct `bun test` entry files not named `*.test.ts` own their own lifecycle hooks.
 const testEntries = new Set(["packages/gh/tests/program-runtime.ts"]);
@@ -32,7 +30,8 @@ export function loadTimeTestHooks({ sources }: LoadTimeHookSources): string[] {
   const findings: string[] = [];
   for (const [path, source] of sources) {
     if (testFileName.test(path) || testEntries.has(path) || testPreloads.has(path)) continue;
-    if (!source.includes("bun:test")) continue;
+    // Any literal spelling of "bun:test" contains either the plain string or an escape backslash.
+    if (!source.includes("bun:test") && !source.includes("\\")) continue;
     const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
     for (const line of disallowedHookLines(file)) findings.push(`${path}:${line}`);
   }
@@ -73,7 +72,7 @@ function checkImport(node: ts.ImportDeclaration, record: (node: ts.Node) => void
   for (const element of bindings.elements) {
     if (element.isTypeOnly) continue;
     const imported = (element.propertyName ?? element.name).text;
-    if (lifecycleHooks.has(imported)) record(element);
+    if (disallowedBindings.has(imported)) record(element);
   }
 }
 
@@ -87,7 +86,7 @@ function checkExport(node: ts.ExportDeclaration, record: (node: ts.Node) => void
   for (const element of clause.elements) {
     if (element.isTypeOnly) continue;
     const exported = (element.propertyName ?? element.name).text;
-    if (lifecycleHooks.has(exported)) record(element);
+    if (disallowedBindings.has(exported)) record(element);
   }
 }
 

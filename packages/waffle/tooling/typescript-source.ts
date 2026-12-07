@@ -214,7 +214,7 @@ if (import.meta.main) {
       deletedTransport.push(...deletedOwnerTransportLines(source, path));
       return fileUrlPathnameLines(source, path).map((line) => `${path}:${line}`);
     });
-  const hookPaths = loadTimeTestHooks({ repository, sources: modules });
+  const hookPaths = loadTimeTestHooks({ sources: modules });
   if (hookPaths.length) {
     console.error(
       `Import bun:test lifecycle hooks only in test files or the test preload; pass the hook into shared helpers instead:\n${hookPaths.join("\n")}`,

@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { loadTimeTestHooks } from "./load-time-test-hooks.ts";
 
-const repository = resolve(import.meta.dir, "../../..");
 const dir = "packages/waffle/tests/virtual-hooks";
 
 /** Findings for virtual modules under `dir`, keyed by file name. */
@@ -12,7 +11,7 @@ function findings(files: Record<string, string>): string[] {
   const sources = new Map(
     Object.entries(files).map(([name, source]) => [`${dir}/${name}`, source]),
   );
-  return loadTimeTestHooks({ repository, sources })
+  return loadTimeTestHooks({ sources })
     .map((finding) => finding.replace(`${dir}/`, ""))
     .toSorted();
 }
@@ -28,9 +27,16 @@ export const hooks = [setup, teardown];`,
 export const all = bunTest;`,
       "default.ts": `import bunTest from "bun:test";
 export const def = bunTest;`,
+      "named-default.ts": `import { default as bunTest } from "bun:test";
+export const namedDef = bunTest;`,
       "reexport-named.ts": `export { beforeAll as before } from "bun:test";`,
+      "reexport-default.ts": `export { default as bunTest } from "bun:test";`,
       "reexport-star.ts": `export * from "bun:test";`,
       "reexport-ns.ts": `export * as bt from "bun:test";`,
+      "escaped-hex.ts": `import { afterEach } from "bun\\x3atest";
+export const hex = afterEach;`,
+      "escaped-unicode.ts": `import { beforeEach } from "\\u0062un:test";
+export const uni = beforeEach;`,
       "dynamic.ts": `export const load = () => import("bun:test");`,
       "req.ts": `export const load = () => require("bun:test");`,
       "import-equals.ts": `import bt = require("bun:test");
@@ -42,8 +48,12 @@ export const ref = bt;`,
     "default.ts:1",
     "direct.ts:1",
     "dynamic.ts:1",
+    "escaped-hex.ts:1",
+    "escaped-unicode.ts:1",
     "import-equals.ts:1",
+    "named-default.ts:1",
     "namespace.ts:1",
+    "reexport-default.ts:1",
     "reexport-named.ts:1",
     "reexport-ns.ts:1",
     "reexport-star.ts:1",
@@ -85,7 +95,7 @@ beforeEach(() => {});`;
     ["packages/gh/tests/program-runtime.ts", hookSource],
     ["packages/waffle/tooling/test-stall/progress-preload.ts", hookSource],
   ]);
-  expect(loadTimeTestHooks({ repository, sources })).toEqual([]);
+  expect(loadTimeTestHooks({ sources })).toEqual([]);
 });
 
 test("passing afterEach from each test file runs shared fixture cleanup in every test file", () => {
