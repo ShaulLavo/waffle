@@ -20,7 +20,27 @@ type State =
   | { kind: "failed" }
   | { kind: "closed" };
 
-/** Page-owned Web Streams adapter. Credit counts bytes until the guest reads or the sink settles. */
+/** Sink receiving lifecycle and byte events from a Page-owned `OutboundSocket`. */
+export interface OutboundSink {
+  open(local: PeerAddr, peer: PeerAddr): void | Promise<void>;
+  data(bytes: Uint8Array): void | Promise<void>;
+  end(): void | Promise<void>;
+  writable(): void | Promise<void>;
+  error(error: NetError): void | Promise<void>;
+}
+
+/** Ring-backed `OutboundSink` adapter for `NetHelper` sockets. */
+export function ringOutboundSink(id: number, ring: RingWriter): OutboundSink {
+  return {
+    open: (local, peer) => ring.write(id, Kind.Open, json({ local, peer })),
+    data: (bytes) => ring.write(id, Kind.Data, bytes),
+    end: () => ring.write(id, Kind.End),
+    writable: () => ring.write(id, Kind.Writable),
+    error: (failure) => ring.write(id, Kind.Error, json(failure)),
+  };
+}
+
+/** Page-owned Web Streams adapter. Credit counts bytes until the consumer reads or the sink settles. */
 export class OutboundSocket {
   private state: State = { kind: "connecting" };
   private readonly controller = new AbortController();
@@ -31,9 +51,8 @@ export class OutboundSocket {
   private writeEnded = false;
 
   constructor(
-    private readonly id: number,
     private readonly target: NetOutboundTarget,
-    private readonly ring: RingWriter,
+    private readonly sink: OutboundSink,
     private readonly release: () => void,
   ) {}
 
@@ -71,7 +90,7 @@ export class OutboundSocket {
       family: peer.family,
       port: 0,
     };
-    await this.ring.write(this.id, Kind.Open, json({ local, peer }));
+    await this.sink.open(local, peer);
     if (this.state.kind !== "opening") return;
     this.state = { kind: "open", io };
     if (this.writeEnded) void this.finishWrite(io).catch((error) => this.fail(error));
@@ -85,7 +104,7 @@ export class OutboundSocket {
       const { done, value } = await io.reader.read();
       if (this.state.kind !== "open") return;
       if (done) {
-        await this.ring.write(this.id, Kind.End);
+        await this.sink.end();
         return;
       }
       await this.deliver(value);
@@ -98,7 +117,7 @@ export class OutboundSocket {
       if (this.state.kind !== "open") return;
       const count = Math.min(MAX_RECORD, WINDOW - this.inbound, bytes.length - at);
       this.inbound += count;
-      await this.ring.write(this.id, Kind.Data, bytes.subarray(at, at + count));
+      await this.sink.data(bytes.subarray(at, at + count));
       at += count;
     }
   }
@@ -144,7 +163,7 @@ export class OutboundSocket {
     this.queued -= bytes;
     if (this.state.kind !== "open" || !this.blocked || this.writeEnded) return;
     this.blocked = false;
-    void this.ring.write(this.id, Kind.Writable);
+    void this.sink.writable();
   }
 
   shutdown(): void {
@@ -214,7 +233,7 @@ export class OutboundSocket {
     this.stopIO();
     // Retain a terminal handle until guest close so synchronous writes cannot lose the error.
     this.state = { kind: "failed" };
-    void this.ring.write(this.id, Kind.Error, json(failure));
+    void this.sink.error(failure);
   }
 }
 

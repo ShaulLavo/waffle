@@ -129,6 +129,21 @@ export interface ReservedSocketSlot {
   readonly fd: number;
 }
 
+/** Result of context-authenticated POSIX AF_UNIX pathname bind (before Page listener commit). */
+export interface PosixBoundSocketPath {
+  readonly rootIno: number;
+  readonly mountKey: number;
+  readonly ino: number;
+  readonly rollbackId: number;
+}
+
+/** Result of context-authenticated POSIX AF_UNIX pathname connect resolution. */
+export interface PosixSocketKey {
+  readonly rootIno: number;
+  readonly mountKey: number;
+  readonly ino: number;
+}
+
 export interface ProcessContextRef {
   readonly contextKey: bigint;
   readonly contextIncarnation: bigint;
@@ -347,6 +362,22 @@ export type KernelWorkerRequest =
       readonly id: number;
       readonly type: "cancelWorkerSocketReservations";
       readonly ownerToken: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "bindProcessSocketPath";
+      readonly contextKey: bigint;
+      readonly contextIncarnation: bigint;
+      readonly path: string;
+    }
+  | { readonly id: number; readonly type: "commitSocketPath"; readonly rollbackId: number }
+  | { readonly id: number; readonly type: "rollbackSocketPath"; readonly rollbackId: number }
+  | {
+      readonly id: number;
+      readonly type: "connectProcessSocketPath";
+      readonly contextKey: bigint;
+      readonly contextIncarnation: bigint;
+      readonly path: string;
     }
   | {
       readonly id: number;

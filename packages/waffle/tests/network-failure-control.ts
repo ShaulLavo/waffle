@@ -101,14 +101,18 @@ async function namespaceFailure(later: boolean): Promise<void> {
   const owner = {};
   let preview: { close(): void } | null = null;
   try {
-    ns.listen(12345, {
-      owner,
-      handle: 1,
-      local: { address: "127.0.0.1", family: "IPv4", port: 12345 },
-      accept(_peer, _local, socket) {
-        accepted.push(socket);
-      },
-    });
+    assert.equal(
+      ns.listen(12345, {
+        owner,
+        handle: 1,
+        local: { address: "127.0.0.1", family: "IPv4", port: 12345 },
+        accept(_peer, _local, socket) {
+          accepted.push(socket);
+        },
+      }),
+      12345,
+    );
+    assert.ok(ns.commitListener(ns.address(12345)!));
     preview = helper.connect(12345, {
       ...sink(),
       error() {
@@ -147,7 +151,7 @@ async function namespaceFailure(later: boolean): Promise<void> {
     assert.equal(triggering.socket.write(new Uint8Array([1])), TCP_RESET);
     refuse = false;
     const stoppedAt = entries;
-    bind.resolve({ key: { rootIno: 1, ino: 77 }, path: "/late" });
+    bind.resolve({ key: { rootIno: 1, mountKey: 1, ino: 77 }, path: "/late" });
     await until(
       () => Atomics.load(reply, 0),
       (value) => value === 1,
@@ -176,7 +180,10 @@ async function namespaceFailure(later: boolean): Promise<void> {
     assert.equal(failure.callbackErrors.length, 2);
     assert.equal(ns.reservePathListener(), false);
     assert.equal(
-      ns.listenPath({ rootIno: 1, ino: 2 }, { owner, handle: 2, pending: () => 0, accept() {} }),
+      ns.listenPath(
+        { rootIno: 1, mountKey: 1, ino: 2 },
+        { owner, handle: 2, pending: () => 0, accept() {} },
+      ),
       ENOBUFS,
     );
     assert.equal(
@@ -184,7 +191,7 @@ async function namespaceFailure(later: boolean): Promise<void> {
       ENOBUFS,
     );
     assert.equal(ns.connectAbstract("\0late", sink()), ECONNREFUSED);
-    assert.equal(ns.connectPath({ rootIno: 1, ino: 2 }, sink()), ECONNREFUSED);
+    assert.equal(ns.connectPath({ rootIno: 1, mountKey: 1, ino: 2 }, sink()), ECONNREFUSED);
     assert.equal(ns.connect(12345, sink()), TCP_REFUSED);
     assert.ok(
       ns.listen(12346, {

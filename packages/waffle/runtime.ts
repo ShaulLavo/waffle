@@ -930,7 +930,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           reap: (identity) => filesystem.reapProcess(identity),
           quiesce: (identity) => filesystem.quiesce(identity),
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
-          stageSuccessor: (source, keptFds, cwd) => filesystem.stageSuccessor(source, keptFds, cwd),
+          stageSuccessor: (source, keptFds, cwd, keptIncarnations) =>
+            filesystem.stageSuccessor(source, keptFds, cwd, keptIncarnations),
           initProcessCwd: (identity, cwd) => filesystem.initProcessCwd(identity, cwd),
           attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
           exitSpawned: (pid) => filesystem.exitSpawned(pid),
@@ -1235,6 +1236,27 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
                 filesystem.attachSocketScope(guest, directory),
               ),
         )
+        .then((owner) => {
+          if (!owner) return undefined;
+          if (disposed) {
+            void owner.dispose().catch(() => {});
+            return undefined;
+          }
+          const unsubClosed = filesystem.onLastFdClosed((drop) => {
+            if (!disposed) owner.sockets.onLastFdClosed(drop.endpointId);
+          });
+          const unsubRef = filesystem.onLastRefDrop((drop) => {
+            if (!disposed) owner.sockets.onLastRef(drop.endpointId);
+          });
+          return {
+            ...owner,
+            async dispose(): Promise<void> {
+              unsubClosed();
+              unsubRef();
+              await owner.dispose();
+            },
+          };
+        })
         .catch((error: unknown) => {
           if (error !== canceled) throw error;
           return undefined;

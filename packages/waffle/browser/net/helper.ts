@@ -38,11 +38,11 @@ import {
   type SocketLease,
   type SocketScope,
 } from "./unix-paths.js";
-import { EBADF, ECANCELED, ENOBUFS, ENOTCAPABLE } from "./unix-status.js";
+import { EBADF, ECANCELED, ECONNREFUSED, ENOBUFS, ENOTCAPABLE } from "./unix-status.js";
 import { RingWriter } from "./ring.js";
-import { TCP_INVALID } from "./tcp-status.js";
+import { TCP_INVALID, TCP_REFUSED } from "./tcp-status.js";
 import type { NetConnect } from "./outbound.js";
-import { OutboundSocket } from "./outbound-socket.js";
+import { OutboundSocket, ringOutboundSink } from "./outbound-socket.js";
 import {
   acceptedAddress,
   loopbackAddress,
@@ -51,7 +51,7 @@ import {
   type RuntimeNetworkLookupOptions,
   type RuntimeNetworkLookupResult,
 } from "./address.js";
-import { NetNamespace, LoopbackSocket, tcpReply } from "./namespace.js";
+import { BACKLOG_FULL, NetNamespace, LoopbackSocket, tcpReply } from "./namespace.js";
 export { NetNamespace } from "./namespace.js";
 
 const encoder = new TextEncoder();
@@ -761,7 +761,7 @@ export class NetHelper {
     if (!this.current(id, operation)) return ECANCELED;
     if (typeof key === "number") return key;
     const socket = this.namespace.connectPath(key, this.socketSink(id));
-    if (typeof socket === "number") return socket;
+    if (typeof socket === "number") return socket === BACKLOG_FULL ? ECONNREFUSED : socket;
     this.sockets.set(id, socket);
     return 0;
   }
@@ -799,7 +799,7 @@ export class NetHelper {
 
   private connectAbstract(id: number, name: string): number {
     const socket = this.namespace.connectAbstract(name, this.socketSink(id));
-    if (typeof socket === "number") return socket;
+    if (typeof socket === "number") return socket === BACKLOG_FULL ? ECONNREFUSED : socket;
     this.sockets.set(id, socket);
     return 0;
   }
@@ -843,15 +843,20 @@ export class NetHelper {
     const loopback = tcpAddress(req.host);
     if (loopback) {
       const connected = this.namespace.connect(req.port, this.socketSink(req.id), req.host);
-      if (typeof connected === "number") return [connected, 0];
+      if (typeof connected === "number")
+        return [connected === BACKLOG_FULL ? TCP_REFUSED : connected, 0];
       this.sockets.set(req.id, connected.socket);
       return [0, connected.port];
     }
     if (!this.connectRequest) return [UNSUPPORTED, 0];
     if (!Number.isInteger(req.port) || req.port < 1 || req.port > 65535) return [TCP_INVALID, 0];
-    const socket = new OutboundSocket(req.id, { host: req.host, port: req.port }, this.ring, () => {
-      if (this.outbound.get(req.id) === socket) this.outbound.delete(req.id);
-    });
+    const socket = new OutboundSocket(
+      { host: req.host, port: req.port },
+      ringOutboundSink(req.id, this.ring),
+      () => {
+        if (this.outbound.get(req.id) === socket) this.outbound.delete(req.id);
+      },
+    );
     this.outbound.set(req.id, socket);
     socket.start(this.connectRequest);
     return [TCP_PENDING, 0];

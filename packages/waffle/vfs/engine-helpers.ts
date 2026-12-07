@@ -50,6 +50,7 @@ export interface DriverAttachment {
 
 export interface MountNode {
   readonly id: MountId;
+  readonly mountKey: number;
   readonly type: MountType;
   readonly driverRef: DriverAttachment;
   readonly driver: FilesystemDriver;
@@ -249,10 +250,37 @@ export async function stepMountDotDot<M extends WalkableMountNode>(
   return { mount: curMount, inode: former ?? curInode };
 }
 
+/** Socket inode identity disambiguated by mount key. */
+export interface SocketNodeIdentity {
+  readonly fsId: string;
+  readonly mountId: MountId;
+  readonly mountKey: number;
+  readonly ino: InodeId;
+}
+
+/** Validate a resolved existing target as a socket inode and verify requested access. */
+export function validateResolvedSocketTarget(
+  target: ExistingTarget,
+  caller: CallerContext,
+  accessMask: number,
+): SocketNodeIdentity {
+  if (target.inode.kind !== "socket") {
+    throw new VfsErrnoError(Errno.ECONNREFUSED, "Target path is not a Unix domain socket");
+  }
+  checkInodeAccess(caller, target.inode, accessMask, target.mount.flags);
+  return {
+    fsId: target.mount.driverRef.fsId,
+    mountId: target.mount.id,
+    mountKey: target.mount.mountKey,
+    ino: target.inode.ino,
+  };
+}
+
 /** Create a `"socket"` inode inside a resolved parent directory for AF_UNIX `bind()`. */
 export async function createSocketInodeInParent(
   mount: {
     readonly id: MountId;
+    readonly mountKey: number;
     readonly driver: FilesystemDriver;
     readonly driverRef: { readonly fsId: string };
     readonly flags: MountFlags;
@@ -262,12 +290,13 @@ export async function createSocketInodeInParent(
   trailingSlash: boolean,
   caller: CallerContext,
   emitMutation: (event: MutationWatchEvent) => Promise<void>,
-): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
+  requestedMode = 0o600,
+): Promise<SocketNodeIdentity> {
   if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind");
   if (mount.flags.readOnly) throw new VfsErrnoError(Errno.EROFS, "Mount is read-only");
   checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-  // Waffle binds private sockets (docs/unix-sockets.md): 0600 under umask, where Linux asks 0777.
-  const attrs = computeCreationAttributes(caller, parent, 0o600, "socket");
+  // Scope binds ask 0600 under umask (docs/unix-sockets.md); POSIX AF_UNIX bind asks 0777.
+  const attrs = computeCreationAttributes(caller, parent, requestedMode, "socket");
   try {
     const applied = await mount.driver.apply(caller, {
       kind: "create",
@@ -292,7 +321,12 @@ export async function createSocketInodeInParent(
       parentInode: parent.ino,
       name: leaf,
     });
-    return { fsId: mount.driverRef.fsId, ino: inode.ino };
+    return {
+      fsId: mount.driverRef.fsId,
+      mountId: mount.id,
+      mountKey: mount.mountKey,
+      ino: inode.ino,
+    };
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
       throw new VfsErrnoError(Errno.EADDRINUSE, "Socket path already exists");

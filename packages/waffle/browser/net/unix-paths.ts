@@ -219,18 +219,24 @@ export function filesystemScope({ client, root, rootIno }: AttachedSocketScope):
         await client.asyncCall("bindSocketPath", [root, path, lease]);
       if ("error" in result) return result.error;
       const socket: SocketLease = Object.freeze({
-        key: Object.freeze({ rootIno, ino: result.binding.ino }),
+        key: Object.freeze({
+          rootIno,
+          mountKey: result.binding.mountKey ?? 0,
+          ino: result.binding.ino,
+        }),
         path,
       });
       bindings.set(socket, { binding: result.binding, name: result.name, lease });
       return socket;
     },
     async target(path) {
-      const result: { ino: number } | { error: number } = await client.asyncCall("connectSocket", [
-        root,
-        path,
-      ]);
-      return "error" in result ? result.error : { rootIno, ino: result.ino };
+      const result: { mountKey?: number; ino: number } | { error: number } = await client.asyncCall(
+        "connectSocket",
+        [root, path],
+      );
+      return "error" in result
+        ? result.error
+        : { rootIno, mountKey: result.mountKey ?? 0, ino: result.ino };
     },
     async unbind(socket, unlink) {
       const entry = bindings.get(socket);

@@ -29,6 +29,7 @@ test("namespace canonicalizes expanded IPv6 connect targets", async () => {
         accept() {},
       }),
     ).toBe(32123);
+    expect(namespace.commitListener(namespace.address(32123)!)).toBe(true);
     const connected = namespace.connect(32123, { data() {}, end() {} }, "0:0:0:0:0:0:0:1");
     if (typeof connected === "number") throw Error(`connect failed: ${connected}`);
     connected.socket.close();

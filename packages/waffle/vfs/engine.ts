@@ -17,6 +17,8 @@ import {
   createFileInMissingParent,
   createIntermediateDirectory,
   createSocketInodeInParent,
+  validateResolvedSocketTarget,
+  type SocketNodeIdentity,
   decrementCoveredCount,
   incrementCoveredCount,
   reconstructCanonicalDirPath,
@@ -86,6 +88,7 @@ import {
   type OpenOptions,
   type PathStat,
   type RootOptions,
+  type RootSymlinkPolicy,
   type SyncResult,
   type VolumeId,
 } from "./types.js";
@@ -588,33 +591,27 @@ export class VfsEngine {
     }
   }
 
-  /** Resolve a pathname's parent directory across mounts and return a temporary rooted handle on it. */
-  async openParentRootForPath(
-    path: BytePath,
-    caller: CallerContext = ROOT_CALLER,
-    cwd?: RetainedDirRef,
-  ): Promise<{
-    readonly mountId: MountId;
-    readonly parentRoot: VfsRootedFilesystem;
-    readonly leaf: Uint8Array;
-    readonly trailingSlash: boolean;
-  }> {
-    const root = this.requireRootMount();
-    const res = await this.resolveParentAndLeaf(
-      encodeBytePath(path),
-      this.unconfinedPolicy(root, caller, false, cwd),
-    );
+  private wrapParentRoot(
+    res: {
+      readonly mount: MountNode;
+      readonly parent: InodeRecord;
+      readonly leaf: Uint8Array;
+      readonly trailingSlash: boolean;
+    },
+    caller: CallerContext,
+    symlinkPolicy: RootSymlinkPolicy,
+    label: string,
+  ) {
     this.retainMountRef(res.mount.id);
     res.mount.driver.retainOpen(res.parent.ino);
-    const ownerToken = Symbol("vfs-parent-root");
     const { handle, registration } = createRootedHandle(
       this.rootedHost(),
       this.toRootedMountView(res.mount),
       res.parent.ino,
       undefined,
-      "in-root",
+      symlinkPolicy,
       caller,
-      ownerToken,
+      Symbol(label),
     );
     this.registeredRoots.set(handle, registration);
     return {
@@ -623,6 +620,19 @@ export class VfsEngine {
       leaf: res.leaf,
       trailingSlash: res.trailingSlash,
     };
+  }
+
+  /** Resolve a pathname's parent directory across mounts and return a temporary rooted handle on it. */
+  async openParentRootForPath(
+    path: BytePath,
+    caller: CallerContext = ROOT_CALLER,
+    cwd?: RetainedDirRef,
+  ) {
+    const res = await this.resolveParentAndLeaf(
+      encodeBytePath(path),
+      this.unconfinedPolicy(this.requireRootMount(), caller, false, cwd),
+    );
+    return this.wrapParentRoot(res, caller, "in-root", "vfs-parent-root");
   }
 
   /** Open a file across mounts (ordinary guest VFS traversal, crosses mounts). */
@@ -640,19 +650,31 @@ export class VfsEngine {
     );
   }
 
+  /** Identity of the mounted filesystem root (`/`), or throws `ENOENT` if unmounted. */
+  rootMountIdentity(): { readonly mountId: MountId; readonly rootIno: InodeId } {
+    const root = this.requireRootMount();
+    return { mountId: root.id, rootIno: root.rootInode };
+  }
+
+  private socketPolicy(caller: CallerContext, cwd: RetainedDirRef | undefined, confined: boolean) {
+    return confined && cwd
+      ? this.wasiOpsHost().policyFor(caller, true, cwd, false)
+      : this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd);
+  }
+
   /** Create a real `"socket"` inode at `rawPath` for AF_UNIX `bind()` (throws EADDRINUSE if exists). */
   async createSocketNode(
     rawPath: Uint8Array,
     caller: CallerContext = ROOT_CALLER,
     cwd?: RetainedDirRef,
     confined = false,
-  ): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
+    requestedMode = 0o600,
+  ): Promise<SocketNodeIdentity> {
     return this.runSerializedMutation(async () => {
-      const policy =
-        confined && cwd
-          ? this.wasiOpsHost().policyFor(caller, true, cwd, false)
-          : this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd);
-      const res = await this.resolveParentAndLeaf(rawPath, policy);
+      const res = await this.resolveParentAndLeaf(
+        rawPath,
+        this.socketPolicy(caller, cwd, confined),
+      );
       return createSocketInodeInParent(
         res.mount,
         res.parent,
@@ -660,27 +682,21 @@ export class VfsEngine {
         res.trailingSlash,
         caller,
         (event) => this.emitMutationAndInvalidate(event),
+        requestedMode,
       );
     });
   }
 
-  /** Resolve a pathname to an existing `"socket"` inode identity `(fsId, ino)` for AF_UNIX `connect()`. */
+  /** Resolve a pathname to an existing `"socket"` inode identity for AF_UNIX `connect()`. */
   async resolveSocketNode(
     rawPath: Uint8Array,
     caller: CallerContext = ROOT_CALLER,
     cwd?: RetainedDirRef,
     confined = false,
-  ): Promise<{ readonly fsId: string; readonly ino: InodeId }> {
-    const policy =
-      confined && cwd
-        ? this.wasiOpsHost().policyFor(caller, true, cwd, false)
-        : this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd);
-    const target = await this.resolveExisting(rawPath, policy);
-    if (target.inode.kind !== "socket") {
-      throw new VfsErrnoError(Errno.ECONNREFUSED, "Target path is not a Unix domain socket");
-    }
-    checkInodeAccess(caller, target.inode, ACCESS_READ | ACCESS_WRITE, target.mount.flags);
-    return { fsId: target.mount.driverRef.fsId, ino: target.inode.ino };
+    accessMask = ACCESS_READ | ACCESS_WRITE,
+  ): Promise<SocketNodeIdentity> {
+    const target = await this.resolveExisting(rawPath, this.socketPolicy(caller, cwd, confined));
+    return validateResolvedSocketTarget(target, caller, accessMask);
   }
 
   /** Retain a verified directory inode + mount reference for inode-bound process `cwd`. */
@@ -995,10 +1011,12 @@ export class VfsEngine {
 
   private mountRoot(driver: FilesystemDriver, type: MountType, flags: MountFlags): MountInfo {
     if (this.rootMount) throw new VfsErrnoError(Errno.EBUSY, "Root filesystem is already mounted");
-    const id = `mnt-${this.nextMountSeq++}`;
+    const mountKey = this.nextMountSeq++;
+    const id = `mnt-${mountKey}`;
     const driverRef = this.retainDriverAttachment(driver);
     const node: MountNode = {
       id,
+      mountKey,
       type,
       driverRef,
       driver,
@@ -1029,9 +1047,11 @@ export class VfsEngine {
     flags: MountFlags,
     mountPath: Uint8Array,
   ): MountInfo {
-    const id = `mnt-${this.nextMountSeq++}`;
+    const mountKey = this.nextMountSeq++;
+    const id = `mnt-${mountKey}`;
     const node: MountNode = {
       id,
+      mountKey,
       type,
       driverRef,
       driver: driverRef.driver,
@@ -1598,24 +1618,7 @@ export class VfsEngine {
           ...this.confinedPolicy(mount, cwd.dirIno, caller, false, "reject-eperm", false),
           rejectDotDotEscape: true,
         });
-        this.retainMountRef(res.mount.id);
-        res.mount.driver.retainOpen(res.parent.ino);
-        const { handle, registration } = createRootedHandle(
-          this.rootedHost(),
-          this.toRootedMountView(res.mount),
-          res.parent.ino,
-          undefined,
-          "reject",
-          caller,
-          Symbol("vfs-wasi-parent"),
-        );
-        this.registeredRoots.set(handle, registration);
-        return {
-          mountId: res.mount.id,
-          parentRoot: handle,
-          leaf: res.leaf,
-          trailingSlash: res.trailingSlash,
-        };
+        return this.wrapParentRoot(res, caller, "reject", "vfs-wasi-parent");
       },
     };
   }

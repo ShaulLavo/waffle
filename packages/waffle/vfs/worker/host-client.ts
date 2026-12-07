@@ -44,6 +44,8 @@ import {
   type KernelExitLockMessage,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
+  type PosixBoundSocketPath,
+  type PosixSocketKey,
   type ProcessContextRef,
   type RemoteObjectRef,
   type RemoteValue,
@@ -831,12 +833,7 @@ export class VfsWorkerHostClient {
     readonly contextIncarnation: bigint;
     readonly ownerToken: number;
   }): Promise<ReservedSocketSlot> {
-    return this.call({
-      type: "reserveSocketSlot",
-      contextKey: params.contextKey,
-      contextIncarnation: params.contextIncarnation,
-      ownerToken: params.ownerToken,
-    }) as Promise<ReservedSocketSlot>;
+    return this.call({ type: "reserveSocketSlot", ...params }) as Promise<ReservedSocketSlot>;
   }
 
   commitSocketSlot(params: {
@@ -864,6 +861,33 @@ export class VfsWorkerHostClient {
 
   cancelWorkerSocketReservations(ownerToken: number): Promise<void> {
     return this.call({ type: "cancelWorkerSocketReservations", ownerToken }) as Promise<void>;
+  }
+
+  bindProcessSocketPath(params: {
+    readonly contextKey: bigint;
+    readonly contextIncarnation: bigint;
+    readonly path: string;
+  }): Promise<PosixBoundSocketPath> {
+    return this.call({
+      type: "bindProcessSocketPath",
+      ...params,
+    }) as Promise<PosixBoundSocketPath>;
+  }
+
+  commitSocketPath(rollbackId: number): Promise<void> {
+    return this.call({ type: "commitSocketPath", rollbackId }) as Promise<void>;
+  }
+
+  rollbackSocketPath(rollbackId: number): Promise<void> {
+    return this.call({ type: "rollbackSocketPath", rollbackId }) as Promise<void>;
+  }
+
+  connectProcessSocketPath(params: {
+    readonly contextKey: bigint;
+    readonly contextIncarnation: bigint;
+    readonly path: string;
+  }): Promise<PosixSocketKey> {
+    return this.call({ type: "connectProcessSocketPath", ...params }) as Promise<PosixSocketKey>;
   }
 
   registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void> {
