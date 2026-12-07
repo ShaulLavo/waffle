@@ -398,6 +398,7 @@ async function discoverCommands(
   failures: unknown;
   failed: boolean;
   peakConcurrency: number;
+  storagePorts: { command: string[]; port: string | null }[];
 }> {
   const root = await mkdtemp(join(tmpdir(), "waffle-native-discovery-"));
   let cleanupError: CommandCleanupError | undefined;
@@ -415,13 +416,17 @@ async function discoverCommands(
 import { appendFileSync, writeFileSync } from "node:fs";
 let active = 0;
 let peak = 0;
-export async function runBrowserSuite(command) {
+export async function runBrowserSuite(command, options) {
   active++;
   if (active > peak) {
     peak = active;
     writeFileSync("peak-concurrency.txt", String(peak));
   }
   appendFileSync("commands.jsonl", JSON.stringify(command.slice(1)) + "\\n");
+  appendFileSync(
+    "storage-ports.jsonl",
+    JSON.stringify({ command: command.slice(1), port: options?.env?.STORAGE_TEST_PORT ?? null }) + "\\n",
+  );
   await Bun.sleep(5);
   active--;
   const failed = process.env.MATRIX_FAIL === "gpu-async-controls" ? "tests/page-runner/gpu-async-controls-runner.ts" : "tests/" + process.env.MATRIX_FAIL + "-browser-runner.ts";
@@ -459,6 +464,13 @@ export async function runBrowserSuite(command) {
     }
     const log = Bun.file(join(root, "commands.jsonl"));
     const commands = (await log.exists()) ? (await log.text()).trimEnd().split("\n") : [];
+    const portsLog = Bun.file(join(root, "storage-ports.jsonl"));
+    const storagePorts: { command: string[]; port: string | null }[] = (await portsLog.exists())
+      ? (await portsLog.text())
+          .trimEnd()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+      : [];
     const peakFile = Bun.file(join(root, "peak-concurrency.txt"));
     const peakConcurrency = (await peakFile.exists()) ? Number(await peakFile.text()) : 0;
     const failures: unknown = JSON.parse(await readFile(join(root, "failures.json"), "utf8"));
@@ -467,6 +479,7 @@ export async function runBrowserSuite(command) {
       failures,
       failed: result.exitCode !== 0,
       peakConcurrency,
+      storagePorts,
     };
   } finally {
     if (cleanupError) console.error(`Retained native discovery scratch: ${root}`, cleanupError);
@@ -552,14 +565,23 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
   expect(reporter.peakConcurrency).toBe(3);
 });
 
-test("a configured STORAGE_TEST_PORT keeps storage Chromium and Firefox paired", async () => {
-  const fixedPort = await discoverCommands("runtime", undefined, { STORAGE_TEST_PORT: "41234" });
+test("a configured STORAGE_TEST_PORT keeps storage Chromium and Firefox paired and stays scoped to storage", async () => {
+  const fixedPort = await discoverCommands(undefined, undefined, { STORAGE_TEST_PORT: "41234" });
   expect(fixedPort.failed).toBe(false);
   const commands: string[][] = fixedPort.commands.map((line) => JSON.parse(line));
   expect(commands.filter((command) => command[0] === "testing/storage-browser-runner.ts")).toEqual([
     ["testing/storage-browser-runner.ts", "chromium", "firefox"],
     ["testing/storage-browser-runner.ts", "webkit"],
   ]);
+  const storageEntries = fixedPort.storagePorts.filter(
+    (entry) => entry.command[0] === "testing/storage-browser-runner.ts",
+  );
+  const nonStorageEntries = fixedPort.storagePorts.filter(
+    (entry) => entry.command[0] !== "testing/storage-browser-runner.ts",
+  );
+  expect(storageEntries.every((entry) => entry.port === "41234")).toBe(true);
+  expect(nonStorageEntries.length).toBeGreaterThan(0);
+  expect(nonStorageEntries.every((entry) => entry.port === null)).toBe(true);
 });
 
 test("the runtime shard preserves batch order after an early failure", async () => {

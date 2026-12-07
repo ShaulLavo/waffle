@@ -129,11 +129,18 @@ function taskLabel(task: SuiteTask): string {
   return task.engines.length ? `${task.runner} ${task.engines.join(" ")}` : task.runner;
 }
 
+function taskEnv(runner: string): NodeJS.ProcessEnv {
+  if (runner === storageRunner || !fixedStoragePort) return process.env;
+  const env = { ...process.env };
+  delete env.STORAGE_TEST_PORT;
+  return env;
+}
+
 async function runSuiteTask(task: SuiteTask, failures: Error[]): Promise<void> {
   try {
     await runBrowserSuite([process.execPath, task.runner].concat(task.engines), {
       cwd: import.meta.dir + "/..",
-      env: process.env,
+      env: taskEnv(task.runner),
       signal: stopped.signal,
       timeoutMs:
         task.runner === storageRunner
