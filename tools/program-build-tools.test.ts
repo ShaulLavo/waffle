@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import {
@@ -8,6 +17,7 @@ import {
   wasiBuildConfiguration,
   wasiBuildEnvironment,
   wasiLibcPatchPaths,
+  wasiSysrootCommand,
   type WasiBuildRecipe,
 } from "./program-build-tools.ts";
 import { expectedSjljCompileFlags, expectedSjljLinkFlags } from "./wasi-sjlj-flags-fixture.ts";
@@ -132,17 +142,90 @@ test("opting into shared command-cwd startup appends waffle-command-cwd.o to C a
 });
 
 for (const object of ["waffle-process.o", "waffle-locks.o"]) {
-  test(`a sysroot without ${object} is neither accepted nor receipted`, () => {
+  test(`a sysroot without ${object} publishes nothing and leaves no receipt`, () => {
     fixture((_root, recipe) => {
       const config = wasiBuildConfiguration(recipe);
       recipe.env!.OMIT_OBJECT = object;
       // The guarded prepare step runs in a child process; its stderr names the missing output.
       assert.throws(() => wasiBuildEnvironment(recipe, ".build/guest"), /--prepare/);
-      assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1/libc.a")));
+      assert.ok(!existsSync(config.directory));
+      assert.ok(!existsSync(config.sysroot));
       assert.ok(!existsSync(resolve(config.directory, "recipe.sha256")));
     });
   });
 }
+
+test("an interrupted cold sysroot build publishes nothing and the next build recovers cleanly", async () => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "wasi-tooling-interrupt-"));
+  const put = (path: string, contents: string) => {
+    mkdirSync(dirname(resolve(root, path)), { recursive: true });
+    writeFileSync(resolve(root, path), contents);
+  };
+  let childPid: number | undefined;
+  try {
+    const startedMarker = resolve(root, "started");
+    put("sdk/VERSION", "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+    for (const patch of wasiLibcPatchPaths) put(`waffle/${patch}`, `fixture ${patch}`);
+    put(
+      "waffle/scripts/build-wasi-libc.sh",
+      `#!/bin/bash
+set -eu
+mkdir -p "$1/lib/wasm32-wasip1"
+printf 'partial archive' > "$1/lib/wasm32-wasip1/libc.a"
+if [[ "\${HANG_FIRST:-}" == "1" ]]; then
+  printf 'started' > ${JSON.stringify(startedMarker)}
+  sleep 60
+fi
+printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
+printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
+printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
+`,
+    );
+    const recipe: WasiBuildRecipe = {
+      root,
+      waffle: resolve(root, "waffle"),
+      env: { ...process.env, WASI_SDK_PATH: resolve(root, "sdk") },
+    };
+    const config = wasiBuildConfiguration(recipe);
+    const [command, args] = wasiSysrootCommand(recipe);
+    const child = spawn(command, args, {
+      cwd: root,
+      env: { ...recipe.env, HANG_FIRST: "1" },
+      detached: true,
+      stdio: "ignore",
+    });
+    childPid = child.pid;
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(startedMarker) && Date.now() < deadline) {
+      await new Promise((resolveTimer) => setTimeout(resolveTimer, 10));
+    }
+    assert.ok(existsSync(startedMarker), "cold sysroot builder did not reach staging write");
+    assert.ok(childPid !== undefined);
+    process.kill(-childPid, "SIGKILL");
+    await new Promise<void>((resolveExit) => child.once("close", () => resolveExit()));
+    childPid = undefined;
+
+    // Hard kill during staging must not have published config.directory or sysroot.
+    assert.ok(!existsSync(config.directory));
+    assert.ok(!existsSync(config.sysroot));
+
+    // Next invocation cleans stale staging directories and publishes atomically.
+    wasiBuildEnvironment(recipe, ".build/guest");
+    assert.ok(existsSync(resolve(config.directory, "recipe.sha256")));
+    assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1/waffle-locks.o")));
+    const cacheEntries = readdirSync(dirname(config.directory));
+    assert.ok(!cacheEntries.some((name) => name.includes(".staging.")));
+  } finally {
+    if (childPid !== undefined) {
+      try {
+        process.kill(-childPid, "SIGKILL");
+      } catch {}
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("unreceipted output is neither reused nor deleted", () => {
   fixture((root, recipe) => {

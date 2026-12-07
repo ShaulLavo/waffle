@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -175,10 +176,16 @@ const wasiSysrootOutputs = [
   "waffle-locks.o",
 ] as const;
 
-function hasSysrootOutputs(config: ReturnType<typeof wasiBuildConfiguration>): boolean {
-  return wasiSysrootOutputs.every((name) =>
-    existsSync(resolve(config.sysroot, "lib", wasiTarget, name)),
-  );
+function hasSysrootOutputs(sysroot: string): boolean {
+  return wasiSysrootOutputs.every((name) => existsSync(resolve(sysroot, "lib", wasiTarget, name)));
+}
+
+function cleanStaleStaging(cacheDir: string, identity: string): void {
+  const prefix = `${identity}.staging.`;
+  for (const entry of readdirSync(cacheDir)) {
+    if (!entry.startsWith(prefix)) continue;
+    rmSync(resolve(cacheDir, entry), { recursive: true, force: true });
+  }
 }
 
 function prepareSysroot(recipe: WasiBuildRecipe) {
@@ -187,24 +194,35 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
   const config = wasiBuildConfiguration(recipe);
   const receipt = resolve(config.directory, "recipe.sha256");
   if (existsSync(receipt)) {
-    if (readFileSync(receipt, "utf8") !== config.identity || !hasSysrootOutputs(config)) {
+    if (readFileSync(receipt, "utf8") !== config.identity || !hasSysrootOutputs(config.sysroot)) {
       throw new Error(`Incomplete patched libc cache: ${config.directory}`);
     }
     return;
   }
   // An output without our success receipt is never silently accepted or deleted.
-  if (existsSync(config.sysroot))
+  if (existsSync(config.sysroot) || existsSync(config.directory)) {
     throw new Error(`Unverified patched libc output: ${config.sysroot}`);
-  mkdirSync(config.directory, { recursive: true });
-  execFileSync("bash", [config.builder, config.sysroot], {
-    cwd: root,
-    env: { ...env, WASI_SDK_PATH: config.sdk },
-    stdio: "inherit",
-  });
-  if (!hasSysrootOutputs(config)) {
-    throw new Error(`Waffle did not produce patched WASI libc outputs: ${config.sysroot}`);
   }
-  writeFileSync(receipt, config.identity);
+  const cacheDir = dirname(config.directory);
+  mkdirSync(cacheDir, { recursive: true });
+  cleanStaleStaging(cacheDir, config.identity);
+  const stagingDir = resolve(cacheDir, `${config.identity}.staging.${process.pid}`);
+  const stagingSysroot = resolve(stagingDir, "sysroot");
+  try {
+    mkdirSync(stagingDir, { recursive: true });
+    execFileSync("bash", [config.builder, stagingSysroot], {
+      cwd: root,
+      env: { ...env, WASI_SDK_PATH: config.sdk },
+      stdio: "inherit",
+    });
+    if (!hasSysrootOutputs(stagingSysroot)) {
+      throw new Error(`Waffle did not produce patched WASI libc outputs: ${config.sysroot}`);
+    }
+    writeFileSync(resolve(stagingDir, "recipe.sha256"), config.identity);
+    renameSync(stagingDir, config.directory);
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
+  }
 }
 
 export function wasiSysrootCommand(recipe: WasiBuildRecipe): [string, string[]] {
