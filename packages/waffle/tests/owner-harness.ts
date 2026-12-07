@@ -73,6 +73,13 @@ export interface OwnerHarnessOptions {
   readonly pipes?: WorkerPipeBroker;
   /** Optional observer for owner-emitted signal notices (e.g. pipe/host revocation checks). */
   readonly onSignalNotice?: (notice: Extract<OwnerPageMessage, { type: "signal-notice" }>) => void;
+  /** Optional hook overriding the immediate ok=true `signal-ack` reply (for hold/failure tests). */
+  readonly onSignalAck?: (
+    notice: Extract<OwnerPageMessage, { type: "signal-notice" }>,
+    ack: (ok: boolean, errno?: number) => void,
+  ) => void;
+  /** Require `signal-ack` reconciliation on fatal guest signals, as the page broker does. */
+  readonly acknowledgeSignals?: boolean;
 }
 
 const caller: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
@@ -161,7 +168,18 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       if (message.type === "refused") joins.refused(message.key, message.id);
       if (message.type === "signal-notice") {
         options.onSignalNotice?.(message);
-        if (message.ack !== undefined) send({ type: "signal-ack", id: message.ack, ok: true });
+        if (message.ack !== undefined) {
+          const ackId = message.ack;
+          const reply = (ok: boolean, errno?: number) =>
+            send({
+              type: "signal-ack",
+              id: ackId,
+              ok,
+              ...(errno === undefined ? {} : { errno }),
+            });
+          if (options.onSignalAck) options.onSignalAck(message, reply);
+          else reply(true);
+        }
       }
       if (message.type === "image-settled") {
         retired.push(message.key);
@@ -223,6 +241,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     identity: root.identity,
     pipeRegistry,
     vfsAllocator,
+    ...(options.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
   });
 
   const bound = new WeakSet<WorkerProcessTransport>();

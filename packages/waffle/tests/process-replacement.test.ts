@@ -34,25 +34,43 @@ import { FilesystemSection } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
-import { beginDirectoryAdmission } from "../proc/directory.js";
+import {
+  beginDirectoryAdmission,
+  collectDirectoryProcess,
+  confirmDirectoryProcess,
+  directoryLogicalMembers,
+  directoryState,
+  releaseDirectoryStampUnit,
+  reserveDirectorySpawn,
+  returnDirectoryProcess,
+  takeDirectoryStampUnit,
+} from "../proc/directory.js";
 import type { SupervisorOptions } from "../proc/supervisor.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureProcessObserver } from "../proc/observation.js";
-import { readOutcome, type OutcomeWord } from "../proc/outcome.js";
+import {
+  claimOutcome,
+  readOutcome,
+  readOutcomeLocalSignal,
+  type OutcomeWord,
+} from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import {
   changeSignalMask,
+  isLocalSignalScopeFor,
   setSignalDisposition,
   SignalDisposition,
   SignalMaskHow,
   signalDisposition,
   requestSignal,
+  terminateSignal,
 } from "../proc/signals.js";
 import { ProcessTable } from "../proc/table.js";
 import {
   ProcessError,
   ProcessErrno,
+  Signal,
   type ExecRequest,
   type ProcessContext,
   type SpawnRequest,
@@ -2378,6 +2396,493 @@ for (const generation of [1, 2]) {
     }
   });
 }
+
+test("post-fence exec rollback in generation 1 reopens admission so parent setpgid still succeeds", async () => {
+  const f = await fixture();
+  try {
+    const options: SupervisorOptions = Reflect.get(f.supervisor, "options");
+    const commit = options.commitReplacement!;
+    const childState = workerProcessState(f.broker.transportFor(f.pid)!);
+    let sibling = 0;
+    f.holdLaunches();
+    options.commitReplacement = (...args) => {
+      options.commitReplacement = commit;
+      expect(controlLoad(childState.imageAdmission)).toBe(1);
+      sibling = f.caller.service.spawn(f.pid, {
+        ...request({ cwd: "/" }),
+        job: -1,
+        processKind: "thread",
+      });
+      const closed = commit(...args);
+      expect(controlLoad(childState.imageAdmission)).toBe(-1);
+      return closed;
+    };
+    expect((await f.stage()).result).toBe(-ProcessErrno.NOTSUP);
+    expect(controlLoad(childState.imageAdmission)).toBe(1);
+    expect(controlLoad(childState.execCommitted)).toBe(0);
+    await rollbackThreadNotice(f, sibling);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    expect(f.parent.service.getpgid(f.root.pid, f.pid)).toBe(f.pid);
+    await f.replace();
+    expect(controlLoad(childState.execCommitted)).toBe(1);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.root.pid)).toBe(
+      -ProcessErrno.ACCES,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("leader fatal default on supervisor signals a reserved thread with a held launch and prevents launch", async () => {
+  const f = await fixture();
+  try {
+    const leaderState = workerProcessState(f.broker.transportFor(f.pid)!);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    f.holdLaunches();
+    const tid = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    expect(f.table.get(tid)).toBeUndefined();
+    const workersBefore = f.workers.length;
+    setSignalDisposition(leaderState.signals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE);
+    expect(await f.parent.service.killGroupAsync(f.root.pid, f.pid, Signal.SIGTERM)).toBe(0);
+    expect(readOutcome(leaderState.signals.outcome)).toBeNull();
+    const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === tid) threadExits.push(event);
+    });
+    try {
+      f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+      const threadRow = directoryLogicalMembers(f.root.directory, f.pid).find(
+        (member) => member.pid === tid,
+      );
+      expect(threadRow).toBeDefined();
+      expect(readOutcome(threadRow!.signals.outcome)).toMatchObject({
+        kind: "signaled",
+        code: Signal.SIGTERM,
+      });
+      await f.deliverLaunch(tid);
+      await until(() => threadExits.length > 0);
+      expect(f.workers.length).toBe(workersBefore);
+      expect(threadExits).toMatchObject([
+        { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM } },
+      ]);
+    } finally {
+      offExit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("typed thread published after leader fatal scan is signaled at admission even after leader row collection and slot reuse, while ordinary child still launches", async () => {
+  const f = await fixture();
+  try {
+    const leaderTransport = f.broker.transportFor(f.pid)!;
+    const leaderState = workerProcessState(leaderTransport);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    setSignalDisposition(leaderState.signals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE);
+    expect(await f.parent.service.killGroupAsync(f.root.pid, f.pid, Signal.SIGTERM)).toBe(0);
+
+    // Hold an owner admission stamp (matching Turn P) across leader death, collection, and slot reuse.
+    const stamp = takeDirectoryStampUnit(f.root.directory);
+    let stampReleased = false;
+    const releaseStamp = () => {
+      if (stampReleased) return;
+      stampReleased = true;
+      releaseDirectoryStampUnit(stamp);
+    };
+    try {
+      // Leader claims SIGTERM, records fatalLogicalSignals, completes its sibling scan, and retires.
+      const leaderJob = f.supervisor.jobOf(f.pid);
+      f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+      await until(() => f.table.get(f.pid)?.result?.kind === "signaled");
+      await until(() => f.supervisor.jobRetired(leaderJob));
+      const workersBefore = f.workers.length;
+      const brokerProcesses: {
+        admitSpawned(
+          transport: WorkerProcessTransport,
+          spec: SpawnRequest,
+          receipt: { attached: Promise<void>; registered(): void; open(): boolean },
+        ): Promise<void>;
+        pump(): void;
+      } = Reflect.get(f.broker, "transport");
+      const makeTransport = (
+        reserved: ReturnType<typeof reserveDirectorySpawn>,
+      ): WorkerProcessTransport => ({
+        ...reserved,
+        generation: 1,
+        identity: f.root.identity,
+        bindings: [],
+        resources: [],
+        cwd: "/",
+        data: leaderTransport.data,
+      });
+
+      // Pre-publication race: publish thread AFTER leader's fatal scan (row outcome still null).
+      const tid = 9001;
+      const threadJob = 9101;
+      const reservedThread = reserveDirectorySpawn(
+        leaderTransport,
+        tid,
+        threadJob,
+        f.pid,
+        undefined,
+        false,
+        "independent",
+        "thread",
+        { pgid: f.pid, sid: f.root.pid },
+      );
+      expect(readOutcome(directoryState(reservedThread).signals.outcome)).toBeNull();
+
+      // Ordinary child published after parent fatal signal (must still adopt and launch).
+      const childPid = 9002;
+      const childJob = 9102;
+      const reservedChild = reserveDirectorySpawn(
+        leaderTransport,
+        childPid,
+        childJob,
+        f.pid,
+        undefined,
+        false,
+        "independent",
+        "process",
+        { pgid: f.pid, sid: f.root.pid },
+      );
+      expect(readOutcome(directoryState(reservedChild).signals.outcome)).toBeNull();
+
+      // Confirm, collect, return, and reuse leader's directory slot BEFORE tid's launch arrives.
+      confirmDirectoryProcess(leaderTransport);
+      collectDirectoryProcess(leaderTransport);
+      returnDirectoryProcess(leaderTransport);
+      const reusedSlot = reserveDirectorySpawn(
+        f.root,
+        9003,
+        9103,
+        f.root.pid,
+        undefined,
+        false,
+        "independent",
+        "process",
+        { pgid: f.root.pid, sid: f.root.pid },
+      );
+      expect(reusedSlot.slot).toBe(leaderTransport.slot);
+
+      const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+      const offExit = f.supervisor.onChildExit((event) => {
+        if (event.pid === tid) threadExits.push(event);
+      });
+      try {
+        await brokerProcesses.admitSpawned(
+          makeTransport(reservedThread),
+          { ...request({ cwd: "/" }), job: -1, processKind: "thread", fds: [] },
+          {
+            attached: Promise.resolve(),
+            registered: releaseStamp,
+            open: () => true,
+          },
+        );
+        await until(() => threadExits.length > 0);
+        expect(f.workers.length).toBe(workersBefore);
+        // Preserves exact SIGTERM (143), never degrades to SIGKILL (137) after slot reuse.
+        expect(threadExits).toMatchObject([
+          { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM, status: 143 } },
+        ]);
+        // Leader was already collected and removed from table; releasing stamp + pump prunes fatal entry.
+        brokerProcesses.pump();
+        const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+          f.supervisor,
+          "retirement",
+        );
+        expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+      } finally {
+        offExit();
+      }
+
+      // Control: ordinary child still adopts and constructs a Worker.
+      await brokerProcesses.admitSpawned(
+        makeTransport(reservedChild),
+        { ...request({ cwd: "/" }), job: -1, processKind: "process", fds: [] },
+        {
+          attached: Promise.resolve(),
+          registered() {},
+          open: () => true,
+        },
+      );
+      await until(() => f.workers.length === workersBefore + 1);
+      expect(f.workers.length).toBe(workersBefore + 1);
+    } finally {
+      releaseStamp();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("guest-side fatal exit racing a typed thread launch notice is reconciled before launch", async () => {
+  const f = await fixture();
+  try {
+    const leaderState = workerProcessState(f.broker.transportFor(f.pid)!);
+    f.holdLaunches();
+    const tid = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const workersBefore = f.workers.length;
+    const threadRow = directoryLogicalMembers(f.root.directory, f.pid).find(
+      (member) => member.pid === tid,
+    );
+    expect(threadRow).toBeDefined();
+    expect(readOutcome(threadRow!.signals.outcome)).toBeNull();
+
+    // Simulate a guest worker claiming SIGTERM whose sibling scan missed a racing thread row.
+    claimOutcome(leaderState.signals.outcome, { kind: "signaled", code: Signal.SIGTERM });
+    const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === tid) threadExits.push(event);
+    });
+    try {
+      await f.deliverLaunch(tid);
+      await until(() => threadExits.length > 0);
+      expect(f.workers.length).toBe(workersBefore);
+      expect(threadExits).toMatchObject([
+        { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM } },
+      ]);
+    } finally {
+      offExit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("row-local thread kill followed by normal leader exit does not poison an in-flight thread spawn from that parent", async () => {
+  const f = await fixture();
+  try {
+    const thread1 = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    await f.flush(f.pid);
+    await until(() => f.workers.length === 2);
+    const thread1Client = f.client(f.workers[1]!.request.runtimeProcess!);
+
+    // Thread1 spawns thread2 while leader is live; launch notice stays in flight.
+    f.holdLaunches();
+    const thread2 = thread1Client.service.spawn(thread1, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const workersBefore = f.workers.length;
+
+    // Kill thread1 row-locally while leader is live (must NOT mark logical process fatal).
+    f.supervisor.kill(thread1, Signal.SIGKILL);
+    await until(() => f.table.get(thread1)?.result?.kind === "signaled");
+    expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
+
+    // Leader then exits normally before thread2's launch notice arrives.
+    f.workers[0]!.emit({ type: "exit", code: 0 });
+    await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+
+    // Thread2 must NOT inherit thread1's old row-local SIGKILL; it launches normally.
+    await f.deliverLaunch(thread2);
+    await until(() => f.workers.length === workersBefore + 1);
+    expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
+    expect(f.workers.length).toBe(workersBefore + 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("delayed host reconciliation of a guest thread-local exit after normal leader exit spares surviving and in-flight siblings", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2, thread1Client } = await spawnSiblingThreads(f);
+
+    // Thread1 starts spawning thread3; launch notice stays in flight.
+    f.holdLaunches();
+    const thread3 = thread1Client.service.spawn(thread1, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    const workersBefore = f.workers.length;
+
+    // Guest-side exit on thread1 while leader is genuinely live records row-local scope.
+    const thread1Exits: { readonly pid: number; readonly result: unknown }[] = [];
+    const exitOrder: number[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === f.pid || event.pid === thread1) exitOrder.push(event.pid);
+      if (event.pid === thread1) thread1Exits.push(event);
+    });
+    try {
+      expect(thread1Client.service.exit({ kind: "signaled", code: Signal.SIGKILL })).toMatchObject({
+        kind: "signaled",
+        code: Signal.SIGKILL,
+      });
+      expect(thread1Exits).toEqual([]);
+      expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
+      expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
+
+      // Leader exits normally BEFORE the page reconciles thread1's delayed outcome.
+      f.workers[0]!.emit({ type: "exit", code: 0 });
+      await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+
+      // Delivering thread3 runs broker.pump(), reconciling thread1's delayed SIGKILL after leader exit.
+      await f.deliverLaunch(thread3);
+      await until(() => f.workers.length === workersBefore + 1);
+      await until(() => thread1Exits.length > 0);
+      expect(exitOrder).toEqual([f.pid, thread1]);
+      expect(thread1Exits).toMatchObject([
+        { pid: thread1, result: { kind: "signaled", code: Signal.SIGKILL } },
+      ]);
+      expect(readOutcome(f.table.require(thread2).outcome)).toBeNull();
+      expect(readOutcome(f.table.require(thread3).outcome)).toBeNull();
+      const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+        f.supervisor,
+        "retirement",
+      );
+      expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+    } finally {
+      offExit();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+async function spawnSiblingThreads(f: Awaited<ReturnType<typeof fixture>>) {
+  const thread1 = f.caller.service.spawn(f.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    processKind: "thread",
+  });
+  const thread2 = f.caller.service.spawn(f.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    processKind: "thread",
+  });
+  await f.flush(f.pid);
+  await until(() => f.workers.length === 3);
+  return { thread1, thread2, thread1Client: f.client(f.workers[1]!.request.runtimeProcess!) };
+}
+
+test("atomic outcome-word signal scope survives pause immediately after claim before normal leader exit", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2, thread1Client } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+    expect(isLocalSignalScopeFor(thread1Client.service, thread1)).toBe(true);
+    expect(isLocalSignalScopeFor(f.supervisor, thread1)).toBe(true);
+
+    // Claim SIGKILL atomically with row-local scope and pause immediately after the CAS,
+    // without running completeSelectedOutcome or any second shared-memory write.
+    const delivery = requestSignal(
+      thread1Record,
+      Signal.SIGKILL,
+      isLocalSignalScopeFor(thread1Client.service, thread1),
+    );
+    expect(delivery.action).toBe("default");
+    expect(readOutcomeLocalSignal(thread1Record.outcome)).toBe(true);
+    expect(captureProcessObserver(thread1Record.observation).read()).toEqual({
+      kind: "selected",
+      result: { kind: "signaled", code: Signal.SIGKILL, status: 137 },
+    });
+
+    // Leader exits normally before the page reconciles thread1's already-visible outcome.
+    f.workers[0]!.emit({ type: "exit", code: 0 });
+    await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+    expect(isLocalSignalScopeFor(f.supervisor, thread1)).toBe(false);
+
+    // Page reconciles thread1's already-visible outcome: thread2 must survive.
+    f.supervisor.defaultSignal(thread1, Signal.SIGKILL);
+    await until(() => thread1Record.result?.kind === "signaled");
+    expect(readOutcome(thread2Record.outcome)).toBeNull();
+    expect(thread2Record.result).toBeNull();
+    const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+      f.supervisor,
+      "retirement",
+    );
+    expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+test("competing row-local thread death and process-wide leader SIGTERM preserve SIGTERM for surviving siblings", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2 } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+
+    // Thread1 claims a row-local SIGKILL while leader is live, then leader claims SIGTERM.
+    claimOutcome(
+      thread1Record.outcome,
+      { kind: "signaled", code: Signal.SIGKILL },
+      undefined,
+      undefined,
+      true,
+    );
+    claimOutcome(f.table.require(f.pid).outcome, { kind: "signaled", code: Signal.SIGTERM });
+
+    // Reconciling thread1 first must neither kill thread2 nor record SIGKILL as logical-wide
+    // (terminateLogicalSiblings runs synchronously inside defaultSignal -> finish -> complete).
+    f.supervisor.defaultSignal(thread1, Signal.SIGKILL);
+    expect(readOutcome(thread2Record.outcome)).toBeNull();
+    const retirement: { fatalLogicalSignal(pid: number): number | undefined } = Reflect.get(
+      f.supervisor,
+      "retirement",
+    );
+    expect(retirement.fatalLogicalSignal(f.pid)).toBeUndefined();
+
+    // Reconciling leader next terminates thread2 with SIGTERM (143), not SIGKILL (137).
+    f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+    await until(
+      () => thread1Record.result?.kind === "signaled" && thread2Record.result?.kind === "signaled",
+    );
+    expect(thread2Record.result).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
+    expect(retirement.fatalLogicalSignal(f.pid)).toBe(Signal.SIGTERM);
+  } finally {
+    await f.close();
+  }
+});
+
+test("process-wide termination winning a thread outcome over a racing local claim stays process-wide", async () => {
+  const f = await fixture();
+  try {
+    const { thread1, thread2 } = await spawnSiblingThreads(f);
+    const thread1Record = f.table.require(thread1);
+    const thread2Record = f.table.require(thread2);
+
+    f.workers[0]!.emit({ type: "exit", code: 0 });
+    await until(() => f.table.get(f.pid)?.result?.kind === "exited");
+
+    // Process-wide SIGTERM wins thread1's outcome before a racing row-local SIGKILL CAS runs.
+    expect(terminateSignal(thread1Record, Signal.SIGTERM)).toBe(true);
+    const loser = claimOutcome(
+      thread1Record.outcome,
+      { kind: "signaled", code: Signal.SIGKILL },
+      undefined,
+      undefined,
+      true,
+    );
+    expect(loser).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
+    expect(readOutcomeLocalSignal(thread1Record.outcome)).toBe(false);
+
+    f.supervisor.defaultSignal(thread1, Signal.SIGTERM);
+    await until(() => thread2Record.result?.kind === "signaled");
+    expect(thread2Record.result).toEqual({ kind: "signaled", code: Signal.SIGTERM, status: 143 });
+  } finally {
+    await f.close();
+  }
+});
 
 test("plain singleton exec ignores an unrelated pending directory admission", async () => {
   const f = await fixture();

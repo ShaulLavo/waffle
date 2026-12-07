@@ -726,13 +726,9 @@ static void check_waffle_limits(void) {
   errno = 0;
   check(waitpid(0, &status, WNOHANG) == -1 && errno == ENOTSUP, "waitpid(0) is ENOTSUP");
   errno = 0;
-  check(kill(0, 0) == -1 && errno == ENOTSUP, "kill(0, 0) is ENOTSUP");
+  check(kill(-1, 0) == -1 && errno == ENOSYS, "kill(-1, 0) is ENOSYS");
   errno = 0;
-  check(kill(-1, 0) == -1 && errno == ENOTSUP, "kill(-1, 0) is ENOTSUP");
-  errno = 0;
-  check(kill(0, SIGUSR1) == -1 && errno == ENOTSUP, "kill(0, SIGUSR1) is ENOTSUP");
-  errno = 0;
-  check(kill(-1, SIGUSR1) == -1 && errno == ENOTSUP, "kill(-1, SIGUSR1) is ENOTSUP");
+  check(kill(-1, SIGUSR1) == -1 && errno == ENOSYS, "kill(-1, SIGUSR1) is ENOSYS");
 }
 #endif
 

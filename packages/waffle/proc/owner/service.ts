@@ -12,8 +12,14 @@ import {
   type PipeSharedHandle,
 } from "../pipes.js";
 import { spawnError } from "../start-failure.js";
-import { ProcessErrno, ProcessError } from "../types.js";
+import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import { requestNeedsAttachment } from "./attachment.js";
+import {
+  serveGuestKillGroup,
+  serveGuestSetpgid,
+  serveGuestSetsid,
+  type GroupChangeOutcome,
+} from "./groups.js";
 import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js";
 import { OwnerDoorbell } from "./doorbell.js";
 import { WakeTick } from "./wake.js";
@@ -588,6 +594,22 @@ export class ProcessOwnerService {
             serveGuestKillJob(image, frame.job, frame.signal),
           );
           break;
+        case OwnerRequestKind.SETPGID:
+          emitRefused = false;
+          result = await this.claimedGroupChange(image, () =>
+            serveGuestSetpgid(image, frame.pid, frame.pgid),
+          );
+          break;
+        case OwnerRequestKind.SETSID:
+          emitRefused = false;
+          result = await this.claimedGroupChange(image, () => serveGuestSetsid(image));
+          break;
+        case OwnerRequestKind.KILL_GROUP:
+          emitRefused = false;
+          result = await this.claimedSignal(image, () =>
+            serveGuestKillGroup(image, frame.pgid, frame.signal),
+          );
+          break;
         default:
           throw new ProcessError(ProcessErrno.INVAL, "unknown owner request kind");
       }
@@ -603,6 +625,23 @@ export class ProcessOwnerService {
       return;
     lane.complete(id, result);
     wakeDirectory(image.handle.directory);
+  }
+
+  private async claimedGroupChange(
+    image: OwnerImage,
+    run: () => GroupChangeOutcome,
+  ): Promise<number> {
+    const outcome = run();
+    if (outcome.swept.length > 0) {
+      // Wait for host reconciliation of unrelated swept jobs, without overwriting an
+      // already-committed membership mutation or POSIX error with an unrelated ack failure.
+      await this.claimedSignal(image, () => ({
+        pids: outcome.swept,
+        fatalPids: outcome.swept,
+        signal: Signal.SIGKILL,
+      }));
+    }
+    return outcome.result;
   }
 
   private async claimedSignal(image: OwnerImage, run: () => GuestSignalOutcome): Promise<number> {

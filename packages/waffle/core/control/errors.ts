@@ -1,5 +1,6 @@
 import {
   E2BIG,
+  EACCES,
   EAGAIN,
   EBADF,
   ECANCELED,
@@ -35,6 +36,7 @@ export class ExitCompletionError extends AggregateError {
 }
 export const ProcessErrno = objectFreeze({
   TOOBIG: E2BIG,
+  ACCES: EACCES,
   AGAIN: EAGAIN,
   BADF: EBADF,
   CANCELED: ECANCELED,

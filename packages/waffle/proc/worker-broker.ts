@@ -23,7 +23,7 @@ import {
   type ProcessAdmissionEvent,
   type ProcessAdmissionObserver,
 } from "./admission.js";
-import { requestSignal, type SignalTransport } from "./signals.js";
+import { pruneSupervisorFatalSignals, requestSignal, type SignalTransport } from "./signals.js";
 import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
@@ -777,6 +777,9 @@ export class WorkerProcessBroker {
     if (gate) return gate;
     const state = workerProcessState(transport);
     const supervisor = this.supervisor!;
+    // Reconcile pending guest-side fatal outcomes before reserving an admitted thread so
+    // process-wide retirement is recorded in fatalLogicalSignals before start() runs.
+    this.pump();
     let codec: WorkerDescriptorCodec | undefined;
     let reason: ProcessAdmissionEvent["reason"] = "admission-failed";
     try {
@@ -942,6 +945,7 @@ export class WorkerProcessBroker {
         }
       }
     }
+    pruneSupervisorFatalSignals(supervisor);
   }
   /** A retired process has disposed its descriptors and stopped its worker, so the descriptor
    * tokens its spawn transferred are dead weight (each pipe token pins that pipe's shared

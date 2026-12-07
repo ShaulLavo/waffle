@@ -54,6 +54,9 @@ import {
 } from "./intrinsics.ts";
 
 const HEADER_BYTES = 32;
+/** Header Int32 word at byte 0: seqlock bumped before (even -> odd) and after (odd -> even)
+ * every process-owner membership write so lock-free readers always see a coherent snapshot. */
+const MEMBERSHIP_SEQ_OFFSET = 0;
 /** Header word whose low and high halves are one past the highest process and job slot ever
  * claimed. Both halves only grow. */
 const SLOTS_USED = 3;
@@ -61,7 +64,13 @@ const PROCESS_ID = 79 + START_DIAGNOSTIC_WORDS;
 const PROCESS_PARENT = PROCESS_ID + 1;
 const PROCESS_KIND = PROCESS_ID + 2;
 const IMAGE_ADMISSION = PROCESS_ID + 3;
-const PROCESS_WORDS = PROCESS_ID + 4;
+// POSIX membership: logical pids of the process group and session leaders.
+// Only proc/owner/ writes them; guests only read them for getpgid and getsid.
+const PROCESS_PGID = PROCESS_ID + 4;
+const PROCESS_SID = PROCESS_ID + 5;
+// Set to 1 by proc/owner/ when exec-commit succeeds; zeroed automatically on row reuse.
+const PROCESS_EXEC_COMMITTED = PROCESS_ID + 6;
+const PROCESS_WORDS = PROCESS_ID + 7;
 const JOB_WORDS = 10;
 const INTENT_STEP = 0x100000000n;
 
@@ -341,6 +350,14 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     get imageAdmission() {
       return liveCells(raw, pid, IMAGE_ADMISSION);
     },
+    /** [pgid, sid]; written by proc/owner/ on publication and membership changes. */
+    get membership() {
+      return liveCells(raw, pid, PROCESS_PGID, 2);
+    },
+    /** Set to 1 by proc/owner/ on exec-commit; cleared on row publication/reuse. */
+    get execCommitted() {
+      return liveCells(raw, pid, PROCESS_EXEC_COMMITTED);
+    },
     job,
     jobSlot,
     rootPid: data.load(74),
@@ -457,26 +474,86 @@ export function peekDirectoryProcess(
   }
   return undefined;
 }
-/** Read-only logical-PID scan: returns live/zombie members whose job is not sealed. */
-function peekDirectoryProcessesByLogicalPid(
+/** Read-only word-indexed scan: returns live/zombie members whose job is not sealed. */
+function directoryRowsByWord(
   directory: SharedArrayBuffer,
-  processId: number,
+  offset: number,
+  value: number,
   callerSlot?: number,
   callerPid?: number,
 ): ReturnType<typeof directoryState>[] {
   const matches: ReturnType<typeof directoryState>[] = [];
-  if (!Number.isInteger(processId) || processId <= 0 || processId > 0x7fffffff) return matches;
+  if (!Number.isInteger(value) || value <= 0 || value > 0x7fffffff) return matches;
   const table = slotTable(directory, false);
   for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot);
     if ((token & 0xffffffffn) !== 1n) continue;
     const pid = Number(token >> 32n);
     if (callerSlot !== undefined && slot === callerSlot && pid !== callerPid) continue;
-    if (slotWord(table, slot, PROCESS_ID, pid) !== processId) continue;
+    if (slotWord(table, slot, offset, pid) !== value) continue;
     const state = readUnsealedDirectoryProcess({ directory, slot, pid });
     if (state) arrayAppend(matches, state);
   }
   return matches;
+}
+/** Live and zombie rows of one logical process, threads included, whose job is unsealed. */
+export function directoryLogicalMembers(
+  directory: SharedArrayBuffer,
+  processId: number,
+): ReturnType<typeof directoryState>[] {
+  return directoryRowsByWord(directory, PROCESS_ID, processId);
+}
+/** Rows of process group `pgid`, threads and zombies included, whose job is unsealed. */
+export function directoryGroupMembers(
+  directory: SharedArrayBuffer,
+  pgid: number,
+): ReturnType<typeof directoryState>[] {
+  return directoryRowsByWord(directory, PROCESS_PGID, pgid);
+}
+/**
+ * Whether a process row participates in POSIX process groups and sessions.
+ * In-flight reservations (`outcome === null`), running processes, and unreaped exited/signaled
+ * zombies are eligible; `start-failed` rows never became a process and join no group.
+ */
+export function directoryMembershipEligible(row: ReturnType<typeof directoryState>): boolean {
+  try {
+    return readOutcome(row.signals.outcome)?.kind !== "start-failed";
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return false;
+  }
+}
+/** Shared Int32 seqlock word guarding multi-word POSIX membership writes. */
+export function directoryMembershipSequence(directory: SharedArrayBuffer): Int32Array {
+  return new Int32ArrayConstructor(directory, MEMBERSHIP_SEQ_OFFSET, 1);
+}
+/** Bracket a single-writer (process-owner) membership mutation with an odd->even seqlock. */
+export function updateDirectoryMembership(directory: SharedArrayBuffer, mutate: () => void): void {
+  const seq = directoryMembershipSequence(directory);
+  atomicsAdd(seq, 0, 1);
+  try {
+    mutate();
+  } finally {
+    atomicsAdd(seq, 0, 1);
+  }
+}
+/** Read a coherent membership snapshot from a completed owner turn without locking the writer. */
+export function readDirectoryMembership<T>(
+  directory: SharedArrayBuffer,
+  read: () => T,
+  onRetry?: () => void,
+): T {
+  const seq = directoryMembershipSequence(directory);
+  for (;;) {
+    const before = atomicsLoad(seq, 0);
+    if ((before & 1) !== 0) {
+      onRetry?.();
+      continue;
+    }
+    const value = read();
+    if (atomicsLoad(seq, 0) === before) return value;
+    onRetry?.();
+  }
 }
 function readUnsealedDirectoryProcess(
   process: DirectoryHandle,
@@ -519,7 +596,7 @@ export function probeDirectoryLogicalPid(
   processId: number,
   callerSlot?: number,
 ): boolean {
-  const matches = peekDirectoryProcessesByLogicalPid(directory, processId, callerSlot, callerPid);
+  const matches = directoryRowsByWord(directory, PROCESS_ID, processId, callerSlot, callerPid);
   let found = false;
   for (let index = 0; index < matches.length; index++) {
     const controlled = probeDirectoryMember(directory, matches[index]!, callerPid);
@@ -799,6 +876,20 @@ export function reserveDirectoryProcess(
   }
 }
 
+export interface DirectoryMembership {
+  readonly pgid: number;
+  readonly sid: number;
+}
+function initialMembership(
+  parentPid: number,
+  logicalPid: number,
+  parent: DirectoryCaller,
+  membership?: DirectoryMembership,
+): DirectoryMembership {
+  if (membership) return membership;
+  if (parentPid === 0) return { pgid: logicalPid, sid: logicalPid };
+  return { pgid: controlLoad(parent!.membership, 0), sid: controlLoad(parent!.membership, 1) };
+}
 /**
  * The process owner's commit turn. The owner took this spawn's stamp unit in its prepare
  * turn and keeps it until the page registers or rejects the child, so this takes none.
@@ -812,6 +903,7 @@ export function reserveDirectorySpawn(
   foreground: boolean,
   jobLifetime: JobLifetime,
   processKind: ProcessKind,
+  membership?: DirectoryMembership,
 ): ReturnType<typeof reserveDirectoryProcessIntent> {
   return reserveDirectoryProcessIntent(
     parent,
@@ -823,6 +915,7 @@ export function reserveDirectorySpawn(
     foreground,
     jobLifetime,
     processKind,
+    membership,
   );
 }
 
@@ -836,6 +929,7 @@ function reserveDirectoryProcessIntent(
   foreground = true,
   jobLifetime: JobLifetime = "independent",
   processKind: ProcessKind = "process",
+  membership?: DirectoryMembership,
 ): DirectoryHandle & { readonly kind: "directory"; readonly lifetime: SharedArrayBuffer } {
   const kind = checkedProcessKind(processKind);
   const parent = parentPid === 0 ? undefined : directoryState(handle);
@@ -881,6 +975,9 @@ function reserveDirectoryProcessIntent(
     atomicsStore(raw, PROCESS_PARENT, packedControl(pid, processIdentity.parentPid));
     atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0));
     atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1));
+    const groupMembership = initialMembership(parentPid, processIdentity.pid, parent, membership);
+    atomicsStore(raw, PROCESS_PGID, packedControl(pid, groupMembership.pgid));
+    atomicsStore(raw, PROCESS_SID, packedControl(pid, groupMembership.sid));
     atomicsStore(raw, 5, BigInt(pid) << 3n);
     // The child's cells are initialized here, once: it inherits the mask before anyone can
     // signal it, and adoption takes the published cells unchanged.

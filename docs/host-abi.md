@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `pty_open`, `pty_resize`, `pty_size`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `pty_open`, `pty_resize`, `pty_size`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 
@@ -108,6 +108,58 @@ every admitted pair unchanged; this is creation ancestry, without dynamic repare
 construction. These three scalar queries take no arguments, access no guest memory,
 never wait, allocate nothing and send no service or broker request. They work before
 module start without activating the supervisor. Existing worker fatal guards still apply.
+
+## Process groups and sessions
+
+Every process belongs to a process group (`pgid`) and a session (`sid`) stored in the shared
+process directory and serialized by the process owner Worker (`proc/owner/groups.ts`). All
+members of a logical process (main image and threads) share one `(pgid, sid)` pair and move
+together.
+
+```text
+runtime_proc.setpgid(pid: i32, pgid: i32) -> i32
+runtime_proc.setsid() -> i32
+runtime_proc.getpgid(pid: i32) -> i32
+runtime_proc.getsid(pid: i32) -> i32
+runtime_proc.kill_group(pgid: i32, signal: i32) -> i32
+```
+
+- `setpgid(pid, pgid)`: `pid == 0` names the caller's logical PID; `pgid == 0` names the
+  target's logical PID. Returns `0` on success, `-EINVAL` (`-28`) for negative arguments,
+  `-ESRCH` (`-71`) when `pid` is neither the caller nor a retained child of the caller, `-EACCES`
+  (`-2`) when a parent targets a child whose `exec` has committed, and `-EPERM` (`-63`) when
+  moving a session leader, a child in another session, or into a group that has no eligible
+  member in the caller's session.
+- `setsid()`: creates a new session and process group led by the caller's logical PID and
+  returns that PID, or `-EPERM` (`-63`) if any eligible process in the directory already has
+  `pgid == caller`.
+- `getpgid(pid)` / `getsid(pid)`: `pid == 0` names the caller's logical PID. Returns the
+  `pgid` or `sid` directly from the shared directory via its coherence seqlock, `-EINVAL` (`-28`)
+  for negative `pid` on `getpgid` (POSIX permits `EINVAL`), `-ESRCH` (`-71`) for negative `pid`
+  on `getsid` (matching POSIX/Linux), or `-ESRCH` (`-71`) when no eligible process with that
+  logical PID exists in the caller's directory.
+- `kill_group(pgid, signal)`: `pgid == 0` targets the caller's current process group. Delivers
+  `signal` (or probes when `signal == 0`) once per logical process in the group, preferring an
+  unexited execution row before falling back to an unreaped zombie row and excluding the runtime
+  root itself; `SIGKILL` and any terminating catchable delivery retire every execution row of
+  each targeted logical process (including typed threads in independent jobs). Returns `0` when
+  at least one eligible target matched, `-EINVAL` (`-28`) for negative `pgid` or invalid signal,
+  `-ENOTSUP` (`-58`) for unsupported stop signals, or `-ESRCH` (`-71`) when no eligible member
+  exists in the group.
+- Membership visibility: in-flight reservations, running processes, and unreaped exited or
+  signaled zombies retain their `(pgid, sid)` membership and keep their process group alive
+  until reaped; `start-failed` rows never join a group and are invisible to `getpgid`, `getsid`,
+  `setpgid`, `setsid`, and `kill_group` while keeping their wait status. Like `kill`,
+  `probe_process`, and `process_id`, these five imports are provided by `ProcessABI` (for
+  managed runtime processes); a custom `ProcessService` that omits them returns `-ENOSYS` (`-52`).
+- Spawn attributes: `SpawnRequest` accepts optional `pgroup?: number` (`0` makes the child lead
+  its own group in the parent's session; a positive integer joins an existing group in the
+  parent's session) and `setsid?: boolean` (`true` makes the child lead a new session and
+  group; `setsid: false` normalizes to unset). Supplying both effective attributes returns
+  `-EPERM`; supplying either effective attribute on `processKind: "thread"` returns `-EINVAL`;
+  invalid or foreign-session `pgroup` returns `-EPERM` (or `-EINVAL` if negative or
+  non-integer). Validation runs before `SPAWN_FDS` and is re-checked atomically at directory
+  commit so concurrent group changes and exits never publish an invalid membership.
 
 ## Descriptor kind import
 
@@ -404,7 +456,7 @@ Cancellation and process death do not publish a late completion.
 executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds }`, with
 the same executable lookup, shebang handling, argument rewrite, environment policy,
 and `{ parent, child }` descriptor bindings as spawn. The environment and descriptor
-list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, or `cgroup` returns
+list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, `cgroup`, `pgroup`, or `setsid` returns
 `-EINVAL`.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,

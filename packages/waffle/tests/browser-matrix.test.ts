@@ -31,6 +31,7 @@ const runners = [
   "attachment-delivery",
   "vfs-silent-exit",
   "interrupt-symbols",
+  "process-groups",
   "gpu",
 ];
 const networkControls = "network-controls";
@@ -636,7 +637,12 @@ test.concurrent("CI shards dispatch each command in the full browser matrix exac
     expect(run.commands.length).toBeGreaterThan(0);
     expect(new Set(run.commands).size).toBe(run.commands.length);
   }
-  expect(full.commands).toHaveLength(55);
+  expect(full.commands).toHaveLength(57);
+  const processGroupsRunner = "tests/process-groups-browser-runner.ts";
+  expect(full.commands.filter((command) => command.includes(processGroupsRunner))).toEqual([
+    JSON.stringify([processGroupsRunner, "chromium", "firefox"]),
+    JSON.stringify([processGroupsRunner, "webkit"]),
+  ]);
   const deleteRunner = "tests/workspace-delete-browser-runner.ts";
   expect(full.commands.filter((command) => command.includes(deleteRunner))).toEqual([
     JSON.stringify([deleteRunner, "chromium", "firefox"]),

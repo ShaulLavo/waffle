@@ -24,7 +24,10 @@ import {
   initializeSpawnSignals,
   signalMask,
   resetImageSignals,
+  registerLocalSignalScope,
+  registerSupervisorFatalPruner,
   requestSignal,
+  terminateSignal,
 } from "./signals.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import type { ResolvedExecutable } from "./registry.js";
@@ -121,6 +124,11 @@ export class ProcessSupervisor {
       reapJob: (owner, job) => this.reapJob(owner, job),
       safely: (operation) => this.safely(operation),
       report: (error) => this.report(error),
+    });
+    registerSupervisorFatalPruner(this, () => this.retirement.pruneFatalLogicalSignals());
+    registerLocalSignalScope(this, (pid) => {
+      const record = this.table.get(pid);
+      return record ? this.retirement.isLocalSignalScope(record) : false;
     });
   }
   get(pid: number): ProcessRecord | undefined {
@@ -521,6 +529,7 @@ export class ProcessSupervisor {
       options.outcome instanceof OutcomeCell,
     );
     this.retirement.trackConsumer(this.table.require(pid));
+    this.retirement.clearLogicalFatal(pid);
     return pid;
   }
   reserveSpawn(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation = {}): number {
@@ -646,7 +655,13 @@ export class ProcessSupervisor {
         },
         admitted,
       );
-      this.retirement.trackConsumer(this.table.require(pid));
+      const inserted = this.table.require(pid);
+      this.retirement.trackConsumer(inserted);
+      if (processKind === "process") this.retirement.clearLogicalFatal(processIdentity.pid);
+      else {
+        const fatal = this.retirement.fatalLogicalSignal(processIdentity.pid);
+        if (fatal !== undefined) terminateSignal(inserted, fatal);
+      }
     } catch (error) {
       this.disposeDescriptors(descriptors);
       if (createdJob) this.table.removeEmptyJob(job);
@@ -789,6 +804,17 @@ export class ProcessSupervisor {
     if (settled) {
       this.retirement.finish(pid, settled);
       return Promise.resolve();
+    }
+    if (record.processKind === "thread") {
+      const fatal = this.retirement.fatalLogicalSignal(record.processIdentity.pid);
+      if (fatal !== undefined) {
+        terminateSignal(record, fatal);
+        this.retirement.finish(
+          pid,
+          readOutcome(record.outcome) ?? { kind: "signaled", code: fatal },
+        );
+        return Promise.resolve();
+      }
     }
     try {
       this.options.assertProgramsCoherent?.();
@@ -1251,9 +1277,13 @@ export class ProcessSupervisor {
     this.recordSignal(record, Signal.SIGKILL);
   }
   /** Direct SIGKILL, or non-owner fallback for standalone/Node records without a process owner. */
-  private recordSignal(record: ProcessRecord, signal: number): void {
+  private recordSignal(
+    record: ProcessRecord,
+    signal: number,
+    localSignal = this.retirement.isLocalSignalScope(record),
+  ): void {
     if (record.result) return;
-    const delivery = requestSignal(record, signal);
+    const delivery = requestSignal(record, signal, localSignal);
     if (delivery.action === "default" || delivery.action === "handled")
       record.signal = controlLoad(record.requestedSignal, 0);
     if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
@@ -1273,10 +1303,16 @@ export class ProcessSupervisor {
     );
     const killed = controlLoad(record.requestedSignal, 0) === Signal.SIGKILL;
     if (!killed && !defaultSignalTerminates(sig)) return;
-    const winner = claimOutcome(record.outcome, {
-      kind: "signaled",
-      code: killed ? Signal.SIGKILL : sig,
-    });
+    const winner = claimOutcome(
+      record.outcome,
+      {
+        kind: "signaled",
+        code: killed ? Signal.SIGKILL : sig,
+      },
+      undefined,
+      undefined,
+      this.retirement.isLocalSignalScope(record),
+    );
     this.retirement.finish(pid, winner);
   }
   killJob(jobId: number, signal: number): void {
@@ -1299,7 +1335,7 @@ export class ProcessSupervisor {
   }
   private recordJobTarget(record: ProcessRecord, signal: number): void {
     try {
-      this.recordSignal(record, signal);
+      this.recordSignal(record, signal, false);
     } catch (error) {
       if (!isMissingRecordError(error)) throw error;
     }
