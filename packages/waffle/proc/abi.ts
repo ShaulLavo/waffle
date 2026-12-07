@@ -795,14 +795,17 @@ export class ProcessABI {
     if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
     this.span(outPtr, 4);
     const master = this.ttyEndpoint(masterFd);
+    // Defer controlling-terminal acquisition until descriptor installation succeeds.
+    const openFlags = flags | TtyOpenFlag.NOCTTY;
     const peer =
-      this.options.ttyOpenPeer?.(master, flags) ??
-      this.options.service.ttyOpenPeer?.(this.options.pid, master.endpointId, flags);
+      this.options.ttyOpenPeer?.(master, openFlags) ??
+      this.options.service.ttyOpenPeer?.(this.options.pid, master.endpointId, openFlags);
     if (!peer) return -NOSYS;
     let fd: number | undefined;
     try {
       fd = this.installTtyDescriptor(peer, flags);
       dataViewSetUint32(this.view(outPtr, 4), 0, fd, true);
+      if ((flags & TtyOpenFlag.NOCTTY) === 0) peer.ioctl(TtyIoctl.TIOCSCTTY, 0);
       return 0;
     } catch (error) {
       if (fd !== undefined) this.options.descriptors.close(fd);
@@ -841,7 +844,8 @@ export class ProcessABI {
       const flags = argPtr | 0;
       if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
       const cell = endpoint.allocatePeerFdflags(flags);
-      const reply = endpoint.ioctl(req, flags);
+      // Defer controlling-terminal acquisition until descriptor installation succeeds.
+      const reply = endpoint.ioctl(req, flags | TtyOpenFlag.NOCTTY);
       if (reply.result < 0) return reply.result;
       const info = decodeTtyEndpointReply(reply.payload);
       let peer: TtyEndpoint;
@@ -851,7 +855,9 @@ export class ProcessABI {
         endpoint.closePeer(info.endpointId);
         throw error;
       }
-      return this.installTtyDescriptor(peer, flags);
+      const fd = this.installTtyDescriptor(peer, flags);
+      if ((flags & TtyOpenFlag.NOCTTY) === 0) peer.ioctl(TtyIoctl.TIOCSCTTY, 0);
+      return fd;
     }
     if (isTtyIntArgIoctl(req)) return endpoint.ioctl(req, argPtr | 0).result;
     return -ProcessErrno.NOTTY;

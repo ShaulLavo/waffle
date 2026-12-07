@@ -467,6 +467,12 @@ export class OwnerRoots {
   image(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root || this.failure !== undefined) return undefined;
+    const rootData = root.transport.data as {
+      readonly ttyTable?: { readonly buffer: SharedArrayBuffer };
+    };
+    if (rootData?.ttyTable?.buffer) {
+      this.broker.options.filesystem.setTtyTable?.(filesystem.pid, rootData.ttyTable.buffer);
+    }
     const registered = this.host.registerImage(root.key, transport, filesystem, "guest");
     for (const resource of transport.resources) {
       if (isWorkerTtyDescriptorToken(resource) && resource.transferId !== undefined) {

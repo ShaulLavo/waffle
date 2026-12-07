@@ -221,6 +221,13 @@ export class VfsKernelWorkerHost {
       supervisor: this.supervisor,
       dispatcher: this.dispatcher,
       processTable: this.processTable,
+      onInheritProcess: (parentPid, childPid) => {
+        const parentTable = this.ttyTables.get(parentPid);
+        if (parentTable) this.ttyTables.set(childPid, parentTable);
+      },
+      onExitProcess: (pid) => {
+        this.ttyTables.delete(pid);
+      },
     });
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
     this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
@@ -401,10 +408,15 @@ export class VfsKernelWorkerHost {
       case "commitProcessCwd":
       case "rollbackProcessCwd":
         return ok(req.id, await this.spawns.handle(req, 0));
-      case "spawnFds":
-        return ok(req.id, await this.spawns.handle(req, 0), () =>
-          this.processTable.exitProcess(req.childPid),
-        );
+      case "spawnFds": {
+        const result = await this.spawns.handle(req, 0);
+        const parentTable = this.ttyTables.get(req.parentPid);
+        if (parentTable) this.ttyTables.set(req.childPid, parentTable);
+        return ok(req.id, result, () => {
+          this.ttyTables.delete(req.childPid);
+          this.processTable.exitProcess(req.childPid);
+        });
+      }
       case "attachSpawnedLane":
       case "publishProcess":
       case "fenceSpawnLane":
@@ -783,18 +795,7 @@ export class VfsKernelWorkerHost {
   }
 
   private resolveTtyTable(caller: CallerContext): TtyTableView | undefined {
-    let pid = caller.pid;
-    for (let depth = 0; depth < 64 && pid > 0; depth++) {
-      const table = this.ttyTables.get(pid);
-      if (table) return table;
-      const proc = this.processTable.getProcess(pid);
-      if (!proc || proc.ppid <= 0 || proc.ppid === pid) break;
-      pid = proc.ppid;
-    }
-    if (this.ttyTables.size === 1) {
-      return this.ttyTables.values().next().value;
-    }
-    return undefined;
+    return this.ttyTables.get(caller.pid);
   }
 
   private async mountDiskfs(

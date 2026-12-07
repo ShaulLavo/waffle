@@ -107,6 +107,7 @@ export class TtyDiscipline {
   private readableBytes = 0;
   private outputCol = 0;
   private _inputEpoch = 0;
+  private _inputResetEpoch = 0;
   private _termiosEpoch = 0;
   private termios: Termios = createDefaultTermios();
   private winsize: TtyWinsize = { rows: 24, cols: 80, xpixel: 0, ypixel: 0 };
@@ -117,6 +118,9 @@ export class TtyDiscipline {
 
   get inputEpoch(): number {
     return this._inputEpoch;
+  }
+  get inputResetEpoch(): number {
+    return this._inputResetEpoch;
   }
   get termiosEpoch(): number {
     return this._termiosEpoch;
@@ -191,6 +195,7 @@ export class TtyDiscipline {
       this.masterIngress.clear();
       this.canonLine.length = 0;
       this.clearReadable();
+      this._inputResetEpoch++;
     }
     if (selector === TtyFlushSelector.TCOFLUSH || selector === TtyFlushSelector.TCIOFLUSH) {
       this.outputQueue.clear();

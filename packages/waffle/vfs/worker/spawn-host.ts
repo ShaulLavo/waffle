@@ -35,6 +35,8 @@ interface SpawnKernel {
   readonly supervisor: LaneSupervisor;
   readonly dispatcher: VfsKernelDispatcher;
   readonly processTable: KernelProcessTable;
+  onInheritProcess?(parentPid: number, childPid: number): void;
+  onExitProcess?(pid: number): void;
 }
 
 /**
@@ -65,10 +67,13 @@ export class SpawnHost {
     }
     const table = this.kernel.processTable;
     switch (req.type) {
-      case "spawnFds":
-        return table.spawnProcess(req.parentPid, req.childPid, req.fds, tag);
-      case "stageContext":
-        return table.stageContext({
+      case "spawnFds": {
+        const res = table.spawnProcess(req.parentPid, req.childPid, req.fds, tag);
+        this.kernel.onInheritProcess?.(req.parentPid, req.childPid);
+        return res;
+      }
+      case "stageContext": {
+        const res = await table.stageContext({
           parentPid: req.parentPid,
           parentContextKey: req.parentContextKey,
           childPid: req.childPid,
@@ -79,9 +84,17 @@ export class SpawnHost {
           preopens: req.preopens,
           port: tag,
         });
+        if (req.parentPid !== undefined) {
+          this.kernel.onInheritProcess?.(req.parentPid, req.childPid);
+        }
+        return res;
+      }
       case "retireContext":
         if (req.contextKey !== undefined) return table.retireContextByKey(req.contextKey);
-        if (req.pid !== undefined) return table.retireContext(req.pid);
+        if (req.pid !== undefined) {
+          this.kernel.onExitProcess?.(req.pid);
+          return table.retireContext(req.pid);
+        }
         throw new VfsErrnoError(Errno.EINVAL, "retireContext requires pid or contextKey");
       case "forkEnterChild":
         return this.enterForkChild(req.parentLaneId, req.childPid, req.childTaskPid, tag);
@@ -91,6 +104,7 @@ export class SpawnHost {
         if (req.retiresChildContextKey !== undefined) {
           await this.exitForkChild(req.retiresChildContextKey, "exit");
         }
+        this.kernel.onExitProcess?.(req.pid);
         return table.exitProcess(req.pid);
       case "attachSpawnedLane":
         return this.attach(req);
@@ -207,6 +221,7 @@ export class SpawnHost {
       childTaskPid,
       authorityTag,
     );
+    this.kernel.onInheritProcess?.(parentPid, childPid);
     try {
       dispatcher.bindLaneToForkChild(parentLaneId, child);
     } catch (err) {

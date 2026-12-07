@@ -97,6 +97,7 @@ interface ReadWaiter {
   timerStarted: boolean;
   timerExpired: boolean;
   lastInputEpoch: number;
+  lastInputResetEpoch: number;
   lastTermiosEpoch: number;
   settled: boolean;
 }
@@ -478,6 +479,7 @@ export class TtyController {
       timerStarted: false,
       timerExpired: false,
       lastInputEpoch: entry.pair.discipline.inputEpoch,
+      lastInputResetEpoch: entry.pair.discipline.inputResetEpoch,
       lastTermiosEpoch: entry.pair.discipline.termiosEpoch,
       settled: false,
     };
@@ -650,7 +652,7 @@ export class TtyController {
     payload: Uint8Array,
   ): TtyOpResult {
     const pair = entry.pair;
-    if (entry.role === "slave") this.checkSlaveMutate(caller, pair);
+    this.checkMutateAuthorization(caller, entry);
     if (payload.byteLength < WINSIZE_BYTES) throw fail(EINVAL, "truncated winsize payload");
     const changed = pair.discipline.setWinsize(decodeWinsize(payload));
     if (changed && pair.sid > 0 && pair.foregroundPgid > 0) {
@@ -662,7 +664,7 @@ export class TtyController {
 
   private handleTcflsh(caller: TtyCaller, entry: EndpointLookup, argInt: number): TtyOpResult {
     const pair = entry.pair;
-    if (entry.role === "slave") this.checkSlaveMutate(caller, pair);
+    this.checkMutateAuthorization(caller, entry);
     if (
       argInt !== TtyFlushSelector.TCIFLUSH &&
       argInt !== TtyFlushSelector.TCOFLUSH &&
@@ -682,7 +684,7 @@ export class TtyController {
     park?: TtyParkContext,
   ): TtyOpResult {
     const pair = entry.pair;
-    if (entry.role === "slave") this.checkSlaveMutate(caller, pair);
+    this.checkMutateAuthorization(caller, entry);
     if (argInt !== 0 && pair.discipline.pendingOutputBytes > 0 && pair.discipline.masterOpen) {
       if (!park) return { kind: "done", result: -EAGAIN };
       park.onPark();
@@ -701,7 +703,7 @@ export class TtyController {
   }
 
   private handleTcxonc(caller: TtyCaller, entry: EndpointLookup, argInt: number): TtyOpResult {
-    if (entry.role === "slave") this.checkSlaveMutate(caller, entry.pair);
+    this.checkMutateAuthorization(caller, entry);
     if (
       argInt !== TtyFlowAction.TCOOFF &&
       argInt !== TtyFlowAction.TCOON &&
@@ -745,7 +747,7 @@ export class TtyController {
     park?: TtyParkContext,
   ): TtyOpResult {
     const pair = entry.pair;
-    if (entry.role === "slave") this.checkSlaveMutate(caller, pair);
+    this.checkMutateAuthorization(caller, entry);
     if (payload.byteLength < TERMIOS_BYTES) throw fail(EINVAL, "truncated termios payload");
     const next = decodeTermios(payload);
     if (drain && pair.discipline.pendingOutputBytes > 0 && pair.discipline.masterOpen) {
@@ -774,7 +776,6 @@ export class TtyController {
       for (const s of pair.discipline.flush(TtyFlushSelector.TCIFLUSH)) signals.push(s);
     }
     for (const s of pair.discipline.setTermiosNow(next)) signals.push(s);
-    this.deliverDisciplineSignals(pair, signals);
     return signals;
   }
 
@@ -921,6 +922,11 @@ export class TtyController {
     this.checkBackgroundMutate(caller, pair);
   }
 
+  private checkMutateAuthorization(caller: TtyCaller, entry: EndpointLookup): void {
+    this.checkSessionForMutate(caller, entry.pair);
+    if (entry.role === "slave") this.checkBackgroundMutate(caller, entry.pair);
+  }
+
   private tryWrite(
     pair: TtyPair,
     role: TtyRole,
@@ -1014,14 +1020,18 @@ export class TtyController {
   private tryAdvanceDrain(pair: TtyPair, waiter: DrainWaiter): "removed" | "waiting" {
     const current = this.resolveWaiterCaller(waiter);
     if (!current) return this.dropOrFailWaiter(waiter);
-    if (waiter.role === "slave") {
-      const accessErr = this.checkWaiterAccess(() => this.checkSlaveMutate(current, pair));
-      if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
-    }
+    const accessErr = this.checkWaiterAccess(() => {
+      this.checkSessionForMutate(current, pair);
+      if (waiter.role === "slave") this.checkBackgroundMutate(current, pair);
+    });
+    if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
     if (pair.discipline.pendingOutputBytes > 0 && pair.discipline.masterOpen) return "waiting";
     if (!waiter.park.tryClaim()) return this.dropOrFailWaiter(waiter);
     waiter.settled = true;
-    if (waiter.termios) this.applyTermiosDirect(pair, waiter.termios, waiter.flushInput);
+    if (waiter.termios) {
+      const signals = this.applyTermiosDirect(pair, waiter.termios, waiter.flushInput);
+      this.deliverDisciplineSignals(pair, signals);
+    }
     waiter.park.complete(0);
     return "removed";
   }
@@ -1059,6 +1069,7 @@ export class TtyController {
       const accessErr = this.checkWaiterAccess(() => this.checkBackgroundRead(current, pair));
       if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
     }
+    this.reconcileReadTimer(pair, waiter);
     if (!this.isReadWaiterReady(pair, waiter)) {
       this.armReadTimerIfNeeded(pair, waiter);
       return "waiting";
@@ -1083,6 +1094,21 @@ export class TtyController {
     return "removed";
   }
 
+  private reconcileReadTimer(pair: TtyPair, waiter: ReadWaiter): void {
+    if (waiter.role !== "slave") return;
+    const d = pair.discipline;
+    const modeChanged = waiter.lastTermiosEpoch !== d.termiosEpoch;
+    const inputFlushed = waiter.lastInputResetEpoch !== d.inputResetEpoch;
+    const emptyInterbyte = !d.isCanonical && d.vmin > 0 && d.fionreadBytes === 0;
+    if (!modeChanged && !inputFlushed && !emptyInterbyte && !d.isCanonical && d.vtime > 0) return;
+    this.clearWaiterTimer(waiter);
+    waiter.timerStarted = false;
+    waiter.timerExpired = false;
+    waiter.lastTermiosEpoch = d.termiosEpoch;
+    waiter.lastInputResetEpoch = d.inputResetEpoch;
+    waiter.lastInputEpoch = d.inputEpoch;
+  }
+
   private isReadWaiterReady(pair: TtyPair, waiter: ReadWaiter): boolean {
     const d = pair.discipline;
     if (waiter.role === "master") {
@@ -1101,22 +1127,13 @@ export class TtyController {
    * Raw-mode VTIME timer management:
    * - VMIN == 0, VTIME > 0: start timer immediately on park (return 0 if no byte arrives).
    * - VMIN > 0, VTIME > 0: start/reset inter-byte timer ONLY when new input bytes arrive
-   *   (never restarted by unrelated slave output writes); invalidate when termios changes.
+   *   (never restarted by unrelated slave output writes); invalidate on flush/empty/termios change.
    */
   private armReadTimerIfNeeded(pair: TtyPair, waiter: ReadWaiter): void {
     const d = pair.discipline;
     if (waiter.role !== "slave") return;
-    if (waiter.lastTermiosEpoch !== d.termiosEpoch) {
-      this.clearWaiterTimer(waiter);
-      waiter.timerStarted = false;
-      waiter.timerExpired = false;
-      waiter.lastTermiosEpoch = d.termiosEpoch;
-    }
-    if (d.isCanonical || d.vtime <= 0) {
-      this.clearWaiterTimer(waiter);
-      waiter.timerStarted = false;
-      return;
-    }
+    this.reconcileReadTimer(pair, waiter);
+    if (d.isCanonical || d.vtime <= 0) return;
     if (d.vmin === 0 && waiter.timerStarted) return;
     if (d.vmin > 0 && d.fionreadBytes === 0) return;
     if (d.vmin > 0 && waiter.timerStarted && waiter.lastInputEpoch === d.inputEpoch) return;

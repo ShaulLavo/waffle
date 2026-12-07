@@ -11,7 +11,7 @@ import {
   EPERM,
   ESRCH,
 } from "../core/control/errno.ts";
-import { DescriptorTable } from "../core/descriptors.js";
+import { describeResource, DescriptorTable } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { ProcessABI } from "../proc/abi.js";
 import { allocateOwnerRequestArea, OwnerLaneView, OwnerRequestLane } from "../proc/owner/lane.js";
@@ -65,6 +65,7 @@ import {
 } from "../proc/tty/table.js";
 import { DevfsDriver } from "../vfs/devfs.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
@@ -1008,6 +1009,25 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     controller.dispose();
   });
 
+  const openRawPair = (
+    controller: TtyController,
+    caller: TtyCaller,
+    vmin: number,
+    vtime: number,
+  ) => {
+    const m = controller.openPtmx(caller, 0);
+    controller.ioctl(caller, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    const s = controller.openPeerByMaster(caller, m.endpointId, 0);
+    const raw = createDefaultTermios();
+    raw.lflag &= ~(TermiosLFlag.ICANON | TermiosLFlag.ECHO);
+    raw.cc[TermiosCC.VMIN] = vmin;
+    raw.cc[TermiosCC.VTIME] = vtime;
+    const tb = new Uint8Array(TERMIOS_BYTES);
+    encodeTermios(raw, tb);
+    controller.ioctl(caller, s.endpointId, TtyIoctl.TCSETS, 0, tb);
+    return { m, s };
+  };
+
   test("unrelated slave output does not restart raw inter-byte VTIME timer, and termios change invalidates old timer", () => {
     let nextTimerId = 1;
     const timers = new Map<number, () => void>();
@@ -1030,17 +1050,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       },
     });
     const c = makeCaller();
-    const m = controller.openPtmx(c, 0);
-    controller.ioctl(c, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
-    const s = controller.openPeerByMaster(c, m.endpointId, 0);
-
-    const raw = createDefaultTermios();
-    raw.lflag &= ~(TermiosLFlag.ICANON | TermiosLFlag.ECHO);
-    raw.cc[TermiosCC.VMIN] = 4;
-    raw.cc[TermiosCC.VTIME] = 2;
-    const tb = new Uint8Array(TERMIOS_BYTES);
-    encodeTermios(raw, tb);
-    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb);
+    const { m, s } = openRawPair(controller, c, 4, 2);
 
     const p = makeParkHarness();
     expect(controller.read(c, s.endpointId, 16, false, p.park)).toEqual({ kind: "parked" });
@@ -1062,6 +1072,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
 
     // Changing termios back to canonical invalidates timer #2 immediately
     const canon = createDefaultTermios();
+    const tb = new Uint8Array(TERMIOS_BYTES);
     encodeTermios(canon, tb);
     controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb);
     expect(timers.size).toBe(0);
@@ -1378,5 +1389,313 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       service.handle({ type: "release-root", key: 1 });
       service.stop();
     }
+  });
+
+  test("immediate TCSETS and parked TCSETSW deliver ingress SIGINT exactly once (no double delivery)", () => {
+    const { controller, signals } = makeController();
+    const c = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 });
+    const m = controller.openPtmx(c, 0);
+    controller.ioctl(c, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    const s = controller.openPeerByMaster(c, m.endpointId, 0);
+
+    // Fill output queue completely so echoing ^C stays buffered in masterIngress
+    expect(controller.write(c, s.endpointId, new Uint8Array(65_536).fill(0x58), true)).toEqual({
+      kind: "done",
+      result: 65_536,
+    });
+    expect(controller.write(c, m.endpointId, new Uint8Array([0x03]), true)).toEqual({
+      kind: "done",
+      result: 1,
+    });
+    expect(signals).toEqual([]);
+
+    // Immediate TCSETS disables ECHO -> ^C commits and delivers SIGINT ONCE (not twice!)
+    const noEcho = createDefaultTermios();
+    noEcho.lflag &= ~TermiosLFlag.ECHO;
+    const tb = new Uint8Array(TERMIOS_BYTES);
+    encodeTermios(noEcho, tb);
+    expect(controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb)).toEqual({
+      kind: "done",
+      result: 0,
+    });
+    expect(signals).toEqual([{ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGINT }]);
+
+    // Now test parked TCSETSW path delivers SIGINT once on drain too!
+    signals.length = 0;
+    const withEcho = createDefaultTermios();
+    encodeTermios(withEcho, tb);
+    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb);
+    // Output queue is still full -> write ^C into ingress, then park TCSETSW(noEcho)
+    expect(controller.write(c, m.endpointId, new Uint8Array([0x03]), true)).toEqual({
+      kind: "done",
+      result: 1,
+    });
+    encodeTermios(noEcho, tb);
+    const drainPark = makeParkHarness();
+    expect(controller.ioctl(c, s.endpointId, TtyIoctl.TCSETSW, 0, tb, drainPark.park)).toEqual({
+      kind: "parked",
+    });
+    // Drain output -> ^C echoes "^C\r\n" and delivers SIGINT once; draining the echo completes TCSETSW
+    controller.read(c, m.endpointId, 65_536, true);
+    controller.read(c, m.endpointId, 16, true);
+    expect(drainPark.completed).toEqual({ result: 0, payload: undefined });
+    expect(signals).toEqual([{ kind: "group", sid: 100, pgid: 100, signal: Signal.SIGINT }]);
+    controller.dispose();
+  });
+
+  test("flushed first byte resets stale VMIN>0/VTIME>0 inter-byte timer so next lone byte does not complete immediately", () => {
+    const { controller, timers, fireNextTimer } = makeController();
+    const c = makeCaller();
+    const { m, s } = openRawPair(controller, c, 4, 2);
+
+    const p = makeParkHarness();
+    expect(controller.read(c, s.endpointId, 16, false, p.park)).toEqual({ kind: "parked" });
+    // Send 1 byte -> arms inter-byte timer
+    controller.write(c, m.endpointId, enc.encode("a"), true);
+    expect(timers.size).toBe(1);
+
+    // Flush input -> cancels stale inter-byte timer!
+    controller.ioctl(
+      c,
+      s.endpointId,
+      TtyIoctl.TCFLSH,
+      TtyFlushSelector.TCIFLUSH,
+      new Uint8Array(0),
+    );
+    expect(timers.size).toBe(0);
+    expect(p.completed).toBeUndefined();
+
+    // Send 1 fresh lone byte -> must stay parked and start a fresh timer (not return immediately!)
+    controller.write(c, m.endpointId, enc.encode("b"), true);
+    expect(p.completed).toBeUndefined();
+    expect(timers.size).toBe(1);
+    expect(fireNextTimer()).toBe(true);
+    expect(p.completed?.result).toBe(1);
+    expect(dec.decode(p.completed?.payload)).toBe("b");
+    controller.dispose();
+  });
+
+  test("foreign-session inherited master cannot mutate attached terminal attributes, while unattached setup and TIOCSPTLCK still work", () => {
+    const { controller } = makeController();
+    const leader = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 });
+    const foreign = makeCaller({ imageKey: 2, pid: 200, logicalPid: 200, pgid: 200, sid: 200 });
+
+    const m = controller.openPtmx(leader, 0);
+    controller.ioctl(leader, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+    // Attach to session 100
+    controller.openPeerByMaster(leader, m.endpointId, 0);
+
+    // Transfer master to foreign session 200
+    const tr = controller.retainTransfer(leader.imageKey, m.endpointId);
+    const fm = controller.adoptTransfer(foreign.imageKey, tr.transferId);
+
+    // Master-only lock ioctl still succeeds
+    expect(
+      controller.ioctl(foreign, fm.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0)),
+    ).toEqual({ kind: "done", result: 0 });
+
+    // Attached-terminal attribute mutations through foreign master fail EPERM!
+    const tb = new Uint8Array(TERMIOS_BYTES);
+    encodeTermios(createDefaultTermios(), tb);
+    const ws = new Uint8Array(8);
+    encodeWinsize({ rows: 40, cols: 120, xpixel: 0, ypixel: 0 }, ws);
+    for (const op of [
+      () => controller.ioctl(foreign, fm.endpointId, TtyIoctl.TCSETS, 0, tb),
+      () => controller.ioctl(foreign, fm.endpointId, TtyIoctl.TIOCSWINSZ, 0, ws),
+      () =>
+        controller.ioctl(
+          foreign,
+          fm.endpointId,
+          TtyIoctl.TCFLSH,
+          TtyFlushSelector.TCIFLUSH,
+          new Uint8Array(0),
+        ),
+      () => controller.ioctl(foreign, fm.endpointId, TtyIoctl.TCSBRK, 0, new Uint8Array(0)),
+      () => controller.ioctl(foreign, fm.endpointId, TtyIoctl.TCXONC, 0, new Uint8Array(0)),
+    ]) {
+      try {
+        op();
+        throw new Error("expected EPERM");
+      } catch (e) {
+        expect((e as ProcessError).errno).toBe(EPERM);
+      }
+    }
+    controller.dispose();
+  });
+
+  test("failed descriptor install on tty_open_peer and TIOCGPTPEER never acquires ctty or leaks holds, and worker death before install reclaims slot", () => {
+    const { tableBuf, controller } = makeController();
+    const c = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 });
+    const { abi, descriptors } = createDirectAbi(controller, tableBuf, c);
+    expect(abi.imports.tty_openpt!(0, 1024)).toBe(0);
+    const masterFd = 0;
+    const view = new DataView(descriptors.get(masterFd) ? new ArrayBuffer(8) : new ArrayBuffer(8));
+    void view;
+    const master = descriptors.get(masterFd)!.resource as TtyEndpoint;
+    expect(master.ioctl(TtyIoctl.TIOCSPTLCK, 0).result).toBe(0);
+
+    // Inject failure into descriptors.add -> BOTH tty_open_peer and TIOCGPTPEER must fail without acquiring ctty!
+    const origAdd = descriptors.add.bind(descriptors);
+    descriptors.add = () => {
+      throw new ProcessError(48, "injected ENOMEM");
+    };
+    expect(abi.imports.tty_open_peer!(masterFd, 0, 1028)).toBe(-48);
+    expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined();
+    expect(abi.imports.tty_ioctl!(masterFd, TtyIoctl.TIOCGPTPEER, 0)).toBe(-48);
+    expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined();
+    descriptors.add = origAdd;
+
+    // Death between openPtmx commit and descriptor install reclaims slot on retireImage!
+    const c2 = makeCaller({ imageKey: 2, pid: 200, logicalPid: 200, pgid: 200, sid: 200 });
+    const m2 = controller.openPtmx(c2, 0);
+    expect(controller.liveCount).toBe(2);
+    controller.retireImage(c2.imageKey);
+    expect(controller.liveCount).toBe(1);
+    expect(new TtyTableView(tableBuf).readSlot(m2.slot).live).toBe(false);
+    descriptors.dispose();
+    controller.dispose();
+  });
+
+  test("VfsKernelWorkerHost binds /dev/pts per root independently of parent exit and isolates two colliding roots", async () => {
+    const host = new VfsKernelWorkerHost();
+    try {
+      await host.handleRequest({
+        id: 1,
+        type: "init",
+        config: {
+          mounts: [
+            { at: "/", type: "tmpfs", createMountPoint: false },
+            { at: "/dev", type: "devfs", createMountPoint: true },
+          ],
+        },
+      });
+      const tableA = allocateTtyTable();
+      const tableB = allocateTtyTable();
+      const ctrlA = new TtyController(tableA);
+      const ctrlB = new TtyController(tableB);
+      ctrlA.openPtmx(makeCaller({ imageKey: 1, uid: 1111, gid: 1111 }), 0);
+      ctrlB.openPtmx(makeCaller({ imageKey: 2, uid: 2222, gid: 2222 }), 0);
+
+      // Register Root A (pid 10), spawn intermediate parent (pid 11) -> grandchild (pid 12)
+      await host.handleRequest({ id: 2, type: "setTtyTable", pid: 10, buffer: tableA });
+      await host.handleRequest({ id: 3, type: "initProcessCwd", pid: 10, cwd: "/" });
+      await host.handleRequest({ id: 4, type: "spawnFds", parentPid: 10, childPid: 11, fds: [] });
+      await host.handleRequest({ id: 5, type: "spawnFds", parentPid: 11, childPid: 12, fds: [] });
+
+      // Register Root B (pid 20) with colliding slot 0 / generation 1 (uid 2222)
+      await host.handleRequest({ id: 6, type: "setTtyTable", pid: 20, buffer: tableB });
+      await host.handleRequest({ id: 7, type: "initProcessCwd", pid: 20, cwd: "/" });
+
+      // Exit intermediate parent (pid 11) in Root A!
+      await host.handleRequest({ id: 8, type: "exitProcess", pid: 11 });
+
+      const engine = (
+        host as unknown as {
+          engine: {
+            statPath(
+              p: Uint8Array,
+              o: { caller: { pid: number; uid: number; gid: number; umask: number } },
+            ): Promise<{ kind: string; uid: number; gid: number; ino: bigint }>;
+          };
+        }
+      ).engine;
+      const pts0 = enc.encode("/dev/pts/0");
+
+      // Grandchild (pid 12) STILL resolves Root A's /dev/pts/0 (uid 1111) after parent 11 exited!
+      const stA = await engine.statPath(pts0, {
+        caller: { pid: 12, uid: 1111, gid: 1111, umask: 0o022 },
+      });
+      expect(stA.kind).toBe("device");
+      expect(stA.uid).toBe(1111);
+      expect(stA.gid).toBe(1111);
+
+      // Root B (pid 20) resolves Root B's /dev/pts/0 (uid 2222)!
+      const stB = await engine.statPath(pts0, {
+        caller: { pid: 20, uid: 2222, gid: 2222, umask: 0o022 },
+      });
+      expect(stB.kind).toBe("device");
+      expect(stB.uid).toBe(2222);
+      expect(stB.gid).toBe(2222);
+
+      // Unbound foreign pid (99) NEVER sees Root A or Root B's /dev/pts/0 (even if only 1 table exists)!
+      await host.handleRequest({ id: 9, type: "setTtyTable", pid: 20, buffer: null });
+      await expect(
+        engine.statPath(pts0, { caller: { pid: 99, uid: 0, gid: 0, umask: 0o022 } }),
+      ).rejects.toThrow(VfsErrnoError);
+
+      ctrlA.dispose();
+      ctrlB.dispose();
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("ProcessABI poll mixes TTY, pipe, and socket-stream descriptors coherently", () => {
+    const { tableBuf, controller } = makeController();
+    const c = makeCaller();
+    const { abi, memory, descriptors } = createDirectAbi(controller, tableBuf, c);
+    const view = new DataView(memory.buffer);
+
+    expect(abi.imports.tty_openpt!(0, 1024)).toBe(0);
+    const masterFd = view.getUint32(1024, true);
+    view.setInt32(1032, 0, true);
+    expect(abi.imports.tty_ioctl!(masterFd, TtyIoctl.TIOCSPTLCK, 1032)).toBe(0);
+    expect(abi.imports.tty_open_peer!(masterFd, 0, 1028)).toBe(0);
+    const slaveFd = view.getUint32(1028, true);
+
+    expect(abi.imports.pipe!(1040)).toBe(0);
+    const pipeReadFd = view.getUint32(1040, true);
+    const pipeWriteFd = view.getUint32(1044, true);
+
+    // Add a socket-kind Stream descriptor with its own shared notification cell
+    let socketReady = false;
+    const socketNotify = new Int32Array(new SharedArrayBuffer(4));
+    const socketFd = descriptors.add(
+      describeResource({
+        kind: "socket",
+        notification: socketNotify,
+        read: () => 0,
+        tryRead: () => (socketReady ? 1 : -EAGAIN),
+        write: () => 0,
+        tryWrite: () => 0,
+        readiness: () => ({
+          readable: socketReady,
+          writable: true,
+          hangup: false,
+          nbytes: socketReady ? 1 : 0,
+        }),
+      }),
+      { rightsBase: (1n << 1n) | (1n << 6n) | (1n << 27n), rightsInheriting: 0n },
+    );
+
+    const writePollSub = (index: number, fd: number, tag: bigint) => {
+      const base = 4096 + index * 16;
+      view.setUint32(base, 0, true); // kind 0 = readable
+      view.setUint32(base + 4, fd, true);
+      view.setBigUint64(base + 8, tag, true);
+    };
+    writePollSub(0, slaveFd, 101n);
+    writePollSub(1, pipeReadFd, 202n);
+    writePollSub(2, socketFd, 303n);
+
+    // Nothing ready -> count 0
+    expect(abi.imports.poll!(4096, 3, 0, 4608)).toBe(0);
+
+    // Socket becomes readable -> only socket fires
+    socketReady = true;
+    Atomics.add(socketNotify, 0, 1);
+    expect(abi.imports.poll!(4096, 3, 0, 4608)).toBe(1);
+    expect(view.getBigUint64(4608, true)).toBe(303n);
+
+    // Pipe and TTY also become readable -> all 3 fire together!
+    const bytes = new Uint8Array(memory.buffer);
+    bytes[5000] = 0x70;
+    expect(abi.imports.write!(pipeWriteFd, 5000, 1)).toBe(1);
+    bytes[5001] = 0x04; // ^D EOF on TTY
+    expect(abi.imports.write!(masterFd, 5001, 1)).toBe(1);
+    expect(abi.imports.poll!(4096, 3, 0, 4608)).toBe(3);
+
+    descriptors.dispose();
+    controller.dispose();
   });
 });
