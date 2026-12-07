@@ -1,4 +1,12 @@
 import type { Readiness } from "../../core/descriptors.js";
+import {
+  checkedTtyTableWords,
+  MAX_PTYS,
+  readTtyTableBootTime,
+  stampTtyTableBootTimeOnce,
+  TTY_TABLE_BYTES,
+  TTY_TABLE_SLOT_WORDS,
+} from "../../core/tty-table-boot.js";
 import { allocateSharedControl } from "../../memory/control.ts";
 import {
   atomicsAdd,
@@ -8,10 +16,7 @@ import {
   DataViewConstructor,
   dataViewGetUint32,
   dataViewSetUint32,
-  Int32ArrayConstructor,
-  isSharedArrayBuffer,
   objectFreeze,
-  sharedArrayBufferByteLength,
   typedArrayBuffer,
   typedArrayByteLength,
   typedArrayByteOffset,
@@ -19,8 +24,7 @@ import {
   Uint8ArrayConstructor,
 } from "../intrinsics.ts";
 
-/** Hard cap on live PTYs per runtime root (<= 12.25 MiB worst-case owner queue memory). */
-export const MAX_PTYS = 64;
+export { MAX_PTYS, TTY_TABLE_BYTES };
 export const MAX_TTY_GENERATION = 0xffff_ffff;
 export const TTY_MASTER_INGRESS_CAP = 65_536;
 export const TTY_READABLE_CAP = 65_536;
@@ -302,8 +306,7 @@ export function decodeWinsize(src: Uint8Array): TtyWinsize {
  * Shared `TtyTable` layout: 64 cache-line-aligned slots (16 int32 words = 64 B each, 4 KiB total).
  * The process owner is the sole writer; guests and devfs read coherently via word 0's seqlock.
  */
-const SLOT_WORDS = 16;
-export const TTY_TABLE_BYTES = MAX_PTYS * SLOT_WORDS * 4;
+const SLOT_WORDS = TTY_TABLE_SLOT_WORDS;
 
 const W_SEQ = 0;
 const W_GENERATION = 1;
@@ -317,23 +320,6 @@ const W_SLAVE_NBYTES = 8;
 const W_UID = 9;
 const W_GID = 10;
 const W_MODE = 11;
-// Slot 0 words 12..14 hold the devfs mount boot timestamp (ns) under a seqlock.
-// Stamped once by the filesystem owner (`SharedFilesystem.setTtyTable`, `VfsKernelWorkerHost`,
-// or `DevfsDriver`) before the table is published to workers; `TtyTableWriter` never touches them.
-const W_TABLE_BOOT_LO = 12;
-const W_TABLE_BOOT_HI = 13;
-const W_TABLE_BOOT_SEQ = 14;
-
-const bigInt = BigInt;
-
-function setTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): void {
-  const words = checkedTtyTable(buffer);
-  const seq = atomicsLoad(words, W_TABLE_BOOT_SEQ);
-  atomicsStore(words, W_TABLE_BOOT_SEQ, (seq + 1) | 0);
-  atomicsStore(words, W_TABLE_BOOT_LO, Number(timeNs & 0xffff_ffffn) | 0);
-  atomicsStore(words, W_TABLE_BOOT_HI, Number((timeNs >> 32n) & 0xffff_ffffn) | 0);
-  atomicsStore(words, W_TABLE_BOOT_SEQ, (seq + 2) | 0);
-}
 
 /**
  * Bind a root's shared `TtyTable` to its mounted devfs boot timestamp before publication.
@@ -341,17 +327,8 @@ function setTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): void {
  * without writing, and rejects a table already stamped for a different mount.
  */
 export function ensureTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): TtyTableView {
-  if (timeNs <= 0n) throw new RangeError("devfs boot timestamp must be positive");
-  const view = new TtyTableView(buffer);
-  const current = view.bootTimeNs;
-  if (current === 0n) {
-    setTtyTableBootTime(buffer, timeNs);
-    return view;
-  }
-  if (current !== timeNs) {
-    throw new RangeError("TTY table boot timestamp does not match devfs mount");
-  }
-  return view;
+  stampTtyTableBootTimeOnce(buffer, timeNs);
+  return new TtyTableView(buffer);
 }
 
 const STATE_LIVE = 1;
@@ -411,9 +388,7 @@ export function allocateTtyTable(
 }
 
 function checkedTtyTable(buffer: unknown): Int32Array {
-  if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== TTY_TABLE_BYTES)
-    throw new TypeError("invalid tty table shared buffer");
-  return new Int32ArrayConstructor(buffer);
+  return checkedTtyTableWords(buffer);
 }
 
 function checkedSlot(slot: number): number {
@@ -496,14 +471,7 @@ export class TtyTableView {
     this.buffer = buffer;
   }
   get bootTimeNs(): bigint {
-    for (;;) {
-      const before = atomicsLoad(this.words, W_TABLE_BOOT_SEQ);
-      if ((before & 1) !== 0) continue;
-      const lo = bigInt(atomicsLoad(this.words, W_TABLE_BOOT_LO) >>> 0);
-      const hi = bigInt(atomicsLoad(this.words, W_TABLE_BOOT_HI) >>> 0);
-      const after = atomicsLoad(this.words, W_TABLE_BOOT_SEQ);
-      if (before === after) return (hi << 32n) | lo;
-    }
+    return readTtyTableBootTime(this.words);
   }
   notificationCell(slot: number, role: TtyRole): Int32Array {
     const base = checkedSlot(slot) * SLOT_WORDS;
