@@ -1126,3 +1126,56 @@ test("a late positive exit proof refunds declared guest memory and unused contro
   expect(afterProof.debtBytes).toBe(32);
   expect(afterProof.reservedBytes).toBe(32);
 });
+
+test("deferred buffer charges survive page wrapper collection until exit proof or unproven debt", () => {
+  const platform = bounded(4 * 1024 * 1024);
+  const { ledger, collect } = withheldFinalization(platform);
+  const runtime = ledger.openRuntime(platform);
+  const lane = runtime.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(4096) });
+  const slot = runtime.buffer("filesystem-slot-table", {
+    kind: "fixed-buffer",
+    length: bytes(4096),
+  });
+  const exposed = runtime.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(4096) });
+  const unproven = runtime.buffer("filesystem-slot-table", {
+    kind: "fixed-buffer",
+    length: bytes(4096),
+  });
+  const laneCharge = runtime.charge("filesystem-root", lane)!;
+  const slotCharge = runtime.charge("filesystem-slot-table", slot)!;
+  const exposedCharge = runtime.charge("filesystem-root", exposed)!;
+  const unprovenCharge = runtime.charge("filesystem-slot-table", unproven)!;
+  laneCharge.defer();
+  slotCharge.defer();
+  exposedCharge.defer();
+  exposedCharge.expose();
+  unprovenCharge.defer();
+
+  // Page wrapper collection and runtime disposal must not refund any guest-mapped backing.
+  collect(lane);
+  collect(slot);
+  collect(exposed);
+  collect(unproven);
+  runtime.dispose();
+  expect(laneCharge.charged).toBe(true);
+  expect(slotCharge.charged).toBe(true);
+  expect(exposedCharge.charged).toBe(true);
+  expect(unprovenCharge.charged).toBe(true);
+  expect(runtime.snapshot().reservedBytes).toBe(4 * 4096);
+
+  // Unproven exit converts the backing into permanent debt even after collection.
+  unprovenCharge.unproven();
+  unprovenCharge.release();
+  expect(unprovenCharge.charged).toBe(true);
+  expect(runtime.snapshot().debtBytes).toBe(4096);
+
+  // Positive exit proof refunds private lanes/slot tables and retires an already-collected exposed lane.
+  laneCharge.release();
+  slotCharge.release();
+  exposedCharge.undefer();
+  expect(laneCharge.charged).toBe(false);
+  expect(slotCharge.charged).toBe(false);
+  expect(exposedCharge.charged).toBe(false);
+  expect(runtime.snapshot().reservedBytes).toBe(4096);
+  expect(runtime.snapshot().debtBytes).toBe(4096);
+});

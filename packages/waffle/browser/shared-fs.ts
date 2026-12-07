@@ -22,7 +22,6 @@ import type {
   WorkspaceReleaseHandler,
 } from "../vfs/public/types.js";
 import {
-  DurableWriteError,
   VFS_LANE_BYTES,
   VFS_SLOT_TABLE_BYTES,
   allocateVfsIdentity,
@@ -77,13 +76,17 @@ import {
   attemptStop,
   createSocketScopeClient,
   createWatchHandle,
+  listFilesOnHost,
   machineIdFor,
+  mkdirpOnHost,
   movePathOnHost,
   normalizeError,
   openDirectoryHandleOnHost,
   readFileOnHost,
   removePathOnHost,
   reportFailure,
+  resolveExecutableOnHost,
+  resolvePathOnHost,
   resolveStorageKind,
   statFileOnHost,
   stopAfterFailure,
@@ -92,12 +95,11 @@ import {
 } from "../vfs/worker/shared-fs-helpers.js";
 export { FilesystemStartupStopError };
 import {
+  chmodOnHost,
   matchFileContentOnHost,
-  parseWriteFileOptions,
   replaceFileIfMatchesOnHost,
-  validateChmodMode,
-  writeParsedFileOnHost,
-  type ParsedWriteFileOptions,
+  writeFileDurableOnHost,
+  writeFileOnHost,
 } from "../vfs/worker/write-file-options.js";
 
 export type { PathStat, StorageKind } from "../vfs/worker/shared-fs-helpers.js";
@@ -196,6 +198,8 @@ interface ChargedLane {
   readonly charge: BufferCharge;
   /** Strong pin while the kernel may still map this lane; avoids premature GC receipts. */
   pinned?: SharedArrayBuffer;
+  /** Guest Worker may still map this backing until `releaseLanes` proves or abandons exit. */
+  deferred?: boolean;
 }
 
 /** A process's charged lanes, context slot table, and the kernel's release of its pid. */
@@ -357,6 +361,10 @@ export class SharedFilesystem {
    * returns them once those Workers have physically stopped and the kernel let go.
    */
   private readonly chargedLanes = new Map<number, ChargedLanes>();
+  private disposalShutdown?:
+    | { readonly failed: false }
+    | { readonly failed: true; readonly error: unknown };
+  private kernelStopFailed = false;
   /**
    * VFS pids whose lanes left the runtime through a public handle. Their lanes, and an exec
    * successor's, keep their charges until their own receipts.
@@ -736,6 +744,10 @@ export class SharedFilesystem {
     const entry = charged.lanes.get(laneId);
     if (entry) {
       entry.pinned = undefined;
+      if (entry.deferred) {
+        entry.deferred = false;
+        entry.charge.undefer();
+      }
       if (!this.laneCanRefund(pid)) charged.lanes.delete(laneId);
     }
     if (charged.lanes.size === 0 && !charged.slotTable && !charged.kernel) {
@@ -782,11 +794,11 @@ export class SharedFilesystem {
     if (!charged) return;
     for (const [laneId, lane] of charged.lanes) {
       lane.charge.expose();
-      if (!lane.pinned) charged.lanes.delete(laneId);
+      if (!lane.pinned && !lane.deferred) charged.lanes.delete(laneId);
     }
     if (charged.slotTable) {
       charged.slotTable.charge.expose();
-      if (!charged.slotTable.pinned) charged.slotTable = undefined;
+      if (!charged.slotTable.pinned && !charged.slotTable.deferred) charged.slotTable = undefined;
     }
     if (charged.lanes.size === 0 && !charged.slotTable && !charged.kernel) {
       this.chargedLanes.delete(pid);
@@ -824,6 +836,12 @@ export class SharedFilesystem {
    * succeeds, or once it is proven stopped. Otherwise the lanes keep their charges until
    * disposal or their receipts. The root lane lives as long as the runtime; disposal returns it.
    */
+  private deferLane(entry: ChargedLane | undefined): void {
+    if (!entry) return;
+    entry.deferred = true;
+    entry.charge.defer();
+  }
+
   releaseLanes(identity: Pick<VfsIdentity, "pid">, unmapped = true): void {
     if (identity.pid === this.rootIdentity.pid) return;
     const charged = this.chargedLanes.get(identity.pid);
@@ -831,12 +849,21 @@ export class SharedFilesystem {
     const exposed = this.exposedPids.delete(identity.pid);
     const posted = this.postedPids.delete(identity.pid);
     if (!unmapped) {
-      // Unproven exit: disposal must not refund these lanes or slot table while a Worker may map them.
-      for (const lane of charged?.lanes.values() ?? []) lane.charge.expose();
-      charged?.slotTable?.charge.expose();
+      // Unproven exit: keep lanes and slot table in debt across disposal and wrapper collection.
+      for (const lane of charged?.lanes.values() ?? []) lane.charge.unproven();
+      charged?.slotTable?.charge.unproven();
       return;
     }
-    if (this.lanesHandedOut || exposed || posted || !charged) return;
+    if (!charged) return;
+    if (this.lanesHandedOut || exposed || posted) {
+      // Guest exit is proven, but an external wrapper may still exist: lift the guest hold once
+      // the kernel also drops its mapping so collection (or immediate refund) can retire it.
+      this.releaseChargeOnKernel(charged, () => {
+        for (const lane of charged.lanes.values()) lane.charge.undefer();
+        charged.slotTable?.charge.undefer();
+      });
+      return;
+    }
     this.releaseChargeOnKernel(charged, () => {
       for (const lane of charged.lanes.values()) lane.charge.release();
       charged.slotTable?.charge.release();
@@ -854,9 +881,11 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const charged = this.chargedLanes.get(identity.pid);
-    charged?.lanes.get(identity.laneId)?.charge.defer();
-    charged?.slotTable?.charge.defer();
+    if (identity.pid !== this.rootIdentity.pid) {
+      const charged = this.chargedLanes.get(identity.pid);
+      this.deferLane(charged?.lanes.get(identity.laneId));
+      this.deferLane(charged?.slotTable);
+    }
     const staged = this.stagedPorts.get(identity.laneId);
     if (staged) {
       this.stagedPorts.delete(identity.laneId);
@@ -1218,7 +1247,11 @@ export class SharedFilesystem {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
     const sibling = this.chargeLane(createSiblingVfsIdentity(identity, this.allocateLane), false);
-    this.chargedLanes.get(sibling.pid)?.lanes.get(sibling.laneId)?.charge.defer();
+    if (sibling.pid !== this.rootIdentity.pid) {
+      const charged = this.chargedLanes.get(sibling.pid);
+      this.deferLane(charged?.lanes.get(sibling.laneId));
+      this.deferLane(charged?.slotTable);
+    }
     let lanes = this.siblingLanes.get(identity.pid);
     if (!lanes) {
       lanes = new Map();
@@ -1427,15 +1460,18 @@ export class SharedFilesystem {
       this.beginRuntimeDispose();
       await this.kernelAnswer(this.disposeKernel());
     };
-    const outcome = await shutdown().then(
-      () => ({ failed: false as const }),
-      (error: unknown) => ({ failed: true as const, error }),
-    );
+    const outcome =
+      this.disposalShutdown ??
+      (this.disposalShutdown = await shutdown().then(
+        () => ({ failed: false as const }),
+        (error: unknown) => ({ failed: true as const, error }),
+      ));
     // The Workers stop whatever the kernel answered; a failed stop outranks the answer.
     try {
       await this.stopWorkers();
       this.clearLanes();
     } catch (stop) {
+      if (this.kernelStopFailed) this.disposal = undefined;
       throw this.unstoppedAfterLoss(stop);
     } finally {
       // A disposal that stopped waiting on the kernel leaves no one to settle its startup.
@@ -1593,7 +1629,14 @@ export class SharedFilesystem {
     // A terminated kernel answers nothing more; its exit proof has its own bound.
     this.clearShutdownDeadline();
     const host: VfsWorkerHostClient | undefined = this.host;
-    const proof = host ? host.stopOwnedWorker() : this.kernelWorker.terminate();
+    let proof: void | Promise<void>;
+    try {
+      proof = host ? host.stopOwnedWorker() : this.kernelWorker.terminate();
+    } catch (error) {
+      this.kernelStopFailed = true;
+      throw error;
+    }
+    this.kernelStopFailed = false;
     // Its stop is this page's own doing, not a loss. No reply is awaited now: a request in flight,
     // such as an authority lane's admission, settles. Startup may have failed before a client.
     host?.stopped(this.fatal ?? new VfsOwnerLostError("filesystem kernel stopped"));
@@ -1657,6 +1700,11 @@ export class SharedFilesystem {
     return this.kernelStopped;
   }
 
+  /** Whether the last kernel native terminate threw and disposal may retry stopping it. */
+  get kernelStopFailure(): boolean {
+    return this.kernelStopFailed;
+  }
+
   /**
    * Terminal failure of the kernel Worker or its OPFS I/O Worker, or a workspace taken over by
    * another owner: latch it, wake every guest lane (primary and thread lanes), end host
@@ -1696,83 +1744,9 @@ export class SharedFilesystem {
     while (this.admitted.size > 0) await Promise.allSettled(Array.from(this.admitted));
   }
 
-  /** Metadata for one path without reading file bytes; `undefined` when it does not exist. */
-  private statOp(path: string, options: StatOptions): Promise<PathStat | undefined> {
-    return statFileOnHost(this.host, this.readyPromise, path, options.follow ?? true);
-  }
-
-  private async lookupOp(path: string): Promise<Entry | undefined> {
-    await this.readyPromise;
-    return this.host.lookup(absolutePath(path));
-  }
-
-  private async resolveOp(path: string): Promise<ResolvedEntry | undefined> {
-    await this.readyPromise;
-    try {
-      return await this.host.resolvePath(path);
-    } catch (err) {
-      if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
-      throw err;
-    }
-  }
-
-  private async resolveExecutableOp(path: string): Promise<HostResolvedExecutable | undefined> {
-    await this.readyPromise;
-    try {
-      return await this.host.resolveExecutable(path);
-    } catch (err) {
-      if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
-      throw err;
-    }
-  }
-
-  private async chmodOp(path: string, mode: number): Promise<void> {
-    validateChmodMode(mode);
-    await this.readyPromise;
-    await this.host.chmod(absolutePath(path), mode);
-  }
-
-  private readOp(path: string, options: ReadFileOptions): Promise<Uint8Array | undefined> {
-    return readFileOnHost(this.host, this.readyPromise, path, options);
-  }
-
   async readText(path: string, options: ReadFileOptions = {}): Promise<string | undefined> {
     const bytes = await this.readFile(path, options);
     return bytes === undefined ? undefined : textDecoder.decode(bytes);
-  }
-
-  private async listOp(path: string): Promise<string[]> {
-    await this.readyPromise;
-    try {
-      return Array.from(await this.host.listFiles(absolutePath(path)));
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return [];
-      throw err;
-    }
-  }
-
-  private async mkdirpOp(path: string): Promise<void> {
-    await this.readyPromise;
-    const target = path.startsWith("/") ? path : `/${path}`;
-    await this.host.mkdir(target, { recursive: true, mode: 0o755 });
-  }
-
-  private async writeOp(
-    path: string,
-    content: Uint8Array | string,
-    options?: WriteFileOptions,
-  ): Promise<boolean> {
-    const parsed = parseWriteFileOptions(options);
-    return this.writeParsedOp(path, content, parsed);
-  }
-
-  private async writeParsedOp(
-    path: string,
-    content: Uint8Array | string,
-    parsed: ParsedWriteFileOptions,
-  ): Promise<boolean> {
-    await this.readyPromise;
-    return writeParsedFileOnHost(this.host, path, content, parsed);
   }
 
   /**
@@ -1784,29 +1758,9 @@ export class SharedFilesystem {
     content: Uint8Array | string,
     options?: WriteFileOptions,
   ): Promise<DurableWriteReceipt> {
-    const norm = absolutePath(path);
-    return this.admit(async () => {
-      let durable: boolean;
-      try {
-        const parsed = parseWriteFileOptions(options);
-        durable = await this.writeParsedOp(norm, content, { ...parsed, durable: true });
-      } catch (err) {
-        throw new DurableWriteError(norm, err instanceof Error ? err.message : String(err), {
-          cause: err,
-        });
-      }
-      if (!durable)
-        throw new DurableWriteError(norm, "The write committed without a durable receipt");
-      return { path: norm, durable: true };
-    });
-  }
-
-  private removeOp(path: string, condition?: RemoveCondition): Promise<boolean> {
-    return removePathOnHost(this.host, this.readyPromise, path, condition);
-  }
-
-  private moveOp(from: string, to: string): Promise<void> {
-    return movePathOnHost(this.host, this.readyPromise, from, to);
+    return this.admit(() =>
+      writeFileDurableOnHost(this.host, this.readyPromise, path, content, options),
+    );
   }
 
   flush(_path?: string): Promise<void> {
@@ -1876,21 +1830,26 @@ export class SharedFilesystem {
   }
 
   stat(path: string, options: StatOptions = {}): Promise<PathStat | undefined> {
-    return this.admit(() => this.statOp(path, options));
+    return this.admit(() =>
+      statFileOnHost(this.host, this.readyPromise, path, options.follow ?? true),
+    );
   }
 
   lookup(path: string): Promise<Entry | undefined> {
-    return this.admit(() => this.lookupOp(path));
+    return this.admit(async () => {
+      await this.readyPromise;
+      return this.host.lookup(absolutePath(path));
+    });
   }
 
   /** Walk the path in the kernel; lexical `..` cancellation is not resolution. */
   resolvePath(path: string): Promise<ResolvedEntry | undefined> {
-    return this.admit(() => this.resolveOp(path));
+    return this.admit(() => resolvePathOnHost(this.host, this.readyPromise, path));
   }
 
   /** Internal VFS-owned executable lookup for `ExecutableRegistry`. Never exposed publicly. */
   resolveExecutable(path: string): Promise<HostResolvedExecutable | undefined> {
-    return this.admit(() => this.resolveExecutableOp(path));
+    return this.admit(() => resolveExecutableOnHost(this.host, this.readyPromise, path));
   }
 
   /** Internal read-only no-follow `ROOT_CALLER` marker/alias matcher for `installPrograms`. */
@@ -1924,19 +1883,19 @@ export class SharedFilesystem {
 
   /** Change POSIX mode bits on `path`, following symlinks across the full page namespace. */
   chmod(path: string, mode: number): Promise<void> {
-    return this.admit(() => this.chmodOp(path, mode));
+    return this.admit(() => chmodOnHost(this.host, this.readyPromise, path, mode));
   }
 
   readFile(path: string, options: ReadFileOptions = {}): Promise<Uint8Array | undefined> {
-    return this.admit(() => this.readOp(path, options));
+    return this.admit(() => readFileOnHost(this.host, this.readyPromise, path, options));
   }
 
   listFiles(path = "/"): Promise<string[]> {
-    return this.admit(() => this.listOp(path));
+    return this.admit(() => listFilesOnHost(this.host, this.readyPromise, path));
   }
 
   mkdirp(path: string): Promise<void> {
-    return this.admit(() => this.mkdirpOp(path));
+    return this.admit(() => mkdirpOnHost(this.host, this.readyPromise, path));
   }
 
   async writeFile(
@@ -1944,15 +1903,15 @@ export class SharedFilesystem {
     content: Uint8Array | string,
     options?: WriteFileOptions,
   ): Promise<void> {
-    await this.admit(() => this.writeOp(path, content, options));
+    await this.admit(() => writeFileOnHost(this.host, this.readyPromise, path, content, options));
   }
 
   remove(path: string, condition?: RemoveCondition): Promise<boolean> {
-    return this.admit(() => this.removeOp(path, condition));
+    return this.admit(() => removePathOnHost(this.host, this.readyPromise, path, condition));
   }
 
   move(from: string, to: string): Promise<void> {
-    return this.admit(() => this.moveOp(from, to));
+    return this.admit(() => movePathOnHost(this.host, this.readyPromise, from, to));
   }
 
   directoryHandle(path: string): Promise<DirectoryHandleLease> {

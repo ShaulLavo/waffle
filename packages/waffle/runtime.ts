@@ -143,6 +143,7 @@ export type RuntimeFilesystem = Omit<
   | "connectSibling"
   | "stageSuccessor"
   | "stopped"
+  | "kernelStopFailure"
   | "attachSpawned"
   | "exitSpawned"
   | "openSpawnLane"
@@ -893,7 +894,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           resolve();
         },
         (error: unknown) => {
-          if (host?.ownerStopFailure) disposal = undefined;
+          if (host?.ownerStopFailure || filesystem.kernelStopFailure) disposal = undefined;
           else disposalPreparation = undefined;
           reject(error);
         },
@@ -1336,6 +1337,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         if (network) await attempt(() => network?.dispose());
         // Unsettled socket cleanup needs the filesystem: retain it like a failed physical stop.
         const networkFailed = network?.retained() ?? false;
+        let finalized = false;
         return async () => {
           const stopErrors: unknown[] = [];
           if (hostOwner && hostStop)
@@ -1344,23 +1346,26 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
               stopErrors,
             );
           if (networkFailed || cleanupDebt.size) throwFailures(failures.concat(stopErrors));
-          await attempt(() => programRemoval);
-          const hooks = Array.from(disposalHooks);
-          disposalHooks.clear();
-          await Promise.all(hooks.map((hook) => attempt(hook)));
-          consumers.clear();
-          await attempt(() => filesystem.retire());
+          if (!finalized) {
+            finalized = true;
+            await attempt(() => programRemoval);
+            const hooks = Array.from(disposalHooks);
+            disposalHooks.clear();
+            await Promise.all(hooks.map((hook) => attempt(hook)));
+            consumers.clear();
+          }
+          await attempt(() => filesystem.retire(), stopErrors);
           // Workers that did not stop may still map their lanes: keep the charges and this page's
           // guard, so no successor starts over them. A failure after they stopped, such as the
           // final sync, is still reported below.
-          if (!filesystem.stopped) throwFailures();
+          if (!filesystem.stopped) throwFailures(failures.concat(stopErrors));
           reservations.dispose();
           restoreControlAllocator();
           adapters.clear();
           for (const name of programs.keys()) registry?.unregister(name);
           programs.clear();
           if (owners[ownerKey] === token) delete owners[ownerKey];
-          throwFailures();
+          throwFailures(failures.concat(stopErrors));
         };
       });
       const pendingDisposal = finishDisposal(disposalPreparation, false);

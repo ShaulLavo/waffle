@@ -5,13 +5,14 @@ import {
   FileSizeLimitError,
   UnsupportedFormatError,
   VfsError,
+  fsErrno,
   type FilesystemWatchHandle,
   type FilesystemWatchOptions,
   type ReadFileOptions,
 } from "../runtime-bridge.js";
 import type { PathStat as VfsPathStat } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
-import type { HostWatchNotification } from "./protocol.js";
+import type { HostResolvedExecutable, HostWatchNotification } from "./protocol.js";
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "symlink";
@@ -373,4 +374,55 @@ export function stopAfterFailure(failure: unknown, stop: () => void | Promise<vo
   } catch (error) {
     throw new FilesystemStartupStopError(failure, error);
   }
+}
+
+export async function resolvePathOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+) {
+  await readyPromise;
+  try {
+    return await host.resolvePath(path);
+  } catch (err) {
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function resolveExecutableOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<HostResolvedExecutable | undefined> {
+  await readyPromise;
+  try {
+    return await host.resolveExecutable(path);
+  } catch (err) {
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function listFilesOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<string[]> {
+  await readyPromise;
+  try {
+    return Array.from(await host.listFiles(absolutePath(path)));
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return [];
+    throw err;
+  }
+}
+
+export async function mkdirpOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<void> {
+  await readyPromise;
+  await host.mkdir(absolutePath(path), { recursive: true, mode: 0o755 });
 }

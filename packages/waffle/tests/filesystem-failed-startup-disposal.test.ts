@@ -1005,3 +1005,34 @@ test("dispose immediately after failed OPFS startup joins pending OPFS exit proo
   const retry = memoryRuntime();
   await retry.filesystem.ready();
 });
+
+test("dispose joining pending OPFS exit proof retries a transient kernel terminate throw on the next dispose", async () => {
+  withBrowserStorage();
+  const harness = failingOpfsRuntime({
+    name: "overlap-opfs-kernel-stop-retry",
+    holdDispose: true,
+    onKernelStop: (count) => {
+      if (count === 1) throw new Error("kernel terminate failed once");
+    },
+  });
+  expect(await rejection(harness.runtime.filesystem.ready())).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(harness.counts()).toMatchObject({ opfsStops: 1, kernelStops: 0 });
+  // Start disposal while OPFS I/O exit proof is still pending.
+  const first = harness.runtime.dispose();
+  await Bun.sleep(10);
+  expect(harness.counts()).toMatchObject({ disposeRequests: 0, kernelStops: 0 });
+  // OPFS exit proof resolves and triggers the first kernel terminate(), which throws.
+  harness.deliverOpfsClose();
+  expect(String(await rejection(first))).toContain("kernel terminate failed once");
+  expect(harness.counts().kernelStops).toBe(1);
+  // The page guard stays held while the kernel has not stopped.
+  expect(Reflect.get(globalThis, pageOwner)).toBeDefined();
+  // A subsequent dispose() retries kernel termination, succeeds, and releases the page guard.
+  await harness.runtime.dispose();
+  expect(harness.counts().kernelStops).toBe(2);
+  expect(Reflect.get(globalThis, pageOwner)).toBeUndefined();
+  const retry = memoryRuntime();
+  await retry.filesystem.ready();
+});

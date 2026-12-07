@@ -743,4 +743,87 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(spareSlots).not.toContain(slotSab);
     expect(reservations.ownsBuffer("filesystem-slot-table", slotSab)).toBe(true);
   });
+
+  test("page wrapper collection never refunds a guest-connected lane or slot table until exit proof", async () => {
+    const receipts = new Map<object, number[]>();
+    let receive!: (id: number) => void;
+    const platform = declareSharedMemoryPlatform({
+      kind: "bounded",
+      budgetBytes: bytes(64 * 1024 * 1024),
+      counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+    });
+    const ledger = new SharedMemoryLedger(platform, undefined, (callback) => {
+      receive = callback;
+      return {
+        register(target: object, id: number) {
+          const list = receipts.get(target) ?? [];
+          list.push(id);
+          receipts.set(target, list);
+        },
+      };
+    });
+    const collect = (target: object) => {
+      for (const id of receipts.get(target) ?? []) receive(id);
+      receipts.delete(target);
+    };
+    const reservations = ledger.openRuntime(platform);
+    const Kernel = kernelWorkerClass();
+    const fake = new Kernel();
+    const fs = new SharedFilesystem(
+      { storage: "memory", worker: () => fake as unknown as Worker },
+      undefined,
+      reservations,
+    );
+    await fs.ready();
+
+    const proven = fs.createPrivateIdentity();
+    const provenConn = fs.connect(proven);
+    const unproven = fs.createPrivateIdentity();
+    const unprovenConn = fs.connect(unproven);
+    cleanups.push(() => {
+      provenConn.port.close();
+      unprovenConn.port.close();
+    });
+    await fs.drain();
+
+    // Kernel releases both processes and drops its strong pins, then page wrappers finalize.
+    await fs.reapProcess(proven);
+    await fs.reapProcess(unproven);
+    collect(proven.sab);
+    collect(proven.slotTable);
+    collect(unproven.sab);
+    collect(unproven.slotTable);
+    // Neither guest has proven exit: both lanes and both slot tables stay charged.
+    expect(reservations.ownsBuffer("filesystem-root", proven.sab)).toBe(true);
+    expect(reservations.ownsBuffer("filesystem-slot-table", proven.slotTable)).toBe(true);
+    expect(reservations.ownsBuffer("filesystem-root", unproven.sab)).toBe(true);
+    expect(reservations.ownsBuffer("filesystem-slot-table", unproven.slotTable)).toBe(true);
+
+    // Unproven stop turns its lane and slot table into permanent debt.
+    fs.releaseLanes(unproven, false);
+    await fs.dispose();
+    reservations.dispose();
+    const afterDispose = reservations.snapshot();
+    expect(afterDispose.debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+    expect(afterDispose.holders.filter((h) => h.label === "filesystem-root")).toMatchObject([
+      { state: "awaiting-collection" },
+      { state: "debt" },
+    ]);
+    expect(afterDispose.holders.filter((h) => h.label === "filesystem-slot-table")).toMatchObject([
+      { state: "awaiting-collection" },
+      { state: "debt" },
+    ]);
+
+    // Late positive exit proof refunds the proven guest's lane and slot table; debt remains.
+    fs.releaseLanes(proven, true);
+    await flushMicrotasks();
+    const afterProof = reservations.snapshot();
+    expect(afterProof.holders.filter((h) => h.label === "filesystem-root")).toMatchObject([
+      { state: "debt" },
+    ]);
+    expect(afterProof.holders.filter((h) => h.label === "filesystem-slot-table")).toMatchObject([
+      { state: "debt" },
+    ]);
+    expect(afterProof.debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+  });
 });

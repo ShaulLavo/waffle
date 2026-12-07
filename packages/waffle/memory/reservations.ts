@@ -282,8 +282,12 @@ export interface BufferCharge {
   readonly charged: boolean;
   /** Mark the buffer handed out beyond this runtime without holding it strongly. */
   expose(): void;
-  /** Hold the buffer across runtime disposal until an explicit `release()` proof or GC. */
+  /** Hold the buffer across runtime disposal and page wrapper collection until exit proof. */
   defer(): void;
+  /** End a guest-mapping hold once exit is proven, letting collection or immediate refund retire it. */
+  undefer(): void;
+  /** Keep the buffer charged as debt permanently once its holder's exit cannot be proven. */
+  unproven(): void;
   /** Return the buffer's charge if still live and unexposed, even after collection. */
   release(): void;
 }
@@ -443,7 +447,7 @@ export class SharedMemoryLedger {
       if (!holder.receipts) this.uncollected.delete(holder);
       return;
     }
-    if (holder.receipts || holder.state === "debt") return;
+    if (holder.receipts || holder.state === "debt" || holder.deferred || holder.unproven) return;
     if (holder.scope === "shared-guest" && holder.state !== "awaiting-collection") return;
     this.holders.delete(holder.id);
     for (const record of this.sharedGuests.values())
@@ -1511,6 +1515,19 @@ export class SharedMemoryLedger {
       },
       expose: () => void (holder.exposed = true),
       defer: () => void (holder.deferred = true),
+      undefer: () => {
+        if (holders.get(holder.id) !== holder) return;
+        holder.deferred = false;
+        if (!holder.receipts && holder.state !== "debt" && !holder.unproven)
+          holders.delete(holder.id);
+      },
+      unproven: () => {
+        if (holders.get(holder.id) !== holder) return;
+        holder.unproven = true;
+        holder.exposed = true;
+        holder.deferred = false;
+        holder.state = "debt";
+      },
       release: () => this.releaseHolder(holder, runtime, label),
     };
   }
@@ -1520,6 +1537,7 @@ export class SharedMemoryLedger {
     if (label !== undefined && holder.label !== label) return;
     const awaitingProof = runtime !== undefined && holder.state === "awaiting-collection";
     if (holder.state !== "live" && !awaitingProof) return;
+    holder.deferred = false;
     this.releaseOwned(holder);
   }
   private releaseOwned(holder: Holder): void {
