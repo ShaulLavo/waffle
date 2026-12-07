@@ -7,7 +7,7 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
@@ -44,7 +44,7 @@ async function bounded<T>(pending: Promise<T>): Promise<T> {
   }
 }
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 test("host callback failure confirms and physically closes a worker blocked in NetHost.call without an ACK", async () => {
   const workers: Worker[] = [],

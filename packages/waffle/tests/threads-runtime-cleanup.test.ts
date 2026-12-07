@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   realGlobalWorker,
   swapGlobalWorker,
@@ -6,7 +6,7 @@ import {
 } from "./helpers/test-worker.js";
 import { cleanupThreadRuntime } from "./threads-runtime-cleanup.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 test("teardown restores the Worker and releases its observer after cleanup failures", async () => {
   let retained: WebAssembly.Memory | undefined = new WebAssembly.Memory({ initial: 1 });

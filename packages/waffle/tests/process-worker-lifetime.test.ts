@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { createRuntime } from "../runtime.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { WorkerProcessClient, createWorkerProcessTransport } from "../proc/worker-client.js";
@@ -10,7 +10,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 const workerUrl = new URL("../browser/preview1-worker.ts", import.meta.url).href;
 
 async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void> {

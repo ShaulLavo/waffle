@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { createRuntimeNetwork } from "../browser/net/runtime.js";
 import { createPreview1Network } from "../browser/preview1-network.js";
 import { networkPeers } from "./network-worker-peer.js";
@@ -11,7 +11,7 @@ import {
   type SocketGuest,
 } from "./preview1-socket-support.js";
 
-const networkPeer = networkPeers();
+const networkPeer = networkPeers(afterEach);
 
 const binding = (port = 32161, host = "127.0.0.1", fd = 3) => ({
   fd,

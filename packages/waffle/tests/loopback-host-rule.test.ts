@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { AGAIN } from "../browser/net/protocol.js";
 import {
   body,
@@ -10,7 +10,7 @@ import {
   response,
 } from "./loopback-fetch-fixture.js";
 
-const pair = loopbackFetchPairs();
+const pair = loopbackFetchPairs(afterEach);
 
 const PORT = 32216;
 /** Status of the stand-in for the real network, so a fetch that left the guest is visible. */

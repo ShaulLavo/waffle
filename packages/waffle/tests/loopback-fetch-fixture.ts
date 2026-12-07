@@ -1,4 +1,4 @@
-import { afterEach, expect } from "bun:test";
+import { expect, type afterEach } from "bun:test";
 import { NetHelper, NetNamespace, type NetFetch } from "../browser/net/helper.js";
 import { AGAIN } from "../browser/net/protocol.js";
 import { createRing } from "../browser/net/ring.js";
@@ -11,9 +11,9 @@ export const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
  * helpers and namespace close after each test. Bun loads this module once per process, so a hook
  * registered as it loads would run only in the first test file that imports it.
  */
-export function loopbackFetchPairs() {
+export function loopbackFetchPairs(register: typeof afterEach) {
   const teardown = new Set<() => void>();
-  afterEach(() => {
+  register(() => {
     for (const close of teardown) close();
   });
   return (fetchRequest?: NetFetch, host?: string) => pair(teardown, fetchRequest, host);

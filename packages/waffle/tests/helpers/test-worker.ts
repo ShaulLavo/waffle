@@ -1,4 +1,4 @@
-import { afterEach } from "bun:test";
+import type { afterEach } from "bun:test";
 import { drainGlobalWorkerRestores } from "./global-worker.js";
 
 export { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "./global-worker.js";
@@ -8,8 +8,8 @@ export { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "./global-wo
  * test cleanups. Call once at the top level of every test file that swaps `globalThis.Worker`
  * directly or through a shared fixture (never at module load time inside a helper).
  */
-export function useGlobalWorkerRestore(): void {
-  afterEach(async () => {
+export function useGlobalWorkerRestore(register: typeof afterEach): void {
+  register(async () => {
     await drainGlobalWorkerRestores();
   });
 }

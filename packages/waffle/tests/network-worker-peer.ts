@@ -1,4 +1,4 @@
-import { afterEach } from "bun:test";
+import type { afterEach } from "bun:test";
 import {
   NetHelper,
   NetNamespace,
@@ -16,9 +16,9 @@ type PeerNamespace = NetNamespace | Pick<RuntimeNetwork, "createHelper">;
  * and helper close after each test. Bun loads this module once per process, so a hook registered
  * as it loads would run only in the first test file that imports it.
  */
-export function networkPeers() {
+export function networkPeers(register: typeof afterEach) {
   const teardown = new Set<() => void>();
-  afterEach(() => {
+  register(() => {
     for (const close of teardown) close();
   });
   return (namespace: PeerNamespace, hooks?: NetHelperHooks, connect?: NetConnect) =>

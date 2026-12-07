@@ -217,7 +217,7 @@ if (import.meta.main) {
   const hookPaths = loadTimeTestHooks({ repository, sources: modules });
   if (hookPaths.length) {
     console.error(
-      `Register a test helper's hooks from a function each test file calls, not as the helper loads:\n${hookPaths.join("\n")}`,
+      `Import bun:test lifecycle hooks only in test files or the test preload; pass the hook into shared helpers instead:\n${hookPaths.join("\n")}`,
     );
     process.exitCode = 1;
   }

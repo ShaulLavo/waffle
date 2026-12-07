@@ -22,7 +22,7 @@ import {
   spawnFromRoot,
 } from "./owner-page-helpers.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { BrowserProcessBroker, type WorkerLaunchOptions } from "../browser/process-broker.js";
 import type { ProcessStartStep } from "../browser/process-start.js";
@@ -52,7 +52,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 async function until(predicate: () => boolean) {
   const deadline = Date.now() + 2000;
