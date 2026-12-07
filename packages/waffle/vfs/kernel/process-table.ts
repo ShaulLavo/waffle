@@ -732,9 +732,7 @@ export class KernelProcessTable {
       }
     });
     this.exiting.set(proc, tracked);
-    if (mode === "retire") {
-      this.retiringByKey.set(proc.contextKey, tracked);
-    }
+    this.retiringByKey.set(proc.contextKey, tracked);
     void this.release(proc, mode).then(resolve, reject);
     return tracked;
   }

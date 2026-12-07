@@ -662,27 +662,29 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(() => env.processTable.stageExecSuccessor(70, 99)).toThrow(VfsErrnoError);
       expect(() => env.processTable.createProcess({ pid: 99 })).toThrow(VfsErrnoError);
 
-      let listenerRetirePidDone = false;
-      let listenerRetireKeyDone = false;
       let listenerRetirePid: Promise<void> | undefined;
       let listenerRetireKey: Promise<void> | undefined;
       const unsub = env.processTable.onProcessExit((exitedPid) => {
         if (exitedPid !== 71) return;
-        listenerRetirePid = env.processTable.retireContext(71).then(() => {
-          listenerRetirePidDone = true;
-        });
-        listenerRetireKey = env.processTable.retireContextByKey(child.contextKey).then(() => {
-          listenerRetireKeyDone = true;
-        });
+        listenerRetirePid = env.processTable.retireContext(71);
+        listenerRetireKey = env.processTable.retireContextByKey(child.contextKey);
       });
 
       let retire1Done = false;
       let retire2Done = false;
+      let listenerRetirePidDone = false;
+      let listenerRetireKeyDone = false;
       let exitAllDone = false;
       const retire1 = env.processTable.retireContext(71).then(() => {
         retire1Done = true;
       });
       unsub();
+      const listenerPidDone = listenerRetirePid!.then(() => {
+        listenerRetirePidDone = true;
+      });
+      const listenerKeyDone = listenerRetireKey!.then(() => {
+        listenerRetireKeyDone = true;
+      });
       // Immediately fenced: lookup hides it, ensureProcess and createProcess refuse recreation.
       expect(env.processTable.getProcess(71)).toBeUndefined();
       expect(env.processTable.getByContextKey(child.contextKey)).toBeUndefined();
@@ -708,13 +710,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(drops).toHaveLength(0);
 
       unpinSharedSlot(pinWords, 0);
-      await Promise.all([
-        retire1,
-        retire2,
-        listenerRetirePid!,
-        listenerRetireKey!,
-        exitAllPromise,
-      ]);
+      await Promise.all([retire1, retire2, listenerPidDone, listenerKeyDone, exitAllPromise]);
       expect(retire1Done).toBe(true);
       expect(retire2Done).toBe(true);
       expect(listenerRetirePidDone).toBe(true);
@@ -722,6 +718,62 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(exitAllDone).toBe(true);
       expect(drops).toHaveLength(1);
       expect(drops[0]?.endpointId).toBe(303);
+
+      // Ordinary exitProcess followed by listener retireContext + retireContextByKey must also join the pin.
+      const exitChildSlots = makeSlotTable(16);
+      const exitChild = env.processTable.createProcess({
+        pid: 72,
+        taskPid: 702,
+        slotTable: exitChildSlots,
+      });
+      const exitPipe = new CanonicalOfd({ kind: "pipe-end", endpointId: 304, direction: "write" });
+      const exitPipeFd = exitChild.fds.install(exitPipe);
+      expect(
+        pinSharedSlot(
+          exitChildSlots.cells,
+          exitPipeFd,
+          pinWords,
+          0,
+          SlotKind.PIPE,
+          SlotAccess.WRITE,
+        ),
+      ).toBeDefined();
+
+      let exitJoinedByPid: Promise<void> | undefined;
+      let exitJoinedByKey: Promise<void> | undefined;
+      const unsubExit = env.processTable.onProcessExit((exitedPid) => {
+        if (exitedPid !== 72) return;
+        exitJoinedByPid = env.processTable.retireContext(72);
+        exitJoinedByKey = env.processTable.retireContextByKey(exitChild.contextKey);
+      });
+
+      let exitDone = false;
+      let exitJoinedPidDone = false;
+      let exitJoinedKeyDone = false;
+      const exitFirst = env.processTable.exitProcess(72).then(() => {
+        exitDone = true;
+      });
+      unsubExit();
+      const exitPidTrack = exitJoinedByPid!.then(() => {
+        exitJoinedPidDone = true;
+      });
+      const exitKeyTrack = exitJoinedByKey!.then(() => {
+        exitJoinedKeyDone = true;
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(exitDone).toBe(false);
+      expect(exitJoinedPidDone).toBe(false);
+      expect(exitJoinedKeyDone).toBe(false);
+      expect(drops).toHaveLength(1);
+
+      unpinSharedSlot(pinWords, 0);
+      await Promise.all([exitFirst, exitPidTrack, exitKeyTrack]);
+      expect(exitDone).toBe(true);
+      expect(exitJoinedPidDone).toBe(true);
+      expect(exitJoinedKeyDone).toBe(true);
+      expect(drops).toHaveLength(2);
+      expect(drops[1]?.endpointId).toBe(304);
       unregister();
     } finally {
       await env.dispose();
