@@ -9,6 +9,7 @@ import {
   requestNeedsAttachment,
   splitSpawnResources,
   type CommittedResource,
+  type SpawnAttachment,
 } from "../proc/owner/attachment.ts";
 import { sharedSpawnBacking } from "../proc/owner/backing.ts";
 import { OwnerDoorbell, type DoorbellStep } from "../proc/owner/doorbell.ts";
@@ -24,8 +25,13 @@ import {
 } from "../proc/owner/lane.ts";
 import {
   decodeOwnerRequest,
+  decodeOwnerRequestFrame,
+  encodeOwnerKillJob,
+  encodeOwnerKillPid,
   encodeOwnerRequest,
   KNOWN_RIGHTS,
+  OwnerRequestKind,
+  REQUEST_VERSION,
   type OwnerRequestBody,
 } from "../proc/owner/request-codec.ts";
 import { ProcessErrno } from "../proc/types.ts";
@@ -100,6 +106,117 @@ describe("owner request codec", () => {
     expect(decodeOwnerRequest(encodeOwnerRequest(request))).toEqual(request);
   });
 
+  test("round-trips stageActions and stagePreopens (including explicit rights: 0n) and rejects malformed shapes", () => {
+    const request = body({
+      stageActions: [
+        {
+          kind: "open",
+          targetFd: 1,
+          path: "/out.txt",
+          options: { access: "write", create: true, truncate: true, mode: 0o640 },
+          cloexec: false,
+          nonBlock: true,
+          rights: 0n,
+        },
+        {
+          kind: "open",
+          targetFd: 2,
+          path: "/err.txt",
+          options: { access: "readwrite", append: true },
+          cloexec: true,
+          nonBlock: false,
+        },
+        { kind: "close", fd: 3 },
+        { kind: "dup2", oldFd: 1, newFd: 4 },
+        { kind: "chdir", path: "/work" },
+        { kind: "fchdir", fd: 5 },
+        { kind: "closefrom", lowFd: 6 },
+      ],
+      stagePreopens: [
+        { path: "/", minFd: 3 },
+        { path: "/ro", minFd: 7, rights: 0n },
+        { path: "/rw", rights: 0x1ffn },
+      ],
+    });
+    const encoded = encodeOwnerRequest(request);
+    const decoded = decodeOwnerRequest(encoded);
+    expect(decoded).toEqual(request);
+    expect(decoded.stageActions?.[0]).toHaveProperty("rights", 0n);
+    expect(decoded.stageActions?.[1]).not.toHaveProperty("rights");
+    expect(decoded.stagePreopens?.[1]).toHaveProperty("rights", 0n);
+    expect(decoded.stagePreopens?.[0]).not.toHaveProperty("rights");
+
+    for (let len = encoded.byteLength - 1; len >= encoded.byteLength - 12; len--) {
+      expect(errno(() => decodeOwnerRequest(encoded.slice(0, len)))).toBe(ProcessErrno.INVAL);
+    }
+
+    const badRequests: Partial<OwnerRequestBody>[] = [
+      { stageActions: "not-array" as never },
+      { stagePreopens: {} as never },
+      { stageActions: [{ kind: "bogus" } as never] },
+      { stageActions: [{ kind: "close", fd: -1 }] },
+      { stageActions: [{ kind: "dup2", oldFd: 1, newFd: 1.5 }] },
+      {
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 1,
+            path: "/x",
+            options: { access: "invalid" as never },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+      },
+      {
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 1,
+            path: "/x",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+            rights: -1n,
+          },
+        ],
+      },
+      { stagePreopens: [{ path: "/bad", minFd: -1 }] },
+      { stagePreopens: [{ path: "/bad", rights: 1n << 64n }] },
+    ];
+    for (const bad of badRequests) {
+      expect(errno(() => encodeOwnerRequest(body(bad)))).toBe(ProcessErrno.INVAL);
+    }
+  });
+
+  test("joinSpawnResources joins trailing vfs-staged entries with and without a launch attachment", () => {
+    const unusedBind = () => ({}) as never;
+    const noAttach: CommittedResource[] = [
+      { kind: "plain", token: { kind: "terminal", fd: 0 } },
+      { kind: "vfs-staged", resource: "directory", kernelFd: 3 },
+    ];
+    expect(joinSpawnResources(noAttach, undefined, unusedBind)).toEqual([
+      { kind: "terminal", fd: 0 },
+      { kind: "filesystem", resource: "directory", kernelFd: 3 },
+    ]);
+
+    const withAttach: CommittedResource[] = [
+      { kind: "vfs", resource: "file", kernelFd: 0 },
+      { kind: "vfs-staged", resource: "directory", kernelFd: 4 },
+    ];
+    const attachment: SpawnAttachment = { entries: [{ kind: "vfs", fdflags: 2 }] };
+    expect(joinSpawnResources(withAttach, attachment, unusedBind)).toEqual([
+      { kind: "filesystem", resource: "file", kernelFd: 0, fdflags: 2 },
+      { kind: "filesystem", resource: "directory", kernelFd: 4 },
+    ]);
+
+    expect(
+      errno(() =>
+        joinSpawnResources(withAttach, { entries: [{ kind: "vfs" }, { kind: "vfs" }] }, unusedBind),
+      ),
+    ).toBe(ProcessErrno.INVAL);
+  });
+
   test("an environment variable named __proto__ survives as an own property", () => {
     const env: Record<string, string> = { A: "1" };
     Object.defineProperty(env, "__proto__", { value: "x", enumerable: true });
@@ -129,8 +246,8 @@ describe("owner request codec", () => {
   test("a lone surrogate is refused at encode, ill-formed UTF-8 at decode", () => {
     expect(errno(() => encodeOwnerRequest(body({ argv: ["\ud800"] })))).toBe(ProcessErrno.INVAL);
     const bytes = encodeOwnerRequest(body({ executable: "ab" }));
-    // The executable's bytes follow the flags word and its length.
-    bytes[8] = 0xff;
+    // The executable's bytes follow the 2-byte frame header, the flags word and its length.
+    bytes[10] = 0xff;
     expect(errno(() => decodeOwnerRequest(bytes))).toBe(ProcessErrno.INVAL);
   });
 
@@ -148,6 +265,56 @@ describe("owner request codec", () => {
     expect(errno(() => decodeOwnerRequest(bytes))).toBe(ProcessErrno.INVAL);
   });
 
+  test("frame header carries REQUEST_VERSION and OwnerRequestKind for SPAWN, KILL_PID, and KILL_JOB", () => {
+    expect(REQUEST_VERSION).toBe(1);
+    expect(Object.isFrozen(OwnerRequestKind)).toBe(true);
+    expect(Object.keys(OwnerRequestKind)).toEqual(["SPAWN", "KILL_PID", "KILL_JOB"]);
+
+    const spawnBytes = encodeOwnerRequest(body());
+    expect(spawnBytes[0]).toBe(REQUEST_VERSION);
+    expect(spawnBytes[1]).toBe(OwnerRequestKind.SPAWN);
+    expect(decodeOwnerRequestFrame(spawnBytes)).toEqual({
+      kind: OwnerRequestKind.SPAWN,
+      body: body(),
+    });
+
+    const killPidBytes = encodeOwnerKillPid(42, 15);
+    expect(killPidBytes[0]).toBe(REQUEST_VERSION);
+    expect(killPidBytes[1]).toBe(OwnerRequestKind.KILL_PID);
+    expect(decodeOwnerRequestFrame(killPidBytes)).toEqual({
+      kind: OwnerRequestKind.KILL_PID,
+      pid: 42,
+      signal: 15,
+    });
+    expect(errno(() => decodeOwnerRequest(killPidBytes))).toBe(ProcessErrno.INVAL);
+
+    const killJobBytes = encodeOwnerKillJob(7, 9);
+    expect(killJobBytes[0]).toBe(REQUEST_VERSION);
+    expect(killJobBytes[1]).toBe(OwnerRequestKind.KILL_JOB);
+    expect(decodeOwnerRequestFrame(killJobBytes)).toEqual({
+      kind: OwnerRequestKind.KILL_JOB,
+      job: 7,
+      signal: 9,
+    });
+
+    // Unknown version or unknown kind is refused.
+    const badVersion = killPidBytes.slice();
+    badVersion[0] = REQUEST_VERSION + 1;
+    expect(errno(() => decodeOwnerRequestFrame(badVersion))).toBe(ProcessErrno.INVAL);
+
+    const badKind = killPidBytes.slice();
+    badKind[1] = 99;
+    expect(errno(() => decodeOwnerRequestFrame(badKind))).toBe(ProcessErrno.INVAL);
+
+    // Truncated or trailing bytes on kill frames are refused.
+    expect(errno(() => decodeOwnerRequestFrame(killPidBytes.slice(0, -1)))).toBe(
+      ProcessErrno.INVAL,
+    );
+    const trailing = new Uint8Array(killJobBytes.byteLength + 1);
+    trailing.set(killJobBytes);
+    expect(errno(() => decodeOwnerRequestFrame(trailing))).toBe(ProcessErrno.INVAL);
+  });
+
   test("malformed counts, truncation and trailing bytes are EINVAL", () => {
     const bytes = encodeOwnerRequest(body());
     for (let length = 0; length < bytes.byteLength; length++)
@@ -156,8 +323,8 @@ describe("owner request codec", () => {
     trailing.set(bytes);
     expect(errno(() => decodeOwnerRequest(trailing))).toBe(ProcessErrno.INVAL);
     const huge = bytes.slice();
-    // argv's count follows the flags word and the executable string.
-    new DataView(huge.buffer).setUint32(4 + 4 + 7, 0xffff_ffff, true);
+    // argv's count follows the 2-byte frame header, the flags word and the executable string.
+    new DataView(huge.buffer).setUint32(2 + 4 + 4 + 7, 0xffff_ffff, true);
     expect(errno(() => decodeOwnerRequest(huge))).toBe(ProcessErrno.INVAL);
   });
 

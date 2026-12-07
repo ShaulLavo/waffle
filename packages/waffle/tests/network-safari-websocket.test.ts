@@ -96,6 +96,11 @@ for (const target of ["ios-safari", "webkit"] as const)
       await exchange(client, "ssl.waffle.test", 5432, Uint8Array.of(0, 0, 0, 8, 4, 210, 22, 47));
       await client.close();
       expect(client.carrier).toBe("websocket");
+      // Wait for relay open/close logs to drain from the server's stdout queue before policy.check().
+      const idle = await routes
+        .find((route) => route.path === "/relay-idle")!
+        .get({ signal: new AbortController().signal, deadline: performance.now() + 1000 });
+      expect(idle).toEqual({ sockets: 0, active: 0 });
       expect(() => adapter.policy.check(relayId, [websocketResult()])).not.toThrow();
       const logged = output.mock.calls
         .map(([value]) => JSON.parse(String(value)))
@@ -110,10 +115,6 @@ for (const target of ["ios-safari", "webkit"] as const)
       for (const value of invalidWebSocketResults())
         expect(() => adapter.policy.check(relayId, value), JSON.stringify(value)).toThrow();
       expect(adapter.budgets(1)).toEqual(networkBudgets());
-      const idle = await routes
-        .find((route) => route.path === "/relay-idle")!
-        .get({ signal: new AbortController().signal, deadline: performance.now() + 1000 });
-      expect(idle).toEqual({ sockets: 0, active: 0 });
     } finally {
       await client?.close();
       await fixture.close();

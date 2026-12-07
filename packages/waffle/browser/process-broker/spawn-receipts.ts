@@ -345,7 +345,7 @@ export class SpawnReceipts {
     const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
     if (!this.host.open() || !template || !filesystem.attachSpawned) {
       try {
-        await filesystem.exitSpawned?.(payload.vfsPid);
+        await filesystem.exitSpawned?.(payload.vfsPid, payload.retiresChildContextKey);
       } catch (cleanup) {
         throw new RollbackError(closed, cleanup);
       }
@@ -356,6 +356,9 @@ export class SpawnReceipts {
       cloned: payload.cloned,
       parentPid: payload.parentVfsPid,
       parentCaller: payload.parentCaller,
+      ...(payload.retiresChildContextKey !== undefined
+        ? { retiresChildContextKey: payload.retiresChildContextKey }
+        : {}),
     });
     if (this.host.open()) return staged;
     await staged.rollback().catch((cleanup: unknown) => {
@@ -370,15 +373,15 @@ export class SpawnReceipts {
     // A dropped payload was never bound: its pipe ends are still raw reservations.
     this.releaseReservations(entry);
     try {
-      await this.exit(entry.payload.vfsPid);
+      await this.exit(entry.payload.vfsPid, entry.payload.retiresChildContextKey);
     } finally {
       this.release(entry);
     }
   }
 
-  private async exit(pid: number): Promise<void> {
+  private async exit(pid: number, retiresChildContextKey?: bigint): Promise<void> {
     try {
-      await this.host.filesystem.exitSpawned?.(pid);
+      await this.host.filesystem.exitSpawned?.(pid, retiresChildContextKey);
     } catch (error) {
       this.host.report(error);
     }

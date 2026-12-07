@@ -8,7 +8,9 @@ import {
 } from "./command.js";
 import { CommandStdio } from "./command-stdio.js";
 import { TaggedCells, controlLoad, controlNotify } from "./control.js";
+import { isCollectedProcess } from "./directory.js";
 import { readOutcome } from "./outcome.js";
+import { defaultSignalTerminates } from "./signals.js";
 import {
   snapshotLogicalProcessIdentity,
   type CommandProcessContext,
@@ -34,12 +36,24 @@ export function runCommand(
   const unregister = context.registerRevocation(revoke);
   const admission = context.command.definition.admission;
   const leave = context.command.definition.retain?.();
+  const isCanceled = (): boolean => {
+    if (abort.signal.aborted) return true;
+    try {
+      if (readOutcome(context.outcome) !== null) return true;
+      const signal = controlLoad(context.interrupt, 0);
+      return signal !== 0 && defaultSignalTerminates(signal);
+    } catch (error) {
+      if (isCollectedProcess(error)) return true;
+      throw error;
+    }
+  };
   let stdio: CommandStdio;
   try {
     stdio = new CommandStdio(
       context.descriptors,
       abort.signal,
       abort.signal.aborted ? undefined : capabilities.connectFilesystem?.(),
+      isCanceled,
     );
   } catch (error) {
     unregister();
@@ -101,12 +115,12 @@ export function runCommand(
     });
     try {
       const code = await process.command.run(command);
-      if (signal.aborted) return;
+      if (isCanceled()) return;
       if (!Number.isInteger(code) || code < 0 || code > 255)
         throw new TypeError("Command exit code must be an integer from 0 to 255");
       process.exit(code);
     } catch (error) {
-      if (signal.aborted) return;
+      if (isCanceled()) return;
       if (error instanceof CommandStdioError && error.code === "EPIPE") process.defaultSignal(13);
       else process.fail(error);
     }

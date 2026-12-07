@@ -12,6 +12,7 @@ import {
 import type { OpenOptions } from "../types.js";
 import { openAtDir, readdirOpenDir, reopenOpenFile } from "../engine-wasi-ops.js";
 import { encodeDirectoryEntries } from "./codec.js";
+import { decodeOpenOptions } from "./dispatcher-state.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
 
@@ -36,23 +37,7 @@ export async function dispatchPhase3Op(
 }
 
 function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
-  const wantRead = (flags & OpenFlagBit.READ) !== 0;
-  const wantWrite = (flags & OpenFlagBit.WRITE) !== 0;
-  let access: OpenOptions["access"] = "read";
-  if ((flags & OpenFlagBit.SEARCH) !== 0) access = "search";
-  else if (wantRead && wantWrite) access = "readwrite";
-  else if (wantWrite) access = "write";
-  return {
-    access,
-    create: (flags & OpenFlagBit.CREATE) !== 0,
-    exclusive: (flags & OpenFlagBit.EXCLUSIVE) !== 0,
-    truncate: (flags & OpenFlagBit.TRUNCATE) !== 0,
-    append: (flags & OpenFlagBit.APPEND) !== 0,
-    noFollow: (flags & OpenFlagBit.NOFOLLOW) !== 0,
-    sync: (flags & OpenFlagBit.SYNC) !== 0,
-    directory: (flags & OpenFlagBit.DIRECTORY) !== 0,
-    mode: mode & 0o7777,
-  };
+  return decodeOpenOptions(flags, mode);
 }
 
 export function openRightsFor(access: OpenOptions["access"]): bigint {

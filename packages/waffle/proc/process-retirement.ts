@@ -344,7 +344,7 @@ export class ProcessRetirement {
     }
     const hooks = Array.from(record.revocations);
     record.revocations.clear();
-    for (const hook of hooks) this.host.safely(hook);
+    for (const hook of hooks) this.runRevocation(record, hook);
     this.host.releaseImage(record, (error) => {
       if (!this.options.commandPrograms?.(record.rootPid)) {
         this.host.report(error);
@@ -434,6 +434,14 @@ export class ProcessRetirement {
     if (pending.length === 0) return undefined;
     const base = pending.length === 1 ? pending[0]! : Promise.all(pending).then(() => {});
     return owned ? base.then(() => this.closeOwnedJobs(record, winner)) : base;
+  }
+  private runRevocation(record: ProcessRecord, operation: () => void): void {
+    try {
+      operation();
+    } catch (error) {
+      record.revocationFailure ??= { error };
+      this.host.report(error);
+    }
   }
   private failRetirementFence(record: ProcessRecord, error: unknown): void {
     record.retirement = { kind: "failed", error };

@@ -21,6 +21,7 @@ import type {
 
 import type { ProcessContext, ProcessHandle } from "../proc/types.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { OutcomeCell } from "../proc/outcome.js";
 import { createOwnerCommits, createOwnerHarness } from "./owner-harness.js";
 
 const isolated = await isolatedProcess();
@@ -193,6 +194,7 @@ async function fixture(
     quiesce?(pid: number): void | Promise<void>;
     onError?(error: unknown): void;
     rejectedQuiesce?(pid: number): void | Promise<void>;
+    thread?: boolean;
   } = {},
 ) {
   const transport = createWorkerProcessTransport({ capacity: options.capacity });
@@ -246,7 +248,10 @@ async function fixture(
   const owner = createOwnerHarness({
     broker,
     root: transport,
-    thread: true,
+    thread: options.thread ?? true,
+    onSignalNotice(notice) {
+      revoked.push(...notice.fatalPids);
+    },
   });
   cleanups.push(() => owner.dispose());
   const channel = await owner.ready();
@@ -285,6 +290,7 @@ async function fixture(
     async flush() {
       await owner.settle();
       while (messages.length) await broker.handle(messages.shift()!);
+      broker.pump();
     },
   };
 }
@@ -796,8 +802,8 @@ test("worker authority permits self and descendants but not sibling processes or
   expect(child.canSignal(a, grandchild)).toBe(true);
   expect(f.root.canSignal(1, grandchild)).toBe(true);
   f.root.killJob(child.job, 9);
-  expect(f.revoked).toEqual([a, grandchild]);
   await f.flush();
+  expect(f.revoked).toEqual([a, grandchild]);
   expect(f.root.wait(1, a)?.status).toBe(137);
   expect(f.root.wait(1, b)).toBeNull();
 });
@@ -1996,32 +2002,24 @@ test("process and job authorization follow a retiring ancestor before its forwar
 });
 
 test("collecting a captured completed member cannot interrupt signal delivery to live job members", async () => {
-  const f = await fixture({ capacity: 3 });
-  const old = f.root.spawn(1, request({ job: f.root.job }));
-  const live = f.root.spawn(1, request({ job: f.root.job }));
+  const f = await fixture({ capacity: 3, thread: false });
+  const old = await f.root.spawnAsync(1, request({ job: f.root.job }));
+  const live = await f.root.spawnAsync(1, request({ job: f.root.job }));
   await f.flush();
   f.supervisor.exit(old, 4);
-  const outcome = workerProcessState(f.broker.get(old)!).signals.outcome;
-  const original = Atomics.load;
+  const original = OutcomeCell.prototype.check;
   let raced = false;
-  Atomics.load = ((array: BigInt64Array, index: number) => {
-    const value = original(array, index);
-    if (
-      !raced &&
-      array instanceof BigInt64Array &&
-      array.buffer.byteLength === outcome.buffer.byteLength &&
-      array.byteOffset === outcome.byteOffset &&
-      index === 0
-    ) {
+  OutcomeCell.prototype.check = function (this: OutcomeCell) {
+    if (!raced && this.pid === old) {
       raced = true;
       f.supervisor.reap(1, old);
     }
-    return value;
-  }) as typeof Atomics.load;
+    return original.call(this);
+  };
   try {
-    expect(() => f.root.killJob(f.root.job, 15)).not.toThrow();
+    await f.root.killJobAsync(f.root.job, 15);
   } finally {
-    Atomics.load = original;
+    OutcomeCell.prototype.check = original;
   }
   expect(raced).toBe(true);
   expect(readOutcome(workerProcessState(f.broker.get(live)!).signals.outcome)?.status).toBe(143);

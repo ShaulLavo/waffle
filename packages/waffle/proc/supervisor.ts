@@ -7,7 +7,6 @@ import {
   probeDirectoryLogicalPid,
   probeDirectoryProcess,
 } from "./directory.js";
-import { allocateSharedControl } from "../memory/control.ts";
 import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js";
 import {
   ExecutableFormatError,
@@ -15,9 +14,9 @@ import {
   startFailure,
   startFailureErrno,
 } from "./start-failure.js";
-import { ProcessRetirement, type ProcessRetirementOptions } from "./process-retirement.js";
+import { ProcessRetirement } from "./process-retirement.js";
 import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./access.js";
-import { TaggedCells, type ControlCells, controlLoad } from "./control.js";
+import { controlLoad } from "./control.js";
 import {
   checkedSignalNumber,
   defaultSignalTerminates,
@@ -27,13 +26,18 @@ import {
   resetImageSignals,
   requestSignal,
 } from "./signals.js";
+import { DescriptorTable } from "../core/descriptors.js";
+import type { ResolvedExecutable } from "./registry.js";
 import {
-  DescriptorTable,
-  MAX_DESCRIPTOR,
-  OpenDescription,
-  type Descriptor,
-} from "../core/descriptors.js";
-import { ExecutableRegistry, type ResolvedExecutable } from "./registry.js";
+  checkInheritedDescriptor,
+  inheritSpawnDescriptors,
+  isMissingRecordError,
+  signalWord,
+  snapshot,
+  validFd,
+  type RootProcessOptions,
+  type SupervisorOptions,
+} from "./supervisor-helpers.js";
 import {
   ProcessTable,
   type ProcessJob,
@@ -62,7 +66,6 @@ import {
   checkedCgroup,
   ownCgroup,
   checkedProcessCwd,
-  snapshotSpawnWorker,
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type AdmittedSpawnReservation,
@@ -70,17 +73,16 @@ import {
   type ProcessKind,
   type LogicalProcessIdentity,
   type ChildExitEvent,
-  type ProcessContext,
   type ProcessLifecycle,
-  type CommandProcessContext,
   type ProcessExit,
-  type DescriptorBinding,
   type ProcessHandle,
   type SpawnRequest,
   type ExecRequest,
   type SpawnReservation,
   type SharedJobIdentity,
 } from "./types.js";
+
+export type { RootProcessOptions, SupervisorOptions };
 
 interface AccessRequest {
   result?: number;
@@ -89,113 +91,6 @@ interface AccessRequest {
 interface ProcessAccesses {
   next: number;
   requests: Map<number, AccessRequest>;
-}
-
-export interface SupervisorOptions extends ProcessRetirementOptions {
-  registry: ExecutableRegistry;
-  launch(context: ProcessContext): ProcessHandle | Promise<ProcessHandle>;
-  launchCommand?(context: CommandProcessContext): ProcessHandle | Promise<ProcessHandle>;
-  table?: ProcessTable;
-  /** The image owner joins its exact accepted adapter handle and native resources before release. */
-  stopImage?(pid: number, generation: number, active: () => boolean): Promise<void>;
-  /** Synchronous owner transition after full resolution, before irreversible signal reset. */
-  commitReplacement?(
-    pid: number,
-    generation: number,
-    resolved: ResolvedExecutable,
-  ): { rollback(): void } | undefined;
-  replacementFailed?(pid: number, error: unknown): void;
-  staleImage?(pid: number, generation: number): void;
-  /** Cleanup failures are diagnostics, never a reason to leave peers blocked or skip teardown. */
-  onError?(error: unknown): void;
-  /** Fails closed on new process admission once program rollback/uninstall leaves dirty state. */
-  assertProgramsCoherent?(): void;
-}
-export interface RootProcessOptions extends SpawnReservation {
-  /** Initial root cwd; omitted roots explicitly start at /. */
-  cwd?: string;
-  descriptors?: DescriptorTable;
-  foreground?: boolean;
-}
-function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
-  const word =
-    source instanceof TaggedCells || isInt32Array(source)
-      ? source
-      : new Int32Array(source ?? allocateSharedControl(4));
-  if (!isSharedArrayBuffer(word.buffer) || word.length !== 1)
-    throw new TypeError("signal word must be one shared int32");
-  return word;
-}
-function validFd(fd: number): boolean {
-  return Number.isInteger(fd) && fd >= 0 && fd <= MAX_DESCRIPTOR;
-}
-function snapshot(
-  spec: SpawnRequest,
-  selection: Pick<SpawnRequest, "job" | "jobLifetime">,
-): Readonly<SpawnRequest> {
-  // Own all mutable request data before returning to the guest's synchronous spawn call.
-  return {
-    executable: spec.executable,
-    processKind: checkedProcessKind(spec.processKind),
-    argv: spec.argv.slice(),
-    env: { ...spec.env },
-    cwd: checkedProcessCwd(spec.cwd),
-    job: selection.job,
-    ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
-    fds: spec.fds.map((binding) => ({ ...binding })),
-    ...snapshotSpawnWorker(spec.worker),
-  };
-}
-
-function checkInheritedDescriptor(table: DescriptorTable, fd: number): void {
-  const source = table.get(fd);
-  if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
-  if (source.resource.kind === "socket")
-    throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
-}
-
-function descriptorForProcess(
-  source: Descriptor,
-  pid: number,
-  revocations: Set<() => void>,
-): Descriptor {
-  const resource = source.resource;
-  if ((resource.kind !== "pipe" && resource.kind !== "terminal") || !resource.forProcess)
-    return source;
-  const owned = resource.forProcess(pid);
-  const target =
-    owned === resource
-      ? source
-      : {
-          ...source,
-          resource: owned,
-          description: new OpenDescription(owned, () => owned.close?.()),
-        };
-  if (owned.revoke) revocations.add(() => owned.revoke!());
-  return target;
-}
-
-function inheritSpawnDescriptors(
-  pid: number,
-  bindings: readonly DescriptorBinding[],
-  parentDescriptors: DescriptorTable,
-  descriptors: DescriptorTable,
-  revocations: Set<() => void>,
-): void {
-  const inherited = new Map<OpenDescription, Descriptor>();
-  for (const binding of bindings) {
-    const source = parentDescriptors.get(binding.parent)!;
-    let target = inherited.get(source.description);
-    if (!target) {
-      target = descriptorForProcess(source, pid, revocations);
-      inherited.set(source.description, target);
-    }
-    descriptors.inherit(binding.child, {
-      ...target,
-      rightsBase: source.rightsBase,
-      rightsInheriting: source.rightsInheriting,
-    });
-  }
 }
 
 /** Responsive control plane. launch must hand execution to a worker, never run a guest inline. */
@@ -216,7 +111,9 @@ export class ProcessSupervisor {
       disposed: () => this.disposed,
       recordKill: (record) => this.recordSignal(record, Signal.SIGKILL),
       releaseImage: (record, onError) => {
-        this.revokeImage(record.image);
+        this.revokeImage(record.image, (error) => {
+          record.revocationFailure ??= { error };
+        });
         this.disposeDescriptors(record.image.descriptors, onError);
       },
       jobIsEmpty: (job) => this.jobIsEmpty(job, true),
@@ -1128,9 +1025,9 @@ export class ProcessSupervisor {
       // their row; later intents cannot pass their final image-admission check.
       if (this.retirement.hasProcessSibling(record.pid))
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
-      const signal = resetImageSignals(record.signalState, record.interrupt);
-      // The reset commits the exec: a later cancellation must not reopen source admission.
+      // Irrevocable: once exec-commit begins, cancellation must not reopen source admission.
       replacement.admission = undefined;
+      const signal = await this.commitExecSignals(record, replacement.image.generation);
       if (signal) this.defaultSignal(record.pid, signal);
       active();
       replacement.image.phase = "retiring";
@@ -1139,6 +1036,17 @@ export class ProcessSupervisor {
     } catch (error) {
       await replacement.cancel(error);
       this.adoptReplacementOutcome(record);
+    }
+  }
+  private async commitExecSignals(record: ProcessRecord, generation: number): Promise<number> {
+    if (!this.options.commitExec)
+      return resetImageSignals(record.signalState, record.interrupt, record);
+    try {
+      return await this.options.commitExec(record.pid, generation);
+    } catch (error) {
+      // Lost acknowledgement: keep the image fence closed and end the process via SIGKILL.
+      if (!readOutcome(record.outcome)) this.recordKill(record);
+      throw error;
     }
   }
   private adoptReplacementOutcome(record: ProcessRecord): void {
@@ -1233,10 +1141,10 @@ export class ProcessSupervisor {
       image.revocations.delete(hook);
     };
   }
-  private revokeImage(image: ProcessImage): void {
+  private revokeImage(image: ProcessImage, onError?: (error: unknown) => void): void {
     const hooks = Array.from(image.revocations);
     image.revocations.clear();
-    for (const hook of hooks) this.safely(hook);
+    for (const hook of hooks) this.safely(hook, onError);
   }
   private launchExecutable(
     context: ProcessLifecycle,
@@ -1313,29 +1221,41 @@ export class ProcessSupervisor {
       return;
     }
     if (record.result) return;
+    if (
+      sig !== Signal.SIGKILL &&
+      record.outcome instanceof OutcomeCell &&
+      this.options.deliverSignal
+    )
+      return this.options.deliverSignal(pid, sig);
     this.recordSignal(record, sig);
     if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
       this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
   }
-  /** Observe a request already published by a synchronous guest stub. Never redeliver a
+  /** Observe a request already published by the owner or guest. Never redeliver a
    * catchable interrupt the guest may have consumed before this host notification arrived.
    */
-  observeSignal(pid: number, signal: number): void {
+  observeSignal(pid: number, signal: number, onRevocationFailure?: (error: unknown) => void): void {
     checkedSignalNumber(signal);
     const record = this.table.require(pid);
-    if (record.result) return;
-    const requested = controlLoad(record.requestedSignal, 0);
-    if (requested === Signal.SIGKILL) this.recordSignal(record, Signal.SIGKILL);
-    else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
-    if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
-      this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
+    if (!record.result) {
+      const requested = controlLoad(record.requestedSignal, 0);
+      if (requested === Signal.SIGKILL) this.recordKill(record);
+      else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
+      if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
+        this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
+    }
+    if (record.revocationFailure && onRevocationFailure)
+      onRevocationFailure(record.revocationFailure.error);
   }
+  private recordKill(record: ProcessRecord): void {
+    this.recordSignal(record, Signal.SIGKILL);
+  }
+  /** Direct SIGKILL, or non-owner fallback for standalone/Node records without a process owner. */
   private recordSignal(record: ProcessRecord, signal: number): void {
     if (record.result) return;
     const delivery = requestSignal(record, signal);
-    if (delivery.action === "default" || delivery.action === "handled") {
+    if (delivery.action === "default" || delivery.action === "handled")
       record.signal = controlLoad(record.requestedSignal, 0);
-    }
     if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
       record.signal = Signal.SIGKILL;
   }
@@ -1370,34 +1290,30 @@ export class ProcessSupervisor {
     }
     // New background jobs are independent, even when their parent belongs to this job.
     const targets = Array.from(job.members, (pid) => this.table.require(pid));
-    // Record every target before callbacks: a dying process cannot spawn through an as-yet
-    // unmarked sibling, or replace that sibling's SIGKILL with a handled exit.
-    for (const record of targets) {
-      try {
-        this.recordSignal(record, sig);
-      } catch (error) {
-        if (
-          !(error instanceof ProcessError) ||
-          (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-        )
-          throw error;
-      }
+    const directoryBacked =
+      job.shared || targets.some((record) => record.outcome instanceof OutcomeCell);
+    if (!this.disposed && directoryBacked && this.options.deliverJobSignal)
+      return this.options.deliverJobSignal(jobId, sig);
+    for (const record of targets) this.recordJobTarget(record, sig);
+    for (const record of targets) this.finishJobTarget(record);
+  }
+  private recordJobTarget(record: ProcessRecord, signal: number): void {
+    try {
+      this.recordSignal(record, signal);
+    } catch (error) {
+      if (!isMissingRecordError(error)) throw error;
     }
-    for (const record of targets) {
-      try {
-        if (
-          this.table.get(record.pid) === record &&
-          (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
-        ) {
-          this.retirement.finish(record.pid, { kind: "signaled", code: Signal.SIGKILL });
-        }
-      } catch (error) {
-        if (
-          !(error instanceof ProcessError) ||
-          (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.CHILD)
-        )
-          throw error;
+  }
+  private finishJobTarget(record: ProcessRecord): void {
+    try {
+      if (
+        this.table.get(record.pid) === record &&
+        (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
+      ) {
+        this.retirement.finish(record.pid, { kind: "signaled", code: Signal.SIGKILL });
       }
+    } catch (error) {
+      if (!isMissingRecordError(error)) throw error;
     }
   }
   /** Observation for readiness polling; only wait/reap consumes a child. */
@@ -1494,7 +1410,7 @@ export class ProcessSupervisor {
       (job) => job.jobLifetime === "caller-fatal",
     );
     const drained = retained ? records.map((record) => this.waitRecordRetirement(record)) : [];
-    for (const record of records) this.recordSignal(record, Signal.SIGKILL);
+    for (const record of records) this.recordKill(record);
     for (const record of records) {
       if (this.table.get(record.pid) === record) {
         this.retirement.finish(record.pid, { kind: "signaled", code: Signal.SIGKILL });
@@ -1537,10 +1453,11 @@ export class ProcessSupervisor {
       else this.report(error);
     }
   }
-  private safely(operation: () => void): void {
+  private safely(operation: () => void, onError?: (error: unknown) => void): void {
     try {
       operation();
     } catch (error) {
+      onError?.(error);
       this.report(error);
     }
   }

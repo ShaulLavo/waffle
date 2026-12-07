@@ -50,7 +50,7 @@ async function sendSignals(context: HostCommandContext, plan: SignalPlan): Promi
   let sent = 0;
   for (const pid of plan.pids) {
     context.abort.throwIfAborted();
-    const result = context.signals.send(pid, plan.signal);
+    const result = await context.signals.send(pid, plan.signal);
     if (result === "sent") {
       sent++;
       continue;
