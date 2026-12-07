@@ -1,5 +1,5 @@
 diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
-index fce2ac5..2fd0d6c 100644
+index 5bd0e28..24ea7b7 100644
 --- c/libc-bottom-half/CMakeLists.txt
 +++ i/libc-bottom-half/CMakeLists.txt
 @@ -148,6 +148,9 @@ if (WASI STREQUAL "p1")
@@ -13,7 +13,7 @@ index fce2ac5..2fd0d6c 100644
  else()
    list(APPEND bottom_half_sources
 diff --git c/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
-index 8fc9cdc..34450df 100644
+index 4e0d3ea..c6e9342 100644
 --- c/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
 +++ i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
 @@ -33,7 +33,29 @@ static_assert(O_EXCL >> 12 == __WASI_OFLAGS_EXCL, "Value mismatch");
@@ -146,7 +146,7 @@ index 3c35470..c562f63 100644
 +}
 +#endif
 diff --git c/libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h i/libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h
-index c55075f..44f7025 100644
+index c55075f..851b657 100644
 --- c/libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h
 +++ i/libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h
 @@ -10,6 +10,9 @@
@@ -159,13 +159,13 @@ index c55075f..44f7025 100644
  
  static_assert(S_ISBLK(S_IFBLK), "Value mismatch");
  static_assert(S_ISCHR(S_IFCHR), "Value mismatch");
-@@ -65,6 +68,19 @@ static inline void to_public_stat(const __wasi_filestat_t *in,
+@@ -65,6 +68,23 @@ static inline void to_public_stat(const __wasi_filestat_t *in,
         break;
     }
  }
 +
-+// Waffle: the Preview 1 fields, then the inode's permission bits and owner when
-+// the filesystem records them.
++// Waffle: the Preview 1 fields, then the inode's permission bits, owner, and
++// 512-byte block count when the filesystem records them.
 +static inline void to_public_stat_ext(const __waffle_filestat_ext_t *in,
 +                                      struct stat *out) {
 +  to_public_stat(&in->stat, out);
@@ -175,12 +175,48 @@ index c55075f..44f7025 100644
 +    out->st_uid = in->uid;
 +    out->st_gid = in->gid;
 +  }
++  if ((in->flags & __WAFFLE_FILESTAT_EXT_BLOCKS) != 0) {
++    out->st_blocks = (blkcnt_t)in->blocks;
++    out->st_blksize = 4096;
++  }
 +}
  #elif defined(__wasip2__) || defined(__wasip3__)
  #ifdef __wasip3__
  typedef filesystem_instant_t filesystem_datetime_t;
+diff --git c/libc-bottom-half/cloudlibc/src/libc/unistd/faccessat.c i/libc-bottom-half/cloudlibc/src/libc/unistd/faccessat.c
+index fe8cfbb..ab2b1bf 100644
+--- c/libc-bottom-half/cloudlibc/src/libc/unistd/faccessat.c
++++ i/libc-bottom-half/cloudlibc/src/libc/unistd/faccessat.c
+@@ -7,6 +7,9 @@
+ #include <fcntl.h>
+ #include <string.h>
+ #include <unistd.h>
++#ifdef __wasip1__
++#include <wasi/waffle_posix.h>
++#endif
+ 
+ #ifndef __wasip1__
+ #include <stddefer.h>
+@@ -25,6 +28,17 @@ int __wasilibc_nocwd_faccessat(int fd, const char *path, int amode, int flag) {
+ #if defined(__wasip1__)
+   // Check for target file existence and obtain the file type.
+   __wasi_lookupflags_t lookup_flags = __WASI_LOOKUPFLAGS_SYMLINK_FOLLOW;
++  // Waffle: check effective inode permissions and mount flags in the kernel.
++  if (__waffle_path_access_hook) {
++    __wasi_errno_t error =
++        __waffle_path_access_hook(fd, path, (uint32_t)amode, lookup_flags);
++    if (error == 0)
++      return 0;
++    if (error != __WASI_ERRNO_NOSYS) {
++      errno = error;
++      return -1;
++    }
++  }
+   __wasi_filestat_t file;
+   __wasi_errno_t error =
+       __wasi_path_filestat_get(fd, lookup_flags, path, &file);
 diff --git c/libc-bottom-half/crt/waffle-command-cwd.c i/libc-bottom-half/crt/waffle-command-cwd.c
-index fa46639..1b7c3d7 100644
+index d5e744a..d260e3a 100644
 --- c/libc-bottom-half/crt/waffle-command-cwd.c
 +++ i/libc-bottom-half/crt/waffle-command-cwd.c
 @@ -4,8 +4,12 @@
@@ -196,7 +232,7 @@ index fa46639..1b7c3d7 100644
  
  __attribute__((import_module("runtime_proc"), import_name("cwd")))
  extern int32_t __waffle_runtime_proc_cwd(char *buf, uint32_t capacity);
-@@ -96,3 +100,79 @@ __attribute__((noinline)) void __waffle_init_command_cwd(void) {
+@@ -96,3 +100,90 @@ __attribute__((noinline)) void __waffle_init_command_cwd(void) {
  // the signal imports stay only when the program reaches abort() or a signal call.
  extern void __waffle_abort(void);
  __attribute__((__visibility__("hidden"))) void (*const __waffle_abort_link)(void) = __waffle_abort;
@@ -219,12 +255,17 @@ index fa46639..1b7c3d7 100644
 +__waffle_runtime_fs_path_create_directory_mode(uint32_t fd, const char *path,
 +                                               uint32_t path_len, uint32_t mode);
 +
-+__attribute__((import_module("runtime_fs"), import_name("fd_filestat_get_ext"))) extern uint32_t
-+__waffle_runtime_fs_fd_filestat_get_ext(uint32_t fd, __waffle_filestat_ext_t *out);
++__attribute__((import_module("runtime_fs"), import_name("fd_filestat_ext"))) extern uint32_t
++__waffle_runtime_fs_fd_filestat_ext(uint32_t fd, __waffle_filestat_ext_t *out, uint32_t out_len);
 +
-+__attribute__((import_module("runtime_fs"), import_name("path_filestat_get_ext"))) extern uint32_t
-+__waffle_runtime_fs_path_filestat_get_ext(uint32_t fd, uint32_t flags, const char *path,
-+                                          uint32_t path_len, __waffle_filestat_ext_t *out);
++__attribute__((import_module("runtime_fs"), import_name("path_filestat_ext"))) extern uint32_t
++__waffle_runtime_fs_path_filestat_ext(uint32_t fd, uint32_t flags, const char *path,
++                                      uint32_t path_len, __waffle_filestat_ext_t *out,
++                                      uint32_t out_len);
++
++__attribute__((import_module("runtime_fs"), import_name("path_access"))) extern uint32_t
++__waffle_runtime_fs_path_access(uint32_t fd, const char *path, uint32_t path_len, uint32_t amode,
++                                uint32_t flags);
 +
 +__attribute__((import_module("runtime_fs"), import_name("fd_filestat_set_mode"))) extern uint32_t
 +__waffle_runtime_fs_fd_filestat_set_mode(uint32_t fd, uint32_t mode);
@@ -233,7 +274,7 @@ index fa46639..1b7c3d7 100644
 +__waffle_runtime_fs_path_filestat_set_mode(uint32_t fd, const char *path, uint32_t path_len,
 +                                           uint32_t flags, uint32_t mode);
 +
-+_Static_assert(sizeof(__waffle_filestat_ext_t) == 80, "runtime_fs extended filestat is 80 bytes");
++_Static_assert(sizeof(__waffle_filestat_ext_t) == 88, "runtime_fs extended filestat is 88 bytes");
 +
 +__wasi_errno_t __waffle_umask_hook(uint32_t mask, uint32_t *previous) {
 +  return (__wasi_errno_t)__waffle_runtime_fs_umask(mask, previous);
@@ -257,14 +298,14 @@ index fa46639..1b7c3d7 100644
 +}
 +
 +__wasi_errno_t __waffle_fd_filestat_get_hook(__wasi_fd_t fd, __waffle_filestat_ext_t *out) {
-+  return (__wasi_errno_t)__waffle_runtime_fs_fd_filestat_get_ext(fd, out);
++  return (__wasi_errno_t)__waffle_runtime_fs_fd_filestat_ext(fd, out, (uint32_t)sizeof(*out));
 +}
 +
 +__wasi_errno_t __waffle_path_filestat_get_hook(__wasi_fd_t fd, __wasi_lookupflags_t flags,
 +                                               const char *path,
 +                                               __waffle_filestat_ext_t *out) {
-+  return (__wasi_errno_t)__waffle_runtime_fs_path_filestat_get_ext(
-+      fd, flags, path, (uint32_t)strlen(path), out);
++  return (__wasi_errno_t)__waffle_runtime_fs_path_filestat_ext(
++      fd, flags, path, (uint32_t)strlen(path), out, (uint32_t)sizeof(*out));
 +}
 +
 +__wasi_errno_t __waffle_fd_filestat_set_mode_hook(__wasi_fd_t fd, uint32_t mode) {
@@ -276,12 +317,18 @@ index fa46639..1b7c3d7 100644
 +  return (__wasi_errno_t)__waffle_runtime_fs_path_filestat_set_mode(
 +      fd, path, (uint32_t)strlen(path), flags, mode);
 +}
++
++__wasi_errno_t __waffle_path_access_hook(__wasi_fd_t fd, const char *path, uint32_t amode,
++                                         __wasi_lookupflags_t flags) {
++  return (__wasi_errno_t)__waffle_runtime_fs_path_access(
++      fd, path, (uint32_t)strlen(path), amode, flags);
++}
 diff --git c/libc-bottom-half/headers/private/wasi/waffle_posix.h i/libc-bottom-half/headers/private/wasi/waffle_posix.h
 new file mode 100644
-index 0000000..6ea4cfb
+index 0000000..2a120a7
 --- /dev/null
 +++ i/libc-bottom-half/headers/private/wasi/waffle_posix.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,69 @@
 +#ifndef __wasi_waffle_posix_h
 +#define __wasi_waffle_posix_h
 +
@@ -297,17 +344,19 @@ index 0000000..6ea4cfb
 +#define __WAFFLE_PRINCIPAL_GID 1000
 +#define __WAFFLE_PRINCIPAL_NAME "user"
 +
-+// runtime_fs's extended filestat: the Preview 1 record, then the inode's mode
-+// and owner when the flags say the filesystem records them.
++// runtime_fs's extended filestat: the Preview 1 record, then the inode's mode,
++// owner, and 512-byte block count when the flags say the filesystem records them.
 +typedef struct __waffle_filestat_ext {
 +  __wasi_filestat_t stat;
 +  uint32_t flags;
 +  uint32_t mode;
 +  uint32_t uid;
 +  uint32_t gid;
++  uint64_t blocks;
 +} __waffle_filestat_ext_t;
 +#define __WAFFLE_FILESTAT_EXT_MODE 1u
 +#define __WAFFLE_FILESTAT_EXT_OWNER 2u
++#define __WAFFLE_FILESTAT_EXT_BLOCKS 4u
 +
 +// The Waffle profile's hooks. waffle-command-cwd.o defines each over a
 +// runtime_fs import; a plain link leaves them null and imports nothing new.
@@ -338,6 +387,9 @@ index 0000000..6ea4cfb
 +__WAFFLE_HOOK extern __wasi_errno_t
 +__waffle_path_filestat_set_mode_hook(__wasi_fd_t fd, __wasi_lookupflags_t flags,
 +                                     const char *path, uint32_t mode);
++__WAFFLE_HOOK extern __wasi_errno_t
++__waffle_path_access_hook(__wasi_fd_t fd, const char *path, uint32_t amode,
++                          __wasi_lookupflags_t flags);
 +
 +int __waffle_chmod(const char *path, mode_t mode, int flag);
 +int __waffle_nocwd_fchmodat(int dirfd, const char *path, mode_t mode, int flag);
@@ -718,7 +770,7 @@ index 0000000..701397f
 +  return 022;
 +}
 diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
-index b74da3a..5ea8833 100644
+index 659220c..b179a29 100644
 --- c/libc-top-half/CMakeLists.txt
 +++ i/libc-top-half/CMakeLists.txt
 @@ -99,8 +99,6 @@ list(REMOVE_ITEM globbed_headers
@@ -803,7 +855,7 @@ index 8ada6f6..ec39315 100644
  #ifdef __wasilibc_unmodified_upstream /* WASI has no fifo */
  int mkfifo(const char *, mode_t);
 diff --git c/libc-top-half/musl/include/unistd.h i/libc-top-half/musl/include/unistd.h
-index 21892cf..f3793d3 100644
+index 4dfc461..3dee06b 100644
 --- c/libc-top-half/musl/include/unistd.h
 +++ i/libc-top-half/musl/include/unistd.h
 @@ -166,11 +166,11 @@ pid_t tcgetpgrp(int);

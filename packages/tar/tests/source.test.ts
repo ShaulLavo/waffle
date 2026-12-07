@@ -207,7 +207,7 @@ test(
       [],
       "tar's runtime_fs imports must all come from the shared libc profile",
     );
-    for (const name of ["umask", "path_open_mode", "fd_filestat_get_ext", "fd_filestat_set_mode"]) {
+    for (const name of ["umask", "path_open_mode", "fd_filestat_ext", "fd_filestat_set_mode"]) {
       assert.ok(runtimeFsImports.includes(name), `tar must import runtime_fs.${name}`);
     }
   },

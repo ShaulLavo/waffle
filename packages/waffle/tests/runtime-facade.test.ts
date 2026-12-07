@@ -881,7 +881,7 @@ test("compiled program loaders release their owned source while registration sta
 // The thread route serves Preview 1 and wasi.thread-spawn only; the libc profile is not on it yet.
 for (const [module, name, params] of [
   ["runtime_fs", "umask", [0x7f, 0x7f]],
-  ["runtime_fs", "fd_filestat_get_ext", [0x7f, 0x7f]],
+  ["runtime_fs", "fd_filestat_ext", [0x7f, 0x7f, 0x7f]],
   ["runtime_proc", "cwd", [0x7f, 0x7f]],
 ] as const) {
   test(`ordinary admission refuses a threaded program importing ${module}.${name}`, async () => {

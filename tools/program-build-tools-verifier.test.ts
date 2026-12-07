@@ -449,3 +449,26 @@ test("runtime_proc verification keeps stock guests import-free and requires the 
     );
   });
 });
+
+for (const retiredName of ["fd_filestat_get_ext", "path_filestat_get_ext"] as const) {
+  test(`verifiers reject retired runtime_fs.${retiredName} in final artifacts`, () => {
+    fixture((path, sdk) => {
+      const bytes = new Uint8Array(
+        [0, 97, 115, 109, 1, 0, 0, 0].concat(
+          section(1, [1, 0x60, 0, 0]),
+          section(2, [1].concat(text("runtime_fs"), text(retiredName), [0, 0])),
+          section(5, [1, 1, 1].concat(integer(4096))),
+        ),
+      );
+      assert.ok(WebAssembly.validate(bytes), "retired-import fixture must be valid Wasm");
+      writeFileSync(path, bytes);
+      const pattern = new RegExp(`retired runtime_fs\\.${retiredName}`);
+      assert.throws(() => verifyWasiGuest(path, { sdk }), pattern);
+      assert.throws(
+        () => verifyWasiGuest(path, { sdk, commandCwd: "none", runtimeProc: "none" }),
+        pattern,
+      );
+      assert.throws(() => verifyStandaloneWasiModule(path), pattern);
+    });
+  });
+}

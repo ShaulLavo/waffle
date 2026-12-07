@@ -81,5 +81,5 @@
     "bun-wasm",
     "esbuild"
   ],
-  "waffleHostInterface": 4
+  "waffleHostInterface": 5
 }

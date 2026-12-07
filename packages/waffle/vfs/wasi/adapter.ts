@@ -518,6 +518,23 @@ export class VfsWasiFileSystem implements FileSystem {
     return permissionsFor(st.kind, st.mode ?? 0o644);
   }
 
+  access(
+    directory: FileHandle,
+    path: string,
+    amode: number,
+    follow = true,
+    rooted = false,
+  ): { readonly errno: number; readonly isDirectory?: boolean } {
+    if (path.startsWith("/")) return { errno: 63 };
+    if (!canonical(path)) return { errno: 28 };
+    if (!Number.isInteger(amode) || (amode & ~7) !== 0) return { errno: 28 };
+    const dirFd = this.requireDirFd(directory);
+    if (dirFd === null) return { errno: 8 };
+    const result = this.client.accessAtSync(dirFd, encodePathBytes(path), amode, follow, rooted);
+    if (result.errno !== 0) return { errno: posixToWasiErrno(result.errno) };
+    return { errno: 0, isDirectory: result.isDirectory };
+  }
+
   setMode(handle: FileHandle, mode: number): number {
     if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) return 28;
     const rec = this.handles.get(handle);

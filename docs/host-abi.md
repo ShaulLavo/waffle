@@ -12,7 +12,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 `bun run check:owners` fails when this index and the host's import tables differ.
 
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `pty_open`, `pty_resize`, `pty_size`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
-- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_get_ext`, `fd_filestat_get_ext`, `path_open_mode`, `path_create_directory_mode`, `umask`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 
 ## Host filesystem writes
@@ -1432,6 +1432,8 @@ query.
 Consumers pin the exact runtime build in their dependency and lockfile. Host compatibility is a separate package-metadata check, not a comparison of package versions or build identities.
 
 The native-return execution-observation contract requires `waffleHostInterface` 2.
+The 88-byte length-checked extended filestat cutover (`fd_filestat_ext`, `path_filestat_ext`,
+removing the 80-byte `*_get_ext` imports) and `path_access` require `waffleHostInterface` 5.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
@@ -1580,9 +1582,11 @@ runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
 runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u32, oflags: u32,
   rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
 runtime_fs.path_create_directory_mode(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
-runtime_fs.fd_filestat_get_ext(fd: u32, buf_ptr: u32) -> errno
-runtime_fs.path_filestat_get_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_len: u32,
-  buf_ptr: u32) -> errno
+runtime_fs.fd_filestat_ext(fd: u32, buf_ptr: u32, buf_len: u32) -> errno
+runtime_fs.path_filestat_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_len: u32,
+  buf_ptr: u32, buf_len: u32) -> errno
+runtime_fs.path_access(dirfd: u32, path_ptr: u32, path_len: u32, amode: u32,
+  lookupflags: u32) -> errno
 ```
 
 The filesystem kernel keeps one live umask per process. `umask` replaces it with `mask & 0777`
@@ -1609,20 +1613,37 @@ directories, and the umask applies to them. A program linked without the profile
 creates private files and directories: `mkstemp` and `mkdtemp` get `0600` and `0700` or less,
 never more.
 
-The extended filestat is 80 bytes: the 64-byte Preview 1 record, then four little-endian u32
-words. Preview 1's own record and its padding are unchanged.
+The extended filestat is 88 bytes: the 64-byte Preview 1 record, four little-endian u32 words,
+and a little-endian u64 512-byte block count. Preview 1's own record and its padding are
+unchanged. `fd_filestat_ext` and `path_filestat_ext` require `buf_len == 88`; any other length
+returns `EINVAL` without writing any destination byte.
 
-| Offset | Field    | Meaning                                              |
-| ------ | -------- | ---------------------------------------------------- |
-| 0      | filestat | The Preview 1 record                                 |
-| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set |
-| 68     | mode     | Permission, set-id and sticky bits (`07777`)         |
-| 72     | uid      | The inode's owner                                    |
-| 76     | gid      | The inode's group                                    |
+| Offset | Field    | Meaning                                                                                  |
+| ------ | -------- | ---------------------------------------------------------------------------------------- |
+| 0      | filestat | The Preview 1 record                                                                     |
+| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set             |
+| 68     | mode     | Permission, set-id and sticky bits (`07777`)                                             |
+| 72     | uid      | The inode's owner                                                                        |
+| 76     | gid      | The inode's group                                                                        |
+| 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
 
-A descriptor with no inode, such as a pipe, terminal stream or socket, reports flags zero and
-zero words. The rights, lookup flags and errors are those of `fd_filestat_get` and
-`path_filestat_get`.
+Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
+regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
+stream or socket, reports flags zero and zero words. The rights, lookup flags and errors are those
+of `fd_filestat_get` and `path_filestat_get`.
+
+`path_access` checks effective permissions (`F_OK` 0, `X_OK` 1, `W_OK` 2, `R_OK` 4) on a relative
+pathname from `dirfd` in one VFS call. `dirfd` must be an open directory with
+`RIGHT_PATH_FILESTAT_GET`; `amode` outside `0..7` or `lookupflags` outside `0..1` returns `EINVAL`.
+When the underlying filesystem does not implement `access`, `path_access` returns `ENOSYS`.
+Inside VFS, `F_OK` verifies existence and ancestor search permissions, and `R_OK`/`W_OK`/`X_OK`
+check the target inode's mode bits and resolved mount flags (`W_OK` on a read-only mount returns
+`EROFS`). Only when VFS returns `ENOENT` does the adapter check virtual `/etc/machine-id`
+(`F_OK`/`R_OK` allowed, `W_OK` returns `EROFS`, `X_OK` returns `EACCES`). On success, `dirfd`'s
+inheriting rights are checked (`RIGHT_FD_READDIR` for directories and `RIGHT_FD_READ` for
+non-directories on `R_OK`, `RIGHT_FD_WRITE` on `W_OK`, returning `EACCES` when absent). Because
+VFS runs before inheriting-rights attenuation, a read-only mount still reports `EROFS` even when
+`RIGHT_FD_WRITE` is absent.
 
 ## Threaded program imports
 

@@ -667,6 +667,49 @@ static void case_flock(void) {
   check(unlink(path) == 0, "unlink lock file");
 }
 
+static volatile sig_atomic_t self_kill_count;
+
+static void on_self_kill(int sig) {
+  (void)sig;
+  self_kill_count++;
+}
+
+static void case_self_kill(void) {
+  say("self-kill signal delivery\n");
+  self_kill_count = 0;
+  struct sigaction action, old;
+  memset(&action, 0, sizeof action);
+  action.sa_handler = on_self_kill;
+  sigemptyset(&action.sa_mask);
+  check(sigaction(SIGUSR1, &action, &old) == 0, "sigaction SIGUSR1");
+
+  // Signal 0 probes without dispatching.
+  check(kill(getpid(), 0) == 0, "kill(self, 0)");
+  say("  probe count: %d\n", (int)self_kill_count);
+
+  // Unblocked handled self-kill invokes the handler before kill returns.
+  check(kill(getpid(), SIGUSR1) == 0, "kill(self, SIGUSR1)");
+  say("  immediate handled count: %d\n", (int)self_kill_count);
+
+  // Blocked self-kill stays pending until unblocked, then delivers before sigprocmask returns.
+  sigset_t set, pend;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  check(sigprocmask(SIG_BLOCK, &set, NULL) == 0, "block SIGUSR1");
+  check(kill(getpid(), SIGUSR1) == 0, "blocked kill(self, SIGUSR1)");
+  check(sigpending(&pend) == 0, "sigpending");
+  say("  blocked count: %d, pending: %d\n", (int)self_kill_count,
+      sigismember(&pend, SIGUSR1));
+  check(kill(getpid(), 0) == 0, "blocked kill(self, 0)");
+  say("  blocked probe count: %d\n", (int)self_kill_count);
+  check(sigprocmask(SIG_UNBLOCK, &set, NULL) == 0, "unblock SIGUSR1");
+  check(sigpending(&pend) == 0, "sigpending after unblock");
+  say("  unblocked count: %d, pending: %d\n", (int)self_kill_count,
+      sigismember(&pend, SIGUSR1));
+
+  check(sigaction(SIGUSR1, &old, NULL) == 0, "restore SIGUSR1");
+}
+
 #ifdef __wasi__
 // Waffle's documented limits. Linux accepts these calls, so they print nothing and are not
 // compared with native output; a mismatch fails the run through check().
@@ -683,9 +726,13 @@ static void check_waffle_limits(void) {
   errno = 0;
   check(waitpid(0, &status, WNOHANG) == -1 && errno == ENOTSUP, "waitpid(0) is ENOTSUP");
   errno = 0;
-  check(kill(0, 0) == -1 && errno == ENOTSUP, "kill(0) is ENOTSUP");
+  check(kill(0, 0) == -1 && errno == ENOTSUP, "kill(0, 0) is ENOTSUP");
   errno = 0;
-  check(kill(-1, 0) == -1 && errno == ENOTSUP, "kill(-1) is ENOTSUP");
+  check(kill(-1, 0) == -1 && errno == ENOTSUP, "kill(-1, 0) is ENOTSUP");
+  errno = 0;
+  check(kill(0, SIGUSR1) == -1 && errno == ENOTSUP, "kill(0, SIGUSR1) is ENOTSUP");
+  errno = 0;
+  check(kill(-1, SIGUSR1) == -1 && errno == ENOTSUP, "kill(-1, SIGUSR1) is ENOTSUP");
 }
 #endif
 
@@ -708,6 +755,7 @@ int main(int argc, char **argv) {
   case_eintr();
   case_record_locks();
   case_flock();
+  case_self_kill();
 #ifdef __wasi__
   check_waffle_limits();
 #endif
