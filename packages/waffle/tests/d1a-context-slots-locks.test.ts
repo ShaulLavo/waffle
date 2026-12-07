@@ -638,10 +638,10 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       pinRegistry,
       onLastRef: (drop) => drops.push(drop),
     });
+    const pinWords = makePinBuffer(2);
+    const unregister = pinRegistry.register(70, pinWords, 0);
     try {
       const slots = makeSlotTable(16);
-      const pinWords = makePinBuffer(2);
-      const unregister = pinRegistry.register(70, pinWords, 0);
       const parent = env.processTable.createProcess({ pid: 70, taskPid: 700 });
       const child = env.processTable.createProcess({
         pid: 71,
@@ -774,8 +774,8 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(exitJoinedKeyDone).toBe(true);
       expect(drops).toHaveLength(2);
       expect(drops[1]?.endpointId).toBe(304);
-      unregister();
     } finally {
+      unregister();
       await env.dispose();
     }
   });
