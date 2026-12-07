@@ -729,11 +729,13 @@ requires a token for uncached CI release requests, and saves cache snapshots onl
 after the completed asset inventory grows. The bootstrap restores setup-bun's
 `bunx` symlink and safely recreates it when a job provisions Bun again.
 The inventory hashes original-URL keys, not temporary signed URLs or credentials.
-Warm jobs restore the same snapshot without saving a duplicate. Local non-CI use
-retains unauthenticated fetching. Binaryen 133, sccache 0.19.0, wasi-sdk 34,
-jq 1.8.2, Wasmtime 49.0.3, Bun 1.4.4, the original Node selectors,
-relay image archives, and program publication inputs use this transport.
-Existing checksums and executable checks remain in their callers.
+Warm jobs restore the same snapshot without saving a duplicate. Local non-CI use retains unauthenticated fetching. Binaryen 133, sccache 0.19.0,
+wasi-sdk 34, jq 1.8.2, Wasmtime 49.0.3, Bun 1.4.4, the original Node selectors,
+relay image archives, program publication inputs, and `@shaulavo/standards`'s
+pinned `structure-lint` 0.1.2, `actionlint` 1.7.12, and `cccc` 1.10.2 archives
+(pre-populated into the standards archive cache by `tools/ci-standards-tools.ts`)
+use this transport. Existing checksums and executable checks remain in their
+callers.
 
 `tools/ci-release-cache.ts`, the Wasmtime action, and the coverage tests are
 original Waffle adapters. `test:ci` loads the transport and coverage tests through

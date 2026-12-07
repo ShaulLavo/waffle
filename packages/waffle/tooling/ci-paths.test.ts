@@ -1,6 +1,6 @@
 import { Glob, YAML } from "bun";
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,6 +22,7 @@ const programsJob = record(jobs.programs);
 const browserParallelJob = record(jobs["browser-parallel"]);
 const browserWebkitJob = record(jobs["browser-webkit"]);
 const gate = record(jobs.gate);
+const publishReport = record(jobs["publish-report"]);
 const relayServer = record(jobs["relay-server"]);
 const sharedArtifacts = record(jobs.artifacts);
 const packageTestsStepName = "Run package tests";
@@ -32,6 +33,7 @@ if (!Array.isArray(browserParallelJob.steps)) throw new Error("expected browser-
 if (!Array.isArray(browserWebkitJob.steps)) throw new Error("expected browser-webkit steps");
 if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
 if (!Array.isArray(gate.steps)) throw new Error("expected gate steps");
+if (!Array.isArray(publishReport.steps)) throw new Error("expected publish-report steps");
 const artifactSteps = sharedArtifacts.steps.map(record);
 const coreSteps = core.steps.map(record);
 const programsSteps = programsJob.steps.map(record);
@@ -39,6 +41,7 @@ const browserParallelSteps = browserParallelJob.steps.map(record);
 const browserWebkitSteps = browserWebkitJob.steps.map(record);
 const serverSteps = relayServer.steps.map(record);
 const gateSteps = gate.steps.map(record);
+const publishReportSteps = publishReport.steps.map(record);
 const paths = artifactSteps.find((step) => step.id === "paths");
 const select = artifactSteps.find((step) => step.id === "select");
 const filters = record(YAML.parse(String(record(paths?.with).filters)));
@@ -67,6 +70,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     "browser-webkit",
     "relay-server",
     "gate",
+    "publish-report",
   ]);
   for (const job of [
     sharedArtifacts,
@@ -76,6 +80,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     browserWebkitJob,
     relayServer,
     gate,
+    publishReport,
   ])
     expect(job["runs-on"]).toBe("ubuntu-24.04");
   expect(sharedArtifacts.needs).toBeUndefined();
@@ -252,6 +257,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     ["browser-webkit", browserWebkitSteps],
     ["relay-server", serverSteps],
     ["gate", gateSteps],
+    ["publish-report", publishReportSteps],
   ] as const) {
     expect(
       steps.filter((step) => step.uses === "dorny/paths-filter@v3"),
@@ -266,6 +272,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
   expect(browserWebkitSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(serverSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(gateSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
+  expect(publishReportSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(paths?.["continue-on-error"]).toBe(true);
   expect(artifactSteps.indexOf(record(paths))).toBeLessThan(artifactSteps.indexOf(record(select)));
   expect(Array.isArray(filters.git_browser)).toBe(true);
@@ -2090,4 +2097,154 @@ test("a docs-only change skips the relay binary, programs, browser and relay-ser
   expect(docsSelection.browser_or_git).toBe("false");
   expect(docsSelection.libc_or_browser).toBe("false");
   expect(docsSelection.relay_server).toBe("false");
+});
+
+test("CI keeps reporting advisory, confines PR-write tokens to publish-report, and derives verdict from Complete CI gate", () => {
+  expect(record(core.permissions)).toEqual({ contents: "read" });
+  expect(record(core.permissions)["pull-requests"]).toBeUndefined();
+
+  const recordSite = coreSteps.find((step) => step.name === "Record site typecheck in CI report");
+  expect(recordSite?.["continue-on-error"]).toBe(true);
+  expect(recordSite?.["timeout-minutes"]).toBe(2);
+  expect(String(recordSite?.run)).toContain('|| echo "::warning::');
+
+  const qualityStep = coreSteps.find(
+    (step) => step.run === "bun run --cwd packages/waffle quality",
+  );
+  const actionlintStep = coreSteps.find((step) => step.name === "Check GitHub workflows");
+  expect(qualityStep?.["continue-on-error"]).toBeUndefined();
+  expect(actionlintStep?.["continue-on-error"]).toBeUndefined();
+
+  const codequalityStep = coreSteps.find((step) => step.id === "codequality");
+  const codequalityUpload = coreSteps.find((step) => step.name === "Upload code quality report");
+  expect(codequalityStep?.["continue-on-error"]).toBe(true);
+  expect(codequalityStep?.["timeout-minutes"]).toBe(5);
+  expect(codequalityUpload?.if).toBe("always() && steps.codequality.outcome == 'success'");
+  expect(codequalityUpload?.["continue-on-error"]).toBe(true);
+  expect(codequalityUpload?.["timeout-minutes"]).toBe(5);
+
+  const reportUpload = coreSteps.find((step) => step.name === "Upload standards report records");
+  expect(reportUpload?.uses).toBe("actions/upload-artifact@v4");
+  expect(reportUpload?.if).toBe("always()");
+  expect(reportUpload?.["continue-on-error"]).toBe(true);
+  expect(reportUpload?.["timeout-minutes"]).toBe(2);
+  expect(record(reportUpload?.with)).toMatchObject({
+    name: "standards-report",
+    path: "${{ runner.temp }}/standards-report/",
+    "retention-days": 1,
+  });
+  expect(coreSteps.find((step) => step.name === "Publish CI report")).toBeUndefined();
+
+  expect(Array.isArray(gate.needs) ? gate.needs : []).not.toContain("publish-report");
+  expect(publishReport.needs).toEqual([
+    "artifacts",
+    "core",
+    "programs",
+    "browser-parallel",
+    "browser-webkit",
+    "relay-server",
+    "gate",
+  ]);
+  expect(publishReport.if).toBe("always()");
+  expect(publishReport["timeout-minutes"]).toBe(5);
+  expect(record(publishReport.permissions)).toEqual({
+    contents: "read",
+    "pull-requests": "write",
+  });
+
+  const publishCheckout = publishReportSteps.find((step) => step.uses === "actions/checkout@v4");
+  expect(record(publishCheckout?.with)["persist-credentials"]).toBe(false);
+  const publishInstall = publishReportSteps.find(
+    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
+  );
+  expect(publishInstall).toBeDefined();
+
+  const reportDownload = publishReportSteps.find(
+    (step) => step.name === "Download standards report records",
+  );
+  expect(reportDownload?.uses).toBe("actions/download-artifact@v4");
+  expect(reportDownload?.["continue-on-error"]).toBe(true);
+  expect(record(reportDownload?.with).name).toBe("standards-report");
+
+  const recordJobs = publishReportSteps.find(
+    (step) => step.name === "Record top-level job outcomes",
+  );
+  expect(recordJobs?.["continue-on-error"]).toBe(true);
+  expect(String(recordJobs?.run)).toContain('|| echo "::warning::');
+  for (const jobName of [
+    "artifacts",
+    "core",
+    "programs",
+    "browser-parallel",
+    "browser-webkit",
+    "relay-server",
+  ]) {
+    expect(String(recordJobs?.run), jobName).toContain(`record_job "${jobName}"`);
+  }
+
+  const publishStep = publishReportSteps.find((step) => step.name === "Publish CI report");
+  expect(publishStep?.["continue-on-error"]).toBe(true);
+  expect(publishStep?.["timeout-minutes"]).toBe(5);
+  expect(record(publishStep?.env).GATE_RESULT).toBe("${{ needs.gate.result }}");
+  expect(String(publishStep?.run)).toContain("timeout 240 ./node_modules/.bin/standards");
+
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-publish-report-"));
+  try {
+    const binDir = join(scratch, "node_modules", ".bin");
+    const stubBin = join(binDir, "standards");
+    const outFile = join(scratch, "args.txt");
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(stubBin, `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${outFile}"\n`, "utf8");
+    chmodSync(stubBin, 0o755);
+
+    const runPublish = (overrides: Record<string, string>) => {
+      const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(publishStep?.run)], {
+        cwd: scratch,
+        env: {
+          ...process.env,
+          GATE_RESULT: "success",
+          ARTIFACTS_RESULT: "success",
+          CORE_RESULT: "success",
+          PROGRAMS_RESULT: "success",
+          BROWSER_PARALLEL_RESULT: "success",
+          BROWSER_WEBKIT_RESULT: "success",
+          RELAY_SERVER_RESULT: "success",
+          PR_DRAFT: "false",
+          IS_FORK: "false",
+          STANDARDS_REPORT_DIR: join(scratch, "report"),
+          ...overrides,
+        },
+      });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return readFileSync(outFile, "utf8").trim().split("\n");
+    };
+
+    expect(runPublish({})).toEqual(["report", "--status", "success", "--comment"]);
+    expect(runPublish({ GATE_RESULT: "failure" })).toEqual([
+      "report",
+      "--status",
+      "failure",
+      "--comment",
+    ]);
+    expect(runPublish({ GATE_RESULT: "skipped" })).toEqual([
+      "report",
+      "--status",
+      "failure",
+      "--comment",
+    ]);
+    expect(runPublish({ GATE_RESULT: "cancelled" })).toEqual(["report", "--status", "cancelled"]);
+    expect(runPublish({ GATE_RESULT: "success", PROGRAMS_RESULT: "cancelled" })).toEqual([
+      "report",
+      "--status",
+      "cancelled",
+    ]);
+    expect(runPublish({ IS_FORK: "true" })).toEqual(["report", "--status", "success"]);
+    expect(runPublish({ GATE_RESULT: "failure", PR_DRAFT: "true" })).toEqual([
+      "report",
+      "--status",
+      "failure",
+    ]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });

@@ -849,7 +849,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      pull-requests: write
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v4
@@ -1020,7 +1019,11 @@ jobs:
       - name: Fetch PR base ref for baseline checks
         if: github.event_name == 'pull_request'
         run: git fetch --no-tags origin "${{ github.base_ref }}"
+      - name: Provision standards native tools
+        run: bun tools/ci-standards-tools.ts structure-lint actionlint
       - name: Record site typecheck in CI report
+        continue-on-error: true
+        timeout-minutes: 2
         env:
           SITE_INSTALL: ${{ steps.site-install.outcome }}
           SITE_TYPECHECK: ${{ steps.site-typecheck.outcome }}
@@ -1029,15 +1032,18 @@ jobs:
           if [[ "$SITE_INSTALL" != success ]]; then
             node_modules/.bin/standards report record \
               --gate site-typecheck --status failed \
-              --summary "site install $SITE_INSTALL (typecheck skipped)" --exit-code 1
+              --summary "site install $SITE_INSTALL (typecheck skipped)" --exit-code 1 \
+              || echo "::warning::failed to record site-typecheck in standards report"
           elif [[ "$SITE_TYPECHECK" == success ]]; then
             node_modules/.bin/standards report record \
               --gate site-typecheck --status pass \
-              --summary "astro check passed" --exit-code 0
+              --summary "astro check passed" --exit-code 0 \
+              || echo "::warning::failed to record site-typecheck in standards report"
           else
             node_modules/.bin/standards report record \
               --gate site-typecheck --status failed \
-              --summary "astro check $SITE_TYPECHECK" --exit-code 1
+              --summary "astro check $SITE_TYPECHECK" --exit-code 1 \
+              || echo "::warning::failed to record site-typecheck in standards report"
           fi
       - env:
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
@@ -1048,12 +1054,15 @@ jobs:
         run: node_modules/.bin/standards actionlint
       - name: Code quality
         id: codequality
+        continue-on-error: true
+        timeout-minutes: 5
         env:
           PR_BASE_REF: ${{ github.base_ref }}
           PUSH_BASE_SHA: ${{ github.event.before }}
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
         run: |
           set -euo pipefail
+          bun tools/ci-standards-tools.ts cccc
           args=(codequality --report-dir "$RUNNER_TEMP/codequality-report")
           if [[ "$GITHUB_EVENT_NAME" == pull_request && -n "$PR_BASE_REF" ]]; then
             args+=(--base "refs/remotes/origin/$PR_BASE_REF")
@@ -1063,6 +1072,8 @@ jobs:
           node_modules/.bin/standards "${args[@]}" > /dev/null
       - name: Upload code quality report
         if: always() && steps.codequality.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: codequality-report
@@ -1127,25 +1138,16 @@ jobs:
             echo '::error::Complete CI requires a successful site build, typecheck and Worker test.'
             exit 1
           fi
-      - name: Publish CI report
+      - name: Upload standards report records
         if: always()
-        timeout-minutes: 5
-        env:
-          JOB_STATUS: ${{ job.status }}
-          GITHUB_TOKEN: ${{ github.token }}
-          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
-        run: |
-          set -euo pipefail
-          if [[ ! -x node_modules/.bin/standards ]]; then
-            exit 0
-          fi
-          args=(report --status "$JOB_STATUS")
-          if [[ "$JOB_STATUS" != cancelled ]]; then
-            args+=(--comment)
-          fi
-          if ! node_modules/.bin/standards "${args[@]}"; then
-            echo "::warning::standards report exited non-zero; skipping CI summary report."
-          fi
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: standards-report
+          path: ${{ runner.temp }}/standards-report/
+          if-no-files-found: ignore
+          retention-days: 1
       - uses: ./.github/actions/save-release-downloads
         if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
@@ -2745,3 +2747,109 @@ jobs:
           check_conditional browser-parallel "$BROWSER_PARALLEL" "$BROWSER_OR_GIT"
           check_conditional browser-webkit "$BROWSER_WEBKIT" "$LIBC_OR_BROWSER"
           check_conditional relay-server "$RELAY_SERVER" "$RELAY_SERVER_SELECTED"
+
+  publish-report:
+    name: Publish CI report
+    needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, gate]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-downloads
+      - uses: ./.github/actions/setup-tools
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Restore Bun package downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Download standards report records
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@v4
+        with:
+          name: standards-report
+          path: ${{ runner.temp }}/standards-report
+      - name: Record top-level job outcomes
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+          ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
+          CORE_RESULT: ${{ needs.core.result }}
+          PROGRAMS_RESULT: ${{ needs.programs.result }}
+          BROWSER_PARALLEL_RESULT: ${{ needs.browser-parallel.result }}
+          BROWSER_WEBKIT_RESULT: ${{ needs.browser-webkit.result }}
+          RELAY_SERVER_RESULT: ${{ needs.relay-server.result }}
+        run: |
+          set -euo pipefail
+          record_job() {
+            local gate="$1" result="$2" status exit_code
+            case "$result" in
+              success) status="pass"; exit_code=0 ;;
+              skipped) return 0 ;;
+              *) status="failed"; exit_code=1 ;;
+            esac
+            ./node_modules/.bin/standards report record \
+              --gate "$gate" \
+              --status "$status" \
+              --summary "$result" \
+              --exit-code "$exit_code" \
+              || echo "::warning::failed to record $gate ($result) in standards report"
+          }
+          record_job "artifacts" "$ARTIFACTS_RESULT"
+          record_job "core" "$CORE_RESULT"
+          record_job "programs" "$PROGRAMS_RESULT"
+          record_job "browser-parallel" "$BROWSER_PARALLEL_RESULT"
+          record_job "browser-webkit" "$BROWSER_WEBKIT_RESULT"
+          record_job "relay-server" "$RELAY_SERVER_RESULT"
+      - name: Publish CI report
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+          ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
+          CORE_RESULT: ${{ needs.core.result }}
+          PROGRAMS_RESULT: ${{ needs.programs.result }}
+          BROWSER_PARALLEL_RESULT: ${{ needs.browser-parallel.result }}
+          BROWSER_WEBKIT_RESULT: ${{ needs.browser-webkit.result }}
+          RELAY_SERVER_RESULT: ${{ needs.relay-server.result }}
+          PR_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          set -euo pipefail
+          any_cancelled=false
+          for result in \
+            "$GATE_RESULT" "$ARTIFACTS_RESULT" "$CORE_RESULT" "$PROGRAMS_RESULT" \
+            "$BROWSER_PARALLEL_RESULT" "$BROWSER_WEBKIT_RESULT" "$RELAY_SERVER_RESULT"; do
+            if [[ "$result" == cancelled ]]; then
+              any_cancelled=true
+              break
+            fi
+          done
+          if [[ "$GATE_RESULT" == cancelled || "$any_cancelled" == true ]]; then
+            REPORT_STATUS="cancelled"
+          elif [[ "$GATE_RESULT" == success ]]; then
+            REPORT_STATUS="success"
+          else
+            REPORT_STATUS="failure"
+          fi
+          args=(report --status "$REPORT_STATUS")
+          if [[ "$REPORT_STATUS" != cancelled && "$PR_DRAFT" != true && "$IS_FORK" != true ]]; then
+            args+=(--comment)
+          fi
+          if ! timeout 240 ./node_modules/.bin/standards "${args[@]}"; then
+            echo "::warning::standards report exited non-zero; skipping CI summary report."
+          fi
+      - uses: ./.github/actions/save-release-downloads
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''

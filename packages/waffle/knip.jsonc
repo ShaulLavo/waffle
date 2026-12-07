@@ -168,6 +168,7 @@
         "tests/fixtures/public-vfs-consumer.ts",
         "tests/fixtures/interrupt-dom-consumer.ts",
         "scripts/browser-supervisor.ts",
+        "scripts/quality.test.ts",
         "scripts/threads-fixture-producer.test.ts",
         "scripts/c-threads-fixture-producer.test.ts",
         "tests/c-threads-packet-runner.ts",

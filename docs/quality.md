@@ -198,9 +198,10 @@ A dirty comparison explicitly describes working-tree source and leaves current
 locations as plain paths and lines, because a committed link would not represent
 that source. Locations remain readable when no supported repository URL is found.
 
-The **Core** CI job runs `standards codequality` on pull requests and pushes to `main`.
-Its unified PR comment and job summary include the comparison preview, and the
-`codequality-report` artifact contains the full Markdown and JSON; manual runs report the
+The **Core** CI job runs `standards codequality` as a non-blocking step on pull requests and
+pushes to `main`, uploading the `codequality-report` artifact with the full Markdown and JSON.
+The final non-blocking **Publish CI report** job publishes the unified PR comment and job
+summary with the comparison preview once **Complete CI gate** settles; manual runs report the
 selected revision. It does not build or execute the base revision. No runtime dependency is
 added to published packages.
 

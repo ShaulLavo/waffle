@@ -746,6 +746,7 @@ test("indirect native and package downloads enter the shared transport", () => {
     "packages/jq/scripts/build-jq.ts",
     "scripts/program-release.ts",
     "scripts/program-rebind.ts",
+    "tools/ci-standards-tools.ts",
   ]) {
     const source = readFileSync(join(root, path), "utf8");
     expect(source, path).toContain("releaseDownload");
@@ -753,6 +754,28 @@ test("indirect native and package downloads enter the shared transport", () => {
       /await fetch\((?:url|sourceLock\.upstream\.archive)|execFileSync\("curl"/,
     );
   }
+  expect(readFileSync(join(root, "tools/ci-standards-tools.ts"), "utf8")).not.toMatch(/\bfetch\(/);
+  const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
+  const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);
+  const releaseCacheIndex = coreSteps.findIndex(
+    (step) => step.uses === "./.github/actions/release-downloads",
+  );
+  const installIndex = coreSteps.findIndex(
+    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
+  );
+  const provisionRequiredIndex = coreSteps.findIndex((step) =>
+    String(step.run ?? "").includes("tools/ci-standards-tools.ts structure-lint actionlint"),
+  );
+  const qualityIndex = coreSteps.findIndex(
+    (step) => step.run === "bun run --cwd packages/waffle quality",
+  );
+  const actionlintIndex = coreSteps.findIndex((step) => step.name === "Check GitHub workflows");
+  const codequalityStep = coreSteps.find((step) => step.id === "codequality");
+  expect(releaseCacheIndex).toBeGreaterThanOrEqual(0);
+  expect(provisionRequiredIndex).toBeGreaterThan(installIndex);
+  expect(provisionRequiredIndex).toBeLessThan(qualityIndex);
+  expect(provisionRequiredIndex).toBeLessThan(actionlintIndex);
+  expect(String(codequalityStep?.run ?? "")).toContain("tools/ci-standards-tools.ts cccc");
   for (const path of ["bun.lock", "site/bun.lock"]) {
     const lock = readFileSync(join(root, path), "utf8");
     expect(lock, path).not.toMatch(/https:\/\/github\.com\/[^"\s]+\/releases\/download\//);
