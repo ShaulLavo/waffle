@@ -83,6 +83,7 @@ export async function runTarballPhases(
   let safeToRemove = (options.retirementConfirmed ?? confirmsRetirement)();
   try {
     for (const phase of phases) {
+      controller.signal.throwIfAborted();
       let firstError: unknown;
       let hasError = false;
       const recordError = (error: unknown) => {
@@ -101,7 +102,9 @@ export async function runTarballPhases(
         safeToRemove = false;
       }
       if (hasError) throw firstError;
+      controller.signal.throwIfAborted();
     }
+    controller.signal.throwIfAborted();
     return { removed: safeToRemove };
   } finally {
     external?.removeEventListener("abort", onExternalAbort);

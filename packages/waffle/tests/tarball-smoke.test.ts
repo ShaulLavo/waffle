@@ -2,9 +2,11 @@ import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CommandCleanupError, confirmsRetirement, startOwned } from "../scripts/owned-command.ts";
 import { runTarballPhases } from "../tooling/tarball-smoke.ts";
+
+const tarballSmokeModule = resolve(import.meta.dir, "../tooling/tarball-smoke.ts");
 
 function isAlive(pid: number): boolean {
   try {
@@ -27,12 +29,47 @@ async function waitForFile(path: string, timeoutMs = 5000): Promise<string> {
   throw new Error(`Timed out waiting for ${path}`);
 }
 
-test("runTarballPhases cancels and retires sibling owned commands on failure before removing scratch", async () => {
+async function waitForAbort(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
+  const aborted = Promise.withResolvers<void>();
+  signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+  await aborted.promise;
+}
+
+async function runSleepingSibling(
+  pidFile: string,
+  signal: AbortSignal,
+  onSettled: () => void,
+): Promise<void> {
+  const script = `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+  const cmd = startOwned([process.execPath, "-e", script], {
+    output: "pipe",
+    signal,
+    timeoutMs: 30_000,
+  });
+  try {
+    await cmd.result;
+  } finally {
+    onSettled();
+  }
+}
+
+async function captureRejection(work: Promise<unknown>): Promise<unknown> {
+  try {
+    await work;
+    return undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
+test("runTarballPhases retires sibling owned commands before entering scratch removal", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-unit-"));
   const pidFile = join(scratch, "sibling.pid");
   let phase2Ran = false;
   let siblingPid = 0;
   let siblingSettled = false;
+  let removedAfterRetirement = false;
   const failure = new Error("sibling suite failed");
 
   try {
@@ -40,21 +77,10 @@ test("runTarballPhases cancels and retires sibling owned commands on failure bef
       scratch,
       [
         [
-          async (signal) => {
-            const cmd = startOwned(
-              [
-                process.execPath,
-                "-e",
-                `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`,
-              ],
-              { output: "pipe", signal, timeoutMs: 30_000 },
-            );
-            try {
-              await cmd.result;
-            } finally {
+          (signal) =>
+            runSleepingSibling(pidFile, signal, () => {
               siblingSettled = true;
-            }
-          },
+            }),
           async () => {
             siblingPid = Number(await waitForFile(pidFile));
             expect(siblingPid).toBeGreaterThan(0);
@@ -68,20 +94,22 @@ test("runTarballPhases cancels and retires sibling owned commands on failure bef
           },
         ],
       ],
-      { retirementConfirmed: () => true },
+      {
+        retirementConfirmed: () => true,
+        removeScratch: async (path) => {
+          // Assert at the exact removal boundary that the sibling settled and exited first.
+          expect(siblingSettled).toBe(true);
+          expect(isAlive(siblingPid)).toBe(false);
+          removedAfterRetirement = true;
+          await rm(path, { recursive: true, force: true });
+        },
+      },
     );
 
-    let caught: unknown;
-    try {
-      await running;
-    } catch (error) {
-      caught = error;
-    }
-
+    const caught = await captureRejection(running);
     expect(caught).toBe(failure);
     expect(phase2Ran).toBe(false);
-    expect(siblingSettled).toBe(true);
-    expect(isAlive(siblingPid)).toBe(false);
+    expect(removedAfterRetirement).toBe(true);
     expect(existsSync(scratch)).toBe(false);
   } finally {
     if (existsSync(scratch)) await rm(scratch, { recursive: true, force: true });
@@ -94,9 +122,8 @@ test("runTarballPhases retains scratch when a sibling rejects with CommandCleanu
   const cleanupError = new CommandCleanupError("descendant survived SIGKILL");
 
   try {
-    let caught: unknown;
-    try {
-      await runTarballPhases(
+    const caught = await captureRejection(
+      runTarballPhases(
         scratch,
         [
           [
@@ -104,11 +131,7 @@ test("runTarballPhases retains scratch when a sibling rejects with CommandCleanu
               throw new Error("ordinary suite failure");
             },
             async (signal) => {
-              if (!signal.aborted) {
-                await new Promise<void>((resolve) =>
-                  signal.addEventListener("abort", () => resolve(), { once: true }),
-                );
-              }
+              await waitForAbort(signal);
               throw cleanupError;
             },
           ],
@@ -117,10 +140,8 @@ test("runTarballPhases retains scratch when a sibling rejects with CommandCleanu
           retirementConfirmed: () => true,
           onRetained: (path) => retained.push(path),
         },
-      );
-    } catch (error) {
-      caught = error;
-    }
+      ),
+    );
 
     expect(caught).toBeInstanceOf(Error);
     expect(retained).toEqual([scratch]);
@@ -130,21 +151,77 @@ test("runTarballPhases retains scratch when a sibling rejects with CommandCleanu
   }
 });
 
-test("runTarballPhases retains scratch when retirement cannot be confirmed under a nested owner", async () => {
-  const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-nested-"));
-  const retained: string[] = [];
-
+test("runTarballPhases stops before and after phases when an external signal aborts without task throws", async () => {
+  const preAbortedScratch = await mkdtemp(join(tmpdir(), "waffle-tarball-preabort-"));
+  const midAbortedScratch = await mkdtemp(join(tmpdir(), "waffle-tarball-midabort-"));
+  let prePhaseRan = false;
+  let midPhase2Ran = false;
   try {
-    const result = await runTarballPhases(scratch, [[async () => {}]], {
-      retirementConfirmed: () => false,
-      onRetained: (path) => retained.push(path),
-    });
+    const preAbort = new AbortController();
+    const preReason = new Error("already aborted");
+    preAbort.abort(preReason);
+    const preCaught = await captureRejection(
+      runTarballPhases(
+        preAbortedScratch,
+        [
+          [
+            async () => {
+              prePhaseRan = true;
+            },
+          ],
+        ],
+        { signal: preAbort.signal, retirementConfirmed: () => true },
+      ),
+    );
+    expect(preCaught).toBe(preReason);
+    expect(prePhaseRan).toBe(false);
 
-    expect(result).toEqual({ removed: false });
-    expect(retained).toEqual([scratch]);
-    expect(existsSync(scratch)).toBe(true);
-    expect(typeof confirmsRetirement()).toBe("boolean");
+    const midAbort = new AbortController();
+    const midReason = new Error("aborted mid-phase");
+    const midCaught = await captureRejection(
+      runTarballPhases(
+        midAbortedScratch,
+        [
+          [
+            async () => {
+              midAbort.abort(midReason);
+            },
+          ],
+          [
+            async () => {
+              midPhase2Ran = true;
+            },
+          ],
+        ],
+        { signal: midAbort.signal, retirementConfirmed: () => true },
+      ),
+    );
+    expect(midCaught).toBe(midReason);
+    expect(midPhase2Ran).toBe(false);
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    await rm(preAbortedScratch, { recursive: true, force: true });
+    await rm(midAbortedScratch, { recursive: true, force: true });
+  }
+});
+
+test("runTarballPhases retains scratch under a real nested owner via default confirmsRetirement", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-nested-"));
+  try {
+    const script = [
+      `import { runTarballPhases } from ${JSON.stringify(tarballSmokeModule)};`,
+      `const result = await runTarballPhases(${JSON.stringify(scratch)}, [[async () => {}]]);`,
+      "console.log(JSON.stringify(result));",
+    ].join("\n");
+    const result = await startOwned([process.execPath, "-e", script], {
+      output: "pipe",
+      timeoutMs: 15_000,
+      env: { ...process.env, WAFFLE_OWNED_COMMAND: "outer.nested.owner" },
+    }).result;
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ removed: false });
+    expect(existsSync(scratch)).toBe(true);
+    expect(result.stderr).toContain(`retained scratch: ${scratch}`);
+  } finally {
+    if (confirmsRetirement()) await rm(scratch, { recursive: true, force: true });
   }
 });

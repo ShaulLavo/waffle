@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -225,6 +225,171 @@ printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
     }
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("killing only the JS helper preserves a live Bash writer's staging dir until it exits, then warm cleanup removes it", async () => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "wasi-staging-orphan-"));
+  const helperPidFile = resolve(root, "helper.pid");
+  const bashPidFile = resolve(root, "bash.pid");
+  const releaseFile = resolve(root, "release");
+  const doneFile = resolve(root, "bash.done");
+  let flockPid: number | undefined;
+  let bashPid: number | undefined;
+  try {
+    const put = (path: string, contents: string) => {
+      const full = resolve(root, path);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, contents);
+    };
+    put("sdk/VERSION", "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+    for (const patch of wasiLibcPatchPaths) put(`waffle/${patch}`, `fixture ${patch}`);
+    put(
+      "waffle/scripts/build-wasi-libc.sh",
+      `#!/bin/bash
+set -eu
+mkdir -p "$1/lib/wasm32-wasip1"
+printf 'partial archive' > "$1/lib/wasm32-wasip1/libc.a"
+if [[ "\${BLOCK_WRITER:-}" == "1" ]]; then
+  printf '%s' "$$" > ${JSON.stringify(bashPidFile)}
+  printf '%s' "$PPID" > ${JSON.stringify(helperPidFile)}
+  while [[ ! -f ${JSON.stringify(releaseFile)} ]]; do sleep 0.02; done
+  printf 'late write' > "$1/late.txt"
+  printf 'done' > ${JSON.stringify(doneFile)}
+fi
+printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
+printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
+printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
+`,
+    );
+    const recipe: WasiBuildRecipe = {
+      root,
+      waffle: resolve(root, "waffle"),
+      env: { ...process.env, WASI_SDK_PATH: resolve(root, "sdk") },
+    };
+    const config = wasiBuildConfiguration(recipe);
+    const [command, args] = wasiSysrootCommand(recipe);
+    const child = spawn(command, args, {
+      cwd: root,
+      env: { ...recipe.env, BLOCK_WRITER: "1" },
+      detached: true,
+      stdio: "ignore",
+    });
+    flockPid = child.pid;
+    const waitFor = async (path: string) => {
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(path) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.ok(existsSync(path), `timed out waiting for ${path}`);
+    };
+    await waitFor(bashPidFile);
+    await waitFor(helperPidFile);
+    bashPid = Number(readFileSync(bashPidFile, "utf8").trim());
+    // Note: bash's PPID is the inner flock, whose parent is the JS helper; kill the JS helper via /proc or flock parent.
+    const innerFlockPid = Number(readFileSync(helperPidFile, "utf8").trim());
+    const statText = readFileSync(`/proc/${innerFlockPid}/stat`, "utf8");
+    const afterComm = statText.slice(statText.lastIndexOf(")") + 2).split(" ");
+    const jsHelperPid = Number(afterComm[1]);
+    assert.ok(jsHelperPid > 0 && jsHelperPid !== innerFlockPid);
+
+    // Kill ONLY the JS helper PID (leaving inner flock + bash alive and holding the staging lock).
+    process.kill(jsHelperPid, "SIGKILL");
+    await new Promise<void>((resolveExit) => child.once("close", () => resolveExit()));
+    flockPid = undefined;
+
+    // A second locked build publishes cleanly WITHOUT deleting the live writer's staging directory.
+    wasiBuildEnvironment(recipe, ".build/guest");
+    assert.ok(existsSync(resolve(config.directory, "recipe.sha256")));
+    const cacheDir = dirname(config.directory);
+    const liveStaging = readdirSync(cacheDir).filter(
+      (name) => name.includes(".staging.") && !name.endsWith(".lock"),
+    );
+    assert.equal(liveStaging.length, 1, "live writer staging dir must not be deleted while active");
+
+    // Release the orphaned bash writer and wait for it to exit cleanly.
+    writeFileSync(releaseFile, "go");
+    await waitFor(doneFile);
+    const exitDeadline = Date.now() + 5_000;
+    while (Date.now() < exitDeadline) {
+      try {
+        process.kill(bashPid, 0);
+        await new Promise((r) => setTimeout(r, 10));
+      } catch {
+        break;
+      }
+    }
+    bashPid = undefined;
+
+    // Next warm run acquires the lock and removes the retired staging directory + lock file.
+    wasiBuildEnvironment(recipe, ".build/guest");
+    const remaining = readdirSync(cacheDir).filter((name) => name.includes(".staging."));
+    assert.deepEqual(remaining, []);
+  } finally {
+    if (flockPid !== undefined) {
+      try {
+        process.kill(-flockPid, "SIGKILL");
+      } catch {}
+    }
+    if (bashPid !== undefined) {
+      try {
+        process.kill(bashPid, "SIGKILL");
+      } catch {}
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("explicit sysroot override verifies recipes and publishes atomically", () => {
+  fixture((root, baseRecipe) => {
+    const overrideSysroot = resolve(root, "custom-cache/libc-sysroot");
+    const overrideRecipe: WasiBuildRecipe = { ...baseRecipe, sysroot: overrideSysroot };
+
+    // Cold explicit override builds atomically and writes its recipe receipt.
+    wasiBuildEnvironment(overrideRecipe, ".build/guest");
+    assert.ok(existsSync(resolve(overrideSysroot, "recipe.sha256")));
+    assert.ok(existsSync(resolve(overrideSysroot, "lib/wasm32-wasip1/waffle-locks.o")));
+    // Warm explicit override reuses cleanly.
+    wasiBuildEnvironment(overrideRecipe, ".build/guest");
+
+    // Tampered adjacent recipe.sha256 fails closed.
+    const canonicalDir = resolve(root, "canonical-copy");
+    const canonicalSysroot = resolve(canonicalDir, "sysroot");
+    mkdirSync(resolve(canonicalSysroot, "lib/wasm32-wasip1"), { recursive: true });
+    for (const file of ["libc.a", "waffle-command-cwd.o", "waffle-process.o", "waffle-locks.o"]) {
+      writeFileSync(resolve(canonicalSysroot, "lib/wasm32-wasip1", file), "ok");
+    }
+    writeFileSync(resolve(canonicalDir, "recipe.sha256"), "mismatch");
+    const [mismatchCmd, mismatchArgs] = wasiSysrootCommand({
+      ...baseRecipe,
+      sysroot: canonicalSysroot,
+    });
+    const mismatchRun = spawnSync(mismatchCmd, mismatchArgs, {
+      cwd: root,
+      env: baseRecipe.env,
+      encoding: "utf8",
+    });
+    assert.notEqual(mismatchRun.status, 0);
+    assert.match(mismatchRun.stderr, /Incomplete patched libc cache/);
+
+    // Unreceipted existing override directory fails closed without deleting it.
+    const unreceipted = resolve(root, "unreceipted-sysroot");
+    mkdirSync(unreceipted, { recursive: true });
+    writeFileSync(resolve(unreceipted, "keep.txt"), "preserve");
+    const [unreceiptedCmd, unreceiptedArgs] = wasiSysrootCommand({
+      ...baseRecipe,
+      sysroot: unreceipted,
+    });
+    const unreceiptedRun = spawnSync(unreceiptedCmd, unreceiptedArgs, {
+      cwd: root,
+      env: baseRecipe.env,
+      encoding: "utf8",
+    });
+    assert.notEqual(unreceiptedRun.status, 0);
+    assert.match(unreceiptedRun.stderr, /Unverified patched libc output/);
+    assert.equal(readFileSync(resolve(unreceipted, "keep.txt"), "utf8"), "preserve");
+  });
 });
 
 test("unreceipted output is neither reused nor deleted", () => {
