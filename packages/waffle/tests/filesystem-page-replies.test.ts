@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
+import { createTestFilesystem } from "../testing/filesystem.js";
 import { Errno } from "../vfs/errno.js";
 import { connectRuntimeView } from "../vfs/public/view.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import type { KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
 
 const fixture = new URL("./fixtures/filesystem-reply-worker.ts", import.meta.url);
@@ -222,7 +224,10 @@ test("filesystem.name accepts a 1024-byte workspace and rejects an extra UTF-8 b
 
 test("failed socket bind reply removes the socket from its renamed parent", async () => {
   const worker = new Worker(fixture, { type: "module" });
-  const { client, ready } = VfsWorkerHostClient.create({ mounts: [] }, { worker });
+  const { client, ready } = VfsWorkerHostClient.create(
+    { mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }] },
+    { worker },
+  );
   try {
     await ready;
     await client.mkdir("/before");
@@ -289,5 +294,72 @@ test("a failed page acknowledgment leaves a delivered RuntimeView readable", asy
     }
   } finally {
     await fs.dispose();
+  }
+});
+
+test("kernel init rejects empty mount lists and SharedFilesystem owns default support mounts", async () => {
+  const decode = new TextDecoder();
+
+  // Direct kernel init rejects empty mounts with EINVAL and remains usable for a valid init.
+  const host = new VfsKernelWorkerHost();
+  try {
+    const empty = (await host.handleRequest({ id: 1, type: "init", config: { mounts: [] } }))
+      .response;
+    expect(empty).toMatchObject({ ok: false, errno: Errno.EINVAL });
+    const valid = (
+      await host.handleRequest({
+        id: 2,
+        type: "init",
+        config: { mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }] },
+      })
+    ).response;
+    expect(valid.ok).toBe(true);
+  } finally {
+    await host.handleRequest({ id: 3, type: "dispose" });
+  }
+
+  // SharedFilesystem rejects an explicit empty mounts list rather than silently falling back.
+  const emptyFs = new SharedFilesystem({ storage: "memory", mounts: [], worker: fixture });
+  try {
+    const err = await emptyFs.ready().catch((reason: unknown) => reason);
+    expect(err).toMatchObject({ errno: Errno.EINVAL });
+    expect(emptyFs.state.status).toBe("failed");
+  } finally {
+    await emptyFs.dispose();
+  }
+
+  // Default SharedFilesystem startup mounts /, /tmp (01777), /run (0755), /proc, /dev.
+  const fs = new SharedFilesystem({ storage: "memory", worker: fixture });
+  try {
+    await fs.ready();
+    expect(fs.mounts.list().map(({ at, type }) => ({ at: decode.decode(at), type }))).toEqual([
+      { at: "/", type: "tmpfs" },
+      { at: "/tmp", type: "tmpfs" },
+      { at: "/run", type: "tmpfs" },
+      { at: "/proc", type: "procfs" },
+      { at: "/dev", type: "devfs" },
+    ]);
+    expect(((await fs.stat("/tmp"))?.mode ?? 0) & 0o7777).toBe(0o1777);
+    expect(((await fs.stat("/run"))?.mode ?? 0) & 0o7777).toBe(0o755);
+  } finally {
+    await fs.dispose();
+  }
+
+  // Isolated test fixture keeps its root-only layout without /proc or /dev support mounts.
+  const isolated = await createTestFilesystem();
+  try {
+    const root = await isolated.root("/");
+    try {
+      expect(await root.stat("proc").catch((reason: unknown) => reason)).toMatchObject({
+        errno: Errno.ENOENT,
+      });
+      expect(await root.stat("dev").catch((reason: unknown) => reason)).toMatchObject({
+        errno: Errno.ENOENT,
+      });
+    } finally {
+      await root.close();
+    }
+  } finally {
+    await isolated.dispose();
   }
 });

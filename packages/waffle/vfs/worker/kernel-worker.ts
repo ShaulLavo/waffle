@@ -714,9 +714,12 @@ export class VfsKernelWorkerHost {
   private async init(config: KernelWorkerInitConfig): Promise<void> {
     if (this.initialized)
       throw new VfsErrnoError(Errno.EBUSY, "VFS Kernel Worker already initialized");
+    if (config.mounts.length === 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "VFS Kernel Worker init requires at least a '/' mount");
+    }
     this.config = config;
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
-    const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
+    const mounts = config.mounts;
     for (const spec of mounts) {
       if (spec.type === "diskfs") diskWorkspaceId(spec);
     }
@@ -1647,16 +1650,6 @@ function ok(
   const response = { id, ok: true, result } as const;
   if (!onUndelivered) return { response };
   return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
-}
-
-function defaultMounts(): readonly KernelWorkerMountConfig[] {
-  return [
-    { at: "/", type: "tmpfs", rootMode: 0o755 },
-    { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
-    { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
-    { at: "/proc", type: "procfs", createMountPoint: true },
-    { at: "/dev", type: "devfs", createMountPoint: true },
-  ];
 }
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
