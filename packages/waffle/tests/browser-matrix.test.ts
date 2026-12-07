@@ -70,7 +70,7 @@ function isolatedEngines(runner: string): string {
   if (runner === networkControls) return "--page-controls,chromium,webkit";
   return "chromium";
 }
-const splitEngineRunners = ["process-recycling", "storage", "gpu"];
+const splitEngineRunners = ["process-recycling", "storage", "running-member-reuse", "gpu"];
 function runnerParallelPhases(runner: string): readonly string[] {
   return splitEngineRunners.includes(runner) ? ["chromium", "firefox"] : ["chromium,firefox"];
 }
@@ -533,7 +533,7 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
     expect(run.commands.length).toBeGreaterThan(0);
     expect(new Set(run.commands).size).toBe(run.commands.length);
   }
-  expect(full.commands).toHaveLength(54);
+  expect(full.commands).toHaveLength(55);
   const deleteRunner = "tests/workspace-delete-browser-runner.ts";
   expect(full.commands.filter((command) => command.includes(deleteRunner))).toEqual([
     JSON.stringify([deleteRunner, "chromium", "firefox"]),
@@ -549,7 +549,7 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
   expect(parallel.peakConcurrency).toBeLessThanOrEqual(6);
   expect(serial.peakConcurrency).toBeGreaterThan(1);
   expect(serial.peakConcurrency).toBeLessThanOrEqual(4);
-  expect(reporter.peakConcurrency).toBe(2);
+  expect(reporter.peakConcurrency).toBe(3);
 });
 
 test("a configured STORAGE_TEST_PORT keeps storage Chromium and Firefox paired", async () => {

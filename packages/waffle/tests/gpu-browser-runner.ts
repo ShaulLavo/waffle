@@ -392,6 +392,14 @@ export function requireIntegrationAdapter(
   return available;
 }
 
+function logStagePass(engine: string, stage: string, result: unknown): void {
+  const keys =
+    result && typeof result === "object" && !Array.isArray(result)
+      ? Object.keys(result).toSorted()
+      : undefined;
+  console.log(JSON.stringify({ engine, stage, ok: true, keys }));
+}
+
 async function main() {
   const runner = new GpuQualificationLifecycle();
   try {
@@ -458,7 +466,7 @@ async function main() {
         quotaOnly || priorOnly || serviceFailureOnly || disposalOnly || regrantOnly
           ? undefined
           : await payloadPressureCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "payload-pressure", payloadPressure }));
+      logStagePass(engine, "payload-pressure", payloadPressure);
       if (payloadOnly) {
         await context.close();
         await runner.closeBrowser(browser);
@@ -468,7 +476,7 @@ async function main() {
         priorOnly || serviceFailureOnly || disposalOnly || regrantOnly
           ? undefined
           : await grantQuotaCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "grant-quota", grantQuota }));
+      logStagePass(engine, "grant-quota", grantQuota);
       if (quotaOnly) {
         await context.close();
         await runner.closeBrowser(browser);
@@ -478,34 +486,34 @@ async function main() {
         priorOnly || disposalOnly || regrantOnly
           ? undefined
           : await serviceFailureCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "service-failure", serviceFailure }));
+      logStagePass(engine, "service-failure", serviceFailure);
       if (serviceFailureOnly) {
         await context.close();
         await runner.closeBrowser(browser);
         continue;
       }
       const disposal = regrantOnly ? undefined : await disposalCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "disposal", disposal }));
+      logStagePass(engine, "disposal", disposal);
       if (disposalOnly) {
         await context.close();
         await runner.closeBrowser(browser);
         continue;
       }
       const regrant = await regrantCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "regrant", regrant }));
+      logStagePass(engine, "regrant", regrant);
       if (regrantOnly) {
         await context.close();
         await runner.closeBrowser(browser);
         continue;
       }
       const admission = await admissionCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "admission", admission }));
+      logStagePass(engine, "admission", admission);
       const malformed = await malformedCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "malformed", malformed }));
+      logStagePass(engine, "malformed", malformed);
       const ownership = await ownershipCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "ownership", ownership }));
+      logStagePass(engine, "ownership", ownership);
       const fairness = await fairnessCases(page, url, available);
-      console.log(JSON.stringify({ engine, stage: "fairness", fairness }));
+      logStagePass(engine, "fairness", fairness);
       const scenes = await sceneCases(page, url, available);
       await navigateTestPage(page, url);
       const guest = available ? await guestCase(page) : await unsupportedCase(page, "gpu");
@@ -529,24 +537,21 @@ async function main() {
       const noGrant = await unsupportedCase(page, "none");
       await navigateTestPage(page, url);
       const surfaceOnly = await unsupportedCase(page, "surface");
-      console.log(
-        JSON.stringify({
-          engine,
-          loading,
-          qualification,
-          regrant,
-          ownership,
-          guest,
-          scenes,
-          fairness,
-          negative,
-          held,
-          forged,
-          frames,
-          noGrant,
-          surfaceOnly,
-        }),
-      );
+      logStagePass(engine, "complete", {
+        loading,
+        qualification,
+        regrant,
+        ownership,
+        guest,
+        scenes,
+        fairness,
+        negative,
+        held,
+        forged,
+        frames,
+        noGrant,
+        surfaceOnly,
+      });
       await context.close();
       await runner.closeBrowser(browser);
     }
