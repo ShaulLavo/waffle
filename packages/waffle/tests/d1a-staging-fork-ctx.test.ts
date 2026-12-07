@@ -1730,4 +1730,139 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       await h.dispose();
     }
   });
+
+  test("R5: admitted WASI guest preserves rights after remapped binding removal, blocks CLOEXEC slot resurrection, and avoids preopen overwrite of remapped fds", async () => {
+    const h = await createAdmittedGuestHarness();
+    try {
+      await h.pClient.mkdir("/dir-a", 0o755);
+      await h.pClient.mkdir("/dir-b", 0o755);
+      await h.pClient.mkdir("/pre-reuse", 0o755);
+      await h.pClient.mkdir("/pre-collide", 0o755);
+      await h.sharedFs.writeFile("/clo.txt", enc.encode("cloexec-only"));
+      await h.sharedFs.writeFile("/other.txt", enc.encode("other-body"));
+      await h.sharedFs.writeFile("/live-remapped.txt", enc.encode("live-remapped"));
+      await h.sharedFs.writeFile("/dir-a/a.txt", enc.encode("secret-a"));
+      await h.sharedFs.writeFile("/dir-b/b.txt", enc.encode("secret-b"));
+      await h.sharedFs.writeFile("/pre-reuse/reused.txt", enc.encode("from-reused-preopen"));
+      await h.sharedFs.writeFile("/pre-collide/collided.txt", enc.encode("from-collided-preopen"));
+
+      // Parent kernel fds:
+      // 0: placeholder file
+      // 1: /clo.txt (FD_CLOEXEC -> dropped before preopen /pre-reuse takes kernel fd 1!)
+      // 2: /dir-a (restricted dir mapped ONLY to guest fd 9)
+      // 3: /dir-b (restricted dir mapped ONLY to guest fd 7)
+      // 4: /live-remapped.txt (non-CLOEXEC mapped to guest fd 9 in spawn B, leaving kernel fd 9 free)
+      const k0 = h.pClient.openSync("/other.txt", { access: "read" });
+      const k1 = h.pClient.openSync("/clo.txt", { access: "read", cloexec: true });
+      const k2 = h.pClient.openSync("/dir-a", { access: "read", directory: true });
+      const k3 = h.pClient.openSync("/dir-b", { access: "read", directory: true });
+      const k4 = h.pClient.openSync("/live-remapped.txt", { access: "read" });
+      expect([k0, k1, k2, k3, k4]).toEqual([0, 1, 2, 3, 4]);
+
+      // Spawn A (R4-F1): closefrom(6) removes remapped guest fd 9 (-> kernel fd 2), open(7) replaces
+      // remapped guest fd 7 (-> kernel fd 3), then dup2(2, 8) and dup2(3, 12) duplicate the still-live
+      // kernel directories. Neither duplicate may widen rightsInheriting beyond 0n!
+      const guestA = await h.spawnAndAdmit(
+        {
+          executable: "r5-rights-app",
+          argv: ["r5-rights-app"],
+          env: {},
+          cwd: "/",
+          job: -1,
+          fds: [
+            { child: 9, parent: 2 },
+            { child: 7, parent: 3 },
+          ],
+          bindings: [
+            {
+              fd: 9,
+              reference: 0,
+              rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
+              rightsInheriting: 0n,
+            },
+            {
+              fd: 7,
+              reference: 1,
+              rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
+              rightsInheriting: 0n,
+            },
+          ],
+          resources: [
+            { kind: "vfs", resource: "directory", kernelFd: 2 },
+            { kind: "vfs", resource: "directory", kernelFd: 3 },
+          ],
+          launchData: false,
+          stageActions: [
+            { kind: "closefrom", lowFd: 6 },
+            {
+              kind: "open",
+              targetFd: 7,
+              path: "/other.txt",
+              options: { access: "read" },
+              cloexec: false,
+              nonBlock: false,
+            },
+            { kind: "dup2", oldFd: 2, newFd: 8 },
+            { kind: "dup2", oldFd: 3, newFd: 12 },
+          ],
+        },
+        2,
+      );
+      expect(guestA.launch.transport.bindings.map((b) => b.fd)).toEqual([7, 8, 12]);
+      expect(guestA.readFd(7)).toEqual({ errno: 0, text: "other-body" });
+      expect(guestA.readFd(9).errno).toBe(WASI_EBADF);
+      expect(guestA.exports.fd_filestat_get(8, 256)).toBe(0);
+      expect(guestA.exports.fd_filestat_get(12, 256)).toBe(0);
+      expect(guestA.pathOpen(8, "a.txt", 0, RIGHT_FD_READ).errno).toBe(WASI_ENOTCAPABLE);
+      expect(guestA.pathOpen(12, "b.txt", 0, RIGHT_FD_READ).errno).toBe(WASI_ENOTCAPABLE);
+
+      // Spawn B (R4-F2 + R4-F3):
+      // - Guest fd 11 maps to CLOEXEC kernel fd 1; /pre-reuse (minFd: 1) reuses freed kernel fd 1.
+      //   Guest fd 11 MUST be dropped (EBADF), NEVER resurrected as /pre-reuse!
+      // - Guest fd 9 maps to live non-CLOEXEC kernel fd 4 (leaving kernel fd 9 free);
+      //   /pre-collide (minFd: 9) allocates kernel fd 9, so it MUST NOT overwrite guest fd 9 and
+      //   instead binds at guest fd 10!
+      const guestB = await h.spawnAndAdmit(
+        {
+          executable: "r5-preopen-app",
+          argv: ["r5-preopen-app"],
+          env: {},
+          cwd: "/",
+          job: -1,
+          fds: [
+            { child: 11, parent: 1 },
+            { child: 9, parent: 4 },
+          ],
+          bindings: [
+            { fd: 11, reference: 0, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+            { fd: 9, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+          ],
+          resources: [
+            { kind: "vfs", resource: "file", kernelFd: 1 },
+            { kind: "vfs", resource: "file", kernelFd: 4 },
+          ],
+          launchData: false,
+          stagePreopens: [
+            { path: "/pre-reuse", minFd: 1 },
+            { path: "/pre-collide", minFd: 9 },
+          ],
+        },
+        2,
+      );
+      expect(guestB.launch.transport.bindings.map((b) => b.fd)).toEqual([1, 9, 10]);
+      expect(guestB.wasi.descriptors.get(11)).toBeUndefined();
+      expect(guestB.readFd(11).errno).toBe(WASI_EBADF);
+      expect(guestB.readFd(9)).toEqual({ errno: 0, text: "live-remapped" });
+
+      const reused = guestB.pathOpen(1, "reused.txt", 0, RIGHT_FD_READ);
+      expect(reused.errno).toBe(0);
+      expect(guestB.readFd(reused.fd)).toEqual({ errno: 0, text: "from-reused-preopen" });
+
+      const collided = guestB.pathOpen(10, "collided.txt", 0, RIGHT_FD_READ);
+      expect(collided.errno).toBe(0);
+      expect(guestB.readFd(collided.fd)).toEqual({ errno: 0, text: "from-collided-preopen" });
+    } finally {
+      await h.dispose();
+    }
+  });
 });
