@@ -7,6 +7,8 @@ import type { ControlCells } from "./control.js";
 import type { OutcomeWord } from "./outcome.js";
 import type { ResolvedCommand } from "./registry.js";
 import type { DescriptorTable } from "../core/descriptors.js";
+import type { StageFileAction } from "../vfs/kernel/process-table.js";
+import type { ExecutableCwdContext } from "../vfs/types.js";
 
 export const Signal = objectFreeze({
   SIGHUP: 1,
@@ -127,6 +129,18 @@ export function checkedProcessCwd(value: unknown): string {
     throw new ProcessError(ProcessErrno.INVAL, "invalid process cwd");
   return value;
 }
+/** Optional colon-delimited PATH string for bare-name executable lookup at the child's final cwd. */
+export function checkedSearchPath(value: unknown, executable: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.includes("\0") ||
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value) ||
+    executable.includes("/")
+  )
+    throw new ProcessError(ProcessErrno.INVAL, "invalid searchPath");
+  return value;
+}
 export interface SpawnRequest {
   processKind?: ProcessKind;
   executable: string;
@@ -138,6 +152,20 @@ export interface SpawnRequest {
   /** New jobs only; omission preserves independent foreground/background jobs. */
   jobLifetime?: JobLifetime;
   fds: DescriptorBinding[];
+  /** Snapshot all live parent descriptors in exact-table mode (POSIX spawn / exec). */
+  exactDescriptors?: boolean;
+  /** Ordered `posix_spawn` file actions staged in the filesystem kernel. */
+  fileActions?: readonly StageFileAction[];
+  /** Optional `POSIX_SPAWN_SETSIGMASK` override (64-bit unsigned signal set). */
+  signalMask?: bigint;
+  /** Optional `POSIX_SPAWN_SETSIGDEF` reset mask (64-bit unsigned signal set). */
+  signalDefault?: bigint;
+  /** Optional colon-delimited PATH string for bare-name lookup at the child's final cwd. */
+  searchPath?: string;
+  /** Host-only: retained kernel cwd has no resolvable pathname (for example, unlinked). */
+  unresolvedCwd?: boolean;
+  /** Host-only: live kernel process/context whose retained cwd resolves relative executable paths. */
+  cwdContext?: ExecutableCwdContext;
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
   /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */
@@ -149,7 +177,17 @@ export interface SpawnRequest {
 }
 export type ExecRequest = Omit<
   SpawnRequest,
-  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup" | "pgroup" | "setsid"
+  | "job"
+  | "jobLifetime"
+  | "worker"
+  | "processKind"
+  | "cgroup"
+  | "pgroup"
+  | "setsid"
+  | "fileActions"
+  | "signalMask"
+  | "signalDefault"
+  | "searchPath"
 >;
 /** Owned copy of the POSIX spawn attributes; threads share their process's membership. */
 export function checkedSpawnAttributes(

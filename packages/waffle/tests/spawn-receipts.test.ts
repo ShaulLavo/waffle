@@ -316,9 +316,12 @@ test("duplicate plain-attached receipts with held attachment settle through earl
   };
   receipts.receive(payload(first, 1001));
   receipts.receive(payload(duplicate, 1002));
+  expect(receipts.receivedPids(1).has(first.pid)).toBe(true);
+  expect(receipts.receivedPids(1).has(duplicate.pid)).toBe(true);
   joins.releaseAll(new Error("disposed"));
   await receipts.fence();
   channel.port2.close();
   expect(receipts.size).toBe(0);
+  expect(receipts.receivedPids(1).size).toBe(0);
   expect(reports).toEqual([]);
 });

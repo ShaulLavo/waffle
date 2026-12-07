@@ -338,6 +338,93 @@ describe("owner request codec", () => {
     expect(errno(() => decodeOwnerRequest(huge))).toBe(ProcessErrno.INVAL);
   });
 
+  test("truncating signalMask, signalDefault, or searchPath and setting unknown binding or request flag bits fail EINVAL", () => {
+    // 1. Truncate each byte of trailing signalMask (8 bytes) when signalDefault is omitted.
+    const maskOnly = encodeOwnerRequest(
+      body({ exactDescriptors: true, fds: [], signalMask: 0x0102_0304_0506_0708n }),
+    );
+    expect(decodeOwnerRequest(maskOnly).signalMask).toBe(0x0102_0304_0506_0708n);
+    for (let drop = 1; drop <= 8; drop++) {
+      expect(errno(() => decodeOwnerRequest(maskOnly.slice(0, maskOnly.byteLength - drop)))).toBe(
+        ProcessErrno.INVAL,
+      );
+    }
+
+    // 2. Truncate each byte of trailing signalDefault (8 bytes) when both masks are set.
+    const bothMasks = encodeOwnerRequest(
+      body({
+        exactDescriptors: true,
+        fds: [],
+        signalMask: 0x1122_3344_5566_7788n,
+        signalDefault: 0x99aa_bbcc_ddee_ff00n,
+      }),
+    );
+    const decodedBoth = decodeOwnerRequest(bothMasks);
+    expect(decodedBoth.signalMask).toBe(0x1122_3344_5566_7788n);
+    expect(decodedBoth.signalDefault).toBe(0x99aa_bbcc_ddee_ff00n);
+    for (let drop = 1; drop <= 8; drop++) {
+      expect(errno(() => decodeOwnerRequest(bothMasks.slice(0, bothMasks.byteLength - drop)))).toBe(
+        ProcessErrno.INVAL,
+      );
+    }
+
+    // 3. Round-trip and truncate trailing searchPath.
+    const withSearch = encodeOwnerRequest(
+      body({
+        exactDescriptors: true,
+        fds: [],
+        executable: "tool",
+        searchPath: "relbin:/usr/bin:",
+      }),
+    );
+    expect(decodeOwnerRequest(withSearch).searchPath).toBe("relbin:/usr/bin:");
+    for (let drop = 1; drop <= 6; drop++) {
+      expect(
+        errno(() => decodeOwnerRequest(withSearch.slice(0, withSearch.byteLength - drop))),
+      ).toBe(ProcessErrno.INVAL);
+    }
+
+    // 4. Unknown bits in the expanded binding flags word fail EINVAL.
+    const withCloexec = encodeOwnerRequest(
+      body({
+        exactDescriptors: true,
+        fds: [],
+        bindings: [
+          {
+            fd: 3,
+            reference: 0,
+            rightsBase: KNOWN_RIGHTS,
+            rightsInheriting: KNOWN_RIGHTS,
+            preopen: "/",
+            cloexec: true,
+          },
+        ],
+      }),
+    );
+    // Resource list: count (4), vfs tag (1), kind (1), kernelFd (8), slotIncarnation (4).
+    const bindingCountOffset =
+      withCloexec.byteLength - (4 + 1 + 1 + 8 + 4) - (4 + 4 + 4 + 16 + 5) - 4;
+    const bindingFlagsOffset = bindingCountOffset + 4;
+    const checkView = new DataView(
+      withCloexec.buffer,
+      withCloexec.byteOffset,
+      withCloexec.byteLength,
+    );
+    expect(checkView.getUint32(bindingCountOffset, true)).toBe(1);
+    expect(checkView.getUint32(bindingFlagsOffset, true)).toBe(3); // FLAG_PREOPEN | FLAG_CLOEXEC
+    for (const badBit of [4, 0x100, 0x8000_0000]) {
+      const mutated = withCloexec.slice();
+      new DataView(mutated.buffer).setUint32(bindingFlagsOffset, 3 | badBit, true);
+      expect(errno(() => decodeOwnerRequest(mutated))).toBe(ProcessErrno.INVAL);
+    }
+
+    // 5. Unknown bit in the top-level request flags word fails EINVAL.
+    const badTopFlags = withCloexec.slice();
+    const topView = new DataView(badTopFlags.buffer);
+    topView.setUint32(2, topView.getUint32(2, true) | 8192, true);
+    expect(errno(() => decodeOwnerRequest(badTopFlags))).toBe(ProcessErrno.INVAL);
+  });
+
   test("a number that does not fit its field is refused, never wrapped", () => {
     for (const fds of [[7], [{ child: 1.5, parent: 0 }], [{ child: 2 ** 31, parent: 0 }]])
       expect(errno(() => encodeOwnerRequest(body({ fds: fds as never })))).toBe(ProcessErrno.INVAL);

@@ -703,6 +703,13 @@ export function validateOpenTarget(params: {
     accessMaskFor(params.options.access),
     effectiveFlags,
   );
+  if (params.inode.kind === "device" && isTtyDeviceId(params.inode.deviceId)) {
+    throw new VfsErrnoError(Errno.ENOTSUP, "Character device requires TTY transport");
+  }
+}
+
+function isTtyDeviceId(deviceId: string | undefined): boolean {
+  return deviceId === "ptmx" || deviceId === "tty" || (deviceId?.startsWith("pts:") ?? false);
 }
 
 /** Atomically retain an open directory pin for `openRoot`, verify liveness, and capture entry anchors. */

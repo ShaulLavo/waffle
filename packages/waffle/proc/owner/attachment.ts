@@ -1,4 +1,6 @@
+import { allocateSharedControl } from "../../memory/allocator.js";
 import {
+  arrayAppend,
   isSharedArrayBuffer,
   objectGetOwnPropertyDescriptor,
   objectGetPrototypeOf,
@@ -9,6 +11,7 @@ import {
   setHas,
   stringIsWellFormed,
   WeakMapConstructor,
+  weakMapGet,
   weakMapHas,
   weakMapSet,
 } from "../intrinsics.ts";
@@ -31,6 +34,9 @@ export interface WirePipe {
   readonly incarnation: number;
 }
 
+/** Why an exact-spawn descriptor slot cannot be transferred to the child if it survives. */
+export type UntransferableReason = "socket" | "dropped";
+
 export type WireResource =
   | {
       readonly kind: "vfs";
@@ -52,7 +58,9 @@ export type WireResource =
   /** A description with no shared state, such as a terminal or the null device. */
   | { readonly kind: "plain"; readonly token: unknown }
   /** A cloneable opaque token carried in the request's launch attachment. */
-  | { readonly kind: "plain-attached" };
+  | { readonly kind: "plain-attached" }
+  /** A placeholder for a slot kept only through ordered file actions (never transferred). */
+  | { readonly kind: "untransferable"; readonly reason: UntransferableReason };
 
 /** A wire resource after the owner's turn: the child's reservations and cloned kernel fds. */
 export type CommittedResource =
@@ -63,6 +71,8 @@ export type CommittedResource =
       readonly resource: "file" | "directory" | "socket";
       readonly kernelFd: number;
     }
+  | { readonly kind: "null-device-staged"; readonly fdflags: number }
+  | { readonly kind: "machine-id-staged"; readonly machineId: string; readonly fdflags: number }
   | { readonly kind: "pipe"; readonly reservation: PipeReservation }
   | {
       readonly kind: "tty";
@@ -75,7 +85,10 @@ export type CommittedResource =
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   | { readonly kind: "plain"; readonly token: unknown }
-  | { readonly kind: "plain-attached" };
+  | { readonly kind: "plain-attached" }
+  | { readonly kind: "untransferable"; readonly reason: UntransferableReason }
+  /** Original resource slot dropped by close-on-exec or file actions; consumes its attachment entry. */
+  | { readonly kind: "dropped" };
 
 /** The shared part of one description, by the same reference index as the request. */
 export type AttachmentEntry =
@@ -128,7 +141,12 @@ export function requestNeedsAttachment(request: {
   if (request.launchData === true) return true;
   for (let index = 0; index < request.resources.length; index++) {
     const resource = request.resources[index] as { readonly kind?: unknown } | null;
-    if (resource?.kind !== "plain" && resource?.kind !== "socket") return true;
+    if (
+      resource?.kind !== "plain" &&
+      resource?.kind !== "socket" &&
+      resource?.kind !== "untransferable"
+    )
+      return true;
   }
   return false;
 }
@@ -172,10 +190,18 @@ export function isPlainObject(value: unknown): value is object {
 
 const objectPrototype = objectGetPrototypeOf({});
 const inlinePlainTokens = new WeakMapConstructor<object, true>();
+const untransferableTokens = new WeakMapConstructor<object, UntransferableReason>();
 
 /** Mark a built-in scalar-only descriptor token emitted by the runtime terminal codec. */
 export function markInlinePlainToken<T extends object>(token: T): T {
   weakMapSet(inlinePlainTokens, token, true);
+  return token;
+}
+
+/** Create a private sentinel token representing a non-transferred exact-spawn descriptor slot. */
+export function createUntransferableToken(reason: UntransferableReason): object {
+  const token = { __proto__: null };
+  weakMapSet(untransferableTokens, token, reason);
   return token;
 }
 
@@ -244,6 +270,8 @@ function hasOpaqueToken(tokens: readonly unknown[]): boolean {
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (isLosslessInlineScalar(token)) continue;
+    if (typeof token === "object" && token !== null && weakMapHas(untransferableTokens, token))
+      continue;
     if (isSharedBuiltInKind(kindOf(token))) continue;
     if (isBuiltInPlainToken(token)) continue;
     return true;
@@ -270,6 +298,12 @@ function repeatedObjects(tokens: readonly unknown[]): ReadonlySet<object> | unde
 
 /** Split one described token into what the request names and what the attachment carries. */
 function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
+  if (typeof token === "object" && token !== null) {
+    const untransferable = weakMapGet(untransferableTokens, token);
+    if (untransferable !== undefined) {
+      return { resource: { kind: "untransferable", reason: untransferable }, entry: null };
+    }
+  }
   const kind = kindOf(token);
   if (kind === "filesystem") {
     const file = token as {
@@ -391,6 +425,65 @@ function checkedFdflags(value: unknown): number {
   return value;
 }
 
+function isOwnerSynthesized(resource: CommittedResource): boolean {
+  return (
+    resource.kind === "vfs-staged" ||
+    resource.kind === "null-device-staged" ||
+    resource.kind === "machine-id-staged"
+  );
+}
+
+function countAttachedResources(committed: readonly CommittedResource[]): {
+  readonly attachedCount: number;
+  readonly hasDropped: boolean;
+} {
+  let attachedCount = 0;
+  let hasDropped = false;
+  for (let index = 0; index < committed.length; index++) {
+    const resource = committed[index]!;
+    if (!isOwnerSynthesized(resource)) attachedCount++;
+    if (resource.kind === "dropped") hasDropped = true;
+  }
+  return { attachedCount, hasDropped };
+}
+
+function appendSynthesizedResource(tokens: unknown[], resource: CommittedResource): boolean {
+  if (resource.kind === "vfs-staged") {
+    arrayAppend(
+      tokens,
+      resource.resource === "socket"
+        ? { kind: "socket", kernelFd: resource.kernelFd }
+        : { kind: "filesystem", resource: resource.resource, kernelFd: resource.kernelFd },
+    );
+    return true;
+  }
+  if (resource.kind === "null-device-staged") {
+    arrayAppend(tokens, { kind: "null-device", fdflags: resource.fdflags });
+    return true;
+  }
+  if (resource.kind === "machine-id-staged") {
+    arrayAppend(tokens, {
+      kind: "machine-id-file",
+      machineId: resource.machineId,
+      fdflags: resource.fdflags,
+      offset: allocateSharedControl(8),
+    });
+    return true;
+  }
+  return false;
+}
+
+function remapBindingReferences(bindings: { reference: number }[], remap: readonly number[]): void {
+  for (let index = 0; index < bindings.length; index++) {
+    const binding = bindings[index]!;
+    if (binding.reference < 0 || binding.reference >= remap.length) continue;
+    const mapped = remap[binding.reference]!;
+    if (mapped < 0)
+      throw malformed("malformed launch attachment: binding references dropped resource");
+    binding.reference = mapped;
+  }
+}
+
 /**
  * Join a committed resource list with its attachment, one entry per reference, of the right
  * kind and shape. `bind` turns one reservation into the child's endpoint handle; the caller
@@ -400,28 +493,37 @@ export function joinSpawnResources(
   committed: readonly CommittedResource[],
   attachment: SpawnAttachment | undefined,
   bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
+  bindings?: { reference: number }[],
 ): unknown[] {
   const entries = attachment?.entries;
-  let attachedCount = 0;
-  for (let index = 0; index < committed.length; index++) {
-    if (committed[index]!.kind !== "vfs-staged") attachedCount++;
-  }
+  const { attachedCount, hasDropped } = countAttachedResources(committed);
   if (entries !== undefined && (!Array.isArray(entries) || entries.length !== attachedCount))
     throw malformed("malformed launch attachment: entry count");
   const tokens: unknown[] = [];
+  const remap: number[] | undefined = hasDropped && bindings ? [] : undefined;
   let entryIndex = 0;
   for (let index = 0; index < committed.length; index++) {
     const resource = committed[index]!;
-    if (resource.kind === "vfs-staged") {
-      tokens.push(
-        resource.resource === "socket"
-          ? { kind: "socket", kernelFd: resource.kernelFd }
-          : { kind: "filesystem", resource: resource.resource, kernelFd: resource.kernelFd },
-      );
+    if (resource.kind === "dropped") {
+      if (remap) remap[index] = -1;
+      entryIndex++;
       continue;
     }
-    tokens.push(joinResource(resource, entries?.[entryIndex++] ?? null, bind));
+    if (remap) remap[index] = tokens.length;
+    if (appendSynthesizedResource(tokens, resource)) continue;
+    arrayAppend(
+      tokens,
+      joinResource(
+        resource as Exclude<
+          CommittedResource,
+          { readonly kind: "vfs-staged" | "null-device-staged" | "machine-id-staged" | "dropped" }
+        >,
+        entries?.[entryIndex++] ?? null,
+        bind,
+      ),
+    );
   }
+  if (bindings && remap) remapBindingReferences(bindings, remap);
   return tokens;
 }
 
@@ -435,7 +537,10 @@ function requireEntry<K extends AttachmentEntry["kind"]>(
 }
 
 function joinResource(
-  resource: Exclude<CommittedResource, { readonly kind: "vfs-staged" }>,
+  resource: Exclude<
+    CommittedResource,
+    { readonly kind: "vfs-staged" | "null-device-staged" | "machine-id-staged" | "dropped" }
+  >,
   entry: AttachmentEntry | null,
   bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
 ): unknown {
@@ -448,6 +553,9 @@ function joinResource(
     if (!objectHasOwn(plain, "token"))
       throw malformed("malformed launch attachment: missing plain token");
     return plain.token;
+  }
+  if (resource.kind === "untransferable") {
+    throw malformed("malformed launch attachment: unexpected untransferable resource");
   }
   if (resource.kind === "socket") {
     if (entry !== null) throw malformed("malformed launch attachment: unexpected entry");

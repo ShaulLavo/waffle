@@ -1,11 +1,12 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import type { VfsEngine } from "../engine.js";
+import { realpathAt } from "../engine-wasi-ops.js";
 import { traverseMountedChildren, type MountNode } from "../engine-helpers.js";
-import { Errno, isVfsErrnoError } from "../errno.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { ROOT_CALLER, type DirectoryEntry, type InodeId, type PathStat } from "../types.js";
-import type { Entry, EntryMetadata } from "./protocol.js";
+import type { Entry, EntryMetadata, HostResolvedPath } from "./protocol.js";
 
 export async function lookupPath(engine: VfsEngine, path: string): Promise<Entry | undefined> {
   const raw = encodeBytePath(path);
@@ -44,6 +45,37 @@ export async function readlinkPath(engine: VfsEngine, path: string): Promise<str
   } finally {
     await parent.parentRoot.close();
   }
+}
+
+/**
+ * Walk an absolute path as POSIX does (`..` after a missing or non-directory component fails)
+ * and name it canonically: intermediate symlinks resolve, a final symlink does not.
+ */
+export async function resolvePath(
+  engine: VfsEngine,
+  path: string,
+): Promise<HostResolvedPath | undefined> {
+  if (!path.startsWith("/")) {
+    throw new VfsErrnoError(Errno.EINVAL, "Path resolution requires an absolute path");
+  }
+  let stat: PathStat;
+  try {
+    stat = await engine.statPath(encodeBytePath(path), { follow: false });
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
+    throw err;
+  }
+  const canonical = async (raw: string) =>
+    decodePathBytes(await realpathAt(engine, encodeBytePath(raw)));
+  if (stat.kind === "directory") return { path: await canonical(path), kind: "dir" };
+  // A non-directory leaf is a real name: no trailing slash, `.` or `..` survived the walk.
+  const slash = path.lastIndexOf("/");
+  const parent = await canonical(path.slice(0, slash) || "/");
+  const resolved = `${parent === "/" ? "" : parent}/${path.slice(slash + 1)}`;
+  if (stat.kind === "symlink") {
+    return { path: resolved, kind: "symlink", target: await readlinkPath(engine, resolved) };
+  }
+  return { path: resolved, kind: stat.kind === "socket" ? "socket" : "file" };
 }
 
 function entryTimes(stat: Pick<PathStat, "ino" | "mtimeNs" | "ctimeNs">) {

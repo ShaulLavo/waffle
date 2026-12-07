@@ -45,6 +45,7 @@ import {
   valid,
   directorySlots,
   directoryJobs,
+  armedDirectoryStampUnits,
   directoryJob,
   directoryState,
   directoryHasProcessSibling,
@@ -94,6 +95,7 @@ export {
   directoryProcessValidity,
   directorySlots,
   directoryJobs,
+  armedDirectoryStampUnits,
   directoryJob,
   directoryState,
   directoryHasProcessSibling,
@@ -123,7 +125,12 @@ import {
   type ProcessExit,
   type JobLifetime,
 } from "./types.js";
-import { initializeSpawnSignals, requestSignal, signalMask } from "./signals.js";
+import {
+  initializeSpawnSignals,
+  requestSignal,
+  signalMask,
+  type SpawnSignalInit,
+} from "./signals.js";
 import {
   arrayAppend,
   atomicsCompareExchange,
@@ -359,6 +366,7 @@ export interface DirectorySpawnOptions {
   readonly onArmed?: (rollback: { readonly stamp: DirectoryStampUnit; releaseRow(): void }) => void;
   readonly checkParent?: (parent: ReturnType<typeof directoryState>) => void;
   readonly beforePublish?: () => void;
+  readonly signalInit?: SpawnSignalInit;
 }
 
 export type ReservedRowPublishMode =
@@ -606,6 +614,8 @@ function reserveDirectoryProcessIntent(
     initializeSpawnSignals(
       cells(raw, pid, 6, 65),
       liveParent ? signalMask(liveParent.signals.signalState) : 0n,
+      options?.signalInit,
+      liveParent?.signals.signalState,
     );
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, liveParent);

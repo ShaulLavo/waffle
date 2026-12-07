@@ -6,8 +6,7 @@ import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { VfsEngine } from "../engine.js";
-import { realpathAt } from "../engine-wasi-ops.js";
-import { validateRenameTrailingSlash } from "../engine-helpers.js";
+import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
@@ -36,9 +35,9 @@ import {
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
+  type ExecutableCwdContext,
   type FileIdentity,
   type MountInfo,
-  type PathStat,
   type RootOptions,
   type VolumeId,
   type WatchBatch,
@@ -67,7 +66,7 @@ import {
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
 import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
-import { lookupPath, readlinkPath } from "./path-metadata.js";
+import { lookupPath, readlinkPath, resolvePath } from "./path-metadata.js";
 import { mainThreadGrace } from "./main-thread-grace.js";
 import {
   formatErrorResponse,
@@ -78,7 +77,6 @@ import {
   type HandledRequest,
 } from "./page-replies.js";
 import {
-  type HostResolvedPath,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelEventSink,
@@ -453,7 +451,7 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true, result: st } };
       }
       case "readFile": {
-        const bytes = await this.readWholeFile(req.path, req.maxBytes);
+        const bytes = await this.readWholeFile(req.path, req.maxBytes, req.cwd);
         return { response: { id: req.id, ok: true, result: bytes } };
       }
       case "writeFile":
@@ -492,11 +490,21 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true, result: target } };
       }
       case "resolvePath": {
-        const resolved = await this.resolvePath(req.path);
+        const resolved = await resolvePath(this.engine, req.path);
         return { response: { id: req.id, ok: true, result: resolved } };
       }
-      case "resolveExecutable":
-        return ok(req.id, await this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER));
+      case "resolveExecutable": {
+        const resolved = req.cwd
+          ? await this.processTable.withCwdRefForContext(req.cwd, (cwd) =>
+              this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER, {
+                cwd,
+                allowRelative: true,
+                followFinal: true,
+              }),
+            )
+          : await this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER);
+        return ok(req.id, resolved);
+      }
       case "matchFileContent":
         validateMatchFileRequest(req);
         return ok(
@@ -1091,12 +1099,16 @@ export class VfsKernelWorkerHost {
     };
   }
 
-  private async readWholeFile(path: string, maxBytes = 16 * 1024 * 1024): Promise<Uint8Array> {
-    const file = await this.engine.openPath(
-      encodeBytePath(path),
-      { access: "read" },
-      HOST_CREATE_CALLER,
-    );
+  private async readWholeFile(
+    path: string,
+    maxBytes = 16 * 1024 * 1024,
+    cwdContext?: ExecutableCwdContext,
+  ): Promise<Uint8Array> {
+    const open = (cwd?: RetainedDirRef) =>
+      this.engine.openPath(encodeBytePath(path), { access: "read" }, HOST_CREATE_CALLER, cwd);
+    const file = cwdContext
+      ? await this.processTable.withCwdRefForContext(cwdContext, open)
+      : await open();
     try {
       const st = await file.stat();
       if (st.kind === "directory") {
@@ -1503,32 +1515,6 @@ export class VfsKernelWorkerHost {
       }
     }
     await this.rmdirPath(path);
-  }
-
-  /**
-   * Walk an absolute path as POSIX does (`..` after a missing or non-directory component fails)
-   * and name it canonically: intermediate symlinks resolve, a final symlink does not.
-   */
-  private async resolvePath(path: string): Promise<HostResolvedPath | undefined> {
-    if (!path.startsWith("/"))
-      throw new VfsErrnoError(Errno.EINVAL, "Path resolution requires an absolute path");
-    let stat: PathStat;
-    try {
-      stat = await this.engine.statPath(encodeBytePath(path), { follow: false });
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
-      throw err;
-    }
-    const canonical = async (raw: string) =>
-      decodePathBytes(await realpathAt(this.engine, encodeBytePath(raw)));
-    if (stat.kind === "directory") return { path: await canonical(path), kind: "dir" };
-    // A non-directory leaf is a real name: no trailing slash, `.` or `..` survived the walk.
-    const slash = path.lastIndexOf("/");
-    const parent = await canonical(path.slice(0, slash) || "/");
-    const resolved = `${parent === "/" ? "" : parent}/${path.slice(slash + 1)}`;
-    if (stat.kind === "symlink")
-      return { path: resolved, kind: "symlink", target: await readlinkPath(this.engine, resolved) };
-    return { path: resolved, kind: stat.kind === "socket" ? "socket" : "file" };
   }
 
   private async symlinkPath(target: string, path: string): Promise<void> {

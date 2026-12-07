@@ -79,6 +79,7 @@ run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/pos
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/kernel-cwd.patch"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/process-groups.patch"
 run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/tty.patch"
+run patch --batch --forward -p1 -d "$work/source" < "$repo/patches/wasi-libc/posix-spawn-exec.patch"
 run cmake -S "$work/source" -B "$work/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="$sdk/bin/clang" \

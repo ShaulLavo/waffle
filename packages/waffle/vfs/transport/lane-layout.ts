@@ -205,6 +205,10 @@ export const StageContextFlagBit = {
   DROP_CLOEXEC: 1 << 1,
   BY_CONTEXT_KEY: 1 << 2,
   WITH_EXPECTED_GRANTS: 1 << 3,
+  SELECTED_FDS: 1 << 4,
+  HAS_MACHINE_ID: 1 << 5,
+  HAS_GUEST_FDS: 1 << 6,
+  INCLUDE_CWD: 1 << 7,
 } as const;
 
 export const SpawnFdsFlagBit = {

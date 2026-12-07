@@ -13,6 +13,7 @@ import {
   dataViewSetBigUint64,
   dataViewSetInt32,
   dataViewSetUint32,
+  objectFreeze,
   objectValues,
   typedArrayBuffer,
   typedArrayByteLength,
@@ -37,6 +38,12 @@ import {
   type Readiness,
   type Stream,
 } from "../core/descriptors.js";
+import {
+  isValidFd,
+  parseOptionalExactDescriptors,
+  parseOptionalFileActions,
+  parseSignalSetField,
+} from "./owner/spawn-action-parse.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { decodeTtyEndpointReply, TtyEndpoint } from "./tty/endpoint.js";
@@ -74,6 +81,7 @@ import {
   checkedKillSignal,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSearchPath,
   checkedSpawnAttributes,
   checkedCgroup,
   ownCgroup,
@@ -319,7 +327,7 @@ export class ProcessABI {
     }
     this.now = options.now ?? clock;
     const processIdentity = snapshotLogicalProcessIdentity(options.processIdentity);
-    this.imports = Object.freeze({
+    this.imports = objectFreeze({
       getpid: () => options.pid,
       process_id: () => processIdentity.pid,
       parent_process_id: () => processIdentity.parentPid,
@@ -533,34 +541,30 @@ export class ProcessABI {
       this.options.service.accessStart?.(this.options.pid, path, cwd, this.options.wake) ?? -NOSYS
     );
   }
-  private spawnRequest(ptr: number, length: number, replacing = false): SpawnRequest {
-    // Guest memory may be resizable; TextDecoder's WebIDL input requires a fixed buffer.
-    const bytes = new Uint8ArrayConstructor(this.span(ptr, length));
-    let request: unknown;
-    try {
-      request = JSON.parse(decode.decode(bytes));
-    } catch {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn JSON");
-    }
-    if (replacing && request && typeof request === "object") {
-      if (
-        objectHasOwn(request, "job") ||
-        objectHasOwn(request, "jobLifetime") ||
-        objectHasOwn(request, "worker") ||
-        objectHasOwn(request, "processKind") ||
-        objectHasOwn(request, "cgroup") ||
-        objectHasOwn(request, "pgroup") ||
-        objectHasOwn(request, "setsid")
-      )
+  private rejectExecOnlyFields(request: object): void {
+    const disallowed = [
+      "job",
+      "jobLifetime",
+      "worker",
+      "processKind",
+      "cgroup",
+      "pgroup",
+      "setsid",
+      "fileActions",
+      "signalMask",
+      "signalDefault",
+      "searchPath",
+    ];
+    for (let index = 0; index < disallowed.length; index++) {
+      if (objectHasOwn(request, disallowed[index]!)) {
         throw new ProcessError(
           ProcessErrno.INVAL,
-          "exec cannot select a job, worker, cgroup or process group",
+          "exec cannot select a job, worker, cgroup, process group, fileActions or signal attributes",
         );
-      request = { ...request, job: 0 };
+      }
     }
-    const object = request as Partial<SpawnRequest> | null;
-    const fd = (value: unknown): value is number =>
-      typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MAX_DESCRIPTOR;
+  }
+  private checkedBaseSpawnFields(object: Partial<SpawnRequest> | null): void {
     if (
       !object ||
       typeof object !== "object" ||
@@ -575,21 +579,78 @@ export class ProcessABI {
       typeof object.cwd !== "string" ||
       !object.cwd ||
       !Number.isInteger(object.job) ||
-      object.job! < -1 ||
-      !Array.isArray(object.fds) ||
-      !object.fds.every(
+      object.job! < -1
+    ) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
+    }
+  }
+  private parseSpawnFds(
+    object: Partial<SpawnRequest>,
+    exactDescriptors: boolean | undefined,
+  ): DescriptorBinding[] {
+    const rawFds = objectHasOwn(object, "fds") ? object.fds : undefined;
+    if (exactDescriptors === true) {
+      if (rawFds !== undefined && (!Array.isArray(rawFds) || rawFds.length > 0)) {
+        throw new ProcessError(
+          ProcessErrno.INVAL,
+          "exactDescriptors cannot be combined with explicit fds",
+        );
+      }
+      return [];
+    }
+    if (
+      !Array.isArray(rawFds) ||
+      !rawFds.every(
         (binding) =>
-          binding && typeof binding === "object" && fd(binding.child) && fd(binding.parent),
+          binding &&
+          typeof binding === "object" &&
+          isValidFd(binding.child) &&
+          isValidFd(binding.parent),
       )
     ) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
     }
-    checkedJobLifetime(object.job!, object.jobLifetime);
-    checkedProcessCwd(object.cwd);
-    checkedProcessKind(object.processKind);
-    checkedCgroup(ownCgroup(object));
-    checkedSpawnAttributes(object);
-    return { ...(object as SpawnRequest), fds: this.withoutCloseOnExec(object.fds) };
+    return this.withoutCloseOnExec(rawFds as DescriptorBinding[]);
+  }
+  private spawnRequest(ptr: number, length: number, replacing = false): SpawnRequest {
+    // Guest memory may be resizable; TextDecoder's WebIDL input requires a fixed buffer.
+    const bytes = new Uint8ArrayConstructor(this.span(ptr, length));
+    let request: unknown;
+    try {
+      request = JSON.parse(decode.decode(bytes));
+    } catch {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn JSON");
+    }
+    if (replacing && request && typeof request === "object") {
+      this.rejectExecOnlyFields(request);
+      request = { ...request, job: 0 };
+    }
+    const object = request as Partial<SpawnRequest> | null;
+    this.checkedBaseSpawnFields(object);
+    if (objectHasOwn(object!, "unresolvedCwd") || objectHasOwn(object!, "cwdContext")) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
+    }
+    const exactDescriptors = parseOptionalExactDescriptors(object!);
+    const fds = this.parseSpawnFds(object!, exactDescriptors);
+    const fileActions = parseOptionalFileActions(object!, exactDescriptors);
+    const signalMask = parseSignalSetField(object!, "signalMask");
+    const signalDefault = parseSignalSetField(object!, "signalDefault");
+    const rawSearchPath = objectHasOwn(object!, "searchPath") ? object!.searchPath : undefined;
+    const searchPath = checkedSearchPath(rawSearchPath, object!.executable!);
+    checkedJobLifetime(object!.job!, object!.jobLifetime);
+    checkedProcessCwd(object!.cwd!);
+    checkedProcessKind(object!.processKind);
+    checkedCgroup(ownCgroup(object!));
+    checkedSpawnAttributes(object!);
+    return {
+      ...(object as SpawnRequest),
+      fds,
+      ...(exactDescriptors === undefined ? {} : { exactDescriptors }),
+      ...(fileActions === undefined ? {} : { fileActions }),
+      ...(signalMask === undefined ? {} : { signalMask }),
+      ...(signalDefault === undefined ? {} : { signalDefault }),
+      ...(searchPath === undefined ? {} : { searchPath }),
+    };
   }
   /** The transition drops every binding whose parent descriptor is close-on-exec. */
   private withoutCloseOnExec(fds: readonly DescriptorBinding[]): DescriptorBinding[] {
@@ -619,6 +680,9 @@ export class ProcessABI {
         env: parsed.env,
         cwd: parsed.cwd,
         fds: parsed.fds,
+        ...(parsed.exactDescriptors === undefined
+          ? {}
+          : { exactDescriptors: parsed.exactDescriptors }),
       };
       if (!this.options.service.exec)
         throw new ProcessError(NOSYS, "process service has no exec capability");

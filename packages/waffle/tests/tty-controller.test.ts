@@ -2412,7 +2412,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
 
     const controllerToDispose: TtyController[] = [];
     try {
-      await runtime.filesystem.ready;
+      await runtime.filesystem.ready();
       const service = await runtime.processes();
       const rootIdentity = runtime.filesystem.createIdentity();
       rootPidForDone = rootIdentity.pid;
@@ -2524,7 +2524,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         worker: () => new KernelWorker() as unknown as Worker,
       });
       try {
-        await directFs.ready;
+        await directFs.ready();
         const sharedBuf = allocateTtyTable();
         const sharedWords = new Int32Array(sharedBuf);
         directFs.setTtyTable(10, sharedBuf);

@@ -83,6 +83,8 @@ export type OwnerControlMessage =
       readonly identity: SharedArrayBuffer;
       readonly pipeRegistry: PipePublicationRegistryHandle;
       readonly vfsAllocator: SharedArrayBuffer;
+      /** Virtual `/etc/machine-id` configured on this root's filesystem, if any. */
+      readonly machineId?: string;
       /** Shared TTY readiness/generation table for this root (allocated if omitted). */
       readonly ttyTable?: SharedArrayBuffer;
       /** Whether fatal guest signals await a page `signal-ack` before completing the lane. */
@@ -359,6 +361,7 @@ export class ProcessOwnerService {
           ttyTable,
           ttys,
           vfsAllocator: message.vfsAllocator,
+          ...(message.machineId === undefined ? {} : { machineId: message.machineId }),
           ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
         };
         this.roots.set(message.key, root);

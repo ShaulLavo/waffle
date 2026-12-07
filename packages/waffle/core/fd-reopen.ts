@@ -3,7 +3,8 @@ import {
   RIGHT_FD_WRITE as WRITE,
   RIGHT_PATH_OPEN as PATH_OPEN,
   RIGHT_PATH_FILESTAT_SET_SIZE as PATH_RESIZE,
-  RIGHTS_SET_MODE,
+  resolveFileAliasModeRights,
+  resolveNonFileAliasRights,
 } from "./rights.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
 import { createMachineIdFile } from "./devices.js";
@@ -59,13 +60,14 @@ function resolveNonFileRights(
   intersectCapabilities: boolean,
   accessMask: bigint,
 ): { readonly base: bigint; readonly inheriting: bigint } | number {
-  if (intersectCapabilities) {
-    if ((base & accessMask & ~source.rightsBase) !== 0n) return -2;
-    return { base: base & source.rightsBase, inheriting: inheriting & source.rightsInheriting };
-  }
-  if ((base & source.rightsBase) !== base) return -2;
-  if ((inheriting & source.rightsInheriting) !== inheriting) return -2;
-  return { base, inheriting };
+  return resolveNonFileAliasRights(
+    source.rightsBase,
+    source.rightsInheriting,
+    base,
+    inheriting,
+    intersectCapabilities,
+    accessMask,
+  );
 }
 
 /** Open the inode again, not its old pathname. Negative results are WASI errno. */
@@ -119,11 +121,16 @@ export function reopenDescriptor(
   if (!root || !(root.rightsBase & PATH_OPEN)) return -76;
   if ((base & root.rightsInheriting) !== base) return -76;
   if ((inheriting & root.rightsInheriting) !== inheriting) return -76;
-  const unavailableBaseMode = base & RIGHTS_SET_MODE & ~source.rightsBase;
-  const unavailableInheritingMode = inheriting & RIGHTS_SET_MODE & ~source.rightsInheriting;
-  if (!intersectCapabilities && (unavailableBaseMode || unavailableInheritingMode)) return -76;
-  base &= ~unavailableBaseMode;
-  inheriting &= ~unavailableInheritingMode;
+  const modeRights = resolveFileAliasModeRights(
+    source.rightsBase,
+    source.rightsInheriting,
+    base,
+    inheriting,
+    intersectCapabilities,
+  );
+  if (typeof modeRights === "number") return modeRights;
+  base = modeRights.base;
+  inheriting = modeRights.inheriting;
   if (oflags & 8 && !(root.rightsBase & PATH_RESIZE)) return -76;
   return reopenInode(table, fs, source.resource.handle, oflags, fdflags, base, inheriting);
 }
@@ -524,6 +531,11 @@ function rootHandle(table: DescriptorTable, fs: FileSystem, directory: Descripto
   return root?.kind === "directory" ? root.handle : fs.preopen("/");
 }
 
+function isRootHandle(fs: FileSystem, handle: number): boolean {
+  if (fs.isRootDirectory) return fs.isRootDirectory(handle);
+  return sameInode(fs, handle, fs.preopen("/"));
+}
+
 /** Ordinary paths return their one resolved result; virtual aliases use the component walker.
  * Without `rooted` only the root directory sees aliases. A `rooted` lookup is in the guest's
  * root namespace (see FileSystem.resolve) from any directory: an absolute target restarts at
@@ -541,7 +553,7 @@ export function resolveDescriptorPath(
 ): DescriptorPath | number | undefined {
   if (directory.resource.kind !== "directory") return undefined;
   const handle = startHandle ?? directory.resource.handle;
-  if (!rooted && directory.preopen !== "/" && !sameInode(fs, handle, fs.preopen("/"))) {
+  if (!rooted && directory.preopen !== "/" && !isRootHandle(fs, handle)) {
     if (!hasMachineId || !path.includes("machine-id")) return undefined;
     const resolved = fs.resolve(handle, path, finalLink === "follow", false);
     if (typeof resolved === "number") return undefined;

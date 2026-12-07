@@ -22,6 +22,7 @@ import { createRuntime } from "../runtime.ts";
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
 import { GuestIO, guestFixture } from "./vfs-guest.ts";
+import { verifySpawnStartupObservation } from "../tests/spawn-libc-startup.ts";
 import { signalCases } from "../tests/signal-libc-runtime.ts";
 import {
   CommandCleanupError,
@@ -539,6 +540,62 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   ]);
   await run(
     wasm.concat([
+      join(repo, "tests/fixtures/libc-posix-spawn-exec.c"),
+      commandCwdObject,
+      processObject,
+      locksObject,
+      "-o",
+      join(root, "libc-posix-spawn-exec.wasm"),
+    ]),
+  );
+  await run(
+    wasm.concat([
+      join(repo, "tests/fixtures/libc-spawn-startup-obs.c"),
+      commandCwdObject,
+      processObject,
+      "-o",
+      join(root, "libc-spawn-startup-obs.wasm"),
+    ]),
+  );
+  const buildersStock = join(root, "spawn-builders-stock.c");
+  writeFileSync(
+    buildersStock,
+    [
+      "#define _GNU_SOURCE",
+      "#include <fcntl.h>",
+      "#include <signal.h>",
+      "#include <spawn.h>",
+      "#include <stdio.h>",
+      "int main(void) {",
+      "  posix_spawnattr_t attr;",
+      "  posix_spawn_file_actions_t fa;",
+      "  sigset_t mask;",
+      "  short flags = 0;",
+      "  if (posix_spawnattr_init(&attr) != 0) return 1;",
+      "  sigemptyset(&mask);",
+      "  sigaddset(&mask, SIGUSR1);",
+      "  if (posix_spawnattr_setsigmask(&attr, &mask) != 0) return 2;",
+      "  if (posix_spawnattr_setsigdefault(&attr, &mask) != 0) return 3;",
+      "  if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF) != 0) return 4;",
+      "  if (posix_spawnattr_getflags(&attr, &flags) != 0 || flags != (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)) return 5;",
+      "  if (posix_spawnattr_destroy(&attr) != 0) return 6;",
+      "  if (posix_spawn_file_actions_init(&fa) != 0) return 7;",
+      '  if (posix_spawn_file_actions_addopen(&fa, 5, "/tmp/x", O_RDONLY, 0) != 0) return 8;',
+      "  if (posix_spawn_file_actions_adddup2(&fa, 5, 1) != 0) return 9;",
+      "  if (posix_spawn_file_actions_addclose(&fa, 5) != 0) return 10;",
+      '  if (posix_spawn_file_actions_addchdir_np(&fa, "/tmp") != 0) return 11;',
+      "  if (posix_spawn_file_actions_addfchdir_np(&fa, 3) != 0) return 12;",
+      "  if (posix_spawn_file_actions_addclosefrom_np(&fa, 8) != 0) return 13;",
+      "  if (posix_spawn_file_actions_destroy(&fa) != 0) return 14;",
+      '  printf("builders: ok\\n");',
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await run(wasm.concat([buildersStock, "-o", join(root, "spawn-builders-stock.wasm")]));
+  await run(
+    wasm.concat([
       join(repo, "tests/fixtures/libc-cloexec-stock.c"),
       "-o",
       join(root, "libc-cloexec-stock.wasm"),
@@ -552,6 +609,15 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
     join(repo, "tests/fixtures/libc-process.c"),
     "-o",
     join(root, "libc-process-native"),
+  ]);
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    join(repo, "tests/fixtures/libc-posix-spawn-exec.c"),
+    "-o",
+    join(root, "libc-posix-spawn-exec-native"),
   ]);
   await verifySysWaitHeaderAndKillLinks(sysroot, processObject, commandCwdObject);
 }
@@ -648,12 +714,39 @@ async function runProcessFixtures(): Promise<void> {
   const native = await capture([join(fixtures, "libc-process-native")]);
   assertCompleted(native);
   assert.equal(native.stdout, expected);
+  const spawnExpected = readFileSync(
+    join(repo, "tests/fixtures/libc-posix-spawn-exec.expected"),
+    "utf8",
+  );
+  const spawnNative = await capture([join(fixtures, "libc-posix-spawn-exec-native")]);
+  assertCompleted(spawnNative);
+  assert.equal(spawnNative.stderr, "");
+  assert.equal(spawnNative.stdout, spawnExpected);
   const stock = new WebAssembly.Module(readFileSync(join(fixtures, "libc-cloexec-stock.wasm")));
   assert.deepEqual(
     WebAssembly.Module.imports(stock).filter(
       (entry) => entry.module === "runtime_proc" || entry.module === "runtime_fs",
     ),
     [],
+  );
+  const buildersStock = new WebAssembly.Module(
+    readFileSync(join(fixtures, "spawn-builders-stock.wasm")),
+  );
+  assert.deepEqual(
+    WebAssembly.Module.imports(buildersStock).filter(
+      (entry) => entry.module === "runtime_proc" || entry.module === "runtime_fs",
+    ),
+    [],
+  );
+  const buildersRun = await capture([
+    process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+    "run",
+    join(fixtures, "spawn-builders-stock.wasm"),
+  ]);
+  assertCompleted(buildersRun);
+  assert.equal(buildersRun.stdout, "builders: ok\n");
+  await verifySpawnStartupObservation(
+    new Uint8Array(readFileSync(join(fixtures, "libc-spawn-startup-obs.wasm"))),
   );
   const control = await capture([
     process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
@@ -821,7 +914,7 @@ async function runLibcFixtureBrowserRunner(): Promise<void> {
   const compared = (nativeComparedFixtures as readonly string[]).concat([sjljFixture]);
   await run(
     ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
-      ["--fixture", "libc-process"],
+      ["--fixture", "libc-process", "--fixture", "libc-posix-spawn-exec"],
       compared.flatMap((name) => ["--fixture", name]),
       ["chromium", "firefox", "webkit"],
     ),
@@ -1172,6 +1265,10 @@ async function runMain(): Promise<void> {
     "process-groups.wasm",
     "tty-libc.wasm",
     "tty-rust-layout.wasm",
+    "libc-posix-spawn-exec.wasm",
+    "libc-posix-spawn-exec-native",
+    "libc-spawn-startup-obs.wasm",
+    "spawn-builders-stock.wasm",
     "libc-cloexec-stock.wasm",
     "kill-only.wasm",
     "kill-only-reordered.wasm",

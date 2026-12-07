@@ -351,6 +351,11 @@ export class TtyController {
     return this.processCtty.get(logicalPid);
   }
 
+  /** Verify `sourceImageKey` holds a live endpoint for a deferred exact-spawn transfer. */
+  checkTransfer(sourceImageKey: number, endpointId: number): void {
+    this.requireHeldEndpoint(sourceImageKey, endpointId);
+  }
+
   /** Create a transfer hold for spawn/exec inheritance, checked against `sourceImageKey`. */
   retainTransfer(sourceImageKey: number, endpointId: number): TtyTransferRecord {
     const entry = this.requireHeldEndpoint(sourceImageKey, endpointId);

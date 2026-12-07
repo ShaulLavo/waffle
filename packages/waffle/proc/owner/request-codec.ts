@@ -45,12 +45,13 @@ import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
  * its items; optional fields are announced by bits in the leading flags word.
  */
 
-interface OwnerWireBinding {
+export interface OwnerWireBinding {
   readonly fd: number;
   readonly reference: number;
   readonly rightsBase: bigint;
   readonly rightsInheriting: bigint;
   readonly preopen?: string;
+  readonly cloexec?: boolean;
 }
 
 /** Everything the owner needs in its turns, and nothing that holds a reference. */
@@ -69,10 +70,18 @@ export interface OwnerRequestBody {
   readonly resources: WireResource[];
   /** The executor's launch data travels in the attachment. */
   readonly launchData: boolean;
+  /** Exact-table descriptor policy (POSIX spawn). */
+  readonly exactDescriptors?: boolean;
+  /** Optional `POSIX_SPAWN_SETSIGMASK` 64-bit signal mask. */
+  readonly signalMask?: bigint;
+  /** Optional `POSIX_SPAWN_SETSIGDEF` 64-bit signal default reset mask. */
+  readonly signalDefault?: bigint;
   /** Optional ordered `posix_spawn` file actions staged via `STAGE_CONTEXT` (I6). */
   readonly stageActions?: readonly StageFileAction[];
   /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
   readonly stagePreopens?: readonly StagePreopenSpec[];
+  /** Optional colon-delimited PATH string for bare-name lookup at child's final staged cwd. */
+  readonly searchPath?: string;
   /** POSIX_SPAWN_SETPGROUP: 0 makes the child a group leader; a positive id joins that group. */
   readonly pgroup?: number;
   /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
@@ -177,6 +186,10 @@ const FLAG_STAGE_ACTIONS = 32;
 const FLAG_STAGE_PREOPENS = 64;
 const FLAG_PGROUP = 128;
 const FLAG_SETSID = 256;
+const FLAG_EXACT_DESCRIPTORS = 512;
+const FLAG_SIGNAL_MASK = 1024;
+const FLAG_SIGNAL_DEFAULT = 2048;
+const FLAG_SEARCH_PATH = 4096;
 const FLAGS =
   FLAG_PROCESS_KIND |
   FLAG_JOB_LIFETIME |
@@ -186,8 +199,14 @@ const FLAGS =
   FLAG_STAGE_ACTIONS |
   FLAG_STAGE_PREOPENS |
   FLAG_PGROUP |
-  FLAG_SETSID;
+  FLAG_SETSID |
+  FLAG_EXACT_DESCRIPTORS |
+  FLAG_SIGNAL_MASK |
+  FLAG_SIGNAL_DEFAULT |
+  FLAG_SEARCH_PATH;
 const FLAG_PREOPEN = 1;
+const FLAG_CLOEXEC = 2;
+const BINDING_FLAGS = FLAG_PREOPEN | FLAG_CLOEXEC;
 
 const ACTION_OPEN = 1;
 const ACTION_CLOSE = 2;
@@ -233,6 +252,7 @@ const RESOURCE_MACHINE_ID_FILE = 4;
 const RESOURCE_PLAIN = 5;
 const RESOURCE_PLAIN_ATTACHED = 6;
 const RESOURCE_SOCKET = 7;
+const RESOURCE_UNTRANSFERABLE = 8;
 
 const VALUE_UNDEFINED = 0;
 const VALUE_NULL = 1;
@@ -475,7 +495,7 @@ function writeOptionalIncarnation(writer: Writer, value: number | undefined): vo
     writer.u32(0);
     return;
   }
-  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) throw malformed();
+  if (!isInteger(value) || value < 0 || value > 0xffff_ffff) throw malformed();
   writer.u32(value);
 }
 
@@ -503,6 +523,11 @@ function writeResource(writer: Writer, resource: WireResource): void {
     return writeValue(writer, resource.token, 0);
   }
   if (resource.kind === "plain-attached") return writer.u8(RESOURCE_PLAIN_ATTACHED);
+  if (resource.kind === "untransferable") {
+    if (resource.reason !== "dropped" && resource.reason !== "socket") throw malformed();
+    writer.u8(RESOURCE_UNTRANSFERABLE);
+    return writer.u8(resource.reason === "socket" ? 1 : 0);
+  }
   if (resource.kind === "pipe") {
     writer.u8(RESOURCE_PIPE);
     return writePipe(writer, resource);
@@ -545,6 +570,8 @@ function readResource(reader: Reader): WireResource {
     return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };
   if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
   if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: "plain-attached" };
+  if (kind === RESOURCE_UNTRANSFERABLE)
+    return { kind: "untransferable", reason: readEnum(reader, "dropped", "socket") };
   if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
   if (kind !== RESOURCE_TTY) throw malformed();
   const role = reader.u8();
@@ -765,6 +792,10 @@ interface SpawnOptionalFields {
   readonly stageActions: readonly StageFileAction[] | undefined;
   readonly stagePreopens: readonly StagePreopenSpec[] | undefined;
   readonly pgroup: number | undefined;
+  readonly exactDescriptors: boolean | undefined;
+  readonly signalMask: unknown;
+  readonly signalDefault: unknown;
+  readonly searchPath: string | undefined;
   readonly flags: number;
 }
 
@@ -777,21 +808,30 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
   const stagePreopens = own(request, "stagePreopens");
   const pgroup = own(request, "pgroup");
   const setsid = own(request, "setsid");
+  const exactDescriptors = own(request, "exactDescriptors");
+  const signalMask = own(request, "signalMask");
+  const signalDefault = own(request, "signalDefault");
+  const searchPath = own(request, "searchPath") as string | undefined;
   if (stageActions !== undefined && !arrayIsArray(stageActions)) throw malformed();
   if (stagePreopens !== undefined && !arrayIsArray(stagePreopens)) throw malformed();
   if (pgroup !== undefined && (!isInteger(pgroup) || pgroup < 0 || pgroup > 0x7fffffff))
     throw malformed();
   if (setsid !== undefined && typeof setsid !== "boolean") throw malformed();
-  const flags =
-    (processKind === undefined ? 0 : FLAG_PROCESS_KIND) |
-    (jobLifetime === undefined ? 0 : FLAG_JOB_LIFETIME) |
-    (worker === undefined ? 0 : FLAG_WORKER) |
-    (cgroup === undefined ? 0 : FLAG_CGROUP) |
-    (own(request, "launchData") === true ? FLAG_LAUNCH_DATA : 0) |
-    (stageActions === undefined ? 0 : FLAG_STAGE_ACTIONS) |
-    (stagePreopens === undefined ? 0 : FLAG_STAGE_PREOPENS) |
-    (pgroup === undefined ? 0 : FLAG_PGROUP) |
-    (setsid === true ? FLAG_SETSID : 0);
+  if (exactDescriptors !== undefined && typeof exactDescriptors !== "boolean") throw malformed();
+  if (searchPath !== undefined && typeof searchPath !== "string") throw malformed();
+  let flags = own(request, "launchData") === true ? FLAG_LAUNCH_DATA : 0;
+  if (processKind !== undefined) flags |= FLAG_PROCESS_KIND;
+  if (jobLifetime !== undefined) flags |= FLAG_JOB_LIFETIME;
+  if (worker !== undefined) flags |= FLAG_WORKER;
+  if (cgroup !== undefined) flags |= FLAG_CGROUP;
+  if (stageActions !== undefined) flags |= FLAG_STAGE_ACTIONS;
+  if (stagePreopens !== undefined) flags |= FLAG_STAGE_PREOPENS;
+  if (pgroup !== undefined) flags |= FLAG_PGROUP;
+  if (setsid === true) flags |= FLAG_SETSID;
+  if (exactDescriptors === true) flags |= FLAG_EXACT_DESCRIPTORS;
+  if (signalMask !== undefined) flags |= FLAG_SIGNAL_MASK;
+  if (signalDefault !== undefined) flags |= FLAG_SIGNAL_DEFAULT;
+  if (searchPath !== undefined) flags |= FLAG_SEARCH_PATH;
   return {
     processKind,
     jobLifetime,
@@ -800,8 +840,24 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
     stageActions: stageActions as readonly StageFileAction[] | undefined,
     stagePreopens: stagePreopens as readonly StagePreopenSpec[] | undefined,
     pgroup: pgroup as number | undefined,
+    exactDescriptors,
+    signalMask,
+    signalDefault,
+    searchPath,
     flags,
   };
+}
+
+function writeOwnerBinding(writer: Writer, binding: OwnerWireBinding): void {
+  const preopen = own(binding, "preopen") as string | undefined;
+  const cloexec = own(binding, "cloexec");
+  if (cloexec !== undefined && typeof cloexec !== "boolean") throw malformed();
+  writer.u32((preopen === undefined ? 0 : FLAG_PREOPEN) | (cloexec === true ? FLAG_CLOEXEC : 0));
+  writer.u32(binding.fd);
+  writer.u32(binding.reference);
+  writeRights(writer, binding.rightsBase);
+  writeRights(writer, binding.rightsInheriting);
+  if (preopen !== undefined) writer.string(preopen);
 }
 
 function writeBindingsAndTail(
@@ -810,16 +866,8 @@ function writeBindingsAndTail(
   optional: SpawnOptionalFields,
 ): void {
   writer.u32(request.bindings.length);
-  for (let index = 0; index < request.bindings.length; index++) {
-    const binding = request.bindings[index]!;
-    const preopen = own(binding, "preopen") as string | undefined;
-    writer.u32(preopen === undefined ? 0 : FLAG_PREOPEN);
-    writer.u32(binding.fd);
-    writer.u32(binding.reference);
-    writeRights(writer, binding.rightsBase);
-    writeRights(writer, binding.rightsInheriting);
-    if (preopen !== undefined) writer.string(preopen);
-  }
+  for (let index = 0; index < request.bindings.length; index++)
+    writeOwnerBinding(writer, request.bindings[index]!);
   writer.u32(request.resources.length);
   for (let index = 0; index < request.resources.length; index++)
     writeResource(writer, request.resources[index]!);
@@ -834,6 +882,9 @@ function writeBindingsAndTail(
       writeStagePreopen(writer, optional.stagePreopens[index]);
   }
   if (optional.pgroup !== undefined) writer.i32(optional.pgroup);
+  if (optional.signalMask !== undefined) writeStageRights(writer, optional.signalMask);
+  if (optional.signalDefault !== undefined) writeStageRights(writer, optional.signalDefault);
+  if (optional.searchPath !== undefined) writer.string(optional.searchPath);
 }
 
 export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
@@ -1031,6 +1082,55 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
   return frame.body;
 }
 
+function readSpawnTail(
+  reader: Reader,
+  flags: number,
+): Pick<
+  OwnerRequestBody,
+  | "exactDescriptors"
+  | "signalMask"
+  | "signalDefault"
+  | "stageActions"
+  | "stagePreopens"
+  | "searchPath"
+  | "pgroup"
+  | "setsid"
+> {
+  let stageActions: StageFileAction[] | undefined;
+  if (flags & FLAG_STAGE_ACTIONS) {
+    stageActions = [];
+    const actionCount = reader.count(5);
+    for (let index = 0; index < actionCount; index++)
+      arrayAppend(stageActions, readStageAction(reader));
+  }
+  let stagePreopens: StagePreopenSpec[] | undefined;
+  if (flags & FLAG_STAGE_PREOPENS) {
+    stagePreopens = [];
+    const preopenCount = reader.count(5);
+    for (let index = 0; index < preopenCount; index++)
+      arrayAppend(stagePreopens, readStagePreopen(reader));
+  }
+  let pgroup: number | undefined;
+  if (flags & FLAG_PGROUP) {
+    pgroup = reader.i32();
+    if (pgroup < 0) throw malformed();
+  }
+  const setsid = (flags & FLAG_SETSID) !== 0 ? true : undefined;
+  const signalMask = flags & FLAG_SIGNAL_MASK ? reader.u64() : undefined;
+  const signalDefault = flags & FLAG_SIGNAL_DEFAULT ? reader.u64() : undefined;
+  const searchPath = flags & FLAG_SEARCH_PATH ? reader.string() : undefined;
+  return {
+    ...(flags & FLAG_EXACT_DESCRIPTORS ? { exactDescriptors: true } : {}),
+    ...(signalMask === undefined ? {} : { signalMask }),
+    ...(signalDefault === undefined ? {} : { signalDefault }),
+    ...(stageActions === undefined ? {} : { stageActions }),
+    ...(stagePreopens === undefined ? {} : { stagePreopens }),
+    ...(searchPath === undefined ? {} : { searchPath }),
+    ...(pgroup === undefined ? {} : { pgroup }),
+    ...(setsid ? { setsid } : {}),
+  };
+}
+
 function readSpawnBody(reader: Reader): OwnerRequestBody {
   const flags = reader.u32();
   if (flags & ~FLAGS) throw malformed();
@@ -1063,26 +1163,7 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
   // A `plain-attached` resource encodes to one tag byte; inline `plain` scalars encode to two.
   const resourceCount = reader.count(1);
   for (let index = 0; index < resourceCount; index++) arrayAppend(resources, readResource(reader));
-  let stageActions: StageFileAction[] | undefined;
-  if (flags & FLAG_STAGE_ACTIONS) {
-    stageActions = [];
-    const actionCount = reader.count(5);
-    for (let index = 0; index < actionCount; index++)
-      arrayAppend(stageActions, readStageAction(reader));
-  }
-  let stagePreopens: StagePreopenSpec[] | undefined;
-  if (flags & FLAG_STAGE_PREOPENS) {
-    stagePreopens = [];
-    const preopenCount = reader.count(5);
-    for (let index = 0; index < preopenCount; index++)
-      arrayAppend(stagePreopens, readStagePreopen(reader));
-  }
-  let pgroup: number | undefined;
-  if (flags & FLAG_PGROUP) {
-    pgroup = reader.i32();
-    if (pgroup < 0) throw malformed();
-  }
-  const setsid = (flags & FLAG_SETSID) !== 0 ? true : undefined;
+  const tail = readSpawnTail(reader, flags);
   reader.end();
   return {
     executable,
@@ -1098,10 +1179,7 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
     bindings,
     resources,
     launchData: (flags & FLAG_LAUNCH_DATA) !== 0,
-    ...(stageActions === undefined ? {} : { stageActions }),
-    ...(stagePreopens === undefined ? {} : { stagePreopens }),
-    ...(pgroup === undefined ? {} : { pgroup }),
-    ...(setsid ? { setsid } : {}),
+    ...tail,
   };
 }
 
@@ -1113,11 +1191,18 @@ function readEnum<A extends string, B extends string>(reader: Reader, zero: A, o
 
 function readBinding(reader: Reader): OwnerWireBinding {
   const flags = reader.u32();
-  if (flags & ~FLAG_PREOPEN) throw malformed();
+  if (flags & ~BINDING_FLAGS) throw malformed();
   const fd = reader.u32();
   const reference = reader.u32();
   const rightsBase = readRights(reader);
   const rightsInheriting = readRights(reader);
-  const binding = { fd, reference, rightsBase, rightsInheriting };
-  return flags & FLAG_PREOPEN ? { ...binding, preopen: reader.string() } : binding;
+  const preopen = flags & FLAG_PREOPEN ? reader.string() : undefined;
+  return {
+    fd,
+    reference,
+    rightsBase,
+    rightsInheriting,
+    ...(preopen === undefined ? {} : { preopen }),
+    ...(flags & FLAG_CLOEXEC ? { cloexec: true } : {}),
+  };
 }
