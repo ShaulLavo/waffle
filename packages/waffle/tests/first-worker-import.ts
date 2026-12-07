@@ -1,6 +1,14 @@
 import * as observations from "../proc/observation.js";
 import * as memoryControls from "../memory/control.js";
 import { bindImportedMemory, createWorkerMemorySampler } from "../browser/worker/memory.js";
+import {
+  captureNetworkPort,
+  disposeKernelSockets,
+  prepareKernelSockets,
+  socketImporter,
+  socketWait,
+  workerSignalProbe,
+} from "../browser/worker/process-bindings.js";
 import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { ProcessReplaced } from "../proc/exec.js";
@@ -65,6 +73,12 @@ export async function failFirstWorkerImport(
     bindImportedMemory,
     closeDiscardedStdio,
     ownedStreams,
+    captureNetworkPort,
+    disposeKernelSockets,
+    prepareKernelSockets,
+    socketImporter,
+    socketWait,
+    workerSignalProbe,
     performance,
     AbortController,
     Error,

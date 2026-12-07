@@ -8,6 +8,7 @@ import {
   type PreviewConnection,
 } from "./helper.js";
 import { KernelSocketTable } from "./endpoints.js";
+import { KernelSocketRouter, type SocketKernelBridge } from "./socket-router.js";
 import { CAPACITY } from "./ring.js";
 import type { FileHandle } from "../../core/filesystem.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
@@ -221,10 +222,48 @@ function releaseHelpers(helpers: ReadonlyMap<object, OwnedHelper>): void {
   if (failures.length) throw new AggregateError(failures, "Network disposal failed");
 }
 
+/** Trusted fs-kernel and memory-ledger hooks for creating `KernelSocketRouter`. */
+export interface RuntimeNetworkSocketHost {
+  readonly fs: SocketKernelBridge;
+  allocatePinTable(length: number): SharedArrayBuffer;
+  releasePinTable(buffer: SharedArrayBuffer): void;
+}
+
 /** Runtime-only owner. Consumers receive just the frozen network/helper projections. */
-export async function createRuntimeNetwork(assertLive: () => void, attach?: AttachSocketScope) {
+export async function createRuntimeNetwork(
+  assertLive: () => void,
+  attach?: AttachSocketScope,
+  socketHost?: RuntimeNetworkSocketHost,
+) {
   const namespace = await NetNamespace.create(assertLive);
   const sockets = new KernelSocketTable(namespace);
+  let router: KernelSocketRouter | undefined;
+  let routerPromise: Promise<KernelSocketRouter | undefined> | undefined;
+  let disposed = false;
+  const ensureSocketRouter = (): Promise<KernelSocketRouter | undefined> => {
+    if (disposed || !socketHost) return Promise.resolve(undefined);
+    if (router) return Promise.resolve(router);
+    routerPromise ??= KernelSocketRouter.create({
+      sockets,
+      fs: socketHost.fs,
+      allocatePinTable: socketHost.allocatePinTable,
+      releasePinTable: socketHost.releasePinTable,
+    }).then(
+      async (created) => {
+        if (disposed) {
+          await created.dispose();
+          return undefined;
+        }
+        router = created;
+        return created;
+      },
+      (error) => {
+        routerPromise = undefined;
+        throw error;
+      },
+    );
+    return routerPromise;
+  };
   const cleanup = new PathCleanup();
   const helpers = new Map<object, OwnedHelper>();
   const runtimeId = crypto.randomUUID();
@@ -320,14 +359,26 @@ export async function createRuntimeNetwork(assertLive: () => void, attach?: Atta
   return {
     network,
     sockets,
+    ensureSocketRouter,
+    currentSocketRouter: () => router,
     fenceListeners: () => namespace.stopListenerObservation(),
     /** Socket cleanup still needs the filesystem after a failed dispose. */
     retained: () => cleanup.retained(),
     /** Rejects while socket cleanup is unsettled; the caller must keep the filesystem alive.
      * Retained cleanup is retried by the next call. */
     async dispose(): Promise<void> {
+      disposed = true;
       namespace.stopListenerObservation();
       const failures: unknown[] = [];
+      const activeRouter =
+        router ?? (routerPromise ? await routerPromise.catch(() => undefined) : undefined);
+      if (activeRouter) {
+        try {
+          await activeRouter.dispose();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
       try {
         sockets.dispose();
       } catch (error) {

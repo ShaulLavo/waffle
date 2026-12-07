@@ -6,7 +6,7 @@ import {
   settleDirectoryJobLifetimes,
 } from "../../proc/directory.js";
 import { OutcomeCell } from "../../proc/outcome.js";
-import { requestSignal, type SignalTransport } from "../../proc/signals.js";
+import { requestSignal, wakeParkWord, type SignalTransport } from "../../proc/signals.js";
 import type { ProcessSupervisor } from "../../proc/supervisor.js";
 import type { ProcessJob, ProcessRecord, ProcessTable } from "../../proc/table.js";
 import { checkedKillSignal, ProcessErrno, ProcessError, Signal } from "../../proc/types.js";
@@ -38,6 +38,8 @@ export class SignalDispatch {
     { readonly rootPid: number; readonly error: unknown }
   >();
   private readonly stopTrackingRemoved: () => void;
+  /** Per-pid non-recycled park words (e.g. `NET_WORD_PARK`) woken on direct signals/stops. */
+  private readonly parks = new Map<number, Set<Int32Array>>();
   constructor(
     private readonly options: { readonly table: ProcessTable },
     private readonly rootDirectories: RootDirectories,
@@ -117,7 +119,7 @@ export class SignalDispatch {
     }
     const direct = sig === Signal.SIGKILL ? this.directTarget(pid) : undefined;
     if (direct) {
-      this.publishDirectKill(direct);
+      this.publishDirectKill(pid, direct);
       this.runOptional(() => this.host.wake());
     }
     const supervisor = await this.host.ready();
@@ -155,8 +157,31 @@ export class SignalDispatch {
     for (const [pid, entry] of this.removedRevocationFailures)
       if (entry.rootPid === rootPid) this.removedRevocationFailures.delete(pid);
   }
+  registerPark(pid: number, park: Int32Array): () => void {
+    let set = this.parks.get(pid);
+    if (!set) {
+      set = new Set();
+      this.parks.set(pid, set);
+    }
+    set.add(park);
+    const record = this.options.table.get(pid);
+    if (record) record.park = park;
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const current = this.parks.get(pid);
+      current?.delete(park);
+      if (current && current.size === 0) this.parks.delete(pid);
+      const liveRecord = this.options.table.get(pid);
+      if (liveRecord && liveRecord.park === park) {
+        liveRecord.park = current?.values().next().value;
+      }
+    };
+  }
   clear(): void {
     this.removedRevocationFailures.clear();
+    this.parks.clear();
     this.stopTrackingRemoved();
   }
   private async dispatchJob(
@@ -208,7 +233,7 @@ export class SignalDispatch {
   ): boolean {
     const direct = this.directJobTargets(job, published, reserved, skipManagedReserved);
     for (const target of direct) {
-      this.publishDirectJobTarget(target.signals, sig);
+      this.publishDirectJobTarget(target.pid, target.signals, sig);
       published.add(target.pid);
     }
     return direct.length > 0;
@@ -218,9 +243,11 @@ export class SignalDispatch {
     if (supervisor) this.observeTargets(supervisor, published, sig);
     if (shouldWake) this.runOptional(() => this.host.wake());
   }
-  private publishDirectJobTarget(target: SignalTransport, signal: number): void {
-    if (signal === Signal.SIGKILL) return this.publishDirectKill(target);
-    publishFallbackSignal(target, signal);
+  private publishDirectJobTarget(pid: number, target: SignalTransport, signal: number): void {
+    if (signal === Signal.SIGKILL) return this.publishDirectKill(pid, target);
+    const { transport, primary } = this.withPark(pid, target);
+    const woke = publishFallbackSignal(transport, signal);
+    if (woke) this.wakeParks(pid, primary);
   }
   async publishProcessSignal(
     pid: number,
@@ -258,10 +285,28 @@ export class SignalDispatch {
       this.states().find((state) => state.pid === pid)?.signals ??
       this.options.table.get(pid) ??
       this.rootDirectories.reserved(pid);
-    if (target) this.publishDirectKill(target);
+    if (target) this.publishDirectKill(pid, target);
+    else this.wakeParks(pid);
   }
-  private publishDirectKill(target: SignalTransport): void {
-    requestSignalIfPresent(target, Signal.SIGKILL);
+  private publishDirectKill(pid: number, target: SignalTransport): void {
+    const { transport, primary } = this.withPark(pid, target);
+    requestSignalIfPresent(transport, Signal.SIGKILL);
+    this.wakeParks(pid, primary);
+  }
+  private withPark(
+    pid: number,
+    target: SignalTransport,
+  ): { readonly transport: SignalTransport; readonly primary: Int32Array | undefined } {
+    const primary = target.park ?? this.parks.get(pid)?.values().next().value;
+    if (!primary || target.park === primary) return { transport: target, primary };
+    return { transport: { ...target, park: primary }, primary };
+  }
+  private wakeParks(pid: number, skip?: Int32Array): void {
+    const set = this.parks.get(pid);
+    if (!set) return;
+    for (const park of set) {
+      if (park !== skip) wakeParkWord(park);
+    }
   }
   deliverManaged(pid: number, signal: number): void {
     void this.deliverManagedPid(pid, signal).catch((error) => {
@@ -277,6 +322,7 @@ export class SignalDispatch {
   }
   revokeAndWake(pid: number, directoryId?: string): void {
     this.host.revoke(pid, directoryId);
+    this.wakeParks(pid);
     this.runOptional(() => this.host.wake());
   }
   handleOwnerNotice(
@@ -423,7 +469,7 @@ export class SignalDispatch {
     const root = this.rootDirectories.transportFor(rootPid);
     const state = root ? this.findDirectoryState(root.directory, pid) : undefined;
     if (!root || !state) return { found: false, pids: [] };
-    this.publishDirectKill(state.signals);
+    this.publishDirectKill(pid, state.signals);
     const swept: number[] = [];
     settleDirectoryJobLifetimes(root.directory, swept);
     const directoryId = workerProcessDirectoryId(root);
@@ -431,6 +477,7 @@ export class SignalDispatch {
     this.host.revoke(pid, directoryId);
     for (const sweptPid of swept) {
       this.host.revoke(sweptPid, directoryId);
+      this.wakeParks(sweptPid);
       if (sweptPid !== pid) pids.push(sweptPid);
     }
     this.runOptional(() => this.host.wake());
@@ -476,11 +523,13 @@ export class SignalDispatch {
 }
 
 /** Non-owner fallback for plain records and unattached reservations outside any owner root. */
-function publishFallbackSignal(target: SignalTransport, signal: number): void {
+function publishFallbackSignal(target: SignalTransport, signal: number): boolean {
   try {
-    requestSignal(target, signal);
+    const result = requestSignal(target, signal);
+    return result.action === "default" || result.action === "handled";
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
+    return false;
   }
 }
 

@@ -1,6 +1,8 @@
 import { allocateSharedControl } from "../memory/control.ts";
 import {
+  atomicsAdd,
   atomicsLoad,
+  atomicsNotify,
   BigIntConstructor,
   isInstance,
   isSharedArrayBuffer,
@@ -403,6 +405,15 @@ export interface SignalTransport {
   readonly interrupt: ControlCells;
   readonly requestedSignal: ControlCells;
   readonly outcome: OutcomeWord;
+  /** Optional per-lane non-recycled park word (e.g. `NET_WORD_PARK`) woken on signal delivery. */
+  readonly park?: Int32Array;
+}
+
+/** Advance and wake a per-lane Int32 park word (no-op if undefined). */
+export function wakeParkWord(park: Int32Array | undefined): void {
+  if (!park) return;
+  atomicsAdd(park, 0, 1);
+  atomicsNotify(park, 0);
 }
 export interface SignalRequestResult {
   readonly action: "default" | "ignore" | "handled" | "blocked" | "settled";
@@ -433,6 +444,7 @@ function publishWake(transport: SignalTransport, signal: number, localSignal = f
     publishWord(transport.interrupt, Signal.SIGKILL);
   }
   controlNotify(transport.interrupt, 0);
+  wakeParkWord(transport.park);
 }
 function reconcileHandledWake(transport: SignalTransport, signal: number): void {
   if (deliverable(transport.signalState, signal)) return;

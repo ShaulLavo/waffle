@@ -343,11 +343,12 @@ export class BrowserProcessBroker {
         terminalOutputs: this.terminalOutputs,
         admission: this.admission,
         commands: this.commands,
+        signals: this.signals,
         hostIdentity: this.hostIdentity,
       },
       {
         suspended: () => this.suspended,
-        processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
+        processOwnerImage: (t, fs, extra) => this.owners.image(t, fs, extra),
         retireProcessOwnerImage: (key) => this.owners.host.retireImage(key),
         processOwnerImageStopSettled: (key) => this.owners.host.imageStopSettled(key),
         processOwnerImageStopped: (key, unmapped) => this.owners.host.imageStopped(key, unmapped),

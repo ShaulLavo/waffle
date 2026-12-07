@@ -122,6 +122,10 @@ export interface OwnerRoot {
   readonly vfsAllocator: SharedArrayBuffer;
   /** Whether fatal guest signals wait for the page's synchronous host-revocation acknowledgement. */
   readonly acknowledgeSignals?: boolean;
+  /** Whether Phase 1 fork transitions fence the page socket lane before rewriting the slot table. */
+  readonly fenceForkContexts?: boolean;
+  /** Per-pid non-recycled park words (e.g. `NET_WORD_PARK`) registered by active images. */
+  readonly imageParks?: Map<number, Set<Int32Array>>;
 }
 
 /** Active Phase 1 fork child context bound to an image while child mode executes (I7). */
@@ -143,8 +147,11 @@ export interface OwnerImage {
   readonly cgroup?: string;
   readonly commandTransfer?: SharedArrayBuffer;
   readonly lane: OwnerLaneView;
+  /** Per-lane park word woken on owner signal delivery and image retirement, cleared before `image-settled`. */
+  park?: Int32Array;
   retired: boolean;
   activeForkChild?: ActiveForkChild;
+  forkTransitioning?: boolean;
 }
 
 /** The spawn as the requester describes it. Nothing in it holds a reference. */
@@ -230,6 +237,8 @@ export interface OwnerSpawnHost {
   /** Posts the payload to the page. A throw is a process-owner fault. */
   launch(payload: OwnerLaunchPayload): void;
   report(error: unknown): void;
+  /** Unified pre-rewrite fork fence exit path used for fork-to-exec cleanup. */
+  exitForkChild?(imageKey: number, mode: "exit" | "exec-commit"): Promise<void>;
   /** Test barriers between the owner's steps; production passes none. */
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
 }
@@ -372,10 +381,14 @@ export async function serveSpawn(
     ...(cwdStaged ? { cwdStaged: true } : {}),
   });
   if (forkChild) {
-    image.activeForkChild = undefined;
-    await host.kernel
-      ?.forkExitChild(forkChild.parentLaneId, forkChild.childContextKey, "exec-commit")
-      .catch((error) => host.report(error));
+    if (host.exitForkChild) {
+      await host.exitForkChild(image.key, "exec-commit").catch((error) => host.report(error));
+    } else {
+      image.activeForkChild = undefined;
+      await host.kernel
+        ?.forkExitChild(forkChild.parentLaneId, forkChild.childContextKey, "exec-commit")
+        .catch((error) => host.report(error));
+    }
   }
   await host.barrier?.("committed");
   return committed.transport.pid;

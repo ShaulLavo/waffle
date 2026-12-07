@@ -1,6 +1,7 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { RECHECK_MS } from "../core/lifetime.js";
 import { ExitDeadline } from "./exit-deadline.js";
+import { createSocketKernelBridge } from "../vfs/worker/socket-bridge.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
 import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
@@ -1985,6 +1986,11 @@ export class SharedFilesystem {
   /** Subscribe to post-unpin `onLastRef` teardown notifications from the fs kernel. */
   onLastRefDrop(listener: (drop: LastRefDrop) => void): () => void {
     return this.host.onLastRefDrop(listener);
+  }
+
+  /** Trusted fs-kernel RPC surface for the Page-owned `KernelSocketRouter`. */
+  socketKernelBridge() {
+    return createSocketKernelBridge(this.readyPromise, this.host, (l) => this.onKernelStopped(l));
   }
 
   private transitionState(next: SharedFilesystemState): void {

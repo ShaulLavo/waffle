@@ -1,0 +1,580 @@
+import {
+  attachKernelSockets,
+  createRuntimeNetImports,
+  INITIAL_WASI_SOCKET_RIGHTS,
+  type RuntimeNetImports,
+} from "../../browser/worker/socket-abi.js";
+import {
+  KernelSocketClient,
+  type RestartClass,
+  type SignalRestartPolicy,
+} from "../../browser/worker/socket-client.js";
+import type { SocketLaneConnection } from "../../browser/net/socket-lane-layout.js";
+import { ExecutionUnwind } from "../../core/unwind.js";
+import { Wasi } from "../../core/wasi.js";
+import { controlLoad, type ControlCells } from "../../proc/control.js";
+import { directoryState } from "../../proc/directory.js";
+import {
+  readOutcome,
+  reviveOutcome,
+  type OutcomeTransfer,
+  type OutcomeWord,
+} from "../../proc/outcome.js";
+import {
+  changeSignalMask,
+  requestSignal,
+  setSignalDisposition,
+  signalPending,
+  SignalDisposition,
+  SignalMaskHow,
+  type SignalTransport,
+} from "../../proc/signals.js";
+import { Signal } from "../../proc/types.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
+import { guestModule } from "./publication-wasm.js";
+
+const wasiSocketModule = guestModule("wasi_snapshot_preview1", [
+  { name: "fd_close", parameters: ["i32"] },
+  { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },
+  { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
+  { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
+  { name: "fd_fdstat_set_flags", parameters: ["i32", "i32"] },
+  { name: "sock_accept", parameters: ["i32", "i32", "i32"] },
+  { name: "sock_recv", parameters: ["i32", "i32", "i32", "i32", "i32", "i32"] },
+  { name: "sock_send", parameters: ["i32", "i32", "i32", "i32", "i32"] },
+  { name: "sock_shutdown", parameters: ["i32", "i32"] },
+  { name: "poll_oneoff", parameters: ["i32", "i32", "i32", "i32"] },
+]);
+
+export interface SocketWorkerInit {
+  readonly type: "init";
+  readonly filesystem: VfsConnection;
+  readonly socketLane: SocketLaneConnection;
+  /** Optional standalone or directory-backed signal transport. */
+  readonly signals?:
+    | {
+        readonly signalState: SharedArrayBuffer;
+        readonly interrupt: SharedArrayBuffer;
+        readonly requestedSignal: SharedArrayBuffer;
+        readonly outcome: OutcomeTransfer;
+        readonly isThreadMember?: boolean;
+      }
+    | {
+        readonly directory: SharedArrayBuffer;
+        readonly slot: number;
+        readonly pid: number;
+        readonly isThreadMember?: boolean;
+      };
+  readonly restartPolicy?: "eintr" | "restart-allowed";
+  readonly memoryPages?: number;
+}
+
+export type SocketWorkerCommandBody =
+  | {
+      readonly op: "socket";
+      readonly domain: number;
+      readonly type: number;
+      readonly protocol: number;
+    }
+  | {
+      readonly op: "socketpair";
+      readonly domain: number;
+      readonly type: number;
+      readonly protocol: number;
+    }
+  | { readonly op: "bind"; readonly fd: number; readonly addr: Uint8Array }
+  | { readonly op: "listen"; readonly fd: number; readonly backlog: number }
+  | { readonly op: "connect"; readonly fd: number; readonly addr: Uint8Array }
+  | {
+      readonly op: "accept4";
+      readonly fd: number;
+      readonly flags: number;
+      readonly addrBufLen?: number;
+      readonly omitAddr?: boolean;
+    }
+  | {
+      readonly op: "getsockname";
+      readonly fd: number;
+      readonly bufLen: number;
+      readonly omitAddr?: boolean;
+    }
+  | {
+      readonly op: "getpeername";
+      readonly fd: number;
+      readonly bufLen: number;
+      readonly omitAddr?: boolean;
+    }
+  | {
+      readonly op: "getsockopt";
+      readonly fd: number;
+      readonly level: number;
+      readonly optname: number;
+      readonly bufLen: number;
+    }
+  | {
+      readonly op: "setsockopt";
+      readonly fd: number;
+      readonly level: number;
+      readonly optname: number;
+      readonly value: Uint8Array;
+    }
+  | { readonly op: "send"; readonly fd: number; readonly data: Uint8Array; readonly flags: number }
+  | { readonly op: "recv"; readonly fd: number; readonly len: number; readonly flags: number }
+  | { readonly op: "shutdown"; readonly fd: number; readonly how: number }
+  | { readonly op: "close"; readonly fd: number }
+  | { readonly op: "dup"; readonly fd: number }
+  | { readonly op: "setRights"; readonly fd: number; readonly rightsHex: string }
+  | { readonly op: "wasiRead"; readonly fd: number; readonly len: number }
+  | { readonly op: "wasiWrite"; readonly fd: number; readonly data: Uint8Array }
+  | { readonly op: "wasiFdstatGet"; readonly fd: number }
+  | { readonly op: "wasiFdstatSetFlags"; readonly fd: number; readonly fdflags: number }
+  | { readonly op: "wasiSockAccept"; readonly fd: number; readonly flags: number }
+  | {
+      readonly op: "wasiSockRecv";
+      readonly fd: number;
+      readonly len: number;
+      readonly flags: number;
+    }
+  | { readonly op: "wasiSockSend"; readonly fd: number; readonly data: Uint8Array }
+  | { readonly op: "wasiSockShutdown"; readonly fd: number; readonly how: number }
+  | {
+      readonly op: "wasiPollOneoff";
+      readonly fd: number;
+      readonly eventType: 1 | 2;
+      readonly timeoutNs?: string;
+    }
+  | { readonly op: "fdKind"; readonly fd: number }
+  | { readonly op: "setSigpipeMode"; readonly mode: "default" | "ignore" | "handle" | "block" }
+  | { readonly op: "sigpipePending" }
+  | { readonly op: "enterForkChild" }
+  | { readonly op: "exitForkChild" }
+  | { readonly op: "efaultProbes"; readonly fd: number }
+  | { readonly op: "kernelFdOf"; readonly fd: number }
+  | { readonly op: "dispose" };
+
+export type SocketWorkerCommand = SocketWorkerCommandBody & { readonly id: number };
+
+class FatalSignalUnwind extends ExecutionUnwind {
+  constructor(readonly signal: number) {
+    super(`fatal signal ${signal}`);
+  }
+}
+
+interface WorkerEnv {
+  readonly fs: VfsRuntimeClient;
+  readonly wasi: Wasi;
+  readonly memory: WebAssembly.Memory;
+  readonly client: KernelSocketClient;
+  readonly net: RuntimeNetImports;
+  readonly wasiImports: Record<string, (...args: number[]) => number>;
+  readonly signals: SignalTransport | undefined;
+  readonly isThreadMember: boolean;
+  readonly sigpipeCount: { value: number };
+}
+
+let env: WorkerEnv | undefined;
+
+function requireEnv(): WorkerEnv {
+  if (!env) throw new Error("socket worker is not initialized");
+  return env;
+}
+
+function buildSignalTransport(init: SocketWorkerInit["signals"]): SignalTransport | undefined {
+  if (!init) return undefined;
+  if ("directory" in init) {
+    return directoryState({
+      directory: init.directory,
+      slot: init.slot,
+      pid: init.pid,
+    }).signals;
+  }
+  const outcome: OutcomeWord = reviveOutcome(init.outcome);
+  return {
+    signalState: new Int32Array(init.signalState) as ControlCells,
+    interrupt: new Int32Array(init.interrupt) as ControlCells,
+    requestedSignal: new Int32Array(init.requestedSignal) as ControlCells,
+    outcome,
+  };
+}
+
+function initWorker(msg: SocketWorkerInit): void {
+  const fs = new VfsRuntimeClient(msg.filesystem);
+  const memory = new WebAssembly.Memory({ initial: msg.memoryPages ?? 32 });
+  const signals = buildSignalTransport(msg.signals);
+  const isThreadMember = msg.signals?.isThreadMember === true;
+  const sigpipeCount = { value: 0 };
+
+  const checkActive = () => {
+    if (!signals) return;
+    const outcome = readOutcome(signals.outcome);
+    if (outcome?.kind === "signaled") throw new FatalSignalUnwind(outcome.code);
+    if (controlLoad(signals.requestedSignal, 0) === Signal.SIGKILL) {
+      throw new FatalSignalUnwind(Signal.SIGKILL);
+    }
+  };
+  const interruptPending = () => (signals ? signalPending(signals) : false);
+  const signalRestartPolicy: SignalRestartPolicy | undefined =
+    msg.restartPolicy === "restart-allowed"
+      ? (cls: RestartClass) => (cls === "restart" ? "restart" : "eintr")
+      : undefined;
+
+  const client = new KernelSocketClient({
+    connection: msg.socketLane,
+    checkActive,
+    interruptPending,
+    raiseSigpipe: () => {
+      sigpipeCount.value++;
+      if (isThreadMember || !signals) return;
+      requestSignal(signals, Signal.SIGPIPE);
+    },
+    ...(signalRestartPolicy ? { signalRestartPolicy } : {}),
+  });
+
+  const wasi = new Wasi({
+    args: ["n1-socket-worker"],
+    env: {},
+    fs,
+    preopens: { "/": "/" },
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+    checkActive,
+    interrupt: signals?.interrupt,
+    interruptPending,
+    wait: (word, expected, ms) => {
+      checkActive();
+      Atomics.wait(word as Int32Array, 0, expected, ms);
+      checkActive();
+    },
+  });
+  wasi.bindMemory(memory);
+  const attached = attachKernelSockets({
+    client,
+    host: fs,
+    descriptors: wasi.descriptors,
+    memory: () => memory,
+    checkActive,
+  });
+  const wasiImports = (
+    wasi.imports(wasiSocketModule, { env: { memory } }) as {
+      wasi_snapshot_preview1: Record<string, (...args: number[]) => number>;
+    }
+  ).wasi_snapshot_preview1;
+  // Keep reference to createRuntimeNetImports / INITIAL_WASI_SOCKET_RIGHTS clean.
+  void createRuntimeNetImports;
+  void INITIAL_WASI_SOCKET_RIGHTS;
+
+  env = {
+    fs,
+    wasi,
+    memory,
+    client,
+    net: attached.imports,
+    wasiImports,
+    signals,
+    isThreadMember,
+    sigpipeCount,
+  };
+}
+
+const SCRATCH_OUT = 64;
+const SCRATCH_LEN = 80;
+const SCRATCH_BUF = 4096;
+const NOT_HANDLED = Symbol("not-handled");
+
+function runNetCommand(
+  e: WorkerEnv,
+  view: DataView,
+  bytes: Uint8Array,
+  cmd: SocketWorkerCommand,
+): unknown {
+  switch (cmd.op) {
+    case "socket": {
+      const errno = e.net.socket!(cmd.domain, cmd.type, cmd.protocol, SCRATCH_OUT);
+      return { errno, fd: errno === 0 ? view.getUint32(SCRATCH_OUT, true) : -1 };
+    }
+    case "socketpair": {
+      const errno = e.net.socketpair!(cmd.domain, cmd.type, cmd.protocol, SCRATCH_OUT);
+      return {
+        errno,
+        fds:
+          errno === 0
+            ? [view.getUint32(SCRATCH_OUT, true), view.getUint32(SCRATCH_OUT + 4, true)]
+            : [],
+      };
+    }
+    case "bind": {
+      bytes.set(cmd.addr, SCRATCH_BUF);
+      const errno = e.net.bind!(cmd.fd, SCRATCH_BUF, cmd.addr.byteLength);
+      return { errno };
+    }
+    case "listen": {
+      return { errno: e.net.listen!(cmd.fd, cmd.backlog) };
+    }
+    case "connect": {
+      bytes.set(cmd.addr, SCRATCH_BUF);
+      const errno = e.net.connect!(cmd.fd, SCRATCH_BUF, cmd.addr.byteLength);
+      return { errno };
+    }
+    case "accept4": {
+      const addrPtr = cmd.omitAddr ? 0 : SCRATCH_BUF;
+      const addrLenPtr = cmd.omitAddr ? 0 : SCRATCH_LEN;
+      const maxLen = cmd.addrBufLen ?? 128;
+      if (!cmd.omitAddr) view.setUint32(SCRATCH_LEN, maxLen, true);
+      const errno = e.net.accept4!(cmd.fd, addrPtr, addrLenPtr, cmd.flags, SCRATCH_OUT);
+      if (errno !== 0) return { errno, fd: -1, peerAddr: new Uint8Array(0), fullLen: 0 };
+      const fd = view.getUint32(SCRATCH_OUT, true);
+      const fullLen = cmd.omitAddr ? 0 : view.getUint32(SCRATCH_LEN, true);
+      const copyLen = Math.min(maxLen, fullLen);
+      const peerAddr = cmd.omitAddr
+        ? new Uint8Array(0)
+        : bytes.slice(SCRATCH_BUF, SCRATCH_BUF + copyLen);
+      return { errno, fd, peerAddr, fullLen };
+    }
+    case "getsockname":
+    case "getpeername": {
+      const addrPtr = cmd.omitAddr ? 0 : SCRATCH_BUF;
+      const addrLenPtr = cmd.omitAddr ? 0 : SCRATCH_LEN;
+      if (!cmd.omitAddr) view.setUint32(SCRATCH_LEN, cmd.bufLen, true);
+      const fn = cmd.op === "getsockname" ? e.net.getsockname! : e.net.getpeername!;
+      const errno = fn(cmd.fd, addrPtr, addrLenPtr);
+      if (errno !== 0) return { errno, addr: new Uint8Array(0), fullLen: 0 };
+      const fullLen = cmd.omitAddr ? 0 : view.getUint32(SCRATCH_LEN, true);
+      const copyLen = Math.min(cmd.bufLen, fullLen);
+      return {
+        errno,
+        addr: cmd.omitAddr ? new Uint8Array(0) : bytes.slice(SCRATCH_BUF, SCRATCH_BUF + copyLen),
+        fullLen,
+      };
+    }
+    case "getsockopt": {
+      view.setUint32(SCRATCH_LEN, cmd.bufLen, true);
+      const errno = e.net.getsockopt!(cmd.fd, cmd.level, cmd.optname, SCRATCH_BUF, SCRATCH_LEN);
+      if (errno !== 0) return { errno, value: new Uint8Array(0), fullLen: 0 };
+      const fullLen = view.getUint32(SCRATCH_LEN, true);
+      const copyLen = Math.min(cmd.bufLen, fullLen);
+      return { errno, value: bytes.slice(SCRATCH_BUF, SCRATCH_BUF + copyLen), fullLen };
+    }
+    case "setsockopt": {
+      bytes.set(cmd.value, SCRATCH_BUF);
+      const errno = e.net.setsockopt!(
+        cmd.fd,
+        cmd.level,
+        cmd.optname,
+        SCRATCH_BUF,
+        cmd.value.byteLength,
+      );
+      return { errno };
+    }
+    case "send": {
+      bytes.set(cmd.data, SCRATCH_BUF);
+      const errno = e.net.send!(cmd.fd, SCRATCH_BUF, cmd.data.byteLength, cmd.flags, SCRATCH_OUT);
+      return {
+        errno,
+        written: errno === 0 ? view.getUint32(SCRATCH_OUT, true) : 0,
+        sigpipeCount: e.sigpipeCount.value,
+      };
+    }
+    case "recv": {
+      const errno = e.net.recv!(cmd.fd, SCRATCH_BUF, cmd.len, cmd.flags, SCRATCH_OUT);
+      const read = errno === 0 ? view.getUint32(SCRATCH_OUT, true) : 0;
+      return { errno, read, data: bytes.slice(SCRATCH_BUF, SCRATCH_BUF + read) };
+    }
+    case "shutdown":
+      return { errno: e.net.shutdown!(cmd.fd, cmd.how) };
+    default:
+      return NOT_HANDLED;
+  }
+}
+
+function runCommand(cmd: SocketWorkerCommand): unknown {
+  const e = requireEnv();
+  const view = new DataView(e.memory.buffer);
+  const bytes = new Uint8Array(e.memory.buffer);
+  const netResult = runNetCommand(e, view, bytes, cmd);
+  if (netResult !== NOT_HANDLED) return netResult;
+
+  switch (cmd.op) {
+    case "close":
+      return { errno: e.wasiImports.fd_close!(cmd.fd) };
+    case "dup":
+      return { fd: e.wasi.descriptors.dup(cmd.fd) };
+    case "setRights":
+      return { ok: e.wasi.descriptors.setRights(cmd.fd, BigInt(cmd.rightsHex), 0n) };
+    case "wasiRead": {
+      view.setUint32(SCRATCH_OUT, SCRATCH_BUF, true);
+      view.setUint32(SCRATCH_OUT + 4, cmd.len, true);
+      const errno = e.wasiImports.fd_read!(cmd.fd, SCRATCH_OUT, 1, SCRATCH_LEN);
+      const read = errno === 0 ? view.getUint32(SCRATCH_LEN, true) : 0;
+      return { errno, read, data: bytes.slice(SCRATCH_BUF, SCRATCH_BUF + read) };
+    }
+    case "wasiWrite": {
+      bytes.set(cmd.data, SCRATCH_BUF);
+      view.setUint32(SCRATCH_OUT, SCRATCH_BUF, true);
+      view.setUint32(SCRATCH_OUT + 4, cmd.data.byteLength, true);
+      const errno = e.wasiImports.fd_write!(cmd.fd, SCRATCH_OUT, 1, SCRATCH_LEN);
+      const written = errno === 0 ? view.getUint32(SCRATCH_LEN, true) : 0;
+      return { errno, written, sigpipeCount: e.sigpipeCount.value };
+    }
+    case "wasiFdstatGet": {
+      const errno = e.wasiImports.fd_fdstat_get!(cmd.fd, SCRATCH_BUF);
+      return {
+        errno,
+        filetype: bytes[SCRATCH_BUF]!,
+        fdflags: view.getUint16(SCRATCH_BUF + 2, true),
+        rightsBase: view.getBigUint64(SCRATCH_BUF + 8, true).toString(16),
+      };
+    }
+    case "wasiFdstatSetFlags":
+      return { errno: e.wasiImports.fd_fdstat_set_flags!(cmd.fd, cmd.fdflags) };
+    case "wasiSockAccept": {
+      const errno = e.wasiImports.sock_accept!(cmd.fd, cmd.flags, SCRATCH_OUT);
+      return { errno, fd: errno === 0 ? view.getUint32(SCRATCH_OUT, true) : -1 };
+    }
+    case "wasiSockRecv": {
+      view.setUint32(SCRATCH_OUT, SCRATCH_BUF, true);
+      view.setUint32(SCRATCH_OUT + 4, cmd.len, true);
+      const errno = e.wasiImports.sock_recv!(
+        cmd.fd,
+        SCRATCH_OUT,
+        1,
+        cmd.flags,
+        SCRATCH_LEN,
+        SCRATCH_LEN + 8,
+      );
+      const read = errno === 0 ? view.getUint32(SCRATCH_LEN, true) : 0;
+      return { errno, read, data: bytes.slice(SCRATCH_BUF, SCRATCH_BUF + read) };
+    }
+    case "wasiSockSend": {
+      bytes.set(cmd.data, SCRATCH_BUF);
+      view.setUint32(SCRATCH_OUT, SCRATCH_BUF, true);
+      view.setUint32(SCRATCH_OUT + 4, cmd.data.byteLength, true);
+      const errno = e.wasiImports.sock_send!(cmd.fd, SCRATCH_OUT, 1, 0, SCRATCH_LEN);
+      const written = errno === 0 ? view.getUint32(SCRATCH_LEN, true) : 0;
+      return { errno, written };
+    }
+    case "wasiSockShutdown":
+      return { errno: e.wasiImports.sock_shutdown!(cmd.fd, cmd.how) };
+    case "wasiPollOneoff": {
+      const inPtr = SCRATCH_BUF;
+      const outPtr = SCRATCH_BUF + 256;
+      bytes.fill(0, inPtr, inPtr + 128);
+      view.setBigUint64(inPtr, 1n, true);
+      view.setUint8(inPtr + 8, cmd.eventType);
+      view.setUint32(inPtr + 16, cmd.fd, true);
+      let nsubs = 1;
+      if (cmd.timeoutNs !== undefined) {
+        const cOff = inPtr + 48;
+        view.setBigUint64(cOff, 2n, true);
+        view.setUint8(cOff + 8, 0);
+        view.setUint32(cOff + 16, 1, true);
+        view.setBigUint64(cOff + 24, BigInt(cmd.timeoutNs), true);
+        nsubs = 2;
+      }
+      const errno = e.wasiImports.poll_oneoff!(inPtr, outPtr, nsubs, SCRATCH_LEN);
+      const nevents = errno === 0 ? view.getUint32(SCRATCH_LEN, true) : 0;
+      const events: { userdata: number; error: number; type: number; flags: number }[] = [];
+      for (let i = 0; i < nevents; i++) {
+        const off = outPtr + i * 32;
+        events.push({
+          userdata: Number(view.getBigUint64(off, true)),
+          error: view.getUint16(off + 8, true),
+          type: view.getUint8(off + 10),
+          flags: view.getUint16(off + 24, true),
+        });
+      }
+      return { errno, nevents, events };
+    }
+    case "fdKind":
+      return { kind: e.wasi.descriptors.kind(cmd.fd) };
+    case "setSigpipeMode": {
+      if (!e.signals) return { ok: false };
+      if (cmd.mode === "block") {
+        changeSignalMask(
+          e.signals.signalState,
+          SignalMaskHow.BLOCK,
+          1n << BigInt(Signal.SIGPIPE - 1),
+          e.signals.interrupt,
+        );
+        return { ok: true };
+      }
+      changeSignalMask(
+        e.signals.signalState,
+        SignalMaskHow.UNBLOCK,
+        1n << BigInt(Signal.SIGPIPE - 1),
+        e.signals.interrupt,
+      );
+      let disp: number = SignalDisposition.DEFAULT;
+      if (cmd.mode === "ignore") disp = SignalDisposition.IGNORE;
+      else if (cmd.mode === "handle") disp = SignalDisposition.HANDLE;
+      setSignalDisposition(e.signals.signalState, Signal.SIGPIPE, disp);
+      return { ok: true };
+    }
+    case "sigpipePending": {
+      if (!e.signals) return { pending: false };
+      const cell = controlLoad(e.signals.signalState, Signal.SIGPIPE);
+      return { pending: (cell & 4) !== 0, interrupt: controlLoad(e.signals.interrupt, 0) };
+    }
+    case "enterForkChild":
+      e.wasi.descriptors.enterForkChild();
+      return { ok: true };
+    case "exitForkChild":
+      e.wasi.descriptors.exitForkChild();
+      return { ok: true };
+    case "efaultProbes": {
+      const oob = e.memory.buffer.byteLength + 16;
+      return {
+        socketOob: e.net.socket!(1, 1, 0, oob),
+        socketpairOob: e.net.socketpair!(3, 1, 0, oob),
+        bindOob: e.net.bind!(cmd.fd, oob, 7),
+        connectOob: e.net.connect!(cmd.fd, oob, 7),
+        acceptOob: e.net.accept4!(cmd.fd, 0, 0, 0, oob),
+        getsocknameOob: e.net.getsockname!(cmd.fd, oob, SCRATCH_LEN),
+        getsockoptOob: e.net.getsockopt!(cmd.fd, 1, 3, SCRATCH_BUF, oob),
+        setsockoptOob: e.net.setsockopt!(cmd.fd, 1, 2, oob, 4),
+        sendOob: e.net.send!(cmd.fd, oob, 4, 0, SCRATCH_OUT),
+        recvOob: e.net.recv!(cmd.fd, oob, 4, 0, SCRATCH_OUT),
+      };
+    }
+    case "kernelFdOf": {
+      const entry = e.wasi.descriptors.get(cmd.fd);
+      const handle = entry?.resource.kind === "socket" ? entry.resource.kernelHandle : undefined;
+      const binding =
+        handle !== undefined ? e.fs.descriptorControl.inspectHandle(handle) : undefined;
+      return {
+        kernelFd: binding?.kernelFd ?? -1,
+        slotIncarnation: binding?.snapshot?.slotIncarnation ?? 0,
+      };
+    }
+    case "dispose": {
+      e.wasi.descriptors.dispose();
+      e.client.dispose();
+      e.fs.dispose();
+      env = undefined;
+      return { ok: true };
+    }
+  }
+}
+
+self.onmessage = (event: MessageEvent<SocketWorkerInit | SocketWorkerCommand>) => {
+  const msg = event.data;
+  if ("type" in msg && msg.type === "init") {
+    try {
+      initWorker(msg);
+      self.postMessage({ type: "ready" });
+    } catch (error) {
+      self.postMessage({ type: "init-error", error: String(error) });
+    }
+    return;
+  }
+  try {
+    const result = runCommand(msg);
+    self.postMessage({ id: msg.id, ok: true, result });
+  } catch (error) {
+    if (error instanceof FatalSignalUnwind) {
+      self.postMessage({ id: msg.id, ok: true, result: { fatalSignal: error.signal } });
+      return;
+    }
+    self.postMessage({ id: msg.id, ok: false, error: String(error) });
+  }
+};

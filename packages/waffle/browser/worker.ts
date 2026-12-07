@@ -23,11 +23,18 @@ import {
 import {
   adoptStdio,
   bindingTargets,
+  captureNetworkPort,
+  disposeKernelSockets,
   installProcessImports,
+  prepareKernelSockets,
   processBindingOptions,
+  socketImporter,
+  socketWait,
+  workerSignalProbe,
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
+import type { SocketLaneConnection } from "./net/socket-lane-layout.js";
 import { assertTerminalWaitAllowed } from "../proc/terminal-turn.js";
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js";
 import { NotificationWaitScope } from "./notification-wait.js";
@@ -126,6 +133,8 @@ export interface RuntimeWorkerRequest {
   memoryObservation?: SharedArrayBuffer;
   notifications?: NotificationConnection;
   network?: Preview1NetworkConnection;
+  /** Kernel POSIX socket lane (68 KiB SAB + MessagePort); present only when sockets are used. */
+  socketLane?: SocketLaneConnection;
   graphics?: GraphicsConnection;
   /** Supplied by the owning page or broker, never read from guest env. */
   hostIdentity?: RuntimeHostIdentity | null;
@@ -692,7 +701,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let socketNetwork:
     | ReturnType<(typeof import("./preview1-socket.js"))["attachPreview1Sockets"]>
     | undefined;
+  let kernelSockets:
+    | ReturnType<(typeof import("./worker/socket-abi.js"))["attachKernelSockets"]>
+    | undefined;
   const releaseNetworkPort = captureNetworkPort(req.network);
+  const releaseSocketLanePort = captureNetworkPort(req.socketLane);
   const releaseGraphicsPort = captureNetworkPort(req.graphics);
   // Import/capture before executor hooks or guest entry can poison builtins.
   let boundMemory: WebAssembly.Memory | undefined;
@@ -781,6 +794,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       disposeProcessDescriptors(wasi, discardedStdio, posixMode);
     });
     attempt(() => socketNetwork?.dispose());
+    attempt(() => disposeKernelSockets(kernelSockets, releaseSocketLanePort));
     // Only a terminal authenticated before finish may authorize signaled graphics cleanup.
     attempt(() =>
       graphics ? graphics.dispose(settled?.kind === "signaled") : releaseGraphicsPort(),
@@ -1204,6 +1218,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     };
     const hostCallFd = executor.hostCallFd;
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd);
+    const netImports: Record<string, (...args: number[]) => number> = {};
     wasi = new Wasi({
       pid: wasiProcessPid(runtimeState, identity),
       hostCallFd,
@@ -1249,9 +1264,23 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         ...namespaces,
         ...groupMember.namespaces,
         ...graphics?.imports,
+        runtime_net: netImports,
         runtime_proc: processImports,
       },
       trace: req.trace ? (line) => console.debug(`[wasi] ${line}`) : undefined,
+    });
+    kernelSockets = await prepareKernelSockets({
+      socketLane: req.socketLane,
+      netImports,
+      host: fs,
+      descriptors: wasi.descriptors,
+      hostCallFd,
+      getMemory: () => boundMemory,
+      checkActive,
+      interruptPending: workerSignalProbe(runtimeState, executor),
+      isThreadMember,
+      runtimeState,
+      defaultSignal,
     });
     const bindMemory = (memory: WebAssembly.Memory) => {
       checkActive();
@@ -1292,6 +1321,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
             hasSpawnedThread = true;
           },
           ttyTransport: () => runtimeProcess!.ttyTransport(),
+          importSocket: socketImporter(kernelSockets),
           ...(req.processOwner ? { processOwner: req.processOwner } : {}),
         },
         {
@@ -1401,15 +1431,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   }
 }
 
-function workerSignalProbe(
-  runtimeState: RuntimeWorkerState | null,
-  executor: Pick<WorkerExecutor, "interruptPending">,
-): (() => boolean) | undefined {
-  if (runtimeState) return () => signalPending(runtimeState.signals);
-  if (executor.interruptPending) return () => executor.interruptPending!();
-  return undefined;
-}
-
 async function captureOperations(
   binding: GuestOperationBinding,
   _filesystem: FilesystemConnection,
@@ -1458,22 +1479,6 @@ function setupPipeObservation(
   } catch {
     return;
   }
-}
-
-function socketWait(checkActive: () => void): (word: Int32Array, expected: number) => void {
-  return (word, expected) => {
-    checkActive();
-    assertTerminalWaitAllowed();
-    controlWait(word, 0, expected, 10);
-    checkActive();
-  };
-}
-
-function captureNetworkPort(connection: { readonly port: MessagePort } | undefined): () => void {
-  if (!connection) return () => {};
-  const port = connection.port;
-  const close = port.close;
-  return () => reflectApply(close, port, []);
 }
 
 // Iovec and nwritten in the first page, payload in the second.

@@ -22,6 +22,25 @@ import {
 } from "../../core/control/errno.js";
 import { isIpv4MappedAddress, tcpAddress } from "./address.js";
 import {
+  NET_IPV6_V6ONLY,
+  NET_SOL_IPV6,
+  NET_SOL_SOCKET,
+  NET_SOL_TCP,
+  NET_SO_ACCEPTCONN,
+  NET_SO_DOMAIN,
+  NET_SO_ERROR,
+  NET_SO_KEEPALIVE,
+  NET_SO_LINGER,
+  NET_SO_PROTOCOL,
+  NET_SO_RCVBUF,
+  NET_SO_RCVTIMEO,
+  NET_SO_REUSEADDR,
+  NET_SO_SNDBUF,
+  NET_SO_SNDTIMEO,
+  NET_SO_TYPE,
+  NET_TCP_NODELAY,
+} from "./socket-lane-layout.js";
+import {
   BACKLOG_FULL,
   BacklogWaitQueue,
   LoopbackSocket,
@@ -201,6 +220,28 @@ function clampSockBuf(size: number): number {
   return Math.max(MIN_SOCKBUF, Math.min(SOCKET_RECEIVE_WINDOW, size));
 }
 
+function encodeOptionInt32(value: number): Uint8Array {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setInt32(0, value | 0, true);
+  return out;
+}
+
+function encodeOptionLinger(onoff: boolean, lingerSec: number): Uint8Array {
+  const out = new Uint8Array(8);
+  const view = new DataView(out.buffer);
+  view.setInt32(0, onoff ? 1 : 0, true);
+  view.setInt32(4, lingerSec | 0, true);
+  return out;
+}
+
+function encodeOptionTimeval(sec: bigint, usec: bigint): Uint8Array {
+  const out = new Uint8Array(16);
+  const view = new DataView(out.buffer);
+  view.setBigInt64(0, sec, true);
+  view.setBigInt64(8, usec, true);
+  return out;
+}
+
 function mapNetErrorCode(code: string | undefined): number {
   switch (code) {
     case "EACCES":
@@ -349,6 +390,115 @@ export class KernelSocketEndpoint {
     if (this.state !== "unbound") return EINVAL;
     this.v6only = enabled;
     return 0;
+  }
+
+  /** Read a POSIX socket option payload for `runtime_net.getsockopt` (`undefined` = `ENOPROTOOPT`). */
+  getOption(level: number, optname: number): Uint8Array | undefined {
+    if (level === NET_SOL_SOCKET) return this.getSolSocketOption(optname);
+    if (level === NET_SOL_TCP && optname === NET_TCP_NODELAY && this.domain !== NetDomain.UNIX) {
+      return encodeOptionInt32(this.tcpNoDelay ? 1 : 0);
+    }
+    if (level === NET_SOL_IPV6 && optname === NET_IPV6_V6ONLY && this.domain === NetDomain.INET6) {
+      return encodeOptionInt32(this.v6only ? 1 : 0);
+    }
+    return undefined;
+  }
+
+  /** Write a POSIX socket option payload for `runtime_net.setsockopt` (returns WASI errno). */
+  setOption(level: number, optname: number, payload: Uint8Array): number {
+    if (level === NET_SOL_SOCKET) return this.setSolSocketOption(optname, payload);
+    if (level === NET_SOL_TCP && optname === NET_TCP_NODELAY) {
+      if (this.domain === NetDomain.UNIX) return ENOPROTOOPT;
+      if (payload.byteLength !== 4) return EINVAL;
+      this.tcpNoDelay = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
+      return 0;
+    }
+    if (level === NET_SOL_IPV6 && optname === NET_IPV6_V6ONLY) {
+      if (this.domain !== NetDomain.INET6) return ENOPROTOOPT;
+      if (payload.byteLength !== 4) return EINVAL;
+      const enabled = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
+      return this.setV6Only(enabled);
+    }
+    return ENOPROTOOPT;
+  }
+
+  private getSolSocketOption(optname: number): Uint8Array | undefined {
+    switch (optname) {
+      case NET_SO_TYPE:
+        return encodeOptionInt32(this.type);
+      case NET_SO_DOMAIN:
+        return encodeOptionInt32(this.domain);
+      case NET_SO_PROTOCOL:
+        return encodeOptionInt32(this.protocol);
+      case NET_SO_ACCEPTCONN:
+        return encodeOptionInt32(this.state === "listening" ? 1 : 0);
+      case NET_SO_ERROR:
+        return encodeOptionInt32(this.takeSoError());
+      case NET_SO_REUSEADDR:
+        return encodeOptionInt32(this.reuseAddr ? 1 : 0);
+      case NET_SO_KEEPALIVE:
+        return encodeOptionInt32(this.keepAlive ? 1 : 0);
+      case NET_SO_SNDBUF:
+        return encodeOptionInt32(this.sndBuf);
+      case NET_SO_RCVBUF:
+        return encodeOptionInt32(this.rcvBuf);
+      case NET_SO_LINGER:
+        return encodeOptionLinger(this.lingerOn, this.lingerSec);
+      case NET_SO_RCVTIMEO:
+        return encodeOptionTimeval(this.rcvTimeoSec, this.rcvTimeoUsec);
+      case NET_SO_SNDTIMEO:
+        return encodeOptionTimeval(this.sndTimeoSec, this.sndTimeoUsec);
+      default:
+        return undefined;
+    }
+  }
+
+  private setSolSocketOption(optname: number, payload: Uint8Array): number {
+    switch (optname) {
+      case NET_SO_TYPE:
+      case NET_SO_DOMAIN:
+      case NET_SO_PROTOCOL:
+      case NET_SO_ACCEPTCONN:
+      case NET_SO_ERROR:
+        return ENOPROTOOPT;
+      case NET_SO_REUSEADDR:
+      case NET_SO_KEEPALIVE:
+      case NET_SO_SNDBUF:
+      case NET_SO_RCVBUF: {
+        if (payload.byteLength !== 4) return EINVAL;
+        const val = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true);
+        if (optname === NET_SO_REUSEADDR) this.reuseAddr = val !== 0;
+        else if (optname === NET_SO_KEEPALIVE) this.keepAlive = val !== 0;
+        else if (optname === NET_SO_SNDBUF) this.setBufferSize("snd", val);
+        else this.setBufferSize("rcv", val);
+        return 0;
+      }
+      case NET_SO_LINGER: {
+        if (payload.byteLength !== 8) return EINVAL;
+        const view = new DataView(payload.buffer, payload.byteOffset, 8);
+        this.lingerOn = view.getInt32(0, true) !== 0;
+        this.lingerSec = Math.max(0, view.getInt32(4, true));
+        return 0;
+      }
+      case NET_SO_RCVTIMEO:
+      case NET_SO_SNDTIMEO: {
+        if (payload.byteLength !== 16) return EINVAL;
+        const view = new DataView(payload.buffer, payload.byteOffset, 16);
+        const sec = view.getBigInt64(0, true);
+        const usec = view.getBigInt64(8, true);
+        if (sec < 0n || usec < 0n || usec >= 1_000_000n) return EINVAL;
+        if (optname === NET_SO_RCVTIMEO) {
+          this.rcvTimeoSec = sec;
+          this.rcvTimeoUsec = usec;
+        } else {
+          this.sndTimeoSec = sec;
+          this.sndTimeoUsec = usec;
+        }
+        return 0;
+      }
+      default:
+        return ENOPROTOOPT;
+    }
   }
 
   /** Subscribe to any readiness or lifecycle transition on this endpoint. */

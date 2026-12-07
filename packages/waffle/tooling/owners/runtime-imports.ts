@@ -13,6 +13,7 @@ import type { FileSystem } from "../../core/filesystem.ts";
 import { Wasi } from "../../core/wasi.ts";
 import { installLibcProfile } from "../../core/wasi/libc-profile.ts";
 import { MEMBER_CELL_WORDS } from "../../group/protocol.ts";
+import { NET_LANE_BYTES } from "../../browser/net/socket-lane-layout.ts";
 import { PipePublicationRegistry } from "../../proc/pipes.ts";
 import { createWorkerProcessTransport, workerProcessState } from "../../proc/worker-client.ts";
 import { allocateVfsIdentity, createIdentityAllocator } from "../../vfs/runtime-bridge.ts";
@@ -294,6 +295,46 @@ async function runtimeShmSites(documented: readonly string[]): Promise<RuntimeIm
   return observed.map((name) => ({ name, at: "group/member.ts" }));
 }
 
+/** Runs the real Worker/Wasi socket-lane registration path and links `runtime_net`. */
+async function runtimeNetSites(documented: readonly string[]): Promise<RuntimeImportSite[]> {
+  let observed: string[] = [];
+  const identity = stubFilesystemIdentity();
+  const fsChannel = new MessageChannel();
+  const netChannel = new MessageChannel();
+  try {
+    await bootstrap(
+      {
+        controlGrant: { kind: "unbounded" },
+        module: emptyWasm,
+        args: ["owners-probe"],
+        env: {},
+        filesystem: { ...identity, port: fsChannel.port1 },
+        socketLane: {
+          lane: new SharedArrayBuffer(NET_LANE_BYTES),
+          port: netChannel.port1,
+        },
+      },
+      {
+        setup: stubSetup,
+        beforeBindings({ wasi, finish }) {
+          const table = namespaceTable(wasi, "runtime_net");
+          const candidates = Array.from(new Set(Object.keys(table).concat(documented)));
+          observed = linkedNames(wasi, "runtime_net", candidates);
+          finish({ code: 0 });
+        },
+        run: stubRun,
+      },
+      stubHost,
+    );
+  } finally {
+    fsChannel.port1.close();
+    fsChannel.port2.close();
+    netChannel.port1.close();
+    netChannel.port2.close();
+  }
+  return observed.map((name) => ({ name, at: "browser/worker/socket-abi.ts" }));
+}
+
 async function moduleSites(path: string, symbols: readonly string[]): Promise<RuntimeImportSite[]> {
   const url = `${pathToFileURL(join(packageRoot, path)).href}?owners=${Date.now()}`;
   const loaded = (await import(url)) as Record<string, unknown>;
@@ -324,6 +365,8 @@ export async function runtimeImportHandlers(
     if (path === "core/wasi.ts") sites.push(...runtimeFsSites(documented));
     else if (path === "core/wasi/libc-profile.ts") sites.push(...runtimeFsExtensionSites());
     else if (path === "group/member.ts") sites.push(...(await runtimeShmSites(documented)));
+    else if (path === "browser/worker/socket-abi.ts")
+      sites.push(...(await runtimeNetSites(documented)));
     else sites.push(...(await moduleSites(path, symbols)));
   }
   return sites;

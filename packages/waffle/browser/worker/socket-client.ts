@@ -1,0 +1,727 @@
+import { EBADF, EINTR, EINVAL, EPIPE } from "../../core/control/errno.js";
+import type { Readiness, Stream } from "../../core/descriptors.js";
+import type { DescriptorControl, FileHandle } from "../../core/filesystem.js";
+import {
+  atomicsLoad,
+  atomicsStore,
+  atomicsWait,
+  closePort,
+  Int32ArrayConstructor,
+  postPortMessage,
+  typedArrayLength,
+  typedArraySet,
+  typedArraySubarray,
+  Uint8ArrayConstructor,
+} from "../../proc/intrinsics.ts";
+import { assertTerminalWaitAllowed } from "../../proc/terminal-turn.js";
+import {
+  NET_LANE_HEADER_BYTES,
+  NET_LANE_PAYLOAD_BYTES,
+  NET_MSG_DONTWAIT,
+  NET_MSG_NOSIGNAL,
+  NET_MSG_PEEK,
+  NET_MSG_WAITALL,
+  NET_POLL_ERROR,
+  NET_POLL_HANGUP,
+  NET_POLL_READABLE,
+  NET_POLL_WRITABLE,
+  NET_REPLY_DONE,
+  NET_REPLY_RESTART,
+  NET_SOCK_NONBLOCK,
+  NET_STATE_DONE,
+  NET_STATE_IDLE,
+  NET_STATE_PENDING,
+  NET_WORD_ARG0,
+  NET_WORD_ARG1,
+  NET_WORD_ARG2,
+  NET_WORD_ARG3,
+  NET_WORD_CANCEL,
+  NET_WORD_DESC_ID,
+  NET_WORD_FD,
+  NET_WORD_INCARNATION,
+  NET_WORD_OP,
+  NET_WORD_PARK,
+  NET_WORD_PAYLOAD_LEN,
+  NET_WORD_POLL_NOTIFY,
+  NET_WORD_REPLY_ERRNO,
+  NET_WORD_REPLY_KIND,
+  NET_WORD_REPLY_LEN,
+  NET_WORD_REPLY_VAL0,
+  NET_WORD_REPLY_VAL1,
+  NET_WORD_REPLY_VAL2,
+  NET_WORD_REPLY_VAL3,
+  NET_WORD_SEQ,
+  NET_WORD_STATE,
+  NetOp,
+  type NetOpCode,
+  type SocketLaneConnection,
+  type SocketLaneMessage,
+} from "../net/socket-lane-layout.js";
+
+const WASI_FDFLAG_NONBLOCK = 0x04;
+const dateNow = Date.now;
+
+export type RestartClass = "restart" | "nohand";
+
+/**
+ * Injectable signal restart policy hook (pre-Stream-S1 default: `"eintr"`).
+ * Once Stream S1 exposes handler `SA_RESTART` flags, `browser/worker.ts` supplies this callback
+ * so `"restart"` ops retry transparently while `"nohand"` ops always return `EINTR`.
+ */
+export type SignalRestartPolicy = (restartClass: RestartClass) => "restart" | "eintr";
+
+export interface SocketDescriptorGrant {
+  readonly kernelFd: number;
+  readonly descId: number;
+  readonly slotIncarnation: number;
+}
+
+export interface KernelSocketClientOptions {
+  readonly connection: SocketLaneConnection;
+  checkActive(): void;
+  interruptPending(): boolean;
+  /** Mask-aware `SIGPIPE` publisher invoked on `EPIPE` without `MSG_NOSIGNAL`. */
+  raiseSigpipe(): void;
+  readonly signalRestartPolicy?: SignalRestartPolicy;
+}
+
+interface RawReply {
+  readonly kind: number;
+  readonly errno: number;
+  readonly val0: number;
+  readonly val1: number;
+  readonly val2: number;
+  readonly val3: number;
+  readonly payloadLen: number;
+}
+
+export interface SocketCreateResult {
+  readonly errno: number;
+  readonly kernelFd: number;
+  readonly slotIncarnation: number;
+  readonly cloexec: boolean;
+  readonly nonBlock: boolean;
+}
+
+export interface SocketPairResult {
+  readonly errno: number;
+  readonly fd0: number;
+  readonly inc0: number;
+  readonly fd1: number;
+  readonly inc1: number;
+}
+
+export interface SocketAcceptResult extends SocketCreateResult {
+  readonly peerAddr: Uint8Array;
+}
+
+export interface SocketBytesResult {
+  readonly errno: number;
+  readonly bytes: Uint8Array;
+}
+
+export interface SocketCountResult {
+  readonly errno: number;
+  readonly count: number;
+}
+
+export interface SocketReadinessResult {
+  readonly errno: number;
+  readonly mask: number;
+}
+
+function gatherChunks(chunks: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) total += typedArrayLength(chunks[i]!);
+  if (total === 0) return new Uint8ArrayConstructor(0);
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8ArrayConstructor(total);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    typedArraySet(out, chunk, offset);
+    offset += typedArrayLength(chunk);
+  }
+  return out;
+}
+
+function scatterBytes(source: Uint8Array, length: number, chunks: readonly Uint8Array[]): number {
+  let offset = 0;
+  for (let i = 0; i < chunks.length && offset < length; i++) {
+    const dst = chunks[i]!;
+    const take = Math.min(typedArrayLength(dst), length - offset);
+    if (take > 0) {
+      typedArraySet(dst, typedArraySubarray(source, offset, offset + take), 0);
+      offset += take;
+    }
+  }
+  return offset;
+}
+
+function totalChunkLength(chunks: readonly Uint8Array[]): number {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) total += typedArrayLength(chunks[i]!);
+  return total;
+}
+
+/**
+ * Guest-Worker synchronous client for the 68 KiB `runtime_net` shared lane.
+ * Blocks strictly on the per-lane non-recycled `NET_WORD_PARK` word via `Atomics.wait`
+ * (zero 10 ms poll loops, zero backstop timers) with I10 cancel-before-effect and restart hooks.
+ */
+export class KernelSocketClient {
+  readonly park: Int32Array;
+  readonly pollNotify: Int32Array;
+  private readonly words: Int32Array;
+  private readonly payload: Uint8Array;
+  private readonly port: MessagePort;
+  private readonly checkActive: () => void;
+  private readonly interruptPending: () => boolean;
+  private readonly raiseSigpipe: () => void;
+  private readonly signalRestartPolicy: SignalRestartPolicy | undefined;
+  private nextSeq = 1;
+  private disposed = false;
+
+  constructor(options: KernelSocketClientOptions) {
+    const sab = options.connection.lane;
+    this.words = new Int32ArrayConstructor(sab, 0, NET_LANE_HEADER_BYTES / 4);
+    this.park = new Int32ArrayConstructor(sab, NET_WORD_PARK * 4, 1);
+    this.pollNotify = new Int32ArrayConstructor(sab, NET_WORD_POLL_NOTIFY * 4, 1);
+    this.payload = new Uint8ArrayConstructor(sab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
+    this.port = options.connection.port;
+    this.checkActive = options.checkActive;
+    this.interruptPending = options.interruptPending;
+    this.raiseSigpipe = options.raiseSigpipe;
+    this.signalRestartPolicy = options.signalRestartPolicy;
+  }
+
+  /** Resolve a Page restart reply through `checkActive` and the injectable `signalRestartPolicy`. */
+  resolveRestart(replyKind: number): "restart" | "eintr" {
+    this.checkActive();
+    const restartClass: RestartClass = replyKind === NET_REPLY_RESTART ? "restart" : "nohand";
+    return this.signalRestartPolicy ? this.signalRestartPolicy(restartClass) : "eintr";
+  }
+
+  socket(domain: number, typeWithFlags: number, protocol: number): SocketCreateResult {
+    const reply = this.request(
+      NetOp.SOCKET,
+      undefined,
+      domain,
+      typeWithFlags,
+      protocol,
+      0,
+      undefined,
+      false,
+    );
+    return {
+      errno: reply.errno,
+      kernelFd: reply.val0,
+      slotIncarnation: reply.val1,
+      cloexec: reply.val2 !== 0,
+      nonBlock: reply.val3 !== 0,
+    };
+  }
+
+  socketpair(domain: number, typeWithFlags: number, protocol: number): SocketPairResult {
+    const reply = this.request(
+      NetOp.SOCKETPAIR,
+      undefined,
+      domain,
+      typeWithFlags,
+      protocol,
+      0,
+      undefined,
+      false,
+    );
+    return {
+      errno: reply.errno,
+      fd0: reply.val0,
+      inc0: reply.val1,
+      fd1: reply.val2,
+      inc1: reply.val3,
+    };
+  }
+
+  bind(grant: SocketDescriptorGrant, addrBytes: Uint8Array): number {
+    if (typedArrayLength(addrBytes) > NET_LANE_PAYLOAD_BYTES) return EINVAL;
+    return this.request(NetOp.BIND, grant, 0, 0, 0, 0, addrBytes, false).errno;
+  }
+
+  listen(grant: SocketDescriptorGrant, backlog: number): number {
+    return this.request(NetOp.LISTEN, grant, backlog, 0, 0, 0, undefined, false).errno;
+  }
+
+  connect(grant: SocketDescriptorGrant, addrBytes: Uint8Array): number {
+    if (typedArrayLength(addrBytes) > NET_LANE_PAYLOAD_BYTES) return EINVAL;
+    for (;;) {
+      const reply = this.request(NetOp.CONNECT, grant, 0, 0, 0, 0, addrBytes, true);
+      if (reply.kind === NET_REPLY_DONE) return reply.errno;
+      if (this.resolveRestart(reply.kind) === "restart") continue;
+      return EINTR;
+    }
+  }
+
+  accept4(grant: SocketDescriptorGrant, flags: number): SocketAcceptResult {
+    for (;;) {
+      const reply = this.request(NetOp.ACCEPT4, grant, flags, 0, 0, 0, undefined, true);
+      if (reply.kind === NET_REPLY_DONE) {
+        const peerAddr = this.copyReplyPayload(reply.payloadLen);
+        return {
+          errno: reply.errno,
+          kernelFd: reply.val0,
+          slotIncarnation: reply.val1,
+          cloexec: reply.val2 !== 0,
+          nonBlock: reply.val3 !== 0,
+          peerAddr,
+        };
+      }
+      if (this.resolveRestart(reply.kind) === "restart") continue;
+      return {
+        errno: EINTR,
+        kernelFd: -1,
+        slotIncarnation: 0,
+        cloexec: false,
+        nonBlock: false,
+        peerAddr: new Uint8ArrayConstructor(0),
+      };
+    }
+  }
+
+  getsockname(grant: SocketDescriptorGrant): SocketBytesResult {
+    const reply = this.request(NetOp.GETSOCKNAME, grant, 0, 0, 0, 0, undefined, false);
+    return {
+      errno: reply.errno,
+      bytes:
+        reply.errno === 0 ? this.copyReplyPayload(reply.payloadLen) : new Uint8ArrayConstructor(0),
+    };
+  }
+
+  getpeername(grant: SocketDescriptorGrant): SocketBytesResult {
+    const reply = this.request(NetOp.GETPEERNAME, grant, 0, 0, 0, 0, undefined, false);
+    return {
+      errno: reply.errno,
+      bytes:
+        reply.errno === 0 ? this.copyReplyPayload(reply.payloadLen) : new Uint8ArrayConstructor(0),
+    };
+  }
+
+  getsockopt(grant: SocketDescriptorGrant, level: number, optname: number): SocketBytesResult {
+    const reply = this.request(NetOp.GETSOCKOPT, grant, level, optname, 0, 0, undefined, false);
+    return {
+      errno: reply.errno,
+      bytes:
+        reply.errno === 0 ? this.copyReplyPayload(reply.payloadLen) : new Uint8ArrayConstructor(0),
+    };
+  }
+
+  setsockopt(
+    grant: SocketDescriptorGrant,
+    level: number,
+    optname: number,
+    valueBytes: Uint8Array,
+  ): number {
+    if (typedArrayLength(valueBytes) > NET_LANE_PAYLOAD_BYTES) return EINVAL;
+    return this.request(NetOp.SETSOCKOPT, grant, level, optname, 0, 0, valueBytes, false).errno;
+  }
+
+  send(grant: SocketDescriptorGrant, data: Uint8Array, flags: number): SocketCountResult {
+    const total = typedArrayLength(data);
+    if (total === 0) {
+      return this.finishSendSingle(grant, data, flags);
+    }
+    const nonBlockFlag = (flags & NET_MSG_DONTWAIT) !== 0;
+    let offset = 0;
+    while (offset < total) {
+      const end = Math.min(total, offset + NET_LANE_PAYLOAD_BYTES);
+      const chunkLen = end - offset;
+      const chunk = typedArraySubarray(data, offset, end);
+      const reply = this.request(NetOp.SEND, grant, flags, 0, 0, 0, chunk, true);
+      if (reply.kind !== NET_REPLY_DONE) {
+        if (offset > 0) return { errno: 0, count: offset };
+        if (this.resolveRestart(reply.kind) === "restart") continue;
+        return { errno: EINTR, count: 0 };
+      }
+      if (reply.errno !== 0) {
+        if (offset > 0) return { errno: 0, count: offset };
+        return this.handleSendErrno(reply.errno, flags);
+      }
+      offset += reply.val0;
+      if (reply.val0 < chunkLen || nonBlockFlag) {
+        return { errno: 0, count: offset };
+      }
+    }
+    return { errno: 0, count: offset };
+  }
+
+  recv(grant: SocketDescriptorGrant, out: Uint8Array, flags: number): SocketCountResult {
+    const requested = typedArrayLength(out);
+    if (requested === 0) {
+      const reply = this.request(NetOp.RECV, grant, 0, flags, 0, 0, undefined, false);
+      return { errno: reply.errno, count: 0 };
+    }
+    if ((flags & NET_MSG_PEEK) !== 0) {
+      return this.recvPeek(grant, out, flags);
+    }
+    return this.recvConsume(grant, out, flags);
+  }
+
+  shutdown(grant: SocketDescriptorGrant, how: number): number {
+    return this.request(NetOp.SHUTDOWN, grant, how, 0, 0, 0, undefined, false).errno;
+  }
+
+  pollReadiness(grant: SocketDescriptorGrant, watch: boolean): SocketReadinessResult {
+    const reply = this.request(
+      NetOp.POLL_READINESS,
+      grant,
+      watch ? 1 : 0,
+      0,
+      0,
+      0,
+      undefined,
+      false,
+    );
+    return { errno: reply.errno, mask: reply.val0 };
+  }
+
+  pollUnwatch(): void {
+    if (this.disposed) return;
+    this.post({ type: "poll-unwatch" });
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    closePort(this.port);
+  }
+
+  private finishSendSingle(
+    grant: SocketDescriptorGrant,
+    data: Uint8Array,
+    flags: number,
+  ): SocketCountResult {
+    for (;;) {
+      const reply = this.request(NetOp.SEND, grant, flags, 0, 0, 0, data, true);
+      if (reply.kind !== NET_REPLY_DONE) {
+        if (this.resolveRestart(reply.kind) === "restart") continue;
+        return { errno: EINTR, count: 0 };
+      }
+      if (reply.errno !== 0) return this.handleSendErrno(reply.errno, flags);
+      return { errno: 0, count: reply.val0 };
+    }
+  }
+
+  private handleSendErrno(errno: number, flags: number): SocketCountResult {
+    if (errno === EPIPE && (flags & NET_MSG_NOSIGNAL) === 0) {
+      this.raiseSigpipe();
+      this.checkActive();
+    }
+    return { errno, count: 0 };
+  }
+
+  private recvPeek(
+    grant: SocketDescriptorGrant,
+    out: Uint8Array,
+    flags: number,
+  ): SocketCountResult {
+    const requested = typedArrayLength(out);
+    for (;;) {
+      const reply = this.request(NetOp.RECV, grant, requested, flags, 0, 0, undefined, true);
+      if (reply.kind !== NET_REPLY_DONE) {
+        if (this.resolveRestart(reply.kind) === "restart") continue;
+        return { errno: EINTR, count: 0 };
+      }
+      if (reply.errno !== 0) return { errno: reply.errno, count: 0 };
+      const totalSnap = Math.min(reply.val0, requested);
+      let copied = Math.min(reply.payloadLen, totalSnap);
+      if (copied > 0) {
+        typedArraySet(out, typedArraySubarray(this.payload, 0, copied), 0);
+      }
+      while (copied < totalSnap) {
+        const next = this.request(
+          NetOp.PEEK_NEXT,
+          undefined,
+          totalSnap - copied,
+          0,
+          0,
+          0,
+          undefined,
+          false,
+        );
+        if (next.errno !== 0 || next.payloadLen === 0) break;
+        const take = Math.min(next.payloadLen, totalSnap - copied);
+        typedArraySet(out, typedArraySubarray(this.payload, 0, take), copied);
+        copied += take;
+      }
+      return { errno: 0, count: copied };
+    }
+  }
+
+  private recvConsume(
+    grant: SocketDescriptorGrant,
+    out: Uint8Array,
+    flags: number,
+  ): SocketCountResult {
+    const requested = typedArrayLength(out);
+    const waitAll = (flags & NET_MSG_WAITALL) !== 0 && (flags & NET_MSG_DONTWAIT) === 0;
+    const startMs = dateNow();
+    let copied = 0;
+    while (copied < requested) {
+      const remaining = requested - copied;
+      const frameCap = Math.min(remaining, NET_LANE_PAYLOAD_BYTES);
+      const elapsedMs = copied > 0 ? Math.min(0x7fffffff, Math.max(0, dateNow() - startMs)) : 0;
+      const reply = this.request(NetOp.RECV, grant, frameCap, flags, elapsedMs, 0, undefined, true);
+      if (reply.kind !== NET_REPLY_DONE) {
+        if (copied > 0) return { errno: 0, count: copied };
+        if (this.resolveRestart(reply.kind) === "restart") continue;
+        return { errno: EINTR, count: 0 };
+      }
+      if (reply.errno !== 0) {
+        if (copied > 0) return { errno: 0, count: copied };
+        return { errno: reply.errno, count: 0 };
+      }
+      const take = Math.min(reply.payloadLen, remaining);
+      if (take > 0) {
+        typedArraySet(out, typedArraySubarray(this.payload, 0, take), copied);
+        copied += take;
+      }
+      // Stop immediately for normal recv, EOF (take === 0), or partial stop signaled by Page (val1 !== 0).
+      if (!waitAll || take === 0 || reply.val1 !== 0) break;
+    }
+    return { errno: 0, count: copied };
+  }
+
+  private copyReplyPayload(length: number): Uint8Array {
+    if (length <= 0) return new Uint8ArrayConstructor(0);
+    const clamped = Math.min(length, NET_LANE_PAYLOAD_BYTES);
+    const out = new Uint8ArrayConstructor(clamped);
+    typedArraySet(out, typedArraySubarray(this.payload, 0, clamped), 0);
+    return out;
+  }
+
+  private post(message: SocketLaneMessage): void {
+    postPortMessage(this.port, message);
+  }
+
+  private request(
+    op: NetOpCode,
+    grant: SocketDescriptorGrant | undefined,
+    arg0: number,
+    arg1: number,
+    arg2: number,
+    arg3: number,
+    payload: Uint8Array | undefined,
+    interruptible: boolean,
+  ): RawReply {
+    this.checkActive();
+    if (this.disposed) {
+      return {
+        kind: NET_REPLY_DONE,
+        errno: EBADF,
+        val0: 0,
+        val1: 0,
+        val2: 0,
+        val3: 0,
+        payloadLen: 0,
+      };
+    }
+    const seq = this.nextSeq++;
+    const payloadLen = payload ? typedArrayLength(payload) : 0;
+    if (payload && payloadLen > 0) {
+      typedArraySet(this.payload, payload, 0);
+    }
+    atomicsStore(this.words, NET_WORD_CANCEL, 0);
+    atomicsStore(this.words, NET_WORD_SEQ, seq);
+    atomicsStore(this.words, NET_WORD_OP, op);
+    atomicsStore(this.words, NET_WORD_FD, grant ? grant.kernelFd : -1);
+    atomicsStore(this.words, NET_WORD_DESC_ID, grant ? grant.descId : 0);
+    atomicsStore(this.words, NET_WORD_INCARNATION, grant ? grant.slotIncarnation : 0);
+    atomicsStore(this.words, NET_WORD_ARG0, arg0 | 0);
+    atomicsStore(this.words, NET_WORD_ARG1, arg1 | 0);
+    atomicsStore(this.words, NET_WORD_ARG2, arg2 | 0);
+    atomicsStore(this.words, NET_WORD_ARG3, arg3 | 0);
+    atomicsStore(this.words, NET_WORD_PAYLOAD_LEN, payloadLen);
+    atomicsStore(this.words, NET_WORD_STATE, NET_STATE_PENDING);
+    this.post({ type: "request", seq });
+    return this.waitReply(seq, interruptible);
+  }
+
+  /**
+   * Timer-free blocking wait on `NET_WORD_PARK` (word 0):
+   * samples `parkSeq` BEFORE checking state/signals/active, sends cancel-before-effect on handled
+   * signal while waiting until `STATE === DONE`, and uses zero 10 ms poll / backstop timers.
+   */
+  private waitReply(seq: number, interruptible: boolean): RawReply {
+    let cancelSent = false;
+    for (;;) {
+      const parkSeq = atomicsLoad(this.park, 0);
+      if (atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE) break;
+      let fatalError: unknown;
+      let hasFatal = false;
+      try {
+        this.checkActive();
+      } catch (error) {
+        fatalError = error;
+        hasFatal = true;
+      }
+      if (hasFatal) {
+        if (!cancelSent) {
+          cancelSent = true;
+          atomicsStore(this.words, NET_WORD_CANCEL, 1);
+          this.post({ type: "cancel", seq });
+        }
+        throw fatalError;
+      }
+      if (interruptible && !cancelSent && this.interruptPending()) {
+        cancelSent = true;
+        atomicsStore(this.words, NET_WORD_CANCEL, 1);
+        this.post({ type: "cancel", seq });
+        if (atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE) break;
+      }
+      assertTerminalWaitAllowed();
+      atomicsWait(this.park, 0, parkSeq);
+    }
+    const reply: RawReply = {
+      kind: atomicsLoad(this.words, NET_WORD_REPLY_KIND),
+      errno: atomicsLoad(this.words, NET_WORD_REPLY_ERRNO),
+      val0: atomicsLoad(this.words, NET_WORD_REPLY_VAL0),
+      val1: atomicsLoad(this.words, NET_WORD_REPLY_VAL1),
+      val2: atomicsLoad(this.words, NET_WORD_REPLY_VAL2),
+      val3: atomicsLoad(this.words, NET_WORD_REPLY_VAL3),
+      payloadLen: atomicsLoad(this.words, NET_WORD_REPLY_LEN),
+    };
+    atomicsStore(this.words, NET_WORD_STATE, NET_STATE_IDLE);
+    return reply;
+  }
+}
+
+/** Narrow filesystem-adapter surface required by `KernelSocketStream` and `socket-abi.ts`. */
+export interface KernelSocketStreamHost {
+  readonly descriptorControl: DescriptorControl;
+  adoptKernelFd(fd: number, kind: "socket"): FileHandle;
+  release(handle: FileHandle): void;
+  getFileFlags(handle: FileHandle): number | undefined;
+}
+
+/** Resolve the live `(kernelFd, descId, slotIncarnation)` grant for one kernel-backed handle. */
+function resolveSocketGrant(
+  host: KernelSocketStreamHost,
+  handle: FileHandle,
+): SocketDescriptorGrant | undefined {
+  const binding = host.descriptorControl.inspectHandle(handle);
+  if (!binding || !binding.snapshot) return undefined;
+  return {
+    kernelFd: binding.kernelFd,
+    descId: binding.snapshot.descId,
+    slotIncarnation: binding.snapshot.slotIncarnation,
+  };
+}
+
+/**
+ * Per-binding `Stream` adapter for a kernel-backed POSIX socket descriptor.
+ * Each `dup` / `dup2` / `fd_reopen` alias gets its own lightweight `KernelSocketStream` via
+ * `withHandle(handle)` carrying its own `kernelHandle` while sharing one `KernelSocketClient`.
+ * `close()` is an intentional no-op: `DescriptorTable.close()` issues guarded `VfsOpcode.CLOSE`
+ * and endpoint teardown runs solely via fs-kernel `onLastRef` (I3).
+ */
+export class KernelSocketStream implements Stream {
+  readonly kind = "socket" as const;
+  readonly kernelHandle: FileHandle;
+  readonly notification: Int32Array;
+
+  constructor(
+    private readonly client: KernelSocketClient,
+    private readonly host: KernelSocketStreamHost,
+    kernelHandle: FileHandle,
+  ) {
+    this.kernelHandle = kernelHandle;
+    this.notification = client.pollNotify;
+  }
+
+  get fdflags(): number {
+    return this.host.getFileFlags(this.kernelHandle) ?? 0;
+  }
+
+  set fdflags(_value: number) {
+    // Canonical status flags live on the fs-kernel OFD and are updated via fs.setFileFlags.
+  }
+
+  withHandle(handle: FileHandle): Stream {
+    return new KernelSocketStream(this.client, this.host, handle);
+  }
+
+  read(chunks: readonly Uint8Array[]): number {
+    return this.readWithFlags(chunks, 0);
+  }
+
+  tryRead(chunks: readonly Uint8Array[]): number {
+    return this.readWithFlags(chunks, NET_MSG_DONTWAIT);
+  }
+
+  recv(chunks: readonly Uint8Array[], waitall: boolean): number {
+    return this.readWithFlags(chunks, waitall ? NET_MSG_WAITALL : 0);
+  }
+
+  write(chunks: readonly Uint8Array[]): number {
+    return this.writeWithFlags(chunks, 0);
+  }
+
+  tryWrite(chunks: readonly Uint8Array[]): number {
+    return this.writeWithFlags(chunks, NET_MSG_DONTWAIT);
+  }
+
+  shutdown(how: number): number {
+    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    if (!grant) return -EBADF;
+    const errno = this.client.shutdown(grant, how);
+    return errno === 0 ? 0 : -errno;
+  }
+
+  accept(flags: number): Stream | number {
+    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    if (!grant) return -EBADF;
+    const wireFlags = (flags & WASI_FDFLAG_NONBLOCK) !== 0 ? NET_SOCK_NONBLOCK : 0;
+    const res = this.client.accept4(grant, wireFlags);
+    if (res.errno !== 0) return -res.errno;
+    const handle = this.host.adoptKernelFd(res.kernelFd, "socket");
+    return this.withHandle(handle);
+  }
+
+  readiness(): Readiness {
+    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    if (!grant) return { readable: false, writable: false, hangup: true, error: EBADF };
+    const res = this.client.pollReadiness(grant, true);
+    if (res.errno !== 0) {
+      return { readable: false, writable: false, hangup: true, error: res.errno };
+    }
+    const mask = res.mask;
+    return {
+      readable: (mask & NET_POLL_READABLE) !== 0,
+      writable: (mask & NET_POLL_WRITABLE) !== 0,
+      hangup: (mask & NET_POLL_HANGUP) !== 0,
+      ...((mask & NET_POLL_ERROR) !== 0 ? { error: 1 } : {}),
+    };
+  }
+
+  close(): void {
+    // Intentional no-op: kernel fd close runs through DescriptorTable -> fs.release(handle).
+  }
+
+  private readWithFlags(chunks: readonly Uint8Array[], flags: number): number {
+    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    if (!grant) return -EBADF;
+    const total = totalChunkLength(chunks);
+    const scratch = new Uint8ArrayConstructor(total);
+    const res = this.client.recv(grant, scratch, flags);
+    if (res.errno !== 0) return -res.errno;
+    return scatterBytes(scratch, res.count, chunks);
+  }
+
+  private writeWithFlags(chunks: readonly Uint8Array[], flags: number): number {
+    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    if (!grant) return -EBADF;
+    const gathered = gatherChunks(chunks);
+    const res = this.client.send(grant, gathered, flags);
+    if (res.errno !== 0) return -res.errno;
+    return res.count;
+  }
+}

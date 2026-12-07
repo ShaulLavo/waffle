@@ -14,7 +14,7 @@ import {
   type PipePublicationRegistryHandle,
   type PipeSharedHandle,
 } from "../pipes.js";
-import { SIGNAL_BLOCKED, SignalDisposition } from "../signals.js";
+import { SIGNAL_BLOCKED, SignalDisposition, wakeParkWord } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
   TtyController,
@@ -67,6 +67,11 @@ const OWNER_RECHECK_MS = 250;
 const WASI_EIO = 29;
 const EMPTY_TTY_REPLY = new Uint8Array(0);
 
+/** Target context for resuming a Page socket lane after a Phase 1 fork rewrite. */
+export type ForkResumeTarget =
+  | { readonly kind: "child"; readonly vfsPid: number; readonly contextKey: bigint }
+  | { readonly kind: "parent" };
+
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
   | HoldWorkerLifetime
@@ -87,6 +92,8 @@ export type OwnerControlMessage =
       readonly ttyTable?: SharedArrayBuffer;
       /** Whether fatal guest signals await a page `signal-ack` before completing the lane. */
       readonly acknowledgeSignals?: boolean;
+      /** Whether Phase 1 fork transitions fence the page socket lane before rewriting the slot table. */
+      readonly fenceForkContexts?: boolean;
     }
   | { readonly type: "release-root"; readonly key: number }
   /** Irrevocable exec-commit for a fenced generation: runs the mask-aware signal reset. */
@@ -160,6 +167,8 @@ export type OwnerControlMessage =
       readonly body: SharedArrayBuffer;
       /** TTY transfer holds inherited by this image; adopted atomically at registration. */
       readonly ttyTransfers?: readonly number[];
+      /** Optional socket lane SAB whose word 0 (`NET_WORD_PARK`) wakes on owner signals/retirement. */
+      readonly parkLane?: SharedArrayBuffer;
     }
   | { readonly type: "retire-image"; readonly key: number }
   /** Page retains a TTY transfer hold for an exec successor from `imageKey`. */
@@ -175,7 +184,21 @@ export type OwnerControlMessage =
   /** Page reports a session leader exit so the owner detaches any controlling terminal. */
   | { readonly type: "tty-session-leader-exit"; readonly root: number; readonly sessionId: number }
   /** Page reports a logical process exit to clear its per-process controlling terminal entry. */
-  | { readonly type: "tty-process-exit"; readonly root: number; readonly logicalPid: number };
+  | { readonly type: "tty-process-exit"; readonly root: number; readonly logicalPid: number }
+  /** Page acknowledged pre-rewrite fork fence for an image's socket lane. */
+  | {
+      readonly type: "fork-context-fenced";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly errno?: number;
+    }
+  /** Page acknowledged post-rewrite fork resume for an image's socket lane. */
+  | {
+      readonly type: "fork-context-resumed";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly errno?: number;
+    };
 
 /** accepted: registered, or already registered; closed: registered and retired at once. */
 export type PipeNoticeDisposition = "accepted" | "closed" | "rejected";
@@ -236,6 +259,15 @@ export type OwnerPageMessage =
       readonly ok: boolean;
       readonly transfer?: TtyTransferRecord;
       readonly errno?: number;
+    }
+  /** Pre-rewrite fork fence: Page freezes socket lane claims and awaits active op settlement. */
+  | { readonly type: "fence-fork-context"; readonly id: number; readonly imageKey: number }
+  /** Post-rewrite fork resume: Page switches socket lane context and un-fences. */
+  | {
+      readonly type: "resume-fork-context";
+      readonly id: number;
+      readonly imageKey: number;
+      readonly target: ForkResumeTarget;
     };
 
 export interface OwnerPage {
@@ -264,7 +296,13 @@ export class ProcessOwnerService {
     number,
     { readonly root: number; resolve(result: number): void }
   >();
+  /** Pending page acknowledgements for pre-rewrite fork fence / post-rewrite fork resume. */
+  private readonly forkAcks = new Map<
+    number,
+    { readonly root: number; resolve(): void; reject(error: unknown): void }
+  >();
   private nextSignalAck = 1;
+  private nextForkAck = 1;
   private nextTtyTransferId = 1;
   private readonly fence: NamedPipeFence;
   private kernel?: LaneKernel;
@@ -293,6 +331,7 @@ export class ProcessOwnerService {
     this.doorbell?.stop();
     this.tick.stop();
     this.releaseAllSignalAcks();
+    this.releaseAllForkAcks();
   }
 
   handle(message: OwnerControlMessage): void {
@@ -359,7 +398,9 @@ export class ProcessOwnerService {
           ttyTable,
           ttys,
           vfsAllocator: message.vfsAllocator,
+          imageParks: new Map(),
           ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
+          ...(message.fenceForkContexts ? { fenceForkContexts: true } : {}),
         };
         this.roots.set(message.key, root);
         return;
@@ -420,6 +461,11 @@ export class ProcessOwnerService {
         return;
       case "tty-process-exit":
         this.roots.get(message.root)?.ttys.onProcessExit(message.logicalPid);
+        return;
+      case "fork-context-fenced":
+      case "fork-context-resumed":
+        this.acknowledgeFork(message.id, message.ok, message.errno);
+        return;
     }
   }
 
@@ -435,7 +481,11 @@ export class ProcessOwnerService {
     const root = this.roots.get(message.root);
     if (!root || !this.doorbell) return;
     const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
-    const image = {
+    const park =
+      message.parkLane && message.parkLane.byteLength >= 4
+        ? new Int32Array(message.parkLane, 0, 1)
+        : undefined;
+    const image: OwnerImage = {
       key: message.key,
       root,
       handle: { directory: message.directory, slot: message.slot, pid: message.pid },
@@ -445,8 +495,10 @@ export class ProcessOwnerService {
       ...(message.cgroup === undefined ? {} : { cgroup: message.cgroup }),
       ...(message.commandTransfer ? { commandTransfer: message.commandTransfer } : {}),
       lane,
+      ...(park ? { park } : {}),
       retired: false,
     };
+    if (park) this.addImagePark(root, message.pid, park);
     if (message.ttyTransfers && !this.adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
       return;
     }
@@ -454,6 +506,27 @@ export class ProcessOwnerService {
     this.received.set(message.key, 0);
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane);
+  }
+
+  private addImagePark(root: OwnerRoot, pid: number, park: Int32Array): void {
+    const map = root.imageParks;
+    if (!map) return;
+    let set = map.get(pid);
+    if (!set) {
+      set = new Set();
+      map.set(pid, set);
+    }
+    set.add(park);
+  }
+
+  private clearImagePark(image: OwnerImage, wake: boolean): void {
+    const park = image.park;
+    if (!park) return;
+    image.park = undefined;
+    const set = image.root.imageParks?.get(image.handle.pid);
+    set?.delete(park);
+    if (set && set.size === 0) image.root.imageParks?.delete(image.handle.pid);
+    if (wake) wakeParkWord(park);
   }
 
   private adoptImageTtyTransfers(
@@ -474,6 +547,7 @@ export class ProcessOwnerService {
 
   private failRejectedImage(image: OwnerImage): void {
     image.retired = true;
+    this.clearImagePark(image, true);
     try {
       const outcome = directoryState(image.handle).signals.outcome;
       try {
@@ -555,7 +629,63 @@ export class ProcessOwnerService {
     this.roots.delete(key);
     this.releasedRoots.add(key);
     this.releaseRootSignalAcks(key);
+    this.releaseRootForkAcks(key);
     this.rootUnreferenced(key);
+  }
+
+  private acknowledgeFork(id: number, ok: boolean, errno?: number): void {
+    const pending = this.forkAcks.get(id);
+    if (!pending) return;
+    this.forkAcks.delete(id);
+    if (ok) pending.resolve();
+    else pending.reject(new ProcessError(errno ?? WASI_EIO, "page fork fence failed"));
+  }
+
+  private releaseRootForkAcks(root: number): void {
+    for (const [id, pending] of Array.from(this.forkAcks)) {
+      if (pending.root !== root) continue;
+      this.forkAcks.delete(id);
+      pending.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"));
+    }
+  }
+
+  private releaseAllForkAcks(): void {
+    const error = new ProcessError(WASI_EIO, "process owner stopped");
+    for (const pending of Array.from(this.forkAcks.values())) pending.reject(error);
+    this.forkAcks.clear();
+  }
+
+  private requestPageForkAck(root: number, build: (id: number) => OwnerPageMessage): Promise<void> {
+    if (this.faulted) return Promise.reject(new OwnerFaulted());
+    const id = this.nextForkAck++;
+    const deferred = Promise.withResolvers<void>();
+    this.forkAcks.set(id, { root, resolve: deferred.resolve, reject: deferred.reject });
+    if (!this.postPageMessage(build(id))) {
+      this.forkAcks.delete(id);
+      return Promise.reject(new OwnerFaulted());
+    }
+    return deferred.promise;
+  }
+
+  private requestPageForkFence(root: number, imageKey: number): Promise<void> {
+    return this.requestPageForkAck(root, (id) => ({
+      type: "fence-fork-context",
+      id,
+      imageKey,
+    }));
+  }
+
+  private requestPageForkResume(
+    root: number,
+    imageKey: number,
+    target: ForkResumeTarget,
+  ): Promise<void> {
+    return this.requestPageForkAck(root, (id) => ({
+      type: "resume-fork-context",
+      id,
+      imageKey,
+      target,
+    }));
   }
 
   private acknowledgeSignal(id: number, ok: boolean, errno?: number): void {
@@ -676,7 +806,18 @@ export class ProcessOwnerService {
   }
 
   /** Enter Phase 1 fork child mode on `imageKey`'s guest lane via the filesystem authority lane (I7). */
-  async enterForkChild(
+  enterForkChild(
+    imageKey: number,
+    parentLaneId: number,
+    childVfsPid: number,
+    childTaskPid: number,
+  ): Promise<bigint> {
+    const op = this.runEnterForkChild(imageKey, parentLaneId, childVfsPid, childTaskPid);
+    this.track(imageKey, op);
+    return op;
+  }
+
+  private async runEnterForkChild(
     imageKey: number,
     parentLaneId: number,
     childVfsPid: number,
@@ -687,32 +828,69 @@ export class ProcessOwnerService {
       throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
     }
     if (!this.kernel) throw new ProcessError(ProcessErrno.BADF, "runtime has no filesystem kernel");
-    if (image.activeForkChild) {
+    if (image.activeForkChild || image.forkTransitioning) {
       throw new ProcessError(ProcessErrno.AGAIN, "image is already in fork child mode");
     }
-    const childContextKey = await this.kernel.forkEnterChild(
-      parentLaneId,
-      childVfsPid,
-      childTaskPid,
-    );
-    image.activeForkChild = { parentLaneId, childContextKey, childVfsPid, childTaskPid };
-    return childContextKey;
+    image.forkTransitioning = true;
+    try {
+      if (image.root.fenceForkContexts) {
+        await this.requestPageForkFence(image.root.key, imageKey);
+      }
+      if (image.retired || this.faulted || !this.live(image.root)) {
+        throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
+      }
+      const childContextKey = await this.kernel.forkEnterChild(
+        parentLaneId,
+        childVfsPid,
+        childTaskPid,
+      );
+      if (image.retired || this.faulted || !this.live(image.root)) {
+        await this.kernel.forkExitChild(parentLaneId, childContextKey, "exit").catch(() => {});
+        throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
+      }
+      image.activeForkChild = { parentLaneId, childContextKey, childVfsPid, childTaskPid };
+      if (image.root.fenceForkContexts) {
+        await this.requestPageForkResume(image.root.key, imageKey, {
+          kind: "child",
+          vfsPid: childVfsPid,
+          contextKey: childContextKey,
+        });
+      }
+      return childContextKey;
+    } finally {
+      image.forkTransitioning = false;
+    }
   }
 
   /** Idempotently exit Phase 1 fork child mode for `imageKey` (I7). */
-  async exitForkChild(imageKey: number, mode: "exit" | "exec-commit"): Promise<void> {
+  exitForkChild(imageKey: number, mode: "exit" | "exec-commit"): Promise<void> {
+    const op = this.runExitForkChild(imageKey, mode);
+    this.track(imageKey, op);
+    return op;
+  }
+
+  private async runExitForkChild(imageKey: number, mode: "exit" | "exec-commit"): Promise<void> {
     const image = this.images.get(imageKey);
     const active = image?.activeForkChild;
     if (!image || !active) return;
     image.activeForkChild = undefined;
+    if (image.root.fenceForkContexts && !this.faulted) {
+      await this.requestPageForkFence(image.root.key, imageKey);
+    }
     await this.kernel?.forkExitChild(active.parentLaneId, active.childContextKey, mode);
+    if (!image.retired && !this.faulted && this.live(image.root) && image.root.fenceForkContexts) {
+      await this.requestPageForkResume(image.root.key, imageKey, { kind: "parent" });
+    }
   }
 
   /** Closed to new claims at once; a turn already accepted finishes and its reply goes nowhere. */
   private retire(key: number): void {
     const image = this.images.get(key);
     if (image?.retired) return;
-    if (image) image.retired = true;
+    if (image) {
+      image.retired = true;
+      this.clearImagePark(image, true);
+    }
     this.doorbell?.delete(key);
     // Ends the image's claimed fences: their sequence state goes with the image.
     this.received.delete(key);
@@ -725,13 +903,7 @@ export class ProcessOwnerService {
     const activeFork = image?.activeForkChild;
     if (image && activeFork) {
       image.activeForkChild = undefined;
-      if (this.kernel) {
-        requests.push(
-          this.kernel
-            .forkExitChild(activeFork.parentLaneId, activeFork.childContextKey, "exit")
-            .catch(() => {}),
-        );
-      }
+      if (this.kernel) requests.push(this.retireActiveFork(image, key, activeFork));
     }
     void Promise.allSettled(requests).then(() => {
       this.images.delete(key);
@@ -739,6 +911,19 @@ export class ProcessOwnerService {
       this.postPageMessage({ type: "image-settled", key });
       if (image) this.rootUnreferenced(image.root.key);
     });
+  }
+
+  private async retireActiveFork(
+    image: OwnerImage,
+    key: number,
+    activeFork: NonNullable<OwnerImage["activeForkChild"]>,
+  ): Promise<void> {
+    if (image.root.fenceForkContexts && !this.faulted) {
+      await this.requestPageForkFence(image.root.key, key).catch(() => {});
+    }
+    await this.kernel
+      ?.forkExitChild(activeFork.parentLaneId, activeFork.childContextKey, "exit")
+      .catch(() => {});
   }
 
   private notifyTtyExitIfTerminal(image: OwnerImage): void {
@@ -1019,6 +1204,7 @@ export class ProcessOwnerService {
         ...(this.kernel ? { kernel: this.kernel } : {}),
         launch: (payload) => this.launch(payload),
         report: (error) => reportError(error),
+        exitForkChild: (key, mode) => this.exitForkChild(key, mode),
         ...(this.barrier ? { barrier: this.barrier } : {}),
       },
       source,
@@ -1048,6 +1234,8 @@ export class ProcessOwnerService {
     this.tick.stop();
     this.fence.changed();
     this.releaseAllSignalAcks();
+    this.releaseAllForkAcks();
+    for (const image of this.images.values()) this.clearImagePark(image, true);
     for (const root of this.roots.values()) root.ttys.dispose();
     this.reportFault(error);
   }

@@ -92,6 +92,8 @@ export interface ProcessRecord {
   readonly requestedSignal: ControlCells;
   readonly signalState: ControlCells;
   readonly outcome: OutcomeWord;
+  /** Optional per-lane non-recycled park word woken on signal delivery (e.g. socket lane). */
+  park?: Int32Array;
   nativeReturn?: () => void;
   /** One-shot no-Worker finalizer installed for owner-published directory rows. */
   finalizer?: SpawnFinalizer;

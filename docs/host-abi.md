@@ -14,6 +14,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
+- `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `shutdown`
 
 ## Host filesystem writes
 
@@ -1927,6 +1928,49 @@ return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLO
   whose sole remaining live holder was that session (and releases POSIX locks only once the last
   live thread/session of that logical process exits). Locks follow the inode across `rename` and
   `unlink`.
+
+## Kernel POSIX sockets (`runtime_net`)
+
+Guests that import `runtime_net`, receive launch network connectors, or inherit a kernel socket
+descriptor receive a per-worker 68 KiB shared lane (`NET_LANE_BYTES`) routed to the Page-owned
+`KernelSocketRouter`. All 13 imports return a positive WASI errno (`0` = `SUCCESS`), validate guest
+memory spans before side effects (`EFAULT`, `21`), reacquire guest `Memory` after blocking calls,
+and check process liveness before returning:
+
+- `runtime_net.socket(domain: u32, type: u32, protocol: u32, out_fd_ptr: u32) -> u32`
+- `runtime_net.socketpair(domain: u32, type: u32, protocol: u32, out_fds_ptr: u32) -> u32`
+- `runtime_net.bind(fd: u32, addr_ptr: u32, addr_len: u32) -> u32`
+- `runtime_net.listen(fd: u32, backlog: i32) -> u32`
+- `runtime_net.connect(fd: u32, addr_ptr: u32, addr_len: u32) -> u32`
+- `runtime_net.accept4(fd: u32, addr_ptr: u32, addr_len_ptr: u32, flags: u32, out_fd_ptr: u32) -> u32`
+- `runtime_net.getsockname(fd: u32, addr_ptr: u32, addr_len_ptr: u32) -> u32`
+- `runtime_net.getpeername(fd: u32, addr_ptr: u32, addr_len_ptr: u32) -> u32`
+- `runtime_net.getsockopt(fd: u32, level: i32, optname: i32, val_ptr: u32, len_ptr: u32) -> u32`
+- `runtime_net.setsockopt(fd: u32, level: i32, optname: i32, val_ptr: u32, val_len: u32) -> u32`
+- `runtime_net.send(fd: u32, buf_ptr: u32, buf_len: u32, flags: u32, out_len_ptr: u32) -> u32`
+- `runtime_net.recv(fd: u32, buf_ptr: u32, buf_len: u32, flags: u32, out_len_ptr: u32) -> u32`
+- `runtime_net.shutdown(fd: u32, how: u32) -> u32`
+
+Wire constants: `domain` is `1` (`INET4`), `2` (`INET6`), or `3` (`UNIX`); `type` base (`& 0xff`)
+is `1` (`STREAM`) with optional `SOCK_CLOEXEC` (`0x2000`) and `SOCK_NONBLOCK` (`0x4000`); `protocol`
+is `0` (default) or `6` (`TCP`); `shutdown` `how` is `1` (`RD`), `2` (`WR`), or `3` (`RDWR`);
+`send`/`recv` flags are `MSG_PEEK` (`1`), `MSG_WAITALL` (`2`), `MSG_DONTWAIT` (`0x40`), and
+`MSG_NOSIGNAL` (`0x4000`). Unsupported flags return `EOPNOTSUPP`.
+
+Addresses use an ABI-neutral wire format: `INET4` is 7 bytes (`[1, port_be: u16, ipv4: 4B]`),
+`INET6` is 23 bytes (`[2, port_be: u16, ipv6: 16B, scope_id_le: u32]`), and `UNIX` is `1 + N`
+bytes (`0 <= N <= 108`, `[3, sun_path: N bytes]`, where `N = 0` is unnamed, a leading NUL byte
+selects the abstract namespace, and other non-empty names resolve as POSIX pathnames under the
+calling process's kernel root and `cwd`). Output address calls allow `addr_ptr == 0 && addr_len_ptr == 0`,
+truncate to `*addr_len_ptr`, and write the full wire byte length to `*addr_len_ptr`.
+
+Options (`getsockopt`/`setsockopt`) support `SOL_SOCKET` (`1`: read-only `SO_TYPE` `3`, `SO_ERROR`
+`4` which clears on read, `SO_ACCEPTCONN` `30`, `SO_PROTOCOL` `38`, `SO_DOMAIN` `39`; read-write
+`SO_REUSEADDR` `2`, `SO_SNDBUF` `7`, `SO_RCVBUF` `8`, `SO_KEEPALIVE` `9`, `SO_LINGER` `13`,
+`SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`), and `SOL_IPV6` (`41`:
+`IPV6_V6ONLY` `26`). Blocking `recv`/`send`/`connect`/`accept4` park directly on the lane's
+non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling, and `send` or socket
+`fd_write` receiving `EPIPE` without `MSG_NOSIGNAL` raises mask-aware `SIGPIPE` on the main thread.
 
 ## Internal network module
 

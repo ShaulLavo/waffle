@@ -119,6 +119,12 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     enclosure: "recordSignal",
     category: "self-delivery-or-fallback",
   },
+  {
+    file: "browser/worker/process-bindings.ts",
+    callee: "requestSignal",
+    enclosure: "prepareKernelSockets",
+    category: "self-delivery-or-fallback",
+  },
 ];
 
 const MONITORED = new Set(["requestSignal", "publishSignal", "requestSignalIfPresent"]);

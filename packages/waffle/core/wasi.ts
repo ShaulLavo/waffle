@@ -512,19 +512,23 @@ export class Wasi {
     if (!(entry.rightsBase & RIGHT_SOCK_ACCEPT)) return ENOTCAPABLE;
     const accepted = socket.accept(flags);
     if (typeof accepted === "number") return -accepted;
+    const release =
+      accepted.kernelHandle !== undefined
+        ? () => this.opts.fs.release(accepted.kernelHandle!)
+        : () => accepted.close?.();
     let next: number | undefined;
     try {
       const output = this.view();
       if (out + 4 > output.byteLength) return EFAULT;
       next = this.descriptors.add(
-        new OpenDescription(accepted, () => accepted.close?.()),
+        new OpenDescription(accepted, release),
         { rightsBase: entry.rightsBase & ~RIGHT_SOCK_ACCEPT, rightsInheriting: 0n },
         this.opts.hostCallFd,
       );
       output.setUint32(out, next, true);
       return SUCCESS;
     } finally {
-      if (next === undefined) accepted.close?.();
+      if (next === undefined) release();
     }
   }
 
