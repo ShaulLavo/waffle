@@ -6,6 +6,7 @@ import {
   directoryAdmissionVersion,
   directorySlots,
   findDirectoryProcess,
+  idleDirectoryAdmission,
 } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
@@ -240,7 +241,10 @@ function fixture(
 
 /** The checks every barrier case ends with, once the spawn is accounted for. */
 async function expectSettled(f: ReturnType<typeof fixture>, slots: number) {
-  await until(() => f.owner.receipts.size === 0, "the page receipt");
+  await until(
+    () => f.owner.receipts.pending === 0 && idleDirectoryAdmission(f.root.directory) !== undefined,
+    "the page receipt",
+  );
   // The stamp is idle: a drain reading it now sees no admission in flight.
   expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
   expect(directorySlots(f.root.directory).length).toBeLessThanOrEqual(slots + 1);

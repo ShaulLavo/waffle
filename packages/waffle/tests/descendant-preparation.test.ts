@@ -171,7 +171,11 @@ function fixture(
     await broker.admitted(pid);
     const supervisor = await broker.ready();
     await supervisor.start(pid);
-    return { pid, transport: owner.workers[0]!.payloads.get(pid)!.transport, supervisor };
+    return {
+      pid,
+      transport: owner.workers[0]!.payloads.get(pid)!.transport as WorkerProcessTransport,
+      supervisor,
+    };
   }
   return { broker, launched, terminated, errors, adopt, spawn };
 }

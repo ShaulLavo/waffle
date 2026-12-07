@@ -3,6 +3,7 @@ import { commandRootReleased } from "../command-owner.js";
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { HeldLanes } from "./held-lanes.js";
+import { HeldLifetimes } from "./held-lifetimes.js";
 import { MappedDirectories } from "./mapped-directories.js";
 import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.ts";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
@@ -268,7 +269,12 @@ export class ProcessImages {
       readonly hostIdentity: RuntimeHostIdentity | null;
     },
     private readonly host: ImageHost,
-  ) {}
+  ) {
+    this.#lifetimes = new HeldLifetimes(
+      options.reservations,
+      () => options.processesPrivate?.() ?? true,
+    );
+  }
 
   /** Transports `handOut` gave away: a lane attached to one later has left the runtime too. */
   readonly #handedOut = new WeakSet<WorkerProcessTransport>();
@@ -278,6 +284,7 @@ export class ProcessImages {
     const transport = this.owners.transport.get(pid);
     if (!transport) return undefined;
     this.#handedOut.add(transport);
+    this.#lifetimes.expose(transport.lifetime);
     const lanes = (transport.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
     if (lanes) this.options.filesystem.exposeProcess?.(lanes.pid);
     return transport;
@@ -316,6 +323,15 @@ export class ProcessImages {
   }
 
   readonly #directories = new MappedDirectories();
+  readonly #lifetimes: HeldLifetimes;
+
+  allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer {
+    return this.#lifetimes.allocate(directory, pid);
+  }
+
+  releaseLifetime(lifetime: SharedArrayBuffer): void {
+    this.#lifetimes.releaseUnused(lifetime);
+  }
 
   /**
    * A retired root. A command root's process directory, exec transfer buffer and pipe registry:
@@ -345,12 +361,14 @@ export class ProcessImages {
 
   /** Embedder code may reach `root`'s buffers: they keep their charges until their receipts. */
   exposeCommandRoot(root: WorkerProcessTransport): void {
+    this.#lifetimes.exposeAll();
     for (const { buffer } of commandRootBuffers(root)) this.options.reservations.expose(buffer);
   }
 
   /** `pid`'s admitted transport was replaced or dropped. */
   transportChanged(pid: number): void {
     this.#heldLanes.transportChanged(pid);
+    this.#lifetimes.transportChanged(pid, this.owners.transport.get(pid)?.lifetime);
   }
 
   /**
@@ -847,6 +865,7 @@ export class ProcessImages {
     this.children.set(context.pid, child);
     this.#workerLanes.add(filesystem.pid);
     this.#directories.mapped(child.identity.directory, child.directoryToken);
+    this.#lifetimes.workerMapped(transport.lifetime);
     context.registerRevocation(() => {
       this.options.filesystem.revoke(filesystem);
       void child.threads
@@ -960,6 +979,7 @@ export class ProcessImages {
     this.children.set(context.pid, child);
     this.#workerLanes.add(filesystem.pid);
     this.#directories.mapped(child.identity.directory, child.directoryToken);
+    this.#lifetimes.workerMapped(transport.lifetime);
     const operations = this.captureOperations(child, options, diagnostics);
     context.registerRevocation(() => this.disposeNetwork(child));
     let connection: FilesystemConnection | undefined;
@@ -1408,6 +1428,7 @@ export class ProcessImages {
           child.stopped = true;
           this.lanesStopped(child.context.pid, child.filesystem, true);
           this.#directories.stopped(child.identity.directory, child.directoryToken, true);
+          this.#lifetimes.workerStopped(child.transport.lifetime, true);
           if (child.ownerImage !== undefined)
             this.host.processOwnerImageStopped(child.ownerImage, true);
           if (this.children.get(child.context.pid) === child)
@@ -1425,6 +1446,7 @@ export class ProcessImages {
         // Cleanup after a failed terminate proves nothing: keep group memory and capacity.
         child.group?.failed();
         child.workerImage?.stopFailed(errors);
+        this.#lifetimes.workerStopped(child.transport.lifetime, false);
         throw new AggregateError(errors, "Child physical stop failed");
       }
       // The launch revocation backing stays strongly owned through physical guest stop.
@@ -1453,6 +1475,7 @@ export class ProcessImages {
       this.host.failObservation(child.context.pid, error);
       child.group?.failed();
       child.workerImage?.stopFailed([error]);
+      this.#lifetimes.workerStopped(child.transport.lifetime, false);
       throw error;
     });
     this.#imageStops.set(child.context.pid, child.stopping);
@@ -1470,6 +1493,7 @@ export class ProcessImages {
       settleTicket?.(proven);
       this.lanesStopped(pid, filesystem, proven);
       this.#directories.stopped(directory, token, proven);
+      this.#lifetimes.workerStopped(child.transport.lifetime, proven);
       if (ownerImage !== undefined) this.host.processOwnerImageStopped(ownerImage, proven);
     };
     if (child.group || !detached) {

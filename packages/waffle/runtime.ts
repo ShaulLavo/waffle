@@ -185,6 +185,10 @@ export type RuntimeSupervisor = Omit<
   | "stageReplacement"
   | "beginReplacement"
   | "acknowledgeReplacement"
+  | "admitPresetRecord"
+  | "finalizePresetRecord"
+  | "completeDisposedNoWorkerRetirement"
+  | "hasPendingRetirement"
 >;
 export type ProcessService = Omit<
   BrowserProcessBroker,
@@ -206,6 +210,7 @@ export type ProcessService = Omit<
   | "stopCommandRoot"
   | "processFault"
   | "processFaultSettled"
+  | "unendedMemoryGroups"
 > & {
   ready(): Promise<RuntimeSupervisor>;
 };
@@ -1361,10 +1366,17 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             consumers.clear();
           }
           await attempt(() => filesystem.retire(), stopErrors);
+          const unendedGroups = hostOwner?.unendedMemoryGroups?.() ?? 0;
+          if (unendedGroups)
+            stopErrors.push(
+              new Error(
+                `${unendedGroups} memory groups remain unended after filesystem retirement`,
+              ),
+            );
           // Workers that did not stop may still map their lanes: keep the charges and this page's
           // guard, so no successor starts over them. A failure after they stopped, such as the
           // final sync, is still reported below.
-          if (!filesystem.stopped) throwFailures(failures.concat(stopErrors));
+          if (!filesystem.stopped || unendedGroups) throwFailures(failures.concat(stopErrors));
           reservations.dispose();
           restoreControlAllocator();
           adapters.clear();

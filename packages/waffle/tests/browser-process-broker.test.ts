@@ -33,6 +33,7 @@ import {
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessMessage,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { ProcessErrno, type SpawnRequest } from "../proc/types.js";
 import {
@@ -158,12 +159,12 @@ async function commitChild(
   return { pid, payload, transport: payload.transport };
 }
 
-/** Wait until the page's received set is empty: every receipt registered or settled. */
+/** Wait until every in-flight receipt has registered, refused, or settled. */
 async function settledReceipts(broker: BrowserProcessBroker) {
-  const owners: { readonly receipts: { readonly size: number } } = Reflect.get(broker, "owners");
+  const owners: { readonly receipts: { readonly pending: number } } = Reflect.get(broker, "owners");
   const receipts = owners.receipts;
   const deadline = performance.now() + 10_000;
-  while (receipts.size) {
+  while (receipts.pending) {
     if (performance.now() > deadline) throw new Error("spawn receipts did not settle");
     await new Promise((resolve) => setTimeout(resolve, 1));
   }
@@ -2854,11 +2855,12 @@ for (const activation of ["lazy", "eager"] as const)
         const bunNotice = owner.payloads.get(bunPid)!;
         processOwner.hold();
         // Bun's launch started no Worker; its image reaches the owner as a launch would wire it.
+        const bunTransport = bunNotice.transport as WorkerProcessTransport;
         const bun = makeClient(
-            bunNotice.transport,
+            bunTransport,
             guestChannel(
               owner,
-              bunNotice.transport,
+              bunTransport,
               { pid: bunNotice.vfsPid, caller: bunNotice.parentCaller },
               broker,
             ),
@@ -2866,7 +2868,7 @@ for (const activation of ["lazy", "eager"] as const)
           job = bun.abi.imports.job_of!(0);
         const childPid = await bun.client.spawnAsync(bunPid, request(job)),
           childNotice = owner.payloads.get(childPid)!;
-        const child = makeClient(childNotice.transport);
+        const child = makeClient(childNotice.transport as WorkerProcessTransport);
         const admit = async () => {
           await processOwner.deliver();
           // A refused receipt can settle and its row be collected before `admitted` is asked,
@@ -3771,7 +3773,9 @@ for (const mode of [
       supervisor.get(pid)!.image.descriptors.inherit(2, source.get(stderr)!);
       source.close(stderr);
       const { captureProcessObserver } = await import("../proc/observation.ts");
-      const observer = captureProcessObserver(supervisor.get(pid)!.observation);
+      const observation = supervisor.get(pid)!.observation;
+      if (observation.kind === "directory-preset") throw new Error("unexpected preset observation");
+      const observer = captureProcessObserver(observation);
       await supervisor.start(pid);
       expect((await supervisor.waitForExit(root, pid)).kind).toBe("start-failed");
       expect(output).toEqual([`runtime: process start failed: ${String(failure)}\n`]);
@@ -3867,7 +3871,9 @@ for (const cleanup of [
       const { supervisor, pid } = await reserveFixtureChild(broker, "fixture");
       broker.registerController(pid, controller);
       const { captureProcessObserver } = await import("../proc/observation.ts");
-      const observer = captureProcessObserver(supervisor.get(pid)!.observation);
+      const observation = supervisor.get(pid)!.observation;
+      if (observation.kind === "directory-preset") throw new Error("unexpected preset observation");
+      const observer = captureProcessObserver(observation);
       await supervisor.start(pid);
       await fencing.promise;
       expect(observer.read()).toMatchObject({ kind: "selected", result: { kind: "start-failed" } });

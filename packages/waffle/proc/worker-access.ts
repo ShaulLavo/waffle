@@ -6,7 +6,7 @@ import {
   atomicsStore,
   sharedArrayBufferByteLength,
 } from "./intrinsics.ts";
-import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./access.js";
+import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { readOutcome } from "./outcome.js";
 import { ProcessErrno, ProcessError } from "./types.js";
 import {

@@ -71,11 +71,15 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker TTY controller and slot authority; guests never import it.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
-  "proc/supervisor-helpers.ts":
+  "proc/supervisor/helpers.ts":
     "Page-owned supervisor helpers, not imported by the guest bootstrap.",
   "proc/process-retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
+  "proc/supervisor/spawn-finalizer.ts":
+    "Page-owned one-shot spawn finalizer state machine, not imported by the guest bootstrap.",
   "proc/table.ts": "Page-owned process table, not imported by the guest bootstrap.",
   "proc/registry.ts": "Page-owned process registry, not imported by the guest bootstrap.",
+  "proc/supervisor/worker-broker-helpers.ts":
+    "Page-owned worker-broker helpers, not imported by the guest bootstrap.",
   "proc/worker-broker.ts": "Page-owned message broker, not imported by the guest bootstrap.",
   "proc/node-wasi.ts": "Trusted Node embedding adapter, not imported by the guest bootstrap.",
   "vfs/worker/kernel-worker.ts":
@@ -192,11 +196,13 @@ export const enforcedModules = [
   "group/protocol.ts",
   "link/dylink.ts",
   "proc/abi.ts",
-  "proc/access.ts",
+  "proc/supervisor/access.ts",
   "proc/admission.ts",
   "core/control/cells.ts",
   "proc/control.ts",
   "proc/directory.ts",
+  "proc/directory/admission.ts",
+  "proc/directory/state.ts",
   "proc/filesystem-codec.ts",
   "proc/identity.ts",
   "proc/outcome.ts",

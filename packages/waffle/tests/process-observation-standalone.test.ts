@@ -87,7 +87,9 @@ for (const mode of ["held", "void", "promise", "rejected"] as const) {
       { outcome: canonical },
     );
     const record = supervisor.get(pid)!;
-    const observer = captureProcessObserver(structuredClone(record.observation));
+    const observation = record.observation;
+    if (observation.kind === "directory-preset") throw new Error("unexpected preset observation");
+    const observer = captureProcessObserver(structuredClone(observation));
     const release = (index: number) => {
       Atomics.store(gate, index, 1);
       Atomics.notify(gate, index);

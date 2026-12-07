@@ -1,0 +1,191 @@
+export type SpawnFinalizerState =
+  | "pending"
+  | "live"
+  | "normal"
+  | "disposal"
+  | "abandoned"
+  | "failed"
+  | "done";
+
+export interface SpawnFinalizerHooks {
+  publishNativeReturn: () => void;
+  clearDeferred?: () => void;
+  abandonObservation?: () => void;
+  settleStamp: () => void;
+  untrack: () => void;
+  onSettled?: (finalizer: SpawnFinalizer) => void;
+}
+
+/** Flatten non-empty AggregateErrors into `target` without duplicating entries. */
+export function appendDistinctErrors(target: unknown[], error: unknown): void {
+  if (error === undefined) return;
+  if (error instanceof AggregateError && error.errors.length > 0) {
+    for (const item of error.errors) appendDistinctErrors(target, item);
+    return;
+  }
+  if (!target.includes(error)) target.push(error);
+}
+
+/**
+ * Universal one-shot finalizer state machine for owner-published directory rows.
+ * Guarantees that at most one selected finalizer executes the synchronous 3-step turn
+ * (nativeReturn -> STAMP_WITNESS settlement -> confirmation) with zero interleaved callbacks.
+ */
+export class SpawnFinalizer {
+  #state: SpawnFinalizerState = "pending";
+  #settled = false;
+  readonly #abandonedErrors: unknown[] = [];
+  readonly #done = Promise.withResolvers<void>();
+
+  constructor(private readonly hooks: SpawnFinalizerHooks) {
+    // Rejections are observed by disposal/receipt joins; prevent spurious unhandled rejection noise.
+    void this.#done.promise.catch(() => {});
+  }
+
+  get state(): SpawnFinalizerState {
+    return this.#state;
+  }
+
+  get abandoned(): boolean {
+    return this.#state === "abandoned";
+  }
+
+  get done(): Promise<void> {
+    return this.#done.promise;
+  }
+
+  setPublishNativeReturn(fn: () => void): void {
+    this.hooks.publishNativeReturn = fn;
+  }
+
+  setClearDeferred(fn: () => void): void {
+    this.hooks.clearDeferred = fn;
+  }
+
+  /**
+   * Synchronous live-launch boundary (`launchExecutable`): transitions `pending -> live`,
+   * clears `deferNativeReturn`, settles `STAMP_WITNESS`, resolves `done`, and leaves the
+   * no-Worker disposal join set while keeping the receipt tracked through live confirmation.
+   */
+  markLive(): boolean {
+    if (this.#state !== "pending") return false;
+    this.#state = "live";
+    this.#settled = true;
+    this.hooks.clearDeferred?.();
+    this.hooks.settleStamp();
+    this.hooks.onSettled?.(this);
+    this.#done.resolve();
+    return true;
+  }
+
+  /**
+   * Normal no-Worker completion: claims `pending -> normal` and runs the 3-step synchronous turn.
+   * Returns true iff this caller claimed and executed the turn.
+   */
+  finishNormal(confirm: () => void, afterTurn?: () => void): boolean {
+    if (this.#state !== "pending") return false;
+    this.#state = "normal";
+    this.runTurn(confirm, afterTurn);
+    return true;
+  }
+
+  /** Disposal takeover: claims ONLY `pending -> disposal`. */
+  claimDisposal(): boolean {
+    if (this.#state !== "pending") return false;
+    this.#state = "disposal";
+    return true;
+  }
+
+  /**
+   * Disposal no-Worker completion: runs the 3-step synchronous turn iff still in `"disposal"`.
+   * Returns true iff this caller executed the turn.
+   */
+  finishDisposal(confirm: () => void, afterTurn?: () => void): boolean {
+    if (this.#state !== "disposal") return false;
+    this.runTurn(confirm, afterTurn);
+    return true;
+  }
+
+  /**
+   * Fence or disposal-discard failure: transitions `pending | disposal -> failed` and rejects
+   * `done` with the actual error without touching words 78, 71, or 72.
+   */
+  fail(error: unknown): void {
+    if (this.#state !== "pending" && this.#state !== "disposal") return;
+    this.#state = "failed";
+    this.#settled = true;
+    this.hooks.untrack();
+    this.#done.reject(error);
+  }
+
+  /**
+   * Closed-root abandonment (`SpawnReceipts.fence` synchronously before `await entry.settled`):
+   * transitions `pending | disposal -> abandoned` and releases `STAMP_WITNESS` without confirming
+   * or writing word 78/71/72. Resumed continuations still perform resource discard and call
+   * `settleAbandoned`.
+   */
+  abandon(): boolean {
+    if (this.#state !== "pending" && this.#state !== "disposal") return false;
+    this.#state = "abandoned";
+    this.hooks.settleStamp();
+    return true;
+  }
+
+  /** Record a cleanup error while another owner still holds abandonment settlement. */
+  recordAbandonedError(error: unknown): void {
+    if (this.#state !== "abandoned" || this.#settled || error === undefined) return;
+    appendDistinctErrors(this.#abandonedErrors, error);
+  }
+
+  /** Settle `done` once an abandoned continuation finishes discarding resources and abandoning observation. */
+  settleAbandoned(error?: unknown): void {
+    if (this.#state !== "abandoned" || this.#settled) return;
+    this.#settled = true;
+    this.hooks.abandonObservation?.();
+    this.hooks.untrack();
+    if (this.#abandonedErrors.length === 0 && error !== undefined) {
+      this.#done.reject(error);
+      return;
+    }
+    const errors = Array.from(this.#abandonedErrors);
+    appendDistinctErrors(errors, error);
+    if (errors.length > 0) {
+      const failure =
+        errors.length === 1
+          ? errors[0]
+          : new AggregateError(errors, "Abandoned spawn cleanup failed");
+      this.#done.reject(failure);
+      return;
+    }
+    this.hooks.onSettled?.(this);
+    this.#done.resolve();
+  }
+
+  /** Untrack the receipt after live exit confirmation (only when `state === "live"`). */
+  untrackLive(): void {
+    if (this.#state !== "live") return;
+    this.hooks.untrack();
+  }
+
+  private runTurn(confirm: () => void, afterTurn?: () => void): void {
+    try {
+      this.hooks.publishNativeReturn();
+      this.hooks.settleStamp();
+      confirm();
+    } catch (error) {
+      this.#state = "failed";
+      this.#settled = true;
+      this.#done.reject(error);
+      throw error;
+    }
+    this.#state = "done";
+    this.#settled = true;
+    this.hooks.untrack();
+    try {
+      afterTurn?.();
+    } finally {
+      this.hooks.onSettled?.(this);
+      this.#done.resolve();
+    }
+  }
+}

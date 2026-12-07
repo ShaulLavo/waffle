@@ -44,6 +44,14 @@ export type ProcessObservation =
   | { readonly kind: "pending" }
   | { readonly kind: "selected"; readonly result: ProcessExit }
   | { readonly kind: "terminated" };
+export type DirectoryPresetObservation = {
+  readonly kind: "directory-preset";
+  readonly pid: number;
+  readonly directory: SharedArrayBuffer;
+  readonly slot: number;
+  /** Page-only non-cloneable brand: structuredClone and postMessage refuse serialization. */
+  readonly pageOnly: () => void;
+};
 export type ProcessObservationTransfer = {
   readonly pid: number;
   readonly lifetime: SharedArrayBuffer;
@@ -51,15 +59,56 @@ export type ProcessObservationTransfer = {
   | { readonly kind: "directory"; readonly directory: SharedArrayBuffer; readonly slot: number }
   | { readonly kind: "standalone"; readonly domain: bigint; readonly source: OutcomeTransfer }
 );
+export type ProcessObservationSource = ProcessObservationTransfer | DirectoryPresetObservation;
+
+function presetPageOnly(): void {}
+
+/** Page-only 0-byte observation for preset-outcome and no-lifetime fallback directory rows. */
+export function createPresetDirectoryObservation(
+  handle: DirectoryHandle,
+): DirectoryPresetObservation {
+  const pid = handle.pid;
+  if (!numberIsSafeInteger(pid) || pid < 1 || pid > 0x7fffffff)
+    throw new TypeError("invalid process observation pid");
+  directoryObservationLocation(handle);
+  return objectFreeze({
+    kind: "directory-preset",
+    pid,
+    directory: handle.directory,
+    slot: handle.slot,
+    pageOnly: presetPageOnly,
+  });
+}
+
+function isValidPresetObservation(
+  transfer: ProcessObservationSource,
+): transfer is DirectoryPresetObservation {
+  return transfer.kind === "directory-preset" && transfer.pageOnly === presetPageOnly;
+}
 /** Capture once before publishing a standalone record, or reuse its admitted association. */
 export function admitProcessObservation(
   pid: number,
   outcome: OutcomeWord,
   existing?: ProcessObservationTransfer,
-): ProcessObservationTransfer {
+): ProcessObservationTransfer;
+export function admitProcessObservation(
+  pid: number,
+  outcome: OutcomeWord,
+  existing: DirectoryPresetObservation,
+): DirectoryPresetObservation;
+export function admitProcessObservation(
+  pid: number,
+  outcome: OutcomeWord,
+  existing?: ProcessObservationSource,
+): ProcessObservationSource {
   if (existing) {
     if (existing.pid !== pid) throw new TypeError("Process observation pid differs from admission");
     validateObservationOutcome(existing, outcome);
+    if (existing.kind === "directory-preset") {
+      if (!isValidPresetObservation(existing))
+        throw new TypeError("directory-preset observation is page-only");
+      return existing;
+    }
     captureProcessObserver(existing);
     return observationOf(existing);
   }
@@ -143,6 +192,8 @@ function readDirectorySource(
 }
 /** Read authority outlives logical collection, but never native termination return. */
 export function captureProcessObserver(transfer: ProcessObservationTransfer): ProcessObserver {
+  if ((transfer as ProcessObservationSource).kind === "directory-preset")
+    throw new TypeError("directory-preset observation cannot create a cross-worker observer");
   const pid = transfer.pid;
   if (!numberIsSafeInteger(pid) || pid < 1 || pid > 0x7fffffff)
     throw new TypeError("invalid process observation pid");
@@ -174,7 +225,19 @@ export function captureProcessObserver(transfer: ProcessObservationTransfer): Pr
 }
 
 /** Capture before calling an embedding hook. Completion is idempotent and has no await. */
-export function captureNativeReturn(transfer: ProcessObservationTransfer): () => void {
+export function captureNativeReturn(transfer: ProcessObservationSource): () => void {
+  if (transfer.kind === "directory-preset") {
+    if (!isValidPresetObservation(transfer))
+      throw new TypeError("directory-preset observation is page-only");
+    directoryObservationLocation(transfer);
+    const process = { directory: transfer.directory, slot: transfer.slot, pid: transfer.pid };
+    let completed = false;
+    return () => {
+      if (completed) return;
+      completed = true;
+      returnDirectoryProcess(process);
+    };
+  }
   const process =
     transfer.kind === "directory"
       ? { directory: transfer.directory, slot: transfer.slot, pid: transfer.pid }
@@ -250,7 +313,7 @@ class ObservedProcessExit extends ExecutionUnwind {
 
 /** Same-version threaded transfers bind their producer and observer to one canonical word. */
 export function validateObservationOutcome(
-  transfer: ProcessObservationTransfer | null,
+  transfer: ProcessObservationSource | null,
   outcome: OutcomeWord,
 ): void {
   if (!transfer) {

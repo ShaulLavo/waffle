@@ -1,5 +1,5 @@
 import type { MemberLease } from "../../group/state.js";
-import { captureNativeReturn, type ProcessObservationTransfer } from "../../proc/observation.js";
+import { captureNativeReturn, type ProcessObservationSource } from "../../proc/observation.js";
 import type { TerminalProcessLifetime } from "../../proc/terminal-lifetime.js";
 import type { ProcessHandle } from "../../proc/types.js";
 
@@ -34,7 +34,7 @@ export function ownedAdapterHandle(handle: ProcessHandle): ProcessHandle {
 }
 
 export class NativeObservationOwner {
-  private readonly publish: () => void;
+  private publish: (() => void) | undefined;
   private readonly key: string;
   private readonly stops = new Set<ProcessHandle>();
   private readonly finished = Promise.withResolvers<void>();
@@ -42,12 +42,17 @@ export class NativeObservationOwner {
   private consumers = 0;
   private closed = false;
   private admitted = false;
+  private deferNativeReturn = false;
+  private abandoned = false;
   #completed = false;
   get completed(): boolean {
     return this.#completed;
   }
+  get deferred(): boolean {
+    return this.deferNativeReturn;
+  }
   constructor(
-    transfer: ProcessObservationTransfer,
+    transfer: ProcessObservationSource,
     private readonly onComplete: () => void,
     execution: boolean,
   ) {
@@ -56,11 +61,35 @@ export class NativeObservationOwner {
     this.key = observationKey(transfer);
     void this.finished.promise.catch(() => {});
   }
-  matches(transfer: ProcessObservationTransfer): boolean {
+  matches(transfer: ProcessObservationSource): boolean {
     return this.key === observationKey(transfer);
   }
   acceptExecution(): void {
     this.admitted = true;
+  }
+  setDeferred(deferred: boolean): void {
+    if (this.#completed || this.abandoned) return;
+    this.deferNativeReturn = deferred;
+    if (!deferred) this.complete();
+  }
+  publishNativeReturn(): void {
+    if (this.#completed || this.abandoned) return;
+    this.closed = true;
+    if (this.consumers !== 0) {
+      if (this.deferNativeReturn) throw new Error("Process native consumers remain pending");
+      return;
+    }
+    this.deferNativeReturn = false;
+    this.complete();
+  }
+  /** Drop captured references and remove from tracking without writing word 78. */
+  abandon(): void {
+    if (this.#completed || this.abandoned) return;
+    this.abandoned = true;
+    this.deferNativeReturn = false;
+    this.publish = undefined;
+    this.closed = true;
+    this.complete();
   }
   join(): Promise<void> {
     return this.finished.promise;
@@ -101,17 +130,30 @@ export class NativeObservationOwner {
   }
   close(): void {
     this.closed = true;
+    if (this.#completed || this.abandoned) return;
     if (!this.admitted) {
       this.finished.resolve();
-      this.onComplete();
+      if (!this.deferNativeReturn) this.onComplete();
       return;
     }
     this.complete();
   }
   private complete(): void {
-    if (!this.closed || this.consumers !== 0 || this.completed) return;
-    this.publish();
+    if (!this.closed || this.consumers !== 0 || this.#completed) return;
+    if (this.abandoned) {
+      this.#completed = true;
+      this.finished.resolve();
+      this.onComplete();
+      return;
+    }
+    if (this.deferNativeReturn) {
+      this.finished.resolve();
+      return;
+    }
+    const publish = this.publish;
+    this.publish = undefined;
     this.#completed = true;
+    publish?.();
     this.finished.resolve();
     this.onComplete();
   }
@@ -213,7 +255,7 @@ export function nativeStopHandle(
   };
 }
 
-export function observationKey(transfer: ProcessObservationTransfer): string {
+export function observationKey(transfer: ProcessObservationSource): string {
   if (transfer.kind === "standalone") return `standalone:${transfer.domain}:${transfer.pid}`;
   const domain = Atomics.load(new BigInt64Array(transfer.directory, 8, 1), 0);
   return `directory:${domain}:${transfer.slot}:${transfer.pid}`;

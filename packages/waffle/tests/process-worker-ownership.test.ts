@@ -42,6 +42,7 @@ const {
   peekDirectoryProcess,
   reserveDirectoryProcess,
   reserveDirectorySpawn,
+  createDirectoryLifetime,
   settleDirectoryJobLifetimes,
 } = isolated.load<typeof import("../proc/directory.js")>("directory");
 const { ProcessIdentityAllocator } =
@@ -1445,7 +1446,7 @@ test("more than three thousand same-job child lifetimes recycle bounded process 
     expect(directorySlots(f.transport.directory)).toHaveLength(1);
     expect(directoryJobs(f.transport.directory)).toHaveLength(1);
     expect(Array.from(f.supervisor.table.values())).toHaveLength(1);
-    expect(Reflect.get(f.broker, "transports").size).toBe(1);
+    expect(Reflect.get(f.broker, "bindings").size).toBe(1);
   }
 }, 60_000);
 
@@ -1463,7 +1464,7 @@ test("more than three thousand distinct job lifetimes recycle process and job sl
     expect(directoryJobs(f.transport.directory)).toHaveLength(1);
     expect(Array.from(f.supervisor.table.values())).toHaveLength(1);
     expect(f.supervisor.job(job)).toBeUndefined();
-    expect(Reflect.get(f.broker, "transports").size).toBe(1);
+    expect(Reflect.get(f.broker, "bindings").size).toBe(1);
   }
 }, 60_000);
 
@@ -2274,7 +2275,14 @@ function ownerReserve(
     "independent",
     "process",
   );
-  return { ...parent, ...reserved, generation: 1, bindings: [], resources: [] };
+  return {
+    ...parent,
+    ...reserved,
+    lifetime: createDirectoryLifetime(reserved.directory, reserved.pid),
+    generation: 1,
+    bindings: [],
+    resources: [],
+  };
 }
 
 test("a new job stays private when its leader's full process-slot scan races a public join", () => {
