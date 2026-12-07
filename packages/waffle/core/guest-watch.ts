@@ -5,6 +5,7 @@ import {
   type WatchDrainResult,
   type WatchFileSystem,
 } from "./filesystem.js";
+import { EAGAIN, EBADF, ECANCELED, ENOTSUP } from "./control/errno.js";
 import { pathByteLength, writePathBytes } from "./path-bytes.js";
 import {
   arrayAppend,
@@ -19,10 +20,6 @@ import {
 } from "../proc/intrinsics/core.js";
 
 // Guest watch ids and their records: the runtime_fs watch_* contract in docs/host-abi.md.
-const EAGAIN = 6;
-const EBADF = 8;
-const ECANCELED = 11;
-const ENOTSUP = 58;
 const CHANGE = 1;
 const RENAME = 2;
 const OVERFLOW = 3;

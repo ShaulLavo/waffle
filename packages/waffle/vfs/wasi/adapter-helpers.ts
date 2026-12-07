@@ -83,7 +83,13 @@ import {
   WORD_WATCH_CELLS_BASE,
 } from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
-import { posixToWasiErrno, toWasiDirent, type WasiDirent } from "./errno-map.js";
+import {
+  posixToWasiErrno,
+  toWasiDirent,
+  wasiErrnoFromError,
+  type WasiDirent,
+} from "./errno-map.js";
+export { wasiErrnoFromError as mapErrno };
 
 /**
  * Cookies one open directory has handed out, each naming the entry it resumes after. An entry
@@ -138,16 +144,10 @@ export function canonical(...paths: readonly string[]): boolean {
   return paths.every(isCanonicalPath);
 }
 
-export function mapErrno(err: unknown): number {
-  if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
-  if (err instanceof FilesystemError) return err.errno;
-  return 29;
-}
-
 /** A fatal signal unwinds through a lock wait; it is control flow, never a lock errno. */
 function lockErrno(err: unknown): number {
   if (err instanceof ExecutionUnwind) throw err;
-  return mapErrno(err);
+  return wasiErrnoFromError(err);
 }
 
 function decodeFlockOp(op: number): "unlock" | "shared" | "exclusive" | null {
