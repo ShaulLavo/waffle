@@ -92,7 +92,7 @@ export class RootDirectories {
   constructor(
     private readonly options: Pick<
       BrowserProcessBrokerOptions,
-      "reservations" | "table" | "identities" | "assertProgramsCoherent"
+      "reservations" | "table" | "identities" | "assertProgramsCoherent" | "filesystem"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -356,6 +356,28 @@ export class RootDirectories {
     )
       throw new TypeError("Root bootstrap requires a ledger-charged registry");
     return { cwd, identity, state, data };
+  }
+
+  async adoptRuntime(
+    transport: WorkerProcessTransport,
+    options: RuntimeRootOptions,
+    owners: {
+      reserveArea(pid: number, fn: () => void): void;
+      registerRoot(transport: WorkerProcessTransport): void;
+    },
+    activation: Promise<ProcessSupervisor> | undefined,
+  ): Promise<void> {
+    const validated = this.validateAdopt(transport);
+    if (validated.cwd !== "/" && this.options.filesystem.initProcessCwd) {
+      await this.options.filesystem.initProcessCwd(validated.identity, validated.cwd);
+    }
+    owners.reserveArea(transport.pid, () => this.adopt(transport, options));
+    owners.registerRoot(transport);
+    if (activation) {
+      const supervisor = await activation;
+      if (this.host.suspended()) throw new Error("Process broker is disposed");
+      this.activateRuntime(supervisor, transport);
+    }
   }
 
   adopt(transport: WorkerProcessTransport, options: RuntimeRootOptions): void {
