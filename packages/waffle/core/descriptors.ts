@@ -214,24 +214,15 @@ export class DescriptorTable {
       }
     });
   }
-  /**
-   * Validate every cached kernel-backed binding against the live parent slot table right before
-   * the fs kernel rewrites the borrowed slot table for Phase 1 fork child mode (I7). Any binding
-   * whose slot was closed or replaced (including same-OFD `dup2`) is evicted before the rewrite
-   * so it can never be resurrected under the child's fresh incarnations.
-   */
-  prepareForkChild(): void {
-    const fds: number[] = [];
-    mapForEach(this.entries, (_entry, fd) => arrayAppend(fds, fd));
-    for (let i = 0; i < fds.length; i++) {
-      this.#validate(fds[i]!);
-    }
+  /** Inherit a parent table's kernel descriptor control when this table has none attached yet. */
+  shareKernelControl(parent: DescriptorTable): void {
+    if (!this.#control && parent.#control) this.attachKernelControl(parent.#control);
   }
   /**
    * Enter Phase 1 fork child mode after the fs kernel has rewritten the borrowed slot table in
-   * place: save the parent table untouched and clone a child table bound to the fresh child
-   * slot incarnations via dedicated child `FileHandle`s (I7). Verifies each child slot still
-   * matches the parent grant's OFD identity and never escalates cached access bits.
+   * place: save the parent table untouched and clone a child table bound to the child slots via
+   * dedicated child `FileHandle`s (I7). Atomically verifies each child slot carries the exact
+   * parent grant incarnation snapshotted by `cloneForFork` and never escalates cached access bits.
    */
   enterForkChild(): void {
     const parentSnapshot: ForkTableSnapshot = {
@@ -266,6 +257,9 @@ export class DescriptorTable {
           return;
         }
         this.#applyKernelBinding(childBinding, adopted, true);
+        if (adopted.snapshot && parentEntry.slotWritable && !adopted.snapshot.writable) {
+          childBinding.rightsBase &= adopted.snapshot.rightsMask;
+        }
       }
       childBinding.description.retain();
       this.#publish(fd, childBinding);
@@ -274,6 +268,13 @@ export class DescriptorTable {
   }
   #matchesForkParentGrant(parentEntry: Binding, childSnap: SlotCacheSnapshot | undefined): boolean {
     if (!childSnap) return false;
+    if (
+      parentEntry.slotIncarnation !== undefined &&
+      parentEntry.slotIncarnation !== 0 &&
+      childSnap.slotIncarnation !== parentEntry.slotIncarnation
+    ) {
+      return false;
+    }
     if (parentEntry.slotDescId !== undefined && childSnap.descId !== parentEntry.slotDescId) {
       return false;
     }

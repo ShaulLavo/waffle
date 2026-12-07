@@ -455,6 +455,10 @@ export class CanonicalOfd {
 export interface ProcessFdEntry {
   readonly fd: number;
   readonly slotId: bigint;
+  /** Non-zero 32-bit grant incarnation published in `SLOT_INCARNATION`. Preserved across `fork()`
+   * so Phase 1 fork child rebinding atomically verifies the exact parent grant snapshotted by
+   * `cloneForFork`; every open, dup, dup2, exec, and spawn allocates a fresh incarnation. */
+  readonly slotIncarnation: number;
   readonly ofd: CanonicalOfd;
   cloexec: boolean;
   rights: bigint;
@@ -697,7 +701,7 @@ export class ProcessFdTable {
     if (
       expectedIncarnation !== undefined &&
       expectedIncarnation !== 0 &&
-      slotIncarnationOf(entry.slotId) !== expectedIncarnation
+      entry.slotIncarnation !== expectedIncarnation
     ) {
       throw new VfsErrnoError(Errno.ESTALE, `Descriptor ${fd} slot incarnation mismatch`);
     }
@@ -731,9 +735,11 @@ export class ProcessFdTable {
         this.reserved.delete(fd);
         if (options?.retain) ofd.retain();
         ofd.attachDropHooks(this.pinRegistry, this.onLastRef, this.onLastFdClosed);
+        const slotId = allocateFdSlotId();
         const entry: ProcessFdEntry = {
           fd,
-          slotId: allocateFdSlotId(),
+          slotId,
+          slotIncarnation: slotIncarnationOf(slotId),
           ofd,
           cloexec: Boolean(options?.cloexec),
           rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -808,9 +814,11 @@ export class ProcessFdTable {
     if (options?.retain) ofd.retain();
     ofd.attachDropHooks(this.pinRegistry, this.onLastRef, this.onLastFdClosed);
     const prev = this.entries.get(targetFd);
+    const slotId = allocateFdSlotId();
     const next: ProcessFdEntry = {
       fd: targetFd,
-      slotId: allocateFdSlotId(),
+      slotId,
+      slotIncarnation: slotIncarnationOf(slotId),
       ofd,
       cloexec: Boolean(options?.cloexec),
       rights: options?.rights ?? FD_RIGHTS_ALL,
@@ -866,7 +874,7 @@ export class ProcessFdTable {
     const expectedDest = options?.expectedDestIncarnation;
     if (expectedDest !== undefined && expectedDest !== 0) {
       const prev = this.entries.get(newFd);
-      if (!prev || slotIncarnationOf(prev.slotId) !== expectedDest) {
+      if (!prev || prev.slotIncarnation !== expectedDest) {
         throw new VfsErrnoError(
           Errno.ESTALE,
           `Target descriptor ${newFd} slot incarnation mismatch`,
@@ -983,13 +991,19 @@ export class ProcessFdTable {
    * POSIX record locks are NOT inherited, while OFD/flock locks and status flags stay shared).
    */
   cloneForFork(childPid: number, options?: ProcessFdTableOptions): ProcessFdTable {
-    return this.retainInto(childPid, this.listEntries(), false, {
-      lockOwnerPid: options?.lockOwnerPid ?? childPid,
-      slotTable: options?.slotTable,
-      pinRegistry: options?.pinRegistry ?? this.pinRegistry,
-      onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
-      onLastRef: options?.onLastRef ?? this.onLastRef,
-    });
+    return this.retainInto(
+      childPid,
+      this.listEntries(),
+      false,
+      {
+        lockOwnerPid: options?.lockOwnerPid ?? childPid,
+        slotTable: options?.slotTable,
+        pinRegistry: options?.pinRegistry ?? this.pinRegistry,
+        onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
+        onLastRef: options?.onLastRef ?? this.onLastRef,
+      },
+      true,
+    );
   }
 
   /**
@@ -1049,6 +1063,7 @@ export class ProcessFdTable {
     entries: readonly ProcessFdEntry[],
     renumber: boolean,
     options?: ProcessFdTableOptions,
+    preserveIncarnation = false,
   ): ProcessFdTable {
     const child = new ProcessFdTable(childPid, this.locks, options);
     for (let index = 0; index < entries.length; index++) {
@@ -1062,9 +1077,11 @@ export class ProcessFdTable {
       entry.ofd.retain();
       entry.ofd.attachDropHooks(child.pinRegistry, child.onLastRef, child.onLastFdClosed);
       const fd = renumber ? index : entry.fd;
+      const slotId = allocateFdSlotId();
       const cloned: ProcessFdEntry = {
         fd,
-        slotId: allocateFdSlotId(),
+        slotId,
+        slotIncarnation: preserveIncarnation ? entry.slotIncarnation : slotIncarnationOf(slotId),
         ofd: entry.ofd,
         cloexec: !renumber && entry.cloexec,
         rights: entry.rights,
@@ -1126,7 +1143,7 @@ export class ProcessFdTable {
     if (
       expectedIncarnation !== undefined &&
       expectedIncarnation !== 0 &&
-      slotIncarnationOf(entry.slotId) !== expectedIncarnation
+      entry.slotIncarnation !== expectedIncarnation
     ) {
       throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`);
     }
@@ -1221,7 +1238,7 @@ export class ProcessFdTable {
       append: meta.append,
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
       endpointId: meta.endpointId,
-      slotIncarnation: slotIncarnationOf(entry.slotId),
+      slotIncarnation: entry.slotIncarnation,
     });
   }
 

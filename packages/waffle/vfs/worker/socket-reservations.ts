@@ -2,7 +2,6 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import {
   CanonicalOfd,
   MAX_OPEN_FDS_PER_PROCESS,
-  slotIncarnationOf,
   type FdSlotReservation,
   type LastRefDrop,
   type ProcessFdTable,
@@ -119,7 +118,7 @@ export class SocketReservationTracker {
       });
       installed.push({
         fd,
-        slotIncarnation: slotIncarnationOf(proc.fds.require(fd).slotId),
+        slotIncarnation: proc.fds.require(fd).slotIncarnation,
       });
     }
     return installed;
@@ -170,7 +169,7 @@ export class SocketReservationTracker {
     });
     return {
       fd,
-      slotIncarnation: slotIncarnationOf(proc.fds.require(fd).slotId),
+      slotIncarnation: proc.fds.require(fd).slotIncarnation,
     };
   }
 

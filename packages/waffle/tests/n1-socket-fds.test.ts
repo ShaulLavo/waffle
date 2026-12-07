@@ -32,7 +32,9 @@ import {
 } from "../proc/owner/attachment.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-codec.js";
-import { checkInheritedDescriptor, inheritSpawnDescriptors } from "../proc/supervisor-helpers.js";
+import { ExecutableRegistry } from "../proc/registry.js";
+import { ProcessSupervisor } from "../proc/supervisor.js";
+import { checkInheritedDescriptor } from "../proc/supervisor-helpers.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import {
   WorkerProcessClient,
@@ -150,6 +152,14 @@ async function expectErrno(promise: Promise<unknown>, errno: ErrnoCode): Promise
     return;
   }
   throw new Error(`Expected VfsErrnoError(${errno})`);
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 async function withSharedFs(run: (sharedFs: SharedFilesystem) => Promise<void>): Promise<void> {
@@ -897,16 +907,20 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
         ),
       ).rejects.toMatchObject({ errno: ProcessErrno.INVAL });
 
-      // 3c. Phase 1 fork enter/exit: DescriptorTable rebinds to child slotIncarnation, child closes
-      // its own slot + toggles O_NONBLOCK on a sibling, and parent restores cleanly!
+      // 3c. Phase 1 fork enter/exit: DescriptorTable rebinds to dedicated child FileHandles while
+      // preserving grant slotIncarnation lineage, child closes its own slot + toggles O_NONBLOCK
+      // on a sibling, and parent restores cleanly!
       const parentDupFd = parentWasi.descriptors.dup(keepFd);
       const parentKeepBefore = parentWasi.descriptors.get(keepFd)!;
       const parentKeepIncBefore = descriptorSlotIncarnation(parentKeepBefore)!;
       const parentKeepKfd = descriptorKernelFd(parentKeepBefore)!;
       const parentDupKfd = descriptorKernelFd(parentWasi.descriptors.get(parentDupFd)!)!;
+      const parentKeepHandleBefore =
+        parentKeepBefore.resource.kind === "socket"
+          ? parentKeepBefore.resource.kernelHandle
+          : undefined;
 
       const forkChildPid = sharedFs.createIdentity().pid;
-      parentWasi.descriptors.prepareForkChild();
       const forkKey = await kernelLane.forkEnterChild(
         parentIdentity.laneId,
         forkChildPid,
@@ -916,8 +930,12 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
 
       const childKeep = parentWasi.descriptors.get(keepFd)!;
       const childKeepInc = descriptorSlotIncarnation(childKeep)!;
-      expect(childKeepInc).not.toBe(parentKeepIncBefore);
+      // Grant lineage is preserved across cloneForFork; child receives its own FileHandle.
+      expect(childKeepInc).toBe(parentKeepIncBefore);
       expect(readSharedSlot(parentSlots, parentKeepKfd)?.slotIncarnation).toBe(childKeepInc);
+      expect(
+        childKeep.resource.kind === "socket" ? childKeep.resource.kernelHandle : undefined,
+      ).not.toBe(parentKeepHandleBefore);
 
       // Child toggles O_NONBLOCK on shared OFD via keepFd and closes parentDupFd in child context!
       if (childKeep.resource.kind === "socket" && childKeep.resource.kernelHandle !== undefined) {
@@ -949,7 +967,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
   });
 });
 
-test("I7: fork rebinding rejects different-OFD replacement and same-OFD dup2 replacements (broader and identical rights)", async () => {
+test("I7: fork rebinding atomically rejects different-OFD and same-OFD dup2 replacements (broader, identical, and narrower rights) with zero pre-validation", async () => {
   await withSharedFs(async (sharedFs) => {
     const parentIdentity = sharedFs.createIdentity();
     const parentConn = sharedFs.connect(parentIdentity);
@@ -960,7 +978,7 @@ test("I7: fork rebinding rejects different-OFD replacement and same-OFD dup2 rep
 
     try {
       const ctx = await sharedFs.host.getProcessContext(parentIdentity.pid);
-      const [sA, sB, sC, sKeep] = await sharedFs.host.installSocketFds({
+      const [sA, sB, sC, sD, sKeep] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
         ownerToken: 1,
@@ -969,6 +987,7 @@ test("I7: fork rebinding rejects different-OFD replacement and same-OFD dup2 rep
           { endpointId: 902, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
           { endpointId: 903, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
           { endpointId: 904, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          { endpointId: 905, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
         ],
       });
 
@@ -984,6 +1003,7 @@ test("I7: fork rebinding rejects different-OFD replacement and same-OFD dup2 rep
       const fdA = openSock(sA!.fd);
       const fdB = openSock(sB!.fd);
       const fdC = openSock(sC!.fd);
+      const fdD = openSock(sD!.fd);
       const fdKeep = openSock(sKeep!.fd);
 
       // Narrowed alias of B (READ only), while sB!.fd still holds full rights.
@@ -1000,38 +1020,65 @@ test("I7: fork rebinding rejects different-OFD replacement and same-OFD dup2 rep
       expect(fdBRo).toBeGreaterThan(0);
       const kfdBRo = descriptorKernelFd(parentWasi.descriptors.get(fdBRo)!)!;
 
-      // Replace fdA's kernel slot with a DIFFERENT OFD (sKeep), and replace fdBRo's kernel slot
-      // with a SAME-OFD dup2 carrying BROADER rights (sB).
-      parentFs.client.dup2Sync(sKeep!.fd, sA!.fd);
-      parentFs.client.dup2Sync(sB!.fd, kfdBRo);
+      // Narrowed alias of D (READ only) to replace full-rights sD with narrower same-OFD rights.
+      const fdDRo = reopenDescriptor(
+        parentWasi.descriptors,
+        parentFs,
+        fdD,
+        0,
+        0,
+        RIGHT_FD_READ,
+        0n,
+        false,
+      );
+      expect(fdDRo).toBeGreaterThan(0);
+      const kfdDRo = descriptorKernelFd(parentWasi.descriptors.get(fdDRo)!)!;
 
-      // Even without prepareForkChild(), enterForkChild() must reject both replacements!
-      const childPid1 = sharedFs.createIdentity().pid;
-      const forkKey1 = await kernelLane.forkEnterChild(parentIdentity.laneId, childPid1, childPid1);
+      // Sibling-race replacements right before cloneForFork (with ZERO pre-fork validation!):
+      // 1. Different-OFD dup2 on fdA.
+      parentFs.client.dup2Sync(sKeep!.fd, sA!.fd);
+      // 2. Same-OFD dup2 with BROADER rights on fdBRo.
+      parentFs.client.dup2Sync(sB!.fd, kfdBRo);
+      // 3. Same-OFD dup2 with IDENTICAL rights on fdC.
+      const peerC = parentFs.client.dupSync(sC!.fd);
+      parentFs.client.dup2Sync(peerC, sC!.fd);
+      // 4. Same-OFD dup2 with NARROWER rights on fdD.
+      parentFs.client.dup2Sync(kfdDRo, sD!.fd);
+
+      // cloneForFork atomically snapshots each slot's current slotIncarnation; enterForkChild()
+      // rejects all four stale bindings without any race-prone pre-check.
+      const childPid = sharedFs.createIdentity().pid;
+      const forkKey = await kernelLane.forkEnterChild(parentIdentity.laneId, childPid, childPid);
       parentWasi.descriptors.enterForkChild();
       expect(parentWasi.descriptors.get(fdA)).toBeUndefined();
       expect(parentWasi.descriptors.get(fdBRo)).toBeUndefined();
+      expect(parentWasi.descriptors.get(fdC)).toBeUndefined();
+      expect(parentWasi.descriptors.get(fdD)).toBeUndefined();
       expect(parentWasi.descriptors.get(fdKeep)).toBeDefined();
-      await kernelLane.forkExitChild(parentIdentity.laneId, forkKey1, "exit");
+
+      // Inside fork child mode, a dup2 on fdKeep allocates a brand-new slotIncarnation.
+      const childKeepIncBefore = descriptorSlotIncarnation(parentWasi.descriptors.get(fdKeep)!)!;
+      const childPeerKeep = parentFs.client.dupSync(sKeep!.fd);
+      parentFs.client.dup2Sync(childPeerKeep, sKeep!.fd);
+      expect(parentFs.client.readSlot(sKeep!.fd)?.slotIncarnation).not.toBe(childKeepIncBefore);
+      expect(parentWasi.descriptors.get(fdKeep)).toBeUndefined();
+      parentFs.client.closeFdSync(childPeerKeep);
+
+      await kernelLane.forkExitChild(parentIdentity.laneId, forkKey, "exit");
       parentWasi.descriptors.exitForkChild();
 
-      // Same-OFD dup2 with IDENTICAL rights on fdC: prepareForkChild() catches the slotIncarnation
-      // change against the live parent slot table before the fs kernel rewrites it!
-      const peerC = parentFs.client.dupSync(sC!.fd);
-      parentFs.client.dup2Sync(peerC, sC!.fd);
-      parentWasi.descriptors.prepareForkChild();
-      const childPid2 = sharedFs.createIdentity().pid;
-      const forkKey2 = await kernelLane.forkEnterChild(parentIdentity.laneId, childPid2, childPid2);
-      parentWasi.descriptors.enterForkChild();
-      expect(parentWasi.descriptors.get(fdC)).toBeUndefined();
+      // Restored parent table still has fdKeep intact, and stale replaced slots are evicted.
       expect(parentWasi.descriptors.get(fdKeep)).toBeDefined();
-      await kernelLane.forkExitChild(parentIdentity.laneId, forkKey2, "exit");
-      parentWasi.descriptors.exitForkChild();
+      expect(parentWasi.descriptors.get(fdA)).toBeUndefined();
+      expect(parentWasi.descriptors.get(fdBRo)).toBeUndefined();
+      expect(parentWasi.descriptors.get(fdC)).toBeUndefined();
+      expect(parentWasi.descriptors.get(fdD)).toBeUndefined();
 
       parentFs.client.closeFdSync(peerC);
       parentFs.client.closeFdSync(sA!.fd);
       parentFs.client.closeFdSync(kfdBRo);
       parentFs.client.closeFdSync(sC!.fd);
+      parentFs.client.closeFdSync(sD!.fd);
     } finally {
       await sharedFs.fenceSpawnLane(spawnLane.laneId);
       sharedFs.releaseSpawnLane(spawnLane.laneId);
@@ -1042,17 +1089,29 @@ test("I7: fork rebinding rejects different-OFD replacement and same-OFD dup2 rep
   });
 });
 
-test("I2: inheritSpawnDescriptors preserves per-binding socket handles and attenuated rights across aliases and original close", async () => {
+test("I2: ProcessSupervisor.spawn duplicates socket handles and attenuated rights without pre-attached child control", async () => {
   await withSharedFs(async (sharedFs) => {
     const identity = sharedFs.createIdentity();
     const conn = sharedFs.connect(identity);
     const fs = new VfsRuntimeClient(conn);
     const { wasi: parentWasi } = createWasiOverClient(fs);
     const slotCells = new Int32Array(identity.slotTable);
-    const child1 = new DescriptorTable();
-    const child2 = new DescriptorTable();
-    child1.attachKernelControl(fs.descriptorControl);
-    child2.attachKernelControl(fs.descriptorControl);
+    const lastFdClosed: number[] = [];
+    sharedFs.onLastFdClosed((drop) => lastFdClosed.push(drop.endpointId));
+
+    const minimalModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+    const registry = new ExecutableRegistry();
+    registry.register("child", { module: minimalModule, adapter: "preview1" });
+    const launched = new Map<number, () => void>();
+    const supervisor = new ProcessSupervisor({
+      registry,
+      launch(context) {
+        context.started();
+        launched.set(context.pid, () => context.exit(0));
+        return { terminate() {} };
+      },
+    });
+    const rootPid = supervisor.createRoot({ descriptors: parentWasi.descriptors });
 
     try {
       const ctx = await sharedFs.host.getProcessContext(identity.pid);
@@ -1089,38 +1148,44 @@ test("I2: inheritSpawnDescriptors preserves per-binding socket handles and atten
       expect(fdRO).toBeGreaterThan(fdFull);
       const fdRoKfd = descriptorKernelFd(parentWasi.descriptors.get(fdRO)!)!;
 
-      // Inherit BOTH aliases (same OpenDescription, distinct handles & attenuated kernel grants) into child1.
-      inheritSpawnDescriptors(
-        2,
-        [
+      // Spawn child1 via the real ProcessSupervisor path (creates a fresh DescriptorTable with no
+      // pre-attached kernel control) inheriting BOTH aliases of the same OpenDescription.
+      const child1Pid = supervisor.spawn(rootPid, {
+        executable: "child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 0,
+        fds: [
           { child: 10, parent: fdFull },
           { child: 11, parent: fdRO },
         ],
-        parentWasi.descriptors,
-        child1,
-        new Set(),
-      );
-      const c1Full = child1.get(10)!;
-      const c1Ro = child1.get(11)!;
-      const c1FullKfd = descriptorKernelFd(c1Full)!;
-      const c1RoKfd = descriptorKernelFd(c1Ro)!;
+      });
+      const child1Table = supervisor.get(child1Pid)!.image.descriptors;
+      const c1FullKfd = descriptorKernelFd(child1Table.get(10)!)!;
+      const c1RoKfd = descriptorKernelFd(child1Table.get(11)!)!;
+      expect(c1FullKfd).not.toBe(sock!.fd);
+      expect(c1RoKfd).not.toBe(fdRoKfd);
       expect(c1FullKfd).not.toBe(c1RoKfd);
       expect((readSharedSlot(slotCells, c1FullKfd)!.access & SlotAccess.WRITE) !== 0).toBe(true);
       expect((readSharedSlot(slotCells, c1RoKfd)!.access & SlotAccess.READ) !== 0).toBe(true);
       expect((readSharedSlot(slotCells, c1RoKfd)!.access & SlotAccess.WRITE) === 0).toBe(true);
 
-      // Close original fdFull in parent; inheriting surviving fdRO into child2 must use fdRO's handle!
+      // Close original fdFull in parent: parent slot frees immediately; spawning child2 with fdRO
+      // duplicates fdRO's attenuated handle cleanly.
       expect(parentWasi.descriptors.close(fdFull)).toBe(true);
       expect(readSharedSlot(slotCells, sock!.fd)).toBeUndefined();
-      inheritSpawnDescriptors(
-        3,
-        [{ child: 12, parent: fdRO }],
-        parentWasi.descriptors,
-        child2,
-        new Set(),
-      );
-      const c2Ro = child2.get(12)!;
-      const c2RoKfd = descriptorKernelFd(c2Ro)!;
+      const child2Pid = supervisor.spawn(rootPid, {
+        executable: "child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 0,
+        fds: [{ child: 12, parent: fdRO }],
+      });
+      const child2Table = supervisor.get(child2Pid)!.image.descriptors;
+      const c2RoKfd = descriptorKernelFd(child2Table.get(12)!)!;
+      expect(c2RoKfd).not.toBe(fdRoKfd);
       expect((readSharedSlot(slotCells, c2RoKfd)!.access & SlotAccess.READ) !== 0).toBe(true);
       expect((readSharedSlot(slotCells, c2RoKfd)!.access & SlotAccess.WRITE) === 0).toBe(true);
 
@@ -1130,8 +1195,9 @@ test("I2: inheritSpawnDescriptors preserves per-binding socket handles and atten
       expect(readSharedSlot(slotCells, c1FullKfd)?.endpointId).toBe(950);
       expect(readSharedSlot(slotCells, c1RoKfd)?.endpointId).toBe(950);
       expect(readSharedSlot(slotCells, c2RoKfd)?.endpointId).toBe(950);
+      expect(lastFdClosed).toEqual([]);
 
-      // Single primary socket inherited into child1: parent close immediately frees parent slot.
+      // Single primary socket inherited into child3: parent close immediately frees parent slot.
       const [sockSolo] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
@@ -1152,21 +1218,37 @@ test("I2: inheritSpawnDescriptors preserves per-binding socket handles and atten
         0n,
         () => fs.release(soloHandle),
       );
-      inheritSpawnDescriptors(
-        2,
-        [{ child: 13, parent: soloFd }],
-        parentWasi.descriptors,
-        child1,
-        new Set(),
-      );
-      const childSoloKfd = descriptorKernelFd(child1.get(13)!)!;
+      const child3Pid = supervisor.spawn(rootPid, {
+        executable: "child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 0,
+        fds: [{ child: 13, parent: soloFd }],
+      });
+      const child3Table = supervisor.get(child3Pid)!.image.descriptors;
+      const childSoloKfd = descriptorKernelFd(child3Table.get(13)!)!;
       expect(childSoloKfd).not.toBe(sockSolo!.fd);
       expect(parentWasi.descriptors.close(soloFd)).toBe(true);
       expect(readSharedSlot(slotCells, sockSolo!.fd)).toBeUndefined();
       expect(readSharedSlot(slotCells, childSoloKfd)?.endpointId).toBe(951);
+
+      // Exiting children disposes their supervisor DescriptorTables and frees their duped slots.
+      await waitUntil(() => launched.size === 3);
+      for (const finish of launched.values()) finish();
+      await Promise.all([
+        supervisor.waitForExit(rootPid, child1Pid),
+        supervisor.waitForExit(rootPid, child2Pid),
+        supervisor.waitForExit(rootPid, child3Pid),
+      ]);
+      expect(readSharedSlot(slotCells, c1FullKfd)).toBeUndefined();
+      expect(readSharedSlot(slotCells, c1RoKfd)).toBeUndefined();
+      expect(readSharedSlot(slotCells, c2RoKfd)).toBeUndefined();
+      expect(readSharedSlot(slotCells, childSoloKfd)).toBeUndefined();
+      await waitUntil(() => lastFdClosed.includes(950) && lastFdClosed.includes(951));
     } finally {
-      child2.dispose();
-      child1.dispose();
+      for (const finish of launched.values()) finish();
+      await supervisor.dispose();
       parentWasi.descriptors.dispose();
       fs.close();
       await sharedFs.reapProcess(identity);
