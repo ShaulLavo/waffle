@@ -384,6 +384,8 @@ export class ProcessOwnerHost {
       this.settleImageArea(key);
       throw error;
     }
+    // Only page-held images (`embedder` and `command`) keep their attachment port on the page;
+    // a launched guest transfers `port2` to its Worker and is never patched here.
     if (holder !== "guest" && this.joins.has(key))
       this.trackPageAttachmentPort(key, attachments.port2);
     else if (holder !== "guest") attachments.port2.close();
@@ -692,9 +694,11 @@ export class ProcessOwnerHost {
   }
 
   /**
-   * A page-held attachment port clones page-charged cells on the way to the join: record the
-   * originals of each attachment and pipe notice the port actually sent, so the join can alias
-   * each clone to the charge it shares. A post that throws sent nothing and records nothing.
+   * Installed only for page-held images (`embedder` and `command`); launched guests transfer
+   * their attachment port to their Worker. A page-held attachment port clones page-charged
+   * shared buffers on the way to the join: record the originals of each attachment and pipe
+   * notice the port actually sent, so the join can alias each clone to the charge it shares.
+   * A post that throws sent nothing and records nothing.
    */
   private trackPageAttachmentPort(key: number, port: MessagePort): void {
     this.pageAttachmentPorts.set(key, port);
