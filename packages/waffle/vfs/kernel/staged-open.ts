@@ -27,7 +27,7 @@ import {
 } from "../types.js";
 import { CanonicalOfd, type LastRefDrop, type ProcessFdTable } from "./ofd.js";
 import type { PinWordRegistry } from "./slot-table.js";
-import { socketWasiRightsToKernelMask } from "./socket-rights.js";
+import { socketKernelRightsToWasiMask, socketWasiRightsToKernelMask } from "./socket-rights.js";
 
 /** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
 export const StageGuestFdFlag = {
@@ -713,7 +713,13 @@ async function reopenStagedFdAlias(
     if (action.options.directory || trailingSlash) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
     }
-    const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
+    const liveMask = socketKernelRightsToWasiMask(entry.rights);
+    const effectiveSpec: StageGuestFdSpec = {
+      ...spec,
+      rightsBase: spec.rightsBase & liveMask,
+      rightsInheriting: spec.rightsInheriting & liveMask,
+    };
+    const rights = intersectNonFileOrThrow(effectiveSpec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
     return {
       ofd: entry.ofd,
       rights: entry.rights & socketWasiRightsToKernelMask(rights.base),

@@ -135,7 +135,24 @@ function applySimulatedAction(table: Map<number, SimulatedSlot>, action: StageFi
   return true;
 }
 
-function survivingNonVfsSources(
+function recordNonKernelSources(
+  table: Map<number, SimulatedSlot>,
+  out: Set<number>,
+  includeCloexec: boolean,
+): void {
+  mapForEach(table, (slot) => {
+    if (
+      (!includeCloexec && slot.cloexec) ||
+      slot.sourceIndex === undefined ||
+      slot.isKernelBacked
+    ) {
+      return;
+    }
+    setAdd(out, slot.sourceIndex);
+  });
+}
+
+function exportableNonVfsSources(
   snapshot: ReturnType<DescriptorTable["snapshotAll"]>,
   actions: readonly StageFileAction[] | undefined,
 ): Set<number> {
@@ -152,17 +169,15 @@ function survivingNonVfsSources(
       cloexec: entry.cloexec,
     });
   }
+  const needed = new SetConstructor<number>();
   const list = actions ?? [];
   for (let index = 0; index < list.length; index++) {
-    if (!applySimulatedAction(table, list[index]!)) return new SetConstructor<number>();
+    const action = list[index]!;
+    if (action.kind === "open") recordNonKernelSources(table, needed, true);
+    if (!applySimulatedAction(table, action)) return needed;
   }
-  const surviving = new SetConstructor<number>();
-  mapForEach(table, (slot) => {
-    if (!slot.cloexec && slot.sourceIndex !== undefined && !slot.isKernelBacked) {
-      setAdd(surviving, slot.sourceIndex);
-    }
-  });
-  return surviving;
+  recordNonKernelSources(table, needed, false);
+  return needed;
 }
 
 function exportDescriptorRef(
@@ -227,8 +242,10 @@ export function exportLegacyBindings(
 /**
  * Snapshot and export all live descriptors for an exact-table `posix_spawn`.
  * Keys VFS resources by exact kernel fd, preserves `preopen` and `cloexec`, keeps socket slot
- * identity through ordered actions (deferring transfer refusal until after actions), and skips
- * exporting non-VFS descriptors that never survive staging.
+ * identity through ordered actions (deferring transfer refusal until after actions), keeps
+ * non-VFS descriptors reachable during ordered `open` actions exported so alias reopens can
+ * reference them even if later closed or `FD_CLOEXEC`, and skips exporting non-VFS descriptors
+ * that are neither reachable during an `open` nor surviving staging.
  */
 export function exportExactSpawnBindings(
   descriptors: DescriptorTable,
@@ -237,7 +254,7 @@ export function exportExactSpawnBindings(
   pid: number,
 ): { readonly bindings: OwnerWireBinding[]; readonly resources: unknown[] } {
   const snapshot = descriptors.snapshotAll();
-  const survivingNonVfs = survivingNonVfsSources(snapshot, actions);
+  const neededNonVfs = exportableNonVfsSources(snapshot, actions);
   const references = new MapConstructor<OpenDescription, Map<number | undefined, number>>();
   const bindings: OwnerWireBinding[] = [];
   const resources: unknown[] = [];
@@ -258,7 +275,7 @@ export function exportExactSpawnBindings(
       kind !== "file" &&
       kind !== "directory" &&
       !isKernelSocket &&
-      !setHas(survivingNonVfs, index)
+      !setHas(neededNonVfs, index)
     ) {
       if (droppedRef === undefined) {
         droppedRef = resources.length;
