@@ -294,7 +294,10 @@ test("Gate 4: pre-arming rollback releases kernel context before releaseUnarmedD
       retiredFlag = value;
     },
   });
-  const postRes = await serveSpawn(
+  const exitEntered = Promise.withResolvers<void>();
+  const exitGate = Promise.withResolvers<void>();
+  let postSettled = false;
+  const postPromise = serveSpawn(
     image,
     {
       executable: "child",
@@ -315,10 +318,19 @@ test("Gate 4: pre-arming rollback releases kernel context before releaseUnarmedD
         },
         async exitProcess() {
           const raw = rowWords(root.directory, armedSlot);
-          const phase = Number(Atomics.load(raw, 0) & 0xffffffffn);
-          const witness = Atomics.load(raw, STAMP_WITNESS) === packedControl(armedPid, 1) ? 1 : 0;
+          const phaseStart = Number(Atomics.load(raw, 0) & 0xffffffffn);
+          const witnessStart =
+            Atomics.load(raw, STAMP_WITNESS) === packedControl(armedPid, 1) ? 1 : 0;
           postEvents.push(
-            `exitProcess:phase=${phase}:witness=${witness}:active=${admissionActive(root.directory)}`,
+            `exitProcess:start:phase=${phaseStart}:witness=${witnessStart}:active=${admissionActive(root.directory)}`,
+          );
+          exitEntered.resolve();
+          await exitGate.promise;
+          const phaseEnd = Number(Atomics.load(raw, 0) & 0xffffffffn);
+          const witnessEnd =
+            Atomics.load(raw, STAMP_WITNESS) === packedControl(armedPid, 1) ? 1 : 0;
+          postEvents.push(
+            `exitProcess:end:phase=${phaseEnd}:witness=${witnessEnd}:active=${admissionActive(root.directory)}`,
           );
         },
       } as never,
@@ -330,16 +342,30 @@ test("Gate 4: pre-arming rollback releases kernel context before releaseUnarmedD
       },
     },
     { id: 2 },
-  );
-  expect(postRes).toBe(-ProcessErrno.SRCH);
+  ).then((code) => {
+    postSettled = true;
+    return code;
+  });
+
+  await exitEntered.promise;
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  expect(postSettled).toBe(false);
   expect(armedSlot).toBeGreaterThan(0);
   expect(armedPid).toBeGreaterThan(0);
+  const armedRaw = rowWords(root.directory, armedSlot);
+  expect(Atomics.load(armedRaw, 0)).toBe(packedControl(armedPid, 2));
+  expect(Atomics.load(armedRaw, STAMP_WITNESS)).toBe(packedControl(armedPid, 1));
+  expect(admissionActive(root.directory)).toBe(1n);
+
+  exitGate.resolve();
+  const postRes = await postPromise;
+  expect(postRes).toBe(-ProcessErrno.SRCH);
   expect(postEvents).toEqual([
     "spawnFds:active=1",
     "armed:phase=2:witness=1:active=1",
-    "exitProcess:phase=2:witness=1:active=1",
+    "exitProcess:start:phase=2:witness=1:active=1",
+    "exitProcess:end:phase=2:witness=1:active=1",
   ]);
-  const armedRaw = rowWords(root.directory, armedSlot);
   expect(Atomics.load(armedRaw, STAMP_WITNESS)).toBe(packedControl(armedPid, 0));
   expect(Atomics.load(armedRaw, 0)).toBe(0n);
   expect(admissionActive(root.directory)).toBe(0n);
