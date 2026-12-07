@@ -1,0 +1,325 @@
+import { expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Browser, BrowserContext, Page } from "playwright";
+import {
+  runIsolatedPages,
+  type Engine,
+  type IsolatedPageLifecycle,
+} from "./isolated-page-runner.ts";
+
+interface FakeBrowserRecord {
+  readonly engine: Engine;
+  closed: boolean;
+  contextsClosed: number;
+  contextsCreated: number;
+  readonly closeError?: Error;
+}
+
+function createFakeLifecycle(
+  options: {
+    holdLaunch?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
+    failClose?: Partial<Record<Engine, Error>>;
+  } = {},
+): {
+  lifecycle: IsolatedPageLifecycle;
+  records: FakeBrowserRecord[];
+  createdScratch: () => string | undefined;
+  admissionStopped: () => boolean;
+} {
+  const records: FakeBrowserRecord[] = [];
+  const activeBrowsers = new Set<FakeBrowserRecord>();
+  const activeContexts = new Set<FakeBrowserRecord>();
+  const browserMap = new WeakMap<Browser, FakeBrowserRecord>();
+  const contextMap = new WeakMap<BrowserContext, FakeBrowserRecord>();
+  const directories = new Set<string>();
+  let createdDir: string | undefined;
+  let stopped = false;
+
+  const makePage = (record: FakeBrowserRecord): Page =>
+    ({
+      on: () => {},
+      off: () => {},
+      goto: async () => ({ ok: () => true, status: () => 200 }),
+      url: () => "http://127.0.0.1/",
+      context: () => ({
+        browser: () => ({ browserType: () => ({ name: () => record.engine }) }),
+      }),
+    }) as unknown as Page;
+
+  const lifecycle: IsolatedPageLifecycle = {
+    scratch: "",
+    get remaining() {
+      return {
+        browsers: activeBrowsers.size,
+        contexts: activeContexts.size,
+        directories: directories.size,
+      };
+    },
+    async directory(root, prefix) {
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
+      await mkdir(root, { recursive: true });
+      const dir = await mkdtemp(join(root, prefix));
+      createdDir = dir;
+      directories.add(dir);
+      return dir;
+    },
+    async launch(engine) {
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
+      const record: FakeBrowserRecord = {
+        engine,
+        closed: false,
+        contextsClosed: 0,
+        contextsCreated: 0,
+        closeError: options.failClose?.[engine],
+      };
+      records.push(record);
+      activeBrowsers.add(record);
+      const gate = options.holdLaunch?.[engine];
+      if (gate) await gate.promise;
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
+      const browser = {
+        newContext: async () => {
+          record.contextsCreated++;
+          activeContexts.add(record);
+          const ctx = {
+            browser: () => browser,
+            newPage: async () => makePage(record),
+            close: async () => {
+              record.contextsClosed++;
+              activeContexts.delete(record);
+            },
+          } as unknown as BrowserContext;
+          contextMap.set(ctx, record);
+          return ctx;
+        },
+        close: async () => {
+          if (record.closeError) throw record.closeError;
+          record.closed = true;
+          activeBrowsers.delete(record);
+        },
+      } as unknown as Browser;
+      browserMap.set(browser, record);
+      return browser;
+    },
+    async newContext(browser) {
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
+      const ctx = await browser.newContext();
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
+      return ctx;
+    },
+    async closeContext(context) {
+      const record = contextMap.get(context);
+      if (!record) return;
+      await context.close();
+    },
+    async closeBrowser(browser) {
+      const record = browserMap.get(browser);
+      if (!record || record.closed) return;
+      await browser.close();
+    },
+    stopAdmission() {
+      stopped = true;
+    },
+    async close() {
+      stopped = true;
+      const errors: Error[] = [];
+      for (const record of Array.from(activeBrowsers)) {
+        if (record.closeError) {
+          errors.push(record.closeError);
+          continue;
+        }
+        record.closed = true;
+        activeBrowsers.delete(record);
+        activeContexts.delete(record);
+      }
+      if (activeBrowsers.size === 0 && activeContexts.size === 0) {
+        for (const dir of Array.from(directories)) {
+          await rm(dir, { recursive: true, force: true });
+          directories.delete(dir);
+        }
+      }
+      if (errors.length) throw new AggregateError(errors, "close failed");
+    },
+  };
+
+  return {
+    lifecycle,
+    records,
+    createdScratch: () => createdDir,
+    admissionStopped: () => stopped,
+  };
+}
+
+test("external abort during pending launch stops admission and retires pending browser", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-abort-"));
+  const holdChromium = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const { lifecycle, records, createdScratch, admissionStopped } = createFakeLifecycle({
+    holdLaunch: { chromium: holdChromium },
+  });
+
+  try {
+    const running = runIsolatedPages({
+      label: "isolated-abort-unit",
+      scratchRoot,
+      scratchPrefix: "wiso-",
+      port: 0,
+      sources: {},
+      names: ["chromium"],
+      signal: controller.signal,
+      lifecycle,
+      async evaluate() {
+        return "unreachable";
+      },
+    });
+    const deadline = Date.now() + 2000;
+    while (records.length === 0 && Date.now() < deadline) await Bun.sleep(5);
+    expect(records).toHaveLength(1);
+    controller.abort(new Error("simulated SIGINT"));
+    expect(admissionStopped()).toBe(true);
+    holdChromium.resolve();
+
+    let caught: unknown;
+    try {
+      await running;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(records[0]?.contextsCreated).toBe(0);
+    expect(records[0]?.closed).toBe(true);
+    expect(existsSync(createdScratch()!)).toBe(false);
+  } finally {
+    holdChromium.resolve();
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("first concurrent engine finishing closes itself while sibling stays open until released", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-sibling-"));
+  const firefoxEntered = Promise.withResolvers<void>();
+  const releaseFirefox = Promise.withResolvers<void>();
+  const { lifecycle, records, createdScratch } = createFakeLifecycle();
+  let siblingOpenWhenChromiumClosed = false;
+
+  try {
+    const running = runIsolatedPages({
+      label: "isolated-sibling-alive",
+      scratchRoot,
+      scratchPrefix: "wiso-",
+      port: 0,
+      sources: {},
+      names: ["chromium", "firefox"],
+      parallelEngines: true,
+      lifecycle,
+      async evaluate(_page, context) {
+        if (context.engine === "chromium") {
+          await firefoxEntered.promise;
+          return "chromium-done";
+        }
+        firefoxEntered.resolve();
+        await releaseFirefox.promise;
+        return "firefox-done";
+      },
+    });
+    await firefoxEntered.promise;
+    const deadline = Date.now() + 2000;
+    while (!records.find((entry) => entry.engine === "chromium")?.closed && Date.now() < deadline) {
+      await Bun.sleep(5);
+    }
+    const chromiumRecord = records.find((entry) => entry.engine === "chromium");
+    const firefoxRecord = records.find((entry) => entry.engine === "firefox");
+    siblingOpenWhenChromiumClosed = Boolean(chromiumRecord?.closed) && !firefoxRecord?.closed;
+    releaseFirefox.resolve();
+    await running;
+
+    expect(siblingOpenWhenChromiumClosed).toBe(true);
+    expect(firefoxRecord?.closed).toBe(true);
+    expect(existsSync(createdScratch()!)).toBe(false);
+  } finally {
+    firefoxEntered.resolve();
+    releaseFirefox.resolve();
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("sibling failure during a pending launch stops admission and retires the pending browser without opening a context", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-pending-"));
+  const holdFirefox = Promise.withResolvers<void>();
+  const { lifecycle, records, createdScratch, admissionStopped } = createFakeLifecycle({
+    holdLaunch: { firefox: holdFirefox },
+  });
+
+  try {
+    const running = runIsolatedPages({
+      label: "isolated-pending-failure",
+      scratchRoot,
+      scratchPrefix: "wiso-",
+      port: 0,
+      sources: {},
+      names: ["chromium", "firefox"],
+      parallelEngines: true,
+      lifecycle,
+      async evaluate(_page, context) {
+        if (context.engine === "chromium") throw new Error("chromium evaluation boom");
+        return "unreachable";
+      },
+    });
+    const deadline = Date.now() + 2000;
+    while (!admissionStopped() && Date.now() < deadline) await Bun.sleep(5);
+    expect(admissionStopped()).toBe(true);
+    holdFirefox.resolve();
+
+    let caught: unknown;
+    try {
+      await running;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain("chromium evaluation boom");
+    const firefoxRecord = records.find((entry) => entry.engine === "firefox");
+    expect(firefoxRecord).toBeDefined();
+    expect(firefoxRecord?.contextsCreated).toBe(0);
+    expect(firefoxRecord?.closed).toBe(true);
+    expect(existsSync(createdScratch()!)).toBe(false);
+  } finally {
+    holdFirefox.resolve();
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("unconfirmed browser retirement retains scratch directory", async () => {
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-retain-"));
+  const { lifecycle, createdScratch } = createFakeLifecycle({
+    failClose: { chromium: new Error("stuck browser close") },
+  });
+
+  try {
+    let caught: unknown;
+    try {
+      await runIsolatedPages({
+        label: "isolated-retain-scratch",
+        scratchRoot,
+        scratchPrefix: "wiso-",
+        port: 0,
+        sources: {},
+        names: ["chromium"],
+        lifecycle,
+        async evaluate() {
+          return "ok";
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(createdScratch()).toBeDefined();
+    expect(existsSync(createdScratch()!)).toBe(true);
+  } finally {
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+});

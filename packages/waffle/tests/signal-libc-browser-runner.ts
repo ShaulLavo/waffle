@@ -34,6 +34,7 @@ await runIsolatedPages({
     return new Response(wasm, { headers: { ...headers, "content-type": "application/wasm" } });
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
+  parallelEngines: true,
   async evaluate(page) {
     const engine = page.context().browser()?.browserType().name();
     const results = await page.evaluate(async () => {

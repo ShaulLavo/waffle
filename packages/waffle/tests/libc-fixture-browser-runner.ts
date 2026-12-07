@@ -40,6 +40,7 @@ await runIsolatedPages({
     });
   },
   names: positionals.length > 0 ? positionals : Object.keys(engines),
+  parallelEngines: true,
   async evaluate(page) {
     const engine = page.context().browser()?.browserType().name();
     const results = [];
