@@ -1,4 +1,5 @@
 import { FilesystemError, type WatchBatch } from "../core/filesystem.js";
+import { ECANCELED } from "../core/control/errno.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import {
@@ -13,7 +14,6 @@ import {
   atomicsWaitAsync,
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
-import { VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { MAX_OPEN_FDS_PER_PROCESS, slotTableByteLength } from "./kernel/slot-table.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
@@ -37,7 +37,7 @@ import {
 } from "./transport/lane-layout.js";
 import { ROOT_CALLER, type CallerContext } from "./types.js";
 import { VfsWasiFileSystem } from "./wasi/adapter.js";
-import { posixToWasiErrno } from "./wasi/errno-map.js";
+export { wasiErrnoFromError as fsErrno } from "./wasi/errno-map.js";
 import { UnsupportedFormatError } from "./worker/protocol.js";
 
 export { UnsupportedFormatError };
@@ -421,14 +421,6 @@ export async function waitForVfsQuiescence(identity: VfsIdentity): Promise<void>
   }
 }
 
-/** Convert any thrown error into a positive WASI Preview1 errno code. */
-export function fsErrno(error: unknown): number {
-  if (error instanceof FilesystemError) return error.errno;
-  if (isVfsErrnoError(error)) return posixToWasiErrno(error.errno);
-  if (error instanceof VfsErrnoError) return posixToWasiErrno(error.errno);
-  return 29; // WASI EIO
-}
-
 export function getVfsDescriptor(
   storage: "opfs" | "indexeddb" | "memory" = "memory",
 ): VfsDescriptor {
@@ -450,7 +442,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   constructor(connection: VfsConnection) {
     // A bootstrap's own connection opens nothing once the broker retired its Worker image.
     if (!claimBootstrap(connection))
-      throw new FilesystemError(11, "Filesystem image was retired before it started");
+      throw new FilesystemError(ECANCELED, "Filesystem image was retired before it started");
     const guest = new VfsGuestClient({
       laneId: connection.laneId,
       sab: connection.sab,

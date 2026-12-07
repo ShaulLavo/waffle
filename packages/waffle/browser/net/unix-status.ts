@@ -1,37 +1,34 @@
 // WASI errno values carried in unix-* reply cells. No namespace, FS or loader dependencies.
-const EACCES = 2;
-export const EADDRINUSE = 3;
-export const EBADF = 8;
-export const ECANCELED = 11;
-export const ECONNREFUSED = 14;
-export const EINVAL = 28;
-const ELOOP = 32;
-export const ENAMETOOLONG = 37;
-export const ENOBUFS = 42;
-export const ENOENT = 44;
-const ENOTDIR = 54;
-export const ENOTSUP = 58;
-export const ENOTCAPABLE = 76;
+import {
+  EADDRINUSE,
+  EBADF,
+  ECANCELED,
+  ECONNREFUSED,
+  EINVAL,
+  ENAMETOOLONG,
+  ENOBUFS,
+  ENOENT,
+  ENOTCAPABLE,
+  ENOTSUP,
+} from "../../core/control/errno.js";
+import { wasiErrnoName } from "../../core/control/errno-names.js";
 
-const NAMES: Record<number, string> = {
-  [EACCES]: "EACCES",
-  [EADDRINUSE]: "EADDRINUSE",
-  [EBADF]: "EBADF",
-  [ECANCELED]: "ECANCELED",
-  [ECONNREFUSED]: "ECONNREFUSED",
-  [EINVAL]: "EINVAL",
-  [ELOOP]: "ELOOP",
-  [ENAMETOOLONG]: "ENAMETOOLONG",
-  [ENOBUFS]: "ENOBUFS",
-  [ENOENT]: "ENOENT",
-  [ENOTDIR]: "ENOTDIR",
-  [ENOTSUP]: "ENOTSUP",
-  [ENOTCAPABLE]: "ENOTCAPABLE",
+export {
+  EADDRINUSE,
+  EBADF,
+  ECANCELED,
+  ECONNREFUSED,
+  EINVAL,
+  ENAMETOOLONG,
+  ENOBUFS,
+  ENOENT,
+  ENOTCAPABLE,
+  ENOTSUP,
 };
 
 /** Node-style code for a unix-* reply errno; unknown values keep their number visible. */
 export function unixCode(errno: number): string {
-  return NAMES[errno] ?? `EUNKNOWN${errno}`;
+  return wasiErrnoName(errno) ?? `EUNKNOWN${errno}`;
 }
 
 /** Longest accepted path, in UTF-8 bytes, before the FS walk. */

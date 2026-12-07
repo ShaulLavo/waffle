@@ -1,3 +1,4 @@
+import { EAGAIN, EBADF, EINVAL, ENFILE, EPIPE } from "../../core/control/errno.js";
 import {
   Int32ArrayConstructor,
   SharedArrayBufferConstructor,
@@ -7,7 +8,13 @@ import {
   objectFreeze,
 } from "../intrinsics.ts";
 
-export const PipeErrno = objectFreeze({ AGAIN: 6, BADF: 8, INVAL: 28, NFILE: 41, PIPE: 64 });
+export const PipeErrno = objectFreeze({
+  AGAIN: EAGAIN,
+  BADF: EBADF,
+  INVAL: EINVAL,
+  NFILE: ENFILE,
+  PIPE: EPIPE,
+});
 
 let defaultWake: Int32Array | undefined;
 export function defaultPipeWake(): Int32Array {
