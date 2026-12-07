@@ -273,8 +273,63 @@ export interface FileSystem {
   readonly watches?: WatchFileSystem;
   /** Advisory whole-file (flock) and byte-range (fcntl) locks; absent means ENOTSUP. */
   readonly locks?: FileLockSystem;
+  /** Kernel descriptor slot-cache validation and fd control (`dup`/`dup2`/`cloexec`/rights). */
+  readonly descriptorControl?: DescriptorControl;
   /** Stable 32-char lowercase hex machine identifier served via virtual `/etc/machine-id`. */
   readonly machineId?: string;
+}
+
+/** Lock-free kernel slot snapshot used by `DescriptorTable` to validate cached bindings. */
+export interface SlotCacheSnapshot {
+  readonly generation: number;
+  readonly descId: number;
+  readonly slotIncarnation: number;
+  readonly cloexec: boolean;
+  readonly access: number;
+  readonly writable: boolean;
+  readonly initialRightsMask: bigint;
+  readonly rightsMask: bigint;
+}
+
+/** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
+export interface KernelBinding {
+  readonly handle: FileHandle;
+  readonly kernelFd: number;
+  readonly snapshot: SlotCacheSnapshot | undefined;
+}
+
+/**
+ * Kernel descriptor-control bridge exposed by a kernel-backed `FileSystem`.
+ * Each filesystem binding in `DescriptorTable` owns a dedicated `FileHandle` backed by its own
+ * kernel fd, so validation, I/O, path operations, locks, transfer, and close all act on one slot.
+ */
+export interface DescriptorControl {
+  /** Inspect an open `FileHandle`, or `undefined` if unmanaged. */
+  inspectHandle(handle: FileHandle): KernelBinding | undefined;
+  /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
+  retainHandle(handle: FileHandle): void;
+  /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */
+  releaseHandle(handle: FileHandle): void;
+  /** Duplicate `srcHandle`'s kernel fd (`DUP` or `F_DUPFD_CLOEXEC`) into a new owned `FileHandle`. Negative = -WASI errno. */
+  dupHandle(srcHandle: FileHandle, cloexec: boolean): KernelBinding | number;
+  /** Atomically `DUP2` `srcHandle` onto `dstHandle`'s kernel fd (guarded by `dstHandle`'s slot incarnation). */
+  dup2Handle(
+    srcHandle: FileHandle,
+    dstHandle: FileHandle,
+    cloexec: boolean,
+  ): KernelBinding | "stale-dst" | "held-dst" | number;
+  /** Lock-free slot read: snapshot when open, `"closed"` when cleared on an active lane, `undefined` when unattached/revoked. */
+  readSlot(handle: FileHandle): SlotCacheSnapshot | "closed" | undefined;
+  /** Publish a direct-plane hazard-pointer pin for `handle`'s kernel fd on the active lane. */
+  pinSlot?(handle: FileHandle, requiredAccess?: number): SlotCacheSnapshot | undefined;
+  /** Release this lane's active hazard-pointer pin. */
+  unpinSlot?(): void;
+  /** Read a handle's `FD_CLOEXEC` flag (`F_GETFD`) when no slot table is attached. */
+  getCloexec(handle: FileHandle): boolean | undefined;
+  /** Update a handle's `FD_CLOEXEC` flag (`F_SETFD`). Zero on success, positive WASI errno on failure. */
+  setCloexec(handle: FileHandle, cloexec: boolean): number;
+  /** Monotonically attenuate kernel descriptor rights (`ATTENUATE_RIGHTS`). Zero on success, positive WASI errno on failure. */
+  attenuateRights(handle: FileHandle, wasiBase: bigint): number;
 }
 
 /** Advisory whole-file lock operations matching sys/file.h (flock(2)). */

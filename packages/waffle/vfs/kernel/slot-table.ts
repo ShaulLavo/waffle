@@ -80,6 +80,9 @@ export const SlotAccess = {
   DUP: 1 << 12,
   IOCTL: 1 << 13,
   CONNECT: 1 << 14,
+  SYNC: 1 << 15,
+  POLL: 1 << 16,
+  LOCK: 1 << 17,
 } as const;
 
 // Bit positions mirror `FD_RIGHT_*` in `vfs/kernel/ofd.ts` without introducing an import cycle.
@@ -87,7 +90,10 @@ const RIGHT_BIT_READ = 1n << 0n;
 const RIGHT_BIT_WRITE = 1n << 1n;
 const RIGHT_BIT_SEEK = 1n << 2n;
 const RIGHT_BIT_STAT = 1n << 3n;
+const RIGHT_BIT_SYNC = 1n << 4n;
+const RIGHT_BIT_LOCK = 1n << 5n;
 const RIGHT_BIT_IOCTL = 1n << 6n;
+const RIGHT_BIT_POLL = 1n << 7n;
 const RIGHT_BIT_SOCK = 1n << 8n;
 
 const DEFAULT_PIN_POLL_MS = 2;
@@ -105,6 +111,8 @@ export interface SharedSlotEntry {
 
 export interface SharedSlotSnapshot extends SharedSlotEntry {
   readonly generation: number;
+  /** Non-zero VFS slot incarnation encoded in `SLOT_ENDPOINT`, or `0` for non-VFS slots. */
+  readonly slotIncarnation: number;
 }
 
 /** Map canonical `FD_RIGHT_*` bitmask into `SLOT_FLAGS` direct-plane `SlotAccess` bits. */
@@ -114,7 +122,10 @@ export function rightsToSlotAccess(rights: bigint): number {
   if ((rights & RIGHT_BIT_WRITE) !== 0n) access |= SlotAccess.WRITE;
   if ((rights & RIGHT_BIT_SEEK) !== 0n) access |= SlotAccess.SEEK;
   if ((rights & RIGHT_BIT_STAT) !== 0n) access |= SlotAccess.STAT;
+  if ((rights & RIGHT_BIT_SYNC) !== 0n) access |= SlotAccess.SYNC;
+  if ((rights & RIGHT_BIT_LOCK) !== 0n) access |= SlotAccess.LOCK;
   if ((rights & RIGHT_BIT_IOCTL) !== 0n) access |= SlotAccess.IOCTL;
+  if ((rights & RIGHT_BIT_POLL) !== 0n) access |= SlotAccess.POLL;
   if ((rights & RIGHT_BIT_SOCK) !== 0n) access |= SlotAccess.CONNECT;
   return access;
 }
@@ -142,15 +153,17 @@ function unpackSlotSnapshot(
   flags: number,
   endpointId: number,
 ): SharedSlotSnapshot {
+  const kind = (flags & SLOT_KIND_MASK) as SlotKindValue;
   return {
     generation,
     descId,
-    kind: (flags & SLOT_KIND_MASK) as SlotKindValue,
+    kind,
     cloexec: (flags & SLOT_FLAG_CLOEXEC) !== 0,
     nonBlock: (flags & SLOT_FLAG_NONBLOCK) !== 0,
     append: (flags & SLOT_FLAG_APPEND) !== 0,
     access: flags & SLOT_ACCESS_MASK,
     endpointId,
+    slotIncarnation: kind === SlotKind.VFS ? endpointId : 0,
   };
 }
 
@@ -233,12 +246,15 @@ export function sameSlotTableBacking(a: SharedSlotTableWriter, b: SharedSlotTabl
   return aliased;
 }
 
-/** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */
-export function readSharedSlot(
+/**
+ * Lock-free seqlock snapshot reader that distinguishes an explicitly closed slot (`"closed"`)
+ * from an out-of-bounds, cancelled, or retry-exhausted read (`undefined`).
+ */
+export function readSharedSlotStatus(
   cells: Int32Array,
   fd: number,
   shouldContinue?: () => boolean,
-): SharedSlotSnapshot | undefined {
+): SharedSlotSnapshot | "closed" | undefined {
   if (!numberIsInteger(fd) || fd < 0) return undefined;
   const base = fd * SLOT_WORDS;
   if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
@@ -251,10 +267,20 @@ export function readSharedSlot(
     const endpointId = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;
     const g2 = atomicsLoad(cells, base + SLOT_GEN);
     if (g2 !== g1) continue;
-    if (descId === 0) return undefined;
+    if (descId === 0) return "closed";
     return unpackSlotSnapshot(g1, descId, flags, endpointId);
   }
   return undefined;
+}
+
+/** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */
+export function readSharedSlot(
+  cells: Int32Array,
+  fd: number,
+  shouldContinue?: () => boolean,
+): SharedSlotSnapshot | undefined {
+  const status = readSharedSlotStatus(cells, fd, shouldContinue);
+  return status === "closed" ? undefined : status;
 }
 
 /**
@@ -285,7 +311,12 @@ export function pinSharedSlot(
     atomicsStore(pinWords, pinIndex, snapshot.descId);
     const genAfter = atomicsLoad(cells, base + SLOT_GEN);
     const descAfter = atomicsLoad(cells, base + SLOT_DESC_ID);
-    if (genAfter === snapshot.generation && descAfter === snapshot.descId) {
+    const endpointAfter = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;
+    if (
+      genAfter === snapshot.generation &&
+      descAfter === snapshot.descId &&
+      endpointAfter === snapshot.endpointId
+    ) {
       return snapshot;
     }
     atomicsStore(pinWords, pinIndex, 0);

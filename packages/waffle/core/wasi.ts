@@ -203,6 +203,7 @@ export class Wasi {
         throw new RangeError("invalid or duplicate reserved descriptor number");
       reserved.add(fd);
     }
+    this.descriptors.attachKernelControl(opts.fs.descriptorControl);
     this.args = opts.args.map((a) => encoder.encode(`${a}\0`));
     this.env = Object.entries(opts.env).map(([k, v]) => encoder.encode(`${k}=${v}\0`));
     for (const which of [0, 1, 2] as const) {
@@ -809,20 +810,8 @@ export class Wasi {
           return SUCCESS;
         },
       ),
-      fd_fdstat_set_rights: (fd: number, base: bigint, inheriting: bigint) => {
-        const entry = this.descriptors.get(fd);
-        if (!entry) return EBADF;
-        base = BigInt.asUintN(64, base);
-        inheriting = BigInt.asUintN(64, inheriting);
-        if (
-          (base & entry.rightsBase) !== base ||
-          (inheriting & entry.rightsInheriting) !== inheriting
-        )
-          return ENOTCAPABLE;
-        entry.rightsBase = base;
-        entry.rightsInheriting = inheriting;
-        return SUCCESS;
-      },
+      fd_fdstat_set_rights: (fd: number, base: bigint, inheriting: bigint) =>
+        this.descriptors.setRights(fd, BigInt.asUintN(64, base), BigInt.asUintN(64, inheriting)),
       fd_filestat_get: this.descriptorCall(RIGHT_FD_FILESTAT_GET, (resource, ptr: number) =>
         this.fdFilestat(resource, ptr, PREVIEW1_FILESTAT),
       ),

@@ -140,7 +140,7 @@ export class ThreadService {
     } catch (error) {
       return Promise.resolve(this.ioError(error));
     }
-    pin.description.retain();
+    const releaseHold = this.options.descriptors.holdBinding(pin);
     const operation: Operation = {
       tid,
       pin: { ...pin },
@@ -154,7 +154,7 @@ export class ThreadService {
       this.busyLanes.delete(tid);
       if (!operation.retained) {
         this.operations.delete(operation);
-        pin.description.drop();
+        releaseHold();
       }
     });
     this.active.add(result);

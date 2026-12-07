@@ -61,17 +61,30 @@ function fixture() {
   if (file?.kind !== "file") throw new Error("missing fixture file");
   fs.seek(file.handle, 3n, "set");
   fs.setTimes(file.handle, null, 1_234_000_000n);
+  // Observe the same kernel OFD through an independent unattenuated kernel fd so
+  // tests that strip all rights on `fd` via fd_fdstat_set_rights can still inspect it.
+  const observerHandle = fs.adoptKernelFd(fs.client.dupSync(fs.kernelFd(file.handle)), "file");
   const snapshot = () => ({
     text: new TextDecoder().decode(fs.readFile("/data")),
-    stat: fs.stat(file.handle),
-    offset: Number(fs.seek(file.handle, 0n, "current")),
+    stat: fs.stat(observerHandle),
+    offset: Number(fs.seek(observerHandle, 0n, "current")),
     fds: wasi.descriptors.inheritable(),
     diagnostics: diagnostics.slice(),
   });
   const recordResize = (errno = 0) => {
     response = errno;
   };
-  return { fs, wasi, memory, fd, call, calls, snapshot, recordResize };
+  return {
+    fs,
+    wasi,
+    memory,
+    fd,
+    call,
+    calls,
+    snapshot,
+    recordResize,
+    releaseObserver: () => fs.release(observerHandle),
+  };
 }
 
 type Fixture = ReturnType<typeof fixture>;
@@ -82,6 +95,7 @@ function withFixture(run: (f: Fixture) => void): void {
     run(f);
   } finally {
     f.wasi.descriptors.dispose();
+    f.releaseObserver();
   }
 }
 

@@ -270,8 +270,12 @@ test("D2 no-follow slash follows a real final link to a virtual directory alias,
   const directory = f.view.getUint32(128, true);
   link(f.fs, `/a/dev/fd/${directory}`, `../../../dev/fd/${directory}`);
   expect(f.open(`deep/../dev/fd/${directory}///`, false)).toBe(0);
-  const opened = f.wasi.descriptors.get(f.view.getUint32(128, true))?.resource;
-  expect(opened).toEqual(f.wasi.descriptors.get(directory)?.resource);
+  const openedFd = f.view.getUint32(128, true);
+  const opened = f.wasi.descriptors.get(openedFd);
+  const original = f.wasi.descriptors.get(directory);
+  expect(opened?.description).toBe(original?.description);
+  expect(opened?.resource.kind).toBe("directory");
+  expectDirectory(f, openedFd, (original!.resource as { handle: number }).handle);
 });
 
 test.each([0, 1, 2])(

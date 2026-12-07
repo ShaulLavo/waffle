@@ -1,4 +1,9 @@
-import { OpenDescription, type Descriptor, type Resource } from "../core/descriptors.js";
+import {
+  OpenDescription,
+  descriptorKernelFd,
+  type Descriptor,
+  type Resource,
+} from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { shareDirectoryOfd } from "../core/open-file.js";
@@ -61,7 +66,7 @@ export function createFilesystemDescriptorCodec(
       }
       const dirOfd =
         resource.kind === "directory" ? shareDirectoryOfd(resource, client.connection) : undefined;
-      const kernelFd = client.kernelFd(resource.handle);
+      const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.handle);
       return {
         kind: "filesystem",
         resource: resource.kind,

@@ -241,8 +241,6 @@ because it serves the filesystem kernel's readiness.
 | ---------------------------------------------------- | --------------------- |
 | `VfsOpcode.CHDIR has no production sender`           | `kernel-descriptors`  |
 | `VfsOpcode.CHMOD has no production sender`           | `kernel-descriptors`  |
-| `VfsOpcode.DUP has no production sender`             | `kernel-descriptors`  |
-| `VfsOpcode.DUP2 has no production sender`            | `kernel-descriptors`  |
 | `VfsOpcode.GETCWD has no production sender`          | `kernel-descriptors`  |
 | `VfsOpcode.LINK has no production sender`            | `kernel-descriptors`  |
 | `VfsOpcode.MKDIR has no production sender`           | `kernel-descriptors`  |

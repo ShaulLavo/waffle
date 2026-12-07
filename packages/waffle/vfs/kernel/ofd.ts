@@ -226,7 +226,10 @@ const SLOT_ACCESS_ALL =
   SlotAccess.STAT |
   SlotAccess.DUP |
   SlotAccess.IOCTL |
-  SlotAccess.CONNECT;
+  SlotAccess.CONNECT |
+  SlotAccess.SYNC |
+  SlotAccess.POLL |
+  SlotAccess.LOCK;
 
 let nextCanonicalOfdId = 1n;
 let nextSlotDescId = 1;
@@ -587,6 +590,11 @@ function accessStatusBits(ofd: CanonicalOfd): number {
   return STATUS_FLAG_RDWR;
 }
 
+/** Non-zero 32-bit slot incarnation derived from a monotonic 64-bit `ProcessFdEntry.slotId`. */
+function slotIncarnationOf(slotId: bigint): number {
+  return Number(((slotId - 1n) % 0xffff_ffffn) + 1n);
+}
+
 export interface ProcessFdTableOptions {
   readonly lockOwnerPid?: number;
   readonly slotTable?: SharedSlotTableWriter;
@@ -827,7 +835,11 @@ export class ProcessFdTable {
   async dup2(
     oldFd: number,
     newFd: number,
-    options?: { readonly cloexec?: boolean; readonly isDup3?: boolean },
+    options?: {
+      readonly cloexec?: boolean;
+      readonly isDup3?: boolean;
+      readonly expectedDestIncarnation?: number;
+    },
   ): Promise<number> {
     const src = this.require(oldFd);
     if (oldFd === newFd) {
@@ -835,6 +847,16 @@ export class ProcessFdTable {
         throw new VfsErrnoError(Errno.EINVAL, "dup3 forbids oldFd === newFd");
       }
       return newFd;
+    }
+    const expectedDest = options?.expectedDestIncarnation;
+    if (expectedDest !== undefined && expectedDest !== 0) {
+      const prev = this.entries.get(newFd);
+      if (!prev || slotIncarnationOf(prev.slotId) !== expectedDest) {
+        throw new VfsErrnoError(
+          Errno.ESTALE,
+          `Target descriptor ${newFd} slot incarnation mismatch`,
+        );
+      }
     }
     return this.installAt(newFd, src.ofd, {
       cloexec: options?.cloexec ?? false,
@@ -1062,9 +1084,16 @@ export class ProcessFdTable {
   }
 
   /** Close a single descriptor, enforcing POSIX close-any record lock release for this task. */
-  async close(fd: number): Promise<void> {
+  async close(fd: number, expectedIncarnation?: number): Promise<void> {
     const entry = this.entries.get(fd);
     if (!entry) throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
+    if (
+      expectedIncarnation !== undefined &&
+      expectedIncarnation !== 0 &&
+      slotIncarnationOf(entry.slotId) !== expectedIncarnation
+    ) {
+      throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`);
+    }
     this.entries.delete(fd);
     entry.ofd.unbindSlotTable(this);
     this.slotTable?.clearSlot(fd);
@@ -1147,7 +1176,7 @@ export class ProcessFdTable {
       nonBlock: entry.ofd.nonBlock,
       append: meta.append,
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
-      endpointId: meta.endpointId,
+      endpointId: meta.kind === SlotKind.VFS ? slotIncarnationOf(entry.slotId) : meta.endpointId,
     });
   }
 
