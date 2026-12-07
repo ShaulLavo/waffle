@@ -1,10 +1,16 @@
-import { ProcessErrno, ProcessError } from "../../proc/types.js";
+import { checkedProcessCwd, ProcessErrno, ProcessError } from "../../proc/types.js";
 import { isFilesystemKernelFdToken } from "../../proc/filesystem-codec.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
+
+export interface StagedExecResult {
+  readonly resources: unknown[];
+  /** Retained live kernel cwd for exact exec (`string` = canonical path, `null` = unlinked). */
+  readonly stagedCwd?: string | null;
+}
 
 /**
  * Exec admission on the page. Before the exec commits, the successor gets its own identity and
@@ -23,13 +29,13 @@ export class ExecStaging {
     private readonly descriptors: Pick<DescriptorTransport, "discard">,
   ) {}
 
-  /** Returns the successor's descriptor tokens, in the order of the guest's descriptions. */
+  /** Returns the successor's descriptor tokens (and retained cwd for exact exec). */
   async stage(
     transport: WorkerProcessTransport,
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
-  ): Promise<unknown[]> {
+  ): Promise<StagedExecResult> {
     if (!this.filesystem.stageSuccessor)
       throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor");
     const kept: number[] = [];
@@ -50,8 +56,12 @@ export class ExecStaging {
         throw error.refusal;
       });
     const tokens: unknown[] = [];
+    let stagedCwd: string | null | undefined;
     try {
       if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
+      if (transport.exactDescriptors && staged.stagedCwd !== undefined) {
+        stagedCwd = staged.stagedCwd === null ? null : checkedProcessCwd(staged.stagedCwd);
+      }
       const clones = staged.kernelFds.values();
       for (const token of described) tokens.push(this.successorToken(token, clones, transport.pid));
     } catch (error) {
@@ -61,9 +71,10 @@ export class ExecStaging {
       });
       throw error;
     }
+    if (typeof stagedCwd === "string") transport.cwd = stagedCwd;
     transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity };
     this.successors.set(transport, staged);
-    return tokens;
+    return { resources: tokens, ...(stagedCwd !== undefined ? { stagedCwd } : {}) };
   }
 
   /** A kept kernel fd takes the next clone; a pipe or PTY end gets the successor's own hold. */

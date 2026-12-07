@@ -161,6 +161,8 @@ export interface SpawnRequest {
   signalDefault?: bigint;
   /** Optional colon-delimited PATH string for bare-name lookup at the child's final cwd. */
   searchPath?: string;
+  /** Host-only: retained kernel cwd has no resolvable pathname (for example, unlinked). */
+  unresolvedCwd?: boolean;
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
   /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */

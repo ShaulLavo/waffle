@@ -974,6 +974,36 @@ export class ProcessFdTable {
     });
   }
 
+  /**
+   * Exact staging: a fresh table holding ONLY the listed VFS descriptors at their original kernel
+   * fd numbers, keeping each entry's own cloexec flag and rights. Every entry is checked before
+   * any OFD is retained.
+   */
+  cloneSelectedExact(
+    childPid: number,
+    fds: readonly number[],
+    options?: ProcessFdTableOptions,
+  ): ProcessFdTable {
+    const seen = new Set<number>();
+    const entries: ProcessFdEntry[] = [];
+    for (let index = 0; index < fds.length; index++) {
+      const fd = fds[index]!;
+      if (seen.has(fd)) continue;
+      seen.add(fd);
+      const entry = this.require(fd);
+      if (entry.ofd.resource.kind !== "vfs") {
+        throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
+      }
+      entries.push(entry);
+    }
+    return this.retainInto(childPid, entries, false, {
+      lockOwnerPid: options?.lockOwnerPid ?? childPid,
+      slotTable: options?.slotTable,
+      pinRegistry: options?.pinRegistry ?? this.pinRegistry,
+      onLastRef: options?.onLastRef ?? this.onLastRef,
+    });
+  }
+
   /** Retain each entry's OFD into a new table: fork/exec keep fd numbers, spawn renumbers. */
   private retainInto(
     childPid: number,

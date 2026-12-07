@@ -748,6 +748,9 @@ export class ProcessABI {
     }
     const object = request as Partial<SpawnRequest> | null;
     this.checkedBaseSpawnFields(object);
+    if (objectHasOwn(object!, "unresolvedCwd")) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
+    }
     const exactDescriptors = parseOptionalExactDescriptors(object!);
     const fds = this.parseSpawnFds(object!, exactDescriptors);
     const fileActions = parseOptionalFileActions(object!, exactDescriptors);

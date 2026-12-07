@@ -342,6 +342,7 @@ export class ProcessOwnerHost {
       identity: transport.identity,
       pipeRegistry: registry,
       vfsAllocator: filesystem.allocator,
+      ...(filesystem.machineId === undefined ? {} : { machineId: filesystem.machineId }),
       acknowledgeSignals: true,
     });
     return key;

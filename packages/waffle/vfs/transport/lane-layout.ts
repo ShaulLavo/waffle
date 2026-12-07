@@ -204,6 +204,9 @@ export const StageContextFlagBit = {
   SAME_TASK: 1 << 0,
   DROP_CLOEXEC: 1 << 1,
   BY_CONTEXT_KEY: 1 << 2,
+  SELECTED_FDS: 1 << 3,
+  HAS_MACHINE_ID: 1 << 4,
+  HAS_GUEST_FDS: 1 << 5,
 } as const;
 
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */

@@ -92,6 +92,7 @@ export function snapshot(
     ...(spec.signalMask === undefined ? {} : { signalMask: spec.signalMask }),
     ...(spec.signalDefault === undefined ? {} : { signalDefault: spec.signalDefault }),
     ...(searchPath === undefined ? {} : { searchPath }),
+    ...(spec.unresolvedCwd ? { unresolvedCwd: true } : {}),
     ...snapshotSpawnWorker(spec.worker),
   };
 }

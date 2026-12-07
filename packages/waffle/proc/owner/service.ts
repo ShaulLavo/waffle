@@ -66,6 +66,8 @@ export type OwnerControlMessage =
       readonly identity: SharedArrayBuffer;
       readonly pipeRegistry: PipePublicationRegistryHandle;
       readonly vfsAllocator: SharedArrayBuffer;
+      /** Virtual `/etc/machine-id` configured on this root's filesystem, if any. */
+      readonly machineId?: string;
       /** Whether fatal guest signals await a page `signal-ack` before completing the lane. */
       readonly acknowledgeSignals?: boolean;
     }
@@ -282,6 +284,7 @@ export class ProcessOwnerService {
           pipeRegistry: message.pipeRegistry,
           pipeDirectory: new OwnerPipeDirectory(),
           vfsAllocator: message.vfsAllocator,
+          ...(message.machineId === undefined ? {} : { machineId: message.machineId }),
           ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
         });
         return;

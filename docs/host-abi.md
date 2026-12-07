@@ -464,10 +464,16 @@ omitted or `[]` (combining `exactDescriptors: true` with non-empty `fds` returns
 Under `exactDescriptors: true`, the runtime snapshots every live descriptor, preserves exact
 numbers for non-`FD_CLOEXEC` descriptors, drops `FD_CLOEXEC` descriptors, suppresses default
 stdio and root preopen synthesis, preserves the caller's live kernel working directory by
-reference (whether or not `fileActions` change it), and compacts surviving implicit preopens into
-the lowest free slot `>= 3` in ascending fd order while keeping their names and attenuated rights.
-Explicit-fd `exec` (`exactDescriptors` omitted or `false`) clears exact-table mode and applies its
-explicit `cwd` and descriptor bindings.
+reference (whether or not `fileActions` change it, and even when no VFS descriptors are
+inherited), and compacts surviving implicit preopens into the lowest free slot `>= 3` in
+ascending fd order while keeping their names and attenuated rights. Relative executable
+lookups, relative or empty `searchPath` entries, and relative `#!` interpreters resolve
+against that retained kernel working directory; when the retained directory has no resolvable
+pathname (for example, it was unlinked), relative lookups and relative `#!` interpreters fail
+with `ENOENT` and relative or empty `searchPath` entries are skipped rather than falling back
+to `request.cwd` or launch metadata, while absolute executables and absolute interpreters still
+succeed. Explicit-fd `exec` (`exactDescriptors` omitted or `false`) clears exact-table mode and
+applies its explicit `cwd` and descriptor bindings.
 
 `runtime_proc.spawn` also accepts:
 
@@ -481,14 +487,16 @@ explicit `cwd` and descriptor bindings.
   with `-ENOTCAPABLE`), and its attenuated WASI rights (`PATH_OPEN`, `PATH_CREATE_FILE`,
   `PATH_FILESTAT_SET_SIZE`/`FD_FILESTAT_SET_SIZE`, `PATH_FILESTAT_GET`, and inheriting read/write
   access) are enforced; descriptors opened by an `open` action have both `rightsBase` and
-  `rightsInheriting` capped by the authorizing root's `rightsInheriting`. Empty pathnames in `open`
-  or `chdir` fail with `-ENOENT` at action execution time. Relative executable lookups resolve
-  against the child's canonical post-action staged working directory (`stagedCwd`). Leaving a named
-  preopen behind an empty slot `>= 3` returns `-EINVAL`.
+  `rightsInheriting` capped by the authorizing root's `rightsInheriting`. Staged `open` actions
+  resolve through the same ordinary guest open namespace as `path_open` (`/dev/null`,
+  `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`, and virtual
+  `/etc/machine-id`) against the staged descriptor table and root rights cap. Empty pathnames
+  in `open` or `chdir` fail with `-ENOENT` at action execution time. Leaving a named preopen
+  behind an empty slot `>= 3` returns `-EINVAL`.
 - `searchPath`: optional colon-delimited `PATH` string (rejected on `exec` and rejected with
   `-EINVAL` when `executable` contains `/`) instructing executable admission to resolve a bare
-  `executable` name against `searchPath` at the child's final staged working directory, preserving
-  `EACCES` over `ENOENT`/`ENOTDIR`.
+  `executable` name against `searchPath` at the child's final retained working directory after
+  file actions complete, preserving `EACCES` over `ENOENT`/`ENOTDIR`.
 - `signalMask` and `signalDefault`: unsigned 64-bit decimal strings encoding POSIX signal sets
   (`bit signal - 1`). With `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
   named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, `signalMask` overrides the

@@ -541,7 +541,7 @@ export class VfsWorkerHostClient {
     slotTable?: SharedArrayBuffer,
     retiresChildContextKey?: bigint,
     cwd?: string,
-  ): Promise<void> {
+  ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     return this.call(
       {
         type: "attachSpawnedLane",
@@ -558,7 +558,7 @@ export class VfsWorkerHostClient {
         ...(cwd !== undefined ? { cwd } : {}),
       },
       [doorbellPort],
-    ) as Promise<void>;
+    ) as Promise<{ readonly stagedCwd: string | null } | undefined>;
   }
 
   publishProcess(pid: number): Promise<void> {

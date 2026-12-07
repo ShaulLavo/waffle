@@ -844,7 +844,7 @@ export class ProcessSupervisor {
       this.options.assertProgramsCoherent?.();
       const executable = await this.options.registry.resolve(
         image.request!.executable,
-        image.request!.cwd,
+        image.request!.unresolvedCwd ? null : image.request!.cwd,
         () => {
           this.options.assertProgramsCoherent?.();
           if (record.result || record.revoked || readOutcome(record.outcome))
@@ -1047,7 +1047,7 @@ export class ProcessSupervisor {
       active();
       const resolved = await this.options.registry.resolve(
         replacement.request.executable,
-        replacement.request.cwd,
+        replacement.request.unresolvedCwd ? null : replacement.request.cwd,
         active,
         replacement.request.argv,
         this.options.commandPrograms?.(record.rootPid),

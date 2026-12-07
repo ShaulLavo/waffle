@@ -100,6 +100,60 @@ static int run_child(int argc, char **argv) {
     return 0;
   }
 
+  if (strcmp(mode, "devnull") == 0) {
+    // Stdout was redirected to /dev/null via addopen(1, "/dev/null", O_WRONLY, 0).
+    const char *discarded = "MUST-NOT-APPEAR\n";
+    check(write(1, discarded, strlen(discarded)) == (ssize_t)strlen(discarded),
+          "write /dev/null stdout");
+    return 0;
+  }
+
+  if (strcmp(mode, "unlinked-cwd") == 0) {
+    const char *self = argv[2];
+    const char *self_base = argv[3];
+    const char *self_dir = argv[4];
+    const char *ephemeral = argv[5];
+    check(chdir(ephemeral) == 0, "chdir ephemeral");
+    check(rmdir(ephemeral) == 0, "rmdir ephemeral");
+    char *cenv[] = {NULL};
+    pid_t child = 33333;
+    char *rel_argv[] = {"./same_prog", NULL};
+    int rc_rel = posix_spawn(&child, "./same_prog", NULL, NULL, rel_argv, cenv);
+    check(rc_rel == ENOENT && child == 33333, "unlinked cwd rel posix_spawn ENOENT");
+    check(setenv("PATH", ".", 1) == 0, "setenv PATH dot");
+    char *bare_argv[] = {"same_prog", NULL};
+    int rc_dot = posix_spawnp(&child, "same_prog", NULL, NULL, bare_argv, cenv);
+    check(rc_dot == ENOENT && child == 33333, "unlinked cwd dot PATH ENOENT");
+    char path_val[1024];
+    snprintf(path_val, sizeof path_val, ".:%s", self_dir);
+    check(setenv("PATH", path_val, 1) == 0, "setenv PATH dot+abs");
+    char *abs_argv[] = {(char *)self_base, "spawnp", "unlinked-abs", NULL};
+    int rc_abs = posix_spawnp(&child, self_base, NULL, NULL, abs_argv, cenv);
+    check(rc_abs == 0 && child > 0, "unlinked cwd dot+abs posix_spawnp");
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait unlinked dot+abs");
+    char *abs_direct[] = {(char *)self, "spawnp", "unlinked-direct", NULL};
+    check(posix_spawn(&child, self, NULL, NULL, abs_direct, cenv) == 0 &&
+              child > 0,
+          "unlinked cwd abs posix_spawn");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait unlinked direct");
+    errno = 0;
+    check(execve("./same_prog", rel_argv, cenv) == -1 && errno == ENOENT,
+          "unlinked cwd rel execve ENOENT");
+    char *exec_argv[] = {(char *)self_base, "unlinked-exec-done", NULL};
+    execvp(self_base, exec_argv);
+    check(0, "unlinked cwd execvp failed");
+  }
+
+  if (strcmp(mode, "unlinked-exec-done") == 0) {
+    say("unlinked-cwd: ok\n");
+    return 0;
+  }
+
   if (strcmp(mode, "spawnp") == 0) {
     say("spawnp: ok %s\n", argc > 2 ? argv[2] : "");
     return 0;
@@ -525,6 +579,47 @@ int main(int argc, char **argv) {
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
           "wait spawnp trailing slash");
+
+    // All-absolute PATH + missing bare name: failing file action (EBADF) must run before
+    // missing-executable admission (ENOENT), while valid file action still returns ENOENT.
+    check(setenv("PATH", "/bin:/usr/bin", 1) == 0, "setenv abs PATH");
+    char *miss_argv[] = {"no_such_waffle_bare_cmd", NULL};
+    posix_spawn_file_actions_t fa_bad, fa_ok;
+    check(posix_spawn_file_actions_init(&fa_bad) == 0, "fa abs bad");
+    check(posix_spawn_file_actions_adddup2(&fa_bad, 99, 7) == 0, "adddup2 99->7");
+    child = 77777;
+    int rc_bad_fa = posix_spawnp(&child, "no_such_waffle_bare_cmd", &fa_bad, NULL,
+                                 miss_argv, cenv);
+    check(posix_spawn_file_actions_destroy(&fa_bad) == 0, "destroy fa_bad");
+    check(rc_bad_fa == EBADF && child == 77777,
+          "abs PATH missing bare + bad dup2 -> EBADF");
+
+    check(posix_spawn_file_actions_init(&fa_ok) == 0, "fa abs ok");
+    check(posix_spawn_file_actions_adddup2(&fa_ok, 1, 7) == 0, "adddup2 1->7");
+    child = 77778;
+    int rc_ok_fa = posix_spawnp(&child, "no_such_waffle_bare_cmd", &fa_ok, NULL,
+                                miss_argv, cenv);
+    check(posix_spawn_file_actions_destroy(&fa_ok) == 0, "destroy fa_ok");
+    check(rc_ok_fa == ENOENT && child == 77778,
+          "abs PATH missing bare + ok dup2 -> ENOENT");
+    say("spawnp-fa-order: EBADF,ENOENT\n");
+
+    // Ordered addopen to /dev/null redirects stdout without requiring a physical /dev/null.
+    posix_spawn_file_actions_t fa_null;
+    check(posix_spawn_file_actions_init(&fa_null) == 0, "fa devnull");
+    check(posix_spawn_file_actions_addopen(&fa_null, 1, "/dev/null", O_WRONLY,
+                                           0) == 0,
+          "addopen /dev/null");
+    char *null_argv[] = {(char *)self, "devnull", NULL};
+    child = -1;
+    check(posix_spawn(&child, self, &fa_null, NULL, null_argv, cenv) == 0 &&
+              child > 0,
+          "posix_spawn /dev/null");
+    check(posix_spawn_file_actions_destroy(&fa_null) == 0, "destroy fa_null");
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait /dev/null");
+    say("devnull-stdout: ok\n");
   }
 
   // 9b. Relative executable lookup & PATH search after addchdir_np / addfchdir_np,
@@ -687,6 +782,23 @@ int main(int argc, char **argv) {
               WEXITSTATUS(status) == 0,
           "wait exec-chain");
     say("exec-chain: done\n");
+  }
+
+  // 11. Unlinked cwd: relative spawn/exec/PATH fail ENOENT while absolute entries still succeed.
+  {
+    char ephemeral[192];
+    snprintf(ephemeral, sizeof ephemeral, "%s/ephemeral", work);
+    check(mkdir(ephemeral, 0755) == 0, "mkdir ephemeral");
+    pid_t child = -1;
+    char *cargv[] = {(char *)self, "unlinked-cwd", (char *)self, self_base,
+                     self_dir, ephemeral, NULL};
+    char *cenv[] = {NULL};
+    check(posix_spawn(&child, self, NULL, NULL, cargv, cenv) == 0 && child > 0,
+          "spawn unlinked-cwd");
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "wait unlinked-cwd");
   }
 
   // Clean up scratch directory on native Linux and Waffle alike.

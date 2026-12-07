@@ -2,6 +2,7 @@ import type { CallerContext, OpenOptions } from "../../vfs/types.js";
 import type {
   StageContextResult,
   StageFileAction,
+  StageGuestFdSpec,
   StagePreopenSpec,
   StageVfsEntry,
 } from "../../vfs/kernel/process-table.js";
@@ -77,6 +78,8 @@ export interface OwnerRoot {
   readonly pipeDirectory: OwnerPipeDirectory;
   /** The filesystem's shared lane and pid counter; the owner issues each child's VFS pid. */
   readonly vfsAllocator: SharedArrayBuffer;
+  /** Optional virtual `/etc/machine-id` configured on the root's filesystem. */
+  readonly machineId?: string;
   /** Whether fatal guest signals wait for the page's synchronous host-revocation acknowledgement. */
   readonly acknowledgeSignals?: boolean;
 }
@@ -251,13 +254,15 @@ async function runStagePhase(
       prepared.stageActions,
     );
     out.exactPlan = exactPlan;
-    if (forkChild !== undefined || exactPlan.needsKernelStage) {
+    if (forkChild !== undefined || exactPlan.needsKernelStage || host.kernel !== undefined) {
       out.staged = await stageKernelContext(
         image,
         prepared,
         forkChild,
         host.kernel,
         exactPlan.kernelActions,
+        exactPlan.sourceKernelFds,
+        exactPlan.initialGuestFds,
       );
     }
     if (exactPlan.deferredError) throw exactPlan.deferredError;
@@ -311,8 +316,15 @@ export async function serveSpawn(
     return failure(error);
   }
   const { cloned, staged, exactPlan } = stage;
+  const cwdStaged =
+    forkChild !== undefined ||
+    prepared.exactDescriptors === true ||
+    hasStageActionCwd(prepared.stageActions);
+  const unresolvedCwd = cwdStaged && staged !== undefined && staged.stagedCwd === undefined;
   const effectiveCwd =
-    staged?.stagedCwd !== undefined ? checkedProcessCwd(staged.stagedCwd) : prepared.cwd;
+    cwdStaged && staged?.stagedCwd !== undefined
+      ? checkedProcessCwd(staged.stagedCwd)
+      : prepared.cwd;
   let transport: WorkerProcessTransport;
   try {
     transport = commit(image, prepared, effectiveCwd, cloned, staged, exactPlan, host);
@@ -326,14 +338,14 @@ export async function serveSpawn(
     );
     return failure(error);
   }
-  const cwdStaged =
-    forkChild !== undefined ||
-    prepared.exactDescriptors === true ||
-    hasStageActionCwd(prepared.stageActions);
   const publishedRequest =
-    effectiveCwd === prepared.request.cwd
+    effectiveCwd === prepared.request.cwd && !unresolvedCwd
       ? prepared.request
-      : { ...prepared.request, cwd: effectiveCwd };
+      : {
+          ...prepared.request,
+          cwd: effectiveCwd,
+          ...(unresolvedCwd ? { unresolvedCwd: true } : {}),
+        };
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
     root: image.root.key,
@@ -366,6 +378,8 @@ function stageKernelContext(
   forkChild: ActiveForkChild | undefined,
   kernel: LaneKernel | undefined,
   actions: readonly StageFileAction[] | undefined,
+  sourceFds?: readonly number[],
+  guestFds?: readonly StageGuestFdSpec[],
 ): Promise<StageContextResult> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
   return kernel.stageContext({
@@ -375,6 +389,9 @@ function stageKernelContext(
     dropCloexec: true,
     actions,
     preopens: prepared.stagePreopens,
+    ...(sourceFds !== undefined ? { sourceFds } : {}),
+    ...(guestFds !== undefined ? { guestFds } : {}),
+    ...(image.root.machineId !== undefined ? { hasMachineId: true } : {}),
   });
 }
 
@@ -730,7 +747,7 @@ function finalizeBindingEntry(
   // Every preopen fd was allocated from free slots after FD_CLOEXEC drop, so no prior entry can own it.
   if (preopenKernelFds.has(state.kernelFd)) return undefined;
   const live = vfsByFd.get(state.kernelFd);
-  if (!live) return undefined;
+  if (!live || (live.resource !== "file" && live.resource !== "directory")) return undefined;
   const mask = kernelRightsToWasiMask(live.rights);
   if (!state.needsStagedResource && state.existing) {
     if (replacedKernelFds.has(state.kernelFd)) return undefined;
@@ -789,7 +806,7 @@ function buildStagedBindingsAndResources(
     const spec = stagePreopens[index]!;
     const preopenKernelFd = staged.preopenFds[index]!;
     const live = vfsByFd.get(preopenKernelFd);
-    if (!live) continue;
+    if (!live || (live.resource !== "file" && live.resource !== "directory")) continue;
     let guestFd = preopenKernelFd;
     while (finalByFd.has(guestFd)) guestFd++;
     if (guestFd > MAX_WIRE_FD) throw fail(ProcessErrno.TOOBIG, "descriptor table is full");
@@ -854,6 +871,7 @@ function commit(
         prepared.resources as CommittedResource[],
         prepared.reservations,
         staged,
+        image.root.machineId,
       )
     : undefined;
   const builtStaged =

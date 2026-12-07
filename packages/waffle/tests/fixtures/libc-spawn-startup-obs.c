@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
 
   if (strcmp(mode, "path-access") == 0) {
     install_usr1_handler();
-    check(setenv("PATH", "/p1", 1) == 0, "setenv PATH");
+    check(setenv("PATH", "/p1:/p2", 1) == 0, "setenv PATH");
     pid_t child = -1;
     char *ok_argv[] = {"eintr_ok", NULL};
     int rc1 = posix_spawnp(&child, "eintr_ok", NULL, NULL, ok_argv, cenv);

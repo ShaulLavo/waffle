@@ -170,8 +170,8 @@ export interface WorkerProcessTransport {
   pid: number;
   bindings: WorkerDescriptorBinding[];
   resources: unknown[];
-  /** Immutable initial request metadata, copied with the existing process transport. */
-  readonly cwd: string;
+  /** Initial process working directory metadata, updated by exact exec staging from the live kernel cwd. */
+  cwd: string;
   /** Exact-table descriptor policy: do not synthesize stdio or default preopens. */
   readonly exactDescriptors?: boolean;
   /** Resolved process-tree label, kept across exec and inherited by children. */

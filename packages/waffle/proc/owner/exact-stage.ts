@@ -32,10 +32,12 @@ import {
   RIGHT_POLL_FD_READWRITE,
   RIGHT_SOCK_SHUTDOWN,
 } from "../../core/rights.js";
-import type {
-  StageContextResult,
-  StageFileAction,
-  StageVfsEntry,
+import {
+  StageGuestFdFlag,
+  type StageContextResult,
+  type StageFileAction,
+  type StageGuestFdSpec,
+  type StageVfsEntry,
 } from "../../vfs/kernel/process-table.js";
 import {
   FD_RIGHT_LOCK,
@@ -146,6 +148,8 @@ type ExactSlot = ExactVfsSlot | ExactNonVfsSlot | ExactUntransferableSlot;
 
 export interface ExactStagePlan {
   readonly kernelActions: readonly StageFileAction[];
+  readonly sourceKernelFds: readonly number[];
+  readonly initialGuestFds?: readonly StageGuestFdSpec[];
   readonly slots: ReadonlyMap<number, ExactSlot>;
   readonly needsKernelStage: boolean;
   readonly cwdStaged: boolean;
@@ -342,9 +346,42 @@ function releaseKernelFdRef(state: ExactPlanState, kernelFd: number): void {
   state.kernelActions.push({ kind: "close", fd: kernelFd });
 }
 
+function buildInitialGuestFds(
+  bindings: readonly OwnerWireBinding[],
+  resources: readonly CommittedResource[],
+): StageGuestFdSpec[] {
+  const specs: StageGuestFdSpec[] = [];
+  for (let index = 0; index < bindings.length; index++) {
+    const binding = bindings[index]!;
+    const resource = resources[binding.reference];
+    let flags = 0;
+    if ((binding.rightsBase & RIGHT_FD_READ) !== 0n) flags |= StageGuestFdFlag.CAN_READ;
+    if ((binding.rightsBase & RIGHT_FD_WRITE) !== 0n) flags |= StageGuestFdFlag.CAN_WRITE;
+    if (resource?.kind === "vfs") {
+      specs.push({
+        guestFd: binding.fd,
+        flags: flags | StageGuestFdFlag.IS_VFS,
+        ref: resource.kernelFd,
+      });
+      continue;
+    }
+    if (resource?.kind === "pipe") {
+      if (resource.reservation.mode === "read") flags &= ~StageGuestFdFlag.CAN_WRITE;
+      else flags &= ~StageGuestFdFlag.CAN_READ;
+    } else if (resource?.kind === "machine-id-file") {
+      flags |= StageGuestFdFlag.IS_MACHINE_ID;
+    } else if (resource?.kind === "untransferable") {
+      flags |= StageGuestFdFlag.IS_UNTRANSFERABLE;
+    }
+    specs.push({ guestFd: binding.fd, flags, ref: binding.reference });
+  }
+  return specs;
+}
+
 function applyExactOpen(
   action: Extract<StageFileAction, { readonly kind: "open" }>,
   state: ExactPlanState,
+  trackGuestFds: boolean,
 ): ProcessError | undefined {
   const root = findLiveRootPreopen(state);
   const denied = checkRootOpenAuthority(root, action);
@@ -363,6 +400,7 @@ function applyExactOpen(
     targetFd: targetKernelFd,
     rootFd: root!.kernelFd,
     rights: openKernelRightsFor(action.options.access, rootInheriting),
+    ...(trackGuestFds ? { guestFd: action.targetFd } : {}),
   });
   if (!reuseInPlace && existing?.kind === "vfs") releaseKernelFdRef(state, existing.kernelFd);
   state.kernelFdRefs.set(targetKernelFd, 1);
@@ -379,26 +417,33 @@ function applyExactOpen(
   return undefined;
 }
 
-function applyExactClose(fd: number, state: ExactPlanState): ProcessError | undefined {
+function applyExactClose(
+  fd: number,
+  state: ExactPlanState,
+  trackGuestFds: boolean,
+): ProcessError | undefined {
   const existing = state.table.get(fd);
   if (!existing) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${fd}`);
   state.table.delete(fd);
   if (existing.kind === "vfs") releaseKernelFdRef(state, existing.kernelFd);
+  if (trackGuestFds) state.kernelActions.push({ kind: "guestClose", fd });
   return undefined;
 }
 
-function applyExactCloseFrom(lowFd: number, state: ExactPlanState): void {
+function applyExactCloseFrom(lowFd: number, state: ExactPlanState, trackGuestFds: boolean): void {
   for (const [fd, slot] of Array.from(state.table.entries())) {
     if (fd < lowFd) continue;
     state.table.delete(fd);
     if (slot.kind === "vfs") releaseKernelFdRef(state, slot.kernelFd);
   }
+  if (trackGuestFds) state.kernelActions.push({ kind: "guestCloseFrom", lowFd });
 }
 
 function applyExactDup2(
   oldFd: number,
   newFd: number,
   state: ExactPlanState,
+  trackGuestFds: boolean,
 ): ProcessError | undefined {
   const source = state.table.get(oldFd);
   if (!source) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${oldFd}`);
@@ -423,6 +468,7 @@ function applyExactDup2(
       namedPreopen: source.preopen !== undefined,
       cloexec: false,
     });
+    if (trackGuestFds) state.kernelActions.push({ kind: "guestDup2", oldFd, newFd });
     return undefined;
   }
   const reuseInPlace = canReuseTargetKernelFd(state, replaced);
@@ -447,6 +493,9 @@ function applyExactDup2(
     namedPreopen: source.preopen !== undefined,
     cloexec: false,
   });
+  if (trackGuestFds) {
+    state.kernelActions.push({ kind: "guestDup2", oldFd, newFd, kernelFd: targetKernelFd });
+  }
   return undefined;
 }
 
@@ -480,21 +529,26 @@ function applyExactFchdir(fd: number, state: ExactPlanState): ProcessError | und
 function applyExactAction(
   action: StageFileAction,
   state: ExactPlanState,
+  trackGuestFds: boolean,
 ): ProcessError | undefined {
   switch (action.kind) {
     case "open":
-      return applyExactOpen(action, state);
+      return applyExactOpen(action, state, trackGuestFds);
     case "close":
-      return applyExactClose(action.fd, state);
+      return applyExactClose(action.fd, state, trackGuestFds);
     case "closefrom":
-      applyExactCloseFrom(action.lowFd, state);
+      applyExactCloseFrom(action.lowFd, state, trackGuestFds);
       return undefined;
     case "dup2":
-      return applyExactDup2(action.oldFd, action.newFd, state);
+      return applyExactDup2(action.oldFd, action.newFd, state, trackGuestFds);
     case "chdir":
       return applyExactChdir(action.path, state);
     case "fchdir":
       return applyExactFchdir(action.fd, state);
+    case "guestClose":
+    case "guestDup2":
+    case "guestCloseFrom":
+      return undefined;
   }
 }
 
@@ -511,6 +565,13 @@ function survivingUntransferableError(
   return undefined;
 }
 
+function lastOpenActionIndex(list: readonly StageFileAction[]): number {
+  for (let index = list.length - 1; index >= 0; index--) {
+    if (list[index]!.kind === "open") return index;
+  }
+  return -1;
+}
+
 /**
  * Simulate guest-numbered `posix_spawn` file actions and translate VFS operations into
  * kernel-fd `STAGE_CONTEXT` actions while preserving exact POSIX error precedence.
@@ -521,13 +582,18 @@ export function planExactStage(
   actions: readonly StageFileAction[] | undefined,
 ): ExactStagePlan {
   const state = seedExactState(bindings, resources);
+  const sourceKernelFds = Array.from(state.usedKernelFds).sort((a, b) => a - b);
   const list = actions ?? [];
+  const lastOpen = lastOpenActionIndex(list);
+  const initialGuestFds = lastOpen >= 0 ? buildInitialGuestFds(bindings, resources) : undefined;
   for (let index = 0; index < list.length; index++) {
-    const error = applyExactAction(list[index]!, state);
+    const error = applyExactAction(list[index]!, state, index <= lastOpen);
     if (!error) continue;
     if (!state.hasFallibleKernelPrefix) throw error;
     return {
       kernelActions: state.kernelActions,
+      sourceKernelFds,
+      ...(initialGuestFds === undefined ? {} : { initialGuestFds }),
       slots: state.table,
       needsKernelStage: true,
       cwdStaged: state.cwdStaged,
@@ -544,6 +610,8 @@ export function planExactStage(
     if (!state.hasFallibleKernelPrefix) throw transferError;
     return {
       kernelActions: state.kernelActions,
+      sourceKernelFds,
+      ...(initialGuestFds === undefined ? {} : { initialGuestFds }),
       slots: state.table,
       needsKernelStage: true,
       cwdStaged: state.cwdStaged,
@@ -558,6 +626,8 @@ export function planExactStage(
   }
   return {
     kernelActions: state.kernelActions,
+    sourceKernelFds,
+    ...(initialGuestFds === undefined ? {} : { initialGuestFds }),
     slots: state.table,
     needsKernelStage: state.needsKernelStage,
     cwdStaged: state.cwdStaged,
@@ -621,25 +691,78 @@ function collectDroppedReservations(
   return { resources, droppedReservations };
 }
 
+interface ExactBindingContext {
+  readonly vfsByFd: ReadonlyMap<number, StageVfsEntry>;
+  readonly originalResources: readonly CommittedResource[];
+  readonly usedOriginalIndices: ReadonlySet<number>;
+  readonly stagedRefByKfd: Map<number, number>;
+  readonly machineIdRefByGroup: Map<number, number>;
+  readonly resources: unknown[];
+  readonly rootMachineId: string | undefined;
+}
+
 function resolveVfsReference(
   slot: ExactVfsSlot,
   live: StageVfsEntry,
-  usedOriginalIndices: ReadonlySet<number>,
-  stagedRefByKfd: Map<number, number>,
-  resources: unknown[],
+  ctx: ExactBindingContext,
 ): number {
+  if (live.resource === "null-device") {
+    const existingRef = ctx.stagedRefByKfd.get(live.fd);
+    if (existingRef !== undefined) return existingRef;
+    const reference = ctx.resources.length;
+    ctx.resources.push({ kind: "null-device-staged", fdflags: live.fdflags });
+    ctx.stagedRefByKfd.set(live.fd, reference);
+    return reference;
+  }
+  if (live.resource === "machine-id") {
+    if (ctx.rootMachineId === undefined) {
+      throw new ProcessError(EIO, "virtual /etc/machine-id opened without root machineId");
+    }
+    const existingRef = ctx.machineIdRefByGroup.get(live.virtualGroup);
+    if (existingRef !== undefined) return existingRef;
+    const reference = ctx.resources.length;
+    ctx.resources.push({
+      kind: "machine-id-staged",
+      machineId: ctx.rootMachineId,
+      fdflags: live.fdflags,
+    });
+    ctx.machineIdRefByGroup.set(live.virtualGroup, reference);
+    return reference;
+  }
+  if (live.resource === "reopen-non-vfs") {
+    const original = ctx.originalResources[live.sourceIndex];
+    if (!original) {
+      throw new ProcessError(
+        EIO,
+        `staged reopened resource index ${live.sourceIndex} out of range`,
+      );
+    }
+    if (original.kind === "machine-id-file") {
+      const existingRef = ctx.stagedRefByKfd.get(live.fd);
+      if (existingRef !== undefined) return existingRef;
+      const reference = ctx.resources.length;
+      ctx.resources.push({
+        kind: "machine-id-staged",
+        machineId: original.machineId,
+        fdflags: live.fdflags,
+      });
+      ctx.stagedRefByKfd.set(live.fd, reference);
+      return reference;
+    }
+    return live.sourceIndex;
+  }
   if (
     slot.originalIndex !== undefined &&
     slot.kernelFd === slot.originalKernelFd &&
-    usedOriginalIndices.has(slot.originalIndex)
+    ctx.usedOriginalIndices.has(slot.originalIndex)
   ) {
     return slot.originalIndex;
   }
-  const existingRef = stagedRefByKfd.get(live.fd);
+  const existingRef = ctx.stagedRefByKfd.get(live.fd);
   if (existingRef !== undefined) return existingRef;
-  const reference = resources.length;
-  resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
-  stagedRefByKfd.set(live.fd, reference);
+  const reference = ctx.resources.length;
+  ctx.resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
+  ctx.stagedRefByKfd.set(live.fd, reference);
   return reference;
 }
 
@@ -658,7 +781,8 @@ function exactSlotRights(
       ? RIGHTS_ALL | RIGHTS_SET_MODE
       : kernelRightsToWasiMask(live.rights);
   const cap = slot.actionRootCap ?? 0n;
-  const base = kernelMask & cap;
+  let base = kernelMask & cap;
+  if (live.resource === "machine-id") base &= ~RIGHT_FD_WRITE;
   return {
     rightsBase: base,
     rightsInheriting: live.resource === "directory" ? base : 0n,
@@ -668,10 +792,7 @@ function exactSlotRights(
 function buildExactBinding(
   fd: number,
   slot: ExactSlot,
-  vfsByFd: ReadonlyMap<number, StageVfsEntry>,
-  usedOriginalIndices: ReadonlySet<number>,
-  stagedRefByKfd: Map<number, number>,
-  resources: unknown[],
+  ctx: ExactBindingContext,
 ): WorkerDescriptorBinding {
   if (slot.kind === "untransferable") {
     throw new ProcessError(
@@ -690,14 +811,14 @@ function buildExactBinding(
       ...(slot.preopen === undefined ? {} : { preopen: slot.preopen }),
     };
   }
-  const live = vfsByFd.get(slot.kernelFd);
+  const live = ctx.vfsByFd.get(slot.kernelFd);
   if (!live) {
     throw new ProcessError(
       EIO,
       `staged kernel descriptor ${slot.kernelFd} missing for guest fd ${fd}`,
     );
   }
-  const reference = resolveVfsReference(slot, live, usedOriginalIndices, stagedRefByKfd, resources);
+  const reference = resolveVfsReference(slot, live, ctx);
   const { rightsBase, rightsInheriting } = exactSlotRights(slot, live);
   return {
     fd,
@@ -708,16 +829,40 @@ function buildExactBinding(
   };
 }
 
+function checkReopenedNonVfs(
+  live: Extract<StageVfsEntry, { readonly resource: "reopen-non-vfs" }>,
+  originalResources: readonly CommittedResource[],
+  usedOriginalIndices: Set<number>,
+): void {
+  const original = originalResources[live.sourceIndex];
+  if (!original) {
+    throw new ProcessError(EIO, `staged reopened resource index ${live.sourceIndex} out of range`);
+  }
+  if (original.kind === "untransferable") {
+    throw new ProcessError(
+      original.reason === "socket" ? ProcessErrno.NOTSUP : ProcessErrno.INVAL,
+      original.reason === "socket"
+        ? "socket inheritance is unsupported"
+        : "untransferable descriptor survived staging",
+    );
+  }
+  if (original.kind !== "machine-id-file") {
+    usedOriginalIndices.add(live.sourceIndex);
+  }
+}
+
 /**
  * Compact implicit preopens into holes >= 3, reject named preopens behind a hole, drop unused
- * original resources/reservations, reconcile against the checked kernel stage result, and emit
- * the child's exact guest bindings.
+ * original resources/reservations, reconcile against the checked kernel stage result (enforcing
+ * strict set equality between planned and staged kernel fds), and emit the child's exact guest
+ * bindings.
  */
 export function finalizeExactStage(
   plan: ExactStagePlan,
   originalResources: readonly CommittedResource[],
   reservations: readonly HeldPipeReservation[],
   staged: StageContextResult | undefined,
+  rootMachineId?: string,
 ): ExactStageFinalized {
   const table = new Map(plan.slots);
   compactImplicitPreopens(table);
@@ -728,6 +873,7 @@ export function finalizeExactStage(
     const entry = vfsEntries[index]!;
     vfsByFd.set(entry.fd, entry);
   }
+  const expectedKernelFds = new Set<number>();
   const usedOriginalIndices = new Set<number>();
   for (const slot of table.values()) {
     if (slot.kind === "non-vfs") {
@@ -735,14 +881,32 @@ export function finalizeExactStage(
       continue;
     }
     if (slot.kind !== "vfs") continue;
-    if (!vfsByFd.has(slot.kernelFd)) {
+    const live = vfsByFd.get(slot.kernelFd);
+    if (!live) {
       throw new ProcessError(
         EIO,
         `staged kernel descriptor ${slot.kernelFd} missing from kernel result`,
       );
     }
-    if (slot.originalIndex !== undefined && slot.kernelFd === slot.originalKernelFd) {
+    expectedKernelFds.add(slot.kernelFd);
+    if (live.resource === "reopen-non-vfs") {
+      checkReopenedNonVfs(live, originalResources, usedOriginalIndices);
+      continue;
+    }
+    if (
+      (live.resource === "file" || live.resource === "directory") &&
+      slot.originalIndex !== undefined &&
+      slot.kernelFd === slot.originalKernelFd
+    ) {
       usedOriginalIndices.add(slot.originalIndex);
+    }
+  }
+  for (const kernelFd of vfsByFd.keys()) {
+    if (!expectedKernelFds.has(kernelFd)) {
+      throw new ProcessError(
+        EIO,
+        `unexpected extra staged kernel descriptor ${kernelFd} in kernel result`,
+      );
     }
   }
   const { resources, droppedReservations } = collectDroppedReservations(
@@ -752,12 +916,18 @@ export function finalizeExactStage(
   const unusedReservations = reservations.filter((held) =>
     droppedReservations.has(held.reservation),
   );
-  const stagedRefByKfd = new Map<number, number>();
+  const ctx: ExactBindingContext = {
+    vfsByFd,
+    originalResources,
+    usedOriginalIndices,
+    stagedRefByKfd: new Map(),
+    machineIdRefByGroup: new Map(),
+    resources,
+    rootMachineId,
+  };
   const bindings: WorkerDescriptorBinding[] = [];
   for (const [fd, slot] of table.entries()) {
-    bindings.push(
-      buildExactBinding(fd, slot, vfsByFd, usedOriginalIndices, stagedRefByKfd, resources),
-    );
+    bindings.push(buildExactBinding(fd, slot, ctx));
   }
   bindings.sort((a, b) => a.fd - b.fd);
   return { bindings, resources, unusedReservations };

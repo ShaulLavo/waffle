@@ -35,6 +35,8 @@ export interface StagedSuccessor {
   readonly identity: FilesystemIdentity;
   /** The successor's kernel fd for each kept source kernel fd, in request order. */
   readonly kernelFds: readonly number[];
+  /** Live retained cwd when staged by reference (`string` = canonical path, `null` = unlinked). */
+  readonly stagedCwd?: string | null;
   /** Exec committed: the successor's record becomes visible. */
   publish(): void;
   /**

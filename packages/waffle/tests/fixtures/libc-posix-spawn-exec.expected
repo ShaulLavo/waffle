@@ -11,6 +11,8 @@ setpgroup: ok
 spawnp-eacces: EACCES
 spawnp: ok found
 spawnp: ok trailing-slash
+spawnp-fa-order: EBADF,ENOENT
+devnull-stdout: ok
 rel-run: sub1/chdir
 rel-run: sub1/spawnp-slash
 rel-run: sub1/empty-path
@@ -26,3 +28,6 @@ execv: cwd=sub2
 execvp: ok
 execlp: ok
 exec-chain: done
+spawnp: ok unlinked-abs
+spawnp: ok unlinked-direct
+unlinked-cwd: ok

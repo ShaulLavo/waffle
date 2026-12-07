@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { EACCES, EIO, ENOTCAPABLE } from "../core/control/errno.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
+import { normalize } from "../core/path.js";
 import {
   RIGHTS_ALL,
   RIGHT_FD_READ,
@@ -151,7 +152,7 @@ function makeAbiHarness() {
   };
 }
 
-async function createExactOwnerHarness() {
+async function createExactOwnerHarness(options?: { readonly machineId?: string }) {
   const pinRegistry = new PinWordRegistry();
   const engine = new VfsEngine();
   const processTable = new KernelProcessTable(engine, { pinRegistry });
@@ -216,6 +217,7 @@ async function createExactOwnerHarness() {
     identity: identities.buffer,
     pipeRegistry: pipeRegistry.handle(),
     vfsAllocator,
+    ...(options?.machineId === undefined ? {} : { machineId: options.machineId }),
   });
   const area = allocateOwnerRequestArea();
   owner.handle({
@@ -1679,5 +1681,753 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
     }
     expect(reconcileErr).toBeInstanceOf(ProcessError);
     expect((reconcileErr as ProcessError).errno).toBe(EIO);
+  });
+});
+
+describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen cwd, strict fd set, virtual addopen)", () => {
+  function exactRootSpawnRequest(
+    rootKfd: number,
+    overrides: Partial<OwnerSpawnRequest> = {},
+  ): OwnerSpawnRequest {
+    return {
+      executable: "/bin/child",
+      argv: ["child"],
+      env: {},
+      cwd: "/",
+      job: 20,
+      fds: [],
+      exactDescriptors: true,
+      bindings: [
+        {
+          fd: 3,
+          reference: 0,
+          rightsBase: RIGHTS_ALL,
+          rightsInheriting: RIGHTS_ALL,
+          preopen: "/",
+        },
+      ],
+      resources: [{ kind: "vfs", resource: "directory", kernelFd: rootKfd }],
+      launchData: false,
+      ...overrides,
+    };
+  }
+
+  test("R2-P1 #1a: descriptorless exact spawn stages and publishes parent's live kernel cwd", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      await h.parentVfs.mkdir("/real", 0o755);
+      await h.parentVfs.chdir("/real");
+
+      const childPid = await h.submitSpawn({
+        executable: "./same",
+        argv: ["./same"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: [],
+        resources: [],
+        launchData: false,
+      });
+      expect(childPid).toBeGreaterThan(0);
+      const payload = h.payloads.at(-1)!;
+      expect(payload.cloned).toBe(true);
+      expect(payload.cwdStaged).toBe(true);
+      expect(payload.request.cwd).toBe("/real");
+      expect(payload.request.unresolvedCwd).toBeUndefined();
+      expect(payload.transport.cwd).toBe("/real");
+
+      const childProc = h.processTable.getProcess(payload.vfsPid)!;
+      expect(childProc.fds.listEntries()).toHaveLength(0);
+      expect(await h.processTable.reconstructCwd(payload.vfsPid)).toBe("/real");
+
+      // Registry lookup using published request picks /real/same over /same.
+      const modRoot = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+      const modReal = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+      const files = new Map([
+        ["/same", { kind: "file" as const, executable: true }],
+        ["/real/same", { kind: "file" as const, executable: true }],
+      ]);
+      const registry = new ExecutableRegistry(async (path) => {
+        const normalized = normalize(path);
+        const hit = files.get(normalized);
+        return hit ? { path: normalized, ...hit } : undefined;
+      });
+      registry.register("/same", { module: modRoot, adapter: "root" });
+      registry.register("/real/same", { module: modReal, adapter: "real" });
+      const resolved = await registry.resolve(
+        payload.request.executable,
+        payload.request.unresolvedCwd ? null : payload.request.cwd,
+      );
+      expect(resolved.kind === "module" && resolved.adapter).toBe("real");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R2-P1 #1b: unlinked cwd exact spawn marks unresolvedCwd, rejects relative/shebang lookups, skips relative PATH entries, and allows absolute executables", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      await h.parentVfs.mkdir("/ephemeral", 0o755);
+      await h.parentVfs.chdir("/ephemeral");
+      await h.parentVfs.rmdir("/ephemeral");
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+
+      const childPid = await h.submitSpawn(
+        exactRootSpawnRequest(rootKfd, { executable: "./same", argv: ["./same"] }),
+      );
+      expect(childPid).toBeGreaterThan(0);
+      const payload = h.payloads.at(-1)!;
+      expect(payload.cwdStaged).toBe(true);
+      expect(payload.request.unresolvedCwd).toBe(true);
+
+      const mod = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+      const files = new Map([
+        ["/same", { kind: "file" as const, executable: true }],
+        ["/interp", { kind: "file" as const, executable: true }],
+        ["/bin/tool", { kind: "file" as const, executable: true }],
+        ["/bin/rel-script", { kind: "file" as const, executable: true }],
+      ]);
+      const scripts = new Map<string, Uint8Array>([
+        ["/bin/rel-script", enc.encode("#!./interp\n")],
+      ]);
+      const registry = new ExecutableRegistry(
+        async (path) => {
+          const normalized = normalize(path);
+          const hit = files.get(normalized);
+          return hit ? { path: normalized, ...hit } : undefined;
+        },
+        async (path) => scripts.get(normalize(path)),
+      );
+      registry.register("/same", { module: mod, adapter: "root-same" });
+      registry.register("/interp", { module: mod, adapter: "root-interp" });
+      registry.register("/bin/tool", { module: mod, adapter: "abs-tool" });
+
+      const lookupCwd = payload.request.unresolvedCwd ? null : payload.request.cwd;
+      await expect(registry.resolve("./same", lookupCwd)).rejects.toThrow(/not found/i);
+      await expect(
+        registry.resolve("same", lookupCwd, () => {}, ["same"], undefined, "."),
+      ).rejects.toThrow(/not found/i);
+      await expect(
+        registry.resolve("same", lookupCwd, () => {}, ["same"], undefined, ""),
+      ).rejects.toThrow(/not found/i);
+      await expect(registry.resolve("/bin/rel-script", lookupCwd)).rejects.toThrow(/not found/i);
+
+      const fromPath = await registry.resolve(
+        "tool",
+        lookupCwd,
+        () => {},
+        ["tool"],
+        undefined,
+        ".:/bin",
+      );
+      expect(fromPath.kind === "module" && fromPath.adapter).toBe("abs-tool");
+
+      const directAbs = await registry.resolve("/bin/tool", lookupCwd);
+      expect(directAbs.kind === "module" && directAbs.adapter).toBe("abs-tool");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R2-P1 #1c: exact exec reconstructs live kernel cwd (after chdir and when unlinked) instead of using request.cwd", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      await h.parentVfs.mkdir("/real", 0o755);
+      await h.parentVfs.chdir("/real");
+
+      // 1. Live kernel cwd is /real while request.cwd claims "/".
+      const sab1 = makeLaneSab(h.supervisor.ownerEpoch);
+      const ch1 = new MessageChannel();
+      h.ports.push(ch1.port1, ch1.port2);
+      const res1 = (await h.spawns.handle(
+        {
+          id: 0,
+          type: "attachSpawnedLane",
+          laneId: 51,
+          sab: sab1,
+          doorbellPort: ch1.port1,
+          pid: 301,
+          mode: "create",
+          parentPid: 100,
+          parentCaller: { pid: 100, uid: 0, gid: 0, umask: 0o022 },
+          generation: 1,
+        },
+        0,
+      )) as { readonly stagedCwd: string | null } | undefined;
+      expect(res1).toEqual({ stagedCwd: "/real" });
+
+      // ExecStaging propagates stagedCwd into transport.cwd and StagedExecResult.
+      const staging = new ExecStaging(
+        {
+          stageSuccessor: async (_id: unknown, _kept: unknown, cwd: string | undefined) => {
+            expect(cwd).toBeUndefined();
+            return {
+              identity: { pid: 301, laneId: 51 } as never,
+              kernelFds: [],
+              stagedCwd: res1?.stagedCwd,
+              publish: () => {},
+              rollback: async () => {},
+            };
+          },
+        } as never,
+        { retainSuccessor: () => undefined } as never,
+        { discard: () => ({ discard: () => {} }) as never },
+      );
+      const source = {
+        ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
+        data: { filesystem: { pid: 100, laneId: 10 } },
+      };
+      const target1 = {
+        ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
+        exactDescriptors: true,
+      };
+      const staged1 = await staging.stage(target1, source, [], () => true);
+      expect(staged1.stagedCwd).toBe("/real");
+      expect(target1.cwd).toBe("/real");
+
+      // 2. Unlinked cwd -> SpawnHost.attach returns stagedCwd: null; ExecStaging reports null.
+      await h.parentVfs.mkdir("/real/gone", 0o755);
+      await h.parentVfs.chdir("/real/gone");
+      await h.parentVfs.rmdir("/real/gone");
+      const sab2 = makeLaneSab(h.supervisor.ownerEpoch);
+      const ch2 = new MessageChannel();
+      h.ports.push(ch2.port1, ch2.port2);
+      const res2 = (await h.spawns.handle(
+        {
+          id: 0,
+          type: "attachSpawnedLane",
+          laneId: 52,
+          sab: sab2,
+          doorbellPort: ch2.port1,
+          pid: 302,
+          mode: "create",
+          parentPid: 100,
+          parentCaller: { pid: 100, uid: 0, gid: 0, umask: 0o022 },
+          generation: 1,
+        },
+        0,
+      )) as { readonly stagedCwd: string | null } | undefined;
+      expect(res2).toEqual({ stagedCwd: null });
+      const stagingNull = new ExecStaging(
+        {
+          stageSuccessor: async () => ({
+            identity: { pid: 302, laneId: 52 } as never,
+            kernelFds: [],
+            stagedCwd: res2?.stagedCwd,
+            publish: () => {},
+            rollback: async () => {},
+          }),
+        } as never,
+        { retainSuccessor: () => undefined } as never,
+        { discard: () => ({ discard: () => {} }) as never },
+      );
+      const target2 = {
+        ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
+        exactDescriptors: true,
+      };
+      const staged2 = await stagingNull.stage(target2, source, [], () => true);
+      expect(staged2.stagedCwd).toBeNull();
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R2-P1 #2: >65,535-byte cwd reply overflow returns ENAMETOOLONG and releases staged process, cwd, descriptors, and pending port", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const fileKfd = await h.parentVfs.open("/keep.txt", { access: "readwrite", create: true });
+      const segment = "d".repeat(240);
+      for (let step = 0; step < 273; step++) {
+        await h.parentVfs.mkdir(segment, 0o755);
+        await h.parentVfs.chdir(segment);
+      }
+      const deepCwd = await h.processTable.reconstructCwd(100);
+      expect(deepCwd).not.toBeNull();
+      expect(deepCwd!.length).toBeGreaterThan(65_535);
+
+      const nextChildVfsPid = 200;
+      const payloadsBefore = h.payloads.length;
+      const res = await h.submitSpawn({
+        executable: "/bin/abs-tool",
+        argv: ["/bin/abs-tool"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: [
+          {
+            fd: 3,
+            reference: 0,
+            rightsBase: RIGHTS_ALL,
+            rightsInheriting: RIGHTS_ALL,
+            preopen: "/",
+          },
+          {
+            fd: 4,
+            reference: 1,
+            rightsBase: RIGHTS_ALL,
+            rightsInheriting: 0n,
+          },
+        ],
+        resources: [
+          { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+          { kind: "vfs", resource: "file", kernelFd: fileKfd },
+        ],
+        launchData: false,
+      });
+      // WASI ENAMETOOLONG === 37.
+      expect(res).toBe(-37);
+      expect(h.payloads.length).toBe(payloadsBefore);
+      // Staged child record must be completely retired (not alive, no pending port, descriptors & cwd dropped).
+      expect(h.processTable.getProcess(nextChildVfsPid)).toBeUndefined();
+      const parentProc = h.processTable.getProcess(100)!;
+      expect(parentProc.fds.get(rootKfd)!.ofd.refCount).toBe(1);
+      expect(parentProc.fds.get(fileKfd)!.ofd.refCount).toBe(1);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R2-P2 #4: non-exact preopen-only staging preserves explicit cwd instead of parent kernel cwd", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      await h.parentVfs.mkdir("/explicit", 0o755);
+      // Parent kernel cwd is "/" while spawn requests explicit cwd "/explicit" with only stagePreopens.
+      const childPid = await h.submitSpawn({
+        executable: "./prog",
+        argv: ["./prog"],
+        env: {},
+        cwd: "/explicit",
+        job: 20,
+        fds: [],
+        bindings: [],
+        resources: [],
+        stagePreopens: [{ path: "/" }],
+        launchData: false,
+      });
+      expect(childPid).toBeGreaterThan(0);
+      const payload = h.payloads.at(-1)!;
+      expect(payload.cwdStaged).toBeUndefined();
+      expect(payload.request.cwd).toBe("/explicit");
+      expect(payload.request.unresolvedCwd).toBeUndefined();
+      expect(payload.transport.cwd).toBe("/explicit");
+
+      // Attach with payload.transport.cwd updates child kernel cwd to /explicit.
+      const sab = makeLaneSab(h.supervisor.ownerEpoch);
+      const ch = new MessageChannel();
+      h.ports.push(ch.port1, ch.port2);
+      await h.spawns.handle(
+        {
+          id: 0,
+          type: "attachSpawnedLane",
+          laneId: 60,
+          sab,
+          doorbellPort: ch.port1,
+          pid: payload.vfsPid,
+          mode: "adopt",
+          parentPid: payload.parentVfsPid,
+          parentCaller: payload.parentCaller,
+          generation: 1,
+          cwd: payload.transport.cwd,
+        },
+        0,
+      );
+      expect(await h.processTable.reconstructCwd(payload.vfsPid)).toBe("/explicit");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R2-P2 #5: exact staging clones only intended kernel fds and finalizeExactStage rejects extra kernel fds", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const extraKfd = await h.parentVfs.open("/kernel-only.txt", {
+        access: "readwrite",
+        create: true,
+      });
+      expect(extraKfd).not.toBe(rootKfd);
+
+      const childPid = await h.submitSpawn(exactRootSpawnRequest(rootKfd));
+      expect(childPid).toBeGreaterThan(0);
+      const payload = h.payloads.at(-1)!;
+      expect(payload.transport.bindings.map((b) => b.fd)).toEqual([3]);
+      // Child kernel FD table must hold strictly [rootKfd] (extraKfd was NOT leaked).
+      const childKernelFds = h.processTable
+        .getProcess(payload.vfsPid)!
+        .fds.listEntries()
+        .map((e) => e.fd);
+      expect(childKernelFds).toEqual([rootKfd]);
+      expect(h.processTable.getProcess(100)!.fds.get(extraKfd)!.ofd.refCount).toBe(1);
+    } finally {
+      await h.dispose();
+    }
+
+    // finalizeExactStage rejects an unexpected extra kernel fd with EIO.
+    const plan = planExactStage(
+      [{ fd: 3, reference: 0, rightsBase: RIGHTS_ALL, rightsInheriting: 0n }],
+      [{ kind: "vfs", resource: "file", kernelFd: 7 }],
+      [],
+    );
+    let extraErr: unknown;
+    try {
+      finalizeExactStage(plan, [{ kind: "vfs", resource: "file", kernelFd: 7 }], [], {
+        childContextKey: 1n,
+        preopenFds: [],
+        vfsEntries: [
+          { fd: 7, resource: "file", rights: 0xffn },
+          { fd: 8, resource: "file", rights: 0xffn },
+        ],
+      });
+    } catch (caught) {
+      extraErr = caught;
+    }
+    expect(extraErr).toBeInstanceOf(ProcessError);
+    expect((extraErr as ProcessError).errno).toBe(EIO);
+  });
+
+  test("R2-P2 #6: ordered addopen sees the ordinary guest open namespace (/dev/null, /etc/machine-id, /dev/stdout, /dev/fd/N) on an empty root", async () => {
+    const machineId = "0123456789abcdef0123456789abcdef";
+    const h = await createExactOwnerHarness({ machineId });
+    try {
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+
+      // 1. /dev/null on an empty root + dup2(1, 2) + /etc/machine-id on empty root.
+      const pid1 = await h.submitSpawn({
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: [
+          {
+            fd: 3,
+            reference: 0,
+            rightsBase: RIGHTS_ALL,
+            rightsInheriting: RIGHTS_ALL,
+            preopen: "/",
+          },
+        ],
+        resources: [{ kind: "vfs", resource: "directory", kernelFd: rootKfd }],
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 1,
+            path: "/dev/null",
+            options: { access: "write" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          { kind: "dup2", oldFd: 1, newFd: 2 },
+          {
+            kind: "open",
+            targetFd: 5,
+            path: "/etc/machine-id",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        launchData: false,
+      });
+      expect(pid1).toBeGreaterThan(0);
+      const p1 = h.payloads.at(-1)!;
+      expect(p1.transport.bindings.map((b) => b.fd)).toEqual([1, 2, 3, 5]);
+      // Child kernel fd table has strictly [rootKfd] (no dummy kernel fds for virtual devices).
+      expect(
+        h.processTable
+          .getProcess(p1.vfsPid)!
+          .fds.listEntries()
+          .map((e) => e.fd),
+      ).toEqual([rootKfd]);
+      const res1 = p1.transport.resources as CommittedResource[];
+      const b1 = p1.transport.bindings.find((b) => b.fd === 1)!;
+      const b2 = p1.transport.bindings.find((b) => b.fd === 2)!;
+      const b5 = p1.transport.bindings.find((b) => b.fd === 5)!;
+      expect(res1[b1.reference]).toEqual({ kind: "null-device-staged", fdflags: 0 });
+      expect(res1[b2.reference]).toEqual({ kind: "null-device-staged", fdflags: 0 });
+      expect(res1[b5.reference]).toEqual({
+        kind: "machine-id-staged",
+        machineId,
+        fdflags: 0,
+      });
+
+      // 2. Virtual error semantics: /dev/null with O_DIRECTORY -> ENOTDIR, O_CREAT|O_EXCL -> EEXIST,
+      //    fchdir on /dev/null -> ENOTDIR, /etc/machine-id with write -> EACCES.
+      for (const [actions, expectedErrno] of [
+        [
+          [
+            {
+              kind: "open" as const,
+              targetFd: 1,
+              path: "/dev/null",
+              options: { access: "read" as const, directory: true },
+              cloexec: false,
+              nonBlock: false,
+            },
+          ],
+          54, // ENOTDIR
+        ],
+        [
+          [
+            {
+              kind: "open" as const,
+              targetFd: 1,
+              path: "/dev/null",
+              options: { access: "write" as const, create: true, exclusive: true },
+              cloexec: false,
+              nonBlock: false,
+            },
+          ],
+          20, // EEXIST
+        ],
+        [
+          [
+            {
+              kind: "open" as const,
+              targetFd: 1,
+              path: "/dev/null",
+              options: { access: "write" as const },
+              cloexec: false,
+              nonBlock: false,
+            },
+            { kind: "fchdir" as const, fd: 1 },
+          ],
+          54, // ENOTDIR
+        ],
+        [
+          [
+            {
+              kind: "open" as const,
+              targetFd: 5,
+              path: "/etc/machine-id",
+              options: { access: "write" as const },
+              cloexec: false,
+              nonBlock: false,
+            },
+          ],
+          2, // EACCES
+        ],
+      ] as const) {
+        const errRes = await h.submitSpawn({
+          executable: "/bin/child",
+          argv: ["child"],
+          env: {},
+          cwd: "/",
+          job: 20,
+          fds: [],
+          exactDescriptors: true,
+          bindings: [
+            {
+              fd: 3,
+              reference: 0,
+              rightsBase: RIGHTS_ALL,
+              rightsInheriting: RIGHTS_ALL,
+              preopen: "/",
+            },
+          ],
+          resources: [{ kind: "vfs", resource: "directory", kernelFd: rootKfd }],
+          stageActions: actions,
+          launchData: false,
+        });
+        expect(errRes).toBe(-expectedErrno);
+      }
+
+      // 3. /dev/stdout reopens a non-VFS pipe descriptor (surviving after close(1));
+      //    closing fd 1 before opening /dev/stdout returns ENOENT.
+      const pipe = new PipeController({
+        capacity: 4096,
+        registry: h.pipeRegistry,
+        relay: "manual",
+      });
+      const pipeRead = pipe.retain(h.rootTransport.pid, "read");
+      const pipeWrite = pipe.retain(h.rootTransport.pid, "write");
+      h.registerPipe(pipe, pipeWrite);
+      const wh = pipeWrite.handle();
+
+      const stdoutPipeSpawn = (stageActions: OwnerSpawnRequest["stageActions"]) =>
+        exactRootSpawnRequest(rootKfd, {
+          bindings: [
+            { fd: 1, reference: 0, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+            {
+              fd: 3,
+              reference: 1,
+              rightsBase: RIGHTS_ALL,
+              rightsInheriting: RIGHTS_ALL,
+              preopen: "/",
+            },
+          ],
+          resources: [
+            {
+              kind: "pipe",
+              pipeId: wh.id,
+              mode: "write",
+              slot: wh.slot,
+              incarnation: wh.incarnation,
+            },
+            { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+          ],
+          stageActions,
+        });
+
+      const pid2 = await h.submitSpawn(
+        stdoutPipeSpawn([
+          {
+            kind: "open",
+            targetFd: 6,
+            path: "/dev/stdout",
+            options: { access: "write" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          { kind: "close", fd: 1 },
+        ]),
+      );
+      expect(pid2).toBeGreaterThan(0);
+      const p2 = h.payloads.at(-1)!;
+      expect(p2.transport.bindings.map((b) => b.fd)).toEqual([3, 6]);
+      const b6 = p2.transport.bindings.find((b) => b.fd === 6)!;
+      expect((p2.transport.resources as CommittedResource[])[b6.reference]!.kind).toBe("pipe");
+
+      // Closing fd 1 first makes /dev/stdout return ENOENT (44).
+      const missingStdout = await h.submitSpawn(
+        stdoutPipeSpawn([
+          { kind: "close", fd: 1 },
+          {
+            kind: "open",
+            targetFd: 6,
+            path: "/dev/stdout",
+            options: { access: "write" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ]),
+      );
+      expect(missingStdout).toBe(-44);
+      pipeWrite.close();
+      pipeRead.close();
+
+      // 4. /dev/fd/N/subfile traverses through a staged VFS directory descriptor.
+      await h.parentVfs.mkdir("/dir", 0o755);
+      const seed = await h.parentVfs.open("/dir/sub.txt", { access: "readwrite", create: true });
+      await h.parentVfs.writev(seed, [enc.encode("via-devfd")]);
+      await h.parentVfs.closeFd(seed);
+      const dirKfd = await h.parentVfs.open("/dir", { access: "read", directory: true });
+
+      const pid3 = await h.submitSpawn({
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: [
+          {
+            fd: 3,
+            reference: 0,
+            rightsBase: RIGHTS_ALL,
+            rightsInheriting: RIGHTS_ALL,
+            preopen: "/",
+          },
+          {
+            fd: 5,
+            reference: 1,
+            rightsBase: RIGHTS_ALL,
+            rightsInheriting: RIGHTS_ALL,
+          },
+        ],
+        resources: [
+          { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+          { kind: "vfs", resource: "directory", kernelFd: dirKfd },
+        ],
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 7,
+            path: "/dev/fd/5/sub.txt",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        launchData: false,
+      });
+      expect(pid3).toBeGreaterThan(0);
+      const p3 = h.payloads.at(-1)!;
+      expect(p3.transport.bindings.map((b) => b.fd)).toEqual([3, 5, 7]);
+      const b7 = p3.transport.bindings.find((b) => b.fd === 7)!;
+      expect((p3.transport.resources as CommittedResource[])[b7.reference]).toMatchObject({
+        kind: "vfs-staged",
+        resource: "file",
+      });
+
+      // 5. Symlink to /dev/null resolves to the virtual null device, and a physical /etc/machine-id
+      //    overrides the virtual /etc/machine-id.
+      await h.parentVfs.symlink("/dev/null", "/link-null");
+      await h.parentVfs.mkdir("/etc", 0o755);
+      const realMid = await h.parentVfs.open("/etc/machine-id", {
+        access: "readwrite",
+        create: true,
+      });
+      await h.parentVfs.writev(realMid, [enc.encode("physical-override\n")]);
+      await h.parentVfs.closeFd(realMid);
+      const pid4 = await h.submitSpawn({
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: [
+          {
+            fd: 3,
+            reference: 0,
+            rightsBase: RIGHTS_ALL,
+            rightsInheriting: RIGHTS_ALL,
+            preopen: "/",
+          },
+        ],
+        resources: [{ kind: "vfs", resource: "directory", kernelFd: rootKfd }],
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 1,
+            path: "/link-null",
+            options: { access: "write" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 5,
+            path: "/etc/machine-id",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        launchData: false,
+      });
+      expect(pid4).toBeGreaterThan(0);
+      const p4 = h.payloads.at(-1)!;
+      const res4 = p4.transport.resources as CommittedResource[];
+      const b4Null = p4.transport.bindings.find((b) => b.fd === 1)!;
+      const b4Mid = p4.transport.bindings.find((b) => b.fd === 5)!;
+      expect(res4[b4Null.reference]).toEqual({ kind: "null-device-staged", fdflags: 0 });
+      expect(res4[b4Mid.reference]).toMatchObject({
+        kind: "vfs-staged",
+        resource: "file",
+      });
+    } finally {
+      await h.dispose();
+    }
   });
 });

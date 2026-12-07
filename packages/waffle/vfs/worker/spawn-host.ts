@@ -77,6 +77,9 @@ export class SpawnHost {
           dropCloexec: req.dropCloexec,
           actions: req.actions,
           preopens: req.preopens,
+          ...(req.sourceFds !== undefined ? { sourceFds: req.sourceFds } : {}),
+          ...(req.guestFds !== undefined ? { guestFds: req.guestFds } : {}),
+          ...(req.hasMachineId ? { hasMachineId: true } : {}),
           port: tag,
         });
       case "retireContext":
@@ -232,7 +235,9 @@ export class SpawnHost {
   }
 
   /** On refusal the lane registration and its doorbell are released; nothing stays attached. */
-  private async attach(req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>): Promise<void> {
+  private async attach(
+    req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>,
+  ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     const { supervisor, processTable, dispatcher } = this.kernel;
     // Retire any fork child context idempotently before hydrating or refusing the successor (I7).
     if (req.retiresChildContextKey !== undefined) {
@@ -246,9 +251,12 @@ export class SpawnHost {
     try {
       const admitted = supervisor.registerExternalLane(req.laneId, req.sab);
       const proc = processTable.claimSpawned(req.pid, req.mode, req.parentPid, req.parentCaller);
+      let stagedCwd: string | null | undefined;
       if (req.cwd !== undefined) {
         if (req.cwd === "/") await processTable.resetCwdToRoot(req.pid);
         else await processTable.chdir(req.pid, req.cwd);
+      } else {
+        stagedCwd = await processTable.reconstructCwd(req.pid);
       }
       await dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
         caller: proc.caller,
@@ -256,6 +264,7 @@ export class SpawnHost {
         ...(req.slotTable ? { slotTable: req.slotTable } : {}),
       });
       proc.pendingPort = undefined;
+      return stagedCwd === undefined ? undefined : { stagedCwd };
     } catch (err) {
       supervisor.releaseLane(req.laneId);
       req.doorbellPort.close();

@@ -1,4 +1,6 @@
+import { allocateSharedControl } from "../../memory/allocator.js";
 import {
+  arrayAppend,
   isSharedArrayBuffer,
   objectGetOwnPropertyDescriptor,
   objectGetPrototypeOf,
@@ -59,6 +61,8 @@ export type CommittedResource =
       readonly resource: "file" | "directory";
       readonly kernelFd: number;
     }
+  | { readonly kind: "null-device-staged"; readonly fdflags: number }
+  | { readonly kind: "machine-id-staged"; readonly machineId: string; readonly fdflags: number }
   | { readonly kind: "pipe"; readonly reservation: PipeReservation }
   | {
       readonly kind: "pty";
@@ -386,6 +390,64 @@ function checkedFdflags(value: unknown): number {
   return value;
 }
 
+function isOwnerSynthesized(resource: CommittedResource): boolean {
+  return (
+    resource.kind === "vfs-staged" ||
+    resource.kind === "null-device-staged" ||
+    resource.kind === "machine-id-staged"
+  );
+}
+
+function countAttachedResources(committed: readonly CommittedResource[]): {
+  readonly attachedCount: number;
+  readonly hasDropped: boolean;
+} {
+  let attachedCount = 0;
+  let hasDropped = false;
+  for (let index = 0; index < committed.length; index++) {
+    const resource = committed[index]!;
+    if (!isOwnerSynthesized(resource)) attachedCount++;
+    if (resource.kind === "dropped") hasDropped = true;
+  }
+  return { attachedCount, hasDropped };
+}
+
+function appendSynthesizedResource(tokens: unknown[], resource: CommittedResource): boolean {
+  if (resource.kind === "vfs-staged") {
+    arrayAppend(tokens, {
+      kind: "filesystem",
+      resource: resource.resource,
+      kernelFd: resource.kernelFd,
+    });
+    return true;
+  }
+  if (resource.kind === "null-device-staged") {
+    arrayAppend(tokens, { kind: "null-device", fdflags: resource.fdflags });
+    return true;
+  }
+  if (resource.kind === "machine-id-staged") {
+    arrayAppend(tokens, {
+      kind: "machine-id-file",
+      machineId: resource.machineId,
+      fdflags: resource.fdflags,
+      offset: allocateSharedControl(8),
+    });
+    return true;
+  }
+  return false;
+}
+
+function remapBindingReferences(bindings: { reference: number }[], remap: readonly number[]): void {
+  for (let index = 0; index < bindings.length; index++) {
+    const binding = bindings[index]!;
+    if (binding.reference < 0 || binding.reference >= remap.length) continue;
+    const mapped = remap[binding.reference]!;
+    if (mapped < 0)
+      throw malformed("malformed launch attachment: binding references dropped resource");
+    binding.reference = mapped;
+  }
+}
+
 /**
  * Join a committed resource list with its attachment, one entry per reference, of the right
  * kind and shape. `bind` turns one reservation into the child's endpoint handle; the caller
@@ -398,20 +460,10 @@ export function joinSpawnResources(
   bindings?: { reference: number }[],
 ): unknown[] {
   const entries = attachment?.entries;
-  let attachedCount = 0;
-  for (let index = 0; index < committed.length; index++) {
-    if (committed[index]!.kind !== "vfs-staged") attachedCount++;
-  }
+  const { attachedCount, hasDropped } = countAttachedResources(committed);
   if (entries !== undefined && (!Array.isArray(entries) || entries.length !== attachedCount))
     throw malformed("malformed launch attachment: entry count");
   const tokens: unknown[] = [];
-  let hasDropped = false;
-  for (let index = 0; index < committed.length; index++) {
-    if (committed[index]!.kind === "dropped") {
-      hasDropped = true;
-      break;
-    }
-  }
   const remap: number[] | undefined = hasDropped && bindings ? [] : undefined;
   let entryIndex = 0;
   for (let index = 0; index < committed.length; index++) {
@@ -421,28 +473,21 @@ export function joinSpawnResources(
       entryIndex++;
       continue;
     }
-    const nextIndex = tokens.length;
-    if (remap) remap[index] = nextIndex;
-    if (resource.kind === "vfs-staged") {
-      tokens.push({
-        kind: "filesystem",
-        resource: resource.resource,
-        kernelFd: resource.kernelFd,
-      });
-      continue;
-    }
-    tokens.push(joinResource(resource, entries?.[entryIndex++] ?? null, bind));
+    if (remap) remap[index] = tokens.length;
+    if (appendSynthesizedResource(tokens, resource)) continue;
+    arrayAppend(
+      tokens,
+      joinResource(
+        resource as Exclude<
+          CommittedResource,
+          { readonly kind: "vfs-staged" | "null-device-staged" | "machine-id-staged" | "dropped" }
+        >,
+        entries?.[entryIndex++] ?? null,
+        bind,
+      ),
+    );
   }
-  if (bindings && remap) {
-    for (let index = 0; index < bindings.length; index++) {
-      const binding = bindings[index]!;
-      if (binding.reference < 0 || binding.reference >= remap.length) continue;
-      const mapped = remap[binding.reference]!;
-      if (mapped < 0)
-        throw malformed("malformed launch attachment: binding references dropped resource");
-      binding.reference = mapped;
-    }
-  }
+  if (bindings && remap) remapBindingReferences(bindings, remap);
   return tokens;
 }
 
@@ -456,7 +501,10 @@ function requireEntry<K extends AttachmentEntry["kind"]>(
 }
 
 function joinResource(
-  resource: Exclude<CommittedResource, { readonly kind: "vfs-staged" | "dropped" }>,
+  resource: Exclude<
+    CommittedResource,
+    { readonly kind: "vfs-staged" | "null-device-staged" | "machine-id-staged" | "dropped" }
+  >,
   entry: AttachmentEntry | null,
   bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
 ): unknown {

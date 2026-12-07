@@ -982,7 +982,7 @@ export class SharedFilesystem {
       attaching = true;
       const attachGeneration = beginLaneAttach(identity.sab);
       this.postingLane(identity);
-      await this.host.attachSpawnedLane(
+      const attached = await this.host.attachSpawnedLane(
         identity.laneId,
         identity.pid,
         identity.sab,
@@ -997,7 +997,13 @@ export class SharedFilesystem {
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
-      return { identity, kernelFds, publish, rollback };
+      return {
+        identity,
+        kernelFds,
+        ...(attached !== undefined ? { stagedCwd: attached.stagedCwd } : {}),
+        publish,
+        rollback,
+      };
     } catch (error) {
       // The exec caller sees the kernel's errno, converted at this boundary.
       const refusal = isVfsErrnoError(error)

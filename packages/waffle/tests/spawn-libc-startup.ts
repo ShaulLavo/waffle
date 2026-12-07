@@ -200,49 +200,46 @@ async function verifyScriptedStartupObservation(module: WebAssembly.Module): Pro
   assert.equal(run2.code, 0, run2.stderr);
   assert.equal(run2.stdout, "canceled-before-start: pid=51 sig=9\n");
 
-  // 3. PATH search: handled signal / -EINTR retries without access_cancel; aborting poll calls access_cancel.
+  // 3. Bare-name posix_spawnp delegates searchPath directly to runtime_proc.spawn, retrying EINTR
+  //    during CHILD_START polling and propagating poll/start errors without touching *pid.
   const pending3: number[] = [];
-  let nextReq = 1;
-  let okTakeStep = 0;
+  const spawnpBodies: Record<string, unknown>[] = [];
+  let okStartStep = 0;
   let okPollStep = 0;
-  const canceledReqs: number[] = [];
-  const reqPaths = new Map<number, string>();
   const run3 = runScriptedStartupObs(module, "path-access", {
     pendingSignals: pending3,
-    spawn: () => 52,
-    startStatus: () => 0,
-    accessStart: (path) => {
-      const id = nextReq++;
-      reqPaths.set(id, path);
-      return id;
+    spawn: (json) => {
+      const parsed = JSON.parse(json) as Record<string, unknown>;
+      spawnpBodies.push(parsed);
+      return parsed.executable === "eintr_ok" ? 52 : 53;
     },
-    accessTake: (req) => {
-      if (reqPaths.get(req) === "/p1/eintr_ok") {
-        okTakeStep++;
-        return okTakeStep <= 2 ? -6 : 0; // -EAGAIN twice then 0
+    startStatus: (pid) => {
+      if (pid === 52) {
+        okStartStep++;
+        return okStartStep <= 2 ? -6 : 0; // -EAGAIN twice then started
       }
-      return -6; // /p1/poll_abort stays -EAGAIN until poll aborts
+      return -6; // pid 53 stays -EAGAIN until poll aborts
     },
     poll: (kind, id) => {
-      assert.equal(kind, 5); // RP_POLL_ACCESS
-      if (reqPaths.get(id) === "/p1/eintr_ok") {
+      assert.equal(kind, 6); // RP_POLL_CHILD_START
+      if (id === 52) {
         okPollStep++;
         if (okPollStep === 1) {
-          pending3.push(10); // SIGUSR1 handled during PATH poll
+          pending3.push(10); // SIGUSR1 handled during CHILD_START poll
           return 0;
         }
-        return -27; // -EINTR must NOT call access_cancel
+        return -27; // -EINTR retries start_status
       }
-      return -29; // -EIO aborting poll -> MUST call access_cancel!
-    },
-    accessCancel: (req) => {
-      canceledReqs.push(req);
-      return 0;
+      return -29; // -EIO aborts poll
     },
   });
   assert.equal(run3.code, 0, run3.stderr);
   assert.equal(run3.stdout, "path-access: ok=0 abort=29 handled=1\n");
-  assert.deepEqual(canceledReqs, [2]);
+  assert.equal(spawnpBodies.length, 2);
+  assert.equal(spawnpBodies[0]?.executable, "eintr_ok");
+  assert.equal(spawnpBodies[0]?.searchPath, "/p1:/p2");
+  assert.equal(spawnpBodies[1]?.executable, "poll_abort");
+  assert.equal(spawnpBodies[1]?.searchPath, "/p1:/p2");
 }
 
 async function verifyBarrierPinnedRuntimeStartup(source: Uint8Array): Promise<void> {

@@ -134,7 +134,7 @@ export interface WorkerProcessBrokerOptions {
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
-  ): Promise<unknown[]>;
+  ): Promise<{ readonly resources: unknown[]; readonly stagedCwd?: string | null }>;
   /** The exec committed: the staged successor may become visible. */
   publishExec?(transport: WorkerProcessTransport): void;
   /** Release what `stageExec` staged for an exec that did not commit. */
@@ -668,14 +668,24 @@ export class WorkerProcessBroker {
       // retiring only after the staged holds settle.
       release = supervisor.stageReplacement(transport.pid, staging.promise);
       this.execOwners.set(transport.pid, transport);
-      transport.resources = await this.options.stageExec(transport, sender, described, live);
+      const stagedExec = await this.options.stageExec(transport, sender, described, live);
+      transport.resources = stagedExec.resources;
       // A kill during the staging waits rolls the staged holds back through discardExec.
       if (!live()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
       codec = this.codec(transport);
       descriptors = new DescriptorTable();
       installWorkerBindings(transport, descriptors, codec);
+      const execRequest = {
+        executable: message.request.executable,
+        argv: message.request.argv,
+        env: message.request.env,
+        cwd: typeof stagedExec.stagedCwd === "string" ? stagedExec.stagedCwd : message.request.cwd,
+        fds: message.request.fds,
+        ...(message.request.exactDescriptors ? { exactDescriptors: true } : {}),
+        ...(stagedExec.stagedCwd === null ? { unresolvedCwd: true } : {}),
+      };
       supervisor.beginReplacement(transport.pid, {
-        request: message.request,
+        request: execRequest,
         descriptors,
         complete: (result, error) => this.completeExec(message, result, error),
         install: () => {

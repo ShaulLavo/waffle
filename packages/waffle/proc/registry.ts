@@ -192,7 +192,7 @@ export class ExecutableRegistry {
   /** Validate live metadata and registration without loading or compiling a module. */
   async check(
     name: string,
-    cwd = "/",
+    cwd: string | null = "/",
     assertActive: () => void = () => {},
   ): Promise<RegisteredExecutable> {
     return (await this.admit(name, cwd, assertActive, undefined, "access")).entry;
@@ -200,7 +200,7 @@ export class ExecutableRegistry {
   /** Admits an execution: prepares the image, then checks it against the selected launcher. */
   async resolve(
     name: string,
-    cwd = "/",
+    cwd: string | null = "/",
     assertActive: () => void = () => {},
     argv?: readonly string[],
     commandPrograms?: CommandPrograms,
@@ -220,7 +220,7 @@ export class ExecutableRegistry {
   /** Loads and compiles through the shared module cache without admitting an execution. */
   async prepare(
     name: string,
-    cwd = "/",
+    cwd: string | null = "/",
     assertActive: () => void = () => {},
     argv?: readonly string[],
     commandPrograms?: CommandPrograms,
@@ -320,7 +320,7 @@ export class ExecutableRegistry {
 
   private async admit(
     name: string,
-    cwd: string,
+    cwd: string | null,
     assertActive: () => void,
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
@@ -335,7 +335,7 @@ export class ExecutableRegistry {
 
   private async admitFromSearchPath(
     name: string,
-    cwd: string,
+    cwd: string | null,
     searchPath: string,
     assertActive: () => void,
     argv: readonly string[] | undefined,
@@ -344,7 +344,9 @@ export class ExecutableRegistry {
     const dirs = searchPath.split(":");
     let denied: ExecutableNotRunnable | undefined;
     for (let index = 0; index < dirs.length; index++) {
-      const candidate = joinSearchCandidate(dirs[index]!, name);
+      const dir = dirs[index]!;
+      if (cwd === null && !dir.startsWith("/")) continue;
+      const candidate = joinSearchCandidate(dir, name);
       const outcome = await this.trySearchCandidate(candidate, cwd, assertActive, argv, mode);
       if (outcome.kind === "admitted") return outcome.value;
       if (outcome.kind === "denied") denied ??= outcome.error;
@@ -355,7 +357,7 @@ export class ExecutableRegistry {
 
   private async trySearchCandidate(
     candidate: string,
-    cwd: string,
+    cwd: string | null,
     assertActive: () => void,
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
@@ -391,7 +393,7 @@ export class ExecutableRegistry {
 
   private async admitScript(
     name: string,
-    cwd: string,
+    cwd: string | null,
     assertActive: () => void,
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
@@ -402,6 +404,7 @@ export class ExecutableRegistry {
   ): Promise<AdmittedExecutable> {
     assertActive();
     if (!name) throw new ExecutableNotFound(name);
+    if (!name.startsWith("/") && cwd === null) throw new ExecutableNotFound(name);
     const absolute = name.startsWith("/") ? name : `${cwd}/${name}`;
     // Predict the key only to snapshot its exact registration before yielding. The
     // filesystem must still walk the original path; lexical cancellation is not admission.
@@ -505,7 +508,7 @@ export class ExecutableRegistry {
   private async admitEntry(
     entry: RegisteredExecutable | ScriptExecutable | undefined,
     path: string,
-    cwd: string,
+    cwd: string | null,
     assertActive: () => void,
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
@@ -553,7 +556,7 @@ export class ExecutableRegistry {
   private async admitRegisteredScript(
     executable: ScriptExecutable,
     path: string,
-    cwd: string,
+    cwd: string | null,
     assertActive: () => void,
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
