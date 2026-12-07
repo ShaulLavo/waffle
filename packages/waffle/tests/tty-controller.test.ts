@@ -2243,6 +2243,26 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       }).wrapEndpoint({ slot: 0, generation: 1, endpointId: 2, role: "master" }, 0);
       expect(epA.stat().mtime).toBe(ptmxStatA.mtimeNs);
       expect(epB.stat().mtime).toBe(ptmxStatB.mtimeNs);
+
+      // 3. Deterministic interleaving: TtyController / TtyTableWriter never overwrites or races the devfs-owned bootTimeNs.
+      const zeroRoot = allocateTtyTable();
+      const viewZero = new TtyTableView(zeroRoot);
+      expect(viewZero.bootTimeNs).toBe(0n);
+      // Owner initializes TtyController BEFORE devfs stamps the mount timestamp.
+      const ctrlBefore = new TtyController(zeroRoot);
+      expect(viewZero.bootTimeNs).toBe(0n);
+      const stampedNs = 0x18e2_3456_789a_bc00n;
+      setTtyTableBootTime(zeroRoot, stampedNs);
+      expect(viewZero.bootTimeNs).toBe(stampedNs);
+      // Owner publishes slot 0 updates AND creates another TtyController AFTER devfs stamped it -> timestamp stays intact!
+      const owner = makeCaller();
+      const master = ctrlBefore.openPtmx(owner, 0);
+      expect(master.slot).toBe(0);
+      expect(viewZero.bootTimeNs).toBe(stampedNs);
+      const ctrlAfter = new TtyController(zeroRoot);
+      expect(viewZero.bootTimeNs).toBe(stampedNs);
+      ctrlAfter.dispose();
+      ctrlBefore.dispose();
     } finally {
       await host.dispose();
     }

@@ -317,28 +317,22 @@ const W_SLAVE_NBYTES = 8;
 const W_UID = 9;
 const W_GID = 10;
 const W_MODE = 11;
-// Slot 0 words 12..13 store the immutable 64-bit table boot timestamp (ns) shared with devfs.
+// Slot 0 words 12..14 hold the devfs-owned 64-bit mount boot timestamp (ns) under a seqlock.
+// Sole writer: devfs (`setTtyTableBootTime`); `TtyTableWriter` never touches these words.
 const W_TABLE_BOOT_LO = 12;
 const W_TABLE_BOOT_HI = 13;
+const W_TABLE_BOOT_SEQ = 14;
 
-const dateNow = Date.now;
 const bigInt = BigInt;
 
-function writeTableBootTime(words: Int32Array, ns: bigint): void {
-  atomicsStore(words, W_TABLE_BOOT_LO, Number(ns & 0xffff_ffffn) | 0);
-  atomicsStore(words, W_TABLE_BOOT_HI, Number((ns >> 32n) & 0xffff_ffffn) | 0);
-}
-
-function ensureTableBootTime(words: Int32Array): void {
-  if (atomicsLoad(words, W_TABLE_BOOT_LO) !== 0 || atomicsLoad(words, W_TABLE_BOOT_HI) !== 0) {
-    return;
-  }
-  writeTableBootTime(words, bigInt(dateNow()) * 1_000_000n);
-}
-
-/** Sync a root's shared `TtyTable` boot timestamp to its mounted devfs timestamp before guest start. */
+/** Sync a root's shared `TtyTable` boot timestamp to its mounted devfs timestamp under its seqlock. */
 export function setTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): void {
-  writeTableBootTime(checkedTtyTable(buffer), timeNs);
+  const words = checkedTtyTable(buffer);
+  const seq = atomicsLoad(words, W_TABLE_BOOT_SEQ);
+  atomicsStore(words, W_TABLE_BOOT_SEQ, (seq + 1) | 0);
+  atomicsStore(words, W_TABLE_BOOT_LO, Number(timeNs & 0xffff_ffffn) | 0);
+  atomicsStore(words, W_TABLE_BOOT_HI, Number((timeNs >> 32n) & 0xffff_ffffn) | 0);
+  atomicsStore(words, W_TABLE_BOOT_SEQ, (seq + 2) | 0);
 }
 
 const STATE_LIVE = 1;
@@ -394,11 +388,7 @@ export interface TtySlotPublish {
 export function allocateTtyTable(
   allocateShared?: (bytes: number) => SharedArrayBuffer,
 ): SharedArrayBuffer {
-  const buffer = allocateShared
-    ? allocateShared(TTY_TABLE_BYTES)
-    : allocateSharedControl(TTY_TABLE_BYTES);
-  ensureTableBootTime(new Int32ArrayConstructor(buffer));
-  return buffer;
+  return allocateShared ? allocateShared(TTY_TABLE_BYTES) : allocateSharedControl(TTY_TABLE_BYTES);
 }
 
 function checkedTtyTable(buffer: unknown): Int32Array {
@@ -419,7 +409,6 @@ export class TtyTableWriter {
   private readonly words: Int32Array;
   constructor(buffer: SharedArrayBuffer) {
     this.words = checkedTtyTable(buffer);
-    ensureTableBootTime(this.words);
     this.buffer = buffer;
   }
   publish(slot: number, state: TtySlotPublish): void {
@@ -488,9 +477,14 @@ export class TtyTableView {
     this.buffer = buffer;
   }
   get bootTimeNs(): bigint {
-    const lo = bigInt(atomicsLoad(this.words, W_TABLE_BOOT_LO) >>> 0);
-    const hi = bigInt(atomicsLoad(this.words, W_TABLE_BOOT_HI) >>> 0);
-    return (hi << 32n) | lo;
+    for (;;) {
+      const before = atomicsLoad(this.words, W_TABLE_BOOT_SEQ);
+      if ((before & 1) !== 0) continue;
+      const lo = bigInt(atomicsLoad(this.words, W_TABLE_BOOT_LO) >>> 0);
+      const hi = bigInt(atomicsLoad(this.words, W_TABLE_BOOT_HI) >>> 0);
+      const after = atomicsLoad(this.words, W_TABLE_BOOT_SEQ);
+      if (before === after) return (hi << 32n) | lo;
+    }
   }
   notificationCell(slot: number, role: TtyRole): Int32Array {
     const base = checkedSlot(slot) * SLOT_WORDS;
