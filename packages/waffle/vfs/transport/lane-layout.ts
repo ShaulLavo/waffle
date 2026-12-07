@@ -157,6 +157,12 @@ export const VfsOpcode = {
    * in that process (any thread) applies, a spawned child inherits, and exec keeps.
    */
   UMASK: 70,
+  /**
+   * POSIX `faccessat`: check effective permissions `arg1` (`F_OK`/`R_OK`/`W_OK`/`X_OK`) on path
+   * relative to directory FD `arg0` (`StatFlagBit.FOLLOW` / `StatFlagBit.ROOTED` in `flags`).
+   * On success (`errno === 0`), `res` is `1n` when the resolved target is a directory, else `0n`.
+   */
+  ACCESS_AT: 71,
 } as const;
 
 /**

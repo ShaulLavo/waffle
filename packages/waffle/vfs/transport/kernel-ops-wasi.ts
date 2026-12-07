@@ -2,6 +2,7 @@ import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-help
 import { Errno, VfsErrnoError } from "../errno.js";
 import { FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
 import {
+  accessAt,
   fchmodOpenFile,
   fsetTimesOpenFile,
   probeAt,
@@ -74,6 +75,9 @@ export async function dispatchWasiOp(
       return true;
     case VfsOpcode.TRUNCATE_AT:
       await handleTruncateAt(host, pid, req);
+      return true;
+    case VfsOpcode.ACCESS_AT:
+      await handleAccessAt(host, pid, req);
       return true;
     default:
       return false;
@@ -470,4 +474,30 @@ async function handleTruncateAt(
     await file.close();
   }
   host.finishOk(0n, 0);
+}
+
+async function handleAccessAt(
+  host: Phase2DispatchHost,
+  pid: number,
+  req: Phase2OpRequest,
+): Promise<void> {
+  if ((req.flags & ~(StatFlagBit.FOLLOW | StatFlagBit.ROOTED)) !== 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid access_at flags");
+  }
+  const dirFd = Number(req.arg0);
+  const amode = Number(req.arg1);
+  if (!Number.isInteger(amode) || (amode & ~7) !== 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid access mode");
+  }
+  const follow = (req.flags & StatFlagBit.FOLLOW) !== 0;
+  const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
+  const res = await withDirFd(host, pid, dirFd, (cwd) =>
+    accessAt(host.engine, req.payload, amode, {
+      follow,
+      caller: req.caller,
+      cwd,
+      rooted,
+    }),
+  );
+  host.finishOk(res.isDirectory ? 1n : 0n, 0);
 }

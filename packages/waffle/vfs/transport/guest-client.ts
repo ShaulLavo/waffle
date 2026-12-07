@@ -315,6 +315,26 @@ export class VfsGuestClient {
     return Number(this.unwrapSimple(res).res);
   }
 
+  /** Check effective access permissions relative to `dirFd` (`VfsOpcode.ACCESS_AT`). */
+  accessAtSync(
+    dirFd: number,
+    path: BytePath,
+    amode: number,
+    follow = true,
+    rooted = false,
+  ): { readonly errno: number; readonly isDirectory: boolean } {
+    const flags = (follow ? StatFlagBit.FOLLOW : 0) | (rooted ? StatFlagBit.ROOTED : 0);
+    const reply = this.runSimpleSync(
+      VfsOpcode.ACCESS_AT,
+      flags,
+      BigInt(dirFd),
+      BigInt(amode),
+      0n,
+      encodeBytePath(path),
+    );
+    return { errno: reply.errno, isDirectory: reply.errno === 0 && reply.res === 1n };
+  }
+
   /** {@link umaskSync} for an owner that must not block. */
   async umask(mask: number): Promise<number> {
     const res = await this.runSimpleAsync(VfsOpcode.UMASK, 0, BigInt(mask & 0o777), 0n, 0n, EMPTY);

@@ -69,6 +69,41 @@ export async function statAtWithCacheability(
   }
 }
 
+export interface AccessAtResult {
+  readonly isDirectory: boolean;
+}
+
+/** Check effective access permissions relative to an optional directory ref. */
+export async function accessAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  amode: number,
+  options: {
+    readonly follow?: boolean;
+    readonly caller?: CallerContext;
+    readonly cwd?: RetainedDirRef;
+    readonly rooted?: boolean;
+  } = {},
+): Promise<AccessAtResult> {
+  if (!Number.isInteger(amode) || (amode & ~7) !== 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid access mode");
+  }
+  const host = engine.wasiOpsHost();
+  const caller = options.caller ?? ROOT_CALLER;
+  const policy = host.policyFor(
+    caller,
+    options.follow ?? true,
+    options.cwd,
+    options.rooted ?? true,
+  );
+  const target = await host.resolve(rawPath, { ...policy, allowMissingLeaf: false });
+  if (target.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+  if (amode !== 0) {
+    checkInodeAccess(caller, target.inode, amode, target.mount.flags);
+  }
+  return { isDirectory: target.inode.kind === "directory" };
+}
+
 export interface ProbeAtResult {
   readonly index: number;
   readonly statuses: Uint8Array;

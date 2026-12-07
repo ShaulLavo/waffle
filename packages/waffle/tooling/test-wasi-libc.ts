@@ -24,6 +24,7 @@ import {
   verifyWasiCommandStartupInventory,
 } from "../../../tools/wasi-command-startup-inventory.ts";
 import { rewriteInterrupts } from "../interrupt/rewriter.ts";
+import { createRuntime } from "../runtime.ts";
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts";
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts";
 import { GuestIO, guestFixture } from "./vfs-guest.ts";
@@ -239,7 +240,7 @@ async function buildFixtures(): Promise<void> {
     /missing required import runtime_fs\.umask/,
   );
   rmSync(renamed);
-  await buildProcessFixtures(sysroot);
+  await buildProcessFixtures(sysroot, commandCwdObject);
   await proveCommandStaging(sysroot, commandCwdObject);
   await buildNativeComparedFixtures(sysroot, commandCwdObject);
   await buildSplitLtoSjljFixtures(sysroot);
@@ -291,7 +292,7 @@ function renameImport(
 }
 
 /** The POSIX process fixture for Waffle and natively, plus the stock-WASI control. */
-async function buildProcessFixtures(sysroot: string): Promise<void> {
+async function buildProcessFixtures(sysroot: string, commandCwdObject: string): Promise<void> {
   const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
   const locksObject = join(sysroot, "lib/wasm32-wasip1/waffle-locks.o");
   assert.ok(existsSync(processObject), `Missing process surface object: ${processObject}`);
@@ -307,7 +308,6 @@ async function buildProcessFixtures(sysroot: string): Promise<void> {
   ];
   await run(
     wasm.concat([
-      "-D_WASI_EMULATED_SIGNAL",
       join(repo, "tests/fixtures/libc-process.c"),
       processObject,
       locksObject,
@@ -331,6 +331,92 @@ async function buildProcessFixtures(sysroot: string): Promise<void> {
     "-o",
     join(root, "libc-process-native"),
   ]);
+  await verifySysWaitHeaderAndKillLinks(sysroot, processObject, commandCwdObject);
+}
+
+/**
+ * Verifies `<sys/wait.h>` exposes `<signal.h>` without `-D_WASI_EMULATED_SIGNAL` (while keeping
+ * `waitid` guarded), and proves `kill()` links with `waffle-process.o` regardless of link order
+ * or `waffle-command-cwd.o` even when the caller references no signal setup function.
+ */
+async function verifySysWaitHeaderAndKillLinks(
+  sysroot: string,
+  processObject: string,
+  commandCwdObject: string,
+): Promise<void> {
+  const clang = join(sdk, "bin/clang");
+  const base = ["--target=wasm32-wasip1", `--sysroot=${sysroot}`, "-O2", "-Wall", "-Werror"];
+  const waitOk = join(root, "sys-wait-signal-ok.c");
+  writeFileSync(
+    waitOk,
+    [
+      "#include <sys/wait.h>",
+      "int check_wait_signal(int status) {",
+      "  sigset_t set;",
+      "  struct sigaction sa;",
+      "  int (*kill_fn)(pid_t, int) = kill;",
+      "  (void)sa;",
+      "  (void)kill_fn;",
+      "  return sigemptyset(&set) + (SIGKILL > 0) + WIFEXITED(status);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await run(
+    [clang].concat(base, ["-D_POSIX_C_SOURCE=200809L", "-c", waitOk, "-o", join(root, "wait.o")]),
+  );
+
+  const waitIdDenied = join(root, "sys-wait-waitid-denied.c");
+  writeFileSync(
+    waitIdDenied,
+    [
+      "#include <sys/wait.h>",
+      "int call_waitid(void) { return waitid(P_PID, 1, 0, WEXITED); }",
+      "",
+    ].join("\n"),
+  );
+  const waitIdResult = await capture(
+    [clang].concat(base, [
+      "-D_POSIX_C_SOURCE=200809L",
+      "-c",
+      waitIdDenied,
+      "-o",
+      join(root, "waitid.o"),
+    ]),
+  );
+  assert.notEqual(waitIdResult.exitCode, 0, "waitid must stay guarded in <sys/wait.h>");
+
+  const killOnly = join(root, "kill-only.c");
+  writeFileSync(
+    killOnly,
+    [
+      "#define _POSIX_C_SOURCE 200809L",
+      "#include <stdio.h>",
+      "#include <sys/wait.h>",
+      "#include <unistd.h>",
+      "int main(void) {",
+      '  printf("probe %d\\n", kill(getpid(), 0));',
+      "  fflush(stdout);",
+      "  kill(getpid(), SIGTERM);",
+      "  return 99;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const linkBase = [clang].concat(base, ["-Wl,--max-memory=268435456"]);
+  await run(linkBase.concat([killOnly, processObject, "-o", join(root, "kill-only.wasm")]));
+  await run(
+    linkBase.concat([processObject, killOnly, "-o", join(root, "kill-only-reordered.wasm")]),
+  );
+  await run(
+    linkBase.concat([
+      killOnly,
+      processObject,
+      commandCwdObject,
+      "-o",
+      join(root, "kill-only-cwd.wasm"),
+    ]),
+  );
 }
 
 /** Native Linux is the oracle: the Waffle runs must print exactly what it prints. */
@@ -359,6 +445,35 @@ async function runProcessFixtures(): Promise<void> {
     control.stdout,
     "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\nF_SETLK: -1 ENOTSUP\nflock: -1 ENOTSUP\n",
   );
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+  });
+  try {
+    const preview1 = new URL("../browser/preview1-worker.ts", import.meta.url).href;
+    runtime.registerAdapter("kill-only", (context, service) =>
+      service.launchWorker(context, {
+        worker: preview1,
+        request: { module: context.module, args: context.request.argv, env: context.request.env },
+      }),
+    );
+    for (const name of ["kill-only.wasm", "kill-only-reordered.wasm", "kill-only-cwd.wasm"]) {
+      const source = new Uint8Array(readFileSync(join(fixtures, name)));
+      const imported = WebAssembly.Module.imports(new WebAssembly.Module(source));
+      assert.ok(
+        imported.some((entry) => entry.module === "runtime_proc" && entry.name === "signal_mask"),
+        `${name}: kill-only guest must retain runtime_proc.signal_mask through the strong dispatcher reference`,
+      );
+      const path = `/bin/${name}`;
+      runtime.registerProgram(path, { adapter: "kill-only", source });
+      await runtime.filesystem.writeFile(path, source);
+      const runResult = await runtime.run(path, [], { deadlineMs: 30_000 });
+      assert.equal(new TextDecoder().decode(runResult.stdout.bytes), "probe 0\n", name);
+      assert.deepEqual(runResult.exit, { kind: "signaled", code: 15, status: 143 }, name);
+    }
+  } finally {
+    await runtime.dispose();
+  }
 }
 
 async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: string) {
@@ -687,6 +802,9 @@ const fixtureNames = [
   "libc-process.wasm",
   "libc-process-native",
   "libc-cloexec-stock.wasm",
+  "kill-only.wasm",
+  "kill-only-reordered.wasm",
+  "kill-only-cwd.wasm",
   sjljLegacyArtifact,
 ].concat(
   (nativeComparedFixtures as readonly string[])
