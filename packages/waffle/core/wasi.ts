@@ -826,6 +826,15 @@ export class Wasi {
             return SUCCESS;
           }
           if (resource.kind === "directory") return SUCCESS;
+          if (resource.kind === "terminal") {
+            if (flags & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) return ENOTSUP;
+            if (flags && resource.fdflags === undefined) return ENOTSUP;
+            if ((flags & FDFLAG_NONBLOCK) !== 0 && (!resource.tryRead || !resource.tryWrite)) {
+              return ENOTSUP;
+            }
+            if (resource.fdflags !== undefined) resource.fdflags = flags;
+            return SUCCESS;
+          }
           if (flags & ~FDFLAG_NONBLOCK) return ENOTSUP;
           if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
             const err = this.opts.fs.setFileFlags?.(resource.kernelHandle, flags);

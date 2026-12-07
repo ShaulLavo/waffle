@@ -7,10 +7,11 @@ import {
   ENOENT,
   ENOSYS,
   ENOTDIR,
+  ENOTSUP,
   ENXIO,
   SUCCESS,
 } from "../core/control/errno.ts";
-import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { FDFLAG_APPEND, FDFLAG_DSYNC, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
@@ -45,6 +46,7 @@ const preview1Mod = guestModule("wasi_snapshot_preview1", [
   },
   { name: "fd_close", parameters: ["i32"] },
   { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
+  { name: "fd_fdstat_set_flags", parameters: ["i32", "i32"] },
   { name: "fd_filestat_get", parameters: ["i32", "i32"] },
   { name: "path_filestat_get", parameters: ["i32", "i32", "i32", "i32", "i32"] },
   { name: "path_symlink", parameters: ["i32", "i32", "i32", "i32", "i32"] },
@@ -637,12 +639,47 @@ describe("devfs TTY device-open boundary", () => {
       }).wrapEndpoint({ slot: 5, generation: highGen, endpointId: 99, role: "slave" }, 0);
       expect(hiEndpoint.stat().ino64).toBe(expectedIno);
 
-      // Accepted FDFLAG_APPEND is preserved on the opened TTY endpoint and visible via fd_fdstat_get.
+      // Accepted FDFLAG_APPEND is preserved on the opened TTY endpoint, round-trips through
+      // fd_fdstat_set_flags, allows toggling FDFLAG_NONBLOCK while keeping FDFLAG_APPEND, and
+      // stays coherent across dup/shared open-description aliases.
       const appended = h.openP1("dev/ptmx", { fdflags: FDFLAG_APPEND | FDFLAG_NONBLOCK });
       expect(appended.err).toBe(SUCCESS);
       const appendedStat = h.fdFdstat(appended.fd);
       expect(appendedStat.err).toBe(SUCCESS);
       expect(appendedStat.fdflags).toBe(FDFLAG_APPEND | FDFLAG_NONBLOCK);
+      const dupFd = h.wasi.descriptors.dup(appended.fd);
+      expect(dupFd).toBeGreaterThanOrEqual(0);
+      const sharedEndpoint = h.wasi.descriptors.get(appended.fd)!.resource as TtyEndpoint;
+      const aliasEndpoint = createOwnerTtyTransport(new TtyTableView(h.table), () => {
+        throw new Error("unused");
+      }).wrapEndpoint(
+        {
+          slot: sharedEndpoint.slot,
+          generation: sharedEndpoint.generation,
+          endpointId: sharedEndpoint.endpointId,
+          role: "master",
+        },
+        0,
+        sharedEndpoint.fdflagsBuffer,
+      );
+
+      expect(h.p1Call("fd_fdstat_set_flags", appended.fd, appendedStat.fdflags)).toBe(SUCCESS);
+      expect(h.fdFdstat(appended.fd).fdflags).toBe(FDFLAG_APPEND | FDFLAG_NONBLOCK);
+      expect(h.fdFdstat(dupFd).fdflags).toBe(FDFLAG_APPEND | FDFLAG_NONBLOCK);
+      expect(aliasEndpoint.fdflags).toBe(FDFLAG_APPEND | FDFLAG_NONBLOCK);
+
+      // Toggle NONBLOCK off while retaining APPEND, then back on, then clear both.
+      expect(h.p1Call("fd_fdstat_set_flags", appended.fd, FDFLAG_APPEND)).toBe(SUCCESS);
+      expect(h.fdFdstat(appended.fd).fdflags).toBe(FDFLAG_APPEND);
+      expect(h.fdFdstat(dupFd).fdflags).toBe(FDFLAG_APPEND);
+      expect(aliasEndpoint.fdflags).toBe(FDFLAG_APPEND);
+      expect(h.p1Call("fd_fdstat_set_flags", dupFd, FDFLAG_APPEND | FDFLAG_NONBLOCK)).toBe(SUCCESS);
+      expect(h.fdFdstat(appended.fd).fdflags).toBe(FDFLAG_APPEND | FDFLAG_NONBLOCK);
+      expect(h.p1Call("fd_fdstat_set_flags", appended.fd, 0)).toBe(SUCCESS);
+      expect(h.fdFdstat(dupFd).fdflags).toBe(0);
+      expect(aliasEndpoint.fdflags).toBe(0);
+      expect(h.p1Call("fd_fdstat_set_flags", appended.fd, FDFLAG_DSYNC)).toBe(ENOTSUP);
+      expect(h.p1Call("fd_close", dupFd)).toBe(SUCCESS);
       expect(h.p1Call("fd_close", appended.fd)).toBe(SUCCESS);
 
       // Clearing the opener with setTtyDeviceOpener(undefined) disables new TTY opens even when
