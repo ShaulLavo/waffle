@@ -1074,12 +1074,12 @@ for (const kind of ["run-capped", "operation-only"] as const)
       let capture: ReturnType<typeof captureNextTimeout> | undefined;
       const host = new SteppedHost(),
         d = new HostDriver();
+      let observed: { aborted: boolean; reason: unknown } | undefined;
       d.press = async (_key, control) => {
         await control.dispatch(async () => {
           clock.now += expectedMs + 1;
           controlled.abort(timeoutError);
-          expect(control.signal.aborted).toBe(true);
-          expect(control.signal.reason).toBe(timeoutError);
+          observed = { aborted: control.signal.aborted, reason: control.signal.reason };
           control.signal.throwIfAborted();
         });
       };
@@ -1101,6 +1101,7 @@ for (const kind of ["run-capped", "operation-only"] as const)
       try {
         const result = await runPageSuiteWith(a, () => d, options(root), host);
         expect(capture?.captured()).toBe(true);
+        expect(observed).toEqual({ aborted: true, reason: timeoutError });
         expect(result.cleanup.session.status).toBe("confirmed");
         if (kind === "run-capped") {
           expect(failureList(result)).toEqual([
@@ -1109,7 +1110,13 @@ for (const kind of ["run-capped", "operation-only"] as const)
           ]);
           expect(d.uncertain).toBe(false);
         } else {
-          expect(result.failures.some((failure) => failure.category === "host-command")).toBe(true);
+          expect(
+            result.failures.some(
+              (failure) =>
+                failure.category === "host-command" &&
+                failure.detail.includes("The operation timed out."),
+            ),
+          ).toBe(true);
           expect(result.failures.some((failure) => failure.category === "run-timeout")).toBe(false);
         }
       } finally {

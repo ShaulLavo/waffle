@@ -575,13 +575,11 @@ type ClockRow = {
   hold: boolean;
   /** Pollers the test steps itself; the process's timers otherwise. */
   host?: SteppedHost;
-  steps?: (clock: { now: number }) => ClockSteps;
-  /** Optional override for the hang cap in cap-path regression tests. */
-  capMs?: number;
+  steps?: (clock: { now: number }, fireCap: () => void) => ClockSteps;
 };
 /** Runs one clock row in `root` and checks the run it joins. */
 async function clockRow(root: string, row: ClockRow): Promise<void> {
-  const { navigation, resultDelay, deadline, hold, host, steps, capMs } = row;
+  const { navigation, resultDelay, deadline, hold, host, steps } = row;
   const clock = { now: 1_000_000 };
   const now = spyOn(performance, "now").mockImplementation(() => clock.now);
   const a = adapter();
@@ -593,15 +591,23 @@ async function clockRow(root: string, row: ClockRow): Promise<void> {
     group: 120_000,
     run: 120_000,
   });
-  const d = new ClockDriver(clock, navigation, resultDelay, hold, steps?.(clock));
   const cancel = new AbortController();
   let capped = false;
-  const cap = setTimeout(() => {
+  const d = new ClockDriver(
+    clock,
+    navigation,
+    resultDelay,
+    hold,
+    steps?.(clock, () => fireCap()),
+  );
+  const fireCap = () => {
+    if (capped) return;
     capped = true;
     cancel.abort(new Error("Clock run hang cap"));
     d.halt();
     host?.release();
-  }, capMs ?? clockRunCapMs);
+  };
+  const cap = setTimeout(fireCap, clockRunCapMs);
   try {
     const runOptions = options(root, {
       cleanupTimeoutMs: clockCleanupTimeoutMs,
@@ -610,9 +616,9 @@ async function clockRow(root: string, row: ClockRow): Promise<void> {
     const result = await (host
       ? runPageSuiteWith(a, () => d, runOptions, host)
       : runPageSuite(a, () => d, runOptions));
+    // The cap only bounds a hang: check it before result assertions so a cap fires cleanly.
+    if (capped) throw new Error("Clock run hang cap fired");
     expectClockRun(result, d, deadline, hold);
-    // The cap only bounds a hang: a run it ended says nothing about the clock under test.
-    expect(capped).toBe(false);
   } finally {
     clearTimeout(cap);
     d.halt();
@@ -712,14 +718,50 @@ test(
   },
   clockTestTimeoutMs,
 );
+test("SteppedHost.release unblocks pending and parked polls without rearming the hold", async () => {
+  // Releasing a pending nextPoll(true) before any poll must not arm the hold on the next pause.
+  const host = new SteppedHost();
+  const pendingBeforePoll = host.nextPoll(true);
+  host.release();
+  await pendingBeforePoll;
+  expect(host.parkedCount).toBe(0);
+  await host.pause(10);
+  expect(host.parkedCount).toBe(0);
+
+  // Releasing after a poll parks must resume the parked poll and leave subsequent polls unheld.
+  const parkedSignal = host.nextPoll(true);
+  let resumed = false;
+  const parked = host.pause(10).then(() => {
+    resumed = true;
+  });
+  await parkedSignal;
+  expect(host.parkedCount).toBe(1);
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(resumed).toBe(false);
+  host.release();
+  await parked;
+  expect(resumed).toBe(true);
+  expect(host.parkedCount).toBe(0);
+  await host.pause(10);
+  expect(host.parkedCount).toBe(0);
+});
+/** Parks the document's state poll, records the parked count, then fires the hang cap. */
+function parkedCapSteps(host: SteppedHost, counts: { before: number; after: number }) {
+  return (_clock: { now: number }, fireCap: () => void): ClockSteps => ({
+    ready: async () => {
+      await host.nextPoll(true);
+      counts.before = host.parkedCount;
+      fireCap();
+      counts.after = host.parkedCount;
+    },
+  });
+}
 test(
   "the clock row hang cap releases a parked stepped poll so the run joins and fails the cap check",
   () =>
     fixture(async (root) => {
       const host = new SteppedHost();
-      const parked = () => ({
-        ready: () => host.nextPoll(true),
-      });
+      const counts = { before: 0, after: -1 };
       await expect(
         clockRow(root, {
           navigation: 20_000,
@@ -727,10 +769,12 @@ test(
           deadline: "result-timeout",
           hold: false,
           host,
-          steps: parked,
-          capMs: 25,
+          steps: parkedCapSteps(host, counts),
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow("Clock run hang cap fired");
+      expect(counts.before).toBeGreaterThan(0);
+      expect(counts.after).toBe(0);
+      expect(host.parkedCount).toBe(0);
     }),
   clockTestTimeoutMs,
 );
