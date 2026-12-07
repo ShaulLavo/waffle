@@ -84,6 +84,7 @@ export class SpawnHost {
           dropCloexec: req.dropCloexec,
           actions: req.actions,
           preopens: req.preopens,
+          expectedGrants: req.expectedGrants,
           port: tag,
         });
       case "retireContext":

@@ -1524,23 +1524,38 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
           fds: [{ child: 3, parent: fd2 }],
         });
 
-        // Control: owner spawn succeeds while slotIncarnation still matches.
+        // Control: both ordinary and staged owner spawns succeed while slotIncarnation matches.
         const okOwnerPid = await publishAndAwait(plan1.request);
         expect(okOwnerPid).toBeGreaterThan(0);
         expect(launches.length).toBe(1);
         expect(launches[0]!.transport.resources).toEqual([{ kind: "socket", kernelFd: 0 }]);
         await kernelLane.exitProcess(launches[0]!.vfsPid);
 
-        // Different-OFD substitution after capture: owner spawn refuses BADF without launching!
+        const stagedPlan1: OwnerSpawnRequest = {
+          ...plan1.request,
+          stagePreopens: [{ path: "/" }],
+        };
+        const stagedPlan2: OwnerSpawnRequest = {
+          ...plan2.request,
+          stagePreopens: [{ path: "/" }],
+        };
+        const okStagedPid = await publishAndAwait(stagedPlan1);
+        expect(okStagedPid).toBeGreaterThan(0);
+        expect(launches.length).toBe(2);
+        await kernelLane.exitProcess(launches[1]!.vfsPid);
+
+        // Different-OFD substitution after capture: ordinary AND staged owner spawns refuse BADF!
         parentFs.client.dup2Sync(sSub!.fd, s1!.fd);
         expect(await publishAndAwait(plan1.request)).toBe(-ProcessErrno.BADF);
-        expect(launches.length).toBe(1);
+        expect(await publishAndAwait(stagedPlan1)).toBe(-ProcessErrno.BADF);
+        expect(launches.length).toBe(2);
 
-        // Same-OFD dup2 substitution after capture: owner spawn AND ExecStaging refuse!
+        // Same-OFD dup2 substitution after capture: ordinary, staged owner spawn, AND ExecStaging refuse!
         const peer2 = parentFs.client.dupSync(s2!.fd);
         parentFs.client.dup2Sync(peer2, s2!.fd);
         expect(await publishAndAwait(plan2.request)).toBe(-ProcessErrno.BADF);
-        expect(launches.length).toBe(1);
+        expect(await publishAndAwait(stagedPlan2)).toBe(-ProcessErrno.BADF);
+        expect(launches.length).toBe(2);
 
         const rootTransport = createWorkerProcessTransport({
           identity: allocator.buffer,

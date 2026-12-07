@@ -1,5 +1,6 @@
 import type {
   StageContextResult,
+  StageExpectedGrant,
   StageFileAction,
   StagePreopenSpec,
 } from "../../vfs/kernel/process-table.js";
@@ -91,6 +92,7 @@ export interface LaneStageContextOptions {
   readonly dropCloexec?: boolean;
   readonly actions?: readonly StageFileAction[];
   readonly preopens?: readonly StagePreopenSpec[];
+  readonly expectedGrants?: readonly StageExpectedGrant[];
 }
 
 type ReplyReadMode = "none" | "ints" | "bytes";
@@ -196,10 +198,12 @@ export class LaneKernel {
       const arg1 = (BigInt(taskPid >>> 0) << 32n) | BigInt(options.childPid >>> 0);
       const actions = options.actions ?? [];
       const preopens = options.preopens ?? [];
+      const expectedGrants = options.expectedGrants ?? [];
+      if (expectedGrants.length > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS;
       let payload: Uint8Array | undefined;
-      if (actions.length > 0 || preopens.length > 0) {
+      if (actions.length > 0 || preopens.length > 0 || expectedGrants.length > 0) {
         const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
-        const written = encodeStageContextPayload(actions, preopens, scratch);
+        const written = encodeStageContextPayload(actions, preopens, scratch, expectedGrants);
         payload = scratch.subarray(0, written);
       }
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {

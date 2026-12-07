@@ -91,6 +91,12 @@ export interface StagePreopenSpec {
   readonly rights?: bigint;
 }
 
+/** Expected parent grant `(fd, slotIncarnation)` verified atomically before `stageContext` clones. */
+export interface StageExpectedGrant {
+  readonly fd: number;
+  readonly slotIncarnation: number;
+}
+
 /** Full context staging request: snapshot all descriptors, apply file actions, drop CLOEXEC, install preopens. */
 export interface StageContextRequest {
   readonly parentPid?: number;
@@ -101,6 +107,7 @@ export interface StageContextRequest {
   readonly dropCloexec?: boolean;
   readonly actions?: readonly StageFileAction[];
   readonly preopens?: readonly StagePreopenSpec[];
+  readonly expectedGrants?: readonly StageExpectedGrant[];
   readonly port: number;
 }
 
@@ -430,6 +437,15 @@ export class KernelProcessTable {
     const parent = this.resolveStageParent(req);
     this.assertUnusedPid(req.childPid);
     this.assertPidAvailable(req.childPid);
+    if (req.expectedGrants && req.expectedGrants.length > 0) {
+      for (let i = 0; i < req.expectedGrants.length; i++) {
+        const grant = req.expectedGrants[i]!;
+        const entry = parent.fds.require(grant.fd);
+        if (grant.slotIncarnation !== 0 && entry.slotIncarnation !== grant.slotIncarnation) {
+          throw new VfsErrnoError(Errno.EBADF, `Descriptor ${grant.fd} slot incarnation mismatch`);
+        }
+      }
+    }
     const childTaskPid = req.sameTask ? parent.taskPid : (req.taskPid ?? req.childPid);
     const childFds = parent.fds.cloneForFork(req.childPid, { lockOwnerPid: childTaskPid });
     childFds.setStaged(true);

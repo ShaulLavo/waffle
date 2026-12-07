@@ -1,6 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type {
   StageContextResult,
+  StageExpectedGrant,
   StageFileAction,
   StagePreopenSpec,
   StageVfsEntry,
@@ -52,6 +53,7 @@ export type AuthorityRequest =
       readonly dropCloexec: boolean;
       readonly actions: readonly StageFileAction[];
       readonly preopens: readonly StagePreopenSpec[];
+      readonly expectedGrants?: readonly StageExpectedGrant[];
     }
   | {
       readonly type: "retireContext";
@@ -214,14 +216,19 @@ class BinaryCursor {
   }
 }
 
-/** Encode ordered `STAGE_CONTEXT` actions and implicit preopens into `out`; returns byte length. */
+/** Encode ordered `STAGE_CONTEXT` actions, implicit preopens, and optional expected grants into `out`. */
 export function encodeStageContextPayload(
   actions: readonly StageFileAction[],
   preopens: readonly StagePreopenSpec[],
   out: Uint8Array,
+  expectedGrants?: readonly StageExpectedGrant[],
 ): number {
-  if (actions.length > 0xffff || preopens.length > MAX_SPAWN_FDS) {
-    throw new VfsErrnoError(Errno.E2BIG, "Too many STAGE_CONTEXT actions or preopens");
+  if (
+    actions.length > 0xffff ||
+    preopens.length > MAX_SPAWN_FDS ||
+    (expectedGrants !== undefined && expectedGrants.length > MAX_SPAWN_FDS)
+  ) {
+    throw new VfsErrnoError(Errno.E2BIG, "Too many STAGE_CONTEXT actions, preopens, or grants");
   }
   const cursor = new BinaryCursor(out);
   cursor.writeU16(actions.length);
@@ -236,6 +243,14 @@ export function encodeStageContextPayload(
     cursor.writeU8(hasRights ? 1 : 0);
     if (hasRights) cursor.writeU64(spec.rights);
     cursor.writeString(spec.path);
+  }
+  if (expectedGrants && expectedGrants.length > 0) {
+    cursor.writeU16(expectedGrants.length);
+    for (let i = 0; i < expectedGrants.length; i++) {
+      const grant = expectedGrants[i]!;
+      cursor.writeI32(grant.fd);
+      cursor.writeU32(grant.slotIncarnation);
+    }
   }
   return cursor.offset;
 }
@@ -319,11 +334,20 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
   }
 }
 
-function decodeStageContextPayload(payload: Uint8Array): {
+function decodeStageContextPayload(
+  payload: Uint8Array,
+  withExpectedGrants: boolean,
+): {
   readonly actions: StageFileAction[];
   readonly preopens: StagePreopenSpec[];
+  readonly expectedGrants?: StageExpectedGrant[];
 } {
-  if (payload.byteLength === 0) return { actions: [], preopens: [] };
+  if (payload.byteLength === 0) {
+    if (withExpectedGrants) {
+      throw new VfsErrnoError(Errno.EINVAL, "Missing STAGE_CONTEXT expected grants payload");
+    }
+    return { actions: [], preopens: [] };
+  }
   if (payload.byteLength > LANE_PAYLOAD_BYTES) {
     throw new VfsErrnoError(Errno.E2BIG, "STAGE_CONTEXT payload exceeds lane buffer");
   }
@@ -355,10 +379,21 @@ function decodeStageContextPayload(payload: Uint8Array): {
       ...(rights !== undefined ? { rights } : {}),
     });
   }
+  let expectedGrants: StageExpectedGrant[] | undefined;
+  if (withExpectedGrants) {
+    const grantCount = cursor.readU16();
+    if (grantCount > MAX_SPAWN_FDS) {
+      throw new VfsErrnoError(Errno.E2BIG, "Too many STAGE_CONTEXT expected grants");
+    }
+    expectedGrants = [];
+    for (let i = 0; i < grantCount; i++) {
+      expectedGrants.push({ fd: cursor.readI32(), slotIncarnation: cursor.readU32() });
+    }
+  }
   if (cursor.offset !== payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Trailing bytes in STAGE_CONTEXT payload");
   }
-  return { actions, preopens };
+  return { actions, preopens, ...(expectedGrants ? { expectedGrants } : {}) };
 }
 
 const STAGE_RESOURCE_FILE = 0;
@@ -483,7 +518,11 @@ export async function serveAuthorityFrame(
       return { res: BigInt(count), replyBytes: count * 4 };
     }
     case AuthorityOpcode.STAGE_CONTEXT: {
-      const { actions, preopens } = decodeStageContextPayload(frame.payload);
+      const withExpectedGrants = (frame.flags & StageContextFlagBit.WITH_EXPECTED_GRANTS) !== 0;
+      const { actions, preopens, expectedGrants } = decodeStageContextPayload(
+        frame.payload,
+        withExpectedGrants,
+      );
       const byContextKey = (frame.flags & StageContextFlagBit.BY_CONTEXT_KEY) !== 0;
       const sameTask = (frame.flags & StageContextFlagBit.SAME_TASK) !== 0;
       const dropCloexec = (frame.flags & StageContextFlagBit.DROP_CLOEXEC) !== 0;
@@ -498,6 +537,7 @@ export async function serveAuthorityFrame(
         dropCloexec,
         actions,
         preopens,
+        ...(expectedGrants ? { expectedGrants } : {}),
       })) as StageContextResult;
       const replyBytes = encodeStageContextReply(
         staged.preopenFds,

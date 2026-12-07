@@ -34,6 +34,7 @@ import {
 import type { CallerContext, OpenOptions } from "../../vfs/types.js";
 import type {
   StageContextResult,
+  StageExpectedGrant,
   StageFileAction,
   StagePreopenSpec,
   StageVfsEntry,
@@ -340,6 +341,13 @@ function stageKernelContext(
   kernel: LaneKernel | undefined,
 ): Promise<StageContextResult> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
+  const expectedGrants: StageExpectedGrant[] = [];
+  for (let i = 0; i < prepared.kernelFds.length; i++) {
+    const slotIncarnation = prepared.kernelIncarnations[i] ?? 0;
+    if (slotIncarnation !== 0) {
+      expectedGrants.push({ fd: prepared.kernelFds[i]!, slotIncarnation });
+    }
+  }
   return kernel.stageContext({
     ...(forkChild ? { parentContextKey: forkChild.childContextKey } : { parentPid: image.vfsPid }),
     childPid: prepared.vfsPid,
@@ -347,6 +355,7 @@ function stageKernelContext(
     dropCloexec: true,
     actions: prepared.stageActions,
     preopens: prepared.stagePreopens,
+    ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
   });
 }
 
