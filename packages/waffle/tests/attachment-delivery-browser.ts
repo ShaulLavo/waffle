@@ -3,7 +3,11 @@ import {
   AttachmentJoins,
 } from "../browser/process-broker/spawn-attachments.js";
 import type { SpawnAttachment } from "../proc/owner/attachment.js";
-import { allocateOwnerLane, OwnerLaneView } from "../proc/owner/lane.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerLaneView,
+} from "../proc/owner/lane.js";
 import { ProcessErrno } from "../proc/types.js";
 import type { DeliveryRun } from "./fixtures/attachment-delivery-worker.js";
 
@@ -87,8 +91,8 @@ type Outcome = "delivered" | "refused" | string;
 async function one(run: number, mode: DeliveryMode): Promise<Outcome> {
   const worker = new Worker("/worker.js", { type: "module" });
   const { port1, port2 } = new MessageChannel();
-  const lane = allocateOwnerLane();
-  const view = new OwnerLaneView(lane);
+  const area = allocateOwnerRequestArea();
+  const view = new OwnerLaneView(area);
   const notices: unknown[] = [];
   const reports: unknown[] = [];
   const joins = new AttachmentJoins({
@@ -106,7 +110,8 @@ async function one(run: number, mode: DeliveryMode): Promise<Outcome> {
     await next(worker);
     const message: DeliveryRun = {
       port: port2,
-      lane,
+      area,
+      doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES),
       park: new SharedArrayBuffer(4),
       run,
       blocked: mode !== "spinning",

@@ -1,4 +1,4 @@
-import { allocateOwnerLane } from "../proc/owner/lane.js";
+import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/lane.js";
 import { expect, test } from "bun:test";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
@@ -90,6 +90,17 @@ test("a collected caller cannot stamp spawn intent or raw reservation into its o
   const root = createWorkerProcessTransport({ capacity: 3 });
   const child = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
   const descriptors = new DescriptorTable();
+  // Nothing serves this lane: a stale caller must not publish on it or ring the doorbell.
+  const owner = {
+    ...allocateOwnerRequestArea(),
+    doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES),
+    fault: new SharedArrayBuffer(4),
+    attachments: {
+      postMessage() {
+        throw new Error("stale caller reached the process owner");
+      },
+    },
+  };
   const client = new WorkerProcessClient({
     transport: child,
     descriptors,
@@ -97,20 +108,7 @@ test("a collected caller cannot stamp spawn intent or raw reservation into its o
     postMessage() {
       throw new Error("stale caller published");
     },
-    processOwner: {
-      port: {
-        postMessage() {
-          throw new Error("stale caller reached the process owner");
-        },
-      },
-      lane: allocateOwnerLane((length) => new SharedArrayBuffer(length)),
-      fault: new SharedArrayBuffer(4),
-      attachments: {
-        postMessage() {
-          throw new Error("stale caller reached its attachment port");
-        },
-      },
-    },
+    processOwner: owner,
   });
   try {
     claimOutcome(workerProcessState(child).signals.outcome, { kind: "exited", code: 0 });
@@ -119,6 +117,7 @@ test("a collected caller cannot stamp spawn intent or raw reservation into its o
     const before = Array.from(new Uint8Array(root.directory));
     const request = { executable: "next", argv: [], env: {}, cwd: "/", job: -1, fds: [] };
     expect(() => client.spawn(child.pid, request)).toThrow(ProcessError);
+    expect(Atomics.load(new Int32Array(owner.doorbell), 0)).toBe(0);
     expect(Array.from(new Uint8Array(root.directory))).toEqual(before);
     expect(() => reserveDirectoryProcess(child, 3, child.pid, 3, child.pid)).toThrow(ProcessError);
     expect(Array.from(new Uint8Array(root.directory))).toEqual(before);

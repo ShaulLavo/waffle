@@ -2,23 +2,24 @@ import { bunWorkers, type WorkerLifetimeReply } from "../../core/worker-exit-loc
 import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { wakeDirectory } from "../../proc/directory.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
-import { allocateOwnerLane, OwnerLaneView } from "../../proc/owner/lane.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OWNER_LANE_BYTES,
+  OwnerLaneView,
+  type OwnerRequestArea,
+} from "../../proc/owner/lane.js";
 import type { AttachmentPortMessage, SpawnAttachment } from "../../proc/owner/attachment.js";
 import { sharedSpawnBacking } from "../../proc/owner/backing.js";
 import type {
   OwnerControlMessage,
-  OwnerImageMessage,
   OwnerPageMessage,
   PipeNoticeDisposition,
 } from "../../proc/owner/service.js";
 import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
 import type { PipePublicationRegistryHandle, PipeSharedHandle } from "../../proc/pipes.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
-import {
-  workerProcessState,
-  type OwnerSpawnPlan,
-  type WorkerProcessTransport,
-} from "../../proc/worker-client.js";
+import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createModuleWorker, type WorkerSource } from "../worker/source.js";
 import type { SpawnLane } from "./contracts.js";
@@ -27,8 +28,11 @@ import { ATTACHMENT_DRAIN_MS, AttachmentJoins } from "./spawn-attachments.js";
 
 /** What a guest image's bootstrap carries to reach the process owner. */
 export interface ProcessOwnerChannel {
-  readonly port: MessagePort;
   readonly lane: SharedArrayBuffer;
+  /** The image's private request body region. */
+  readonly body: SharedArrayBuffer;
+  /** The owner's doorbell sequence, shared by every image. */
+  readonly doorbell: SharedArrayBuffer;
   /** Nonzero once the process owner has faulted: every request fails with EIO. */
   readonly fault: SharedArrayBuffer;
   /** The image's end of its attachment port: launch attachments and pipe notices. */
@@ -52,6 +56,8 @@ export interface ProcessOwnerHostOptions {
   ownerStopped?(): void;
   /** Charged control memory for lanes and the fault word. */
   allocate(length: number): SharedArrayBuffer;
+  /** A charged growable region, charged at its maximum: an image's request body. */
+  allocateGrowable(initial: number, maximum: number): SharedArrayBuffer;
   /** Returns a guest image lane's charge once neither the guest nor the owner can map it. */
   release?(buffer: SharedArrayBuffer): void;
   retainAlias?(original: SharedArrayBuffer, alias: SharedArrayBuffer): boolean;
@@ -86,14 +92,13 @@ interface RegistrationBacking {
   readonly registration: OwnerControlMessage;
   readonly root?: RegistrationBacking;
   readonly inherited?: LaunchedBacking;
-  requests?: Set<string>;
 }
 
-interface SpawnBacking {
+interface LaneBacking {
   readonly buffers: readonly SharedArrayBuffer[];
 }
 
-type OwnerBacking = RegistrationBacking | SpawnBacking;
+type OwnerBacking = RegistrationBacking | LaneBacking;
 
 /** The authority lane's hold: the owner maps it until its proven exit or its `kernel-released`. */
 const KERNEL_LANE = Symbol("kernel lane");
@@ -122,9 +127,13 @@ function record(sent: Map<number, SharedArrayBuffer[]>, index: number, value: un
 function ownerPipeKey(root: number, id: string): string {
   return `pipe:${root}:${id}`;
 }
-function imageSpawnKey(image: number, id: number): string {
-  return `${image}:${id}`;
-}
+
+/**
+ * Who maps an image's request area on the page side. A guest Worker reports its physical stop;
+ * an embedder's root channel is handed out and never reports one; a command root's area is the
+ * page's own, returned once the owner settles the image.
+ */
+export type ImageHolder = "guest" | "embedder" | "command";
 
 /** The process owner faulted; the runtime's process layer is gone. */
 class ProcessOwnerFault extends Error {
@@ -132,14 +141,16 @@ class ProcessOwnerFault extends Error {
 }
 
 /**
- * The page's handle on the process-owner Worker. It starts the Worker when the first guest
- * image or host spawn needs it, gives it a kernel lane, registers roots and images, sends host
- * spawns and receives launch payloads. Any observable fault (an error event, a startup
+ * The page's handle on the process-owner Worker. It starts the Worker when the first image is
+ * registered, gives it a kernel lane, registers roots and images with their request areas,
+ * and receives launch payloads. No spawn crosses a message: every image, page-hosted or not,
+ * publishes on its own lane and rings the doorbell. Any observable fault (an error event, a startup
  * failure, a post failure the owner reports, or the page terminating the Worker) is terminal:
  * internal requests fail at once and the broker tears the process layer down.
  */
 export class ProcessOwnerHost {
   readonly fault: SharedArrayBuffer;
+  readonly doorbell: SharedArrayBuffer;
   private worker?: Worker;
   /** The authority lane's id once opened; the lane is sealed in the kernel at most once. */
   private kernelLane?: number;
@@ -166,26 +177,23 @@ export class ProcessOwnerHost {
   private stopping = false;
   private stopRequested = false;
   private disposed = false;
-  /**
-   * The page's end of each image port. A guest image's end moves to its Worker, so closing it
-   * here is a no-op; a page root's end stays here until its image retires.
-   */
-  private readonly imagePorts = new Map<number, MessagePort>();
   /** Guest-side stop proof for lanes that can be refunded directly. */
   private readonly guestLanes = new Map<
     number,
-    { readonly lane: SharedArrayBuffer; guest: "running" | "unmapped" | "unproven" }
+    { readonly area: OwnerRequestArea; guest: "running" | "unmapped" | "unproven" }
   >();
-  private readonly requests = new Map<
-    number,
-    { resolve(result: number): void; reject(error: unknown): void }
-  >();
-  /** Host spawns supply their attachment here, on the page, with the original wrappers. */
-  private readonly hostAttachments = new Map<number, SpawnAttachment>();
+  /** Command-root areas, returned once the owner settles their image or stops. */
+  private readonly commandAreas = new Map<number, OwnerRequestArea>();
+  /** Command images that take host spawns: registered and not yet retired. */
+  private readonly liveCommands = new Set<number>();
+  /** Pending page host spawns by image key; rejected synchronously when they can never finish. */
+  private readonly hostWaiters = new Map<number, Set<(error: unknown) => void>>();
   /** Roots whose registration message has been sent (or attempted) to the owner Worker. */
   private readonly sentRoots = new Set<number>();
   /** Every guest image's lane, read by its attachment join. */
   private readonly lanes = new Map<number, OwnerLaneView>();
+  /** The producer ends of page-held images' attachment ports, closed with their image. */
+  private readonly pageAttachmentPorts = new Map<number, MessagePort>();
   /** What each page-held image's attachment port sent, for the ledger to alias on receipt. */
   private readonly pageSent = new Map<number, PageSent>();
   /** Every guest image's attachment join; see AttachmentJoins. */
@@ -193,6 +201,7 @@ export class ProcessOwnerHost {
 
   constructor(private readonly options: ProcessOwnerHostOptions) {
     this.fault = options.allocate(4);
+    this.doorbell = options.allocate(OWNER_DOORBELL_BYTES);
     this.joins = new AttachmentJoins({
       attachPipe: (handle, rootPid) => options.attachPipe(handle, rootPid),
       rootLive: (rootPid) => options.rootLive(rootPid),
@@ -205,6 +214,7 @@ export class ProcessOwnerHost {
       released: (key) => {
         this.lanes.delete(key);
         this.releasePageSent(key);
+        this.settleImageArea(key);
       },
       received: (key, id, attachment) => {
         const retained = this.alias(this.pageSent.get(key)?.attachments, id, attachment);
@@ -215,6 +225,30 @@ export class ProcessOwnerHost {
       },
       report: (error) => options.report(error),
     });
+  }
+
+  /**
+   * An image's request area: its lane and body region, charged in the step that admits the
+   * image, before anything is handed over that would need rolling back. Throws, holding nothing,
+   * when the ledger denies either part.
+   */
+  allocateArea(): OwnerRequestArea {
+    const lane = this.options.allocate(OWNER_LANE_BYTES);
+    try {
+      return allocateOwnerRequestArea({
+        lane: () => lane,
+        body: (initial, maximum) => this.options.allocateGrowable(initial, maximum),
+      });
+    } catch (error) {
+      this.options.release?.(lane);
+      throw error;
+    }
+  }
+
+  /** Return an area's charge once neither the owner nor any image can map it. */
+  releaseArea(area: OwnerRequestArea): void {
+    this.options.release?.(area.lane);
+    this.options.release?.(area.body);
   }
 
   /** The canonical attach point created a controller: mirror it to the owner's directory. */
@@ -250,6 +284,7 @@ export class ProcessOwnerHost {
   }
 
   private forwardNotice(image: number, seq: number, disposition: PipeNoticeDisposition): void {
+    if (!this.ownerBackings.has(image)) return;
     this.postQuietly({ type: "pipe-notice", image, seq, disposition });
   }
 
@@ -287,11 +322,7 @@ export class ProcessOwnerHost {
   releaseRoot(key: number): Promise<boolean> {
     if (!this.ownerBackings.has(key)) return Promise.resolve(true);
     if (!this.worker) {
-      this.queued = this.queued.filter(({ message, transfer }) => {
-        if (!namesRoot(message, key)) return true;
-        this.dropUnsent(message, transfer);
-        return false;
-      });
+      this.dropQueuedRoot(key);
       this.dropRootPipes(key);
       return Promise.resolve(true);
     }
@@ -320,49 +351,53 @@ export class ProcessOwnerHost {
     root: number,
     transport: WorkerProcessTransport,
     filesystem: VfsIdentity,
-    launched = false,
+    holder: ImageHolder = "embedder",
+    area: OwnerRequestArea = this.allocateArea(),
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
-    const lane = allocateOwnerLane(this.options.allocate);
-    const { port1, port2 } = new MessageChannelConstructor();
     const attachments = new MessageChannelConstructor();
-    if (launched) this.guestLanes.set(key, { lane, guest: "running" });
-    this.imagePorts.set(key, port1);
-    this.lanes.set(key, new OwnerLaneView(lane));
+    if (holder === "guest") this.guestLanes.set(key, { area, guest: "running" });
+    if (holder === "command") this.commandAreas.set(key, area);
+    this.lanes.set(key, new OwnerLaneView(area));
     // The page end belongs to the join, not the image: image shutdown never touches it.
     this.joins.open(key, workerProcessState(transport).rootPid, attachments.port1);
     try {
       this.post(
-        { ...this.image(key, root, transport, filesystem), lane, port: port2 },
-        [port2],
+        {
+          ...this.image(key, root, transport, filesystem),
+          lane: area.lane,
+          body: area.body,
+        },
+        [],
         this.launchBackings.get(transport),
       );
-      this.start();
+      // A command image starts the owner with its first host spawn.
+      if (holder !== "command") this.start();
     } catch (error) {
-      this.imagePorts.delete(key);
-      port1.close();
-      port2.close();
       attachments.port2.close();
-      if (!launched) this.guestLanes.set(key, { lane, guest: "unmapped" });
+      this.commandAreas.delete(key);
+      if (holder !== "guest") this.guestLanes.set(key, { area, guest: "unmapped" });
       this.imageStopped(key, true);
       // Nothing was published: the owner never settles an image it never registered.
       this.joins.ownerSettled(key);
       this.lanes.delete(key);
+      this.settleImageArea(key);
       throw error;
     }
-    this.trackPageImagePort(key, port1);
-    if (!launched && this.joins.has(key)) this.trackPageAttachmentPort(key, attachments.port2);
+    if (holder !== "guest" && this.joins.has(key))
+      this.trackPageAttachmentPort(key, attachments.port2);
+    else if (holder !== "guest") attachments.port2.close();
+    if (holder === "command") this.liveCommands.add(key);
     return {
       key,
-      channel: { port: port1, lane, fault: this.fault, attachments: attachments.port2 },
+      channel: {
+        lane: area.lane,
+        body: area.body,
+        doorbell: this.doorbell,
+        fault: this.fault,
+        attachments: attachments.port2,
+      },
     };
-  }
-
-  /** A page-hosted image, such as a command root, that spawns through `spawn`. */
-  registerHostImage(root: number, transport: WorkerProcessTransport, filesystem: VfsIdentity) {
-    const key = this.nextKey++;
-    this.post(this.image(key, root, transport, filesystem));
-    return key;
   }
 
   /**
@@ -391,18 +426,47 @@ export class ProcessOwnerHost {
 
   private settleLane(key: number): void {
     const entry = this.guestLanes.get(key);
-    if (!entry || this.ownerBackings.has(key) || entry.guest === "running") return;
+    if (!entry || this.ownerBackings.has(key) || entry.guest === "running" || this.lanes.has(key))
+      return;
     this.guestLanes.delete(key);
-    if (entry.guest === "unmapped") this.options.release?.(entry.lane);
+    if (entry.guest === "unmapped") this.releaseArea(entry.area);
   }
 
   retireImage(key: number): void {
+    this.liveCommands.delete(key);
+    this.closePageAttachmentPorts(key);
+    this.rejectHostWaiters(new ProcessError(ProcessErrno.SRCH, "command image has retired"), key);
+    const unsent = this.dropQueuedImage(key);
     // A page-held image has no Worker: its retirement is its stop. A launched one waits for
     // its real stop, reported through `imageStopped`.
     if (!this.guestLanes.has(key)) this.joins.stopSettled(key);
-    this.imagePorts.get(key)?.close();
-    this.imagePorts.delete(key);
-    if (!this.faulted && !this.disposed) this.post({ type: "retire-image", key });
+    this.settleImageArea(key);
+    if (!unsent && !this.faulted && !this.disposed && this.ownerBackings.has(key))
+      this.post({ type: "retire-image", key });
+  }
+
+  /** Remove an unsent image registration (and any queued notices for it) and settle it locally. */
+  private dropQueuedImage(key: number): boolean {
+    const queued = this.queued.some(
+      ({ message }) => message.type === "image" && message.key === key,
+    );
+    if (!queued) return false;
+    this.queued = this.queued.filter(({ message, transfer }) => {
+      if (!namesImage(message, key)) return true;
+      this.dropUnsent(message, transfer);
+      return false;
+    });
+    return true;
+  }
+
+  private dropQueuedRoot(root: number): void {
+    const droppedImages = new Set<number>();
+    this.queued = this.queued.filter(({ message, transfer }) => {
+      if (message.type === "image" && message.root === root) droppedImages.add(message.key);
+      if (!namesRoot(message, root) && !namesAnyImage(message, droppedImages)) return true;
+      this.dropUnsent(message, transfer);
+      return false;
+    });
   }
 
   private settleRelease(key: number, dropped: boolean): void {
@@ -416,48 +480,66 @@ export class ProcessOwnerHost {
   }
 
   private dropImageBacking(key: number): void {
-    const hold = this.ownerBackings.get(key);
-    if (hold && "registration" in hold)
-      for (const request of hold.requests ?? []) this.dropBacking(request);
     this.dropBacking(key);
+    this.joins.ownerSettled(key);
+    this.settleImageArea(key);
+  }
+
+  private settleImageArea(key: number): void {
     this.settleLane(key);
-  }
-
-  private closeImagePorts(): void {
-    for (const port of this.imagePorts.values()) port.close();
-    this.imagePorts.clear();
-  }
-
-  /** A host spawn. Resolves to the child pid; rejects with the spawn's errno or the fault. */
-  spawn(image: number, plan: OwnerSpawnPlan): Promise<number> {
-    if (this.faulted) return Promise.reject(this.faulted);
-    if (this.disposed) return Promise.reject(new ProcessError(29, "process owner is disposed"));
-    const id = this.nextKey++;
-    const reply = Promise.withResolvers<number>();
-    this.requests.set(id, reply);
-    if (plan.attachment) this.hostAttachments.set(id, plan.attachment);
-    try {
-      this.post({ type: "spawn", id, image, request: plan.request });
-      this.start();
-    } catch (error) {
-      this.requests.delete(id);
-      this.hostAttachments.delete(id);
-      reply.reject(error);
-    }
-    return reply.promise.then((result) => {
-      if (result < 0) throw new ProcessError(-result, "host spawn failed");
-      return result;
-    });
+    this.releaseCommandArea(key);
   }
 
   /**
-   * A host spawn's attachment, for its launch payload: supplied on the page, never posted.
-   * Taken once; a payload that needs none takes nothing.
+   * A page host spawn on image `key`'s lane. It rejects synchronously, before anything can join
+   * it, on an owner fault, disposal, or the image's retirement; the caller keeps its source
+   * descriptors open until it settles.
    */
-  takeHostAttachment(id: number): SpawnAttachment | undefined {
-    const attachment = this.hostAttachments.get(id);
-    this.hostAttachments.delete(id);
-    return attachment;
+  hostSpawn(key: number, spawn: () => Promise<number>): Promise<number> {
+    if (this.faulted) return Promise.reject(this.faulted);
+    if (this.disposed) return Promise.reject(new ProcessError(29, "process owner is disposed"));
+    // The owner no longer scans a retired image's lane: a publication there would never end.
+    if (!this.liveCommands.has(key))
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command image has retired"));
+    try {
+      this.start();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const stopped = Promise.withResolvers<number>();
+    const waiters = this.hostWaiters.get(key) ?? new Set<(error: unknown) => void>();
+    this.hostWaiters.set(key, waiters);
+    waiters.add(stopped.reject);
+    const settled = () => {
+      waiters.delete(stopped.reject);
+      if (!waiters.size && this.hostWaiters.get(key) === waiters) this.hostWaiters.delete(key);
+    };
+    let running: Promise<number>;
+    try {
+      running = spawn();
+    } catch (error) {
+      running = Promise.reject(error);
+    }
+    const result = Promise.race([running, stopped.promise]);
+    void result.then(settled, settled);
+    return result;
+  }
+
+  private closePageAttachmentPorts(key?: number): void {
+    const keys = key === undefined ? Array.from(this.pageAttachmentPorts.keys()) : [key];
+    for (const each of keys) {
+      this.pageAttachmentPorts.get(each)?.close();
+      this.pageAttachmentPorts.delete(each);
+    }
+  }
+
+  private rejectHostWaiters(error: unknown, key?: number): void {
+    const keys = key === undefined ? Array.from(this.hostWaiters.keys()) : [key];
+    for (const each of keys) {
+      const waiters = Array.from(this.hostWaiters.get(each) ?? []);
+      this.hostWaiters.delete(each);
+      for (const reject of waiters) reject(error);
+    }
   }
 
   /** The page's own termination of the owner is a fault like any other. */
@@ -471,13 +553,13 @@ export class ProcessOwnerHost {
     this.disposed = true;
     this.dropQueued();
     this.tryStopWorker();
-    this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
     this.releaseJoins(error);
-    for (const request of this.takeRequests()) request.reject(error);
+    this.rejectHostWaiters(error);
+    this.closePageAttachmentPorts();
     // Seal the lane even if the stop threw. A fence the kernel does not acknowledge leaves the
     // lane to the kernel Worker's stop.
-    void this.fenceKernel().catch(() => {});
+    void this.fenceAuthorityLane().catch(() => {});
   }
 
   /** True if root `key` was sent (or attempted) to the owner Worker and has not retired. */
@@ -499,7 +581,7 @@ export class ProcessOwnerHost {
    * Seal the authority lane in the kernel once the owner is stopping, even when its terminate
    * threw. At most once. Resolves `true` only on affirmative proof from the authority lane.
    */
-  fenceKernel(): Promise<boolean> {
+  fenceAuthorityLane(): Promise<boolean> {
     const lane = this.kernelLane;
     const kernel = this.options.kernel;
     if (lane === undefined || !kernel) {
@@ -568,6 +650,8 @@ export class ProcessOwnerHost {
     for (const release of this.releasing.values()) release.resolve(true);
     this.releasing.clear();
     for (const key of this.guestLanes.keys()) this.settleLane(key);
+    this.liveCommands.clear();
+    for (const key of this.commandAreas.keys()) this.releaseCommandArea(key);
     this.options.ownerStopped?.();
   }
 
@@ -576,7 +660,7 @@ export class ProcessOwnerHost {
     root: number,
     transport: WorkerProcessTransport,
     filesystem: VfsIdentity,
-  ): Extract<OwnerControlMessage, { type: "image" }> {
+  ): Omit<Extract<OwnerControlMessage, { type: "image" }>, "lane" | "body"> {
     return {
       type: "image",
       key,
@@ -592,38 +676,6 @@ export class ProcessOwnerHost {
     };
   }
 
-  private trackPageImagePort(key: number, port: MessagePort): void {
-    const send = nativePortPost ?? port.postMessage;
-    const forward = (message: unknown, args: readonly unknown[]) =>
-      Reflect.apply(send, port, Array.of<unknown>(message).concat(args));
-    // Patch every image port here. A transferred port uses its native method in the guest.
-    port.postMessage = (message: OwnerImageMessage, ...args: unknown[]) => {
-      const image = this.ownerBackings.get(key);
-      if (!image || !("registration" in image) || !message || !Number.isSafeInteger(message.id))
-        return forward(message, args);
-      const buffers = Array.from(sharedSpawnBacking(message.request));
-      if (buffers.length === 0) return forward(message, args);
-      const requestKey = imageSpawnKey(key, message.id);
-      if (this.ownerBackings.has(requestKey))
-        throw new ProcessError(ProcessErrno.AGAIN, "process owner request already sent");
-      (image.requests ??= new Set()).add(requestKey);
-      this.ownerBackings.set(requestKey, { buffers });
-      try {
-        forward({ ...message, backing: buffers }, args);
-      } catch (error) {
-        if (send === nativePortPost) {
-          image.requests.delete(requestKey);
-          this.dropBacking(requestKey);
-        } else {
-          this.enterFault(
-            new ProcessOwnerFault(`process owner port send failed: ${String(error)}`),
-          );
-        }
-        throw this.faulted ?? error;
-      }
-    };
-  }
-
   private releasePageSent(key: number): void {
     const sent = this.pageSent.get(key);
     if (!sent) return;
@@ -632,11 +684,9 @@ export class ProcessOwnerHost {
     sent.attachments.clear();
     sent.pipes.clear();
   }
-
   /** No join outlives the owner, and nothing the joins read keeps an image's lane mapped. */
   private releaseJoins(error: unknown): void {
     this.joins.releaseAll(error);
-    this.hostAttachments.clear();
     for (const key of Array.from(this.pageSent.keys())) this.releasePageSent(key);
     this.lanes.clear();
   }
@@ -647,6 +697,7 @@ export class ProcessOwnerHost {
    * each clone to the charge it shares. A post that throws sent nothing and records nothing.
    */
   private trackPageAttachmentPort(key: number, port: MessagePort): void {
+    this.pageAttachmentPorts.set(key, port);
     const send = nativePortPost ?? port.postMessage;
     const sent: PageSent = {
       attachments: new Map(),
@@ -672,12 +723,9 @@ export class ProcessOwnerHost {
   retainAttachmentBacking(
     transport: WorkerProcessTransport,
     attachment: SpawnAttachment | undefined,
-    direct = false,
   ): void {
     if (!attachment) return;
-    const aliases = direct
-      ? Array.from(sharedSpawnBacking(attachment))
-      : (this.attachmentAliases.get(attachment) ?? []);
+    const aliases = this.attachmentAliases.get(attachment) ?? [];
     if (!aliases.length) return;
     const existing = this.launchBackings.get(transport);
     this.launchBackings.set(transport, {
@@ -747,7 +795,6 @@ export class ProcessOwnerHost {
       this.settleRelease(message.key, true);
     }
     if (message.type === "image") this.dropImageBacking(message.key);
-    if (message.type === "spawn") this.dropBacking(message.id);
     if (message.type === "pipe-register") this.dropOwnerPipe(message.root, message.pipe.id);
     // An owner that never received its lane never mapped it.
     if (message.type === "kernel") this.releaseKernelLane();
@@ -797,6 +844,8 @@ export class ProcessOwnerHost {
     this.queued = [];
     let attempted = 0;
     try {
+      // The doorbell precedes every image: the owner scans each image as it registers.
+      this.send(worker, { type: "doorbell", doorbell: this.doorbell }, []);
       if (this.options.kernel) this.openKernel(worker, this.options.kernel);
       for (const { message, transfer } of queued) {
         attempted++;
@@ -882,14 +931,6 @@ export class ProcessOwnerHost {
       case "worker-lifetime":
         this.armExitWatch(message);
         return;
-      case "spawn-reply": {
-        this.dropBacking(message.id);
-        this.hostAttachments.delete(message.id);
-        const request = this.requests.get(message.id);
-        this.requests.delete(message.id);
-        request?.resolve(message.result);
-        return;
-      }
       case "pipe-retired":
         this.dropOwnerPipe(message.root, message.id);
         return;
@@ -907,20 +948,12 @@ export class ProcessOwnerHost {
       case "refused":
         this.joins.refused(message.key, message.id);
         return;
-      case "image-spawn-complete": {
-        const key = imageSpawnKey(message.key, message.id);
-        const image = this.ownerBackings.get(message.key);
-        if (image && "registration" in image) image.requests?.delete(key);
-        this.dropBacking(key);
-        return;
-      }
       case "image-settled":
-        this.joins.ownerSettled(message.key);
         this.dropImageBacking(message.key);
         return;
       case "launch":
         if (this.faulted || this.disposed) return;
-        this.retainForwardedBacking(message.payload);
+        this.retainInheritedBacking(message.payload);
         this.options.launch(message.payload);
         return;
       case "fault":
@@ -930,41 +963,22 @@ export class ProcessOwnerHost {
     }
   }
 
-  private retainForwardedBacking(payload: OwnerLaunchPayload): void {
-    const sourceImage =
-      payload.sourceImage === undefined ? undefined : this.ownerBackings.get(payload.sourceImage);
-    // A transferred image port has no page-side sender. Its inherited page backing follows
-    // its descendants, and the image registration keeps it until all of its owner turns finish.
+  private retainInheritedBacking(payload: OwnerLaunchPayload): void {
+    const sourceImage = this.ownerBackings.get(payload.sourceImage);
+    // A child launched with page-charged attachment backing passes that hold on to its
+    // descendants, and its image registration keeps it until all of its owner turns finish.
     const inherited =
       sourceImage && "registration" in sourceImage ? sourceImage.inherited : undefined;
-    const aliases = this.retainSpawnAliases(payload.forwardedBacking);
-    if (aliases.length) {
-      this.launchBackings.set(payload.transport, { aliases, ...(inherited ? { inherited } : {}) });
-    } else if (inherited) {
-      this.launchBackings.set(payload.transport, inherited);
-    }
+    if (inherited) this.launchBackings.set(payload.transport, inherited);
   }
 
-  private retainSpawnAliases(
-    forwarded: OwnerLaunchPayload["forwardedBacking"],
-  ): SharedArrayBuffer[] {
-    if (!forwarded) return [];
-    const { source, aliases } = forwarded;
-    const key = source.image === undefined ? source.id : imageSpawnKey(source.image, source.id);
-    const held = this.ownerBackings.get(key);
-    if (!held || !("buffers" in held)) return [];
-    const retained: SharedArrayBuffer[] = [];
-    for (const { index, buffer } of aliases) {
-      const original = held.buffers[index];
-      if (original && this.options.retainAlias?.(original, buffer)) retained.push(buffer);
-    }
-    return retained;
-  }
-
-  private takeRequests() {
-    const requests = Array.from(this.requests.values());
-    this.requests.clear();
-    return requests;
+  /** A command image's area, once retired (or the owner exited) and neither side still maps it. */
+  private releaseCommandArea(key: number): void {
+    const area = this.commandAreas.get(key);
+    if (!area || this.ownerBackings.has(key) || this.liveCommands.has(key) || this.lanes.has(key))
+      return;
+    this.commandAreas.delete(key);
+    this.releaseArea(area);
   }
 
   private enterFault(error: unknown): void {
@@ -979,15 +993,15 @@ export class ProcessOwnerHost {
     }
     this.dropQueued();
     this.tryStopWorker();
-    this.closeImagePorts();
     // Step 1 of the receipt fence: no join may hold a receipt, a port or a SAB past the fault.
     this.releaseJoins(error);
     Atomics.store(new Int32Array(this.fault), 0, 1);
     // Every guest waiting on a lane rechecks the fault word now.
     for (const directory of directories) wakeDirectory(directory);
-    // Fail every internal request at once, before any teardown can join one of them.
-    for (const request of this.takeRequests()) request.reject(error);
-    const fence = this.fenceKernel();
+    // Fail every host spawn at once, before any teardown can join one of them.
+    this.rejectHostWaiters(error);
+    this.closePageAttachmentPorts();
+    const fence = this.fenceAuthorityLane();
     void fence.catch(() => {});
     this.options.fault(error, fence);
   }
@@ -1003,4 +1017,14 @@ function namesRoot(message: OwnerControlMessage, root: number): boolean {
   )
     return message.root === root;
   return false;
+}
+
+function namesImage(message: OwnerControlMessage, key: number): boolean {
+  if (message.type === "image" || message.type === "retire-image") return message.key === key;
+  return message.type === "pipe-notice" && message.image === key;
+}
+
+function namesAnyImage(message: OwnerControlMessage, keys: ReadonlySet<number>): boolean {
+  if (message.type === "image" || message.type === "retire-image") return keys.has(message.key);
+  return message.type === "pipe-notice" && keys.has(message.image);
 }

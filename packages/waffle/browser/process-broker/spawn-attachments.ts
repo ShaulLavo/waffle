@@ -189,6 +189,7 @@ export class AttachmentJoins {
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "attachment join is released"));
     }
     if (join.state === "violated") return Promise.reject(violation(key));
+    const alreadyDisposed = id <= join.disposedThrough;
     this.disposed(join, id);
     if (!needsAttachment) return Promise.resolve(undefined);
     const stored = join.stored.get(id);
@@ -197,8 +198,8 @@ export class AttachmentJoins {
       return Promise.resolve(stored);
     }
     if (join.abandoned && id <= join.abandoned.attached) return Promise.reject(lost());
-    // The port delivered a later id first: this attachment was never sent.
-    if (join.portThrough > id) {
+    // The port delivered this id (or a later one) already, or this id was already claimed/refused.
+    if (join.portThrough >= id || alreadyDisposed || join.waiting.has(id)) {
       this.violate(join);
       return Promise.reject(violation(key));
     }

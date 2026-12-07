@@ -132,7 +132,7 @@ async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
     `owner watchdog: ${lane.label} request ${seen >> 8n} stayed ${PHASES[Number(seen & 0xffn)]}`,
     `for ${Math.round((now - lane.since) / 1000)} s.`,
     `Owner images registered: ${Atomics.load(progress, OWNER_PROGRESS.IMAGES)};`,
-    `spawn requests delivered to its image ports: ${Atomics.load(progress, OWNER_PROGRESS.DELIVERED)};`,
+    `spawn requests it prepared: ${Atomics.load(progress, OWNER_PROGRESS.PREPARED)};`,
     `uncaught owner errors: ${Atomics.load(progress, OWNER_PROGRESS.ERRORS)};`,
     `owner thread answered a probe within ${PROBE_MS / 1000} s: ${answered ? "yes" : "no"}.`,
   ].join(" ");

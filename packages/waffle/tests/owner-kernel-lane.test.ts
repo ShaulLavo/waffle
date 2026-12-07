@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { WakeTick } from "../proc/owner/wake.js";
 import { KernelLaneLost, LaneKernel, type KernelLaneStep } from "../proc/owner/kernel-lane.js";
 import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
 import { collectGarbage } from "./collect-garbage.js";
@@ -66,7 +67,7 @@ function authority(
     return serve(request);
   });
   const owner = (barrier?: (step: KernelLaneStep) => Promise<void> | void) =>
-    new LaneKernel(sab, supervisor.ownerEpoch, barrier, NO_RECHECK);
+    new LaneKernel(sab, supervisor.ownerEpoch, barrier, new WakeTick(NO_RECHECK));
   return { dispatcher, sab, ctrl, served, owner };
 }
 
@@ -267,7 +268,10 @@ test("a stopped lane keeps no view of its buffer while the owner still holds the
   // The owner keeps its LaneKernel after the stop; only the lane's own view could pin the buffer.
   const held = (() => {
     const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-    return { kernel: new LaneKernel(sab, 1, undefined, NO_RECHECK), buffer: new WeakRef(sab) };
+    return {
+      kernel: new LaneKernel(sab, 1, undefined, new WakeTick(NO_RECHECK)),
+      buffer: new WeakRef(sab),
+    };
   })();
   await held.kernel.stopped();
   expect(await collectGarbage(() => held.buffer.deref() === undefined, 3_000)).toBe(true);

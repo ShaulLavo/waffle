@@ -51,7 +51,12 @@ import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { attachOwner, onlyAdoptedRootLane, ownerWorker } from "./owner-page-helpers.js";
+import {
+  attachOwner,
+  commandSpawn,
+  onlyAdoptedRootLane,
+  ownerWorker,
+} from "./owner-page-helpers.js";
 import {
   realGlobalWorker,
   swapGlobalWorker,
@@ -236,7 +241,7 @@ async function fixture(
   /** A command root spawns through the page's host-image path; a runtime root's guest client spawns itself. */
   const spawnFromRoot = (spec: SpawnRequest) =>
     scope === "command"
-      ? broker.commandSpawn(root, parent.ownerRequest(root.pid, spec))
+      ? commandSpawn(broker, root, parent, spec)
       : parent.spawnAsync(root.pid, spec);
   const supervisor = await broker.ready();
   const kernel = fake.kernel;

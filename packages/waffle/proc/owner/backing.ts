@@ -1,15 +1,5 @@
 import { isSharedArrayBuffer, wasmMemoryBuffer } from "../intrinsics.ts";
 
-interface OwnerSpawnSource {
-  readonly id: number;
-  readonly image?: number;
-}
-
-export interface ForwardedSpawnBacking {
-  readonly source: OwnerSpawnSource;
-  readonly aliases: readonly { readonly index: number; readonly buffer: SharedArrayBuffer }[];
-}
-
 /** Shared backing reachable through the structured-clone request and launch records. */
 export function sharedSpawnBacking(value: unknown): Set<SharedArrayBuffer> {
   const buffers = new Set<SharedArrayBuffer>();

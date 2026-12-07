@@ -1,4 +1,4 @@
-import { OWNER_LANE_BYTES } from "../proc/owner/lane.js";
+import { OWNER_BODY_MAX_BYTES, OWNER_LANE_BYTES, OwnerRequestLane } from "../proc/owner/lane.js";
 import { expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
@@ -16,6 +16,7 @@ import {
 } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
+import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import type { OwnerControlMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import {
@@ -29,9 +30,11 @@ import { ProcessTable } from "../proc/table.js";
 import type { ChildExitEvent, ProcessContext } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   type OwnerSpawnPlan,
+  type WorkerProcessOwner,
 } from "../proc/worker-client.js";
 import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
 import {
@@ -45,6 +48,7 @@ import {
 import { collectGarbage } from "./collect-garbage.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import {
+  commandSpawn,
   emptyModule as executable,
   guestRequest as request,
   InProcessOwnerWorker,
@@ -52,10 +56,17 @@ import {
   noDescriptors,
   spawnableFilesystem,
   pipeFreeOwnerHost,
+  publishRaw,
 } from "./owner-page-helpers.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+
+/** A command image's host spawn: the page publishes on the image's own lane. */
+function hostClientSpawn(client: WorkerProcessClient, channel: WorkerProcessOwner) {
+  client.options.processOwner = channel;
+  return client.spawnAsync(client.pid, request);
+}
 
 /** A host spawn whose one binding is a kernel fd, so the owner waits on `SPAWN_FDS`. */
 const vfsRequest = (plan: OwnerSpawnPlan): OwnerSpawnPlan => ({
@@ -229,8 +240,8 @@ async function fixture(options: FixtureOptions = {}) {
     launched,
     exited,
     /** A host spawn from the command root, as `runCommand` sends it. */
-    spawn: async (shape: (plan: OwnerSpawnPlan) => OwnerSpawnPlan = (plan) => plan) =>
-      broker.commandSpawn(root, shape(host.ownerRequest(root.pid, request))),
+    spawn: async (shape?: (plan: OwnerSpawnPlan) => OwnerSpawnPlan) =>
+      commandSpawn(broker, root, host, request, shape),
     worker: () => owner.workers[0]!,
     async close() {
       descriptors.dispose();
@@ -574,6 +585,8 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
     ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {
       throw new Error("a parked spawn launched");
     },
@@ -586,7 +599,12 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
   const root = createWorkerProcessTransport({ capacity: 4 });
   root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
   const filesystem = createTestVfsIdentity();
-  const image = host.registerHostImage(host.registerRoot(root, filesystem), root, filesystem);
+  const image = host.registerImage(
+    host.registerRoot(root, filesystem),
+    root,
+    filesystem,
+    "command",
+  );
   const client = new WorkerProcessClient({
     transport: root,
     descriptors: new DescriptorTable(),
@@ -594,16 +612,35 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
     postMessage() {},
   });
   // A host command waits on its spawn reply, as `runCommand` does.
-  command = host.spawn(image, client.ownerRequest(root.pid, request)).then(
-    () => "spawned",
-    (error: unknown) => error,
-  );
+  command = host
+    .hostSpawn(image.key, () => hostClientSpawn(client, image.channel))
+    .then(
+      () => "spawned",
+      (error: unknown) => error,
+    );
   await until(() => park.reached.includes("prepared"), "the prepare turn");
   worker.fail();
   expect(teardown).toBeDefined();
   await settles(teardown!, "fault teardown");
   expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
 });
+
+function registeredRootHost(worker: () => Worker) {
+  const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
+    worker,
+    allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    launch() {},
+    fault() {},
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const key = host.registerRoot(root, filesystem);
+  return { host, root, filesystem, key };
+}
 
 test("a released root needs the owner's acknowledgement or a proven stop", async () => {
   for (const owner of ["unstarted", "started", "faulted"] as const) {
@@ -616,25 +653,15 @@ test("a released root needs the owner's acknowledgement or a proven stop", async
       },
     });
     let started = false;
-    const host = new ProcessOwnerHost({
-      ...pipeFreeOwnerHost,
-      worker: () => {
-        started = true;
-        return worker as unknown as Worker;
-      },
-      allocate: (length) => new SharedArrayBuffer(length),
-      launch() {},
-      fault() {},
+    const { host, root, filesystem, key } = registeredRootHost(() => {
+      started = true;
+      return worker as unknown as Worker;
     });
-    const root = createWorkerProcessTransport({ capacity: 4 });
-    root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
-    const filesystem = createTestVfsIdentity();
-    const key = host.registerRoot(root, filesystem);
     try {
       if (owner === "unstarted") {
         // An owner that never ran never saw the root, and a later start must not hand it over.
-        const image = host.registerHostImage(key, root, filesystem);
-        host.retireImage(image);
+        const image = host.registerImage(key, root, filesystem, "command");
+        host.retireImage(image.key);
         expect(await settles(host.releaseRoot(key), "the root release")).toBe(true);
         const queued = Reflect.get(host, "queued") as { message: { type: string } }[];
         expect(
@@ -651,16 +678,16 @@ test("a released root needs the owner's acknowledgement or a proven stop", async
       }
       // A host spawn the owner accepted still writes the root's directory.
       const lateKey = host.registerRoot(root, filesystem);
-      const image = host.registerHostImage(key, root, filesystem);
+      const image = host.registerImage(key, root, filesystem, "command");
       const client = new WorkerProcessClient({
         transport: root,
         descriptors: new DescriptorTable(),
         codec: noDescriptors,
         postMessage() {},
       });
-      void host.spawn(image, client.ownerRequest(root.pid, request)).catch(() => {});
+      void host.hostSpawn(image.key, () => hostClientSpawn(client, image.channel)).catch(() => {});
       await until(() => park.reached.includes("prepared"), "the prepare turn");
-      host.retireImage(image);
+      host.retireImage(image.key);
       const released = host.releaseRoot(key);
       const stop = worker.terminate.bind(worker);
       worker.terminate = () => {
@@ -688,13 +715,15 @@ test("a released root needs the owner's acknowledgement or a proven stop", async
   }
 });
 
-test("the page's end of a root image port closes when the image retires or the owner stops", async () => {
+test("a root image's page-held attachment port closes when the image retires or the owner stops", async () => {
   for (const stop of ["retire", "dispose", "fault"] as const) {
     const worker = new InProcessOwnerWorker({});
     const host: ProcessOwnerHost = new ProcessOwnerHost({
       ...pipeFreeOwnerHost,
       worker: () => worker as unknown as Worker,
       allocate: (length) => new SharedArrayBuffer(length),
+      allocateGrowable: (initial, maximum) =>
+        new SharedArrayBuffer(initial, { maxByteLength: maximum }),
       launch() {},
       fault() {},
     });
@@ -702,7 +731,7 @@ test("the page's end of a root image port closes when the image retires or the o
     root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
     const filesystem = createTestVfsIdentity();
     const image = host.registerImage(host.registerRoot(root, filesystem), root, filesystem);
-    const closed = spyOn(image.channel.port, "close");
+    const closed = spyOn(image.channel.attachments as MessagePort, "close");
     const stops = {
       retire: () => host.retireImage(image.key),
       dispose: () => host.dispose(),
@@ -723,6 +752,8 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
     ...pipeFreeOwnerHost,
     worker: () => new InProcessOwnerWorker() as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     // The kernel fence stays pending: a root can still reach registration in this window.
     fault() {},
@@ -768,6 +799,8 @@ test("a stop proof sent inside the lane's opening that fails faults the owner be
       },
     },
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {
       faults++;
@@ -784,7 +817,7 @@ test("a stop proof sent inside the lane's opening that fails faults the owner be
   expect(faults).toBe(1);
   // The lane was tracked when the fault fenced it, and nothing went to the stopped owner.
   expect(fenced).toEqual([7]);
-  expect(sent).toEqual(["kernel", "kernel-stopped"]);
+  expect(sent).toEqual(["doorbell", "kernel", "kernel-stopped"]);
   host.dispose();
 });
 
@@ -813,6 +846,8 @@ test("a stop proof the page fails to send faults the owner instead of leaving it
       },
     },
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {
       faults++;
@@ -853,6 +888,8 @@ function laneOwnerWithFailedStop(epoch: unknown = 1) {
       release: (laneId) => void released.push(laneId),
     },
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {},
   });
@@ -917,20 +954,10 @@ test("an uncertain pipe registration send retains its hold across a failed stop 
 
 test("releasing a root before owner startup drops its queued pipe messages and holds", async () => {
   let started = false;
-  const host = new ProcessOwnerHost({
-    ...pipeFreeOwnerHost,
-    worker: () => {
-      started = true;
-      return new InProcessOwnerWorker() as unknown as Worker;
-    },
-    allocate: (length) => new SharedArrayBuffer(length),
-    launch() {},
-    fault() {},
+  const { host, key } = registeredRootHost(() => {
+    started = true;
+    return new InProcessOwnerWorker() as unknown as Worker;
   });
-  const root = createWorkerProcessTransport({ capacity: 4 });
-  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
-  const filesystem = createTestVfsIdentity();
-  const key = host.registerRoot(root, filesystem);
   try {
     host.pipeRegistered(key, registeredPipe("pre-start-live"));
     host.pipeRegistered(key, registeredPipe("pre-start-retired"));
@@ -1008,6 +1035,8 @@ function chargedOwner(worker: () => Worker, reservations = testReservations()) {
     worker,
     allocate: (length) =>
       reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+    allocateGrowable: (initial, maximum) =>
+      reservations.buffer("control", { kind: "growable-buffer", initial, maximum: bytes(maximum) }),
     release: (lane) => reservations.release("control", lane),
     launch() {},
     fault() {},
@@ -1037,26 +1066,32 @@ test("an image keeps its root backing until an accepted host spawn settles", asy
     codec: noDescriptors,
     postMessage() {},
   });
-  const image = host.registerHostImage(key, root, filesystem);
+  const image = host.registerImage(key, root, filesystem, "command");
   const backings = Reflect.get(host, "ownerBackings") as Map<number, { readonly root?: unknown }>;
   const rootBacking = backings.get(key);
-  const pending = host.spawn(image, client.ownerRequest(root.pid, request));
+  const pending = host.hostSpawn(image.key, () => hostClientSpawn(client, image.channel));
   void pending.catch(() => {});
   try {
     await settles(prepared.promise, "owner accepted the host spawn");
-    host.retireImage(image);
-    host.retireImage(image);
+    host.retireImage(image.key);
+    host.retireImage(image.key);
     const dropped = host.releaseRoot(key);
-    // A reply to the later request lets any premature retirement receipt arrive on this thread.
-    const refused = host.spawn(image, client.ownerRequest(root.pid, request));
-    await expect(settles(refused, "spawn after root release")).rejects.toThrow();
+    // Retirement rejects the accepted spawn's waiter at once, and refuses a later one.
+    await expect(settles(pending, "retired image spawn")).rejects.toThrow(
+      "command image has retired",
+    );
+    const refused = host.hostSpawn(image.key, () => hostClientSpawn(client, image.channel));
+    await expect(settles(refused, "spawn after retirement")).rejects.toThrow(
+      "command image has retired",
+    );
+    // A round trip lets any premature retirement receipt arrive on this thread.
+    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(rootBacking).toBeDefined();
     expect(backings.get(key)).toBe(rootBacking);
-    expect(backings.get(image)?.root).toBe(rootBacking);
+    expect(backings.get(image.key)?.root).toBe(rootBacking);
     release.resolve();
-    await expect(settles(pending, "retired image spawn")).rejects.toThrow();
     await expect(settles(dropped, "root retirement acknowledgement")).resolves.toBe(true);
-    expect(backings.has(image)).toBe(false);
+    expect(backings.has(image.key)).toBe(false);
     expect(backings.has(key)).toBe(false);
   } finally {
     release.resolve();
@@ -1071,8 +1106,12 @@ test("a failed owner startup returns the image lane it never shared", () => {
     throw new Error("owner creation failed");
   });
   try {
-    expect(() => host.registerImage(key, root, filesystem, true)).toThrow("owner creation failed");
-    expect(reservations.snapshot().reservedBytes).toBe(host.fault.byteLength);
+    expect(() => host.registerImage(key, root, filesystem, "guest")).toThrow(
+      "owner creation failed",
+    );
+    expect(reservations.snapshot().reservedBytes).toBe(
+      host.fault.byteLength + host.doorbell.byteLength,
+    );
   } finally {
     host.dispose();
   }
@@ -1116,7 +1155,8 @@ for (const phase of ["direct", "startup"] as const) {
         ).toThrow();
         await collectGarbage();
         expect(reservations.snapshot().reservedBytes).toBe(
-          before + (delivery === "uncertain" ? OWNER_LANE_BYTES : 0),
+          // The owner may map an image it may have received: its lane and its whole body region.
+          before + (delivery === "uncertain" ? OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES : 0),
         );
         if (phase === "direct" && delivery === "rejected") {
           expect(host.failed).toBeUndefined();
@@ -1139,15 +1179,16 @@ for (const phase of ["direct", "startup"] as const) {
 
 test("a failed startup flush drops a later host spawn's attachment it never served", async () => {
   const { reservations, nativeStop, stop, host, root, key, invalid } = ownerWithFailedStop();
-  const image = host.registerHostImage(key, root, invalid);
+  // A command image starts the owner lazily: its first host spawn flushes the invalid image.
+  const image = host.registerImage(key, root, invalid, "command");
   const before = reservations.snapshot().reservedBytes;
-  const spawn = () => {
-    const cell = reservations.buffer("control", { kind: "fixed-buffer", length: bytes(4) });
-    return host.spawn(image, {
-      request: { ...request, bindings: [], resources: [], launchData: true },
-      attachment: { entries: [], data: { cell } },
+  const spawn = () =>
+    host.hostSpawn(image.key, async () => {
+      const cell = reservations.buffer("control", { kind: "fixed-buffer", length: bytes(4) });
+      const plan = { ...request, bindings: [], resources: [], launchData: true };
+      publishRaw(image.channel, encodeOwnerRequest(plan), { entries: [], data: { cell } });
+      return never.then(() => 0);
     });
-  };
   try {
     await expect(spawn()).rejects.toMatchObject({ name: "ProcessOwnerFault" });
     expect(stop).toHaveBeenCalledTimes(1);
@@ -1166,6 +1207,8 @@ test("a group member's owner lane stays charged after both sides retire the imag
     ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     release: (buffer) => void released.push(buffer),
     launch() {},
     fault() {},
@@ -1174,8 +1217,8 @@ test("a group member's owner lane stays charged after both sides retire the imag
   root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
   const filesystem = createTestVfsIdentity();
   const rootKey = host.registerRoot(root, filesystem);
-  const member = host.registerImage(rootKey, root, filesystem, true);
-  const single = host.registerImage(rootKey, root, filesystem, true);
+  const member = host.registerImage(rootKey, root, filesystem, "guest");
+  const single = host.registerImage(rootKey, root, filesystem, "guest");
   const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
   try {
     // The owner still has the lane. The member's stop cannot prove its guest view is gone.
@@ -1186,7 +1229,7 @@ test("a group member's owner lane stays charged after both sides retire the imag
     host.retireImage(single.key);
     // The owner answers in order, so the member's drop was handled before this one's.
     await until(() => released.includes(single.channel.lane), "the single image's lane");
-    expect(released).toEqual([single.channel.lane]);
+    expect(released).toEqual([single.channel.lane, single.channel.body]);
     expect(lanes.size).toBe(0);
   } finally {
     host.dispose();
@@ -1201,10 +1244,10 @@ for (const end of ["disposal", "fault"] as const) {
       throw new Error("owner still running");
     });
     const { host, reservations, root, filesystem, key } = chargedOwner(() => worker);
-    const guest = host.registerImage(key, root, filesystem, true).key;
-    const member = host.registerImage(key, root, filesystem, true).key;
+    const guest = host.registerImage(key, root, filesystem, "guest").key;
+    const member = host.registerImage(key, root, filesystem, "guest").key;
     const charged = reservations.snapshot().reservedBytes;
-    const laneBytes = (charged - host.fault.byteLength) / 2;
+    const laneBytes = (charged - host.fault.byteLength - host.doorbell.byteLength) / 2;
     expect(laneBytes).toBeGreaterThan(0);
     const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
     try {
@@ -1423,5 +1466,128 @@ test("an unacknowledged production SharedFilesystem fence keeps turn-P enrollmen
   } finally {
     await f.close();
     await fs.dispose().catch(() => {});
+  }
+});
+
+test("retiring an unstarted command image drops its join, lane, and queue before refunding its area", async () => {
+  const reservations = testReservations();
+  let started = false;
+  let releaseSawLivePageView = false;
+  const host: ProcessOwnerHost = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
+    worker: () => {
+      started = true;
+      throw new Error("owner worker must not start for unstarted command retirement");
+    },
+    allocate: (length) =>
+      reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+    allocateGrowable: (initial, maximum) =>
+      reservations.buffer("control", { kind: "growable-buffer", initial, maximum: bytes(maximum) }),
+    release: (buffer) => {
+      const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
+      if (host.joins.size > 0 || lanes.size > 0) releaseSawLivePageView = true;
+      reservations.release("control", buffer);
+    },
+    launch() {},
+    fault() {},
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const baseline = reservations.snapshot().reservedBytes;
+  const rootKey = host.registerRoot(root, filesystem);
+  const image = host.registerImage(rootKey, root, filesystem, "command");
+  const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
+  try {
+    expect(reservations.snapshot().reservedBytes).toBe(
+      baseline + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES,
+    );
+    host.retireImage(image.key);
+    expect(await settles(host.releaseRoot(rootKey), "unstarted root release")).toBe(true);
+    const queued = Reflect.get(host, "queued") as unknown[];
+    const backings = Reflect.get(host, "ownerBackings") as Map<unknown, unknown>;
+    expect(started).toBe(false);
+    expect(queued).toEqual([]);
+    expect(host.joins.has(image.key)).toBe(false);
+    expect(lanes.has(image.key)).toBe(false);
+    expect(backings.size).toBe(0);
+    expect(releaseSawLivePageView).toBe(false);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("a retired unstarted command keeps its request area charged until counted pipe notices drain", async () => {
+  let started = false;
+  const { host, reservations, root, filesystem, key } = chargedOwner(() => {
+    started = true;
+    throw new Error("owner worker must not start for unstarted command retirement");
+  });
+  const baseline = reservations.snapshot().reservedBytes;
+  const image = host.registerImage(key, root, filesystem, "command");
+  const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
+  const pipe = new PipeController({ relay: "manual" });
+  const end = pipe.retain(root.pid, "read");
+  try {
+    const withArea = baseline + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES;
+    expect(reservations.snapshot().reservedBytes).toBe(withArea);
+    // Count and post a pipe notice before retiring; delivery happens on a later message turn.
+    ownerAttachmentPort(image.channel).postPipe(end.handle());
+    host.retireImage(image.key);
+    expect(await settles(host.releaseRoot(key), "unstarted root release")).toBe(true);
+    expect(started).toBe(false);
+    expect(Reflect.get(host, "queued") as unknown[]).toEqual([]);
+    // The join is still draining the counted pipe notice, so both the lane view and charge stay.
+    expect(host.joins.has(image.key)).toBe(true);
+    expect(lanes.has(image.key)).toBe(true);
+    expect(reservations.snapshot().reservedBytes).toBe(withArea);
+    await until(() => !host.joins.has(image.key), "counted pipe notice drain");
+    expect(lanes.has(image.key)).toBe(false);
+    expect(Reflect.get(host, "queued") as unknown[]).toEqual([]);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline);
+  } finally {
+    host.dispose();
+    end.close();
+    pipe.dispose();
+  }
+});
+
+test("a retired started command keeps its request area charged until its join drains counted pipe notices", async () => {
+  const worker = new InProcessOwnerWorker();
+  const { host, reservations, root, filesystem, key } = chargedOwner(
+    () => worker as unknown as Worker,
+  );
+  const baseline = reservations.snapshot().reservedBytes;
+  // Start the owner with a sibling image, then register the command image under test.
+  const keeper = host.registerImage(key, root, filesystem, "embedder");
+  const withKeeper = reservations.snapshot().reservedBytes;
+  const command = host.registerImage(key, root, filesystem, "command");
+  const withCommand = withKeeper + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES;
+  const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
+  const backings = Reflect.get(host, "ownerBackings") as Map<number, unknown>;
+  try {
+    expect(reservations.snapshot().reservedBytes).toBe(withCommand);
+    // Announce one pipe notice on the lane without delivering it yet.
+    new OwnerRequestLane(
+      { lane: command.channel.lane, body: command.channel.body },
+      command.channel.doorbell,
+    ).announce();
+    host.retireImage(command.key);
+    // Wait for the owner Worker to drop its view and send `image-settled`.
+    await until(() => !backings.has(command.key), "owner image-settled");
+    // The join still awaits the counted pipe notice, so the page lane and area charge remain.
+    expect(host.joins.has(command.key)).toBe(true);
+    expect(lanes.has(command.key)).toBe(true);
+    expect(reservations.snapshot().reservedBytes).toBe(withCommand);
+    // Abandoning or delivering the notice releases the join, drops the lane, and refunds the area.
+    host.joins.terminated(command.key);
+    await until(() => !host.joins.has(command.key), "join release");
+    expect(lanes.has(command.key)).toBe(false);
+    expect(reservations.snapshot().reservedBytes).toBe(withKeeper);
+    expect(keeper.key).toBeGreaterThan(0);
+    expect(baseline).toBeGreaterThan(0);
+  } finally {
+    host.dispose();
   }
 });

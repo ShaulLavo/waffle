@@ -4,7 +4,14 @@ import {
   type AttachmentJoinsHost,
 } from "../browser/process-broker/spawn-attachments.js";
 import type { AttachmentPortMessage, SpawnAttachment } from "../proc/owner/attachment.js";
-import { allocateOwnerLane, OwnerLaneView, OwnerRequestLane } from "../proc/owner/lane.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerLaneView,
+  OwnerRequestLane,
+} from "../proc/owner/lane.js";
+
+const doorbell = () => new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
 import { OwnerPipeDirectory } from "../proc/owner/pipe-directory.js";
 import { NamedPipeFence, OwnerFaulted } from "../proc/owner/pipe-fence.js";
 import type { OwnerImage } from "../proc/owner/spawn.js";
@@ -377,8 +384,8 @@ test("a violated join whose counted notice never arrives releases at its stop, n
 /** An owner image on a real directory row, with its own lane and root pipe directory. */
 function fenceFixture() {
   const transport = createWorkerProcessTransport();
-  const lane = allocateOwnerLane();
-  const guest = new OwnerRequestLane(lane);
+  const lane = allocateOwnerRequestArea();
+  const guest = new OwnerRequestLane(lane, doorbell());
   const pipeDirectory = new OwnerPipeDirectory();
   const image = {
     key: 3,
@@ -495,16 +502,17 @@ for (const terminal of ["registered", "rejected", "fault", "retired", "exit"] as
 }
 
 test("each guest wrapper of one lane publishes the next id after the last one", () => {
-  const lane = allocateOwnerLane();
-  const first = new OwnerRequestLane(lane);
-  const owner = new OwnerLaneView(lane);
-  const id = first.publish();
-  expect(owner.claim(id)).toBe(true);
+  const area = allocateOwnerRequestArea();
+  const bell = doorbell();
+  const first = new OwnerRequestLane(area, bell);
+  const owner = new OwnerLaneView(area);
+  const id = first.publish(new Uint8Array([1]));
+  expect(owner.claim()?.id).toBe(id);
   owner.complete(id, 0);
   // A second client on the same image, as a page test client and its Worker share one lane.
-  const second = new OwnerRequestLane(lane);
+  const second = new OwnerRequestLane(area, bell);
   expect(second.nextId).toBe(id + 1);
-  expect(second.publish()).toBe(id + 1);
+  expect(second.publish(new Uint8Array([1]))).toBe(id + 1);
 });
 
 test("a reservation is the child's hold until it is bound or released", () => {

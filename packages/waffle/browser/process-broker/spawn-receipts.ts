@@ -209,26 +209,43 @@ export class SpawnReceipts {
     attached.catch(() => {});
     // One undo per receipt. A failed attach already undid itself, or failed to.
     let cancelled = false;
+    let bound = false;
     let undo: Promise<void> | undefined;
-    const rollback = () => {
-      cancelled = true;
-      return (undo ??= attached.then(
-        () => (registered ? undefined : this.host.rollback(payload.transport.pid, staged!)),
-        () => {
-          if (failedUndo) throw failedUndo.error;
-        },
-      ));
-    };
     // The admission waits on the attachment join and the filesystem attach together, off the
     // broker's shared queue: one image's attachment or attach never holds another's child.
     // A stopped command refuses the child before either settles; its cleanup joins the attach.
     const joined = this.host.join(payload);
     joined.catch(() => {});
+    const hasPlainAttached = entry.committed.some((resource) => resource.kind === "plain-attached");
+    const collectJoinedPlain = () =>
+      bound || !hasPlainAttached
+        ? Promise.resolve()
+        : joined.then(
+            (attachment) => {
+              if (!bound) this.collectPlainTokens(entry, attachment);
+            },
+            () => {},
+          );
+    const rollback = () => {
+      cancelled = true;
+      return (undo ??= Promise.allSettled([
+        attached.then(
+          () => (registered ? undefined : this.host.rollback(payload.transport.pid, staged!)),
+          () => {
+            if (failedUndo) throw failedUndo.error;
+          },
+        ),
+        collectJoinedPlain(),
+      ]).then(([vfsResult]) => {
+        if (vfsResult.status === "rejected") throw vfsResult.reason;
+      }));
+    };
     const ready = Promise.allSettled([joined, attached]).then(([attachment, filesystem]) => {
       if (cancelled) return;
       const failure = filesystem.status === "rejected" ? filesystem : attachment;
       if (failure.status === "rejected") throw failure.reason;
       this.bind(entry, attachment.status === "fulfilled" ? attachment.value : undefined);
+      bound = true;
     });
     ready.catch(() => {});
     const parentPid = workerProcessState(payload.transport).parentPid;
@@ -260,6 +277,17 @@ export class SpawnReceipts {
         if (!joined) this.host.report(error);
       });
       this.release(entry);
+    }
+  }
+
+  /** Collect plain-attached tokens on early refusal before `bind` so the broker discards them. */
+  private collectPlainTokens(entry: Received, attachment: SpawnAttachment | undefined): void {
+    const entries = attachment?.entries;
+    if (!Array.isArray(entries)) return;
+    for (let index = 0; index < entry.committed.length; index++) {
+      if (entry.committed[index]?.kind !== "plain-attached") continue;
+      const item = entries[index];
+      if (item?.kind === "plain") entry.payload.transport.resources.push(item.token);
     }
   }
 

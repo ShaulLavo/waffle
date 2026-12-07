@@ -44,6 +44,7 @@ import {
 import { spawnError } from "./start-failure.js";
 import type { OwnerSpawnTicket } from "./abi.js";
 import { OwnerRequestLane } from "./owner/lane.js";
+import { encodeOwnerRequest } from "./owner/request-codec.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
 import {
   OwnerAttachmentPort,
@@ -307,10 +308,14 @@ export function workerProcessSlots(transport: WorkerProcessTransport): number[] 
   return directorySlots(transport.directory);
 }
 
-/** The guest half of a process-owner channel. */
+/**
+ * The guest half of a process-owner channel: the image's own request area, the owner's doorbell
+ * and its fault word. No port carries a spawn.
+ */
 export interface WorkerProcessOwner {
-  readonly port: { postMessage(message: unknown): void };
   readonly lane: SharedArrayBuffer;
+  readonly body: SharedArrayBuffer;
+  readonly doorbell: SharedArrayBuffer;
   readonly fault: SharedArrayBuffer;
   /** The image's attachment port: launch attachments and pipe notices, in posting order. */
   readonly attachments: { postMessage(message: AttachmentPortMessage): void };
@@ -322,7 +327,7 @@ export interface OwnerSpawnPlan {
 }
 /** The image's attachment port; its pipe notices count on the image's owner lane. */
 export function ownerAttachmentPort(owner: WorkerProcessOwner): OwnerAttachmentPort {
-  const turns = ownerLaneTurns(owner.lane);
+  const turns = ownerLaneTurns(owner);
   return new OwnerAttachmentPort(owner.attachments, () => turns.lane.announce());
 }
 export interface WorkerSpawnDescription {
@@ -342,11 +347,12 @@ interface OwnerLaneTurns {
   tail: Promise<unknown>;
 }
 const ownerLanes = new WeakMapConstructor<SharedArrayBuffer, OwnerLaneTurns>();
-function ownerLaneTurns(buffer: SharedArrayBuffer): OwnerLaneTurns {
-  const existing = weakMapGet(ownerLanes, buffer);
+function ownerLaneTurns(owner: WorkerProcessOwner): OwnerLaneTurns {
+  const existing = weakMapGet(ownerLanes, owner.lane);
   if (existing) return existing;
-  const created = { lane: new OwnerRequestLane(buffer), tail: Promise.resolve() };
-  weakMapSet(ownerLanes, buffer, created);
+  const area = { lane: owner.lane, body: owner.body };
+  const created = { lane: new OwnerRequestLane(area, owner.doorbell), tail: Promise.resolve() };
+  weakMapSet(ownerLanes, owner.lane, created);
   return created;
 }
 /** A spawn read and described at call time, waiting for its turn on the owner lane. */
@@ -355,6 +361,8 @@ interface DescribedSpawn {
   readonly turns: OwnerLaneTurns;
   readonly description: WorkerSpawnDescription | undefined;
   readonly plan: OwnerSpawnPlan;
+  /** The request's encoded body, encoded at call time: an oversized request fails there. */
+  readonly body: Uint8Array;
 }
 function ownerFaulted(fault: SharedArrayBuffer): boolean {
   return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
@@ -495,7 +503,7 @@ export class WorkerProcessClient {
   /** Resolved at construction; a page root may attach its owner channel later. */
   private ownerLane?: OwnerLaneTurns;
   constructor(readonly options: WorkerProcessClientOptions) {
-    if (options.processOwner) this.ownerLane = ownerLaneTurns(options.processOwner.lane);
+    if (options.processOwner) this.ownerLane = ownerLaneTurns(options.processOwner);
     const state = workerProcessState(options.transport);
     this.pid = state.pid;
     this.processIdentity = state.processIdentity;
@@ -787,9 +795,15 @@ export class WorkerProcessClient {
       throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
     const description = this.options.describeSpawn?.(checkedProcessKind(request.processKind));
     const plan = this.ownerRequest(parentPid, request, description);
-    return { owner, turns, description, plan };
+    return { owner, turns, description, plan, body: encodeOwnerRequest(plan.request) };
   }
-  private publishSpawn({ owner, turns, description, plan }: DescribedSpawn): OwnerSpawnTicket {
+  private publishSpawn({
+    owner,
+    turns,
+    description,
+    plan,
+    body,
+  }: DescribedSpawn): OwnerSpawnTicket {
     if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
     const admission = workerProcessState(this.options.transport).imageAdmission;
     this.checkImage(admission);
@@ -799,21 +813,13 @@ export class WorkerProcessClient {
     lane.checkIdle();
     const attachment = plan.attachment;
     const attachments = attachment ? ownerAttachmentPort(owner) : undefined;
-    if (attachment) {
-      const next = lane.nextId;
-      attachments!.postAttach(next, attachment);
-      lane.markAttached(next);
-    }
-    const id = lane.publish();
+    const id = lane.publish(
+      body,
+      attachment ? (next) => attachments!.postAttach(next, attachment) : undefined,
+    );
     const withdraw = () => {
       if (lane.cancel(id)) attachments?.postWithdrawn(id);
     };
-    try {
-      owner.port.postMessage({ id, request: plan.request });
-    } catch (error) {
-      withdraw();
-      throw error;
-    }
     return {
       poll: () => {
         const result = lane.result(id);
@@ -832,7 +838,7 @@ export class WorkerProcessClient {
   private ownerTurns(): OwnerLaneTurns | undefined {
     const owner = this.options.processOwner;
     if (!owner) return undefined;
-    if (this.ownerLane?.lane.buffer !== owner.lane) this.ownerLane = ownerLaneTurns(owner.lane);
+    if (this.ownerLane?.lane.buffer !== owner.lane) this.ownerLane = ownerLaneTurns(owner);
     return this.ownerLane;
   }
   /** Validate locally and describe the request's descriptors for the owner. */
