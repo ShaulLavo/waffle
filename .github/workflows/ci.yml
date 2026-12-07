@@ -2399,7 +2399,7 @@ jobs:
         if: needs.artifacts.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/libc-sysroot
-          key: ${{ runner.os }}-libc-sysroot-sdk34-${{ hashFiles('packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          key: ${{ runner.os }}-libc-sysroot-receipted-v1-sdk34-${{ hashFiles('tools/program-build-tools.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
       - name: Test the wasm32 source sentinel with the pinned SDK
         if: needs.artifacts.outputs.libc_or_browser == 'true'
         env:

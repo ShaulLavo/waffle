@@ -1,12 +1,13 @@
 // Extracted from bash-web 9ef027d7's wasi-build.ts and verify-wasi-guests.ts.
 // Family recipes own their sources, patches, packaging and notices.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -44,6 +45,8 @@ export interface WasiBuildRecipe {
   readonly root: string;
   /** Waffle source package containing the pinned libc builder and scanner patch. */
   readonly waffle: string;
+  /** Optional explicit sysroot destination override (still verified and published atomically). */
+  readonly sysroot?: string;
   readonly env?: Environment;
 }
 
@@ -131,8 +134,10 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const hash = createHash("sha256").update(sdk).update(version).update(readFileSync(builder));
   for (const patchPath of wasiLibcPatchPaths) hash.update(readFileSync(resolve(waffle, patchPath)));
   const identity = hash.digest("hex");
-  const directory = resolve(root, ".build/wasi-libc", identity);
-  const sysroot = resolve(directory, "sysroot");
+  const sysroot = recipe.sysroot
+    ? resolve(recipe.sysroot)
+    : resolve(root, ".build/wasi-libc", identity, "sysroot");
+  const directory = dirname(sysroot);
   const linker = resolve(sdk, "bin/clang");
   const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
   const cFlags: readonly string[] = wasiSjljCompileFlags;
@@ -175,40 +180,215 @@ const wasiSysrootOutputs = [
   "waffle-locks.o",
 ] as const;
 
-function hasSysrootOutputs(config: ReturnType<typeof wasiBuildConfiguration>): boolean {
-  return wasiSysrootOutputs.every((name) =>
-    existsSync(resolve(config.sysroot, "lib", wasiTarget, name)),
-  );
+function hasSysrootOutputs(sysroot: string): boolean {
+  return wasiSysrootOutputs.every((name) => existsSync(resolve(sysroot, "lib", wasiTarget, name)));
+}
+
+function resolvePhysicalPath(target: string): string {
+  let current = resolve(target);
+  const trailing: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    trailing.push(basename(current));
+    current = parent;
+  }
+  const base = existsSync(current) ? realpathSync(current) : current;
+  return trailing.length === 0 ? base : resolve(base, ...trailing.toReversed());
+}
+
+function isOwnedStagingName(entry: string, prefix: string): boolean {
+  if (!entry.startsWith(prefix)) return false;
+  const suffix = entry.slice(prefix.length);
+  const stem = suffix.endsWith(".lock") ? suffix.slice(0, -".lock".length) : suffix;
+  return /^waffle-\d+$/.test(stem);
+}
+
+function isStagingLockFree(lockPath: string): boolean {
+  if (!existsSync(lockPath)) return true;
+  const probe = spawnSync("flock", ["-n", lockPath, "true"], { stdio: "ignore" });
+  return probe.status === 0;
+}
+
+function cleanStagingEntry(cacheDir: string, entry: string): void {
+  if (entry.endsWith(".lock")) {
+    const lockPath = resolve(cacheDir, entry);
+    const dirPath = lockPath.slice(0, -".lock".length);
+    if (!existsSync(dirPath) && isStagingLockFree(lockPath)) rmSync(lockPath, { force: true });
+    return;
+  }
+  const stagingPath = resolve(cacheDir, entry);
+  const lockPath = `${stagingPath}.lock`;
+  if (!isStagingLockFree(lockPath)) return;
+  rmSync(stagingPath, { recursive: true, force: true });
+  rmSync(lockPath, { force: true });
+}
+
+function cleanStaleStaging(cacheDir: string, prefix: string): void {
+  if (!existsSync(cacheDir)) return;
+  for (const entry of readdirSync(cacheDir)) {
+    if (!isOwnedStagingName(entry, prefix)) continue;
+    cleanStagingEntry(cacheDir, entry);
+  }
+}
+
+function verifyAdjacentReceiptIfPresent(sysroot: string, identity: string): boolean {
+  const adjacentReceipt = resolve(dirname(sysroot), "recipe.sha256");
+  if (!existsSync(adjacentReceipt)) return false;
+  if (readFileSync(adjacentReceipt, "utf8") !== identity) {
+    throw new Error(`Incomplete patched libc cache: ${sysroot}`);
+  }
+  return true;
+}
+
+function verifyOverrideSysroot(sysroot: string, identity: string): void {
+  const innerReceipt = resolve(sysroot, "recipe.sha256");
+  const hasInner = existsSync(innerReceipt);
+  const hasAdjacent = verifyAdjacentReceiptIfPresent(sysroot, identity);
+  if (!hasInner && !hasAdjacent) {
+    throw new Error(`Unverified patched libc output: ${sysroot}`);
+  }
+  if (hasInner && readFileSync(innerReceipt, "utf8") !== identity) {
+    throw new Error(`Incomplete patched libc cache: ${sysroot}`);
+  }
+  if (!hasSysrootOutputs(sysroot)) {
+    throw new Error(`Incomplete patched libc cache: ${sysroot}`);
+  }
+}
+
+function usesCanonicalLayout(recipe: WasiBuildRecipe): boolean {
+  if (recipe.sysroot === undefined) return true;
+  const canonical = wasiBuildConfiguration({
+    root: recipe.root,
+    waffle: recipe.waffle,
+    env: recipe.env,
+  }).sysroot;
+  return resolvePhysicalPath(recipe.sysroot) === resolvePhysicalPath(canonical);
+}
+
+function buildIntoStaging(
+  root: string,
+  env: Environment,
+  sdk: string,
+  builder: string,
+  stagingLock: string,
+  stagingSysroot: string,
+  finalSysroot: string,
+): void {
+  execFileSync("flock", [stagingLock, "bash", builder, stagingSysroot], {
+    cwd: root,
+    env: { ...env, WASI_SDK_PATH: sdk },
+    stdio: "inherit",
+  });
+  if (!hasSysrootOutputs(stagingSysroot)) {
+    throw new Error(`Waffle did not produce patched WASI libc outputs: ${finalSysroot}`);
+  }
+}
+
+function prepareOverrideSysroot(
+  root: string,
+  env: Environment,
+  config: ReturnType<typeof wasiBuildConfiguration>,
+): void {
+  const parentDir = dirname(config.sysroot);
+  const prefix = `${basename(config.sysroot)}.staging.`;
+  if (existsSync(config.sysroot)) {
+    verifyOverrideSysroot(config.sysroot, config.identity);
+    cleanStaleStaging(parentDir, prefix);
+    return;
+  }
+  // Reject a mismatched adjacent receipt before building, matching the warm verification contract.
+  verifyAdjacentReceiptIfPresent(config.sysroot, config.identity);
+  mkdirSync(parentDir, { recursive: true });
+  cleanStaleStaging(parentDir, prefix);
+  const stagingSysroot = resolve(parentDir, `${prefix}waffle-${process.pid}`);
+  const stagingLock = `${stagingSysroot}.lock`;
+  try {
+    buildIntoStaging(
+      root,
+      env,
+      config.sdk,
+      config.builder,
+      stagingLock,
+      stagingSysroot,
+      config.sysroot,
+    );
+    writeFileSync(resolve(stagingSysroot, "recipe.sha256"), config.identity);
+    renameSync(stagingSysroot, config.sysroot);
+  } finally {
+    rmSync(stagingSysroot, { recursive: true, force: true });
+    rmSync(stagingLock, { force: true });
+  }
 }
 
 function prepareSysroot(recipe: WasiBuildRecipe) {
   const root = resolve(recipe.root);
   const env = recipeEnvironment(recipe);
-  const config = wasiBuildConfiguration(recipe);
+  const canonical = usesCanonicalLayout(recipe);
+  const config = wasiBuildConfiguration(
+    canonical ? { root: recipe.root, waffle: recipe.waffle, env: recipe.env } : recipe,
+  );
+  if (!canonical) {
+    prepareOverrideSysroot(root, env, config);
+    return;
+  }
+  const cacheDir = dirname(config.directory);
+  const stagingPrefix = `${config.identity}.staging.`;
   const receipt = resolve(config.directory, "recipe.sha256");
   if (existsSync(receipt)) {
-    if (readFileSync(receipt, "utf8") !== config.identity || !hasSysrootOutputs(config)) {
+    if (readFileSync(receipt, "utf8") !== config.identity || !hasSysrootOutputs(config.sysroot)) {
       throw new Error(`Incomplete patched libc cache: ${config.directory}`);
     }
+    cleanStaleStaging(cacheDir, stagingPrefix);
     return;
   }
   // An output without our success receipt is never silently accepted or deleted.
-  if (existsSync(config.sysroot))
+  if (existsSync(config.sysroot) || existsSync(config.directory)) {
     throw new Error(`Unverified patched libc output: ${config.sysroot}`);
-  mkdirSync(config.directory, { recursive: true });
-  execFileSync("bash", [config.builder, config.sysroot], {
-    cwd: root,
-    env: { ...env, WASI_SDK_PATH: config.sdk },
-    stdio: "inherit",
-  });
-  if (!hasSysrootOutputs(config)) {
-    throw new Error(`Waffle did not produce patched WASI libc outputs: ${config.sysroot}`);
   }
-  writeFileSync(receipt, config.identity);
+  mkdirSync(cacheDir, { recursive: true });
+  cleanStaleStaging(cacheDir, stagingPrefix);
+  const stagingDir = resolve(cacheDir, `${stagingPrefix}waffle-${process.pid}`);
+  const stagingLock = `${stagingDir}.lock`;
+  const stagingSysroot = resolve(stagingDir, "sysroot");
+  try {
+    mkdirSync(stagingDir, { recursive: true });
+    buildIntoStaging(
+      root,
+      env,
+      config.sdk,
+      config.builder,
+      stagingLock,
+      stagingSysroot,
+      config.sysroot,
+    );
+    writeFileSync(resolve(stagingDir, "recipe.sha256"), config.identity);
+    renameSync(stagingDir, config.directory);
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
+    rmSync(stagingLock, { force: true });
+  }
 }
 
 export function wasiSysrootCommand(recipe: WasiBuildRecipe): [string, string[]] {
   const root = resolve(recipe.root);
+  if (!usesCanonicalLayout(recipe)) {
+    const sysroot = resolve(recipe.sysroot!);
+    const parent = dirname(sysroot);
+    mkdirSync(parent, { recursive: true });
+    return [
+      "flock",
+      [
+        resolve(parent, `${basename(sysroot)}.build.lock`),
+        process.execPath,
+        helper,
+        "--prepare",
+        root,
+        resolve(recipe.waffle),
+        sysroot,
+      ],
+    ];
+  }
   const cache = resolve(root, ".build/wasi-libc");
   mkdirSync(cache, { recursive: true });
   // Waffle requires a fresh output. flock serializes independent Cargo callers too;
@@ -509,7 +689,7 @@ function verifyPatchedScanner(path: string, sdk: string, names: Map<string, numb
   const disassembly = execFileSync(
     resolve(sdk, "bin/llvm-objdump"),
     [`--disassemble-symbols=${scanner}`, path],
-    { encoding: "utf8" },
+    { encoding: "utf8", timeout: 60_000 },
   );
   for (const syscall of ["__wasi_fd_prestat_get", "__wasi_fd_fdstat_get"]) {
     const index = names.get(syscall);
@@ -566,6 +746,7 @@ function verifyCappedMemory(path: string, bytes: Uint8Array) {
 function disassembleSymbol(path: string, sdk: string, symbol: string): string {
   return execFileSync(resolve(sdk, "bin/llvm-objdump"), [`--disassemble-symbols=${symbol}`, path], {
     encoding: "utf8",
+    timeout: 60_000,
   });
 }
 
@@ -862,10 +1043,11 @@ function cli(args: string[]) {
   if (args[0] === "--prepare") {
     const root = args[1];
     const waffle = args[2];
-    if (args.length !== 3 || root === undefined || waffle === undefined) {
+    const sysroot = args[3];
+    if ((args.length !== 3 && args.length !== 4) || root === undefined || waffle === undefined) {
       throw new Error("Internal sysroot builder arguments missing");
     }
-    prepareSysroot({ root, waffle });
+    prepareSysroot(sysroot === undefined ? { root, waffle } : { root, waffle, sysroot });
     return;
   }
   assert.ok(args.length > 0, "Pass final Wasm guest paths to inspect");

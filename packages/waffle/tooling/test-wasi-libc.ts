@@ -1,22 +1,16 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   stageProgram,
   verifyWasiGuest,
   waffleLibcProfileImports,
+  wasiBuildConfiguration,
   wasiSjljCompileFlags,
   wasiSjljLinkFlags,
+  wasiSysrootCommand,
 } from "../../../tools/program-build-tools.ts";
 import { optimizeProgram } from "../../../tools/program-optimize.ts";
 import {
@@ -31,12 +25,14 @@ import { GuestIO, guestFixture } from "./vfs-guest.ts";
 import { signalCases } from "../tests/signal-libc-runtime.ts";
 import {
   CommandCleanupError,
+  confirmsRetirement,
   type OwnedResult,
   runOwned,
   startOwned,
 } from "../scripts/owned-command.ts";
 
-const repo = dirname(dirname(fileURLToPath(import.meta.url)));
+const selfPath = fileURLToPath(import.meta.url);
+const repo = dirname(dirname(selfPath));
 const monorepoRoot = resolve(repo, "../..");
 const sdk = process.env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux";
 const defaultWasmOpt = resolve(monorepoRoot, ".build/binaryen-version_133/bin/wasm-opt");
@@ -44,16 +40,194 @@ const wasmOptExecutable =
   process.env.WASM_OPT ??
   (existsSync(defaultWasmOpt) ? defaultWasmOpt : "/work/cache/wasm-tools/binaryen/bin/wasm-opt");
 const scratch = process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp";
-const root = mkdtempSync(join(scratch, "waffle-preopen-test-"));
-const temporary = join(root, "tmp");
-mkdirSync(temporary);
+let root = "";
+let temporary = "";
+let fixtures = "";
 const controller = new AbortController();
-let safeToRemove = true;
-const interrupt = () => {
-  controller.abort();
-};
-process.on("SIGINT", interrupt);
-process.on("SIGTERM", interrupt);
+let safeToRemove = confirmsRetirement();
+
+interface BoundedState {
+  readonly tasks: readonly (() => Promise<void>)[];
+  readonly signal: AbortSignal;
+  readonly onFailure?: (error: unknown) => void;
+  next: number;
+  failed: boolean;
+}
+
+async function runBoundedWorker(state: BoundedState): Promise<void> {
+  while (!state.failed && !state.signal.aborted && state.next < state.tasks.length) {
+    const task = state.tasks[state.next++]!;
+    try {
+      await task();
+    } catch (error) {
+      state.failed = true;
+      state.onFailure?.(error);
+      throw error;
+    }
+  }
+}
+
+export async function runBounded(
+  tasks: readonly (() => Promise<void>)[],
+  concurrency: number,
+  signal: AbortSignal = controller.signal,
+  onFailure: (error: unknown) => void = () => controller.abort(),
+): Promise<void> {
+  signal.throwIfAborted();
+  if (tasks.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, tasks.length));
+  const state: BoundedState = { tasks, signal, onFailure, next: 0, failed: false };
+  const settled = await Promise.allSettled(
+    Array.from({ length: limit }, () => runBoundedWorker(state)),
+  );
+  let cleanupError: CommandCleanupError | undefined;
+  let firstError: unknown;
+  let hasError = false;
+  for (const item of settled) {
+    if (item.status === "fulfilled") continue;
+    if (item.reason instanceof CommandCleanupError) cleanupError ??= item.reason;
+    if (!hasError) {
+      hasError = true;
+      firstError = item.reason;
+    }
+  }
+  if (cleanupError) throw cleanupError;
+  if (hasError) throw firstError;
+  signal.throwIfAborted();
+}
+
+export async function runLibcPhases(options: {
+  readonly signal: AbortSignal;
+  readonly setup: () => Promise<void>;
+  readonly verify: () => Promise<void>;
+  readonly publishCache: () => Promise<void>;
+}): Promise<void> {
+  options.signal.throwIfAborted();
+  await options.setup();
+  options.signal.throwIfAborted();
+  await options.verify();
+  options.signal.throwIfAborted();
+  await options.publishCache();
+  options.signal.throwIfAborted();
+}
+
+export async function publishFixtureCacheStaged(options: {
+  readonly sourceDir: string;
+  readonly cacheDir: string;
+  readonly files: readonly string[];
+  readonly signal: AbortSignal;
+  readonly copyEntry?: (src: string, dst: string) => Promise<void>;
+}): Promise<void> {
+  options.signal.throwIfAborted();
+  const staging = `${options.cacheDir}.staging.${process.pid}`;
+  const copyFn = options.copyEntry ?? copyFile;
+  await rm(staging, { recursive: true, force: true });
+  await mkdir(staging, { recursive: true });
+  try {
+    for (const name of options.files) {
+      options.signal.throwIfAborted();
+      await copyFn(join(options.sourceDir, name), join(staging, name));
+    }
+    // Yield once so a queued SIGTERM/SIGINT delivered during the last copy is observed before rename.
+    await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+    options.signal.throwIfAborted();
+    await rename(staging, options.cacheDir);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
+
+type ToolOp =
+  | {
+      readonly kind: "optimize-command-cwd";
+      readonly source: string;
+      readonly destination: string;
+      readonly sdk: string;
+      readonly executable: string;
+    }
+  | {
+      readonly kind: "verify-posix-modes";
+      readonly root: string;
+      readonly sdk: string;
+    }
+  | {
+      readonly kind: "stage-command-cwd";
+      readonly early: string;
+      readonly invalid: string;
+      readonly plain: string;
+      readonly staged: string;
+      readonly sdk: string;
+      readonly executable: string;
+    }
+  | {
+      readonly kind: "verify-inventory";
+      readonly artifacts: readonly { readonly routeId: string; readonly wasmPath: string }[];
+      readonly sdk: string;
+    };
+
+function runToolOp(op: ToolOp): void {
+  if (op.kind === "optimize-command-cwd") {
+    optimizeProgram(
+      {
+        source: op.source,
+        destination: op.destination,
+        verify: (path) => verifyWasiGuest(path, { sdk: op.sdk, commandCwd: "shared" }),
+      },
+      { executable: op.executable },
+    );
+    return;
+  }
+  if (op.kind === "verify-posix-modes") {
+    const posixModesImports = Array.from(waffleLibcProfileImports, (name) => `runtime_fs.${name}`);
+    const posixModesContract = {
+      sdk: op.sdk,
+      commandCwd: "shared",
+      requiredImports: posixModesImports,
+    } as const;
+    verifyWasiGuest(join(op.root, "posix-modes.wasm"), posixModesContract);
+    verifyWasiGuest(join(op.root, "posix-modes-plain.wasm"), { sdk: op.sdk, commandCwd: "none" });
+    assert.throws(
+      () => verifyWasiGuest(join(op.root, "posix-modes.wasm"), { sdk: op.sdk, commandCwd: "none" }),
+      /must not import runtime_(proc|fs)\./,
+    );
+    const renamed = join(op.root, "posix-modes-renamed-import.wasm");
+    writeFileSync(
+      renamed,
+      renameImport(readFileSync(join(op.root, "posix-modes.wasm")), "runtime_fs", "umask", "umasq"),
+    );
+    try {
+      assert.throws(
+        () => verifyWasiGuest(renamed, posixModesContract),
+        /missing required import runtime_fs\.umask/,
+      );
+    } finally {
+      rmSync(renamed, { force: true });
+    }
+    return;
+  }
+  if (op.kind === "stage-command-cwd") {
+    const verification = { sdk: op.sdk, commandCwd: "shared" } as const;
+    const options = { optimizerExecutable: op.executable };
+    assert.throws(
+      () => stageProgram(op.early, op.invalid, verification, undefined, options),
+      /must run before __main_void/,
+    );
+    assert.ok(!existsSync(op.invalid), "invalid command startup was published");
+    stageProgram(op.plain, op.staged, verification, undefined, options);
+    return;
+  }
+  verifyLinkedInventoryArtifacts(op.artifacts, { sdk: op.sdk });
+}
+
+async function runOwnedToolOp(op: ToolOp): Promise<void> {
+  const result = await capture(
+    [process.execPath, selfPath, "--tool-op", JSON.stringify(op)],
+    repo,
+    120_000,
+  );
+  assertCompleted(result);
+}
+
 async function run(command: string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
   try {
     await runOwned(command, {
@@ -68,13 +242,13 @@ async function run(command: string[], env: NodeJS.ProcessEnv = process.env): Pro
 }
 /** Captured output under the same ownership: abort and deadline retire the command's whole
  * process tree, and unconfirmed retirement keeps scratch. */
-async function capture(command: string[]): Promise<OwnedResult> {
+async function capture(command: string[], cwd = repo, timeoutMs = 60_000): Promise<OwnedResult> {
   try {
     return await startOwned(command, {
-      cwd: repo,
+      cwd,
       signal: controller.signal,
       output: "pipe",
-      timeoutMs: 60_000,
+      timeoutMs,
       env: { ...process.env, TMPDIR: temporary, TMP: temporary, TEMP: temporary },
     }).result;
   } catch (error) {
@@ -99,174 +273,180 @@ const preopenVariants = [
   ["stock", true],
 ] as const;
 
+async function resolveSysroot(): Promise<string> {
+  const override = process.env.WASI_LIBC_SYSROOT_CACHE;
+  const recipe = override
+    ? { root: monorepoRoot, waffle: repo, sysroot: override, env: process.env }
+    : { root: monorepoRoot, waffle: repo, env: process.env };
+  const [command, args] = wasiSysrootCommand(recipe);
+  await run([command].concat(args));
+  return wasiBuildConfiguration(recipe).sysroot;
+}
+
 async function buildFixtures(): Promise<void> {
-  const sysroot = process.env.WASI_LIBC_SYSROOT_CACHE ?? join(root, "sysroot");
-  if (!existsSync(sysroot)) await run(["bash", join(repo, "scripts/build-wasi-libc.sh"), sysroot]);
+  const sysroot = await resolveSysroot();
   const commandCwdObject = join(sysroot, "lib/wasm32-wasip1/waffle-command-cwd.o");
   assert.ok(
     existsSync(commandCwdObject),
     `Missing shared command-cwd startup object: ${commandCwdObject}`,
   );
-  await run([
-    join(sdk, "bin/clang"),
-    "--target=wasm32-wasip1",
-    `--sysroot=${sysroot}`,
-    "-O2",
-    "-Wl,--max-memory=268435456",
-    join(repo, "tests/fixtures/preview1-socket.c"),
-    "-o",
-    join(root, "socket.wasm"),
-  ]);
-  for (const [flavor, start] of preopenVariants) {
-    const file = join(root, `${flavor}${start ? "-start" : ""}.wasm`);
-    const args = [
-      join(sdk, "bin/clang"),
-      "--target=wasm32-wasip1",
-      "-O2",
-      "-Wl,--initial-memory=262144",
-      "-Wl,--max-memory=16777216",
-      "-Wl,--export-memory",
-    ];
-    if (flavor === "patched") args.push(`--sysroot=${sysroot}`);
-    if (start) args.push("-Wl,--import-memory");
-    await run(args.concat([join(repo, "tests/fixtures/preopen-guest.c"), "-o", file]));
-    if (start)
-      writeFileSync(
-        file,
-        addStartSection(new Uint8Array(await Bun.file(file).arrayBuffer()), "early_preopens"),
-      );
-  }
-  await run([
-    join(sdk, "bin/clang"),
-    "--target=wasm32-wasip1",
-    "-O2",
-    join(repo, "tests/fixtures/wasi-command-guest.c"),
-    "-o",
-    join(root, "wasi-command-guest.wasm"),
-  ]);
-  // Final-link C and Rust command proofs opting into Waffle's shared CRT startup.
-  await run([
-    join(sdk, "bin/clang"),
-    "--target=wasm32-wasip1",
-    `--sysroot=${sysroot}`,
-    "-O2",
-    "-Wl,--max-memory=268435456",
-    join(repo, "tests/fixtures/command-cwd-guest.c"),
-    commandCwdObject,
-    "-o",
-    join(root, "command-cwd-c.wasm"),
-  ]);
-  await run([
-    process.env.RUSTC ?? "rustc",
-    "--edition=2024",
-    "--target=wasm32-wasip1",
-    "-O",
-    "-C",
-    "link-self-contained=no",
-    "-C",
-    "linker-flavor=gcc",
-    "-C",
-    `linker=${join(sdk, "bin/clang")}`,
-    "-C",
-    "link-arg=--target=wasm32-wasip1",
-    "-C",
-    `link-arg=--sysroot=${sysroot}`,
-    "-C",
-    "link-arg=-Wl,--max-memory=268435456",
-    "-C",
-    `link-arg=${commandCwdObject}`,
-    join(repo, "tests/fixtures/command-cwd-rust.rs"),
-    "-o",
-    join(root, "command-cwd-rust.wasm"),
-  ]);
-  // File modes, umask, identity and mkstemp: the same C source for Waffle and for Linux.
   const posixModes = join(repo, "tests/fixtures/posix-modes-guest.c");
-  await run([
-    join(sdk, "bin/clang"),
-    "--target=wasm32-wasip1",
-    `--sysroot=${sysroot}`,
-    "-O2",
-    "-Wall",
-    "-Werror",
-    "-Wl,--max-memory=268435456",
-    posixModes,
-    commandCwdObject,
-    "-o",
-    join(root, "posix-modes.wasm"),
-  ]);
-  await run([
-    process.env.CC ?? "cc",
-    "-O2",
-    "-Wall",
-    "-Werror",
-    posixModes,
-    "-o",
-    join(root, "posix-modes-native"),
-  ]);
-  // The same source linked without the Waffle profile stays stock Preview 1.
-  await run([
-    join(sdk, "bin/clang"),
-    "--target=wasm32-wasip1",
-    `--sysroot=${sysroot}`,
-    "-O2",
-    "-Wall",
-    "-Werror",
-    "-DPOSIX_MODES_PLAIN",
-    "-Wl,--max-memory=268435456",
-    posixModes,
-    "-o",
-    join(root, "posix-modes-plain.wasm"),
-  ]);
-  // The program calls every profile hook, so its link must keep every profile import.
-  const posixModesImports = Array.from(waffleLibcProfileImports, (name) => `runtime_fs.${name}`);
-  const posixModesContract = {
-    sdk,
-    commandCwd: "shared",
-    requiredImports: posixModesImports,
-  } as const;
-  verifyWasiGuest(join(root, "posix-modes.wasm"), posixModesContract);
-  verifyWasiGuest(join(root, "posix-modes-plain.wasm"), { sdk, commandCwd: "none" });
-  assert.throws(
-    () => verifyWasiGuest(join(root, "posix-modes.wasm"), { sdk, commandCwd: "none" }),
-    /must not import runtime_(proc|fs)\./,
-  );
-  const renamed = join(root, "posix-modes-renamed-import.wasm");
-  writeFileSync(
-    renamed,
-    renameImport(readFileSync(join(root, "posix-modes.wasm")), "runtime_fs", "umask", "umasq"),
-  );
-  assert.throws(
-    () => verifyWasiGuest(renamed, posixModesContract),
-    /missing required import runtime_fs\.umask/,
-  );
-  rmSync(renamed);
-  await buildProcessFixtures(sysroot, commandCwdObject);
-  await proveCommandStaging(sysroot, commandCwdObject);
-  await buildNativeComparedFixtures(sysroot, commandCwdObject);
-  await buildSplitLtoSjljFixtures(sysroot);
-  // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
-  await run([
-    join(sdk, "bin/clang"),
-    "--target=wasm32-wasip1",
-    `--sysroot=${sysroot}`,
-    "-mexec-model=reactor",
-    "-O2",
-    "-Wl,--max-memory=268435456",
-    join(repo, "tests/fixtures/reactor-cwd-guest.c"),
-    "-o",
-    join(root, "reactor-cwd.wasm"),
-  ]);
-  await buildSignalFixtures(sysroot, commandCwdObject);
-  for (const name of ["command-cwd-c", "command-cwd-rust"]) {
-    optimizeProgram(
-      {
-        source: join(root, `${name}.wasm`),
-        destination: join(root, `${name}-opt.wasm`),
-        verify: (path) => verifyWasiGuest(path, { sdk, commandCwd: "shared" }),
+  const preopenTasks: (() => Promise<void>)[] = preopenVariants.map(
+    ([flavor, start]) =>
+      async () => {
+        const file = join(root, `${flavor}${start ? "-start" : ""}.wasm`);
+        const args = [
+          join(sdk, "bin/clang"),
+          "--target=wasm32-wasip1",
+          "-O2",
+          "-Wl,--initial-memory=262144",
+          "-Wl,--max-memory=16777216",
+          "-Wl,--export-memory",
+        ];
+        if (flavor === "patched") args.push(`--sysroot=${sysroot}`);
+        if (start) args.push("-Wl,--import-memory");
+        await run(args.concat([join(repo, "tests/fixtures/preopen-guest.c"), "-o", file]));
+        if (start) {
+          writeFileSync(
+            file,
+            addStartSection(new Uint8Array(await Bun.file(file).arrayBuffer()), "early_preopens"),
+          );
+        }
       },
-      { executable: wasmOptExecutable },
-    );
-  }
+  );
+  const compileTasks: (() => Promise<void>)[] = [
+    () =>
+      run([
+        join(sdk, "bin/clang"),
+        "--target=wasm32-wasip1",
+        `--sysroot=${sysroot}`,
+        "-O2",
+        "-Wl,--max-memory=268435456",
+        join(repo, "tests/fixtures/preview1-socket.c"),
+        "-o",
+        join(root, "socket.wasm"),
+      ]),
+    ...preopenTasks,
+    () =>
+      run([
+        join(sdk, "bin/clang"),
+        "--target=wasm32-wasip1",
+        "-O2",
+        join(repo, "tests/fixtures/wasi-command-guest.c"),
+        "-o",
+        join(root, "wasi-command-guest.wasm"),
+      ]),
+    async () => {
+      await run([
+        join(sdk, "bin/clang"),
+        "--target=wasm32-wasip1",
+        `--sysroot=${sysroot}`,
+        "-O2",
+        "-Wl,--max-memory=268435456",
+        join(repo, "tests/fixtures/command-cwd-guest.c"),
+        commandCwdObject,
+        "-o",
+        join(root, "command-cwd-c.wasm"),
+      ]);
+      await runOwnedToolOp({
+        kind: "optimize-command-cwd",
+        source: join(root, "command-cwd-c.wasm"),
+        destination: join(root, "command-cwd-c-opt.wasm"),
+        sdk,
+        executable: wasmOptExecutable,
+      });
+    },
+    async () => {
+      await run([
+        process.env.RUSTC ?? "rustc",
+        "--edition=2024",
+        "--target=wasm32-wasip1",
+        "-O",
+        "-C",
+        "link-self-contained=no",
+        "-C",
+        "linker-flavor=gcc",
+        "-C",
+        `linker=${join(sdk, "bin/clang")}`,
+        "-C",
+        "link-arg=--target=wasm32-wasip1",
+        "-C",
+        `link-arg=--sysroot=${sysroot}`,
+        "-C",
+        "link-arg=-Wl,--max-memory=268435456",
+        "-C",
+        `link-arg=${commandCwdObject}`,
+        join(repo, "tests/fixtures/command-cwd-rust.rs"),
+        "-o",
+        join(root, "command-cwd-rust.wasm"),
+      ]);
+      await runOwnedToolOp({
+        kind: "optimize-command-cwd",
+        source: join(root, "command-cwd-rust.wasm"),
+        destination: join(root, "command-cwd-rust-opt.wasm"),
+        sdk,
+        executable: wasmOptExecutable,
+      });
+    },
+    () =>
+      run([
+        join(sdk, "bin/clang"),
+        "--target=wasm32-wasip1",
+        `--sysroot=${sysroot}`,
+        "-O2",
+        "-Wall",
+        "-Werror",
+        "-Wl,--max-memory=268435456",
+        posixModes,
+        commandCwdObject,
+        "-o",
+        join(root, "posix-modes.wasm"),
+      ]),
+    () =>
+      run([
+        process.env.CC ?? "cc",
+        "-O2",
+        "-Wall",
+        "-Werror",
+        posixModes,
+        "-o",
+        join(root, "posix-modes-native"),
+      ]),
+    () =>
+      run([
+        join(sdk, "bin/clang"),
+        "--target=wasm32-wasip1",
+        `--sysroot=${sysroot}`,
+        "-O2",
+        "-Wall",
+        "-Werror",
+        "-DPOSIX_MODES_PLAIN",
+        "-Wl,--max-memory=268435456",
+        posixModes,
+        "-o",
+        join(root, "posix-modes-plain.wasm"),
+      ]),
+    () =>
+      run([
+        join(sdk, "bin/clang"),
+        "--target=wasm32-wasip1",
+        `--sysroot=${sysroot}`,
+        "-mexec-model=reactor",
+        "-O2",
+        "-Wl,--max-memory=268435456",
+        join(repo, "tests/fixtures/reactor-cwd-guest.c"),
+        "-o",
+        join(root, "reactor-cwd.wasm"),
+      ]),
+    () => buildProcessFixtures(sysroot, commandCwdObject),
+    () => proveCommandStaging(sysroot, commandCwdObject),
+    () => buildNativeComparedFixtures(sysroot, commandCwdObject),
+    () => buildSplitLtoSjljFixtures(sysroot),
+    () => buildSignalFixtures(sysroot, commandCwdObject),
+  ];
+  await runBounded(compileTasks, 6);
+  // The program calls every profile hook, so its link must keep every profile import.
+  await runOwnedToolOp({ kind: "verify-posix-modes", root, sdk });
 }
 
 /** A copy of BYTES whose one `module.name` import is renamed to a name of the same length. */
@@ -583,21 +763,20 @@ async function verifySplitLtoSjljFixtures(): Promise<void> {
 
 /** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
  * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
-async function runNativeComparedFixtures(): Promise<void> {
+async function runNativeComparedOracles(): Promise<void> {
   const compared = (nativeComparedFixtures as readonly string[]).concat([sjljFixture]);
   for (const name of compared) {
     const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8");
     const cwd = mkdtempSync(join(root, `${name}-native-`));
-    const native = spawnSync(join(fixtures, `${name}-native`), {
-      cwd,
-      encoding: "utf8",
-      timeout: 60_000,
-    });
-    assert.ifError(native.error);
-    assert.equal(native.status, 0, native.stderr);
+    const native = await capture([join(fixtures, `${name}-native`)], cwd);
+    assertCompleted(native);
     assert.equal(native.stderr, "");
     assert.equal(native.stdout, expected);
   }
+}
+
+async function runLibcFixtureBrowserRunner(): Promise<void> {
+  const compared = (nativeComparedFixtures as readonly string[]).concat([sjljFixture]);
   await run(
     ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
       ["--fixture", "libc-process"],
@@ -634,10 +813,8 @@ async function buildSignalFixtures(sysroot: string, commandCwdObject: string): P
     "-D_WASI_EMULATED_SIGNAL -lwasi-emulated-signal changed the signal guest",
   );
   const archive = join(sysroot, "lib/wasm32-wasip1/libwasi-emulated-signal.a");
-  const symbols = spawnSync(join(sdk, "bin/llvm-nm"), ["--format=just-symbols", archive], {
-    encoding: "utf8",
-  });
-  assert.equal(symbols.status, 0, symbols.stderr);
+  const symbols = await capture([join(sdk, "bin/llvm-nm"), "--format=just-symbols", archive]);
+  assertCompleted(symbols);
   const defined = symbols.stdout.split("\n").filter((line) => line && !line.endsWith(":"));
   assert.deepEqual(defined, [], `${archive} must stay empty`);
   await run(
@@ -674,15 +851,12 @@ async function runNativeSignalCases(): Promise<void> {
 
 // A second SIGUSR1 sent between libc's dequeue and its SA_RESETHAND handler waits for the
 // handler's mask: the handler runs, then restoring the mask ends the process.
-function runSteppedResetHandler(path: string): void {
+async function runSteppedResetHandler(path: string): Promise<void> {
   const host = join(repo, "tests/fixtures/signal-step-host.ts");
-  const result = spawnSync("node", ["--disable-warning=ExperimentalWarning", host, path], {
-    encoding: "utf8",
-    timeout: 30_000,
-  });
-  if (result.error) throw result.error;
+  const result = await capture(["node", "--disable-warning=ExperimentalWarning", host, path]);
+  assert.equal(result.stopped, false, `stepped reset stopped before completion\n${result.stderr}`);
   assert.deepEqual(
-    { stdout: result.stdout, status: result.status },
+    { stdout: result.stdout, status: result.exitCode },
     { stdout: "handler\n", status: 128 + 10 },
     result.stderr,
   );
@@ -711,38 +885,35 @@ async function proveCommandStaging(sysroot: string, commandCwdObject: string) {
     join(repo, "tests/fixtures/command-cwd-guest.c"),
     commandCwdObject,
   ];
-  const verification = { sdk, commandCwd: "shared" } as const;
-  const options = { optimizerExecutable: wasmOptExecutable };
   const early = join(root, "command-cwd-early-main.wasm");
   const invalid = join(root, "command-cwd-early-main-staged.wasm");
   await run(common.concat(["-nostartfiles", "-DWAFFLE_TEST_EARLY_MAIN", "-o", early]));
-  assert.throws(
-    () => stageProgram(early, invalid, verification, undefined, options),
-    /must run before __main_void/,
-  );
-  assert.ok(!existsSync(invalid), "invalid command startup was published");
-
   const plain = join(root, "command-cwd-plain-main.wasm");
   const staged = join(root, "command-cwd-plain-main-staged.wasm");
   await run(common.concat(["-DWAFFLE_TEST_PLAIN_MAIN", "-o", plain]));
-  stageProgram(plain, staged, verification, undefined, options);
-  const runner = resolve(monorepoRoot, "tools/program-wasi-command.ts");
-  const result = spawnSync("node", [runner, "--cwd", "/next", "--", staged], {
-    encoding: "utf8",
-    timeout: 10_000,
+  await runOwnedToolOp({
+    kind: "stage-command-cwd",
+    early,
+    invalid,
+    plain,
+    staged,
+    sdk,
+    executable: wasmOptExecutable,
   });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
+  const runner = resolve(monorepoRoot, "tools/program-wasi-command.ts");
+  const result = await capture(["node", runner, "--cwd", "/next", "--", staged]);
+  assertCompleted(result);
   assert.equal(result.stdout, "/next\n");
 }
 
 async function runVfsStockRouteProof(vfsWasmPath: string): Promise<void> {
   const bytes = guestFixture();
   writeFileSync(vfsWasmPath, bytes);
-  verifyLinkedInventoryArtifacts(
-    [{ routeId: "waffle-vfs-benchmark-guest", wasmPath: vfsWasmPath }],
-    { sdk },
-  );
+  await runOwnedToolOp({
+    kind: "verify-inventory",
+    artifacts: [{ routeId: "waffle-vfs-benchmark-guest", wasmPath: vfsWasmPath }],
+    sdk,
+  });
   const io = new GuestIO(new MemFS(), new WebAssembly.Module(bytes));
   try {
     await io.mkdir("/bench");
@@ -757,9 +928,15 @@ async function runVfsStockRouteProof(vfsWasmPath: string): Promise<void> {
   }
 }
 
-function runCommandHarnessProof(wasmPath: string, preopenRoot: string, cwd: string, pwd?: string) {
+async function runCommandHarnessProof(
+  wasmPath: string,
+  preopenRoot: string,
+  cwd: string,
+  pwd?: string,
+): Promise<void> {
   const runner = resolve(monorepoRoot, "tools/program-wasi-command.ts");
   const args = [
+    "node",
     "--disable-warning=ExperimentalWarning",
     runner,
     "--cwd",
@@ -769,9 +946,8 @@ function runCommandHarnessProof(wasmPath: string, preopenRoot: string, cwd: stri
   ];
   if (pwd !== undefined) args.push("--env", `PWD=${pwd}`);
   args.push("--", wasmPath);
-  const result = spawnSync("node", args, { encoding: "utf8", timeout: 30_000 });
-  if (result.error) throw result.error;
-  assert.equal(result.status, 0, `${wasmPath} failed: ${result.stderr}`);
+  const result = await capture(args);
+  assertCompleted(result);
   const expectedPwd = pwd ?? "<unset>";
   assert.equal(
     result.stdout,
@@ -779,44 +955,105 @@ function runCommandHarnessProof(wasmPath: string, preopenRoot: string, cwd: stri
   );
 }
 
-const cache = process.env.WASI_LIBC_FIXTURE_CACHE;
-const fixtures = cache && existsSync(cache) ? cache : root;
-const fixtureNames = [
-  "patched.wasm",
-  "patched-start.wasm",
-  "stock.wasm",
-  "stock-start.wasm",
-  "socket.wasm",
-  "wasi-command-guest.wasm",
+const commandCwdGuests = [
   "command-cwd-c.wasm",
   "command-cwd-c-opt.wasm",
   "command-cwd-rust.wasm",
   "command-cwd-rust-opt.wasm",
-  "reactor-cwd.wasm",
-  "posix-modes.wasm",
-  "posix-modes-native",
-  "posix-modes-plain.wasm",
-  "signal-guest.wasm",
-  "abort-guest.wasm",
-  "abort-command.wasm",
-  "libc-process.wasm",
-  "libc-process-native",
-  "libc-cloexec-stock.wasm",
-  "kill-only.wasm",
-  "kill-only-reordered.wasm",
-  "kill-only-cwd.wasm",
-  sjljLegacyArtifact,
-].concat(
-  (nativeComparedFixtures as readonly string[])
-    .concat([sjljFixture])
-    .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
-);
-try {
+] as const;
+
+async function verifyCommandHarnessGuests(): Promise<void> {
+  for (const guest of commandCwdGuests) {
+    await runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", undefined);
+    await runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", "/forged");
+  }
+}
+
+async function runHostVerification(): Promise<void> {
+  await runVfsStockRouteProof(join(root, "vfs-guest.wasm"));
+  const tasks: (() => Promise<void>)[] = [
+    () =>
+      run(
+        [
+          "bun",
+          "test",
+          "./tests/wasi-libc.test.ts",
+          "./tests/preview1-socket-libc.test.ts",
+          "./tests/signal-libc.test.ts",
+          "./tests/posix-modes-libc.test.ts",
+        ],
+        { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
+      ),
+    () => runNativeSignalCases(),
+    () => runSteppedResetHandler(join(fixtures, "signal-guest.wasm")),
+    () => runAbortGuest(join(fixtures, "abort-guest.wasm")),
+    () =>
+      run([
+        process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
+        "run",
+        "--dir",
+        `${root}::/`,
+        join(fixtures, "patched.wasm"),
+      ]),
+    () =>
+      // A second stock host proves that the patch adds no Waffle-only import requirement.
+      run([
+        "node",
+        "--disable-warning=ExperimentalWarning",
+        join(repo, "tests/fixtures/preopen-node-host.ts"),
+        join(fixtures, "patched.wasm"),
+        root,
+      ]),
+    () =>
+      run([
+        "node",
+        "--disable-warning=ExperimentalWarning",
+        join(repo, "tests/fixtures/wasi-command-host.ts"),
+        join(fixtures, "wasi-command-guest.wasm"),
+        root,
+      ]),
+    () => runProcessFixtures(),
+    () => verifySplitLtoSjljFixtures(),
+    () => runNativeComparedOracles(),
+    verifyCommandHarnessGuests,
+  ];
+  await runBounded(tasks, 4);
+}
+
+async function runVerificationPhase(): Promise<void> {
+  await runBounded(
+    [
+      runHostVerification,
+      () =>
+        run(["bun", "tests/signal-libc-browser-runner.ts", "chromium", "firefox", "webkit"], {
+          ...process.env,
+          WAFFLE_LIBC_FIXTURES: fixtures,
+          WASI_LIBC_SCRATCH_ROOT: scratch,
+        }),
+      () =>
+        run(
+          [
+            "bun",
+            join(repo, "tests/posix-modes-browser-runner.ts"),
+            "chromium",
+            "firefox",
+            "webkit",
+          ],
+          { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, STORAGE_SCRATCH_ROOT: scratch },
+        ),
+      runLibcFixtureBrowserRunner,
+    ],
+    4,
+  );
+}
+
+async function runSetupPhase(): Promise<void> {
   verifyWasiCommandStartupInventory(monorepoRoot);
   if (fixtures === root) await buildFixtures();
   else console.log(`Using cached wasi-libc fixtures: ${fixtures}`);
-  verifyLinkedInventoryArtifacts(
-    [
+  await runOwnedToolOp({
+    kind: "verify-inventory",
+    artifacts: [
       { routeId: "waffle-proof-c-command-cwd", wasmPath: join(fixtures, "command-cwd-c.wasm") },
       { routeId: "waffle-proof-c-command-cwd", wasmPath: join(fixtures, "command-cwd-c-opt.wasm") },
       {
@@ -845,79 +1082,86 @@ try {
       { routeId: "waffle-abort-guest", wasmPath: join(fixtures, "abort-guest.wasm") },
       { routeId: "waffle-abort-command", wasmPath: join(fixtures, "abort-command.wasm") },
     ],
-    { sdk },
-  );
-  await runVfsStockRouteProof(join(root, "vfs-guest.wasm"));
-  await run(
-    [
-      "bun",
-      "test",
-      "./tests/wasi-libc.test.ts",
-      "./tests/preview1-socket-libc.test.ts",
-      "./tests/signal-libc.test.ts",
-      "./tests/posix-modes-libc.test.ts",
-    ],
-    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
-  );
-  await runNativeSignalCases();
-  runSteppedResetHandler(join(fixtures, "signal-guest.wasm"));
-  await runAbortGuest(join(fixtures, "abort-guest.wasm"));
-  await run(["bun", "tests/signal-libc-browser-runner.ts", "chromium", "firefox", "webkit"], {
-    ...process.env,
-    WAFFLE_LIBC_FIXTURES: fixtures,
-    WASI_LIBC_SCRATCH_ROOT: scratch,
+    sdk,
   });
+  // Populate shared scratch fixture files before starting parallel verification readers.
   writeFileSync(join(root, "fixture"), "fixture");
   writeFileSync(join(root, "rel.txt"), "root-decoy");
   mkdirSync(join(root, "forged"), { recursive: true });
   writeFileSync(join(root, "forged/rel.txt"), "forged-decoy");
   mkdirSync(join(root, "workspace/深"), { recursive: true });
   writeFileSync(join(root, "workspace/深/rel.txt"), "deep-node");
-  await run([
-    process.env.WASMTIME ?? "/work/cache/wasm-tools/wasmtime/wasmtime",
-    "run",
-    "--dir",
-    `${root}::/`,
-    join(fixtures, "patched.wasm"),
-  ]);
-  // A second stock host proves that the patch adds no Waffle-only import requirement.
-  await run([
-    "node",
-    "--disable-warning=ExperimentalWarning",
-    join(repo, "tests/fixtures/preopen-node-host.ts"),
-    join(fixtures, "patched.wasm"),
-    root,
-  ]);
-  await run([
-    "node",
-    "--disable-warning=ExperimentalWarning",
-    join(repo, "tests/fixtures/wasi-command-host.ts"),
-    join(fixtures, "wasi-command-guest.wasm"),
-    root,
-  ]);
-  await runProcessFixtures();
-  await run(
-    ["bun", join(repo, "tests/posix-modes-browser-runner.ts"), "chromium", "firefox", "webkit"],
-    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, STORAGE_SCRATCH_ROOT: scratch },
-  );
-  await verifySplitLtoSjljFixtures();
-  for (const guest of [
+}
+
+async function runMain(): Promise<void> {
+  root = mkdtempSync(join(scratch, "waffle-preopen-test-"));
+  temporary = join(root, "tmp");
+  mkdirSync(temporary);
+  const interrupt = () => {
+    controller.abort(new Error("wasi-libc run interrupted"));
+  };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
+
+  const cache = process.env.WASI_LIBC_FIXTURE_CACHE;
+  fixtures = cache && existsSync(cache) ? cache : root;
+  const fixtureNames = [
+    "patched.wasm",
+    "patched-start.wasm",
+    "stock.wasm",
+    "stock-start.wasm",
+    "socket.wasm",
+    "wasi-command-guest.wasm",
     "command-cwd-c.wasm",
     "command-cwd-c-opt.wasm",
     "command-cwd-rust.wasm",
     "command-cwd-rust-opt.wasm",
-  ]) {
-    runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", undefined);
-    runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", "/forged");
+    "reactor-cwd.wasm",
+    "posix-modes.wasm",
+    "posix-modes-native",
+    "posix-modes-plain.wasm",
+    "signal-guest.wasm",
+    "abort-guest.wasm",
+    "abort-command.wasm",
+    "libc-process.wasm",
+    "libc-process-native",
+    "libc-cloexec-stock.wasm",
+    "kill-only.wasm",
+    "kill-only-reordered.wasm",
+    "kill-only-cwd.wasm",
+    sjljLegacyArtifact,
+  ].concat(
+    (nativeComparedFixtures as readonly string[])
+      .concat([sjljFixture])
+      .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
+  );
+  try {
+    await runLibcPhases({
+      signal: controller.signal,
+      setup: runSetupPhase,
+      verify: runVerificationPhase,
+      publishCache: async () => {
+        if (!cache || fixtures !== root) return;
+        await publishFixtureCacheStaged({
+          sourceDir: root,
+          cacheDir: cache,
+          files: fixtureNames,
+          signal: controller.signal,
+        });
+      },
+    });
+  } finally {
+    process.removeListener("SIGINT", interrupt);
+    process.removeListener("SIGTERM", interrupt);
+    if (safeToRemove) rmSync(root, { recursive: true, force: true });
+    else console.error(`Cleanup did not finish; retained scratch: ${root}`);
   }
-  await runNativeComparedFixtures();
-  if (cache && fixtures === root) {
-    mkdirSync(cache);
-    for (const name of fixtureNames) copyFileSync(join(root, name), join(cache, name));
+}
+
+if (import.meta.main) {
+  if (process.argv[2] === "--tool-op") {
+    runToolOp(JSON.parse(process.argv[3]!) as ToolOp);
+  } else {
+    await runMain();
   }
-} finally {
-  process.removeListener("SIGINT", interrupt);
-  process.removeListener("SIGTERM", interrupt);
-  if (safeToRemove) rmSync(root, { recursive: true, force: true });
-  else console.error(`Cleanup did not finish; retained scratch: ${root}`);
 }
