@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { MAX_RECORD } from "../browser/net/protocol.js";
 import { CAPACITY, createRing, RingReader, RingWriter } from "../browser/net/ring.js";
+import { atomicsWaitAsync, hasAtomicsWaitAsync } from "../proc/intrinsics/host.js";
 
 const WRITE = 1;
 const READ = 2;
@@ -16,25 +17,19 @@ function invokeCapturedTimer(callback: unknown): void {
 
 function fixture(mode: Mode) {
   const sab = createRing();
-  const writer = new RingWriter(sab);
-  const reader = new RingReader(sab);
   const cells = new Int32Array(sab, 0, 8);
-  const descriptor = Object.getOwnPropertyDescriptor(Atomics, "waitAsync");
-  const nativeWaitAsync: unknown = Reflect.get(Atomics, "waitAsync");
-  if (typeof nativeWaitAsync !== "function") throw new Error("Native waitAsync is required");
+  if (!hasAtomicsWaitAsync) throw new Error("Native waitAsync is required");
   let waits = 0;
   const waitWithoutTimeout = (word: Int32Array, index: number, seen: number) => {
     waits++;
-    return nativeWaitAsync(word, index, seen, Infinity);
+    return atomicsWaitAsync(word, index, seen, Infinity);
   };
+  const waitImpl = mode === "waitAsync" ? waitWithoutTimeout : null;
+  const writer = new RingWriter(sab, waitImpl);
+  const reader = new RingReader(sab, waitImpl);
   const timerHandle = setTimeout(() => {}, 2_147_483_647);
   timerHandle.unref();
   const timer = spyOn(globalThis, "setTimeout").mockReturnValue(timerHandle);
-  Object.defineProperty(Atomics, "waitAsync", {
-    configurable: true,
-    writable: true,
-    value: mode === "waitAsync" ? waitWithoutTimeout : undefined,
-  });
   let releasedTimers = 0;
   const releaseTimers = () => {
     const scheduled = timer.mock.calls.slice(releasedTimers);
@@ -54,8 +49,6 @@ function fixture(mode: Mode) {
       releaseTimers();
       timer.mockRestore();
       clearTimeout(timerHandle);
-      if (descriptor) Object.defineProperty(Atomics, "waitAsync", descriptor);
-      else Reflect.deleteProperty(Atomics, "waitAsync");
     },
   };
 }

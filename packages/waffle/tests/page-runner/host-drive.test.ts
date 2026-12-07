@@ -8,12 +8,13 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { ownedDatabase } from "../../testing/page-runner/storage-policy.js";
-import { HostDrive } from "../../testing/page-runner/host-drive.js";
+import { HostDrive, type HostRun } from "../../testing/page-runner/host-drive.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { Collector } from "../../testing/page-runner/collector.js";
 import { FakeDriver } from "./fake-driver.js";
 import type { Observation } from "../../testing/page-runner/ordered-reporter.js";
 import {
+  probeDocument,
   runPageSuite,
   runPageSuiteWith,
   type SuiteAdapter,
@@ -345,8 +346,8 @@ test("callback and command registration survives synchronous throw", async () =>
   expect(await consumers.join(30)).toBe(true);
 });
 
-function unitDrive(limits: Budgets = budgets) {
-  const c = new Collector("r", ["host"], ["host"], { listIds: () => ["host"], check() {} });
+function unitDrive(limits: Budgets = budgets, now = () => performance.now()) {
+  const c = new Collector("r", ["host"], ["host"], { listIds: () => ["host"], check() {} }, now);
   const state = c.expect(
     { id: "host", role: "case", caseIds: ["host"], execution: "host" },
     "token",
@@ -358,7 +359,22 @@ function unitDrive(limits: Budgets = budgets) {
   send({ kind: "hello", token: "token", group: "host" });
   send({ kind: "case-ready", caseId: "host" });
   const d = new HostDriver(),
-    consumers = new HostConsumers();
+    consumers = new HostConsumers(),
+    run = new AbortController();
+  const hostRun: HostRun = {
+    decide: () => {
+      if (c.terminal) return c.terminal.kind;
+      c.terminate("run-timeout", "run-timeout");
+      c.fail("run-timeout", "Absolute run deadline");
+      run.abort("run-timeout");
+      return "run-timeout";
+    },
+    conclude: (kind, reason = new Error(kind)) => c.terminate(kind, reason).kind,
+    every: (ms, tick) => {
+      const interval = setInterval(tick, ms);
+      return () => clearInterval(interval);
+    },
+  };
   return {
     c,
     state,
@@ -372,7 +388,11 @@ function unitDrive(limits: Budgets = budgets) {
       consumers,
       limits,
       performance.now(),
-      new AbortController().signal,
+      run.signal,
+      undefined,
+      undefined,
+      undefined,
+      hostRun,
     ),
   };
 }
@@ -1026,6 +1046,68 @@ test("a run deadline that passes during a dispatched keypress records no command
       now.mockRestore();
     }
   }));
+/**
+ * When a keypress timer capped by the absolute run deadline fires before the watchdog ticks, the
+ * run records only `run-timeout` with confirmed driver cleanup. A shorter operation deadline that
+ * fires before the run deadline still records a `host-command` timeout.
+ */
+for (const kind of ["run-capped", "operation-only"] as const)
+  test(`a keypress timer expiry (${kind}) attributes the deadline without misclassifying the run`, () =>
+    fixture(async (root) => {
+      const clock = { now: 100 };
+      const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+      const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+      const expectedMs = kind === "run-capped" ? 5_000 : 1_000;
+      const controlled = new AbortController();
+      let captured = false;
+      const timeoutSpy = spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+        if (!captured && ms === expectedMs) {
+          captured = true;
+          return controlled.signal;
+        }
+        return realTimeout(ms);
+      });
+      const host = new SteppedHost(),
+        d = new HostDriver();
+      d.press = async (_key, control) => {
+        await control.dispatch(async () => {
+          clock.now += expectedMs + 1;
+          controlled.abort(new DOMException("The operation timed out.", "TimeoutError"));
+          control.signal.throwIfAborted();
+        });
+      };
+      const a = adapter(async (hostCase) => {
+        await hostCase.press("Enter");
+        return true;
+      });
+      a.budgets = () => ({
+        ...budgets,
+        run: 5_000,
+        case: 10_000,
+        caseDocument: 10_000,
+        group: 10_000,
+        heartbeat: 10_000,
+        ...(kind === "operation-only" ? { operation: 1_000 } : {}),
+      });
+      try {
+        const result = await runPageSuiteWith(a, () => d, options(root), host);
+        expect(captured).toBe(true);
+        expect(result.cleanup.session.status).toBe("confirmed");
+        if (kind === "run-capped") {
+          expect(failureList(result)).toEqual([
+            { category: "run-timeout", detail: "Absolute run deadline" },
+            { category: "host", detail: "run-timeout" },
+          ]);
+          expect(d.uncertain).toBe(false);
+        } else {
+          expect(result.failures.some((failure) => failure.category === "host-command")).toBe(true);
+          expect(result.failures.some((failure) => failure.category === "run-timeout")).toBe(false);
+        }
+      } finally {
+        timeoutSpy.mockRestore();
+        now.mockRestore();
+      }
+    }));
 /**
  * The page's heartbeat expires inside a host callback and the case monitor sees it first; later
  * the run deadline passes too and every poller ticks. The heartbeat is the run's one outcome: no
@@ -1699,8 +1781,11 @@ test(
   }),
 );
 
-function keyUnit(limits: Budgets = { ...budgets, case: 500, teardown: 30 }) {
-  const f = unitDrive(limits);
+function keyUnit(
+  limits: Budgets = { ...budgets, case: 500, teardown: 30 },
+  now = () => performance.now(),
+) {
+  const f = unitDrive(limits, now);
   f.d.config = { run: "r", token: "token", caseId: "host", role: "case", execution: "host" };
   f.d.currentURL = "http://fixture/";
   f.d.currentDoc = "doc";
@@ -1728,6 +1813,213 @@ async function keyBody(
     await f.host.drive(callback);
   } catch {}
 }
+/** Admits a peer document that has not said hello, as `openPeer` does before navigation. */
+function silentPeer(f: ReturnType<typeof keyUnit>) {
+  const transition = f.c.prepareTransition(f.state, "create", performance.now() + 15_000);
+  f.send({ kind: "transition-ready", transitionId: transition.id });
+  f.c.executeTransition(transition, f.state.messages.length - 1);
+  const target = transition.target;
+  if (!target) throw new Error("Missing peer target");
+  f.c.expectPeer(f.state, target.peer, 0, target.token, target.url, "peer-handle", transition);
+  return target.peer;
+}
+for (const expiry of ["no-hello", "run-timeout"] as const) {
+  test(`a command that sees ${expiry} before the monitor records it once, attributed exactly`, async () => {
+    let skew = 0;
+    const limits = {
+      ...budgets,
+      hello: 1000,
+      heartbeat: 60_000,
+      case: 5000,
+      teardown: 30,
+      caseDocument: 60_000,
+      group: 60_000,
+      run: expiry === "run-timeout" ? 2000 : 60_000,
+    };
+    const f = keyUnit(limits, () => performance.now() + skew);
+    let peer = "";
+    await keyBody(f, async (host) => {
+      peer = silentPeer(f);
+      // Both the peer's hello and, for run-timeout, the run expire at this one clock reading. The
+      // command checks before the 25 ms monitor can run.
+      skew = expiry === "run-timeout" ? 3000 : 1500;
+      await host.script("window.effects.push(1)");
+      return true;
+    });
+    const expected =
+      expiry === "no-hello"
+        ? {
+            group: "host",
+            category: "no-hello",
+            detail: "Host case infrastructure deadline",
+            document: { doc: null, peer, generation: 0, handle: "peer-handle" },
+          }
+        : { group: "host", category: "run-timeout", detail: "Absolute run deadline" };
+    expect(f.c.failures[0]).toEqual(expected);
+    // The fake driver has no peer window, so peer cleanup adds its own unrelated failure; only a
+    // generic command fault repeating this deadline is a duplicate.
+    const repeated = f.c.failures.filter(
+      (failure) => failure.category === "host-command" && failure.detail.includes(expiry),
+    );
+    expect(repeated).toEqual([]);
+    expect(f.d.effects).toEqual([]);
+    expect(await f.consumers.join(100)).toBe(true);
+  });
+}
+
+for (const outcome of ["fulfill", "driver-error"] as const) {
+  test(`press guard settling with ${outcome} during teardown preserves peer deadline without duplicate command fault`, async () => {
+    let skew = 0;
+    const limits = {
+      ...budgets,
+      hello: 1000,
+      heartbeat: 60_000,
+      case: 5000,
+      teardown: 1000,
+      caseDocument: 60_000,
+      group: 60_000,
+      run: 60_000,
+    };
+    const f = keyUnit(limits, () => performance.now() + skew);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const originalScript = f.d.script.bind(f.d);
+    let held = false;
+    let sends = 0;
+    let peer = "";
+    f.d.script = async (source: string) => {
+      const result = await originalScript(source);
+      if (held || !source.startsWith("const identity = ") || f.d.phase !== "driving") return result;
+      held = true;
+      entered.resolve();
+      await release.promise;
+      if (outcome === "driver-error") throw new Error("GUARD_TRANSPORT_LOST");
+      return result;
+    };
+    f.d.press = async (_key, control) => {
+      await control.dispatch(async () => {
+        sends++;
+      });
+    };
+    const driving = keyBody(f, async (host) => {
+      peer = silentPeer(f);
+      await host.press("Enter");
+      return true;
+    });
+    try {
+      await entered.promise;
+      skew = 1500;
+      // Wait until drive()'s finally has cleared monitoring and recorded the body verdict.
+      while (!f.c.results.host) await Bun.sleep(5);
+      release.resolve();
+      await driving;
+      expect(sends).toBe(0);
+      expect(f.c.failures[0]).toEqual({
+        group: "host",
+        category: "no-hello",
+        detail: "Host case infrastructure deadline",
+        document: { doc: null, peer, generation: 0, handle: "peer-handle" },
+      });
+      // The fake driver has no peer window, so peer cleanup records its own peer-scoped failure.
+      // Check coordinator-scoped host-command entries to verify zero duplicate deadline faults.
+      const commandFaults = f.c.failures.filter(
+        (failure) => failure.category === "host-command" && failure.document === undefined,
+      );
+      if (outcome === "fulfill") {
+        expect(commandFaults).toEqual([]);
+      } else {
+        expect(
+          commandFaults.some((failure) => failure.detail.includes("GUARD_TRANSPORT_LOST")),
+        ).toBe(true);
+        expect(f.host.transport.uncertain).toBe(true);
+      }
+      expect(await f.consumers.join(100)).toBe(true);
+    } finally {
+      release.resolve();
+      await driving;
+    }
+  });
+}
+
+function pendingPlaywrightPage(url: string, pending: Promise<unknown>) {
+  return {
+    isClosed: () => false,
+    url: () => url,
+    evaluate: () => pending,
+  };
+}
+
+test("hosted probeDocument keeps the short driver probe bound and classifies pending script as page-unresponsive", async () => {
+  const barePending = Promise.withResolvers<unknown>();
+  const hostedPending = Promise.withResolvers<unknown>();
+  const bare = new PlaywrightDriver("chromium", "/unused/probe-bare");
+  const wrapped = new PlaywrightDriver("chromium", "/unused/probe-hosted");
+  const collector = new Collector("r", ["host"], ["host"], { listIds: () => ["host"], check() {} });
+  const state = collector.expect(
+    { id: "host", role: "case", caseIds: ["host"], execution: "host" },
+    "token",
+    "http://fixture/",
+    "root",
+  );
+  collector.receive({ run: "r", doc: "doc", seq: 0, kind: "hello", token: "token", group: "host" });
+  collector.receive({ run: "r", doc: "doc", seq: 1, kind: "case-ready", caseId: "host" });
+  const barePage = pendingPlaywrightPage(state.expectedURL, barePending.promise);
+  const hostedPage = pendingPlaywrightPage(state.expectedURL, hostedPending.promise);
+  Reflect.set(bare, "page", barePage);
+  Reflect.set(bare, "pages", new Map([["root", barePage]]));
+  Reflect.set(wrapped, "page", hostedPage);
+  Reflect.set(wrapped, "pages", new Map([["root", hostedPage]]));
+  const consumers = new HostConsumers();
+  const host = new HostDrive(
+    wrapped,
+    collector,
+    state,
+    consumers,
+    { ...budgets, operation: 15_000, run: 30_000 },
+    performance.now(),
+    new AbortController().signal,
+  );
+  try {
+    const classifications = await Promise.all([
+      probeDocument(state, bare, new AbortController().signal),
+      probeDocument(state, host.transport, new AbortController().signal),
+    ]);
+    expect(classifications).toEqual(["page-unresponsive", "page-unresponsive"]);
+    expect(await consumers.join(100)).toBe(true);
+  } finally {
+    barePending.resolve(null);
+    hostedPending.resolve(null);
+    await Promise.all([bare.stop(), wrapped.stop()]);
+  }
+}, 10_000);
+
+test("runPageSuite records one run-timeout when a host command sees the absolute run deadline first", () =>
+  fixture(async (root) => {
+    const realNow = performance.now.bind(performance);
+    let skew = 0;
+    const now = spyOn(performance, "now").mockImplementation(() => realNow() + skew);
+    const d = new HostDriver();
+    try {
+      const result = await runPageSuite(
+        adapter(async (host) => {
+          skew = budgets.run + 1000;
+          await host.script("window.effects.push(1)");
+          return true;
+        }),
+        () => d,
+        options(root),
+      );
+      expect(result.exit).toBe(2);
+      expect(d.effects).toEqual([]);
+      const runTimeouts = result.failures.filter((failure) => failure.category === "run-timeout");
+      expect(runTimeouts).toEqual([
+        { group: "host", category: "run-timeout", detail: "Absolute run deadline" },
+      ]);
+      expect(result.failures.filter((failure) => failure.category === "host-command")).toEqual([]);
+    } finally {
+      now.mockRestore();
+    }
+  }));
 for (const key of ["Home", "ArrowUp", "ArrowRight", "Enter"] as const) {
   test(`host press ${key} uses the existing queue and guarded script afterward`, async () => {
     const f = keyUnit();

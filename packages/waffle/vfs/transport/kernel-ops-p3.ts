@@ -1,6 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
   CanonicalOfd,
+  FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
@@ -10,8 +11,9 @@ import {
   FD_RIGHT_WRITE,
 } from "../kernel/index.js";
 import type { OpenOptions } from "../types.js";
-import { openAtDir, readdirOpenDir } from "../engine-wasi-ops.js";
+import { openAtDir, readdirOpenDir, reopenOpenFile } from "../engine-wasi-ops.js";
 import { encodeDirectoryEntries } from "./codec.js";
+import { decodeOpenOptions } from "./dispatcher-state.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
 
@@ -23,42 +25,50 @@ export async function dispatchPhase3Op(
   pid: number,
   req: Phase2OpRequest,
 ): Promise<boolean> {
-  if (req.opcode === VfsOpcode.OPENAT) {
-    await handleOpenAt(host, pid, req);
-    return true;
+  switch (req.opcode) {
+    case VfsOpcode.OPENAT:
+      await handleOpenAt(host, pid, req);
+      return true;
+    case VfsOpcode.READDIR_FD:
+      await handleReaddirFd(host, pid, req);
+      return true;
+    default:
+      return false;
   }
-  if (req.opcode === VfsOpcode.READDIR_FD) {
-    await handleReaddirFd(host, pid, req);
-    return true;
-  }
-  return false;
 }
 
 function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
-  const wantRead = (flags & OpenFlagBit.READ) !== 0;
-  const wantWrite = (flags & OpenFlagBit.WRITE) !== 0;
-  let access: OpenOptions["access"] = "read";
-  if ((flags & OpenFlagBit.SEARCH) !== 0) access = "search";
-  else if (wantRead && wantWrite) access = "readwrite";
-  else if (wantWrite) access = "write";
-  return {
-    access,
-    create: (flags & OpenFlagBit.CREATE) !== 0,
-    exclusive: (flags & OpenFlagBit.EXCLUSIVE) !== 0,
-    truncate: (flags & OpenFlagBit.TRUNCATE) !== 0,
-    append: (flags & OpenFlagBit.APPEND) !== 0,
-    noFollow: (flags & OpenFlagBit.NOFOLLOW) !== 0,
-    sync: (flags & OpenFlagBit.SYNC) !== 0,
-    directory: (flags & OpenFlagBit.DIRECTORY) !== 0,
-    mode: mode & 0o7777,
-  };
+  return decodeOpenOptions(flags, mode);
 }
 
-export function openRightsFor(access: OpenOptions["access"]): bigint {
+function openRightsFor(access: OpenOptions["access"]): bigint {
   let rights = FD_RIGHT_SEEK | FD_RIGHT_STAT | FD_RIGHT_LOCK | FD_RIGHT_SYNC | FD_RIGHT_POLL;
+  if (access !== "search") rights |= FD_RIGHT_IOCTL;
   if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
   if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
   return rights;
+}
+
+function requiredEmptyPathRights(options: OpenOptions): bigint {
+  let required = FD_RIGHT_STAT;
+  if (options.access === "read" || options.access === "readwrite") required |= FD_RIGHT_READ;
+  if (options.access === "write" || options.access === "readwrite" || options.truncate) {
+    required |= FD_RIGHT_WRITE;
+  }
+  return required;
+}
+
+function maybeAcquireControllingTerminal(
+  host: Phase2DispatchHost,
+  pid: number,
+  flags: number,
+  file: Extract<CanonicalOfd["resource"], { readonly kind: "vfs" }>["file"],
+): void {
+  host.processTable.maybeAcquireControllingTerminal(
+    pid,
+    file.ptyHandle,
+    (flags & OpenFlagBit.NOCTTY) !== 0,
+  );
 }
 
 async function handleOpenAt(
@@ -68,43 +78,127 @@ async function handleOpenAt(
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
   const dirFd = Number(req.arg0);
+  const emptyPath = (req.flags & OpenFlagBit.EMPTY_PATH) !== 0;
+  if (dirFd < 0) {
+    if (emptyPath) {
+      throw new VfsErrnoError(Errno.EBADF, "O_EMPTY_PATH requires an open descriptor");
+    }
+    await handleOpenAtCwd(host, pid, proc, req);
+    return;
+  }
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
   if (dirEntry.ofd.resource.kind !== "vfs") {
-    throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${dirFd} is not a directory`);
+    throw new VfsErrnoError(
+      emptyPath ? Errno.EBADF : Errno.ENOTDIR,
+      `Descriptor ${dirFd} is not a VFS handle`,
+    );
   }
-  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, req);
+  await handleOpenAtVfsDir(host, pid, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath);
 }
 
-async function handleOpenAtVfsDir(
+async function handleOpenAtCwd(
   host: Phase2DispatchHost,
+  pid: number,
   proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
-  dirOfd: CanonicalOfd,
   req: Phase2OpRequest,
 ): Promise<void> {
-  if (dirOfd.resource.kind !== "vfs") return;
-  const options = decodeOpenAtOptions(req.flags, Number(req.arg1) || 0o644);
-  const rooted = (req.flags & OpenFlagBit.ROOTED) !== 0;
+  const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const slot = proc.fds.reserveSlot(0);
-  dirOfd.pinIo();
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
   try {
-    const dirFile = dirOfd.resource.file;
-    const file = await openAtDir(host.engine, req.payload, options, {
-      caller: req.caller,
-      cwd: { mountId: dirFile.mountId, dirIno: dirFile.inode },
-      rooted,
-    });
+    const file = await host.processTable.withCwdRef(pid, (cwd) =>
+      openAtDir(host.engine, req.payload, options, {
+        caller: req.caller,
+        cwd,
+        rooted: (req.flags & OpenFlagBit.ROOTED) !== 0,
+      }),
+    );
     openedOfd = new CanonicalOfd(
       { kind: "vfs", file },
-      { nonBlock: (req.flags & OpenFlagBit.NONBLOCK) !== 0 },
+      {
+        label: `vfs:${file.mountId}:${file.inode}`,
+        nonBlock: (req.flags & OpenFlagBit.NONBLOCK) !== 0,
+      },
     );
     if (!host.canAdmit() || !proc.alive) {
       throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
     }
     const fd = slot.commit(openedOfd, { cloexec, rights: openRightsFor(options.access) });
     committed = true;
+    maybeAcquireControllingTerminal(host, pid, req.flags, file);
+    host.finishOk(BigInt(fd), 0);
+  } catch (err) {
+    slot.release();
+    if (openedOfd && !committed) {
+      await openedOfd.drop().catch(() => {});
+    }
+    throw err;
+  }
+}
+
+async function openAtTargetFile(
+  host: Phase2DispatchHost,
+  dirOfd: CanonicalOfd,
+  req: Phase2OpRequest,
+  options: OpenOptions,
+  emptyPath: boolean,
+) {
+  if (dirOfd.resource.kind !== "vfs") throw new VfsErrnoError(Errno.EBADF, "Not a VFS handle");
+  const dirFile = dirOfd.resource.file;
+  if (emptyPath) {
+    if (req.payload.byteLength !== 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "O_EMPTY_PATH requires an empty path");
+    }
+    return reopenOpenFile(host.engine, dirFile, options, req.caller);
+  }
+  return openAtDir(host.engine, req.payload, options, {
+    caller: req.caller,
+    cwd: { mountId: dirFile.mountId, dirIno: dirFile.inode },
+    rooted: (req.flags & OpenFlagBit.ROOTED) !== 0,
+  });
+}
+
+async function handleOpenAtVfsDir(
+  host: Phase2DispatchHost,
+  pid: number,
+  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
+  dirOfd: CanonicalOfd,
+  dirRights: bigint,
+  req: Phase2OpRequest,
+  emptyPath: boolean,
+): Promise<void> {
+  if (dirOfd.resource.kind !== "vfs") return;
+  const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
+  if (emptyPath) {
+    const required = requiredEmptyPathRights(options);
+    if ((dirRights & required) !== required) {
+      throw new VfsErrnoError(Errno.EACCES, "Source descriptor lacks required right for reopen");
+    }
+  }
+  const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
+  const slot = proc.fds.reserveSlot(0);
+  dirOfd.pinIo();
+  let openedOfd: CanonicalOfd | undefined;
+  let committed = false;
+  try {
+    const file = await openAtTargetFile(host, dirOfd, req, options, emptyPath);
+    openedOfd = new CanonicalOfd(
+      { kind: "vfs", file },
+      {
+        label: `vfs:${file.mountId}:${file.inode}`,
+        nonBlock: (req.flags & OpenFlagBit.NONBLOCK) !== 0,
+      },
+    );
+    if (!host.canAdmit() || !proc.alive) {
+      throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
+    }
+    const baseRights = openRightsFor(options.access);
+    const rights = emptyPath ? baseRights & dirRights : baseRights;
+    const fd = slot.commit(openedOfd, { cloexec, rights });
+    committed = true;
+    maybeAcquireControllingTerminal(host, pid, req.flags, file);
     host.finishOk(BigInt(fd), 0);
   } catch (err) {
     slot.release();

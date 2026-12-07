@@ -53,16 +53,26 @@ const trustedModules: Readonly<Record<string, string>> = {
   "browser/command-input.ts": "Page-only stream and stdin relay consumer.",
   "proc/command.ts": "Trusted page-command data contract, not imported by the guest bootstrap.",
   "proc/command-runner.ts": "Page-only trusted command execution and physical task ownership.",
+  "proc/owner/kernel-lane.ts": "Process-owner Worker only: its authority lane on the VFS kernel.",
   "proc/owner/backing.ts":
     "Page and dedicated process-owner Worker only; guests import only its types.",
   "proc/owner/service.ts": "Process-owner Worker only: its turns never run guest code.",
+  "proc/owner/doorbell.ts": "Process-owner Worker only: its doorbell scan never runs guest code.",
+  "proc/owner/wake.ts": "Process-owner Worker only: its untimed waits and lost-wake backstop tick.",
+  "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
+  "proc/owner/pipe-fence.ts": "Process-owner Worker only: its named-pipe registration fence.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
+  "proc/owner/signals.ts":
+    "Process-owner Worker signal and exec-commit turns; guests never import it.",
+  "proc/owner/groups.ts":
+    "Process-owner Worker process-group and session turns; guests never import it.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
+  "proc/supervisor-helpers.ts":
+    "Page-owned supervisor helpers, not imported by the guest bootstrap.",
   "proc/process-retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
   "proc/table.ts": "Page-owned process table, not imported by the guest bootstrap.",
   "proc/registry.ts": "Page-owned process registry, not imported by the guest bootstrap.",
-  "proc/stub.ts": "Page-only lazy process facade, not a guest Worker implementation.",
   "proc/worker-broker.ts": "Page-owned message broker, not imported by the guest bootstrap.",
   "proc/node-wasi.ts": "Trusted Node embedding adapter, not imported by the guest bootstrap.",
   "vfs/worker/kernel-worker.ts":
@@ -175,6 +185,7 @@ export const enforcedModules = [
   "core/descriptors.ts",
   "group/member.ts",
   "group/protocol.ts",
+  "link/dylink.ts",
   "proc/abi.ts",
   "proc/access.ts",
   "proc/admission.ts",
@@ -201,6 +212,9 @@ export const enforcedModules = [
   "proc/worker-access.ts",
   "proc/worker-client.ts",
   "proc/owner/lane.ts",
+  "proc/owner/request-codec.ts",
+  "proc/owner/attachment.ts",
+  "proc/owner/directory-siblings.ts",
   "proc/command-transfer.ts",
   "proc/worker-pipes.ts",
 ];

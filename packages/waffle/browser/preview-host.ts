@@ -6,6 +6,7 @@ import {
   type ResponseHead,
 } from "./net/http1.js";
 import type { PreviewServer } from "./preview.js";
+import { isBodylessPreviewResponse, isPreviewFramingHeader } from "./preview-protocol.js";
 
 export interface PreviewHostOptions {
   port: number;
@@ -84,9 +85,6 @@ interface ActiveConnection {
   sink: ConnectionSink;
   closed: boolean;
 }
-
-const BODYLESS = new Set([204, 205, 304]);
-const FRAMING = new Set(["connection", "keep-alive", "transfer-encoding", "content-length"]);
 
 function rootOrigin(input: string): string {
   const url = new URL(input);
@@ -185,7 +183,7 @@ function responseHead(head: ResponseHead): ResponseHead {
     !/^[\t\x20-\x7e\x80-\xff]*$/.test(head.statusText)
   )
     throw new TypeError("Invalid preview HTTP response status");
-  const headers = headerPairs(head.headers).filter(([name]) => !FRAMING.has(name.toLowerCase()));
+  const headers = headerPairs(head.headers).filter(([name]) => !isPreviewFramingHeader(name));
   return { status: head.status, statusText: head.statusText, headers };
 }
 
@@ -350,7 +348,7 @@ export function createPreviewHostRelay(
           head: (head) =>
             resolve({
               head: responseHead(head),
-              body: request.method === "HEAD" || BODYLESS.has(head.status) ? null : stream,
+              body: isBodylessPreviewResponse(request.method, head.status) ? null : stream,
             }),
           data: (chunk) => {
             if (finished) return;

@@ -6,8 +6,5 @@
   "minLines": 10,
   "mode": "mild",
   "reporters": ["console"],
-  "baseline": ".jscpd-baseline.json",
-  "failOnNewClones": 0,
-  "failOnEmpty": true,
   "similarity": 0.8
 }

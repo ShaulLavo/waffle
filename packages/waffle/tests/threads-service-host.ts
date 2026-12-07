@@ -21,6 +21,7 @@ export interface HostStart {
   readonly laneId: number;
   readonly pid: number;
   readonly sab: SharedArrayBuffer;
+  readonly slotTable?: SharedArrayBuffer;
   readonly port: MessagePort;
 }
 export type HostCommand = HostStart | { kind: "release" | "stop" };
@@ -101,7 +102,7 @@ async function start(message: HostStart) {
     useWaitAsyncDoorbell: true,
   });
   const admitted = supervisor.registerExternalLane(message.laneId, message.sab);
-  dispatcher.attachLane(admitted.view, message.port, { caller });
+  dispatcher.attachLane(admitted.view, message.port, { caller, slotTable: message.slotTable });
   send({ kind: "ready" });
 }
 

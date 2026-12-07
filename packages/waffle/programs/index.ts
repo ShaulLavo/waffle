@@ -7,8 +7,14 @@ import { fetchWasm } from "./download.js";
 import type { HostCommandDefinition } from "../proc/command.js";
 import type { RegisteredCommand } from "../proc/registry.js";
 import type { ProcessHandle } from "../proc/types.js";
-import { trustedLaunchers } from "../browser/command-owner.js";
+import {
+  interpreterLaunchers,
+  runtimeInterpreterLaunchers,
+  trustedLaunchers,
+} from "../browser/command-owner.js";
+import { getProgramFsOwner, type ProgramFileIdentity, type ProgramFsOwner } from "./fs-owner.js";
 import { programLauncher } from "./preview1.js";
+import { reflectApply } from "../proc/intrinsics/core.js";
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
 export interface ProgramPackage {
@@ -135,21 +141,28 @@ export class ProgramRollbackError extends AggregateError {
 
 interface Entry {
   readonly path: string;
+  readonly initialMarker: Uint8Array;
   marker: Uint8Array;
+  fileId?: ProgramFileIdentity;
   readonly program: PackageProgram;
   readonly source: (() => Promise<Uint8Array>) | undefined;
   readonly command: RegisteredCommand | undefined;
   readonly argv0: string | undefined;
   readonly launch: ProgramLaunch | undefined;
+  /** A script with no hook whose launch is the runtime's dispatch to its admitted interpreter. */
+  readonly interpreterDispatch: boolean;
 }
 
 interface Installed {
   readonly runtime: Runtime;
+  readonly fsOwner: ProgramFsOwner;
   readonly packages: readonly ProgramPackage[];
   readonly activity: Activity;
   readonly admission: AbortController;
   readonly leases: Array<() => void>;
   readonly created: Entry[];
+  readonly borrowedMaterialized: Entry[];
+  readonly publishedByFileId: Map<ProgramFileIdentity, Uint8Array>;
 }
 
 /** Loads and launched processes of one installation, and the fence that waits them out. */
@@ -198,10 +211,21 @@ export async function installPrograms(
   // Read each option once: the launcher installed is the one the trust decision saw.
   const { signal, launcher, onLoad, launchInterpreter } = given;
   const options: InstallProgramsOptions = { signal, launcher, onLoad, launchInterpreter };
+  const fsOwner = getProgramFsOwner(runtime);
   const activity = new Activity();
   const admission = new AbortController();
   const entries = programEntries(packages, activity, { ...options, signal: admission.signal });
-  const installed: Installed = { runtime, packages, activity, admission, leases: [], created: [] };
+  const installed: Installed = {
+    runtime,
+    fsOwner,
+    packages,
+    activity,
+    admission,
+    leases: [],
+    created: [],
+    borrowedMaterialized: [],
+    publishedByFileId: new Map(),
+  };
   if (signal?.aborted) throw new Error("Program installation was cancelled");
   if (signal) {
     const close = () => {
@@ -232,21 +256,14 @@ export async function installPrograms(
             adapter,
             script: {
               interpreter: script.interpreter,
-              prepare: scriptPreparation(
-                runtime,
-                entry,
-                entries,
-                installed.created,
-                activity,
-                preparations,
-              ),
+              prepare: scriptPreparation(installed, entry, entries, preparations),
             },
             onLoad,
           }
         : { adapter, source: entry.source!, onLoad };
       installed.leases.push(runtime.registerProgram(entry.path, definition));
     }
-    await provision(runtime, entries, installed.created);
+    await provision(runtime, fsOwner, entries, installed.created);
   } catch (error) {
     return rollback(installed, error);
   }
@@ -304,10 +321,26 @@ function programPaths(
       )
     : undefined;
   const argv0 = program.argv0;
-  const launch = program.script ? scriptLaunch(program, options) : program.launch;
-  return [program.path]
-    .concat(program.aliases ?? [])
-    .map((path) => ({ path, marker, source, command, argv0, launch, program }));
+  // Read the hook once: the route classified here is the route that runs.
+  const hook = program.launch;
+  const script = program.script;
+  const launch = script ? scriptLaunch(program, script, hook, options) : hook;
+  const interpreterDispatch =
+    script !== undefined &&
+    hook === undefined &&
+    options.launchInterpreter !== undefined &&
+    runtimeInterpreterLaunchers.has(options.launchInterpreter);
+  return [program.path].concat(program.aliases ?? []).map((path) => ({
+    path,
+    initialMarker: marker,
+    marker,
+    source,
+    command,
+    argv0,
+    launch,
+    interpreterDispatch,
+    program,
+  }));
 }
 
 function programLoader(program: PackageProgram, signal?: AbortSignal): () => Promise<Uint8Array> {
@@ -378,7 +411,7 @@ function registerAdapters(
   const install = ++installs;
   const adapters = new Map<ProgramLaunch | undefined, Map<string | undefined, string>>();
   let serial = 0;
-  for (const { argv0, launch: hook, command } of entries) {
+  for (const { argv0, launch: hook, command, interpreterDispatch } of entries) {
     if (command) continue;
     let group = adapters.get(hook);
     if (!group) adapters.set(hook, (group = new Map()));
@@ -387,6 +420,7 @@ function registerAdapters(
     const launcher = trackedLauncher(launch, argv0, installed.activity, hook);
     // Waffle's own Preview 1 launch never hands the process service to embedder code.
     if (custom === undefined && hook === undefined) trustedLaunchers.add(launcher);
+    if (interpreterDispatch) interpreterLaunchers.add(launcher);
     installed.leases.push(installed.runtime.registerAdapter(name, launcher));
     group.set(argv0, name);
   }
@@ -425,27 +459,35 @@ function trackedLauncher(
   };
 }
 
-async function provision(runtime: Runtime, entries: readonly Entry[], created: Entry[]) {
+async function provision(
+  runtime: Runtime,
+  fsOwner: ProgramFsOwner,
+  entries: readonly Entry[],
+  created: Entry[],
+) {
   const directories = new Set<string>();
   for (const entry of entries) {
     const existing = await runtime.filesystem.lookup(entry.path);
     if (existing) {
       // A matching marker survives from an earlier page on persistent storage. Reuse it,
       // but it never becomes this installation's to remove.
-      if (existing.kind === "file" && (await isMarker(runtime, entry))) continue;
+      if (existing.kind === "file" && (await isMarker(fsOwner, entry))) continue;
       throw new ProgramConflictError(entry.path, "another entry already exists");
     }
     const directory = parentDirectory(entry.path);
     if (!directories.has(directory)) await runtime.filesystem.mkdirp(directory);
     directories.add(directory);
-    await runtime.filesystem.writeFile(entry.path, entry.marker, { exclusive: true });
+    await runtime.filesystem.writeFile(entry.path, entry.marker, {
+      exclusive: true,
+      mode: 0o755,
+    });
     created.push(entry);
   }
 }
 
-async function isMarker(runtime: Runtime, entry: Entry): Promise<boolean> {
-  const bytes = await runtime.filesystem.readFile(entry.path);
-  return bytes?.length === entry.marker.length && bytes.every((b, i) => b === entry.marker[i]);
+async function isMarker(fsOwner: ProgramFsOwner, entry: Entry): Promise<boolean> {
+  const match = await fsOwner.matchFileContent(entry.path, entry.marker);
+  return match.matched;
 }
 
 // The filesystem compares and removes in one step, so a file replaced after the marker was
@@ -474,12 +516,13 @@ async function uninstall(installed: Installed): Promise<unknown[]> {
   try {
     await activity.fence();
   } catch (failure) {
-    // Running loads or processes did not physically stop; skip package disposal and keep
-    // leases intact so no reinstall can race live execution.
+    // Running loads or processes did not physically stop; skip borrowed restore, package
+    // disposal and lease release so no reinstall can race live execution.
     if (!errors.length) throw failure;
     collect(failure);
     return errors;
   }
+  await restoreBorrowedScripts(installed, collect);
   for (const { dispose } of installed.packages) {
     if (dispose) await Promise.resolve().then(dispose).catch(collect);
   }
@@ -491,6 +534,30 @@ async function uninstall(installed: Installed): Promise<unknown[]> {
     }
   }
   return errors;
+}
+
+async function restoreBorrowedScripts(
+  installed: Installed,
+  collect: (failure: unknown) => void,
+): Promise<void> {
+  const { runtime, fsOwner, borrowedMaterialized, publishedByFileId } = installed;
+  if (borrowedMaterialized.length === 0) return;
+  let restoredAny = false;
+  for (const entry of borrowedMaterialized.toReversed()) {
+    if (runtime.disposed) break;
+    if (entry.fileId === undefined) continue;
+    const expected = publishedByFileId.get(entry.fileId) ?? entry.marker;
+    restoredAny = true;
+    await fsOwner
+      .replaceFileIfMatches(entry.path, entry.initialMarker, {
+        ifContent: expected,
+        ifIdentity: entry.fileId,
+      })
+      .catch(collect);
+  }
+  if (restoredAny && !runtime.disposed) {
+    await runtime.filesystem.drain().catch(collect);
+  }
 }
 
 async function rollback(installed: Installed, error: unknown): Promise<never> {
@@ -512,28 +579,44 @@ function parentDirectory(path: string): string {
   return path.slice(0, path.lastIndexOf("/")) || "/";
 }
 
-function scriptLaunch(program: PackageProgram, options: InstallProgramsOptions): ProgramLaunch {
-  const script = program.script;
+function scriptLaunch(
+  program: PackageProgram,
+  script: NonNullable<PackageProgram["script"]>,
+  hook: ProgramLaunch | undefined,
+  options: InstallProgramsOptions,
+): ProgramLaunch {
   const launchInterpreter = options.launchInterpreter;
-  if (!script || !launchInterpreter)
-    throw new TypeError("Script programs require an interpreter launcher");
+  if (!launchInterpreter) throw new TypeError("Script programs require an interpreter launcher");
+  const interpreter = script.interpreter;
+  const runtimeDispatch = runtimeInterpreterLaunchers.has(launchInterpreter);
   return (context, service) => {
-    const fallback: GuestLauncher = (next, host) =>
-      launchInterpreter(script.interpreter, next, host);
-    return program.launch ? program.launch(context, service, fallback) : fallback(context, service);
+    const fallback = scriptFallback(launchInterpreter, interpreter, context, runtimeDispatch);
+    if (!hook) return fallback(context, service);
+    return reflectApply(hook, program, [context, service, fallback]);
   };
 }
 
-function trackedScript(
-  runtime: Runtime,
-  entries: readonly Entry[],
-  created: Entry[],
-  activity: Activity,
-): () => Promise<void> {
+/**
+ * The runtime's dispatch runs the interpreter admitted for this launch, whatever context a hook
+ * forwards. A custom interpreter launcher receives the hook's context object unchanged.
+ */
+function scriptFallback(
+  launchInterpreter: NonNullable<InstallProgramsOptions["launchInterpreter"]>,
+  interpreter: string,
+  context: Parameters<GuestLauncher>[0],
+  runtimeDispatch: boolean,
+): GuestLauncher {
+  if (!runtimeDispatch) return (next, host) => launchInterpreter(interpreter, next, host);
+  const admitted = context.interpreter;
+  return (next, host) => launchInterpreter(interpreter, { ...next, interpreter: admitted }, host);
+}
+
+function trackedScript(installed: Installed, entries: readonly Entry[]): () => Promise<void> {
   let pending: Promise<void> | undefined;
   return () => {
-    if (activity.closing) return Promise.reject(new Error("Program is being uninstalled"));
-    pending ??= prepareScript(runtime, entries, created, activity).catch((error: unknown) => {
+    if (installed.activity.closing)
+      return Promise.reject(new Error("Program is being uninstalled"));
+    pending ??= prepareScript(installed, entries).catch((error: unknown) => {
       pending = undefined;
       throw error;
     });
@@ -541,40 +624,91 @@ function trackedScript(
   };
 }
 
-async function prepareScript(
-  runtime: Runtime,
-  entries: readonly Entry[],
-  created: Entry[],
-  activity: Activity,
-): Promise<void> {
+async function prepareScript(installed: Installed, entries: readonly Entry[]): Promise<void> {
   const script = entries[0]?.program.script;
   if (!script) throw new TypeError("Expected script program");
-  const leave = activity.enter();
+  const leave = installed.activity.enter();
   try {
     const text = await script.source();
     if (typeof text !== "string") throw new TypeError("Script source loader must return text");
-    if (activity.closing) throw new Error("Program is being uninstalled");
+    if (installed.activity.closing) throw new Error("Program is being uninstalled");
     const bytes = encoder.encode(`#!${script.interpreter}\n${text}`);
-    for (const entry of entries) await writeScript(runtime, entry, bytes, created, activity);
+    const materializedFileIds = new Set<ProgramFileIdentity>();
+    for (const entry of entries) await writeScript(installed, entry, bytes, materializedFileIds);
   } finally {
     leave();
   }
 }
 
 async function writeScript(
-  runtime: Runtime,
+  installed: Installed,
   entry: Entry,
   bytes: Uint8Array,
-  created: Entry[],
-  activity: Activity,
+  materializedFileIds: Set<ProgramFileIdentity>,
 ): Promise<void> {
-  if (activity.closing) throw new Error("Program is being uninstalled");
-  if (!(await runtime.filesystem.remove(entry.path, { ifContent: entry.marker })))
+  if (installed.activity.closing) throw new Error("Program is being uninstalled");
+  const publishedFile = await installed.fsOwner.replaceFileIfMatches(entry.path, bytes, {
+    ifContent: entry.marker,
+    ...(entry.fileId !== undefined ? { ifIdentity: entry.fileId } : {}),
+  });
+  if (publishedFile !== undefined) {
+    recordMaterialized(installed, entry, publishedFile, bytes, materializedFileIds);
+    return;
+  }
+  const aliasFile = await matchHardLinkedAlias(
+    installed.fsOwner,
+    entry,
+    bytes,
+    materializedFileIds,
+  );
+  if (aliasFile === undefined) {
     throw new ProgramConflictError(entry.path, "script marker was replaced");
-  if (activity.closing) throw new Error("Program is being uninstalled");
-  await runtime.filesystem.writeFile(entry.path, bytes, { exclusive: true });
+  }
+  entry.fileId = aliasFile;
   entry.marker = bytes;
-  if (!created.includes(entry)) created.push(entry);
+  recordBorrowedEntry(installed, entry);
+}
+
+function recordMaterialized(
+  installed: Installed,
+  entry: Entry,
+  fileId: ProgramFileIdentity,
+  bytes: Uint8Array,
+  materializedFileIds: Set<ProgramFileIdentity>,
+): void {
+  entry.fileId = fileId;
+  entry.marker = bytes;
+  installed.publishedByFileId.set(fileId, bytes);
+  materializedFileIds.add(fileId);
+  recordBorrowedEntry(installed, entry);
+}
+
+function recordBorrowedEntry(installed: Installed, entry: Entry): void {
+  if (installed.created.includes(entry)) return;
+  if (installed.borrowedMaterialized.includes(entry)) return;
+  installed.borrowedMaterialized.push(entry);
+}
+
+async function matchHardLinkedAlias(
+  fsOwner: ProgramFsOwner,
+  entry: Entry,
+  bytes: Uint8Array,
+  materializedFileIds: ReadonlySet<ProgramFileIdentity>,
+): Promise<ProgramFileIdentity | undefined> {
+  const ifIdentities = selectHardLinkIdentities(entry.fileId, materializedFileIds);
+  if (ifIdentities.length === 0) return undefined;
+  const match = await fsOwner.matchFileContent(entry.path, bytes, { ifIdentities });
+  return match.matched ? match.file : undefined;
+}
+
+function selectHardLinkIdentities(
+  entryFileId: ProgramFileIdentity | undefined,
+  materializedFileIds: ReadonlySet<ProgramFileIdentity>,
+): ProgramFileIdentity[] {
+  if (entryFileId !== undefined) {
+    return materializedFileIds.has(entryFileId) ? [entryFileId] : [];
+  }
+  return Array.from(materializedFileIds);
 }
 
 function observeLoad(
@@ -596,20 +730,16 @@ function observeLoad(
 }
 
 function scriptPreparation(
-  runtime: Runtime,
+  installed: Installed,
   entry: Entry,
   entries: readonly Entry[],
-  created: Entry[],
-  activity: Activity,
   preparations: Map<PackageProgram, () => Promise<void>>,
 ): () => Promise<void> {
   const existing = preparations.get(entry.program);
   if (existing) return existing;
   const prepare = trackedScript(
-    runtime,
+    installed,
     entries.filter((other) => other.program === entry.program),
-    created,
-    activity,
   );
   preparations.set(entry.program, prepare);
   return prepare;

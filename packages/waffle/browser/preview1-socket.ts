@@ -1,3 +1,5 @@
+import { EAGAIN, EHOSTUNREACH, EIO, EPIPE } from "../core/control/errno.js";
+import { wasiErrnoFromCode } from "../core/control/errno-names.js";
 import { guardedStream } from "./guarded-stream.js";
 import {
   RIGHT_FD_READ,
@@ -21,26 +23,8 @@ import {
   Uint8ArrayConstructor,
 } from "../proc/intrinsics.js";
 
-const EAGAIN = 6;
-const EPIPE = 64;
-const codes: Record<string, number> = {
-  EACCES: 2,
-  EADDRINUSE: 3,
-  EBADF: 8,
-  ECANCELED: 11,
-  ECONNREFUSED: 14,
-  ECONNRESET: 15,
-  ENOTFOUND: 23,
-  EHOSTUNREACH: 23,
-  EINVAL: 28,
-  EIO: 29,
-  ENETUNREACH: 40,
-  ENOTCONN: 53,
-  ENOTSUP: 58,
-  EPIPE,
-  ETIMEDOUT: 73,
-};
-const errno = (code: string | undefined) => codes[code ?? "EIO"] ?? 29;
+const errno = (code: string | undefined) =>
+  code === "ENOTFOUND" ? EHOSTUNREACH : wasiErrnoFromCode(code, EIO);
 const empty = new Uint8ArrayConstructor(0);
 function errorCode(value: unknown): string | undefined {
   if (typeof value !== "object" || value === null || !("code" in value)) return;

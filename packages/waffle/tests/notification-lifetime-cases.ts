@@ -29,6 +29,7 @@ import { DescriptorTable } from "../core/descriptors.js";
 import type { NotificationRuntimeRequest } from "./fixtures/notification-runtime-worker.js";
 import { processContextGuest } from "./fixtures/process-context-guest.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
+import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "./helpers/global-worker.js";
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -110,17 +111,17 @@ export async function bootstrapNotificationCase(
 }
 
 /**
- * The process owner, built with the Worker constructor this module saw at load, so the
- * termination control's Worker counts skip it. Pages load the runner's owner bundle.
+ * The process owner, built with the native Worker constructor, so the termination control's Worker
+ * counts skip it. Pages load the runner's owner bundle.
  */
 const processOwnerWorker = ownerWorker(
-  globalThis.Worker,
+  realGlobalWorker,
   typeof document === "undefined" ? undefined : new URL("/process-owner-worker.js", location.href),
 );
 
 function controlTermination(helperUrl: string, fail: boolean) {
-  const NativeWorker = globalThis.Worker;
   const workers: { id: number; helper: boolean; requests: number; terminations: number }[] = [];
+  const live: Worker[] = [];
   const order: {
     id: number;
     worker: "helper" | "guest" | "unused";
@@ -136,57 +137,72 @@ function controlTermination(helperUrl: string, fail: boolean) {
   const started = new Promise<void>((resolve) => {
     began = resolve;
   });
-  globalThis.Worker = class extends NativeWorker {
-    private readonly observed: (typeof workers)[number];
-    constructor(url: string | URL, options?: WorkerOptions) {
-      super(url, options);
-      this.observed = {
-        id: workers.length,
-        helper: String(url) === helperUrl,
-        requests: 0,
-        terminations: 0,
-      };
-      workers.push(this.observed);
-    }
-    postMessage(message: unknown, transfer?: Transferable[] | StructuredSerializeOptions): void {
-      this.observed.requests++;
-      if (Array.isArray(transfer)) {
-        super.postMessage(message, transfer);
-        return;
+  const restoreWorker = swapGlobalWorker(
+    class extends realGlobalWorker {
+      private readonly observed: (typeof workers)[number];
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        live.push(this);
+        this.observed = {
+          id: workers.length,
+          helper: String(url) === helperUrl,
+          requests: 0,
+          terminations: 0,
+        };
+        workers.push(this.observed);
       }
-      super.postMessage(message, transfer);
-    }
-    terminate(): Promise<void> {
-      this.observed.terminations++;
-      let worker: (typeof order)[number]["worker"] = "unused";
-      if (this.observed.helper) worker = "helper";
-      else if (this.observed.requests) worker = "guest";
-      order.push({
-        id: this.observed.id,
-        worker,
-        requests: this.observed.requests,
-        fenced: !!fence && Atomics.load(fence, 1) === 1,
-      });
-      const physical = super.terminate();
-      if (!this.observed.helper) return Promise.resolve(physical);
-      began();
-      return Promise.resolve(physical)
-        .then(() => gate)
-        .then(() => {
-          if (fail) throw new Error("relay termination failed after physical stop");
+      postMessage(message: unknown, transfer?: Transferable[] | StructuredSerializeOptions): void {
+        this.observed.requests++;
+        if (Array.isArray(transfer)) {
+          super.postMessage(message, transfer);
+          return;
+        }
+        super.postMessage(message, transfer);
+      }
+      terminate(): Promise<void> {
+        this.observed.terminations++;
+        let worker: (typeof order)[number]["worker"] = "unused";
+        if (this.observed.helper) worker = "helper";
+        else if (this.observed.requests) worker = "guest";
+        order.push({
+          id: this.observed.id,
+          worker,
+          requests: this.observed.requests,
+          fenced: !!fence && Atomics.load(fence, 1) === 1,
         });
-    }
-  };
+        const physical = super.terminate();
+        if (!this.observed.helper) return Promise.resolve(physical);
+        began();
+        return Promise.resolve(physical)
+          .then(() => gate)
+          .then(() => {
+            if (fail) throw new Error("relay termination failed after physical stop");
+          });
+      }
+    },
+  );
+  const disarm = onAbandonedTest(async () => {
+    restoreWorker();
+    release();
+    await Promise.all(
+      live.map((worker) => Reflect.apply(realGlobalWorker.prototype.terminate, worker, [])),
+    );
+  });
   return {
     workers,
     order,
     started,
     release,
+    track(worker: Worker) {
+      live.push(worker);
+      return worker;
+    },
     set fence(value: Int32Array) {
       fence = value;
     },
     restore() {
-      globalThis.Worker = NativeWorker;
+      restoreWorker();
+      disarm();
     },
   };
 }
@@ -217,7 +233,7 @@ export async function brokerNotificationCase(
     identities,
     table: new ProcessTable(identities),
     registry,
-    processOwnerWorker,
+    processOwnerWorker: () => termination.track(processOwnerWorker()),
     filesystem: spawnableFilesystem({
       connect(identity) {
         const connection = createTestVfsConnection(identity);

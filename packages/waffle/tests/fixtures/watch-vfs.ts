@@ -104,7 +104,7 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
       const resource: Resource =
         fs.stat(handle).kind === "directory"
           ? { kind: "directory", handle }
-          : { kind: "file", handle, offset: 0, append: false };
+          : { kind: "file", handle, append: false };
       return wasi.descriptors.open(resource, RIGHTS_ALL, RIGHTS_ALL);
     };
     return { wasi, guest: watchGuest(instance), descriptor };

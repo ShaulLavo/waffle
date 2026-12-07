@@ -218,7 +218,7 @@ test.each([
   rejectOpen(f, f.candidate + suffix, follow, oflags, errno);
   expect(fileResource(f, f.fd)).toBe(source);
   expect(f.wasi.descriptors.get(f.fd)?.description).toBe(description);
-  expect(source.offset).toBe(0);
+  expect(f.fs.seek(source.handle, 0n, "current")).toBe(0n);
   expect(source.fdflags).toBe(0);
 });
 
@@ -238,14 +238,17 @@ test("D2 explicit follow and direct virtual aliases keep identity, flags and ind
   expect(f.read(f.fd, 2)).toBe("or");
   expect(f.open(f.candidate, true, 0, 5)).toBe(0);
   const followed = f.view.getUint32(128, true);
-  expect(fileResource(f, followed).handle).toBe(fileResource(f, f.fd).handle);
+  expect(f.fs.stat(fileResource(f, followed).handle).ino).toBe(
+    f.fs.stat(fileResource(f, f.fd).handle).ino,
+  );
+  expect(fileResource(f, followed).handle).not.toBe(fileResource(f, f.fd).handle);
   expect(fileResource(f, followed).fdflags).toBe(5);
   expect(fileResource(f, f.fd).fdflags).toBe(0);
   expect(f.wasi.descriptors.get(followed)?.description).not.toBe(
     f.wasi.descriptors.get(f.fd)?.description,
   );
   expect(f.read(followed, 8)).toBe("ordinary");
-  expect(fileResource(f, f.fd).offset).toBe(2);
+  expect(f.fs.seek(fileResource(f, f.fd).handle, 0n, "current")).toBe(2n);
   expect(f.open(`dev/fd/${f.fd}`, false)).toBe(0);
   expect(f.read(f.view.getUint32(128, true), 8)).toBe("ordinary");
   rejectOpen(f, `dev/fd/${f.fd}`, false, 5, 28);
@@ -267,12 +270,16 @@ test("D2 no-follow slash follows a real final link to a virtual directory alias,
   const directory = f.view.getUint32(128, true);
   link(f.fs, `/a/dev/fd/${directory}`, `../../../dev/fd/${directory}`);
   expect(f.open(`deep/../dev/fd/${directory}///`, false)).toBe(0);
-  const opened = f.wasi.descriptors.get(f.view.getUint32(128, true))?.resource;
-  expect(opened).toEqual(f.wasi.descriptors.get(directory)?.resource);
+  const openedFd = f.view.getUint32(128, true);
+  const opened = f.wasi.descriptors.get(openedFd);
+  const original = f.wasi.descriptors.get(directory);
+  expect(opened?.description).toBe(original?.description);
+  expect(opened?.resource.kind).toBe("directory");
+  expectDirectory(f, openedFd, (original!.resource as { handle: number }).handle);
 });
 
 test.each([0, 1, 2])(
-  "r34 ordinary explicit-follow final directory-link slash opens without namespace effects, oflags=%i",
+  "ordinary explicit-follow final directory-link slash opens without namespace effects, oflags=%i",
   (oflags) => {
     const f = wasiFixture(),
       before = snapshot(f.fs),
@@ -291,7 +298,7 @@ test.each([0, 1, 2])(
 test.each([
   { path: "link/", oflags: 0 },
   { path: "link///", oflags: 2 },
-])("r34 a slash makes a no-follow open follow a final directory link, as Linux does %j", (row) => {
+])("a slash makes a no-follow open follow a final directory link, as Linux does %j", (row) => {
   const f = wasiFixture(),
     before = snapshot(f.fs);
   expect(f.open(row.path, false, row.oflags)).toBe(0);
@@ -307,7 +314,7 @@ test.each([
   { path: "link", follow: false, oflags: 5, errno: 20 },
   { path: "link", follow: true, oflags: 5, errno: 20 },
   { path: "link/", follow: true, oflags: 8, errno: 31 },
-])("r34 ordinary final-directory-link flags retain errno and reject before effects %j", (row) => {
+])("ordinary final-directory-link flags retain errno and reject before effects %j", (row) => {
   const f = wasiFixture();
   rejectOpen(f, row.path, row.follow, row.oflags, row.errno);
 });
@@ -317,7 +324,7 @@ test.each([
   { path: "a/b///", target: "/a/b", follow: true },
   { path: "link/.", target: "/a/b", follow: false },
   { path: "link/..", target: "/a", follow: false },
-])("r34 ordinary directories and actual-parent suffixes retain open identity %j", (row) => {
+])("ordinary directories and actual-parent suffixes retain open identity %j", (row) => {
   const f = wasiFixture(),
     before = snapshot(f.fs);
   expect(f.open(row.path, row.follow, 2)).toBe(0);
@@ -325,7 +332,7 @@ test.each([
   expect(snapshot(f.fs)).toEqual(before);
 });
 
-test("r34 ordinary explicit-follow slash uses the existing 40-expansion bound", () => {
+test("ordinary explicit-follow slash uses the existing 40-expansion bound", () => {
   const f = wasiFixture();
   for (let index = 0; index < 41; index++)
     link(f.fs, `/ordinary${index}`, index === 40 ? "a/b" : `ordinary${index + 1}`);

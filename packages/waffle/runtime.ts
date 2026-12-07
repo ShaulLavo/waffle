@@ -2,8 +2,11 @@ import {
   commandDisposals,
   commandOwners,
   trustedLaunchers,
+  interpreterLaunchers,
+  runtimeInterpreterLaunchers,
   type CommandOwner,
 } from "./browser/command-owner.js";
+import { programFsOwners } from "./programs/fs-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
@@ -139,27 +142,39 @@ export type RuntimeFilesystem = Omit<
   | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
+  | "initProcessCwd"
   | "stopped"
+  | "kernelStopFailure"
   | "attachSpawned"
   | "exitSpawned"
-  | "bindSpawnPort"
-  | "fenceSpawnPort"
+  | "openSpawnLane"
+  | "fenceSpawnLane"
+  | "releaseSpawnLane"
   | "releaseLanes"
+  | "reapProcess"
   | "createPrivateIdentity"
   | "exposeProcess"
   | "abandon"
   | "handOutLanes"
   | "detachSibling"
+  | "beginShutdown"
   | "beginRuntimeDispose"
+  | "cancelUnsentStartup"
+  | "retire"
+  | "boundedByKernelExit"
   | "drainForDisposal"
   | "stopWatches"
   | "mounts"
   | "createViewPort"
+  | "resolveExecutable"
+  | "matchFileContent"
+  | "replaceFileIfMatches"
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
   | "dispose"
   | "registerOwnedJobCleanup"
+  | "registerProcessQuiescence"
   | "onJobRetirement"
   | "jobRetired"
   | "retireFencedProcesses"
@@ -260,9 +275,10 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
   readonly workers?: {
     /**
      * The VFS kernel Worker. An embedder's own receives each spawned or exec'd process's
-     * filesystem lane, so the runtime then keeps every process lane charged until its receipt,
-     * including a command root's lane, which is never posted to it. Command roots' process
-     * directories and pipe registries still return. See docs/shared-memory.md.
+     * filesystem lane and each lane the page connects; those keep their charges until their
+     * receipts. A lane never posted to it, such as a command root's or the lane of a successor
+     * whose descriptor clone was refused, still returns, as do command roots' process directories
+     * and pipe registries. See docs/shared-memory.md.
      */
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
@@ -355,6 +371,7 @@ const filesystemCapabilities = {
   mkdirp: "async",
   writeFile: "async",
   writeFileDurable: "async",
+  chmod: "async",
   remove: "async",
   move: "async",
   root: "async",
@@ -545,6 +562,16 @@ function stopFailures(results: readonly PromiseSettledResult<void>[]): unknown[]
 }
 
 /** The page is the sole owner. Duplicate bundles share only the guard, not a service locator. */
+/** Waffle's own Preview 1 launch has no thread workers; its script launchers defer to it. */
+function launcherThreads(
+  launch: GuestLauncher,
+  trusted: boolean,
+): AdapterExecution["threads"] | undefined {
+  if (trusted) return "refuse";
+  if (interpreterLaunchers.has(launch)) return "interpreter";
+  return undefined;
+}
+
 function sourceTime(): number | undefined {
   try {
     return performance.now();
@@ -595,7 +622,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       ...(options.workspaceOwnership ? { workspaceOwnership: options.workspaceOwnership } : {}),
       worker: filesystemWorker,
     };
-    filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
+    filesystem = new SharedFilesystem(
+      settings,
+      options.onStartupStage,
+      reservations,
+      filesystemWorker !== undefined,
+    );
   } catch (error) {
     // As in a failed disposal, Workers that did not stop keep the charges and this page's guard.
     if (error instanceof FilesystemStartupStopError) throw error;
@@ -612,6 +644,13 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const releaseOnceStopped = () => {
     if (filesystem.stopped) releaseConstruction();
   };
+  /** Release once the filesystem's whole disposal, not a caller's bounded wait on it, settles. */
+  const releaseOnceRetired = () => {
+    void filesystem
+      .retire()
+      .catch(() => {})
+      .then(releaseOnceStopped);
+  };
   /**
    * A construction failed after the filesystem started: stop its Workers and free this page, as a
    * failed startup does. Workers that cannot be stopped keep the charges and the page guard until
@@ -621,13 +660,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     try {
       filesystem.abandon(failure);
     } catch (kept) {
-      void filesystem
-        .dispose()
-        .catch(() => {})
-        .then(releaseOnceStopped);
+      releaseOnceRetired();
       throw kept;
     }
-    releaseConstruction();
+    // A requested stop is not a proven one: an unproven kernel exit keeps the page until its proof.
+    if (filesystem.stopped) releaseConstruction();
+    else releaseOnceRetired();
     throw failure;
   };
   /** A construction step after the filesystem started; see `abandonConstruction`. */
@@ -644,7 +682,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const getRegistry = (): Promise<ExecutableRegistry> => {
     registryActivation ??= import("./proc/registry.js").then(({ ExecutableRegistry }) => {
       registry = new ExecutableRegistry(
-        (path) => filesystem.resolvePath(path),
+        (path) => filesystem.resolveExecutable(path),
         (path) => filesystem.readFile(path),
       );
       for (const [name, executable] of programs) registry.register(name, executable);
@@ -680,8 +718,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let processesHandedOut =
     processHost !== undefined || preview1Worker !== undefined || processOwnerWorker !== undefined;
   // Embedder code can reach every process's lanes too: none is refunded before its receipt. An
-  // embedder filesystem Worker is the kernel every lane attaches to, so it receives all of them.
-  if (processesHandedOut || filesystemWorker !== undefined) filesystem.handOutLanes();
+  // embedder filesystem Worker keeps only the lanes posted to it; the filesystem tracks those.
+  if (processesHandedOut) filesystem.handOutLanes();
   /** One-way: from here every live and later command root's buffers and lanes stay charged. */
   const handOutProcesses = () => {
     if (processesHandedOut) return;
@@ -810,6 +848,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     name: string,
     kind: AdapterExecution["kind"],
     launch: GuestLauncher,
+    threads?: AdapterExecution["threads"],
   ): (() => void) => {
     assertLive();
     if (!name || typeof launch !== "function")
@@ -821,6 +860,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         ownLaunch(() =>
           launch({ ...context, identity: createProcessIdentity(context, hostIdentity) }, service!),
         ),
+      ...(threads ? { threads } : {}),
     });
     adapters.set(name, execution);
     let registered = true;
@@ -855,7 +895,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           resolve();
         },
         (error: unknown) => {
-          if (host?.ownerStopFailure) disposal = undefined;
+          if (host?.ownerStopFailure || filesystem.kernelStopFailure) disposal = undefined;
           else disposalPreparation = undefined;
           reject(error);
         },
@@ -885,15 +925,17 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           connectSibling: (identity, headroom) => filesystem.connectSibling(identity, headroom),
           detachSibling: (sibling) => filesystem.detachSibling(sibling),
           revoke: (identity) => filesystem.revoke(identity),
-          reap: (identity) => filesystem.reap(identity),
+          reap: (identity) => filesystem.reapProcess(identity),
           quiesce: (identity) => filesystem.quiesce(identity),
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
-          stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
+          stageSuccessor: (source, keptFds, cwd) => filesystem.stageSuccessor(source, keptFds, cwd),
+          initProcessCwd: (identity, cwd) => filesystem.initProcessCwd(identity, cwd),
           attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
           exitSpawned: (pid) => filesystem.exitSpawned(pid),
           exposeProcess: (pid) => filesystem.exposeProcess(pid),
-          bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
-          fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
+          openSpawnLane: (stopped) => filesystem.openSpawnLane(stopped),
+          fenceSpawnLane: (laneId) => filesystem.fenceSpawnLane(laneId),
+          releaseSpawnLane: (laneId) => filesystem.releaseSpawnLane(laneId),
         },
         identities,
         registry: activeRegistry,
@@ -1047,8 +1089,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
     registerAdapter(name, launch) {
       // Only `installPrograms`' own Preview 1 launcher keeps the service inside the runtime.
-      if (!trustedLaunchers.has(launch)) handOutProcesses();
-      return registerAdapter(name, "guest", launch);
+      const trusted = trustedLaunchers.has(launch);
+      if (!trusted) handOutProcesses();
+      return registerAdapter(name, "guest", launch, launcherThreads(launch, trusted));
     },
     registerHostAdapter(name, launch) {
       assertLive();
@@ -1209,9 +1252,14 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return activateProcesses();
     },
     dispose() {
-      if (disposal) return disposal;
-      if (disposalPreparation) return finishDisposal(disposalPreparation, true);
+      // A caller stops waiting once the kernel's exit is overdue; disposal itself goes on.
+      if (disposal) return filesystem.boundedByKernelExit(disposal);
+      if (disposalPreparation)
+        return filesystem.boundedByKernelExit(finishDisposal(disposalPreparation, true));
       disposed = true;
+      filesystem.cancelUnsentStartup();
+      // Every wait on the kernel from here on, requests already in flight included, is timed.
+      filesystem.beginShutdown();
       networkOwner?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();
@@ -1291,6 +1339,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         if (network) await attempt(() => network?.dispose());
         // Unsettled socket cleanup needs the filesystem: retain it like a failed physical stop.
         const networkFailed = network?.retained() ?? false;
+        let finalized = false;
         return async () => {
           const stopErrors: unknown[] = [];
           if (hostOwner && hostStop)
@@ -1299,23 +1348,26 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
               stopErrors,
             );
           if (networkFailed || cleanupDebt.size) throwFailures(failures.concat(stopErrors));
-          await attempt(() => programRemoval);
-          const hooks = Array.from(disposalHooks);
-          disposalHooks.clear();
-          await Promise.all(hooks.map((hook) => attempt(hook)));
-          consumers.clear();
-          await attempt(() => filesystem.dispose());
+          if (!finalized) {
+            finalized = true;
+            await attempt(() => programRemoval);
+            const hooks = Array.from(disposalHooks);
+            disposalHooks.clear();
+            await Promise.all(hooks.map((hook) => attempt(hook)));
+            consumers.clear();
+          }
+          await attempt(() => filesystem.retire(), stopErrors);
           // Workers that did not stop may still map their lanes: keep the charges and this page's
           // guard, so no successor starts over them. A failure after they stopped, such as the
           // final sync, is still reported below.
-          if (!filesystem.stopped) throwFailures();
+          if (!filesystem.stopped) throwFailures(failures.concat(stopErrors));
           reservations.dispose();
           restoreControlAllocator();
           adapters.clear();
           for (const name of programs.keys()) registry?.unregister(name);
           programs.clear();
           if (owners[ownerKey] === token) delete owners[ownerKey];
-          throwFailures();
+          throwFailures(failures.concat(stopErrors));
         };
       });
       const pendingDisposal = finishDisposal(disposalPreparation, false);
@@ -1351,10 +1403,15 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       } catch (error) {
         failures.push(error);
       }
-      return pendingDisposal;
+      return filesystem.boundedByKernelExit(pendingDisposal);
     },
   };
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
+  // Register private installer filesystem hooks before `ProgramCollection` runs startup installs.
+  programFsOwners.set(runtime, {
+    matchFileContent: (path, expected, opts) => filesystem.matchFileContent(path, expected, opts),
+    replaceFileIfMatches: (path, bytes, opts) => filesystem.replaceFileIfMatches(path, bytes, opts),
+  });
   const programHost: ProgramHost = {
     path: () =>
       Array.from(
@@ -1362,19 +1419,25 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       ),
     load: async (path) => {
       assertLive();
-      return (await getRegistry()).resolve(path, "/", assertLive);
+      return (await getRegistry()).prepare(path, "/", assertLive);
     },
+    // Launches the interpreter registration that script admission checked, never a new lookup.
     launchInterpreter: async (interpreter, context, _service) => {
-      const executable = await (await getRegistry()).check(interpreter);
-      if ("command" in executable) {
-        const { ExecutableFormatError } = await import("./proc/start-failure.js");
-        throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
-      }
-      const execution = executable.execution;
-      if (!execution) throw new Error(`Unbound interpreter adapter: ${executable.adapter}`);
-      return execution.launch({ ...context, adapter: executable.adapter, execution });
+      const selected = context.interpreter;
+      if (!selected)
+        throw new Error(`Interpreter was not admitted with this script: ${interpreter}`);
+      const { adapter, execution } = selected;
+      if (!execution) throw new Error(`Unbound interpreter adapter: ${adapter}`);
+      // A nested script's own dispatch takes the next admitted interpreter, if any.
+      return execution.launch({
+        ...context,
+        adapter,
+        execution,
+        interpreter: selected.interpreter,
+      });
     },
   };
+  runtimeInterpreterLaunchers.add(programHost.launchInterpreter);
   // The embedder's program options are read here, and their getters may throw.
   const programCollection = constructing(() => {
     const collection = new ProgramCollection(runtime, programHost, options.programs);

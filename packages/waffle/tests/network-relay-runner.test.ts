@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { beforeAll, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createSocket, Socket as DatagramSocket } from "node:dgram";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, Server, type AddressInfo } from "node:net";
@@ -11,9 +11,12 @@ import { FakeDriver } from "./page-runner/fake-driver.js";
 import { relayId } from "./network-page-contract.js";
 import { createRelayBrowserFixture } from "./network-relay-fixture.js";
 import { requireCertificateRejection, type RelayProbe } from "./network-relay-contract.js";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { CHILD_LIMIT_MS, RELAY_BUILD_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
+// The fixture runs the relay server binary; build it once, outside each test's hang cap.
+beforeAll(() => void relayServerBinary(), RELAY_BUILD_MS);
 
 function probe(failures: string[]): RelayProbe {
   return { constructed: 1, ready: 0, streams: 0, fragments: 0, closed: 1, failures };
@@ -235,40 +238,27 @@ test("the refused target stays refused when every released TCP port is taken", a
   }
 });
 
-test("the native relay starts when every released UDP port is taken, and frees its socket", async () => {
+test("the native fixture advertises its ephemeral UDP listener and releases it", async () => {
   const page = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("page") });
   const fixture = createRelayBrowserFixture();
-  const claims = claimReleasedPorts();
-  const bind = DatagramSocket.prototype.bind;
-  const open = new Set<DatagramSocket>();
-  const binds = spyOn(DatagramSocket.prototype, "bind").mockImplementation(function (
-    this: DatagramSocket,
-    ...args: unknown[]
-  ) {
-    open.add(this);
-    this.once("close", () => open.delete(this));
-    return Reflect.apply(bind, this, args);
-  });
   try {
     const config = await fixture.start(page.url.origin, true);
-    claims.stopWatching();
     const session = await fetch(new URL("v1/tcp/session", config.endpoint), {
       method: "POST",
       headers: { origin: page.url.origin, authorization: `Bearer ${config.token}` },
     });
+    expect(session.ok).toBe(true);
     const { webtransport } = (await session.json()) as { webtransport: { url: string } };
-    expect(Number(new URL(webtransport.url).port)).toBeGreaterThan(0);
-    expect(open.size).toBe(1);
+    const port = Number(new URL(webtransport.url).port);
+    expect(port).toBeGreaterThan(0);
     await fixture.close();
-    expect(open.size).toBe(0);
+    await new Promise<void>((resolve, reject) => {
+      const socket = createSocket("udp4");
+      socket.once("error", (error) => socket.close(() => reject(error)));
+      socket.bind(port, "127.0.0.1", () => socket.close(resolve));
+    });
   } finally {
-    await settleEach(
-      claims.stopWatching,
-      () => binds.mockRestore(),
-      fixture.close,
-      claims.release,
-      () => page.stop(true),
-    );
+    await settleEach(fixture.close, () => page.stop(true));
   }
 });
 

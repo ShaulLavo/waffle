@@ -3,10 +3,12 @@ import type { RuntimeRootOptions } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
-import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
+import { createWorkerPipeCodec, WorkerPipeHost } from "../proc/worker-pipes.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import {
   createWorkerProcessTransport,
+  ownerAttachmentPort,
+  workerProcessPipeRegistry,
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
@@ -45,6 +47,13 @@ export async function commandShell(
     }),
     postMessage: (message) => notices.push(message),
   });
+  // The root's guest pipes: each notice registers its pipe with the owner before a spawn names it.
+  const pipes = new WorkerPipeHost({
+    transport,
+    registry: workerProcessPipeRegistry(transport),
+    pipe: { capacity: 4096 },
+    notice: (handle) => ownerAttachmentPort(service.processOwner(transport.pid)).postPipe(handle),
+  });
   const supervisor = await service.ready();
   const flush = async () => {
     while (notices.length) await service.runtimeMessage(notices.shift()!, transport.pid);
@@ -57,6 +66,8 @@ export async function commandShell(
     filesystem,
     client,
     transport,
+    /** A pipe of the root, as its guest creates one: `[reader, writer]`. */
+    createPipe: () => pipes.createPipe(),
     async spawn(
       executable: string,
       argv = [executable],
@@ -93,7 +104,7 @@ export async function commandShell(
         throw new Error("missing file");
       const handle = resolved.node;
       filesystem.retain(handle);
-      descriptors.openAt(fd, { kind: "file", handle, offset: 0, append }, 2n | 64n, 0n, () =>
+      descriptors.openAt(fd, { kind: "file", handle, append }, 2n | 64n, 0n, () =>
         filesystem.release(handle),
       );
     },

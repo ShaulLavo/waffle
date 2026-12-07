@@ -353,7 +353,7 @@ test("acknowledged close reports an unbind failure and keeps the lease for the o
   const listener = await server.call("listenPath", "/ack");
   tree.failUnbinds = 1;
   expect(await server.call("close", listener)).toBe(ERROR);
-  expect(await server.error()).toMatchObject({ code: "EUNKNOWN29", syscall: "close" });
+  expect(await server.error()).toMatchObject({ code: "EIO", syscall: "close" });
   expect(await server.call("connectPath", "/ack")).toBe(ERROR);
   expect((await server.error()).code).toBe("ECONNREFUSED");
   expect(owner.retained()).toBe(true);

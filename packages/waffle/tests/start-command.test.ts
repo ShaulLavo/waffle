@@ -17,7 +17,7 @@ const options = { filesystem: "runtime-root" } as const;
 async function install(runtime: Runtime, launch: Parameters<Runtime["registerAdapter"]>[1]) {
   runtime.registerAdapter("control", launch);
   runtime.registerProgram("/fixture", { adapter: "control", source: moduleBytes });
-  await runtime.filesystem.writeFile("/fixture", "");
+  await runtime.filesystem.writeFile("/fixture", "", { mode: 0o755 });
 }
 
 test("kill drops an awaiting activation before it reserves any process", async () => {

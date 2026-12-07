@@ -1,6 +1,10 @@
 import { createRuntime, type ProcessStartState } from "../runtime.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { WorkerProcessClient, workerProcessPipeRegistry } from "../proc/worker-client.js";
+import {
+  ownerAttachmentPort,
+  WorkerProcessClient,
+  workerProcessPipeRegistry,
+} from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import type { ProcessStartWorkerRequest } from "./fixtures/process-start-worker.js";
 import { pageRootClient } from "./fixtures/page-root-client.js";
@@ -87,12 +91,12 @@ export async function processStarts(): Promise<ProcessStartReport> {
   const restoreMessageChannel = poisonMessageChannel();
   try {
     for (const adapter of ["normal", "held", "missing"])
-      await runtime.filesystem.writeFile(`/${adapter}`, source);
+      await runtime.filesystem.writeFile(`/${adapter}`, source, { mode: 0o755 });
     await service.adoptRuntimeRoot(root, { memory: [] });
     const initialClient = connect(service);
     const pipes = new WorkerPipeHost({
       transport: root,
-      postMessage: initialClient.options.postMessage,
+      notice: (handle) => ownerAttachmentPort(service.processOwner(root.pid)).postPipe(handle),
       registry: workerProcessPipeRegistry(root),
     });
     const [reader, writer] = pipes.createPipe();

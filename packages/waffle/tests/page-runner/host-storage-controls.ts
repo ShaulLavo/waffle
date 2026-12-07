@@ -179,7 +179,7 @@ class StorageDriver extends PlaywrightDriver {
   observation: unknown;
   admissionRejected = false;
   terminalRejected = false;
-  override async script(source: string, signal: AbortSignal): Promise<unknown> {
+  override async script(source: string, signal: AbortSignal, until?: number): Promise<unknown> {
     if (!this.admissionRejected && source.includes("Host receiver admission repeated")) {
       const rejected = await super.script(
         "if (window.__suiteConfiguration.caseId !== 'storage') return null; try { window.__hostCase.allocateDatabase('before-admission', 'waffle-workspace'); return false; } catch(error) { return String(error).includes('Duplicate or out-of-phase task'); }",
@@ -200,7 +200,7 @@ class StorageDriver extends PlaywrightDriver {
         this.terminalRejected = true;
       }
     }
-    return super.script(source, signal);
+    return super.script(source, signal, until);
   }
   private stoppingStorage: ReturnType<PlaywrightDriver["stop"]> | undefined;
   override stop(): ReturnType<PlaywrightDriver["stop"]> {

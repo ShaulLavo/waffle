@@ -7,7 +7,14 @@ import type { ProgramPackage } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
+import {
+  onAbandonedTest,
+  realGlobalWorker,
+  swapGlobalWorker,
+  useGlobalWorkerRestore,
+} from "./helpers/test-worker.js";
 
+useGlobalWorkerRestore();
 let runtime: Runtime | undefined;
 let tables: DescriptorTable[] = [];
 afterEach(async () => {
@@ -44,7 +51,7 @@ test("optional Git metadata requires an explicitly registered interpreter and ne
       counts.launch++;
       throw new Error("must not launch");
     });
-    await owner.filesystem.writeFile("/bin/bun", "explicit interpreter\n");
+    await owner.filesystem.writeFile("/bin/bun", "explicit interpreter\n", { mode: 0o755 });
     owner.registerProgram("/bin/bun", {
       adapter: "explicit:bun",
       source: async () => {
@@ -82,7 +89,14 @@ async function metadataOnly(
   const compiling = spyOn(WebAssembly, "compile");
   const streaming = spyOn(WebAssembly, "compileStreaming");
   const instantiating = spyOn(WebAssembly, "instantiate");
-  const previousWorker = globalThis.Worker;
+  const restoreSpies = () => {
+    fetching.mockRestore();
+    compiling.mockRestore();
+    streaming.mockRestore();
+    instantiating.mockRestore();
+  };
+  const disarmSpies = onAbandonedTest(restoreSpies);
+  let restoreWorker = () => {};
   let workers = 0;
   try {
     const owner = createRuntime({
@@ -98,12 +112,14 @@ async function metadataOnly(
       },
     });
     runtime = owner;
-    globalThis.Worker = class extends previousWorker {
-      constructor(...args: ConstructorParameters<typeof Worker>) {
-        workers++;
-        super(...args);
-      }
-    };
+    restoreWorker = swapGlobalWorker(
+      class extends realGlobalWorker {
+        constructor(...args: ConstructorParameters<typeof Worker>) {
+          workers++;
+          super(...args);
+        }
+      },
+    );
     const pkg = await build(owner, counts);
     await owner.programs.onDemand(pkg);
     const shell = await createProgramShell(owner, tables);
@@ -120,10 +136,8 @@ async function metadataOnly(
     expect(counts).toEqual({ source: 0, prepare: 0, launch: 0 });
     expect(owner.programs.status().every((entry) => entry.state.kind === "registered")).toBe(true);
   } finally {
-    fetching.mockRestore();
-    compiling.mockRestore();
-    streaming.mockRestore();
-    instantiating.mockRestore();
-    globalThis.Worker = previousWorker;
+    restoreSpies();
+    restoreWorker();
+    disarmSpies();
   }
 }

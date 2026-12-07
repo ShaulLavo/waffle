@@ -16,7 +16,7 @@ function sharedTotal(endpoint: Endpoint): number {
   return used.bytes + used.records;
 }
 
-describe("review round 2 reproductions", () => {
+describe("scavenger, relay recovery, and waiter wake interleavings", () => {
   test("an unfenced sweep paused for half the lap space never frees a live page", () => {
     const page = new PipeRealm();
     const pipe = new page.pipes.PipeController({ capacity: 8192, relay: "manual" });
@@ -166,7 +166,7 @@ describe("review round 2 reproductions", () => {
   });
 });
 
-describe("review round 3 reproductions", () => {
+describe("tag-back and reader lap interleavings", () => {
   for (const consumed of [4095, 16383] as const) {
     test(`a tag-back that lands after the reader passed the page frees it (${consumed === 4095 ? "first page" : "whole ring"} read)`, () => {
       const page = new PipeRealm();

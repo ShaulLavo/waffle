@@ -112,6 +112,7 @@ async function assertFailure(
     expect(nativeBytes(failure)).toBeLessThanOrEqual(64 * 1024);
     if (runner === "controls")
       expect(failure).toContain("Cannot confirm webkit shutdown from process groups");
+    if (runner === "link") expect(failure).toEndWith("Last page step: webkit: page not opened\n");
   } finally {
     if (child.exitCode === null) child.kill();
     await child.exited;

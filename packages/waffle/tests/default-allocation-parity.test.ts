@@ -56,8 +56,8 @@ function withPublisherFilesystemWorker(expected: string[]) {
 function withExecutionObservation(expected: string[]) {
   const oldDirectory = '"initial":720928,"maximum":720928,"growable":false';
   expect(expected.filter((event) => event.includes(oldDirectory))).toHaveLength(2);
-  // Each slot owns native return, its diagnostic, logical P/Q/kind and image admission.
-  const directoryBytes = 32 + 1024 * (93 + START_DIAGNOSTIC_WORDS) * 8;
+  // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission and pgid/sid/execCommitted.
+  const directoryBytes = 32 + 1024 * (96 + START_DIAGNOSTIC_WORDS) * 8;
   const events = expected.map((event) =>
     event.replace(
       oldDirectory,
@@ -80,7 +80,8 @@ function withExecutionObservation(expected: string[]) {
 }
 /**
  * The page root spawns through the process owner: the owner's fault word, the root image's
- * request lane and the owner Worker, all made while the root is adopted.
+ * request lane, the owner Worker and the owner's 68 KiB authority lane on the VFS kernel, all
+ * made while the root is adopted.
  */
 function withProcessOwner(expected: string[]) {
   const made = (constructor: string, descriptor: unknown) =>
@@ -97,10 +98,56 @@ function withProcessOwner(expected: string[]) {
     .concat(
       made("SharedArrayBuffer", { initial: 4, maximum: 4, growable: false }),
       made("SharedArrayBuffer", { initial: 16, maximum: 16, growable: false }),
+      made("SharedArrayBuffer", { initial: 69632, maximum: 69632, growable: false }),
       made("Worker", {
         url: "process-owner-worker",
         options: { type: "module", name: "waffle-process-owner" },
       }),
+    )
+    .sort();
+}
+/**
+ * Each image's owner request lane grows from 16 to 24 bytes: two Int32 words for the launch
+ * attachment marker and the pipe-notice watermark (proc/owner/lane.ts).
+ */
+function withOwnerLaneWatermarks(expected: string[]) {
+  const lane = '"initial":16,"maximum":16,"growable":false';
+  const events = expected.slice();
+  for (const purpose of ["connection", "group", "guest"])
+    for (const outcome of ["attempt", "success"]) {
+      const index = events.findIndex(
+        (event) =>
+          event.includes(`"purpose":"${purpose}"`) &&
+          event.includes(lane) &&
+          event.includes(`"outcome":"${outcome}"`),
+      );
+      expect(index).toBeGreaterThanOrEqual(0);
+      events[index] = events[index]!.replace(lane, '"initial":24,"maximum":24,"growable":false');
+    }
+  return events.sort();
+}
+/**
+ * Each image's request area adds its body region, growable to the 128 KiB request limit, and
+ * the process owner adds its 4-byte doorbell (proc/owner/lane.ts).
+ */
+function withOwnerRequestAreas(expected: string[]) {
+  const made = (purpose: string, descriptor: unknown) =>
+    ["attempt", "success"].map((outcome) =>
+      JSON.stringify({
+        realm: "page-owned-javascript",
+        purpose,
+        constructor: "SharedArrayBuffer",
+        descriptor,
+        outcome,
+      }),
+    );
+  const body = { initial: 8192, maximum: 131072, growable: true };
+  return expected
+    .concat(
+      made("connection", { initial: 4, maximum: 4, growable: false }),
+      made("connection", body),
+      made("group", body),
+      made("guest", body),
     )
     .sort();
 }
@@ -120,12 +167,12 @@ function withBootstrapClaims(expected: string[]) {
       );
   return events.sort();
 }
-/** Nine reply words and four private futex-record words replace the original five replies. */
+/** Nine reply words, four private futex-record words and one startup-revocation word replace the original five replies. */
 function withGroupMemberCells(expected: string[]) {
   const oldReply = '"initial":20,"maximum":20,"growable":false';
   expect(expected.filter((event) => event.includes(oldReply))).toHaveLength(2);
   return expected
-    .map((event) => event.replace(oldReply, '"initial":52,"maximum":52,"growable":false'))
+    .map((event) => event.replace(oldReply, '"initial":56,"maximum":56,"growable":false'))
     .sort();
 }
 /** Reused pipe registry cells: 65,536 cells replace 1,048,576 append-only ones. */
@@ -189,6 +236,16 @@ function withKernelLanes(expected: string[], fallback: boolean) {
   give(remaining, ["startup"], fixed(16384));
   return remaining.sort();
 }
+/**
+ * Each filesystem context identity adds its fixed 64 KiB shared descriptor slot table
+ * (`VFS_SLOT_TABLE_BYTES`, 4,096 x 16 B slots) alongside its 68 KiB kernel lane.
+ */
+function withKernelSlotTables(expected: string[]) {
+  const identities = ["startup", "connection", "connection", "fork", "group", "guest"];
+  const events = expected.slice();
+  give(events, identities, fixed(65536));
+  return events.sort();
+}
 for (const [mode, agent] of [
   ["normal", "desktop"],
   ["fallback", "desktop"],
@@ -246,19 +303,25 @@ for (const [mode, agent] of [
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(multiset(current)).toEqual(
-        withKernelLanes(
-          withProcessOwner(
-            withPublisherFilesystemWorker(
-              withReusableRegistryCells(
-                withGroupMemberCells(
-                  withBootstrapClaims(
-                    withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+        withKernelSlotTables(
+          withOwnerRequestAreas(
+            withOwnerLaneWatermarks(
+              withKernelLanes(
+                withProcessOwner(
+                  withPublisherFilesystemWorker(
+                    withReusableRegistryCells(
+                      withGroupMemberCells(
+                        withBootstrapClaims(
+                          withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
+                mode === "fallback",
               ),
             ),
           ),
-          mode === "fallback",
         ),
       );
       // No page-owned startup construction is a growable buffer sized for a data segment.

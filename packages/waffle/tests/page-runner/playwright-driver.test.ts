@@ -504,6 +504,35 @@ test.each(["confirmed", "failed"])(
   },
 );
 
+for (const late of [false, true]) {
+  test(`a short owner deadline ${late ? "still times out after" : "does not race"} the probe bound`, async () => {
+    const raw = Promise.withResolvers<unknown>();
+    const driver = new PlaywrightDriver("chromium", "/unused/owner-deadline");
+    Reflect.set(driver, "page", { evaluate: () => raw.promise });
+    try {
+      const pending = driver.script(
+        "return true;",
+        new AbortController().signal,
+        performance.now() + 20,
+      );
+      if (!late) {
+        await Bun.sleep(40);
+        raw.resolve(JSON.stringify({ value: true }));
+        expect(await pending).toBe(true);
+        expect(driver.uncertain).toBe(false);
+        return;
+      }
+      await expect(pending).rejects.toMatchObject({
+        name: "WebDriverError",
+        code: "script timeout",
+      });
+      expect(driver.uncertain).toBe(true);
+    } finally {
+      raw.resolve(null);
+    }
+  }, 10_000);
+}
+
 /** Runs the driver's page function in this process, standing in for the page's main world. */
 function localPage(answers: unknown[]) {
   return {

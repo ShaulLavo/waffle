@@ -1,6 +1,7 @@
 import {
   activeScratchBytes,
   closeProcess,
+  laneCancelHookCount,
   openFdCount,
   setProcessCaller,
 } from "./fixtures/dispatcher-probes.js";
@@ -25,6 +26,7 @@ import {
   type RemovalLifecycleState,
   type TombstoneRemovalBackend,
 } from "../vfs/ownership/index.js";
+import { beginLaneAttach } from "../vfs/runtime-bridge.js";
 import {
   DoorbellState,
   LANE_PAYLOAD_BYTES,
@@ -38,6 +40,7 @@ import {
   VfsKernelDispatcher,
   VfsOpcode,
   VfsOwnerLostError,
+  WORD_ATTACH_GENERATION,
   WORD_GUEST_FRAME_SEQ,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
@@ -61,6 +64,7 @@ import {
   WORD_REQUEST_INCARNATION,
   WORD_RES_HI,
   WORD_RES_LO,
+  StatFlagBit,
   loadI64,
   storeI64,
 } from "../vfs/transport/lane-layout.js";
@@ -76,6 +80,15 @@ async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Prom
     expect(err).toBeInstanceOf(VfsErrnoError);
     expect((err as VfsErrnoError).errno).toBe(expected);
   }
+}
+
+/** Fail with `label` if `promise` has not settled within `ms`, instead of a bare test timeout. */
+function hangCap<T>(promise: Promise<T>, label: string, ms = 2000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const capped = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`hang cap (${ms} ms): ${label}`)), ms);
+  });
+  return Promise.race([promise, capped]).finally(() => clearTimeout(timer));
 }
 
 async function waitUntil(pred: () => boolean, timeoutMs = 2000): Promise<void> {
@@ -187,6 +200,250 @@ test("a guest filesystem request rings the native port with no atomic waiter", a
     MessagePort.prototype.close = close;
     guest.close();
     dispatcher.detachLane(laneId);
+  }
+});
+
+/** Flush queued MessagePort deliveries on the current event loop. */
+async function flushPortTurn(): Promise<void> {
+  const probe = new MessageChannel();
+  await new Promise<void>((resolve) => {
+    probe.port1.onmessage = () => resolve();
+    probe.port2.postMessage(0);
+  });
+  probe.port1.close();
+  probe.port2.close();
+}
+
+/** Pause `statPathWithCacheability` after its real lookup when the requested path matches `match`. */
+function pauseStatLookup(engine: VfsEngine, match: string) {
+  const original = engine.wasiOpsHost.bind(engine);
+  const paused = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let armed = true;
+  engine.wasiOpsHost = (() => {
+    const host = original();
+    const resolve = host.resolve.bind(host);
+    return {
+      ...host,
+      async resolve(rawPath, policy) {
+        const result = await resolve(rawPath, policy);
+        if (armed && dec.decode(rawPath) === match) {
+          armed = false;
+          paused.resolve();
+          await release.promise;
+        }
+        return result;
+      },
+    };
+  }) as typeof engine.wasiOpsHost;
+  return {
+    paused: paused.promise,
+    release: () => release.resolve(),
+    restore: () => {
+      engine.wasiOpsHost = original;
+    },
+  };
+}
+
+for (const useWaitAsyncDoorbell of [true, false]) {
+  const doorbell = useWaitAsyncDoorbell ? "an atomic waiter" : "the port";
+  test(`re-attaching a lane retires its previous attachment (doorbell: ${doorbell})`, async () => {
+    const engine = new VfsEngine();
+    await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+    const supervisor = new LaneSupervisor({ maxLanes: 1, ownerEpoch: 3 });
+    const dispatcher = new VfsKernelDispatcher(engine, supervisor, { useWaitAsyncDoorbell });
+    const { guest, laneId, ctrl } = attachGuest(supervisor, dispatcher, ROOT_CALLER);
+    await guest.mkdir("/first", 0o755);
+    await guest.stat("/first");
+    // Let the attachment re-arm its doorbell waiter after the last reply.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const lane = supervisor.registerExternalLane(laneId, ctrl.buffer as SharedArrayBuffer);
+    const first = Reflect.get(guest, "port") as MessagePort;
+    const ch = new MessageChannel();
+    const nextGen = beginLaneAttach(lane.view.sab);
+    await hangCap(
+      dispatcher.attachLaneSettled(lane.view, ch.port1, {
+        caller: ROOT_CALLER,
+        generation: nextGen,
+      }),
+      "re-attach settled",
+    );
+    const next = new VfsGuestClient({
+      laneId,
+      sab: lane.view.sab,
+      doorbellPort: ch.port2,
+      ownerEpoch: lane.ownerEpoch,
+      caller: ROOT_CALLER,
+      attachGeneration: nextGen,
+    });
+    try {
+      expect(laneCancelHookCount(dispatcher, ROOT_CALLER.pid, laneId)).toBe(1);
+      // The new client's first request carries incarnation 1, below the old attachment's last.
+      expect((await hangCap(next.stat("/first"), "new client's first stat")).kind).toBe(
+        "directory",
+      );
+      await hangCap(next.mkdir("/second", 0o755), "new client's mkdir");
+      expect((await hangCap(next.stat("/second"), "new client's second stat")).kind).toBe(
+        "directory",
+      );
+      // Publish a claimable STAT_AT request without ringing the new doorbell: posting to the retired
+      // port must NOT wake the dispatcher, while ringing the new port claims and completes it.
+      const pathBytes = enc.encode("/first");
+      lane.view.payload.set(pathBytes, 0);
+      Atomics.store(lane.view.ctrl, WORD_OPCODE, VfsOpcode.STAT_AT);
+      Atomics.store(lane.view.ctrl, WORD_FLAGS, StatFlagBit.FOLLOW | StatFlagBit.ROOTED);
+      storeI64(lane.view.ctrl, WORD_ARG0_LO, WORD_ARG0_HI, -1n);
+      Atomics.store(lane.view.ctrl, WORD_FRAME_LEN, pathBytes.byteLength);
+      Atomics.store(lane.view.ctrl, WORD_AUX_LEN, 0);
+      Atomics.store(lane.view.ctrl, WORD_CANCEL, 0);
+      Atomics.store(lane.view.ctrl, WORD_GUEST_FRAME_SEQ, 0);
+      Atomics.store(lane.view.ctrl, WORD_REQUEST_INCARNATION, 99);
+      Atomics.store(lane.view.ctrl, WORD_STATE, LaneState.REQUEST_READY);
+      first.postMessage(0);
+      await flushPortTurn();
+      await flushPortTurn();
+      expect(Atomics.load(lane.view.ctrl, WORD_STATE)).toBe(LaneState.REQUEST_READY);
+
+      ch.port2.postMessage(0);
+      await hangCap(
+        (async () => {
+          while (Atomics.load(lane.view.ctrl, WORD_STATE) !== LaneState.DONE) {
+            await flushPortTurn();
+          }
+        })(),
+        "new port completes probe request",
+      );
+      expect(Atomics.load(lane.view.ctrl, WORD_ERRNO)).toBe(0);
+      Atomics.store(lane.view.ctrl, WORD_STATE, LaneState.IDLE);
+    } finally {
+      next.close();
+      guest.close();
+      await dispatcher.detachLaneSettled(laneId);
+    }
+    expect(laneCancelHookCount(dispatcher, ROOT_CALLER.pid, laneId)).toBe(0);
+  });
+}
+
+test("re-attach joins an in-flight stat lookup before the replacement can publish or receive bytes", async () => {
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+  const supervisor = new LaneSupervisor({ maxLanes: 1, ownerEpoch: 5 });
+  const dispatcher = new VfsKernelDispatcher(engine, supervisor, { useWaitAsyncDoorbell: true });
+  const { guest, laneId, ctrl } = attachGuest(supervisor, dispatcher, ROOT_CALLER);
+  await guest.mkdir("/dir", 0o755);
+  const fd = await guest.open("/file", { access: "write", create: true, mode: 0o644 });
+  await guest.write(fd, enc.encode("hello"));
+  await guest.closeFd(fd);
+
+  const hook = pauseStatLookup(engine, "/dir");
+  const ch = new MessageChannel();
+  let next: VfsGuestClient | undefined;
+  try {
+    void guest.stat("/dir").catch(() => {});
+    await hangCap(hook.paused, "old stat paused after lookup");
+    guest.close();
+
+    const lane = supervisor.registerExternalLane(laneId, ctrl.buffer as SharedArrayBuffer);
+    const nextGen = beginLaneAttach(lane.view.sab);
+    let attachResolved = false;
+    const reattach = dispatcher
+      .attachLaneSettled(lane.view, ch.port1, { caller: ROOT_CALLER, generation: nextGen })
+      .then((attached) => {
+        attachResolved = true;
+        return attached;
+      });
+    next = new VfsGuestClient({
+      laneId,
+      sab: lane.view.sab,
+      doorbellPort: ch.port2,
+      ownerEpoch: lane.ownerEpoch,
+      caller: ROOT_CALLER,
+      attachGeneration: nextGen,
+    });
+    let nextSettled = false;
+    const nextStat = next.stat("/file").finally(() => {
+      nextSettled = true;
+    });
+    await flushPortTurn();
+    expect(attachResolved).toBe(false);
+    expect(nextSettled).toBe(false);
+    expect(Atomics.load(ctrl, WORD_STATE)).toBe(LaneState.IN_PROGRESS);
+    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBeLessThan(nextGen);
+
+    hook.release();
+    expect(await hangCap(reattach, "re-attach after old lookup settled")).toBe(true);
+    const stat = await hangCap(nextStat, "replacement stat /file");
+    await hangCap(dispatcher.drain(), "dispatcher drain");
+    expect(stat.kind).toBe("file");
+    expect(stat.size).toBe(5n);
+  } finally {
+    hook.release();
+    hook.restore();
+    next?.close();
+    guest.close();
+    ch.port1.close();
+    ch.port2.close();
+    await dispatcher.detachLaneSettled(laneId);
+  }
+});
+
+test("detachLaneSettled waits for an earlier retired attachment's in-flight task", async () => {
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+  const supervisor = new LaneSupervisor({ maxLanes: 1, ownerEpoch: 5 });
+  const dispatcher = new VfsKernelDispatcher(engine, supervisor, { useWaitAsyncDoorbell: true });
+  const { guest, laneId, ctrl } = attachGuest(supervisor, dispatcher, ROOT_CALLER);
+  await guest.mkdir("/dir", 0o755);
+
+  const hook = pauseStatLookup(engine, "/dir");
+  const ch = new MessageChannel();
+  let next: VfsGuestClient | undefined;
+  try {
+    void guest.stat("/dir").catch(() => {});
+    await hangCap(hook.paused, "old stat paused after lookup");
+    guest.close();
+
+    const lane = supervisor.registerExternalLane(laneId, ctrl.buffer as SharedArrayBuffer);
+    const nextGen = beginLaneAttach(lane.view.sab);
+    const reattach = dispatcher.attachLaneSettled(lane.view, ch.port1, {
+      caller: ROOT_CALLER,
+      generation: nextGen,
+    });
+    next = new VfsGuestClient({
+      laneId,
+      sab: lane.view.sab,
+      doorbellPort: ch.port2,
+      ownerEpoch: lane.ownerEpoch,
+      caller: ROOT_CALLER,
+      attachGeneration: nextGen,
+    });
+    const nextStatError = next.stat("/dir").then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    let detachResolved = false;
+    const detaching = dispatcher.detachLaneSettled(laneId).then(() => {
+      detachResolved = true;
+    });
+    await flushPortTurn();
+    expect(detachResolved).toBe(false);
+
+    hook.release();
+    await hangCap(detaching, "detach settled after old task finished");
+    expect(await hangCap(reattach, "superseded re-attach settled")).toBe(false);
+    expect(await hangCap(nextStatError, "detached replacement fails")).toBeInstanceOf(
+      VfsOwnerLostError,
+    );
+  } finally {
+    hook.release();
+    hook.restore();
+    next?.close();
+    guest.close();
+    ch.port1.close();
+    ch.port2.close();
+    await dispatcher.detachLaneSettled(laneId);
   }
 });
 
@@ -657,8 +914,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     await viewHost.close();
   });
 
-  test("Round 2 regressions: cred-gen cache, kernel-owned auth & groups, EBUSY overlap, framed OFD/append/cancel, detach & I/O isolation, partial DELETED slot, view race, and fused ceiling", async () => {
-    // 1. Findings #1, #2, #3, #9: credential generation, kernel-owned groups/FD isolation, EBUSY overlap, fused ceiling
+  test("cred-gen cache, kernel-owned auth & groups, EBUSY overlap, framed OFD/append/cancel, detach & I/O isolation, partial DELETED slot, view race, and fused ceiling", async () => {
+    // 1. Credential generation, kernel-owned groups/FD isolation, EBUSY overlap, fused ceiling
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
@@ -710,7 +967,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         caller: plainCaller,
       });
 
-      // Finding #1: credential change while stat is in flight MUST NOT populate cache under new caller,
+      // Credential change while stat is in flight MUST NOT populate cache under new caller,
       // AND kernel setProcessCaller() bumps namespaceEpoch so stale cached entries invalidate even
       // without guest calling setCaller()!
       const pendingStat = g1.stat("/priv/secret.txt");
@@ -729,7 +986,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       setProcessCaller(disp, ROOT_CALLER.pid, plainCaller);
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
 
-      // Finding #2: supplementary groups enforced from kernel-owned process credentials & FDs isolated by lane PID
+      // Supplementary groups enforced from kernel-owned process credentials & FDs isolated by lane PID
       setProcessCaller(disp, ROOT_CALLER.pid, grpCaller);
       g1.setCaller(grpCaller);
       const grpFd = await g1.open("/group-only.txt", { access: "read" });
@@ -737,14 +994,14 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await expectErrno(g2.fstat(grpFd), Errno.EBADF); // lane 2 cannot access lane 1's FD!
       await g1.closeFd(grpFd);
 
-      // Finding #3: overlapping async call on same lane rejects EBUSY without corrupting active request
+      // Overlapping async call on same lane rejects EBUSY without corrupting active request
       setProcessCaller(disp, ROOT_CALLER.pid, ROOT_CALLER);
       g1.setCaller(ROOT_CALLER);
       const active = g1.stat("/group-only.txt");
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EBUSY);
       expect((await active).size).toBe(12n);
 
-      // Finding #9: fused readFile validates explicit positive maxBytes & transport ceiling
+      // Fused readFile validates explicit positive maxBytes & transport ceiling
       await expectErrno(g1.readFile("/group-only.txt", 0), Errno.EINVAL);
       await expectErrno(g1.readFile("/group-only.txt", 512 * 1024), Errno.ERANGE);
       await expectErrno(g1.readFile("/group-only.txt", 4), Errno.ERANGE);
@@ -754,7 +1011,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 2. Finding #4: shared-OFD >64 KiB read contention, concurrent >64 KiB O_APPEND atomicity, and input-frame cancellation
+    // 2. Shared-OFD >64 KiB read contention, concurrent >64 KiB O_APPEND atomicity, and input-frame cancellation
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
@@ -870,7 +1127,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 3. Finding #5: independent detachLane, direct close() wake, fatal I/O worker wake, and termination cleanup
+    // 3. Independent detachLane, direct close() wake, fatal I/O worker wake, and termination cleanup
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
@@ -920,7 +1177,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 4. Finding #7: partial final tombstone publication (slot 0 DELETED, slot 1 DELETING) repairs slot 1 on retry!
+    // 4. Partial final tombstone publication (slot 0 DELETED, slot 1 DELETING) repairs slot 1 on retry!
     {
       const slots: [RemovalLifecycleState, RemovalLifecycleState] = ["active", "active"];
       const exts = new Set<number>([0]);
@@ -971,7 +1228,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       expect(catalogDeletedCalls).toBe(1);
     }
 
-    // 5. Finding #8: scoped RuntimeView creation racing shutdown closes root cleanly & rejects duplicate concurrent viewId!
+    // 5. Scoped RuntimeView creation racing shutdown closes root cleanly & rejects duplicate concurrent viewId!
     {
       const viewEng = new VfsEngine();
       const rootMnt = await viewEng.mount({
@@ -1014,7 +1271,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     }
   });
 
-  test("Round 4 regressions: atomic staged write publication, exact frame-2 write/read cancel retraction, attachLane credential epoch bump, unmount flush fence, and I/O worker error wiring", async () => {
+  test("atomic staged write publication, exact frame-2 write/read cancel retraction, attachLane credential epoch bump, unmount flush fence, and I/O worker error wiring", async () => {
     // 1. Atomic single-publication regular writes + deterministic frame-2 write cancel + exact read cancel retraction
     {
       const engine = new VfsEngine();
@@ -1191,7 +1448,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await fenceEngine.unmount(mnt.id);
     }
 
-    // 4. Round 5 regressions: concurrent close during staged frame 2, O_TRUNC serialization, and VfsGuestClient read cancel
+    // 4. Concurrent close during staged frame 2, O_TRUNC serialization, and VfsGuestClient read cancel
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });

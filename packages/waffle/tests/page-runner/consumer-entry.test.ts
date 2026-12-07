@@ -709,40 +709,200 @@ test(
   clockTestTimeoutMs,
 );
 /**
- * The run deadline passes while the case document retires: its retirement probe is the first
- * window listing after the case navigation. The fake driver stays healthy, so the run records its
- * own expiry and ends on its own reason, not on a lost driver.
+ * The run deadline passes while the case document retires: either during its initial retirement
+ * probe (`handles`) or during the retirement barrier script (`r.retired = true`). The fake driver
+ * stays healthy, so the run records its own expiry and ends on its own reason, not on a lost
+ * driver or sticky failure.
  */
-test("a run deadline that passes during document retirement ends the run with its own reason", () =>
+for (const phase of ["probe", "barrier"] as const)
+  test(`a run deadline that passes during document retirement (${phase}) ends the run with its own reason`, () =>
+    fixture(async (root) => {
+      const clock = { now: 1_000_000 };
+      const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+      const host = new SteppedHost(),
+        d = driver();
+      let expired = false;
+      if (phase === "probe") {
+        const handles = d.handles.bind(d);
+        d.handles = async (signal?: AbortSignal) => {
+          if (d.navigations === 2 && !expired) {
+            expired = true;
+            clock.now += 10_001;
+            host.tick();
+            signal?.throwIfAborted();
+          }
+          return handles();
+        };
+      } else {
+        const script = d.script.bind(d);
+        d.script = async (source: string) => {
+          if (d.navigations === 2 && source.includes("r.retired = true") && !expired) {
+            expired = true;
+            clock.now += 10_001;
+            host.tick();
+            return null;
+          }
+          return script(source);
+        };
+      }
+      try {
+        const result = await runPageSuiteWith(adapter(), () => d, options(root), host);
+        expect(expired).toBe(true);
+        expect(result.failures.map(({ category, detail }) => ({ category, detail }))).toEqual([
+          { category: "run-timeout", detail: "Absolute run deadline" },
+          { category: "host", detail: "run-timeout" },
+        ]);
+        expect(d.uncertain).toBe(false);
+        expect(d.stopCalls).toBe(1);
+      } finally {
+        now.mockRestore();
+      }
+    }));
+/**
+ * A late external interruption after the run deadline has already latched must not record a second
+ * `interrupted` outcome or replace `run-timeout`.
+ */
+test("a late interrupt after a latched run deadline records only run-timeout", () =>
   fixture(async (root) => {
     const clock = { now: 1_000_000 };
     const now = spyOn(performance, "now").mockImplementation(() => clock.now);
     const host = new SteppedHost(),
-      d = driver();
-    const handles = d.handles.bind(d);
-    let expired = false;
-    d.handles = async (signal?: AbortSignal) => {
-      if (d.navigations === 2 && !expired) {
-        expired = true;
-        clock.now += 10_001;
-        host.tick();
-        signal?.throwIfAborted();
-      }
-      return handles();
+      controller = new AbortController(),
+      a = adapter();
+    a.budgets = () => ({ hello: 2000, heartbeat: 2000, case: 3000, group: 4000, run: 1000 });
+    a.assets = async () => {
+      clock.now += 1001;
+      host.tick();
+      controller.abort("late interrupt");
+      return {};
     };
     try {
-      const result = await runPageSuiteWith(adapter(), () => d, options(root), host);
-      expect(expired).toBe(true);
+      const result = await runPageSuiteWith(
+        a,
+        driver,
+        options(root, { signal: controller.signal }),
+        host,
+      );
       expect(result.failures.map(({ category, detail }) => ({ category, detail }))).toEqual([
         { category: "run-timeout", detail: "Absolute run deadline" },
         { category: "host", detail: "run-timeout" },
       ]);
-      expect(d.uncertain).toBe(false);
-      expect(d.stopCalls).toBe(1);
     } finally {
       now.mockRestore();
     }
   }));
+/**
+ * A late external interruption while a latched `result-timeout` probes a healthy document must not
+ * abort the probe or turn the result timeout into `interrupted` + `driver-lost`.
+ */
+test("a late interrupt during a latched result-timeout probe preserves result-timeout", () =>
+  fixture(async (root) => {
+    const clock = { now: 1_000_000 };
+    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+    const host = new SteppedHost(),
+      controller = new AbortController();
+    class HangingCaseDriver extends FakeDriver {
+      protected override async run(role: unknown, request: unknown): Promise<void> {
+        if (role !== "case") return super.run(role, request);
+        await this.send({ kind: "case-start", caseId: id });
+        void host.nextPoll(false).then(() => {
+          clock.now += 101;
+          host.tick();
+        });
+      }
+    }
+    const d = new HangingCaseDriver("pass", { list: { ids: [id] }, result: true });
+    const handles = d.handles.bind(d);
+    let interruptedProbe = false;
+    d.handles = async (signal?: AbortSignal) => {
+      if (d.navigations === 2 && !interruptedProbe) {
+        interruptedProbe = true;
+        controller.abort("late interrupt");
+        signal?.throwIfAborted();
+      }
+      return handles();
+    };
+    const a = adapter();
+    a.resultWaitMs = 100;
+    try {
+      const result = await runPageSuiteWith(
+        a,
+        () => d,
+        options(root, { signal: controller.signal }),
+        host,
+      );
+      expect(interruptedProbe).toBe(true);
+      expect(result.failures.map(({ category, detail }) => ({ category, detail }))).toEqual([
+        { category: "result-timeout", detail: "result-timeout" },
+        { category: "host", detail: "Error: result-timeout" },
+      ]);
+      expect(d.uncertain).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
+  }));
+/**
+ * A run abort observed inside `FixtureOwner.start` or an admitted JSON route ends cleanly on the
+ * run's reason without adding synthetic `fixture` or `collector` failures.
+ */
+for (const stage of ["start", "route"] as const)
+  test(`a clean run abort during fixture ${stage} records only run-timeout and confirms fixture cleanup`, () =>
+    fixture(async (root) => {
+      const clock = { now: 1_000_000 };
+      const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+      const host = new SteppedHost();
+      class RouteDriver extends FakeDriver {
+        protected override async run(role: unknown, request: unknown): Promise<void> {
+          if (role !== "case") return super.run(role, request);
+          await this.send({ kind: "case-start", caseId: id });
+          const token = new URL(this.currentURL).searchParams.get("token") ?? "";
+          const response = await fetch(`${this.origin}/fixture-data`, {
+            headers: { "X-Waffle-Fixture": token, "X-Waffle-Document": this.currentDoc },
+          }).catch(() => undefined);
+          if (response?.ok) await this.completeDocument();
+        }
+      }
+      const d =
+        stage === "route"
+          ? new RouteDriver("pass", { list: { ids: [id] }, result: true })
+          : driver();
+      const a = adapter();
+      a.fixture = {
+        caseId: id,
+        create: () => ({
+          async start({ signal }) {
+            if (stage === "start") {
+              clock.now += 10_001;
+              host.tick();
+              signal.throwIfAborted();
+            }
+            return [
+              {
+                path: "/fixture-data",
+                async get({ signal: routeSignal }) {
+                  clock.now += 10_001;
+                  host.tick();
+                  routeSignal.throwIfAborted();
+                  return { ok: true };
+                },
+              },
+            ];
+          },
+          async close() {},
+        }),
+      };
+      try {
+        const result = await runPageSuiteWith(a, () => d, options(root), host);
+        expect(result.failures.map(({ category, detail }) => ({ category, detail }))).toEqual([
+          { category: "run-timeout", detail: "Absolute run deadline" },
+          { category: "host", detail: "run-timeout" },
+        ]);
+        expect(result.cleanup.fixture.status).toBe("confirmed");
+        expect(result.cleanup.callbacks.status).toBe("confirmed");
+      } finally {
+        now.mockRestore();
+      }
+    }));
 
 for (const path of [
   "https://foreign/page",

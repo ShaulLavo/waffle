@@ -84,6 +84,8 @@ class PageWorker {
   terminate(): void {
     this.terminateCalls++;
     this.onTerminate?.();
+    for (const listener of Array.from(this.listeners.get("close") ?? []))
+      listener({ isTrusted: true } as Event);
   }
   fail(): void {
     for (const listener of this.listeners.get("error") ?? []) listener(new Event("error"));

@@ -1,4 +1,4 @@
-/* The landing page and the 404 page. One stylesheet; the old page at /old/ has its own. */
+/* The landing page and the 404 page share this one stylesheet. */
 :root {
   --bg: #0a0b0f;
   --panel: #11131a;

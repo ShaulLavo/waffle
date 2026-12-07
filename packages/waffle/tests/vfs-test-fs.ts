@@ -7,6 +7,7 @@ import {
 } from "../core/filesystem.js";
 import { encodePathBytes, isCanonicalPath } from "../core/path-bytes.js";
 import {
+  VFS_SLOT_TABLE_BYTES,
   allocateVfsIdentity,
   createIdentityAllocator,
   createProcessVfsIdentity,
@@ -21,12 +22,14 @@ import type { StagedSuccessor } from "../browser/process-broker/contracts.js";
 
 const utf8Encoder = new TextEncoder();
 
+// Guest fixtures replace the global constructor while the shared filesystem starts lazily.
+const NativeWorker = globalThis.Worker;
 let sharedWorker: Worker | undefined;
 let nextInstanceId = 1;
 
 function getSharedWorker(): Worker {
   if (sharedWorker) return sharedWorker;
-  const worker = new Worker(new URL("./vfs-test-fs-worker.ts", import.meta.url).href, {
+  const worker = new NativeWorker(new URL("./vfs-test-fs-worker.ts", import.meta.url).href, {
     type: "module",
   });
   if (typeof (worker as unknown as { unref?: () => void }).unref === "function") {
@@ -125,6 +128,7 @@ export class TestVfs extends VfsWasiFileSystem {
     const laneId = instanceId;
     const pid = instanceId;
     const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+    const slotTable = new SharedArrayBuffer(VFS_SLOT_TABLE_BYTES);
     Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
     const channel = new MessageChannel();
     const worker = getSharedWorker();
@@ -136,6 +140,7 @@ export class TestVfs extends VfsWasiFileSystem {
         laneId,
         pid,
         sab,
+        slotTable,
         port: channel.port1,
       },
       [channel.port1],
@@ -143,6 +148,7 @@ export class TestVfs extends VfsWasiFileSystem {
     const client = new VfsGuestClient({
       laneId,
       sab,
+      slotTable,
       doorbellPort: channel.port2,
       ownerEpoch: 1,
       caller: { uid: 1000, gid: 1000, groups: [], pid, umask: 0 },
@@ -175,12 +181,9 @@ export class TestVfs extends VfsWasiFileSystem {
       const root = this.preopen("/");
       const res = this.resolve(root, cur.slice(1), false, true);
       if (typeof res === "number") throw new FilesystemError(res);
-      const created = this.create(res, "directory");
-      if (typeof created === "object") {
-        if (created.error !== 20) throw new FilesystemError(created.error);
-      } else if (mode !== 0o755) {
-        this.setMode(created, mode);
-      }
+      const created = this.create(res, "directory", false, undefined, mode);
+      if (typeof created === "object" && created.error !== 20)
+        throw new FilesystemError(created.error);
     }
   }
 
@@ -286,6 +289,7 @@ export function createTestVfsIdentity(parent?: VfsIdentity): VfsIdentity {
 export function connectTestVfsIdentity(
   identity: VfsIdentity,
   backend: "tmpfs" | "diskfs" = "tmpfs",
+  cwd?: string,
 ): { readonly client: VfsConnection; dispose(): void } {
   const rootRev = identity.revocations[0]!;
   let instanceId = rootRev.byteLength >= 8 ? Atomics.load(new Int32Array(rootRev), 1) : 0;
@@ -305,6 +309,7 @@ export function connectTestVfsIdentity(
         laneId: identity.laneId,
         pid: identity.pid,
         sab: identity.sab,
+        slotTable: identity.slotTable,
         port: channel.port1,
       },
       [channel.port1],
@@ -317,6 +322,8 @@ export function connectTestVfsIdentity(
         laneId: identity.laneId,
         pid: identity.pid,
         sab: identity.sab,
+        slotTable: identity.slotTable,
+        ...(cwd !== undefined ? { cwd } : {}),
         port: channel.port1,
       },
       [channel.port1],
@@ -388,6 +395,7 @@ function ask<T>(message: Record<string, unknown>, transfer: Transferable[]): Pro
 export async function stageTestVfsSuccessor(
   source: VfsIdentity,
   keptFds: readonly number[],
+  cwd?: string,
 ): Promise<{
   readonly staged: StagedSuccessor;
   readonly connection: { readonly client: VfsConnection; dispose(): void };
@@ -404,6 +412,8 @@ export async function stageTestVfsSuccessor(
       laneId: identity.laneId,
       pid: identity.pid,
       sab: identity.sab,
+      slotTable: identity.slotTable,
+      ...(cwd !== undefined ? { cwd } : {}),
       port: channel.port1,
     },
     [channel.port1],

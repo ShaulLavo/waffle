@@ -7,7 +7,11 @@ import { createTestVfsConnection, stageTestVfsSuccessor } from "./vfs-test-fs.js
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { createOwnerHarness } from "./owner-harness.js";
 
-import type { PipeEndpointHandle, PipePublicationRegistryHandle } from "../proc/pipes.js";
+import type {
+  PipeEndpointHandle,
+  PipePublicationRegistryHandle,
+  PipeSharedHandle,
+} from "../proc/pipes.js";
 type PipeController = import("../proc/pipes.js").PipeController;
 type PipeEndpoint = import("../proc/pipes.js").PipeEndpoint;
 
@@ -73,15 +77,35 @@ function pairFixture(
     wake: workerProcessState(transport).wake,
   });
   registry.registerProcess(1);
-  const broker = new WorkerPipeBroker({ relay });
+  const notices: PipeEndpointHandle[] = [];
+  /** Where the root's pipe notices and attach forwards go; a process fixture adds the owner. */
+  const route = {
+    notice: (_handle: PipeEndpointHandle) => {},
+    forward: undefined as
+      | {
+          register(root: number, pipe: PipeSharedHandle): void;
+          retire(root: number, id: string): void;
+        }
+      | undefined,
+  };
+  const broker = new WorkerPipeBroker({
+    relay,
+    forward: {
+      register: (root, pipe) => route.forward?.register(root, pipe),
+      retire: (root, id) => route.forward?.retire(root, id),
+    },
+  });
   const host = new WorkerPipeHost({
     transport,
     registry,
-    postMessage: (message) => messages.push(structuredClone(message)),
+    notice: (handle) => {
+      notices.push(structuredClone(handle));
+      route.notice(handle);
+    },
     pipe: { capacity: 8, maxWriters: 4, maxReaders: 4 },
   });
   cleanups.push(() => broker.dispose());
-  return { transport, messages, registry, broker, host };
+  return { transport, messages, notices, route, registry, broker, host };
 }
 /** A host pipe reader exported from process 1, imported into process 2, then closed in process 1. */
 function inheritedReaderFixture(relay: "auto" | "manual") {
@@ -126,8 +150,7 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
   });
   const processes = new WorkerProcessBroker({
     supervisor: async () => supervisor,
-    codec: () => pair.broker.codec(),
-    onPipe: (handle) => pair.broker.attach(handle as PipeEndpointHandle),
+    codec: () => pair.broker.codec(undefined, pair.transport.pid),
     pumpPipes: () => pair.broker.pump(),
   });
   pair.transport.data = { pipeRegistry: pair.registry.handle() };
@@ -138,9 +161,20 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
     processes.dispose();
     supervisor.dispose();
   });
-  const owner = createOwnerHarness({ broker: processes, root: pair.transport });
+  const owner = createOwnerHarness({
+    broker: processes,
+    root: pair.transport,
+    pipes: pair.broker,
+  });
   cleanups.push(() => owner.dispose());
-  function client(transport: WorkerProcessTransport, host: WorkerPipeHost) {
+  // The root is page-held: its pipes reach the canonical attach point directly.
+  pair.route.forward = owner.pipeForward;
+  pair.route.notice = owner.attachNotice;
+  function client(
+    transport: WorkerProcessTransport,
+    host: WorkerPipeHost,
+    processOwner = owner.channel(transport),
+  ) {
     const descriptors = new DescriptorTable();
     tables.push(descriptors);
     return new WorkerProcessClient({
@@ -150,7 +184,7 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
       createPipe: () => host.createPipe(),
       revokeProcess: (pid) => host.revokeProcess(pid),
       postMessage: (message) => pair.messages.push(structuredClone(message)),
-      processOwner: owner.channel(transport),
+      processOwner,
     });
   }
   const root = client(pair.transport, pair.host);
@@ -169,13 +203,14 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
     child(pid: number) {
       const transport = structuredClone(processes.get(pid)!);
       const data = transport.data as { pipeRegistry: PipePublicationRegistryHandle };
+      const channel = owner.channel(transport);
       const host = new WorkerPipeHost({
         transport,
         registry: data.pipeRegistry,
-        postMessage: (message) => pair.messages.push(structuredClone(message)),
+        notice: owner.notice(channel),
         pipe: { capacity: 8, maxWriters: 4, maxReaders: 4 },
       });
-      const guest = client(transport, host);
+      const guest = client(transport, host, channel);
       guest.installBindings();
       return { host, guest };
     },
@@ -193,12 +228,9 @@ test("worker pipe factory synchronously creates shared-wake endpoints and announ
     writer.close();
   });
   expect(reader).toBeInstanceOf(PipeEndpoint);
-  expect(f.messages).toHaveLength(1);
-  const notice = f.messages[0]!;
-  expect(notice.operation).toBe("pipe");
-  if (notice.operation !== "pipe") throw new Error("not a pipe notice");
+  expect(f.notices).toHaveLength(1);
   // Attaching succeeds only when the worker has not already claimed the relay supervisor.
-  f.broker.attach(notice.handle as PipeEndpointHandle);
+  f.broker.attach(f.notices[0]!);
   expect(writer.tryWrite([encoder.encode("hello")])).toBe(5);
   expect(output(reader)).toBe("hello");
   expect(Atomics.load(workerProcessState(f.transport).wake, 0)).toBeGreaterThan(0);
@@ -220,7 +252,7 @@ test("broker deduplicates structured-cloned SAB wrappers using the stable pipe i
 test("broker retires closed pipes across repeated default-capacity shell pipelines", () => {
   const transport = createWorkerProcessTransport();
   const broker = new WorkerPipeBroker({ relay: "manual" });
-  const host = new WorkerPipeHost({ transport, postMessage() {} });
+  const host = new WorkerPipeHost({ transport });
   cleanups.push(() => broker.dispose());
   for (let iteration = 0; iteration < 4; iteration++) {
     const [reader, writer] = host.createPipe();
@@ -458,7 +490,7 @@ async function runChildPipeTransfers(
       });
       worker.on("message", (message) => {
         try {
-          if (message.type === "runtime-proc" && message.operation === "pipe") {
+          if (message.type === "pipe-notice") {
             f.broker.attach(message.handle);
           } else if (message.phase === "transfer") {
             checkChildPipeTransfer(f.broker, message, received);
@@ -522,7 +554,14 @@ function rootRuntime(
     wake: rootState.wake,
   });
   registry.registerProcess(rootState.pid);
-  const pipes = new WorkerPipeBroker({ relay: "manual" });
+  const forward: { to?: ReturnType<typeof createOwnerHarness>["pipeForward"] } = {};
+  const pipes = new WorkerPipeBroker({
+    relay: "manual",
+    forward: {
+      register: (root, pipe) => forward.to?.register(root, pipe),
+      retire: (root, id) => forward.to?.retire(root, id),
+    },
+  });
   const messages: WorkerProcessMessage[] = [];
   const executables = new ExecutableRegistry();
   executables.register("fixture", { module: emptyModule, adapter: "preview1" });
@@ -552,18 +591,18 @@ function rootRuntime(
   supervisor.registerRevocation(rootState.pid, () => registry.revoke(rootState.pid));
   const processes = new WorkerProcessBroker({
     supervisor: async () => supervisor,
-    codec: () => pipes.codec(),
-    onPipe: (handle) => pipes.attach(handle as PipeEndpointHandle),
+    codec: () => pipes.codec(undefined, rootState.pid),
     pumpPipes: () => pipes.pump(),
     quiesce: (pid) => registry.collectProcess(pid),
     onError: (error) => diagnostics.push(error),
   });
   transport.data = { pipeRegistry: registry.handle() };
   processes.adoptRoot(transport);
-  const owner = createOwnerHarness({ broker: processes, root: transport });
+  const owner = createOwnerHarness({ broker: processes, root: transport, pipes });
+  forward.to = owner.pipeForward;
   const descriptors = new DescriptorTable();
   const postMessage = (message: WorkerProcessMessage) => messages.push(structuredClone(message));
-  const host = new WorkerPipeHost({ transport, registry, postMessage, pipe });
+  const host = new WorkerPipeHost({ transport, registry, notice: owner.attachNotice, pipe });
   const root = new WorkerProcessClient({
     transport,
     descriptors,
@@ -609,7 +648,7 @@ function rootRuntime(
         transport: childTransport,
         registry: (childTransport.data as { pipeRegistry: PipePublicationRegistryHandle })
           .pipeRegistry,
-        postMessage,
+        notice: (handle) => void pipes.attach(handle, rootState.pid),
         pipe,
       });
       const childDescriptors = new DescriptorTable();
@@ -845,11 +884,8 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   filesystem.retain(node);
   const parent = new DescriptorTable();
   cleanups.push(() => parent.dispose());
-  const fileFd = parent.open(
-    { kind: "file", handle: node, offset: 0, append: false },
-    127n,
-    63n,
-    () => filesystem.release(node),
+  const fileFd = parent.open({ kind: "file", handle: node, append: false }, 127n, 63n, () =>
+    filesystem.release(node),
   );
   const [reader, writer] = f.host.createPipe();
   const pipeFd = parent.open(writer, 127n, 63n);
@@ -888,7 +924,7 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   const resource = target.get(0)!.resource;
   if (resource.kind !== "file") throw new Error("not a file");
   const bytes = new Uint8Array(32);
-  expect(childFilesystem.read(resource.handle, [bytes], resource.offset)).toBe(13);
+  expect(childFilesystem.read(resource.handle, [bytes])).toBe(13);
   expect(decoder.decode(bytes.subarray(0, 13))).toBe("file contents");
   expect((target.get(1)!.resource as PipeEndpoint).tryWrite([encoder.encode("pipe")])).toBe(4);
   expect(output(reader)).toBe("pipe");
@@ -908,15 +944,15 @@ for (const preserveExisting of [false, true]) {
     });
     registry.registerProcess(1);
     const broker = new WorkerPipeBroker({ relay: "manual" });
-    const messages: WorkerProcessMessage[] = [];
+    const messages: PipeEndpointHandle[] = [];
     cleanups.push(() => broker.dispose());
     const host = new WorkerPipeHost({
       transport,
       registry: structuredClone(registry.handle()),
       pipe: { capacity: 8, maxReaders: 4, maxWriters: 4 },
-      postMessage(message) {
-        messages.push(message);
-        if (message.operation === "pipe") broker.attach(message.handle as PipeEndpointHandle);
+      notice(handle) {
+        messages.push(handle);
+        broker.attach(handle);
       },
     });
     const existing = preserveExisting ? host.createPipe() : undefined;
@@ -968,7 +1004,7 @@ test("failed pipe announcement closes only the unpublished local pair", () => {
   const host = new WorkerPipeHost({
     transport,
     pipe: { capacity: 8 },
-    postMessage() {
+    notice() {
       throw new Error("post failed");
     },
   });

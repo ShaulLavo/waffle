@@ -1,0 +1,167 @@
+import {
+  atomicsLoad,
+  cancelTimeout,
+  Int32ArrayConstructor,
+  PromiseConstructor,
+  scheduleTimeout,
+} from "../intrinsics.ts";
+import { OWNER_DOORBELL_BYTES, type OwnerLaneView, type OwnerRequestCopy } from "./lane.ts";
+import { SequenceWait, WakeTick } from "./wake.ts";
+
+/** The backstop for a lost WebKit wake; no protocol step relies on it. */
+const DOORBELL_RECHECK_MS = 250;
+/** Yield a host task after this many consecutive immediate rescans so control messages run. */
+const IMMEDIATE_RESCAN_BUDGET = 16;
+
+type WaitOutcome = "wake" | "tick" | "immediate" | "park" | "stop";
+
+export interface DoorbellStats {
+  /** Full scans of every registered lane. */
+  scans: number;
+  /** Backstop expiries after which the next scan found a request. */
+  backstopFinds: number;
+}
+
+/** Test barriers between the scanner's steps; production passes none. */
+export type DoorbellStep = "scanned";
+
+/**
+ * The owner's doorbell: one 32-bit sequence every image bumps after it publishes. The owner
+ * reads the sequence, scans every registered lane and claims each pending request, then waits
+ * for the sequence to move past what it read. A publication after the read changes the
+ * sequence, so the wait returns at once and the loop scans again: no publication is missed.
+ * Each claimed request is served as an independent task, so one request's fence or kernel wait
+ * never delays the scan or another image.
+ *
+ * The wait is untimed, subscribed to the owner's shared WakeTick: the backstop for a lost
+ * WebKit wake at no per-wake timer cost. Deleting the last lane parks and disarms the scanner
+ * until another lane is added; `stop()` disarms any outstanding native waiter immediately.
+ */
+export class OwnerDoorbell {
+  readonly stats: DoorbellStats = { scans: 0, backstopFinds: 0 };
+  private readonly seq: Int32Array;
+  private readonly wake: SequenceWait;
+  private readonly lanes = new Map<number, OwnerLaneView>();
+  private running = false;
+  private stopped = false;
+  private wakeWaiter: ((outcome: WaitOutcome) => void) | undefined;
+
+  constructor(
+    doorbell: SharedArrayBuffer,
+    private readonly serve: (key: number, request: OwnerRequestCopy) => void,
+    private readonly tick = new WakeTick(DOORBELL_RECHECK_MS),
+    private readonly barrier?: (step: DoorbellStep) => Promise<void> | void,
+  ) {
+    if (doorbell.byteLength !== OWNER_DOORBELL_BYTES) throw new TypeError("invalid owner doorbell");
+    this.seq = new Int32ArrayConstructor(doorbell);
+    this.wake = new SequenceWait(this.seq, 0);
+  }
+
+  /** Scan this image as soon as it is registered: it may have published already. */
+  add(key: number, lane: OwnerLaneView): void {
+    if (this.stopped) return;
+    this.lanes.set(key, lane);
+    this.scanOne(key, lane);
+    this.start();
+  }
+
+  delete(key: number): void {
+    this.lanes.delete(key);
+    if (this.lanes.size === 0) this.park();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.wake.disarm();
+    this.wakeWaiter?.("stop");
+  }
+
+  private park(): void {
+    this.wake.disarm();
+    this.wakeWaiter?.("park");
+  }
+
+  private start(): void {
+    if (this.running || this.stopped || this.lanes.size === 0) return;
+    this.running = true;
+    void this.loop();
+  }
+
+  private async loop(): Promise<void> {
+    let backstop = false;
+    let immediate = 0;
+    try {
+      while (!this.stopped && this.lanes.size > 0) {
+        const observed = atomicsLoad(this.seq, 0);
+        const found = this.scan();
+        if (backstop && found) this.stats.backstopFinds++;
+        if (this.barrier) await this.barrier("scanned");
+        if (this.stopped || this.lanes.size === 0) return;
+        const outcome = await this.nextWait(observed, immediate);
+        if (outcome === "stop") return;
+        backstop = outcome === "tick";
+        immediate = outcome === "immediate" ? immediate + 1 : 0;
+      }
+    } finally {
+      this.running = false;
+      if (!this.stopped && this.lanes.size > 0) this.start();
+    }
+  }
+
+  private nextWait(observed: number, immediate: number): Promise<WaitOutcome> {
+    if (this.stopped) return PromiseConstructor.resolve("stop");
+    if (this.lanes.size === 0) return PromiseConstructor.resolve("park");
+    const wait = this.waitForSequence(observed);
+    if (wait) return wait;
+    if (immediate + 1 < IMMEDIATE_RESCAN_BUDGET) return PromiseConstructor.resolve("immediate");
+    return this.yieldTurn();
+  }
+
+  private waitForSequence(observed: number): Promise<WaitOutcome> | undefined {
+    const unwatch = this.wake.watch(observed, () => finish("wake"));
+    if (!unwatch) return undefined;
+    const waiter = PromiseConstructor.withResolvers<WaitOutcome>();
+    let settled = false;
+    const untick = this.tick.subscribe(() => finish("tick"));
+    const finish = (outcome: WaitOutcome) => {
+      if (settled) return;
+      settled = true;
+      if (this.wakeWaiter === finish) this.wakeWaiter = undefined;
+      unwatch();
+      untick();
+      waiter.resolve(outcome);
+    };
+    this.wakeWaiter = finish;
+    return waiter.promise;
+  }
+
+  private yieldTurn(): Promise<WaitOutcome> {
+    const waiter = PromiseConstructor.withResolvers<WaitOutcome>();
+    let settled = false;
+    const finish = (outcome: WaitOutcome) => {
+      if (settled) return;
+      settled = true;
+      if (this.wakeWaiter === finish) this.wakeWaiter = undefined;
+      cancelTimeout(timer);
+      waiter.resolve(outcome);
+    };
+    this.wakeWaiter = finish;
+    const timer = scheduleTimeout(() => finish("wake"), 0);
+    return waiter.promise;
+  }
+
+  /** Claim every pending request; true when any was found. */
+  private scan(): boolean {
+    this.stats.scans++;
+    let found = false;
+    for (const [key, lane] of this.lanes) found = this.scanOne(key, lane) || found;
+    return found;
+  }
+
+  private scanOne(key: number, lane: OwnerLaneView): boolean {
+    const request = lane.claim();
+    if (!request) return false;
+    this.serve(key, request);
+    return true;
+  }
+}

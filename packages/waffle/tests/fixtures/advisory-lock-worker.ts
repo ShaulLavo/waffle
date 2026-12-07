@@ -81,7 +81,7 @@ function openPath(path: string, rights: bigint): number {
     throw new Error(`resolve failed: ${String(resolved)}`);
   const handle = resolved.node;
   client.retain(handle);
-  const resource = { kind: "file" as const, handle, offset: 0, append: false, fdflags: 0 };
+  const resource = { kind: "file" as const, handle, append: false, fdflags: 0 };
   return wasi.descriptors.open(resource, rights, 0n, () => releaseOriginOfd(client, resource));
 }
 

@@ -263,7 +263,7 @@ describe.each(drivers)("a root with symlinks: reject (%s)", (_name, makeDriver) 
   });
 });
 
-describe.each(drivers)("recursive unlink review fixes (%s)", (_name, makeDriver) => {
+describe.each(drivers)("recursive unlink symlink and mount bounds (%s)", (_name, makeDriver) => {
   test("a link anywhere in the parent path is refused, not followed, on a default root", async () => {
     const vfs = await engineWith(await makeDriver());
     const top = await vfs.openRoot("/");
@@ -327,7 +327,7 @@ describe.each(drivers)("recursive unlink review fixes (%s)", (_name, makeDriver)
   });
 });
 
-describe.each(drivers)("recursive unlink round 2 fixes (%s)", (_name, makeDriver) => {
+describe.each(drivers)("recursive unlink missing-parent and modes (%s)", (_name, makeDriver) => {
   async function userRoot(vfs: VfsEngine): Promise<VfsRootedFilesystem> {
     const top = await vfs.openRoot("/");
     await top.mkdir("/proj");

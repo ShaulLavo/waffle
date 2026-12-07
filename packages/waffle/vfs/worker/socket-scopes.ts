@@ -6,11 +6,13 @@ import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { KernelProcessTable } from "../kernel/process-table.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { PATH_MAX, type CallerContext, type InodeId, type MountId } from "../types.js";
+import {
+  EBADF as WASI_EBADF,
+  EIO as WASI_EIO,
+  ENOENT as WASI_ENOENT,
+  ENOTCAPABLE as WASI_ENOTCAPABLE,
+} from "../../core/control/errno.js";
 import { posixToWasiErrno } from "../wasi/errno-map.js";
-
-const WASI_EBADF = 8;
-const WASI_ENOENT = 44;
-const WASI_ENOTCAPABLE = 76;
 
 interface RetainedDirEntry {
   /** Bound to the directory inode, so renames never redirect it. */
@@ -46,7 +48,7 @@ export interface BoundScopeSocket {
 }
 
 function mapScopeError(err: unknown): number {
-  if (!isVfsErrnoError(err)) return 29;
+  if (!isVfsErrnoError(err)) return WASI_EIO;
   if (err.errno === Errno.EPERM) return WASI_ENOTCAPABLE;
   return posixToWasiErrno(err.errno);
 }

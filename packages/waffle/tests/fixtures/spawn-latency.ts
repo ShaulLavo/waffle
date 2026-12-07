@@ -74,7 +74,7 @@ export async function measureSpawnLatency(
     ] as const) {
       // Byte-backed programs carry the interrupt rewrite, as installed commands do.
       runtime.registerProgram(path, { adapter: "spawn-latency", source });
-      await runtime.filesystem.writeFile(path, source);
+      await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
     }
     const { exit, stdout } = await runtime.run(SPAWN_LATENCY_PARENT, [], {
       stdout: { limitBytes: options.spawns * 16 },

@@ -1,3 +1,4 @@
+import { atomicsCompareExchange, atomicsLoad } from "../../proc/intrinsics/core.js";
 import {
   atomicsWaitAsync,
   atomicsWaitAsyncFor,
@@ -6,13 +7,47 @@ import {
 } from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
+import {
+  pinSharedSlot,
+  readSharedSlotStatus,
+  unpinSharedSlot,
+  type SharedSlotSnapshot,
+  type SlotKindValue,
+} from "../kernel/slot-table.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
 import {
+  FLOCK_MODE_CODE,
+  GuestStatCache,
+  SEEK_WHENCE_CODE,
+  createSlotTableCells,
+  decodeFcntlGetLockReply,
+  encodeFcntlGetLockFlags,
+  encodeFcntlLockFlags,
+  encodeOpenFlags,
+  encodeSockFlags,
+  pollActive,
+  type AppendResult,
+  type FcntlGetLockOptions,
+  type FcntlLockConflict,
+  type FcntlLockOptions,
+  type GuestClientOptions,
+  type GuestOpenOptions,
+  type SyncWaitControl,
+  type TerminalReply,
+} from "./guest-client-encoding.js";
+export type { AppendResult, FcntlLockConflict, GuestClientOptions, SyncWaitControl };
+import {
+  decodeAppendReply,
   decodeDirectoryEntries,
   decodeEntryVersion,
+  decodeFdPair,
   decodePathStat,
+  decodePollResults,
+  decodeRecvMsgPayload,
+  encodePollFds,
+  encodeSendMsgPayload,
+  encodeTwoPaths,
   gatherFromIovecs,
-  packTwoPaths,
   scatterIntoIovecs,
   totalIovecBytes,
   type IovecCursor,
@@ -21,15 +56,13 @@ import {
   DoorbellState,
   ERRNO_OWNER_LOST,
   FcntlFdCmd,
-  FcntlLockCmd,
+  FtruncateFlagBit,
   LANE_PAYLOAD_BYTES,
   LaneState,
   MAX_FUSED_READ_BYTES,
-  NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
   PtyIoctlCmd,
   RenameFlagBit,
-  ReplyFlagBit,
   SockFlagBit,
   StatFlagBit,
   VfsOpcode,
@@ -40,6 +73,7 @@ import {
   WORD_ARG1_LO,
   WORD_ARG2_HI,
   WORD_ARG2_LO,
+  WORD_ATTACH_GENERATION,
   WORD_AUX_LEN,
   WORD_CANCEL,
   WORD_DOORBELL_STATE,
@@ -51,6 +85,7 @@ import {
   WORD_NAMESPACE_EPOCH,
   WORD_OPCODE,
   WORD_OWNER_EPOCH,
+  WORD_PIN_DESC_ID,
   WORD_REPLY_EPOCH,
   WORD_REPLY_FLAGS,
   WORD_REPLY_INCARNATION,
@@ -58,106 +93,19 @@ import {
   WORD_RES_HI,
   WORD_RES_LO,
   WORD_STATE,
+  WORD_TARGET_GENERATION,
   WORD_WAIT_SEQ,
+  compareAttachGeneration,
   createLaneView,
   loadI64,
   storeI64,
   type LaneView,
 } from "./lane-layout.js";
 
-export interface GuestClientOptions {
-  readonly laneId: number;
-  readonly sab: SharedArrayBuffer;
-  readonly doorbellPort: MessagePort;
-  readonly ownerEpoch: number;
-  readonly caller: CallerContext;
-  /** Maximum entries in the bounded guest-local stat/ENOENT cache (0 disables cache). */
-  readonly maxStatCacheEntries?: number;
-}
-
-/** Signal hooks polled while a blocking synchronous call parks (structurally `LockWaitControl`). */
-export interface SyncWaitControl {
-  /** Throws to unwind the caller on a fatal signal; the kernel call is cancelled first. */
-  checkActive?(): void;
-  /** True while a signal is pending: the kernel call is cancelled and fails with `EINTR`. */
-  interruptPending?(): boolean;
-}
-
-export interface AppendResult {
-  readonly written: number;
-  /** Offset just past the appended bytes. */
-  readonly offset: number;
-}
-
 /** Bounded park between signal checks while a cancellable call blocks in the kernel. */
 const SIGNAL_POLL_MS = 10;
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
-
-type CachedStatEntry =
-  | { readonly kind: "stat"; readonly stat: PathStat }
-  | { readonly kind: "enoent" };
-
-interface TerminalReply {
-  readonly errno: number;
-  readonly res: bigint;
-  readonly payload: Uint8Array;
-  readonly replyFlags: number;
-  readonly replyEpoch: number;
-}
-
-function clonePathStat(stat: PathStat): PathStat {
-  return { ...stat, version: { ...stat.version } };
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    out += bytes[i]!.toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-const FLOCK_MODE_CODE: Readonly<Record<"unlock" | "shared" | "exclusive", number>> = {
-  unlock: 0,
-  shared: 1,
-  exclusive: 2,
-};
-
-const SEEK_WHENCE_CODE: Readonly<Record<"set" | "current" | "end", number>> = {
-  set: 0,
-  current: 1,
-  end: 2,
-};
-
-function encodeOpenFlags(options: {
-  readonly access: "read" | "write" | "readwrite";
-  readonly create?: boolean;
-  readonly exclusive?: boolean;
-  readonly truncate?: boolean;
-  readonly append?: boolean;
-  readonly noFollow?: boolean;
-  readonly sync?: boolean;
-  readonly directory?: boolean;
-  readonly cloexec?: boolean;
-  readonly nonBlock?: boolean;
-  readonly noctty?: boolean;
-}): number {
-  let flags = 0;
-  if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
-  if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
-  if (options.create) flags |= OpenFlagBit.CREATE;
-  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE;
-  if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
-  if (options.append) flags |= OpenFlagBit.APPEND;
-  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
-  if (options.sync) flags |= OpenFlagBit.SYNC;
-  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
-  if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
-  if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
-  if (options.noctty) flags |= OpenFlagBit.NOCTTY;
-  return flags;
-}
 
 /**
  * Guest-side VFS transport client (Spec Section 10 + frozen Phase 0 transport decision).
@@ -168,33 +116,41 @@ function encodeOpenFlags(options: {
 export class VfsGuestClient {
   readonly view: LaneView;
   readonly ownerEpoch: number;
+  readonly slotTableCells: Int32Array | undefined;
+  readonly pinCtrl: Int32Array;
 
   private readonly port: MessagePort;
+  private readonly attachGeneration: number;
+  private attachReady: boolean;
+  private cancelAttachWait: (() => void) | undefined;
+  private attachCancelled = false;
   private caller: CallerContext;
   private callerGeneration = 1;
   private nextIncarnation = 1;
   private activeIncarnation = 0;
+  private activePinDescId = 0;
   private inFlight = false;
-  private readonly maxStatCacheEntries: number;
-  private readonly statCache = new Map<string, CachedStatEntry>();
-  private statCacheEpoch = NAMESPACE_EPOCH_DISABLED;
-  private statCacheHits = 0;
-  private statCacheMisses = 0;
+  private readonly statCache: GuestStatCache;
 
   constructor(options: GuestClientOptions) {
     this.view = createLaneView(options.laneId, options.sab);
+    this.pinCtrl = this.view.ctrl;
+    this.slotTableCells = createSlotTableCells(options.slotTable);
     this.port = options.doorbellPort;
     this.ownerEpoch = options.ownerEpoch;
+    this.attachGeneration =
+      (options.attachGeneration ?? Atomics.load(this.view.ctrl, WORD_TARGET_GENERATION)) | 0;
+    this.attachReady =
+      this.attachGeneration === 0 ||
+      Atomics.load(this.view.ctrl, WORD_ATTACH_GENERATION) === this.attachGeneration;
     this.caller = { ...options.caller, groups: Array.from(options.caller.groups ?? []) };
-    this.maxStatCacheEntries = options.maxStatCacheEntries ?? 256;
+    this.statCache = new GuestStatCache(this.view.ctrl, options.maxStatCacheEntries ?? 256, () =>
+      this.assertOwnerLive(),
+    );
   }
 
   get cacheStats(): { readonly hits: number; readonly misses: number; readonly size: number } {
-    return {
-      hits: this.statCacheHits,
-      misses: this.statCacheMisses,
-      size: this.statCache.size,
-    };
+    return this.statCache.stats;
   }
 
   /**
@@ -206,16 +162,89 @@ export class VfsGuestClient {
     this.caller = { ...caller, groups: Array.from(caller.groups ?? []) };
     this.callerGeneration++;
     this.statCache.clear();
-    this.statCacheEpoch = NAMESPACE_EPOCH_DISABLED;
   }
 
   /** Request signal cancellation on the currently active syscall and wake the kernel. */
   requestCancel(): void {
+    if (this.cancelAttachWait) {
+      this.attachCancelled = true;
+      this.cancelAttachWait();
+      return;
+    }
+    if (!this.attachReady) return;
     Atomics.store(this.view.ctrl, WORD_CANCEL, 1);
     this.ringDoorbell();
   }
 
+  /** Lock-free snapshot of descriptor `fd` from the context shared slot table, if attached. */
+  readSlot(fd: number): SharedSlotSnapshot | undefined {
+    const status = this.readSlotStatus(fd);
+    return status === "closed" ? undefined : status;
+  }
+
+  /** Lock-free slot read distinguishing closed slots (`"closed"`) from unattached/revoked lanes (`undefined`). */
+  readSlotStatus(fd: number): SharedSlotSnapshot | "closed" | undefined {
+    if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
+    const status = readSharedSlotStatus(this.slotTableCells, fd, () => this.isLaneAdmitted());
+    if (status === undefined || !this.isLaneAdmitted()) return undefined;
+    return status;
+  }
+
+  /** Publish a direct-plane hazard-pointer pin for `fd` into this lane's `WORD_PIN_DESC_ID`. */
+  pinSlot(
+    fd: number,
+    requiredKind?: SlotKindValue,
+    requiredAccess = 0,
+  ): SharedSlotSnapshot | undefined {
+    if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
+    const snapshot = pinSharedSlot(
+      this.slotTableCells,
+      fd,
+      this.pinCtrl,
+      WORD_PIN_DESC_ID,
+      requiredKind,
+      requiredAccess,
+      () => this.isLaneAdmitted(),
+    );
+    if (!snapshot) return undefined;
+    if (!this.isLaneAdmitted()) {
+      atomicsCompareExchange(this.pinCtrl, WORD_PIN_DESC_ID, snapshot.descId, 0);
+      return undefined;
+    }
+    this.activePinDescId = snapshot.descId;
+    return snapshot;
+  }
+
+  /** Clear this lane's direct-plane hazard-pointer pin in `WORD_PIN_DESC_ID`. */
+  unpinSlot(): void {
+    const active = this.activePinDescId;
+    this.activePinDescId = 0;
+    if (active !== 0) {
+      atomicsCompareExchange(this.pinCtrl, WORD_PIN_DESC_ID, active, 0);
+      return;
+    }
+    if (this.isLaneAdmitted()) {
+      unpinSharedSlot(this.pinCtrl, WORD_PIN_DESC_ID);
+    }
+  }
+
+  /** Direct-plane pinning requires a live owner epoch and a nonzero matching attach acknowledgement. */
+  private isLaneAdmitted(): boolean {
+    if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
+    if (atomicsLoad(this.pinCtrl, WORD_STATE) === LaneState.OWNER_LOST) return false;
+    const attached = atomicsLoad(this.pinCtrl, WORD_ATTACH_GENERATION);
+    if (attached === 0) return false;
+    if (this.attachGeneration !== 0) {
+      if (attached !== this.attachGeneration) return false;
+      this.attachReady = true;
+      return true;
+    }
+    const target = atomicsLoad(this.pinCtrl, WORD_TARGET_GENERATION);
+    return target === 0 || attached === target;
+  }
+
   close(): void {
+    this.unpinSlot();
     this.statCache.clear();
     closePort(this.port);
   }
@@ -228,9 +257,9 @@ export class VfsGuestClient {
     if (cached) return this.unwrapStatCacheHit(cached);
     const startGen = this.callerGeneration;
     const res = this.runSimpleSync(
-      VfsOpcode.STAT,
-      follow ? StatFlagBit.FOLLOW : 0,
-      0n,
+      VfsOpcode.STAT_AT,
+      (follow ? StatFlagBit.FOLLOW : 0) | StatFlagBit.ROOTED,
+      -1n,
       0n,
       0n,
       raw,
@@ -251,36 +280,87 @@ export class VfsGuestClient {
     });
   }
 
-  openSync(
-    path: BytePath,
-    options: {
-      readonly access: "read" | "write" | "readwrite";
-      readonly create?: boolean;
-      readonly exclusive?: boolean;
-      readonly truncate?: boolean;
-      readonly append?: boolean;
-      readonly noFollow?: boolean;
-      readonly sync?: boolean;
-      readonly directory?: boolean;
-      readonly cloexec?: boolean;
-      readonly nonBlock?: boolean;
-      readonly noctty?: boolean;
-      readonly mode?: number;
-    },
-  ): number {
+  openSync(path: BytePath, options: GuestOpenOptions): number {
     const res = this.runSimpleSync(
-      VfsOpcode.OPEN,
-      encodeOpenFlags(options),
+      VfsOpcode.OPENAT,
+      encodeOpenFlags(options) | OpenFlagBit.ROOTED,
+      -1n,
       BigInt((options.mode ?? 0o666) & 0o7777),
-      0n,
       0n,
       encodeBytePath(path),
     );
     return Number(this.unwrapSimple(res).res);
   }
 
-  closeFdSync(fd: number): void {
-    this.unwrapSimple(this.runSimpleSync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
+  closeFdSync(fd: number, expectedSlotIncarnation?: number): void {
+    this.unwrapSimple(
+      this.runSimpleSync(
+        VfsOpcode.CLOSE,
+        0,
+        BigInt(fd),
+        BigInt(expectedSlotIncarnation ?? 0),
+        0n,
+        EMPTY,
+      ),
+    );
+  }
+
+  dupSync(fd: number): number {
+    const res = this.runSimpleSync(VfsOpcode.DUP, 0, BigInt(fd), 0n, 0n, EMPTY);
+    return Number(this.unwrapSimple(res).res);
+  }
+
+  dup2Sync(
+    oldFd: number,
+    newFd: number,
+    options?: {
+      readonly cloexec?: boolean;
+      readonly isDup3?: boolean;
+      readonly expectedDestIncarnation?: number;
+    },
+  ): number {
+    const flags = (options?.isDup3 ? 1 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+    const res = this.runSimpleSync(
+      VfsOpcode.DUP2,
+      flags,
+      BigInt(oldFd),
+      BigInt(newFd),
+      BigInt(options?.expectedDestIncarnation ?? 0),
+      EMPTY,
+    );
+    return Number(this.unwrapSimple(res).res);
+  }
+
+  /** POSIX `umask` of this lane's process: set the mask to `mask & 0777`, return the previous one. */
+  umaskSync(mask: number): number {
+    const res = this.runSimpleSync(VfsOpcode.UMASK, 0, BigInt(mask & 0o777), 0n, 0n, EMPTY);
+    return Number(this.unwrapSimple(res).res);
+  }
+
+  /** Check effective access permissions relative to `dirFd` (`VfsOpcode.ACCESS_AT`). */
+  accessAtSync(
+    dirFd: number,
+    path: BytePath,
+    amode: number,
+    follow = true,
+    rooted = false,
+  ): { readonly errno: number; readonly isDirectory: boolean } {
+    const flags = (follow ? StatFlagBit.FOLLOW : 0) | (rooted ? StatFlagBit.ROOTED : 0);
+    const reply = this.runSimpleSync(
+      VfsOpcode.ACCESS_AT,
+      flags,
+      BigInt(dirFd),
+      BigInt(amode),
+      0n,
+      encodeBytePath(path),
+    );
+    return { errno: reply.errno, isDirectory: reply.errno === 0 && reply.res === 1n };
+  }
+
+  /** {@link umaskSync} for an owner that must not block. */
+  async umask(mask: number): Promise<number> {
+    const res = await this.runSimpleAsync(VfsOpcode.UMASK, 0, BigInt(mask & 0o777), 0n, 0n, EMPTY);
+    return Number(this.unwrapSimple(res).res);
   }
 
   flockSync(
@@ -331,8 +411,20 @@ export class VfsGuestClient {
   appendvSync(fd: number, iovecs: readonly Uint8Array[]): AppendResult {
     const total = totalIovecBytes(iovecs);
     return this.withLaneSync((inc) =>
-      decodeAppend(this.streamWriteSync(inc, VfsOpcode.APPEND_FD, fd, 0n, iovecs, total)),
+      decodeAppendReply(this.streamWriteSync(inc, VfsOpcode.APPEND_FD, fd, 0n, iovecs, total)),
     );
+  }
+
+  seekSync(fd: number, offset: bigint, whence: "set" | "current" | "end"): bigint {
+    const res = this.runSimpleSync(
+      VfsOpcode.SEEK,
+      SEEK_WHENCE_CODE[whence],
+      BigInt(fd),
+      offset,
+      0n,
+      EMPTY,
+    );
+    return this.unwrapSimple(res).res;
   }
 
   // ---- Async Entrypoints (Atomics.waitAsync / main-thread & test safe) ----
@@ -343,9 +435,9 @@ export class VfsGuestClient {
     if (cached) return this.unwrapStatCacheHit(cached);
     const startGen = this.callerGeneration;
     const res = await this.runSimpleAsync(
-      VfsOpcode.STAT,
-      follow ? StatFlagBit.FOLLOW : 0,
-      0n,
+      VfsOpcode.STAT_AT,
+      (follow ? StatFlagBit.FOLLOW : 0) | StatFlagBit.ROOTED,
+      -1n,
       0n,
       0n,
       raw,
@@ -360,28 +452,12 @@ export class VfsGuestClient {
     return decodePathStat(res.payload);
   }
 
-  async open(
-    path: BytePath,
-    options: {
-      readonly access: "read" | "write" | "readwrite";
-      readonly create?: boolean;
-      readonly exclusive?: boolean;
-      readonly truncate?: boolean;
-      readonly append?: boolean;
-      readonly noFollow?: boolean;
-      readonly sync?: boolean;
-      readonly directory?: boolean;
-      readonly cloexec?: boolean;
-      readonly nonBlock?: boolean;
-      readonly noctty?: boolean;
-      readonly mode?: number;
-    },
-  ): Promise<number> {
+  async open(path: BytePath, options: GuestOpenOptions): Promise<number> {
     const res = await this.runSimpleAsync(
-      VfsOpcode.OPEN,
-      encodeOpenFlags(options),
+      VfsOpcode.OPENAT,
+      encodeOpenFlags(options) | OpenFlagBit.ROOTED,
+      -1n,
       BigInt((options.mode ?? 0o666) & 0o7777),
-      0n,
       0n,
       encodeBytePath(path),
     );
@@ -395,7 +471,7 @@ export class VfsGuestClient {
   async appendFd(fd: number, data: Uint8Array): Promise<AppendResult> {
     const iovecs = [data];
     return this.withLaneAsync(async (inc) =>
-      decodeAppend(
+      decodeAppendReply(
         await this.streamWriteAsync(inc, VfsOpcode.APPEND_FD, fd, 0n, iovecs, data.byteLength),
       ),
     );
@@ -467,7 +543,14 @@ export class VfsGuestClient {
 
   async truncate(path: BytePath, size: bigint): Promise<void> {
     this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.TRUNCATE, 0, size, 0n, 0n, encodeBytePath(path)),
+      await this.runSimpleAsync(
+        VfsOpcode.TRUNCATE_AT,
+        FtruncateFlagBit.ROOTED,
+        -1n,
+        size,
+        0n,
+        encodeBytePath(path),
+      ),
     );
   }
 
@@ -477,20 +560,22 @@ export class VfsGuestClient {
     );
   }
 
+  private async runRootedAtAsync(opcode: number, arg1: bigint, path: BytePath): Promise<void> {
+    this.unwrapSimple(
+      await this.runSimpleAsync(opcode, StatFlagBit.ROOTED, -1n, arg1, 0n, encodeBytePath(path)),
+    );
+  }
+
   async mkdir(path: BytePath, mode = 0o777): Promise<void> {
-    await this.runPathModeOp(VfsOpcode.MKDIR, path, mode);
+    await this.runRootedAtAsync(VfsOpcode.MKDIR_AT, BigInt(mode & 0o7777), path);
   }
 
   async unlink(path: BytePath): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.UNLINK, 0, 0n, 0n, 0n, encodeBytePath(path)),
-    );
+    await this.runRootedAtAsync(VfsOpcode.UNLINK_AT, 0n, path);
   }
 
   async rmdir(path: BytePath): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.RMDIR, 0, 0n, 0n, 0n, encodeBytePath(path)),
-    );
+    await this.runRootedAtAsync(VfsOpcode.RMDIR_AT, 0n, path);
   }
 
   async rename(
@@ -498,59 +583,71 @@ export class VfsGuestClient {
     to: BytePath,
     options: { readonly noReplace?: boolean; readonly exchange?: boolean } = {},
   ): Promise<void> {
-    let flags = 0;
+    let flags = RenameFlagBit.ROOTED;
     if (options.noReplace) flags |= RenameFlagBit.NOREPLACE;
     if (options.exchange) flags |= RenameFlagBit.EXCHANGE;
     this.unwrapSimple(
-      await this.runTwoPathAsync(VfsOpcode.RENAME, flags, encodeBytePath(from), encodeBytePath(to)),
+      await this.runSimpleAsync(
+        VfsOpcode.RENAME_AT,
+        flags,
+        -1n,
+        -1n,
+        0n,
+        encodeTwoPaths(encodeBytePath(from), encodeBytePath(to)),
+      ),
     );
   }
 
   async link(existing: BytePath, destination: BytePath): Promise<void> {
     this.unwrapSimple(
-      await this.runTwoPathAsync(
-        VfsOpcode.LINK,
-        0,
-        encodeBytePath(existing),
-        encodeBytePath(destination),
+      await this.runSimpleAsync(
+        VfsOpcode.LINK_AT,
+        RenameFlagBit.ROOTED,
+        -1n,
+        -1n,
+        0n,
+        encodeTwoPaths(encodeBytePath(existing), encodeBytePath(destination)),
       ),
     );
   }
 
   async symlink(target: BytePath, destination: BytePath): Promise<void> {
     this.unwrapSimple(
-      await this.runTwoPathAsync(
-        VfsOpcode.SYMLINK,
-        0,
-        encodeBytePath(target),
-        encodeBytePath(destination),
+      await this.runSimpleAsync(
+        VfsOpcode.SYMLINK_AT,
+        StatFlagBit.ROOTED,
+        -1n,
+        0n,
+        0n,
+        encodeTwoPaths(encodeBytePath(target), encodeBytePath(destination)),
       ),
     );
   }
 
   async readlink(path: BytePath): Promise<Uint8Array> {
-    const res = await this.runSimpleAsync(VfsOpcode.READLINK, 0, 0n, 0n, 0n, encodeBytePath(path));
+    const res = await this.runSimpleAsync(
+      VfsOpcode.READLINK_AT,
+      StatFlagBit.ROOTED,
+      -1n,
+      0n,
+      0n,
+      encodeBytePath(path),
+    );
     return this.unwrapSimple(res).payload;
   }
 
   async chmod(path: BytePath, mode: number): Promise<void> {
-    await this.runPathModeOp(VfsOpcode.CHMOD, path, mode);
-  }
-
-  private async runPathModeOp(opcode: number, path: BytePath, mode: number): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(opcode, 0, BigInt(mode & 0o7777), 0n, 0n, encodeBytePath(path)),
-    );
+    await this.runRootedAtAsync(VfsOpcode.CHMOD_AT, BigInt(mode & 0o7777), path);
   }
 
   async setTimes(path: BytePath, atimeNs: bigint, mtimeNs: bigint, follow = true): Promise<void> {
     this.unwrapSimple(
       await this.runSimpleAsync(
-        VfsOpcode.SET_TIMES,
-        follow ? StatFlagBit.FOLLOW : 0,
+        VfsOpcode.SET_TIMES_AT,
+        (follow ? StatFlagBit.FOLLOW : 0) | StatFlagBit.ROOTED | (1 << 2) | (1 << 3),
+        -1n,
         atimeNs,
         mtimeNs,
-        0n,
         encodeBytePath(path),
       ),
     );
@@ -578,10 +675,34 @@ export class VfsGuestClient {
   }
 
   async readdir(path: BytePath, limit = 128): Promise<readonly DirectoryEntry[]> {
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.READDIR, 0, BigInt(limit), 0n, 0n, encodeBytePath(path)),
-    );
-    return decodeDirectoryEntries(res.payload);
+    const maxEntries = Math.max(1, Math.min(256, limit || 128));
+    const fd = await this.open(path, { access: "read", directory: true });
+    try {
+      const all: DirectoryEntry[] = [];
+      let after: Uint8Array = EMPTY;
+      for (;;) {
+        const room = maxEntries - all.length;
+        if (room <= 0) break;
+        const res = this.unwrapSimple(
+          await this.runSimpleAsync(
+            VfsOpcode.READDIR_FD,
+            0,
+            BigInt(fd),
+            BigInt(room),
+            BigInt(after.byteLength),
+            after,
+          ),
+        );
+        const page = decodeDirectoryEntries(res.payload);
+        if (page.length === 0) break;
+        all.push(...(page.length > room ? page.slice(0, room) : page));
+        if ((res.res & (1n << 32n)) === 0n) break;
+        after = page[page.length - 1]!.name;
+      }
+      return all;
+    } finally {
+      await this.closeFd(fd).catch(() => {});
+    }
   }
 
   /** Open a path relative to a directory descriptor. */
@@ -597,6 +718,8 @@ export class VfsGuestClient {
       readonly directory?: boolean;
       readonly cloexec?: boolean;
       readonly nonBlock?: boolean;
+      /** Mode for a created file, before the process umask. */
+      readonly mode?: number;
     },
   ): Promise<number> {
     let flags = 0;
@@ -614,7 +737,7 @@ export class VfsGuestClient {
         VfsOpcode.OPENAT,
         flags,
         BigInt(dirFd),
-        0n,
+        BigInt((options.mode ?? 0o644) & 0o7777),
         0n,
         encodeBytePath(relPath),
       ),
@@ -643,17 +766,13 @@ export class VfsGuestClient {
     return res.res;
   }
 
-  async fcntlLock(
-    fd: number,
-    options: {
-      readonly style: "posix" | "ofd";
-      readonly type: "unlock" | "shared" | "exclusive";
-      readonly start?: bigint;
-      readonly length?: bigint;
-      readonly wait?: boolean;
-    },
-  ): Promise<void> {
-    const flags = encodeFcntlLockFlags(options.style, options.type, Boolean(options.wait));
+  async fcntlLock(fd: number, options: FcntlLockOptions): Promise<void> {
+    const flags = encodeFcntlLockFlags(
+      options.style,
+      options.type,
+      Boolean(options.wait),
+      options.whence,
+    );
     this.unwrapSimple(
       await this.runSimpleAsync(
         VfsOpcode.FCNTL_LOCK,
@@ -668,23 +787,9 @@ export class VfsGuestClient {
 
   async fcntlGetLock(
     fd: number,
-    options: {
-      readonly style: "posix" | "ofd";
-      readonly type: "shared" | "exclusive";
-      readonly start?: bigint;
-      readonly length?: bigint;
-    },
-  ): Promise<
-    | {
-        readonly type: "shared" | "exclusive";
-        readonly pid: number;
-        readonly start: bigint;
-        readonly length: bigint;
-      }
-    | undefined
-  > {
-    const cmd = options.style === "ofd" ? FcntlLockCmd.OFD_GETLK : FcntlLockCmd.POSIX_GETLK;
-    const flags = cmd | (FLOCK_MODE_CODE[options.type] << 8);
+    options: FcntlGetLockOptions,
+  ): Promise<FcntlLockConflict | undefined> {
+    const flags = encodeFcntlGetLockFlags(options.style, options.type, options.whence);
     const res = this.unwrapSimple(
       await this.runSimpleAsync(
         VfsOpcode.FCNTL_LOCK,
@@ -695,14 +800,7 @@ export class VfsGuestClient {
         EMPTY,
       ),
     );
-    if (res.res === 0n || res.payload.byteLength < 24) return undefined;
-    const v = new DataView(res.payload.buffer, res.payload.byteOffset, 24);
-    return {
-      type: v.getInt32(0, true) === 2 ? "exclusive" : "shared",
-      pid: v.getInt32(4, true),
-      start: v.getBigInt64(8, true),
-      length: v.getBigInt64(16, true),
-    };
+    return decodeFcntlGetLockReply(res);
   }
 
   async chdir(path: BytePath): Promise<void> {
@@ -711,24 +809,15 @@ export class VfsGuestClient {
     );
   }
 
+  async fchdir(fd: number): Promise<void> {
+    this.unwrapSimple(await this.runSimpleAsync(VfsOpcode.FCHDIR, 0, BigInt(fd), 0n, 0n, EMPTY));
+  }
+
   async getcwd(): Promise<Uint8Array> {
     const res = this.unwrapSimple(
       await this.runSimpleAsync(VfsOpcode.GETCWD, 0, 0n, 0n, 0n, EMPTY),
     );
     return res.payload.slice();
-  }
-
-  async pipe(options?: {
-    readonly cloexec?: boolean;
-    readonly nonBlock?: boolean;
-  }): Promise<readonly [number, number]> {
-    const flags =
-      (options?.cloexec ? OpenFlagBit.CLOEXEC : 0) | (options?.nonBlock ? OpenFlagBit.NONBLOCK : 0);
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.PIPE, flags, 0n, 0n, 0n, EMPTY),
-    );
-    const v = new DataView(res.payload.buffer, res.payload.byteOffset, 8);
-    return [v.getInt32(0, true), v.getInt32(4, true)];
   }
 
   async poll(
@@ -773,16 +862,14 @@ export class VfsGuestClient {
 
   fcntlLockSync(
     fd: number,
-    options: {
-      readonly style: "posix" | "ofd";
-      readonly type: "unlock" | "shared" | "exclusive";
-      readonly start?: bigint;
-      readonly length?: bigint;
-      readonly wait?: boolean;
-      readonly control?: SyncWaitControl;
-    },
+    options: FcntlLockOptions & { readonly control?: SyncWaitControl },
   ): void {
-    const flags = encodeFcntlLockFlags(options.style, options.type, Boolean(options.wait));
+    const flags = encodeFcntlLockFlags(
+      options.style,
+      options.type,
+      Boolean(options.wait),
+      options.whence,
+    );
     this.unwrapSimple(
       this.runSimpleSync(
         VfsOpcode.FCNTL_LOCK,
@@ -794,6 +881,29 @@ export class VfsGuestClient {
         options.control,
       ),
     );
+  }
+
+  fcntlGetLockSync(fd: number, options: FcntlGetLockOptions): FcntlLockConflict | undefined {
+    const flags = encodeFcntlGetLockFlags(options.style, options.type, options.whence);
+    const res = this.unwrapSimple(
+      this.runSimpleSync(
+        VfsOpcode.FCNTL_LOCK,
+        flags,
+        BigInt(fd),
+        options.start ?? 0n,
+        options.length ?? 0n,
+        EMPTY,
+      ),
+    );
+    return decodeFcntlGetLockReply(res);
+  }
+
+  chdirSync(path: BytePath): void {
+    this.unwrapSimple(this.runSimpleSync(VfsOpcode.CHDIR, 0, 0n, 0n, 0n, encodeBytePath(path)));
+  }
+
+  fchdirSync(fd: number): void {
+    this.unwrapSimple(this.runSimpleSync(VfsOpcode.FCHDIR, 0, BigInt(fd), 0n, 0n, EMPTY));
   }
 
   getcwdSync(): Uint8Array {
@@ -998,9 +1108,10 @@ export class VfsGuestClient {
     return inc;
   }
 
-  private withLaneSync<T>(fn: (inc: number) => T): T {
+  private withLaneSync<T>(fn: (inc: number) => T, control?: SyncWaitControl): T {
     const inc = this.acquireLane();
     try {
+      this.waitForAttachSync(control);
       return fn(inc);
     } finally {
       this.inFlight = false;
@@ -1010,10 +1121,82 @@ export class VfsGuestClient {
   private async withLaneAsync<T>(fn: (inc: number) => Promise<T>): Promise<T> {
     const inc = this.acquireLane();
     try {
+      if (!this.attachReady && !this.checkAttachReady()) {
+        await this.waitForAttachAsync();
+        this.finishAttachWait();
+      }
       return await fn(inc);
     } finally {
+      this.cancelAttachWait = undefined;
+      this.attachCancelled = false;
       this.inFlight = false;
     }
+  }
+
+  private waitForAttachSync(control?: SyncWaitControl): void {
+    if (this.attachReady) return;
+    const ctrl = this.view.ctrl;
+    while (true) {
+      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+      if (this.checkAttachReady()) return;
+      if (control) {
+        control.checkActive?.();
+        if (control.interruptPending?.() === true) {
+          throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach");
+        }
+      }
+      Atomics.wait(ctrl, WORD_WAIT_SEQ, seq, control ? SIGNAL_POLL_MS : undefined);
+    }
+  }
+
+  private async waitForAttachAsync(): Promise<void> {
+    const cancel = Promise.withResolvers<void>();
+    this.attachCancelled = false;
+    this.cancelAttachWait = cancel.resolve;
+    await this.pollAttachReadyAsync(cancel.promise);
+  }
+
+  /**
+   * Release the local attach-cancel gate right before `fn(inc)` publishes synchronously, so a
+   * `requestCancel()` queued after `checkAttachReady()` cannot slip into `WORD_CANCEL` early.
+   */
+  private finishAttachWait(): void {
+    const cancelled = this.attachCancelled;
+    this.cancelAttachWait = undefined;
+    this.attachCancelled = false;
+    if (cancelled) {
+      throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach");
+    }
+  }
+
+  private async pollAttachReadyAsync(cancelled: Promise<void>): Promise<void> {
+    const ctrl = this.view.ctrl;
+    while (true) {
+      if (this.attachCancelled) {
+        throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach");
+      }
+      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+      if (this.checkAttachReady()) return;
+      await Promise.race([this.waitForSeqChangeAsync(seq), cancelled]);
+    }
+  }
+
+  private checkAttachReady(): boolean {
+    this.assertOwnerLive();
+    const ctrl = this.view.ctrl;
+    if (Atomics.load(ctrl, WORD_STATE) === LaneState.OWNER_LOST) {
+      throw new VfsOwnerLostError();
+    }
+    const order = compareAttachGeneration(
+      Atomics.load(ctrl, WORD_ATTACH_GENERATION),
+      this.attachGeneration,
+    );
+    if (order < 0) return false;
+    if (order > 0) {
+      throw new VfsOwnerLostError("Filesystem lane attachment was replaced");
+    }
+    this.attachReady = true;
+    return true;
   }
 
   private runSimpleSync(
@@ -1030,7 +1213,7 @@ export class VfsGuestClient {
       const st = control ? this.waitCancellableSync(control) : this.waitForNonActiveSync();
       if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
       return this.collectTerminalReply(inc);
-    });
+    }, control);
   }
 
   /**
@@ -1083,96 +1266,20 @@ export class VfsGuestClient {
     });
   }
 
-  private runTwoPathAsync(
-    opcode: number,
-    flags: number,
-    first: Uint8Array,
-    second: Uint8Array,
-  ): Promise<TerminalReply> {
-    return this.withLaneAsync(async (inc) => {
-      const { primaryLen, auxLen } = packTwoPaths(first, second, this.view.payload);
-      this.publishHeader(inc, opcode, flags, 0n, 0n, 0n, primaryLen, auxLen);
-      const st = await this.waitForNonActiveAsync();
-      if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
-      return this.collectTerminalReply(inc);
-    });
-  }
-
   private assertOwnerLive(): void {
     const epoch = Atomics.load(this.view.ctrl, WORD_OWNER_EPOCH);
     if (epoch !== this.ownerEpoch || epoch === 0) {
       this.statCache.clear();
-      this.statCacheEpoch = NAMESPACE_EPOCH_DISABLED;
       throw new VfsOwnerLostError();
     }
   }
 
-  private statCacheKey(rawPath: Uint8Array, follow: boolean): string {
-    const grp = (this.caller.groups ?? []).join(",");
-    return `${this.caller.uid}:${this.caller.gid}:${grp}:${follow ? 1 : 0}:${bytesToHex(rawPath)}`;
+  private tryStatCacheLookup(rawPath: Uint8Array, follow: boolean) {
+    return this.statCache.lookup(this.caller, rawPath, follow);
   }
 
-  private tryStatCacheLookup(rawPath: Uint8Array, follow: boolean): CachedStatEntry | undefined {
-    this.assertOwnerLive();
-    if (this.maxStatCacheEntries <= 0) return undefined;
-    if (rawPath.byteLength === 0 || rawPath[0] !== 0x2f) return undefined;
-    const curEpoch = Atomics.load(this.view.ctrl, WORD_NAMESPACE_EPOCH);
-    if (curEpoch === NAMESPACE_EPOCH_DISABLED || curEpoch !== this.statCacheEpoch) {
-      this.statCache.clear();
-      this.statCacheEpoch = curEpoch;
-      this.statCacheMisses++;
-      return undefined;
-    }
-    const key = this.statCacheKey(rawPath, follow);
-    const hit = this.statCache.get(key);
-    if (!hit) {
-      this.statCacheMisses++;
-      return undefined;
-    }
-    this.assertOwnerLive();
-    if (Atomics.load(this.view.ctrl, WORD_NAMESPACE_EPOCH) !== curEpoch) {
-      this.statCache.clear();
-      this.statCacheMisses++;
-      return undefined;
-    }
-    this.statCache.delete(key);
-    this.statCache.set(key, hit);
-    this.statCacheHits++;
-    return hit;
-  }
-
-  private unwrapStatCacheHit(entry: CachedStatEntry): PathStat {
-    if (entry.kind === "enoent") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
-    return clonePathStat(entry.stat);
-  }
-
-  private maybeCacheStat(
-    rawPath: Uint8Array,
-    follow: boolean,
-    startGen: number,
-    replyFlags: number,
-    replyEpoch: number,
-    entry: CachedStatEntry,
-  ): void {
-    if (startGen !== this.callerGeneration) return;
-    if (this.maxStatCacheEntries <= 0) return;
-    if ((replyFlags & ReplyFlagBit.CACHEABLE) === 0 || replyEpoch === NAMESPACE_EPOCH_DISABLED) {
-      return;
-    }
-    if (rawPath.byteLength === 0 || rawPath[0] !== 0x2f) return;
-    if (Atomics.load(this.view.ctrl, WORD_NAMESPACE_EPOCH) !== replyEpoch) return;
-    if (this.statCacheEpoch !== replyEpoch) {
-      this.statCache.clear();
-      this.statCacheEpoch = replyEpoch;
-    }
-    const key = this.statCacheKey(rawPath, follow);
-    if (this.statCache.has(key)) {
-      this.statCache.delete(key);
-    } else if (this.statCache.size >= this.maxStatCacheEntries) {
-      const oldest = this.statCache.keys().next().value;
-      if (oldest !== undefined) this.statCache.delete(oldest);
-    }
-    this.statCache.set(key, entry);
+  private unwrapStatCacheHit(entry: NonNullable<ReturnType<GuestStatCache["lookup"]>>): PathStat {
+    return this.statCache.unwrapHit(entry);
   }
 
   private handleStatReply(
@@ -1181,21 +1288,13 @@ export class VfsGuestClient {
     startGen: number,
     res: TerminalReply,
   ): PathStat {
-    if (res.errno === Errno.ENOENT) {
-      this.maybeCacheStat(rawPath, follow, startGen, res.replyFlags, res.replyEpoch, {
-        kind: "enoent",
-      });
-      throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
-    }
-    if (res.errno !== 0) {
-      throw new VfsErrnoError(res.errno as ErrnoCode, `VFS stat failed (${res.errno})`);
-    }
-    const stat = decodePathStat(res.payload);
-    this.maybeCacheStat(rawPath, follow, startGen, res.replyFlags, res.replyEpoch, {
-      kind: "stat",
-      stat: clonePathStat(stat),
-    });
-    return stat;
+    return this.statCache.handleReply(
+      this.caller,
+      rawPath,
+      follow,
+      startGen === this.callerGeneration,
+      res,
+    );
   }
 
   private writeSingleRequest(
@@ -1516,94 +1615,3 @@ export class VfsGuestClient {
 }
 
 const EMPTY = new Uint8Array(0);
-
-function decodeAppend(reply: { readonly res: bigint; readonly payload: Uint8Array }): AppendResult {
-  const end = new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true);
-  return { written: Number(reply.res), offset: Number(end) };
-}
-
-function pollActive(control: SyncWaitControl): { readonly error: unknown } | undefined {
-  try {
-    control.checkActive?.();
-    return undefined;
-  } catch (error) {
-    return { error };
-  }
-}
-
-function encodeFcntlLockFlags(
-  style: "posix" | "ofd",
-  type: "unlock" | "shared" | "exclusive",
-  wait: boolean,
-): number {
-  let cmd: number;
-  if (style === "ofd") {
-    cmd = wait ? FcntlLockCmd.OFD_SETLKW : FcntlLockCmd.OFD_SETLK;
-  } else {
-    cmd = wait ? FcntlLockCmd.POSIX_SETLKW : FcntlLockCmd.POSIX_SETLK;
-  }
-  return cmd | (FLOCK_MODE_CODE[type] << 8);
-}
-
-function encodePollFds(
-  fds: readonly { readonly fd: number; readonly events: number }[],
-): Uint8Array {
-  const payload = new Uint8Array(fds.length * 8);
-  const v = new DataView(payload.buffer);
-  for (let i = 0; i < fds.length; i++) {
-    v.setInt32(i * 8, fds[i]!.fd, true);
-    v.setInt32(i * 8 + 4, fds[i]!.events, true);
-  }
-  return payload;
-}
-
-function decodePollResults(res: {
-  readonly res: bigint;
-  readonly payload: Uint8Array;
-}): readonly { readonly fd: number; readonly revents: number }[] {
-  const count = Number(res.res);
-  const out: { readonly fd: number; readonly revents: number }[] = [];
-  const rv = new DataView(res.payload.buffer, res.payload.byteOffset, count * 8);
-  for (let i = 0; i < count; i++) {
-    out.push({ fd: rv.getInt32(i * 8, true), revents: rv.getInt32(i * 8 + 4, true) });
-  }
-  return out;
-}
-
-function encodeSockFlags(options?: {
-  readonly type?: "stream" | "dgram";
-  readonly cloexec?: boolean;
-  readonly nonBlock?: boolean;
-}): number {
-  return (
-    (options?.type === "dgram" ? SockFlagBit.DGRAM : 0) |
-    (options?.cloexec ? SockFlagBit.CLOEXEC : 0) |
-    (options?.nonBlock ? SockFlagBit.NONBLOCK : 0)
-  );
-}
-
-function decodeFdPair(payload: Uint8Array): readonly [number, number] {
-  const v = new DataView(payload.buffer, payload.byteOffset, 8);
-  return [v.getInt32(0, true), v.getInt32(4, true)];
-}
-
-function encodeSendMsgPayload(data: Uint8Array, fds: readonly number[]): Uint8Array {
-  const header = 4 + fds.length * 4;
-  const payload = new Uint8Array(header + data.byteLength);
-  const v = new DataView(payload.buffer);
-  v.setUint32(0, fds.length, true);
-  for (let i = 0; i < fds.length; i++) v.setInt32(4 + i * 4, fds[i]!, true);
-  payload.set(data, header);
-  return payload;
-}
-
-function decodeRecvMsgPayload(payload: Uint8Array): {
-  readonly data: Uint8Array;
-  readonly fds: readonly number[];
-} {
-  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const fdCount = v.getUint32(0, true);
-  const fds: number[] = [];
-  for (let i = 0; i < fdCount; i++) fds.push(v.getInt32(4 + i * 4, true));
-  return { data: payload.slice(4 + fdCount * 4), fds };
-}

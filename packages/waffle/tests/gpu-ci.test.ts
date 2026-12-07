@@ -8,15 +8,19 @@ const workflow = readFileSync(
   new URL("../../../.github/workflows/ci.yml", import.meta.url),
   "utf8",
 );
-const browserIndex = workflow.indexOf("Resolve the Playwright browser cache key");
-const producer = workflow.slice(0, browserIndex);
-const consumer = workflow.slice(browserIndex);
+const parallelJobIndex = workflow.indexOf("\n  browser-parallel:\n");
+const browserJobIndex = workflow.indexOf("\n  browser-webkit:\n");
+const relayServerIndex = workflow.indexOf("\n  relay-server:\n");
+const parallelJob = workflow.slice(parallelJobIndex, browserJobIndex);
+const browserIndex = workflow.indexOf("Resolve the Playwright browser cache key", browserJobIndex);
+const producer = workflow.slice(browserJobIndex, browserIndex);
+const consumer = workflow.slice(browserIndex, relayServerIndex);
 test("the producer restores the pinned SDK even when every compiled fixture cache hits", () => {
   const steps = producer.split(/(?=      - )/);
   const sdk = steps.find((step) => step.includes("id: sdk"));
   const install = steps.find((step) => step.includes("name: Install pinned wasi-sdk 34"));
   expect(sdk).toBeDefined();
-  expect(sdk).toContain("need_wasi_sdk == 'true'");
+  expect(sdk).toContain("need_browser_wasi_sdk == 'true'");
   expect(sdk).toContain(
     "wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
   );
@@ -58,6 +62,19 @@ test("GPU source freshness covers schema, generated C layouts and the handwritte
 test("browser steps consume the verified producer fixture without recompiling", () => {
   expect(consumer).toContain("GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture");
   expect(consumer).not.toContain("build-gpu-fixture.ts");
+  const parallelConsumer = parallelJob.slice(
+    parallelJob.indexOf("Resolve the Playwright browser cache key"),
+  );
+  expect(parallelConsumer).toContain("GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture");
+  expect(parallelConsumer).not.toContain("build-gpu-fixture.ts");
+  const producerKey = producer.match(/key: [^\n]*gpu-fixture-sdk34[^\n]*/)?.[0];
+  const parallelKey = parallelJob.match(/key: [^\n]*gpu-fixture-sdk34[^\n]*/)?.[0];
+  expect(parallelKey).toBe(producerKey);
+  const parallelGpuStep = parallelJob
+    .split(/(?=      - )/)
+    .find((step) => step.includes("id: gpu-fixture"));
+  expect(parallelGpuStep).toContain("actions/cache/restore@v4");
+  expect(parallelJob).toContain('build-gpu-fixture.ts --verify "$RUNNER_TEMP/gpu-fixture"');
   const suites = readFileSync(new URL("../scripts/test-browser.ts", import.meta.url), "utf8");
   expect(suites).toContain('"tests/gpu-browser-runner.ts"');
 });

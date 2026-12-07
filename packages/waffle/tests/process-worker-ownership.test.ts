@@ -21,6 +21,7 @@ import type {
 
 import type { ProcessContext, ProcessHandle } from "../proc/types.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { OutcomeCell } from "../proc/outcome.js";
 import { createOwnerCommits, createOwnerHarness } from "./owner-harness.js";
 
 const isolated = await isolatedProcess();
@@ -35,9 +36,13 @@ const {
   directoryProcesses,
   directoryGroups,
   findDirectoryJob,
+  confirmDirectoryProcess,
   helpDirectoryJobs,
+  peekDirectoryJob,
+  peekDirectoryProcess,
   reserveDirectoryProcess,
   reserveDirectorySpawn,
+  settleDirectoryJobLifetimes,
 } = isolated.load<typeof import("../proc/directory.js")>("directory");
 const { ProcessIdentityAllocator } =
   isolated.load<typeof import("../proc/identity.js")>("identity");
@@ -97,39 +102,59 @@ function expectErrno(operation: () => unknown, errno: number): void {
   }
   expect(error).toMatchObject({ name: "ProcessError", errno });
 }
+/**
+ * A fake description token. It is plain data, as every "plain" wire resource must be: its
+ * shared cells stay in this realm, under `ref`, where the in-process owner and page find them.
+ */
 interface Token {
-  state: SharedArrayBuffer;
-  lifetime: SharedArrayBuffer;
+  ref: number;
   pid: number;
   /** Opaque to the process owner, which retains only real pipe and PTY tokens. */
   kind: "fake";
   resource: "pipe" | "directory";
 }
+interface TokenCells {
+  state: SharedArrayBuffer;
+  lifetime: SharedArrayBuffer;
+}
 function fakeCodec() {
   const states = new WeakMap<Resource, SharedArrayBuffer>();
-  const release = (token: Token) => {
-    if (controlCas(new Int32Array(token.lifetime), 0, 0, 1) !== 0) return;
-    const state = new Int32Array(token.state);
-    Atomics.sub(state, 0, 1);
-    Atomics.add(state, 1, 1);
+  const cells = new Map<number, TokenCells>();
+  const token = (state: SharedArrayBuffer, pid: number, resource: Token["resource"]): Token => {
+    const ref = cells.size + 1;
+    cells.set(ref, { state, lifetime: new SharedArrayBuffer(4) });
+    return { ref, pid, kind: "fake", resource };
   };
-  const resource = (token: Token): Resource => {
-    const value: Resource =
-      token.resource === "directory"
+  const cellsOf = (value: Token) => {
+    const found = cells.get(value.ref);
+    if (!found) throw new Error("unknown fake token");
+    return found;
+  };
+  const release = (value: Token) => {
+    const { state, lifetime } = cellsOf(value);
+    if (controlCas(new Int32Array(lifetime), 0, 0, 1) !== 0) return;
+    const counts = new Int32Array(state);
+    Atomics.sub(counts, 0, 1);
+    Atomics.add(counts, 1, 1);
+  };
+  const resource = (value: Token): Resource => {
+    const { state } = cellsOf(value);
+    const opened: Resource =
+      value.resource === "directory"
         ? { kind: "directory", handle: 42 }
         : {
             kind: "pipe",
             read: () => 0,
             write: (chunks) => chunks.reduce((n, chunk) => n + chunk.length, 0),
             readiness: () => ({ readable: true, writable: true, hangup: false }),
-            forProcess: () => value as Stream,
+            forProcess: () => opened as Stream,
             revoke: () => {
-              Atomics.add(new Int32Array(token.state), 2, 1);
+              Atomics.add(new Int32Array(state), 2, 1);
             },
-            close: () => release(token),
+            close: () => release(value),
           };
-    states.set(value, token.state);
-    return value;
+    states.set(opened, state);
+    return opened;
   };
   const codec: WorkerDescriptorCodec = {
     export(source: Descriptor, pid: number) {
@@ -138,17 +163,11 @@ function fakeCodec() {
       if (source.resource.kind !== "pipe" && source.resource.kind !== "directory")
         throw new Error("unsupported test resource");
       Atomics.add(new Int32Array(state), 0, 1);
-      return {
-        state,
-        pid,
-        lifetime: new SharedArrayBuffer(4),
-        kind: "fake",
-        resource: source.resource.kind,
-      } satisfies Token;
+      return token(state, pid, source.resource.kind);
     },
     import(value) {
-      const token = value as Token;
-      return new OpenDescription(resource(token), () => release(token));
+      const imported = value as Token;
+      return new OpenDescription(resource(imported), () => release(imported));
     },
     discard(value) {
       release(value as Token);
@@ -159,14 +178,8 @@ function fakeCodec() {
     source(descriptors: DescriptorTable, kind: Token["resource"] = "pipe") {
       const state = new SharedArrayBuffer(12);
       controlStore(new Int32Array(state), 0, 1);
-      const token: Token = {
-        state,
-        lifetime: new SharedArrayBuffer(4),
-        pid: 1,
-        kind: "fake",
-        resource: kind,
-      };
-      const fd = descriptors.open(resource(token), 127n, 63n, () => release(token));
+      const opened = token(state, 1, kind);
+      const fd = descriptors.open(resource(opened), 127n, 63n, () => release(opened));
       return { fd, counts: new Int32Array(state) };
     },
   };
@@ -181,6 +194,7 @@ async function fixture(
     quiesce?(pid: number): void | Promise<void>;
     onError?(error: unknown): void;
     rejectedQuiesce?(pid: number): void | Promise<void>;
+    thread?: boolean;
   } = {},
 ) {
   const transport = createWorkerProcessTransport({ capacity: options.capacity });
@@ -234,8 +248,10 @@ async function fixture(
   const owner = createOwnerHarness({
     broker,
     root: transport,
-    thread: true,
-    discard: (token) => codec.discard(token),
+    thread: options.thread ?? true,
+    onSignalNotice(notice) {
+      revoked.push(...notice.fatalPids);
+    },
   });
   cleanups.push(() => owner.dispose());
   const channel = await owner.ready();
@@ -274,6 +290,7 @@ async function fixture(
     async flush() {
       await owner.settle();
       while (messages.length) await broker.handle(messages.shift()!);
+      broker.pump();
     },
   };
 }
@@ -326,7 +343,8 @@ test("the typed Worker field reaches the adapter as an owned copy, and only an o
 
 test("spawned pipe writers survive parent exit before the child worker starts", async () => {
   const transport = createWorkerProcessTransport({ capacity: 16 });
-  const pipes = new WorkerPipeHost({ transport, postMessage() {} });
+  // The root's pipes attach on the page, the way a page-held root's do.
+  const pipes = new WorkerPipeHost({ transport, notice: (handle) => owner.attachNotice(handle) });
   transport.data = { pipeRegistry: pipes.registry.handle() };
   // Launch payloads stay with the owner harness: the child worker never starts here.
   const owner = createOwnerCommits(transport);
@@ -350,7 +368,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
       1,
       request({ job: -1, fds: [{ child: 1, parent: writeFd }] }),
     );
-    const leaderTransport = owner.transport(leaderPid);
+    const leaderTransport = await owner.launched(leaderPid);
     const leaderDescriptors = new DescriptorTable();
     try {
       const leader = new WorkerProcessClient({
@@ -372,7 +390,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
       leaderDescriptors.dispose();
       const pending = new Uint8Array(1);
       expect(reader.tryRead([pending])).toBe(-6);
-      const childTransport = owner.transport(childPid);
+      const childTransport = await owner.launched(childPid);
       const childDescriptors = new DescriptorTable();
       try {
         expect(workerProcessState(childTransport).pid).toBe(childPid);
@@ -678,7 +696,11 @@ test("broker import and staged release failures finish admission with typed outc
   const failure = rejectedTransfer(createWorkerProcessTransport());
   const broker = new WorkerProcessBroker({
     supervisor: () => Promise.resolve(supervisor),
-    codec: failure.codec,
+    // The receipt bound the child's resources; the page codec then sees the staged bindings.
+    codec: (child) => {
+      stageRejectedBindings(child);
+      return failure.codec;
+    },
   });
   broker.adoptRoot(transport);
   const owner = createOwnerHarness({ broker, root: transport });
@@ -692,7 +714,6 @@ test("broker import and staged release failures finish admission with typed outc
   try {
     owner.hold();
     const pid = await client.spawnAsync(state.pid, request());
-    stageRejectedBindings(owner.transport(pid));
     owner.deliver();
     await owner.admitted(pid);
     expect(launches).toBe(0);
@@ -781,8 +802,8 @@ test("worker authority permits self and descendants but not sibling processes or
   expect(child.canSignal(a, grandchild)).toBe(true);
   expect(f.root.canSignal(1, grandchild)).toBe(true);
   f.root.killJob(child.job, 9);
-  expect(f.revoked).toEqual([a, grandchild]);
   await f.flush();
+  expect(f.revoked).toEqual([a, grandchild]);
   expect(f.root.wait(1, a)?.status).toBe(137);
   expect(f.root.wait(1, b)).toBeNull();
 });
@@ -850,7 +871,7 @@ test("spawn adapter data reaches the child and its spawned hook runs only after 
   // The owner reserved the child row before the guest saw its pid.
   expect(order).toEqual(["spawned:2"]);
   await f.owner.settle();
-  expect(f.owner.transport(pid).data).toMatchObject({ adapter: "child" });
+  expect((await f.owner.launched(pid)).data).toMatchObject({ adapter: "child" });
   expectErrno(() => client.spawn(1, request({ job: 999999 })), ProcessErrno.SRCH);
   expect(order).toEqual(["spawned:2"]);
 });
@@ -888,36 +909,35 @@ test("an admitted independent child survives its parent's exit before lazy activ
   expect(counts[0]).toBe(0);
 });
 
-test("replayed and unpublished owner requests claim nothing and cannot replace the first child", async () => {
+test("replayed and forged owner requests cannot replace the first child", async () => {
   const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
   const channel = f.channel(f.transport);
-  const sent: unknown[] = [];
-  const client = new WorkerProcessClient({
-    ...f.root.options,
-    processOwner: {
-      ...channel,
-      port: {
-        postMessage(message: unknown) {
-          sent.push(structuredClone(message));
-          channel.port.postMessage(message);
-        },
-      },
-    },
-  });
+  const client = new WorkerProcessClient({ ...f.root.options, processOwner: channel });
   const pid = client.spawn(1, request({ fds: [{ child: 1, parent: fd }] }));
   f.root.options.descriptors.close(fd);
   await f.flush();
   await f.supervisor.start(pid);
-  // A replay of the completed request and a request id the guest never published both find
-  // no pending lane word, so the owner reads neither body.
-  channel.port.postMessage(sent[0]);
-  channel.port.postMessage({ ...(sent[0] as object), id: 99 });
-  await f.flush();
-  expect(f.owner.payloads.size).toBe(1);
+  // The lane is the guest's own memory: it can mark the completed request pending again, or
+  // name an id it never published. Each is served as one more request from that guest, as a
+  // fresh publication would be; neither may replace the first child or its descriptors.
+  const state = new BigInt64Array(channel.lane, 0, 1);
+  const words = new Int32Array(channel.lane);
+  const first = Number(Atomics.load(state, 0) >> 8n);
+  for (const id of [first, 99]) {
+    Atomics.store(words, 3, id);
+    Atomics.store(state, 0, (BigInt(id) << 8n) | 1n);
+    Atomics.add(new Int32Array(channel.doorbell), 0, 1);
+    Atomics.notify(new Int32Array(channel.doorbell), 0);
+    while ((Atomics.load(state, 0) & 0xffn) !== 3n) await new Promise((r) => setTimeout(r, 1));
+    await f.flush();
+  }
   expect(f.broker.get(pid)).toBeDefined();
-  expect(directorySlots(f.transport.directory)).toHaveLength(2);
   expect(counts[0]).toBe(1);
+  const children = Array.from(f.owner.payloads.keys());
+  expect(children).toHaveLength(3);
+  expect(new Set(children).size).toBe(3);
+  expect(children[0]).toBe(pid);
 });
 
 test("an ordinary exit with a signal-shaped code remains ordinary after a late kill", async () => {
@@ -1920,8 +1940,7 @@ test("job lookup skips a different job collected during its captured header read
       !raced &&
       array instanceof BigInt64Array &&
       array.buffer === root.directory &&
-      array.byteOffset === header &&
-      index === 0
+      array.byteOffset + index * 8 === header
     ) {
       raced = true;
       collectDirectoryJob(root.directory, state.jobSlot, state.job);
@@ -1983,32 +2002,24 @@ test("process and job authorization follow a retiring ancestor before its forwar
 });
 
 test("collecting a captured completed member cannot interrupt signal delivery to live job members", async () => {
-  const f = await fixture({ capacity: 3 });
-  const old = f.root.spawn(1, request({ job: f.root.job }));
-  const live = f.root.spawn(1, request({ job: f.root.job }));
+  const f = await fixture({ capacity: 3, thread: false });
+  const old = await f.root.spawnAsync(1, request({ job: f.root.job }));
+  const live = await f.root.spawnAsync(1, request({ job: f.root.job }));
   await f.flush();
   f.supervisor.exit(old, 4);
-  const outcome = workerProcessState(f.broker.get(old)!).signals.outcome;
-  const original = Atomics.load;
+  const original = OutcomeCell.prototype.check;
   let raced = false;
-  Atomics.load = ((array: BigInt64Array, index: number) => {
-    const value = original(array, index);
-    if (
-      !raced &&
-      array instanceof BigInt64Array &&
-      array.buffer.byteLength === outcome.buffer.byteLength &&
-      array.byteOffset === outcome.byteOffset &&
-      index === 0
-    ) {
+  OutcomeCell.prototype.check = function (this: OutcomeCell) {
+    if (!raced && this.pid === old) {
       raced = true;
       f.supervisor.reap(1, old);
     }
-    return value;
-  }) as typeof Atomics.load;
+    return original.call(this);
+  };
   try {
-    expect(() => f.root.killJob(f.root.job, 15)).not.toThrow();
+    await f.root.killJobAsync(f.root.job, 15);
   } finally {
-    Atomics.load = original;
+    OutcomeCell.prototype.check = original;
   }
   expect(raced).toBe(true);
   expect(readOutcome(workerProcessState(f.broker.get(live)!).signals.outcome)?.status).toBe(143);
@@ -2289,8 +2300,7 @@ test("a new job stays private when its leader's full process-slot scan races a p
       !raced &&
       array instanceof BigInt64Array &&
       array.buffer === root.directory &&
-      array.byteOffset === offset &&
-      index === 0 &&
+      array.byteOffset + index * 8 === offset &&
       expected === 0n &&
       replacement === packedControl(4, 2)
     ) {
@@ -3026,4 +3036,138 @@ test("retirement publication reports SRCH while its captured job remains live", 
     Atomics.load = load;
     launch.reject(new Error("cleanup"));
   }
+});
+
+/** A new job owned by `owner`, led by one member that `owner` spawned. */
+function directoryOwnedJob(
+  owner: WorkerProcessTransport,
+  ids: InstanceType<typeof ProcessIdentityAllocator>,
+  lifetime: "caller-fatal" | "independent",
+) {
+  const job = ids.job();
+  const member = {
+    ...owner,
+    ...reserveDirectoryProcess(
+      owner,
+      ids.pid(),
+      owner.pid,
+      job,
+      owner.pid,
+      undefined,
+      true,
+      lifetime,
+    ),
+  };
+  const group = findDirectoryJob(owner.directory, job)!;
+  return { member, job, slot: group.slot, lifetime: group.lifetime, pending: group.pending };
+}
+const signalledByKill = (process: WorkerProcessTransport) =>
+  claimOutcome(workerProcessState(process).signals.outcome, { kind: "signaled", code: 9 });
+/** Runs `inject` once, right after a scan's next load of the slot marks (header word 3). */
+function afterNextMarkLoad(directory: SharedArrayBuffer, inject: () => void): void {
+  const original = Atomics.load;
+  cleanups.push(() => {
+    Atomics.load = original;
+  });
+  Atomics.load = ((view: BigInt64Array, index: number) => {
+    const value = original(view, index);
+    if (view.buffer === directory && view.byteOffset + index * 8 === 24) {
+      Atomics.load = original;
+      inject();
+    }
+    return value;
+  }) as typeof Atomics.load;
+}
+
+test("signal-0 lookups treat a non-integer process or job id as a miss", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  expect(peekDirectoryProcess(root.directory, root.pid)).toBeDefined();
+  expect(peekDirectoryProcess(root.directory, 1.5)).toBeUndefined();
+  expect(peekDirectoryJob(root.directory, Number.NaN)).toBeUndefined();
+  expect(peekDirectoryJob(root.directory, Number.POSITIVE_INFINITY)).toBeUndefined();
+});
+
+test("an ordinary owner exit disarms its caller-fatal job, wakes the directory and kills nobody", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const owner = directoryOwnedJob(root, ids, "independent").member;
+  const owned = directoryOwnedJob(owner, ids, "caller-fatal");
+  claimOutcome(workerProcessState(owner).signals.outcome, { kind: "exited", code: 0 });
+  const wake = new Int32Array(root.directory, 4, 1);
+  const before = Atomics.load(wake, 0);
+  settleDirectoryJobLifetimes(root.directory);
+  expect(controlLoad(owned.lifetime)).toBe(2);
+  expect(Atomics.load(wake, 0)).not.toBe(before);
+  expect(readOutcome(workerProcessState(owned.member).signals.outcome)).toBeNull();
+});
+
+test("a caller-fatal job published past a settle's slot mark closes in the repeat a change forces", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const deadOwner = directoryOwnedJob(root, ids, "independent").member;
+  const closing = directoryOwnedJob(deadOwner, ids, "caller-fatal");
+  const lateOwner = directoryOwnedJob(root, ids, "independent").member;
+  signalledByKill(deadOwner);
+  let late: ReturnType<typeof directoryOwnedJob> | undefined;
+  afterNextMarkLoad(root.directory, () => {
+    late = directoryOwnedJob(lateOwner, ids, "caller-fatal");
+    signalledByKill(lateOwner);
+  });
+  settleDirectoryJobLifetimes(root.directory);
+  expect(late!.slot).toBeGreaterThan(closing.slot);
+  expect(controlLoad(closing.lifetime)).toBe(3);
+  expect(controlLoad(late!.lifetime)).toBe(3);
+  expect(readOutcome(workerProcessState(late!.member).signals.outcome)).toMatchObject({
+    kind: "signaled",
+  });
+});
+
+test("a caller-fatal job published past a settle's slot mark closes in the next settle", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const lateOwner = directoryOwnedJob(root, ids, "independent").member;
+  let late: ReturnType<typeof directoryOwnedJob> | undefined;
+  afterNextMarkLoad(root.directory, () => {
+    late = directoryOwnedJob(lateOwner, ids, "caller-fatal");
+    signalledByKill(lateOwner);
+  });
+  // The racing settle may stop at the mark it read; the publication is unordered with it.
+  settleDirectoryJobLifetimes(root.directory);
+  settleDirectoryJobLifetimes(root.directory);
+  expect(controlLoad(late!.lifetime)).toBe(3);
+});
+
+test("a job sealed behind the pump's group walk is finished by the next pump", async () => {
+  const transport = createWorkerProcessTransport({ capacity: 16 });
+  const supervisor = launchlessSupervisor(transport);
+  cleanups.push(() => supervisor.dispose());
+  const broker = new WorkerProcessBroker({
+    supervisor: async () => supervisor,
+    codec: fakeCodec().codec,
+  });
+  cleanups.push(() => broker.dispose());
+  broker.adoptRoot(transport);
+  await broker["ready"]();
+  const ids = new ProcessIdentityAllocator(transport.identity);
+  const sealed = directoryOwnedJob(transport, ids, "independent");
+  const later = directoryOwnedJob(transport, ids, "independent");
+  expect(sealed.slot).toBeLessThan(later.slot);
+  claimOutcome(workerProcessState(sealed.member).signals.outcome, { kind: "exited", code: 0 });
+  confirmDirectoryProcess(sealed.member);
+  // A consuming claimant publishes pending -1 just after the walk passes the sealed slot, while
+  // it visits the later job, and stops there.
+  const job = supervisor.job.bind(supervisor);
+  let claimed = false;
+  supervisor.job = ((id: number) => {
+    if (id === later.job && !claimed) {
+      claimed = true;
+      const word = new BigInt64Array(transport.directory, sealed.pending.byteOffset, 1);
+      Atomics.store(word, 0, packedControl(sealed.job, -1));
+    }
+    return job(id);
+  }) as typeof supervisor.job;
+  broker.pump();
+  expect(claimed).toBe(true);
+  broker.pump();
+  expect(directoryJobs(transport.directory)).not.toContain(sealed.slot);
 });

@@ -1,7 +1,15 @@
 {
   "note": "Retirement ledger (design: Retirement ledger). Every retired test, script, workflow step, export or doc maps to replacement rows or to a reason. conformance/meta/ledger.test.ts fails when an entry at or before currentSlice still exists, names a missing row, or is still referenced by code, package scripts, workflows, READMEs or docs: by its path, a relative import that resolves to it, a literal in references, or a whole-identifier use of a name in exports. Paths are repository-relative.",
-  "currentSlice": "S6",
-  "slices": ["S1", "S2", "S3", "S4", "S5", "S6", "S7"],
+  "currentSlice": "S7",
+  "slices": [
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6",
+    "S7"
+  ],
   "entries": [
     {
       "path": "packages/waffle-relay/tests/tcp-native-fixture.ts",
@@ -29,7 +37,9 @@
         "g1.ws.peer-fin-credit-flush-queued"
       ],
       "note": "The CLI flag form (serve --dev) it also drove stays as tests/cli-dev.test.ts until the bin retires at S7.",
-      "references": ["tcp-native-fixture"]
+      "references": [
+        "tcp-native-fixture"
+      ]
     },
     {
       "path": "packages/waffle-relay/tests/tcp-webtransport-fixture.ts",
@@ -57,7 +67,9 @@
         "g3.client.rediscovery",
         "g5.wt.concurrency-64"
       ],
-      "references": ["tcp-webtransport-fixture"],
+      "references": [
+        "tcp-webtransport-fixture"
+      ],
       "note": "The published createRelayConnect client on both forced carriers and its rediscovery across three real certificate rotations (S0's controlled-rotation coverage) are the conformance/browser/client.test.ts rows."
     },
     {
@@ -77,7 +89,9 @@
         "g5.wt.negative-not-allowlisted",
         "g2.wt.denial-reply-target-timeout"
       ],
-      "references": ["tcp-opening-stream"],
+      "references": [
+        "tcp-opening-stream"
+      ],
       "note": "Input while the dial is pending, the missing window and the denial reply handed off before reset (relay-auth, destination-denied, target-refused, target-timeout) run on the real WebTransport carrier."
     },
     {
@@ -90,12 +104,16 @@
         "g3.dns.late-answer-opening-deadline"
       ],
       "note": "The hanging resolution runs in the lab against a 4 s answer, once per deadline order: the opening deadline first gives target-timeout, the resolver's first gives dns-failed; both with no late dial and one log entry.",
-      "references": ["tcp-server-timeout"]
+      "references": [
+        "tcp-server-timeout"
+      ]
     },
     {
       "symbol": "test:webtransport",
       "slice": "S1",
-      "replacement": ["g1.wt.upload-fin"],
+      "replacement": [
+        "g1.wt.upload-fin"
+      ],
       "note": "Replaced by test:conformance:webtransport."
     },
     {
@@ -194,42 +212,63 @@
     {
       "path": "packages/waffle-relay/tests/node-close.test.ts",
       "slice": "S7",
-      "replacement": ["g1.ws.sigterm", "g1.wt.sigterm"]
+      "replacement": [
+        "g1.ws.sigterm",
+        "g1.wt.sigterm"
+      ]
     },
     {
       "path": "packages/waffle-relay/tests/service-lifecycle-regression.test.ts",
       "slice": "S7",
-      "replacement": ["g1.ws.sigterm", "g5.direct.restart"]
+      "replacement": [
+        "g1.ws.sigterm",
+        "g5.direct.restart"
+      ]
     },
     {
       "path": "packages/waffle-relay/tests/webtransport-lifecycle.test.ts",
       "slice": "S7",
-      "replacement": ["g1.wt.sigterm", "g1.wt.rotation"]
+      "replacement": [
+        "g1.wt.sigterm",
+        "g1.wt.rotation"
+      ]
     },
     {
       "path": "packages/waffle-relay/tests/webtransport-lifecycle-regression.test.ts",
       "slice": "S7",
-      "replacement": ["g1.wt.sigterm", "g1.wt.rotation"]
+      "replacement": [
+        "g1.wt.sigterm",
+        "g1.wt.rotation"
+      ]
     },
     {
       "path": "packages/waffle-relay/tests/webtransport-certificate.test.ts",
       "slice": "S7",
-      "replacement": ["g1.wt.rotation", "g3.wt.discovery"]
+      "replacement": [
+        "g1.wt.rotation",
+        "g3.wt.discovery"
+      ]
     },
     {
       "path": "packages/waffle-relay/tests/webtransport-address.test.ts",
       "slice": "S7",
-      "replacement": ["g3.wt.discovery"]
+      "replacement": [
+        "g3.wt.discovery"
+      ]
     },
     {
       "path": "packages/waffle-relay/tests/node-webtransport-address.test.ts",
       "slice": "S7",
-      "replacement": ["g3.wt.discovery"]
+      "replacement": [
+        "g3.wt.discovery"
+      ]
     },
     {
       "path": "packages/waffle-relay/tests/webtransport-failure-fixture.ts",
       "slice": "S7",
-      "reason": "Obsolete: TypeScript WebTransport bind failure, part of test:native"
+      "replacement": [
+        "g1.startup.bind-rollback"
+      ]
     },
     {
       "path": "packages/waffle-relay/src/cli.ts",
@@ -242,13 +281,23 @@
       "reason": "Obsolete with the npm bin"
     },
     {
-      "path": "packages/waffle-relay/docs/private-pc.service",
       "slice": "S7",
-      "reason": "Replaced by a unit that runs the release binary with the same config file"
+      "reason": "Replaced by a unit that runs the release binary",
+      "file": "packages/waffle-relay/docs/waffle-relay.service",
+      "text": "node_modules/waffle-relay/dist/cli.js"
+    },
+    {
+      "path": "packages/waffle-relay/docs/private-pc.service",
+      "references": ["private-pc.service"],
+      "slice": "S7",
+      "reason": "Renamed to the generic docs/waffle-relay.service, which runs the release binary from /usr/local/bin with its config under /etc/waffle-relay"
     },
     {
       "path": "packages/waffle-relay/src/worker.ts",
-      "exports": ["createWorkerRelayHandler"],
+      "references": ["@waffle-os/relay/worker", "waffle-relay/worker"],
+      "exports": [
+        "createWorkerRelayHandler"
+      ],
       "slice": "S7",
       "reason": "Obsolete: the Worker adapter, its ./worker entry point and miniflare"
     },
@@ -274,7 +323,9 @@
     },
     {
       "path": "packages/waffle-relay/src/client.ts",
-      "exports": ["createRelayFetch"],
+      "exports": [
+        "createRelayFetch"
+      ],
       "slice": "S7",
       "reason": "Obsolete: HTTP fetch client (createRelayFetch) deleted, owner decision 2026-12-03"
     },
@@ -326,7 +377,9 @@
     },
     {
       "symbol": "createNodeRelayServer",
-      "exports": ["NodeRelayOptions"],
+      "exports": [
+        "NodeRelayOptions"
+      ],
       "slice": "S7",
       "reason": "Obsolete: ./node keeps only createNodeWebSocket"
     },
@@ -371,6 +424,212 @@
       "text": "## Cloudflare Worker",
       "slice": "S7",
       "reason": "Node and Worker hosting text rewritten for the TCP-only native server"
+    },
+    {
+      "path": "packages/waffle-relay/src/cli-config.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/node-server.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/node-webtransport-internal.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/node-webtransport-options.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/node-webtransport.ts",
+      "references": ["@waffle-os/relay/node-webtransport", "waffle-relay/node-webtransport"],
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/tcp-carrier.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/tcp-policy.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/tcp-server-connection.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/tcp-server-stream.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/tcp-server.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/tcp-target.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/tcp-webtransport-server-stream.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/webtransport-address.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/webtransport-certificate.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/webtransport-integrity.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/webtransport-lifecycle.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/src/webtransport-native.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/tests/tcp-config.test.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/tests/tcp-policy.test.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/tests/webtransport-close.test.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/tests/webtransport-input.test.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/tests/webtransport-input-fixture.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/tests/fixtures/udp-sockets.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/tests/prepare-native.test.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/conformance/launchers/typescript.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/conformance/launchers/typescript-server.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "path": "packages/waffle-relay/conformance/meta/typescript-readiness.test.ts",
+      "slice": "S7",
+      "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
+    },
+    {
+      "file": "packages/waffle-relay/docs/waffle-relay.service",
+      "text": "WAFFLE_RELAY_TMPDIR",
+      "slice": "S7",
+      "reason": "The native server owns its listeners and does not need the addon scratch directory."
+    },
+    {
+      "symbol": "attachNetFetchResponseMetadata",
+      "exports": [
+        "attachNetFetchResponseMetadata",
+        "readNetFetchResponseMetadata"
+      ],
+      "slice": "S7",
+      "reason": "The HTTP relay was the only metadata writer."
+    },
+    {
+      "symbol": "WAFFLE_RELAY_CONFORMANCE_SERVER",
+      "exports": [
+        "WAFFLE_RELAY_CONFORMANCE_SERVER",
+        "WAFFLE_RELAY_TS_RUNTIME"
+      ],
+      "slice": "S7",
+      "reason": "The conformance launcher runs the release binary or its image."
+    },
+    {
+      "path": "packages/waffle-relay/conformance/fixtures/hold-first-discovery.ts",
+      "slice": "S7",
+      "reason": "The TypeScript wrapper preload has no reader after cutover."
+    },
+    {
+      "path": "packages/waffle-relay/conformance/meta/role.test.ts",
+      "slice": "S7",
+      "reason": "The server and runtime selectors retired with the TypeScript launcher."
+    },
+    {
+      "symbol": "verifyRelayToken",
+      "exports": [
+        "verifyRelayToken",
+        "MAX_TOKEN_LENGTH"
+      ],
+      "slice": "S7",
+      "reason": "The native server owns token verification; the client package mints tokens."
+    },
+    {
+      "file": "bun.lock",
+      "text": "\"miniflare\":",
+      "slice": "S7",
+      "reason": "The relay Worker adapter was its only root workspace consumer. The site has its own Wrangler lockfile."
+    },
+    {
+      "file": "packages/waffle-relay/package.json",
+      "text": "\"test:native\"",
+      "packageScript": "test:native",
+      "slice": "S7",
+      "reason": "The relay native-addon fixture retired."
+    },
+    {
+      "file": "packages/waffle-relay/package.json",
+      "text": "\"test:worker\"",
+      "packageScript": "test:worker",
+      "slice": "S7",
+      "reason": "The Worker adapter and its test command retired."
+    },
+    {
+      "file": "packages/waffle-relay/package.json",
+      "text": "\"bin\":",
+      "packageBin": "waffle-relay",
+      "slice": "S7",
+      "reason": "The executable ships in release archives."
     }
   ],
   "external": [
@@ -391,10 +650,13 @@
         "--wasm": "The bun-browser.wasm guest build",
         "--pg-modules": "A node_modules directory with pg 8.16.3",
         "--output": "Where the driver writes its results",
-        "--": "The relay server command, either server; the driver writes its serve --config JSON and mints tokens with @waffle-os/relay/token"
+        "--": "The relay server command; the driver writes its serve --config JSON and mints tokens with @waffle-os/relay/token"
       },
       "results": "Written under --output",
-      "requiredFor": ["S3", "S7"],
+      "requiredFor": [
+        "S3",
+        "S7"
+      ],
       "source": "ShaulLavo/bun-wasm#1121"
     }
   ]

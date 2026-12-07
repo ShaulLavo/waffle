@@ -142,15 +142,20 @@ test("links from any directory reach live descriptors and /dev/null, never a phy
   cleanups.push(p.dispose);
   const source = p.open("tmp/d/a.txt");
   const directory = p.openDirectory("tmp/d");
-  const live = p.handleOf(source);
+  const inoOf = (fd: number) => {
+    const handle = p.handleOf(fd);
+    if (handle === undefined) throw new Error(`missing handle for fd ${fd}`);
+    return fs.stat(handle).ino;
+  };
+  const live = inoOf(source);
   expect(p.symlink("/dev/null", "nul", directory)).toBe(0);
   expect(p.symlink(`/dev/fd/${source}`, "alias", directory)).toBe(0);
   expect(p.symlink(`/dev/fd/${source}`, "tmp/rootalias")).toBe(0);
   const opens = () => [
     p.contents("nul", directory),
-    p.handleOf(p.open("alias", true, 0, directory)),
-    p.handleOf(p.open("tmp/rootalias")),
-    p.handleOf(p.open(`dev/fd/${source}`)),
+    inoOf(p.open("alias", true, 0, directory)),
+    inoOf(p.open("tmp/rootalias")),
+    inoOf(p.open(`dev/fd/${source}`)),
   ];
   expect(opens()).toEqual(["", live, live, live]);
   // Physical entries at the same paths change nothing: the virtual names win either way.

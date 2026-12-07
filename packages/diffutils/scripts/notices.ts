@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { wasiLibcNotices } from "../../../tools/program-notices.ts";
 import { packageRoot, sourceLock } from "./build-config.ts";
 
 export function generateDiffutilsNotices() {
@@ -14,6 +15,7 @@ export function generateDiffutilsNotices() {
     "Local WASI adaptations are recorded in patches/gnu-wasi.patch.",
     "",
     license,
+    wasiLibcNotices(),
   ].join("\n");
   mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
   writeFileSync(resolve(packageRoot, "dist/THIRD_PARTY_NOTICES.txt"), notice);

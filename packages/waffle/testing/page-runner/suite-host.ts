@@ -65,7 +65,7 @@ function cleanupFailureDetail(
 function selectedFixture(
   declaration: FixtureDeclaration | undefined,
   selected: readonly string[],
-  fail: (detail: string) => void,
+  fail: (detail: string, cause?: unknown) => void,
 ): FixtureOwner | undefined {
   if (!declaration || !selected.includes(declaration.caseId)) return;
   return new FixtureOwner(declaration, fail);
@@ -98,7 +98,7 @@ export function serveCollector(
           receive: (body) => collector.receive(body),
           heartbeat: (body) => collector.heartbeat(body),
           retirement: (url) => retirementCommand(collector, url),
-          fail: (category, detail) => collector.fail(category, detail),
+          fail: (category, detail, cause) => collector.fail(category, detail, undefined, cause),
         });
         if (report) return report;
         if (fixtures?.owner.has(url.pathname))
@@ -579,10 +579,11 @@ export async function runPageSuiteWith<R>(
   let applicationCleanup = { fixture: absent(), callbacks: absent() };
   let workerEntry: Omit<ServiceWorkerEntry, "clientURL"> | undefined;
   let sealed = false;
+  let executing = true;
   let preparation: Promise<void> | undefined;
   let cleaning: Promise<void> | undefined;
   const interrupted = () => {
-    if (cleaning) return;
+    if (cleaning || !executing || collector.terminal) return;
     collector.terminate("interrupted", "interrupted");
     collector.fail("interrupted", "Run interrupted");
     application?.revoke("interrupted");
@@ -591,7 +592,7 @@ export async function runPageSuiteWith<R>(
   const stop = (): Promise<void> => (cleaning ??= Promise.resolve().then(teardown));
   const teardown = async (): Promise<void> => {
     collector.cancel();
-    application?.revoke("execution stopped");
+    application?.revoke(collector.terminal?.reason ?? "execution stopped");
     consumers.revoke();
     collector.abandon("execution stopped");
     controller.abort("execution stopped");
@@ -648,7 +649,6 @@ export async function runPageSuiteWith<R>(
   if (options.signal?.aborted) interrupted();
   const signal = controller.signal;
   const runDeadline = started + budgets.run;
-  let executing = true;
   let resultWait: { state: DocumentState; deadline: number } | undefined;
   // The run's one terminal outcome is `collector.terminal`. Whichever poller first sees a passed
   // deadline settles it from the deadlines' instants, so the earliest expiry wins and every later
@@ -671,8 +671,8 @@ export async function runPageSuiteWith<R>(
   const execution: Execution = {
     decide,
     every,
-    conclude: (kind) => {
-      if (executing) collector.terminate(kind, new Error(kind));
+    conclude: (kind, reason = new Error(kind)) => {
+      if (executing) collector.terminate(kind, reason);
       return collector.terminal?.kind;
     },
     awaitResult: (state, deadline) => {
@@ -880,7 +880,7 @@ export async function runPageSuiteWith<R>(
       )
     )
       return;
-    application?.revoke("interrupted finish");
+    application?.revoke(collector.terminal?.reason ?? "interrupted finish");
     collector.abandon(String(error));
     try {
       await document({ id: "cleanup-finish", role: "finish", caseIds: [] }, null, true);
@@ -895,12 +895,16 @@ export async function runPageSuiteWith<R>(
       process.env.STORAGE_SCRATCH_ROOT ??
       (process.platform === "darwin" ? join(homedir(), "tmp") : "/work/tmp");
     validateDeclarations(adapter, required, page);
-    application = selectedFixture(adapter.fixture, selected, (detail) => {
-      if (!sealed) collector.fail("fixture", detail);
+    application = selectedFixture(adapter.fixture, selected, (detail, cause) => {
+      if (!sealed) collector.fail("fixture", detail, undefined, cause);
     });
-    controller.signal.addEventListener("abort", () => application?.revoke("run cancelled"), {
-      once: true,
-    });
+    controller.signal.addEventListener(
+      "abort",
+      () => application?.revoke(controller.signal.reason),
+      {
+        once: true,
+      },
+    );
     if (port !== undefined && port !== 0) probePort(port);
     checkExecution();
     await mkdir(root, { recursive: true });
@@ -946,6 +950,7 @@ export async function runPageSuiteWith<R>(
     if (!selected.length) throw new Error("No selected suite cases");
     await document({ id: "list", role: "list", caseIds: [] }, null);
     for (const item of selectedCases) {
+      checkExecution();
       if (collector.failures.length) throw new Error("Sticky host failure stops case dispatch");
       await document(
         {
@@ -1111,37 +1116,49 @@ async function awaitState(
   budgets: Budgets,
   started: number,
   signal: AbortSignal,
-  { pause, priorFailures = 0, resultDeadline, execution }: AwaitLimits,
+  limits: AwaitLimits,
 ): Promise<void> {
+  const { execution, resultDeadline } = limits;
   const disarm =
     execution && resultDeadline !== undefined
       ? execution.awaitResult(state, resultDeadline)
       : undefined;
   try {
-    for (;;) {
-      signal.throwIfAborted();
-      const settled = settledExpiry(state, resultDeadline, execution);
-      // A run expiry or interruption has aborted `signal`.
-      signal.throwIfAborted();
-      // Another poller settled and recorded the run's outcome; this document only ends with it.
-      if (settled && settled !== "result-timeout") throw new Error(settled);
-      if (!settled && done()) return;
-      const overdue = settled ?? collector.deadline(budgets, started);
-      // The run deadline is the run's to settle against the result deadline, not this document's.
-      if (overdue === "run-timeout" && execution?.decide()) continue;
-      if (overdue) {
-        execution?.conclude(overdue);
-        const category = await probeDocument(state, driver, signal);
-        throwIfTerminal(collector, signal);
-        collector.fail(overdueCategory(category, overdue), overdue, state);
-        throw new Error(overdue);
-      }
-      if (collector.failures.length > priorFailures)
-        throw new Error("Collector has sticky failure");
-      await pause(25);
-    }
+    await awaitStateLoop(state, done, collector, driver, budgets, started, signal, limits);
   } finally {
     disarm?.();
+  }
+}
+async function awaitStateLoop(
+  state: DocumentState,
+  done: () => boolean,
+  collector: Collector,
+  driver: Omit<Driver, "press">,
+  budgets: Budgets,
+  started: number,
+  signal: AbortSignal,
+  { pause, priorFailures = 0, resultDeadline, execution }: AwaitLimits,
+): Promise<void> {
+  for (;;) {
+    signal.throwIfAborted();
+    const settled = settledExpiry(state, resultDeadline, execution);
+    // A run expiry or interruption has aborted `signal`.
+    signal.throwIfAborted();
+    // Another poller settled and recorded the run's outcome; this document only ends with it.
+    if (settled && settled !== "result-timeout") throw new Error(settled);
+    if (!settled && done()) return;
+    const overdue = settled ?? collector.deadline(budgets, started);
+    // The run deadline is the run's to settle against the result deadline, not this document's.
+    if (overdue === "run-timeout" && execution?.decide()) continue;
+    if (overdue) {
+      execution?.conclude(overdue);
+      const category = await probeDocument(state, driver, signal);
+      throwIfTerminal(collector, signal);
+      collector.fail(overdueCategory(category, overdue), overdue, state);
+      throw new Error(overdue);
+    }
+    if (collector.failures.length > priorFailures) throw new Error("Collector has sticky failure");
+    await pause(25);
   }
 }
 /**
@@ -1208,8 +1225,12 @@ export async function retireDocument(
   }
   const until = performance.now() + 5000;
   while (performance.now() < until) {
+    throwIfTerminal(collector, signal);
+    signal.throwIfAborted();
     const source = `const r = window.__pageRunner; if (!r || r.doc !== ${JSON.stringify(state.doc)} || r.pending !== 0 || r.failure || r.ackedThrough !== ${state.messages.length - 1}) return null; r.retired = true; return { doc: r.doc, ackedThrough: r.ackedThrough };`;
     const value = await driver.script(source, signal);
+    throwIfTerminal(collector, signal);
+    signal.throwIfAborted();
     if (record(value) && value.doc === state.doc && typeof value.ackedThrough === "number") {
       await collector.consoleObservation(state)?.settleConsole?.();
       collector.retire(state, value.ackedThrough);
@@ -1219,6 +1240,8 @@ export async function retireDocument(
       throw new Error("Sticky failure before retirement");
     await pause(25);
   }
+  throwIfTerminal(collector, signal);
+  signal.throwIfAborted();
   throw new Error("Retirement barrier missing final report acknowledgement");
 }
 

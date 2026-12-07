@@ -910,7 +910,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     expect(encodeBase64Url(new Uint8Array([0xff, 0x00, 0xab]))).toBe("_wCr");
   });
 
-  test("Round 2: diskfs seals, TreeStage FD revocation, cross-reopen reconcile, followFinalSymlink, and raw non-UTF-8 byte paths", async () => {
+  test("diskfs seals, TreeStage FD revocation, cross-reopen reconcile, followFinalSymlink, and raw non-UTF-8 byte paths", async () => {
     const env = makeInMemoryWorkspaceEnv();
     const ws = await env.catalog.createRecord("r2-diskfs", {});
     const workspaces = createWorkspacesApi({
@@ -1058,7 +1058,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     await s3.close();
   });
 
-  test("Round 2: scoped RuntimeView confinement & revocation, mixed mount ordering, diskfs mounts.unmount, and tmpfs raw-byte/reconcile semantics", async () => {
+  test("scoped RuntimeView confinement & revocation, mixed mount ordering, diskfs mounts.unmount, and tmpfs raw-byte/reconcile semantics", async () => {
     // Internal helpers are NOT exported from the package root!
     const publicExports = await import("../index.js");
     expect("PublicRootedHandle" in publicExports).toBe(false);
@@ -1156,7 +1156,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     }
   });
 
-  test("Round 2: export backpressure & lease release, default diskfs import seals/spill/cleanup, stalled abort, strict JSON/metadata, and wait signal", async () => {
+  test("export backpressure & lease release, default diskfs import seals/spill/cleanup, stalled abort, strict JSON/metadata, and wait signal", async () => {
     const env = makeInMemoryWorkspaceEnv();
     const workspaces = createWorkspacesApi({
       catalog: env.catalog,
@@ -1502,7 +1502,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     await holder.close();
   });
 
-  test("Round 2/3: stacked diskfs reconcile targets exact volume and unmounted volume returns unavailable", async () => {
+  test("stacked diskfs reconcile targets exact volume and unmounted volume returns unavailable", async () => {
     await using kernel = await kernelRuntime({
       mounts: [
         { type: "tmpfs", at: "/" },
@@ -1537,7 +1537,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     }
   });
 
-  test("Round 2: concurrent tmpfs publications sharing one FileStage allow at most one winner", async () => {
+  test("concurrent tmpfs publications sharing one FileStage allow at most one winner", async () => {
     await using kernel = await kernelRuntime({ mounts: [{ type: "tmpfs", at: "/" }] });
     const rtTmp = kernel.runtime;
     {
@@ -1566,7 +1566,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     }
   });
 
-  test("Round 2/3: diskfs opId boundary conflicts, exact replay after overwrite without duplicate watch events, and 40-link deep chain receipt", async () => {
+  test("diskfs opId boundary conflicts, exact replay after overwrite without duplicate watch events, and 40-link deep chain receipt", async () => {
     const longVolId = "v".repeat(120);
     const receiptDisk = new FaultingMemoryDisk();
     const longDisk = new FaultingMemoryDisk();
@@ -1818,7 +1818,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     }
   });
 
-  test("Round 2: tmpfs publishTree preserves hardlinks and sparse holes within budget, and WAFDA001 accepts surrogate pairs", async () => {
+  test("tmpfs publishTree preserves hardlinks and sparse holes within budget, and WAFDA001 accepts surrogate pairs", async () => {
     {
       await using kernel = await kernelRuntime({
         mounts: [{ type: "tmpfs", at: "/" }],

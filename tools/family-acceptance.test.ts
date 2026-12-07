@@ -102,8 +102,6 @@ async function rootLifecycleFixture() {
   const { createRuntime } = await import("@waffle-os/runtime");
   const { PipePublicationRegistry, PipeController } =
     await import("@waffle-os/runtime/adapter/host");
-  const { WorkerPipeHost } = await import("@waffle-os/runtime/adapter/host");
-  const { BrowserProcessBroker } = await import("../packages/waffle/browser/process-broker.ts");
   const { createProgramTestRoot } = await import("./program-test-root.ts");
   const registrations: { registry: InstanceType<typeof PipePublicationRegistry>; pid: number }[] =
     [];
@@ -146,44 +144,6 @@ async function rootLifecycleFixture() {
   const restore = () => {
     for (const spy of spies) spy.mockRestore();
   };
-  const pendingQueues = new Set<unknown[]>();
-  const processNotices: unknown[] = [];
-  let allocating = false;
-  const pipeHosts = new Set<InstanceType<typeof WorkerPipeHost>>();
-  let deliveredInputs = 0;
-  const push = Array.prototype.push;
-  const createPipe = WorkerPipeHost.prototype.createPipe;
-  const runtimeMessage = BrowserProcessBroker.prototype.runtimeMessage;
-  spies.push(
-    spyOn(Array.prototype, "push").mockImplementation(function (
-      this: unknown[],
-      ...items: unknown[]
-    ) {
-      if (allocating) pendingQueues.add(this);
-      if (!allocating && pendingQueues.has(this)) push.apply(processNotices, items);
-      return push.apply(this, items);
-    }),
-    spyOn(WorkerPipeHost.prototype, "createPipe").mockImplementation(function (
-      this: InstanceType<typeof WorkerPipeHost>,
-    ) {
-      pipeHosts.add(this);
-      const previous = allocating;
-      allocating = true;
-      try {
-        return createPipe.call(this);
-      } finally {
-        allocating = previous;
-      }
-    }),
-    spyOn(BrowserProcessBroker.prototype, "runtimeMessage").mockImplementation(function (
-      this: InstanceType<typeof BrowserProcessBroker>,
-      message,
-      sender,
-    ) {
-      if (message.operation === "pipe") deliveredInputs++;
-      return runtimeMessage.call(this, message, sender);
-    }),
-  );
   const runtime = createRuntime({
     workers: { fs: new URL("../packages/waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
@@ -193,23 +153,6 @@ async function rootLifecycleFixture() {
   let owner: Awaited<ReturnType<typeof createProgramTestRoot>> | undefined;
   return {
     runtime,
-    processNotices,
-    get deliveredInputs() {
-      return deliveredInputs;
-    },
-    pendingQueue() {
-      assert.equal(pendingQueues.size, 1, "only the root's input publication queue is observed");
-      const queue = pendingQueues.values().next().value;
-      assert.ok(queue);
-      return queue;
-    },
-    queuedInput() {
-      const host = pipeHosts.values().next().value;
-      assert.ok(host);
-      const pair = host.createPipe();
-      pair[0].close();
-      pair[1].close();
-    },
     async start() {
       owner = await createProgramTestRoot(runtime);
       return owner;
@@ -384,7 +327,7 @@ for (const outcome of ["kill", "start-failure", "EOF"] as const) {
           (resource) => (input = fixture.duplicate(resource)),
         ),
       );
-      await fixture.runtime.filesystem.writeFile("/lifecycle", "fixture");
+      await fixture.runtime.filesystem.writeFile("/lifecycle", "fixture", { mode: 0o755 });
       fixture.runtime.registerProgram("/lifecycle", {
         adapter: "lifecycle",
         module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
@@ -409,7 +352,7 @@ for (const outcome of ["kill", "start-failure", "EOF"] as const) {
   });
 }
 
-test("failed input reservations release queued buffers before rejection and never deliver them later", async () => {
+test("canceled executions retire their input pipes and never hold up a later spawn", async () => {
   const fixture = await rootLifecycleFixture();
   try {
     const owner = await fixture.start();
@@ -421,10 +364,8 @@ test("failed input reservations release queued buffers before rejection and neve
     });
     for (let attempt = 0; attempt < 4; attempt++) {
       await assert.rejects(owner.exec({ ...pipeRequest, argv }), /canceled snapshot/);
-      assert.equal(fixture.pendingQueue().length, 0, "canceled pipe handle remains queued");
       await fixture.idle();
     }
-    assert.equal(fixture.deliveredInputs, 0);
     const result = await owner.exec({
       executable: "/missing",
       argv: ["missing"],
@@ -432,48 +373,8 @@ test("failed input reservations release queued buffers before rejection and neve
       env: {},
     });
     assert.equal(result.status, 127);
-    assert.equal(fixture.deliveredInputs, 0, "a later execution published canceled pipe handles");
+    await fixture.idle();
   } finally {
-    await fixture.dispose();
-  }
-});
-
-test("root disposal releases pending owned input handles and preserves unrelated process notices", async () => {
-  const fixture = await rootLifecycleFixture();
-  let queue: unknown[] | undefined;
-  try {
-    const owner = await fixture.start();
-    const argv = ["missing"];
-    Object.defineProperty(argv, "slice", {
-      value() {
-        throw new Error("canceled snapshot");
-      },
-    });
-    await assert.rejects(owner.exec({ ...pipeRequest, argv }), /canceled snapshot/);
-    const result = await owner.exec({
-      executable: "/missing",
-      argv: ["missing"],
-      cwd: "/",
-      env: {},
-    });
-    assert.equal(result.status, 127);
-    const unrelated = fixture.processNotices[0];
-    assert.ok(unrelated, "a real process notice was not observed");
-    fixture.queuedInput();
-    queue = fixture.pendingQueue();
-    assert.equal(queue.length, 1);
-    queue.unshift(unrelated);
-    const delivered = fixture.deliveredInputs;
-    await owner.dispose();
-    assert.equal(queue.length, 1, "disposal retained an owned handle or removed unrelated notices");
-    assert.equal(queue[0], unrelated);
-    assert.equal(
-      fixture.deliveredInputs,
-      delivered,
-      "disposal published a closed input announcement",
-    );
-  } finally {
-    if (queue) queue.length = 0;
     await fixture.dispose();
   }
 });

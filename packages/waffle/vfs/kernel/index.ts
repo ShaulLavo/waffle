@@ -11,14 +11,35 @@ export {
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
   MAX_OPEN_FDS_PER_PROCESS,
-  PIPE_BUF,
+  ProcessFdTable,
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
   STATUS_FLAG_SYNC,
-  createKernelPipe,
+  type LastRefDrop,
   type ProcessFdEntry,
 } from "./ofd.js";
-export { KernelProcessTable } from "./process-table.js";
+export { KernelProcessTable, type EnterForkChildResult } from "./process-table.js";
 export { KernelPtyEndpoint, TermiosLFlag, type TermiosState } from "./pty.js";
 export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js";
+export {
+  PinWordRegistry,
+  SLOT_BYTES,
+  SLOT_DESC_ID,
+  SLOT_ENDPOINT,
+  SLOT_FLAGS,
+  SLOT_FLAG_APPEND,
+  SLOT_FLAG_CLOEXEC,
+  SLOT_FLAG_NONBLOCK,
+  SLOT_GEN,
+  SLOT_WORDS,
+  SharedSlotTableWriter,
+  SlotAccess,
+  SlotKind,
+  pinSharedSlot,
+  readSharedSlot,
+  rightsToSlotAccess,
+  slotTableByteLength,
+  unpinSharedSlot,
+  type SharedSlotSnapshot,
+} from "./slot-table.js";
 export { SCM_MAX_FD, SocketShutdownHow, UnixSocketEndpoint } from "./unix-socket.js";

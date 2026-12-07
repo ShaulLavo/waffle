@@ -104,6 +104,7 @@ export class VfsLockManager {
   private flockCount = 0;
   private rangeCount = 0;
   private waiterCount = 0;
+  private interrupted = false;
 
   constructor(options: LockManagerOptions = {}) {
     this.maxFlocks = options.maxFlocks ?? DEFAULT_MAX_FLOCKS;
@@ -148,6 +149,19 @@ export class VfsLockManager {
     await this.applyRecordLock(target, holder, request);
   }
 
+  /**
+   * The filesystem is going away: every blocked wait fails EINTR, as Linux fails the lock wait of
+   * a process being torn down, and every later wait fails EINTR at once instead of blocking.
+   * Held locks and requests that need no wait are unchanged.
+   */
+  interruptWaits(): void {
+    this.interrupted = true;
+    for (const [key, state] of this.inodes) {
+      this.cancelWaitersMatching(state, () => true, interruptedWait());
+      this.pruneIfEmpty(key, state);
+    }
+  }
+
   /** Cancel blocked waits belonging to one closing FD without yet waking other waiters. */
   cancelWaitersForFdSlot(target: LockIdentity, holder: LockHolder): void {
     const key = inodeKeyOf(target);
@@ -158,6 +172,16 @@ export class VfsLockManager {
       (waiter) => waiter.fdId === holder.fdId,
       new VfsErrnoError(Errno.EBADF, "Descriptor closed while waiting for lock"),
     );
+    this.pruneIfEmpty(key, state);
+  }
+
+  /** Release all POSIX record locks held by `pid` on `target` (e.g. deferred staged close commit). */
+  releaseProcessLocksOnInode(target: LockIdentity, pid: number): void {
+    const key = inodeKeyOf(target);
+    const state = this.inodes.get(key);
+    if (!state) return;
+    const removed = this.removeOwnerRanges(state, `p:${pid}`);
+    if (removed > 0) this.wakeWaiters(key, state);
     this.pruneIfEmpty(key, state);
   }
 
@@ -401,6 +425,10 @@ export class VfsLockManager {
     signal: AbortSignal | undefined,
     attempt: () => boolean,
   ): Promise<void> {
+    if (this.interrupted) {
+      this.pruneIfEmpty(inodeKey, state);
+      throw interruptedWait();
+    }
     if (this.waiterCount >= this.maxWaiters) {
       this.pruneIfEmpty(inodeKey, state);
       throw new VfsErrnoError(Errno.ENOLCK, "Lock waiter limit reached");
@@ -590,4 +618,8 @@ function coalesceOwnerRanges(entries: RangeLockEntry[]): RangeLockEntry[] {
     out.push(cur);
   }
   return out;
+}
+
+function interruptedWait(): VfsErrnoError {
+  return new VfsErrnoError(Errno.EINTR, "Lock wait interrupted: the filesystem is shutting down");
 }
