@@ -403,7 +403,7 @@ test("concurrent page spawns over one owner lane, from two clients, queue instea
   expect(await after).toBeGreaterThan(pids[2]!);
 });
 
-test("R2 #1: a refused spawn keeps its stamp unit until its held rollback exit settles", async () => {
+test("a refused spawn keeps its stamp unit until its held rollback exit settles", async () => {
   const f = fixture();
   const slots = directorySlots(f.root.directory).length;
   const held = Promise.withResolvers<void>();
@@ -419,7 +419,7 @@ test("R2 #1: a refused spawn keeps its stamp unit until its held rollback exit s
   await expectRefused(f, spawned, slots, ProcessErrno.SRCH);
 });
 
-test("R1 #7: a shadowed array method in the request cannot fail the spawn after enrollment", async () => {
+test("a shadowed array method in the request cannot fail the spawn after enrollment", async () => {
   const f = fixture();
   const slots = directorySlots(f.root.directory).length;
   f.owner.hold();
@@ -434,7 +434,7 @@ test("R1 #7: a shadowed array method in the request cannot fail the spawn after 
   await expectSettled(f, slots);
 });
 
-test("R2 #5: an own `__proto__` environment entry reaches the child's launch request", async () => {
+test("an own `__proto__` environment entry reaches the child's launch request", async () => {
   const f = fixture();
   // The command API accepts any own string key; JSON.parse creates `__proto__` as one.
   const env = JSON.parse('{"__proto__":"kept","PATH":"/bin"}') as Record<string, string>;
@@ -449,7 +449,7 @@ test("R2 #5: an own `__proto__` environment entry reaches the child's launch req
   expect(Object.getPrototypeOf(launched)).toBe(Object.prototype);
 });
 
-test("R1 #7: a malformed request body is refused before the owner retains the pipe end", async () => {
+test("a malformed request body is refused before the owner retains the pipe end", async () => {
   const f = fixture();
   const slots = directorySlots(f.root.directory).length;
   // An untrusted producer's body ends mid-field: the owner refuses it before any prepare step.

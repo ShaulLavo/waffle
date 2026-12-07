@@ -1308,7 +1308,7 @@ const transitionCases: readonly TransitionCase[] = [
   "bind",
 ];
 for (const operation of transitionCases)
-  test(`R29 post-policy ${operation} admission throws close before any control publication`, () => {
+  test(`post-policy ${operation} admission throws close before any control publication`, () => {
     const f = boundaryFixture();
     const run = transitionOperation(f, operation);
     const before = controlWords(f.display).slice();
@@ -1326,7 +1326,7 @@ for (const operation of transitionCases)
     }
   });
 
-test("R29 post-policy endpoint disposal fails closed without publishing mode", () => {
+test("post-policy endpoint disposal fails closed without publishing mode", () => {
   const f = boundaryFixture();
   const run = transitionOperation(f, "mode");
   const before = controlWords(f.display).slice();
@@ -1345,7 +1345,7 @@ test("R29 post-policy endpoint disposal fails closed without publishing mode", (
 });
 
 for (const operation of transitionCases)
-  test(`R29 ${operation} gate contention preserves control and policy apart from its wake hint`, () => {
+  test(`${operation} gate contention preserves control and policy apart from its wake hint`, () => {
     const f = boundaryFixture();
     const run = transitionOperation(f, operation);
     const words = controlWords(f.display);
@@ -1366,7 +1366,7 @@ for (const operation of transitionCases)
     }
   });
 
-test("R29 throwing transition discriminant is guarded after policy mutation", () => {
+test("throwing transition discriminant is guarded after policy mutation", () => {
   const f = boundaryFixture();
   const run = transitionOperation(f, "mode");
   const before = controlWords(f.display).slice();
@@ -1389,7 +1389,7 @@ test("R29 throwing transition discriminant is guarded after policy mutation", ()
   }
 });
 
-test("R29 initial geometry object and dimensions are each captured once", () => {
+test("initial geometry object and dimensions are each captured once", () => {
   const root = createWorkerProcessTransport({ capacity: 4 });
   let objects = 0,
     columns = 0,
@@ -1416,7 +1416,7 @@ test("R29 initial geometry object and dimensions are each captured once", () => 
   }
 });
 
-test("R29 resize captures changing dimensions once before gate entry", () => {
+test("resize captures changing dimensions once before gate entry", () => {
   const f = fixture();
   let columns = 0,
     rows = 0;
@@ -1438,7 +1438,7 @@ test("R29 resize captures changing dimensions once before gate entry", () => {
 });
 
 for (const dimension of ["columns", "rows"] as const)
-  test(`R29 throwing ${dimension} getter leaves resize control block unchanged`, () => {
+  test(`throwing ${dimension} getter leaves resize control block unchanged`, () => {
     const f = fixture();
     const before = controlWords(f.display).slice();
     const geometry = { columns: 103, rows: 31 };
@@ -1456,7 +1456,7 @@ for (const dimension of ["columns", "rows"] as const)
     }
   });
 
-test("R29 creation captures geometry before consulting root liveness", () => {
+test("creation captures geometry before consulting root liveness", () => {
   const root = createWorkerProcessTransport({ capacity: 4 });
   const exitedGeometry = {
     get columns() {
@@ -1470,7 +1470,7 @@ test("R29 creation captures geometry before consulting root liveness", () => {
   );
 });
 
-test("R29 resize getter reentry observes precommit geometry with a free gate", () => {
+test("resize getter reentry observes precommit geometry with a free gate", () => {
   const f = fixture();
   const observed: TerminalResult<unknown>[] = [];
   const before = controlWords(f.display).slice();
@@ -1499,7 +1499,7 @@ test("R29 resize getter reentry observes precommit geometry with a free gate", (
   }
 });
 
-test("R29 invalid resize preserves every control word", () => {
+test("invalid resize preserves every control word", () => {
   const f = fixture();
   const before = controlWords(f.display).slice();
   try {
@@ -1510,7 +1510,7 @@ test("R29 invalid resize preserves every control word", () => {
   }
 });
 
-test("R29 throwing group options preserve full block and all remaining capacity", () => {
+test("throwing group options preserve full block and all remaining capacity", () => {
   const f = fixture();
   const before = controlWords(f.display).slice();
   const options = {
@@ -1532,7 +1532,7 @@ test("R29 throwing group options preserve full block and all remaining capacity"
   }
 });
 
-test("R29 group option reads finish before reservation and reconfirm admission", () => {
+test("group option reads finish before reservation and reconfirm admission", () => {
   const f = boundaryFixture();
   const before = controlWords(f.display).slice();
   let reads = 0;
@@ -1554,7 +1554,7 @@ test("R29 group option reads finish before reservation and reconfirm admission",
 });
 
 for (const dimension of ["columns", "rows"] as const)
-  test(`R29 throwing initial ${dimension} getter leaves root transport unchanged`, () => {
+  test(`throwing initial ${dimension} getter leaves root transport unchanged`, () => {
     const root = createWorkerProcessTransport({ capacity: 4 });
     const before = new Uint8Array(root.directory).slice();
     const geometry = { columns: 120, rows: 24 };
@@ -1575,7 +1575,7 @@ for (const dimension of ["columns", "rows"] as const)
     display.close("disposed");
   });
 
-test("R29 creation geometry getter can reenter before outer control publication", () => {
+test("creation geometry getter can reenter before outer control publication", () => {
   const root = createWorkerProcessTransport({ capacity: 4 });
   let reads = 0;
   const display = createTerminalSession({
@@ -1602,7 +1602,7 @@ test("R29 creation geometry getter can reenter before outer control publication"
   }
 });
 
-test("R29 authority claim options throw before claiming the shared block", () => {
+test("authority claim options throw before claiming the shared block", () => {
   const root = createWorkerProcessTransport({ capacity: 4 });
   const display = createTerminalSession({ controller: root, geometry: { columns: 120, rows: 24 } });
   const policy = tinyPolicy(new SharedArrayBuffer(132 * 4));
@@ -1631,7 +1631,7 @@ test("R29 authority claim options throw before claiming the shared block", () =>
   }
 });
 
-test("R29 mode options are captured once before policy and no getter follows mutation", () => {
+test("mode options are captured once before policy and no getter follows mutation", () => {
   const f = boundaryFixture();
   const controls = terminalControls(f.attachment.resolve(0))!;
   const expected = must(controls.snapshot()).selection;
@@ -1658,7 +1658,7 @@ test("R29 mode options are captured once before policy and no getter follows mut
   }
 });
 
-test("R29 invalid group mode consumes no shared capacity", () => {
+test("invalid group mode consumes no shared capacity", () => {
   const f = fixture();
   const before = controlWords(f.display).slice();
   try {
@@ -1671,7 +1671,7 @@ test("R29 invalid group mode consumes no shared capacity", () => {
   }
 });
 
-test("R29 successful transition discriminant is normalized once within the turn", () => {
+test("successful transition discriminant is normalized once within the turn", () => {
   const f = boundaryFixture();
   const run = transitionOperation(f, "mode");
   let reads = 0;
@@ -1760,7 +1760,7 @@ function optionOperation(
   }
 }
 for (const operation of optionCases)
-  test(`R29 ${operation} rechecks admission after caller option getters before any shared write`, () => {
+  test(`${operation} rechecks admission after caller option getters before any shared write`, () => {
     const f = boundaryFixture();
     const run = optionOperation(f, operation);
     const before = controlWords(f.display).slice();

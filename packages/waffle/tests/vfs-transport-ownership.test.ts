@@ -906,8 +906,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     await viewHost.close();
   });
 
-  test("Round 2 regressions: cred-gen cache, kernel-owned auth & groups, EBUSY overlap, framed OFD/append/cancel, detach & I/O isolation, partial DELETED slot, view race, and fused ceiling", async () => {
-    // 1. Findings #1, #2, #3, #9: credential generation, kernel-owned groups/FD isolation, EBUSY overlap, fused ceiling
+  test("cred-gen cache, kernel-owned auth & groups, EBUSY overlap, framed OFD/append/cancel, detach & I/O isolation, partial DELETED slot, view race, and fused ceiling", async () => {
+    // 1. Credential generation, kernel-owned groups/FD isolation, EBUSY overlap, fused ceiling
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
@@ -959,7 +959,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         caller: plainCaller,
       });
 
-      // Finding #1: credential change while stat is in flight MUST NOT populate cache under new caller,
+      // Credential change while stat is in flight MUST NOT populate cache under new caller,
       // AND kernel setProcessCaller() bumps namespaceEpoch so stale cached entries invalidate even
       // without guest calling setCaller()!
       const pendingStat = g1.stat("/priv/secret.txt");
@@ -978,7 +978,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       setProcessCaller(disp, ROOT_CALLER.pid, plainCaller);
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
 
-      // Finding #2: supplementary groups enforced from kernel-owned process credentials & FDs isolated by lane PID
+      // Supplementary groups enforced from kernel-owned process credentials & FDs isolated by lane PID
       setProcessCaller(disp, ROOT_CALLER.pid, grpCaller);
       g1.setCaller(grpCaller);
       const grpFd = await g1.open("/group-only.txt", { access: "read" });
@@ -986,14 +986,14 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await expectErrno(g2.fstat(grpFd), Errno.EBADF); // lane 2 cannot access lane 1's FD!
       await g1.closeFd(grpFd);
 
-      // Finding #3: overlapping async call on same lane rejects EBUSY without corrupting active request
+      // Overlapping async call on same lane rejects EBUSY without corrupting active request
       setProcessCaller(disp, ROOT_CALLER.pid, ROOT_CALLER);
       g1.setCaller(ROOT_CALLER);
       const active = g1.stat("/group-only.txt");
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EBUSY);
       expect((await active).size).toBe(12n);
 
-      // Finding #9: fused readFile validates explicit positive maxBytes & transport ceiling
+      // Fused readFile validates explicit positive maxBytes & transport ceiling
       await expectErrno(g1.readFile("/group-only.txt", 0), Errno.EINVAL);
       await expectErrno(g1.readFile("/group-only.txt", 512 * 1024), Errno.ERANGE);
       await expectErrno(g1.readFile("/group-only.txt", 4), Errno.ERANGE);
@@ -1003,7 +1003,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 2. Finding #4: shared-OFD >64 KiB read contention, concurrent >64 KiB O_APPEND atomicity, and input-frame cancellation
+    // 2. Shared-OFD >64 KiB read contention, concurrent >64 KiB O_APPEND atomicity, and input-frame cancellation
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
@@ -1119,7 +1119,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 3. Finding #5: independent detachLane, direct close() wake, fatal I/O worker wake, and termination cleanup
+    // 3. Independent detachLane, direct close() wake, fatal I/O worker wake, and termination cleanup
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
@@ -1169,7 +1169,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await disp.close();
     }
 
-    // 4. Finding #7: partial final tombstone publication (slot 0 DELETED, slot 1 DELETING) repairs slot 1 on retry!
+    // 4. Partial final tombstone publication (slot 0 DELETED, slot 1 DELETING) repairs slot 1 on retry!
     {
       const slots: [RemovalLifecycleState, RemovalLifecycleState] = ["active", "active"];
       const exts = new Set<number>([0]);
@@ -1220,7 +1220,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       expect(catalogDeletedCalls).toBe(1);
     }
 
-    // 5. Finding #8: scoped RuntimeView creation racing shutdown closes root cleanly & rejects duplicate concurrent viewId!
+    // 5. Scoped RuntimeView creation racing shutdown closes root cleanly & rejects duplicate concurrent viewId!
     {
       const viewEng = new VfsEngine();
       const rootMnt = await viewEng.mount({
@@ -1263,7 +1263,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     }
   });
 
-  test("Round 4 regressions: atomic staged write publication, exact frame-2 write/read cancel retraction, attachLane credential epoch bump, unmount flush fence, and I/O worker error wiring", async () => {
+  test("atomic staged write publication, exact frame-2 write/read cancel retraction, attachLane credential epoch bump, unmount flush fence, and I/O worker error wiring", async () => {
     // 1. Atomic single-publication regular writes + deterministic frame-2 write cancel + exact read cancel retraction
     {
       const engine = new VfsEngine();
@@ -1440,7 +1440,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await fenceEngine.unmount(mnt.id);
     }
 
-    // 4. Round 5 regressions: concurrent close during staged frame 2, O_TRUNC serialization, and VfsGuestClient read cancel
+    // 4. Concurrent close during staged frame 2, O_TRUNC serialization, and VfsGuestClient read cancel
     {
       const engine = new VfsEngine();
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });

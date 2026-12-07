@@ -72,7 +72,7 @@ test("inode modes preserve execute, group and other bits with one effective prin
   expect(fs.setMode(handle, -1)).toBe(28);
 });
 
-test("R1 directory names keep ordinary modes and sticky remains real inode policy", () => {
+test("directory names keep ordinary modes and sticky remains real inode policy", () => {
   const fs = newFs();
   const root = fs.preopen("/");
   for (const path of ["/tmp", "/bin"]) {

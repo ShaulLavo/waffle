@@ -272,7 +272,7 @@ test("D2 no-follow slash follows a real final link to a virtual directory alias,
 });
 
 test.each([0, 1, 2])(
-  "r34 ordinary explicit-follow final directory-link slash opens without namespace effects, oflags=%i",
+  "ordinary explicit-follow final directory-link slash opens without namespace effects, oflags=%i",
   (oflags) => {
     const f = wasiFixture(),
       before = snapshot(f.fs),
@@ -291,7 +291,7 @@ test.each([0, 1, 2])(
 test.each([
   { path: "link/", oflags: 0 },
   { path: "link///", oflags: 2 },
-])("r34 a slash makes a no-follow open follow a final directory link, as Linux does %j", (row) => {
+])("a slash makes a no-follow open follow a final directory link, as Linux does %j", (row) => {
   const f = wasiFixture(),
     before = snapshot(f.fs);
   expect(f.open(row.path, false, row.oflags)).toBe(0);
@@ -307,7 +307,7 @@ test.each([
   { path: "link", follow: false, oflags: 5, errno: 20 },
   { path: "link", follow: true, oflags: 5, errno: 20 },
   { path: "link/", follow: true, oflags: 8, errno: 31 },
-])("r34 ordinary final-directory-link flags retain errno and reject before effects %j", (row) => {
+])("ordinary final-directory-link flags retain errno and reject before effects %j", (row) => {
   const f = wasiFixture();
   rejectOpen(f, row.path, row.follow, row.oflags, row.errno);
 });
@@ -317,7 +317,7 @@ test.each([
   { path: "a/b///", target: "/a/b", follow: true },
   { path: "link/.", target: "/a/b", follow: false },
   { path: "link/..", target: "/a", follow: false },
-])("r34 ordinary directories and actual-parent suffixes retain open identity %j", (row) => {
+])("ordinary directories and actual-parent suffixes retain open identity %j", (row) => {
   const f = wasiFixture(),
     before = snapshot(f.fs);
   expect(f.open(row.path, row.follow, 2)).toBe(0);
@@ -325,7 +325,7 @@ test.each([
   expect(snapshot(f.fs)).toEqual(before);
 });
 
-test("r34 ordinary explicit-follow slash uses the existing 40-expansion bound", () => {
+test("ordinary explicit-follow slash uses the existing 40-expansion bound", () => {
   const f = wasiFixture();
   for (let index = 0; index < 41; index++)
     link(f.fs, `/ordinary${index}`, index === 40 ? "a/b" : `ordinary${index + 1}`);

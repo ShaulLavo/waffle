@@ -39,7 +39,7 @@ function reviewSymlink(fs: ReturnType<typeof fixture>["fs"], path: string, targe
   expect(fs.symlink(resolved, target)).toBe(0);
 }
 
-test("review: final symlink traversal respects the filesystem 40-link limit", async () => {
+test("final symlink traversal respects the filesystem 40-link limit", async () => {
   const state = fixture();
   try {
     for (let index = 0; index < 41; index++)
@@ -61,7 +61,7 @@ test("review: final symlink traversal respects the filesystem 40-link limit", as
   }
 });
 
-test("review: symlink scripts resolve relative shebang interpreters against process cwd", async () => {
+test("symlink scripts resolve relative shebang interpreters against process cwd", async () => {
   const state = fixture();
   try {
     state.fs.mkdirp("/links");
@@ -78,7 +78,7 @@ test("review: symlink scripts resolve relative shebang interpreters against proc
   }
 });
 
-test("review: registered final link target can traverse a directory symlink", async () => {
+test("registered final link target can traverse a directory symlink", async () => {
   const state = fixture();
   try {
     reviewSymlink(state.fs, "/alias", "/bin");
@@ -97,7 +97,7 @@ test("review: registered final link target can traverse a directory symlink", as
   }
 });
 
-test("review: link registration cannot override target ownership and replacement is live", async () => {
+test("link registration cannot override target ownership and replacement is live", async () => {
   const state = fixture();
   try {
     reviewSymlink(state.fs, "/bin/link", "test-guest");
@@ -116,7 +116,7 @@ test("review: link registration cannot override target ownership and replacement
   }
 });
 
-test("review: multi-hop relative and absolute links retain caller argv and reject target deletion", async () => {
+test("multi-hop relative and absolute links retain caller argv and reject target deletion", async () => {
   const state = fixture();
   try {
     state.fs.mkdirp("/links");

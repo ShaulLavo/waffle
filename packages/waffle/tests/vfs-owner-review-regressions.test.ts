@@ -146,7 +146,7 @@ function gate() {
   return { promise, open: resolve };
 }
 
-test("P1 #1: a host write that runs out of space keeps the previous bytes", async () => {
+test("a host write that runs out of space keeps the previous bytes", async () => {
   const fs = realWorker({ filesystemBudget: { tmpfsBytes: 256 * 1024 } });
   const previous = new Uint8Array(64 * 1024).fill(97);
   await fs.writeFile("/file", previous);
@@ -160,7 +160,7 @@ test("P1 #1: a host write that runs out of space keeps the previous bytes", asyn
   expect(await fs.readFile("/empty")).toEqual(new Uint8Array());
 });
 
-test("P1 #1: a replaced file keeps its mode", async () => {
+test("a replaced file keeps its mode", async () => {
   const { fs, fake } = inRealm();
   await fs.writeFile("/tool", "v1");
   await fake.request({ type: "writeFile", path: "/script", bytes: encode("a"), mode: 0o755 });
@@ -169,7 +169,7 @@ test("P1 #1: a replaced file keeps its mode", async () => {
   expect((await fs.stat("/tool"))?.mode).toBe(0o644);
 });
 
-test("P1 #1: a host overwrite swaps contents in place and wakes watchers once", async () => {
+test("a host overwrite swaps contents in place and wakes watchers once", async () => {
   const fs = realWorker();
   await fs.writeFile("/doc", "v1");
   const before = await fs.lookup("/doc");
@@ -202,7 +202,7 @@ test("P1 #1: a host overwrite swaps contents in place and wakes watchers once", 
   expect(await fs.readText("/doc")).toBe("v2");
 });
 
-test("P1 #1: a host write through a dangling symlink creates its referent", async () => {
+test("a host write through a dangling symlink creates its referent", async () => {
   const fs = realWorker();
   await fs.mkdirp("/dir");
   await fs.host.symlink("target", "/dir/link");
@@ -213,7 +213,7 @@ test("P1 #1: a host write through a dangling symlink creates its referent", asyn
   expect(await rejection(fs.writeFile("/broken", "x"))).toMatchObject({ errno: Errno.ENOENT });
 });
 
-test("P1 #1: writeFileDurable resolves only for a durable commit receipt", async () => {
+test("writeFileDurable resolves only for a durable commit receipt", async () => {
   const { fs, engine } = inRealm();
   await fs.ready();
   await mountMemoryDisk(engine, "/disk");
@@ -228,7 +228,7 @@ test("P1 #1: writeFileDurable resolves only for a durable commit receipt", async
   expect(await fs.readFile("/tmp/file")).toBeUndefined();
 });
 
-test("P1 #2: conditional remove keeps a replacement made after it read the bytes", async () => {
+test("conditional remove keeps a replacement made after it read the bytes", async () => {
   const { fs, fake, engine } = inRealm();
   const marker = encode("marker");
   const replacement = encode("replacement");
@@ -260,7 +260,7 @@ test("P1 #2: conditional remove keeps a replacement made after it read the bytes
   expect(await fs.readFile("/file")).toEqual(replacement);
 });
 
-test("P1 #3: dispose joins admitted host I/O before the kernel stops", async () => {
+test("dispose joins admitted host I/O before the kernel stops", async () => {
   const { fs, engine } = inRealm();
   await fs.writeFile("/slow", "data");
   const held = gate();
@@ -282,7 +282,7 @@ test("P1 #3: dispose joins admitted host I/O before the kernel stops", async () 
   expect(order).toEqual(["stat:file", "disposed"]);
 });
 
-test("P1 #3: Runtime.dispose surfaces the kernel's final sync barrier failure", async () => {
+test("Runtime.dispose surfaces the kernel's final sync barrier failure", async () => {
   const Kernel = kernelWorkerClass();
   const fake = new Kernel();
   const runtime = runtimeWith(fake);
@@ -296,7 +296,7 @@ test("P1 #3: Runtime.dispose surfaces the kernel's final sync barrier failure", 
   expect(next.disposed).toBe(false);
 });
 
-test("P1 #4: a kernel Worker crash fences every call, lane and watch", async () => {
+test("a kernel Worker crash fences every call, lane and watch", async () => {
   const { fs, fake, engine } = inRealm();
   await fs.ready();
   const identity = fs.createIdentity();
@@ -863,7 +863,7 @@ port2.close();
 console.log(JSON.stringify(results));
 `;
 
-test("P1 #4: a lost OPFS I/O worker rejects pending and later disk requests", async () => {
+test("a lost OPFS I/O worker rejects pending and later disk requests", async () => {
   const module = fileURLToPath(new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, "-e", OPFS_LOST_PROBE, module], {
     stdout: "pipe",
@@ -874,7 +874,7 @@ test("P1 #4: a lost OPFS I/O worker rejects pending and later disk requests", as
   expect(JSON.parse(output)).toEqual([Errno.EIO, Errno.EIO, Errno.EIO]);
 });
 
-test("P1 #4: the kernel init message carries no dead machineId", async () => {
+test("the kernel init message carries no dead machineId", async () => {
   let config: KernelWorkerInitConfig | undefined;
   const recorder = {
     onmessage: null as ((event: MessageEvent) => void) | null,
@@ -898,7 +898,7 @@ test("P1 #4: the kernel init message carries no dead machineId", async () => {
   await fs.dispose();
   expect(config).toBeDefined();
   expect("machineId" in config!).toBe(false);
-  // P2 #3: a persistent root still gets a volatile, sticky /tmp.
+  // A persistent root still gets a volatile, sticky /tmp.
   expect(config!.mounts[0]).toMatchObject({ at: "/", type: "diskfs", backend: "indexeddb" });
   expect(config!.mounts.find((mount) => mount.at === "/tmp")).toEqual({
     at: "/tmp",
@@ -908,7 +908,7 @@ test("P1 #4: the kernel init message carries no dead machineId", async () => {
   });
 });
 
-test("P1 #5: lane buffers are reserved in the runtime's shared-memory ledger", async () => {
+test("lane buffers are reserved in the runtime's shared-memory ledger", async () => {
   const Kernel = kernelWorkerClass();
   const runtime = runtimeWith(new Kernel());
   const lanes = () =>
@@ -923,7 +923,7 @@ test("P1 #5: lane buffers are reserved in the runtime's shared-memory ledger", a
   ).toMatchObject({ declaredBytes: 68 * 1024 });
 });
 
-test("P1 #5: thread churn retains no sibling lanes or kernel lane registrations", async () => {
+test("thread churn retains no sibling lanes or kernel lane registrations", async () => {
   const { fs, fake } = inRealm();
   await fs.ready();
   const identity = fs.createIdentity();
@@ -1299,7 +1299,7 @@ async function socketFixture() {
 
 const caller = { uid: 0, gid: 0, groups: [], pid: 7, umask: 0 };
 
-test("P1 #8: a socket scope stays bound to the authenticated directory across a rename", async () => {
+test("a socket scope stays bound to the authenticated directory across a rename", async () => {
   const { engine, root, registry } = await socketFixture();
   const { handle } = await registry.openDirHandle("/scope");
   // Any path re-walk during admission sees the directory renamed and a decoy in its place.
@@ -1327,7 +1327,7 @@ test("P1 #8: a socket scope stays bound to the authenticated directory across a 
   await root.close();
 });
 
-test("P1 #8: socket unlink keeps a replacement created after its identity check", async () => {
+test("socket unlink keeps a replacement created after its identity check", async () => {
   const { engine, root, registry } = await socketFixture();
   const { handle } = await registry.openDirHandle("/scope");
   const { scopeId } = await registry.openScope(7, handle, caller);
@@ -1366,7 +1366,7 @@ async function stageText(root: RootedFilesystem, text: string) {
   return stage;
 }
 
-test("P1 #10: runtime.filesystem.root serves Spec §12 roots from the kernel Worker", async () => {
+test("runtime.filesystem.root serves Spec §12 roots from the kernel Worker", async () => {
   const Kernel = kernelWorkerClass();
   const runtime = runtimeWith(new Kernel());
   const root = await runtime.filesystem.root("/");
@@ -1407,7 +1407,7 @@ test("P1 #10: runtime.filesystem.root serves Spec §12 roots from the kernel Wor
   await root.close();
 });
 
-test("P1 #10: durable publication returns a durable receipt and reconciles", async () => {
+test("durable publication returns a durable receipt and reconciles", async () => {
   const Kernel = kernelWorkerClass();
   const fake = new Kernel();
   const runtime = runtimeWith(fake);
@@ -1432,7 +1432,7 @@ test("P1 #10: durable publication returns a durable receipt and reconciles", asy
   await disk.close();
 });
 
-test("P1 #10 + P2 #3: runtime.mounts lists, mounts, binds and unmounts", async () => {
+test("runtime.mounts lists, mounts, binds and unmounts", async () => {
   const Kernel = kernelWorkerClass();
   const runtime = runtimeWith(new Kernel());
   await runtime.filesystem.ready();
@@ -1456,7 +1456,7 @@ test("P1 #10 + P2 #3: runtime.mounts lists, mounts, binds and unmounts", async (
   await root.close();
 });
 
-test("P1 #10: createViewPort grants an owner-issued root to connectRuntimeView", async () => {
+test("createViewPort grants an owner-issued root to connectRuntimeView", async () => {
   const Kernel = kernelWorkerClass();
   const runtime = runtimeWith(new Kernel());
   await runtime.filesystem.writeFile("/shared/note", "hello");
@@ -1474,7 +1474,7 @@ test("P1 #10: createViewPort grants an owner-issued root to connectRuntimeView",
   await root.close();
 });
 
-test("P2 #2: host paths resolve `..` after following symlinks", async () => {
+test("host paths resolve `..` after following symlinks", async () => {
   const fs = realWorker();
   await fs.mkdirp("/real/sub");
   await fs.mkdirp("/a");
@@ -1485,7 +1485,7 @@ test("P2 #2: host paths resolve `..` after following symlinks", async () => {
   expect(await fs.stat("/a/link/../file")).toMatchObject({ kind: "file" });
 });
 
-// Sol Round 2.
+// Unmount, disposal, lane detach, and takeover channel lifecycle.
 
 /** Fake storage and observe the kernel's takeover channels in this realm. */
 function withBrowserStorage() {
@@ -1532,7 +1532,7 @@ async function issuedWorkspace(name: string): Promise<string> {
   return (await createBrowserWorkspacesApi().create({ name })).id;
 }
 
-test("R2 P1 #1: a visible write survives an immediate unmount", async () => {
+test("a visible write survives an immediate unmount", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
@@ -1840,7 +1840,7 @@ test.each(["before", "after"] as const)(
   },
 );
 
-test("R2 P1 #1: a detached disk serves open files until the last one closes", async () => {
+test("a detached disk serves open files until the last one closes", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
@@ -1862,7 +1862,7 @@ test("R2 P1 #1: a detached disk serves open files until the last one closes", as
   expect(await runtime.filesystem.readText("/again/file")).toBe("held");
 });
 
-test("R2 P1 #2: an idle rooted watch never blocks drain or disposal", async () => {
+test("an idle rooted watch never blocks drain or disposal", async () => {
   const runtime = runtimeWith(new (kernelWorkerClass())());
   const root = await runtime.filesystem.root("/");
   const parked = root.watch()[Symbol.asyncIterator]().next();
@@ -1872,7 +1872,7 @@ test("R2 P1 #2: an idle rooted watch never blocks drain or disposal", async () =
   expect(await settlesWithin(parked)).toBe(true);
 });
 
-test("R2 P1 #2: disposal cancels a startup waiting on a busy workspace", async () => {
+test("disposal cancels a startup waiting on a busy workspace", async () => {
   const { locks } = withBrowserStorage();
   const workspace = await issuedWorkspace("busy-ws");
   const holder = gate();
@@ -1905,7 +1905,7 @@ async function laneWithActiveRequest() {
   return { fs, fake, identity, dispatcher, lanes, active };
 }
 
-test("R2 P1 #3: a repeated lane detach waits for the lane's active request", async () => {
+test("a repeated lane detach waits for the lane's active request", async () => {
   const { identity, dispatcher, active } = await laneWithActiveRequest();
   const order: string[] = [];
   const revoke = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("revoke"));
@@ -1954,7 +1954,7 @@ for (const detached of ["the exit retired", "a revoke detached first"] as const)
     expect(acknowledged).toBe(true);
   });
 
-test("R2 P1 #3: quiesce reports a kernel release failure", async () => {
+test("quiesce reports a kernel release failure", async () => {
   const { fs, fake } = inRealm();
   await fs.ready();
   const identity = fs.createIdentity();
@@ -1965,7 +1965,7 @@ test("R2 P1 #3: quiesce reports a kernel release failure", async () => {
   expect(String(await rejection(fs.quiesce(identity)))).toContain("exit failed");
 });
 
-test("R2 P1 #4: a throwing watch callback cannot skip the crash fence", async () => {
+test("a throwing watch callback cannot skip the crash fence", async () => {
   const { fs, fake } = inRealm();
   await fs.ready();
   const lane = fs.connect(fs.createIdentity());
@@ -2038,7 +2038,7 @@ console.log(JSON.stringify({ startup, running }));
 process.exit(0);
 `;
 
-test("R2 P1 #4: a lost kernel-created OPFS worker fails startup with EIO, and fences a running runtime", async () => {
+test("a lost kernel-created OPFS worker fails startup with EIO, and fences a running runtime", async () => {
   const sharedFs = fileURLToPath(new URL("../browser/shared-fs.ts", import.meta.url));
   const fixture = fileURLToPath(new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, "-e", KERNEL_OPFS_LOST_PROBE, sharedFs, fixture], {
@@ -2066,7 +2066,7 @@ test("R2 P1 #4: a lost kernel-created OPFS worker fails startup with EIO, and fe
   });
 });
 
-test("R2 P1 #6: a host overwrite needs write permission on the file, not its directory", async () => {
+test("a host overwrite needs write permission on the file, not its directory", async () => {
   const { fs } = inRealm();
   await fs.ready();
   await fs.writeFile("/open/readonly", "v1");
@@ -2084,7 +2084,7 @@ test("R2 P1 #6: a host overwrite needs write permission on the file, not its dir
   await root.close();
 });
 
-test("R2 P1 #7: a refused disk mount releases the workspace lock", async () => {
+test("a refused disk mount releases the workspace lock", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
@@ -2096,7 +2096,7 @@ test("R2 P1 #7: a refused disk mount releases the workspace lock", async () => {
   expect(mounted.type).toBe("diskfs");
 });
 
-test("R2 P1 #8: a Spec §12 runtime mounts its workspace and hands it over on takeover", async () => {
+test("a Spec §12 runtime mounts its workspace and hands it over on takeover", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "main" });
@@ -2149,7 +2149,7 @@ function workspaceRuntime(
   return runtime;
 }
 
-test("R2 P1 #8: reloadGraceMs waits for a reloading owner, then fails busy", async () => {
+test("reloadGraceMs waits for a reloading owner, then fails busy", async () => {
   const { locks } = withBrowserStorage();
   const workspace = await issuedWorkspace("reload-ws");
   const unloading = gate();
@@ -2166,7 +2166,7 @@ test("R2 P1 #8: reloadGraceMs waits for a reloading owner, then fails busy", asy
   expect(await rejection(refused.filesystem.ready())).toMatchObject({ code: "WORKSPACE_BUSY" });
 });
 
-test("R2 P1 #8: an aborted ownership signal abandons a waiting startup", async () => {
+test("an aborted ownership signal abandons a waiting startup", async () => {
   const { locks } = withBrowserStorage();
   const workspace = await issuedWorkspace("abandon-ws");
   const holder = gate();
@@ -2180,7 +2180,7 @@ test("R2 P1 #8: an aborted ownership signal abandons a waiting startup", async (
   expect(await settlesWithin(runtime.dispose())).toBe(true);
 });
 
-test("R2 P1 #9: retained roots and open files reject after disposal", async () => {
+test("retained roots and open files reject after disposal", async () => {
   const fake = new (kernelWorkerClass())();
   // A terminated Worker answers nothing: a call that reaches it would hang.
   const deliver = fake.postMessage.bind(fake);
@@ -2204,7 +2204,7 @@ test("R2 P1 #9: retained roots and open files reject after disposal", async () =
   expect(await read).toMatchObject({ errno: Errno.EBADF });
 });
 
-test("R2 P2 #2: a scoped socket bind with a trailing slash fails ENOTDIR", async () => {
+test("a scoped socket bind with a trailing slash fails ENOTDIR", async () => {
   const { root, registry } = await socketFixture();
   const { handle } = await registry.openDirHandle("/scope");
   const { scopeId } = await registry.openScope(7, handle, caller);
@@ -2214,7 +2214,7 @@ test("R2 P2 #2: a scoped socket bind with a trailing slash fails ENOTDIR", async
   await root.close();
 });
 
-// Sol Round 3.
+// Takeover admission fences and multi-workspace isolation.
 
 /** Read `path` from a fresh read-only session of `workspace`, or the errno it fails with. */
 async function readFromSession(
@@ -2234,7 +2234,7 @@ async function readFromSession(
   }
 }
 
-test("R3 P1 #1: disposal cancels a dynamic mount waiting on a busy workspace", async () => {
+test("disposal cancels a dynamic mount waiting on a busy workspace", async () => {
   const { locks } = withBrowserStorage();
   const workspace = await issuedWorkspace("busy-mount-ws");
   const lockName = `waffle-diskfs-lock-${workspace}`;
@@ -2259,7 +2259,7 @@ test("R3 P1 #1: disposal cancels a dynamic mount waiting on a busy workspace", a
   expect(locks.abandoned).toEqual([lockName]);
 });
 
-test("R3 P1 #2: once takeover begins, no guest lane or RuntimeView write reaches the commit", async () => {
+test("once takeover begins, no guest lane or RuntimeView write reaches the commit", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "fenced" });
@@ -2313,7 +2313,7 @@ test("R3 P1 #2: once takeover begins, no guest lane or RuntimeView write reaches
   await session.close();
 });
 
-test("R3 P1 #3: taking over one workspace keeps visible writes on another", async () => {
+test("taking over one workspace keeps visible writes on another", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -2341,7 +2341,7 @@ test("R3 P1 #3: taking over one workspace keeps visible writes on another", asyn
   expect(await readFromSession(workspaces, second.id, "keep.txt")).toBe("kept");
 });
 
-test("R3 P1 #4 + R4 P2 #2: an OPFS-only owner hands its own last commit to takeover", async () => {
+test("an OPFS-only owner hands its own last commit to takeover", async () => {
   const script = fileURLToPath(new URL("./fixtures/opfs-takeover-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
   const output = await new Response(probe.stdout).text();
@@ -2428,7 +2428,7 @@ test("terminating the in-realm kernel after takeover closes its channel", async 
   );
 });
 
-test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", async () => {
+test("a normal unmount does not wait on a detached bind's open file", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
@@ -2456,7 +2456,7 @@ test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", 
   expect(await runtime.filesystem.readText("/again/file")).toBe("bound");
 });
 
-test("R3 P2: filesystemBudget accepts only the enforced tmpfsBytes", async () => {
+test("filesystemBudget accepts only the enforced tmpfsBytes", async () => {
   // @ts-expect-error Budgets the kernel does not enforce are not accepted.
   const unenforced: Parameters<typeof createRuntime>[0] = { filesystemBudget: { cleanBytes: 1 } };
   expect(unenforced).toBeDefined();
@@ -2472,7 +2472,7 @@ test("R3 P2: filesystemBudget accepts only the enforced tmpfsBytes", async () =>
   expect(await runtime.filesystem.stat("/big")).toBeUndefined();
 });
 
-// Sol Round 4.
+// Takeover failure recovery, flock unwinding, and async polling.
 
 interface MountedDisk {
   readonly workspace: string;
@@ -2507,7 +2507,7 @@ function guestOf(fs: SharedFilesystem): VfsGuestClient {
   });
 }
 
-test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked in flock", async () => {
+test("takeover unwinds a mount waiting on a lock and a guest blocked in flock", async () => {
   const { locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "blocked" });
@@ -2538,7 +2538,7 @@ test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked i
   expect(await readFromSession(workspaces, workspace.id, "lock")).toBe("");
 });
 
-test("R4 P1 #1: a failed takeover commit reopens host and guest admission", async () => {
+test("a failed takeover commit reopens host and guest admission", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "kept" });
@@ -2568,7 +2568,7 @@ test("R4 P1 #1: a failed takeover commit reopens host and guest admission", asyn
   expect(await readFromSession(workspaces, workspace.id, "host.txt")).toBe("host");
 });
 
-test("R4 P1 #1: a disk that fails to close still reports the loss, never a silent seal", async () => {
+test("a disk that fails to close still reports the loss, never a silent seal", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "close-fails" });
@@ -2591,7 +2591,7 @@ test("R4 P1 #1: a disk that fails to close still reports the loss, never a silen
   expect(await rejection(fs.stat("/"))).toBeInstanceOf(VfsOwnerLostError);
 });
 
-test("R4 P1 #2: concurrent takeovers report the loss only after every disk closes", async () => {
+test("concurrent takeovers report the loss only after every disk closes", async () => {
   const { idb } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -2640,7 +2640,7 @@ test("R4 P1 #2: concurrent takeovers report the loss only after every disk close
   expect(idb.opened.slice(opens)).toEqual([]);
 });
 
-test("R4 P1 #3: takeover commits a write made through a detached volume's open file", async () => {
+test("takeover commits a write made through a detached volume's open file", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -2683,7 +2683,7 @@ console.log(JSON.stringify({ waitAsync: typeof Atomics.waitAsync, made }));
 process.exit(0);
 `;
 
-test("R4 P2 #1: async guest calls poll a timer where Atomics.waitAsync is missing", async () => {
+test("async guest calls poll a timer where Atomics.waitAsync is missing", async () => {
   const modules = [
     "../browser/shared-fs.ts",
     "./fixtures/runtime-kernel-worker.ts",
@@ -2698,7 +2698,7 @@ test("R4 P2 #1: async guest calls poll a timer where Atomics.waitAsync is missin
   expect(JSON.parse(output)).toEqual({ waitAsync: "undefined", made: "directory" });
 });
 
-// Sol Round 5.
+// Takeover receipt ordering and disposal coordination.
 
 /** Replace `mounted`'s disk close for `workspace`; `before` runs first and may hold it open. */
 function holdClose(
@@ -2733,7 +2733,7 @@ function recordPosts(timeline: string[]): void {
   });
 }
 
-test("R5 P1 #1: every joined takeover receipt is posted before the page hears of the loss", async () => {
+test("every joined takeover receipt is posted before the page hears of the loss", async () => {
   withBrowserStorage();
   const timeline: string[] = [];
   recordPosts(timeline);
@@ -2825,7 +2825,7 @@ test("a cooperative takeover lets the main thread answer before the page hears o
   ]);
 });
 
-test("R5 P1 #2: a requester waits for its receipt while the owner's other disk still closes", async () => {
+test("a requester waits for its receipt while the owner's other disk still closes", async () => {
   const { idb } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -2848,7 +2848,7 @@ test("R5 P1 #2: a requester waits for its receipt while the owner's other disk s
   expect(fs.ownershipLost).toBe(true);
 });
 
-test("R5 P1 #3: disposal joins a takeover under way before it closes the channel", async () => {
+test("disposal joins a takeover under way before it closes the channel", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "disposed" });
@@ -2874,7 +2874,7 @@ test("R5 P1 #3: disposal joins a takeover under way before it closes the channel
   });
 });
 
-test("R5 P2 #1: a detached volume released before takeover hands over its final commit", async () => {
+test("a detached volume released before takeover hands over its final commit", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -2917,7 +2917,7 @@ test("R5 P2 #1: a detached volume released before takeover hands over its final 
   expect(await readFromSession(workspaces, second.id, "detached.txt")).toBe("final");
 });
 
-// Sol Round 6.
+// Takeover quiesce races during mount and disposal.
 
 type AttachDiskfs = (spec: unknown, driver: DiskfsDriver, parsed: unknown) => Promise<unknown>;
 
@@ -2941,7 +2941,7 @@ const responderOf = (kernel: object) => Reflect.get(kernel, "takeover") as Works
 /** A retirement holds diskfs mounts while it settles the ones attaching. */
 const mountsHeld = (kernel: object) => Reflect.get(kernel, "mountsHeld") === true;
 
-test("R6 P1 #1: a mount that finishes while takeover drains must commit before any disk closes", async () => {
+test("a mount that finishes while takeover drains must commit before any disk closes", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -2979,7 +2979,7 @@ test("R6 P1 #1: a mount that finishes while takeover drains must commit before a
   expect(await fs.readText("/kept.txt")).toBe("kept");
 });
 
-test("R6 P1 #2: disposal joins no takeover request that arrives while its watches close", async () => {
+test("disposal joins no takeover request that arrives while its watches close", async () => {
   withBrowserStorage();
   const timeline: string[] = [];
   recordPosts(timeline);
@@ -3010,7 +3010,7 @@ test("R6 P1 #2: disposal joins no takeover request that arrives while its watche
   expect(timeline).toEqual(["posted takeover-request"]);
 });
 
-test("R6 P1 #2: a disposing kernel joins no new request to the retirement under way", async () => {
+test("a disposing kernel joins no new request to the retirement under way", async () => {
   withBrowserStorage();
   const timeline: string[] = [];
   recordPosts(timeline);
@@ -3050,7 +3050,7 @@ test("R6 P1 #2: a disposing kernel joins no new request to the retirement under 
   expect(timeline.filter((entry) => entry === "posted takeover-released")).toHaveLength(1);
 });
 
-test("R6 P1 #2: a mount that finishes during disposal starts no takeover responder", async () => {
+test("a mount that finishes during disposal starts no takeover responder", async () => {
   const { channels } = withBrowserStorage();
   const fake = new (kernelWorkerClass())();
   const fs = new SharedFilesystem({ storage: "memory", worker: () => fake as unknown as Worker });
@@ -3072,7 +3072,7 @@ test("R6 P1 #2: a mount that finishes during disposal starts no takeover respond
   expect(channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0).toBe(catalogChannels);
 });
 
-test("R6 P2 #2: a driver whose root publication faulted leaves no release receipt", async () => {
+test("a driver whose root publication faulted leaves no release receipt", async () => {
   const disk = new FaultingMemoryDisk();
   const driver = await DiskfsDriver.open(disk, { formatIfEmpty: true, uid: 1000, gid: 1000 });
   const engine = new VfsEngine();
@@ -3090,7 +3090,7 @@ test("R6 P2 #2: a driver whose root publication faulted leaves no release receip
   expect(driver.releaseReceipt).toBeUndefined();
 });
 
-test("R6 P2 #3: an owner's busy reply after its volume came free declines the takeover", async () => {
+test("an owner's busy reply after its volume came free declines the takeover", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -3115,9 +3115,9 @@ test("R6 P2 #3: an owner's busy reply after its volume came free declines the ta
   expect(fs.ownershipLost).toBe(true);
 });
 
-// Sol Round 7.
+// Takeover responder precedence and late-reply arbitration.
 
-test("R7 P2 #1: a mount that finishes while takeover quiesces answers a request for its workspace", async () => {
+test("a mount that finishes while takeover quiesces answers a request for its workspace", async () => {
   withBrowserStorage();
   const timeline: string[] = [];
   recordPosts(timeline);
@@ -3247,7 +3247,7 @@ function repliesDuringProbe(
   });
 }
 
-test("R7 P2 #2: an explicit decline wins over another owner's release reply", async () => {
+test("an explicit decline wins over another owner's release reply", async () => {
   const bus = coordinationBus();
   const probeFree = repliesDuringProbe(bus, (requestId) => [
     {
@@ -3262,7 +3262,7 @@ test("R7 P2 #2: an explicit decline wins over another owner's release reply", as
   await expectFlushFailedDecline(bus.channel, probeFree);
 });
 
-test("R7 P2 #2: a retired owner's late release reply keeps the newer owner's receipt", async () => {
+test("a retired owner's late release reply keeps the newer owner's receipt", async () => {
   const bus = coordinationBus();
   const released = (requestId: string, ownerId: string, commit: bigint): CoordinationMessage => ({
     kind: "takeover-released",
@@ -3283,7 +3283,7 @@ test("R7 P2 #2: a retired owner's late release reply keeps the newer owner's rec
   coordinator.close();
 });
 
-// Sol Round 8.
+// Multi-owner takeover reply ordering.
 
 /** Both owners acknowledge the request, and the retired one releases first. */
 const retiredBeforeNext = (requestId: string): readonly CoordinationMessage[] => [
@@ -3298,7 +3298,7 @@ const retiredBeforeNext = (requestId: string): readonly CoordinationMessage[] =>
   },
 ];
 
-test("R8 P2: an earlier release reply waits for an acknowledging owner's later decline", async () => {
+test("an earlier release reply waits for an acknowledging owner's later decline", async () => {
   const bus = coordinationBus();
   const probeFree = repliesDuringProbe(bus, retiredBeforeNext, (requestId) => [
     nextOwnerBusy(requestId),
@@ -3306,7 +3306,7 @@ test("R8 P2: an earlier release reply waits for an acknowledging owner's later d
   await expectFlushFailedDecline(bus.channel, probeFree);
 });
 
-test("R8 P2: an earlier release reply waits for an acknowledging owner's newer receipt", async () => {
+test("an earlier release reply waits for an acknowledging owner's newer receipt", async () => {
   const bus = coordinationBus();
   const probeFree = repliesDuringProbe(bus, retiredBeforeNext, (requestId) => [
     {
@@ -3341,7 +3341,7 @@ function recordVolumePosts(volumeId: string): string[] {
   return kinds;
 }
 
-test("R8 P2: a retiring kernel stops answering for a workspace once its disk closes", async () => {
+test("a retiring kernel stops answering for a workspace once its disk closes", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -3388,9 +3388,9 @@ test("R8 P2: a retiring kernel stops answering for a workspace once its disk clo
   expect(firstMessages).toEqual(["takeover-request", "takeover-ack", "takeover-busy"]);
 });
 
-// Sol Round 9.
+// Detached-disk close races during takeover quiesce.
 
-test("R9 P2 #1: a detached disk that finishes closing during quiesce stops claiming ownership", async () => {
+test("a detached disk that finishes closing during quiesce stops claiming ownership", async () => {
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const first = await workspaces.create({ name: "first" });
@@ -3494,13 +3494,13 @@ function staleBeforeBusyProbe(
   });
 }
 
-test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (decline)", async () => {
+test("stale release before a busy probe waits even if successor ACK arrives after free probe (decline)", async () => {
   const bus = coordinationBus();
   const probeFree = staleBeforeBusyProbe(bus, (requestId) => [nextOwnerBusy(requestId)]);
   await expectFlushFailedDecline(bus.channel, probeFree);
 });
 
-test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (newer receipt)", async () => {
+test("stale release before a busy probe waits even if successor ACK arrives after free probe (newer receipt)", async () => {
   const bus = coordinationBus();
   const probeFree = staleBeforeBusyProbe(bus, (requestId) => [
     {
@@ -3519,7 +3519,7 @@ test("R9 P2 #2: stale release before a busy probe waits even if successor ACK ar
   coordinator.close();
 });
 
-// Sol Round 10.
+// Concurrent takeover probe lock sharing.
 
 /** Buffer `expected` distinct `takeover-released` receipts for `volumeId`, then flush all callbacks together. */
 function batchReceiptDeliveries(volumeId: string, expected: number): () => number {
@@ -3582,7 +3582,7 @@ function batchReceiptDeliveries(volumeId: string, expected: number): () => numbe
   return () => delivered;
 }
 
-test("R10 P2 #1: concurrent takeover probes share the availability lock and keep the owner's receipt", async () => {
+test("concurrent takeover probes share the availability lock and keep the owner's receipt", async () => {
   const { idb, locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "concurrent-probes" });

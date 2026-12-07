@@ -338,7 +338,7 @@ test("a collected directory slot cannot attribute a late old sample to its repla
   }
 });
 
-test("r703 failed physical stop must not retire retained controller ancestry", async () => {
+test("failed physical stop must not retire retained controller ancestry", async () => {
   const stop = Promise.withResolvers<void>();
   let rootRetired = 0;
   const f = await fixture(false, stop.promise, () => {
