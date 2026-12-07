@@ -31,7 +31,15 @@ import {
   type CommittedResource,
 } from "../proc/owner/attachment.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
+import {
+  OWNER_DOORBELL_BYTES,
+  OwnerRequestLane,
+  allocateOwnerRequestArea,
+} from "../proc/owner/lane.js";
 import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-codec.js";
+import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
+import type { OwnerLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
+import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { checkInheritedDescriptor } from "../proc/supervisor-helpers.js";
@@ -40,6 +48,7 @@ import {
   WorkerProcessClient,
   createWorkerProcessTransport,
   installWorkerBindings,
+  workerProcessState,
 } from "../proc/worker-client.js";
 import { WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js";
@@ -1437,36 +1446,125 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
       expect(clonedOk).toEqual([0]);
       await kernelLane.exitProcess(okChildPid);
 
-      // 1. Different-OFD substitution after capture: spawnFds refuses EBADF!
-      parentFs.client.dup2Sync(sSub!.fd, s1!.fd);
-      const badChildPid1 = sharedFs.createIdentity().pid;
-      await expect(
-        kernelLane.spawnFds(parentIdentity.pid, badChildPid1, [s1!.fd], [s1!.slotIncarnation]),
-      ).rejects.toMatchObject({ errno: ProcessErrno.BADF });
-
-      // 2. Same-OFD dup2 substitution after capture: spawnFds AND ExecStaging refuse!
-      const peer2 = parentFs.client.dupSync(s2!.fd);
-      parentFs.client.dup2Sync(peer2, s2!.fd);
-      const badChildPid2 = sharedFs.createIdentity().pid;
-      await expect(
-        kernelLane.spawnFds(parentIdentity.pid, badChildPid2, [s2!.fd], [s2!.slotIncarnation]),
-      ).rejects.toMatchObject({ errno: ProcessErrno.BADF });
-
-      const rootTransport = createWorkerProcessTransport({
-        identity: allocator.buffer,
-        capacity: 8,
+      // 1. Different-OFD substitution after capture: real ProcessOwnerService spawn refuses BADF!
+      const launches: OwnerLaunchPayload[] = [];
+      const owner = new ProcessOwnerService({
+        postMessage(msg: OwnerPageMessage) {
+          if (msg.type === "launch") launches.push(msg.payload);
+        },
       });
-      const sourceTransport = { ...rootTransport, data: { filesystem: parentIdentity } };
-      const successorTransport = createWorkerProcessTransport({
-        identity: allocator.buffer,
-        capacity: 8,
+      const ownerLane = sharedFs.openSpawnLane(() => {});
+      const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+      const ownerIds = new ProcessIdentityAllocator();
+      const ownerRoot = createWorkerProcessTransport({ identity: ownerIds.buffer, capacity: 8 });
+      const pipeRegistry = new PipePublicationRegistry({ processCapacity: 8 });
+      pipeRegistry.registerProcess(ownerRoot.pid);
+      const vfsAllocator = new SharedArrayBuffer(8);
+      Atomics.store(new Int32Array(vfsAllocator), 1, 700);
+      const area = allocateOwnerRequestArea();
+      const imageLane = new OwnerRequestLane(area, doorbell);
+      const ownerClient = new WorkerProcessClient({
+        transport: ownerRoot,
+        descriptors: parentWasi.descriptors,
+        codec,
+        postMessage() {},
       });
-      const staging = new ExecStaging(sharedFs, new WorkerPipeBroker(), { discard: () => codec });
-      await expect(
-        staging.stage(successorTransport, sourceTransport, [captured2], () => true),
-      ).rejects.toThrow();
 
-      parentFs.client.closeFdSync(peer2);
+      const publishAndAwait = async (req: OwnerSpawnRequest): Promise<number> => {
+        const id = imageLane.publish(encodeOwnerRequest(req), () => {});
+        const deadline = Date.now() + 5_000;
+        let reply: number | undefined;
+        while ((reply = imageLane.result(id)) === undefined) {
+          if (Date.now() > deadline) throw new Error("owner spawn reply timed out");
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        return reply;
+      };
+
+      try {
+        owner.handle({ type: "doorbell", doorbell });
+        owner.handle({ type: "kernel", lane: ownerLane.sab, epoch: ownerLane.ownerEpoch });
+        owner.handle({
+          type: "root",
+          key: 1,
+          directory: ownerRoot.directory,
+          identity: ownerIds.buffer,
+          pipeRegistry: pipeRegistry.handle(),
+          vfsAllocator,
+        });
+        owner.handle({
+          type: "image",
+          key: 10,
+          root: 1,
+          directory: ownerRoot.directory,
+          slot: workerProcessState(ownerRoot).slot,
+          pid: ownerRoot.pid,
+          generation: ownerRoot.generation,
+          vfsPid: parentIdentity.pid,
+          caller: parentIdentity.caller,
+          lane: area.lane,
+          body: area.body,
+        });
+
+        // Capture owner spawn requests BEFORE substituting the underlying kernel slots.
+        const plan1 = ownerClient.ownerRequest(ownerRoot.pid, {
+          executable: "/bin/child",
+          argv: ["/bin/child"],
+          env: {},
+          cwd: "/",
+          job: -1,
+          fds: [{ child: 3, parent: fd1 }],
+        });
+        const plan2 = ownerClient.ownerRequest(ownerRoot.pid, {
+          executable: "/bin/child",
+          argv: ["/bin/child"],
+          env: {},
+          cwd: "/",
+          job: -1,
+          fds: [{ child: 3, parent: fd2 }],
+        });
+
+        // Control: owner spawn succeeds while slotIncarnation still matches.
+        const okOwnerPid = await publishAndAwait(plan1.request);
+        expect(okOwnerPid).toBeGreaterThan(0);
+        expect(launches.length).toBe(1);
+        expect(launches[0]!.transport.resources).toEqual([{ kind: "socket", kernelFd: 0 }]);
+        await kernelLane.exitProcess(launches[0]!.vfsPid);
+
+        // Different-OFD substitution after capture: owner spawn refuses BADF without launching!
+        parentFs.client.dup2Sync(sSub!.fd, s1!.fd);
+        expect(await publishAndAwait(plan1.request)).toBe(-ProcessErrno.BADF);
+        expect(launches.length).toBe(1);
+
+        // Same-OFD dup2 substitution after capture: owner spawn AND ExecStaging refuse!
+        const peer2 = parentFs.client.dupSync(s2!.fd);
+        parentFs.client.dup2Sync(peer2, s2!.fd);
+        expect(await publishAndAwait(plan2.request)).toBe(-ProcessErrno.BADF);
+        expect(launches.length).toBe(1);
+
+        const rootTransport = createWorkerProcessTransport({
+          identity: allocator.buffer,
+          capacity: 8,
+        });
+        const sourceTransport = { ...rootTransport, data: { filesystem: parentIdentity } };
+        const successorTransport = createWorkerProcessTransport({
+          identity: allocator.buffer,
+          capacity: 8,
+        });
+        const staging = new ExecStaging(sharedFs, new WorkerPipeBroker(), { discard: () => codec });
+        await expect(
+          staging.stage(successorTransport, sourceTransport, [captured2], () => true),
+        ).rejects.toThrow();
+
+        parentFs.client.closeFdSync(peer2);
+      } finally {
+        owner.handle({ type: "retire-image", key: 10 });
+        owner.handle({ type: "release-root", key: 1 });
+        owner.handle({ type: "kernel-stopped" });
+        await sharedFs.fenceSpawnLane(ownerLane.laneId);
+        sharedFs.releaseSpawnLane(ownerLane.laneId);
+      }
+
       parentFs.client.closeFdSync(sSub!.fd);
       parentFs.client.closeFdSync(s1!.fd);
       parentFs.client.closeFdSync(s2!.fd);

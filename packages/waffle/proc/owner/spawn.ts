@@ -987,21 +987,42 @@ function checkedPipe(value: unknown): WirePipe {
   };
 }
 
+function checkedOptionalSlotIncarnation(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
+    throw malformed();
+  }
+  return value;
+}
+
 function checkedResource(value: unknown): WireResource {
   const resource = value as WireResource;
   if (!resource || typeof resource !== "object") throw malformed();
   switch (resource.kind) {
-    case "vfs":
+    case "vfs": {
       if (
         (resource.resource !== "file" && resource.resource !== "directory") ||
         !Number.isSafeInteger(resource.kernelFd) ||
         resource.kernelFd < 0
       )
         throw malformed();
-      return { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd };
-    case "socket":
+      const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation);
+      return {
+        kind: "vfs",
+        resource: resource.resource,
+        kernelFd: resource.kernelFd,
+        ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
+      };
+    }
+    case "socket": {
       if (!Number.isSafeInteger(resource.kernelFd) || resource.kernelFd < 0) throw malformed();
-      return { kind: "socket", kernelFd: resource.kernelFd };
+      const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation);
+      return {
+        kind: "socket",
+        kernelFd: resource.kernelFd,
+        ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
+      };
+    }
     case "pipe":
       return { kind: "pipe", ...checkedPipe(resource) };
     case "pty":
