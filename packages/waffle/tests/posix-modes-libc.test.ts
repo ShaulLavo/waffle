@@ -70,15 +70,16 @@ function runPreview1(
   args: readonly string[],
   randomGet?: RandomGet,
   profile: boolean | Record<string, (...args: never[]) => number> = true,
+  options?: { readonly preopens?: Record<string, string>; readonly cwd?: string },
 ): { exit: number; lines: string[] } {
   const stdout: string[] = [];
   let memory: WebAssembly.Memory | undefined;
-  const cwd = new TextEncoder().encode("/");
+  const cwd = new TextEncoder().encode(options?.cwd ?? "/");
   const wasi = new Wasi({
     args: ["posix-modes"].concat(args),
     env: {},
     fs,
-    preopens: { "/": "/" },
+    preopens: options?.preopens ?? { "/": "/" },
     namespaces: { runtime_proc: runtimeProc(module, cwd, () => memory!) },
     stdout: (chunk) => stdout.push(decoder.decode(chunk)),
     stderr() {},
@@ -256,6 +257,44 @@ describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp"
         path_access: () => errno,
       });
       expect(result).toEqual({ exit: 0, lines: [`access-once ${label}`] });
+    }
+  });
+
+  test("scoped preopen without '/' resolves relative open/chdir/getcwd and blocks escape", async () => {
+    const module = await fixtureModule("posix-modes.wasm");
+    fs!.writeFile("/outside.txt", "secret", 0o644);
+    fs!.mkdirp("/scope/sub");
+    fs!.writeFile("/scope/note.txt", "scoped", 0o644);
+    fs!.writeFile("/scope/sub/leaf.txt", "leaf", 0o644);
+    const result = runPreview1(fs!, module, ["scoped-cwd", "/scope"], undefined, true, {
+      preopens: { "/scope": "/scope" },
+      cwd: "/scope",
+    });
+    expect(result).toEqual({
+      exit: 0,
+      lines: [
+        "abs-note 6 scoped",
+        "rel-note 6 scoped",
+        "escape-open 1",
+        "scoped-chdir 1",
+        "scoped-leaf 4 leaf",
+        "escape-chdir 1",
+      ],
+    });
+  });
+
+  test("exported __wasilibc_find_relpath returns a real preopen fd after chdir and rename", async () => {
+    const module = await fixtureModule("posix-modes.wasm");
+    fs!.mkdirp("/relpath-case");
+    fs!.chdir("/");
+    try {
+      const result = runPreview1(fs!, module, ["find-relpath", "/relpath-case"]);
+      expect(result).toEqual({
+        exit: 0,
+        lines: ["find-relpath-fd-nonneg 1", "find-relpath-chmod 0", "find-relpath-mode 0700"],
+      });
+    } finally {
+      fs!.chdir("/");
     }
   });
 });

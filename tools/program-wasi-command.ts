@@ -32,6 +32,9 @@ export const stockRuntimeFs = {
   path_access: unsupported,
   fd_filestat_set_mode: unsupported,
   path_filestat_set_mode: unsupported,
+  chdir: unsupported,
+  fchdir: unsupported,
+  getcwd: unsupported,
 };
 
 export function commandCwdImport(memory: () => WebAssembly.Memory, cwd: string) {

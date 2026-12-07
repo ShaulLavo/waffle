@@ -1,6 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
   CanonicalOfd,
+  FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
@@ -40,8 +41,9 @@ function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
   return decodeOpenOptions(flags, mode);
 }
 
-export function openRightsFor(access: OpenOptions["access"]): bigint {
+function openRightsFor(access: OpenOptions["access"]): bigint {
   let rights = FD_RIGHT_SEEK | FD_RIGHT_STAT | FD_RIGHT_LOCK | FD_RIGHT_SYNC | FD_RIGHT_POLL;
+  if (access !== "search") rights |= FD_RIGHT_IOCTL;
   if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
   if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
   return rights;
@@ -56,6 +58,19 @@ function requiredEmptyPathRights(options: OpenOptions): bigint {
   return required;
 }
 
+function maybeAcquireControllingTerminal(
+  host: Phase2DispatchHost,
+  pid: number,
+  flags: number,
+  file: Extract<CanonicalOfd["resource"], { readonly kind: "vfs" }>["file"],
+): void {
+  host.processTable.maybeAcquireControllingTerminal(
+    pid,
+    file.ptyHandle,
+    (flags & OpenFlagBit.NOCTTY) !== 0,
+  );
+}
+
 async function handleOpenAt(
   host: Phase2DispatchHost,
   pid: number,
@@ -63,15 +78,64 @@ async function handleOpenAt(
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
   const dirFd = Number(req.arg0);
-  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
   const emptyPath = (req.flags & OpenFlagBit.EMPTY_PATH) !== 0;
+  if (dirFd < 0) {
+    if (emptyPath) {
+      throw new VfsErrnoError(Errno.EBADF, "O_EMPTY_PATH requires an open descriptor");
+    }
+    await handleOpenAtCwd(host, pid, proc, req);
+    return;
+  }
+  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
   if (dirEntry.ofd.resource.kind !== "vfs") {
     throw new VfsErrnoError(
       emptyPath ? Errno.EBADF : Errno.ENOTDIR,
       `Descriptor ${dirFd} is not a VFS handle`,
     );
   }
-  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath);
+  await handleOpenAtVfsDir(host, pid, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath);
+}
+
+async function handleOpenAtCwd(
+  host: Phase2DispatchHost,
+  pid: number,
+  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
+  req: Phase2OpRequest,
+): Promise<void> {
+  const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
+  const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
+  const slot = proc.fds.reserveSlot(0);
+  let openedOfd: CanonicalOfd | undefined;
+  let committed = false;
+  try {
+    const file = await host.processTable.withCwdRef(pid, (cwd) =>
+      openAtDir(host.engine, req.payload, options, {
+        caller: req.caller,
+        cwd,
+        rooted: (req.flags & OpenFlagBit.ROOTED) !== 0,
+      }),
+    );
+    openedOfd = new CanonicalOfd(
+      { kind: "vfs", file },
+      {
+        label: `vfs:${file.mountId}:${file.inode}`,
+        nonBlock: (req.flags & OpenFlagBit.NONBLOCK) !== 0,
+      },
+    );
+    if (!host.canAdmit() || !proc.alive) {
+      throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
+    }
+    const fd = slot.commit(openedOfd, { cloexec, rights: openRightsFor(options.access) });
+    committed = true;
+    maybeAcquireControllingTerminal(host, pid, req.flags, file);
+    host.finishOk(BigInt(fd), 0);
+  } catch (err) {
+    slot.release();
+    if (openedOfd && !committed) {
+      await openedOfd.drop().catch(() => {});
+    }
+    throw err;
+  }
 }
 
 async function openAtTargetFile(
@@ -98,6 +162,7 @@ async function openAtTargetFile(
 
 async function handleOpenAtVfsDir(
   host: Phase2DispatchHost,
+  pid: number,
   proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
   dirOfd: CanonicalOfd,
   dirRights: bigint,
@@ -121,7 +186,10 @@ async function handleOpenAtVfsDir(
     const file = await openAtTargetFile(host, dirOfd, req, options, emptyPath);
     openedOfd = new CanonicalOfd(
       { kind: "vfs", file },
-      { nonBlock: (req.flags & OpenFlagBit.NONBLOCK) !== 0 },
+      {
+        label: `vfs:${file.mountId}:${file.inode}`,
+        nonBlock: (req.flags & OpenFlagBit.NONBLOCK) !== 0,
+      },
     );
     if (!host.canAdmit() || !proc.alive) {
       throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
@@ -130,6 +198,7 @@ async function handleOpenAtVfsDir(
     const rights = emptyPath ? baseRights & dirRights : baseRights;
     const fd = slot.commit(openedOfd, { cloexec, rights });
     committed = true;
+    maybeAcquireControllingTerminal(host, pid, req.flags, file);
     host.finishOk(BigInt(fd), 0);
   } catch (err) {
     slot.release();

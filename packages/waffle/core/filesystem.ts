@@ -221,6 +221,14 @@ export interface FileSystem {
   /** POSIX `umask`: set the calling process's file-creation mask and return the previous one.
    * Absent means the filesystem keeps no mask. */
   umask?(mask: number): number;
+  /** Reserved directory handle naming the process's kernel working directory (`AT_FDCWD`). */
+  readonly cwdHandle?: FileHandle;
+  /** Change the calling process's kernel working directory. Zero on success, positive WASI errno on failure. */
+  chdir?(path: string): number;
+  /** Change the calling process's kernel working directory to an open directory handle. Zero on success, positive WASI errno on failure. */
+  fchdir?(handle: FileHandle): number;
+  /** Read the calling process's canonical kernel working directory, or a positive WASI errno (e.g. ENOENT). */
+  getcwd?(): string | number;
   /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */
   read(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
   /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */

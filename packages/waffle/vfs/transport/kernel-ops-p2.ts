@@ -118,6 +118,9 @@ export async function dispatchPhase2Op(
     case VfsOpcode.CHDIR:
       await handleChdir(host, pid, req);
       return true;
+    case VfsOpcode.FCHDIR:
+      await handleFchdir(host, pid, req);
+      return true;
     case VfsOpcode.GETCWD:
       await handleGetcwd(host, pid);
       return true;
@@ -320,6 +323,16 @@ async function handleChdir(
   req: Phase2OpRequest,
 ): Promise<void> {
   await host.processTable.chdir(pid, req.payload);
+  host.bumpNamespaceEpoch();
+  host.finishOk(0n, 0);
+}
+
+async function handleFchdir(
+  host: Phase2DispatchHost,
+  pid: number,
+  req: Phase2OpRequest,
+): Promise<void> {
+  await host.processTable.fchdir(pid, Number(req.arg0));
   host.bumpNamespaceEpoch();
   host.finishOk(0n, 0);
 }

@@ -315,11 +315,11 @@ export class OwnerRoots {
    * before `install` installs the root. A denied charge throws with nothing installed, and a
    * failed install returns the area.
    */
-  reserveArea(pid: number, install: () => void): void {
+  async reserveArea(pid: number, install: () => Promise<void> | void): Promise<void> {
     if (this.areas.has(pid)) throw new Error(`Process ${pid} already has a controller`);
     this.areas.set(pid, this.host.allocateArea());
     try {
-      install();
+      await install();
     } catch (error) {
       this.dropArea(pid);
       throw error;

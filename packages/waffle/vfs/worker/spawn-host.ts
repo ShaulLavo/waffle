@@ -1,16 +1,35 @@
+import type { RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { KernelProcessTable } from "../kernel/process-table.js";
 import type { AuthorityRequest } from "../transport/authority-lane.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../transport/supervisor.js";
+import { ROOT_CALLER, type CallerContext } from "../types.js";
 import type { KernelWorkerRequest } from "./protocol.js";
 
 type SpawnRequest =
   | AuthorityRequest
   | Extract<
       KernelWorkerRequest,
-      { type: "attachSpawnedLane" | "publishProcess" | "attachAuthorityLane" | "fenceSpawnLane" }
+      {
+        type:
+          | "attachSpawnedLane"
+          | "publishProcess"
+          | "attachAuthorityLane"
+          | "fenceSpawnLane"
+          | "initProcessCwd"
+          | "commitProcessCwd"
+          | "rollbackProcessCwd";
+      }
     >;
+
+interface PendingCwdTx {
+  readonly pid: number;
+  readonly contextKey: bigint;
+  readonly created: boolean;
+  readonly prevRef: RetainedDirRef | undefined;
+  readonly appliedGeneration: number;
+}
 
 interface SpawnKernel {
   readonly supervisor: LaneSupervisor;
@@ -27,6 +46,8 @@ interface SpawnKernel {
 export class SpawnHost {
   /** Clones and exits served, by where they came from: the page's host port or an authority lane. */
   readonly calls = { port: 0, lane: 0 };
+  private readonly pendingCwdTx = new Map<number, PendingCwdTx>();
+  private nextCwdTxId = 1;
 
   constructor(private readonly kernel: SpawnKernel) {}
 
@@ -79,7 +100,91 @@ export class SpawnHost {
         return this.attachAuthority(req.laneId, req.sab);
       case "fenceSpawnLane":
         return this.fenceSpawnLane(req.laneId);
+      case "initProcessCwd":
+        return this.initProcessCwd(req);
+      case "commitProcessCwd":
+        return this.commitProcessCwd(req.txId);
+      case "rollbackProcessCwd":
+        return this.rollbackProcessCwd(req.txId);
     }
+  }
+
+  /** Release any unsettled transactional cwd snapshots during kernel teardown. */
+  async releasePendingCwdTx(): Promise<void> {
+    const txs = Array.from(this.pendingCwdTx.values());
+    this.pendingCwdTx.clear();
+    for (const tx of txs) {
+      await this.kernel.processTable.releaseCwdSnapshot(tx.prevRef);
+    }
+  }
+
+  private async initProcessCwd(
+    req: Extract<SpawnRequest, { type: "initProcessCwd" }>,
+  ): Promise<number> {
+    const { processTable, dispatcher } = this.kernel;
+    const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: req.pid };
+    const existing = processTable.getProcess(req.pid);
+    const created = !existing;
+    const createdProc = created ? processTable.createProcess({ pid: req.pid, caller }) : undefined;
+    let swapped: {
+      readonly contextKey: bigint;
+      readonly previousRef: RetainedDirRef | undefined;
+      readonly appliedGeneration: number;
+    };
+    try {
+      swapped =
+        req.cwd === "/"
+          ? processTable.swapCwdToRoot(req.pid)
+          : await processTable.swapCwd(req.pid, req.cwd);
+    } catch (err) {
+      if (createdProc && !dispatcher.hasAttachedLaneForPid(req.pid)) {
+        await processTable.discardUnattachedProcess(req.pid, createdProc.contextKey, 0);
+      }
+      throw err;
+    }
+    const txId = this.nextCwdTxId++;
+    this.pendingCwdTx.set(txId, {
+      pid: req.pid,
+      contextKey: swapped.contextKey,
+      created,
+      prevRef: swapped.previousRef,
+      appliedGeneration: swapped.appliedGeneration,
+    });
+    return txId;
+  }
+
+  private async commitProcessCwd(txId: number): Promise<void> {
+    const tx = this.pendingCwdTx.get(txId);
+    if (!tx) return;
+    this.pendingCwdTx.delete(txId);
+    await this.kernel.processTable.releaseCwdSnapshot(tx.prevRef);
+  }
+
+  private async rollbackProcessCwd(txId: number): Promise<void> {
+    const tx = this.pendingCwdTx.get(txId);
+    if (!tx) return;
+    this.pendingCwdTx.delete(txId);
+    const { processTable, dispatcher } = this.kernel;
+    if (tx.created) {
+      await processTable.releaseCwdSnapshot(tx.prevRef);
+      if (!dispatcher.hasAttachedLaneForPid(tx.pid)) {
+        await processTable.discardUnattachedProcess(tx.pid, tx.contextKey, tx.appliedGeneration);
+      } else {
+        await processTable.restoreCwdRefIfMatch(
+          tx.pid,
+          tx.contextKey,
+          tx.appliedGeneration,
+          undefined,
+        );
+      }
+      return;
+    }
+    await processTable.restoreCwdRefIfMatch(
+      tx.pid,
+      tx.contextKey,
+      tx.appliedGeneration,
+      tx.prevRef,
+    );
   }
 
   private count(tag: number): void {
@@ -141,6 +246,10 @@ export class SpawnHost {
     try {
       const admitted = supervisor.registerExternalLane(req.laneId, req.sab);
       const proc = processTable.claimSpawned(req.pid, req.mode, req.parentPid, req.parentCaller);
+      if (req.cwd !== undefined) {
+        if (req.cwd === "/") await processTable.resetCwdToRoot(req.pid);
+        else await processTable.chdir(req.pid, req.cwd);
+      }
       await dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
         caller: proc.caller,
         generation: req.generation,

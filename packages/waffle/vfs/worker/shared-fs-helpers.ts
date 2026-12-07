@@ -9,6 +9,7 @@ import {
   type FilesystemWatchHandle,
   type FilesystemWatchOptions,
   type ReadFileOptions,
+  type VfsIdentity,
 } from "../runtime-bridge.js";
 import type { PathStat as VfsPathStat } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
@@ -425,4 +426,34 @@ export async function mkdirpOnHost(
 ): Promise<void> {
   await readyPromise;
   await host.mkdir(absolutePath(path), { recursive: true, mode: 0o755 });
+}
+
+export async function initProcessCwdOnHost(
+  host: VfsWorkerHostClient,
+  identity: VfsIdentity,
+  cwd: string,
+  isDisposed: () => boolean,
+): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
+  let txId: number;
+  try {
+    txId = await host.initProcessCwd(identity.pid, cwd, identity.caller);
+  } catch (error) {
+    if (isVfsErrnoError(error)) {
+      throw new FilesystemError(fsErrno(error), error.message);
+    }
+    throw error;
+  }
+  let settled = false;
+  return {
+    commit: async () => {
+      if (settled || isDisposed()) return;
+      settled = true;
+      await host.commitProcessCwd(txId).catch(() => {});
+    },
+    rollback: async () => {
+      if (settled || isDisposed()) return;
+      settled = true;
+      await host.rollbackProcessCwd(txId).catch(() => {});
+    },
+  };
 }

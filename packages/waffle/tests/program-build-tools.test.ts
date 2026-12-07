@@ -38,6 +38,7 @@ writeFileSync(resolve(waffle, "patches/wasi-libc/process-descriptors.patch"), "s
 writeFileSync(resolve(waffle, "patches/wasi-libc/signals.patch"), "selected signal patch");
 writeFileSync(resolve(waffle, "patches/wasi-libc/posix-wiring.patch"), "selected posix patch");
 writeFileSync(resolve(waffle, "patches/wasi-libc/posix-modes.patch"), "selected modes patch");
+writeFileSync(resolve(waffle, "patches/wasi-libc/kernel-cwd.patch"), "selected kernel cwd patch");
 writeFileSync(resolve(waffle, "scripts/build-wasi-libc.sh"),
   'set -eu\\nmkdir -p "$1/lib/wasm32-wasip1"\\nprintf fixture > "$1/lib/wasm32-wasip1/libc.a"\\nprintf startup > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"\\nprintf process > "$1/lib/wasm32-wasip1/waffle-process.o"\\nprintf locks > "$1/lib/wasm32-wasip1/waffle-locks.o"\\n');
 const recipe: WasiBuildRecipe = {
@@ -55,6 +56,7 @@ assert.equal(config.identity, createHash("sha256").update(sdk)
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/signals.patch")))
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/posix-wiring.patch")))
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/posix-modes.patch")))
+  .update(readFileSync(resolve(waffle, "patches/wasi-libc/kernel-cwd.patch")))
   .digest("hex"));
 assert.equal(existsSync(config.sysroot), false);
 assert.equal(wasiCargoEnvironment(recipe, "target").RUSTFLAGS, undefined);
@@ -175,6 +177,7 @@ test(
         "patches/wasi-libc/signals.patch",
         "patches/wasi-libc/posix-wiring.patch",
         "patches/wasi-libc/posix-modes.patch",
+        "patches/wasi-libc/kernel-cwd.patch",
       ])
         assert.deepEqual(
           readFileSync(join(installed, file)),

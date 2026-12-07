@@ -12,7 +12,6 @@ import {
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
   KernelProcessTable,
-  KernelPtyEndpoint,
   type EnterForkChildResult,
   type ProcessFdEntry,
 } from "../kernel/index.js";
@@ -24,7 +23,6 @@ import {
   ScratchByteBudget,
   callersEqual,
   cloneCaller,
-  decodeOpenAccess,
   idleLane,
   interruptRequest,
   isValidRequestIncarnation,
@@ -34,8 +32,7 @@ import {
   type RequestSnapshot,
 } from "./dispatcher-state.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
-import { dispatchPhase3Op, openRightsFor } from "./kernel-ops-p3.js";
-import { dispatchPathOp } from "./kernel-ops-path.js";
+import { dispatchPhase3Op } from "./kernel-ops-p3.js";
 import { dispatchWasiOp } from "./kernel-ops-wasi.js";
 import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
@@ -48,9 +45,6 @@ import {
   MAX_FRAMED_WRITE_BYTES,
   MAX_FUSED_READ_BYTES,
   NAMESPACE_EPOCH_DISABLED,
-  OpenFlagBit,
-  ReplyFlagBit,
-  StatFlagBit,
   VfsOpcode,
   WORD_ATTACH_GENERATION,
   WORD_CANCEL,
@@ -193,6 +187,16 @@ export class VfsKernelDispatcher {
    * `WORD_ATTACH_GENERATION`. A lane carries one guest client at a time, and old and new
    * clients share its memory, so the previous client must be gone before re-attaching.
    */
+  hasAttachedLaneForPid(pid: number): boolean {
+    for (const state of this.attached.values()) {
+      if (state.pid === pid || state.basePid === pid) return true;
+    }
+    for (const state of this.pendingAttach.values()) {
+      if (state.pid === pid || state.basePid === pid) return true;
+    }
+    return false;
+  }
+
   attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
     void this.beginAttachLane(view, port, options);
   }
@@ -776,12 +780,8 @@ export class VfsKernelDispatcher {
       throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may run authority opcodes");
     }
     switch (req.opcode) {
-      case VfsOpcode.STAT:
-        return this.handleStat(state, req);
       case VfsOpcode.FSTAT:
         return this.handleFstat(state, req);
-      case VfsOpcode.OPEN:
-        return this.handleOpen(state, req);
       case VfsOpcode.CLOSE:
         return this.handleClose(state, req);
       case VfsOpcode.DUP:
@@ -815,8 +815,6 @@ export class VfsKernelDispatcher {
           () => this.supervisor.currentNamespaceEpoch,
           () => this.supervisor.bumpNamespaceEpoch(),
         );
-        const pathOp = dispatchPathOp(host, state.pid, req);
-        if (pathOp !== undefined) return pathOp;
         const handled =
           (await dispatchPhase2Op(host, state.pid, req, signal)) ||
           (await dispatchPhase3Op(host, state.pid, req)) ||
@@ -838,28 +836,6 @@ export class VfsKernelDispatcher {
     const reply = new Int32Array(state.view.sab, state.view.payload.byteOffset);
     const { res, replyBytes } = await serveAuthorityFrame(serve, req, reply, state.view.payload);
     this.finishOk(state, res, replyBytes);
-  }
-
-  private async handleStat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const epochBefore = this.supervisor.currentNamespaceEpoch;
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.statPathWithCacheability(req.payload, {
-        follow: (req.flags & StatFlagBit.FOLLOW) !== 0,
-        caller: req.caller,
-        ...(cwd ? { cwd } : {}),
-      }),
-    );
-    const epochAfter = this.supervisor.currentNamespaceEpoch;
-    const cacheable =
-      res.cacheable && epochBefore === epochAfter && epochAfter !== NAMESPACE_EPOCH_DISABLED;
-    const replyFlags = cacheable ? ReplyFlagBit.CACHEABLE : 0;
-    if (res.kind === "enoent") {
-      this.finishError(state, Errno.ENOENT, replyFlags, cacheable ? epochAfter : 0);
-      return;
-    }
-    if (!this.canAdmit(state)) return;
-    const len = encodePathStat(res.stat, state.view.payload);
-    this.finishOk(state, 0n, len, replyFlags, cacheable ? epochAfter : 0);
   }
 
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -895,59 +871,6 @@ export class VfsKernelDispatcher {
     } finally {
       await entry.ofd.unpinIo();
     }
-  }
-
-  private async handleOpen(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const access = decodeOpenAccess(req.flags);
-    const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openPath(
-        req.payload,
-        {
-          access,
-          create: (req.flags & OpenFlagBit.CREATE) !== 0,
-          exclusive: (req.flags & OpenFlagBit.EXCLUSIVE) !== 0,
-          truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
-          append: (req.flags & OpenFlagBit.APPEND) !== 0,
-          noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
-          directory: (req.flags & OpenFlagBit.DIRECTORY) !== 0,
-          sync: (req.flags & OpenFlagBit.SYNC) !== 0,
-          mode: Number(req.arg0) & 0o7777,
-        },
-        req.caller,
-        cwd,
-      ),
-    );
-    if (!this.canAdmit(state)) {
-      await file.close().catch(() => {});
-      return;
-    }
-    const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-    const nonBlock = (req.flags & OpenFlagBit.NONBLOCK) !== 0;
-    const noctty = (req.flags & OpenFlagBit.NOCTTY) !== 0;
-    let fd: number;
-    try {
-      fd = this.installVfsFile(state.pid, file, {
-        cloexec,
-        nonBlock,
-        ...(access === "search" ? { rights: openRightsFor(access) } : {}),
-      });
-    } catch (err) {
-      await file.close().catch(() => {});
-      throw err;
-    }
-    // POSIX ctty acquisition: opening an unowned slave PTY without O_NOCTTY when session leader has no ctty
-    if (!noctty && file.ptyHandle instanceof KernelPtyEndpoint && file.ptyHandle.role === "slave") {
-      const proc = this.processTable.getProcess(state.pid);
-      if (
-        proc &&
-        proc.cttyPtyId === undefined &&
-        proc.pid === proc.sid &&
-        file.ptyHandle.pair.sessionId === 0
-      ) {
-        this.processTable.setControllingTerminal(state.pid, file.ptyHandle.id);
-      }
-    }
-    this.finishOk(state, BigInt(fd), 0);
   }
 
   private async handleClose(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -1573,27 +1496,6 @@ export class VfsKernelDispatcher {
   private getProcessCaller(pid: number, expectedGeneration: bigint): CallerContext {
     const proc = this.processTable.requireProcess(pid, expectedGeneration);
     return cloneCaller(proc.caller);
-  }
-
-  private installVfsFile(
-    pid: number,
-    file: VfsOpenFile,
-    opts?: { readonly cloexec?: boolean; readonly nonBlock?: boolean; readonly rights?: bigint },
-  ): number {
-    if (this.closed || this.terminated) {
-      throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher terminated");
-    }
-    const proc = this.processTable.getProcess(pid);
-    if (!proc) throw new VfsErrnoError(Errno.EBADF, `Process ${pid} is not active`);
-    const ofd = new CanonicalOfd(
-      { kind: "vfs", file },
-      { label: `vfs:${file.mountId}:${file.inode}`, nonBlock: Boolean(opts?.nonBlock) },
-    );
-    return proc.fds.install(ofd, {
-      minFd: 0,
-      cloexec: Boolean(opts?.cloexec),
-      ...(opts?.rights !== undefined ? { rights: opts.rights } : {}),
-    });
   }
 
   private requireFdEntry(pid: number, fd: number, requiredRight?: bigint): ProcessFdEntry {

@@ -180,6 +180,7 @@ export async function runCommandCwdIntegration(
   const disposals: (() => void)[] = [];
   // Successor lanes attached at exec staging, handed to the successor image's `connect`.
   const staged = new Map<number, ReturnType<typeof connectTestVfsIdentity>>();
+  const spawnedCwds = new Map<number, string>();
   const rootConn = connectTestVfsIdentity(rootFs);
   disposals.push(() => rootConn.dispose());
   const seedClient = new VfsRuntimeClient(rootConn.client);
@@ -197,22 +198,32 @@ export async function runCommandCwdIntegration(
     registry,
     onError: (error) => errors.push(error),
     processOwnerWorker: owner,
-    filesystem: spawnableFilesystem({
-      connect(identity) {
-        const connected = staged.get(identity.laneId) ?? connectTestVfsIdentity(identity);
-        staged.delete(identity.laneId);
-        disposals.push(() => connected.dispose());
-        return connected.client;
+    filesystem: spawnableFilesystem(
+      {
+        connect(identity) {
+          const cwd = spawnedCwds.get(identity.pid);
+          spawnedCwds.delete(identity.pid);
+          const connected =
+            staged.get(identity.laneId) ?? connectTestVfsIdentity(identity, "tmpfs", cwd);
+          staged.delete(identity.laneId);
+          disposals.push(() => connected.dispose());
+          return connected.client;
+        },
+        async stageSuccessor(source, keptFds, cwd) {
+          const successor = await stageTestVfsSuccessor(source, keptFds, cwd);
+          staged.set(successor.staged.identity.laneId, successor.connection);
+          return successor.staged;
+        },
+        revoke: revokeVfsIdentity,
+        reap: revokeVfsIdentity,
+        async quiesce() {},
       },
-      async stageSuccessor(source, keptFds) {
-        const successor = await stageTestVfsSuccessor(source, keptFds);
-        staged.set(successor.staged.identity.laneId, successor.connection);
-        return successor.staged;
+      {
+        attach(child) {
+          if (child.cwd !== undefined) spawnedCwds.set(child.pid, child.cwd);
+        },
       },
-      revoke: revokeVfsIdentity,
-      reap: revokeVfsIdentity,
-      async quiesce() {},
-    }),
+    ),
     launch: (context) =>
       broker.launchWorker(context, {
         worker: workerUrl,

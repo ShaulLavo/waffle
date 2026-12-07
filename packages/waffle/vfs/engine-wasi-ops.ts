@@ -25,6 +25,7 @@ import {
   type CallerContext,
   type DirectoryPage,
   type FilesystemDriver,
+  type InodeRecord,
   type OpenOptions,
   type PathStat,
 } from "./types.js";
@@ -318,6 +319,73 @@ export async function fsetTimesOpenFile(
       inode: file.inode,
     });
   });
+}
+
+async function mutateDirAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  caller: CallerContext,
+  cwd: RetainedDirRef | undefined,
+  rooted: boolean,
+  apply: (target: {
+    readonly mount: MountNode;
+    readonly inode: InodeRecord;
+  }) => Promise<{ readonly mutationSeq: bigint }>,
+): Promise<void> {
+  const host = engine.wasiOpsHost();
+  await host.runMutation(async () => {
+    const target = await host.resolve(rawPath, host.policyFor(caller, true, cwd, rooted));
+    if (target.kind !== "existing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
+    assertWritableMount(target.mount.flags);
+    assertOwnerOrRoot(caller, target.inode);
+    const applied = await apply(target);
+    host.emitMutation({
+      mountId: target.mount.id,
+      driver: target.mount.driver,
+      mutation: applied.mutationSeq,
+      kind: "metadata",
+      entryKind: target.inode.kind,
+      file: target.inode.fileIdentity,
+      inode: target.inode.ino,
+    });
+  });
+}
+
+/** Update mode on a directory resolved directly (`.` / `./` / `..` / `/`) without parent/leaf split. */
+export function chmodDirAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  mode: number,
+  caller: CallerContext = ROOT_CALLER,
+  cwd?: RetainedDirRef,
+  rooted = false,
+): Promise<void> {
+  return mutateDirAt(engine, rawPath, caller, cwd, rooted, (target) =>
+    target.mount.driver.apply(caller, {
+      kind: "chmod",
+      inode: target.inode.ino,
+      mode: normalizeChmodMode(caller, target.inode, mode),
+    }),
+  );
+}
+
+/** Update timestamps on a directory resolved directly (`.` / `./` / `..` / `/`) without parent/leaf split. */
+export function setTimesDirAt(
+  engine: VfsEngine,
+  rawPath: Uint8Array,
+  times: { readonly atimeNs?: bigint; readonly mtimeNs?: bigint },
+  caller: CallerContext = ROOT_CALLER,
+  cwd?: RetainedDirRef,
+  rooted = false,
+): Promise<void> {
+  return mutateDirAt(engine, rawPath, caller, cwd, rooted, (target) =>
+    target.mount.driver.apply(caller, {
+      kind: "setTimes",
+      inode: target.inode.ino,
+      ...(times.atimeNs !== undefined ? { atimeNs: times.atimeNs } : {}),
+      ...(times.mtimeNs !== undefined ? { mtimeNs: times.mtimeNs } : {}),
+    }),
+  );
 }
 
 /** Enumerate directory entries directly from an open VFS directory descriptor. */
