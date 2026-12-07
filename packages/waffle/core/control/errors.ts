@@ -1,3 +1,17 @@
+import {
+  E2BIG,
+  EACCES,
+  EAGAIN,
+  EBADF,
+  ECANCELED,
+  ECHILD,
+  EINVAL,
+  ENOMEM,
+  ENOTSUP,
+  ENOTTY,
+  EPERM,
+  ESRCH,
+} from "./errno.ts";
 import { objectFreeze } from "../../proc/intrinsics/core.ts";
 
 export class ProcessError extends Error {
@@ -21,16 +35,16 @@ export class ExitCompletionError extends AggregateError {
   }
 }
 export const ProcessErrno = objectFreeze({
-  TOOBIG: 1,
-  ACCES: 2,
-  AGAIN: 6,
-  BADF: 8,
-  CANCELED: 11,
-  CHILD: 12,
-  INVAL: 28,
-  NOMEM: 48,
-  NOTSUP: 58,
-  NOTTY: 59,
-  PERM: 63,
-  SRCH: 71,
+  TOOBIG: E2BIG,
+  ACCES: EACCES,
+  AGAIN: EAGAIN,
+  BADF: EBADF,
+  CANCELED: ECANCELED,
+  CHILD: ECHILD,
+  INVAL: EINVAL,
+  NOMEM: ENOMEM,
+  NOTSUP: ENOTSUP,
+  NOTTY: ENOTTY,
+  PERM: EPERM,
+  SRCH: ESRCH,
 });
