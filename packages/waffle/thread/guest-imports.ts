@@ -195,13 +195,14 @@ function seek(
   whence: number,
   out: number,
 ): number {
-  if (offset < -9007199254740991n || offset > 9007199254740991n) return EINVAL;
   const selected = seekWhence(whence);
   if (!selected) return EINVAL;
+  const wireOffset =
+    offset >= -9007199254740991n && offset <= 9007199254740991n ? number(offset) : offset;
   return numeric(
     options,
     memory,
-    { kind: "seek", fd: fd >>> 0, offset: number(offset), whence: selected },
+    { kind: "seek", fd: fd >>> 0, offset: wireOffset, whence: selected },
     out,
     8,
   );

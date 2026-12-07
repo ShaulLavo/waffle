@@ -184,9 +184,14 @@ function parseRequest(value: unknown): ThreadRequest | undefined {
     return;
   return { kind: value.kind, fd, spans, ...(position === undefined ? {} : { position }) };
 }
+const MIN_I64 = -0x8000_0000_0000_0000n;
+const MAX_I64 = 0x7fff_ffff_ffff_ffffn;
+function validSeekOffset(value: unknown): value is number | bigint {
+  if (typeof value === "number") return safeInteger(value);
+  return typeof value === "bigint" && value >= MIN_I64 && value <= MAX_I64;
+}
 function parseSeek(value: object, fd: number): ThreadOperation | undefined {
-  if (!("offset" in value) || typeof value.offset !== "number" || !safeInteger(value.offset))
-    return;
+  if (!("offset" in value) || !validSeekOffset(value.offset)) return;
   if (
     !("whence" in value) ||
     (value.whence !== "set" && value.whence !== "current" && value.whence !== "end")

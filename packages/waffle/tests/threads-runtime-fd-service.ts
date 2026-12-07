@@ -2,6 +2,7 @@ import { DescriptorTable, type OpenDescription } from "../core/descriptors.ts";
 import { ThreadService } from "../thread/service.ts";
 import { threadServiceCommand } from "../thread/service-worker.ts";
 import type { ThreadServiceCommand } from "../thread/runtime-protocol.ts";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.ts";
 
 import type { CallKey, ThreadOperation, ThreadResult } from "../thread/protocol.ts";
 
@@ -18,7 +19,16 @@ export type FdServiceEvent =
 
 let original: OpenDescription | undefined;
 let file: OpenDescription | undefined;
+let filesystem: VfsRuntimeClient | undefined;
 let guestClose = false;
+function rememberFilesystem(client: VfsRuntimeClient): void {
+  filesystem ??= client;
+}
+const adoptKernelFd = VfsRuntimeClient.prototype.adoptKernelFd;
+VfsRuntimeClient.prototype.adoptKernelFd = function (fd, kind) {
+  rememberFilesystem(this);
+  return adoptKernelFd.call(this, fd, kind);
+};
 const close = DescriptorTable.prototype.close;
 DescriptorTable.prototype.close = function (fd) {
   if (!guestClose || fd !== 4 || original) return close.call(this, fd);
@@ -52,7 +62,10 @@ ThreadService.prototype.submit = function (call, request) {
     if (request.kind === "fdstat" && request.fd === 4 && call.thread.tid === 1 && !original) {
       // The experimental guest import reads status. This host sets NONBLOCK between two reads.
       const resource = file?.resource;
-      if (resource?.kind === "file") resource.fdflags = 4;
+      if (resource?.kind === "file") {
+        filesystem?.setFileFlags(resource.handle, 4);
+        resource.fdflags = 4;
+      }
     }
     self.postMessage({
       kind: "fd-completed",

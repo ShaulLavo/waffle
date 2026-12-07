@@ -310,11 +310,22 @@ export class VfsWasiFileSystem implements FileSystem {
   reopen(handle: FileHandle, intent?: RetainIntent): FileHandle {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");
-    const flags = OpenFlagBit.EMPTY_PATH | encodeIntentOpenFlags(intent?.access ?? "read", intent);
-    let reply = this.client.invokeSync(VfsOpcode.OPENAT, flags, BigInt(fd), 0n, 0n);
+    // Mirror openForRetain/create: take read-write when the source descriptor and inode permit it
+    // so a reopened handle can itself be reopened against live inode permissions.
+    const tryOpen = (access: "read" | "write" | "readwrite") =>
+      this.client.invokeSync(
+        VfsOpcode.OPENAT,
+        OpenFlagBit.EMPTY_PATH | encodeIntentOpenFlags(access, intent),
+        BigInt(fd),
+        0n,
+        0n,
+      );
+    let reply = tryOpen("readwrite");
+    if (reply.errno === Errno.EACCES || reply.errno === Errno.EROFS) {
+      reply = tryOpen(intent?.access ?? "read");
+    }
     if (reply.errno === Errno.EACCES && intent?.access === undefined) {
-      const writeFlags = (flags & ~OpenFlagBit.READ) | OpenFlagBit.WRITE;
-      reply = this.client.invokeSync(VfsOpcode.OPENAT, writeFlags, BigInt(fd), 0n, 0n);
+      reply = tryOpen("write");
     }
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
     return this.registerOpen(this.adoptFd(Number(reply.res)), "file");

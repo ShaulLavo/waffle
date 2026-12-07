@@ -364,6 +364,20 @@ test("thread service preserves exact 64-bit cursors above MAX_SAFE_INTEGER on te
     expect(Atomics.load(words, 2)).toBe(0);
     expect(Atomics.load(words, 3)).toBe(4);
     expect(view.getBigUint64(24, true)).toBe(largeOffset - 23n);
+    // Large bigint seek offset over ThreadLane succeeds and round-trips exact 64-bit position.
+    const larger = (1n << 61n) + 77n;
+    channel.port2.postMessage({
+      sequence: 2,
+      request: { kind: "seek", fd: value.fd, offset: larger, whence: "set" },
+    });
+    await new Promise<void>((resolve) => {
+      const check = () => (Atomics.load(words, 0) === 2 ? resolve() : setTimeout(check, 2));
+      check();
+    });
+    expect(failures).toEqual([]);
+    expect(Atomics.load(words, 2)).toBe(0);
+    expect(Atomics.load(words, 3)).toBe(4);
+    expect(view.getBigUint64(24, true)).toBe(larger);
   } finally {
     await owner.retire();
     channel.port1.close();

@@ -565,10 +565,15 @@ test("newly created write-only 0600 file can reopen for reading while 0200 inode
   cleanup.push(() => fs.release(created));
   expect(fs.write(created, [encoder.encode("written")])).toBe(7);
 
-  // Reopening a newly created 0600 file for reading succeeds against inode policy.
+  // Reopening a newly created 0600 file for reading succeeds against inode policy, and reopening
+  // that read handle again for writing also succeeds against the 0600 inode.
   const reopened = fs.reopen(created, { access: "read" });
   cleanup.push(() => fs.release(reopened));
   expect(readText(fs, reopened, 16)).toBe("written");
+  const reopenedWrite = fs.reopen(reopened, { access: "write" });
+  cleanup.push(() => fs.release(reopenedWrite));
+  expect(fs.write(reopenedWrite, [encoder.encode("W")])).toBe(1);
+  expect(readText(fs, reopened, 16, 0)).toBe("Written");
 
   // Reopening a newly created 0200 (write-only inode) file for reading still fails with EACCES (2).
   const missingWo = fs.resolve(root, "mode-200.txt", true);
