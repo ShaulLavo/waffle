@@ -1,14 +1,10 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
   CanonicalOfd,
-  FD_RIGHT_IOCTL,
-  FD_RIGHT_LOCK,
-  FD_RIGHT_POLL,
   FD_RIGHT_READ,
-  FD_RIGHT_SEEK,
   FD_RIGHT_STAT,
-  FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
+  openRightsForAccess,
 } from "../kernel/index.js";
 import type { OpenOptions } from "../types.js";
 import { openAtDir, readdirOpenDir, reopenOpenFile } from "../engine-wasi-ops.js";
@@ -42,11 +38,7 @@ function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
 }
 
 function openRightsFor(access: OpenOptions["access"]): bigint {
-  let rights = FD_RIGHT_SEEK | FD_RIGHT_STAT | FD_RIGHT_LOCK | FD_RIGHT_SYNC | FD_RIGHT_POLL;
-  if (access !== "search") rights |= FD_RIGHT_IOCTL;
-  if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
-  if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
-  return rights;
+  return openRightsForAccess(access, true);
 }
 
 function requiredEmptyPathRights(options: OpenOptions): bigint {

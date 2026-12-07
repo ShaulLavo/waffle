@@ -7,7 +7,7 @@ import { createWorkerProcessTransport, workerProcessPipeRegistry } from "../proc
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ProcessTable } from "../proc/table.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 import {
   createRuntime,
@@ -17,7 +17,7 @@ import {
   SharedMemoryAdmissionError,
 } from "../index.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 test("runtime rejects a forged platform before filesystem/worker construction", () => {
   let workers = 0;

@@ -17,15 +17,10 @@ import {
 } from "../types.js";
 import {
   CanonicalOfd,
-  FD_RIGHT_LOCK,
-  FD_RIGHT_POLL,
-  FD_RIGHT_READ,
-  FD_RIGHT_SEEK,
   FD_RIGHT_STAT,
-  FD_RIGHT_SYNC,
-  FD_RIGHT_WRITE,
   MAX_OPEN_FDS_PER_PROCESS,
   ProcessFdTable,
+  openRightsForAccess,
   type LastRefDrop,
 } from "./ofd.js";
 import { KernelPtyEndpoint, KernelPtyManager } from "./pty.js";
@@ -89,11 +84,13 @@ export interface CreateProcessOptions {
   readonly cwdRef?: RetainedDirRef;
   readonly slotTable?: SharedSlotTableWriter;
   readonly pinRegistry?: PinWordRegistry;
+  readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
 }
 
 export interface KernelProcessTableOptions {
   readonly pinRegistry?: PinWordRegistry;
+  readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
 }
 
@@ -137,6 +134,12 @@ export interface StagePreopenSpec {
   readonly rights?: bigint;
 }
 
+/** Expected parent grant `(fd, slotIncarnation)` verified atomically before `stageContext` clones. */
+export interface StageExpectedGrant {
+  readonly fd: number;
+  readonly slotIncarnation: number;
+}
+
 /** Full context staging request: snapshot all descriptors, apply file actions, drop CLOEXEC, install preopens. */
 export interface StageContextRequest {
   readonly parentPid?: number;
@@ -155,6 +158,7 @@ export interface StageContextRequest {
   readonly hasMachineId?: boolean;
   /** Whether to reconstruct and return `stagedCwd` (defaults to `true`; omit when unused). */
   readonly includeCwd?: boolean;
+  readonly expectedGrants?: readonly StageExpectedGrant[];
   readonly port: number;
 }
 
@@ -179,13 +183,6 @@ interface ForkChildRecord {
   readonly childPid: number;
   readonly authorityTag: number;
   readonly borrowedSlotTable: SharedSlotTableWriter | undefined;
-}
-
-function openRightsForAccess(access: OpenOptions["access"]): bigint {
-  let rights = FD_RIGHT_SEEK | FD_RIGHT_STAT | FD_RIGHT_LOCK | FD_RIGHT_SYNC | FD_RIGHT_POLL;
-  if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
-  if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
-  return rights;
 }
 
 interface StageRunState {
@@ -267,7 +264,9 @@ export class KernelProcessTable {
   private readonly liveTaskCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
   private readonly exitListeners = new Set<(pid: number, incarnation: bigint) => void>();
+  private readonly contextReleaseListeners = new Set<(contextKey: bigint) => void>();
   private readonly pinRegistry: PinWordRegistry | undefined;
+  private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
   private nextContextKey = 1n;
   private nextIncarnation = 1n;
@@ -278,6 +277,7 @@ export class KernelProcessTable {
     options?: KernelProcessTableOptions,
   ) {
     this.pinRegistry = options?.pinRegistry;
+    this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
     this.ptyManager = new KernelPtyManager(
       (sid, pgid, sig) => {
@@ -300,6 +300,13 @@ export class KernelProcessTable {
     this.exitListeners.add(listener);
     return () => {
       this.exitListeners.delete(listener);
+    };
+  }
+
+  onContextRelease(listener: (contextKey: bigint) => void): () => void {
+    this.contextReleaseListeners.add(listener);
+    return () => {
+      this.contextReleaseListeners.delete(listener);
     };
   }
 
@@ -346,6 +353,7 @@ export class KernelProcessTable {
           lockOwnerPid: taskPid,
           slotTable: options.slotTable,
           pinRegistry: options.pinRegistry ?? this.pinRegistry,
+          onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
           onLastRef: options.onLastRef ?? this.onLastRef,
         }),
       threadCancels: new Map(),
@@ -365,12 +373,16 @@ export class KernelProcessTable {
     fds: readonly number[],
     port: number,
     taskPid?: number,
+    expectedIncarnations?: readonly number[],
   ): number[] {
     const parent = this.requireProcess(parentPid);
     this.assertUnusedPid(childPid);
     this.assertPidAvailable(childPid);
     const childTaskPid = taskPid ?? childPid;
-    const table = parent.fds.cloneSelected(childPid, fds, { lockOwnerPid: childTaskPid });
+    const table = parent.fds.cloneSelected(childPid, fds, {
+      lockOwnerPid: childTaskPid,
+      ...(expectedIncarnations ? { expectedIncarnations } : {}),
+    });
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
       const child = this.createStaged(
@@ -453,6 +465,15 @@ export class KernelProcessTable {
     const parent = this.resolveStageParent(req);
     this.assertUnusedPid(req.childPid);
     this.assertPidAvailable(req.childPid);
+    if (req.expectedGrants && req.expectedGrants.length > 0) {
+      for (let i = 0; i < req.expectedGrants.length; i++) {
+        const grant = req.expectedGrants[i]!;
+        const entry = parent.fds.require(grant.fd);
+        if (grant.slotIncarnation !== 0 && entry.slotIncarnation !== grant.slotIncarnation) {
+          throw new VfsErrnoError(Errno.EBADF, `Descriptor ${grant.fd} slot incarnation mismatch`);
+        }
+      }
+    }
     const childTaskPid = req.sameTask ? parent.taskPid : (req.taskPid ?? req.childPid);
     const childFds =
       req.sourceFds !== undefined
@@ -670,6 +691,7 @@ export class KernelProcessTable {
             virtualOfds: runState.virtualOfds,
             hasMachineId: runState.hasMachineId,
             pinRegistry: this.pinRegistry,
+            onLastFdClosed: this.onLastFdClosed,
             onLastRef: this.onLastRef,
           },
           {
@@ -696,6 +718,7 @@ export class KernelProcessTable {
           label: action.path,
           nonBlock: action.nonBlock,
           pinRegistry: this.pinRegistry,
+          onLastFdClosed: this.onLastFdClosed,
           onLastRef: this.onLastRef,
         },
       );
@@ -744,7 +767,12 @@ export class KernelProcessTable {
       );
       const ofd = new CanonicalOfd(
         { kind: "vfs", file },
-        { label: spec.path, pinRegistry: this.pinRegistry, onLastRef: this.onLastRef },
+        {
+          label: spec.path,
+          pinRegistry: this.pinRegistry,
+          onLastFdClosed: this.onLastFdClosed,
+          onLastRef: this.onLastRef,
+        },
       );
       try {
         if (!staged.alive) {
@@ -1420,6 +1448,9 @@ export class KernelProcessTable {
     proc.alive = false;
     this.processes.delete(pid);
     this.contextsByKey.delete(proc.contextKey);
+    for (const listener of Array.from(this.contextReleaseListeners)) {
+      listener(proc.contextKey);
+    }
     adjustCount(this.liveTaskCounts, proc.taskPid, -1);
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
     if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
@@ -1472,6 +1503,9 @@ export class KernelProcessTable {
     const pid = proc.pid;
     proc.alive = false;
     this.contextsByKey.delete(proc.contextKey);
+    for (const listener of Array.from(this.contextReleaseListeners)) {
+      listener(proc.contextKey);
+    }
     adjustCount(this.liveTaskCounts, proc.taskPid, -1);
     const isLastLiveForTask = !this.liveTaskCounts.has(proc.taskPid);
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);

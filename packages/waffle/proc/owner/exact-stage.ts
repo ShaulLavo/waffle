@@ -45,12 +45,14 @@ import {
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SEEK,
-  FD_RIGHT_SOCK,
+  FD_RIGHT_SET_FLAGS,
+  FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
   MAX_OPEN_FDS_PER_PROCESS,
 } from "../../vfs/kernel/slot-table.js";
+import { socketKernelRightsToWasiMask } from "../../vfs/kernel/socket-rights.js";
 import type { OpenOptions } from "../../vfs/types.js";
 import type { PipeReservation, SharedPipe } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
@@ -71,7 +73,11 @@ export interface HeldPipeReservation {
  * Map a kernel `FD_RIGHT_*` mask additively to its exact WASI rights mask so nonzero restricted
  * masks attenuate both `rightsBase` and `rightsInheriting` rather than granting full rights.
  */
-export function kernelRightsToWasiMask(rights: bigint): bigint {
+export function kernelRightsToWasiMask(
+  rights: bigint,
+  resource: StageVfsEntry["resource"] = "file",
+): bigint {
+  if (resource === "socket") return socketKernelRightsToWasiMask(rights);
   let mask = 0n;
   if ((rights & FD_RIGHT_READ) !== 0n) mask |= RIGHT_FD_READ | RIGHT_FD_READDIR;
   if ((rights & FD_RIGHT_WRITE) !== 0n) {
@@ -84,9 +90,9 @@ export function kernelRightsToWasiMask(rights: bigint): bigint {
       RIGHT_PATH_FILESTAT_GET |
       RIGHT_PATH_READLINK |
       RIGHT_PATH_OPEN |
-      RIGHT_FD_FDSTAT_SET_FLAGS |
       RIGHT_FD_ADVISE;
   }
+  if ((rights & FD_RIGHT_SET_FLAGS) !== 0n) mask |= RIGHT_FD_FDSTAT_SET_FLAGS;
   if ((rights & KERNEL_MUTATE_RIGHTS) === KERNEL_MUTATE_RIGHTS) {
     mask |=
       RIGHT_PATH_CREATE_DIRECTORY |
@@ -105,13 +111,13 @@ export function kernelRightsToWasiMask(rights: bigint): bigint {
   }
   if ((rights & FD_RIGHT_SYNC) !== 0n) mask |= RIGHT_FD_SYNC | RIGHT_FD_DATASYNC;
   if ((rights & KERNEL_POLL_RIGHTS) === KERNEL_POLL_RIGHTS) mask |= RIGHT_POLL_FD_READWRITE;
-  if ((rights & FD_RIGHT_SOCK) !== 0n) mask |= RIGHT_SOCK_SHUTDOWN;
+  if ((rights & FD_RIGHT_SOCK_SHUTDOWN) !== 0n) mask |= RIGHT_SOCK_SHUTDOWN;
   return mask;
 }
 
 interface ExactVfsSlot {
   readonly kind: "vfs";
-  readonly resource?: "file" | "directory";
+  readonly resource?: "file" | "directory" | "socket";
   readonly kernelFd: number;
   readonly originalIndex?: number;
   readonly originalKernelFd?: number;
@@ -187,10 +193,10 @@ function seedExactState(
     const binding = bindings[index]!;
     const resource = resources[binding.reference];
     const hasPreopen = binding.preopen !== undefined;
-    if (resource?.kind === "vfs") {
+    if (resource?.kind === "vfs" || resource?.kind === "socket") {
       table.set(binding.fd, {
         kind: "vfs",
-        resource: resource.resource,
+        resource: resource.kind === "socket" ? "socket" : resource.resource,
         kernelFd: resource.kernelFd,
         originalIndex: binding.reference,
         originalKernelFd: resource.kernelFd,
@@ -319,6 +325,7 @@ function openKernelRightsFor(access: OpenOptions["access"], rootInheriting: bigi
   if ((rootInheriting & (RIGHT_FD_SEEK | RIGHT_FD_TELL)) !== 0n) rights |= FD_RIGHT_SEEK;
   if ((rootInheriting & (RIGHT_FD_SYNC | RIGHT_FD_DATASYNC)) !== 0n) rights |= FD_RIGHT_SYNC;
   if ((rootInheriting & RIGHT_POLL_FD_READWRITE) !== 0n) rights |= FD_RIGHT_POLL;
+  if ((rootInheriting & RIGHT_FD_FDSTAT_SET_FLAGS) !== 0n) rights |= FD_RIGHT_SET_FLAGS;
   if (
     (access === "read" || access === "readwrite") &&
     (rootInheriting & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n
@@ -358,7 +365,7 @@ function buildInitialGuestFds(
     let rightsBase = binding.rightsBase;
     const rightsInheriting = binding.rightsInheriting;
     let flags = 0;
-    if (resource?.kind === "vfs") {
+    if (resource?.kind === "vfs" || resource?.kind === "socket") {
       specs.push({
         guestFd: binding.fd,
         flags: StageGuestFdFlag.IS_VFS,
@@ -525,7 +532,7 @@ function applyExactChdir(path: string, state: ExactPlanState): ProcessError | un
 function applyExactFchdir(fd: number, state: ExactPlanState): ProcessError | undefined {
   const slot = state.table.get(fd);
   if (!slot) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${fd}`);
-  if (slot.kind !== "vfs" || slot.resource === "file") {
+  if (slot.kind !== "vfs" || slot.resource === "file" || slot.resource === "socket") {
     return new ProcessError(ENOTDIR, "not a directory");
   }
   const root = findLiveRootPreopen(state);
@@ -783,21 +790,29 @@ function exactSlotRights(
   live: StageVfsEntry,
 ): { readonly rightsBase: bigint; readonly rightsInheriting: bigint } {
   if (slot.rightsBase !== undefined) {
+    const rightsBase =
+      live.resource === "socket"
+        ? slot.rightsBase & kernelRightsToWasiMask(live.rights, "socket")
+        : slot.rightsBase;
     return {
-      rightsBase: slot.rightsBase,
+      rightsBase,
       rightsInheriting: live.resource === "directory" ? (slot.rightsInheriting ?? 0n) : 0n,
     };
   }
   if (live.wasiRightsBase !== undefined && live.wasiRightsInheriting !== undefined) {
+    const rightsBase =
+      live.resource === "socket"
+        ? live.wasiRightsBase & kernelRightsToWasiMask(live.rights, "socket")
+        : live.wasiRightsBase;
     return {
-      rightsBase: live.wasiRightsBase,
+      rightsBase,
       rightsInheriting: live.resource === "directory" ? live.wasiRightsInheriting : 0n,
     };
   }
   const kernelMask =
     live.resource === "directory" && (live.rights & FD_RIGHT_STAT) !== 0n
       ? RIGHTS_ALL | RIGHTS_SET_MODE
-      : kernelRightsToWasiMask(live.rights);
+      : kernelRightsToWasiMask(live.rights, live.resource);
   const cap = slot.actionRootCap ?? 0n;
   let base = kernelMask & cap;
   if (live.resource === "machine-id") base &= ~RIGHT_FD_WRITE;
@@ -912,7 +927,7 @@ export function finalizeExactStage(
       continue;
     }
     if (
-      (live.resource === "file" || live.resource === "directory") &&
+      (live.resource === "file" || live.resource === "directory" || live.resource === "socket") &&
       slot.originalIndex !== undefined &&
       slot.kernelFd === slot.originalKernelFd
     ) {

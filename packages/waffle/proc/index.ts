@@ -73,7 +73,12 @@ export type {
 } from "./worker-client.js";
 export { WorkerProcessBroker } from "./worker-broker.js";
 export type { WorkerProcessBrokerOptions } from "./worker-broker.js";
-export { createFilesystemDescriptorCodec, isFilesystemKernelFdToken } from "./filesystem-codec.js";
+export {
+  createFilesystemDescriptorCodec,
+  isFilesystemKernelFdToken,
+  isSocketKernelFdToken,
+  type SocketKernelFdToken,
+} from "./filesystem-codec.js";
 export type { FilesystemKernelFdToken } from "./filesystem-codec.js";
 export {
   PipeController,

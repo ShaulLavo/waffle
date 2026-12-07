@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { notificationParker } from "./fixtures/notification-park.js";
 import {
   createNotificationBridge,
@@ -11,7 +11,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 const relayUrl = new URL("../browser/notification-worker.ts", import.meta.url).href;
 
 let constructed: string[] = [];

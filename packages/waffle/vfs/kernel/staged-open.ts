@@ -27,6 +27,7 @@ import {
 } from "../types.js";
 import { CanonicalOfd, type LastRefDrop, type ProcessFdTable } from "./ofd.js";
 import type { PinWordRegistry } from "./slot-table.js";
+import { socketWasiRightsToKernelMask } from "./socket-rights.js";
 
 /** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
 export const StageGuestFdFlag = {
@@ -60,6 +61,7 @@ export interface StagedOpenContext {
   readonly virtualOfds: Map<bigint, StagedVirtualOfdMeta>;
   readonly hasMachineId: boolean;
   readonly pinRegistry: PinWordRegistry | undefined;
+  readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
   readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
 }
 
@@ -707,6 +709,19 @@ async function reopenStagedFdAlias(
       trailingSlash,
     );
   }
+  if (entry.ofd.resource.kind === "socket-end") {
+    if (action.options.directory || trailingSlash) {
+      throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
+    }
+    const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
+    return {
+      ofd: entry.ofd,
+      rights: entry.rights & socketWasiRightsToKernelMask(rights.base),
+      retain: true,
+      wasiRightsBase: rights.base,
+      wasiRightsInheriting: 0n,
+    };
+  }
   if (entry.ofd.resource.kind !== "vfs") {
     throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${guestFd} is not a VFS file`);
   }
@@ -745,6 +760,7 @@ async function reopenStagedFdAlias(
       label: action.path,
       nonBlock: action.nonBlock,
       pinRegistry: ctx.pinRegistry,
+      onLastFdClosed: ctx.onLastFdClosed,
       onLastRef: ctx.onLastRef,
     },
   );
@@ -842,6 +858,7 @@ export async function openInStagedNamespace(
       label: action.path,
       nonBlock: action.nonBlock,
       pinRegistry: ctx.pinRegistry,
+      onLastFdClosed: ctx.onLastFdClosed,
       onLastRef: ctx.onLastRef,
     },
   );
@@ -858,7 +875,7 @@ export async function openInStagedNamespace(
 export type StageVfsEntry =
   | {
       readonly fd: number;
-      readonly resource: "file" | "directory";
+      readonly resource: "file" | "directory" | "socket";
       readonly rights: bigint;
       readonly wasiRightsBase?: bigint;
       readonly wasiRightsInheriting?: bigint;
@@ -919,6 +936,15 @@ export async function collectStagedVfsEntries(
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const wasiRights = wasiRightsFields(wasiRightsByKfd.get(entry.fd));
+    if (entry.ofd.resource.kind === "socket-end") {
+      vfsEntries.push({
+        fd: entry.fd,
+        resource: "socket",
+        rights: entry.rights,
+        ...wasiRights,
+      });
+      continue;
+    }
     if (entry.ofd.resource.kind === "vfs") {
       const st = await entry.ofd.resource.file.stat();
       vfsEntries.push({

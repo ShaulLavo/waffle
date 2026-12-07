@@ -3,6 +3,7 @@ import {
   DescriptorTable,
   MAX_DESCRIPTOR,
   OpenDescription,
+  descriptorKernelFd,
   type Descriptor,
 } from "../core/descriptors.js";
 import { TaggedCells, type ControlCells } from "./control.js";
@@ -101,7 +102,7 @@ export function snapshot(
 export function checkInheritedDescriptor(table: DescriptorTable, fd: number): void {
   const source = table.get(fd);
   if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
-  if (source.resource.kind === "socket")
+  if (source.resource.kind === "socket" && descriptorKernelFd(source) === undefined)
     throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
 }
 
@@ -133,9 +134,18 @@ export function inheritSpawnDescriptors(
   descriptors: DescriptorTable,
   revocations: Set<() => void>,
 ): void {
+  descriptors.shareKernelControl(parentDescriptors);
   const inherited = new Map<OpenDescription, Descriptor>();
   for (const binding of bindings) {
     const source = parentDescriptors.get(binding.parent)!;
+    if (
+      source.resource.kind !== "pipe" &&
+      source.resource.kind !== "terminal" &&
+      descriptorKernelFd(source) !== undefined
+    ) {
+      descriptors.inherit(binding.child, source);
+      continue;
+    }
     let target = inherited.get(source.description);
     if (!target) {
       target = descriptorForProcess(source, pid, revocations);

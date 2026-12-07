@@ -81,7 +81,7 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 import { createOwnerCommits, createOwnerHarness, reserveOwnerChild } from "./owner-harness.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 setDefaultTimeout(30_000);
 
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);

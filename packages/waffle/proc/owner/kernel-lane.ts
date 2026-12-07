@@ -1,5 +1,6 @@
 import type {
   StageContextResult,
+  StageExpectedGrant,
   StageFileAction,
   StageGuestFdSpec,
   StagePreopenSpec,
@@ -16,6 +17,7 @@ import {
   LANE_CONTROL_BYTES,
   LANE_PAYLOAD_BYTES,
   LaneState,
+  SpawnFdsFlagBit,
   StageContextFlagBit,
   WORD_ARG0_HI,
   WORD_ARG0_LO,
@@ -95,6 +97,7 @@ export interface LaneStageContextOptions {
   readonly guestFds?: readonly StageGuestFdSpec[];
   readonly hasMachineId?: boolean;
   readonly includeCwd?: boolean;
+  readonly expectedGrants?: readonly StageExpectedGrant[];
 }
 
 type ReplyReadMode = "none" | "ints" | "bytes";
@@ -154,14 +157,31 @@ export class LaneKernel {
     this.sequence = new SequenceWait(this.ctrl, WORD_WAIT_SEQ);
   }
 
-  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
+  spawnFds(
+    parentPid: number,
+    childPid: number,
+    fds: readonly number[],
+    expectedIncarnations?: readonly number[],
+  ): Promise<number[]> {
     return this.turn(async () => {
+      const hasIncarnations =
+        expectedIncarnations !== undefined && expectedIncarnations.some((inc) => inc !== 0);
+      let wireWords: readonly number[] = fds;
+      let flags = 0;
+      if (hasIncarnations) {
+        flags = SpawnFdsFlagBit.WITH_INCARNATIONS;
+        const interleaved: number[] = [];
+        for (let i = 0; i < fds.length; i++) {
+          interleaved.push(fds[i]!, (expectedIncarnations[i] ?? 0) | 0);
+        }
+        wireWords = interleaved;
+      }
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
-        flags: 0,
+        flags,
         arg0: BigInt(parentPid),
         arg1: BigInt(childPid),
         arg2: 0n,
-        fds,
+        fds: wireWords,
         readReply: "ints",
       });
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
@@ -189,12 +209,21 @@ export class LaneKernel {
       const arg1 = (BigInt(taskPid >>> 0) << 32n) | BigInt(options.childPid >>> 0);
       const actions = options.actions ?? [];
       const preopens = options.preopens ?? [];
+      const expectedGrants = options.expectedGrants ?? [];
+      if (expectedGrants.length > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS;
       let payload: Uint8Array | undefined;
-      if (actions.length > 0 || preopens.length > 0 || hasSelectedFds || hasGuestFds) {
+      if (
+        actions.length > 0 ||
+        preopens.length > 0 ||
+        hasSelectedFds ||
+        hasGuestFds ||
+        expectedGrants.length > 0
+      ) {
         const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
         const written = encodeStageContextPayload(actions, preopens, scratch, {
           ...(hasSelectedFds ? { sourceFds: options.sourceFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
+          ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
         });
         payload = scratch.subarray(0, written);
       }

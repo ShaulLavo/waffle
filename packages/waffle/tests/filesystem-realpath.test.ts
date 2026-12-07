@@ -1,7 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { RIGHT_PATH_FILESTAT_GET } from "../core/rights.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
-import { link, runtimeFsGuest } from "./fixtures/runtime-fs-guest.js";
+import { link, runtimeFsGuests } from "./fixtures/runtime-fs-guest.js";
+
+const runtimeFsGuest = runtimeFsGuests(afterEach);
 
 const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 

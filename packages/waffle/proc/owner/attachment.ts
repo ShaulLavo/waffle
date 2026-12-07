@@ -37,7 +37,13 @@ export interface WirePipe {
 export type UntransferableReason = "socket" | "dropped";
 
 export type WireResource =
-  | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
+  | {
+      readonly kind: "vfs";
+      readonly resource: "file" | "directory";
+      readonly kernelFd: number;
+      readonly slotIncarnation?: number;
+    }
+  | { readonly kind: "socket"; readonly kernelFd: number; readonly slotIncarnation?: number }
   | ({ readonly kind: "pipe" } & WirePipe)
   | {
       readonly kind: "pty";
@@ -56,9 +62,10 @@ export type WireResource =
 /** A wire resource after the owner's turn: the child's reservations and cloned kernel fds. */
 export type CommittedResource =
   | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
+  | { readonly kind: "socket"; readonly kernelFd: number }
   | {
       readonly kind: "vfs-staged";
-      readonly resource: "file" | "directory";
+      readonly resource: "file" | "directory" | "socket";
       readonly kernelFd: number;
     }
   | { readonly kind: "null-device-staged"; readonly fdflags: number }
@@ -133,7 +140,12 @@ export function requestNeedsAttachment(request: {
   if (request.launchData === true) return true;
   for (let index = 0; index < request.resources.length; index++) {
     const resource = request.resources[index] as { readonly kind?: unknown } | null;
-    if (resource?.kind !== "plain" && resource?.kind !== "untransferable") return true;
+    if (
+      resource?.kind !== "plain" &&
+      resource?.kind !== "socket" &&
+      resource?.kind !== "untransferable"
+    )
+      return true;
   }
   return false;
 }
@@ -224,7 +236,13 @@ function isBuiltInPlainToken(value: unknown): boolean {
 }
 
 function isSharedBuiltInKind(kind: unknown): boolean {
-  return kind === "filesystem" || kind === "pipe" || kind === "pty" || kind === "machine-id-file";
+  return (
+    kind === "filesystem" ||
+    kind === "socket" ||
+    kind === "pipe" ||
+    kind === "pty" ||
+    kind === "machine-id-file"
+  );
 }
 
 function isLosslessInlineScalar(value: unknown): boolean {
@@ -290,16 +308,33 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
     const file = token as {
       resource: "file" | "directory";
       kernelFd: number;
+      slotIncarnation?: number;
       fdflags?: number;
       ofd?: SharedArrayBuffer;
     };
     return {
-      resource: { kind: "vfs", resource: file.resource, kernelFd: file.kernelFd },
+      resource: {
+        kind: "vfs",
+        resource: file.resource,
+        kernelFd: file.kernelFd,
+        ...(file.slotIncarnation !== undefined ? { slotIncarnation: file.slotIncarnation } : {}),
+      },
       entry: {
         kind: "vfs",
         ...(file.fdflags !== undefined ? { fdflags: file.fdflags } : {}),
         ...(file.ofd ? { ofd: file.ofd } : {}),
       },
+    };
+  }
+  if (kind === "socket") {
+    const sock = token as { kernelFd: number; slotIncarnation?: number };
+    return {
+      resource: {
+        kind: "socket",
+        kernelFd: sock.kernelFd,
+        ...(sock.slotIncarnation !== undefined ? { slotIncarnation: sock.slotIncarnation } : {}),
+      },
+      entry: null,
     };
   }
   if (kind === "pipe") {
@@ -414,11 +449,12 @@ function countAttachedResources(committed: readonly CommittedResource[]): {
 
 function appendSynthesizedResource(tokens: unknown[], resource: CommittedResource): boolean {
   if (resource.kind === "vfs-staged") {
-    arrayAppend(tokens, {
-      kind: "filesystem",
-      resource: resource.resource,
-      kernelFd: resource.kernelFd,
-    });
+    arrayAppend(
+      tokens,
+      resource.resource === "socket"
+        ? { kind: "socket", kernelFd: resource.kernelFd }
+        : { kind: "filesystem", resource: resource.resource, kernelFd: resource.kernelFd },
+    );
     return true;
   }
   if (resource.kind === "null-device-staged") {
@@ -520,6 +556,10 @@ function joinResource(
   }
   if (resource.kind === "untransferable") {
     throw malformed("malformed launch attachment: unexpected untransferable resource");
+  }
+  if (resource.kind === "socket") {
+    if (entry !== null) throw malformed("malformed launch attachment: unexpected entry");
+    return { kind: "socket", kernelFd: resource.kernelFd };
   }
   if (resource.kind === "vfs") {
     const vfs = requireEntry(entry, "vfs");

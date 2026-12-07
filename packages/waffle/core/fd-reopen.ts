@@ -104,7 +104,7 @@ export function reopenDescriptor(
     const access = source.resource.kind === "directory" ? WRITE : READ | WRITE;
     const rights = resolveNonFileRights(source, base, inheriting, intersectCapabilities, access);
     if (typeof rights === "number") return rights;
-    return table.add(source.description, {
+    return table.addAlias(source, {
       rightsBase: rights.base,
       rightsInheriting: rights.inheriting,
     });

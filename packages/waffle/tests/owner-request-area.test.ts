@@ -259,8 +259,8 @@ describe("owner request codec", () => {
     expect(errno(() => encodeOwnerRequest(bad))).toBe(ProcessErrno.INVAL);
     const bytes = encodeOwnerRequest(body());
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    // The resource list (count, vfs tag, kind, fd) follows the last binding's rights.
-    const offset = bytes.byteLength - 4 - 1 - 1 - 8 - 16;
+    // The resource list (count, vfs tag, kind, fd, slotIncarnation) follows the last binding's rights.
+    const offset = bytes.byteLength - 4 - 1 - 1 - 8 - 4 - 16;
     view.setBigUint64(offset, 1n << 40n, true);
     expect(errno(() => decodeOwnerRequest(bytes))).toBe(ProcessErrno.INVAL);
   });
@@ -398,7 +398,9 @@ describe("owner request codec", () => {
         ],
       }),
     );
-    const bindingCountOffset = withCloexec.byteLength - (4 + 1 + 1 + 8) - (4 + 4 + 4 + 16 + 5) - 4;
+    // Resource list: count (4), vfs tag (1), kind (1), kernelFd (8), slotIncarnation (4).
+    const bindingCountOffset =
+      withCloexec.byteLength - (4 + 1 + 1 + 8 + 4) - (4 + 4 + 4 + 16 + 5) - 4;
     const bindingFlagsOffset = bindingCountOffset + 4;
     const checkView = new DataView(
       withCloexec.buffer,

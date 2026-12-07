@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -66,7 +66,7 @@ const request = {
   fds: [],
 };
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 async function admissionFixture(barrier?: (step: OwnerSpawnStep) => Promise<void> | void) {
   AdmissionWorker.instances = [];

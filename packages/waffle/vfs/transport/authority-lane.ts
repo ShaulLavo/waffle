@@ -1,6 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type {
   StageContextResult,
+  StageExpectedGrant,
   StageFileAction,
   StageGuestFdSpec,
   StagePreopenSpec,
@@ -13,6 +14,7 @@ import {
   LANE_PAYLOAD_BYTES,
   MAX_SPAWN_FDS,
   OpenFlagBit,
+  SpawnFdsFlagBit,
   StageContextFlagBit,
 } from "./lane-layout.js";
 
@@ -34,9 +36,10 @@ const StageActionTag = {
 const StageReplyResourceTag = {
   FILE: 0,
   DIRECTORY: 1,
-  NULL_DEVICE: 2,
-  MACHINE_ID: 3,
-  REOPEN_NON_VFS: 4,
+  SOCKET: 2,
+  NULL_DEVICE: 3,
+  MACHINE_ID: 4,
+  REOPEN_NON_VFS: 5,
 } as const;
 
 /** Requests an authority lane may make, as the kernel's spawn host serves them. */
@@ -46,6 +49,7 @@ export type AuthorityRequest =
       readonly parentPid: number;
       readonly childPid: number;
       readonly fds: readonly number[];
+      readonly expectedIncarnations?: readonly number[];
     }
   | {
       readonly type: "exitProcess";
@@ -66,6 +70,7 @@ export type AuthorityRequest =
       readonly guestFds?: readonly StageGuestFdSpec[];
       readonly hasMachineId?: boolean;
       readonly includeCwd?: boolean;
+      readonly expectedGrants?: readonly StageExpectedGrant[];
     }
   | {
       readonly type: "retireContext";
@@ -228,7 +233,7 @@ class BinaryCursor {
   }
 }
 
-/** Encode ordered `STAGE_CONTEXT` actions, preopens, and optional exact fd lists into `out`. */
+/** Encode ordered `STAGE_CONTEXT` actions, preopens, exact fd lists, and expected grants into `out`. */
 export function encodeStageContextPayload(
   actions: readonly StageFileAction[],
   preopens: readonly StagePreopenSpec[],
@@ -236,17 +241,23 @@ export function encodeStageContextPayload(
   extra?: {
     readonly sourceFds?: readonly number[];
     readonly guestFds?: readonly StageGuestFdSpec[];
+    readonly expectedGrants?: readonly StageExpectedGrant[];
   },
 ): number {
   const sourceFds = extra?.sourceFds;
   const guestFds = extra?.guestFds;
+  const expectedGrants = extra?.expectedGrants;
   if (
     actions.length > 0xffff ||
     preopens.length > MAX_SPAWN_FDS ||
     (sourceFds !== undefined && sourceFds.length > 0xffff) ||
-    (guestFds !== undefined && guestFds.length > 0xffff)
+    (guestFds !== undefined && guestFds.length > 0xffff) ||
+    (expectedGrants !== undefined && expectedGrants.length > 0xffff)
   ) {
-    throw new VfsErrnoError(Errno.E2BIG, "Too many STAGE_CONTEXT actions, preopens, or fds");
+    throw new VfsErrnoError(
+      Errno.E2BIG,
+      "Too many STAGE_CONTEXT actions, preopens, fds, or grants",
+    );
   }
   const cursor = new BinaryCursor(out);
   cursor.writeU16(actions.length);
@@ -277,6 +288,14 @@ export function encodeStageContextPayload(
       cursor.writeI32(entry.ref);
       cursor.writeU64(entry.rightsBase);
       cursor.writeU64(entry.rightsInheriting);
+    }
+  }
+  if (expectedGrants && expectedGrants.length > 0) {
+    cursor.writeU16(expectedGrants.length);
+    for (let i = 0; i < expectedGrants.length; i++) {
+      const grant = expectedGrants[i]!;
+      cursor.writeI32(grant.fd);
+      cursor.writeU32(grant.slotIncarnation);
     }
   }
   return cursor.offset;
@@ -440,15 +459,17 @@ function decodeStageContextPayload(
   payload: Uint8Array,
   hasSelectedFds: boolean,
   hasGuestFds: boolean,
+  withExpectedGrants: boolean,
 ): {
   readonly actions: StageFileAction[];
   readonly preopens: StagePreopenSpec[];
   readonly sourceFds?: number[];
   readonly guestFds?: StageGuestFdSpec[];
+  readonly expectedGrants?: StageExpectedGrant[];
 } {
   if (payload.byteLength === 0) {
-    if (hasSelectedFds || hasGuestFds) {
-      throw new VfsErrnoError(Errno.EINVAL, "Missing STAGE_CONTEXT exact fd payload");
+    if (hasSelectedFds || hasGuestFds || withExpectedGrants) {
+      throw new VfsErrnoError(Errno.EINVAL, "Missing STAGE_CONTEXT exact fd or grants payload");
     }
     return { actions: [], preopens: [] };
   }
@@ -504,6 +525,14 @@ function decodeStageContextPayload(
       guestFds.push({ guestFd, flags, ref, rightsBase, rightsInheriting });
     }
   }
+  let expectedGrants: StageExpectedGrant[] | undefined;
+  if (withExpectedGrants) {
+    const grantCount = cursor.readU16();
+    expectedGrants = [];
+    for (let i = 0; i < grantCount; i++) {
+      expectedGrants.push({ fd: cursor.readI32(), slotIncarnation: cursor.readU32() });
+    }
+  }
   if (cursor.offset !== payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Trailing bytes in STAGE_CONTEXT payload");
   }
@@ -512,6 +541,7 @@ function decodeStageContextPayload(
     preopens,
     ...(sourceFds !== undefined ? { sourceFds } : {}),
     ...(guestFds !== undefined ? { guestFds } : {}),
+    ...(expectedGrants !== undefined ? { expectedGrants } : {}),
   };
 }
 
@@ -555,6 +585,11 @@ function writeStageVfsEntry(cursor: BinaryCursor, entry: StageVfsEntry): void {
       cursor.writeU64(entry.rights);
       writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
+    case "socket":
+      cursor.writeU8(StageReplyResourceTag.SOCKET);
+      cursor.writeU64(entry.rights);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
+      return;
     case "null-device":
       cursor.writeU8(StageReplyResourceTag.NULL_DEVICE);
       cursor.writeU64(entry.rights);
@@ -588,6 +623,8 @@ function readStageVfsEntry(cursor: BinaryCursor): StageVfsEntry {
       return { fd, resource: "file", rights, ...readOptionalWasiRights(cursor) };
     case StageReplyResourceTag.DIRECTORY:
       return { fd, resource: "directory", rights, ...readOptionalWasiRights(cursor) };
+    case StageReplyResourceTag.SOCKET:
+      return { fd, resource: "socket", rights, ...readOptionalWasiRights(cursor) };
     case StageReplyResourceTag.NULL_DEVICE: {
       const fdflags = cursor.readU32();
       const virtualGroup = cursor.readU32();
@@ -701,15 +738,35 @@ export async function serveAuthorityFrame(
       await serve({ type: "exitProcess", pid: Number(frame.arg0) });
       return { res: 0n, replyBytes: 0 };
     case AuthorityOpcode.SPAWN_FDS: {
-      const count = frame.frameLen / 4;
+      const withIncarnations = (frame.flags & SpawnFdsFlagBit.WITH_INCARNATIONS) !== 0;
+      const stride = withIncarnations ? 8 : 4;
+      const count = frame.frameLen / stride;
       if (!Number.isInteger(count)) throw new VfsErrnoError(Errno.EINVAL, "Malformed SPAWN_FDS");
       // Checked before anything changes: the reply must fit the payload too.
       if (count > MAX_SPAWN_FDS) throw new VfsErrnoError(Errno.E2BIG, "Too many SPAWN_FDS fds");
       const { payload } = frame;
-      const fds = Array.from(new Int32Array(payload.buffer, payload.byteOffset, count));
+      const words = new Int32Array(payload.buffer, payload.byteOffset, count * (stride / 4));
+      let fds: number[];
+      let expectedIncarnations: number[] | undefined;
+      if (withIncarnations) {
+        fds = [];
+        expectedIncarnations = [];
+        for (let i = 0; i < count; i++) {
+          fds.push(words[i * 2]!);
+          expectedIncarnations.push(words[i * 2 + 1]! >>> 0);
+        }
+      } else {
+        fds = Array.from(words);
+      }
       const parentPid = Number(frame.arg0);
       const childPid = Number(frame.arg1);
-      const cloned = (await serve({ type: "spawnFds", parentPid, childPid, fds })) as number[];
+      const cloned = (await serve({
+        type: "spawnFds",
+        parentPid,
+        childPid,
+        fds,
+        ...(expectedIncarnations ? { expectedIncarnations } : {}),
+      })) as number[];
       reply.set(cloned);
       return { res: BigInt(count), replyBytes: count * 4 };
     }
@@ -717,14 +774,16 @@ export async function serveAuthorityFrame(
       const byContextKey = (frame.flags & StageContextFlagBit.BY_CONTEXT_KEY) !== 0;
       const sameTask = (frame.flags & StageContextFlagBit.SAME_TASK) !== 0;
       const dropCloexec = (frame.flags & StageContextFlagBit.DROP_CLOEXEC) !== 0;
+      const withExpectedGrants = (frame.flags & StageContextFlagBit.WITH_EXPECTED_GRANTS) !== 0;
       const hasSelectedFds = (frame.flags & StageContextFlagBit.SELECTED_FDS) !== 0;
       const hasMachineId = (frame.flags & StageContextFlagBit.HAS_MACHINE_ID) !== 0;
       const hasGuestFds = (frame.flags & StageContextFlagBit.HAS_GUEST_FDS) !== 0;
       const includeCwd = (frame.flags & StageContextFlagBit.INCLUDE_CWD) !== 0;
-      const { actions, preopens, sourceFds, guestFds } = decodeStageContextPayload(
+      const { actions, preopens, sourceFds, guestFds, expectedGrants } = decodeStageContextPayload(
         frame.payload,
         hasSelectedFds,
         hasGuestFds,
+        withExpectedGrants,
       );
       const childPid = Number(frame.arg1 & 0xffff_ffffn);
       const taskPid = Number((frame.arg1 >> 32n) & 0xffff_ffffn);
@@ -741,6 +800,7 @@ export async function serveAuthorityFrame(
         ...(guestFds !== undefined ? { guestFds } : {}),
         ...(hasMachineId ? { hasMachineId: true } : {}),
         includeCwd,
+        ...(expectedGrants !== undefined ? { expectedGrants } : {}),
       })) as StageContextResult;
       try {
         const replyBytes = encodeStageContextReply(

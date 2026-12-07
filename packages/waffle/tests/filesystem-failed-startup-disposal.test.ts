@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
 import { createRuntime } from "../index.js";
 import { Errno } from "../vfs/errno.js";
@@ -23,8 +23,8 @@ import { pageReport } from "./fixtures/page-process.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
-const { cleanup, releases, withBrowserStorage, memoryRuntime } = catalogMountHarness();
+useGlobalWorkerRestore(afterEach);
+const { cleanup, releases, withBrowserStorage, memoryRuntime } = catalogMountHarness(afterEach);
 
 const hung = Symbol("hung");
 

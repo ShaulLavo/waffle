@@ -21,6 +21,7 @@ import {
   SEEK_WHENCE_CODE,
   createSlotTableCells,
   decodeFcntlGetLockReply,
+  encodeDupFlags,
   encodeFcntlGetLockFlags,
   encodeFcntlLockFlags,
   encodeOpenFlags,
@@ -31,6 +32,7 @@ import {
   type FcntlLockConflict,
   type FcntlLockOptions,
   type GuestClientOptions,
+  type GuestDupOptions,
   type GuestOpenOptions,
   type SyncWaitControl,
   type TerminalReply,
@@ -195,6 +197,7 @@ export class VfsGuestClient {
     fd: number,
     requiredKind?: SlotKindValue,
     requiredAccess = 0,
+    expectedIncarnation?: number,
   ): SharedSlotSnapshot | undefined {
     if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
     const snapshot = pinSharedSlot(
@@ -205,6 +208,7 @@ export class VfsGuestClient {
       requiredKind,
       requiredAccess,
       () => this.isLaneAdmitted(),
+      expectedIncarnation,
     );
     if (!snapshot) return undefined;
     if (!this.isLaneAdmitted()) {
@@ -305,8 +309,15 @@ export class VfsGuestClient {
     );
   }
 
-  dupSync(fd: number): number {
-    const res = this.runSimpleSync(VfsOpcode.DUP, 0, BigInt(fd), 0n, 0n, EMPTY);
+  dupSync(fd: number, options?: GuestDupOptions): number {
+    const res = this.runSimpleSync(
+      VfsOpcode.DUP,
+      encodeDupFlags(options),
+      BigInt(fd),
+      BigInt(options?.expectedSrcIncarnation ?? 0),
+      options?.attenuateRights ?? 0n,
+      EMPTY,
+    );
     return Number(this.unwrapSimple(res).res);
   }
 
@@ -316,16 +327,20 @@ export class VfsGuestClient {
     options?: {
       readonly cloexec?: boolean;
       readonly isDup3?: boolean;
+      readonly expectedSrcIncarnation?: number;
       readonly expectedDestIncarnation?: number;
     },
   ): number {
     const flags = (options?.isDup3 ? 1 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+    const packedInc =
+      (BigInt((options?.expectedSrcIncarnation ?? 0) >>> 0) << 32n) |
+      BigInt((options?.expectedDestIncarnation ?? 0) >>> 0);
     const res = this.runSimpleSync(
       VfsOpcode.DUP2,
       flags,
       BigInt(oldFd),
       BigInt(newFd),
-      BigInt(options?.expectedDestIncarnation ?? 0),
+      packedInc,
       EMPTY,
     );
     return Number(this.unwrapSimple(res).res);
@@ -464,8 +479,17 @@ export class VfsGuestClient {
     return Number(this.unwrapSimple(res).res);
   }
 
-  async closeFd(fd: number): Promise<void> {
-    this.unwrapSimple(await this.runSimpleAsync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
+  async closeFd(fd: number, expectedSlotIncarnation?: number): Promise<void> {
+    this.unwrapSimple(
+      await this.runSimpleAsync(
+        VfsOpcode.CLOSE,
+        0,
+        BigInt(fd),
+        BigInt(expectedSlotIncarnation ?? 0),
+        0n,
+        EMPTY,
+      ),
+    );
   }
 
   async appendFd(fd: number, data: Uint8Array): Promise<AppendResult> {
@@ -477,8 +501,15 @@ export class VfsGuestClient {
     );
   }
 
-  async dup(fd: number): Promise<number> {
-    const res = await this.runSimpleAsync(VfsOpcode.DUP, 0, BigInt(fd), 0n, 0n, EMPTY);
+  async dup(fd: number, options?: GuestDupOptions): Promise<number> {
+    const res = await this.runSimpleAsync(
+      VfsOpcode.DUP,
+      encodeDupFlags(options),
+      BigInt(fd),
+      BigInt(options?.expectedSrcIncarnation ?? 0),
+      options?.attenuateRights ?? 0n,
+      EMPTY,
+    );
     return Number(this.unwrapSimple(res).res);
   }
 
@@ -759,9 +790,16 @@ export class VfsGuestClient {
     return Number(res.res);
   }
 
-  async fcntlFd(fd: number, cmd: number, arg = 0n): Promise<bigint> {
+  async fcntlFd(fd: number, cmd: number, arg = 0n, expectedIncarnation = 0): Promise<bigint> {
     const res = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.FCNTL_FD, cmd, BigInt(fd), arg, 0n, EMPTY),
+      await this.runSimpleAsync(
+        VfsOpcode.FCNTL_FD,
+        cmd,
+        BigInt(fd),
+        arg,
+        BigInt(expectedIncarnation),
+        EMPTY,
+      ),
     );
     return res.res;
   }
@@ -854,9 +892,16 @@ export class VfsGuestClient {
     return decodePollResults(res);
   }
 
-  fcntlFdSync(fd: number, cmd: number, arg = 0n): bigint {
+  fcntlFdSync(fd: number, cmd: number, arg = 0n, expectedIncarnation = 0): bigint {
     return this.unwrapSimple(
-      this.runSimpleSync(VfsOpcode.FCNTL_FD, cmd, BigInt(fd), arg, 0n, EMPTY),
+      this.runSimpleSync(
+        VfsOpcode.FCNTL_FD,
+        cmd,
+        BigInt(fd),
+        arg,
+        BigInt(expectedIncarnation),
+        EMPTY,
+      ),
     ).res;
   }
 

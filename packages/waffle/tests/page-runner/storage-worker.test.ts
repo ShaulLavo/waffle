@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { storageCase, storageWorkerTimeoutMs } from "../../testing/page-runner/storage-worker.js";
 import {
   onAbandonedTest,
@@ -6,7 +6,7 @@ import {
   useGlobalWorkerRestore,
 } from "../helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 class ReplyWorker {
   static terminated = 0;

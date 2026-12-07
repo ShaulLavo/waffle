@@ -1,4 +1,5 @@
 import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
+import type { LastRefDrop } from "../kernel/ofd.js";
 import type {
   BytePath,
   CallerContext,
@@ -117,6 +118,29 @@ export type KernelExitLockMessage =
   | { readonly type: "holdExitLock"; readonly name: string }
   | { readonly type: "releaseExitLock"; readonly name: string };
 
+export interface SocketInstallSpec {
+  readonly endpointId: number;
+  readonly cloexec: boolean;
+  readonly nonBlock: boolean;
+  readonly rights: bigint;
+  readonly label?: string;
+}
+
+export interface InstalledSocketFd {
+  readonly fd: number;
+  readonly slotIncarnation: number;
+}
+
+export interface ReservedSocketSlot {
+  readonly reservationId: number;
+  readonly fd: number;
+}
+
+export interface ProcessContextRef {
+  readonly contextKey: bigint;
+  readonly contextIncarnation: bigint;
+}
+
 export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "init"; readonly config: KernelWorkerInitConfig }
   | {
@@ -173,6 +197,7 @@ export type KernelWorkerRequest =
       readonly parentPid: number;
       readonly childPid: number;
       readonly fds: readonly number[];
+      readonly expectedIncarnations?: readonly number[];
     }
   /** Attach a spawned lane: `adopt` a pending record, or `create` one for a pid never used. */
   | {
@@ -304,6 +329,45 @@ export type KernelWorkerRequest =
       readonly unlink: boolean;
     }
   | { readonly id: number; readonly type: "closeSocketScope"; readonly scopeId: number }
+  | { readonly id: number; readonly type: "getProcessContext"; readonly pid: number }
+  | {
+      readonly id: number;
+      readonly type: "installSocketFds";
+      readonly contextKey: bigint;
+      readonly contextIncarnation: bigint;
+      readonly ownerToken: number;
+      readonly endpoints: readonly SocketInstallSpec[];
+    }
+  | {
+      readonly id: number;
+      readonly type: "reserveSocketSlot";
+      readonly contextKey: bigint;
+      readonly contextIncarnation: bigint;
+      readonly ownerToken: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "commitSocketSlot";
+      readonly reservationId: number;
+      readonly endpointId: number;
+      readonly cloexec: boolean;
+      readonly nonBlock: boolean;
+      readonly rights: bigint;
+      readonly label?: string;
+    }
+  | { readonly id: number; readonly type: "cancelSocketSlot"; readonly reservationId: number }
+  | {
+      readonly id: number;
+      readonly type: "cancelWorkerSocketReservations";
+      readonly ownerToken: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "registerPinTable";
+      readonly tableId: number;
+      readonly sab: SharedArrayBuffer;
+    }
+  | { readonly id: number; readonly type: "unregisterPinTable"; readonly tableId: number }
   | { readonly id: number; readonly type: "sync" }
   | { readonly id: number; readonly type: "drain" }
   | {
@@ -409,13 +473,25 @@ interface HostReleaseRequestNotification {
   readonly reply: MessagePort;
 }
 
+interface HostLastFdClosedNotification {
+  readonly type: "last-fd-closed";
+  readonly drop: LastRefDrop;
+}
+
+interface HostLastRefDropNotification {
+  readonly type: "last-ref-drop";
+  readonly drop: LastRefDrop;
+}
+
 /** Unsolicited kernel-to-page messages. */
 export type KernelWorkerNotification =
   | WorkerLifetimeReply
   | HostWatchNotification
   | HostOwnerLostNotification
   | HostExitLockNotification
-  | HostReleaseRequestNotification;
+  | HostReleaseRequestNotification
+  | HostLastFdClosedNotification
+  | HostLastRefDropNotification;
 
 /** Posts one notification to the page, moving `transfer` with it. */
 export type KernelEventSink = (msg: KernelWorkerNotification, transfer?: Transferable[]) => void;

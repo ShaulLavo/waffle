@@ -35,9 +35,9 @@ export function sharedArrayBufferByteLength(value: unknown): number | undefined 
 }
 
 /** Number of 32-bit words per descriptor slot in the shared slot table. */
-export const SLOT_WORDS = 4;
+export const SLOT_WORDS = 5;
 /** Byte size of one descriptor slot (`SLOT_WORDS * 4`). */
-export const SLOT_BYTES = 16;
+export const SLOT_BYTES = 20;
 
 /** Word offset of the seqlock generation counter (even = stable, odd = update in progress). */
 export const SLOT_GEN = 0;
@@ -47,6 +47,8 @@ export const SLOT_DESC_ID = 1;
 export const SLOT_FLAGS = 2;
 /** Word offset of the non-VFS endpoint identifier (`0` for VFS descriptors). */
 export const SLOT_ENDPOINT = 3;
+/** Word offset of the non-zero monotonic slot grant incarnation (`0` = empty/closed). */
+export const SLOT_INCARNATION = 4;
 
 const SLOT_KIND_MASK = 0xf;
 const SLOT_ACCESS_MASK = 0x00ffff00;
@@ -83,6 +85,8 @@ export const SlotAccess = {
   SYNC: 1 << 15,
   POLL: 1 << 16,
   LOCK: 1 << 17,
+  SHUTDOWN: 1 << 18,
+  SET_FLAGS: 1 << 19,
 } as const;
 
 /** Canonical kernel descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
@@ -95,6 +99,8 @@ export const FD_RIGHT_LOCK = 1n << 5n;
 export const FD_RIGHT_IOCTL = 1n << 6n;
 export const FD_RIGHT_POLL = 1n << 7n;
 export const FD_RIGHT_SOCK = 1n << 8n;
+export const FD_RIGHT_SOCK_SHUTDOWN = 1n << 9n;
+export const FD_RIGHT_SET_FLAGS = 1n << 10n;
 
 const DEFAULT_PIN_POLL_MS = 2;
 const DEFAULT_SEQLOCK_MAX_RETRIES = 1024;
@@ -107,11 +113,13 @@ export interface SharedSlotEntry {
   readonly append: boolean;
   readonly access: number;
   readonly endpointId: number;
+  /** Non-zero monotonic grant incarnation for this descriptor slot. */
+  readonly slotIncarnation?: number;
 }
 
 export interface SharedSlotSnapshot extends SharedSlotEntry {
   readonly generation: number;
-  /** Non-zero VFS slot incarnation encoded in `SLOT_ENDPOINT`, or `0` for non-VFS slots. */
+  /** Non-zero monotonic slot grant incarnation published under the seqlock (`0` when closed). */
   readonly slotIncarnation: number;
 }
 
@@ -127,6 +135,8 @@ export function rightsToSlotAccess(rights: bigint): number {
   if ((rights & FD_RIGHT_IOCTL) !== 0n) access |= SlotAccess.IOCTL;
   if ((rights & FD_RIGHT_POLL) !== 0n) access |= SlotAccess.POLL;
   if ((rights & FD_RIGHT_SOCK) !== 0n) access |= SlotAccess.CONNECT;
+  if ((rights & FD_RIGHT_SOCK_SHUTDOWN) !== 0n) access |= SlotAccess.SHUTDOWN;
+  if ((rights & FD_RIGHT_SET_FLAGS) !== 0n) access |= SlotAccess.SET_FLAGS;
   return access;
 }
 
@@ -152,6 +162,7 @@ function unpackSlotSnapshot(
   descId: number,
   flags: number,
   endpointId: number,
+  slotIncarnation: number,
 ): SharedSlotSnapshot {
   const kind = (flags & SLOT_KIND_MASK) as SlotKindValue;
   return {
@@ -163,7 +174,7 @@ function unpackSlotSnapshot(
     append: (flags & SLOT_FLAG_APPEND) !== 0,
     access: flags & SLOT_ACCESS_MASK,
     endpointId,
-    slotIncarnation: kind === SlotKind.VFS ? endpointId : 0,
+    slotIncarnation,
   };
 }
 
@@ -199,6 +210,7 @@ export class SharedSlotTableWriter {
     atomicsStore(this.cells, base + SLOT_DESC_ID, entry.descId | 0);
     atomicsStore(this.cells, base + SLOT_FLAGS, packSlotFlags(entry));
     atomicsStore(this.cells, base + SLOT_ENDPOINT, entry.endpointId | 0);
+    atomicsStore(this.cells, base + SLOT_INCARNATION, (entry.slotIncarnation ?? 0) | 0);
     atomicsStore(this.cells, base + SLOT_GEN, (g + 2) | 0);
   }
 
@@ -210,6 +222,7 @@ export class SharedSlotTableWriter {
     atomicsStore(this.cells, base + SLOT_DESC_ID, 0);
     atomicsStore(this.cells, base + SLOT_FLAGS, 0);
     atomicsStore(this.cells, base + SLOT_ENDPOINT, 0);
+    atomicsStore(this.cells, base + SLOT_INCARNATION, 0);
     atomicsStore(this.cells, base + SLOT_GEN, (g + 2) | 0);
   }
 
@@ -265,10 +278,11 @@ export function readSharedSlotStatus(
     const descId = atomicsLoad(cells, base + SLOT_DESC_ID);
     const flags = atomicsLoad(cells, base + SLOT_FLAGS);
     const endpointId = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;
+    const slotIncarnation = atomicsLoad(cells, base + SLOT_INCARNATION) >>> 0;
     const g2 = atomicsLoad(cells, base + SLOT_GEN);
     if (g2 !== g1) continue;
     if (descId === 0) return "closed";
-    return unpackSlotSnapshot(g1, descId, flags, endpointId);
+    return unpackSlotSnapshot(g1, descId, flags, endpointId, slotIncarnation);
   }
   return undefined;
 }
@@ -296,6 +310,7 @@ export function pinSharedSlot(
   requiredKind?: SlotKindValue,
   requiredAccess = 0,
   shouldContinue?: () => boolean,
+  expectedIncarnation?: number,
 ): SharedSlotSnapshot | undefined {
   if (!numberIsInteger(fd) || fd < 0) return undefined;
   const base = fd * SLOT_WORDS;
@@ -308,14 +323,23 @@ export function pinSharedSlot(
     if (requiredAccess !== 0 && (snapshot.access & requiredAccess) !== requiredAccess) {
       return undefined;
     }
+    if (
+      expectedIncarnation !== undefined &&
+      expectedIncarnation !== 0 &&
+      snapshot.slotIncarnation !== expectedIncarnation
+    ) {
+      return undefined;
+    }
     atomicsStore(pinWords, pinIndex, snapshot.descId);
     const genAfter = atomicsLoad(cells, base + SLOT_GEN);
     const descAfter = atomicsLoad(cells, base + SLOT_DESC_ID);
     const endpointAfter = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;
+    const incarnationAfter = atomicsLoad(cells, base + SLOT_INCARNATION) >>> 0;
     if (
       genAfter === snapshot.generation &&
       descAfter === snapshot.descId &&
-      endpointAfter === snapshot.endpointId
+      endpointAfter === snapshot.endpointId &&
+      incarnationAfter === snapshot.slotIncarnation
     ) {
       return snapshot;
     }
@@ -347,8 +371,49 @@ interface PinWaitGroup {
  */
 export class PinWordRegistry {
   private readonly lanes = new Map<number, LanePinBinding>();
+  private readonly tables = new Map<number, Int32Array>();
   private readonly waiters = new Map<number, PinWaitGroup>();
   private nextProbeSentinel = -1;
+
+  /**
+   * Register a shared Page-private pin table (`Int32Array` of pin words) keyed by `tableId`.
+   * Every non-zero word in the table keeps its `slotDescId` pinned until cleared or unregistered.
+   */
+  registerTable(tableId: number, pinWords: Int32Array): void {
+    if (!numberIsInteger(tableId) || tableId <= 0) {
+      throw new NativeRangeError(`Pin table id ${tableId} must be a positive integer`);
+    }
+    if (this.tables.has(tableId)) {
+      throw new NativeRangeError(`Pin table ${tableId} is already registered`);
+    }
+    if (typedArrayLength(pinWords) < 1) {
+      throw new NativeRangeError("Pin table must contain at least one word");
+    }
+    this.tables.set(tableId, pinWords);
+  }
+
+  /**
+   * Deregister `tableId`, clear every residual word, drop the kernel's `Int32Array` reference,
+   * and wake any closers blocked on pins from this table. Idempotent for unknown ids.
+   */
+  unregisterTable(tableId: number): void {
+    const table = this.tables.get(tableId);
+    if (!table) return;
+    this.tables.delete(tableId);
+    const len = typedArrayLength(table);
+    let clearedAny = false;
+    for (let i = 0; i < len; i++) {
+      if (atomicsExchange(table, i, 0) !== 0) clearedAny = true;
+    }
+    if (clearedAny || this.waiters.size > 0) this.notifyReleased();
+  }
+
+  /** Deregister all registered pin tables during kernel shutdown. */
+  unregisterAllTables(): void {
+    for (const tableId of Array.from(this.tables.keys())) {
+      this.unregisterTable(tableId);
+    }
+  }
 
   register(laneId: number, pinWords: Int32Array, pinIndex: number): () => void {
     if (!numberIsInteger(pinIndex) || pinIndex < 0 || pinIndex >= typedArrayLength(pinWords)) {
@@ -428,6 +493,12 @@ export class PinWordRegistry {
     for (const lane of this.lanes.values()) {
       if (atomicsLoad(lane.pinWords, lane.pinIndex) === descId) {
         return true;
+      }
+    }
+    for (const table of this.tables.values()) {
+      const len = typedArrayLength(table);
+      for (let i = 0; i < len; i++) {
+        if (atomicsLoad(table, i) === descId) return true;
       }
     }
     return false;

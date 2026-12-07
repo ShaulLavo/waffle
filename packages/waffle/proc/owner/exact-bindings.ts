@@ -86,6 +86,7 @@ export interface ExactExecPlan {
 interface SimulatedSlot {
   readonly sourceIndex: number | undefined;
   readonly isVfs: boolean;
+  readonly isKernelBacked: boolean;
   cloexec: boolean;
 }
 
@@ -94,6 +95,7 @@ function applySimulatedAction(table: Map<number, SimulatedSlot>, action: StageFi
     mapSet(table, action.targetFd, {
       sourceIndex: undefined,
       isVfs: true,
+      isKernelBacked: true,
       cloexec: action.cloexec,
     });
     return true;
@@ -121,6 +123,7 @@ function applySimulatedAction(table: Map<number, SimulatedSlot>, action: StageFi
     mapSet(table, action.newFd, {
       sourceIndex: src.sourceIndex,
       isVfs: src.isVfs,
+      isKernelBacked: src.isKernelBacked,
       cloexec: false,
     });
     return true;
@@ -140,9 +143,12 @@ function survivingNonVfsSources(
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
     const kind = entry.descriptor.resource.kind;
+    const isVfs = kind === "file" || kind === "directory";
+    const isKernelSocket = kind === "socket" && descriptorKernelFd(entry.descriptor) !== undefined;
     mapSet(table, entry.fd, {
       sourceIndex: index,
-      isVfs: kind === "file" || kind === "directory",
+      isVfs,
+      isKernelBacked: isVfs || isKernelSocket,
       cloexec: entry.cloexec,
     });
   }
@@ -152,7 +158,7 @@ function survivingNonVfsSources(
   }
   const surviving = new SetConstructor<number>();
   mapForEach(table, (slot) => {
-    if (!slot.cloexec && slot.sourceIndex !== undefined && !slot.isVfs) {
+    if (!slot.cloexec && slot.sourceIndex !== undefined && !slot.isKernelBacked) {
       setAdd(surviving, slot.sourceIndex);
     }
   });
@@ -240,14 +246,20 @@ export function exportExactSpawnBindings(
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
     const kind = entry.descriptor.resource.kind;
+    const isKernelSocket = kind === "socket" && descriptorKernelFd(entry.descriptor) !== undefined;
     let reference: number;
-    if (kind === "socket") {
+    if (kind === "socket" && !isKernelSocket) {
       if (socketRef === undefined) {
         socketRef = resources.length;
         arrayAppend(resources, createUntransferableToken("socket"));
       }
       reference = socketRef;
-    } else if (kind !== "file" && kind !== "directory" && !setHas(survivingNonVfs, index)) {
+    } else if (
+      kind !== "file" &&
+      kind !== "directory" &&
+      !isKernelSocket &&
+      !setHas(survivingNonVfs, index)
+    ) {
       if (droppedRef === undefined) {
         droppedRef = resources.length;
         arrayAppend(resources, createUntransferableToken("dropped"));
@@ -280,7 +292,10 @@ export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
     if (entry.cloexec) continue;
-    if (entry.descriptor.resource.kind === "socket") {
+    if (
+      entry.descriptor.resource.kind === "socket" &&
+      descriptorKernelFd(entry.descriptor) === undefined
+    ) {
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
     }
     mapSet(table, entry.fd, entry.descriptor);

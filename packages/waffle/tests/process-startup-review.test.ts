@@ -1,5 +1,5 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   bootstrap,
@@ -35,7 +35,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 test("the shared VFS fixture starts its native Worker under a guest Worker mock", () => {
   const fixture = JSON.stringify(new URL("./vfs-test-fs.ts", import.meta.url).href);

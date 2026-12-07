@@ -5,9 +5,9 @@ import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { VfsEngine } from "../engine.js";
-import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
+import type { LastRefDrop } from "../kernel/ofd.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { PinWordRegistry } from "../kernel/slot-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
@@ -37,7 +37,6 @@ import {
   type ExecutableCwdContext,
   type FileIdentity,
   type MountInfo,
-  type PathStat,
   type RootOptions,
   type VolumeId,
   type WatchBatch,
@@ -66,11 +65,10 @@ import {
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
 import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
-import { lookupPath, readlinkPath } from "./path-metadata.js";
+import { lookupPath, readlinkPath, resolvePath } from "./path-metadata.js";
 import { mainThreadGrace } from "./main-thread-grace.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
-  type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
@@ -81,6 +79,7 @@ import {
   type RemoteValue,
 } from "./protocol.js";
 import { RemoteObjectTable } from "./remote-objects.js";
+import { SocketReservationTracker } from "./socket-reservations.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
 import {
   WorkspaceTakeover,
@@ -162,6 +161,7 @@ export class VfsKernelWorkerHost {
   private readonly processTable: KernelProcessTable;
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
+  private readonly socketReservations: SocketReservationTracker;
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
   private readonly mountedDisks: MountedDiskHandle[] = [];
   /** Unmounted volumes a detached reference still holds, each with the retirement closing it. */
@@ -210,7 +210,25 @@ export class VfsKernelWorkerHost {
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
     this.pinRegistry = new PinWordRegistry();
-    this.processTable = new KernelProcessTable(this.engine, { pinRegistry: this.pinRegistry });
+    const onLastFdClosed = (drop: LastRefDrop) => {
+      if (this.disposed) return;
+      this.emitEvent?.({ type: "last-fd-closed", drop });
+    };
+    const onLastRef = (drop: LastRefDrop) => {
+      if (this.disposed) return;
+      this.emitEvent?.({ type: "last-ref-drop", drop });
+    };
+    this.processTable = new KernelProcessTable(this.engine, {
+      pinRegistry: this.pinRegistry,
+      onLastFdClosed,
+      onLastRef,
+    });
+    this.socketReservations = new SocketReservationTracker({
+      processTable: this.processTable,
+      pinRegistry: this.pinRegistry,
+      onLastFdClosed,
+      onLastRef,
+    });
     this.dispatcher = new VfsKernelDispatcher(this.engine, this.supervisor, {
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
@@ -327,7 +345,7 @@ export class VfsKernelWorkerHost {
       await this.joinAdmitted();
       return { response: { id: req.id, ok: true } };
     }
-    const result = await this.dispatchSpecRequest(req);
+    const result = (await this.dispatchSpecRequest(req)) ?? this.socketReservations.dispatch(req);
     if (result) return result;
     return this.dispatchHostRequest(req);
   }
@@ -464,7 +482,7 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true, result: target } };
       }
       case "resolvePath": {
-        const resolved = await this.resolvePath(req.path);
+        const resolved = await resolvePath(this.engine, req.path);
         return { response: { id: req.id, ok: true, result: resolved } };
       }
       case "resolveExecutable": {
@@ -1511,32 +1529,6 @@ export class VfsKernelWorkerHost {
     await this.rmdirPath(path);
   }
 
-  /**
-   * Walk an absolute path as POSIX does (`..` after a missing or non-directory component fails)
-   * and name it canonically: intermediate symlinks resolve, a final symlink does not.
-   */
-  private async resolvePath(path: string): Promise<HostResolvedPath | undefined> {
-    if (!path.startsWith("/"))
-      throw new VfsErrnoError(Errno.EINVAL, "Path resolution requires an absolute path");
-    let stat: PathStat;
-    try {
-      stat = await this.engine.statPath(encodeBytePath(path), { follow: false });
-    } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
-      throw err;
-    }
-    const canonical = async (raw: string) =>
-      decodePathBytes(await realpathAt(this.engine, encodeBytePath(raw)));
-    if (stat.kind === "directory") return { path: await canonical(path), kind: "dir" };
-    // A non-directory leaf is a real name: no trailing slash, `.` or `..` survived the walk.
-    const slash = path.lastIndexOf("/");
-    const parent = await canonical(path.slice(0, slash) || "/");
-    const resolved = `${parent === "/" ? "" : parent}/${path.slice(slash + 1)}`;
-    if (stat.kind === "symlink")
-      return { path: resolved, kind: "symlink", target: await readlinkPath(this.engine, resolved) };
-    return { path: resolved, kind: stat.kind === "socket" ? "socket" : "file" };
-  }
-
   private async symlinkPath(target: string, path: string): Promise<void> {
     const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
     try {
@@ -1645,6 +1637,7 @@ export class VfsKernelWorkerHost {
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());
     await attempt(() => this.socketScopes.closeAll());
+    this.socketReservations.dispose();
     await attempt(() => this.dispatcher.close());
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());

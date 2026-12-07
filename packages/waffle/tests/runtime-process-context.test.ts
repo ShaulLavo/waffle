@@ -67,7 +67,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 let runtime: Runtime | undefined;
 let ports: MessagePort[];
 let requests: RuntimeWorkerRequest[];

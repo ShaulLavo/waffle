@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, relative } from "node:path";
@@ -10,7 +10,7 @@ import { CommandCleanupError } from "../scripts/owned-command.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts";
 
-useGlobalWorkerRestore();
+useGlobalWorkerRestore(afterEach);
 
 const modes: ExecIntegrationMode[] = [
   "replace",

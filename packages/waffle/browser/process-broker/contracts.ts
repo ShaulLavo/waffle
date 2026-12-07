@@ -76,6 +76,7 @@ export interface ProcessFilesystem {
     source: FilesystemIdentity,
     keptFds: readonly number[],
     cwd?: string,
+    keptIncarnations?: readonly number[],
   ): Promise<StagedSuccessor>;
   /**
    * Initialize an adopted root process's kernel working directory before its guest runs.
