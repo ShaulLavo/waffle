@@ -8,6 +8,7 @@ import {
   EIO,
   ENOENT,
   ENOSPC,
+  ENOTCAPABLE,
   ENOTDIR,
   ENOTTY,
   ENXIO,
@@ -860,6 +861,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       expect(cttyReply.result).toBe(0);
       const ctty = decodeTtyEndpointReply(cttyReply.payload);
       expect(ctty.role).toBe("slave");
+      expect(ctty.viaCtty).toBe(true);
       expect(ctty.slot).toBe(master.slot);
       expect(ctty.generation).toBe(master.generation);
 
@@ -2026,6 +2028,125 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     bytes[5001] = 0x04; // ^D EOF on TTY
     expect(abi.imports.write!(masterFd, 5001, 1)).toBe(1);
     expect(abi.imports.poll!(4096, 3, 0, 4608)).toBe(3);
+
+    descriptors.dispose();
+    controller.dispose();
+  });
+
+  test("openSlaveBySlot enforces POSIX uid/gid/groups/mode permissions and TIOCGPTPEER honors RDONLY/WRONLY rights", () => {
+    const { tableBuf, controller } = makeController();
+    const owner = makeCaller({
+      imageKey: 1,
+      pid: 100,
+      logicalPid: 100,
+      pgid: 100,
+      sid: 100,
+      uid: 1000,
+      gid: 1000,
+    });
+    const grp = makeCaller({
+      imageKey: 2,
+      pid: 101,
+      logicalPid: 101,
+      pgid: 101,
+      sid: 101,
+      uid: 2000,
+      gid: 1000,
+    });
+    const suppGrp = makeCaller({
+      imageKey: 3,
+      pid: 102,
+      logicalPid: 102,
+      pgid: 102,
+      sid: 102,
+      uid: 2001,
+      gid: 2001,
+      groups: [1000],
+    });
+    const other = makeCaller({
+      imageKey: 4,
+      pid: 103,
+      logicalPid: 103,
+      pgid: 103,
+      sid: 103,
+      uid: 3000,
+      gid: 3000,
+    });
+    const root = makeCaller({
+      imageKey: 5,
+      pid: 104,
+      logicalPid: 104,
+      pgid: 104,
+      sid: 104,
+      uid: 0,
+      gid: 0,
+    });
+
+    const m = controller.openPtmx(owner, 0);
+    controller.ioctl(owner, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+
+    // Owner (0620) can open RDWR; group & supplementary group can open WRONLY only; other denied; root allowed.
+    expect(controller.openSlaveBySlot(owner, m.slot, m.generation, TtyOpenFlag.NOCTTY).role).toBe(
+      "slave",
+    );
+    expect(() => controller.openSlaveBySlot(grp, m.slot, m.generation, TtyOpenFlag.NOCTTY)).toThrow(
+      ProcessError,
+    );
+    expect(() =>
+      controller.openSlaveBySlot(
+        grp,
+        m.slot,
+        m.generation,
+        TtyOpenFlag.NOCTTY | TtyOpenFlag.RDONLY,
+      ),
+    ).toThrow(ProcessError);
+    expect(
+      controller.openSlaveBySlot(grp, m.slot, m.generation, TtyOpenFlag.NOCTTY | TtyOpenFlag.WRONLY)
+        .role,
+    ).toBe("slave");
+    expect(
+      controller.openSlaveBySlot(
+        suppGrp,
+        m.slot,
+        m.generation,
+        TtyOpenFlag.NOCTTY | TtyOpenFlag.WRONLY,
+      ).role,
+    ).toBe("slave");
+    expect(() =>
+      controller.openSlaveBySlot(
+        other,
+        m.slot,
+        m.generation,
+        TtyOpenFlag.NOCTTY | TtyOpenFlag.WRONLY,
+      ),
+    ).toThrow(ProcessError);
+    expect(controller.openSlaveBySlot(root, m.slot, m.generation, TtyOpenFlag.NOCTTY).role).toBe(
+      "slave",
+    );
+
+    // ProcessABI TIOCGPTPEER with RDONLY strips WRITE right; WRONLY strips READ right.
+    const { abi, memory, descriptors } = createDirectAbi(controller, tableBuf, owner);
+    const view = new DataView(memory.buffer);
+    expect(abi.imports.tty_openpt!(0, 1024)).toBe(0);
+    const mFd = view.getUint32(1024, true);
+    view.setInt32(1032, 0, true);
+    expect(abi.imports.tty_ioctl!(mFd, TtyIoctl.TIOCSPTLCK, 1032)).toBe(0);
+
+    const roFd = abi.imports.tty_ioctl!(
+      mFd,
+      TtyIoctl.TIOCGPTPEER,
+      TtyOpenFlag.NOCTTY | TtyOpenFlag.RDONLY,
+    );
+    expect(roFd).toBeGreaterThanOrEqual(0);
+    expect(abi.imports.write!(roFd, 2048, 1)).toBe(-ENOTCAPABLE);
+
+    const woFd = abi.imports.tty_ioctl!(
+      mFd,
+      TtyIoctl.TIOCGPTPEER,
+      TtyOpenFlag.NOCTTY | TtyOpenFlag.WRONLY,
+    );
+    expect(woFd).toBeGreaterThanOrEqual(0);
+    expect(abi.imports.read!(woFd, 2048, 1)).toBe(-ENOTCAPABLE);
 
     descriptors.dispose();
     controller.dispose();

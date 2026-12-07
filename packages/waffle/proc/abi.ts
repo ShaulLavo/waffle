@@ -764,9 +764,14 @@ export class ProcessABI {
     return err === 0 ? 0 : -err;
   }
   private installTtyDescriptor(endpoint: TtyEndpoint, flags: number): number {
+    let rightsBase = PTY_RIGHTS;
+    const rdonly = (flags & TtyOpenFlag.RDONLY) !== 0;
+    const wronly = (flags & TtyOpenFlag.WRONLY) !== 0;
+    if (rdonly && !wronly) rightsBase &= ~WRITE;
+    else if (wronly && !rdonly) rightsBase &= ~READ;
     try {
       return this.options.descriptors.add(describeResource(endpoint), {
-        rightsBase: PTY_RIGHTS,
+        rightsBase,
         rightsInheriting: 0n,
         cloexec: (flags & TtyOpenFlag.CLOEXEC) !== 0,
       });

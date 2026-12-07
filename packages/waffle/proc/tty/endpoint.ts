@@ -30,7 +30,7 @@ const TTY_WRITE_HEADER_BYTES = 11;
 /** Maximum payload bytes per single owner-lane TTY write frame (frame cap minus 11-byte header). */
 export const TTY_WRITE_MAX_BYTES = TTY_FRAME_MAX_BYTES - TTY_WRITE_HEADER_BYTES;
 const DEVFS_PTMX_INO = 5;
-const PTS_INO_GEN_STRIDE = 0x1_0000_0000;
+const DEVFS_TTY_INO = 7;
 
 export const TtyOwnerRequestKind = objectFreeze({
   TTY_OPENPT: 7,
@@ -256,6 +256,7 @@ export class TtyEndpoint implements Stream {
     private readonly transport: TtyEndpointTransport,
     fdflagsBuffer?: SharedArrayBuffer,
     initialFdflags = 0,
+    readonly viaCtty = false,
   ) {
     this.notification = transport.table.notificationCell(slot, role);
     this.fdflagsBuffer = fdflagsBuffer ?? allocateTtyFdflags(initialFdflags);
@@ -286,6 +287,7 @@ export class TtyEndpoint implements Stream {
       return {
         kind: "file",
         ino: DEVFS_PTMX_INO,
+        ino64: BigInt(DEVFS_PTMX_INO),
         nlink: 1,
         size: 0,
         atime: 0n,
@@ -297,11 +299,29 @@ export class TtyEndpoint implements Stream {
         ttyDevice: { kind: "ptmx" },
       };
     }
+    if (this.viaCtty) {
+      return {
+        kind: "file",
+        ino: DEVFS_TTY_INO,
+        ino64: BigInt(DEVFS_TTY_INO),
+        nlink: 1,
+        size: 0,
+        atime: 0n,
+        mtime: 0n,
+        ctime: 0n,
+        mode: 0o666,
+        uid: 0,
+        gid: 0,
+        ttyDevice: { kind: "tty" },
+      };
+    }
     const snap = this.transport.table.readSlot(this.slot);
     const matched = snap.live && snap.generation === this.generation;
+    const ino64 = (BigInt(this.generation) << 32n) | BigInt(this.slot);
     return {
       kind: "file",
-      ino: this.generation * PTS_INO_GEN_STRIDE + this.slot,
+      ino: Number(ino64),
+      ino64,
       nlink: 1,
       size: 0,
       atime: 0n,
@@ -404,6 +424,7 @@ export interface DecodedTtyEndpoint {
   readonly generation: number;
   readonly endpointId: number;
   readonly role: TtyRole;
+  readonly viaCtty?: boolean;
 }
 
 export function decodeTtyEndpointReply(payload: Uint8Array): DecodedTtyEndpoint {
@@ -418,8 +439,15 @@ export function decodeTtyEndpointReply(payload: Uint8Array): DecodedTtyEndpoint 
   const generation = dataViewGetUint32(view, 4, true);
   const endpointId = dataViewGetUint32(view, 8, true);
   const roleWord = dataViewGetUint32(view, 12, true);
-  if (roleWord !== 0 && roleWord !== 1) throw new ProcessError(EINVAL, "invalid TTY role reply");
-  return { slot, generation, endpointId, role: roleWord === 0 ? "master" : "slave" };
+  if (roleWord !== 0 && roleWord !== 1 && roleWord !== 3)
+    throw new ProcessError(EINVAL, "invalid TTY role reply");
+  return {
+    slot,
+    generation,
+    endpointId,
+    role: roleWord === 0 ? "master" : "slave",
+    ...(roleWord === 3 ? { viaCtty: true } : {}),
+  };
 }
 
 export interface OwnerTtyRequestReply {
@@ -494,6 +522,7 @@ export function createOwnerTtyTransport(
         transport,
         cell,
         initial,
+        info.viaCtty === true,
       );
     },
     openpt(flags) {

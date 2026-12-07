@@ -215,6 +215,23 @@ int main(int argc, char **argv) {
   CHECK((fcntl(s3_peer, F_GETFL) & O_NONBLOCK) != 0);
   CHECK(read(s3_peer, &ch, 1) == -1 && errno == EAGAIN);
 
+  // TIOCGPTPEER access-mode enforcement: O_RDONLY blocks write, O_WRONLY blocks read,
+  // and missing/unsupported access bits fail EINVAL.
+  CHECK(ioctl(m3, TIOCGPTPEER, 0) == -1 && errno == EINVAL);
+  CHECK(ioctl(m3, TIOCGPTPEER, O_EXEC) == -1 && errno == EINVAL);
+  int s3_ro = ioctl(m3, TIOCGPTPEER, O_RDONLY | O_NOCTTY | O_NONBLOCK);
+  CHECK(s3_ro >= 0);
+  CHECK(write(s3_ro, "x", 1) == -1 && errno == EBADF);
+  CHECK(read(s3_ro, &ch, 1) == -1 && errno == EAGAIN);
+  int s3_wo = ioctl(m3, TIOCGPTPEER, O_WRONLY | O_NOCTTY | O_NONBLOCK);
+  CHECK(s3_wo >= 0);
+  CHECK(read(s3_wo, &ch, 1) == -1 && errno == EBADF);
+  CHECK(write(s3_wo, "w", 1) == 1);
+  char echo_w[4] = {0};
+  CHECK(read(m3, echo_w, sizeof echo_w) == 1 && echo_w[0] == 'w');
+  close(s3_ro);
+  close(s3_wo);
+
   // 4. Session leader: /dev/tty without ctty -> ENXIO; O_NOCTTY rooted & dirfd-relative;
   //    ctty acquisition -> /dev/tty + symlink to /dev/tty.
   pid_t sid = setsid();
@@ -237,7 +254,11 @@ int main(int argc, char **argv) {
   int tty_fd = open("/dev/tty", O_RDWR);
   CHECK(tty_fd >= 0);
   CHECK(isatty(tty_fd) == 1);
-  CHECK(ttyname_r(tty_fd, ok_buf, sizeof ok_buf) == 0 && strcmp(ok_buf, "/dev/pts/2") == 0);
+  struct stat tty_path_st, tty_fd_st;
+  CHECK(stat("/dev/tty", &tty_path_st) == 0 && fstat(tty_fd, &tty_fd_st) == 0);
+  CHECK(S_ISCHR(tty_path_st.st_mode) && S_ISCHR(tty_fd_st.st_mode));
+  CHECK(tty_path_st.st_ino == tty_fd_st.st_ino);
+  CHECK(ttyname_r(tty_fd, ok_buf, sizeof ok_buf) == 0 && strcmp(ok_buf, "/dev/tty") == 0);
   CHECK(tcgetsid(tty_fd) == sid);
   CHECK(tcgetpgrp(tty_fd) == sid);
 

@@ -40,8 +40,15 @@ export const TtyOpenFlag = objectFreeze({
   CLOEXEC: 1,
   NONBLOCK: 2,
   NOCTTY: 4,
+  RDONLY: 8,
+  WRONLY: 16,
 });
-export const TTY_OPEN_FLAGS_MASK = TtyOpenFlag.CLOEXEC | TtyOpenFlag.NONBLOCK | TtyOpenFlag.NOCTTY;
+export const TTY_OPEN_FLAGS_MASK =
+  TtyOpenFlag.CLOEXEC |
+  TtyOpenFlag.NONBLOCK |
+  TtyOpenFlag.NOCTTY |
+  TtyOpenFlag.RDONLY |
+  TtyOpenFlag.WRONLY;
 
 /** Linux generic `c_iflag` bits. */
 export const TermiosIFlag = objectFreeze({

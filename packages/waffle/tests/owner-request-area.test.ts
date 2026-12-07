@@ -276,6 +276,8 @@ describe("owner request codec", () => {
       "TTY_WRITE",
       "TTY_IOCTL",
       "TTY_CLOSE",
+      "TTY_OPEN_SLAVE",
+      "TTY_OPEN_CTTY",
     ]);
 
     const spawnBytes = encodeOwnerRequest(body());

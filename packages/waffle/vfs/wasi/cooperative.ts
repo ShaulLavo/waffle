@@ -394,6 +394,8 @@ class CooperativeWalk {
     if (stat.kind === "symlink") return this.stepFinalSymlink(resolved.node, resolved);
     if (this.trailing() && stat.kind !== "directory") return 54;
     if (this.options.expectedAlias !== null) return 76;
+    const ttyLease = ttyDeviceLease(stat, this.trailing());
+    if (ttyLease !== undefined) return ttyLease;
     return retainInode(this.fs, resolved, this.trailing());
   }
 

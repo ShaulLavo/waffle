@@ -18,6 +18,7 @@ import {
 } from "../filesystem.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
+  RIGHT_FD_READ,
   RIGHT_FD_WRITE,
   RIGHT_PATH_CREATE_FILE,
   RIGHT_PATH_FILESTAT_GET,
@@ -115,6 +116,16 @@ function relativeVirtualMachineId(state: WasiState, handle: FileHandle): string 
 
 const TTY_OPEN_NONBLOCK = 2;
 const TTY_OPEN_NOCTTY = 4;
+const TTY_OPEN_RDONLY = 8;
+const TTY_OPEN_WRONLY = 16;
+
+function ttyOpenAccessMode(base: bigint): { readonly amode: number; readonly accessFlags: number } {
+  const wantRead = (base & RIGHT_FD_READ) !== 0n;
+  const wantWrite = (base & RIGHT_FD_WRITE) !== 0n;
+  if (wantRead && wantWrite) return { amode: 6, accessFlags: 0 };
+  if (wantWrite) return { amode: 2, accessFlags: TTY_OPEN_WRONLY };
+  return { amode: 4, accessFlags: TTY_OPEN_RDONLY };
+}
 
 /**
  * Single device-open boundary for devfs TTY identities (`ptmx`, `tty`, `pts`).
@@ -123,6 +134,9 @@ const TTY_OPEN_NOCTTY = 4;
  */
 function openTtyDevice(
   state: WasiState,
+  handle: FileHandle,
+  name: string,
+  follow: boolean,
   device: TtyDeviceIdentity,
   oflags: number,
   fdflags: number,
@@ -138,8 +152,15 @@ function openTtyDevice(
   if ((oflags & ~15) !== 0) return EINVAL;
   const opener = state.openTtyDevice ?? state.opts.openTtyDevice;
   if (!opener) return ENOSYS;
+  const { amode, accessFlags } = ttyOpenAccessMode(base);
+  const access = state.opts.fs.access;
+  if (access) {
+    const checked = access.call(state.opts.fs, handle, name, amode, follow, wasiRooted(state));
+    if (checked.errno !== SUCCESS) return checked.errno;
+  }
   // Defer controlling-terminal acquisition until descriptor install and guest fdOut write succeed.
-  const openFlags = ((fdflags & FDFLAG_NONBLOCK) !== 0 ? TTY_OPEN_NONBLOCK : 0) | TTY_OPEN_NOCTTY;
+  const openFlags =
+    ((fdflags & FDFLAG_NONBLOCK) !== 0 ? TTY_OPEN_NONBLOCK : 0) | TTY_OPEN_NOCTTY | accessFlags;
   const opened = opener(device, openFlags);
   if (typeof opened === "number") return opened;
   let fd: number | undefined;
@@ -586,6 +607,9 @@ function openResolvedPath(
     if ("ttyDevice" in alias) {
       return openTtyDevice(
         state,
+        handle,
+        name,
+        follow,
         alias.ttyDevice,
         oflags,
         fdflags,
@@ -627,6 +651,9 @@ function openResolvedPath(
   if (stat?.ttyDevice !== undefined) {
     return openTtyDevice(
       state,
+      handle,
+      name,
+      follow,
       stat.ttyDevice,
       oflags,
       fdflags,

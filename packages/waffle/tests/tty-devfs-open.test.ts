@@ -25,7 +25,7 @@ import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { ProcessError } from "../proc/types.js";
 import { TtyController, type TtyCaller } from "../proc/tty/controller.js";
 import { createOwnerTtyTransport, type TtyEndpoint } from "../proc/tty/endpoint.js";
-import { allocateTtyTable, TtyIoctl, TtyTableView } from "../proc/tty/table.js";
+import { allocateTtyTable, TtyIoctl, TtyTableView, TtyTableWriter } from "../proc/tty/table.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import { TestVfs } from "./vfs-test-fs.js";
 
@@ -117,6 +117,8 @@ function createDirectTtyOpener(
         info.role,
         transport,
         wrapped.fdflagsBuffer,
+        0,
+        info.viaCtty === true,
       );
     },
   };
@@ -443,6 +445,14 @@ describe("devfs TTY device-open boundary", () => {
       expect(ttyP1.err).toBe(SUCCESS);
       expect(ttyMode.err).toBe(SUCCESS);
       expect(ttyCoop.err).toBe(SUCCESS);
+      // stat("/dev/tty") and fstat(open("/dev/tty")) agree on inode (7) and mode (0666).
+      const ttyPathStat = h.pathStat("dev/tty");
+      const ttyFdStat = h.fdStat(ttyP1.fd);
+      expect(ttyPathStat.err).toBe(SUCCESS);
+      expect(ttyFdStat.err).toBe(SUCCESS);
+      expect(ttyFdStat.filetype).toBe(FT_CHAR);
+      expect(ttyFdStat.ino).toBe(ttyPathStat.ino);
+      expect(ttyFdStat.ino).toBe(7n);
       expect(h.writeFd(ttyCoop.fd, "via-tty").err).toBe(SUCCESS);
       expect(h.readFd(m.fd).text).toContain("via-tty");
 
@@ -506,6 +516,99 @@ describe("devfs TTY device-open boundary", () => {
       ]) {
         expect(h.p1Call("fd_close", fd)).toBe(SUCCESS);
       }
+    } finally {
+      h.close();
+    }
+  });
+
+  test("device-open permissions enforce mode/uid/gid across all 3 open paths and preserve 64-bit high-generation inodes", () => {
+    const h = createHarness(makeCaller({ uid: 1000, gid: 1000 }));
+    try {
+      // Master owned by uid 2000, gid 1000 (mode 0620 -> group write-only, no group read).
+      const otherOwner = makeCaller({
+        imageKey: 2,
+        pid: 20,
+        logicalPid: 20,
+        pgid: 20,
+        sid: 20,
+        uid: 2000,
+        gid: 1000,
+      });
+      const foreignMaster = h.controller.openPtmx(otherOwner, 0);
+      h.controller.ioctl(
+        otherOwner,
+        foreignMaster.endpointId,
+        TtyIoctl.TIOCSPTLCK,
+        0,
+        new Uint8Array(0),
+      );
+
+      // Caller (uid 1000, gid 1000) has group write-only (0620): RDWR and RDONLY fail EACCES on all 3 paths!
+      expect(h.openP1("dev/pts/0", { rights: RIGHT_FD_READ | RIGHT_FD_WRITE }).err).toBe(EACCES);
+      expect(h.openMode("dev/pts/0", { rights: RIGHT_FD_READ | RIGHT_FD_WRITE }).err).toBe(EACCES);
+      expect(h.openCoop("dev/pts/0", { rights: RIGHT_FD_READ | RIGHT_FD_WRITE }).err).toBe(EACCES);
+      expect(h.openP1("dev/pts/0", { rights: RIGHT_FD_READ }).err).toBe(EACCES);
+      expect(h.openMode("dev/pts/0", { rights: RIGHT_FD_READ }).err).toBe(EACCES);
+      expect(h.openCoop("dev/pts/0", { rights: RIGHT_FD_READ }).err).toBe(EACCES);
+
+      // Same-group WRONLY succeeds on all 3 paths!
+      const wP1 = h.openP1("dev/pts/0", { rights: RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET });
+      const wMode = h.openMode("dev/pts/0", { rights: RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET });
+      const wCoop = h.openCoop("dev/pts/0", { rights: RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET });
+      expect(wP1.err).toBe(SUCCESS);
+      expect(wMode.err).toBe(SUCCESS);
+      expect(wCoop.err).toBe(SUCCESS);
+      expect(h.p1Call("fd_close", wP1.fd)).toBe(SUCCESS);
+      expect(h.p1Call("fd_close", wMode.fd)).toBe(SUCCESS);
+      expect(h.p1Call("fd_close", wCoop.fd)).toBe(SUCCESS);
+
+      // Completely foreign owner (uid 3000, gid 3000, mode 0620): even WRONLY fails EACCES!
+      const stranger = makeCaller({
+        imageKey: 3,
+        pid: 30,
+        logicalPid: 30,
+        pgid: 30,
+        sid: 30,
+        uid: 3000,
+        gid: 3000,
+      });
+      const strangerMaster = h.controller.openPtmx(stranger, 0);
+      h.controller.ioctl(
+        stranger,
+        strangerMaster.endpointId,
+        TtyIoctl.TIOCSPTLCK,
+        0,
+        new Uint8Array(0),
+      );
+      expect(h.openP1("dev/pts/1", { rights: RIGHT_FD_WRITE }).err).toBe(EACCES);
+      expect(h.openMode("dev/pts/1", { rights: RIGHT_FD_WRITE }).err).toBe(EACCES);
+      expect(h.openCoop("dev/pts/1", { rights: RIGHT_FD_WRITE }).err).toBe(EACCES);
+
+      // High-generation (> 2^21) 64-bit inode exactness: low slot bits must not round away!
+      const highGen = 0x0030_0001;
+      const writer = new TtyTableWriter(h.table);
+      writer.publish(5, {
+        live: true,
+        openable: true,
+        locked: false,
+        generation: highGen,
+        uid: 1000,
+        gid: 1000,
+        mode: 0o620,
+        master: { readable: false, writable: true, hangup: false, nbytes: 0 },
+        slave: { readable: false, writable: true, hangup: false, nbytes: 0 },
+      });
+      const expectedIno = (BigInt(highGen) << 32n) | 5n;
+      const hiStat = h.pathStat("dev/pts/5");
+      expect(hiStat.err).toBe(SUCCESS);
+      expect(hiStat.filetype).toBe(FT_CHAR);
+      expect(hiStat.ino).toBe(expectedIno);
+
+      // Verify TtyEndpoint.stat() produces the exact same 64-bit inode at high generation.
+      const hiEndpoint = createOwnerTtyTransport(new TtyTableView(h.table), () => {
+        throw new Error("unused");
+      }).wrapEndpoint({ slot: 5, generation: highGen, endpointId: 99, role: "slave" }, 0);
+      expect(hiEndpoint.stat().ino64).toBe(expectedIno);
     } finally {
       h.close();
     }

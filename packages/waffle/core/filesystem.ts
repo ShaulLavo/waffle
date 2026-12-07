@@ -65,6 +65,8 @@ export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink";
   dev?: number;
   ino: number;
+  /** Exact 64-bit unsigned inode number when `ino` may exceed `Number.MAX_SAFE_INTEGER`. */
+  readonly ino64?: bigint;
   nlink: number;
   size: number;
   atime: FileTime;

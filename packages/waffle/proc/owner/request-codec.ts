@@ -510,7 +510,10 @@ function writeResource(writer: Writer, resource: WireResource): void {
   if (resource.kind !== "tty" || (resource.role !== "master" && resource.role !== "slave"))
     throw malformed();
   writer.u8(RESOURCE_TTY);
-  writer.u8(resource.role === "master" ? 0 : 1);
+  let roleByte = 1;
+  if (resource.role === "master") roleByte = 0;
+  else if (resource.viaCtty) roleByte = 3;
+  writer.u8(roleByte);
   writer.u32(resource.slot);
   writer.u32(resource.generation);
   writer.u32(resource.endpointId);
@@ -545,10 +548,11 @@ function readResource(reader: Reader): WireResource {
   if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
   if (kind !== RESOURCE_TTY) throw malformed();
   const role = reader.u8();
-  if (role > 1) throw malformed();
+  if (role !== 0 && role !== 1 && role !== 3) throw malformed();
   return {
     kind: "tty",
     role: role === 0 ? "master" : "slave",
+    ...(role === 3 ? { viaCtty: true } : {}),
     slot: reader.u32(),
     generation: reader.u32(),
     endpointId: reader.u32(),

@@ -162,6 +162,7 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
     kind: vfsKindToWasiKind(stat.kind),
     dev: Number(stat.dev),
     ino: Number(stat.ino),
+    ino64: stat.ino,
     nlink: Number(stat.nlink),
     size: Number(stat.size),
     blocks,

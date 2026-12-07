@@ -285,7 +285,9 @@ export function sameInode(fs: FileSystem, a: number, b: number): boolean {
   if (a === b) return true;
   const left = fs.stat(a);
   const right = fs.stat(b);
-  return left.ino === right.ino && deviceOf(left) === deviceOf(right);
+  const leftIno = left.ino64 ?? BigInt(left.ino);
+  const rightIno = right.ino64 ?? BigInt(right.ino);
+  return leftIno === rightIno && deviceOf(left) === deviceOf(right);
 }
 
 /** The directories whose entry `name` the virtual namespace replaces. */

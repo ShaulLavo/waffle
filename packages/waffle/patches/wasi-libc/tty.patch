@@ -45,10 +45,10 @@ index c6e9342..2e62068 100644
      errno = error;
      return -1;
 diff --git i/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c w/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
-index 8da1a6b..30257f7 100644
+index 8da1a6b..908c42a 100644
 --- i/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
 +++ w/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
-@@ -9,14 +9,67 @@
+@@ -9,14 +9,76 @@
  #include <wasi/api.h>
  #include <wasi/descriptor_table.h>
  
@@ -72,8 +72,13 @@ index 8da1a6b..30257f7 100644
 +}
 +
 +static int waffle_translate_peer_flags(int oflags, uint32_t *out) {
-+  const int allowed = O_ACCMODE | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
++  const int allowed = O_RDONLY | O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
 +  if ((oflags & ~allowed) != 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  int acc = oflags & (O_RDONLY | O_WRONLY);
++  if (acc == 0) {
 +    errno = EINVAL;
 +    return -1;
 +  }
@@ -84,6 +89,10 @@ index 8da1a6b..30257f7 100644
 +    flags |= __WAFFLE_TTY_OPEN_NONBLOCK;
 +  if ((oflags & O_NOCTTY) != 0)
 +    flags |= __WAFFLE_TTY_OPEN_NOCTTY;
++  if (acc == O_RDONLY)
++    flags |= __WAFFLE_TTY_OPEN_RDONLY;
++  else if (acc == O_WRONLY)
++    flags |= __WAFFLE_TTY_OPEN_WRONLY;
 +  *out = flags;
 +  return 0;
 +}
@@ -119,7 +128,7 @@ index 8da1a6b..30257f7 100644
        // Poll the file descriptor to determine how many bytes can be read.
        __wasi_subscription_t subscriptions[2] = {
            {
-@@ -37,12 +90,6 @@ int ioctl(int fildes, int request, ...) {
+@@ -37,12 +99,6 @@ int ioctl(int fildes, int request, ...) {
          return -1;
        }
  
@@ -132,7 +141,7 @@ index 8da1a6b..30257f7 100644
        // Extract number of bytes for reading from poll results.
        for (size_t i = 0; i < nevents; ++i) {
          __wasi_event_t *event = &events[i];
-@@ -59,14 +106,16 @@ int ioctl(int fildes, int request, ...) {
+@@ -59,14 +115,16 @@ int ioctl(int fildes, int request, ...) {
        // No data available for reading.
        *result = 0;
        return 0;
@@ -150,7 +159,7 @@ index 8da1a6b..30257f7 100644
      case FIONBIO: {
  #if defined(__wasip1__)
        // Obtain the current file descriptor flags.
-@@ -112,6 +161,52 @@ int ioctl(int fildes, int request, ...) {
+@@ -112,6 +170,52 @@ int ioctl(int fildes, int request, ...) {
  # error "Unknown WASI version"
  #endif
      }
@@ -234,10 +243,10 @@ index 94faba0..97d7df7 100644
  // runtime_fs import; a plain link leaves them null and imports nothing new.
 diff --git i/libc-bottom-half/headers/private/wasi/waffle_tty.h w/libc-bottom-half/headers/private/wasi/waffle_tty.h
 new file mode 100644
-index 0000000..af5db7a
+index 0000000..4dab799
 --- /dev/null
 +++ w/libc-bottom-half/headers/private/wasi/waffle_tty.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,32 @@
 +#ifndef __wasi_waffle_tty_h
 +#define __wasi_waffle_tty_h
 +
@@ -251,6 +260,8 @@ index 0000000..af5db7a
 +#define __WAFFLE_TTY_OPEN_CLOEXEC 1u
 +#define __WAFFLE_TTY_OPEN_NONBLOCK 2u
 +#define __WAFFLE_TTY_OPEN_NOCTTY 4u
++#define __WAFFLE_TTY_OPEN_RDONLY 8u
++#define __WAFFLE_TTY_OPEN_WRONLY 16u
 +
 +#ifdef __WAFFLE_TTY_HOOKS_DEFINED
 +#define __WAFFLE_TTY_HOOK
@@ -380,10 +391,10 @@ index 0000000..86208b1
 +#endif
 diff --git i/libc-bottom-half/sources/waffle-tty.c w/libc-bottom-half/sources/waffle-tty.c
 new file mode 100644
-index 0000000..f89de24
+index 0000000..e5bb5d4
 --- /dev/null
 +++ w/libc-bottom-half/sources/waffle-tty.c
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,237 @@
 +#if defined(__wasip1__)
 +// Waffle POSIX TTY & PTY library functions over ioctl and runtime_proc.tty_*.
 +#define _GNU_SOURCE
@@ -421,8 +432,13 @@ index 0000000..f89de24
 +__attribute__((__weak__)) extern pid_t setsid(void);
 +
 +static int translate_openpt_flags(int oflags, uint32_t *out_flags) {
-+  const int allowed = O_ACCMODE | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
++  const int allowed = O_RDONLY | O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
 +  if ((oflags & ~allowed) != 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  int acc = oflags & (O_RDONLY | O_WRONLY);
++  if (acc == 0) {
 +    errno = EINVAL;
 +    return -1;
 +  }
@@ -433,6 +449,10 @@ index 0000000..f89de24
 +    flags |= __WAFFLE_TTY_OPEN_NONBLOCK;
 +  if ((oflags & O_NOCTTY) != 0)
 +    flags |= __WAFFLE_TTY_OPEN_NOCTTY;
++  if (acc == O_RDONLY)
++    flags |= __WAFFLE_TTY_OPEN_RDONLY;
++  else if (acc == O_WRONLY)
++    flags |= __WAFFLE_TTY_OPEN_WRONLY;
 +  *out_flags = flags;
 +  return 0;
 +}
@@ -545,6 +565,10 @@ index 0000000..f89de24
 +      return copy_tty_path(path, buf, len);
 +    }
 +    return ENODEV;
++  }
++  if (ino != 0 && stat("/dev/tty", &cand) == 0 && S_ISCHR(cand.st_mode) &&
++      (uint64_t)cand.st_ino == ino) {
++    return copy_tty_path("/dev/tty", buf, len);
 +  }
 +  if (ino != 0 && stat("/dev/ptmx", &cand) == 0 && S_ISCHR(cand.st_mode) &&
 +      (uint64_t)cand.st_ino == ino) {

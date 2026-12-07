@@ -50,7 +50,8 @@ export function encodeFilestat(
   streamType: number,
 ): void {
   write.u64(ptr, 0n); // dev
-  write.u64Number(ptr + 8, node?.ino ?? 0);
+  if (node?.ino64 !== undefined) write.u64(ptr + 8, node.ino64);
+  else write.u64Number(ptr + 8, node?.ino ?? 0);
   // filetype is one byte, followed by seven padding bytes.
   write.u64Number(ptr + 16, node ? filetype(node) : streamType);
   write.u64Number(ptr + 24, node?.nlink ?? 1);
