@@ -823,8 +823,10 @@ describe("review r621 refusals", () => {
     git(root, ["tag", "-d", tag]);
     const candidate = await buildRelease(options);
     expect(candidate.tagState).toBe("untagged-candidate");
-  }, 60_000);
+  }, 90_000);
+});
 
+describe.concurrent("process lifecycle refusals", () => {
   test("a hung child times out, its process group is retired and staging removed", async () => {
     const root = preparedFixture("hung");
     const { pidFile, script } = hungAcceptance("hung");
@@ -837,7 +839,7 @@ describe("review r621 refusals", () => {
     const pid = await waitForFile(pidFile, 1);
     expect(alive(pid)).toBe(false);
     expect(leftoverWork(options.out)).toEqual([]);
-  }, 60_000);
+  }, 90_000);
 
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     test(`${signal} to the CLI retires its child before removing staging`, async () => {
@@ -857,7 +859,7 @@ describe("review r621 refusals", () => {
       );
       const stderrPromise = new Response(cli.stderr).text();
       try {
-        const pid = await waitForChildFile(pidFile, cli, stderrPromise, 30_000);
+        const pid = await waitForChildFile(pidFile, cli, stderrPromise, 60_000);
         cli.kill(signal);
         expect(await cli.exited).toBe(signal === "SIGTERM" ? 143 : 130);
         expect(await stderrPromise).toContain(`Interrupted by ${signal}`);
@@ -866,6 +868,6 @@ describe("review r621 refusals", () => {
       } finally {
         cli.kill("SIGKILL");
       }
-    }, 60_000);
+    }, 90_000);
   }
 });
