@@ -126,6 +126,31 @@ function withOwnerLaneWatermarks(expected: string[]) {
     }
   return events.sort();
 }
+/**
+ * Each image's request area adds its body region, growable to the 128 KiB request limit, and
+ * the process owner adds its 4-byte doorbell (proc/owner/lane.ts).
+ */
+function withOwnerRequestAreas(expected: string[]) {
+  const made = (purpose: string, descriptor: unknown) =>
+    ["attempt", "success"].map((outcome) =>
+      JSON.stringify({
+        realm: "page-owned-javascript",
+        purpose,
+        constructor: "SharedArrayBuffer",
+        descriptor,
+        outcome,
+      }),
+    );
+  const body = { initial: 8192, maximum: 131072, growable: true };
+  return expected
+    .concat(
+      made("connection", { initial: 4, maximum: 4, growable: false }),
+      made("connection", body),
+      made("group", body),
+      made("guest", body),
+    )
+    .sort();
+}
 /** Each of the two Worker images adds its bootstrap claim word (core/control/bootstrap-claim.ts). */
 function withBootstrapClaims(expected: string[]) {
   const events = expected.slice();
@@ -268,20 +293,22 @@ for (const [mode, agent] of [
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(multiset(current)).toEqual(
-        withOwnerLaneWatermarks(
-          withKernelLanes(
-            withProcessOwner(
-              withPublisherFilesystemWorker(
-                withReusableRegistryCells(
-                  withGroupMemberCells(
-                    withBootstrapClaims(
-                      withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+        withOwnerRequestAreas(
+          withOwnerLaneWatermarks(
+            withKernelLanes(
+              withProcessOwner(
+                withPublisherFilesystemWorker(
+                  withReusableRegistryCells(
+                    withGroupMemberCells(
+                      withBootstrapClaims(
+                        withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                      ),
                     ),
                   ),
                 ),
               ),
+              mode === "fallback",
             ),
-            mode === "fallback",
           ),
         ),
       );

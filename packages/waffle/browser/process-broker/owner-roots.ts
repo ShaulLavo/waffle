@@ -10,10 +10,11 @@ import type {
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import {
+  ownerAttachmentPort,
   workerProcessState,
-  type OwnerSpawnPlan,
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
+import type { OwnerRequestArea } from "../../proc/owner/lane.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
@@ -21,6 +22,11 @@ import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
 import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
 import type { SpawnAttachment } from "../../proc/owner/attachment.js";
+
+/** A page-hosted image's owner channel: its request area, the doorbell and the fault word. */
+type HostOwnerChannel = ProcessOwnerChannel;
+/** A command root's host spawn, published on its image's owner channel. */
+export type HostSpawn = (owner: HostOwnerChannel) => Promise<number>;
 
 /** What the page broker lends the process owner's page half. */
 export interface OwnerRootsHost {
@@ -77,9 +83,14 @@ export class OwnerRoots {
   private readonly sweptRoots = new Set<number>();
   private fenceReported = false;
   /** Runtime-root and command-root images, registered once per root. */
+  /**
+   * Request areas charged when a root was admitted, by root pid, until its image is registered
+   * on them or the root is released.
+   */
+  private readonly areas = new Map<number, OwnerRequestArea>();
   private readonly images = new Map<
     number,
-    { readonly key: number; readonly channel?: ProcessOwnerChannel }
+    { readonly key: number; readonly channel: ProcessOwnerChannel }
   >();
   private failure?: unknown;
   private disposal?: Promise<void>;
@@ -118,6 +129,12 @@ export class OwnerRoots {
         : {}),
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+      allocateGrowable: (initial, maximum) =>
+        options.reservations.buffer("control", {
+          kind: "growable-buffer",
+          initial,
+          maximum: bytes(maximum),
+        }),
       release: (buffer) => options.reservations.release("control", buffer),
       // A private command tree's aliases are covered by the proof that every image unmapped.
       retainAlias: (original, alias) =>
@@ -157,29 +174,17 @@ export class OwnerRoots {
   }
 
   /**
-   * A launch payload's attachment: from the image's join, or for a host spawn from the page
-   * itself. Rejects when the page refuses the payload as a start failure.
+   * A launch payload's attachment, from its image's join. Rejects when the page refuses the
+   * payload as a start failure.
    */
   private async join(payload: OwnerLaunchPayload): Promise<SpawnAttachment | undefined> {
-    if (payload.id === undefined) {
-      const attachment = this.hostAttachment(payload);
-      if (payload.attachment && !attachment)
-        throw new ProcessError(ProcessErrno.INVAL, "host spawn has no attachment");
-      this.host.retainAttachmentBacking(payload.transport, attachment, true);
-      return attachment;
-    }
     const attachment = await this.host.joins.payload(
-      payload.sourceImage!,
+      payload.sourceImage,
       payload.id,
       payload.attachment,
     );
     this.host.retainAttachmentBacking(payload.transport, attachment);
     return attachment;
-  }
-
-  private hostAttachment(payload: OwnerLaunchPayload): SpawnAttachment | undefined {
-    const id = payload.hostRequest;
-    return id === undefined ? undefined : this.host.takeHostAttachment(id);
   }
 
   retryStop(): void {
@@ -195,7 +200,7 @@ export class OwnerRoots {
   async fenceAndSweep(): Promise<void> {
     this.capturePendingSweeps();
     try {
-      await this.host.fenceKernel();
+      await this.host.fenceAuthorityLane();
     } catch (fenceError) {
       if (!this.fenceReported) {
         this.fenceReported = true;
@@ -227,6 +232,36 @@ export class OwnerRoots {
     return promise;
   }
 
+  /**
+   * Admission's first step for a runtime or command root: charge its image's request area
+   * before `install` installs the root. A denied charge throws with nothing installed, and a
+   * failed install returns the area.
+   */
+  reserveArea(pid: number, install: () => void): void {
+    if (this.areas.has(pid)) throw new Error(`Process ${pid} already has a controller`);
+    this.areas.set(pid, this.host.allocateArea());
+    try {
+      install();
+    } catch (error) {
+      this.dropArea(pid);
+      throw error;
+    }
+  }
+
+  /** Return an area no image was registered on. */
+  dropArea(pid: number): void {
+    const area = this.areas.get(pid);
+    this.areas.delete(pid);
+    if (area) this.host.releaseArea(area);
+  }
+
+  private takeArea(pid: number): OwnerRequestArea {
+    const area = this.areas.get(pid);
+    if (!area) throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root");
+    this.areas.delete(pid);
+    return area;
+  }
+
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
@@ -234,12 +269,17 @@ export class OwnerRoots {
     this.templates.set(key, template);
   }
 
-  /** A command root's own image: the page spawns for it with `commandSpawn`. */
+  /**
+   * A command root's own image, on the area its admission charged; the page spawns for it on
+   * that lane with `commandSpawn`. It cannot fail on allocation.
+   */
   registerCommandImage(transport: WorkerProcessTransport): void {
     const root = this.roots.get(transport.pid)!;
-    this.images.set(transport.pid, {
-      key: this.host.registerHostImage(root.key, transport, root.template),
-    });
+    const area = this.takeArea(transport.pid);
+    this.images.set(
+      transport.pid,
+      this.host.registerImage(root.key, transport, root.template, "command", area),
+    );
   }
 
   /** The owner channel of an adopted root's image, registered on first use. */
@@ -249,27 +289,51 @@ export class OwnerRoots {
     const root = this.roots.get(pid);
     if (!root || !transport || existing)
       throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root");
-    const image = this.host.registerImage(root.key, transport, root.template);
+    const image = this.host.registerImage(
+      root.key,
+      transport,
+      root.template,
+      "embedder",
+      this.takeArea(pid),
+    );
     this.images.set(pid, image);
     return image.channel;
   }
 
-  commandSpawn(pid: number, request: OwnerSpawnPlan): Promise<number> {
+  /** A command root's own image channel; its pipe notices go on its attachment port. */
+  /**
+   * A command root's pipe notices. They go on its image's attachment port, as a guest's do,
+   * since a lane publication can overtake any control message.
+   */
+  commandPipeNotice(pid: number): (handle: PipeEndpointHandle) => void {
+    const image = this.images.get(pid);
+    if (!image) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted");
+    const attachments = ownerAttachmentPort(image.channel);
+    return (handle) => attachments.postPipe(handle);
+  }
+
+  /**
+   * A command root's host spawn: `spawn` publishes on the command image's own request area,
+   * as a guest does, and waits on its directory. Rejected at once on an owner fault, disposal
+   * or the image's retirement.
+   */
+  commandSpawn(pid: number, spawn: HostSpawn): Promise<number> {
     const image = this.images.get(pid);
     if (!image)
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
-    return this.host.spawn(image.key, request);
+    return this.host.hostSpawn(image.key, () => spawn(image.channel));
   }
 
   /** A launched guest image of an adopted root's tree, or undefined once the owner faulted. */
   image(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root || this.failure !== undefined) return undefined;
-    return this.host.registerImage(root.key, transport, filesystem, true);
+    return this.host.registerImage(root.key, transport, filesystem, "guest");
   }
 
   /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
   release(pid: number): Promise<boolean> {
+    this.dropArea(pid);
     const root = this.roots.get(pid);
     if (!root) return Promise.resolve(false);
     const image = this.images.get(pid);

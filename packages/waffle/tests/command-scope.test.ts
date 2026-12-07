@@ -24,6 +24,7 @@ import {
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import {
+  commandSpawn,
   emptyModule as executable,
   guestChannel,
   guestRequest as request,
@@ -142,7 +143,7 @@ async function fixture(options: FixtureOptions = {}) {
   const ownerWorker = () => owner.workers[0]!;
   /** A host spawn from the command root, as `runCommand` sends it. */
   async function request_(input = request) {
-    return broker.commandSpawn(root, host.ownerRequest(root.pid, input));
+    return commandSpawn(broker, root, host, input);
   }
   /** Host spawn whose launch payload stays between the owner and the page. */
   async function commit(input = request) {

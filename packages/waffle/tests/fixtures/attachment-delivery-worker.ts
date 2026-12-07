@@ -1,11 +1,12 @@
 import { OwnerAttachmentPort } from "../../proc/owner/attachment.js";
-import { OwnerRequestLane } from "../../proc/owner/lane.js";
+import { OwnerRequestLane, type OwnerRequestArea } from "../../proc/owner/lane.js";
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 
 export interface DeliveryRun {
   readonly port: MessagePort;
-  /** The image's owner request lane: what it counted, as the page's drain reads it. */
-  readonly lane: SharedArrayBuffer;
+  /** The image's owner request area: what it counted, as the page's drain reads it. */
+  readonly area: OwnerRequestArea;
+  readonly doorbell: SharedArrayBuffer;
   /** A word nothing changes, to block on. */
   readonly park: SharedArrayBuffer;
   readonly run: number;
@@ -27,16 +28,16 @@ globalThis.onmessage = ({ data }: MessageEvent<DeliveryRun | "go">) => {
     return;
   }
   const run = armed!;
-  const lane = new OwnerRequestLane(run.lane);
+  const lane = new OwnerRequestLane(run.area, run.doorbell);
   const port = new OwnerAttachmentPort(run.port, () => lane.announce());
-  const id = lane.nextId;
-  if (!run.missing)
-    port.postAttach(id, {
-      entries: [{ kind: "pipe", fdflags: new SharedArrayBuffer(4) }],
-      data: { run: run.run },
-    });
-  lane.markAttached(id);
-  lane.publish();
+  // Publishing marks the attachment posted; a missing run marks it without posting it.
+  lane.publish(new Uint8Array(0), (id) => {
+    if (!run.missing)
+      port.postAttach(id, {
+        entries: [{ kind: "pipe", fdflags: new SharedArrayBuffer(4) }],
+        data: { run: run.run },
+      });
+  });
   port.postPipe({
     id: `pipe-${run.run}`,
     ring: new SharedArrayBuffer(64),

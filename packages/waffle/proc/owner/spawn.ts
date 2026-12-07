@@ -40,7 +40,6 @@ import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-
 import { MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
 import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js";
 import type { OwnerLaneView } from "./lane.js";
-import type { ForwardedSpawnBacking } from "./backing.js";
 import {
   requestNeedsAttachment,
   type CommittedResource,
@@ -73,7 +72,7 @@ export interface OwnerImage {
   readonly caller: CallerContext;
   readonly cgroup?: string;
   readonly commandTransfer?: SharedArrayBuffer;
-  readonly lane?: OwnerLaneView;
+  readonly lane: OwnerLaneView;
   retired: boolean;
 }
 
@@ -103,8 +102,7 @@ export interface OwnerSpawnRequest {
 
 /** Everything the page needs to register or reject the child. It owns the stamp unit. */
 export interface OwnerLaunchPayload {
-  readonly forwardedBacking?: ForwardedSpawnBacking;
-  readonly sourceImage?: number;
+  readonly sourceImage: number;
   readonly root: number;
   /**
    * The child's transport. Its resources are the committed list: reservations and cloned
@@ -112,9 +110,7 @@ export interface OwnerLaunchPayload {
    */
   readonly transport: WorkerProcessTransport;
   /** The image request id this payload commits, for the page's attachment join. */
-  readonly id?: number;
-  /** A host spawn's request id: the page supplies its attachment itself. */
-  readonly hostRequest?: number;
+  readonly id: number;
   /** Whether the request's launch attachment is on the image's attachment port. */
   readonly attachment: boolean;
   readonly request: SpawnRequest;
@@ -138,11 +134,10 @@ export interface OwnerSpawnHost {
 
 export type OwnerSpawnStep = "prepared" | "cloned" | "committed";
 
-/** Which request a payload commits: an image lane's id, or a host spawn's. */
-export type OwnerRequestSource =
-  | { readonly id: number; readonly hostRequest?: never }
-  | { readonly hostRequest: number; readonly id?: never }
-  | { readonly id?: never; readonly hostRequest?: never };
+/** Which request a payload commits: the id its image published on its lane. */
+export interface OwnerRequestSource {
+  readonly id: number;
+}
 
 interface Prepared {
   readonly stamp: DirectoryStampUnit;
@@ -182,7 +177,7 @@ export async function serveSpawn(
   image: OwnerImage,
   raw: unknown,
   host: OwnerSpawnHost,
-  source: OwnerRequestSource = {},
+  source: OwnerRequestSource,
 ): Promise<number> {
   let stamp: DirectoryStampUnit;
   try {
@@ -217,7 +212,7 @@ export async function serveSpawn(
   host.launch({
     root: image.root.key,
     sourceImage: image.key,
-    ...source,
+    id: source.id,
     attachment: prepared.needsAttachment,
     transport,
     request: prepared.request,
@@ -567,6 +562,8 @@ function checkedResource(value: unknown): WireResource {
       return { kind: "machine-id-file", machineId: resource.machineId, fdflags: resource.fdflags };
     case "plain":
       return { kind: "plain", token: resource.token };
+    case "plain-attached":
+      return { kind: "plain-attached" };
     default:
       throw malformed();
   }

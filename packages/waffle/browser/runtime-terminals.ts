@@ -11,6 +11,7 @@ import { guardedStream } from "./guarded-stream.js";
 import { ProcessError } from "../proc/types.js";
 import { PtyEndpoint } from "../proc/pty.js";
 import type { WorkerDescriptorCodec } from "../proc/worker-client.js";
+import { markInlinePlainToken } from "../proc/owner/attachment.js";
 import {
   isInstance,
   isSharedArrayBuffer,
@@ -133,7 +134,10 @@ export function createRuntimeTerminalCodec(
     export(descriptor, pid) {
       const resource = descriptor.resource;
       if (resource.kind === "device" && resource.device === "null")
-        return { kind: "null-device", fdflags: resource.fdflags ?? 0 } satisfies NullDeviceToken;
+        return markInlinePlainToken({
+          kind: "null-device",
+          fdflags: resource.fdflags ?? 0,
+        } satisfies NullDeviceToken);
       if (resource.kind === "device" && resource.device === "machine-id" && resource.virtualFile)
         return {
           kind: "machine-id-file",
@@ -151,8 +155,12 @@ export function createRuntimeTerminalCodec(
       if (target === undefined)
         throw new ProcessError(NOSYS, "terminal has no transferable browser destination");
       if (weakMapHas(pipeDestinations, resource))
-        return { kind: "web-terminal", target, pipe: true } satisfies TerminalToken;
-      return { kind: "web-terminal", target } satisfies TerminalToken;
+        return markInlinePlainToken({
+          kind: "web-terminal",
+          target,
+          pipe: true,
+        } satisfies TerminalToken);
+      return markInlinePlainToken({ kind: "web-terminal", target } satisfies TerminalToken);
     },
     import(value, pid) {
       const nullDevice = nullDeviceToken(value);

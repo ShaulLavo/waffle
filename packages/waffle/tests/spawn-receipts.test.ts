@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js";
 import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
 import { takeDirectoryStampUnit } from "../proc/directory.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
@@ -63,6 +64,8 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     parentCaller: template.caller,
     stamp: takeDirectoryStampUnit(transport.directory),
     attachment: false,
+    sourceImage: 1,
+    id: 1,
   };
   // The owner's reply reached the embedder before the payload reached the page.
   const admitted = receipts.admitted(transport.pid).then(
@@ -228,5 +231,74 @@ test("an early refusal while attaching keeps raw reservations off the transport 
   expect(seenResources).toEqual([plain]);
   expect(bound).toBe(0);
   expect(released).toEqual([reservation]);
+  expect(reports).toEqual([]);
+});
+
+test("duplicate plain-attached receipts with held attachment settle through early refusal and fence", async () => {
+  const reports: unknown[] = [];
+  const joins = new AttachmentJoins({
+    attachPipe: () => "accepted",
+    rootLive: () => true,
+    forward: () => {},
+    announced: () => 0,
+    attached: () => 1,
+    published: () => 1,
+    settlePorts: () => {},
+    report: (error) => void reports.push(error),
+  });
+  const channel = new MessageChannel();
+  joins.open(2, 1, channel.port1);
+  const first = createWorkerProcessTransport({ capacity: 4, pid: 10 });
+  const duplicate = createWorkerProcessTransport({ capacity: 4, pid: 11 });
+  first.resources = [{ kind: "plain-attached" }];
+  duplicate.resources = [{ kind: "plain-attached" }];
+  const receipts = new SpawnReceipts({
+    filesystem: {
+      attachSpawned: async () => ({
+        identity: {},
+        kernelFds: [],
+        publish() {},
+        rollback: async () => {},
+      }),
+      exitSpawned: async () => {},
+    } as never,
+    template: () => ({}) as never,
+    open: () => true,
+    admit: async (_child, _request, receipt) => {
+      await receipt.rollback();
+      throw new Error("refused");
+    },
+    executableName: (_parent, executable) => executable,
+    remembers: () => false,
+    registered: () => false,
+    join: (payload) => joins.payload(payload.sourceImage!, payload.id!, payload.attachment),
+    bindPipe: () => {
+      throw new Error("bind must not run");
+    },
+    releasePipe: () => {},
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
+    report: (error) => void reports.push(error),
+  });
+  const payload = (transport: ReturnType<typeof createWorkerProcessTransport>, vfsPid: number) =>
+    ({
+      root: 1,
+      transport,
+      id: 1,
+      sourceImage: 2,
+      attachment: true,
+      request: guestRequest,
+      vfsPid,
+      cloned: false,
+      parentVfsPid: 1,
+      parentCaller: {} as never,
+      stamp: { directory: new SharedArrayBuffer(64), held: new SharedArrayBuffer(4) },
+    }) as OwnerLaunchPayload;
+  receipts.receive(payload(first, 1001));
+  receipts.receive(payload(duplicate, 1002));
+  joins.releaseAll(new Error("disposed"));
+  await receipts.fence();
+  channel.port2.close();
+  expect(receipts.size).toBe(0);
   expect(reports).toEqual([]);
 });

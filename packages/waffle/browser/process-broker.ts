@@ -56,7 +56,6 @@ import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
   workerProcessState,
-  type OwnerSpawnPlan,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
@@ -68,8 +67,7 @@ import type { OperationDiagnostics } from "./operations/types.js";
 
 import { RootDescendantPreparations } from "./terminal/descendant-preparation.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
-import { OwnerRoots } from "./process-broker/owner-roots.js";
-import type { PipeEndpointHandle } from "../proc/pipes.js";
+import { OwnerRoots, type HostSpawn } from "./process-broker/owner-roots.js";
 
 export type {
   RootDescendantPreparation,
@@ -669,7 +667,7 @@ export class BrowserProcessBroker {
     transport: WorkerProcessTransport,
     options: RuntimeRootOptions,
   ): Promise<void> {
-    this.rootDirectories.adopt(transport, options);
+    this.owners.reserveArea(transport.pid, () => this.rootDirectories.adopt(transport, options));
     this.owners.registerRoot(transport);
     if (this.activation) {
       const supervisor = await this.activation;
@@ -713,20 +711,20 @@ export class BrowserProcessBroker {
    * A command root's host spawn, served by the process owner. The caller keeps the source
    * descriptors alive until this settles.
    */
-  commandSpawn(root: WorkerProcessTransport, request: OwnerSpawnPlan): Promise<number> {
+  commandSpawn(root: WorkerProcessTransport, spawn: HostSpawn): Promise<number> {
     if (!this.commands.rootFor(root.pid))
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
-    return this.owners.commandSpawn(root.pid, request);
+    return this.owners.commandSpawn(root.pid, spawn);
   }
   /** Resolves once a child spawned through the owner is registered or refused on the page. */
   admitted(pid: number): Promise<void> {
     return this.owners.receipts.admitted(pid);
   }
-  /** A command root's pipe host: with no attachment port, its pipes attach under its root. */
+  /** A command root's pipe host. Its pipes announce on its image's attachment port. */
   commandPipeHost(transport: WorkerProcessTransport): WorkerPipeHost {
-    const attach = (handle: PipeEndpointHandle) => void this.pipes.attach(handle, transport.pid);
     const registry = this.rootDirectories.registryFor(transport.pid);
-    return this.commands.pipeHost(transport, registry, attach, this.options);
+    const notice = this.owners.commandPipeNotice(transport.pid);
+    return this.commands.pipeHost(transport, registry, notice, this.options);
   }
   stopCommandRoot(root: WorkerProcessTransport): void {
     this.commands.stop(root, (pid, directory) => this.revokeRuntimeProcess(pid, directory));

@@ -10,14 +10,14 @@ import { ProcessErrno, type ProcessContext, type SpawnRequest } from "../proc/ty
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   createWorkerProcessTransport,
-  ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { createOwnerHarness } from "./owner-harness.js";
-import { OwnerRequestLane } from "../proc/owner/lane.js";
+import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
+import { publishRaw } from "./owner-page-helpers.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -272,15 +272,12 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   if (exec.operation === "exec") expect(exec.transport.cgroup).toBe("submission-1");
   // A guest that bypasses its client and posts a forged cgroup is refused in the owner's turn P.
   const channel = owner.channel(grandchild.notice.transport);
-  const lane = new OwnerRequestLane(channel.lane);
   const plan = grandchild.child.ownerRequest(grandchild.pid, spec(0));
-  // It still follows the attachment protocol, so only the forged cgroup can refuse it.
-  if (plan.attachment) {
-    ownerAttachmentPort(channel).postAttach(lane.nextId, plan.attachment);
-    lane.markAttached(lane.nextId);
-  }
-  const id = lane.publish();
-  channel.port.postMessage({ id, request: { ...plan.request, cgroup: "forged" } });
+  const { lane, id } = publishRaw(
+    channel,
+    encodeOwnerRequest({ ...plan.request, cgroup: "forged" }),
+    plan.attachment,
+  );
   const deadline = Date.now() + 10_000;
   while (lane.result(id) === undefined && Date.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 1));

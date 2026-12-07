@@ -1,4 +1,17 @@
-import { isSharedArrayBuffer } from "../intrinsics.ts";
+import {
+  isSharedArrayBuffer,
+  objectGetOwnPropertyDescriptor,
+  objectGetPrototypeOf,
+  objectHasOwn,
+  objectKeys,
+  SetConstructor,
+  setAdd,
+  setHas,
+  stringIsWellFormed,
+  WeakMapConstructor,
+  weakMapHas,
+  weakMapSet,
+} from "../intrinsics.ts";
 import type { PipeEndpointHandle, PipeMode, PipeReservation } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 
@@ -28,7 +41,9 @@ export type WireResource =
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
   /** A description with no shared state, such as a terminal or the null device. */
-  | { readonly kind: "plain"; readonly token: unknown };
+  | { readonly kind: "plain"; readonly token: unknown }
+  /** A cloneable opaque token carried in the request's launch attachment. */
+  | { readonly kind: "plain-attached" };
 
 /** A wire resource after the owner's turn: the child's reservations and cloned kernel fds. */
 export type CommittedResource =
@@ -41,7 +56,8 @@ export type CommittedResource =
       readonly write: PipeReservation;
     }
   | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
-  | { readonly kind: "plain"; readonly token: unknown };
+  | { readonly kind: "plain"; readonly token: unknown }
+  | { readonly kind: "plain-attached" };
 
 /** The shared part of one description, by the same reference index as the request. */
 export type AttachmentEntry =
@@ -53,7 +69,8 @@ export type AttachmentEntry =
       readonly read: SharedArrayBuffer;
       readonly write: SharedArrayBuffer;
     }
-  | { readonly kind: "machine-id-file"; readonly offset: SharedArrayBuffer };
+  | { readonly kind: "machine-id-file"; readonly offset: SharedArrayBuffer }
+  | { readonly kind: "plain"; readonly token: unknown };
 
 export interface SpawnAttachment {
   /** One per request resource; null where the description shares nothing. */
@@ -121,7 +138,9 @@ function wirePipe(endpoint: DescribedPipe): WirePipe {
 }
 
 function kindOf(token: unknown): unknown {
-  return typeof token === "object" && token !== null ? (token as { kind?: unknown }).kind : null;
+  if (typeof token !== "object" || token === null) return null;
+  const desc = objectGetOwnPropertyDescriptor(token, "kind");
+  return desc && objectHasOwn(desc, "value") ? desc.value : null;
 }
 
 interface SplitToken {
@@ -129,8 +148,109 @@ interface SplitToken {
   readonly entry: AttachmentEntry | null;
 }
 
+/** Nesting bound for inline plain data carried directly in the request body. */
+export const MAX_INLINE_VALUE_DEPTH = 32;
+
+export function isPlainObject(value: unknown): value is object {
+  if (typeof value !== "object" || value === null || isSharedArrayBuffer(value)) return false;
+  const prototype = objectGetPrototypeOf(value);
+  return prototype === null || objectGetPrototypeOf(prototype) === null;
+}
+
+const objectPrototype = objectGetPrototypeOf({});
+const inlinePlainTokens = new WeakMapConstructor<object, true>();
+
+/** Mark a built-in scalar-only descriptor token emitted by the runtime terminal codec. */
+export function markInlinePlainToken<T extends object>(token: T): T {
+  weakMapSet(inlinePlainTokens, token, true);
+  return token;
+}
+
+function ownDataProperty(
+  target: object,
+  key: string,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  const desc = objectGetOwnPropertyDescriptor(target, key);
+  if (!desc || !objectHasOwn(desc, "value")) return { ok: false };
+  if (!desc.enumerable || !desc.writable || !desc.configurable) return { ok: false };
+  return { ok: true, value: desc.value };
+}
+
+function isBuiltInPlainToken(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || !weakMapHas(inlinePlainTokens, value))
+    return false;
+  if (objectGetPrototypeOf(value) !== objectPrototype) return false;
+  const keys = objectKeys(value);
+  const kind = ownDataProperty(value, "kind");
+  if (!kind.ok) return false;
+  if (kind.value === "web-terminal") {
+    if (keys.length !== 2 && keys.length !== 3) return false;
+    const target = ownDataProperty(value, "target");
+    if (!target.ok || (target.value !== 0 && target.value !== 1 && target.value !== 2))
+      return false;
+    if (keys.length === 2) return true;
+    const pipe = ownDataProperty(value, "pipe");
+    return pipe.ok && pipe.value === true;
+  }
+  if (kind.value !== "null-device" || keys.length !== 2) return false;
+  const fdflags = ownDataProperty(value, "fdflags");
+  return fdflags.ok && typeof fdflags.value === "number";
+}
+
+function isSharedBuiltInKind(kind: unknown): boolean {
+  return kind === "filesystem" || kind === "pipe" || kind === "pty" || kind === "machine-id-file";
+}
+
+function isLosslessInlineScalar(value: unknown): boolean {
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number"
+  )
+    return true;
+  return typeof value === "string" && stringIsWellFormed(value);
+}
+
+/**
+ * True only when `value` round-trips identically to structured clone without an attachment:
+ * scalars (excluding lone-surrogate strings) and unaliased built-in terminal/null tokens.
+ */
+function isLosslessInlineToken(value: unknown, allowInlineObject: boolean): boolean {
+  if (isLosslessInlineScalar(value)) return true;
+  return allowInlineObject && isBuiltInPlainToken(value);
+}
+
+function hasOpaqueToken(tokens: readonly unknown[]): boolean {
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (isLosslessInlineScalar(token)) continue;
+    if (isSharedBuiltInKind(kindOf(token))) continue;
+    if (isBuiltInPlainToken(token)) continue;
+    return true;
+  }
+  return false;
+}
+
+function repeatedObjects(tokens: readonly unknown[]): ReadonlySet<object> | undefined {
+  if (tokens.length < 2) return undefined;
+  const seen = new SetConstructor<object>();
+  let repeated: Set<object> | undefined;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (typeof token !== "object" || token === null) continue;
+    if (!setHas(seen, token)) {
+      setAdd(seen, token);
+      continue;
+    }
+    repeated ??= new SetConstructor();
+    setAdd(repeated, token);
+  }
+  return repeated;
+}
+
 /** Split one described token into what the request names and what the attachment carries. */
-function splitToken(token: unknown): SplitToken {
+function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
   const kind = kindOf(token);
   if (kind === "filesystem") {
     const file = token as {
@@ -184,7 +304,9 @@ function splitToken(token: unknown): SplitToken {
       entry: { kind: "machine-id-file", offset: file.offset },
     };
   }
-  return { resource: { kind: "plain", token }, entry: null };
+  if (isLosslessInlineToken(token, allowInlineObject))
+    return { resource: { kind: "plain", token }, entry: null };
+  return { resource: { kind: "plain-attached" }, entry: { kind: "plain", token } };
 }
 
 /**
@@ -199,14 +321,23 @@ export function splitSpawnResources(
   readonly launchData: boolean;
   readonly attachment?: SpawnAttachment;
 } {
+  const launchData = data !== undefined;
+  const inlineObjectsAllowed = !launchData && !hasOpaqueToken(tokens);
+  const repeated = inlineObjectsAllowed ? repeatedObjects(tokens) : undefined;
   const resources: WireResource[] = [];
   const entries: (AttachmentEntry | null)[] = [];
   for (let index = 0; index < tokens.length; index++) {
-    const split = splitToken(tokens[index]);
+    const token = tokens[index];
+    const allowInlineObject =
+      inlineObjectsAllowed &&
+      (repeated === undefined ||
+        typeof token !== "object" ||
+        token === null ||
+        !setHas(repeated, token));
+    const split = splitToken(token, allowInlineObject);
     resources[index] = split.resource;
     entries[index] = split.entry;
   }
-  const launchData = data !== undefined;
   if (!requestNeedsAttachment({ resources, launchData })) return { resources, launchData };
   return { resources, launchData, attachment: { entries, ...(launchData ? { data } : {}) } };
 }
@@ -255,6 +386,12 @@ function joinResource(
   if (resource.kind === "plain") {
     if (entry !== null) throw malformed("malformed launch attachment: unexpected entry");
     return resource.token;
+  }
+  if (resource.kind === "plain-attached") {
+    const plain = requireEntry(entry, "plain");
+    if (!objectHasOwn(plain, "token"))
+      throw malformed("malformed launch attachment: missing plain token");
+    return plain.token;
   }
   if (resource.kind === "vfs") {
     const vfs = requireEntry(entry, "vfs");

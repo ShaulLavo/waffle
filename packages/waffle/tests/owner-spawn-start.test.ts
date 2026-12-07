@@ -96,12 +96,12 @@ async function compile(wat: string): Promise<Uint8Array<ArrayBuffer>> {
 }
 
 /**
- * The one registered guest image with a lane: the parent, while its child is unlaunched. The
- * host spawn of the parent itself runs before any guest image exists.
+ * The one registered guest image: the parent, while its child is unlaunched. The command root's
+ * own image, whose host spawn launches the parent, is not a guest.
  */
-function parentImage(owner: InProcessOwnerWorker): OwnerImage | undefined {
+function parentImage(owner: InProcessOwnerWorker, isRoot: (pid: number) => boolean) {
   const images = Reflect.get(owner.service, "images") as Map<number, OwnerImage>;
-  const guests = Array.from(images.values()).filter((image) => image.lane !== undefined);
+  const guests = Array.from(images.values()).filter((image) => !isRoot(image.handle.pid));
   if (guests.length > 1) throw new Error(`expected one guest image, found ${guests.length}`);
   return guests[0];
 }
@@ -109,11 +109,12 @@ function parentImage(owner: InProcessOwnerWorker): OwnerImage | undefined {
 interface Kill {
   directory?: SharedArrayBuffer;
   parentPid?: number;
+  isRoot?: (pid: number) => boolean;
 }
 
 /** SIGKILL the parent from inside the owner's turn, as a racing `kill` would land. */
 function killParent(owner: InProcessOwnerWorker, kill: Kill): void {
-  const image = parentImage(owner);
+  const image = parentImage(owner, kill.isRoot!);
   if (!image || kill.parentPid !== undefined) return;
   kill.directory = image.handle.directory;
   kill.parentPid = image.handle.pid;
@@ -135,6 +136,7 @@ async function fixture(entry: Entry, at?: OwnerSpawnStep) {
     filesystem: { storage: "memory" },
     processHost: (options) => (broker = new BrowserProcessBroker(options)),
   });
+  kill.isRoot = (pid) => (Reflect.get(broker, "owners") as OwnerRoots).rootKey(pid) !== undefined;
   cleanups.push(() => runtime.dispose());
   const launched: string[] = [];
   runtime.registerAdapter("start-spawn", (context, service) => {

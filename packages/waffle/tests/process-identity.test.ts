@@ -1,3 +1,4 @@
+import { OWNER_BODY_MAX_BYTES } from "../proc/owner/lane.js";
 import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
@@ -477,7 +478,7 @@ test("a collected member blocks through native return but completed unconsumed r
   expect(workerProcessState(completed.transport).pid).toBe(again);
 });
 
-test("a request the guest could not post reserves nothing", async () => {
+test("a request too large for the guest's request area reserves nothing", async () => {
   const f = fixture(2);
   const channel = f.owner.channel(f.root);
   const failing = new WorkerProcessClient({
@@ -485,18 +486,13 @@ test("a request the guest could not post reserves nothing", async () => {
     descriptors: new DescriptorTable(),
     codec,
     postMessage() {},
-    processOwner: {
-      ...channel,
-      port: {
-        postMessage() {
-          throw new Error("post failed");
-        },
-      },
-    },
+    processOwner: channel,
   });
-  await expect(failing.spawnAsync(f.root.pid, request({ processKind: "thread" }))).rejects.toThrow(
-    "post failed",
-  );
+  // The encoded body exceeds the area's 128 KiB region, so publish refuses it unmarked.
+  const oversized = request({ processKind: "thread", argv: ["x".repeat(OWNER_BODY_MAX_BYTES)] });
+  await expect(failing.spawnAsync(f.root.pid, oversized)).rejects.toMatchObject({
+    errno: ProcessErrno.TOOBIG,
+  });
   // The owner never saw the request, so the guest's cancelled lane is the whole outcome.
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(false);
   expect(f.owner.payloads.size).toBe(0);

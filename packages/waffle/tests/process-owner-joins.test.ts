@@ -25,6 +25,8 @@ function setup(launched = true) {
     ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {},
   });
@@ -36,7 +38,12 @@ function setup(launched = true) {
   const root = createWorkerProcessTransport({ capacity: 4 });
   root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
   const filesystem = createTestVfsIdentity();
-  const image = host.registerImage(host.registerRoot(root, filesystem), root, filesystem, launched);
+  const image = host.registerImage(
+    host.registerRoot(root, filesystem),
+    root,
+    filesystem,
+    launched ? "guest" : "embedder",
+  );
   const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
   /** Retire the image as a process stop does: image-settled reaches the page first. */
   async function retire() {
@@ -50,7 +57,10 @@ function setup(launched = true) {
 
 test("an image settled before its stop still drains the attachments it counted", async () => {
   const { host, image, retire } = setup();
-  const lane = new OwnerRequestLane(image.channel.lane);
+  const lane = new OwnerRequestLane(
+    { lane: image.channel.lane, body: image.channel.body },
+    image.channel.doorbell,
+  );
   lane.markAttached(lane.nextId);
   lane.announce();
   await retire();
@@ -62,7 +72,10 @@ test("an image settled before its stop still drains the attachments it counted",
 
 test("a settled image's join waits for its counted notice, then drops the lane view", async () => {
   const { host, image, lanes, retire } = setup();
-  new OwnerRequestLane(image.channel.lane).announce();
+  new OwnerRequestLane(
+    { lane: image.channel.lane, body: image.channel.body },
+    image.channel.doorbell,
+  ).announce();
   await retire();
   host.imageStopped(image.key, true);
   expect(host.joins.has(image.key)).toBe(true);
@@ -153,5 +166,36 @@ test("releasing a violated join clears and disables a retained attachment sender
   });
   expect(record.attachments.size).toBe(0);
   expect(record.pipes.size).toBe(0);
+  host.dispose();
+});
+
+test("replayed or withdrawn attachment ids fail immediately instead of parking", async () => {
+  const { host, image } = setup(false);
+  const port = image.channel.attachments;
+  port.postMessage({ type: "attach", id: 1, attachment: { entries: [] } });
+  const first = await host.joins.payload(image.key, 1, true);
+  expect(first).toEqual({ entries: [] });
+  await expect(host.joins.payload(image.key, 1, true)).rejects.toThrow(/attachment protocol/);
+  host.dispose();
+
+  const second = setup(false);
+  second.image.channel.attachments.postMessage({ type: "withdrawn", id: 1 });
+  await until(
+    () => Reflect.get(second.host.joins, "joins").get(second.image.key)?.portThrough === 1,
+  );
+  await expect(second.host.joins.payload(second.image.key, 1, true)).rejects.toThrow(
+    /attachment protocol/,
+  );
+  second.host.dispose();
+});
+
+test("duplicate attachment id while the first waiter is still pending rejects both without stranding", async () => {
+  const { host, image } = setup(false);
+  // Hold back the attachment on the port: the first receipt parks a pending waiter.
+  const first = host.joins.payload(image.key, 1, true);
+  const duplicate = host.joins.payload(image.key, 1, true);
+  await expect(first).rejects.toThrow(/attachment protocol/);
+  await expect(duplicate).rejects.toThrow(/attachment protocol/);
+  expect(Reflect.get(host.joins, "joins").get(image.key)?.waiting.size).toBe(0);
   host.dispose();
 });

@@ -3,6 +3,7 @@ import {
   requireIntegrationAdapter,
   assertScenePixels,
   assertControlAccounting,
+  summarizeGpuStagePass,
 } from "./gpu-browser-runner.js";
 
 test("Chromium acceptance requires the actual designated SwiftShader adapter", () => {
@@ -61,4 +62,41 @@ test("compiled guest control accounting includes its one MiB payload arena", () 
   expect(() => assertControlAccounting(snapshot(5_505_219))).toThrow(
     "GPU fixed backing charge missing",
   );
+});
+
+test("GPU pass summaries omit skipped stages and retain unsupported proof outcomes", () => {
+  expect(summarizeGpuStagePass("firefox", "payload-pressure", undefined, false)).toBeUndefined();
+  expect(
+    summarizeGpuStagePass(
+      "firefox",
+      "regrant",
+      { kind: "unsupported", implementedProofExecuted: false },
+      false,
+    ),
+  ).toEqual({
+    engine: "firefox",
+    stage: "regrant",
+    ok: true,
+    available: false,
+    kind: "unsupported",
+    implementedProofExecuted: false,
+    keys: ["implementedProofExecuted", "kind"],
+  });
+  expect(
+    summarizeGpuStagePass("chromium", "regrant", { kind: "regrant", token: "abc", extra: 1 }, true),
+  ).toEqual({
+    engine: "chromium",
+    stage: "regrant",
+    ok: true,
+    available: true,
+    kind: "regrant",
+    keys: ["extra", "kind", "token"],
+  });
+  expect(summarizeGpuStagePass("firefox", "fairness", [{ unsupported: true }], false)).toEqual({
+    engine: "firefox",
+    stage: "fairness",
+    ok: true,
+    available: false,
+    count: 1,
+  });
 });

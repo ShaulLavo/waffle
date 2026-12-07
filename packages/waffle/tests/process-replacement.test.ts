@@ -55,6 +55,7 @@ import {
   ProcessErrno,
   type ExecRequest,
   type ProcessContext,
+  type SpawnRequest,
 } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
@@ -2103,19 +2104,24 @@ test("an opaque sibling acquisition stays visible after it constructs an indepen
  */
 async function hostSpawn(
   f: Awaited<ReturnType<typeof fixture>>,
-  body: ReturnType<WorkerProcessClient["ownerRequest"]>,
+  client: WorkerProcessClient,
+  request: SpawnRequest,
 ): Promise<number> {
   const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
   const owner = owners.host;
   const roots: Map<number, { key: number; template: VfsIdentity }> = Reflect.get(owners, "roots");
   const root = roots.get(f.root.pid)!;
-  const image = owner.registerHostImage(root.key, f.broker.transportFor(f.pid)!, root.template);
+  const transport = f.broker.transportFor(f.pid)!;
+  const image = owner.registerImage(root.key, transport, root.template, "command");
   try {
-    const child = await owner.spawn(image, body);
+    const child = await owner.hostSpawn(image.key, () => {
+      client.options.processOwner = image.channel;
+      return client.spawnAsync(f.pid, request);
+    });
     await f.broker.admitted(child);
     return child;
   } finally {
-    owner.retireImage(image);
+    owner.retireImage(image.key);
   }
 }
 
@@ -2127,13 +2133,7 @@ test("the classified host successor can spawn ordinary phase children in fresh g
     await until(() => f.contexts.length === 2);
     // A host successor has no guest image; the page spawns for it through the owner.
     const host = f.client(f.broker.transportFor(f.pid)!, undefined);
-    const child = await hostSpawn(
-      f,
-      host.service.ownerRequest(f.pid, {
-        ...request({ cwd: "/" }),
-        job: -1,
-      }),
-    );
+    const child = await hostSpawn(f, host.service, { ...request({ cwd: "/" }), job: -1 });
     await f.supervisor.start(child);
     expect(f.broker.memoryGroupOf(f.pid)).toBeUndefined();
     expect(f.broker.memoryGroupOf(child)).toBeDefined();
@@ -2804,7 +2804,7 @@ test("a stopped image's counted attachment that arrives during its drain is disp
   try {
     const { join, worker, channel } = guestJoin(f);
     probe = () => join()?.portThrough ?? -1;
-    const lane = new OwnerRequestLane(channel.lane);
+    const lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell);
     const id = lane.nextId;
     // Counted now; on the port only once the stop drains, as a slow delivery would be.
     lane.markAttached(id);
@@ -2827,7 +2827,7 @@ test("a stopped image's counted attachment that never arrives is refused at once
   const f = await fixture();
   try {
     const { joins, key, worker, channel } = guestJoin(f);
-    const lane = new OwnerRequestLane(channel.lane);
+    const lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell);
     const id = lane.nextId;
     // Counted, then lost: an engine dropped it when the Worker was terminated.
     lane.markAttached(id);
