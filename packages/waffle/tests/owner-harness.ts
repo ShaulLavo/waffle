@@ -161,7 +161,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       if (message.type === "refused") joins.refused(message.key, message.id);
       if (message.type === "signal-notice") {
         options.onSignalNotice?.(message);
-        if (message.ack !== undefined) send({ type: "signal-ack", id: message.ack });
+        if (message.ack !== undefined) send({ type: "signal-ack", id: message.ack, ok: true });
       }
       if (message.type === "image-settled") {
         retired.push(message.key);

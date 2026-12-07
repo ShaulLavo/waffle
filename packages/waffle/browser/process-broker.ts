@@ -1316,8 +1316,15 @@ export class BrowserProcessBroker {
   }
   private wake(): void {
     for (const root of this.rootDirectories.transports()) wakeWorkerProcess(root);
-    for (const controller of this.controllers.values()) controller.wake?.();
     this.images.wake();
+    for (const controller of this.controllers.values()) this.wakeController(controller);
+  }
+  private wakeController(controller: ProcessController): void {
+    try {
+      controller.wake?.();
+    } catch (error) {
+      this.report(error);
+    }
   }
   async rootExit(pid: number, code: number): Promise<void> {
     this.revokeRuntimeProcess(pid);

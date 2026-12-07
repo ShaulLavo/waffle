@@ -1,5 +1,6 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
+import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
   attachTerminal,
@@ -15,15 +16,21 @@ import { declareModuleMemory } from "../memory/declarations.js";
 import { bytes } from "../memory/reservations.js";
 import { runCommand } from "../proc/command-runner.js";
 import type { HostCommand, SignalSend } from "../proc/command.js";
-import { controlLoad } from "../proc/control.js";
+import { controlLoad, controlStore } from "../proc/control.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
-import { readOutcome } from "../proc/outcome.js";
+import { outcomeWord, readOutcome } from "../proc/outcome.js";
 import {
   allocateOwnerRequestArea,
   OWNER_DOORBELL_BYTES,
+  OwnerLaneView,
   OwnerRequestLane,
 } from "../proc/owner/lane.js";
+import {
+  OwnerAttachmentPort,
+  type AttachmentPortMessage,
+  type SpawnAttachment,
+} from "../proc/owner/attachment.js";
 import {
   encodeOwnerKillJob,
   encodeOwnerKillPid,
@@ -44,8 +51,11 @@ import {
   SignalDisposition,
   SignalMaskHow,
   changeSignalMask,
+  createSignalState,
   setSignalDisposition,
+  signalPending,
   takeSignal,
+  type SignalTransport,
 } from "../proc/signals.js";
 import { ProcessTable } from "../proc/table.js";
 import {
@@ -141,6 +151,11 @@ class ControllableOwnerWorker {
         if (this.hooks.onPage) this.hooks.onPage(message, deliver);
         else deliver(message);
       },
+      reportError: (error: unknown) => {
+        queueMicrotask(() => {
+          if (!this.closed) this.crash(String(error));
+        });
+      },
     };
     this.service = new ProcessOwnerService(page, hooks.barrier);
   }
@@ -193,6 +208,7 @@ class FakeGuestWorker {
 interface BrokerFixtureOptions {
   readonly command?: HostCommand;
   readonly hooks?: OwnerProxyHooks;
+  readonly rootWake?: () => void;
 }
 
 async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
@@ -292,6 +308,7 @@ async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
   await broker.adoptRuntimeRoot(root, {
     memory: [],
     signalDelegation: { packages: [delegatedPkg] },
+    ...(options.rootWake ? { wake: options.rootWake } : {}),
   });
   const notices: WorkerProcessMessage[] = [];
   const rootClient = new WorkerProcessClient({
@@ -372,6 +389,7 @@ async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
   return {
     broker,
     supervisor,
+    identities,
     ownerWorker,
     workers,
     root,
@@ -398,132 +416,259 @@ function must<T>(result: TerminalResult<T>): T {
   return result.value;
 }
 
-test("mixed SPAWN, KILL_PID, and KILL_JOB requests share one lane without attachment skew or bogus refusals", async () => {
-  const root = createWorkerProcessTransport({ capacity: 16 });
-  const child = reserveOwnerChild(root, { job: -1 });
-  const pipeRegistry = new PipePublicationRegistry();
-  pipeRegistry.registerProcess(root.pid);
-  pipeRegistry.registerProcess(child.pid);
-  const vfsAllocator = new SharedArrayBuffer(8);
-  Atomics.store(new Int32Array(vfsAllocator), 1, 1000);
-
-  const pageMessages: OwnerPageMessage[] = [];
-  const service = new ProcessOwnerService({
-    postMessage(message) {
-      pageMessages.push(message);
+function createControlledAttachmentPort() {
+  let held = false;
+  const pending: AttachmentPortMessage[] = [];
+  const pagePort = {
+    onmessage: null as ((event: MessageEvent) => void) | null,
+    close() {
+      pending.length = 0;
+      this.onmessage = null;
     },
-  });
-  cleanup.push(() => service.stop());
-
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
-  service.handle({ type: "doorbell", doorbell });
-  service.handle({
-    type: "root",
-    key: 1,
-    directory: root.directory,
-    identity: root.identity,
-    pipeRegistry: pipeRegistry.handle(),
-    vfsAllocator,
-  });
-
-  const area = allocateOwnerRequestArea();
-  const attachments = new MessageChannel();
-  cleanup.push(() => {
-    attachments.port1.close();
-    attachments.port2.close();
-  });
-  const postedAttachments: unknown[] = [];
-  attachments.port1.onmessage = (event) => postedAttachments.push(event.data);
-
-  service.handle({
-    type: "image",
-    key: 7,
-    root: 1,
-    directory: root.directory,
-    slot: root.slot,
-    pid: root.pid,
-    generation: root.generation,
-    vfsPid: 1001,
-    caller: ROOT_CALLER,
-    lane: area.lane,
-    body: area.body,
-  });
-
-  const lane = new OwnerRequestLane(area, doorbell);
-  const sendFrame = async (body: Uint8Array, attachment?: Record<string, unknown>) => {
-    const id = lane.publish(
-      body,
-      attachment
-        ? (requestId) => attachments.port2.postMessage({ id: requestId, ...attachment })
-        : undefined,
-    );
-    await until(() => lane.result(id) !== undefined, `owner completed request ${id}`);
-    return { id, result: lane.result(id)! };
   };
+  const deliver = (message: AttachmentPortMessage) => {
+    pagePort.onmessage?.({ data: structuredClone(message) } as MessageEvent);
+  };
+  const guestPort = {
+    postMessage(message: AttachmentPortMessage) {
+      if (held) {
+        pending.push(message);
+        return;
+      }
+      deliver(message);
+    },
+  };
+  return {
+    pagePort: pagePort as unknown as MessagePort,
+    guestPort,
+    hold() {
+      held = true;
+    },
+    flush() {
+      held = false;
+      for (const message of pending.splice(0)) deliver(message);
+    },
+  };
+}
 
-  // 1. SPAWN (with attachment marker)
-  const spawnOne = await sendFrame(
-    encodeOwnerRequest({
-      executable: "alpha",
-      argv: ["alpha"],
-      env: {},
-      cwd: "/",
-      job: -1,
-      fds: [],
-      bindings: [],
-      resources: [],
-      launchData: false,
-    }),
-    { id: 1, kind: "spawn-1" },
-  );
-  expect(spawnOne.result).toBeGreaterThan(0);
+const WASI_EIO = 29;
 
-  // 2. KILL_PID success (no attachment, no refused)
-  const killOk = await sendFrame(encodeOwnerKillPid(child.pid, Signal.SIGUSR1));
-  expect(killOk.result).toBe(0);
+function createPlainSignals(): SignalTransport {
+  return {
+    signalState: createSignalState(),
+    interrupt: new Int32Array(new SharedArrayBuffer(4)),
+    requestedSignal: new Int32Array(new SharedArrayBuffer(4)),
+    outcome: outcomeWord(),
+  };
+}
 
-  // 3. KILL_PID error ESRCH (no attachment, no refused)
-  const killMissing = await sendFrame(encodeOwnerKillPid(99999, Signal.SIGTERM));
-  expect(killMissing.result).toBe(-ProcessErrno.SRCH);
+function watchAdmissionReopen(buffer: ArrayBufferLike, startGen: number) {
+  let reopened = false;
+  const originalCompareExchange = Atomics.compareExchange;
+  const originalStore = Atomics.store;
+  const restore = () => {
+    Atomics.compareExchange = originalCompareExchange;
+    Atomics.store = originalStore;
+  };
+  cleanup.push(restore);
+  Atomics.compareExchange = ((
+    array: Int32Array,
+    index: number,
+    expected: number,
+    value: number,
+  ) => {
+    if (array.buffer === buffer && value === startGen) reopened = true;
+    return originalCompareExchange(array, index, expected, value);
+  }) as typeof Atomics.compareExchange;
+  Atomics.store = ((array: Int32Array, index: number, value: number) => {
+    if (array.buffer === buffer && value === startGen) reopened = true;
+    return originalStore(array, index, value);
+  }) as typeof Atomics.store;
+  return {
+    reopened: () => reopened,
+    restore,
+  };
+}
 
-  // 4. KILL_JOB success and error ESRCH (no attachment, no refused)
-  const killJobOk = await sendFrame(
-    encodeOwnerKillJob(workerProcessState(child).job, Signal.SIGUSR2),
-  );
-  expect(killJobOk.result).toBe(0);
-  const killJobMissing = await sendFrame(encodeOwnerKillJob(88888, Signal.SIGTERM));
-  expect(killJobMissing.result).toBe(-ProcessErrno.SRCH);
+test("mixed SPAWN, KILL_PID, and KILL_JOB requests join real attachments across both arrival orders without bogus refusals", async () => {
+  for (const order of ["attachment-first", "launch-first"] as const) {
+    const root = createWorkerProcessTransport({ capacity: 16 });
+    const child = reserveOwnerChild(root, { job: -1 });
+    const pipeRegistry = new PipePublicationRegistry();
+    pipeRegistry.registerProcess(root.pid);
+    pipeRegistry.registerProcess(child.pid);
+    const vfsAllocator = new SharedArrayBuffer(8);
+    Atomics.store(new Int32Array(vfsAllocator), 1, 1000);
 
-  // 5. Second SPAWN (with attachment marker)
-  const spawnTwo = await sendFrame(
-    encodeOwnerRequest({
-      executable: "beta",
-      argv: ["beta"],
-      env: {},
-      cwd: "/",
-      job: -1,
-      fds: [],
-      bindings: [],
-      resources: [],
-      launchData: false,
-    }),
-    { id: 2, kind: "spawn-2" },
-  );
-  expect(spawnTwo.result).toBeGreaterThan(0);
+    const area = allocateOwnerRequestArea();
+    const laneView = new OwnerLaneView(area);
+    const port = createControlledAttachmentPort();
+    const joinErrors: unknown[] = [];
+    const joins = new AttachmentJoins({
+      attachPipe: () => "accepted",
+      rootLive: () => true,
+      forward: () => {},
+      announced: () => laneView.announced(),
+      attached: () => laneView.attached(),
+      published: () => laneView.published(),
+      settlePorts: () => {},
+      report: (error) => joinErrors.push(error),
+    });
+    joins.open(7, root.pid, port.pagePort);
+    cleanup.push(() => joins.releaseAll(new Error("test cleanup")));
 
-  // Only the two SPAWN requests posted attachments; none of the KILL_* requests emitted `refused`.
-  await Bun.sleep(5);
-  expect(postedAttachments).toHaveLength(2);
-  const refusalsBeforeMalformed = pageMessages.filter((msg) => msg.type === "refused");
-  expect(refusalsBeforeMalformed).toHaveLength(0);
+    const pageMessages: OwnerPageMessage[] = [];
+    const launchReceipts = new Map<number, Promise<SpawnAttachment | undefined>>();
+    const service = new ProcessOwnerService({
+      postMessage(message) {
+        pageMessages.push(message);
+        if (message.type === "launch") {
+          launchReceipts.set(
+            message.payload.id,
+            joins.payload(
+              message.payload.sourceImage,
+              message.payload.id,
+              message.payload.attachment,
+            ),
+          );
+        }
+        if (message.type === "refused") joins.refused(message.key, message.id);
+      },
+    });
+    cleanup.push(() => service.stop());
 
-  // 6. Malformed frame whose kind cannot be dispatched MUST emit `{ type: "refused", key, id }`.
-  const malformed = await sendFrame(new Uint8Array([1]));
-  expect(malformed.result).toBe(-ProcessErrno.INVAL);
-  const refusals = pageMessages.filter(
-    (msg): msg is Extract<OwnerPageMessage, { type: "refused" }> => msg.type === "refused",
-  );
-  expect(refusals).toEqual([{ type: "refused", key: 7, id: malformed.id }]);
+    const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+    service.handle({ type: "doorbell", doorbell });
+    service.handle({
+      type: "root",
+      key: 1,
+      directory: root.directory,
+      identity: root.identity,
+      pipeRegistry: pipeRegistry.handle(),
+      vfsAllocator,
+    });
+    service.handle({
+      type: "image",
+      key: 7,
+      root: 1,
+      directory: root.directory,
+      slot: root.slot,
+      pid: root.pid,
+      generation: root.generation,
+      vfsPid: 1001,
+      caller: ROOT_CALLER,
+      lane: area.lane,
+      body: area.body,
+    });
+
+    const lane = new OwnerRequestLane(area, doorbell);
+    const attachmentPort = new OwnerAttachmentPort(port.guestPort, () => lane.announce());
+    const sendFrame = async (body: Uint8Array, attachment?: SpawnAttachment) => {
+      if (order === "launch-first" && attachment) port.hold();
+      const id = lane.publish(
+        body,
+        attachment ? (requestId) => attachmentPort.postAttach(requestId, attachment) : undefined,
+      );
+      await until(() => lane.result(id) !== undefined, `${order}: owner completed request ${id}`);
+      const receipt = launchReceipts.get(id);
+      if (order === "launch-first" && attachment) {
+        expect(receipt).toBeDefined();
+        port.flush();
+      }
+      return { id, result: lane.result(id)!, receipt };
+    };
+
+    // 1. SPAWN with real launchData + plain-attached resource joined through AttachmentJoins.
+    const firstAttachment: SpawnAttachment = {
+      entries: [{ kind: "plain", token: { label: `res-1-${order}` } }],
+      data: { tag: `spawn-1-${order}` },
+    };
+    const spawnOne = await sendFrame(
+      encodeOwnerRequest({
+        executable: "alpha",
+        argv: ["alpha"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+        bindings: [],
+        resources: [{ kind: "plain-attached" }],
+        launchData: true,
+      }),
+      firstAttachment,
+    );
+    expect(spawnOne.id).toBe(1);
+    expect(spawnOne.result).toBeGreaterThan(0);
+    expect(await spawnOne.receipt).toEqual(firstAttachment);
+
+    // 2. Interleaved KILL_PID and KILL_JOB requests (both success and ESRCH) leave a gap in ids.
+    expect((await sendFrame(encodeOwnerKillPid(child.pid, Signal.SIGUSR1))).result).toBe(0);
+    expect((await sendFrame(encodeOwnerKillPid(99999, Signal.SIGTERM))).result).toBe(
+      -ProcessErrno.SRCH,
+    );
+    expect(
+      (await sendFrame(encodeOwnerKillJob(workerProcessState(child).job, Signal.SIGUSR2))).result,
+    ).toBe(0);
+    expect((await sendFrame(encodeOwnerKillJob(88888, Signal.SIGTERM))).result).toBe(
+      -ProcessErrno.SRCH,
+    );
+
+    // 3. Second SPAWN after the signal gap uses its real lane-assigned id (6) and joins cleanly.
+    const secondAttachment: SpawnAttachment = {
+      entries: [{ kind: "plain", token: { label: `res-2-${order}` } }],
+      data: { tag: `spawn-2-${order}` },
+    };
+    const spawnTwo = await sendFrame(
+      encodeOwnerRequest({
+        executable: "beta",
+        argv: ["beta"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+        bindings: [],
+        resources: [{ kind: "plain-attached" }],
+        launchData: true,
+      }),
+      secondAttachment,
+    );
+    expect(spawnTwo.id).toBe(6);
+    expect(spawnTwo.result).toBeGreaterThan(0);
+    expect(await spawnTwo.receipt).toEqual(secondAttachment);
+    expect(pageMessages.filter((msg) => msg.type === "refused")).toHaveLength(0);
+
+    // 4. Malformed frame emits `{ type: "refused", key, id }`, and a trailing SPAWN still joins.
+    const malformed = await sendFrame(new Uint8Array([1]));
+    expect(malformed.id).toBe(7);
+    expect(malformed.result).toBe(-ProcessErrno.INVAL);
+    const refusals = pageMessages.filter(
+      (msg): msg is Extract<OwnerPageMessage, { type: "refused" }> => msg.type === "refused",
+    );
+    expect(refusals).toEqual([{ type: "refused", key: 7, id: malformed.id }]);
+
+    const thirdAttachment: SpawnAttachment = {
+      entries: [{ kind: "plain", token: { label: `res-3-${order}` } }],
+      data: { tag: `spawn-3-${order}` },
+    };
+    const spawnThree = await sendFrame(
+      encodeOwnerRequest({
+        executable: "gamma",
+        argv: ["gamma"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+        bindings: [],
+        resources: [{ kind: "plain-attached" }],
+        launchData: true,
+      }),
+      thirdAttachment,
+    );
+    expect(spawnThree.id).toBe(8);
+    expect(spawnThree.result).toBeGreaterThan(0);
+    expect(await spawnThree.receipt).toEqual(thirdAttachment);
+    expect(joinErrors).toEqual([]);
+  }
 });
 
 test("owner exec-commit claims pending handled SIGTERM and lowest signal SIGINT, while resetting SIGCHLD cleanly", async () => {
@@ -688,13 +833,13 @@ test("owner exec-commit orders catchable signals cleanly before and after the re
   });
 });
 
-test("lost acknowledgement on owner exec-commit keeps imageAdmission fenced closed and ends the process", async () => {
+test("lost acknowledgement on owner exec-commit keeps imageAdmission fenced closed before and after reset", async () => {
+  // Case 1: owner faults before running exec-commit.
   const commitIntercepted = deferred<void>();
-  const f = await createBrokerFixture({
+  const f1 = await createBrokerFixture({
     hooks: {
       onControl(message, forward) {
         if (message.type === "exec-commit") {
-          // Drop the control request (simulating owner crash mid-commit with lost acknowledgement).
           commitIntercepted.resolve();
           return;
         }
@@ -703,50 +848,72 @@ test("lost acknowledgement on owner exec-commit keeps imageAdmission fenced clos
     },
   });
 
-  const proc = await f.spawnGuest("source");
-  const state = workerProcessState(proc.transport);
-  const startGen = proc.transport.generation;
-  const exit = f.supervisor.waitForExit(f.root.pid, proc.pid);
-  const exec = f.startExec(proc);
+  const proc1 = await f1.spawnGuest("source");
+  const state1 = workerProcessState(proc1.transport);
+  const startGen1 = proc1.transport.generation;
+  const exit1 = f1.supervisor.waitForExit(f1.root.pid, proc1.pid);
+  const exec1 = f1.startExec(proc1);
   await commitIntercepted.promise;
 
-  // Fence is closed (-generation) while exec-commit is in flight.
-  expect(controlLoad(state.imageAdmission)).toBe(-startGen);
+  expect(controlLoad(state1.imageAdmission)).toBe(-startGen1);
+  const watch1 = watchAdmissionReopen(state1.imageAdmission.buffer, startGen1);
 
-  // Track whether imageAdmission is ever reopened to +startGen after the owner crashes.
-  let reopened = false;
-  const originalCompareExchange = Atomics.compareExchange;
-  const originalStore = Atomics.store;
-  const admissionBuffer = state.imageAdmission.buffer;
-  const restoreAtomics = () => {
-    Atomics.compareExchange = originalCompareExchange;
-    Atomics.store = originalStore;
-  };
-  cleanup.push(restoreAtomics);
-  Atomics.compareExchange = ((
-    array: Int32Array,
-    index: number,
-    expected: number,
-    value: number,
-  ) => {
-    if (array.buffer === admissionBuffer && value === startGen) reopened = true;
-    return originalCompareExchange(array, index, expected, value);
-  }) as typeof Atomics.compareExchange;
-  Atomics.store = ((array: Int32Array, index: number, value: number) => {
-    if (array.buffer === admissionBuffer && value === startGen) reopened = true;
-    return originalStore(array, index, value);
-  }) as typeof Atomics.store;
+  f1.ownerWorker.crash("owner died before exec-commit");
+  await until(() => readExecCompletion(exec1.completion) !== null, "pre-reset exec completion");
+  const outcome1 = await exit1;
+  watch1.restore();
 
-  // Fault the owner: pending commitExec rejects synchronously before teardown joins.
-  f.ownerWorker.crash("owner died during exec-commit");
-  await until(() => readExecCompletion(exec.completion) !== null, "lost exec-commit completion");
-  const outcome = await exit;
-  restoreAtomics();
+  expect(watch1.reopened()).toBe(false);
+  if (state1.imageAdmission.valid()) expect(controlLoad(state1.imageAdmission)).toBe(-startGen1);
+  expect(readExecCompletion(exec1.completion)?.result).toBeLessThan(0);
+  expect(outcome1).toMatchObject({ kind: "signaled", code: Signal.SIGKILL });
 
-  // Image fence was NEVER reopened to +startGen and the process ended cleanly with fatal SIGKILL.
-  expect(reopened).toBe(false);
-  expect(readExecCompletion(exec.completion)?.result).toBeLessThan(0);
-  expect(outcome).toMatchObject({ kind: "signaled", code: Signal.SIGKILL });
+  // Case 2: owner executes the exec-commit reset and claims fatal SIGTERM, but exec-committed is
+  // withheld and the owner faults while the page still awaits the acknowledgement.
+  const replyWithheld = deferred<void>();
+  const f2 = await createBrokerFixture({
+    hooks: {
+      onPage(message, forward) {
+        if (message.type === "exec-committed") {
+          replyWithheld.resolve();
+          return;
+        }
+        forward(message);
+      },
+    },
+  });
+
+  const proc2 = await f2.spawnGuest("source");
+  const state2 = workerProcessState(proc2.transport);
+  const startGen2 = proc2.transport.generation;
+  setSignalDisposition(state2.signals.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+  setSignalDisposition(state2.signals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE);
+  await f2.broker.kill(proc2.pid, Signal.SIGTERM);
+  expect(readOutcome(state2.signals.outcome)).toBeNull();
+
+  const exit2 = f2.supervisor.waitForExit(f2.root.pid, proc2.pid);
+  const exec2 = f2.startExec(proc2);
+  await replyWithheld.promise;
+
+  // Owner already reset the signal cells and claimed the fatal outcome, while the fence stayed closed.
+  expect(controlLoad(state2.signals.signalState, Signal.SIGUSR1)).toBe(SignalDisposition.DEFAULT);
+  expect(readOutcome(state2.signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGTERM,
+  });
+  expect(controlLoad(state2.imageAdmission)).toBe(-startGen2);
+  const watch2 = watchAdmissionReopen(state2.imageAdmission.buffer, startGen2);
+
+  f2.ownerWorker.crash("owner died after exec-commit reset");
+  await until(() => readExecCompletion(exec2.completion) !== null, "post-reset exec completion");
+  const outcome2 = await exit2;
+  watch2.restore();
+  if (state2.imageAdmission.valid()) expect(controlLoad(state2.imageAdmission)).toBe(-startGen2);
+  await f2.broker.dispose();
+
+  expect(watch2.reopened()).toBe(false);
+  expect(readExecCompletion(exec2.completion)?.result).toBeLessThan(0);
+  expect(outcome2).toMatchObject({ kind: "signaled", code: Signal.SIGTERM });
 });
 
 function createSimpleBroker(root: WorkerProcessTransport) {
@@ -914,7 +1081,7 @@ test("guest self-delivery checks exact image slot, successive signals deliver cl
         noticeAckId = message.ack;
         void ackGate.promise.then(() => {
           revokedBeforeReturn = true;
-          service.handle({ type: "signal-ack", id: message.ack! });
+          service.handle({ type: "signal-ack", id: message.ack!, ok: true });
         });
       }
     },
@@ -1106,7 +1273,7 @@ test("all four terminal SIGWINCH producers route through the process owner with 
   const gateWords = new BigInt64Array(
     (display.identity as unknown as { readonly buffer: SharedArrayBuffer }).buffer,
   );
-  const unregister = registerTerminalSignalDelivery(root.directory, (targets, signal) => {
+  const unregister = registerTerminalSignalDelivery(root, (targets, signal) => {
     const gate = Atomics.load(gateWords, H.gate >>> 1);
     deliveries.push({ gate, pids: targets.map((t) => t.pid), signal });
     owner.signalTargets(targets, signal);
@@ -1198,4 +1365,275 @@ test("all four terminal SIGWINCH producers route through the process owner with 
   expect(deliveries[0]!.pids.toSorted()).toEqual([root.pid, child.pid].toSorted());
   expect(takeSignal(rootSignals.signalState)).toBe(Signal.SIGWINCH);
   expect(takeSignal(childSignals.signalState)).toBe(Signal.SIGWINCH);
+});
+
+test("cloned terminal identity delivers SIGWINCH through the process owner on acquire and resize", async () => {
+  const f = await createBrokerFixture();
+  const child = await f.spawnGuest("source");
+  const childSignals = workerProcessState(child.transport).signals;
+  setSignalDisposition(childSignals.signalState, Signal.SIGWINCH, SignalDisposition.HANDLE);
+
+  const display = createTerminalSession({
+    controller: f.root,
+    geometry: { columns: 80, rows: 24 },
+  });
+  const clonedIdentity = structuredClone(display.identity);
+  const originalDir = (display.identity as unknown as { readonly directory: SharedArrayBuffer })
+    .directory;
+  const clonedDir = (clonedIdentity as unknown as { readonly directory: SharedArrayBuffer })
+    .directory;
+  expect(clonedDir).not.toBe(originalDir);
+
+  const policy = tinyPolicy();
+  const authority = must(
+    claimTerminalAuthority({
+      identity: clonedIdentity,
+      process: f.root,
+      checkActive: () => {},
+      policy,
+    }),
+  );
+  cleanup.push(() => display.close("disposed"));
+
+  const group = must(authority.createGroup({ initialMode: "raw" }));
+  must(authority.admitExisting({ group, pid: child.pid }));
+  must(authority.acquire({ group, expected: null }));
+
+  await until(
+    () => takeSignal(childSignals.signalState) === Signal.SIGWINCH,
+    "cloned identity acquire SIGWINCH",
+  );
+
+  // Resize through a display constructed from a cloned controller transport also delivers SIGWINCH.
+  must(display.resize({ columns: 100, rows: 32 }));
+  await until(
+    () => takeSignal(childSignals.signalState) === Signal.SIGWINCH,
+    "resize SIGWINCH after cloned acquire",
+  );
+
+  const clonedRoot = structuredClone(f.root);
+  expect(clonedRoot.directory).not.toBe(f.root.directory);
+  const clonedDisplay = createTerminalSession({
+    controller: clonedRoot,
+    geometry: { columns: 80, rows: 24 },
+  });
+  cleanup.push(() => clonedDisplay.close("disposed"));
+  const clonedAuthority = must(
+    claimTerminalAuthority({
+      identity: structuredClone(clonedDisplay.identity),
+      process: clonedRoot,
+      checkActive: () => {},
+      policy,
+    }),
+  );
+  const group2 = must(clonedAuthority.createGroup({ initialMode: "cooked" }));
+  must(clonedAuthority.admitExisting({ group: group2, pid: child.pid }));
+  must(clonedAuthority.acquire({ group: group2, expected: null }));
+  await until(
+    () => takeSignal(childSignals.signalState) === Signal.SIGWINCH,
+    "cloned display controller acquire SIGWINCH",
+  );
+  must(clonedDisplay.resize({ columns: 120, rows: 40 }));
+  await until(
+    () => takeSignal(childSignals.signalState) === Signal.SIGWINCH,
+    "cloned display controller resize SIGWINCH",
+  );
+});
+
+test("mixed job signal delivery reaches owner-managed, plain, and reserved targets before callbacks", async () => {
+  const f = await createBrokerFixture();
+  const managed = await f.spawnGuest("source", -1);
+  const managedState = workerProcessState(managed.transport);
+  const job = managedState.job;
+
+  // Add a plain (non-directory) supervisor root and an unattached explicit reservation to `job`.
+  const plainPid = f.identities.pid();
+  const plainSignals = createPlainSignals();
+  f.supervisor.createRoot({ pid: plainPid, job, ...plainSignals });
+
+  const reservedPid = f.identities.pid();
+  const reservedSignals = createPlainSignals();
+  const explicitReserved = { pid: reservedPid, signals: reservedSignals };
+
+  setSignalDisposition(managedState.signals.signalState, Signal.SIGWINCH, SignalDisposition.HANDLE);
+  setSignalDisposition(plainSignals.signalState, Signal.SIGWINCH, SignalDisposition.HANDLE);
+  setSignalDisposition(reservedSignals.signalState, Signal.SIGWINCH, SignalDisposition.HANDLE);
+
+  // 1. supervisor.killJob must deliver to BOTH the owner-managed guest and the plain record.
+  f.supervisor.killJob(job, Signal.SIGWINCH);
+  await until(
+    () => signalPending(managedState.signals) && signalPending(plainSignals),
+    "supervisor.killJob mixed handled SIGWINCH",
+  );
+  expect(takeSignal(managedState.signals.signalState)).toBe(Signal.SIGWINCH);
+  expect(takeSignal(plainSignals.signalState)).toBe(Signal.SIGWINCH);
+
+  // 2. broker.killJob must deliver to the managed guest, plain record, and explicit reservation.
+  await f.broker.killJob(job, Signal.SIGWINCH, [explicitReserved]);
+  expect(takeSignal(managedState.signals.signalState)).toBe(Signal.SIGWINCH);
+  expect(takeSignal(plainSignals.signalState)).toBe(Signal.SIGWINCH);
+  expect(takeSignal(reservedSignals.signalState)).toBe(Signal.SIGWINCH);
+
+  // 3. Fatal job signal publishes outcomes for ALL targets before any exit callback runs.
+  let observedAllPublishedAtFirstCallback = false;
+  let exitCallbacks = 0;
+  const off = f.supervisor.onChildExit(() => {
+    if (exitCallbacks++ > 0) return;
+    observedAllPublishedAtFirstCallback =
+      readOutcome(managedState.signals.outcome)?.kind === "signaled" &&
+      readOutcome(plainSignals.outcome)?.kind === "signaled" &&
+      readOutcome(reservedSignals.outcome)?.kind === "signaled";
+  });
+  cleanup.push(off);
+
+  await f.broker.killJob(job, Signal.SIGTERM, [explicitReserved]);
+  expect(exitCallbacks).toBeGreaterThan(0);
+  expect(observedAllPublishedAtFirstCallback).toBe(true);
+  expect(readOutcome(managedState.signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGTERM,
+  });
+  expect(readOutcome(plainSignals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGTERM,
+  });
+  expect(readOutcome(reservedSignals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGTERM,
+  });
+});
+
+test("failed owner result and notice posts fault the owner and wake pending page and guest waiters", async () => {
+  // 1. Direct ProcessOwnerService: failed exec-committed post does not emit a fake operation error
+  //    reply, and when the fault post also throws, reportError receives the transport failure.
+  const directRoot = createWorkerProcessTransport({ capacity: 16 });
+  const directPipes = new PipePublicationRegistry();
+  directPipes.registerProcess(directRoot.pid);
+  const directVfs = new SharedArrayBuffer(8);
+  const directPosted: OwnerPageMessage[] = [];
+  const directReported: unknown[] = [];
+  const directService = new ProcessOwnerService({
+    postMessage(message) {
+      directPosted.push(message);
+      if (message.type === "exec-committed" || message.type === "fault")
+        throw new Error(`transport failed on ${message.type}`);
+    },
+    reportError(error) {
+      directReported.push(error);
+    },
+  });
+  cleanup.push(() => directService.stop());
+  directService.handle({
+    type: "root",
+    key: 1,
+    directory: directRoot.directory,
+    identity: directRoot.identity,
+    pipeRegistry: directPipes.handle(),
+    vfsAllocator: directVfs,
+  });
+  const directState = workerProcessState(directRoot);
+  controlStore(directState.imageAdmission, 0, -directRoot.generation);
+  directService.handle({
+    type: "exec-commit",
+    id: 1,
+    root: 1,
+    slot: directRoot.slot,
+    pid: directRoot.pid,
+    generation: directRoot.generation,
+  });
+  expect(directPosted.map((m) => m.type)).toEqual(["exec-committed", "fault"]);
+  expect(directReported).toHaveLength(1);
+
+  // 2. Failed signal-result + fault post against a pending page waiter (`broker.kill`).
+  const f1 = await createBrokerFixture({
+    hooks: {
+      onPage(message, forward) {
+        if (message.type === "signal-result" || message.type === "fault")
+          throw new Error(`post failed: ${message.type}`);
+        forward(message);
+      },
+    },
+  });
+  const proc1 = await f1.spawnGuest("source");
+  await expect(f1.broker.kill(proc1.pid, Signal.SIGTERM)).rejects.toThrow(/post failed/i);
+  await f1.broker.dispose();
+
+  // 3. Failed signal-notice + fault post against a pending guest waiter (`rootClient.killAsync`).
+  const f2 = await createBrokerFixture({
+    hooks: {
+      onPage(message, forward) {
+        if (message.type === "signal-notice" || message.type === "fault")
+          throw new Error(`post failed: ${message.type}`);
+        forward(message);
+      },
+    },
+  });
+  const proc2 = await f2.spawnGuest("source");
+  await expect(f2.rootClient.killAsync(proc2.pid, Signal.SIGINT)).rejects.toMatchObject({
+    errno: WASI_EIO,
+  });
+  await f2.broker.dispose();
+});
+
+test("fatal guest signal isolates throwing wake callbacks and rejects ack on failed required revocation", async () => {
+  // 1. A throwing optional controller.wake() callback must not skip required revocations or
+  //    supervisor retirement, and must be reported while still completing the fatal guest kill.
+  let wakeCalls = 0;
+  const f1 = await createBrokerFixture({
+    rootWake() {
+      wakeCalls++;
+      throw new Error("embedder wake failure");
+    },
+  });
+  const child1 = await f1.spawnGuest("source");
+  let revocationRan = false;
+  f1.supervisor.registerRevocation(child1.pid, () => {
+    revocationRan = true;
+  });
+
+  await f1.rootClient.killAsync(child1.pid, Signal.SIGINT);
+  expect(wakeCalls).toBeGreaterThan(0);
+  expect(revocationRan).toBe(true);
+  expect(f1.supervisor.get(child1.pid)?.result).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGINT,
+  });
+  expect(
+    f1.diagnostics.some(
+      (error) => error instanceof Error && error.message.includes("embedder wake failure"),
+    ),
+  ).toBe(true);
+
+  // 2. A throwing required host revocation must NOT send a success ack to the guest.
+  const ackMessages: Extract<OwnerControlMessage, { type: "signal-ack" }>[] = [];
+  const f2 = await createBrokerFixture({
+    hooks: {
+      onControl(message, forward) {
+        if (message.type === "signal-ack") ackMessages.push(message);
+        forward(message);
+      },
+    },
+  });
+  const child2 = await f2.spawnGuest("source");
+  const originalRevoke = f2.broker.revokeRuntimeProcess.bind(f2.broker);
+  let failOnce = true;
+  f2.broker.revokeRuntimeProcess = (pid: number, directoryId?: string) => {
+    if (pid === child2.pid && failOnce) {
+      failOnce = false;
+      throw new Error("required revocation failure");
+    }
+    return originalRevoke(pid, directoryId);
+  };
+
+  await expect(f2.rootClient.killAsync(child2.pid, Signal.SIGINT)).rejects.toMatchObject({
+    errno: WASI_EIO,
+  });
+  expect(ackMessages).toHaveLength(1);
+  expect(ackMessages[0]!.ok).toBe(false);
+  expect(ackMessages[0]!.errno).toBe(WASI_EIO);
+  expect(
+    f2.diagnostics.some(
+      (error) => error instanceof Error && error.message.includes("required revocation failure"),
+    ),
+  ).toBe(true);
 });

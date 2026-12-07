@@ -30,6 +30,7 @@ import {
   isSharedArrayBuffer,
   MapConstructor,
   mapClear,
+  mapDelete,
   mapForEach,
   mapGet,
   mapSet,
@@ -119,20 +120,26 @@ export type TerminalSignalDelivery = (
   signal: number,
 ) => void | Promise<void>;
 
-const directorySignals = new WeakMapConstructor<
-  SharedArrayBuffer,
-  TerminalSignalDelivery | undefined
->();
+const directorySignals = new MapConstructor<string, TerminalSignalDelivery>();
 
-/** Bind page-side terminal SIGWINCH fanout for `directory` to its process owner. */
-export function registerTerminalSignalDelivery(
+function terminalSignalKey(
   directory: SharedArrayBuffer,
+  rootSlot: number,
+  rootPid: number,
+): string {
+  const header = new Uint32ArrayConstructor(directory, 0, 8);
+  return `${header[2]}:${header[3]}:${rootSlot}:${rootPid}`;
+}
+
+/** Bind page-side terminal SIGWINCH fanout for a root directory incarnation to its process owner. */
+export function registerTerminalSignalDelivery(
+  root: { readonly directory: SharedArrayBuffer; readonly slot: number; readonly pid: number },
   deliver: TerminalSignalDelivery,
 ): () => void {
-  weakMapSet(directorySignals, directory, deliver);
+  const key = terminalSignalKey(root.directory, root.slot, root.pid);
+  mapSet(directorySignals, key, deliver);
   return () => {
-    if (weakMapGet(directorySignals, directory) === deliver)
-      weakMapSet(directorySignals, directory, undefined);
+    if (mapGet(directorySignals, key) === deliver) mapDelete(directorySignals, key);
   };
 }
 
@@ -683,7 +690,10 @@ export class Session {
     const targets = this.pendingWinch;
     this.pendingWinch = undefined;
     if (!targets?.length) return undefined;
-    const deliver = weakMapGet(directorySignals, this.identity.directory);
+    const deliver = mapGet(
+      directorySignals,
+      terminalSignalKey(this.identity.directory, this.identity.rootSlot, this.identity.rootPid),
+    );
     if (!deliver) return undefined;
     const pending = deliver(targets, Signal.SIGWINCH);
     if (!isInstance(pending, PromiseConstructor)) return undefined;

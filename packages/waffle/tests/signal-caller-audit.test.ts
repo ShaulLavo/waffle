@@ -90,6 +90,12 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "direct-SIGKILL",
   },
   {
+    file: "browser/process-broker/signal-dispatch.ts",
+    callee: "requestSignal",
+    enclosure: "publishFallbackSignal",
+    category: "self-delivery-or-fallback",
+  },
+  {
     file: "proc/abi.ts",
     callee: "requestSignal",
     enclosure: "signal",

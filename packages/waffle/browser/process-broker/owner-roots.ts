@@ -220,7 +220,11 @@ export class OwnerRoots {
 
   private handleSignalNotice(notice: OwnerSignalNotice): void {
     const rootPid = this.rootKeyToPid.get(notice.root);
-    if (rootPid === undefined) return;
+    if (rootPid === undefined) {
+      if (notice.fatalPids.length > 0)
+        throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
+      return;
+    }
     const root = this.roots.get(rootPid);
     this.broker.signalNotice(
       root ? workerProcessDirectoryId(root.transport) : undefined,
@@ -339,9 +343,8 @@ export class OwnerRoots {
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.host.registerRoot(transport, template);
-    const unregisterTerminalSignals = registerTerminalSignalDelivery(
-      transport.directory,
-      (targets, signal) => this.deliverTerminalSignal(transport.pid, targets, signal),
+    const unregisterTerminalSignals = registerTerminalSignalDelivery(transport, (targets, signal) =>
+      this.deliverTerminalSignal(transport.pid, targets, signal),
     );
     this.roots.set(transport.pid, { key, template, transport, unregisterTerminalSignals });
     this.rootKeyToPid.set(key, transport.pid);

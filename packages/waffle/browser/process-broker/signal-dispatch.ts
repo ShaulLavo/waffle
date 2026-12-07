@@ -61,10 +61,27 @@ export class SignalDispatch {
     for (const root of this.rootDirectories.transports())
       if (peekDirectoryJob(root.directory, job)) return true;
     const entry = this.options.table.job(job);
-    if (entry && !this.isDirectoryBackedJob(entry)) return true;
+    if (entry && (!this.isDirectoryBackedJob(entry) || this.hasPlainJobMember(entry))) return true;
     for (const root of this.rootDirectories.reservations())
-      if (root.job === job && !(root.outcome instanceof OutcomeCell)) return true;
+      if (root.job === job && !this.isOwnerManagedRoot(root)) return true;
     return false;
+  }
+  private hasPlainJobMember(entry: ProcessJob): boolean {
+    for (const pid of entry.members) {
+      const record = this.options.table.get(pid);
+      if (record && !(record.outcome instanceof OutcomeCell)) return true;
+    }
+    return false;
+  }
+  private isOwnerManagedRecord(record: ProcessRecord): boolean {
+    return (
+      record.outcome instanceof OutcomeCell &&
+      record.rootPid !== undefined &&
+      this.owners.rootKey(record.rootPid) !== undefined
+    );
+  }
+  private isOwnerManagedRoot(root: { readonly pid: number; readonly outcome: unknown }): boolean {
+    return root.outcome instanceof OutcomeCell && this.owners.rootKey(root.pid) !== undefined;
   }
   async kill(pid: number, signal: number): Promise<void> {
     const sig = checkedKillSignal(signal);
@@ -88,7 +105,7 @@ export class SignalDispatch {
     const direct = sig === Signal.SIGKILL ? this.directTarget(pid) : undefined;
     if (direct) {
       this.publishDirectKill(direct);
-      this.host.wake();
+      this.runOptional(() => this.host.wake());
     }
     const supervisor = await this.host.ready();
     if (this.host.suspended()) return;
@@ -105,26 +122,46 @@ export class SignalDispatch {
       if (this.host.suspended() || this.hasJob(job, reserved)) return;
       throw new ProcessError(ProcessErrno.SRCH, `unknown job ${job}`);
     }
+    return this.dispatchJob(job, sig, reserved, true);
+  }
+  private async dispatchJob(
+    job: number,
+    sig: number,
+    reserved: readonly { pid: number; signals: SignalTransport }[],
+    requireSupervisor: boolean,
+  ): Promise<void> {
+    if (this.host.suspended()) return;
     const roots = this.ownerRootsForJob(job);
+    const ownerResults: { readonly rootPid: number; readonly result: OwnerSignalResult }[] = [];
     const published = new Set<number>();
     for (const rootPid of roots) {
       const result = await this.signalOwnerJob(rootPid, job, sig);
       if (!result) return;
-      this.revokeOwnerResult(result, rootPid);
+      ownerResults.push({ rootPid, result });
       for (const pid of result.pids) published.add(pid);
     }
+    if (this.host.suspended()) return;
     const direct = this.directJobTargets(job, published, reserved);
-    if (sig === Signal.SIGKILL) {
-      for (const target of direct) {
-        this.publishDirectKill(target.signals);
-        published.add(target.pid);
-      }
+    for (const target of direct) {
+      this.publishDirectJobTarget(target.signals, sig);
+      published.add(target.pid);
     }
-    if (roots.length > 0 || (sig === Signal.SIGKILL && direct.length > 0)) this.host.wake();
+    for (const { rootPid, result } of ownerResults) this.revokeOwnerResult(result, rootPid);
+    const shouldWake = roots.length > 0 || direct.length > 0;
+    if (!requireSupervisor) return this.finishManagedJob(published, sig, shouldWake);
+    if (shouldWake) this.runOptional(() => this.host.wake());
     const supervisor = await this.host.ready();
     if (this.host.suspended()) return;
     this.observeTargets(supervisor, published, sig);
-    if (sig !== Signal.SIGKILL && direct.length > 0) this.deliverDirectJob(supervisor, direct, sig);
+  }
+  private finishManagedJob(published: ReadonlySet<number>, sig: number, shouldWake: boolean): void {
+    const supervisor = this.host.suspended() ? undefined : this.host.supervisor();
+    if (supervisor) this.observeTargets(supervisor, published, sig);
+    if (shouldWake) this.runOptional(() => this.host.wake());
+  }
+  private publishDirectJobTarget(target: SignalTransport, signal: number): void {
+    if (signal === Signal.SIGKILL) return this.publishDirectKill(target);
+    publishFallbackSignal(target, signal);
   }
   async publishProcessSignal(
     pid: number,
@@ -142,7 +179,7 @@ export class SignalDispatch {
     const supervisor = this.host.supervisor();
     if (!supervisor || supervisor.get(pid) !== captured) return false;
     supervisor.kill(pid, signal);
-    this.host.wake();
+    this.runOptional(() => this.host.wake());
     return true;
   }
   /**
@@ -173,13 +210,15 @@ export class SignalDispatch {
     });
   }
   deliverManagedJob(job: number, signal: number): void {
-    void this.deliverManagedGroup(job, signal).catch((error) => {
+    const sig = checkedKillSignal(signal);
+    if (sig === 0) return;
+    void this.dispatchJob(job, sig, [], false).catch((error) => {
       if (!this.host.suspended() && !this.owners.fault()) this.host.report(error);
     });
   }
   revokeAndWake(pid: number, directoryId?: string): void {
     this.host.revoke(pid, directoryId);
-    this.host.wake();
+    this.runOptional(() => this.host.wake());
   }
   handleOwnerNotice(
     directoryId: string | undefined,
@@ -187,12 +226,16 @@ export class SignalDispatch {
     fatalPids: readonly number[],
     signal: number,
   ): void {
-    for (const pid of fatalPids) this.host.revoke(pid, directoryId);
-    this.host.wake();
-    if (this.host.suspended()) return;
-    const supervisor = this.host.supervisor();
-    if (supervisor) this.observeTargets(supervisor, pids, signal);
-    this.host.pumpAndWatch();
+    const failures: unknown[] = [];
+    for (const pid of fatalPids)
+      this.runRequired(() => this.host.revoke(pid, directoryId), failures);
+    const supervisor = this.host.suspended() ? undefined : this.host.supervisor();
+    if (supervisor) this.observeTargetsSafely(supervisor, pids, signal, failures);
+    this.runOptional(() => this.host.wake());
+    if (!this.host.suspended()) this.runOptional(() => this.host.pumpAndWatch());
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Host signal reconciliation failed");
   }
   private async deliverManagedPid(pid: number, signal: number): Promise<void> {
     const sig = checkedKillSignal(signal);
@@ -205,28 +248,38 @@ export class SignalDispatch {
     const supervisor = this.host.supervisor();
     if (supervisor) this.observeTargets(supervisor, result.pids, sig);
   }
-  private async deliverManagedGroup(job: number, signal: number): Promise<void> {
-    const sig = checkedKillSignal(signal);
-    if (sig === 0) return;
-    const roots = this.ownerRootsForJob(job);
-    if (roots.length === 0) return;
-    const published = new Set<number>();
-    for (const rootPid of roots) {
-      const result = await this.owners.signalJob(rootPid, job, sig);
-      this.revokeOwnerResult(result, rootPid);
-      for (const pid of result.pids) published.add(pid);
-    }
-    this.host.wake();
-    if (this.host.suspended()) return;
-    const supervisor = this.host.supervisor();
-    if (supervisor) this.observeTargets(supervisor, published, sig);
-  }
   private observeTargets(
     supervisor: ProcessSupervisor,
     pids: Iterable<number>,
     signal: number,
   ): void {
     for (const pid of pids) if (supervisor.get(pid)) supervisor.observeSignal(pid, signal);
+  }
+  private observeTargetsSafely(
+    supervisor: ProcessSupervisor,
+    pids: Iterable<number>,
+    signal: number,
+    failures: unknown[],
+  ): void {
+    for (const pid of pids) {
+      this.runRequired(() => {
+        if (supervisor.get(pid)) supervisor.observeSignal(pid, signal);
+      }, failures);
+    }
+  }
+  private runRequired(step: () => void, failures: unknown[]): void {
+    try {
+      step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  private runOptional(step: () => void): void {
+    try {
+      step();
+    } catch (error) {
+      this.host.report(error);
+    }
   }
   private directTarget(pid: number): SignalTransport | undefined {
     const record = this.options.table.get(pid);
@@ -242,13 +295,13 @@ export class SignalDispatch {
     const targets: { readonly pid: number; readonly signals: SignalTransport }[] = [];
     const added = new Set(seen);
     for (const record of this.options.table.values()) {
-      if (record.job !== job || record.outcome instanceof OutcomeCell || added.has(record.pid))
+      if (record.job !== job || added.has(record.pid) || this.isOwnerManagedRecord(record))
         continue;
       added.add(record.pid);
       targets.push({ pid: record.pid, signals: record });
     }
     for (const root of this.rootDirectories.reservations()) {
-      if (root.job !== job || root.outcome instanceof OutcomeCell || added.has(root.pid)) continue;
+      if (root.job !== job || added.has(root.pid) || this.isOwnerManagedRoot(root)) continue;
       added.add(root.pid);
       targets.push({ pid: root.pid, signals: root });
     }
@@ -258,14 +311,6 @@ export class SignalDispatch {
       targets.push(entry);
     }
     return targets;
-  }
-  private deliverDirectJob(
-    supervisor: ProcessSupervisor,
-    targets: readonly { readonly pid: number }[],
-    signal: number,
-  ): void {
-    for (const target of targets)
-      if (supervisor.get(target.pid)) supervisor.kill(target.pid, signal);
   }
   private ownerRootForPid(pid: number): number | undefined {
     for (const [rootPid, root] of this.rootDirectories.entries()) {
@@ -312,7 +357,7 @@ export class SignalDispatch {
       this.host.revoke(sweptPid, directoryId);
       if (sweptPid !== pid) pids.push(sweptPid);
     }
-    this.host.wake();
+    this.runOptional(() => this.host.wake());
     return { found: true, pids };
   }
   private findDirectoryState(directory: SharedArrayBuffer, pid: number) {
@@ -350,7 +395,16 @@ export class SignalDispatch {
   }
   private reconcileOwnerResult(result: OwnerSignalResult, rootPid: number): void {
     this.revokeOwnerResult(result, rootPid);
-    this.host.wake();
+    this.runOptional(() => this.host.wake());
+  }
+}
+
+/** Non-owner fallback for plain records and unattached reservations outside any owner root. */
+function publishFallbackSignal(target: SignalTransport, signal: number): void {
+  try {
+    requestSignal(target, signal);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
   }
 }
 

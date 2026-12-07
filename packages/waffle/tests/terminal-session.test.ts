@@ -79,7 +79,7 @@ function fixture(
   const root = createWorkerProcessTransport({ capacity: 64 });
   const owner = checks.owner === false ? undefined : createOwnerCommits(root);
   const unregisterSignals = owner
-    ? registerTerminalSignalDelivery(root.directory, (targets, signal) => {
+    ? registerTerminalSignalDelivery(root, (targets, signal) => {
         owner.signalTargets(targets, signal);
       })
     : undefined;

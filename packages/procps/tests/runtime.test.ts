@@ -93,10 +93,7 @@ function definition(name: string) {
 
 // Test-only scheduling hooks keep the real context and genuine runtime grant. No send callback
 // is supplied to the production adapter, and no host or raw supervisor signal is used.
-function intercept(
-  name: string,
-  before: (context: HostCommandContext) => void | Promise<void>,
-) {
+function intercept(name: string, before: (context: HostCommandContext) => void | Promise<void>) {
   const def = definition(name);
   const load = def.load;
   const spy = spyOn(def, "load").mockImplementation(async () => {

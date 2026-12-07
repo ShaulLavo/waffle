@@ -99,6 +99,7 @@ const defaultOwnerWorker = (): Worker =>
 
 const nativeWorkerPost = globalThis.Worker?.prototype.postMessage;
 const nativePortPost = globalThis.MessagePort?.prototype.postMessage;
+const WASI_EIO = 29;
 
 interface LaunchedBacking {
   readonly aliases: readonly SharedArrayBuffer[];
@@ -1129,6 +1130,8 @@ export class ProcessOwnerHost {
 
   private handleSignalNotice(message: Extract<OwnerPageMessage, { type: "signal-notice" }>): void {
     if (this.faulted || this.disposed) return;
+    let ok = true;
+    let errno: number | undefined;
     try {
       this.options.signalNotice?.({
         root: message.root,
@@ -1137,10 +1140,16 @@ export class ProcessOwnerHost {
         signal: message.signal,
       });
     } catch (error) {
+      ok = false;
+      errno = error instanceof ProcessError ? error.errno : WASI_EIO;
       this.options.report(error);
     }
-    if (message.ack !== undefined && !this.faulted && !this.disposed)
-      this.postQuietly({ type: "signal-ack", id: message.ack });
+    if (message.ack === undefined || this.faulted || this.disposed) return;
+    this.postQuietly(
+      ok
+        ? { type: "signal-ack", id: message.ack, ok: true }
+        : { type: "signal-ack", id: message.ack, ok: false, errno: errno ?? WASI_EIO },
+    );
   }
 
   private retainInheritedBacking(payload: OwnerLaunchPayload): void {

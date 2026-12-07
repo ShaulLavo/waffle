@@ -42,6 +42,7 @@ import {
 
 /** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
 const OWNER_RECHECK_MS = 250;
+const WASI_EIO = 29;
 
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
@@ -96,8 +97,13 @@ export type OwnerControlMessage =
       readonly targets: readonly OwnerSignalTarget[];
       readonly signal: number;
     }
-  /** Page completed synchronous host revocation for a guest `signal-notice` carrying `ack`. */
-  | { readonly type: "signal-ack"; readonly id: number }
+  /** Page finished host reconciliation for a guest `signal-notice` carrying `ack`. */
+  | {
+      readonly type: "signal-ack";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly errno?: number;
+    }
   /** The page's canonical attach point created a controller for this pipe under `root`. */
   | { readonly type: "pipe-register"; readonly root: number; readonly pipe: PipeSharedHandle }
   /** The page's canonical attach point retired this pipe. */
@@ -185,6 +191,8 @@ export type OwnerPageMessage =
 
 export interface OwnerPage {
   postMessage(message: OwnerPageMessage): void;
+  /** Optional host error sink when a fault notice cannot be posted; defaults to uncaught microtask throw. */
+  reportError?(error: unknown): void;
 }
 
 /**
@@ -203,7 +211,10 @@ export class ProcessOwnerService {
   /** Pipe notices the page dispatched, per registered image; deleted with its retirement. */
   private readonly received = new Map<number, number>();
   /** Pending page host-revocation acknowledgements for fatal guest signal notices. */
-  private readonly signalAcks = new Map<number, { readonly root: number; resolve(): void }>();
+  private readonly signalAcks = new Map<
+    number,
+    { readonly root: number; resolve(result: number): void }
+  >();
   private nextSignalAck = 1;
   private readonly fence: NamedPipeFence;
   private kernel?: LaneKernel;
@@ -290,7 +301,7 @@ export class ProcessOwnerService {
         );
         return;
       case "signal-ack":
-        this.acknowledgeSignal(message.id);
+        this.acknowledgeSignal(message.id, message.ok, message.errno);
         return;
       case "image":
         this.register(message);
@@ -307,8 +318,7 @@ export class ProcessOwnerService {
         directory?.retire(message.id);
         if (directory) this.fence.retired(directory, message.id);
         else this.fence.changed();
-        if (!this.faulted)
-          this.page.postMessage({ type: "pipe-retired", root: message.root, id: message.id });
+        this.postPageMessage({ type: "pipe-retired", root: message.root, id: message.id });
         return;
       }
       case "pipe-notice":
@@ -373,30 +383,30 @@ export class ProcessOwnerService {
     this.rootUnreferenced(key);
   }
 
-  private acknowledgeSignal(id: number): void {
+  private acknowledgeSignal(id: number, ok: boolean, errno?: number): void {
     const pending = this.signalAcks.get(id);
     if (!pending) return;
     this.signalAcks.delete(id);
-    pending.resolve();
+    pending.resolve(ok ? 0 : -(errno ?? WASI_EIO));
   }
 
   private releaseRootSignalAcks(root: number): void {
     for (const [id, pending] of Array.from(this.signalAcks)) {
       if (pending.root !== root) continue;
       this.signalAcks.delete(id);
-      pending.resolve();
+      pending.resolve(-ProcessErrno.SRCH);
     }
   }
 
   private releaseAllSignalAcks(): void {
-    for (const pending of Array.from(this.signalAcks.values())) pending.resolve();
+    for (const pending of Array.from(this.signalAcks.values())) pending.resolve(-WASI_EIO);
     this.signalAcks.clear();
   }
 
   private handleExecCommit(message: Extract<OwnerControlMessage, { type: "exec-commit" }>): void {
     const root = this.roots.get(message.root);
     if (!root) {
-      this.page.postMessage({
+      this.postPageMessage({
         type: "exec-committed",
         id: message.id,
         ok: false,
@@ -405,24 +415,26 @@ export class ProcessOwnerService {
       });
       return;
     }
+    let reply: Extract<OwnerPageMessage, { type: "exec-committed" }>;
     try {
       const outcome = serveExecCommit(root, message.slot, message.pid, message.generation);
-      this.page.postMessage({
+      reply = {
         type: "exec-committed",
         id: message.id,
         ok: outcome.ok,
         fatal: outcome.fatal,
         ...(outcome.errno === undefined ? {} : { errno: outcome.errno }),
-      });
+      };
     } catch (error) {
-      this.page.postMessage({
+      reply = {
         type: "exec-committed",
         id: message.id,
         ok: false,
         fatal: 0,
         errno: spawnError(error).errno,
-      });
+      };
     }
+    this.postPageMessage(reply);
   }
 
   private handlePageSignal(
@@ -437,7 +449,7 @@ export class ProcessOwnerService {
   ): void {
     const root = this.roots.get(rootKey);
     if (!root) {
-      this.page.postMessage({
+      this.postPageMessage({
         type: "signal-result",
         id,
         ok: false,
@@ -449,9 +461,10 @@ export class ProcessOwnerService {
       });
       return;
     }
+    let reply: Extract<OwnerPageMessage, { type: "signal-result" }>;
     try {
       const outcome = run(root);
-      this.page.postMessage({
+      reply = {
         type: "signal-result",
         id,
         ok: true,
@@ -459,9 +472,9 @@ export class ProcessOwnerService {
         delivered: outcome.delivered,
         pids: outcome.pids,
         fatalPids: outcome.fatalPids,
-      });
+      };
     } catch (error) {
-      this.page.postMessage({
+      reply = {
         type: "signal-result",
         id,
         ok: false,
@@ -470,15 +483,16 @@ export class ProcessOwnerService {
         pids: [],
         fatalPids: [],
         errno: spawnError(error).errno,
-      });
+      };
     }
+    this.postPageMessage(reply);
   }
 
   private rootUnreferenced(key: number): void {
     if (!this.releasedRoots.has(key)) return;
     for (const image of this.images.values()) if (image.root.key === key) return;
     this.releasedRoots.delete(key);
-    if (!this.faulted) this.page.postMessage({ type: "root-retired", key });
+    this.postPageMessage({ type: "root-retired", key });
   }
 
   /** False once the page released `root`: its buffers take no new work. */
@@ -499,7 +513,7 @@ export class ProcessOwnerService {
     void Promise.allSettled(requests).then(() => {
       this.images.delete(key);
       this.inflight.delete(key);
-      if (!this.faulted) this.page.postMessage({ type: "image-settled", key });
+      this.postPageMessage({ type: "image-settled", key });
       if (image) this.rootUnreferenced(image.root.key);
     });
   }
@@ -541,7 +555,8 @@ export class ProcessOwnerService {
     if (this.faulted) return;
     // Every claimed spawn (or undecodable frame that may have posted an attachment) gets one
     // disposition before DONE: a payload, or this refusal. Non-attachment ops emit neither.
-    if (emitRefused && result < 0) this.page.postMessage({ type: "refused", key: image.key, id });
+    if (emitRefused && result < 0 && !this.postPageMessage({ type: "refused", key: image.key, id }))
+      return;
     lane.complete(id, result);
     wakeDirectory(image.handle.directory);
   }
@@ -555,7 +570,7 @@ export class ProcessOwnerService {
       return 0;
     }
     const ack = this.nextSignalAck++;
-    const acknowledged = Promise.withResolvers<void>();
+    const acknowledged = Promise.withResolvers<number>();
     this.signalAcks.set(ack, { root: image.root.key, resolve: acknowledged.resolve });
     try {
       this.postSignalNotice(image.root.key, outcome, ack);
@@ -563,24 +578,19 @@ export class ProcessOwnerService {
       this.signalAcks.delete(ack);
       throw error;
     }
-    await acknowledged.promise;
-    return 0;
+    return acknowledged.promise;
   }
 
   private postSignalNotice(root: number, outcome: GuestSignalOutcome, ack?: number): void {
-    try {
-      this.page.postMessage({
-        type: "signal-notice",
-        root,
-        pids: outcome.pids,
-        fatalPids: outcome.fatalPids,
-        signal: outcome.signal,
-        ...(ack === undefined ? {} : { ack }),
-      });
-    } catch (error) {
-      this.faultOwner(error);
-      throw new OwnerFaulted();
-    }
+    const posted = this.postPageMessage({
+      type: "signal-notice",
+      root,
+      pids: outcome.pids,
+      fatalPids: outcome.fatalPids,
+      signal: outcome.signal,
+      ...(ack === undefined ? {} : { ack }),
+    });
+    if (!posted) throw new OwnerFaulted();
   }
 
   /**
@@ -616,15 +626,22 @@ export class ProcessOwnerService {
 
   /** A failed post faults the owner and unwinds the turn: nothing after it may run. */
   private launch(payload: OwnerLaunchPayload): void {
+    if (!this.postPageMessage({ type: "launch", payload })) throw new OwnerFaulted();
+  }
+
+  private postPageMessage(message: OwnerPageMessage): boolean {
+    if (this.faulted) return false;
     try {
-      this.page.postMessage({ type: "launch", payload });
+      this.page.postMessage(message);
+      return true;
     } catch (error) {
       this.faultOwner(error);
-      throw error;
+      return false;
     }
   }
 
   private faultOwner(error: unknown): void {
+    if (this.faulted) return;
     this.faulted = true;
     this.doorbell?.stop();
     this.tick.stop();
@@ -636,16 +653,7 @@ export class ProcessOwnerService {
   /** Drop the lane, then tell the page once no call holds it: the page then frees its charge. */
   private releaseKernel(kernel: LaneKernel): void {
     void kernel.stopped().then(() => {
-      if (this.faulted) return;
-      try {
-        this.page.postMessage({ type: "kernel-released" });
-      } catch (error) {
-        // The page would keep the lane until it stops this owner: report that as the fault it is.
-        this.faulted = true;
-        this.doorbell?.stop();
-        this.tick.stop();
-        this.reportFault(error);
-      }
+      this.postPageMessage({ type: "kernel-released" });
     });
   }
 
@@ -653,8 +661,16 @@ export class ProcessOwnerService {
     try {
       this.page.postMessage({ type: "fault", message: String(error) });
     } catch {
-      // The page also sees the Worker's error event from the rethrown failure.
+      this.reportFatalError(error);
     }
+  }
+
+  private reportFatalError(error: unknown): void {
+    if (this.page.reportError) {
+      this.page.reportError(error);
+      return;
+    }
+    reportError(error);
   }
 }
 
