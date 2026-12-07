@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { CommandCleanupError, startOwned } from "./owned-command.ts";
 
 export interface QualityStep {
@@ -25,9 +26,6 @@ type WritableLike = Pick<NodeJS.WriteStream, "write"> & {
   readonly destroyed?: boolean;
   readonly writableEnded?: boolean;
   readonly errored?: unknown;
-  once?: (event: string, listener: (...args: unknown[]) => void) => unknown;
-  off?: (event: string, listener: (...args: unknown[]) => void) => unknown;
-  removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
 };
 
 export interface RunQualityOptions {
@@ -276,15 +274,6 @@ function readExact(fd: number, target: Uint8Array): number {
   return offset;
 }
 
-function removeListener(
-  target: WritableLike,
-  event: string,
-  listener: (...args: unknown[]) => void,
-): void {
-  if (typeof target.off === "function") target.off(event, listener);
-  else target.removeListener?.(event, listener);
-}
-
 function isTerminalStream(target: WritableLike): boolean {
   return Boolean(target.destroyed || target.writableEnded || target.errored);
 }
@@ -294,125 +283,184 @@ function isBrokenPipeError(error: unknown): boolean {
   return code === "EPIPE" || code === "ERR_STREAM_DESTROYED";
 }
 
-function observePendingStreamError(
-  target: WritableLike,
-  existingError: unknown,
-  onError: (error: unknown) => void,
-  cleanup: () => void,
-): Promise<boolean> {
-  if (existingError !== undefined) {
-    cleanup();
-    if (isBrokenPipeError(existingError)) return Promise.resolve(false);
-    return Promise.reject(existingError);
-  }
-  const done = Promise.withResolvers<boolean>();
-  let settled = false;
-  const finish = (error: unknown): void => {
-    if (settled) return;
-    settled = true;
-    clearImmediate(fallback);
-    removeListener(target, "error", onDeferredError);
-    cleanup();
-    if (error === undefined || isBrokenPipeError(error)) {
-      done.resolve(false);
-      return;
-    }
-    done.reject(error);
-  };
-  const onDeferredError = (error: unknown): void => {
-    onError(error);
-    finish(error);
-  };
-  if (typeof target.once === "function") target.once("error", onDeferredError);
-  // `setImmediate` runs after Node/Bun's `nextTick` queue where Writable emits synchronous `_write` errors.
-  const fallback = setImmediate(() => finish(target.errored));
-  return done.promise;
-}
+/**
+ * Session-scoped destination wrapper for spool replay. Keeps one error/close/finish subscription
+ * attached to a Node/Bun `Writable` across the replay phase and awaits each write callback through
+ * terminal error/close settlement, while falling back to direct `write()` on minimal test doubles.
+ */
+class ReplaySink {
+  closed: boolean;
+  private readonly stream: Writable | undefined;
+  private readonly waiters = new Set<() => void>();
+  private sawErrorEvent = false;
+  private sawCloseEvent = false;
+  private hasFatalError = false;
+  private fatalError: unknown;
 
-async function writeWithBackpressure(
-  target: WritableLike,
-  chunk: Uint8Array,
-  signal: AbortSignal,
-): Promise<boolean> {
-  if (signal.aborted || isTerminalStream(target)) return false;
-  let caughtError: unknown;
-  let sawError = false;
-  const recordError = (error: unknown): void => {
-    if (sawError) return;
-    sawError = true;
-    caughtError = error;
-  };
-  const hasEvents = typeof target.once === "function";
-  if (hasEvents) target.once!("error", recordError);
-  let ok: boolean;
-  try {
-    ok = target.write(chunk);
-  } catch (error) {
-    if (hasEvents) removeListener(target, "error", recordError);
-    throw error;
-  }
-  const removeError = (): void => {
-    if (hasEvents) removeListener(target, "error", recordError);
-  };
-  if (sawError || target.errored) {
-    return observePendingStreamError(
-      target,
-      sawError ? caughtError : undefined,
-      recordError,
-      removeError,
-    );
-  }
-  if (ok) {
-    removeError();
-    return !isTerminalStream(target);
-  }
-  if (isTerminalStream(target)) {
-    removeError();
-    return false;
-  }
-  if (!hasEvents) return true;
-  const ready = Promise.withResolvers<boolean>();
-  const finish = (canContinue: boolean, error?: unknown): void => {
-    removeListener(target, "drain", onDrain);
-    removeListener(target, "close", onStop);
-    removeListener(target, "finish", onStop);
-    removeListener(target, "error", onAsyncError);
-    removeError();
-    signal.removeEventListener("abort", onStop);
-    if (error !== undefined && !isBrokenPipeError(error)) {
-      ready.reject(error);
-      return;
+  private readonly onError = (error: unknown): void => {
+    this.sawErrorEvent = true;
+    this.closed = true;
+    if (!isBrokenPipeError(error) && !this.hasFatalError) {
+      this.hasFatalError = true;
+      this.fatalError = error;
     }
-    ready.resolve(canContinue);
+    this.notify();
   };
-  const onDrain = (): void => finish(true);
-  const onStop = (): void => finish(false);
-  const onAsyncError = (error: unknown): void => finish(false, error);
-  target.once!("drain", onDrain);
-  target.once!("close", onStop);
-  target.once!("finish", onStop);
-  target.once!("error", onAsyncError);
-  signal.addEventListener("abort", onStop, { once: true });
-  if (signal.aborted || isTerminalStream(target)) {
-    finish(false, target.errored);
+
+  private readonly onClose = (): void => {
+    this.sawCloseEvent = true;
+    this.closed = true;
+    this.notify();
+  };
+
+  private readonly onFinish = (): void => {
+    this.closed = true;
+    this.notify();
+  };
+
+  constructor(private readonly target: WritableLike) {
+    this.closed = isTerminalStream(target);
+    if (target.errored && !isBrokenPipeError(target.errored)) {
+      this.hasFatalError = true;
+      this.fatalError = target.errored;
+    }
+    if (target instanceof Writable) {
+      this.stream = target;
+      target.on("error", this.onError);
+      target.on("close", this.onClose);
+      target.on("finish", this.onFinish);
+    }
   }
-  return ready.promise;
+
+  dispose(): void {
+    if (this.stream === undefined) return;
+    this.stream.off("error", this.onError);
+    this.stream.off("close", this.onClose);
+    this.stream.off("finish", this.onFinish);
+    this.waiters.clear();
+  }
+
+  async write(chunk: Uint8Array, signal: AbortSignal): Promise<boolean> {
+    if (this.hasFatalError) throw this.fatalError;
+    if (this.closed || signal.aborted) return false;
+    if (isTerminalStream(this.target)) {
+      this.closed = true;
+      if (this.target.errored && !isBrokenPipeError(this.target.errored)) {
+        throw this.target.errored;
+      }
+      return false;
+    }
+    if (this.stream === undefined) return this.writeMinimal(chunk);
+    return this.writeWritable(this.stream, chunk, signal);
+  }
+
+  private notify(): void {
+    for (const waiter of this.waiters) waiter();
+  }
+
+  private writeMinimal(chunk: Uint8Array): boolean {
+    try {
+      this.target.write(chunk);
+    } catch (error) {
+      this.closed = true;
+      if (isBrokenPipeError(error)) return false;
+      throw error;
+    }
+    if (isTerminalStream(this.target)) {
+      this.closed = true;
+      return false;
+    }
+    return true;
+  }
+
+  private writeWritable(
+    target: Writable,
+    chunk: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const done = Promise.withResolvers<boolean>();
+    let settled = false;
+    let callbackDone = false;
+    let hasCallbackError = false;
+    let callbackError: unknown;
+
+    const settle = (canContinue: boolean, error?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      this.waiters.delete(tryFinish);
+      signal.removeEventListener("abort", onAbort);
+      if (error !== undefined && !isBrokenPipeError(error)) {
+        done.reject(error);
+        return;
+      }
+      done.resolve(canContinue);
+    };
+
+    const tryFinish = (): void => {
+      if (settled) return;
+      if (this.hasFatalError) {
+        settle(false, this.fatalError);
+        return;
+      }
+      if (hasCallbackError) {
+        if (this.sawErrorEvent || this.sawCloseEvent) settle(false, callbackError);
+        return;
+      }
+      if (this.closed) {
+        settle(false);
+        return;
+      }
+      if (!callbackDone) return;
+      if (isTerminalStream(target)) {
+        this.closed = true;
+        settle(false);
+        return;
+      }
+      settle(true);
+    };
+
+    const onAbort = (): void => settle(false);
+    this.waiters.add(tryFinish);
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      target.write(chunk, (error) => {
+        callbackDone = true;
+        if (error !== null && error !== undefined) {
+          hasCallbackError = true;
+          callbackError = error;
+          this.closed = true;
+        }
+        tryFinish();
+      });
+    } catch (error) {
+      this.waiters.delete(tryFinish);
+      signal.removeEventListener("abort", onAbort);
+      this.closed = true;
+      if (isBrokenPipeError(error)) return Promise.resolve(false);
+      return Promise.reject(error);
+    }
+    tryFinish();
+    return done.promise;
+  }
 }
 
 async function pumpFrame(
   readFd: number,
-  target: WritableLike,
+  sink: ReplaySink,
   length: number,
   scratch: Uint8Array,
   signal: AbortSignal,
 ): Promise<boolean> {
   let remaining = length;
   while (remaining > 0) {
+    if (signal.aborted) return false;
     const slice = scratch.subarray(0, Math.min(remaining, scratch.byteLength));
     const readBytes = readExact(readFd, slice);
     if (readBytes === 0) return false;
-    if (!(await writeWithBackpressure(target, slice.slice(0, readBytes), signal))) return false;
     remaining -= readBytes;
+    if (sink.closed) continue;
+    await sink.write(slice.slice(0, readBytes), signal);
   }
   return true;
 }
@@ -456,7 +504,7 @@ class SpoolOutput {
     this.fd = undefined;
   }
 
-  async flushTo(stdout: WritableLike, stderr: WritableLike, signal: AbortSignal): Promise<void> {
+  async flushTo(stdout: ReplaySink, stderr: ReplaySink, signal: AbortSignal): Promise<void> {
     this.close();
     if (!this.hasData) return;
     const readFd = openSync(this.path, "r");
@@ -465,11 +513,12 @@ class SpoolOutput {
     const scratch = new Uint8Array(SPOOL_READ_CHUNK_BYTES);
     try {
       for (;;) {
-        if (signal.aborted) break;
+        if (signal.aborted || (stdout.closed && stderr.closed)) break;
         const readHeader = readExact(readFd, header);
         if (readHeader < 5) break;
         const target = header[0] === STREAM_STDOUT ? stdout : stderr;
-        if (!(await pumpFrame(readFd, target, view.getUint32(1, false), scratch, signal))) break;
+        const ok = await pumpFrame(readFd, target, view.getUint32(1, false), scratch, signal);
+        if (!ok) break;
       }
     } finally {
       closeSync(readFd);
@@ -743,6 +792,11 @@ async function runPhase(
   let nextFlush = 0;
   let failed = false;
 
+  const stdoutSink = spoolDir ? new ReplaySink(options.stdout) : undefined;
+  let stderrSink = stdoutSink;
+  if (spoolDir && options.stderr !== options.stdout) {
+    stderrSink = new ReplaySink(options.stderr);
+  }
   let flushChain: Promise<void> = Promise.resolve();
   let flushError: unknown;
   let hasFlushError = false;
@@ -753,11 +807,15 @@ async function runPhase(
     }
     failed = true;
   };
+  const flushSpool = async (spool: SpoolOutput | undefined): Promise<void> => {
+    if (spool === undefined || stdoutSink === undefined || stderrSink === undefined) return;
+    await spool.flushTo(stdoutSink, stderrSink, signal);
+  };
   const drainReady = async (): Promise<void> => {
     while (!hasFlushError && nextFlush < outcomes.length && outcomes[nextFlush] !== undefined) {
       const target = outcomes[nextFlush]!;
       nextFlush += 1;
-      await target.spool?.flushTo(options.stdout, options.stderr, signal);
+      await flushSpool(target.spool);
     }
   };
   const scheduleFlush = (): Promise<void> => {
@@ -783,9 +841,7 @@ async function runPhase(
     const settled = await Promise.allSettled(Array.from({ length: limit }, () => worker()));
     await flushChain;
     for (let index = nextFlush; !hasFlushError && index < outcomes.length; index += 1) {
-      await outcomes[index]?.spool
-        ?.flushTo(options.stdout, options.stderr, signal)
-        .catch(recordFlushError);
+      await flushSpool(outcomes[index]?.spool).catch(recordFlushError);
     }
     const workerError = firstWorkerError(settled);
     if (workerError !== undefined) throw workerError;
@@ -796,6 +852,8 @@ async function runPhase(
     return firstFailure?.exitCode ?? 0;
   } finally {
     for (const spool of spools) spool?.close();
+    stdoutSink?.dispose();
+    if (stderrSink !== stdoutSink) stderrSink?.dispose();
     cleanupSpoolDir(spoolDir, options.stderr);
   }
 }
