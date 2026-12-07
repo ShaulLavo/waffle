@@ -960,9 +960,7 @@ test("pending group signal taking fatal default later retires sibling threads, r
     });
     expect(revokedPids).toContain(main);
     expect(revokedPids).toContain(thread);
-    expect(exitTargets.some((targets) => targets.includes(main) && targets.includes(thread))).toBe(
-      true,
-    );
+    expect(exitTargets).toEqual([[main]]);
   };
 
   await runPendingDefaultCase("restore-default");
@@ -1071,4 +1069,126 @@ test("catchable group signal falls back to a running sibling if the primary exit
     SIGNAL_PENDING,
   );
   expect(controlLoad(thread2State.signals.signalState, SIGTERM) & SIGNAL_PENDING).toBe(0);
+});
+
+test("supervisor thread fatal default retires siblings when leader exit awaits acknowledgement and spares them while leader is live", async () => {
+  const terminated: number[] = [];
+  const registry = new ExecutableRegistry();
+  const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  registry.register("/bin/worker", { module: emptyModule, adapter: "test" });
+  let heldLeader = -1;
+  let allowLeaderExit = false;
+  const supervisor = new ProcessSupervisor({
+    registry,
+    canConfirmExit: (pid) => pid !== heldLeader || allowLeaderExit,
+    launch: (context) => ({
+      terminate: () => {
+        terminated.push(context.pid);
+      },
+    }),
+  });
+  cleanup.push(() => supervisor.dispose());
+  const supRoot = supervisor.createRoot();
+
+  // Case 1: leader published ordinary exit 0, but its output-drain acknowledgement is held.
+  const main = supervisor.spawn(supRoot, {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    fds: [],
+  });
+  heldLeader = main;
+  await supervisor.start(main);
+  const threadA = supervisor.spawn(main, {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    processKind: "thread",
+    fds: [],
+  });
+  const threadB = supervisor.spawn(main, {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    processKind: "thread",
+    fds: [],
+  });
+  await supervisor.start(threadA);
+  await supervisor.start(threadB);
+  let threadBRevoked = false;
+  supervisor.registerRevocation(threadB, () => {
+    threadBRevoked = true;
+  });
+  const threadBExits: { readonly pid: number; readonly result: unknown }[] = [];
+  const offExit = supervisor.onChildExit((event) => {
+    if (event.pid === threadB) threadBExits.push(event);
+  });
+  cleanup.push(offExit);
+
+  supervisor.exit(main, 0);
+  expect(supervisor.get(main)?.result).toBeNull();
+  expect(readOutcome(supervisor.get(main)!.outcome)).toMatchObject({ kind: "exited", code: 0 });
+
+  supervisor.defaultSignal(threadA, SIGTERM);
+  expect(threadBRevoked).toBe(true);
+  expect(threadBExits).toMatchObject([
+    { pid: threadB, result: { kind: "signaled", code: SIGTERM } },
+  ]);
+  expect(terminated).toContain(threadA);
+  expect(terminated).toContain(threadB);
+  expect(supervisor.get(main)?.result).toBeNull();
+  expect(readOutcome(supervisor.get(main)!.outcome)).toMatchObject({ kind: "exited", code: 0 });
+
+  allowLeaderExit = true;
+  supervisor.exit(main, 0);
+  expect(supervisor.get(main)?.result).toMatchObject({ kind: "exited", code: 0 });
+
+  // Case 2: genuinely live leader negative control — thread fatal default spares leader and peer.
+  const liveMain = supervisor.spawn(supRoot, {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    fds: [],
+  });
+  await supervisor.start(liveMain);
+  const liveThreadA = supervisor.spawn(liveMain, {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    processKind: "thread",
+    fds: [],
+  });
+  const liveThreadB = supervisor.spawn(liveMain, {
+    executable: "/bin/worker",
+    argv: ["/bin/worker"],
+    env: {},
+    cwd: "/",
+    job: -1,
+    processKind: "thread",
+    fds: [],
+  });
+  await supervisor.start(liveThreadA);
+  await supervisor.start(liveThreadB);
+  let liveThreadBRevoked = false;
+  supervisor.registerRevocation(liveThreadB, () => {
+    liveThreadBRevoked = true;
+  });
+
+  supervisor.defaultSignal(liveThreadA, SIGTERM);
+  expect(liveThreadBRevoked).toBe(false);
+  expect(readOutcome(supervisor.get(liveMain)!.outcome)).toBeNull();
+  expect(readOutcome(supervisor.get(liveThreadB)!.outcome)).toBeNull();
+  expect(terminated).toContain(liveThreadA);
+  expect(terminated).not.toContain(liveMain);
+  expect(terminated).not.toContain(liveThreadB);
 });

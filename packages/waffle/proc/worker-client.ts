@@ -1425,18 +1425,18 @@ export class WorkerProcessClient {
     settleDirectoryJobLifetimes(transport.directory);
     this.retireAccesses();
     if (winner.kind !== "signaled" || !revokeProcess) {
-      this.announceExit(siblings);
+      this.announceExit();
       return true;
     }
     // A failing revocation hook still propagates, but only after the exit is announced. When the
     // notice fails too, both failures propagate together.
     const revocation = this.revokeTargets(revokeProcess, pid, siblings, source);
     if (!revocation) {
-      this.announceExit(siblings);
+      this.announceExit();
       return true;
     }
     try {
-      this.announceExit(siblings);
+      this.announceExit();
     } catch (error) {
       throw new ExitCompletionError(revocation.error, error);
     }
@@ -1463,13 +1463,11 @@ export class WorkerProcessClient {
     }
     return first;
   }
-  private announceExit(siblings: readonly number[] = []): void {
+  private announceExit(): void {
     const { pid, transport, notify } = this.completion;
     wakeWorkerProcess(transport);
     settleDirectoryJobLifetimes(transport.directory);
-    const targets = [pid];
-    for (let index = 0; index < siblings.length; index++) arrayAppend(targets, siblings[index]!);
-    notify({ type: "runtime-proc", operation: "exit", transport, targets });
+    notify({ type: "runtime-proc", operation: "exit", transport, targets: [pid] });
   }
   /**
    * Select this process's ordinary terminal outcome, an exit status or a terminating signal, and

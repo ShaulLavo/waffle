@@ -1,6 +1,10 @@
 import { controlLoad } from "./control.js";
-import { directoryHasProcessSibling } from "./directory.js";
-import { claimOutcome, readOutcome, startStatus } from "./outcome.js";
+import {
+  directoryHasProcessSibling,
+  directoryLogicalMembers,
+  isCollectedProcess,
+} from "./directory.js";
+import { claimOutcome, readOutcome, startStatus, type OutcomeWord } from "./outcome.js";
 import type { CommandPrograms } from "./registry.js";
 import { requestSignal, terminateSignal } from "./signals.js";
 import { describeStartError } from "./start-diagnostic.ts";
@@ -64,6 +68,26 @@ function addWakeListener(
     listeners.delete(listener);
     if (listeners.size === 0) registry.delete(id);
   };
+}
+
+function isAuthoritativelyLive(outcome: OutcomeWord): boolean {
+  try {
+    return readOutcome(outcome) === null;
+  } catch (error) {
+    if (isCollectedProcess(error)) return false;
+    throw error;
+  }
+}
+
+function terminateDirectoryRow(
+  member: ReturnType<typeof directoryLogicalMembers>[number],
+  signal: number,
+): void {
+  try {
+    terminateSignal(member.signals, signal);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+  }
 }
 
 /** Owns exit confirmation and consumer retirement through the last physical stop. */
@@ -438,18 +462,52 @@ export class ProcessRetirement {
     const base = pending.length === 1 ? pending[0]! : Promise.all(pending).then(() => {});
     return owned ? base.then(() => this.closeOwnedJobs(record, winner)) : base;
   }
+  private hasLiveProcessLeader(
+    record: ProcessRecord,
+    directoryMembers: ReturnType<typeof directoryLogicalMembers>,
+  ): boolean {
+    if (record.processKind !== "thread") return false;
+    for (const member of directoryMembers) {
+      if (
+        member.pid !== record.pid &&
+        member.processKind === "process" &&
+        isAuthoritativelyLive(member.signals.outcome)
+      )
+        return true;
+    }
+    for (const candidate of this.table.values()) {
+      if (
+        candidate.pid !== record.pid &&
+        candidate.processIdentity.pid === record.processIdentity.pid &&
+        candidate.processKind === "process" &&
+        !candidate.result &&
+        isAuthoritativelyLive(candidate.outcome)
+      )
+        return true;
+    }
+    return false;
+  }
   private terminateLogicalSiblings(record: ProcessRecord, signal: number): ProcessRecord[] {
+    const directoryMembers =
+      record.observation.kind === "directory"
+        ? directoryLogicalMembers(record.observation.directory, record.processIdentity.pid)
+        : [];
+    if (this.hasLiveProcessLeader(record, directoryMembers)) return [];
     const siblings: ProcessRecord[] = [];
     for (const candidate of this.table.values()) {
       if (
         candidate.pid === record.pid ||
         candidate.processIdentity.pid !== record.processIdentity.pid ||
         candidate.result ||
-        this.finishing.has(candidate.pid)
+        this.finishing.has(candidate.pid) ||
+        !isAuthoritativelyLive(candidate.outcome)
       )
         continue;
-      if (record.processKind === "thread" && candidate.processKind === "process") return [];
       siblings.push(candidate);
+    }
+    for (const member of directoryMembers) {
+      if (member.pid === record.pid || !isAuthoritativelyLive(member.signals.outcome)) continue;
+      terminateDirectoryRow(member, signal);
     }
     for (const sibling of siblings) terminateSignal(sibling, signal);
     return siblings;

@@ -34,7 +34,7 @@ import { FilesystemSection } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
-import { beginDirectoryAdmission } from "../proc/directory.js";
+import { beginDirectoryAdmission, directoryLogicalMembers } from "../proc/directory.js";
 import type { SupervisorOptions } from "../proc/supervisor.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
@@ -53,6 +53,7 @@ import { ProcessTable } from "../proc/table.js";
 import {
   ProcessError,
   ProcessErrno,
+  Signal,
   type ExecRequest,
   type ProcessContext,
   type SpawnRequest,
@@ -2410,6 +2411,50 @@ test("post-fence exec rollback in generation 1 reopens admission so parent setpg
     expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.root.pid)).toBe(
       -ProcessErrno.ACCES,
     );
+  } finally {
+    await f.close();
+  }
+});
+
+test("leader fatal default on supervisor signals a reserved thread with a held launch and prevents launch", async () => {
+  const f = await fixture();
+  try {
+    const leaderState = workerProcessState(f.broker.transportFor(f.pid)!);
+    expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
+    f.holdLaunches();
+    const tid = f.caller.service.spawn(f.pid, {
+      ...request({ cwd: "/" }),
+      job: -1,
+      processKind: "thread",
+    });
+    expect(f.table.get(tid)).toBeUndefined();
+    const workersBefore = f.workers.length;
+    setSignalDisposition(leaderState.signals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE);
+    expect(await f.parent.service.killGroupAsync(f.root.pid, f.pid, Signal.SIGTERM)).toBe(0);
+    expect(readOutcome(leaderState.signals.outcome)).toBeNull();
+    const threadExits: { readonly pid: number; readonly result: unknown }[] = [];
+    const offExit = f.supervisor.onChildExit((event) => {
+      if (event.pid === tid) threadExits.push(event);
+    });
+    try {
+      f.supervisor.defaultSignal(f.pid, Signal.SIGTERM);
+      const threadRow = directoryLogicalMembers(f.root.directory, f.pid).find(
+        (member) => member.pid === tid,
+      );
+      expect(threadRow).toBeDefined();
+      expect(readOutcome(threadRow!.signals.outcome)).toMatchObject({
+        kind: "signaled",
+        code: Signal.SIGTERM,
+      });
+      await f.deliverLaunch(tid);
+      await until(() => threadExits.length > 0);
+      expect(f.workers.length).toBe(workersBefore);
+      expect(threadExits).toMatchObject([
+        { pid: tid, result: { kind: "signaled", code: Signal.SIGTERM } },
+      ]);
+    } finally {
+      offExit();
+    }
   } finally {
     await f.close();
   }
