@@ -184,6 +184,26 @@ function hasSysrootOutputs(sysroot: string): boolean {
   return wasiSysrootOutputs.every((name) => existsSync(resolve(sysroot, "lib", wasiTarget, name)));
 }
 
+function resolvePhysicalPath(target: string): string {
+  let current = resolve(target);
+  const trailing: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    trailing.push(basename(current));
+    current = parent;
+  }
+  const base = existsSync(current) ? realpathSync(current) : current;
+  return trailing.length === 0 ? base : resolve(base, ...trailing.toReversed());
+}
+
+function isOwnedStagingName(entry: string, prefix: string): boolean {
+  if (!entry.startsWith(prefix)) return false;
+  const suffix = entry.slice(prefix.length);
+  const stem = suffix.endsWith(".lock") ? suffix.slice(0, -".lock".length) : suffix;
+  return /^waffle-\d+$/.test(stem);
+}
+
 function isStagingLockFree(lockPath: string): boolean {
   if (!existsSync(lockPath)) return true;
   const probe = spawnSync("flock", ["-n", lockPath, "true"], { stdio: "ignore" });
@@ -207,7 +227,7 @@ function cleanStagingEntry(cacheDir: string, entry: string): void {
 function cleanStaleStaging(cacheDir: string, prefix: string): void {
   if (!existsSync(cacheDir)) return;
   for (const entry of readdirSync(cacheDir)) {
-    if (!entry.startsWith(prefix)) continue;
+    if (!isOwnedStagingName(entry, prefix)) continue;
     cleanStagingEntry(cacheDir, entry);
   }
 }
@@ -243,7 +263,7 @@ function usesCanonicalLayout(recipe: WasiBuildRecipe): boolean {
     waffle: recipe.waffle,
     env: recipe.env,
   }).sysroot;
-  return resolve(recipe.sysroot) === canonical;
+  return resolvePhysicalPath(recipe.sysroot) === resolvePhysicalPath(canonical);
 }
 
 function buildIntoStaging(
@@ -281,7 +301,7 @@ function prepareOverrideSysroot(
   verifyAdjacentReceiptIfPresent(config.sysroot, config.identity);
   mkdirSync(parentDir, { recursive: true });
   cleanStaleStaging(parentDir, prefix);
-  const stagingSysroot = resolve(parentDir, `${prefix}${process.pid}`);
+  const stagingSysroot = resolve(parentDir, `${prefix}waffle-${process.pid}`);
   const stagingLock = `${stagingSysroot}.lock`;
   try {
     buildIntoStaging(
@@ -328,7 +348,7 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
   }
   mkdirSync(cacheDir, { recursive: true });
   cleanStaleStaging(cacheDir, stagingPrefix);
-  const stagingDir = resolve(cacheDir, `${stagingPrefix}${process.pid}`);
+  const stagingDir = resolve(cacheDir, `${stagingPrefix}waffle-${process.pid}`);
   const stagingLock = `${stagingDir}.lock`;
   const stagingSysroot = resolve(stagingDir, "sysroot");
   try {

@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -218,11 +219,7 @@ printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
     const cacheEntries = readdirSync(dirname(config.directory));
     assert.ok(!cacheEntries.some((name) => name.includes(".staging.")));
   } finally {
-    if (childPid !== undefined) {
-      try {
-        process.kill(-childPid, "SIGKILL");
-      } catch {}
-    }
+    killIfAlive(childPid === undefined ? undefined : -childPid);
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -354,10 +351,18 @@ test("explicit sysroot override verifies recipes, routes canonical overrides thr
     const overrideSysroot = resolve(root, "custom-cache/libc-sysroot");
     const overrideRecipe: WasiBuildRecipe = { ...baseRecipe, sysroot: overrideSysroot };
 
-    // Cold explicit override builds atomically and writes its recipe receipt.
+    // Cold explicit override cleans owned stale stages while preserving unrelated sibling backups.
+    const backupDir = resolve(root, "custom-cache/libc-sysroot.staging.backup");
+    const staleOwned = resolve(root, "custom-cache/libc-sysroot.staging.waffle-999999");
+    mkdirSync(backupDir, { recursive: true });
+    writeFileSync(resolve(backupDir, "keep.txt"), "preserve-backup");
+    mkdirSync(staleOwned, { recursive: true });
+    writeFileSync(resolve(staleOwned, "old.txt"), "stale");
     wasiBuildEnvironment(overrideRecipe, ".build/guest");
     assert.ok(existsSync(resolve(overrideSysroot, "recipe.sha256")));
     assert.ok(existsSync(resolve(overrideSysroot, "lib/wasm32-wasip1/waffle-locks.o")));
+    assert.equal(readFileSync(resolve(backupDir, "keep.txt"), "utf8"), "preserve-backup");
+    assert.ok(!existsSync(staleOwned), "owned stale staging dir must be reclaimed");
     // Warm explicit override reuses cleanly.
     wasiBuildEnvironment(overrideRecipe, ".build/guest");
 
@@ -379,19 +384,24 @@ test("explicit sysroot override verifies recipes, routes canonical overrides thr
     assert.match(coldBadRun.stderr, /Incomplete patched libc cache/);
     assert.ok(!existsSync(coldBadSysroot), "cold build must not publish when adjacent receipt mismatches");
 
-    // Explicit override naming the canonical sysroot path uses the canonical lock and layout.
+    // Explicit override via a symlink alias to `.build/wasi-libc` uses the canonical lock and layout.
     const canonicalConfig = wasiBuildConfiguration(baseRecipe);
-    const [canonOverrideCmd, canonOverrideArgs] = wasiSysrootCommand({
-      ...baseRecipe,
-      sysroot: canonicalConfig.sysroot,
-    });
+    const cacheParent = dirname(canonicalConfig.directory);
+    mkdirSync(cacheParent, { recursive: true });
+    const cacheAlias = resolve(root, "wasi-libc-alias");
+    symlinkSync(cacheParent, cacheAlias);
+    const aliasedSysroot = resolve(cacheAlias, canonicalConfig.identity, "sysroot");
+    const [aliasCmd, aliasArgs] = wasiSysrootCommand({ ...baseRecipe, sysroot: aliasedSysroot });
     const [canonDefaultCmd, canonDefaultArgs] = wasiSysrootCommand(baseRecipe);
-    assert.equal(canonOverrideCmd, canonDefaultCmd);
-    assert.deepEqual(canonOverrideArgs, canonDefaultArgs);
-    wasiBuildEnvironment({ ...baseRecipe, sysroot: canonicalConfig.sysroot }, ".build/guest");
+    assert.equal(aliasCmd, canonDefaultCmd);
+    assert.deepEqual(aliasArgs, canonDefaultArgs);
+    wasiBuildEnvironment({ ...baseRecipe, sysroot: aliasedSysroot }, ".build/guest");
     assert.ok(existsSync(resolve(canonicalConfig.directory, "recipe.sha256")));
-    // Subsequent default invocation reuses the canonical build cleanly.
+    // Subsequent default invocation reuses the canonical build cleanly without rebuilding.
+    const buildsBeforeDefault = readFileSync(resolve(root, "builds"), "utf8").trim().split("\n").length;
     wasiBuildEnvironment(baseRecipe, ".build/guest");
+    const buildsAfterDefault = readFileSync(resolve(root, "builds"), "utf8").trim().split("\n").length;
+    assert.equal(buildsAfterDefault, buildsBeforeDefault);
 
     // Tampered adjacent recipe.sha256 fails closed.
     const canonicalDir = resolve(root, "canonical-copy");
