@@ -1,3 +1,5 @@
+import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
+import { bunWorkers, type WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
 import type { MemberLease } from "../../group/state.js";
 import type { LaunchedTicket } from "../../memory/reservations.js";
 import { atomicsWaitAsyncFor } from "../../proc/intrinsics/host.ts";
@@ -27,6 +29,11 @@ interface ImageMessages {
   publicationFailed(): void;
 }
 
+interface GuestExitWatch {
+  readonly lifetime: LifetimeAnchors;
+  ready: boolean;
+}
+
 /** Owns one native Worker and the allocation receipt for that image. */
 export class WorkerImage {
   #worker?: Worker;
@@ -34,6 +41,11 @@ export class WorkerImage {
   #guestEnded = false;
   #posted = false;
   #retiredUnstarted = false;
+  #grouped = false;
+  #watchingClose = false;
+  #exitWatch?: GuestExitWatch;
+  #exitOutcome?: boolean;
+  #exitWaiters: ((proven: boolean) => void)[] = [];
   readonly #reservationOwner: number;
   /** The one native terminate() of this Worker, started early or by the stop path. */
   #ended?: Promise<void>;
@@ -57,6 +69,7 @@ export class WorkerImage {
     report: (error: unknown) => void,
   ): void {
     const worker = (this.#worker = pool.take(source));
+    this.watchClose(worker);
     markStart(this.start, "worker-constructed");
     const launched = (this.#launched = commit());
     if (graphics)
@@ -71,7 +84,13 @@ export class WorkerImage {
   ): void {
     const worker = this.#worker;
     if (!worker) throw new Error("Worker image has no acquired worker");
+    this.#grouped = group !== undefined;
+    const published = this.armLifetime(request, group);
     worker.onmessage = ({ data }: MessageEvent<RuntimeWorkerMessage>) => {
+      if (isWorkerLifetimeReply(data)) {
+        this.armExitWatch(data);
+        return;
+      }
       startMessage(this.start, data, this.memory, this.context.outcome);
       if (guestFinished(data?.type)) this.endGuest();
       events.message(data);
@@ -83,18 +102,19 @@ export class WorkerImage {
     try {
       if (readOutcome(this.context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker publication");
-      const ports: Transferable[] = [request.filesystem.port];
-      if (request.notifications) ports.push(request.notifications.port);
-      if (request.network) ports.push(request.network.port);
-      if (request.graphics) ports.push(request.graphics.port);
-      if (request.processOwner) ports.push(request.processOwner.attachments);
+      const ports: Transferable[] = [published.filesystem.port];
+      if (published.notifications) ports.push(published.notifications.port);
+      if (published.network) ports.push(published.network.port);
+      if (published.graphics) ports.push(published.graphics.port);
+      if (published.processOwner) ports.push(published.processOwner.attachments);
       const bootstrap: RuntimeWorkerRequest | ObservedPreview1Bootstrap = operations
-        ? [request, operations]
-        : request;
+        ? [published, operations]
+        : published;
       worker.postMessage(bootstrap, group ? ports.concat(group.transfer) : ports);
       this.#posted = true;
       markStart(this.start, "start-posted");
     } catch (error) {
+      this.releaseExitWatch();
       events.publicationFailed();
       throw error;
     }
@@ -112,12 +132,26 @@ export class WorkerImage {
     this.#launched?.controlAllocated(buffer);
   }
 
-  retireAllocation(): void {
-    this.#launched?.stopped();
+  retireAllocation(unmapped = true): void {
+    this.#launched?.stopped(unmapped);
   }
 
   stopFailed(errors: readonly unknown[]): void {
+    this.releaseExitWatch();
+    this.#exitWaiters = [];
     this.#launched?.failed(errors);
+  }
+
+  /**
+   * Run `callback` once this Worker's physical exit is proven (`true`) or unprovable (`false`).
+   * Native `terminate()` returning is never proof on its own.
+   */
+  whenExited(callback: (proven: boolean) => void): void {
+    if (this.#exitOutcome !== undefined) {
+      callback(this.#exitOutcome);
+      return;
+    }
+    this.#exitWaiters.push(callback);
   }
 
   /**
@@ -145,7 +179,10 @@ export class WorkerImage {
     attachments?: StopDrain,
   ): Promise<void> {
     const worker = this.#worker;
-    if (!worker) return;
+    if (!worker) {
+      if (!this.#posted) this.settleExit(!this.#grouped);
+      return;
+    }
     let ended: Promise<void> | undefined;
     // A busy Wasm thread cannot reliably be terminated on iOS Safari. Select SIGKILL
     // and allow bounded unwind first. Exec replacement stops the image without ending
@@ -171,6 +208,86 @@ export class WorkerImage {
     worker.onmessage = null;
     worker.onerror = null;
     this.#worker = undefined;
+    this.expectExit();
+  }
+
+  /** Bun dispatches a trusted `close` event after its Worker realm is destroyed. */
+  private watchClose(worker: Worker): void {
+    if (!bunWorkers || typeof worker.addEventListener !== "function") return;
+    this.#watchingClose = true;
+    const onClose = (event: Event) => {
+      if (!event.isTrusted) return;
+      worker.removeEventListener?.("close", onClose);
+      this.settleExit(true);
+    };
+    worker.addEventListener("close", onClose);
+  }
+
+  private armLifetime(
+    request: RuntimeWorkerRequest,
+    group: ReturnType<MemberLease["launch"]> | undefined,
+  ): RuntimeWorkerRequest {
+    if (group || bunWorkers) return request;
+    const locks = lifetimeLocks();
+    if (!locks) return request;
+    const lifetime = new LifetimeAnchors(locks, "waffle-guest");
+    this.#exitWatch = { lifetime, ready: false };
+    return { ...request, lifetime: lifetime.arm };
+  }
+
+  private armExitWatch({ name, client }: WorkerLifetimeReply): void {
+    const watch = this.#exitWatch;
+    if (!watch || watch.lifetime.arm.exit !== name || watch.ready) return;
+    if (!client) {
+      this.releaseExitWatch();
+      return;
+    }
+    watch.ready = true;
+    watch.lifetime.identify(client);
+    watch.lifetime.awaitExit(
+      () => this.settleExit(true),
+      () => this.settleExit(false),
+      false,
+    );
+  }
+
+  private expectExit(): void {
+    if (this.#exitOutcome !== undefined) return;
+    if (!this.#posted) {
+      this.releaseExitWatch();
+      this.settleExit(true);
+      return;
+    }
+    if (this.#grouped) {
+      this.releaseExitWatch();
+      this.settleExit(false);
+      return;
+    }
+    if (bunWorkers) {
+      if (!this.#watchingClose) this.settleExit(false);
+      return;
+    }
+    const watch = this.#exitWatch;
+    if (watch?.ready) {
+      watch.lifetime.expectExit();
+      return;
+    }
+    this.releaseExitWatch();
+    this.settleExit(false);
+  }
+
+  private releaseExitWatch(): void {
+    this.#exitWatch?.lifetime.release();
+    this.#exitWatch = undefined;
+  }
+
+  private settleExit(proven: boolean): void {
+    if (this.#exitOutcome !== undefined) return;
+    this.#exitOutcome = proven;
+    this.releaseExitWatch();
+    const waiters = this.#exitWaiters;
+    this.#exitWaiters = [];
+    for (const waiter of waiters) waiter(proven);
   }
 
   /** Calls the Worker's terminate() once; every caller awaits that one result. */
@@ -214,6 +331,12 @@ export class WorkerImage {
 export interface StopDrain {
   drain(): Promise<void> | undefined;
   terminated(): void;
+}
+
+function isWorkerLifetimeReply(
+  data: RuntimeWorkerMessage | undefined,
+): data is WorkerLifetimeReply {
+  return typeof data === "object" && data !== null && data.type === "worker-lifetime";
 }
 
 /** Messages posted once the guest can no longer run. */

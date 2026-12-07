@@ -86,8 +86,15 @@ async function fixture(
     request?: RuntimeWorkerRequest;
     native?: NodeWorker;
     stopped?: Promise<void>;
+    private readonly closeListeners = new Set<(event: Event) => void>();
     constructor() {
       workers.push(this);
+    }
+    addEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.delete(listener);
     }
     postMessage(request: RuntimeWorkerRequest, transfer: Transferable[]) {
       this.request = request;
@@ -103,6 +110,8 @@ async function fixture(
       if (!this.request) return Promise.resolve();
       return (this.stopped ??= stopping.then(async () => {
         await this.native?.terminate();
+        for (const listener of Array.from(this.closeListeners))
+          listener({ isTrusted: true } as Event);
       }));
     }
   }

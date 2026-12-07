@@ -816,6 +816,7 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
     // The page ledger, installed first, never receives a finalization callback.
     globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
     const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
     const runtime=createRuntime({sharedMemory:platform});
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
@@ -823,10 +824,12 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
     await runtime.filesystem.writeFile("/hello","hello");
     const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
     assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
-    const settled=lanes();
+    { ${settled} }
+    const settledCount=lanes();
     // Each run's command root and its child each had a lane of their own.
     for (let cycle=0;cycle<6;cycle++) await runtime.run("/usr/bin/cat",["/hello"]);
-    assert.equal(lanes(),settled);
+    { ${settled} }
+    assert.equal(lanes(),settledCount);
     await runtime.dispose();
   `);
 });
@@ -878,6 +881,7 @@ test("runtime.run returns its child's filesystem lane before resolving when the 
       return pending;
     };
     const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
     const runtime=createRuntime({sharedMemory:platform});
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
@@ -888,6 +892,7 @@ test("runtime.run returns its child's filesystem lane before resolving when the 
     assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
     assert.equal(gated,1);
     assert.equal(ackDelivered,true);
+    ${settled}
     assert.equal(childReleased,1);
     assert.equal(releasedBeforeAck,false);
     assert.equal(lanes(),before);
@@ -1703,3 +1708,90 @@ test("a command whose request area is denied fails its run and installs nothing"
     await runtime.dispose();
   `);
 }, 30_000);
+
+for (const pastDisposal of [false, true])
+  test(`a non-group guest whose terminate returns without exit proof keeps its charges ${pastDisposal ? "past runtime disposal" : "until exit is proven"}`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+      import assert from "node:assert/strict";
+      const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+      const {ReadyWorkerPool}=await import(${url("../browser/process-broker/worker-pool.ts")});
+      const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+      const {createRuntime}=await import(${url("../runtime.ts")});
+      const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+      const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+      const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+      const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+      globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+      const values=Reflect.get(ledger,"values");
+      const holders=Reflect.get(ledger,"holders");
+      const charged=(sab)=>holders.has(values.get(sab)?.id);
+      let guestWorker;
+      let guestRequest;
+      let terminateCalls=0;
+      const take=ReadyWorkerPool.prototype.take;
+      ReadyWorkerPool.prototype.take=function(source){
+        const worker=take.call(this,source);
+        const post=worker.postMessage.bind(worker);
+        worker.postMessage=(message,transfer)=>{
+          const req=Array.isArray(message)?message[0]:message;
+          guestRequest=req;
+          return post(message,transfer);
+        };
+        worker.terminate=()=>{ terminateCalls++; };
+        guestWorker=worker;
+        return worker;
+      };
+      const runtime=createRuntime({sharedMemory:platform});
+      try {
+        await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+        await runtime.filesystem.writeFile("/hello","hello");
+        const broker=(await commandOwners.get(runtime)()).broker;
+        const owner=Reflect.get(Reflect.get(broker,"owners"),"host");
+        let rootBuffers;
+        const retire=broker.retireCommandRoot.bind(broker);
+        broker.retireCommandRoot=(root)=>{
+          rootBuffers=[root.directory,root.commandTransfer,root.data.pipeRegistry.buffer];
+          return retire(root);
+        };
+        const result=await runtime.run("/usr/bin/cat",["/hello"]);
+        assert.deepEqual(result.exit,{kind:"exited",code:0,status:0});
+        assert.ok(guestWorker&&guestRequest&&rootBuffers);
+        assert.equal(terminateCalls,1);
+        const fsLane=guestRequest.filesystem.sab;
+        const ownerLane=guestRequest.processOwner.lane;
+        const ownerBody=guestRequest.processOwner.body;
+        const controlState=guestRequest.controlGrant.state;
+        // Forged untrusted close event cannot prove exit.
+        guestWorker.dispatchEvent(new Event("close"));
+        while (Reflect.get(owner,"releasing").size) await new Promise((resolve)=>setTimeout(resolve,5));
+        await runtime.filesystem.drain();
+        for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+        assert.equal(charged(fsLane),true,"filesystem lane stays charged before exit proof");
+        assert.equal(charged(ownerLane),true,"owner lane stays charged before exit proof");
+        assert.equal(charged(ownerBody),true,"owner body stays charged before exit proof");
+        assert.equal(charged(controlState),true,"control grant state stays charged before exit proof");
+        for (const buffer of rootBuffers)
+          assert.equal(charged(buffer),true,"command root buffer stays charged before exit proof");
+        if (${pastDisposal}) {
+          await runtime.dispose();
+          for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+          assert.equal(charged(fsLane),true,"filesystem lane stays charged across disposal");
+          assert.equal(charged(ownerLane),true,"owner lane stays charged across disposal");
+          assert.equal(charged(ownerBody),true,"owner body stays charged across disposal");
+          assert.equal(charged(controlState),true,"control grant state stays charged across disposal");
+          for (const buffer of rootBuffers)
+            assert.equal(charged(buffer),true,"command root buffer stays charged across disposal");
+        }
+        const all=[fsLane,ownerLane,ownerBody,controlState,...rootBuffers];
+        Worker.prototype.terminate.call(guestWorker);
+        const deadline=Date.now()+5000;
+        while (all.some(charged)&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,5));
+        assert.equal(all.filter(charged).length,0,"every buffer refunds once exit is proven");
+      } finally {
+        if (guestWorker) Worker.prototype.terminate.call(guestWorker);
+        await runtime.dispose().catch(()=>{});
+      }
+      process.exit(0);
+    `);
+  }, 30_000);

@@ -1,3 +1,4 @@
+import { reportWorkerLifetime, type HoldWorkerLifetime } from "../../core/worker-exit-lock.js";
 import { BLOCK_SIZE } from "../types.js";
 import { BLOCKS_PER_EXTENT, decodeSuperblockSlot } from "./format.js";
 import { DISKFS_OPFS_META, DISKFS_OPFS_ROOT, opfsExtentFileName } from "./opfs-layout.js";
@@ -631,10 +632,18 @@ export function attachOpfsIoWorkerPort(port: MessagePort): OpfsIoWorkerEngine {
 /** Install the OPFS I/O Worker bootstrap listener on a DedicatedWorkerGlobalScope. */
 export function installOpfsIoWorker(scope: {
   onmessage: ((event: MessageEvent) => void) | null;
+  postMessage?(message: unknown, transfer?: Transferable[]): void;
 }): void {
   scope.onmessage = (event: MessageEvent) => {
-    const msg = event.data as { readonly type?: string; readonly port?: MessagePort } | null;
-    if (msg?.type === "attach-port" && msg.port) {
+    const msg = event.data as
+      | HoldWorkerLifetime
+      | { readonly type?: string; readonly port?: MessagePort }
+      | null;
+    if (msg?.type === "holdLifetime" && "arm" in msg) {
+      reportWorkerLifetime(msg, (reply) => scope.postMessage?.(reply));
+      return;
+    }
+    if (msg?.type === "attach-port" && "port" in msg && msg.port) {
       attachOpfsIoWorkerPort(msg.port);
     }
   };

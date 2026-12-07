@@ -376,11 +376,18 @@ test("a kernel whose ready reply was lost keeps its OPFS I/O Worker until its di
   withBrowserStorage();
   const kernel = lostReadyKernel();
   class OpfsIo {
-    addEventListener(): void {}
-    removeEventListener(): void {}
+    private readonly closeListeners = new Set<(event: Event) => void>();
+    addEventListener(type: string, listener: (event: Event) => void): void {
+      if (type === "close") this.closeListeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: Event) => void): void {
+      if (type === "close") this.closeListeners.delete(listener);
+    }
     postMessage(): void {}
     terminate(): void {
       kernel.events.push("opfs:stop");
+      for (const listener of Array.from(this.closeListeners))
+        listener({ isTrusted: true } as Event);
     }
   }
   const restoreWorker = swapGlobalWorker(

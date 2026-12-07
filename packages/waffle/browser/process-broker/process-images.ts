@@ -115,6 +115,8 @@ interface RuntimeChild {
   threads?: Promise<ThreadAggregate | undefined>;
   memory: BigInt64Array;
   identity: Omit<WorkerMemoryObservation, "bytes">;
+  /** Token for MappedDirectories so a pending exit proof never pins this child's transports. */
+  readonly directoryToken: object;
   notifications?: NotificationBridge;
   filesystem: FilesystemIdentity;
   context: ProcessContext;
@@ -197,7 +199,9 @@ interface ImageHost {
     filesystem: FilesystemIdentity,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
   retireProcessOwnerImage(key: number): void;
-  /** A launched image's guest stopped; `unmapped` false for a memory group member. */
+  /** The launched image's Worker stop settled (terminate returned); close its attachment join. */
+  processOwnerImageStopSettled(key: number): void;
+  /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
   processOwnerImageStopped(key: number, unmapped: boolean): void;
   /** What its Worker's terminate waits for on the image's attachment port. */
   processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain;
@@ -285,7 +289,7 @@ export class ProcessImages {
   );
 
   /** Every Worker that held a process's lanes stopped; see `HeldLanes`. */
-  lanesStopped(pid: number, identity: FilesystemIdentity, unmapped: boolean): void {
+  lanesStopped(pid: number, identity: Pick<FilesystemIdentity, "pid">, unmapped: boolean): void {
     this.#heldLanes.stopped(pid, identity, unmapped);
   }
 
@@ -767,13 +771,14 @@ export class ProcessImages {
         job: state.job,
         directory: workerProcessDirectoryId(transport),
       },
+      directoryToken: {},
       acknowledged: false,
       failed: false,
       stopped: false,
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
-    this.#directories.mapped(child.identity.directory, child);
+    this.#directories.mapped(child.identity.directory, child.directoryToken);
     context.registerRevocation(() => {
       this.options.filesystem.revoke(filesystem);
       void child.threads
@@ -870,6 +875,7 @@ export class ProcessImages {
         job: state.job,
         directory: workerProcessDirectoryId(transport),
       },
+      directoryToken: {},
       filesystem,
       context,
       workerImage,
@@ -884,7 +890,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
-    this.#directories.mapped(child.identity.directory, child);
+    this.#directories.mapped(child.identity.directory, child.directoryToken);
     const operations = this.captureOperations(child, options, diagnostics);
     context.registerRevocation(() => this.disposeNetwork(child));
     let connection: FilesystemConnection | undefined;
@@ -1331,7 +1337,7 @@ export class ProcessImages {
         .then(() => {
           child.stopped = true;
           this.lanesStopped(child.context.pid, child.filesystem, true);
-          this.#directories.stopped(child.identity.directory, child, true);
+          this.#directories.stopped(child.identity.directory, child.directoryToken, true);
           if (child.ownerImage !== undefined)
             this.host.processOwnerImageStopped(child.ownerImage, true);
           if (this.children.get(child.context.pid) === child)
@@ -1358,12 +1364,9 @@ export class ProcessImages {
         child.reaped = this.options.filesystem.reap(child.filesystem);
       if (child.reaped) await child.reaped.catch(() => {});
       child.group?.stopped();
-      child.workerImage?.retireAllocation();
-      // A group member's stop is no exit proof: its Worker may still map its lanes.
-      this.lanesStopped(child.context.pid, child.filesystem, !child.group);
-      this.#directories.stopped(child.identity.directory, child, !child.group);
-      if (child.ownerImage !== undefined)
-        this.host.processOwnerImageStopped(child.ownerImage, !child.group);
+      if (child.ownerImage !== undefined) this.host.processOwnerImageStopSettled(child.ownerImage);
+      const unmapped = this.settleUnmapping(child);
+      if (replacing && unmapped) await unmapped;
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();
@@ -1384,6 +1387,34 @@ export class ProcessImages {
     });
     this.#imageStops.set(child.context.pid, child.stopping);
     return child.stopping;
+  }
+  private settleUnmapping(child: RuntimeChild): Promise<void> | undefined {
+    const pid = child.context.pid;
+    const filesystem = { pid: child.filesystem.pid };
+    const directory = child.identity.directory;
+    const token = child.directoryToken;
+    const ownerImage = child.ownerImage;
+    const workerImage = child.workerImage;
+    const settle = (proven: boolean) => {
+      workerImage?.retireAllocation(proven);
+      this.lanesStopped(pid, filesystem, proven);
+      this.#directories.stopped(directory, token, proven);
+      if (ownerImage !== undefined) this.host.processOwnerImageStopped(ownerImage, proven);
+    };
+    if (child.group || !workerImage) {
+      // A group member's stop is no exit proof: its Worker may still map its lanes.
+      settle(!child.group);
+      return;
+    }
+    let settled = false;
+    const wait = new Promise<void>((resolve) => {
+      workerImage.whenExited((proven) => {
+        settled = true;
+        settle(proven);
+        resolve();
+      });
+    });
+    return settled ? undefined : wait;
   }
   private async stopAcceptedAdapter(child: RuntimeChild): Promise<void> {
     await child.launch.pending?.acquired;

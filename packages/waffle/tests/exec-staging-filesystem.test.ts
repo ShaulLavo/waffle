@@ -103,8 +103,15 @@ async function fixture(
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
     request!: RuntimeWorkerRequest;
+    private readonly closeListeners = new Set<(event: Event) => void>();
     constructor() {
       workers.push(this);
+    }
+    addEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.delete(listener);
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
@@ -112,6 +119,8 @@ async function fixture(
     /** A terminated image is unreachable from the page, as a real Worker's would be. */
     terminate() {
       workers.splice(workers.indexOf(this), 1);
+      for (const listener of Array.from(this.closeListeners))
+        listener({ isTrusted: true } as Event);
     }
     emit(data: unknown) {
       this.onmessage?.({ data } as MessageEvent);

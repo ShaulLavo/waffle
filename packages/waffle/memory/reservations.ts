@@ -83,9 +83,8 @@ interface Holder {
   readonly memory?: WeakRef<WebAssembly.Memory>;
   receipts: number;
   state: HolderState;
-  /** Handed out beyond the runtime: only its own proof returns it, never disposal. */
   exposed: boolean;
-  /** A group backing some member's Worker may still map: never refunded at disposal. */
+  deferred: boolean;
   unproven: boolean;
 }
 export interface SharedMemorySnapshot {
@@ -329,7 +328,7 @@ export interface Ticket {
 }
 export interface LaunchedTicket {
   controlAllocated(buffer: SharedArrayBuffer): void;
-  stopped(): void;
+  stopped(unmapped?: boolean): void;
   failed(errors: readonly unknown[]): void;
 }
 export interface BufferCharge {
@@ -337,6 +336,8 @@ export interface BufferCharge {
   readonly charged: boolean;
   /** Mark the buffer handed out beyond this runtime without holding it strongly. */
   expose(): void;
+  /** Hold the buffer across runtime disposal until an explicit `release()` proof or GC. */
+  defer(): void;
   /** Return the buffer's charge if still live and unexposed, even after collection. */
   release(): void;
 }
@@ -448,7 +449,7 @@ function shapeKey(shape: GroupMemoryShape): string {
  */
 function refundable(holder: Holder, unproven: boolean): boolean {
   if (!holder.value && !holder.memory) return true;
-  if (holder.exposed || holder.unproven) return false;
+  if (holder.exposed || holder.deferred || holder.unproven) return false;
   if (holder.label === "memory-group")
     return holder.state === "idle" || holder.state === "awaiting-collection";
   if (
@@ -659,6 +660,7 @@ export class SharedMemoryLedger {
       state,
       receipts: 0,
       exposed: false,
+      deferred: false,
       unproven: false,
       ...(memory ? { memory: new WeakRef(memory) } : {}),
       ...(value ? { value: new WeakRef(value) } : {}),
@@ -901,13 +903,13 @@ export class SharedMemoryLedger {
     };
     const launched: LaunchedTicket = {
       controlAllocated: (buffer) => control.receipt(buffer),
-      stopped: () => {
+      stopped: (unmapped = true) => {
         if (phase !== "launched") return;
         if (alias && !alias.physicalStop) throw new Error("Shared alias requires physical stop");
         phase = "settled";
         release();
         if (guest) this.holders.delete(guest.id);
-        control.stopped();
+        control.stopped(unmapped);
       },
       failed: () => {
         if (phase !== "launched") return;
@@ -933,7 +935,7 @@ export class SharedMemoryLedger {
         phase = "settled";
         release();
         if (guest) this.holders.delete(guest.id);
-        control.stopped();
+        control.stopped(true);
         if (alias) {
           alias.admission = "settled";
           alias.phase = "aborted";
@@ -1040,13 +1042,13 @@ export class SharedMemoryLedger {
         if (received > consumedControlBytes(grant))
           throw new TypeError("Control receipt exceeds charged allocations");
       },
-      stopped: () => {
+      stopped: (unmapped: boolean) => {
         if (settled) return;
         settled = true;
         this.holders.delete(holder.id);
-        // The grant's state word went only to the stopped Worker. A memory group member's stop
-        // is no exit proof, so its Worker may still map the word: it waits for its receipt.
-        if (stopUnmaps) this.releaseProven(state);
+        // The grant's state word went only to the stopped Worker. Without exit proof (a memory
+        // group member, or an unproven guest exit), its Worker may still map the word.
+        if (stopUnmaps && unmapped) this.releaseProven(state, runtime, "control");
         const consumed = consumedControlBytes(grant);
         if (!consumed) return;
         const debt = this.record(
@@ -1546,9 +1548,8 @@ export class SharedMemoryLedger {
       get charged() {
         return holders.get(holder.id) === holder;
       },
-      expose: () => {
-        holder.exposed = true;
-      },
+      expose: () => void (holder.exposed = true),
+      defer: () => void (holder.deferred = true),
       release: () => this.releaseHolder(holder, runtime, label),
     };
   }

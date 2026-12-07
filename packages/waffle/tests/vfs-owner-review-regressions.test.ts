@@ -4050,3 +4050,57 @@ for (const request of ["admission", "fence"] as const)
     await until(() => retired, "the filesystem's retirement");
     expect(authorityLaneCount(fs)).toBe(0);
   });
+
+test("OPFS I/O Worker retirement waits for exit proof before posting retired", async () => {
+  const { createPageOpfsIo } = await import("../vfs/worker/opfs-io-host.js");
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  let terminateCalls = 0;
+  let attachedPort: MessagePort | undefined;
+  const fakeWorker = {
+    addEventListener(type: string, listener: (event: Event) => void) {
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      listeners.get(type)?.delete(listener);
+    },
+    postMessage(message: { readonly type?: string; readonly port?: MessagePort }) {
+      if (message.type === "attach-port") attachedPort = message.port;
+    },
+    terminate() {
+      terminateCalls++;
+    },
+  };
+  const io = createPageOpfsIo(fakeWorker as unknown as Worker);
+  let retired = false;
+  io.mount.opfsControl.onmessage = (event: MessageEvent<unknown>) => {
+    if (event.data === "retired") retired = true;
+  };
+  try {
+    expect(attachedPort).toBeDefined();
+    io.mount.opfsControl.postMessage("retire");
+    await until(() => terminateCalls === 1, "OPFS I/O Worker terminate call");
+    // Untrusted close event cannot prove exit.
+    for (const listener of Array.from(listeners.get("close") ?? []))
+      listener({ isTrusted: false } as Event);
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(retired).toBe(false);
+    // Repeated stop() returns a pending proof promise until trusted close arrives.
+    const stopping = io.stop();
+    expect(stopping).toBeInstanceOf(Promise);
+    let stopResolved = false;
+    void Promise.resolve(stopping).then(() => (stopResolved = true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(stopResolved).toBe(false);
+    for (const listener of Array.from(listeners.get("close") ?? []))
+      listener({ isTrusted: true } as Event);
+    await until(() => retired && stopResolved, "OPFS retirement after trusted close");
+    expect(retired).toBe(true);
+    expect(stopResolved).toBe(true);
+  } finally {
+    attachedPort?.close();
+    io.mount.opfsPort.close();
+    io.mount.opfsControl.close();
+  }
+});

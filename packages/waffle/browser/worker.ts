@@ -106,6 +106,12 @@ import {
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 
+import type { LifetimeArm } from "../core/lifetime.js";
+import {
+  awaitWorkerLifetime,
+  startWorkerLifetime,
+  type WorkerLifetimeReply,
+} from "../core/worker-exit-lock.js";
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import type { GroupMember } from "../group/member.js";
 
@@ -134,6 +140,8 @@ export interface RuntimeWorkerRequest {
   terminalOutput?: SharedArrayBuffer;
   /** Broker-owned memory group membership. Its PIE image links into the shared group memory. */
   memoryGroup?: MemoryGroupMemberRequest;
+  /** Broker-owned exit-proof arm; held until this Worker thread exits. */
+  lifetime?: LifetimeArm;
   /** Admitted code with fatal-only instrumentation, not an admission bypass. */
   interruptible?: boolean;
   trace?: boolean;
@@ -142,6 +150,7 @@ export interface RuntimeWorkerRequest {
 export type SleepMode = "atomics" | "busy-wait";
 export type RuntimeWorkerMessage =
   | WorkerProcessMessage
+  | WorkerLifetimeReply
   | { type: "replaced"; cleanupErrors?: string[] }
   | { type: "shared-control-allocation"; buffer: SharedArrayBuffer }
   | { type: "phase"; name: string; duration: number }
@@ -555,6 +564,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   operations?: GuestOperationBinding,
 ): Promise<void> {
   postToHost({ type: "phase", name: "worker-start", duration: 0 });
+  const lifetimeReady = startWorkerLifetime(req.lifetime, postToHost);
   let started = false;
   const recording = operations
     ? await captureOperations(operations, req.filesystem, () => started)
@@ -1165,6 +1175,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       post,
       finish,
     };
+    await awaitWorkerLifetime(lifetimeReady, startupCancelled);
     const settings = executorStartupOptions(context);
     if (!settings) return;
     const { env, namespaces } = settings;

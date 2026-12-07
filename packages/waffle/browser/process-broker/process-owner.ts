@@ -414,8 +414,13 @@ export class ProcessOwnerHost {
     };
   }
 
+  /** The image's Worker stop settled, so its attachment join can close once the owner settles. */
+  imageStopSettled(key: number): void {
+    this.joins.stopSettled(key);
+  }
+
   /**
-   * Record the guest stop independently of the owner's drop. An unproven guest exit keeps
+   * Record the guest's exit proof independently of the owner's drop. An unproven guest exit keeps
    * the charge until collection even after the owner has dropped the lane.
    */
   imageStopped(key: number, unmapped: boolean): void {

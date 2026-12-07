@@ -21,6 +21,7 @@ import {
   reviveOutcome,
   waitStatus,
 } from "../proc/outcome.js";
+import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js";
 import { ExecutableFormatError, startFailure } from "../proc/start-failure.js";
 import { describeStartError } from "../proc/start-diagnostic.ts";
 import type {
@@ -92,6 +93,8 @@ export async function failFirstWorkerImport(
     ExecutableFormatError,
     startFailure,
     describeStartError,
+    startWorkerLifetime,
+    awaitWorkerLifetime,
     FilesystemClient: class {
       connection = request.filesystem;
       dispose() {

@@ -308,6 +308,7 @@ export class BrowserProcessBroker {
         suspended: () => this.suspended,
         processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
         retireProcessOwnerImage: (key) => this.owners.host.retireImage(key),
+        processOwnerImageStopSettled: (key) => this.owners.host.imageStopSettled(key),
         processOwnerImageStopped: (key, unmapped) => this.owners.host.imageStopped(key, unmapped),
         processOwnerImageDrain: (key, fenced) => this.owners.host.imageDrain(key, fenced),
         launchState: (context) => this.launchState(context),
