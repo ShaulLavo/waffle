@@ -48,6 +48,20 @@ function exitAndConfirm(handle: DirectoryHandle, outcome: ProcessExit): void {
   confirmDirectoryProcess(handle);
 }
 
+function runSubprocessProbe(script: string): void {
+  const proc = Bun.spawnSync(["bun", "-e", script], {
+    cwd: repoRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (proc.exitCode !== 0) {
+    throw new Error(
+      `subprocess failed (${proc.exitCode}):\nSTDOUT:\n${proc.stdout.toString()}\nSTDERR:\n${proc.stderr.toString()}`,
+    );
+  }
+  expect(JSON.parse(proc.stdout.toString().trim())).toEqual({ ok: true });
+}
+
 test("Gate 5: individual and bulk job collection forward phase-2 process and phase-2 new-job edges so ancestor H retains full control", () => {
   const root = createWorkerProcessTransport({ capacity: 8 });
   const ids = new ProcessIdentityAllocator(root.identity);
@@ -208,17 +222,7 @@ test("Gate 5: racing 2 -> 1 -> 3 freeze between collector slotToken and slotWord
     }
     console.log(JSON.stringify({ ok: true }));
   `;
-  const proc = Bun.spawnSync(["bun", "-e", script], {
-    cwd: repoRoot,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  if (proc.exitCode !== 0) {
-    throw new Error(
-      `subprocess failed (${proc.exitCode}):\nSTDOUT:\n${proc.stdout.toString()}\nSTDERR:\n${proc.stderr.toString()}`,
-    );
-  }
-  expect(JSON.parse(proc.stdout.toString().trim())).toEqual({ ok: true });
+  runSubprocessProbe(script);
 });
 
 for (const callerOutcome of [
@@ -430,3 +434,258 @@ test("Gate 5: publishReservedDirectoryRow inherits pgid/sid, sets STARTED on pre
   expect(errno).toBe(ProcessErrno.SRCH);
   expect(workerProcessState(root).pid).toBe(root.pid);
 });
+
+test("Gate 5: phase-2 staging caller-fatal job whose caller was already reaped is provisional during concurrent sweep while spawn refuses with SRCH, and published missing-owner job still throws", () => {
+  // 1. Real reserveDirectorySpawn race: caller P is reaped after line 550's initial read and
+  //    before initializeDirectoryJob finishes; concurrent settleDirectoryJobLifetimes sees the
+  //    phase-2 row with lifetime === 1 and no owner -> MUST NOT throw; spawn refuses with SRCH.
+  const script = `
+    const realStore = Atomics.store;
+    let targetBuf = null;
+    let targetJobOffset = -1;
+    let jobId = 0;
+    let reapParent = null;
+    let runSweep = null;
+    let swept = false;
+    let sweepThrew = null;
+
+    Atomics.store = function (arr, idx, value) {
+      // Intercept initializeDirectoryJob writing raw[8] (lifetime = 1) on the phase-2 job row!
+      const isLifetimeWrite =
+        !swept &&
+        targetBuf &&
+        arr instanceof BigInt64Array &&
+        arr.buffer === targetBuf &&
+        arr.byteOffset === targetJobOffset &&
+        idx === 8 &&
+        value === ((BigInt(jobId) << 32n) | 1n);
+      if (isLifetimeWrite) {
+        // Reap caller P completely BEFORE the lifetime word becomes visible, so P is gone!
+        reapParent();
+        const res = realStore.call(Atomics, arr, idx, value);
+        swept = true;
+        try {
+          runSweep();
+        } catch (error) {
+          sweepThrew = String(error);
+        }
+        return res;
+      }
+      return realStore.call(Atomics, arr, idx, value);
+    };
+
+    const {
+      collectDirectoryProcess,
+      confirmDirectoryProcess,
+      directoryState,
+      reserveDirectoryProcess,
+      reserveDirectorySpawn,
+      returnDirectoryProcess,
+      settleDirectoryJobLifetimes,
+      stampDirectoryAdmission,
+    } = await import(${JSON.stringify(`${procDir}/directory.ts`)});
+    const { ProcessIdentityAllocator } = await import(${JSON.stringify(`${procDir}/identity.ts`)});
+    const { claimOutcome } = await import(${JSON.stringify(`${procDir}/outcome.ts`)});
+    const { START_DIAGNOSTIC_WORDS } = await import(${JSON.stringify(`${procDir}/start-diagnostic.ts`)});
+    const { ProcessErrno, ProcessError } = await import(${JSON.stringify(`${procDir}/types.ts`)});
+    const { createWorkerProcessTransport } = await import(${JSON.stringify(`${procDir}/worker-client.ts`)});
+
+    const capacity = 6;
+    const words = 87 + START_DIAGNOSTIC_WORDS;
+    const root = createWorkerProcessTransport({ capacity });
+    const ids = new ProcessIdentityAllocator(root.identity);
+    const p = reserveDirectoryProcess(root, ids.pid(), root.pid, ids.job(), root.pid);
+
+    const cPid = ids.pid();
+    const cJob = ids.job();
+    // Job slots 0 (root) and 1 (p) are used, so new cJob allocates slot 2.
+    targetBuf = root.directory;
+    targetJobOffset = 32 + (capacity * words + 2 * 10) * 8;
+    jobId = cJob;
+    reapParent = () => {
+      claimOutcome(directoryState(p).signals.outcome, { kind: "exited", code: 0 });
+      returnDirectoryProcess(p);
+      confirmDirectoryProcess(p);
+      collectDirectoryProcess(p);
+    };
+    runSweep = () => settleDirectoryJobLifetimes(root.directory);
+
+    stampDirectoryAdmission(root.directory);
+    let spawnErrno = 0;
+    try {
+      reserveDirectorySpawn(
+        p,
+        cPid,
+        cJob,
+        p.pid,
+        undefined,
+        false,
+        "caller-fatal",
+        "process",
+        undefined,
+        { armWitness: true },
+      );
+    } catch (error) {
+      if (!(error instanceof ProcessError)) throw error;
+      spawnErrno = error.errno;
+    }
+
+    const active = Atomics.load(new BigInt64Array(root.directory, 16, 1), 0) & 0xffffn;
+    const jobWord0 = Atomics.load(new BigInt64Array(root.directory, targetJobOffset, 10), 0);
+    if (!swept || sweepThrew !== null || spawnErrno !== ProcessErrno.SRCH || active !== 0n || jobWord0 !== 0n) {
+      throw new Error(
+        "unexpected result: " +
+          JSON.stringify({ swept, sweepThrew, spawnErrno, active: active.toString(), jobWord0: jobWord0.toString() }),
+      );
+    }
+    console.log(JSON.stringify({ ok: true }));
+  `;
+  runSubprocessProbe(script);
+
+  // 2. Strict invariant preserved for PUBLISHED (phase-1) jobs: missing owner still throws!
+  const capacity = 6;
+  const root = createWorkerProcessTransport({ capacity });
+  const ids = new ProcessIdentityAllocator(root.identity);
+  const p = reserveDirectoryProcess(root, ids.pid(), root.pid, ids.job(), root.pid);
+  const cJob = ids.job();
+  reserveDirectoryProcess(p, ids.pid(), p.pid, cJob, p.pid, undefined, false, "caller-fatal");
+  // Simulate corrupted published phase-1 job whose owner row vanished without settling lifetime.
+  Atomics.store(processRow(root.directory, p.slot), 0, 0n);
+  expect(() => settleDirectoryJobLifetimes(root.directory)).toThrow(
+    "owned job lost its owner identity",
+  );
+});
+
+for (const callerCase of [
+  { label: "exited", outcomeExpr: '{ kind: "exited", code: 0 }', expectedLifetime: 2 },
+  {
+    label: "start-failed",
+    outcomeExpr: 'startFailure(new ProcessError(ProcessErrno.SRCH, "missing"))',
+    expectedLifetime: 2,
+  },
+  { label: "signaled", outcomeExpr: '{ kind: "signaled", code: 9 }', expectedLifetime: 3 },
+] as const) {
+  test(`Gate 5: true crossing-publication sweep pauses between phase-2 sample and publish (${callerCase.label})`, () => {
+    const script = `
+      const realLoad = Atomics.load;
+      let armed = false;
+      let crossed = false;
+      let targetBuf = null;
+      let jobOffset = -1;
+      let childOffset = -1;
+      let parentOffset = -1;
+      let jobId = 0;
+      let childPid = 0;
+      let parentPid = 0;
+      let sampledPhase2 = false;
+
+      Atomics.load = function (arr, idx) {
+        const value = realLoad.call(Atomics, arr, idx);
+        if (
+          armed &&
+          !crossed &&
+          targetBuf &&
+          arr instanceof BigInt64Array &&
+          arr.buffer === targetBuf &&
+          arr.byteOffset + idx * 8 === jobOffset &&
+          value === ((BigInt(jobId) << 32n) | 2n)
+        ) {
+          if (!sampledPhase2) {
+            // First load is settlingLifetimeId sampling the job in phase 2!
+            sampledPhase2 = true;
+            return value;
+          }
+          // Second load is settleJobLifetime entering after phase-2 sample: publish BOTH job & child
+          // (2 -> 1) and freeze parent P into phase 3 right across the boundary!
+          crossed = true;
+          const jRaw = new BigInt64Array(targetBuf, jobOffset, 10);
+          const cRaw = new BigInt64Array(targetBuf, childOffset, 1);
+          const pRaw = new BigInt64Array(targetBuf, parentOffset, 1);
+          Atomics.store(jRaw, 0, (BigInt(jobId) << 32n) | 1n);
+          Atomics.store(cRaw, 0, (BigInt(childPid) << 32n) | 1n);
+          Atomics.store(pRaw, 0, (BigInt(parentPid) << 32n) | 3n);
+          return (BigInt(jobId) << 32n) | 1n;
+        }
+        return value;
+      };
+
+      const { controlLoad } = await import(${JSON.stringify(`${procDir}/control.ts`)});
+      const {
+        confirmDirectoryProcess,
+        directoryJob,
+        directoryState,
+        releaseDirectoryStampUnit,
+        reserveDirectoryProcess,
+        reserveDirectorySpawn,
+        returnDirectoryProcess,
+        settleDirectoryJobLifetimes,
+        stampDirectoryAdmission,
+      } = await import(${JSON.stringify(`${procDir}/directory.ts`)});
+      const { ProcessIdentityAllocator } = await import(${JSON.stringify(`${procDir}/identity.ts`)});
+      const { claimOutcome, readOutcome } = await import(${JSON.stringify(`${procDir}/outcome.ts`)});
+      const { START_DIAGNOSTIC_WORDS } = await import(${JSON.stringify(`${procDir}/start-diagnostic.ts`)});
+      const { startFailure } = await import(${JSON.stringify(`${procDir}/start-failure.ts`)});
+      const { ProcessErrno, ProcessError } = await import(${JSON.stringify(`${procDir}/types.ts`)});
+      const { createWorkerProcessTransport } = await import(${JSON.stringify(`${procDir}/worker-client.ts`)});
+
+      const capacity = 6;
+      const words = 87 + START_DIAGNOSTIC_WORDS;
+      const root = createWorkerProcessTransport({ capacity });
+      const ids = new ProcessIdentityAllocator(root.identity);
+      const p = reserveDirectoryProcess(root, ids.pid(), root.pid, ids.job(), root.pid);
+
+      const cPid = ids.pid();
+      const cJob = ids.job();
+      targetBuf = root.directory;
+      jobOffset = 32 + (capacity * words + 2 * 10) * 8;
+      childOffset = 32 + 2 * words * 8;
+      parentOffset = 32 + p.slot * words * 8;
+      jobId = cJob;
+      childPid = cPid;
+      parentPid = p.pid;
+
+      stampDirectoryAdmission(root.directory);
+      const child = reserveDirectorySpawn(
+        p,
+        cPid,
+        cJob,
+        p.pid,
+        undefined,
+        false,
+        "caller-fatal",
+        "process",
+        undefined,
+        {
+          armWitness: true,
+          beforePublish: () => {
+            claimOutcome(directoryState(p).signals.outcome, ${callerCase.outcomeExpr});
+            returnDirectoryProcess(p);
+            confirmDirectoryProcess(p);
+            armed = true;
+            settleDirectoryJobLifetimes(root.directory);
+            armed = false;
+          },
+        },
+      );
+      releaseDirectoryStampUnit(child.stamp);
+
+      const settledLifetime = controlLoad(directoryJob(root.directory, 2, cJob).lifetime);
+      const childOutcome = readOutcome(directoryState(child).signals.outcome);
+      if (!sampledPhase2 || !crossed || settledLifetime !== ${callerCase.expectedLifetime}) {
+        throw new Error(
+          "crossing barrier failed: " +
+            JSON.stringify({ sampledPhase2, crossed, settledLifetime, childOutcome }),
+        );
+      }
+      if (${callerCase.expectedLifetime} === 3) {
+        if (childOutcome?.kind !== "signaled" || childOutcome.code !== 9) {
+          throw new Error("expected SIGKILL on live child: " + JSON.stringify(childOutcome));
+        }
+      } else if (childOutcome !== null) {
+        throw new Error("expected live child to keep running: " + JSON.stringify(childOutcome));
+      }
+      console.log(JSON.stringify({ ok: true }));
+    `;
+    runSubprocessProbe(script);
+  });
+}

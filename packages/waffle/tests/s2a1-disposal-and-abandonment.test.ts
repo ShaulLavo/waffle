@@ -4,6 +4,7 @@ import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
 import type { NativeObservationOwner } from "../browser/process-broker/native-consumers.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import { holdLifetimeArm, LifetimeAnchors } from "../core/lifetime.js";
 import { issuePlatform } from "../memory/platform.js";
 import { SharedMemoryLedger } from "../memory/reservations.js";
 import { controlLoad, packedControl } from "../proc/control.js";
@@ -23,6 +24,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { revokeVfsIdentity } from "../vfs/runtime-bridge.js";
+import { FakeLocks } from "./fixtures/fake-locks.js";
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
 import {
   InProcessOwnerWorker,
@@ -224,6 +226,8 @@ function receiveSyntheticSpawn(
   options: {
     readonly executable?: string;
     readonly vfsPid: number;
+    readonly attachment?: boolean;
+    readonly id?: number;
     readonly bindings?: readonly {
       fd: number;
       reference: number;
@@ -245,8 +249,8 @@ function receiveSyntheticSpawn(
     kind: "spawn",
     root: rootKey,
     sourceImage: 1,
-    id: 1,
-    attachment: false,
+    id: options.id ?? 1,
+    attachment: options.attachment ?? false,
     transport: {
       kind: "directory",
       directory: root.directory,
@@ -400,11 +404,10 @@ test("Gate 4: thrown Worker.terminate() rejects first dispose() and retains grou
   f.reservations.dispose();
 });
 
-test("Gate 4: with BOTH ownerExited held AND kernelFenced === false, OwnerRoots joins ownerExitProof first and then kernelStopped synchronously seals group", async () => {
+function createUnfencedLaneFs() {
   let triggerKernelStopped: (() => void) | undefined;
-  const controlled = createControlledOwnerWorker({ armed: true });
   const fs = defaultTestFilesystem();
-  const fsWithLane: ProcessFilesystem = {
+  const filesystem: ProcessFilesystem = {
     ...fs,
     openSpawnLane(stopped) {
       triggerKernelStopped = stopped;
@@ -415,6 +418,44 @@ test("Gate 4: with BOTH ownerExited held AND kernelFenced === false, OwnerRoots 
     },
     releaseSpawnLane() {},
   };
+  return { filesystem, triggerKernelStopped: () => triggerKernelStopped!() };
+}
+
+function mockImportFailure(
+  broker: BrowserProcessBroker,
+  message: string,
+  onDiscard?: (token: unknown) => void,
+): void {
+  const descriptors = Reflect.get(broker, "descriptors") as {
+    discard: () => { discard(token: unknown): void };
+    forProcess: (t: unknown) => { import(t: unknown): never; discard(t: unknown): void };
+  };
+  const origForProcess = descriptors.forProcess.bind(descriptors);
+  descriptors.forProcess = (transport: unknown) => {
+    const base = origForProcess(transport);
+    return {
+      ...base,
+      import() {
+        throw new Error(message);
+      },
+      ...(onDiscard ? { discard: onDiscard } : {}),
+    };
+  };
+  if (onDiscard) {
+    const origDiscard = descriptors.discard.bind(descriptors);
+    descriptors.discard = () => ({
+      discard(token: unknown) {
+        onDiscard(token);
+        if (typeof token === "object" && token && ("kind" in token || "id" in token)) return;
+        origDiscard().discard(token);
+      },
+    });
+  }
+}
+
+test("Gate 4: with BOTH ownerExited held AND kernelFenced === false, OwnerRoots joins ownerExitProof first and then kernelStopped synchronously seals group", async () => {
+  const controlled = createControlledOwnerWorker({ armed: true });
+  const { filesystem: fsWithLane, triggerKernelStopped } = createUnfencedLaneFs();
 
   const f = createBrokerFixture({ filesystem: fsWithLane, ownerSource: controlled.source });
   const { root, member } = await adoptGroupRoot(f);
@@ -438,7 +479,7 @@ test("Gate 4: with BOTH ownerExited held AND kernelFenced === false, OwnerRoots 
   expect(brokerDisposed).toBe(true);
   expect(f.broker.unendedMemoryGroups()).toBe(1);
 
-  triggerKernelStopped!();
+  triggerKernelStopped();
   expect(f.broker.unendedMemoryGroups()).toBe(0);
   expect(controlLoad(directoryState(dropped).confirmed)).toBe(0);
   f.reservations.dispose();
@@ -515,31 +556,7 @@ test("Gate 4: held-await closed-root abandonment (SpawnReceipts.fence(true)) cla
   const { root, member } = await adoptGroupRoot(f);
   member.stopped();
 
-  const descriptors = Reflect.get(f.broker, "descriptors") as {
-    discard: () => { discard(token: unknown): void };
-    forProcess: (t: unknown) => { import(t: unknown): never; discard(t: unknown): void };
-  };
-  const origForProcess = descriptors.forProcess.bind(descriptors);
-  descriptors.forProcess = (transport: unknown) => {
-    const base = origForProcess(transport);
-    return {
-      ...base,
-      import() {
-        throw new Error("force failAdmitted rollback");
-      },
-      discard(token: unknown) {
-        discarded.push(token);
-      },
-    };
-  };
-  const origDiscard = descriptors.discard.bind(descriptors);
-  descriptors.discard = () => ({
-    discard(token: unknown) {
-      discarded.push(token);
-      if (typeof token === "object" && token && "kind" in token) return;
-      origDiscard().discard(token);
-    },
-  });
+  mockImportFailure(f.broker, "force failAdmitted rollback", (token) => discarded.push(token));
 
   const retainedToken = { kind: "retained-token" };
   const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
@@ -605,6 +622,242 @@ test("Gate 4: failed non-command rollback after disposal takeover rejects broker
   expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
   expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
   f.reservations.dispose();
+});
+
+test("Gate 4: non-command attachment refusal drains registered child controller before words 78/71/72 and retains stop authority on failure", async () => {
+  // Case 1: Attachment refusal with a registered child controller whose stop is held ->
+  // words 78/71/72 and STAMP_WITNESS stay untouched until stop drains, then all 3 publish.
+  const f = createBrokerFixture({});
+  const { root, member } = await adoptGroupRoot(f);
+  member.stopped();
+
+  const childPid = f.identities.pid();
+  const childJob = f.identities.job();
+  const child = reserveDirectoryProcess(root, childPid, root.pid, childJob, root.pid);
+  stampDirectoryAdmission(root.directory);
+  const stamp = armDirectoryStampUnit(root.directory, child.slot, childPid);
+  const raw = rowWords(root.directory, child.slot);
+
+  const stopEntered = Promise.withResolvers<void>();
+  const stopGate = Promise.withResolvers<void>();
+  let stopCalls = 0;
+  f.broker.registerController(childPid, {
+    async stop() {
+      stopCalls += 1;
+      stopEntered.resolve();
+      await stopGate.promise;
+    },
+  });
+
+  const owners: OwnerRoots = Reflect.get(f.broker, "owners");
+  owners.receipts.receive({
+    kind: "spawn",
+    root: owners.rootKey(root.pid)!,
+    sourceImage: 999,
+    id: 1,
+    attachment: true,
+    transport: {
+      kind: "directory",
+      directory: root.directory,
+      slot: child.slot,
+      pid: childPid,
+      generation: 1,
+      identity: root.identity,
+      bindings: [],
+      resources: [],
+      cwd: "/",
+    },
+    request: { ...guestRequest, job: childJob },
+    vfsPid: 250,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    stamp,
+  } as OwnerLaunchPayload);
+
+  // Stop callback MUST run before the 3-step turn publishes words 78/71/72!
+  await stopEntered.promise;
+  expect(stopCalls).toBe(1);
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 1));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+
+  stopGate.resolve();
+  await owners.receipts.admitted(childPid);
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 1));
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 1));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 1));
+  expect(admissionActive(root.directory)).toBe(0n);
+  await f.broker.dispose();
+  f.reservations.dispose();
+
+  // Case 2: Controller stop fails on attachment refusal -> words 78/71/72 stay 0,
+  // stop authority is NOT cleared, and broker.dispose() rejects with the stop failure.
+  const fFail = createBrokerFixture({});
+  const { root: rootFail, member: memberFail } = await adoptGroupRoot(fFail);
+  memberFail.stopped();
+
+  const failPid = fFail.identities.pid();
+  const failJob = fFail.identities.job();
+  const failChild = reserveDirectoryProcess(rootFail, failPid, rootFail.pid, failJob, rootFail.pid);
+  stampDirectoryAdmission(rootFail.directory);
+  const failStamp = armDirectoryStampUnit(rootFail.directory, failChild.slot, failPid);
+  const failRaw = rowWords(rootFail.directory, failChild.slot);
+  const stopFailure = new Error("child controller stop failed");
+  fFail.broker.registerController(failPid, {
+    async stop() {
+      throw stopFailure;
+    },
+  });
+
+  const failOwners: OwnerRoots = Reflect.get(fFail.broker, "owners");
+  failOwners.receipts.receive({
+    kind: "spawn",
+    root: failOwners.rootKey(rootFail.pid)!,
+    sourceImage: 999,
+    id: 2,
+    attachment: true,
+    transport: {
+      kind: "directory",
+      directory: rootFail.directory,
+      slot: failChild.slot,
+      pid: failPid,
+      generation: 1,
+      identity: rootFail.identity,
+      bindings: [],
+      resources: [],
+      cwd: "/",
+    },
+    request: { ...guestRequest, job: failJob },
+    vfsPid: 251,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    stamp: failStamp,
+  } as OwnerLaunchPayload);
+  await failOwners.receipts.admitted(failPid);
+
+  expect(Atomics.load(failRaw, 78)).toBe(packedControl(failPid, 0));
+  expect(Atomics.load(failRaw, STAMP_WITNESS)).toBe(packedControl(failPid, 1));
+  expect(Atomics.load(failRaw, 71)).toBe(packedControl(failPid, 0));
+  expect(Atomics.load(failRaw, 72)).toBe(packedControl(failPid, 0));
+  const obsOwners = Reflect.get(fFail.broker, "observationOwners") as Map<
+    number,
+    NativeObservationOwner
+  >;
+  expect(obsOwners.has(failPid)).toBe(true);
+  await expect(fFail.broker.dispose()).rejects.toThrow("Process broker cleanup failed");
+  expect(Atomics.load(failRaw, 78)).toBe(packedControl(failPid, 0));
+  expect(Atomics.load(failRaw, 71)).toBe(packedControl(failPid, 0));
+  expect(Atomics.load(failRaw, 72)).toBe(packedControl(failPid, 0));
+  fFail.reservations.dispose();
+});
+
+test("Gate 4: admitted no-Worker retirement failure landing BEFORE dispose() stays retained and rejects broker.dispose()", async () => {
+  const rollbackError = new Error("pre-disposal rollback exploded");
+  const { filesystem, entered, gate } = createHeldRollbackFilesystem({
+    failRollback: rollbackError,
+  });
+  const f = createBrokerFixture({ filesystem });
+  const { root, member } = await adoptGroupRoot(f);
+  member.stopped();
+
+  mockImportFailure(f.broker, "force failAdmitted before dispose", () => {});
+
+  const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
+    vfsPid: 235,
+    bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
+    resources: [{ kind: "plain", token: { id: "pre-disposal-token" } }],
+  });
+
+  // Let rollback fail completely BEFORE calling broker.dispose()!
+  await entered.promise;
+  gate.resolve();
+  await owners.receipts.admitted(childPid);
+  await flushMicrotasks();
+
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 1));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+
+  // Later broker.dispose() MUST observe the failed finalizer and reject — never resolve silently!
+  let disposalError: unknown;
+  try {
+    await f.broker.dispose();
+  } catch (error) {
+    disposalError = error;
+  }
+  expect(disposalError).toBeInstanceOf(AggregateError);
+  expect((disposalError as AggregateError).errors).toContain(rollbackError);
+  expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 1));
+  expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 0));
+  expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 0));
+  f.reservations.dispose();
+});
+
+test("Gate 4: actual Web Locks loss (LifetimeAnchors anchor theft) with BOTH proofs initially missing rejects disposal and leaves abandoned row unconfirmed", async () => {
+  const locks = new FakeLocks();
+  const prevLocks = Object.getOwnPropertyDescriptor(globalThis.navigator, "locks");
+  Object.defineProperty(globalThis.navigator, "locks", {
+    value: locks,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const controlled = createControlledOwnerWorker({ armed: false });
+    const { filesystem: fsWithLane, triggerKernelStopped } = createUnfencedLaneFs();
+    const f = createBrokerFixture({ filesystem: fsWithLane, ownerSource: controlled.source });
+    const { root, member } = await adoptGroupRoot(f);
+    f.broker.processOwner(root.pid);
+
+    // Arm a real LifetimeAnchors Web Locks watch on ProcessOwnerHost through armExitWatch.
+    const owners: OwnerRoots = Reflect.get(f.broker, "owners");
+    const host: ProcessOwnerHost = owners.host;
+    const lifetime = new LifetimeAnchors(locks, "waffle-process-owner");
+    const client = await locks.as("owner-worker", () => holdLifetimeArm(lifetime.arm, () => false));
+    expect(client).toBeDefined();
+    Reflect.set(host, "exitWatch", { lifetime, ready: false });
+    (Reflect.get(host, "armExitWatch") as (reply: { name: string; client: string }) => void).call(
+      host,
+      { name: lifetime.arm.exit, client: client! },
+    );
+
+    const { dropped, raw } = stageDroppedRow(f, root);
+    member.stopped();
+
+    const disposal = f.broker.dispose();
+    await controlled.terminated();
+    await flushMicrotasks();
+    expect(owners.host.kernelFenced).toBe(false);
+    expect(owners.host.ownerStopped).toBe(false);
+    expect(Reflect.get(host, "disposed")).toBe(true);
+
+    // Steal every anchor lock via FakeLocks so LifetimeAnchors.drop() -> lose() -> onLost() fires naturally!
+    for (const anchor of lifetime.arm.anchors) {
+      await locks.as("attacker", () => locks.request(anchor, { steal: true }, () => {}));
+    }
+
+    await expect(disposal).rejects.toThrow("process owner exit is unproven");
+    expect(f.broker.unendedMemoryGroups()).toBe(1);
+    expect(Atomics.load(raw, 71)).toBe(packedControl(dropped.pid, 0));
+    expect(Atomics.load(raw, 72)).toBe(packedControl(dropped.pid, 0));
+    expect(Atomics.load(raw, 78)).toBe(packedControl(dropped.pid, 0));
+
+    // Even after kernelStopped fires, unproven ownerStopped keeps the group unended and row unconfirmed.
+    triggerKernelStopped();
+    expect(f.broker.unendedMemoryGroups()).toBe(1);
+    expect(Atomics.load(raw, 71)).toBe(packedControl(dropped.pid, 0));
+    expect(Atomics.load(raw, 72)).toBe(packedControl(dropped.pid, 0));
+    lifetime.release();
+    f.reservations.dispose();
+  } finally {
+    if (prevLocks) Object.defineProperty(globalThis.navigator, "locks", prevLocks);
+    else Reflect.deleteProperty(globalThis.navigator, "locks");
+  }
 });
 
 test("Gate 4: unadmitted rejectSpawn held-await closed-root abandonment claims abandoned synchronously before await and never confirms", async () => {

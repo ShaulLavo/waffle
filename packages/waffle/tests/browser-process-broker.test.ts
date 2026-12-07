@@ -159,12 +159,12 @@ async function commitChild(
   return { pid, payload, transport: payload.transport };
 }
 
-/** Wait until the page's received set is empty: every receipt registered or settled. */
+/** Wait until every in-flight receipt has registered, refused, or settled. */
 async function settledReceipts(broker: BrowserProcessBroker) {
-  const owners: { readonly receipts: { readonly size: number } } = Reflect.get(broker, "owners");
+  const owners: { readonly receipts: { readonly pending: number } } = Reflect.get(broker, "owners");
   const receipts = owners.receipts;
   const deadline = performance.now() + 10_000;
-  while (receipts.size) {
+  while (receipts.pending) {
     if (performance.now() > deadline) throw new Error("spawn receipts did not settle");
     await new Promise((resolve) => setTimeout(resolve, 1));
   }

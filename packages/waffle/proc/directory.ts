@@ -763,6 +763,19 @@ function readTaggedProcessOutcome(
   }
   return { found: false };
 }
+function missingOwnerDecision(
+  raw: BigInt64Array,
+  job: number,
+  lifetimeCells: TaggedCells,
+): "ignore" | "retry" | "corrupt" {
+  const token = atomicsLoad(raw, 0);
+  // A still-staging (phase-2) row whose caller was already reaped is provisional:
+  // the pending spawn's authoritative parent check will refuse with SRCH and unwind it.
+  if (token !== packedControl(job, 1)) return "ignore";
+  if (controlLoad(lifetimeCells) !== 1) return "retry";
+  if (controlLoad(cells(raw, job, 1)) === 0) return "ignore";
+  return "corrupt";
+}
 function settleJobLifetime(
   directory: SharedArrayBuffer,
   slot: number,
@@ -782,10 +795,9 @@ function settleJobLifetime(
     if (!jobHeaderLiveOrStaging(raw, job) || ownerPid === 0) return false;
     const owner = readTaggedProcessOutcome(directory, ownerPid);
     if (!owner.found) {
-      if (!jobHeaderLiveOrStaging(raw, job)) return false;
-      if (controlLoad(lifetimeCells) !== 1)
-        return settleJobLifetime(directory, slot, job, signaled);
-      if (controlLoad(cells(raw, job, 1)) === 0) return false;
+      const decision = missingOwnerDecision(raw, job, lifetimeCells);
+      if (decision === "ignore") return false;
+      if (decision === "retry") return settleJobLifetime(directory, slot, job, signaled);
       throw new Error("owned job lost its owner identity");
     }
     if (!owner.outcome) return false;

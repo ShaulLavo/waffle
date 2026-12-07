@@ -311,7 +311,10 @@ test("Gate 4: directory-preset observation allocates 0 B SAB, refuses cross-Work
   ch.port2.close();
 });
 
-function createPresetBrokerFixture(capacity: number, launchError: string) {
+function createPresetBrokerFixture(
+  capacity: number,
+  launchOrError: string | ((context: ProcessContext) => { terminate(): void }),
+) {
   const identities = new ProcessIdentityAllocator();
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity });
   const rootState = workerProcessState(root);
@@ -320,8 +323,9 @@ function createPresetBrokerFixture(capacity: number, launchError: string) {
   const supervisor = new ProcessSupervisor({
     table,
     registry,
-    launch() {
-      throw new Error(launchError);
+    launch(context) {
+      if (typeof launchOrError === "string") throw new Error(launchOrError);
+      return launchOrError(context);
     },
   });
   supervisor.createRoot({
@@ -346,6 +350,45 @@ function createPresetBrokerFixture(capacity: number, launchError: string) {
   return { identities, root, rootState, registry, table, supervisor, broker };
 }
 
+function createTestReceipts(
+  broker: WorkerProcessBroker,
+  options: {
+    readonly open: () => boolean;
+    readonly attachSpawned?: () => Promise<{
+      identity: object;
+      kernelFds: never[];
+      publish(): void;
+      rollback(): Promise<void>;
+    }>;
+  },
+) {
+  return new SpawnReceipts({
+    filesystem: {
+      ...(options.attachSpawned ? { attachSpawned: options.attachSpawned } : {}),
+      exitSpawned: async () => {},
+    } as never,
+    template: () => ({}) as never,
+    open: options.open,
+    allocateLifetime: (directory, pid) => createDirectoryLifetime(directory, pid),
+    admitPresetOutcome: (handle, outcome, stamp, untrack, isOpen) =>
+      broker.admitPresetOutcome(handle, outcome, stamp, untrack, isOpen),
+    admit: (transport, request, receipt) => broker.admitSpawned(transport, request, receipt),
+    executableName: (_parent, executable) => executable,
+    remembers: () => true,
+    registered: (pid) => broker.hasBinding(pid),
+    join: async () => undefined,
+    bindPipe: () => {
+      throw new Error("unused");
+    },
+    releasePipe() {},
+    rollback: async () => {},
+    handedOut: () => false,
+    report: (error) => {
+      throw error;
+    },
+  });
+}
+
 test("Gate 4: preset-outcome 6-step bridge pauses wait/wait_job while startStatus === 0, then enables immediate wait, wait_job, orphan collection, and slot reuse", async () => {
   const { identities, root, supervisor, broker } = createPresetBrokerFixture(
     4,
@@ -367,28 +410,7 @@ test("Gate 4: preset-outcome 6-step bridge pauses wait/wait_job while startStatu
   });
 
   let open = true;
-  const receipts = new SpawnReceipts({
-    filesystem: { exitSpawned: async () => {} } as never,
-    template: () => ({}) as never,
-    open: () => open,
-    allocateLifetime: (directory, pid) => createDirectoryLifetime(directory, pid),
-    admitPresetOutcome: (handle, outcome, stamp, untrack, isOpen) =>
-      broker.admitPresetOutcome(handle, outcome, stamp, untrack, isOpen),
-    admit: (transport, request, receipt) => broker.admitSpawned(transport, request, receipt),
-    executableName: (_parent, executable) => executable,
-    remembers: () => true,
-    registered: (pid) => broker.hasBinding(pid),
-    join: async () => undefined,
-    bindPipe: () => {
-      throw new Error("unused");
-    },
-    releasePipe() {},
-    rollback: async () => {},
-    handedOut: () => false,
-    report: (error) => {
-      throw error;
-    },
-  });
+  const receipts = createTestReceipts(broker, { open: () => open });
 
   // 1. Publish preset-outcome child in root's job; hold receipt delivery first.
   reserveDirectoryTerminalCredit(root.directory);
@@ -651,6 +673,189 @@ test("Gate 4: buffer-free no-lifetime fallback adopts new/existing shared jobs, 
   supervisor.dispose();
 });
 
+test("Gate 4: no-lifetime fallback does NOT confirm when descriptor discard or pipe release fails, retains failed cleanup, and preserves selected start outcome", async () => {
+  const { identities, root, rootState, supervisor, broker } = createPresetBrokerFixture(
+    6,
+    "no-lifetime fallback must never launch a Worker",
+  );
+  const reports: unknown[] = [];
+  const discardError = new Error("codec discard failed in no-lifetime fallback");
+  const pipeError = new Error("pipe release failed in no-lifetime fallback");
+  let failDiscard = true;
+  let failPipe = true;
+
+  const receipts = new SpawnReceipts({
+    filesystem: { exitSpawned: async () => {} } as never,
+    template: () => ({}) as never,
+    open: () => true,
+    allocateLifetime: () => {
+      throw new RangeError("shared memory budget exhausted");
+    },
+    discard: (token) => {
+      if (failDiscard && (token as { bad?: boolean }).bad) throw discardError;
+    },
+    admitPresetOutcome: (handle, outcome, stamp, untrack, isOpen) =>
+      broker.admitPresetOutcome(handle, outcome, stamp, untrack, isOpen),
+    admit: () => {
+      throw new Error("no-lifetime fallback must not invoke worker admission");
+    },
+    executableName: (_parent, executable) => executable,
+    remembers: () => true,
+    registered: (pid) => broker.hasBinding(pid),
+    join: async () => undefined,
+    bindPipe: () => {
+      throw new Error("unused");
+    },
+    releasePipe: () => {
+      if (failPipe) throw pipeError;
+    },
+    rollback: async () => {},
+    handedOut: () => false,
+    report: (error) => void reports.push(error),
+  });
+
+  // 1. Lifetime ticket denied AND codec discard fails: error reported & retained, words 78/71/72 NOT set, start-failed preserved.
+  const child1Pid = identities.pid();
+  const child1 = reserveDirectoryProcess(
+    root,
+    child1Pid,
+    root.pid,
+    rootState.job,
+    root.pid,
+    rootState.jobSlot,
+  );
+  stampDirectoryAdmission(root.directory);
+  const stamp1 = armDirectoryStampUnit(root.directory, child1.slot, child1Pid);
+  const raw1 = rowWords(root.directory, child1.slot);
+  const badToken = { bad: true };
+  const transport1 = {
+    kind: "directory" as const,
+    directory: root.directory,
+    slot: child1.slot,
+    pid: child1Pid,
+    generation: 1,
+    identity: root.identity,
+    bindings: [],
+    resources: [{ kind: "plain" as const, token: badToken }] as unknown[],
+    cwd: "/",
+  };
+  receipts.receive({
+    kind: "spawn",
+    root: 1,
+    sourceImage: 1,
+    id: 1,
+    attachment: false,
+    transport: transport1,
+    request: guestRequest,
+    vfsPid: 601,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    stamp: stamp1,
+  } as OwnerLaunchPayload);
+  await receipts.admitted(child1Pid);
+
+  expect(reports).toContain(discardError);
+  expect(transport1.resources).toEqual([badToken]);
+  expect(receipts.knows(child1Pid)).toBe(true);
+  expect(readOutcome(directoryState(child1).signals.outcome)).toMatchObject({
+    kind: "start-failed",
+  });
+  expect(Atomics.load(raw1, 78)).toBe(packedControl(child1Pid, 0));
+  expect(Atomics.load(raw1, 71)).toBe(packedControl(child1Pid, 0));
+  expect(Atomics.load(raw1, 72)).toBe(packedControl(child1Pid, 0));
+  expect(Atomics.load(raw1, STAMP_WITNESS)).toBe(packedControl(child1Pid, 1));
+  expect(admissionActive(root.directory)).toBe(1n);
+
+  // Disposal fence retries discard; while discard still fails, fence rejects and words 78/71/72 remain 0!
+  await expect(receipts.fence(false)).rejects.toThrow(
+    "codec discard failed in no-lifetime fallback",
+  );
+  expect(Atomics.load(raw1, 78)).toBe(packedControl(child1Pid, 0));
+  expect(Atomics.load(raw1, 71)).toBe(packedControl(child1Pid, 0));
+  expect(Atomics.load(raw1, 72)).toBe(packedControl(child1Pid, 0));
+
+  // Once discard succeeds on retry, fence completes the 3-step turn and untracks!
+  failDiscard = false;
+  await receipts.fence(false);
+  expect(Atomics.load(raw1, 78)).toBe(packedControl(child1Pid, 1));
+  expect(Atomics.load(raw1, STAMP_WITNESS)).toBe(packedControl(child1Pid, 0));
+  expect(Atomics.load(raw1, 71)).toBe(packedControl(child1Pid, 1));
+  expect(Atomics.load(raw1, 72)).toBe(packedControl(child1Pid, 1));
+  expect(receipts.knows(child1Pid)).toBe(false);
+  expect(admissionActive(root.directory)).toBe(0n);
+
+  // 2. Lifetime ticket denied + preselected SIGTERM + pipe release fails -> SIGTERM preserved, unconfirmed until pipe release succeeds.
+  const child2Pid = identities.pid();
+  const child2 = reserveDirectoryProcess(
+    root,
+    child2Pid,
+    root.pid,
+    rootState.job,
+    root.pid,
+    rootState.jobSlot,
+  );
+  claimOutcome(directoryState(child2).signals.outcome, { kind: "signaled", code: 15 });
+  stampDirectoryAdmission(root.directory);
+  const stamp2 = armDirectoryStampUnit(root.directory, child2.slot, child2Pid);
+  const raw2 = rowWords(root.directory, child2.slot);
+  const pipeRes2: PipeReservation = {
+    pipeId: "p2",
+    pid: child2Pid,
+    mode: "read",
+    slot: 0,
+    incarnation: 1,
+  };
+  receipts.receive({
+    kind: "spawn",
+    root: 1,
+    sourceImage: 1,
+    id: 2,
+    attachment: false,
+    transport: {
+      kind: "directory",
+      directory: root.directory,
+      slot: child2.slot,
+      pid: child2Pid,
+      generation: 1,
+      identity: root.identity,
+      bindings: [],
+      resources: [{ kind: "pipe", reservation: pipeRes2 }],
+      cwd: "/",
+    },
+    request: guestRequest,
+    vfsPid: 602,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    stamp: stamp2,
+  } as OwnerLaunchPayload);
+  await receipts.admitted(child2Pid);
+
+  expect(reports).toContain(pipeError);
+  expect(readOutcome(directoryState(child2).signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: 15,
+  });
+  expect(Atomics.load(raw2, 78)).toBe(packedControl(child2Pid, 0));
+  expect(Atomics.load(raw2, 71)).toBe(packedControl(child2Pid, 0));
+  expect(Atomics.load(raw2, 72)).toBe(packedControl(child2Pid, 0));
+
+  failPipe = false;
+  await receipts.fence(false);
+  expect(Atomics.load(raw2, 78)).toBe(packedControl(child2Pid, 1));
+  expect(Atomics.load(raw2, 71)).toBe(packedControl(child2Pid, 1));
+  expect(Atomics.load(raw2, 72)).toBe(packedControl(child2Pid, 1));
+  expect(readOutcome(directoryState(child2).signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: 15,
+  });
+  expect(admissionActive(root.directory)).toBe(0n);
+
+  broker.dispose();
+  supervisor.dispose();
+});
+
 for (const scenario of [
   "binding-failure",
   "preselected-signal",
@@ -800,12 +1005,26 @@ for (const scenario of [
       while (launched.length === 0 && performance.now() < deadline) await Bun.sleep(1);
       expect(launched).toHaveLength(1);
       // Live launch settles STAMP_WITNESS immediately at launchExecutable (NOT held to exit!),
-      // while word 78 stays 0 until the worker stops.
+      // leaves only the no-Worker disposal join, and keeps the receipt tracked until live
+      // exit confirmation (or closed-root cleanup).
       expect(stampSettled).toBe(true);
-      expect(untracked).toBe(true);
+      expect(untracked).toBe(false);
       expect(Atomics.load(raw, STAMP_WITNESS)).toBe(packedControl(childPid, 0));
       expect(admissionActive(root.directory)).toBe(0n);
       expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));
+
+      // Live exit confirmation untracks the receipt after confirming words 71/72.
+      supervisor.exit(childPid, 0);
+      const exitDeadline = performance.now() + 2000;
+      while (
+        Atomics.load(raw, 71) === packedControl(childPid, 0) &&
+        performance.now() < exitDeadline
+      )
+        await Bun.sleep(1);
+      expect(Atomics.load(raw, 71)).toBe(packedControl(childPid, 1));
+      expect(Atomics.load(raw, 72)).toBe(packedControl(childPid, 1));
+      expect(untracked).toBe(true);
+
       broker.dispose();
       supervisor.dispose();
       return;
@@ -860,3 +1079,70 @@ for (const scenario of [
     supervisor.dispose();
   });
 }
+
+test("Gate 4: live launch keeps its SpawnReceipts entry tracked until closed-root cleanup (fence(true))", async () => {
+  const launched: ProcessContext[] = [];
+  const { identities, root, registry, supervisor, broker } = createPresetBrokerFixture(
+    4,
+    (context) => {
+      launched.push(context);
+      return { terminate() {} };
+    },
+  );
+  registry.register("live-app", { adapter: "fixture", module: minimalWasm });
+
+  const receipts = createTestReceipts(broker, {
+    open: () => true,
+    attachSpawned: async () => ({
+      identity: {},
+      kernelFds: [],
+      publish() {},
+      rollback: async () => {},
+    }),
+  });
+
+  const childPid = identities.pid();
+  const childJob = identities.job();
+  const child = reserveDirectoryProcess(root, childPid, root.pid, childJob, root.pid);
+  stampDirectoryAdmission(root.directory);
+  const stamp = armDirectoryStampUnit(root.directory, child.slot, childPid);
+  receipts.receive({
+    kind: "spawn",
+    root: 1,
+    sourceImage: 1,
+    id: 1,
+    attachment: false,
+    transport: {
+      kind: "directory",
+      directory: root.directory,
+      slot: child.slot,
+      pid: childPid,
+      generation: 1,
+      identity: root.identity,
+      bindings: [],
+      resources: [],
+      cwd: "/",
+    },
+    request: { ...guestRequest, executable: "live-app", job: childJob },
+    vfsPid: 701,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    stamp,
+  } as OwnerLaunchPayload);
+
+  await receipts.admitted(childPid);
+  const deadline = performance.now() + 2000;
+  while (launched.length === 0 && performance.now() < deadline) await Bun.sleep(1);
+  expect(launched).toHaveLength(1);
+  expect(admissionActive(root.directory)).toBe(0n);
+  expect(receipts.knows(childPid)).toBe(true);
+  expect(receipts.size).toBe(1);
+
+  await receipts.fence(true);
+  expect(receipts.knows(childPid)).toBe(false);
+  expect(receipts.size).toBe(0);
+
+  broker.dispose();
+  supervisor.dispose();
+});

@@ -11,7 +11,9 @@ import {
   quiesceUnstartedTransport,
   retireDisposedControllersMap,
   revokeRootProcess,
+  settleNoWorkerFinalizers,
   stopDisposalControllerRecord,
+  stopObservationOwners,
 } from "./process-broker/broker-helpers.js";
 import {
   admittedNetworkPath,
@@ -246,7 +248,8 @@ export class BrowserProcessBroker {
       trackNoWorkerFinalizer: (finalizer) => {
         this.noWorkerFinalizers.add(finalizer);
         return () => {
-          if (!this.suspended) this.noWorkerFinalizers.delete(finalizer);
+          if (!this.suspended && finalizer.state !== "failed")
+            this.noWorkerFinalizers.delete(finalizer);
         };
       },
       onAdmitted: (transport) => this.acquireProcess(transport),
@@ -717,7 +720,12 @@ export class BrowserProcessBroker {
     }
   }
   private async retireRejectedCommand(transport: WorkerProcessTransport): Promise<void> {
-    if (this.acquiredProcesses.get(transport.pid) === this.processLifetime(transport)) {
+    const lifetime = this.processLifetime(transport);
+    const acquired = this.acquiredProcesses.get(transport.pid);
+    const owner = this.observationOwners.get(transport.pid);
+    const matchesOwner = owner?.matches(transport) ?? false;
+    if (acquired && acquired !== lifetime) return;
+    if (acquired === lifetime || matchesOwner) {
       await this.retireProcess(transport.pid, true);
       this.retireChildController(transport.pid);
     }
@@ -1255,8 +1263,8 @@ export class BrowserProcessBroker {
       this.report(error);
     }
   }
-  private stopController(pid: number): Promise<void> | undefined {
-    if (this.suspended || this.rootDirectories.reserved(pid)) return;
+  private stopController(pid: number, force = false): Promise<void> | undefined {
+    if ((!force && this.suspended) || this.rootDirectories.reserved(pid)) return;
     const pending = this.controllerStops?.get(pid);
     if (pending) return pending.pending;
     const controller = this.controllerFor(pid);
@@ -1289,7 +1297,7 @@ export class BrowserProcessBroker {
     const stopping = this.images.stopFor(pid);
     if (stopping) await stopping;
     else {
-      await this.stopController(pid);
+      await this.stopController(pid, rejectedTransferFenced);
       await this.finalizeProcess(pid);
     }
     await owner?.join();
@@ -1477,7 +1485,11 @@ export class BrowserProcessBroker {
     await Promise.allSettled(this.diagnostics.drains());
     await Promise.all(this.preparations.settlements());
     await this.owners.fenceAndSweep();
-    await this.owners.receipts.fence(false);
+    try {
+      await this.owners.receipts.fence(false);
+    } catch (error) {
+      errors.push(error);
+    }
     await this.quiesce();
     // A controller stop may release a physical handle, but cannot consume authority
     // before a pending launcher acquires it. Then settle both stops before retirement.
@@ -1517,10 +1529,7 @@ export class BrowserProcessBroker {
         if (!errors.includes(error)) errors.push(error);
       }
     }
-    for (const owner of Array.from(this.observationOwners.values())) {
-      const failures = await owner.stopAll();
-      for (const failure of failures) if (!errors.includes(failure)) errors.push(failure);
-    }
+    await stopObservationOwners(this.observationOwners.values(), errors);
     this.retireDisposedControllers(failedControllers, errors);
     const unsettled = this.membership.unsettled();
     if (unsettled)
@@ -1531,12 +1540,7 @@ export class BrowserProcessBroker {
       throw failure;
     }
     this.retirementGate.resolve();
-    const finalizers = Array.from(this.noWorkerFinalizers);
-    this.noWorkerFinalizers.clear();
-    for (const result of await Promise.allSettled(finalizers.map((finalizer) => finalizer.done))) {
-      if (result.status === "rejected" && !errors.includes(result.reason))
-        errors.push(result.reason);
-    }
+    await settleNoWorkerFinalizers(this.noWorkerFinalizers, errors);
     this.membership.retrySeals();
     if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed");
     this.clearDisposedState();

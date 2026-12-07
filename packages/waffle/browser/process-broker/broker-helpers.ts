@@ -1,5 +1,6 @@
 import type { MemberLease } from "../../group/state.js";
 import { directoryProcesses } from "../../proc/directory.js";
+import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
 import {
   captureTerminalLifetime,
   type TerminalProcessLifetime,
@@ -8,7 +9,7 @@ import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../pro
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { ProcessController, ProcessFilesystem, RuntimeLaunch } from "./contracts.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
-import type { NativeStopHandle } from "./native-consumers.js";
+import type { NativeObservationOwner, NativeStopHandle } from "./native-consumers.js";
 
 export function processLifetimeKey(transport: WorkerProcessTransport): string {
   return `${workerProcessDirectoryId(transport)}:${transport.slot}:${transport.pid}`;
@@ -95,6 +96,27 @@ export function collectPendingFences(
   statePids: Iterable<number>,
 ): Set<number> {
   return new Set(Array.from(tablePids).concat(Array.from(controllerPids), Array.from(statePids)));
+}
+
+export async function stopObservationOwners(
+  owners: Iterable<NativeObservationOwner>,
+  errors: unknown[],
+): Promise<void> {
+  for (const owner of Array.from(owners)) {
+    const failures = await owner.stopAll();
+    for (const failure of failures) if (!errors.includes(failure)) errors.push(failure);
+  }
+}
+
+export async function settleNoWorkerFinalizers(
+  tracked: Set<SpawnFinalizer>,
+  errors: unknown[],
+): Promise<void> {
+  const finalizers = Array.from(tracked);
+  tracked.clear();
+  for (const result of await Promise.allSettled(finalizers.map((finalizer) => finalizer.done))) {
+    if (result.status === "rejected" && !errors.includes(result.reason)) errors.push(result.reason);
+  }
 }
 
 export function clearDisposedMaps(maps: readonly { clear(): void }[]): void {

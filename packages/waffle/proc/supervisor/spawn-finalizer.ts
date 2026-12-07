@@ -62,7 +62,6 @@ export class SpawnFinalizer {
     this.#settled = true;
     this.hooks.clearDeferred?.();
     this.hooks.settleStamp();
-    this.hooks.untrack();
     this.hooks.onSettled?.(this);
     this.#done.resolve();
     return true;
@@ -105,7 +104,6 @@ export class SpawnFinalizer {
     this.#state = "failed";
     this.#settled = true;
     this.hooks.untrack();
-    this.hooks.onSettled?.(this);
     this.#done.reject(error);
   }
 
@@ -128,9 +126,12 @@ export class SpawnFinalizer {
     this.#settled = true;
     this.hooks.abandonObservation?.();
     this.hooks.untrack();
+    if (error !== undefined) {
+      this.#done.reject(error);
+      return;
+    }
     this.hooks.onSettled?.(this);
-    if (error !== undefined) this.#done.reject(error);
-    else this.#done.resolve();
+    this.#done.resolve();
   }
 
   /** Untrack the receipt after live exit confirmation (only when `state === "live"`). */
@@ -147,7 +148,6 @@ export class SpawnFinalizer {
     } catch (error) {
       this.#state = "failed";
       this.#settled = true;
-      this.hooks.onSettled?.(this);
       this.#done.reject(error);
       throw error;
     }

@@ -74,13 +74,13 @@ export class NativeObservationOwner {
   }
   publishNativeReturn(): void {
     if (this.#completed || this.abandoned) return;
+    this.closed = true;
+    if (this.consumers !== 0) {
+      if (this.deferNativeReturn) throw new Error("Process native consumers remain pending");
+      return;
+    }
     this.deferNativeReturn = false;
-    const publish = this.publish;
-    this.publish = undefined;
-    this.#completed = true;
-    publish?.();
-    this.finished.resolve();
-    this.onComplete();
+    this.complete();
   }
   /** Drop captured references and remove from tracking without writing word 78. */
   abandon(): void {
@@ -88,9 +88,8 @@ export class NativeObservationOwner {
     this.abandoned = true;
     this.deferNativeReturn = false;
     this.publish = undefined;
-    this.#completed = true;
-    this.finished.resolve();
-    this.onComplete();
+    this.closed = true;
+    this.complete();
   }
   join(): Promise<void> {
     return this.finished.promise;
@@ -140,7 +139,13 @@ export class NativeObservationOwner {
     this.complete();
   }
   private complete(): void {
-    if (!this.closed || this.consumers !== 0 || this.#completed || this.abandoned) return;
+    if (!this.closed || this.consumers !== 0 || this.#completed) return;
+    if (this.abandoned) {
+      this.#completed = true;
+      this.finished.resolve();
+      this.onComplete();
+      return;
+    }
     if (this.deferNativeReturn) {
       this.finished.resolve();
       return;

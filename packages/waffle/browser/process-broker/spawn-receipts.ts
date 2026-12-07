@@ -1,7 +1,9 @@
 import {
+  confirmDirectoryProcess,
   directoryState,
   isCollectedProcess,
   releaseDirectoryStampUnit,
+  returnDirectoryProcess,
   type DirectoryHandle,
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
@@ -106,6 +108,7 @@ interface SpawnReceived {
    */
   readonly reservations: Set<PipeReservation>;
   finalizer?: SpawnFinalizer;
+  failedFallback?: { readonly outcome: ProcessExit; exited: boolean };
   settled?: Promise<void>;
   released: boolean;
   abandoned: boolean;
@@ -161,6 +164,11 @@ export class SpawnReceipts {
 
   get size(): number {
     return this.received.size;
+  }
+
+  /** Receipts whose admission is still in flight (before live launch, refusal, or drop). */
+  get pending(): number {
+    return this.byPid.size;
   }
 
   /** Whether the received set names `pid`: a payload the page holds, admitted or not. */
@@ -296,12 +304,22 @@ export class SpawnReceipts {
       }
     }
     await Promise.allSettled(Array.from(this.byPid.values(), (entry) => entry.settled));
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       Array.from(this.received.values(), (entry) => this.fenceRemaining(entry, abandon)),
     );
     const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
     for (const pid of Array.from(this.waiters.keys()))
       for (const waiter of this.takeWaiters(pid)) waiter.reject(closed);
+    if (!abandon) this.throwFenceFailures(results);
+  }
+
+  private throwFenceFailures(results: readonly PromiseSettledResult<void>[]): void {
+    const failures: unknown[] = [];
+    for (const result of results) {
+      if (result.status === "rejected") failures.push(result.reason);
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, "Spawn receipt cleanup failed");
   }
 
   private fenceRemaining(entry: Received, abandon: boolean): Promise<void> {
@@ -310,7 +328,30 @@ export class SpawnReceipts {
       if (abandon && entry.finalizer.state === "live") this.untrack(entry);
       return Promise.resolve();
     }
+    if (entry.failedFallback) return this.retryFailedFallback(entry, abandon);
     return this.dropSpawn(entry);
+  }
+
+  private async retryFailedFallback(entry: SpawnReceived, abandon: boolean): Promise<void> {
+    const failed = entry.failedFallback!;
+    const cleanupErrors = this.cleanupNoLifetimeResources(entry);
+    if (!failed.exited) failed.exited = await this.exitFallback(entry);
+    if (abandon) {
+      this.release(entry);
+      return;
+    }
+    if (cleanupErrors.length === 1) throw cleanupErrors[0];
+    if (cleanupErrors.length > 1)
+      throw new AggregateError(cleanupErrors, "No-lifetime fallback cleanup failed");
+    if (!failed.exited) throw new Error("No-lifetime fallback filesystem exit failed");
+    returnDirectoryProcess(entry.payload.transport);
+    this.settleStamp(entry);
+    try {
+      confirmDirectoryProcess(entry.payload.transport);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+    this.untrack(entry);
   }
 
   private async admitPreset(entry: PresetReceived): Promise<void> {
@@ -338,24 +379,31 @@ export class SpawnReceipts {
       );
       finalOutcome = readOutcome(state.signals.outcome) ?? startFailure(ticketError);
     } catch (error) {
-      this.releaseReservations(entry);
-      this.discardPlain(payload.transport.resources);
-      await this.exitFallback(entry);
-      this.release(entry);
+      const cleanupErrors = this.cleanupNoLifetimeResources(entry);
+      const exited = await this.exitFallback(entry);
+      if (cleanupErrors.length === 0 || entry.abandoned) this.release(entry);
+      else entry.failedFallback = { outcome: startFailure(ticketError), exited };
       if (isCollectedProcess(error)) return;
       throw error;
     }
-    this.releaseReservations(entry);
     const joined = this.host.join(payload);
     joined.catch(() => {});
     if (entry.committed.some((resource) => resource.kind === "plain-attached")) {
       const attachment = await joined.catch(() => undefined);
       this.collectPlainTokens(entry, attachment);
     }
-    this.discardPlain(payload.transport.resources);
-    payload.transport.resources = [];
+    const cleanupErrors = this.cleanupNoLifetimeResources(entry);
     const exited = await this.exitFallback(entry);
-    if (!exited || entry.abandoned || !this.host.open()) {
+    if (entry.abandoned) {
+      this.release(entry);
+      return;
+    }
+    if (cleanupErrors.length > 0) {
+      // Retain failed cleanup for disposal/fault retry; never confirm words 78/71/72 yet.
+      entry.failedFallback = { outcome: finalOutcome, exited };
+      return;
+    }
+    if (!exited || !this.host.open()) {
       this.release(entry);
       return;
     }
@@ -366,6 +414,13 @@ export class SpawnReceipts {
       () => this.markSettledAndUntrack(entry),
       () => this.host.open() && !entry.abandoned,
     );
+  }
+
+  private cleanupNoLifetimeResources(entry: SpawnReceived): unknown[] {
+    const reservationErrors = this.releaseReservations(entry);
+    const discarded = this.discardPlain(entry.payload.transport.resources);
+    entry.payload.transport.resources = discarded.remaining;
+    return reservationErrors.concat(discarded.errors);
   }
 
   private async exitFallback(entry: SpawnReceived): Promise<boolean> {
@@ -543,25 +598,36 @@ export class SpawnReceipts {
     }
   }
 
-  private releaseReservations(entry: SpawnReceived): void {
-    for (const reservation of entry.reservations) {
-      entry.reservations.delete(reservation);
+  private releaseReservations(entry: SpawnReceived): unknown[] {
+    const errors: unknown[] = [];
+    for (const reservation of Array.from(entry.reservations)) {
       try {
         this.host.releasePipe(reservation);
+        entry.reservations.delete(reservation);
       } catch (error) {
+        errors.push(error);
         this.host.report(error);
       }
     }
+    return errors;
   }
 
-  private discardPlain(tokens: readonly unknown[]): void {
+  private discardPlain(tokens: readonly unknown[]): {
+    readonly remaining: unknown[];
+    readonly errors: unknown[];
+  } {
+    const remaining: unknown[] = [];
+    const errors: unknown[] = [];
     for (const token of tokens) {
       try {
         this.host.discard?.(token);
       } catch (error) {
+        remaining.push(token);
+        errors.push(error);
         this.host.report(error);
       }
     }
+    return { remaining, errors };
   }
 
   private async attach(
@@ -605,9 +671,7 @@ export class SpawnReceipts {
   private async dropSpawn(entry: SpawnReceived): Promise<void> {
     if (entry.released) return;
     // A dropped payload was never bound: its pipe ends are still raw reservations.
-    this.releaseReservations(entry);
-    this.discardPlain(entry.payload.transport.resources);
-    entry.payload.transport.resources = [];
+    this.cleanupNoLifetimeResources(entry);
     try {
       await this.exit(entry.payload.vfsPid, entry.payload.retiresChildContextKey);
     } finally {

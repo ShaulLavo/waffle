@@ -1154,6 +1154,7 @@ export class WorkerProcessBroker {
     } else {
       try {
         await this.options.quiesce?.(state.pid, transport);
+        await this.options.retireRejected?.(transport);
       } catch (error) {
         cleanup.finalizer.fail(error);
         throw error;
@@ -1284,7 +1285,8 @@ export class WorkerProcessBroker {
     const { transport, finalizer } = binding;
     const record = this.supervisor?.get(pid);
     if (!record) {
-      finalizer?.claimDisposal();
+      if (finalizer?.state === "live") finalizer.untrackLive();
+      else finalizer?.claimDisposal();
       return;
     }
     const claimedDisposal = finalizer?.claimDisposal() ?? false;
@@ -1323,6 +1325,7 @@ export class WorkerProcessBroker {
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
       if (claimedDisposal) finalizer?.fail(error);
+      else if (finalizer?.state === "live") finalizer.untrackLive();
     }
   }
   private disposeBindingResources(
