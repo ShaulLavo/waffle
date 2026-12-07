@@ -17,6 +17,7 @@ import {
 } from "../scripts/test-unit.ts";
 import {
   CommandCleanupError,
+  confirmsRetirement,
   startOwned,
   type OwnedCommand,
   type OwnedResult,
@@ -147,8 +148,15 @@ async function withFixtureRoot(
     bodyError = error;
   } finally {
     cleanupError = await retireFixtureLaunches(launches);
-    if (cleanupError) console.error(`Retained test-unit fixture scratch: ${root}`, cleanupError);
-    else rmSync(root, { recursive: true, force: true });
+    const safeToRemove =
+      cleanupError === undefined && (launches.length === 0 || confirmsRetirement());
+    if (safeToRemove) rmSync(root, { recursive: true, force: true });
+    else {
+      console.error(
+        `Retained test-unit fixture scratch: ${root}`,
+        cleanupError ?? "nested owner cannot confirm descendant retirement",
+      );
+    }
   }
   if (bodyFailed) throw bodyError;
   if (cleanupError) throw cleanupError;
@@ -184,6 +192,9 @@ test("hasPositionalArg matches Bun 1.4.4 required-value, alias, clustered, and o
   expect(hasPositionalArg(["--test-name-pattern", "foo", "--bail"])).toBe(false);
   expect(hasPositionalArg(["--changed=origin/main", "--pass-with-no-tests"])).toBe(false);
   expect(hasPositionalArg(["--timeout", "30000", "--retry", "2"])).toBe(false);
+  expect(hasPositionalArg(["--stack-trace-limit", "20"])).toBe(false);
+  expect(hasPositionalArg(["--trace-event-categories", "node"])).toBe(false);
+  expect(hasPositionalArg(["--trace-event-file-pattern", "trace.json"])).toBe(false);
   expect(hasPositionalArg(["--"])).toBe(false);
 
   expect(hasPositionalArg(["./tests/command-input.test.ts"])).toBe(true);
@@ -307,6 +318,11 @@ test("launcher runs ./tests in parallel, writes timings on zero-arg, and scopes 
     resetLog();
     const clustered = await run(["-ut", "match-me"]);
     expect(clustered.exitCode, clustered.stdout + clustered.stderr).toBe(0);
+    expect(readLog()).toEqual(["inside"]);
+
+    resetLog();
+    const stackLimit = await run(["--stack-trace-limit", "20"]);
+    expect(stackLimit.exitCode, stackLimit.stdout + stackLimit.stderr).toBe(0);
     expect(readLog()).toEqual(["inside"]);
 
     // Optional-value `--config` / `-c` followed by a path is a focused run and must NOT widen to ./tests.
@@ -457,4 +473,52 @@ test("parallel launcher under an outer owner retires a running SubprocessBudget 
     expect(readFileSync(confirmFile, "utf8")).toBe("false");
     expect(existsSync(scratchPath)).toBe(true);
   });
+});
+
+test("fixture harness retains scratch on failure when running under a nested owner", async () => {
+  const previousOwner = process.env.WAFFLE_OWNED_COMMAND;
+  let capturedRoot: string | undefined;
+  let workerPid: number | undefined;
+  process.env.WAFFLE_OWNED_COMMAND = "outer.owner.sentinel";
+  try {
+    let caught: unknown;
+    try {
+      await withFixtureRoot("waffle-test-unit-nested-", async ({ root, launch }) => {
+        capturedRoot = root;
+        const pidFile = join(root, "worker.pid");
+        mkdirSync(join(root, "tests"), { recursive: true });
+        writeFileSync(
+          join(root, "tests", "hang.test.ts"),
+          [
+            'import { test } from "bun:test";',
+            'import { writeFileSync } from "node:fs";',
+            'test("waits for abort", async () => {',
+            `  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+            "  await new Promise(() => {});",
+            "}, 60_000);",
+            "",
+          ].join("\n"),
+        );
+        launch(["./tests/hang.test.ts"]);
+        workerPid = Number(await waitForFile(pidFile, 15_000));
+        expect(Number.isInteger(workerPid) && workerPid > 0).toBe(true);
+        throw new Error("simulated readiness failure");
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe("simulated readiness failure");
+    // Under an inherited owner, the nested harness cannot confirm group retirement and must keep scratch.
+    expect(capturedRoot).toBeDefined();
+    expect(existsSync(capturedRoot!)).toBe(true);
+    expect(workerPid).toBeDefined();
+    expect(await waitForPidExit(workerPid!, 5_000)).toBe(true);
+  } finally {
+    if (previousOwner === undefined) delete process.env.WAFFLE_OWNED_COMMAND;
+    else process.env.WAFFLE_OWNED_COMMAND = previousOwner;
+    if (capturedRoot && confirmsRetirement() && (!workerPid || !pidAlive(workerPid))) {
+      rmSync(capturedRoot, { recursive: true, force: true });
+    }
+  }
 });
