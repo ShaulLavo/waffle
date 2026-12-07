@@ -1,4 +1,4 @@
-import { waitAsync } from "../memory/wait-async.js";
+import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
 import { wakeDirectory } from "../proc/directory.js";
 import { failStart, OWNER_START, publishOnce, readRecord } from "./owner-record.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
@@ -14,8 +14,8 @@ import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 export const OWNER_PROGRESS = Object.freeze({
   /** Image registrations the owner handled. */
   IMAGES: 0,
-  /** Spawn requests delivered to the owner's image ports. */
-  DELIVERED: 1,
+  /** Spawn requests the owner claimed from its lanes and prepared. */
+  PREPARED: 1,
   /** Errors that escaped the owner's handlers. */
   ERRORS: 2,
   /** Watchdog probes the owner answered. */
@@ -155,7 +155,7 @@ export function watchOwner(fault: SharedArrayBuffer, options: OwnerWatchOptions 
       else publishOnce(diagnostic, error);
     },
     async started(cap) {
-      await waitAsync(start, 0, OWNER_START.PENDING, cap).value;
+      await atomicsWaitAsync(start, 0, OWNER_START.PENDING, cap).value;
       if (Atomics.load(start, 0) !== OWNER_START.READY) throw failure(cap);
     },
     spared: () => Atomics.load(new Int32Array(progress), OWNER_PROGRESS.SPARED),
@@ -197,10 +197,13 @@ export class OwnerProgress {
     };
   }
 
-  /** The owner's test barrier, when the harness asked to hold commits until a probe. */
-  barrier(): ((step: OwnerSpawnStep) => Promise<void> | undefined) | undefined {
-    if (!this.setup.holdUntilProbe) return undefined;
-    return (step) => (step === "committed" ? this.probed.promise : undefined);
+  /** The owner's test barrier: counts prepared requests, and holds commits until a probe when asked. */
+  barrier(): (step: OwnerSpawnStep) => Promise<void> | undefined {
+    const hold = this.setup.holdUntilProbe;
+    return (step) => {
+      if (step === "prepared") Atomics.add(this.cells, OWNER_PROGRESS.PREPARED, 1);
+      return hold && step === "committed" ? this.probed.promise : undefined;
+    };
   }
 
   count(cell: number): void {

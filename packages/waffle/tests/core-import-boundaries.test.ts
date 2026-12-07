@@ -1,7 +1,7 @@
 import { expect, expectTypeOf, setDefaultTimeout, test } from "bun:test";
 import { relative, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
-import type { shareDirectoryOfd, shareFileResource } from "@waffle-os/runtime/adapter/worker";
+import type { shareDirectoryOfd } from "@waffle-os/runtime/adapter/worker";
 import type {
   FilesystemIdentity,
   FilesystemSection as PublicSection,
@@ -33,7 +33,6 @@ test("public filesystem helpers accept the full identity", () => {
     ConstructorParameters<typeof PublicSection>[0]
   >().toEqualTypeOf<FilesystemIdentity>();
   expectTypeOf<Parameters<typeof shareDirectoryOfd>[1]>().toEqualTypeOf<FilesystemIdentity>();
-  expectTypeOf<Parameters<typeof shareFileResource>[1]>().toEqualTypeOf<FilesystemIdentity>();
 });
 
 test("full core omits unrelated host captures, signal constants and publication initialization", async () => {

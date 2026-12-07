@@ -15,8 +15,7 @@
 // and ip commands (the meta test uses stubs). CONFORMANCE_LAB_SUBNET (default 11.250.1.0/24) must be
 // a free /24 of public addresses: no Docker subnet and no host route in any table may share an
 // address with it (lab/subnets.ts compares ranges). The server's policy only dials public answers,
-// and the network is --internal, so nothing is routed off the host. The selected server (WAFFLE_RELAY_CONFORMANCE_SERVER, and
-// WAFFLE_RELAY_SERVER_BIN or WAFFLE_RELAY_TS_RUNTIME) is passed through.
+// and the network is --internal, so nothing is routed off the host. The selected server binary is passed through.
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
@@ -24,6 +23,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Table } from "./dns.ts";
 import { scratchRoot } from "../launcher.ts";
+import { relayServerBinary } from "../../scripts/build-server.ts";
 import { asError, describe } from "../support/describe.ts";
 import { overlap, routedSubnets } from "./subnets.ts";
 
@@ -252,14 +252,13 @@ try {
     `nameserver ${lab.dns}\noptions timeout:2 attempts:1\n`,
   );
   const bun = binary("bun");
-  const node = binary("node");
   const user = `${process.getuid!()}:${process.getgid!()}`;
   // Bun's isolated installs link node_modules into the package cache.
   const cache = execFileSync("bun", ["pm", "cache"], { cwd: root, encoding: "utf8" }).trim();
-  // Node's official Linux build links libatomic, which the slim base lacks.
+  const serverBin = relayServerBinary();
   mutated = true;
   execFileSync(DOCKER, ["build", "-q", ...LABELS, "-t", names.image, "-"], {
-    input: `FROM ${IMAGE}\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends libatomic1 >/dev/null && rm -rf /var/lib/apt/lists/*\n`,
+    input: `FROM ${IMAGE}\n`,
     stdio: ["pipe", "ignore", "inherit"],
   });
   docker("network", "create", "--internal", ...LABELS, "--subnet", subnet, names.network);
@@ -292,12 +291,9 @@ try {
   service(names.dns, lab.dns, "dns.ts", "/scratch/dns.json", "53");
   service(names.canary, lab.canary, "canary.ts");
   for (const name of [names.dns, names.canary]) waitReady(name);
-  const pass = [
-    "WAFFLE_RELAY_CONFORMANCE_SERVER",
-    "WAFFLE_RELAY_TS_RUNTIME",
-    "CONFORMANCE_TRIALS",
-  ].flatMap((key) => (process.env[key] ? ["-e", `${key}=${process.env[key]}`] : []));
-  const serverBin = process.env.WAFFLE_RELAY_SERVER_BIN;
+  const pass = ["CONFORMANCE_TRIALS"].flatMap((key) =>
+    process.env[key] ? ["-e", `${key}=${process.env[key]}`] : [],
+  );
   const run = spawnSync(
     DOCKER,
     [
@@ -323,15 +319,9 @@ try {
       "-v",
       `${bun}:/usr/local/bin/bun:ro`,
       "-v",
-      `${node}:/usr/local/bin/node:ro`,
-      ...(serverBin
-        ? [
-            "-v",
-            `${serverBin}:/usr/local/bin/waffle-relay-server:ro`,
-            "-e",
-            "WAFFLE_RELAY_SERVER_BIN=/usr/local/bin/waffle-relay-server",
-          ]
-        : []),
+      `${serverBin}:/usr/local/bin/waffle-relay-server:ro`,
+      "-e",
+      "WAFFLE_RELAY_SERVER_BIN=/usr/local/bin/waffle-relay-server",
       "--tmpfs",
       "/tmp:rw,exec,size=512m",
       "-e",
@@ -346,6 +336,9 @@ try {
       "-w",
       relayDir,
       names.image,
+      "bun",
+      "conformance/run.ts",
+      "--",
       "bun",
       "test",
       "--timeout",

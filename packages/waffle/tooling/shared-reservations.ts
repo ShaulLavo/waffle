@@ -5,19 +5,21 @@ import { join, relative } from "node:path";
 const boundaries: Readonly<Record<string, string>> = {
   "memory/reservations.ts": "Page-wide charge-before-construction authority.",
   "memory/allocator.ts":
-    "Import-inert realm router; live runtimes install their captured, charged allocator. The lazy native fallback is only for standalone core embeddings.",
+    "Import-inert realm router; live runtimes install their captured, charged allocator. The captured native fallback is only for standalone core embeddings.",
   "memory/control.ts":
     "Captured guest control allocator claims a finite grant before construction.",
   "proc/intrinsics/host.ts":
     "Captured native primitive; runtime callers must supply an allocation authority.",
   "proc/pipe/control.ts":
     "Pipe backing is charged by the owning realm. Standalone pipes and registries use these native fallbacks.",
+  "proc/owner/lane.ts":
+    "The page charges every image's request area through its allocator. Standalone areas use these native fallbacks.",
   "group/state.ts":
     "Runtime groups use GroupMemorySource; standalone low-level tests retain the growable-memory constructor.",
   "vfs/transport/supervisor.ts":
     "Fixed 68 KiB non-growable VFS SAB transport lane allocator bounded by maxLanes.",
   "vfs/runtime-bridge.ts":
-    "Fixed non-growable 68 KiB per-process VFS lane, shared 16 KiB ownerStates table, and 4 B revocation/section cells.",
+    "Fixed non-growable 68 KiB per-process VFS lane, 64 KiB per-context slot table, shared 16 KiB ownerStates table, and 4 B revocation/section cells.",
 };
 const roots = ["memory", "core", "vfs", "proc", "browser", "group", "link", "interrupt"];
 const nativeConstruction =

@@ -66,13 +66,27 @@ export interface FileStat {
   ctime: FileTime;
   /** Absent means unsupported, not mode zero. */
   mode?: number;
+  /** The inode's owner. Absent when the filesystem records no ownership. */
+  uid?: number;
+  gid?: number;
+  /** Allocated 512-byte blocks. Absent when the filesystem does not report block counts. */
+  readonly blocks?: bigint;
   /** True only for procfs's own `/proc/self` symlink, never a user symlink. */
   readonly procSelf?: true;
 }
 export interface RetainIntent {
-  readonly access: "read" | "write" | "readwrite";
+  readonly access?: "read" | "write" | "readwrite";
+  readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
+}
+/**
+ * How `create` opens a file. `truncate` empties a file that already existed; a new one is empty.
+ * `follow: false` refuses a symbolic link at the final component, as `O_NOFOLLOW` does.
+ */
+export interface CreateIntent extends RetainIntent {
+  readonly truncate?: boolean;
+  readonly follow?: boolean;
 }
 export interface DirectoryEntry {
   name: string;
@@ -162,6 +176,8 @@ export interface FileSystem {
   preopen(path: string): FileHandle;
   /** One retain/release pair per open description; duplicates share that lifetime. */
   retain(handle: FileHandle, intent?: RetainIntent): void;
+  /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */
+  reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle;
   release(handle: FileHandle): void;
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target
    * restarts at the filesystem root and `..` climbs above `directory`, stopping at the root.
@@ -192,12 +208,37 @@ export interface FileSystem {
   stat(handle: FileHandle): FileStat;
   /** Supported clear bits deny access; unsupported bits carry no answer. */
   permissions?(handle: FileHandle): FilePermissions | undefined;
+  /** Effective permission check relative to `directory` (`F_OK`/`R_OK`/`W_OK`/`X_OK`). */
+  access?(
+    directory: FileHandle,
+    path: string,
+    amode: number,
+    follow?: boolean,
+    rooted?: boolean,
+  ): { readonly errno: number; readonly isDirectory?: boolean };
   /** Change an inode's permission bits. Zero on success, positive WASI errno on failure. */
   setMode?(handle: FileHandle, mode: number): number;
-  /** Bytes transferred, or negative WASI errno; errors must not advance the open offset. */
-  read(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number;
-  /** Bytes transferred, or negative WASI errno; partial success returns its byte count. */
-  write(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number;
+  /** POSIX `umask`: set the calling process's file-creation mask and return the previous one.
+   * Absent means the filesystem keeps no mask. */
+  umask?(mask: number): number;
+  /** Reserved directory handle naming the process's kernel working directory (`AT_FDCWD`). */
+  readonly cwdHandle?: FileHandle;
+  /** Change the calling process's kernel working directory. Zero on success, positive WASI errno on failure. */
+  chdir?(path: string): number;
+  /** Change the calling process's kernel working directory to an open directory handle. Zero on success, positive WASI errno on failure. */
+  fchdir?(handle: FileHandle): number;
+  /** Read the calling process's canonical kernel working directory, or a positive WASI errno (e.g. ENOENT). */
+  getcwd?(): string | number;
+  /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */
+  read(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
+  /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */
+  write(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
+  /** Move or query the open file cursor. Throws FilesystemError on failure. */
+  seek(handle: FileHandle, offset: bigint, whence: "set" | "current" | "end"): bigint;
+  /** Read live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`), or `undefined` if unmanaged. */
+  getFileFlags?(handle: FileHandle): number | undefined;
+  /** Update live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`). Zero on success, positive WASI errno on failure. */
+  setFileFlags?(handle: FileHandle, flags: number): number;
   /** Select EOF and write all chunks atomically. Success includes the resulting description offset;
    * failure is negative WASI errno. A partial write reports only its committed bytes and offset. */
   append(
@@ -216,14 +257,19 @@ export interface FileSystem {
   /** Preview1 bytes after cookie, bounded by unsigned 32-bit byteLength, including a partial dirent. */
   readdirPage(handle: FileHandle, cookie: bigint, byteLength: number): Uint8Array;
   /** Atomically create at parent/name; exclusive rejects existing entries. Nonexclusive file
-   * creation returns the current entry, even if it appeared after resolve. A file opened this way
-   * takes `intent`'s access and flags (read-write without one), since its later retain only
-   * counts a reference. */
+   * creation opens the current entry, even if it appeared after resolve. A file is opened in the
+   * same step with `intent`'s access and flags (read-write without one), and its later retain only
+   * counts a reference. That one open is the access decision: it checks an existing file's mode,
+   * gives a file it created the access it asked for, and truncates only an existing file.
+   * `mode` is the permission bits the caller asked for; the filesystem applies the process umask
+   * when it creates the entry. Without one, a file asks 0600 and a directory 0700, as Preview 1
+   * creation carries no mode. */
   create(
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive?: boolean,
-    intent?: RetainIntent,
+    intent?: CreateIntent,
+    mode?: number,
   ): FileHandle | { error: number };
   bindSocket(parent: FileHandle, name: string, lease: number): SocketBinding | { error: number };
   unbindSocket(binding: SocketBinding, name: string, lease: number, unlink: boolean): number;
@@ -235,8 +281,63 @@ export interface FileSystem {
   readonly watches?: WatchFileSystem;
   /** Advisory whole-file (flock) and byte-range (fcntl) locks; absent means ENOTSUP. */
   readonly locks?: FileLockSystem;
+  /** Kernel descriptor slot-cache validation and fd control (`dup`/`dup2`/`cloexec`/rights). */
+  readonly descriptorControl?: DescriptorControl;
   /** Stable 32-char lowercase hex machine identifier served via virtual `/etc/machine-id`. */
   readonly machineId?: string;
+}
+
+/** Lock-free kernel slot snapshot used by `DescriptorTable` to validate cached bindings. */
+export interface SlotCacheSnapshot {
+  readonly generation: number;
+  readonly descId: number;
+  readonly slotIncarnation: number;
+  readonly cloexec: boolean;
+  readonly access: number;
+  readonly writable: boolean;
+  readonly initialRightsMask: bigint;
+  readonly rightsMask: bigint;
+}
+
+/** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
+export interface KernelBinding {
+  readonly handle: FileHandle;
+  readonly kernelFd: number;
+  readonly snapshot: SlotCacheSnapshot | undefined;
+}
+
+/**
+ * Kernel descriptor-control bridge exposed by a kernel-backed `FileSystem`.
+ * Each filesystem binding in `DescriptorTable` owns a dedicated `FileHandle` backed by its own
+ * kernel fd, so validation, I/O, path operations, locks, transfer, and close all act on one slot.
+ */
+export interface DescriptorControl {
+  /** Inspect an open `FileHandle`, or `undefined` if unmanaged. */
+  inspectHandle(handle: FileHandle): KernelBinding | undefined;
+  /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
+  retainHandle(handle: FileHandle): void;
+  /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */
+  releaseHandle(handle: FileHandle): void;
+  /** Duplicate `srcHandle`'s kernel fd (`DUP` or `F_DUPFD_CLOEXEC`) into a new owned `FileHandle`. Negative = -WASI errno. */
+  dupHandle(srcHandle: FileHandle, cloexec: boolean): KernelBinding | number;
+  /** Atomically `DUP2` `srcHandle` onto `dstHandle`'s kernel fd (guarded by `dstHandle`'s slot incarnation). */
+  dup2Handle(
+    srcHandle: FileHandle,
+    dstHandle: FileHandle,
+    cloexec: boolean,
+  ): KernelBinding | "stale-dst" | "held-dst" | number;
+  /** Lock-free slot read: snapshot when open, `"closed"` when cleared on an active lane, `undefined` when unattached/revoked. */
+  readSlot(handle: FileHandle): SlotCacheSnapshot | "closed" | undefined;
+  /** Publish a direct-plane hazard-pointer pin for `handle`'s kernel fd on the active lane. */
+  pinSlot?(handle: FileHandle, requiredAccess?: number): SlotCacheSnapshot | undefined;
+  /** Release this lane's active hazard-pointer pin. */
+  unpinSlot?(): void;
+  /** Read a handle's `FD_CLOEXEC` flag (`F_GETFD`) when no slot table is attached. */
+  getCloexec(handle: FileHandle): boolean | undefined;
+  /** Update a handle's `FD_CLOEXEC` flag (`F_SETFD`). Zero on success, positive WASI errno on failure. */
+  setCloexec(handle: FileHandle, cloexec: boolean): number;
+  /** Monotonically attenuate kernel descriptor rights (`ATTENUATE_RIGHTS`). Zero on success, positive WASI errno on failure. */
+  attenuateRights(handle: FileHandle, wasiBase: bigint): number;
 }
 
 /** Advisory whole-file lock operations matching sys/file.h (flock(2)). */
@@ -260,9 +361,10 @@ export const F_UNLCK = 2;
 
 interface FileLockRange {
   readonly type: 0 | 1 | 2;
-  readonly start: number;
+  readonly whence?: "set" | "current" | "end";
+  readonly start: number | bigint;
   /** Length in bytes; 0 means to EOF (infinity). */
-  readonly len: number;
+  readonly len: number | bigint;
 }
 
 export interface FileLockConflict {

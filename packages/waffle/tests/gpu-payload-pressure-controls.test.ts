@@ -395,7 +395,7 @@ test("default compiled and unit commands discover payload pressure", () => {
   expect(runner).toMatch(/await payloadPressureCases\(page, url, available\)/);
   expect(runner).toMatch(/if \(payloadOnly\)/);
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  expect(manifest.scripts.test).toBe("bun test ./tests");
+  expect(manifest.scripts.test).toBe("bun scripts/test-unit.ts");
 });
 test("the opt-in observation delegates actual payload and close imports", () => {
   const source = readFileSync(

@@ -1,3 +1,4 @@
+import { OWNER_BODY_MAX_BYTES } from "../proc/owner/lane.js";
 import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
@@ -6,8 +7,15 @@ import { controlStore } from "../proc/control.js";
 import { collectDirectoryProcess, directoryHasProcessSibling } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureNativeReturn } from "../proc/observation.js";
-import { claimOutcome } from "../proc/outcome.js";
+import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
+import {
+  SignalMaskHow,
+  blockedPendingSignals,
+  changeSignalMask,
+  requestSignal,
+  signalMask,
+} from "../proc/signals.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessTable } from "../proc/table.js";
 import {
@@ -372,6 +380,43 @@ for (const collectParent of [false, true]) {
   });
 }
 
+for (const collectParent of [false, true]) {
+  test(`adoption keeps a signal sent after publication, parent collection=${collectParent}`, async () => {
+    const f = fixture();
+    const creator = await f.spawn(f.parent);
+    const creatorCells = workerProcessState(creator.transport).signals.signalState;
+    changeSignalMask(creatorCells, SignalMaskHow.BLOCK, 2n);
+    const { pid, payload: notice } = await f.commit(creator.client);
+    const state = workerProcessState(notice.transport);
+    // Publication gave the child the creator's mask: SIGINT is blocked.
+    expect(signalMask(state.signals.signalState)).toBe(2n);
+    expect(requestSignal(state.signals, 2)).toEqual({ action: "blocked", outcome: null });
+    // The creator changes its own mask, or is collected, before the supervisor adopts.
+    changeSignalMask(creatorCells, SignalMaskHow.SETMASK, 0n);
+    if (collectParent) {
+      f.supervisor.exit(creator.pid, 0);
+      f.supervisor.wait(f.root.pid, creator.pid);
+    }
+    const retained = new DescriptorTable();
+    f.supervisor.reserveAdmittedSpawn(
+      creator.pid,
+      notice.request,
+      {
+        pid,
+        observation: notice.transport,
+        ...state.signals,
+        job: state.job,
+        processIdentity: state.processIdentity,
+      },
+      retained,
+    );
+    expect(signalMask(state.signals.signalState)).toBe(2n);
+    expect(blockedPendingSignals(state.signals.signalState)).toBe(2n);
+    expect(readOutcome(state.signals.outcome)).toBeNull();
+    retained.dispose();
+  });
+}
+
 test("a changed delayed request kind is rejected with owned rollback", async () => {
   const f = fixture();
   const { pid, payload } = await f.commit(f.parent, request({ processKind: "thread" }));
@@ -433,7 +478,7 @@ test("a collected member blocks through native return but completed unconsumed r
   expect(workerProcessState(completed.transport).pid).toBe(again);
 });
 
-test("a request the guest could not post reserves nothing", async () => {
+test("a request too large for the guest's request area reserves nothing", async () => {
   const f = fixture(2);
   const channel = f.owner.channel(f.root);
   const failing = new WorkerProcessClient({
@@ -441,18 +486,13 @@ test("a request the guest could not post reserves nothing", async () => {
     descriptors: new DescriptorTable(),
     codec,
     postMessage() {},
-    processOwner: {
-      ...channel,
-      port: {
-        postMessage() {
-          throw new Error("post failed");
-        },
-      },
-    },
+    processOwner: channel,
   });
-  await expect(failing.spawnAsync(f.root.pid, request({ processKind: "thread" }))).rejects.toThrow(
-    "post failed",
-  );
+  // The encoded body exceeds the area's 128 KiB region, so publish refuses it unmarked.
+  const oversized = request({ processKind: "thread", argv: ["x".repeat(OWNER_BODY_MAX_BYTES)] });
+  await expect(failing.spawnAsync(f.root.pid, oversized)).rejects.toMatchObject({
+    errno: ProcessErrno.TOOBIG,
+  });
   // The owner never saw the request, so the guest's cancelled lane is the whole outcome.
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(false);
   expect(f.owner.payloads.size).toBe(0);

@@ -1,6 +1,6 @@
+import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js";
 import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
-import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import type { VfsEngine } from "../engine.js";
 
 import {
@@ -12,53 +12,51 @@ import {
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
   KernelProcessTable,
-  KernelPtyEndpoint,
+  type EnterForkChildResult,
   type ProcessFdEntry,
 } from "../kernel/index.js";
+import { SharedSlotTableWriter, type PinWordRegistry } from "../kernel/slot-table.js";
 import type { VfsOpenFile } from "../ofd.js";
+import { ROOT_CALLER, type CallerContext, type PathStat } from "../types.js";
+import { encodeEntryVersion, encodePathStat } from "./codec.js";
 import {
-  ROOT_CALLER,
-  type CallerContext,
-  type DirectoryEntry,
-  type OpenOptions,
-  type PathStat,
-} from "../types.js";
-import { encodeDirectoryEntries, encodeEntryVersion, encodePathStat } from "./codec.js";
+  ScratchByteBudget,
+  callersEqual,
+  cloneCaller,
+  idleLane,
+  interruptRequest,
+  isValidRequestIncarnation,
+  resetLaneControlForAttach,
+  snapshotArgs,
+  type AttachedLaneState,
+  type RequestSnapshot,
+} from "./dispatcher-state.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
-import { dispatchPhase3Op, openRightsFor } from "./kernel-ops-p3.js";
+import { dispatchPhase3Op } from "./kernel-ops-p3.js";
 import { dispatchWasiOp } from "./kernel-ops-wasi.js";
 import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
+  AuthorityOpcode,
   DoorbellState,
   ERRNO_OWNER_LOST,
+  FtruncateFlagBit,
   LANE_PAYLOAD_BYTES,
   LaneState,
   MAX_FRAMED_WRITE_BYTES,
   MAX_FUSED_READ_BYTES,
   NAMESPACE_EPOCH_DISABLED,
-  OpenFlagBit,
-  RenameFlagBit,
-  ReplyFlagBit,
-  StatFlagBit,
   VfsOpcode,
-  WORD_ARG0_HI,
-  WORD_ARG0_LO,
-  WORD_ARG1_HI,
-  WORD_ARG1_LO,
-  WORD_ARG2_HI,
-  WORD_ARG2_LO,
-  WORD_AUX_LEN,
+  WORD_ATTACH_GENERATION,
   WORD_CANCEL,
   WORD_DOORBELL_STATE,
   WORD_ERRNO,
-  WORD_FLAGS,
   WORD_FRAME_EOF,
   WORD_FRAME_LEN,
   WORD_FRAME_SEQ,
   WORD_GUEST_FRAME_SEQ,
   WORD_NAMESPACE_EPOCH,
-  WORD_OPCODE,
   WORD_OWNER_EPOCH,
+  WORD_PIN_DESC_ID,
   WORD_REPLY_EPOCH,
   WORD_REPLY_FLAGS,
   WORD_REPLY_INCARNATION,
@@ -66,8 +64,9 @@ import {
   WORD_RES_HI,
   WORD_RES_LO,
   WORD_STATE,
-  loadI64,
-  loadU64,
+  compareAttachGeneration,
+  maxAttachGeneration,
+  nextAttachGeneration,
   storeI64,
   wakeLaneWaiters,
   type LaneView,
@@ -78,6 +77,7 @@ export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
   readonly maxFramedWriteBytes?: number;
   readonly processTable?: KernelProcessTable;
+  readonly pinRegistry?: PinWordRegistry;
   /** Use Atomics.waitAsync on WORD_DOORBELL_STATE for low-latency Worker wakeups (with MessagePort fallback). */
   readonly useWaitAsyncDoorbell?: boolean;
 }
@@ -85,132 +85,18 @@ export interface KernelDispatcherOptions {
 export interface AttachLaneOptions {
   /** Kernel-owned authenticated caller credentials (including supplementary groups). */
   readonly caller?: CallerContext;
+  /** Monotonic attachment generation acknowledged in `WORD_ATTACH_GENERATION` once active. */
+  readonly generation?: number | undefined;
+  /** Context shared descriptor slot table to attach and hydrate before acknowledging attach. */
+  readonly slotTable?: SharedArrayBuffer | undefined;
 }
 
-const EMPTY_PAYLOAD = new Uint8Array(0);
+/** No process record has this pid, so a process exit never retires an authority lane. */
+const AUTHORITY_PID = -1;
 /** Longest idle doorbell park before the kernel rechecks a lane, should a wake be lost. */
 const DOORBELL_RECHECK_MS = 250;
 
-interface RequestSnapshot {
-  readonly incarnation: number;
-  readonly opcode: number;
-  readonly flags: number;
-  readonly arg0: bigint;
-  readonly arg1: bigint;
-  readonly arg2: bigint;
-  readonly frameLen: number;
-  readonly auxLen: number;
-  readonly payload: Uint8Array;
-  readonly caller: CallerContext;
-}
-
-interface AttachedLaneState {
-  readonly view: LaneView;
-  readonly port: MessagePort;
-  readonly pid: number;
-  readonly processGeneration: bigint;
-  lastIncarnation: number;
-  activeIncarnation: number;
-  active: boolean;
-  detached: boolean;
-  waitAsyncArmed: boolean;
-  frameWaiter: (() => void) | undefined;
-  frameExpectedState: number;
-  cancelController: AbortController | undefined;
-  unsubCancel: (() => void) | undefined;
-  /** The request this lane is executing, joined before its detach is acknowledged. */
-  activeTask: Promise<void> | undefined;
-}
-
 type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted";
-
-/** Shared aggregate scratch byte budget across all lanes in one owner (Spec §10.3: 4 MiB). */
-class ScratchByteBudget {
-  private used = 0;
-
-  constructor(readonly limitBytes: number) {}
-
-  get usedBytes(): number {
-    return this.used;
-  }
-
-  available(): number {
-    return Math.max(0, this.limitBytes - this.used);
-  }
-
-  reserve(bytes: number): void {
-    if (bytes <= 0) return;
-    if (this.used + bytes > this.limitBytes) {
-      throw new VfsErrnoError(
-        Errno.ENOMEM,
-        `Aggregate owner write scratch limit (${this.limitBytes} B) exceeded`,
-      );
-    }
-    this.used += bytes;
-  }
-
-  release(bytes: number): void {
-    if (bytes <= 0) return;
-    this.used = Math.max(0, this.used - bytes);
-  }
-}
-
-function cloneCaller(caller: CallerContext): CallerContext {
-  return { ...caller, groups: Array.from(caller.groups ?? []) };
-}
-
-function callersEqual(a: CallerContext, b: CallerContext): boolean {
-  if (a.uid !== b.uid || a.gid !== b.gid || a.umask !== b.umask) return false;
-  const ag = a.groups ?? [];
-  const bg = b.groups ?? [];
-  if (ag.length !== bg.length) return false;
-  for (let i = 0; i < ag.length; i++) {
-    if (ag[i] !== bg[i]) return false;
-  }
-  return true;
-}
-
-function decodeOpenAccess(flags: number): OpenOptions["access"] {
-  if ((flags & OpenFlagBit.SEARCH) !== 0) return "search";
-  const r = (flags & OpenFlagBit.READ) !== 0;
-  const w = (flags & OpenFlagBit.WRITE) !== 0;
-  if (r && w) return "readwrite";
-  if (w) return "write";
-  return "read";
-}
-
-function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
-  const ctrl = view.ctrl;
-  const incarnation = Atomics.load(ctrl, WORD_REQUEST_INCARNATION);
-  const opcode = Atomics.load(ctrl, WORD_OPCODE);
-  const flags = Atomics.load(ctrl, WORD_FLAGS);
-  const frameLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_FRAME_LEN)));
-  const auxLen = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_AUX_LEN)));
-  const copyLen = Math.min(LANE_PAYLOAD_BYTES, Math.max(frameLen, frameLen + auxLen));
-  const isWriteOp =
-    opcode === VfsOpcode.WRITE || opcode === VfsOpcode.PWRITE || opcode === VfsOpcode.APPEND_FD;
-  return {
-    incarnation,
-    opcode,
-    flags,
-    arg0: loadI64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI),
-    arg1: loadI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI),
-    arg2: loadU64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI),
-    frameLen,
-    auxLen,
-    // Write/pwrite synchronously snapshot frame 1 into their reserved scratch buffer before any await!
-    payload: isWriteOp ? EMPTY_PAYLOAD : view.payload.slice(0, copyLen),
-    caller,
-  };
-}
-
-/** Abort the lane's admitted request and wake it if it waits on a guest frame. */
-function interruptRequest(state: AttachedLaneState): void {
-  state.cancelController?.abort();
-  const waiter = state.frameWaiter;
-  state.frameWaiter = undefined;
-  waiter?.();
-}
 
 /**
  * Event-driven kernel-side syscall dispatcher (Spec Section 10).
@@ -222,9 +108,17 @@ function interruptRequest(state: AttachedLaneState): void {
 export class VfsKernelDispatcher {
   readonly processTable: KernelProcessTable;
   private readonly attached = new Map<number, AttachedLaneState>();
-  private readonly detaching = new Map<number, Promise<void>>();
+  /** Replacement attachments waiting for an earlier attachment's task on the same lane to settle. */
+  private readonly pendingAttach = new Map<number, AttachedLaneState>();
+  /** Settling barrier for retired in-flight tasks per lane id; joined by re-attach and detach. */
+  private readonly retiring = new Map<number, Promise<void>>();
   /** Requests still running on lanes a process exit retired, by pid; each leaves as it settles. */
   private readonly exitingTasks = new Map<number, Set<Promise<void>>>();
+  /** Pin-word registrations kept alive across logical revocation until stop/quiescence/exit (I1). */
+  private readonly retainedPins = new Map<
+    number,
+    { readonly pid: number; readonly processGeneration: bigint; readonly unsub: () => void }
+  >();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly maxFusedReadBytes: number;
   private readonly scratchBudget: ScratchByteBudget;
@@ -233,6 +127,7 @@ export class VfsKernelDispatcher {
   private readonly unsubLaneRelease: () => void;
   private readonly unsubProcessExit: () => void;
   private readonly wasiExt = new WasiExtRegistry();
+  private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly useWaitAsyncDoorbell: boolean;
   private closed = false;
   private terminated = false;
@@ -243,7 +138,13 @@ export class VfsKernelDispatcher {
     private readonly supervisor: LaneSupervisor,
     options: KernelDispatcherOptions = {},
   ) {
-    this.processTable = options.processTable ?? new KernelProcessTable(engine);
+    this.pinRegistry = options.pinRegistry;
+    this.processTable =
+      options.processTable ??
+      new KernelProcessTable(
+        engine,
+        this.pinRegistry ? { pinRegistry: this.pinRegistry } : undefined,
+      );
     this.useWaitAsyncDoorbell =
       Boolean(options.useWaitAsyncDoorbell) && atomicsWaitAsync !== undefined;
     this.maxFusedReadBytes = Math.max(
@@ -259,77 +160,321 @@ export class VfsKernelDispatcher {
     this.unsubTerminate = this.supervisor.onTerminate(() => {
       void this.handleOwnerTermination();
     });
-    this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId) => {
-      this.detachLane(laneId);
+    this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId, clearPin) => {
+      this.detachLane(laneId, { releasePin: clearPin });
     });
     this.unsubProcessExit = this.processTable.onProcessExit((pid, generation) => {
       this.wasiExt.closeProcessWatches(pid);
-      for (const state of Array.from(this.attached.values())) {
-        if (state.pid !== pid || state.processGeneration !== generation) continue;
-        this.retireLaneState(state, true);
+      this.releaseRetainedPinsForProcess(pid, generation);
+      const lanes = Array.from(this.attached.values()).concat(
+        Array.from(this.pendingAttach.values()),
+      );
+      for (const state of lanes) {
+        const matchesActive = state.pid === pid && state.processGeneration === generation;
+        const matchesBase = state.basePid === pid && state.baseGeneration === generation;
+        if (!matchesActive && !matchesBase) continue;
+        this.retireLaneState(state, true, true);
         // An exited process keeps no lane registration: its budget slot returns at once.
-        this.supervisor.releaseLane(state.view.laneId);
+        this.supervisor.releaseLane(state.view.laneId, { clearPin: true });
       }
     });
   }
 
-  /** Attach an admitted lane bound to a kernel-owned process incarnation and doorbell port. */
-  attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
-    if (this.closed || this.terminated || this.supervisor.isTerminated) {
-      throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
+  /**
+   * Attach an admitted lane bound to a kernel-owned process incarnation and doorbell port.
+   * Attaching a lane id again retires the previous attachment, interrupts and joins any
+   * in-flight request on that lane, and only then activates the replacement and acknowledges
+   * `WORD_ATTACH_GENERATION`. A lane carries one guest client at a time, and old and new
+   * clients share its memory, so the previous client must be gone before re-attaching.
+   */
+  hasAttachedLaneForPid(pid: number): boolean {
+    for (const state of this.attached.values()) {
+      if (state.pid === pid || state.basePid === pid) return true;
     }
-    const caller = cloneCaller(options.caller ?? ROOT_CALLER);
-    const proc = this.ensureProcess(caller);
-    const state: AttachedLaneState = {
-      view,
-      port,
-      pid: caller.pid,
-      processGeneration: proc.incarnation,
-      lastIncarnation: 0,
-      activeIncarnation: 0,
-      active: false,
-      detached: false,
-      waitAsyncArmed: false,
-      frameWaiter: undefined,
-      frameExpectedState: LaneState.IDLE,
-      cancelController: undefined,
-      unsubCancel: undefined,
-      activeTask: undefined,
-    };
-    state.unsubCancel = this.processTable.registerThreadCancel(caller.pid, view.laneId, () => {
-      if (!state.active || state.cancelController === undefined) return;
-      if (Atomics.load(view.ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
-      Atomics.store(view.ctrl, WORD_CANCEL, 1);
-      interruptRequest(state);
-    });
-    this.attached.set(view.laneId, state);
-    port.onmessage = () => {
-      this.onDoorbell(state);
-    };
-    if (Atomics.load(view.ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
-      queueMicrotask(() => this.onDoorbell(state));
-    } else if (this.useWaitAsyncDoorbell) {
-      this.armWaitAsyncDoorbell(state);
+    for (const state of this.pendingAttach.values()) {
+      if (state.pid === pid || state.basePid === pid) return true;
     }
+    return false;
   }
 
-  /** Detach a single lane, retiring its port and waking any blocked guest waiter. */
-  detachLane(laneId: number): void {
-    const state = this.attached.get(laneId);
-    if (state) this.retireLaneState(state, true);
+  attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
+    void this.beginAttachLane(view, port, options);
   }
 
   /**
-   * Release `laneId` and wait for the request it was executing, so an acknowledged detach
-   * proves the lane can no longer mutate kernel state. A repeated detach joins the first one.
+   * Attach `view`, retiring and joining any earlier attachment's in-flight request before
+   * activating `port` and acknowledging `WORD_ATTACH_GENERATION`. Returns `false` if this
+   * handoff was superseded, detached or closed before activation.
    */
-  async detachLaneSettled(laneId: number): Promise<void> {
-    const task = this.attached.get(laneId)?.activeTask ?? this.detaching.get(laneId);
-    this.supervisor.releaseLane(laneId);
-    this.detachLane(laneId);
-    const joined = task?.finally(() => this.detaching.delete(laneId));
-    if (joined) this.detaching.set(laneId, joined);
-    await task;
+  attachLaneSettled(
+    view: LaneView,
+    port: MessagePort,
+    options: AttachLaneOptions = {},
+  ): Promise<boolean> {
+    return this.beginAttachLane(view, port, options);
+  }
+
+  private beginAttachLane(
+    view: LaneView,
+    port: MessagePort,
+    options: AttachLaneOptions,
+  ): Promise<boolean> {
+    if (this.closed || this.terminated || this.supervisor.isTerminated) {
+      throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
+    }
+    const slotWriter = options.slotTable ? new SharedSlotTableWriter(options.slotTable) : undefined;
+    const caller = cloneCaller(options.caller ?? ROOT_CALLER);
+    const proc = this.ensureProcess(caller);
+    if (slotWriter) proc.fds.attachSlotTable(slotWriter);
+    const previous = this.attached.get(view.laneId);
+    const pending = this.pendingAttach.get(view.laneId);
+    const hadPrevious = previous !== undefined || pending !== undefined;
+    // The guest keeps the lane: retire only the old port, waiter and thread-cancel hook.
+    if (previous) this.retireLaneState(previous, false, true);
+    if (pending) this.retireLaneState(pending, false, true);
+    this.releaseRetainedPin(view.laneId);
+    const attachGeneration =
+      options.generation !== undefined && (options.generation | 0) !== 0
+        ? options.generation | 0
+        : nextAttachGeneration(
+            maxAttachGeneration(
+              maxAttachGeneration(
+                Atomics.load(view.ctrl, WORD_ATTACH_GENERATION),
+                previous?.attachGeneration ?? 0,
+              ),
+              pending?.attachGeneration ?? 0,
+            ),
+          );
+    const state = idleLane(
+      view,
+      port,
+      undefined,
+      caller.pid,
+      proc.incarnation,
+      proc.contextKey,
+      attachGeneration,
+    );
+    const retiring = this.retiring.get(view.laneId);
+    if (!retiring) {
+      this.activateLane(state, hadPrevious || options.generation !== undefined);
+      return Promise.resolve(true);
+    }
+    this.pendingAttach.set(view.laneId, state);
+    return this.finishPendingAttach(state, retiring);
+  }
+
+  private async finishPendingAttach(
+    state: AttachedLaneState,
+    retiring: Promise<void>,
+  ): Promise<boolean> {
+    await retiring;
+    if (state.detached || this.pendingAttach.get(state.view.laneId) !== state) return false;
+    this.pendingAttach.delete(state.view.laneId);
+    if (!this.canAdmit(state)) {
+      this.retireLaneState(state, true);
+      return false;
+    }
+    try {
+      this.activateLane(state, true);
+    } catch (err) {
+      state.detached = true;
+      if (state.port) {
+        state.port.onmessage = null;
+        state.port.close();
+      }
+      throw err;
+    }
+    return true;
+  }
+
+  private activateLane(state: AttachedLaneState, resetLane: boolean): void {
+    const ctrl = state.view.ctrl;
+    if (resetLane) resetLaneControlForAttach(ctrl);
+    let unsubPin: (() => void) | undefined;
+    if (state.authority === undefined && this.pinRegistry) {
+      unsubPin = this.pinRegistry.register(state.view.laneId, ctrl, WORD_PIN_DESC_ID);
+    }
+    try {
+      state.unsubCancel = this.processTable.registerThreadCancel(
+        state.pid,
+        state.view.laneId,
+        () => {
+          if (!state.active || state.cancelController === undefined) return;
+          if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
+          Atomics.store(ctrl, WORD_CANCEL, 1);
+          interruptRequest(state);
+        },
+      );
+    } catch (err) {
+      unsubPin?.();
+      throw err;
+    }
+    state.unsubPin = unsubPin;
+    this.attached.set(state.view.laneId, state);
+    if (state.port) {
+      state.port.onmessage = () => {
+        this.onDoorbell(state);
+      };
+    }
+    let needsDrain = Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY;
+    if (!needsDrain && this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) {
+      // A retired waiter or concurrent ring left the doorbell non-IDLE; drain it once.
+      needsDrain = true;
+    }
+    if (
+      state.attachGeneration !== 0 &&
+      compareAttachGeneration(Atomics.load(ctrl, WORD_ATTACH_GENERATION), state.attachGeneration) <
+        0
+    ) {
+      Atomics.store(ctrl, WORD_ATTACH_GENERATION, state.attachGeneration);
+      wakeLaneWaiters(ctrl);
+    }
+    if (needsDrain) queueMicrotask(() => this.onDoorbell(state));
+  }
+
+  /**
+   * Attach the process owner's authority lane. It is bound to no process and registers no
+   * thread cancel; the page owns its lifecycle. It may make only the two requests `serve`
+   * answers, and it is woken only through its waitAsync doorbell.
+   */
+  attachAuthorityLane(view: LaneView, serve: AuthorityServer): void {
+    if (this.closed || this.terminated || this.supervisor.isTerminated) {
+      throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
+    }
+    if (!atomicsWaitAsync) throw new VfsErrnoError(Errno.ENOTSUP, "Atomics.waitAsync is missing");
+    const state = idleLane(view, undefined, serve, AUTHORITY_PID, -1n, 0n);
+    this.attached.set(view.laneId, state);
+    this.startDoorbell(state);
+  }
+
+  /**
+   * Validate single-threaded Phase 1 fork preconditions for `parentLaneId` before creating the
+   * child context so a refusal leaves both process table and lane untouched (I7).
+   */
+  prepareForkEnter(parentLaneId: number): {
+    readonly parentPid: number;
+    readonly parentIncarnation: bigint;
+  } {
+    const state = this.attached.get(parentLaneId);
+    if (!state || state.authority !== undefined || state.detached) {
+      throw new VfsErrnoError(Errno.ESRCH, `Guest lane ${parentLaneId} is not active`);
+    }
+    if (state.active) {
+      throw new VfsErrnoError(Errno.EBUSY, `Guest lane ${parentLaneId} has an active request`);
+    }
+    if (state.activeContextKey !== state.baseContextKey) {
+      throw new VfsErrnoError(Errno.EAGAIN, `Guest lane ${parentLaneId} is already in child mode`);
+    }
+    let laneCount = 0;
+    for (const candidate of this.attached.values()) {
+      if (candidate.authority === undefined && !candidate.detached && candidate.pid === state.pid) {
+        laneCount++;
+      }
+    }
+    if (laneCount > 1) {
+      throw new VfsErrnoError(Errno.ENOSYS, "Phase 1 fork requires a single-threaded process");
+    }
+    return { parentPid: state.pid, parentIncarnation: state.processGeneration };
+  }
+
+  /** Bind `parentLaneId` onto a newly created Phase 1 fork child context (I7). */
+  bindLaneToForkChild(parentLaneId: number, child: EnterForkChildResult): void {
+    const state = this.attached.get(parentLaneId);
+    if (!state || state.authority !== undefined || state.detached) {
+      throw new VfsErrnoError(Errno.ESRCH, `Guest lane ${parentLaneId} is not active`);
+    }
+    const ctrl = state.view.ctrl;
+    const nextUnsub = this.processTable.registerThreadCancel(
+      child.childPid,
+      state.view.laneId,
+      () => {
+        if (!state.active || state.cancelController === undefined) return;
+        if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
+        Atomics.store(ctrl, WORD_CANCEL, 1);
+        interruptRequest(state);
+      },
+    );
+    state.unsubCancel?.();
+    state.unsubCancel = nextUnsub;
+    state.pid = child.childPid;
+    state.processGeneration = child.childIncarnation;
+    state.activeContextKey = child.childContextKey;
+  }
+
+  /**
+   * Rebind any active guest lane currently bound to `childContextKey` back to its parent context.
+   * Guarded strictly by `activeContextKey === childContextKey` so a detached or rebound lane is
+   * never clobbered.
+   */
+  rebindLaneFromForkChild(childContextKey: bigint, parentContextKey: bigint): void {
+    for (const state of this.attached.values()) {
+      if (
+        state.authority !== undefined ||
+        state.detached ||
+        state.activeContextKey !== childContextKey
+      ) {
+        continue;
+      }
+      state.unsubCancel?.();
+      state.unsubCancel = undefined;
+      state.pid = state.basePid;
+      state.processGeneration = state.baseGeneration;
+      state.activeContextKey = parentContextKey;
+      if (this.processTable.isIncarnationAlive(state.basePid, state.baseGeneration)) {
+        const ctrl = state.view.ctrl;
+        state.unsubCancel = this.processTable.registerThreadCancel(
+          state.basePid,
+          state.view.laneId,
+          () => {
+            if (!state.active || state.cancelController === undefined) return;
+            if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
+            Atomics.store(ctrl, WORD_CANCEL, 1);
+            interruptRequest(state);
+          },
+        );
+      }
+    }
+  }
+
+  /**
+   * A request published before the attach is served now; otherwise the doorbell is armed. An
+   * arm that finds the doorbell already rung (a publication between the state read and the arm)
+   * drains instead, as a re-arm does.
+   */
+  private startDoorbell(state: AttachedLaneState): void {
+    const published = Atomics.load(state.view.ctrl, WORD_STATE) === LaneState.REQUEST_READY;
+    if (published || (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state))) {
+      queueMicrotask(() => this.onDoorbell(state));
+    }
+  }
+
+  private waitsAsync(state: AttachedLaneState): boolean {
+    return state.authority !== undefined || this.useWaitAsyncDoorbell;
+  }
+
+  /** Detach a single lane, retiring its port and waking any blocked guest waiter. */
+  detachLane(laneId: number, options?: { readonly releasePin?: boolean }): void {
+    const releasePin = options?.releasePin ?? true;
+    const state = this.attached.get(laneId);
+    if (state) this.retireLaneState(state, true, releasePin);
+    const pending = this.pendingAttach.get(laneId);
+    if (pending) this.retireLaneState(pending, true, releasePin);
+    if (releasePin) this.releaseRetainedPin(laneId);
+  }
+
+  /**
+   * Release `laneId` and wait for every retired request on it, so an acknowledged detach
+   * proves no earlier attachment can still write the lane or mutate kernel state.
+   */
+  async detachLaneSettled(
+    laneId: number,
+    options?: { readonly releasePin?: boolean },
+  ): Promise<void> {
+    const releasePin = options?.releasePin ?? true;
+    this.supervisor.releaseLane(laneId, { clearPin: releasePin });
+    this.detachLane(laneId, { releasePin });
+    const retiring = this.retiring.get(laneId);
+    if (retiring) await retiring;
   }
 
   /**
@@ -399,22 +544,73 @@ export class VfsKernelDispatcher {
     await Promise.allSettled(Array.from(this.inFlightPromises));
   }
 
+  private trackRetiringTask(laneId: number, task: Promise<void>): void {
+    const clear = () => {
+      if (this.retiring.get(laneId) === settled) this.retiring.delete(laneId);
+    };
+    const settled: Promise<void> = task.then(clear, clear);
+    this.retiring.set(laneId, settled);
+  }
+
   private retireAllLanes(wakeGuest: boolean): void {
     for (const state of Array.from(this.attached.values())) {
-      this.retireLaneState(state, wakeGuest);
+      this.retireLaneState(state, wakeGuest, true);
+    }
+    for (const state of Array.from(this.pendingAttach.values())) {
+      this.retireLaneState(state, wakeGuest, true);
+    }
+    for (const laneId of Array.from(this.retainedPins.keys())) {
+      this.releaseRetainedPin(laneId);
     }
   }
 
-  private retireLaneState(state: AttachedLaneState, wakeGuest: boolean): void {
-    // However the lane left, a revoke or the exit itself, its pid's exit waits for its request.
-    if (state.activeTask) this.joinOnExit(state.pid, state.activeTask);
+  private releaseRetainedPin(laneId: number): void {
+    const entry = this.retainedPins.get(laneId);
+    if (!entry) return;
+    this.retainedPins.delete(laneId);
+    entry.unsub();
+  }
+
+  private releaseRetainedPinsForProcess(pid: number, processGeneration: bigint): void {
+    for (const [laneId, entry] of Array.from(this.retainedPins.entries())) {
+      if (entry.pid !== pid || entry.processGeneration !== processGeneration) continue;
+      this.retainedPins.delete(laneId);
+      entry.unsub();
+    }
+  }
+
+  private retireLaneState(state: AttachedLaneState, wakeGuest: boolean, releasePin = true): void {
+    // However the lane left, its pid's exit, lane re-attach and detach wait for its active request.
+    if (state.activeTask) {
+      this.joinOnExit(state.pid, state.activeTask);
+      if (state.basePid !== state.pid) this.joinOnExit(state.basePid, state.activeTask);
+      this.trackRetiringTask(state.view.laneId, state.activeTask);
+    }
     state.detached = true;
-    this.attached.delete(state.view.laneId);
+    if (this.attached.get(state.view.laneId) === state) this.attached.delete(state.view.laneId);
+    if (this.pendingAttach.get(state.view.laneId) === state) {
+      this.pendingAttach.delete(state.view.laneId);
+    }
+    if (state.unsubPin) {
+      const unsubPin = state.unsubPin;
+      state.unsubPin = undefined;
+      if (releasePin) {
+        unsubPin();
+      } else {
+        this.retainedPins.set(state.view.laneId, {
+          pid: state.pid,
+          processGeneration: state.processGeneration,
+          unsub: unsubPin,
+        });
+      }
+    }
     state.unsubCancel?.();
     state.unsubCancel = undefined;
     interruptRequest(state);
-    state.port.onmessage = null;
-    state.port.close();
+    if (state.port) {
+      state.port.onmessage = null;
+      state.port.close();
+    }
     const ctrl = state.view.ctrl;
     if (state.waitAsyncArmed) {
       Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.SCHEDULED);
@@ -434,7 +630,8 @@ export class VfsKernelDispatcher {
       !this.terminated &&
       !this.supervisor.isTerminated &&
       !state.detached &&
-      this.processTable.isIncarnationAlive(state.pid, state.processGeneration)
+      (state.authority !== undefined ||
+        this.processTable.isIncarnationAlive(state.pid, state.processGeneration))
     );
   }
 
@@ -452,7 +649,7 @@ export class VfsKernelDispatcher {
       );
       if (prev !== DoorbellState.DRAINING) continue;
       if (this.laneNeedsAnotherPass(state)) continue;
-      if (this.useWaitAsyncDoorbell && !this.armWaitAsyncDoorbell(state)) continue;
+      if (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) continue;
       return;
     }
   }
@@ -537,10 +734,12 @@ export class VfsKernelDispatcher {
   private async runRequest(state: AttachedLaneState): Promise<void> {
     const ctrl = state.view.ctrl;
     try {
-      const caller = this.getProcessCaller(state.pid, state.processGeneration);
+      const caller = state.authority
+        ? ROOT_CALLER
+        : this.getProcessCaller(state.pid, state.processGeneration);
       const req = snapshotArgs(state.view, caller);
       state.activeIncarnation = req.incarnation;
-      if (req.incarnation <= state.lastIncarnation) {
+      if (!isValidRequestIncarnation(state, req.incarnation)) {
         this.finishError(state, Errno.EINVAL);
         return;
       }
@@ -576,13 +775,13 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
+    if (state.authority) return this.handleAuthority(state, state.authority, req);
+    if (req.opcode >= AuthorityOpcode.SPAWN_FDS) {
+      throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may run authority opcodes");
+    }
     switch (req.opcode) {
-      case VfsOpcode.STAT:
-        return this.handleStat(state, req);
       case VfsOpcode.FSTAT:
         return this.handleFstat(state, req);
-      case VfsOpcode.OPEN:
-        return this.handleOpen(state, req);
       case VfsOpcode.CLOSE:
         return this.handleClose(state, req);
       case VfsOpcode.DUP:
@@ -596,34 +795,12 @@ export class VfsKernelDispatcher {
         return this.handleWrite(state, req, signal);
       case VfsOpcode.SEEK:
         return this.handleSeek(state, req);
-      case VfsOpcode.TRUNCATE:
-        return this.handleTruncatePath(state, req);
       case VfsOpcode.FTRUNCATE:
         return this.handleFtruncate(state, req);
-      case VfsOpcode.MKDIR:
-        return this.handleMkdir(state, req);
-      case VfsOpcode.UNLINK:
-        return this.handleUnlink(state, req);
-      case VfsOpcode.RMDIR:
-        return this.handleRmdir(state, req);
-      case VfsOpcode.RENAME:
-        return this.handleRename(state, req);
-      case VfsOpcode.LINK:
-        return this.handleLink(state, req);
-      case VfsOpcode.SYMLINK:
-        return this.handleSymlink(state, req);
-      case VfsOpcode.READLINK:
-        return this.handleReadlink(state, req);
-      case VfsOpcode.CHMOD:
-        return this.handleChmod(state, req);
-      case VfsOpcode.SET_TIMES:
-        return this.handleSetTimes(state, req);
       case VfsOpcode.SYNC:
         return this.handleSync(state, req);
       case VfsOpcode.FLOCK:
         return this.handleFlock(state, req, signal);
-      case VfsOpcode.READDIR:
-        return this.handleReaddir(state, req);
       case VfsOpcode.READ_FILE_FUSED:
         return this.handleReadFileFused(state, req, signal);
       default: {
@@ -650,25 +827,15 @@ export class VfsKernelDispatcher {
     }
   }
 
-  private async handleStat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const epochBefore = this.supervisor.currentNamespaceEpoch;
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.statPathWithCacheability(req.payload, {
-        follow: (req.flags & StatFlagBit.FOLLOW) !== 0,
-        caller: req.caller,
-        ...(cwd ? { cwd } : {}),
-      }),
-    );
-    const epochAfter = this.supervisor.currentNamespaceEpoch;
-    const cacheable =
-      res.cacheable && epochBefore === epochAfter && epochAfter !== NAMESPACE_EPOCH_DISABLED;
-    const replyFlags = cacheable ? ReplyFlagBit.CACHEABLE : 0;
-    if (res.kind === "enoent") {
-      this.finishError(state, Errno.ENOENT, replyFlags, cacheable ? epochAfter : 0);
-      return;
-    }
-    const len = encodePathStat(res.stat, state.view.payload);
-    this.finishOk(state, 0n, len, replyFlags, cacheable ? epochAfter : 0);
+  /** The authority lane's two requests; anything else is refused with EBADF. */
+  private async handleAuthority(
+    state: AttachedLaneState,
+    serve: AuthorityServer,
+    req: RequestSnapshot,
+  ): Promise<void> {
+    const reply = new Int32Array(state.view.sab, state.view.payload.byteOffset);
+    const { res, replyBytes } = await serveAuthorityFrame(serve, req, reply, state.view.payload);
+    this.finishOk(state, res, replyBytes);
   }
 
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -698,6 +865,7 @@ export class VfsKernelDispatcher {
     entry.ofd.pinIo();
     try {
       const istat = await entry.ofd.resource.file.stat();
+      if (!this.canAdmit(state)) return;
       const stat: PathStat = { ...istat, version: { ...istat.version, entry: "" } };
       this.finishOk(state, 0n, encodePathStat(stat, state.view.payload));
     } finally {
@@ -705,63 +873,11 @@ export class VfsKernelDispatcher {
     }
   }
 
-  private async handleOpen(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const access = decodeOpenAccess(req.flags);
-    const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openPath(
-        req.payload,
-        {
-          access,
-          create: (req.flags & OpenFlagBit.CREATE) !== 0,
-          exclusive: (req.flags & OpenFlagBit.EXCLUSIVE) !== 0,
-          truncate: (req.flags & OpenFlagBit.TRUNCATE) !== 0,
-          append: (req.flags & OpenFlagBit.APPEND) !== 0,
-          noFollow: (req.flags & OpenFlagBit.NOFOLLOW) !== 0,
-          directory: (req.flags & OpenFlagBit.DIRECTORY) !== 0,
-          sync: (req.flags & OpenFlagBit.SYNC) !== 0,
-          mode: Number(req.arg0) & 0o7777,
-        },
-        req.caller,
-        cwd,
-      ),
-    );
-    if (!this.canAdmit(state)) {
-      await file.close().catch(() => {});
-      return;
-    }
-    const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-    const nonBlock = (req.flags & OpenFlagBit.NONBLOCK) !== 0;
-    const noctty = (req.flags & OpenFlagBit.NOCTTY) !== 0;
-    let fd: number;
-    try {
-      fd = this.installVfsFile(state.pid, file, {
-        cloexec,
-        nonBlock,
-        ...(access === "search" ? { rights: openRightsFor(access) } : {}),
-      });
-    } catch (err) {
-      await file.close().catch(() => {});
-      throw err;
-    }
-    // POSIX ctty acquisition: opening an unowned slave PTY without O_NOCTTY when session leader has no ctty
-    if (!noctty && file.ptyHandle instanceof KernelPtyEndpoint && file.ptyHandle.role === "slave") {
-      const proc = this.processTable.getProcess(state.pid);
-      if (
-        proc &&
-        proc.cttyPtyId === undefined &&
-        proc.pid === proc.sid &&
-        file.ptyHandle.pair.sessionId === 0
-      ) {
-        this.processTable.setControllingTerminal(state.pid, file.ptyHandle.id);
-      }
-    }
-    this.finishOk(state, BigInt(fd), 0);
-  }
-
   private async handleClose(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const fd = Number(req.arg0);
+    const expectedIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
     const proc = this.processTable.requireProcess(state.pid);
-    await proc.fds.close(fd);
+    await proc.fds.close(fd, expectedIncarnation);
     this.finishOk(state, 0n, 0);
   }
 
@@ -806,6 +922,7 @@ export class VfsKernelDispatcher {
       let finished = false;
       const isPread = req.opcode === VfsOpcode.PREAD;
       const onChunk = async (chunk: Uint8Array, isFinal: boolean): Promise<boolean> => {
+        if (!this.canAdmit(state)) return false;
         state.view.payload.set(chunk, 0);
         if (isFinal) {
           totalSent += chunk.byteLength;
@@ -865,10 +982,10 @@ export class VfsKernelDispatcher {
     }
     const ioOpts = { nonBlock: ofd.nonBlock, signal };
     let n = 0;
-    if (ofd.resource.kind === "pipe") n = await ofd.resource.end.read(buf, ioOpts);
-    else if (ofd.resource.kind === "socket") n = await ofd.resource.socket.read(buf, ioOpts);
+    if (ofd.resource.kind === "socket") n = await ofd.resource.socket.read(buf, ioOpts);
+    if (!this.canAdmit(state)) return;
     if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
-    if (this.canAdmit(state)) this.finishOk(state, BigInt(n), n);
+    this.finishOk(state, BigInt(n), n);
   }
 
   private createWriteFramePuller(
@@ -965,8 +1082,7 @@ export class VfsKernelDispatcher {
     }
     const ioOpts = { nonBlock: ofd.nonBlock, signal };
     let written = 0;
-    if (ofd.resource.kind === "pipe") written = await ofd.resource.end.write(bytes, ioOpts);
-    else if (ofd.resource.kind === "socket") {
+    if (ofd.resource.kind === "socket") {
       written = await ofd.resource.socket.write(bytes, ioOpts);
     }
     if (this.canAdmit(state)) this.finishOk(state, BigInt(written), 0);
@@ -1049,197 +1165,24 @@ export class VfsKernelDispatcher {
     }
   }
 
-  private async handleTruncatePath(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const file = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openPath(req.payload, { access: "write" }, req.caller, cwd),
-    );
-    try {
-      await file.truncate(req.arg0);
-    } finally {
-      await file.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
   private async handleFtruncate(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
+    if ((req.flags & ~FtruncateFlagBit.GROW_ONLY) !== 0) {
+      throw new VfsErrnoError(Errno.EINVAL, "Invalid ftruncate flags");
+    }
     if (entry.ofd.resource.kind !== "vfs") {
       throw new VfsErrnoError(Errno.EINVAL, "Descriptor does not support ftruncate");
     }
     const ofd = entry.ofd;
     const file = entry.ofd.resource.file;
+    const growOnly = (req.flags & FtruncateFlagBit.GROW_ONLY) !== 0;
     ofd.pinIo();
     try {
-      await file.truncate(req.arg1);
+      await file.truncate(req.arg1, growOnly ? { growOnly: true } : undefined);
       this.finishOk(state, 0n, 0);
     } finally {
       await ofd.unpinIo();
     }
-  }
-
-  private async handleMkdir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      await res.parentRoot.mkdir(res.leaf, { mode: Number(req.arg0) & 0o7777 });
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleUnlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      if (res.trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash on unlink");
-      if (!(await res.parentRoot.unlink(res.leaf))) {
-        throw new VfsErrnoError(Errno.ENOENT, "Entry does not exist");
-      }
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleRmdir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      await res.parentRoot.rmdir(res.leaf);
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async withDualParentRoots(
-    pid: number,
-    caller: CallerContext,
-    fromBytes: Uint8Array,
-    toBytes: Uint8Array,
-    fn: (
-      fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
-      toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>>,
-    ) => Promise<void>,
-  ): Promise<void> {
-    let fromRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
-    let toRes: Awaited<ReturnType<VfsEngine["openParentRootForPath"]>> | undefined;
-    let bodyErr: unknown;
-    let hasBodyErr = false;
-    try {
-      await this.processTable.withCwdRef(pid, async (cwd) => {
-        fromRes = await this.engine.openParentRootForPath(fromBytes, caller, cwd);
-        toRes = await this.engine.openParentRootForPath(toBytes, caller, cwd);
-      });
-      if (fromRes!.mountId !== toRes!.mountId) {
-        throw new VfsErrnoError(Errno.EXDEV, "Cross-mount");
-      }
-      await fn(fromRes!, toRes!);
-    } catch (err) {
-      hasBodyErr = true;
-      bodyErr = err;
-    }
-    const closeResults = await Promise.allSettled([
-      toRes ? toRes.parentRoot.close() : Promise.resolve(),
-      fromRes ? fromRes.parentRoot.close() : Promise.resolve(),
-    ]);
-    if (hasBodyErr) throw bodyErr;
-    const failedClose = closeResults.find((r) => r.status === "rejected");
-    if (failedClose?.status === "rejected") throw failedClose.reason;
-  }
-
-  private async handleRename(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const split = req.payload.byteLength - req.auxLen;
-    await this.withDualParentRoots(
-      state.pid,
-      req.caller,
-      req.payload.subarray(0, split),
-      req.payload.subarray(split),
-      async (fromRes, toRes) => {
-        await validateRenameTrailingSlash(fromRes, toRes);
-        await toRes.parentRoot.renameFrom(fromRes.parentRoot, fromRes.leaf, toRes.leaf, {
-          noReplace: (req.flags & RenameFlagBit.NOREPLACE) !== 0,
-          exchange: (req.flags & RenameFlagBit.EXCHANGE) !== 0,
-        });
-      },
-    );
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleLink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const split = req.payload.byteLength - req.auxLen;
-    await this.withDualParentRoots(
-      state.pid,
-      req.caller,
-      req.payload.subarray(0, split),
-      req.payload.subarray(split),
-      async (srcRes, dstRes) => {
-        if (srcRes.trailingSlash || dstRes.trailingSlash) {
-          throw new VfsErrnoError(Errno.ENOTDIR, "Link path cannot end with slash");
-        }
-        await dstRes.parentRoot.linkFrom(srcRes.parentRoot, srcRes.leaf, dstRes.leaf);
-      },
-    );
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleSymlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const split = req.payload.byteLength - req.auxLen;
-    const dstRes = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload.subarray(split), req.caller, cwd),
-    );
-    try {
-      if (dstRes.trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
-      }
-      await dstRes.parentRoot.symlink(req.payload.subarray(0, split), dstRes.leaf);
-    } finally {
-      await dstRes.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleReadlink(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const target = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.readlinkPath(req.payload, req.caller, cwd),
-    );
-    if (target.byteLength > LANE_PAYLOAD_BYTES) {
-      throw new VfsErrnoError(Errno.ERANGE, "Symlink target exceeds lane payload");
-    }
-    state.view.payload.set(target, 0);
-    this.finishOk(state, BigInt(target.byteLength), target.byteLength);
-  }
-
-  private async handleChmod(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      await res.parentRoot.chmod(res.leaf, Number(req.arg0) & 0o7777);
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
-  }
-
-  private async handleSetTimes(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const res = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openParentRootForPath(req.payload, req.caller, cwd),
-    );
-    try {
-      await res.parentRoot.setTimes(
-        res.leaf,
-        { atimeNs: req.arg0, mtimeNs: req.arg1 },
-        { follow: (req.flags & StatFlagBit.FOLLOW) !== 0 },
-      );
-    } finally {
-      await res.parentRoot.close();
-    }
-    this.finishOk(state, 0n, 0);
   }
 
   private async handleSync(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -1283,25 +1226,6 @@ export class VfsKernelDispatcher {
       this.finishOk(state, 0n, 0);
     } finally {
       await entry.ofd.unpinIo();
-    }
-  }
-
-  private async handleReaddir(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const root = await this.processTable.withCwdRef(state.pid, (cwd) =>
-      this.engine.openRoot(req.payload, {}, req.caller, cwd),
-    );
-    try {
-      const limit = Math.max(1, Math.min(256, Number(req.arg0) || 128));
-      const all: DirectoryEntry[] = [];
-      for await (const page of root.readdir(".", { pageEntries: limit })) {
-        const room = limit - all.length;
-        if (room <= 0) break;
-        all.push(...(page.length > room ? page.slice(0, room) : page));
-        if (all.length >= limit) break;
-      }
-      this.finishOk(state, BigInt(all.length), encodeDirectoryEntries(all, state.view.payload));
-    } finally {
-      await root.close();
     }
   }
 
@@ -1353,11 +1277,13 @@ export class VfsKernelDispatcher {
     const headerLen = encodeEntryVersion(stream.version, headerBuf, 0);
     const fileTotal = Number(stream.size);
     const firstTake = Math.min(LANE_PAYLOAD_BYTES - headerLen, fileTotal);
+    if (!this.canAdmit(state)) return;
     state.view.payload.set(headerBuf.subarray(0, headerLen), 0);
     let fileOff = 0;
     if (firstTake > 0) {
       const chunkBuf = new Uint8Array(firstTake);
       const n = await stream.readChunk(chunkBuf, 0n);
+      if (!this.canAdmit(state)) return;
       state.view.payload.set(chunkBuf.subarray(0, n), headerLen);
       fileOff += n;
     }
@@ -1382,7 +1308,7 @@ export class VfsKernelDispatcher {
       if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted");
       const want = Math.min(scratch.byteLength, fileTotal - fileOff);
       const n = await stream.readChunk(scratch.subarray(0, want), BigInt(fileOff));
-      if (n === 0) break;
+      if (n === 0 || !this.canAdmit(state)) break;
       state.view.payload.set(scratch.subarray(0, n), 0);
       fileOff += n;
       if (fileOff >= fileTotal) {
@@ -1568,27 +1494,6 @@ export class VfsKernelDispatcher {
   private getProcessCaller(pid: number, expectedGeneration: bigint): CallerContext {
     const proc = this.processTable.requireProcess(pid, expectedGeneration);
     return cloneCaller(proc.caller);
-  }
-
-  private installVfsFile(
-    pid: number,
-    file: VfsOpenFile,
-    opts?: { readonly cloexec?: boolean; readonly nonBlock?: boolean; readonly rights?: bigint },
-  ): number {
-    if (this.closed || this.terminated) {
-      throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher terminated");
-    }
-    const proc = this.processTable.getProcess(pid);
-    if (!proc) throw new VfsErrnoError(Errno.EBADF, `Process ${pid} is not active`);
-    const ofd = new CanonicalOfd(
-      { kind: "vfs", file },
-      { label: `vfs:${file.mountId}:${file.inode}`, nonBlock: Boolean(opts?.nonBlock) },
-    );
-    return proc.fds.install(ofd, {
-      minFd: 0,
-      cloexec: Boolean(opts?.cloexec),
-      ...(opts?.rights !== undefined ? { rights: opts.rights } : {}),
-    });
   }
 
   private requireFdEntry(pid: number, fd: number, requiredRight?: bigint): ProcessFdEntry {

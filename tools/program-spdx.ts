@@ -5,6 +5,8 @@ export type LicenseCategory = "permissive" | "copyleft";
 
 const PERMISSIVE_ORDER = [
   "MIT",
+  "X11-distribute-modifications-variant",
+  // Published coreutils receipts label ncurses MIT-open-group; their verification still needs it.
   "MIT-open-group",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
@@ -295,6 +297,30 @@ export function evaluateSpdxExpression(
     effectiveSpdx: combineEffectiveSpdx(choice.branches),
     category: choice.category,
   };
+}
+
+/** Licences the FSF lists as incompatible with GPL-2.0-only in one combined work. */
+const GPL2_ONLY_INCOMPATIBLE: ReadonlySet<string> = new Set([
+  "Apache-2.0",
+  "GPL-3.0-only",
+  "GPL-3.0-or-later",
+  "LGPL-3.0-only",
+  "LGPL-3.0-or-later",
+]);
+
+/** Refuse a closure that combines GPL-2.0-only with a licence it cannot be combined with. */
+export function assertGpl2OnlyCompatible(
+  components: readonly { readonly name: string; readonly selectedBranches: readonly string[] }[],
+  context: string,
+): void {
+  if (!components.some((component) => component.selectedBranches.includes("GPL-2.0-only"))) return;
+  const conflicts = components.flatMap((component) =>
+    component.selectedBranches
+      .filter((branch) => GPL2_ONLY_INCOMPATIBLE.has(branch))
+      .map((branch) => `${component.name} (${branch})`),
+  );
+  if (conflicts.length === 0) return;
+  throw new Error(`${context}: GPL-2.0-only cannot be combined with ${conflicts.join(", ")}`);
 }
 
 export function assertCategoryPermitted(

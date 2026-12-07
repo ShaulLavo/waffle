@@ -52,12 +52,9 @@ import {
   type RuntimeNetworkLookupResult,
 } from "./address.js";
 import { NetNamespace, LoopbackSocket, tcpReply } from "./namespace.js";
-import { readNetFetchResponseMetadata } from "./transport.js";
 export { NetNamespace } from "./namespace.js";
 
 const encoder = new TextEncoder();
-/** Hostnames that mean "this machine": fetches to them may reach the guest's own servers. */
-const LOOPBACK = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"]);
 const json = (value: unknown) => encoder.encode(JSON.stringify(value));
 /** What a guest reads from a loopback socket whose network module failed. */
 const SOCKET_RESET: NetError = {
@@ -968,14 +965,13 @@ export class NetHelper {
       if (req.redirect === "error") throw fetchFailure("UnexpectedRedirect", requested);
       throw new TypeError("Network policy hides the redirect destination");
     }
-    const metadata = readNetFetchResponseMetadata(response);
-    const targetURL = (metadata?.targetURL ?? response.url) || req.url;
+    const targetURL = response.url || req.url;
     return {
       head: {
         status: response.status,
         statusText: response.statusText,
         url: targetURL,
-        redirected: metadata?.redirected ?? response.redirected,
+        redirected: response.redirected,
         headers: Array.from(response.headers),
       },
       body: response.body,
@@ -1026,10 +1022,10 @@ export class NetHelper {
     }
   }
 
-  /** The port when `url` addresses one of this worker's own servers (http://localhost:<port>/…). */
+  /** The port when `url` addresses one of this worker's own servers, by the rule `connect` uses. */
   private loopbackPort(url: string): number | undefined {
     const parsed = new URL(url);
-    if (parsed.protocol !== "http:" || !LOOPBACK.has(parsed.hostname)) return undefined;
+    if (parsed.protocol !== "http:" || !tcpAddress(parsed.hostname)) return undefined;
     const port = Number(parsed.port || 80);
     return this.namespace.has(port) ? port : undefined;
   }

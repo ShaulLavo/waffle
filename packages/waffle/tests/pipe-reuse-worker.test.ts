@@ -45,7 +45,7 @@ test.each(["finish", "already dead", "deadline"] as const)(
     const start = { pid: 3, parentPid: 1, job: 1, generation: 1, executable: "/reclaim", at: {} };
     const outcome = outcomeWord();
     if (scenario === "already dead") markStarted(outcome);
-    const image = new WorkerImage(start, new BigInt64Array(1), claim, { outcome }, pipes);
+    const image = new WorkerImage(start, new BigInt64Array(1), claim, outcome, pipes);
     const terminate = child.terminate.bind(child);
     let terminating = false;
     child.terminate = () => {

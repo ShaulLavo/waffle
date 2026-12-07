@@ -371,8 +371,8 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     await coldDrv.release();
   });
 
-  test("Round 2 regressions: dirty-root pin tracing, reopen extent accounting, zero-leak exact commit reserve, hard physical maxBlocks cap, flushed-pin rollback, fallback child-node corruption, natural rotation, and GC commit fault", async () => {
-    // 1. P0 regression: RevisionReader captured while fileBlocks root is dirty (uncommitted writes)
+  test("dirty-root pin tracing, reopen extent accounting, zero-leak exact commit reserve, hard physical maxBlocks cap, flushed-pin rollback, fallback child-node corruption, natural rotation, and GC commit fault", async () => {
+    // 1. RevisionReader captured while fileBlocks root is dirty (uncommitted writes)
     //    MUST still trace its full on-disk subtree so GC + overwrite cannot corrupt it!
     {
       const disk = new FaultingMemoryDisk();
@@ -413,7 +413,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       await drv.release();
     }
 
-    // 2. P1 reopen accounting: reopening MUST preserve exact lower-extent allocatedBlocks cursors
+    // 2. Reopen accounting: reopening MUST preserve exact lower-extent allocatedBlocks cursors
     //    (never inflating them to 2048!) and keep liveAllocatedBlocks exact across GC!
     {
       const disk = new FaultingMemoryDisk();
@@ -451,7 +451,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       await re.release();
     }
 
-    // 3. P1 zero-leak exact commit reserve & zero post-extents bump across 30+ disjoint free intervals!
+    // 3. Zero-leak exact commit reserve & zero post-extents bump across 30+ disjoint free intervals!
     {
       const disk = new FaultingMemoryDisk();
       const drv = await DiskfsDriver.open(disk, {
@@ -504,7 +504,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       await re.release();
     }
 
-    // 4. P1 hard physical maxBlocks cap: durable extent block sum MUST NEVER exceed maxBlocks!
+    // 4. Hard physical maxBlocks cap: durable extent block sum MUST NEVER exceed maxBlocks!
     {
       const maxBlocks = BigInt(BLOCKS_PER_EXTENT * 2 + 600);
       const disk = new FaultingMemoryDisk();
@@ -531,7 +531,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       await drv.release();
     }
 
-    // 5. P1 rollback with flushed-to-disk RevisionReader pin & P2 fault during GC commit!
+    // 5. Rollback with flushed-to-disk RevisionReader pin & fault during GC commit!
     {
       const disk = new FaultingMemoryDisk();
       const drv = await DiskfsDriver.open(disk, {
@@ -571,7 +571,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       expect(pinBuf[pinBuf.byteLength - 1]).toBe(0x66);
       await pin.close();
 
-      // P2: Fault during GC commit rolls back cleanly without leaking newlyFreed into live freeIntervals!
+      // Fault during GC commit rolls back cleanly without leaking newlyFreed into live freeIntervals!
       await root.unlink("after.bin");
       await root.sync();
       await drv.rotateFallbackSlot();
@@ -592,7 +592,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       await drv.release();
     }
 
-    // 6. P2 fallback child B+tree page corruption on disk (with warm cache!) sets sticky reclamationDisabled!
+    // 6. Fallback child B+tree page corruption on disk (with warm cache!) sets sticky reclamationDisabled!
     {
       const disk = new FaultingMemoryDisk();
       const drv = await DiskfsDriver.open(disk, {
@@ -635,7 +635,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       await drv.release();
     }
 
-    // 7. P2 IndexedDB backend parity (publishRoot atomic batching with GC & reuse)
+    // 7. IndexedDB backend parity (publishRoot atomic batching with GC & reuse)
     {
       const baseDisk = new FaultingMemoryDisk();
       const idbDisk = {

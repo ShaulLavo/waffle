@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseHostInterface } from "../packages/waffle/tooling/host-interface.ts";
 import { collectPackageSpdxClosure } from "../tools/program-license-closure.ts";
+import { wasiLibcNotices } from "../tools/program-notices.ts";
 import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
@@ -88,6 +89,7 @@ function createFixtureClosure(root: string, files: string[], extraPackage = fals
     mkdirSync(join(stage, "licenses"), { recursive: true });
     writeFileSync(join(stage, "LICENSE"), mitLicense);
     writeFileSync(join(stage, "licenses/LICENSE.upstream"), mitLicense);
+    writeFileSync(join(stage, "licenses/wasi-libc.NOTICES.txt"), wasiLibcNotices());
     writeFileSync(join(stage, "guest.wasm"), wasm);
     const dependencies = dir === "fixture" ? { "@waffle-os/coreutils": coreEdge } : undefined;
     const packedFiles = dir === "fixture" ? files : ["LICENSE", "licenses", "guest.wasm"];

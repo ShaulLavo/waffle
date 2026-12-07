@@ -5,7 +5,7 @@
  * and zero mutable shared filesystem pages.
  */
 
-const LANE_CONTROL_BYTES = 4096;
+export const LANE_CONTROL_BYTES = 4096;
 export const LANE_PAYLOAD_BYTES = 65_536;
 export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES; // 69,632 B (68 KiB)
 export const MAX_ADMITTED_LANES = 30; // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
@@ -50,9 +50,15 @@ export const WORD_REPLY_FLAGS = 23;
 export const WORD_REPLY_INCARNATION = 24;
 /** Guest-published frame sequence echoed on every continuation ACK / input frame. */
 export const WORD_GUEST_FRAME_SEQ = 25;
+/** Kernel-acknowledged attachment generation; a guest waits until this matches its connection. */
+export const WORD_ATTACH_GENERATION = 26;
+/** Page-assigned latest attachment generation for this lane (non-zero signed Int32; 0 means unset). */
+export const WORD_TARGET_GENERATION = 27;
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28;
 const WORD_WATCH_SEQ = 31;
+/** Guest-published hazard-pointer pin word holding the active direct-plane `slotDescId` (`0` = unpinned). */
+export const WORD_PIN_DESC_ID = 32;
 
 export const LaneState = {
   IDLE: 0,
@@ -71,9 +77,8 @@ export const DoorbellState = {
 } as const;
 
 export const VfsOpcode = {
-  STAT: 1,
+  // 1 (STAT) and 3 (OPEN) were retired in favor of STAT_AT and OPENAT with dirFd = -1.
   FSTAT: 2,
-  OPEN: 3,
   CLOSE: 4,
   DUP: 5,
   READ: 6,
@@ -81,28 +86,18 @@ export const VfsOpcode = {
   WRITE: 8,
   PWRITE: 9,
   SEEK: 10,
-  TRUNCATE: 11,
+  // 11 (TRUNCATE) and 13–21 (MKDIR..SET_TIMES) and 25 (READDIR) were retired in favor of *_AT / READDIR_FD.
   FTRUNCATE: 12,
-  MKDIR: 13,
-  UNLINK: 14,
-  RMDIR: 15,
-  RENAME: 16,
-  LINK: 17,
-  SYMLINK: 18,
-  READLINK: 19,
-  CHMOD: 20,
-  SET_TIMES: 21,
   SYNC: 22,
   FLOCK: 23,
   FCNTL_LOCK: 24,
-  READDIR: 25,
   READ_FILE_FUSED: 26,
   // Phase 2 canonical semantics (K5-K9)
   DUP2: 27,
   FCNTL_FD: 28,
   CHDIR: 29,
   GETCWD: 30,
-  PIPE: 31,
+  // 31 (PIPE) was retired in favor of proc/pipes.ts.
   POLL: 32,
   SOCK_CREATE: 33,
   SOCK_PAIR: 34,
@@ -147,7 +142,75 @@ export const VfsOpcode = {
    * has closed.
    */
   WATCH_DRAIN: 69,
+  /**
+   * POSIX `umask`: set the calling process's file-creation mask to `arg0 & 0777` and return the
+   * previous mask in `res`. The mask lives in the process's caller context, which every create
+   * in that process (any thread) applies, a spawned child inherits, and exec keeps.
+   */
+  UMASK: 70,
+  /**
+   * POSIX `faccessat`: check effective permissions `arg1` (`F_OK`/`R_OK`/`W_OK`/`X_OK`) on path
+   * relative to directory FD `arg0` (`StatFlagBit.FOLLOW` / `StatFlagBit.ROOTED` in `flags`).
+   * On success (`errno === 0`), `res` is `1n` when the resolved target is a directory, else `0n`.
+   */
+  ACCESS_AT: 71,
+  /**
+   * POSIX `fchdir`: change the active context's retained working directory to open directory
+   * descriptor `arg0`.
+   */
+  FCHDIR: 72,
 } as const;
+
+/**
+ * Authority-lane opcodes (disjoint from guest `VfsOpcode`, reserved at 0x100+ so new guest
+ * opcodes cannot alias them). A guest lane sending any authority opcode is refused with EBADF.
+ */
+export const AuthorityOpcode = {
+  /**
+   * Authority lanes only. Clone the fds of live process `arg0` that the payload lists as int32
+   * values into new record `arg1`, staged under the lane's id. The reply payload holds the
+   * child's fds in the same order.
+   */
+  SPAWN_FDS: 0x100,
+  /** Authority lanes only: exit process `arg0` and release its descriptions. */
+  EXIT_PROCESS: 0x101,
+  /**
+   * Authority lanes only: full context staging (snapshot all fds + ordered `posix_spawn` file
+   * actions + `FD_CLOEXEC` drop + implicit preopens). `arg0` is parent pid or contextKey
+   * (`StageContextFlagBit.BY_CONTEXT_KEY`), `arg1` packs `childPid | (taskPid << 32)`, `flags`
+   * holds `StageContextFlagBit`. Reply returns `childContextKey` in `res` and `preopenFds` in payload.
+   */
+  STAGE_CONTEXT: 0x102,
+  /**
+   * Authority lanes only: retire a context without releasing inherited `taskPid` POSIX locks (I5).
+   * When `arg0 !== 0`, retires by pid `arg0`; otherwise retires by monotonic `contextKey` in `arg1`.
+   */
+  RETIRE_CONTEXT: 0x103,
+  /**
+   * Authority lanes only: atomically enter Phase 1 fork child mode on guest lane `arg0`, creating
+   * child context `(pid = arg1, taskPid = arg2)` borrowing the parent's `slotTableSab` in place.
+   * Reply returns monotonic `childContextKey` in `res`.
+   */
+  FORK_ENTER_CHILD: 0x104,
+  /**
+   * Authority lanes only: idempotently exit Phase 1 fork child mode for `childContextKey = arg1`
+   * (`arg0 = parentLaneId`, `arg2 = 0` for exit or `1` for exec-commit), restoring the parent's
+   * `slotTableSab` and rebinding `parentLaneId` iff still bound to `childContextKey`.
+   */
+  FORK_EXIT_CHILD: 0x105,
+} as const;
+
+export const StageContextFlagBit = {
+  SAME_TASK: 1 << 0,
+  DROP_CLOEXEC: 1 << 1,
+  BY_CONTEXT_KEY: 1 << 2,
+} as const;
+
+/** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */
+export const AUTHORITY_INCARNATION_MAX = 0x7fff_ffff;
+
+/** Most VFS descriptions one SPAWN_FDS may clone: 4 KiB each way inside the 64 KiB payload. */
+export const MAX_SPAWN_FDS = 1024;
 
 export const OpenFlagBit = {
   READ: 1 << 0,
@@ -166,6 +229,8 @@ export const OpenFlagBit = {
   ROOTED: 1 << 12,
   /** POSIX `O_SEARCH`: open a directory for traversal/lookup only (checks `ACCESS_EXEC`, not `ACCESS_READ`). */
   SEARCH: 1 << 13,
+  /** Reopen `arg0`'s open inode as a fresh independent OFD (`payload` must be empty). */
+  EMPTY_PATH: 1 << 14,
 } as const;
 
 export const FcntlFdCmd = {
@@ -216,6 +281,13 @@ export const RenameFlagBit = {
   EXCHANGE: 1 << 1,
   /** Resolve relative to directory FDs with POSIX root-namespace semantics. */
   ROOTED: 1 << 2,
+} as const;
+
+export const FtruncateFlagBit = {
+  /** Only grow the file to the requested size; never shrink it. */
+  GROW_ONLY: 1 << 0,
+  /** Resolve relative to directory FD with POSIX root-namespace semantics (`TRUNCATE_AT`). */
+  ROOTED: 1 << 1,
 } as const;
 
 export const ReplyFlagBit = {
@@ -290,4 +362,28 @@ export function wakeLaneWaiters(ctrl: Int32Array): void {
 export function wakeWatchWaiters(ctrl: Int32Array): void {
   Atomics.add(ctrl, WORD_WATCH_SEQ, 1);
   Atomics.notify(ctrl, WORD_WATCH_SEQ);
+}
+
+/** Advance a non-zero signed Int32 attachment generation, wrapping past reserved 0. */
+export function nextAttachGeneration(prev: number): number {
+  const next = ((prev | 0) + 1) | 0;
+  return next === 0 ? 1 : next;
+}
+
+/**
+ * Compare two signed Int32 attachment generations in modular serial-number order.
+ * Zero is reserved for "unacknowledged / no handoff" and always orders before any non-zero value.
+ */
+export function compareAttachGeneration(a: number, b: number): number {
+  const ai = a | 0;
+  const bi = b | 0;
+  if (ai === bi) return 0;
+  if (ai === 0) return -1;
+  if (bi === 0) return 1;
+  return (ai - bi) | 0;
+}
+
+/** Return the newer of two signed Int32 attachment generations. */
+export function maxAttachGeneration(a: number, b: number): number {
+  return compareAttachGeneration(a, b) >= 0 ? a | 0 : b | 0;
 }

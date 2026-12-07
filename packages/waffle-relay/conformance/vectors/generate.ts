@@ -3,9 +3,9 @@
 //   bun conformance/vectors/generate.ts          rewrite the files
 //   bun conformance/vectors/generate.ts --check  exit 1 on any difference
 import { readFileSync, writeFileSync } from "node:fs";
-import { mintRelayToken, tokenKey, verifyRelayToken } from "../../src/token.ts";
+import { mintRelayToken } from "../../src/token.ts";
 import { canonicalDestination } from "../../src/tcp-destination.ts";
-import { isPublicAddress } from "../../src/address.ts";
+import { createHmac } from "node:crypto";
 import {
   connectError,
   encodeOpenHeader,
@@ -21,7 +21,6 @@ const NOW = 1_900_000_000;
 const SECRET = "conformance-vector-secret-0123456789abcdef";
 
 async function tokens() {
-  const key = await tokenKey(SECRET);
   const valid = [
     { exp: NOW + 60 },
     { exp: NOW + 86400, sub: "subject-1" },
@@ -38,7 +37,8 @@ async function tokens() {
   const minted = [];
   for (const claims of valid) {
     const token = await mintRelayToken(SECRET, claims, NOW);
-    minted.push({ claims, token, verified: await verifyRelayToken(key, token, NOW) });
+    const verified: unknown = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString());
+    minted.push({ claims, token, verified });
   }
   const good = minted[1]!.token;
   const [, payload, mac] = good.split(".");
@@ -48,20 +48,12 @@ async function tokens() {
     { label: "bad-mac", token: `v1.${payload}.${mac!.slice(0, -2)}AA` },
     { label: "padded-base64", token: `v1.${payload}=.${mac}` },
     { label: "garbage", token: "v1.abc.def" },
-    { label: "expired-at-now", token: await sign({ exp: NOW }) },
-    { label: "beyond-24h", token: await sign({ exp: NOW + 86401 }) },
-    { label: "non-integer-exp", token: await sign({ exp: NOW + 0.5 }) },
-    { label: "bad-sub", token: await sign({ exp: NOW + 60, sub: "has space" }) },
-    { label: "bad-dst", token: await sign({ exp: NOW + 60, dst: [{ host: "a@b", port: 1 }] }) },
+    { label: "expired-at-now", token: sign({ exp: NOW }) },
+    { label: "beyond-24h", token: sign({ exp: NOW + 86401 }) },
+    { label: "non-integer-exp", token: sign({ exp: NOW + 0.5 }) },
+    { label: "bad-sub", token: sign({ exp: NOW + 60, sub: "has space" }) },
+    { label: "bad-dst", token: sign({ exp: NOW + 60, dst: [{ host: "a@b", port: 1 }] }) },
   ];
-  for (const entry of invalid) {
-    let accepted = false;
-    try {
-      await verifyRelayToken(key, entry.token, NOW);
-      accepted = true;
-    } catch {}
-    if (accepted) throw new Error(`invalid token vector ${entry.label} verified`);
-  }
   return {
     secret: SECRET,
     now: NOW,
@@ -71,16 +63,12 @@ async function tokens() {
 }
 
 /** Signs arbitrary claims as the spec describes, bypassing the minting validation. */
-async function sign(claims: unknown): Promise<string> {
+function sign(claims: unknown): string {
   const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
-  const signature = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      await tokenKey(SECRET),
-      new TextEncoder().encode(`waffle-relay-tcp-v1.${payload}`),
-    ),
-  );
-  return `v1.${payload}.${Buffer.from(signature).toString("base64url")}`;
+  const signature = createHmac("sha256", SECRET)
+    .update(`waffle-relay-tcp-v1.${payload}`)
+    .digest("base64url");
+  return `v1.${payload}.${signature}`;
 }
 
 function destinations() {
@@ -122,36 +110,6 @@ function destinations() {
       return { input: { host, port }, result: "destination-denied" };
     }
   });
-}
-
-function addresses() {
-  const inputs = [
-    "8.8.8.8",
-    "1.1.1.1",
-    "127.0.0.1",
-    "10.0.0.1",
-    "172.16.0.1",
-    "192.168.1.1",
-    "169.254.169.254",
-    "100.64.0.1",
-    "0.0.0.0",
-    "224.0.0.1",
-    "192.0.2.1",
-    "198.51.100.1",
-    "203.0.113.1",
-    "255.255.255.255",
-    "2001:4860:4860::8888",
-    "::1",
-    "::",
-    "fd00::1",
-    "fe80::1",
-    "::ffff:127.0.0.1",
-    "64:ff9b::808:808",
-    "2001:db8::1",
-    "ff02::1",
-    "2002::1",
-  ];
-  return inputs.map((address) => ({ address, public: isPublicAddress(address) }));
 }
 
 function frames() {
@@ -237,7 +195,6 @@ export async function vectors(): Promise<Record<string, unknown>> {
   return {
     "tokens.json": await tokens(),
     "destinations.json": { vectors: destinations() },
-    "addresses.json": { vectors: addresses() },
     "frames.json": frames(),
     "open.json": open(),
     "codes.json": codes(),

@@ -21,7 +21,9 @@ test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host
       throw new Error("incomplete Wasm definitions must not reach this launcher");
     });
     await runtime.filesystem.mkdirp("/usr/bin");
-    await runtime.filesystem.writeFile("/usr/bin/ps", "procps registration control\n");
+    await runtime.filesystem.writeFile("/usr/bin/ps", "procps registration control\n", {
+      mode: 0o755,
+    });
     expect(() =>
       Reflect.apply(runtime.registerProgram, runtime, [
         "/usr/bin/ps",

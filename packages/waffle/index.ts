@@ -81,7 +81,6 @@ export {
   type ReadFileOptions,
   type VfsDescriptor,
   type VfsErrorCode,
-  type WriteFileMode,
   type WriteFileOptions,
 } from "./vfs/runtime-bridge.js";
 export type {

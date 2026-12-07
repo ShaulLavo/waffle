@@ -35,8 +35,10 @@ function observe() {
     sideMark: read(linked.libraries[0]!.instance),
   };
 }
-async function launch(request: MemoryGroupMemberRequest, mark: number, image: SharedLinkPlan) {
-  await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+function launch(request: MemoryGroupMemberRequest, mark: number, image: SharedLinkPlan) {
+  // The control only needs the observer's count. WebKit 27.2 can leave an async compile in a
+  // fresh Worker unsettled forever, so it is not awaited (plans/ci-flakes.md).
+  void WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).catch(() => {});
   const compileControl = compileCalls;
   compileCalls = 0;
   const plan = adoptLinkPlan(image);
@@ -86,7 +88,7 @@ async function launch(request: MemoryGroupMemberRequest, mark: number, image: Sh
   view.setUint32(sideTls, mark + 1, true);
   self.postMessage(observe());
 }
-self.onmessage = async ({
+self.onmessage = ({
   data,
 }: MessageEvent<
   | { kind: "launch"; request: MemoryGroupMemberRequest; mark: number; linkPlan: SharedLinkPlan }
@@ -105,7 +107,7 @@ self.onmessage = async ({
       self.postMessage(observe());
       return;
     }
-    await launch(data.request, data.mark, data.linkPlan);
+    launch(data.request, data.mark, data.linkPlan);
   } catch (error) {
     self.postMessage({ error: String(error) });
   }

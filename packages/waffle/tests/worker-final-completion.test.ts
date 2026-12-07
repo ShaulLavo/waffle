@@ -140,7 +140,7 @@ async function fixture() {
     const state = workerProcessState(transport);
     // The fake launch starts no guest Worker, so register the child's image as one would.
     const filesystem = (transport.data as { filesystem: VfsIdentity }).filesystem;
-    const channel = guestChannel(owner.workers[0]!, transport, filesystem);
+    const channel = guestChannel(owner.workers[0]!, transport, filesystem, broker);
     return { pid, parent, transport, state, client: client(transport, channel) };
   }
   async function close() {
@@ -211,11 +211,13 @@ async function exercisePipeline(gateway: "host" | "worker", collection: "before"
       lives.map((child) => f.supervisor.waitForExit(child.parent.pid, child.pid)),
     );
     if (gateway === "host") await f.broker.killJob(f.job, 2);
-    else f.shell.killJob(f.job, 2);
+    else await f.shell.killJobAsync(f.job, 2);
     hook?.mockRestore();
     hook = undefined;
     expect(collected).toBe(true);
-    for (const child of lives)
+    // Direct children of the live shell keep their uncollected signaled rows; confirmed
+    // descendants of the dead stage may already have been orphan-collected by `confirmDirectoryProcess`.
+    for (const child of [f.stage, f.grep])
       expect(readOutcome(child.state.signals.outcome)).toMatchObject({ kind: "signaled", code: 2 });
     await f.drain();
     const exits = await waiting;

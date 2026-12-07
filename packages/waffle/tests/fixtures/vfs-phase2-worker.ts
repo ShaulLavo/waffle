@@ -7,13 +7,13 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 self.onmessage = (ev: MessageEvent) => {
-  const { laneId, sab, ownerEpoch, pid, sharedFd, pipeReadFd } = ev.data as {
+  const { laneId, sab, ownerEpoch, pid, sharedFd, lockWaitFd } = ev.data as {
     laneId: number;
     sab: SharedArrayBuffer;
     ownerEpoch: number;
     pid: number;
     sharedFd: number;
-    pipeReadFd: number;
+    lockWaitFd: number;
   };
   const port = ev.ports[0]!;
   const client = new VfsGuestClient({
@@ -66,9 +66,9 @@ self.onmessage = (ev: MessageEvent) => {
   client.closeFdSync(sockA);
   client.closeFdSync(sockB);
 
-  // 5. Park synchronously inside Atomics.wait reading from empty pipeReadFd until SIGINT arrives!
+  // 5. Park synchronously inside Atomics.wait acquiring exclusive flock until SIGINT arrives!
   self.postMessage({
-    stage: "parking-on-pipe",
+    stage: "parking-on-lock",
     workerCwd,
     appendShared,
     ptyPollReady: ptyPoll.length === 1 && (ptyPoll[0]!.revents & PollEvent.POLLIN) !== 0,
@@ -80,8 +80,7 @@ self.onmessage = (ev: MessageEvent) => {
   let eintrCaught = false;
   let caughtErrno = 0;
   try {
-    const tmp = new Uint8Array(16);
-    client.readvSync(pipeReadFd, [tmp]);
+    client.flockSync(lockWaitFd, "exclusive");
   } catch (err) {
     if (err instanceof VfsErrnoError) {
       caughtErrno = err.errno;

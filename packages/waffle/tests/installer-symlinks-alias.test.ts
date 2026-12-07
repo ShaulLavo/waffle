@@ -116,7 +116,8 @@ test("link dotdot uses the expanded actual parent, not the lexical link parent",
     f.fs.stat(handle(f.fs, `/a/dev/fd/${fd}`)).ino,
   );
   const alias = f.open(`deep/../../dev/fd/${fd}`);
-  expect(resource(f, alias).handle).toBe(resource(f, fd).handle);
+  expect(f.fs.stat(resource(f, alias).handle).ino).toBe(f.fs.stat(resource(f, fd).handle).ino);
+  expect(resource(f, alias).handle).not.toBe(resource(f, fd).handle);
   expect(f.read(alias)).toBe("abcdef");
 });
 
@@ -138,7 +139,8 @@ test.each(["../directory", "/directory", "/../directory"])(
       fd = seed(f);
     link(f.fs, "/good", target);
     const alias = f.open(`good/../dev/fd/${fd}`);
-    expect(resource(f, alias).handle).toBe(resource(f, fd).handle);
+    expect(f.fs.stat(resource(f, alias).handle).ino).toBe(f.fs.stat(resource(f, fd).handle).ino);
+    expect(resource(f, alias).handle).not.toBe(resource(f, fd).handle);
     expect(f.tryOpen(`directory/../../../dev/fd/${fd}`)).toBe(0);
   },
 );
@@ -153,7 +155,7 @@ test.each([
   const description = f.wasi.descriptors.get(fd)?.description;
   expect(f.tryOpen(`bad/../dev/fd/${fd}`)).toBe(errno);
   expect(f.wasi.descriptors.get(fd)?.description).toBe(description);
-  expect(resource(f, fd).offset).toBe(0);
+  expect(f.fs.seek(resource(f, fd).handle, 0n, "current")).toBe(0n);
 });
 
 test("actual target directory search permission cannot be canceled by dotdot", () => {
@@ -197,7 +199,8 @@ test("alias retains inode identity with independent offsets and descriptions", (
     fd = seed(f);
   expect(f.read(fd, 2)).toBe("ab");
   const alias = f.open(`link/../dev/fd/${fd}`);
-  expect(resource(f, alias).handle).toBe(resource(f, fd).handle);
+  expect(f.fs.stat(resource(f, alias).handle).ino).toBe(f.fs.stat(resource(f, fd).handle).ino);
+  expect(resource(f, alias).handle).not.toBe(resource(f, fd).handle);
   expect(f.wasi.descriptors.get(alias)?.description).not.toBe(
     f.wasi.descriptors.get(fd)?.description,
   );
@@ -217,7 +220,7 @@ test("alias append and nonblock flags do not change source flags or offset", () 
   expect(f.view().getUint16(514, true)).toBe(5);
   expect(f.call("fd_fdstat_get", fd, 512)).toBe(0);
   expect(f.view().getUint16(514, true)).toBe(0);
-  expect(resource(f, fd).offset).toBe(1);
+  expect(f.fs.seek(resource(f, fd).handle, 0n, "current")).toBe(1n);
 });
 
 test("alias truncation affects the inode but not the source offset", () => {
@@ -227,7 +230,7 @@ test("alias truncation affects the inode but not the source offset", () => {
   const alias = f.open(`link/../dev/fd/${fd}`, WRITE, 0, 8);
   f.write(alias, "x");
   expect(f.read(f.open("file"))).toBe("x");
-  expect(resource(f, fd).offset).toBe(3);
+  expect(f.fs.seek(resource(f, fd).handle, 0n, "current")).toBe(3n);
 });
 
 test("alias follows live inode permissions and root rights without broadening authority", () => {

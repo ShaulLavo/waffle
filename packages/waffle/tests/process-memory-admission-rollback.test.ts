@@ -1,3 +1,8 @@
+import {
+  OWNER_BODY_MAX_BYTES,
+  OWNER_DOORBELL_BYTES,
+  OWNER_LANE_BYTES,
+} from "../proc/owner/lane.js";
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
 import { expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
@@ -132,9 +137,11 @@ test("a rejected duplicate adoption preserves the admitted root's bootstrap and 
 });
 
 test("group reply refusal aborts the unlaunched member while retaining its pooled backing charge", async () => {
-  // `ownerFault`: the process owner's fault word, charged for the broker's life.
+  // The process owner's fault word and doorbell are charged for the broker's life; the root
+  // image's request area (its lane and its body region at the region's maximum) at adoption.
   const ownerFault = 4;
-  const budget = controlQuota + 8 + ownerFault + registryBytes + 2 * 65_536 + 16_400;
+  const ownerArea = OWNER_DOORBELL_BYTES + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES;
+  const budget = controlQuota + 8 + ownerFault + ownerArea + registryBytes + 2 * 65_536 + 16_400;
   const f = fixture(budget);
   try {
     await f.broker.adoptRuntimeRoot(f.root, { memory: [], stop() {} });

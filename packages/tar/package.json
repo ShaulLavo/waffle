@@ -15,7 +15,6 @@
     "docs",
     "scripts",
     "tests",
-    "wasi",
     "patches",
     "licenses",
     "sources.lock.json",
@@ -50,5 +49,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 4
+  "waffleHostInterface": 5
 }

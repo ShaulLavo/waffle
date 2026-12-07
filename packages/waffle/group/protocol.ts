@@ -1,6 +1,7 @@
 /** Wire constants shared by the page-side group owner and each member's worker. */
 
-import type { LifetimeArm } from "./lifetime.js";
+import type { LifetimeArm } from "../core/lifetime.js";
+import { EAGAIN, EBADF, EINVAL, ENOMEM, ESRCH } from "../core/control/errno.js";
 
 export const PAGE_BYTES = 65536;
 /** The wasm32 address space: 4 GiB. */
@@ -8,11 +9,11 @@ export const MAX_GROUP_PAGES = 65536;
 
 /** Negative WASI errno results returned by runtime_shm imports. */
 export const GroupErrno = Object.freeze({
-  AGAIN: 6,
-  BADF: 8,
-  INVAL: 28,
-  NOMEM: 48,
-  SRCH: 71,
+  AGAIN: EAGAIN,
+  BADF: EBADF,
+  INVAL: EINVAL,
+  NOMEM: ENOMEM,
+  SRCH: ESRCH,
 });
 
 /** Member-to-owner requests. Each carries a sequence number and four u32 arguments. */
@@ -42,15 +43,25 @@ export interface GroupLifetimeMessage {
   readonly lifetime: string;
 }
 
+/**
+ * The owner's reply on a member port to {@link GroupLifetimeMessage}: `identified: true` once it
+ * recorded the client id, or `identified: false` if the member was retained after a failed stop.
+ * The member runs no guest code before `identified: true` arrives.
+ */
+export interface GroupLifetimeAck {
+  readonly identified: boolean;
+}
+
 /** Reply cells: [seq, status, r0..r6]. The owner stores results before publishing seq. */
 export const REPLY_WORDS = 9;
 
-/** Private to one incarnation: pending epoch, unsigned byte address, width, closed. */
+/** Private to one incarnation: pending epoch, unsigned byte address, width, closed, startup revoked. */
 export const WAIT_EPOCH = 9;
 export const WAIT_ADDR = REPLY_WORDS + 1;
 export const WAIT_WIDTH = REPLY_WORDS + 2;
 export const WAIT_CLOSED = REPLY_WORDS + 3;
-const WAIT_RECORD_WORDS = 4;
+export const STARTUP_REVOKED = REPLY_WORDS + 4;
+const WAIT_RECORD_WORDS = 5;
 export const MEMBER_CELL_WORDS = REPLY_WORDS + WAIT_RECORD_WORDS;
 
 /**
@@ -84,8 +95,9 @@ export interface MemoryGroupMemberRequest {
   /**
    * Web Locks this incarnation's agent holds from before guest code until its thread exits: it
    * queues on the owner-held anchors and holds the exit lock, then reports its lock client id
-   * (`GroupLifetimeMessage`). The owner returns the member's pages only once the anchors prove
-   * the exit (group/lifetime.ts, `LifetimeAnchors`). Absent where the owner has no Web Locks
+   * (`GroupLifetimeMessage`) and waits for the owner's `GroupLifetimeAck` before guest code. The
+   * owner returns the member's pages only once the anchors prove the exit (core/lifetime.ts,
+   * `LifetimeAnchors`). Absent where the owner has no Web Locks
    * API (Bun), which keeps release at the stop receipt.
    */
   readonly lifetime?: LifetimeArm;

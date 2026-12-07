@@ -1,4 +1,5 @@
-import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
+import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
+import type { BytePath, CallerContext, FileIdentity, MountInfo, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 
@@ -125,9 +126,39 @@ export type KernelWorkerRequest =
       readonly sab: SharedArrayBuffer;
       readonly doorbellPort: MessagePort;
       readonly caller?: CallerContext;
+      readonly generation?: number;
+      readonly slotTable?: SharedArrayBuffer;
+      readonly retiresChildContextKey?: bigint;
     }
-  | { readonly id: number; readonly type: "detachLane"; readonly laneId: number }
-  | { readonly id: number; readonly type: "exitProcess"; readonly pid: number }
+  | {
+      readonly id: number;
+      readonly type: "initProcessCwd";
+      readonly pid: number;
+      readonly caller?: CallerContext;
+      readonly cwd: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: "commitProcessCwd";
+      readonly txId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "rollbackProcessCwd";
+      readonly txId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "detachLane";
+      readonly laneId: number;
+      readonly releasePin?: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly type: "exitProcess";
+      readonly pid: number;
+      readonly retiresChildContextKey?: bigint;
+    }
   /** Clone `fds` of live `parentPid` into a new staged record pending under the sending port. */
   | {
       readonly id: number;
@@ -147,12 +178,21 @@ export type KernelWorkerRequest =
       readonly mode: "adopt" | "create";
       readonly parentPid: number;
       readonly parentCaller: CallerContext;
+      readonly generation?: number;
+      readonly slotTable?: SharedArrayBuffer;
+      readonly retiresChildContextKey?: bigint;
+      readonly cwd?: string;
     }
   | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
-  /** Bind another host port to this kernel; the result is the tag its pending records carry. */
-  | { readonly id: number; readonly type: "bindSpawnPort"; readonly port: MessagePort }
-  /** Refuse that port's later requests, join its admitted ones, then reap its pending records. */
-  | { readonly id: number; readonly type: "fenceSpawnPort"; readonly spawnPort: number }
+  /** Admit the process owner's authority lane; its id tags the records it clones. */
+  | {
+      readonly id: number;
+      readonly type: "attachAuthorityLane";
+      readonly laneId: number;
+      readonly sab: SharedArrayBuffer;
+    }
+  /** Seal an authority lane, join its in-flight request, then reap its pending records. */
+  | { readonly id: number; readonly type: "fenceSpawnLane"; readonly laneId: number }
   | { readonly id: number; readonly type: "stat"; readonly path: string; readonly follow?: boolean }
   | {
       readonly id: number;
@@ -168,7 +208,10 @@ export type KernelWorkerRequest =
       readonly durable?: boolean;
       readonly exclusive?: boolean;
       readonly mode?: number;
+      readonly ifContent?: Uint8Array;
+      readonly ifIdentity?: FileIdentity;
     }
+  | { readonly id: number; readonly type: "chmod"; readonly path: string; readonly mode: number }
   | {
       readonly id: number;
       readonly type: "mkdir";
@@ -190,6 +233,14 @@ export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "listFiles"; readonly path: string }
   | { readonly id: number; readonly type: "readlink"; readonly path: string }
   | { readonly id: number; readonly type: "resolvePath"; readonly path: string }
+  | { readonly id: number; readonly type: "resolveExecutable"; readonly path: string }
+  | {
+      readonly id: number;
+      readonly type: "matchFileContent";
+      readonly path: string;
+      readonly expected: Uint8Array;
+      readonly ifIdentities?: readonly FileIdentity[];
+    }
   | {
       readonly id: number;
       readonly type: "symlink";
@@ -286,8 +337,11 @@ export type KernelWorkerRequest =
       readonly terminals: readonly { readonly id: string }[];
       readonly surfaces: readonly { readonly id: string }[];
     }
-  /** Answered at once, never joined: cancels every waiting workspace lock before a drain. */
-  | { readonly id: number; readonly type: "cancelLockWaits" }
+  /**
+   * Never joined: ends every wait that only another owner or a change could end, workspace lock
+   * waits and parked watch reads, then answers. Disposal sends it first.
+   */
+  | { readonly id: number; readonly type: "endParkedWaits" }
   | { readonly id: number; readonly type: "dispose" };
 
 /**
@@ -344,6 +398,7 @@ interface HostReleaseRequestNotification {
 
 /** Unsolicited kernel-to-page messages. */
 export type KernelWorkerNotification =
+  | WorkerLifetimeReply
   | HostWatchNotification
   | HostOwnerLostNotification
   | HostExitLockNotification
@@ -377,6 +432,17 @@ export type HostResolvedPath = { readonly path: string } & (
   | { readonly kind: "file" | "dir" | "socket" }
   | { readonly kind: "symlink"; readonly target: string }
 );
+
+/** Canonical executable lookup result evaluated for the guest principal (`1000:1000`). */
+export type HostResolvedExecutable = { readonly path: string } & (
+  | { readonly kind: "file"; readonly executable: boolean }
+  | { readonly kind: "dir" | "socket" | "other" }
+  | { readonly kind: "symlink"; readonly target: string }
+);
+
+export type FileMatchResult =
+  | { readonly matched: true; readonly file: FileIdentity }
+  | { readonly matched: false };
 
 interface EntryStat {
   ino: number;

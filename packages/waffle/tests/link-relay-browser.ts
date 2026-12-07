@@ -3,6 +3,7 @@ import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { prepareLinkPlan } from "../link/index.js";
 import type { LinkedWorkerRequest } from "../link/worker.js";
 import { relayProgram } from "./fixtures/link-relay-program.js";
+import { linkStep } from "./link-page-steps.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { captureNativeReturn } from "../proc/observation.js";
 import {
@@ -12,6 +13,7 @@ import {
 } from "../proc/worker-client.js";
 
 export async function linkedRelayBrowser() {
+  linkStep("relay prepare");
   const plan = await prepareLinkPlan(relayProgram());
   const diagnostics: unknown[] = [];
   const runtime = createRuntime({
@@ -63,11 +65,14 @@ export async function linkedRelayBrowser() {
       module: plan.entryModule,
       cooperative: true,
     });
-    await runtime.filesystem.writeFile("/relay", new Uint8Array());
+    await runtime.filesystem.writeFile("/relay", new Uint8Array(), { mode: 0o755 });
+    linkStep("relay process service");
     const service = await runtime.processes();
     await service.adoptRuntimeRoot(root, { memory: [], filesystem: identity });
     client.options.processOwner = service.processOwner(root.pid);
+    linkStep("relay supervisor ready");
     const supervisor = await service.ready();
+    linkStep("relay spawn");
     const pid = await client.spawnAsync(root.pid, {
       executable: "/relay",
       argv: [],
@@ -77,8 +82,11 @@ export async function linkedRelayBrowser() {
       fds: [],
     });
     for (const message of notices.splice(0)) await service.runtimeMessage(message, root.pid);
+    linkStep("relay admission");
     await service.admitted(pid);
+    linkStep("relay start");
     await supervisor.start(pid);
+    linkStep("relay exit");
     const exit = await supervisor.waitForExit(root.pid, pid);
     if (exit.kind !== "exited" || exit.code !== 8)
       throw new Error(
@@ -91,6 +99,7 @@ export async function linkedRelayBrowser() {
   } finally {
     descriptors.dispose();
     returned();
+    linkStep("relay dispose");
     await runtime.dispose();
   }
 }

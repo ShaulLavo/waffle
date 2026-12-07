@@ -14,8 +14,18 @@ import type { ExitStatus, Launcher } from "../launcher.ts";
 
 export function nativeLauncher(): Launcher {
   const image = process.env.WAFFLE_RELAY_SERVER_IMAGE;
-  if (image) return imageLauncher(image);
   const binary = process.env.WAFFLE_RELAY_SERVER_BIN;
+  // Either setting can come from a parent process or an automatically loaded .env file, so a run
+  // that sees both cannot tell which one its caller meant.
+  if (image && binary)
+    throw new Error(
+      "Set only one of WAFFLE_RELAY_SERVER_BIN or WAFFLE_RELAY_SERVER_IMAGE; both are set",
+    );
+  if (image) return imageLauncher(image);
+  return binaryLauncher(binary);
+}
+
+export function binaryLauncher(binary: string | undefined): Launcher {
   if (!binary || !existsSync(binary))
     throw new Error("Set WAFFLE_RELAY_SERVER_BIN to a built native relay binary");
   return {

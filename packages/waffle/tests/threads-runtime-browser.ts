@@ -32,6 +32,7 @@ import {
 } from "./threads-runtime-regression-controls.js";
 import { RuntimeDescriptorCase } from "./threads-runtime-fd-browser.js";
 import { poisonMessageChannel } from "./fixtures/poison-message-channel.js";
+import { announcePipe } from "./owner-page-helpers.js";
 export type { RuntimeThreadCase } from "./threads-runtime-cases.js";
 
 /** A pipe read returns at most one writer's record, so read until the pipe has nothing queued. */
@@ -42,6 +43,33 @@ function drainPipe(reader: PipeEndpoint): string {
   for (let n = reader.tryRead([buffer]); n > 0; n = reader.tryRead([buffer]))
     text += decoder.decode(buffer.subarray(0, n));
   return text;
+}
+
+async function awaitGuestExitDebt(
+  runtime: ReturnType<typeof createThreadRuntime>,
+  descriptor: boolean,
+): Promise<void> {
+  try {
+    await until(() => guestExitDebtSettled(runtime.sharedMemory.snapshot(), descriptor));
+  } catch {
+    // Let the caller's assertions report the exact remaining debt.
+  }
+}
+
+function guestExitDebtSettled(
+  snapshot: ReturnType<ReturnType<typeof createThreadRuntime>["sharedMemory"]["snapshot"]>,
+  descriptor: boolean,
+): boolean {
+  const debts = snapshot.holders.filter((holder) => holder.state === "debt");
+  const controlOnly =
+    debts.every((holder) => holder.label === "guest-control") &&
+    debts.reduce((sum, holder) => sum + holder.declaredBytes, 0) === snapshot.debtBytes;
+  if (!controlOnly || !descriptor) return controlOnly;
+  const debtSizes = debts
+    .map((holder) => holder.declaredBytes)
+    .toSorted((a, b) => a - b)
+    .join(",");
+  return debtSizes === "88,88" || debtSizes === "4,88,88";
 }
 
 function checkStockBackings(
@@ -388,7 +416,7 @@ export async function runThreadsRuntime(
       }),
     );
     runtime.registerProgram("/bin/threads", { adapter: "thread-proof", source });
-    await runtime.filesystem.writeFile("/bin/threads", "registered");
+    await runtime.filesystem.writeFile("/bin/threads", "registered", { mode: 0o755 });
     const service = await runtime.processes();
     const supervisor = await service.ready();
     const root = createWorkerProcessTransport({
@@ -419,14 +447,17 @@ export async function runThreadsRuntime(
     });
     await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
     client.options.processOwner = service.processOwner(root.pid);
+    // The test's page pipes register with the owner as a guest pipe host's would.
+    announcePipe(service, root.pid, reader);
     await runtime.filesystem.writeFile("/survivor", "original");
-    await runtime.filesystem.writeFile("/bin/survivor", "registered");
+    await runtime.filesystem.writeFile("/bin/survivor", "registered", { mode: 0o755 });
     runtime.registerProgram("/bin/survivor", {
       adapter: "thread-proof",
       source: runtimeSurvivorModule(),
     });
     const inputReader = input.retain(root.pid, "read");
     const inputWriter = input.retain(root.pid, "write");
+    announcePipe(service, root.pid, inputReader);
     descriptors.openAt(0, inputReader, RIGHTS_ALL, RIGHTS_ALL);
     const sibling = await client.spawnAsync(root.pid, {
       executable: "/bin/survivor",
@@ -453,6 +484,7 @@ export async function runThreadsRuntime(
       "ordinary launch eagerly created thread resources",
     );
     const threadDescriptors = await prepareThreadDescriptors(root.pid);
+    announcePipe(service, root.pid, threadDescriptors.writer);
     const pid = await client.spawnAsync(root.pid, {
       executable: "/bin/threads",
       argv: ["threads", selected],
@@ -524,6 +556,8 @@ export async function runThreadsRuntime(
       "filesystem continued after thread terminal",
     );
     await deadline(runtime.dispose(), "Runtime disposal deadline");
+    // Terminated non-group guest Workers settle exit-proof refunds asynchronously after stop.
+    await awaitGuestExitDebt(runtime, Boolean(descriptor));
     if (descriptor) regression = { ...regression, ...descriptor.checkDisposal() };
     check(errors.length === 0, errors.join("\n"));
     const snapshot = runtime.sharedMemory.snapshot();

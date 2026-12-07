@@ -31,10 +31,10 @@ for (const selected of ["read", "write"]) {
             drained: 1,
             disposed: 1,
             flags: [0, 4, 4, 0, 0],
-            beforeRelease: { references: 1, offset: 0 },
+            beforeRelease: { references: 1 },
             originalCompletion: {
               result: { kind: "ok", value: 2 },
-              original: { references: 0, offset: 2 },
+              original: { references: 0 },
             },
             originalBytes: selected === "read" ? "ABCDExyHIJ" : "UVCDExyHIJ",
             replacementBytes: "12Q4567890",

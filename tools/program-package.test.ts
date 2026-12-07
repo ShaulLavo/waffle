@@ -16,6 +16,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { namedWasiFixture } from "./program-symbols-fixture.ts";
+import { wasiLibcNotices } from "./program-notices.ts";
 import {
   admitProgramPackage,
   packProgramPackage,
@@ -101,7 +102,7 @@ test("pack rejects absent guests and notices, and verifies actual archive closur
     writeFileSync(input, cappedWasiFixture);
     stageProgram(input, resolve(root, "dist/program.wasm"));
     assert.throws(() => packProgramPackage(root), /ENOENT/);
-    writeFileSync(resolve(root, "dist/NOTICES.txt"), "fixture license\n");
+    writeFileSync(resolve(root, "dist/NOTICES.txt"), `fixture license\n${wasiLibcNotices()}`);
     writeFileSync(resolve(root, "dist/payload.bin"), new Uint8Array(1024 * 1024 + 1));
     const guest = resolve(root, "dist/program.wasm");
     const original = readFileSync(guest);
@@ -127,6 +128,114 @@ test("pack rejects absent guests and notices, and verifies actual archive closur
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("pack refuses a Wasm program whose notices lack wasi-libc, as diffutils once did", (context) => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "wasi-libc-notice-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    resolve(root, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      version: "0.0.0",
+      waffleHostInterface: 1,
+      peerDependencies: { "@waffle-os/runtime": "*" },
+      files: ["dist"],
+    }),
+  );
+  const files = ["dist/diff.wasm", "dist/diff-program.json", "dist/THIRD_PARTY_NOTICES.txt"];
+  writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files }));
+  mkdirSync(resolve(root, "dist"));
+  const input = resolve(root, "input.wasm");
+  writeFileSync(input, cappedWasiFixture);
+  stageProgram(input, resolve(root, "dist/diff.wasm"));
+  // The notice diffutils generated before it included wasi-libc: GNU's alone.
+  const diffutils = resolve(import.meta.dirname, "../packages/diffutils");
+  const lock = JSON.parse(readFileSync(resolve(diffutils, "sources.lock.json"), "utf8"));
+  const gnuNotice = [
+    "GNU diffutils 3.12",
+    "Copyright (C) 1988-2025 Free Software Foundation, Inc.",
+    "License: GPL-3.0-or-later",
+    `Source: ${lock.upstream.archive}`,
+    `SHA-256: ${lock.upstream.archiveSha256}`,
+    "Local WASI adaptations are recorded in patches/gnu-wasi.patch.",
+    "",
+    readFileSync(resolve(diffutils, "LICENSE.gnu"), "utf8"),
+  ].join("\n");
+  const notices = resolve(root, "dist/THIRD_PARTY_NOTICES.txt");
+  writeFileSync(notices, gnuNotice);
+  assert.throws(
+    () => packProgramPackage(root),
+    /lacks the wasi-libc notice for: LICENSE LICENSE-APACHE .*fts\/musl-fts\/COPYING/,
+  );
+  // One missing text is enough to refuse.
+  writeFileSync(notices, [gnuNotice, wasiLibcNotices().replace("musl as a whole is licensed", "")].join("\n"));
+  assert.throws(() => packProgramPackage(root), /wasi-libc notice for: libc-top-half\/musl\/COPYRIGHT\n/);
+  writeFileSync(notices, [gnuNotice, wasiLibcNotices()].join("\n"));
+  assert.ok(readFileSync(packProgramPackage(root)).length > 0);
+});
+
+test("pack checks the archive, so a guest the recipe does not list still needs the notice", (context) => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "unlisted-guest-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    resolve(root, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      version: "0.0.0",
+      waffleHostInterface: 1,
+      peerDependencies: { "@waffle-os/runtime": "*" },
+      files: ["dist"],
+    }),
+  );
+  mkdirSync(resolve(root, "dist"));
+  writeFileSync(resolve(root, "dist/tool.js"), "export {};\n");
+  writeFileSync(resolve(root, "dist/NOTICE"), "fixture license\n");
+  const recipe = (files: readonly string[]) =>
+    writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files }));
+  // A JavaScript-only archive ships no libc and packs without its notice.
+  recipe(["dist/tool.js", "dist/NOTICE"]);
+  assert.ok(readFileSync(packProgramPackage(root)).length > 0);
+  // `files: ["dist"]` packs a guest that neither recipe lists.
+  writeFileSync(resolve(root, "dist/extra.wasm"), cappedWasiFixture);
+  for (const files of [["dist/tool.js", "dist/NOTICE"], []]) {
+    recipe(files);
+    assert.throws(
+      () => packProgramPackage(root),
+      /lacks the wasi-libc notice/,
+      JSON.stringify(files),
+    );
+  }
+  writeFileSync(resolve(root, "dist/NOTICE"), `fixture license\n${wasiLibcNotices()}`);
+  assert.ok(readFileSync(packProgramPackage(root)).length > 0);
+});
+
+test("pack checks uppercase .WASM guests for wasi-libc notices", (context) => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "upper-wasm-notice-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    resolve(root, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      version: "0.0.0",
+      waffleHostInterface: 1,
+      peerDependencies: { "@waffle-os/runtime": "*" },
+      files: ["dist"],
+    }),
+  );
+  writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files: [] }));
+  mkdirSync(resolve(root, "dist"));
+  writeFileSync(resolve(root, "dist/EXTRA.WASM"), cappedWasiFixture);
+  writeFileSync(resolve(root, "dist/NOTICE"), "fixture license\n");
+  assert.throws(() => packProgramPackage(root), /lacks the wasi-libc notice/);
+  writeFileSync(resolve(root, "dist/NOTICE"), `fixture license\n${wasiLibcNotices()}`);
+  assert.ok(readFileSync(packProgramPackage(root)).length > 0);
 });
 
 function digest(bytes: Uint8Array) {
@@ -344,6 +453,7 @@ test("a packed archive carries no symbol file that admission did not bind", (con
   const input = resolve(root, "input.wasm");
   writeFileSync(input, namedWasiFixture(["_start", "outer"]));
   stageProgram(input, resolve(root, "dist/echo.wasm"), {}, undefined, { emitSymbols: true });
+  writeFileSync(resolve(root, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
   writeFileSync(
     resolve(root, "package.json"),
     JSON.stringify({
@@ -432,5 +542,62 @@ test("optional leaf staging leaves compression to the shared final-output helper
     const source = readFileSync(new URL(`../packages/${recipe}`, import.meta.url), "utf8");
     assert.doesNotMatch(source, /brotliCompressSync|gzipSync/);
     assert.equal(Array.from(source.matchAll(/stageProgram\(guest, destination(?:,|\))/g)).length, 1);
+  }
+});
+for (const retiredName of ["fd_filestat_get_ext", "path_filestat_get_ext"] as const) {
+  test(`admitProgramPackage rejects staged Wasm importing retired runtime_fs.${retiredName}`, (context) => {
+    const parent = resolve(import.meta.dirname, "../.build");
+    mkdirSync(parent, { recursive: true });
+    const root = mkdtempSync(resolve(parent, "retired-import-admit-"));
+    context.after(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(resolve(root, "dist"));
+    const encodeStr = (value: string) => [value.length].concat(Array.from(Buffer.from(value)));
+    const importBody = [1].concat(encodeStr("runtime_fs"), encodeStr(retiredName), [0, 0]);
+    const wasm = new Uint8Array(
+      [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 2, importBody.length].concat(importBody),
+    );
+    assert.ok(WebAssembly.validate(wasm));
+    writeFileSync(resolve(root, "dist/stale.wasm"), wasm);
+    writeFileSync(
+      resolve(root, "package-artifacts.json"),
+      JSON.stringify({ files: ["dist/stale.wasm", "dist/stale-program.json"] }),
+    );
+    assert.throws(
+      () => admitProgramPackage(root),
+      new RegExp(`retired runtime_fs\\.${retiredName}`),
+    );
+  });
+}
+
+test("admitProgramPackage with requireCompanions rejects missing .gz or .br and supports explicit file lists", () => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "package-companions-"));
+  try {
+    mkdirSync(resolve(root, "dist"));
+    const input = resolve(root, "input.wasm");
+    writeFileSync(input, namedWasiFixture(["_start", "outer"]));
+    stageProgram(input, resolve(root, "dist/echo.wasm"), {}, undefined, { emitSymbols: true });
+    const files = [
+      "dist/echo.wasm",
+      "dist/echo-program.json",
+      "dist/echo-symbols.json",
+      "dist/echo-symbols.ts",
+    ];
+    const admitted = admitProgramPackage(root, { requireCompanions: true, files });
+    assert.ok(admitted.includes("dist/echo.wasm.gz"));
+    assert.ok(admitted.includes("dist/echo.wasm.br"));
+    for (const suffix of [".gz", ".br"] as const) {
+      const companion = resolve(root, `dist/echo.wasm${suffix}`);
+      const saved = readFileSync(companion);
+      rmSync(companion);
+      assert.throws(
+        () => admitProgramPackage(root, { requireCompanions: true, files }),
+        new RegExp(`Missing required program companion: dist/echo\\.wasm\\${suffix}`),
+      );
+      writeFileSync(companion, saved);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

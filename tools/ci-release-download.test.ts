@@ -1,6 +1,5 @@
 import { fileURLToPath } from "node:url";
 import { releaseCacheInventory } from "./ci-release-cache.ts";
-import { nativePrebuild, prebuildCachePath, seedNativePrebuild } from "./ci-native-prebuild.ts";
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
@@ -256,25 +255,6 @@ test("cache inventory is stable on warm runs, grows for new URLs and ignores int
     const grown = await releaseCacheInventory(cache);
     expect(grown.count).toBe(2);
     expect(grown.hash).not.toBe(first.hash);
-  });
-});
-
-test("native prebuild uses the locked installer's cache path without accepting unverified bytes", async () => {
-  await scratch(async (cache) => {
-    const path = prebuildCachePath(cache, nativePrebuild.url);
-    expect(path).toBe(
-      join(
-        cache,
-        "_prebuilds/a11ff5-webtransport-transport-http3-quiche-v1.6.11-napi-v6-linux-x64.tar.gz",
-      ),
-    );
-    await expect(seedNativePrebuild(cache, async () => new Response("corrupt"))).rejects.toThrow(
-      "checksum mismatch",
-    );
-    expect(await readdir(cache)).toEqual([]);
-    await expect(
-      seedNativePrebuild(cache, async () => new Response(null, { status: 504 })),
-    ).rejects.toThrow("504");
   });
 });
 

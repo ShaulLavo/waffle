@@ -11,12 +11,18 @@ export const atomicsExchange = Atomics.exchange;
 export const atomicsNotify = Atomics.notify;
 export const atomicsWait = Atomics.wait;
 export const BigInt64ArrayConstructor = BigInt64Array;
+export const BigIntConstructor = BigInt;
+export const bigIntAsIntN = BigInt.asIntN;
+export const NumberConstructor = Number;
+export const numberIsInteger = Number.isInteger;
+export const numberIsSafeInteger = Number.isSafeInteger;
 export const Int32ArrayConstructor = Int32Array;
 export const objectFreeze = Object.freeze;
 export const objectGetPrototypeOf = Object.getPrototypeOf;
 export const reflectApply = Reflect.apply;
 const apply = reflectApply;
 export const descriptor = Object.getOwnPropertyDescriptor;
+export const objectHasOwn = Object.hasOwn;
 const prototype = objectGetPrototypeOf(Int32Array.prototype);
 const bufferGetter = descriptor(prototype, "buffer")!.get!;
 const offsetGetter = descriptor(prototype, "byteOffset")!.get!;
@@ -69,6 +75,9 @@ export function mapForEach<K, V>(
   apply(mapForEachMethod, map, [callback]);
 }
 export const objectDefineProperty = Object.defineProperty;
+export const ErrorConstructor = Error;
+const AggregateErrorConstructor = AggregateError;
+export const symbolIterator: typeof Symbol.iterator = Symbol.iterator;
 const functionHasInstance = Function.prototype[Symbol.hasInstance];
 export function isInstance<T>(
   value: unknown,
@@ -86,4 +95,26 @@ export function arrayAppend<T>(array: T[], value: T): void {
     configurable: true,
   };
   objectDefineProperty(array, array.length, descriptor);
+}
+function errorIterator(errors: readonly unknown[], length: number) {
+  let index = 0;
+  return {
+    __proto__: null,
+    next() {
+      if (index >= length) return { __proto__: null, done: true as const, value: undefined };
+      return { __proto__: null, done: false as const, value: errors[index++] };
+    },
+  };
+}
+/** Construct an AggregateError without consulting mutable error globals,
+ * Array.prototype[Symbol.iterator], or Object.prototype iteration properties. */
+export function createAggregateError(errors: readonly unknown[], message: string): AggregateError {
+  const length = errors.length;
+  const iterable = {
+    __proto__: null,
+    [symbolIterator]() {
+      return errorIterator(errors, length);
+    },
+  };
+  return new AggregateErrorConstructor(iterable, message);
 }

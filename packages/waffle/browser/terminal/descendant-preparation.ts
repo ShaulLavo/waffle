@@ -1,6 +1,5 @@
-import { cloneStructured } from "../../proc/intrinsics/host.js";
+import { atomicsWaitAsync, cloneStructured } from "../../proc/intrinsics/host.js";
 import { wakeDirectory } from "../../proc/directory.js";
-import { waitAsync } from "../../memory/wait-async.js";
 import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import {
@@ -216,7 +215,7 @@ export class RootDescendantPreparations {
         record.controller.abort();
         return;
       }
-      const waiting = waitAsync(wake, 0, seen);
+      const waiting = atomicsWaitAsync(wake, 0, seen);
       if (waiting.async) await waiting.value;
     }
   }

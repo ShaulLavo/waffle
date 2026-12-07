@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, posix, relative, resolve, sep } from "node:path";
-import { cargoLicenseFiles, readCargoMetadata, selectedCargoPackages } from "./program-notices.ts";
+import { basename, dirname, posix, relative, resolve, sep } from "node:path";
+import { parseSync } from "oxc-parser";
+import parseSpdx from "spdx-expression-parse";
+import {
+  cargoLicenseFiles,
+  noticeFile,
+  readCargoMetadata,
+  selectedCargoPackages,
+  wasiLibcNoticePaths,
+  wasmFile,
+} from "./program-notices.ts";
 import {
   assertCategoryPermitted,
+  assertGpl2OnlyCompatible,
   combineEffectiveSpdx,
   evaluateSpdxExpression,
   normalizeUpstreamLicenseLabel,
@@ -92,6 +102,7 @@ export interface CollectSpdxOptions {
 }
 
 const LICENSE_FILE_PATTERN = /^(licen[cs]e|copying|notice|unlicense)([._-]|$)/i;
+const PINNED_LICENSES_DIR = resolve(import.meta.dirname, "licenses") + sep;
 const WASI_LIBC_SPDX = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT";
 const WASI_LIBC_REVISION = "2e6fb9d8ee0c";
 
@@ -110,16 +121,50 @@ function readJsonIfExists(path: string): Record<string, unknown> | undefined {
   return parsed;
 }
 
+function lstatIfExists(path: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function cleanRelativePath(path: string): boolean {
+  if (!path || path.startsWith("/") || path.includes("\\")) return false;
+  return path
+    .split("/")
+    .every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+/**
+ * Resolve a canonical packed-archive member path under `root`, rejecting absolute paths,
+ * `.`/`..`/empty segments, backslashes, and symlinks at every path segment.
+ */
+function resolvePackedFile(root: string, relPath: string): string | undefined {
+  if (!cleanRelativePath(relPath)) return undefined;
+  const segments = relPath.split("/");
+  let current = resolve(root);
+  for (let i = 0; i < segments.length; i++) {
+    current = resolve(current, segments[i]!);
+    const stat = lstatIfExists(current);
+    if (!stat) return undefined;
+    if (i === segments.length - 1) return stat.isFile() ? current : undefined;
+    if (!stat.isDirectory()) return undefined;
+  }
+  return undefined;
+}
+
 function readLocalFile(root: string, relPath: string): LicenseTextRecord {
-  const resolvedRoot = resolve(root);
-  const full = resolve(resolvedRoot, relPath);
-  assert.ok(full.startsWith(resolvedRoot + sep), `License path escapes root: ${relPath}`);
-  assert.ok(existsSync(full), `Missing required license text: ${relPath}`);
-  assert.ok(lstatSync(full).isFile(), `License text is not a regular file: ${relPath}`);
+  assert.ok(cleanRelativePath(relPath), `License path escapes root: ${relPath}`);
+  const full = resolvePackedFile(root, relPath);
+  if (!full) {
+    const candidate = resolve(resolve(root), relPath);
+    assert.ok(existsSync(candidate), `Missing required license text: ${relPath}`);
+    throw new Error(`License text is not a regular file: ${relPath}`);
+  }
   const bytes = readFileSync(full);
   assert.ok(bytes.length > 0, `Empty license text: ${relPath}`);
-  const normalized = relPath.split(sep).join("/");
-  return { path: normalized, bytes: bytes.length, sha256: sha256(bytes) };
+  return { path: relPath, bytes: bytes.length, sha256: sha256(bytes) };
 }
 
 export function resolvePackageLicensePolicy(
@@ -1062,6 +1107,23 @@ export function resolveFamilyCargoGraphs(
   return { manifests, selected };
 }
 
+function cargoLicenseRefPath(
+  repoRoot: string,
+  name: string,
+  version: string,
+  filePath: string,
+): string {
+  const resolved = resolve(filePath);
+  if (resolved.startsWith(PINNED_LICENSES_DIR)) {
+    return `tools/licenses/${relative(PINNED_LICENSES_DIR, resolved).split(sep).join("/")}`;
+  }
+  const rel = relative(repoRoot, resolved);
+  if (rel.startsWith("..")) {
+    return `cargo/${name}-${version}/${basename(resolved)}`;
+  }
+  return rel.split(sep).join("/");
+}
+
 function collectCargoComponents(
   options: CollectSpdxOptions,
   policy: LicensePolicy,
@@ -1086,9 +1148,7 @@ function collectCargoComponents(
     );
     const files = cargoLicenseFiles(pkg);
     const textRefs = files.map((filePath) => ({
-      path: relative(options.repoRoot, filePath).startsWith("..")
-        ? `cargo/${name}-${version}/${filePath.split("/").at(-1)}`
-        : relative(options.repoRoot, filePath).split(sep).join("/"),
+      path: cargoLicenseRefPath(options.repoRoot, name, version, filePath),
       sha256: sha256(readFileSync(filePath)),
     }));
     const refs =
@@ -1112,36 +1172,43 @@ function collectCargoComponents(
   return components;
 }
 
-function bundledNpmDirectories(sourceRoot: string): string[] {
+/** Every input the package's bundles read, as `.build/*-inputs.json` lists them. */
+function bundleInputs(sourceRoot: string): string[] {
   const buildDir = resolve(sourceRoot, ".build");
   if (!existsSync(buildDir) || !lstatSync(buildDir).isDirectory()) return [];
-  const inputFiles = readdirSync(buildDir)
+  return readdirSync(buildDir)
     .filter((name) => name.endsWith("-inputs.json"))
-    .sort();
-  const directories = new Set<string>();
-  for (const file of inputFiles) {
-    const parsed: unknown = JSON.parse(readFileSync(resolve(buildDir, file), "utf8"));
-    if (!Array.isArray(parsed)) continue;
-    addBundledInputDirectories(sourceRoot, parsed, directories);
-  }
-  return Array.from(directories).sort();
+    .sort()
+    .flatMap((file) => {
+      const parsed: unknown = JSON.parse(readFileSync(resolve(buildDir, file), "utf8"));
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((input): input is string => typeof input === "string");
+    });
 }
 
-function addBundledInputDirectories(
-  sourceRoot: string,
-  inputs: readonly unknown[],
-  directories: Set<string>,
-): void {
-  for (const input of inputs) {
-    if (typeof input !== "string") continue;
+/**
+ * The npm packages the bundles contain, each with the package-relative paths of the files the
+ * bundles read from it, keyed by the package directory.
+ */
+function bundledNpmFiles(sourceRoot: string): Map<string, Set<string>> {
+  const packages = new Map<string, Set<string>>();
+  for (const input of bundleInputs(sourceRoot)) {
     const marker = input.lastIndexOf("node_modules/");
     if (marker < 0) continue;
     const segments = input.slice(marker + 13).split("/");
-    const first = segments[0] ?? "";
-    const packagePath = segments.slice(0, first.startsWith("@") ? 2 : 1).join("/");
+    const depth = (segments[0] ?? "").startsWith("@") ? 2 : 1;
+    const packagePath = segments.slice(0, depth).join("/");
     if (!packagePath) continue;
-    directories.add(resolve(sourceRoot, input.slice(0, marker + 13), packagePath));
+    const directory = resolve(sourceRoot, input.slice(0, marker + 13), packagePath);
+    const files = packages.get(directory) ?? new Set<string>();
+    files.add(segments.slice(depth).join("/"));
+    packages.set(directory, files);
   }
+  return packages;
+}
+
+function bundledNpmDirectories(sourceRoot: string): string[] {
+  return Array.from(bundledNpmFiles(sourceRoot).keys()).sort();
 }
 
 function walkUpForNpmPackage(root: string, depName: string): string | undefined {
@@ -1244,15 +1311,11 @@ export function resolveFamilyNpmPackages(
   const expanded = new Set<string>();
   const queue: { readonly fromDir: string; readonly name: string }[] = [];
 
+  // A bundle's inputs list every package it contains, so a bundled package's own
+  // dependencies count only when they were bundled too or the manifest installs them.
   for (const dir of bundledNpmDirectories(sourceRoot)) {
     const record = readNpmPackageRecord(dir, packageName);
-    const key = `${record.name}@${record.version}`;
-    resolved.set(key, record);
-    if (expanded.has(key)) continue;
-    expanded.add(key);
-    for (const child of directExternalDeps(record.manifest, workspaceNames)) {
-      queue.push({ fromDir: dir, name: child });
-    }
+    resolved.set(`${record.name}@${record.version}`, record);
   }
   for (const name of directExternalDeps(manifest, workspaceNames)) {
     queue.push({ fromDir: sourceRoot, name });
@@ -1274,6 +1337,76 @@ export function resolveFamilyNpmPackages(
   }
   return Array.from(resolved.values()).sort((a, b) =>
     `${a.name}@${a.version}`.localeCompare(`${b.name}@${b.version}`),
+  );
+}
+
+export interface SourceNpmPackage extends ResolvedNpmPackage {
+  /** The package-relative files to archive, or `undefined` for the whole package. */
+  readonly files?: readonly string[];
+}
+
+/**
+ * The npm packages a package's corresponding source holds. A package installed for the package
+ * is archived whole. Of a bundled package, only what the build reads is: its manifests, licence
+ * files and the files the bundles read, so unused builds such as an upstream UMD bundle and its
+ * source map stay out. A package the build copied into the package's own `.build` directory,
+ * such as a patched copy, is replaced by the installed package it was made from, with the files
+ * the copy holds, which the package's build scripts recreate the copy from.
+ */
+export function resolveSourceNpmPackages(
+  packageName: string,
+  sourceRoot: string,
+  repoRoot: string,
+  manifest: Record<string, unknown>,
+): SourceNpmPackage[] {
+  const buildDirectory = resolve(realpathSync(sourceRoot), ".build") + sep;
+  const built = (directory: string) => realpathSync(directory).startsWith(buildDirectory);
+  const bundled = bundledNpmFiles(sourceRoot);
+  return resolveFamilyNpmPackages(packageName, sourceRoot, repoRoot, manifest).map((pkg) => {
+    const read = bundled.get(pkg.directory);
+    if (!read) return pkg;
+    if (!built(pkg.directory)) return withSourceFiles(pkg, read);
+    const installed = findNpmPackageDir(sourceRoot, sourceRoot, repoRoot, pkg.name);
+    assert.ok(
+      installed && !built(installed),
+      `${packageName}: the build made ${pkg.name} under .build, and no installed ${pkg.name} holds its source`,
+    );
+    const record = readNpmPackageRecord(installed, packageName);
+    assert.equal(
+      record.version,
+      pkg.version,
+      `${packageName}: installed ${pkg.name}@${record.version} is not the bundled ${pkg.version}`,
+    );
+    return withSourceFiles(record, Array.from(read).concat(regularFiles(pkg.directory)));
+  });
+}
+
+function withSourceFiles(pkg: ResolvedNpmPackage, read: Iterable<string>): SourceNpmPackage {
+  // A bundler reads every package.json on the way to a file, for its module type and
+  // `sideEffects`, though its inputs list none of them.
+  const manifests = regularFiles(pkg.directory).filter(
+    (file) => posix.basename(file) === "package.json",
+  );
+  const files = new Set(Array.from(read).concat(manifests));
+  for (const file of pkg.licenseFiles) files.add(posix.basename(file));
+  for (const file of files)
+    assert.ok(
+      existsSync(resolve(pkg.directory, file)),
+      `${pkg.name}@${pkg.version}: missing ${file} in ${pkg.directory}`,
+    );
+  return { ...pkg, files: Array.from(files).sort() };
+}
+
+/** Package-relative paths of regular files under `directory`, optionally including `node_modules`. */
+function regularFiles(directory: string, includeNodeModules = false, rel = ""): string[] {
+  return readdirSync(rel ? resolve(directory, rel) : directory, { withFileTypes: true }).flatMap(
+    (entry) => {
+      const path = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && (includeNodeModules || entry.name !== "node_modules")) {
+        return regularFiles(directory, includeNodeModules, path);
+      }
+      return entry.isFile() ? [path] : [];
+    },
   );
 }
 
@@ -1315,39 +1448,149 @@ function collectNpmDependencyComponents(
   });
 }
 
+function hasPackedWasm(
+  packedFiles: readonly string[],
+  artifacts: readonly { readonly path: string }[],
+): boolean {
+  return (
+    artifacts.some((artifact) => wasmFile.test(artifact.path)) ||
+    packedFiles.some((path) => wasmFile.test(path))
+  );
+}
+
+/** The packed notices that carry the pinned wasi-libc texts, never a file outside the package. */
 function wasiLibcLicenseRefs(
-  options: CollectSpdxOptions,
-  rootTexts: readonly LicenseTextRecord[],
-): { readonly path: string; readonly sha256: string }[] {
-  const awkWasiMit = resolve(options.packedRoot, "licenses/wasi-libc-LICENSE-MIT.txt");
-  if (existsSync(awkWasiMit)) {
-    const item = readLocalFile(options.packedRoot, "licenses/wasi-libc-LICENSE-MIT.txt");
-    return [{ path: item.path, sha256: item.sha256 }];
-  }
-  const apachePath = resolve(options.repoRoot, "packages/waffle/LICENSES/Apache-2.0.txt");
-  if (existsSync(apachePath)) {
-    return [
-      { path: "packages/waffle/LICENSES/Apache-2.0.txt", sha256: sha256(readFileSync(apachePath)) },
-    ];
-  }
-  return rootTexts.map((item) => ({ path: item.path, sha256: item.sha256 }));
+  packedRoot: string,
+  packageName: string,
+  packedFiles: readonly string[],
+): LicenseTextRecord[] {
+  const notices = packedFiles
+    .filter((path) => noticeFile.test(path))
+    .map((path) => ({ path, text: readFileSync(resolve(packedRoot, path), "utf8") }));
+  return wasiLibcNoticePaths(notices, packageName).map((path) => readLocalFile(packedRoot, path));
 }
 
 function collectWasiLibcComponent(
   options: CollectSpdxOptions,
   policy: LicensePolicy,
-  rootTexts: readonly LicenseTextRecord[],
-): SpdxComponentRecord | undefined {
-  if (!options.artifacts.some((artifact) => artifact.path.endsWith(".wasm"))) return undefined;
-  return buildComponent(
-    "wasi-libc",
-    WASI_LIBC_REVISION,
-    "wasi-libc",
-    WASI_LIBC_SPDX,
-    policy,
-    wasiLibcLicenseRefs(options, rootTexts),
-    `${options.packageName} wasi-libc`,
-  );
+): { readonly component?: SpdxComponentRecord; readonly extraTexts: LicenseTextRecord[] } {
+  const packedFiles = regularFiles(options.packedRoot, true);
+  if (!hasPackedWasm(packedFiles, options.artifacts)) {
+    return { extraTexts: [] };
+  }
+  const records = wasiLibcLicenseRefs(options.packedRoot, options.packageName, packedFiles);
+  return {
+    component: buildComponent(
+      "wasi-libc",
+      WASI_LIBC_REVISION,
+      "wasi-libc",
+      WASI_LIBC_SPDX,
+      policy,
+      records.map((item) => ({ path: item.path, sha256: item.sha256 })),
+      `${options.packageName} wasi-libc`,
+    ),
+    extraTexts: records,
+  };
+}
+
+/** Script files, whose copied code keeps its licence markers in comments. */
+export const SCRIPT_FILE = /\.[cm]?[jt]sx?$/;
+
+/**
+ * The comments of a script, from oxc's parser, which picks JavaScript, JSX, TypeScript or a
+ * declaration file by the file's extension. `.cjs` and `.cts` files parse as CommonJS, as Node
+ * loads them, and every other script as a module, as npm packages and bundlers use them. A classic
+ * script's HTML-like `<!--` comments (ECMAScript Annex B) are therefore not read outside CommonJS.
+ * A script that does not parse is refused rather than scanned some other way.
+ */
+function scriptComments(path: string, text: string): string[] {
+  const sourceType = /\.c[jt]s$/.test(path) ? "commonjs" : "module";
+  const parsed = parseSync(basename(path), text, { sourceType });
+  const error = parsed.errors.find((item) => item.severity === "Error");
+  if (error) throw new Error(`${path} does not parse, so its licence comments cannot be read: ${error.message}`);
+  return parsed.comments.map((comment) => comment.value);
+}
+
+/** The canonical text of a parsed SPDX expression, which `evaluateSpdxExpression` reads. */
+function spdxText(info: parseSpdx.Info): string {
+  if ("conjunction" in info)
+    return `(${spdxText(info.left)} ${info.conjunction.toUpperCase()} ${spdxText(info.right)})`;
+  const license = info.plus ? `${info.license}+` : info.license;
+  return info.exception ? `${license} WITH ${info.exception}` : license;
+}
+
+/** `value` as a canonical SPDX expression, or nothing when it is not one. */
+function spdxExpression(value: string): string | undefined {
+  try {
+    return spdxText(parseSpdx(value));
+  } catch {
+    return undefined;
+  }
+}
+
+const SPDX_TAG = /SPDX-License-Identifier:[ \t]*([^\r\n]*)/g;
+const LICENSE_TAG = /@license\b[ \t]*([^\r\n]*)/g;
+
+/**
+ * The SPDX expressions that the comments of a script declare, recognised against the full SPDX
+ * licence list, whatever the release policy then allows. Each `SPDX-License-Identifier:`, compact
+ * or spaced, declares the rest of its line, which must be an SPDX expression. An `@license` tag
+ * declares the rest of its line when that is an SPDX expression, as `@license Beerware` is; other
+ * text, such as `@license React v17.0.2`, is a notice.
+ */
+export function licenseMarkers(path: string, text: string): string[] {
+  return scriptComments(path, text).flatMap((comment) => {
+    const declared = Array.from(comment.matchAll(SPDX_TAG), (match) => {
+      const value = match[1]!.trim();
+      const expression = spdxExpression(value);
+      if (expression === undefined)
+        throw new Error(`${path} declares SPDX-License-Identifier "${value}", which is not an SPDX expression`);
+      return expression;
+    });
+    const tagged = Array.from(comment.matchAll(LICENSE_TAG), (match) => spdxExpression(match[1]!.trim()));
+    return declared.concat(tagged.filter((tag) => tag !== undefined));
+  });
+}
+
+export interface EmbeddedLicenseMarker {
+  /** The shipped script, relative to the packed root. */
+  readonly path: string;
+  readonly expression: string;
+}
+
+/**
+ * The licence markers in every script a package ships. A bundle or an upstream file can carry
+ * code copied from a project its manifest never names, such as isomorphic-git's copy of ZenFS's
+ * `path.join`; the markers are what such code keeps.
+ */
+export function embeddedLicenseMarkers(packedRoot: string, rel = ""): EmbeddedLicenseMarker[] {
+  const directory = rel ? resolve(packedRoot, rel) : packedRoot;
+  return readdirSync(directory, { withFileTypes: true })
+    .toSorted((a, b) => (a.name < b.name ? -1 : 1))
+    .flatMap((entry) => {
+      const path = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && entry.name !== "node_modules")
+        return embeddedLicenseMarkers(packedRoot, path);
+      if (!entry.isFile() || !SCRIPT_FILE.test(entry.name)) return [];
+      const text = readFileSync(resolve(packedRoot, path), "utf8");
+      return Array.from(licenseMarkers(path, text), (expression) => ({ path, expression }));
+    });
+}
+
+/** Refuse a shipped script that embeds code under a licence no closure component declares. */
+function assertEmbeddedLicensesDeclared(
+  packedRoot: string,
+  branches: readonly string[],
+  packageName: string,
+): void {
+  const declared = new Set(branches);
+  for (const marker of embeddedLicenseMarkers(packedRoot)) {
+    const context = `${packageName}: ${marker.path} embeds code marked ${marker.expression}`;
+    const evaluation = evaluateSpdxExpression(marker.expression, "copyleft-opt-in", context);
+    const missing = evaluation.selectedBranches.filter((branch) => !declared.has(branch));
+    if (missing.length > 0)
+      throw new Error(`${context}, and no closure component declares ${missing.join(", ")}`);
+  }
 }
 
 export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageSpdxClosure {
@@ -1400,8 +1643,8 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
   components.push(...collectCargoComponents(options, policy, noticeTexts));
   components.push(...collectNpmDependencyComponents(options, policy, noticeTexts));
 
-  const wasiLibc = collectWasiLibcComponent(options, policy, rootTexts);
-  if (wasiLibc) components.push(wasiLibc);
+  const wasiLibc = collectWasiLibcComponent(options, policy);
+  if (wasiLibc.component) components.push(wasiLibc.component);
 
   const allBranches = Array.from(new Set(components.flatMap((c) => c.selectedBranches))).sort();
   const effectiveSpdx = combineEffectiveSpdx(allBranches);
@@ -1409,6 +1652,8 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
     ? "copyleft"
     : "permissive";
   assertCategoryPermitted(category, policy, options.packageName);
+  assertGpl2OnlyCompatible(components, options.packageName);
+  assertEmbeddedLicensesDeclared(options.packedRoot, allBranches, options.packageName);
   if (options.inBaseClosure) {
     assert.equal(
       category,
@@ -1416,7 +1661,7 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
       `${options.packageName}: @waffle-os/base transitive closure must be strictly permissive`,
     );
   }
-  const licenseTexts = mergeLicenseTexts(noticeTexts);
+  const licenseTexts = mergeLicenseTexts(noticeTexts.concat(wasiLibc.extraTexts));
   const declaredExpr = Array.from(new Set(components.map((c) => c.declaredSpdx)))
     .sort()
     .join(" AND ");
@@ -1444,6 +1689,103 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
   };
 }
 
+function singleSegmentAfter(path: string, prefix: string): boolean {
+  if (!path.startsWith(prefix)) return false;
+  const file = path.slice(prefix.length);
+  return (
+    file.length > 0 && !file.includes("/") && !file.includes("\\") && file !== "." && file !== ".."
+  );
+}
+
+/**
+ * Dependency license files that live in the corresponding-source archive rather than inside the
+ * packed npm package: vendored `npm/<name>-<version>/<file>` and `cargo/<name>-<version>/<file>`
+ * entries, plus repo-relative `packages/...` and `tools/licenses/...` paths for Cargo workspace
+ * crates and pinned crate texts. Checked against the source archive by
+ * `verifyCorrespondingSourceArchive`.
+ */
+export function inSourceArchive(component: SpdxComponentRecord, path: string): boolean {
+  if (component.role === "npm-dependency") {
+    return singleSegmentAfter(path, `npm/${component.name}-${component.version}/`);
+  }
+  if (component.role !== "cargo-dependency") return false;
+  if (singleSegmentAfter(path, `cargo/${component.name}-${component.version}/`)) return true;
+  if (!cleanRelativePath(path)) return false;
+  return path.startsWith("packages/") || path.startsWith("tools/licenses/");
+}
+
+/**
+ * Reject duplicate component identities so a later entry cannot hide an earlier bad reference.
+ * Local path Cargo crates (`source == null`) are excluded because distinct prepared workspaces can
+ * carry separate local copies of the same crate version alongside a registry copy; both verifiers
+ * check every component directly without map deduplication.
+ */
+export function assertUniqueSpdxComponents(
+  components: readonly SpdxComponentRecord[],
+  packageName: string,
+): void {
+  const seen = new Set<string>();
+  for (const component of components) {
+    const isLocalCargo =
+      component.role === "cargo-dependency" &&
+      (component.source === null || component.source === undefined);
+    if (isLocalCargo) continue;
+    const key = `${component.role}:${component.name}@${component.version}`;
+    assert.ok(!seen.has(key), `${packageName}: duplicate SPDX component ${key}`);
+    seen.add(key);
+  }
+}
+
+function assertPackedComponentText(
+  root: string,
+  packageName: string,
+  componentName: string,
+  text: { readonly path: string; readonly sha256: string },
+): void {
+  const full = resolvePackedFile(root, text.path);
+  assert.ok(
+    full,
+    `${packageName}: ${componentName} license text is not in the package: ${text.path}`,
+  );
+  assert.equal(
+    sha256(readFileSync(full)),
+    text.sha256,
+    `${packageName}: ${componentName} license text hash differs: ${text.path}`,
+  );
+}
+
+function assertComponentLicenseTexts(
+  root: string,
+  packageName: string,
+  component: SpdxComponentRecord,
+): void {
+  assert.ok(
+    component.licenseTexts.length > 0,
+    `${packageName}: ${component.name} has no license texts`,
+  );
+  for (const text of component.licenseTexts) {
+    if (inSourceArchive(component, text.path)) continue;
+    assertPackedComponentText(root, packageName, component.name, text);
+  }
+}
+
+/**
+ * Every non-source-archive license text a component names must be a canonical regular file in the
+ * package with matching bytes. Pre-cutover receipts pointing `wasi-libc` at external repo paths
+ * such as `packages/waffle/LICENSES/Apache-2.0.txt` are intentionally refused with no legacy
+ * fallback.
+ */
+function assertComponentTextsPacked(
+  packedRoot: string,
+  packageName: string,
+  components: readonly SpdxComponentRecord[],
+): void {
+  const root = resolve(packedRoot);
+  for (const component of components) {
+    assertComponentLicenseTexts(root, packageName, component);
+  }
+}
+
 export function verifyPackedSpdxClosure(
   packedRoot: string,
   packageName: string,
@@ -1468,7 +1810,16 @@ export function verifyPackedSpdxClosure(
   );
   assert.equal(spdx.policy, policy, `${packageName}: SPDX license policy differs`);
   assert.ok(spdx.components.length > 0, `${packageName}: SPDX closure has no components`);
+  assertUniqueSpdxComponents(spdx.components, packageName);
   assert.ok(spdx.licenseTexts.length > 0, `${packageName}: SPDX closure has no license texts`);
+  const packedFiles = regularFiles(packedRoot, true);
+  const shipsWasm = hasPackedWasm(packedFiles, expectedArtifacts);
+  if (shipsWasm) {
+    assert.ok(
+      spdx.components.some((component) => component.role === "wasi-libc"),
+      `${packageName}: SPDX closure missing wasi-libc component for packed Wasm module`,
+    );
+  }
   const selected = new Set<string>();
   let category: LicenseCategory = "permissive";
   for (const component of spdx.components) {
@@ -1508,6 +1859,7 @@ export function verifyPackedSpdxClosure(
   );
   assert.equal(spdx.category, category, `${packageName}: package license category differs`);
   assertCategoryPermitted(category, policy, packageName);
+  assertGpl2OnlyCompatible(spdx.components, packageName);
   if (inBaseClosure) {
     assert.equal(
       category,
@@ -1526,6 +1878,18 @@ export function verifyPackedSpdxClosure(
       actual.sha256,
       text.sha256,
       `${packageName}: license text hash differs: ${text.path}`,
+    );
+  }
+  assertComponentTextsPacked(packedRoot, packageName, spdx.components);
+  if (shipsWasm) {
+    const wasiLibc = spdx.components.find((component) => component.role === "wasi-libc")!;
+    const expectedWasiRefs = wasiLibcLicenseRefs(packedRoot, packageName, packedFiles).map(
+      (item) => ({ path: item.path, sha256: item.sha256 }),
+    );
+    assert.deepEqual(
+      wasiLibc.licenseTexts,
+      expectedWasiRefs,
+      `${packageName}: wasi-libc license texts do not match packed wasi-libc notices`,
     );
   }
   if (category === "copyleft") {

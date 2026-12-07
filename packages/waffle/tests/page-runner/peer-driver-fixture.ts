@@ -15,6 +15,8 @@ class PeerDocument {
   readonly window: Record<string, unknown>;
   private retiring: ReturnType<typeof setInterval> | undefined;
   private polling: Promise<void> | undefined;
+  private terminalWork: Promise<void> | undefined;
+  private stopped = false;
   readonly host = {
     phase: "admitting",
     transition: null as { id: string; acknowledgedThrough: number | null } | null,
@@ -40,8 +42,9 @@ class PeerDocument {
         .catch(() => {});
     },
     verdict: (body: { status: "pass" | "fail"; result?: unknown; error?: string }) => {
+      if (this.stopped) return;
       this.host.phase = "teardown";
-      void this.terminal(body).catch(() => {});
+      this.terminalWork = this.terminal(body).catch(() => {});
     },
   };
   constructor(
@@ -73,19 +76,23 @@ class PeerDocument {
     };
   }
   async start(): Promise<void> {
+    if (this.stopped) return;
     await this.reporter.send({
       kind: "hello",
       token: String(this.config.token),
       group: String(this.config.group),
     });
+    if (this.stopped) return;
     this.reporter.startHeartbeat(5);
     if (this.config.role === "peer") {
       await this.reporter.send({ kind: "peer-ready" });
+      if (this.stopped) return;
       this.host.phase = "driving";
       return;
     }
     if (this.config.role === "case") {
       await this.reporter.send({ kind: "case-ready", caseId: "peer" });
+      if (this.stopped) return;
       this.host.phase = "ready";
       return;
     }
@@ -94,6 +101,7 @@ class PeerDocument {
         ? { kind: "list", cases: ["peer"] }
         : { kind: "run-complete", remaining: [] },
     );
+    if (this.stopped) return;
     await this.complete();
   }
   private async terminal(body: {
@@ -101,22 +109,27 @@ class PeerDocument {
     result?: unknown;
     error?: string;
   }): Promise<void> {
+    if (this.stopped) return;
     await this.reporter.send({ kind: "case-teardown", caseId: "peer" });
+    if (this.stopped) return;
     await this.reporter.send({
       kind: "case-end",
       caseId: "peer",
       ...body,
       result: { body, teardown: { status: "pass" } },
     });
+    if (this.stopped) return;
     this.host.phase = "terminal";
     await this.complete();
   }
   private async complete(): Promise<void> {
+    if (this.stopped) return;
     await this.reporter.send({ kind: "doc-complete" });
+    if (this.stopped) return;
     this.retiring = setInterval(() => this.poll(), 1);
   }
   private poll(): void {
-    if (this.polling) return;
+    if (this.stopped || this.polling) return;
     this.polling = this.pollRetirement();
     void this.polling.then(
       () => {
@@ -125,6 +138,7 @@ class PeerDocument {
       () => {
         // Keep the rejected promise owned so stop() reports the transport failure.
         clearInterval(this.retiring);
+        this.retiring = undefined;
       },
     );
   }
@@ -134,15 +148,23 @@ class PeerDocument {
     );
     if (command.kind === "cancelled") {
       clearInterval(this.retiring);
+      this.retiring = undefined;
       return;
     }
     if (!command.retire) return;
     clearInterval(this.retiring);
+    this.retiring = undefined;
     await this.reporter.send({ kind: "retire-ready" });
   }
   async stop(): Promise<void> {
+    this.stopped = true;
     clearInterval(this.retiring);
-    const settled = await Promise.allSettled([this.polling, this.reporter.stop()]);
+    this.retiring = undefined;
+    const settled = await Promise.allSettled([
+      this.terminalWork,
+      this.polling,
+      this.reporter.stop(),
+    ]);
     for (const result of settled) {
       if (result.status === "rejected") throw result.reason;
     }

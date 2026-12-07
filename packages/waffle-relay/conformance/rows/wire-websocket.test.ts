@@ -633,22 +633,9 @@ row(
       code: closed.code,
       reason: close && "reason" in close ? close.reason : undefined,
     };
-    if (!context.divergence) {
-      expect(observed).toEqual({ code: 4003, reason: "drain-expired" });
-      await expectClean(server, [destination]);
-      await server.stop();
-      return;
-    }
-    // Recorded TypeScript result: 4001 with the generic carrier-loss reason, and an admission
-    // that is sometimes never released. Record which one this run saw.
-    expect(observed).toEqual({ code: 4001, reason: "carrier-loss" });
-    await Bun.sleep(500);
-    const leaked = (await server.diagnostics()).activeStreams !== 0;
-    context.evidence("admissionLeaked", leaked);
-    await destination.settled(1);
-    // The leaked admission leaves relay.close() with unsettled cleanup, so the TypeScript server's
-    // graceful stop exits 1 exactly when it leaked. The stop still checks every port.
-    await server.stop("SIGTERM", leaked ? { code: 1, signal: null } : undefined);
+    expect(observed).toEqual({ code: 4003, reason: "drain-expired" });
+    await expectClean(server, [destination]);
+    await server.stop();
   },
   30_000,
 );
@@ -673,6 +660,6 @@ for (const [label, configure] of [
       // The complete log, read once the server stopped and its output drained. Recorded TypeScript
       // result: one close event with reason carrier-loss and reset code 1.
       await server.stop();
-      expect(denialLogMismatch(server.logs, label, Boolean(context.divergence))).toBeUndefined();
+      expect(denialLogMismatch(server.logs, label)).toBeUndefined();
     },
   );

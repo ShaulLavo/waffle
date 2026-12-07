@@ -11,12 +11,7 @@ import {
 import { ProcessSignalExit } from "../proc/abi.ts";
 import { lifecycleModule } from "./threads-lifecycle-module.ts";
 import { serviceFixture } from "./threads-service-fixture.ts";
-import { shareFileResource, claimFileOffset } from "../core/open-file.ts";
-import {
-  createProcessVfsIdentity,
-  isVfsIdentityRevoked,
-  wakeVfsLaneLost,
-} from "../vfs/runtime-bridge.ts";
+import { isVfsIdentityRevoked, wakeVfsLaneLost } from "../vfs/runtime-bridge.ts";
 
 function terminalFixture() {
   const outcome = outcomeWord();
@@ -187,8 +182,6 @@ test("terminal cancellation fences a held cold read at once and its late reply c
       spans: [{ address: 64, length: 3 }],
     });
     await value.event("held");
-    const offset = shareFileResource(value.resource, connection);
-    expect(Atomics.load(new Int32Array(offset), 0)).toBe(connection.owner);
     expect(Atomics.load(new Int32Array(connection.ownerStates), connection.owner)).toBe(1);
     expect(description.references).toBe(2);
     // Revocation fences the lane itself, so the receipt does not wait for the kernel to finish
@@ -197,67 +190,31 @@ test("terminal cancellation fences a held cold read at once and its late reply c
     await value.service.submit(value.call(2), { kind: "close", fd: value.fd });
     expect(await pending).toEqual({ kind: "error", errno: 11 });
     await safety;
-    expect(Atomics.load(new Int32Array(offset), 0)).toBe(0);
-    expect(value.resource.offset).toBe(0);
     expect(description.references).toBe(1);
     expect(Atomics.load(new Int32Array(connection.ownerStates), connection.owner)).toBe(2);
   } finally {
     await value.dispose();
   }
   // Disposal released the held kernel read and drained the kernel: its reply never reached
-  // guest memory or the shared cursor.
+  // guest memory.
   expect(new Uint8Array(value.memory.buffer, 64, 3)).toEqual(new Uint8Array(3));
-  expect(value.resource.offset).toBe(0);
 });
 
-test("foreign offset contention cannot park sibling calls or terminal drain", async () => {
-  const value = await serviceFixture();
-  try {
-    const offset = shareFileResource(value.resource, value.client.connection);
-    const foreign = createProcessVfsIdentity(value.client.connection);
-    const resource = { ...value.resource };
-    shareFileResource(resource, foreign, offset);
-    const claim = claimFileOffset(resource);
-    if (claim.kind !== "acquired") throw new Error("foreign cursor was not acquired");
-    try {
-      const pending = value.service.submit(value.call(), { kind: "tell", fd: value.fd });
-      expect(
-        await value.service.submit(value.call(2), {
-          kind: "write",
-          fd: value.writerFd,
-          spans: [{ address: 64, length: 1 }],
-        }),
-      ).toEqual({ kind: "ok", value: 1 });
-      await value.service.quiesce();
-      expect(await pending).toEqual({ kind: "error", errno: 11 });
-      expect(Atomics.load(new Int32Array(offset), 0)).toBe(foreign.owner);
-    } finally {
-      claim.lease.release();
-    }
-  } finally {
-    await value.dispose();
-  }
-});
-
-test("owner death during a held read cancels the call without publishing or stranding the cursor", async () => {
+test("owner death during a held read cancels the call without publishing", async () => {
   const value = await serviceFixture();
   const { connection } = value.client;
   try {
-    const offset = shareFileResource(value.resource, connection);
     const pending = value.service.submit(value.call(), {
       kind: "read",
       fd: value.fd,
       spans: [{ address: 64, length: 3 }],
     });
     await value.event("held");
-    expect(Atomics.load(new Int32Array(offset), 0)).toBe(connection.owner);
     // The supervisor's owner-death wake: the lane turns owner-lost with the read still admitted.
     wakeVfsLaneLost(connection);
     expect(await pending).toEqual({ kind: "error", errno: 11 });
     expect(isVfsIdentityRevoked(connection)).toBe(true);
     await value.service.quiesce();
-    expect(Atomics.load(new Int32Array(offset), 0)).toBe(0);
-    expect(value.resource.offset).toBe(0);
     expect(value.descriptors.get(value.fd)!.description.references).toBe(1);
     expect(
       await value.service.submit(value.call(), {

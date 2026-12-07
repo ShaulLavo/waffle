@@ -116,8 +116,8 @@ test("removal during actual curl loading closes both paths and joins the pending
 test("real stdin and stdout pipes transfer a MiB under backpressure without an interpreter", async () => {
   const server = await fixture();
   const { owner, root, pkg } = await installed();
-  const input = pipe(root.root);
-  const output = pipe(root.root);
+  const input = pipe(root);
+  const output = pipe(root);
   root.descriptors.openAt(0, input.reader, 2n, 0n);
   root.descriptors.close(1);
   root.descriptors.openAt(1, output.writer, 64n, 0n);
@@ -287,7 +287,7 @@ test("runtime disposal waits for partial-file abort cleanup, not merely a signal
 test("a -m deadline ends stalled runtime stdin without leaving physical I/O debt", async () => {
   const server = await fixture();
   const { owner, root } = await installed();
-  const input = pipe(root.root);
+  const input = pipe(root);
   root.descriptors.openAt(0, input.reader, 2n, 0n);
   const child = await root.spawn(
     "/bin/curl",
@@ -308,7 +308,7 @@ test("a -m deadline ends stalled runtime stdin without leaving physical I/O debt
 test("a -m deadline fences a backpressured runtime stdout write", async () => {
   const server = await fixture();
   const { owner, root } = await installed();
-  const output = pipe(root.root);
+  const output = pipe(root);
   root.descriptors.close(1);
   root.descriptors.openAt(1, output.writer, 64n, 0n);
   const child = await root.spawn("/bin/curl", [
@@ -335,7 +335,7 @@ test("stalled real stderr diagnostics are bounded and their I/O is fenced at exi
       return fetch(...args);
     },
   });
-  const errors = pipe(root.root);
+  const errors = pipe(root);
   root.descriptors.close(2);
   root.descriptors.openAt(2, errors.writer, 64n, 0n);
   const child = await root.spawn("/bin/curl", ["-f", `${server.url}/missing`]);

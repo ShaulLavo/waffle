@@ -4,6 +4,9 @@ import { awaitObservationBarrier } from "./fixtures/process-observation-controls
 import { captureProcessObserver } from "../proc/observation.js";
 import { ProcessError, ProcessErrno } from "../proc/types.js";
 import { readOutcome } from "../proc/outcome.js";
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+
+useGlobalWorkerRestore();
 
 test("directory denial precedes Worker acquisition while an owned child retirement is incomplete", async () => {
   const f = await admissionControl(4);

@@ -9,10 +9,16 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ProcessTable } from "../proc/table.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor, type SupervisorOptions } from "../proc/supervisor.js";
-import { controlLoad, packedControl, TaggedCells, type CellValidity } from "../proc/control.js";
+import {
+  controlCas,
+  controlLoad,
+  packedControl,
+  TaggedCells,
+  type CellValidity,
+} from "../proc/control.js";
 import { SIGNAL_PENDING, requestSignal, setSignalDisposition } from "../proc/signals.js";
-import { OutcomeCell, readOutcome } from "../proc/outcome.js";
-import { checkedJobLifetime, type SpawnRequest } from "../proc/types.js";
+import { OutcomeCell, claimOutcome, readOutcome } from "../proc/outcome.js";
+import { checkedJobLifetime, type JobLifetime, type SpawnRequest } from "../proc/types.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   createWorkerProcessTransport,
@@ -24,9 +30,12 @@ import {
 } from "../proc/worker-client.js";
 import {
   collectDirectoryJob,
+  confirmDirectoryProcess,
   findDirectoryJob,
   directoryGroups,
+  directoryJobs,
   helpDirectoryJobs,
+  reserveDirectoryProcess,
 } from "../proc/directory.js";
 import {
   revokeVfsIdentity,
@@ -704,7 +713,7 @@ test("shared owned cleanup stops a child holding a real inherited file only afte
     { kernel },
   );
   const fd = f.root.options.descriptors.open(
-    { kind: "file", handle: fs.handle, offset: 0, append: false },
+    { kind: "file", handle: fs.handle, append: false },
     127n,
     0n,
     () => fs.client.release(fs.handle),
@@ -823,8 +832,8 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
 for (const fatal of [false, true])
   test(`actual blocked worker CLEANUP is notified by retirement and preserves fatal/handled signals (fatal=${fatal})`, async () => {
     const { f, fence, physical, job } = await sharedRetirementFixture();
-    f.root.killJob(job, 9);
-    await f.broker.handle(f.messages.shift()!, f.root.pid);
+    await f.root.killJobAsync(job, 9);
+    f.broker.pump();
     setSignalDisposition(f.root.signals.signalState, 15, 2, f.root.signals.interrupt);
     requestSignal(f.root.signals, 15);
     const worker = cleanupWorker(f, job);
@@ -904,7 +913,7 @@ function adoptedShellRoot(fatal: boolean) {
     const processOwner = broker.processOwner(rootPid);
     worker = new Worker(new URL("./fixtures/owned-job-root-worker.ts", import.meta.url), {
       workerData: { transport, processOwner, gate, fatal },
-      transferList: [processOwner.port as never],
+      transferList: [processOwner.attachments as never],
     });
     worker.on("message", (message: WorkerProcessMessage | { kind: string }) => {
       if ("type" in message) notices.push(broker.runtimeMessage(message, rootPid));
@@ -1199,3 +1208,91 @@ test("a failed owned closure does not block a later cleanup of the same job", as
   await hangCap(retry!);
   expect(findDirectoryJob(f.transport.directory, child.job)).toBeUndefined();
 }, 30_000);
+
+/** A page broker whose supervisor is active, pumping rows reserved directly in its root. */
+async function pumpFixture() {
+  const f = sharedFixture();
+  await f.broker["ready"]();
+  return { f, ids: new ProcessIdentityAllocator(f.transport.identity) };
+}
+/** A new job owned by `owner`, led by one member that `owner` spawned. */
+function directoryOwnedJob(
+  owner: WorkerProcessTransport,
+  ids: ProcessIdentityAllocator,
+  jobLifetime: JobLifetime = "caller-fatal",
+) {
+  const job = ids.job();
+  const pid = ids.pid();
+  const member = {
+    ...owner,
+    ...reserveDirectoryProcess(owner, pid, owner.pid, job, owner.pid, undefined, true, jobLifetime),
+  };
+  const group = findDirectoryJob(owner.directory, job)!;
+  return { member, job, slot: group.slot, lifetime: group.lifetime };
+}
+const memberOutcome = (member: WorkerProcessTransport) =>
+  readOutcome(workerProcessState(member).signals.outcome);
+function confirmMemberExit(member: WorkerProcessTransport): void {
+  claimOutcome(workerProcessState(member).signals.outcome, { kind: "exited", code: 0 });
+  confirmDirectoryProcess(member);
+}
+test("a page pump signals a closing job outside the group of the child whose exit woke it", async () => {
+  const { f, ids } = await pumpFixture();
+  const owner = directoryOwnedJob(f.transport, ids, "independent").member;
+  const closing = directoryOwnedJob(owner, ids);
+  const exiting = directoryOwnedJob(f.transport, ids, "independent").member;
+  // Another worker's sweep closed the job when its owner died, then paused before signalling.
+  claimOutcome(workerProcessState(owner).signals.outcome, { kind: "signaled", code: 9 });
+  expect(controlCas(closing.lifetime, 0, 1, 3)).toBe(1);
+  // An unrelated child in its own group exits, and that wake drives the pump.
+  confirmMemberExit(exiting);
+  expect(memberOutcome(closing.member)).toBeNull();
+  f.broker.pump();
+  expect(memberOutcome(closing.member)).toMatchObject({ kind: "signaled", code: 9 });
+});
+test("a page pump closes a caller-fatal chain whose inner job is swept before its outer job", async () => {
+  const { f, ids } = await pumpFixture();
+  const filler = directoryOwnedJob(f.transport, ids, "independent");
+  const owner = directoryOwnedJob(f.transport, ids, "independent").member;
+  const outer = directoryOwnedJob(owner, ids);
+  // Free the filler's job slot, so the inner job created last takes the earlier slot. One
+  // pass then meets the inner job while its owner still runs; only a repeat can close it.
+  confirmMemberExit(filler.member);
+  collectDirectoryJob(f.transport.directory, filler.slot, filler.job);
+  const inner = directoryOwnedJob(outer.member, ids);
+  expect(inner.slot).toBeLessThan(outer.slot);
+  claimOutcome(workerProcessState(owner).signals.outcome, { kind: "signaled", code: 9 });
+  f.broker.pump();
+  expect([controlLoad(outer.lifetime), controlLoad(inner.lifetime)]).toEqual([3, 3]);
+  for (const member of [outer.member, inner.member])
+    expect(memberOutcome(member)).toMatchObject({ kind: "signaled", code: 9 });
+});
+test("a page pump finishes a sealed job whose consuming claimant never returned", async () => {
+  const { f, ids } = await pumpFixture();
+  const sealed = directoryOwnedJob(f.transport, ids, "independent");
+  confirmMemberExit(sealed.member);
+  // Another worker's wait published its consuming claim, then stopped before freeing the header.
+  const pending = findDirectoryJob(f.transport.directory, sealed.job)!.pending;
+  const word = new BigInt64Array(f.transport.directory, pending.byteOffset, 1);
+  const empty = packedControl(sealed.job, 0);
+  expect(Atomics.compareExchange(word, 0, empty, packedControl(sealed.job, -1))).toBe(empty);
+  expect(directoryJobs(f.transport.directory)).toContain(sealed.slot);
+  f.broker.pump();
+  expect(directoryJobs(f.transport.directory)).not.toContain(sealed.slot);
+});
+test("a page pump mirrors a shared ordinary disarm into the host job record", async () => {
+  const f = sharedFixture();
+  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
+  const ownerTransport = await f.admit();
+  const owner = f.client(ownerTransport);
+  await owner.spawnAsync(ownerPid, spec(true));
+  const child = await f.admit();
+  const job = workerProcessState(child).job;
+  expect(f.s.job(job)?.lifetimeState).toBe("attached");
+  // The owner's ordinary exit is published in the shared row; its exit notice is not routed.
+  claimOutcome(workerProcessState(ownerTransport).signals.outcome, { kind: "exited", code: 0 });
+  f.broker.pump();
+  expect(controlLoad(findDirectoryJob(f.transport.directory, job)!.lifetime)).toBe(2);
+  expect(f.s.job(job)?.lifetimeState).toBe("disarmed");
+  expect(readOutcome(workerProcessState(child).signals.outcome)).toBeNull();
+});

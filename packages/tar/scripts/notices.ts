@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import lock from "../sources.lock.json" with { type: "json" };
@@ -77,6 +77,12 @@ export function generateNotices(): string {
   return notices;
 }
 
+export function writeSourceMarker(): void {
+  mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
+  copyFileSync(resolve(packageRoot, "sources.lock.json"), resolve(packageRoot, "dist/tar.source.json"));
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   generateNotices();
+  writeSourceMarker();
 }

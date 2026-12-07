@@ -227,7 +227,7 @@ try {
       ? { adapter: "failure", module: await WebAssembly.compile(source), cooperative: true }
       : { adapter: "failure", source },
   );
-  await runtime.filesystem.writeFile("/failure", "registered");
+  await runtime.filesystem.writeFile("/failure", "registered", { mode: 0o755 });
   const service = await runtime.processes();
   const supervisor = await service.ready();
   const root = createWorkerProcessTransport({
@@ -247,12 +247,8 @@ try {
       throw new Error("late-read payload is missing");
     const handle = resolved.node;
     fileClient.retain(handle);
-    descriptors.openAt(
-      0,
-      { kind: "file", handle, offset: 0, append: false },
-      RIGHTS_ALL,
-      RIGHTS_ALL,
-      () => fileClient?.release(handle),
+    descriptors.openAt(0, { kind: "file", handle, append: false }, RIGHTS_ALL, RIGHTS_ALL, () =>
+      fileClient?.release(handle),
     );
   }
   const notices: WorkerProcessMessage[] = [];

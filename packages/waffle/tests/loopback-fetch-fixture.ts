@@ -16,7 +16,7 @@ export function loopbackFetchPairs() {
   afterEach(() => {
     for (const close of teardown) close();
   });
-  return (fetchRequest?: NetFetch) => pair(teardown, fetchRequest);
+  return (fetchRequest?: NetFetch, host?: string) => pair(teardown, fetchRequest, host);
 }
 function peer(
   teardown: Set<() => void>,
@@ -121,7 +121,7 @@ export function response(status: number, headers: string, text = "") {
     `HTTP/1.1 ${status} Test\r\n${headers}Content-Length: ${encode(text).length}\r\n\r\n${text}`,
   );
 }
-async function pair(teardown: Set<() => void>, fetchRequest?: NetFetch) {
+async function pair(teardown: Set<() => void>, fetchRequest?: NetFetch, host?: string) {
   const namespace = await NetNamespace.create();
   const server = peer(teardown, namespace);
   const client = peer(teardown, namespace, fetchRequest);
@@ -131,7 +131,7 @@ async function pair(teardown: Set<() => void>, fetchRequest?: NetFetch) {
   };
   teardown.add(closeNamespace);
   await Promise.all([server.ready, client.ready]);
-  const listener = await handle(server, { op: "listen", port: 32216 });
+  const listener = await handle(server, { op: "listen", port: 32216, host });
   expect(listener).toBeGreaterThan(0);
   return { server, client, listener, url: "http://localhost:32216" };
 }

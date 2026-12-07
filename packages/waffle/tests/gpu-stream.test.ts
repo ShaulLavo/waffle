@@ -16,6 +16,7 @@ import {
 import selection from "../browser/gpu/stream.json";
 import expected from "./fixtures/gpu/expected.json";
 import enums from "./fixtures/gpu/enums.json";
+import { defaultSteps } from "../scripts/quality.ts";
 import { compileSchema, generate, sha256 } from "../tooling/gpu-stream.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 import {
@@ -78,7 +79,9 @@ describe("pinned C schema and generator", () => {
     const run = budget.child("fresh outputs", 60_000);
     await run.operation(60_000, (signal) => generate(root, true, { signal }));
     const manifest = await Bun.file(join(root, "package.json")).json();
-    expect(manifest.scripts.quality).toContain("check:gpu-stream");
+    expect(manifest.scripts.quality).toBe("bun scripts/quality.ts");
+    const gpuStreamStep = defaultSteps.find((step) => step.gate === "check:gpu-stream");
+    expect(gpuStreamStep?.command).toEqual(["bun", "run", "check:gpu-stream"]);
     expect(manifest.scripts["check:gpu-stream"]).toBe("bun tooling/gpu-stream.ts --check");
   }, 75_000);
 

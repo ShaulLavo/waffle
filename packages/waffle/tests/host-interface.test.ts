@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test } from "bun:test";
 import {
   assertExactHostInterface,
+  assertRuntimeManifest,
   assertSourceWaffleFamilyManifest,
   assertWaffleFamilyManifest,
   parseHostInterface,
@@ -99,7 +101,23 @@ test("source families keep a workspace development edge and exact runtime metada
 });
 
 test("the repository source metadata gate covers every Waffle family", () => {
-  assert.equal(assertSourceWaffleMetadata(repository), 4);
+  assert.equal(assertSourceWaffleMetadata(repository), 5);
+});
+
+test("rejects an interface-4 family manifest against the interface-5 runtime", () => {
+  const runtimeManifest = JSON.parse(
+    readFileSync(resolve(repository, "packages/waffle/package.json"), "utf8"),
+  ) as Record<string, unknown>;
+  const provided = assertRuntimeManifest(runtimeManifest, "packages/waffle/package.json");
+  assert.equal(provided, 5);
+  const required = assertWaffleFamilyManifest(
+    familyManifest({ waffleHostInterface: 4 }),
+    "legacy-family",
+  );
+  assert.equal(required, 4);
+  expect(() => assertExactHostInterface(required, provided, "legacy-family")).toThrow(
+    "legacy-family requires waffleHostInterface 4, runtime provides 5",
+  );
 });
 
 test("source discovery includes missing peers and dev-only runtime references", () => {

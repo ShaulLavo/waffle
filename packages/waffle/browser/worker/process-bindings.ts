@@ -15,6 +15,7 @@ import type {
   WorkerProcessMessage,
   WorkerProcessOwner,
   WorkerProcessTransport,
+  ownerAttachmentPort,
   workerProcessPipeRegistry,
 } from "../../proc/worker-client.js";
 import type { WorkerPipeHost } from "../../proc/worker-pipes.js";
@@ -52,6 +53,7 @@ interface ProcessBindingModules {
   createFilesystemDescriptorCodec: typeof createFilesystemDescriptorCodec;
   createRuntimeTerminalCodec: typeof createRuntimeTerminalCodec;
   workerProcessPipeRegistry: typeof workerProcessPipeRegistry;
+  ownerAttachmentPort: typeof ownerAttachmentPort;
 }
 
 export function processBindingOptions(
@@ -66,10 +68,14 @@ export function processBindingOptions(
     createRuntimeTerminalCodec,
     workerProcessPipeRegistry,
   } = modules;
+  // Pipe notices go on the image's attachment port, which outlives its Worker channel.
+  const attachments = options.processOwner
+    ? modules.ownerAttachmentPort(options.processOwner)
+    : undefined;
   const pipes = new WorkerPipeHost({
     allocateShared: options.allocateShared,
     transport,
-    postMessage,
+    ...(attachments ? { notice: (handle) => attachments.postPipe(handle) } : {}),
     fallback: createFilesystemDescriptorCodec(fs),
     registry: workerProcessPipeRegistry(transport),
   });

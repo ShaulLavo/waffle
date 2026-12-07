@@ -184,9 +184,14 @@ function parseRequest(value: unknown): ThreadRequest | undefined {
     return;
   return { kind: value.kind, fd, spans, ...(position === undefined ? {} : { position }) };
 }
+const MIN_I64 = -0x8000_0000_0000_0000n;
+const MAX_I64 = 0x7fff_ffff_ffff_ffffn;
+function validSeekOffset(value: unknown): value is number | bigint {
+  if (typeof value === "number") return safeInteger(value);
+  return typeof value === "bigint" && value >= MIN_I64 && value <= MAX_I64;
+}
 function parseSeek(value: object, fd: number): ThreadOperation | undefined {
-  if (!("offset" in value) || typeof value.offset !== "number" || !safeInteger(value.offset))
-    return;
+  if (!("offset" in value) || !validSeekOffset(value.offset)) return;
   if (
     !("whence" in value) ||
     (value.whence !== "set" && value.whence !== "current" && value.whence !== "end")
@@ -204,12 +209,24 @@ function encodeResult(words: Int32Array, view: DataView, result: ThreadResult): 
     storeNumber(view, 24, result.value);
     return;
   }
+  if (typeof result.value === "bigint") {
+    if (result.value < 0n || result.value > 0xffff_ffff_ffff_ffffn)
+      throw new RangeError("invalid thread service result");
+    atomicsStore(words, 3, 4);
+    dataViewSetBigUint64(view, 24, result.value, true);
+    return;
+  }
   if ("filetype" in result.value) {
     atomicsStore(words, 3, 2);
     atomicsStore(words, 4, result.value.filetype);
     atomicsStore(words, 5, result.value.flags);
     dataViewSetBigUint64(view, 24, result.value.rightsBase, true);
     dataViewSetBigUint64(view, 32, result.value.rightsInheriting, true);
+    return;
+  }
+  if ("stream" in result.value) {
+    atomicsStore(words, 3, 3);
+    atomicsStore(words, 4, result.value.stream);
     return;
   }
   const stat = result.value;
@@ -235,6 +252,7 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
   if (errno) return { kind: "error", errno };
   const tag = atomicsLoad(words, 3);
   if (tag === 0) return { kind: "ok", value: readNumber(view, 24) };
+  if (tag === 4) return { kind: "ok", value: dataViewGetBigUint64(view, 24, true) };
   if (tag === 2)
     return {
       kind: "ok",
@@ -245,6 +263,7 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
         rightsInheriting: dataViewGetBigUint64(view, 32, true),
       },
     };
+  if (tag === 3) return { kind: "ok", value: { stream: atomicsLoad(words, 4) } };
   if (tag !== 1) throw new Error("invalid thread service reply tag");
   const kind = kinds[atomicsLoad(words, 4)];
   if (!kind) throw new Error("invalid thread stat reply");

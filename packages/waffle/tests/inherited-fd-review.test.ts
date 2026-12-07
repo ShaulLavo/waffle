@@ -132,7 +132,7 @@ async function launch(
   }
 }
 
-/** A real ProcessABI spawn through the process owner; returns the child's launch transport. */
+/** A real ProcessABI spawn through the process owner; returns the child's joined launch transport. */
 async function spawn(fds: { child: number; parent: number }[]) {
   const parent = standaloneRuntimeProcess(createWorkerProcessTransport());
   // The owner runs on its own thread: the guest's ProcessABI spawn blocks this one.
@@ -159,7 +159,7 @@ async function spawn(fds: { child: number; parent: number }[]) {
     channel(parent) as ProcessOwnerChannel,
   );
   await owner.settle();
-  const transport = owner.transport(child);
+  const transport = await owner.launched(child);
   expect(workerProcessState(transport).parentPid).toBe(parent.pid);
   return transport;
 }

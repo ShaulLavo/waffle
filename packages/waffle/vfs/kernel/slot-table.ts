@@ -1,0 +1,481 @@
+/** Default per-process descriptor limit and shared slot-table capacity. */
+export const MAX_OPEN_FDS_PER_PROCESS = 4096;
+import {
+  Int32ArrayConstructor,
+  atomicsCompareExchange,
+  atomicsExchange,
+  atomicsLoad,
+  atomicsStore,
+  descriptor,
+  numberIsInteger,
+  reflectApply,
+  typedArrayBuffer,
+  typedArrayByteOffset,
+  typedArrayLength,
+} from "../../proc/intrinsics/core.js";
+
+const NativeRangeError = RangeError;
+const NativeSharedArrayBuffer =
+  typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : undefined;
+const sabByteLengthGetter = NativeSharedArrayBuffer
+  ? descriptor(NativeSharedArrayBuffer.prototype, "byteLength")?.get
+  : undefined;
+
+/**
+ * Return `value`'s byte length if it is a genuine `SharedArrayBuffer`, or `undefined` otherwise,
+ * using the captured `SharedArrayBuffer.prototype.byteLength` getter (immune to global tampering).
+ */
+export function sharedArrayBufferByteLength(value: unknown): number | undefined {
+  if (!sabByteLengthGetter || typeof value !== "object" || value === null) return undefined;
+  try {
+    return reflectApply(sabByteLengthGetter, value, []) as number;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Number of 32-bit words per descriptor slot in the shared slot table. */
+export const SLOT_WORDS = 4;
+/** Byte size of one descriptor slot (`SLOT_WORDS * 4`). */
+export const SLOT_BYTES = 16;
+
+/** Word offset of the seqlock generation counter (even = stable, odd = update in progress). */
+export const SLOT_GEN = 0;
+/** Word offset of the non-zero open file description ID (`0` = empty/closed). */
+export const SLOT_DESC_ID = 1;
+/** Word offset of packed kind, descriptor/status flags, and direct-plane access bits. */
+export const SLOT_FLAGS = 2;
+/** Word offset of the non-VFS endpoint identifier (`0` for VFS descriptors). */
+export const SLOT_ENDPOINT = 3;
+
+const SLOT_KIND_MASK = 0xf;
+const SLOT_ACCESS_MASK = 0x00ffff00;
+
+/** Descriptor kind encoded in `SLOT_FLAGS` bits `0..3`. */
+export const SlotKind = {
+  EMPTY: 0,
+  VFS: 1,
+  PIPE: 2,
+  SOCKET: 3,
+  TTY: 4,
+  DEVICE: 5,
+} as const;
+
+export type SlotKindValue = (typeof SlotKind)[keyof typeof SlotKind];
+
+export const SLOT_FLAG_CLOEXEC = 1 << 4;
+export const SLOT_FLAG_NONBLOCK = 1 << 5;
+export const SLOT_FLAG_APPEND = 1 << 6;
+
+export const STATUS_FLAG_APPEND = 0x400;
+export const STATUS_FLAG_NONBLOCK = 0x800;
+export const STATUS_FLAG_SYNC = 0x101000;
+
+/** Normalized direct-plane access bits encoded in `SLOT_FLAGS` bits `8..23`. */
+export const SlotAccess = {
+  READ: 1 << 8,
+  WRITE: 1 << 9,
+  SEEK: 1 << 10,
+  STAT: 1 << 11,
+  DUP: 1 << 12,
+  IOCTL: 1 << 13,
+  CONNECT: 1 << 14,
+  SYNC: 1 << 15,
+  POLL: 1 << 16,
+  LOCK: 1 << 17,
+} as const;
+
+/** Canonical kernel descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
+export const FD_RIGHT_READ = 1n << 0n;
+export const FD_RIGHT_WRITE = 1n << 1n;
+export const FD_RIGHT_SEEK = 1n << 2n;
+export const FD_RIGHT_STAT = 1n << 3n;
+export const FD_RIGHT_SYNC = 1n << 4n;
+export const FD_RIGHT_LOCK = 1n << 5n;
+export const FD_RIGHT_IOCTL = 1n << 6n;
+export const FD_RIGHT_POLL = 1n << 7n;
+export const FD_RIGHT_SOCK = 1n << 8n;
+
+const DEFAULT_PIN_POLL_MS = 2;
+const DEFAULT_SEQLOCK_MAX_RETRIES = 1024;
+
+export interface SharedSlotEntry {
+  readonly descId: number;
+  readonly kind: SlotKindValue;
+  readonly cloexec: boolean;
+  readonly nonBlock: boolean;
+  readonly append: boolean;
+  readonly access: number;
+  readonly endpointId: number;
+}
+
+export interface SharedSlotSnapshot extends SharedSlotEntry {
+  readonly generation: number;
+  /** Non-zero VFS slot incarnation encoded in `SLOT_ENDPOINT`, or `0` for non-VFS slots. */
+  readonly slotIncarnation: number;
+}
+
+/** Map canonical `FD_RIGHT_*` bitmask into `SLOT_FLAGS` direct-plane `SlotAccess` bits. */
+export function rightsToSlotAccess(rights: bigint): number {
+  let access: number = SlotAccess.DUP;
+  if ((rights & FD_RIGHT_READ) !== 0n) access |= SlotAccess.READ;
+  if ((rights & FD_RIGHT_WRITE) !== 0n) access |= SlotAccess.WRITE;
+  if ((rights & FD_RIGHT_SEEK) !== 0n) access |= SlotAccess.SEEK;
+  if ((rights & FD_RIGHT_STAT) !== 0n) access |= SlotAccess.STAT;
+  if ((rights & FD_RIGHT_SYNC) !== 0n) access |= SlotAccess.SYNC;
+  if ((rights & FD_RIGHT_LOCK) !== 0n) access |= SlotAccess.LOCK;
+  if ((rights & FD_RIGHT_IOCTL) !== 0n) access |= SlotAccess.IOCTL;
+  if ((rights & FD_RIGHT_POLL) !== 0n) access |= SlotAccess.POLL;
+  if ((rights & FD_RIGHT_SOCK) !== 0n) access |= SlotAccess.CONNECT;
+  return access;
+}
+
+/** Required byte length for a shared slot table backing `maxFds` descriptor slots. */
+export function slotTableByteLength(maxFds: number): number {
+  if (!numberIsInteger(maxFds) || maxFds < 1) {
+    throw new NativeRangeError(`Invalid slot table capacity ${maxFds}`);
+  }
+  return maxFds * SLOT_BYTES;
+}
+
+function packSlotFlags(entry: SharedSlotEntry): number {
+  let flags = entry.kind & SLOT_KIND_MASK;
+  if (entry.cloexec) flags |= SLOT_FLAG_CLOEXEC;
+  if (entry.nonBlock) flags |= SLOT_FLAG_NONBLOCK;
+  if (entry.append) flags |= SLOT_FLAG_APPEND;
+  flags |= entry.access & SLOT_ACCESS_MASK;
+  return flags;
+}
+
+function unpackSlotSnapshot(
+  generation: number,
+  descId: number,
+  flags: number,
+  endpointId: number,
+): SharedSlotSnapshot {
+  const kind = (flags & SLOT_KIND_MASK) as SlotKindValue;
+  return {
+    generation,
+    descId,
+    kind,
+    cloexec: (flags & SLOT_FLAG_CLOEXEC) !== 0,
+    nonBlock: (flags & SLOT_FLAG_NONBLOCK) !== 0,
+    append: (flags & SLOT_FLAG_APPEND) !== 0,
+    access: flags & SLOT_ACCESS_MASK,
+    endpointId,
+    slotIncarnation: kind === SlotKind.VFS ? endpointId : 0,
+  };
+}
+
+/**
+ * Single-writer seqlock publisher for a context's shared descriptor slot table.
+ * Accepts caller-allocated shared memory so page reservations ticket backing before construction.
+ */
+export class SharedSlotTableWriter {
+  readonly sab: SharedArrayBuffer;
+  readonly cells: Int32Array;
+  readonly capacity: number;
+
+  constructor(sab: SharedArrayBuffer) {
+    const byteLength = sharedArrayBufferByteLength(sab);
+    if (byteLength === undefined || byteLength < SLOT_BYTES || byteLength % SLOT_BYTES !== 0) {
+      throw new NativeRangeError(
+        `Shared slot table backing must be a non-empty multiple of ${SLOT_BYTES} bytes`,
+      );
+    }
+    this.sab = sab;
+    this.cells = new Int32ArrayConstructor(sab);
+    this.capacity = byteLength / SLOT_BYTES;
+  }
+
+  writeSlot(fd: number, entry: SharedSlotEntry): void {
+    this.assertFdInBounds(fd);
+    if (!numberIsInteger(entry.descId) || entry.descId <= 0) {
+      throw new NativeRangeError(`Shared slot descId must be a positive 32-bit integer`);
+    }
+    const base = fd * SLOT_WORDS;
+    const g = atomicsLoad(this.cells, base + SLOT_GEN);
+    atomicsStore(this.cells, base + SLOT_GEN, (g + 1) | 0);
+    atomicsStore(this.cells, base + SLOT_DESC_ID, entry.descId | 0);
+    atomicsStore(this.cells, base + SLOT_FLAGS, packSlotFlags(entry));
+    atomicsStore(this.cells, base + SLOT_ENDPOINT, entry.endpointId | 0);
+    atomicsStore(this.cells, base + SLOT_GEN, (g + 2) | 0);
+  }
+
+  clearSlot(fd: number): void {
+    this.assertFdInBounds(fd);
+    const base = fd * SLOT_WORDS;
+    const g = atomicsLoad(this.cells, base + SLOT_GEN);
+    atomicsStore(this.cells, base + SLOT_GEN, (g + 1) | 0);
+    atomicsStore(this.cells, base + SLOT_DESC_ID, 0);
+    atomicsStore(this.cells, base + SLOT_FLAGS, 0);
+    atomicsStore(this.cells, base + SLOT_ENDPOINT, 0);
+    atomicsStore(this.cells, base + SLOT_GEN, (g + 2) | 0);
+  }
+
+  clearAll(): void {
+    for (let fd = 0; fd < this.capacity; fd++) {
+      if (atomicsLoad(this.cells, fd * SLOT_WORDS + SLOT_DESC_ID) === 0) continue;
+      this.clearSlot(fd);
+    }
+  }
+
+  private assertFdInBounds(fd: number): void {
+    if (!numberIsInteger(fd) || fd < 0 || fd >= this.capacity) {
+      throw new NativeRangeError(`Descriptor ${fd} out of slot table bounds [0, ${this.capacity})`);
+    }
+  }
+}
+
+/**
+ * Determine whether two `SharedSlotTableWriter` instances reference the same underlying
+ * `SharedArrayBuffer` backing, including across `postMessage` structured clones.
+ * Probes the highest slot's generation word on `a` (owned by the single-writer fs kernel)
+ * and restores it unchanged without disturbing hot low-fd slots.
+ */
+export function sameSlotTableBacking(a: SharedSlotTableWriter, b: SharedSlotTableWriter): boolean {
+  if (a.sab === b.sab) return true;
+  if (sharedArrayBufferByteLength(a.sab) !== sharedArrayBufferByteLength(b.sab)) return false;
+  const probeWord = (a.capacity - 1) * SLOT_WORDS + SLOT_GEN;
+  const g = atomicsLoad(a.cells, probeWord);
+  if (atomicsLoad(b.cells, probeWord) !== g) return false;
+  const probe = (g + 1) | 0;
+  atomicsStore(a.cells, probeWord, probe);
+  const aliased = atomicsLoad(b.cells, probeWord) === probe;
+  atomicsStore(a.cells, probeWord, g);
+  return aliased;
+}
+
+/**
+ * Lock-free seqlock snapshot reader that distinguishes an explicitly closed slot (`"closed"`)
+ * from an out-of-bounds, cancelled, or retry-exhausted read (`undefined`).
+ */
+export function readSharedSlotStatus(
+  cells: Int32Array,
+  fd: number,
+  shouldContinue?: () => boolean,
+): SharedSlotSnapshot | "closed" | undefined {
+  if (!numberIsInteger(fd) || fd < 0) return undefined;
+  const base = fd * SLOT_WORDS;
+  if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
+  for (let attempt = 0; attempt < DEFAULT_SEQLOCK_MAX_RETRIES; attempt++) {
+    if (attempt > 0 && shouldContinue && !shouldContinue()) return undefined;
+    const g1 = atomicsLoad(cells, base + SLOT_GEN);
+    if ((g1 & 1) !== 0) continue;
+    const descId = atomicsLoad(cells, base + SLOT_DESC_ID);
+    const flags = atomicsLoad(cells, base + SLOT_FLAGS);
+    const endpointId = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;
+    const g2 = atomicsLoad(cells, base + SLOT_GEN);
+    if (g2 !== g1) continue;
+    if (descId === 0) return "closed";
+    return unpackSlotSnapshot(g1, descId, flags, endpointId);
+  }
+  return undefined;
+}
+
+/** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */
+export function readSharedSlot(
+  cells: Int32Array,
+  fd: number,
+  shouldContinue?: () => boolean,
+): SharedSlotSnapshot | undefined {
+  const status = readSharedSlotStatus(cells, fd, shouldContinue);
+  return status === "closed" ? undefined : status;
+}
+
+/**
+ * Michael-2004 hazard-pointer publish-then-validate pin against a shared slot table.
+ * Authorizes `requiredKind` and `requiredAccess` against the slot's current generation
+ * and publishes `descId` into `pinWords[pinIndex]` before re-verifying generation stability.
+ */
+export function pinSharedSlot(
+  cells: Int32Array,
+  fd: number,
+  pinWords: Int32Array,
+  pinIndex: number,
+  requiredKind?: SlotKindValue,
+  requiredAccess = 0,
+  shouldContinue?: () => boolean,
+): SharedSlotSnapshot | undefined {
+  if (!numberIsInteger(fd) || fd < 0) return undefined;
+  const base = fd * SLOT_WORDS;
+  if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
+  for (let attempt = 0; attempt < DEFAULT_SEQLOCK_MAX_RETRIES; attempt++) {
+    if (shouldContinue && !shouldContinue()) return undefined;
+    const snapshot = readSharedSlot(cells, fd, shouldContinue);
+    if (!snapshot) return undefined;
+    if (requiredKind !== undefined && snapshot.kind !== requiredKind) return undefined;
+    if (requiredAccess !== 0 && (snapshot.access & requiredAccess) !== requiredAccess) {
+      return undefined;
+    }
+    atomicsStore(pinWords, pinIndex, snapshot.descId);
+    const genAfter = atomicsLoad(cells, base + SLOT_GEN);
+    const descAfter = atomicsLoad(cells, base + SLOT_DESC_ID);
+    const endpointAfter = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;
+    if (
+      genAfter === snapshot.generation &&
+      descAfter === snapshot.descId &&
+      endpointAfter === snapshot.endpointId
+    ) {
+      return snapshot;
+    }
+    atomicsStore(pinWords, pinIndex, 0);
+  }
+  return undefined;
+}
+
+/** Release a direct-plane hazard-pointer pin published by `pinSharedSlot`. */
+export function unpinSharedSlot(pinWords: Int32Array, pinIndex: number): void {
+  atomicsStore(pinWords, pinIndex, 0);
+}
+
+interface LanePinBinding {
+  readonly pinWords: Int32Array;
+  readonly pinIndex: number;
+  readonly byteOffset: number;
+  readonly bufferByteLength: number;
+}
+
+interface PinWaitGroup {
+  readonly resolves: Set<() => void>;
+  timer: ReturnType<typeof setInterval> | undefined;
+}
+
+/**
+ * Registry of live admitted lane hazard-pointer pin words scanned on last-reference close (I1).
+ * Unregistering a dead or detached lane clears its pin word to `0` and wakes blocked closers.
+ */
+export class PinWordRegistry {
+  private readonly lanes = new Map<number, LanePinBinding>();
+  private readonly waiters = new Map<number, PinWaitGroup>();
+  private nextProbeSentinel = -1;
+
+  register(laneId: number, pinWords: Int32Array, pinIndex: number): () => void {
+    if (!numberIsInteger(pinIndex) || pinIndex < 0 || pinIndex >= typedArrayLength(pinWords)) {
+      throw new NativeRangeError(`Pin word index ${pinIndex} out of bounds`);
+    }
+    if (this.lanes.has(laneId)) {
+      throw new NativeRangeError(`Pin word lane ${laneId} is already registered`);
+    }
+    const byteOffset = typedArrayByteOffset(pinWords) + pinIndex * Int32Array.BYTES_PER_ELEMENT;
+    const buffer = typedArrayBuffer(pinWords);
+    const bufferByteLength = sharedArrayBufferByteLength(buffer) ?? buffer.byteLength;
+    this.assertUniquePinWord(pinWords, pinIndex, byteOffset, bufferByteLength);
+    const binding: LanePinBinding = { pinWords, pinIndex, byteOffset, bufferByteLength };
+    this.lanes.set(laneId, binding);
+    let active = true;
+    return () => {
+      if (!active || this.lanes.get(laneId) !== binding) return;
+      active = false;
+      this.lanes.delete(laneId);
+      const prev = atomicsExchange(pinWords, pinIndex, 0);
+      if (prev !== 0) {
+        this.notifyReleased(prev);
+        return;
+      }
+      if (this.waiters.size > 0) this.notifyReleased();
+    };
+  }
+
+  /**
+   * Detect duplicate live pin-word backing even across structured-cloned `SharedArrayBuffer`
+   * wrappers via a non-destructive `CAS(0 -> negative sentinel)` probe.
+   */
+  private assertUniquePinWord(
+    pinWords: Int32Array,
+    pinIndex: number,
+    byteOffset: number,
+    bufferByteLength: number,
+  ): void {
+    const incomingBuffer = typedArrayBuffer(pinWords);
+    const candidates: LanePinBinding[] = [];
+    for (const existing of this.lanes.values()) {
+      if (existing.byteOffset !== byteOffset || existing.bufferByteLength !== bufferByteLength) {
+        continue;
+      }
+      if (typedArrayBuffer(existing.pinWords) === incomingBuffer) {
+        throw new NativeRangeError(`Pin word at byte offset ${byteOffset} is already registered`);
+      }
+      candidates.push(existing);
+    }
+    if (candidates.length === 0) return;
+    const probe = this.allocateProbeSentinel();
+    const initial = atomicsCompareExchange(pinWords, pinIndex, 0, probe);
+    if (initial !== 0) {
+      throw new NativeRangeError(`Pin word at byte offset ${byteOffset} is already active`);
+    }
+    let aliased = false;
+    for (const candidate of candidates) {
+      if (atomicsLoad(candidate.pinWords, candidate.pinIndex) === probe) {
+        aliased = true;
+        break;
+      }
+    }
+    const restored = atomicsCompareExchange(pinWords, pinIndex, probe, 0);
+    if (aliased || restored !== probe) {
+      throw new NativeRangeError(`Pin word at byte offset ${byteOffset} aliases a registered lane`);
+    }
+  }
+
+  private allocateProbeSentinel(): number {
+    const sentinel = this.nextProbeSentinel;
+    this.nextProbeSentinel = sentinel <= -0x7fffffff ? -1 : sentinel - 1;
+    return sentinel;
+  }
+
+  isPinned(descId: number): boolean {
+    if (descId === 0) return false;
+    for (const lane of this.lanes.values()) {
+      if (atomicsLoad(lane.pinWords, lane.pinIndex) === descId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  notifyReleased(descId?: number): void {
+    if (descId !== undefined) {
+      this.trySettleWaiters(descId);
+      return;
+    }
+    for (const pendingId of Array.from(this.waiters.keys())) {
+      this.trySettleWaiters(pendingId);
+    }
+  }
+
+  waitUntilUnpinned(descId: number, options?: { readonly pollMs?: number }): Promise<void> {
+    if (!this.isPinned(descId)) return Promise.resolve();
+    const pollMs = Math.max(1, options?.pollMs ?? DEFAULT_PIN_POLL_MS);
+    return new Promise<void>((resolve) => {
+      const group = this.getOrCreateWaitGroup(descId, pollMs);
+      group.resolves.add(resolve);
+      this.trySettleWaiters(descId);
+    });
+  }
+
+  private getOrCreateWaitGroup(descId: number, pollMs: number): PinWaitGroup {
+    const existing = this.waiters.get(descId);
+    if (existing) return existing;
+    const group: PinWaitGroup = {
+      resolves: new Set(),
+      timer: setInterval(() => {
+        this.trySettleWaiters(descId);
+      }, pollMs),
+    };
+    this.waiters.set(descId, group);
+    return group;
+  }
+
+  private trySettleWaiters(descId: number): void {
+    const group = this.waiters.get(descId);
+    if (!group || this.isPinned(descId)) return;
+    if (group.timer !== undefined) {
+      clearInterval(group.timer);
+      group.timer = undefined;
+    }
+    this.waiters.delete(descId);
+    for (const resolve of group.resolves) {
+      resolve();
+    }
+  }
+}

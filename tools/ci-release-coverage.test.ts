@@ -171,24 +171,24 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   expect(script.indexOf('bun run --cwd "packages/$directory"')).toBeGreaterThan(fetchRipgrep);
 
   const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
-  const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);
-  const ciFetchIndex = coreSteps.findIndex(
+  const programSteps = steps(record(record(ciWorkflow?.jobs).programs).steps);
+  const ciFetchIndex = programSteps.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for selected program checks",
   );
-  const ciReleaseGateFetchIndex = coreSteps.findIndex(
+  const ciReleaseGateFetchIndex = programSteps.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for release-gate program checks",
   );
-  const ciUtilitiesFetchIndex = coreSteps.findIndex(
+  const ciUtilitiesFetchIndex = programSteps.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for coreutils utilities",
   );
-  const ciChecksumCacheIndex = coreSteps.findIndex((step) => step.id === "checksum-cache");
-  const ciChecksumDiscardIndex = coreSteps.findIndex(
+  const ciChecksumCacheIndex = programSteps.findIndex((step) => step.id === "checksum-cache");
+  const ciChecksumDiscardIndex = programSteps.findIndex(
     (step) => step.name === "Discard a generated source restored from a different checksum recipe",
   );
-  const ciChecksumFetchIndex = coreSteps.findIndex(
+  const ciChecksumFetchIndex = programSteps.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for coreutils checksums",
   );
-  const ciSharedChecksIndex = coreSteps.findIndex(
+  const ciSharedChecksIndex = programSteps.findIndex(
     (step) => step.name === "Run shared program checks",
   );
   expect(ciFetchIndex).toBeGreaterThanOrEqual(0);
@@ -200,37 +200,39 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   expect(ciSharedChecksIndex).toBeGreaterThan(ciReleaseGateFetchIndex);
   expect(ciSharedChecksIndex).toBeGreaterThan(ciUtilitiesFetchIndex);
   expect(ciSharedChecksIndex).toBeGreaterThan(ciChecksumFetchIndex);
-  expect(coreSteps[ciFetchIndex]?.if).toBe(
-    "steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true' || steps.select.outputs.checksums == 'true'",
+  expect(programSteps[ciFetchIndex]?.if).toBe(
+    "needs.artifacts.outputs.programs == 'true' || needs.artifacts.outputs.coreutils == 'true' || needs.artifacts.outputs.checksums == 'true'",
   );
-  expect(String(coreSteps[ciFetchIndex]?.run)).toContain("cargo fetch --locked");
-  expect(coreSteps[ciReleaseGateFetchIndex]?.if).toBe("steps.select.outputs.programs == 'true'");
-  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
+  expect(String(programSteps[ciFetchIndex]?.run)).toContain("cargo fetch --locked");
+  expect(programSteps[ciReleaseGateFetchIndex]?.if).toBe(
+    "needs.artifacts.outputs.programs == 'true'",
+  );
+  expect(String(programSteps[ciReleaseGateFetchIndex]?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/sed/Cargo.toml",
   );
-  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
+  expect(String(programSteps[ciReleaseGateFetchIndex]?.run)).toContain(
     "node packages/ripgrep/scripts/build-rg.ts --prepare-only",
   );
-  expect(String(coreSteps[ciReleaseGateFetchIndex]?.run)).toContain(
+  expect(String(programSteps[ciReleaseGateFetchIndex]?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml",
   );
-  expect(String(coreSteps[ciUtilitiesFetchIndex]?.run)).toContain(
+  expect(String(programSteps[ciUtilitiesFetchIndex]?.run)).toContain(
     "node packages/coreutils/scripts/prepare-utilities-source.ts",
   );
-  expect(String(coreSteps[ciUtilitiesFetchIndex]?.run)).toContain(
+  expect(String(programSteps[ciUtilitiesFetchIndex]?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/utilities/Cargo.toml",
   );
-  expect(coreSteps[ciChecksumFetchIndex]?.if).toBe(
-    "steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
+  expect(programSteps[ciChecksumFetchIndex]?.if).toBe(
+    "needs.artifacts.outputs.programs == 'true' || needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true'",
   );
-  expect(String(coreSteps[ciChecksumFetchIndex]?.run)).toContain(
+  expect(String(programSteps[ciChecksumFetchIndex]?.run)).toContain(
     "node packages/coreutils/scripts/prepare-checksum-source.ts",
   );
-  expect(String(coreSteps[ciChecksumFetchIndex]?.run)).toContain(
+  expect(String(programSteps[ciChecksumFetchIndex]?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml",
   );
   expect(
-    coreSteps.filter((step) =>
+    programSteps.filter((step) =>
       String(step.run ?? "").includes("packages/coreutils/scripts/prepare-checksum-source.ts"),
     ),
   ).toHaveLength(1);
@@ -691,7 +693,7 @@ function verifyJob(path: string, job: Record<string, unknown>) {
   if (cache >= 0) {
     const saved = list.at(-1);
     expect(saved?.uses).toBe("./.github/actions/save-release-downloads");
-    expect(saved?.if).toBe("always() && env.CI_RELEASE_CACHE_INITIAL != ''");
+    expect(saved?.if).toBe("success() && env.CI_RELEASE_CACHE_INITIAL != ''");
   }
   for (const index of consumers) {
     expect(cache, `${path}: cache before ${list[index]?.uses}`).toBeGreaterThanOrEqual(0);
@@ -741,10 +743,10 @@ test("release cache saves an asset inventory only when new complete assets arriv
 test("indirect native and package downloads enter the shared transport", () => {
   for (const path of [
     "packages/waffle-relay/scripts/stage-server.ts",
-    "packages/waffle-relay/scripts/install-check.ts",
     "packages/jq/scripts/build-jq.ts",
     "scripts/program-release.ts",
     "scripts/program-rebind.ts",
+    "tools/ci-standards-tools.ts",
   ]) {
     const source = readFileSync(join(root, path), "utf8");
     expect(source, path).toContain("releaseDownload");
@@ -752,12 +754,28 @@ test("indirect native and package downloads enter the shared transport", () => {
       /await fetch\((?:url|sourceLock\.upstream\.archive)|execFileSync\("curl"/,
     );
   }
-  const native = readFileSync(
-    join(root, "packages/waffle-relay/scripts/prepare-native.ts"),
-    "utf8",
+  expect(readFileSync(join(root, "tools/ci-standards-tools.ts"), "utf8")).not.toMatch(/\bfetch\(/);
+  const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
+  const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);
+  const releaseCacheIndex = coreSteps.findIndex(
+    (step) => step.uses === "./.github/actions/release-downloads",
   );
-  expect(native).toContain('if (process.env.GITHUB_ACTIONS === "true") await seedNativePrebuild()');
-  expect(native).toContain('resolve("prebuild-install/bin.js")');
+  const installIndex = coreSteps.findIndex(
+    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
+  );
+  const provisionRequiredIndex = coreSteps.findIndex((step) =>
+    String(step.run ?? "").includes("tools/ci-standards-tools.ts structure-lint actionlint"),
+  );
+  const qualityIndex = coreSteps.findIndex(
+    (step) => step.run === "bun run --cwd packages/waffle quality",
+  );
+  const actionlintIndex = coreSteps.findIndex((step) => step.name === "Check GitHub workflows");
+  const codequalityStep = coreSteps.find((step) => step.id === "codequality");
+  expect(releaseCacheIndex).toBeGreaterThanOrEqual(0);
+  expect(provisionRequiredIndex).toBeGreaterThan(installIndex);
+  expect(provisionRequiredIndex).toBeLessThan(qualityIndex);
+  expect(provisionRequiredIndex).toBeLessThan(actionlintIndex);
+  expect(String(codequalityStep?.run ?? "")).toContain("tools/ci-standards-tools.ts cccc");
   for (const path of ["bun.lock", "site/bun.lock"]) {
     const lock = readFileSync(join(root, path), "utf8");
     expect(lock, path).not.toMatch(/https:\/\/github\.com\/[^"\s]+\/releases\/download\//);

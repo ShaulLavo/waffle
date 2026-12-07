@@ -1,8 +1,19 @@
 import { controlLoad } from "./control.js";
-import { directoryHasProcessSibling } from "./directory.js";
-import { claimOutcome, readOutcome, startStatus } from "./outcome.js";
+import {
+  directoryHasProcessSibling,
+  directoryLogicalMembers,
+  idleDirectoryAdmission,
+  isCollectedProcess,
+} from "./directory.js";
+import {
+  claimOutcome,
+  readOutcome,
+  readOutcomeLocalSignal,
+  startStatus,
+  type OutcomeWord,
+} from "./outcome.js";
 import type { CommandPrograms } from "./registry.js";
-import { requestSignal } from "./signals.js";
+import { requestSignal, terminateSignal } from "./signals.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import {
   retainReplacementCleanup,
@@ -66,6 +77,35 @@ function addWakeListener(
   };
 }
 
+function isAuthoritativelyLive(outcome: OutcomeWord): boolean {
+  try {
+    return readOutcome(outcome) === null;
+  } catch (error) {
+    if (isCollectedProcess(error)) return false;
+    throw error;
+  }
+}
+
+function terminateDirectoryRow(
+  member: ReturnType<typeof directoryLogicalMembers>[number],
+  signal: number,
+): void {
+  try {
+    terminateSignal(member.signals, signal);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+  }
+}
+
+function readRecordLocalSignal(record: ProcessRecord): boolean {
+  try {
+    return readOutcomeLocalSignal(record.outcome);
+  } catch (error) {
+    if (isCollectedProcess(error)) return false;
+    throw error;
+  }
+}
+
 /** Owns exit confirmation and consumer retirement through the last physical stop. */
 export class ProcessRetirement {
   private readonly listeners = new Set<(event: ChildExitEvent) => void>();
@@ -86,12 +126,22 @@ export class ProcessRetirement {
     (pid: number, result: ProcessExit) => void | Promise<void>
   >();
   private readonly startListeners = new Map<number, Set<() => void>>();
+  /** Per-process cleanup fences registered before exit publication (e.g. failed admission rollback). */
+  private readonly processQuiescence = new Map<number, Promise<void>>();
+  /** Process-wide fatal signal for each retired logical PID, kept across row collection and slot
+   * reuse until consumers retire and directory admission is idle. */
+  private readonly fatalLogicalSignals = new Map<
+    number,
+    { readonly signal: number; readonly directory: SharedArrayBuffer | undefined }
+  >();
 
   constructor(
     private readonly table: ProcessTable,
     private readonly options: ProcessRetirementOptions,
     private readonly host: RetirementHost,
-  ) {}
+  ) {
+    this.table.onRemove(() => this.pruneFatalLogicalSignals());
+  }
 
   registerOwnedJobCleanup(
     cleanup: (pid: number, result: ProcessExit) => void | Promise<void>,
@@ -190,14 +240,28 @@ export class ProcessRetirement {
   registerStartWake(pid: number, wake: Int32Array): () => void {
     return addWakeListener(this.startListeners, pid, wake);
   }
+  registerProcessQuiescence(pid: number, dependency: Promise<void>): void {
+    const existing = this.processQuiescence.get(pid);
+    const combined = existing ? Promise.all([existing, dependency]).then(() => {}) : dependency;
+    void combined.catch(() => {});
+    this.processQuiescence.set(pid, combined);
+  }
   cancelStartupDrains(): void {
     for (const cancel of Array.from(this.startupDrains.values())) cancel();
+  }
+  fatalLogicalSignal(logicalPid: number): number | undefined {
+    return this.fatalLogicalSignals.get(logicalPid)?.signal;
+  }
+  clearLogicalFatal(logicalPid: number): void {
+    this.fatalLogicalSignals.delete(logicalPid);
+    this.pruneFatalLogicalSignals();
   }
   clearLogicalListeners(): void {
     this.listeners.clear();
     this.quiescentListeners.clear();
     this.jobListeners.clear();
     this.startListeners.clear();
+    this.fatalLogicalSignals.clear();
   }
   notifyStart(pid: number): void {
     const listeners = this.startListeners.get(pid);
@@ -208,9 +272,18 @@ export class ProcessRetirement {
     if (this.retirementSettled(jobId)) this.consumers.delete(jobId);
     else if (job?.lifetimeState === "attached") this.collectedOwned.set(jobId, job);
   }
+  isLocalSignalScope(record: ProcessRecord): boolean {
+    if (record.processKind !== "thread") return false;
+    const directory =
+      record.observation.kind === "directory" ? record.observation.directory : undefined;
+    const directoryMembers = directory
+      ? directoryLogicalMembers(directory, record.processIdentity.pid)
+      : [];
+    return this.hasLiveProcessLeader(record, directoryMembers);
+  }
   private publishKill(record: ProcessRecord): void {
     record.signal = Signal.SIGKILL;
-    requestSignal(record, Signal.SIGKILL);
+    requestSignal(record, Signal.SIGKILL, this.isLocalSignalScope(record));
   }
   finish(
     pid: number,
@@ -232,12 +305,14 @@ export class ProcessRetirement {
     const ownClaim = () => {
       claimed = true;
     };
+    const localSignal = result.kind === "signaled" ? this.isLocalSignalScope(record) : false;
     try {
       winner = claimOutcome(
         record.outcome,
         result,
         ownClaim,
         result.kind === "start-failed" ? describeStartError(startError) : undefined,
+        localSignal,
       );
     } catch (error) {
       // Entry and a host-side setup error can race. Entry's CAS changes this into an
@@ -320,6 +395,8 @@ export class ProcessRetirement {
   private complete(record: ProcessRecord, winner: ProcessExit): void {
     const pid = record.pid;
     if (winner.kind === "signaled" && winner.code === Signal.SIGKILL) this.publishKill(record);
+    const siblings =
+      winner.kind === "signaled" ? this.terminateLogicalSiblings(record, winner.code) : [];
     record.revoked = true;
     if (record.replacement) {
       const cancelled = record.replacement.cancel();
@@ -336,7 +413,8 @@ export class ProcessRetirement {
     }
     const hooks = Array.from(record.revocations);
     record.revocations.clear();
-    for (const hook of hooks) this.host.safely(hook);
+    for (const hook of hooks) this.runRevocation(record, hook);
+    for (const sibling of siblings) this.finish(sibling.pid, winner);
     this.host.releaseImage(record, (error) => {
       if (!this.options.commandPrograms?.(record.rootPid)) {
         this.host.report(error);
@@ -350,11 +428,7 @@ export class ProcessRetirement {
     // independently of the physical worker's potentially delayed termination.
     let quiescence: void | Promise<void> = undefined;
     try {
-      quiescence = this.options.quiesce?.(pid);
-      if (owned)
-        quiescence = Promise.all([quiescence, owned]).then(() =>
-          this.closeOwnedJobs(record, winner),
-        );
+      quiescence = this.quiescenceFence(record, winner, owned);
     } catch (error) {
       fenceFailed = true;
       this.failRetirementFence(record, error);
@@ -413,6 +487,84 @@ export class ProcessRetirement {
       if (quiescence)
         void quiescence.then(safe, (error) => this.failRetirementFence(record, error));
       else safe();
+    }
+  }
+  private quiescenceFence(
+    record: ProcessRecord,
+    winner: ProcessExit,
+    owned: Promise<void> | undefined,
+  ): void | Promise<void> {
+    const processQuiesce = this.processQuiescence.get(record.pid);
+    this.processQuiescence.delete(record.pid);
+    const pending: Promise<void>[] = [];
+    const hostQuiesce = this.options.quiesce?.(record.pid);
+    if (hostQuiesce) pending.push(hostQuiesce);
+    if (processQuiesce) pending.push(processQuiesce);
+    if (owned) pending.push(owned);
+    if (pending.length === 0) return undefined;
+    const base = pending.length === 1 ? pending[0]! : Promise.all(pending).then(() => {});
+    return owned ? base.then(() => this.closeOwnedJobs(record, winner)) : base;
+  }
+  private hasLiveProcessLeader(
+    record: ProcessRecord,
+    directoryMembers: ReturnType<typeof directoryLogicalMembers>,
+  ): boolean {
+    if (record.processKind !== "thread") return false;
+    for (const member of directoryMembers) {
+      if (
+        member.pid !== record.pid &&
+        member.processKind === "process" &&
+        isAuthoritativelyLive(member.signals.outcome)
+      )
+        return true;
+    }
+    for (const candidate of this.table.values()) {
+      if (
+        candidate.pid !== record.pid &&
+        candidate.processIdentity.pid === record.processIdentity.pid &&
+        candidate.processKind === "process" &&
+        !candidate.result &&
+        isAuthoritativelyLive(candidate.outcome)
+      )
+        return true;
+    }
+    return false;
+  }
+  private terminateLogicalSiblings(record: ProcessRecord, signal: number): ProcessRecord[] {
+    if (record.processKind === "thread" && readRecordLocalSignal(record)) return [];
+    const directory =
+      record.observation.kind === "directory" ? record.observation.directory : undefined;
+    const directoryMembers = directory
+      ? directoryLogicalMembers(directory, record.processIdentity.pid)
+      : [];
+    if (!this.fatalLogicalSignals.has(record.processIdentity.pid)) {
+      this.fatalLogicalSignals.set(record.processIdentity.pid, { signal, directory });
+    }
+    const siblings: ProcessRecord[] = [];
+    for (const candidate of this.table.values()) {
+      if (
+        candidate.pid === record.pid ||
+        candidate.processIdentity.pid !== record.processIdentity.pid ||
+        candidate.result ||
+        this.finishing.has(candidate.pid) ||
+        !isAuthoritativelyLive(candidate.outcome)
+      )
+        continue;
+      siblings.push(candidate);
+    }
+    for (const member of directoryMembers) {
+      if (member.pid === record.pid || !isAuthoritativelyLive(member.signals.outcome)) continue;
+      terminateDirectoryRow(member, signal);
+    }
+    for (const sibling of siblings) terminateSignal(sibling, signal);
+    return siblings;
+  }
+  private runRevocation(record: ProcessRecord, operation: () => void): void {
+    try {
+      operation();
+    } catch (error) {
+      record.revocationFailure ??= { error };
+      this.host.report(error);
     }
   }
   private failRetirementFence(record: ProcessRecord, error: unknown): void {
@@ -513,11 +665,30 @@ export class ProcessRetirement {
    * ones, and page shutdown only stops still pending. Dropping the record here lets a
    * long-lived job's finished members (and their transferred pipe buffers) be collected at
    * reap instead of when the whole job ends. External roots and failed stops stay tracked. */
+  private hasLogicalConsumer(logicalPid: number): boolean {
+    for (const record of this.table.values()) {
+      if (record.processIdentity.pid === logicalPid) return true;
+    }
+    for (const records of this.consumers.values()) {
+      for (const record of records) {
+        if (record.processIdentity.pid === logicalPid) return true;
+      }
+    }
+    return false;
+  }
+  pruneFatalLogicalSignals(): void {
+    if (this.fatalLogicalSignals.size === 0) return;
+    for (const [logicalPid, entry] of Array.from(this.fatalLogicalSignals)) {
+      if (this.hasLogicalConsumer(logicalPid)) continue;
+      if (entry.directory && idleDirectoryAdmission(entry.directory) === undefined) continue;
+      this.fatalLogicalSignals.delete(logicalPid);
+    }
+  }
   private releaseRetiredConsumer(record: ProcessRecord): void {
     if (record.retirement?.kind !== "complete") return;
     const consumers = this.consumers.get(record.job);
-    if (!consumers?.delete(record) || consumers.size !== 0) return;
-    this.consumers.delete(record.job);
+    if (consumers?.delete(record) && consumers.size === 0) this.consumers.delete(record.job);
+    this.pruneFatalLogicalSignals();
   }
   private notifyRetirement(job: number): void {
     for (const listener of this.retireListeners) this.host.safely(() => listener(job));

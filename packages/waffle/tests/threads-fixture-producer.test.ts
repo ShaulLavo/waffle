@@ -25,36 +25,66 @@ const producer = record(record(workflow.jobs).producer);
 const compile =
   "bun test ./packages/waffle/scripts/threads-fixture-producer.test.ts --timeout 120000";
 
-test("real fixture compilation follows browser selection on the dedicated browser runner", () => {
+test("real fixture compilation follows browser selection on the dedicated browser runners", () => {
   const ci = record(
     YAML.parse(readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8")),
   );
   const jobs = record(ci.jobs);
-  expect(Object.keys(jobs)).toEqual(["core", "browser", "gate", "relay-server"]);
-  const browserJob = record(jobs.browser);
-  if (!Array.isArray(browserJob.steps)) throw new Error("expected browser steps");
-  const ciSteps = browserJob.steps.map(record);
-  const buildIndex = ciSteps.findIndex((step) => String(step.run ?? "").includes(compile));
-  const verifyIndex = ciSteps.findIndex(
+  expect(Object.keys(jobs)).toEqual([
+    "artifacts",
+    "core",
+    "programs",
+    "browser-parallel",
+    "browser-webkit",
+    "relay-server",
+    "gate",
+    "publish-report",
+  ]);
+  const webkitJob = record(jobs["browser-webkit"]);
+  if (!Array.isArray(webkitJob.steps)) throw new Error("expected browser-webkit steps");
+  const webkitSteps = webkitJob.steps.map(record);
+  const buildIndex = webkitSteps.findIndex((step) => String(step.run ?? "").includes(compile));
+  const verifyIndex = webkitSteps.findIndex(
     (step) => step.run === "bun packages/waffle/scripts/build-thread-fixture.ts --verify",
   );
-  const browserIndex = ciSteps.findIndex((step) =>
+  const browserIndex = webkitSteps.findIndex((step) =>
     String(step.run ?? "").startsWith("bun run test:browser "),
   );
-  const build = ciSteps[buildIndex];
-  const verify = ciSteps[verifyIndex];
-  const browser = ciSteps[browserIndex];
+  const build = webkitSteps[buildIndex];
+  const verify = webkitSteps[verifyIndex];
+  const browser = webkitSteps[browserIndex];
   expect(events.workflow_call).toBeDefined();
   expect(events.push).toBeUndefined();
   expect(events.pull_request).toBeUndefined();
   expect(build).toBeDefined();
   expect(verify).toBeDefined();
   expect(browser).toBeDefined();
-  expect(build?.if).toBe("steps.select.outputs.browser == 'true'");
+  expect(build?.if).toBe("needs.artifacts.outputs.browser == 'true'");
   expect(verify?.if).toBe(build?.if);
   expect(browser?.if).toBe(build?.if);
   expect(buildIndex).toBeLessThan(verifyIndex);
   expect(verifyIndex).toBeLessThan(browserIndex);
+
+  const parallelJob = record(jobs["browser-parallel"]);
+  if (!Array.isArray(parallelJob.steps)) throw new Error("expected browser-parallel steps");
+  const parallelSteps = parallelJob.steps.map(record);
+  const parallelBuildIndex = parallelSteps.findIndex((step) => {
+    const run = String(step.run ?? "");
+    return (
+      run.includes("bun packages/waffle/scripts/build-thread-fixture.ts\n") &&
+      run.includes("bun packages/waffle/scripts/build-thread-fixture.ts --verify")
+    );
+  });
+  const parallelBrowserIndex = parallelSteps.findIndex((step) =>
+    String(step.run ?? "").startsWith("bun run test:browser "),
+  );
+  const parallelBuild = parallelSteps[parallelBuildIndex];
+  const parallelBrowser = parallelSteps[parallelBrowserIndex];
+  expect(parallelBuild).toBeDefined();
+  expect(parallelBrowser).toBeDefined();
+  expect(parallelBuild?.if).toBe("needs.artifacts.outputs.browser == 'true'");
+  expect(parallelBrowser?.if).toBe(parallelBuild?.if);
+  expect(parallelBuildIndex).toBeLessThan(parallelBrowserIndex);
 });
 
 test("the dedicated compiler job owns its pinned target and scratch without changing default discovery", () => {
@@ -76,7 +106,7 @@ test("the dedicated compiler job owns its pinned target and scratch without chan
   const manifest = record(
     JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")),
   );
-  expect(record(manifest.scripts).test).toBe("bun test ./tests");
+  expect(record(manifest.scripts).test).toBe("bun scripts/test-unit.ts");
   expect(compile).toContain("/scripts/");
   expect(record(steps.find((step) => step.run === compile)?.env).THREAD_FIXTURE_EXPORT_DIR).toBe(
     "${{ runner.temp }}/threads-fixture",

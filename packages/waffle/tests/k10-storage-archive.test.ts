@@ -16,8 +16,15 @@ import {
   type ArchiveMetadata,
 } from "../vfs/archive/format.js";
 import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
-import { CorruptDiskError } from "../vfs/diskfs/format.js";
+import { CorruptDiskError, MAX_EXTENT_ID } from "../vfs/diskfs/format.js";
 import { decodeEpochControl, nextOwnerEpoch } from "../vfs/diskfs/idb-disk.js";
+import {
+  DISKFS_OPFS_META,
+  DISKFS_OPFS_ROOT,
+  isDiskfsOpfsExtentName,
+  opfsExtentFileName,
+} from "../vfs/diskfs/opfs-layout.js";
+import { hasDiskfsOpfsVolume } from "../vfs/diskfs/opfs-probe.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
   legacyOpfsDirectoryName,
@@ -504,6 +511,75 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
     // The probe aborts the upgrade, so listing a database never recreates it.
     expect(idb.databasesByName.has("vanished")).toBe(false);
     expect(idb.connections).toBe(0);
+  });
+});
+
+describe("diskfs OPFS layout naming and direct volume probing", () => {
+  test("opfsExtentFileName and isDiskfsOpfsExtentName agree on valid u32 extent IDs", () => {
+    for (const id of [0, 1, 42, MAX_EXTENT_ID]) {
+      const name = opfsExtentFileName(id);
+      expect(name).toBe(`e${id}`);
+      expect(isDiskfsOpfsExtentName(name)).toBe(true);
+    }
+  });
+
+  test("opfsExtentFileName rejects negative, non-integer, and out-of-range extent IDs", () => {
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_EXTENT_ID + 1]) {
+      expect(() => opfsExtentFileName(bad)).toThrow(RangeError);
+    }
+  });
+
+  test("isDiskfsOpfsExtentName rejects malformed and out-of-range extent names", () => {
+    for (const bad of ["e", "e00", "e01", "e-1", "e4294967296", "e0.tmp", DISKFS_OPFS_META]) {
+      expect(isDiskfsOpfsExtentName(bad)).toBe(false);
+    }
+  });
+
+  test("hasDiskfsOpfsVolume distinguishes absent, empty, present, damaged, wrong-kind, and aborted probes", async () => {
+    const emptyRoot = new FakeDirectory();
+    expect(await hasDiskfsOpfsVolume(emptyRoot, "ws")).toBe(false);
+
+    const noVolume = new FakeDirectory();
+    noVolume.directory(DISKFS_OPFS_ROOT);
+    expect(await hasDiskfsOpfsVolume(noVolume, "ws")).toBe(false);
+
+    const emptyVolume = new FakeDirectory();
+    emptyVolume.directory(DISKFS_OPFS_ROOT).directory("ws");
+    expect(await hasDiskfsOpfsVolume(emptyVolume, "ws")).toBe(false);
+
+    const present = new FakeDirectory();
+    present.directory(DISKFS_OPFS_ROOT).directory("ws").file(DISKFS_OPFS_META, "");
+    expect(await hasDiskfsOpfsVolume(present, "ws")).toBe(true);
+
+    const damaged = new FakeDirectory();
+    damaged.directory(DISKFS_OPFS_ROOT).directory("ws").file(opfsExtentFileName(0), "blocks");
+    const damagedErr = await rejection(hasDiskfsOpfsVolume(damaged, "ws"));
+    expect(damagedErr).toBeInstanceOf(VfsErrnoError);
+    expect((damagedErr as VfsErrnoError).errno).toBe(Errno.EIO);
+    expect((damagedErr as Error).message).toBe(
+      `OPFS diskfs volume "ws" has extent files but no "${DISKFS_OPFS_META}" file`,
+    );
+
+    const wrongRoot = new FakeDirectory();
+    wrongRoot.file(DISKFS_OPFS_ROOT, "");
+    const wrongRootErr = await rejection(hasDiskfsOpfsVolume(wrongRoot, "ws"));
+    expect(wrongRootErr).toBeInstanceOf(VfsErrnoError);
+    expect((wrongRootErr as VfsErrnoError).errno).toBe(Errno.EIO);
+    expect((wrongRootErr as Error).message).toBe(
+      `OPFS entry "${DISKFS_OPFS_ROOT}" is not a directory`,
+    );
+
+    const wrongMeta = new FakeDirectory();
+    wrongMeta.directory(DISKFS_OPFS_ROOT).directory("ws").directory(DISKFS_OPFS_META);
+    const wrongMetaErr = await rejection(hasDiskfsOpfsVolume(wrongMeta, "ws"));
+    expect(wrongMetaErr).toBeInstanceOf(VfsErrnoError);
+    expect((wrongMetaErr as VfsErrnoError).errno).toBe(Errno.EIO);
+    expect((wrongMetaErr as Error).message).toBe(`OPFS entry "${DISKFS_OPFS_META}" is not a file`);
+
+    const controller = new AbortController();
+    const reason = new Error("probe aborted");
+    controller.abort(reason);
+    expect(await rejection(hasDiskfsOpfsVolume(present, "ws", controller.signal))).toBe(reason);
   });
 });
 

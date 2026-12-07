@@ -3,7 +3,7 @@ import { gpuObjectKinds, gpuStream } from "../../../browser/gpu/generated/tables
 import { GpuConnection } from "../../../browser/gpu/scheduler.js";
 import { RecordRing } from "../../../browser/gpu/ring.js";
 import { ServiceCredit } from "../../../browser/gpu/protocol.js";
-import { LogicalAppend } from "../../../browser/gpu/transport.js";
+import { publishReplayed } from "./publish.js";
 import { encodeGpuCommand } from "../../../tooling/gpu-stream-layout.js";
 
 export const h = (id: number, generation = 1) => ({ id, generation });
@@ -32,21 +32,8 @@ export function blob(
   return output;
 }
 export function publish(connection: GpuConnection, bytes: Uint8Array): void {
-  const writer = new LogicalAppend(connection.commands, bytes);
-  let completed = false;
-  try {
-    for (let turn = 0; turn < 100000; turn++) {
-      const state = writer.advance();
-      connection.slice();
-      if (connection.state.kind !== "ready") throw new Error("Bundle/query connection closed");
-      if (state !== "done" || connection.replay.busy) continue;
-      completed = true;
-      return;
-    }
-    throw new Error("Bundle/query publication exceeded its bound");
-  } finally {
-    if (!completed) writer.cancel();
-  }
+  if (publishReplayed(connection, bytes) === "terminal")
+    throw new Error("Bundle/query connection closed");
 }
 export function call(connection: GpuConnection, name: string, fields: unknown = {}): void {
   publish(connection, encoded(name, fields));

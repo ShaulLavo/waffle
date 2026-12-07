@@ -7,7 +7,7 @@ import type {
   ReservationSizing,
 } from "../memory/reservations.js";
 import { ProcessErrno, ProcessError } from "../core/control/errors.js";
-import { LifetimeAnchors, lifetimeLocks } from "./lifetime.js";
+import { LifetimeAnchors, lifetimeLocks } from "../core/lifetime.js";
 import { RangeAllocator } from "./ranges.js";
 import {
   GroupErrno,
@@ -16,6 +16,7 @@ import {
   MEMBER_CELL_WORDS,
   PAGE_BYTES,
   REPLY_WORDS,
+  STARTUP_REVOKED,
   WAIT_ADDR,
   WAIT_CLOSED,
   WAIT_EPOCH,
@@ -23,6 +24,7 @@ import {
   WATCH_HEADER_WORDS,
   WATCH_SLOT_WORDS,
   controlBytes,
+  type GroupLifetimeAck,
   type GroupLifetimeMessage,
   type GroupRequestMessage,
   type MemoryGroupMemberRequest,
@@ -267,6 +269,9 @@ export interface MemberLease {
 const SMALL_REGION = 32 * 1024;
 const UNIT = 16;
 
+const identified: GroupLifetimeAck = Object.freeze({ identified: true });
+const refused: GroupLifetimeAck = Object.freeze({ identified: false });
+
 function lifetimeReport(data: unknown): data is GroupLifetimeMessage {
   return (
     typeof data === "object" &&
@@ -458,11 +463,16 @@ export class MemoryGroupOwner {
         if (member.phase !== "released") this.release(member);
       },
       failed: () => {
-        if (member.phase !== "released") {
-          member.phase = "retained";
-          if (this.backing) this.source?.failed(this.backing);
-          this.settleStopping();
-        }
+        if (member.phase === "released") return;
+        member.phase = "retained";
+        // Keep WAIT_CLOSED at 0 so an unattempted blocker gets no futex cancellation wake, and
+        // keep its pages retained. Set STARTUP_REVOKED and notify its port so a Worker still
+        // starting rejects even a queued `identified: true` without treating the failed stop as
+        // exit proof.
+        if (member.reply) Atomics.store(member.reply, STARTUP_REVOKED, 1);
+        member.port?.postMessage(refused);
+        if (this.backing) this.source?.failed(this.backing);
+        this.settleStopping();
       },
       stopRequested: () => {
         if (this.members[member.index] !== member || !member.reply) return;
@@ -535,11 +545,17 @@ export class MemoryGroupOwner {
   }
 
   private answer(member: Member, data: GroupRequestMessage | GroupLifetimeMessage): void {
-    if (!this.receives(member) || !member.reply) return;
     if (lifetimeReport(data)) {
+      if (!this.receives(member) || !member.reply) {
+        if (member.phase === "retained") member.port?.postMessage(refused);
+        return;
+      }
       member.lifetime?.identify(data.lifetime);
+      // The agent runs guest code only after this, so the proof never waits on its id.
+      member.port?.postMessage(identified);
       return;
     }
+    if (!this.receives(member) || !member.reply) return;
     if (
       typeof data !== "object" ||
       data === null ||
@@ -980,7 +996,7 @@ export class MemoryGroupOwner {
   /**
    * The agent queued on the anchors and took the exit lock before guest code, and keeps them
    * until its thread exits. The exit lock's grant is only a hint, since any same-origin agent can
-   * steal it; the anchors prove the exit (group/lifetime.ts). The wait outlives group end:
+   * steal it; the anchors prove the exit (core/lifetime.ts). The wait outlives group end:
    * the backing waits for it.
    */
   private awaitExit(lifetime: LifetimeAnchors, exit: Exit): void {

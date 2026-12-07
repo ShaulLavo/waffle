@@ -86,14 +86,19 @@ async function kernelFixture(tmpfsBytes = 64 * 1024 * 1024) {
     const identity = allocateVfsIdentity({ allocator, ownerEpoch: 1, rootRevocation });
     const admitted = supervisor.registerExternalLane(identity.laneId, identity.sab);
     const channel = new MessageChannel();
-    dispatcher.attachLane(admitted.view, channel.port1, { caller: identity.caller });
+    dispatcher.attachLane(admitted.view, channel.port1, {
+      caller: identity.caller,
+      slotTable: identity.slotTable,
+    });
     return { ...identity, port: channel.port2 };
   };
 
   /** An async lane on this thread for a process `pid`. */
   const lane = (pid: number): VfsGuestClient => {
     const caller: CallerContext = { pid, uid: 0, gid: 0, umask: 0o022 };
-    const admitted = supervisor.admitLane();
+    // One allocator names every lane, so a guest connection never reuses a lane id.
+    const identity = allocateVfsIdentity({ allocator, ownerEpoch: 1, rootRevocation });
+    const admitted = supervisor.registerExternalLane(identity.laneId, identity.sab);
     const channel = new MessageChannel();
     dispatcher.attachLane(admitted.view, channel.port1, { caller });
     const client = new VfsGuestClient({
@@ -162,7 +167,9 @@ test("host writeFile exclusive creation reuses the atomic create path", async ()
   expect(await exclusive("/created", "clobber")).toBe(Errno.EEXIST);
   expect(await filesystem.readText("/created")).toBe("winner");
   // The page API reports the same collision with the WASI EEXIST code.
-  expect(await rejection(filesystem.writeFile("/created", "clobber", "exclusive"))).toMatchObject({
+  expect(
+    await rejection(filesystem.writeFile("/created", "clobber", { exclusive: true })),
+  ).toMatchObject({
     errno: 20,
   });
   await filesystem.mkdirp("/directory");
@@ -190,7 +197,7 @@ test("host writeFile exclusive creation reuses the atomic create path", async ()
     mtime: expect.any(Number),
   });
   expect(await filesystem.lookup("/a/../canonical")).toEqual(canonical);
-  await filesystem.writeFile("/a/./nested/file", "nested", "exclusive");
+  await filesystem.writeFile("/a/./nested/file", "nested", { exclusive: true });
   expect(await filesystem.readText("/a/nested/file")).toBe("nested");
   await filesystem.writeFile("/a/./nested/file", "ordinary");
   expect(await filesystem.readText("/a/nested/file")).toBe("ordinary");

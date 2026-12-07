@@ -88,7 +88,10 @@ export interface Driver {
   handle(signal: AbortSignal): Promise<string>;
   handles(signal: AbortSignal): Promise<string[]>;
   url(signal: AbortSignal): Promise<string>;
-  script(source: string, signal: AbortSignal): Promise<unknown>;
+  /** `until` is the owning operation's `performance.now()` deadline. A driver that bounds its
+   * own reply extends that bound to cover `until` when it exceeds the probe bound, without
+   * shortening below the probe bound so the caller's signal owns shorter cutoffs. */
+  script(source: string, signal: AbortSignal, until?: number): Promise<unknown>;
   /** Optional read-only check while the session is still live. Stop must settle admitted work. */
   verifyBeforeStop?(signal: AbortSignal): Promise<void>;
   stop(): Promise<DriverCleanup>;

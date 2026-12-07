@@ -15,7 +15,12 @@ import { checkMemoryGroupResult } from "./page-runner/memory-group-command.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { chromium, type Browser } from "playwright";
+import { chromium } from "playwright";
+import { launchTracked } from "../testing/browser-processes.js";
+import {
+  stopBrowserResource,
+  type BrowserResourceOwner,
+} from "../testing/process-recycling-browser-runner-control.js";
 import { buildFixture, verifiedFixture } from "../scripts/build-memory-group-fixture.ts";
 
 // Chromium acceptance for memory groups: relocated PIE member images through Waffle's real
@@ -36,7 +41,7 @@ if (engines.some((engine) => engine !== "chromium"))
   throw new Error("the memory group runner covers Chromium");
 
 let scratch: string | undefined;
-let browser: Browser | undefined;
+const browsers = new Set<BrowserResourceOwner>();
 let server: ReturnType<typeof Bun.serve> | undefined;
 
 async function bundle(entry: string): Promise<Blob> {
@@ -50,7 +55,8 @@ async function bundle(entry: string): Promise<Blob> {
 
 async function cleanup(): Promise<void> {
   const errors: unknown[] = [];
-  await browser?.close().catch((error) => errors.push(error));
+  for (const owner of browsers)
+    await stopBrowserResource(browsers, owner).catch((error: unknown) => errors.push(error));
   try {
     server?.stop(true);
   } catch (error) {
@@ -105,7 +111,11 @@ try {
       return new Response("not found", { status: 404, headers });
     },
   });
-  browser = await chromium.launch();
+  const { creation, processes } = launchTracked("chromium", {}, (options) =>
+    chromium.launch(options),
+  );
+  browsers.add({ creation, processes, stopped: false });
+  const browser = await creation;
   const context = await browser.newContext();
   const tab = await context.newPage();
   tab.on("console", (message) => {

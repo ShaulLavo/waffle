@@ -3,7 +3,6 @@ import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
-import { shareFileResource } from "../core/open-file.js";
 import { declareModuleMemory } from "../memory/declarations.js";
 import { bytes } from "../memory/reservations.js";
 import { runCommand } from "../proc/command-runner.js";
@@ -27,15 +26,18 @@ import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
+import type { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
+import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { swapGlobalWorker } from "./helpers/global-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
 
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
 const guestModule = new WebAssembly.Module(moduleBytes);
 declareModuleMemory(guestModule, moduleBytes);
 /** Every right a test descriptor needs, file and directory. */
-const ALL_RIGHTS = (1n << 29n) - 1n;
+export const ALL_RIGHTS = (1n << 29n) - 1n;
 
 /** Outcomes, not durations: the cap only turns a hang into a failure. */
 export async function until(check: () => boolean, label: string): Promise<void> {
@@ -71,10 +73,11 @@ export type InheritKind = "file" | "append" | "directory";
 export interface OwnerVfsOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
   readonly command?: HostCommand;
+  readonly beforeStart?: (fs: SharedFilesystem, kernel: VfsKernelWorkerHost) => Promise<void>;
 }
 
 /** Describes descriptors as a guest's codec does: kernel fds, never transfer tokens. */
-function describing(identity: VfsIdentity): WorkerDescriptorCodec {
+function describing(): WorkerDescriptorCodec {
   return {
     export(descriptor) {
       const resource: Resource = descriptor.resource;
@@ -83,7 +86,7 @@ function describing(identity: VfsIdentity): WorkerDescriptorCodec {
           kind: "filesystem",
           resource: "file",
           kernelFd: resource.handle,
-          offset: shareFileResource(resource, identity),
+          fdflags: resource.fdflags ?? (resource.append ? 1 : 0),
         };
       if (resource.kind === "directory")
         return { kind: "filesystem", resource: "directory", kernelFd: resource.handle };
@@ -103,11 +106,15 @@ const FILESYSTEM_METHODS = [
   "revoke",
   "reap",
   "quiesce",
+  "releaseLanes",
+  "exposeProcess",
   "stageSuccessor",
+  "initProcessCwd",
   "attachSpawned",
   "exitSpawned",
-  "bindSpawnPort",
-  "fenceSpawnPort",
+  "openSpawnLane",
+  "fenceSpawnLane",
+  "releaseSpawnLane",
 ] as const;
 
 /**
@@ -117,29 +124,38 @@ const FILESYSTEM_METHODS = [
  */
 export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   const cleanup: (() => unknown)[] = [];
-  const previous = globalThis.Worker;
   const images: (FakeImageWorker & { terminated: boolean })[] = [];
   class Image implements FakeImageWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
     request!: RuntimeWorkerRequest;
     terminated = false;
+    private readonly closeListeners = new Set<(event: Event) => void>();
     constructor() {
       images.push(this);
+    }
+    addEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.delete(listener);
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
     }
     terminate() {
+      if (this.terminated) return;
       this.terminated = true;
+      for (const listener of Array.from(this.closeListeners))
+        listener({ isTrusted: true } as Event);
     }
     emit(data: unknown) {
       this.onmessage?.({ data } as MessageEvent);
     }
   }
-  globalThis.Worker = Image as unknown as typeof Worker;
+  const restoreWorker = swapGlobalWorker(Image);
   cleanup.push(() => {
-    globalThis.Worker = previous;
+    restoreWorker();
   });
   const reservations = testReservations();
   const Kernel = kernelWorkerClass();
@@ -203,11 +219,12 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   });
   pipeRegistry.registerProcess(root.pid);
   root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipeRegistry.handle() };
+  await options.beforeStart?.(fs, host.kernel);
   await broker.adoptRuntimeRoot(root, { memory: [] });
   const rootClient = new WorkerProcessClient({
     transport: root,
     descriptors: new DescriptorTable(),
-    codec: describing((root.data as { filesystem: VfsIdentity }).filesystem),
+    codec: describing(),
     postMessage: (message) => notices.push([message, root.pid]),
     registerRevocation: () => () => {},
     processOwner: broker.processOwner(root.pid),
@@ -251,10 +268,10 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     const client = new WorkerProcessClient({
       transport,
       descriptors,
-      codec: describing(identity),
+      codec: describing(),
       postMessage: (message) => notices.push([message, pid]),
       registerRevocation: () => () => {},
-      describeSpawn: () => ({ codec: describing(identity) }),
+      describeSpawn: () => ({ codec: describing() }),
       ...(worker.request.processOwner ? { processOwner: worker.request.processOwner } : {}),
     });
     const unwound = () => worker.emit({ type: "exit", code: 137, signal: 9, sleep: "atomics" });
@@ -299,17 +316,15 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
       append,
       mode: 0o644,
     });
-    parent.descriptors.openAt(
-      fd,
-      { kind: "file", handle, offset: 0, append },
-      ALL_RIGHTS,
-      ALL_RIGHTS,
-    );
+    parent.descriptors.openAt(fd, { kind: "file", handle, append }, ALL_RIGHTS, ALL_RIGHTS);
     return handle;
   }
 
+  const spawns = Reflect.get(kernel, "spawns") as SpawnHost;
   return {
     fs,
+    /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
+    spawnCalls: () => ({ ...spawns.calls }),
     kernel,
     engine,
     processTable,

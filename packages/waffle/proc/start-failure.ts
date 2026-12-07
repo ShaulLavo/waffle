@@ -7,6 +7,18 @@ import { failures, type StartFailure } from "./start-errno.ts";
 import { startErrorMessage, errorInstance } from "./start-diagnostic.ts";
 export { ExecutableFormatError, startFailureErrno, type StartFailure } from "./start-errno.ts";
 
+const failureNames = objectKeys(failures) as StartFailure[];
+
+/** Indexed, so a guest that replaced Array.prototype.find cannot break start-failed classification. */
+function failureByWasi(wasi: number | undefined): StartFailure | undefined {
+  if (wasi === undefined) return undefined;
+  for (let index = 0; index < failureNames.length; index++) {
+    const name = failureNames[index]!;
+    if (failures[name].wasi === wasi) return name;
+  }
+  return undefined;
+}
+
 /** Only explicit executable defects mean ENOEXEC, never arbitrary loader/host errors. */
 export function startFailure(error: unknown): Extract<ProcessExit, { kind: "start-failed" }> {
   let name: unknown;
@@ -19,9 +31,7 @@ export function startFailure(error: unknown): Extract<ProcessExit, { kind: "star
     errorInstance(error, ProcessError) || errorInstance(error, FilesystemError)
       ? error.errno
       : undefined;
-  let failure = (objectKeys(failures) as StartFailure[]).find(
-    (name) => failures[name].wasi === wasi,
-  );
+  let failure = failureByWasi(wasi);
   if (errorInstance(error, RangeErrorConstructor) || wasi === 48) failure = "ENOMEM";
   else if (wasi === 6 || wasi === 33 || wasi === 41 || wasi === 51) failure = "EAGAIN";
   else if (failure === undefined && typeof name === "string" && objectHasOwn(failures, name))

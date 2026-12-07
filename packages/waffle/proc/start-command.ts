@@ -3,8 +3,7 @@ import type { Runtime } from "../runtime.js";
 import type { CommandPrograms } from "./registry.js";
 import type { ProcessExit, ProcessSignal } from "./types.js";
 
-export type { CommandPrograms } from "./registry.js";
-/** What happens to the rest of the tree when the command's first process ends. */
+/** @public What happens to the rest of the tree when the command's first process ends. */
 export type CommandLeaderExit = "join" | "stop";
 
 export interface CommandOutputOptions {

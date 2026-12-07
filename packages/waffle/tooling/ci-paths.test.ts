@@ -1,6 +1,16 @@
 import { Glob, YAML } from "bun";
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,23 +28,33 @@ const workflow = record(
 );
 const jobs = record(workflow.jobs);
 const core = record(jobs.core);
-const browserJob = record(jobs.browser);
+const programsJob = record(jobs.programs);
+const browserParallelJob = record(jobs["browser-parallel"]);
+const browserWebkitJob = record(jobs["browser-webkit"]);
 const gate = record(jobs.gate);
+const publishReport = record(jobs["publish-report"]);
 const relayServer = record(jobs["relay-server"]);
-const packageTestsCommand =
-  "bun packages/waffle/tooling/test-stall/reporter.ts ./tests --parallel=2 && bun run test:ci";
+const sharedArtifacts = record(jobs.artifacts);
+const packageTestsStepName = "Run package tests";
+if (!Array.isArray(sharedArtifacts.steps)) throw new Error("expected artifacts steps");
 if (!Array.isArray(core.steps)) throw new Error("expected core steps");
-if (!Array.isArray(browserJob.steps)) throw new Error("expected browser steps");
+if (!Array.isArray(programsJob.steps)) throw new Error("expected programs steps");
+if (!Array.isArray(browserParallelJob.steps)) throw new Error("expected browser-parallel steps");
+if (!Array.isArray(browserWebkitJob.steps)) throw new Error("expected browser-webkit steps");
+if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
 if (!Array.isArray(gate.steps)) throw new Error("expected gate steps");
+if (!Array.isArray(publishReport.steps)) throw new Error("expected publish-report steps");
+const artifactSteps = sharedArtifacts.steps.map(record);
 const coreSteps = core.steps.map(record);
-const browserSteps = browserJob.steps.map(record);
+const programsSteps = programsJob.steps.map(record);
+const browserParallelSteps = browserParallelJob.steps.map(record);
+const browserWebkitSteps = browserWebkitJob.steps.map(record);
+const serverSteps = relayServer.steps.map(record);
 const gateSteps = gate.steps.map(record);
-const paths = coreSteps.find((step) => step.id === "paths");
-const select = coreSteps.find((step) => step.id === "select");
-const browserPaths = browserSteps.find((step) => step.id === "paths");
-const browserSelect = browserSteps.find((step) => step.id === "select");
+const publishReportSteps = publishReport.steps.map(record);
+const paths = artifactSteps.find((step) => step.id === "paths");
+const select = artifactSteps.find((step) => step.id === "select");
 const filters = record(YAML.parse(String(record(paths?.with).filters)));
-const browserFilters = record(YAML.parse(String(record(browserPaths?.with).filters)));
 
 function selected(name: string, path: string): boolean {
   const patterns = filters[name];
@@ -51,149 +71,533 @@ function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
   return step;
 }
 
-test("CI runs core, browser and relay-server jobs in parallel behind one Complete CI gate on pinned ubuntu-24.04", () => {
-  expect(Object.keys(jobs)).toEqual(["core", "browser", "gate", "relay-server"]);
-  expect(core["runs-on"]).toBe("ubuntu-24.04");
-  expect(browserJob["runs-on"]).toBe("ubuntu-24.04");
-  expect(gate["runs-on"]).toBe("ubuntu-24.04");
-  expect(core.needs).toBeUndefined();
-  expect(browserJob.needs).toBeUndefined();
+test("CI runs core, programs, browser shards and relay-server in parallel after shared artifacts, behind one Complete CI gate", () => {
+  expect(Object.keys(jobs)).toEqual([
+    "artifacts",
+    "core",
+    "programs",
+    "browser-parallel",
+    "browser-webkit",
+    "relay-server",
+    "gate",
+    "publish-report",
+  ]);
+  for (const job of [
+    sharedArtifacts,
+    core,
+    programsJob,
+    browserParallelJob,
+    browserWebkitJob,
+    relayServer,
+    gate,
+    publishReport,
+  ])
+    expect(job["runs-on"]).toBe("ubuntu-24.04");
+  expect(sharedArtifacts.needs).toBeUndefined();
+  expect(core.needs).toBe("artifacts");
+  expect(programsJob.needs).toBe("artifacts");
+  expect(browserParallelJob.needs).toBe("artifacts");
+  expect(browserWebkitJob.needs).toBe("artifacts");
+  expect(relayServer.needs).toBe("artifacts");
   expect(gate.name).toBe("Complete CI gate");
-  expect(gate.needs).toEqual(["core", "browser", "relay-server"]);
+  expect(gate.needs).toEqual([
+    "artifacts",
+    "core",
+    "programs",
+    "browser-parallel",
+    "browser-webkit",
+    "relay-server",
+  ]);
   expect(gate.if).toBe("always()");
   const readyGuard = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
+  expect(sharedArtifacts.if).toBe(readyGuard);
   expect(core.if).toBe(readyGuard);
-  expect(browserJob.if).toBe(readyGuard);
+  expect(programsJob.if).toBe(`(${readyGuard}) && needs.artifacts.outputs.any_program == 'true'`);
+  expect(browserParallelJob.if).toBe(
+    `(${readyGuard}) && needs.artifacts.outputs.browser_or_git == 'true'`,
+  );
+  expect(browserWebkitJob.if).toBe(
+    `(${readyGuard}) && needs.artifacts.outputs.libc_or_browser == 'true'`,
+  );
+  expect(relayServer.if).toBe(`(${readyGuard}) && needs.artifacts.outputs.relay_server == 'true'`);
   expect(gateSteps[0]?.name).toBe("Require a ready PR");
   expect(gateSteps[0]?.if).toBe(
     "github.event_name == 'pull_request' && github.event.pull_request.draft",
   );
-  const gateCheck = gateSteps.find(
-    (step) => step.name === "Require core, browser and relay-server gates",
-  );
+  const gateCheck = gateSteps.find((step) => step.name === "Require complete CI gates");
   expect(gateCheck).toBeDefined();
   const gateCommand = ["bash", "-eo", "pipefail", "-c", String(gateCheck?.run)];
-  const passing = { CORE: "success", BROWSER: "success", RELAY_SERVER: "success" };
-  expect(Bun.spawnSync(gateCommand, { env: { ...process.env, ...passing } }).exitCode).toBe(0);
-  for (const field of Object.keys(passing))
+  const allFalseFlags: Record<string, string> = {
+    NETWORK_BUILT: "false",
+    RELAY: "false",
+    RELAY_SERVER_SELECTED: "false",
+    NETWORK: "false",
+    BROWSER_SELECTED: "false",
+    LIBC: "false",
+    GIT_BROWSER: "false",
+    LIBC_OR_BROWSER: "false",
+    BROWSER_OR_GIT: "false",
+    NEED_BROWSER_WASI_SDK: "false",
+    PROGRAMS_SELECTED: "false",
+    COREUTILS: "false",
+    CHECKSUMS: "false",
+    SED: "false",
+    FINDUTILS: "false",
+    SEARCH: "false",
+    XARGS_OR_ECHO: "false",
+    DIFFUTILS: "false",
+    GH: "false",
+    JQ: "false",
+    CURL: "false",
+    AWK: "false",
+    TAR: "false",
+    PROCPS: "false",
+    ANY_PROGRAM: "false",
+    NEED_WASI_SDK: "false",
+    NEED_OPTIMIZER: "false",
+    NEED_RUST_WASIP1: "false",
+    NEED_WASI_LIBC: "false",
+  };
+  const allTrueFlags = Object.fromEntries(Object.keys(allFalseFlags).map((key) => [key, "true"]));
+  const runGate = (overrides: Record<string, string>, baseFlags = allTrueFlags) =>
+    Bun.spawnSync(gateCommand, {
+      env: {
+        ...process.env,
+        ARTIFACTS: "success",
+        PATHS_OUTCOME: "success",
+        SELECTION_VALID: "true",
+        CORE: "success",
+        PROGRAMS: "success",
+        BROWSER_PARALLEL: "success",
+        BROWSER_WEBKIT: "success",
+        RELAY_SERVER: "success",
+        ...baseFlags,
+        ...overrides,
+      },
+    }).exitCode;
+  const allSkippedJobs = {
+    PROGRAMS: "skipped",
+    BROWSER_PARALLEL: "skipped",
+    BROWSER_WEBKIT: "skipped",
+    RELAY_SERVER: "skipped",
+  };
+  // Valid routes: full run, docs-only, gh-only, Git-only, libc-only, relay-only.
+  expect(runGate({})).toBe(0);
+  expect(runGate(allSkippedJobs, allFalseFlags)).toBe(0);
+  expect(
+    runGate(
+      { ...allSkippedJobs, PROGRAMS: "success", GH: "true", ANY_PROGRAM: "true" },
+      allFalseFlags,
+    ),
+  ).toBe(0);
+  expect(
+    runGate(
+      {
+        ...allSkippedJobs,
+        BROWSER_PARALLEL: "success",
+        GIT_BROWSER: "true",
+        BROWSER_OR_GIT: "true",
+      },
+      allFalseFlags,
+    ),
+  ).toBe(0);
+  expect(
+    runGate(
+      {
+        ...allSkippedJobs,
+        BROWSER_WEBKIT: "success",
+        LIBC: "true",
+        LIBC_OR_BROWSER: "true",
+        NEED_BROWSER_WASI_SDK: "true",
+      },
+      allFalseFlags,
+    ),
+  ).toBe(0);
+  expect(
+    runGate(
+      {
+        ...allSkippedJobs,
+        RELAY_SERVER: "success",
+        RELAY: "true",
+        RELAY_SERVER_SELECTED: "true",
+      },
+      allFalseFlags,
+    ),
+  ).toBe(0);
+  // Always-required invariants fail closed.
+  for (const field of ["ARTIFACTS", "PATHS_OUTCOME", "CORE"])
     for (const bad of ["failure", "skipped", "cancelled", ""])
+      expect(runGate({ [field]: bad }), `${field}=${bad}`).toBe(1);
+  for (const bad of ["false", "", "maybe"])
+    expect(runGate({ SELECTION_VALID: bad }), `SELECTION_VALID=${bad}`).toBe(1);
+  // Missing or malformed leaf outputs fail closed (including the gh-only route).
+  for (const leaf of ["GH", "COREUTILS", "LIBC", "NETWORK", "RELAY", "NEED_WASI_SDK"])
+    for (const bad of ["", "maybe"]) expect(runGate({ [leaf]: bad }), `${leaf}=${bad}`).toBe(1);
+  expect(
+    runGate({ ...allSkippedJobs, PROGRAMS: "success", GH: "", ANY_PROGRAM: "true" }, allFalseFlags),
+  ).toBe(1);
+  // Derived flags must match the leaf flags received across the job boundary.
+  expect(
+    runGate({ ...allSkippedJobs, PROGRAMS: "success", ANY_PROGRAM: "true" }, allFalseFlags),
+  ).toBe(1);
+  expect(runGate({ ...allSkippedJobs, GH: "true" }, allFalseFlags)).toBe(1);
+  // Conditional jobs must succeed when selected, skip when unselected, and reject invalid flags.
+  for (const [resultField, flagField] of [
+    ["PROGRAMS", "ANY_PROGRAM"],
+    ["BROWSER_PARALLEL", "BROWSER_OR_GIT"],
+    ["BROWSER_WEBKIT", "LIBC_OR_BROWSER"],
+    ["RELAY_SERVER", "RELAY_SERVER_SELECTED"],
+  ] as const) {
+    for (const bad of ["failure", "skipped", "cancelled", ""])
+      expect(runGate({ [resultField]: bad }), `${flagField}=true ${resultField}=${bad}`).toBe(1);
+    for (const bad of ["success", "failure", "cancelled", ""])
       expect(
-        Bun.spawnSync(gateCommand, { env: { ...process.env, ...passing, [field]: bad } }).exitCode,
+        runGate({ ...allSkippedJobs, [resultField]: bad }, allFalseFlags),
+        `${flagField}=false ${resultField}=${bad}`,
       ).toBe(1);
+    for (const badFlag of ["", "maybe"])
+      expect(runGate({ [flagField]: badFlag }), `${flagField}=${badFlag}`).toBe(1);
+  }
+  // Single-owner selection lives only in artifacts.
+  expect(artifactSteps.filter((step) => step.uses === "dorny/paths-filter@v3")).toHaveLength(1);
+  for (const [label, steps] of [
+    ["core", coreSteps],
+    ["programs", programsSteps],
+    ["browser-parallel", browserParallelSteps],
+    ["browser-webkit", browserWebkitSteps],
+    ["relay-server", serverSteps],
+    ["gate", gateSteps],
+    ["publish-report", publishReportSteps],
+  ] as const) {
+    expect(
+      steps.filter((step) => step.uses === "dorny/paths-filter@v3"),
+      label,
+    ).toHaveLength(0);
+  }
   expect(coreSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
-  expect(browserSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
-  expect(gateSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
-  expect(paths?.["continue-on-error"]).toBe(true);
-  expect(browserPaths?.["continue-on-error"]).toBe(true);
-  expect(coreSteps.indexOf(record(paths))).toBeLessThan(coreSteps.indexOf(record(select)));
-  expect(browserSteps.indexOf(record(browserPaths))).toBeLessThan(
-    browserSteps.indexOf(record(browserSelect)),
+  expect(programsSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
+  expect(browserParallelSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(
+    1,
   );
-  expect(browserFilters).toEqual({ browser: filters.browser, libc: filters.libc });
+  expect(browserWebkitSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
+  expect(serverSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
+  expect(gateSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
+  expect(publishReportSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
+  expect(paths?.["continue-on-error"]).toBe(true);
+  expect(artifactSteps.indexOf(record(paths))).toBeLessThan(artifactSteps.indexOf(record(select)));
+  expect(Array.isArray(filters.git_browser)).toBe(true);
+  // Every artifacts output maps to its matching producer expression, is emitted, and is checked by gate.
+  const rawWorkflow = readFileSync(
+    new URL("../../../.github/workflows/ci.yml", import.meta.url),
+    "utf8",
+  );
+  const artifactOutputs = record(sharedArtifacts.outputs);
+  const declaredOutputs = new Set(Object.keys(artifactOutputs));
+  const explicitOutputs: Record<string, string> = {
+    paths_outcome: "${{ steps.paths.outcome }}",
+    network_built: "${{ steps.network-artifact.outputs.cache-hit != 'true' }}",
+  };
+  for (const [name, expr] of Object.entries(artifactOutputs)) {
+    expect(expr, name).toBe(explicitOutputs[name] ?? `\${{ steps.select.outputs.${name} }}`);
+  }
+  const referencedOutputs = new Set(
+    Array.from(rawWorkflow.matchAll(/needs\.artifacts\.outputs\.([a-z0-9_]+)/g), (m) => m[1]!),
+  );
+  expect(Array.from(referencedOutputs).filter((name) => !declaredOutputs.has(name))).toEqual([]);
+  expect(Array.from(declaredOutputs).filter((name) => !referencedOutputs.has(name))).toEqual([]);
+  const gateEnvOutputs = new Set(
+    Object.values(record(gateCheck?.env))
+      .map((value) => String(value).match(/needs\.artifacts\.outputs\.([a-z0-9_]+)/)?.[1])
+      .filter((name): name is string => Boolean(name)),
+  );
+  expect(Array.from(declaredOutputs).filter((name) => !gateEnvOutputs.has(name))).toEqual([]);
+  const emittedOutputs = new Set(
+    Array.from(String(select?.run).matchAll(/echo "([a-z0-9_]+)=/g), (m) => m[1]!),
+  );
+  expect(
+    Array.from(declaredOutputs).filter(
+      (name) => name !== "paths_outcome" && name !== "network_built" && !emittedOutputs.has(name),
+    ),
+  ).toEqual([]);
+  for (const value of Object.values(record(select?.env))) {
+    const match = String(value).match(/steps\.paths\.outputs\.([a-z0-9_]+)/);
+    if (match) expect(filters[match[1]!], match[1]!).toBeDefined();
+  }
+});
+
+test("Git's Chromium backend-loading check runs in browser-parallel only for Git or runtime changes", () => {
+  const patterns = filters.git_browser as string[];
+  const gitSelected = (path: string) => patterns.some((pattern) => new Glob(pattern).match(path));
+  for (const path of [
+    "packages/git/src/git.ts",
+    "packages/git/scripts/test-git-six-browser.ts",
+    "packages/git/tests/browser/api.ts",
+    "packages/git/package.json",
+  ])
+    expect(gitSelected(path), path).toBe(true);
+  expect(gitSelected("packages/git/docs/git-local.md")).toBe(false);
+  expect(gitSelected("packages/grep/src/index.ts")).toBe(false);
+  // Playwright and shared runtime preparation run unconditionally inside each gated browser shard.
+  for (const [label, steps] of [
+    ["browser-parallel", browserParallelSteps],
+    ["browser-webkit", browserWebkitSteps],
+  ] as const) {
+    const named = (name: string) => steps.find((step) => step.name === name);
+    const playwrightSteps = [record(named("Resolve the Playwright browser cache key"))].concat(
+      steps.filter((step) => isRecord(step.with) && step.with.path === "~/.cache/ms-playwright"),
+      steps.filter((step) => step.uses === "./.github/actions/ubuntu-main-archive"),
+      [record(named("Install Playwright browsers and system dependencies"))],
+    );
+    expect(playwrightSteps, label).toHaveLength(4);
+    for (const step of playwrightSteps)
+      expect(step.if, `${label}: ${String(step.name ?? step.uses)}`).toBeUndefined();
+    expect(steps.map((step) => step.run).filter(Boolean), label).toContain(
+      "bun run prepare:package",
+    );
+  }
+  // Git-only changes run only browser-parallel and never select the SDK, Wasmtime or compiled fixtures.
+  const libcOrBrowser = "needs.artifacts.outputs.libc_or_browser == 'true'";
+  const fixturePredicates: Record<string, string> = {
+    sdk: "needs.artifacts.outputs.need_browser_wasi_sdk == 'true'",
+    "Install pinned wasi-sdk 34":
+      "needs.artifacts.outputs.need_browser_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'",
+    wasmtime: libcOrBrowser,
+    "Add cached Wasmtime to PATH": libcOrBrowser,
+    "group-fixture": libcOrBrowser,
+    "gpu-fixture": libcOrBrowser,
+    "Test the wasm32 source sentinel with the pinned SDK": libcOrBrowser,
+    "Build the memory group fixture once": `${libcOrBrowser} && steps.group-fixture.outputs.cache-hit != 'true'`,
+    "Verify the memory group fixture": libcOrBrowser,
+    "Build the compiled GPU guest once": `${libcOrBrowser} && steps.gpu-fixture.outputs.cache-hit != 'true'`,
+    "Verify the compiled GPU guest": libcOrBrowser,
+    "Test the compiled GPU fixture without rebuilding it": libcOrBrowser,
+  };
+  for (const [key, predicate] of Object.entries(fixturePredicates)) {
+    const matches = browserWebkitSteps.filter((step) => step.name === key || step.id === key);
+    expect(matches, key).toHaveLength(1);
+    expect(matches[0]?.if, key).toBe(predicate);
+  }
+  expect(
+    browserWebkitSteps.find((step) => step.uses === "./.github/actions/setup-wasmtime")?.if,
+  ).toBe(`${libcOrBrowser} && steps.wasmtime.outputs.cache-hit != 'true'`);
+  const parallelNamed = (name: string) => browserParallelSteps.find((step) => step.name === name);
+  const install = browserParallelSteps.indexOf(
+    record(parallelNamed("Install Playwright browsers and system dependencies")),
+  );
+  const check = browserParallelSteps.indexOf(
+    record(parallelNamed("Check Git's lazy backend loading in Chromium")),
+  );
+  expect(check).toBeGreaterThan(install);
+  expect(browserParallelSteps[check]?.if).toBe("needs.artifacts.outputs.git_browser == 'true'");
+  expect(
+    browserWebkitSteps.find((step) => step.name === "Check Git's lazy backend loading in Chromium"),
+  ).toBeUndefined();
+  // Building the bundles is enough; release notices are not part of this check.
+  expect(String(browserParallelSteps[check]?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/git build",
+    "bun run --cwd packages/git test:browser:api",
+  ]);
+});
+
+function runCentralSelect(env: Record<string, string>): Record<string, string> {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-ci-select-"));
+  const out = join(scratch, "output");
+  try {
+    const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(select?.run)], {
+      env: {
+        ...process.env,
+        GITHUB_OUTPUT: out,
+        EVENT_NAME: "pull_request",
+        PATHS_OUTCOME: "success",
+        P_RELAY: "false",
+        P_RELAY_SERVER: "false",
+        P_NETWORK: "false",
+        P_BROWSER: "false",
+        P_LIBC: "false",
+        P_GIT_BROWSER: "false",
+        P_PROGRAMS: "false",
+        P_COREUTILS: "false",
+        P_CHECKSUMS: "false",
+        P_SED: "false",
+        P_FINDUTILS: "false",
+        P_SEARCH: "false",
+        P_DIFFUTILS: "false",
+        P_GH: "false",
+        P_JQ: "false",
+        P_CURL: "false",
+        P_AWK: "false",
+        P_TAR: "false",
+        P_PROCPS: "false",
+        ...env,
+      },
+    });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    return Object.fromEntries(
+      readFileSync(out, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => line.split("=")),
+    );
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+test("browser shard selection runs browser-webkit for libc-only, browser-parallel for Git-only, and both for browser changes", () => {
+  const docsOnly = runCentralSelect({});
+  expect({
+    browser: docsOnly.browser,
+    git_browser: docsOnly.git_browser,
+    libc: docsOnly.libc,
+    libc_or_browser: docsOnly.libc_or_browser,
+    browser_or_git: docsOnly.browser_or_git,
+    need_browser_wasi_sdk: docsOnly.need_browser_wasi_sdk,
+  }).toEqual({
+    browser: "false",
+    git_browser: "false",
+    libc: "false",
+    libc_or_browser: "false",
+    browser_or_git: "false",
+    need_browser_wasi_sdk: "false",
+  });
+  // The libc gate runs its fixture in all three engines, so browser-webkit runs and browser-parallel skips.
+  const libcOnly = runCentralSelect({ P_LIBC: "true" });
+  expect({
+    browser: libcOnly.browser,
+    git_browser: libcOnly.git_browser,
+    libc: libcOnly.libc,
+    libc_or_browser: libcOnly.libc_or_browser,
+    browser_or_git: libcOnly.browser_or_git,
+    need_browser_wasi_sdk: libcOnly.need_browser_wasi_sdk,
+  }).toEqual({
+    browser: "false",
+    git_browser: "false",
+    libc: "true",
+    libc_or_browser: "true",
+    browser_or_git: "false",
+    need_browser_wasi_sdk: "true",
+  });
+  const gitOnly = runCentralSelect({ P_GIT_BROWSER: "true" });
+  expect({
+    browser: gitOnly.browser,
+    git_browser: gitOnly.git_browser,
+    libc: gitOnly.libc,
+    libc_or_browser: gitOnly.libc_or_browser,
+    browser_or_git: gitOnly.browser_or_git,
+    need_browser_wasi_sdk: gitOnly.need_browser_wasi_sdk,
+  }).toEqual({
+    browser: "false",
+    git_browser: "true",
+    libc: "false",
+    libc_or_browser: "false",
+    browser_or_git: "true",
+    need_browser_wasi_sdk: "false",
+  });
+  const browserOnly = runCentralSelect({ P_BROWSER: "true" });
+  expect(browserOnly.git_browser).toBe("true");
+  expect(browserOnly.browser_or_git).toBe("true");
+  expect(browserOnly.libc_or_browser).toBe("true");
 });
 
 test("selection step resolves path filters, workflow dispatch and filter-failure fallbacks", () => {
-  const runSelect = (env: Record<string, string>) => {
-    const scratch = mkdtempSync(join(tmpdir(), "waffle-ci-select-"));
-    const out = join(scratch, "output");
-    try {
-      const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(select?.run)], {
-        env: {
-          ...process.env,
-          GITHUB_OUTPUT: out,
-          EVENT_NAME: "pull_request",
-          PATHS_OUTCOME: "success",
-          P_NETWORK: "false",
-          P_BROWSER: "false",
-          P_LIBC: "false",
-          P_PROGRAMS: "false",
-          P_COREUTILS: "false",
-          P_CHECKSUMS: "false",
-          P_SED: "false",
-          P_FINDUTILS: "false",
-          P_SEARCH: "false",
-          P_DIFFUTILS: "false",
-          P_GH: "false",
-          P_JQ: "false",
-          P_CURL: "false",
-          P_AWK: "false",
-          P_TAR: "false",
-          P_PROCPS: "false",
-          ...env,
-        },
-      });
-      expect(result.exitCode, result.stderr.toString()).toBe(0);
-      return Object.fromEntries(
-        readFileSync(out, "utf8")
-          .trim()
-          .split("\n")
-          .map((line) => line.split("=")),
-      );
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
-    }
-  };
-
-  const docsOnly = runSelect({});
+  const docsOnly = runCentralSelect({});
+  expect(docsOnly.selection_valid).toBe("true");
+  expect(docsOnly.relay).toBe("false");
+  expect(docsOnly.relay_server).toBe("false");
+  expect(docsOnly.any_program).toBe("false");
   expect(docsOnly.browser).toBe("false");
   expect(docsOnly.libc_or_browser).toBe("false");
+  expect(docsOnly.browser_or_git).toBe("false");
   expect(docsOnly.need_wasi_sdk).toBe("false");
   expect(docsOnly.need_rust_wasip1).toBe("false");
 
-  const echoOnly = runSelect({ P_COREUTILS: "true" });
+  const echoOnly = runCentralSelect({ P_COREUTILS: "true" });
+  expect(echoOnly.any_program).toBe("true");
   expect(echoOnly.coreutils).toBe("true");
   expect(echoOnly.findutils).toBe("false");
   expect(echoOnly.xargs_or_echo).toBe("true");
   expect(echoOnly.need_wasi_sdk).toBe("true");
   expect(echoOnly.need_rust_wasip1).toBe("true");
   expect(echoOnly.browser).toBe("false");
+  expect(echoOnly.browser_or_git).toBe("false");
+  expect(echoOnly.relay_server).toBe("false");
 
-  const searchOnly = runSelect({ P_SEARCH: "true" });
+  const searchOnly = runCentralSelect({ P_SEARCH: "true" });
+  expect(searchOnly.any_program).toBe("true");
   expect(searchOnly.search).toBe("true");
   expect(searchOnly.need_wasi_sdk).toBe("true");
   expect(searchOnly.need_wasi_libc).toBe("true");
   expect(searchOnly.need_rust_wasip1).toBe("true");
   expect(searchOnly.need_optimizer).toBe("true");
 
-  const sedOnly = runSelect({ P_SED: "true" });
+  const sedOnly = runCentralSelect({ P_SED: "true" });
+  expect(sedOnly.any_program).toBe("true");
   expect(sedOnly.sed).toBe("true");
   expect(sedOnly.need_wasi_sdk).toBe("true");
   expect(sedOnly.need_wasi_libc).toBe("true");
   expect(sedOnly.need_rust_wasip1).toBe("true");
   expect(sedOnly.need_optimizer).toBe("true");
-  expect(sedOnly.need_wasmtime).toBe("false");
 
-  const jqOnly = runSelect({ P_JQ: "true" });
+  const jqOnly = runCentralSelect({ P_JQ: "true" });
+  expect(jqOnly.any_program).toBe("true");
   expect(jqOnly.jq).toBe("true");
   expect(jqOnly.need_wasi_sdk).toBe("true");
   expect(jqOnly.need_wasi_libc).toBe("true");
-  expect(jqOnly.need_wasmtime).toBe("false");
   expect(jqOnly.need_optimizer).toBe("true");
   expect(jqOnly.need_rust_wasip1).toBe("false");
 
-  const browserOnly = runSelect({ P_BROWSER: "true" });
+  const ghOnly = runCentralSelect({ P_GH: "true" });
+  expect(ghOnly.any_program).toBe("true");
+  expect(ghOnly.need_wasi_sdk).toBe("false");
+  expect(ghOnly.need_optimizer).toBe("false");
+  expect(ghOnly.need_rust_wasip1).toBe("false");
+  expect(ghOnly.browser_or_git).toBe("false");
+  expect(ghOnly.relay_server).toBe("false");
+
+  const browserOnly = runCentralSelect({ P_BROWSER: "true" });
   expect(browserOnly.browser).toBe("true");
   expect(browserOnly.libc).toBe("false");
   expect(browserOnly.libc_or_browser).toBe("true");
+  expect(browserOnly.browser_or_git).toBe("true");
+  expect(browserOnly.any_program).toBe("false");
   expect(browserOnly.need_wasi_sdk).toBe("false");
-  expect(browserOnly.need_wasmtime).toBe("false");
+  expect(browserOnly.need_browser_wasi_sdk).toBe("true");
+
+  const relayOnly = runCentralSelect({ P_RELAY: "true", P_RELAY_SERVER: "true" });
+  expect(relayOnly.relay).toBe("true");
+  expect(relayOnly.relay_server).toBe("true");
+  expect(relayOnly.any_program).toBe("false");
+  expect(relayOnly.browser_or_git).toBe("false");
+
+  // Missing or empty filter outputs fail closed instead of silently skipping checks.
+  expect(runCentralSelect({ P_COREUTILS: "" }).any_program).toBe("true");
+  expect(runCentralSelect({ P_RELAY_SERVER: "" }).relay_server).toBe("true");
+  expect(runCentralSelect({ P_GIT_BROWSER: "" }).browser_or_git).toBe("true");
 
   const fallbacks: readonly Record<string, string>[] = [
     { EVENT_NAME: "workflow_dispatch" },
     { PATHS_OUTCOME: "failure" },
   ];
   for (const fallbackEnv of fallbacks) {
-    const all = runSelect(fallbackEnv);
+    const all = runCentralSelect(fallbackEnv);
     for (const key of [
+      "selection_valid",
+      "relay",
+      "relay_server",
       "network",
       "browser",
       "libc",
+      "git_browser",
       "libc_or_browser",
+      "browser_or_git",
+      "need_browser_wasi_sdk",
+      "any_program",
       "programs",
       "coreutils",
       "checksums",
       "sed",
       "findutils",
+      "search",
       "xargs_or_echo",
       "diffutils",
       "gh",
@@ -218,9 +622,29 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
     true,
   );
+  expect(selected("libc", "packages/waffle/patches/wasi-libc/signals.patch")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/signal-guest.c")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/signal-libc.test.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/signal-libc-runtime.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/signal-libc-browser-runner.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/wasi-command-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-rust.rs")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/libc-sjlj.c")).toBe(true);
+  const fixturesCache = browserWebkitSteps.find((step) => step.id === "fixtures");
+  const fixturesKey = String(record(fixturesCache?.with).key);
+  for (const input of [
+    "packages/waffle/tests/fixtures/libc-process.c",
+    "packages/waffle/tests/fixtures/libc-cloexec-stock.c",
+    "packages/waffle/tests/fixtures/libc-posix-wiring.c",
+    "packages/waffle/tests/fixtures/libc-sjlj.c",
+    "packages/waffle/tests/fixtures/libc-fixture.h",
+    "packages/waffle/tests/fixtures/signal-guest.c",
+    "packages/waffle/tests/fixtures/abort-guest.c",
+    "packages/waffle/tests/signal-libc-runtime.ts",
+  ]) {
+    expect(fixturesKey, input).toContain(input);
+  }
 });
 
 for (const name of ["browser", "libc"]) {
@@ -250,64 +674,41 @@ for (const name of ["browser", "libc"]) {
       "site/package.json",
       "site/bun.lock",
       "tooling/ci-paths.test.ts",
-      "knip.config.ts",
+      "knip.jsonc",
       ".oxlintrc.json",
+      ".standards.json",
     ])
       expect(selected(name, path), path).toBe(false);
   });
 }
 
-test("browser relay inputs select the normal gate and native prebuild runs before relay and browser checks", () => {
+test("relay consumers download one executable fixture before their gates", () => {
   for (const path of [
     "packages/waffle/tests/network-relay-browser-runner.ts",
     "packages/waffle/tests/network-relay-worker.ts",
     "packages/waffle/tests/fixtures/preview1-relay.wat",
     "packages/waffle-relay/src/tcp-client.ts",
-    "packages/waffle-relay/src/node-webtransport.ts",
     "packages/waffle-relay/package.json",
-    "packages/waffle-relay/scripts/prepare-native.ts",
-    "packages/waffle-relay/tests/prepare-native.test.ts",
+    "packages/waffle-relay/server/src/main.rs",
+    "packages/waffle-relay/conformance/launcher.ts",
+    "packages/waffle-relay/scripts/build-server.ts",
   ])
     expect(selected("browser", path), path).toBe(true);
-  const install = coreSteps.findIndex(
-    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
-  );
-  const cache = coreSteps.findIndex(
-    (step) => step.name === "Cache standard native relay prebuild downloads",
-  );
-  const prepare = coreSteps.findIndex(
-    (step) => step.run === "bun packages/waffle-relay/scripts/prepare-native.ts",
-  );
-  const relay = coreSteps.findIndex((step) => step.run === "bun run relay:check");
-  expect(install).toBeGreaterThanOrEqual(0);
-  expect(cache).toBeGreaterThan(install);
-  expect(prepare).toBeGreaterThan(cache);
-  expect(prepare).toBeLessThan(relay);
-  expect(coreSteps[cache]?.uses).toBe("actions/cache@v4");
-  expect(record(coreSteps[cache]?.with).path).toBe("~/.npm/_prebuilds");
-  const key = String(record(coreSteps[cache]?.with).key);
-  expect(key).toContain("${{ runner.os }}-${{ runner.arch }}");
-  expect(key).toContain("bun.lock");
-  expect(key).toContain("src/webtransport-integrity.ts");
-  expect(record(coreSteps[cache]?.with)["restore-keys"]).toBeUndefined();
-
-  const browserInstall = browserSteps.findIndex(
-    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
-  );
-  const browserCache = browserSteps.findIndex(
-    (step) => step.name === "Restore standard native relay prebuild downloads",
-  );
-  const browserPrepare = browserSteps.findIndex(
-    (step) => step.run === "bun packages/waffle-relay/scripts/prepare-native.ts",
-  );
-  const browser = browserSteps.findIndex((step) =>
-    String(step.run ?? "").startsWith("bun run test:browser "),
-  );
-  expect(browserInstall).toBeGreaterThanOrEqual(0);
-  expect(browserCache).toBeGreaterThan(browserInstall);
-  expect(browserPrepare).toBeGreaterThan(browserCache);
-  expect(browserPrepare).toBeLessThan(browser);
-  expect(record(browserSteps[browserCache]?.with).key).toBe(key);
+  for (const [job, steps, command] of [
+    [core, coreSteps, "bun run relay:check"],
+    [browserParallelJob, browserParallelSteps, "bun run test:browser"],
+    [browserWebkitJob, browserWebkitSteps, "bun run test:browser"],
+  ] as const) {
+    expect(job.needs).toBe("artifacts");
+    const downloaded = steps.findIndex((step) => step.name === "Install native relay fixture");
+    const executable = steps.findIndex((step) => step.name === "Make the relay fixture executable");
+    const gate = steps.findIndex((step) => String(step.run ?? "").startsWith(command));
+    expect(downloaded).toBeGreaterThanOrEqual(0);
+    expect(record(steps[downloaded]?.with).name).toBe("waffle-relay-x86_64-linux-musl");
+    expect(executable).toBeGreaterThan(downloaded);
+    expect(String(steps[executable]?.run)).toContain("WAFFLE_RELAY_SERVER_BIN=$binary");
+    expect(gate).toBeGreaterThan(executable);
+  }
 });
 
 const consumerFilters = [
@@ -535,33 +936,62 @@ test("reusable threads-fixture workflow keeps its standalone producer contract",
   );
 });
 
-const browserProtocolPath = "${{ runner.temp }}/waffle-browser-protocol.log";
+const parallelProtocolPath = "${{ runner.temp }}/waffle-browser-parallel-protocol.log";
+const webkitProtocolPath = "${{ runner.temp }}/waffle-browser-webkit-protocol.log";
 
-test("browser runs the complete suite once and retains evidence", () => {
-  const browserTest = browserSteps.find(
+test("browser shards partition the complete matrix into parallel and serial groups and retain distinct evidence", () => {
+  const parallelTest = browserParallelSteps.find(
     (step) =>
-      step.run === 'bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-protocol.log"',
+      step.run ===
+      'bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-parallel-protocol.log"',
   );
-  expect(browserTest?.id).toBe("browser-tests");
-  expect(browserTest?.if).toBe("steps.select.outputs.browser == 'true'");
-  expect(browserTest?.shell).toBe("bash");
-  expect(browserTest?.["continue-on-error"]).toBeUndefined();
-  expect(record(browserTest?.env).DEBUG).toBeUndefined();
-  expect(record(browserTest?.env).WAFFLE_BROWSER_GROUP).toBeUndefined();
-  expect(record(browserTest?.env).GPU_FIXTURE_DIR).toBe("${{ runner.temp }}/gpu-fixture");
-  expect(record(browserTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
+  expect(parallelTest?.id).toBe("browser-tests");
+  expect(parallelTest?.if).toBe("needs.artifacts.outputs.browser == 'true'");
+  expect(parallelTest?.shell).toBe("bash");
+  expect(parallelTest?.["continue-on-error"]).toBeUndefined();
+  expect(record(parallelTest?.env).DEBUG).toBeUndefined();
+  expect(record(parallelTest?.env).WAFFLE_BROWSER_GROUP).toBe("parallel");
+  expect(record(parallelTest?.env).GPU_FIXTURE_DIR).toBe("${{ runner.temp }}/gpu-fixture");
+  expect(record(parallelTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
     "${{ runner.temp }}/memory-group-fixture",
   );
-  expect(record(browserTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture");
-  const result = "${{ runner.temp }}/browser-controls-results.json";
-  expect(record(browserTest?.env).BROWSER_CONTROLS_RESULT).toBe(result);
+  expect(record(parallelTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture");
+  const parallelUpload = artifactStep(browserParallelSteps, parallelProtocolPath);
+  expect(parallelUpload.if).toBe("failure() && needs.artifacts.outputs.browser == 'true'");
+  expect(record(parallelUpload.with).name).toBe(
+    "browser-protocol-parallel-${{ github.run_id }}-${{ github.run_attempt }}",
+  );
 
-  const controlsUpload = artifactStep(browserSteps, `${result}*`);
-  const protocolUpload = artifactStep(browserSteps, browserProtocolPath);
-  expect(controlsUpload.if).toBe("always() && steps.select.outputs.browser == 'true'");
+  const webkitTest = browserWebkitSteps.find(
+    (step) =>
+      step.run ===
+      'bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-webkit-protocol.log"',
+  );
+  expect(webkitTest?.id).toBe("browser-tests");
+  expect(webkitTest?.if).toBe("needs.artifacts.outputs.browser == 'true'");
+  expect(webkitTest?.shell).toBe("bash");
+  expect(webkitTest?.["continue-on-error"]).toBeUndefined();
+  expect(record(webkitTest?.env).DEBUG).toBeUndefined();
+  expect(record(webkitTest?.env).WAFFLE_BROWSER_GROUP).toBe("serial");
+  expect(record(webkitTest?.env).GPU_FIXTURE_DIR).toBe("${{ runner.temp }}/gpu-fixture");
+  expect(record(webkitTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
+    "${{ runner.temp }}/memory-group-fixture",
+  );
+  expect(record(webkitTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture");
+  const result = "${{ runner.temp }}/browser-controls-results.json";
+  expect(record(webkitTest?.env).BROWSER_CONTROLS_RESULT).toBe(result);
+
+  const controlsUpload = artifactStep(browserWebkitSteps, `${result}*`);
+  const protocolUpload = artifactStep(browserWebkitSteps, webkitProtocolPath);
+  expect(controlsUpload.if).toBe("always() && needs.artifacts.outputs.browser == 'true'");
   expect(record(controlsUpload.with)["if-no-files-found"]).toBe("warn");
-  expect(protocolUpload.if).toBe("failure() && steps.select.outputs.browser == 'true'");
-  expect(browserSteps.indexOf(controlsUpload)).toBeLessThan(browserSteps.indexOf(protocolUpload));
+  expect(protocolUpload.if).toBe("failure() && needs.artifacts.outputs.browser == 'true'");
+  expect(record(protocolUpload.with).name).toBe(
+    "browser-protocol-webkit-${{ github.run_id }}-${{ github.run_attempt }}",
+  );
+  expect(browserWebkitSteps.indexOf(controlsUpload)).toBeLessThan(
+    browserWebkitSteps.indexOf(protocolUpload),
+  );
 });
 
 test("site runs independently before network preparation and blocks Complete CI gate on failure", () => {
@@ -570,31 +1000,31 @@ test("site runs independently before network preparation and blocks Complete CI 
     "bun install --frozen-lockfile",
     "bun run build",
     "bun run typecheck",
+    "bun run test",
   ]);
-  const [install, build, typecheck] = site;
+  const [install, build, typecheck, siteTest] = site;
   expect(install?.if).toBeUndefined();
   expect(build?.if).toBe("steps.site-install.outcome == 'success'");
   expect(typecheck?.if).toBe("steps.site-install.outcome == 'success'");
+  expect(siteTest?.if).toBe("steps.site-install.outcome == 'success'");
   const networkCache = coreSteps.findIndex((step) => step.id === "network-artifact");
   for (const step of site) {
     expect(step["continue-on-error"]).toBe(true);
     expect(coreSteps.indexOf(step)).toBeLessThan(networkCache);
   }
-  const finalGate = coreSteps.find(
-    (step) => step.name === "Require successful change detection and site checks",
-  );
+  const finalGate = coreSteps.find((step) => step.name === "Require successful site checks");
   expect(finalGate?.if).toBe(
     "${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}",
   );
   const env = {
     ...process.env,
-    PATHS_RESULT: "success",
     SITE_BUILD: "success",
     SITE_TYPECHECK: "success",
+    SITE_TEST: "success",
   };
   const command = ["bash", "-eo", "pipefail", "-c", String(finalGate?.run)];
   expect(Bun.spawnSync(command, { env }).exitCode).toBe(0);
-  for (const field of ["PATHS_RESULT", "SITE_BUILD", "SITE_TYPECHECK"])
+  for (const field of ["SITE_BUILD", "SITE_TYPECHECK", "SITE_TEST"])
     for (const bad of ["failure", "skipped", "cancelled", ""])
       expect(Bun.spawnSync(command, { env: { ...env, [field]: bad } }).exitCode).toBe(1);
 });
@@ -617,9 +1047,6 @@ test("Bun cache, network verification, workspace install and package checks run 
   const install = coreSteps.findIndex(
     (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
   );
-  const native = coreSteps.findIndex(
-    (step) => step.run === "bun packages/waffle-relay/scripts/prepare-native.ts",
-  );
   const prepare = coreSteps.findIndex((step) => step.run === "bun run prepare:package");
   const adapter = coreSteps.findIndex(
     (step) => step.run === "bun run --cwd packages/git/node_modules/bun-wasm prepare",
@@ -630,30 +1057,63 @@ test("Bun cache, network verification, workspace install and package checks run 
   const allocRef = coreSteps.findIndex(
     (step) => step.run === "bun packages/waffle/tooling/prepare-allocation-reference.ts",
   );
-  const tests = coreSteps.findIndex((step) => step.run === packageTestsCommand);
+  const tests = coreSteps.findIndex((step) => step.name === packageTestsStepName);
   const smoke = coreSteps.find((step) => step.run === "bun run pack:check");
 
   expect(networkCache).toBeGreaterThan(coreSteps.indexOf(bunCaches[0]!));
   expect(verify).toBeGreaterThan(networkCache);
   expect(install).toBeGreaterThan(verify);
-  expect(native).toBeGreaterThan(install);
-  expect(prepare).toBeGreaterThan(native);
+  expect(prepare).toBeGreaterThan(install);
   expect(adapter).toBeGreaterThan(prepare);
   expect(quality).toBeGreaterThan(adapter);
   expect(allocRef).toBeGreaterThan(quality);
   expect(tests).toBeGreaterThan(allocRef);
   expect(record(smoke?.env).TMPDIR).toBe("${{ runner.temp }}");
-  expect(coreSteps.filter((step) => step.run === packageTestsCommand)).toHaveLength(1);
+  expect(coreSteps.filter((step) => step.name === packageTestsStepName)).toHaveLength(1);
+  expect(String(coreSteps[tests]?.run)).toContain("args=(./tests --parallel=4)");
+  expect(String(coreSteps[tests]?.run)).toContain(
+    "bun packages/waffle/tooling/test-stall/reporter.ts",
+  );
+  expect(String(coreSteps[tests]?.run)).toContain("&& bun run test:ci");
   expect(
     coreSteps.filter((step) =>
       String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
     ),
-  ).toHaveLength(1);
+  ).toHaveLength(0);
+  // Programs job restores the Bun cache read-only and bootstraps the workspace independently.
+  const programsBunRestore = programsSteps.filter(
+    (step) =>
+      step.uses === "actions/cache/restore@v4" && record(step.with).path === "~/.bun/install/cache",
+  );
+  expect(programsBunRestore).toHaveLength(1);
+  expect(
+    programsSteps.filter(
+      (step) =>
+        step.uses === "actions/cache@v4" && record(step.with).path === "~/.bun/install/cache",
+    ),
+  ).toHaveLength(0);
+  const programsNetwork = programsSteps.findIndex((step) => step.id === "network-artifact");
+  const programsVerify = programsSteps.findIndex((step) =>
+    String(step.run ?? "").includes(
+      "bun run --cwd packages/waffle tooling/build-network.ts --verify",
+    ),
+  );
+  const programsInstall = programsSteps.findIndex(
+    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
+  );
+  const programsPrepare = programsSteps.findIndex((step) => step.run === "bun run prepare:package");
+  const programsAdapter = programsSteps.findIndex(
+    (step) => step.run === "bun run --cwd packages/git/node_modules/bun-wasm prepare",
+  );
+  expect(programsVerify).toBeGreaterThan(programsNetwork);
+  expect(programsInstall).toBeGreaterThan(programsVerify);
+  expect(programsPrepare).toBeGreaterThan(programsInstall);
+  expect(programsAdapter).toBeGreaterThan(programsPrepare);
 
   const manifest = record(
     JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")),
   );
-  expect(record(manifest.scripts).test).toBe("bun test ./tests");
+  expect(record(manifest.scripts).test).toBe("bun scripts/test-unit.ts");
   expect(record(manifest.scripts)["test:ci"]).toBe("bun test ./tooling/ci-paths.test.ts");
   const allocSource = readFileSync(
     new URL("./prepare-allocation-reference.ts", import.meta.url),
@@ -693,7 +1153,11 @@ test("network producer shares its exact cache key with release, echo and xargs w
   for (const path of ["docs/network.md", "site/src/pages/index.astro", "site/bun.lock"])
     expect(selected("network", path), path).toBe(false);
 
-  const producer = coreSteps.find((step) => step.id === "network-artifact");
+  const artifactSteps = Array.isArray(sharedArtifacts.steps)
+    ? sharedArtifacts.steps.map(record)
+    : [];
+  const producer = artifactSteps.find((step) => step.id === "network-artifact");
+  expect(producer?.uses).toBe("actions/cache@v4");
   expect(record(producer?.with)["restore-keys"]).toBeUndefined();
   const key = String(record(producer?.with).key);
   expect(key).toContain("network-wasm-v2-");
@@ -706,8 +1170,39 @@ test("network producer shares its exact cache key with release, echo and xargs w
     "network.growth.json",
   ])
     expect(String(record(producer?.with).path)).toContain(artifact);
-  const browserNetwork = browserSteps.find((step) => step.id === "network-artifact");
-  expect(record(browserNetwork?.with).key).toBe(key);
+  expect(
+    artifactSteps.filter((step) =>
+      String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
+    ),
+  ).toHaveLength(1);
+  const networkUpload = artifactSteps.find(
+    (step) =>
+      step.uses === "actions/upload-artifact@v4" &&
+      record(step.with).name === "waffle-network-artifact",
+  );
+  expect(networkUpload).toBeDefined();
+  expect(record(networkUpload?.with).path).toBe(record(producer?.with).path);
+  // Parallel consumers download the shared network artifact and never compile build:network.
+  for (const [label, steps] of [
+    ["core", coreSteps],
+    ["programs", programsSteps],
+    ["browser-parallel", browserParallelSteps],
+    ["browser-webkit", browserWebkitSteps],
+    ["relay-server", serverSteps],
+  ] as const) {
+    const installed = steps.find((step) => step.id === "network-artifact");
+    expect(installed?.uses, label).toBe("actions/download-artifact@v4");
+    expect(record(installed?.with), label).toEqual({
+      name: "waffle-network-artifact",
+      path: "packages/waffle/browser/net",
+    });
+    expect(
+      steps.filter((step) =>
+        String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
+      ),
+      label,
+    ).toHaveLength(0);
+  }
 
   const rustTest = coreSteps.find(
     (step) => step.name === "Rust native, state and actual WASM tests",
@@ -767,19 +1262,19 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   for (const path of ["docs/development.md", "site/src/pages/index.astro", "site/bun.lock"])
     expect(selected("programs", path), path).toBe(false);
 
-  const optimizer = coreSteps.findIndex(
+  const optimizer = programsSteps.findIndex(
     (step) => step.uses === "./.github/actions/program-optimizer",
   );
-  const sdk = coreSteps.findIndex((step) => step.id === "sdk");
-  const archiveFixtures = coreSteps.findIndex(
+  const sdk = programsSteps.findIndex((step) => step.id === "sdk");
+  const archiveFixtures = programsSteps.findIndex(
     (step) => step.uses === "./.github/actions/program-source-archive-fixtures",
   );
-  const archiveTests = coreSteps.findIndex((step) =>
+  const archiveTests = programsSteps.findIndex((step) =>
     String(step.run).includes("bun run programs:tools"),
   );
-  expect(coreSteps[archiveFixtures]?.if).toBe("steps.select.outputs.programs == 'true'");
+  expect(programsSteps[archiveFixtures]?.if).toBe("needs.artifacts.outputs.programs == 'true'");
   expect(archiveTests).toBeGreaterThan(archiveFixtures);
-  const fetchCargo = coreSteps.findIndex(
+  const fetchCargo = programsSteps.findIndex(
     (step) =>
       typeof step.run === "string" && step.run.split(/\r?\n/).includes("cargo fetch --locked"),
   );
@@ -788,9 +1283,9 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   expect(fetchCargo).toBeGreaterThan(optimizer);
   for (const command of [
     "bun run programs:tools",
-    "bun run programs:awk",
-    "bun run programs:diffutils",
-    "bun run programs:jq",
+    "bun run --cwd packages/awk prepare:package",
+    "bun run --cwd packages/diffutils prepare:package",
+    "bun run --cwd packages/jq prepare:package",
     "bun run --cwd packages/findutils build:find",
     "bun run --cwd packages/findutils build:xargs",
     "bun run --cwd packages/coreutils build:echo",
@@ -799,7 +1294,7 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     "bun run --cwd packages/coreutils build:checksums",
     "bun run --cwd packages/coreutils build:remaining",
   ]) {
-    const index = coreSteps.findIndex((step) => String(step.run ?? "").includes(command));
+    const index = programsSteps.findIndex((step) => String(step.run ?? "").includes(command));
     expect(index, command).toBeGreaterThan(optimizer);
   }
   for (const filter of [
@@ -819,13 +1314,15 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   }
 
   // Verify specific leaf contracts: diffutils, jq, awk, tar, gh, procps, curl, checksums
-  const diffutilsOracle = coreSteps.findIndex(
+  const diffutilsOracle = programsSteps.findIndex(
     (step) => step.run === "bun run --cwd packages/diffutils native-oracle",
   );
-  const diffutilsBuild = coreSteps.findIndex((step) => step.name === "Build and test diffutils");
+  const diffutilsBuild = programsSteps.findIndex(
+    (step) => step.name === "Build and test diffutils",
+  );
   expect(diffutilsOracle).toBeGreaterThan(0);
   expect(diffutilsBuild).toBeGreaterThan(diffutilsOracle);
-  expect(record(coreSteps[diffutilsBuild]?.env).GNU_DIFF).toBe(
+  expect(record(programsSteps[diffutilsBuild]?.env).GNU_DIFF).toBe(
     "${{ github.workspace }}/.build/diffutils-native-oracle/diff",
   );
   const { diffutils } = await import("../../diffutils/src/index.ts");
@@ -834,70 +1331,78 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     "/usr/bin/cmp",
   ]);
 
-  const jqStep = coreSteps.find(
+  const jqStep = programsSteps.find(
     (step) => step.name === "Verify pinned jq native oracle and run jq checks",
   );
   expect(String(jqStep?.run)).toContain('test "$(command -v jq)" = "$JQ_NATIVE_DIR/jq"');
   expect(String(jqStep?.run)).toContain('test "$(jq --version)" = "jq-1.8.2"');
-  expect(String(jqStep?.run)).toContain("bun run programs:jq");
+  expect(String(jqStep?.run)).toContain("bun run --cwd packages/jq test:upstream");
+  expect(String(jqStep?.run)).toContain("bun run --cwd packages/jq pack");
   expect(String(jqStep?.run)).not.toContain("apt-get");
 
-  const awkStep = coreSteps.find((step) => step.run === "bun run programs:awk");
+  const awkStep = programsSteps.find((step) => step.name === "Build and qualify only awk");
   expect(record(awkStep?.env).AWK_SCRATCH_ROOT).toBe("${{ runner.temp }}");
+  expect(String(awkStep?.run)).toContain("bun run --cwd packages/awk test:oracle");
+  expect(String(awkStep?.run)).toContain("bun run --cwd packages/awk test:wasi");
 
-  const tarScratch = coreSteps.findIndex((step) => step.name === "Set run-owned tar scratch root");
-  const tarBuild = coreSteps.findIndex((step) => step.name === "Build and verify tar");
+  const tarScratch = programsSteps.findIndex(
+    (step) => step.name === "Set run-owned tar scratch root",
+  );
+  const tarBuild = programsSteps.findIndex((step) => step.name === "Build and verify tar");
   expect(tarScratch).toBeGreaterThan(0);
   expect(tarBuild).toBeGreaterThan(tarScratch);
-  expect(String(coreSteps[tarScratch]?.run)).toContain("TAR_SCRATCH_ROOT=%s");
+  expect(String(programsSteps[tarScratch]?.run)).toContain("TAR_SCRATCH_ROOT=%s");
 
-  const procpsLint = coreSteps.find((step) => step.name === "Lint procps");
-  const procpsFmt = coreSteps.find((step) => step.name === "Check procps formatting");
+  const procpsLint = programsSteps.find((step) => step.name === "Lint procps");
+  const procpsFmt = programsSteps.find((step) => step.name === "Check procps formatting");
   expect(procpsLint?.["working-directory"]).toBe("packages/procps");
   expect(procpsFmt?.["working-directory"]).toBe("packages/procps");
 
-  const curlProvision = coreSteps.findIndex(
+  const curlProvision = programsSteps.findIndex(
     (step) => step.run === "bun packages/curl/scripts/native-oracle.ts provision",
   );
-  const curlRun = coreSteps.findIndex((step) => step.run === "bun run programs:curl");
+  const curlRun = programsSteps.findIndex((step) => step.run === "bun run programs:curl");
   expect(curlProvision).toBeGreaterThan(0);
   expect(curlRun).toBeGreaterThan(curlProvision);
 
-  const findSuite = coreSteps.find((step) => step.name === "Run find WASI suite");
-  const xargsSuite = coreSteps.find((step) => step.name === "Run findutils xargs WASI suite");
+  const findSuite = programsSteps.find((step) => step.name === "Run find WASI suite");
+  const xargsSuite = programsSteps.find((step) => step.name === "Run findutils xargs WASI suite");
   expect(String(findSuite?.run)).toContain("bun run --cwd packages/findutils test:find:wasi");
   for (const suite of [findSuite, xargsSuite]) {
-    expect(suite?.if).toBe("steps.select.outputs.findutils == 'true'");
+    expect(suite?.if).toBe("needs.artifacts.outputs.findutils == 'true'");
     expect(record(suite?.env).WASI_SDK_PATH).toBe("${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux");
     expect(record(suite?.env).WASI_LIBC_SCRATCH_ROOT).toBe("${{ runner.temp }}");
   }
 
-  const libcCache = coreSteps.find((step) => step.id === "wasi-libc-cache");
+  const libcCache = programsSteps.find((step) => step.id === "wasi-libc-cache");
   expect(String(record(libcCache?.with).key)).toContain("wasi-libc-34.0-runner-temp-v1-");
 
-  const rustCache = coreSteps.find((step) => step.id === "shared-rust-cache");
+  const rustCache = programsSteps.find((step) => step.id === "shared-rust-cache");
   expect(String(record(rustCache?.with).key)).toContain("p1-true-thr-false-v1-");
-  const browserRustCache = browserSteps.find((step) => step.id === "browser-rust-cache");
+  const browserRustCache = browserWebkitSteps.find((step) => step.id === "browser-rust-cache");
   expect(String(record(browserRustCache?.with).key)).toContain("p1-false-thr-true-v1-");
+  const parallelRustCache = browserParallelSteps.find((step) => step.id === "browser-rust-cache");
+  expect(parallelRustCache?.uses).toBe("actions/cache/restore@v4");
+  expect(record(parallelRustCache?.with).key).toBe(record(browserRustCache?.with).key);
 
-  const echoArtifact = artifactStep(coreSteps, ".build/echo-artifact");
-  expect(echoArtifact.if).toBe("steps.select.outputs.coreutils == 'true'");
+  const echoArtifact = artifactStep(programsSteps, ".build/echo-artifact");
+  expect(echoArtifact.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
   expect(record(echoArtifact.with).name).toBe(
     "echo-process-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}",
   );
   expect(record(echoArtifact.with)["if-no-files-found"]).toBe("error");
 
-  const checksumOracle = coreSteps.findIndex(
+  const checksumOracle = programsSteps.findIndex(
     (step) =>
       step.run === "node packages/coreutils/scripts/build-native-checksum-oracle.ts --verify-only",
   );
-  const checksumBuild = coreSteps.findIndex(
+  const checksumBuild = programsSteps.findIndex(
     (step) => step.run === "bun run --cwd packages/coreutils build:checksums",
   );
-  const checksumReadback = coreSteps.findIndex(
+  const checksumReadback = programsSteps.findIndex(
     (step) => step.name === "Read back the exact admitted checksum guests",
   );
-  const checksumTest = coreSteps.findIndex(
+  const checksumTest = programsSteps.findIndex(
     (step) => step.run === "bun run --cwd packages/coreutils test:checksums:wasi",
   );
   expect(checksumBuild).toBeGreaterThan(fetchCargo);
@@ -936,6 +1441,15 @@ test("leaf filters stay isolated from unrelated packages", () => {
   expect(selected("jq", "packages/coreutils/src/lib.rs")).toBe(false);
   expect(selected("diffutils", "packages/diffutils/src/index.ts")).toBe(true);
   expect(selected("diffutils", "packages/grep/src/index.ts")).toBe(false);
+  // The pack check reads the shared wasi-libc notice, so every family that packs selects it.
+  for (const group of ["coreutils", "sed", "findutils", "search", "diffutils", "jq", "awk", "tar"])
+    for (const path of ["tools/program-notices.ts", "tools/licenses/wasi-libc/LICENSE.txt"])
+      expect(selected(group, path), `${group} ${path}`).toBe(true);
+  // JavaScript-only families read the packer code but never the wasi-libc notice data.
+  for (const group of ["gh", "curl"]) {
+    expect(selected(group, "tools/program-package.ts"), group).toBe(true);
+    expect(selected(group, "tools/licenses/wasi-libc/LICENSE.txt"), group).toBe(false);
+  }
   expect(selected("checksums", "packages/coreutils/crates/checksums/src/bin/sha256sum.rs")).toBe(
     true,
   );
@@ -968,37 +1482,68 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
   expect(selected("findutils", "tools/program-package.ts")).toBe(true);
   expect(selected("findutils", "tools/program-notices.ts")).toBe(true);
 
-  const step = coreSteps.find((item) => item.name === "Build and qualify grep and ripgrep");
-  expect(step?.if).toBe("steps.select.outputs.search == 'true'");
+  const step = programsSteps.find((item) => item.name === "Build and qualify grep and ripgrep");
+  expect(step?.if).toBe("needs.artifacts.outputs.search == 'true'");
   expect(String(step?.run).trim().split("\n")).toEqual([
     "bun run programs:grep",
-    "bun run --cwd packages/ripgrep build",
+    "node packages/ripgrep/scripts/build-rg.ts --notices",
     "bun run --cwd packages/ripgrep test:wasi",
     "pack_output=$(bun run --cwd packages/ripgrep pack)",
     "printf '%s\\n' \"$pack_output\"",
     'RIPGREP_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/ripgrep/tests/rg-wasi.test.ts',
     "bun test tools/search-wasi.test.ts",
   ]);
+  const ripgrepBuild = programsSteps.find((item) => item.name === "Build ripgrep");
+  expect(ripgrepBuild?.if).toBe(
+    "needs.artifacts.outputs.search == 'true' && steps.ripgrep-staged.outputs.cache-hit != 'true'",
+  );
+  expect(String(ripgrepBuild?.run)).toContain("bun run --cwd packages/ripgrep build");
 
-  const sedStep = coreSteps.find((item) => item.name === "Build and qualify sed");
-  expect(sedStep?.if).toBe("steps.select.outputs.sed == 'true'");
+  const sedStep = programsSteps.find((item) => item.name === "Build and qualify sed");
+  expect(sedStep?.if).toBe("needs.artifacts.outputs.sed == 'true'");
   expect(String(sedStep?.run).trim().split("\n")).toEqual([
-    "bun run --cwd packages/sed prepare:package",
+    "bun run --cwd packages/sed notices",
     "pack_output=$(bun run --cwd packages/sed pack)",
     "printf '%s\\n' \"$pack_output\"",
     'SED_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun run --cwd packages/sed test:wasi',
   ]);
+  const sedBuild = programsSteps.find((item) => item.name === "Build sed");
+  expect(sedBuild?.if).toBe(
+    "needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit != 'true'",
+  );
+  expect(String(sedBuild?.run)).toContain("bun run --cwd packages/sed build");
 
-  const findutilsPackedStep = coreSteps.find(
+  const findutilsPackedStep = programsSteps.find(
     (item) => item.name === "Stage, pack and test findutils packed worker cwd",
   );
-  expect(findutilsPackedStep?.if).toBe("steps.select.outputs.findutils == 'true'");
+  expect(findutilsPackedStep?.if).toBe("needs.artifacts.outputs.findutils == 'true'");
   expect(String(findutilsPackedStep?.run).trim().split("\n")).toEqual([
-    "bun run --cwd packages/findutils prepare:package",
+    "bun run --cwd packages/findutils notices",
     "pack_output=$(bun run --cwd packages/findutils pack)",
     "printf '%s\\n' \"$pack_output\"",
     'FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts',
   ]);
+  for (const [family, flag] of [
+    ["ripgrep", "search"],
+    ["sed", "sed"],
+    ["awk", "awk"],
+    ["diffutils", "diffutils"],
+    ["jq", "jq"],
+    ["tar", "tar"],
+    ["findutils", "findutils"],
+  ] as const) {
+    const restore = programsSteps.find((item) => item.id === `${family}-staged`);
+    expect(restore?.uses, family).toBe("actions/cache/restore@v4");
+    expect(record(restore?.with)["restore-keys"], family).toBeUndefined();
+    const save = programsSteps.find(
+      (item) =>
+        item.uses === "actions/cache/save@v4" &&
+        record(item.with).path === `\${{ runner.temp }}/program-staged/${family}`,
+    );
+    expect(save?.if, family).toBe(
+      `success() && needs.artifacts.outputs.${flag} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
+    );
+  }
 });
 
 test("coreutils builds remaining guests once, packs once, and qualifies packed worker cwd in PR CI", () => {
@@ -1018,55 +1563,105 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
     expect(selected("coreutils", path), path).toBe(true);
   }
 
-  const checksumCache = coreSteps.find((step) => step.id === "checksum-cache");
-  expect(checksumCache?.if).toBe(
-    "steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
+  const stagedKey = programsSteps.find((step) => step.id === "coreutils-staged-key");
+  expect(stagedKey?.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
+  expect(record(stagedKey?.env).WASI_SDK_PATH).toBe(
+    "${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux",
   );
-  const checksumDiscard = coreSteps.findIndex(
+  expect(String(stagedKey?.run ?? "")).toContain(
+    "bun packages/coreutils/scripts/staged-cache-key.ts",
+  );
+  expect(String(stagedKey?.run ?? "")).not.toContain(
+    "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
+  );
+  expect(selected("coreutils", ".cargo/config.toml")).toBe(true);
+  expect(selected("checksums", ".cargo/config.toml")).toBe(true);
+  expect(selected("programs", ".cargo/config.toml")).toBe(true);
+
+  const stagedRestore = programsSteps.find((step) => step.id === "coreutils-staged");
+  expect(stagedRestore?.uses).toBe("actions/cache/restore@v4");
+  expect(stagedRestore?.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
+  expect(record(stagedRestore?.with).path).toBe("${{ runner.temp }}/coreutils-staged");
+  expect(record(stagedRestore?.with)["restore-keys"]).toBeUndefined();
+  expect(record(stagedRestore?.with).key).toBe("${{ steps.coreutils-staged-key.outputs.key }}");
+  const stagedSave = programsSteps.find(
+    (step) =>
+      step.uses === "actions/cache/save@v4" &&
+      record(step.with).path === "${{ runner.temp }}/coreutils-staged",
+  );
+  expect(stagedSave?.if).toBe(
+    "success() && needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  expect(record(stagedSave?.with).key).toBe(record(stagedRestore?.with).key);
+
+  const checksumCache = programsSteps.find((step) => step.id === "checksum-cache");
+  expect(checksumCache?.if).toBe(
+    "(needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  const checksumDiscard = programsSteps.findIndex(
     (step) => step.name === "Discard a generated source restored from a different checksum recipe",
   );
-  const checksumFetch = coreSteps.findIndex(
+  const checksumFetch = programsSteps.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for coreutils checksums",
   );
-  const sharedChecks = coreSteps.findIndex((step) => step.name === "Run shared program checks");
-  expect(checksumDiscard).toBeGreaterThan(coreSteps.indexOf(checksumCache!));
+  const sharedChecks = programsSteps.findIndex((step) => step.name === "Run shared program checks");
+  expect(checksumDiscard).toBeGreaterThan(programsSteps.indexOf(checksumCache!));
   expect(checksumFetch).toBeGreaterThan(checksumDiscard);
   expect(sharedChecks).toBeGreaterThan(checksumFetch);
-  expect(coreSteps[checksumFetch]?.if).toBe(
-    "steps.select.outputs.programs == 'true' || steps.select.outputs.checksums == 'true' || steps.select.outputs.coreutils == 'true'",
+  expect(programsSteps[checksumFetch]?.if).toBe(
+    "needs.artifacts.outputs.programs == 'true' || needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true'",
   );
   expect(
-    coreSteps.filter((step) =>
+    programsSteps.filter((step) =>
       String(step.run ?? "").includes("packages/coreutils/scripts/prepare-checksum-source.ts"),
     ),
   ).toHaveLength(1);
 
-  const echoIndex = coreSteps.findIndex((step) =>
+  const restoreIndex = programsSteps.findIndex((step) =>
+    String(step.run ?? "").includes("packages/coreutils/scripts/staged-cache.ts restore"),
+  );
+  const echoIndex = programsSteps.findIndex((step) =>
     String(step.run ?? "").includes("bun run --cwd packages/coreutils build:echo"),
   );
-  const utilitiesIndex = coreSteps.findIndex((step) =>
+  const utilitiesIndex = programsSteps.findIndex((step) =>
     String(step.run ?? "").includes("bun run --cwd packages/coreutils build:utilities"),
   );
-  const clearIndex = coreSteps.findIndex((step) =>
+  const clearIndex = programsSteps.findIndex((step) =>
     String(step.run ?? "").includes("bun run --cwd packages/coreutils build:clear"),
   );
-  const checksumsIndex = coreSteps.findIndex((step) =>
+  const checksumsIndex = programsSteps.findIndex((step) =>
     String(step.run ?? "").includes("bun run --cwd packages/coreutils build:checksums"),
   );
-  const remainingIndex = coreSteps.findIndex(
-    (step) => step.name === "Build remaining coreutils, pack and qualify packed worker cwd",
+  const remainingIndex = programsSteps.findIndex((step) =>
+    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:remaining"),
   );
-  const remainingStep = coreSteps[remainingIndex];
+  const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils");
+  const populateIndex = programsSteps.findIndex((step) =>
+    String(step.run ?? "").includes("packages/coreutils/scripts/staged-cache.ts populate"),
+  );
+  const packStep = programsSteps[packIndex];
 
+  expect(restoreIndex).toBeGreaterThan(0);
+  expect(programsSteps[restoreIndex]?.if).toBe(
+    "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit == 'true'",
+  );
+  expect(echoIndex).toBeGreaterThan(restoreIndex);
   expect(remainingIndex).toBeGreaterThan(echoIndex);
   expect(remainingIndex).toBeGreaterThan(utilitiesIndex);
   expect(remainingIndex).toBeGreaterThan(clearIndex);
   expect(remainingIndex).toBeGreaterThan(checksumsIndex);
-  expect(remainingStep?.if).toBe("steps.select.outputs.coreutils == 'true'");
-  expect(record(remainingStep?.env).CLEAR_SCRATCH_ROOT).toBe("${{ runner.temp }}");
-  expect(record(remainingStep?.env).PROGRAM_CONSUMER_SCRATCH).toBe("${{ runner.temp }}");
-  expect(String(remainingStep?.run).trim().split("\n")).toEqual([
-    "bun run --cwd packages/coreutils build:remaining",
+  expect(packIndex).toBeGreaterThan(remainingIndex);
+  expect(populateIndex).toBeGreaterThan(packIndex);
+  expect(programsSteps[remainingIndex]?.if).toBe(
+    "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  expect(programsSteps[populateIndex]?.if).toBe(
+    "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  expect(packStep?.if).toBe("needs.artifacts.outputs.coreutils == 'true'");
+  expect(record(packStep?.env).CLEAR_SCRATCH_ROOT).toBe("${{ runner.temp }}");
+  expect(record(packStep?.env).PROGRAM_CONSUMER_SCRATCH).toBe("${{ runner.temp }}");
+  expect(String(packStep?.run).trim().split("\n")).toEqual([
     "bun run --cwd packages/coreutils notices",
     "pack_output=$(bun run --cwd packages/coreutils pack)",
     "printf '%s\\n' \"$pack_output\"",
@@ -1077,32 +1672,143 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
     'COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi',
   ]);
   expect(
-    coreSteps.filter((step) =>
+    programsSteps.filter((step) =>
       String(step.run ?? "").includes("bun run --cwd packages/coreutils notices"),
     ),
   ).toHaveLength(1);
   expect(
-    coreSteps.filter((step) =>
+    programsSteps.filter((step) =>
       String(step.run ?? "").includes("bun run --cwd packages/coreutils test:clear:wasi"),
     ),
   ).toHaveLength(1);
 });
 
+test("all seven non-Coreutils WASI program families use exact-input staged caches with post-gate saves", () => {
+  const families = [
+    {
+      family: "ripgrep",
+      restoreGate: "search",
+      saveGate: "search",
+      noticeNeedle: "packages/ripgrep/scripts/build-rg.ts --notices",
+    },
+    {
+      family: "sed",
+      restoreGate: "sed",
+      saveGate: "sed",
+      noticeNeedle: "bun run --cwd packages/sed notices",
+    },
+    {
+      family: "diffutils",
+      restoreGate: "diffutils",
+      saveGate: "diffutils",
+      noticeNeedle: "bun run --cwd packages/diffutils notices",
+    },
+    {
+      family: "jq",
+      restoreGate: "jq",
+      saveGate: "jq",
+      noticeNeedle: "packages/jq/scripts/notices.ts",
+    },
+    {
+      family: "awk",
+      restoreGate: "awk",
+      saveGate: "awk",
+      noticeNeedle: "packages/awk/scripts/notices.ts",
+    },
+    {
+      family: "tar",
+      restoreGate: "tar",
+      saveGate: "tar",
+      noticeNeedle: "packages/tar/scripts/notices.ts",
+    },
+    {
+      family: "findutils",
+      restoreGate: "xargs_or_echo",
+      saveGate: "findutils",
+      noticeNeedle: "bun run --cwd packages/findutils notices",
+    },
+  ] as const;
+
+  const awkBisonIndex = programsSteps.findIndex((step) => step.name === "Install awk build tools");
+  expect(awkBisonIndex).toBeGreaterThan(0);
+  expect(programsSteps[awkBisonIndex]?.if).toBe(
+    "needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true'",
+  );
+
+  for (const { family, restoreGate, saveGate, noticeNeedle } of families) {
+    const keyIndex = programsSteps.findIndex((step) => step.id === `${family}-staged-key`);
+    const cacheIndex = programsSteps.findIndex((step) => step.id === `${family}-staged`);
+    const restoreIndex = programsSteps.findIndex((step) =>
+      String(step.run ?? "").includes(`tools/program-staged-cache.ts restore ${family}`),
+    );
+    const populateIndex = programsSteps.findIndex((step) =>
+      String(step.run ?? "").includes(`tools/program-staged-cache.ts populate ${family}`),
+    );
+    const noticeIndex = programsSteps.findIndex((step) =>
+      String(step.run ?? "").includes(noticeNeedle),
+    );
+    const saveIndex = programsSteps.findIndex(
+      (step) =>
+        step.uses === "actions/cache/save@v4" &&
+        record(step.with).path === `\${{ runner.temp }}/program-staged/${family}`,
+    );
+
+    expect(keyIndex, `${family} key`).toBeGreaterThan(0);
+    if (["awk", "diffutils", "jq", "tar"].includes(family)) {
+      expect(awkBisonIndex, `${family} build tools before key`).toBeLessThan(keyIndex);
+    }
+    expect(cacheIndex, `${family} cache`).toBeGreaterThan(keyIndex);
+    expect(restoreIndex, `${family} restore`).toBeGreaterThan(cacheIndex);
+    expect(populateIndex, `${family} populate`).toBeGreaterThan(restoreIndex);
+    expect(noticeIndex, `${family} notice`).toBeGreaterThan(populateIndex);
+    expect(saveIndex, `${family} save`).toBeGreaterThan(noticeIndex);
+
+    const cacheStep = programsSteps[cacheIndex];
+    const cacheWith = record(cacheStep?.with);
+    expect(cacheStep?.uses).toBe("actions/cache/restore@v4");
+    expect(cacheWith.path).toBe(`\${{ runner.temp }}/program-staged/${family}`);
+    expect(cacheWith.key).toBe(`\${{ steps.${family}-staged-key.outputs.key }}`);
+    expect(cacheWith["restore-keys"]).toBeUndefined();
+
+    expect(programsSteps[restoreIndex]?.if).toBe(
+      `needs.artifacts.outputs.${restoreGate} == 'true' && steps.${family}-staged.outputs.cache-hit == 'true'`,
+    );
+    expect(programsSteps[populateIndex]?.if).toBe(
+      `needs.artifacts.outputs.${saveGate} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
+    );
+    expect(programsSteps[noticeIndex]?.if).toBe(`needs.artifacts.outputs.${saveGate} == 'true'`);
+    expect(programsSteps[saveIndex]?.if).toBe(
+      `success() && needs.artifacts.outputs.${saveGate} == 'true' && steps.${family}-staged.outputs.cache-hit != 'true'`,
+    );
+  }
+
+  for (const { family, prepareCmd } of [
+    { family: "jq", prepareCmd: "node packages/jq/scripts/build-jq.ts --prepare" },
+    { family: "tar", prepareCmd: "node packages/tar/scripts/build-tar.ts --prepare" },
+  ]) {
+    const sourceCache = programsSteps.find((step) => step.id === `${family}-cache`);
+    const restoreStep = programsSteps.find((step) =>
+      String(step.run ?? "").includes(`tools/program-staged-cache.ts restore ${family}`),
+    );
+    expect(sourceCache?.if, `${family}-cache`).toBe(`needs.artifacts.outputs.${family} == 'true'`);
+    expect(record(sourceCache?.with).path, `${family}-cache path`).toBe(
+      `packages/${family}/.sources`,
+    );
+    expect(String(restoreStep?.run ?? ""), `${family} warm prepare`).toContain(prepareCmd);
+  }
+});
+
 import "../../../tools/ci-release-coverage.test.ts";
 import "../../../tools/ci-release-download.test.ts";
+import "../../../tools/ci-cache-save.test.ts";
 
 test("relay-server checks, builds the candidate image once and runs the rows on it, only when its inputs change", () => {
-  if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
-  const serverSteps = relayServer.steps.map(record);
   expect(relayServer["runs-on"]).toBe("ubuntu-24.04");
   expect(relayServer.if).toBe(
-    "github.event_name != 'pull_request' || !github.event.pull_request.draft",
+    "(github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.relay_server == 'true'",
   );
-  const serverPaths = serverSteps.find((step) => step.id === "paths");
-  expect(serverPaths?.["continue-on-error"]).toBe(true);
-  const serverFilters = record(YAML.parse(String(record(serverPaths?.with).filters)));
-  const patterns = serverFilters.server;
-  if (!Array.isArray(patterns)) throw new Error("expected relay-server patterns");
+  const patterns = filters.relay_server;
+  if (!Array.isArray(patterns)) throw new Error("expected relay_server patterns");
   const matches = (path: string) =>
     patterns.some((pattern) => new Glob(String(pattern)).match(path));
   for (const path of [
@@ -1120,7 +1826,7 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
     "packages/waffle-relay/scripts/build-server.test.ts",
     "packages/waffle-relay/conformance/vectors/tokens.json",
     "packages/waffle-relay/conformance/rows/wire-websocket.test.ts",
-    "packages/waffle-relay/src/tcp-policy.ts",
+    "packages/waffle-relay/src/tcp-protocol.ts",
     "packages/waffle/browser/net/host.ts",
     "packages/waffle/network/src/lib.rs",
     "packages/waffle/Cargo.lock",
@@ -1128,30 +1834,21 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
     "packages/waffle/tooling/network-translator/package.json",
   ])
     expect(matches(path), path).toBe(true);
-  for (const path of ["packages/waffle-relay/src/index.ts", "packages/waffle/core/wasi.ts"])
+  for (const path of ["packages/waffle-relay/docs/reference.md", "packages/waffle/core/wasi.ts"])
     expect(matches(path), path).toBe(false);
 
-  const selectStep = serverSteps.find((step) => step.id === "select");
-  const runSelect = (env: Record<string, string>) => {
-    const scratch = mkdtempSync(join(tmpdir(), "waffle-ci-relay-select-"));
-    const out = join(scratch, "output");
-    try {
-      const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(selectStep?.run)], {
-        env: { ...process.env, GITHUB_OUTPUT: out, ...env },
-      });
-      expect(result.exitCode, result.stderr.toString()).toBe(0);
-      return readFileSync(out, "utf8").trim();
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
-    }
-  };
-  const pr = { EVENT_NAME: "pull_request", PATHS_OUTCOME: "success" };
-  expect(runSelect({ ...pr, P_SERVER: "false" })).toBe("server=false");
-  expect(runSelect({ ...pr, P_SERVER: "true" })).toBe("server=true");
-  expect(runSelect({ ...pr, PATHS_OUTCOME: "failure", P_SERVER: "" })).toBe("server=true");
+  expect(runCentralSelect({ P_RELAY_SERVER: "false" }).relay_server).toBe("false");
+  expect(runCentralSelect({ P_RELAY_SERVER: "true" }).relay_server).toBe("true");
+  expect(runCentralSelect({ PATHS_OUTCOME: "failure", P_RELAY_SERVER: "" }).relay_server).toBe(
+    "true",
+  );
   expect(
-    runSelect({ EVENT_NAME: "workflow_dispatch", PATHS_OUTCOME: "success", P_SERVER: "false" }),
-  ).toBe("server=true");
+    runCentralSelect({
+      EVENT_NAME: "workflow_dispatch",
+      PATHS_OUTCOME: "success",
+      P_RELAY_SERVER: "false",
+    }).relay_server,
+  ).toBe("true");
 
   const checks = serverSteps.find((step) => step.name === "Format, lint and test the relay server");
   expect(checks?.["working-directory"]).toBe("packages/waffle-relay/server");
@@ -1161,46 +1858,617 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
       "bun test ./packages/waffle-relay/scripts/build-server.test.ts",
     ),
   );
-  expect(producer?.if).toBe("steps.select.outputs.server == 'true'");
+  expect(producer?.if).toBeUndefined();
   const builds = serverSteps.filter((step) =>
     /cargo build|build-server\.ts|stage-server\.ts|ci-relay-oci\.ts build/.test(
       String(step.run ?? ""),
     ),
   );
-  expect(builds).toHaveLength(1);
-  expect(builds[0]?.id).toBe("image");
-  expect(String(builds[0]?.run)).toContain('bun tools/ci-relay-oci.ts build "$out"');
+  // relay-server never compiles the release binary; it images the one relay-binary staged.
+  expect(builds.map((step) => step.id)).toEqual(["image"]);
+  expect(builds[0]?.if).toBeUndefined();
+  expect(String(builds[0]?.run)).toContain("steps.relay-binary.outputs.dir");
+  const installed = serverSteps.find((step) => step.name === "Install the staged relay binary");
+  expect(installed?.uses).toBe("actions/download-artifact@v4");
+  expect(record(installed?.with).name).toBe("waffle-relay-x86_64-linux-musl");
+  const staged = serverSteps.find((step) => step.id === "relay-binary");
+  expect(serverSteps.indexOf(staged!)).toBeGreaterThan(serverSteps.indexOf(installed!));
+  expect(serverSteps.indexOf(staged!)).toBeLessThan(serverSteps.indexOf(builds[0]!));
   const rows = serverSteps.find((step) => step.name === "Conformance rows on the candidate image");
-  expect(rows?.if).toBe("steps.select.outputs.server == 'true'");
-  // The rows import the generated network module: the job restores the core job's exact-input
-  // artifact (or rebuilds it on a miss) and verifies it before the rows run.
-  const coreSteps = Array.isArray(core.steps) ? core.steps.map(record) : [];
-  const produced = coreSteps.find((step) => step.id === "network-artifact");
+  expect(rows?.if).toBeUndefined();
+  // All parallel consumers download the verified shared network artifact from `artifacts`.
   const restored = serverSteps.find((step) => step.id === "network-artifact");
-  expect(restored?.uses).toBe("actions/cache/restore@v4");
-  expect(record(restored?.with).key).toBe(record(produced?.with).key);
-  expect(record(restored?.with).path).toBe(record(produced?.with).path);
-  expect(String(record(restored?.with).path)).toContain("network.buffer.js");
+  expect(restored?.uses).toBe("actions/download-artifact@v4");
+  expect(record(restored?.with)).toEqual({
+    name: "waffle-network-artifact",
+    path: "packages/waffle/browser/net",
+  });
   const verify = serverSteps.findIndex((step) =>
     String(step.run ?? "").includes("tooling/build-network.ts --verify"),
   );
   expect(verify).toBeGreaterThan(serverSteps.indexOf(restored!));
   expect(verify).toBeLessThan(serverSteps.indexOf(rows!));
-  expect(serverSteps[verify]?.if).toBe("steps.select.outputs.server == 'true'");
   expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.reference }}");
   expect(String(rows?.run)).toContain("conformance/rows");
   const roundTrip = serverSteps.find(
     (step) => step.name === "Prove candidate image digest round trip",
   );
   expect(serverSteps.indexOf(roundTrip!)).toBeGreaterThan(serverSteps.indexOf(rows!));
-  expect(roundTrip?.if).toBe(rows?.if);
+  expect(roundTrip?.if).toBeUndefined();
   expect(record(roundTrip?.env).DIGEST).toBe("${{ steps.image.outputs.digest }}");
   expect(String(roundTrip?.run)).toContain('"$REGISTRY/waffle-relay-published@$DIGEST"');
   expect(String(roundTrip?.run)).toContain(
     'bun tools/ci-relay-oci.ts readback "$STAGE" "$reference"',
   );
-  const upload = serverSteps.find((step) => step.uses === "actions/upload-artifact@v4");
-  expect(String(record(upload?.with).path)).toContain(
-    "${{ steps.image.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay\n",
+  const uploads = serverSteps.filter((step) => step.uses === "actions/upload-artifact@v4");
+  expect(uploads.map((step) => record(step.with).name)).toEqual(["waffle-relay-candidate-image"]);
+});
+
+const binaryCache = artifactSteps.find((step) => step.id === "binary-cache");
+const artifactRelayPatterns = filters.relay;
+/** The `hashFiles` patterns that key the staged relay binary. */
+const binaryInputs = Array.from(
+  String(record(binaryCache?.with).key).matchAll(/'([^']+)'/g),
+  (match) => match[1]!,
+);
+const compiles = (path: string) => binaryInputs.some((pattern) => new Glob(pattern).match(path));
+const selectsRelay = (path: string) =>
+  Array.isArray(artifactRelayPatterns) &&
+  artifactRelayPatterns.some((pattern) => new Glob(String(pattern)).match(path));
+
+test("artifacts stages one relay binary for every consumer when relay inputs change", () => {
+  expect(sharedArtifacts.if).toBe(
+    "github.event_name != 'pull_request' || !github.event.pull_request.draft",
   );
+  expect(paths?.["continue-on-error"]).toBe(true);
+  expect(record(sharedArtifacts.outputs)).toMatchObject({
+    paths_outcome: "${{ steps.paths.outcome }}",
+    selection_valid: "${{ steps.select.outputs.selection_valid }}",
+    relay: "${{ steps.select.outputs.relay }}",
+    relay_server: "${{ steps.select.outputs.relay_server }}",
+    any_program: "${{ steps.select.outputs.any_program }}",
+    browser_or_git: "${{ steps.select.outputs.browser_or_git }}",
+    libc_or_browser: "${{ steps.select.outputs.libc_or_browser }}",
+    network_built: "${{ steps.network-artifact.outputs.cache-hit != 'true' }}",
+  });
+  expect(binaryCache?.uses).toBe("actions/cache@v4");
+  expect(binaryCache?.if).toBe("steps.select.outputs.relay == 'true'");
+  expect(String(record(binaryCache?.with).path)).toBe(
+    "${{ runner.temp }}/relay-stage/x86_64-unknown-linux-musl",
+  );
+  const relayMiss =
+    "steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true'";
+  const build = artifactSteps.find((step) => step.id === "build");
+  expect(build?.if).toBe(relayMiss);
+  expect(String(build?.run)).toContain(
+    'bun packages/waffle-relay/scripts/stage-server.ts "$out" x86_64-unknown-linux-musl',
+  );
+  const cargo = artifactSteps.find((step) => step.uses === "./.github/actions/relay-cargo-cache");
+  expect(cargo?.if).toBe(relayMiss);
+  expect(record(cargo?.with).targets).toBe("x86_64-musl-release");
+  const muslToolchain = artifactSteps.find(
+    (step) =>
+      step.uses === "dtolnay/rust-toolchain@stable" &&
+      record(step.with).targets === "x86_64-unknown-linux-musl",
+  );
+  expect(muslToolchain?.if).toBe(relayMiss);
+  const upload = artifactSteps.find(
+    (step) =>
+      step.uses === "actions/upload-artifact@v4" &&
+      record(step.with).name === "waffle-relay-x86_64-linux-musl",
+  );
+  expect(upload?.if).toBe("steps.select.outputs.relay == 'true'");
+  expect(record(upload?.with)).toMatchObject({
+    name: "waffle-relay-x86_64-linux-musl",
+    path: record(binaryCache?.with).path,
+    "if-no-files-found": "error",
+  });
+  // Every pattern that triggers browser or relay-server must also select the relay artifact.
+  const serverPatterns = filters.relay_server;
+  const browserPatterns = filters.browser;
+  if (!Array.isArray(serverPatterns) || !Array.isArray(browserPatterns))
+    throw new Error("expected browser and relay_server patterns");
+  const sampleFromPattern = (pattern: string) =>
+    pattern.replace(/\/\*\*$/, "/sample.ts").replace(/\*/g, "sample");
+  for (const pattern of browserPatterns.concat(serverPatterns)) {
+    const sample = sampleFromPattern(String(pattern));
+    expect(selectsRelay(sample), `${pattern} -> ${sample}`).toBe(true);
+  }
+  for (const path of [
+    "packages/waffle-relay/server/src/main.rs",
+    "packages/waffle-relay/server/Cargo.lock",
+    "packages/waffle-relay/server/vendor/web-transport-proto/src/lib.rs",
+    "packages/waffle-relay/server/rust-toolchain.toml",
+    "packages/waffle-relay/server/about.toml",
+    "packages/waffle-relay/LICENSE",
+    "packages/waffle-relay/scripts/build-server.ts",
+    "packages/waffle-relay/scripts/stage-server.ts",
+  ])
+    expect(compiles(path), path).toBe(true);
+});
+
+test("a docs-only change skips the relay binary, programs, browser and relay-server jobs", () => {
+  const docs = [
+    "README.md",
+    "docs/architecture.md",
+    "packages/waffle-relay/docs/hosting.md",
+    "packages/waffle-relay/docs/waffle-relay.service",
+    "packages/waffle-relay/README.md",
+    "plans/ci-flakes.md",
+  ];
+  for (const path of docs) {
+    expect(compiles(path), path).toBe(false);
+    expect(selectsRelay(path), path).toBe(false);
+  }
+  expect(runCentralSelect({ P_RELAY: "false" }).relay).toBe("false");
+  expect(runCentralSelect({ P_RELAY: "true" }).relay).toBe("true");
+  expect(runCentralSelect({ PATHS_OUTCOME: "failure", P_RELAY: "" }).relay).toBe("true");
+  expect(
+    runCentralSelect({
+      EVENT_NAME: "workflow_dispatch",
+      PATHS_OUTCOME: "success",
+      P_RELAY: "false",
+    }).relay,
+  ).toBe("true");
+
+  // With relay=false, every relay cache, toolchain, build and upload step stays off even when the
+  // cache is empty or evicted (binary-cache cache-hit != 'true').
+  const evalCondition = (
+    expr: unknown,
+    state: { relay: boolean; binaryHit: boolean; networkHit: boolean },
+  ): boolean => {
+    if (expr === undefined) return true;
+    const text = String(expr).trim();
+    const vars: Record<string, boolean> = {
+      "steps.select.outputs.relay == 'true'": state.relay,
+      "steps.binary-cache.outputs.cache-hit != 'true'": !state.binaryHit,
+      "steps.network-artifact.outputs.cache-hit != 'true'": !state.networkHit,
+      "success() && env.CI_RELEASE_CACHE_INITIAL != ''": false,
+    };
+    if (text in vars) return vars[text]!;
+    if (
+      text ===
+      "steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true'"
+    )
+      return state.relay && !state.binaryHit;
+    if (
+      text ===
+      "steps.network-artifact.outputs.cache-hit != 'true' || (steps.select.outputs.relay == 'true' && steps.binary-cache.outputs.cache-hit != 'true')"
+    )
+      return !state.networkHit || (state.relay && !state.binaryHit);
+    throw new Error(`unexpected artifacts condition: ${text}`);
+  };
+  for (const networkHit of [true, false])
+    for (const binaryHit of [true, false]) {
+      const active = artifactSteps
+        .filter((step) => evalCondition(step.if, { relay: false, binaryHit, networkHit }))
+        .map((step) => step.id ?? step.name ?? step.uses);
+      expect(active, `networkHit=${networkHit}, binaryHit=${binaryHit}`).not.toContain(
+        "binary-cache",
+      );
+      expect(active, `networkHit=${networkHit}, binaryHit=${binaryHit}`).not.toContain("build");
+      expect(active, `networkHit=${networkHit}, binaryHit=${binaryHit}`).not.toContain(
+        "Upload the native relay fixture",
+      );
+      if (networkHit) {
+        expect(active, `binaryHit=${binaryHit}`).toEqual([
+          "actions/checkout@v4",
+          "paths",
+          "select",
+          "network-artifact",
+          "Upload the shared network artifact",
+        ]);
+      } else {
+        expect(active, `binaryHit=${binaryHit}`).toContain(
+          "Build exact-input network artifact once",
+        );
+        expect(active, `binaryHit=${binaryHit}`).toContain("Upload the shared network artifact");
+      }
+    }
+  // And when relay=true, a warm binary cache skips compiling while a cold cache builds once.
+  const warmRelay = artifactSteps
+    .filter((step) => evalCondition(step.if, { relay: true, binaryHit: true, networkHit: true }))
+    .map((step) => step.id ?? step.name ?? step.uses);
+  expect(warmRelay).not.toContain("build");
+  expect(warmRelay).toContain("Upload the native relay fixture");
+  const coldRelay = artifactSteps
+    .filter((step) => evalCondition(step.if, { relay: true, binaryHit: false, networkHit: true }))
+    .map((step) => step.id ?? step.name ?? step.uses);
+  expect(coldRelay).toContain("build");
+  expect(coldRelay).toContain("Upload the native relay fixture");
+
+  // Core downloads the relay fixture only when artifacts selected it, runs conformance/meta
+  // without compiling, and skips only the two relay-binary test files when relay is off.
+  expect(coreSteps.find((step) => step.name === "Install native relay fixture")?.if).toBe(
+    "needs.artifacts.outputs.relay == 'true'",
+  );
+  expect(coreSteps.find((step) => step.name === "Make the relay fixture executable")?.if).toBe(
+    "needs.artifacts.outputs.relay == 'true'",
+  );
+  const metaStep = coreSteps.find((step) => step.name === "Check the relay ledger and harness");
+  expect(String(metaStep?.run)).toContain("bun conformance/run.ts --no-build --");
+  const testStep = coreSteps.find((step) => step.name === packageTestsStepName);
+  expect(record(testStep?.env).RELAY_SELECTED).toBe("${{ needs.artifacts.outputs.relay }}");
+  expect(String(testStep?.run)).toContain(
+    "--path-ignore-patterns '**/network-relay-runner.test.ts'",
+  );
+  expect(String(testStep?.run)).toContain(
+    "--path-ignore-patterns '**/network-safari-websocket.test.ts'",
+  );
+
+  // Docs-only matches none of programs, browser, libc, git_browser or relay_server, so those jobs
+  // are skipped at the job level (0 runners started).
+  for (const path of docs) {
+    for (const filter of ["programs", "browser", "libc", "git_browser", "relay_server"])
+      expect(selected(filter, path), `${filter}: ${path}`).toBe(false);
+  }
+  const docsSelection = runCentralSelect({});
+  expect(docsSelection.any_program).toBe("false");
+  expect(docsSelection.browser_or_git).toBe("false");
+  expect(docsSelection.libc_or_browser).toBe("false");
+  expect(docsSelection.relay_server).toBe("false");
+});
+
+test("CI keeps reporting advisory, scopes report artifacts per attempt, and keeps PR code out of publish-report", () => {
+  expect(record(core.permissions)).toEqual({ contents: "read" });
+  expect(record(core.permissions)["pull-requests"]).toBeUndefined();
+
+  const recordSite = coreSteps.find((step) => step.name === "Record site typecheck in CI report");
+  expect(recordSite?.["continue-on-error"]).toBe(true);
+  expect(recordSite?.["timeout-minutes"]).toBe(2);
+  expect(String(recordSite?.run)).toContain('|| echo "::warning::');
+
+  const qualityStep = coreSteps.find(
+    (step) => step.run === "bun run --cwd packages/waffle quality",
+  );
+  const actionlintStep = coreSteps.find((step) => step.name === "Check GitHub workflows");
+  expect(qualityStep?.["continue-on-error"]).toBeUndefined();
+  expect(actionlintStep?.["continue-on-error"]).toBeUndefined();
+
+  const codequalityStep = coreSteps.find((step) => step.id === "codequality");
+  const codequalityUpload = coreSteps.find((step) => step.name === "Upload code quality report");
+  expect(codequalityStep?.["continue-on-error"]).toBe(true);
+  expect(codequalityStep?.["timeout-minutes"]).toBe(5);
+  expect(codequalityUpload?.if).toBe("always() && steps.codequality.outcome == 'success'");
+  expect(codequalityUpload?.["continue-on-error"]).toBe(true);
+  expect(codequalityUpload?.["timeout-minutes"]).toBe(5);
+
+  const reportUpload = coreSteps.find((step) => step.name === "Upload standards report records");
+  expect(reportUpload?.id).toBe("standards-report-upload");
+  expect(reportUpload?.uses).toBe("actions/upload-artifact@v4");
+  expect(reportUpload?.if).toBe("always()");
+  expect(reportUpload?.["continue-on-error"]).toBe(true);
+  expect(reportUpload?.["timeout-minutes"]).toBe(2);
+  expect(record(reportUpload?.with)).toMatchObject({
+    name: "standards-report-${{ github.run_attempt }}",
+    path: "${{ runner.temp }}/standards-report/",
+    "if-no-files-found": "ignore",
+    "retention-days": 1,
+  });
+  expect(record(core.outputs).report_artifact).toBe(
+    "${{ steps.standards-report-upload.outcome == 'success' && steps.standards-report-upload.outputs.artifact-id != '' && format('standards-report-{0}', github.run_attempt) || '' }}",
+  );
+  expect(coreSteps.find((step) => step.name === "Publish CI report")).toBeUndefined();
+
+  expect(Array.isArray(gate.needs) ? gate.needs : []).not.toContain("publish-report");
+  expect(publishReport.needs).toEqual([
+    "artifacts",
+    "core",
+    "programs",
+    "browser-parallel",
+    "browser-webkit",
+    "relay-server",
+    "gate",
+  ]);
+  expect(publishReport.if).toBe("always()");
+  expect(publishReport["continue-on-error"]).toBe(true);
+  expect(publishReport["timeout-minutes"]).toBe(5);
+  expect(record(publishReport.permissions)).toEqual({
+    "pull-requests": "write",
+    "id-token": "write",
+  });
+  for (const [id, rawJob] of Object.entries(jobs)) {
+    if (id === "publish-report") continue;
+    const perms = isRecord(rawJob) && isRecord(rawJob.permissions) ? rawJob.permissions : undefined;
+    expect(perms?.["id-token"], id).toBeUndefined();
+  }
+
+  // publish-report never checks out PR code, runs local actions, reads PR caches, or runs bun install.
+  for (const step of publishReportSteps) {
+    const uses = typeof step.uses === "string" ? step.uses : "";
+    const run = typeof step.run === "string" ? step.run : "";
+    expect(uses).not.toStartWith("actions/checkout@");
+    expect(uses).not.toStartWith("./.github/actions/");
+    expect(uses).not.toStartWith("actions/cache");
+    expect(run).not.toContain("bun install");
+  }
+});
+
+test("publish-report pins publisher integrity and wires standalone CLI steps", () => {
+  const installStandards = record(
+    publishReportSteps.find((step) => step.name === "Install verified standards publisher"),
+  );
+  expect(installStandards.id).toBe("install-standards");
+  expect(installStandards["continue-on-error"]).toBe(true);
+  expect(installStandards["timeout-minutes"]).toBe(2);
+  const installEnv = record(installStandards.env);
+  expect(installEnv.GITHUB_TOKEN).toBe("");
+  const rootManifest = JSON.parse(
+    readFileSync(new URL("../../../package.json", import.meta.url), "utf8"),
+  ) as { readonly devDependencies: Readonly<Record<string, string>> };
+  const rootLock = Bun.JSONC.parse(
+    readFileSync(new URL("../../../bun.lock", import.meta.url), "utf8"),
+  ) as { readonly packages: Readonly<Record<string, readonly unknown[]>> };
+  const expectedVersion = rootManifest.devDependencies["@shaulavo/standards"];
+  expect(expectedVersion).toBeDefined();
+  expect(installEnv.STANDARDS_VERSION).toBe(expectedVersion);
+  const standardsLockEntry = rootLock.packages["@shaulavo/standards"];
+  expect(standardsLockEntry?.[0]).toBe(`@shaulavo/standards@${expectedVersion}`);
+  expect(installEnv.STANDARDS_INTEGRITY).toBe(standardsLockEntry?.[3]);
+
+  const reportDownload = record(
+    publishReportSteps.find((step) => step.name === "Download standards report records"),
+  );
+  expect(reportDownload.if).toBe(
+    "steps.install-standards.outcome == 'success' && needs.core.outputs.report_artifact != ''",
+  );
+  expect(reportDownload.uses).toBe("actions/download-artifact@v4");
+  expect(reportDownload["continue-on-error"]).toBe(true);
+  expect(record(reportDownload.env).GITHUB_TOKEN).toBe("");
+  expect(record(reportDownload.with).name).toBe("${{ needs.core.outputs.report_artifact }}");
+
+  const recordJobs = record(
+    publishReportSteps.find((step) => step.name === "Record top-level job outcomes"),
+  );
+  expect(recordJobs.if).toBe("steps.install-standards.outcome == 'success'");
+  expect(recordJobs["continue-on-error"]).toBe(true);
+  expect(record(recordJobs.env).GITHUB_TOKEN).toBe("");
+  expect(record(recordJobs.env).STANDARDS_CLI).toBe(
+    "${{ runner.temp }}/standards-cli/package/dist/cli.js",
+  );
+  expect(String(recordJobs.run)).toContain(
+    'timeout 15 env -u GITHUB_JOB -u GITHUB_RUN_ATTEMPT node "$STANDARDS_CLI" report record',
+  );
+  expect(String(recordJobs.run)).toContain('--producer-job "$gate"');
+  expect(String(recordJobs.run)).toContain('|| echo "::warning::');
+  for (const jobName of [
+    "artifacts",
+    "core",
+    "programs",
+    "browser-parallel",
+    "browser-webkit",
+    "relay-server",
+  ]) {
+    expect(String(recordJobs.run), jobName).toContain(`record_job "${jobName}"`);
+  }
+
+  const publishStep = record(publishReportSteps.find((step) => step.name === "Publish CI report"));
+  expect(publishStep.if).toBe("steps.install-standards.outcome == 'success'");
+  expect(publishStep["continue-on-error"]).toBe(true);
+  expect(publishStep["timeout-minutes"]).toBe(5);
+  expect(record(publishStep.env).STANDARDS_CLI).toBe(
+    "${{ runner.temp }}/standards-cli/package/dist/cli.js",
+  );
+  expect(record(publishStep.env).GATE_RESULT).toBe("${{ needs.gate.result }}");
+  expect(record(publishStep.env).STANDARDS_INGEST_URL).toBe("${{ vars.STANDARDS_INGEST_URL }}");
+  expect(record(publishStep.env).STANDARDS_REPORT_SOURCE).toBe("workflow-rollup");
+  expect(String(publishStep.run)).toContain('timeout 240 node "$STANDARDS_CLI"');
+});
+
+test("publish-report install step rejects tampered tarballs and runs the verified standalone CLI", () => {
+  const installStandards = record(
+    publishReportSteps.find((step) => step.name === "Install verified standards publisher"),
+  );
+  const installEnv = record(installStandards.env);
+  const recordJobs = record(
+    publishReportSteps.find((step) => step.name === "Record top-level job outcomes"),
+  );
+  const publishStep = record(publishReportSteps.find((step) => step.name === "Publish CI report"));
+
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-publish-report-"));
+  try {
+    // Verify install-standards rejects tampered tarballs and extracts verified packages cleanly.
+    const fixtureRoot = join(scratch, "fixture");
+    const fixturePkg = join(fixtureRoot, "package");
+    const realStandardsDir = new URL("../../../node_modules/@shaulavo/standards/", import.meta.url);
+    mkdirSync(join(fixturePkg, "dist"), { recursive: true });
+    writeFileSync(
+      join(fixturePkg, "package.json"),
+      readFileSync(new URL("package.json", realStandardsDir)),
+    );
+    writeFileSync(
+      join(fixturePkg, "dist", "cli.js"),
+      readFileSync(new URL("dist/cli.js", realStandardsDir)),
+    );
+    const validTgz = join(scratch, "valid-standards.tgz");
+    const tarCreate = Bun.spawnSync(["tar", "-czf", validTgz, "-C", fixtureRoot, "package"]);
+    expect(tarCreate.exitCode, tarCreate.stderr.toString()).toBe(0);
+    const validIntegrity = `sha512-${createHash("sha512").update(readFileSync(validTgz)).digest("base64")}`;
+    const tamperedTgz = join(scratch, "tampered-standards.tgz");
+    writeFileSync(tamperedTgz, "not-a-valid-tarball");
+
+    const stubBinDir = join(scratch, "stub-bin");
+    mkdirSync(stubBinDir, { recursive: true });
+    const fakeCurl = join(stubBinDir, "curl");
+    writeFileSync(
+      fakeCurl,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'out=""',
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi',
+        "  shift",
+        "done",
+        'cp "$STUB_CURL_SOURCE" "$out"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(fakeCurl, 0o755);
+
+    const installTempBad = join(scratch, "runner-temp-bad");
+    mkdirSync(installTempBad, { recursive: true });
+    const badInstall = Bun.spawnSync(
+      ["bash", "-eo", "pipefail", "-c", String(installStandards.run)],
+      {
+        cwd: scratch,
+        env: {
+          ...process.env,
+          PATH: `${stubBinDir}:${process.env.PATH ?? ""}`,
+          RUNNER_TEMP: installTempBad,
+          STUB_CURL_SOURCE: tamperedTgz,
+          STANDARDS_VERSION: String(installEnv.STANDARDS_VERSION),
+          STANDARDS_INTEGRITY: validIntegrity,
+        },
+      },
+    );
+    expect(badInstall.exitCode).not.toBe(0);
+    expect(badInstall.stdout.toString()).toContain("standards publisher integrity mismatch");
+    expect(existsSync(join(installTempBad, "standards-cli", "package", "dist", "cli.js"))).toBe(
+      false,
+    );
+
+    const installTempGood = join(scratch, "runner-temp-good");
+    mkdirSync(installTempGood, { recursive: true });
+    const goodInstall = Bun.spawnSync(
+      ["bash", "-eo", "pipefail", "-c", String(installStandards.run)],
+      {
+        cwd: scratch,
+        env: {
+          ...process.env,
+          PATH: `${stubBinDir}:${process.env.PATH ?? ""}`,
+          RUNNER_TEMP: installTempGood,
+          STUB_CURL_SOURCE: validTgz,
+          STANDARDS_VERSION: String(installEnv.STANDARDS_VERSION),
+          STANDARDS_INTEGRITY: validIntegrity,
+        },
+      },
+    );
+    expect(goodInstall.exitCode, goodInstall.stderr.toString()).toBe(0);
+    const extractedCli = join(installTempGood, "standards-cli", "package", "dist", "cli.js");
+    expect(existsSync(extractedCli)).toBe(true);
+
+    // Run Record top-level job outcomes and Publish CI report against the extracted real CLI.
+    const realReportDir = join(scratch, "real-report");
+    const realSummaryFile = join(scratch, "real-summary.md");
+    const recordRun = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(recordJobs.run)], {
+      cwd: scratch,
+      env: {
+        ...process.env,
+        GITHUB_JOB: "publish-report",
+        GITHUB_RUN_ATTEMPT: "3",
+        STANDARDS_CLI: extractedCli,
+        STANDARDS_REPORT_DIR: realReportDir,
+        ARTIFACTS_RESULT: "success",
+        CORE_RESULT: "failure",
+        PROGRAMS_RESULT: "skipped",
+        BROWSER_PARALLEL_RESULT: "skipped",
+        BROWSER_WEBKIT_RESULT: "skipped",
+        RELAY_SERVER_RESULT: "skipped",
+      },
+    });
+    expect(recordRun.exitCode, recordRun.stderr.toString()).toBe(0);
+    const writtenRecords = new Map(
+      readdirSync(realReportDir)
+        .filter((name) => name.endsWith(".json"))
+        .map((name) => {
+          const parsed = record(JSON.parse(readFileSync(join(realReportDir, name), "utf8")));
+          return [String(parsed.gate), parsed] as const;
+        }),
+    );
+    expect(writtenRecords.get("artifacts")?.producerJob).toBe("artifacts");
+    expect(writtenRecords.get("artifacts")?.producerAttempt).toBeUndefined();
+    expect(writtenRecords.get("core")?.producerJob).toBe("core");
+    expect(writtenRecords.get("core")?.producerAttempt).toBeUndefined();
+    const realPublish = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(publishStep.run)], {
+      cwd: scratch,
+      env: {
+        ...process.env,
+        STANDARDS_CLI: extractedCli,
+        STANDARDS_REPORT_DIR: realReportDir,
+        GITHUB_STEP_SUMMARY: realSummaryFile,
+        GATE_RESULT: "failure",
+        ARTIFACTS_RESULT: "success",
+        CORE_RESULT: "failure",
+        PROGRAMS_RESULT: "skipped",
+        BROWSER_PARALLEL_RESULT: "skipped",
+        BROWSER_WEBKIT_RESULT: "skipped",
+        RELAY_SERVER_RESULT: "skipped",
+        PR_DRAFT: "true",
+        IS_FORK: "false",
+      },
+    });
+    expect(realPublish.exitCode, realPublish.stderr.toString()).toBe(0);
+    const renderedSummary = readFileSync(realSummaryFile, "utf8");
+    expect(renderedSummary).toContain("CI Failed");
+    expect(renderedSummary).toContain("**core**");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("publish-report derives verdict from Complete CI gate and guards PR commenting", () => {
+  const publishStep = publishReportSteps.find((step) => step.name === "Publish CI report");
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-publish-verdict-"));
+  try {
+    const stubCli = join(scratch, "stub-standards.mjs");
+    const outFile = join(scratch, "args.txt");
+    writeFileSync(
+      stubCli,
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(outFile)}, process.argv.slice(2).join("\\n") + "\\n");\n`,
+      "utf8",
+    );
+
+    const runPublish = (overrides: Record<string, string>) => {
+      const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(publishStep?.run)], {
+        cwd: scratch,
+        env: {
+          ...process.env,
+          STANDARDS_CLI: stubCli,
+          GATE_RESULT: "success",
+          ARTIFACTS_RESULT: "success",
+          CORE_RESULT: "success",
+          PROGRAMS_RESULT: "success",
+          BROWSER_PARALLEL_RESULT: "success",
+          BROWSER_WEBKIT_RESULT: "success",
+          RELAY_SERVER_RESULT: "success",
+          PR_DRAFT: "false",
+          IS_FORK: "false",
+          STANDARDS_REPORT_DIR: join(scratch, "report"),
+          ...overrides,
+        },
+      });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return readFileSync(outFile, "utf8").trim().split("\n");
+    };
+
+    expect(runPublish({})).toEqual(["report", "--status", "success", "--comment"]);
+    expect(runPublish({ GATE_RESULT: "failure" })).toEqual([
+      "report",
+      "--status",
+      "failure",
+      "--comment",
+    ]);
+    expect(runPublish({ GATE_RESULT: "skipped" })).toEqual([
+      "report",
+      "--status",
+      "failure",
+      "--comment",
+    ]);
+    expect(runPublish({ GATE_RESULT: "cancelled" })).toEqual(["report", "--status", "cancelled"]);
+    expect(runPublish({ GATE_RESULT: "success", PROGRAMS_RESULT: "cancelled" })).toEqual([
+      "report",
+      "--status",
+      "cancelled",
+    ]);
+    expect(runPublish({ IS_FORK: "true" })).toEqual(["report", "--status", "success"]);
+    expect(runPublish({ GATE_RESULT: "failure", PR_DRAFT: "true" })).toEqual([
+      "report",
+      "--status",
+      "failure",
+    ]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
