@@ -130,14 +130,24 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     onerror: ((event: ErrorEvent) => void) | null = null;
     request!: RuntimeWorkerRequest;
     terminated = false;
+    private readonly closeListeners = new Set<(event: Event) => void>();
     constructor() {
       images.push(this);
+    }
+    addEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: Event) => void) {
+      if (type === "close") this.closeListeners.delete(listener);
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
     }
     terminate() {
+      if (this.terminated) return;
       this.terminated = true;
+      for (const listener of Array.from(this.closeListeners))
+        listener({ isTrusted: true } as Event);
     }
     emit(data: unknown) {
       this.onmessage?.({ data } as MessageEvent);
