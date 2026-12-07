@@ -35,6 +35,10 @@ const filetypes: Readonly<Record<Resource["kind"], number>> = {
 };
 const FDFLAG_APPEND = 1;
 const FDFLAG_NONBLOCK = 4;
+const MAX_SAFE_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
+function cursorValue(pos: bigint): number | bigint {
+  return pos <= MAX_SAFE_OFFSET ? Number(pos) : pos;
+}
 function descriptorFlags(resource: Resource, filesystem: FilesystemClient): number {
   if (resource.kind === "directory") return 0;
   const flags = resource.fdflags ?? 0;
@@ -319,7 +323,7 @@ export class ThreadService {
     if (request.kind === "tell") {
       const pos: bigint = await this.request(operation, "seek", [resource.handle, 0n, "current"]);
       this.live();
-      return { kind: "ok", value: Number(pos) };
+      return { kind: "ok", value: cursorValue(pos) };
     }
     if (request.kind === "seek") {
       const next: bigint = await this.request(operation, "seek", [
@@ -328,7 +332,7 @@ export class ThreadService {
         request.whence,
       ]);
       this.live();
-      return { kind: "ok", value: Number(next) };
+      return { kind: "ok", value: cursorValue(next) };
     }
     if (request.kind !== "read" && request.kind !== "write") throw new FilesystemError(58);
     const count = Math.min(

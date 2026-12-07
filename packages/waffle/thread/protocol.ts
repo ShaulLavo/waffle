@@ -21,5 +21,5 @@ interface ThreadStreamStat {
   readonly stream: number;
 }
 export type ThreadResult =
-  | { kind: "ok"; value: number | FileStat | ThreadDescriptorStat | ThreadStreamStat }
+  | { kind: "ok"; value: number | bigint | FileStat | ThreadDescriptorStat | ThreadStreamStat }
   | { kind: "error"; errno: number };

@@ -339,9 +339,10 @@ class Session implements FamilyAcceptanceSession {
       const handle = resolved.node;
       files.retain(handle);
       try {
+        if (kind === "file" && offset !== 0) files.seek(handle, BigInt(offset), "set");
         const resource =
           kind === "file"
-            ? ({ kind: "file", handle, offset, append: false } as const)
+            ? ({ kind: "file", handle, append: false } as const)
             : ({ kind: "directory", handle } as const);
         return this.descriptors.open(resource, rights, 0n, () => files.release(handle));
       } catch (error) {

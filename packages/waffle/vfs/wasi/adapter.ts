@@ -959,21 +959,38 @@ export class VfsWasiFileSystem implements FileSystem {
       });
     }
     // The later retain only counts a reference, so this open carries the caller's access and flags.
-    const flags =
-      encodeIntentOpenFlags(intent?.access ?? "readwrite", intent) |
+    // Mirror openForRetain: take read-write when permitted so later /dev/fd reopens can read a
+    // newly created 0600 file opened write-only, falling back to the requested access on EACCES/EROFS.
+    const createFlags =
       OpenFlagBit.CREATE |
       (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
       (intent?.truncate ? OpenFlagBit.TRUNCATE : 0) |
       (intent?.follow === false ? OpenFlagBit.NOFOLLOW : 0) |
       (loc.rooted ? OpenFlagBit.ROOTED : 0);
-    const reply = this.client.invokeSync(
+    const modeArg = BigInt((mode ?? PREVIEW1_FILE_MODE) & 0o7777);
+    const pathBytes = encodePathBytes(loc.relPath);
+    let reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
-      flags,
+      encodeIntentOpenFlags("readwrite", intent) | createFlags,
       BigInt(loc.dirFd),
-      BigInt((mode ?? PREVIEW1_FILE_MODE) & 0o7777),
+      modeArg,
       0n,
-      encodePathBytes(loc.relPath),
+      pathBytes,
     );
+    if (
+      (reply.errno === Errno.EACCES || reply.errno === Errno.EROFS) &&
+      intent?.access !== undefined &&
+      intent.access !== "readwrite"
+    ) {
+      reply = this.client.invokeSync(
+        VfsOpcode.OPENAT,
+        encodeIntentOpenFlags(intent.access, intent) | createFlags,
+        BigInt(loc.dirFd),
+        modeArg,
+        0n,
+        pathBytes,
+      );
+    }
     if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
     // Starts at refCount 0: openInode's retain() takes it to 1 and fd_close's release() closes it.
     const handle = this.registerOpen(this.adoptFd(Number(reply.res)), "file", 0);

@@ -551,3 +551,31 @@ test("I4: inherited descriptors share live O_APPEND and O_NONBLOCK flags across 
   expect(appendPair.childFs.write(appendPair.childHandle, [encoder.encode("!")])).toBe(1);
   expect(readText(appendPair.parentFs, appendPair.parentHandle, 16, 0)).toBe("seed!");
 });
+
+test("newly created write-only 0600 file can reopen for reading while 0200 inode still denies read", async () => {
+  const rootIdentity = createTestVfsIdentity();
+  const conn = track(connectTestVfsIdentity(rootIdentity), (c) => c.dispose());
+  const fs = track(new VfsRuntimeClient(conn.client), (client) => client.dispose());
+  const root = fs.preopen("/");
+  const missing = fs.resolve(root, "fresh-wo.txt", true);
+  if (typeof missing === "number") throw new Error(`resolve failed: ${String(missing)}`);
+  const created = fs.create(missing, "file", true, { access: "write" }, 0o600);
+  if (typeof created !== "number") throw new Error(`create failed: ${String(created.error)}`);
+  fs.retain(created, { access: "write" });
+  cleanup.push(() => fs.release(created));
+  expect(fs.write(created, [encoder.encode("written")])).toBe(7);
+
+  // Reopening a newly created 0600 file for reading succeeds against inode policy.
+  const reopened = fs.reopen(created, { access: "read" });
+  cleanup.push(() => fs.release(reopened));
+  expect(readText(fs, reopened, 16)).toBe("written");
+
+  // Reopening a newly created 0200 (write-only inode) file for reading still fails with EACCES (2).
+  const missingWo = fs.resolve(root, "mode-200.txt", true);
+  if (typeof missingWo === "number") throw new Error(`resolve failed: ${String(missingWo)}`);
+  const createdWo = fs.create(missingWo, "file", true, { access: "write" }, 0o200);
+  if (typeof createdWo !== "number") throw new Error(`create failed: ${String(createdWo.error)}`);
+  fs.retain(createdWo, { access: "write" });
+  cleanup.push(() => fs.release(createdWo));
+  expect(() => fs.reopen(createdWo, { access: "read" })).toThrow("filesystem errno 2");
+});

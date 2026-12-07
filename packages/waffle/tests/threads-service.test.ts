@@ -308,3 +308,66 @@ test("a threaded write still held by the kernel at owner death settles as an err
     await value.dispose();
   }
 });
+
+test("thread service preserves exact 64-bit cursors above MAX_SAFE_INTEGER on tell, seek, and EOF read", async () => {
+  const { createThreadLaneOwner, THREAD_LANE_BYTES } = await import("../thread/lane.ts");
+  const value = await serviceFixture();
+  const channel = new MessageChannel();
+  const reply = new SharedArrayBuffer(THREAD_LANE_BYTES);
+  const failures: unknown[] = [];
+  const owner = createThreadLaneOwner({
+    thread: { directory: "test", pid: 1, tid: 7 },
+    lane: { port: channel.port1, reply },
+    dispatcher: {
+      dispatch: (call, request) => {
+        if (request.kind === "spawn") throw new Error("unexpected spawn");
+        return value.service.submit(call, request);
+      },
+    },
+    terminal: () => false,
+    failed: (cause) => failures.push(cause),
+  });
+  try {
+    value.send({ kind: "release" });
+    const largeOffset = (1n << 60n) + 123n;
+    expect(value.client.seek(value.resource.handle, largeOffset, "set")).toBe(largeOffset);
+    expect(await value.service.submit(value.call(), { kind: "tell", fd: value.fd })).toEqual({
+      kind: "ok",
+      value: largeOffset,
+    });
+    expect(
+      await value.service.submit(value.call(), {
+        kind: "seek",
+        fd: value.fd,
+        offset: -23,
+        whence: "current",
+      }),
+    ).toEqual({
+      kind: "ok",
+      value: largeOffset - 23n,
+    });
+    expect(
+      await value.service.submit(value.call(), {
+        kind: "read",
+        fd: value.fd,
+        spans: [{ address: 64, length: 4 }],
+      }),
+    ).toEqual({ kind: "ok", value: 0 });
+    const words = new Int32Array(reply);
+    const view = new DataView(reply);
+    channel.port2.postMessage({ sequence: 1, request: { kind: "tell", fd: value.fd } });
+    await new Promise<void>((resolve) => {
+      const check = () => (Atomics.load(words, 0) === 1 ? resolve() : setTimeout(check, 2));
+      check();
+    });
+    expect(failures).toEqual([]);
+    expect(Atomics.load(words, 2)).toBe(0);
+    expect(Atomics.load(words, 3)).toBe(4);
+    expect(view.getBigUint64(24, true)).toBe(largeOffset - 23n);
+  } finally {
+    await owner.retire();
+    channel.port1.close();
+    channel.port2.close();
+    await value.dispose();
+  }
+});

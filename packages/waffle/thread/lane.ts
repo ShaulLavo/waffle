@@ -204,6 +204,13 @@ function encodeResult(words: Int32Array, view: DataView, result: ThreadResult): 
     storeNumber(view, 24, result.value);
     return;
   }
+  if (typeof result.value === "bigint") {
+    if (result.value < 0n || result.value > 0xffff_ffff_ffff_ffffn)
+      throw new RangeError("invalid thread service result");
+    atomicsStore(words, 3, 4);
+    dataViewSetBigUint64(view, 24, result.value, true);
+    return;
+  }
   if ("filetype" in result.value) {
     atomicsStore(words, 3, 2);
     atomicsStore(words, 4, result.value.filetype);
@@ -240,6 +247,7 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
   if (errno) return { kind: "error", errno };
   const tag = atomicsLoad(words, 3);
   if (tag === 0) return { kind: "ok", value: readNumber(view, 24) };
+  if (tag === 4) return { kind: "ok", value: dataViewGetBigUint64(view, 24, true) };
   if (tag === 2)
     return {
       kind: "ok",

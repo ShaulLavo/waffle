@@ -273,9 +273,9 @@ function isInterruptPending(opts: WasiOptions): boolean {
 }
 
 function fileReadableBytes(state: WasiState, handle: number): number {
-  const size = state.opts.fs.stat(handle).size;
-  const offset = Number(state.opts.fs.seek(handle, 0n, "current"));
-  return Math.max(0, size - offset);
+  const size = BigInt(state.opts.fs.stat(handle).size);
+  const offset = state.opts.fs.seek(handle, 0n, "current");
+  return offset >= size ? 0 : Number(size - offset);
 }
 
 function pollFdEvent(state: WasiState, sub: { userdata: bigint; type: number; fd: number }) {
