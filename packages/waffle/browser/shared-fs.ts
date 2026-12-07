@@ -53,7 +53,14 @@ import {
   type VfsIdentity,
   type WriteFileOptions,
 } from "../vfs/runtime-bridge.js";
-import type { BytePath, FileIdentity, RootOptions, SyncResult, VolumeId } from "../vfs/types.js";
+import type {
+  BytePath,
+  ExecutableCwdContext,
+  FileIdentity,
+  RootOptions,
+  SyncResult,
+  VolumeId,
+} from "../vfs/types.js";
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js";
@@ -72,17 +79,18 @@ import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 import {
   FilesystemStartupStopError,
   abandonedStartupError,
-  absolutePath,
+  attachSocketScopeOnHost,
   attemptStop,
-  createSocketScopeClient,
   createWatchHandle,
   initProcessCwdOnHost,
   listFilesOnHost,
+  lookupPathOnHost,
   machineIdFor,
   mkdirpOnHost,
   movePathOnHost,
   normalizeError,
   openDirectoryHandleOnHost,
+  readExecutableOnHost,
   readFileOnHost,
   removePathOnHost,
   reportFailure,
@@ -1863,10 +1871,7 @@ export class SharedFilesystem {
   }
 
   lookup(path: string): Promise<Entry | undefined> {
-    return this.admit(async () => {
-      await this.readyPromise;
-      return this.host.lookup(absolutePath(path));
-    });
+    return this.admit(() => lookupPathOnHost(this.host, this.readyPromise, path));
   }
 
   /** Walk the path in the kernel; lexical `..` cancellation is not resolution. */
@@ -1875,8 +1880,16 @@ export class SharedFilesystem {
   }
 
   /** Internal VFS-owned executable lookup for `ExecutableRegistry`. Never exposed publicly. */
-  resolveExecutable(path: string): Promise<HostResolvedExecutable | undefined> {
-    return this.admit(() => resolveExecutableOnHost(this.host, this.readyPromise, path));
+  resolveExecutable(
+    path: string,
+    cwd?: ExecutableCwdContext,
+  ): Promise<HostResolvedExecutable | undefined> {
+    return this.admit(() => resolveExecutableOnHost(this.host, this.readyPromise, path, cwd));
+  }
+
+  /** Internal VFS-owned executable script/marker read for `ExecutableRegistry`. Never exposed publicly. */
+  readExecutable(path: string, cwd?: ExecutableCwdContext): Promise<Uint8Array | undefined> {
+    return this.admit(() => readExecutableOnHost(this.host, this.readyPromise, path, cwd));
   }
 
   /** Internal read-only no-follow `ROOT_CALLER` marker/alias matcher for `installPrograms`. */
@@ -1949,7 +1962,7 @@ export class SharedFilesystem {
     return createWatchHandle(this.readyPromise, this.host, this.activeWatches, path, options);
   }
 
-  async attachSocketScope(
+  attachSocketScope(
     guest: VfsIdentity,
     directory: number,
   ): Promise<{
@@ -1957,23 +1970,14 @@ export class SharedFilesystem {
     readonly root: FileHandle;
     readonly rootIno: number;
   }> {
-    await this.readyPromise;
-    if (this.disposed || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
-    if (guest.allocator !== this.allocator) throw new FilesystemError(76);
-    let opened: { readonly scopeId: number; readonly rootIno: number };
-    try {
-      opened = await this.host.openSocketScope(guest.pid, directory, guest.caller);
-    } catch (err) {
-      if (this.disposed || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
-      if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76);
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new FilesystemError(44);
-      throw err;
-    }
-    return {
-      root: opened.scopeId,
-      rootIno: opened.rootIno,
-      client: createSocketScopeClient(this.host, opened.scopeId),
-    };
+    return attachSocketScopeOnHost(
+      this.host,
+      this.readyPromise,
+      this.allocator,
+      guest,
+      directory,
+      () => this.disposed,
+    );
   }
 
   private transitionState(next: SharedFilesystemState): void {

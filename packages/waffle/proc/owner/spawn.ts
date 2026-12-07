@@ -243,6 +243,7 @@ async function runStagePhase(
   image: OwnerImage,
   prepared: Prepared,
   forkChild: ActiveForkChild | undefined,
+  cwdStaged: boolean,
   host: OwnerSpawnHost,
   out: PreparedStage,
 ): Promise<void> {
@@ -259,6 +260,7 @@ async function runStagePhase(
         image,
         prepared,
         forkChild,
+        cwdStaged,
         host.kernel,
         exactPlan.kernelActions,
         exactPlan.sourceKernelFds,
@@ -271,6 +273,7 @@ async function runStagePhase(
       image,
       prepared,
       forkChild,
+      cwdStaged,
       host.kernel,
       prepared.stageActions,
     );
@@ -306,9 +309,13 @@ export async function serveSpawn(
     return failure(error);
   }
   const forkChild = image.activeForkChild;
+  const cwdStaged =
+    forkChild !== undefined ||
+    prepared.exactDescriptors === true ||
+    hasStageActionCwd(prepared.stageActions);
   const stage: PreparedStage = {};
   try {
-    await runStagePhase(image, prepared, forkChild, host, stage);
+    await runStagePhase(image, prepared, forkChild, cwdStaged, host, stage);
   } catch (error) {
     const mayHold =
       stage.cloned !== undefined || stage.staged !== undefined || kernelMayHoldClone(error);
@@ -316,15 +323,13 @@ export async function serveSpawn(
     return failure(error);
   }
   const { cloned, staged, exactPlan } = stage;
-  const cwdStaged =
-    forkChild !== undefined ||
-    prepared.exactDescriptors === true ||
-    hasStageActionCwd(prepared.stageActions);
   const unresolvedCwd = cwdStaged && staged !== undefined && staged.stagedCwd === undefined;
   const effectiveCwd =
     cwdStaged && staged?.stagedCwd !== undefined
       ? checkedProcessCwd(staged.stagedCwd)
       : prepared.cwd;
+  const cwdContext =
+    cwdStaged && staged !== undefined ? ({ pid: prepared.vfsPid } as const) : undefined;
   let transport: WorkerProcessTransport;
   try {
     transport = commit(image, prepared, effectiveCwd, cloned, staged, exactPlan, host);
@@ -339,12 +344,13 @@ export async function serveSpawn(
     return failure(error);
   }
   const publishedRequest =
-    effectiveCwd === prepared.request.cwd && !unresolvedCwd
+    effectiveCwd === prepared.request.cwd && !unresolvedCwd && cwdContext === undefined
       ? prepared.request
       : {
           ...prepared.request,
           cwd: effectiveCwd,
           ...(unresolvedCwd ? { unresolvedCwd: true } : {}),
+          ...(cwdContext ? { cwdContext } : {}),
         };
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
@@ -376,6 +382,7 @@ function stageKernelContext(
   image: OwnerImage,
   prepared: Prepared,
   forkChild: ActiveForkChild | undefined,
+  includeCwd: boolean,
   kernel: LaneKernel | undefined,
   actions: readonly StageFileAction[] | undefined,
   sourceFds?: readonly number[],
@@ -392,6 +399,7 @@ function stageKernelContext(
     ...(sourceFds !== undefined ? { sourceFds } : {}),
     ...(guestFds !== undefined ? { guestFds } : {}),
     ...(image.root.machineId !== undefined ? { hasMachineId: true } : {}),
+    includeCwd,
   });
 }
 

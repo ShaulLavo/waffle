@@ -17,6 +17,7 @@ import {
 } from "./directory.js";
 import { controlLoad, controlStore, controlCas, type ControlCells } from "./control.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
+import type { ExecutableCwdContext } from "../vfs/types.js";
 import { claimOutcome, readOutcome } from "./outcome.js";
 import {
   reportProcessAdmission,
@@ -134,7 +135,11 @@ export interface WorkerProcessBrokerOptions {
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
-  ): Promise<{ readonly resources: unknown[]; readonly stagedCwd?: string | null }>;
+  ): Promise<{
+    readonly resources: unknown[];
+    readonly stagedCwd?: string | null;
+    readonly cwdContext?: ExecutableCwdContext;
+  }>;
   /** The exec committed: the staged successor may become visible. */
   publishExec?(transport: WorkerProcessTransport): void;
   /** Release what `stageExec` staged for an exec that did not commit. */
@@ -683,6 +688,7 @@ export class WorkerProcessBroker {
         fds: message.request.fds,
         ...(message.request.exactDescriptors ? { exactDescriptors: true } : {}),
         ...(stagedExec.stagedCwd === null ? { unresolvedCwd: true } : {}),
+        ...(stagedExec.cwdContext ? { cwdContext: stagedExec.cwdContext } : {}),
       };
       supervisor.beginReplacement(transport.pid, {
         request: execRequest,

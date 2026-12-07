@@ -93,6 +93,7 @@ export function snapshot(
     ...(spec.signalDefault === undefined ? {} : { signalDefault: spec.signalDefault }),
     ...(searchPath === undefined ? {} : { searchPath }),
     ...(spec.unresolvedCwd ? { unresolvedCwd: true } : {}),
+    ...(spec.cwdContext === undefined ? {} : { cwdContext: { ...spec.cwdContext } }),
     ...snapshotSpawnWorker(spec.worker),
   };
 }

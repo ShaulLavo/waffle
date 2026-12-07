@@ -1,10 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
+import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import { EACCES, EIO, ENOTCAPABLE } from "../core/control/errno.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
+import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { decodePathBytes } from "../core/path-bytes.js";
 import { normalize } from "../core/path.js";
 import {
   RIGHTS_ALL,
+  RIGHTS_SET_MODE,
+  RIGHT_FD_FDSTAT_SET_FLAGS,
+  RIGHT_FD_FILESTAT_GET,
+  RIGHT_FD_FILESTAT_SET_MODE,
   RIGHT_FD_READ,
   RIGHT_FD_READDIR,
   RIGHT_FD_WRITE,
@@ -12,8 +19,10 @@ import {
   RIGHT_PATH_FILESTAT_GET,
   RIGHT_PATH_OPEN,
 } from "../core/rights.js";
+import { Wasi } from "../core/wasi.js";
 import { ProcessABI, type ProcessService } from "../proc/abi.js";
 import { directoryState } from "../proc/directory.js";
+import { installWorkerBindings } from "../proc/filesystem-codec.js";
 import { exportExactSpawnBindings, prepareExactExec } from "../proc/owner/exact-bindings.js";
 import { finalizeExactStage, planExactStage } from "../proc/owner/exact-stage.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
@@ -29,7 +38,7 @@ import {
 } from "../proc/owner/lane.js";
 import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
-import type { OwnerLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js";
+import type { OwnerLaunchPayload, OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import { PipeController, pipeSharedHandle } from "../proc/pipes.js";
 import { ExecutableNotRunnable, ExecutableRegistry } from "../proc/registry.js";
@@ -49,7 +58,9 @@ import {
   type WorkerDescriptorCodec,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
+import { encodeBytePath } from "../vfs/bytes.js";
 import { VfsEngine } from "../vfs/engine.js";
+import { DEFAULT_EXEC_CALLER } from "../vfs/engine-host-ops.js";
 import {
   KernelProcessTable,
   MAX_OPEN_FDS_PER_PROCESS,
@@ -59,7 +70,7 @@ import {
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { LANE_TOTAL_BYTES, MAX_SPAWN_FDS, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
-import type { CallerContext } from "../vfs/types.js";
+import { ROOT_CALLER, type CallerContext, type ExecutableCwdContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
 
 const enc = new TextEncoder();
@@ -152,7 +163,11 @@ function makeAbiHarness() {
   };
 }
 
-async function createExactOwnerHarness(options?: { readonly machineId?: string }) {
+async function createExactOwnerHarness(options?: {
+  readonly machineId?: string;
+  readonly caller?: CallerContext;
+  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+}) {
   const pinRegistry = new PinWordRegistry();
   const engine = new VfsEngine();
   const processTable = new KernelProcessTable(engine, { pinRegistry });
@@ -166,7 +181,7 @@ async function createExactOwnerHarness(options?: { readonly machineId?: string }
   const spawns = new SpawnHost({ dispatcher, processTable, supervisor });
   const ports: MessagePort[] = [];
 
-  const parentCaller: CallerContext = { pid: 100, uid: 0, gid: 0, umask: 0o022 };
+  const parentCaller: CallerContext = options?.caller ?? { pid: 100, uid: 0, gid: 0, umask: 0o022 };
   const parentSab = makeLaneSab(supervisor.ownerEpoch);
   const parentSlots = new SharedArrayBuffer(slotTableByteLength(64));
   const parentAdmitted = supervisor.registerExternalLane(10, parentSab);
@@ -202,12 +217,15 @@ async function createExactOwnerHarness(options?: { readonly machineId?: string }
   const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
   const payloads: OwnerLaunchPayload[] = [];
   const errors: unknown[] = [];
-  const owner = new ProcessOwnerService({
-    postMessage: (message: OwnerPageMessage) => {
-      if (message.type === "launch") payloads.push(message.payload);
-      if (message.type === "fault") errors.push(message.message);
+  const owner = new ProcessOwnerService(
+    {
+      postMessage: (message: OwnerPageMessage) => {
+        if (message.type === "launch") payloads.push(message.payload);
+        if (message.type === "fault") errors.push(message.message);
+      },
     },
-  });
+    options?.barrier,
+  );
   owner.handle({ type: "doorbell", doorbell });
   owner.handle({ type: "kernel", lane: authSab, epoch: supervisor.ownerEpoch });
   owner.handle({
@@ -261,6 +279,7 @@ async function createExactOwnerHarness(options?: { readonly machineId?: string }
   };
 
   return {
+    engine,
     parentVfs,
     processTable,
     dispatcher,
@@ -1684,34 +1703,34 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
   });
 });
 
-describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen cwd, strict fd set, virtual addopen)", () => {
-  function exactRootSpawnRequest(
-    rootKfd: number,
-    overrides: Partial<OwnerSpawnRequest> = {},
-  ): OwnerSpawnRequest {
-    return {
-      executable: "/bin/child",
-      argv: ["child"],
-      env: {},
-      cwd: "/",
-      job: 20,
-      fds: [],
-      exactDescriptors: true,
-      bindings: [
-        {
-          fd: 3,
-          reference: 0,
-          rightsBase: RIGHTS_ALL,
-          rightsInheriting: RIGHTS_ALL,
-          preopen: "/",
-        },
-      ],
-      resources: [{ kind: "vfs", resource: "directory", kernelFd: rootKfd }],
-      launchData: false,
-      ...overrides,
-    };
-  }
+function exactRootSpawnRequest(
+  rootKfd: number,
+  overrides: Partial<OwnerSpawnRequest> = {},
+): OwnerSpawnRequest {
+  return {
+    executable: "/bin/child",
+    argv: ["child"],
+    env: {},
+    cwd: "/",
+    job: 20,
+    fds: [],
+    exactDescriptors: true,
+    bindings: [
+      {
+        fd: 3,
+        reference: 0,
+        rightsBase: RIGHTS_ALL,
+        rightsInheriting: RIGHTS_ALL,
+        preopen: "/",
+      },
+    ],
+    resources: [{ kind: "vfs", resource: "directory", kernelFd: rootKfd }],
+    launchData: false,
+    ...overrides,
+  };
+}
 
+describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen cwd, strict fd set, virtual addopen)", () => {
   test("R2-P1 #1a: descriptorless exact spawn stages and publishes parent's live kernel cwd", async () => {
     const h = await createExactOwnerHarness();
     try {
@@ -2150,6 +2169,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       const b1 = p1.transport.bindings.find((b) => b.fd === 1)!;
       const b2 = p1.transport.bindings.find((b) => b.fd === 2)!;
       const b5 = p1.transport.bindings.find((b) => b.fd === 5)!;
+      expect(b1.reference).toBe(b2.reference);
       expect(res1[b1.reference]).toEqual({ kind: "null-device-staged", fdflags: 0 });
       expect(res1[b2.reference]).toEqual({ kind: "null-device-staged", fdflags: 0 });
       expect(res1[b5.reference]).toEqual({
@@ -2426,6 +2446,966 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         kind: "vfs-staged",
         resource: "file",
       });
+    } finally {
+      await h.dispose();
+    }
+  });
+});
+
+function createKernelBackedRegistry(
+  engine: VfsEngine,
+  processTable: KernelProcessTable,
+): ExecutableRegistry {
+  const lookup = (path: string, cwdContext?: ExecutableCwdContext) => {
+    if (!cwdContext) return engine.resolveExecutablePath(path, DEFAULT_EXEC_CALLER);
+    return processTable.withCwdRefForContext(cwdContext, (cwd) =>
+      engine.resolveExecutablePath(path, DEFAULT_EXEC_CALLER, {
+        cwd,
+        allowRelative: true,
+        followFinal: true,
+      }),
+    );
+  };
+  const read = async (
+    path: string,
+    cwdContext?: ExecutableCwdContext,
+  ): Promise<Uint8Array | undefined> => {
+    const open = (cwd?: Parameters<VfsEngine["openPath"]>[3]) =>
+      engine.openPath(encodeBytePath(path), { access: "read" }, DEFAULT_EXEC_CALLER, cwd);
+    try {
+      const file = cwdContext
+        ? await processTable.withCwdRefForContext(cwdContext, open)
+        : await open();
+      try {
+        const st = await file.stat();
+        if (st.kind === "directory") return undefined;
+        const out = new Uint8Array(Number(st.size));
+        const n = await file.read(out, { offset: 0n });
+        return out.subarray(0, n);
+      } finally {
+        await file.close();
+      }
+    } catch {
+      return undefined;
+    }
+  };
+  return new ExecutableRegistry(lookup, read);
+}
+
+async function writeExecutableFile(
+  engine: VfsEngine,
+  path: string | Uint8Array,
+  content: string,
+): Promise<void> {
+  const file = await engine.openPath(
+    encodeBytePath(path),
+    { access: "readwrite", create: true, truncate: true, mode: 0o755 },
+    ROOT_CALLER,
+  );
+  try {
+    await file.write(enc.encode(content));
+  } finally {
+    await file.close();
+  }
+}
+
+const fdstatImportBody = [0x02, 0x16].concat(
+  Array.from(enc.encode("wasi_snapshot_preview1")),
+  [0x0d],
+  Array.from(enc.encode("fd_fdstat_get")),
+  [0x00, 0x00, 0x16],
+  Array.from(enc.encode("wasi_snapshot_preview1")),
+  [0x13],
+  Array.from(enc.encode("fd_fdstat_set_flags")),
+  [0x00, 0x00],
+);
+const fdstatProbeModule = new WebAssembly.Module(
+  new Uint8Array(
+    [
+      0x00,
+      0x61,
+      0x73,
+      0x6d,
+      0x01,
+      0x00,
+      0x00,
+      0x00,
+      0x01,
+      0x07,
+      0x01,
+      0x60,
+      0x02,
+      0x7f,
+      0x7f,
+      0x01,
+      0x7f,
+      0x02,
+      fdstatImportBody.length,
+    ].concat(fdstatImportBody),
+  ),
+);
+
+function wasiFdstatOps(wasi: Wasi): {
+  readonly fd_fdstat_get: (fd: number, ptr: number) => number;
+  readonly fd_fdstat_set_flags: (fd: number, flags: number) => number;
+} {
+  return wasi.imports(fdstatProbeModule).wasi_snapshot_preview1 as {
+    readonly fd_fdstat_get: (fd: number, ptr: number) => number;
+    readonly fd_fdstat_set_flags: (fd: number, flags: number) => number;
+  };
+}
+
+function createEmptyChildWasi(): {
+  readonly wasi: Wasi;
+  readonly memory: WebAssembly.Memory;
+  readonly descriptors: DescriptorTable;
+} {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const wasi = new Wasi({
+    fs: {} as never,
+    args: [],
+    env: {},
+    preopens: {},
+    stdio: [null, null, null],
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+  });
+  wasi.bindMemory(memory);
+  return { wasi, memory, descriptors: wasi.descriptors };
+}
+
+function readWasiFdstat(
+  wasi: Wasi,
+  memory: WebAssembly.Memory,
+  fd: number,
+): {
+  readonly errno: number;
+  readonly fdflags: number;
+  readonly base: bigint;
+  readonly inherit: bigint;
+} {
+  const ptr = 256;
+  const errno = wasiFdstatOps(wasi).fd_fdstat_get(fd, ptr);
+  const view = new DataView(memory.buffer);
+  return {
+    errno,
+    fdflags: view.getUint16(ptr + 2, true),
+    base: view.getBigUint64(ptr + 8, true),
+    inherit: view.getBigUint64(ptr + 16, true),
+  };
+}
+
+describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw-byte/explicit cwd, null OFD sharing, symlinked /etc)", () => {
+  test("R3-P1 #1a: relative spawn, relative PATH, relative shebang, and exact exec resolve against retained kernel cwd across post-stage directory rename", async () => {
+    let onCloned: (() => Promise<void>) | undefined;
+    const h = await createExactOwnerHarness({
+      barrier: async (step) => {
+        if (step === "cloned" && onCloned) await onCloned();
+      },
+    });
+    try {
+      const modOrig = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+      const modRepl = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+      await h.parentVfs.mkdir("/bin", 0o755);
+      await writeExecutableFile(h.engine, "/bin/prog-orig", "orig");
+      await writeExecutableFile(h.engine, "/bin/prog-repl", "repl");
+      await writeExecutableFile(h.engine, "/bin/rel-script", "#!./interp\n");
+
+      await h.parentVfs.mkdir("/dir", 0o755);
+      await h.parentVfs.mkdir("/dir/sub", 0o755);
+      await writeExecutableFile(h.engine, "/dir/prog", "#!/bin/prog-orig\n");
+      await h.parentVfs.symlink("/bin/prog-orig", "/dir/sub/tool");
+      await h.parentVfs.symlink("/bin/prog-orig", "/dir/interp");
+      await h.parentVfs.chdir("/dir");
+
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const registry = createKernelBackedRegistry(h.engine, h.processTable);
+      registry.register("/bin/prog-orig", { module: modOrig, adapter: "orig" });
+      registry.register("/bin/prog-repl", { module: modRepl, adapter: "repl" });
+
+      // Stage exact spawn while cwd is /dir; at post-stage "cloned" barrier rename /dir -> /dir-moved
+      // and populate a replacement /dir pointing at /bin/prog-repl.
+      let renamed = false;
+      onCloned = async () => {
+        if (renamed) return;
+        renamed = true;
+        await h.parentVfs.rename("/dir", "/dir-moved");
+        await h.parentVfs.mkdir("/dir", 0o755);
+        await h.parentVfs.mkdir("/dir/sub", 0o755);
+        await writeExecutableFile(h.engine, "/dir/prog", "#!/bin/prog-repl\n");
+        await h.parentVfs.symlink("/bin/prog-repl", "/dir/sub/tool");
+        await h.parentVfs.symlink("/bin/prog-repl", "/dir/interp");
+      };
+
+      const childPid = await h.submitSpawn(
+        exactRootSpawnRequest(rootKfd, { executable: "./prog", argv: ["./prog"] }),
+      );
+      expect(childPid).toBeGreaterThan(0);
+      expect(renamed).toBe(true);
+      const payload = h.payloads.at(-1)!;
+      // The snapshot string still says "/dir", while cwdContext pins the child's retained /dir-moved inode.
+      expect(payload.request.cwd).toBe("/dir");
+      expect(payload.request.cwdContext).toEqual({ pid: payload.vfsPid });
+
+      // 1. Direct relative executable resolves from /dir-moved ("orig"), NEVER replacement /dir ("repl").
+      const direct = await registry.resolve(
+        "./prog",
+        payload.request.cwd,
+        () => {},
+        ["./prog"],
+        undefined,
+        undefined,
+        payload.request.cwdContext,
+      );
+      expect(direct.kind === "module" && direct.adapter).toBe("orig");
+
+      // 2. Relative PATH entry resolves from /dir-moved ("orig").
+      const viaPath = await registry.resolve(
+        "tool",
+        payload.request.cwd,
+        () => {},
+        ["tool"],
+        undefined,
+        "sub",
+        payload.request.cwdContext,
+      );
+      expect(viaPath.kind === "module" && viaPath.adapter).toBe("orig");
+
+      // 3. Relative #! interpreter resolves from /dir-moved ("orig").
+      const viaShebang = await registry.resolve(
+        "/bin/rel-script",
+        payload.request.cwd,
+        () => {},
+        ["/bin/rel-script"],
+        undefined,
+        undefined,
+        payload.request.cwdContext,
+      );
+      expect(viaShebang.kind === "module" && viaShebang.adapter).toBe("orig");
+
+      // 4. Exact exec retains directory identity across rename between staging and admission.
+      await h.parentVfs.mkdir("/exec-dir", 0o755);
+      await writeExecutableFile(h.engine, "/exec-dir/prog", "#!/bin/prog-orig\n");
+      await h.parentVfs.chdir("/exec-dir");
+      const sab = makeLaneSab(h.supervisor.ownerEpoch);
+      const ch = new MessageChannel();
+      h.ports.push(ch.port1, ch.port2);
+      const attached = (await h.spawns.handle(
+        {
+          id: 0,
+          type: "attachSpawnedLane",
+          laneId: 71,
+          sab,
+          doorbellPort: ch.port1,
+          pid: 311,
+          mode: "create",
+          parentPid: 100,
+          parentCaller: { pid: 100, uid: 0, gid: 0, umask: 0o022 },
+          generation: 1,
+        },
+        0,
+      )) as { readonly stagedCwd: string | null } | undefined;
+      expect(attached).toEqual({ stagedCwd: "/exec-dir" });
+      const execStaging = new ExecStaging(
+        {
+          stageSuccessor: async () => ({
+            identity: { pid: 311, laneId: 71 } as never,
+            kernelFds: [],
+            stagedCwd: attached?.stagedCwd,
+            publish: () => {},
+            rollback: async () => {},
+          }),
+        } as never,
+        { retainSuccessor: () => undefined } as never,
+        { discard: () => ({ discard: () => {} }) as never },
+      );
+      const source = {
+        ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
+        data: { filesystem: { pid: 100, laneId: 10 } },
+      };
+      const target = {
+        ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
+        exactDescriptors: true,
+      };
+      const stagedExec = await execStaging.stage(target, source, [], () => true);
+      expect(stagedExec.cwdContext).toEqual({ pid: 311 });
+
+      // Rename /exec-dir -> /exec-dir-moved and create replacement /exec-dir after exec staging.
+      await h.parentVfs.rename("/exec-dir", "/exec-dir-moved");
+      await h.parentVfs.mkdir("/exec-dir", 0o755);
+      await writeExecutableFile(h.engine, "/exec-dir/prog", "#!/bin/prog-repl\n");
+
+      const execResolved = await registry.resolve(
+        "./prog",
+        stagedExec.stagedCwd ?? "/",
+        () => {},
+        ["./prog"],
+        undefined,
+        undefined,
+        stagedExec.cwdContext,
+      );
+      expect(execResolved.kind === "module" && execResolved.adapter).toBe("orig");
+
+      // 5. Guest JSON cannot spoof host-only cwdContext.
+      const abiHarness = makeAbiHarness();
+      const spawnImport = abiHarness.abi.imports.spawn as (ptr: number, len: number) => number;
+      expect(
+        spawnImport(
+          ...abiHarness.writeJson({
+            executable: "./prog",
+            argv: ["./prog"],
+            env: {},
+            cwd: "/",
+            job: 0,
+            fds: [],
+            cwdContext: { pid: 1 },
+          }),
+        ),
+      ).toBe(-ProcessErrno.INVAL);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R3-P1 #1b: short relative executable and relative symlink succeed inside a stable cwd longer than VFS PATH_MAX (4096)", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      const mod = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+      await h.parentVfs.mkdir("/bin", 0o755);
+      await writeExecutableFile(h.engine, "/bin/long-target", "ok");
+
+      const seg = "p".repeat(200);
+      for (let i = 0; i < 23; i++) {
+        await h.parentVfs.mkdir(seg, 0o755);
+        await h.parentVfs.chdir(seg);
+      }
+      const deepCwd = await h.processTable.reconstructCwd(100);
+      expect(deepCwd).not.toBeNull();
+      expect(deepCwd!.length).toBeGreaterThan(4096);
+      expect(deepCwd!.length).toBeLessThan(65_535);
+
+      const progFd = await h.parentVfs.open("prog", {
+        access: "readwrite",
+        create: true,
+        mode: 0o755,
+      });
+      await h.parentVfs.writev(progFd, [enc.encode("#!/bin/long-target\n")]);
+      await h.parentVfs.closeFd(progFd);
+      await h.parentVfs.symlink("./prog", "link-prog");
+
+      // Proves pathname concatenation exceeds PATH_MAX and fails.
+      await expect(h.engine.resolveExecutablePath(`${deepCwd}/prog`)).rejects.toMatchObject({
+        errno: 36, // ENAMETOOLONG
+      });
+
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const childPid = await h.submitSpawn(
+        exactRootSpawnRequest(rootKfd, { executable: "./prog", argv: ["./prog"] }),
+      );
+      expect(childPid).toBeGreaterThan(0);
+      const payload = h.payloads.at(-1)!;
+      const registry = createKernelBackedRegistry(h.engine, h.processTable);
+      registry.register("/bin/long-target", { module: mod, adapter: "long-ok" });
+
+      const direct = await registry.resolve(
+        "./prog",
+        payload.request.cwd,
+        () => {},
+        ["./prog"],
+        undefined,
+        undefined,
+        payload.request.cwdContext,
+      );
+      expect(direct.kind === "module" && direct.adapter).toBe("long-ok");
+
+      const viaSymlink = await registry.resolve(
+        "./link-prog",
+        payload.request.cwd,
+        () => {},
+        ["./link-prog"],
+        undefined,
+        undefined,
+        payload.request.cwdContext,
+      );
+      expect(viaSymlink.kind === "module" && viaSymlink.adapter).toBe("long-ok");
+
+      const viaPath = await registry.resolve(
+        "prog",
+        payload.request.cwd,
+        () => {},
+        ["prog"],
+        undefined,
+        ".",
+        payload.request.cwdContext,
+      );
+      expect(viaPath.kind === "module" && viaPath.adapter).toBe("long-ok");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R3-P1 #2: staged descriptor-alias opens preserve exact WASI rights caps in fd_fdstat_get and refuse unauthorized reopen of write-only /dev/null and pipes", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      await h.parentVfs.mkdir("/attenuated", 0o755);
+      const fSeed = await h.parentVfs.open("/attenuated/data.txt", {
+        access: "readwrite",
+        create: true,
+        mode: 0o644,
+      });
+      await h.parentVfs.writev(fSeed, [enc.encode("abc")]);
+      await h.parentVfs.closeFd(fSeed);
+
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const dirKfd = await h.parentVfs.open("/attenuated", { access: "read", directory: true });
+      const fileKfd = await h.parentVfs.open("/attenuated/data.txt", { access: "read" });
+
+      const dirAttenuatedBase = RIGHT_PATH_OPEN | RIGHT_FD_READDIR | RIGHT_FD_FILESTAT_GET;
+      const dirAttenuatedInherit = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET;
+      const fileAttenuatedBase = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET;
+
+      const pipe = new PipeController({
+        capacity: 4096,
+        registry: h.pipeRegistry,
+        relay: "manual",
+      });
+      const pipeRead = pipe.retain(h.rootTransport.pid, "read");
+      const pipeWrite = pipe.retain(h.rootTransport.pid, "write");
+      h.registerPipe(pipe, pipeWrite);
+      const wh = pipeWrite.handle();
+      const pipeAttenuatedBase = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET;
+
+      // 1. Reopen attenuated directory via /dev/fd/4 and /proc/self/fd/4, attenuated regular file
+      //    via /dev/fd/6, and attenuated pipe via /dev/stdout.
+      const childPid = await h.submitSpawn({
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: [
+          { fd: 1, reference: 3, rightsBase: pipeAttenuatedBase, rightsInheriting: 0n },
+          {
+            fd: 3,
+            reference: 0,
+            rightsBase: RIGHTS_ALL | RIGHTS_SET_MODE,
+            rightsInheriting: RIGHTS_ALL | RIGHTS_SET_MODE,
+            preopen: "/",
+          },
+          {
+            fd: 4,
+            reference: 1,
+            rightsBase: dirAttenuatedBase,
+            rightsInheriting: dirAttenuatedInherit,
+          },
+          {
+            fd: 6,
+            reference: 2,
+            rightsBase: fileAttenuatedBase,
+            rightsInheriting: 0n,
+          },
+        ],
+        resources: [
+          { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+          { kind: "vfs", resource: "directory", kernelFd: dirKfd },
+          { kind: "vfs", resource: "file", kernelFd: fileKfd },
+          {
+            kind: "pipe",
+            pipeId: wh.id,
+            mode: "write",
+            slot: wh.slot,
+            incarnation: wh.incarnation,
+          },
+        ],
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 5,
+            path: "/dev/fd/4",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 7,
+            path: "/proc/self/fd/4",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 8,
+            path: "/dev/fd/6",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 9,
+            path: "/dev/stdout",
+            options: { access: "write" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        launchData: false,
+      });
+      expect(childPid).toBeGreaterThan(0);
+      const payload = h.payloads.at(-1)!;
+      const byFd = new Map(payload.transport.bindings.map((b) => [b.fd, b]));
+      expect(byFd.get(5)!.rightsBase).toBe(dirAttenuatedBase);
+      expect(byFd.get(5)!.rightsInheriting).toBe(dirAttenuatedInherit);
+      expect(byFd.get(7)!.rightsBase).toBe(dirAttenuatedBase);
+      expect(byFd.get(7)!.rightsInheriting).toBe(dirAttenuatedInherit);
+      expect((byFd.get(8)!.rightsBase & RIGHT_FD_READ) !== 0n).toBe(true);
+      expect((byFd.get(8)!.rightsBase & RIGHT_FD_FILESTAT_SET_MODE) === 0n).toBe(true);
+      expect(byFd.get(9)!.rightsBase).toBe(pipeAttenuatedBase);
+      expect(byFd.get(9)!.rightsInheriting).toBe(0n);
+
+      // Install child bindings into a real Wasi DescriptorTable and verify live fd_fdstat_get.
+      const { wasi, memory, descriptors } = createEmptyChildWasi();
+      const stubFallback: WorkerDescriptorCodec = {
+        export: () => {
+          throw new Error("unused");
+        },
+        import: (token) => {
+          const obj = token as { kind?: string; resource?: string; kernelFd?: number };
+          if (obj.kind === "filesystem") {
+            return new OpenDescription(
+              obj.resource === "directory"
+                ? { kind: "directory", handle: obj.kernelFd! }
+                : { kind: "file", handle: obj.kernelFd!, append: false, fdflags: 0 },
+            );
+          }
+          return new OpenDescription(makeDummyStream("pipe"));
+        },
+        discard: () => {},
+      };
+      const joined = joinSpawnResources(
+        payload.transport.resources as CommittedResource[],
+        {
+          entries: [
+            { kind: "vfs" },
+            { kind: "vfs" },
+            { kind: "vfs" },
+            { kind: "pipe", fdflags: new SharedArrayBuffer(4) },
+          ],
+        },
+        (reservation) =>
+          ({
+            id: wh.id,
+            mode: reservation.mode,
+            slot: wh.slot,
+            incarnation: wh.incarnation,
+            fdflags: new SharedArrayBuffer(4),
+            ring: new SharedArrayBuffer(64),
+          }) as never,
+        payload.transport.bindings,
+      );
+      installWorkerBindings(
+        { ...payload.transport, resources: joined },
+        descriptors,
+        createRuntimeTerminalCodec({ fallback: stubFallback }),
+      );
+
+      const stat5 = readWasiFdstat(wasi, memory, 5);
+      expect(stat5.errno).toBe(0);
+      expect(stat5.base).toBe(dirAttenuatedBase);
+      expect(stat5.inherit).toBe(dirAttenuatedInherit);
+
+      const stat7 = readWasiFdstat(wasi, memory, 7);
+      expect(stat7.errno).toBe(0);
+      expect(stat7.base).toBe(dirAttenuatedBase);
+      expect(stat7.inherit).toBe(dirAttenuatedInherit);
+
+      const stat8 = readWasiFdstat(wasi, memory, 8);
+      expect(stat8.errno).toBe(0);
+      expect((stat8.base & RIGHT_FD_FILESTAT_SET_MODE) === 0n).toBe(true);
+
+      const stat9 = readWasiFdstat(wasi, memory, 9);
+      expect(stat9.errno).toBe(0);
+      expect(stat9.base).toBe(pipeAttenuatedBase);
+      expect((stat9.base & RIGHT_FD_FDSTAT_SET_FLAGS) === 0n).toBe(true);
+
+      // 2. Reopening an earlier write-only virtual /dev/null for O_RDONLY or O_RDWR returns -EACCES.
+      for (const access of ["read", "readwrite"] as const) {
+        const denied = await h.submitSpawn(
+          exactRootSpawnRequest(rootKfd, {
+            stageActions: [
+              {
+                kind: "open",
+                targetFd: 1,
+                path: "/dev/null",
+                options: { access: "write" },
+                cloexec: false,
+                nonBlock: false,
+              },
+              {
+                kind: "open",
+                targetFd: 2,
+                path: "/dev/fd/1",
+                options: { access },
+                cloexec: false,
+                nonBlock: false,
+              },
+            ],
+          }),
+        );
+        expect(denied).toBe(-EACCES);
+      }
+
+      // 3. Reopening the write-only virtual /dev/null with O_WRONLY succeeds and shares its OFD.
+      const okNullAlias = await h.submitSpawn(
+        exactRootSpawnRequest(rootKfd, {
+          stageActions: [
+            {
+              kind: "open",
+              targetFd: 1,
+              path: "/dev/null",
+              options: { access: "write" },
+              cloexec: false,
+              nonBlock: false,
+            },
+            {
+              kind: "open",
+              targetFd: 2,
+              path: "/dev/fd/1",
+              options: { access: "write" },
+              cloexec: false,
+              nonBlock: false,
+            },
+          ],
+        }),
+      );
+      expect(okNullAlias).toBeGreaterThan(0);
+      const pNull = h.payloads.at(-1)!;
+      const nb1 = pNull.transport.bindings.find((b) => b.fd === 1)!;
+      const nb2 = pNull.transport.bindings.find((b) => b.fd === 2)!;
+      expect(nb1.reference).toBe(nb2.reference);
+      expect((nb2.rightsBase & RIGHT_FD_READ) === 0n).toBe(true);
+      expect((nb2.rightsBase & RIGHT_FD_WRITE) !== 0n).toBe(true);
+
+      // 4. Reopening the write-only pipe with O_RDONLY returns -EACCES.
+      const pipeDenied = await h.submitSpawn({
+        executable: "/bin/child",
+        argv: ["child"],
+        env: {},
+        cwd: "/",
+        job: 20,
+        fds: [],
+        exactDescriptors: true,
+        bindings: [
+          { fd: 1, reference: 1, rightsBase: pipeAttenuatedBase, rightsInheriting: 0n },
+          {
+            fd: 3,
+            reference: 0,
+            rightsBase: RIGHTS_ALL,
+            rightsInheriting: RIGHTS_ALL,
+            preopen: "/",
+          },
+        ],
+        resources: [
+          { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+          {
+            kind: "pipe",
+            pipeId: wh.id,
+            mode: "write",
+            slot: wh.slot,
+            incarnation: wh.incarnation,
+          },
+        ],
+        stageActions: [
+          {
+            kind: "open",
+            targetFd: 6,
+            path: "/dev/stdout",
+            options: { access: "read" },
+            cloexec: false,
+            nonBlock: false,
+          },
+        ],
+        launchData: false,
+      });
+      expect(pipeDenied).toBe(-EACCES);
+
+      pipeWrite.close();
+      pipeRead.close();
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R3-P2 #3: explicit-cwd non-exact spawn succeeds from >65 KiB parent cwd, and raw-byte non-UTF-8 cwd launches absolute and relative executables in exact spawn and exact exec", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      const mod = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
+      await h.parentVfs.mkdir("/bin", 0o755);
+      await h.parentVfs.mkdir("/explicit", 0o755);
+      await writeExecutableFile(h.engine, "/bin/abs-prog", "abs");
+
+      // Part A: Raw-byte (non-UTF-8) cwd for both exact spawn and exact exec.
+      const rawDirPath = decodePathBytes(new Uint8Array([0x2f, 0xff, 0xfe]));
+      await h.parentVfs.mkdir(rawDirPath, 0o755);
+      const rawProgPath = decodePathBytes(
+        new Uint8Array([0x2f, 0xff, 0xfe, 0x2f, 0x72, 0x75, 0x6e]), // /\xff\xfe/run
+      );
+      await writeExecutableFile(h.engine, rawProgPath, "#!/bin/abs-prog\n");
+      await h.processTable.chdir(100, rawDirPath);
+
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const spawnRaw = await h.submitSpawn(
+        exactRootSpawnRequest(rootKfd, {
+          executable: "/bin/abs-prog",
+          argv: ["/bin/abs-prog"],
+        }),
+      );
+      expect(spawnRaw).toBeGreaterThan(0);
+      const rawPayload = h.payloads.at(-1)!;
+      expect(rawPayload.cwdStaged).toBe(true);
+      expect(rawPayload.request.cwd).toBe("/");
+      expect(rawPayload.request.unresolvedCwd).toBe(true);
+      expect(rawPayload.request.cwdContext).toEqual({ pid: rawPayload.vfsPid });
+
+      const registry = createKernelBackedRegistry(h.engine, h.processTable);
+      registry.register("/bin/abs-prog", { module: mod, adapter: "abs-ok" });
+
+      const resolvedAbs = await registry.resolve(
+        "/bin/abs-prog",
+        null,
+        () => {},
+        ["/bin/abs-prog"],
+        undefined,
+        undefined,
+        rawPayload.request.cwdContext,
+      );
+      expect(resolvedAbs.kind === "module" && resolvedAbs.adapter).toBe("abs-ok");
+
+      const resolvedRel = await registry.resolve(
+        "./run",
+        null,
+        () => {},
+        ["./run"],
+        undefined,
+        undefined,
+        rawPayload.request.cwdContext,
+      );
+      expect(resolvedRel.kind === "module" && resolvedRel.adapter).toBe("abs-ok");
+
+      // Exact exec from the raw-byte cwd must not throw TypeError and admits both absolute & relative.
+      const sab = makeLaneSab(h.supervisor.ownerEpoch);
+      const ch = new MessageChannel();
+      h.ports.push(ch.port1, ch.port2);
+      const attachedRaw = (await h.spawns.handle(
+        {
+          id: 0,
+          type: "attachSpawnedLane",
+          laneId: 75,
+          sab,
+          doorbellPort: ch.port1,
+          pid: 315,
+          mode: "create",
+          parentPid: 100,
+          parentCaller: { pid: 100, uid: 0, gid: 0, umask: 0o022 },
+          generation: 1,
+        },
+        0,
+      )) as { readonly stagedCwd: string | null } | undefined;
+      expect(attachedRaw).toEqual({ stagedCwd: null });
+      const execResolvedRel = await registry.resolve(
+        "./run",
+        null,
+        () => {},
+        ["./run"],
+        undefined,
+        undefined,
+        { pid: 315 },
+      );
+      expect(execResolvedRel.kind === "module" && execResolvedRel.adapter).toBe("abs-ok");
+
+      // Part B: Non-exact preopen-only spawn with short explicit cwd from >65,535-byte parent cwd.
+      await h.parentVfs.chdir("/");
+      const segment = "q".repeat(240);
+      for (let step = 0; step < 273; step++) {
+        await h.parentVfs.mkdir(segment, 0o755);
+        await h.parentVfs.chdir(segment);
+      }
+      const deepCwd = await h.processTable.reconstructCwd(100);
+      expect(deepCwd!.length).toBeGreaterThan(65_535);
+
+      const nonExactPid = await h.submitSpawn({
+        executable: "/bin/abs-prog",
+        argv: ["/bin/abs-prog"],
+        env: {},
+        cwd: "/explicit",
+        job: 20,
+        fds: [],
+        bindings: [],
+        resources: [],
+        stagePreopens: [{ path: "/" }],
+        launchData: false,
+      });
+      expect(nonExactPid).toBeGreaterThan(0);
+      const nonExactPayload = h.payloads.at(-1)!;
+      expect(nonExactPayload.cwdStaged).toBeUndefined();
+      expect(nonExactPayload.request.cwd).toBe("/explicit");
+      expect(nonExactPayload.request.unresolvedCwd).toBeUndefined();
+      expect(nonExactPayload.transport.cwd).toBe("/explicit");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R3-P2 #4: dup2 of staged /dev/null shares one OpenDescription and live O_NONBLOCK flags while separate opens stay independent", async () => {
+    const h = await createExactOwnerHarness();
+    try {
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const childPid = await h.submitSpawn(
+        exactRootSpawnRequest(rootKfd, {
+          stageActions: [
+            {
+              kind: "open",
+              targetFd: 1,
+              path: "/dev/null",
+              options: { access: "write" },
+              cloexec: false,
+              nonBlock: false,
+            },
+            { kind: "dup2", oldFd: 1, newFd: 2 },
+            {
+              kind: "open",
+              targetFd: 4,
+              path: "/dev/null",
+              options: { access: "write" },
+              cloexec: false,
+              nonBlock: false,
+            },
+          ],
+        }),
+      );
+      expect(childPid).toBeGreaterThan(0);
+      const payload = h.payloads.at(-1)!;
+      const b1 = payload.transport.bindings.find((b) => b.fd === 1)!;
+      const b2 = payload.transport.bindings.find((b) => b.fd === 2)!;
+      const b4 = payload.transport.bindings.find((b) => b.fd === 4)!;
+      expect(b1.reference).toBe(b2.reference);
+      expect(b4.reference).not.toBe(b1.reference);
+
+      const { wasi, memory, descriptors } = createEmptyChildWasi();
+      const joined = joinSpawnResources(
+        payload.transport.resources as CommittedResource[],
+        { entries: [{ kind: "vfs" }] },
+        () => {
+          throw new Error("no pipes");
+        },
+        payload.transport.bindings,
+      );
+      installWorkerBindings(
+        { ...payload.transport, resources: joined },
+        descriptors,
+        createRuntimeTerminalCodec({
+          fallback: {
+            export: () => {
+              throw new Error("unused");
+            },
+            import: (token) => {
+              const obj = token as { kernelFd: number };
+              return new OpenDescription({ kind: "directory", handle: obj.kernelFd });
+            },
+            discard: () => {},
+          },
+        }),
+      );
+
+      expect(descriptors.get(1)!.description).toBe(descriptors.get(2)!.description);
+      expect(descriptors.get(4)!.description).not.toBe(descriptors.get(1)!.description);
+
+      // Setting O_NONBLOCK on fd 1 is immediately observed through fd 2, not fd 4.
+      const p1 = wasiFdstatOps(wasi);
+      expect(p1.fd_fdstat_set_flags(1, FDFLAG_NONBLOCK)).toBe(0);
+      expect(readWasiFdstat(wasi, memory, 1).fdflags).toBe(FDFLAG_NONBLOCK);
+      expect(readWasiFdstat(wasi, memory, 2).fdflags).toBe(FDFLAG_NONBLOCK);
+      expect(readWasiFdstat(wasi, memory, 4).fdflags).toBe(0);
+
+      // Clearing O_NONBLOCK on fd 2 is immediately observed through fd 1.
+      expect(p1.fd_fdstat_set_flags(2, 0)).toBe(0);
+      expect(readWasiFdstat(wasi, memory, 1).fdflags).toBe(0);
+      expect(readWasiFdstat(wasi, memory, 2).fdflags).toBe(0);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("R3-P2 #5: staged virtual /etc/machine-id resolves when /etc is a symlink and enforces target search permissions and physical override", async () => {
+    const machineId = "fedcba9876543210fedcba9876543210";
+    const h = await createExactOwnerHarness({
+      machineId,
+      caller: { pid: 100, uid: 1000, gid: 1000, umask: 0o022 },
+    });
+    try {
+      await h.parentVfs.mkdir("/real-etc", 0o755);
+      await h.parentVfs.symlink("/real-etc", "/etc");
+      await h.parentVfs.symlink("/etc/machine-id", "/id-link");
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+
+      const spawnOpen = (path: string) =>
+        h.submitSpawn(
+          exactRootSpawnRequest(rootKfd, {
+            stageActions: [
+              {
+                kind: "open",
+                targetFd: 5,
+                path,
+                options: { access: "read" },
+                cloexec: false,
+                nonBlock: false,
+              },
+            ],
+          }),
+        );
+
+      // 1. Direct /etc/machine-id and symlink /id-link -> /etc/machine-id both open virtual machine-id.
+      for (const path of ["/etc/machine-id", "/id-link"]) {
+        const pid = await spawnOpen(path);
+        expect(pid).toBeGreaterThan(0);
+        const p = h.payloads.at(-1)!;
+        const b5 = p.transport.bindings.find((b) => b.fd === 5)!;
+        expect((p.transport.resources as CommittedResource[])[b5.reference]).toEqual({
+          kind: "machine-id-staged",
+          machineId,
+          fdflags: 0,
+        });
+      }
+
+      // 2. Trailing dot/slash rejected as ENOTDIR (54).
+      expect(await spawnOpen("/etc/machine-id/.")).toBe(-54);
+      expect(await spawnOpen("/etc/machine-id/")).toBe(-54);
+
+      // 3. Unsearchable /real-etc (0o000) returns EACCES (2).
+      await h.engine.chmodPath("/real-etc", 0o000);
+      expect(await spawnOpen("/etc/machine-id")).toBe(-EACCES);
+      expect(await spawnOpen("/id-link")).toBe(-EACCES);
+
+      // 4. Physical /real-etc/machine-id overrides virtual fallback once searchable again.
+      await h.engine.chmodPath("/real-etc", 0o755);
+      const realMid = await h.parentVfs.open("/real-etc/machine-id", {
+        access: "readwrite",
+        create: true,
+      });
+      await h.parentVfs.writev(realMid, [enc.encode("physical-symlink-override\n")]);
+      await h.parentVfs.closeFd(realMid);
+      const overridePid = await spawnOpen("/etc/machine-id");
+      expect(overridePid).toBeGreaterThan(0);
+      const pOverride = h.payloads.at(-1)!;
+      const bOverride = pOverride.transport.bindings.find((b) => b.fd === 5)!;
+      expect(
+        (pOverride.transport.resources as CommittedResource[])[bOverride.reference],
+      ).toMatchObject({ kind: "vfs-staged", resource: "file" });
     } finally {
       await h.dispose();
     }

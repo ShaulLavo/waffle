@@ -6,7 +6,7 @@ import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { VfsEngine } from "../engine.js";
 import { realpathAt } from "../engine-wasi-ops.js";
-import { validateRenameTrailingSlash } from "../engine-helpers.js";
+import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { PinWordRegistry } from "../kernel/slot-table.js";
@@ -34,6 +34,7 @@ import {
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
+  type ExecutableCwdContext,
   type FileIdentity,
   type MountInfo,
   type PathStat,
@@ -424,7 +425,7 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true, result: st } };
       }
       case "readFile": {
-        const bytes = await this.readWholeFile(req.path, req.maxBytes);
+        const bytes = await this.readWholeFile(req.path, req.maxBytes, req.cwd);
         return { response: { id: req.id, ok: true, result: bytes } };
       }
       case "writeFile":
@@ -466,8 +467,18 @@ export class VfsKernelWorkerHost {
         const resolved = await this.resolvePath(req.path);
         return { response: { id: req.id, ok: true, result: resolved } };
       }
-      case "resolveExecutable":
-        return ok(req.id, await this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER));
+      case "resolveExecutable": {
+        const resolved = req.cwd
+          ? await this.processTable.withCwdRefForContext(req.cwd, (cwd) =>
+              this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER, {
+                cwd,
+                allowRelative: true,
+                followFinal: true,
+              }),
+            )
+          : await this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER);
+        return ok(req.id, resolved);
+      }
       case "matchFileContent":
         validateMatchFileRequest(req);
         return ok(
@@ -1082,12 +1093,16 @@ export class VfsKernelWorkerHost {
     };
   }
 
-  private async readWholeFile(path: string, maxBytes = 16 * 1024 * 1024): Promise<Uint8Array> {
-    const file = await this.engine.openPath(
-      encodeBytePath(path),
-      { access: "read" },
-      HOST_CREATE_CALLER,
-    );
+  private async readWholeFile(
+    path: string,
+    maxBytes = 16 * 1024 * 1024,
+    cwdContext?: ExecutableCwdContext,
+  ): Promise<Uint8Array> {
+    const open = (cwd?: RetainedDirRef) =>
+      this.engine.openPath(encodeBytePath(path), { access: "read" }, HOST_CREATE_CALLER, cwd);
+    const file = cwdContext
+      ? await this.processTable.withCwdRefForContext(cwdContext, open)
+      : await open();
     try {
       const st = await file.stat();
       if (st.kind === "directory") {

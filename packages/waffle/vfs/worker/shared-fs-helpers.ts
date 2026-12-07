@@ -6,14 +6,15 @@ import {
   UnsupportedFormatError,
   VfsError,
   fsErrno,
+  isVfsIdentityRevoked,
   type FilesystemWatchHandle,
   type FilesystemWatchOptions,
   type ReadFileOptions,
   type VfsIdentity,
 } from "../runtime-bridge.js";
-import type { PathStat as VfsPathStat } from "../types.js";
+import type { ExecutableCwdContext, PathStat as VfsPathStat } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
-import type { HostResolvedExecutable, HostWatchNotification } from "./protocol.js";
+import type { Entry, HostResolvedExecutable, HostWatchNotification } from "./protocol.js";
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "symlink";
@@ -186,7 +187,7 @@ function watchBatchFor(msg: HostWatchNotification, nextSeq: () => bigint): Watch
   };
 }
 
-export function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: number) {
+function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: number) {
   let disposed = false;
   return {
     async asyncCall(operation: string, args: unknown[]): Promise<unknown> {
@@ -212,6 +213,37 @@ export function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: numb
       disposed = true;
       void host.closeSocketScope(scopeId).catch(() => {});
     },
+  };
+}
+
+export async function attachSocketScopeOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  allocator: SharedArrayBuffer,
+  guest: VfsIdentity,
+  directory: number,
+  isDisposed: () => boolean,
+): Promise<{
+  readonly client: { asyncCall(op: string, args: unknown[]): Promise<unknown>; dispose(): void };
+  readonly root: FileHandle;
+  readonly rootIno: number;
+}> {
+  await readyPromise;
+  if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
+  if (guest.allocator !== allocator) throw new FilesystemError(76);
+  let opened: { readonly scopeId: number; readonly rootIno: number };
+  try {
+    opened = await host.openSocketScope(guest.pid, directory, guest.caller);
+  } catch (err) {
+    if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
+    if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76);
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new FilesystemError(44);
+    throw err;
+  }
+  return {
+    root: opened.scopeId,
+    rootIno: opened.rootIno,
+    client: createSocketScopeClient(host, opened.scopeId),
   };
 }
 
@@ -377,6 +409,15 @@ export function stopAfterFailure(failure: unknown, stop: () => void | Promise<vo
   }
 }
 
+export async function lookupPathOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<Entry | undefined> {
+  await readyPromise;
+  return host.lookup(absolutePath(path));
+}
+
 export async function resolvePathOnHost(
   host: VfsWorkerHostClient,
   readyPromise: Promise<void>,
@@ -395,11 +436,31 @@ export async function resolveExecutableOnHost(
   host: VfsWorkerHostClient,
   readyPromise: Promise<void>,
   path: string,
+  cwd?: ExecutableCwdContext,
 ): Promise<HostResolvedExecutable | undefined> {
   await readyPromise;
   try {
-    return await host.resolveExecutable(path);
+    return await host.resolveExecutable(path, cwd);
   } catch (err) {
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function readExecutableOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  cwd?: ExecutableCwdContext,
+): Promise<Uint8Array | undefined> {
+  await readyPromise;
+  const target = cwd === undefined ? absolutePath(path) : path;
+  try {
+    return await host.readFile(target, undefined, cwd);
+  } catch (err) {
+    if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
+      return undefined;
+    }
     if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
     throw err;
   }

@@ -1,4 +1,5 @@
 import { checkedProcessCwd, ProcessErrno, ProcessError } from "../../proc/types.js";
+import type { ExecutableCwdContext } from "../../vfs/types.js";
 import { isFilesystemKernelFdToken } from "../../proc/filesystem-codec.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
@@ -10,6 +11,8 @@ export interface StagedExecResult {
   readonly resources: unknown[];
   /** Retained live kernel cwd for exact exec (`string` = canonical path, `null` = unlinked). */
   readonly stagedCwd?: string | null;
+  /** Retained kernel process identity whose live `cwdRef` resolves relative exec paths. */
+  readonly cwdContext?: ExecutableCwdContext;
 }
 
 /**
@@ -74,7 +77,11 @@ export class ExecStaging {
     if (typeof stagedCwd === "string") transport.cwd = stagedCwd;
     transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity };
     this.successors.set(transport, staged);
-    return { resources: tokens, ...(stagedCwd !== undefined ? { stagedCwd } : {}) };
+    return {
+      resources: tokens,
+      ...(stagedCwd !== undefined ? { stagedCwd } : {}),
+      ...(transport.exactDescriptors ? { cwdContext: { pid: staged.identity.pid } } : {}),
+    };
   }
 
   /** A kept kernel fd takes the next clone; a pipe or PTY end gets the successor's own hold. */

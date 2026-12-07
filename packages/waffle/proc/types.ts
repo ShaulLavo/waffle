@@ -8,6 +8,7 @@ import type { OutcomeWord } from "./outcome.js";
 import type { ResolvedCommand } from "./registry.js";
 import type { DescriptorTable } from "../core/descriptors.js";
 import type { StageFileAction } from "../vfs/kernel/process-table.js";
+import type { ExecutableCwdContext } from "../vfs/types.js";
 
 export const Signal = objectFreeze({
   SIGHUP: 1,
@@ -163,6 +164,8 @@ export interface SpawnRequest {
   searchPath?: string;
   /** Host-only: retained kernel cwd has no resolvable pathname (for example, unlinked). */
   unresolvedCwd?: boolean;
+  /** Host-only: live kernel process/context whose retained cwd resolves relative executable paths. */
+  cwdContext?: ExecutableCwdContext;
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
   /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */

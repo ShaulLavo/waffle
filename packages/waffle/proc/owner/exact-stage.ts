@@ -1,5 +1,6 @@
 import { EIO, EMFILE, ENOTCAPABLE, ENOTDIR } from "../../core/control/errno.js";
 import {
+  openRequestedWasiRights,
   RIGHTS_ALL,
   RIGHTS_SET_MODE,
   RIGHT_FD_ADVISE,
@@ -354,26 +355,34 @@ function buildInitialGuestFds(
   for (let index = 0; index < bindings.length; index++) {
     const binding = bindings[index]!;
     const resource = resources[binding.reference];
+    let rightsBase = binding.rightsBase;
+    const rightsInheriting = binding.rightsInheriting;
     let flags = 0;
-    if ((binding.rightsBase & RIGHT_FD_READ) !== 0n) flags |= StageGuestFdFlag.CAN_READ;
-    if ((binding.rightsBase & RIGHT_FD_WRITE) !== 0n) flags |= StageGuestFdFlag.CAN_WRITE;
     if (resource?.kind === "vfs") {
       specs.push({
         guestFd: binding.fd,
-        flags: flags | StageGuestFdFlag.IS_VFS,
+        flags: StageGuestFdFlag.IS_VFS,
         ref: resource.kernelFd,
+        rightsBase,
+        rightsInheriting,
       });
       continue;
     }
     if (resource?.kind === "pipe") {
-      if (resource.reservation.mode === "read") flags &= ~StageGuestFdFlag.CAN_WRITE;
-      else flags &= ~StageGuestFdFlag.CAN_READ;
+      if (resource.reservation.mode === "read") rightsBase &= ~RIGHT_FD_WRITE;
+      else rightsBase &= ~RIGHT_FD_READ;
     } else if (resource?.kind === "machine-id-file") {
       flags |= StageGuestFdFlag.IS_MACHINE_ID;
     } else if (resource?.kind === "untransferable") {
       flags |= StageGuestFdFlag.IS_UNTRANSFERABLE;
     }
-    specs.push({ guestFd: binding.fd, flags, ref: binding.reference });
+    specs.push({
+      guestFd: binding.fd,
+      flags,
+      ref: binding.reference,
+      rightsBase,
+      rightsInheriting,
+    });
   }
   return specs;
 }
@@ -387,6 +396,7 @@ function applyExactOpen(
   const denied = checkRootOpenAuthority(root, action);
   if (denied) return denied;
   const rootInheriting = root!.rightsInheriting ?? 0n;
+  const requestedWasi = openRequestedWasiRights(action.options.access, rootInheriting);
   const existing = state.table.get(action.targetFd);
   const reuseInPlace = canReuseTargetKernelFd(state, existing);
   const targetKernelFd = reuseInPlace
@@ -400,6 +410,8 @@ function applyExactOpen(
     targetFd: targetKernelFd,
     rootFd: root!.kernelFd,
     rights: openKernelRightsFor(action.options.access, rootInheriting),
+    wasiRightsBase: requestedWasi.base,
+    wasiRightsInheriting: requestedWasi.inheriting,
     ...(trackGuestFds ? { guestFd: action.targetFd } : {}),
   });
   if (!reuseInPlace && existing?.kind === "vfs") releaseKernelFdRef(state, existing.kernelFd);
@@ -696,7 +708,7 @@ interface ExactBindingContext {
   readonly originalResources: readonly CommittedResource[];
   readonly usedOriginalIndices: ReadonlySet<number>;
   readonly stagedRefByKfd: Map<number, number>;
-  readonly machineIdRefByGroup: Map<number, number>;
+  readonly virtualRefByGroup: Map<number, number>;
   readonly resources: unknown[];
   readonly rootMachineId: string | undefined;
 }
@@ -707,18 +719,18 @@ function resolveVfsReference(
   ctx: ExactBindingContext,
 ): number {
   if (live.resource === "null-device") {
-    const existingRef = ctx.stagedRefByKfd.get(live.fd);
+    const existingRef = ctx.virtualRefByGroup.get(live.virtualGroup);
     if (existingRef !== undefined) return existingRef;
     const reference = ctx.resources.length;
     ctx.resources.push({ kind: "null-device-staged", fdflags: live.fdflags });
-    ctx.stagedRefByKfd.set(live.fd, reference);
+    ctx.virtualRefByGroup.set(live.virtualGroup, reference);
     return reference;
   }
   if (live.resource === "machine-id") {
     if (ctx.rootMachineId === undefined) {
       throw new ProcessError(EIO, "virtual /etc/machine-id opened without root machineId");
     }
-    const existingRef = ctx.machineIdRefByGroup.get(live.virtualGroup);
+    const existingRef = ctx.virtualRefByGroup.get(live.virtualGroup);
     if (existingRef !== undefined) return existingRef;
     const reference = ctx.resources.length;
     ctx.resources.push({
@@ -726,7 +738,7 @@ function resolveVfsReference(
       machineId: ctx.rootMachineId,
       fdflags: live.fdflags,
     });
-    ctx.machineIdRefByGroup.set(live.virtualGroup, reference);
+    ctx.virtualRefByGroup.set(live.virtualGroup, reference);
     return reference;
   }
   if (live.resource === "reopen-non-vfs") {
@@ -774,6 +786,12 @@ function exactSlotRights(
     return {
       rightsBase: slot.rightsBase,
       rightsInheriting: live.resource === "directory" ? (slot.rightsInheriting ?? 0n) : 0n,
+    };
+  }
+  if (live.wasiRightsBase !== undefined && live.wasiRightsInheriting !== undefined) {
+    return {
+      rightsBase: live.wasiRightsBase,
+      rightsInheriting: live.resource === "directory" ? live.wasiRightsInheriting : 0n,
     };
   }
   const kernelMask =
@@ -921,7 +939,7 @@ export function finalizeExactStage(
     originalResources,
     usedOriginalIndices,
     stagedRefByKfd: new Map(),
-    machineIdRefByGroup: new Map(),
+    virtualRefByGroup: new Map(),
     resources,
     rootMachineId,
   };

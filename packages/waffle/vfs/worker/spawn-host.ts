@@ -80,6 +80,7 @@ export class SpawnHost {
           ...(req.sourceFds !== undefined ? { sourceFds: req.sourceFds } : {}),
           ...(req.guestFds !== undefined ? { guestFds: req.guestFds } : {}),
           ...(req.hasMachineId ? { hasMachineId: true } : {}),
+          ...(req.includeCwd !== undefined ? { includeCwd: req.includeCwd } : {}),
           port: tag,
         });
       case "retireContext":

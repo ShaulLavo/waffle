@@ -2,6 +2,7 @@ import { ExecutableFormatError } from "./start-failure.js";
 import { dirname, normalize } from "../core/path.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
 import type { ProcessContext, ProcessHandle } from "./types.js";
+import type { ExecutableCwdContext } from "../vfs/types.js";
 import { threadModuleDeclaration } from "../memory/declarations.js";
 
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
@@ -24,9 +25,11 @@ type ExecutableLookupResult = { readonly path: string } & (
 /** Metadata admission is separate from bounded script-prefix reads; neither owns a filesystem. */
 export type ExecutableLookup = (
   path: string,
+  cwdContext?: ExecutableCwdContext,
 ) => ExecutableLookupResult | undefined | Promise<ExecutableLookupResult | undefined>;
 export type ExecutableRead = (
   path: string,
+  cwdContext?: ExecutableCwdContext,
 ) => Uint8Array | undefined | Promise<Uint8Array | undefined>;
 
 const MAX_SHEBANG_DEPTH = 4;
@@ -205,8 +208,17 @@ export class ExecutableRegistry {
     argv?: readonly string[],
     commandPrograms?: CommandPrograms,
     searchPath?: string,
+    cwdContext?: ExecutableCwdContext,
   ): Promise<ResolvedExecutable> {
-    const resolved = await this.prepare(name, cwd, assertActive, argv, commandPrograms, searchPath);
+    const resolved = await this.prepare(
+      name,
+      cwd,
+      assertActive,
+      argv,
+      commandPrograms,
+      searchPath,
+      cwdContext,
+    );
     if (
       resolved.kind === "module" &&
       resolved.execution?.threads === "refuse" &&
@@ -225,6 +237,7 @@ export class ExecutableRegistry {
     argv?: readonly string[],
     commandPrograms?: CommandPrograms,
     searchPath?: string,
+    cwdContext?: ExecutableCwdContext,
   ): Promise<ResolvedExecutable> {
     const admitted = await this.admit(
       name,
@@ -233,6 +246,7 @@ export class ExecutableRegistry {
       argv,
       commandPrograms ?? "execute",
       searchPath,
+      cwdContext,
     );
     const entry = admitted.entry;
     assertActive();
@@ -325,12 +339,13 @@ export class ExecutableRegistry {
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
     searchPath?: string,
+    cwdContext?: ExecutableCwdContext,
   ): Promise<AdmittedExecutable> {
     if (searchPath !== undefined && name && !name.includes("/")) {
-      return this.admitFromSearchPath(name, cwd, searchPath, assertActive, argv, mode);
+      return this.admitFromSearchPath(name, cwd, searchPath, assertActive, argv, mode, cwdContext);
     }
     const seen = new Set<string>();
-    return this.admitScript(name, cwd, assertActive, argv, mode, 0, seen, 0);
+    return this.admitScript(name, cwd, assertActive, argv, mode, 0, seen, 0, name, cwdContext);
   }
 
   private async admitFromSearchPath(
@@ -340,14 +355,22 @@ export class ExecutableRegistry {
     assertActive: () => void,
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
+    cwdContext?: ExecutableCwdContext,
   ): Promise<AdmittedExecutable> {
     const dirs = searchPath.split(":");
     let denied: ExecutableNotRunnable | undefined;
     for (let index = 0; index < dirs.length; index++) {
       const dir = dirs[index]!;
-      if (cwd === null && !dir.startsWith("/")) continue;
+      if (cwdContext === undefined && cwd === null && !dir.startsWith("/")) continue;
       const candidate = joinSearchCandidate(dir, name);
-      const outcome = await this.trySearchCandidate(candidate, cwd, assertActive, argv, mode);
+      const outcome = await this.trySearchCandidate(
+        candidate,
+        cwd,
+        assertActive,
+        argv,
+        mode,
+        cwdContext,
+      );
       if (outcome.kind === "admitted") return outcome.value;
       if (outcome.kind === "denied") denied ??= outcome.error;
     }
@@ -361,6 +384,7 @@ export class ExecutableRegistry {
     assertActive: () => void,
     argv: readonly string[] | undefined,
     mode: AdmissionMode,
+    cwdContext?: ExecutableCwdContext,
   ): Promise<
     | { readonly kind: "admitted"; readonly value: AdmittedExecutable }
     | { readonly kind: "denied"; readonly error: ExecutableNotRunnable }
@@ -376,6 +400,8 @@ export class ExecutableRegistry {
         0,
         new Set(),
         0,
+        candidate,
+        cwdContext,
       );
       return { kind: "admitted", value };
     } catch (error) {
@@ -401,15 +427,19 @@ export class ExecutableRegistry {
     seen: Set<string>,
     symlinks: number,
     scriptName = name,
+    cwdContext?: ExecutableCwdContext,
   ): Promise<AdmittedExecutable> {
     assertActive();
     if (!name) throw new ExecutableNotFound(name);
-    if (!name.startsWith("/") && cwd === null) throw new ExecutableNotFound(name);
-    const absolute = name.startsWith("/") ? name : `${cwd}/${name}`;
+    const isAbsolute = name.startsWith("/");
+    if (!isAbsolute && cwdContext === undefined && cwd === null) throw new ExecutableNotFound(name);
+    const activeCwdContext = isAbsolute ? undefined : cwdContext;
+    const lookupPath = isAbsolute || activeCwdContext !== undefined ? name : `${cwd}/${name}`;
     // Predict the key only to snapshot its exact registration before yielding. The
     // filesystem must still walk the original path; lexical cancellation is not admission.
-    const predicted = this.lookup ? normalize(absolute) : name;
-    const registered = this.entries.get(predicted);
+    let predicted: string | undefined;
+    if (activeCwdContext === undefined) predicted = this.lookup ? normalize(lookupPath) : name;
+    const registered = predicted === undefined ? undefined : this.entries.get(predicted);
     if (!this.lookup)
       return this.admitEntry(
         registered,
@@ -422,10 +452,11 @@ export class ExecutableRegistry {
         seen,
         symlinks,
         scriptName,
+        cwdContext,
       );
-    const file = await this.lookupFile(this.lookup, absolute, assertActive);
+    const file = await this.lookupFile(this.lookup, lookupPath, activeCwdContext, assertActive);
     assertActive();
-    if (!file) throw new ExecutableNotFound(absolute);
+    if (!file) throw new ExecutableNotFound(lookupPath);
     rejectNonExecutableNode(file);
     const target = symlinkTarget(file);
     if (target) {
@@ -442,6 +473,7 @@ export class ExecutableRegistry {
         seen,
         symlinks + 1,
         scriptName,
+        cwdContext,
       );
     }
     const resolved = file.path === predicted ? registered : this.entries.get(file.path);
@@ -452,7 +484,7 @@ export class ExecutableRegistry {
       !(
         "command" in resolved &&
         resolved.command.marker &&
-        !(await this.matchesMarker(absolute, resolved.command.marker))
+        !(await this.matchesMarker(lookupPath, resolved.command.marker, activeCwdContext))
       );
     assertActive();
     if (admitted && resolved && file.kind === "file")
@@ -467,16 +499,47 @@ export class ExecutableRegistry {
         seen,
         symlinks,
         scriptName,
+        cwdContext,
       );
-    if (!this.read) throw this.notRunnable(file.path, mode);
-    if (seen.has(file.path) || depth >= MAX_SHEBANG_DEPTH)
-      throw new ExecutableNotRunnable(file.path, false, "ELOOP");
-    seen.add(file.path);
-    const bytes = await this.read(absolute);
+    return this.admitShebang(
+      lookupPath,
+      file.path,
+      cwd,
+      assertActive,
+      argv,
+      mode,
+      depth,
+      seen,
+      symlinks,
+      scriptName,
+      activeCwdContext,
+      cwdContext,
+    );
+  }
+
+  private async admitShebang(
+    lookupPath: string,
+    canonicalPath: string,
+    cwd: string | null,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    mode: AdmissionMode,
+    depth: number,
+    seen: Set<string>,
+    symlinks: number,
+    scriptName: string,
+    readCwdContext: ExecutableCwdContext | undefined,
+    cwdContext: ExecutableCwdContext | undefined,
+  ): Promise<AdmittedExecutable> {
+    if (!this.read) throw this.notRunnable(canonicalPath, mode);
+    if (seen.has(canonicalPath) || depth >= MAX_SHEBANG_DEPTH)
+      throw new ExecutableNotRunnable(canonicalPath, false, "ELOOP");
+    seen.add(canonicalPath);
+    const bytes = await this.read(lookupPath, readCwdContext);
     assertActive();
-    if (!bytes) throw new ExecutableNotFound(absolute);
+    if (!bytes) throw new ExecutableNotFound(lookupPath);
     const shebang = parseShebang(bytes);
-    if (!shebang) throw this.notRunnable(file.path, mode, true);
+    if (!shebang) throw this.notRunnable(canonicalPath, mode, true);
     const nextArgv = argv ? scriptArguments(shebang, scriptName, argv) : undefined;
     return this.admitScript(
       shebang.interpreter,
@@ -487,12 +550,19 @@ export class ExecutableRegistry {
       depth + 1,
       seen,
       symlinks,
+      shebang.interpreter,
+      cwdContext,
     );
   }
 
-  private async lookupFile(lookup: ExecutableLookup, path: string, assertActive: () => void) {
+  private async lookupFile(
+    lookup: ExecutableLookup,
+    path: string,
+    cwdContext: ExecutableCwdContext | undefined,
+    assertActive: () => void,
+  ) {
     try {
-      return await lookup(path);
+      return await lookup(path, cwdContext);
     } catch (error) {
       assertActive();
       const errno =
@@ -516,6 +586,7 @@ export class ExecutableRegistry {
     seen: Set<string>,
     symlinks: number,
     scriptName: string,
+    cwdContext?: ExecutableCwdContext,
   ): Promise<AdmittedExecutable> {
     if (mode === "byte-backed" || mode === "guest") return this.admitGuest(entry, path, argv, mode);
     if (!entry) throw new ExecutableNotFound(path);
@@ -531,6 +602,7 @@ export class ExecutableRegistry {
         seen,
         symlinks,
         scriptName,
+        cwdContext,
       );
     if ("command" in entry) this.checkCommand(entry.command);
     return { entry, ...(argv ? { argv } : {}) };
@@ -564,6 +636,7 @@ export class ExecutableRegistry {
     seen: Set<string>,
     symlinks: number,
     scriptName: string,
+    cwdContext?: ExecutableCwdContext,
   ): Promise<AdmittedExecutable> {
     if (seen.has(path) || depth >= MAX_SHEBANG_DEPTH)
       throw new ExecutableNotRunnable(path, false, "ELOOP");
@@ -579,6 +652,8 @@ export class ExecutableRegistry {
       depth + 1,
       seen,
       symlinks,
+      interpreter,
+      cwdContext,
     );
     const selected = admitted.entry;
     if ("command" in selected)
@@ -610,8 +685,12 @@ export class ExecutableRegistry {
     }
   }
 
-  private async matchesMarker(path: string, marker: Uint8Array): Promise<boolean> {
-    const bytes = await this.read?.(path);
+  private async matchesMarker(
+    path: string,
+    marker: Uint8Array,
+    cwdContext?: ExecutableCwdContext,
+  ): Promise<boolean> {
+    const bytes = await this.read?.(path, cwdContext);
     return bytes?.length === marker.length && bytes.every((byte, index) => byte === marker[index]);
   }
 

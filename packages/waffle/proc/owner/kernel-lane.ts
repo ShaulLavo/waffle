@@ -94,6 +94,7 @@ export interface LaneStageContextOptions {
   readonly sourceFds?: readonly number[];
   readonly guestFds?: readonly StageGuestFdSpec[];
   readonly hasMachineId?: boolean;
+  readonly includeCwd?: boolean;
 }
 
 type ReplyReadMode = "none" | "ints" | "bytes";
@@ -182,6 +183,7 @@ export class LaneKernel {
       if (hasSelectedFds) flags |= StageContextFlagBit.SELECTED_FDS;
       if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID;
       if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS;
+      if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD;
       const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentPid ?? 0);
       const taskPid = options.taskPid ?? 0;
       const arg1 = (BigInt(taskPid >>> 0) << 32n) | BigInt(options.childPid >>> 0);

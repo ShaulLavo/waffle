@@ -1,5 +1,12 @@
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK, FDFLAG_SYNC } from "../../core/fd-flags.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
+import {
+  RIGHT_FD_READ,
+  RIGHT_FD_WRITE,
+  resolveFileAliasModeRights,
+  resolveNonFileAliasRights,
+  type AliasRightsPair,
+} from "../../core/rights.js";
 import type { VfsEngine } from "../engine.js";
 import {
   stepMountDotDot,
@@ -9,7 +16,7 @@ import {
   type WasiEngineHost,
 } from "../engine-helpers.js";
 import { reopenOpenFile } from "../engine-wasi-ops.js";
-import { Errno, VfsErrnoError } from "../errno.js";
+import { Errno, isVfsErrnoError, VfsErrnoError } from "../errno.js";
 import { ACCESS_EXEC, checkInodeAccess } from "../permissions.js";
 import {
   SYMLOOP_MAX,
@@ -24,10 +31,8 @@ import type { PinWordRegistry } from "./slot-table.js";
 /** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
 export const StageGuestFdFlag = {
   IS_VFS: 1 << 0,
-  CAN_READ: 1 << 1,
-  CAN_WRITE: 1 << 2,
-  IS_MACHINE_ID: 1 << 3,
-  IS_UNTRANSFERABLE: 1 << 4,
+  IS_MACHINE_ID: 1 << 1,
+  IS_UNTRANSFERABLE: 1 << 2,
 } as const;
 
 /** Snapshot of one guest descriptor tracked during `STAGE_CONTEXT` for `/dev/fd/N` resolution. */
@@ -36,19 +41,15 @@ export interface StageGuestFdSpec {
   readonly flags: number;
   /** Kernel fd when `IS_VFS` is set; original resource index otherwise. */
   readonly ref: number;
+  readonly rightsBase: bigint;
+  readonly rightsInheriting: bigint;
 }
 
 /** Temporary virtual OFD metadata stored per staged `CanonicalOfd.id` until reply collection. */
 export type StagedVirtualOfdMeta =
   | { readonly kind: "null-device"; readonly fdflags: number }
   | { readonly kind: "machine-id"; readonly fdflags: number }
-  | {
-      readonly kind: "reopen-non-vfs";
-      readonly sourceIndex: number;
-      readonly fdflags: number;
-      readonly canRead: boolean;
-      readonly canWrite: boolean;
-    };
+  | { readonly kind: "reopen-non-vfs"; readonly sourceIndex: number; readonly fdflags: number };
 
 export interface StagedOpenContext {
   readonly engine: VfsEngine;
@@ -67,6 +68,16 @@ export interface StagedOpenAction {
   readonly options: OpenOptions;
   readonly nonBlock: boolean;
   readonly rights: bigint;
+  readonly wasiRightsBase: bigint;
+  readonly wasiRightsInheriting: bigint;
+}
+
+export interface StagedOpenResult {
+  readonly ofd: CanonicalOfd;
+  readonly rights: bigint;
+  readonly retain: boolean;
+  readonly wasiRightsBase: bigint;
+  readonly wasiRightsInheriting: bigint;
 }
 
 interface DirId {
@@ -141,41 +152,21 @@ function sameDir(
 }
 
 async function resolvePhysicalReserved(
-  root: DirId,
+  host: WasiEngineHost,
   caller: CallerContext,
-  parts: readonly string[],
+  path: string,
 ): Promise<DirId | undefined> {
-  let curMount = root.mount;
-  let curIno = root.ino;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i]!;
-    const found = await curMount.driver.lookup(caller, curIno, encodePathBytes(part));
-    if (!found) return undefined;
-    if (found.inode.kind === "symlink") {
-      if (i !== 1 || parts[0] !== "proc" || part !== "self" || curMount.driver.kind !== "procfs") {
-        return undefined;
-      }
-      const target = decodePathBytes(
-        (await curMount.driver.readlink(caller, found.inode.ino)).target,
-      );
-      if (!/^\d+$/.test(target)) return undefined;
-      const pidFound = await curMount.driver.lookup(caller, curIno, encodePathBytes(target));
-      if (!pidFound || pidFound.inode.kind !== "directory") return undefined;
-      curIno = pidFound.inode.ino;
-      continue;
-    }
-    if (found.inode.kind !== "directory") return undefined;
-    const crossed = await traverseMountedChildren(
-      curMount,
-      found.inode,
-      found.entryVersion,
-      caller,
-      false,
+  try {
+    const resolved = await host.resolve(
+      encodePathBytes(path),
+      host.policyFor(caller, true, undefined, true),
     );
-    curMount = crossed.mount;
-    curIno = crossed.inode.ino;
+    if (resolved.kind !== "existing" || resolved.inode.kind !== "directory") return undefined;
+    return { mount: resolved.mount, ino: resolved.inode.ino };
+  } catch (err) {
+    if (isVfsErrnoError(err)) return undefined;
+    throw err;
   }
-  return { mount: curMount, ino: curIno };
 }
 
 class StagedNamespaceWalker {
@@ -241,15 +232,11 @@ class StagedNamespaceWalker {
     if (this.reservedLoaded) return this.reserved;
     this.reservedLoaded = true;
     const { caller } = this.ctx;
-    this.reserved.dev = await resolvePhysicalReserved(this.rootId, caller, ["dev"]);
-    this.reserved.devFd = await resolvePhysicalReserved(this.rootId, caller, ["dev", "fd"]);
-    this.reserved.procFd = await resolvePhysicalReserved(this.rootId, caller, [
-      "proc",
-      "self",
-      "fd",
-    ]);
+    this.reserved.dev = await resolvePhysicalReserved(this.host, caller, "/dev");
+    this.reserved.devFd = await resolvePhysicalReserved(this.host, caller, "/dev/fd");
+    this.reserved.procFd = await resolvePhysicalReserved(this.host, caller, "/proc/self/fd");
     if (this.ctx.hasMachineId) {
-      this.reserved.etc = await resolvePhysicalReserved(this.rootId, caller, ["etc"]);
+      this.reserved.etc = await resolvePhysicalReserved(this.host, caller, "/etc");
     }
     return this.reserved;
   }
@@ -599,47 +586,95 @@ function openMachineId(
   });
 }
 
-function assertNonVfsAccess(
-  canRead: boolean,
-  canWrite: boolean,
-  access: OpenOptions["access"],
-): void {
-  if ((access === "read" || access === "readwrite") && !canRead) {
-    throw new VfsErrnoError(Errno.EACCES, "Descriptor lacks read access");
+function intersectNonFileOrThrow(
+  spec: StageGuestFdSpec,
+  action: StagedOpenAction,
+  accessMask: bigint,
+): AliasRightsPair {
+  const rights = resolveNonFileAliasRights(
+    spec.rightsBase,
+    spec.rightsInheriting,
+    action.wasiRightsBase,
+    action.wasiRightsInheriting,
+    true,
+    accessMask,
+  );
+  if (typeof rights === "number") {
+    throw new VfsErrnoError(Errno.EACCES, "Descriptor alias lacks requested access");
   }
-  if ((access === "write" || access === "readwrite") && !canWrite) {
-    throw new VfsErrnoError(Errno.EACCES, "Descriptor lacks write access");
+  return rights;
+}
+
+function reopenMachineIdAlias(
+  ctx: StagedOpenContext,
+  spec: StageGuestFdSpec,
+  action: StagedOpenAction,
+  trailingSlash: boolean,
+): StagedOpenResult {
+  const wantsWrite = (action.wasiRightsBase & RIGHT_FD_WRITE) !== 0n;
+  if (action.options.truncate || wantsWrite) {
+    throw new VfsErrnoError(Errno.EACCES, "/etc/machine-id is read-only");
   }
+  const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
+  return {
+    ofd: openMachineId(ctx, action, trailingSlash),
+    rights: action.rights,
+    retain: false,
+    wasiRightsBase: rights.base,
+    wasiRightsInheriting: rights.inheriting,
+  };
 }
 
 function reopenVirtualAlias(
   ctx: StagedOpenContext,
+  spec: StageGuestFdSpec,
+  entryOfd: CanonicalOfd,
+  entryRights: bigint,
   meta: StagedVirtualOfdMeta,
   action: StagedOpenAction,
   trailingSlash: boolean,
-): { readonly ofd: CanonicalOfd; readonly rights: bigint; readonly retain: boolean } {
-  if (meta.kind === "null-device") {
-    return {
-      ofd: openNullDevice(ctx, action, trailingSlash),
-      rights: action.rights,
-      retain: false,
-    };
-  }
-  if (meta.kind === "machine-id") {
-    return { ofd: openMachineId(ctx, action, trailingSlash), rights: action.rights, retain: false };
-  }
+): StagedOpenResult {
   if (action.options.directory || trailingSlash) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
   }
-  assertNonVfsAccess(meta.canRead, meta.canWrite, action.options.access);
+  if (meta.kind === "machine-id") {
+    return reopenMachineIdAlias(ctx, spec, action, trailingSlash);
+  }
+  const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
+  return {
+    ofd: entryOfd,
+    rights: entryRights & action.rights,
+    retain: true,
+    wasiRightsBase: rights.base,
+    wasiRightsInheriting: rights.inheriting,
+  };
+}
+
+function reopenNonVfsAlias(
+  ctx: StagedOpenContext,
+  spec: StageGuestFdSpec,
+  action: StagedOpenAction,
+  trailingSlash: boolean,
+): StagedOpenResult {
+  if (action.options.directory || trailingSlash) {
+    throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${spec.guestFd} is not a directory`);
+  }
+  if ((spec.flags & StageGuestFdFlag.IS_MACHINE_ID) !== 0) {
+    return reopenMachineIdAlias(ctx, spec, action, trailingSlash);
+  }
+  const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
   const ofd = makeVirtualOfd(ctx, action.path, action.nonBlock, {
     kind: "reopen-non-vfs",
-    sourceIndex: meta.sourceIndex,
+    sourceIndex: spec.ref,
     fdflags: stagedOpenFdflags(action.options, action.nonBlock),
-    canRead: meta.canRead,
-    canWrite: meta.canWrite,
   });
-  return { ofd, rights: action.rights, retain: false };
+  return {
+    ofd,
+    rights: action.rights,
+    retain: false,
+    wasiRightsBase: rights.base,
+    wasiRightsInheriting: rights.inheriting,
+  };
 }
 
 async function reopenStagedFdAlias(
@@ -647,41 +682,31 @@ async function reopenStagedFdAlias(
   guestFd: number,
   action: StagedOpenAction,
   trailingSlash: boolean,
-): Promise<{ readonly ofd: CanonicalOfd; readonly rights: bigint; readonly retain: boolean }> {
+): Promise<StagedOpenResult> {
   if (action.options.create || action.options.exclusive) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot create or exclusive-open descriptor alias");
   }
   const spec = ctx.guestFds.get(guestFd);
   if (!spec) throw new VfsErrnoError(Errno.ENOENT, `Descriptor ${guestFd} is not open`);
   if ((spec.flags & StageGuestFdFlag.IS_VFS) === 0) {
-    if (action.options.directory || trailingSlash) {
-      throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${guestFd} is not a directory`);
-    }
-    if ((spec.flags & StageGuestFdFlag.IS_MACHINE_ID) !== 0) {
-      return {
-        ofd: openMachineId(ctx, action, trailingSlash),
-        rights: action.rights,
-        retain: false,
-      };
-    }
-    const canRead = (spec.flags & StageGuestFdFlag.CAN_READ) !== 0;
-    const canWrite = (spec.flags & StageGuestFdFlag.CAN_WRITE) !== 0;
-    assertNonVfsAccess(canRead, canWrite, action.options.access);
-    const ofd = makeVirtualOfd(ctx, action.path, action.nonBlock, {
-      kind: "reopen-non-vfs",
-      sourceIndex: spec.ref,
-      fdflags: stagedOpenFdflags(action.options, action.nonBlock),
-      canRead,
-      canWrite,
-    });
-    return { ofd, rights: action.rights, retain: false };
+    return reopenNonVfsAlias(ctx, spec, action, trailingSlash);
   }
   const entry = ctx.fds.get(spec.ref);
   if (!entry || entry.ofd.isClosed) {
     throw new VfsErrnoError(Errno.ENOENT, `Descriptor ${guestFd} is not open`);
   }
   const virtualMeta = ctx.virtualOfds.get(entry.ofd.id);
-  if (virtualMeta) return reopenVirtualAlias(ctx, virtualMeta, action, trailingSlash);
+  if (virtualMeta) {
+    return reopenVirtualAlias(
+      ctx,
+      spec,
+      entry.ofd,
+      entry.rights,
+      virtualMeta,
+      action,
+      trailingSlash,
+    );
+  }
   if (entry.ofd.resource.kind !== "vfs") {
     throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${guestFd} is not a VFS file`);
   }
@@ -691,10 +716,27 @@ async function reopenStagedFdAlias(
     if (action.options.truncate) throw new VfsErrnoError(Errno.EISDIR, "Cannot truncate directory");
     const wantsWrite = action.options.access === "write" || action.options.access === "readwrite";
     if (wantsWrite) throw new VfsErrnoError(Errno.EACCES, "Cannot open directory for write");
-    return { ofd: entry.ofd, rights: entry.rights & action.rights, retain: true };
+    const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_WRITE);
+    return {
+      ofd: entry.ofd,
+      rights: entry.rights & action.rights,
+      retain: true,
+      wasiRightsBase: rights.base,
+      wasiRightsInheriting: rights.inheriting,
+    };
   }
   if (action.options.directory || trailingSlash) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
+  }
+  const modeRights = resolveFileAliasModeRights(
+    spec.rightsBase,
+    spec.rightsInheriting,
+    action.wasiRightsBase,
+    0n,
+    true,
+  );
+  if (typeof modeRights === "number") {
+    throw new VfsErrnoError(Errno.EACCES, "Descriptor alias lacks mode-mutation right");
   }
   const reopened = await reopenOpenFile(ctx.engine, sourceFile, action.options, ctx.caller);
   const ofd = new CanonicalOfd(
@@ -706,7 +748,13 @@ async function reopenStagedFdAlias(
       onLastRef: ctx.onLastRef,
     },
   );
-  return { ofd, rights: action.rights, retain: false };
+  return {
+    ofd,
+    rights: action.rights,
+    retain: false,
+    wasiRightsBase: modeRights.base,
+    wasiRightsInheriting: 0n,
+  };
 }
 
 /**
@@ -717,7 +765,7 @@ async function reopenStagedFdAlias(
 export async function openInStagedNamespace(
   ctx: StagedOpenContext,
   action: StagedOpenAction,
-): Promise<{ readonly ofd: CanonicalOfd; readonly rights: bigint; readonly retain: boolean }> {
+): Promise<StagedOpenResult> {
   if (!action.path) throw new VfsErrnoError(Errno.ENOENT, "Empty path");
   const host = ctx.engine.wasiOpsHost();
   const rootPolicy = host.policyFor(ctx.caller, false, undefined, true);
@@ -759,6 +807,8 @@ export async function openInStagedNamespace(
       ofd: openNullDevice(ctx, action, outcome.trailingSlash),
       rights: action.rights,
       retain: false,
+      wasiRightsBase: action.wasiRightsBase,
+      wasiRightsInheriting: 0n,
     };
   }
   if (outcome.kind === "machine-id") {
@@ -766,6 +816,8 @@ export async function openInStagedNamespace(
       ofd: openMachineId(ctx, action, outcome.trailingSlash),
       rights: action.rights,
       retain: false,
+      wasiRightsBase: action.wasiRightsBase & ~RIGHT_FD_WRITE,
+      wasiRightsInheriting: 0n,
     };
   }
   if (outcome.kind === "fd-alias") {
@@ -777,6 +829,13 @@ export async function openInStagedNamespace(
     ctx.caller,
     outcome.dir,
   );
+  let isDir = false;
+  try {
+    isDir = (await file.stat()).kind === "directory";
+  } catch (err) {
+    await file.close().catch(() => {});
+    throw err;
+  }
   const ofd = new CanonicalOfd(
     { kind: "vfs", file },
     {
@@ -786,5 +845,172 @@ export async function openInStagedNamespace(
       onLastRef: ctx.onLastRef,
     },
   );
-  return { ofd, rights: action.rights, retain: false };
+  return {
+    ofd,
+    rights: action.rights,
+    retain: false,
+    wasiRightsBase: action.wasiRightsBase,
+    wasiRightsInheriting: isDir ? action.wasiRightsInheriting : 0n,
+  };
+}
+
+/** Final staged kernel or virtual descriptor returned by `STAGE_CONTEXT` for guest binding synthesis. */
+export type StageVfsEntry =
+  | {
+      readonly fd: number;
+      readonly resource: "file" | "directory";
+      readonly rights: bigint;
+      readonly wasiRightsBase?: bigint;
+      readonly wasiRightsInheriting?: bigint;
+    }
+  | {
+      readonly fd: number;
+      readonly resource: "null-device";
+      readonly rights: bigint;
+      readonly fdflags: number;
+      readonly virtualGroup: number;
+      readonly wasiRightsBase?: bigint;
+      readonly wasiRightsInheriting?: bigint;
+    }
+  | {
+      readonly fd: number;
+      readonly resource: "machine-id";
+      readonly rights: bigint;
+      readonly fdflags: number;
+      readonly virtualGroup: number;
+      readonly wasiRightsBase?: bigint;
+      readonly wasiRightsInheriting?: bigint;
+    }
+  | {
+      readonly fd: number;
+      readonly resource: "reopen-non-vfs";
+      readonly rights: bigint;
+      readonly fdflags: number;
+      readonly sourceIndex: number;
+      readonly wasiRightsBase?: bigint;
+      readonly wasiRightsInheriting?: bigint;
+    };
+
+function wasiRightsFields(pair: AliasRightsPair | undefined): {
+  readonly wasiRightsBase?: bigint;
+  readonly wasiRightsInheriting?: bigint;
+} {
+  if (!pair) return {};
+  return { wasiRightsBase: pair.base, wasiRightsInheriting: pair.inheriting };
+}
+
+export async function collectStagedVfsEntries(
+  fds: ProcessFdTable,
+  virtualOfds: ReadonlyMap<bigint, StagedVirtualOfdMeta>,
+  wasiRightsByKfd: ReadonlyMap<number, AliasRightsPair>,
+): Promise<StageVfsEntry[]> {
+  const vfsEntries: StageVfsEntry[] = [];
+  const virtualFdsToClose: number[] = [];
+  const virtualGroups = new Map<bigint, number>();
+  let nextGroup = 1;
+  const groupFor = (ofdId: bigint): number => {
+    const existing = virtualGroups.get(ofdId);
+    if (existing !== undefined) return existing;
+    const assigned = nextGroup++;
+    virtualGroups.set(ofdId, assigned);
+    return assigned;
+  };
+  const entries = fds.listEntries();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const wasiRights = wasiRightsFields(wasiRightsByKfd.get(entry.fd));
+    if (entry.ofd.resource.kind === "vfs") {
+      const st = await entry.ofd.resource.file.stat();
+      vfsEntries.push({
+        fd: entry.fd,
+        resource: st.kind === "directory" ? "directory" : "file",
+        rights: entry.rights,
+        ...wasiRights,
+      });
+      continue;
+    }
+    const meta = virtualOfds.get(entry.ofd.id);
+    if (!meta) continue;
+    virtualFdsToClose.push(entry.fd);
+    if (meta.kind === "null-device") {
+      vfsEntries.push({
+        fd: entry.fd,
+        resource: "null-device",
+        rights: entry.rights,
+        fdflags: meta.fdflags,
+        virtualGroup: groupFor(entry.ofd.id),
+        ...wasiRights,
+      });
+      continue;
+    }
+    if (meta.kind === "machine-id") {
+      vfsEntries.push({
+        fd: entry.fd,
+        resource: "machine-id",
+        rights: entry.rights,
+        fdflags: meta.fdflags,
+        virtualGroup: groupFor(entry.ofd.id),
+        ...wasiRights,
+      });
+      continue;
+    }
+    vfsEntries.push({
+      fd: entry.fd,
+      resource: "reopen-non-vfs",
+      rights: entry.rights,
+      fdflags: meta.fdflags,
+      sourceIndex: meta.sourceIndex,
+      ...wasiRights,
+    });
+  }
+  for (let i = 0; i < virtualFdsToClose.length; i++) {
+    await fds.close(virtualFdsToClose[i]!);
+  }
+  vfsEntries.sort((a, b) => a.fd - b.fd);
+  return vfsEntries;
+}
+
+export function buildStageGuestMap(
+  specs: readonly StageGuestFdSpec[] | undefined,
+): Map<number, StageGuestFdSpec> {
+  const map = new Map<number, StageGuestFdSpec>();
+  if (!specs) return map;
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i]!;
+    map.set(spec.guestFd, spec);
+  }
+  return map;
+}
+
+export function applyGuestDup2(
+  guestFds: Map<number, StageGuestFdSpec>,
+  oldFd: number,
+  newFd: number,
+  kernelFd: number | undefined,
+): void {
+  const source = guestFds.get(oldFd);
+  if (!source) return;
+  if (oldFd === newFd && kernelFd === undefined) return;
+  guestFds.set(newFd, {
+    guestFd: newFd,
+    flags: source.flags,
+    ref: kernelFd !== undefined ? kernelFd : source.ref,
+    rightsBase: source.rightsBase,
+    rightsInheriting: source.rightsInheriting,
+  });
+}
+
+export function applyGuestCloseFrom(guestFds: Map<number, StageGuestFdSpec>, lowFd: number): void {
+  for (const fd of Array.from(guestFds.keys())) {
+    if (fd >= lowFd) guestFds.delete(fd);
+  }
+}
+
+export function deleteKfdRightsFrom(
+  wasiRightsByKfd: Map<number, AliasRightsPair>,
+  lowFd: number,
+): void {
+  for (const fd of Array.from(wasiRightsByKfd.keys())) {
+    if (fd >= lowFd) wasiRightsByKfd.delete(fd);
+  }
 }

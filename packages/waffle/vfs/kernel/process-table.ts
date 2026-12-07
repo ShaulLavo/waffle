@@ -1,8 +1,20 @@
+import {
+  openRequestedWasiRights,
+  RIGHTS_ALL,
+  RIGHTS_SET_MODE,
+  type AliasRightsPair,
+} from "../../core/rights.js";
 import { encodeBytePath } from "../bytes.js";
 import type { RetainedDirRef, VfsEngine } from "../engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js";
-import { ROOT_CALLER, type BytePath, type CallerContext, type OpenOptions } from "../types.js";
+import {
+  ROOT_CALLER,
+  type BytePath,
+  type CallerContext,
+  type ExecutableCwdContext,
+  type OpenOptions,
+} from "../types.js";
 import {
   CanonicalOfd,
   FD_RIGHT_LOCK,
@@ -20,12 +32,18 @@ import { KernelPtyEndpoint, KernelPtyManager } from "./pty.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import { UnixSocketRegistry } from "./unix-socket.js";
 import {
+  applyGuestCloseFrom,
+  applyGuestDup2,
+  buildStageGuestMap,
+  collectStagedVfsEntries,
+  deleteKfdRightsFrom,
   openInStagedNamespace,
   StageGuestFdFlag,
   type StageGuestFdSpec,
+  type StageVfsEntry,
   type StagedVirtualOfdMeta,
 } from "./staged-open.js";
-export { StageGuestFdFlag, type StageGuestFdSpec };
+export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -89,6 +107,10 @@ export type StageFileAction =
       readonly cloexec: boolean;
       readonly nonBlock: boolean;
       readonly rights?: bigint;
+      /** Requested WASI base rights for the opened descriptor (capped by root inheriting rights). */
+      readonly wasiRightsBase?: bigint;
+      /** Requested WASI inheriting rights for the opened descriptor. */
+      readonly wasiRightsInheriting?: bigint;
       /** Live staged kernel fd proving root (`/`) namespace authority at this action. */
       readonly rootFd?: number;
       /** Guest descriptor number receiving this open, tracked for later `/dev/fd/N` lookups. */
@@ -131,36 +153,10 @@ export interface StageContextRequest {
   readonly guestFds?: readonly StageGuestFdSpec[];
   /** Whether the filesystem exposes virtual `/etc/machine-id`. */
   readonly hasMachineId?: boolean;
+  /** Whether to reconstruct and return `stagedCwd` (defaults to `true`; omit when unused). */
+  readonly includeCwd?: boolean;
   readonly port: number;
 }
-
-/** Final staged kernel or virtual descriptor returned by `STAGE_CONTEXT` for guest binding synthesis. */
-export type StageVfsEntry =
-  | {
-      readonly fd: number;
-      readonly resource: "file" | "directory";
-      readonly rights: bigint;
-    }
-  | {
-      readonly fd: number;
-      readonly resource: "null-device";
-      readonly rights: bigint;
-      readonly fdflags: number;
-    }
-  | {
-      readonly fd: number;
-      readonly resource: "machine-id";
-      readonly rights: bigint;
-      readonly fdflags: number;
-      readonly virtualGroup: number;
-    }
-  | {
-      readonly fd: number;
-      readonly resource: "reopen-non-vfs";
-      readonly rights: bigint;
-      readonly fdflags: number;
-      readonly sourceIndex: number;
-    };
 
 export interface StageContextResult {
   readonly childContextKey: bigint;
@@ -192,113 +188,11 @@ function openRightsForAccess(access: OpenOptions["access"]): bigint {
   return rights;
 }
 
-async function collectStagedVfsEntries(
-  staged: KernelProcessState,
-  virtualOfds: ReadonlyMap<bigint, StagedVirtualOfdMeta>,
-): Promise<StageVfsEntry[]> {
-  const vfsEntries: StageVfsEntry[] = [];
-  const virtualFdsToClose: number[] = [];
-  const machineIdGroups = new Map<bigint, number>();
-  let nextGroup = 1;
-  const entries = staged.fds.listEntries();
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i]!;
-    if (entry.ofd.resource.kind === "vfs") {
-      const st = await entry.ofd.resource.file.stat();
-      vfsEntries.push({
-        fd: entry.fd,
-        resource: st.kind === "directory" ? "directory" : "file",
-        rights: entry.rights,
-      });
-      continue;
-    }
-    const meta = virtualOfds.get(entry.ofd.id);
-    if (!meta) continue;
-    virtualFdsToClose.push(entry.fd);
-    if (meta.kind === "null-device") {
-      vfsEntries.push({
-        fd: entry.fd,
-        resource: "null-device",
-        rights: entry.rights,
-        fdflags: meta.fdflags,
-      });
-      continue;
-    }
-    if (meta.kind === "machine-id") {
-      let group = machineIdGroups.get(entry.ofd.id);
-      if (group === undefined) {
-        group = nextGroup++;
-        machineIdGroups.set(entry.ofd.id, group);
-      }
-      vfsEntries.push({
-        fd: entry.fd,
-        resource: "machine-id",
-        rights: entry.rights,
-        fdflags: meta.fdflags,
-        virtualGroup: group,
-      });
-      continue;
-    }
-    vfsEntries.push({
-      fd: entry.fd,
-      resource: "reopen-non-vfs",
-      rights: entry.rights,
-      fdflags: meta.fdflags,
-      sourceIndex: meta.sourceIndex,
-    });
-  }
-  for (let i = 0; i < virtualFdsToClose.length; i++) {
-    await staged.fds.close(virtualFdsToClose[i]!);
-  }
-  vfsEntries.sort((a, b) => a.fd - b.fd);
-  return vfsEntries;
-}
-
 interface StageRunState {
   readonly guestFds: Map<number, StageGuestFdSpec>;
   readonly virtualOfds: Map<bigint, StagedVirtualOfdMeta>;
+  readonly wasiRightsByKfd: Map<number, AliasRightsPair>;
   readonly hasMachineId: boolean;
-}
-
-function buildStageGuestMap(
-  specs: readonly StageGuestFdSpec[] | undefined,
-): Map<number, StageGuestFdSpec> {
-  const map = new Map<number, StageGuestFdSpec>();
-  if (!specs) return map;
-  for (let i = 0; i < specs.length; i++) {
-    const spec = specs[i]!;
-    map.set(spec.guestFd, spec);
-  }
-  return map;
-}
-
-function applyGuestDup2(
-  guestFds: Map<number, StageGuestFdSpec>,
-  oldFd: number,
-  newFd: number,
-  kernelFd: number | undefined,
-): void {
-  const source = guestFds.get(oldFd);
-  if (!source) return;
-  if (oldFd === newFd && kernelFd === undefined) return;
-  guestFds.set(newFd, {
-    guestFd: newFd,
-    flags: source.flags,
-    ref: kernelFd !== undefined ? kernelFd : source.ref,
-  });
-}
-
-function applyGuestCloseFrom(guestFds: Map<number, StageGuestFdSpec>, lowFd: number): void {
-  for (const fd of Array.from(guestFds.keys())) {
-    if (fd >= lowFd) guestFds.delete(fd);
-  }
-}
-
-function openAccessGuestFlags(access: OpenOptions["access"]): number {
-  let flags = StageGuestFdFlag.IS_VFS;
-  if (access === "read" || access === "readwrite") flags |= StageGuestFdFlag.CAN_READ;
-  if (access === "write" || access === "readwrite") flags |= StageGuestFdFlag.CAN_WRITE;
-  return flags;
 }
 
 function cloneCaller(caller: CallerContext, pid: number): CallerContext {
@@ -592,6 +486,7 @@ export class KernelProcessTable {
     const runState: StageRunState = {
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
+      wasiRightsByKfd: new Map(),
       hasMachineId: req.hasMachineId === true,
     };
     try {
@@ -601,11 +496,19 @@ export class KernelProcessTable {
       }
       if (req.dropCloexec !== false) {
         const cloexec = staged.fds.detachCloexec();
+        for (let i = 0; i < cloexec.length; i++) {
+          runState.wasiRightsByKfd.delete(cloexec[i]!.fd);
+        }
         await staged.fds.releaseDetachedEntries(cloexec);
       }
       const preopenFds = await this.installStagePreopens(staged, req.preopens ?? []);
-      const vfsEntries = await collectStagedVfsEntries(staged, runState.virtualOfds);
-      const stagedCwd = await this.reconstructStagedCwd(staged);
+      const vfsEntries = await collectStagedVfsEntries(
+        staged.fds,
+        runState.virtualOfds,
+        runState.wasiRightsByKfd,
+      );
+      const stagedCwd =
+        req.includeCwd === false ? undefined : await this.reconstructStagedCwd(staged);
       if (!staged.alive) {
         throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} retired during staging`);
       }
@@ -648,10 +551,16 @@ export class KernelProcessTable {
         return;
       case "close":
         await staged.fds.close(action.fd);
+        runState.wasiRightsByKfd.delete(action.fd);
         return;
-      case "dup2":
+      case "dup2": {
         await staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
+        if (action.oldFd === action.newFd) return;
+        const inherited = runState.wasiRightsByKfd.get(action.oldFd);
+        if (inherited) runState.wasiRightsByKfd.set(action.newFd, inherited);
+        else runState.wasiRightsByKfd.delete(action.newFd);
         return;
+      }
       case "chdir":
         this.requireStageRootAuthority(staged, action.rootFd);
         await this.chdir(staged.pid, action.path);
@@ -661,6 +570,7 @@ export class KernelProcessTable {
         return;
       case "closefrom":
         await staged.fds.closeFrom(action.lowFd);
+        deleteKfdRightsFrom(runState.wasiRightsByKfd, action.lowFd);
         return;
       case "guestClose":
         runState.guestFds.delete(action.fd);
@@ -719,7 +629,7 @@ export class KernelProcessTable {
       });
       return utf8Decoder.decode(bytes);
     } catch (err) {
-      if (err instanceof VfsErrnoError) return undefined;
+      if (err instanceof VfsErrnoError || err instanceof TypeError) return undefined;
       throw err;
     }
   }
@@ -738,9 +648,16 @@ export class KernelProcessTable {
     }
     this.requireStageRootAuthority(staged, action.rootFd);
     const requestedRights = action.rights ?? openRightsForAccess(action.options.access);
+    const defaultWasi = openRequestedWasiRights(
+      action.options.access,
+      RIGHTS_ALL | RIGHTS_SET_MODE,
+    );
+    const wasiRightsBase = action.wasiRightsBase ?? defaultWasi.base;
+    const wasiRightsInheriting = action.wasiRightsInheriting ?? defaultWasi.inheriting;
     let ofd: CanonicalOfd;
     let rights = requestedRights;
     let retain = false;
+    let finalWasiRights: AliasRightsPair | undefined;
     if (action.rootFd !== undefined) {
       const opened = await this.withCwdRef(staged.pid, (cwd) =>
         openInStagedNamespace(
@@ -760,12 +677,15 @@ export class KernelProcessTable {
             options: action.options,
             nonBlock: action.nonBlock,
             rights: requestedRights,
+            wasiRightsBase,
+            wasiRightsInheriting,
           },
         ),
       );
       ofd = opened.ofd;
       rights = opened.rights;
       retain = opened.retain;
+      finalWasiRights = { base: opened.wasiRightsBase, inheriting: opened.wasiRightsInheriting };
     } else {
       const file = await this.withCwdRef(staged.pid, (cwd) =>
         this.engine.openPath(encodeBytePath(action.path), action.options, staged.caller, cwd),
@@ -789,11 +709,16 @@ export class KernelProcessTable {
         rights,
         retain,
       });
+      if (finalWasiRights) runState.wasiRightsByKfd.set(action.targetFd, finalWasiRights);
+      else runState.wasiRightsByKfd.delete(action.targetFd);
       if (action.guestFd !== undefined) {
+        const guestRights = finalWasiRights ?? { base: wasiRightsBase, inheriting: 0n };
         runState.guestFds.set(action.guestFd, {
           guestFd: action.guestFd,
-          flags: openAccessGuestFlags(action.options.access),
+          flags: StageGuestFdFlag.IS_VFS,
           ref: action.targetFd,
+          rightsBase: guestRights.base,
+          rightsInheriting: guestRights.inheriting,
         });
       }
     } catch (err) {
@@ -1132,6 +1057,23 @@ export class KernelProcessTable {
     ) {
       this.setControllingTerminal(pid, ptyHandle.id);
     }
+  }
+
+  /** Pin the live `cwdRef` for a process pid or staged context key across an async callback. */
+  withCwdRefForContext<T>(
+    cwdContext: ExecutableCwdContext,
+    fn: (cwd: RetainedDirRef | undefined) => Promise<T>,
+  ): Promise<T> {
+    if ("contextKey" in cwdContext) {
+      const proc = this.getByContextKey(cwdContext.contextKey);
+      if (!proc) {
+        return Promise.reject(
+          new VfsErrnoError(Errno.ESRCH, `Context ${cwdContext.contextKey} is not active`),
+        );
+      }
+      return this.withCwdRef(proc.pid, fn);
+    }
+    return this.withCwdRef(cwdContext.pid, fn);
   }
 
   /** Run an async VFS operation with a pinned reference to `pid`'s inode-bound `cwd`. */

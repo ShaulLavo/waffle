@@ -853,6 +853,7 @@ export class ProcessSupervisor {
         image.request!.argv,
         this.options.commandPrograms?.(record.rootPid),
         image.request!.searchPath,
+        image.request!.cwdContext,
       );
       if (record.result || record.revoked) return;
       const settled = readOutcome(record.outcome);
@@ -1051,6 +1052,8 @@ export class ProcessSupervisor {
         active,
         replacement.request.argv,
         this.options.commandPrograms?.(record.rootPid),
+        undefined,
+        replacement.request.cwdContext,
       );
       active();
       if (record.processKind === "thread")

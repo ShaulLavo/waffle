@@ -65,6 +65,7 @@ export type AuthorityRequest =
       readonly sourceFds?: readonly number[];
       readonly guestFds?: readonly StageGuestFdSpec[];
       readonly hasMachineId?: boolean;
+      readonly includeCwd?: boolean;
     }
   | {
       readonly type: "retireContext";
@@ -274,6 +275,8 @@ export function encodeStageContextPayload(
       cursor.writeI32(entry.guestFd);
       cursor.writeU8(entry.flags);
       cursor.writeI32(entry.ref);
+      cursor.writeU64(entry.rightsBase);
+      cursor.writeU64(entry.rightsInheriting);
     }
   }
   return cursor.offset;
@@ -303,6 +306,13 @@ function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
       const hasRights = action.rights !== undefined;
       cursor.writeU8(hasRights ? 1 : 0);
       if (hasRights) cursor.writeU64(action.rights);
+      const hasWasiRights =
+        action.wasiRightsBase !== undefined && action.wasiRightsInheriting !== undefined;
+      cursor.writeU8(hasWasiRights ? 1 : 0);
+      if (hasWasiRights) {
+        cursor.writeU64(action.wasiRightsBase);
+        cursor.writeU64(action.wasiRightsInheriting);
+      }
       writeOptionalI32(cursor, action.rootFd);
       writeOptionalI32(cursor, action.guestFd);
       cursor.writeString(action.path);
@@ -363,6 +373,15 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
         );
       }
       const rights = hasRights === 1 ? cursor.readU64() : undefined;
+      const hasWasiRights = cursor.readU8();
+      if (hasWasiRights > 1) {
+        throw new VfsErrnoError(
+          Errno.EINVAL,
+          `Invalid STAGE_CONTEXT open WASI rights flag ${hasWasiRights}`,
+        );
+      }
+      const wasiRightsBase = hasWasiRights === 1 ? cursor.readU64() : undefined;
+      const wasiRightsInheriting = hasWasiRights === 1 ? cursor.readU64() : undefined;
       const rootFd = readOptionalI32(cursor, "rootFd");
       const guestFd = readOptionalI32(cursor, "guestFd");
       const path = cursor.readString();
@@ -375,6 +394,8 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
         cloexec: decoded.cloexec,
         nonBlock: decoded.nonBlock,
         ...(rights !== undefined ? { rights } : {}),
+        ...(wasiRightsBase !== undefined ? { wasiRightsBase } : {}),
+        ...(wasiRightsInheriting !== undefined ? { wasiRightsInheriting } : {}),
         ...(rootFd !== undefined ? { rootFd } : {}),
         ...(guestFd !== undefined ? { guestFd } : {}),
       };
@@ -478,7 +499,9 @@ function decodeStageContextPayload(
       const guestFd = cursor.readI32();
       const flags = cursor.readU8();
       const ref = cursor.readI32();
-      guestFds.push({ guestFd, flags, ref });
+      const rightsBase = cursor.readU64();
+      const rightsInheriting = cursor.readU64();
+      guestFds.push({ guestFd, flags, ref, rightsBase, rightsInheriting });
     }
   }
   if (cursor.offset !== payload.byteLength) {
@@ -492,33 +515,66 @@ function decodeStageContextPayload(
   };
 }
 
+function writeOptionalWasiRights(
+  cursor: BinaryCursor,
+  base: bigint | undefined,
+  inheriting: bigint | undefined,
+): void {
+  const present = base !== undefined && inheriting !== undefined;
+  cursor.writeU8(present ? 1 : 0);
+  if (!present) return;
+  cursor.writeU64(base);
+  cursor.writeU64(inheriting);
+}
+
+function readOptionalWasiRights(cursor: BinaryCursor): {
+  readonly wasiRightsBase?: bigint;
+  readonly wasiRightsInheriting?: bigint;
+} {
+  const present = cursor.readU8();
+  if (present > 1) {
+    throw new VfsErrnoError(
+      Errno.EINVAL,
+      `Invalid STAGE_CONTEXT reply WASI rights flag ${present}`,
+    );
+  }
+  if (present === 0) return {};
+  return { wasiRightsBase: cursor.readU64(), wasiRightsInheriting: cursor.readU64() };
+}
+
 function writeStageVfsEntry(cursor: BinaryCursor, entry: StageVfsEntry): void {
   cursor.writeI32(entry.fd);
   switch (entry.resource) {
     case "file":
       cursor.writeU8(StageReplyResourceTag.FILE);
       cursor.writeU64(entry.rights);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
     case "directory":
       cursor.writeU8(StageReplyResourceTag.DIRECTORY);
       cursor.writeU64(entry.rights);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
     case "null-device":
       cursor.writeU8(StageReplyResourceTag.NULL_DEVICE);
       cursor.writeU64(entry.rights);
       cursor.writeU32(entry.fdflags);
+      cursor.writeU32(entry.virtualGroup);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
     case "machine-id":
       cursor.writeU8(StageReplyResourceTag.MACHINE_ID);
       cursor.writeU64(entry.rights);
       cursor.writeU32(entry.fdflags);
       cursor.writeU32(entry.virtualGroup);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
     case "reopen-non-vfs":
       cursor.writeU8(StageReplyResourceTag.REOPEN_NON_VFS);
       cursor.writeU64(entry.rights);
       cursor.writeU32(entry.fdflags);
       cursor.writeI32(entry.sourceIndex);
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
   }
 }
@@ -529,27 +585,45 @@ function readStageVfsEntry(cursor: BinaryCursor): StageVfsEntry {
   const rights = cursor.readU64();
   switch (tag) {
     case StageReplyResourceTag.FILE:
-      return { fd, resource: "file", rights };
+      return { fd, resource: "file", rights, ...readOptionalWasiRights(cursor) };
     case StageReplyResourceTag.DIRECTORY:
-      return { fd, resource: "directory", rights };
-    case StageReplyResourceTag.NULL_DEVICE:
-      return { fd, resource: "null-device", rights, fdflags: cursor.readU32() };
-    case StageReplyResourceTag.MACHINE_ID:
+      return { fd, resource: "directory", rights, ...readOptionalWasiRights(cursor) };
+    case StageReplyResourceTag.NULL_DEVICE: {
+      const fdflags = cursor.readU32();
+      const virtualGroup = cursor.readU32();
+      return {
+        fd,
+        resource: "null-device",
+        rights,
+        fdflags,
+        virtualGroup,
+        ...readOptionalWasiRights(cursor),
+      };
+    }
+    case StageReplyResourceTag.MACHINE_ID: {
+      const fdflags = cursor.readU32();
+      const virtualGroup = cursor.readU32();
       return {
         fd,
         resource: "machine-id",
         rights,
-        fdflags: cursor.readU32(),
-        virtualGroup: cursor.readU32(),
+        fdflags,
+        virtualGroup,
+        ...readOptionalWasiRights(cursor),
       };
-    case StageReplyResourceTag.REOPEN_NON_VFS:
+    }
+    case StageReplyResourceTag.REOPEN_NON_VFS: {
+      const fdflags = cursor.readU32();
+      const sourceIndex = cursor.readI32();
       return {
         fd,
         resource: "reopen-non-vfs",
         rights,
-        fdflags: cursor.readU32(),
-        sourceIndex: cursor.readI32(),
+        fdflags,
+        sourceIndex,
+        ...readOptionalWasiRights(cursor),
       };
+    }
     default:
       throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT reply resource tag ${tag}`);
   }
@@ -646,6 +720,7 @@ export async function serveAuthorityFrame(
       const hasSelectedFds = (frame.flags & StageContextFlagBit.SELECTED_FDS) !== 0;
       const hasMachineId = (frame.flags & StageContextFlagBit.HAS_MACHINE_ID) !== 0;
       const hasGuestFds = (frame.flags & StageContextFlagBit.HAS_GUEST_FDS) !== 0;
+      const includeCwd = (frame.flags & StageContextFlagBit.INCLUDE_CWD) !== 0;
       const { actions, preopens, sourceFds, guestFds } = decodeStageContextPayload(
         frame.payload,
         hasSelectedFds,
@@ -665,6 +740,7 @@ export async function serveAuthorityFrame(
         ...(sourceFds !== undefined ? { sourceFds } : {}),
         ...(guestFds !== undefined ? { guestFds } : {}),
         ...(hasMachineId ? { hasMachineId: true } : {}),
+        includeCwd,
       })) as StageContextResult;
       try {
         const replyBytes = encodeStageContextReply(

@@ -748,7 +748,7 @@ export class ProcessABI {
     }
     const object = request as Partial<SpawnRequest> | null;
     this.checkedBaseSpawnFields(object);
-    if (objectHasOwn(object!, "unresolvedCwd")) {
+    if (objectHasOwn(object!, "unresolvedCwd") || objectHasOwn(object!, "cwdContext")) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
     }
     const exactDescriptors = parseOptionalExactDescriptors(object!);

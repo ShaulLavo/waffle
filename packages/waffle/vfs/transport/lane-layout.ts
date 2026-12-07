@@ -207,6 +207,7 @@ export const StageContextFlagBit = {
   SELECTED_FDS: 1 << 3,
   HAS_MACHINE_ID: 1 << 4,
   HAS_GUEST_FDS: 1 << 5,
+  INCLUDE_CWD: 1 << 6,
 } as const;
 
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */
