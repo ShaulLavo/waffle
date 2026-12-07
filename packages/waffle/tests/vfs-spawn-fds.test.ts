@@ -360,15 +360,27 @@ async function authorityLane(k: Awaited<ReturnType<typeof kernel>>) {
   return { tag: laneId, sab, owner: new LaneKernel(sab, 1) };
 }
 
-/** One raw request on `client`'s lane, framed as the owner frames its two requests. */
+/** One raw request on `client`'s lane, framed as the owner frames its requests. */
 async function rawRequest(client: LaneKernel, opcode: number, fds: number[] = []) {
   const call = Reflect.get(client, "call") as (
     opcode: number,
-    arg0: number,
-    arg1: number,
-    fds: readonly number[],
+    options: {
+      readonly flags: number;
+      readonly arg0: bigint;
+      readonly arg1: bigint;
+      readonly arg2: bigint;
+      readonly fds?: readonly number[];
+      readonly readReply: "none" | "ints" | "bytes";
+    },
   ) => Promise<{ kind: string; errno?: number }>;
-  return call.call(client, opcode, PARENT, CHILD, fds);
+  return call.call(client, opcode, {
+    flags: 0,
+    arg0: BigInt(PARENT),
+    arg1: BigInt(CHILD),
+    arg2: 0n,
+    fds,
+    readReply: "none",
+  });
 }
 
 test("an authority lane tags its pending records and its fence reaps only them", async () => {
