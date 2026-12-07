@@ -822,3 +822,32 @@ test("replaced marker during script materialization throws ProgramConflictError"
   expect(err).toBeInstanceOf(ProgramConflictError);
   expect((err as ProgramConflictError).path).toBe("/bin/conf");
 });
+
+test("installing over an existing synthetic procfs regular file throws ProgramConflictError", async () => {
+  const { runtime } = makeRuntime();
+  await installInterpreter(runtime);
+  const input = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = input.writable.getWriter();
+  const child = runtime.spawn("/bin/interp", [], { stdin: input.readable });
+  try {
+    let procPath: string | undefined;
+    while (!procPath) {
+      const entries = await runtime.filesystem.listFiles("/proc");
+      procPath = entries.find((name) => /^\/proc\/\d+\/status$/.test(name));
+    }
+    const before = await runtime.filesystem.readText(procPath);
+    expect(before).toBeDefined();
+
+    const pkg = defineProgramPackage({
+      name: "proc-collision",
+      programs: [{ path: procPath, source: async () => new Uint8Array() }],
+    });
+    const err = await caught(installPrograms(runtime, [pkg]));
+    expect(err).toBeInstanceOf(ProgramConflictError);
+    expect((err as ProgramConflictError).path).toBe(procPath);
+    expect(await runtime.filesystem.readText(procPath)).toBe(before);
+  } finally {
+    await writer.close();
+    await child.result;
+  }
+});

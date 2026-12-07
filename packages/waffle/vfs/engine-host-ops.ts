@@ -239,12 +239,25 @@ function canExecuteInode(caller: CallerContext, inode: InodeRecord, flags: Mount
   }
 }
 
+async function captureRevisionOrUnsupported(
+  driver: FilesystemDriver,
+  inode: InodeId,
+): Promise<Awaited<ReturnType<FilesystemDriver["captureRevision"]>> | undefined> {
+  try {
+    return await useWalkedInode(driver.captureRevision(ROOT_CALLER, inode));
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) return undefined;
+    throw err;
+  }
+}
+
 async function inodeMatchesExpected(
   driver: FilesystemDriver,
   inode: InodeRecord,
   expected: Uint8Array,
 ): Promise<boolean> {
-  const rev = await useWalkedInode(driver.captureRevision(ROOT_CALLER, inode.ino));
+  const rev = await captureRevisionOrUnsupported(driver, inode.ino);
+  if (!rev) return false;
   try {
     if (rev.size !== BigInt(expected.byteLength)) return false;
     if (expected.byteLength === 0) return true;
