@@ -1,7 +1,7 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
-import { setTtyTableBootTime, TtyTableView } from "../../proc/tty/table.js";
+import { ensureTtyTableBootTime, type TtyTableView } from "../../proc/tty/table.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -431,11 +431,7 @@ export class VfsKernelWorkerHost {
         return ok(req.id, await this.spawns.handle(req, 0));
       case "setTtyTable":
         if (req.buffer && !this.processTable.isRetired(req.pid)) {
-          const view = new TtyTableView(req.buffer);
-          if (view.bootTimeNs !== this.devfsBootTimeNs) {
-            setTtyTableBootTime(req.buffer, this.devfsBootTimeNs);
-          }
-          this.ttyTables.set(req.pid, view);
+          this.ttyTables.set(req.pid, ensureTtyTableBootTime(req.buffer, this.devfsBootTimeNs));
         } else {
           this.ttyTables.delete(req.pid);
         }
@@ -722,7 +718,12 @@ export class VfsKernelWorkerHost {
       throw new VfsErrnoError(Errno.EINVAL, "VFS Kernel Worker init requires at least a '/' mount");
     }
     this.config = config;
-    if (config.devfsBootTimeNs !== undefined) this.devfsBootTimeNs = config.devfsBootTimeNs;
+    if (config.devfsBootTimeNs !== undefined) {
+      if (config.devfsBootTimeNs <= 0n) {
+        throw new VfsErrnoError(Errno.EINVAL, "devfs boot timestamp must be positive");
+      }
+      this.devfsBootTimeNs = config.devfsBootTimeNs;
+    }
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts;
     for (const spec of mounts) {

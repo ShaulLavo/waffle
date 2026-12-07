@@ -326,14 +326,32 @@ const W_TABLE_BOOT_SEQ = 14;
 
 const bigInt = BigInt;
 
-/** Sync a root's shared `TtyTable` boot timestamp to its mounted devfs timestamp under its seqlock. */
-export function setTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): void {
+function setTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): void {
   const words = checkedTtyTable(buffer);
   const seq = atomicsLoad(words, W_TABLE_BOOT_SEQ);
   atomicsStore(words, W_TABLE_BOOT_SEQ, (seq + 1) | 0);
   atomicsStore(words, W_TABLE_BOOT_LO, Number(timeNs & 0xffff_ffffn) | 0);
   atomicsStore(words, W_TABLE_BOOT_HI, Number((timeNs >> 32n) & 0xffff_ffffn) | 0);
   atomicsStore(words, W_TABLE_BOOT_SEQ, (seq + 2) | 0);
+}
+
+/**
+ * Bind a root's shared `TtyTable` to its mounted devfs boot timestamp before publication.
+ * Stamps an unstamped (`0n`) table once under its seqlock, accepts an already-matching table
+ * without writing, and rejects a table already stamped for a different mount.
+ */
+export function ensureTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): TtyTableView {
+  if (timeNs <= 0n) throw new RangeError("devfs boot timestamp must be positive");
+  const view = new TtyTableView(buffer);
+  const current = view.bootTimeNs;
+  if (current === 0n) {
+    setTtyTableBootTime(buffer, timeNs);
+    return view;
+  }
+  if (current !== timeNs) {
+    throw new RangeError("TTY table boot timestamp does not match devfs mount");
+  }
+  return view;
 }
 
 const STATE_LIVE = 1;

@@ -1,5 +1,5 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
-import { setTtyTableBootTime } from "../proc/tty/table.js";
+import { ensureTtyTableBootTime } from "../proc/tty/table.js";
 import { RECHECK_MS } from "../core/lifetime.js";
 import { ExitDeadline } from "./exit-deadline.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
@@ -892,7 +892,7 @@ export class SharedFilesystem {
   setTtyTable(pid: number, buffer: SharedArrayBuffer | null): void {
     if (this.disposed) return;
     if (buffer && !this.stampedTtyTables.has(buffer)) {
-      setTtyTableBootTime(buffer, this.devfsBootTimeNs);
+      ensureTtyTableBootTime(buffer, this.devfsBootTimeNs);
       this.stampedTtyTables.add(buffer);
     }
     void this.host.setTtyTable(pid, buffer).catch(() => {});

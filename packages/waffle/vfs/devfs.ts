@@ -1,4 +1,4 @@
-import { MAX_PTYS, setTtyTableBootTime, TtyTableView } from "../proc/tty/table.js";
+import { ensureTtyTableBootTime, MAX_PTYS, TtyTableView } from "../proc/tty/table.js";
 import { RetainedDirCursorTable, bytesEqual } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type {
@@ -140,6 +140,20 @@ function parsePtsSlotName(name: Uint8Array): number | undefined {
   return value < MAX_PTYS ? value : undefined;
 }
 
+function validateTtyTableResolver(
+  resolve: (context: CallerContext) => TtyTableView | undefined,
+  bootTimeNs: bigint,
+): (context: CallerContext) => TtyTableView | undefined {
+  return (context) => {
+    const view = resolve(context);
+    if (!view) return undefined;
+    if (view.bootTimeNs !== bootTimeNs) {
+      throw new VfsErrnoError(Errno.EINVAL, "TTY table boot timestamp does not match devfs mount");
+    }
+    return view;
+  };
+}
+
 let nextDevfsId = 1;
 
 /** Virtual /dev filesystem: null, zero, urandom, static /dev/{ptmx,pts,tty}, and generation-bound /dev/pts/N lookup/stat. */
@@ -168,15 +182,20 @@ export class DevfsDriver implements FilesystemDriver {
     this.volumeId = options.volumeId ?? `devfs-${seq}`;
     this.devId = options.devId ?? 0x4000n + BigInt(seq);
     this.bootTimeNs = options.bootTimeNs ?? BigInt(Date.now()) * 1_000_000n;
+    if (this.bootTimeNs <= 0n) throw new RangeError("devfs boot timestamp must be positive");
     if (typeof options.ttyTable === "function") {
-      this.resolveTtyTable = options.ttyTable;
+      this.resolveTtyTable = validateTtyTableResolver(options.ttyTable, this.bootTimeNs);
     } else if (options.ttyTable) {
-      setTtyTableBootTime(options.ttyTable, this.bootTimeNs);
-      const fixed = new TtyTableView(options.ttyTable);
+      const fixed = this.attachTtyTable(options.ttyTable);
       this.resolveTtyTable = () => fixed;
     } else {
       this.resolveTtyTable = () => undefined;
     }
+  }
+
+  /** Stamp an unstamped root `TtyTable` once for this devfs mount, or verify it already matches. */
+  attachTtyTable(buffer: SharedArrayBuffer): TtyTableView {
+    return ensureTtyTableBootTime(buffer, this.bootTimeNs);
   }
 
   async lookup(
@@ -209,7 +228,6 @@ export class DevfsDriver implements FilesystemDriver {
     if (!info.openable || info.generation === 0) return undefined;
     const gen = BigInt(info.generation);
     const ino = encodePtsIno(slot, gen);
-    const timeNs = view.bootTimeNs > 0n ? view.bootTimeNs : this.bootTimeNs;
     return {
       inode: this.makeRecord(
         ino,
@@ -220,7 +238,6 @@ export class DevfsDriver implements FilesystemDriver {
         1n,
         gen,
         `pts:${slot}:${info.generation}`,
-        timeNs,
       ),
       entryVersion: `dev:pts:${slot}:${info.generation}`,
     };
@@ -233,7 +250,6 @@ export class DevfsDriver implements FilesystemDriver {
     if (!info.openable || BigInt(info.generation) !== pts.generation) {
       throw new VfsErrnoError(Errno.ENOENT, "PTY slave generation is no longer openable");
     }
-    const timeNs = view.bootTimeNs > 0n ? view.bootTimeNs : this.bootTimeNs;
     return this.makeRecord(
       inode,
       "device",
@@ -243,7 +259,6 @@ export class DevfsDriver implements FilesystemDriver {
       1n,
       pts.generation,
       `pts:${pts.ptsId}:${info.generation}`,
-      timeNs,
     );
   }
 
@@ -355,7 +370,6 @@ export class DevfsDriver implements FilesystemDriver {
     nlink: bigint,
     generation: bigint,
     deviceId?: string,
-    timeNs: bigint = this.bootTimeNs,
   ): InodeRecord {
     return {
       ino,
@@ -367,9 +381,9 @@ export class DevfsDriver implements FilesystemDriver {
       nlink,
       size: 0n,
       blocks: 0n,
-      atimeNs: timeNs,
-      mtimeNs: timeNs,
-      ctimeNs: timeNs,
+      atimeNs: this.bootTimeNs,
+      mtimeNs: this.bootTimeNs,
+      ctimeNs: this.bootTimeNs,
       fileIdentity: `${this.volumeId}:${ino.toString(16)}:${generation.toString(16)}`,
       contentVersion: `dev:c:${generation.toString(16)}`,
       metadataVersion: `dev:m:${generation.toString(16)}`,
