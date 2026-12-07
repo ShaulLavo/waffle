@@ -205,6 +205,18 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     liveUnreg();
     expect(Atomics.load(dupPinWords, 0)).toBe(liveOfd.slotDescId);
     expect(pinRegistry.isPinned(liveOfd.slotDescId)).toBe(true);
+
+    // Distinct structured-cloned SAB wrappers over the same shared bytes must also be rejected,
+    // both while actively pinned (without disturbing the live pin) and while idle (0).
+    const clonedSab = structuredClone(dupPinWords.buffer);
+    const clonedPinWords = new Int32Array(clonedSab);
+    expect(clonedPinWords.buffer).not.toBe(dupPinWords.buffer);
+    expect(() => pinRegistry.register(44, clonedPinWords, 0)).toThrow(RangeError);
+    expect(Atomics.load(dupPinWords, 0)).toBe(liveOfd.slotDescId);
+    expect(pinRegistry.isPinned(liveOfd.slotDescId)).toBe(true);
+    unpinSharedSlot(dupPinWords, 0);
+    expect(() => pinRegistry.register(44, clonedPinWords, 0)).toThrow(RangeError);
+    expect(Atomics.load(dupPinWords, 0)).toBe(0);
     nextUnreg();
     await tableP.close(liveFd);
 
@@ -528,6 +540,41 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(conflictAfterRetire).toBeDefined();
       expect(conflictAfterRetire!.pid).toBe(100);
 
+      // Post-exec successor acquires a brand-new POSIX lock under taskPid=100; closing it clears it.
+      const clientA2 = env.attachClient({ pid: 8, uid: 0, gid: 0, umask: 0o022 });
+      const fdPostExec = await clientA2.open("/post-exec.txt", {
+        access: "readwrite",
+        create: true,
+        exclusive: true,
+        mode: 0o644,
+      });
+      await clientA2.fcntlLock(fdPostExec, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 32n,
+      });
+      const fdBPostExec = await clientB.open("/post-exec.txt", { access: "readwrite" });
+      expect(
+        (
+          await clientB.fcntlGetLock(fdBPostExec, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 32n,
+          })
+        )?.pid,
+      ).toBe(100);
+      await clientA2.closeFd(fdPostExec);
+      expect(
+        await clientB.fcntlGetLock(fdBPostExec, {
+          style: "posix",
+          type: "exclusive",
+          start: 0n,
+          length: 32n,
+        }),
+      ).toBeUndefined();
+
       // True task exit of Context A2 releases taskPid=100's POSIX lock -> F_GETLK observes F_UNLCK.
       await env.processTable.exitProcess(8);
       expect(ttyOfd.isClosed).toBe(true);
@@ -539,12 +586,52 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
         length: 64n,
       });
       expect(conflictAfterExit).toBeUndefined();
+
+      // Supplied ProcessFdTable must agree with taskPid (mismatch rejected; omitted taskPid derived).
+      expect(() =>
+        env.processTable.createProcess(
+          { pid: 12, taskPid: 700 },
+          new ProcessFdTable(12, env.engine.locks),
+        ),
+      ).toThrow(VfsErrnoError);
+      expect(env.processTable.getProcess(12)).toBeUndefined();
+
+      const customFds = new ProcessFdTable(13, env.engine.locks, { lockOwnerPid: 713 });
+      const derivedProc = env.processTable.createProcess({ pid: 13 }, customFds);
+      expect(derivedProc.taskPid).toBe(713);
+      const client13 = env.attachClient({ pid: 13, uid: 0, gid: 0, umask: 0o022 });
+      const fd13 = await client13.open("/post-exec.txt", { access: "readwrite" });
+      await client13.fcntlLock(fd13, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 16n,
+      });
+      expect(
+        (
+          await clientB.fcntlGetLock(fdBPostExec, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 16n,
+          })
+        )?.pid,
+      ).toBe(713);
+      await client13.closeFd(fd13);
+      expect(
+        await clientB.fcntlGetLock(fdBPostExec, {
+          style: "posix",
+          type: "exclusive",
+          start: 0n,
+          length: 16n,
+        }),
+      ).toBeUndefined();
     } finally {
       await env.dispose();
     }
   });
 
-  test("retireContext fences immediately, stays joinable across repeated retireContext/exitAll, and blocks ensureProcess recreation", async () => {
+  test("retireContext fences immediately, stays joinable across listeners/repeated calls/exitAll, and blocks recreation", async () => {
     const pinRegistry = new PinWordRegistry();
     const drops: LastRefDrop[] = [];
     const env = await createKernelEnv({
@@ -570,20 +657,41 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
         pinSharedSlot(slots.cells, pipeFd, pinWords, 0, SlotKind.PIPE, SlotAccess.WRITE),
       ).toBeDefined();
 
+      // Pre-retiring an unused context PID fences both stageExecSuccessor and createProcess.
+      await env.processTable.retireContext(99);
+      expect(() => env.processTable.stageExecSuccessor(70, 99)).toThrow(VfsErrnoError);
+      expect(() => env.processTable.createProcess({ pid: 99 })).toThrow(VfsErrnoError);
+
+      let listenerRetirePidDone = false;
+      let listenerRetireKeyDone = false;
+      let listenerRetirePid: Promise<void> | undefined;
+      let listenerRetireKey: Promise<void> | undefined;
+      const unsub = env.processTable.onProcessExit((exitedPid) => {
+        if (exitedPid !== 71) return;
+        listenerRetirePid = env.processTable.retireContext(71).then(() => {
+          listenerRetirePidDone = true;
+        });
+        listenerRetireKey = env.processTable.retireContextByKey(child.contextKey).then(() => {
+          listenerRetireKeyDone = true;
+        });
+      });
+
       let retire1Done = false;
       let retire2Done = false;
       let exitAllDone = false;
       const retire1 = env.processTable.retireContext(71).then(() => {
         retire1Done = true;
       });
-      // Immediately fenced: lookup hides it and ensureProcess must refuse to recreate the non-leader PID.
+      unsub();
+      // Immediately fenced: lookup hides it, ensureProcess and createProcess refuse recreation.
       expect(env.processTable.getProcess(71)).toBeUndefined();
       expect(env.processTable.getByContextKey(child.contextKey)).toBeUndefined();
       expect(() =>
         env.processTable.ensureProcess({ pid: 71, uid: 0, gid: 0, umask: 0o022 }),
       ).toThrow(VfsErrnoError);
+      expect(() => env.processTable.createProcess({ pid: 71 })).toThrow(VfsErrnoError);
 
-      // Second retireContext and exitAll must BOTH join the in-flight pin-blocked teardown.
+      // Listener joins, repeated retireContext, and exitAll must ALL wait for the pin.
       const retire2 = env.processTable.retireContext(71).then(() => {
         retire2Done = true;
       });
@@ -594,13 +702,23 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       await new Promise((resolve) => setTimeout(resolve, 15));
       expect(retire1Done).toBe(false);
       expect(retire2Done).toBe(false);
+      expect(listenerRetirePidDone).toBe(false);
+      expect(listenerRetireKeyDone).toBe(false);
       expect(exitAllDone).toBe(false);
       expect(drops).toHaveLength(0);
 
       unpinSharedSlot(pinWords, 0);
-      await Promise.all([retire1, retire2, exitAllPromise]);
+      await Promise.all([
+        retire1,
+        retire2,
+        listenerRetirePid!,
+        listenerRetireKey!,
+        exitAllPromise,
+      ]);
       expect(retire1Done).toBe(true);
       expect(retire2Done).toBe(true);
+      expect(listenerRetirePidDone).toBe(true);
+      expect(listenerRetireKeyDone).toBe(true);
       expect(exitAllDone).toBe(true);
       expect(drops).toHaveLength(1);
       expect(drops[0]?.endpointId).toBe(303);
@@ -659,7 +777,8 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       env.processTable.claimSpawned(52, "create", 50, child52Caller, 502);
       expect(dec.decode(await env.processTable.getcwd(52))).toBe("/workspace/nested");
 
-      // Live F_GETLK on spawned children reports explicit taskPid (501), not VFS context PID (51).
+      // Live F_GETLK on spawnProcess, claimSpawned("create"), and forkProcess reports explicit taskPid
+      // (501 / 502 / 504), not VFS context PID (51 / 52 / 54), and clears on close/exit.
       const child51Client = env.attachClient({ pid: 51, uid: 0, gid: 0, umask: 0o022 });
       const child52Client = env.attachClient(child52Caller);
       await child51Client.fcntlLock(0, {
@@ -671,15 +790,82 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       const child52Fd = await child52Client.open("/workspace/nested/note.txt", {
         access: "readwrite",
       });
-      const lockConflict = await child52Client.fcntlGetLock(child52Fd, {
+      expect(
+        (
+          await child52Client.fcntlGetLock(child52Fd, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 32n,
+          })
+        )?.pid,
+      ).toBe(501);
+      await child51Client.closeFd(0);
+      expect(
+        await child52Client.fcntlGetLock(child52Fd, {
+          style: "posix",
+          type: "exclusive",
+          start: 0n,
+          length: 32n,
+        }),
+      ).toBeUndefined();
+
+      // Claimed child (taskPid=502) acquires a lock -> parent observes 502, close clears it.
+      await child52Client.fcntlLock(child52Fd, {
         style: "posix",
         type: "exclusive",
         start: 0n,
         length: 32n,
       });
-      expect(lockConflict?.pid).toBe(501);
-      await child51Client.closeFd(0);
+      expect(
+        (
+          await parentClient.fcntlGetLock(regFd, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 32n,
+          })
+        )?.pid,
+      ).toBe(502);
       await child52Client.closeFd(child52Fd);
+      expect(
+        await parentClient.fcntlGetLock(regFd, {
+          style: "posix",
+          type: "exclusive",
+          start: 0n,
+          length: 32n,
+        }),
+      ).toBeUndefined();
+
+      // Forked child (pid=54, taskPid=504) acquires a lock -> parent observes 504, exit clears it.
+      const forked = await env.processTable.forkProcess(50, 54, 504);
+      expect(forked.taskPid).toBe(504);
+      const child54Client = env.attachClient({ pid: 54, uid: 0, gid: 0, umask: 0o022 });
+      await child54Client.fcntlLock(regFd, {
+        style: "posix",
+        type: "exclusive",
+        start: 0n,
+        length: 32n,
+      });
+      expect(
+        (
+          await parentClient.fcntlGetLock(regFd, {
+            style: "posix",
+            type: "exclusive",
+            start: 0n,
+            length: 32n,
+          })
+        )?.pid,
+      ).toBe(504);
+      await env.processTable.exitProcess(54);
+      expect(
+        await parentClient.fcntlGetLock(regFd, {
+          style: "posix",
+          type: "exclusive",
+          start: 0n,
+          length: 32n,
+        }),
+      ).toBeUndefined();
 
       // Changing parent cwd afterwards does not disturb inherited child cwdRefs.
       await env.processTable.chdir(50, "/");

@@ -236,6 +236,7 @@ interface LanePinBinding {
   readonly pinWords: Int32Array;
   readonly pinIndex: number;
   readonly byteOffset: number;
+  readonly bufferByteLength: number;
 }
 
 interface PinWaitGroup {
@@ -250,6 +251,7 @@ interface PinWaitGroup {
 export class PinWordRegistry {
   private readonly lanes = new Map<number, LanePinBinding>();
   private readonly waiters = new Map<number, PinWaitGroup>();
+  private nextProbeSentinel = -1;
 
   register(laneId: number, pinWords: Int32Array, pinIndex: number): () => void {
     if (!Number.isInteger(pinIndex) || pinIndex < 0 || pinIndex >= pinWords.length) {
@@ -259,12 +261,9 @@ export class PinWordRegistry {
       throw new RangeError(`Pin word lane ${laneId} is already registered`);
     }
     const byteOffset = pinWords.byteOffset + pinIndex * Int32Array.BYTES_PER_ELEMENT;
-    for (const existing of this.lanes.values()) {
-      if (existing.pinWords.buffer === pinWords.buffer && existing.byteOffset === byteOffset) {
-        throw new RangeError(`Pin word at byte offset ${byteOffset} is already registered`);
-      }
-    }
-    const binding: LanePinBinding = { pinWords, pinIndex, byteOffset };
+    const bufferByteLength = pinWords.buffer.byteLength;
+    this.assertUniquePinWord(pinWords, pinIndex, byteOffset, bufferByteLength);
+    const binding: LanePinBinding = { pinWords, pinIndex, byteOffset, bufferByteLength };
     this.lanes.set(laneId, binding);
     let active = true;
     return () => {
@@ -278,6 +277,51 @@ export class PinWordRegistry {
       }
       if (this.waiters.size > 0) this.notifyReleased();
     };
+  }
+
+  /**
+   * Detect duplicate live pin-word backing even across structured-cloned `SharedArrayBuffer`
+   * wrappers via a non-destructive `CAS(0 -> negative sentinel)` probe.
+   */
+  private assertUniquePinWord(
+    pinWords: Int32Array,
+    pinIndex: number,
+    byteOffset: number,
+    bufferByteLength: number,
+  ): void {
+    const candidates: LanePinBinding[] = [];
+    for (const existing of this.lanes.values()) {
+      if (existing.byteOffset !== byteOffset || existing.bufferByteLength !== bufferByteLength) {
+        continue;
+      }
+      if (existing.pinWords.buffer === pinWords.buffer) {
+        throw new RangeError(`Pin word at byte offset ${byteOffset} is already registered`);
+      }
+      candidates.push(existing);
+    }
+    if (candidates.length === 0) return;
+    const probe = this.allocateProbeSentinel();
+    const initial = Atomics.compareExchange(pinWords, pinIndex, 0, probe);
+    if (initial !== 0) {
+      throw new RangeError(`Pin word at byte offset ${byteOffset} is already active`);
+    }
+    let aliased = false;
+    for (const candidate of candidates) {
+      if (Atomics.load(candidate.pinWords, candidate.pinIndex) === probe) {
+        aliased = true;
+        break;
+      }
+    }
+    const restored = Atomics.compareExchange(pinWords, pinIndex, probe, 0);
+    if (aliased || restored !== probe) {
+      throw new RangeError(`Pin word at byte offset ${byteOffset} aliases a registered lane`);
+    }
+  }
+
+  private allocateProbeSentinel(): number {
+    const sentinel = this.nextProbeSentinel;
+    this.nextProbeSentinel = sentinel <= -0x7fffffff ? -1 : sentinel - 1;
+    return sentinel;
   }
 
   isPinned(descId: number): boolean {

@@ -110,11 +110,15 @@ export class KernelProcessTable {
    * reach the kernel before its create-mode attach does, and that late attach must refuse.
    */
   private readonly retired = new Set<number>();
+  /** Context PIDs permanently fenced by `retireContext` (distinct from ordinary task PID reuse). */
+  private readonly retiredContexts = new Set<number>();
   /**
-   * Exits still dropping descriptors, by record: a repeated exit or a fence joins that record's
-   * release, even after its pid is reused by a new record.
+   * Exits and context retirements still dropping descriptors, by record: a repeated exit,
+   * retirement, or fence joins that record's release.
    */
   private readonly exiting = new Map<KernelProcessState, Promise<void>>();
+  /** In-flight retirements indexed by monotonic `contextKey` for joinable teardown by key. */
+  private readonly retiringByKey = new Map<bigint, Promise<void>>();
   private readonly sessionCtty = new Map<number, number>();
   private readonly liveSidCounts = new Map<number, number>();
   /** Published members per session: only these hold the session's controlling terminal. */
@@ -171,7 +175,13 @@ export class KernelProcessTable {
 
   private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
     this.assertPidAvailable(options.pid);
-    const taskPid = options.taskPid ?? options.pid;
+    const taskPid = options.taskPid ?? fds?.lockOwnerPid ?? options.pid;
+    if (fds && fds.lockOwnerPid !== taskPid) {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        `Supplied FD table lock owner ${fds.lockOwnerPid} disagrees with taskPid ${taskPid}`,
+      );
+    }
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, options.pid);
     const proc: KernelProcessState = {
       contextKey: this.nextContextKey++,
@@ -621,6 +631,7 @@ export class KernelProcessTable {
     opts?: { readonly slotTable?: SharedSlotTableWriter },
   ): KernelProcessState {
     const prev = this.requireProcess(oldPid);
+    this.assertUnusedPid(newPid);
     this.assertPidAvailable(newPid);
     const nextFds = prev.fds.cloneForExec(newPid, prev.taskPid, opts?.slotTable);
     const nextCwd = prev.cwdRef ? this.engine.cloneRetainedDirectory(prev.cwdRef) : undefined;
@@ -657,16 +668,18 @@ export class KernelProcessTable {
    * inherited locks (I5).
    */
   retireContext(pid: number): Promise<void> {
+    this.retired.add(pid);
+    this.retiredContexts.add(pid);
     const proc = this.processes.get(pid);
-    if (!proc) {
-      this.retired.add(pid);
-      return Promise.resolve();
-    }
-    const pending = this.exiting.get(proc);
-    if (pending || !proc.alive) return pending ?? Promise.resolve();
-    const released = this.release(proc, "retire").finally(() => this.exiting.delete(proc));
-    this.exiting.set(proc, released);
-    return released;
+    if (!proc) return Promise.resolve();
+    return this.startRelease(proc, "retire");
+  }
+
+  /** Retire or join an in-flight retirement by monotonic `contextKey`. */
+  retireContextByKey(contextKey: bigint): Promise<void> {
+    const proc = this.contextsByKey.get(contextKey);
+    if (proc) return this.retireContext(proc.pid);
+    return this.retiringByKey.get(contextKey) ?? Promise.resolve();
   }
 
   /**
@@ -700,20 +713,36 @@ export class KernelProcessTable {
    */
   exitProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
-    if (!proc) this.retired.add(pid);
-    if (!proc) return Promise.resolve();
+    if (!proc) {
+      this.retired.add(pid);
+      return Promise.resolve();
+    }
+    return this.startRelease(proc, "exit");
+  }
+
+  /** Register the teardown promise before running synchronous release hooks so listeners join it. */
+  private startRelease(proc: KernelProcessState, mode: "exit" | "retire"): Promise<void> {
     const pending = this.exiting.get(proc);
     if (pending || !proc.alive) return pending ?? Promise.resolve();
-    const released = this.release(proc, "exit").finally(() => this.exiting.delete(proc));
-    this.exiting.set(proc, released);
-    return released;
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const tracked = promise.finally(() => {
+      this.exiting.delete(proc);
+      if (this.retiringByKey.get(proc.contextKey) === tracked) {
+        this.retiringByKey.delete(proc.contextKey);
+      }
+    });
+    this.exiting.set(proc, tracked);
+    if (mode === "retire") {
+      this.retiringByKey.set(proc.contextKey, tracked);
+    }
+    void this.release(proc, mode).then(resolve, reject);
+    return tracked;
   }
 
   private async release(proc: KernelProcessState, mode: "exit" | "retire"): Promise<void> {
     const pid = proc.pid;
     proc.alive = false;
     this.contextsByKey.delete(proc.contextKey);
-    if (mode === "retire") this.retired.add(pid);
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
     if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
     const detachedFds =
@@ -793,8 +822,11 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
   }
 
-  /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while any live process references it. */
+  /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while live, referenced, or context-retired. */
   private assertPidAvailable(pid: number): void {
+    if (this.retiredContexts.has(pid)) {
+      throw new VfsErrnoError(Errno.EEXIST, `Context PID ${pid} has been retired`);
+    }
     const existing = this.processes.get(pid);
     if (existing?.alive) {
       throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
