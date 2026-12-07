@@ -1,5 +1,6 @@
 import { BLOCK_SIZE } from "../types.js";
 import { BLOCKS_PER_EXTENT, decodeSuperblockSlot } from "./format.js";
+import { DISKFS_OPFS_META, DISKFS_OPFS_ROOT, opfsExtentFileName } from "./opfs-layout.js";
 
 /**
  * Protocol messages between OpfsExtentDisk (Kernel Worker) and the sibling OPFS I/O Worker.
@@ -311,10 +312,10 @@ export class OpfsIoWorkerEngine {
     }
     this.closeAll();
     const root = await navigator.storage.getDirectory();
-    const disksDir = await root.getDirectoryHandle("waffle-disks", { create });
+    const disksDir = await root.getDirectoryHandle(DISKFS_OPFS_ROOT, { create });
     const dir = await disksDir.getDirectoryHandle(dirName, { create });
     // Acquire meta sync handle FIRST (acts as exclusive physical ownership lease, §6.2).
-    const metaFile = await dir.getFileHandle("meta", { create });
+    const metaFile = await dir.getFileHandle(DISKFS_OPFS_META, { create });
     const meta = await openSyncAccessHandle(
       metaFile as OpfsSyncFileHandle,
       performance.now() + SYNC_META_HANDOFF_MS,
@@ -341,13 +342,14 @@ export class OpfsIoWorkerEngine {
       return existing;
     }
     if (!this.dirHandle) throw new Error("OPFS volume is not open");
+    const fileName = opfsExtentFileName(extent);
     // Reserve permit strictly BEFORE opening a new sync handle (Spec Section 5.1 & 6.2).
     while (this.extentHandles.size + this.pendingOpens >= this.maxExtentHandles) {
       this.evictOldest();
     }
     this.pendingOpens++;
     try {
-      const fh = await this.dirHandle.getFileHandle(`e${extent}`, { create });
+      const fh = await this.dirHandle.getFileHandle(fileName, { create });
       const handle = await openSyncAccessHandle(fh as OpfsSyncFileHandle, this.handoffDeadline);
       const slot: ExtentHandleSlot = { extent, handle, dirty: false, lastUsed: ++this.useClock };
       this.extentHandles.set(extent, slot);
@@ -403,7 +405,7 @@ export class OpfsIoWorkerEngine {
       }
     }
     // Verify directory name resolves to the provisioned file (§6.2).
-    await this.dirHandle!.getFileHandle(`e${extent}`, { create: false });
+    await this.dirHandle!.getFileHandle(opfsExtentFileName(extent), { create: false });
   }
 
   private async readBlock(extent: number, block: number): Promise<ArrayBuffer> {
@@ -581,13 +583,14 @@ export class OpfsIoWorkerEngine {
 
   private async reclaimExtent(extent: number): Promise<void> {
     this.assertWritableVolume();
+    const fileName = opfsExtentFileName(extent);
     const existing = this.extentHandles.get(extent);
     if (existing) {
       this.extentHandles.delete(extent);
       this.touchedExtents.delete(extent);
       existing.handle.close();
     }
-    await this.dirHandle!.removeEntry(`e${extent}`).catch(() => {});
+    await this.dirHandle!.removeEntry(fileName).catch(() => {});
   }
 
   private closeAll(): void {

@@ -1,14 +1,9 @@
-import {
-  ProcessOwnerService,
-  type OwnerControlMessage,
-  type OwnerImageMessage,
-} from "../../proc/owner/service.ts";
+import { ProcessOwnerService, type OwnerControlMessage } from "../../proc/owner/service.ts";
 import type { OwnerImage } from "../../proc/owner/spawn.ts";
 
 /** A real process owner with probe ports for tests that inject Worker stop and send failures. */
 declare const self: Worker;
 let spawnProbe: MessagePort | undefined;
-let capturedSpawn: OwnerImageMessage | undefined;
 const releaseSpawn = Promise.withResolvers<void>();
 const service = new ProcessOwnerService(
   { postMessage: (message) => self.postMessage(message) },
@@ -38,12 +33,6 @@ self.onmessage = (event: MessageEvent) => {
     self.postMessage(message);
     return;
   }
-  if (spawnProbe && message.type === "spawn") capturedSpawn = message;
-  if (spawnProbe && message.type === "image" && message.port) {
-    message.port.addEventListener("message", (event: MessageEvent<OwnerImageMessage>) => {
-      capturedSpawn = event.data;
-    });
-  }
   service.handle(message);
   if (message.type === "image" && registrationProbe) {
     observeRegistration(message.key, registrationProbe);
@@ -57,25 +46,18 @@ function observeSpawn(event: MessageEvent): void {
     return;
   }
   if (event.data === "release") {
-    capturedSpawn = undefined;
     releaseSpawn.resolve();
     return;
   }
-  const request = capturedSpawn?.request as
-    | {
-        resources: { endpoint: { buffer: SharedArrayBuffer } }[];
-        cells: SharedArrayBuffer[];
-        worker?: { probe?: SharedArrayBuffer };
-      }
-    | undefined;
-  if (!request) throw new Error("No accepted spawn request");
-  if (request.worker?.probe) {
-    spawnProbe?.postMessage({ probe: readShared(request.worker.probe) });
-    return;
-  }
+  // The accepted spawn's image: its lane holds the claimed request.
+  const images = Reflect.get(service, "images") as Map<number, OwnerImage>;
+  const image = Array.from(images.values()).find(
+    (each) => Number(Atomics.load(new BigInt64Array(each.lane.area.lane, 0, 1), 0) & 0xffn) === 2,
+  );
+  if (!image) throw new Error("No accepted spawn request");
   spawnProbe?.postMessage({
-    ring: readShared(request.resources[0]!.endpoint.buffer),
-    cell: readShared(request.cells[0]!),
+    lane: readShared(image.lane.area.lane),
+    body: readShared(image.lane.area.body),
   });
 }
 
@@ -92,7 +74,7 @@ function observeRegistration(key: number, port: MessagePort): void {
       directory: readShared(image.root.directory),
       registry: readShared(image.root.pipeRegistry.buffer),
       ...(image.commandTransfer ? { transfer: readShared(image.commandTransfer) } : {}),
-      ...(image.lane ? { lane: writeLane(image.lane.buffer) } : {}),
+      lane: writeLane(image.lane.area.lane),
     });
   };
   port.postMessage("mapped");

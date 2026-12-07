@@ -13,6 +13,7 @@ import {
   createFilesystemDescriptorCodec,
   createRuntimeTerminalCodec,
   workerProcessPipeRegistry,
+  ownerAttachmentPort,
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "@waffle-os/runtime/adapter/worker";
@@ -420,7 +421,8 @@ async function createSession(
       ),
       transport,
       registry: workerProcessPipeRegistry(transport),
-      postMessage: (message) => notices.push(message),
+      // The root's pipes reach the owner on its image's attachment port, as a guest's would.
+      notice: (handle) => ownerAttachmentPort(service.processOwner(transport.pid)).postPipe(handle),
     });
     for (const fd of [0, 1, 2]) {
       descriptors.openAt(

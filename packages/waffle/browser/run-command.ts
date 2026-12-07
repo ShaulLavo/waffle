@@ -11,7 +11,7 @@ import {
 import { controlLoad } from "../proc/control.js";
 import { directoryJob, findDirectoryProcess } from "../proc/directory.js";
 import type { PipeEndpoint } from "../proc/pipes.js";
-import { waitAsync } from "../memory/wait-async.js";
+import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { CommandOptions, CommandOutput, CommandOutputOptions } from "../proc/start-command.js";
 import { checkedSignal, type ProcessExit, type ProcessSignal } from "../proc/types.js";
@@ -255,11 +255,11 @@ class Command {
 
   private async spawn(owner: BrowserProcessBroker, root: WorkerProcessTransport): Promise<Leader> {
     let writer: PipeEndpoint | undefined;
-    // Only pipe notices travel as messages; the spawn itself is an owner request.
+    // The spawn itself is an owner request; the client's notices still travel as messages.
     const post = (message: WorkerProcessMessage) => {
       void owner.runtimeMessage(message, root.pid).catch((error) => this.failIO(error));
     };
-    const pipes = owner.commandPipeHost(root, post);
+    const pipes = owner.commandPipeHost(root);
     const stdin = this.options.stdin;
     let pid: number;
     try {
@@ -273,22 +273,26 @@ class Command {
         descriptors: this.descriptors,
         fallback: pipes.codec(),
       });
-      const client = new WorkerProcessClient({
-        transport: root,
-        descriptors: this.descriptors,
-        codec,
-        postMessage: post,
-      });
-      const request = client.ownerRequest(root.pid, {
+      const request = {
         executable: this.executable,
         argv: [this.executable].concat(this.options.args ?? []),
         env: { ...this.options.env },
         cwd: this.options.cwd ?? "/",
         job: -1,
-        jobLifetime: "caller-fatal",
+        jobLifetime: "caller-fatal" as const,
         fds: this.descriptors.inheritable().map((fd) => ({ parent: fd, child: fd })),
-      });
-      pid = await owner.commandSpawn(root, request);
+      };
+      // The page is the command image's producer: it publishes on the image's own lane and
+      // waits on its directory, as a guest does. No message carries the spawn.
+      pid = await owner.commandSpawn(root, (processOwner) =>
+        new WorkerProcessClient({
+          transport: root,
+          descriptors: this.descriptors,
+          codec,
+          postMessage: post,
+          processOwner,
+        }).spawnAsync(root.pid, request),
+      );
     } catch (error) {
       writer?.close();
       throw error;
@@ -380,7 +384,7 @@ class Command {
         if (!leader || exit) return exit;
         throw new Error("Command leader retired without an outcome");
       }
-      await waitAsync(wake, 0, expected).value;
+      await atomicsWaitAsync(wake, 0, expected).value;
     }
   }
 }

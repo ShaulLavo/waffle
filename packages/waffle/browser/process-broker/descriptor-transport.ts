@@ -45,6 +45,8 @@ export class DescriptorTransport {
           return destination ? destination(target, data) : data.length;
         }),
       }),
+      // Imports register the pipe under the root of the process they import into.
+      workerProcessState(transport).rootPid,
     );
   }
   discard() {

@@ -27,8 +27,9 @@ const producer = record(
 const consumer = record(record(parse(".github/workflows/coreutils-echo.yml").jobs)["echo-process"]);
 
 test("echo-only changes select a same-run xargs producer without repeating its unchanged suite", () => {
-  const gateSteps = steps(jobs.core);
-  const paths = gateSteps.find((step) => step.id === "paths");
+  const artifactSteps = steps(jobs.artifacts);
+  const gateSteps = steps(jobs.programs);
+  const paths = artifactSteps.find((step) => step.id === "paths");
   const filters = record(YAML.parse(String(record(paths?.with).filters)));
   const patterns = filters.coreutils;
   assert.ok(Array.isArray(patterns));
@@ -55,14 +56,22 @@ test("echo-only changes select a same-run xargs producer without repeating its u
   const xargsSuite = gateSteps.find(
     (step) => step.run === "bun run --cwd packages/findutils test:xargs:wasi",
   );
-  const echoStep = gateSteps.find((step) => String(step.run ?? "").includes("build:echo"));
-  assert.ok(xargsBuild && xargsSuite && echoStep);
-  assert.equal(xargsBuild.if, "steps.select.outputs.xargs_or_echo == 'true'");
-  assert.equal(xargsSuite.if, "steps.select.outputs.findutils == 'true'");
-  assert.equal(echoStep.if, "steps.select.outputs.coreutils == 'true'");
-  assert.ok(gateSteps.indexOf(xargsBuild) < gateSteps.indexOf(echoStep));
+  const echoBuild = gateSteps.find((step) => String(step.run ?? "").includes("build:echo"));
+  const echoQualify = gateSteps.find((step) =>
+    String(step.run ?? "").includes("echo-artifact.ts"),
+  );
+  assert.ok(xargsBuild && xargsSuite && echoBuild && echoQualify);
+  assert.equal(xargsBuild.if, "needs.artifacts.outputs.xargs_or_echo == 'true'");
+  assert.equal(xargsSuite.if, "needs.artifacts.outputs.findutils == 'true'");
   assert.equal(
-    record(echoStep.env).ECHO_XARGS_ARTIFACT,
+    echoBuild.if,
+    "needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'",
+  );
+  assert.equal(echoQualify.if, "needs.artifacts.outputs.coreutils == 'true'");
+  assert.ok(gateSteps.indexOf(xargsBuild) < gateSteps.indexOf(echoBuild));
+  assert.ok(gateSteps.indexOf(echoBuild) < gateSteps.indexOf(echoQualify));
+  assert.equal(
+    record(echoQualify.env).ECHO_XARGS_ARTIFACT,
     "${{ github.workspace }}/.build/xargs-process-input",
   );
   assert.ok(String(xargsBuild.run).includes("xargs-artifact.ts .build/xargs-process-input"));
@@ -72,13 +81,13 @@ test("echo-only changes select a same-run xargs producer without repeating its u
       record(step.with).path === ".build/echo-artifact",
   );
   assert.ok(echoUpload);
-  assert.equal(echoUpload.if, "steps.select.outputs.coreutils == 'true'");
+  assert.equal(echoUpload.if, "needs.artifacts.outputs.coreutils == 'true'");
   assert.equal(
     record(echoUpload.with).name,
     "echo-process-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}",
   );
   assert.equal(record(echoUpload.with)["if-no-files-found"], "error");
-  assert.ok(gateSteps.indexOf(echoStep) < gateSteps.indexOf(echoUpload));
+  assert.ok(gateSteps.indexOf(echoQualify) < gateSteps.indexOf(echoUpload));
   const suite = steps(producer).find(
     (step) => step.run === "bun run --cwd packages/findutils test:xargs:wasi",
   );
@@ -123,7 +132,7 @@ test("consumer verifies the exact same-run artifact and never builds xargs or ne
 });
 
 test("network and singular libc caches are shared exactly and native compilation stays one lane", () => {
-  const gateSteps = steps(jobs.core);
+  const gateSteps = steps(jobs.programs);
   const artifactSteps = steps(jobs.artifacts);
   const network = artifactSteps.find((step) => step.id === "network-artifact");
   const libc = steps(producer).find((step) => step.id === "libc");

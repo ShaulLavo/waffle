@@ -5,13 +5,15 @@ import { join, relative } from "node:path";
 const boundaries: Readonly<Record<string, string>> = {
   "memory/reservations.ts": "Page-wide charge-before-construction authority.",
   "memory/allocator.ts":
-    "Import-inert realm router; live runtimes install their captured, charged allocator. The lazy native fallback is only for standalone core embeddings.",
+    "Import-inert realm router; live runtimes install their captured, charged allocator. The captured native fallback is only for standalone core embeddings.",
   "memory/control.ts":
     "Captured guest control allocator claims a finite grant before construction.",
   "proc/intrinsics/host.ts":
     "Captured native primitive; runtime callers must supply an allocation authority.",
   "proc/pipe/control.ts":
     "Pipe backing is charged by the owning realm. Standalone pipes and registries use these native fallbacks.",
+  "proc/owner/lane.ts":
+    "The page charges every image's request area through its allocator. Standalone areas use these native fallbacks.",
   "group/state.ts":
     "Runtime groups use GroupMemorySource; standalone low-level tests retain the growable-memory constructor.",
   "vfs/transport/supervisor.ts":

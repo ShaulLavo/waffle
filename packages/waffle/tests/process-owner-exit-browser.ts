@@ -1,16 +1,23 @@
 import { commandOwners, releaseCommandRoot } from "../browser/command-owner.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
-import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import {
+  ProcessOwnerHost,
+  type ProcessOwnerChannel,
+} from "../browser/process-broker/process-owner.js";
 import type { ProcessImages } from "../browser/process-broker/process-images.js";
 import type { RootDirectories } from "../browser/process-broker/root-directories.js";
 import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
+import { atomicsWaitAsyncFor } from "../proc/intrinsics/host.js";
+import { OwnerRequestLane } from "../proc/owner/lane.js";
+import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
+  workerProcessState,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { createRuntime } from "../runtime.js";
@@ -110,6 +117,40 @@ function runtimeWithKernel(
   }
 }
 
+function decodeLaneResult(result: number): number {
+  if (result < 0) throw new ProcessError(-result, "spawn refused");
+  return result;
+}
+
+async function waitLaneResult(
+  lane: OwnerRequestLane,
+  id: number,
+  wake: Int32Array,
+): Promise<number> {
+  for (;;) {
+    const seq = Atomics.load(wake, 0);
+    const result = lane.result(id);
+    if (result !== undefined) return decodeLaneResult(result);
+    const wait = atomicsWaitAsyncFor(wake, 0, seq, 15_000);
+    if (wait.async && (await wait.value) === "timed-out")
+      throw new Error("The owner did not answer the invalid command");
+  }
+}
+
+async function publishInvalid(
+  host: ProcessOwnerHost,
+  key: number,
+  channel: ProcessOwnerChannel,
+  transport: WorkerProcessTransport,
+): Promise<void> {
+  const lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell);
+  const wake = workerProcessState(transport).wake;
+  await host.hostSpawn(key, () => {
+    const id = lane.publish(new Uint8Array(0));
+    return waitLaneResult(lane, id, wake);
+  });
+}
+
 /** @browserEntry Observe command-root charges and image holds during the owner's stop. */
 export async function ownerExit({
   retry = false,
@@ -152,15 +193,15 @@ export async function ownerExit({
   try {
     const key = host.registerRoot(root, filesystem);
     const lateKey = host.registerRoot(late, filesystem);
-    const image = host.registerHostImage(key, root, filesystem);
-    const spare = host.registerHostImage(lateKey, late, filesystem);
-    const lane = lateRefund ? host.registerImage(lateKey, late, filesystem, true) : undefined;
+    const image = host.registerImage(key, root, filesystem, "command");
+    const spare = host.registerImage(lateKey, late, filesystem, "command");
+    const lane = lateRefund ? host.registerImage(lateKey, late, filesystem, "guest") : undefined;
     // An invalid command completes without launching a guest. The real owner has all four
     // registrations before it answers.
     if (!exitProof)
       Object.defineProperty(navigator, "locks", { configurable: true, value: undefined });
     try {
-      await host.spawn(image, { executable: "", bindings: [], resources: [], cells: [] } as never);
+      await publishInvalid(host, image.key, image.channel, root);
       throw new Error("Expected the owner to refuse the invalid command");
     } catch (error: unknown) {
       if (!(error instanceof ProcessError) || error.errno !== ProcessErrno.INVAL) throw error;
@@ -202,8 +243,8 @@ export async function ownerExit({
     const observed = {
       earlyCharged: charged(root.directory),
       lateCharged: charged(late.directory),
-      imageHeld: backings.has(image),
-      spareHeld: backings.has(spare),
+      imageHeld: backings.has(image.key),
+      spareHeld: backings.has(spare.key),
       laneCharged: !lane || charged(lane.channel.lane),
     };
     if (hint || lateRefund) stop();
@@ -679,7 +720,12 @@ export async function ownerStartupWithQueuedBacking() {
   const host = new ProcessOwnerHost({
     worker: () => worker,
     allocate: (size) => new SharedArrayBuffer(size),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
+    attachPipe: () => "rejected",
+    rootLive: () => false,
+    report() {},
     fault() {},
   });
   try {
@@ -688,10 +734,41 @@ export async function ownerStartupWithQueuedBacking() {
     const filesystem = fs.createIdentity();
     const key = host.registerRoot(root, filesystem);
     const image = host.registerImage(key, root, filesystem);
-    const hostImage = host.registerHostImage(key, root, filesystem);
-    const request = { cells: [root.directory] };
-    image.channel.port.postMessage({ id: 1, request });
-    const spawn = host.spawn(hostImage, request as never).catch((error: unknown) => error);
+    const hostImage = host.registerImage(key, root, filesystem, "command");
+    const attachment = { entries: [{ kind: "vfs" as const, offset: root.directory }] };
+    const request = {
+      executable: "queued",
+      argv: ["queued"],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+      bindings: [],
+      resources: [],
+      launchData: false,
+    };
+    const imageLane = new OwnerRequestLane(
+      { lane: image.channel.lane, body: image.channel.body },
+      image.channel.doorbell,
+    );
+    imageLane.publish(encodeOwnerRequest(request));
+    const hostLane = new OwnerRequestLane(
+      { lane: hostImage.channel.lane, body: hostImage.channel.body },
+      hostImage.channel.doorbell,
+    );
+    const spawn = host
+      .hostSpawn(hostImage.key, () => {
+        hostLane.publish(encodeOwnerRequest(request), (id) =>
+          hostImage.channel.attachments.postMessage({ type: "attach", id, attachment }),
+        );
+        return new Promise<number>(() => {});
+      })
+      .catch((error: unknown) => error);
+    const pageSent = Reflect.get(host, "pageSent") as Map<
+      number,
+      { readonly attachments: Map<number, SharedArrayBuffer[]> }
+    >;
+    const attachmentHeldBeforeDispose = (pageSent.get(hostImage.key)?.attachments.size ?? 0) === 1;
     const release = host.releaseRoot(key);
     let released = false;
     void release.then((proof) => (released = proof));
@@ -701,6 +778,8 @@ export async function ownerStartupWithQueuedBacking() {
     const holds = Reflect.get(host, "ownerBackings") as Map<number, unknown>;
     return {
       waitedForQueue,
+      attachmentHeldBeforeDispose,
+      attachmentDroppedAfterDispose: pageSent.size === 0 && host.joins.size === 0,
       unsentReleased: await release,
       holdsDropped: holds.size === 0,
       spawnRejected: (await spawn) instanceof ProcessError,
@@ -708,5 +787,45 @@ export async function ownerStartupWithQueuedBacking() {
   } finally {
     host.dispose();
     await fs.dispose();
+  }
+}
+
+/** @browserEntry Disposing before the owner's lifetime reply leaves no pending sweep pinned. */
+export async function brokerPreHandshakeDisposal() {
+  const runtime = createRuntime({
+    workers: {
+      fs: "/fs-worker.js",
+      processOwner: () => {
+        const worker = new Worker("/process-owner-worker.ts", { type: "module" });
+        // Drop the lifetime handshake reply so disposal runs before any root message is sent.
+        worker.postMessage = (message: { type: string }) => {
+          if (message.type !== "holdLifetime") throw new Error("unexpected pre-handshake post");
+        };
+        return worker;
+      },
+    },
+  });
+  try {
+    await runtime.filesystem.ready();
+    const command = await commandOwners.get(runtime)!();
+    const owners = Reflect.get(command.broker, "owners") as OwnerRoots;
+    const host = owners.host;
+    const root = createWorkerProcessTransport({ identity: runtime.identities.buffer });
+    root.data = { filesystem: command.identity() };
+    await command.broker.adoptRuntimeRoot(root, { memory: [] });
+    command.broker.processOwner(root.pid);
+    await runtime.dispose();
+    const roots = Reflect.get(owners, "roots") as Map<number, unknown>;
+    const pendingSweeps = Reflect.get(owners, "pendingSweeps") as Map<number, unknown>;
+    const ownerBackings = Reflect.get(host, "ownerBackings") as Map<unknown, unknown>;
+    return {
+      rootsCleared: roots.size === 0,
+      backingsCleared: ownerBackings.size === 0,
+      kernelFenced: host.kernelFenced,
+      pendingSweepsEmpty: pendingSweeps.size === 0,
+      ownerStillUnproven: !host.ownerStopped,
+    };
+  } finally {
+    await runtime.dispose().catch(() => {});
   }
 }

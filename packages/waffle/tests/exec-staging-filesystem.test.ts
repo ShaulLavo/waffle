@@ -28,6 +28,7 @@ import {
 } from "../proc/types.js";
 import {
   WorkerProcessClient,
+  ownerAttachmentPort,
   createWorkerProcessTransport,
   workerProcessState,
   type WorkerDescriptorCodec,
@@ -35,7 +36,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
-import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { encodeBytePath } from "../vfs/bytes.js";
 import type { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
@@ -47,9 +48,15 @@ import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { attachOwner, onlyAdoptedRootLane, ownerWorker } from "./owner-page-helpers.js";
+import {
+  attachOwner,
+  commandSpawn,
+  onlyAdoptedRootLane,
+  ownerWorker,
+} from "./owner-page-helpers.js";
 import {
   realGlobalWorker,
   swapGlobalWorker,
@@ -158,8 +165,9 @@ async function fixture(
       attachSpawned: (template, child) => fs.attachSpawned(template, child),
       exitSpawned: (pid) => fs.exitSpawned(pid),
       exposeProcess: (pid) => fs.exposeProcess(pid),
-      bindSpawnPort: (port, lost) => fs.bindSpawnPort(port, lost),
-      fenceSpawnPort: (tag) => fs.fenceSpawnPort(tag),
+      openSpawnLane: (stopped) => fs.openSpawnLane(stopped),
+      fenceSpawnLane: (laneId) => fs.fenceSpawnLane(laneId),
+      releaseSpawnLane: (laneId) => fs.releaseSpawnLane(laneId),
     },
     launch: (context) => launchImage(context),
     launchCommand: (context, capabilities) => runCommand(context, capabilities),
@@ -195,10 +203,16 @@ async function fixture(
       }),
   });
   pipeRegistry.registerProcess(root.pid);
+  // A runtime root's guest posts pipe notices on its image's attachment port; a command
+  // root's pipes attach on the page, as `commandPipeHost` does.
   const pipes = new WorkerPipeHost({
     transport: root,
     registry: pipeRegistry,
-    postMessage: (message) => notices.push(message),
+    notice: (handle) => {
+      if (scope !== "command")
+        return ownerAttachmentPort(broker.processOwner(root.pid)).postPipe(handle);
+      (Reflect.get(broker, "pipes") as WorkerPipeBroker).attach(handle, root.pid);
+    },
   });
   root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipes.registry.handle() };
   const parent = new WorkerProcessClient({
@@ -227,28 +241,33 @@ async function fixture(
   /** A command root spawns through the page's host-image path; a runtime root's guest client spawns itself. */
   const spawnFromRoot = (spec: SpawnRequest) =>
     scope === "command"
-      ? broker.commandSpawn(root, parent.ownerRequest(root.pid, spec))
+      ? commandSpawn(broker, root, parent, spec)
       : parent.spawnAsync(root.pid, spec);
   const supervisor = await broker.ready();
   const kernel = fake.kernel;
   const hooks = hookKernelRequests(kernel);
   const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
+  /** Guest lanes the kernel holds; the process owner's authority lane lives as long as the runtime. */
+  const guestLanes = (lanes: Map<number, unknown>) => {
+    const owner = Reflect.get(fs, "authorityLanes") as Map<number, unknown>;
+    return Array.from(lanes.keys()).filter((laneId) => !owner.has(laneId)).length;
+  };
   const lanes = () =>
-    (
+    guestLanes(
       Reflect.get(Reflect.get(kernel, "supervisor") as LaneSupervisor, "lanes") as Map<
         number,
         unknown
-      >
-    ).size;
-  /** Lanes the kernel dispatcher still holds an attachment record for. */
+      >,
+    );
+  /** Guest lanes the kernel dispatcher still holds an attachment record for. */
   const dispatcherLanes = () =>
-    (
+    guestLanes(
       Reflect.get(Reflect.get(kernel, "dispatcher") as VfsKernelDispatcher, "attached") as Map<
         number,
         unknown
-      >
-    ).size;
+      >,
+    );
 
   /**
    * Spawn and start one guest source image; returns its process client. Its parent reaps it once
@@ -329,7 +348,10 @@ async function fixture(
     return processTable.requireProcess(pid).fds.install(ofd);
   }
 
+  const spawns = Reflect.get(kernel, "spawns") as SpawnHost;
   return {
+    /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
+    spawnCalls: () => ({ ...spawns.calls }),
     hooks,
     fs,
     fake,
@@ -435,6 +457,15 @@ test("repeated execs retire every successor and reuse rolled-back lanes", async 
   const cycles = ["attach-refused", "killed-in-clone", "retired"] as const;
   for (let round = 0; round < 8; round++)
     for (const outcome of cycles) await expectExecReleased(f, outcome);
+});
+
+test("an exec clones its successor over the page's host port, not the owner's authority lane", async () => {
+  const f = await fixture();
+  const before = f.spawnCalls();
+  expect(f.alive((await execOnce(f, "retired")).pid)).toBe(false);
+  const after = f.spawnCalls();
+  expect(after.port).toBeGreaterThan(before.port);
+  expect(after.lane).toBe(before.lane);
 });
 
 /** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */

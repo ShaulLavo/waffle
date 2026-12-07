@@ -1,3 +1,5 @@
+import { DISKFS_OPFS_ROOT } from "../vfs/diskfs/opfs-layout.js";
+
 /** Optional runner bookkeeping. The acknowledgement must precede every storage open. */
 export type StorageEntry =
   | { kind: "indexeddb"; name: string }
@@ -40,9 +42,6 @@ export async function withStorageCleanup(
   if (cleanupFailure) throw cleanupFailure.error;
 }
 
-/** OPFS keeps each diskfs volume in `waffle-disks/<workspace>` (`vfs/diskfs/opfs-io-worker.ts`). */
-const OPFS_DISKS_DIR = "waffle-disks";
-
 function isNotFound(error: unknown): boolean {
   return error instanceof DOMException && error.name === "NotFoundError";
 }
@@ -71,7 +70,7 @@ async function removeIfPresent(parent: FileSystemDirectoryHandle, name: string):
 export async function opfsVolumeDirectory(
   name: string,
 ): Promise<FileSystemDirectoryHandle | undefined> {
-  const disks = await childDirectory(await navigator.storage.getDirectory(), OPFS_DISKS_DIR);
+  const disks = await childDirectory(await navigator.storage.getDirectory(), DISKFS_OPFS_ROOT);
   return disks && childDirectory(disks, name);
 }
 
@@ -79,9 +78,9 @@ export async function opfsVolumeDirectory(
 export async function removeOpfsDirectoryEntry(name: string): Promise<void> {
   const root = await navigator.storage.getDirectory();
   await removeIfPresent(root, name);
-  const disks = await childDirectory(root, OPFS_DISKS_DIR);
+  const disks = await childDirectory(root, DISKFS_OPFS_ROOT);
   if (disks) await removeIfPresent(disks, name);
   if (await childDirectory(root, name)) throw new Error(`OPFS directory remains: ${name}`);
   if (await opfsVolumeDirectory(name))
-    throw new Error(`OPFS volume remains: ${OPFS_DISKS_DIR}/${name}`);
+    throw new Error(`OPFS volume remains: ${DISKFS_OPFS_ROOT}/${name}`);
 }

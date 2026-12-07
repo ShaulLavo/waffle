@@ -619,7 +619,7 @@ export class ProcessWorker {
       this.stop(error);
     }
   }
-  /** `processOwner` is the image's owner channel; its port moves into the Worker. */
+  /** `processOwner` is the image's owner channel; its attachment port moves into the Worker. */
   async start(processOwner?: WorkerProcessOwner): Promise<void> {
     this.worker = this.createWorker();
     this.worker.onmessage = (
@@ -652,7 +652,7 @@ export class ProcessWorker {
       this.fail(new Error("Process Worker response could not be decoded"));
     const result = await this.request<{ isolated: boolean; shared: boolean }>(
       { operation: "init", transport: this.transport, ...(processOwner ? { processOwner } : {}) },
-      processOwner ? [processOwner.port as MessagePort] : [],
+      processOwner ? [processOwner.attachments as MessagePort] : [],
     );
     assert(
       result.isolated && result.shared,

@@ -10,6 +10,7 @@ import {
   typedArrayLength,
 } from "./core.ts";
 export { MessageChannelConstructor } from "./channels.ts";
+export const objectGetOwnPropertyDescriptor = descriptor;
 
 const noArguments: readonly unknown[] = [];
 const hostRealm = globalThis;
@@ -30,16 +31,23 @@ export function closePort(receiver: MessagePort): void {
 }
 
 export const atomicsOr = Atomics.or;
+export type WaitAsyncResult =
+  | { async: false; value: string }
+  | { async: true; value: Promise<string> };
 export const atomicsWaitAsync = (
   Atomics as unknown as {
-    waitAsync(
-      array: Int32Array,
-      index: number,
-      value: number,
-      timeout?: number,
-    ): { async: false; value: string } | { async: true; value: Promise<string> };
+    waitAsync(array: Int32Array, index: number, value: number, timeout?: number): WaitAsyncResult;
   }
 ).waitAsync;
+export const hasAtomicsWaitAsync = typeof atomicsWaitAsync === "function";
+export function tryAtomicsWaitAsync(
+  array: Int32Array,
+  index: number,
+  value: number,
+  timeout?: number,
+): WaitAsyncResult | null {
+  return hasAtomicsWaitAsync ? atomicsWaitAsync(array, index, value, timeout) : null;
+}
 
 export const Uint8ArrayConstructor = Uint8Array;
 export const Uint32ArrayConstructor = Uint32Array;
@@ -72,6 +80,18 @@ export function encodeUtf8Prefix(text: string, capacity: number): Uint8Array {
 export function decodeUtf8(bytes: Uint8Array): string {
   return apply(utf8DecodeMethod, utf8Decoder, [bytes]);
 }
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/** Throws a TypeError on ill-formed UTF-8 instead of substituting U+FFFD. */
+export function decodeUtf8Strict(bytes: Uint8Array): string {
+  return apply(utf8DecodeMethod, strictUtf8Decoder, [bytes]);
+}
+const stringIsWellFormedMethod = (String.prototype as unknown as { isWellFormed(): boolean })
+  .isWellFormed;
+/** False for a string holding a lone surrogate, which has no UTF-8 encoding. */
+export function stringIsWellFormed(value: string): boolean {
+  return apply(stringIsWellFormedMethod, value, noArguments);
+}
+export const arrayIsArray = Array.isArray;
 
 const prototype = objectGetPrototypeOf(Int32ArrayConstructor.prototype);
 type TypedArray = Parameters<typeof typedArrayBuffer>[0];
@@ -211,6 +231,19 @@ export function dataViewSetInt32(
   littleEndian = false,
 ): void {
   apply(setInt32, view, [offset, value, littleEndian]);
+}
+const getFloat64 = DataView.prototype.getFloat64;
+const setFloat64 = DataView.prototype.setFloat64;
+export function dataViewGetFloat64(view: DataView, offset: number, littleEndian = false): number {
+  return apply(getFloat64, view, [offset, littleEndian]);
+}
+export function dataViewSetFloat64(
+  view: DataView,
+  offset: number,
+  value: number,
+  littleEndian = false,
+): void {
+  apply(setFloat64, view, [offset, value, littleEndian]);
 }
 export function dataViewGetBigUint64(view: DataView, offset: number, littleEndian = false): bigint {
   return apply(getBigUint64, view, [offset, littleEndian]);
@@ -377,11 +410,11 @@ export const atomicsWaitAsyncBigInt = (
       array: BigInt64Array,
       index: number,
       value: bigint,
-    ): { async: false; value: string } | { async: true; value: Promise<string> };
+      timeout?: number,
+    ): WaitAsyncResult;
   }
 ).waitAsync;
 
-type WaitAsyncResult = { async: false; value: string } | { async: true; value: Promise<string> };
 const LONGEST_TIMER_MS = 0x7fffffff;
 // The backstop fires just after the native deadline, so the native timeout normally wins.
 const BACKSTOP_GRACE_MS = 2;

@@ -5,7 +5,7 @@
  * and zero mutable shared filesystem pages.
  */
 
-const LANE_CONTROL_BYTES = 4096;
+export const LANE_CONTROL_BYTES = 4096;
 export const LANE_PAYLOAD_BYTES = 65_536;
 export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES; // 69,632 B (68 KiB)
 export const MAX_ADMITTED_LANES = 30; // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
@@ -164,6 +164,24 @@ export const VfsOpcode = {
    */
   ACCESS_AT: 71,
 } as const;
+
+/**
+ * Authority-lane opcodes (disjoint from guest `VfsOpcode`, reserved at 0x100+ so new guest
+ * opcodes cannot alias them). A guest lane sending any authority opcode is refused with EBADF.
+ */
+export const AuthorityOpcode = {
+  /**
+   * Authority lanes only. Clone the fds of live process `arg0` that the payload lists as int32
+   * values into new record `arg1`, staged under the lane's id. The reply payload holds the
+   * child's fds in the same order.
+   */
+  SPAWN_FDS: 0x100,
+  /** Authority lanes only: exit process `arg0` and release its descriptions. */
+  EXIT_PROCESS: 0x101,
+} as const;
+
+/** Most VFS descriptions one SPAWN_FDS may clone: 4 KiB each way inside the 64 KiB payload. */
+export const MAX_SPAWN_FDS = 1024;
 
 export const OpenFlagBit = {
   READ: 1 << 0,

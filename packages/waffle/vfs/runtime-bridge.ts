@@ -10,6 +10,7 @@ import {
 } from "../proc/intrinsics/core.js";
 import {
   SharedArrayBufferConstructor,
+  atomicsWaitAsync,
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
 import { VfsErrnoError, isVfsErrnoError } from "./errno.js";
@@ -153,7 +154,8 @@ const VFS_OWNER_STATE_SLOTS = 4096;
 /** Returns one fresh `VFS_LANE_BYTES` shared buffer for a guest lane. */
 export type LaneAllocator = () => SharedArrayBuffer;
 
-function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
+/** One idle lane serving `ownerEpoch`, from `allocateLane` or, without a ledger, fresh. */
+export function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
   const sab = allocateLane ? allocateLane() : new SharedArrayBufferConstructor(LANE_TOTAL_BYTES);
   if (sharedArrayBufferByteLength(sab) !== LANE_TOTAL_BYTES)
     throw new RangeError("VFS lane has the wrong size");
@@ -371,15 +373,7 @@ export async function waitForVfsQuiescence(identity: VfsIdentity): Promise<void>
   for (;;) {
     const observed = Atomics.load(cells, 0);
     if (!observed || reaped()) return;
-    const waiting = (
-      Atomics as typeof Atomics & {
-        waitAsync(
-          array: Int32Array,
-          index: number,
-          value: number,
-        ): { async: boolean; value: string | Promise<string> };
-      }
-    ).waitAsync(cells, 0, observed);
+    const waiting = atomicsWaitAsync(cells, 0, observed);
     // A reap may notify between the check and registration without changing an abandoned
     // count. Recheck after registration and release that waiter too.
     if (reaped()) {

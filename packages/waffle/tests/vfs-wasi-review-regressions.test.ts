@@ -17,7 +17,11 @@ import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memor
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
-import { createWorkerProcessTransport, workerProcessPipeRegistry } from "../proc/worker-client.js";
+import {
+  createWorkerProcessTransport,
+  ownerAttachmentPort,
+  workerProcessPipeRegistry,
+} from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
@@ -547,6 +551,7 @@ describe("guest spawn and exec take no filesystem lane from the admitted control
         createFilesystemDescriptorCodec,
         createRuntimeTerminalCodec,
         workerProcessPipeRegistry,
+        ownerAttachmentPort,
       },
     );
     return { fs, options };

@@ -40,6 +40,7 @@ export class LaneSupervisor {
   readonly ownerEpoch: number;
 
   private readonly lanes = new Map<number, LaneView>();
+  private readonly authorityLanes = new Set<number>();
   private nextLaneId = 1;
   private namespaceEpoch: number;
   private terminated = false;
@@ -71,12 +72,16 @@ export class LaneSupervisor {
     return this.terminated;
   }
 
+  private guestLaneCount(): number {
+    return this.lanes.size - this.authorityLanes.size;
+  }
+
   /** Lazily allocate and register one fixed 68 KiB SAB lane for an admitted guest thread. */
   admitLane(): AdmittedLane {
     if (this.terminated) {
       throw new VfsErrnoError(Errno.EIO, "Owner epoch has terminated");
     }
-    if (this.lanes.size >= this.maxLanes) {
+    if (this.guestLaneCount() >= this.maxLanes) {
       throw new VfsErrnoError(Errno.ENOMEM, `RPC lane budget exhausted (${this.maxLanes} lanes)`);
     }
     const laneId = this.nextLaneId++;
@@ -95,16 +100,35 @@ export class LaneSupervisor {
     if (this.terminated) {
       throw new VfsErrnoError(Errno.EIO, "Owner epoch has terminated");
     }
+    if (this.authorityLanes.has(laneId)) {
+      throw new VfsErrnoError(Errno.EEXIST, "Lane already attached");
+    }
     // A registered lane id registers again only to re-attach its own lane (page lane ids come
     // from one allocator), so it takes no new budget slot. Each attach message carries a newly
     // cloned SharedArrayBuffer object, so object identity cannot tell the lanes apart.
-    if (!this.lanes.has(laneId) && this.lanes.size >= this.maxLanes) {
+    if (!this.lanes.has(laneId) && this.guestLaneCount() >= this.maxLanes) {
       throw new VfsErrnoError(Errno.ENOMEM, `RPC lane budget exhausted (${this.maxLanes} lanes)`);
     }
     if (laneId >= this.nextLaneId) this.nextLaneId = laneId + 1;
     const view = createLaneView(laneId, sab);
     Atomics.store(view.ctrl, WORD_NAMESPACE_EPOCH, this.namespaceEpoch);
     this.lanes.set(laneId, view);
+    return { view, ownerEpoch: this.ownerEpoch };
+  }
+
+  /** Register a page-allocated authority lane outside the guest-only lane cap. */
+  registerAuthorityLane(laneId: number, sab: SharedArrayBuffer): AdmittedLane {
+    if (this.terminated) {
+      throw new VfsErrnoError(Errno.EIO, "Owner epoch has terminated");
+    }
+    if (this.lanes.has(laneId)) {
+      throw new VfsErrnoError(Errno.EEXIST, "Lane already attached");
+    }
+    if (laneId >= this.nextLaneId) this.nextLaneId = laneId + 1;
+    const view = createLaneView(laneId, sab);
+    Atomics.store(view.ctrl, WORD_NAMESPACE_EPOCH, this.namespaceEpoch);
+    this.lanes.set(laneId, view);
+    this.authorityLanes.add(laneId);
     return { view, ownerEpoch: this.ownerEpoch };
   }
 
@@ -117,6 +141,7 @@ export class LaneSupervisor {
     const view = this.lanes.get(laneId);
     if (!view) return;
     this.lanes.delete(laneId);
+    this.authorityLanes.delete(laneId);
     Atomics.store(view.ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
     Atomics.store(view.ctrl, WORD_OWNER_EPOCH, 0);
     Atomics.store(view.ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);

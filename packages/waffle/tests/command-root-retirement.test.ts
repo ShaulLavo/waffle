@@ -84,17 +84,17 @@ async function fixture() {
     },
   });
   let broker!: BrowserProcessBroker;
-  /** Holds the fault's kernel-port fence while set, keeping fault teardown pending. */
+  /** Holds the fault's kernel-lane fence while set, keeping fault teardown pending. */
   const gates: { fence?: Promise<void>; launch?: Promise<void> } = {};
   const runtime = createRuntime({
     workers: { fs: fsWorker, processOwner: owner.source },
     filesystem: { storage: "memory" },
     processHost: (options) => {
-      const fence = options.filesystem.fenceSpawnPort;
+      const fence = options.filesystem.fenceSpawnLane;
       if (fence)
-        options.filesystem.fenceSpawnPort = async (tag) => {
+        options.filesystem.fenceSpawnLane = async (laneId) => {
           await gates.fence;
-          return fence(tag);
+          return fence(laneId);
         };
       return (broker = new BrowserProcessBroker(options));
     },
@@ -133,7 +133,8 @@ async function fixture() {
       ownerRoots: (Reflect.get(owners, "roots") as Map<number, unknown>).size,
       ownerTemplates: (Reflect.get(owners, "templates") as Map<number, unknown>).size,
       ownerImages: (Reflect.get(owners, "images") as Map<number, unknown>).size,
-      hostImagePorts: (Reflect.get(owners.host, "imagePorts") as Map<number, unknown>).size,
+      hostAttachmentPorts: (Reflect.get(owners.host, "pageAttachmentPorts") as Map<number, unknown>)
+        .size,
     };
   };
   const owners = () => Reflect.get(broker, "owners") as OwnerRoots;
@@ -146,8 +147,11 @@ async function fixture() {
             state.pid !== root.pid && readOutcome(state.signals.outcome)?.kind === "exited",
         ),
     );
+  /** Registration and request holds; the authority lane's own hold lives as long as the owner. */
   const ownerBackings = () =>
-    (Reflect.get(owners().host, "ownerBackings") as Map<number, unknown>).size;
+    Array.from(
+      (Reflect.get(owners().host, "ownerBackings") as Map<PropertyKey, unknown>).keys(),
+    ).filter((key) => typeof key !== "symbol").length;
   return {
     runtime,
     owner,
@@ -167,12 +171,15 @@ const none = {
   ownerRoots: 0,
   ownerTemplates: 0,
   ownerImages: 0,
-  hostImagePorts: 0,
+  hostAttachmentPorts: 0,
 };
 
 async function expectRetired(f: Awaited<ReturnType<typeof fixture>>): Promise<void> {
   expect(f.held()).toEqual(none);
   await until(() => f.ownerBackings() === 0, "owner registration releases");
+  // A command image's request area is returned once the owner settles the image.
+  const host = f.owners().host;
+  expect((Reflect.get(host, "commandAreas") as Map<number, unknown>).size).toBe(0);
 }
 
 test(

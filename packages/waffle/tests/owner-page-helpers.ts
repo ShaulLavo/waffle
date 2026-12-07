@@ -1,3 +1,10 @@
+import {
+  PipeEndpoint,
+  pipeSharedHandle,
+  SharedPipe,
+  type PipeEndpointHandle,
+  type PipeReservation,
+} from "../proc/pipes.js";
 import type { BrowserProcessBroker } from "../browser/process-broker.js";
 import { RollbackError } from "../browser/rollback-error.js";
 import type {
@@ -10,15 +17,27 @@ import {
   type OwnerControlMessage,
   type OwnerPageMessage,
 } from "../proc/owner/service.js";
+import type { KernelLaneStep } from "../proc/owner/kernel-lane.js";
 import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
-import type { SpawnRequest } from "../proc/types.js";
-import { allocateOwnerLane } from "../proc/owner/lane.js";
-import type {
-  WorkerDescriptorCodec,
-  WorkerProcessClient,
-  WorkerProcessOwner,
-  WorkerProcessTransport,
+import { ProcessError, type SpawnRequest } from "../proc/types.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerRequestLane,
+} from "../proc/owner/lane.js";
+import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
+import type { SpawnAttachment } from "../proc/owner/attachment.js";
+import { atomicsWaitAsyncFor } from "../proc/intrinsics/host.js";
+import {
+  ownerAttachmentPort,
+  type OwnerSpawnPlan,
+  workerProcessState,
+  type WorkerDescriptorCodec,
+  type WorkerProcessClient,
+  type WorkerProcessOwner,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
 import { connectTestIdentity } from "./fixtures/vfs-test-identity.js";
@@ -133,6 +152,68 @@ export async function spawnFromRoot(
   return pid;
 }
 
+/**
+ * A command root's host spawn, as `runCommand` makes it: `client` publishes on the command
+ * image's own lane. `shape` rewrites the described plan before it is published.
+ */
+export function commandSpawn(
+  broker: BrowserProcessBroker,
+  root: WorkerProcessTransport,
+  client: WorkerProcessClient,
+  request: SpawnRequest,
+  shape?: (plan: OwnerSpawnPlan) => OwnerSpawnPlan,
+): Promise<number> {
+  return broker.commandSpawn(root, (owner) => {
+    client.options.processOwner = owner;
+    if (!shape) return client.spawnAsync(client.pid, request);
+    return publishPlan(client, shape(client.ownerRequest(client.pid, request)));
+  });
+}
+
+const testLanes = new WeakMap<SharedArrayBuffer, OwnerRequestLane>();
+
+/**
+ * Publish raw request bytes on `channel`'s lane, as an untrusted producer could: `attachment`
+ * goes on the image's attachment port first. One test lane per channel: never mix it with a
+ * client's own spawns on the same image.
+ */
+export function publishRaw(
+  channel: WorkerProcessOwner,
+  bytes: Uint8Array,
+  attachment?: SpawnAttachment,
+): { readonly lane: OwnerRequestLane; readonly id: number } {
+  let lane = testLanes.get(channel.lane);
+  if (!lane) {
+    lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell);
+    testLanes.set(channel.lane, lane);
+  }
+  const port = ownerAttachmentPort(channel);
+  const id = lane.publish(
+    bytes,
+    attachment ? (next) => port.postAttach(next, attachment) : undefined,
+  );
+  return { lane, id };
+}
+
+/** Publish an already described (possibly forged) plan for `client` and wait for its result. */
+async function publishPlan(client: WorkerProcessClient, plan: OwnerSpawnPlan): Promise<number> {
+  const { lane, id } = publishRaw(
+    client.options.processOwner!,
+    encodeOwnerRequest(plan.request),
+    plan.attachment,
+  );
+  for (;;) {
+    const sequence = Atomics.load(client.wake, 0);
+    const result = lane.result(id);
+    if (result !== undefined) {
+      if (result < 0) throw new ProcessError(-result, "spawn refused");
+      return result;
+    }
+    const wait = atomicsWaitAsyncFor(client.wake, 0, sequence, 60_000);
+    if (wait.async && (await wait.value) === "timed-out") throw new Error("owner spawn hung");
+  }
+}
+
 /** Give an adopted page root's client its process-owner channel. */
 export function attachOwner(broker: BrowserProcessBroker, client: WorkerProcessClient): void {
   client.options.processOwner ??= broker.processOwner(client.pid);
@@ -171,6 +252,7 @@ export function ownerWorker(
 
 export interface InProcessOwnerOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+  readonly kernelBarrier?: (step: KernelLaneStep) => Promise<void> | void;
 }
 
 /**
@@ -188,14 +270,15 @@ export class InProcessOwnerWorker {
   /** Every launch payload the owner posted, by child pid. */
   readonly payloads = new Map<number, OwnerLaunchPayload>();
   private held?: OwnerPageMessage[];
+  /** The doorbell the page sent; a test without a page gets its own on first use. */
+  private ownDoorbell?: SharedArrayBuffer;
   private onclose?: (event: Pick<Event, "isTrusted">) => void;
-  /** Ports the owner holds; a Worker's exit would free them, so `terminate` closes them. */
-  private readonly ports: MessagePort[] = [];
 
   constructor(options: InProcessOwnerOptions = {}) {
     this.service = new ProcessOwnerService(
       { postMessage: (message) => this.toPage(message) },
       options.barrier,
+      options.kernelBarrier,
     );
   }
 
@@ -205,19 +288,22 @@ export class InProcessOwnerWorker {
 
   /** Hand `message` to the service now, as the owner Worker's message handler does. */
   handle(message: OwnerControlMessage): void {
-    const port = "port" in message ? message.port : undefined;
-    if (this.terminated) {
-      port?.close();
-      return;
-    }
-    if (port) this.ports.push(port);
+    if (this.terminated) return;
+    if (message.type === "doorbell") this.ownDoorbell ??= message.doorbell;
     this.service.handle(message);
+  }
+
+  /** The owner's doorbell, announced to the service if the page has not sent one yet. */
+  get doorbell(): SharedArrayBuffer {
+    if (this.ownDoorbell) return this.ownDoorbell;
+    this.handle({ type: "doorbell", doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES) });
+    return this.ownDoorbell!;
   }
 
   terminate(): void {
     if (this.terminated) return;
     this.terminated = true;
-    for (const port of this.ports.splice(0)) port.close();
+    this.service.stop();
     this.onclose?.({ isTrusted: true });
   }
 
@@ -244,10 +330,21 @@ export class InProcessOwnerWorker {
     this.onerror?.({ message, preventDefault() {} } as ErrorEvent);
   }
 
+  /**
+   * The owner's channel is FIFO: an image's later disposition or settlement never overtakes
+   * a launch payload from that image still held in flight.
+   */
+  private ordersAfterHeld(message: OwnerPageMessage): boolean {
+    if (message.type !== "refused" && message.type !== "image-settled") return false;
+    return this.held!.some(
+      (held) => held.type === "launch" && held.payload.sourceImage === message.key,
+    );
+  }
+
   private toPage(message: OwnerPageMessage): void {
     if (message.type === "launch")
       this.payloads.set(message.payload.transport.pid, message.payload);
-    if (this.held && message.type === "launch") {
+    if (this.held && (message.type === "launch" || this.ordersAfterHeld(message))) {
       this.held.push(message);
       return;
     }
@@ -294,13 +391,21 @@ export function guestChannel(
   owner: InProcessOwnerWorker,
   transport: WorkerProcessTransport,
   filesystem: { readonly pid: number; readonly caller: CallerContext },
-  root = 1,
+  broker: BrowserProcessBroker,
 ): WorkerProcessOwner {
-  const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
-  const { port1, port2 } = new MessageChannel();
+  const area = allocateOwnerRequestArea();
+  const doorbell = owner.doorbell;
+  const attachments = new MessageChannel();
+  // The page's join serves the image's attachment port, as `registerImage` opens it.
+  const owners: OwnerRoots = Reflect.get(broker, "owners");
+  const rootPid = workerProcessState(transport).rootPid;
+  const root = owners.rootKey(rootPid);
+  if (root === undefined) throw new Error(`root ${rootPid} is not served by the owner`);
+  const key = nextGuestImage++;
+  owners.host.joins.open(key, rootPid, attachments.port1);
   owner.handle({
     type: "image",
-    key: nextGuestImage++,
+    key,
     root,
     directory: transport.directory,
     slot: transport.slot,
@@ -310,8 +415,52 @@ export function guestChannel(
     caller: filesystem.caller,
     ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
     ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
-    lane,
-    port: port2,
+    lane: area.lane,
+    body: area.body,
   });
-  return { port: port1, lane, fault: owner.fault };
+  return {
+    lane: area.lane,
+    body: area.body,
+    doorbell,
+    fault: owner.fault,
+    attachments: attachments.port2,
+  };
 }
+
+/**
+ * Whether the child's pipe end at `index` in an owner payload no longer holds its ring. The
+ * owner commits raw reservations; the page binds each to a fresh lifetime at receipt, so the
+ * ring hold, not a lifetime cell, is what survives from commit to the child's close.
+ */
+export function payloadPipeReleased(
+  payload: OwnerLaunchPayload,
+  pipe: PipeEndpoint | PipeEndpointHandle,
+  index = 0,
+): () => boolean {
+  const { reservation } = payload.transport.resources[index] as { reservation: PipeReservation };
+  const handle = pipe instanceof PipeEndpoint ? pipe.handle() : pipe;
+  const shared = new SharedPipe(pipeSharedHandle(handle));
+  return () =>
+    !shared.holds(reservation.pid, reservation.mode, reservation.slot, reservation.incarnation);
+}
+
+/**
+ * Register a pipe a test created on the page with the owner, as a guest's pipe host does: its
+ * notice goes on the root image's attachment port before any spawn names it.
+ */
+export function announcePipe(
+  broker: { processOwner(pid: number): WorkerProcessOwner },
+  rootPid: number,
+  endpoint: PipeEndpoint,
+): void {
+  ownerAttachmentPort(broker.processOwner(rootPid)).postPipe(endpoint.handle());
+}
+
+/** The pipe-notice options of a process owner host whose test serves no pipe notices. */
+export const pipeFreeOwnerHost = {
+  attachPipe: () => "rejected" as const,
+  rootLive: () => false,
+  report(error: unknown): void {
+    throw error;
+  },
+};

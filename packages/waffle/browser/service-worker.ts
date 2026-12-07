@@ -1,4 +1,10 @@
-import type { PreviewAsk, PreviewMessage, PreviewReply } from "./preview-protocol.js";
+import {
+  isBodylessPreviewResponse,
+  isPreviewFramingHeader,
+  type PreviewAsk,
+  type PreviewMessage,
+  type PreviewReply,
+} from "./preview-protocol.js";
 
 /** Structural bindings keep this module usable without service-worker globals. */
 export interface PreviewClient {
@@ -25,8 +31,6 @@ export interface PreviewServiceWorkerOptions {
   unusableResponse?(status: number, error: unknown): Response;
 }
 
-const NULL_BODY = new Set([101, 103, 204, 205, 304]);
-const DROP = new Set(["connection", "keep-alive", "transfer-encoding", "content-length"]);
 const text = (status: number, body: string) =>
   new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
@@ -50,7 +54,7 @@ export function createPreviewServiceWorker(options: PreviewServiceWorkerOptions)
   ): Response {
     const headers = new Headers();
     for (const [name, value] of head.headers) {
-      if (DROP.has(name.toLowerCase())) continue;
+      if (isPreviewFramingHeader(name)) continue;
       try {
         headers.append(name, value);
       } catch {
@@ -59,7 +63,7 @@ export function createPreviewServiceWorker(options: PreviewServiceWorkerOptions)
     }
     try {
       const response = new Response(
-        ask.method === "HEAD" || NULL_BODY.has(head.status) ? null : stream,
+        isBodylessPreviewResponse(ask.method, head.status) ? null : stream,
         {
           status: head.status,
           statusText: head.statusText,

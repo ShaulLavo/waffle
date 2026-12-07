@@ -544,7 +544,6 @@ test("optional leaf staging leaves compression to the shared final-output helper
     assert.equal(Array.from(source.matchAll(/stageProgram\(guest, destination(?:,|\))/g)).length, 1);
   }
 });
-
 for (const retiredName of ["fd_filestat_get_ext", "path_filestat_get_ext"] as const) {
   test(`admitProgramPackage rejects staged Wasm importing retired runtime_fs.${retiredName}`, (context) => {
     const parent = resolve(import.meta.dirname, "../.build");
@@ -569,3 +568,36 @@ for (const retiredName of ["fd_filestat_get_ext", "path_filestat_get_ext"] as co
     );
   });
 }
+
+test("admitProgramPackage with requireCompanions rejects missing .gz or .br and supports explicit file lists", () => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "package-companions-"));
+  try {
+    mkdirSync(resolve(root, "dist"));
+    const input = resolve(root, "input.wasm");
+    writeFileSync(input, namedWasiFixture(["_start", "outer"]));
+    stageProgram(input, resolve(root, "dist/echo.wasm"), {}, undefined, { emitSymbols: true });
+    const files = [
+      "dist/echo.wasm",
+      "dist/echo-program.json",
+      "dist/echo-symbols.json",
+      "dist/echo-symbols.ts",
+    ];
+    const admitted = admitProgramPackage(root, { requireCompanions: true, files });
+    assert.ok(admitted.includes("dist/echo.wasm.gz"));
+    assert.ok(admitted.includes("dist/echo.wasm.br"));
+    for (const suffix of [".gz", ".br"] as const) {
+      const companion = resolve(root, `dist/echo.wasm${suffix}`);
+      const saved = readFileSync(companion);
+      rmSync(companion);
+      assert.throws(
+        () => admitProgramPackage(root, { requireCompanions: true, files }),
+        new RegExp(`Missing required program companion: dist/echo\\.wasm\\${suffix}`),
+      );
+      writeFileSync(companion, saved);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

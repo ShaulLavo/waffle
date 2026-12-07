@@ -8,7 +8,7 @@ import {
   probeDirectoryProcess,
 } from "./directory.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { isNativeInt32Array, isSharedBuffer } from "../memory/wait-async.js";
+import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js";
 import {
   ExecutableFormatError,
   spawnError,
@@ -119,10 +119,10 @@ export interface RootProcessOptions extends SpawnReservation {
 }
 function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
   const word =
-    source instanceof TaggedCells || isNativeInt32Array(source)
+    source instanceof TaggedCells || isInt32Array(source)
       ? source
       : new Int32Array(source ?? allocateSharedControl(4));
-  if (!isSharedBuffer(word.buffer) || word.length !== 1)
+  if (!isSharedArrayBuffer(word.buffer) || word.length !== 1)
     throw new TypeError("signal word must be one shared int32");
   return word;
 }
@@ -280,7 +280,7 @@ export class ProcessSupervisor {
     const image = record.image;
     if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0"))
       throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if (wake && (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1))
+    if (wake && (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1))
       throw new TypeError("access wake must be one shared int32");
     let owner = this.accesses.get(image);
     if (!owner) {
@@ -554,13 +554,13 @@ export class ProcessSupervisor {
     return this.jobIsEmpty(job);
   }
   registerJobWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("job wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     return this.retirement.registerJobWake(jobId, wake);
   }
   registerJobCleanupWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
-    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("cleanup wake must be one shared int32");
     this.requireWaitJob(callerPid, jobId);
     return this.retirement.registerCleanupWake(jobId, wake);
@@ -1290,7 +1290,7 @@ export class ProcessSupervisor {
     }
   }
   registerChildStartWake(parentPid: number, pid: number, wake: Int32Array): () => void {
-    if (!isNativeInt32Array(wake) || !isSharedBuffer(wake.buffer) || wake.length !== 1)
+    if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
       throw new TypeError("startup wake must be one shared int32");
     this.child(parentPid, pid);
     return this.retirement.registerStartWake(pid, wake);
@@ -1472,6 +1472,10 @@ export class ProcessSupervisor {
   }
   onProcessQuiescent(listener: (event: ChildExitEvent) => void): () => void {
     return this.retirement.onProcessQuiescent(listener);
+  }
+  /** Require `dependency` to fulfill before `pid`'s exit publishes to any observer. */
+  registerProcessQuiescence(pid: number, dependency: Promise<void>): void {
+    this.retirement.registerProcessQuiescence(pid, dependency);
   }
   registerRevocation(pid: number, hook: () => void): () => void {
     const record = this.table.get(pid);

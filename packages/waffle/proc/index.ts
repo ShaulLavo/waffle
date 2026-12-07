@@ -59,6 +59,7 @@ export {
   createWorkerProcessTransport,
   workerProcessState,
   workerProcessPipeRegistry,
+  ownerAttachmentPort,
   workerProcessDirectoryId,
   wakeWorkerProcess,
   confirmWorkerProcessJob,

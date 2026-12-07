@@ -8,7 +8,7 @@ import { PtyEndpoint, PTY_GEOMETRY_BYTES, attachPtyEndpoint } from "../proc/pty"
 import type { PipeEndpointHandle } from "../proc/pipes";
 import { ExecutableRegistry } from "../proc/registry";
 import { ProcessSupervisor } from "../proc/supervisor";
-import { createWorkerProcessTransport, type WorkerProcessMessage } from "../proc/worker-client";
+import { createWorkerProcessTransport } from "../proc/worker-client";
 import { WorkerPipeBroker, WorkerPipeHost } from "../proc/worker-pipes";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals";
 import { guestModule } from "./fixtures/publication-wasm";
@@ -228,12 +228,12 @@ describe("guest PTY host primitive (runtime_proc.pty_*)", () => {
   test("WorkerPipeHost + RuntimeTerminalCodec preserve grandchild EOF barrier, exec successor, and revocation", () => {
     const broker = new WorkerPipeBroker({ relay: "manual" });
     const transport = createWorkerProcessTransport({ pid: 10 });
-    const messages: WorkerProcessMessage[] = [];
+    const notices: PipeEndpointHandle[] = [];
     const host = new WorkerPipeHost({
       transport,
-      postMessage(message) {
-        messages.push(message);
-        if (message.operation === "pipe") broker.attach(message.handle as PipeEndpointHandle);
+      notice(handle) {
+        notices.push(handle);
+        broker.attach(handle);
       },
     });
     host.registry.registerProcess(11); // child
@@ -241,7 +241,7 @@ describe("guest PTY host primitive (runtime_proc.pty_*)", () => {
 
     try {
       const [master, slave] = host.createPty(80, 24);
-      expect(messages.filter((m) => m.operation === "pipe")).toHaveLength(2);
+      expect(notices).toHaveLength(2);
       expect(master.kind).toBe("pipe");
       expect(slave.kind).toBe("terminal");
 
@@ -333,9 +333,7 @@ describe("guest PTY host primitive (runtime_proc.pty_*)", () => {
     const transport = createWorkerProcessTransport({ pid: 20 });
     const host = new WorkerPipeHost({
       transport,
-      postMessage(message) {
-        if (message.operation === "pipe") broker.attach(message.handle as PipeEndpointHandle);
-      },
+      notice: (handle) => broker.attach(handle),
     });
     host.registry.registerProcess(21);
     host.registry.registerProcess(22);
@@ -392,9 +390,7 @@ describe("guest PTY host primitive (runtime_proc.pty_*)", () => {
     const transport = createWorkerProcessTransport({ pid: 30 });
     const host = new WorkerPipeHost({
       transport,
-      postMessage(message) {
-        if (message.operation === "pipe") broker.attach(message.handle as PipeEndpointHandle);
-      },
+      notice: (handle) => broker.attach(handle),
     });
     host.registry.registerProcess(31);
     try {

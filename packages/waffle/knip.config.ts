@@ -111,6 +111,9 @@ export default {
         // Guests that end right after start (scripts/test-browser.ts). Its runner bundles the page.
         "tests/fast-exit-browser{,-runner}.ts",
         "tests/fixtures/fast-exit-worker.ts",
+        // Attachment port delivery conformance (scripts/test-browser.ts). Its runner bundles both.
+        "tests/attachment-delivery-browser{,-runner}.ts",
+        "tests/fixtures/attachment-delivery-worker.ts",
         // Libc C fixtures compared with native output (tooling/test-wasi-libc.ts). Its runner
         // bundles the page.
         "tests/libc-fixture-browser{,-runner}.ts",

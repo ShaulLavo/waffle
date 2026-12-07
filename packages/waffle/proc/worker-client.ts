@@ -13,7 +13,6 @@ import {
 import { EXEC_COMPLETION_BYTES } from "./exec.js";
 import type { PipePublicationRegistryHandle } from "./pipes.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { waitAsync } from "../memory/wait-async.js";
 import {
   arrayAppend,
   objectFreeze,
@@ -26,6 +25,7 @@ import {
   atomicsLoad,
   atomicsStore,
   atomicsWait,
+  atomicsWaitAsync,
   typedArrayBuffer,
   MapConstructor,
   SetConstructor,
@@ -44,7 +44,14 @@ import {
 import { spawnError } from "./start-failure.js";
 import type { OwnerSpawnTicket } from "./abi.js";
 import { OwnerRequestLane } from "./owner/lane.js";
+import { encodeOwnerRequest } from "./owner/request-codec.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
+import {
+  OwnerAttachmentPort,
+  splitSpawnResources,
+  type AttachmentPortMessage,
+  type SpawnAttachment,
+} from "./owner/attachment.js";
 import { MAX_ACCESS_REQUESTS } from "./access.js";
 import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
@@ -189,7 +196,6 @@ export type WorkerProcessMessage =
       transport: WorkerProcessTransport;
       targets: number[];
     }
-  | { type: "runtime-proc"; operation: "pipe"; transport: WorkerProcessTransport; handle: unknown }
   | { type: "runtime-proc"; operation: "reap-job"; transport: WorkerProcessTransport; job: number }
   | { type: "runtime-proc"; operation: "reap-process"; transport: WorkerProcessTransport }
   | {
@@ -302,11 +308,27 @@ export function workerProcessSlots(transport: WorkerProcessTransport): number[] 
   return directorySlots(transport.directory);
 }
 
-/** The guest half of a process-owner channel. */
+/**
+ * The guest half of a process-owner channel: the image's own request area, the owner's doorbell
+ * and its fault word. No port carries a spawn.
+ */
 export interface WorkerProcessOwner {
-  readonly port: { postMessage(message: unknown): void };
   readonly lane: SharedArrayBuffer;
+  readonly body: SharedArrayBuffer;
+  readonly doorbell: SharedArrayBuffer;
   readonly fault: SharedArrayBuffer;
+  /** The image's attachment port: launch attachments and pipe notices, in posting order. */
+  readonly attachments: { postMessage(message: AttachmentPortMessage): void };
+}
+/** A spawn as the owner request names it, and the launch attachment its page join needs. */
+export interface OwnerSpawnPlan {
+  readonly request: OwnerSpawnRequest;
+  readonly attachment?: SpawnAttachment;
+}
+/** The image's attachment port; its pipe notices count on the image's owner lane. */
+export function ownerAttachmentPort(owner: WorkerProcessOwner): OwnerAttachmentPort {
+  const turns = ownerLaneTurns(owner);
+  return new OwnerAttachmentPort(owner.attachments, () => turns.lane.announce());
 }
 export interface WorkerSpawnDescription {
   readonly data?: Record<string, unknown>;
@@ -314,12 +336,6 @@ export interface WorkerSpawnDescription {
   readonly codec?: WorkerDescriptorCodec;
   /** The owner created the child. */
   spawned?(): void;
-}
-/** Fresh lifetime cells the owner needs to give the child its own hold on a pipe or PTY end. */
-function childPipeCells(token: unknown): number {
-  if (typeof token !== "object" || token === null || !("kind" in token)) return 0;
-  if (token.kind === "pipe") return 1;
-  return token.kind === "pty" ? 2 : 0;
 }
 /**
  * One request is outstanding per owner lane. Every client over a lane in this realm shares one
@@ -331,11 +347,12 @@ interface OwnerLaneTurns {
   tail: Promise<unknown>;
 }
 const ownerLanes = new WeakMapConstructor<SharedArrayBuffer, OwnerLaneTurns>();
-function ownerLaneTurns(buffer: SharedArrayBuffer): OwnerLaneTurns {
-  const existing = weakMapGet(ownerLanes, buffer);
+function ownerLaneTurns(owner: WorkerProcessOwner): OwnerLaneTurns {
+  const existing = weakMapGet(ownerLanes, owner.lane);
   if (existing) return existing;
-  const created = { lane: new OwnerRequestLane(buffer), tail: Promise.resolve() };
-  weakMapSet(ownerLanes, buffer, created);
+  const area = { lane: owner.lane, body: owner.body };
+  const created = { lane: new OwnerRequestLane(area, owner.doorbell), tail: Promise.resolve() };
+  weakMapSet(ownerLanes, owner.lane, created);
   return created;
 }
 /** A spawn read and described at call time, waiting for its turn on the owner lane. */
@@ -343,7 +360,9 @@ interface DescribedSpawn {
   readonly owner: WorkerProcessOwner;
   readonly turns: OwnerLaneTurns;
   readonly description: WorkerSpawnDescription | undefined;
-  readonly body: OwnerSpawnRequest;
+  readonly plan: OwnerSpawnPlan;
+  /** The request's encoded body, encoded at call time: an oversized request fails there. */
+  readonly body: Uint8Array;
 }
 function ownerFaulted(fault: SharedArrayBuffer): boolean {
   return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
@@ -484,7 +503,7 @@ export class WorkerProcessClient {
   /** Resolved at construction; a page root may attach its owner channel later. */
   private ownerLane?: OwnerLaneTurns;
   constructor(readonly options: WorkerProcessClientOptions) {
-    if (options.processOwner) this.ownerLane = ownerLaneTurns(options.processOwner.lane);
+    if (options.processOwner) this.ownerLane = ownerLaneTurns(options.processOwner);
     const state = workerProcessState(options.transport);
     this.pid = state.pid;
     this.processIdentity = state.processIdentity;
@@ -746,7 +765,7 @@ export class WorkerProcessClient {
         const result = ticket.poll();
         if (result !== undefined) return result;
         this.checkAlive();
-        await waitAsync(this.wake, 0, sequence).value;
+        await atomicsWaitAsync(this.wake, 0, sequence).value;
       }
     } catch (error) {
       ticket.cancel();
@@ -775,21 +794,32 @@ export class WorkerProcessClient {
     if (!owner || !turns)
       throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
     const description = this.options.describeSpawn?.(checkedProcessKind(request.processKind));
-    const body = this.ownerRequest(parentPid, request, description);
-    return { owner, turns, description, body };
+    const plan = this.ownerRequest(parentPid, request, description);
+    return { owner, turns, description, plan, body: encodeOwnerRequest(plan.request) };
   }
-  private publishSpawn({ owner, turns, description, body }: DescribedSpawn): OwnerSpawnTicket {
+  private publishSpawn({
+    owner,
+    turns,
+    description,
+    plan,
+    body,
+  }: DescribedSpawn): OwnerSpawnTicket {
     if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
     const admission = workerProcessState(this.options.transport).imageAdmission;
     this.checkImage(admission);
     const lane = turns.lane;
-    const id = lane.publish();
-    try {
-      owner.port.postMessage({ id, request: body });
-    } catch (error) {
-      lane.cancel(id);
-      throw error;
-    }
+    // Every fallible step precedes the attachment: a failure never leaves one posted with no
+    // publication or withdrawal behind it.
+    lane.checkIdle();
+    const attachment = plan.attachment;
+    const attachments = attachment ? ownerAttachmentPort(owner) : undefined;
+    const id = lane.publish(
+      body,
+      attachment ? (next) => attachments!.postAttach(next, attachment) : undefined,
+    );
+    const withdraw = () => {
+      if (lane.cancel(id)) attachments?.postWithdrawn(id);
+    };
     return {
       poll: () => {
         const result = lane.result(id);
@@ -802,15 +832,13 @@ export class WorkerProcessClient {
         description?.spawned?.();
         return result;
       },
-      cancel: () => {
-        lane.cancel(id);
-      },
+      cancel: withdraw,
     };
   }
   private ownerTurns(): OwnerLaneTurns | undefined {
     const owner = this.options.processOwner;
     if (!owner) return undefined;
-    if (this.ownerLane?.lane.buffer !== owner.lane) this.ownerLane = ownerLaneTurns(owner.lane);
+    if (this.ownerLane?.lane.buffer !== owner.lane) this.ownerLane = ownerLaneTurns(owner);
     return this.ownerLane;
   }
   /** Validate locally and describe the request's descriptors for the owner. */
@@ -818,7 +846,7 @@ export class WorkerProcessClient {
     parentPid: number,
     request: SpawnRequest,
     description?: WorkerSpawnDescription,
-  ): OwnerSpawnRequest {
+  ): OwnerSpawnPlan {
     this.admitTransfer();
     if (parentPid !== this.pid)
       throw new ProcessError(ProcessErrno.SRCH, "invalid spawning process");
@@ -849,18 +877,16 @@ export class WorkerProcessClient {
       new MapConstructor<OpenDescription, number>(),
       description?.codec ?? this.options.codec,
     );
-    const cells: SharedArrayBuffer[] = [];
-    for (let index = 0; index < described.resources.length; index++) {
-      const count = childPipeCells(described.resources[index]);
-      for (let cell = 0; cell < count; cell++) arrayAppend(cells, allocateSharedControl(4));
-    }
+    const split = splitSpawnResources(described.resources, description?.data);
     return {
-      ...snapshot,
-      processKind,
-      bindings: described.bindings,
-      resources: described.resources,
-      cells,
-      ...(description?.data === undefined ? {} : { data: description.data }),
+      request: {
+        ...snapshot,
+        processKind,
+        bindings: described.bindings,
+        resources: split.resources,
+        launchData: split.launchData,
+      },
+      ...(split.attachment ? { attachment: split.attachment } : {}),
     };
   }
   private spawnSources(request: SpawnRequest): Descriptor[] {
