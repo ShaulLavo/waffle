@@ -734,18 +734,6 @@ export class ProcessFdTable {
     }
   }
 
-  /** Atomically install two new OFDs (e.g. `pipe`, `socketpair`), preventing partial FD leaks on `EMFILE`. */
-  installPair(
-    ofdA: CanonicalOfd,
-    ofdB: CanonicalOfd,
-    options?: { readonly cloexec?: boolean; readonly rights?: bigint },
-  ): readonly [number, number] {
-    const [slotA, slotB] = this.reservePair();
-    const cloexec = Boolean(options?.cloexec);
-    const rights = options?.rights ?? FD_RIGHTS_ALL;
-    return [slotA.commit(ofdA, { cloexec, rights }), slotB.commit(ofdB, { cloexec, rights })];
-  }
-
   /** Install at an exact fd number (used for stdio 0/1/2 or dup2/dup3). */
   async installAt(
     targetFd: number,
