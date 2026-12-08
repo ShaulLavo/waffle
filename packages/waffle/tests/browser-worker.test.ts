@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { captureNativeReturn } from "../proc/observation.js";
+import { WasiExit } from "../core/wasi.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import { compileInterruptible } from "../interrupt/loader.js";
@@ -667,12 +668,24 @@ test("revoked filesystem before original bootstrap preopen aborts instantiation 
   }
 });
 
-test("throwing finish hook still releases owned resources and acknowledges the selected exit once", async () => {
+test.each([
+  {
+    label:
+      "throwing finish hook still releases owned resources and acknowledges the selected exit once",
+    thrown: () => new Error("finish hook failed"),
+    expectedError: "finish hook failed",
+  },
+  {
+    label: "ExecutionUnwind thrown from beforeFinish still releases resources and publishes exit",
+    thrown: () => new WasiExit(1),
+    expectedError: "exit 1",
+  },
+])("$label", async ({ thrown, expectedError }) => {
   const outcome = outcomeWord().buffer as SharedArrayBuffer;
   const result = await fixture({
     outcome,
     beforeFinish() {
-      throw new Error("finish hook failed");
+      throw thrown();
     },
     run() {
       return 23;
@@ -683,8 +696,84 @@ test("throwing finish hook still releases owned resources and acknowledges the s
   expect(
     result.messages.filter((message) => message.type === "exit" || message.type === "error"),
   ).toMatchObject([
-    { type: "exit", code: 23, cleanupErrors: [expect.stringContaining("finish hook failed")] },
+    { type: "exit", code: 23, cleanupErrors: [expect.stringContaining(expectedError)] },
   ]);
+});
+
+test("ExecutionUnwind thrown from descriptor release still releases filesystem and publishes cleanup-error", async () => {
+  const runtimeProcess = createWorkerProcessTransport();
+  let restoreDescriptors: (() => void) | undefined;
+  try {
+    const result = await fixture(
+      {
+        instantiated({ wasi }) {
+          restoreDescriptors = wasi.descriptors.dispose.bind(wasi.descriptors);
+          wasi.descriptors.dispose = () => {
+            throw new RuntimeWorkerSignal(9);
+          };
+        },
+        run() {
+          return 23;
+        },
+      },
+      { runtimeProcess },
+    );
+    expect(readOutcome(workerProcessState(runtimeProcess).signals.outcome)).toMatchObject({
+      kind: "exited",
+      code: 23,
+    });
+    expect(result.order).toEqual(["filesystem release"]);
+    expect(
+      result.messages.filter((message) => message.type === "exit" || message.type === "error"),
+    ).toEqual([]);
+    expect(result.messages.filter((message) => message.type === "cleanup-error")).toMatchObject([
+      {
+        type: "cleanup-error",
+        code: 23,
+        cleanupErrors: [expect.stringContaining("signal 9")],
+      },
+    ]);
+  } finally {
+    restoreDescriptors?.();
+  }
+});
+
+test("ExecutionUnwind thrown from filesystem release publishes cleanup-error without hanging", async () => {
+  const runtimeProcess = createWorkerProcessTransport();
+  let restoreFilesystem: (() => void) | undefined;
+  try {
+    const result = await fixture(
+      {
+        setup({ fs }) {
+          restoreFilesystem = fs.dispose.bind(fs);
+          fs.dispose = () => {
+            throw new WasiExit(1);
+          };
+        },
+        run() {
+          return 23;
+        },
+      },
+      { runtimeProcess },
+    );
+    expect(readOutcome(workerProcessState(runtimeProcess).signals.outcome)).toMatchObject({
+      kind: "exited",
+      code: 23,
+    });
+    expect(result.order).toEqual(["descriptor release"]);
+    expect(
+      result.messages.filter((message) => message.type === "exit" || message.type === "error"),
+    ).toEqual([]);
+    expect(result.messages.filter((message) => message.type === "cleanup-error")).toMatchObject([
+      {
+        type: "cleanup-error",
+        code: 23,
+        cleanupErrors: [expect.stringContaining("exit 1")],
+      },
+    ]);
+  } finally {
+    restoreFilesystem?.();
+  }
 });
 
 test("descriptor release failures drain the table and filesystem but require the page fence instead of acknowledging quiescence", async () => {

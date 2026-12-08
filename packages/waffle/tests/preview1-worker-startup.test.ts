@@ -10,7 +10,7 @@ setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const execute = promisify(execFile);
 const marker = "preview1 bootstrap failure";
-type Stage = "missing" | "evaluation" | "bootstrap";
+type Stage = "missing" | "evaluation" | "bootstrap" | "observed-bootstrap";
 
 const host = `
   import { Worker } from "node:worker_threads";
@@ -21,7 +21,7 @@ const host = `
       worker.once("error", error => resolve({ kind: "error", message: error.message }));
       worker.once("message", resolve);
       worker.once("exit", code => reject(new Error("Worker exited without reporting: " + code)));
-      worker.postMessage({});
+      worker.postMessage(process.argv[2] === "observed" ? [] : {});
     });
     process.stdout.write(JSON.stringify(failure));
   } finally {
@@ -45,9 +45,10 @@ async function observeFailure(stage: Stage): Promise<unknown> {
     await writeFile(join(directory, "package.json"), '{"type":"module"}');
     await writeFile(join(directory, "entry.js"), dispatch + entry);
     if (stage !== "missing") await writeBootstrap(directory, stage);
+    const mode = stage === "observed-bootstrap" ? "observed" : "plain";
     const result = await execute(
       "node",
-      ["--input-type=module", "--eval", host, join(directory, "entry.js")],
+      ["--input-type=module", "--eval", host, join(directory, "entry.js"), mode],
       { timeout: CHILD_LIMIT_MS },
     );
     return JSON.parse(result.stdout);
@@ -57,20 +58,19 @@ async function observeFailure(stage: Stage): Promise<unknown> {
 }
 
 async function writeBootstrap(directory: string, stage: Exclude<Stage, "missing">) {
-  const bootstrap = `export async function bootstrapPreview1() { throw new Error(${JSON.stringify(marker)}); }`;
+  const bootstrap = [
+    `export async function bootstrapPreview1() { throw new Error(${JSON.stringify(marker)}); }`,
+    `export async function bootstrapObservedPreview1() { throw new Error(${JSON.stringify(marker)}); }`,
+  ].join("\n");
   const source = stage === "evaluation" ? `throw new Error(${JSON.stringify(marker)});` : bootstrap;
   await writeFile(join(directory, "worker.js"), source);
 }
 
-test.each(["missing", "evaluation"] satisfies Stage[])(
+test.each(["missing", "evaluation", "bootstrap", "observed-bootstrap"] satisfies Stage[])(
   "Preview 1 bootstrap %s failure reaches the host Worker error path",
   async (stage) => {
     const failure = await observeFailure(stage);
     expect(failure).toMatchObject({ kind: "error" });
-    if (stage === "evaluation") expect(failure).toEqual({ kind: "error", message: marker });
+    if (stage !== "missing") expect(failure).toEqual({ kind: "error", message: marker });
   },
 );
-
-test("Preview 1 preserves bootstrap promise rejection semantics", async () => {
-  expect(await observeFailure("bootstrap")).toEqual({ kind: "rejection", message: marker });
-});

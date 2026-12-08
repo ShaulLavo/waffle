@@ -90,7 +90,9 @@ export function publishOwnerSpawnTicket(
       return result;
     },
     cancel: () => {
-      if (lane.cancel(id)) attachments?.postWithdrawn(id);
+      if (!lane.cancel(id)) return false;
+      attachments?.postWithdrawn(id);
+      return true;
     },
   };
 }

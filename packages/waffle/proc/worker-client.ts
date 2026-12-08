@@ -703,7 +703,10 @@ export class WorkerProcessClient {
    * Spawn for a caller that must not block, such as a root client on the page. Spawns over one
    * owner lane run one at a time, in call order.
    */
-  spawnAsync(parentPid: number, request: SpawnRequest): Promise<number> {
+  spawnAsync(parentPid: number, request: SpawnRequest, signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) {
+      return Promise.reject(new ProcessError(ProcessErrno.CANCELED, "spawn cancelled"));
+    }
     let spawn: DescribedSpawn;
     try {
       // The request and its descriptors are read now; a queued turn only publishes.
@@ -711,28 +714,44 @@ export class WorkerProcessClient {
     } catch (error) {
       return Promise.reject(spawnError(error));
     }
-    const turn = spawn.turns.tail.then(() => this.spawnOnLane(spawn));
+    const turn = spawn.turns.tail.then(() => this.spawnOnLane(spawn, signal));
     spawn.turns.tail = turn.catch(() => {});
     return turn;
   }
-  private async spawnOnLane(spawn: DescribedSpawn): Promise<number> {
+  private async spawnOnLane(spawn: DescribedSpawn, signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) throw new ProcessError(ProcessErrno.CANCELED, "spawn cancelled");
     let ticket: OwnerSpawnTicket;
     try {
       ticket = this.publishSpawn(spawn);
     } catch (error) {
       throw spawnError(error);
     }
+    return this.awaitSpawnAsync(ticket, signal);
+  }
+  private pollSpawnTicket(ticket: OwnerSpawnTicket, signal?: AbortSignal): number | undefined {
+    const result = ticket.poll();
+    if (result !== undefined) return result;
+    this.checkAlive();
+    if (signal?.aborted && ticket.cancel()) {
+      throw new ProcessError(ProcessErrno.CANCELED, "spawn cancelled");
+    }
+    return undefined;
+  }
+  private async awaitSpawnAsync(ticket: OwnerSpawnTicket, signal?: AbortSignal): Promise<number> {
+    const wakeOnAbort = () => wakeWorkerProcess(this.options.transport);
+    signal?.addEventListener("abort", wakeOnAbort, { once: true });
     try {
       for (;;) {
         const sequence = atomicsLoad(this.wake, 0);
-        const result = ticket.poll();
+        const result = this.pollSpawnTicket(ticket, signal);
         if (result !== undefined) return result;
-        this.checkAlive();
         await atomicsWaitAsync(this.wake, 0, sequence).value;
       }
     } catch (error) {
       ticket.cancel();
       throw spawnError(error);
+    } finally {
+      signal?.removeEventListener("abort", wakeOnAbort);
     }
   }
   private awaitSpawn(ticket: OwnerSpawnTicket): number {

@@ -98,9 +98,7 @@ function publishOwnerFrameOnLane(
         throw new ProcessError(-result, failureMessage);
       return result;
     },
-    cancel: () => {
-      ctx.lane.cancel(id);
-    },
+    cancel: () => ctx.lane.cancel(id),
   };
 }
 
