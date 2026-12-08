@@ -9,6 +9,7 @@ import {
   NET_SOCK_CLOEXEC,
   NET_SOCK_NONBLOCK,
   NET_TYPE_STREAM,
+  NET_WORD_POLL_NOTIFY,
 } from "../browser/net/socket-lane-layout.js";
 import {
   EACCES,
@@ -331,8 +332,9 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       expect(dec.decode(got.data)).toBe("still-live");
 
       // Register poll_oneoff(FD_READ) BEFORE shutdown(SHUT_WR) and wait for the watch to install,
-      // proving shutdown wakes the parked FD_READ subscription (not the clock timeout) and delivers EOF.
+      // proving shutdown advances NET_WORD_POLL_NOTIFY, wakes the FD_READ subscription, and delivers EOF.
       const cliEp = await endpointForFd(h, client, cli.fd);
+      const pollNotify = new Int32Array(client.laneSab, NET_WORD_POLL_NOTIFY * 4, 1);
       const { done: pollP } = await startAndWaitParked(cliEp, "onStateChange", () =>
         client.call<PollOneoffReply>({
           op: "wasiPollOneoff",
@@ -341,6 +343,7 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
           timeoutNs: String(5_000_000_000n),
         }),
       );
+      const notifyBefore = Atomics.load(pollNotify, 0);
       expect(
         (
           await server.call<{ errno: number }>({
@@ -351,6 +354,7 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         ).errno,
       ).toBe(SUCCESS);
       const polled = await pollP;
+      expect(Atomics.load(pollNotify, 0)).toBeGreaterThan(notifyBefore);
       expect(polled.errno).toBe(SUCCESS);
       expect(polled.nevents).toBe(1);
       expect(polled.events[0]!.userdata).toBe(WASI_POLL_FD_USERDATA);

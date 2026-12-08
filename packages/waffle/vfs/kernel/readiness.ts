@@ -146,8 +146,8 @@ function scanPollTargets(targets: readonly PollTarget[]): PollResult[] {
 }
 
 /**
- * Multi-FD lost-wake-safe `poll()` across files, pipes, PTYs, and Unix sockets.
- * Subscribes to every target BEFORE scanning so readiness transitions can never be missed.
+ * Multi-FD lost-wake-safe `poll()` for VFS kernel descriptors.
+ * Live socket polling runs on the page socket router (`browser/net/socket-router.ts`).
  */
 export function pollDescriptors(
   targets: readonly PollTarget[],

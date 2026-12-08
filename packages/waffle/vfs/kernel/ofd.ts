@@ -368,10 +368,6 @@ export class CanonicalOfd {
     if (this.resource.kind === "vfs") return PollEvent.POLLIN | PollEvent.POLLOUT;
     return PollEvent.POLLIN;
   }
-
-  subscribeReadiness(_listener: () => void): () => void {
-    return () => {};
-  }
 }
 
 export interface ProcessFdEntry {

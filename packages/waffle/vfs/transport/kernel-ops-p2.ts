@@ -299,7 +299,7 @@ async function handlePoll(
         fd,
         events,
         readiness: () => ofd.readiness(),
-        subscribe: (fn) => ofd.subscribeReadiness(fn),
+        subscribe: () => () => {},
       });
     }
     const results = await pollDescriptors(targets, {
