@@ -676,6 +676,8 @@ async function buildSocketFixtures(
     wasm.concat([
       "-Wextra",
       "-Wl,--gc-sections",
+      "-Wl,--wrap=malloc",
+      "-Wl,--wrap=free",
       join(repo, "tests/fixtures/libc-sockets.c"),
       commandCwdObject,
       processObject,

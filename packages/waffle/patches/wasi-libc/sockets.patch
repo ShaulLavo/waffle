@@ -324,7 +324,7 @@ new file mode 100644
 index 0000000..bd2cc51
 --- /dev/null
 +++ b/libc-bottom-half/sources/waffle-sockets.c
-@@ -0,0 +1,728 @@
+@@ -0,0 +1,755 @@
 +// Waffle's opt-in POSIX sockets layer over the runtime_net host imports.
 +// Compiled with -ffunction-sections so linking waffle-sockets.o with
 +// -Wl,--gc-sections emits only the runtime_net imports actually used.
@@ -856,6 +856,11 @@ index 0000000..bd2cc51
 +      dispatch_pending_signals();
 +    return fail_ssize(rc);
 +  }
++  if (dispatch && (size_t)written < length) {
++    int saved = errno;
++    dispatch_pending_signals();
++    errno = saved;
++  }
 +  return (ssize_t)written;
 +}
 +
@@ -887,6 +892,11 @@ index 0000000..bd2cc51
 +      dispatch_pending_signals();
 +    return fail_ssize(rc);
 +  }
++  if (dispatch && (size_t)read_len < length) {
++    int saved = errno;
++    dispatch_pending_signals();
++    errno = saved;
++  }
 +  return (ssize_t)read_len;
 +}
 +
@@ -894,28 +904,30 @@ index 0000000..bd2cc51
 +  return recv_impl(fd, buffer, length, flags, 1);
 +}
 +
-+static ssize_t recvfrom_impl(int fd, void *restrict buf, size_t len, int flags,
-+                             struct sockaddr *restrict src_addr,
-+                             socklen_t *restrict addrlen, int dispatch) {
++ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags,
++                 struct sockaddr *restrict src_addr,
++                 socklen_t *restrict addrlen) {
 +  if (src_addr != NULL && addrlen == NULL)
 +    return fail_ssize(EFAULT);
-+  ssize_t n = recv_impl(fd, buf, len, flags, dispatch);
-+  if (n < 0)
-+    return -1;
++  size_t clamped = len > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len;
++  ssize_t n = recv_impl(fd, buf, clamped, flags, 0);
++  int saved = errno;
++  if (n < 0) {
++    if (saved == EINTR)
++      dispatch_pending_signals();
++    return fail_ssize((uint32_t)saved);
++  }
 +  if (src_addr != NULL) {
-+    int saved = errno;
 +    if (getpeername(fd, src_addr, addrlen) != 0) {
 +      *addrlen = 0;
 +      errno = saved;
 +    }
 +  }
++  if ((size_t)n < clamped) {
++    dispatch_pending_signals();
++    errno = saved;
++  }
 +  return n;
-+}
-+
-+ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags,
-+                 struct sockaddr *restrict src_addr,
-+                 socklen_t *restrict addrlen) {
-+  return recvfrom_impl(fd, buf, len, flags, src_addr, addrlen, 1);
 +}
 +
 +static int compute_iov_total(const struct iovec *iov, int iovlen,
@@ -945,14 +957,14 @@ index 0000000..bd2cc51
 +    return send(fd, "", 0, flags);
 +  if (msg->msg_iov == NULL)
 +    return fail_ssize(EFAULT);
-+  if (msg->msg_iovlen == 1)
-+    return send(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len, flags);
 +  size_t total = 0;
 +  int err = compute_iov_total(msg->msg_iov, msg->msg_iovlen, &total);
 +  if (err != 0)
 +    return fail_ssize((uint32_t)err);
 +  if (total == 0)
 +    return send(fd, "", 0, flags);
++  if (msg->msg_iovlen == 1)
++    return send(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len, flags);
 +  uint8_t stack_buf[MSG_STACK_BUF_LEN];
 +  uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : malloc(total);
 +  if (buf == NULL)
@@ -975,6 +987,10 @@ index 0000000..bd2cc51
 +      dispatch_pending_signals();
 +    return fail_ssize((uint32_t)saved);
 +  }
++  if ((size_t)n < total) {
++    dispatch_pending_signals();
++    errno = saved;
++  }
 +  return n;
 +}
 +
@@ -987,40 +1003,47 @@ index 0000000..bd2cc51
 +    return fail_ssize(EINVAL);
 +  if (msg->msg_iovlen > IOV_MAX)
 +    return fail_ssize(EMSGSIZE);
-+  struct sockaddr *name = (struct sockaddr *)msg->msg_name;
-+  socklen_t *namelen = name != NULL ? &msg->msg_namelen : NULL;
 +  if (msg->msg_iovlen == 0) {
 +    uint8_t dummy = 0;
-+    ssize_t n = recvfrom(fd, &dummy, 0, flags, name, namelen);
++    ssize_t n = recv(fd, &dummy, 0, flags);
 +    if (n >= 0)
 +      msg->msg_flags = 0;
 +    return n;
 +  }
 +  if (msg->msg_iov == NULL)
 +    return fail_ssize(EFAULT);
-+  if (msg->msg_iovlen == 1) {
-+    ssize_t n = recvfrom(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len,
-+                         flags, name, namelen);
-+    if (n >= 0)
-+      msg->msg_flags = 0;
-+    return n;
-+  }
 +  size_t total = 0;
 +  int err = compute_iov_total(msg->msg_iov, msg->msg_iovlen, &total);
 +  if (err != 0)
 +    return fail_ssize((uint32_t)err);
 +  if (total == 0) {
 +    uint8_t dummy = 0;
-+    ssize_t n = recvfrom(fd, &dummy, 0, flags, name, namelen);
++    ssize_t n = recv(fd, &dummy, 0, flags);
 +    if (n >= 0)
 +      msg->msg_flags = 0;
++    return n;
++  }
++  if (msg->msg_iovlen == 1) {
++    ssize_t n =
++        recv_impl(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len, flags, 0);
++    int saved = errno;
++    if (n < 0) {
++      if (saved == EINTR)
++        dispatch_pending_signals();
++      return fail_ssize((uint32_t)saved);
++    }
++    msg->msg_flags = 0;
++    if ((size_t)n < total) {
++      dispatch_pending_signals();
++      errno = saved;
++    }
 +    return n;
 +  }
 +  uint8_t stack_buf[MSG_STACK_BUF_LEN];
 +  uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : malloc(total);
 +  if (buf == NULL)
 +    return fail_ssize(ENOMEM);
-+  ssize_t n = recvfrom_impl(fd, buf, total, flags, name, namelen, 0);
++  ssize_t n = recv_impl(fd, buf, total, flags, 0);
 +  int saved = errno;
 +  if (n > 0) {
 +    size_t rem = (size_t)n;
@@ -1044,6 +1067,10 @@ index 0000000..bd2cc51
 +    return fail_ssize((uint32_t)saved);
 +  }
 +  msg->msg_flags = 0;
++  if ((size_t)n < total) {
++    dispatch_pending_signals();
++    errno = saved;
++  }
 +  return n;
 +}
 +
