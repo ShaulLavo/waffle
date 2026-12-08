@@ -375,26 +375,29 @@ test("preview1 process readiness ignores a stale wake without consuming real pen
   expect(takeSignal(signals.signalState)).toBe(10);
 });
 
-test("clock-only advisory waits rescan after same-number publication cannot change the hint", () => {
+test("clock-only advisory waits wake monotonically via park without a 10ms signal clamp", () => {
   const signals = {
     signalState: createSignalState(),
     interrupt: new Int32Array(new SharedArrayBuffer(4)),
     requestedSignal: new Int32Array(new SharedArrayBuffer(4)),
     outcome: outcomeWord(),
   };
+  const park = new Int32Array(new SharedArrayBuffer(4));
   setSignalDisposition(signals.signalState, 17, 2);
   Atomics.store(signals.interrupt, 0, 17);
   let waits = 0;
   const f = fixture({
+    park,
     interrupt: signals.interrupt,
     interruptPending: () => signalPending(signals),
     wait(word, expected, milliseconds) {
-      expect(word).toBe(signals.interrupt);
-      expect(expected).toBe(17);
-      // Publication after the scan but before wait has the same hint and its notify can be lost.
+      expect(word).toBe(park);
+      expect(expected).toBe(0);
+      // Same-number publication increments the monotonic park word, so no 10ms clamp is needed.
       requestSignal(signals, 17);
-      expect(controlLoad(word, 0)).toBe(expected);
-      expect(milliseconds).toBeLessThanOrEqual(10);
+      Atomics.add(park, 0, 1);
+      expect(controlLoad(word, 0)).toBe(1);
+      expect(milliseconds).toBeGreaterThan(100);
       waits++;
     },
   });

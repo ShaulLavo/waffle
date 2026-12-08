@@ -178,6 +178,8 @@ export interface TtyEndpointTransport {
   ): OwnerTtyRequestReply;
   close(endpointId: number): void;
   allocateFdflags?(flags: number): SharedArrayBuffer;
+  /** True when the ProcessOwner already wakes `wake` on every TTY slot readiness change. */
+  isCoveredWake?(wake: Int32Array): boolean;
   wrapEndpoint(
     info: DecodedTtyEndpoint,
     flags: number,
@@ -397,6 +399,10 @@ export class TtyEndpoint implements Stream {
     this.closed = true;
   }
 
+  registerWake(wake: Int32Array): (() => void) | undefined {
+    return this.transport.isCoveredWake?.(wake) ? () => {} : undefined;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -501,6 +507,7 @@ export function createOwnerTtyTransport(
   run: OwnerTtyRunner,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
   childSignalState?: () => ChildTtySignalSnapshot,
+  isCoveredWake?: (wake: Int32Array) => boolean,
 ): TtyEndpointTransport & {
   openpt(flags: number): TtyEndpoint;
   openPeer(masterEndpointId: number, flags: number): TtyEndpoint;
@@ -528,6 +535,7 @@ export function createOwnerTtyTransport(
     ): TtyEndpoint;
   } = {
     table,
+    ...(isCoveredWake ? { isCoveredWake } : {}),
     allocateFdflags(flags) {
       const initial = (flags & TtyOpenFlag.NONBLOCK) !== 0 ? FDFLAG_NONBLOCK : 0;
       return allocateTtyFdflags(initial, allocateShared);

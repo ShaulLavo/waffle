@@ -183,8 +183,13 @@ function handleCommand(cmd: Command): unknown {
   }
 }
 
-function initialize(connection: VfsConnection, interrupt: SharedArrayBuffer): void {
-  const client = new VfsRuntimeClient(connection);
+function initialize(
+  connection: VfsConnection,
+  interrupt: SharedArrayBuffer,
+  park?: SharedArrayBuffer,
+): void {
+  const parkView = park ? new Int32Array(park, 0, 1) : undefined;
+  const client = new VfsRuntimeClient(connection, parkView);
   const interruptCell = new Int32Array(interrupt);
   const memory = new WebAssembly.Memory({ initial: 4 });
   const wasi = new Wasi({
@@ -227,7 +232,11 @@ function initialize(connection: VfsConnection, interrupt: SharedArrayBuffer): vo
 
 self.onmessage = ({ data }: MessageEvent) => {
   if (data.init) {
-    initialize(data.connection as VfsConnection, data.interrupt as SharedArrayBuffer);
+    initialize(
+      data.connection as VfsConnection,
+      data.interrupt as SharedArrayBuffer,
+      data.park as SharedArrayBuffer | undefined,
+    );
     self.postMessage({ ready: true });
     return;
   }

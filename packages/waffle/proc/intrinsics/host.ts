@@ -1,4 +1,5 @@
 import {
+  atomicsCompareExchange,
   atomicsLoad,
   descriptor,
   reflectApply as apply,
@@ -21,9 +22,30 @@ export function cloneStructured<T>(value: T): T {
 const portPrototype = globalThis.MessagePort?.prototype;
 const nativePortPostMessage = portPrototype?.postMessage;
 const nativePortClose = portPrototype?.close;
+const nativePortOnmessageSet = portPrototype && descriptor(portPrototype, "onmessage")?.set;
 
 export function postPortMessage(receiver: MessagePort, message: unknown): void {
   apply(nativePortPostMessage!, receiver, [message]);
+}
+
+export function setPortMessageHandler(
+  receiver: MessagePort,
+  handler: ((event: MessageEvent) => void) | null,
+): void {
+  apply(nativePortOnmessageSet!, receiver, [handler]);
+}
+
+export function postCoalescedPortKick(
+  words: Int32Array,
+  armedIndex: number,
+  port?: MessagePort,
+): void {
+  if (!port || atomicsCompareExchange(words, armedIndex, 1, 0) !== 1) return;
+  try {
+    postPortMessage(port, 0);
+  } catch {
+    /* Port closed during teardown; owner retirement or lane loss rescans live lanes. */
+  }
 }
 
 export function closePort(receiver: MessagePort): void {
@@ -477,6 +499,37 @@ export function afterNativePromise<T>(
   rejected: (cause: unknown) => void,
 ): void {
   apply(promiseThenMethod, promise, [fulfilled, rejected]);
+}
+
+/** Deferred void promise built from the captured Promise constructor without live Promise.withResolvers. */
+export function createDeferredVoid(): {
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+} {
+  let resolve!: () => void;
+  const promise = new PromiseConstructor<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+/** Race two native promises without consulting live Promise.race or Promise.prototype.then. */
+export function raceNativePromises<T>(a: Promise<T>, b: Promise<T>): Promise<T> {
+  return new PromiseConstructor<T>((resolve, reject) => {
+    let settled = false;
+    const onResolve = (value: T) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const onReject = (reason: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(reason);
+    };
+    afterNativePromise(a, onResolve, onReject);
+    afterNativePromise(b, onResolve, onReject);
+  });
 }
 
 const settledPromise = Promise.resolve();

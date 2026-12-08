@@ -617,7 +617,7 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
       env.image.activeChildContext!.childContextKey,
       "exit",
     );
-    expect(OWNER_DOORBELL_BYTES).toBe(4);
+    expect(OWNER_DOORBELL_BYTES).toBe(8);
   } finally {
     await kenv.dispose();
   }

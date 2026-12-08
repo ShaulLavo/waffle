@@ -943,6 +943,7 @@ export class WorkerProcessBroker {
     this.setTransport(state.pid, transport, finalizer);
     this.failedCleanup.add(state.pid);
     claimOutcome(state.signals.outcome, startFailure(error), undefined, describeStartError(error));
+    wakeWorkerProcess(transport);
     const cleanup = this.cleanupTransfer(transport, () =>
       this.rejectSpawn(transport, codec, receipt, rejected),
     );

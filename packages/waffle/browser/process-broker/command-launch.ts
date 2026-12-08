@@ -118,6 +118,9 @@ export class CommandLaunch {
       processes,
       signals: this.commandSignals(context, record, rootPid),
       connectFilesystem,
+      ...(this.options.filesystem.onOwnerLost
+        ? { onOwnerLost: (listener: () => void) => this.options.filesystem.onOwnerLost!(listener) }
+        : {}),
     });
   }
 

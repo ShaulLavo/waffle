@@ -469,12 +469,16 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
 
 export interface WorkerKernelSocketsBootstrap {
   readonly connection: SocketLaneConnection;
+  readonly park?: Int32Array;
   readonly host: KernelSocketStreamHost;
   readonly descriptors: DescriptorTable;
   readonly hostCallFd?: number;
   readonly netImports: RuntimeNetImports;
   memory(): WebAssembly.Memory;
   checkActive(): void;
+  checkFatal?(): void;
+  isJobStopped?(): boolean;
+  parkIfJobStopped?(): void;
   guardImport?(): void;
   interruptPending(): boolean;
   raiseSigpipe(): void;
@@ -503,7 +507,11 @@ export function bootstrapWorkerKernelSockets(
 ): ReturnType<typeof attachKernelSockets> {
   const client = new KernelSocketClient({
     connection: options.connection,
+    ...(options.park ? { park: options.park } : {}),
     checkActive: options.checkActive,
+    ...(options.checkFatal ? { checkFatal: options.checkFatal } : {}),
+    ...(options.isJobStopped ? { isJobStopped: options.isJobStopped } : {}),
+    ...(options.parkIfJobStopped ? { parkIfJobStopped: options.parkIfJobStopped } : {}),
     interruptPending: options.interruptPending,
     raiseSigpipe: options.raiseSigpipe,
   });

@@ -16,20 +16,25 @@ import {
 import { directoryState, type DirectoryHandle } from "../directory.js";
 import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
-import { outcomeWord, publishWaitStopEvent } from "../outcome.js";
+import { claimOutcome, outcomeWord, publishWaitStopEvent, readOutcome } from "../outcome.js";
 import type { ProcessRetirementOptions } from "./retirement.js";
 import type { CommandPrograms, ExecutableRegistry, ResolvedExecutable } from "../registry.js";
 import {
+  checkedSignalNumber,
   createSignalState,
+  defaultSignalTerminates,
   encodeJobStop,
   initializeSpawnSignals,
+  requestSignal,
   resetImageSignalsWithStop,
   signalMask,
+  stopsByDefault,
 } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
   ProcessErrno,
   ProcessError,
+  Signal,
   checkedProcessCwd,
   checkedProcessKind,
   checkedSearchPath,
@@ -432,4 +437,46 @@ export function buildRootRecord(
     revocations: new Set(),
     waiters: new Set(),
   };
+}
+
+/** Direct SIGKILL, or non-owner fallback for standalone/Node records without a process owner. */
+export function recordSupervisorSignal(
+  record: ProcessRecord,
+  signal: number,
+  localSignal: boolean,
+): void {
+  if (record.result) return;
+  const delivery = requestSignal(record, signal, localSignal);
+  if (delivery.action === "default" || delivery.action === "handled")
+    record.signal = controlLoad(record.requestedSignal, 0);
+  if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
+    record.signal = Signal.SIGKILL;
+}
+
+/** Resolve and claim an explicit guest default-signal outcome, or null when non-terminating. */
+export function claimSupervisorDefaultSignal(
+  record: ProcessRecord,
+  signal: number | undefined,
+  localSignal: boolean,
+): ProcessExit | null {
+  const settled = readOutcome(record.outcome);
+  if (settled) return settled;
+  const sig = checkedSignalNumber(
+    signal ?? (record.signal || controlLoad(record.requestedSignal, 0)),
+  );
+  const killed = controlLoad(record.requestedSignal, 0) === Signal.SIGKILL;
+  if (!killed && stopsByDefault(sig)) {
+    throw new ProcessError(ProcessErrno.NOTSUP, "stop signals require a process owner");
+  }
+  if (!killed && !defaultSignalTerminates(sig)) return null;
+  return claimOutcome(
+    record.outcome,
+    {
+      kind: "signaled",
+      code: killed ? Signal.SIGKILL : sig,
+    },
+    undefined,
+    undefined,
+    localSignal,
+  );
 }

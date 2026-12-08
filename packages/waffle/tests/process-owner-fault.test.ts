@@ -192,7 +192,12 @@ async function fixture(options: FixtureOptions = {}) {
         async quiesce() {},
         openSpawnLane(stopped: () => void) {
           kernel.stop = stopped;
-          return { laneId: 7, sab: kernel.lane, ownerEpoch: 1 };
+          return {
+            laneId: 7,
+            sab: kernel.lane,
+            ownerEpoch: 1,
+            port: new MessageChannel().port2,
+          };
         },
         async fenceSpawnLane(laneId: number) {
           kernel.fenced.push(laneId);
@@ -889,7 +894,12 @@ test("a stop proof sent inside the lane's opening that fails faults the owner be
       // A kernel already stopped runs the callback inside `open`.
       open(onStopped) {
         onStopped();
-        return { laneId: 7, sab: new SharedArrayBuffer(LANE_TOTAL_BYTES), ownerEpoch: 1 };
+        return {
+          laneId: 7,
+          sab: new SharedArrayBuffer(LANE_TOTAL_BYTES),
+          ownerEpoch: 1,
+          port: new MessageChannel().port2,
+        };
       },
       release() {},
       async fence(laneId) {
@@ -936,7 +946,12 @@ test("a stop proof the page fails to send faults the owner instead of leaving it
     kernel: {
       open(onStopped) {
         stopped = onStopped;
-        return { laneId: 7, sab: new SharedArrayBuffer(LANE_TOTAL_BYTES), ownerEpoch: 1 };
+        return {
+          laneId: 7,
+          sab: new SharedArrayBuffer(LANE_TOTAL_BYTES),
+          ownerEpoch: 1,
+          port: new MessageChannel().port2,
+        };
       },
       release() {},
       async fence() {
@@ -980,6 +995,7 @@ function laneOwnerWithFailedStop(epoch: unknown = 1) {
         laneId: 7,
         sab: new SharedArrayBuffer(LANE_TOTAL_BYTES),
         ownerEpoch: epoch as number,
+        port: new MessageChannel().port2,
       }),
       async fence() {
         return true;

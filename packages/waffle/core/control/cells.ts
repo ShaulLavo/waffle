@@ -22,6 +22,11 @@ import {
 // Executors may replace the global clock with a guest polyfill. Wait deadlines
 // must keep using the host's monotonic clock, independently of guest time.
 const clock = performance.now.bind(performance);
+/** The owner's doorbell: word 0 is the 32-bit publish sequence; word 1 is `KICK_ARMED` (0 | 1). */
+export const OWNER_DOORBELL_BYTES = 8;
+export const OWNER_DOORBELL_SEQ = 0;
+export const OWNER_DOORBELL_KICK_ARMED = 1;
+
 export function packedControl(id: number, value: number): bigint {
   return (BigIntConstructor(id) << 32n) | BigIntConstructor(value >>> 0);
 }

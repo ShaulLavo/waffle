@@ -150,7 +150,7 @@ function stoppedLedger() {
     holders: Array.from({ length: 3 }, () => ({
       label: "guest-control",
       state: "debt",
-      shape: { kind: "fixed-buffer", length: 5505220 },
+      shape: { kind: "fixed-buffer", length: 5505216 },
     })),
   };
 }

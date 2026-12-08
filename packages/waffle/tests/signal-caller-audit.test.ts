@@ -156,9 +156,9 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "self-delivery-or-fallback",
   },
   {
-    file: "proc/supervisor.ts",
+    file: "proc/supervisor/helpers.ts",
     callee: "requestSignal",
-    enclosure: "recordSignal",
+    enclosure: "recordSupervisorSignal",
     category: "self-delivery-or-fallback",
   },
   {

@@ -350,14 +350,14 @@ export function createSiblingVfsIdentity(
 }
 
 /** Mark one lane SAB as owner-lost and wake waiters without revoking sibling lanes. */
-export function wakeVfsLaneLost(identity: Pick<VfsIdentity, "sab">): void {
+export function wakeVfsLaneLost(identity: Pick<VfsIdentity, "sab">, park?: Int32Array): void {
   const ctrl = new Int32Array(identity.sab, 0, 64);
   Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
   Atomics.store(ctrl, WORD_OWNER_EPOCH, 0);
   Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
   Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
-  wakeLaneWaiters(ctrl);
-  wakeWatchWaiters(ctrl);
+  wakeLaneWaiters(ctrl, park);
+  wakeWatchWaiters(ctrl, park);
 }
 
 /** Check whether a `VfsIdentity` has been revoked or its owner epoch terminated. */
@@ -439,7 +439,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   readonly connection: VfsConnection;
   private disposed = false;
 
-  constructor(connection: VfsConnection) {
+  constructor(connection: VfsConnection, park?: Int32Array) {
     // A bootstrap's own connection opens nothing once the broker retired its Worker image.
     if (!claimBootstrap(connection))
       throw new FilesystemError(ECANCELED, "Filesystem image was retired before it started");
@@ -451,6 +451,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
       caller: connection.caller,
       attachGeneration: connection.attachGeneration,
       slotTable: connection.slotTable,
+      ...(park ? { park } : {}),
     });
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
     this.connection = connection;

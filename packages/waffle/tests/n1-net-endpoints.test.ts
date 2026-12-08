@@ -701,9 +701,12 @@ test("OutboundSocket over OutboundSink: ENETUNREACH without connector, stream I/
       firstWriteResult = ep.writeBytes(enc.encode("ping"));
     });
     try {
-      expect(
-        table.connectTcp(ep, { domain: 1, address: "93.184.216.34", port: 443 }, echoConnect),
-      ).toEqual({ kind: "pending" });
+      const pending = table.connectTcp(
+        ep,
+        { domain: 1, address: "93.184.216.34", port: 443 },
+        echoConnect,
+      );
+      expect(pending.kind).toBe("pending");
       await waitUntil(() => ep.state === "connected");
     } finally {
       unsub();
@@ -724,9 +727,12 @@ test("OutboundSocket over OutboundSink: ENETUNREACH without connector, stream I/
       throw err;
     };
     const epFail = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
-    expect(
-      table.connectTcp(epFail, { domain: 1, address: "93.184.216.34", port: 81 }, failConnect),
-    ).toEqual({ kind: "pending" });
+    const pendingFail = table.connectTcp(
+      epFail,
+      { domain: 1, address: "93.184.216.34", port: 81 },
+      failConnect,
+    );
+    expect(pendingFail.kind).toBe("pending");
     await waitUntil(() => epFail.state === "unbound");
     expect(epFail.takeSoError()).toBe(ECONNREFUSED);
     expect(epFail.takeSoError()).toBe(0);

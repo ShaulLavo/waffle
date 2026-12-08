@@ -5,7 +5,6 @@ import { filesystemIdentity } from "./descriptor-transport.js";
 import { HeldLanes } from "./held-lanes.js";
 import { HeldLifetimes } from "./held-lifetimes.js";
 import { MappedDirectories } from "./mapped-directories.js";
-import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.ts";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
 import { bindGraphicsLaunch } from "../display/launch-retention.js";
@@ -19,6 +18,13 @@ import {
   type ProcessPlan,
 } from "../../memory/reservations.js";
 import { SocketLaneManager, type SocketLaneHold } from "./socket-lanes.js";
+import {
+  allocateImageControlBuffers,
+  ExecUnmappingWaiters,
+  registerOwnerWithThreadPark,
+  ThreadParkManager,
+  type ThreadParkHold,
+} from "./thread-park.js";
 import type { ThreadAggregate } from "../../thread/runtime-protocol.js";
 import { threadModuleDeclaration, moduleMemoryDeclarations } from "../../memory/declarations.js";
 import type { Preview1Network } from "../preview1-network-types.js";
@@ -87,6 +93,8 @@ import {
 import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
+  OwnerImageExtra,
+  ParkKernelHold,
   ProcessController,
   StagedSuccessor,
   WorkerLaunchOptions,
@@ -139,6 +147,7 @@ interface RuntimeChild {
   startupStderr?: PipeEndpoint;
   network?: Preview1Network;
   socketLane?: SocketLaneHold;
+  threadPark?: ThreadParkHold;
   graphics?: GraphicsGrant;
   cleanup?(): void;
   wake?(): void;
@@ -204,7 +213,7 @@ interface ImageHost {
   processOwnerImage(
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
-    extra?: { readonly parkLane?: SharedArrayBuffer; readonly onSettled?: () => void },
+    extra?: OwnerImageExtra,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
   retireProcessOwnerImage(key: number): void;
   /** The launched image's Worker stop settled (terminate returned); close its attachment join. */
@@ -245,11 +254,12 @@ interface ImageHost {
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>();
   readonly #imageStops = new Map<number, Promise<void>>();
-  readonly #execUnmappingWaits = new Map<number, Set<() => void>>();
+  readonly #execUnmappingWaits = new ExecUnmappingWaiters();
   #operations?: OperationOwner;
   #operationsUnavailable = false;
 
   readonly socketLanes: SocketLaneManager;
+  readonly threadParks: ThreadParkManager;
 
   constructor(
     private readonly options: Pick<
@@ -278,15 +288,13 @@ export class ProcessImages {
     },
     private readonly host: ImageHost,
   ) {
-    this.#lifetimes = new HeldLifetimes(
-      options.reservations,
-      () => options.processesPrivate?.() ?? true,
-    );
+    const isPrivate = () => options.processesPrivate?.() ?? true;
+    this.#lifetimes = new HeldLifetimes(options.reservations, isPrivate);
+    this.threadParks = new ThreadParkManager(options.reservations, isPrivate);
     this.socketLanes = new SocketLaneManager({
       reservations: options.reservations,
       activateSocketRouter: options.activateSocketRouter,
       currentSocketRouter: options.currentSocketRouter,
-      registerSignalPark: (pid, park) => owners.signals.registerPark(pid, park),
       suspended: () => host.suspended(),
       report: (error) => host.report(error),
     });
@@ -301,6 +309,7 @@ export class ProcessImages {
     if (!transport) return undefined;
     this.#handedOut.add(transport);
     this.#lifetimes.expose(transport.lifetime);
+    this.threadParks.exposePid(pid);
     const lanes = (transport.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
     if (lanes) this.options.filesystem.exposeProcess?.(lanes.pid);
     return transport;
@@ -333,6 +342,7 @@ export class ProcessImages {
    * through `transportFor`, so it never joins the spare pool: it returns once that transport goes.
    */
   async rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void> {
+    this.threadParks.forgetStagedLane(staged.identity.laneId);
     const served = this.#heldLanes.serves(pid, staged.identity);
     await staged.rollback(!served);
     if (served) this.lanesStopped(pid, staged.identity, true);
@@ -378,7 +388,23 @@ export class ProcessImages {
   /** Embedder code may reach `root`'s buffers: they keep their charges until their receipts. */
   exposeCommandRoot(root: WorkerProcessTransport): void {
     this.#lifetimes.exposeAll();
+    this.threadParks.exposeAll();
     for (const { buffer } of commandRootBuffers(root)) this.options.reservations.expose(buffer);
+  }
+
+  /** Upgrade all live and future per-Worker park holds to externally exposed. */
+  exposeAllThreadParks(): void {
+    this.threadParks.exposeAll();
+  }
+
+  /** Resolve the root directory transport owning a live child with VFS `vfsPid`. */
+  rootTransportForVfsPid(vfsPid: number): WorkerProcessTransport | undefined {
+    for (const child of this.children.values()) {
+      if (child.filesystem.pid === vfsPid) {
+        return this.owners.rootDirectories.transportFor(child.identity.rootPid);
+      }
+    }
+    return undefined;
   }
 
   /** `pid`'s admitted transport was replaced or dropped. */
@@ -606,46 +632,20 @@ export class ProcessImages {
     const unmapping = child.unmapping;
     child.unmapping = undefined;
     if (!unmapping || !active() || this.host.suspended()) return;
-    await this.waitExecUnmapping(pid, unmapping, active);
+    await this.#execUnmappingWaits.wait(
+      pid,
+      unmapping,
+      EXEC_EXIT_PROOF_WAIT_MS,
+      () => active() && !this.host.suspended(),
+    );
   }
 
   cancelExecWait(pid: number): void {
-    const waiters = this.#execUnmappingWaits.get(pid);
-    if (!waiters) return;
-    this.#execUnmappingWaits.delete(pid);
-    for (const wake of waiters) wake();
+    this.#execUnmappingWaits.cancel(pid);
   }
 
   cancelExecWaits(): void {
-    const all = Array.from(this.#execUnmappingWaits.values());
-    this.#execUnmappingWaits.clear();
-    for (const waiters of all) for (const wake of waiters) wake();
-  }
-
-  private async waitExecUnmapping(
-    pid: number,
-    unmapping: Promise<void>,
-    active: () => boolean,
-  ): Promise<void> {
-    const done = Promise.withResolvers<void>();
-    let waiters = this.#execUnmappingWaits.get(pid);
-    if (!waiters) {
-      waiters = new Set();
-      this.#execUnmappingWaits.set(pid, waiters);
-    }
-    const wake = () => done.resolve();
-    waiters.add(wake);
-    const timer = setTimeout(wake, EXEC_EXIT_PROOF_WAIT_MS);
-    (timer as { unref?: () => void }).unref?.();
-    void unmapping.then(wake, wake);
-    try {
-      if (!active() || this.host.suspended()) return;
-      await done.promise;
-    } finally {
-      clearTimeout(timer);
-      waiters.delete(wake);
-      if (!waiters.size) this.#execUnmappingWaits.delete(pid);
-    }
+    this.#execUnmappingWaits.cancelAll();
   }
 
   pendingStop(pid: number): Promise<void> | undefined {
@@ -668,6 +668,7 @@ export class ProcessImages {
   }
 
   wake(): void {
+    this.threadParks.wakeAll();
     for (const child of this.children.values()) {
       child.controller?.wake?.();
       child.wake?.();
@@ -694,10 +695,11 @@ export class ProcessImages {
     filesystem: FilesystemIdentity,
     arena: Headroom | null,
     binding: GuestOperationBinding | undefined,
+    park: ParkKernelHold | undefined,
   ): FilesystemConnection {
-    if (!binding) return this.options.filesystem.connect(filesystem, arena);
+    if (!binding) return this.options.filesystem.connect(filesystem, arena, undefined, park);
     const { buffer, slot, captureId } = binding;
-    return this.options.filesystem.connect(filesystem, arena, { buffer, slot, captureId });
+    return this.options.filesystem.connect(filesystem, arena, { buffer, slot, captureId }, park);
   }
   /** Includes pending/failed physical cleanup. Each result is a fresh, authority-free snapshot. */
   workerMemory(): readonly WorkerMemoryObservation[] {
@@ -952,19 +954,15 @@ export class ProcessImages {
     const state = workerProcessState(transport);
     const ticket = this.options.reservations.admit(this.workerPlan(context, options));
     if (options.graphics) retainGraphicsControls(ticket, options.graphics);
-    let memory: BigInt64Array<SharedArrayBuffer>;
-    let claim: Int32Array<SharedArrayBuffer>;
+    const filesystem = filesystemIdentity(transport);
+    let buffers: ReturnType<typeof allocateImageControlBuffers>;
     try {
-      memory = new BigInt64Array(allocateSharedControl(8));
-      Atomics.store(memory, 0, -1n);
-      // The image's bootstrap claim word; see core/control/bootstrap-claim.
-      claim = new Int32Array(allocateSharedControl(4));
-      initializeBootstrapClaim(claim);
+      buffers = allocateImageControlBuffers(this.threadParks, filesystem.laneId, context.pid);
     } catch (error) {
       ticket.abort();
       throw error;
     }
-    const filesystem = filesystemIdentity(transport);
+    const { memory, claim, threadPark, preAttachedVfs } = buffers;
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);
@@ -988,6 +986,7 @@ export class ProcessImages {
       filesystem,
       context,
       workerImage,
+      threadPark,
       acknowledged: false,
       failed: false,
       stopped: false,
@@ -1034,7 +1033,12 @@ export class ProcessImages {
           options.memoryGroup,
           ticket.group,
         );
-      connection = this.connectWorkerFilesystem(filesystem, ticket.arena, operations);
+      connection = this.connectWorkerFilesystem(
+        filesystem,
+        ticket.arena,
+        operations,
+        preAttachedVfs ? undefined : threadPark.vfsHold(),
+      );
       if (readOutcome(context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker construction");
       child.socketLane = this.socketLanes.prepare(options, transport, filesystem);
@@ -1055,6 +1059,7 @@ export class ProcessImages {
       this.abortChildStartup(child, connection);
       throw error;
     }
+    threadPark.bindSignalWake(this.owners.signals.registerPark(context.pid, threadPark.view));
     const processOwner = this.registerOwnerImage(child, transport, filesystem, connection!);
     const request = {
       ...options.request,
@@ -1073,32 +1078,36 @@ export class ProcessImages {
       terminalOutput: output.buffer,
       network: options.network?.connection,
       socketLane: this.socketLanes.connectionOf(child.socketLane),
+      parkLane: threadPark.sab,
       graphics: options.graphics?.connection,
     };
     const group = child.group?.launch();
     if (group) Object.assign(request, { memoryGroup: group.request });
     this.host.watch();
+    threadPark.retain("guest");
     workerImage.publish(request, group, operations, {
       message: (data) => this.childMessage(child, options, data),
       error: (event) => this.childError(child, event),
       publicationFailed: () => {
         this.socketLanes.closeGuestPort(child.socketLane);
         processOwner?.attachments.close();
+        processOwner?.kick?.close();
         this.abortChildStartup(child, request.filesystem);
       },
     });
     this.socketLanes.publish(
       child.socketLane,
       child.failed,
-      context.pid,
       filesystem,
       child.ownerImage,
       options.networkConnect,
+      threadPark,
     );
     return { terminate: () => this.stopWorker(child) };
   }
   private abortChildStartup(child: RuntimeChild, connection?: FilesystemConnection): void {
     child.failed = true;
+    child.threadPark?.abortUnposted();
     this.disposeNotifications(child);
     connection?.port.close();
     this.disposeNetwork(child);
@@ -1115,18 +1124,15 @@ export class ProcessImages {
     filesystem: FilesystemIdentity,
     connection: FilesystemConnection,
   ): ProcessOwnerChannel | undefined {
-    try {
-      const extra = this.socketLanes.ownerExtra(child.socketLane);
-      const owner = this.host.processOwnerImage(transport, filesystem, extra);
-      if (!owner) return undefined;
-      if (child.socketLane) child.socketLane.postedToOwner = true;
-      child.ownerImage = owner.key;
-      child.context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
-      return owner.channel;
-    } catch (error) {
-      this.abortChildStartup(child, connection);
-      throw error;
-    }
+    const owner = registerOwnerWithThreadPark(
+      child.threadPark,
+      (extra) => this.host.processOwnerImage(transport, filesystem, extra),
+      () => this.abortChildStartup(child, connection),
+    );
+    if (!owner) return undefined;
+    child.ownerImage = owner.key;
+    child.context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
+    return owner.channel;
   }
   private childMessage<T extends RuntimeWorkerRequest>(
     child: RuntimeChild,
@@ -1483,6 +1489,7 @@ export class ProcessImages {
         child.group?.failed();
         child.workerImage?.stopFailed(errors);
         this.#lifetimes.workerStopped(child.transport.lifetime, false);
+        child.threadPark?.settleGuest(false);
         throw new AggregateError(errors, "Child physical stop failed");
       }
       // The launch revocation backing stays strongly owned through physical guest stop.
@@ -1517,6 +1524,7 @@ export class ProcessImages {
       child.group?.failed();
       child.workerImage?.stopFailed([error]);
       this.#lifetimes.workerStopped(child.transport.lifetime, false);
+      child.threadPark?.settleGuest(false);
       throw error;
     });
     this.#imageStops.set(child.context.pid, child.stopping);
@@ -1537,6 +1545,7 @@ export class ProcessImages {
       this.#lifetimes.workerStopped(child.transport.lifetime, proven);
       if (ownerImage !== undefined) this.host.processOwnerImageStopped(ownerImage, proven);
       this.socketLanes.settleGuest(child.socketLane, proven);
+      child.threadPark?.settleGuest(proven);
     };
     if (child.group || !detached) {
       // A group member's stop is no exit proof for SAB unmapping: its Worker may still map lanes.

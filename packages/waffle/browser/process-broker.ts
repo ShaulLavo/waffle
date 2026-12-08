@@ -8,11 +8,10 @@ import {
   clearDisposedBrokerState,
   collectDisposalStopTasks,
   collectPendingFences,
-  collectSettledStopErrors,
   completeBrokerRootExit,
   createControllerRevocation,
   deletePidFromMaps,
-  finalizeDisposedStops,
+  disposeBrokerProcesses,
   finalizeStoppedBrokerProcess,
   findRuntimeProcessLifetime,
   getOrCreateLaunchState,
@@ -23,10 +22,8 @@ import {
   revokeAllControllers,
   revokeRootProcess,
   runSuspendFences,
-  settleNoWorkerFinalizers,
   stopDisposalControllerRecord,
   stopManagedController,
-  stopObservationOwners,
   takeControllerBindings,
   wrapExternalLaunchHandle,
 } from "./process-broker/broker-helpers.js";
@@ -43,7 +40,6 @@ import {
 import type { SpawnFinalizer } from "../proc/supervisor/spawn-finalizer.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
-import { reportWithCauses } from "../core/control/error-causes.js";
 import { bytes } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
 import {
@@ -93,6 +89,12 @@ import type { FileHandle } from "../core/filesystem.js";
 import type { OperationDiagnostics } from "./operations/types.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
 import { OwnerRoots, type HostSpawn } from "./process-broker/owner-roots.js";
+import {
+  lazyThreadParkReceiptHooks,
+  lazyThreadParkStagingHooks,
+  reportBrokerError,
+  subscribeVfsRuntimeHooks,
+} from "./process-broker/thread-park.js";
 
 import {
   NativeObservationOwner,
@@ -159,7 +161,7 @@ export class BrowserProcessBroker {
   private readonly neverConstructed = new WeakMap<object, number>();
   private readonly nativeLaunchReturns = new Map<number, () => void>();
   private readonly membership: GroupMembership;
-  private readonly stopTrackingConsumers: () => void;
+  private readonly stopTracking: () => void;
   private readonly accesses: ExecAccessBroker;
   private readonly forkPrecommit = new ForkPrecommitCache();
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -212,6 +214,7 @@ export class BrowserProcessBroker {
       forkPrecommit: this.forkPrecommit,
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
+      ...lazyThreadParkReceiptHooks(() => this.images.threadParks),
       handedOut: (transport) => this.images.handedOut(transport),
       allocateLifetime: (directory, pid) => this.images.allocateLifetime(directory, pid),
       releaseLifetime: (lifetime) => this.images.releaseLifetime(lifetime),
@@ -240,6 +243,7 @@ export class BrowserProcessBroker {
       this.pipes,
       this.descriptors,
       this.owners.execTtyHooks(() => this.images),
+      lazyThreadParkStagingHooks(() => this.images.threadParks),
     );
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
@@ -390,11 +394,17 @@ export class BrowserProcessBroker {
         report: (error) => this.report(error),
       },
     );
-    this.stopTrackingConsumers = options.table.onRemove((record) => {
-      this.releaseAcquiredProcess(record.pid);
-      this.membership.pendingAcquisition(record.observation);
-      this.membership.settleStopping();
-    });
+    this.stopTracking = subscribeVfsRuntimeHooks(
+      options.filesystem,
+      (vfsPid) => this.images.rootTransportForVfsPid(vfsPid),
+      () => this.rootDirectories.transports(),
+      () => this.owners.host.notifyVfsOwnerLost(),
+      options.table.onRemove((record) => {
+        this.releaseAcquiredProcess(record.pid);
+        this.membership.pendingAcquisition(record.observation);
+        this.membership.settleStopping();
+      }),
+    );
   }
   ready(): Promise<ProcessSupervisor> {
     return (this.activation ??= (this.options.activate?.() ?? import("../proc/index.js")).then(
@@ -826,6 +836,7 @@ export class BrowserProcessBroker {
   }
   /** Embedder code may now reach every live command root: their buffers keep their charges. */
   exposeCommandRoots(): void {
+    this.images.exposeAllThreadParks();
     for (const root of this.commands.roots()) this.images.exposeCommandRoot(root);
   }
   /**
@@ -1478,103 +1489,74 @@ export class BrowserProcessBroker {
     // OwnerRoots publishes the shared disposal promise before running synchronous revocations.
     return this.owners.dispose(() => (this.disposing ??= this.disposeProcesses()));
   }
-  private async disposeProcesses(): Promise<void> {
-    const errors = attemptEach([() => this.suspended || this.suspend()]);
-    if (this.activation) {
-      try {
-        await this.activation;
-      } catch (error) {
-        this.report(error);
-      }
-      this.supervisor?.dispose();
-    }
-    await Promise.allSettled(this.diagnostics.drains());
-    await this.owners.fenceAndSweep();
-    try {
-      await this.owners.receipts.fence(false);
-    } catch (error) {
-      errors.push(error);
-    }
-    await this.quiesce();
-    // A controller stop may release a physical handle, but cannot consume authority
-    // before a pending launcher acquires it. Then settle both stops before retirement.
-    await Promise.all(
-      Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.acquired).concat(
-        this.images.launches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
-      ),
-    );
-    const physicalHandles = this.supervisor?.retireFencedProcesses();
-    // Suspension freezes every owned pipe cursor; the filesystem fence above is still
-    // mandatory. Attempt and settle every physical stop even if another consumer fails.
-    const failedControllers = new Set<ProcessController>();
-    const stops = collectDisposalStopTasks({
-      imageStops: this.images.stopAll(),
-      controllers: this.controllers,
-      retainedRootStops: this.retainedRootStops,
-      controllerStops: this.controllerStops,
+  private disposeProcesses(): Promise<void> {
+    return disposeBrokerProcesses({
+      suspend: () => {
+        if (!this.suspended) this.suspend();
+      },
+      activation: this.activation,
+      disposeSupervisor: () => this.supervisor?.dispose(),
+      drains: () => this.diagnostics.drains(),
+      fenceAndSweep: () => this.owners.fenceAndSweep(),
+      fenceReceipts: () => this.owners.receipts.fence(false),
+      quiesce: () => this.quiesce(),
       pendingLaunches: this.pendingLaunches,
-      imageLaunches: this.images.launches(),
-      physicalHandles,
-      stopController: (pid, controller) =>
-        this.stopDisposalController(pid, controller, failedControllers),
-    });
-    await collectSettledStopErrors(stops, errors);
-    try {
-      this.pipes.dispose();
-    } catch (error) {
-      errors.push(error);
-    }
-    await finalizeDisposedStops(this.images.stops(), (pid) => this.finalizeProcess(pid), errors);
-    await stopObservationOwners(this.observationOwners.values(), errors);
-    this.retireDisposedControllers(failedControllers, errors);
-    const unsettled = this.membership.unsettled();
-    if (unsettled)
-      errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
-    if (errors.length) {
-      const failure = new AggregateError(errors, "Process broker cleanup failed");
-      this.retirementGate.reject(failure);
-      throw failure;
-    }
-    this.retirementGate.resolve();
-    await settleNoWorkerFinalizers(this.noWorkerFinalizers, errors);
-    this.membership.retrySeals();
-    if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed");
-    this.clearDisposedState();
-  }
-  private clearDisposedState(): void {
-    const maps = [
-      this.rootDirectories,
-      this.commandLaunch,
-      this.commands,
-      this.terminalOutputs,
-      this.controllers,
-      this.capturedControllerRevocations,
-      this.retainedRootStops,
-      this.controllerNativeStops,
-      this.capturedControllerStops,
-      this.controllerNativeReturns,
-      this.quiescedControllers,
-      this.revokedControllers,
-      this.fences,
-      this.acquiredProcesses,
-      this.signals,
-      this.controllerStops,
-      this.launches,
-      this.pendingLaunches,
-    ];
-    clearDisposedBrokerState(maps, {
-      disposeForkPrecommit: () => this.forkPrecommit.dispose(),
-      closeWatches: () => this.membership.closeWatches(),
-      observationOwners: this.observationOwners.values(),
-      stopTracking: this.stopTrackingConsumers,
+      imageLaunches: () => this.images.launches(),
+      retireFencedProcesses: () => this.supervisor?.retireFencedProcesses(),
+      collectStops: (physicalHandles, failedControllers) =>
+        collectDisposalStopTasks({
+          imageStops: this.images.stopAll(),
+          controllers: this.controllers,
+          retainedRootStops: this.retainedRootStops,
+          controllerStops: this.controllerStops,
+          pendingLaunches: this.pendingLaunches,
+          imageLaunches: this.images.launches(),
+          physicalHandles,
+          stopController: (pid, controller) =>
+            this.stopDisposalController(pid, controller, failedControllers),
+        }),
+      disposePipes: () => this.pipes.dispose(),
+      imageStops: () => this.images.stops(),
+      finalizeProcess: (pid) => this.finalizeProcess(pid),
+      observationOwners: () => this.observationOwners.values(),
+      retireDisposedControllers: (failed, errors) => this.retireDisposedControllers(failed, errors),
+      unsettledGroupMembers: () => this.membership.unsettled(),
+      retirementGate: this.retirementGate,
+      noWorkerFinalizers: this.noWorkerFinalizers,
+      retryGroupSeals: () => this.membership.retrySeals(),
+      clearState: () =>
+        clearDisposedBrokerState(
+          [
+            this.rootDirectories,
+            this.commandLaunch,
+            this.commands,
+            this.terminalOutputs,
+            this.controllers,
+            this.capturedControllerRevocations,
+            this.retainedRootStops,
+            this.controllerNativeStops,
+            this.capturedControllerStops,
+            this.controllerNativeReturns,
+            this.quiescedControllers,
+            this.revokedControllers,
+            this.fences,
+            this.acquiredProcesses,
+            this.signals,
+            this.controllerStops,
+            this.launches,
+            this.pendingLaunches,
+          ],
+          {
+            disposeForkPrecommit: () => this.forkPrecommit.dispose(),
+            closeWatches: () => this.membership.closeWatches(),
+            observationOwners: this.observationOwners.values(),
+            stopTracking: this.stopTracking,
+          },
+        ),
+      report: (error) => this.report(error),
     });
   }
   private report(error: unknown): void {
-    try {
-      if (this.options.onError) this.options.onError(error);
-      else reportWithCauses("runtime: process controller failed", error);
-    } catch {
-      /* Diagnostics must not interrupt consumer fencing or cleanup. */
-    }
+    reportBrokerError(this.options.onError, error);
   }
 }

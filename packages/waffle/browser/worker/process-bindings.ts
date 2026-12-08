@@ -1,4 +1,4 @@
-import type { Wasi, Stream } from "../../core/index.js";
+import { Wasi, type Stream } from "../../core/index.js";
 import type { TtyDeviceOpener } from "../../core/wasi/constants.js";
 import type { ProcessABI } from "../../proc/abi.js";
 import type { VfsRuntimeClient as FilesystemClient } from "../../vfs/runtime-bridge.js";
@@ -14,7 +14,7 @@ import {
   unlistenAbort,
 } from "../../proc/intrinsics.ts";
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
-import { controlWait } from "../../proc/control.js";
+import { controlWait, type ControlCells } from "../../proc/control.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
 import { requestSignal, signalPending, type SignalView } from "../../proc/signals.js";
 import { ProcessError, Signal } from "../../proc/types.js";
@@ -38,7 +38,17 @@ import type { GuestOperationBinding } from "../operations/protocol.js";
 import type { observePipePoll } from "../operations/guest.js";
 import type { OperationWriter } from "../operations/writer.js";
 import { deliveredTerminalOutput, type TerminalOutputWriter } from "../terminal-output.js";
-import type { RuntimeWorkerHost, WorkerExecutor } from "../worker.js";
+import type {
+  HostProgramExecutor,
+  RuntimeWorkerHost,
+  RuntimeWorkerRequest,
+  RuntimeWorkerState,
+  WorkerExecutor,
+} from "../worker.js";
+import type { RuntimeProcessIdentity } from "../process-context.js";
+import type { WorkerForkController } from "./fork-controller.js";
+import { parkWorkerSleep, type GroupAttachment } from "./job-stop.js";
+import { initialPreopens } from "./stdio.js";
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>;
@@ -56,6 +66,7 @@ interface ProcessBindingOptions {
   postMessage(message: WorkerProcessMessage): void;
   checkActive(): void;
   checkIoActive(): void;
+  park?: Int32Array;
   parkIfStopped?(): void;
   onExecCommit(handoff: ExecDescriptorHandoff): void;
   onThreadSpawn(): void;
@@ -164,6 +175,7 @@ export function processBindingOptions(
     },
     prepareExec,
     describeSpawn,
+    ...(options.park ? { park: options.park } : {}),
     ...(options.parkIfStopped ? { parkIfStopped: options.parkIfStopped } : {}),
     ...(options.processOwner ? { processOwner: options.processOwner } : {}),
     ...(options.signalView ? { signalView: options.signalView } : {}),
@@ -249,6 +261,10 @@ export async function prepareKernelSockets(options: {
   readonly hostCallFd: number | undefined;
   readonly getMemory: () => WebAssembly.Memory | undefined;
   readonly checkActive: () => void;
+  readonly checkFatal?: () => void;
+  readonly isJobStopped?: () => boolean;
+  readonly parkIfJobStopped?: () => void;
+  readonly park?: Int32Array;
   readonly guardImport?: () => void;
   readonly interruptPending: (() => boolean) | undefined;
   readonly isThreadMember: boolean;
@@ -271,6 +287,10 @@ export async function prepareKernelSockets(options: {
       return mem;
     },
     checkActive: options.checkActive,
+    ...(options.checkFatal ? { checkFatal: options.checkFatal } : {}),
+    ...(options.isJobStopped ? { isJobStopped: options.isJobStopped } : {}),
+    ...(options.parkIfJobStopped ? { parkIfJobStopped: options.parkIfJobStopped } : {}),
+    ...(options.park ? { park: options.park } : {}),
     ...(options.guardImport ? { guardImport: options.guardImport } : {}),
     interruptPending: options.interruptPending ?? (() => false),
     raiseSigpipe: () => {
@@ -413,4 +433,77 @@ export function detachTerminalListeners(
   if (!removeListener) return;
   reflectApply(removeListener, host, ["error", onError]);
   reflectApply(removeListener, host, ["unhandledrejection", onRejection]);
+}
+
+export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
+  readonly req: R;
+  readonly env: Record<string, string>;
+  readonly fs: FilesystemClient;
+  readonly stdio: Partial<Record<0 | 1 | 2, Stream | null>> | undefined;
+  readonly output: (type: "stdout" | "stderr", data: Uint8Array) => number;
+  readonly post: (type: "stdout" | "stderr", data: Uint8Array) => boolean;
+  readonly sleepCell: Int32Array | null;
+  readonly perfNow: () => number;
+  readonly checkActive: () => void;
+  readonly checkFatal: () => void;
+  readonly isJobStopped: () => boolean;
+  readonly parkWhileJobStopped: () => void;
+  readonly threadPark: Int32Array | undefined;
+  readonly runtimeState: RuntimeWorkerState | null;
+  readonly identity: RuntimeProcessIdentity | null;
+  readonly hostCallFd: number | undefined;
+  readonly reservedFds: number[];
+  readonly interrupt: ControlCells | undefined;
+  readonly signalView: SignalView | undefined;
+  readonly executor: WorkerExecutor<R> | HostProgramExecutor<R>;
+  readonly forkController: WorkerForkController | undefined;
+  readonly namespaces: WebAssembly.Imports | undefined;
+  readonly groupMember: GroupAttachment;
+  readonly graphics: { readonly imports: WebAssembly.Imports } | undefined;
+  readonly netImports: Record<string, (...args: number[]) => number>;
+  readonly processImports: Record<string, (...args: number[]) => number | void>;
+}): Wasi {
+  const { req, checkActive } = options;
+  return new Wasi({
+    pid: options.runtimeState?.processIdentity.pid ?? options.identity?.pid,
+    hostCallFd: options.hostCallFd,
+    args: req.args,
+    env: options.env,
+    fs: options.fs,
+    preopens: initialPreopens(req.runtimeProcess),
+    reservedFds: options.reservedFds,
+    stdio: options.stdio,
+    stdout: (data) => {
+      options.output("stdout", data);
+    },
+    stderr: (data) => {
+      options.output("stderr", data);
+    },
+    diagnostic: (data) => {
+      options.post("stderr", data);
+    },
+    sleep: (ms) => parkWorkerSleep(ms, options.sleepCell, options.perfNow, checkActive),
+    checkActive,
+    checkFatal: options.checkFatal,
+    isJobStopped: options.isJobStopped,
+    parkIfJobStopped: options.parkWhileJobStopped,
+    ...(options.threadPark ? { park: options.threadPark } : {}),
+    ...(options.runtimeState?.wake ? { directoryWake: options.runtimeState.wake } : {}),
+    guardImport: () => options.forkController?.assertNotLanding(),
+    interrupt: options.interrupt,
+    interruptPending: workerSignalProbe(options.signalView, options.executor),
+    wait: (word, expected, ms) => {
+      checkActive();
+      controlWait(word, 0, expected, ms);
+      checkActive();
+    },
+    namespaces: {
+      ...options.namespaces,
+      ...options.groupMember.namespaces,
+      ...options.graphics?.imports,
+      runtime_net: options.netImports,
+      runtime_proc: options.processImports,
+    },
+    trace: req.trace ? (line) => console.debug(`[wasi] ${line}`) : undefined,
+  });
 }

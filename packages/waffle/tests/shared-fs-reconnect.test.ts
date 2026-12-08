@@ -378,23 +378,19 @@ test("requestCancel queued between attach acknowledgement and first publication 
 
       const attachHeld = held.holdNextAttach();
       const second = guestOf(filesystem.connect(identity));
-      const realLoad = Atomics.load;
+      const origCheckAttach = Reflect.get(second, "checkAttachReady") as () => boolean;
+      const queueCancel = () => second.requestCancel();
       let cancelQueued = false;
       try {
         await hangCap(attachHeld, "reconnect attach intercepted");
-        Atomics.load = ((typedArray: Int32Array, index: number) => {
-          const value = realLoad(typedArray, index);
-          if (
-            !cancelQueued &&
-            typedArray.buffer === identity.sab &&
-            index === WORD_ATTACH_GENERATION &&
-            value === 2
-          ) {
+        Reflect.set(second, "checkAttachReady", () => {
+          const ready = origCheckAttach.call(second);
+          if (ready && !cancelQueued && Atomics.load(ctrl, WORD_ATTACH_GENERATION) === 2) {
             cancelQueued = true;
-            queueMicrotask(() => second.requestCancel());
+            queueMicrotask(queueCancel);
           }
-          return value;
-        }) as typeof Atomics.load;
+          return ready;
+        });
 
         const pendingLock = second.flock(waiter, "exclusive").then(
           () => ({ ok: true as const }),
@@ -420,7 +416,7 @@ test("requestCancel queued between attach acknowledgement and first publication 
           ),
         ).toBe(1);
       } finally {
-        Atomics.load = realLoad;
+        Reflect.set(second, "checkAttachReady", origCheckAttach);
         held.releaseAttach();
         second.close();
       }

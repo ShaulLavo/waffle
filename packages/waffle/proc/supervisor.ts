@@ -6,6 +6,7 @@ import {
   probeDirectoryJob,
   probeDirectoryLogicalPid,
   probeDirectoryProcess,
+  wakeDirectory,
   type DirectoryHandle,
 } from "./directory.js";
 import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
@@ -20,12 +21,9 @@ import { ProcessRetirement } from "./supervisor/retirement.js";
 import { controlLoad } from "./control.js";
 import {
   checkedSignalNumber,
-  defaultSignalTerminates,
   createSignalState,
   registerLocalSignalScope,
   registerSupervisorFatalPruner,
-  requestSignal,
-  stopsByDefault,
   terminateSignal,
 } from "./signals.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -45,10 +43,12 @@ import {
   allocateRecordSignals,
   buildRootRecord,
   checkAdmittedIdentity,
+  claimSupervisorDefaultSignal,
   commitStandaloneExecSignals,
   inheritSpawnDescriptors,
   isMissingRecordError,
   prepareReservedControls,
+  recordSupervisorSignal,
   resolveSpawnCommandPrograms,
   snapshot,
   spawnIdentity,
@@ -67,7 +67,6 @@ import {
 } from "./table.js";
 import {
   OutcomeCell,
-  claimOutcome,
   claimWaitEvent,
   hasWaitContEvent,
   hasWaitStopEvent,
@@ -1235,6 +1234,7 @@ export class ProcessSupervisor {
     const record = this.table.require(pid);
     if (record.revoked || !markStarted(record.outcome)) return false;
     record.state = "running";
+    if (record.observation.kind === "directory") wakeDirectory(record.observation.directory);
     this.retirement.notifyStart(pid);
     return true;
   }
@@ -1313,47 +1313,23 @@ export class ProcessSupervisor {
   private recordKill(record: ProcessRecord): void {
     this.recordSignal(record, Signal.SIGKILL);
   }
-  /** Direct SIGKILL, or non-owner fallback for standalone/Node records without a process owner. */
   private recordSignal(
     record: ProcessRecord,
     signal: number,
     localSignal = this.retirement.isLocalSignalScope(record),
   ): void {
-    if (record.result) return;
-    const delivery = requestSignal(record, signal, localSignal);
-    if (delivery.action === "default" || delivery.action === "handled")
-      record.signal = controlLoad(record.requestedSignal, 0);
-    if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
-      record.signal = Signal.SIGKILL;
+    recordSupervisorSignal(record, signal, localSignal);
   }
   /** Explicit guest default action. A random trap after a handled signal is not a signal exit. */
   defaultSignal(pid: number, signal?: number): void {
     const record = this.table.get(pid);
     if (!record || record.result) return;
-    const settled = readOutcome(record.outcome);
-    if (settled) {
-      this.retirement.finish(pid, settled);
-      return;
-    }
-    const sig = checkedSignalNumber(
-      signal ?? (record.signal || controlLoad(record.requestedSignal, 0)),
-    );
-    const killed = controlLoad(record.requestedSignal, 0) === Signal.SIGKILL;
-    if (!killed && stopsByDefault(sig)) {
-      throw new ProcessError(ProcessErrno.NOTSUP, "stop signals require a process owner");
-    }
-    if (!killed && !defaultSignalTerminates(sig)) return;
-    const winner = claimOutcome(
-      record.outcome,
-      {
-        kind: "signaled",
-        code: killed ? Signal.SIGKILL : sig,
-      },
-      undefined,
-      undefined,
+    const winner = claimSupervisorDefaultSignal(
+      record,
+      signal,
       this.retirement.isLocalSignalScope(record),
     );
-    this.retirement.finish(pid, winner);
+    if (winner) this.retirement.finish(pid, winner);
   }
   killJob(jobId: number, signal: number): void {
     const sig = checkedKillSignal(signal);

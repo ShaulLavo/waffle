@@ -35,7 +35,10 @@ export function ownerLaneTurns(owner: WorkerProcessOwner): OwnerLaneTurns {
   const existing = weakMapGet(ownerLanes, owner.lane);
   if (existing) return existing;
   const area = { lane: owner.lane, body: owner.body };
-  const created = { lane: new OwnerRequestLane(area, owner.doorbell), tail: Promise.resolve() };
+  const created = {
+    lane: new OwnerRequestLane(area, owner.doorbell, owner.kick),
+    tail: Promise.resolve(),
+  };
   weakMapSet(ownerLanes, owner.lane, created);
   return created;
 }

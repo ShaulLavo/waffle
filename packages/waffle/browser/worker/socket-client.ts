@@ -83,7 +83,15 @@ export interface SocketDescriptorGrant {
 
 export interface KernelSocketClientOptions {
   readonly connection: SocketLaneConnection;
+  /** Per-Worker 4-byte park word (defaults to `NET_WORD_PARK` inside `connection.lane`). */
+  readonly park?: Int32Array;
   checkActive(): void;
+  /** Non-blocking fatal check that never parks for job-stop during a live request (I10). */
+  checkFatal?(): void;
+  /** Non-blocking job-stop probe during a live request; triggers cancel before parking (I10). */
+  isJobStopped?(): boolean;
+  /** Parks while job-stopped after the live request has settled (I10). */
+  parkIfJobStopped?(): void;
   interruptPending(): boolean;
   /** Mask-aware `SIGPIPE` publisher invoked on `EPIPE` without `MSG_NOSIGNAL`. */
   raiseSigpipe(): void;
@@ -178,10 +186,14 @@ function totalChunkLength(chunks: readonly Uint8Array[]): number {
 export class KernelSocketClient {
   readonly park: Int32Array;
   readonly pollNotify: Int32Array;
+  private readonly lanePark: Int32Array;
   private readonly words: Int32Array;
   private readonly payload: Uint8Array;
   private readonly port: MessagePort;
   private readonly checkActive: () => void;
+  private readonly checkFatal: (() => void) | undefined;
+  private readonly isJobStopped: (() => boolean) | undefined;
+  private readonly parkIfJobStopped: (() => void) | undefined;
   private readonly interruptPending: () => boolean;
   private readonly raiseSigpipe: () => void;
   private readonly signalRestartPolicy: SignalRestartPolicy | undefined;
@@ -194,11 +206,15 @@ export class KernelSocketClient {
   constructor(options: KernelSocketClientOptions) {
     const sab = options.connection.lane;
     this.words = new Int32ArrayConstructor(sab, 0, NET_LANE_HEADER_BYTES / 4);
-    this.park = new Int32ArrayConstructor(sab, NET_WORD_PARK * 4, 1);
+    this.lanePark = new Int32ArrayConstructor(sab, NET_WORD_PARK * 4, 1);
+    this.park = options.park ?? this.lanePark;
     this.pollNotify = new Int32ArrayConstructor(sab, NET_WORD_POLL_NOTIFY * 4, 1);
     this.payload = new Uint8ArrayConstructor(sab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
     this.port = options.connection.port;
     this.checkActive = options.checkActive;
+    this.checkFatal = options.checkFatal;
+    this.isJobStopped = options.isJobStopped;
+    this.parkIfJobStopped = options.parkIfJobStopped;
     this.interruptPending = options.interruptPending;
     this.raiseSigpipe = options.raiseSigpipe;
     this.signalRestartPolicy = options.signalRestartPolicy;
@@ -574,69 +590,116 @@ export class KernelSocketClient {
     payload: Uint8Array | undefined,
     interruptible: boolean,
   ): RawReply {
-    this.checkActive();
-    if (this.disposed) return this.errorReply(EBADF);
-    const closedErrno = atomicsLoad(this.words, NET_WORD_CLOSED);
-    if (closedErrno !== 0) return this.errorReply(closedErrno);
-    const seq = this.nextSeq++;
-    const payloadLen = payload ? typedArrayLength(payload) : 0;
-    if (payload && payloadLen > 0) {
-      typedArraySet(this.payload, payload, 0);
+    for (;;) {
+      this.checkActive();
+      if (this.disposed) return this.errorReply(EBADF);
+      const closedErrno = atomicsLoad(this.words, NET_WORD_CLOSED);
+      if (closedErrno !== 0) return this.errorReply(closedErrno);
+      const seq = this.nextSeq++;
+      const payloadLen = payload ? typedArrayLength(payload) : 0;
+      if (payload && payloadLen > 0) {
+        typedArraySet(this.payload, payload, 0);
+      }
+      atomicsStore(this.words, NET_WORD_CANCEL, 0);
+      atomicsStore(this.words, NET_WORD_SEQ, seq);
+      atomicsStore(this.words, NET_WORD_OP, op);
+      atomicsStore(this.words, NET_WORD_FD, grant ? grant.kernelFd : -1);
+      atomicsStore(this.words, NET_WORD_DESC_ID, grant ? grant.descId : 0);
+      atomicsStore(this.words, NET_WORD_INCARNATION, grant ? grant.slotIncarnation : 0);
+      atomicsStore(this.words, NET_WORD_ARG0, arg0 | 0);
+      atomicsStore(this.words, NET_WORD_ARG1, arg1 | 0);
+      atomicsStore(this.words, NET_WORD_ARG2, arg2 | 0);
+      atomicsStore(this.words, NET_WORD_ARG3, arg3 | 0);
+      atomicsStore(this.words, NET_WORD_PAYLOAD_LEN, payloadLen);
+      atomicsStore(this.words, NET_WORD_STATE, NET_STATE_PENDING);
+      this.post({ type: "request", seq });
+      const waitWord = op === NetOp.POLL_READINESS ? this.lanePark : this.park;
+      const waited = this.waitReply(seq, interruptible, waitWord);
+      if (waited.stoppedByJob && waited.reply.kind !== NET_REPLY_DONE) {
+        this.parkIfJobStopped?.();
+        if (interruptible && this.interruptPending()) return waited.reply;
+        continue;
+      }
+      if (this.isJobStopped?.() === true) {
+        this.parkIfJobStopped?.();
+      }
+      return waited.reply;
     }
-    atomicsStore(this.words, NET_WORD_CANCEL, 0);
-    atomicsStore(this.words, NET_WORD_SEQ, seq);
-    atomicsStore(this.words, NET_WORD_OP, op);
-    atomicsStore(this.words, NET_WORD_FD, grant ? grant.kernelFd : -1);
-    atomicsStore(this.words, NET_WORD_DESC_ID, grant ? grant.descId : 0);
-    atomicsStore(this.words, NET_WORD_INCARNATION, grant ? grant.slotIncarnation : 0);
-    atomicsStore(this.words, NET_WORD_ARG0, arg0 | 0);
-    atomicsStore(this.words, NET_WORD_ARG1, arg1 | 0);
-    atomicsStore(this.words, NET_WORD_ARG2, arg2 | 0);
-    atomicsStore(this.words, NET_WORD_ARG3, arg3 | 0);
-    atomicsStore(this.words, NET_WORD_PAYLOAD_LEN, payloadLen);
-    atomicsStore(this.words, NET_WORD_STATE, NET_STATE_PENDING);
-    this.post({ type: "request", seq });
-    return this.waitReply(seq, interruptible);
   }
 
   /**
-   * Timer-free blocking wait on `NET_WORD_PARK` (word 0):
-   * samples `parkSeq` BEFORE checking state/signals/active, sends cancel-before-effect on handled
-   * signal while waiting until `STATE === DONE`, and uses zero 10 ms poll / backstop timers.
+   * Timer-free blocking wait on the Worker's park word:
+   * samples `parkSeq` BEFORE checking state/signals/fatal/stop, cancels before parking for
+   * job-stop (never parking with a live request on the router, I10), and uses zero 10 ms polls.
    */
-  private waitReply(seq: number, interruptible: boolean): RawReply {
+  private pollCancelTrigger(
+    seq: number,
+    interruptible: boolean,
+  ): {
+    readonly cancelled: boolean;
+    readonly stoppedByJob: boolean;
+    readonly hasFatal: boolean;
+    readonly fatalError: unknown;
+    readonly doneNow: boolean;
+  } {
+    let hasFatal = false;
+    let fatalError: unknown;
+    try {
+      if (this.checkFatal) this.checkFatal();
+      else if (!this.isJobStopped) this.checkActive();
+    } catch (error) {
+      fatalError = error;
+      hasFatal = true;
+    }
+    const stopped = !hasFatal && interruptible && this.isJobStopped?.() === true;
+    const interrupted = !hasFatal && interruptible && this.interruptPending();
+    if (!hasFatal && !stopped && !interrupted) {
+      return {
+        cancelled: false,
+        stoppedByJob: false,
+        hasFatal: false,
+        fatalError: undefined,
+        doneNow: false,
+      };
+    }
+    atomicsStore(this.words, NET_WORD_CANCEL, 1);
+    this.post({ type: "cancel", seq });
+    return {
+      cancelled: true,
+      stoppedByJob: stopped && !interrupted,
+      hasFatal,
+      fatalError,
+      doneNow: atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE,
+    };
+  }
+
+  private waitReply(
+    seq: number,
+    interruptible: boolean,
+    waitWord: Int32Array,
+  ): { readonly reply: RawReply; readonly stoppedByJob: boolean } {
     let cancelSent = false;
+    let stoppedByJob = false;
+    let fatalError: unknown;
+    let hasFatal = false;
     for (;;) {
-      const parkSeq = atomicsLoad(this.park, 0);
+      const parkSeq = atomicsLoad(waitWord, 0);
       if (atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE) break;
       const closedErrno = atomicsLoad(this.words, NET_WORD_CLOSED);
       if (closedErrno !== 0) {
         atomicsStore(this.words, NET_WORD_STATE, NET_STATE_IDLE);
-        return this.errorReply(closedErrno);
+        if (hasFatal) throw fatalError;
+        return { reply: this.errorReply(closedErrno), stoppedByJob: false };
       }
-      let fatalError: unknown;
-      let hasFatal = false;
-      try {
-        this.checkActive();
-      } catch (error) {
-        fatalError = error;
-        hasFatal = true;
-      }
-      if (hasFatal) {
-        if (!cancelSent) {
-          cancelSent = true;
-          atomicsStore(this.words, NET_WORD_CANCEL, 1);
-          this.post({ type: "cancel", seq });
-        }
-        throw fatalError;
-      }
-      if (interruptible && !cancelSent && this.interruptPending()) {
+      const trigger = cancelSent ? undefined : this.pollCancelTrigger(seq, interruptible);
+      if (trigger?.cancelled) {
         cancelSent = true;
-        atomicsStore(this.words, NET_WORD_CANCEL, 1);
-        this.post({ type: "cancel", seq });
-        if (atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE) break;
+        stoppedByJob = trigger.stoppedByJob;
+        hasFatal = trigger.hasFatal;
+        fatalError = trigger.fatalError;
+        if (trigger.doneNow) break;
       }
-      atomicsWait(this.park, 0, parkSeq);
+      atomicsWait(waitWord, 0, parkSeq);
     }
     const reply: RawReply = {
       kind: atomicsLoad(this.words, NET_WORD_REPLY_KIND),
@@ -648,7 +711,8 @@ export class KernelSocketClient {
       payloadLen: atomicsLoad(this.words, NET_WORD_REPLY_LEN),
     };
     atomicsStore(this.words, NET_WORD_STATE, NET_STATE_IDLE);
-    return reply;
+    if (hasFatal) throw fatalError;
+    return { reply, stoppedByJob };
   }
 }
 

@@ -172,7 +172,9 @@ async function run(
     network.close(listener);
     network.poll(0);
     set.setProcessSubscriptions([{ kind: 6, id: 1 }]);
-    check(!set.covered, "CHILD_START must remain uncovered");
+    check(set.covered, "CHILD_START must be covered via directory wake");
+    set.setProcessSubscriptions([{ kind: 3, id: 1 }]);
+    check(!set.covered, "shared-wake FS watch without watch-kick must remain uncovered");
     const fallbackStart = performance.now();
     set.wait(set.sample(), Infinity);
     check(performance.now() - fallbackStart < 250, "uncovered fallback parked indefinitely");

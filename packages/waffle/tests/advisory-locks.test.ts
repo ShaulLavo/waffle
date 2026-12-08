@@ -219,8 +219,12 @@ interface GuestWorkerHandle {
   terminate(): void;
 }
 
-async function launchLockWorker(connection: VfsConnection): Promise<GuestWorkerHandle> {
+async function launchLockWorker(
+  connection: VfsConnection,
+  park?: SharedArrayBuffer,
+): Promise<GuestWorkerHandle & { readonly wakeInterrupt: () => void }> {
   const interruptBuf = new SharedArrayBuffer(4);
+  const parkView = park ? new Int32Array(park, 0, 1) : undefined;
   const worker = new Worker(new URL("./fixtures/advisory-lock-worker.ts", import.meta.url).href, {
     type: "module",
   });
@@ -239,7 +243,10 @@ async function launchLockWorker(connection: VfsConnection): Promise<GuestWorkerH
     else entry.resolve(data.value);
   };
   worker.onerror = (event) => ready.reject(new Error(event.message));
-  worker.postMessage({ init: true, connection, interrupt: interruptBuf }, [connection.port]);
+  worker.postMessage(
+    { init: true, connection, interrupt: interruptBuf, ...(park ? { park } : {}) },
+    [connection.port],
+  );
   await ready.promise;
   const call = <T = unknown>(payload: Record<string, unknown>): Promise<T> => {
     const id = nextId++;
@@ -251,6 +258,11 @@ async function launchLockWorker(connection: VfsConnection): Promise<GuestWorkerH
   return {
     identity: connection,
     interrupt: new Int32Array(interruptBuf),
+    wakeInterrupt: () => {
+      if (!parkView) return;
+      Atomics.add(parkView, 0, 1);
+      Atomics.notify(parkView, 0);
+    },
     call,
     open: (path) => call<number>({ op: "open", path }),
     close: (fd) => call<number>({ op: "close", fd }),
@@ -279,8 +291,19 @@ async function createLockFixture() {
   const workers: GuestWorkerHandle[] = [];
   const clients: VfsRuntimeClient[] = [];
 
-  const spawnWorker = async (connection: VfsConnection = filesystem.fork()) => {
-    const handle = await launchLockWorker(connection);
+  const spawnWorker = async (connection?: VfsConnection) => {
+    let park: SharedArrayBuffer | undefined;
+    let conn = connection;
+    if (!conn) {
+      park = new SharedArrayBuffer(4);
+      conn = filesystem.connect(filesystem.createIdentity(), null, undefined, {
+        sab: park,
+        release() {},
+        unproven() {},
+        expose() {},
+      });
+    }
+    const handle = await launchLockWorker(conn, park);
     workers.push(handle);
     return handle;
   };
@@ -805,6 +828,7 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       const blocked = waiter.lock(wFd, F_SETLKW, F_WRLCK, 0, 0);
       await settle();
       Atomics.store(waiter.interrupt, 0, 2); // SIGINT pending
+      waiter.wakeInterrupt();
       expect(await blocked).toEqual({ errno: EINTR });
 
       // The cancelled wait left nothing queued: a later unlock grants no phantom lock.
@@ -819,6 +843,7 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       const blockedFlock = waiter.flock(wFd, LOCK_EX);
       await settle();
       Atomics.store(waiter.interrupt, 0, 2);
+      waiter.wakeInterrupt();
       expect(await blockedFlock).toBe(EINTR);
       Atomics.store(waiter.interrupt, 0, 0);
       expect(await holderWorker.flock(hFd, LOCK_UN)).toBe(0);

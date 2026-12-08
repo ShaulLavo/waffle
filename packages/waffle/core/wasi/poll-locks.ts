@@ -167,10 +167,21 @@ function writeWatch(
 }
 
 function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
-  if (!opts.checkActive && !opts.interruptPending && !opts.interrupt && !opts.wait)
+  if (
+    !opts.checkActive &&
+    !opts.checkFatal &&
+    !opts.isJobStopped &&
+    !opts.parkIfJobStopped &&
+    !opts.interruptPending &&
+    !opts.interrupt &&
+    !opts.wait
+  )
     return undefined;
   return {
     checkActive: opts.checkActive,
+    ...(opts.checkFatal ? { checkFatal: opts.checkFatal } : {}),
+    ...(opts.isJobStopped ? { isJobStopped: opts.isJobStopped } : {}),
+    ...(opts.parkIfJobStopped ? { parkIfJobStopped: opts.parkIfJobStopped } : {}),
     interruptPending: () =>
       opts.interruptPending?.() ??
       (opts.interrupt !== undefined && controlLoad(opts.interrupt, 0) !== 0),
@@ -358,9 +369,73 @@ function pollFdEvent(
   };
 }
 
+function isSharedSingleInt32(word?: ControlCells): word is Int32Array {
+  return (
+    word !== undefined &&
+    isInstance(word, Int32ArrayConstructor) &&
+    typedArrayLength(word) === 1 &&
+    isSharedBackingBuffer(typedArrayBuffer(word))
+  );
+}
+
+function sameSharedWord(first: ControlCells | undefined, second: Int32Array): boolean {
+  return (
+    isSharedSingleInt32(first) &&
+    typedArrayBuffer(first) === typedArrayBuffer(second) &&
+    typedArrayByteOffset(first) === typedArrayByteOffset(second)
+  );
+}
+
+function selectUnifiedPollWord(
+  state: WasiState,
+  subscriptions: readonly PollSub[],
+): Int32Array | undefined {
+  const dirWake = isSharedSingleInt32(state.opts.directoryWake)
+    ? state.opts.directoryWake
+    : undefined;
+  const park = isSharedSingleInt32(state.opts.park) ? state.opts.park : undefined;
+  if (!dirWake && !park) return undefined;
+  if (dirWake) {
+    for (let i = 0; i < subscriptions.length; i++) {
+      const resource = state.descriptors.get(subscriptions[i]!.fd)?.resource;
+      if (
+        resource &&
+        resource.kind !== "file" &&
+        resource.kind !== "directory" &&
+        sameSharedWord(resource.notification, dirWake)
+      ) {
+        return dirWake;
+      }
+    }
+  }
+  return park ?? dirWake;
+}
+
+function registerUnifiedPollWakes(
+  state: WasiState,
+  subscriptions: readonly PollSub[],
+  chosenWord: Int32Array,
+  unregister: (() => void)[],
+): boolean {
+  const seen = new MapConstructor<Stream, boolean>();
+  let hasUnregisteredAdapter = false;
+  for (let i = 0; i < subscriptions.length; i++) {
+    const resource = state.descriptors.get(subscriptions[i]!.fd)?.resource;
+    if (!resource || resource.kind === "file" || resource.kind === "directory") continue;
+    if (mapHas(seen, resource)) continue;
+    const shared = sameSharedWord(resource.notification, chosenWord);
+    const release = resource.registerWake?.(chosenWord);
+    if (release) arrayAppend(unregister, release);
+    const covered = shared || release !== undefined;
+    mapSet(seen, resource, covered);
+    if (!covered) hasUnregisteredAdapter = true;
+  }
+  return hasUnregisteredAdapter;
+}
+
 function observePollNotifications(
   state: WasiState,
-  subscriptions: readonly { userdata: bigint; type: number; fd: number }[],
+  subscriptions: readonly PollSub[],
 ): { notification?: ControlCells; observed: number; mixedSources: boolean } {
   let notification: ControlCells | undefined;
   let notificationBuffer: ArrayBufferLike | undefined;
@@ -368,15 +443,11 @@ function observePollNotifications(
   let observed = 0;
   let mixedSources = false;
   const observe = (word?: ControlCells) => {
-    if (!word || !isInstance(word, Int32ArrayConstructor)) {
+    if (!isSharedSingleInt32(word)) {
       mixedSources = true;
       return;
     }
     const wordBuffer = typedArrayBuffer(word);
-    if (!isSharedBackingBuffer(wordBuffer) || typedArrayLength(word) !== 1) {
-      mixedSources = true;
-      return;
-    }
     const wordOffset = typedArrayByteOffset(word);
     if (!notification) {
       notification = word;
@@ -387,8 +458,8 @@ function observePollNotifications(
     }
     if (notificationBuffer !== wordBuffer || notificationOffset !== wordOffset) mixedSources = true;
   };
-  for (const sub of subscriptions) {
-    const resource = state.descriptors.get(sub.fd)?.resource;
+  for (let i = 0; i < subscriptions.length; i++) {
+    const resource = state.descriptors.get(subscriptions[i]!.fd)?.resource;
     observe(
       resource && resource.kind !== "file" && resource.kind !== "directory"
         ? resource.notification
@@ -410,7 +481,7 @@ type PollEvent = {
 type PollClock = { userdata: bigint; deadline: bigint; clock: SupportedClock };
 type PollSub = { userdata: bigint; type: number; fd: number };
 
-function runPollOneoffLoop(
+function scanPollOneoff(
   state: WasiState,
   clocks: readonly PollClock[],
   subscriptions: readonly PollSub[],
@@ -418,40 +489,67 @@ function runPollOneoffLoop(
   watched: Stream[],
   watchedMap: Map<Stream, true>,
 ): number {
+  let waitMs = Infinity;
+  for (let i = 0; i < clocks.length; i++) {
+    const c = clocks[i]!;
+    const remaining = c.deadline - nowNs(c.clock);
+    if (remaining <= 0n) {
+      arrayAppend(ready, {
+        userdata: c.userdata,
+        type: EVENTTYPE_CLOCK,
+        error: SUCCESS,
+        nbytes: 0n,
+        flags: 0,
+      });
+      continue;
+    }
+    waitMs = Math.min(waitMs, Number(remaining) / 1e6);
+  }
+  for (let i = 0; i < subscriptions.length; i++) {
+    const event = pollFdEvent(state, subscriptions[i]!, watched, watchedMap);
+    if (event) arrayAppend(ready, event);
+  }
+  return waitMs;
+}
+
+function runPollOneoffLoop(
+  state: WasiState,
+  clocks: readonly PollClock[],
+  subscriptions: readonly PollSub[],
+  ready: PollEvent[],
+  watched: Stream[],
+  watchedMap: Map<Stream, true>,
+  chosenWord: Int32Array | undefined,
+  hasUnregisteredAdapter: boolean,
+): number {
   for (;;) {
     // Snapshot before checking readiness. A publisher racing the scan makes wait return
     // not-equal instead of sleeping after its only notification has already happened.
-    const { notification, observed, mixedSources } = observePollNotifications(state, subscriptions);
+    const observedState = chosenWord
+      ? {
+          notification: chosenWord as ControlCells,
+          observed: controlLoad(chosenWord, 0),
+          mixedSources: hasUnregisteredAdapter,
+        }
+      : observePollNotifications(state, subscriptions);
     state.opts.checkActive?.();
     if (isInterruptPending(state.opts)) return EINTR;
-    let waitMs = Infinity;
-    for (const c of clocks) {
-      const remaining = c.deadline - nowNs(c.clock);
-      if (remaining <= 0n) {
-        ready.push({
-          userdata: c.userdata,
-          type: EVENTTYPE_CLOCK,
-          error: SUCCESS,
-          nbytes: 0n,
-          flags: 0,
-        });
-        continue;
-      }
-      waitMs = Math.min(waitMs, Number(remaining) / 1e6);
-    }
-    for (const sub of subscriptions) {
-      const event = pollFdEvent(state, sub, watched, watchedMap);
-      if (event) ready.push(event);
-    }
+    let waitMs = scanPollOneoff(state, clocks, subscriptions, ready, watched, watchedMap);
     if (ready.length > 0) return SUCCESS;
     state.opts.checkActive?.();
     if (isInterruptPending(state.opts)) return EINTR;
-    // Advisory signal hints can repeat the same value after the readiness scan, losing
-    // a notify before wait. Bound rescans for those as well as independent sources.
-    if (mixedSources || state.opts.interruptPending) waitMs = Math.min(waitMs, 10);
-    if (notification) {
-      if (state.opts.wait) state.opts.wait(notification, observed, waitMs);
-      else controlWait(notification, 0, observed, waitMs);
+    if (chosenWord) {
+      if (hasUnregisteredAdapter) waitMs = Math.min(waitMs, 10);
+      if (state.opts.wait) state.opts.wait(chosenWord, observedState.observed, waitMs);
+      else controlWait(chosenWord, 0, observedState.observed, waitMs);
+      continue;
+    }
+    // Legacy single-word mode without unified park/directoryWake: bound rescans only for mixed/unregistered sources.
+    if (observedState.mixedSources) waitMs = Math.min(waitMs, 10);
+    if (observedState.notification) {
+      if (state.opts.wait)
+        state.opts.wait(observedState.notification, observedState.observed, waitMs);
+      else controlWait(observedState.notification, 0, observedState.observed, waitMs);
       continue;
     }
     state.opts.sleep(subscriptions.length > 0 ? Math.min(waitMs, 10) : waitMs);
@@ -478,22 +576,37 @@ export function pollOneoff(
     if (type === EVENTTYPE_CLOCK) {
       const clock = view.getUint32(sub + 16, true);
       if (!isSupportedClock(clock)) {
-        ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
+        arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
         continue;
       }
       const timeout = view.getBigUint64(sub + 24, true);
       const abs = (view.getUint16(sub + 40, true) & SUBCLOCK_ABSTIME) !== 0;
-      clocks.push({ userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout });
+      arrayAppend(clocks, { userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout });
     } else if (type === EVENTTYPE_FD_READ || type === 2) {
-      subscriptions.push({ userdata, type, fd: view.getUint32(sub + 16, true) });
-    } else ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
+      arrayAppend(subscriptions, { userdata, type, fd: view.getUint32(sub + 16, true) });
+    } else arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
   }
   const watched: Stream[] = [];
   const watchedMap = new MapConstructor<Stream, true>();
+  const unregister: (() => void)[] = [];
+  const chosenWord = selectUnifiedPollWord(state, subscriptions);
   let loopResult = SUCCESS;
   try {
-    loopResult = runPollOneoffLoop(state, clocks, subscriptions, ready, watched, watchedMap);
+    const hasUnregisteredAdapter = chosenWord
+      ? registerUnifiedPollWakes(state, subscriptions, chosenWord, unregister)
+      : false;
+    loopResult = runPollOneoffLoop(
+      state,
+      clocks,
+      subscriptions,
+      ready,
+      watched,
+      watchedMap,
+      chosenWord,
+      hasUnregisteredAdapter,
+    );
   } finally {
+    for (let i = unregister.length - 1; i >= 0; i--) unregister[i]!();
     for (let i = 0; i < watched.length; i++) watched[i]!.unwatchReadiness?.();
   }
   if (loopResult !== SUCCESS) return loopResult;

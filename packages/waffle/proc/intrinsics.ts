@@ -40,7 +40,9 @@ export {
 export {
   MessageChannelConstructor,
   cloneStructured,
+  postCoalescedPortKick,
   postPortMessage,
+  setPortMessageHandler,
   closePort,
   atomicsOr,
   atomicsWaitAsync,
@@ -100,6 +102,8 @@ export {
   unlistenAbort,
   observeRejectedPromise,
   afterNativePromise,
+  createDeferredVoid,
+  raceNativePromises,
   afterMicrotask,
   sharedArrayBufferMaxByteLength,
   sharedArrayBufferGrow,

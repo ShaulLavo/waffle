@@ -7,6 +7,7 @@ import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/wo
 import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
+import type { ThreadParkManager } from "./thread-park.js";
 
 export interface StagedExecResult {
   readonly resources: unknown[];
@@ -38,6 +39,10 @@ export class ExecStaging {
     private readonly pipes: WorkerPipeBroker,
     private readonly descriptors: Pick<DescriptorTransport, "discard">,
     private readonly tty?: ExecTtyStaging,
+    private readonly parks?: Pick<
+      ThreadParkManager,
+      "allocate" | "stageForLane" | "forgetStagedLane"
+    >,
   ) {}
 
   /** Returns the successor's descriptor tokens (and retained cwd for exact exec). */
@@ -60,18 +65,21 @@ export class ExecStaging {
       }
     }
     const hasIncarnations = keptIncarnations.some((inc) => inc !== 0);
+    const park = this.parks?.allocate(transport.pid);
     const staged = await this.filesystem
       .stageSuccessor(
         filesystemIdentity(source),
         kept,
         transport.exactDescriptors ? undefined : transport.cwd,
         hasIncarnations ? keptIncarnations : undefined,
+        park?.vfsHold(),
       )
       .catch((error: unknown) => {
         if (!(error instanceof RollbackError)) throw error;
         this.failedRollbacks.set(transport, error.cleanup);
         throw error.refusal;
       });
+    if (park) this.parks?.stageForLane(staged.identity.laneId, park);
     const tokens: unknown[] = [];
     let stagedCwd: string | null | undefined;
     const retainedTransfers: number[] = [];
@@ -90,6 +98,7 @@ export class ExecStaging {
       if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
     } catch (error) {
       this.release(tokens);
+      this.parks?.forgetStagedLane(staged.identity.laneId);
       await staged.rollback().catch((cleanup: unknown) => {
         this.failedRollbacks.set(transport, cleanup);
       });
@@ -152,6 +161,7 @@ export class ExecStaging {
     if (transfers) {
       for (const id of transfers) this.tty?.releaseTransfer(id);
     }
+    if (staged) this.parks?.forgetStagedLane(staged.identity.laneId);
     if (failed !== undefined) throw failed;
     await staged?.rollback();
   }

@@ -158,8 +158,8 @@ async function fixture(
       return owner;
     },
     filesystem: spawnableFilesystem({
-      connect(identity) {
-        const connection = connectTestVfsIdentity(identity);
+      connect(identity, _headroom, _operations, park) {
+        const connection = connectTestVfsIdentity(identity, "tmpfs", undefined, park?.sab);
         connections.push(connection);
         return connection.client;
       },
@@ -455,14 +455,15 @@ test("bounded declarations run the real guest and keep its reservation until phy
     await until(
       () => f.broker.workerMemory().length === 0 && onlyAdoptedRootLane(f.broker, f.root.pid),
     );
-    // The physical stop also returns the process's control grant state and its request area
-    // (the lane and the body region charged at its maximum), which went only to its stopped
-    // Workers.
+    // The physical stop also returns the process's control grant state, 4-byte park word, and its
+    // request area (the lane and the body region charged at its maximum), which went only to its
+    // stopped Workers.
     expect(reservations.snapshot().reservedBytes).toBe(
       before -
         8 * 65_536 -
         64 * 1024 * 1024 -
         CONTROL_GRANT_STATE_BYTES -
+        4 -
         OWNER_LANE_BYTES -
         OWNER_BODY_MAX_BYTES +
         reservations.snapshot().debtBytes,

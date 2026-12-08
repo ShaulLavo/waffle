@@ -55,6 +55,8 @@ export interface Stream {
   unwatchReadiness?(): void;
   /** Shared sequence incremented and notified after readiness changes. */
   readonly notification?: Int32Array;
+  /** Optional shared wake registration for poll loops waiting on a different word (e.g. directory wake or thread park). */
+  registerWake?(wake: Int32Array): (() => void) | void;
   recv?(chunks: readonly Uint8Array[], waitall: boolean): number;
   shutdown?(how: number): number;
   /** Listener-only operation. Returns a new owned socket or negative WASI errno. */

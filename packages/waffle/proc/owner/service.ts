@@ -7,14 +7,13 @@ import type { CallerContext } from "../../vfs/types.js";
 import { controlLoad } from "../control.js";
 import { directoryState, wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
-import { claimOutcome, readOutcome } from "../outcome.js";
-import { failures } from "../start-errno.js";
+import { readOutcome } from "../outcome.js";
 import {
   attachPipePublicationRegistry,
   type PipePublicationRegistryHandle,
   type PipeSharedHandle,
 } from "../pipes.js";
-import { SIGNAL_BLOCKED, SignalDisposition, signalPending } from "../signals.js";
+import { SIGNAL_BLOCKED, SignalDisposition, signalPending, wakeParkWord } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
   HOST_TTY_CALLER,
@@ -46,6 +45,7 @@ import { OwnerPipeDirectory } from "./pipe-directory.js";
 import { NamedPipeFence, OwnerFaulted, namedPipeIds } from "./pipe-fence.js";
 import {
   addImagePark,
+  adoptImageTtyTransfers,
   checkSignalCaller,
   clearImagePark,
   encodeSignalMaskReply,
@@ -84,6 +84,7 @@ import {
 import {
   addLogicalMember,
   createLogicalStopStore,
+  createTtyParkContext,
   isLogicalProcessStopped,
   isOrphanedProcessGroupLive,
   reconcilePendingLogicalStops,
@@ -91,6 +92,7 @@ import {
   serveGuestDefaultStop,
   serveGuestSignalDisposition,
   serveGuestSignalMask,
+  wakeRootTtyWaiters,
 } from "./stop.js";
 
 /** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
@@ -103,8 +105,15 @@ export type OwnerControlMessage =
   | HoldWorkerLifetime
   /** The owner's doorbell: every image bumps it after publishing on its lane. Sent first. */
   | { readonly type: "doorbell"; readonly doorbell: SharedArrayBuffer }
-  /** The owner's authority lane on the VFS kernel, and the kernel epoch it serves. */
-  | { readonly type: "kernel"; readonly lane: SharedArrayBuffer; readonly epoch: number }
+  /** The owner's authority lane on the VFS kernel, its epoch, and its coalesced kick port. */
+  | {
+      readonly type: "kernel";
+      readonly lane: SharedArrayBuffer;
+      readonly epoch: number;
+      readonly port?: MessagePort;
+    }
+  /** The page observed VFS owner loss: wake any parked authority reply without waiting for backstop. */
+  | { readonly type: "vfs-owner-lost" }
   /** The kernel Worker is stopped: no record the lane cloned is live any more. */
   | { readonly type: "kernel-stopped" }
   | {
@@ -200,8 +209,10 @@ export type OwnerControlMessage =
       readonly body: SharedArrayBuffer;
       /** TTY transfer holds inherited by this image; adopted atomically at registration. */
       readonly ttyTransfers?: readonly number[];
-      /** Optional socket lane SAB whose word 0 (`NET_WORD_PARK`) wakes on owner signals/retirement. */
+      /** Per-Worker 4-byte park word woken on signals, completions, TTY updates, and retirement. */
       readonly parkLane?: SharedArrayBuffer;
+      /** Per-image coalesced doorbell kick port (`OWNER_DOORBELL_KICK_ARMED`). */
+      readonly kickPort?: MessagePort;
     }
   | { readonly type: "retire-image"; readonly key: number }
   /** Positive physical-stop proof for a guest image (or irrevocable pre-launch rollback). */
@@ -388,8 +399,8 @@ export class ProcessOwnerService {
   private readonly fence: NamedPipeFence;
   private kernel?: LaneKernel;
   private doorbell?: OwnerDoorbell;
-  /** One backstop tick for the owner's doorbell and kernel reply waits. */
-  private readonly tick = new WakeTick(OWNER_RECHECK_MS);
+  /** One backstop tick for the owner's doorbell and kernel reply waits (`null` disables it for tests). */
+  private readonly tick: WakeTick | null;
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
   private kernelStopped = false;
   private faulted = false;
@@ -399,7 +410,9 @@ export class ProcessOwnerService {
     private readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void,
     private readonly kernelBarrier?: (step: KernelLaneStep) => Promise<void> | void,
     fenceRecheckMs?: number,
+    tickMs: number | null = OWNER_RECHECK_MS,
   ) {
+    this.tick = tickMs === null ? null : new WakeTick(tickMs);
     this.fence = new NamedPipeFence({
       received: (key) => this.received.get(key),
       faulted: () => this.faulted,
@@ -415,7 +428,7 @@ export class ProcessOwnerService {
   /** The realm is ending (a test's in-process owner): stop scanning lanes. */
   stop(): void {
     this.doorbell?.stop();
-    this.tick.stop();
+    this.tick?.stop();
     this.releaseAllSignalAcks();
     this.forkFence.releaseAll();
   }
@@ -436,8 +449,17 @@ export class ProcessOwnerService {
         );
         return;
       case "kernel":
-        this.kernel = new LaneKernel(message.lane, message.epoch, this.kernelBarrier, this.tick);
+        this.kernel = new LaneKernel(
+          message.lane,
+          message.epoch,
+          this.kernelBarrier,
+          this.tick,
+          message.port,
+        );
         if (this.kernelStopped) this.releaseKernel(this.kernel);
+        return;
+      case "vfs-owner-lost":
+        this.kernel?.notifyOwnerLost();
         return;
       case "kernel-stopped":
         this.kernelStopped = true;
@@ -481,6 +503,7 @@ export class ProcessOwnerService {
           isCallerInterrupted: (caller) => this.isCallerSignalPending(caller),
           allocateTransferId: () => this.nextTtyTransferId++,
           resolveCaller: (imageKey) => this.resolveLiveTtyCaller(imageKey),
+          onSlotNotify: () => wakeRootTtyWaiters(this.roots.get(message.key)),
         });
         const root: OwnerRoot = {
           key: message.key,
@@ -601,7 +624,10 @@ export class ProcessOwnerService {
 
   private register(message: Extract<OwnerControlMessage, { type: "image" }>): void {
     const root = this.roots.get(message.root);
-    if (!root || !this.doorbell) return;
+    if (!root || !this.doorbell) {
+      message.kickPort?.close();
+      return;
+    }
     const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
     const park =
       message.parkLane && message.parkLane.byteLength >= 4
@@ -624,7 +650,8 @@ export class ProcessOwnerService {
       retired: false,
     };
     if (park) addImagePark(root, message.pid, park);
-    if (message.ttyTransfers && !this.adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
+    if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
+      message.kickPort?.close();
       return;
     }
     this.images.set(message.key, image);
@@ -645,44 +672,7 @@ export class ProcessOwnerService {
       /* Row already collected before registration arrived. */
     }
     // The image may have published before its registration arrived: adding it scans it.
-    this.doorbell.add(message.key, lane);
-  }
-
-  private adoptImageTtyTransfers(
-    root: OwnerRoot,
-    image: OwnerImage,
-    transferIds: readonly number[],
-  ): boolean {
-    try {
-      for (const transferId of transferIds) root.ttys.adoptTransfer(image.key, transferId);
-      return true;
-    } catch {
-      root.ttys.retireImage(image.key);
-      for (const transferId of transferIds) root.ttys.releaseTransfer(transferId);
-      this.failRejectedImage(image);
-      return false;
-    }
-  }
-
-  private failRejectedImage(image: OwnerImage): void {
-    image.retired = true;
-    clearImagePark(image, true);
-    try {
-      const outcome = directoryState(image.handle).signals.outcome;
-      try {
-        claimOutcome(
-          outcome,
-          { kind: "start-failed", code: failures.EIO.code },
-          undefined,
-          "TTY transfer adoption failed",
-        );
-      } catch {
-        claimOutcome(outcome, { kind: "signaled", code: Signal.SIGKILL });
-      }
-      wakeDirectory(image.handle.directory);
-    } catch {
-      /* Process row already collected or invalid. */
-    }
+    this.doorbell.add(message.key, lane, message.kickPort);
   }
 
   private onDoorbellWake(): void {
@@ -1080,6 +1070,7 @@ export class ProcessOwnerService {
       clearImagePark(image, true);
     }
     this.doorbell?.delete(key);
+    this.doorbell?.rescan();
     // Ends the image's claimed fences: their sequence state goes with the image.
     this.received.delete(key);
     this.fence.changed();
@@ -1333,6 +1324,7 @@ export class ProcessOwnerService {
       return;
     lane.complete(id, result, isTtyOp ? (replyPayload ?? EMPTY_TTY_REPLY) : replyPayload);
     wakeDirectory(image.handle.directory);
+    if (image.park) wakeParkWord(image.park);
   }
 
   private isImageCurrent(image: OwnerImage): boolean {
@@ -1421,20 +1413,13 @@ export class ProcessOwnerService {
   }
 
   private ttyParkContext(image: OwnerImage, lane: OwnerLaneView, id: number): TtyParkContext {
-    return {
-      onPark: () => {
-        lane.park(id);
-        // Wake the waiting guest so a signal that raced CLAIMED retries cancellation on PARKED.
-        wakeDirectory(image.handle.directory);
-      },
-      isCancelled: () => this.faulted || !this.isImageCurrent(image) || !lane.isParked(id),
-      tryClaim: () => !this.faulted && this.isImageCurrent(image) && lane.claimParked(id),
-      complete: (result, payload) => {
-        if (this.faulted) return;
-        lane.complete(id, result, payload ?? EMPTY_TTY_REPLY);
-        wakeDirectory(image.handle.directory);
-      },
-    };
+    return createTtyParkContext(
+      image,
+      lane,
+      id,
+      () => this.isImageCurrent(image),
+      () => this.faulted,
+    );
   }
 
   private async claimedGroupChange(
@@ -1615,7 +1600,7 @@ export class ProcessOwnerService {
     if (this.faulted) return;
     this.faulted = true;
     this.doorbell?.stop();
-    this.tick.stop();
+    this.tick?.stop();
     this.fence.changed();
     this.releaseAllSignalAcks();
     this.forkFence.releaseAll();

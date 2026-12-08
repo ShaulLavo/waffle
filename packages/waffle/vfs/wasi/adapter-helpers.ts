@@ -19,7 +19,7 @@ import {
   type WatchDrainResult,
   type WatchFileSystem,
 } from "../../core/filesystem.js";
-import { atomicsLoad } from "../../proc/intrinsics/core.js";
+import { atomicsLoad, atomicsStore } from "../../proc/intrinsics/core.js";
 import {
   RIGHTS_ALL,
   RIGHTS_SET_MODE,
@@ -85,6 +85,7 @@ import {
   WORD_OWNER_EPOCH,
   WORD_STATE,
   WORD_WATCH_CELLS_BASE,
+  WORD_WATCH_KICK_ARMED,
 } from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
 import {
@@ -696,6 +697,12 @@ export function createVfsWatchAdapter(
       if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
       const entries = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchEntry[];
       return { more: reply.res === 1n, entries: entries.map(drainEntry) };
+    },
+    armWatchKick: () => {
+      atomicsStore(ctrl, WORD_WATCH_KICK_ARMED, 1);
+      return () => {
+        atomicsStore(ctrl, WORD_WATCH_KICK_ARMED, 0);
+      };
     },
     close: (id) => {
       client.invokeSync(VfsOpcode.WATCH_CLOSE, 0, BigInt(id), 0n, 0n);

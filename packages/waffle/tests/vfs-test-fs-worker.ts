@@ -27,6 +27,7 @@ type WorkerMsg =
       readonly slotTable?: SharedArrayBuffer;
       readonly ttyTable?: SharedArrayBuffer;
       readonly cwd?: string;
+      readonly park?: SharedArrayBuffer;
       readonly port: MessagePort;
     }
   | {
@@ -37,6 +38,7 @@ type WorkerMsg =
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
       readonly cwd?: string;
+      readonly park?: SharedArrayBuffer;
       readonly port: MessagePort;
     }
   | {
@@ -49,6 +51,7 @@ type WorkerMsg =
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
       readonly cwd?: string;
+      readonly park?: SharedArrayBuffer;
       readonly port: MessagePort;
       readonly reply: MessagePort;
     }
@@ -112,6 +115,7 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
     dispatcher.attachLane(admitted.view, msg.port, {
       caller: { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 },
       ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
+      ...(msg.park ? { park: msg.park } : {}),
     });
   })();
   instances.set(msg.instanceId, { dispatcher, supervisor, processTable, ready });
@@ -147,6 +151,7 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
     dispatcher.attachLane(admitted.view, msg.port, {
       caller: proc.caller,
       ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
+      ...(msg.park ? { park: msg.park } : {}),
     });
     proc.pendingPort = undefined;
     msg.reply.postMessage({ kernelFds, ...(stagedCwd !== undefined ? { stagedCwd } : {}) });
@@ -184,6 +189,7 @@ async function attachLane(msg: Extract<WorkerMsg, { type: "attach-lane" }>): Pro
   existing.dispatcher.attachLane(admitted.view, msg.port, {
     caller,
     ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
+    ...(msg.park ? { park: msg.park } : {}),
   });
 }
 

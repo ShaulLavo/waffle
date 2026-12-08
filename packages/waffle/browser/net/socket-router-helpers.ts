@@ -121,6 +121,8 @@ export interface AttachSocketLaneOptions {
   readonly slotTable: SharedArrayBuffer;
   readonly lane: SharedArrayBuffer;
   readonly port: MessagePort;
+  /** Per-Worker 4-byte park word SAB (defaults to `NET_WORD_PARK` inside `lane` when omitted). */
+  readonly park?: SharedArrayBuffer;
   readonly imageKey?: number;
   readonly connect?: NetConnect;
 }

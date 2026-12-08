@@ -799,7 +799,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
 
   test("OwnerRequestLane PARKED cancel winning (EINTR + no queue mutation + lane reuse) and losing (returns completed reply)", () => {
     const area = allocateOwnerRequestArea();
-    const doorbell = new SharedArrayBuffer(4);
+    const doorbell = new SharedArrayBuffer(8);
     const fault = new SharedArrayBuffer(4);
     const guest = new OwnerRequestLane(area, doorbell);
     const owner = new OwnerLaneView(area);
@@ -877,7 +877,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         if (message.type === "fault") errors.push(new Error(message.message));
       },
     });
-    const doorbell = new SharedArrayBuffer(4);
+    const doorbell = new SharedArrayBuffer(8);
     const root = createWorkerProcessTransport({ capacity: 4 });
     const registry = new PipePublicationRegistry({ processCapacity: 4, cellsPerProcess: 4 });
     const ttyTable = allocateTtyTable();
@@ -1300,7 +1300,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     // Also prove CLAIMED -> PARKED signal race: first cancel sees CLAIMED (returns false),
     // owner transitions CLAIMED -> PARKED and bumps wake, second iteration cancels PARKED -> EINTR!
     const raceArea = allocateOwnerRequestArea();
-    const raceDoorbell = new SharedArrayBuffer(4);
+    const raceDoorbell = new SharedArrayBuffer(8);
     const raceFault = new SharedArrayBuffer(4);
     const raceGuest = new OwnerRequestLane(raceArea, raceDoorbell);
     const raceOwner = new OwnerLaneView(raceArea);
@@ -1459,7 +1459,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
 
     // 2. ProcessOwnerService: stale imageAdmission rejected on TTY ops + invalid transfer fails image outcome
     const service = new ProcessOwnerService({ postMessage() {} });
-    const doorbell = new SharedArrayBuffer(4);
+    const doorbell = new SharedArrayBuffer(8);
     const root = createWorkerProcessTransport({ capacity: 4 });
     const registry = new PipePublicationRegistry({ processCapacity: 4, cellsPerProcess: 4 });
     const ttyTable = allocateTtyTable();

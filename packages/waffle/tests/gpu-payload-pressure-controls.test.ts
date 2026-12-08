@@ -67,7 +67,7 @@ function ledger(live: number, debt: number) {
       Array.from({ length: debt }, () => ({
         label: "guest-control",
         state: "debt",
-        shape: { length: 5505220 },
+        shape: { length: 5505216 },
       })),
     ),
   };

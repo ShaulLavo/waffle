@@ -368,7 +368,7 @@ export function assertControlAccounting(snapshot: {
     !controls.some(
       (holder) =>
         holder.shape.kind === "fixed-buffer" &&
-        holder.shape.length === 4 * 1024 * 1024 + 256 * 1024 + 196 + gpuPayloadLayout.byteLength,
+        holder.shape.length === 4 * 1024 * 1024 + 256 * 1024 + 192 + gpuPayloadLayout.byteLength,
     )
   )
     throw new Error(`GPU fixed backing charge missing: ${JSON.stringify(controls)}`);

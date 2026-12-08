@@ -188,6 +188,11 @@ export class CommandStdio {
     }
   }
 
+  /** Wake any parked async VFS request when the Page observes VFS owner loss. */
+  notifyOwnerLost(): void {
+    this.guest?.notifyOwnerLost();
+  }
+
   async settle(): Promise<void> {
     while (this.pending.size) await Promise.allSettled(Array.from(this.pending));
     this.guest?.close();

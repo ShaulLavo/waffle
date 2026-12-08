@@ -21,6 +21,7 @@ export interface CommandCapabilities {
   readonly processes: ProcessQuery;
   readonly signals: DelegatedSignals | null;
   readonly connectFilesystem?: () => FilesystemConnection;
+  readonly onOwnerLost?: (listener: () => void) => () => void;
 }
 
 export function runCommand(
@@ -60,6 +61,7 @@ export function runCommand(
     leave?.();
     throw error;
   }
+  const unsubOwnerLost = capabilities.onOwnerLost?.(() => stdio.notifyOwnerLost());
   let stopping: Promise<void> | undefined;
   const task = execute(context, capabilities, stdio, abort.signal);
   const watching = watchSignals(context, abort.signal);
@@ -79,6 +81,7 @@ export function runCommand(
     await task;
     await watching;
     await stdio.settle();
+    unsubOwnerLost?.();
     unregister();
     leave?.();
   }

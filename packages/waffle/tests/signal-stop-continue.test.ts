@@ -101,7 +101,7 @@ function setupDirectOwner() {
   const launches = new Map<number, WorkerProcessTransport>();
   const notices: Extract<OwnerPageMessage, { type: "signal-notice" }>[] = [];
   const errors: unknown[] = [];
-  const doorbell = new SharedArrayBuffer(4);
+  const doorbell = new SharedArrayBuffer(8);
   const fault = new SharedArrayBuffer(4);
   const root = createWorkerProcessTransport({ capacity: 32 });
   const registry = new PipePublicationRegistry({ processCapacity: 32, cellsPerProcess: 4 });

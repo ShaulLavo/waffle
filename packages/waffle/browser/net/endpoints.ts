@@ -134,9 +134,20 @@ interface WaitingOnListener {
   cancel(notifyOutcome: BacklogWaitOutcome | undefined): void;
 }
 
+type ConnectAttemptOutcome =
+  | { readonly kind: "pending" }
+  | { readonly kind: "connected" }
+  | { readonly kind: "failed"; readonly errno: number }
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "retired" };
+
+export interface ConnectAttempt {
+  outcome: ConnectAttemptOutcome;
+}
+
 export type ConnectResult =
   | { readonly kind: "connected" }
-  | { readonly kind: "pending" }
+  | { readonly kind: "pending"; readonly attempt: ConnectAttempt }
   | { readonly kind: "backlog-full"; readonly listener: PathListener }
   | { readonly kind: "error"; readonly errno: number };
 
@@ -357,6 +368,7 @@ export class KernelSocketEndpoint {
   private readonly observers = new Set<() => void>();
   private transport: ActiveTransport | undefined;
   private outboundAttemptGen = 0;
+  private activeConnectAttempt: ConnectAttempt | undefined;
   private registration: ListenerRegistration | undefined;
   private soError = 0;
   private backlogLimit = 0;
@@ -622,12 +634,17 @@ export class KernelSocketEndpoint {
   }
 
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
-  createOutboundSink(shouldAbortConnect?: () => boolean): OutboundSink {
+  createOutboundSink(shouldAbortConnect?: () => boolean): {
+    readonly sink: OutboundSink;
+    readonly attempt: ConnectAttempt;
+  } {
     const attemptGen = ++this.outboundAttemptGen;
+    const attempt: ConnectAttempt = { outcome: { kind: "pending" } };
+    this.activeConnectAttempt = attempt;
     let pendingLocal: PeerAddr | undefined;
     let pendingPeer: PeerAddr | undefined;
     const stale = () => attemptGen !== this.outboundAttemptGen;
-    return {
+    const sink: OutboundSink = {
       open: (local, peer) => {
         if (stale() || this.fdsClosed || this.state !== "connecting") return;
         if (shouldAbortConnect?.()) {
@@ -650,6 +667,9 @@ export class KernelSocketEndpoint {
           this.peerAddr = peerAddrToKernel(this.domain, pendingPeer);
         }
         this.state = "connected";
+        if (attempt.outcome.kind === "pending") {
+          attempt.outcome = { kind: "connected" };
+        }
         this.notifyChange();
       },
       data: (bytes) => {
@@ -677,18 +697,26 @@ export class KernelSocketEndpoint {
         if (this.state === "connecting") {
           this.state = this.registration ? "bound" : "unbound";
           this.transport = undefined;
+          if (attempt.outcome.kind === "pending") {
+            attempt.outcome = { kind: "failed", errno };
+          }
         } else {
           this.peerReset = true;
         }
         this.notifyChange();
       },
     };
+    return { sink, attempt };
   }
 
   /** Abort and disarm an in-flight blocking outbound connect attempt (I10 cancel-before-effect). */
   abortPendingConnect(): void {
     if (this.state !== "connecting") return;
     this.outboundAttemptGen++;
+    if (this.activeConnectAttempt?.outcome.kind === "pending") {
+      this.activeConnectAttempt.outcome = { kind: "cancelled" };
+    }
+    this.activeConnectAttempt = undefined;
     const active = this.transport;
     this.transport = undefined;
     this.state = this.registration ? "bound" : "unbound";
@@ -895,6 +923,10 @@ export class KernelSocketEndpoint {
     if (this.fdsClosed) return;
     this.fdsClosed = true;
     this.state = "closed";
+    if (this.activeConnectAttempt?.outcome.kind === "pending") {
+      this.activeConnectAttempt.outcome = { kind: "retired" };
+    }
+    this.activeConnectAttempt = undefined;
     this.cancelWaitingOnListener(true);
     this.unregisterListener(namespace);
     this.backlogQueue.close();
@@ -1202,15 +1234,12 @@ export class KernelSocketTable {
     // External NetConnect has no source-bind contract; refuse bound outbound connects honestly
     // instead of reporting a local address/port the connector cannot honor.
     if (sourceLocal) return { kind: "error", errno: EADDRNOTAVAIL };
-    const outbound = new OutboundSocket(
-      { host: addr.address, port: addr.port },
-      endpoint.createOutboundSink(shouldAbortConnect),
-      () => {},
-    );
+    const { sink, attempt } = endpoint.createOutboundSink(shouldAbortConnect);
+    const outbound = new OutboundSocket({ host: addr.address, port: addr.port }, sink, () => {});
     endpoint.setTransport({ kind: "outbound", socket: outbound });
     endpoint.state = "connecting";
     outbound.start(outboundConnect);
-    return { kind: "pending" };
+    return { kind: "pending", attempt };
   }
 
   /** Connect an `AF_UNIX` endpoint to a resolved pathname `SocketKey`. */

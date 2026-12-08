@@ -52,6 +52,8 @@ interface SpawnSocketWorkerOptions {
   readonly restartPolicy?: "eintr" | "restart-allowed";
   readonly memoryPages?: number;
   readonly imageKey?: number;
+  readonly parkSab?: SharedArrayBuffer;
+  readonly waitStats?: SharedArrayBuffer;
 }
 
 export interface NetTestHarness {
@@ -177,13 +179,16 @@ export async function createNetHarness(opts?: {
     const identity = wOpts?.siblingOf ?? fs.createIdentity();
     const fsConn = isSibling ? fs.connectSibling(identity) : fs.connect(identity);
     const laneSab = new SharedArrayBuffer(NET_LANE_BYTES);
-    const park = new Int32Array(laneSab, NET_WORD_PARK * 4, 1);
+    const park = wOpts?.parkSab
+      ? new Int32Array(wOpts.parkSab, 0, 1)
+      : new Int32Array(laneSab, NET_WORD_PARK * 4, 1);
     const ch = new MessageChannel();
     const attached = await router.attachWorker({
       vfsPid: identity.pid,
       slotTable: identity.slotTable!,
       lane: laneSab,
       port: ch.port1,
+      ...(wOpts?.parkSab ? { park: wOpts.parkSab } : {}),
       ...(wOpts?.connect ? { connect: wOpts.connect } : {}),
       ...(wOpts?.imageKey !== undefined ? { imageKey: wOpts.imageKey } : {}),
     });
@@ -193,6 +198,8 @@ export async function createNetHarness(opts?: {
       type: "init",
       filesystem: fsConn,
       socketLane: { lane: laneSab, port: ch.port2 },
+      ...(wOpts?.parkSab ? { park: wOpts.parkSab } : {}),
+      ...(wOpts?.waitStats ? { waitStats: wOpts.waitStats } : {}),
       ...(sigFixture ? { signals: sigFixture.init } : {}),
       ...(wOpts?.restartPolicy ? { restartPolicy: wOpts.restartPolicy } : {}),
       ...(wOpts?.memoryPages ? { memoryPages: wOpts.memoryPages } : {}),

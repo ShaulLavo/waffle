@@ -142,7 +142,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor proves zero owner SABs ac
     const pipes = new PipePublicationRegistry();
     pipes.registerProcess(root.pid);
     const area = allocateOwnerRequestArea();
-    const doorbell = new RealSAB(4);
+    const doorbell = new RealSAB(8);
     const guestLane = new OwnerRequestLane(area, doorbell);
     const vfsAllocator = new RealSAB(8);
     Atomics.store(new Int32Array(vfsAllocator), 1, 50);

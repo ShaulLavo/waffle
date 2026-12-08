@@ -1,3 +1,11 @@
+import {
+  atomicsAdd,
+  atomicsLoad,
+  atomicsNotify,
+  atomicsStore,
+} from "../../proc/intrinsics/core.js";
+import { postCoalescedPortKick } from "../../proc/intrinsics/host.js";
+
 /**
  * Fixed 68 KiB (4 KiB control + 64 KiB payload) SAB lane layout (Spec Section 10.1).
  * Frozen post-Phase 0: includes one 32-bit atomic `namespaceEpoch` word inside the existing
@@ -59,6 +67,14 @@ export const WORD_WATCH_CELLS_BASE = 28;
 const WORD_WATCH_SEQ = 31;
 /** Guest-published hazard-pointer pin word holding the active direct-plane `slotDescId` (`0` = unpinned). */
 export const WORD_PIN_DESC_ID = 32;
+/** Monotonic guest/authority publish sequence bumped on every request, cancel, and frame. */
+export const WORD_DOORBELL_SEQ = 33;
+/** Kernel-armed kick flag (`0` = draining/idle, `1` = armed `waitAsync` wants a coalesced port kick). */
+export const WORD_KICK_ARMED = 34;
+/** Async client reply kick flag (`0` = active, `1` = async waiter wants a coalesced port reply kick). */
+export const WORD_REPLY_KICK_ARMED = 35;
+/** Mixed-poll VFS watch kick flag (`1` = guest wants a coalesced Page `watch-wake` -> `directory.wake`). */
+export const WORD_WATCH_KICK_ARMED = 36;
 
 export const LaneState = {
   IDLE: 0,
@@ -319,32 +335,41 @@ export function createLaneView(laneId: number, sab: SharedArrayBuffer): LaneView
 export function storeI64(ctrl: Int32Array, loWord: number, hiWord: number, value: bigint): void {
   const lo = Number(BigInt.asIntN(32, value & 0xffff_ffffn));
   const hi = Number(BigInt.asIntN(32, (value >> 32n) & 0xffff_ffffn));
-  Atomics.store(ctrl, loWord, lo);
-  Atomics.store(ctrl, hiWord, hi);
+  atomicsStore(ctrl, loWord, lo);
+  atomicsStore(ctrl, hiWord, hi);
 }
 
 export function loadI64(ctrl: Int32Array, loWord: number, hiWord: number): bigint {
-  const lo = BigInt(Atomics.load(ctrl, loWord) >>> 0);
-  const hi = BigInt(Atomics.load(ctrl, hiWord));
+  const lo = BigInt(atomicsLoad(ctrl, loWord) >>> 0);
+  const hi = BigInt(atomicsLoad(ctrl, hiWord));
   return (hi << 32n) | lo;
 }
 
 export function loadU64(ctrl: Int32Array, loWord: number, hiWord: number): bigint {
-  const lo = BigInt(Atomics.load(ctrl, loWord) >>> 0);
-  const hi = BigInt(Atomics.load(ctrl, hiWord) >>> 0);
+  const lo = BigInt(atomicsLoad(ctrl, loWord) >>> 0);
+  const hi = BigInt(atomicsLoad(ctrl, hiWord) >>> 0);
   return (hi << 32n) | lo;
 }
 
 /** Notify waiters on a lane after publishing all reply words and payload bytes. */
-export function wakeLaneWaiters(ctrl: Int32Array): void {
-  Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
-  Atomics.notify(ctrl, WORD_WAIT_SEQ);
+export function wakeLaneWaiters(ctrl: Int32Array, park?: Int32Array, port?: MessagePort): void {
+  atomicsAdd(ctrl, WORD_WAIT_SEQ, 1);
+  atomicsNotify(ctrl, WORD_WAIT_SEQ);
+  if (park) {
+    atomicsAdd(park, 0, 1);
+    atomicsNotify(park, 0);
+  }
+  postCoalescedPortKick(ctrl, WORD_REPLY_KICK_ARMED, port);
 }
 
 /** Notify watch/notification waiters observing the lane's watch cell sequence word. */
-export function wakeWatchWaiters(ctrl: Int32Array): void {
-  Atomics.add(ctrl, WORD_WATCH_SEQ, 1);
-  Atomics.notify(ctrl, WORD_WATCH_SEQ);
+export function wakeWatchWaiters(ctrl: Int32Array, park?: Int32Array): void {
+  atomicsAdd(ctrl, WORD_WATCH_SEQ, 1);
+  atomicsNotify(ctrl, WORD_WATCH_SEQ);
+  if (park) {
+    atomicsAdd(park, 0, 1);
+    atomicsNotify(park, 0);
+  }
 }
 
 /** Advance a non-zero signed Int32 attachment generation, wrapping past reserved 0. */

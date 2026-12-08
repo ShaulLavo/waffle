@@ -109,7 +109,7 @@ export class SpawnHost {
       case "publishProcess":
         return table.publishProcess(req.pid);
       case "attachAuthorityLane":
-        return this.attachAuthority(req.laneId, req.sab);
+        return this.attachAuthority(req.laneId, req.sab, req.doorbellPort);
       case "fenceSpawnLane":
         return this.fenceSpawnLane(req.laneId);
       case "initProcessCwd":
@@ -271,6 +271,7 @@ export class SpawnHost {
         caller: proc.caller,
         generation: req.generation,
         ...(req.slotTable ? { slotTable: req.slotTable } : {}),
+        ...(req.park ? { park: req.park } : {}),
       });
       proc.pendingPort = undefined;
       return stagedCwd === undefined ? undefined : { stagedCwd };
@@ -282,13 +283,28 @@ export class SpawnHost {
   }
 
   /** The lane id is the tag of every record the lane clones. */
-  private attachAuthority(laneId: number, sab: SharedArrayBuffer): void {
+  private attachAuthority(
+    laneId: number,
+    sab: SharedArrayBuffer,
+    doorbellPort?: MessagePort,
+  ): void {
     const { supervisor, dispatcher } = this.kernel;
-    const admitted = supervisor.registerAuthorityLane(laneId, sab);
+    let admitted;
     try {
-      dispatcher.attachAuthorityLane(admitted.view, (request) => this.handle(request, laneId));
+      admitted = supervisor.registerAuthorityLane(laneId, sab);
+    } catch (err) {
+      doorbellPort?.close();
+      throw err;
+    }
+    try {
+      dispatcher.attachAuthorityLane(
+        admitted.view,
+        (request) => this.handle(request, laneId),
+        doorbellPort,
+      );
     } catch (err) {
       supervisor.releaseLane(laneId);
+      doorbellPort?.close();
       throw err;
     }
   }

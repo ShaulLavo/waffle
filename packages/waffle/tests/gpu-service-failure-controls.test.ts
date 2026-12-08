@@ -128,7 +128,7 @@ function ledger(live: number, debt: number) {
     holders: Array.from({ length: live + debt }, (_, index) => ({
       label: "guest-control",
       state: index < live ? "live" : "debt",
-      shape: { length: index < live ? 67108864 : 5505220 },
+      shape: { length: index < live ? 67108864 : 5505216 },
     })),
   };
 }

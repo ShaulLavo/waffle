@@ -34,6 +34,7 @@ import {
   KernelSocketTable,
   SOCKET_RECEIVE_WINDOW,
   type BacklogWaitOutcome,
+  type ConnectAttempt,
   type ConnectResult,
   type KernelSocketAddr,
 } from "./endpoints.js";
@@ -139,6 +140,7 @@ interface AttachedLane {
   readonly slotTable: Int32Array;
   readonly port: MessagePort;
   readonly words: Int32Array;
+  readonly lanePark: Int32Array;
   readonly park: Int32Array;
   readonly pollNotify: Int32Array;
   readonly payload: Uint8Array;
@@ -172,8 +174,8 @@ function isOpCancelled(lane: AttachedLane, control: ActiveOpControl): boolean {
   return false;
 }
 
-function writeReply(lane: AttachedLane, reply: ReplySpec): void {
-  writeLaneReply(lane.words, lane.park, lane.payload, reply);
+function writeReply(lane: AttachedLane, reply: ReplySpec, useLanePark = false): void {
+  writeLaneReply(lane.words, useLanePark ? lane.lanePark : lane.park, lane.payload, reply);
 }
 
 /**
@@ -281,6 +283,7 @@ export class KernelSocketRouter {
       contextIncarnation: ctxRef.contextIncarnation,
       vfsPid: options.vfsPid,
     };
+    const lanePark = new Int32Array(options.lane, NET_WORD_PARK * 4, 1);
     const lane: AttachedLane = {
       laneId,
       ownerToken,
@@ -289,7 +292,8 @@ export class KernelSocketRouter {
       slotTable: new Int32Array(options.slotTable),
       port: options.port,
       words: new Int32Array(options.lane, 0, NET_LANE_HEADER_BYTES / 4),
-      park: new Int32Array(options.lane, NET_WORD_PARK * 4, 1),
+      lanePark,
+      park: options.park ? new Int32Array(options.park, 0, 1) : lanePark,
       pollNotify: new Int32Array(options.lane, NET_WORD_POLL_NOTIFY * 4, 1),
       payload: new Uint8Array(options.lane, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES),
       connect: options.connect,
@@ -334,12 +338,11 @@ export class KernelSocketRouter {
     const lane = this.lanes.get(laneId);
     if (!lane) return Promise.resolve();
     if (lane.detachPromise) return lane.detachPromise;
+    const externalPollWake = lane.externalPollWake;
     lane.detached = true;
     lane.peekState = undefined;
     lane.sendCallDeadline = undefined;
     lane.recvCallDeadline = undefined;
-    lane.externalPollWake = undefined;
-    this.clearPollWatches(lane);
     lane.port.onmessage = null;
     lane.port.close();
     if (lane.activeControl) {
@@ -347,6 +350,10 @@ export class KernelSocketRouter {
       lane.activeControl.onCancel?.();
     }
     closeSocketLaneViews(lane.words, lane.park, lane.pollNotify, "canceled");
+    if (lane.lanePark !== lane.park) wakeSocketWord(lane.lanePark);
+    if (externalPollWake) wakeSocketWord(externalPollWake);
+    lane.externalPollWake = undefined;
+    this.clearPollWatches(lane);
     const cancelReservations = this.fs
       .cancelWorkerSocketReservations(lane.ownerToken)
       .catch(() => {});
@@ -483,12 +490,13 @@ export class KernelSocketRouter {
     }
     if (message.type !== "request") return;
     const seq = Atomics.load(lane.words, NET_WORD_SEQ);
+    const useLanePark = Atomics.load(lane.words, NET_WORD_OP) === NetOp.POLL_READINESS;
     if (this.disposed || lane.forkFenced) {
-      writeReply(lane, doneReply(ECANCELED));
+      writeReply(lane, doneReply(ECANCELED), useLanePark);
       return;
     }
     if (lane.activeOp) {
-      writeReply(lane, doneReply(EAGAIN));
+      writeReply(lane, doneReply(EAGAIN), useLanePark);
       return;
     }
     const control: ActiveOpControl = { seq, cancelled: false };
@@ -496,10 +504,10 @@ export class KernelSocketRouter {
     const opPromise = this.dispatchOp(lane, control)
       .then(
         (reply) => {
-          if (!lane.detached) writeReply(lane, reply);
+          if (!lane.detached) writeReply(lane, reply, useLanePark);
         },
         (error) => {
-          if (!lane.detached) writeReply(lane, doneReply(mapFsError(error)));
+          if (!lane.detached) writeReply(lane, doneReply(mapFsError(error)), useLanePark);
         },
       )
       .finally(() => {
@@ -820,40 +828,45 @@ export class KernelSocketRouter {
     if (result.kind === "error") return doneReply(result.errno);
     if (result.kind !== "pending") return doneReply(EAGAIN);
     if (nonBlock) return doneReply(EINPROGRESS);
-    return this.waitConnectComplete(lane, control, endpoint);
+    return this.waitConnectComplete(lane, control, endpoint, result.attempt);
   }
 
   private async waitConnectComplete(
     lane: AttachedLane,
     control: ActiveOpControl,
     endpoint: KernelSocketEndpoint,
+    attempt: ConnectAttempt,
   ): Promise<ReplySpec> {
-    while (endpoint.state === "connecting") {
+    while (attempt.outcome.kind === "pending") {
       if (endpoint.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) {
         endpoint.abortPendingConnect();
-        return doneReply(ECANCELED);
+        break;
       }
       if (isOpCancelled(lane, control)) {
         endpoint.abortPendingConnect();
-        return restartReply(true);
+        break;
       }
       const reason = await this.waitEndpointChange(lane, control, endpoint, 0);
-      if (reason === "detached") {
+      if (attempt.outcome.kind !== "pending") break;
+      if (reason === "detached" || reason === "cancelled") {
         endpoint.abortPendingConnect();
-        return doneReply(ECANCELED);
-      }
-      if (reason === "cancelled") {
-        endpoint.abortPendingConnect();
-        return restartReply(true);
+        break;
       }
     }
-    if (endpoint.fdsClosed) return doneReply(EBADF);
-    if (endpoint.state === "connected") return doneReply(0);
-    if (this.disposed || lane.detached) return doneReply(ECANCELED);
-    if (isOpCancelled(lane, control)) return restartReply(true);
-    const err = endpoint.takeSoError();
-    return doneReply(err || ECONNREFUSED);
+    switch (attempt.outcome.kind) {
+      case "connected":
+        return doneReply(0);
+      case "failed":
+        endpoint.takeSoError();
+        return doneReply(attempt.outcome.errno);
+      case "retired":
+        return doneReply(EBADF);
+      case "cancelled":
+      case "pending":
+        if (this.disposed || lane.detached) return doneReply(ECANCELED);
+        return restartReply(true);
+    }
   }
 
   private async connectUnix(

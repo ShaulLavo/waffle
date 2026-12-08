@@ -54,25 +54,51 @@ interface LocalKernel {
  */
 export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]) {
   const staged = new Map<number, MessagePort>();
-  const attach = (identity: VfsIdentity, caller: CallerContext) => {
+  const parks = new Map<number, { readonly sab: SharedArrayBuffer; release(): void }>();
+  const attach = (
+    identity: VfsIdentity,
+    caller: CallerContext,
+    park?: { readonly sab: SharedArrayBuffer; release(): void },
+  ) => {
     const channel = new MessageChannel();
     ports.push(channel.port1, channel.port2);
     const admitted = kernel.supervisor.registerExternalLane(identity.laneId, identity.sab);
+    if (park) parks.set(identity.laneId, park);
     kernel.dispatcher.attachLane(admitted.view, channel.port1, {
       caller,
       slotTable: identity.slotTable,
+      ...(park ? { park: park.sab } : {}),
     });
     return channel.port2;
   };
+  const releasePark = (laneId: number) => {
+    const hold = parks.get(laneId);
+    if (!hold) return;
+    parks.delete(laneId);
+    hold.release();
+  };
   return {
-    connect(identity: VfsIdentity): VfsConnection {
+    connect(
+      identity: VfsIdentity,
+      _headroom?: unknown,
+      _operations?: unknown,
+      park?: { readonly sab: SharedArrayBuffer; release(): void },
+    ): VfsConnection {
       const port = staged.get(identity.laneId);
       staged.delete(identity.laneId);
-      return { ...identity, port: port ?? attach(identity, identity.caller) };
+      if (port) {
+        park?.release();
+        return { ...identity, port };
+      }
+      const stagedPark = parks.get(identity.laneId);
+      return { ...identity, port: attach(identity, identity.caller, park ?? stagedPark) };
     },
     async stageSuccessor(
       source: VfsIdentity,
       keptFds: readonly number[],
+      _cwd?: string,
+      _keptIncarnations?: readonly number[],
+      park?: { readonly sab: SharedArrayBuffer; release(): void },
     ): Promise<StagedSuccessor> {
       const identity = createProcessVfsIdentity(source);
       const table = kernel.processTable;
@@ -81,7 +107,7 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
         : [];
       const mode = keptFds.length ? "adopt" : "create";
       const proc = table.claimSpawned(identity.pid, mode, source.pid, source.caller);
-      staged.set(identity.laneId, attach(identity, proc.caller));
+      staged.set(identity.laneId, attach(identity, proc.caller, park));
       proc.pendingPort = undefined;
       return {
         identity,
@@ -90,13 +116,23 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
         rollback: async () => {
           revokeVfsIdentity(identity);
           staged.delete(identity.laneId);
+          releasePark(identity.laneId);
           kernel.supervisor.releaseLane(identity.laneId);
           await table.exitProcess(identity.pid);
         },
       };
     },
+    stagePark(laneId: number, park?: { readonly sab: SharedArrayBuffer; release(): void }) {
+      if (park) parks.set(laneId, park);
+    },
+    releasePark,
     revoke: revokeVfsIdentity,
-    reap: revokeVfsIdentity,
-    async quiesce() {},
+    reap(identity: VfsIdentity) {
+      revokeVfsIdentity(identity);
+      releasePark(identity.laneId);
+    },
+    async quiesce(identity: VfsIdentity) {
+      releasePark(identity.laneId);
+    },
   };
 }

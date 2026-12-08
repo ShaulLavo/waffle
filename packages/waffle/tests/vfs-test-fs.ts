@@ -296,6 +296,7 @@ export function connectTestVfsIdentity(
   identity: VfsIdentity,
   backend: "tmpfs" | "diskfs" = "tmpfs",
   cwd?: string,
+  park?: SharedArrayBuffer,
 ): { readonly client: VfsConnection; dispose(): void } {
   const rootRev = identity.revocations[0]!;
   let instanceId = rootRev.byteLength >= 8 ? Atomics.load(new Int32Array(rootRev), 1) : 0;
@@ -316,6 +317,7 @@ export function connectTestVfsIdentity(
         pid: identity.pid,
         sab: identity.sab,
         slotTable: identity.slotTable,
+        ...(park ? { park } : {}),
         port: channel.port1,
       },
       [channel.port1],
@@ -330,6 +332,7 @@ export function connectTestVfsIdentity(
         sab: identity.sab,
         slotTable: identity.slotTable,
         ...(cwd !== undefined ? { cwd } : {}),
+        ...(park ? { park } : {}),
         port: channel.port1,
       },
       [channel.port1],
@@ -358,8 +361,9 @@ export function connectTestVfsIdentity(
 export function createTestVfsConnection(
   parent?: VfsIdentity,
   backend: "tmpfs" | "diskfs" = "tmpfs",
+  park?: SharedArrayBuffer,
 ): { readonly client: VfsConnection; dispose(): void } {
-  return connectTestVfsIdentity(createTestVfsIdentity(parent), backend);
+  return connectTestVfsIdentity(createTestVfsIdentity(parent), backend, undefined, park);
 }
 
 export function connectTestVfsPair(identity: VfsIdentity): {
@@ -402,6 +406,7 @@ export async function stageTestVfsSuccessor(
   source: VfsIdentity,
   keptFds: readonly number[],
   cwd?: string,
+  park?: SharedArrayBuffer,
 ): Promise<{
   readonly staged: StagedSuccessor;
   readonly connection: { readonly client: VfsConnection; dispose(): void };
@@ -420,6 +425,7 @@ export async function stageTestVfsSuccessor(
       sab: identity.sab,
       slotTable: identity.slotTable,
       ...(cwd !== undefined ? { cwd } : {}),
+      ...(park ? { park } : {}),
       port: channel.port1,
     },
     [channel.port1],
