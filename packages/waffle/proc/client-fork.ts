@@ -23,31 +23,41 @@ import {
   atomicsStore,
   atomicsWait,
   atomicsWaitAsync,
+  objectFreeze,
+  objectHasOwn,
+  reflectApply,
   setAdd,
   setHas,
 } from "./intrinsics.ts";
 import { hasLiveDirectoryLeader } from "./owner/directory-siblings.js";
-import type { ForkExecSignalInit } from "./signals.js";
+import type { ProcessObservationTransfer } from "./observation.js";
+import type { ForkExecSignalInit, SignalTransport } from "./signals.js";
 import {
   ProcessErrno,
   ProcessError,
   checkedProcessCwd,
+  checkedSignal,
   type JobLifetime,
+  type ProcessExit,
   type ProcessKind,
   type SpawnRequest,
 } from "./types.js";
 import type { OwnerSpawnTicket } from "./abi.js";
 import type {
   OwnerSpawnPlan,
+  WorkerExitRequest,
+  WorkerProcessClientOptions,
   WorkerProcessMessage,
   WorkerProcessOwner,
   WorkerProcessTransport,
   WorkerSpawnDescription,
+  workerProcessState,
 } from "./worker-client.js";
 import { OwnerAttachmentPort } from "./owner/attachment.js";
 import type { OwnerRequestLane } from "./owner/lane.js";
 import {
   encodeOwnerForkExec,
+  encodeOwnerStartStatus,
   writeOwnerForkCancelFixed,
   writeOwnerForkExitFixed,
   writeOwnerForkReserveFixed,
@@ -122,6 +132,15 @@ export function runOwnerFrameBlocking(
     ticket.cancel();
     throw error;
   }
+}
+
+export function readOwnerStartStatus(ctx: ForkLaneContext, pid: number): number {
+  const result = runOwnerFrameBlocking(ctx, encodeOwnerStartStatus(pid));
+  if (result === 0 || result === -ProcessErrno.CANCELED || result === -ProcessErrno.AGAIN) {
+    return result;
+  }
+  if (result < 0) throw new ProcessError(-result, "not a retained child process");
+  return result;
 }
 
 export async function runOwnerFrameAsync(
@@ -414,6 +433,92 @@ function reserveWorkerTransportRecord(
   const scoped = { ...reserved, commandTransfer: transport.commandTransfer };
   initializeCommandExec(scoped);
   return scoped;
+}
+
+export interface CompletionContext {
+  readonly pid: number;
+  readonly logicalPid: number;
+  readonly processKind: ProcessKind;
+  readonly outcome: SignalTransport["outcome"];
+  readonly requestedSignal: SignalTransport["requestedSignal"];
+  readonly transport: WorkerProcessTransport;
+  readonly source: WorkerProcessTransport;
+  readonly observation: ProcessObservationTransfer;
+  readonly notify: (message: WorkerProcessMessage) => void;
+  readonly revokeProcess?: (pid: number, transport: WorkerProcessTransport) => void;
+}
+
+export function buildCompletionContext(
+  options: WorkerProcessClientOptions,
+  state: ReturnType<typeof workerProcessState>,
+): CompletionContext {
+  const live = options.transport;
+  const transport: WorkerProcessTransport = objectFreeze({
+    kind: "directory",
+    bootstrapClaim: objectHasOwn(live, "bootstrapClaim") ? live.bootstrapClaim : undefined,
+    generation: live.generation,
+    directory: live.directory,
+    lifetime: live.lifetime,
+    identity: live.identity,
+    slot: live.slot,
+    pid: live.pid,
+    bindings: [],
+    resources: [],
+    cwd: live.cwd,
+  });
+  const post = options.postMessage;
+  const revoke = options.revokeProcess;
+  return objectFreeze({
+    pid: state.pid,
+    logicalPid: state.processIdentity.pid,
+    processKind: state.processKind,
+    outcome: state.signals.outcome,
+    requestedSignal: state.signals.requestedSignal,
+    transport,
+    source: live,
+    observation: objectFreeze({
+      kind: "directory",
+      directory: live.directory,
+      slot: live.slot,
+      pid: live.pid,
+      lifetime: live.lifetime,
+    }),
+    notify: (message: WorkerProcessMessage) => reflectApply(post, options, [message]),
+    revokeProcess: revoke
+      ? (pid: number, target: WorkerProcessTransport) =>
+          reflectApply(revoke, options, [pid, target])
+      : undefined,
+  });
+}
+
+export function checkedExitRequest(request: WorkerExitRequest): Pick<ProcessExit, "kind" | "code"> {
+  const { kind, code } = request;
+  if (kind === "signaled") return { kind, code: checkedSignal(code) };
+  if (kind !== "exited" || !Number.isSafeInteger(code))
+    throw new ProcessError(ProcessErrno.INVAL, "invalid exit request");
+  return { kind, code };
+}
+
+export function revokeProcessTargets(
+  revokeProcess: (pid: number, transport: WorkerProcessTransport) => void,
+  pid: number,
+  siblings: readonly number[],
+  source: WorkerProcessTransport,
+): { readonly error: unknown } | undefined {
+  let first: { readonly error: unknown } | undefined;
+  try {
+    revokeProcess(pid, source);
+  } catch (error) {
+    first = { error };
+  }
+  for (let index = 0; index < siblings.length; index++) {
+    try {
+      revokeProcess(siblings[index]!, source);
+    } catch (error) {
+      if (!first) first = { error };
+    }
+  }
+  return first;
 }
 
 export function checkForkLaneImage(

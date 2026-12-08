@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_pid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `shutdown`
@@ -627,11 +627,18 @@ Only descriptors created with preopen metadata are reported by `fd_prestat_get`;
 
 ### Typed wait results
 
-Both imports use the same consuming result shape:
+Child waits use canonical `runtime_proc.waitid`, while job waits use `runtime_proc.wait_job`:
 
 ```text
-runtime_proc.wait(pid: i32, out: i32) -> i32
-runtime_proc.wait_pid(pid: i32, flags: u32, out: i32) -> i32
+runtime_proc.waitid(idtype: i32, id: i32, options: i32, out: i32) -> i32
+
+WaitIdResult (20 bytes, little-endian)
+offset  0: i32 si_pid     child logical PID, or 0 when WNOHANG finds no ready child
+offset  4: i32 si_code    CLD_EXITED (1), CLD_KILLED (2), CLD_STOPPED (5), CLD_CONTINUED (6), or 0
+offset  8: i32 si_status  exit code (0..255), signal number, or 127/126 for START_FAILED
+offset 12: i32 si_uid     0
+offset 16: i32 si_signo   SIGCHLD (17), or 0 when si_pid == 0
+
 runtime_proc.wait_job(job: i32, flags: i32, out: i32) -> i32
 
 WaitResult (8 bytes, little-endian)
@@ -639,17 +646,20 @@ offset 0: u32 kind   0 = EXITED, 1 = SIGNALED, 2 = START_FAILED, 3 = STOPPED, 4 
 offset 4: i32 value  exit code, signal number, positive WASI errno, stop signal, or 0
 ```
 
-`wait(pid, out)` is equivalent to `wait_pid(pid, 0, out)`. `wait_pid` accepts `flags` bits
-`2` (`WUNTRACED`) and `8` (`WCONTINUED`); any other bit returns `-EINVAL` (`-28`). A return of
-`0` means a result was collected, **including START_FAILED, STOPPED, and CONTINUED**. A terminal
-result (`EXITED`, `SIGNALED`, `START_FAILED`) reaps the child; `STOPPED` (kind `3`, `value` = stop
-signal) and `CONTINUED` (kind `4`, `value` = `0`) consume only the matching unconsumed state-change
-event while leaving the child alive and waitable. A negative return is an error of the wait call,
-not an executable-start errno. Pending calls return `-EAGAIN` (`-6`). All wait calls validate the
-entire 8-byte output span before consuming; an output fault leaves the child/job or state event
-available. Waffle writes only kinds `0..4`; guests must reject any unknown kind as a decode error.
-Actual program exits 126 and 127 remain `{kind: 0, value: 126/127}`; signals use
-`{kind: 1, value: signal}`, without adding 128 in the runtime ABI.
+`waitid` selects direct child processes by `idtype`: `P_ALL` (`0`, ignores `id`), `P_PID` (`1`,
+positive `id`), or `P_PGID` (`2`, `id == 0` selects caller's live process group). `options`
+requires at least one event bit from `WEXITED` (`4`), `WSTOPPED`/`WUNTRACED` (`2`), or
+`WCONTINUED` (`8`), and optionally `WNOHANG` (`1`) and `WNOWAIT` (`0x01000000`); any unknown bit
+or empty event mask returns `-EINVAL` (`-28`). `waitid` validates `out..out+20` before scanning or
+consuming. When `WNOHANG` matches live children with no ready event, `waitid` writes 20 zero bytes
+and returns `0` (never `-EAGAIN`). Blocking `waitid` parks under `RestartClass.SYS` (`SA_RESTART`
+retries, non-`SA_RESTART` returns `-EINTR`). `WNOWAIT` performs a generation-checked non-consuming
+peek. If no matching child exists (including after all matching children auto-reap under `SIG_IGN`
+or `SA_NOCLDWAIT`), `waitid` returns `-ECHILD` (`-12`). `wait_job` continues to write the 8-byte
+`WaitResult` preserving typed `START_FAILED` (`kind = 2`, positive WASI errno) and returning
+`-EAGAIN` (`-6`) on non-blocking pending waits. Actual program exits 126 and 127 remain
+`{kind: 0, value: 126/127}` in `WaitResult`; `start_status` distinguishes `START_FAILED` from
+real exits 126/127.
 
 Host/browser `ProcessExit` keeps a named `error`, Linux-style `code`, and
 `status: null` for startup failures. The shared atomic startup tag remains 3;
@@ -784,10 +794,18 @@ requires a Bun-specific Waffle import.
 
 ```text
 runtime_proc.start_status(pid: i32) -> i32
+runtime_proc.release_start_status(pid: i32) -> i32
 ```
 
 This non-consuming query applies to retained direct children, with the same caller
-and child authority as `wait`. A reserved PID alone does not prove successful startup.
+and child authority as `waitid`. A reserved PID alone does not prove successful startup.
+When a `spawn` request sets `"observeStart": true` (as libc `posix_spawn` does), ProcessOwner
+reserves an admission-bounded receipt slot (up to 4,096 concurrent unreleased entries per parent,
+returning `-EAGAIN` when full) that retains the settled `0` or `-ECANCELED` startup receipt even
+if the child exits and auto-reaps under `SIG_IGN` or `SA_NOCLDWAIT` before the caller observes it.
+Callers release the slot with `runtime_proc.release_start_status(pid)` once startup is observed;
+ProcessOwner clears all remaining slots on parent exit or `exec`, and never recreates a released
+entry on later auto-reap. `START_FAILED` children are never auto-reaped and never generate `SIGCHLD`.
 
 | Return               | Meaning                                                 |
 | -------------------- | ------------------------------------------------------- |
@@ -814,8 +832,8 @@ its wait cannot be lost.
 
 Poll subscription **kind 8, CHILD_STOPPED**, and **kind 9, CHILD_CONTINUED**, use the child PID
 as `id` and become readable (non-consuming, level-triggered) while the child has an unconsumed
-completed stop event or unconsumed continue event respectively, matching `wait_pid(pid, WUNTRACED)`
-and `wait_pid(pid, WCONTINUED)`. Neither kind consumes the event; `wait_pid` consumes it.
+completed stop event or unconsumed continue event respectively, matching `waitid(..., WSTOPPED)`
+and `waitid(..., WCONTINUED)`. Neither kind consumes the event; `waitid` consumes it.
 
 Host adapters that compose a blocking wait can call
 `ProcessABI.registerPoll(subscriptions)` with readonly `{ kind, id }` pairs. It
@@ -946,8 +964,9 @@ control words (`jobStop` and `jobStopAck`) and a root-level doorbell word:
   including pre-entry start sections and linked allocators). Each live member parks on `jobStop`
   while holding no kernel/VFS/pipe/TTY locks, acknowledges the token in `jobStopAck`, and rings the
   owner doorbell once. Only once every live member has parked (or physically stopped) does the
-  owner mark the logical stop complete and publish the unconsumed `STOPPED` event to the parent's
-  `wait_pid(..., WUNTRACED)` / `CHILD_STOPPED` poll.
+  owner mark the logical stop complete, publish the unconsumed `STOPPED` event to the parent's
+  `waitid(..., WSTOPPED)` / `CHILD_STOPPED` poll, and emit `SIGCHLD` (`CLD_STOPPED`) unless the
+  parent set `SA_NOCLDSTOP`.
 - `SIGCONT` (18) cancels any pending stop signals (`19..22`) and any in-progress or completed
   logical stop, advances `jobStop` to the next even token, wakes all parked workers, and publishes
   an unconsumed `CONTINUED` event if the process had completed a stop (while also delivering
@@ -1170,14 +1189,20 @@ A late Worker cannot adopt a replacement's authority by retaining a shared view.
 An outcome is selected only against its process-specific running sentinel, so a
 late exit or signal cannot replace a successor's outcome.
 
-`runtime_proc.wait(pid, out)` consumes one direct child's terminal outcome. It
-returns `-EAGAIN` (`-6`) while the child or its resource/filesystem cleanup fence is
-pending. Success writes the existing 8-byte little-endian kind/code record and
-immediately completes logical collection, independently of its job. Its shared
-process slot becomes reusable after its captured native consumers return.
-A subsequent wait, or a wait for a non-child, returns `-ECHILD` (`-12`). Pipe-owner
-metadata has been released by the cleanup fence; a consuming wait never retains it.
-An exited but uncollected child remains a zombie and retains process capacity.
+`runtime_proc.waitid(idtype, id, options, out)` consumes (or, with `WNOWAIT`, peeks) one matching
+direct child's terminal exit, stop, or continue event. With `WNOHANG`, if matching children exist
+but none is ready yet (including while a child's resource/filesystem cleanup fence is pending), it
+writes 20 zero bytes (`si_pid == 0`, `si_signo == 0`) and returns `0`. Success writes the 20-byte
+little-endian `WaitIdResult` record and, for a consuming `WEXITED` wait, immediately completes
+logical collection independently of its job. Its shared process slot becomes reusable after its
+captured native consumers return. A subsequent wait, or a wait with no matching direct child
+(including after all matching children auto-reap under `SIG_IGN` or `SA_NOCLDWAIT`), returns
+`-ECHILD` (`-12`). Pipe-owner metadata has been released by the cleanup fence; a consuming wait
+never retains it.
+An exited but uncollected child remains a zombie and retains process capacity unless the parent
+had `SIGCHLD` set to `SIG_IGN` or `SA_NOCLDWAIT` at exit confirmation, in which case the owner
+retires the child directly on confirmation without publishing a zombie (`START_FAILED` children
+never auto-reap so `posix_spawn` can observe and reap them).
 A zombie keeps only its identity and exit status: its descriptors close at exit, and the
 host drops its spawn's transferred descriptors (and the pipe buffers they pin) once its
 Worker has physically stopped, without waiting for the parent's wait or the end of its job.
@@ -1188,10 +1213,15 @@ returns can temporarily retain process capacity. See [Process execution observat
 
 Poll kind 2 observes a child's readiness through
 `ProcessService.childExited(parentPid, pid): boolean`; it never consumes the exit
-or releases capacity. Repeated readiness polls leave exactly one successful `wait`
+or releases capacity. Repeated readiness polls leave exactly one successful `waitid`
 available. The host-side observation throws ECHILD for a collected or non-child
 PID (guest poll returns `-12`). Host `wait` is consuming too; `waitForExit` remains
 an asynchronous observation, and explicit host `reap` also consumes a child.
+
+`runtime_proc.release_start_status(pid)` releases an admission-reserved startup receipt created
+when a spawn request passed `"observeStart": true`. `start_status(pid)` reads the child's live
+outcome word while present and falls back to the owner-retained receipt after auto-reap or
+collection until the parent calls `release_start_status(pid)`, calls `exec`, or exits.
 
 `wait_job` consumes a completed job and releases its remaining shared process
 slots. Host records are reconciled by subsequent broker receipts, pumping, or host
@@ -1207,8 +1237,8 @@ if a collector stops; host cleanup also reconciles the shared state without
 requiring a final Worker notification. An unconsumed completed job deliberately
 retains its job row and cached outcome until its consuming wait.
 
-`wait_job(job, flags, out)` writes the same 8-byte WaitResult as `wait`;
-flags `1` is nonblocking and `0` blocks. Collecting every direct child with `wait`
+`wait_job(job, flags, out)` writes the 8-byte `WaitResult`;
+flags `1` is nonblocking and `0` blocks. Collecting every direct child with `waitid`
 does **not** consume its job: `wait_job(job, 1, out)` returns `-EAGAIN` while any
 descendant member or its cleanup fence remains pending, then succeeds using the
 cached leader outcome after all members finish. A failed leader returns START_FAILED
@@ -2167,7 +2197,7 @@ Phase 1 fork supports single-threaded, statically linked images with private lin
   - `exec` runs precommit target validation on the page (checking static `_start` and `memory` exports and refusing hosted targets with `ENOEXEC` after admission policy) before committing a staged child successor through the owner. Negative errnos keep child mode active for retry or `_exit`.
   - `fork_exit(code)` commits a preset-outcome exit without launching a Worker.
   - Child-mode terminal triggers (`fork_exit`, successful `exec`, or a child-local terminating signal via `signal`, `signal_mask`, or `default_signal`) return `+1` to signal a pending parent landing. Until `fork_restore()` runs, every other host import traps, except `runtime_proc.signal(0, 4)` (`CHECK_FATAL`, which returns `+1` so libc `EPIPE` write/send wrappers can jump to `fork_restore`) and up to 16 internal `runtime_proc.__waffle_fatal` checkpoints inserted by `rewriteInterrupts` on landing function prologues (each still polls the physical outcome so a physical kill unwinds immediately; the 17th checkpoint traps).
-  - Refusals in child mode: `spawn`, `inherited_fd`, `access_*`, `setpgid`, `setsid`, `poll` kinds 3/5/7, `path_open_cooperative`, and `runtime_fs.watch_*` return `-ENOSYS` (`ENOSYS` for WASI/fs calls); `wait`, `wait_job`, `start_status`, `probe_process`, `job_of`, `spawn_error(pid != 0)`, and `poll` kinds 2/4/6 return `-ECHILD`; non-self `kill`, `kill_job`, `kill_group`, `getpgid`, and `getsid` return `-EPERM`; POSIX `runtime_fs.fd_lock` returns `ENOLCK` (OFD locks remain allowed); `wasi_snapshot_preview1.proc_exit` traps.
+  - Refusals in child mode: `spawn`, `inherited_fd`, `access_*`, `setpgid`, `setsid`, `poll` kinds 3/5/7, `path_open_cooperative`, and `runtime_fs.watch_*` return `-ENOSYS` (`ENOSYS` for WASI/fs calls); `waitid`, `wait_job`, `start_status`, `release_start_status`, `probe_process`, `job_of`, `spawn_error(pid != 0)`, and `poll` kinds 2/4/6 return `-ECHILD`; non-self `kill`, `kill_job`, `kill_group`, `getpgid`, and `getsid` return `-EPERM`; POSIX `runtime_fs.fd_lock` returns `ENOLCK` (OFD locks remain allowed); `wasi_snapshot_preview1.proc_exit` traps.
 - `fork_restore()` restores the snapshotted linear memory (zeroing any grown extent and refreshing host views), drops the snapshot charge, exits the child descriptor layer and signal view, and returns the child PID (`> 0`). Calling `fork_restore()` with no pending landing traps.
 ## Internal network module
 

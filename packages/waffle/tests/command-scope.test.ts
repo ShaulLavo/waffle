@@ -291,7 +291,8 @@ test("a collected process still holds its command until its late adapter handle 
     await f.owner.deliver();
     const context = await entered.promise;
     context.exit(0);
-    await until(() => controlLoad(workerProcessState(child.transport).confirmed) === 1);
+    await f.supervisor.waitForExit(f.root.pid, child.pid);
+    expect(controlLoad(workerProcessState(child.transport).confirmed)).toBe(1);
     expect(f.supervisor.waitJob(f.root.pid, job)).toMatchObject({ kind: "exited", code: 0 });
     expect(findDirectoryJob(f.root.directory, job)).toBeUndefined();
     expect(f.broker.checkCommandCleanup(f.root, true)).toBe(false);

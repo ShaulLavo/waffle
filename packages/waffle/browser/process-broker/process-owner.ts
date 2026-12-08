@@ -240,6 +240,17 @@ export class ProcessOwnerHost {
     number,
     { resolve(fatal: number): void; reject(error: unknown): void }
   >();
+  private readonly pendingConfirms = new Map<
+    number,
+    {
+      resolve(result: {
+        readonly pid: number;
+        readonly job: number;
+        readonly autoReaped: boolean;
+      }): void;
+      reject(error: unknown): void;
+    }
+  >();
   private readonly pendingSignalRequests = new Map<
     number,
     { resolve(result: OwnerSignalResult): void; reject(error: unknown): void }
@@ -705,6 +716,23 @@ export class ProcessOwnerHost {
     this.postQuietly({ type: "image-stopped", root, logicalPid, pid, generation });
   }
 
+  /** Confirm a safely exited process serialized on ProcessOwner (`SIGCHLD` + zero-window auto-reap). */
+  confirmProcess(
+    root: number,
+    slot: number,
+    pid: number,
+    retire = false,
+  ): Promise<{ readonly pid: number; readonly job: number; readonly autoReaped: boolean }> {
+    return this.requestControl(this.pendingConfirms, root, (id) => ({
+      type: "confirm-process",
+      id,
+      root,
+      slot,
+      pid,
+      ...(retire ? { retire: true } : {}),
+    }));
+  }
+
   /**
    * Record the guest's exit proof independently of the owner's drop. An unproven guest exit keeps
    * the charge until collection even after the owner has dropped the lane.
@@ -850,6 +878,9 @@ export class ProcessOwnerHost {
     const execs = Array.from(this.pendingExecCommits.values());
     this.pendingExecCommits.clear();
     for (const pending of execs) pending.reject(error);
+    const confirms = Array.from(this.pendingConfirms.values());
+    this.pendingConfirms.clear();
+    for (const pending of confirms) pending.reject(error);
     const signals = Array.from(this.pendingSignalRequests.values());
     this.pendingSignalRequests.clear();
     for (const pending of signals) pending.reject(error);
@@ -1175,6 +1206,11 @@ export class ProcessOwnerHost {
       this.pendingExecCommits.delete(message.id);
       pending?.reject(new ProcessError(ProcessErrno.SRCH, "exec-commit was not sent"));
     }
+    if (message.type === "confirm-process") {
+      const pending = this.pendingConfirms.get(message.id);
+      this.pendingConfirms.delete(message.id);
+      pending?.reject(new ProcessError(ProcessErrno.SRCH, "confirm-process was not sent"));
+    }
     if (
       message.type === "signal-pid" ||
       message.type === "signal-job" ||
@@ -1373,6 +1409,9 @@ export class ProcessOwnerHost {
       case "exec-committed":
         this.settleExecCommit(message);
         return;
+      case "process-confirmed":
+        this.settleConfirm(message);
+        return;
       case "signal-result":
         this.settleSignalResult(message);
         return;
@@ -1462,6 +1501,13 @@ export class ProcessOwnerHost {
     this.pendingTtyRetains.delete(message.id);
     if (message.ok && message.transfer) pending.resolve(message.transfer);
     else pending.reject(new ProcessError(message.errno ?? ProcessErrno.BADF, "tty retain failed"));
+  }
+
+  private settleConfirm(message: Extract<OwnerPageMessage, { type: "process-confirmed" }>): void {
+    const pending = this.pendingConfirms.get(message.id);
+    if (!pending) return;
+    this.pendingConfirms.delete(message.id);
+    pending.resolve({ pid: message.pid, job: message.job, autoReaped: message.autoReaped });
   }
 
   private settleExecCommit(message: Extract<OwnerPageMessage, { type: "exec-committed" }>): void {

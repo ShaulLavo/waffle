@@ -277,6 +277,7 @@ function createDirectAbi(
       cwd: () => "/",
       spawn: () => -ProcessErrno.NOTSUP,
       wait: () => null,
+      waitid: () => null,
       childExited: () => false,
       startStatus: () => 0,
       waitJob: () => null,

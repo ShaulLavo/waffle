@@ -213,6 +213,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Compiled C S1b signal dispatch, SA_RESTART, sigsuspend/pause, and sigsetjmp/siglongjmp parity fixture linked with waffle-command-cwd.o, waffle-process.o, and waffle-sockets.o.",
   },
   {
+    id: "waffle-s2a-sigchld-waitid",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["s2a-sigchld-waitid"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/s2a-sigchld-waitid.c"],
+    note: "Compiled C S2a SIGCHLD, zero-window auto-reap, startup receipt, and canonical waitid parity fixture linked with waffle-command-cwd.o and waffle-process.o.",
+  },
+  {
     id: "tar-libarchive-c",
     packageName: "tar",
     producer: "c-command",

@@ -26,6 +26,7 @@ const service: ProcessService = {
   jobEmpty: unused,
   jobCleanupReady: unused,
   wait: unused,
+  waitid: unused,
   childExited: unused,
   kill: unused,
   killJob: unused,

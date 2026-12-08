@@ -31,6 +31,7 @@ const baseService: ProcessService = {
   cwd: () => "/",
   spawn: () => -52,
   wait: () => null,
+  waitid: () => null,
   childExited: () => false,
   waitJob: () => null,
   jobEmpty: () => false,

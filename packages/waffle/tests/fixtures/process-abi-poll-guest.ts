@@ -29,6 +29,7 @@ const service: ProcessService = {
   jobEmpty: unused,
   jobCleanupReady: unused,
   wait: () => readOutcome(childOutcome),
+  waitid: unused,
   childExited: () => readOutcome(childOutcome) !== null,
   kill: unused,
   killJob: unused,

@@ -144,6 +144,7 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
       ttyTable,
       ttys,
       jobControl: createLogicalStopStore(),
+      spawnStartReceipts: new Map(),
       vfsAllocator: new SharedArrayBuffer(8),
     },
     handle: { directory: caller.directory, slot: caller.slot, pid: caller.pid },

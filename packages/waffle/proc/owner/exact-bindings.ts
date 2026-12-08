@@ -67,6 +67,7 @@ export function snapshotSpawnRequest(
     ...(request.signalMask === undefined ? {} : { signalMask: request.signalMask }),
     ...(request.signalDefault === undefined ? {} : { signalDefault: request.signalDefault }),
     ...(request.searchPath === undefined ? {} : { searchPath: request.searchPath }),
+    ...(request.observeStart ? { observeStart: true } : {}),
     ...snapshotSpawnWorker(request.worker),
     ...(cgroup === undefined ? {} : { cgroup }),
     ...attributes,

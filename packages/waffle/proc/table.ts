@@ -108,7 +108,7 @@ export interface ProcessRecord {
   /** One-shot no-Worker finalizer installed for owner-published directory rows. */
   finalizer?: SpawnFinalizer;
   /** Direct directory confirmation invoked before quiescentListeners on no-Worker exit. */
-  confirmDirect?: () => void;
+  confirmDirect?: () => void | Promise<void>;
   state: "reserved" | "starting" | "running" | "exited";
   result: ProcessExit | null;
   /** Job completion additionally waits for filesystem admission fences. */

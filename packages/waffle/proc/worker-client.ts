@@ -4,11 +4,7 @@ import {
   commandTransferFailed,
   recordCommandTransferFailure,
 } from "./command-transfer.js";
-import {
-  captureProcessObserver,
-  type ProcessObservation,
-  type ProcessObservationTransfer,
-} from "./observation.js";
+import { captureProcessObserver, type ProcessObservation } from "./observation.js";
 import {
   EXEC_ACCESS_CELL,
   EXEC_ACCESS_COMPLETION_BYTES,
@@ -27,9 +23,7 @@ import type { PipePublicationRegistryHandle } from "./pipes.js";
 import { allocateSharedControl } from "../memory/control.ts";
 import {
   arrayAppend,
-  objectFreeze,
   objectHasOwn,
-  reflectApply,
   DataViewConstructor,
   dataViewGetBigUint64,
   Int32ArrayConstructor,
@@ -45,6 +39,10 @@ import {
   typedArrayByteLength,
   typedArrayByteOffset,
   MapConstructor,
+  SetConstructor,
+  setAdd,
+  setDelete,
+  setHas,
 } from "./intrinsics.ts";
 import { spawnError } from "./start-failure.js";
 import type { ExecAccessTicket, OwnerSpawnTicket } from "./abi.js";
@@ -61,6 +59,7 @@ import {
   encodeOwnerKillGroup,
   encodeOwnerKillJob,
   encodeOwnerKillPid,
+  encodeOwnerReleaseStartStatus,
   encodeOwnerRequest,
   encodeOwnerSetpgid,
   encodeOwnerSetsid,
@@ -69,16 +68,21 @@ import {
 } from "./owner/request-codec.js";
 import {
   allocateForkCompletion,
+  buildCompletionContext,
+  checkedExitRequest,
   checkForkLaneImage,
   createInitialWorkerProcessTransport,
   hasLiveDirectorySibling,
+  readOwnerStartStatus,
   resolveSpawnSources,
+  revokeProcessTargets,
   runForkCancel,
   runForkExec,
   runForkExit,
   runForkReserve,
   runOwnerFrameAsync,
   runOwnerFrameBlocking,
+  type CompletionContext,
   type ForkLaneContext,
 } from "./client-fork.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
@@ -123,6 +127,7 @@ import {
 export { workerProcessTtyTable } from "./tty/client.js";
 import type { TtyEndpoint } from "./tty/endpoint.js";
 import { ProcessIdentityAllocator } from "./identity.js";
+import { waitIdDirectory } from "./abi/waitid.js";
 import {
   claimOutcome,
   claimWaitEvent,
@@ -163,6 +168,7 @@ import {
   checkedProcessCwd,
   checkedProcessKind,
   checkedSpawnAttributes,
+  type WaitIdResult,
   type ProcessKind,
   type LogicalProcessIdentity,
   type ProcessExit,
@@ -365,81 +371,10 @@ export interface WorkerProcessClientOptions {
   parkIfStopped?(): void;
   onError?(error: unknown): void;
 }
-/**
- * Everything selection and completion read, captured once when the client is created. Later
- * writes to `options`, to its transport object or to `signals` cannot redirect completion to
- * another process: the exit notice routes by a frozen copy of the transport's identity fields,
- * and the callbacks are bound to the options object they came from.
- */
-interface CompletionContext {
-  readonly pid: number;
-  readonly logicalPid: number;
-  readonly processKind: ProcessKind;
-  readonly outcome: SignalTransport["outcome"];
-  readonly requestedSignal: SignalTransport["requestedSignal"];
-  /** Frozen identity fields that route the exit notice. */
-  readonly transport: WorkerProcessTransport;
-  /** The transport object this client was created with, adapter data included, for hooks. */
-  readonly source: WorkerProcessTransport;
-  readonly observation: ProcessObservationTransfer;
-  /** `options.postMessage`, bound to the options object it came from. */
-  readonly notify: (message: WorkerProcessMessage) => void;
-  readonly revokeProcess?: (pid: number, transport: WorkerProcessTransport) => void;
-}
-function completionContext(
-  options: WorkerProcessClientOptions,
-  state: ReturnType<typeof workerProcessState>,
-): CompletionContext {
-  const live = options.transport;
-  // Optional fields are read only as own properties, so no inherited getter runs here.
-  const transport: WorkerProcessTransport = objectFreeze({
-    kind: "directory",
-    bootstrapClaim: objectHasOwn(live, "bootstrapClaim") ? live.bootstrapClaim : undefined,
-    generation: live.generation,
-    directory: live.directory,
-    lifetime: live.lifetime,
-    identity: live.identity,
-    slot: live.slot,
-    pid: live.pid,
-    bindings: [],
-    resources: [],
-    cwd: live.cwd,
-  });
-  const post = options.postMessage;
-  const revoke = options.revokeProcess;
-  return objectFreeze({
-    pid: state.pid,
-    logicalPid: state.processIdentity.pid,
-    processKind: state.processKind,
-    outcome: state.signals.outcome,
-    requestedSignal: state.signals.requestedSignal,
-    transport,
-    source: live,
-    observation: objectFreeze({
-      kind: "directory",
-      directory: live.directory,
-      slot: live.slot,
-      pid: live.pid,
-      lifetime: live.lifetime,
-    }),
-    notify: (message: WorkerProcessMessage) => reflectApply(post, options, [message]),
-    revokeProcess: revoke
-      ? (pid: number, target: WorkerProcessTransport) =>
-          reflectApply(revoke, options, [pid, target])
-      : undefined,
-  });
-}
 /** An ordinary terminal outcome: an exit status, or the signal that ended the process. */
 export interface WorkerExitRequest {
   readonly kind: "exited" | "signaled";
   readonly code: number;
-}
-function checkedExitRequest(request: WorkerExitRequest): Pick<ProcessExit, "kind" | "code"> {
-  const { kind, code } = request;
-  if (kind === "signaled") return { kind, code: checkedSignal(code) };
-  if (kind !== "exited" || !Number.isSafeInteger(code))
-    throw new ProcessError(ProcessErrno.INVAL, "invalid exit request");
-  return { kind, code };
 }
 /** Synchronous guest-side process service; only notifications cross the message boundary. */
 export class WorkerProcessClient {
@@ -451,6 +386,7 @@ export class WorkerProcessClient {
   readonly park: Int32Array | undefined;
   readonly registerRevocation?: (pid: number, hook: () => void) => () => void;
   private readonly identities: ProcessIdentityAllocator;
+  private readonly observedStarts = new SetConstructor<number>();
   private readonly completion: CompletionContext;
   private readonly initialCwd: string;
   private readonly cgroup: string | undefined;
@@ -470,7 +406,7 @@ export class WorkerProcessClient {
     this.signals = state.signals;
     this.wake = state.wake;
     this.park = options.park;
-    this.completion = completionContext(options, state);
+    this.completion = buildCompletionContext(options, state);
     this.identities = new ProcessIdentityAllocator(options.transport.identity);
     this.initialCwd = checkedProcessCwd(options.transport.cwd);
     this.cgroup = checkedCgroup(ownCgroup(options.transport));
@@ -791,7 +727,7 @@ export class WorkerProcessClient {
     plan,
     body,
   }: DescribedSpawn): OwnerSpawnTicket {
-    return publishOwnerSpawnTicket(
+    const ticket = publishOwnerSpawnTicket(
       owner,
       turns.lane,
       workerProcessState(this.options.transport).imageAdmission,
@@ -800,6 +736,15 @@ export class WorkerProcessClient {
       plan.attachment,
       description?.spawned ? () => description.spawned!() : undefined,
     );
+    if (!plan.request.observeStart) return ticket;
+    return {
+      poll: () => {
+        const pid = ticket.poll();
+        if (pid !== undefined && pid > 0) setAdd(this.observedStarts, pid);
+        return pid;
+      },
+      cancel: () => ticket.cancel(),
+    };
   }
   private ownerTurns(): OwnerLaneTurns | undefined {
     const owner = this.options.processOwner;
@@ -921,10 +866,24 @@ export class WorkerProcessClient {
     try {
       return startStatus(this.child(parentPid, pid).signals.outcome);
     } catch (error) {
-      if (isCollectedProcess(error))
-        throw new ProcessError(ProcessErrno.CHILD, "not a retained child process");
-      throw error;
+      const missing =
+        isCollectedProcess(error) ||
+        (isInstance(error, ProcessError) && error.errno === ProcessErrno.CHILD);
+      if (!missing) throw error;
+      if (parentPid === this.pid && this.options.processOwner && setHas(this.observedStarts, pid)) {
+        return readOwnerStartStatus(this.forkLaneContext(true), pid);
+      }
+      throw new ProcessError(ProcessErrno.CHILD, "not a retained child process");
     }
+  }
+  releaseStartStatus(parentPid: number, pid: number): number {
+    if (parentPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    setDelete(this.observedStarts, pid);
+    if (!this.options.processOwner) return 0;
+    return this.runOwnerBlocking(
+      encodeOwnerReleaseStartStatus(pid),
+      "release start status refused",
+    );
   }
   spawnDiagnostic(parentPid: number, pid: number): string | null {
     this.cwd(parentPid);
@@ -946,6 +905,26 @@ export class WorkerProcessClient {
   }
   childContinued(parentPid: number, pid: number): boolean {
     return hasWaitContEvent(this.child(parentPid, pid).signals.outcome);
+  }
+  waitid(parentPid: number, idtype: number, id: number, options: number): WaitIdResult | null {
+    if (parentPid !== this.pid) {
+      throw new ProcessError(ProcessErrno.CHILD, "not a child process");
+    }
+    return waitIdDirectory(
+      this.options.transport.directory,
+      parentPid,
+      idtype,
+      id,
+      options,
+      () => this.getpgid(parentPid, 0),
+      () => {
+        this.options.postMessage({
+          type: "runtime-proc",
+          operation: "reap-process",
+          transport: this.options.transport,
+        });
+      },
+    );
   }
   wait(parentPid: number, pid: number): ProcessExit | null;
   wait(parentPid: number, pid: number, flags: number): ProcessWaitResult | null;
@@ -1441,7 +1420,7 @@ export class WorkerProcessClient {
     }
     // A failing revocation hook still propagates, but only after the exit is announced. When the
     // notice fails too, both failures propagate together.
-    const revocation = this.revokeTargets(revokeProcess, pid, siblings, source);
+    const revocation = revokeProcessTargets(revokeProcess, pid, siblings, source);
     if (!revocation) {
       this.announceExit();
       return true;
@@ -1452,27 +1431,6 @@ export class WorkerProcessClient {
       throw new ExitCompletionError(revocation.error, error);
     }
     throw revocation.error;
-  }
-  private revokeTargets(
-    revokeProcess: (pid: number, transport: WorkerProcessTransport) => void,
-    pid: number,
-    siblings: readonly number[],
-    source: WorkerProcessTransport,
-  ): { readonly error: unknown } | undefined {
-    let first: { readonly error: unknown } | undefined;
-    try {
-      revokeProcess(pid, source);
-    } catch (error) {
-      first = { error };
-    }
-    for (let index = 0; index < siblings.length; index++) {
-      try {
-        revokeProcess(siblings[index]!, source);
-      } catch (error) {
-        if (!first) first = { error };
-      }
-    }
-    return first;
   }
   private announceExit(): void {
     const { pid, transport, notify } = this.completion;

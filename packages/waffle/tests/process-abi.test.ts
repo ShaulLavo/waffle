@@ -196,7 +196,8 @@ test("spawn snapshots JSON and retains arbitrary fd bindings before returning", 
   expect(childTable.get(19)!.resource.kind).toBe("pipe");
   expect(f.supervisor.get(child)!.image.request!.argv).toEqual(["fixture", "a b"]);
   expect(f.abi.imports.job_of!(child)).toBe(f.supervisor.jobOf(child));
-  expect(f.abi.imports.wait!(child, 64)).toBe(-6);
+  expect(f.abi.imports.waitid!(1, child, 5, 64)).toBe(0);
+  expect(f.view().getInt32(64, true)).toBe(0);
   expect(f.waits()).toBe(0);
 });
 
@@ -396,13 +397,25 @@ test("wait emits little-endian exit/signal records and consumes each child once"
   const normal = f.spawn(),
     signaled = f.spawn();
   f.supervisor.exit(normal, 23);
-  expect(f.abi.imports.wait!(normal, 64)).toBe(0);
-  expect(Array.from(f.bytes().subarray(64, 72))).toEqual([0, 0, 0, 0, 23, 0, 0, 0]);
-  expect(f.abi.imports.wait!(normal, 64)).toBe(-12);
+  expect(f.abi.imports.waitid!(1, normal, 5, 64)).toBe(0);
+  expect([
+    f.view().getInt32(64, true),
+    f.view().getInt32(68, true),
+    f.view().getInt32(72, true),
+    f.view().getInt32(76, true),
+    f.view().getInt32(80, true),
+  ]).toEqual([normal, 1, 23, 0, 17]);
+  expect(f.abi.imports.waitid!(1, normal, 5, 64)).toBe(-12);
   expect(f.abi.imports.kill!(signaled, Signal.SIGTERM)).toBe(0);
-  expect(f.abi.imports.wait!(signaled, 64)).toBe(0);
-  expect(Array.from(f.bytes().subarray(64, 72))).toEqual([1, 0, 0, 0, 15, 0, 0, 0]);
-  expect(f.abi.imports.wait!(99999, 64)).toBe(-12);
+  expect(f.abi.imports.waitid!(1, signaled, 5, 64)).toBe(0);
+  expect([
+    f.view().getInt32(64, true),
+    f.view().getInt32(68, true),
+    f.view().getInt32(72, true),
+    f.view().getInt32(76, true),
+    f.view().getInt32(80, true),
+  ]).toEqual([signaled, 2, 15, 0, 17]);
+  expect(f.abi.imports.waitid!(1, 99999, 5, 64)).toBe(-12);
   expect(f.abi.imports.kill!(99999, 2)).toBe(-71);
   expect(f.abi.imports.kill!(f.pid, 32)).toBe(-28);
   expect(f.abi.imports.job_of!(99999)).toBe(-71);
@@ -416,11 +429,12 @@ test("kill_job terminates joined descendants while preserving independent backgr
     background = f.spawn([], -1);
   expect(f.abi.imports.kill_job!(job, Signal.SIGKILL)).toBe(0);
   for (const pid of [child, sibling]) {
-    expect(f.abi.imports.wait!(pid, 64)).toBe(0);
-    expect(f.view().getUint32(64, true)).toBe(1);
-    expect(f.view().getInt32(68, true)).toBe(9);
+    expect(f.abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
+    expect(f.view().getInt32(68, true)).toBe(2);
+    expect(f.view().getInt32(72, true)).toBe(9);
   }
-  expect(f.abi.imports.wait!(background, 64)).toBe(-6);
+  expect(f.abi.imports.waitid!(1, background, 5, 64)).toBe(0);
+  expect(f.view().getInt32(64, true)).toBe(0);
   expect(f.abi.imports.kill_job!(99999, 2)).toBe(-71);
 });
 
@@ -590,6 +604,7 @@ test("poll timeout, invalid subscriptions and filesystem completion do not corru
     jobCleanupReady: f.supervisor.jobCleanupReady.bind(f.supervisor),
     spawn: f.supervisor.spawn.bind(f.supervisor),
     wait: f.supervisor.wait.bind(f.supervisor),
+    waitid: f.supervisor.waitid.bind(f.supervisor),
     childExited: f.supervisor.childExited.bind(f.supervisor),
     kill: f.supervisor.kill.bind(f.supervisor),
     killJob: f.supervisor.killJob.bind(f.supervisor),
@@ -1254,9 +1269,10 @@ test("repeated child readiness polling does not collect the later consuming wait
     expect(f.supervisor.get(pid)).toBeDefined();
     expect(f.supervisor.childExited(f.pid, pid)).toBe(true);
   }
-  expect(f.abi.imports.wait!(pid, 64)).toBe(0);
-  expect(f.view().getInt32(68, true)).toBe(37);
-  expect(f.abi.imports.wait!(pid, 64)).toBe(-12);
+  expect(f.abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
+  expect(f.view().getInt32(64, true)).toBe(pid);
+  expect(f.view().getInt32(72, true)).toBe(37);
+  expect(f.abi.imports.waitid!(1, pid, 5, 64)).toBe(-12);
   expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(-12);
 });
 

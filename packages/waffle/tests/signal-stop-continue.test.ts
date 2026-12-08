@@ -784,7 +784,7 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
         (import "runtime_proc" "fd_dup" (func $fd_dup (param i32 i32 i32) (result i32)))
         (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
         (import "runtime_proc" "kill" (func $kill (param i32 i32) (result i32)))
-        (import "runtime_proc" "wait_pid" (func $wait_pid (param i32 i32 i32) (result i32)))
+        (import "runtime_proc" "waitid" (func $waitid (param i32 i32 i32 i32) (result i32)))
         (import "runtime_proc" "poll" (func $poll (param i32 i32 i32 i32) (result i32)))
         (memory (export "memory") 1)
         (data (i32.const 512) "${escapedJson}")
@@ -828,20 +828,21 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 19))))
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const 0) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 20))))
 
-          ;; Consume with wait_pid(child, WUNTRACED=2) -> kind=3, value=19.
-          (if (call $wait_pid (local.get $child) (i32.const 2) (i32.const 300)) (then (call $fail (i32.const 21))))
-          (if (i32.ne (i32.load (i32.const 300)) (i32.const 3)) (then (call $fail (i32.const 22))))
-          (if (i32.ne (i32.load (i32.const 304)) (i32.const 19)) (then (call $fail (i32.const 23))))
-          ;; Second wait_pid(WUNTRACED) returns -EAGAIN (-6) because event was consumed once!
-          (if (i32.ne (call $wait_pid (local.get $child) (i32.const 2) (i32.const 300)) (i32.const -6)) (then (call $fail (i32.const 24))))
+          ;; Consume with waitid(P_PID, child, WSTOPPED|WNOHANG=3) -> si_code=5 (CLD_STOPPED), si_status=19.
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 3) (i32.const 300)) (then (call $fail (i32.const 21))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 5)) (then (call $fail (i32.const 22))))
+          (if (i32.ne (i32.load (i32.const 308)) (i32.const 19)) (then (call $fail (i32.const 23))))
+          ;; Second waitid(WSTOPPED|WNOHANG) returns 0 with si_pid=0 because event was consumed once!
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 3) (i32.const 300)) (then (call $fail (i32.const 24))))
+          (if (i32.ne (i32.load (i32.const 300)) (i32.const 0)) (then (call $fail (i32.const 24))))
 
           ;; Send SIGCONT (18) and poll CHILD_CONTINUED (kind 9).
           (if (call $kill (local.get $child) (i32.const 18)) (then (call $fail (i32.const 25))))
           (i32.store (i32.const 200) (i32.const 9))
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 26))))
-          (if (call $wait_pid (local.get $child) (i32.const 8) (i32.const 300)) (then (call $fail (i32.const 27))))
-          (if (i32.ne (i32.load (i32.const 300)) (i32.const 4)) (then (call $fail (i32.const 28))))
-          (if (i32.ne (i32.load (i32.const 304)) (i32.const 0)) (then (call $fail (i32.const 29))))
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 9) (i32.const 300)) (then (call $fail (i32.const 27))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 6)) (then (call $fail (i32.const 28))))
+          (if (i32.ne (i32.load (i32.const 308)) (i32.const 18)) (then (call $fail (i32.const 29))))
 
           ;; Feed 1 byte on pipe so resumed child finishes and exits 0.
           (i32.store (i32.const 0) (i32.const 16))
@@ -849,9 +850,9 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
           (if (call $fd_write (i32.const 11) (i32.const 0) (i32.const 1) (i32.const 8)) (then (call $fail (i32.const 30))))
           (i32.store (i32.const 200) (i32.const 2))
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 31))))
-          (if (call $wait_pid (local.get $child) (i32.const 0) (i32.const 300)) (then (call $fail (i32.const 32))))
-          (if (i32.ne (i32.load (i32.const 300)) (i32.const 0)) (then (call $fail (i32.const 33))))
-          (if (i32.ne (i32.load (i32.const 304)) (i32.const 0)) (then (call $fail (i32.const 34))))
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 5) (i32.const 300)) (then (call $fail (i32.const 32))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 1)) (then (call $fail (i32.const 33))))
+          (if (i32.ne (i32.load (i32.const 308)) (i32.const 0)) (then (call $fail (i32.const 34))))
 
           ;; Spawn child #2, stop it with SIGSTOP, then kill the stopped child with SIGKILL (9)!
           (local.set $child (call $spawn (i32.const 512) (i32.const ${spawnJson.length})))
@@ -863,13 +864,13 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
           (i32.store (i32.const 200) (i32.const 8))
           (i32.store (i32.const 204) (local.get $child))
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 38))))
-          (if (call $wait_pid (local.get $child) (i32.const 2) (i32.const 300)) (then (call $fail (i32.const 39))))
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 3) (i32.const 300)) (then (call $fail (i32.const 39))))
           (if (call $kill (local.get $child) (i32.const 9)) (then (call $fail (i32.const 40))))
           (i32.store (i32.const 200) (i32.const 2))
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 41))))
-          (if (call $wait_pid (local.get $child) (i32.const 0) (i32.const 300)) (then (call $fail (i32.const 42))))
-          (if (i32.ne (i32.load (i32.const 300)) (i32.const 1)) (then (call $fail (i32.const 43))))
-          (if (i32.ne (i32.load (i32.const 304)) (i32.const 9)) (then (call $fail (i32.const 44))))
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 5) (i32.const 300)) (then (call $fail (i32.const 42))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 2)) (then (call $fail (i32.const 43))))
+          (if (i32.ne (i32.load (i32.const 308)) (i32.const 9)) (then (call $fail (i32.const 44))))
 
           (drop (call $fd_close (i32.const 10)))
           (drop (call $fd_close (i32.const 11)))

@@ -477,5 +477,7 @@ export function serveGuestKillGroup(
       signal: preSwept.length > 0 ? Signal.SIGKILL : 0,
     };
   }
-  return deliverOwnerGroupTargets(image.root, targets, sig, preSwept);
+  return deliverOwnerGroupTargets(image.root, targets, sig, preSwept, {
+    callerLogicalPid: caller.row.processIdentity.pid,
+  });
 }

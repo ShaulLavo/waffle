@@ -135,8 +135,13 @@ test(
     const procImports = imports
       .filter((entry) => entry.module === "runtime_proc")
       .map((entry) => entry.name);
-    for (const required of ["cwd", "fork_begin", "fork_exit", "fork_restore", "exec", "wait_pid"]) {
+    for (const required of ["cwd", "fork_begin", "fork_exit", "fork_restore", "exec", "waitid"]) {
       assert.ok(procImports.includes(required), `git.wasm missing runtime_proc.${required}`);
     }
+    assert.ok(!procImports.includes("wait"), "git.wasm still imports retired runtime_proc.wait");
+    assert.ok(
+      !procImports.includes("wait_pid"),
+      "git.wasm still imports retired runtime_proc.wait_pid",
+    );
   },
 );

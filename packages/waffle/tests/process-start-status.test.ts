@@ -106,7 +106,7 @@ for (const [error, errno] of [
       release();
       await finished;
       expect(abi.imports.start_status!(f.pid)).toBe(errno);
-      expect(abi.imports.wait!(f.pid, 64)).toBe(0);
+      expect(abi.imports.waitid!(1, f.pid, 5, 64)).toBe(0);
       expect(abi.imports.start_status!(f.pid)).toBe(-12);
     } finally {
       release();
@@ -128,9 +128,9 @@ for (const status of [0, 126, 127])
     try {
       await f.supervisor.start(f.pid);
       expect(abi.imports.start_status!(f.pid)).toBe(0);
-      expect(abi.imports.wait!(f.pid, 64)).toBe(0);
+      expect(abi.imports.waitid!(1, f.pid, 5, 64)).toBe(0);
       const view = new DataView(f.memory.buffer);
-      expect([view.getUint32(64, true), view.getInt32(68, true)]).toEqual([0, status]);
+      expect([view.getInt32(68, true), view.getInt32(72, true)]).toEqual([1, status]);
       expect(abi.imports.start_status!(f.pid)).toBe(-12);
     } finally {
       f.dispose();
@@ -230,7 +230,7 @@ for (const at of ["scan", "wait"] as const)
       f.supervisor.exit(f.pid, 23);
       expect(abi.imports.poll!(0, 1, 0, 64)).toBe(1);
       expect(abi.imports.start_status!(f.pid)).toBe(0);
-      expect(abi.imports.wait!(f.pid, 96)).toBe(0);
+      expect(abi.imports.waitid!(1, f.pid, 5, 96)).toBe(0);
       expect(abi.imports.poll!(0, 1, 0, 64)).toBe(-12);
     } finally {
       f.dispose();

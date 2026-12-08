@@ -155,13 +155,16 @@ function parseSignalSetField(object: object, key: string): bigint | undefined {
   return bits;
 }
 
-function parseOptionalExactDescriptors(object: object): boolean | undefined {
-  if (!objectHasOwn(object, "exactDescriptors")) return undefined;
-  const value = (object as Record<string, unknown>).exactDescriptors;
+function parseOptionalBoolField(object: object, key: string): boolean | undefined {
+  if (!objectHasOwn(object, key)) return undefined;
+  const value = (object as Record<string, unknown>)[key];
   if (value === undefined) return undefined;
-  if (typeof value !== "boolean")
-    throw new ProcessError(ProcessErrno.INVAL, "invalid exactDescriptors flag");
+  if (typeof value !== "boolean") throw new ProcessError(ProcessErrno.INVAL, `invalid ${key} flag`);
   return value;
+}
+
+function parseOptionalExactDescriptors(object: object): boolean | undefined {
+  return parseOptionalBoolField(object, "exactDescriptors");
 }
 
 function parseOptionalFileActions(
@@ -192,6 +195,7 @@ const EXEC_DISALLOWED_FIELDS = [
   "signalMask",
   "signalDefault",
   "searchPath",
+  "observeStart",
 ] as const;
 
 function rejectExecOnlyFields(request: object): void {
@@ -293,6 +297,7 @@ export function parseSpawnRequestJson(
     throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description");
   }
   const exactDescriptors = parseOptionalExactDescriptors(object!);
+  const observeStart = parseOptionalBoolField(object!, "observeStart");
   const fds = parseSpawnFds(object!, exactDescriptors, descriptors);
   const fileActions = parseOptionalFileActions(object!, exactDescriptors);
   const signalMask = parseSignalSetField(object!, "signalMask");
@@ -308,6 +313,7 @@ export function parseSpawnRequestJson(
     ...(object as SpawnRequest),
     fds,
     ...(exactDescriptors === undefined ? {} : { exactDescriptors }),
+    ...(observeStart === undefined ? {} : { observeStart }),
     ...(fileActions === undefined ? {} : { fileActions }),
     ...(signalMask === undefined ? {} : { signalMask }),
     ...(signalDefault === undefined ? {} : { signalDefault }),

@@ -130,7 +130,7 @@ async function joinQuiescence(pending: readonly Promise<void>[]): Promise<void> 
 /** Owns exit confirmation and consumer retirement through the last physical stop. */
 export class ProcessRetirement {
   private readonly listeners = new Set<(event: ChildExitEvent) => void>();
-  private readonly quiescentListeners = new Set<(event: ChildExitEvent) => void>();
+  private readonly quiescentListeners = new Set<(event: ChildExitEvent) => void | Promise<void>>();
   private readonly jobListeners = new Map<number, Set<() => void>>();
   private readonly cleanupListeners = new Map<number, Set<() => void>>();
   /** Retain revoked records and late handles if their safety fence rejects, even after disposal. */
@@ -260,7 +260,7 @@ export class ProcessRetirement {
       this.listeners.delete(listener);
     };
   }
-  onProcessQuiescent(listener: (event: ChildExitEvent) => void): () => void {
+  onProcessQuiescent(listener: (event: ChildExitEvent) => void | Promise<void>): () => void {
     this.quiescentListeners.add(listener);
     return () => {
       this.quiescentListeners.delete(listener);
@@ -475,6 +475,23 @@ export class ProcessRetirement {
       fenceFailed = true;
       this.failRetirementFence(record, error);
     }
+    const runQuiescent = (event: ChildExitEvent, after: () => void) => {
+      const pending: Promise<void>[] = [];
+      for (const listener of Array.from(this.quiescentListeners)) {
+        this.host.safely(() => {
+          const result = listener(event);
+          if (result) pending.push(result);
+        });
+      }
+      if (pending.length === 0) {
+        after();
+        return;
+      }
+      void joinQuiescence(pending).then(after, (error) => {
+        this.host.report(error);
+        after();
+      });
+    };
     const publishStandard = () => {
       const event = Object.freeze({
         pid,
@@ -484,9 +501,7 @@ export class ProcessRetirement {
       });
       // Publish shared collectibility before host waits or public exit observers can
       // consume the result and synchronously reserve replacement capacity.
-      for (const listener of Array.from(this.quiescentListeners))
-        this.host.safely(() => listener(event));
-      this.finalizePublishedRecord(record, winner, event, true);
+      runQuiescent(event, () => this.finalizePublishedRecord(record, winner, event, true));
     };
     const publishNoWorker = () => {
       const event = Object.freeze({
@@ -496,17 +511,19 @@ export class ProcessRetirement {
         result: winner,
       });
       const finalizer = record.finalizer!;
-      const directConfirm = () => {
-        record.confirmDirect?.();
-      };
+      const directConfirm = () => record.confirmDirect?.();
       if (finalizer.state === "pending") {
-        // Single synchronous turn: publishNativeReturn -> settleStamp -> directConfirm -> untrack,
-        // then retirement bookkeeping + remaining listeners once after step (3).
+        // Single turn: publishNativeReturn -> settleStamp -> directConfirm -> untrack,
+        // then retirement bookkeeping + remaining listeners once after confirmation settles.
         finalizer.finishNormal(directConfirm, () => {
           this.finalizePublishedRecord(record, winner, event, false);
           this.completeNoWorkerRetirement(record);
-          for (const listener of Array.from(this.quiescentListeners))
-            this.host.safely(() => listener(event));
+          for (const listener of Array.from(this.quiescentListeners)) {
+            this.host.safely(() => {
+              const res = listener(event);
+              if (res) void res.catch((error) => this.host.report(error));
+            });
+          }
         });
         return;
       }
@@ -517,9 +534,7 @@ export class ProcessRetirement {
         this.releaseRetiredConsumer(record);
         finalizer.settleAbandoned();
       }
-      for (const listener of Array.from(this.quiescentListeners))
-        this.host.safely(() => listener(event));
-      this.finalizePublishedRecord(record, winner, event, false);
+      runQuiescent(event, () => this.finalizePublishedRecord(record, winner, event, false));
     };
     const publish = () => {
       if (record.finalizer && record.image.nativeAcquisition.kind === "not-invoked") {

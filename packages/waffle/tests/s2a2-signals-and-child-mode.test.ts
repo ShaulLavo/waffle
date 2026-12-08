@@ -333,7 +333,7 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
   expect(imp.process_id!()).toBe(childPid);
   expect(imp.parent_process_id!()).toBe(parentPid);
   // ECHILD rows (against live siblingPid)
-  expect(imp.wait!(siblingPid, 0)).toBe(-ECHILD);
+  expect(imp.waitid!(1, siblingPid, 4, 0)).toBe(-ECHILD);
   expect(imp.wait_job!(1, 0)).toBe(-ECHILD);
   expect(imp.start_status!(siblingPid)).toBe(-ECHILD);
   expect(imp.probe_process!(siblingPid)).toBe(-ECHILD);
