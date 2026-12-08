@@ -1324,7 +1324,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
           [4, "bad_omitted_sp_restore"],
         ],
       }),
-      /reads linear memory through a post-snapshot stack address/,
+      /reads an unnormalized __stack_pointer/,
     );
 
     //     (c) Negative: catch omits __stack_pointer restore after throwing callee (which lowers SP and skips epilogue); post-restore continuation calls a separate callee.
@@ -1413,7 +1413,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
           [4, "bad_inlined_callee_sp_reload"],
         ],
       }),
-      /reads linear memory through a post-snapshot stack address/,
+      /reads an unnormalized __stack_pointer/,
     );
 
     // 24. Negative: two catch arms (inner handles tag 1 cleanly, outer handles tag 0 with bad SP write) joining at one landing site.
@@ -1556,7 +1556,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
       }),
       /calls a function with an unnormalized __stack_pointer/,
     );
-    //     (b) Positive: normalized-SP tail landing passes.
+    //     (b) Positive: epilogued tail landing at caller entry SP passes.
     const cleanTailLanding = wasmFunctionBody(
       [[2, 0x7f]],
       [
@@ -1566,7 +1566,8 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         0x1f, 0x40, 1, 0x00, 0, 0,
         0x20, 1,
         0x04, 0x40,
-        0x12, 1, // return_call fork_restore (SP normalized in catch!)
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0, // epilogue restores caller entry SP (Offset(0)) before tail call
+        0x12, 1, // return_call fork_restore
         0x0b,
         0x10, 0,
         0x45,
@@ -1848,7 +1849,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
 
     // 30. Straight-line split fork_begin/fork_restore where a child-only allocation dominates both catch and restore:
     //     (a) Negative: catch omits SP restore before tail-call fork_restore.
-    const straightLineSplitBody = (restoreSpInCatch: boolean) =>
+    const straightLineSplitBody = (epilogueSpInCatch: boolean) =>
       wasmFunctionBody(
         [[1, 0x7f]], // local 0: $fp
         [
@@ -1863,7 +1864,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
           0x00,
           0x0b, // end catch block
         ]
-          .concat(restoreSpInCatch ? [0x20, 0, 0x24, 0] : [])
+          .concat(epilogueSpInCatch ? [0x20, 0, 0x41, 16, 0x6a, 0x24, 0] : [])
           .concat([
             0x12, 1, // return_call fork_restore
           ]),
@@ -1876,7 +1877,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
       }),
       /calls a function with an unnormalized __stack_pointer/,
     );
-    //     (b) Positive: clean baseline explicitly restores pre-snapshot $fp in catch.
+    //     (b) Positive: clean baseline explicitly epilogues SP to caller entry SP ($fp + 16) in catch before tail restore.
     assertValidAndVerify(
       forkBinaryModule({
         definedTypes: [1],
@@ -1992,7 +1993,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         bodies: [dirtyDirectExcEntry],
         funcNames: [[3, "bad_dirty_direct_exc_entry"]],
       }),
-      /reads linear memory through a post-snapshot stack address/,
+      /reads an unnormalized __stack_pointer/,
     );
 
     // 33. Catch-path offset reconstruction & const-join invalidation:
@@ -2060,7 +2061,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
       }),
       /calls a function with an unnormalized __stack_pointer/,
     );
-    //     (c) Negative: late predecessor joins a different constant on the operand stack before i32.sub in catch.
+    //     (c) Negative: asymmetric late predecessor invalidates operand-stack constant AFTER first i32.sub visit.
     const constJoinInvalidation = wasmFunctionBody(
       [[3, 0x7f]], // local 0: $f0, local 1: $f1, local 2: flag
       [
@@ -2074,16 +2075,18 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         0x0b,
         0x00,
         0x0b,
-        // Catch computes $f0 - (flag ? 16 : 32) via block result join on operand stack:
+        // Short arm reaches join & i32.sub first with const 16; padded else arm arrives later with const 32:
         0x20, 0, // push $f0
         0x20, 2,
         0x04, 0x7f, // if (result i32)
-        0x41, 16, // first predecessor pushes constant 16 (matching -112!)
+        0x41, 16, // short arm: reaches end-if, i32.sub, global.set FIRST!
         0x05, // else
-        0x41, 32, // late predecessor pushes constant 32 (invalidates constant!)
-        0x0b, // end if -> joined stack slot has constVal = undefined!
-        0x6b, // i32.sub ($f0 - unknown) -> PROV_POST_STACK!
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, // nops delay else arm in FIFO queue past first downstream visit!
+        0x41, 32, // late predecessor invalidates stack const -> must requeue i32.sub!
+        0x0b, // end if
+        0x6b, // i32.sub ($f0 - unknown) -> PROV_POST_STACK on requeue!
         0x24, 0, // global.set 0 -> MUST BE REJECTED!
+        0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0, // epilogue
         0x12, 1, // return_call fork_restore
       ],
     );
@@ -2094,6 +2097,311 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         funcNames: [[3, "bad_const_join_invalidation"]],
       }),
       /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
+    );
+    //     (d) Negative: asymmetric late predecessor invalidates local constant (localConsts) AFTER first i32.sub visit.
+    const localConstJoinInvalidation = wasmFunctionBody(
+      [[4, 0x7f]], // local 0: $f0, local 1: $f1, local 2: flag, local 3: disp
+      [
+        0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 0, 0x24, 0, // $f0 = -96
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $f1 = -112
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x10, 0, // call fork_begin (D_snap = -112)
+        0x1a,
+        0x08, 0,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 2,
+        0x04, 0x40,
+        0x41, 16, 0x21, 3, // short arm sets local 3 = 16 and visits i32.sub FIRST!
+        0x05,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, // nops delay else arm past first downstream visit!
+        0x41, 32, 0x21, 3, // late arm sets local 3 = 32 -> clears localConsts[3] & requeues!
+        0x0b,
+        0x20, 0, 0x20, 3, 0x6b, 0x24, 0, // $f0 - local 3 -> PROV_POST_STACK on requeue!
+        0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0,
+        0x12, 1,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [localConstJoinInvalidation],
+        funcNames: [[3, "bad_local_const_join_invalidation"]],
+      }),
+      /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
+    );
+
+    // 34. Exit SP vs in-function landing frame, deferred normalization, and bare SP read:
+    //     (a) Negative: tail landing return_call fork_restore with SP still at function's own -16 frame (no epilogue).
+    const unepiloguedTailLanding = wasmFunctionBody(
+      [[1, 0x7f]],
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = -16
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x10, 0, // call fork_begin
+        0x1a,
+        0x08, 0,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 0, 0x24, 0, // restores $fp (-16), NOT caller entry SP (0)!
+        0x12, 1, // return_call fork_restore leaks -16 frame to caller!
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [unepiloguedTailLanding],
+        funcNames: [[3, "bad_unepilogued_tail_landing"]],
+      }),
+      /calls a function with an unnormalized __stack_pointer/,
+    );
+    //     (b) Negative: ordinary call fork_restore continuation returns without epilogue (SP still at -16).
+    const unepiloguedReturnBody = wasmFunctionBody(
+      [[2, 0x7f]],
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = -16
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x08, 0,
+        0x0b,
+        0x41, 0, 0x0f, // INVALID: returns with SP still at -16 (missing epilogue)!
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 0, 0x24, 0,
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, unepiloguedReturnBody],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_unepilogued_return"],
+        ],
+      }),
+      /returns with an unnormalized __stack_pointer/,
+    );
+    //     (c) Negative: deferred normalization writes an earlier outer frame $f0 (-96) instead of live landing frame $f1 (-112).
+    const wrongDeferredNormalize = wasmFunctionBody(
+      [[3, 0x7f]], // local 0: $f0, local 1: $f1, local 2: landed
+      [
+        0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 0, 0x24, 0, // $f0 = -96
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $f1 = -112
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 2,
+        0x10, 3, // call __waffle_fork (D_snap = -112)
+        0x45,
+        0x04, 0x40,
+        0x20, 1, 0x41, 32, 0x6b, 0x24, 0, // child lowers SP from $f1 without global.get $sp
+        0x08, 0,
+        0x0b,
+        0x20, 0, 0x24, 0, // INVALID deferred normalize: writes $f0 (-96), not $f1 (-112) or 0!
+        0x10, 4, // call noopCallee -> must reject because SP stayed unnormalized!
+        0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0,
+        0x41, 0, 0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        // catch omits SP restore
+        0x41, 1, 0x21, 2,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 0, 1],
+        bodies: [cleanHelperBody, noopCallee, wrongDeferredNormalize],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "noop_cont"],
+          [5, "bad_wrong_deferred_normalize"],
+        ],
+      }),
+      /calls a function with an unnormalized __stack_pointer/,
+    );
+    //     (d) Negative: bare global.get $sp (dropped without load/call) in restored mode while SP is unnormalized.
+    const bareDirtySpRead = wasmFunctionBody(
+      [[2, 0x7f]],
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x20, 0, 0x41, 32, 0x6b, 0x24, 0, // child lowers SP from $fp without global.get $sp
+        0x08, 0,
+        0x0b,
+        0x23, 0, 0x1a, // INVALID bare global.get $sp before normalization!
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0, // later epilogue does not excuse earlier dirty SP read
+        0x41, 0, 0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, bareDirtySpRead],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_bare_dirty_sp_read"],
+        ],
+      }),
+      /reads an unnormalized __stack_pointer/,
+    );
+
+    // 35. Catch-path read checks and uncertain stack-address arithmetic provenance:
+    //     (a) Negative: catch path reads child-frame memory BEFORE fork_restore (then restores SP cleanly).
+    const catchPathChildRead = wasmFunctionBody(
+      [[4, 0x7f]], // local 0: $fp, local 1: landed, local 2: child_sp, local 3: leaked_scalar
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x23, 0, 0x41, 32, 0x6b, 0x22, 2, 0x24, 0, // child_sp = sp - 32
+        0x08, 0,
+        0x0b,
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x20, 3, // returns leaked scalar read in catch
+        0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 2, 0x28, 2, 0, 0x21, 3, // INVALID: catch path reads linear memory via child_sp before fork_restore!
+        0x20, 0, 0x24, 0, // clean SP restore afterwards does not hide the catch read
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, catchPathChildRead],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_catch_child_read"],
+        ],
+      }),
+      /fork landing path in bad_catch_child_read reads linear memory through a post-snapshot stack address/,
+    );
+    //     (b) Negative: child computes $fp + unknown_disp (i32.add with non-const) and continuation loads from it.
+    const unknownAddDisplacementBody = wasmFunctionBody(
+      [[4, 0x7f]], // local 0: $fp, local 1: landed, local 2: dyn_disp, local 3: addr
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x20, 0, 0x20, 2, 0x6a, 0x21, 3, // addr = $fp + dyn_disp (could be negative -> child frame!)
+        0x08, 0,
+        0x0b,
+        0x20, 3, 0x28, 2, 0, // INVALID post-restore read through uncertain child-computed stack address!
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 0, 0x24, 0,
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, unknownAddDisplacementBody],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_unknown_add_disp"],
+        ],
+      }),
+      /reads linear memory through a post-snapshot stack address/,
+    );
+    //     (c) Negative: pre joins two distinct frame bases ($f0 vs $f1 -> DynPre), child offsets it, continuation reads it.
+    const joinedPreBaseOffsetBody = wasmFunctionBody(
+      [[5, 0x7f]], // local 0: $f0, local 1: $f1, local 2: landed, local 3: joined_base, local 4: derived
+      [
+        0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 0, 0x24, 0, // $f0 = -96
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $f1 = -112
+        0x20, 2,
+        0x04, 0x7f,
+        0x20, 0,
+        0x05,
+        0x20, 1,
+        0x0b,
+        0x21, 3, // joined_base = join($f0, $f1) = PROV_DYN_PRE
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 2,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x20, 3, 0x41, 4, 0x6a, 0x21, 4, // child offsets uncertain DynPre base -> PROV_POST_STACK!
+        0x08, 0,
+        0x0b,
+        0x20, 4, 0x28, 2, 0, // INVALID read through uncertain stack address!
+        0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0,
+        0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 1, 0x24, 0,
+        0x41, 1, 0x21, 2,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, joinedPreBaseOffsetBody],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_joined_pre_base_offset"],
+        ],
+      }),
+      /reads linear memory through a post-snapshot stack address/,
     );
   });
 });

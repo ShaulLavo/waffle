@@ -144,6 +144,7 @@ interface AbstractState {
   readonly stack: number[];
   readonly consts: (number | undefined)[];
   sp: number;
+  restoreTargetOffset: number | undefined;
 }
 
 function cloneState(state: AbstractState): AbstractState {
@@ -153,6 +154,7 @@ function cloneState(state: AbstractState): AbstractState {
     stack: state.stack.slice(),
     consts: state.consts.slice(),
     sp: state.sp,
+    restoreTargetOffset: state.restoreTargetOffset,
   };
 }
 
@@ -176,6 +178,13 @@ function mergeIntoState(
   const nextSp = joinProv(existing.sp, incoming.sp);
   if (nextSp !== existing.sp) {
     existing.sp = nextSp;
+    changed = true;
+  }
+  if (
+    existing.restoreTargetOffset !== undefined &&
+    existing.restoreTargetOffset !== incoming.restoreTargetOffset
+  ) {
+    existing.restoreTargetOffset = undefined;
     changed = true;
   }
   for (let index = 0; index < existing.locals.length; index++) {
@@ -223,7 +232,7 @@ interface AnalysisContext {
   readonly snapOffset: number;
   readonly expectedOffset: number;
   readonly preFrameOffsets: Set<number>;
-  readonly restoredFrameOffsets: Set<number>;
+  readonly tryEntrySp: Map<number, number | undefined>;
   readonly frameEntryHeight: Map<ControlFrame, number>;
 }
 
@@ -248,14 +257,27 @@ function pushSafeMany(state: AbstractState, count: number): void {
   for (let idx = 0; idx < count; idx++) pushValue(state, PROV_SAFE);
 }
 
-function checkNoPostStack(ctx: AnalysisContext, values: readonly number[], reason: string): void {
-  if (ctx.mode !== "restored") return;
+function checkNoPostStack(
+  ctx: AnalysisContext,
+  values: readonly number[],
+  reason: string,
+  requireKnownPreInCatch = false,
+): void {
+  if (ctx.mode !== "catch" && ctx.mode !== "restored") return;
+  const phaseLabel = ctx.mode === "catch" ? "path" : "continuation";
   for (const value of values) {
     assert.notEqual(
       value,
       PROV_POST_STACK,
-      `${ctx.path}: fork landing continuation in ${ctx.fn.name} ${reason}`,
+      `${ctx.path}: fork landing ${phaseLabel} in ${ctx.fn.name} ${reason}`,
     );
+    if (requireKnownPreInCatch && ctx.mode === "catch") {
+      assert.notEqual(
+        value,
+        PROV_DYN_PRE,
+        `${ctx.path}: fork landing ${phaseLabel} in ${ctx.fn.name} ${reason}`,
+      );
+    }
   }
 }
 
@@ -277,6 +299,7 @@ function branchStateForFrame(
     stack: nextStack,
     consts: nextConsts,
     sp: state.sp,
+    restoreTargetOffset: state.restoreTargetOffset,
   };
 }
 
@@ -297,8 +320,12 @@ function exceptionStateForEdge(
     ctx.stackPointerGlobal >= 0 &&
     (srcInstr.kind === "call" || srcInstr.kind === "call_indirect");
   let nextSp = state.sp;
+  let restoreTargetOffset = state.restoreTargetOffset;
   if (calleeMayClobberSp) {
     nextSp = ctx.mode === "pre" ? PROV_DYN_PRE : PROV_POST_STACK;
+    if (ctx.mode === "restored") {
+      restoreTargetOffset = ctx.tryEntrySp.get(edge.tryStartIdx);
+    }
   }
   return {
     locals: state.locals.slice(),
@@ -306,6 +333,7 @@ function exceptionStateForEdge(
     stack: nextStack,
     consts: nextConsts,
     sp: nextSp,
+    restoreTargetOffset,
   };
 }
 
@@ -335,11 +363,8 @@ function evalStackArithmetic(
   if (!isSub && isOffsetProv(rhs.prov) && lhs.constVal !== undefined) {
     return evalOffsetArithmetic(ctx, false, offsetFromProv(rhs.prov), lhs.constVal);
   }
-  if (isSub && isStackBase(lhs.prov)) {
+  if (isStackBase(lhs.prov) || (!isSub && isStackBase(rhs.prov))) {
     return ctx.mode === "child" || ctx.mode === "catch" ? PROV_POST_STACK : PROV_DYN_PRE;
-  }
-  if (!isSub && (isStackBase(lhs.prov) || isStackBase(rhs.prov))) {
-    return ctx.mode === "pre" ? PROV_DYN_PRE : PROV_SAFE;
   }
   return PROV_SAFE;
 }
@@ -390,24 +415,32 @@ function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractSta
     `${ctx.path}: fork landing continuation in ${ctx.fn.name} writes post-snapshot stack address to __stack_pointer`,
   );
   if (state.sp === PROV_POST_STACK) {
-    if (isOffsetProv(prov) && ctx.restoredFrameOffsets.has(offsetFromProv(prov))) {
+    const matchesTarget =
+      isOffsetProv(prov) &&
+      (offsetFromProv(prov) === 0 || offsetFromProv(prov) === state.restoreTargetOffset);
+    if (matchesTarget) {
       state.sp = prov;
+      state.restoreTargetOffset = undefined;
     }
     return;
   }
-  if (isOffsetProv(prov)) {
-    ctx.restoredFrameOffsets.add(offsetFromProv(prov));
-    state.sp = prov;
-    return;
-  }
-  state.sp = PROV_DYN_PRE;
+  state.sp = isOffsetProv(prov) ? prov : PROV_DYN_PRE;
+  state.restoreTargetOffset = undefined;
 }
 
 function checkSpNormalized(ctx: AnalysisContext, state: AbstractState, reason: string): void {
   if (ctx.mode !== "restored" || ctx.stackPointerGlobal < 0) return;
-  assert.notEqual(
+  assert.ok(
+    isOffsetProv(state.sp),
+    `${ctx.path}: fork landing continuation in ${ctx.fn.name} ${reason}`,
+  );
+}
+
+function checkSpAtExit(ctx: AnalysisContext, state: AbstractState, reason: string): void {
+  if (ctx.mode !== "restored" || ctx.stackPointerGlobal < 0) return;
+  assert.equal(
     state.sp,
-    PROV_POST_STACK,
+    PROV_OFFSET_ZERO,
     `${ctx.path}: fork landing continuation in ${ctx.fn.name} ${reason}`,
   );
 }
@@ -418,7 +451,9 @@ function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractSta
     const sig = ctx.model.types[ctx.model.funcTypes[instr.index!]!]!;
     const args = popMany(state, sig.params.length);
     checkNoPostStack(ctx, args, "passes a post-snapshot stack address to a callee");
-    if (instr.kind === "return_call" || index !== ctx.site) {
+    if (instr.kind === "return_call") {
+      checkSpAtExit(ctx, state, "calls a function with an unnormalized __stack_pointer");
+    } else if (index !== ctx.site) {
       checkSpNormalized(ctx, state, "calls a function with an unnormalized __stack_pointer");
     }
     if (instr.kind === "call") pushSafeMany(state, sig.results.length);
@@ -428,24 +463,33 @@ function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractSta
     const sig = ctx.model.types[instr.index!]!;
     const args = popMany(state, sig.params.length + 1);
     checkNoPostStack(ctx, args, "passes a post-snapshot stack address to an indirect callee");
-    checkSpNormalized(ctx, state, "calls an indirect function with an unnormalized __stack_pointer");
+    if (instr.kind === "return_call_indirect") {
+      checkSpAtExit(ctx, state, "calls an indirect function with an unnormalized __stack_pointer");
+    } else {
+      checkSpNormalized(ctx, state, "calls an indirect function with an unnormalized __stack_pointer");
+    }
     if (instr.kind === "call_indirect") pushSafeMany(state, sig.results.length);
     return true;
   }
   if (instr.kind === "mem_load") {
     const args = popMany(state, instr.pops ?? 1);
-    checkNoPostStack(ctx, args, "reads linear memory through a post-snapshot stack address");
+    checkNoPostStack(ctx, args, "reads linear memory through a post-snapshot stack address", true);
     pushSafeMany(state, instr.pushes ?? 1);
     return true;
   }
   if (instr.kind === "mem_store") {
     const args = popMany(state, instr.pops ?? 2);
-    checkNoPostStack(ctx, args, "writes linear memory using a post-snapshot stack address");
+    if (ctx.mode === "restored") {
+      checkNoPostStack(ctx, args, "writes linear memory using a post-snapshot stack address");
+    }
     return true;
   }
   if (instr.kind === "mem_copy") {
     const args = popMany(state, instr.pops ?? 3);
-    checkNoPostStack(ctx, args, "copies linear memory using a post-snapshot stack address");
+    const addrs = args.slice(1);
+    const len = args.slice(0, 1);
+    checkNoPostStack(ctx, addrs, "copies linear memory using a post-snapshot stack address", true);
+    checkNoPostStack(ctx, len, "copies linear memory using a post-snapshot stack address");
     return true;
   }
   return false;
@@ -476,7 +520,12 @@ function applyNonControlEffect(ctx: AnalysisContext, index: number, state: Abstr
     return;
   }
   if (instr.kind === "global_get") {
-    pushValue(state, instr.index === ctx.stackPointerGlobal ? state.sp : PROV_SAFE);
+    if (instr.index === ctx.stackPointerGlobal) {
+      checkSpNormalized(ctx, state, "reads an unnormalized __stack_pointer");
+      pushValue(state, state.sp);
+      return;
+    }
+    pushValue(state, PROV_SAFE);
     return;
   }
   if (instr.kind === "global_set") {
@@ -525,6 +574,19 @@ function mergeFiltered(
   mergeIntoState(states, target, incoming, queue, inQueue);
 }
 
+function recordTryEntrySp(
+  tryEntrySp: Map<number, number | undefined>,
+  index: number,
+  sp: number,
+): void {
+  const offset = isOffsetProv(sp) ? offsetFromProv(sp) : undefined;
+  if (!tryEntrySp.has(index)) {
+    tryEntrySp.set(index, offset);
+    return;
+  }
+  if (tryEntrySp.get(index) !== offset) tryEntrySp.set(index, undefined);
+}
+
 function propagateControlSuccessors(
   ctx: AnalysisContext,
   index: number,
@@ -543,6 +605,9 @@ function propagateControlSuccessors(
   ) {
     const frame = ctx.cfg.blockFrames.get(index)!;
     if (instr.kind === "if") popValue(state);
+    if (instr.kind === "try_table" && (ctx.mode === "pre" || ctx.mode === "restored")) {
+      recordTryEntrySp(ctx.tryEntrySp, index, state.sp);
+    }
     ctx.frameEntryHeight.set(frame, Math.max(0, state.stack.length - frame.paramCount));
     for (const next of ctx.cfg.normalSucc[index]!) {
       mergeFiltered(states, next, state, queue, inQueue, allowed);
@@ -584,12 +649,12 @@ function propagateControlSuccessors(
     return;
   }
   if (instr.kind === "return") {
-    checkSpNormalized(ctx, state, "returns with an unnormalized __stack_pointer");
+    checkSpAtExit(ctx, state, "returns with an unnormalized __stack_pointer");
     return;
   }
   if (instr.kind === "unreachable") return;
   if (instr.kind === "end" && index === ctx.fn.instrs.length - 1) {
-    checkSpNormalized(ctx, state, "returns with an unnormalized __stack_pointer");
+    checkSpAtExit(ctx, state, "returns with an unnormalized __stack_pointer");
     return;
   }
   for (const next of ctx.cfg.normalSucc[index]!) {
@@ -779,6 +844,7 @@ interface PreSnapshotResult {
   readonly snapOffset: number;
   readonly preStateAtBegin: AbstractState;
   readonly preFrameOffsets: Set<number>;
+  readonly tryEntrySp: Map<number, number | undefined>;
   readonly frameEntryHeight: Map<ControlFrame, number>;
 }
 
@@ -792,12 +858,14 @@ function computePreSnapshot(
 ): PreSnapshotResult | undefined {
   const frameEntryHeight = new Map<ControlFrame, number>();
   const preFrameOffsets = new Set<number>([0]);
+  const tryEntrySp = new Map<number, number | undefined>();
   const entryState: AbstractState = {
     locals: new Array<number>(fn.localCount).fill(PROV_SAFE),
     localConsts: new Array<number | undefined>(fn.localCount).fill(undefined),
     stack: [],
     consts: [],
     sp: PROV_OFFSET_ZERO,
+    restoreTargetOffset: undefined,
   };
   const ctxPre: AnalysisContext = {
     path,
@@ -810,7 +878,7 @@ function computePreSnapshot(
     snapOffset: 0,
     expectedOffset: 0,
     preFrameOffsets,
-    restoredFrameOffsets: new Set<number>(),
+    tryEntrySp,
     frameEntryHeight,
   };
   const statesPre = runAbstractWorklist(ctxPre, 0, entryState, beginSite);
@@ -825,6 +893,7 @@ function computePreSnapshot(
     snapOffset: offsetFromProv(preStateAtBegin.sp),
     preStateAtBegin,
     preFrameOffsets,
+    tryEntrySp,
     frameEntryHeight,
   };
 }
@@ -841,7 +910,8 @@ function verifyBeginToRestorePair(
   siteOwnOffset: number | undefined,
   canReachSite: ReadonlySet<number>,
 ): boolean {
-  const { beginSite, snapOffset, preStateAtBegin, preFrameOffsets, frameEntryHeight } = beginInfo;
+  const { beginSite, snapOffset, preStateAtBegin, preFrameOffsets, tryEntrySp, frameEntryHeight } =
+    beginInfo;
   if (beginSite !== site && beginIsSite && siteOwnOffset !== undefined && siteOwnOffset < snapOffset) {
     return false;
   }
@@ -856,7 +926,7 @@ function verifyBeginToRestorePair(
     snapOffset,
     expectedOffset: snapOffset,
     preFrameOffsets,
-    restoredFrameOffsets: new Set<number>(),
+    tryEntrySp,
     frameEntryHeight,
   };
   const ctxCatch: AnalysisContext = {
@@ -880,21 +950,23 @@ function verifyBeginToRestorePair(
     expectedOffset >= snapOffset,
     `${path}: fork landing site in ${fn.name} expects a deeper frame than snapshot`,
   );
+  const isTailLanding = fn.instrs[site]!.kind === "return_call";
+  const landingTargetOffset = isTailLanding ? 0 : expectedOffset;
   const restoredSeed = cloneState(landingState);
+  restoredSeed.restoreTargetOffset = undefined;
   if (stackPointerGlobal >= 0) {
-    const matchesExpected =
-      isOffsetProv(restoredSeed.sp) && offsetFromProv(restoredSeed.sp) === expectedOffset;
-    if (!matchesExpected) restoredSeed.sp = PROV_POST_STACK;
-  }
-  const restoredFrameOffsets = new Set<number>();
-  for (const offset of preFrameOffsets) {
-    if (offset >= expectedOffset) restoredFrameOffsets.add(offset);
+    const matchesTarget =
+      isOffsetProv(restoredSeed.sp) && offsetFromProv(restoredSeed.sp) === landingTargetOffset;
+    if (!matchesTarget) {
+      restoredSeed.sp = PROV_POST_STACK;
+      restoredSeed.restoreTargetOffset = landingTargetOffset;
+    }
   }
   const ctxRestored: AnalysisContext = {
     ...ctxCatch,
     mode: "restored",
     expectedOffset,
-    restoredFrameOffsets,
+    tryEntrySp: new Map(tryEntrySp),
   };
   runAbstractWorklist(ctxRestored, site, restoredSeed);
   return true;

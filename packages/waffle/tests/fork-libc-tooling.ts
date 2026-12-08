@@ -86,7 +86,7 @@ export function verifyForkArtifactSet(root: string, sdk: string): void {
   );
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-bad-eh-alloca.wasm"), forkContract),
-    /writes non-pre-snapshot value to __stack_pointer before fork_restore|reads linear memory through a post-snapshot stack address/,
+    /writes non-pre-snapshot value to __stack_pointer before fork_restore|reads linear memory through a post-snapshot stack address|reads an unnormalized __stack_pointer/,
   );
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-start-command.wasm"), { sdk, forkProfile: "none" }),

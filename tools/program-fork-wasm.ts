@@ -998,6 +998,7 @@ interface TryTableScope {
 export interface ExceptionEdge {
   readonly from: number;
   readonly to: number;
+  readonly tryStartIdx: number;
   readonly targetFrame: ControlFrame;
   readonly pushedCount: number;
 }
@@ -1055,6 +1056,7 @@ function canInstrThrow(instr: DecodedInstr, mayThrow: ReadonlySet<number>): bool
 
 function recordExceptionEdge(
   from: number,
+  tryStartIdx: number,
   clause: ResolvedTryClause,
   excEdges: ExceptionEdge[],
   excEdgesFrom: ExceptionEdge[][],
@@ -1063,6 +1065,7 @@ function recordExceptionEdge(
   const edge: ExceptionEdge = {
     from,
     to: clause.targetFrame.branchTarget,
+    tryStartIdx,
     targetFrame: clause.targetFrame,
     pushedCount: clause.pushedCount,
   };
@@ -1082,14 +1085,14 @@ function emitScopeExceptionClauses(
 ): boolean {
   for (const clause of scope.clauses) {
     if (clause.kind === "catch_all" || clause.kind === "catch_all_ref") {
-      recordExceptionEdge(index, clause, excEdges, excEdgesFrom, addAllEdge);
+      recordExceptionEdge(index, scope.startIdx, clause, excEdges, excEdgesFrom, addAllEdge);
       return true;
     }
     const tag = clause.tag!;
     if (knownTag !== undefined && tag !== knownTag) continue;
     if (interceptedTags.has(tag)) continue;
     interceptedTags.add(tag);
-    recordExceptionEdge(index, clause, excEdges, excEdgesFrom, addAllEdge);
+    recordExceptionEdge(index, scope.startIdx, clause, excEdges, excEdgesFrom, addAllEdge);
     if (knownTag !== undefined) return true;
   }
   return false;
