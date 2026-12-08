@@ -76,9 +76,11 @@ import {
 } from "./abi/signal-handlers.js";
 import type { SignalDispatcher } from "./abi/signal-dispatcher.js";
 import {
+  isGuestWasmThrow,
   RestartClass,
   RestartError,
   runInterruptibleImport,
+  type RestartClassValue,
 } from "../core/control/signal-restart.js";
 import { signalPending, type SignalTransport, type SignalView } from "./signals.js";
 import {
@@ -724,19 +726,22 @@ export class ProcessABI {
     this.signalView.spawnDiagnostic = "";
     try {
       const request = this.spawnRequest(ptr, length);
-      if (!this.options.service.requestSpawn)
-        return this.options.service.spawn(this.options.pid, request);
-      return this.ownerSpawn(request);
+      const result = !this.options.service.requestSpawn
+        ? this.options.service.spawn(this.options.pid, request)
+        : this.ownerSpawn(request);
+      this.options.signalDispatcher?.dispatchAfterEffect();
+      return result;
     } catch (error) {
-      // spawnError rethrows an unwind; it reads hostile throws without trapping.
+      // spawnError rethrows an unwind or guest Wasm throw; it reads hostile throws without trapping.
       const normalized = spawnError(error);
       this.signalView.spawnDiagnostic = describeStartError(error);
+      this.options.signalDispatcher?.dispatchAfterEffect();
       throw normalized;
     }
   }
   /** The guest has nothing to unwind: a fatal signal withdraws or abandons the request.
-   * On job stop, cancel only if unclaimed; if the owner already claimed the lane, finish waiting
-   * for the committed result and park only after observing it (I10). */
+   * On job stop or deliverable handled signal, cancel only if unclaimed; if the owner already
+   * claimed the lane, finish waiting for the committed result and handle signals/stop after (I10). */
   private ownerSpawn(request: SpawnRequest): number {
     const service = this.options.service;
     const waitWord = this.options.park ?? this.options.wake;
@@ -746,10 +751,15 @@ export class ProcessABI {
       atomicsAdd(waitWord, 0, 1);
       atomicsNotify(waitWord, 0);
     });
+    let allowSignalCancel = true;
     try {
       for (;;) {
-        const outcome = this.runOwnerSpawnStep(request, waitWord);
+        const outcome = this.runOwnerSpawnStep(request, waitWord, allowSignalCancel);
         if (outcome === "retry") continue;
+        if (outcome === "retry-no-signal") {
+          allowSignalCancel = false;
+          continue;
+        }
         this.afterJobControlAction();
         return outcome;
       }
@@ -757,21 +767,42 @@ export class ProcessABI {
       unregister?.();
     }
   }
-  private runOwnerSpawnStep(request: SpawnRequest, waitWord: Int32Array): number | "retry" {
+  private canDispatchSpawnSignal(): boolean {
+    const dispatcher = this.options.signalDispatcher;
+    return (
+      dispatcher !== undefined &&
+      dispatcher.hasDispatcher &&
+      !dispatcher.isInCriticalSection &&
+      !this.landingPending
+    );
+  }
+  private runOwnerSpawnStep(
+    request: SpawnRequest,
+    waitWord: Int32Array,
+    allowSignalCancel: boolean,
+  ): number | "retry" | "retry-no-signal" {
     try {
-      return this.runOwnerSpawnAttempt(request, waitWord);
+      return this.runOwnerSpawnAttempt(request, waitWord, allowSignalCancel);
     } catch (error) {
-      if (error instanceof ExecutionUnwind) throw error;
+      if (error instanceof ExecutionUnwind || isGuestWasmThrow(error)) throw error;
       this.afterJobControlAction();
       throw error;
     }
   }
-  private runOwnerSpawnAttempt(request: SpawnRequest, waitWord: Int32Array): number | "retry" {
+  private runOwnerSpawnAttempt(
+    request: SpawnRequest,
+    waitWord: Int32Array,
+    allowSignalCancel: boolean,
+  ): number | "retry" | "retry-no-signal" {
     this.checkFatal();
     this.afterJobControlAction();
+    if (allowSignalCancel && this.pending() && this.canDispatchSpawnSignal()) {
+      const outcome = this.options.signalDispatcher!.dispatchPendingSignals();
+      if (outcome.kind !== "dispatched") return "retry-no-signal";
+    }
     const ticket = this.options.service.requestSpawn!(this.options.pid, request);
     try {
-      return this.waitSpawn(ticket, waitWord);
+      return this.waitSpawn(ticket, waitWord, allowSignalCancel);
     } catch (error) {
       if (error instanceof ExecutionUnwind) ticket.cancel();
       throw error;
@@ -781,7 +812,18 @@ export class ProcessABI {
     if (ticket.cancel()) return "retry";
     return ticket.poll() ?? "claimed";
   }
-  private waitSpawn(ticket: OwnerSpawnTicket, wake: Int32Array): number | "retry" {
+  private tryCancelSignaledSpawn(
+    ticket: OwnerSpawnTicket,
+  ): number | "retry" | "retry-no-signal" | "claimed" {
+    if (!ticket.cancel()) return ticket.poll() ?? "claimed";
+    const outcome = this.options.signalDispatcher!.dispatchPendingSignals();
+    return outcome.kind === "dispatched" ? "retry" : "retry-no-signal";
+  }
+  private waitSpawn(
+    ticket: OwnerSpawnTicket,
+    wake: Int32Array,
+    allowSignalCancel: boolean,
+  ): number | "retry" | "retry-no-signal" {
     let claimed = false;
     const spawnWait = this.options.waitFatal ?? this.options.wait;
     for (;;) {
@@ -793,6 +835,12 @@ export class ProcessABI {
         !claimed && this.options.isJobStopped?.() ? this.tryCancelStoppedSpawn(ticket) : undefined;
       if (stopAction !== undefined && stopAction !== "claimed") return stopAction;
       if (stopAction === "claimed") claimed = true;
+      const sigAction =
+        !claimed && allowSignalCancel && this.pending() && this.canDispatchSpawnSignal()
+          ? this.tryCancelSignaledSpawn(ticket)
+          : undefined;
+      if (sigAction !== undefined && sigAction !== "claimed") return sigAction;
+      if (sigAction === "claimed") claimed = true;
       if (spawnWait) spawnWait(Infinity, wake, sequence);
       else controlWait(wake, 0, sequence);
     }
@@ -1419,10 +1467,11 @@ export class ProcessABI {
     deadline: number,
     out: number,
   ): number {
+    const restartClass = pollRestartClass(subscriptions, timeout);
     this.checkFatal();
     this.options.parkIfStopped?.();
     this.checkFatal();
-    if (this.pending()) throw new RestartError(RestartClass.NOHAND);
+    if (this.pending()) throw new RestartError(restartClass);
     const unregister: (() => void)[] = [];
     const armWatchKicks: (() => void)[] = [];
     const prevWatch = this.pollWatch;
@@ -1441,7 +1490,7 @@ export class ProcessABI {
         this.checkFatal();
         this.options.parkIfStopped?.();
         this.checkFatal();
-        if (this.pending()) throw new RestartError(RestartClass.NOHAND);
+        if (this.pending()) throw new RestartError(restartClass);
         const { ready, waitOnFs, sawFile, allFs } = this.scanPollSubscriptions(
           subscriptions,
           timeout,
@@ -1460,7 +1509,7 @@ export class ProcessABI {
           return ready.length;
         }
         this.checkFatal();
-        if (this.pending()) throw new RestartError(RestartClass.NOHAND);
+        if (this.pending()) throw new RestartError(restartClass);
         const remaining = deadline - this.now();
         if (remaining <= 0) return 0;
         if (allFs && sawFile && fsWord && controlLoad(fsWord, 0) !== fsSequence) continue;
@@ -1478,6 +1527,25 @@ export class ProcessABI {
       for (let index = unregister.length - 1; index >= 0; index--) unregister[index]!();
     }
   }
+}
+
+/** Blocking child-wait polls (`waitpid`) use `SYS` (`SA_RESTART`), whereas generic poll is `NOHAND`. */
+function pollRestartClass(
+  subscriptions: readonly Subscription[],
+  timeout: number,
+): RestartClassValue {
+  if (timeout !== -1 || subscriptions.length === 0) return RestartClass.NOHAND;
+  for (let i = 0; i < subscriptions.length; i++) {
+    const kind = subscriptions[i]!.kind;
+    if (
+      kind !== PollKind.CHILD_EXIT &&
+      kind !== PollKind.CHILD_STOP &&
+      kind !== PollKind.CHILD_CONTINUE
+    ) {
+      return RestartClass.NOHAND;
+    }
+  }
+  return RestartClass.SYS;
 }
 
 type PollWatch = { readonly seen: Set<Stream>; readonly unregister: (() => void)[] };

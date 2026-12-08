@@ -1,4 +1,50 @@
 const freeze = Object.freeze;
+const wasmGlobal = typeof WebAssembly === "object" ? WebAssembly : undefined;
+const WasmExceptionCtor = wasmGlobal?.Exception;
+const WasmRuntimeErrorCtor = wasmGlobal?.RuntimeError;
+
+/**
+ * True when `error` is a WebAssembly exception (`longjmp`/`siglongjmp`) or trap thrown while
+ * executing guest code (such as a signal handler). Host import wrappers must rethrow these
+ * intact rather than converting them to host errnos like `EIO`.
+ */
+export function isGuestWasmThrow(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  try {
+    if (WasmExceptionCtor !== undefined && error instanceof WasmExceptionCtor) return true;
+    return WasmRuntimeErrorCtor !== undefined && error instanceof WasmRuntimeErrorCtor;
+  } catch {
+    return false;
+  }
+}
+
+/** `runtime_proc.signal(signal, mode)` modes. */
+export const RuntimeSignalMode = freeze({
+  DEFAULT: 0,
+  IGNORE: 1,
+  HANDLE: 2,
+  RAISE: 3,
+  CHECK_FATAL: 4,
+  QUERY: 5,
+  CRITICAL_ENTER: 6,
+  CRITICAL_EXIT: 7,
+  CRITICAL_EXIT_DISPATCH: 8,
+} as const);
+
+/** `SIGCHLD` flag bits accepted in bits 8..9 of `runtime_proc.signal(SIGCHLD, mode)`. */
+export const RuntimeSignalFlags = freeze({
+  NOCLDSTOP: 0x100,
+  NOCLDWAIT: 0x200,
+  CHLD_MASK: 0x300,
+} as const);
+
+/** Flag bit in `runtime_proc.signal_mask(how, ...)` suppressing synchronous host dispatch. */
+export const RuntimeSigmaskFlags = freeze({
+  NO_DISPATCH: 0x100,
+} as const);
+
+export const RAW_SIGINFO_BYTES = 24;
+export const SIGSET_BYTES = 8;
 
 /**
  * Canonical Linux-matching syscall restart classes (never cross the Wasm boundary).
@@ -29,6 +75,7 @@ export const MAX_SIGNAL_NESTING = 64;
 export type SignalDispatchResult =
   | { readonly kind: "no-dispatcher" }
   | { readonly kind: "deferred" }
+  | { readonly kind: "capped" }
   | {
       readonly kind: "dispatched";
       readonly handlersRun: number;
@@ -40,7 +87,10 @@ export type SignalDispatchResult =
  * when interrupted by a deliverable signal. Never crosses the Wasm boundary.
  */
 export class RestartError {
-  constructor(readonly restartClass: RestartClassValue) {}
+  readonly restartClass: RestartClassValue;
+  constructor(restartClass: RestartClassValue) {
+    this.restartClass = restartClass;
+  }
 }
 
 /** Narrow layer-0 handle consumed by `core/` and `browser/worker/` without importing `proc/`. */

@@ -7,26 +7,33 @@ import {
   RestartError,
   runInterruptibleImport,
 } from "../core/control/signal-restart.js";
-import { DescriptorTable } from "../core/descriptors.js";
-import { ProcessABI } from "../proc/abi.js";
+import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
+import { Wasi } from "../core/wasi.js";
+import { ProcessABI, type OwnerSpawnTicket, type ProcessService } from "../proc/abi.js";
 import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { RuntimeSignalMode } from "../proc/abi/signal-handlers.js";
 import { controlLoad, type ControlCells } from "../proc/control.js";
-import { outcomeWord } from "../proc/outcome.js";
+import { directoryState, reserveDirectorySpawn } from "../proc/directory.js";
+import { outcomeWord, readOutcome } from "../proc/outcome.js";
+import { addLogicalMember, serveGuestSignalDisposition } from "../proc/owner/stop.js";
 import {
   createSignalState,
+  publishSignal,
   requestSignal,
   setSignalDisposition,
+  signalDisposition,
   SignalDisposition,
   signalMask,
   SignalMaskHow,
   signalPending,
+  takeSignal,
   type SignalTransport,
   type SignalView,
 } from "../proc/signals.js";
 import { Signal } from "../proc/types.js";
 import { createRuntime } from "../runtime.js";
 import { defineProgramPackage, installPrograms } from "../programs/index.js";
+import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts";
 import { compileWat } from "./fixtures/stop-runtime.js";
 import { TestVfs } from "./vfs-test-fs.js";
 
@@ -57,6 +64,24 @@ function makeSignalView(signals: SignalTransport): SignalView {
     physicalInterrupt: signals.interrupt,
     signals,
     spawnDiagnostic: "",
+  };
+}
+
+function makeBaseService(overrides?: Partial<ProcessService>): ProcessService {
+  return {
+    cwd: () => "/",
+    spawn: () => -ENOSYS,
+    wait: () => null,
+    childExited: () => false,
+    waitJob: () => null,
+    jobEmpty: () => false,
+    jobCleanupReady: () => false,
+    kill: () => {},
+    killJob: () => {},
+    defaultSignal: () => {},
+    startStatus: () => 0,
+    jobOf: () => 1,
+    ...overrides,
   };
 }
 
@@ -222,7 +247,7 @@ describe("S1b SignalDispatcher & runInterruptibleImport", () => {
     expect(nointrAttempts).toBe(2);
   });
 
-  test("MAX_SIGNAL_NESTING cap and exception (longjmp) unwind restore dispatcher state", () => {
+  test("MAX_SIGNAL_NESTING cap returns capped (no infinite retry) and missing SignalView returns no-dispatcher", () => {
     const transport = makeTransport();
     const view = makeSignalView(transport);
     setSignalDisposition(transport.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
@@ -230,10 +255,41 @@ describe("S1b SignalDispatcher & runInterruptibleImport", () => {
 
     let maxObservedDepth = 0;
     let depth = 0;
+    let interruptedAtCapResult = 0;
+    let sigsuspendAtCapResult = 0;
+    const memory = new WebAssembly.Memory({ initial: 1 });
     const dispatcher = new SignalDispatcher({
       signalView: () => view,
       checkFatal: () => {},
     });
+    const abi = new ProcessABI({
+      pid: 1,
+      processIdentity: { pid: 1, parentPid: 0 },
+      memory: () => memory,
+      descriptors: new DescriptorTable(),
+      fs: new TestVfs(),
+      service: makeBaseService(),
+      signals: transport,
+      signalView: view,
+      park: transport.park,
+      signalDispatcher: dispatcher,
+    });
+    const procImports = abi.imports;
+
+    const runBlockedAtCap = () => {
+      let attempts = 0;
+      const result = runInterruptibleImport(
+        dispatcher,
+        () => {
+          attempts++;
+          throw new RestartError(RestartClass.SYS);
+        },
+        () => -EINTR,
+      );
+      expect(attempts).toBe(1);
+      return result;
+    };
+
     dispatcher.bind(() => {
       // Simulate libc prelude exiting critical section before invoking user handler.
       dispatcher.exitCritical();
@@ -242,18 +298,32 @@ describe("S1b SignalDispatcher & runInterruptibleImport", () => {
       if (depth < MAX_SIGNAL_NESTING) {
         dispatcher.dispatchPendingSignals();
       } else {
-        // One extra nested attempt at the cap must be a no-op, then clear pending to unwind linearly.
-        const capped = dispatcher.dispatchPendingSignals();
-        expect(capped).toEqual({ kind: "dispatched", handlersRun: 0, allRestart: true });
-        setSignalDisposition(transport.signalState, Signal.SIGUSR1, SignalDisposition.IGNORE);
-        setSignalDisposition(transport.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+        // At the cap while SIGUSR1 stays pending: dispatch returns "capped", blocking import
+        // returns -EINTR immediately without looping, and sigsuspend returns -EINTR without spinning.
+        expect(dispatcher.dispatchPendingSignals()).toEqual({ kind: "capped" });
+        interruptedAtCapResult = runBlockedAtCap();
+        sigsuspendAtCapResult = procImports.sigsuspend!(0, 0);
+        // Signal is still pending until we consume it after verifying zero hangs.
+        expect(signalPending(transport)).toBe(true);
+        expect(takeSignal(transport.signalState, transport.interrupt)).toBe(Signal.SIGUSR1);
       }
       depth--;
       return DispatchFlags.RAN;
     });
     dispatcher.dispatchPendingSignals();
     expect(maxObservedDepth).toBe(MAX_SIGNAL_NESTING);
+    expect(interruptedAtCapResult).toBe(-EINTR);
+    expect(sigsuspendAtCapResult).toBe(-EINTR);
     expect(dispatcher.isInCriticalSection).toBe(false);
+
+    // Bound export without SignalView must take the no-dispatcher path (never spin on 0 handlers).
+    const noViewDispatcher = new SignalDispatcher({
+      signalView: () => undefined,
+      checkFatal: () => {},
+    });
+    noViewDispatcher.bind(() => DispatchFlags.RAN);
+    expect(noViewDispatcher.hasDispatcher).toBe(false);
+    expect(noViewDispatcher.dispatchPendingSignals()).toEqual({ kind: "no-dispatcher" });
 
     // Exception unwind (longjmp/siglongjmp) out of handler restores criticalDepth & hostDispatchDepth.
     requestSignal(transport, Signal.SIGUSR1, true);
@@ -800,5 +870,347 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     await handle.signal(Signal.SIGUSR1);
     const result = await handle.result;
     expect(result.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+  });
+
+  test("Wasi.wrap rethrows WebAssembly.Exception (longjmp) and WebAssembly.RuntimeError from signal handlers", () => {
+    const transport = makeTransport();
+    const view = makeSignalView(transport);
+    setSignalDisposition(transport.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    const dispatcher = new SignalDispatcher({
+      signalView: () => view,
+      checkFatal: () => {},
+    });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const wasi = new Wasi({
+      args: [],
+      env: {},
+      fs: new TestVfs(),
+      preopens: { "/": "/" },
+      stdout() {},
+      stderr() {},
+      sleep() {},
+      interruptPending: () => signalPending(transport),
+      signalDispatcher: dispatcher,
+    });
+    const stream: Stream = {
+      kind: "pipe",
+      read: () => -EINTR,
+      write: () => 0,
+      readiness: () => ({ readable: false, writable: false, hangup: false }),
+      close() {},
+    };
+    const fd = wasi.descriptors.add(new OpenDescription(stream), {
+      rightsBase: 0xffff_ffffn,
+      rightsInheriting: 0n,
+    });
+    wasi.start({ exports: { memory, _start() {} } });
+    const dv = new DataView(memory.buffer);
+    dv.setUint32(64, 128, true);
+    dv.setUint32(68, 4, true);
+    const wrappedRead = wasi["wrap"]("fd_read", wasi["functions"]().fd_read) as (
+      fd: number,
+      iovs: number,
+      count: number,
+      nreadPtr: number,
+    ) => number;
+
+    // 1. WebAssembly.Exception (longjmp/siglongjmp) propagates intact rather than EIO.
+    const tag = new WebAssembly.Tag({ parameters: ["i32"] });
+    const wasmExn = new WebAssembly.Exception(tag, [42]);
+    requestSignal(transport, Signal.SIGUSR1, true);
+    dispatcher.bind(() => {
+      dispatcher.exitCritical();
+      takeSignal(transport.signalState, transport.interrupt);
+      throw wasmExn;
+    });
+    let caughtExn: unknown;
+    try {
+      wrappedRead(fd, 64, 1, 96);
+    } catch (error) {
+      caughtExn = error;
+    }
+    expect(caughtExn).toBe(wasmExn);
+
+    // 2. WebAssembly.RuntimeError (handler trap) propagates intact rather than EIO.
+    const wasmTrap = new WebAssembly.RuntimeError("unreachable");
+    requestSignal(transport, Signal.SIGUSR1, true);
+    dispatcher.bind(() => {
+      dispatcher.exitCritical();
+      takeSignal(transport.signalState, transport.interrupt);
+      throw wasmTrap;
+    });
+    let caughtTrap: unknown;
+    try {
+      wrappedRead(fd, 64, 1, 96);
+    } catch (error) {
+      caughtTrap = error;
+    }
+    expect(caughtTrap).toBe(wasmTrap);
+  });
+
+  test("WASI socket fd_read and single-iovec fd_write survive memory.grow() inside an SA_RESTART handler", () => {
+    const transport = makeTransport();
+    const view = makeSignalView(transport);
+    setSignalDisposition(transport.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    const dispatcher = new SignalDispatcher({
+      signalView: () => view,
+      checkFatal: () => {},
+    });
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+    // Force fixed-length buffer mode so memory.grow() genuinely detaches the old ArrayBuffer.
+    Object.defineProperty(memory, "toResizableBuffer", { value: undefined });
+    const wasi = new Wasi({
+      args: [],
+      env: {},
+      fs: new TestVfs(),
+      preopens: { "/": "/" },
+      stdout() {},
+      stderr() {},
+      sleep() {},
+      interruptPending: () => signalPending(transport),
+      signalDispatcher: dispatcher,
+    });
+    dispatcher.bind(() => {
+      dispatcher.exitCritical();
+      takeSignal(transport.signalState, transport.interrupt);
+      // Growing non-shared Wasm memory detaches the previous ArrayBuffer!
+      memory.grow(1);
+      return DispatchFlags.RAN | DispatchFlags.SA_RESTART;
+    });
+
+    const receivedFromGuest: Uint8Array[] = [];
+    let readAttempt = 0;
+    let writeAttempt = 0;
+    const socketStream: Stream = {
+      kind: "socket",
+      read(chunks) {
+        return runInterruptibleImport(
+          dispatcher,
+          () => {
+            readAttempt++;
+            if (readAttempt === 1) {
+              requestSignal(transport, Signal.SIGUSR1, true);
+              throw new RestartError(RestartClass.SYS);
+            }
+            const payload = new TextEncoder().encode("ABCD");
+            chunks[0]!.set(payload, 0);
+            return payload.length;
+          },
+          () => -EINTR,
+          { postEffect: false },
+        );
+      },
+      write(chunks) {
+        return runInterruptibleImport(
+          dispatcher,
+          () => {
+            writeAttempt++;
+            if (writeAttempt === 1) {
+              requestSignal(transport, Signal.SIGUSR1, true);
+              throw new RestartError(RestartClass.SYS);
+            }
+            const copy = new Uint8Array(chunks[0]!);
+            receivedFromGuest.push(copy);
+            return copy.length;
+          },
+          () => -EINTR,
+          { postEffect: false },
+        );
+      },
+      readiness: () => ({ readable: true, writable: true, hangup: false }),
+      close() {},
+    };
+    const fd = wasi.descriptors.add(new OpenDescription(socketStream), {
+      rightsBase: 0xffff_ffffn,
+      rightsInheriting: 0n,
+    });
+    wasi.start({ exports: { memory, _start() {} } });
+    const fns = wasi["functions"]();
+
+    // 1. Multi-iovec socket fd_read across memory.grow(): bytes must scatter into the NEW buffer.
+    const beforeReadBuf = memory.buffer;
+    const dv1 = new DataView(beforeReadBuf);
+    dv1.setUint32(64, 200, true);
+    dv1.setUint32(68, 2, true);
+    dv1.setUint32(72, 300, true);
+    dv1.setUint32(76, 2, true);
+    expect(fns.fd_read(fd, 64, 2, 96)).toBe(0);
+    expect(memory.buffer).not.toBe(beforeReadBuf);
+    expect(new DataView(memory.buffer).getUint32(96, true)).toBe(4);
+    expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 200, 2))).toBe("AB");
+    expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 300, 2))).toBe("CD");
+
+    // 2. Single-iovec socket fd_write across memory.grow(): guest payload must arrive intact.
+    const beforeWriteBuf = memory.buffer;
+    new Uint8Array(beforeWriteBuf, 400, 5).set(new TextEncoder().encode("HELLO"));
+    const dv2 = new DataView(beforeWriteBuf);
+    dv2.setUint32(112, 400, true);
+    dv2.setUint32(116, 5, true);
+    expect(fns.fd_write(fd, 112, 1, 128)).toBe(0);
+    expect(memory.buffer).not.toBe(beforeWriteBuf);
+    expect(new DataView(memory.buffer).getUint32(128, true)).toBe(5);
+    expect(new TextDecoder().decode(receivedFromGuest[0])).toBe("HELLO");
+  });
+
+  test("ProcessABI.spawn: unclaimed spawn cancels, dispatches handler, and retries (NOINTR); claimed spawn finishes once and dispatches on committed result", () => {
+    const transport = makeTransport();
+    const view = makeSignalView(transport);
+    setSignalDisposition(transport.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    const dispatcher = new SignalDispatcher({
+      signalView: () => view,
+      checkFatal: () => {},
+    });
+    const events: string[] = [];
+    dispatcher.bind(() => {
+      dispatcher.exitCritical();
+      const sig = takeSignal(transport.signalState, transport.interrupt);
+      if (sig === 0) return DispatchFlags.NONE;
+      events.push(`handler:${sig}`);
+      return DispatchFlags.RAN;
+    });
+
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const reqJson = new TextEncoder().encode(
+      JSON.stringify({
+        executable: "/bin/true",
+        argv: ["/bin/true"],
+        env: {},
+        cwd: "/",
+        job: 0,
+        fds: [],
+      }),
+    );
+    new Uint8Array(memory.buffer, 256, reqJson.length).set(reqJson);
+    const park = new Int32Array(new SharedArrayBuffer(4));
+
+    let ticketCount = 0;
+    let cancelSucceeds = true;
+    let pollCalls = 0;
+    const abi = new ProcessABI({
+      pid: 1,
+      processIdentity: { pid: 1, parentPid: 0 },
+      memory: () => memory,
+      descriptors: new DescriptorTable(),
+      fs: new TestVfs(),
+      park,
+      waitFatal: () => {
+        // Trigger pending SIGUSR1 while waiting on ticket #1 (unclaimed) or #3 (claimed).
+        if (pollCalls === 1) {
+          requestSignal(transport, Signal.SIGUSR1, true);
+        }
+      },
+      service: makeBaseService({
+        requestSpawn: (): OwnerSpawnTicket => {
+          const id = ++ticketCount;
+          events.push(`request:${id}`);
+          pollCalls = 0;
+          return {
+            poll() {
+              pollCalls++;
+              if (id === 1) return undefined;
+              if (id === 2) return 42;
+              return pollCalls >= 3 ? 43 : undefined;
+            },
+            cancel() {
+              events.push(`cancel:${id}:${cancelSucceeds}`);
+              return cancelSucceeds;
+            },
+          };
+        },
+      }),
+      signals: transport,
+      signalView: view,
+      signalDispatcher: dispatcher,
+    });
+    const imp = abi.imports;
+
+    // Case A: unclaimed spawn cancels, runs handler, resubmits (NOINTR), commits pid 42.
+    cancelSucceeds = true;
+    expect(imp.spawn!(256, reqJson.length)).toBe(42);
+    expect(events).toEqual(["request:1", "cancel:1:true", "handler:10", "request:2"]);
+
+    // Case B: already-claimed spawn does NOT resubmit; finishes waiting and dispatches epilogue.
+    events.length = 0;
+    cancelSucceeds = false;
+    expect(imp.spawn!(256, reqJson.length)).toBe(43);
+    expect(events).toEqual(["request:3", "cancel:3:false", "handler:10"]);
+  });
+
+  test("managed signal disposition routes through ProcessOwner and mirrors process-wide across siblings (I11 two-writer & HANDLE->DFL barrier)", () => {
+    // 1. Verify ProcessABI.signal(SIGUSR1, HANDLE) routes through service.signalDisposition.
+    const transport = makeTransport();
+    const view = makeSignalView(transport);
+    const routed: { pid: number; sig: number; mode: number }[] = [];
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const abi = new ProcessABI({
+      pid: 7,
+      processIdentity: { pid: 7, parentPid: 1 },
+      memory: () => memory,
+      descriptors: new DescriptorTable(),
+      fs: new TestVfs(),
+      service: makeBaseService({
+        signalDisposition: (pid, sig, mode) => {
+          routed.push({ pid, sig, mode });
+          setSignalDisposition(transport.signalState, sig, mode, transport.interrupt);
+        },
+      }),
+      signals: transport,
+      signalView: view,
+    });
+    expect(abi.imports.signal!(Signal.SIGUSR1, RuntimeSignalMode.HANDLE)).toBe(0);
+    expect(routed).toEqual([{ pid: 7, sig: Signal.SIGUSR1, mode: RuntimeSignalMode.HANDLE }]);
+
+    // 2. Real 2-row logical process: sibling sets SIGUSR1=HANDLE -> leader row mirrors HANDLE;
+    //    subsequent two-writer HANDLE->DFL with pending SIGUSR1 atomically claims fatal across rows.
+    const env = makeS2a2OwnerEnv({ capacity: 8 });
+    const root = env.image.root;
+    const leaderRow = directoryState(env.image.handle);
+    const leaderPid = leaderRow.processIdentity.pid;
+    const siblingPid = 200;
+    const siblingHandle = reserveDirectorySpawn(
+      env.image.handle,
+      siblingPid,
+      leaderRow.job,
+      env.root.pid,
+      undefined,
+      false,
+      "independent",
+      "thread",
+      { pgid: leaderPid, sid: env.root.pid },
+    );
+    const siblingRow = directoryState(siblingHandle);
+    addLogicalMember(root, leaderPid, siblingHandle.slot, siblingPid, 1, siblingRow);
+    const siblingImage = { ...env.image, key: 2, handle: siblingHandle };
+
+    // Sibling installs HANDLE for ordinary signal SIGUSR1 -> leader row must see HANDLE too!
+    serveGuestSignalDisposition(siblingImage, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    expect(signalDisposition(siblingRow.signals.signalState, Signal.SIGUSR1)).toBe(
+      SignalDisposition.HANDLE,
+    );
+    expect(signalDisposition(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe(
+      SignalDisposition.HANDLE,
+    );
+
+    // Queue SIGUSR1 on leader while handled; leader claims it cleanly before any DFL reset.
+    expect(publishSignal(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe("handled");
+    expect(takeSignal(leaderRow.signals.signalState, leaderRow.signals.interrupt)).toBe(
+      Signal.SIGUSR1,
+    );
+
+    // Queue SIGUSR1 again, then sibling resets HANDLE -> DEFAULT: must atomically claim fatal
+    // across the logical process so a racing claim_signal cannot observe a stale handled state.
+    expect(publishSignal(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe("handled");
+    const resetRes = serveGuestSignalDisposition(
+      siblingImage,
+      Signal.SIGUSR1,
+      SignalDisposition.DEFAULT,
+    );
+    expect(resetRes.fatalSignal).toBe(Signal.SIGUSR1);
+    expect(resetRes.fatalPids).toContain(leaderPid);
+    expect(readOutcome(leaderRow.signals.outcome)).toEqual({
+      kind: "signaled",
+      code: Signal.SIGUSR1,
+      status: 128 + Signal.SIGUSR1,
+    });
   });
 });

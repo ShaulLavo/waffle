@@ -152,7 +152,6 @@ function gatherChunks(chunks: readonly Uint8Array[]): Uint8Array {
   let total = 0;
   for (let i = 0; i < chunks.length; i++) total += typedArrayLength(chunks[i]!);
   if (total === 0) return new Uint8ArrayConstructor(0);
-  if (chunks.length === 1) return chunks[0]!;
   const out = new Uint8ArrayConstructor(total);
   let offset = 0;
   for (let i = 0; i < chunks.length; i++) {

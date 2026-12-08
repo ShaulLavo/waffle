@@ -2,6 +2,15 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { WASI } from "node:wasi";
 import {
+  DispatchFlags,
+  MAX_SIGNAL_NESTING,
+  RAW_SIGINFO_BYTES,
+  RuntimeSigmaskFlags,
+  RuntimeSignalFlags,
+  RuntimeSignalMode,
+  SIGSET_BYTES,
+} from "../packages/waffle/core/control/signal-restart.ts";
+import {
   blockedPendingSignals,
   changeSignalMask,
   createSignalState,
@@ -9,6 +18,7 @@ import {
   setSignalDisposition,
   signalDisposition,
   signalMask,
+  SignalMaskHow,
   takeSignal,
 } from "../packages/waffle/proc/signals.ts";
 import { ProcessError, Signal } from "../packages/waffle/proc/types.ts";
@@ -18,20 +28,6 @@ const EINTR = 27;
 const EINVAL = 28;
 const ENOSYS = 52;
 const ENOTTY = 59;
-const RAW_SIGINFO_BYTES = 24;
-const SIGSET_BYTES = 8;
-const MODE_DEFAULT = 0;
-const MODE_HANDLE = 2;
-const MODE_RAISE = 3;
-const MODE_CHECK_FATAL = 4;
-const MODE_QUERY = 5;
-const MODE_CRITICAL_ENTER = 6;
-const MODE_CRITICAL_EXIT = 7;
-const MODE_CRITICAL_EXIT_DISPATCH = 8;
-const CHLD_FLAG_MASK = 0x300;
-const SIGMASK_NO_DISPATCH = 0x100;
-const DISPATCH_RAN = 1;
-const MAX_SIGNAL_NESTING = 64;
 const unsupported = () => ENOSYS;
 
 /**
@@ -105,7 +101,7 @@ function dispatchStandaloneSignals(
       counters.hostDepth--;
       counters.criticalDepth = savedCritical;
     }
-    if ((flags & DISPATCH_RAN) === 0) break;
+    if ((flags & DispatchFlags.RAN) === 0) break;
   }
 }
 
@@ -130,17 +126,17 @@ export function commandSignalImports(
   return {
     signal(signal: number, mode: number): number {
       if (signal === 0) {
-        if (mode === MODE_DEFAULT) return takeSignal(state);
-        if (mode === MODE_CHECK_FATAL) return 0;
-        if (mode === MODE_CRITICAL_ENTER) {
+        if (mode === RuntimeSignalMode.DEFAULT) return takeSignal(state);
+        if (mode === RuntimeSignalMode.CHECK_FATAL) return 0;
+        if (mode === RuntimeSignalMode.CRITICAL_ENTER) {
           counters.criticalDepth++;
           return 0;
         }
-        if (mode === MODE_CRITICAL_EXIT) {
+        if (mode === RuntimeSignalMode.CRITICAL_EXIT) {
           if (counters.criticalDepth > 0) counters.criticalDepth--;
           return 0;
         }
-        if (mode === MODE_CRITICAL_EXIT_DISPATCH) {
+        if (mode === RuntimeSignalMode.CRITICAL_EXIT_DISPATCH) {
           if (counters.criticalDepth > 0) counters.criticalDepth--;
           dispatchStandaloneSignals(getDispatch, counters);
           return 0;
@@ -148,26 +144,31 @@ export function commandSignalImports(
         return -EINVAL;
       }
       return signalResult(() => {
-        if (mode === MODE_QUERY) return signalDisposition(state, signal);
-        const chldFlags = mode & CHLD_FLAG_MASK;
-        const baseMode = mode & ~CHLD_FLAG_MASK;
-        if (baseMode < MODE_DEFAULT || baseMode > MODE_RAISE) return -EINVAL;
-        if (chldFlags !== 0 && (signal !== Signal.SIGCHLD || baseMode === MODE_RAISE)) {
+        if (mode === RuntimeSignalMode.QUERY) return signalDisposition(state, signal);
+        const chldFlags = mode & RuntimeSignalFlags.CHLD_MASK;
+        const baseMode = mode & ~RuntimeSignalFlags.CHLD_MASK;
+        if (baseMode < RuntimeSignalMode.DEFAULT || baseMode > RuntimeSignalMode.RAISE) {
           return -EINVAL;
         }
-        if (baseMode === MODE_RAISE) {
+        if (
+          chldFlags !== 0 &&
+          (signal !== Signal.SIGCHLD || baseMode === RuntimeSignalMode.RAISE)
+        ) {
+          return -EINVAL;
+        }
+        if (baseMode === RuntimeSignalMode.RAISE) {
           if (publishSignal(state, signal) === "default") throw new CommandSignalExit(signal);
           dispatchStandaloneSignals(getDispatch, counters);
           return 0;
         }
-        if (baseMode > MODE_HANDLE) return -EINVAL;
+        if (baseMode > RuntimeSignalMode.HANDLE) return -EINVAL;
         if (setSignalDisposition(state, signal, baseMode)) throw new CommandSignalExit(signal);
         return 0;
       });
     },
     signal_mask(how: number, setPtr: number, oldPtr: number): number {
-      const noDispatch = (how & SIGMASK_NO_DISPATCH) !== 0;
-      const baseHow = how & ~SIGMASK_NO_DISPATCH;
+      const noDispatch = (how & RuntimeSigmaskFlags.NO_DISPATCH) !== 0;
+      const baseHow = how & ~RuntimeSigmaskFlags.NO_DISPATCH;
       const old = oldPtr === 0 ? undefined : view(oldPtr);
       const set = setPtr === 0 ? undefined : view(setPtr);
       if ((oldPtr !== 0 && !old) || (setPtr !== 0 && !set)) return -EFAULT;
@@ -204,12 +205,12 @@ export function commandSignalImports(
       if (len === SIGSET_BYTES && !maskView) return -EFAULT;
       return signalResult(() => {
         const oldMask = maskView
-          ? changeSignalMask(state, 2, maskView.getBigUint64(0, true))
+          ? changeSignalMask(state, SignalMaskHow.SETMASK, maskView.getBigUint64(0, true))
           : undefined;
         if (oldMask?.fatal) throw new CommandSignalExit(oldMask.fatal);
         dispatchStandaloneSignals(getDispatch, counters);
         if (oldMask) {
-          const restored = changeSignalMask(state, 2, oldMask.previous);
+          const restored = changeSignalMask(state, SignalMaskHow.SETMASK, oldMask.previous);
           if (restored.fatal) throw new CommandSignalExit(restored.fatal);
           dispatchStandaloneSignals(getDispatch, counters);
         }

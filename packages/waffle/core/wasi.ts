@@ -30,7 +30,12 @@ import {
   RIGHTS_SET_MODE,
 } from "./rights.js";
 import { controlLoad } from "./control/cells.js";
-import { RestartClass, RestartError, runInterruptibleImport } from "./control/signal-restart.js";
+import {
+  isGuestWasmThrow,
+  RestartClass,
+  RestartError,
+  runInterruptibleImport,
+} from "./control/signal-restart.js";
 import { descriptorFlagError, FDFLAG_APPEND, FDFLAG_NONBLOCK } from "./fd-flags.js";
 import { ExecutionUnwind } from "./unwind.js";
 import { releaseOriginOfd } from "./open-file.js";
@@ -88,12 +93,15 @@ import {
   WASI_AT_FDCWD,
   encoder,
   followsFinal,
+  gatherSocketIoSpans,
   getRandomValues,
   isSupportedClock,
   isSupportedFileSize,
   lookupFlags,
   nowNs,
   requestedTimes,
+  scatterSocketIoSpans,
+  snapshotSocketIoSpans,
   wasiReadPathname,
   wasiRootNamespace,
   wasiRooted,
@@ -523,7 +531,7 @@ export class Wasi {
         if (trace) trace(`${name}(${args.join(", ")}) = ${result}`);
         return result;
       } catch (err) {
-        if (err instanceof ExecutionUnwind) throw err;
+        if (err instanceof ExecutionUnwind || isGuestWasmThrow(err)) throw err;
         if (err instanceof FilesystemError) return err.errno;
         (this.opts.diagnostic ?? this.opts.stderr)(
           encoder.encode(`[wasi] ${name} failed: ${String(err)}\n`),
@@ -622,25 +630,41 @@ export class Wasi {
     );
   }
 
-  private socketIovecs(
+  private socketReadIo(
     ptr: number,
     count: number,
     out: number,
+    op: (scratch: Uint8Array) => number,
     flagsOut?: number,
-  ): Uint8Array[] | number {
-    ptr >>>= 0;
-    count >>>= 0;
-    out >>>= 0;
-    const size = this.bytes().length;
-    if (out + 4 > size || count * 8 > size - ptr || ptr > size) return EFAULT;
-    if (flagsOut !== undefined && (flagsOut >>> 0) + 2 > size) return EFAULT;
-    const view = this.view();
-    for (let i = 0; i < count; i++) {
-      const at = view.getUint32(ptr + i * 8, true);
-      const length = view.getUint32(ptr + i * 8 + 4, true);
-      if (at + length > size) return EFAULT;
+  ): number {
+    const plan = snapshotSocketIoSpans(this.state, ptr, count, out, flagsOut);
+    if (typeof plan === "number") return plan;
+    const scratch = new Uint8Array(plan.total);
+    const result = op(scratch);
+    if (result < 0) {
+      this.opts.signalDispatcher?.dispatchAfterEffect();
+      return -result;
     }
-    return this.iovecs(ptr, count);
+    if (!scatterSocketIoSpans(this.state, scratch, result, plan.spans)) return EFAULT;
+    if (flagsOut !== undefined) this.view().setUint16(flagsOut >>> 0, 0, true);
+    const errno = wasiWriteResult(this.state, result, out >>> 0);
+    this.opts.signalDispatcher?.dispatchAfterEffect();
+    return errno;
+  }
+
+  private socketWriteIo(
+    ptr: number,
+    count: number,
+    out: number,
+    op: (gathered: Uint8Array) => number,
+  ): number {
+    const plan = snapshotSocketIoSpans(this.state, ptr, count, out);
+    if (typeof plan === "number") return plan;
+    const gathered = gatherSocketIoSpans(this.state, plan);
+    const result = op(gathered);
+    const errno = wasiWriteResult(this.state, result, out >>> 0);
+    this.opts.signalDispatcher?.dispatchAfterEffect();
+    return errno;
   }
 
   private resolve(
@@ -1020,15 +1044,11 @@ export class Wasi {
         (resource, iovs: number, count: number, nreadPtr: number) => {
           if (resource.kind === "directory") return EISDIR;
           if (resource.kind === "socket") {
-            const chunks = this.socketIovecs(iovs, count, nreadPtr);
-            if (typeof chunks === "number") return chunks;
-            const result =
+            return this.socketReadIo(iovs, count, nreadPtr, (scratch) =>
               (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
-                ? (resource.tryRead?.(chunks) ?? -ENOTSUP)
-                : resource.read(chunks);
-            const errno = wasiWriteResult(this.state, result, nreadPtr);
-            this.opts.signalDispatcher?.dispatchAfterEffect();
-            return errno;
+                ? (resource.tryRead?.([scratch]) ?? -ENOTSUP)
+                : resource.read([scratch]),
+            );
           }
           if (resource.kind === "file") {
             return this.runInterruptibleIo(
@@ -1105,15 +1125,11 @@ export class Wasi {
             );
           }
           if (resource.kind === "socket") {
-            const chunks = this.socketIovecs(iovs, count, nwrittenPtr);
-            if (typeof chunks === "number") return chunks;
-            const result =
+            return this.socketWriteIo(iovs, count, nwrittenPtr, (gathered) =>
               (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
-                ? (resource.tryWrite?.(chunks) ?? -ENOTSUP)
-                : resource.write(chunks);
-            const errno = wasiWriteResult(this.state, result, nwrittenPtr);
-            this.opts.signalDispatcher?.dispatchAfterEffect();
-            return errno;
+                ? (resource.tryWrite?.([gathered]) ?? -ENOTSUP)
+                : resource.write([gathered]),
+            );
           }
           return this.runInterruptibleIo(() => {
             const chunks = this.iovecs(iovs, count);
@@ -1288,31 +1304,23 @@ export class Wasi {
       ) =>
         this.socketCall(fd, RIGHT_FD_READ, (socket) => {
           if (flags & ~2) return ENOTSUP;
-          const chunks = this.socketIovecs(data, count, out, ro);
-          if (typeof chunks === "number") return chunks;
-          const result = socket.recv!(chunks, (flags & 2) !== 0);
-          if (result < 0) {
-            this.opts.signalDispatcher?.dispatchAfterEffect();
-            return -result;
-          }
-          this.view().setUint16(ro >>> 0, 0, true);
-          const errno = wasiWriteResult(this.state, result, out >>> 0);
-          this.opts.signalDispatcher?.dispatchAfterEffect();
-          return errno;
+          return this.socketReadIo(
+            data,
+            count,
+            out,
+            (scratch) => socket.recv!([scratch], (flags & 2) !== 0),
+            ro,
+          );
         }),
       sock_send: (fd: number, siData: number, siLen: number, _flags: number, retPtr: number) => {
         if (fd !== this.opts.hostCallFd)
           return this.socketCall(fd, RIGHT_FD_WRITE, (socket) => {
             if (_flags !== 0) return ENOTSUP;
-            const chunks = this.socketIovecs(siData, siLen, retPtr);
-            if (typeof chunks === "number") return chunks;
-            const result =
+            return this.socketWriteIo(siData, siLen, retPtr, (gathered) =>
               (socket.fdflags ?? 0) & FDFLAG_NONBLOCK
-                ? socket.tryWrite!(chunks)
-                : socket.write(chunks);
-            const errno = wasiWriteResult(this.state, result, retPtr >>> 0);
-            this.opts.signalDispatcher?.dispatchAfterEffect();
-            return errno;
+                ? socket.tryWrite!([gathered])
+                : socket.write([gathered]),
+            );
           });
         if (!this.hostCall || siLen !== 5) return ENOTSUP;
         const view = this.view();

@@ -27,6 +27,29 @@ export interface StandaloneProcImports {
 }
 
 /**
+ * Build the `__waffle_fatal` rewriter checkpoint callback for a Worker image.
+ * Kept out of `bootstrapAllocated` so the checkpoint stays flat and readable.
+ */
+export function createFatalCheckpoint(
+  enter: () => void,
+  isStarted: () => boolean,
+  parkWhileJobStopped: () => void,
+  checkFatalCheckpoint: () => number,
+  signalDispatcher: SignalDispatcher,
+): () => number {
+  return () => {
+    if (!isStarted()) enter();
+    else parkWhileJobStopped();
+    const fatalNow = checkFatalCheckpoint();
+    if (fatalNow !== 0) return fatalNow;
+    if (!signalDispatcher.canDispatchAtCheckpoint()) return 0;
+    signalDispatcher.dispatchPendingSignals();
+    parkWhileJobStopped();
+    return checkFatalCheckpoint();
+  };
+}
+
+/**
  * Lightweight standalone `runtime_proc` import builder for Worker bootstrap.
  * Never imports `ProcessABI` or the process owner (preserving pay-for-use loading), while
  * sharing one canonical signal-handler table with managed processes via `proc/signal-handlers.ts`.

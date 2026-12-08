@@ -294,3 +294,75 @@ export function pollMemoryError(
   if (output + count * 32 > byteLength || events + 4 > byteLength) return EFAULT;
   return SUCCESS;
 }
+
+export interface GuestIoSpan {
+  readonly ptr: number;
+  readonly len: number;
+}
+
+export interface SocketIoPlan {
+  readonly spans: readonly GuestIoSpan[];
+  readonly total: number;
+}
+
+/** Validate socket iovecs + output pointers and snapshot `(ptr, len)` spans against memory.grow. */
+export function snapshotSocketIoSpans(
+  state: WasiState,
+  ptr: number,
+  count: number,
+  out: number,
+  flagsOut?: number,
+): SocketIoPlan | number {
+  ptr >>>= 0;
+  count >>>= 0;
+  out >>>= 0;
+  const size = state.memory.bytes().length;
+  if (out + 4 > size || count * 8 > size - ptr || ptr > size) return EFAULT;
+  if (flagsOut !== undefined && (flagsOut >>> 0) + 2 > size) return EFAULT;
+  const view = state.memory.view();
+  const spans: GuestIoSpan[] = [];
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    const at = view.getUint32(ptr + i * 8, true);
+    const len = view.getUint32(ptr + i * 8 + 4, true);
+    if (at + len > size) return EFAULT;
+    spans.push({ ptr: at, len });
+    total += len;
+  }
+  return { spans, total };
+}
+
+/** Copy guest send iovecs into an owned buffer so `SA_RESTART` `memory.grow` never detaches it. */
+export function gatherSocketIoSpans(state: WasiState, plan: SocketIoPlan): Uint8Array {
+  const mem = state.memory.bytes();
+  const out = new Uint8Array(plan.total);
+  let offset = 0;
+  for (let i = 0; i < plan.spans.length; i++) {
+    const span = plan.spans[i]!;
+    if (span.len === 0) continue;
+    out.set(mem.subarray(span.ptr, span.ptr + span.len), offset);
+    offset += span.len;
+  }
+  return out;
+}
+
+/** Scatter a host-owned receive buffer into live guest memory after any `SA_RESTART` `memory.grow`. */
+export function scatterSocketIoSpans(
+  state: WasiState,
+  source: Uint8Array,
+  count: number,
+  spans: readonly GuestIoSpan[],
+): boolean {
+  const mem = state.memory.bytes();
+  let offset = 0;
+  for (let i = 0; i < spans.length && offset < count; i++) {
+    const span = spans[i]!;
+    const take = Math.min(span.len, count - offset);
+    if (span.ptr + take > mem.length) return false;
+    if (take > 0) {
+      mem.set(source.subarray(offset, offset + take), span.ptr);
+      offset += take;
+    }
+  }
+  return true;
+}

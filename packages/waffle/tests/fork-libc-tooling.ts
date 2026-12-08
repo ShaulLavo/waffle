@@ -31,6 +31,7 @@ const forkVerifiedArtifacts: readonly string[] = [
   "libc-fork-s2q-Oz-lto-opt.wasm",
   "libc-fork-start-command.wasm",
   "libc-fork-single-opt.wasm",
+  "s1b-fork-sendmsg.wasm",
 ];
 
 export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
@@ -187,6 +188,22 @@ export async function buildForkFixtures(
     ),
   );
   await ctx.optimizeFork(singleWasm, join(ctx.root, "libc-fork-single-opt.wasm"));
+
+  const forkSendmsgSource = join(ctx.repo, "tests/fixtures/s1b-fork-sendmsg.c");
+  const socketsObject = join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o");
+  await ctx.run(
+    [clang].concat(
+      target,
+      strictFork,
+      wasiSjljCompileFlags,
+      ["-O2", forkSendmsgSource],
+      s2qObjects,
+      [socketsObject],
+      wasiSjljLinkFlags,
+      linkMem,
+      ["-o", join(ctx.root, "s1b-fork-sendmsg.wasm")],
+    ),
+  );
 
   // Escaped-wrapper negative control (O2 and Oz -flto + wasm-opt): rejected statically by Layer 3
   // and also executed at runtime to prove uncaught-exception defense in depth.

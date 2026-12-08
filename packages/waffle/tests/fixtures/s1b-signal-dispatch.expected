@@ -1,6 +1,9 @@
 pipe read restart matrix
   no-restart: r=-1 eintr=1 handled=1
   sa-restart: r=1 ch=K handled=1
+  read-longjmp: j=33 handled=1
+  waitpid no-restart: wr=-1 eintr=1 handled=1
+  waitpid sa-restart: same=1 exited=1 handled=1
 cpu loop checkpoint delivery
   delivered=1 spun=1
 sigsuspend and siglongjmp
@@ -17,5 +20,6 @@ nohand poll and buffered recvmsg
   accept4+recvfrom sa-restart: accept_ok=1 n=4 data=PING handled=1
 siginfo and chld flags
   siginfo: handled=1 signo=10
-  chld roundtrip: dfl=1 nocldstop=1 nocldwait=1
+  resethand usr1: handled=1 reset_dfl=1
+  chld resethand: handled=1 dfl=1 nocldstop=1 nocldwait=1
 done

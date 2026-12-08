@@ -48,7 +48,10 @@ import {
   createWorkerSignalView,
   hasNonEmptyRecord,
 } from "./worker/fork-controller.js";
-import { createStandaloneProcImports } from "./worker/standalone-proc-imports.js";
+import {
+  createFatalCheckpoint,
+  createStandaloneProcImports,
+} from "./worker/standalone-proc-imports.js";
 import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { NotificationWaitScope } from "./notification-wait.js";
 import type { NotificationConnection } from "./notification-relay.js";
@@ -1322,24 +1325,20 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         observedOutcome,
         () => revoked() || cancellation.signal.aborted,
       );
+    const fatalCheckpoint = createFatalCheckpoint(
+      enter,
+      () => started,
+      parkWhileJobStopped,
+      checkFatalCheckpoint,
+      signalDispatcher!,
+    );
     const standaloneProc = createStandaloneProcImports({
       forkController,
       wasi: () => wasi ?? undefined,
       inherited: () => inherited,
       dispatcher: signalDispatcher,
       executorSignal: executor.signal ? (sig, mode) => executor.signal!(sig, mode) : undefined,
-      fatal: () => {
-        if (!started) enter();
-        else parkWhileJobStopped();
-        const fatalNow = checkFatalCheckpoint();
-        if (fatalNow !== 0) return fatalNow;
-        if (signalDispatcher!.canDispatchAtCheckpoint()) {
-          signalDispatcher!.dispatchPendingSignals();
-          parkWhileJobStopped();
-          return checkFatalCheckpoint();
-        }
-        return 0;
-      },
+      fatal: fatalCheckpoint,
       defaultSignal,
       checkActive,
       checkFatal,

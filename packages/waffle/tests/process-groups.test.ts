@@ -914,11 +914,11 @@ test("pending group signal taking fatal default later retires sibling threads, r
     const exitTargets: number[][] = [];
     const descriptors = new DescriptorTable();
     cleanup.push(() => descriptors.dispose());
+    // Omit the in-thread OwnerHarness channel because `abi` runs synchronously on the test thread.
     const mainClient = new WorkerProcessClient({
       transport: mainTransport,
       descriptors,
       codec: testCodec,
-      processOwner: tree.harness.channel(mainTransport),
       revokeProcess: (targetPid) => revokedPids.push(targetPid),
       postMessage: (message) => {
         if (message.operation === "exit" && message.targets) exitTargets.push(message.targets);

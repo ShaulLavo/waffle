@@ -192,14 +192,62 @@ static int child_main(int argc, char **argv) {
     say("  sa-restart: r=%zd ch=%c handled=%d\n", r, ch, usr1_count > 0);
     return 0;
   }
+  if (!strcmp(role, "pipe-read-longjmp")) {
+    install_handler(SIGUSR1, on_usr1_jump, 0);
+    usr1_count = 0;
+    jump_code = 33;
+    int j = sigsetjmp(jump_env, 1);
+    if (j == 0) {
+      CHECK(write(fd1, "r", 1) == 1);
+      char ch = 0;
+      (void)read(fd2, &ch, 1);
+      CHECK(0);
+    }
+    CHECK(signal(SIGUSR1, SIG_IGN) != SIG_ERR);
+    say("  read-longjmp: j=%d handled=%d\n", j, usr1_count > 0);
+    return 0;
+  }
+  if (!strcmp(role, "waitpid-child-sleep")) {
+    char ch = 0;
+    (void)read(fd1, &ch, 1);
+    return 0;
+  }
+  if (!strcmp(role, "waitpid-no-restart")) {
+    install_handler(SIGUSR1, on_usr1_count, 0);
+    usr1_count = 0;
+    pid_t gc = spawn_child("waitpid-child-sleep", fd2, -1);
+    CHECK(write(fd1, "r", 1) == 1);
+    int st = 0;
+    errno = 0;
+    pid_t wr = waitpid(gc, &st, 0);
+    CHECK(signal(SIGUSR1, SIG_IGN) != SIG_ERR);
+    CHECK(kill(gc, SIGKILL) == 0);
+    CHECK(waitpid(gc, &st, 0) == gc);
+    say("  waitpid no-restart: wr=%d eintr=%d handled=%d\n", (int)wr, errno == EINTR, usr1_count > 0);
+    return 0;
+  }
+  if (!strcmp(role, "waitpid-sa-restart")) {
+    ack_fd = fd1;
+    install_handler(SIGUSR1, on_usr1_ack, SA_RESTART);
+    usr1_count = 0;
+    pid_t gc = spawn_child("waitpid-child-sleep", fd2, -1);
+    CHECK(write(fd1, "r", 1) == 1);
+    int st = 0;
+    pid_t wr = waitpid(gc, &st, 0);
+    CHECK(signal(SIGUSR1, SIG_IGN) != SIG_ERR);
+    say("  waitpid sa-restart: same=%d exited=%d handled=%d\n",
+        wr == gc, WIFEXITED(st) && WEXITSTATUS(st) == 0, usr1_count > 0);
+    return 0;
+  }
   if (!strcmp(role, "cpu-loop")) {
     install_handler(SIGUSR1, on_usr1_count, 0);
     usr1_count = 0;
     CHECK(write(fd1, "r", 1) == 1);
     volatile unsigned long spins = 0;
-    while (usr1_count == 0) {
+    do {
+      if (spins == 0) usr1_count = 0;
       spins++;
-    }
+    } while (usr1_count == 0);
     CHECK(signal(SIGUSR1, SIG_IGN) != SIG_ERR);
     say("  delivered=%d spun=%d\n", usr1_count > 0, spins > 0 ? 1 : 0);
     return 0;
@@ -349,6 +397,23 @@ static void case_pipe_restart_matrix(void) {
   CHECK(read(ready[0], &byte, 1) == 1 && byte == 'a');
   CHECK(write(data[1], "K", 1) == 1);
   reap(c2);
+
+  pid_t c3 = spawn_child("pipe-read-longjmp", ready[1], data[0]);
+  CHECK(read(ready[0], &byte, 1) == 1 && byte == 'r');
+  signal_child_until_exit(c3);
+
+  pid_t c4 = spawn_child("waitpid-no-restart", ready[1], data[0]);
+  CHECK(read(ready[0], &byte, 1) == 1 && byte == 'r');
+  signal_child_until_exit(c4);
+
+  pid_t c5 = spawn_child("waitpid-sa-restart", ready[1], data[0]);
+  CHECK(read(ready[0], &byte, 1) == 1 && byte == 'r');
+  while (!poll_readable(ready[0], 10)) {
+    CHECK(kill(c5, SIGUSR1) == 0);
+  }
+  CHECK(read(ready[0], &byte, 1) == 1 && byte == 'a');
+  CHECK(write(data[1], "G", 1) == 1);
+  reap(c5);
 
   close(ready[0]); close(ready[1]);
   close(data[0]); close(data[1]);
@@ -511,13 +576,27 @@ static void case_siginfo_and_chld_flags(void) {
   say("  siginfo: handled=%d signo=%d\n", (int)usr1_count, (int)siginfo_signo);
 
   memset(&sa, 0, sizeof sa);
-  sa.sa_handler = SIG_DFL;
-  sa.sa_flags = SA_NOCLDSTOP | SA_NOCLDWAIT;
+  sa.sa_handler = on_usr1_count;
+  sa.sa_flags = SA_RESETHAND;
+  sigemptyset(&sa.sa_mask);
+  CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+  usr1_count = 0;
+  CHECK(raise(SIGUSR1) == 0);
+  memset(&got, 0, sizeof got);
+  CHECK(sigaction(SIGUSR1, NULL, &got) == 0);
+  say("  resethand usr1: handled=%d reset_dfl=%d\n", (int)usr1_count, got.sa_handler == SIG_DFL);
+
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_usr1_count;
+  sa.sa_flags = SA_RESETHAND | SA_NOCLDSTOP | SA_NOCLDWAIT;
   sigemptyset(&sa.sa_mask);
   CHECK(sigaction(SIGCHLD, &sa, &old) == 0);
+  usr1_count = 0;
+  CHECK(raise(SIGCHLD) == 0);
   memset(&got, 0, sizeof got);
   CHECK(sigaction(SIGCHLD, NULL, &got) == 0);
-  say("  chld roundtrip: dfl=%d nocldstop=%d nocldwait=%d\n",
+  say("  chld resethand: handled=%d dfl=%d nocldstop=%d nocldwait=%d\n",
+      (int)usr1_count,
       got.sa_handler == SIG_DFL,
       (got.sa_flags & SA_NOCLDSTOP) != 0,
       (got.sa_flags & SA_NOCLDWAIT) != 0);

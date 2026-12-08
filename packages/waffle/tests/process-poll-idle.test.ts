@@ -45,6 +45,14 @@ function fixture(ownerFor: OwnerFor = (transport) => createOwnerCommits(transpor
     postMessage() {},
     processOwner: owner.channel(transport),
   });
+  // `abi` runs synchronously on the test thread alongside the in-thread OwnerHarness, so it must
+  // not block in Atomics.wait on a same-thread owner channel (unlike real guest Workers).
+  const abiService = new WorkerProcessClient({
+    transport,
+    descriptors,
+    codec,
+    postMessage() {},
+  });
   const controller = new PipeController({ capacity: 8, wake: service.wake });
   const reader = descriptors.open(controller.retain(service.pid, "read"), ALL, ALL);
   const writer = descriptors.open(controller.retain(service.pid, "write"), ALL, ALL);
@@ -58,7 +66,7 @@ function fixture(ownerFor: OwnerFor = (transport) => createOwnerCommits(transpor
     descriptors,
     fs: new MemFS(),
     pid: service.pid,
-    service,
+    service: abiService,
     signals: service.signals,
     wake: service.wake,
     now: () => tick,

@@ -1004,10 +1004,13 @@ updates and buffered multi-iovec socket wrappers against rewriter-checkpoint and
 signal dispatch. Mode `8` decrements `criticalDepth`, drains deferred signals once the outer
 critical section exits, and returns `1` iff an interruption deferred inside that critical
 section qualifies for restart under the host's canonical restart class (`0` otherwise).
-`runtime_proc.signal(SIGCHLD, mode)` also accepts `SA_NOCLDSTOP` (`0x100`) and `SA_NOCLDWAIT`
-(`0x200`) flag bits on disposition modes `0..2`. `runtime_proc.signal(0, 4)` (`CHECK_FATAL`)
-is permitted while a Phase 1 fork landing is pending and returns `+1` in that state (still
-unwinding immediately on physical kill).
+`runtime_proc.signal(SIGCHLD, mode)` validates and accepts `SA_NOCLDSTOP` (`0x100`) and
+`SA_NOCLDWAIT` (`0x200`) flag bits on disposition modes `0..2` (rejecting them on other signals
+or `RAISE` with `-EINVAL`); libc preserves those flags across `sigaction` queries and `SA_RESETHAND`
+resets, while host-side child-stop suppression and `SA_NOCLDWAIT` auto-reap enforcement land with
+`runtime_proc.waitid`. `runtime_proc.signal(0, 4)` (`CHECK_FATAL`) is permitted while a Phase 1
+fork landing is pending and returns `+1` in that state (still unwinding immediately on physical
+kill).
 
 `runtime_proc.claim_signal(info_ptr: u32) -> i32` rejects typed-thread members with `-52`
 (`ENOSYS`), validates a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,

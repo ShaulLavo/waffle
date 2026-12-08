@@ -1,4 +1,11 @@
 import { EINTR, ENOSYS } from "../../core/control/errno.js";
+import {
+  RAW_SIGINFO_BYTES,
+  RuntimeSigmaskFlags,
+  RuntimeSignalFlags,
+  RuntimeSignalMode,
+  SIGSET_BYTES,
+} from "../../core/control/signal-restart.js";
 import { type ControlCells, controlLoad, controlWait } from "../control.js";
 import {
   dataViewGetBigUint64,
@@ -33,33 +40,7 @@ import {
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 
-/** `runtime_proc.signal(signal, mode)` modes. */
-export const RuntimeSignalMode = objectFreeze({
-  DEFAULT: 0,
-  IGNORE: 1,
-  HANDLE: 2,
-  RAISE: 3,
-  CHECK_FATAL: 4,
-  QUERY: 5,
-  CRITICAL_ENTER: 6,
-  CRITICAL_EXIT: 7,
-  CRITICAL_EXIT_DISPATCH: 8,
-} as const);
-
-/** `SIGCHLD` flag bits accepted in bits 8..9 of `runtime_proc.signal(SIGCHLD, mode)`. */
-const RuntimeSignalFlags = objectFreeze({
-  NOCLDSTOP: 0x100,
-  NOCLDWAIT: 0x200,
-  CHLD_MASK: 0x300,
-} as const);
-
-/** Flag bit in `runtime_proc.signal_mask(how, ...)` suppressing synchronous host dispatch. */
-const RuntimeSigmaskFlags = objectFreeze({
-  NO_DISPATCH: 0x100,
-} as const);
-
-const RAW_SIGINFO_BYTES = 24;
-const SIGSET_BYTES = 8;
+export { RuntimeSignalMode };
 
 const SIGNAL_IMPORT_NAMES = objectFreeze([
   "interrupted",
@@ -160,11 +141,7 @@ function runSigsuspendWait(ctx: SigsuspendWaitContext): void {
       if (!ctx.dispatcher) return;
       if (ctx.dispatcher.isInCriticalSection) return;
       const outcome = ctx.dispatcher.dispatchPendingSignals();
-      if (
-        outcome.kind === "no-dispatcher" ||
-        outcome.kind === "deferred" ||
-        outcome.handlersRun > 0
-      ) {
+      if (outcome.kind !== "dispatched" || outcome.handlersRun > 0) {
         return;
       }
       if (ctx.hasPendingLanding()) return;
@@ -355,6 +332,11 @@ export function createManagedSignalBackend(
           return defaultSignal(result.outcome.code);
         }
         dispatchIfDeliverable();
+        return 0;
+      }
+      if (!host.inChildMode() && host.service.signalDisposition) {
+        host.service.signalDisposition(host.pid, sig, parsed.baseMode);
+        host.afterJobControlAction();
         return 0;
       }
       if (

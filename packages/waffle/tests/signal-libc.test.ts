@@ -83,25 +83,173 @@ test.skipIf(!fixtures)(
   120_000,
 );
 
+const WASM_VALTYPE_I32 = 0x7f;
+const WASM_SECTION_TYPE = 1;
+const WASM_SECTION_IMPORT = 2;
+const WASM_SECTION_FUNCTION = 3;
+const WASM_SECTION_EXPORT = 7;
+const WASM_KIND_FUNC = 0;
+
+interface WasmFuncSig {
+  readonly params: readonly number[];
+  readonly results: readonly number[];
+}
+
+function readLebU32(bytes: Uint8Array, state: { pos: number }): number {
+  let result = 0;
+  let shift = 0;
+  for (;;) {
+    const byte = bytes[state.pos++]!;
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return result >>> 0;
+    shift += 7;
+  }
+}
+
+function readWasmString(bytes: Uint8Array, state: { pos: number }): string {
+  const len = readLebU32(bytes, state);
+  const text = new TextDecoder().decode(bytes.subarray(state.pos, state.pos + len));
+  state.pos += len;
+  return text;
+}
+
+function skipWasmLimits(bytes: Uint8Array, state: { pos: number }): void {
+  const flags = bytes[state.pos++]!;
+  readLebU32(bytes, state);
+  if ((flags & 1) !== 0) readLebU32(bytes, state);
+}
+
+function skipNonFuncImport(bytes: Uint8Array, state: { pos: number }, kind: number): void {
+  if (kind === 1) {
+    state.pos++;
+    skipWasmLimits(bytes, state);
+    return;
+  }
+  if (kind === 2) {
+    skipWasmLimits(bytes, state);
+    return;
+  }
+  if (kind === 3) {
+    state.pos += 2;
+    return;
+  }
+  if (kind === 4) {
+    state.pos++;
+    readLebU32(bytes, state);
+  }
+}
+
+function parseWasmTypeSection(
+  bytes: Uint8Array,
+  state: { pos: number },
+  types: WasmFuncSig[],
+): void {
+  const count = readLebU32(bytes, state);
+  for (let i = 0; i < count; i++) {
+    state.pos++; // 0x60 func type tag
+    const pCount = readLebU32(bytes, state);
+    const params = Array.from({ length: pCount }, () => bytes[state.pos++]!);
+    const rCount = readLebU32(bytes, state);
+    const results = Array.from({ length: rCount }, () => bytes[state.pos++]!);
+    types.push({ params, results });
+  }
+}
+
+function parseWasmImportSection(
+  bytes: Uint8Array,
+  state: { pos: number },
+  types: readonly WasmFuncSig[],
+  funcTypeIndices: number[],
+  imports: Map<string, WasmFuncSig>,
+): void {
+  const count = readLebU32(bytes, state);
+  for (let i = 0; i < count; i++) {
+    const mod = readWasmString(bytes, state);
+    const name = readWasmString(bytes, state);
+    const kind = bytes[state.pos++]!;
+    if (kind !== WASM_KIND_FUNC) {
+      skipNonFuncImport(bytes, state, kind);
+      continue;
+    }
+    const typeIdx = readLebU32(bytes, state);
+    funcTypeIndices.push(typeIdx);
+    imports.set(`${mod}.${name}`, types[typeIdx]!);
+  }
+}
+
+function parseWasmExportSection(
+  bytes: Uint8Array,
+  state: { pos: number },
+  types: readonly WasmFuncSig[],
+  funcTypeIndices: readonly number[],
+  exports: Map<string, WasmFuncSig>,
+): void {
+  const count = readLebU32(bytes, state);
+  for (let i = 0; i < count; i++) {
+    const name = readWasmString(bytes, state);
+    const kind = bytes[state.pos++]!;
+    const idx = readLebU32(bytes, state);
+    if (kind === WASM_KIND_FUNC) exports.set(name, types[funcTypeIndices[idx]!]!);
+  }
+}
+
+function decodeWasmFuncSignatures(bytes: Uint8Array): {
+  readonly imports: ReadonlyMap<string, WasmFuncSig>;
+  readonly exports: ReadonlyMap<string, WasmFuncSig>;
+} {
+  const types: WasmFuncSig[] = [];
+  const funcTypeIndices: number[] = [];
+  const imports = new Map<string, WasmFuncSig>();
+  const exports = new Map<string, WasmFuncSig>();
+  const state = { pos: 8 };
+  while (state.pos < bytes.length) {
+    const sectionId = bytes[state.pos++]!;
+    const sectionSize = readLebU32(bytes, state);
+    const sectionEnd = state.pos + sectionSize;
+    if (sectionId === WASM_SECTION_TYPE) {
+      parseWasmTypeSection(bytes, state, types);
+    } else if (sectionId === WASM_SECTION_IMPORT) {
+      parseWasmImportSection(bytes, state, types, funcTypeIndices, imports);
+    } else if (sectionId === WASM_SECTION_FUNCTION) {
+      const count = readLebU32(bytes, state);
+      for (let i = 0; i < count; i++) funcTypeIndices.push(readLebU32(bytes, state));
+    } else if (sectionId === WASM_SECTION_EXPORT) {
+      parseWasmExportSection(bytes, state, types, funcTypeIndices, exports);
+    }
+    state.pos = sectionEnd;
+  }
+  return { imports, exports };
+}
+
 test.skipIf(!fixtures)(
-  "Wasm binary export/import hygiene: __waffle_signal_dispatch and claim_signal present only on sigaction guests",
+  "Wasm binary export/import hygiene: exact __waffle_signal_dispatch, claim_signal, and sigsuspend signatures on sigaction guests only",
   () => {
-    const inspect = (name: string) => {
-      const mod = new WebAssembly.Module(readFileSync(join(fixtures!, name)));
-      return {
-        imports: WebAssembly.Module.imports(mod).map((e) => `${e.module}.${e.name}`),
-        exports: WebAssembly.Module.exports(mod).map((e) => `${e.kind}:${e.name}`),
-      };
-    };
+    const inspect = (name: string) =>
+      decodeWasmFuncSignatures(new Uint8Array(readFileSync(join(fixtures!, name))));
 
     for (const positive of ["signal-guest.wasm", "s1b-signal-dispatch.wasm"]) {
       const info = inspect(positive);
-      expect(info.exports).toContain("function:__waffle_signal_dispatch");
-      expect(info.imports).toContain("runtime_proc.claim_signal");
-      expect(info.imports).toContain("runtime_proc.signal");
-      expect(info.imports).toContain("runtime_proc.signal_mask");
+      expect(info.exports.get("__waffle_signal_dispatch")).toEqual({
+        params: [],
+        results: [WASM_VALTYPE_I32],
+      });
+      expect(info.imports.get("runtime_proc.claim_signal")).toEqual({
+        params: [WASM_VALTYPE_I32],
+        results: [WASM_VALTYPE_I32],
+      });
+      expect(info.imports.get("runtime_proc.signal")).toEqual({
+        params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+        results: [WASM_VALTYPE_I32],
+      });
+      expect(info.imports.get("runtime_proc.signal_mask")).toEqual({
+        params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+        results: [WASM_VALTYPE_I32],
+      });
     }
-    expect(inspect("s1b-signal-dispatch.wasm").imports).toContain("runtime_proc.sigsuspend");
+    expect(inspect("s1b-signal-dispatch.wasm").imports.get("runtime_proc.sigsuspend")).toEqual({
+      params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
 
     for (const negative of [
       "stock.wasm",
@@ -110,9 +258,9 @@ test.skipIf(!fixtures)(
       "kill-only.wasm",
     ]) {
       const info = inspect(negative);
-      expect(info.exports).not.toContain("function:__waffle_signal_dispatch");
-      expect(info.imports).not.toContain("runtime_proc.claim_signal");
-      expect(info.imports).not.toContain("runtime_proc.sigsuspend");
+      expect(info.exports.has("__waffle_signal_dispatch")).toBe(false);
+      expect(info.imports.has("runtime_proc.claim_signal")).toBe(false);
+      expect(info.imports.has("runtime_proc.sigsuspend")).toBe(false);
     }
   },
 );
