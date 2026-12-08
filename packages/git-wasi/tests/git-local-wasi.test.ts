@@ -92,10 +92,12 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function forceKillIfAlive(pid: number | undefined): void {
-  if (pid === undefined) return;
+function forceKillRecordedPid(pidFile: string): void {
+  if (!existsSync(pidFile)) return;
+  const parsed = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+  if (!Number.isInteger(parsed) || parsed <= 0) return;
   try {
-    process.kill(pid, "SIGKILL");
+    process.kill(parsed, "SIGKILL");
   } catch {
     // Already exited.
   }
@@ -105,15 +107,16 @@ describe("native PTY helper lifecycle", () => {
   test("escalates to SIGKILL for a same-group child ignoring SIGTERM after the leader exits on timeout", () => {
     const scratch = mkdtempSync(join(tmpdir(), "waffle-pty-group-"));
     const childPidFile = join(scratch, "child.pid");
-    let leakedChildPid: number | undefined;
     try {
       const childScript =
         "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(60)";
       const leaderScript = [
-        "import pathlib, subprocess, sys, time",
+        "import os, pathlib, subprocess, sys, time",
         `child = subprocess.Popen([sys.executable, '-c', ${JSON.stringify(childScript)}], stdout=subprocess.PIPE)`,
         "assert child.stdout is not None and child.stdout.readline() == b'READY\\n'",
-        `pathlib.Path(${JSON.stringify(childPidFile)}).write_text(str(child.pid))`,
+        `tmp = pathlib.Path(${JSON.stringify(`${childPidFile}.tmp`)})`,
+        "tmp.write_text(str(child.pid))",
+        `os.replace(tmp, ${JSON.stringify(childPidFile)})`,
         "time.sleep(60)",
       ].join("\n");
 
@@ -128,11 +131,10 @@ describe("native PTY helper lifecycle", () => {
 
       expect(existsSync(childPidFile)).toBe(true);
       const childPid = Number.parseInt(readFileSync(childPidFile, "utf8").trim(), 10);
-      leakedChildPid = childPid;
       expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
       expect(isProcessAlive(childPid)).toBe(false);
     } finally {
-      forceKillIfAlive(leakedChildPid);
+      forceKillRecordedPid(childPidFile);
       rmSync(scratch, { recursive: true, force: true });
     }
   });
@@ -140,15 +142,16 @@ describe("native PTY helper lifecycle", () => {
   test("retires a surviving same-group child in finally even when the leader exits 0 first", () => {
     const scratch = mkdtempSync(join(tmpdir(), "waffle-pty-group-clean-"));
     const childPidFile = join(scratch, "child.pid");
-    let leakedChildPid: number | undefined;
     try {
       const childScript =
         "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(60)";
       const leaderScript = [
-        "import pathlib, subprocess, sys",
+        "import os, pathlib, subprocess, sys",
         `child = subprocess.Popen([sys.executable, '-c', ${JSON.stringify(childScript)}], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)`,
         "assert child.stdout is not None and child.stdout.readline() == b'READY\\n'",
-        `pathlib.Path(${JSON.stringify(childPidFile)}).write_text(str(child.pid))`,
+        `tmp = pathlib.Path(${JSON.stringify(`${childPidFile}.tmp`)})`,
+        "tmp.write_text(str(child.pid))",
+        `os.replace(tmp, ${JSON.stringify(childPidFile)})`,
       ].join("\n");
 
       const output = runNativePtyCommand(
@@ -160,11 +163,10 @@ describe("native PTY helper lifecycle", () => {
       expect(output.exit).toBe(0);
       expect(existsSync(childPidFile)).toBe(true);
       const childPid = Number.parseInt(readFileSync(childPidFile, "utf8").trim(), 10);
-      leakedChildPid = childPid;
       expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
       expect(isProcessAlive(childPid)).toBe(false);
     } finally {
-      forceKillIfAlive(leakedChildPid);
+      forceKillRecordedPid(childPidFile);
       rmSync(scratch, { recursive: true, force: true });
     }
   });
