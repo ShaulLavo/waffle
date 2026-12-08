@@ -1,3 +1,4 @@
+import { recordDefaultLauncherAbi } from "../core/preview1-abi.js";
 import { declareModuleMemory } from "../memory/declarations.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
 import { admittedModuleDiagnostics, recordAdmittedModuleDiagnostics } from "./diagnostics.js";
@@ -34,14 +35,30 @@ interface CacheLimits {
   readonly maxIdleMs: number;
   readonly maxActiveEntries: number;
   readonly maxActiveBytes: number;
+  readonly maxRevisionIndexEntries: number;
 }
+
+export const MAX_ACTIVE_REWRITE_BYTES = ADMITTED_STORE_LIMITS.maxTotalBytes;
 
 const cacheLimits: CacheLimits = {
   maxRetainedBytes: ADMITTED_STORE_LIMITS.maxTotalBytes,
   maxIdleMs: 5 * 60 * 1000,
   maxActiveEntries: ADMITTED_STORE_LIMITS.maxEntries,
-  maxActiveBytes: ADMITTED_STORE_LIMITS.maxTotalBytes,
+  maxActiveBytes: MAX_ACTIVE_REWRITE_BYTES,
+  maxRevisionIndexEntries: 64,
 };
+
+interface ActiveReservation {
+  readonly chargedBytes: () => number;
+  adjust(actualBytes: number): void;
+  handoff(): ActiveReservation;
+  release(): void;
+}
+
+interface ActiveCompilation {
+  readonly promise: Promise<WebAssembly.Module>;
+  readonly sourceBytes: number;
+}
 
 interface RetainedModule {
   readonly module: WebAssembly.Module;
@@ -54,8 +71,12 @@ interface RetainedModule {
  * Registries retain resolved modules separately for their lifetime. Persistence holds bytes only.
  */
 export class InterruptModuleCache {
-  private readonly active = new Map<string, Promise<WebAssembly.Module>>();
+  private readonly active = new Map<string, ActiveCompilation>();
+  private readonly activeByRevision = new Map<string, Promise<WebAssembly.Module>>();
   private readonly completed = new Map<string, RetainedModule>();
+  private readonly revisionIndex = new Map<string, string>();
+  private readonly revisionsByHash = new Map<string, Set<string>>();
+  private activeEntries = 0;
   private activeBytes = 0;
   private retainedBytes = 0;
   private readonly limits: CacheLimits;
@@ -68,11 +89,19 @@ export class InterruptModuleCache {
   ) {
     if (!Number.isSafeInteger(capacity) || capacity < 1)
       throw new RangeError("interrupt module cache capacity must be a positive integer");
-    this.limits = { ...cacheLimits, ...limits };
+    this.limits = {
+      ...cacheLimits,
+      maxRevisionIndexEntries: Math.max(capacity * 4, 64),
+      ...limits,
+    };
     for (const value of Object.values(this.limits))
       if (!Number.isSafeInteger(value) || value < 1)
         throw new RangeError("interrupt module cache limits must be positive integers");
     this.symbolDiagnostics = Boolean(options.symbolDiagnostics);
+  }
+
+  get revisionIndexSize(): number {
+    return this.revisionIndex.size;
   }
 
   async compile(
@@ -80,57 +109,258 @@ export class InterruptModuleCache {
     profile: InterruptRewriteProfile = "ordinary",
     options?: InterruptCompileOptions,
   ): Promise<WebAssembly.Module> {
-    // Hash and rewrite one owned snapshot, even if the caller mutates a borrowed view.
-    this.checkSourceSize(source.byteLength);
-    return this[compileOwned](new Uint8Array(source), profile, options);
+    const start = programTime();
+    const reservation = this.reserveActive(source.byteLength, start);
+    try {
+      const owned = new Uint8Array(source);
+      const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics;
+      const { module } = await this.compileWithReservation(
+        owned,
+        profile,
+        diagnostics,
+        reservation,
+        start,
+      );
+      return module;
+    } finally {
+      reservation.release();
+    }
   }
 
   async [compileOwned](
-    bytes: Uint8Array<ArrayBuffer>,
-    profile: InterruptRewriteProfile,
+    source: Uint8Array,
+    profileOrResolver:
+      | InterruptRewriteProfile
+      | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile),
+    options?: InterruptCompileOptions & { readonly alreadyOwned?: boolean },
+  ): Promise<WebAssembly.Module> {
+    const start = programTime();
+    const reservation = this.reserveActive(source.byteLength, start);
+    try {
+      const snapshot =
+        options?.alreadyOwned === true
+          ? (source as Uint8Array<ArrayBuffer>)
+          : new Uint8Array(source);
+      const profile =
+        typeof profileOrResolver === "function" ? profileOrResolver(snapshot) : profileOrResolver;
+      const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics;
+      const { module } = await this.compileWithReservation(
+        snapshot,
+        profile,
+        diagnostics,
+        reservation,
+        start,
+      );
+      return module;
+    } finally {
+      reservation.release();
+    }
+  }
+
+  /**
+   * O(1) warm revision lookup + deduplicated pre-read-budgeted cold compilation for VFS executables.
+   * Shares the single `activeEntries`/`activeBytes` ceiling and LRU eviction lifecycle with
+   * registered source compilation.
+   */
+  async compileRevision(
+    revisionKey: string,
+    sourceBytes: number,
+    readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
+    resolveProfile: (
+      bytes: Uint8Array<ArrayBuffer>,
+    ) => InterruptRewriteProfile | Promise<InterruptRewriteProfile>,
     options?: InterruptCompileOptions,
   ): Promise<WebAssembly.Module> {
-    // Hash and rewrite the fixed runtime-owned snapshot without another copy.
-    this.checkSourceSize(bytes.byteLength);
     const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics;
+    const fullRevKey = diagnostics ? `diag:${revisionKey}` : revisionKey;
     const start = programTime();
-    const hash = await sha256Hex(bytes);
-    programStage("digest", start, { bytes: bytes.length });
-    const key = diagnostics ? `${profile}:diag:${hash}` : `${profile}:${hash}`;
     this.trim(programTime());
-    const pending = this.active.get(key);
+    const hit = this.lookupRevisionHit(fullRevKey);
+    if (hit) {
+      this.observe("hit", start);
+      return hit;
+    }
+    const pending = this.activeByRevision.get(fullRevKey);
     if (pending) {
       this.observe("join", start);
       return pending;
     }
-    const completed = this.completed.get(key);
-    if (completed) {
-      completed.lastUsed = programTime() ?? completed.lastUsed;
-      this.completed.delete(key);
-      this.completed.set(key, completed);
-      this.observe("hit", start);
-      return completed.module;
+    const reservation = this.reserveActive(sourceBytes, start);
+    const producer = Promise.resolve().then(async () => {
+      try {
+        const bytes = await readOwned();
+        reservation.adjust(bytes.byteLength);
+        const profile = await resolveProfile(bytes);
+        const result = await this.compileWithReservation(
+          bytes,
+          profile,
+          diagnostics,
+          reservation,
+          start,
+        );
+        if (this.completed.has(result.hashKey)) {
+          this.linkRevisionIndex(fullRevKey, result.hashKey);
+        }
+        return result.module;
+      } finally {
+        this.activeByRevision.delete(fullRevKey);
+        reservation.release();
+      }
+    });
+    this.activeByRevision.set(fullRevKey, producer);
+    return producer;
+  }
+
+  private lookupRevisionHit(fullRevKey: string): WebAssembly.Module | undefined {
+    const hashKey = this.revisionIndex.get(fullRevKey);
+    if (!hashKey) return undefined;
+    const entry = this.completed.get(hashKey);
+    if (!entry) {
+      this.unlinkRevisionKey(fullRevKey, hashKey);
+      return undefined;
     }
+    entry.lastUsed = programTime() ?? entry.lastUsed;
+    this.completed.delete(hashKey);
+    this.completed.set(hashKey, entry);
+    this.revisionIndex.delete(fullRevKey);
+    this.revisionIndex.set(fullRevKey, hashKey);
+    return entry.module;
+  }
+
+  private linkRevisionIndex(fullRevKey: string, hashKey: string): void {
+    const prevHash = this.revisionIndex.get(fullRevKey);
+    if (prevHash !== undefined) {
+      this.unlinkRevisionKey(fullRevKey, prevHash);
+    }
+    while (this.revisionIndex.size >= this.limits.maxRevisionIndexEntries) {
+      const oldest = this.revisionIndex.entries().next().value as [string, string] | undefined;
+      if (!oldest) break;
+      this.unlinkRevisionKey(oldest[0], oldest[1]);
+    }
+    this.revisionIndex.set(fullRevKey, hashKey);
+    let revSet = this.revisionsByHash.get(hashKey);
+    if (!revSet) {
+      revSet = new Set();
+      this.revisionsByHash.set(hashKey, revSet);
+    }
+    revSet.add(fullRevKey);
+  }
+
+  private unlinkRevisionKey(fullRevKey: string, hashKey: string): void {
+    this.revisionIndex.delete(fullRevKey);
+    const revSet = this.revisionsByHash.get(hashKey);
+    if (!revSet) return;
+    revSet.delete(fullRevKey);
+    if (revSet.size === 0) this.revisionsByHash.delete(hashKey);
+  }
+
+  private pruneRevisionsForHash(hashKey: string): void {
+    const revSet = this.revisionsByHash.get(hashKey);
+    if (!revSet) return;
+    for (const fullRevKey of revSet) this.revisionIndex.delete(fullRevKey);
+    this.revisionsByHash.delete(hashKey);
+  }
+
+  private reserveActive(bytes: number, start: number | undefined): ActiveReservation {
+    this.checkSourceSize(bytes);
     if (
-      this.active.size >= this.limits.maxActiveEntries ||
-      bytes.byteLength > this.limits.maxActiveBytes - this.activeBytes
+      this.activeEntries >= this.limits.maxActiveEntries ||
+      bytes > this.limits.maxActiveBytes - this.activeBytes
     ) {
       this.observe("refused", start);
       throw new RangeError(
         "interrupt module cache active load budget exceeded; retry after settlement",
       );
     }
-    // Publish before admission so aliases and concurrent loads share all expensive work.
+    let charged = bytes;
+    let released = false;
+    this.activeEntries += 1;
+    this.activeBytes += charged;
+    const makeHandle = (): ActiveReservation => ({
+      chargedBytes: () => charged,
+      adjust: (actualBytes: number) => {
+        if (released) return;
+        this.checkSourceSize(actualBytes);
+        const delta = actualBytes - charged;
+        if (delta > 0 && delta > this.limits.maxActiveBytes - this.activeBytes) {
+          throw new RangeError(
+            "interrupt module cache active load budget exceeded; retry after settlement",
+          );
+        }
+        this.activeBytes += delta;
+        charged = actualBytes;
+      },
+      handoff: () => {
+        if (released) {
+          throw new Error("cannot hand off a released active budget reservation");
+        }
+        released = true;
+        let transferredReleased = false;
+        return {
+          chargedBytes: () => charged,
+          adjust: () => {},
+          handoff: () => {
+            throw new Error("active budget reservation was already handed off");
+          },
+          release: () => {
+            if (transferredReleased) return;
+            transferredReleased = true;
+            this.activeEntries -= 1;
+            this.activeBytes -= charged;
+          },
+        };
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        this.activeEntries -= 1;
+        this.activeBytes -= charged;
+      },
+    });
+    return makeHandle();
+  }
+
+  private async compileWithReservation(
+    bytes: Uint8Array<ArrayBuffer>,
+    profile: InterruptRewriteProfile,
+    diagnostics: boolean,
+    reservation: ActiveReservation,
+    start: number | undefined,
+  ): Promise<{ readonly module: WebAssembly.Module; readonly hashKey: string }> {
+    const digestStart = programTime();
+    const hash = await sha256Hex(bytes);
+    programStage("digest", digestStart, { bytes: bytes.length });
+    const key = diagnostics ? `${profile}:diag:${hash}` : `${profile}:${hash}`;
+    this.trim(programTime());
+    const pending = this.active.get(key);
+    if (pending) {
+      reservation.release();
+      this.observe("join", start);
+      return { module: await pending.promise, hashKey: key };
+    }
+    const completed = this.completed.get(key);
+    if (completed) {
+      reservation.release();
+      completed.lastUsed = programTime() ?? completed.lastUsed;
+      this.completed.delete(key);
+      this.completed.set(key, completed);
+      this.observe("hit", start);
+      return { module: completed.module, hashKey: key };
+    }
+    // Hand the single pre-read/pre-copy reservation directly to the digest producer.
+    const producerReservation = reservation.handoff();
     const producer = Promise.resolve().then(() =>
-      this.produce(key, hash, bytes, profile, diagnostics),
+      this.produce(key, hash, bytes, profile, diagnostics, producerReservation),
     );
-    this.active.set(key, producer);
-    this.activeBytes += bytes.byteLength;
+    this.active.set(key, { promise: producer, sourceBytes: bytes.byteLength });
     this.observe("producer", start);
-    return producer;
+    return { module: await producer, hashKey: key };
   }
 
   private checkSourceSize(bytes: number): void {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new RangeError("interrupt module source size must be a non-negative integer");
+    }
     if (bytes > this.limits.maxActiveBytes)
       throw new RangeError("interrupt module source exceeds the active byte budget");
   }
@@ -141,6 +371,7 @@ export class InterruptModuleCache {
     bytes: Uint8Array<ArrayBuffer>,
     profile: InterruptRewriteProfile,
     diagnostics: boolean,
+    reservation: ActiveReservation,
   ): Promise<WebAssembly.Module> {
     try {
       const module = await this.load(hash, bytes, profile, diagnostics);
@@ -149,7 +380,7 @@ export class InterruptModuleCache {
     } finally {
       // Only this producer owns settlement. Joined callers never clean up a later retry.
       this.active.delete(key);
-      this.activeBytes -= bytes.byteLength;
+      reservation.release();
       this.observe("settled", programTime());
     }
   }
@@ -173,6 +404,7 @@ export class InterruptModuleCache {
       )
         break;
       this.completed.delete(key);
+      this.pruneRevisionsForHash(key);
       this.retainedBytes -= entry.sourceBytes;
     }
   }
@@ -180,7 +412,7 @@ export class InterruptModuleCache {
   private observe(result: string, start: number | undefined): void {
     programStage("cache", start, {
       result,
-      activeEntries: this.active.size,
+      activeEntries: this.activeEntries,
       activeSourceBytes: this.activeBytes,
       retainedEntries: this.completed.size,
       retainedSourceBytes: this.retainedBytes,
@@ -208,6 +440,7 @@ export class InterruptModuleCache {
       const compileStart = programTime();
       const module = await WebAssembly.compile(compileInput);
       declareModuleMemory(module, admitted);
+      recordDefaultLauncherAbi(module, bytes, false);
       programStage("compile", compileStart, { bytes: compileInput.length });
       if (nonce) {
         const admittedSha256 = await sha256Hex(admitted);
@@ -405,7 +638,10 @@ async function compileDiagnosticEntry(
   const ok =
     hasRequiredImports(module, profile) &&
     recordDiagnostics(module, sourceSha256, actualDigest, bytes, profile, nonce);
-  if (ok) declareModuleMemory(module, bytes);
+  if (ok) {
+    declareModuleMemory(module, bytes);
+    recordDefaultLauncherAbi(module, bytes, true);
+  }
   programStage("store-verify", start, {
     bytes: bytes.byteLength,
     result: ok ? "hit" : "rejected",
@@ -443,7 +679,10 @@ async function compileEntry(
   if (compiled.status === "rejected") storeError("compile-stored", start, compiled.reason);
   if (digest.status === "rejected") storeError("verify", start, digest.reason);
   const module = verified(compiled, digest, entry.admittedSha256, profile);
-  if (module && digest.status === "fulfilled") declareModuleMemory(module, digest.value.bytes);
+  if (module && digest.status === "fulfilled") {
+    declareModuleMemory(module, digest.value.bytes);
+    recordDefaultLauncherAbi(module, digest.value.bytes, true);
+  }
   programStage("store-verify", start, {
     bytes: Number(copy.headers.get("content-length")),
     result: module ? "hit" : "rejected",
@@ -474,14 +713,30 @@ export function compileInterruptible(
   return modules.compile(bytes, profile, options);
 }
 
-/** Internal runtime path for a fixed, unshared source snapshot. */
+/** Internal runtime path that reserves active budget before taking a private snapshot. */
 export function compileInterruptibleOwned(
-  bytes: Uint8Array<ArrayBuffer>,
-  profile: InterruptRewriteProfile = "ordinary",
+  bytes: Uint8Array,
+  profileOrResolver:
+    | InterruptRewriteProfile
+    | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile) = "ordinary",
+  options?: InterruptCompileOptions & { readonly alreadyOwned?: boolean },
+): Promise<WebAssembly.Module> {
+  modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore());
+  return modules[compileOwned](bytes, profileOrResolver, options);
+}
+
+/** Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget. */
+export function compileInterruptibleRevision(
+  revisionKey: string,
+  sourceBytes: number,
+  readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
+  resolveProfile: (
+    bytes: Uint8Array<ArrayBuffer>,
+  ) => InterruptRewriteProfile | Promise<InterruptRewriteProfile>,
   options?: InterruptCompileOptions,
 ): Promise<WebAssembly.Module> {
   modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore());
-  return modules[compileOwned](bytes, profile, options);
+  return modules.compileRevision(revisionKey, sourceBytes, readOwned, resolveProfile, options);
 }
 
 export { programStage } from "./admitted-store.js";

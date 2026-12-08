@@ -16,10 +16,12 @@ export interface CommandOptions {
   readonly filesystem: "runtime-root";
   /**
    * Which guest programs the command and its descendants may start or replace their image
-   * with. `"byte-backed"`, the default, admits only programs registered from Wasm bytes.
-   * `"guest"` also admits compiled modules registered with `cooperative: true`. Waffle cannot
-   * interrupt those: a stop takes effect when the module next polls, or when the browser ends
-   * its Worker. Host commands and registered scripts are refused either way.
+   * with. `"byte-backed"`, the default, admits interrupt-rewritten byte-backed guest Wasm
+   * programs (both registered source programs and executable raw VFS `\0asm` files on the
+   * built-in Preview 1 guest launcher). `"guest"` also admits compiled modules registered
+   * with `cooperative: true`. Waffle cannot interrupt those: a stop takes effect when the
+   * module next polls, or when the browser ends its Worker. Host commands, host adapters,
+   * scripts, and non-Wasm files are refused either way.
    */
   readonly programs?: CommandPrograms;
   /**

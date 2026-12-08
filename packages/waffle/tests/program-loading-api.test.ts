@@ -447,19 +447,16 @@ test("removal closes executable admission while an alias marker is still install
     },
   });
   const shell = await createProgramShell(owner, tables);
-  const original = SharedFilesystem.prototype.writeFile;
-  const writing = spyOn(SharedFilesystem.prototype, "writeFile").mockImplementation(async function (
-    this: SharedFilesystem,
-    path,
-    bytes,
-    mode,
-  ) {
-    if (path === "/bin/cat") {
-      aliasStarted.resolve();
-      await aliasWrite.promise;
-    }
-    return original.call(this, path, bytes, mode);
-  });
+  const original = SharedFilesystem.prototype.writeFileExclusiveReceipt;
+  const writing = spyOn(SharedFilesystem.prototype, "writeFileExclusiveReceipt").mockImplementation(
+    async function (this: SharedFilesystem, path, bytes, mode) {
+      if (path === "/bin/cat") {
+        aliasStarted.resolve();
+        await aliasWrite.promise;
+      }
+      return original.call(this, path, bytes, mode);
+    },
+  );
   const addition = owner.programs.onDemand(program.pkg);
   let removal: Promise<void> | undefined;
   try {
@@ -503,18 +500,16 @@ test("S8: startup foreign file conflict rolls back cleanly without poisoning pro
   });
   // Write a foreign file at /bin/cat before startup registration reaches the second member.
   const originalWrite = SharedFilesystem.prototype.writeFile;
-  const writing = spyOn(SharedFilesystem.prototype, "writeFile").mockImplementation(async function (
-    this: SharedFilesystem,
-    path,
-    bytes,
-    mode,
-  ) {
-    if (path === "/usr/bin/pre-conflict") {
-      await originalWrite.call(this, "/bin/cat", new TextEncoder().encode("foreign"));
-      conflictGate.resolve();
-    }
-    return originalWrite.call(this, path, bytes, mode);
-  });
+  const originalExclusive = SharedFilesystem.prototype.writeFileExclusiveReceipt;
+  const writing = spyOn(SharedFilesystem.prototype, "writeFileExclusiveReceipt").mockImplementation(
+    async function (this: SharedFilesystem, path, bytes, mode) {
+      if (path === "/usr/bin/pre-conflict") {
+        await originalWrite.call(this, "/bin/cat", new TextEncoder().encode("foreign"));
+        conflictGate.resolve();
+      }
+      return originalExclusive.call(this, path, bytes, mode);
+    },
+  );
   try {
     expect(await rejects(owner.programs.ready)).toBeInstanceOf(ProgramConflictError);
     await conflictGate.promise;

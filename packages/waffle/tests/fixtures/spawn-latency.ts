@@ -23,6 +23,10 @@ export interface SpawnLatencyOptions extends SpawnLatencyGuests {
   readonly preview1Worker: string;
   /** The process-owner Worker, on trees that have one; bundled pages must name it. */
   readonly processOwnerWorker?: string;
+  /** The notification Worker; bundled pages running built-in Preview 1 raw-file launches name it. */
+  readonly notificationWorker?: string;
+  /** When true, leave the child unregistered so spawns exercise warmed raw VFS `.wasm` hits. */
+  readonly rawChild?: boolean;
   /** Sample memory once the run finished, before disposal. */
   readonly memory?: () => Promise<number | undefined>;
 }
@@ -51,6 +55,8 @@ export async function measureSpawnLatency(
   const runtime = createRuntime({
     workers: {
       fs: options.fsWorker,
+      preview1: options.preview1Worker,
+      ...(options.notificationWorker ? { notification: options.notificationWorker } : {}),
       ...(options.processOwnerWorker ? { processOwner: options.processOwnerWorker } : {}),
     },
     filesystem: { storage: "memory" },
@@ -72,9 +78,17 @@ export async function measureSpawnLatency(
       [SPAWN_LATENCY_CHILD, options.child],
       [SPAWN_LATENCY_CHAIN, options.chain],
     ] as const) {
+      await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
+      if (options.rawChild && path === SPAWN_LATENCY_CHILD) continue;
       // Byte-backed programs carry the interrupt rewrite, as installed commands do.
       runtime.registerProgram(path, { adapter: "spawn-latency", source });
-      await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
+    }
+    if (options.rawChild) {
+      // Warm the raw VFS revision module cache before the timed loop.
+      const warm = await runtime.run(SPAWN_LATENCY_CHILD);
+      if (warm.exit?.kind !== "exited" || warm.exit.code !== 0) {
+        throw new Error(`spawn-latency raw-file warmup ended with ${JSON.stringify(warm.exit)}`);
+      }
     }
     const { exit, stdout } = await runtime.run(SPAWN_LATENCY_PARENT, [], {
       stdout: { limitBytes: options.spawns * 16 },
@@ -124,6 +138,8 @@ export async function measureSpawnLatencyPage(options: {
   readonly spawns: number;
   readonly wire: SpawnLatencyWire;
   readonly processOwnerWorker?: string;
+  readonly notificationWorker?: string;
+  readonly rawChild?: boolean;
 }): Promise<SpawnLatencyReport[]> {
   const load = async (name: string) => new Uint8Array(await (await fetch(name)).arrayBuffer());
   const guests = {
@@ -143,7 +159,9 @@ export async function measureSpawnLatencyPage(options: {
         spawns: options.spawns,
         fsWorker: "/fs-worker.js",
         preview1Worker: "/preview1-worker.js",
+        ...(options.notificationWorker ? { notificationWorker: options.notificationWorker } : {}),
         ...(options.processOwnerWorker ? { processOwnerWorker: options.processOwnerWorker } : {}),
+        ...(options.rawChild ? { rawChild: true } : {}),
         ...(memory ? { memory } : {}),
       }),
     );

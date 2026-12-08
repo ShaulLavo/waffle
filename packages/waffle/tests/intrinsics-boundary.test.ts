@@ -784,7 +784,7 @@ test("page-side process validation accepts cross-realm shared signal words and w
     "new Uint8Array(new SharedArrayBuffer(4))",
   ) as unknown as Int32Array;
 
-  const registry = new ExecutableRegistry(async () => undefined);
+  const registry = new ExecutableRegistry();
   const supervisor = new ProcessSupervisor({
     registry,
     launch() {

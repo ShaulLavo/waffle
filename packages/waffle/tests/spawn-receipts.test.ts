@@ -325,3 +325,76 @@ test("duplicate plain-attached receipts with held attachment settle through earl
   expect(receipts.receivedPids(1).size).toBe(0);
   expect(reports).toEqual([]);
 });
+
+test("admitNoLifetime releases prepared executable lease before awaiting a paused plain-attached join", async () => {
+  const reports: unknown[] = [];
+  const joinGate = Promise.withResolvers<undefined>();
+  const joinEntered = Promise.withResolvers<void>();
+  let leaseReleased = 0;
+  const transport = createWorkerProcessTransport({ capacity: 4, pid: 12 });
+  transport.resources = [{ kind: "plain-attached" }];
+  stampDirectoryAdmission(transport.directory);
+  const receipts = new SpawnReceipts({
+    ...receiptHostDefaults(),
+    allocateLifetime: () => {
+      throw new RangeError("simulated shared-memory budget exhaustion");
+    },
+    admit: async () => {
+      throw new Error("admit must not run without lifetime");
+    },
+    join: () => {
+      joinEntered.resolve();
+      return joinGate.promise;
+    },
+    bindPipe: () => {
+      throw new Error("bind must not run");
+    },
+    releasePipe: () => {},
+    releaseTtyTransfer: () => {},
+    rollback: (_pid, staged) => staged.rollback(),
+    handedOut: () => false,
+    report: (error) => void reports.push(error),
+    consumePreparedExecutable: () => ({
+      kind: "module",
+      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+      adapter: "waffle-preview1",
+      interruptible: true,
+      lease: {
+        path: "/bin/raw",
+        fileIdentity: "tmp:1",
+        contentVersion: "tmp:c:1",
+        size: 8,
+        prefix: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
+        retain() {},
+        async readAll() {
+          return new Uint8Array(0);
+        },
+        release() {
+          leaseReleased++;
+        },
+      },
+    }),
+  });
+  receipts.receive({
+    kind: "spawn",
+    root: 1,
+    transport,
+    id: 1,
+    sourceImage: 2,
+    attachment: true,
+    request: guestRequest,
+    vfsPid: 1002,
+    cloned: false,
+    parentVfsPid: 1,
+    parentCaller: {} as never,
+    stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
+    forkExec: true,
+  } as OwnerLaunchPayload);
+  await joinEntered.promise;
+  // Executable lease MUST be released while the plain-attached join is still paused!
+  expect(leaseReleased).toBe(1);
+  joinGate.resolve(undefined);
+  await receipts.fence();
+  expect(leaseReleased).toBe(1);
+  expect(reports).toEqual([]);
+});

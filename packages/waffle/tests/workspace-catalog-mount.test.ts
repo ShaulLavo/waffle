@@ -597,7 +597,11 @@ test(
     expect(await runOpfsProbe("detached")).toEqual({
       closed: `${Errno.EIO}: OPFS I/O worker close timed out`,
       rootHandleReleased: true,
-      write: { durable: false },
+      write: {
+        durable: false,
+        file: expect.any(String),
+        contentVersion: expect.any(String),
+      },
       commitsBeforeClose: 0,
       committed: true,
       flushed: "ok",

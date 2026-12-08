@@ -5,9 +5,9 @@ import {
   type DurableWriteReceipt,
   type WriteFileOptions,
 } from "../runtime-bridge.js";
-import type { FileIdentity } from "../types.js";
+import type { ContentVersion, FileIdentity } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
-import type { FileMatchResult } from "./protocol.js";
+import type { FileMatchResult, HostWriteFileResult } from "./protocol.js";
 import { absolutePath, parentDirOf } from "./shared-fs-helpers.js";
 
 const textEncoder = new TextEncoder();
@@ -72,7 +72,7 @@ async function writeParsedFileOnHost(
   path: string,
   content: Uint8Array | string,
   parsed: ParsedWriteFileOptions,
-): Promise<boolean> {
+): Promise<HostWriteFileResult> {
   const norm = absolutePath(path);
   const parent = parentDirOf(norm);
   if (parsed.ifContent === undefined && parent !== "/") {
@@ -80,13 +80,12 @@ async function writeParsedFileOnHost(
   }
   const bytes = typeof content === "string" ? textEncoder.encode(content) : content;
   try {
-    const result = await host.writeFile(norm, bytes, {
+    return await host.writeFile(norm, bytes, {
       durable: parsed.durable,
       exclusive: parsed.exclusive,
       ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
       ...(parsed.ifContent !== undefined ? { ifContent: parsed.ifContent } : {}),
     });
-    return result.durable;
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
       throw new FilesystemError(20, `File exists: ${norm}`);
@@ -100,15 +99,24 @@ export async function matchFileContentOnHost(
   readyPromise: Promise<void>,
   path: string,
   expected: Uint8Array,
-  ifIdentities?: readonly FileIdentity[],
+  ifRevisions?: readonly {
+    readonly fileIdentity: FileIdentity;
+    readonly contentVersion?: ContentVersion;
+  }[],
 ): Promise<FileMatchResult> {
   if (!(expected instanceof Uint8Array)) {
     throw new TypeError("matchFileContent expected must be a Uint8Array");
   }
   const copy = new Uint8Array(expected);
-  const identities = ifIdentities !== undefined ? Array.from(ifIdentities) : undefined;
+  const revisions =
+    ifRevisions !== undefined
+      ? ifRevisions.map((rev) => ({
+          fileIdentity: rev.fileIdentity,
+          ...(rev.contentVersion !== undefined ? { contentVersion: rev.contentVersion } : {}),
+        }))
+      : undefined;
   await readyPromise;
-  return host.matchFileContent(absolutePath(path), copy, identities);
+  return host.matchFileContent(absolutePath(path), copy, revisions);
 }
 
 export async function replaceFileIfMatchesOnHost(
@@ -118,7 +126,8 @@ export async function replaceFileIfMatchesOnHost(
   bytes: Uint8Array,
   ifContent: Uint8Array,
   ifIdentity?: FileIdentity,
-): Promise<FileIdentity | undefined> {
+  ifContentVersion?: ContentVersion,
+): Promise<{ readonly file: FileIdentity; readonly contentVersion: ContentVersion } | undefined> {
   if (!(bytes instanceof Uint8Array) || !(ifContent instanceof Uint8Array)) {
     throw new TypeError("replaceFileIfMatches requires Uint8Array payloads");
   }
@@ -129,10 +138,40 @@ export async function replaceFileIfMatchesOnHost(
     const result = await host.writeFile(absolutePath(path), payloadCopy, {
       ifContent: expectedCopy,
       ...(ifIdentity !== undefined ? { ifIdentity } : {}),
+      ...(ifContentVersion !== undefined ? { ifContentVersion } : {}),
     });
-    return result.file;
+    if (result.file === undefined || result.contentVersion === undefined) return undefined;
+    return { file: result.file, contentVersion: result.contentVersion };
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.EAGAIN) return undefined;
+    throw err;
+  }
+}
+
+export async function removeFileIfMatchesOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  ifContent: Uint8Array,
+  ifIdentity?: FileIdentity,
+  ifContentVersion?: ContentVersion,
+): Promise<boolean> {
+  if (!(ifContent instanceof Uint8Array)) {
+    throw new TypeError("removeFileIfMatches requires a Uint8Array ifContent");
+  }
+  const expectedCopy = new Uint8Array(ifContent);
+  await readyPromise;
+  try {
+    await host.remove(absolutePath(path), {
+      ifContent: expectedCopy,
+      ...(ifIdentity !== undefined ? { ifIdentity } : {}),
+      ...(ifContentVersion !== undefined ? { ifContentVersion } : {}),
+    });
+    return true;
+  } catch (err) {
+    if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EAGAIN)) {
+      return false;
+    }
     throw err;
   }
 }
@@ -154,7 +193,7 @@ export async function writeFileOnHost(
   path: string,
   content: Uint8Array | string,
   options?: WriteFileOptions,
-): Promise<boolean> {
+): Promise<HostWriteFileResult> {
   const parsed = parseWriteFileOptions(options);
   await readyPromise;
   return writeParsedFileOnHost(host, path, content, parsed);
@@ -166,20 +205,28 @@ export async function writeFileDurableOnHost(
   path: string,
   content: Uint8Array | string,
   options?: WriteFileOptions,
-): Promise<DurableWriteReceipt> {
+): Promise<{
+  readonly receipt: DurableWriteReceipt;
+  readonly file?: FileIdentity;
+  readonly contentVersion?: ContentVersion;
+}> {
   const norm = absolutePath(path);
-  let durable: boolean;
+  let written: HostWriteFileResult;
   try {
     const parsed = parseWriteFileOptions(options);
     await readyPromise;
-    durable = await writeParsedFileOnHost(host, norm, content, { ...parsed, durable: true });
+    written = await writeParsedFileOnHost(host, norm, content, { ...parsed, durable: true });
   } catch (err) {
     throw new DurableWriteError(norm, err instanceof Error ? err.message : String(err), {
       cause: err,
     });
   }
-  if (!durable) {
+  if (!written.durable) {
     throw new DurableWriteError(norm, "The write committed without a durable receipt");
   }
-  return { path: norm, durable: true };
+  return {
+    receipt: { path: norm, durable: true },
+    ...(written.file !== undefined ? { file: written.file } : {}),
+    ...(written.contentVersion !== undefined ? { contentVersion: written.contentVersion } : {}),
+  };
 }

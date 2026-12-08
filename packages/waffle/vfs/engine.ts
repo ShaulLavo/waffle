@@ -13,7 +13,6 @@ import {
   assertDirectoryCreatable,
   buildSharedOfdState,
   computeEntryVersionForDir,
-  createFileInMissingParent,
   createIntermediateDirectory,
   createSocketInodeInParent,
   validateResolvedSocketTarget,
@@ -22,12 +21,14 @@ import {
   incrementCoveredCount,
   reconstructCanonicalDirPath,
   rejectMagicSymlink,
+  resolveOrCreateOpenTarget,
   resolveParentAndLeafTarget,
   retainAndVerifyRootDirectory,
   revalidateEntryRootsForDriver,
   stepMountDotDot,
   traverseMountedChildren,
   validateOpenTarget,
+  walkVirtualDirectory,
   type DriverAttachment,
   type ExistingTarget,
   type MountNode,
@@ -48,16 +49,24 @@ import {
 } from "./ofd.js";
 import { ACCESS_EXEC, ACCESS_READ, ACCESS_WRITE, checkInodeAccess } from "./permissions.js";
 import {
+  acquireExecutableLeaseOp,
   chmodPathOp,
   DEFAULT_EXEC_CALLER,
   matchFileContentOp,
-  resolveExecutablePathOp,
+  probeExecutableOp,
+  statFileIdentityOp,
+  type AcquireExecutableOptions,
   type EngineHostOpsBridge,
+  type FileIdentityRevision,
+  type FileRevisionMatchFilter,
   type MatchedFileContent,
-  type ResolvedExecutablePath,
-  type ResolveExecutableOptions,
 } from "./engine-host-ops.js";
-export type { MatchedFileContent, ResolvedExecutablePath } from "./engine-host-ops.js";
+export type {
+  AcquireExecutableOptions,
+  FileIdentityRevision,
+  FileRevisionMatchFilter,
+  MatchedFileContent,
+} from "./engine-host-ops.js";
 import {
   compactLinkChainTag,
   createRootedHandle,
@@ -77,7 +86,6 @@ import {
   type BytePath,
   type CallerContext,
   type CommitReceipt,
-  type FileIdentity,
   type FilesystemDriver,
   type InodeId,
   type InodeRecord,
@@ -90,6 +98,8 @@ import {
   type RootOptions,
   type RootSymlinkPolicy,
   type SyncResult,
+  type VfsExecutableLease,
+  type VfsExecutableProbe,
   type VolumeId,
 } from "./types.js";
 import { VfsWatchManager } from "./watch.js";
@@ -132,6 +142,7 @@ export class VfsEngine {
   private nextMountSeq = 1;
   private nextFsSeq = 1;
   private nextOfdId = 1n;
+  private rollbackSeq = 0;
   private mutationChain: Promise<void> = Promise.resolve();
 
   constructor(options: VfsEngineOptions = {}) {
@@ -467,19 +478,34 @@ export class VfsEngine {
       resolveExisting: (rawPath, policy) => this.resolveExisting(rawPath, policy),
       readResolvedLink: (target, caller) => this.readResolvedLink(target, caller),
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
+      rollbackEpoch: () => this.rollbackSeq,
       emitMutationAndInvalidate: (ev) => this.emitMutationAndInvalidate(ev),
       retainMountRef: (id) => this.retainMountRef(id),
       releaseMountRef: (id) => this.releaseMountRef(id),
     };
   }
 
-  /** Resolve a path for executable admission under `caller` (default guest `1000:1000`). */
-  resolveExecutablePath(
+  /** Acquire a pinned executable revision lease under `caller` (default guest `1000:1000`). */
+  acquireExecutableLease(
     path: BytePath,
     caller = DEFAULT_EXEC_CALLER,
-    options?: ResolveExecutableOptions,
-  ): Promise<ResolvedExecutablePath | undefined> {
-    return resolveExecutablePathOp(this.hostOpsBridge(), path, caller, options);
+    options?: AcquireExecutableOptions,
+  ): Promise<VfsExecutableLease | undefined> {
+    return acquireExecutableLeaseOp(this.hostOpsBridge(), path, caller, options);
+  }
+
+  /** Probe an executable path under `caller` without retaining an open lease. */
+  probeExecutable(
+    path: BytePath,
+    caller = DEFAULT_EXEC_CALLER,
+    options?: AcquireExecutableOptions,
+  ): Promise<VfsExecutableProbe | undefined> {
+    return probeExecutableOp(this.hostOpsBridge(), path, caller, options);
+  }
+
+  /** Linearized identity lookup for host binding without requiring `X_OK`. */
+  statFileIdentity(path: BytePath): Promise<FileIdentityRevision | undefined> {
+    return statFileIdentityOp(this.hostOpsBridge(), path);
   }
 
   /** Host `chmod` across the full page namespace under the serialized mutation lock. */
@@ -489,14 +515,14 @@ export class VfsEngine {
 
   /**
    * Read-only, bounded, no-follow `ROOT_CALLER` check that `path` is a regular file whose live
-   * revision matches `expected` bytes (and optionally one of `ifIdentities`).
+   * revision matches `expected` bytes (and optionally one of `ifRevisions`).
    */
   matchFileContent(
     path: BytePath,
     expected: Uint8Array,
-    ifIdentities?: readonly FileIdentity[],
+    ifRevisions?: readonly FileRevisionMatchFilter[],
   ): Promise<MatchedFileContent> {
-    return matchFileContentOp(this.hostOpsBridge(), path, expected, ifIdentities);
+    return matchFileContentOp(this.hostOpsBridge(), path, expected, ifRevisions);
   }
 
   /** Resolve and stat across mounts while reporting whether all visited mounts are cacheable. */
@@ -987,12 +1013,16 @@ export class VfsEngine {
   private retainDriverAttachment(driver: FilesystemDriver): DriverAttachment {
     let attachment = this.driverAttachments.get(driver);
     if (!attachment) {
+      const unsubRollback = driver.onRollback?.(() => {
+        this.rollbackSeq++;
+      });
       attachment = {
         fsId: `fs-${this.nextFsSeq++}`,
         driver,
         coveredInodes: new Map(),
         refCount: 0,
         released: false,
+        ...(unsubRollback ? { unsubRollback } : {}),
       };
       this.driverAttachments.set(driver, attachment);
     }
@@ -1004,6 +1034,7 @@ export class VfsEngine {
     attachment.refCount = Math.max(0, attachment.refCount - 1);
     if (attachment.refCount > 0 || attachment.released) return;
     attachment.released = true;
+    attachment.unsubRollback?.();
     this.driverAttachments.delete(attachment.driver);
     await attachment.driver.release();
   }
@@ -1507,81 +1538,39 @@ export class VfsEngine {
       : { file };
   }
 
-  private async resolveOrCreateTarget(
+  private resolveOrCreateTarget(
     rawPath: Uint8Array,
     options: OpenOptions,
     policy: ResolvePolicy,
     assertLive?: () => Promise<void>,
   ): Promise<{ readonly target: ExistingTarget; readonly createdNow: boolean }> {
-    const followFinal = !options.noFollow && !options.exclusive;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (assertLive) await assertLive();
-      const resolved = await this.resolveUnified(rawPath, {
-        ...policy,
-        followFinal,
-        allowMissingLeaf: true,
-      });
-      if (resolved.kind === "existing") {
-        if (!options.exclusive) return { target: resolved, createdNow: false };
-        throw new VfsErrnoError(Errno.EEXIST, "File already exists");
-      }
-      try {
-        const created = await createFileInMissingParent({
-          mountId: resolved.mount.id,
-          driver: resolved.mount.driver,
-          flags: resolved.mount.flags,
-          parent: resolved.parent,
-          leaf: resolved.leaf,
-          trailingSlash: resolved.trailingSlash,
-          linkChainTag: resolved.linkChainTag,
-          options,
-          caller: policy.caller,
-          emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
-        });
-        return {
-          target: {
-            kind: "existing",
-            mount: resolved.mount,
-            inode: created.inode,
-            entryVersion: created.entryVersion,
-            linkChainTag: resolved.linkChainTag,
-            trailingSlash: false,
-          },
-          createdNow: true,
-        };
-      } catch (err) {
-        if (
-          !options.exclusive &&
-          isVfsErrnoError(err) &&
-          (err.errno === Errno.EEXIST || err.errno === Errno.ESTALE) &&
-          attempt === 0
-        ) {
-          continue;
-        }
-        throw err;
-      }
-    }
-    throw new VfsErrnoError(Errno.EEXIST, "Concurrent create contention");
+    return resolveOrCreateOpenTarget({
+      rawPath,
+      options,
+      policy,
+      assertLive,
+      resolveUnified: (p, pol) => this.resolveUnified(p, pol),
+      emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
+    });
   }
 
   /** Internal engine bridge for companion WASI directory-relative operations. */
   wasiOpsHost(): WasiEngineHost {
+    const policyFor: WasiEngineHost["policyFor"] = (caller, followFinal, cwd, rooted = true) => {
+      if (!rooted && cwd) {
+        const mount = this.mounts.get(cwd.mountId) ?? this.detachedMounts.get(cwd.mountId);
+        if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Directory mount released");
+        return {
+          ...this.confinedPolicy(mount, cwd.dirIno, caller, followFinal, "reject-eperm", false),
+          rejectDotDotEscape: true,
+        };
+      }
+      return this.unconfinedPolicy(this.requireRootMount(), caller, followFinal, cwd);
+    };
     return {
       resolve: (rawPath, policy) => this.resolveUnified(rawPath, policy),
       openUnder: (rawPath, options, policy) => this.openUnderPolicy(rawPath, options, policy),
-      policyFor: (caller, followFinal, cwd, rooted = true) => {
-        if (!rooted && cwd) {
-          const mount = this.mounts.get(cwd.mountId) ?? this.detachedMounts.get(cwd.mountId);
-          if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Directory mount released");
-          // Ordinary guest traversal stays beneath its directory but crosses mounts (spec §4);
-          // only RootedFilesystem capabilities are confined to their captured mount.
-          return {
-            ...this.confinedPolicy(mount, cwd.dirIno, caller, followFinal, "reject-eperm", false),
-            rejectDotDotEscape: true,
-          };
-        }
-        return this.unconfinedPolicy(this.requireRootMount(), caller, followFinal, cwd);
-      },
+      policyFor,
       getMount: (mountId) => this.mounts.get(mountId) ?? this.detachedMounts.get(mountId),
       retainMountRef: (mountId) => this.retainMountRef(mountId),
       releaseMountRef: (mountId) => this.releaseMountRef(mountId),
@@ -1603,21 +1592,9 @@ export class VfsEngine {
       runMutation: (fn) => this.runSerializedMutation(fn),
       openParentRoot: async (rawPath, caller, cwd, rooted = true) => {
         if (rooted || !cwd) return this.openParentRootForPath(rawPath, caller, cwd);
-        const mount = this.mounts.get(cwd.mountId) ?? this.detachedMounts.get(cwd.mountId);
-        if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Directory mount released");
-        const res = await this.resolveParentAndLeaf(rawPath, {
-          ...this.confinedPolicy(mount, cwd.dirIno, caller, false, "reject-eperm", false),
-          rejectDotDotEscape: true,
-        });
+        const res = await this.resolveParentAndLeaf(rawPath, policyFor(caller, false, cwd, false));
         return this.wrapParentRoot(res, caller, "reject", "vfs-wasi-parent");
       },
     };
   }
-}
-
-function walkVirtualDirectory(component: Uint8Array, depth: number): number {
-  if (isDot(component)) return depth;
-  if (isDotDot(component)) return depth - 1;
-  validateEntryName(component);
-  return depth + 1;
 }

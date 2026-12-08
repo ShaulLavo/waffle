@@ -3,9 +3,12 @@ import type { LastRefDrop } from "../kernel/ofd.js";
 import type {
   BytePath,
   CallerContext,
+  ContentVersion,
   ExecutableCwdContext,
   FileIdentity,
+  MetadataVersion,
   MountInfo,
+  NamespaceVersion,
   RootOptions,
 } from "../types.js";
 import type { MountSpec } from "../public/types.js";
@@ -254,7 +257,6 @@ export type KernelWorkerRequest =
       readonly type: "readFile";
       readonly path: string;
       readonly maxBytes?: number;
-      readonly cwd?: ExecutableCwdContext;
     }
   | {
       readonly id: number;
@@ -266,6 +268,7 @@ export type KernelWorkerRequest =
       readonly mode?: number;
       readonly ifContent?: Uint8Array;
       readonly ifIdentity?: FileIdentity;
+      readonly ifContentVersion?: ContentVersion;
     }
   | { readonly id: number; readonly type: "chmod"; readonly path: string; readonly mode: number }
   | {
@@ -283,6 +286,8 @@ export type KernelWorkerRequest =
       readonly path: string;
       readonly recursive?: boolean;
       readonly ifContent?: Uint8Array;
+      readonly ifIdentity?: FileIdentity;
+      readonly ifContentVersion?: ContentVersion;
     }
   | { readonly id: number; readonly type: "rename"; readonly from: string; readonly to: string }
   | { readonly id: number; readonly type: "lookup"; readonly path: string }
@@ -291,16 +296,41 @@ export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "resolvePath"; readonly path: string }
   | {
       readonly id: number;
-      readonly type: "resolveExecutable";
+      readonly type: "acquireExecutableLease";
       readonly path: string;
       readonly cwd?: ExecutableCwdContext;
+    }
+  | {
+      readonly id: number;
+      readonly type: "readExecutableLease";
+      readonly leaseId: number;
+      readonly maxBytes: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "releaseExecutableLease";
+      readonly leaseId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "probeExecutable";
+      readonly path: string;
+      readonly cwd?: ExecutableCwdContext;
+    }
+  | {
+      readonly id: number;
+      readonly type: "statFileIdentity";
+      readonly path: string;
     }
   | {
       readonly id: number;
       readonly type: "matchFileContent";
       readonly path: string;
       readonly expected: Uint8Array;
-      readonly ifIdentities?: readonly FileIdentity[];
+      readonly ifRevisions?: readonly {
+        readonly fileIdentity: FileIdentity;
+        readonly contentVersion?: ContentVersion;
+      }[];
     }
   | {
       readonly id: number;
@@ -561,15 +591,40 @@ export type HostResolvedPath = { readonly path: string } & (
   | { readonly kind: "symlink"; readonly target: string }
 );
 
-/** Canonical executable lookup result evaluated for the guest principal (`1000:1000`). */
-export type HostResolvedExecutable = { readonly path: string } & (
-  | { readonly kind: "file"; readonly executable: boolean }
-  | { readonly kind: "dir" | "socket" | "other" }
-  | { readonly kind: "symlink"; readonly target: string }
-);
+/** Unpinned executable probe result evaluated for the guest principal (`1000:1000`). */
+export interface HostExecutableProbe {
+  readonly path: string;
+  readonly fileIdentity: FileIdentity;
+  readonly contentVersion: ContentVersion;
+  readonly metadataVersion: MetadataVersion;
+  readonly entryVersion: NamespaceVersion;
+  readonly size: number;
+  readonly verifiedDigest?: string;
+  readonly prefix: Uint8Array;
+}
+
+/** Pinned executable lease reply held in the VFS kernel until released. */
+export interface HostAcquiredExecutableLease extends HostExecutableProbe {
+  readonly leaseId: number;
+}
+
+export interface HostFileIdentityRevision {
+  readonly fileIdentity: FileIdentity;
+  readonly contentVersion: ContentVersion;
+}
+
+export interface HostWriteFileResult {
+  readonly durable: boolean;
+  readonly file?: FileIdentity;
+  readonly contentVersion?: ContentVersion;
+}
 
 export type FileMatchResult =
-  | { readonly matched: true; readonly file: FileIdentity }
+  | {
+      readonly matched: true;
+      readonly file: FileIdentity;
+      readonly contentVersion: ContentVersion;
+    }
   | { readonly matched: false };
 
 interface EntryStat {

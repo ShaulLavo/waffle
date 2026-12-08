@@ -244,20 +244,53 @@ test("joined failure releases ownership before a retry and late callers cannot c
 test.each([
   { maxActiveEntries: 2, maxActiveBytes: 1000 },
   { maxActiveEntries: 10, maxActiveBytes: source(0).length * 2 },
-])("active admission is bounded while joins remain allowed: %j", async (limits) => {
+])("active admission is bounded while proven revision joins remain allowed: %j", async (limits) => {
   const cache = new InterruptModuleCache(1, null, limits);
   const compiler = heldCompiler();
   const observer = observeCache();
+  const digest = spyOn(crypto.subtle, "digest");
   const loads: Promise<WebAssembly.Module>[] = [];
   try {
-    loads.push(cache.compile(source(0)));
+    loads.push(
+      cache.compileRevision(
+        "rev:0",
+        source(0).length,
+        async () => source(0),
+        () => "ordinary",
+      ),
+    );
     await compiler.entered(0);
-    loads.push(cache.compile(source(1)));
+    loads.push(
+      cache.compileRevision(
+        "rev:1",
+        source(1).length,
+        async () => source(1),
+        () => "ordinary",
+      ),
+    );
     await compiler.entered(1);
+    const digestsBeforeRefusal = digest.mock.calls.length;
+    // Newly hashed inputs (even with the exact same byte length as an active producer) MUST be
+    // refused BEFORE copying or hashing once the active budget is full.
     await expect(cache.compile(source(2))).rejects.toThrow("active load budget");
+    await expect(cache.compile(source(0))).rejects.toThrow("active load budget");
+    expect(digest.mock.calls.length).toBe(digestsBeforeRefusal);
+    // A proven identity join on an active revision key joins without charging extra budget.
     const joined = observer.next("join");
-    loads.push(cache.compile(source(0)));
+    let extraReads = 0;
+    loads.push(
+      cache.compileRevision(
+        "rev:0",
+        source(0).length,
+        async () => {
+          extraReads++;
+          return source(0);
+        },
+        () => "ordinary",
+      ),
+    );
     await joined;
+    expect(extraReads).toBe(0);
     expect(compiler.spy).toHaveBeenCalledTimes(2);
     await compiler.close(loads);
     expect(await loads[2]).toBe(await loads[0]);
@@ -265,6 +298,7 @@ test.each([
     expect(compiler.spy).toHaveBeenCalledTimes(3);
   } finally {
     await compiler.close(loads);
+    digest.mockRestore();
     compiler.spy.mockRestore();
     observer.spy.mockRestore();
   }

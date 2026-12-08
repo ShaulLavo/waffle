@@ -12,7 +12,13 @@ import {
   runtimeInterpreterLaunchers,
   trustedLaunchers,
 } from "../browser/command-owner.js";
-import { getProgramFsOwner, type ProgramFileIdentity, type ProgramFsOwner } from "./fs-owner.js";
+import {
+  getProgramFsOwner,
+  type ProgramFileIdentity,
+  type ProgramFileRevision,
+  type ProgramFsOwner,
+} from "./fs-owner.js";
+import { ExecutableBindingConflictError, type ExecutableBindingToken } from "../proc/bindings.js";
 import { programLauncher } from "./preview1.js";
 import { reflectApply } from "../proc/intrinsics/core.js";
 
@@ -141,9 +147,11 @@ export class ProgramRollbackError extends AggregateError {
 
 interface Entry {
   readonly path: string;
+  readonly ownerGroupId: symbol;
   readonly initialMarker: Uint8Array;
   marker: Uint8Array;
-  fileId?: ProgramFileIdentity;
+  revision?: ProgramFileRevision;
+  binding?: ExecutableBindingToken;
   readonly program: PackageProgram;
   readonly source: (() => Promise<Uint8Array>) | undefined;
   readonly command: RegisteredCommand | undefined;
@@ -151,6 +159,11 @@ interface Entry {
   readonly launch: ProgramLaunch | undefined;
   /** A script with no hook whose launch is the runtime's dispatch to its admitted interpreter. */
   readonly interpreterDispatch: boolean;
+}
+
+interface PublishedScriptRevision {
+  readonly revision: ProgramFileRevision;
+  readonly bytes: Uint8Array;
 }
 
 interface Installed {
@@ -162,7 +175,7 @@ interface Installed {
   readonly leases: Array<() => void>;
   readonly created: Entry[];
   readonly borrowedMaterialized: Entry[];
-  readonly publishedByFileId: Map<ProgramFileIdentity, Uint8Array>;
+  readonly publishedByFileId: Map<ProgramFileIdentity, PublishedScriptRevision>;
 }
 
 /** Loads and launched processes of one installation, and the fence that waits them out. */
@@ -243,27 +256,20 @@ export async function installPrograms(
       const onLoad =
         observations.get(entry.program) ?? observeLoad(entry.program, activity, options.onLoad);
       observations.set(entry.program, onLoad);
-      if (entry.command) {
-        installed.leases.push(
-          runtime.registerProgram(entry.path, { command: entry.command, onLoad }),
-        );
-        continue;
-      }
-      const adapter = adapters.get(entry.launch)!.get(entry.argv0)!;
-      const script = entry.program.script;
-      const definition = script
-        ? {
-            adapter,
-            script: {
-              interpreter: script.interpreter,
-              prepare: scriptPreparation(installed, entry, entries, preparations),
-            },
-            onLoad,
-          }
-        : { adapter, source: entry.source!, onLoad };
-      installed.leases.push(runtime.registerProgram(entry.path, definition));
+      const definition = buildInstallDefinition(
+        installed,
+        entry,
+        entries,
+        adapters,
+        preparations,
+        onLoad,
+      );
+      const binding = reserveEntryBinding(fsOwner, entry, definition);
+      entry.binding = binding;
+      installed.leases.push(() => binding.dispose());
     }
     await provision(runtime, fsOwner, entries, installed.created);
+    bindInstalledRevisions(entries);
   } catch (error) {
     return rollback(installed, error);
   }
@@ -278,6 +284,53 @@ export async function installPrograms(
       return disposal;
     },
   };
+}
+
+function buildInstallDefinition(
+  installed: Installed,
+  entry: Entry,
+  entries: readonly Entry[],
+  adapters: Map<ProgramLaunch | undefined, Map<string | undefined, string>>,
+  preparations: Map<PackageProgram, () => Promise<void>>,
+  onLoad: (state: ProgramLoadState) => void,
+): Parameters<Runtime["registerProgram"]>[1] {
+  if (entry.command) return { command: entry.command, onLoad };
+  const adapter = adapters.get(entry.launch)!.get(entry.argv0)!;
+  if (entry.program.script) {
+    return {
+      adapter,
+      script: {
+        interpreter: entry.program.script.interpreter,
+        prepare: scriptPreparation(installed, entry, entries, preparations),
+      },
+      onLoad,
+    };
+  }
+  return { adapter, source: entry.source!, onLoad };
+}
+
+function bindInstalledRevisions(entries: readonly Entry[]): void {
+  for (const entry of entries) {
+    if (!entry.revision || !entry.binding) {
+      throw new ProgramConflictError(entry.path, "missing verified file revision");
+    }
+    bindOneEntryRevision(entry.path, entry.binding, entry.revision);
+  }
+}
+
+function bindOneEntryRevision(
+  path: string,
+  binding: ExecutableBindingToken,
+  revision: ProgramFileRevision,
+): void {
+  try {
+    binding.bind(revision);
+  } catch (error) {
+    if (error instanceof ExecutableBindingConflictError) {
+      throw new ProgramConflictError(path, error.message);
+    }
+    throw error;
+  }
 }
 
 function programEntries(
@@ -330,8 +383,10 @@ function programPaths(
     hook === undefined &&
     options.launchInterpreter !== undefined &&
     runtimeInterpreterLaunchers.has(options.launchInterpreter);
+  const ownerGroupId = Symbol(`${pkg.name}:${program.path}`);
   return [program.path].concat(program.aliases ?? []).map((path) => ({
     path,
+    ownerGroupId,
     initialMarker: marker,
     marker,
     source,
@@ -459,6 +514,21 @@ function trackedLauncher(
   };
 }
 
+function reserveEntryBinding(
+  fsOwner: ProgramFsOwner,
+  entry: Entry,
+  definition: Parameters<Runtime["registerProgram"]>[1],
+): ExecutableBindingToken {
+  try {
+    return fsOwner.reserveProgramBinding(entry.path, definition, entry.ownerGroupId);
+  } catch (error) {
+    if (error instanceof ExecutableBindingConflictError) {
+      throw new ProgramConflictError(entry.path, error.message);
+    }
+    throw error;
+  }
+}
+
 async function provision(
   runtime: Runtime,
   fsOwner: ProgramFsOwner,
@@ -471,30 +541,39 @@ async function provision(
     if (existing) {
       // A matching marker survives from an earlier page on persistent storage. Reuse it,
       // but it never becomes this installation's to remove.
-      if (existing.kind === "file" && (await isMarker(fsOwner, entry))) continue;
+      const adopted = existing.kind === "file" ? await adoptMarker(fsOwner, entry) : undefined;
+      if (adopted) {
+        entry.revision = adopted;
+        continue;
+      }
       throw new ProgramConflictError(entry.path, "another entry already exists");
     }
     const directory = parentDirectory(entry.path);
     if (!directories.has(directory)) await runtime.filesystem.mkdirp(directory);
     directories.add(directory);
-    await runtime.filesystem.writeFile(entry.path, entry.marker, {
-      exclusive: true,
-      mode: 0o755,
-    });
+    entry.revision = await fsOwner.writeFileExclusive(entry.path, entry.marker, { mode: 0o755 });
     created.push(entry);
   }
 }
 
-async function isMarker(fsOwner: ProgramFsOwner, entry: Entry): Promise<boolean> {
+async function adoptMarker(
+  fsOwner: ProgramFsOwner,
+  entry: Entry,
+): Promise<ProgramFileRevision | undefined> {
   const match = await fsOwner.matchFileContent(entry.path, entry.marker);
-  return match.matched;
+  if (!match.matched) return undefined;
+  return { fileIdentity: match.file, contentVersion: match.contentVersion };
 }
 
-// The filesystem compares and removes in one step, so a file replaced after the marker was
-// written survives.
-async function removeMarker(runtime: Runtime, entry: Entry): Promise<void> {
-  if (runtime.disposed) return;
-  await runtime.filesystem.remove(entry.path, { ifContent: entry.marker });
+// The filesystem compares exact revision + bytes and removes in one step, so a file replaced
+// or rewritten with identical bytes after the marker was written survives.
+async function removeMarker(installed: Installed, entry: Entry): Promise<void> {
+  if (installed.runtime.disposed || !entry.revision) return;
+  await installed.fsOwner.removeFileIfMatches(entry.path, {
+    ifContent: entry.marker,
+    ifIdentity: entry.revision.fileIdentity,
+    ifContentVersion: entry.revision.contentVersion,
+  });
 }
 
 /** Shared by rollback and dispose. Paths stay registered until every step has finished. */
@@ -510,7 +589,7 @@ async function uninstall(installed: Installed): Promise<unknown[]> {
     // Consume a failed install write's queued error before reading the tree back.
     await runtime.filesystem.drain().catch(collect);
     for (const entry of installed.created.toReversed())
-      await removeMarker(runtime, entry).catch(collect);
+      await removeMarker(installed, entry).catch(collect);
     await runtime.filesystem.drain().catch(collect);
   }
   try {
@@ -542,18 +621,26 @@ async function restoreBorrowedScripts(
 ): Promise<void> {
   const { runtime, fsOwner, borrowedMaterialized, publishedByFileId } = installed;
   if (borrowedMaterialized.length === 0) return;
+  const restoredFileIds = new Set<ProgramFileIdentity>();
   let restoredAny = false;
   for (const entry of borrowedMaterialized.toReversed()) {
     if (runtime.disposed) break;
-    if (entry.fileId === undefined) continue;
-    const expected = publishedByFileId.get(entry.fileId) ?? entry.marker;
+    const current = entry.revision;
+    if (!current || restoredFileIds.has(current.fileIdentity)) continue;
+    const published = publishedByFileId.get(current.fileIdentity);
+    const expectedBytes = published?.bytes ?? entry.marker;
+    const expectedRev = published?.revision ?? current;
     restoredAny = true;
-    await fsOwner
-      .replaceFileIfMatches(entry.path, entry.initialMarker, {
-        ifContent: expected,
-        ifIdentity: entry.fileId,
-      })
-      .catch(collect);
+    try {
+      const receipt = await fsOwner.replaceFileIfMatches(entry.path, entry.initialMarker, {
+        ifContent: expectedBytes,
+        ifIdentity: expectedRev.fileIdentity,
+        ifContentVersion: expectedRev.contentVersion,
+      });
+      if (receipt) restoredFileIds.add(current.fileIdentity);
+    } catch (failure) {
+      collect(failure);
+    }
   }
   if (restoredAny && !runtime.disposed) {
     await runtime.filesystem.drain().catch(collect);
@@ -633,8 +720,10 @@ async function prepareScript(installed: Installed, entries: readonly Entry[]): P
     if (typeof text !== "string") throw new TypeError("Script source loader must return text");
     if (installed.activity.closing) throw new Error("Program is being uninstalled");
     const bytes = encoder.encode(`#!${script.interpreter}\n${text}`);
-    const materializedFileIds = new Set<ProgramFileIdentity>();
-    for (const entry of entries) await writeScript(installed, entry, bytes, materializedFileIds);
+    const materializedByFileId = new Map<ProgramFileIdentity, ProgramFileRevision>();
+    for (const entry of entries) {
+      await writeScript(installed, entry, bytes, materializedByFileId, entries);
+    }
   } finally {
     leave();
   }
@@ -644,27 +733,38 @@ async function writeScript(
   installed: Installed,
   entry: Entry,
   bytes: Uint8Array,
-  materializedFileIds: Set<ProgramFileIdentity>,
+  materializedByFileId: Map<ProgramFileIdentity, ProgramFileRevision>,
+  allEntries: readonly Entry[],
 ): Promise<void> {
   if (installed.activity.closing) throw new Error("Program is being uninstalled");
-  const publishedFile = await installed.fsOwner.replaceFileIfMatches(entry.path, bytes, {
-    ifContent: entry.marker,
-    ...(entry.fileId !== undefined ? { ifIdentity: entry.fileId } : {}),
-  });
-  if (publishedFile !== undefined) {
-    recordMaterialized(installed, entry, publishedFile, bytes, materializedFileIds);
-    return;
+  const prior = entry.revision;
+  if (!prior) throw new ProgramConflictError(entry.path, "script has no verified file revision");
+  const finishRebind = installed.fsOwner.beginScriptRebind(prior.fileIdentity);
+  let nextRevision: ProgramFileRevision | undefined;
+  try {
+    nextRevision = await installed.fsOwner.replaceFileIfMatches(entry.path, bytes, {
+      ifContent: entry.marker,
+      ifIdentity: prior.fileIdentity,
+      ifContentVersion: prior.contentVersion,
+    });
+    if (nextRevision !== undefined) {
+      installed.fsOwner.rebindScriptGroup(entry.ownerGroupId, prior, nextRevision);
+      recordMaterialized(installed, entry, nextRevision, bytes, materializedByFileId, allEntries);
+      return;
+    }
+  } finally {
+    finishRebind();
   }
-  const aliasFile = await matchHardLinkedAlias(
+  const aliasRevision = await matchHardLinkedAlias(
     installed.fsOwner,
     entry,
     bytes,
-    materializedFileIds,
+    materializedByFileId,
   );
-  if (aliasFile === undefined) {
+  if (aliasRevision === undefined) {
     throw new ProgramConflictError(entry.path, "script marker was replaced");
   }
-  entry.fileId = aliasFile;
+  entry.revision = aliasRevision;
   entry.marker = bytes;
   recordBorrowedEntry(installed, entry);
 }
@@ -672,15 +772,23 @@ async function writeScript(
 function recordMaterialized(
   installed: Installed,
   entry: Entry,
-  fileId: ProgramFileIdentity,
+  revision: ProgramFileRevision,
   bytes: Uint8Array,
-  materializedFileIds: Set<ProgramFileIdentity>,
+  materializedByFileId: Map<ProgramFileIdentity, ProgramFileRevision>,
+  allEntries: readonly Entry[],
 ): void {
-  entry.fileId = fileId;
+  entry.revision = revision;
   entry.marker = bytes;
-  installed.publishedByFileId.set(fileId, bytes);
-  materializedFileIds.add(fileId);
+  installed.publishedByFileId.set(revision.fileIdentity, { revision, bytes });
+  materializedByFileId.set(revision.fileIdentity, revision);
   recordBorrowedEntry(installed, entry);
+  // Record every verified borrowed alias sharing this inode immediately so partial preparation
+  // failure on an unrelated entry never omits an already-materialized hard link from restore.
+  for (const other of allEntries) {
+    if (other !== entry && other.revision?.fileIdentity === revision.fileIdentity) {
+      recordBorrowedEntry(installed, other);
+    }
+  }
 }
 
 function recordBorrowedEntry(installed: Installed, entry: Entry): void {
@@ -693,22 +801,24 @@ async function matchHardLinkedAlias(
   fsOwner: ProgramFsOwner,
   entry: Entry,
   bytes: Uint8Array,
-  materializedFileIds: ReadonlySet<ProgramFileIdentity>,
-): Promise<ProgramFileIdentity | undefined> {
-  const ifIdentities = selectHardLinkIdentities(entry.fileId, materializedFileIds);
-  if (ifIdentities.length === 0) return undefined;
-  const match = await fsOwner.matchFileContent(entry.path, bytes, { ifIdentities });
-  return match.matched ? match.file : undefined;
+  materializedByFileId: ReadonlyMap<ProgramFileIdentity, ProgramFileRevision>,
+): Promise<ProgramFileRevision | undefined> {
+  const expected = selectHardLinkRevisions(entry.revision, materializedByFileId);
+  if (expected.length === 0) return undefined;
+  const match = await fsOwner.matchFileContent(entry.path, bytes, { ifRevisions: expected });
+  if (!match.matched) return undefined;
+  return { fileIdentity: match.file, contentVersion: match.contentVersion };
 }
 
-function selectHardLinkIdentities(
-  entryFileId: ProgramFileIdentity | undefined,
-  materializedFileIds: ReadonlySet<ProgramFileIdentity>,
-): ProgramFileIdentity[] {
-  if (entryFileId !== undefined) {
-    return materializedFileIds.has(entryFileId) ? [entryFileId] : [];
+function selectHardLinkRevisions(
+  entryRevision: ProgramFileRevision | undefined,
+  materializedByFileId: ReadonlyMap<ProgramFileIdentity, ProgramFileRevision>,
+): ProgramFileRevision[] {
+  if (entryRevision !== undefined) {
+    const mat = materializedByFileId.get(entryRevision.fileIdentity);
+    return mat ? [mat] : [];
   }
-  return Array.from(materializedFileIds);
+  return Array.from(materializedByFileId.values());
 }
 
 function observeLoad(

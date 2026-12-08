@@ -52,6 +52,22 @@ export function okResponse(
   return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
 }
 
+export async function deliverHandledRequest(
+  handled: HandledRequest,
+  deliver: ((handled: HandledRequest) => Promise<void>) | undefined,
+): Promise<void> {
+  if (!deliver) {
+    if (handled.settle) await handled.settle(true);
+    return;
+  }
+  try {
+    await deliver(handled);
+  } catch (err) {
+    if (handled.settle) await Promise.resolve(handled.settle(false)).catch(() => {});
+    throw err;
+  }
+}
+
 export function reportPageReplyFailure(error: unknown): void {
   // Surface a failed fallback through Worker.onerror, which fences all pending calls.
   queueMicrotask(() => {

@@ -19,7 +19,9 @@ import type { VfsWorkerHostClient } from "./host-client.js";
 import type { PageOpfsIo } from "./opfs-io-host.js";
 import type {
   Entry,
-  HostResolvedExecutable,
+  HostAcquiredExecutableLease,
+  HostExecutableProbe,
+  HostFileIdentityRevision,
   HostWatchNotification,
   KernelWorkerMountConfig,
 } from "./protocol.js";
@@ -478,35 +480,74 @@ export async function resolvePathOnHost(
   }
 }
 
-export async function resolveExecutableOnHost(
+export async function acquireExecutableLeaseOnHost(
   host: VfsWorkerHostClient,
   readyPromise: Promise<void>,
   path: string,
   cwd?: ExecutableCwdContext,
-): Promise<HostResolvedExecutable | undefined> {
+): Promise<HostAcquiredExecutableLease | undefined> {
   await readyPromise;
   try {
-    return await host.resolveExecutable(path, cwd);
+    return await host.acquireExecutableLease(path, cwd);
   } catch (err) {
     if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
     throw err;
   }
 }
 
-export async function readExecutableOnHost(
+export async function readExecutableLeaseOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  leaseId: number,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  await readyPromise;
+  try {
+    return await host.readExecutableLease(leaseId, maxBytes);
+  } catch (err) {
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function releaseExecutableLeaseOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  leaseId: number,
+): Promise<void> {
+  await readyPromise;
+  try {
+    await host.releaseExecutableLease(leaseId);
+  } catch (err) {
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function probeExecutableOnHost(
   host: VfsWorkerHostClient,
   readyPromise: Promise<void>,
   path: string,
   cwd?: ExecutableCwdContext,
-): Promise<Uint8Array | undefined> {
+): Promise<HostExecutableProbe | undefined> {
   await readyPromise;
-  const target = cwd === undefined ? absolutePath(path) : path;
   try {
-    return await host.readFile(target, undefined, cwd);
+    return await host.probeExecutable(path, cwd);
   } catch (err) {
-    if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
-      return undefined;
-    }
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function statFileIdentityOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<HostFileIdentityRevision | undefined> {
+  await readyPromise;
+  try {
+    return await host.statFileIdentity(absolutePath(path));
+  } catch (err) {
     if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
     throw err;
   }

@@ -1,7 +1,12 @@
+import {
+  RUNTIME_PROC_SIGNATURES,
+  wasmSignatureMatches,
+  type WasmFunctionSignature,
+} from "../core/preview1-abi.ts";
 import { decodeWasmLimits } from "../memory/limits.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 18;
+export const INTERRUPT_REWRITER_REVISION = 19;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -39,58 +44,7 @@ const HEADER = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
 const SECTION_ORDER = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11];
 const FATAL_IMPORT_NAME = "__waffle_fatal";
 
-interface FunctionSignature {
-  readonly params: readonly number[];
-  readonly results: readonly number[];
-}
-
-const runtimeProcSignatures = new Map<string, FunctionSignature>([
-  ["getpid", { params: [], results: [0x7f] }],
-  ["process_id", { params: [], results: [0x7f] }],
-  ["parent_process_id", { params: [], results: [0x7f] }],
-  ["cwd", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["access_start", { params: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["access_take", { params: [0x7f], results: [0x7f] }],
-  ["access_cancel", { params: [0x7f], results: [0x7f] }],
-  ["spawn", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["exec", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["fork_begin", { params: [], results: [0x7f] }],
-  ["fork_exit", { params: [0x7f], results: [0x7f] }],
-  ["fork_restore", { params: [], results: [0x7f] }],
-  ["spawn_error", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["job_of", { params: [0x7f], results: [0x7f] }],
-  ["pipe", { params: [0x7f], results: [0x7f] }],
-  ["pipe2", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["tty_openpt", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["tty_open_peer", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["tty_ioctl", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["dup", { params: [0x7f], results: [0x7f] }],
-  ["fd_dup", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["fd_cloexec", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["fd_kind", { params: [0x7f], results: [0x7f] }],
-  ["inherited_fd", { params: [0x7f], results: [0x7f] }],
-  ["fd_reopen", { params: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f], results: [0x7f] }],
-  ["read", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["write", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["wait", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["wait_pid", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["wait_job", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["kill", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["kill_job", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["setpgid", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["setsid", { params: [], results: [0x7f] }],
-  ["getpgid", { params: [0x7f], results: [0x7f] }],
-  ["getsid", { params: [0x7f], results: [0x7f] }],
-  ["kill_group", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["probe_process", { params: [0x7f], results: [0x7f] }],
-  ["start_status", { params: [0x7f], results: [0x7f] }],
-  ["poll", { params: [0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["interrupted", { params: [], results: [0x7f] }],
-  ["signal", { params: [0x7f, 0x7f], results: [0x7f] }],
-  ["default_signal", { params: [0x7f], results: [0x7f] }],
-  ["signal_mask", { params: [0x7f, 0x7f, 0x7f], results: [0x7f] }],
-  ["signal_pending", { params: [0x7f], results: [0x7f] }],
-]);
+type FunctionSignature = WasmFunctionSignature;
 
 function fail(reason: string): never {
   throw new WebAssembly.CompileError(`Cannot instrument WebAssembly: ${reason}`);
@@ -217,19 +171,6 @@ function valueType(reader: Reader): number {
   }
 }
 
-function functionSignatureMatches(
-  signature: FunctionSignature | undefined,
-  expected: FunctionSignature,
-): boolean {
-  if (!signature) return false;
-  if (signature.params.length !== expected.params.length) return false;
-  if (signature.results.length !== expected.results.length) return false;
-  for (let index = 0; index < signature.params.length; index++)
-    if (signature.params[index] !== expected.params[index]) return false;
-  for (let index = 0; index < signature.results.length; index++)
-    if (signature.results[index] !== expected.results[index]) return false;
-  return true;
-}
 interface ImportSummary {
   readonly importedFunctions: number;
   readonly memories: number;
@@ -258,9 +199,9 @@ function validateImports(
     if (namespace === "runtime_proc") {
       if (kind !== 0) fail(`runtime_proc.${name} must be a function import`);
       const typeIndex = reader.u32();
-      const expected = runtimeProcSignatures.get(name);
+      const expected = RUNTIME_PROC_SIGNATURES.get(name);
       if (name === FATAL_IMPORT_NAME || !expected) fail(`unsupported runtime_proc import ${name}`);
-      if (!functionSignatureMatches(functionTypes[typeIndex], expected))
+      if (!wasmSignatureMatches(functionTypes[typeIndex], expected))
         fail(`invalid runtime_proc.${name} signature`);
       importedFunctions++;
       continue;

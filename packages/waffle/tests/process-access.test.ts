@@ -2,11 +2,14 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker";
 import { DescriptorTable } from "../core/descriptors";
-import { lookupProcessPath as lookup } from "./fixtures/process-path-lookup.js";
+import {
+  createMockVfsExecutableRegistry,
+  lookupTestVfsExecutable,
+  testVfsFileRevision,
+} from "./fixtures/vfs-executable-registry.js";
 import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi";
 import { ProcessIdentityAllocator } from "../proc/identity";
-import { ExecutableRegistry } from "../proc/registry";
 import { ProcessSupervisor } from "../proc/supervisor";
 import { ProcessTable } from "../proc/table";
 import {
@@ -48,16 +51,20 @@ async function fixture() {
     transfers = 0,
     waits = 0;
   const lookups: string[] = [];
-  const registry = new ExecutableRegistry(async (path) => {
-    lookups.push(path);
-    if (deferred) {
-      lookupStarted?.release();
-      await deferred.promise;
-    }
-    return lookup(fs, path);
+  const reg = createMockVfsExecutableRegistry({
+    lookup: async (path) => {
+      lookups.push(path);
+      if (deferred) {
+        lookupStarted?.release();
+        await deferred.promise;
+      }
+      return lookupTestVfsExecutable(fs, path);
+    },
+    revisionForPath: (path) => testVfsFileRevision(fs, path),
   });
+  const registry = reg.registry;
   const register = () =>
-    registry.register("/bin/guest", {
+    reg.register("/bin/guest", {
       adapter: "test",
       module: () => {
         loads++;
@@ -154,6 +161,7 @@ async function fixture() {
     fs,
     registry,
     register,
+    unregister: (path: string) => reg.unregister(path),
     broker,
     transport,
     table,
@@ -328,7 +336,7 @@ for (const [path, cwd, expected] of [
   ["/bin/guest/../guest", "/", -54],
   ["/absent/../bin/guest", "/", -44],
   ["missing", "/bin", -44],
-  ["plain", "/bin", -2],
+  ["plain", "/bin", -45],
   ["sub", "/bin", -2],
 ] as const)
   test(`query ${path} from ${cwd} returns ${expected} without loading or spawning`, async () => {
@@ -357,11 +365,11 @@ for (const change of ["unregister", "unlink"] as const)
       const first = f.start();
       await Promise.all(f.deliver());
       expect(f.abi.imports.access_take!(first)).toBe(0);
-      if (change === "unregister") f.registry.unregister("/bin/guest");
+      if (change === "unregister") f.unregister("/bin/guest");
       else f.fs.remove("/bin/guest");
       const second = f.start();
       await Promise.all(f.deliver());
-      expect(f.abi.imports.access_take!(second)).toBe(change === "unlink" ? -44 : -2);
+      expect(f.abi.imports.access_take!(second)).toBe(change === "unlink" ? -44 : -45);
       const root = supervisor.createRoot();
       const child = supervisor.reserveSpawn(root, {
         executable: "./guest",
@@ -374,7 +382,7 @@ for (const change of ["unregister", "unlink"] as const)
       await supervisor.start(child);
       expect(await supervisor.waitForExit(root, child)).toMatchObject({
         kind: "start-failed",
-        error: change === "unlink" ? "ENOENT" : "EACCES",
+        error: change === "unlink" ? "ENOENT" : "ENOEXEC",
       });
       expect(f.counts().loads).toBe(0);
     } finally {
@@ -529,7 +537,7 @@ for (const kind of ["worker", "cooperative"] as const) {
     ["../bin/guest", "/", 0],
     ["/bin/../../bin/guest", "/", 0],
     ["missing", "/bin", -44],
-    ["plain", "/bin", -2],
+    ["plain", "/bin", -45],
     ["sub", "/bin", -2],
     ["/bin/guest/", "/", -54],
     ["/bin/guest/../guest", "/", -54],
@@ -598,10 +606,10 @@ for (const kind of ["worker", "cooperative"] as const) {
       await f.settle();
       expect(f.start()).toBe(-6);
       expect(f.abi.imports.access_take!(ids[0]!)).toBe(0);
-      f.registry.unregister("/bin/guest");
+      f.unregister("/bin/guest");
       const missingRegistration = f.start();
       await f.settle();
-      expect(f.abi.imports.access_take!(missingRegistration)).toBe(-2);
+      expect(f.abi.imports.access_take!(missingRegistration)).toBe(-45);
       f.register();
       f.fs.remove("/bin/guest");
       const missingFile = f.start();

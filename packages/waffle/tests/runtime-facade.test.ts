@@ -869,13 +869,14 @@ test("compiled program loaders release their owned source while registration sta
   expect(owned!.deref()?.byteLength).toBe(source.byteLength);
   await runtime.processes();
   const first = await registry!.resolve("/snapshot");
+  first.lease?.release();
   expect(await collectGarbage(() => owned!.deref() === undefined)).toBe(true);
-  expect((await registry!.resolve("/snapshot")).module).toBe(first.module);
-  const executable = await registry!.check("/snapshot");
-  if ("command" in executable) throw new Error("Expected a compiled program loader");
-  const reloaded =
-    typeof executable.module === "function" ? await executable.module() : executable.module;
-  expect(reloaded).toBe(first.module);
+  const second = await registry!.resolve("/snapshot");
+  second.lease?.release();
+  expect(second.module).toBe(first.module);
+  const prepared = await registry!.prepare("/snapshot");
+  expect(prepared.kind).toBe("module");
+  expect(prepared.module).toBe(first.module);
 }, 30_000);
 
 // The thread route serves Preview 1 and wasi.thread-spawn only; the libc profile is not on it yet.
@@ -1509,7 +1510,7 @@ test("facade initial browser graph keeps process services and interrupt compilat
   const processInputs = inputs.filter(
     (path) =>
       /(?:^|\/)proc\//.test(path) &&
-      !/(?:^|\/)proc\/(?:errors|command|command-options|intrinsics\/(?:core|host|channels))\.ts$/.test(
+      !/(?:^|\/)proc\/(?:bindings|errors|command|command-options|intrinsics\/(?:core|host|channels))\.ts$/.test(
         path,
       ) &&
       !/(?:^|\/)(identity|stub|outcome|signals|control|types|intrinsics)\.ts$/.test(path),

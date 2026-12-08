@@ -5,6 +5,50 @@ import { decodeFileBlock, type DiskInode } from "./codec.js";
 import type { PhysicalRef } from "./format.js";
 import { encodeFileBlockKey } from "./keys.js";
 
+const OPEN_VERSION_SEQ_BITS = 16n;
+const MAX_OPEN_VERSION_SEQ = (1n << OPEN_VERSION_SEQ_BITS) - 1n;
+const OPEN_VERSION_TAG_MASK = (1n << 48n) - 1n;
+
+export interface OpenVersionCounter {
+  tag: bigint;
+  seq: bigint;
+}
+
+function randomOpenVersionTag(): bigint {
+  const buf = new Uint8Array(6);
+  crypto.getRandomValues(buf);
+  let tag = 0n;
+  for (let i = 0; i < buf.length; i++) {
+    tag = (tag << 8n) | BigInt(buf[i]!);
+  }
+  return tag === 0n ? 1n : tag;
+}
+
+export function createOpenVersionCounter(): OpenVersionCounter {
+  return { tag: randomOpenVersionTag(), seq: 0n };
+}
+
+/**
+ * Mint a 64-bit content/metadata version from a per-open 48-bit CSPRNG starting tag and
+ * never-rolled-back monotonic sequence counter. Rollover advances `tag` deterministically
+ * (strict in-open non-reuse for 2^48 * 65,535 mints), while independent crash reopens draw
+ * fresh 48-bit CSPRNG starting tags and already-committed durable `EntryVersion` tokens stay
+ * unchanged across clean reopens.
+ */
+export function mintOpenVersion(counter: OpenVersionCounter, current: bigint): bigint {
+  const step = (): bigint => {
+    if (counter.seq >= MAX_OPEN_VERSION_SEQ) {
+      const nextTag = (counter.tag + 1n) & OPEN_VERSION_TAG_MASK;
+      counter.tag = nextTag === 0n ? 1n : nextTag;
+      counter.seq = 0n;
+    }
+    counter.seq += 1n;
+    return (counter.tag << OPEN_VERSION_SEQ_BITS) | counter.seq;
+  };
+  const next = step();
+  return next === current ? step() : next;
+}
+
 /** Read-only lease over one file revision, including uncommitted blocks it references. */
 export interface PinnedDiskRevision {
   readonly inode: InodeId;

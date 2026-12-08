@@ -5,7 +5,9 @@ import {
   type DirectoryCursor,
   type DirectoryEntry,
   type DirectoryPage,
+  type EntryVersion,
   type InodeId,
+  type InodeRecord,
   type ParentLink,
 } from "../types.js";
 import type { CowBTree } from "./btree.js";
@@ -17,7 +19,7 @@ import {
   verifyDataBlock,
   type DiskInode,
 } from "./codec.js";
-import type { ExtentDisk } from "./disk.js";
+import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import { NULL_PHYSICAL_REF, packPbn, unpackPbn, type PhysicalRef } from "./format.js";
 import {
   KeyTag,
@@ -331,6 +333,7 @@ export interface DiskDirEntryHost {
   readonly ownerEpoch: bigint;
   readonly openRefs: ReadonlyMap<InodeId, number>;
   allocIncarnation(): bigint;
+  nextMetadataVersion(prev?: bigint): bigint;
   putInode(node: DiskInode): Promise<void>;
   requireInode(ino: InodeId): Promise<DiskInode>;
   hasActiveRevision(ino: InodeId): boolean;
@@ -341,7 +344,7 @@ export interface DiskDirEntryHost {
   noteUnlinked(child: DiskInode, parent: InodeId): void;
 }
 
-export async function attachDiskDirEntry(
+async function attachDiskDirEntry(
   host: DiskDirEntryHost,
   parent: DiskInode,
   name: Uint8Array,
@@ -359,13 +362,13 @@ export async function attachDiskDirEntry(
     encodeReverseLinkKey(child.ino, parent.ino, name),
     new Uint8Array(0),
   );
-  touchDiskParent(parent, now);
+  touchDiskParent(host, parent, now);
   if (child.kind === "directory") parent.nlink++;
   await host.putInode(parent);
   return seq;
 }
 
-export async function detachDiskDirEntry(
+async function detachDiskDirEntry(
   host: DiskDirEntryHost,
   parent: DiskInode,
   name: Uint8Array,
@@ -381,7 +384,7 @@ export async function detachDiskDirEntry(
     host.roots.reverseLinks,
     encodeReverseLinkKey(child.ino, parent.ino, name),
   );
-  touchDiskParent(parent, now);
+  touchDiskParent(host, parent, now);
   parent.nlink = child.kind === "directory" && parent.nlink > 0n ? parent.nlink - 1n : parent.nlink;
   await host.putInode(parent);
   return releaseDiskEntryTarget(host, child, parent.ino, now);
@@ -392,7 +395,7 @@ export async function detachDiskDirEntry(
  * under the rename lock: a concurrent lookup sees the old target or the new one, never a gap.
  * Then drop the link the old target held, freeing it unless an open file or revision pins it.
  */
-export async function replaceDiskDirEntry(
+async function replaceDiskDirEntry(
   host: DiskDirEntryHost,
   parent: DiskInode,
   name: Uint8Array,
@@ -416,22 +419,22 @@ export async function replaceDiskDirEntry(
     encodeReverseLinkKey(child.ino, parent.ino, name),
     new Uint8Array(0),
   );
-  touchDiskParent(parent, now);
+  touchDiskParent(host, parent, now);
   if (old.kind === "directory" && parent.nlink > 0n) parent.nlink--;
   if (child.kind === "directory") parent.nlink++;
   await host.putInode(parent);
   return { entrySeq, replaced: await releaseDiskEntryTarget(host, old, parent.ino, now) };
 }
 
-function touchDiskParent(parent: DiskInode, now: bigint): void {
+function touchDiskParent(host: DiskDirEntryHost, parent: DiskInode, now: bigint): void {
   parent.dirRevision++;
-  parent.metadataVersion++;
+  parent.metadataVersion = host.nextMetadataVersion(parent.metadataVersion);
   parent.mtimeNs = now;
   parent.ctimeNs = now;
 }
 
 /** Drop the link `parent` gave `ino` after its entry was removed or repointed. */
-export async function releaseDiskDirEntryTarget(
+async function releaseDiskDirEntryTarget(
   host: DiskDirEntryHost,
   parent: InodeId,
   ino: InodeId,
@@ -448,7 +451,7 @@ async function releaseDiskEntryTarget(
 ): Promise<DiskInode> {
   child.nlink = decrementedChildLinkCount(child);
   child.ctimeNs = now;
-  child.metadataVersion++;
+  child.metadataVersion = host.nextMetadataVersion(child.metadataVersion);
   await host.putInode(child);
   host.noteUnlinked(child, parent);
   if (child.nlink !== 0n || child.ino === host.rootInode) return child;
@@ -471,6 +474,112 @@ async function releaseDiskEntryTarget(
 function decrementedChildLinkCount(child: DiskInode): bigint {
   if (child.kind === "directory" || child.nlink <= 0n) return 0n;
   return child.nlink - 1n;
+}
+
+export async function assertDiskFullEntryVersion(
+  parentIno: InodeId,
+  existingRaw: Uint8Array | undefined,
+  expected: EntryVersion,
+  requireInode: (ino: InodeId) => Promise<DiskInode>,
+  toRecord: (node: DiskInode) => InodeRecord,
+  formatEntryVersion: (parent: InodeId, seq: bigint) => string,
+): Promise<void> {
+  if (!existingRaw) throw new VfsErrnoError(Errno.ESTALE, "Expected entry missing");
+  const entry = decodeDirEntry(existingRaw);
+  const node = await requireInode(entry.targetIno);
+  const rec = toRecord(node);
+  const curEntryVer = formatEntryVersion(parentIno, entry.entryVersion);
+  if (
+    rec.fileIdentity !== expected.file ||
+    curEntryVer !== expected.entry ||
+    rec.contentVersion !== expected.content ||
+    rec.metadataVersion !== expected.metadata
+  ) {
+    throw new VfsErrnoError(Errno.ESTALE, "Entry version mismatch");
+  }
+}
+
+export function createDiskDirEntryOps(getHost: () => DiskDirEntryHost) {
+  return {
+    attachEntry: (parent: DiskInode, name: Uint8Array, child: DiskInode) =>
+      attachDiskDirEntry(getHost(), parent, name, child),
+    detachEntry: (parent: DiskInode, name: Uint8Array, ino: InodeId) =>
+      detachDiskDirEntry(getHost(), parent, name, ino),
+    replaceEntry: (parent: DiskInode, name: Uint8Array, ino: InodeId, child: DiskInode) =>
+      replaceDiskDirEntry(getHost(), parent, name, ino, child),
+    releaseEntryTarget: (parent: InodeId, ino: InodeId) =>
+      releaseDiskDirEntryTarget(getHost(), parent, ino),
+  };
+}
+
+export async function reclaimDiskOpenOrphanIfDead(
+  btree: CowBTree,
+  roots: DiskfsRoots,
+  stageHost: () => DiskfsStageHost,
+  ino: InodeId,
+): Promise<boolean> {
+  const key = encodeU64Key(KeyTag.ORPHAN, ino);
+  const orphan = await btree.get(roots.openOrphans, key);
+  if (!orphan) return false;
+  if (!(await reclaimDetachedSubtreeIfDir(stageHost(), ino))) return false;
+  roots.openOrphans = await btree.delete(roots.openOrphans, key);
+  return true;
+}
+
+export async function deleteDiskInodeAndBlocks(
+  btree: CowBTree,
+  roots: DiskfsRoots,
+  ino: InodeId,
+): Promise<void> {
+  roots.fileBlocks = await btree.deletePrefix(roots.fileBlocks, encodeFileBlockPrefix(ino));
+  roots.inodes = await btree.delete(roots.inodes, encodeU64Key(KeyTag.INODE, ino));
+}
+
+export async function writeDiskItems(
+  disk: ExtentDisk,
+  items: readonly ExtentWriteBatchItem[],
+  syncDiskFault: () => void,
+): Promise<void> {
+  if (items.length === 0) return;
+  try {
+    if (disk.writeBatch) {
+      await disk.writeBatch(items);
+      return;
+    }
+    for (const item of items) {
+      await disk.write(item.address, item.bytes);
+    }
+  } catch (err) {
+    syncDiskFault();
+    throw err;
+  }
+}
+
+export async function readDiskRawBlockDirect(
+  disk: ExtentDisk,
+  pbn: bigint,
+  syncDiskFault: () => void,
+): Promise<Uint8Array> {
+  const buf = new Uint8Array(BLOCK_SIZE);
+  try {
+    await disk.read(unpackPbn(pbn), buf);
+  } catch (err) {
+    syncDiskFault();
+    throw err;
+  }
+  return buf;
+}
+
+export function sortedPendingWriteItems(
+  pendingBlocks: ReadonlyMap<bigint, Uint8Array>,
+  compare: (a: ExtentWriteBatchItem, b: ExtentWriteBatchItem) => number,
+  pbns?: Iterable<bigint>,
+): ExtentWriteBatchItem[] {
+  const items = pbns
+    ? Array.from(pbns, (pbn) => ({ address: unpackPbn(pbn), bytes: pendingBlocks.get(pbn)! }))
+    : Array.from(pendingBlocks, ([pbn, bytes]) => ({ address: unpackPbn(pbn), bytes }));
+  items.sort(compare);
+  return items;
 }
 
 /** One bounded page of directory entries ordered by encoded name. */

@@ -74,13 +74,12 @@ test("concurrent names share each failed and retried attempt without changing re
   const retryAttempt = Promise.withResolvers<WebAssembly.Module>();
   const unavailable = { reason: "temporary module source unavailable" };
   let loads = 0;
-  const { registry } = fixture(() => {
+  const load = () => {
     loads++;
     return loads === 1 ? firstAttempt.promise : retryAttempt.promise;
-  });
-  const entry = await registry.check("fixture");
-  if ("command" in entry) throw new Error("Expected a module entry");
-  registry.register("alias", { ...entry, adapter: "alias", interruptible: true });
+  };
+  const { registry } = fixture(load);
+  registry.register("alias", { adapter: "alias", module: load, interruptible: true });
   const first = registry.resolve("fixture"),
     shared = registry.resolve("alias");
   firstAttempt.reject(unavailable);

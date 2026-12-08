@@ -24,11 +24,12 @@ import type {
   OwnerSpawnLaunchPayload,
 } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
+import { createEngineExecutableRegistry } from "./fixtures/vfs-executable-registry.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
 import { ProcessErrno } from "../proc/types.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
-import { ROOT_CALLER, type ExecutableCwdContext } from "../vfs/types.js";
+import { ROOT_CALLER } from "../vfs/types.js";
 import {
   buildWasmFixture,
   createS2a2BrokerAndSupervisor,
@@ -524,19 +525,8 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     };
 
     // Build a kernel-backed ExecutableRegistry using processTable.withCwdRefForContext.
-    const lookup = async (path: string, cwdContext?: ExecutableCwdContext) => {
-      const resolved = cwdContext
-        ? await kenv.processTable.withCwdRefForContext(cwdContext, (cwd) =>
-            kenv.engine.resolveExecutablePath(path, ROOT_CALLER, {
-              cwd,
-              allowRelative: true,
-              followFinal: true,
-            }),
-          )
-        : await kenv.engine.resolveExecutablePath(path, ROOT_CALLER);
-      return resolved;
-    };
-    const registry = new ExecutableRegistry(lookup);
+    const reg = createEngineExecutableRegistry(kenv.engine, kenv.processTable, ROOT_CALLER);
+    const registry = reg.registry;
     const modOrig = buildWasmFixture("valid");
     const modReplaced = buildWasmFixture("valid");
     const modRoot = buildWasmFixture("valid");
@@ -564,10 +554,10 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     });
     await parent.client.closeFd(replacedFd);
 
-    registry.register("/moved/tool", { adapter: "preview1", module: modOrig });
-    registry.register("/dir/tool", { adapter: "preview1", module: modReplaced });
-    registry.register("/root-tool", { adapter: "preview1", module: modRoot });
-    registry.register("/abs/tool", { adapter: "preview1", module: modAbs });
+    await reg.register("/moved/tool", { adapter: "preview1", module: modOrig });
+    await reg.register("/dir/tool", { adapter: "preview1", module: modReplaced });
+    await reg.register("/root-tool", { adapter: "preview1", module: modRoot });
+    await reg.register("/abs/tool", { adapter: "preview1", module: modAbs });
 
     const cache = new ForkPrecommitCache();
     const sender = createWorkerProcessTransport({ capacity: 4 });
@@ -583,7 +573,9 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
       active: () => true,
     });
     expect(readExecCompletion(msgRenamed.completion)?.result).toBe(0);
-    expect(cache.consume(1, 1, childPid1)?.module).toBe(modOrig);
+    const consumedRenamed = cache.consume(1, 1, childPid1);
+    expect(consumedRenamed?.module).toBe(modOrig);
+    consumedRenamed?.lease?.release();
 
     // 2. Unlinked cwd: child chdirs into /ephemeral, then /ephemeral is unlinked.
     //    Guest text sends "/" (libc fallback), yet relative lookup MUST fail ENOENT (no "/" fallback!),
@@ -615,7 +607,9 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
       active: () => true,
     });
     expect(readExecCompletion(msgAbsUnlinked.completion)?.result).toBe(0);
-    expect(cache.consume(1, 3, childPid1)?.module).toBe(modAbs);
+    const consumedAbs = cache.consume(1, 3, childPid1);
+    expect(consumedAbs?.module).toBe(modAbs);
+    consumedAbs?.lease?.release();
 
     // Clean up kernel child context.
     await auth.kernel.forkExitChild(

@@ -19,6 +19,7 @@ import { VfsOwnerLostError } from "../transport/lane-layout.js";
 import type {
   BytePath,
   CallerContext,
+  ContentVersion,
   ExecutableCwdContext,
   FileIdentity,
   MountInfo,
@@ -34,9 +35,12 @@ import {
   type AdmittedGuestLane,
   type Entry,
   type FileMatchResult,
-  type HostResolvedExecutable,
+  type HostAcquiredExecutableLease,
+  type HostExecutableProbe,
+  type HostFileIdentityRevision,
   type HostResolvedPath,
   type HostWatchNotification,
+  type HostWriteFileResult,
   type InstalledSocketFd,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
@@ -148,7 +152,12 @@ export class VfsWorkerHostClient {
       }
       const msg = data;
       const entry = this.pending.get(msg.id);
-      if (!entry) return;
+      if (!entry) {
+        if (msg.ok && isAcquiredLeaseResult(msg.result) && !this.disposed) {
+          void this.releaseExecutableLease(msg.result.leaseId).catch(() => {});
+        }
+        return;
+      }
       if (msg.ok && msg.more) {
         this.onKernelWait?.(this.awaiting, true);
         entry.onPart?.(msg.result);
@@ -626,12 +635,11 @@ export class VfsWorkerHostClient {
     return this.call({ type: "stat", path, follow }) as Promise<PathStat>;
   }
 
-  readFile(path: string, maxBytes?: number, cwd?: ExecutableCwdContext): Promise<Uint8Array> {
+  readFile(path: string, maxBytes?: number): Promise<Uint8Array> {
     return this.call({
       type: "readFile",
       path,
       ...(maxBytes !== undefined ? { maxBytes } : {}),
-      ...(cwd !== undefined ? { cwd } : {}),
     }) as Promise<Uint8Array>;
   }
 
@@ -644,14 +652,15 @@ export class VfsWorkerHostClient {
       readonly mode?: number;
       readonly ifContent?: Uint8Array;
       readonly ifIdentity?: FileIdentity;
+      readonly ifContentVersion?: ContentVersion;
     } = {},
-  ): Promise<{ readonly durable: boolean; readonly file?: FileIdentity }> {
+  ): Promise<HostWriteFileResult> {
     return this.call({
       type: "writeFile",
       path,
       bytes,
       ...definedOptions(options),
-    }) as Promise<{ readonly durable: boolean; readonly file?: FileIdentity }>;
+    }) as Promise<HostWriteFileResult>;
   }
 
   chmod(path: string, mode: number): Promise<void> {
@@ -679,7 +688,12 @@ export class VfsWorkerHostClient {
 
   remove(
     path: string,
-    options: { readonly recursive?: boolean; readonly ifContent?: Uint8Array } = {},
+    options: {
+      readonly recursive?: boolean;
+      readonly ifContent?: Uint8Array;
+      readonly ifIdentity?: FileIdentity;
+      readonly ifContentVersion?: ContentVersion;
+    } = {},
   ): Promise<void> {
     return this.call({
       type: "remove",
@@ -711,27 +725,59 @@ export class VfsWorkerHostClient {
     return this.call({ type: "resolvePath", path }) as Promise<HostResolvedPath | undefined>;
   }
 
-  resolveExecutable(
+  acquireExecutableLease(
     path: string,
     cwd?: ExecutableCwdContext,
-  ): Promise<HostResolvedExecutable | undefined> {
+  ): Promise<HostAcquiredExecutableLease | undefined> {
     return this.call({
-      type: "resolveExecutable",
+      type: "acquireExecutableLease",
       path,
       ...(cwd !== undefined ? { cwd } : {}),
-    }) as Promise<HostResolvedExecutable | undefined>;
+    }) as Promise<HostAcquiredExecutableLease | undefined>;
+  }
+
+  readExecutableLease(leaseId: number, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+    return this.call({
+      type: "readExecutableLease",
+      leaseId,
+      maxBytes,
+    }) as Promise<Uint8Array<ArrayBuffer>>;
+  }
+
+  releaseExecutableLease(leaseId: number): Promise<void> {
+    return this.call({ type: "releaseExecutableLease", leaseId }) as Promise<void>;
+  }
+
+  probeExecutable(
+    path: string,
+    cwd?: ExecutableCwdContext,
+  ): Promise<HostExecutableProbe | undefined> {
+    return this.call({
+      type: "probeExecutable",
+      path,
+      ...(cwd !== undefined ? { cwd } : {}),
+    }) as Promise<HostExecutableProbe | undefined>;
+  }
+
+  statFileIdentity(path: string): Promise<HostFileIdentityRevision | undefined> {
+    return this.call({ type: "statFileIdentity", path }) as Promise<
+      HostFileIdentityRevision | undefined
+    >;
   }
 
   matchFileContent(
     path: string,
     expected: Uint8Array,
-    ifIdentities?: readonly FileIdentity[],
+    ifRevisions?: readonly {
+      readonly fileIdentity: FileIdentity;
+      readonly contentVersion?: ContentVersion;
+    }[],
   ): Promise<FileMatchResult> {
     return this.call({
       type: "matchFileContent",
       path,
       expected,
-      ...(ifIdentities !== undefined ? { ifIdentities } : {}),
+      ...(ifRevisions !== undefined ? { ifRevisions } : {}),
     }) as Promise<FileMatchResult>;
   }
 
@@ -1286,6 +1332,15 @@ function decodeWorkerError(msg: Extract<KernelWorkerResponse, { readonly ok: fal
 
 function appendPage<T>(entries: T[], page: readonly T[]): void {
   for (const entry of page) entries.push(entry);
+}
+
+function isAcquiredLeaseResult(value: unknown): value is { readonly leaseId: number } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "leaseId" in value &&
+    typeof (value as { readonly leaseId: unknown }).leaseId === "number"
+  );
 }
 
 /** Copy only the options a caller set, so absent keys never cross the Worker boundary. */

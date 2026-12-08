@@ -1,8 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { createRuntime, DurableWriteError, Errno, VfsErrnoError, type Runtime } from "../index.js";
+import { createRuntime, DurableWriteError, Errno, type Runtime } from "../index.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { ExecutableRegistry } from "../proc/registry.js";
+import {
+  createEngineExecutableRegistry,
+  createMockVfsExecutableRegistry,
+} from "./fixtures/vfs-executable-registry.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -147,7 +150,7 @@ function makeInRealmFs(storage: "memory" | "disk" = "memory", disk?: FaultingMem
   return { fs, getWorker: () => worker };
 }
 
-test("VfsEngine.resolveExecutablePath evaluates guest credentials, ancestor search, non-regular nodes, and symlinks", async () => {
+test("VfsEngine.probeExecutable evaluates guest credentials, ancestor search, non-regular nodes, and symlinks", async () => {
   const engine = new VfsEngine();
   const rootDriver = new TmpfsDriver({ rootMode: 0o755, uid: 0, gid: 0 });
   await engine.mount({ at: "/", driver: rootDriver, type: "tmpfs" });
@@ -172,15 +175,11 @@ test("VfsEngine.resolveExecutablePath evaluates guest credentials, ancestor sear
     mode: 0o645,
   });
   await worldExec.close();
-  expect(await engine.resolveExecutablePath("/root-700")).toEqual({
-    path: "/root-700",
-    kind: "file",
-    executable: false,
+  expect(await caught(engine.probeExecutable("/root-700"))).toMatchObject({
+    errno: Errno.EACCES,
   });
-  expect(await engine.resolveExecutablePath("/root-645")).toEqual({
+  expect(await engine.probeExecutable("/root-645")).toMatchObject({
     path: "/root-645",
-    kind: "file",
-    executable: true,
   });
 
   // Denied ancestor (0o600 dir containing 0o755 file owned by guest 1000:1000) -> EACCES.
@@ -205,11 +204,11 @@ test("VfsEngine.resolveExecutablePath evaluates guest credentials, ancestor sear
     gid: 1000,
     exclusive: true,
   });
-  expect(await caught(engine.resolveExecutablePath("/locked/run"))).toMatchObject({
+  expect(await caught(engine.probeExecutable("/locked/run"))).toMatchObject({
     errno: Errno.EACCES,
   });
 
-  // Non-regular targets: FIFO and device map to "other" (never "file").
+  // Non-regular targets: FIFO and device fail EACCES directly.
   await rootDriver.apply(guestCaller, {
     kind: "create",
     parent: rootDriver.rootInode,
@@ -220,57 +219,39 @@ test("VfsEngine.resolveExecutablePath evaluates guest credentials, ancestor sear
     gid: 1000,
     exclusive: true,
   });
-  expect(await engine.resolveExecutablePath("/pipe-node")).toEqual({
-    path: "/pipe-node",
-    kind: "other",
+  expect(await caught(engine.probeExecutable("/pipe-node"))).toMatchObject({
+    errno: Errno.EACCES,
   });
 
-  // Symlink cases: final symlink preserved, intermediate dangling -> undefined, intermediate loop -> ELOOP, missing -> undefined.
+  // Symlink cases: dangling -> undefined, intermediate/final loop -> ELOOP, missing -> undefined.
   await root.symlink("missing-dir", "dangling");
   await root.symlink("loop-b", "loop-a");
   await root.symlink("loop-a", "loop-b");
-  expect(await engine.resolveExecutablePath("/dangling/child")).toBeUndefined();
-  expect(await caught(engine.resolveExecutablePath("/loop-a/child"))).toMatchObject({
+  expect(await engine.probeExecutable("/dangling/child")).toBeUndefined();
+  expect(await caught(engine.probeExecutable("/loop-a/child"))).toMatchObject({
     errno: Errno.ELOOP,
   });
   await root.symlink("/loop-a", "dir-loop");
-  expect(await caught(engine.resolveExecutablePath("/dir-loop/child"))).toMatchObject({
+  expect(await caught(engine.probeExecutable("/dir-loop/child"))).toMatchObject({
     errno: Errno.ELOOP,
   });
-  expect(await engine.resolveExecutablePath("/loop-a")).toEqual({
-    path: "/loop-a",
-    kind: "symlink",
-    target: "loop-b",
+  expect(await caught(engine.probeExecutable("/loop-a"))).toMatchObject({
+    errno: Errno.ELOOP,
   });
-  expect(await engine.resolveExecutablePath("/does-not-exist")).toBeUndefined();
+  expect(await engine.probeExecutable("/does-not-exist")).toBeUndefined();
 
-  // Registry rejects "other", denied ancestor (EACCES), and intermediate ELOOP directly.
-  const registry = new ExecutableRegistry(async (path) => {
-    try {
-      return await engine.resolveExecutablePath(path);
-    } catch (err) {
-      if (err instanceof VfsErrnoError) {
-        const wasiByPosix: Record<number, number> = {
-          [Errno.EACCES]: 2,
-          [Errno.ELOOP]: 32,
-          [Errno.ENOENT]: 44,
-          [Errno.ENOTDIR]: 54,
-        };
-        throw { errno: wasiByPosix[err.errno] ?? 29 };
-      }
-      throw err;
-    }
-  });
-  registry.register("/pipe-node", { adapter: "t", module: emptyModule });
-  registry.register("/locked/run", { adapter: "t", module: emptyModule });
-  registry.register("/root-700", { adapter: "t", module: emptyModule });
-  registry.register("/root-645", { adapter: "t", module: emptyModule });
-  expect(await caught(registry.check("/pipe-node"))).toMatchObject({ code: "EACCES" });
-  expect(await caught(registry.check("/locked/run"))).toMatchObject({ code: "EACCES" });
-  expect(await caught(registry.check("/root-700"))).toMatchObject({ code: "EACCES" });
-  expect(await caught(registry.check("/dir-loop/child"))).toMatchObject({ code: "ELOOP" });
-  expect(await caught(registry.check("/loop-a"))).toMatchObject({ code: "ELOOP" });
-  expect(await registry.check("/root-645")).toMatchObject({ adapter: "t" });
+  // Registry rejects non-regular, denied ancestor (EACCES), and ELOOP directly.
+  const reg = createEngineExecutableRegistry(engine);
+  await reg.register("/pipe-node", { adapter: "t", module: emptyModule });
+  await reg.register("/locked/run", { adapter: "t", module: emptyModule });
+  await reg.register("/root-700", { adapter: "t", module: emptyModule });
+  await reg.register("/root-645", { adapter: "t", module: emptyModule });
+  expect(await caught(reg.registry.check("/pipe-node"))).toMatchObject({ code: "EACCES" });
+  expect(await caught(reg.registry.check("/locked/run"))).toMatchObject({ code: "EACCES" });
+  expect(await caught(reg.registry.check("/root-700"))).toMatchObject({ code: "EACCES" });
+  expect(await caught(reg.registry.check("/dir-loop/child"))).toMatchObject({ code: "ELOOP" });
+  expect(await caught(reg.registry.check("/loop-a"))).toMatchObject({ code: "ELOOP" });
+  await expect(reg.registry.check("/root-645")).resolves.toBeUndefined();
 });
 
 test("runtime surface outcomes enforce execute mode across exec, spawn, runtime.run, and access_start", async () => {
@@ -362,8 +343,8 @@ test("runtime surface outcomes enforce execute mode across exec, spawn, runtime.
     error: "EACCES",
   });
 
-  // Executable unregistered text (0o755) -> ENOEXEC on guest spawn & exec, EACCES on access_start & runtime.run.
-  expect(await shell.access("/bin/plain-0755")).toBe(-2);
+  // Executable unregistered text (0o755) -> ENOEXEC on guest spawn, exec & access_start; EACCES on runtime.run.
+  expect(await shell.access("/bin/plain-0755")).toBe(-45);
   expect(await shell.exec("/bin/plain-0755", ["plain"])).toMatchObject({
     kind: "start-failed",
     error: "ENOEXEC",
@@ -451,13 +432,13 @@ test("runtime surface outcomes enforce execute mode across exec, spawn, runtime.
 
 test("ExecutableRegistry rejects non-executable shebang without reading bytes", async () => {
   let reads = 0;
-  const registry = new ExecutableRegistry(
-    (path) => ({ path, kind: "file", executable: false }),
-    () => {
+  const { registry } = createMockVfsExecutableRegistry({
+    lookup: () => ({ kind: "file", executable: false }),
+    read: () => {
       reads++;
       return encode("#!/bin/sh\n");
     },
-  );
+  });
   expect(await caught(registry.resolve("/bin/script"))).toMatchObject({ code: "EACCES" });
   expect(reads).toBe(0);
 });

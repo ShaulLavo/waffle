@@ -52,7 +52,7 @@ import {
 } from "./commit-root.js";
 import { crc32 } from "./crc32.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
-import { BLOCKS_PER_EXTENT, bytesToUuid, unpackPbn, type PhysicalRef } from "./format.js";
+import { BLOCKS_PER_EXTENT, bytesToUuid, type PhysicalRef } from "./format.js";
 import {
   resumeReclaimingExtents,
   runBoundedTracingGc,
@@ -62,7 +62,7 @@ import {
 } from "./gc.js";
 import { ReadEpochs, type GcPacerOptions } from "./gc-pacer.js";
 import { DiskfsGcSchedule, type DiskfsGcScheduleHost } from "./gc-schedule.js";
-import { KeyTag, encodeDirEntryKey, encodeFileBlockPrefix, encodeU64Key } from "./keys.js";
+import { KeyTag, encodeDirEntryKey, encodeU64Key } from "./keys.js";
 import { DiskInodeCache } from "./inode-cache.js";
 import { DiskReadView } from "./read-view.js";
 import { applyDiskfsMutation, type DiskfsMutationHost } from "./mutations.js";
@@ -85,26 +85,31 @@ import {
   type DiskfsUnpublishTreeOptions,
 } from "./public-ops.js";
 import {
-  attachDiskDirEntry,
+  assertDiskFullEntryVersion,
   cacheDiskDataBlock,
-  detachDiskDirEntry,
+  createDiskDirEntryOps,
+  deleteDiskInodeAndBlocks,
   mergeNestedUndoLog,
+  reclaimDiskOpenOrphanIfDead,
   revertPendingBlockUndo,
   readDiskDataBlock,
   readDiskDirectoryPage,
   readDiskFileRange,
   readDiskParentLinks,
   readDiskRawBlock,
-  releaseDiskDirEntryTarget,
-  replaceDiskDirEntry,
+  readDiskRawBlockDirect,
+  sortedPendingWriteItems,
   warmDiskMetadataTrees,
+  writeDiskItems,
   type DiskDirEntryHost,
   type DiskReadHelperHost,
 } from "./read-helpers.js";
 import {
   collectPinnedPendingPbns,
+  createOpenVersionCounter,
   hasActiveDiskRevision,
   minPinnedAllocation,
+  mintOpenVersion,
   pinDiskRevision,
   readPinnedRevisionPages,
   type PinnedDiskRevision,
@@ -181,7 +186,11 @@ export class DiskfsDriver implements FilesystemDriver {
   readonly uuid: Uint8Array;
 
   private readonly disk: ExtentDisk;
+  private readonly versionPrefix: string;
   private readonly maxBlocks: bigint;
+  private readonly rollbackListeners = new Set<() => void>();
+  private readonly openContentCounter = createOpenVersionCounter();
+  private readonly openMetadataCounter = createOpenVersionCounter();
   private readonly btree: CowBTree;
   private readonly allocator = new DiskfsAllocator();
   private readonly dataCache = new Map<bigint, Uint8Array>();
@@ -257,7 +266,9 @@ export class DiskfsDriver implements FilesystemDriver {
   ) {
     this.disk = disk;
     this.uuid = new Uint8Array(uuid);
-    this.volumeId = options.volumeId ?? bytesToUuid(uuid);
+    const uuidHex = bytesToUuid(uuid);
+    this.volumeId = options.volumeId ?? uuidHex;
+    this.versionPrefix = `${this.volumeId}:${uuidHex}`;
     this.devId = options.devId ?? nextDiskfsDevId++;
     this.readOnlyDriver = readOnly;
     this.maxBlocks = options.maxBlocks ?? DEFAULT_MAX_BLOCKS;
@@ -513,6 +524,8 @@ export class DiskfsDriver implements FilesystemDriver {
       allocIno: () => this.nextIno++,
       allocIncarnation: () => this.allocIncarnation(),
       allocEntrySeq: () => this.allocIncarnation(),
+      nextContentVersion: (current) => this.nextContentVersion(current),
+      nextMetadataVersion: (current) => this.nextMetadataVersion(current),
       nextMutationSeq: () => ++this.mutationSeq,
       currentMutationSeq: () => this.mutationSeq,
       writeWatermark: this.working.outcome,
@@ -636,6 +649,7 @@ export class DiskfsDriver implements FilesystemDriver {
       const node = await this.requireInode(inode);
       if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
       const token = this.nextRevisionToken++;
+      const fileIdentity = this.formatFileIdentity(node);
       const contentVersion = this.formatContentVersion(node.contentVersion);
       const metadataVersion = this.formatMetadataVersion(node.metadataVersion);
       this.revisions.set(
@@ -654,6 +668,7 @@ export class DiskfsDriver implements FilesystemDriver {
       const verifiedDigest = node.verifiedDigest ? digestToHex(node.verifiedDigest) : undefined;
       return {
         inode: node.ino,
+        fileIdentity,
         contentVersion,
         metadataVersion,
         size: node.size,
@@ -764,6 +779,8 @@ export class DiskfsDriver implements FilesystemDriver {
       released: this.released,
       allocIno: () => this.nextIno++,
       allocIncarnation: () => this.allocIncarnation(),
+      nextContentVersion: (current) => this.nextContentVersion(current),
+      nextMetadataVersion: (current) => this.nextMetadataVersion(current),
       nextMutationSeq: () => ++this.mutationSeq,
       markDirty: () => {
         this.dirty = true;
@@ -1203,6 +1220,28 @@ export class DiskfsDriver implements FilesystemDriver {
     this.inodeCache.clear();
     this.btree.clearCache();
     this.dirty = false;
+    for (const listener of this.rollbackListeners) {
+      try {
+        listener();
+      } catch {
+        // Keep delivering rollback fences to all observers.
+      }
+    }
+  }
+
+  onRollback(listener: () => void): () => void {
+    this.rollbackListeners.add(listener);
+    return () => {
+      this.rollbackListeners.delete(listener);
+    };
+  }
+
+  private nextContentVersion(current = 0n): bigint {
+    return mintOpenVersion(this.openContentCounter, current);
+  }
+
+  private nextMetadataVersion(current = 0n): bigint {
+    return mintOpenVersion(this.openMetadataCounter, current);
   }
 
   /**
@@ -1404,37 +1443,15 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   private sortedPendingItems(pbns: readonly bigint[]): ExtentWriteBatchItem[] {
-    const items = pbns.map((pbn) => ({
-      address: unpackPbn(pbn),
-      bytes: this.pendingBlocks.get(pbn)!,
-    }));
-    items.sort(compareWriteItems);
-    return items;
+    return sortedPendingWriteItems(this.pendingBlocks, compareWriteItems, pbns);
   }
 
   private sortedAllPendingItems(): ExtentWriteBatchItem[] {
-    const items = Array.from(this.pendingBlocks, ([pbn, bytes]) => ({
-      address: unpackPbn(pbn),
-      bytes,
-    }));
-    items.sort(compareWriteItems);
-    return items;
+    return sortedPendingWriteItems(this.pendingBlocks, compareWriteItems);
   }
 
-  private async writeItems(items: readonly ExtentWriteBatchItem[]): Promise<void> {
-    if (items.length === 0) return;
-    try {
-      if (this.disk.writeBatch) {
-        await this.disk.writeBatch(items);
-        return;
-      }
-      for (const item of items) {
-        await this.disk.write(item.address, item.bytes);
-      }
-    } catch (err) {
-      this.syncDiskFault();
-      throw err;
-    }
+  private writeItems(items: readonly ExtentWriteBatchItem[]): Promise<void> {
+    return writeDiskItems(this.disk, items, () => this.syncDiskFault());
   }
 
   /** Check whether an extent ID is recorded in the committed extents B+tree. */
@@ -1585,15 +1602,11 @@ export class DiskfsDriver implements FilesystemDriver {
     this.gcSchedule?.noteLandedCommit();
   }
 
-  private async readRawBlockDirectFromDisk(pbn: bigint): Promise<Uint8Array> {
-    const buf = new Uint8Array(BLOCK_SIZE);
-    try {
-      await this.disk.read(unpackPbn(pbn), buf);
-    } catch (err) {
-      this.syncDiskFault();
-      throw err;
-    }
-    return buf;
+  private readRawBlock(
+    pbn: bigint,
+    pinnedPending?: ReadonlyMap<bigint, Uint8Array>,
+  ): Promise<Uint8Array> {
+    return readDiskRawBlock(this.readHelperHost(), pbn, pinnedPending);
   }
 
   private readHelperHost(): DiskReadHelperHost {
@@ -1607,11 +1620,8 @@ export class DiskfsDriver implements FilesystemDriver {
     };
   }
 
-  private readRawBlock(
-    pbn: bigint,
-    pinnedPending?: ReadonlyMap<bigint, Uint8Array>,
-  ): Promise<Uint8Array> {
-    return readDiskRawBlock(this.readHelperHost(), pbn, pinnedPending);
+  private readRawBlockDirectFromDisk(pbn: bigint): Promise<Uint8Array> {
+    return readDiskRawBlockDirect(this.disk, pbn, () => this.syncDiskFault());
   }
 
   private cacheDataBlock(pbn: bigint, bytes: Uint8Array): void {
@@ -1648,24 +1658,19 @@ export class DiskfsDriver implements FilesystemDriver {
     return node;
   }
 
-  private async assertFullEntryVersion(
+  private assertFullEntryVersion(
     parentIno: InodeId,
     existingRaw: Uint8Array | undefined,
     expected: EntryVersion,
   ): Promise<void> {
-    if (!existingRaw) throw new VfsErrnoError(Errno.ESTALE, "Expected entry missing");
-    const entry = decodeDirEntry(existingRaw);
-    const node = await this.requireInode(entry.targetIno);
-    const rec = this.toRecord(node);
-    const curEntryVer = this.formatEntryVersion(parentIno, entry.entryVersion);
-    if (
-      rec.fileIdentity !== expected.file ||
-      curEntryVer !== expected.entry ||
-      rec.contentVersion !== expected.content ||
-      rec.metadataVersion !== expected.metadata
-    ) {
-      throw new VfsErrnoError(Errno.ESTALE, "Entry version mismatch");
-    }
+    return assertDiskFullEntryVersion(
+      parentIno,
+      existingRaw,
+      expected,
+      (ino) => this.requireInode(ino),
+      (node) => this.toRecord(node),
+      (parent, seq) => this.formatEntryVersion(parent, seq),
+    );
   }
 
   private dirEntryHost(): DiskDirEntryHost {
@@ -1676,6 +1681,7 @@ export class DiskfsDriver implements FilesystemDriver {
       ownerEpoch: this.ownerEpoch,
       openRefs: this.openRefs,
       allocIncarnation: () => this.allocIncarnation(),
+      nextMetadataVersion: (prev) => this.nextMetadataVersion(prev),
       putInode: (node) => this.putInode(node),
       requireInode: (ino) => this.requireInode(ino),
       hasActiveRevision: (ino) => this.hasActiveRevision(ino),
@@ -1694,51 +1700,39 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /** Directory entry edits shared by mutations and stage commits, each on the current roots. */
   private dirEntryOps() {
-    return {
-      attachEntry: (parent: DiskInode, name: Uint8Array, child: DiskInode) =>
-        attachDiskDirEntry(this.dirEntryHost(), parent, name, child),
-      detachEntry: (parent: DiskInode, name: Uint8Array, ino: InodeId) =>
-        detachDiskDirEntry(this.dirEntryHost(), parent, name, ino),
-      replaceEntry: (parent: DiskInode, name: Uint8Array, ino: InodeId, child: DiskInode) =>
-        replaceDiskDirEntry(this.dirEntryHost(), parent, name, ino, child),
-      releaseEntryTarget: (parent: InodeId, ino: InodeId) =>
-        releaseDiskDirEntryTarget(this.dirEntryHost(), parent, ino),
-    };
+    return createDiskDirEntryOps(() => this.dirEntryHost());
   }
 
   private async reclaimOpenOrphanIfDead(ino: InodeId): Promise<void> {
-    const key = encodeU64Key(KeyTag.ORPHAN, ino);
-    const orphan = await this.btree.get(this.roots.openOrphans, key);
-    if (!orphan) return;
-    if (!(await reclaimDetachedSubtreeIfDir(this.stageHost(), ino))) return;
-    this.roots.openOrphans = await this.btree.delete(this.roots.openOrphans, key);
+    if (!(await reclaimDiskOpenOrphanIfDead(this.btree, this.roots, () => this.stageHost(), ino)))
+      return;
     if (this.openOrphanCount > 0) this.openOrphanCount--;
     this.dirty = true;
   }
 
   private async deleteInodeAndBlocks(ino: InodeId): Promise<void> {
     this.gcSchedule?.noteDroppedBlocks(this.inodeCache.peek(ino), 0n);
-    this.roots.fileBlocks = await this.btree.deletePrefix(
-      this.roots.fileBlocks,
-      encodeFileBlockPrefix(ino),
-    );
-    this.roots.inodes = await this.btree.delete(this.roots.inodes, encodeU64Key(KeyTag.INODE, ino));
+    await deleteDiskInodeAndBlocks(this.btree, this.roots, ino);
     this.inodeCache.delete(ino);
   }
 
+  private formatFileIdentity(node: DiskInode): string {
+    return `${this.versionPrefix}:${node.ino.toString(16)}:${node.generation.toString(16)}`;
+  }
+
   private formatContentVersion(seq: bigint): string {
-    return `${this.volumeId}:c:${seq.toString(16)}`;
+    return `${this.versionPrefix}:c:${seq.toString(16)}`;
   }
 
   private formatMetadataVersion(seq: bigint): string {
-    return `${this.volumeId}:m:${seq.toString(16)}`;
+    return `${this.versionPrefix}:m:${seq.toString(16)}`;
   }
 
   private formatEntryVersion(parent: InodeId, seq: bigint): string {
-    return `${this.volumeId}:e:${parent.toString(16)}:${seq.toString(16)}`;
+    return `${this.versionPrefix}:e:${parent.toString(16)}:${seq.toString(16)}`;
   }
 
   private toRecord(node: DiskInode): InodeRecord {
-    return diskInodeToRecord(this.volumeId, this.devId, node) as InodeRecord;
+    return diskInodeToRecord(this.versionPrefix, this.devId, node) as InodeRecord;
   }
 }

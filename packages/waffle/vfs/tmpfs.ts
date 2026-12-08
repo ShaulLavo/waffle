@@ -55,6 +55,11 @@ interface CowDirSnapshot {
   chargedBytes: number;
 }
 
+interface SharedRevisionPages {
+  readonly pages: Map<number, CowPage>;
+  refs: number;
+}
+
 interface TmpInode {
   readonly ino: InodeId;
   readonly kind: NodeKind;
@@ -75,6 +80,7 @@ interface TmpInode {
   openRefs: number;
   revisionRefs: number;
   pages: Map<number, CowPage>;
+  sharedRevisionPages: SharedRevisionPages | undefined;
   readonly entries: Map<string, TmpDirEntry>;
   readonly sortedEntries: TmpDirEntry[];
   sharedSnapshot: CowDirSnapshot | undefined;
@@ -89,6 +95,7 @@ interface PinnedRevision {
   readonly inode: InodeId;
   readonly contentVersion: string;
   readonly size: bigint;
+  readonly shared: SharedRevisionPages;
   readonly pages: Map<number, CowPage>;
 }
 
@@ -128,14 +135,14 @@ export class TmpfsDriver implements FilesystemDriver {
     this.volumeId = options.volumeId ?? `tmpfs-${crypto.randomUUID()}`;
     this.devId = options.devId ?? nextTmpfsDevId++;
     this.budget = options.budget ?? new TmpfsBudget();
-    this.incarnationPrefix = crypto.randomUUID().slice(0, 8);
+    this.incarnationPrefix = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
 
     const now = nowNs();
     this.budget.reserve(INODE_OVERHEAD_BYTES);
     const root: TmpInode = {
       ino: 1n,
       kind: "directory",
-      fileIdentity: `${this.volumeId}:1`,
+      fileIdentity: `${this.volumeId}:${this.incarnationPrefix}:1`,
       mode: (options.rootMode ?? 0o755) & 0o7777,
       uid: options.uid ?? 0,
       gid: options.gid ?? 0,
@@ -152,6 +159,7 @@ export class TmpfsDriver implements FilesystemDriver {
       openRefs: 0,
       revisionRefs: 0,
       pages: new Map(),
+      sharedRevisionPages: undefined,
       entries: new Map(),
       sortedEntries: [],
       sharedSnapshot: undefined,
@@ -325,11 +333,17 @@ export class TmpfsDriver implements FilesystemDriver {
   async captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
     const node = this.requireInode(inode);
     if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
-    const pages = new Map<number, CowPage>();
-    for (const [pageIdx, cow] of node.pages) {
-      cow.refs++;
-      pages.set(pageIdx, cow);
+    let shared = node.sharedRevisionPages;
+    if (!shared) {
+      const pages = new Map<number, CowPage>();
+      for (const [pageIdx, cow] of node.pages) {
+        cow.refs++;
+        pages.set(pageIdx, cow);
+      }
+      shared = { pages, refs: 0 };
+      node.sharedRevisionPages = shared;
     }
+    shared.refs++;
     const token = this.nextRevisionToken++;
     const contentVersion = this.formatContentVersion(node.contentSeq);
     const metadataVersion = this.formatMetadataVersion(node.metadataSeq);
@@ -338,10 +352,12 @@ export class TmpfsDriver implements FilesystemDriver {
       inode: node.ino,
       contentVersion,
       size: node.size,
-      pages,
+      shared,
+      pages: shared.pages,
     });
     return {
       inode: node.ino,
+      fileIdentity: node.fileIdentity,
       contentVersion,
       metadataVersion,
       size: node.size,
@@ -353,14 +369,28 @@ export class TmpfsDriver implements FilesystemDriver {
     const pinned = this.revisions.get(revision.revisionToken);
     if (!pinned) return;
     this.revisions.delete(revision.revisionToken);
-    for (const cow of pinned.pages.values()) {
-      this.releaseCowPage(cow);
-    }
-    pinned.pages.clear();
     const node = this.inodes.get(pinned.inode);
+    pinned.shared.refs = Math.max(0, pinned.shared.refs - 1);
+    if (pinned.shared.refs === 0 && node?.sharedRevisionPages !== pinned.shared) {
+      this.releaseSharedRevisionPages(pinned.shared);
+    }
     if (!node) return;
     node.revisionRefs = Math.max(0, node.revisionRefs - 1);
     this.reclaimIfOrphanUnreferenced(node);
+  }
+
+  private invalidateSharedRevisionPages(node: TmpInode): void {
+    const shared = node.sharedRevisionPages;
+    if (!shared) return;
+    node.sharedRevisionPages = undefined;
+    if (shared.refs === 0) this.releaseSharedRevisionPages(shared);
+  }
+
+  private releaseSharedRevisionPages(shared: SharedRevisionPages): void {
+    for (const cow of shared.pages.values()) {
+      this.releaseCowPage(cow);
+    }
+    shared.pages.clear();
   }
 
   retainOpen(inode: InodeId): void {
@@ -540,6 +570,7 @@ export class TmpfsDriver implements FilesystemDriver {
 
     const freshPages = this.buildFreshPages(bytes);
     const target = existing.inode;
+    this.invalidateSharedRevisionPages(target);
     const oldPages = target.pages;
     target.pages = freshPages;
     target.size = BigInt(bytes.byteLength);
@@ -805,10 +836,12 @@ export class TmpfsDriver implements FilesystemDriver {
     this.released = true;
     this.dirCursors.clear();
     for (const pinned of this.revisions.values()) {
-      for (const cow of pinned.pages.values()) {
-        this.releaseCowPage(cow);
+      pinned.shared.refs = Math.max(0, pinned.shared.refs - 1);
+      if (pinned.shared.refs === 0) {
+        const owner = this.inodes.get(pinned.inode);
+        if (owner?.sharedRevisionPages === pinned.shared) owner.sharedRevisionPages = undefined;
+        this.releaseSharedRevisionPages(pinned.shared);
       }
-      pinned.pages.clear();
     }
     this.revisions.clear();
     for (const node of this.inodes.values()) {
@@ -1256,6 +1289,7 @@ export class TmpfsDriver implements FilesystemDriver {
         noMutation: true,
       };
     }
+    this.invalidateSharedRevisionPages(node);
     const firstPage = Number(startOffset / BLOCK_SIZE_BIG);
     const lastPage = Number((endOffset - 1n) / BLOCK_SIZE_BIG);
     let pagesNeeded = 0;
@@ -1285,6 +1319,7 @@ export class TmpfsDriver implements FilesystemDriver {
     if (node.kind !== "file") throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
     assertUnsealedForContent(this.toRecord(node));
     assertValidRange(tx.size, 0n);
+    this.invalidateSharedRevisionPages(node);
     if (tx.size < node.size) this.shrinkSparsePages(node, tx.size);
     node.size = tx.size;
     const now = nowNs();
@@ -1382,7 +1417,7 @@ export class TmpfsDriver implements FilesystemDriver {
     const node: TmpInode = {
       ino,
       kind,
-      fileIdentity: `${this.volumeId}:${ino.toString(16)}`,
+      fileIdentity: `${this.volumeId}:${this.incarnationPrefix}:${ino.toString(16)}`,
       mode: mode & 0o7777,
       uid,
       gid,
@@ -1399,6 +1434,7 @@ export class TmpfsDriver implements FilesystemDriver {
       openRefs: 0,
       revisionRefs: 0,
       pages: new Map(),
+      sharedRevisionPages: undefined,
       entries: new Map(),
       sortedEntries: [],
       sharedSnapshot: undefined,
@@ -1473,6 +1509,7 @@ export class TmpfsDriver implements FilesystemDriver {
   }
 
   private releaseNodeMemory(node: TmpInode): void {
+    this.invalidateSharedRevisionPages(node);
     for (const cow of node.pages.values()) {
       this.releaseCowPage(cow);
     }

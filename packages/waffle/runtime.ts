@@ -19,7 +19,8 @@ import {
 } from "./core/terminal-handle.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
-import { preview1Workers } from "./programs/preview1.js";
+import { preview1Workers, programLauncher } from "./programs/preview1.js";
+import { ExecutableBindingStore } from "./proc/bindings.js";
 
 export type { OpenTerminalOptions, RuntimeTerminal } from "./core/terminal-handle.js";
 export type { WorkerSource } from "./browser/worker/source.js";
@@ -102,8 +103,8 @@ export type { RuntimeHostIdentity, RuntimeProcessIdentity } from "./browser/proc
 import { ProcessIdentityAllocator } from "./proc/identity.js";
 import type { HostCommand } from "./proc/command.js";
 import type {
-  CommandExecutable,
   RegisteredCommand,
+  RegisteredExecutable,
   ExecutableRegistry,
   Executable,
   ScriptExecutable,
@@ -180,10 +181,18 @@ export type RuntimeFilesystem = Omit<
   | "stopWatches"
   | "mounts"
   | "createViewPort"
-  | "resolveExecutable"
-  | "readExecutable"
+  | "activeExecutableLeaseCount"
+  | "setHostWriteObserver"
+  | "inFlightHostWrite"
+  | "acquireExecutableLease"
+  | "readExecutableLease"
+  | "releaseExecutableLease"
+  | "probeExecutable"
+  | "statFileIdentity"
+  | "writeFileExclusiveReceipt"
   | "matchFileContent"
   | "replaceFileIfMatches"
+  | "removeFileIfMatches"
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
@@ -709,17 +718,89 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     }
   };
   const adapters = new Map<string, AdapterExecution>();
-  const programs = new Map<string, Executable | ScriptExecutable | CommandExecutable>();
+  const bindings = new ExecutableBindingStore<RegisteredExecutable | ScriptExecutable>({
+    statFileIdentity: (path) => filesystem.statFileIdentity(path),
+    inFlightHostWrite: (path) => filesystem.inFlightHostWrite(path),
+    setHostWriteObserver: (observer) => filesystem.setHostWriteObserver(observer),
+  });
   let registryActivation: Promise<ExecutableRegistry> | undefined;
   const getRegistry = (): Promise<ExecutableRegistry> => {
-    registryActivation ??= import("./proc/registry.js").then(({ ExecutableRegistry }) => {
-      registry = new ExecutableRegistry(
-        (path, cwd) => filesystem.resolveExecutable(path, cwd),
-        (path, cwd) => filesystem.readExecutable(path, cwd),
-      );
-      for (const [name, executable] of programs) registry.register(name, executable);
-      return registry;
-    });
+    registryActivation ??= import("./proc/registry.js").then(
+      ({ createExecutableLeaseHandle, ExecutableRegistry }) => {
+        const rawWasmLaunch = programLauncher(runtime);
+        const rawWasmExecution: AdapterExecution = Object.freeze({
+          kind: "guest",
+          threads: "refuse",
+          launch: (context: ProcessContext) =>
+            ownLaunch(() =>
+              rawWasmLaunch(
+                { ...context, identity: createProcessIdentity(context, hostIdentity) },
+                service!,
+              ),
+            ),
+        });
+        registry = new ExecutableRegistry({
+          bindings,
+          rawWasmAdapter: "waffle-preview1",
+          rawWasmExecution,
+          acquireLease: async (path, cwdContext, signal) => {
+            const acquired = await filesystem.acquireExecutableLease(path, cwdContext, signal);
+            if (!acquired) return undefined;
+            return createExecutableLeaseHandle(
+              acquired,
+              (id, maxBytes) => filesystem.readExecutableLease(id, maxBytes),
+              (id) => filesystem.releaseExecutableLease(id),
+            );
+          },
+          probe: (path, cwdContext) => filesystem.probeExecutable(path, cwdContext),
+          compileRawWasm: async (lease) => {
+            assertLive();
+            lease.retain();
+            let readHeld = true;
+            let readStarted = false;
+            const releaseReadHold = () => {
+              if (!readHeld) return;
+              readHeld = false;
+              lease.release();
+            };
+            try {
+              const [
+                { compileInterruptibleRevision, MAX_ACTIVE_REWRITE_BYTES },
+                { inspectThreadSource, declareThreadModule },
+              ] = await Promise.all([
+                import("./interrupt/loader-internal.js"),
+                import("./memory/declarations.js"),
+              ]);
+              let threadDecl: ReturnType<typeof inspectThreadSource> | undefined;
+              const revisionKey = `${lease.fileIdentity}\0${lease.contentVersion}`;
+              const compiled = await compileInterruptibleRevision(
+                revisionKey,
+                lease.size,
+                async () => {
+                  readStarted = true;
+                  try {
+                    assertLive();
+                    return await lease.readAll(MAX_ACTIVE_REWRITE_BYTES);
+                  } finally {
+                    releaseReadHold();
+                  }
+                },
+                (bytes) => {
+                  threadDecl = inspectThreadSource(bytes);
+                  return threadDecl ? "supervised-thread" : "ordinary";
+                },
+              );
+              if (threadDecl) declareThreadModule(compiled, threadDecl);
+              assertLive();
+              return compiled;
+            } finally {
+              if (!readStarted) releaseReadHold();
+            }
+          },
+        });
+        return registry;
+      },
+    );
     return registryActivation;
   };
   const launching = new Set<Promise<ProcessHandle>>();
@@ -787,24 +868,31 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       onLoad?.({ kind: "preparing" });
       try {
         assertLive();
+        // Load compiler helpers before invoking the source loader so function-loader output
+        // reserves active budget and takes its private snapshot with no intervening await.
+        const [
+          { compileInterruptibleOwned, programStage },
+          { inspectThreadSource, declareThreadModule },
+        ] = await Promise.all([
+          import("./interrupt/loader-internal.js"),
+          import("./memory/declarations.js"),
+        ]);
+        assertLive();
         const sourceStart = sourceTime();
         const bytes = typeof ownedSource === "function" ? await ownedSource() : ownedSource;
         const sourceEnd = sourceTime();
         if (!(bytes instanceof Uint8Array))
           throw new TypeError("Program source loader must return Wasm bytes");
-        // Function loaders need a private snapshot before an asynchronous import can yield;
-        // direct sources were copied at registration and are already fixed and unshared.
-        const snapshot = typeof ownedSource === "function" ? new Uint8Array(bytes) : ownedSource;
-        const { compileInterruptibleOwned, programStage } =
-          await import("./interrupt/loader-internal.js");
         if (sourceStart !== undefined && sourceEnd !== undefined)
-          programStage("source", sourceStart, { bytes: snapshot.byteLength }, sourceEnd);
-        const { inspectThreadSource, declareThreadModule } =
-          await import("./memory/declarations.js");
-        const threaded = inspectThreadSource(snapshot);
+          programStage("source", sourceStart, { bytes: bytes.byteLength }, sourceEnd);
+        let threaded: ReturnType<typeof inspectThreadSource> | undefined;
         const compiled = await compileInterruptibleOwned(
-          snapshot,
-          threaded ? "supervised-thread" : "ordinary",
+          bytes,
+          (snapshot) => {
+            threaded = inspectThreadSource(snapshot);
+            return threaded ? "supervised-thread" : "ordinary";
+          },
+          { alreadyOwned: typeof ownedSource !== "function" },
         );
         if (threaded) declareThreadModule(compiled, threaded);
         assertLive();
@@ -818,6 +906,81 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     };
     if (typeof source === "function") sourceModules.set(source, module);
     return module;
+  };
+  const buildProgramDefinition = (
+    name: string,
+    program: ProgramDefinition,
+  ): RegisteredExecutable | ScriptExecutable => {
+    assertLive();
+    if (!name || !program || (!program.command && !program.adapter))
+      throw new TypeError("Program and adapter names are required");
+    if (
+      !name.startsWith("/") ||
+      name === "/" ||
+      name
+        .slice(1)
+        .split("/")
+        .some((part) => !part || part === "." || part === "..")
+    ) {
+      throw new TypeError(
+        "Program name must be an absolute canonical file path, for example /bin/bun; create its file with runtime.filesystem.writeFile before spawning",
+      );
+    }
+    if (bindings.hasPath(name)) throw new Error(`Program already registered: ${name}`);
+    if (program.adapter && !adapters.has(program.adapter))
+      throw new Error(`Unknown adapter: ${program.adapter}`);
+    const execution = program.adapter ? adapters.get(program.adapter) : undefined;
+    const source = program.source;
+    const module = program.module;
+    if (source !== undefined && module !== undefined)
+      throw new TypeError("A program must choose either source bytes or a cooperative module");
+    if (program.command) {
+      const command = checkedCommand(program);
+      return Object.freeze({
+        command: Object.freeze({
+          ...command,
+          ...(command.marker ? { marker: new Uint8Array(command.marker) } : {}),
+          load: commandLoader(command.load, program.onLoad),
+        }),
+      });
+    }
+    if (program.script) {
+      if (source !== undefined || module !== undefined || program.cooperative !== undefined)
+        throw new TypeError("A script must declare only its interpreter and preparation");
+      if (
+        !program.script.interpreter.startsWith("/") ||
+        typeof program.script.prepare !== "function"
+      )
+        throw new TypeError(
+          "Scripts require an absolute interpreter path and preparation function",
+        );
+      return Object.freeze({
+        adapter: program.adapter,
+        execution,
+        script: {
+          interpreter: program.script.interpreter,
+          prepare: sharedPreparation(program.script.prepare, program.onLoad, assertLive),
+        },
+        onLoad: program.onLoad,
+      });
+    }
+    if (source !== undefined) {
+      if (program.cooperative !== undefined)
+        throw new TypeError("Source bytes use interrupt admission, not cooperative module trust");
+      if (!(source instanceof Uint8Array) && typeof source !== "function")
+        throw new TypeError("Program source must provide Wasm bytes");
+      return Object.freeze({
+        adapter: program.adapter,
+        execution,
+        interruptible: true,
+        module: sourceModule(source, program.onLoad),
+      });
+    }
+    if (program.cooperative !== true)
+      throw new TypeError("Compiled modules require cooperative: true");
+    if (!(module instanceof WebAssembly.Module) && typeof module !== "function")
+      throw new TypeError("Program module must provide a compiled WebAssembly.Module");
+    return Object.freeze({ adapter: program.adapter, execution, interruptible: false, module });
   };
   const commandLoads = new WeakMap<RegisteredCommand["load"], RegisteredCommand["load"]>();
   const commandLoader = (load: RegisteredCommand["load"], onLoad: ProgramDefinition["onLoad"]) => {
@@ -1166,85 +1329,14 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       });
     },
     registerProgram(name, program) {
-      assertLive();
-      if (!name || !program || (!program.command && !program.adapter))
-        throw new TypeError("Program and adapter names are required");
-      if (
-        !name.startsWith("/") ||
-        name === "/" ||
-        name
-          .slice(1)
-          .split("/")
-          .some((part) => !part || part === "." || part === "..")
-      ) {
-        throw new TypeError(
-          "Program name must be an absolute canonical file path, for example /bin/bun; create its file with runtime.filesystem.writeFile before spawning",
-        );
-      }
-      if (programs.has(name)) throw new Error(`Program already registered: ${name}`);
-      if (program.adapter && !adapters.has(program.adapter))
-        throw new Error(`Unknown adapter: ${program.adapter}`);
-      const execution = program.adapter ? adapters.get(program.adapter) : undefined;
-      const source = program.source;
-      const module = program.module;
-      let executable: Executable | ScriptExecutable | CommandExecutable;
-      if (source !== undefined && module !== undefined)
-        throw new TypeError("A program must choose either source bytes or a cooperative module");
-      if (program.command) {
-        const command = checkedCommand(program);
-        executable = {
-          command: Object.freeze({
-            ...command,
-            ...(command.marker ? { marker: new Uint8Array(command.marker) } : {}),
-            load: commandLoader(command.load, program.onLoad),
-          }),
-        };
-      } else if (program.script) {
-        if (source !== undefined || module !== undefined || program.cooperative !== undefined)
-          throw new TypeError("A script must declare only its interpreter and preparation");
-        if (
-          !program.script.interpreter.startsWith("/") ||
-          typeof program.script.prepare !== "function"
-        )
-          throw new TypeError(
-            "Scripts require an absolute interpreter path and preparation function",
-          );
-        executable = {
-          adapter: program.adapter,
-          execution,
-          script: {
-            interpreter: program.script.interpreter,
-            prepare: sharedPreparation(program.script.prepare, program.onLoad, assertLive),
-          },
-          onLoad: program.onLoad,
-        };
-      } else if (source !== undefined) {
-        if (program.cooperative !== undefined)
-          throw new TypeError("Source bytes use interrupt admission, not cooperative module trust");
-        if (!(source instanceof Uint8Array) && typeof source !== "function")
-          throw new TypeError("Program source must provide Wasm bytes");
-        executable = {
-          adapter: program.adapter,
-          execution,
-          interruptible: true,
-          module: sourceModule(source, program.onLoad),
-        };
-      } else {
-        if (program.cooperative !== true)
-          throw new TypeError("Compiled modules require cooperative: true");
-        if (!(module instanceof WebAssembly.Module) && typeof module !== "function")
-          throw new TypeError("Program module must provide a compiled WebAssembly.Module");
-        executable = { adapter: program.adapter, execution, interruptible: false, module };
-      }
-      programs.set(name, executable);
-      registry?.register(name, executable);
+      const executable = buildProgramDefinition(name, program);
+      const releaseDirect = bindings.registerDirect(name, executable);
       let registered = true;
       return () => {
         if (!registered) return;
         registered = false;
-        if (disposed || programs.get(name) !== executable) return;
-        programs.delete(name);
-        registry?.unregister(name);
+        if (disposed) return;
+        releaseDirect();
       };
     },
     retainConsumer(consumer) {
@@ -1467,8 +1559,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           reservations.dispose();
           restoreControlAllocator();
           adapters.clear();
-          for (const name of programs.keys()) registry?.unregister(name);
-          programs.clear();
+          bindings.clear();
           if (owners[ownerKey] === token) delete owners[ownerKey];
           throwFailures(failures.concat(stopErrors));
         };
@@ -1512,14 +1603,26 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
   // Register private installer filesystem hooks before `ProgramCollection` runs startup installs.
   programFsOwners.set(runtime, {
+    writeFileExclusive: (path, data, opts) =>
+      filesystem.writeFileExclusiveReceipt(path, data, opts.mode),
     matchFileContent: (path, expected, opts) => filesystem.matchFileContent(path, expected, opts),
-    replaceFileIfMatches: (path, bytes, opts) => filesystem.replaceFileIfMatches(path, bytes, opts),
+    replaceFileIfMatches: async (path, data, opts) => {
+      const replaced = await filesystem.replaceFileIfMatches(path, data, opts);
+      return replaced
+        ? { fileIdentity: replaced.file, contentVersion: replaced.contentVersion }
+        : undefined;
+    },
+    removeFileIfMatches: (path, opts) => filesystem.removeFileIfMatches(path, opts),
+    reserveProgramBinding: (path, program, ownerGroupId) => {
+      const executable = buildProgramDefinition(path, program);
+      return bindings.reservePath(path, executable, ownerGroupId);
+    },
+    beginScriptRebind: (fileIdentity) => bindings.beginFileRebind(fileIdentity),
+    rebindScriptGroup: (ownerGroupId, oldRevision, nextRevision) =>
+      bindings.rebindGroupRevision(ownerGroupId, oldRevision, nextRevision),
   });
   const programHost: ProgramHost = {
-    path: () =>
-      Array.from(
-        new Set(Array.from(programs.keys(), (path) => path.slice(0, path.lastIndexOf("/")) || "/")),
-      ),
+    path: () => bindings.pathDirectories(),
     load: async (path) => {
       assertLive();
       return (await getRegistry()).prepare(path, "/", assertLive);

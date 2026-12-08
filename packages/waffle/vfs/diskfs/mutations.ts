@@ -43,6 +43,8 @@ export interface DiskfsMutationHost extends DiskDirEntryOps {
   allocIno(): bigint;
   allocIncarnation(): bigint;
   allocEntrySeq(): bigint;
+  nextContentVersion(current?: bigint): bigint;
+  nextMetadataVersion(current?: bigint): bigint;
   nextMutationSeq(): bigint;
   currentMutationSeq(): bigint;
   readonly writeWatermark: Promise<CommitReceipt>;
@@ -147,8 +149,8 @@ async function applyCreate(
     atimeNs: now,
     mtimeNs: now,
     ctimeNs: now,
-    contentVersion: 1n,
-    metadataVersion: 1n,
+    contentVersion: host.nextContentVersion(),
+    metadataVersion: host.nextMetadataVersion(),
     dirRevision: 1n,
     inodeSealed: false,
     treeSealed: false,
@@ -186,8 +188,8 @@ function makeSymlinkInode(
     atimeNs: now,
     mtimeNs: now,
     ctimeNs: now,
-    contentVersion: 1n,
-    metadataVersion: 1n,
+    contentVersion: host.nextContentVersion(),
+    metadataVersion: host.nextMetadataVersion(),
     dirRevision: 1n,
     inodeSealed: false,
     treeSealed: false,
@@ -277,7 +279,7 @@ async function applyLink(
     }
     target.nlink++;
     target.ctimeNs = nowNs();
-    target.metadataVersion++;
+    target.metadataVersion = host.nextMetadataVersion(target.metadataVersion);
     return target;
   });
 }
@@ -548,7 +550,7 @@ async function applyRenameExchange(
   }
   await touchParentsAndNode(host, fromParent, toParent, srcNode, now);
   dstNode.ctimeNs = now;
-  dstNode.metadataVersion++;
+  dstNode.metadataVersion = host.nextMetadataVersion(dstNode.metadataVersion);
   await host.putInode(dstNode);
   const seq = host.nextMutationSeq();
   host.markDirty();
@@ -567,19 +569,19 @@ async function touchParentsAndNode(
   now: bigint,
 ): Promise<void> {
   fromParent.dirRevision++;
-  fromParent.metadataVersion++;
+  fromParent.metadataVersion = host.nextMetadataVersion(fromParent.metadataVersion);
   fromParent.mtimeNs = now;
   fromParent.ctimeNs = now;
   await host.putInode(fromParent);
   if (toParent.ino !== fromParent.ino) {
     toParent.dirRevision++;
-    toParent.metadataVersion++;
+    toParent.metadataVersion = host.nextMetadataVersion(toParent.metadataVersion);
     toParent.mtimeNs = now;
     toParent.ctimeNs = now;
     await host.putInode(toParent);
   }
   node.ctimeNs = now;
-  node.metadataVersion++;
+  node.metadataVersion = host.nextMetadataVersion(node.metadataVersion);
   await host.putInode(node);
 }
 
@@ -616,8 +618,8 @@ async function applyWrite(
   const now = nowNs();
   node.mtimeNs = now;
   node.ctimeNs = now;
-  node.contentVersion++;
-  node.metadataVersion++;
+  node.contentVersion = host.nextContentVersion(node.contentVersion);
+  node.metadataVersion = host.nextMetadataVersion(node.metadataVersion);
   delete node.verifiedDigest;
   await host.putInode(node);
   const seq = host.nextMutationSeq();
@@ -739,8 +741,8 @@ async function applyTruncate(
   const now = nowNs();
   node.mtimeNs = now;
   node.ctimeNs = now;
-  node.contentVersion++;
-  node.metadataVersion++;
+  node.contentVersion = host.nextContentVersion(node.contentVersion);
+  node.metadataVersion = host.nextMetadataVersion(node.metadataVersion);
   delete node.verifiedDigest;
   await host.putInode(node);
   const seq = host.nextMutationSeq();
@@ -762,7 +764,7 @@ async function applyChmod(
   }
   node.mode = tx.mode & 0o7777;
   node.ctimeNs = nowNs();
-  node.metadataVersion++;
+  node.metadataVersion = host.nextMetadataVersion(node.metadataVersion);
   await host.putInode(node);
   const seq = host.nextMutationSeq();
   host.markDirty();
@@ -778,7 +780,7 @@ async function applySetTimes(
   if (tx.atimeNs !== undefined) node.atimeNs = tx.atimeNs;
   if (tx.mtimeNs !== undefined) node.mtimeNs = tx.mtimeNs;
   node.ctimeNs = nowNs();
-  node.metadataVersion++;
+  node.metadataVersion = host.nextMetadataVersion(node.metadataVersion);
   await host.putInode(node);
   const seq = host.nextMutationSeq();
   host.markDirty();

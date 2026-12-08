@@ -1,6 +1,6 @@
 import type { Entry, EntryMetadata, ResolvedEntry } from "../browser/shared-fs.js";
-import type { ExecutableLookup } from "../proc/registry.js";
-import type { HostResolvedExecutable } from "../vfs/worker/protocol.js";
+import type { ExecutableLeaseHandle, VfsExecutableProvider } from "../proc/registry.js";
+import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/worker/protocol.js";
 
 type Assert<T extends true> = T;
 type RawTarget<T> = [Extract<T, { kind: "symlink" }>] extends [never]
@@ -28,6 +28,14 @@ export function children(entry: Entry): Map<string, EntryMetadata> | undefined {
   return entry.kind === "dir" ? entry.children : undefined;
 }
 /** @compileFixture Checked by tsc through tsconfig.tooling.json. */
-export function executableLookup(metadata: HostResolvedExecutable | undefined): ExecutableLookup {
-  return () => metadata;
+export function executableProbe(
+  metadata: HostExecutableProbe | undefined,
+): VfsExecutableProvider["probe"] {
+  return async () => metadata;
+}
+/** @compileFixture Checked by tsc through tsconfig.tooling.json. */
+export function executableLeaseInfo(
+  lease: HostAcquiredExecutableLease,
+): Pick<ExecutableLeaseHandle, "path" | "fileIdentity" | "contentVersion" | "size" | "prefix"> {
+  return lease;
 }

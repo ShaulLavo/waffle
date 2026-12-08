@@ -1,9 +1,11 @@
-import { ExecutableFormatError } from "./start-failure.js";
-import { dirname, normalize } from "../core/path.js";
-import type { HostCommand, HostCommandDefinition } from "./command.js";
-import type { ProcessContext, ProcessHandle } from "./types.js";
-import type { ExecutableCwdContext } from "../vfs/types.js";
+import { defaultLauncherAbiSummary } from "../core/preview1-abi.js";
 import { threadModuleDeclaration } from "../memory/declarations.js";
+import type { ContentVersion, ExecutableCwdContext, FileIdentity } from "../vfs/types.js";
+import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/worker/protocol.js";
+import type { ExecutableBindingStore } from "./bindings.js";
+import type { HostCommand, HostCommandDefinition } from "./command.js";
+import { ExecutableFormatError } from "./start-failure.js";
+import { ProcessErrno, ProcessError, type ProcessContext, type ProcessHandle } from "./types.js";
 
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
 export interface AdapterExecution {
@@ -16,45 +18,100 @@ export interface AdapterExecution {
   readonly threads?: "refuse" | "interpreter";
 }
 
-type ExecutableLookupResult = { readonly path: string } & (
-  | { readonly kind: "file"; readonly executable: boolean }
-  | { readonly kind: "dir" | "socket" | "other" }
-  | { readonly kind: "symlink"; readonly target?: string }
-);
+/** Page-side refcounted handle to a VFS kernel executable revision lease. */
+export interface ExecutableLeaseHandle {
+  readonly path: string;
+  readonly fileIdentity: FileIdentity;
+  readonly contentVersion: ContentVersion;
+  readonly size: number;
+  readonly prefix: Uint8Array;
+  retain(): void;
+  readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>;
+  release(): void;
+}
 
-/** Metadata admission is separate from bounded script-prefix reads; neither owns a filesystem. */
-export type ExecutableLookup = (
-  path: string,
-  cwdContext?: ExecutableCwdContext,
-) => ExecutableLookupResult | undefined | Promise<ExecutableLookupResult | undefined>;
-export type ExecutableRead = (
-  path: string,
-  cwdContext?: ExecutableCwdContext,
-) => Uint8Array | undefined | Promise<Uint8Array | undefined>;
+/** Single-owner idempotent transfer wrapper preventing lease leaks across stage refusals. */
+export class ExecutableLeaseHolder {
+  private lease: ExecutableLeaseHandle | undefined;
+
+  constructor(lease?: ExecutableLeaseHandle) {
+    this.lease = lease;
+  }
+
+  peek(): ExecutableLeaseHandle | undefined {
+    return this.lease;
+  }
+
+  take(): ExecutableLeaseHandle | undefined {
+    const held = this.lease;
+    this.lease = undefined;
+    return held;
+  }
+
+  release(): void {
+    const held = this.lease;
+    if (!held) return;
+    this.lease = undefined;
+    held.release();
+  }
+}
+
+/** Build a refcounted page-side `ExecutableLeaseHandle` backed by host lease read/release callbacks. */
+export function createExecutableLeaseHandle(
+  acquired: HostAcquiredExecutableLease,
+  readLease: (leaseId: number, maxBytes: number) => Promise<Uint8Array<ArrayBuffer>>,
+  releaseLease: (leaseId: number) => Promise<void>,
+): ExecutableLeaseHandle {
+  let refs = 1;
+  let released = false;
+  return {
+    path: acquired.path,
+    fileIdentity: acquired.fileIdentity,
+    contentVersion: acquired.contentVersion,
+    size: acquired.size,
+    prefix: acquired.prefix,
+    retain() {
+      if (released) throw new Error("Cannot retain a released executable lease");
+      refs++;
+    },
+    readAll(maxBytes: number) {
+      if (released) return Promise.reject(new Error("Cannot read a released executable lease"));
+      return readLease(acquired.leaseId, maxBytes);
+    },
+    release() {
+      if (released) return;
+      refs--;
+      if (refs > 0) return;
+      released = true;
+      void releaseLease(acquired.leaseId).catch(() => {});
+    },
+  };
+}
+
+export interface VfsExecutableProvider {
+  acquireLease(
+    path: string,
+    cwdContext?: ExecutableCwdContext,
+    signal?: AbortSignal,
+  ): Promise<ExecutableLeaseHandle | undefined>;
+  probe(path: string, cwdContext?: ExecutableCwdContext): Promise<HostExecutableProbe | undefined>;
+  readonly bindings: ExecutableBindingStore<RegisteredExecutable | ScriptExecutable>;
+  compileRawWasm(lease: ExecutableLeaseHandle): Promise<WebAssembly.Module>;
+  readonly rawWasmAdapter: string;
+  readonly rawWasmExecution: AdapterExecution;
+}
 
 const MAX_SHEBANG_DEPTH = 4;
 const MAX_SHEBANG_BYTES = 256;
-const MAX_SYMLINK_EXPANSIONS = 40;
+const MAX_BINDING_FENCE_RETRIES = 8;
+const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
 
-function rejectNonExecutableNode(file: ExecutableLookupResult): void {
-  if (file.kind === "dir") throw new ExecutableNotRunnable(file.path, true);
-  if (file.kind === "socket" || file.kind === "other")
-    throw new ExecutableNotRunnable(file.path, false);
-  if (file.kind === "file" && !file.executable) throw new ExecutableNotRunnable(file.path, false);
-}
-
-function symlinkTarget(file: ExecutableLookupResult): string | undefined {
-  if (file.kind !== "symlink" || typeof file.target !== "string") return;
-  return file.target;
-}
-
-function symlinkExpansionBlocked(
-  path: string,
-  seen: ReadonlySet<string>,
-  expansions: number,
-): boolean {
-  return seen.has(path) || expansions >= MAX_SYMLINK_EXPANSIONS;
-}
+const VFS_ERRNO = {
+  EACCES: 2,
+  ELOOP: 32,
+  ENOENT: 44,
+  ENOTDIR: 54,
+} as const;
 
 /** The registered interpreter that admission selected for a script, carried to its launch. */
 export interface AdmittedInterpreter {
@@ -76,6 +133,7 @@ export interface Executable {
   /** Script admission only: the interpreter registration whose module this entry runs. */
   readonly interpreter?: AdmittedInterpreter;
 }
+
 export interface ScriptExecutable {
   readonly adapter: string;
   readonly execution?: AdapterExecution;
@@ -84,6 +142,7 @@ export interface ScriptExecutable {
     state: { kind: "preparing" } | { kind: "loaded" } | { kind: "error"; error: unknown },
   ) => void;
 }
+
 export interface RegisteredCommand extends HostCommandDefinition {
   readonly owner?: object;
   readonly admission?: AbortSignal;
@@ -91,20 +150,35 @@ export interface RegisteredCommand extends HostCommandDefinition {
   /** A package hold released only after the callback and its admitted I/O physically settle. */
   readonly retain?: () => () => void;
 }
+
 export interface CommandExecutable {
   readonly command: RegisteredCommand;
   readonly adapter?: never;
   readonly module?: never;
 }
-type RegisteredModule = Readonly<Executable> & { readonly interruptible: boolean };
-type RegisteredExecutable = RegisteredModule | CommandExecutable;
-interface AdmittedExecutable {
-  readonly entry: RegisteredExecutable;
-  readonly argv?: readonly string[];
-  readonly onLoad?: ScriptExecutable["onLoad"];
-}
 
-interface ResolvedModule {
+type RegisteredModule = Readonly<Executable> & { readonly interruptible: boolean };
+export type RegisteredExecutable = RegisteredModule | CommandExecutable;
+
+type AdmittedTarget =
+  | {
+      readonly kind: "registered";
+      readonly entry: RegisteredExecutable;
+      readonly lease?: ExecutableLeaseHandle;
+      readonly argv?: readonly string[];
+      readonly onLoad?: ScriptExecutable["onLoad"];
+      readonly rawVfsWasm?: boolean;
+    }
+  | {
+      readonly kind: "raw-wasm";
+      readonly path: string;
+      readonly lease?: ExecutableLeaseHandle;
+      readonly adapter: string;
+      readonly execution: AdapterExecution;
+      readonly argv?: readonly string[];
+    };
+
+export interface ResolvedModule {
   readonly kind: "module";
   readonly module: WebAssembly.Module;
   readonly adapter: string;
@@ -112,17 +186,23 @@ interface ResolvedModule {
   readonly interruptible: boolean;
   readonly interpreter?: AdmittedInterpreter;
   readonly argv?: readonly string[];
+  readonly lease?: ExecutableLeaseHandle;
+  readonly rawVfsWasm?: boolean;
 }
+
 export interface ResolvedCommand {
   readonly kind: "command";
   readonly run: HostCommand;
   readonly definition: RegisteredCommand;
   readonly argv?: readonly string[];
+  readonly lease?: ExecutableLeaseHandle;
   readonly module?: never;
   readonly adapter?: never;
   readonly interruptible?: never;
 }
+
 export type ResolvedExecutable = ResolvedModule | ResolvedCommand;
+
 export class ExecutableNotFound extends Error {
   readonly code = "ENOENT";
   constructor(name: string) {
@@ -130,6 +210,7 @@ export class ExecutableNotFound extends Error {
     this.name = "ExecutableNotFound";
   }
 }
+
 function notRunnableMessage(
   name: string,
   directory: boolean,
@@ -139,8 +220,9 @@ function notRunnableMessage(
   if (code === "ELOOP") return `too many interpreter levels: ${name}`;
   return directory
     ? `cannot execute directory: ${name}`
-    : `file is not a registered executable: ${name}`;
+    : `file is not a runnable executable: ${name}`;
 }
+
 export class ExecutableNotRunnable extends Error {
   constructor(
     name: string,
@@ -151,13 +233,17 @@ export class ExecutableNotRunnable extends Error {
     this.name = "ExecutableNotRunnable";
   }
 }
-/** Guest programs a command tree may run: only those admitted from Wasm bytes, or compiled
- * cooperative modules as well. Neither admits a host command or a registered script. */
-export type CommandPrograms = "byte-backed" | "guest";
-/** Generic names -> compiled module + adapter, with one compilation per module source.
- * Instances and used workers are deliberately not cached.
+
+/**
+ * Guest programs a command tree may run:
+ * - `"byte-backed"`: interrupt-rewritten byte-backed guest Wasm (both registered source programs
+ *   and executable raw VFS `\0asm` files on the built-in Preview 1 guest launcher).
+ * - `"guest"`: also admits registered `cooperative: true` guest modules.
+ * Neither admits host commands, host adapters, scripts, or non-Wasm files.
  */
-type AdmissionMode = "access" | "execute" | CommandPrograms;
+export type CommandPrograms = "byte-backed" | "guest";
+
+type AdmissionPolicy = "execute" | CommandPrograms;
 
 export interface ExecutableResolveOptions {
   readonly refuseHosted?: boolean;
@@ -177,16 +263,41 @@ interface SharedAsyncLoad<T> {
   readonly waiters: Set<AsyncWaiter<T>>;
 }
 
+interface AdmitContext {
+  readonly cwd: string | null;
+  readonly assertActive: () => void;
+  readonly lookupOnly: boolean;
+  readonly policy: AdmissionPolicy;
+  readonly refuseHosted: boolean;
+  readonly cwdContext: ExecutableCwdContext | undefined;
+  readonly signal: AbortSignal | undefined;
+}
+
+function validateResolvedModulePrecommit(name: string, resolved: ResolvedModule): void {
+  if (resolved.rawVfsWasm) {
+    const summary = defaultLauncherAbiSummary(resolved.module);
+    if (!summary || !summary.valid) {
+      throw new ExecutableFormatError(
+        `${name}: ${summary?.reason ?? "missing static Preview 1 ABI summary"}`,
+      );
+    }
+  }
+  if (resolved.execution?.threads === "refuse" && threadModuleDeclaration(resolved.module)) {
+    throw new ExecutableFormatError(
+      `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
+    );
+  }
+}
+
 export class ExecutableRegistry {
+  /** Standalone opaque-name table for non-VFS embeddings (`adapter/node.ts`). Unused in VFS mode. */
   private readonly entries = new Map<string, RegisteredExecutable | ScriptExecutable>();
   private readonly modules = new WeakMap<Executable["module"], Promise<WebAssembly.Module>>();
   private readonly sharedLoads = new WeakMap<Promise<unknown>, SharedAsyncLoad<unknown>>();
   private readonly commands = new WeakMap<RegisteredCommand["load"], Promise<HostCommand>>();
-  /** A page runtime supplies its filesystem; standalone registries may use opaque names. */
-  constructor(
-    private readonly lookup?: ExecutableLookup,
-    private readonly read?: ExecutableRead,
-  ) {}
+
+  constructor(private readonly vfs?: VfsExecutableProvider) {}
+
   register(name: string, executable: Executable | ScriptExecutable | CommandExecutable): void {
     if ("command" in executable) {
       if (!name || typeof executable.command.load !== "function")
@@ -205,21 +316,49 @@ export class ExecutableRegistry {
       Object.freeze({ ...executable, interruptible: executable.interruptible ?? false }),
     );
   }
+
   unregister(name: string): boolean {
     return this.entries.delete(name);
   }
+
   has(name: string): boolean {
-    return this.entries.has(name);
+    return this.vfs ? this.vfs.bindings.hasPath(name) : this.entries.has(name);
   }
-  /** Validate live metadata and registration without loading or compiling a module. */
+
+  /** True when the registry can evaluate `checkSync` without an async VFS round trip. */
+  get isSynchronous(): boolean {
+    return this.vfs === undefined;
+  }
+
+  /**
+   * Validate live metadata, permissions, `noexec`, bindings, and scripts without loading or
+   * compiling any module and without retaining a VFS lease.
+   */
   async check(
     name: string,
     cwd: string | null = "/",
     assertActive: () => void = () => {},
-  ): Promise<RegisteredExecutable> {
-    return (await this.admit(name, cwd, assertActive, undefined, "access")).entry;
+    commandPrograms?: CommandPrograms,
+    cwdContext?: ExecutableCwdContext,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const target = await this.admit(name, undefined, undefined, {
+      cwd,
+      assertActive,
+      lookupOnly: true,
+      policy: commandPrograms ?? "execute",
+      refuseHosted: false,
+      cwdContext,
+      signal,
+    });
+    target.lease?.release();
   }
-  /** Admits an execution: prepares the image, then checks it against the selected launcher. */
+
+  /**
+   * Owning execution admission: acquires a VFS lease, compiles/loads the image, runs static
+   * precommit ABI & thread checks, and returns a `ResolvedExecutable` whose `lease` is owned by
+   * the caller (and released on any error thrown before return).
+   */
   async resolve(
     name: string,
     cwd: string | null = "/",
@@ -230,7 +369,7 @@ export class ExecutableRegistry {
     cwdContext?: ExecutableCwdContext,
     options?: ExecutableResolveOptions,
   ): Promise<ResolvedExecutable> {
-    const resolved = await this.prepare(
+    const resolved = await this.admitAndLoad(
       name,
       cwd,
       assertActive,
@@ -240,17 +379,22 @@ export class ExecutableRegistry {
       cwdContext,
       options,
     );
-    if (
-      resolved.kind === "module" &&
-      resolved.execution?.threads === "refuse" &&
-      threadModuleDeclaration(resolved.module)
-    )
-      throw new ExecutableFormatError(
-        `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
-      );
-    return resolved;
+    const holder = new ExecutableLeaseHolder(resolved.lease);
+    try {
+      if (resolved.kind === "module") {
+        validateResolvedModulePrecommit(name, resolved);
+      }
+      const lease = holder.take();
+      return lease ? { ...resolved, lease } : resolved;
+    } finally {
+      holder.release();
+    }
   }
-  /** Loads and compiles through the shared module cache without admitting an execution. */
+
+  /**
+   * Non-owning preload (`programs.preload()`): loads and compiles through the shared module cache,
+   * always releasing any acquired VFS lease before returning.
+   */
   async prepare(
     name: string,
     cwd: string | null = "/",
@@ -261,47 +405,148 @@ export class ExecutableRegistry {
     cwdContext?: ExecutableCwdContext,
     options?: ExecutableResolveOptions,
   ): Promise<ResolvedExecutable> {
-    const signal = options?.signal;
-    const admitted = await this.admit(
+    const resolved = await this.admitAndLoad(
       name,
       cwd,
       assertActive,
       argv,
-      commandPrograms ?? "execute",
+      commandPrograms,
       searchPath,
       cwdContext,
-      signal,
+      options,
     );
-    const entry = admitted.entry;
-    assertActive();
-    if ("command" in entry) {
-      if (options?.refuseHosted)
-        throw new ExecutableFormatError(`${name} is a hosted command; unsupported in fork exec`);
-      return this.resolveCommand(entry, admitted.argv, assertActive);
+    resolved.lease?.release();
+    if (resolved.kind === "command") {
+      return {
+        kind: "command",
+        run: resolved.run,
+        definition: resolved.definition,
+        ...(resolved.argv ? { argv: resolved.argv } : {}),
+      };
     }
-    const pending = this.getOrStartModuleLoad(entry.module);
+    return {
+      kind: "module",
+      module: resolved.module,
+      adapter: resolved.adapter,
+      ...(resolved.execution ? { execution: resolved.execution } : {}),
+      interruptible: resolved.interruptible,
+      ...(resolved.interpreter ? { interpreter: resolved.interpreter } : {}),
+      ...(resolved.argv ? { argv: resolved.argv } : {}),
+      ...(resolved.rawVfsWasm ? { rawVfsWasm: true } : {}),
+    };
+  }
+
+  private async admitAndLoad(
+    name: string,
+    cwd: string | null,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    commandPrograms: CommandPrograms | undefined,
+    searchPath: string | undefined,
+    cwdContext: ExecutableCwdContext | undefined,
+    options: ExecutableResolveOptions | undefined,
+  ): Promise<ResolvedExecutable> {
+    const signal = options?.signal;
+    const target = await this.admit(name, argv, searchPath, {
+      cwd,
+      assertActive,
+      lookupOnly: false,
+      policy: commandPrograms ?? "execute",
+      refuseHosted: options?.refuseHosted === true,
+      cwdContext,
+      signal,
+    });
+    const holder = new ExecutableLeaseHolder(target.lease);
+    try {
+      assertActive();
+      if (target.kind === "raw-wasm") {
+        return await this.loadRawWasm(target, holder, assertActive, signal);
+      }
+      const entry = target.entry;
+      if ("command" in entry) {
+        if (options?.refuseHosted) {
+          throw new ExecutableFormatError(`${name} is a hosted command; unsupported in fork exec`);
+        }
+        return await this.resolveCommand(entry, target.argv, holder, assertActive, signal);
+      }
+      if (options?.refuseHosted && entry.execution?.kind === "host") {
+        throw new ExecutableFormatError(`${name} is a hosted adapter; unsupported in fork exec`);
+      }
+      const module = await this.loadRegisteredModule(entry.module, target.onLoad, signal);
+      assertActive();
+      const lease = holder.take();
+      return {
+        kind: "module",
+        module,
+        adapter: entry.adapter,
+        ...(entry.execution ? { execution: entry.execution } : {}),
+        interruptible: entry.interruptible,
+        ...(entry.interpreter ? { interpreter: entry.interpreter } : {}),
+        ...(target.argv ? { argv: target.argv } : {}),
+        ...(target.rawVfsWasm ? { rawVfsWasm: true } : {}),
+        ...(lease ? { lease } : {}),
+      };
+    } finally {
+      holder.release();
+    }
+  }
+
+  private async loadRawWasm(
+    target: Extract<AdmittedTarget, { readonly kind: "raw-wasm" }>,
+    holder: ExecutableLeaseHolder,
+    assertActive: () => void,
+    signal: AbortSignal | undefined,
+  ): Promise<ResolvedModule> {
+    const lease = holder.peek();
+    if (!this.vfs || !lease) {
+      throw new ExecutableFormatError(`Raw Wasm executable missing VFS lease: ${target.path}`);
+    }
+    const pending = this.vfs.compileRawWasm(lease);
+    this.attachSharedLoad(pending);
     let module: WebAssembly.Module;
     try {
       module = await this.awaitSharedLoad(pending, signal);
     } catch (error) {
       if (signal?.aborted) throw error;
-      if (this.modules.get(entry.module) === pending) this.modules.delete(entry.module);
-      admitted.onLoad?.({ kind: "error", error });
-      if (error instanceof WebAssembly.CompileError)
+      if (error instanceof WebAssembly.CompileError) {
         throw new ExecutableFormatError(error.message, { cause: error });
+      }
       throw error;
     }
-    admitted.onLoad?.({ kind: "loaded" });
     assertActive();
+    const owned = holder.take();
     return {
       kind: "module",
       module,
-      adapter: entry.adapter,
-      ...(entry.execution ? { execution: entry.execution } : {}),
-      interruptible: entry.interruptible,
-      ...(entry.interpreter ? { interpreter: entry.interpreter } : {}),
-      ...(admitted.argv ? { argv: admitted.argv } : {}),
+      adapter: target.adapter,
+      execution: target.execution,
+      interruptible: true,
+      rawVfsWasm: true,
+      ...(target.argv ? { argv: target.argv } : {}),
+      ...(owned ? { lease: owned } : {}),
     };
+  }
+
+  private async loadRegisteredModule(
+    source: Executable["module"],
+    onLoad: ScriptExecutable["onLoad"],
+    signal: AbortSignal | undefined,
+  ): Promise<WebAssembly.Module> {
+    const pending = this.getOrStartModuleLoad(source);
+    let module: WebAssembly.Module;
+    try {
+      module = await this.awaitSharedLoad(pending, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (this.modules.get(source) === pending) this.modules.delete(source);
+      onLoad?.({ kind: "error", error });
+      if (error instanceof WebAssembly.CompileError) {
+        throw new ExecutableFormatError(error.message, { cause: error });
+      }
+      throw error;
+    }
+    onLoad?.({ kind: "loaded" });
+    return module;
   }
 
   private getOrStartModuleLoad(source: Executable["module"]): Promise<WebAssembly.Module> {
@@ -313,13 +558,9 @@ export class ExecutableRegistry {
       complete = yes;
       reject = no;
     });
-    // Evict failed shared loads unconditionally here so an abort by the last waiter cannot leave a
-    // stale rejection cached for the next live resolve.
     this.attachSharedLoad(pending, () => {
       if (this.modules.get(source) === pending) this.modules.delete(source);
     });
-    // Publish before invoking a loader that can reenter. Invoke on this same stack,
-    // so cancellation cannot slip between the liveness check and starting new work.
     this.modules.set(source, pending);
     try {
       const loaded = typeof source === "function" ? source() : source;
@@ -341,8 +582,6 @@ export class ExecutableRegistry {
     if (existing) return existing as SharedAsyncLoad<T>;
     const load: SharedAsyncLoad<T> = { settled: false, hasError: false, waiters: new Set() };
     this.sharedLoads.set(pending, load as SharedAsyncLoad<unknown>);
-    // Attach one shared settlement observer; cancelled per-image waiters unsubscribe from
-    // `load.waiters` so `pending` retains no reference to stopped images or their closures.
     pending.then(
       (value) => {
         load.settled = true;
@@ -368,7 +607,7 @@ export class ExecutableRegistry {
     if (!signal) return pending;
     if (signal.aborted) return Promise.reject(signal.reason);
     const load = this.sharedLoads.get(pending) as SharedAsyncLoad<T> | undefined;
-    if (!load) return pending;
+    if (!load) return awaitAbortable(pending, signal);
     if (load.settled) {
       return load.hasError ? Promise.reject(load.error) : Promise.resolve(load.value as T);
     }
@@ -395,7 +634,9 @@ export class ExecutableRegistry {
   private async resolveCommand(
     entry: CommandExecutable,
     argv: readonly string[] | undefined,
+    holder: ExecutableLeaseHolder,
     assertActive: () => void,
+    signal: AbortSignal | undefined,
   ): Promise<ResolvedCommand> {
     const definition = entry.command;
     this.checkCommand(definition);
@@ -403,6 +644,9 @@ export class ExecutableRegistry {
     if (!pending) {
       const result = Promise.withResolvers<HostCommand>();
       pending = result.promise;
+      this.attachSharedLoad(pending, () => {
+        if (this.commands.get(definition.load) === pending) this.commands.delete(definition.load);
+      });
       this.commands.set(definition.load, pending);
       try {
         result.resolve(definition.load());
@@ -411,13 +655,22 @@ export class ExecutableRegistry {
       }
     }
     try {
-      const run = await pending;
+      const run = await this.awaitSharedLoad(pending, signal);
       if (typeof run !== "function") throw new TypeError("Command loader must return a function");
       assertActive();
       this.checkCommand(definition);
-      return { kind: "command", run, definition, ...(argv ? { argv } : {}) };
+      const lease = holder.take();
+      return {
+        kind: "command",
+        run,
+        definition,
+        ...(argv ? { argv } : {}),
+        ...(lease ? { lease } : {}),
+      };
     } catch (error) {
-      if (this.commands.get(definition.load) === pending) this.commands.delete(definition.load);
+      if (!signal?.aborted && this.commands.get(definition.load) === pending) {
+        this.commands.delete(definition.load);
+      }
       throw error;
     }
   }
@@ -428,67 +681,29 @@ export class ExecutableRegistry {
 
   private async admit(
     name: string,
-    cwd: string | null,
-    assertActive: () => void,
     argv: readonly string[] | undefined,
-    mode: AdmissionMode,
-    searchPath?: string,
-    cwdContext?: ExecutableCwdContext,
-    signal?: AbortSignal,
-  ): Promise<AdmittedExecutable> {
+    searchPath: string | undefined,
+    ctx: AdmitContext,
+  ): Promise<AdmittedTarget> {
     if (searchPath !== undefined && name && !name.includes("/")) {
-      return this.admitFromSearchPath(
-        name,
-        cwd,
-        searchPath,
-        assertActive,
-        argv,
-        mode,
-        cwdContext,
-        signal,
-      );
+      return this.admitFromSearchPath(name, searchPath, argv, ctx);
     }
-    const seen = new Set<string>();
-    return this.admitScript(
-      name,
-      cwd,
-      assertActive,
-      argv,
-      mode,
-      0,
-      seen,
-      0,
-      name,
-      cwdContext,
-      signal,
-    );
+    return this.admitTarget(name, argv, 0, new Set(), name, ctx);
   }
 
   private async admitFromSearchPath(
     name: string,
-    cwd: string | null,
     searchPath: string,
-    assertActive: () => void,
     argv: readonly string[] | undefined,
-    mode: AdmissionMode,
-    cwdContext?: ExecutableCwdContext,
-    signal?: AbortSignal,
-  ): Promise<AdmittedExecutable> {
+    ctx: AdmitContext,
+  ): Promise<AdmittedTarget> {
     const dirs = searchPath.split(":");
     let denied: ExecutableNotRunnable | undefined;
     for (let index = 0; index < dirs.length; index++) {
       const dir = dirs[index]!;
-      if (cwdContext === undefined && cwd === null && !dir.startsWith("/")) continue;
+      if (ctx.cwdContext === undefined && ctx.cwd === null && !dir.startsWith("/")) continue;
       const candidate = joinSearchCandidate(dir, name);
-      const outcome = await this.trySearchCandidate(
-        candidate,
-        cwd,
-        assertActive,
-        argv,
-        mode,
-        cwdContext,
-        signal,
-      );
+      const outcome = await this.trySearchCandidate(candidate, argv, ctx);
       if (outcome.kind === "admitted") return outcome.value;
       if (outcome.kind === "denied") denied ??= outcome.error;
     }
@@ -498,34 +713,18 @@ export class ExecutableRegistry {
 
   private async trySearchCandidate(
     candidate: string,
-    cwd: string | null,
-    assertActive: () => void,
     argv: readonly string[] | undefined,
-    mode: AdmissionMode,
-    cwdContext?: ExecutableCwdContext,
-    signal?: AbortSignal,
+    ctx: AdmitContext,
   ): Promise<
-    | { readonly kind: "admitted"; readonly value: AdmittedExecutable }
+    | { readonly kind: "admitted"; readonly value: AdmittedTarget }
     | { readonly kind: "denied"; readonly error: ExecutableNotRunnable }
     | { readonly kind: "missing" }
   > {
     try {
-      const value = await this.admitScript(
-        candidate,
-        cwd,
-        assertActive,
-        argv,
-        mode,
-        0,
-        new Set(),
-        0,
-        candidate,
-        cwdContext,
-        signal,
-      );
+      const value = await this.admitTarget(candidate, argv, 0, new Set(), candidate, ctx);
       return { kind: "admitted", value };
     } catch (error) {
-      assertActive();
+      ctx.assertActive();
       if (error instanceof ExecutableNotFound) return { kind: "missing" };
       if (error instanceof ExecutableNotRunnable && error.code === "ENOTDIR") {
         return { kind: "missing" };
@@ -537,302 +736,465 @@ export class ExecutableRegistry {
     }
   }
 
-  private async admitScript(
+  private async admitTarget(
     name: string,
-    cwd: string | null,
-    assertActive: () => void,
     argv: readonly string[] | undefined,
-    mode: AdmissionMode,
     depth: number,
     seen: Set<string>,
-    symlinks: number,
-    scriptName = name,
-    cwdContext?: ExecutableCwdContext,
-    signal?: AbortSignal,
-  ): Promise<AdmittedExecutable> {
-    assertActive();
+    scriptName: string,
+    ctx: AdmitContext,
+  ): Promise<AdmittedTarget> {
+    ctx.assertActive();
+    if (ctx.signal?.aborted) throw ctx.signal.reason;
     if (!name) throw new ExecutableNotFound(name);
     const isAbsolute = name.startsWith("/");
-    if (!isAbsolute && cwdContext === undefined && cwd === null) throw new ExecutableNotFound(name);
-    const activeCwdContext = isAbsolute ? undefined : cwdContext;
-    const lookupPath = isAbsolute || activeCwdContext !== undefined ? name : `${cwd}/${name}`;
-    if (!this.lookup)
-      return this.admitEntry(
+    if (!isAbsolute && ctx.cwdContext === undefined && ctx.cwd === null) {
+      throw new ExecutableNotFound(name);
+    }
+    if (!this.vfs) {
+      return this.admitBoundEntry(
         this.entries.get(name),
         name,
-        cwd,
-        assertActive,
+        name,
+        undefined,
         argv,
-        mode,
         depth,
         seen,
-        symlinks,
         scriptName,
-        cwdContext,
-        signal,
-      );
-    // Predict the key only to snapshot its exact registration before yielding. The
-    // filesystem must still walk the original path; lexical cancellation is not admission.
-    const predicted = activeCwdContext === undefined ? normalize(lookupPath) : undefined;
-    const registered = predicted === undefined ? undefined : this.entries.get(predicted);
-    const file = await this.lookupFile(this.lookup, lookupPath, activeCwdContext, assertActive);
-    assertActive();
-    if (!file) throw new ExecutableNotFound(lookupPath);
-    rejectNonExecutableNode(file);
-    const target = symlinkTarget(file);
-    if (target) {
-      if (symlinkExpansionBlocked(file.path, seen, symlinks))
-        throw new ExecutableNotRunnable(file.path, false, "ELOOP");
-      seen.add(file.path);
-      return this.admitScript(
-        target.startsWith("/") ? target : `${dirname(file.path)}/${target}`,
-        cwd,
-        assertActive,
-        argv,
-        mode,
-        depth,
-        seen,
-        symlinks + 1,
-        scriptName,
-        cwdContext,
-        signal,
+        ctx,
       );
     }
-    const resolved = file.path === predicted ? registered : this.entries.get(file.path);
-    if (mode === "byte-backed" || mode === "guest")
-      return this.admitGuest(file.kind === "file" ? resolved : undefined, file.path, argv, mode);
-    const admitted =
-      resolved &&
-      !(
-        "command" in resolved &&
-        resolved.command.marker &&
-        !(await this.matchesMarker(lookupPath, resolved.command.marker, activeCwdContext))
-      );
-    assertActive();
-    if (admitted && resolved && file.kind === "file")
-      return this.admitEntry(
-        resolved,
-        file.path,
-        cwd,
-        assertActive,
-        argv,
-        mode,
-        depth,
-        seen,
-        symlinks,
-        scriptName,
-        cwdContext,
-        signal,
-      );
-    return this.admitShebang(
+    const activeCwdContext = isAbsolute ? undefined : ctx.cwdContext;
+    const lookupPath = isAbsolute || activeCwdContext !== undefined ? name : `${ctx.cwd}/${name}`;
+    return this.admitFromVfs(
+      this.vfs,
       lookupPath,
-      file.path,
-      cwd,
-      assertActive,
+      activeCwdContext,
       argv,
-      mode,
       depth,
       seen,
-      symlinks,
       scriptName,
-      activeCwdContext,
-      cwdContext,
-      signal,
+      ctx,
     );
   }
 
-  private async admitShebang(
+  private async attemptAcquireStableVfsTarget(
+    vfs: VfsExecutableProvider,
     lookupPath: string,
-    canonicalPath: string,
-    cwd: string | null,
-    assertActive: () => void,
+    activeCwdContext: ExecutableCwdContext | undefined,
+    ctx: AdmitContext,
+  ): Promise<
+    | {
+        readonly kind: "stable";
+        readonly probe: HostExecutableProbe;
+        readonly bound: RegisteredExecutable | ScriptExecutable | undefined;
+        readonly holder: ExecutableLeaseHolder;
+      }
+    | { readonly kind: "retry"; readonly wait: Promise<void> | undefined }
+  > {
+    const epochBefore = vfs.bindings.rebindEpoch;
+    const acquired = await this.acquireOrProbeVfs(vfs, lookupPath, activeCwdContext, ctx);
+    const holder = new ExecutableLeaseHolder(acquired?.lease);
+    let keep = false;
+    try {
+      ctx.assertActive();
+      if (!acquired) throw new ExecutableNotFound(lookupPath);
+      const { probe } = acquired;
+      if (vfs.bindings.isSnapshotUnstable(probe.fileIdentity, probe.path, epochBefore)) {
+        return {
+          kind: "retry",
+          wait: vfs.bindings.awaitPendingFence(probe.fileIdentity, probe.path),
+        };
+      }
+      // Capture the bound definition in the same synchronous turn as the stability check so a
+      // rebind settling before the caller resumes cannot delete the selected revision key.
+      const bound = vfs.bindings.lookup(probe.fileIdentity, probe.contentVersion);
+      keep = true;
+      return { kind: "stable", probe, bound, holder };
+    } finally {
+      if (!keep) holder.release();
+    }
+  }
+
+  private async acquireStableVfsTarget(
+    vfs: VfsExecutableProvider,
+    lookupPath: string,
+    activeCwdContext: ExecutableCwdContext | undefined,
+    ctx: AdmitContext,
+  ): Promise<{
+    readonly probe: HostExecutableProbe;
+    readonly bound: RegisteredExecutable | ScriptExecutable | undefined;
+    readonly holder: ExecutableLeaseHolder;
+  }> {
+    for (let attempt = 0; attempt < MAX_BINDING_FENCE_RETRIES; attempt++) {
+      const result = await this.attemptAcquireStableVfsTarget(
+        vfs,
+        lookupPath,
+        activeCwdContext,
+        ctx,
+      );
+      if (result.kind === "stable") return result;
+      if (result.wait) await awaitAbortable(result.wait, ctx.signal);
+      ctx.assertActive();
+    }
+    throw new ProcessError(
+      ProcessErrno.AGAIN,
+      `executable binding publication did not stabilize: ${lookupPath}`,
+    );
+  }
+
+  private async admitFromVfs(
+    vfs: VfsExecutableProvider,
+    lookupPath: string,
+    activeCwdContext: ExecutableCwdContext | undefined,
     argv: readonly string[] | undefined,
-    mode: AdmissionMode,
     depth: number,
     seen: Set<string>,
-    symlinks: number,
     scriptName: string,
-    readCwdContext: ExecutableCwdContext | undefined,
-    cwdContext: ExecutableCwdContext | undefined,
-    signal?: AbortSignal,
-  ): Promise<AdmittedExecutable> {
-    if (!this.read) throw this.notRunnable(canonicalPath, mode);
-    if (seen.has(canonicalPath) || depth >= MAX_SHEBANG_DEPTH)
-      throw new ExecutableNotRunnable(canonicalPath, false, "ELOOP");
-    seen.add(canonicalPath);
-    const bytes = await this.read(lookupPath, readCwdContext);
-    assertActive();
-    if (!bytes) throw new ExecutableNotFound(lookupPath);
-    const shebang = parseShebang(bytes);
-    if (!shebang) throw this.notRunnable(canonicalPath, mode, true);
-    const nextArgv = argv ? scriptArguments(shebang, scriptName, argv) : undefined;
-    return this.admitScript(
-      shebang.interpreter,
-      cwd,
-      assertActive,
-      nextArgv,
-      mode,
-      depth + 1,
-      seen,
-      symlinks,
-      shebang.interpreter,
-      cwdContext,
-      signal,
+    ctx: AdmitContext,
+  ): Promise<AdmittedTarget> {
+    const { probe, bound, holder } = await this.acquireStableVfsTarget(
+      vfs,
+      lookupPath,
+      activeCwdContext,
+      ctx,
     );
+    try {
+      if (bound) {
+        return await this.admitBoundEntry(
+          bound,
+          probe.path,
+          probe.fileIdentity,
+          holder,
+          argv,
+          depth,
+          seen,
+          scriptName,
+          ctx,
+        );
+      }
+      return await this.admitUnboundVfs(vfs, probe, holder, argv, depth, seen, scriptName, ctx);
+    } finally {
+      holder.release();
+    }
   }
 
-  private async lookupFile(
-    lookup: ExecutableLookup,
-    path: string,
+  private async acquireOrProbeVfs(
+    vfs: VfsExecutableProvider,
+    lookupPath: string,
     cwdContext: ExecutableCwdContext | undefined,
-    assertActive: () => void,
-  ) {
+    ctx: AdmitContext,
+  ): Promise<
+    { readonly probe: HostExecutableProbe; readonly lease?: ExecutableLeaseHandle } | undefined
+  > {
     try {
-      return await lookup(path, cwdContext);
+      if (ctx.lookupOnly) {
+        const probe = await awaitAbortable(vfs.probe(lookupPath, cwdContext), ctx.signal);
+        return probe ? { probe } : undefined;
+      }
+      const lease = await awaitAbortable(
+        vfs.acquireLease(lookupPath, cwdContext, ctx.signal),
+        ctx.signal,
+        (abandoned) => abandoned?.release(),
+      );
+      if (!lease) return undefined;
+      return {
+        lease,
+        probe: {
+          path: lease.path,
+          fileIdentity: lease.fileIdentity,
+          contentVersion: lease.contentVersion,
+          metadataVersion: "",
+          entryVersion: "",
+          size: lease.size,
+          prefix: lease.prefix,
+        },
+      };
     } catch (error) {
-      assertActive();
+      if (ctx.signal?.aborted) throw error;
+      ctx.assertActive();
       const errno =
         error !== null && typeof error === "object" && "errno" in error ? error.errno : undefined;
-      if (errno === 44) throw new ExecutableNotFound(path);
-      if (errno === 54) throw new ExecutableNotRunnable(path, false, "ENOTDIR");
-      if (errno === 2) throw new ExecutableNotRunnable(path, false, "EACCES");
-      if (errno === 32) throw new ExecutableNotRunnable(path, false, "ELOOP");
+      if (errno === VFS_ERRNO.ENOENT) throw new ExecutableNotFound(lookupPath);
+      if (errno === VFS_ERRNO.ENOTDIR)
+        throw new ExecutableNotRunnable(lookupPath, false, "ENOTDIR");
+      if (errno === VFS_ERRNO.EACCES) {
+        const message = error instanceof Error ? error.message : "";
+        throw new ExecutableNotRunnable(lookupPath, /directory/i.test(message), "EACCES");
+      }
+      if (errno === VFS_ERRNO.ELOOP) throw new ExecutableNotRunnable(lookupPath, false, "ELOOP");
       throw error;
     }
   }
 
-  private async admitEntry(
-    entry: RegisteredExecutable | ScriptExecutable | undefined,
-    path: string,
-    cwd: string | null,
-    assertActive: () => void,
+  private async admitUnboundVfs(
+    vfs: VfsExecutableProvider,
+    probe: HostExecutableProbe,
+    holder: ExecutableLeaseHolder,
     argv: readonly string[] | undefined,
-    mode: AdmissionMode,
     depth: number,
     seen: Set<string>,
-    symlinks: number,
     scriptName: string,
-    cwdContext?: ExecutableCwdContext,
-    signal?: AbortSignal,
-  ): Promise<AdmittedExecutable> {
-    if (mode === "byte-backed" || mode === "guest") return this.admitGuest(entry, path, argv, mode);
-    if (!entry) throw new ExecutableNotFound(path);
-    if ("script" in entry)
-      return this.admitRegisteredScript(
-        entry,
-        path,
-        cwd,
-        assertActive,
-        argv,
-        mode,
-        depth,
+    ctx: AdmitContext,
+  ): Promise<AdmittedTarget> {
+    if (isWasmMagic(probe.prefix)) {
+      const lease = holder.take();
+      return {
+        kind: "raw-wasm",
+        path: probe.path,
+        adapter: vfs.rawWasmAdapter,
+        execution: vfs.rawWasmExecution,
+        ...(argv ? { argv } : {}),
+        ...(lease ? { lease } : {}),
+      };
+    }
+    if (ctx.policy === "byte-backed" || ctx.policy === "guest") {
+      throw new ExecutableNotRunnable(probe.path, false, "EACCES");
+    }
+    if (isShebangPrefix(probe.prefix)) {
+      if (seen.has(probe.fileIdentity) || depth >= MAX_SHEBANG_DEPTH) {
+        throw new ExecutableNotRunnable(probe.path, false, "ELOOP");
+      }
+      seen.add(probe.fileIdentity);
+      const shebang = parseShebang(probe.prefix);
+      if (!shebang) throw new ExecutableFormatError(`invalid executable: ${probe.path}`);
+      holder.release();
+      const nextArgv = argv ? scriptArguments(shebang, scriptName, argv) : undefined;
+      return this.admitTarget(
+        shebang.interpreter,
+        nextArgv,
+        depth + 1,
         seen,
-        symlinks,
-        scriptName,
-        cwdContext,
-        signal,
+        shebang.interpreter,
+        ctx,
       );
-    if ("command" in entry) this.checkCommand(entry.command);
-    return { entry, ...(argv ? { argv } : {}) };
+    }
+    throw new ExecutableFormatError(`invalid executable: ${probe.path}`);
   }
 
-  private admitGuest(
+  private async admitBoundEntry(
     entry: RegisteredExecutable | ScriptExecutable | undefined,
     path: string,
+    cycleKey: string,
+    holder: ExecutableLeaseHolder | undefined,
+    argv: readonly string[] | undefined,
+    depth: number,
+    seen: Set<string>,
+    scriptName: string,
+    ctx: AdmitContext,
+  ): Promise<AdmittedTarget> {
+    if (ctx.policy === "byte-backed" || ctx.policy === "guest") {
+      return this.admitGuestBound(entry, path, holder, argv, ctx.policy);
+    }
+    if (!entry) throw new ExecutableNotFound(path);
+    if ("script" in entry) {
+      if (ctx.refuseHosted && entry.execution?.kind === "host") {
+        throw new ExecutableFormatError(`${path} is a hosted script; unsupported in fork exec`);
+      }
+      holder?.release();
+      return this.admitRegisteredScript(entry, path, cycleKey, argv, depth, seen, scriptName, ctx);
+    }
+    if ("command" in entry) {
+      if (ctx.refuseHosted) {
+        throw new ExecutableFormatError(`${path} is a hosted command; unsupported in fork exec`);
+      }
+      this.checkCommand(entry.command);
+      const lease = holder?.take();
+      return {
+        kind: "registered",
+        entry,
+        ...(argv ? { argv } : {}),
+        ...(lease ? { lease } : {}),
+      };
+    }
+    if (ctx.refuseHosted && entry.execution?.kind === "host") {
+      throw new ExecutableFormatError(`${path} is a hosted adapter; unsupported in fork exec`);
+    }
+    const lease = holder?.take();
+    return {
+      kind: "registered",
+      entry,
+      ...(argv ? { argv } : {}),
+      ...(lease ? { lease } : {}),
+    };
+  }
+
+  private admitGuestBound(
+    entry: RegisteredExecutable | ScriptExecutable | undefined,
+    path: string,
+    holder: ExecutableLeaseHolder | undefined,
     argv: readonly string[] | undefined,
     programs: CommandPrograms,
-  ): AdmittedExecutable {
+  ): AdmittedTarget {
     if (
       !entry ||
       "script" in entry ||
       "command" in entry ||
       (programs === "byte-backed" && !entry.interruptible) ||
       entry.execution?.kind !== "guest"
-    )
-      throw new ExecutableNotRunnable(path, false);
-    return { entry, ...(argv ? { argv } : {}) };
+    ) {
+      throw new ExecutableNotRunnable(path, false, "EACCES");
+    }
+    const lease = holder?.take();
+    return {
+      kind: "registered",
+      entry,
+      ...(argv ? { argv } : {}),
+      ...(lease ? { lease } : {}),
+    };
   }
 
   private async admitRegisteredScript(
     executable: ScriptExecutable,
     path: string,
-    cwd: string | null,
-    assertActive: () => void,
+    cycleKey: string,
     argv: readonly string[] | undefined,
-    mode: AdmissionMode,
     depth: number,
     seen: Set<string>,
-    symlinks: number,
     scriptName: string,
-    cwdContext?: ExecutableCwdContext,
-    signal?: AbortSignal,
-  ): Promise<AdmittedExecutable> {
-    if (seen.has(path) || depth >= MAX_SHEBANG_DEPTH)
+    ctx: AdmitContext,
+  ): Promise<AdmittedTarget> {
+    if (seen.has(cycleKey) || depth >= MAX_SHEBANG_DEPTH) {
       throw new ExecutableNotRunnable(path, false, "ELOOP");
-    seen.add(path);
+    }
+    seen.add(cycleKey);
     const interpreter = executable.script.interpreter;
     const next = argv ? [interpreter, scriptName].concat(argv.slice(1)) : undefined;
-    const admitted = await this.admitScript(
-      interpreter,
-      cwd,
-      assertActive,
-      next,
-      mode,
-      depth + 1,
-      seen,
-      symlinks,
-      interpreter,
-      cwdContext,
-      signal,
-    );
-    const selected = admitted.entry;
-    if ("command" in selected)
-      throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
-    const entry = Object.freeze({
-      ...selected,
-      adapter: executable.adapter,
-      execution: scriptExecution(executable.execution, selected.execution),
-      interpreter: Object.freeze({
-        adapter: selected.adapter,
-        execution: selected.execution,
-        interpreter: selected.interpreter,
-      }),
-    });
-    if (mode === "access") return { ...admitted, entry };
-    const onLoad = combineLoadObservers(executable.onLoad, admitted.onLoad);
+    const admitted = await this.admitTarget(interpreter, next, depth + 1, seen, interpreter, ctx);
+    const holder = new ExecutableLeaseHolder(admitted.lease);
     try {
-      assertActive();
-      const pending = executable.script.prepare();
-      this.attachSharedLoad(pending);
-      await this.awaitSharedLoad(pending, signal);
-      assertActive();
-      return {
-        ...admitted,
-        entry,
-        onLoad,
-      };
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      onLoad?.({ kind: "error", error });
-      throw error;
+      const wrapped = this.wrapScriptInterpreter(executable, admitted);
+      if (ctx.lookupOnly) {
+        return wrapped;
+      }
+      const onLoad = combineLoadObservers(
+        executable.onLoad,
+        admitted.kind === "registered" ? admitted.onLoad : undefined,
+      );
+      try {
+        ctx.assertActive();
+        const pending = executable.script.prepare();
+        this.attachSharedLoad(pending);
+        await this.awaitSharedLoad(pending, ctx.signal);
+        ctx.assertActive();
+        const lease = holder.take();
+        return {
+          ...wrapped,
+          ...(onLoad ? { onLoad } : {}),
+          ...(lease ? { lease } : {}),
+        };
+      } catch (error) {
+        if (ctx.signal?.aborted) throw error;
+        onLoad?.({ kind: "error", error });
+        throw error;
+      }
+    } finally {
+      holder.release();
     }
   }
 
-  private async matchesMarker(
-    path: string,
-    marker: Uint8Array,
-    cwdContext?: ExecutableCwdContext,
-  ): Promise<boolean> {
-    const bytes = await this.read?.(path, cwdContext);
-    return bytes?.length === marker.length && bytes.every((byte, index) => byte === marker[index]);
+  private wrapScriptInterpreter(
+    executable: ScriptExecutable,
+    admitted: AdmittedTarget,
+  ): Extract<AdmittedTarget, { readonly kind: "registered" }> {
+    if (admitted.kind === "registered") {
+      const selected = admitted.entry;
+      if ("command" in selected) {
+        throw new ExecutableFormatError("Registered script interpreters require a Wasm module");
+      }
+      const entry: RegisteredModule = Object.freeze({
+        ...selected,
+        adapter: executable.adapter,
+        execution: scriptExecution(executable.execution, selected.execution),
+        interpreter: Object.freeze({
+          adapter: selected.adapter,
+          execution: selected.execution,
+          interpreter: selected.interpreter,
+        }),
+      });
+      return {
+        kind: "registered",
+        entry,
+        ...(admitted.argv ? { argv: admitted.argv } : {}),
+        ...(admitted.onLoad ? { onLoad: admitted.onLoad } : {}),
+      };
+    }
+    const lease = admitted.lease;
+    const vfs = this.vfs!;
+    const entry: RegisteredModule = Object.freeze({
+      module: () => {
+        if (!lease) throw new ExecutableFormatError("Script interpreter missing VFS lease");
+        return vfs.compileRawWasm(lease);
+      },
+      interruptible: true,
+      adapter: executable.adapter,
+      execution: scriptExecution(executable.execution, admitted.execution),
+      interpreter: Object.freeze({
+        adapter: admitted.adapter,
+        execution: admitted.execution,
+      }),
+    });
+    return {
+      kind: "registered",
+      entry,
+      rawVfsWasm: true,
+      ...(admitted.argv ? { argv: admitted.argv } : {}),
+    };
   }
+}
 
-  private notRunnable(path: string, mode: AdmissionMode, invalid = false): Error {
-    if (mode === "access") return new ExecutableNotRunnable(path, false);
-    return invalid
-      ? new ExecutableFormatError(`invalid executable: ${path}`)
-      : new ExecutableNotRunnable(path, false);
+function isWasmMagic(prefix: Uint8Array): boolean {
+  if (prefix.byteLength < WASM_MAGIC.length) return false;
+  for (let i = 0; i < WASM_MAGIC.length; i++) {
+    if (prefix[i] !== WASM_MAGIC[i]) return false;
   }
+  return true;
+}
+
+function isShebangPrefix(prefix: Uint8Array): boolean {
+  return prefix.byteLength >= 2 && prefix[0] === 0x23 && prefix[1] === 0x21;
+}
+
+function awaitAbortable<T>(
+  pending: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbandoned?: (value: T) => void,
+): Promise<T> {
+  if (!signal) return pending;
+  if (signal.aborted) {
+    if (onAbandoned) {
+      void pending.then(
+        (value) => onAbandoned(value),
+        () => {},
+      );
+    }
+    return Promise.reject(signal.reason);
+  }
+  const deferred = Promise.withResolvers<T>();
+  let settled = false;
+  const onAbort = () => {
+    settled = true;
+    deferred.reject(signal.reason);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  pending.then(
+    (value) => {
+      signal.removeEventListener("abort", onAbort);
+      if (settled) {
+        onAbandoned?.(value);
+        return;
+      }
+      settled = true;
+      deferred.resolve(value);
+    },
+    (error) => {
+      signal.removeEventListener("abort", onAbort);
+      if (settled) return;
+      settled = true;
+      deferred.reject(error);
+    },
+  );
+  return deferred.promise;
 }
 
 function joinSearchCandidate(dir: string, name: string): string {
@@ -862,21 +1224,21 @@ function scriptArguments(shebang: Shebang, scriptName: string, argv: readonly st
 }
 
 function parseShebang(bytes: Uint8Array): Shebang | undefined {
-  if (bytes.length < 2 || bytes[0] !== 35 || bytes[1] !== 33) return;
-  const end = bytes.indexOf(10, 2);
-  if (end < 0 && bytes.length - 2 > MAX_SHEBANG_BYTES) return;
-  if (end >= 0 && end - 2 > MAX_SHEBANG_BYTES) return;
-  const lineEnd = end < 0 ? Math.min(bytes.length, MAX_SHEBANG_BYTES) : end;
+  if (!isShebangPrefix(bytes)) return undefined;
+  const end = bytes.indexOf(0x0a, 2);
+  const payload = bytes.subarray(2, end < 0 ? bytes.byteLength : end);
+  if (payload.byteLength > MAX_SHEBANG_BYTES) return undefined;
+  if (payload.includes(0)) return undefined;
   let line: string;
   try {
-    line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(2, lineEnd));
+    line = new TextDecoder("utf-8", { fatal: true }).decode(payload);
   } catch {
-    return;
+    return undefined;
   }
   const match = /^[ \t]*([^ \t]+)(?:[ \t]+([\s\S]*))?$/.exec(line.replace(/[ \t]+$/, ""));
-  if (!match) return;
+  if (!match) return undefined;
   const interpreter = match[1];
-  if (!interpreter) return;
+  if (!interpreter) return undefined;
   return match[2] === undefined
     ? { interpreter }
     : { interpreter, argument: match[2] || undefined };

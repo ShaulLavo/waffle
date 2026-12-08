@@ -136,8 +136,8 @@ export interface SpawnReceipt {
   registered(): void;
   /** True when this receipt commits a `FORK_EXEC` (requires `preparedExecutable`, never falls back). */
   readonly forkExec?: true;
-  /** Single-use prepared target from precommit `FORK_EXEC` resolution, if any. */
-  readonly preparedExecutable?: ResolvedExecutable;
+  /** Single-use prepared target from precommit `FORK_EXEC` resolution, transferred on reservation. */
+  takePreparedExecutable?(): ResolvedExecutable | undefined;
   /** Link the universal one-shot finalizer to this receipt before any fallible/awaitable step. */
   installFinalizer?(finalizer: SpawnFinalizer): void;
   /** One-shot `STAMP_WITNESS` settlement (`1 -> 0` + `active - 1`). */
@@ -832,6 +832,7 @@ export class WorkerProcessBroker {
       // Transferred endpoints belong to this child, not the parent's mutable or reaped table.
       this.setTransport(state.pid, transport, finalizer);
       reason = "reservation-failed";
+      const preparedExecutable = receipt.takePreparedExecutable?.();
       supervisor.reserveAdmittedSpawn(
         state.parentPid,
         { ...request, fds: [] },
@@ -858,7 +859,7 @@ export class WorkerProcessBroker {
           finalizer,
           confirmDirect: () => confirmWorkerProcessJob(transport),
           ...(receipt.forkExec ? { forkExec: true as const } : {}),
-          ...(receipt.preparedExecutable ? { preparedExecutable: receipt.preparedExecutable } : {}),
+          ...(preparedExecutable ? { preparedExecutable } : {}),
         },
       );
     } catch (error) {

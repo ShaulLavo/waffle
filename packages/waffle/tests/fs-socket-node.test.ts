@@ -90,7 +90,7 @@ test("rename preserves the socket inode and permissions", () => {
   expect(fs.stat(renamed)).toMatchObject({ ino, kind: "socket", mode: 0o400, nlink: 1 });
 });
 
-import { ExecutableRegistry } from "../proc/registry.js";
+import { createMockVfsExecutableRegistry } from "./fixtures/vfs-executable-registry.js";
 
 test("preview1 reports SOCKET_STREAM and rejects ordinary path_open", () => {
   const { fs } = socketFixture();
@@ -106,12 +106,12 @@ test("preview1 reports SOCKET_STREAM and rejects ordinary path_open", () => {
 });
 
 test("the executable registry rejects sockets without reading their bytes", async () => {
-  const registry = new ExecutableRegistry(
-    (path) => ({ path, kind: "socket" }),
-    () => {
+  const { registry } = createMockVfsExecutableRegistry({
+    lookup: () => ({ kind: "socket" }),
+    read: () => {
       throw new Error("socket bytes must not be read");
     },
-  );
+  });
   const error = await registry.resolve("/listener").catch((error: unknown) => error);
   expect(error).toMatchObject({ code: "EACCES" });
 });

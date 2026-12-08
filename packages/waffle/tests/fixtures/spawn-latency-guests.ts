@@ -13,14 +13,25 @@ export const SPAWN_LATENCY_PARENT = "/bin/spawn-latency";
  *   lands strictly between the timed loop's first and last spawn.
  * - `pipe-cold`: each spawn's stdout is the write end of a pipe created just before it.
  * - `pipe-steady`: every spawn's stdout is the write end of one pipe created before the loop.
+ * - `raw-file`: warmed raw VFS `.wasm` child (unregistered; runs via built-in Preview 1 launcher).
+ * - `pipeline`: 2-stage piped spawn (`stage1 | stage2`) per iteration.
  */
-export type SpawnLatencyWorkload = "none" | "file" | "exec" | "pipe-cold" | "pipe-steady";
+export type SpawnLatencyWorkload =
+  | "none"
+  | "file"
+  | "exec"
+  | "pipe-cold"
+  | "pipe-steady"
+  | "raw-file"
+  | "pipeline";
 export const SPAWN_LATENCY_WORKLOADS: readonly SpawnLatencyWorkload[] = [
   "none",
   "file",
   "exec",
   "pipe-cold",
   "pipe-steady",
+  "raw-file",
+  "pipeline",
 ];
 
 /** The parent's first `path_open` under the `/` preopen (fd 3) returns fd 4. */
@@ -92,7 +103,7 @@ function checkWindow(logAt: number): string {
 /** The parent fd the child's stdout inherits: the log file, the pipe, or none. */
 function childStdout(workload: SpawnLatencyWorkload, piped: boolean) {
   if (workload === "file") return [{ parent: FILE_FD, child: 1 }];
-  if (piped) return [{ parent: PIPE_WRITE_FD, child: 1 }];
+  if (piped || workload === "pipeline") return [{ parent: PIPE_WRITE_FD, child: 1 }];
   return [];
 }
 
@@ -103,13 +114,20 @@ function childStdout(workload: SpawnLatencyWorkload, piped: boolean) {
  */
 function parentWat(count: number, workload: SpawnLatencyWorkload): string {
   const piped = workload === "pipe-cold" || workload === "pipe-steady";
+  const isPipeline = workload === "pipeline";
   const fds = childStdout(workload, piped);
   const child = request(SPAWN_LATENCY_CHILD, [SPAWN_LATENCY_CHILD], fds);
   // The chain keeps the `/` preopen so it can log each exec.
   const chain = request(SPAWN_LATENCY_CHAIN, [SPAWN_LATENCY_CHAIN], [{ parent: 3, child: 3 }]);
+  const stage2 = request(
+    SPAWN_LATENCY_CHILD,
+    [SPAWN_LATENCY_CHILD],
+    [{ parent: PIPE_READ_FD, child: 0 }],
+  );
   const chainAt = 64 + child.length;
   const pathAt = chainAt + chain.length;
   const logAt = pathAt + FILE_PATH.length;
+  const stage2At = logAt + CHAIN_LOG.length;
   const pages = Math.ceil((RESULTS + count * 16) / 65536) + 1;
   const open =
     workload !== "file"
@@ -130,8 +148,13 @@ function parentWat(count: number, workload: SpawnLatencyWorkload): string {
   const closePipe = `(drop (call $close (i32.const ${PIPE_READ_FD})))
       (drop (call $close (i32.const ${PIPE_WRITE_FD})))`;
   const beforeLoop = workload === "pipe-steady" ? openPipe : "";
-  const beforeSpawn = workload === "pipe-cold" ? openPipe : "";
-  const afterSpawn = workload === "pipe-cold" ? closePipe : "";
+  const beforeSpawn = workload === "pipe-cold" || isPipeline ? openPipe : "";
+  const spawnStage2 = !isPipeline
+    ? ""
+    : `(local.set $pid2 (call $spawn (i32.const ${stage2At}) (i32.const ${stage2.length})))
+      (if (i32.le_s (local.get $pid2) (i32.const 0)) ${fail(15)})`;
+  const waitStage2 = !isPipeline ? "" : waitFor("(local.get $pid2)");
+  const afterSpawn = workload === "pipe-cold" || isPipeline ? closePipe : "";
   const stamp =
     workload !== "exec"
       ? ""
@@ -155,6 +178,7 @@ function parentWat(count: number, workload: SpawnLatencyWorkload): string {
   (data (i32.const ${chainAt}) "${data(chain)}")
   (data (i32.const ${pathAt}) "${data(FILE_PATH)}")
   (data (i32.const ${logAt}) "${data(CHAIN_LOG)}")
+  (data (i32.const ${stage2At}) "${data(stage2)}")
   (func $wall (result i64)
     (if (call $clock (i32.const 0) (i64.const 1) (i32.const 0)) (then unreachable))
     (i64.load (i32.const 0)))
@@ -162,7 +186,7 @@ function parentWat(count: number, workload: SpawnLatencyWorkload): string {
     (if (call $clock (i32.const 1) (i64.const 1) (i32.const 0)) (then unreachable))
     (i64.load (i32.const 0)))
   (func (export "_start")
-    (local $index i32) (local $pid i32) (local $start i64) (local $slot i32)
+    (local $index i32) (local $pid i32) (local $pid2 i32) (local $start i64) (local $slot i32)
     (local $ptr i32) (local $left i32) (local $chain i32) (local $log i32) (local $at i32)
     ${open}
     ${startChain}
@@ -173,10 +197,12 @@ function parentWat(count: number, workload: SpawnLatencyWorkload): string {
       (local.set $start (call $now))
       (local.set $pid (call $spawn (i32.const 64) (i32.const ${child.length})))
       (if (i32.le_s (local.get $pid) (i32.const 0)) ${fail(14)})
+      ${spawnStage2}
       ${afterSpawn}
       (local.set $slot (i32.add (i32.const ${RESULTS}) (i32.mul (local.get $index) (i32.const 16))))
       (i64.store (local.get $slot) (i64.sub (call $now) (local.get $start)))
       ${waitFor("(local.get $pid)")}
+      ${waitStage2}
       (i64.store offset=8 (local.get $slot) (i64.sub (call $now) (local.get $start)))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br_if $spawns (i32.lt_u (local.get $index) (i32.const ${count}))))
