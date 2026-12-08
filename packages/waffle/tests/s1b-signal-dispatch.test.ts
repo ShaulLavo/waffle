@@ -1,4 +1,25 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import {
+  NET_LANE_BYTES,
+  NET_LANE_HEADER_BYTES,
+  NET_LANE_PAYLOAD_BYTES,
+  NET_MSG_DONTWAIT,
+  NET_RECV_STOP,
+  NET_REPLY_DONE,
+  NET_REPLY_RESTART,
+  NET_STATE_DONE,
+  NET_WORD_ARG1,
+  NET_WORD_OP,
+  NET_WORD_PARK,
+  NET_WORD_PAYLOAD_LEN,
+  NET_WORD_REPLY_ERRNO,
+  NET_WORD_REPLY_KIND,
+  NET_WORD_REPLY_LEN,
+  NET_WORD_REPLY_VAL0,
+  NET_WORD_REPLY_VAL1,
+  NET_WORD_STATE,
+  NetOp,
+} from "../browser/net/socket-lane-layout.js";
 import { EFAULT, EINTR, EINVAL, ENOSYS } from "../core/control/errno.js";
 import {
   DispatchFlags,
@@ -1085,126 +1106,132 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 500, 4))).toBe("WXYZ");
   });
 
-  test("real Worker socket fd_read (2-iovec), fd_write, and runtime_proc.read survive memory.grow() in SA_RESTART handler", async () => {
-    const wasm = await compileWat(
-      "socket-memgrow-restart.wat",
-      `
-      (module
-        (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
-        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
-        (import "runtime_proc" "signal" (func $rp_signal (param i32 i32) (result i32)))
-        (import "runtime_proc" "claim_signal" (func $claim_signal (param i32) (result i32)))
-        (import "runtime_proc" "read" (func $rp_read (param i32 i32 i32) (result i32)))
-        (import "runtime_net" "socketpair" (func $socketpair (param i32 i32 i32 i32) (result i32)))
-        (memory (export "memory") 1 8)
-        (data (i32.const 100) "ready\\0a")
-        (data (i32.const 120) "ABCD")
-        (data (i32.const 140) "WXYZ")
-        (func (export "__waffle_signal_dispatch") (result i32)
-          (local $sig i32)
-          (local.set $sig (call $claim_signal (i32.const 64)))
-          (if (i32.eq (local.get $sig) (i32.const 10))
-            (then
-              (drop (memory.grow (i32.const 1)))
-              (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))
-              ;; Return RAN (1) | SA_RESTART (2) = 3
-              (return (i32.const 3))
-            )
-          )
-          (i32.const 0)
-        )
-        (func (export "_start")
-          (local $fd0 i32)
-          (local $fd1 i32)
-          (local $rc i32)
-          ;; Install SIGUSR1 handler
-          (drop (call $rp_signal (i32.const 10) (i32.const 2)))
-          ;; Create NET_DOMAIN_UNIX (3), NET_TYPE_STREAM (1), proto 0 socketpair into offset 16..24
-          (if (i32.ne (call $socketpair (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 16)) (i32.const 0))
-            (then (call $proc_exit (i32.const 10)))
-          )
-          (local.set $fd0 (i32.load (i32.const 16)))
-          (local.set $fd1 (i32.load (i32.const 20)))
+  test("real Worker KernelSocketClient/KernelSocketStream: gated NET_REPLY_RESTART + fixed-buffer memory.grow() across fd_read (2-iovec), single-iovec fd_write, and runtime_proc.read", async () => {
+    const lane = new SharedArrayBuffer(NET_LANE_BYTES);
+    const words = new Int32Array(lane, 0, NET_LANE_HEADER_BYTES / 4);
+    const payload = new Uint8Array(lane, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
+    const signalState = createSignalState();
+    const signalStateSab = signalState.buffer as SharedArrayBuffer;
+    const interruptSab = new SharedArrayBuffer(4);
+    const interrupt = new Int32Array(interruptSab);
+    const queueUsr1 = () => {
+      publishSignal(signalState, Signal.SIGUSR1);
+      Atomics.store(interrupt, 0, 1);
+    };
+    const channel = new MessageChannel();
 
-          ;; 1. Single-iovec fd_write "ABCD" onto fd1
-          (i32.store (i32.const 200) (i32.const 120))
-          (i32.store (i32.const 204) (i32.const 4))
-          (if (i32.ne (call $fd_write (local.get $fd1) (i32.const 200) (i32.const 1) (i32.const 208)) (i32.const 0))
-            (then (call $proc_exit (i32.const 11)))
-          )
-          (if (i32.ne (i32.load (i32.const 208)) (i32.const 4))
-            (then (call $proc_exit (i32.const 12)))
-          )
+    const responderEvents: string[] = [];
+    const seenSendPayloads: string[] = [];
+    let phase = 0;
 
-          ;; 2. Enter critical section, raise SIGUSR1 while queued, exit without dispatch, then
-          ;;    call 2-iovec fd_read on fd0 -> socket router returns restart -> SA_RESTART grows memory
-          ;;    -> restarted fd_read scatters "AB" at 300 and "CD" at 320!
-          (drop (call $rp_signal (i32.const 0) (i32.const 6)))
-          (drop (call $rp_signal (i32.const 10) (i32.const 3)))
-          (drop (call $rp_signal (i32.const 0) (i32.const 7)))
-          (i32.store (i32.const 220) (i32.const 300))
-          (i32.store (i32.const 224) (i32.const 2))
-          (i32.store (i32.const 228) (i32.const 320))
-          (i32.store (i32.const 232) (i32.const 2))
-          (if (i32.ne (call $fd_read (local.get $fd0) (i32.const 220) (i32.const 2) (i32.const 240)) (i32.const 0))
-            (then (call $proc_exit (i32.const 13)))
-          )
-          (if (i32.ne (i32.load (i32.const 240)) (i32.const 4))
-            (then (call $proc_exit (i32.const 14)))
-          )
-          (if (i32.ne (i32.load8_u (i32.const 300)) (i32.const 65)) (then (call $proc_exit (i32.const 15))))
-          (if (i32.ne (i32.load8_u (i32.const 301)) (i32.const 66)) (then (call $proc_exit (i32.const 16))))
-          (if (i32.ne (i32.load8_u (i32.const 320)) (i32.const 67)) (then (call $proc_exit (i32.const 17))))
-          (if (i32.ne (i32.load8_u (i32.const 321)) (i32.const 68)) (then (call $proc_exit (i32.const 18))))
+    const finishReply = (
+      kind: number,
+      errno: number,
+      val0: number,
+      val1: number,
+      replyLen: number,
+    ) => {
+      Atomics.store(words, NET_WORD_REPLY_KIND, kind);
+      Atomics.store(words, NET_WORD_REPLY_ERRNO, errno);
+      Atomics.store(words, NET_WORD_REPLY_VAL0, val0);
+      Atomics.store(words, NET_WORD_REPLY_VAL1, val1);
+      Atomics.store(words, NET_WORD_REPLY_LEN, replyLen);
+      Atomics.store(words, NET_WORD_STATE, NET_STATE_DONE);
+      Atomics.add(words, NET_WORD_PARK, 1);
+      Atomics.notify(words, NET_WORD_PARK);
+    };
 
-          ;; 3. Single-iovec fd_write "WXYZ" onto fd1 with pending SIGUSR1 -> SA_RESTART grows memory
-          ;;    -> restarted fd_write sends "WXYZ" intact!
-          (drop (call $rp_signal (i32.const 0) (i32.const 6)))
-          (drop (call $rp_signal (i32.const 10) (i32.const 3)))
-          (drop (call $rp_signal (i32.const 0) (i32.const 7)))
-          (i32.store (i32.const 200) (i32.const 140))
-          (i32.store (i32.const 204) (i32.const 4))
-          (if (i32.ne (call $fd_write (local.get $fd1) (i32.const 200) (i32.const 1) (i32.const 208)) (i32.const 0))
-            (then (call $proc_exit (i32.const 19)))
-          )
-          (if (i32.ne (i32.load (i32.const 208)) (i32.const 4))
-            (then (call $proc_exit (i32.const 20)))
-          )
+    channel.port2.onmessage = (event) => {
+      if ((event.data as { type?: string } | null)?.type !== "request") return;
+      const op = Atomics.load(words, NET_WORD_OP);
+      const arg1 = Atomics.load(words, NET_WORD_ARG1);
+      phase++;
+      if (phase === 1) {
+        expect(op).toBe(NetOp.RECV);
+        expect(arg1 & NET_MSG_DONTWAIT).toBe(0);
+        responderEvents.push("RECV:restart");
+        queueUsr1();
+        finishReply(NET_REPLY_RESTART, 0, 0, 0, 0);
+        return;
+      }
+      if (phase === 2) {
+        expect(op).toBe(NetOp.RECV);
+        responderEvents.push("RECV:done");
+        payload.set(new TextEncoder().encode("ABCD"), 0);
+        finishReply(NET_REPLY_DONE, 0, 4, NET_RECV_STOP, 4);
+        return;
+      }
+      if (phase === 3) {
+        expect(op).toBe(NetOp.SEND);
+        responderEvents.push("SEND:restart");
+        queueUsr1();
+        finishReply(NET_REPLY_RESTART, 0, 0, 0, 0);
+        return;
+      }
+      if (phase === 4) {
+        expect(op).toBe(NetOp.SEND);
+        const len = Atomics.load(words, NET_WORD_PAYLOAD_LEN);
+        seenSendPayloads.push(new TextDecoder().decode(payload.slice(0, len)));
+        responderEvents.push("SEND:done");
+        finishReply(NET_REPLY_DONE, 0, len, 0, 0);
+        return;
+      }
+      if (phase === 5) {
+        expect(op).toBe(NetOp.RECV);
+        expect(arg1 & NET_MSG_DONTWAIT).toBe(NET_MSG_DONTWAIT);
+        responderEvents.push("TRY_READ:restart");
+        queueUsr1();
+        finishReply(NET_REPLY_RESTART, 0, 0, 0, 0);
+        return;
+      }
+      expect(op).toBe(NetOp.RECV);
+      expect(arg1 & NET_MSG_DONTWAIT).toBe(NET_MSG_DONTWAIT);
+      responderEvents.push("TRY_READ:done");
+      payload.set(new TextEncoder().encode("WXYZ"), 0);
+      finishReply(NET_REPLY_DONE, 0, 4, NET_RECV_STOP, 4);
+    };
 
-          ;; 4. runtime_proc.read (KernelSocketStream.tryRead) with pending SIGUSR1 -> SA_RESTART grows
-          ;;    memory -> restarted runtime_proc.read returns 4 and writes "WXYZ" at offset 400!
-          (drop (call $rp_signal (i32.const 0) (i32.const 6)))
-          (drop (call $rp_signal (i32.const 10) (i32.const 3)))
-          (drop (call $rp_signal (i32.const 0) (i32.const 7)))
-          (local.set $rc (call $rp_read (local.get $fd0) (i32.const 400) (i32.const 4)))
-          (if (i32.ne (local.get $rc) (i32.const 4))
-            (then (call $proc_exit (i32.const 21)))
-          )
-          (if (i32.ne (i32.load8_u (i32.const 400)) (i32.const 87)) (then (call $proc_exit (i32.const 22))))
-          (if (i32.ne (i32.load8_u (i32.const 401)) (i32.const 88)) (then (call $proc_exit (i32.const 23))))
-          (if (i32.ne (i32.load8_u (i32.const 402)) (i32.const 89)) (then (call $proc_exit (i32.const 24))))
-          (if (i32.ne (i32.load8_u (i32.const 403)) (i32.const 90)) (then (call $proc_exit (i32.const 25))))
-
-          ;; Verify all 3 SA_RESTART handlers ran and memory grew by 3 pages (1 -> 4).
-          (if (i32.and (i32.eq (i32.load (i32.const 0)) (i32.const 3)) (i32.eq (memory.size) (i32.const 4)))
-            (then (call $proc_exit (i32.const 0)))
-          )
-          (call $proc_exit (i32.const 26))
-        )
-      )
-    `,
+    const worker = new Worker(
+      new URL("./fixtures/s1b-socket-restart-worker.ts", import.meta.url).href,
     );
-    const runtime = makeRuntime();
-    await installPrograms(runtime, [
-      defineProgramPackage({
-        name: "s1b-socket-memgrow",
-        programs: [{ path: "/bin/socket-memgrow", source: async () => wasm }],
-      }),
+    cleanup.push(() => {
+      channel.port2.close();
+      worker.terminate();
+    });
+
+    const report = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      worker.onmessage = (event) => resolve(event.data as Record<string, unknown>);
+      worker.onerror = (event) => reject(event.error ?? new Error(event.message));
+      worker.postMessage(
+        { lane, port: channel.port1, signalState: signalStateSab, interrupt: interruptSab },
+        [channel.port1],
+      );
+    });
+
+    expect(responderEvents).toEqual([
+      "RECV:restart",
+      "RECV:done",
+      "SEND:restart",
+      "SEND:done",
+      "TRY_READ:restart",
+      "TRY_READ:done",
     ]);
-    const result = await runtime.run("/bin/socket-memgrow", [], { deadlineMs: 10_000 });
-    expect(new TextDecoder().decode(result.stderr.bytes)).toBe("");
-    expect(result.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+    expect(seenSendPayloads).toEqual(["HELLO"]);
+    expect(report).toEqual({
+      readErrno: 0,
+      readCount: 4,
+      readPart1: "AB",
+      readPart2: "CD",
+      readDetached: true,
+      writeErrno: 0,
+      writeCount: 5,
+      writeDetached: true,
+      procReadRc: 4,
+      procReadBytes: "WXYZ",
+      procReadDetached: true,
+      handlersRun: 3,
+      finalPages: 4,
+    });
   });
 
   test("ProcessABI.spawn: reentrant handler cannot overwrite outer failure diagnostic or leak inner diagnostic after outer success", () => {

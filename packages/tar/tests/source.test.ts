@@ -196,8 +196,8 @@ test(
       .map((entry) => entry.name);
     assert.deepEqual(
       runtimeProcImports.toSorted(),
-      ["cwd", "signal", "signal_mask"],
-      "tar must import only the shared waffle-command-cwd.o startup and abort's SIGABRT path from runtime_proc",
+      ["claim_signal", "cwd", "signal", "signal_mask"],
+      "tar must import only the shared waffle-command-cwd.o startup and libc signal/abort paths from runtime_proc",
     );
     const runtimeFsImports = imports
       .filter((entry) => entry.module === "runtime_fs")

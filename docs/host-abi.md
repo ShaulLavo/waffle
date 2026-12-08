@@ -1036,9 +1036,9 @@ delivery points:
 
 1. Interrupted blocking imports (`Wasi` `fd_read`/`fd_write`/`fd_pread`/`fd_pwrite`/`poll_oneoff`,
    `runtime_fs.fd_flock`/`fd_lock`, `runtime_proc.read`/`write`/`tty_ioctl`/`wait_job(0)`/`poll`,
-   `runtime_proc.spawn` unclaimed cancellation, and `runtime_net.connect`/`accept4`/`recv`/`send`),
-   plus post-effect delivery after committed results (bypassed during pending Phase 1 fork landings
-   and by `wait_job(CLEANUP)`).
+   owner-backed `runtime_proc.exec_access`, `runtime_proc.spawn` unclaimed cancellation, and
+   `runtime_net.connect`/`accept4`/`recv`/`send`), plus post-effect delivery after committed
+   results (bypassed during pending Phase 1 fork landings and by `wait_job(CLEANUP)`).
 2. Rewriter checkpoints (`runtime_proc.__waffle_fatal`) whenever `criticalDepth === 0` and no
    fork landing is pending.
 3. Synchronous unmasking via `signal_mask` (without `NO_DISPATCH`) and self-targeting
