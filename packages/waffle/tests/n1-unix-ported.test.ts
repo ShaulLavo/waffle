@@ -345,7 +345,7 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         }),
       );
       const notifyBefore = Atomics.load(pollNotify, 0);
-      const waitNotified = Atomics.waitAsync(pollNotify, 0, notifyBefore);
+      const waitNotified = Atomics.waitAsync(pollNotify, 0, notifyBefore, 5_000);
       expect(waitNotified.async).toBe(true);
       expect(
         (
@@ -651,9 +651,8 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       const p1 = await h.spawnWorker();
       const p2 = await h.spawnWorker({ siblingOf: p1.identity });
 
-      // 1. Both read and write rights attenuation: verify BOTH worker-side ABI checks (p1) AND
-      // page router-level SlotAccess enforcement (p2 retains full local rights after p1 narrows
-      // the canonical slot table, forcing the request all the way to KernelSocketRouter.claimSocket).
+      // 1. Both read and write rights attenuation: verify worker-side ABI checks AND direct
+      // KernelSocketClient -> KernelSocketRouter SlotAccess enforcement (bypassing DescriptorTable).
       const pair = await p1.call<{ errno: number; fds: number[] }>({
         op: "socketpair",
         domain: NET_DOMAIN_UNIX,
@@ -662,28 +661,16 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       });
       expect(pair.errno).toBe(SUCCESS);
       const [sA, sB] = pair.fds as [number, number];
-      const sAKernel = await p1.call<{ kernelFd: number; slotIncarnation: number }>({
-        op: "kernelFdOf",
-        fd: sA,
-      });
-      const sBKernel = await p1.call<{ kernelFd: number; slotIncarnation: number }>({
-        op: "kernelFdOf",
-        fd: sB,
-      });
-      const sAP2 = (
-        await p2.call<{ fd: number }>({
-          op: "adoptSocket",
-          kernelFd: sAKernel.kernelFd,
-          slotIncarnation: sAKernel.slotIncarnation,
-        })
-      ).fd;
-      const sBP2 = (
-        await p2.call<{ fd: number }>({
-          op: "adoptSocket",
-          kernelFd: sBKernel.kernelFd,
-          slotIncarnation: sBKernel.slotIncarnation,
-        })
-      ).fd;
+      const grantA = await p1.call<{
+        kernelFd: number;
+        descId: number;
+        slotIncarnation: number;
+      }>({ op: "kernelFdOf", fd: sA });
+      const grantB = await p1.call<{
+        kernelFd: number;
+        descId: number;
+        slotIncarnation: number;
+      }>({ op: "kernelFdOf", fd: sB });
 
       expect(
         (
@@ -700,9 +687,9 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       ).toBe(EACCES);
       expect(
         (
-          await p2.call<{ errno: number }>({
-            op: "send",
-            fd: sAP2,
+          await p1.call<{ errno: number }>({
+            op: "rawSend",
+            grant: grantA,
             data: enc.encode("no-router"),
             flags: 0,
           })
@@ -722,10 +709,28 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         (await p1.call<{ errno: number }>({ op: "recv", fd: sB, len: 16, flags: 0 })).errno,
       ).toBe(EACCES);
       expect(
-        (await p2.call<{ errno: number }>({ op: "recv", fd: sBP2, len: 16, flags: 0 })).errno,
+        (await p1.call<{ errno: number }>({ op: "rawRecv", grant: grantB, len: 16, flags: 0 }))
+          .errno,
       ).toBe(EACCES);
-      await p2.call({ op: "close", fd: sAP2 });
-      await p2.call({ op: "close", fd: sBP2 });
+
+      // Positive control on the same raw KernelSocketClient path: allowed directions still work.
+      const rawSent = await p1.call<{ errno: number; written: number }>({
+        op: "rawSend",
+        grant: grantB,
+        data: enc.encode("router-ok"),
+        flags: 0,
+      });
+      expect(rawSent.errno).toBe(SUCCESS);
+      expect(rawSent.written).toBe(9);
+      const rawGot = await p1.call<{ errno: number; read: number; data: Uint8Array }>({
+        op: "rawRecv",
+        grant: grantA,
+        len: 16,
+        flags: 0,
+      });
+      expect(rawGot.errno).toBe(SUCCESS);
+      expect(rawGot.read).toBe(9);
+      expect(dec.decode(rawGot.data)).toBe("router-ok");
       await p1.call({ op: "close", fd: sA });
       await p1.call({ op: "close", fd: sB });
 

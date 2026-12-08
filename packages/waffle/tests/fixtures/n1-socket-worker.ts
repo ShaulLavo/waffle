@@ -162,6 +162,26 @@ export type SocketWorkerCommandBody =
   | { readonly op: "efaultProbes"; readonly fd: number }
   | { readonly op: "kernelFdOf"; readonly fd: number }
   | { readonly op: "adoptSocket"; readonly kernelFd: number; readonly slotIncarnation: number }
+  | {
+      readonly op: "rawSend";
+      readonly grant: {
+        readonly kernelFd: number;
+        readonly descId: number;
+        readonly slotIncarnation: number;
+      };
+      readonly data: Uint8Array;
+      readonly flags: number;
+    }
+  | {
+      readonly op: "rawRecv";
+      readonly grant: {
+        readonly kernelFd: number;
+        readonly descId: number;
+        readonly slotIncarnation: number;
+      };
+      readonly len: number;
+      readonly flags: number;
+    }
   | { readonly op: "fsClose"; readonly fd: number }
   | { readonly op: "fsCycle"; readonly prefix: string; readonly count: number }
   | { readonly op: "fillFds"; readonly seedPath: string }
@@ -453,6 +473,17 @@ function fillProcessFds(e: WorkerEnv, seedPath: string): { readonly fds: number[
 
 function runFsFixtureCommand(e: WorkerEnv, cmd: SocketWorkerCommand): unknown {
   switch (cmd.op) {
+    case "kernelFdOf": {
+      const entry = e.wasi.descriptors.get(cmd.fd);
+      const handle = entry?.resource.kind === "socket" ? entry.resource.kernelHandle : undefined;
+      const binding =
+        handle !== undefined ? e.fs.descriptorControl.inspectHandle(handle) : undefined;
+      return {
+        kernelFd: binding?.kernelFd ?? -1,
+        descId: binding?.snapshot?.descId ?? 0,
+        slotIncarnation: binding?.snapshot?.slotIncarnation ?? 0,
+      };
+    }
     case "adoptSocket": {
       const handle = e.fs.adoptKernelFd(cmd.kernelFd, "socket", cmd.slotIncarnation);
       const stream = e.createStream(handle);
@@ -464,6 +495,15 @@ function runFsFixtureCommand(e: WorkerEnv, cmd: SocketWorkerCommand): unknown {
         rightsInheriting: 0n,
       });
       return { fd };
+    }
+    case "rawSend": {
+      const res = e.client.send(cmd.grant, cmd.data, cmd.flags);
+      return { errno: res.errno, written: res.count };
+    }
+    case "rawRecv": {
+      const buf = new Uint8Array(cmd.len);
+      const res = e.client.recv(cmd.grant, buf, cmd.flags);
+      return { errno: res.errno, read: res.count, data: buf.slice(0, res.count) };
     }
     case "fsClose":
       e.fs.client.closeFdSync(cmd.fd);
@@ -656,16 +696,6 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         setsockoptOob: e.net.setsockopt!(cmd.fd, 1, 2, oob, 4),
         sendOob: e.net.send!(cmd.fd, oob, 4, 0, SCRATCH_OUT),
         recvOob: e.net.recv!(cmd.fd, oob, 4, 0, SCRATCH_OUT),
-      };
-    }
-    case "kernelFdOf": {
-      const entry = e.wasi.descriptors.get(cmd.fd);
-      const handle = entry?.resource.kind === "socket" ? entry.resource.kernelHandle : undefined;
-      const binding =
-        handle !== undefined ? e.fs.descriptorControl.inspectHandle(handle) : undefined;
-      return {
-        kernelFd: binding?.kernelFd ?? -1,
-        slotIncarnation: binding?.snapshot?.slotIncarnation ?? 0,
       };
     }
     case "dispose": {
