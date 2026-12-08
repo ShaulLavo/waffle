@@ -28,11 +28,11 @@ if [[ ! -x "$sdk/bin/clang" || ! -f "$sdk/VERSION" ]]; then
 fi
 
 missing=()
-for tool in node mv setsid timeout; do
+for tool in node python3 setsid timeout; do
   command -v "$tool" >/dev/null || missing+=("$tool")
 done
 if ((${#missing[@]})); then
-  echo "build-wasi-libc.sh needs ${missing[*]} on PATH (Node.js, GNU coreutils mv/timeout, util-linux setsid)" >&2
+  echo "build-wasi-libc.sh needs ${missing[*]} on PATH (Node.js, Python 3, GNU coreutils timeout, util-linux setsid)" >&2
   exit 1
 fi
 

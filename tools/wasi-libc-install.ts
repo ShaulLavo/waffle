@@ -8,7 +8,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statfsSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -127,17 +126,23 @@ const SYSROOT_PREFIX = "sysroot/";
 const SYSROOT_ROOT = "sysroot";
 const ENV_STAGE_DIR = "WAFFLE_WASI_LIBC_STAGE_DIR";
 
-/** Linux `statfs.f_type` magics for local filesystems with native `renameat2(RENAME_NOREPLACE)`. */
-const LINUX_NOREPLACE_FS_MAGIC = {
-  EXT_SUPER: 0xef53,
-  TMPFS: 0x01021994,
-  BTRFS: 0x9123683e,
-  XFS: 0x58465342,
-  F2FS: 0xf2f52010,
-  OVERLAYFS: 0x794c7630,
-} as const;
-
-const SUPPORTED_LINUX_NOREPLACE_FS = new Set<number>(Object.values(LINUX_NOREPLACE_FS_MAGIC));
+/**
+ * Direct Linux `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)` helper.
+ * Never falls back to ordinary `rename(2)` or recursive copy on ENOSYS/EINVAL/ENOTSUP/EXDEV.
+ */
+const RENAMEAT2_NOREPLACE_PY = [
+  "import ctypes, errno, os, sys",
+  "libc = ctypes.CDLL(None, use_errno=True)",
+  "fn = libc.renameat2",
+  "fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]",
+  "fn.restype = ctypes.c_int",
+  "rc = fn(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 1)",
+  "if rc != 0:",
+  "    err = ctypes.get_errno()",
+  "    name = errno.errorcode.get(err, f'ERRNO_{err}')",
+  "    sys.stderr.write(f'{name}: {os.strerror(err)}\\n')",
+  "    sys.exit(1)",
+].join("\n");
 
 function lstatOrNull(path: string): ReturnType<typeof lstatSync> | undefined {
   try {
@@ -208,7 +213,6 @@ function assertProducerOutputContract(staging: string, pin: WasiLibcPin): void {
 
 export interface InstallWasiLibcOptions {
   readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>;
-  readonly statFsType?: (path: string) => number;
 }
 
 async function loadVerifiedTarballBytes(
@@ -266,46 +270,34 @@ function prepareStagingDirectory(
   return staging;
 }
 
-function assertAtomicNoReplaceFilesystem(
-  path: string,
-  statFsType: (target: string) => number,
-): number {
-  if (process.platform !== "linux") {
-    throw new Error(
-      `Atomic no-replace directory publish requires Linux RENAME_NOREPLACE (got ${process.platform})`,
-    );
-  }
-  const fsType = statFsType(path);
-  if (!SUPPORTED_LINUX_NOREPLACE_FS.has(fsType)) {
-    throw new Error(
-      `Destination filesystem 0x${fsType.toString(16)} is not verified to support atomic RENAME_NOREPLACE: ${path}`,
-    );
-  }
-  return fsType;
-}
-
 function publishDirectoryNoReplace(
   staging: string,
   destination: string,
-  statFsType: (target: string) => number,
+  env: NodeJS.ProcessEnv,
 ): void {
-  const parentFsType = assertAtomicNoReplaceFilesystem(dirname(destination), statFsType);
-  const stagingFsType = statFsType(staging);
-  assert.equal(
-    stagingFsType,
-    parentFsType,
-    `Staging and destination must share a filesystem: ${staging} -> ${destination}`,
-  );
+  if (process.platform !== "linux") {
+    throw new Error(
+      `Atomic no-replace directory publish requires Linux renameat2(RENAME_NOREPLACE) (got ${process.platform})`,
+    );
+  }
   try {
-    execFileSync("mv", ["-nT", staging, destination], { stdio: "pipe" });
+    execFileSync("python3", ["-I", "-c", RENAMEAT2_NOREPLACE_PY, staging, destination], {
+      env,
+      stdio: "pipe",
+    });
   } catch (error) {
-    if (lstatOrNull(staging) && lstatOrNull(destination)) {
+    const stderr =
+      error && typeof error === "object" && "stderr" in error
+        ? String((error as { stderr?: unknown }).stderr ?? "").trim()
+        : "";
+    if (/^(EEXIST|ENOTEMPTY)\b/.test(stderr)) {
       throw new Error(`Sysroot output path already exists: ${destination}`, { cause: error });
     }
-    throw error;
-  }
-  if (lstatOrNull(staging)) {
-    throw new Error(`Sysroot output path already exists: ${destination}`);
+    const detail = stderr || (error instanceof Error ? error.message : String(error));
+    throw new Error(
+      `Atomic renameat2(RENAME_NOREPLACE) failed for ${staging} -> ${destination}: ${detail}`,
+      { cause: error },
+    );
   }
 }
 
@@ -339,8 +331,6 @@ export async function installWasiLibcSysroot(
 
   const parent = dirname(output);
   mkdirSync(parent, { recursive: true });
-  const statFsType = options?.statFsType ?? ((target: string) => statfsSync(target).type);
-  assertAtomicNoReplaceFilesystem(parent, statFsType);
   const staging = prepareStagingDirectory(parent, basename(output), env);
   try {
     for (const [entryPath, payload] of files) {
@@ -363,7 +353,7 @@ export async function installWasiLibcSysroot(
       hasSysrootOutputs(staging, pin.target),
       `${pin.sysrootAsset}: extracted sysroot is missing required outputs`,
     );
-    publishDirectoryNoReplace(staging, output, statFsType);
+    publishDirectoryNoReplace(staging, output, env);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }

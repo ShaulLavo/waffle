@@ -162,13 +162,13 @@ toolingTest("standalone libc build confines compiler intermediates to owned TMPD
   }
 });
 
-for (const missing of [["node"], ["mv"], ["timeout"], ["node", "timeout"]])
+for (const missing of [["node"], ["python3"], ["timeout"], ["node", "timeout"]])
   toolingTest(`standalone libc build names missing ${missing.join(" and ")}`, async () => {
     const f = fixture();
     try {
-      // Only stubs, real mv/setsid/timeout, and what the script runs before its check.
+      // Only stubs, real python3/setsid/timeout, and what the script runs before its check.
       const bin = join(f.root, "bin");
-      for (const tool of ["dirname", "mv", "setsid", "timeout"])
+      for (const tool of ["dirname", "python3", "setsid", "timeout"])
         symlinkSync(Bun.which(tool)!, join(bin, tool));
       for (const tool of missing) rmSync(join(bin, tool));
       const child = Bun.spawn([Bun.which("bash")!].concat(f.command.slice(1)), {
@@ -531,24 +531,33 @@ toolingTest(
         expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
       }
 
-      // Unverified destination filesystem fails closed without publishing or leaving staging behind.
+      // Unavailable atomic renameat2(RENAME_NOREPLACE) (ENOSYS or EXDEV) on a normal filesystem
+      // must fail closed without falling back to plain rename/copy or leaving staging behind.
       const archivePath = join(f.root, "fs-check.tar.gz");
       writeFileSync(archivePath, tarball);
-      const nfsOut = join(f.root, "nfs-output");
-      await expect(
-        installWasiLibcSysroot(
-          waffleDir,
-          nfsOut,
-          {
+      for (const [code, message] of [
+        ["ENOSYS", "Function not implemented"],
+        ["EXDEV", "Invalid cross-device link"],
+      ] as const) {
+        const stubBin = join(f.root, `stub-bin-${code}`);
+        mkdirSync(stubBin, { recursive: true });
+        writeFileSync(
+          join(stubBin, "python3"),
+          `#!/usr/bin/env bash\nprintf '%s: %s\\n' ${JSON.stringify(code)} ${JSON.stringify(message)} >&2\nexit 1\n`,
+          { mode: 0o755 },
+        );
+        const failOut = join(f.root, `fail-output-${code}`);
+        await expect(
+          installWasiLibcSysroot(waffleDir, failOut, {
             ...process.env,
+            PATH: `${stubBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
             WASI_SDK_PATH: join(f.root, "sdk"),
             WAFFLE_WASI_LIBC_ARCHIVE: archivePath,
-          },
-          { statFsType: () => 0x6969 },
-        ),
-      ).rejects.toThrow(/not verified to support atomic RENAME_NOREPLACE/);
-      expect(existsSync(nfsOut)).toBe(false);
-      expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+          }),
+        ).rejects.toThrow(new RegExp(`Atomic renameat2\\(RENAME_NOREPLACE\\) failed.*${code}`));
+        expect(existsSync(failOut)).toBe(false);
+        expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+      }
     } finally {
       f.cleanup();
     }
