@@ -37,6 +37,7 @@ const dec = new TextDecoder();
 
 const WASI_EVENTTYPE_FD_READ = 1 as const;
 const WASI_POLL_FD_USERDATA = 1;
+const WASI_FDFLAG_NONBLOCK = 0x04;
 
 interface PollOneoffReply {
   readonly errno: number;
@@ -870,6 +871,18 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         data: enc.encode("survived-emfile"),
         flags: 0,
       });
+
+      // Make the listener nonblocking so a regression that loses the queued peer on EMFILE
+      // fails immediately with EAGAIN on the recovery accept4 instead of parking until timeout.
+      expect(
+        (
+          await p1.call<{ errno: number }>({
+            op: "wasiFdstatSetFlags",
+            fd: srv.fd,
+            fdflags: WASI_FDFLAG_NONBLOCK,
+          })
+        ).errno,
+      ).toBe(SUCCESS);
 
       const { fds: fillerFds } = await p1.call<{ fds: number[] }>({
         op: "fillFds",
