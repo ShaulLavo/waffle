@@ -1,7 +1,9 @@
 import { allocateSharedControl } from "../memory/control.ts";
 import {
   ArrayBufferConstructor,
+  atomicsAdd,
   atomicsLoad,
+  atomicsNotify,
   BigInt64ArrayConstructor,
   BigIntConstructor,
   isInstance,
@@ -645,10 +647,19 @@ export interface SignalTransport {
   readonly interrupt: ControlCells;
   readonly requestedSignal: ControlCells;
   readonly outcome: OutcomeWord;
+  /** Optional per-lane non-recycled park word (e.g. `NET_WORD_PARK`) woken on signal delivery. */
+  readonly park?: Int32Array;
   /** Per-row job-stop word (0 = running; else `(sig & 0x7f) | (token << 7)`). */
   readonly jobStop?: ControlCells;
   /** Per-row job-stop quiescence ack (0 = running; token = parked; -1 = native futex). */
   readonly jobStopAck?: ControlCells;
+}
+
+/** Advance and wake a per-lane Int32 park word (no-op if undefined). */
+export function wakeParkWord(park: Int32Array | undefined): void {
+  if (!park) return;
+  atomicsAdd(park, 0, 1);
+  atomicsNotify(park, 0);
 }
 
 /**
@@ -710,6 +721,7 @@ function publishWake(transport: SignalTransport, signal: number, localSignal = f
   }
   if (transport.jobStop) notifyIfShared(transport.jobStop);
   notifyIfShared(transport.interrupt);
+  wakeParkWord(transport.park);
 }
 function notifyIfShared(cell: ControlCells): void {
   const buffer = isInstance(cell, TaggedCells) ? cell.buffer : typedArrayBuffer(cell);
@@ -740,6 +752,7 @@ function requestStandaloneJobControl(
       publishWaitContEvent(transport.outcome);
       controlNotify(transport.jobStop, 0);
       controlNotify(transport.interrupt, 0);
+      wakeParkWord(transport.park);
     } else {
       clearWaitStopEvent(transport.outcome);
     }
@@ -766,6 +779,7 @@ function requestStandaloneJobControl(
     publishWaitStopEvent(transport.outcome, signal);
     controlNotify(transport.jobStop, 0);
     controlNotify(transport.interrupt, 0);
+    wakeParkWord(transport.park);
   }
   return { action: "stop", outcome: readOutcome(transport.outcome) };
 }

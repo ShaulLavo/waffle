@@ -107,6 +107,8 @@
         "tests/page-runner/framework-controls/installed.ts",
         "tests/network-{page,relay-page,control-page,signal-control,browser-service-worker,relay-browser-runner}.ts",
         "tests/network-listener-browser{,-runner}.ts",
+        // Kernel POSIX sockets browser scenarios (scripts/test-browser.ts). Its runner bundles the page.
+        "tests/n1-runtime-net-browser{,-runner}.ts",
         "tests/gpu-browser-qualification.ts",
         "tests/gpu-browser-runner.ts",
         // CI runs the libc file-mode fixture in each engine after test:libc builds it.

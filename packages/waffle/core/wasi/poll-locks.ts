@@ -1,5 +1,34 @@
+import {
+  arrayAppend,
+  descriptor,
+  Int32ArrayConstructor,
+  isInstance,
+  MapConstructor,
+  mapHas,
+  mapSet,
+  reflectApply,
+  typedArrayBuffer,
+  typedArrayByteOffset,
+  typedArrayLength,
+} from "../../proc/intrinsics/core.js";
 import { type ControlCells, controlLoad, controlWait } from "../control/cells.js";
-import { type DescriptorTable, type Resource } from "../descriptors.js";
+
+const arrayBufferByteLengthGetter = descriptor(ArrayBuffer.prototype, "byteLength")!.get!;
+
+function isSharedBackingBuffer(buffer: ArrayBufferLike): boolean {
+  try {
+    reflectApply(arrayBufferByteLengthGetter, buffer, []);
+    return false;
+  } catch {
+    return true;
+  }
+}
+import {
+  type DescriptorTable,
+  type Readiness,
+  type Resource,
+  type Stream,
+} from "../descriptors.js";
 import {
   F_GETLK,
   F_OFD_GETLK,
@@ -289,27 +318,38 @@ function fileReadableBytes(state: WasiState, handle: number): number {
   return offset >= size ? 0 : Number(size - offset);
 }
 
-function pollFdEvent(state: WasiState, sub: { userdata: bigint; type: number; fd: number }) {
+function pollFdEvent(
+  state: WasiState,
+  sub: { userdata: bigint; type: number; fd: number },
+  watched: Stream[],
+  watchedMap: Map<Stream, true>,
+) {
   const entry = state.descriptors.get(sub.fd);
   if (!entry) return { ...sub, error: EBADF, nbytes: 0n, flags: 0 };
   if (!(entry.rightsBase & RIGHT_POLL_FD_READWRITE))
     return { ...sub, error: ENOTCAPABLE, nbytes: 0n, flags: 0 };
   const resource = entry.resource;
-  const readiness =
-    resource.kind === "file" || resource.kind === "directory"
-      ? {
-          readable: true,
-          writable: true,
-          hangup: false,
-          nbytes:
-            resource.kind === "file" && sub.type === EVENTTYPE_FD_READ
-              ? fileReadableBytes(state, resource.handle)
-              : 0,
-        }
-      : resource.readiness();
+  let readiness: Readiness;
+  if (resource.kind === "file" || resource.kind === "directory") {
+    readiness = {
+      readable: true,
+      writable: true,
+      hangup: false,
+      nbytes:
+        resource.kind === "file" && sub.type === EVENTTYPE_FD_READ
+          ? fileReadableBytes(state, resource.handle)
+          : 0,
+    };
+  } else {
+    if (resource.unwatchReadiness && !mapHas(watchedMap, resource)) {
+      mapSet(watchedMap, resource, true);
+      arrayAppend(watched, resource);
+    }
+    readiness = resource.readiness();
+  }
   const hangup = pollHangup(resource.kind, sub.type, readiness);
-  if (!(sub.type === EVENTTYPE_FD_READ ? readiness.readable : readiness.writable) && !hangup)
-    return;
+  const readyDir = sub.type === EVENTTYPE_FD_READ ? readiness.readable : readiness.writable;
+  if (!readyDir && !hangup && !readiness.error) return;
   return {
     ...sub,
     error: readiness.error ?? SUCCESS,
@@ -323,25 +363,29 @@ function observePollNotifications(
   subscriptions: readonly { userdata: bigint; type: number; fd: number }[],
 ): { notification?: ControlCells; observed: number; mixedSources: boolean } {
   let notification: ControlCells | undefined;
+  let notificationBuffer: ArrayBufferLike | undefined;
+  let notificationOffset = 0;
   let observed = 0;
   let mixedSources = false;
   const observe = (word?: ControlCells) => {
-    if (
-      !word ||
-      typeof SharedArrayBuffer === "undefined" ||
-      !(word.buffer instanceof SharedArrayBuffer) ||
-      word.length !== 1
-    ) {
+    if (!word || !isInstance(word, Int32ArrayConstructor)) {
       mixedSources = true;
       return;
     }
+    const wordBuffer = typedArrayBuffer(word);
+    if (!isSharedBackingBuffer(wordBuffer) || typedArrayLength(word) !== 1) {
+      mixedSources = true;
+      return;
+    }
+    const wordOffset = typedArrayByteOffset(word);
     if (!notification) {
       notification = word;
+      notificationBuffer = wordBuffer;
+      notificationOffset = wordOffset;
       observed = controlLoad(word, 0);
       return;
     }
-    if (notification.buffer !== word.buffer || notification.byteOffset !== word.byteOffset)
-      mixedSources = true;
+    if (notificationBuffer !== wordBuffer || notificationOffset !== wordOffset) mixedSources = true;
   };
   for (const sub of subscriptions) {
     const resource = state.descriptors.get(sub.fd)?.resource;
@@ -355,6 +399,65 @@ function observePollNotifications(
   return { notification, observed, mixedSources };
 }
 
+type PollEvent = {
+  userdata: bigint;
+  type: number;
+  error: number;
+  nbytes: bigint;
+  flags: number;
+};
+
+type PollClock = { userdata: bigint; deadline: bigint; clock: SupportedClock };
+type PollSub = { userdata: bigint; type: number; fd: number };
+
+function runPollOneoffLoop(
+  state: WasiState,
+  clocks: readonly PollClock[],
+  subscriptions: readonly PollSub[],
+  ready: PollEvent[],
+  watched: Stream[],
+  watchedMap: Map<Stream, true>,
+): number {
+  for (;;) {
+    // Snapshot before checking readiness. A publisher racing the scan makes wait return
+    // not-equal instead of sleeping after its only notification has already happened.
+    const { notification, observed, mixedSources } = observePollNotifications(state, subscriptions);
+    state.opts.checkActive?.();
+    if (isInterruptPending(state.opts)) return EINTR;
+    let waitMs = Infinity;
+    for (const c of clocks) {
+      const remaining = c.deadline - nowNs(c.clock);
+      if (remaining <= 0n) {
+        ready.push({
+          userdata: c.userdata,
+          type: EVENTTYPE_CLOCK,
+          error: SUCCESS,
+          nbytes: 0n,
+          flags: 0,
+        });
+        continue;
+      }
+      waitMs = Math.min(waitMs, Number(remaining) / 1e6);
+    }
+    for (const sub of subscriptions) {
+      const event = pollFdEvent(state, sub, watched, watchedMap);
+      if (event) ready.push(event);
+    }
+    if (ready.length > 0) return SUCCESS;
+    state.opts.checkActive?.();
+    if (isInterruptPending(state.opts)) return EINTR;
+    // Advisory signal hints can repeat the same value after the readiness scan, losing
+    // a notify before wait. Bound rescans for those as well as independent sources.
+    if (mixedSources || state.opts.interruptPending) waitMs = Math.min(waitMs, 10);
+    if (notification) {
+      if (state.opts.wait) state.opts.wait(notification, observed, waitMs);
+      else controlWait(notification, 0, observed, waitMs);
+      continue;
+    }
+    state.opts.sleep(subscriptions.length > 0 ? Math.min(waitMs, 10) : waitMs);
+  }
+}
+
 export function pollOneoff(
   state: WasiState,
   inPtr: number,
@@ -365,10 +468,9 @@ export function pollOneoff(
   const view = state.memory.view();
   const memoryError = pollMemoryError(view.byteLength, inPtr, outPtr, nsubs, neventsPtr);
   if (memoryError) return memoryError;
-  type Event = { userdata: bigint; type: number; error: number; nbytes: bigint; flags: number };
-  const ready: Event[] = [];
-  const clocks: { userdata: bigint; deadline: bigint; clock: SupportedClock }[] = [];
-  const subscriptions: { userdata: bigint; type: number; fd: number }[] = [];
+  const ready: PollEvent[] = [];
+  const clocks: PollClock[] = [];
+  const subscriptions: PollSub[] = [];
   for (let i = 0; i < nsubs; i++) {
     const sub = inPtr + i * 48;
     const userdata = view.getBigUint64(sub, true);
@@ -386,40 +488,15 @@ export function pollOneoff(
       subscriptions.push({ userdata, type, fd: view.getUint32(sub + 16, true) });
     } else ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
   }
-  for (;;) {
-    // Snapshot before checking readiness. A publisher racing the scan makes wait return
-    // not-equal instead of sleeping after its only notification has already happened.
-    const { notification, observed, mixedSources } = observePollNotifications(state, subscriptions);
-    state.opts.checkActive?.();
-    if (isInterruptPending(state.opts)) return EINTR;
-    let waitMs = Infinity;
-    for (const c of clocks) {
-      const remaining = c.deadline - nowNs(c.clock);
-      if (remaining <= 0n)
-        ready.push({
-          userdata: c.userdata,
-          type: EVENTTYPE_CLOCK,
-          error: SUCCESS,
-          nbytes: 0n,
-          flags: 0,
-        });
-      else waitMs = Math.min(waitMs, Number(remaining) / 1e6);
-    }
-    for (const sub of subscriptions) {
-      const event = pollFdEvent(state, sub);
-      if (event) ready.push(event);
-    }
-    if (ready.length > 0) break;
-    state.opts.checkActive?.();
-    if (isInterruptPending(state.opts)) return EINTR;
-    // Advisory signal hints can repeat the same value after the readiness scan, losing
-    // a notify before wait. Bound rescans for those as well as independent sources.
-    if (mixedSources || state.opts.interruptPending) waitMs = Math.min(waitMs, 10);
-    if (notification) {
-      if (state.opts.wait) state.opts.wait(notification, observed, waitMs);
-      else controlWait(notification, 0, observed, waitMs);
-    } else state.opts.sleep(subscriptions.length > 0 ? Math.min(waitMs, 10) : waitMs);
+  const watched: Stream[] = [];
+  const watchedMap = new MapConstructor<Stream, true>();
+  let loopResult = SUCCESS;
+  try {
+    loopResult = runPollOneoffLoop(state, clocks, subscriptions, ready, watched, watchedMap);
+  } finally {
+    for (let i = 0; i < watched.length; i++) watched[i]!.unwatchReadiness?.();
   }
+  if (loopResult !== SUCCESS) return loopResult;
   // A service may have reentered or grown memory while waiting.
   const output = state.memory.view();
   ready.forEach((ev, i) => {

@@ -89,7 +89,6 @@ import type { RuntimeWorkerRequest } from "./worker.js";
 import type { RuntimeNetworkPathScope } from "./net/runtime.js";
 import type { FileHandle } from "../core/filesystem.js";
 import type { OperationDiagnostics } from "./operations/types.js";
-
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
 import { OwnerRoots, type HostSpawn } from "./process-broker/owner-roots.js";
 
@@ -229,6 +228,7 @@ export class BrowserProcessBroker {
         this.signals.handleOwnerNotice(directoryId, pids, fatalPids, signal),
       transportFor: (pid) => this.transport.get(pid),
       revokeFatal: (pid, directoryId) => this.signals.revokeAndWake(pid, directoryId),
+      socketLanes: () => this.images.socketLanes,
       report: (error) => this.report(error),
       dispose: () => this.dispose(),
     });
@@ -336,11 +336,12 @@ export class BrowserProcessBroker {
         terminalOutputs: this.terminalOutputs,
         admission: this.admission,
         commands: this.commands,
+        signals: this.signals,
         hostIdentity: this.hostIdentity,
       },
       {
         suspended: () => this.suspended,
-        processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
+        processOwnerImage: (t, fs, extra) => this.owners.image(t, fs, extra),
         retireProcessOwnerImage: (key) => {
           this.forkPrecommit.retirePending(key);
           this.owners.host.retireImage(key);

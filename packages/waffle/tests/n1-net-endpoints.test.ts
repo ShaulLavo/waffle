@@ -355,13 +355,13 @@ test("AF_UNIX backlog waiters: commit wake, re-listen increase/decrease, listene
     // Closing c2 while parked cancels waitingOnListener -> wakes c2 with ebadf & removes from listener!
     table.onLastFdClosed(c2.id);
     expect(wakes).toEqual(["c2:ebadf"]);
-    expect(c2.waitingOnListener).toBeUndefined();
+    expect(c2.waitingOnListenerCount()).toBe(0);
     expect(listener.backlogWaiterCount()).toBe(2);
 
     // Increasing backlog from 1 to 2 wakes exactly 1 eligible waiter (c3)!
     expect(table.listen(listener, 2)).toBe(0);
     expect(wakes).toEqual(["c2:ebadf", "c3:space"]);
-    expect(c3.waitingOnListener).toBeUndefined();
+    expect(c3.waitingOnListenerCount()).toBe(0);
     expect(listener.backlogWaiterCount()).toBe(1);
     expect(table.connectUnixAbstract(c3, "\0n1-waiters")).toEqual({ kind: "connected" });
     expect(listener.pendingCount()).toBe(2);
@@ -378,7 +378,7 @@ test("AF_UNIX backlog waiters: commit wake, re-listen increase/decrease, listene
     expect(listener.claimNextAccept(2)).toBeDefined();
     expect(listener.commitClaimedAccept(2)).toBe(true);
     expect(wakes).toEqual(["c2:ebadf", "c3:space", "c4:space"]);
-    expect(c4.waitingOnListener).toBeUndefined();
+    expect(c4.waitingOnListenerCount()).toBe(0);
     expect(listener.backlogWaiterCount()).toBe(0);
 
     // Park a new waiter and close listener -> wakes with "closed"!
@@ -389,7 +389,7 @@ test("AF_UNIX backlog waiters: commit wake, re-listen increase/decrease, listene
     c5.parkOnBacklogListener(full2.listener, (reason) => wakes.push(`c5:${reason}`));
     table.onLastFdClosed(listener.id);
     expect(wakes).toEqual(["c2:ebadf", "c3:space", "c4:space", "c5:closed"]);
-    expect(c5.waitingOnListener).toBeUndefined();
+    expect(c5.waitingOnListenerCount()).toBe(0);
     expect(listener.backlogWaiterCount()).toBe(0);
   });
 });

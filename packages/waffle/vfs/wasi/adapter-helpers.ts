@@ -481,11 +481,18 @@ function liveSnapshot(
   client: VfsGuestClient,
   fd: number,
   nodeKind: FileStat["kind"],
+  expectedIncarnation?: number,
 ): SlotCacheSnapshot | undefined {
   const status = client.readSlotStatus(fd);
-  return status === undefined || status === "closed"
-    ? undefined
-    : toSlotCacheSnapshot(status, nodeKind);
+  if (status === undefined || status === "closed") return undefined;
+  if (
+    expectedIncarnation !== undefined &&
+    expectedIncarnation !== 0 &&
+    status.slotIncarnation !== expectedIncarnation
+  ) {
+    return undefined;
+  }
+  return toSlotCacheSnapshot(status, nodeKind);
 }
 
 export function createVfsDescriptorControl(
@@ -496,15 +503,16 @@ export function createVfsDescriptorControl(
     handle: FileHandle,
     fd: number,
     nodeKind: FileStat["kind"],
+    expectedIncarnation?: number,
   ): KernelBinding => ({
     handle,
     kernelFd: fd,
-    snapshot: liveSnapshot(client, fd, nodeKind),
+    snapshot: liveSnapshot(client, fd, nodeKind, expectedIncarnation),
   });
   return {
     inspectHandle: (handle) => {
       const info = host.inspectOpenHandle(handle);
-      return info ? bindingFor(handle, info.fd, info.nodeKind) : undefined;
+      return info ? bindingFor(handle, info.fd, info.nodeKind, info.slotIncarnation) : undefined;
     },
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
@@ -562,6 +570,13 @@ export function createVfsDescriptorControl(
       if (!info) return "closed";
       const status = client.readSlotStatus(info.fd);
       if (status === undefined || status === "closed") return status;
+      if (
+        info.slotIncarnation !== undefined &&
+        info.slotIncarnation !== 0 &&
+        status.slotIncarnation !== info.slotIncarnation
+      ) {
+        return "closed";
+      }
       return toSlotCacheSnapshot(status, info.nodeKind);
     },
     pinSlot: (handle, requiredAccess = 0) => {

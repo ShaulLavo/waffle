@@ -33,6 +33,7 @@ import {
   SIGNAL_PENDING,
   signalMask,
   STOP_SIGNALS,
+  wakeParkWord,
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
@@ -159,22 +160,30 @@ function stopCandidates(
   return [callerRow].concat(ordered.filter((row) => row.pid !== callerRow.pid));
 }
 
-function safeWriteJobStop(row: DirectoryProcess, word: number): void {
+function wakeRootRowParks(root: OwnerRoot, pid: number): void {
+  const parks = root.imageParks?.get(pid);
+  if (!parks) return;
+  for (const park of parks) wakeParkWord(park);
+}
+
+function safeWriteJobStop(root: OwnerRoot, row: DirectoryProcess, word: number): void {
   if (!row.signals.jobStop) return;
   try {
     controlStore(row.signals.jobStop, 0, word);
     controlNotify(row.signals.jobStop, 0);
     controlNotify(row.signals.interrupt, 0);
+    wakeRootRowParks(root, row.pid);
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
   }
 }
 
-function safeNotifyHandled(row: DirectoryProcess, signal: number): void {
+function safeNotifyHandled(root: OwnerRoot, row: DirectoryProcess, signal: number): void {
   try {
     if (readOutcome(row.signals.outcome) !== null) return;
     controlCas(row.signals.interrupt, 0, 0, signal);
     controlNotify(row.signals.interrupt, 0);
+    wakeRootRowParks(root, row.pid);
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
   }
@@ -338,7 +347,7 @@ export function addLogicalMember(
   const active = store.logicalStops.get(logicalPid);
   if (!active) return;
   const target = row ?? tryLoadRow(root.directory, slot, pid);
-  if (target) safeWriteJobStop(target, encodeJobStop(active.signal, active.stopToken));
+  if (target) safeWriteJobStop(root, target, encodeJobStop(active.signal, active.stopToken));
 }
 
 /** Discharge `(pid, generation)` ONLY on positive physical-stop proof (`image-stopped`) or launch rollback. */
@@ -474,7 +483,7 @@ export function requestLogicalStop(
   store.logicalStops.set(logicalPid, record);
   store.pendingStops.add(logicalPid);
   const word = encodeJobStop(signal, record.stopToken);
-  for (let i = 0; i < allRows.length; i++) safeWriteJobStop(allRows[i]!, word);
+  for (let i = 0; i < allRows.length; i++) safeWriteJobStop(root, allRows[i]!, word);
   wakeDirectory(root.directory);
   reconcilePendingLogicalStops(root);
   return true;
@@ -504,21 +513,21 @@ export function cancelIncompleteCatchableStop(root: OwnerRoot, logicalPid: numbe
   store.logicalStops.delete(logicalPid);
   store.pendingStops.delete(logicalPid);
   const rows = directoryLogicalMembers(root.directory, logicalPid);
-  for (let i = 0; i < rows.length; i++) safeWriteJobStop(rows[i]!, 0);
+  for (let i = 0; i < rows.length; i++) safeWriteJobStop(root, rows[i]!, 0);
   const anchor = findRetainedAnchor(root.directory, logicalPid);
   safeUpdateAnchorOutcome(anchor, (outcome) => clearWaitStopEvent(outcome));
   wakeDirectory(root.directory);
   root.ttys.onProcessContinued(logicalPid, new Set());
 }
 
-function publishContinueFallback(members: readonly DirectoryProcess[]): boolean {
+function publishContinueFallback(root: OwnerRoot, members: readonly DirectoryProcess[]): boolean {
   const candidates = candidateRows(members);
   for (let i = 0; i < candidates.length; i++) {
     const candidate = candidates[i]!;
     const action = safePublishSignal(candidate, Signal.SIGCONT);
     if (!action) continue;
     if (action !== "handled") return false;
-    safeNotifyHandled(candidate, Signal.SIGCONT);
+    safeNotifyHandled(root, candidate, Signal.SIGCONT);
     return true;
   }
   return false;
@@ -552,9 +561,9 @@ function deliverLogicalContinue(
     if (action !== "handled") continue;
     handled = true;
     interruptedImageKeys.add(imageKey);
-    safeNotifyHandled(row, Signal.SIGCONT);
+    safeNotifyHandled(root, row, Signal.SIGCONT);
   }
-  if (!publishedToWaiter && publishContinueFallback(members)) handled = true;
+  if (!publishedToWaiter && publishContinueFallback(root, members)) handled = true;
 
   const store = root.jobControl;
   const existing = store.logicalStops.get(logicalPid);
@@ -562,7 +571,7 @@ function deliverLogicalContinue(
     const wasCompleted = existing.state === "stopped";
     store.logicalStops.delete(logicalPid);
     store.pendingStops.delete(logicalPid);
-    for (let i = 0; i < members.length; i++) safeWriteJobStop(members[i]!, 0);
+    for (let i = 0; i < members.length; i++) safeWriteJobStop(root, members[i]!, 0);
     const anchor = findRetainedAnchor(root.directory, logicalPid);
     safeUpdateAnchorOutcome(anchor, (outcome) => {
       if (wasCompleted) publishWaitContEvent(outcome);
@@ -604,7 +613,7 @@ export function deliverLogicalJobControlSignal(
       return { delivered: true, stopped: false, handled: false, pids };
     }
     if (action === "handled") {
-      safeNotifyHandled(targetRow, signal);
+      safeNotifyHandled(root, targetRow, signal);
       wakeDirectory(root.directory);
       return { delivered: true, stopped: false, handled: true, pids: [targetRow.pid] };
     }

@@ -8,6 +8,7 @@ import {
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
+import type { SocketLaneManager } from "./socket-lanes.js";
 import type { ForkPrecommitCache } from "./fork-precommit.js";
 import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import type {
@@ -102,6 +103,8 @@ export interface OwnerRootsHost {
   transportFor(pid: number): WorkerProcessTransport | undefined;
   /** Revoke host resources and wake waiters for a fatally signaled process. */
   revokeFatal(pid: number, directoryId: string): void;
+  /** Broker socket-lane manager for Phase 1 fork fence/resume synchronization (I7). */
+  socketLanes?(): Pick<SocketLaneManager, "fenceForkContext" | "resumeForkContext">;
   report(error: unknown): void;
   /** Tear the process layer down completely, as runtime disposal does. */
   dispose(): Promise<void>;
@@ -224,6 +227,14 @@ export class OwnerRoots {
       },
       launch: (payload) => this.receipts.receive(payload),
       signalNotice: (notice) => this.handleSignalNotice(notice),
+      fenceForkContext: (imageKey) =>
+        broker.socketLanes
+          ? broker.socketLanes().fenceForkContext(imageKey)
+          : options.currentSocketRouter?.()?.fenceForkContext(imageKey),
+      resumeForkContext: (imageKey, target) =>
+        broker.socketLanes
+          ? broker.socketLanes().resumeForkContext(imageKey, target)
+          : options.currentSocketRouter?.()?.resumeForkContext(imageKey, target),
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
       settlePorts: (key) => broker.settlePorts(key),
@@ -589,7 +600,11 @@ export class OwnerRoots {
   }
 
   /** A launched guest image of an adopted root's tree, or undefined once the owner faulted. */
-  image(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
+  image(
+    transport: WorkerProcessTransport,
+    filesystem: FilesystemIdentity,
+    extra?: { readonly parkLane?: SharedArrayBuffer; readonly onSettled?: () => void },
+  ) {
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root || this.failure !== undefined) return undefined;
     const rootData = root.transport.data as {
@@ -598,7 +613,14 @@ export class OwnerRoots {
     if (rootData?.ttyTable?.buffer) {
       this.broker.options.filesystem.setTtyTable?.(filesystem.pid, rootData.ttyTable.buffer);
     }
-    const registered = this.host.registerImage(root.key, transport, filesystem, "guest");
+    const registered = this.host.registerImage(
+      root.key,
+      transport,
+      filesystem,
+      "guest",
+      undefined,
+      extra,
+    );
     for (const resource of transport.resources) {
       if (isWorkerTtyDescriptorToken(resource) && resource.transferId !== undefined) {
         this.ttyTransferRoots.delete(resource.transferId);

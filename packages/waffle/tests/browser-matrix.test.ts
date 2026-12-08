@@ -20,6 +20,7 @@ const runners = [
   "browser-navigation",
   "network",
   "network-listener",
+  "n1-runtime-net",
   "threads-runtime",
   "link",
   "guest-watch",
@@ -638,7 +639,7 @@ test.concurrent("CI shards dispatch each command in the full browser matrix exac
     expect(run.commands.length).toBeGreaterThan(0);
     expect(new Set(run.commands).size).toBe(run.commands.length);
   }
-  expect(full.commands).toHaveLength(59);
+  expect(full.commands).toHaveLength(61);
   const processGroupsRunner = "tests/process-groups-browser-runner.ts";
   expect(full.commands.filter((command) => command.includes(processGroupsRunner))).toEqual([
     JSON.stringify([processGroupsRunner, "chromium", "firefox"]),
@@ -658,6 +659,11 @@ test.concurrent("CI shards dispatch each command in the full browser matrix exac
   expect(full.commands.filter((command) => command.includes(listenerRunner))).toEqual([
     JSON.stringify([listenerRunner, "chromium", "firefox"]),
     JSON.stringify([listenerRunner, "webkit"]),
+  ]);
+  const n1RuntimeNetRunner = "tests/n1-runtime-net-browser-runner.ts";
+  expect(full.commands.filter((command) => command.includes(n1RuntimeNetRunner))).toEqual([
+    JSON.stringify([n1RuntimeNetRunner, "chromium", "firefox"]),
+    JSON.stringify([n1RuntimeNetRunner, "webkit"]),
   ]);
   expect(runtime.commands.concat(reporter.commands).toSorted()).toEqual(full.commands.toSorted());
   expect(parallel.commands.concat(serial.commands).toSorted()).toEqual(full.commands.toSorted());

@@ -149,6 +149,7 @@ export type RuntimeFilesystem = Omit<
   | "rootIdentity"
   | "dispose"
   | "attachSocketScope"
+  | "socketKernelBridge"
   | "onLastFdClosed"
   | "onLastRefDrop"
   | "connectObserved"
@@ -979,6 +980,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         processOwnerWorker,
         memoryGroups: options.memoryGroups,
         assertProgramsCoherent: () => programCollection.assertCoherent(),
+        activateSocketRouter: async () => {
+          if (disposed) return undefined;
+          await runtime.network();
+          return networkOwner?.ensureSocketRouter();
+        },
+        currentSocketRouter: () => networkOwner?.currentSocketRouter(),
         launchCommand: (context, capabilities) =>
           ownLaunch(async () => {
             const { runCommand } = await import("./proc/command-runner.js");
@@ -1285,8 +1292,18 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         .then(({ createRuntimeNetwork }) =>
           disposed
             ? undefined
-            : createRuntimeNetwork(checkNetworkOwner, (guest, directory) =>
-                filesystem.attachSocketScope(guest, directory),
+            : createRuntimeNetwork(
+                checkNetworkOwner,
+                (guest, directory) => filesystem.attachSocketScope(guest, directory),
+                {
+                  fs: filesystem.socketKernelBridge(),
+                  allocatePinTable: (length) =>
+                    reservations.buffer("control", {
+                      kind: "fixed-buffer",
+                      length: bytes(length),
+                    }),
+                  releasePinTable: (buffer) => reservations.release("control", buffer),
+                },
               ),
         )
         .then((owner) => {
@@ -1348,7 +1365,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       const failures: unknown[] = [];
       const throwFailures = (errors = failures) => {
         if (errors.length === 1) throw errors[0];
-        if (errors.length > 1) throw new AggregateError(errors, "Runtime disposal failed");
+        if (errors.length > 1) {
+          throw new AggregateError(errors, "Runtime disposal failed");
+        }
       };
       const pendingStartup =
         filesystem.vfs.persistent &&

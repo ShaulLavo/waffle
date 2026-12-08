@@ -252,6 +252,7 @@ export class WorkerImage {
       const ports: Transferable[] = [published.filesystem.port];
       if (published.notifications) ports.push(published.notifications.port);
       if (published.network) ports.push(published.network.port);
+      if (published.socketLane) ports.push(published.socketLane.port);
       if (published.graphics) ports.push(published.graphics.port);
       if (published.processOwner) ports.push(published.processOwner.attachments);
       const bootstrap: RuntimeWorkerRequest | ObservedPreview1Bootstrap = operations

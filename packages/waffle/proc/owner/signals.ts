@@ -20,7 +20,9 @@ import {
   requestSignal,
   resetImageSignalsWithStop,
   terminateSignal,
+  wakeParkWord,
   type SignalRequestResult,
+  type SignalTransport,
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
@@ -32,6 +34,36 @@ import {
 } from "./stop.js";
 
 type DirectoryProcess = ReturnType<typeof directoryState>;
+
+/** Encode a 64-bit signal mask reply payload in little-endian wire order. */
+export function encodeSignalMaskReply(mask: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, mask, true);
+  return out;
+}
+
+/** Register an owner image's per-lane socket park word for timer-free owner signal wakes (I10). */
+export function addImagePark(root: OwnerRoot, pid: number, park: Int32Array): void {
+  const map = root.imageParks;
+  if (!map) return;
+  let set = map.get(pid);
+  if (!set) {
+    set = new Set();
+    map.set(pid, set);
+  }
+  set.add(park);
+}
+
+/** Unregister (and optionally wake) an image's park word prior to `image-settled` (I10/I13). */
+export function clearImagePark(image: OwnerImage, wake: boolean): void {
+  const park = image.park;
+  if (!park) return;
+  image.park = undefined;
+  const set = image.root.imageParks?.get(image.handle.pid);
+  set?.delete(park);
+  if (set && set.size === 0) image.root.imageParks?.delete(image.handle.pid);
+  if (wake) wakeParkWord(park);
+}
 
 export interface OwnerSignalTarget {
   readonly slot: number;
@@ -59,11 +91,39 @@ export interface ExecCommitOutcome {
 
 const fail = (errno: number, message: string) => new ProcessError(errno, message);
 
+function primaryPark(root: OwnerRoot, pid: number): Int32Array | undefined {
+  const parks = root.imageParks?.get(pid);
+  if (!parks || parks.size === 0) return undefined;
+  return parks.values().next().value;
+}
+
+function transportWithPark(
+  root: OwnerRoot,
+  target: DirectoryProcess,
+): { readonly transport: SignalTransport; readonly primary: Int32Array | undefined } {
+  const primary = primaryPark(root, target.pid);
+  return {
+    transport: primary ? { ...target.signals, park: primary } : target.signals,
+    primary,
+  };
+}
+
+function wakeRootParks(root: OwnerRoot, pid: number, skip?: Int32Array): void {
+  const parks = root.imageParks?.get(pid);
+  if (!parks) return;
+  for (const park of parks) {
+    if (park !== skip) wakeParkWord(park);
+  }
+}
+
 /** Sweep caller-fatal jobs in `root`, revoking pipe holds for any newly killed members. */
 function sweepRoot(root: OwnerRoot): number[] {
   const swept: number[] = [];
   settleDirectoryJobLifetimes(root.directory, swept);
-  for (const pid of swept) root.pipes.revoke(pid);
+  for (const pid of swept) {
+    root.pipes.revoke(pid);
+    wakeRootParks(root, pid);
+  }
   return swept;
 }
 
@@ -126,22 +186,31 @@ export interface LogicalGroupTarget {
 }
 
 function deliverOne(
+  root: OwnerRoot,
   target: DirectoryProcess,
   signal: number,
   collective: boolean,
   localSignal: boolean,
 ): SignalRequestResult | undefined {
+  const { transport, primary } = transportWithPark(root, target);
   try {
-    return requestSignal(target.signals, signal, localSignal);
+    const result = requestSignal(transport, signal, localSignal);
+    if (result.action === "default" || result.action === "handled") {
+      wakeRootParks(root, target.pid, primary);
+    }
+    return result;
   } catch (error) {
     if (!collective || !isCollectedProcess(error)) throw error;
     return undefined;
   }
 }
 
-function terminateMember(target: DirectoryProcess, signal: number): boolean {
+function terminateMember(root: OwnerRoot, target: DirectoryProcess, signal: number): boolean {
+  const { transport, primary } = transportWithPark(root, target);
   try {
-    return terminateSignal(target.signals, signal) || isFatalTarget(target, true);
+    const terminated = terminateSignal(transport, signal);
+    if (terminated) wakeRootParks(root, target.pid, primary);
+    return terminated || isFatalTarget(target, true);
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
     return false;
@@ -149,6 +218,7 @@ function terminateMember(target: DirectoryProcess, signal: number): boolean {
 }
 
 function terminateLogicalSiblings(
+  root: OwnerRoot,
   members: readonly DirectoryProcess[],
   primaryPid: number,
   signal: number,
@@ -157,7 +227,7 @@ function terminateLogicalSiblings(
 ): void {
   for (const member of members) {
     if (member.pid === primaryPid) continue;
-    if (!terminateMember(member, signal)) continue;
+    if (!terminateMember(root, member, signal)) continue;
     fatalSet.add(member.pid);
     if (!pids.includes(member.pid)) pids.push(member.pid);
   }
@@ -229,7 +299,7 @@ function deliverOwnerTargets(
       !collective &&
       target.processKind === "thread" &&
       hasLiveDirectoryLeader(root.directory, target.processIdentity.pid, target.pid);
-    const result = deliverOne(target, signal, collective, localSignal);
+    const result = deliverOne(root, target, signal, collective, localSignal);
     if (result && result.action !== "settled") delivered = true;
   }
   const postSwept = sweepRoot(root);
@@ -244,6 +314,7 @@ function deliverOwnerTargets(
 }
 
 function deliverLogicalTarget(
+  root: OwnerRoot,
   target: LogicalGroupTarget,
   signal: number,
   pids: number[],
@@ -253,12 +324,19 @@ function deliverLogicalTarget(
     target.members.filter((member) => member.pid !== target.primary.pid),
   );
   for (const candidate of candidates) {
-    const result = deliverOne(candidate, signal, true, false);
+    const result = deliverOne(root, candidate, signal, true, false);
     if (!result || result.action === "settled") continue;
     pids.push(candidate.pid);
     if (result.action === "default" && result.outcome?.kind === "signaled") {
       fatalSet.add(candidate.pid);
-      terminateLogicalSiblings(target.members, candidate.pid, result.outcome.code, pids, fatalSet);
+      terminateLogicalSiblings(
+        root,
+        target.members,
+        candidate.pid,
+        result.outcome.code,
+        pids,
+        fatalSet,
+      );
     }
     return true;
   }
@@ -339,7 +417,7 @@ export function deliverOwnerGroupTargets(
   const fatalSet = new Set<number>(preSwept);
   let delivered = false;
   for (const target of targets) {
-    if (deliverLogicalTarget(target, signal, pids, fatalSet)) delivered = true;
+    if (deliverLogicalTarget(root, target, signal, pids, fatalSet)) delivered = true;
   }
   const postSwept = sweepRoot(root);
   for (const target of targets)
@@ -499,14 +577,16 @@ export function serveExecCommit(
     if (preSwept.length) wakeDirectory(root.directory);
     return { ok: false, fatal: 0, errno: ProcessErrno.SRCH };
   }
+  const { transport, primary } = transportWithPark(root, state);
   const { fatal, stop } = resetImageSignalsWithStop(
     state.signals.signalState,
     state.signals.interrupt,
-    state.signals,
+    transport,
   );
   controlStore(state.execCommitted, 0, 1);
   if (state.signals.jobStopAck) controlStore(state.signals.jobStopAck, 0, 0);
   if (fatal) {
+    wakeRootParks(root, pid, primary);
     root.pipes.revoke(pid);
     sweepRoot(root);
     wakeDirectory(root.directory);
