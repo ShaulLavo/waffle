@@ -489,6 +489,7 @@ function forkBinaryModule(options: {
   readonly exportedMutableGlobalName?: string;
   readonly passiveData?: boolean;
   readonly passiveElementFlags?: 1 | 5;
+  readonly activeElementFuncIndices?: readonly number[];
   readonly includeTable?: boolean;
   readonly definedTypes?: readonly number[];
   readonly bodies?: readonly number[][];
@@ -506,6 +507,7 @@ function forkBinaryModule(options: {
     exportedMutableGlobalName,
     passiveData = false,
     passiveElementFlags,
+    activeElementFuncIndices,
     includeTable = false,
     definedTypes = [0],
     bodies = [wasmFunctionBody([], [])],
@@ -545,6 +547,13 @@ function forkBinaryModule(options: {
   let elementSection: number[] = [];
   if (passiveElementFlags === 1) elementSection = section(9, [1, 1, 0x00, 0]);
   else if (passiveElementFlags === 5) elementSection = section(9, [1, 5, 0x70, 0]);
+  else if (activeElementFuncIndices && activeElementFuncIndices.length > 0) {
+    const funcIds = activeElementFuncIndices.flatMap((idx) => integer(idx));
+    elementSection = section(
+      9,
+      [1, 0, 0x41, 0, 0x0b].concat(integer(activeElementFuncIndices.length), funcIds),
+    );
+  }
   const dataCountSection = passiveData ? section(12, [1]) : [];
   const dataSection = passiveData ? section(11, [1, 1, 1, 0x41]) : [];
   const nameSubsections: number[] = [];
@@ -2611,6 +2620,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
     assertValidAndReject(
       forkBinaryModule({
         includeTable: true,
+        activeElementFuncIndices: [4],
         definedTypes: [2, 2, 2],
         bodies: [
           cleanHelperBody,
