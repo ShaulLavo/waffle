@@ -22,6 +22,7 @@ import {
 import { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
 import { controlLoad, controlStore, controlCas } from "./control.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
+import type { ExecutableCwdContext } from "../vfs/types.js";
 import { claimOutcome, readOutcome } from "./outcome.js";
 import {
   reportProcessAdmission,
@@ -29,6 +30,7 @@ import {
   type ProcessAdmissionObserver,
 } from "./admission.js";
 import { pruneSupervisorFatalSignals, requestSignal } from "./signals.js";
+import type { ResolvedExecutable } from "./registry.js";
 import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
@@ -107,7 +109,11 @@ export interface WorkerProcessBrokerOptions {
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
-  ): Promise<unknown[]>;
+  ): Promise<{
+    readonly resources: unknown[];
+    readonly stagedCwd?: string | null;
+    readonly cwdContext?: ExecutableCwdContext;
+  }>;
   /** The exec committed: the staged successor may become visible. */
   publishExec?(transport: WorkerProcessTransport): void;
   /** Release what `stageExec` staged for an exec that did not commit. */
@@ -128,6 +134,10 @@ export interface SpawnReceipt {
   rollback(): Promise<void>;
   /** The child is registered: publish its kernel record. */
   registered(): void;
+  /** True when this receipt commits a `FORK_EXEC` (requires `preparedExecutable`, never falls back). */
+  readonly forkExec?: true;
+  /** Single-use prepared target from precommit `FORK_EXEC` resolution, if any. */
+  readonly preparedExecutable?: ResolvedExecutable;
   /** Link the universal one-shot finalizer to this receipt before any fallible/awaitable step. */
   installFinalizer?(finalizer: SpawnFinalizer): void;
   /** One-shot `STAMP_WITNESS` settlement (`1 -> 0` + `active - 1`). */
@@ -455,6 +465,20 @@ export class WorkerProcessBroker {
       this.admission = pending.catch((error) => this.report(error));
       return pending;
     }
+    if (message.operation === "fork-exec-resolve") {
+      if (
+        isSharedArrayBuffer(message.completion) &&
+        message.completion.byteLength === EXEC_COMPLETION_BYTES
+      ) {
+        publishExecCompletion(
+          message.completion,
+          -ProcessErrno.NOTSUP,
+          new ProcessError(ProcessErrno.NOTSUP, "fork-exec precommit requires browser broker"),
+        );
+      }
+      wakeWorkerProcess(message.transport);
+      return Promise.resolve();
+    }
     if (message.operation === "access" || message.operation === "access-cancel") {
       const sender = this.get(senderPid ?? message.transport.pid);
       let authenticated = false;
@@ -652,14 +676,25 @@ export class WorkerProcessBroker {
       // retiring only after the staged holds settle.
       release = supervisor.stageReplacement(transport.pid, staging.promise);
       this.execOwners.set(transport.pid, transport);
-      transport.resources = await this.options.stageExec(transport, sender, described, live);
+      const stagedExec = await this.options.stageExec(transport, sender, described, live);
+      transport.resources = stagedExec.resources;
       // A kill during the staging waits rolls the staged holds back through discardExec.
       if (!live()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
       codec = this.codec(transport);
       descriptors = new DescriptorTable();
       installWorkerBindings(transport, descriptors, codec);
+      const execRequest = {
+        executable: message.request.executable,
+        argv: message.request.argv,
+        env: message.request.env,
+        cwd: typeof stagedExec.stagedCwd === "string" ? stagedExec.stagedCwd : message.request.cwd,
+        fds: message.request.fds,
+        ...(message.request.exactDescriptors ? { exactDescriptors: true } : {}),
+        ...(stagedExec.stagedCwd === null ? { unresolvedCwd: true } : {}),
+        ...(stagedExec.cwdContext ? { cwdContext: stagedExec.cwdContext } : {}),
+      };
       supervisor.beginReplacement(transport.pid, {
-        request: message.request,
+        request: execRequest,
         descriptors,
         complete: (result, error) => this.completeExec(message, result, error),
         install: () => {
@@ -819,7 +854,12 @@ export class WorkerProcessBroker {
           foreground: state.jobForeground,
           jobLifetime: state.jobLifetime,
         },
-        { finalizer, confirmDirect: () => confirmWorkerProcessJob(transport) },
+        {
+          finalizer,
+          confirmDirect: () => confirmWorkerProcessJob(transport),
+          ...(receipt.forkExec ? { forkExec: true as const } : {}),
+          ...(receipt.preparedExecutable ? { preparedExecutable: receipt.preparedExecutable } : {}),
+        },
       );
     } catch (error) {
       return this.refuse(transport, receipt, error, reason, codec, finalizer);

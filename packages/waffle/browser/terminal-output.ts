@@ -413,6 +413,7 @@ export function attachTerminalOutput(
       else if (result !== -AGAIN) return done || result;
       if (done === total) return done;
       if (result > 0) continue;
+      options.checkActive();
       if (options.interrupted()) return done || -INTR;
       atomicsWait(state, H.wake, seen, SIGNAL_RESCAN_MS);
     }

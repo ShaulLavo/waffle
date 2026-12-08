@@ -189,7 +189,7 @@ test("grants deny the root, cross-root and forged targets, and validate current 
   expect(
     await Reflect.apply(grant.send, undefined, [{ pid: target.pid, rootPid: shell.root }, 15]),
   ).toBe("missing");
-  for (const signal of [0, 19, 32, 65])
+  for (const signal of [0, 32, 33, 65])
     await expect(grant.send(target.pid, signal)).rejects.toThrow(ProcessError);
   expect(other.supervisor.get(target.pid)?.result).toBeNull();
   expect(shell.supervisor.get(shell.root)?.result).toBeNull();

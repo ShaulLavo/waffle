@@ -98,6 +98,60 @@ function buildSignalFixture(
   };
 }
 
+export interface RawSocketWorkerClient {
+  readonly worker: Worker;
+  pendingCount(): number;
+  call<T = unknown>(cmd: SocketWorkerCommandBody): Promise<T>;
+}
+
+/** Launch `n1-socket-worker.ts` with an explicit `SocketWorkerInit` payload and return its RPC handle. */
+export async function launchSocketWorkerClient(
+  initMsg: SocketWorkerInit,
+): Promise<RawSocketWorkerClient> {
+  const worker = new Worker(WORKER_URL.href, { type: "module" });
+  const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+  const ready = Promise.withResolvers<void>();
+  let nextId = 1;
+  worker.onerror = (event: ErrorEvent) => {
+    const err = new Error(event.message || String(event.error ?? "worker error"));
+    ready.reject(err);
+    for (const entry of pending.values()) entry.reject(err);
+    pending.clear();
+  };
+  worker.onmessage = (event: MessageEvent) => {
+    const data = event.data as
+      | { type: "ready" }
+      | { type: "init-error"; error: string }
+      | { id: number; ok: boolean; result?: unknown; error?: string };
+    if ("type" in data) {
+      if (data.type === "ready") ready.resolve();
+      else ready.reject(new Error(data.error));
+      return;
+    }
+    const entry = pending.get(data.id);
+    if (!entry) return;
+    pending.delete(data.id);
+    if (data.ok) entry.resolve(data.result);
+    else entry.reject(new Error(data.error ?? "worker command failed"));
+  };
+  worker.postMessage(initMsg, [initMsg.filesystem.port, initMsg.socketLane.port]);
+  await ready.promise;
+  return {
+    worker,
+    pendingCount: () => pending.size,
+    call<T>(cmd: SocketWorkerCommandBody): Promise<T> {
+      const id = nextId++;
+      const deferred = Promise.withResolvers<T>();
+      pending.set(id, {
+        resolve: deferred.resolve as (value: unknown) => void,
+        reject: deferred.reject,
+      });
+      worker.postMessage({ ...cmd, id });
+      return deferred.promise;
+    },
+  };
+}
+
 export async function createNetHarness(opts?: {
   readonly wrapBridge?: (base: SocketKernelBridge) => SocketKernelBridge;
 }): Promise<NetTestHarness> {
@@ -133,57 +187,16 @@ export async function createNetHarness(opts?: {
     });
 
     const sigFixture = buildSignalFixture(park, wOpts);
-    const worker = new Worker(WORKER_URL.href, { type: "module" });
-    const pending = new Map<
-      number,
-      { resolve(value: unknown): void; reject(error: Error): void }
-    >();
-    const ready = Promise.withResolvers<void>();
-    let nextId = 1;
-    worker.onerror = (event: ErrorEvent) => {
-      const err = new Error(event.message || String(event.error ?? "worker error"));
-      ready.reject(err);
-      for (const entry of pending.values()) entry.reject(err);
-      pending.clear();
-    };
-    worker.onmessage = (event: MessageEvent) => {
-      const data = event.data as
-        | { type: "ready" }
-        | { type: "init-error"; error: string }
-        | { id: number; ok: boolean; result?: unknown; error?: string };
-      if ("type" in data) {
-        if (data.type === "ready") ready.resolve();
-        else ready.reject(new Error(data.error));
-        return;
-      }
-      const entry = pending.get(data.id);
-      if (!entry) return;
-      pending.delete(data.id);
-      if (data.ok) entry.resolve(data.result);
-      else entry.reject(new Error(data.error ?? "worker command failed"));
-    };
-    const initMsg: SocketWorkerInit = {
+    const { worker, call, pendingCount } = await launchSocketWorkerClient({
       type: "init",
       filesystem: fsConn,
       socketLane: { lane: laneSab, port: ch.port2 },
       ...(sigFixture ? { signals: sigFixture.init } : {}),
       ...(wOpts?.restartPolicy ? { restartPolicy: wOpts.restartPolicy } : {}),
       ...(wOpts?.memoryPages ? { memoryPages: wOpts.memoryPages } : {}),
-    };
-    worker.postMessage(initMsg, [fsConn.port, ch.port2]);
-    await ready.promise;
+    });
 
     let disposed = false;
-    const call = <T>(cmd: SocketWorkerCommandBody): Promise<T> => {
-      const id = nextId++;
-      const deferred = Promise.withResolvers<T>();
-      pending.set(id, {
-        resolve: deferred.resolve as (value: unknown) => void,
-        reject: deferred.reject,
-      });
-      worker.postMessage({ ...cmd, id });
-      return deferred.promise;
-    };
     const rig: SocketWorkerRig = {
       identity,
       laneSab,
@@ -195,7 +208,7 @@ export async function createNetHarness(opts?: {
         if (disposed) return;
         disposed = true;
         await attached.detach();
-        if (pending.size === 0) {
+        if (pendingCount() === 0) {
           try {
             await call({ op: "dispose" });
           } catch {

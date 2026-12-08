@@ -177,8 +177,6 @@ export class TtyDiscipline {
     const prevVmin = this.vmin;
     const prevVtime = this.vtime;
     const copy = cloneTermios(next);
-    // Pre-stop slices (2-4): VSUSP reports _POSIX_VDISABLE so ^Z stays an ordinary byte.
-    copy.cc[TermiosCC.VSUSP] = POSIX_VDISABLE;
     this.termios = copy;
     if (wasCanon !== this.isCanonical || prevVmin !== this.vmin || prevVtime !== this.vtime) {
       this._termiosEpoch++;
@@ -408,6 +406,7 @@ export class TtyDiscipline {
     if (b === POSIX_VDISABLE) return 0;
     if (b === this.termios.cc[TermiosCC.VINTR]) return Signal.SIGINT;
     if (b === this.termios.cc[TermiosCC.VQUIT]) return Signal.SIGQUIT;
+    if (b === this.termios.cc[TermiosCC.VSUSP]) return Signal.SIGTSTP;
     return 0;
   }
 

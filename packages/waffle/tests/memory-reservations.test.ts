@@ -834,11 +834,14 @@ for (const kind of ["fixed-buffer", "memory-group"] as const)
 test("F6 reservation measurement-pending API is removed without deleting lifecycle settlement", async () => {
   const reservations = await Bun.file(new URL("../memory/reservations.ts", import.meta.url)).text();
   const broker = await Bun.file(new URL("../browser/process-broker.ts", import.meta.url)).text();
+  const membership = await Bun.file(
+    new URL("../browser/process-broker/group-membership.ts", import.meta.url),
+  ).text();
   expect(reservations).not.toMatch(
     /\bremeasure\b|readonly measurementError:|measurement pending|settled\(\): Promise<void>/,
   );
   expect(broker).not.toContain("reservations.settled()");
-  expect(broker).toContain(".stopped()");
+  expect(membership).toContain(".stopped()");
   expect(new SharedMemoryLedger(unlimited).openRuntime(unlimited)).not.toHaveProperty("settled");
 });
 

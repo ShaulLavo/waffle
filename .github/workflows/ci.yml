@@ -1055,6 +1055,10 @@ jobs:
         env:
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
         run: node_modules/.bin/standards actionlint
+      - name: Check lint suppressions
+        env:
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: node_modules/.bin/standards suppressions
       - name: Code quality
         id: codequality
         continue-on-error: true

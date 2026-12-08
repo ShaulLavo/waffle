@@ -131,7 +131,11 @@ export async function accessAt(
   const target = await host.resolve(rawPath, { ...policy, allowMissingLeaf: false });
   if (target.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
   if (amode !== 0) {
-    checkInodeAccess(caller, target.inode, amode, target.mount.flags);
+    const effectiveFlags =
+      target.inode.kind === "device"
+        ? { ...target.mount.flags, readOnly: false }
+        : target.mount.flags;
+    checkInodeAccess(caller, target.inode, amode, effectiveFlags);
   }
   return { isDirectory: target.inode.kind === "directory" };
 }

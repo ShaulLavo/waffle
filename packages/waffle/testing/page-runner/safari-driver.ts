@@ -280,11 +280,13 @@ export type SafariHost = {
   readonly launch: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
   readonly timeout: (ms: number) => AbortSignal;
   readonly now: () => number;
+  readonly fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 };
 const processHost: SafariHost = {
   launch: (command, args, options) => spawn(command, args, options),
   timeout: (ms) => AbortSignal.timeout(ms),
   now: () => performance.now(),
+  fetch: (input, init) => fetch(input, init),
 };
 export type SafariDriverOptions = Partial<SafariHost> & {
   readonly inspectorReceipt?: string;
@@ -315,6 +317,7 @@ export class SafariDriver implements Driver {
       launch: options.launch ?? processHost.launch,
       timeout: options.timeout ?? processHost.timeout,
       now: options.now ?? processHost.now,
+      fetch: options.fetch ?? processHost.fetch,
     };
     this.inspectorReceipt =
       options.inspectorReceipt ?? process.env.WAFFLE_SAFARI_INSPECTOR_ENDPOINT;
@@ -564,7 +567,7 @@ export class SafariDriver implements Driver {
     let status: number | null = null;
     let errorCode: string | null = null;
     try {
-      const response = await fetch(this.base + path, {
+      const response = await this.host.fetch(this.base + path, {
         method,
         body: body === undefined ? undefined : JSON.stringify(body),
         headers: { "Content-Type": "application/json" },

@@ -30,9 +30,27 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "primitive",
   },
   {
+    file: "proc/signals.ts",
+    callee: "publishSignal",
+    enclosure: "requestStandaloneJobControl",
+    category: "primitive",
+  },
+  {
+    file: "proc/signals.ts",
+    callee: "publishSignal",
+    enclosure: "requestStandaloneJobControl",
+    category: "primitive",
+  },
+  {
     file: "proc/owner/signals.ts",
     callee: "requestSignal",
     enclosure: "deliverOne",
+    category: "owner-worker",
+  },
+  {
+    file: "proc/owner/stop.ts",
+    callee: "publishSignal",
+    enclosure: "safePublishSignal",
     category: "owner-worker",
   },
   {
@@ -48,7 +66,7 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "direct-SIGKILL",
   },
   {
-    file: "proc/process-retirement.ts",
+    file: "proc/supervisor/retirement.ts",
     callee: "requestSignal",
     enclosure: "publishKill",
     category: "direct-SIGKILL",
@@ -105,6 +123,30 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     file: "proc/abi.ts",
     callee: "requestSignal",
     enclosure: "signal",
+    category: "self-delivery-or-fallback",
+  },
+  {
+    file: "proc/abi.ts",
+    callee: "requestSignal",
+    enclosure: "jobControlSignal",
+    category: "self-delivery-or-fallback",
+  },
+  {
+    file: "proc/tty/client.ts",
+    callee: "publishSignal",
+    enclosure: "runOwnerTtyLaneBlocking",
+    category: "self-delivery-or-fallback",
+  },
+  {
+    file: "proc/abi.ts",
+    callee: "requestSignal",
+    enclosure: "jobControlSignal",
+    category: "self-delivery-or-fallback",
+  },
+  {
+    file: "proc/abi.ts",
+    callee: "requestSignal",
+    enclosure: "signalMask",
     category: "self-delivery-or-fallback",
   },
   {
@@ -198,6 +240,8 @@ test("every production signal publisher in packages/waffle is audited and classi
   const observed: ObservedCall[] = [];
   for (const relPath of productionFiles()) {
     const text = readFileSync(resolve(packageRoot, relPath), "utf8");
+    if (!text.includes("requestSignal") && !text.includes("publishSignal") && !text.includes("\\u"))
+      continue;
     const source = ts.createSourceFile(relPath, text, ts.ScriptTarget.ESNext, true);
     walkCalls(relPath, source, observed);
   }
@@ -226,7 +270,7 @@ test("every production signal publisher in packages/waffle is audited and classi
         call.signalArgText === "signal");
     expect(allowedArg, `${key(call)} passed ${call.signalArgText}`).toBe(true);
   }
-});
+}, 60_000);
 
 test("proc/index.ts and adapter/host.ts do not export raw publishSignal or requestSignal", () => {
   for (const entry of ["proc/index.ts", "adapter/host.ts"]) {

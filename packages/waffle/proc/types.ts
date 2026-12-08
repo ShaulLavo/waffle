@@ -7,6 +7,8 @@ import type { ControlCells } from "./control.js";
 import type { OutcomeWord } from "./outcome.js";
 import type { ResolvedCommand } from "./registry.js";
 import type { DescriptorTable } from "../core/descriptors.js";
+import type { StageFileAction } from "../vfs/kernel/process-table.js";
+import type { ExecutableCwdContext } from "../vfs/types.js";
 
 export const Signal = objectFreeze({
   SIGHUP: 1,
@@ -127,6 +129,18 @@ export function checkedProcessCwd(value: unknown): string {
     throw new ProcessError(ProcessErrno.INVAL, "invalid process cwd");
   return value;
 }
+/** Optional colon-delimited PATH string for bare-name executable lookup at the child's final cwd. */
+export function checkedSearchPath(value: unknown, executable: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.includes("\0") ||
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value) ||
+    executable.includes("/")
+  )
+    throw new ProcessError(ProcessErrno.INVAL, "invalid searchPath");
+  return value;
+}
 export interface SpawnRequest {
   processKind?: ProcessKind;
   executable: string;
@@ -138,6 +152,20 @@ export interface SpawnRequest {
   /** New jobs only; omission preserves independent foreground/background jobs. */
   jobLifetime?: JobLifetime;
   fds: DescriptorBinding[];
+  /** Snapshot all live parent descriptors in exact-table mode (POSIX spawn / exec). */
+  exactDescriptors?: boolean;
+  /** Ordered `posix_spawn` file actions staged in the filesystem kernel. */
+  fileActions?: readonly StageFileAction[];
+  /** Optional `POSIX_SPAWN_SETSIGMASK` override (64-bit unsigned signal set). */
+  signalMask?: bigint;
+  /** Optional `POSIX_SPAWN_SETSIGDEF` reset mask (64-bit unsigned signal set). */
+  signalDefault?: bigint;
+  /** Optional colon-delimited PATH string for bare-name lookup at the child's final cwd. */
+  searchPath?: string;
+  /** Host-only: retained kernel cwd has no resolvable pathname (for example, unlinked). */
+  unresolvedCwd?: boolean;
+  /** Host-only: live kernel process/context whose retained cwd resolves relative executable paths. */
+  cwdContext?: ExecutableCwdContext;
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
   /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */
@@ -146,10 +174,24 @@ export interface SpawnRequest {
   pgroup?: number;
   /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
   setsid?: boolean;
+  /** Host-only: attach this host-held PTY master as the child session's controlling terminal. */
+  hostTerminalMaster?: number;
+  /** Host-only: per-command program policy inherited by the child and its descendants. */
+  hostPrograms?: "byte-backed" | "guest";
 }
 export type ExecRequest = Omit<
   SpawnRequest,
-  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup" | "pgroup" | "setsid"
+  | "job"
+  | "jobLifetime"
+  | "worker"
+  | "processKind"
+  | "cgroup"
+  | "pgroup"
+  | "setsid"
+  | "fileActions"
+  | "signalMask"
+  | "signalDefault"
+  | "searchPath"
 >;
 /** Owned copy of the POSIX spawn attributes; threads share their process's membership. */
 export function checkedSpawnAttributes(
@@ -197,6 +239,8 @@ export interface SpawnReservation {
   interrupt?: ControlCells | SharedArrayBuffer;
   requestedSignal?: ControlCells | SharedArrayBuffer;
   signalState?: ControlCells | SharedArrayBuffer;
+  jobStop?: ControlCells | SharedArrayBuffer;
+  jobStopAck?: ControlCells | SharedArrayBuffer;
   outcome?: OutcomeWord | SharedArrayBuffer;
 }
 export interface AdmittedSpawnReservation extends SpawnReservation {
@@ -251,12 +295,30 @@ export interface ChildExitEvent {
   readonly job: number;
   readonly result: ProcessExit;
 }
+export interface ProcessWaitStateEvent {
+  readonly kind: "stopped" | "continued";
+  readonly code: number;
+}
+export type ProcessWaitResult = ProcessExit | ProcessWaitStateEvent;
+export const WaitFlag = {
+  UNTRACED: 2,
+  CONTINUED: 8,
+} as const;
+const WAIT_FLAGS_MASK = WaitFlag.UNTRACED | WaitFlag.CONTINUED;
+export function checkedWaitFlags(flags: number): number {
+  if (
+    !Number.isInteger(flags) ||
+    flags < 0 ||
+    flags > 0xffffffff ||
+    (flags & ~WAIT_FLAGS_MASK) !== 0
+  ) {
+    throw new ProcessError(ProcessErrno.INVAL, `invalid wait flags ${flags}`);
+  }
+  return flags;
+}
 export function checkedSignal(signal: number): ProcessSignal {
   if (!Number.isInteger(signal) || signal < 1 || signal > 64 || signal === 32 || signal === 33) {
     throw new ProcessError(ProcessErrno.INVAL, `invalid signal ${signal}`);
-  }
-  if (signal >= Signal.SIGSTOP && signal <= Signal.SIGTTOU) {
-    throw new ProcessError(ProcessErrno.NOTSUP, `stop signal ${signal} is not supported`);
   }
   return signal;
 }

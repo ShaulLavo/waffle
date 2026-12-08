@@ -4,7 +4,7 @@ import { allocateSharedControl, type SharedControlGrant } from "../../memory/con
 import { isInt32Array } from "../../proc/intrinsics/host.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
 import { bytes, type LaunchedTicket, type Ticket } from "../../memory/reservations.js";
-import { controlLoad, controlStore, TaggedCells, type ControlCells } from "../../proc/control.js";
+import { controlLoad, TaggedCells, type ControlCells } from "../../proc/control.js";
 import { directoryGroups, directoryProcesses, isCollectedProcess } from "../../proc/directory.js";
 import {
   admitProcessObservation,
@@ -37,10 +37,6 @@ import {
 } from "../../proc/worker-client.js";
 import { bindGraphicsLaunch, retainAllocationReceipts } from "../display/launch-retention.js";
 import type { GraphicsGrant } from "../display/protocol.js";
-import {
-  captureDescendantPreparation,
-  type RootDescendantPreparations,
-} from "../terminal/descendant-preparation.js";
 import { captureSignalPolicy, type CommandLaunch } from "./command-launch.js";
 import type { CommandScopes } from "./command-scopes.js";
 import type {
@@ -101,7 +97,6 @@ export class RootDirectories {
       readonly commands: CommandScopes;
       readonly commandLaunch: CommandLaunch;
       readonly terminalOutputs: TerminalOutputs;
-      readonly preparations: RootDescendantPreparations;
     },
     private readonly host: RootHost,
   ) {}
@@ -141,7 +136,6 @@ export class RootDirectories {
   confirm(pid: number): void {
     const transport = this.#roots.get(pid);
     if (!transport) return;
-    controlStore(workerProcessState(transport).confirmed, 0, 1);
     confirmWorkerProcessJob(transport);
   }
 
@@ -243,6 +237,8 @@ export class RootDirectories {
       outcome: outcomeWord(root.outcome),
       interrupt: rootControlWord(root.interrupt),
       requestedSignal: rootControlWord(root.requestedSignal),
+      jobStop: root.jobStop ? rootControlWord(root.jobStop) : undefined,
+      jobStopAck: root.jobStopAck ? rootControlWord(root.jobStopAck) : undefined,
       processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
     };
     const observation = admitProcessObservation(pid, reserved.outcome, root.observation);
@@ -411,9 +407,6 @@ export class RootDirectories {
       | undefined;
     try {
       const output = rootOutput(options);
-      // Capture fallible embedding getters before touching kernel state or publishing this root.
-      const prepare = options.prepareDescendant;
-      const descendant = prepare ? captureDescendantPreparation(prepare, transport) : undefined;
       const registry = data.pipeRegistry
         ? attachPipePublicationRegistry(data.pipeRegistry)
         : new PipePublicationRegistry({
@@ -461,7 +454,6 @@ export class RootDirectories {
       this.owners.terminalOutputs.register(state.pid, output);
       this.#registries.set(state.pid, registry);
       this.#ttyTables.set(state.pid, ttyTable);
-      if (descendant) this.owners.preparations.registerRoot(state.pid, descendant);
       this.#rootAdmissions.set(state.pid, ticket);
       this.#rootTickets.set(state.pid, ticket.launched());
       if (guestControls) this.#rootGrants.set(state.pid, ticket.control);

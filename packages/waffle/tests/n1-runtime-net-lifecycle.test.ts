@@ -53,7 +53,12 @@ import {
   type ReservationAllocator,
 } from "../memory/reservations.js";
 import { controlStore } from "../proc/control.js";
-import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/lane.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerRequestLane,
+} from "../proc/owner/lane.js";
+import { writeOwnerForkReserveFixed } from "../proc/owner/request-codec.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -72,7 +77,11 @@ import { createRuntime, type Runtime } from "../runtime.js";
 import { createIdentityAllocator, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { fakeKernelLane } from "./fixtures/authority-lane.js";
-import { createNetHarness, startLoopbackListener } from "./fixtures/n1-socket-harness.js";
+import {
+  createNetHarness,
+  launchSocketWorkerClient,
+  startLoopbackListener,
+} from "./fixtures/n1-socket-harness.js";
 import {
   buildNetParentSpawnEchoWasm,
   buildNetTcpLoopbackWasm,
@@ -950,6 +959,7 @@ test("I7 failed forkEnterChild resumes the parent socket lane instead of leaving
       pid: rootTransport.pid,
       generation: rootTransport.generation,
       vfsPid: w.identity.pid,
+      vfsLaneId: 999_999,
       caller: ROOT_CALLER,
       lane: reqArea.lane,
       body: reqArea.body,
@@ -964,8 +974,16 @@ test("I7 failed forkEnterChild resumes the parent socket lane instead of leaving
     });
     expect(pair.errno).toBe(SUCCESS);
 
-    // Real fs-kernel rejects forkEnterChild for a nonexistent parentLaneId while the parent stays live.
-    await expect(service.enterForkChild(imageKey, 999_999, 200, 200)).rejects.toThrow();
+    // FORK_RESERVE hits real fs-kernel forkEnterChild with nonexistent parentLaneId while parent stays live.
+    const ownerLane = new OwnerRequestLane(reqArea, doorbell);
+    const reserveId = ownerLane.publishFixed(writeOwnerForkReserveFixed(ownerLane.scratch), false);
+    const deadline = performance.now() + 5_000;
+    let reply: number | undefined;
+    while ((reply = ownerLane.result(reserveId)) === undefined) {
+      if (performance.now() > deadline) throw new Error("FORK_RESERVE reply timed out");
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    expect(reply).toBeLessThan(0);
     expect(fenceCount).toBe(1);
     expect(resumeTargets).toEqual([{ kind: "parent" }]);
 
@@ -1097,14 +1115,9 @@ test("I10 pre-published NET_WORD_CANCEL prevents side effects across send, conne
     slotTable: identity.slotTable!,
     lane: laneSab,
     port: ch.port1,
-    connect: () => {
+    connect: async () => {
       outboundCalls++;
-      return {
-        write: () => 0,
-        consumed: () => {},
-        shutdown: () => {},
-        close: () => {},
-      };
+      throw new Error("unexpected outbound connect");
     },
   });
 
@@ -1266,46 +1279,17 @@ test("SocketLaneManager activation failure publishes terminal NET_WORD_CLOSED so
   const fakeTransport = { resources: [] } as unknown as Parameters<SocketLaneManager["prepare"]>[1];
   const hold = mgr.prepare(fakeLaunch, fakeTransport, identity)!;
 
-  const worker = new Worker(new URL("./fixtures/n1-socket-worker.ts", import.meta.url).href, {
-    type: "module",
+  const raw = await launchSocketWorkerClient({
+    type: "init",
+    filesystem: fsConn,
+    socketLane: hold.connection,
   });
-  const pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
-  const ready = Promise.withResolvers<void>();
-  let nextId = 1;
-  worker.onmessage = (event: MessageEvent) => {
-    const data = event.data as
-      | { type: "ready" }
-      | { type: "init-error"; error: string }
-      | { id: number; ok: boolean; result?: unknown; error?: string };
-    if ("type" in data) {
-      if (data.type === "ready") ready.resolve();
-      else ready.reject(new Error(data.error));
-      return;
-    }
-    const entry = pending.get(data.id);
-    if (!entry) return;
-    pending.delete(data.id);
-    if (data.ok) entry.resolve(data.result);
-    else entry.reject(new Error(data.error ?? "worker command failed"));
-  };
-  const call = <T>(cmd: Record<string, unknown>): Promise<T> => {
-    const id = nextId++;
-    const d = Promise.withResolvers<T>();
-    pending.set(id, { resolve: (v) => d.resolve(v as T), reject: d.reject });
-    worker.postMessage({ ...cmd, id });
-    return d.promise;
-  };
 
   try {
-    worker.postMessage({ type: "init", filesystem: fsConn, socketLane: hold.connection }, [
-      fsConn.port,
-      hold.guestPort,
-    ]);
-    await ready.promise;
     mgr.publish(hold, false, identity.pid, identity, 505, undefined);
 
     // 1. Guest parks in waitReply BEFORE router activation fails -> must wake with ENOBUFS!
-    const firstReq = call<{ errno: number }>({
+    const firstReq = raw.call<{ errno: number }>({
       op: "socket",
       domain: NET_DOMAIN_INET4,
       type: NET_TYPE_STREAM,
@@ -1317,7 +1301,7 @@ test("SocketLaneManager activation failure publishes terminal NET_WORD_CLOSED so
     expect(reported.length).toBe(1);
 
     // 2. Subsequent guest call AFTER activation failure fails immediately without blocking!
-    const secondReq = await call<{ errno: number }>({
+    const secondReq = await raw.call<{ errno: number }>({
       op: "socket",
       domain: NET_DOMAIN_INET4,
       type: NET_TYPE_STREAM,
@@ -1326,7 +1310,7 @@ test("SocketLaneManager activation failure publishes terminal NET_WORD_CLOSED so
     expect(secondReq.errno).toBe(ENOBUFS);
   } finally {
     await mgr.detach(hold);
-    worker.terminate();
+    raw.worker.terminate();
     mgr.settleGuest(hold, true);
     await h.fs.quiesce(identity);
     await h.fs.reap(identity);

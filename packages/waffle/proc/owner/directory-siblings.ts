@@ -9,16 +9,17 @@ import { readOutcome, readOutcomeLocalSignal, type OutcomeWord } from "../outcom
 import { terminateSignal } from "../signals.js";
 import type { ProcessKind } from "../types.js";
 
-/** True when a distinct `"process"` leader for `logicalPid` still has no terminal outcome. */
+/** True when another live logical member (optionally restricted to `"process"` leaders) exists. */
 export function hasLiveDirectoryLeader(
   directory: SharedArrayBuffer,
   logicalPid: number,
   excludePid: number,
+  onlyLeader = true,
 ): boolean {
   const members = directoryLogicalMembers(directory, logicalPid);
   for (let index = 0; index < members.length; index++) {
     const member = members[index]!;
-    if (member.pid === excludePid || member.processKind !== "process") continue;
+    if (member.pid === excludePid || (onlyLeader && member.processKind !== "process")) continue;
     try {
       if (readOutcome(member.signals.outcome) === null) return true;
     } catch (error) {

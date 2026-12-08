@@ -13,7 +13,6 @@ import {
   typedArraySubarray,
   Uint8ArrayConstructor,
 } from "../../proc/intrinsics.ts";
-import { assertTerminalWaitAllowed } from "../../proc/terminal-turn.js";
 import {
   NET_LANE_HEADER_BYTES,
   NET_LANE_PAYLOAD_BYTES,
@@ -592,7 +591,6 @@ export class KernelSocketClient {
         this.post({ type: "cancel", seq });
         if (atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE) break;
       }
-      assertTerminalWaitAllowed();
       atomicsWait(this.park, 0, parkSeq);
     }
     const reply: RawReply = {

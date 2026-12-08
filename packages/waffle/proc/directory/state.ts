@@ -14,11 +14,15 @@ import {
   IMAGE_ADMISSION,
   PROCESS_PGID,
   PROCESS_EXEC_COMMITTED,
+  STAMP_WITNESS,
+  PROCESS_JOB_STOP,
+  PROCESS_JOB_STOP_ACK,
   PROCESS_WORDS,
   JOB_WORDS,
   directoryCapacity,
   directoryRow as row,
   wakeDirectory,
+  type DirectoryStampUnit,
 } from "./admission.js";
 import { OutcomeCell, readOutcome } from "../outcome.js";
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts";
@@ -188,6 +192,18 @@ export function directoryJobs(directory: SharedArrayBuffer): number[] {
   return liveSlots(directory, true);
 }
 
+/** Published process rows whose row-backed `STAMP_WITNESS` is still armed (`1`). */
+export function armedDirectoryStampUnits(directory: SharedArrayBuffer): DirectoryStampUnit[] {
+  const table = slotTable(directory, false);
+  const units: DirectoryStampUnit[] = [];
+  for (let slot = 0; slot < table.used; slot++) {
+    const pid = identityOf(slotToken(table, slot));
+    if (!pid || slotWord(table, slot, STAMP_WITNESS, pid) !== 1) continue;
+    arrayAppend(units, { directory, slot, pid });
+  }
+  return units;
+}
+
 /** Slots whose row holds a live identity. */
 function liveSlots(directory: SharedArrayBuffer, job: boolean): number[] {
   const table = slotTable(directory, job);
@@ -288,6 +304,8 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
         liveCells(raw, pid, 79, START_DIAGNOSTIC_WORDS),
       ),
       signalState: liveCells(raw, pid, 6, 65),
+      jobStop: liveCells(raw, pid, PROCESS_JOB_STOP),
+      jobStopAck: liveCells(raw, pid, PROCESS_JOB_STOP_ACK),
     } satisfies SignalTransport,
     wake: new Int32ArrayConstructor(handle.directory, 4, 1),
   };

@@ -26,6 +26,7 @@ export function linkedWorkerHooks(): Pick<
         wasi: context.wasi,
         coreImports: imports,
         checkActive: context.checkActive,
+        enterGuest: context.enterGuest,
         bindMemory: context.bindMemory,
       });
       try {

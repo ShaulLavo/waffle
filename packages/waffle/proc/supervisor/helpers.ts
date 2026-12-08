@@ -6,25 +6,43 @@ import {
   descriptorKernelFd,
   type Descriptor,
 } from "../../core/descriptors.js";
-import { controlLoad, TaggedCells, type ControlCells } from "../control.js";
+import {
+  controlLoad,
+  controlNotify,
+  controlStore,
+  TaggedCells,
+  type ControlCells,
+} from "../control.js";
 import { directoryState, type DirectoryHandle } from "../directory.js";
 import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
-import type { ProcessRetirementOptions } from "../process-retirement.js";
-import type { ExecutableRegistry, ResolvedExecutable } from "../registry.js";
+import { outcomeWord, publishWaitStopEvent } from "../outcome.js";
+import type { ProcessRetirementOptions } from "./retirement.js";
+import type { CommandPrograms, ExecutableRegistry, ResolvedExecutable } from "../registry.js";
+import {
+  createSignalState,
+  encodeJobStop,
+  initializeSpawnSignals,
+  resetImageSignalsWithStop,
+  signalMask,
+} from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
   ProcessErrno,
   ProcessError,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSearchPath,
+  snapshotLogicalProcessIdentity,
   snapshotSpawnWorker,
   type CommandProcessContext,
   type DescriptorBinding,
   type JobLifetime,
+  type LogicalProcessIdentity,
   type ProcessContext,
   type ProcessExit,
   type ProcessHandle,
+  type ProcessKind,
   type SharedJobIdentity,
   type SpawnRequest,
   type SpawnReservation,
@@ -64,7 +82,7 @@ export interface RootProcessOptions extends SpawnReservation {
   foreground?: boolean;
 }
 
-export function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
+function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
   const word =
     source instanceof TaggedCells || isInt32Array(source)
       ? source
@@ -74,14 +92,46 @@ export function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCe
   return word;
 }
 
-export function validFd(fd: number): boolean {
+function validFd(fd: number): boolean {
   return Number.isInteger(fd) && fd >= 0 && fd <= MAX_DESCRIPTOR;
+}
+
+export function resolveSpawnCommandPrograms(
+  parent: ProcessRecord | undefined,
+  parentPid: number,
+  rootPid: number | undefined,
+  request: SpawnRequest,
+  rootPrograms: ((rootPid: number | undefined) => CommandPrograms | undefined) | undefined,
+): CommandPrograms | undefined {
+  const inherited = parent && parent.pid !== rootPid ? parent.commandPrograms : undefined;
+  return (
+    inherited ??
+    (!parent || parentPid === rootPid ? request.hostPrograms : undefined) ??
+    rootPrograms?.(rootPid)
+  );
+}
+
+export function spawnIdentity(
+  pid: number,
+  kind: ProcessKind,
+  parent: ProcessRecord | undefined,
+  captured: LogicalProcessIdentity | undefined,
+): LogicalProcessIdentity {
+  const pair =
+    captured ??
+    snapshotLogicalProcessIdentity(
+      kind === "thread" ? parent!.processIdentity : { pid, parentPid: parent!.processIdentity.pid },
+    );
+  if (kind === "process" && pair.pid !== pid)
+    throw new ProcessError(ProcessErrno.INVAL, "process leader must own its execution identity");
+  return pair;
 }
 
 export function snapshot(
   spec: SpawnRequest,
   selection: Pick<SpawnRequest, "job" | "jobLifetime">,
 ): Readonly<SpawnRequest> {
+  const searchPath = checkedSearchPath(spec.searchPath, spec.executable);
   // Own all mutable request data before returning to the guest's synchronous spawn call.
   return {
     executable: spec.executable,
@@ -92,6 +142,13 @@ export function snapshot(
     job: selection.job,
     ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
     fds: spec.fds.map((binding) => ({ ...binding })),
+    ...(spec.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(spec.signalMask === undefined ? {} : { signalMask: spec.signalMask }),
+    ...(spec.signalDefault === undefined ? {} : { signalDefault: spec.signalDefault }),
+    ...(searchPath === undefined ? {} : { searchPath }),
+    ...(spec.unresolvedCwd ? { unresolvedCwd: true } : {}),
+    ...(spec.cwdContext === undefined ? {} : { cwdContext: { ...spec.cwdContext } }),
+    ...(spec.hostPrograms === undefined ? {} : { hostPrograms: spec.hostPrograms }),
     ...snapshotSpawnWorker(spec.worker),
   };
 }
@@ -101,6 +158,46 @@ export function checkInheritedDescriptor(table: DescriptorTable, fd: number): vo
   if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
   if (source.resource.kind === "socket" && descriptorKernelFd(source) === undefined)
     throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
+}
+
+export function validateSpawnFdBindings(
+  fds: readonly DescriptorBinding[],
+  parentDescriptors: DescriptorTable,
+): void {
+  const bindings = new Set<number>();
+  for (const binding of fds) {
+    if (!validFd(binding.child) || !validFd(binding.parent) || bindings.has(binding.child)) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid or duplicate descriptor binding");
+    }
+    checkInheritedDescriptor(parentDescriptors, binding.parent);
+    bindings.add(binding.child);
+  }
+}
+
+export function prepareReservedControls(
+  reservation: SpawnReservation,
+  spec: SpawnRequest,
+  admitted: boolean,
+  parent: ProcessRecord | undefined,
+) {
+  const { interrupt, requestedSignal, jobStop, jobStopAck } = allocateRecordSignals(reservation);
+  const outcome = outcomeWord(reservation.outcome);
+  const signalState = createSignalState(reservation.signalState);
+  // An admitted child's cells were initialized and published by its directory owner, and
+  // may already hold a delivery: adoption takes them unchanged.
+  if (!admitted) {
+    initializeSpawnSignals(
+      signalState,
+      parent ? signalMask(parent.signalState) : 0n,
+      {
+        inheritIgnored: spec.exactDescriptors === true,
+        signalMask: spec.signalMask,
+        signalDefault: spec.signalDefault,
+      },
+      parent?.signalState,
+    );
+  }
+  return { interrupt, requestedSignal, jobStop, jobStopAck, outcome, signalState };
 }
 
 function descriptorForProcess(
@@ -233,6 +330,8 @@ export function admitPresetRecordInto(
     interrupt: state.signals.interrupt,
     requestedSignal: state.signals.requestedSignal,
     signalState: state.signals.signalState,
+    ...(state.signals.jobStop ? { jobStop: state.signals.jobStop } : {}),
+    ...(state.signals.jobStopAck ? { jobStopAck: state.signals.jobStopAck } : {}),
     outcome: state.signals.outcome,
     observation,
     nativeReturn: captureNativeReturn(observation),
@@ -252,4 +351,61 @@ export function admitPresetRecordInto(
     throw error;
   }
   return { record, state };
+}
+
+/** Standalone non-owner exec signal reset; applies any unblocked pending default stop locally. */
+export function commitStandaloneExecSignals(record: ProcessRecord): number {
+  const { fatal, stop } = resetImageSignalsWithStop(record.signalState, record.interrupt, record);
+  if (!fatal && stop) {
+    if (record.jobStop) {
+      controlStore(record.jobStop, 0, encodeJobStop(stop, 1));
+      controlNotify(record.jobStop, 0);
+    }
+    publishWaitStopEvent(record.outcome, stop);
+  }
+  return fatal;
+}
+
+/** Allocate the shared/local signal transport words for one supervisor process record. */
+export function allocateRecordSignals(
+  source: Pick<SpawnReservation, "interrupt" | "requestedSignal" | "jobStop" | "jobStopAck">,
+) {
+  return {
+    interrupt: signalWord(source.interrupt),
+    requestedSignal: signalWord(source.requestedSignal),
+    jobStop: signalWord(source.jobStop),
+    jobStopAck: signalWord(source.jobStopAck),
+  };
+}
+
+/** Build the ProcessRecord inserted by `ProcessSupervisor.createRoot`. */
+export function buildRootRecord(
+  pid: number,
+  jobId: number,
+  cwd: string,
+  options: RootProcessOptions,
+  signals: ReturnType<typeof allocateRecordSignals> & {
+    readonly signalState: ControlCells;
+    readonly outcome: ReturnType<typeof import("../outcome.js").outcomeWord>;
+  },
+  observation: ProcessRecord["observation"],
+): ProcessRecord {
+  return {
+    pid,
+    parentPid: 0,
+    processKind: "process",
+    processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
+    job: jobId,
+    cgroup: undefined,
+    image: createProcessImage(1, cwd, options.descriptors ?? new DescriptorTable(), null),
+    ...signals,
+    observation,
+    state: "running",
+    result: null,
+    jobSafe: false,
+    signal: 0,
+    revoked: false,
+    revocations: new Set(),
+    waiters: new Set(),
+  };
 }

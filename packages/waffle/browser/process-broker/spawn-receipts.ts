@@ -24,6 +24,7 @@ import {
   type PipeReservation,
 } from "../../proc/pipes.js";
 import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
+import type { ResolvedExecutable } from "../../proc/registry.js";
 import { describeStartError } from "../../proc/start-diagnostic.js";
 import { startFailure } from "../../proc/start-failure.js";
 import {
@@ -88,6 +89,14 @@ export interface SpawnReceiptsHost {
   trackTtyTransfers?(root: number, transferIds: readonly number[]): void;
   /** Drop an unbound TTY transfer hold if the receipt is refused before binding. */
   releaseTtyTransfer(root: number, transferId: number): void;
+  /** Consume a single-use precommit `FORK_EXEC` target for `(sourceImage, id, pid)`. */
+  consumePreparedExecutable?(
+    sourceImage: number,
+    id: number,
+    pid: number,
+  ): ResolvedExecutable | undefined;
+  /** Evict any stale precommit `FORK_EXEC` target for `(sourceImage, *, reservationPid)`. */
+  evictPreparedReservation?(sourceImage: number, reservationPid: number): void;
   /** Undo a refused child's attach: its lane returns once no admitted transport serves it. */
   rollback(pid: number, staged: StagedSuccessor): Promise<void>;
   /** True once `transportFor` handed `transport` out of the page. */
@@ -113,6 +122,7 @@ interface SpawnReceived {
   readonly kind: "spawn";
   readonly pid: number;
   readonly payload: OwnerSpawnLaunchPayload;
+  readonly preparedExecutable?: ResolvedExecutable;
   transport?: WorkerProcessTransport;
   /** Raw wire resources before binding; kept off the transport until bound to real tokens. */
   readonly committed: readonly CommittedResource[];
@@ -167,10 +177,17 @@ function safeParentPid(handle: DirectoryHandle): number {
  * from receipt until its finalizer or preset bridge completes or abandons. Every path ends in at
  * most one `STAMP_WITNESS` settlement.
  */
+const EMPTY_RECEIVED_PIDS: ReadonlySet<number> = new Set();
+
 export class SpawnReceipts {
   private readonly received = new Map<number, Received>();
   /** Receipts in progress by process pid, for `admitted` and `fence`. */
   private readonly byPid = new Map<number, Received>();
+  /**
+   * Pids whose launch or preset payload reached this page, by root key, retained until their
+   * `STAMP_WITNESS` settles (or `forgetRoot`).
+   */
+  private readonly receivedByRoot = new Map<number, Set<number>>();
   /** Settled receipts of page-hosted parents that no `admitted` call has consumed yet. */
   private readonly settledPids = new Map<number, number>();
   private readonly waiters = new Map<number, Waiter[]>();
@@ -198,16 +215,33 @@ export class SpawnReceipts {
     return this.byPid.has(pid) || this.received.has(pid);
   }
 
+  /** Pids under `root` that acquired a page receipt and still have an unsettled witness. */
+  receivedPids(root: number): ReadonlySet<number> {
+    return this.receivedByRoot.get(root) ?? EMPTY_RECEIVED_PIDS;
+  }
+
+  private recordReceived(root: number, pid: number): void {
+    let pids = this.receivedByRoot.get(root);
+    if (!pids) {
+      pids = new Set();
+      this.receivedByRoot.set(root, pids);
+    }
+    pids.add(pid);
+  }
+
   /** Synchronous: the received set names the child before this task yields. */
   receive(payload: OwnerLaunchPayload): void {
     if (payload.kind === "preset-outcome") {
+      this.recordReceived(payload.root, payload.handle.pid);
       this.receivePreset(payload);
       return;
     }
+    this.recordReceived(payload.root, payload.transport.pid);
     this.receiveSpawn(payload);
   }
 
   private receivePreset(payload: OwnerPresetOutcomePayload): void {
+    this.host.evictPreparedReservation?.(payload.sourceImage, payload.handle.pid);
     this.host.advanceDisposed?.(payload.sourceImage, payload.id);
     const pid = payload.handle.pid;
     const entry: PresetReceived = {
@@ -233,12 +267,16 @@ export class SpawnReceipts {
     // for broker discard before `bind` runs.
     payload.transport.resources = plainTokens(committed);
     const pid = payload.transport.pid;
+    const preparedExecutable = payload.forkExec
+      ? this.host.consumePreparedExecutable?.(payload.sourceImage, payload.id, pid)
+      : undefined;
     const ttyTransferIds = committedTtyTransfers(committed);
     if (ttyTransferIds.length) this.host.trackTtyTransfers?.(payload.root, ttyTransferIds);
     const entry: SpawnReceived = {
       kind: "spawn",
       pid,
       payload,
+      ...(preparedExecutable ? { preparedExecutable } : {}),
       committed,
       reservations: new Set(committedReservations(committed)),
       ttyTransfers: new Set(ttyTransferIds),
@@ -306,6 +344,7 @@ export class SpawnReceipts {
 
   /** The root is released: its embedder can no longer ask about its children. */
   forgetRoot(root: number): void {
+    this.receivedByRoot.delete(root);
     for (const [pid, owner] of this.settledPids) if (owner === root) this.settledPids.delete(pid);
   }
 
@@ -573,6 +612,8 @@ export class SpawnReceipts {
         attached: ready,
         open: () => this.host.open() && !entry.abandoned,
         rollback,
+        ...(payload.forkExec ? { forkExec: true as const } : {}),
+        ...(entry.preparedExecutable ? { preparedExecutable: entry.preparedExecutable } : {}),
         registered: () => {
           registered = true;
           staged!.publish();
@@ -639,6 +680,7 @@ export class SpawnReceipts {
           bound.push(handle);
           return handle;
         },
+        transport.bindings,
       );
     } catch (error) {
       for (const handle of bound) this.closeBound(handle);
@@ -756,10 +798,18 @@ export class SpawnReceipts {
     entry.transport = undefined;
   }
 
+  private forgetReceived(root: number, pid: number): void {
+    const pids = this.receivedByRoot.get(root);
+    if (!pids) return;
+    pids.delete(pid);
+    if (pids.size === 0) this.receivedByRoot.delete(root);
+  }
+
   private settleStamp(entry: Received): void {
     if (entry.released) return;
     entry.released = true;
     releaseDirectoryStampUnit(entry.payload.stamp);
+    this.forgetReceived(entry.payload.root, entry.pid);
   }
 
   private untrack(entry: Received): void {
@@ -768,6 +818,7 @@ export class SpawnReceipts {
 
   private markSettledAndUntrack(entry: Received): void {
     entry.released = true;
+    this.forgetReceived(entry.payload.root, entry.pid);
     this.untrack(entry);
   }
 

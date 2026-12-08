@@ -45,12 +45,13 @@ import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
  * its items; optional fields are announced by bits in the leading flags word.
  */
 
-interface OwnerWireBinding {
+export interface OwnerWireBinding {
   readonly fd: number;
   readonly reference: number;
   readonly rightsBase: bigint;
   readonly rightsInheriting: bigint;
   readonly preopen?: string;
+  readonly cloexec?: boolean;
 }
 
 /** Everything the owner needs in its turns, and nothing that holds a reference. */
@@ -69,14 +70,26 @@ export interface OwnerRequestBody {
   readonly resources: WireResource[];
   /** The executor's launch data travels in the attachment. */
   readonly launchData: boolean;
+  /** Exact-table descriptor policy (POSIX spawn). */
+  readonly exactDescriptors?: boolean;
+  /** Optional `POSIX_SPAWN_SETSIGMASK` 64-bit signal mask. */
+  readonly signalMask?: bigint;
+  /** Optional `POSIX_SPAWN_SETSIGDEF` 64-bit signal default reset mask. */
+  readonly signalDefault?: bigint;
   /** Optional ordered `posix_spawn` file actions staged via `STAGE_CONTEXT` (I6). */
   readonly stageActions?: readonly StageFileAction[];
   /** Optional implicit preopens placed after `FD_CLOEXEC` drop during `STAGE_CONTEXT` (I6). */
   readonly stagePreopens?: readonly StagePreopenSpec[];
+  /** Optional colon-delimited PATH string for bare-name lookup at child's final staged cwd. */
+  readonly searchPath?: string;
   /** POSIX_SPAWN_SETPGROUP: 0 makes the child a group leader; a positive id joins that group. */
   readonly pgroup?: number;
   /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
   readonly setsid?: boolean;
+  /** Host-only: attach this host-held PTY master as the child session's controlling terminal. */
+  readonly hostTerminalMaster?: number;
+  /** Host-only: per-command program policy inherited by the child and its descendants. */
+  readonly hostPrograms?: "byte-backed" | "guest";
 }
 
 /** Wire frame version and request discriminator for an image's `OwnerRequestLane`. */
@@ -94,7 +107,27 @@ export const OwnerRequestKind = objectFreeze({
   TTY_WRITE: TtyOwnerRequestKind.TTY_WRITE,
   TTY_IOCTL: TtyOwnerRequestKind.TTY_IOCTL,
   TTY_CLOSE: TtyOwnerRequestKind.TTY_CLOSE,
+  TTY_OPEN_SLAVE: TtyOwnerRequestKind.TTY_OPEN_SLAVE,
+  TTY_OPEN_CTTY: TtyOwnerRequestKind.TTY_OPEN_CTTY,
+  // 15 reserved for future TTY request kind.
+  FORK_RESERVE: 16,
+  FORK_CANCEL: 17,
+  FORK_EXEC: 18,
+  FORK_EXIT: 19,
+  SIGNAL_DISPOSITION: 20,
+  SIGNAL_MASK: 21,
+  DEFAULT_STOP: 22,
 } as const);
+
+/** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
+export interface OwnerForkSignalMasks {
+  readonly signalMask: bigint;
+  readonly signalIgnore: bigint;
+  readonly signalPending: bigint;
+}
+
+/** Wire outcome kind for fixed-frame `FORK_EXIT`. */
+const ForkExitOutcomeKind = objectFreeze({ EXITED: 0, SIGNALED: 1 } as const);
 
 /** Decoded request frame from an image's `OwnerRequestLane`. */
 export type DecodedOwnerRequest =
@@ -134,11 +167,15 @@ export type DecodedOwnerRequest =
       readonly endpointId: number;
       readonly maxBytes: number;
       readonly nonBlock: boolean;
+      readonly sigttinSuppressed: boolean;
+      readonly sigttinHandled: boolean;
     }
   | {
       readonly kind: typeof OwnerRequestKind.TTY_WRITE;
       readonly endpointId: number;
       readonly nonBlock: boolean;
+      readonly sigttouSuppressed: boolean;
+      readonly sigttouHandled: boolean;
       readonly bytes: Uint8Array;
     }
   | {
@@ -146,12 +183,52 @@ export type DecodedOwnerRequest =
       readonly endpointId: number;
       readonly request: number;
       readonly argInt: number;
+      readonly sigttouSuppressed: boolean;
+      readonly sigttouHandled: boolean;
       readonly payload: Uint8Array;
     }
   | {
       readonly kind: typeof OwnerRequestKind.TTY_CLOSE;
       readonly endpointId: number;
-    };
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_OPEN_SLAVE;
+      readonly slot: number;
+      readonly generation: number;
+      readonly flags: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.TTY_OPEN_CTTY;
+      readonly flags: number;
+    }
+  | { readonly kind: typeof OwnerRequestKind.FORK_RESERVE }
+  | {
+      readonly kind: typeof OwnerRequestKind.FORK_CANCEL;
+      readonly reservationPid: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.FORK_EXIT;
+      readonly reservationPid: number;
+      readonly outcomeKind: "exited" | "signaled";
+      readonly outcomeCode: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.FORK_EXEC;
+      readonly reservationPid: number;
+      readonly signals: OwnerForkSignalMasks;
+      readonly body: OwnerRequestBody;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.SIGNAL_DISPOSITION;
+      readonly signal: number;
+      readonly mode: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.SIGNAL_MASK;
+      readonly how: number;
+      readonly set?: bigint;
+    }
+  | { readonly kind: typeof OwnerRequestKind.DEFAULT_STOP; readonly signal: number };
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
 export const KNOWN_RIGHTS = 0x3_3fff_ffffn;
@@ -165,6 +242,12 @@ const FLAG_STAGE_ACTIONS = 32;
 const FLAG_STAGE_PREOPENS = 64;
 const FLAG_PGROUP = 128;
 const FLAG_SETSID = 256;
+const FLAG_EXACT_DESCRIPTORS = 512;
+const FLAG_SIGNAL_MASK = 1024;
+const FLAG_SIGNAL_DEFAULT = 2048;
+const FLAG_SEARCH_PATH = 4096;
+const FLAG_HOST_TERMINAL_MASTER = 8192;
+const FLAG_HOST_PROGRAMS = 16384;
 const FLAGS =
   FLAG_PROCESS_KIND |
   FLAG_JOB_LIFETIME |
@@ -174,8 +257,16 @@ const FLAGS =
   FLAG_STAGE_ACTIONS |
   FLAG_STAGE_PREOPENS |
   FLAG_PGROUP |
-  FLAG_SETSID;
+  FLAG_SETSID |
+  FLAG_EXACT_DESCRIPTORS |
+  FLAG_SIGNAL_MASK |
+  FLAG_SIGNAL_DEFAULT |
+  FLAG_SEARCH_PATH |
+  FLAG_HOST_TERMINAL_MASTER |
+  FLAG_HOST_PROGRAMS;
 const FLAG_PREOPEN = 1;
+const FLAG_CLOEXEC = 2;
+const BINDING_FLAGS = FLAG_PREOPEN | FLAG_CLOEXEC;
 
 const ACTION_OPEN = 1;
 const ACTION_CLOSE = 2;
@@ -221,6 +312,7 @@ const RESOURCE_MACHINE_ID_FILE = 4;
 const RESOURCE_PLAIN = 5;
 const RESOURCE_PLAIN_ATTACHED = 6;
 const RESOURCE_SOCKET = 7;
+const RESOURCE_UNTRANSFERABLE = 8;
 
 const VALUE_UNDEFINED = 0;
 const VALUE_NULL = 1;
@@ -311,9 +403,13 @@ class Reader {
   private readonly byteOffset: number;
   private readonly byteLength: number;
   private at = 0;
-  constructor(private readonly bytes: Uint8Array) {
+  constructor(
+    private readonly bytes: Uint8Array,
+    length = typedArrayByteLength(bytes),
+  ) {
     this.byteOffset = typedArrayByteOffset(bytes);
-    this.byteLength = typedArrayByteLength(bytes);
+    if (!isInteger(length) || length < 0 || length > typedArrayByteLength(bytes)) throw malformed();
+    this.byteLength = length;
     this.view = new DataViewConstructor(typedArrayBuffer(bytes), this.byteOffset, this.byteLength);
   }
   private take(count: number): number {
@@ -463,7 +559,7 @@ function writeOptionalIncarnation(writer: Writer, value: number | undefined): vo
     writer.u32(0);
     return;
   }
-  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) throw malformed();
+  if (!isInteger(value) || value < 0 || value > 0xffff_ffff) throw malformed();
   writer.u32(value);
 }
 
@@ -491,6 +587,11 @@ function writeResource(writer: Writer, resource: WireResource): void {
     return writeValue(writer, resource.token, 0);
   }
   if (resource.kind === "plain-attached") return writer.u8(RESOURCE_PLAIN_ATTACHED);
+  if (resource.kind === "untransferable") {
+    if (resource.reason !== "dropped" && resource.reason !== "socket") throw malformed();
+    writer.u8(RESOURCE_UNTRANSFERABLE);
+    return writer.u8(resource.reason === "socket" ? 1 : 0);
+  }
   if (resource.kind === "pipe") {
     writer.u8(RESOURCE_PIPE);
     return writePipe(writer, resource);
@@ -498,7 +599,11 @@ function writeResource(writer: Writer, resource: WireResource): void {
   if (resource.kind !== "tty" || (resource.role !== "master" && resource.role !== "slave"))
     throw malformed();
   writer.u8(RESOURCE_TTY);
-  writer.u8(resource.role === "master" ? 0 : 1);
+  let roleByte = 1;
+  if (resource.role === "master") roleByte = 0;
+  else if (resource.viaCtty) roleByte = 3;
+  else if (resource.hostTerminalSlave) roleByte = 5;
+  writer.u8(roleByte);
   writer.u32(resource.slot);
   writer.u32(resource.generation);
   writer.u32(resource.endpointId);
@@ -530,13 +635,17 @@ function readResource(reader: Reader): WireResource {
     return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };
   if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
   if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: "plain-attached" };
+  if (kind === RESOURCE_UNTRANSFERABLE)
+    return { kind: "untransferable", reason: readEnum(reader, "dropped", "socket") };
   if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
   if (kind !== RESOURCE_TTY) throw malformed();
   const role = reader.u8();
-  if (role > 1) throw malformed();
+  if (role !== 0 && role !== 1 && role !== 3 && role !== 5) throw malformed();
   return {
     kind: "tty",
     role: role === 0 ? "master" : "slave",
+    ...(role === 3 ? { viaCtty: true } : {}),
+    ...(role === 5 ? { hostTerminalSlave: true } : {}),
     slot: reader.u32(),
     generation: reader.u32(),
     endpointId: reader.u32(),
@@ -749,7 +858,55 @@ interface SpawnOptionalFields {
   readonly stageActions: readonly StageFileAction[] | undefined;
   readonly stagePreopens: readonly StagePreopenSpec[] | undefined;
   readonly pgroup: number | undefined;
+  readonly exactDescriptors: boolean | undefined;
+  readonly signalMask: unknown;
+  readonly signalDefault: unknown;
+  readonly searchPath: string | undefined;
+  readonly hostTerminalMaster: number | undefined;
+  readonly hostPrograms: "byte-backed" | "guest" | undefined;
   readonly flags: number;
+}
+
+function readHostOptionalFields(request: OwnerRequestBody): {
+  readonly hostTerminalMaster: number | undefined;
+  readonly hostPrograms: "byte-backed" | "guest" | undefined;
+} {
+  const hostTerminalMaster = own(request, "hostTerminalMaster");
+  const hostPrograms = own(request, "hostPrograms");
+  if (
+    hostTerminalMaster !== undefined &&
+    (!isInteger(hostTerminalMaster) || hostTerminalMaster <= 0 || hostTerminalMaster > 0xffffffff)
+  )
+    throw malformed();
+  if (hostPrograms !== undefined && hostPrograms !== "byte-backed" && hostPrograms !== "guest")
+    throw malformed();
+  return {
+    hostTerminalMaster: hostTerminalMaster as number | undefined,
+    hostPrograms: hostPrograms as "byte-backed" | "guest" | undefined,
+  };
+}
+
+function optionalSpawnFlags(
+  fields: Omit<SpawnOptionalFields, "flags">,
+  setsid: unknown,
+  launchData: unknown,
+): number {
+  let flags = launchData === true ? FLAG_LAUNCH_DATA : 0;
+  if (fields.processKind !== undefined) flags |= FLAG_PROCESS_KIND;
+  if (fields.jobLifetime !== undefined) flags |= FLAG_JOB_LIFETIME;
+  if (fields.worker !== undefined) flags |= FLAG_WORKER;
+  if (fields.cgroup !== undefined) flags |= FLAG_CGROUP;
+  if (fields.stageActions !== undefined) flags |= FLAG_STAGE_ACTIONS;
+  if (fields.stagePreopens !== undefined) flags |= FLAG_STAGE_PREOPENS;
+  if (fields.pgroup !== undefined) flags |= FLAG_PGROUP;
+  if (setsid === true) flags |= FLAG_SETSID;
+  if (fields.exactDescriptors === true) flags |= FLAG_EXACT_DESCRIPTORS;
+  if (fields.signalMask !== undefined) flags |= FLAG_SIGNAL_MASK;
+  if (fields.signalDefault !== undefined) flags |= FLAG_SIGNAL_DEFAULT;
+  if (fields.searchPath !== undefined) flags |= FLAG_SEARCH_PATH;
+  if (fields.hostTerminalMaster !== undefined) flags |= FLAG_HOST_TERMINAL_MASTER;
+  if (fields.hostPrograms !== undefined) flags |= FLAG_HOST_PROGRAMS;
+  return flags;
 }
 
 function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields {
@@ -761,22 +918,19 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
   const stagePreopens = own(request, "stagePreopens");
   const pgroup = own(request, "pgroup");
   const setsid = own(request, "setsid");
+  const exactDescriptors = own(request, "exactDescriptors");
+  const signalMask = own(request, "signalMask");
+  const signalDefault = own(request, "signalDefault");
+  const searchPath = own(request, "searchPath") as string | undefined;
   if (stageActions !== undefined && !arrayIsArray(stageActions)) throw malformed();
   if (stagePreopens !== undefined && !arrayIsArray(stagePreopens)) throw malformed();
   if (pgroup !== undefined && (!isInteger(pgroup) || pgroup < 0 || pgroup > 0x7fffffff))
     throw malformed();
   if (setsid !== undefined && typeof setsid !== "boolean") throw malformed();
-  const flags =
-    (processKind === undefined ? 0 : FLAG_PROCESS_KIND) |
-    (jobLifetime === undefined ? 0 : FLAG_JOB_LIFETIME) |
-    (worker === undefined ? 0 : FLAG_WORKER) |
-    (cgroup === undefined ? 0 : FLAG_CGROUP) |
-    (own(request, "launchData") === true ? FLAG_LAUNCH_DATA : 0) |
-    (stageActions === undefined ? 0 : FLAG_STAGE_ACTIONS) |
-    (stagePreopens === undefined ? 0 : FLAG_STAGE_PREOPENS) |
-    (pgroup === undefined ? 0 : FLAG_PGROUP) |
-    (setsid === true ? FLAG_SETSID : 0);
-  return {
+  if (exactDescriptors !== undefined && typeof exactDescriptors !== "boolean") throw malformed();
+  if (searchPath !== undefined && typeof searchPath !== "string") throw malformed();
+  const host = readHostOptionalFields(request);
+  const fields: Omit<SpawnOptionalFields, "flags"> = {
     processKind,
     jobLifetime,
     worker,
@@ -784,8 +938,26 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
     stageActions: stageActions as readonly StageFileAction[] | undefined,
     stagePreopens: stagePreopens as readonly StagePreopenSpec[] | undefined,
     pgroup: pgroup as number | undefined,
-    flags,
+    exactDescriptors,
+    signalMask,
+    signalDefault,
+    searchPath,
+    hostTerminalMaster: host.hostTerminalMaster,
+    hostPrograms: host.hostPrograms,
   };
+  return { ...fields, flags: optionalSpawnFlags(fields, setsid, own(request, "launchData")) };
+}
+
+function writeOwnerBinding(writer: Writer, binding: OwnerWireBinding): void {
+  const preopen = own(binding, "preopen") as string | undefined;
+  const cloexec = own(binding, "cloexec");
+  if (cloexec !== undefined && typeof cloexec !== "boolean") throw malformed();
+  writer.u32((preopen === undefined ? 0 : FLAG_PREOPEN) | (cloexec === true ? FLAG_CLOEXEC : 0));
+  writer.u32(binding.fd);
+  writer.u32(binding.reference);
+  writeRights(writer, binding.rightsBase);
+  writeRights(writer, binding.rightsInheriting);
+  if (preopen !== undefined) writer.string(preopen);
 }
 
 function writeBindingsAndTail(
@@ -794,16 +966,8 @@ function writeBindingsAndTail(
   optional: SpawnOptionalFields,
 ): void {
   writer.u32(request.bindings.length);
-  for (let index = 0; index < request.bindings.length; index++) {
-    const binding = request.bindings[index]!;
-    const preopen = own(binding, "preopen") as string | undefined;
-    writer.u32(preopen === undefined ? 0 : FLAG_PREOPEN);
-    writer.u32(binding.fd);
-    writer.u32(binding.reference);
-    writeRights(writer, binding.rightsBase);
-    writeRights(writer, binding.rightsInheriting);
-    if (preopen !== undefined) writer.string(preopen);
-  }
+  for (let index = 0; index < request.bindings.length; index++)
+    writeOwnerBinding(writer, request.bindings[index]!);
   writer.u32(request.resources.length);
   for (let index = 0; index < request.resources.length; index++)
     writeResource(writer, request.resources[index]!);
@@ -818,12 +982,14 @@ function writeBindingsAndTail(
       writeStagePreopen(writer, optional.stagePreopens[index]);
   }
   if (optional.pgroup !== undefined) writer.i32(optional.pgroup);
+  if (optional.signalMask !== undefined) writeStageRights(writer, optional.signalMask);
+  if (optional.signalDefault !== undefined) writeStageRights(writer, optional.signalDefault);
+  if (optional.searchPath !== undefined) writer.string(optional.searchPath);
+  if (optional.hostTerminalMaster !== undefined) writer.u32(optional.hostTerminalMaster);
+  if (optional.hostPrograms !== undefined) writer.u8(optional.hostPrograms === "guest" ? 1 : 0);
 }
 
-export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
-  const writer = new Writer();
-  writer.u8(REQUEST_VERSION);
-  writer.u8(OwnerRequestKind.SPAWN);
+function writeSpawnPayload(writer: Writer, request: OwnerRequestBody): void {
   const optional = readSpawnOptionalFields(request);
   writer.u32(optional.flags);
   writer.string(request.executable);
@@ -848,6 +1014,77 @@ export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
   if (optional.worker !== undefined) writeValue(writer, optional.worker, 0);
   if (optional.cgroup !== undefined) writer.string(optional.cgroup);
   writeBindingsAndTail(writer, request, optional);
+}
+
+export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.SPAWN);
+  writeSpawnPayload(writer, request);
+  return writer.finish();
+}
+
+/** Write fixed-frame `FORK_RESERVE` (2 bytes) directly into a preallocated scratch buffer. */
+export function writeOwnerForkReserveFixed(scratch: Uint8Array): number {
+  scratch[0] = REQUEST_VERSION;
+  scratch[1] = OwnerRequestKind.FORK_RESERVE;
+  return 2;
+}
+
+/** Write fixed-frame `FORK_CANCEL` (6 bytes) directly into a preallocated scratch buffer. */
+export function writeOwnerForkCancelFixed(
+  scratch: Uint8Array,
+  view: DataView,
+  reservationPid: number,
+): number {
+  if (!isInteger(reservationPid) || reservationPid <= 0 || reservationPid > 0x7fffffff)
+    throw malformed();
+  scratch[0] = REQUEST_VERSION;
+  scratch[1] = OwnerRequestKind.FORK_CANCEL;
+  dataViewSetUint32(view, 2, reservationPid >>> 0, true);
+  return 6;
+}
+
+/** Write fixed-frame `FORK_EXIT` (14 bytes) directly into a preallocated scratch buffer. */
+export function writeOwnerForkExitFixed(
+  scratch: Uint8Array,
+  view: DataView,
+  reservationPid: number,
+  outcomeKind: "exited" | "signaled",
+  outcomeCode: number,
+): number {
+  if (!isInteger(reservationPid) || reservationPid <= 0 || reservationPid > 0x7fffffff)
+    throw malformed();
+  if (!isInteger(outcomeCode) || outcomeCode < 0 || outcomeCode > 0x7fffffff) throw malformed();
+  scratch[0] = REQUEST_VERSION;
+  scratch[1] = OwnerRequestKind.FORK_EXIT;
+  dataViewSetUint32(view, 2, reservationPid >>> 0, true);
+  dataViewSetUint32(
+    view,
+    6,
+    outcomeKind === "signaled" ? ForkExitOutcomeKind.SIGNALED : ForkExitOutcomeKind.EXITED,
+    true,
+  );
+  dataViewSetUint32(view, 10, outcomeCode >>> 0, true);
+  return 14;
+}
+
+/** Encode a `FORK_EXEC` request carrying `reservationPid`, 24-byte signal masks, and spawn body. */
+export function encodeOwnerForkExec(
+  reservationPid: number,
+  signals: OwnerForkSignalMasks,
+  request: OwnerRequestBody,
+): Uint8Array {
+  if (!isInteger(reservationPid) || reservationPid <= 0 || reservationPid > 0x7fffffff)
+    throw malformed();
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.FORK_EXEC);
+  writer.u32(reservationPid);
+  writer.u64(signals.signalMask & MAX_U64);
+  writer.u64(signals.signalIgnore & MAX_U64);
+  writer.u64(signals.signalPending & MAX_U64);
+  writeSpawnPayload(writer, request);
   return writer.finish();
 }
 
@@ -894,19 +1131,49 @@ export function encodeOwnerKillGroup(pgid: number, signal: number): Uint8Array {
   return writer.finish();
 }
 
+export function encodeOwnerSignalDisposition(signal: number, mode: number): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.SIGNAL_DISPOSITION);
+  writer.i32(signal);
+  writer.i32(mode);
+  return writer.finish();
+}
+
+export function encodeOwnerSignalMask(how: number, set?: bigint): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.SIGNAL_MASK);
+  writer.i32(how);
+  writer.u8(set === undefined ? 0 : 1);
+  if (set !== undefined) writer.u64(set);
+  return writer.finish();
+}
+
+export function encodeOwnerDefaultStop(signal: number): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.DEFAULT_STOP);
+  writer.i32(signal);
+  return writer.finish();
+}
+
 export {
   encodeOwnerTtyClose,
   encodeOwnerTtyIoctl,
+  encodeOwnerTtyOpenCtty,
   encodeOwnerTtyOpenPeer,
+  encodeOwnerTtyOpenSlave,
   encodeOwnerTtyOpenpt,
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
 } from "../tty/endpoint.ts";
 
 /** Decode any versioned request frame from the owner's private copy. */
-export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest {
-  if (typedArrayByteLength(bytes) > OWNER_BODY_MAX_BYTES) throw tooBig();
-  const reader = new Reader(bytes);
+export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): DecodedOwnerRequest {
+  const frameLength = length ?? typedArrayByteLength(bytes);
+  if (frameLength > OWNER_BODY_MAX_BYTES) throw tooBig();
+  const reader = new Reader(bytes, frameLength);
   if (reader.u8() !== REQUEST_VERSION) throw malformed();
   const kind = reader.u8();
   switch (kind) {
@@ -953,26 +1220,30 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest 
     case OwnerRequestKind.TTY_READ: {
       const endpointId = reader.u32();
       const maxBytes = reader.u32();
-      const nonBlockByte = reader.u8();
-      if (nonBlockByte > 1) throw malformed();
+      const flagsByte = reader.u8();
+      if ((flagsByte & ~7) !== 0) throw malformed();
       reader.end();
       return {
         kind: OwnerRequestKind.TTY_READ,
         endpointId,
         maxBytes,
-        nonBlock: nonBlockByte === 1,
+        nonBlock: (flagsByte & 1) !== 0,
+        sigttinSuppressed: (flagsByte & 2) !== 0,
+        sigttinHandled: (flagsByte & 4) !== 0,
       };
     }
     case OwnerRequestKind.TTY_WRITE: {
       const endpointId = reader.u32();
-      const nonBlockByte = reader.u8();
-      if (nonBlockByte > 1) throw malformed();
+      const flagsByte = reader.u8();
+      if ((flagsByte & ~7) !== 0) throw malformed();
       const data = reader.rawBytes();
       reader.end();
       return {
         kind: OwnerRequestKind.TTY_WRITE,
         endpointId,
-        nonBlock: nonBlockByte === 1,
+        nonBlock: (flagsByte & 1) !== 0,
+        sigttouSuppressed: (flagsByte & 2) !== 0,
+        sigttouHandled: (flagsByte & 4) !== 0,
         bytes: data,
       };
     }
@@ -980,14 +1251,99 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array): DecodedOwnerRequest 
       const endpointId = reader.u32();
       const request = reader.u32();
       const argInt = reader.i32();
+      const flagsByte = reader.u8();
+      if ((flagsByte & ~3) !== 0) throw malformed();
       const payload = reader.rawBytes();
       reader.end();
-      return { kind: OwnerRequestKind.TTY_IOCTL, endpointId, request, argInt, payload };
+      return {
+        kind: OwnerRequestKind.TTY_IOCTL,
+        endpointId,
+        request,
+        argInt,
+        sigttouSuppressed: (flagsByte & 1) !== 0,
+        sigttouHandled: (flagsByte & 2) !== 0,
+        payload,
+      };
     }
     case OwnerRequestKind.TTY_CLOSE: {
       const endpointId = reader.u32();
       reader.end();
       return { kind: OwnerRequestKind.TTY_CLOSE, endpointId };
+    }
+    case OwnerRequestKind.TTY_OPEN_SLAVE: {
+      const slot = reader.u32();
+      const generation = reader.u32();
+      const flags = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_OPEN_SLAVE, slot, generation, flags };
+    }
+    case OwnerRequestKind.TTY_OPEN_CTTY: {
+      const flags = reader.u32();
+      reader.end();
+      return { kind: OwnerRequestKind.TTY_OPEN_CTTY, flags };
+    }
+    case OwnerRequestKind.FORK_RESERVE:
+      reader.end();
+      return { kind: OwnerRequestKind.FORK_RESERVE };
+    case OwnerRequestKind.FORK_CANCEL: {
+      const reservationPid = reader.i32();
+      if (reservationPid <= 0) throw malformed();
+      reader.end();
+      return { kind: OwnerRequestKind.FORK_CANCEL, reservationPid };
+    }
+    case OwnerRequestKind.FORK_EXIT: {
+      const reservationPid = reader.i32();
+      const outcomeKindWord = reader.u32();
+      const outcomeCode = reader.i32();
+      if (reservationPid <= 0 || outcomeCode < 0) throw malformed();
+      if (
+        outcomeKindWord !== ForkExitOutcomeKind.EXITED &&
+        outcomeKindWord !== ForkExitOutcomeKind.SIGNALED
+      )
+        throw malformed();
+      reader.end();
+      return {
+        kind: OwnerRequestKind.FORK_EXIT,
+        reservationPid,
+        outcomeKind: outcomeKindWord === ForkExitOutcomeKind.SIGNALED ? "signaled" : "exited",
+        outcomeCode,
+      };
+    }
+    case OwnerRequestKind.FORK_EXEC: {
+      const reservationPid = reader.i32();
+      if (reservationPid <= 0) throw malformed();
+      const signalMask = reader.u64();
+      const signalIgnore = reader.u64();
+      const signalPending = reader.u64();
+      return {
+        kind: OwnerRequestKind.FORK_EXEC,
+        reservationPid,
+        signals: { signalMask, signalIgnore, signalPending },
+        body: readSpawnBody(reader),
+      };
+    }
+    case OwnerRequestKind.SIGNAL_DISPOSITION: {
+      const signal = reader.i32();
+      const mode = reader.i32();
+      reader.end();
+      return { kind: OwnerRequestKind.SIGNAL_DISPOSITION, signal, mode };
+    }
+    case OwnerRequestKind.SIGNAL_MASK: {
+      const how = reader.i32();
+      const hasSet = reader.u8();
+      if (hasSet > 1) throw malformed();
+      const set = hasSet === 1 ? reader.u64() : undefined;
+      reader.end();
+      return {
+        kind: OwnerRequestKind.SIGNAL_MASK,
+        how,
+        ...(set === undefined ? {} : { set }),
+      };
+    }
+    case OwnerRequestKind.DEFAULT_STOP: {
+      const signal = reader.i32();
+      reader.end();
+      return { kind: OwnerRequestKind.DEFAULT_STOP, signal };
     }
     default:
       throw malformed();
@@ -999,6 +1355,66 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
   const frame = decodeOwnerRequestFrame(bytes);
   if (frame.kind !== OwnerRequestKind.SPAWN) throw malformed();
   return frame.body;
+}
+
+function readSpawnTail(
+  reader: Reader,
+  flags: number,
+): Pick<
+  OwnerRequestBody,
+  | "exactDescriptors"
+  | "signalMask"
+  | "signalDefault"
+  | "stageActions"
+  | "stagePreopens"
+  | "searchPath"
+  | "pgroup"
+  | "setsid"
+  | "hostTerminalMaster"
+  | "hostPrograms"
+> {
+  let stageActions: StageFileAction[] | undefined;
+  if (flags & FLAG_STAGE_ACTIONS) {
+    stageActions = [];
+    const actionCount = reader.count(5);
+    for (let index = 0; index < actionCount; index++)
+      arrayAppend(stageActions, readStageAction(reader));
+  }
+  let stagePreopens: StagePreopenSpec[] | undefined;
+  if (flags & FLAG_STAGE_PREOPENS) {
+    stagePreopens = [];
+    const preopenCount = reader.count(5);
+    for (let index = 0; index < preopenCount; index++)
+      arrayAppend(stagePreopens, readStagePreopen(reader));
+  }
+  let pgroup: number | undefined;
+  if (flags & FLAG_PGROUP) {
+    pgroup = reader.i32();
+    if (pgroup < 0) throw malformed();
+  }
+  const setsid = (flags & FLAG_SETSID) !== 0 ? true : undefined;
+  const signalMask = flags & FLAG_SIGNAL_MASK ? reader.u64() : undefined;
+  const signalDefault = flags & FLAG_SIGNAL_DEFAULT ? reader.u64() : undefined;
+  const searchPath = flags & FLAG_SEARCH_PATH ? reader.string() : undefined;
+  let hostTerminalMaster: number | undefined;
+  if (flags & FLAG_HOST_TERMINAL_MASTER) {
+    hostTerminalMaster = reader.u32();
+    if (hostTerminalMaster === 0) throw malformed();
+  }
+  const hostPrograms =
+    flags & FLAG_HOST_PROGRAMS ? readEnum(reader, "byte-backed", "guest") : undefined;
+  return {
+    ...(flags & FLAG_EXACT_DESCRIPTORS ? { exactDescriptors: true } : {}),
+    ...(signalMask === undefined ? {} : { signalMask }),
+    ...(signalDefault === undefined ? {} : { signalDefault }),
+    ...(stageActions === undefined ? {} : { stageActions }),
+    ...(stagePreopens === undefined ? {} : { stagePreopens }),
+    ...(searchPath === undefined ? {} : { searchPath }),
+    ...(pgroup === undefined ? {} : { pgroup }),
+    ...(setsid ? { setsid } : {}),
+    ...(hostTerminalMaster === undefined ? {} : { hostTerminalMaster }),
+    ...(hostPrograms === undefined ? {} : { hostPrograms }),
+  };
 }
 
 function readSpawnBody(reader: Reader): OwnerRequestBody {
@@ -1033,26 +1449,7 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
   // A `plain-attached` resource encodes to one tag byte; inline `plain` scalars encode to two.
   const resourceCount = reader.count(1);
   for (let index = 0; index < resourceCount; index++) arrayAppend(resources, readResource(reader));
-  let stageActions: StageFileAction[] | undefined;
-  if (flags & FLAG_STAGE_ACTIONS) {
-    stageActions = [];
-    const actionCount = reader.count(5);
-    for (let index = 0; index < actionCount; index++)
-      arrayAppend(stageActions, readStageAction(reader));
-  }
-  let stagePreopens: StagePreopenSpec[] | undefined;
-  if (flags & FLAG_STAGE_PREOPENS) {
-    stagePreopens = [];
-    const preopenCount = reader.count(5);
-    for (let index = 0; index < preopenCount; index++)
-      arrayAppend(stagePreopens, readStagePreopen(reader));
-  }
-  let pgroup: number | undefined;
-  if (flags & FLAG_PGROUP) {
-    pgroup = reader.i32();
-    if (pgroup < 0) throw malformed();
-  }
-  const setsid = (flags & FLAG_SETSID) !== 0 ? true : undefined;
+  const tail = readSpawnTail(reader, flags);
   reader.end();
   return {
     executable,
@@ -1068,10 +1465,7 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
     bindings,
     resources,
     launchData: (flags & FLAG_LAUNCH_DATA) !== 0,
-    ...(stageActions === undefined ? {} : { stageActions }),
-    ...(stagePreopens === undefined ? {} : { stagePreopens }),
-    ...(pgroup === undefined ? {} : { pgroup }),
-    ...(setsid ? { setsid } : {}),
+    ...tail,
   };
 }
 
@@ -1083,11 +1477,18 @@ function readEnum<A extends string, B extends string>(reader: Reader, zero: A, o
 
 function readBinding(reader: Reader): OwnerWireBinding {
   const flags = reader.u32();
-  if (flags & ~FLAG_PREOPEN) throw malformed();
+  if (flags & ~BINDING_FLAGS) throw malformed();
   const fd = reader.u32();
   const reference = reader.u32();
   const rightsBase = readRights(reader);
   const rightsInheriting = readRights(reader);
-  const binding = { fd, reference, rightsBase, rightsInheriting };
-  return flags & FLAG_PREOPEN ? { ...binding, preopen: reader.string() } : binding;
+  const preopen = flags & FLAG_PREOPEN ? reader.string() : undefined;
+  return {
+    fd,
+    reference,
+    rightsBase,
+    rightsInheriting,
+    ...(preopen === undefined ? {} : { preopen }),
+    ...(flags & FLAG_CLOEXEC ? { cloexec: true } : {}),
+  };
 }

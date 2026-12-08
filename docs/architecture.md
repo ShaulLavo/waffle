@@ -17,7 +17,7 @@ start with [Getting started](getting-started.md).
 | `@waffle-os/runtime/preview`        | App                       | `PreviewRouter`, `createPreviewHostRelay`, preview message protocol                                                                                                                                                                      |
 | `@waffle-os/runtime/preview/sw`     | App Service Worker        | `createPreviewServiceWorker`, `PreviewClient` (DOM-free)                                                                                                                                                                                 |
 | `@waffle-os/runtime/network`        | Standalone net            | `loadNetworkModule`, standalone Rust `wasm32` network module loader, `NetConnect` types                                                                                                                                                  |
-| `@waffle-os/runtime/adapter/host`   | Runtime adapters (page)   | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `claimTerminalAuthority` (returning `TerminalAuthority`), `prepareLinkPlan`, `linkedWorkerHooks`, `createPreview1Network`, shared-memory and filesystem host contracts |
+| `@waffle-os/runtime/adapter/host`   | Runtime adapters (page)   | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `RuntimeTerminal`, `OpenTerminalOptions`, `prepareLinkPlan`, `linkedWorkerHooks`, `createPreview1Network`, shared-memory and filesystem host contracts |
 | `@waffle-os/runtime/adapter/worker` | Runtime adapters (worker) | `bootstrap`, `preview1Executor`, `resolvePreview1Executor`, `Wasi`, `FilesystemClient`, `ProcessABI`, `WorkerProcessClient`, pipe and terminal codecs                                                                                    |
 | `@waffle-os/runtime/adapter/net`    | Network adapters          | `NetHost`, `NetHelper`, `NetNamespace`, `createRing`, HTTP/1 parser and ring protocol                                                                                                                                                    |
 | `@waffle-os/runtime/adapter/node`   | Node/Bun CLIs & tests     | Node WASI descriptor bridge, `Wasi`, `FilesystemClient`, `ProcessSupervisor`, `WorkerProcessBroker` (zero browser bytes)                                                                                                                 |
@@ -89,9 +89,13 @@ supervisor with Bun subprocesses. Its codec and broker chunks remain lazy; ordin
 does not load the generic ownership adapters. Startup failure releases the transferred capabilities.
 
 Each process has per-signal default, ignored or handled dispositions. Signal numbers are
-Linux `1..31` and `34..64`; `32` and `33` are invalid. Stop signals `19..22` return
-WASI ENOTSUP: no stopped state is implemented. `SIGCHLD`, `SIGCONT`, `SIGURG` and
-`SIGWINCH` default to no action on a running process. Other accepted signals immediately
+Linux `1..31` and `34..64`; `32` and `33` are invalid. Stop signals `19..22` (`SIGSTOP`,
+`SIGTSTP`, `SIGTTIN`, `SIGTTOU`) and `SIGCONT` (`18`) drive the process owner's per-logical-process
+stop state machine (`proc/owner/stop.ts`), parking every live execution row on its shared
+`jobStop` control word until resumed by `SIGCONT` or terminated by `SIGKILL` and publishing
+`WUNTRACED`/`WCONTINUED` state events to the parent. `SIGCHLD`, `SIGCONT`, `SIGURG` and
+`SIGWINCH` default to no action on a running process (with `SIGCONT` still resuming a stopped
+process and clearing pending stop signals). Other accepted signals immediately
 select a signaled outcome (`128 + signal`) and revoke descriptors when no handler is registered. Ignored signals do nothing; handled signals set their own pending bit
 without revoking the guest, whose ordinary `exit` retains its code. Registration and removal are
 synchronous, including restoring the default when the last listener is removed. Distinct pending
@@ -296,37 +300,11 @@ and overwritten with the runtime's authoritative capabilities. Metadata is not i
 copied from the parent: allocate any per-process admission state afresh in this hook.
 Pipes retain their bounded defaults: 64 KiB capacity, 16 writers and 16 readers.
 
-`resolveTerminal(target: 0 | 1 | 2): Stream | undefined` maps inherited terminal provenance to a
-process-local endpoint, including interactive input. Capture request metadata during `setup`
-if the endpoint needs it. The terminal codec owns provenance: duplication, redirection and
-later generations preserve the original target, not the destination fd number. Bindings
-sharing a transferred reference also share one open description; the resolver stream's
-`close` runs on that description's last release. Return `undefined` for a target to use its
-default, just as when no resolver is provided: stdin remains EOF and output uses the checked
-host callbacks. A stdin-only resolver can return `target === 0 ? attachment.resolve(0) : undefined`
-to keep host output without routing it back through `WorkerSetupContext.post`. The same resolver
-option is available directly on
-`createRuntimeTerminalCodec` from `@waffle-os/runtime/adapter/worker`.
-
-Terminal-session endpoints for targets 0, 1 and 2 share the policy's input cursor and foreground
-readiness. WASI descriptor rights determine whether each bound fd may read; the endpoint's
-target number does not prohibit input. Output still uses the policy's target 1 or 2 destination,
-and target 0 remains unwritable.
-
-Terminal stop ordering and the trusted native-death hook are described in
-[Terminal consumer lifetime](terminal-lifetime.md).
-
-`createTerminalInput()` provides the generic foreground input transport. The page keeps the
-returned producer and its `buffer`, and feeds bytes with `pushTerminalInput()`; the helper splits
-large pastes into bounded `TerminalDisplay.input()` turns and returns an accepted prefix alongside
-`AGAIN`, `CANCELED`, or `CLOSED` when a later chunk cannot be admitted. Callers retry only the
-unaccepted tail; the helper never silently slices or drops a chunk. An executor attaches the buffer with `attachTerminalInput()` and supplies
-`createTerminalInputPolicy()` to `attachTerminal()`. Raw turns deliver bytes as entered. Cooked
-turns hold partial lines, normalize CR and CRLF to LF across attachments, and treat Ctrl-D or a
-closed producer as EOF. A live empty read returns `AGAIN`, and cancellation returns `CANCELED`;
-neither is mistaken for EOF. Foreground selection and process-specific stream resolution still
-belong to the terminal session and codec, so background members cannot consume the selected job's
-input.
+Interactive host terminals are opened on the runtime via `runtime.openTerminal({ cols, rows })`
+and attached to commands with `runtime.spawn(executable, args, { terminal: tty })`. The process
+owner runs one `TtyController` and POSIX line discipline per runtime root; host `write()`,
+`writable()`, pull-based `output`, `resize()`, and `close()` talk directly to that owner while
+the spawned command starts as a new session leader with the PTY slave on its standard descriptors.
 
 `context.post("stdout" | "stderr", bytes)` writes through the **current** fd1 or fd2 after
 Wasi creation, not a startup snapshot. File writes preserve append and shared offsets;
@@ -337,7 +315,7 @@ During `setup`, before Wasi exists, `post` uses the supplied stdio or host callb
 
 ### Host terminal output
 
-A terminal target that no resolver claims writes to the root's host destination. Workers that
+A non-interactive command writes captured stdout and stderr to the root's host destination. Workers that
 `launchWorker` starts write it into a bounded buffer the page drains, so they behave like a
 TTY: a blocking write waits for room, an immediate write returns the exact prefix it accepted
 or `AGAIN`, and nothing is dropped or counted as written before it was accepted. A pending

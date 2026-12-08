@@ -26,6 +26,13 @@ export const runtimeInterpreterLaunchers = new WeakSet<object>();
 export const interpreterLaunchers = new WeakSet<GuestLauncher>();
 export const commandDisposals = new WeakMap<Runtime, AbortController>();
 
+/** Returns the runtime's shared disposal abort signal for commands and host terminals. */
+export function commandDisposalSignal(runtime: Runtime): AbortSignal {
+  let disposing = commandDisposals.get(runtime);
+  if (!disposing) commandDisposals.set(runtime, (disposing = new AbortController()));
+  return disposing.signal;
+}
+
 type Release = ReturnType<typeof Promise.withResolvers<void>>;
 /** Command roots by whether `runtime.run` has let go of them. */
 const commandRootHolds = new WeakMap<WorkerProcessTransport, Release>();

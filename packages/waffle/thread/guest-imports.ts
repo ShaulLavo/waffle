@@ -324,6 +324,15 @@ function importValue(
     return wasi[entry.name]!;
   if (entry.module === "wasi" && entry.name === "thread-spawn") return spawn;
   if (entry.module === "runtime_proc" && entry.name === "exec") return () => -58;
+  if (
+    entry.module === "runtime_proc" &&
+    (entry.name === "fork_begin" || entry.name === "fork_exit")
+  )
+    return () => -52;
+  if (entry.module === "runtime_proc" && entry.name === "fork_restore")
+    return () => {
+      throw new Error("fork_restore is unsupported on the thread route");
+    };
   if (entry.module === "runtime_proc" && objectHasOwn(options.interrupt, entry.name))
     return options.interrupt[entry.name]!;
   throw new TypeError(`unsupported thread import ${entry.module}.${entry.name}`);

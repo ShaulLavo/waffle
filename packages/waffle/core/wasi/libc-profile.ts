@@ -211,6 +211,8 @@ export function installLibcProfile(wasi: Wasi): void {
         fdflags,
         fdOut,
         (mode >>> 0) & 0o7777,
+        undefined,
+        true,
       ),
     path_create_directory_mode: (fd: number, ptr: number, len: number, mode: number) =>
       wasi.createDirectory(fd, ptr, len, (mode >>> 0) & 0o7777),

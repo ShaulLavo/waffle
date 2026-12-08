@@ -1,12 +1,15 @@
 import { bytes } from "../../memory/reservations.js";
 import { controlLoad } from "../../proc/control.js";
 import {
+  armedDirectoryStampUnits,
   findDirectoryProcess,
+  releaseDirectoryStampUnit,
   type DirectoryHandle,
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
 import type { SocketLaneManager } from "./socket-lanes.js";
+import type { ForkPrecommitCache } from "./fork-precommit.js";
 import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import type {
   PipeEndpointHandle,
@@ -39,10 +42,8 @@ import {
   type ProcessOwnerChannel,
 } from "./process-owner.js";
 import { SpawnReceipts } from "./spawn-receipts.js";
-import type { OwnerSignalTarget } from "../../proc/owner/signals.js";
 import type { OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js";
 import type { SpawnAttachment } from "../../proc/owner/attachment.js";
-import { registerTerminalSignalDelivery } from "../terminal/state.js";
 
 /** A page-hosted image's owner channel: its request area, the doorbell and the fault word. */
 type HostOwnerChannel = ProcessOwnerChannel;
@@ -65,6 +66,8 @@ export interface OwnerRootsHost {
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void;
+  /** Precommit `FORK_EXEC` target cache owned by the broker. */
+  readonly forkPrecommit?: ForkPrecommitCache;
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
   rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
   /** See `SpawnReceiptsHost.handedOut`. */
@@ -121,15 +124,18 @@ export class OwnerRoots {
       readonly key: number;
       readonly template: FilesystemIdentity;
       readonly transport: WorkerProcessTransport;
-      readonly unregisterTerminalSignals: () => void;
     }
   >();
   private readonly rootKeyToPid = new Map<number, number>();
   private readonly templates = new Map<number, FilesystemIdentity>();
-  /** Roots awaiting an enrollment sweep after the owner stops and its authority lane fences. */
+  /** Roots awaiting an enrollment and unreceived-witness sweep after owner stop + lane fence. */
   private readonly pendingSweeps = new Map<
     number,
-    { readonly registry: PipePublicationRegistry; readonly transport: WorkerProcessTransport }
+    {
+      readonly registry: PipePublicationRegistry | undefined;
+      readonly transport: WorkerProcessTransport;
+      readonly received: ReadonlySet<number>;
+    }
   >();
   private readonly sweptRoots = new Set<number>();
   private fenceReported = false;
@@ -179,6 +185,10 @@ export class OwnerRoots {
       },
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
       handedOut: (transport) => broker.handedOut(transport),
+      consumePreparedExecutable: (sourceImage, id, pid) =>
+        broker.forkPrecommit?.consume(sourceImage, id, pid),
+      evictPreparedReservation: (sourceImage, reservationPid) =>
+        broker.forkPrecommit?.evictReservation(sourceImage, reservationPid),
       report: (error) => broker.report(error),
     });
     const filesystem = options.filesystem;
@@ -228,6 +238,9 @@ export class OwnerRoots {
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
       settlePorts: (key) => broker.settlePorts(key),
+      onRefused: (key, id) => broker.forkPrecommit?.evictOnRequest(key, id),
+      onForkDisposed: (key, pid) => broker.forkPrecommit?.evictReservation(key, pid),
+      onImageSettled: (key) => broker.forkPrecommit?.evictImage(key),
       report: (error) => broker.report(error),
       fault: (error) => this.enterFault(error),
     });
@@ -266,13 +279,31 @@ export class OwnerRoots {
     this.host.releaseTtyTransfer(rootKey, transferId);
   }
 
-  notifyProcessExit(rootPid: number, pid: number, rootTransport: WorkerProcessTransport): void {
+  private notifyNoWorkerMemberStop(
+    rootKey: number,
+    logicalPid: number,
+    state: NonNullable<ReturnType<typeof findDirectoryProcess>>,
+  ): void {
+    const generation = Math.abs(controlLoad(state.imageAdmission, 0));
+    if (generation > 0) this.host.notifyMemberStopped(rootKey, logicalPid, state.pid, generation);
+  }
+
+  notifyProcessExit(
+    rootPid: number,
+    pid: number,
+    rootTransport: WorkerProcessTransport,
+    hasLaunchedWorker = false,
+  ): void {
     const root = this.roots.get(rootPid);
     if (!root) return;
     try {
       const state = findDirectoryProcess(rootTransport, pid);
-      if (!state || state.processKind === "thread") return;
+      if (!state) return;
       const logicalPid = state.processIdentity.pid;
+      if (!hasLaunchedWorker && state.parentPid !== 0) {
+        this.notifyNoWorkerMemberStop(root.key, logicalPid, state);
+      }
+      if (state.processKind === "thread") return;
       const sid = controlLoad(state.membership, 1);
       if (sid === logicalPid) this.host.notifyTtySessionLeaderExit(root.key, logicalPid);
       this.host.notifyTtyProcessExit(root.key, logicalPid);
@@ -303,22 +334,6 @@ export class OwnerRoots {
     if (!root)
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"));
     return this.host.signalJob(root.key, job, signal);
-  }
-
-  private async deliverTerminalSignal(
-    rootPid: number,
-    targets: readonly OwnerSignalTarget[],
-    signal: number,
-  ): Promise<void> {
-    const root = this.roots.get(rootPid);
-    if (!root || this.failure !== undefined || this.broker.suspended()) return;
-    const result = await this.host.signalTargets(root.key, targets, signal);
-    this.broker.signalNotice(
-      workerProcessDirectoryId(root.transport),
-      result.pids,
-      result.fatalPids,
-      signal,
-    );
   }
 
   private handleSignalNotice(notice: OwnerSignalNotice): void {
@@ -475,15 +490,12 @@ export class OwnerRoots {
 
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
-    const key = this.host.registerRoot(transport, template);
     const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
     if (data?.ttyTable?.buffer) {
       this.broker.options.filesystem.setTtyTable?.(template.pid, data.ttyTable.buffer);
     }
-    const unregisterTerminalSignals = registerTerminalSignalDelivery(transport, (targets, signal) =>
-      this.deliverTerminalSignal(transport.pid, targets, signal),
-    );
-    this.roots.set(transport.pid, { key, template, transport, unregisterTerminalSignals });
+    const key = this.host.registerRoot(transport, template);
+    this.roots.set(transport.pid, { key, template, transport });
     this.rootKeyToPid.set(key, transport.pid);
     this.templates.set(key, template);
   }
@@ -543,6 +555,50 @@ export class OwnerRoots {
     return this.host.hostSpawn(image.key, () => spawn(image.channel));
   }
 
+  private requireRootKey(pid: number): number {
+    const root = this.roots.get(pid);
+    if (!root) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted");
+    return root.key;
+  }
+
+  hostTtyOpen(
+    pid: number,
+    cols: number,
+    rows: number,
+  ): Promise<{ readonly slot: number; readonly generation: number; readonly endpointId: number }> {
+    return this.host.hostTtyOpen(this.requireRootKey(pid), cols, rows);
+  }
+
+  hostTtyWrite(pid: number, endpointId: number, bytes: Uint8Array): Promise<number> {
+    return this.host.hostTtyWrite(this.requireRootKey(pid), endpointId, bytes);
+  }
+
+  hostTtyRead(
+    pid: number,
+    endpointId: number,
+    maxBytes: number,
+  ): {
+    readonly id: number;
+    readonly promise: Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>;
+  } {
+    return this.host.hostTtyRead(this.requireRootKey(pid), endpointId, maxBytes);
+  }
+
+  hostTtyReadCancel(pid: number, id: number): void {
+    const root = this.roots.get(pid);
+    if (root) this.host.hostTtyReadCancel(root.key, id);
+  }
+
+  hostTtyResize(pid: number, endpointId: number, cols: number, rows: number): void {
+    const root = this.roots.get(pid);
+    if (root) this.host.hostTtyResize(root.key, endpointId, cols, rows);
+  }
+
+  hostTtyClose(pid: number, endpointId: number): void {
+    const root = this.roots.get(pid);
+    if (root) this.host.hostTtyClose(root.key, endpointId);
+  }
+
   /** A launched guest image of an adopted root's tree, or undefined once the owner faulted. */
   image(
     transport: WorkerProcessTransport,
@@ -586,7 +642,6 @@ export class OwnerRoots {
     for (const [transferId, ownerRoot] of this.ttyTransferRoots) {
       if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId);
     }
-    root.unregisterTerminalSignals();
     this.broker.options.filesystem.setTtyTable?.(root.template.pid, null);
     this.receipts.forgetRoot(root.key);
     try {
@@ -618,10 +673,11 @@ export class OwnerRoots {
   }
 
   /**
-   * Turn P enrolls a child in its root's pipe registry and reserves its ring ends; only turn C
-   * publishes its directory row. A fault or disposal between them leaves a pid no row, root or
-   * receipt names, which the suspension walk never visits: revoke it, releasing its ring holds,
-   * and collect its enrollment once both the owner stop and authority-lane fence are proven.
+   * Turn P enrolls a child in its root's pipe registry and reserves its ring ends; turn C
+   * publishes its directory row and arms `STAMP_WITNESS` before posting its launch payload.
+   * A fault or disposal before delivery leaves either an unpublished enrollment or a published
+   * child that never acquired a page receipt: revoke and collect its pipe enrollment and settle
+   * its exact witness once both the owner stop and authority-lane fence are proven.
    */
   private capturePendingSweeps(): void {
     for (const [rootPid, root] of this.roots) {
@@ -631,19 +687,47 @@ export class OwnerRoots {
         !this.host.rootMayBeServed(root.key)
       )
         continue;
-      const registry = this.broker.pipeRegistry(rootPid);
-      if (registry) this.pendingSweeps.set(rootPid, { registry, transport: root.transport });
+      this.pendingSweeps.set(rootPid, {
+        registry: this.broker.pipeRegistry(rootPid),
+        transport: root.transport,
+        received: new Set(this.receipts.receivedPids(root.key)),
+      });
     }
   }
 
   private sweepPending(): void {
     // Both proofs must hold: the owner is proven stopped and its authority lane is fenced.
     if (!this.host.kernelFenced || !this.host.ownerStopped) return;
-    for (const [rootPid, { registry, transport }] of this.pendingSweeps) {
+    for (const [rootPid, pending] of this.pendingSweeps) {
       this.pendingSweeps.delete(rootPid);
       this.sweptRoots.add(rootPid);
-      for (const pid of registry.enrolledPids())
-        this.sweepEnrollment(registry, rootPid, transport, pid);
+      this.sweepRoot(rootPid, pending.registry, pending.transport, pending.received);
+    }
+  }
+
+  private sweepRoot(
+    rootPid: number,
+    registry: PipePublicationRegistry | undefined,
+    transport: WorkerProcessTransport,
+    received: ReadonlySet<number>,
+  ): void {
+    const unreceived = armedDirectoryStampUnits(transport.directory).filter(
+      (unit) =>
+        unit.pid !== rootPid &&
+        !received.has(unit.pid) &&
+        !this.receipts.knows(unit.pid) &&
+        !this.broker.registered(unit.pid),
+    );
+    const unreceivedPids = new Set(unreceived.map((unit) => unit.pid));
+    const failedPids = new Set<number>();
+    if (registry) {
+      for (const pid of registry.enrolledPids()) {
+        if (!this.sweepEnrollment(registry, rootPid, transport, pid, unreceivedPids))
+          failedPids.add(pid);
+      }
+    }
+    for (const unit of unreceived) {
+      if (!failedPids.has(unit.pid)) releaseDirectoryStampUnit(unit);
     }
   }
 
@@ -669,18 +753,21 @@ export class OwnerRoots {
     rootPid: number,
     transport: WorkerProcessTransport,
     pid: number,
-  ): void {
+    unreceivedPids: ReadonlySet<number>,
+  ): boolean {
     if (
       pid === rootPid ||
       this.receipts.knows(pid) ||
-      findDirectoryProcess(transport, pid) !== undefined
+      (!unreceivedPids.has(pid) && findDirectoryProcess(transport, pid) !== undefined)
     )
-      return;
+      return true;
     try {
       registry.revoke(pid);
       registry.collectProcess(pid);
+      return true;
     } catch (error) {
       this.broker.report(error);
+      return false;
     }
   }
 

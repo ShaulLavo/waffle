@@ -93,6 +93,12 @@ export interface ProcessOwnerHostOptions {
   rootLive(rootPid: number): boolean;
   /** The image's `settlePorts` step, before its attachment port's page end closes. */
   settlePorts?(key: number): void;
+  /** The owner refused request `id` on image `key` (evicts stale precommit targets). */
+  onRefused?(key: number, id: number): void;
+  /** The owner disposed a fork reservation `(key, pid)` without launch/preset (e.g. `FORK_CANCEL`). */
+  onForkDisposed?(key: number, pid: number): void;
+  /** The owner settled retirement of image `key` (evicts cached precommit targets). */
+  onImageSettled?(key: number): void;
   report(error: unknown): void;
   /** Runs once, after every internal request promise has already been rejected. */
   fault(error: unknown, fence: Promise<boolean>): void;
@@ -210,6 +216,16 @@ export class ProcessOwnerHost {
     number,
     { readonly area: OwnerRequestArea; guest: "running" | "unmapped" | "unproven" }
   >();
+  /** Registered guest image identities for positive physical-stop `image-stopped` notifications. */
+  private readonly imageIdentities = new Map<
+    number,
+    {
+      readonly root: number;
+      readonly logicalPid: number;
+      readonly pid: number;
+      readonly generation: number;
+    }
+  >();
   /** Command-root areas, returned once the owner settles their image or stops. */
   private readonly commandAreas = new Map<number, OwnerRequestArea>();
   /** Command images that take host spawns: registered and not yet retired. */
@@ -232,6 +248,10 @@ export class ProcessOwnerHost {
   >();
   /** One-shot witnesses fired once the owner drops an image's backing (e.g. `parkLane`). */
   private readonly imageSettledHooks = new Map<number, () => void>();
+  private readonly pendingHostTty = new Map<
+    number,
+    { resolve(value: unknown): void; reject(error: unknown): void }
+  >();
   /** Roots whose registration message has been sent (or attempted) to the owner Worker. */
   private readonly sentRoots = new Set<number>();
   /** Every guest image's lane, read by its attachment join. */
@@ -362,6 +382,7 @@ export class ProcessOwnerHost {
       pipeRegistry: registry,
       ...(data.ttyTable ? { ttyTable: data.ttyTable.buffer } : {}),
       vfsAllocator: filesystem.allocator,
+      ...(filesystem.machineId === undefined ? {} : { machineId: filesystem.machineId }),
       acknowledgeSignals: true,
       fenceForkContexts: true,
     });
@@ -448,6 +469,62 @@ export class ProcessOwnerHost {
     this.postQuietly({ type: "tty-process-exit", root, logicalPid });
   }
 
+  hostTtyOpen(
+    root: number,
+    cols: number,
+    rows: number,
+  ): Promise<{ readonly slot: number; readonly generation: number; readonly endpointId: number }> {
+    return this.requestControl(this.pendingHostTty, root, (id) => ({
+      type: "host-tty-open",
+      id,
+      root,
+      cols,
+      rows,
+    })) as Promise<{
+      readonly slot: number;
+      readonly generation: number;
+      readonly endpointId: number;
+    }>;
+  }
+
+  hostTtyWrite(root: number, endpointId: number, bytes: Uint8Array): Promise<number> {
+    return this.requestControl(this.pendingHostTty, root, (id) => ({
+      type: "host-tty-write",
+      id,
+      root,
+      endpointId,
+      bytes,
+    })) as Promise<number>;
+  }
+
+  hostTtyRead(
+    root: number,
+    endpointId: number,
+    maxBytes: number,
+  ): {
+    readonly id: number;
+    readonly promise: Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>;
+  } {
+    let requestId = 0;
+    const promise = this.requestControl(this.pendingHostTty, root, (id) => {
+      requestId = id;
+      return { type: "host-tty-read", id, root, endpointId, maxBytes };
+    }) as Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>;
+    return { id: requestId, promise };
+  }
+
+  hostTtyReadCancel(root: number, id: number): void {
+    this.postQuietly({ type: "host-tty-read-cancel", id, root });
+  }
+
+  hostTtyResize(root: number, endpointId: number, cols: number, rows: number): void {
+    this.postQuietly({ type: "host-tty-resize", root, endpointId, cols, rows });
+  }
+
+  hostTtyClose(root: number, endpointId: number): void {
+    this.postQuietly({ type: "host-tty-close", root, endpointId });
+  }
+
   private requestControl<T>(
     pending: Map<number, { resolve(value: T): void; reject(error: unknown): void }>,
     root: number,
@@ -508,7 +585,16 @@ export class ProcessOwnerHost {
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const attachments = new MessageChannelConstructor();
-    if (holder === "guest") this.guestLanes.set(key, { area, guest: "running" });
+    if (holder === "guest") {
+      const state = workerProcessState(transport);
+      this.guestLanes.set(key, { area, guest: "running" });
+      this.imageIdentities.set(key, {
+        root,
+        logicalPid: state.processIdentity.pid,
+        pid: transport.pid,
+        generation: transport.generation,
+      });
+    }
     if (holder === "command") this.commandAreas.set(key, area);
     this.lanes.set(key, new OwnerLaneView(area));
     // The page end belongs to the join, not the image: image shutdown never touches it.
@@ -517,6 +603,7 @@ export class ProcessOwnerHost {
       this.post(
         {
           ...this.image(key, root, transport, filesystem),
+          ...(holder === "command" ? { hostCommand: true } : {}),
           lane: area.lane,
           body: area.body,
           ...(extra?.parkLane ? { parkLane: extra.parkLane } : {}),
@@ -573,12 +660,26 @@ export class ProcessOwnerHost {
     this.joins.stopSettled(key);
   }
 
+  /** Notify the owner that a guest image's execution has positively stopped (idempotent per key). */
+  notifyImageStopped(key: number): void {
+    const identity = this.imageIdentities.get(key);
+    if (!identity) return;
+    this.imageIdentities.delete(key);
+    this.postQuietly({ type: "image-stopped", ...identity });
+  }
+
+  /** Notify the owner that an unlaunched or rolled-back `(pid, generation)` will never run. */
+  notifyMemberStopped(root: number, logicalPid: number, pid: number, generation: number): void {
+    this.postQuietly({ type: "image-stopped", root, logicalPid, pid, generation });
+  }
+
   /**
    * Record the guest's exit proof independently of the owner's drop. An unproven guest exit keeps
    * the charge until collection even after the owner has dropped the lane.
    */
   imageStopped(key: number, unmapped: boolean): void {
     this.joins.stopSettled(key);
+    if (unmapped) this.notifyImageStopped(key);
     const entry = this.guestLanes.get(key);
     if (!entry) return;
     entry.guest = unmapped ? "unmapped" : "unproven";
@@ -718,6 +819,9 @@ export class ProcessOwnerHost {
     const ttys = Array.from(this.pendingTtyRetains.values());
     this.pendingTtyRetains.clear();
     for (const pending of ttys) pending.reject(error);
+    const hostTtys = Array.from(this.pendingHostTty.values());
+    this.pendingHostTty.clear();
+    for (const pending of hostTtys) pending.reject(error);
   }
 
   /** The page's own termination of the owner is a fault like any other. */
@@ -892,8 +996,10 @@ export class ProcessOwnerHost {
       pid: transport.pid,
       generation: transport.generation,
       vfsPid: filesystem.pid,
+      vfsLaneId: filesystem.laneId,
       caller: filesystem.caller,
       ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
+      ...(transport.hostPrograms === undefined ? {} : { hostPrograms: transport.hostPrograms }),
       ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
       ...(ttyTransfers.length ? { ttyTransfers } : {}),
     };
@@ -1016,7 +1122,10 @@ export class ProcessOwnerHost {
       this.dropRootPipes(message.key);
       this.settleRelease(message.key, true);
     }
-    if (message.type === "image") this.dropImageBacking(message.key);
+    if (message.type === "image") {
+      this.imageIdentities.delete(message.key);
+      this.dropImageBacking(message.key);
+    }
     if (message.type === "pipe-register") this.dropOwnerPipe(message.root, message.pipe.id);
     if (message.type === "exec-commit") {
       const pending = this.pendingExecCommits.get(message.id);
@@ -1036,6 +1145,15 @@ export class ProcessOwnerHost {
       const pending = this.pendingTtyRetains.get(message.id);
       this.pendingTtyRetains.delete(message.id);
       pending?.reject(new ProcessError(ProcessErrno.SRCH, "tty transfer request was not sent"));
+    }
+    if (
+      message.type === "host-tty-open" ||
+      message.type === "host-tty-write" ||
+      message.type === "host-tty-read"
+    ) {
+      const pending = this.pendingHostTty.get(message.id);
+      this.pendingHostTty.delete(message.id);
+      pending?.reject(new ProcessError(ProcessErrno.SRCH, "host tty request was not sent"));
     }
     // An owner that never received its lane never mapped it.
     if (message.type === "kernel") this.releaseKernelLane();
@@ -1191,9 +1309,14 @@ export class ProcessOwnerHost {
         return;
       case "refused":
         this.joins.refused(message.key, message.id);
+        this.options.onRefused?.(message.key, message.id);
+        return;
+      case "fork-disposed":
+        this.options.onForkDisposed?.(message.key, message.pid);
         return;
       case "image-settled":
         this.dropImageBacking(message.key);
+        this.options.onImageSettled?.(message.key);
         return;
       case "launch":
         if (this.faulted || this.disposed) return;
@@ -1226,6 +1349,11 @@ export class ProcessOwnerHost {
           this.options.resumeForkContext?.(message.imageKey, message.target),
         );
         return;
+      case "host-tty-opened":
+      case "host-tty-written":
+      case "host-tty-read-reply":
+        this.settleHostTty(message);
+        return;
     }
   }
 
@@ -1250,6 +1378,37 @@ export class ProcessOwnerHost {
         ? { type: replyType, id, ok: true }
         : { type: replyType, id, ok: false, errno: errno ?? WASI_EIO },
     );
+  }
+
+  private settleHostTty(
+    message: Extract<
+      OwnerPageMessage,
+      { type: "host-tty-opened" | "host-tty-written" | "host-tty-read-reply" }
+    >,
+  ): void {
+    const pending = this.pendingHostTty.get(message.id);
+    if (!pending) return;
+    this.pendingHostTty.delete(message.id);
+    if (!message.ok) {
+      pending.reject(new ProcessError(message.errno ?? 29, "host tty request failed"));
+      return;
+    }
+    if (message.type === "host-tty-opened") {
+      pending.resolve({
+        slot: message.slot!,
+        generation: message.generation!,
+        endpointId: message.endpointId!,
+      });
+      return;
+    }
+    if (message.type === "host-tty-written") {
+      pending.resolve(message.consumed);
+      return;
+    }
+    pending.resolve({
+      bytes: message.bytes ?? new Uint8Array(0),
+      eof: message.eof === true,
+    });
   }
 
   private settleTtyTransferRetain(

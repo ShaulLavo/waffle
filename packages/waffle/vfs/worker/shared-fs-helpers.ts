@@ -1,19 +1,28 @@
 import { validateMachineId } from "../../core/devices.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../../core/filesystem.js";
+import { decodePathBytes } from "../../core/path-bytes.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
+import type { MountSpec } from "../public/types.js";
 import {
   FileSizeLimitError,
   UnsupportedFormatError,
   VfsError,
   fsErrno,
+  isVfsIdentityRevoked,
   type FilesystemWatchHandle,
   type FilesystemWatchOptions,
   type ReadFileOptions,
   type VfsIdentity,
 } from "../runtime-bridge.js";
-import type { PathStat as VfsPathStat } from "../types.js";
+import type { ExecutableCwdContext, PathStat as VfsPathStat } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
-import type { HostResolvedExecutable, HostWatchNotification } from "./protocol.js";
+import type { PageOpfsIo } from "./opfs-io-host.js";
+import type {
+  Entry,
+  HostResolvedExecutable,
+  HostWatchNotification,
+  KernelWorkerMountConfig,
+} from "./protocol.js";
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "symlink";
@@ -30,6 +39,44 @@ export interface PathStat {
 
 /** @public Storage engine selector for the runtime filesystem root. */
 export type StorageKind = "opfs" | "indexeddb" | "memory" | "auto";
+
+/** Volatile, world-writable sticky `/tmp`: never persisted, even on a persistent root. */
+const TMP_MOUNT: KernelWorkerMountConfig = {
+  at: "/tmp",
+  type: "tmpfs",
+  rootMode: 0o1777,
+  createMountPoint: true,
+};
+
+const DEFAULT_SUPPORT_MOUNTS: readonly KernelWorkerMountConfig[] = [
+  TMP_MOUNT,
+  { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
+  { at: "/proc", type: "procfs", createMountPoint: true },
+  { at: "/dev", type: "devfs", createMountPoint: true },
+];
+
+function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
+  const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at);
+  return { ...spec, at, ...(spec.type === "diskfs" ? { catalog: true } : {}) };
+}
+
+/**
+ * The kernel mount list: the named storage root plus the default layout, or the caller's
+ * explicit Spec §12 mount list, whose diskfs volumes are catalog-issued workspace ids.
+ */
+export function kernelMounts(
+  mounts: readonly MountSpec[] | undefined,
+  storage: "opfs" | "indexeddb" | "memory",
+  workspace: string,
+  opfsIo: PageOpfsIo["mount"] | undefined,
+): readonly KernelWorkerMountConfig[] {
+  if (mounts) return mounts.map(kernelMount);
+  const root: KernelWorkerMountConfig =
+    storage === "memory"
+      ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
+      : { at: "/", type: "diskfs", workspace, backend: storage, ...opfsIo };
+  return [root].concat(DEFAULT_SUPPORT_MOUNTS);
+}
 
 export function resolveStorageKind(
   requested: StorageKind | undefined,
@@ -186,7 +233,7 @@ function watchBatchFor(msg: HostWatchNotification, nextSeq: () => bigint): Watch
   };
 }
 
-export function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: number) {
+function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: number) {
   let disposed = false;
   return {
     async asyncCall(operation: string, args: unknown[]): Promise<unknown> {
@@ -212,6 +259,37 @@ export function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: numb
       disposed = true;
       void host.closeSocketScope(scopeId).catch(() => {});
     },
+  };
+}
+
+export async function attachSocketScopeOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  allocator: SharedArrayBuffer,
+  guest: VfsIdentity,
+  directory: number,
+  isDisposed: () => boolean,
+): Promise<{
+  readonly client: { asyncCall(op: string, args: unknown[]): Promise<unknown>; dispose(): void };
+  readonly root: FileHandle;
+  readonly rootIno: number;
+}> {
+  await readyPromise;
+  if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
+  if (guest.allocator !== allocator) throw new FilesystemError(76);
+  let opened: { readonly scopeId: number; readonly rootIno: number };
+  try {
+    opened = await host.openSocketScope(guest.pid, directory, guest.caller);
+  } catch (err) {
+    if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
+    if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76);
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new FilesystemError(44);
+    throw err;
+  }
+  return {
+    root: opened.scopeId,
+    rootIno: opened.rootIno,
+    client: createSocketScopeClient(host, opened.scopeId),
   };
 }
 
@@ -377,6 +455,15 @@ export function stopAfterFailure(failure: unknown, stop: () => void | Promise<vo
   }
 }
 
+export async function lookupPathOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+): Promise<Entry | undefined> {
+  await readyPromise;
+  return host.lookup(absolutePath(path));
+}
+
 export async function resolvePathOnHost(
   host: VfsWorkerHostClient,
   readyPromise: Promise<void>,
@@ -395,11 +482,31 @@ export async function resolveExecutableOnHost(
   host: VfsWorkerHostClient,
   readyPromise: Promise<void>,
   path: string,
+  cwd?: ExecutableCwdContext,
 ): Promise<HostResolvedExecutable | undefined> {
   await readyPromise;
   try {
-    return await host.resolveExecutable(path);
+    return await host.resolveExecutable(path, cwd);
   } catch (err) {
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
+    throw err;
+  }
+}
+
+export async function readExecutableOnHost(
+  host: VfsWorkerHostClient,
+  readyPromise: Promise<void>,
+  path: string,
+  cwd?: ExecutableCwdContext,
+): Promise<Uint8Array | undefined> {
+  await readyPromise;
+  const target = cwd === undefined ? absolutePath(path) : path;
+  try {
+    return await host.readFile(target, undefined, cwd);
+  } catch (err) {
+    if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
+      return undefined;
+    }
     if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
     throw err;
   }

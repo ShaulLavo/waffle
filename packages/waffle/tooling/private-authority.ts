@@ -47,6 +47,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "browser/gpu/codec.ts": "Service-only schema decoder and encoder.",
   "browser/command-owner.ts":
     "Page-only runtime-keyed command-owner channel and trusted Preview 1 launchers.",
+  "browser/process-broker/fork-precommit.ts":
+    "Page-only precommit FORK_EXEC target resolution and prepared-target cache.",
   "proc/start-command.ts": "Page-only lazy installed command entry.",
   "proc/command-options.ts": "Page-only validation and snapshot of host command inputs.",
   "browser/run-command.ts": "Page-only command root and I/O ownership.",
@@ -62,10 +64,16 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
   "proc/owner/pipe-fence.ts": "Process-owner Worker only: its named-pipe registration fence.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
+  "proc/owner/exact-stage.ts":
+    "Process-owner Worker exact-table spawn staging; guests never import it.",
+  "proc/owner/fork.ts":
+    "Process-owner Worker fork reserve/cancel/exit/exec turns; guests never import it.",
   "proc/owner/signals.ts":
     "Process-owner Worker signal and exec-commit turns; guests never import it.",
   "proc/owner/groups.ts":
     "Process-owner Worker process-group and session turns; guests never import it.",
+  "proc/owner/stop.ts":
+    "Process-owner Worker logical job-control stop/continue state; guests never import it.",
   "proc/tty/discipline.ts": "Process-owner Worker TTY line discipline; guests never import it.",
   "proc/tty/controller.ts":
     "Process-owner Worker TTY controller and slot authority; guests never import it.",
@@ -73,7 +81,7 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/supervisor/helpers.ts":
     "Page-owned supervisor helpers, not imported by the guest bootstrap.",
-  "proc/process-retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
+  "proc/supervisor/retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
   "proc/supervisor/spawn-finalizer.ts":
     "Page-owned one-shot spawn finalizer state machine, not imported by the guest bootstrap.",
   "proc/table.ts": "Page-owned process table, not imported by the guest bootstrap.",
@@ -177,25 +185,22 @@ export const enforcedModules = [
   "thread/lane.ts",
   "thread/protocol.ts",
   "browser/worker.ts",
+  "browser/worker/job-stop.ts",
   "browser/worker/process-bindings.ts",
   "browser/worker/preview1.ts",
-  "browser/worker/preview1-terminal.ts",
   "browser/worker/memory.ts",
+  "browser/worker/fork-controller.ts",
   "browser/worker/stdio.ts",
   "browser/preview1-socket.ts",
   "browser/guarded-stream.ts",
   "browser/runtime-terminals.ts",
-  "browser/terminal-session.ts",
-  "browser/terminal/state.ts",
-  "browser/terminal/types.ts",
-  "browser/terminal-input.ts",
-  "browser/terminal-lifetime.ts",
   "browser/terminal-output.ts",
   "core/descriptors.ts",
   "group/member.ts",
   "group/protocol.ts",
   "link/dylink.ts",
   "proc/abi.ts",
+  "proc/owner/spawn-action-parse.ts",
   "proc/supervisor/access.ts",
   "proc/admission.ts",
   "core/control/cells.ts",
@@ -213,9 +218,7 @@ export const enforcedModules = [
   "proc/pipe/registry.ts",
   "proc/pipe/ring.ts",
   "proc/signals.ts",
-  "proc/terminal-lifetime.ts",
   "proc/exec.ts",
-  "proc/terminal-turn.ts",
   "proc/start-errno.ts",
   "proc/start-diagnostic.ts",
   "proc/start-failure.ts",
@@ -223,9 +226,12 @@ export const enforcedModules = [
   "proc/worker-access.ts",
   "proc/worker-client.ts",
   "proc/owner/lane.ts",
+  "proc/client-fork.ts",
+  "proc/owner/client-lane.ts",
   "proc/owner/request-codec.ts",
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",
+  "proc/owner/exact-bindings.ts",
   "proc/command-transfer.ts",
   "proc/worker-pipes.ts",
 ];
@@ -319,14 +325,6 @@ const authority = new Set([
   "OperationWriter",
   "FilesystemSection",
   "SharedFilesystemState",
-  "TerminalIdentity",
-  "TerminalContext",
-  "TerminalInput",
-  "TerminalPolicy",
-  "TerminalTurn",
-  "TerminalAuthority",
-  "TerminalAttachment",
-  "TerminalProcessLifetime",
 ]);
 const nativeOwners = new Set([
   "ObjectConstructor",
@@ -528,6 +526,55 @@ function memberDeclaration(
   return property?.valueDeclaration ?? property?.declarations?.[0];
 }
 
+function interfaceTypeNames(
+  context: InferenceContext,
+  declared: ast.InterfaceDeclaration,
+  result: Set<string>,
+  seen: Set<ast.Node>,
+): void {
+  for (const heritage of declared.heritageClauses ?? []) {
+    for (const expr of heritage.types) {
+      mergeNames(result, typeNames(context, expr.expression, seen));
+    }
+  }
+  for (const memberNode of declared.members) {
+    if (!ast.isPropertySignature(memberNode)) continue;
+    if (typeNames(context, memberNode.type, new Set(seen)).has("#private")) {
+      result.add("#private");
+    }
+  }
+}
+
+function resolveDeclaredTypeNames(
+  context: InferenceContext,
+  node: ast.Identifier,
+  result: Set<string>,
+  seen: Set<ast.Node>,
+): void {
+  const symbol = context.checker.getSymbolAtLocation(node);
+  const resolved =
+    symbol && symbol.flags & ast.SymbolFlags.Alias
+      ? context.checker.getAliasedSymbol(symbol)
+      : symbol;
+  const declared = resolved?.declarations?.find(
+    (declaration) =>
+      ast.isTypeAliasDeclaration(declaration) || ast.isInterfaceDeclaration(declaration),
+  );
+  if (
+    !declared ||
+    context.program.isSourceFileDefaultLibrary(declared.getSourceFile()) ||
+    seen.has(declared)
+  ) {
+    return;
+  }
+  seen.add(declared);
+  if (ast.isTypeAliasDeclaration(declared)) {
+    mergeNames(result, typeNames(context, declared.type, seen));
+    return;
+  }
+  interfaceTypeNames(context, declared, result, seen);
+}
+
 function typeNames(
   context: InferenceContext,
   node: ast.Node | undefined,
@@ -546,20 +593,7 @@ function typeNames(
   if (ast.isIdentifier(node)) {
     result.add(node.text);
     if (authority.has(node.text) || views.has(node.text)) result.add("#private");
-    const symbol = context.checker.getSymbolAtLocation(node);
-    const resolved =
-      symbol && symbol.flags & ast.SymbolFlags.Alias
-        ? context.checker.getAliasedSymbol(symbol)
-        : symbol;
-    const declared = resolved?.declarations?.find(ast.isTypeAliasDeclaration);
-    if (
-      declared &&
-      !context.program.isSourceFileDefaultLibrary(declared.getSourceFile()) &&
-      !seen.has(declared)
-    ) {
-      seen.add(declared);
-      mergeNames(result, typeNames(context, declared.type, seen));
-    }
+    resolveDeclaredTypeNames(context, node, result, seen);
     return result;
   }
   if (ast.isArrayTypeNode(node) || ast.isTupleTypeNode(node)) {

@@ -1,6 +1,6 @@
 import type { ProcessObservationSource } from "./observation.js";
 import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
-import type { ResolvedExecutable } from "./registry.js";
+import type { CommandPrograms, ResolvedExecutable } from "./registry.js";
 import type { ControlCells } from "./control.js";
 import { type OutcomeWord, OutcomeCell, outcomeWord, readOutcome } from "./outcome.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -21,6 +21,10 @@ import {
 export interface ProcessImage {
   /** Exact resolved registration for this image. Never supplied by a spawn request. */
   execution?: import("./registry.js").AdapterExecution;
+  /** Single-use prepared target from precommit `FORK_EXEC` resolution; consumed on launch. */
+  preparedExecutable?: ResolvedExecutable;
+  /** True when this image came from a committed `FORK_EXEC` receipt (must never fall back to registry). */
+  forkExec?: true;
   readonly generation: number;
   readonly cwd: string;
   readonly descriptors: DescriptorTable;
@@ -83,6 +87,8 @@ export interface ProcessRecord {
   readonly job: number;
   /** Fixed at spawn; see `inheritedCgroup`. */
   readonly cgroup?: string;
+  /** Per-command program admission policy, inherited by descendants and preserved across exec. */
+  readonly commandPrograms?: CommandPrograms;
   image: ProcessImage;
   replacement?: ProcessReplacement;
   replacementCleanup?: Promise<void>;
@@ -91,6 +97,8 @@ export interface ProcessRecord {
   readonly interrupt: ControlCells;
   readonly requestedSignal: ControlCells;
   readonly signalState: ControlCells;
+  readonly jobStop?: ControlCells;
+  readonly jobStopAck?: ControlCells;
   readonly outcome: OutcomeWord;
   /** Optional per-lane non-recycled park word woken on signal delivery (e.g. socket lane). */
   park?: Int32Array;

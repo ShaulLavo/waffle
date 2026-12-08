@@ -85,6 +85,11 @@ export function isInstance<T>(
 ): value is T {
   return reflectApply(functionHasInstance, constructor, [value]);
 }
+const arraySortMethod = Array.prototype.sort;
+/** Sort an array in place through the captured intrinsic without consulting `Array.prototype.sort`. */
+export function arraySort<T>(array: T[], compare: (a: T, b: T) => number): T[] {
+  return apply(arraySortMethod, array, [compare]) as T[];
+}
 /** Define an own array entry without dispatching an inherited indexed setter. */
 export function arrayAppend<T>(array: T[], value: T): void {
   const descriptor = {

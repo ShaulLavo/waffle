@@ -1,4 +1,12 @@
 import type { Readiness } from "../../core/descriptors.js";
+import {
+  checkedTtyTableWords,
+  MAX_PTYS,
+  readTtyTableBootTime,
+  stampTtyTableBootTimeOnce,
+  TTY_TABLE_BYTES,
+  TTY_TABLE_SLOT_WORDS,
+} from "../../core/tty-table-boot.js";
 import { allocateSharedControl } from "../../memory/control.ts";
 import {
   atomicsAdd,
@@ -8,10 +16,7 @@ import {
   DataViewConstructor,
   dataViewGetUint32,
   dataViewSetUint32,
-  Int32ArrayConstructor,
-  isSharedArrayBuffer,
   objectFreeze,
-  sharedArrayBufferByteLength,
   typedArrayBuffer,
   typedArrayByteLength,
   typedArrayByteOffset,
@@ -19,8 +24,7 @@ import {
   Uint8ArrayConstructor,
 } from "../intrinsics.ts";
 
-/** Hard cap on live PTYs per runtime root (<= 12.25 MiB worst-case owner queue memory). */
-export const MAX_PTYS = 64;
+export { MAX_PTYS, TTY_TABLE_BYTES };
 export const MAX_TTY_GENERATION = 0xffff_ffff;
 export const TTY_MASTER_INGRESS_CAP = 65_536;
 export const TTY_READABLE_CAP = 65_536;
@@ -40,8 +44,15 @@ export const TtyOpenFlag = objectFreeze({
   CLOEXEC: 1,
   NONBLOCK: 2,
   NOCTTY: 4,
+  RDONLY: 8,
+  WRONLY: 16,
 });
-export const TTY_OPEN_FLAGS_MASK = TtyOpenFlag.CLOEXEC | TtyOpenFlag.NONBLOCK | TtyOpenFlag.NOCTTY;
+export const TTY_OPEN_FLAGS_MASK =
+  TtyOpenFlag.CLOEXEC |
+  TtyOpenFlag.NONBLOCK |
+  TtyOpenFlag.NOCTTY |
+  TtyOpenFlag.RDONLY |
+  TtyOpenFlag.WRONLY;
 
 /** Linux generic `c_iflag` bits. */
 export const TermiosIFlag = objectFreeze({
@@ -178,8 +189,7 @@ export function createDefaultTermios(): Termios {
   cc[TermiosCC.VMIN] = 1;
   cc[TermiosCC.VSTART] = 0x11; // ^Q
   cc[TermiosCC.VSTOP] = 0x13; // ^S
-  // Pre-stop slices (2-4): VSUSP is disabled so ^Z is an ordinary byte until Slice 5.
-  cc[TermiosCC.VSUSP] = POSIX_VDISABLE;
+  cc[TermiosCC.VSUSP] = 0x1a; // ^Z
   cc[TermiosCC.VEOL] = POSIX_VDISABLE;
   cc[TermiosCC.VREPRINT] = 0x12;
   cc[TermiosCC.VDISCARD] = 0x0f;
@@ -295,8 +305,7 @@ export function decodeWinsize(src: Uint8Array): TtyWinsize {
  * Shared `TtyTable` layout: 64 cache-line-aligned slots (16 int32 words = 64 B each, 4 KiB total).
  * The process owner is the sole writer; guests and devfs read coherently via word 0's seqlock.
  */
-const SLOT_WORDS = 16;
-export const TTY_TABLE_BYTES = MAX_PTYS * SLOT_WORDS * 4;
+const SLOT_WORDS = TTY_TABLE_SLOT_WORDS;
 
 const W_SEQ = 0;
 const W_GENERATION = 1;
@@ -310,6 +319,17 @@ const W_SLAVE_NBYTES = 8;
 const W_UID = 9;
 const W_GID = 10;
 const W_MODE = 11;
+const W_MASTER_SPACE = 15;
+
+/**
+ * Bind a root's shared `TtyTable` to its mounted devfs boot timestamp before publication.
+ * Stamps an unstamped (`0n`) table once under its seqlock, accepts an already-matching table
+ * without writing, and rejects a table already stamped for a different mount.
+ */
+export function ensureTtyTableBootTime(buffer: SharedArrayBuffer, timeNs: bigint): TtyTableView {
+  stampTtyTableBootTimeOnce(buffer, timeNs);
+  return new TtyTableView(buffer);
+}
 
 const STATE_LIVE = 1;
 const STATE_OPENABLE = 2;
@@ -347,6 +367,7 @@ export interface TtySlotSnapshot {
   readonly mode: number;
   readonly master: Readiness;
   readonly slave: Readiness;
+  readonly masterIngressSpace: number;
 }
 
 export interface TtySlotPublish {
@@ -359,6 +380,7 @@ export interface TtySlotPublish {
   readonly mode: number;
   readonly master: Readiness;
   readonly slave: Readiness;
+  readonly masterIngressSpace?: number;
 }
 
 export function allocateTtyTable(
@@ -368,9 +390,7 @@ export function allocateTtyTable(
 }
 
 function checkedTtyTable(buffer: unknown): Int32Array {
-  if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== TTY_TABLE_BYTES)
-    throw new TypeError("invalid tty table shared buffer");
-  return new Int32ArrayConstructor(buffer);
+  return checkedTtyTableWords(buffer);
 }
 
 function checkedSlot(slot: number): number {
@@ -391,6 +411,7 @@ export class TtyTableWriter {
     const base = checkedSlot(slot) * SLOT_WORDS;
     const prevMasterBits = atomicsLoad(this.words, base + W_MASTER_READY);
     const prevMasterNbytes = atomicsLoad(this.words, base + W_MASTER_NBYTES);
+    const prevMasterSpace = atomicsLoad(this.words, base + W_MASTER_SPACE);
     const prevSlaveBits = atomicsLoad(this.words, base + W_SLAVE_READY);
     const prevSlaveNbytes = atomicsLoad(this.words, base + W_SLAVE_NBYTES);
     const prevGen = atomicsLoad(this.words, base + W_GENERATION);
@@ -404,6 +425,7 @@ export class TtyTableWriter {
       (state.locked ? STATE_LOCKED : 0);
 
     const masterNbytes = (state.master.nbytes ?? 0) | 0;
+    const masterSpace = (state.masterIngressSpace ?? 0) | 0;
     const slaveNbytes = (state.slave.nbytes ?? 0) | 0;
     const seq = atomicsLoad(this.words, base + W_SEQ);
     atomicsStore(this.words, base + W_SEQ, (seq + 1) | 0);
@@ -411,6 +433,7 @@ export class TtyTableWriter {
     atomicsStore(this.words, base + W_STATE, nextState);
     atomicsStore(this.words, base + W_MASTER_READY, nextMasterBits);
     atomicsStore(this.words, base + W_MASTER_NBYTES, masterNbytes);
+    atomicsStore(this.words, base + W_MASTER_SPACE, masterSpace);
     atomicsStore(this.words, base + W_SLAVE_READY, nextSlaveBits);
     atomicsStore(this.words, base + W_SLAVE_NBYTES, slaveNbytes);
     atomicsStore(this.words, base + W_UID, state.uid | 0);
@@ -419,7 +442,12 @@ export class TtyTableWriter {
     atomicsStore(this.words, base + W_SEQ, (seq + 2) | 0);
 
     const slotChanged = prevGen !== (state.generation | 0) || prevState !== nextState;
-    if (slotChanged || prevMasterBits !== nextMasterBits || prevMasterNbytes !== masterNbytes) {
+    if (
+      slotChanged ||
+      prevMasterBits !== nextMasterBits ||
+      prevMasterNbytes !== masterNbytes ||
+      prevMasterSpace !== masterSpace
+    ) {
       atomicsAdd(this.words, base + W_MASTER_NOTIFY, 1);
       atomicsNotify(this.words, base + W_MASTER_NOTIFY);
     }
@@ -452,6 +480,9 @@ export class TtyTableView {
     this.words = checkedTtyTable(buffer);
     this.buffer = buffer;
   }
+  get bootTimeNs(): bigint {
+    return readTtyTableBootTime(this.words);
+  }
   notificationCell(slot: number, role: TtyRole): Int32Array {
     const base = checkedSlot(slot) * SLOT_WORDS;
     const word = base + (role === "master" ? W_MASTER_NOTIFY : W_SLAVE_NOTIFY);
@@ -466,6 +497,7 @@ export class TtyTableView {
       const state = atomicsLoad(this.words, base + W_STATE);
       const masterBits = atomicsLoad(this.words, base + W_MASTER_READY);
       const masterNbytes = atomicsLoad(this.words, base + W_MASTER_NBYTES);
+      const masterIngressSpace = atomicsLoad(this.words, base + W_MASTER_SPACE) >>> 0;
       const slaveBits = atomicsLoad(this.words, base + W_SLAVE_READY);
       const slaveNbytes = atomicsLoad(this.words, base + W_SLAVE_NBYTES);
       const uid = atomicsLoad(this.words, base + W_UID) >>> 0;
@@ -484,6 +516,7 @@ export class TtyTableView {
         mode,
         master: unpackReadiness(masterBits, masterNbytes),
         slave: unpackReadiness(slaveBits, slaveNbytes),
+        masterIngressSpace,
       };
     }
   }
@@ -492,4 +525,44 @@ export class TtyTableView {
     if (!snap.live || snap.generation !== expectedGeneration >>> 0) return DEAD_READINESS;
     return role === "master" ? snap.master : snap.slave;
   }
+}
+
+export function ttyIoctlOutputLength(req: number): number {
+  if (req === TtyIoctl.TCGETS) return TERMIOS_BYTES;
+  if (req === TtyIoctl.TIOCGWINSZ) return WINSIZE_BYTES;
+  if (
+    req === TtyIoctl.TIOCGPGRP ||
+    req === TtyIoctl.TIOCGSID ||
+    req === TtyIoctl.TIOCGPTN ||
+    req === TtyIoctl.FIONREAD
+  )
+    return 4;
+  return 0;
+}
+
+export function ttyIoctlInputLength(req: number): number {
+  if (req === TtyIoctl.TCSETS || req === TtyIoctl.TCSETSW || req === TtyIoctl.TCSETSF)
+    return TERMIOS_BYTES;
+  if (req === TtyIoctl.TIOCSWINSZ) return WINSIZE_BYTES;
+  return 0;
+}
+
+export const TTY_JOB_CONTROL_RETRY_ERRNO = 1024;
+/** Negative owner-lane reply code returned when a background TTY op stopped its caller. */
+export const TTY_JOB_CONTROL_RETRY = -TTY_JOB_CONTROL_RETRY_ERRNO;
+export const TTY_FORK_CHILD_SIGTTIN_ERRNO = 1025;
+/** Negative owner-lane reply code asking a Phase 1 fork child to dispatch its local SIGTTIN handler. */
+export const TTY_FORK_CHILD_SIGTTIN = -TTY_FORK_CHILD_SIGTTIN_ERRNO;
+export const TTY_FORK_CHILD_SIGTTOU_ERRNO = 1026;
+/** Negative owner-lane reply code asking a Phase 1 fork child to dispatch its local SIGTTOU handler. */
+export const TTY_FORK_CHILD_SIGTTOU = -TTY_FORK_CHILD_SIGTTOU_ERRNO;
+
+export function isTtyIntArgIoctl(req: number): boolean {
+  return (
+    req === TtyIoctl.TIOCSCTTY ||
+    req === TtyIoctl.TIOCNOTTY ||
+    req === TtyIoctl.TCFLSH ||
+    req === TtyIoctl.TCSBRK ||
+    req === TtyIoctl.TCXONC
+  );
 }

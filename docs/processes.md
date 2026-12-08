@@ -56,7 +56,7 @@ Every process carries a POSIX process group ID (`pgid`) and session ID (`sid`) i
 
 ## Signals and cooperative interruption
 
-Waffle supports Linux signal numbers 1 to 31 and 34 to 64 (stop signals 19 to 22 return `ENOTSUP`; there is no stopped state).
+Waffle supports Linux signal numbers 1 to 31 and 34 to 64, including job-control stop and continue (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `SIGCONT`, `waitpid` with `WUNTRACED`/`WCONTINUED`, `VSUSP` (`^Z`), background controlling-TTY enforcement, and orphaned-group `SIGHUP`+`SIGCONT`).
 
 Because browsers cannot preempt a synchronous WebAssembly loop from outside the worker, Waffle solves interruption in two layers:
 
@@ -68,11 +68,11 @@ Because browsers cannot preempt a synchronous WebAssembly loop from outside the 
 - **Pipes:** Each pipe is a 64 KiB shared-memory ring buffer supporting up to 16 writers and 16 readers by default. Writes that complete before another write starts are strictly ordered across processes. Nonblocking flags (`FDFLAG_NONBLOCK`), `poll_oneoff` readiness, and `EPIPE`/`SIGPIPE` follow POSIX rules.
 - **Unix-domain sockets:** Guests in the same runtime can listen on and connect to pathname stream sockets (real VFS nodes like `/tmp/app.sock`) and Linux abstract names (`\0worker.sock`). Bytes travel over the same in-memory stream rings as loopback TCP. See [Unix-domain stream sockets](unix-sockets.md).
 
-## Guest PTYs and terminal control
+## Guest PTYs and host terminals
 
-Waffle provides master/slave PTY pairs backed by shared-memory rings plus a 16-byte atomic geometry header (`cols`, `rows`, and monotonic resize sequence) so `TIOCGWINSZ` and `SIGWINCH` propagate between the host terminal emulator (such as Ghostty WebGPU or xterm.js) and interactive guests.
+Waffle provides one process-owner `TtyController` and POSIX line discipline per runtime root (`proc/tty/`), exposed to guests through `/dev/ptmx`, `/dev/pts/N`, `/dev/tty`, and standard `<termios.h>` / `ioctl` calls (`tcgetattr`, `tcsetattr`, `TIOCGWINSZ`, `TIOCSWINSZ`, `tcsetpgrp`).
 
-Page-owned terminal mutations run through `TerminalAuthority.control(work, { signal })`, which serializes foreground group switches and mode changes without blocking the page thread. Interactive terminal provenance propagates automatically through Waffle's built-in `preview1` worker so commands spawned via `/usr/bin/env` keep their TTY. See [Waiting terminal control](terminal-control.md) and [Terminal lifetime](terminal-lifetime.md).
+Host applications open an interactive PTY master with `const tty = runtime.openTerminal({ cols, rows })` and attach commands via `runtime.spawn(exe, args, { terminal: tty })`. Each spawned command starts as a new session leader with `tty` as its controlling terminal and foreground process group. Host `tty.write()`, `tty.writable()`, pull-based `tty.output`, `tty.resize()`, and `tty.close()` provide bidirectional backpressure and `SIGWINCH`/`SIGHUP` delivery directly through the process owner.
 
 ## WASI threads, shared-memory groups, and dynamic linking
 

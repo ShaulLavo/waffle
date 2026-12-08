@@ -11,9 +11,8 @@ globalThis.onmessage = ({ data }: MessageEvent<ProcessStartWorkerRequest>) => {
       throw new Error(`start control gate ${index} timed out`);
   };
   void bootstrap(data, {
-    resolveTerminal() {
+    beforeBindings() {
       hold(0);
-      return undefined;
     },
     imports(_imports, { wasi }) {
       if (wasi.descriptors.get(1)?.resource.kind !== "pipe")

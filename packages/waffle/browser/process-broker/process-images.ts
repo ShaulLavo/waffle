@@ -213,6 +213,7 @@ interface ImageHost {
   processOwnerImageStopSettled(key: number): void;
   /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
   processOwnerImageStopped(key: number, unmapped: boolean): void;
+  processOwnerGroupMemberStopped(key: number): void;
   /** What its Worker's terminate waits for on the image's attachment port. */
   processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain;
   launchState(context: ProcessContext): ImageLaunch;
@@ -286,6 +287,7 @@ export class ProcessImages {
       reservations: options.reservations,
       activateSocketRouter: options.activateSocketRouter,
       currentSocketRouter: options.currentSocketRouter,
+      registerSignalPark: (pid, park) => owners.signals.registerPark(pid, park),
       suspended: () => host.suspended(),
       report: (error) => host.report(error),
     });
@@ -543,11 +545,10 @@ export class ProcessImages {
     if (child && this.currentChild(child) && !child.failed) return "current";
   }
 
-  quiesceFinal(pid: number, terminalFence: () => void | Promise<void>): void | Promise<void> {
+  quiesceFinal(pid: number): void | Promise<void> {
     const child = this.children.get(pid);
     if (!child || child.finalQuiet) return;
-    const terminal = terminalFence();
-    return (child.finalFence ??= Promise.all([this.imageFence(child), terminal])
+    return (child.finalFence ??= Promise.resolve(this.imageFence(child))
       .then(() => this.owners.commands.joinExec(child.transport))
       .then(() => {
         this.host.collect(pid);
@@ -1045,20 +1046,10 @@ export class ProcessImages {
       // The group reservation has not been transferred to a Worker yet.
       child.group?.abort();
       ticket.abort();
-      child.failed = true;
-      this.disposeNotifications(child);
-      this.disposeNetwork(child);
-      connection?.port.close();
+      this.abortChildStartup(child, connection);
       throw error;
     }
-    const socketHold = child.socketLane;
-    const processOwner = this.registerOwnerImage(
-      child,
-      transport,
-      filesystem,
-      connection!,
-      socketHold,
-    );
+    const processOwner = this.registerOwnerImage(child, transport, filesystem, connection!);
     const request = {
       ...options.request,
       ...(processOwner ? { processOwner } : {}),
@@ -1075,7 +1066,7 @@ export class ProcessImages {
       notifications: child.notifications?.connection,
       terminalOutput: output.buffer,
       network: options.network?.connection,
-      socketLane: this.socketLanes.connectionOf(socketHold),
+      socketLane: this.socketLanes.connectionOf(child.socketLane),
       graphics: options.graphics?.connection,
     };
     const group = child.group?.launch();
@@ -1085,24 +1076,26 @@ export class ProcessImages {
       message: (data) => this.childMessage(child, options, data),
       error: (event) => this.childError(child, event),
       publicationFailed: () => {
-        child.failed = true;
-        this.disposeNotifications(child);
-        request.filesystem.port.close();
-        this.socketLanes.closeGuestPort(socketHold);
+        this.socketLanes.closeGuestPort(child.socketLane);
         processOwner?.attachments.close();
-        this.disposeNetwork(child);
+        this.abortChildStartup(child, request.filesystem);
       },
     });
     this.socketLanes.publish(
-      socketHold,
+      child.socketLane,
       child.failed,
       context.pid,
       filesystem,
       child.ownerImage,
       options.networkConnect,
-      (pid, park) => this.owners.signals.registerPark(pid, park),
     );
     return { terminate: () => this.stopWorker(child) };
+  }
+  private abortChildStartup(child: RuntimeChild, connection?: FilesystemConnection): void {
+    child.failed = true;
+    this.disposeNotifications(child);
+    connection?.port.close();
+    this.disposeNetwork(child);
   }
   /** The `settlePorts` step of the image registered with the owner as `key`, if still known. */
   settleOwnerPorts(key: number): void {
@@ -1115,24 +1108,17 @@ export class ProcessImages {
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
     connection: FilesystemConnection,
-    socketHold?: SocketLaneHold,
   ): ProcessOwnerChannel | undefined {
     try {
-      const owner = this.host.processOwnerImage(
-        transport,
-        filesystem,
-        this.socketLanes.ownerExtra(socketHold),
-      );
+      const extra = this.socketLanes.ownerExtra(child.socketLane);
+      const owner = this.host.processOwnerImage(transport, filesystem, extra);
       if (!owner) return undefined;
-      if (socketHold) socketHold.postedToOwner = true;
+      if (child.socketLane) child.socketLane.postedToOwner = true;
       child.ownerImage = owner.key;
       child.context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
       return owner.channel;
     } catch (error) {
-      child.failed = true;
-      this.disposeNotifications(child);
-      this.disposeNetwork(child);
-      connection.port.close();
+      this.abortChildStartup(child, connection);
       throw error;
     }
   }
@@ -1506,8 +1492,13 @@ export class ProcessImages {
       if (child.replacementAcknowledged)
         child.reaped = this.options.filesystem.reap(child.filesystem);
       if (child.reaped) await child.reaped.catch(() => {});
-      child.group?.stopped();
-      if (child.ownerImage !== undefined) this.host.processOwnerImageStopSettled(child.ownerImage);
+      const ownerImage = child.ownerImage;
+      child.group?.stopped(
+        ownerImage !== undefined
+          ? () => this.host.processOwnerGroupMemberStopped(ownerImage)
+          : undefined,
+      );
+      if (ownerImage !== undefined) this.host.processOwnerImageStopSettled(ownerImage);
       const unmapped = this.settleUnmapping(child);
       if (replacing && unmapped) child.unmapping = unmapped;
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
@@ -1549,7 +1540,14 @@ export class ProcessImages {
       this.socketLanes.settleGuest(child.socketLane, proven);
     };
     if (child.group || !detached) {
-      // A group member's stop is no exit proof: its Worker may still map its lanes.
+      // A group member's stop is no exit proof for SAB unmapping: its Worker may still map lanes.
+      // When the platform still provides a trusted Worker close observer (e.g. Bun without WebLocks),
+      // forward positive execution stop to the process owner once the observer confirms exit.
+      if (child.group && detached && ownerImage !== undefined) {
+        detached.observer.whenExited((proven) => {
+          if (proven) this.host.processOwnerGroupMemberStopped(ownerImage);
+        });
+      }
       settle(!child.group);
       return;
     }

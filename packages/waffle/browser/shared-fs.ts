@@ -1,9 +1,9 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
+import { stampTtyTableBootTimeOnce } from "../core/tty-table-boot.js";
 import { RECHECK_MS } from "../core/lifetime.js";
 import { ExitDeadline } from "./exit-deadline.js";
 import { createSocketKernelBridge } from "../vfs/worker/socket-bridge.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
-import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
 import {
   bytes,
@@ -55,7 +55,14 @@ import {
   type VfsIdentity,
   type WriteFileOptions,
 } from "../vfs/runtime-bridge.js";
-import type { BytePath, FileIdentity, RootOptions, SyncResult, VolumeId } from "../vfs/types.js";
+import type {
+  BytePath,
+  ExecutableCwdContext,
+  FileIdentity,
+  RootOptions,
+  SyncResult,
+  VolumeId,
+} from "../vfs/types.js";
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js";
@@ -65,7 +72,6 @@ import {
   type Entry,
   type FileMatchResult,
   type HostResolvedExecutable,
-  type KernelWorkerMountConfig,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { RollbackError } from "./rollback-error.js";
@@ -74,17 +80,19 @@ import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 import {
   FilesystemStartupStopError,
   abandonedStartupError,
-  absolutePath,
+  attachSocketScopeOnHost,
   attemptStop,
-  createSocketScopeClient,
   createWatchHandle,
   initProcessCwdOnHost,
+  kernelMounts,
   listFilesOnHost,
+  lookupPathOnHost,
   machineIdFor,
   mkdirpOnHost,
   movePathOnHost,
   normalizeError,
   openDirectoryHandleOnHost,
+  readExecutableOnHost,
   readFileOnHost,
   removePathOnHost,
   reportFailure,
@@ -243,44 +251,6 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
   return worker ? createPageOpfsIo(worker) : undefined;
 }
 
-/** Volatile, world-writable sticky `/tmp`: never persisted, even on a persistent root. */
-const TMP_MOUNT: KernelWorkerMountConfig = {
-  at: "/tmp",
-  type: "tmpfs",
-  rootMode: 0o1777,
-  createMountPoint: true,
-};
-
-const DEFAULT_SUPPORT_MOUNTS: readonly KernelWorkerMountConfig[] = [
-  TMP_MOUNT,
-  { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
-  { at: "/proc", type: "procfs", createMountPoint: true },
-  { at: "/dev", type: "devfs", createMountPoint: true },
-];
-
-/**
- * The kernel mount list: the named storage root plus the default layout, or the caller's
- * explicit Spec §12 mount list, whose diskfs volumes are catalog-issued workspace ids.
- */
-function kernelMounts(
-  options: SharedFilesystemOptions,
-  storage: "opfs" | "indexeddb" | "memory",
-  workspace: string,
-  opfsIo: PageOpfsIo["mount"] | undefined,
-): readonly KernelWorkerMountConfig[] {
-  if (options.mounts) return options.mounts.map(kernelMount);
-  const root: KernelWorkerMountConfig =
-    storage === "memory"
-      ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
-      : { at: "/", type: "diskfs", workspace, backend: storage, ...opfsIo };
-  return [root].concat(DEFAULT_SUPPORT_MOUNTS);
-}
-
-function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
-  const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at);
-  return { ...spec, at, ...(spec.type === "diskfs" ? { catalog: true } : {}) };
-}
-
 /**
  * The page's answer to a kernel release request. A request delivered after the kernel's deadline
  * declines without calling the handler, and the handler gets only the time the kernel has left;
@@ -426,6 +396,8 @@ export class SharedFilesystem {
    * to end its parked waits. Disposal reports this, since the final sync may never have run.
    */
   private shutdownLoss: VfsOwnerLostError | undefined;
+  private readonly devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
+  private readonly stampedTtyTables = new WeakSet<SharedArrayBuffer>();
 
   constructor(
     options: SharedFilesystemOptions = {},
@@ -474,7 +446,7 @@ export class SharedFilesystem {
     const opfsIo =
       storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : undefined;
     this.opfsIo = opfsIo;
-    const mounts = kernelMounts(options, storage, workspace, opfsIo?.mount);
+    const mounts = kernelMounts(options.mounts, storage, workspace, opfsIo?.mount);
     let worker: Worker;
     try {
       worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
@@ -490,6 +462,7 @@ export class SharedFilesystem {
       VfsWorkerHostClient.createForOwner(
         {
           mounts,
+          devfsBootTimeNs: this.devfsBootTimeNs,
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
             ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
             : {}),
@@ -927,6 +900,10 @@ export class SharedFilesystem {
 
   setTtyTable(pid: number, buffer: SharedArrayBuffer | null): void {
     if (this.disposed) return;
+    if (buffer && !this.stampedTtyTables.has(buffer)) {
+      stampTtyTableBootTimeOnce(buffer, this.devfsBootTimeNs);
+      this.stampedTtyTables.add(buffer);
+    }
     void this.host.setTtyTable(pid, buffer).catch(() => {});
   }
 
@@ -990,7 +967,7 @@ export class SharedFilesystem {
       attaching = true;
       const attachGeneration = beginLaneAttach(identity.sab);
       this.postingLane(identity);
-      await this.host.attachSpawnedLane(
+      const attached = await this.host.attachSpawnedLane(
         identity.laneId,
         identity.pid,
         identity.sab,
@@ -1005,7 +982,13 @@ export class SharedFilesystem {
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity);
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
-      return { identity, kernelFds, publish, rollback };
+      return {
+        identity,
+        kernelFds,
+        ...(attached !== undefined ? { stagedCwd: attached.stagedCwd } : {}),
+        publish,
+        rollback,
+      };
     } catch (error) {
       // The exec caller sees the kernel's errno, converted at this boundary.
       const refusal = isVfsErrnoError(error)
@@ -1865,10 +1848,7 @@ export class SharedFilesystem {
   }
 
   lookup(path: string): Promise<Entry | undefined> {
-    return this.admit(async () => {
-      await this.readyPromise;
-      return this.host.lookup(absolutePath(path));
-    });
+    return this.admit(() => lookupPathOnHost(this.host, this.readyPromise, path));
   }
 
   /** Walk the path in the kernel; lexical `..` cancellation is not resolution. */
@@ -1877,8 +1857,16 @@ export class SharedFilesystem {
   }
 
   /** Internal VFS-owned executable lookup for `ExecutableRegistry`. Never exposed publicly. */
-  resolveExecutable(path: string): Promise<HostResolvedExecutable | undefined> {
-    return this.admit(() => resolveExecutableOnHost(this.host, this.readyPromise, path));
+  resolveExecutable(
+    path: string,
+    cwd?: ExecutableCwdContext,
+  ): Promise<HostResolvedExecutable | undefined> {
+    return this.admit(() => resolveExecutableOnHost(this.host, this.readyPromise, path, cwd));
+  }
+
+  /** Internal VFS-owned executable script/marker read for `ExecutableRegistry`. Never exposed publicly. */
+  readExecutable(path: string, cwd?: ExecutableCwdContext): Promise<Uint8Array | undefined> {
+    return this.admit(() => readExecutableOnHost(this.host, this.readyPromise, path, cwd));
   }
 
   /** Internal read-only no-follow `ROOT_CALLER` marker/alias matcher for `installPrograms`. */
@@ -1951,7 +1939,7 @@ export class SharedFilesystem {
     return createWatchHandle(this.readyPromise, this.host, this.activeWatches, path, options);
   }
 
-  async attachSocketScope(
+  attachSocketScope(
     guest: VfsIdentity,
     directory: number,
   ): Promise<{
@@ -1959,23 +1947,14 @@ export class SharedFilesystem {
     readonly root: FileHandle;
     readonly rootIno: number;
   }> {
-    await this.readyPromise;
-    if (this.disposed || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
-    if (guest.allocator !== this.allocator) throw new FilesystemError(76);
-    let opened: { readonly scopeId: number; readonly rootIno: number };
-    try {
-      opened = await this.host.openSocketScope(guest.pid, directory, guest.caller);
-    } catch (err) {
-      if (this.disposed || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
-      if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76);
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new FilesystemError(44);
-      throw err;
-    }
-    return {
-      root: opened.scopeId,
-      rootIno: opened.rootIno,
-      client: createSocketScopeClient(this.host, opened.scopeId),
-    };
+    return attachSocketScopeOnHost(
+      this.host,
+      this.readyPromise,
+      this.allocator,
+      guest,
+      directory,
+      () => this.disposed,
+    );
   }
 
   /** Subscribe to immediate `refs: 1 -> 0` descriptor close notifications from the fs kernel. */

@@ -35,6 +35,7 @@ import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessTable } from "../proc/table.js";
 import { TtyController } from "../proc/tty/controller.js";
+import { createLogicalStopStore } from "../proc/owner/stop.js";
 import { allocateTtyTable } from "../proc/tty/table.js";
 import { ProcessErrno, ProcessError, type ProcessContext } from "../proc/types.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
@@ -45,7 +46,7 @@ import {
 } from "../proc/worker-client.js";
 import { guestRequest } from "./owner-page-helpers.js";
 
-const PROCESS_WORDS = 87 + START_DIAGNOSTIC_WORDS;
+const PROCESS_WORDS = 89 + START_DIAGNOSTIC_WORDS;
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
 
 const minimalWasm = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -88,6 +89,7 @@ function makeOwnerImage(capacity = 4, pidStart?: number, jobStart?: number) {
       vfsAllocator: new SharedArrayBuffer(8),
       ttyTable,
       ttys,
+      jobControl: createLogicalStopStore(),
     },
     handle: { directory: root.directory, slot: root.slot, pid: root.pid },
     generation: 1,
@@ -261,8 +263,43 @@ test("Gate 4: pre-arming rollback releases kernel context before releaseUnarmedD
   expect(events).toEqual(["spawnFds:active=1", "exitProcess:active=1"]);
   expect(admissionActive(root.directory)).toBe(0n);
 
-  // 2. Post-arming rollback: kill parent AFTER STAMP_WITNESS is armed (before publication) -> witness settles to 0 and active -> 0 before row frees!
-  const postRes = await serveSpawn(
+  // 2. Post-arming rollback: refuse AFTER STAMP_WITNESS is armed on the phase-2 row (before
+  // publication) -> kernel cleanup finishes before STAMP_WITNESS settles and the row frees.
+  const postEvents: string[] = [];
+  let armedSlot = -1;
+  let armedPid = 0;
+  let retiredFlag = false;
+  Object.defineProperty(image, "retired", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (retiredFlag) return true;
+      for (let slot = 1; slot < 4; slot++) {
+        const raw = rowWords(root.directory, slot);
+        const token = Atomics.load(raw, 0);
+        const pid = Number(token >> 32n);
+        if (
+          pid !== 0 &&
+          (token & 0xffffffffn) === 2n &&
+          Atomics.load(raw, STAMP_WITNESS) === packedControl(pid, 1)
+        ) {
+          armedSlot = slot;
+          armedPid = pid;
+          postEvents.push(`armed:phase=2:witness=1:active=${admissionActive(root.directory)}`);
+          retiredFlag = true;
+          return true;
+        }
+      }
+      return false;
+    },
+    set(value: boolean) {
+      retiredFlag = value;
+    },
+  });
+  const exitEntered = Promise.withResolvers<void>();
+  const exitGate = Promise.withResolvers<void>();
+  let postSettled = false;
+  const postPromise = serveSpawn(
     image,
     {
       executable: "child",
@@ -271,14 +308,34 @@ test("Gate 4: pre-arming rollback releases kernel context before releaseUnarmedD
       cwd: "/",
       job: 0,
       fds: [],
-      resources: [],
-      bindings: [],
+      resources: [{ kind: "vfs", resource: "file", kernelFd: 3 }],
+      bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
       cells: [],
     },
     {
-      barrier: (step) => {
-        if (step === "cloned") image.retired = true;
-      },
+      kernel: {
+        async spawnFds() {
+          postEvents.push(`spawnFds:active=${admissionActive(root.directory)}`);
+          return [11];
+        },
+        async exitProcess() {
+          const raw = rowWords(root.directory, armedSlot);
+          const phaseStart = Number(Atomics.load(raw, 0) & 0xffffffffn);
+          const witnessStart =
+            Atomics.load(raw, STAMP_WITNESS) === packedControl(armedPid, 1) ? 1 : 0;
+          postEvents.push(
+            `exitProcess:start:phase=${phaseStart}:witness=${witnessStart}:active=${admissionActive(root.directory)}`,
+          );
+          exitEntered.resolve();
+          await exitGate.promise;
+          const phaseEnd = Number(Atomics.load(raw, 0) & 0xffffffffn);
+          const witnessEnd =
+            Atomics.load(raw, STAMP_WITNESS) === packedControl(armedPid, 1) ? 1 : 0;
+          postEvents.push(
+            `exitProcess:end:phase=${phaseEnd}:witness=${witnessEnd}:active=${admissionActive(root.directory)}`,
+          );
+        },
+      } as never,
       launch() {
         throw new Error("should not launch");
       },
@@ -287,8 +344,32 @@ test("Gate 4: pre-arming rollback releases kernel context before releaseUnarmedD
       },
     },
     { id: 2 },
-  );
+  ).then((code) => {
+    postSettled = true;
+    return code;
+  });
+
+  await exitEntered.promise;
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  expect(postSettled).toBe(false);
+  expect(armedSlot).toBeGreaterThan(0);
+  expect(armedPid).toBeGreaterThan(0);
+  const armedRaw = rowWords(root.directory, armedSlot);
+  expect(Atomics.load(armedRaw, 0)).toBe(packedControl(armedPid, 2));
+  expect(Atomics.load(armedRaw, STAMP_WITNESS)).toBe(packedControl(armedPid, 1));
+  expect(admissionActive(root.directory)).toBe(1n);
+
+  exitGate.resolve();
+  const postRes = await postPromise;
   expect(postRes).toBe(-ProcessErrno.SRCH);
+  expect(postEvents).toEqual([
+    "spawnFds:active=1",
+    "armed:phase=2:witness=1:active=1",
+    "exitProcess:start:phase=2:witness=1:active=1",
+    "exitProcess:end:phase=2:witness=1:active=1",
+  ]);
+  expect(Atomics.load(armedRaw, STAMP_WITNESS)).toBe(packedControl(armedPid, 0));
+  expect(Atomics.load(armedRaw, 0)).toBe(0n);
   expect(admissionActive(root.directory)).toBe(0n);
   expect(directorySlots(root.directory)).toHaveLength(1);
 });

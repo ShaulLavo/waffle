@@ -1,21 +1,25 @@
 import type { Wasi, Stream } from "../../core/index.js";
+import type { TtyDeviceOpener } from "../../core/wasi/constants.js";
 import type { ProcessABI } from "../../proc/abi.js";
 import type { VfsRuntimeClient as FilesystemClient } from "../../vfs/runtime-bridge.js";
 import {
   arrayAppend,
   closePort,
+  isInstance,
   listenAbort,
   objectEntries,
+  reflectApply,
   SetConstructor,
   setAdd,
   unlistenAbort,
 } from "../../proc/intrinsics.ts";
+import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import { controlWait } from "../../proc/control.js";
-import { assertTerminalWaitAllowed } from "../../proc/terminal-turn.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
-import { requestSignal, signalPending, type SignalTransport } from "../../proc/signals.js";
-import { Signal } from "../../proc/types.js";
+import { requestSignal, signalPending, type SignalView } from "../../proc/signals.js";
+import { ProcessError, Signal } from "../../proc/types.js";
 import type {
+  WorkerProcessClient,
   WorkerProcessClientOptions,
   WorkerProcessMessage,
   WorkerProcessOwner,
@@ -30,9 +34,11 @@ import type { createFilesystemDescriptorCodec } from "../../proc/filesystem-code
 import type { Preview1NetworkConnection } from "../preview1-network-types.js";
 import type { SocketLaneConnection } from "../net/socket-lane-layout.js";
 import type { createRuntimeTerminalCodec } from "../runtime-terminals.js";
+import type { GuestOperationBinding } from "../operations/protocol.js";
 import type { observePipePoll } from "../operations/guest.js";
+import type { OperationWriter } from "../operations/writer.js";
 import { deliveredTerminalOutput, type TerminalOutputWriter } from "../terminal-output.js";
-import type { WorkerExecutor } from "../worker.js";
+import type { RuntimeWorkerHost, WorkerExecutor } from "../worker.js";
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>;
@@ -42,8 +48,7 @@ interface ProcessBindingOptions {
   fs: FilesystemClient;
   transport: WorkerProcessTransport;
   wasi: Wasi;
-  executor: Pick<WorkerExecutor, "resolveTerminal" | "spawnData">;
-  discardedStdio: Stream[];
+  executor: Pick<WorkerExecutor, "spawnData">;
   hostOutput: TerminalOutputWriter | undefined;
   output(type: "stdout" | "stderr", data: Uint8Array): number;
   cancellation: AbortController;
@@ -51,9 +56,11 @@ interface ProcessBindingOptions {
   postMessage(message: WorkerProcessMessage): void;
   checkActive(): void;
   checkIoActive(): void;
+  parkIfStopped?(): void;
   onExecCommit(handoff: ExecDescriptorHandoff): void;
   onThreadSpawn(): void;
   processOwner?: WorkerProcessOwner;
+  signalView?: SignalView;
   ttyTransport?(): TtyEndpointTransport;
   importSocket?: (kernelFd: number, handle: number) => Stream;
 }
@@ -87,6 +94,7 @@ export function processBindingOptions(
   const pipes = new WorkerPipeHost({
     allocateShared: options.allocateShared,
     transport,
+    checkActive,
     ...(attachments ? { notice: (handle) => attachments.postPipe(handle) } : {}),
     fallback: createFilesystemDescriptorCodec(fs, fsCodecOptions),
     registry: workerProcessPipeRegistry(transport),
@@ -136,9 +144,6 @@ export function processBindingOptions(
     codec: createRuntimeTerminalCodec({
       fallback: pipes.codec(undefined, options.ttyTransport),
       descriptors,
-      resolveTerminal: executor.resolveTerminal
-        ? (target) => transferStdio(executor.resolveTerminal!(target), options.discardedStdio)
-        : undefined,
       output:
         options.hostOutput ??
         deliveredTerminalOutput((target, data) =>
@@ -159,7 +164,9 @@ export function processBindingOptions(
     },
     prepareExec,
     describeSpawn,
+    ...(options.parkIfStopped ? { parkIfStopped: options.parkIfStopped } : {}),
     ...(options.processOwner ? { processOwner: options.processOwner } : {}),
+    ...(options.signalView ? { signalView: options.signalView } : {}),
   };
 }
 
@@ -200,6 +207,21 @@ export function bindingTargets(
   return fds;
 }
 
+export function createWorkerTtyDeviceOpener(
+  runtimeProcess: WorkerProcessClient,
+  checkActive: () => void,
+): TtyDeviceOpener {
+  return (device, flags) => {
+    checkActive();
+    try {
+      return runtimeProcess.ttyOpenDevice(runtimeProcess.pid, device, flags);
+    } catch (error) {
+      if (isInstance(error, ProcessError)) return error.errno;
+      throw error;
+    }
+  };
+}
+
 export function installProcessImports(
   target: Record<string, (...args: number[]) => number | void>,
   imports: ProcessABI["imports"],
@@ -219,7 +241,6 @@ export function installProcessImports(
     };
   }
 }
-
 export async function prepareKernelSockets(options: {
   readonly socketLane: SocketLaneConnection | undefined;
   readonly netImports: Record<string, (...args: number[]) => number>;
@@ -230,13 +251,12 @@ export async function prepareKernelSockets(options: {
   readonly checkActive: () => void;
   readonly interruptPending: (() => boolean) | undefined;
   readonly isThreadMember: boolean;
-  readonly runtimeState: { readonly signals: SignalTransport } | null;
+  readonly signalView: SignalView | undefined;
   readonly defaultSignal: (signal: number) => void;
 }) {
   if (!options.socketLane) return undefined;
   const { bootstrapWorkerKernelSockets } = await import("./socket-abi.js");
   options.checkActive();
-  const signals = options.runtimeState?.signals;
   return bootstrapWorkerKernelSockets({
     connection: options.socketLane,
     host: options.host,
@@ -253,6 +273,7 @@ export async function prepareKernelSockets(options: {
     interruptPending: options.interruptPending ?? (() => false),
     raiseSigpipe: () => {
       if (options.isThreadMember) return;
+      const signals = options.signalView?.signals;
       if (signals) requestSignal(signals, Signal.SIGPIPE);
       else options.defaultSignal(Signal.SIGPIPE);
     },
@@ -260,10 +281,10 @@ export async function prepareKernelSockets(options: {
 }
 
 export function workerSignalProbe(
-  runtimeState: { readonly signals: SignalTransport } | null,
+  signalView: SignalView | undefined,
   executor: { interruptPending?(): boolean },
 ): (() => boolean) | undefined {
-  if (runtimeState) return () => signalPending(runtimeState.signals);
+  if (signalView) return () => signalPending(signalView.signals);
   if (executor.interruptPending) return () => executor.interruptPending!();
   return undefined;
 }
@@ -282,15 +303,6 @@ export function disposeKernelSockets(
   else releasePort();
 }
 
-export function socketWait(checkActive: () => void): (word: Int32Array, expected: number) => void {
-  return (word, expected) => {
-    checkActive();
-    assertTerminalWaitAllowed();
-    controlWait(word, 0, expected, 10);
-    checkActive();
-  };
-}
-
 export function captureNetworkPort(
   connection: { readonly port: MessagePort } | undefined,
 ): () => void {
@@ -302,4 +314,94 @@ export function captureNetworkPort(
     closed = true;
     closePort(port);
   };
+}
+
+export async function attachStartupStderr(handle: PipeEndpointHandle): Promise<() => void> {
+  const { attachPipeEndpoint } = await import("../../proc/pipes.js");
+  const endpoint = attachPipeEndpoint(handle);
+  return () => endpoint.close();
+}
+
+export async function attachWorkerSockets(
+  network: Preview1NetworkConnection | undefined,
+  wasi: Wasi,
+  checkActive: () => void,
+  checkIoActive: () => void,
+) {
+  if (!network?.sockets.length) return undefined;
+  const { attachPreview1Sockets } = await import("../preview1-socket.js");
+  checkActive();
+  const attached = attachPreview1Sockets(network, checkActive, (word, expected) => {
+    checkActive();
+    controlWait(word, 0, expected, 10);
+    checkActive();
+  });
+  attached.install(wasi.descriptors, checkIoActive);
+  return attached;
+}
+
+export async function installWorkerLibcProfile(
+  wasi: Wasi,
+  module: WebAssembly.Module,
+  checkActive: () => void,
+): Promise<void> {
+  if (!wasi.needsFilesystemExtension(module)) return;
+  const { installLibcProfile } = await import("../../core/wasi/libc-profile.js");
+  checkActive();
+  installLibcProfile(wasi);
+}
+
+export interface CapturedOperations {
+  readonly observePipePoll: typeof observePipePoll;
+  readonly writer: OperationWriter;
+}
+
+export async function captureOperations(
+  binding: GuestOperationBinding,
+): Promise<CapturedOperations | undefined> {
+  try {
+    const { createOperationWriters, observePipePoll } = await import("../operations/guest.js");
+    const { pipe } = createOperationWriters(binding);
+    return { observePipePoll, writer: pipe };
+  } catch {
+    return undefined;
+  }
+}
+
+type PipeObserver = typeof observePipePoll;
+
+export function processPollWait(
+  recording: CapturedOperations | undefined,
+  options: Omit<Parameters<PipeObserver>[0], "writer">,
+) {
+  let observedPoll: ReturnType<PipeObserver> | undefined;
+  if (recording) {
+    try {
+      observedPoll = recording.observePipePoll({ ...options, writer: recording.writer });
+    } catch {
+      observedPoll = undefined;
+    }
+  }
+  const { checkActive } = options;
+  return {
+    observedPoll,
+    wait:
+      observedPoll?.wait ??
+      ((ms: number, word: Int32Array, expected: number) => {
+        checkActive();
+        controlWait(word, 0, expected, ms);
+        checkActive();
+      }),
+  };
+}
+
+export function detachTerminalListeners(
+  removeListener: RuntimeWorkerHost["removeEventListener"],
+  host: RuntimeWorkerHost,
+  onError: (event: { error?: unknown; reason?: unknown; preventDefault(): void }) => void,
+  onRejection: (event: { error?: unknown; reason?: unknown; preventDefault(): void }) => void,
+): void {
+  if (!removeListener) return;
+  reflectApply(removeListener, host, ["error", onError]);
+  reflectApply(removeListener, host, ["unhandledrejection", onRejection]);
 }

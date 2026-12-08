@@ -2,21 +2,33 @@ import type { WorkerSource } from "./worker/source.js";
 
 import { StartupDiagnostics } from "./process-broker/startup-diagnostics.js";
 import {
-  clearDisposedMaps,
-  closeDisposedObservationOwners,
+  buildProcessFence,
+  captureBrokerConsumerStop,
+  clearBrokerRootMaps,
+  clearDisposedBrokerState,
+  collectDisposalStopTasks,
   collectPendingFences,
   collectSettledStopErrors,
+  completeBrokerRootExit,
   createControllerRevocation,
+  deletePidFromMaps,
   finalizeDisposedStops,
+  finalizeStoppedBrokerProcess,
   findRuntimeProcessLifetime,
   getOrCreateLaunchState,
   processLifetimeKey,
   quiesceUnstartedTransport,
+  retireBrokerChildController,
   retireDisposedControllersMap,
+  revokeAllControllers,
   revokeRootProcess,
+  runSuspendFences,
   settleNoWorkerFinalizers,
   stopDisposalControllerRecord,
+  stopManagedController,
   stopObservationOwners,
+  takeControllerBindings,
+  wrapExternalLaunchHandle,
 } from "./process-broker/broker-helpers.js";
 import {
   admittedNetworkPath,
@@ -40,6 +52,7 @@ import { CommandLaunch } from "./process-broker/command-launch.js";
 import { requestSignalIfPresent, SignalDispatch } from "./process-broker/signal-dispatch.js";
 import { CommandScopes } from "./process-broker/command-scopes.js";
 import { ExecStaging } from "./process-broker/exec-staging.js";
+import { ForkPrecommitCache } from "./process-broker/fork-precommit.js";
 import { ProcessImages, type ImageControllerBindings } from "./process-broker/process-images.js";
 import { RootDirectories } from "./process-broker/root-directories.js";
 import { GroupMembership } from "./process-broker/group-membership.js";
@@ -65,10 +78,6 @@ import { type SignalTransport } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { attemptEach, throwFailures, WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
-  captureTerminalLifetime,
-  type TerminalProcessLifetime,
-} from "../proc/terminal-lifetime.js";
-import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
   workerProcessState,
@@ -80,14 +89,8 @@ import type { RuntimeWorkerRequest } from "./worker.js";
 import type { RuntimeNetworkPathScope } from "./net/runtime.js";
 import type { FileHandle } from "../core/filesystem.js";
 import type { OperationDiagnostics } from "./operations/types.js";
-import { RootDescendantPreparations } from "./terminal/descendant-preparation.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
 import { OwnerRoots, type HostSpawn } from "./process-broker/owner-roots.js";
-export type {
-  RootDescendantPreparation,
-  RootPreparationCompletion,
-  RuntimeDescendant,
-} from "./terminal/descendant-preparation.js";
 
 import {
   NativeObservationOwner,
@@ -120,15 +123,6 @@ export type {
 export class BrowserProcessBroker {
   private readonly hostIdentity: RuntimeHostIdentity | null;
   private suspended = false;
-  private readonly preparations = new RootDescendantPreparations({
-    root: (pid) => this.rootDirectories.transportFor(pid),
-    generation: (pid) => this.options.table.get(pid)?.image.generation,
-    suspended: () => this.suspended,
-    retainRoot: (pid) => this.retainRoot(pid),
-    launch: (context) => this.launchAdapter(context),
-    onSettled: () => this.membership.settleStopping(),
-    report: (error) => this.report(error),
-  });
   private readonly retirementGate = Promise.withResolvers<void>();
   private disposing?: Promise<void>;
   private activation?: Promise<ProcessSupervisor>;
@@ -162,7 +156,6 @@ export class BrowserProcessBroker {
   private readonly noWorkerFinalizers = new Set<SpawnFinalizer>();
   private readonly neverConstructed = new WeakMap<object, number>();
   private readonly nativeLaunchReturns = new Map<number, () => void>();
-  private readonly terminalLifetimes = new Map<number, TerminalProcessLifetime>();
   private readonly membership: GroupMembership;
   private readonly stopTrackingConsumers: () => void;
   private readonly accesses = new WorkerExecutableAccess({
@@ -172,6 +165,7 @@ export class BrowserProcessBroker {
       return 0;
     },
   });
+  private readonly forkPrecommit = new ForkPrecommitCache();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly transport: WorkerProcessBroker;
   private readonly owners: OwnerRoots;
@@ -212,6 +206,7 @@ export class BrowserProcessBroker {
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
+      forkPrecommit: this.forkPrecommit,
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
       handedOut: (transport) => this.images.handedOut(transport),
@@ -278,7 +273,6 @@ export class BrowserProcessBroker {
         commands: this.commands,
         commandLaunch: this.commandLaunch,
         terminalOutputs: this.terminalOutputs,
-        preparations: this.preparations,
       },
       {
         suspended: () => this.suspended,
@@ -320,7 +314,7 @@ export class BrowserProcessBroker {
       retireRejectedCommand: (transport) => this.retireRejectedCommand(transport),
       report: (error) => this.report(error),
     });
-    this.membership = new GroupMembership(options, this.rootDirectories, this.preparations, {
+    this.membership = new GroupMembership(options, this.rootDirectories, {
       suspended: () => this.suspended,
       ownerProvenClosed: () => this.owners.provenClosed,
       controllerNativeStopFor: (pid) => this.controllerNativeStopFor(pid),
@@ -348,9 +342,13 @@ export class BrowserProcessBroker {
       {
         suspended: () => this.suspended,
         processOwnerImage: (t, fs, extra) => this.owners.image(t, fs, extra),
-        retireProcessOwnerImage: (key) => this.owners.host.retireImage(key),
+        retireProcessOwnerImage: (key) => {
+          this.forkPrecommit.retirePending(key);
+          this.owners.host.retireImage(key);
+        },
         processOwnerImageStopSettled: (key) => this.owners.host.imageStopSettled(key),
         processOwnerImageStopped: (key, unmapped) => this.owners.host.imageStopped(key, unmapped),
+        processOwnerGroupMemberStopped: (key) => this.owners.host.notifyImageStopped(key),
         processOwnerImageDrain: (key, fenced) => this.owners.host.imageDrain(key, fenced),
         launchState: (context) => this.launchState(context),
         nativeReturn: (pid) => this.nativeLaunchReturns.get(pid),
@@ -400,8 +398,8 @@ export class BrowserProcessBroker {
           registry: this.options.registry,
           commandPrograms: (rootPid) => this.commands.programsFor(rootPid),
           table: this.options.table,
-          launch: (context) => this.launchPrepared(context),
-          launchCommand: (context) => this.launchPrepared(context),
+          launch: (context) => this.launchAdapter(context),
+          launchCommand: (context) => this.launchAdapter(context),
           canConfirmExit: (pid) => {
             return (
               this.suspended ||
@@ -460,11 +458,6 @@ export class BrowserProcessBroker {
         return supervisor;
       },
     ));
-  }
-  private async launchPrepared(
-    context: ProcessContext | CommandProcessContext,
-  ): Promise<ProcessHandle> {
-    return this.preparations.launch(context, this.transport.get(context.pid));
   }
   private launchAdapter(
     context: ProcessContext | CommandProcessContext,
@@ -554,7 +547,6 @@ export class BrowserProcessBroker {
       // Worker acquisition already clears the previous image's stop. A late handle
       // must retain the stop started while its adapter acquisition was pending.
       this.admission.traceProcess(context, "launched");
-      const terminal = this.terminalLifetimes.get(context.pid);
       if (this.images.has(context.pid) || !this.controllerFor(context.pid)) {
         const adapter = this.images.acceptAdapter(context.pid, context.generation, handle);
         launch.active = false;
@@ -566,7 +558,6 @@ export class BrowserProcessBroker {
               context.pid,
               nativeStopHandle(
                 handle,
-                terminal,
                 nativeReturned,
                 () => observation?.close(),
                 (error) => observation?.fail(error),
@@ -578,7 +569,6 @@ export class BrowserProcessBroker {
         context.pid,
         nativeStopHandle(
           handle,
-          terminal,
           nativeReturned,
           () => observation?.close(),
           (error) => observation?.fail(error),
@@ -587,39 +577,24 @@ export class BrowserProcessBroker {
       this.membership.settleStopping();
       // External launchers own their physical handle. Keep controller authority until
       // that handle's asynchronous cleanup settles, not merely its child-exit event.
-      return {
-        terminate: () => {
-          let pending: void | Promise<void>;
-          try {
-            const stopped = ownedHandle.terminate();
-            const stopController = this.controllerNativeStopFor(context.pid);
-            const stopCapturedController = () => stopController?.terminate();
-            pending = stopped ? stopped.then(stopCapturedController) : stopCapturedController();
-          } catch (error) {
-            settled();
-            throw error;
-          }
-          if (pending) {
-            const stopping = pending
-              .then(() => {
-                this.controllerStops?.delete(context.pid);
-                launch.active = false;
-                this.launches?.delete(context.pid);
-                this.retireChildController(context.pid);
-              })
-              .finally(settled);
-            (this.controllerStops ??= new Map()).set(context.pid, {
-              pending: stopping,
-              controllerStop: false,
-            });
-            return stopping;
-          }
+      return wrapExternalLaunchHandle({
+        pid: context.pid,
+        ownedHandle,
+        controllerStop: () => this.controllerNativeStopFor(context.pid),
+        onComplete: () => {
           launch.active = false;
           this.launches?.delete(context.pid);
           this.retireChildController(context.pid);
-          settled();
         },
-      };
+        onSettled: settled,
+        trackStopping: (stopping) => {
+          (this.controllerStops ??= new Map()).set(context.pid, {
+            pending: stopping,
+            controllerStop: false,
+          });
+        },
+        deleteStopping: () => this.controllerStops?.delete(context.pid),
+      });
     };
     if (!("then" in launched)) return track(launched);
     // Disposal owns late external handles too. Settlement follows physical cleanup,
@@ -675,20 +650,21 @@ export class BrowserProcessBroker {
       this.rootDirectories.forgetCompleted(pid);
       const command = this.commands.delete(pid);
       this.rootDirectories.forgetReservation(pid);
-      this.preparations.removeRoot(pid);
       this.commandLaunch.remove(pid);
-      if (controller && this.capturedControllerStops.has(pid))
-        this.retainedRootStops.set(pid, controller);
-      this.controllers.delete(pid);
-      this.capturedControllerRevocations.delete(pid);
-      this.quiescedControllers.delete(pid);
-      this.revokedControllers.delete(pid);
+      clearBrokerRootMaps(pid, controller, {
+        controllers: this.controllers,
+        capturedControllerStops: this.capturedControllerStops,
+        retainedRootStops: this.retainedRootStops,
+        capturedControllerRevocations: this.capturedControllerRevocations,
+        quiescedControllers: this.quiescedControllers,
+        revokedControllers: this.revokedControllers,
+        fences: this.fences,
+      });
       this.images.rootRetired(pid, command, this.owners.release(pid));
       this.signals.clearRoot(pid);
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
       this.rootDirectories.forgetRegistry(pid);
-      this.fences.delete(pid);
       this.releaseAcquiredProcess(pid);
       try {
         controller?.retired?.();
@@ -769,6 +745,11 @@ export class BrowserProcessBroker {
   stopCommandRoot(root: WorkerProcessTransport): void {
     this.commands.stop(root, (pid, directory) => this.revokeRuntimeProcess(pid, directory));
   }
+  stopCommandJob(root: WorkerProcessTransport, jobId: number): void {
+    this.commands.stopJob(root, jobId, (pid, directory) =>
+      this.revokeRuntimeProcess(pid, directory),
+    );
+  }
   checkCommandCleanup(root: WorkerProcessTransport, mayCollect: boolean): boolean {
     return this.commands.checkCleanup(
       root,
@@ -781,6 +762,54 @@ export class BrowserProcessBroker {
       },
       () => this.terminalOutputs.pending(root.pid),
     );
+  }
+  checkCommandJobCleanup(
+    root: WorkerProcessTransport,
+    jobId: number,
+    mayCollect: boolean,
+    jobStopped: boolean,
+  ): boolean {
+    return this.commands.checkJobCleanup(
+      root,
+      this.supervisor,
+      jobId,
+      mayCollect,
+      jobStopped,
+      (pid, directory) => this.revokeRuntimeProcess(pid, directory),
+      () => {
+        this.transport.pump();
+        this.terminalOutputs.service(root.pid);
+      },
+    );
+  }
+  hostTtyOpen(
+    rootPid: number,
+    cols: number,
+    rows: number,
+  ): Promise<{ readonly slot: number; readonly generation: number; readonly endpointId: number }> {
+    return this.owners.hostTtyOpen(rootPid, cols, rows);
+  }
+  hostTtyWrite(rootPid: number, endpointId: number, bytes: Uint8Array): Promise<number> {
+    return this.owners.hostTtyWrite(rootPid, endpointId, bytes);
+  }
+  hostTtyRead(
+    rootPid: number,
+    endpointId: number,
+    maxBytes: number,
+  ): {
+    readonly id: number;
+    readonly promise: Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>;
+  } {
+    return this.owners.hostTtyRead(rootPid, endpointId, maxBytes);
+  }
+  hostTtyReadCancel(rootPid: number, id: number): void {
+    this.owners.hostTtyReadCancel(rootPid, id);
+  }
+  hostTtyResize(rootPid: number, endpointId: number, cols: number, rows: number): void {
+    this.owners.hostTtyResize(rootPid, endpointId, cols, rows);
+  }
+  hostTtyClose(rootPid: number, endpointId: number): void {
+    this.owners.hostTtyClose(rootPid, endpointId);
   }
   /** The process-owner fault, latched when the page receives it; undefined while healthy. */
   processFault(): { readonly error: unknown } | undefined {
@@ -815,9 +844,7 @@ export class BrowserProcessBroker {
   private processLifetime(transport: WorkerProcessTransport): string {
     return processLifetimeKey(transport);
   }
-  private runtimeProcessLifetime(
-    pid: number,
-  ): { key: string; terminal: TerminalProcessLifetime } | undefined {
+  private runtimeProcessLifetime(pid: number): string | undefined {
     // Only adopted directories can resolve a controller registered before publication.
     return findRuntimeProcessLifetime(this.rootDirectories.transports(), pid);
   }
@@ -906,38 +933,35 @@ export class BrowserProcessBroker {
         this.revokeRuntimeProcess(transport.pid),
       );
     this.acquireObservation(transport, workerProcessState(transport).parentPid !== 0);
-    if (!this.terminalLifetimes.has(transport.pid))
-      this.terminalLifetimes.set(transport.pid, captureTerminalLifetime(transport));
   }
   private acquireController(pid: number): void {
     if (this.acquiredProcesses.has(pid) || !this.controllerFor(pid)) return;
     const lifetime = this.runtimeProcessLifetime(pid);
     if (!lifetime) return;
-    this.acquiredProcesses.set(pid, lifetime.key);
-    this.terminalLifetimes.set(pid, lifetime.terminal);
+    this.acquiredProcesses.set(pid, lifetime);
   }
   private releaseObservationOwner(pid: number): void {
-    this.observationOwners.delete(pid);
-    this.nativeLaunchReturns.delete(pid);
-    this.controllerNativeStops.delete(pid);
-    this.capturedControllerStops.delete(pid);
-    this.controllerNativeReturns.delete(pid);
-    this.retainedRootStops.delete(pid);
+    deletePidFromMaps(pid, [
+      this.observationOwners,
+      this.nativeLaunchReturns,
+      this.controllerNativeStops,
+      this.capturedControllerStops,
+      this.controllerNativeReturns,
+      this.retainedRootStops,
+    ]);
   }
   private releaseAcquiredProcess(pid: number): void {
-    if (
-      this.options.table.get(pid) ||
+    const active =
+      Boolean(this.options.table.get(pid)) ||
       this.nativeLaunchReturns.has(pid) ||
-      this.images.pendingStop(pid) ||
-      !!this.controllerFor(pid) ||
+      Boolean(this.images.pendingStop(pid)) ||
+      Boolean(this.controllerFor(pid)) ||
       this.images.has(pid) ||
-      this.launches?.has(pid) ||
-      this.pendingLaunches?.has(pid) ||
-      this.fences.has(pid)
-    )
-      return;
+      Boolean(this.launches?.has(pid)) ||
+      Boolean(this.pendingLaunches?.has(pid)) ||
+      this.fences.has(pid);
+    if (active) return;
     this.acquiredProcesses.delete(pid);
-    this.terminalLifetimes.delete(pid);
     if (this.observationOwners.get(pid)?.completed) this.observationOwners.delete(pid);
     this.nativeLaunchReturns.delete(pid);
   }
@@ -958,6 +982,10 @@ export class BrowserProcessBroker {
   }
   revokeRuntimeProcess(pid: number, directoryId?: string): void {
     this.accesses.revoke(pid, directoryId);
+    this.forkPrecommit.retirePending(
+      this.images.ownerImageKey(pid) ?? this.owners.imageKey(pid),
+      pid,
+    );
     this.images.disposeAccess(pid);
     if (directoryId === undefined) this.images.releasePorts(pid);
     // A root directory owns its publication registry. Rejected foreign identities cannot
@@ -972,6 +1000,25 @@ export class BrowserProcessBroker {
     if (!sender) return;
     if (message.operation === "access" || message.operation === "access-cancel") {
       await this.admission.accessMessage(message, senderPid, sender.transport, sender.result);
+      return;
+    }
+    if (message.operation === "fork-exec-resolve") {
+      await this.forkPrecommit.dispatchMessage(
+        message,
+        senderPid,
+        sender.transport,
+        sender.result,
+        {
+          sourceImage: this.images.ownerImageKey(senderPid) ?? this.owners.imageKey(senderPid),
+          registry: this.options.registry,
+          executableName: (pid, name) => this.images.executableName(pid, name),
+          commandPrograms: (rootPid) =>
+            this.options.table.get(senderPid)?.commandPrograms ??
+            this.commands.programsFor(rootPid),
+          assertCoherent: this.options.assertProgramsCoherent,
+          suspended: () => this.suspended,
+        },
+      );
       return;
     }
     await this.transport.handle(message, senderPid);
@@ -1027,22 +1074,7 @@ export class BrowserProcessBroker {
     stop: () => void | Promise<void>,
     onReturned?: () => void,
   ): NativeStopHandle {
-    const owner = this.observationOwners.get(pid);
-    if (!owner) throw new ProcessError(ProcessErrno.SRCH, "Root is not admitted");
-    const returned = owner.acquire();
-    const handle = nativeStopHandle(
-      { terminate: stop },
-      undefined,
-      () => {
-        owner.removeStop(handle);
-        onReturned?.();
-        returned();
-      },
-      () => owner.close(),
-      (error) => owner.fail(error),
-    );
-    owner.addStop(handle);
-    return handle;
+    return captureBrokerConsumerStop(this.observationOwners.get(pid), stop, onReturned);
   }
   /** A successful external native return acknowledges only this root's controller consumer. */
   rootStopped(pid: number): void {
@@ -1116,13 +1148,12 @@ export class BrowserProcessBroker {
       const root = this.options.table.get(pid)?.rootPid;
       if (root !== undefined && root !== rootPid) continue;
       this.rootDirectories.registryFor(rootPid)?.collectProcess(pid);
-      this.owners.notifyProcessExit(rootPid, pid, transport);
+      this.owners.notifyProcessExit(rootPid, pid, transport, this.images.has(pid));
     }
   }
   private quiesceProcess(pid: number): void | Promise<void> {
-    this.preparations.cancel(pid);
     if (this.images.has(pid) && !this.rootDirectories.hasRoot(pid))
-      return this.images.quiesceFinal(pid, () => this.terminalLifetimes.get(pid)?.quiesce());
+      return this.images.quiesceFinal(pid);
     const pending = this.fences.get(pid);
     if (pending) return pending;
     const controller = this.controllerFor(pid);
@@ -1160,28 +1191,25 @@ export class BrowserProcessBroker {
     controller.revoke?.();
   }
   private processFence(pid: number): void | Promise<void> {
-    const pending: Promise<void>[] = [];
-    const preparation = this.preparations.settlement(pid);
-    if (preparation) pending.push(preparation);
-    const terminal = this.terminalLifetimes.get(pid)?.quiesce();
-    if (terminal) pending.push(terminal);
-    // Lazy/external roots may have no supervisor record to invoke their revocation hook.
-    this.revokeController(pid);
     const controller = this.controllerFor(pid);
-    const threadFence = this.images.fenceThread(pid, controller, pending);
-    if (threadFence) return threadFence;
-    const adapter = controller?.quiesce?.();
-    if (adapter) pending.push(adapter);
-    if (controller?.filesystem && !controller.acknowledged?.())
-      pending.push(this.options.filesystem.quiesce(controller.filesystem));
-    const filesystem = this.images.has(pid)
-      ? this.images.filesystemFence(pid)
-      : this.images.pageFilesystemFence(pid, controller);
-    if (filesystem) pending.push(filesystem);
     const transport = this.transport.get(pid);
-    if (transport && this.commands.contains(transport))
-      return Promise.all(pending).then(() => this.commands.joinExec(transport));
-    if (pending.length) return Promise.all(pending).then(() => {});
+    return buildProcessFence({
+      revokeController: () => this.revokeController(pid),
+      threadFence: (pending) => this.images.fenceThread(pid, controller, pending),
+      adapterQuiesce: () => controller?.quiesce?.(),
+      controllerFilesystemFence: () =>
+        controller?.filesystem && !controller.acknowledged?.()
+          ? this.options.filesystem.quiesce(controller.filesystem)
+          : undefined,
+      imageFilesystemFence: () =>
+        this.images.has(pid)
+          ? this.images.filesystemFence(pid)
+          : this.images.pageFilesystemFence(pid, controller),
+      joinCommandExec: () =>
+        transport && this.commands.contains(transport)
+          ? this.commands.joinExec(transport)
+          : undefined,
+    });
   }
   private launchState(context: object): RuntimeLaunch {
     return getOrCreateLaunchState(this.launchStates, context);
@@ -1199,80 +1227,63 @@ export class BrowserProcessBroker {
     return this.images.controllerNativeReturn(pid) ?? this.controllerNativeReturns.get(pid);
   }
   private takeImageController(pid: number): ImageControllerBindings {
-    const controller = this.controllers.get(pid);
-    const controllerQuiet = this.quiescedControllers.has(pid);
-    this.quiescedControllers.delete(pid);
-    this.revokedControllers.delete(pid);
-    const revokeController = this.capturedControllerRevocations.get(pid);
-    this.capturedControllerRevocations.delete(pid);
-    const bindings = {
-      controller,
-      controllerQuiet,
-      revokeController,
-      capturedControllerStop: this.capturedControllerStops.get(pid),
-      controllerNativeStop: this.controllerNativeStops.get(pid),
-      controllerNativeReturn: this.controllerNativeReturns.get(pid),
-      fence: this.fences.get(pid),
-      controllerStopping: this.controllerStops?.get(pid),
-    };
-    this.controllerStops?.delete(pid);
-    this.launches?.delete(pid);
-    this.pendingLaunches?.delete(pid);
-    return bindings;
+    return takeControllerBindings(pid, {
+      controllers: this.controllers,
+      quiescedControllers: this.quiescedControllers,
+      revokedControllers: this.revokedControllers,
+      capturedControllerRevocations: this.capturedControllerRevocations,
+      capturedControllerStops: this.capturedControllerStops,
+      controllerNativeStops: this.controllerNativeStops,
+      controllerNativeReturns: this.controllerNativeReturns,
+      fences: this.fences,
+      controllerStops: this.controllerStops,
+      launches: this.launches,
+      pendingLaunches: this.pendingLaunches,
+    });
   }
   private forgetImageController(pid: number): void {
-    this.controllers.delete(pid);
-    this.capturedControllerStops.delete(pid);
-    this.controllerNativeStops.delete(pid);
-    this.controllerNativeReturns.delete(pid);
-    this.fences.delete(pid);
+    deletePidFromMaps(pid, [
+      this.controllers,
+      this.capturedControllerStops,
+      this.controllerNativeStops,
+      this.controllerNativeReturns,
+      this.fences,
+    ]);
   }
   private controllerRevocation(controller: ProcessController): () => void {
     return createControllerRevocation(this.options.filesystem, controller);
   }
   private async stopImage(pid: number, generation: number, active: () => boolean): Promise<void> {
     await this.images.stopReplacing(pid, generation, active);
-    if (!active()) return;
-    const terminal = this.terminalLifetimes.get(pid);
-    if (terminal && !(await terminal.handoff(active)) && active())
-      throw new ProcessError(
-        ProcessErrno.CANCELED,
-        "terminal image handoff is permanently revoked",
-      );
   }
-  private async finalizeProcess(pid: number): Promise<void> {
-    const stopped = this.images.pendingStop(pid);
-    if (!stopped) return;
-    await stopped;
-    const returned = this.nativeLaunchReturns.get(pid);
-    this.nativeLaunchReturns.delete(pid);
-    returned?.();
-    this.observationOwners.get(pid)?.close();
-    this.terminalLifetimes.get(pid)?.stopped();
-    this.collectRuntimeProcess(pid);
-    this.revokeRuntimeProcess(pid);
-    this.images.forgetStop(pid);
-    this.releaseAcquiredProcess(pid);
+  private finalizeProcess(pid: number): Promise<void> {
+    return finalizeStoppedBrokerProcess(pid, this.images.pendingStop(pid), {
+      nativeLaunchReturns: this.nativeLaunchReturns,
+      observationOwners: this.observationOwners,
+      collect: () => this.collectRuntimeProcess(pid),
+      revoke: () => this.revokeRuntimeProcess(pid),
+      forgetStop: () => this.images.forgetStop(pid),
+      releaseAcquired: () => this.releaseAcquiredProcess(pid),
+    });
   }
   private retireChildController(
     pid: number,
     child?: { readonly controller?: ProcessController },
   ): void {
     if (this.rootDirectories.hasRoot(pid) || (!child && this.suspended)) return;
-    const controller = child?.controller ?? this.controllers.get(pid);
-    if (!child) {
-      this.controllers.delete(pid);
-      this.capturedControllerRevocations.delete(pid);
-    }
-    this.quiescedControllers.delete(pid);
-    this.revokedControllers.delete(pid);
-    if (!child) this.fences.delete(pid);
-    this.releaseAcquiredProcess(pid);
-    try {
-      controller?.retired?.();
-    } catch (error) {
-      this.report(error);
-    }
+    retireBrokerChildController(
+      pid,
+      child,
+      {
+        controllers: this.controllers,
+        capturedControllerRevocations: this.capturedControllerRevocations,
+        quiescedControllers: this.quiescedControllers,
+        revokedControllers: this.revokedControllers,
+        fences: this.fences,
+      },
+      () => this.releaseAcquiredProcess(pid),
+      (error) => this.report(error),
+    );
   }
   private stopController(pid: number, force = false): Promise<void> | undefined {
     if ((!force && this.suspended) || this.rootDirectories.reserved(pid)) return;
@@ -1280,18 +1291,16 @@ export class BrowserProcessBroker {
     if (pending) return pending.pending;
     const controller = this.controllerFor(pid);
     if (!controller) return;
-    const nativeStop = this.controllerNativeStopFor(pid);
-    const capturedStop = nativeStop?.terminate ?? this.capturedControllerStopFor(pid);
-    const terminal = capturedStop ? this.terminalLifetimes.get(pid) : undefined;
-    const group = nativeStop?.membership();
-    const stopping = Promise.resolve(this.quiesceProcess(pid))
-      .then(() => capturedStop?.())
-      .then(() => {
-        terminal?.stopped();
-        if (group) this.membership.settleRoot(pid, group);
-        this.controllerStops?.delete(pid);
-        this.retireChildController(pid);
-      });
+    const stopping = stopManagedController({
+      pid,
+      controller,
+      nativeStop: this.controllerNativeStopFor(pid),
+      capturedStop: this.capturedControllerStopFor(pid),
+      quiesce: () => this.quiesceProcess(pid),
+      settleRoot: (group) => this.membership.settleRoot(pid, group),
+      deleteStopping: () => this.controllerStops?.delete(pid),
+      retireChild: () => this.retireChildController(pid),
+    });
     (this.controllerStops ??= new Map()).set(pid, { pending: stopping, controllerStop: true });
     return stopping;
   }
@@ -1329,41 +1338,26 @@ export class BrowserProcessBroker {
   private wake(): void {
     for (const root of this.rootDirectories.transports()) wakeWorkerProcess(root);
     this.images.wake();
-    for (const controller of this.controllers.values()) {
-      try {
-        controller.wake?.();
-      } catch (error) {
-        this.report(error);
-      }
-    }
+    revokeAllControllers(
+      this.controllers.keys(),
+      (pid) => this.controllers.get(pid)?.wake?.(),
+      (error) => this.report(error),
+    );
   }
-  async rootExit(pid: number, code: number): Promise<void> {
-    this.revokeRuntimeProcess(pid);
-    if (!this.activation) {
-      const root = this.rootDirectories.reserved(pid);
-      if (root) claimOutcome(root.outcome, { kind: "exited", code });
-      await this.quiesceProcess(pid);
-      this.rootDirectories.confirm(pid);
-      if (root) this.rootDirectories.complete(pid);
-      this.observationOwners.get(pid)?.close();
-      this.retireRoots();
-      return;
-    }
-    let supervisor: ProcessSupervisor | undefined;
-    try {
-      supervisor = await this.activation;
-    } catch (error) {
-      this.report(error);
-      supervisor = this.supervisor;
-    }
-    if (supervisor?.get(pid)) {
-      supervisor.exit(pid, code);
-      await supervisor.waitForExit(0, pid);
-    } else await this.quiesceProcess(pid);
-    this.rootDirectories.confirm(pid);
-    if (this.rootDirectories.reserved(pid)) this.rootDirectories.complete(pid);
-    this.observationOwners.get(pid)?.close();
-    this.retireRoots();
+  rootExit(pid: number, code: number): Promise<void> {
+    return completeBrokerRootExit(pid, code, {
+      revoke: () => this.revokeRuntimeProcess(pid),
+      activation: this.activation,
+      supervisor: () => this.supervisor,
+      reserved: () => this.rootDirectories.reserved(pid),
+      claim: (outcome, exitCode) => claimOutcome(outcome, { kind: "exited", code: exitCode }),
+      quiesce: () => this.quiesceProcess(pid),
+      confirm: () => this.rootDirectories.confirm(pid),
+      complete: () => this.rootDirectories.complete(pid),
+      closeObservation: () => this.observationOwners.get(pid)?.close(),
+      retireRoots: () => this.retireRoots(),
+      report: (error) => this.report(error),
+    });
   }
   private watch(): void {
     if (this.timer !== null || this.suspended) return;
@@ -1380,9 +1374,9 @@ export class BrowserProcessBroker {
   suspend(): void {
     if (this.suspended) return this.owners.retryStop();
     this.suspended = true;
+    this.forkPrecommit.dispose();
     this.images.cancelExecWaits();
     this.owners.host.dispose();
-    this.preparations.cancel();
     this.workers.dispose();
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
@@ -1395,13 +1389,11 @@ export class BrowserProcessBroker {
       const transport = this.transport.get(state.pid);
       if (transport) this.options.filesystem.revoke(filesystemIdentity(transport));
     }
-    for (const pid of this.controllers.keys()) {
-      try {
-        this.revokeController(pid);
-      } catch (error) {
-        this.report(error);
-      }
-    }
+    revokeAllControllers(
+      this.controllers.keys(),
+      (pid) => this.revokeController(pid),
+      (error) => this.report(error),
+    );
     // Retain every fence before transport disposal drops reservations and supervisor disposal
     // removes table records. Neither logical death nor terminate() proves admission quiescence.
     const pids = collectPendingFences(
@@ -1409,13 +1401,12 @@ export class BrowserProcessBroker {
       this.controllers.keys(),
       this.states().map((state) => state.pid),
     );
-    for (const pid of pids)
-      try {
-        const pending = this.quiesceProcess(pid);
-        if (pending) void pending.catch((error) => this.report(error));
-      } catch (error) {
-        this.fences.set(pid, Promise.reject(error));
-      }
+    runSuspendFences(
+      pids,
+      (pid) => this.quiesceProcess(pid),
+      this.fences,
+      (error) => this.report(error),
+    );
     // Both run whatever the other throws; disposal reports every failure after its full teardown.
     const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()];
     throwFailures(attemptEach(steps), "Process broker suspension failed");
@@ -1451,7 +1442,6 @@ export class BrowserProcessBroker {
       nativeStop,
       capturedStop,
       ownsConsumer,
-      terminal: ownsConsumer ? this.terminalLifetimes.get(pid) : undefined,
       settleRoot: (group) => this.membership.settleRoot(pid, group),
       rootStopped: () => this.rootStopped(pid),
       allocationFailed: (error) => this.rootDirectories.allocationFailed(pid, error),
@@ -1494,7 +1484,6 @@ export class BrowserProcessBroker {
       this.supervisor?.dispose();
     }
     await Promise.allSettled(this.diagnostics.drains());
-    await Promise.all(this.preparations.settlements());
     await this.owners.fenceAndSweep();
     try {
       await this.owners.receipts.fence(false);
@@ -1513,19 +1502,17 @@ export class BrowserProcessBroker {
     // Suspension freezes every owned pipe cursor; the filesystem fence above is still
     // mandatory. Attempt and settle every physical stop even if another consumer fails.
     const failedControllers = new Set<ProcessController>();
-    const stops = this.images.stopAll().concat(
-      Array.from(this.controllers, ([pid, controller]) =>
+    const stops = collectDisposalStopTasks({
+      imageStops: this.images.stopAll(),
+      controllers: this.controllers,
+      retainedRootStops: this.retainedRootStops,
+      controllerStops: this.controllerStops,
+      pendingLaunches: this.pendingLaunches,
+      imageLaunches: this.images.launches(),
+      physicalHandles,
+      stopController: (pid, controller) =>
         this.stopDisposalController(pid, controller, failedControllers),
-      ),
-      Array.from(this.retainedRootStops, ([pid, controller]) =>
-        this.stopDisposalController(pid, controller, failedControllers),
-      ),
-      Array.from(this.controllerStops?.values() ?? [], (stopping) => stopping.pending),
-      Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.settled).concat(
-        this.images.launches().map((launch) => launch.pending?.settled ?? Promise.resolve()),
-      ),
-    );
-    if (physicalHandles) stops.push(physicalHandles);
+    });
     await collectSettledStopErrors(stops, errors);
     try {
       this.pipes.dispose();
@@ -1550,7 +1537,7 @@ export class BrowserProcessBroker {
     this.clearDisposedState();
   }
   private clearDisposedState(): void {
-    clearDisposedMaps([
+    const maps = [
       this.rootDirectories,
       this.commandLaunch,
       this.commands,
@@ -1565,16 +1552,17 @@ export class BrowserProcessBroker {
       this.revokedControllers,
       this.fences,
       this.acquiredProcesses,
-      this.terminalLifetimes,
       this.signals,
       this.controllerStops,
       this.launches,
       this.pendingLaunches,
-    ]);
-    this.preparations.clearRoots();
-    this.membership.closeWatches();
-    closeDisposedObservationOwners(this.observationOwners.values());
-    this.stopTrackingConsumers();
+    ];
+    clearDisposedBrokerState(maps, {
+      disposeForkPrecommit: () => this.forkPrecommit.dispose(),
+      closeWatches: () => this.membership.closeWatches(),
+      observationOwners: this.observationOwners.values(),
+      stopTracking: this.stopTrackingConsumers,
+    });
   }
   private report(error: unknown): void {
     try {

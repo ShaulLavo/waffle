@@ -719,8 +719,11 @@ static void check_waffle_limits(void) {
   check(pipe2(pipe_fds, O_NONBLOCK) == -1 && errno == EINVAL, "pipe2(O_NONBLOCK) is EINVAL");
   int status;
   errno = 0;
-  check(waitpid(getpid(), &status, WUNTRACED) == -1 && errno == EINVAL,
-        "waitpid(WUNTRACED) is EINVAL");
+  check(waitpid(getpid(), &status, WUNTRACED) == -1 && errno == ECHILD,
+        "waitpid(self, WUNTRACED) is ECHILD");
+  errno = 0;
+  check(waitpid(getpid(), &status, 0x100) == -1 && errno == EINVAL,
+        "waitpid(invalid option) is EINVAL");
   errno = 0;
   check(waitpid(-1, &status, WNOHANG) == -1 && errno == ENOTSUP, "waitpid(-1) is ENOTSUP");
   errno = 0;

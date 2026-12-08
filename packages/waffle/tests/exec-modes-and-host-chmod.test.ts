@@ -282,7 +282,12 @@ test("runtime surface outcomes enforce execute mode across exec, spawn, runtime.
 
   // Public filesystem projection exposes chmod and omits internal exec/installer helpers.
   expect(typeof runtime.filesystem.chmod).toBe("function");
-  for (const hidden of ["resolveExecutable", "matchFileContent", "replaceFileIfMatches"]) {
+  for (const hidden of [
+    "resolveExecutable",
+    "readExecutable",
+    "matchFileContent",
+    "replaceFileIfMatches",
+  ]) {
     expect(hidden in runtime.filesystem).toBe(false);
     expect(Object.getOwnPropertyNames(runtime.filesystem)).not.toContain(hidden);
   }

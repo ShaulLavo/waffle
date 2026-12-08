@@ -72,10 +72,11 @@ export function createWorkerMemorySampler(buffer: SharedArrayBuffer) {
   const cell = new BigInt64ArrayConstructor(buffer);
   let lastCapacity: number | undefined;
   let encodedCapacity = 0n;
+  let extraBytes = 0;
   let readMemoryByteLength: (() => number) | undefined;
   const sample = () => {
     if (!readMemoryByteLength) return;
-    const capacity = readMemoryByteLength();
+    const capacity = readMemoryByteLength() + extraBytes;
     if (capacity !== lastCapacity) {
       encodedCapacity = BigIntConstructor(capacity);
       lastCapacity = capacity;
@@ -85,6 +86,10 @@ export function createWorkerMemorySampler(buffer: SharedArrayBuffer) {
   return {
     bind(value: WebAssembly.Memory) {
       readMemoryByteLength = wasmMemoryByteLengthReader(value);
+      sample();
+    },
+    setExtraBytes(bytes: number) {
+      extraBytes = bytes;
       sample();
     },
     sample,

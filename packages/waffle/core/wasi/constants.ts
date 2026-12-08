@@ -13,6 +13,7 @@ import {
   type FileSystem,
   type FileTime,
   type ProbeKind,
+  type TtyDeviceIdentity,
 } from "../filesystem.js";
 import { type GuestWatchTable } from "../guest-watch.js";
 import { type MemoryViews } from "../memory-views.js";
@@ -33,6 +34,7 @@ export {
   ELOOP,
   ENOBUFS,
   ENOENT,
+  ENOLCK,
   ENOSYS,
   ENOTCAPABLE,
   ENOTDIR,
@@ -63,6 +65,12 @@ export const O_CREAT = 1;
 export const O_DIRECTORY = 2;
 export const O_EXCL = 4;
 export const O_TRUNC = 8;
+/** Waffle libc-profile open flag bit (carried by `path_open_mode` and `path_open_cooperative`). */
+export const O_NOCTTY = 16;
+
+/** Callback opening a checked devfs TTY device identity (`ptmx`, `tty`, or `pts`), returning a
+ * `Stream` on success or a positive WASI errno on failure. */
+export type TtyDeviceOpener = (device: TtyDeviceIdentity, flags: number) => Stream | number;
 
 // wasi-libc's isatty(): character device without seek/tell rights.
 export const RIGHTS_TTY = RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL);
@@ -110,6 +118,8 @@ export interface WasiOptions {
   sleep(ms: number): void;
   /** Checked before blocking waits so fatal signals unwind instead of returning EINTR. */
   checkActive?(): void;
+  /** Checked before every WASI / runtime_fs import (e.g. post-landing restore-only trap). */
+  guardImport?(name: string): void;
   /** Wake word; without interruptPending, a nonzero value is ready. Poll never consumes it. */
   interrupt?: ControlCells;
   /** Nonconsuming readiness when interrupt is advisory (for example handled process signals). */
@@ -117,6 +127,8 @@ export interface WasiOptions {
   /** Shared readiness wait. Preserve expected, observed before the readiness scan, to avoid
    * losing a publication. Embedders may check process liveness before and after this wait. */
   wait?(word: ControlCells, expected: number, milliseconds: number): void;
+  /** Optional devfs TTY device opener backing `/dev/ptmx`, `/dev/tty`, and `/dev/pts/N`. */
+  openTtyDevice?: TtyDeviceOpener;
   trace?: (line: string) => void;
 }
 
@@ -220,6 +232,7 @@ export interface WasiState {
   posixLockedHandles?: Set<FileHandle>;
   rootedSnapshot?: boolean;
   literalRoot?: number;
+  openTtyDevice?: TtyDeviceOpener;
   readonly explicitMachineId?: string;
 }
 
@@ -232,8 +245,10 @@ export function wasiRootNamespace(state: WasiState): boolean {
   if (root?.resource.kind !== "directory") return false;
   const handle = root.resource.handle;
   if (handle === state.literalRoot) return true;
-  // Any other spelling may pass through links, so compare what it actually opened.
+  // Query kernel identity without opening a second root descriptor when supported.
   const fs = state.opts.fs;
+  if (fs.isRootDirectory) return fs.isRootDirectory(handle);
+  // Any other spelling may pass through links, so compare what it actually opened.
   return fs.stat(handle).ino === fs.stat(fs.preopen("/")).ino;
 }
 

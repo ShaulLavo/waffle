@@ -29,6 +29,8 @@ import {
   EINTR,
   EINVAL,
   ENOBUFS,
+  ENOLCK,
+  ENOSYS,
   ENOTCAPABLE,
   ENOTSUP,
   EVENTRWFLAGS_HANGUP,
@@ -52,6 +54,7 @@ export function watchTable(state: WasiState): GuestWatchTable | undefined {
 }
 
 export function watchOpen(state: WasiState, fd: number, flags: number, out: number): number {
+  if (state.descriptors.inForkChild) return ENOSYS;
   out >>>= 0;
   if (out + 4 > state.memory.bytes().length) return EFAULT;
   if ((flags >>> 0) & ~1) return EINVAL;
@@ -249,6 +252,7 @@ export function fdLock(
   if (!locks) return ENOTSUP;
   const owner = locks.owner ?? 0;
   const isOfd = cmd === F_OFD_GETLK || cmd === F_OFD_SETLK || cmd === F_OFD_SETLKW;
+  if (!isOfd && state.descriptors.inForkChild) return ENOLCK;
   const ofdId = isOfd ? resourceOfdId(resource, owner) : undefined;
   const range = { type, whence: seekWhence, start, len } as const;
   const pid = state.opts.pid ?? 1;
@@ -381,6 +385,7 @@ function runPollOneoffLoop(
     // Snapshot before checking readiness. A publisher racing the scan makes wait return
     // not-equal instead of sleeping after its only notification has already happened.
     const { notification, observed, mixedSources } = observePollNotifications(state, subscriptions);
+    state.opts.checkActive?.();
     if (isInterruptPending(state.opts)) return EINTR;
     let waitMs = Infinity;
     for (const c of clocks) {
@@ -402,6 +407,7 @@ function runPollOneoffLoop(
       if (event) ready.push(event);
     }
     if (ready.length > 0) return SUCCESS;
+    state.opts.checkActive?.();
     if (isInterruptPending(state.opts)) return EINTR;
     // Advisory signal hints can repeat the same value after the readiness scan, losing
     // a notify before wait. Bound rescans for those as well as independent sources.

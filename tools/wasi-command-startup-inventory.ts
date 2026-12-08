@@ -538,7 +538,6 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: [
       "packages/coreutils/clear/patches/clear-wasi.patch",
-      "packages/coreutils/clear/compat/termios.h",
       "packages/coreutils/scripts/build-clear.ts",
     ],
     note: "Upstream ncurses 6.6 clear links waffle-command-cwd.o via config.cLinkFlags and verifies commandCwd: shared.",

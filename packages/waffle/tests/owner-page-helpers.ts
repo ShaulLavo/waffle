@@ -257,6 +257,7 @@ export function ownerWorker(
 export interface InProcessOwnerOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
   readonly kernelBarrier?: (step: KernelLaneStep) => Promise<void> | void;
+  readonly beforePost?: (message: OwnerPageMessage) => void;
 }
 
 /**
@@ -278,7 +279,10 @@ export class InProcessOwnerWorker {
   private ownDoorbell?: SharedArrayBuffer;
   private onclose?: (event: Pick<Event, "isTrusted">) => void;
 
+  private readonly beforePost?: (message: OwnerPageMessage) => void;
+
   constructor(options: InProcessOwnerOptions = {}) {
+    this.beforePost = options.beforePost;
     this.service = new ProcessOwnerService(
       {
         postMessage: (message) => this.toPage(message),
@@ -353,6 +357,7 @@ export class InProcessOwnerWorker {
   }
 
   private toPage(message: OwnerPageMessage): void {
+    this.beforePost?.(message);
     if (message.type === "launch" && message.payload.kind === "spawn") {
       this.payloads.set(message.payload.transport.pid, message.payload);
     }

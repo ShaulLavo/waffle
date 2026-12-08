@@ -2,6 +2,7 @@ import {
   requireBootstrapClaim,
   type BootstrapClaimed,
 } from "../../core/control/bootstrap-claim.ts";
+import type { TtyDeviceIdentity } from "../../core/filesystem.js";
 import { EINTR } from "../../core/control/errno.ts";
 import { ProcessErrno, ProcessError } from "../../core/control/errors.ts";
 import { type ControlCells, controlLoad } from "../control.js";
@@ -12,10 +13,28 @@ import {
   isSharedArrayBuffer,
   sharedArrayBufferByteLength,
 } from "../intrinsics.ts";
-import { signalPending, type SignalTransport } from "../signals.js";
+import {
+  isJobStopped,
+  publishSignal,
+  SIGNAL_BLOCKED,
+  SignalDisposition,
+  signalPending,
+  type SignalTransport,
+} from "../signals.js";
+import { Signal } from "../types.js";
 import type { WorkerProcessOwner, WorkerProcessTransport } from "../worker-client.js";
-import { createOwnerTtyTransport, type OwnerTtyRequestReply } from "./endpoint.js";
-import { TTY_TABLE_BYTES, TtyTableView } from "./table.js";
+import {
+  createOwnerTtyTransport,
+  type ChildTtySignalSnapshot,
+  type OwnerTtyRequestReply,
+} from "./endpoint.js";
+import {
+  TTY_FORK_CHILD_SIGTTIN,
+  TTY_FORK_CHILD_SIGTTOU,
+  TTY_JOB_CONTROL_RETRY,
+  TTY_TABLE_BYTES,
+  TtyTableView,
+} from "./table.js";
 
 /** Minimal structural surface of `OwnerRequestLane` used by guest TTY requests. */
 interface TtyRequestLane {
@@ -24,6 +43,7 @@ interface TtyRequestLane {
   result(id: number): number | undefined;
   reply(id: number): Uint8Array;
   cancel(id: number): boolean;
+  cancelParked(id: number): boolean;
 }
 
 /** Read the admitted root's shared `TtyTable` buffer from a claimed bootstrap transport. */
@@ -48,79 +68,225 @@ export interface OwnerTtyLaneContext {
   readonly admission: ControlCells;
   readonly generation: number;
   readonly wake: Int32Array;
-  readonly signals: SignalTransport;
+  readonly signals: SignalTransport | (() => SignalTransport);
+  /** Physical image's SignalTransport carrying the real `jobStop` cell (distinct from child view during Phase 1 fork). */
+  readonly physicalSignals?: SignalTransport;
+  /** Checks terminal outcome / revocation / abort ONLY; never parks while lane is active. */
   checkAlive(): void;
+  /** Parks on job-stop ONLY when the lane is idle (before publish, after cancel, or after reply). */
+  parkIfStopped?(): void;
 }
 
 function ownerFaulted(fault: SharedArrayBuffer): boolean {
   return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
 }
 
-function tryCancelPendingOrParked(
+function tryCancelRequest(
   lane: TtyRequestLane,
   id: number,
+  parkedOnly: boolean,
 ): OwnerTtyRequestReply | "cancelled" | undefined {
-  if (lane.cancel(id)) return "cancelled";
+  const won = parkedOnly ? lane.cancelParked(id) : lane.cancel(id);
+  if (won) return "cancelled";
   const completed = lane.result(id);
   return completed !== undefined ? { result: completed, payload: lane.reply(id) } : undefined;
 }
 
-/**
- * Execute one synchronous TTY request over the image's `OwnerRequestLane`.
- * When `interruptible` is true and a signal arrives while `PENDING` or `PARKED`:
- * - If `lane.cancel(id)` wins the CAS, throws `EINTR` without any owner queue mutation.
- * - If `lane.cancel(id)` observes `CLAIMED`, waits for the owner's `park()` or `complete()`
- *   wake: if the owner parked, retries cancellation on the next pass; if it completed, returns
- *   the committed reply so no read is ever lost.
- */
-export function runOwnerTtyLaneBlocking(
-  ctx: OwnerTtyLaneContext,
-  body: Uint8Array,
-  interruptible: boolean,
-): OwnerTtyRequestReply {
+function checkOwnerLaneBounds(ctx: OwnerTtyLaneContext): void {
   if (ownerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
   if (controlLoad(ctx.admission) !== ctx.generation)
     throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
-  ctx.lane.checkIdle();
-  const id = ctx.lane.publish(body);
+}
+
+function checkOwnerLaneReady(ctx: OwnerTtyLaneContext): void {
+  checkOwnerLaneBounds(ctx);
+  ctx.checkAlive();
+}
+
+function resolveSignals(signals: OwnerTtyLaneContext["signals"]): SignalTransport {
+  return typeof signals === "function" ? signals() : signals;
+}
+
+function parkAndCheckInterrupt(ctx: OwnerTtyLaneContext): void {
+  ctx.checkAlive();
+  ctx.parkIfStopped?.();
+  ctx.checkAlive();
+  if (signalPending(resolveSignals(ctx.signals)))
+    throw new ProcessError(EINTR, "TTY operation interrupted");
+}
+
+function pollInterruptibleCancel(
+  ctx: OwnerTtyLaneContext,
+  id: number,
+): OwnerTtyRequestReply | "retry" | "eintr" | undefined {
+  const activeSignals = resolveSignals(ctx.signals);
+  if (isJobStopped(ctx.physicalSignals ?? activeSignals)) {
+    const stopOutcome = tryCancelRequest(ctx.lane, id, true);
+    if (stopOutcome === "cancelled") return "retry";
+    return stopOutcome;
+  }
+  if (!signalPending(activeSignals)) return undefined;
+  const sigOutcome = tryCancelRequest(ctx.lane, id, false);
+  if (sigOutcome === "cancelled") return "eintr";
+  return sigOutcome;
+}
+
+function pollTtyLaneLoop(
+  ctx: OwnerTtyLaneContext,
+  id: number,
+  interruptible: boolean,
+  onCancelled: () => void,
+): OwnerTtyRequestReply | "retry" {
+  for (;;) {
+    const sequence = atomicsLoad(ctx.wake, 0);
+    const result = ctx.lane.result(id);
+    if (result !== undefined) return { result, payload: ctx.lane.reply(id) };
+    checkOwnerLaneReady(ctx);
+    const cancelOutcome = interruptible ? pollInterruptibleCancel(ctx, id) : undefined;
+    if (cancelOutcome === "retry") {
+      onCancelled();
+      return "retry";
+    }
+    if (cancelOutcome === "eintr") {
+      onCancelled();
+      throw new ProcessError(EINTR, "TTY operation interrupted");
+    }
+    if (cancelOutcome) return cancelOutcome;
+    atomicsWait(ctx.wake, 0, sequence);
+  }
+}
+
+function awaitOneTtyLaneTurn(
+  ctx: OwnerTtyLaneContext,
+  id: number,
+  interruptible: boolean,
+): OwnerTtyRequestReply | "retry" {
   let cancelled = false;
   try {
-    for (;;) {
-      const sequence = atomicsLoad(ctx.wake, 0);
-      const result = ctx.lane.result(id);
-      if (result !== undefined) return { result, payload: ctx.lane.reply(id) };
-      if (ownerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
-      if (controlLoad(ctx.admission) !== ctx.generation)
-        throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
-      ctx.checkAlive();
-      const outcome =
-        interruptible && signalPending(ctx.signals)
-          ? tryCancelPendingOrParked(ctx.lane, id)
-          : undefined;
-      if (outcome === "cancelled") {
-        cancelled = true;
-        throw new ProcessError(EINTR, "TTY operation interrupted");
-      }
-      if (outcome) return outcome;
-      atomicsWait(ctx.wake, 0, sequence);
-    }
+    return pollTtyLaneLoop(ctx, id, interruptible, () => {
+      cancelled = true;
+    });
   } catch (error) {
     if (!cancelled && ctx.lane.result(id) === undefined) ctx.lane.cancel(id);
     throw error;
   }
 }
 
+/**
+ * Execute one synchronous TTY request over the image's `OwnerRequestLane`.
+ * - Separates fatal checks (`checkAlive`) from job-stop parking (`parkIfStopped`), never parking
+ *   while an uncancelled request occupies the lane.
+ * - On job stop while `PARKED`, cancels only `PARKED -> CANCELLED` (leaving unclaimed `PENDING`
+ *   requests for the owner to claim and answer `TTY_JOB_CONTROL_RETRY` so caller identity is
+ *   tracked in `stoppedTtyWaiters`), parks until `SIGCONT`, and retries unless a caught signal
+ *   is deliverable (in which case throws `EINTR`).
+ */
+export function runOwnerTtyLaneBlocking(
+  ctx: OwnerTtyLaneContext,
+  body: Uint8Array,
+  interruptible: boolean,
+): OwnerTtyRequestReply {
+  for (;;) {
+    if (interruptible) {
+      checkOwnerLaneReady(ctx);
+      ctx.parkIfStopped?.();
+      checkOwnerLaneReady(ctx);
+    } else {
+      checkOwnerLaneBounds(ctx);
+    }
+    ctx.lane.checkIdle();
+    const id = ctx.lane.publish(body);
+    const turn = awaitOneTtyLaneTurn(ctx, id, interruptible);
+    if (turn === "retry") {
+      parkAndCheckInterrupt(ctx);
+      continue;
+    }
+    if (turn.result === TTY_JOB_CONTROL_RETRY) {
+      parkAndCheckInterrupt(ctx);
+      continue;
+    }
+    if (turn.result === TTY_FORK_CHILD_SIGTTIN || turn.result === TTY_FORK_CHILD_SIGTTOU) {
+      const sig = turn.result === TTY_FORK_CHILD_SIGTTIN ? Signal.SIGTTIN : Signal.SIGTTOU;
+      publishSignal(resolveSignals(ctx.signals).signalState, sig);
+      throw new ProcessError(EINTR, "TTY operation interrupted");
+    }
+    return turn;
+  }
+}
+
 export type OwnerTtyClientTransport = ReturnType<typeof createOwnerTtyTransport>;
 
-export function createWorkerTtyClientTransport(
+function snapshotChildTtySignals(signals: SignalTransport): ChildTtySignalSnapshot {
+  const inCell = controlLoad(signals.signalState, Signal.SIGTTIN);
+  const outCell = controlLoad(signals.signalState, Signal.SIGTTOU);
+  const inBlocked = (inCell & SIGNAL_BLOCKED) !== 0;
+  const outBlocked = (outCell & SIGNAL_BLOCKED) !== 0;
+  const inDisp = inCell & 3;
+  const outDisp = outCell & 3;
+  return {
+    sigttinSuppressed: inDisp === SignalDisposition.IGNORE || inBlocked,
+    sigttinHandled: inDisp === SignalDisposition.HANDLE && !inBlocked,
+    sigttouSuppressed: outDisp === SignalDisposition.IGNORE || outBlocked,
+    sigttouHandled: outDisp === SignalDisposition.HANDLE && !outBlocked,
+  };
+}
+
+function createWorkerTtyClientTransport(
   tableBuffer: SharedArrayBuffer,
   context: () => OwnerTtyLaneContext,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
+  childSignalState?: () => ChildTtySignalSnapshot,
 ): OwnerTtyClientTransport {
   const table = new TtyTableView(tableBuffer);
   return createOwnerTtyTransport(
     table,
     (body, interruptible) => runOwnerTtyLaneBlocking(context(), body, interruptible),
     allocateShared,
+    childSignalState,
   );
+}
+
+export function bindWorkerTtyTransport(
+  transport: WorkerProcessTransport,
+  owner: WorkerProcessOwner | undefined,
+  getLane: () => TtyRequestLane | undefined,
+  admission: ControlCells,
+  wake: Int32Array,
+  getSignals: () => SignalTransport,
+  checkAlive: () => void,
+  allocateShared?: (bytes: number) => SharedArrayBuffer,
+  parkIfStopped?: () => void,
+  physicalSignals?: SignalTransport,
+): OwnerTtyClientTransport {
+  return createWorkerTtyClientTransport(
+    workerProcessTtyTable(transport),
+    () => {
+      const lane = getLane();
+      if (!owner || !lane)
+        throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
+      return {
+        owner,
+        lane,
+        admission,
+        generation: transport.generation,
+        wake,
+        signals: getSignals,
+        ...(physicalSignals ? { physicalSignals } : {}),
+        checkAlive,
+        ...(parkIfStopped ? { parkIfStopped } : {}),
+      };
+    },
+    allocateShared,
+    () => snapshotChildTtySignals(getSignals()),
+  );
+}
+
+export function openWorkerTtyDevice(
+  tty: OwnerTtyClientTransport,
+  device: TtyDeviceIdentity,
+  flags: number,
+) {
+  if (device.kind === "ptmx") return tty.openpt(flags);
+  if (device.kind === "tty") return tty.openCtty(flags);
+  return tty.openSlave(device.slot, device.generation, flags);
 }

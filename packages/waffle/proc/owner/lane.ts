@@ -6,10 +6,13 @@ import {
   atomicsNotify,
   atomicsStore,
   BigInt64ArrayConstructor,
+  DataViewConstructor,
   Int32ArrayConstructor,
   isSharedArrayBuffer,
+  numberIsInteger,
   objectFreeze,
   sharedArrayBufferByteLength,
+  typedArrayBuffer,
   Uint8ArrayConstructor,
 } from "../intrinsics.ts";
 import {
@@ -37,7 +40,9 @@ const RESULT = 2;
 const ATTACHED = 3;
 const ANNOUNCED = 4;
 const LENGTH = 5;
-const MAX_REQUEST_ID = 0x7fffffff;
+export const OWNER_MAX_REQUEST_ID = 0x7fffffff;
+/** Maximum byte length of a fixed-frame owner request copied without per-frame allocation. */
+export const OWNER_FIXED_FRAME_BYTES = 24;
 
 /** The encoded-body limit: the wasi-sysroot `ARG_MAX` of 131,072 bytes. */
 export const OWNER_BODY_MAX_BYTES = 131_072;
@@ -113,6 +118,10 @@ export class OwnerRequestLane {
   private readonly state: BigInt64Array;
   private readonly words: Int32Array;
   private readonly doorbell: Int32Array;
+  private readonly bodyPrefixView: Uint8Array;
+  readonly scratch: Uint8Array;
+  readonly scratchView: DataView;
+  private reservedFinal = false;
   constructor(
     readonly area: OwnerRequestArea,
     doorbell: SharedArrayBuffer,
@@ -121,9 +130,19 @@ export class OwnerRequestLane {
     this.state = new BigInt64ArrayConstructor(area.lane, 0, 1);
     this.words = new Int32ArrayConstructor(area.lane);
     this.doorbell = checkedDoorbell(doorbell);
+    this.bodyPrefixView = new Uint8ArrayConstructor(area.body, 0, OWNER_FIXED_FRAME_BYTES);
+    this.scratch = new Uint8ArrayConstructor(OWNER_FIXED_FRAME_BYTES);
+    this.scratchView = new DataViewConstructor(typedArrayBuffer(this.scratch));
   }
   get buffer(): SharedArrayBuffer {
     return this.area.lane;
+  }
+  /** True while `OWNER_MAX_REQUEST_ID` is reserved exclusively for `FORK_EXIT` or `FORK_CANCEL`. */
+  get reservedFinalId(): boolean {
+    return this.reservedFinal;
+  }
+  setReservedFinalId(reserved: boolean): void {
+    this.reservedFinal = reserved;
   }
   /**
    * Make one request claimable. At most one is outstanding per lane. Every fallible step runs
@@ -131,7 +150,7 @@ export class OwnerRequestLane {
    * `attach` posts the request's attachment, when it needs one, before the marker is set.
    */
   publish(body: Uint8Array, attach?: (id: number) => void): number {
-    this.checkIdle();
+    this.checkIdle(false);
     if (typedArrayByteLength(body) > OWNER_BODY_MAX_BYTES)
       throw new ProcessError(ProcessErrno.TOOBIG, "spawn request is too large");
     const region = this.area.body;
@@ -149,8 +168,32 @@ export class OwnerRequestLane {
     ringOwnerDoorbell(this.doorbell);
     return id;
   }
+  /**
+   * Publish a `<= 24` byte frame already written into `this.scratch` with zero typed-array
+   * view allocation and zero backing-buffer growth.
+   */
+  publishFixed(length: number, allowReservedFinalId = false): number {
+    this.checkIdle(allowReservedFinalId);
+    if (!numberIsInteger(length) || length < 0 || length > OWNER_FIXED_FRAME_BYTES)
+      throw new ProcessError(ProcessErrno.INVAL, "invalid fixed owner frame length");
+    for (let index = 0; index < length; index++) {
+      this.bodyPrefixView[index] = this.scratch[index]!;
+    }
+    atomicsStore(this.words, LENGTH, length);
+    const id = this.nextId;
+    atomicsStore(this.words, RESULT, 0);
+    atomicsStore(this.state, 0, packed(id, OwnerLanePhase.PENDING));
+    ringOwnerDoorbell(this.doorbell);
+    return id;
+  }
+  /** Throws unless `FORK_RESERVE` can publish and still leave `OWNER_MAX_REQUEST_ID` free. */
+  checkForkReserveIdle(): void {
+    this.checkIdle(false);
+    if (this.nextId > OWNER_MAX_REQUEST_ID - 1)
+      throw new ProcessError(ProcessErrno.AGAIN, "owner request ids leave no final fork slot");
+  }
   /** Throws unless the next `publish` can succeed: the lane is idle and ids remain. */
-  checkIdle(): void {
+  checkIdle(allowReservedFinalId = false): void {
     const phase = Number(atomicsLoad(this.state, 0) & 0xffn);
     if (
       phase === OwnerLanePhase.PENDING ||
@@ -158,7 +201,10 @@ export class OwnerRequestLane {
       phase === OwnerLanePhase.PARKED
     )
       throw new RangeError("owner request lane is busy");
-    if (this.nextId > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
+    const next = this.nextId;
+    if (next > OWNER_MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
+    if (!allowReservedFinalId && next >= OWNER_MAX_REQUEST_ID)
+      throw new ProcessError(ProcessErrno.AGAIN, "owner request lane final id is reserved");
   }
   /**
    * The id the next `publish` takes: one past the latest id in the state word. Ids stay
@@ -198,30 +244,36 @@ export class OwnerRequestLane {
     const cancelled = packed(id, OwnerLanePhase.CANCELLED);
     const pending = packed(id, OwnerLanePhase.PENDING);
     if (atomicsCompareExchange(this.state, 0, pending, cancelled) === pending) return true;
+    return this.cancelParked(id);
+  }
+  /** True only when cancellation won from PARKED (leaves unclaimed PENDING for the owner to claim). */
+  cancelParked(id: number): boolean {
+    const cancelled = packed(id, OwnerLanePhase.CANCELLED);
     const parked = packed(id, OwnerLanePhase.PARKED);
-    if (atomicsCompareExchange(this.state, 0, parked, cancelled) === parked) {
-      // Wake the owner doorbell so the cancelled parked waiter is pruned immediately.
-      atomicsAdd(this.doorbell, 0, 1);
-      atomicsNotify(this.doorbell, 0, 1);
-      return true;
-    }
-    return false;
+    if (atomicsCompareExchange(this.state, 0, parked, cancelled) !== parked) return false;
+    // Wake the owner doorbell so the cancelled parked waiter is pruned/tracked immediately.
+    ringOwnerDoorbell(this.doorbell);
+    return true;
   }
 }
 
 /** A copied request body, or the errno that refuses it before any decode. */
 export type OwnerRequestCopy =
-  | { readonly id: number; readonly body: Uint8Array }
+  | { readonly id: number; readonly body: Uint8Array; readonly length?: number }
   | { readonly id: number; readonly errno: number };
 
 /** The owner half. A claim and a cancellation race on the exact `(id, PENDING)` word. */
 export class OwnerLaneView {
   private readonly state: BigInt64Array;
   private readonly words: Int32Array;
+  private readonly bodyPrefixView: Uint8Array;
+  private readonly scratch: Uint8Array;
   constructor(readonly area: OwnerRequestArea) {
     checkedArea(area);
     this.state = new BigInt64ArrayConstructor(area.lane, 0, 1);
     this.words = new Int32ArrayConstructor(area.lane);
+    this.bodyPrefixView = new Uint8ArrayConstructor(area.body, 0, OWNER_FIXED_FRAME_BYTES);
+    this.scratch = new Uint8ArrayConstructor(OWNER_FIXED_FRAME_BYTES);
   }
   /** The id of a published request no one has claimed or cancelled yet. */
   pending(): number | undefined {
@@ -232,6 +284,7 @@ export class OwnerLaneView {
   /**
    * Claim the pending request, then copy its body exactly once. A declared length beyond the
    * region or the protocol limit is refused before any body byte is read, never truncated.
+   * Frames `<= 24` bytes copy into the cached scratch buffer with zero allocations.
    */
   claim(): OwnerRequestCopy | undefined {
     const id = this.pending();
@@ -245,6 +298,12 @@ export class OwnerLaneView {
     const region = this.area.body;
     if (length < 0 || length > OWNER_BODY_MAX_BYTES || length > sharedArrayBufferByteLength(region))
       return { id, errno: ProcessErrno.INVAL };
+    if (length <= OWNER_FIXED_FRAME_BYTES) {
+      for (let index = 0; index < length; index++) {
+        this.scratch[index] = this.bodyPrefixView[index]!;
+      }
+      return { id, body: this.scratch, length };
+    }
     const body = new Uint8ArrayConstructor(length);
     typedArraySet(body, new Uint8ArrayConstructor(region, 0, length));
     return { id, body };

@@ -1,3 +1,4 @@
+import type { RuntimeTerminal } from "../core/terminal-handle.js";
 import { snapshotCommand } from "./command-options.js";
 import type { Runtime } from "../runtime.js";
 import type { CommandPrograms } from "./registry.js";
@@ -27,11 +28,13 @@ export interface CommandOptions {
    */
   readonly onLeaderExit?: CommandLeaderExit;
   /**
-   * Present the standard descriptors Waffle provides (captured stdout and stderr, and stdin
-   * when it reads end of file) as a terminal. By default they are pipes, as a captured command
-   * sees on Unix: `isatty` is false. Stdin from a byte array or stream is always a pipe.
+   * Present the standard descriptors Waffle provides as a terminal. Pass a `RuntimeTerminal`
+   * from `runtime.openTerminal()` to attach a real interactive PTY (child starts as a new
+   * session leader with that terminal as its controlling terminal and foreground process group).
+   * Pass `true` to mark captured stdio as `isatty` without interactive input. By default stdio
+   * uses pipes (`isatty` is false).
    */
-  readonly terminal?: boolean;
+  readonly terminal?: boolean | RuntimeTerminal;
   readonly args?: readonly string[];
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string>>;

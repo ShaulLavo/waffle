@@ -190,6 +190,7 @@ interface Member {
 interface Exit {
   readonly chunks: Chunk[];
   readonly regions: Region[];
+  readonly onExited?: () => void;
 }
 interface Arena {
   readonly page: number;
@@ -248,7 +249,7 @@ export interface MemberLease {
   /** No agent ever existed: return the reservation. */
   abort(): void;
   /** The matching agent physically stopped: reclaim its memory, holds, pins and capacity. */
-  stopped(): void;
+  stopped(onExited?: () => void): void;
   /** Physical stop failed: keep capacity, memory, holds and pins charged as debt. */
   failed(): void;
   /** Native termination was attempted, including throw/rejection. This is not a stop receipt. */
@@ -459,8 +460,8 @@ export class MemoryGroupOwner {
       abort: () => {
         if (member.phase === "reserved" && !member.port) this.release(member);
       },
-      stopped: () => {
-        if (member.phase !== "released") this.release(member);
+      stopped: (onExited?: () => void) => {
+        if (member.phase !== "released") this.release(member, onExited);
       },
       failed: () => {
         if (member.phase === "released") return;
@@ -922,7 +923,7 @@ export class MemoryGroupOwner {
   }
 
   /** Physical stop or a launch that never constructed an agent. Runs once per incarnation. */
-  private release(member: Member): void {
+  private release(member: Member, onExited?: () => void): void {
     if (this.members[member.index] !== member) return;
     member.stopRequested = true;
     member.phase = "released";
@@ -940,10 +941,11 @@ export class MemoryGroupOwner {
     // incarnation could address stays off the free list until its lifetime locks prove the
     // thread exited (plans/group-futex-retirement.md, gap 1). A member parked in futex_wait needs
     // no proof: see parkedAndClosed.
-    const exit: Exit | undefined =
-      member.lifetime && !this.parkedAndClosed(member.reply!)
-        ? { chunks: [], regions: [] }
-        : undefined;
+    const parkedClosed = member.reply ? this.parkedAndClosed(member.reply) : true;
+    let exit: Exit | undefined;
+    if (member.lifetime && !parkedClosed) {
+      exit = onExited ? { chunks: [], regions: [], onExited } : { chunks: [], regions: [] };
+    }
     // Pins whose delivery this member owned have no remaining consumer.
     for (const pin of Array.from(this.pins.values())) {
       if (pin.owner.kind === "member" && pin.owner.member === member) this.dropPin(pin);
@@ -967,6 +969,7 @@ export class MemoryGroupOwner {
     if (exit) this.awaitExit(member.lifetime!, exit);
     else {
       member.lifetime?.release();
+      if (parkedClosed) onExited?.();
       // Only a launched member's Worker ever mapped the backing; an aborted reservation had none.
       if (member.reply) this.unmapProven = false;
     }
@@ -1013,6 +1016,7 @@ export class MemoryGroupOwner {
 
   private exited(exit: Exit): void {
     if (!this.exits.delete(exit)) return;
+    exit.onExited?.();
     for (const chunk of exit.chunks) this.quarantinedPages -= chunk.pages;
     if (!this.ended) this.reuse(exit);
     else if (!this.exits.size) this.retire();

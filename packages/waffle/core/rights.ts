@@ -35,3 +35,76 @@ export const RIGHT_SOCK_ACCEPT = 0x2000_0000n;
 export const RIGHT_FD_FILESTAT_SET_MODE = 0x1_0000_0000n;
 export const RIGHT_PATH_FILESTAT_SET_MODE = 0x2_0000_0000n;
 export const RIGHTS_SET_MODE = RIGHT_FD_FILESTAT_SET_MODE | RIGHT_PATH_FILESTAT_SET_MODE;
+export const RIGHTS_TTY = RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL);
+
+export interface AliasRightsPair {
+  readonly base: bigint;
+  readonly inheriting: bigint;
+}
+
+const OPEN_READ_RIGHTS = RIGHT_FD_READ | RIGHT_FD_READDIR;
+const OPEN_WRITE_RIGHTS =
+  RIGHT_FD_DATASYNC | RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE;
+
+/**
+ * Compute the requested `(base, inheriting)` WASI rights for an ordinary POSIX open of `access`
+ * mode authorized by a directory with `rootInheriting` (matching `wasi-libc` `openat`).
+ */
+export function openRequestedWasiRights(
+  access: "read" | "write" | "readwrite" | "search",
+  rootInheriting: bigint,
+): AliasRightsPair {
+  let max = (RIGHTS_ALL | RIGHTS_SET_MODE) & ~(OPEN_READ_RIGHTS | OPEN_WRITE_RIGHTS);
+  if (access === "read" || access === "readwrite") max |= OPEN_READ_RIGHTS;
+  if (access === "write" || access === "readwrite") max |= OPEN_WRITE_RIGHTS;
+  return {
+    base: max & rootInheriting,
+    inheriting: rootInheriting,
+  };
+}
+
+/**
+ * Capability-intersection rule for reopening non-file descriptors (directories, pipes, terminals,
+ * sockets, virtual devices/files). Returns `-2` (`-EACCES`) when required access bits exceed
+ * `sourceBase`, or the intersected `(base, inheriting)` pair.
+ */
+export function resolveNonFileAliasRights(
+  sourceBase: bigint,
+  sourceInheriting: bigint,
+  requestedBase: bigint,
+  requestedInheriting: bigint,
+  intersectCapabilities: boolean,
+  accessMask: bigint,
+): AliasRightsPair | -2 {
+  if (intersectCapabilities) {
+    if ((requestedBase & accessMask & ~sourceBase) !== 0n) return -2;
+    return {
+      base: requestedBase & sourceBase,
+      inheriting: requestedInheriting & sourceInheriting,
+    };
+  }
+  if ((requestedBase & sourceBase) !== requestedBase) return -2;
+  if ((requestedInheriting & sourceInheriting) !== requestedInheriting) return -2;
+  return { base: requestedBase, inheriting: requestedInheriting };
+}
+
+/**
+ * Mode-mutation capability rule for reopening a regular-file descriptor alias: keep requested
+ * mode-mutation rights only when the source holds them, or return `-76` (`-ENOTCAPABLE`) when
+ * `intersectCapabilities` is false.
+ */
+export function resolveFileAliasModeRights(
+  sourceBase: bigint,
+  sourceInheriting: bigint,
+  requestedBase: bigint,
+  requestedInheriting: bigint,
+  intersectCapabilities: boolean,
+): AliasRightsPair | -76 {
+  const unavailableBaseMode = requestedBase & RIGHTS_SET_MODE & ~sourceBase;
+  const unavailableInheritingMode = requestedInheriting & RIGHTS_SET_MODE & ~sourceInheriting;
+  if (!intersectCapabilities && (unavailableBaseMode || unavailableInheritingMode)) return -76;
+  return {
+    base: requestedBase & ~unavailableBaseMode,
+    inheriting: requestedInheriting & ~unavailableInheritingMode,
+  };
+}

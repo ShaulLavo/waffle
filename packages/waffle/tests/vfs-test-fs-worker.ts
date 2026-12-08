@@ -1,3 +1,4 @@
+import { DevfsDriver } from "../vfs/devfs.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -24,6 +25,7 @@ type WorkerMsg =
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
+      readonly ttyTable?: SharedArrayBuffer;
       readonly cwd?: string;
       readonly port: MessagePort;
     }
@@ -98,6 +100,14 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
         type: "tmpfs",
       });
     }
+    if (msg.ttyTable) {
+      await engine.mount({
+        at: "/dev",
+        driver: new DevfsDriver({ ttyTable: msg.ttyTable }),
+        type: "devfs",
+        createMountPoint: true,
+      });
+    }
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
       caller: { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 },
@@ -126,9 +136,12 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
       : [];
     const mode = msg.keptFds.length ? "adopt" : "create";
     const proc = processTable.claimSpawned(msg.pid, mode, msg.sourcePid, testCaller(msg.sourcePid));
+    let stagedCwd: string | null | undefined;
     if (msg.cwd !== undefined) {
       if (msg.cwd === "/") await processTable.resetCwdToRoot(msg.pid);
       else await processTable.chdir(msg.pid, msg.cwd);
+    } else {
+      stagedCwd = await processTable.reconstructCwd(msg.pid);
     }
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
@@ -136,7 +149,7 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
       ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
     });
     proc.pendingPort = undefined;
-    msg.reply.postMessage({ kernelFds });
+    msg.reply.postMessage({ kernelFds, ...(stagedCwd !== undefined ? { stagedCwd } : {}) });
   } catch (error) {
     supervisor.releaseLane(msg.laneId);
     msg.port.close();

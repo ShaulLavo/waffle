@@ -26,15 +26,7 @@ export {
   type WorkerSpawnDescription,
 } from "../proc/worker-client.js";
 export { installVfsKernelWorker as installFilesystemWorker } from "../vfs/worker/kernel-worker.js";
-export {
-  createRuntimeTerminalCodec,
-  hostPipeDestination,
-  attachTerminal,
-  attachTerminalInput,
-  createTerminalInputPolicy,
-  terminalControls,
-  type TerminalContext,
-} from "../browser/runtime-terminals.js";
+export { createRuntimeTerminalCodec, hostPipeDestination } from "../browser/runtime-terminals.js";
 export { Wasi, WasiExit, type WasiOptions } from "../core/wasi.js";
 export { normalize } from "../core/path.js";
 export {

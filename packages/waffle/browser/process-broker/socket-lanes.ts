@@ -44,6 +44,7 @@ export interface SocketLaneBrokerHost {
   readonly reservations: RuntimeReservations;
   readonly activateSocketRouter?: () => Promise<KernelSocketRouter | undefined>;
   readonly currentSocketRouter?: () => KernelSocketRouter | undefined;
+  readonly registerSignalPark?: (pid: number, park: Int32Array) => () => void;
   suspended(): boolean;
   report(error: unknown): void;
 }
@@ -238,7 +239,7 @@ export class SocketLaneManager {
       filesystem,
       imageKey,
       connect,
-      registerSignalPark,
+      registerSignalPark ?? this.host.registerSignalPark,
     );
   }
 

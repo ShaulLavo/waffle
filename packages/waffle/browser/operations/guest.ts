@@ -2,7 +2,6 @@ import { RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js";
 import type { DescriptorTable } from "../../core/descriptors.js";
 import { PipeEndpoint } from "../../proc/pipes.js";
 import { controlWait } from "../../proc/control.js";
-import { assertTerminalWaitAllowed } from "../../proc/terminal-turn.js";
 import {
   DataViewConstructor,
   dataViewGetUint32,
@@ -88,7 +87,6 @@ export function observePipePoll(options: {
   return {
     wait(ms: number, word: Int32Array, expected: number): void {
       guard();
-      assertTerminalWaitAllowed();
       if (qualified) writer.begin(1);
       controlWait(word, 0, expected, ms);
       guard();

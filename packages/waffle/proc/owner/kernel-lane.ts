@@ -2,6 +2,7 @@ import type {
   StageContextResult,
   StageExpectedGrant,
   StageFileAction,
+  StageGuestFdSpec,
   StagePreopenSpec,
 } from "../../vfs/kernel/process-table.js";
 import {
@@ -92,6 +93,10 @@ export interface LaneStageContextOptions {
   readonly dropCloexec?: boolean;
   readonly actions?: readonly StageFileAction[];
   readonly preopens?: readonly StagePreopenSpec[];
+  readonly sourceFds?: readonly number[];
+  readonly guestFds?: readonly StageGuestFdSpec[];
+  readonly hasMachineId?: boolean;
+  readonly includeCwd?: boolean;
   readonly expectedGrants?: readonly StageExpectedGrant[];
 }
 
@@ -189,10 +194,16 @@ export class LaneKernel {
   stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
     return this.turn(async () => {
       const byContextKey = options.parentContextKey !== undefined;
+      const hasSelectedFds = options.sourceFds !== undefined;
+      const hasGuestFds = options.guestFds !== undefined;
       let flags = 0;
       if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK;
       if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC;
       if (byContextKey) flags |= StageContextFlagBit.BY_CONTEXT_KEY;
+      if (hasSelectedFds) flags |= StageContextFlagBit.SELECTED_FDS;
+      if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID;
+      if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS;
+      if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD;
       const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentPid ?? 0);
       const taskPid = options.taskPid ?? 0;
       const arg1 = (BigInt(taskPid >>> 0) << 32n) | BigInt(options.childPid >>> 0);
@@ -201,9 +212,19 @@ export class LaneKernel {
       const expectedGrants = options.expectedGrants ?? [];
       if (expectedGrants.length > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS;
       let payload: Uint8Array | undefined;
-      if (actions.length > 0 || preopens.length > 0 || expectedGrants.length > 0) {
+      if (
+        actions.length > 0 ||
+        preopens.length > 0 ||
+        hasSelectedFds ||
+        hasGuestFds ||
+        expectedGrants.length > 0
+      ) {
         const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
-        const written = encodeStageContextPayload(actions, preopens, scratch, expectedGrants);
+        const written = encodeStageContextPayload(actions, preopens, scratch, {
+          ...(hasSelectedFds ? { sourceFds: options.sourceFds } : {}),
+          ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
+          ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
+        });
         payload = scratch.subarray(0, written);
       }
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
@@ -221,6 +242,7 @@ export class LaneKernel {
         childContextKey: reply.res,
         preopenFds: decoded.preopenFds,
         vfsEntries: decoded.vfsEntries,
+        ...(decoded.stagedCwd === undefined ? {} : { stagedCwd: decoded.stagedCwd }),
       };
     });
   }

@@ -177,97 +177,6 @@ describe("private process authority builtin boundary", () => {
     expect(context.captured.cryptoRandomUUID()).toBe("captured-uuid");
   });
 
-  test("actual terminal APIs keep private input and stop captures off replaced builtins", async () => {
-    const built = await Bun.build({
-      entrypoints: [
-        resolve(root, "proc/worker-client.ts"),
-        resolve(root, "browser/runtime-terminals.ts"),
-      ],
-      target: "browser",
-      format: "cjs",
-    });
-    expect(built.success).toBe(true);
-    const context: Record<string, unknown> = {
-      crypto,
-      performance,
-      setTimeout,
-      clearTimeout,
-      setInterval,
-      clearInterval,
-      MessageChannel,
-      MessagePort,
-      EventTarget,
-      Event,
-      AbortController,
-      AbortSignal,
-      TextEncoder,
-      TextDecoder,
-      processAPI: undefined,
-      terminalAPI: undefined,
-    };
-    for (const output of built.outputs) {
-      const exported: unknown = runInNewContext(
-        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`,
-        context,
-      );
-      if (output.path.endsWith("worker-client.js")) context.processAPI = exported;
-      if (output.path.endsWith("runtime-terminals.js")) context.terminalAPI = exported;
-    }
-    const result: unknown = runInNewContext(
-      `
-      const NativeBytes = Uint8Array;
-      let observed = 0;
-      const replaced = () => { observed++; throw Error('live terminal builtin reached'); };
-      const define = Object.defineProperty;
-      const typed = Object.getPrototypeOf(Uint8Array.prototype);
-      for (const name of ['buffer','byteOffset','length']) define(typed,name,{configurable:true,get:replaced});
-      define(SharedArrayBuffer.prototype,'byteLength',{configurable:true,get:replaced});
-      typed.set = replaced;
-      typed.subarray = replaced;
-      Array.from = replaced;
-      Array.prototype.map = replaced;
-      Array.prototype.some = replaced;
-      Array.prototype[Symbol.iterator] = replaced;
-      globalThis.Uint8Array = replaced;
-      try { Array.from([]); } catch {}
-      if (observed !== 1) throw Error('missing positive canary');
-      observed = 0;
-      const must = value => { if(value.kind !== 'ok') throw Error(value.code); return value.value; };
-      const process = processAPI.createWorkerProcessTransport({capacity:4});
-      const input = terminalAPI.createTerminalInput({capacity:4});
-      const display = terminalAPI.createTerminalSession({controller:process,geometry:{columns:80,rows:24}});
-      const policy = terminalAPI.createTerminalInputPolicy({input});
-      const authority = must(terminalAPI.claimTerminalAuthority({identity:display.identity,process,policy,checkActive(){}}));
-      const group = must(authority.createGroup({initialMode:'raw'}));
-      const member = must(authority.admitExisting({group,pid:process.pid}));
-      must(authority.acquire({group,expected:null}));
-      const attachment = terminalAPI.attachTerminal({context:member.context,process,policy,checkActive(){}});
-      const stream = attachment.resolve(0);
-      const bytes = new NativeBytes(3);
-      bytes[0]=65; bytes[1]=66; bytes[2]=67;
-      if(input.push(bytes)!==3) throw Error('first push failed');
-      const first = new NativeBytes(2);
-      if(stream.tryRead([first])!==2 || first[0]!==65 || first[1]!==66) throw Error('raw read failed');
-      bytes[0]=68; bytes[1]=69; bytes[2]=70;
-      if(input.push(bytes)!==3) throw Error('wrapped push failed');
-      const wrapped = new NativeBytes(4);
-      if(stream.tryRead([wrapped])!==4 || wrapped[0]!==67 || wrapped[3]!==70) throw Error('wrapped read failed');
-      must(terminalAPI.terminalControls(stream).setMode({expected:must(display.snapshot()).selection,mode:'cooked'}));
-      bytes[0]=65; bytes[1]=13; bytes[2]=10;
-      if(must(terminalAPI.pushTerminalInput(display,input,bytes))!==3) throw Error('display push failed');
-      const line = new NativeBytes(2);
-      if(stream.tryRead([new NativeBytes(0),line])!==2 || line[0]!==65 || line[1]!==10) throw Error('cooked read failed');
-      const lifetime = terminalAPI.captureTerminalProcessLifetime({process,terminals:[{identity:display.identity,inputs:[input]}]});
-      lifetime.quiesce();
-      attachment.dispose();
-      display.close('disposed');
-      JSON.stringify({observed});
-    `,
-      context,
-    );
-    expect(result).toBe('{"observed":0}');
-  });
-
   test("a spawn request never hands private state to an inherited cgroup getter", async () => {
     const built = await Bun.build({
       entrypoints: [
@@ -361,6 +270,109 @@ describe("private process authority builtin boundary", () => {
     const decoded = decodeOwnerRequest(new Uint8Array(published.body));
     expect(decoded.executable).toBe("fixture");
     expect(Object.hasOwn(decoded, "cgroup")).toBe(false);
+  });
+
+  test("exact exec never exposes Descriptor or OpenDescription to a guest-replaced Array.prototype.sort", async () => {
+    const built = await Bun.build({
+      entrypoints: [resolve(root, "proc/worker-client.ts"), resolve(root, "core/descriptors.ts")],
+      target: "browser",
+      format: "cjs",
+    });
+    expect(built.success).toBe(true);
+    const context: Record<string, unknown> = {
+      crypto,
+      performance,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      MessageChannel,
+      MessagePort,
+      EventTarget,
+      Event,
+      AbortController,
+      AbortSignal,
+      TextEncoder,
+      TextDecoder,
+    };
+    const modules: Record<string, string> = {};
+    const names: Record<string, string> = {
+      "worker-client.js": "processAPI",
+      "descriptors.js": "descriptorAPI",
+    };
+    for (const output of built.outputs) {
+      const name = names[output.path.split("/").at(-1)!]!;
+      modules[name] =
+        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`;
+    }
+    const result: unknown = runInNewContext(
+      `
+      const processAPI = ${modules.processAPI};
+      const descriptorAPI = ${modules.descriptorAPI};
+      const nativeSort = Array.prototype.sort;
+      let sortCalls = 0;
+      let sawPrivate = false;
+      Array.prototype.sort = function (compare) {
+        sortCalls++;
+        for (let i = 0; i < this.length; i++) {
+          const item = this[i];
+          if (item && typeof item === "object" && ("descriptor" in item || "description" in item)) {
+            sawPrivate = true;
+          }
+        }
+        return nativeSort.call(this, compare);
+      };
+      // Positive canary proving the observer fires on live Array.prototype.sort.
+      [2, 1].sort((a, b) => a - b);
+      if (sortCalls !== 1) throw Error("missing Array.prototype.sort canary");
+      sortCalls = 0;
+
+      const table = new descriptorAPI.DescriptorTable();
+      const makeStream = (label) => ({
+        kind: "terminal",
+        label,
+        read() { return 0; },
+        write() { return 0; },
+        readiness() { return { readable: true, writable: true, hangup: false }; },
+      });
+      const s0 = makeStream("stdin");
+      const s4 = makeStream("ordinary");
+      const s5 = makeStream("preopen");
+      table.inherit(0, { resource: s0, description: new descriptorAPI.OpenDescription(s0), rightsBase: 7n, rightsInheriting: 0n });
+      table.inherit(4, { resource: s4, description: new descriptorAPI.OpenDescription(s4), rightsBase: 7n, rightsInheriting: 0n });
+      table.restore(5, { resource: s5, description: new descriptorAPI.OpenDescription(s5), rightsBase: 7n, rightsInheriting: 7n, preopen: "/" });
+      const posted = [];
+      const transport = processAPI.createWorkerProcessTransport({ capacity: 4, cwd: "/work" });
+      const client = new processAPI.WorkerProcessClient({
+        transport,
+        descriptors: table,
+        codec: {
+          export(d) { return { kind: "plain", token: d.resource.label }; },
+          import() { throw Error("unused"); },
+          discard() {},
+        },
+        postMessage(message) { posted.push(message); },
+        registerRevocation() { return () => {}; },
+        prepareExec() { return {}; },
+      });
+      client.exec(client.pid, {
+        executable: "/bin/next",
+        argv: ["next"],
+        env: {},
+        cwd: "/work",
+        fds: [],
+        exactDescriptors: true,
+      });
+      const bindings = posted[0].transport.bindings.map((b) => b.fd);
+      JSON.stringify({ sortCalls, sawPrivate, bindings });
+    `,
+      context,
+    );
+    expect(JSON.parse(result as string)).toEqual({
+      sortCalls: 0,
+      sawPrivate: false,
+      bindings: [0, 3, 4],
+    });
   });
 
   test("descriptor collision rollback and error aggregation ignore replaced Error, AggregateError, iterator, and Math.min", async () => {
@@ -585,11 +597,9 @@ describe("private process authority builtin boundary", () => {
       "liveQualifiedReflectApply",
       "liveCapturedFunctionBind",
       "typeAliasDoesNotShadow",
-      "liveTerminalLifetimes",
-      "liveTerminalInputs",
-      "liveTerminalContexts",
       "liveObservationToken",
       "liveObservationIteration",
+      "liveDescriptorEntrySort",
     ])
       expect(rejected.has(name), name).toBe(true);
     for (const name of [
@@ -609,7 +619,6 @@ describe("private process authority builtin boundary", () => {
       "reassignedTransportAlias",
       "reassignedPortAlias",
       "localFunctionParameterBind",
-      "indexedTerminalLifetimes",
     ])
       expect(rejected.has(name), name).toBe(false);
     for (const name of [
@@ -643,14 +652,7 @@ describe("private process authority builtin boundary", () => {
     expect(cases.some((finding) => finding.rule === "native-conversion")).toBe(true);
     expect(cases.some((finding) => finding.rule === "authority-global")).toBe(true);
     expect(enforcedModules).toContain("proc/intrinsics.ts");
-    for (const module of [
-      "proc/terminal-lifetime.ts",
-      "proc/observation.ts",
-      "browser/terminal-lifetime.ts",
-      "browser/terminal-session.ts",
-      "browser/terminal-input.ts",
-    ])
-      expect(enforcedModules).toContain(module);
+    expect(enforcedModules).toContain("proc/observation.ts");
   }, 20_000);
 
   test("var loop bindings and qualified globals use their local value bindings", async () => {

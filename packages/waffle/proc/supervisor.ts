@@ -16,19 +16,17 @@ import {
   startFailure,
   startFailureErrno,
 } from "./start-failure.js";
-import { ProcessRetirement } from "./process-retirement.js";
+import { ProcessRetirement } from "./supervisor/retirement.js";
 import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { controlLoad } from "./control.js";
 import {
   checkedSignalNumber,
   defaultSignalTerminates,
   createSignalState,
-  initializeSpawnSignals,
-  signalMask,
-  resetImageSignals,
   registerLocalSignalScope,
   registerSupervisorFatalPruner,
   requestSignal,
+  stopsByDefault,
   terminateSignal,
 } from "./signals.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -36,12 +34,16 @@ import type { ResolvedExecutable } from "./registry.js";
 import {
   admitPresetRecordInto,
   adoptSharedJob,
-  checkInheritedDescriptor,
+  allocateRecordSignals,
+  buildRootRecord,
+  commitStandaloneExecSignals,
   inheritSpawnDescriptors,
   isMissingRecordError,
-  signalWord,
+  prepareReservedControls,
+  resolveSpawnCommandPrograms,
   snapshot,
-  validFd,
+  spawnIdentity,
+  validateSpawnFdBindings,
   type RootProcessOptions,
   type SupervisorOptions,
 } from "./supervisor/helpers.js";
@@ -57,6 +59,9 @@ import {
 import {
   OutcomeCell,
   claimOutcome,
+  claimWaitEvent,
+  hasWaitContEvent,
+  hasWaitStopEvent,
   outcomeWord,
   readOutcome,
   markStarted,
@@ -69,6 +74,7 @@ import {
   Signal,
   checkedKillSignal,
   checkedJobLifetime,
+  checkedWaitFlags,
   inheritedCgroup,
   checkedCgroup,
   ownCgroup,
@@ -78,10 +84,10 @@ import {
   type AdmittedSpawnReservation,
   type JobLifetime,
   type ProcessKind,
-  type LogicalProcessIdentity,
   type ChildExitEvent,
   type ProcessLifecycle,
   type ProcessExit,
+  type ProcessWaitResult,
   type ProcessHandle,
   type SpawnRequest,
   type ExecRequest,
@@ -487,8 +493,7 @@ export class ProcessSupervisor {
     const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd);
     const pid = options.pid ?? this.table.identities.pid();
     this.table.checkPid(pid, options.outcome);
-    const interrupt = signalWord(options.interrupt),
-      requestedSignal = signalWord(options.requestedSignal),
+    const { interrupt, requestedSignal, jobStop, jobStopAck } = allocateRecordSignals(options),
       outcome = outcomeWord(options.outcome),
       signalState = createSignalState(options.signalState);
     const observation = admitProcessObservation(pid, outcome, options.observation);
@@ -513,27 +518,14 @@ export class ProcessSupervisor {
             pid,
           );
     this.table.insert(
-      {
+      buildRootRecord(
         pid,
-        parentPid: 0,
-        processKind: "process",
-        processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
-        job: job.id,
-        cgroup: undefined,
-        image: createProcessImage(1, cwd, options.descriptors ?? new DescriptorTable(), null),
-        interrupt,
-        requestedSignal,
-        signalState,
-        outcome,
+        job.id,
+        cwd,
+        options,
+        { interrupt, requestedSignal, signalState, jobStop, jobStopAck, outcome },
         observation,
-        state: "running",
-        result: null,
-        jobSafe: false,
-        signal: 0,
-        revoked: false,
-        revocations: new Set(),
-        waiters: new Set(),
-      },
+      ),
       options.outcome instanceof OutcomeCell,
     );
     this.retirement.trackConsumer(this.table.require(pid));
@@ -558,7 +550,12 @@ export class ProcessSupervisor {
     reservation: AdmittedSpawnReservation,
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
-    finalization?: { readonly finalizer: SpawnFinalizer; readonly confirmDirect: () => void },
+    finalization?: {
+      readonly finalizer: SpawnFinalizer;
+      readonly confirmDirect: () => void;
+      readonly forkExec?: true;
+      readonly preparedExecutable?: ResolvedExecutable;
+    },
   ): number {
     this.options.assertProgramsCoherent?.();
     return this.reserveProcess(
@@ -589,7 +586,12 @@ export class ProcessSupervisor {
     admitted: boolean,
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
-    finalization?: { readonly finalizer: SpawnFinalizer; readonly confirmDirect: () => void },
+    finalization?: {
+      readonly finalizer: SpawnFinalizer;
+      readonly confirmDirect: () => void;
+      readonly forkExec?: true;
+      readonly preparedExecutable?: ResolvedExecutable;
+    },
   ): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
     const selector = spec.job;
@@ -598,6 +600,8 @@ export class ProcessSupervisor {
     const processKind = checkedProcessKind(spec.processKind);
     if (!admitted && reservation.processIdentity !== undefined)
       throw new ProcessError(ProcessErrno.INVAL, "ordinary spawn cannot override process identity");
+    if (!admitted && (spec.exactDescriptors || spec.fileActions?.length))
+      throw new ProcessError(ProcessErrno.NOTSUP, "exact-descriptor spawn requires owner staging");
     const capturedIdentity = admitted
       ? this.admittedIdentity(parentPid, spec, reservation)
       : undefined;
@@ -607,32 +611,19 @@ export class ProcessSupervisor {
     const parentDescriptors = retainedDescriptors ?? parent!.image.descriptors;
     if (!Number.isInteger(selector) || selector < -1)
       throw new ProcessError(ProcessErrno.INVAL, "invalid job selection");
-    const bindings = new Set<number>();
-    for (const binding of spec.fds) {
-      if (!validFd(binding.child) || !validFd(binding.parent) || bindings.has(binding.child)) {
-        throw new ProcessError(ProcessErrno.INVAL, "invalid or duplicate descriptor binding");
-      }
-      checkInheritedDescriptor(parentDescriptors, binding.parent);
-      bindings.add(binding.child);
-    }
-    const interrupt = signalWord(reservation.interrupt),
-      requestedSignal = signalWord(reservation.requestedSignal),
-      outcome = outcomeWord(reservation.outcome),
-      signalState = createSignalState(reservation.signalState);
+    validateSpawnFdBindings(spec.fds, parentDescriptors);
     const request = snapshot(
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     );
-    // An admitted child's cells were initialized and published by its directory owner, and
-    // may already hold a delivery: adoption takes them unchanged.
-    if (!admitted)
-      initializeSpawnSignals(signalState, parent ? signalMask(parent.signalState) : 0n);
+    const { interrupt, requestedSignal, jobStop, jobStopAck, outcome, signalState } =
+      prepareReservedControls(reservation, spec, admitted, parent);
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
       : checkedCgroup(ownCgroup(spec));
     const pid = reservation.pid ?? this.table.identities.pid();
-    const processIdentity = this.spawnIdentity(pid, processKind, parent, capturedIdentity);
+    const processIdentity = spawnIdentity(pid, processKind, parent, capturedIdentity);
     this.table.checkPid(pid, admitted ? reservation.outcome : undefined);
     const observation = admitProcessObservation(pid, outcome, reservation.observation);
     const { job, createdJob } = this.resolveSpawnJob(
@@ -649,6 +640,17 @@ export class ProcessSupervisor {
     try {
       inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations);
       this.checkThreadPublication(parent, parentImage, processKind, admitted);
+      const image = createProcessImage(1, request.cwd, descriptors, request, revocations);
+      if (finalization?.forkExec) image.forkExec = true;
+      if (finalization?.preparedExecutable)
+        image.preparedExecutable = finalization.preparedExecutable;
+      const commandPrograms = resolveSpawnCommandPrograms(
+        parent,
+        parentPid,
+        reservation.rootPid,
+        request,
+        this.options.commandPrograms,
+      );
       this.table.insert(
         {
           pid,
@@ -657,12 +659,15 @@ export class ProcessSupervisor {
           processIdentity,
           job,
           cgroup,
-          image: createProcessImage(1, request.cwd, descriptors, request, revocations),
+          ...(commandPrograms === undefined ? {} : { commandPrograms }),
+          image,
           controlParent: reservation.controlParent,
           rootPid: reservation.rootPid,
           interrupt,
           requestedSignal,
           signalState,
+          jobStop,
+          jobStopAck,
           outcome,
           state: "reserved",
           result: null,
@@ -772,23 +777,6 @@ export class ProcessSupervisor {
     if (controlLoad(directoryState(parent.observation).imageAdmission) !== image.generation)
       throw new ProcessError(ProcessErrno.SRCH, "spawning image admission is closed");
   }
-  private spawnIdentity(
-    pid: number,
-    kind: ProcessKind,
-    parent: ProcessRecord | undefined,
-    captured: LogicalProcessIdentity | undefined,
-  ): LogicalProcessIdentity {
-    const pair =
-      captured ??
-      snapshotLogicalProcessIdentity(
-        kind === "thread"
-          ? parent!.processIdentity
-          : { pid, parentPid: parent!.processIdentity.pid },
-      );
-    if (kind === "process" && pair.pid !== pid)
-      throw new ProcessError(ProcessErrno.INVAL, "process leader must own its execution identity");
-    return pair;
-  }
   private admittedIdentity(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation) {
     const pair = snapshotLogicalProcessIdentity(reservation.processIdentity!);
     const observation = reservation.observation;
@@ -857,19 +845,31 @@ export class ProcessSupervisor {
   }
   private async launch(record: ProcessRecord): Promise<void> {
     const image = record.image;
+    const prepared = image.preparedExecutable;
+    image.preparedExecutable = undefined;
     try {
       this.options.assertProgramsCoherent?.();
-      const executable = await this.options.registry.resolve(
-        image.request!.executable,
-        image.request!.cwd,
-        () => {
-          this.options.assertProgramsCoherent?.();
-          if (record.result || record.revoked || readOutcome(record.outcome))
-            throw new Error("process exited before executable admission completed");
-        },
-        image.request!.argv,
-        this.options.commandPrograms?.(record.rootPid),
-      );
+      if (image.forkExec && !prepared) {
+        throw new ProcessError(
+          ProcessErrno.SRCH,
+          "committed fork-exec receipt is missing its prepared executable",
+        );
+      }
+      const executable =
+        prepared ??
+        (await this.options.registry.resolve(
+          image.request!.executable,
+          image.request!.unresolvedCwd ? null : image.request!.cwd,
+          () => {
+            this.options.assertProgramsCoherent?.();
+            if (record.result || record.revoked || readOutcome(record.outcome))
+              throw new Error("process exited before executable admission completed");
+          },
+          image.request!.argv,
+          record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
+          image.request!.searchPath,
+          image.request!.cwdContext,
+        ));
       if (record.result || record.revoked) return;
       const settled = readOutcome(record.outcome);
       if (settled) {
@@ -1065,10 +1065,12 @@ export class ProcessSupervisor {
       active();
       const resolved = await this.options.registry.resolve(
         replacement.request.executable,
-        replacement.request.cwd,
+        replacement.request.unresolvedCwd ? null : replacement.request.cwd,
         active,
         replacement.request.argv,
-        this.options.commandPrograms?.(record.rootPid),
+        record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
+        undefined,
+        replacement.request.cwdContext,
       );
       active();
       if (record.processKind === "thread")
@@ -1096,8 +1098,7 @@ export class ProcessSupervisor {
     }
   }
   private async commitExecSignals(record: ProcessRecord, generation: number): Promise<number> {
-    if (!this.options.commitExec)
-      return resetImageSignals(record.signalState, record.interrupt, record);
+    if (!this.options.commitExec) return commitStandaloneExecSignals(record);
     try {
       return await this.options.commitExec(record.pid, generation);
     } catch (error) {
@@ -1337,6 +1338,9 @@ export class ProcessSupervisor {
       signal ?? (record.signal || controlLoad(record.requestedSignal, 0)),
     );
     const killed = controlLoad(record.requestedSignal, 0) === Signal.SIGKILL;
+    if (!killed && stopsByDefault(sig)) {
+      throw new ProcessError(ProcessErrno.NOTSUP, "stop signals require a process owner");
+    }
     if (!killed && !defaultSignalTerminates(sig)) return;
     const winner = claimOutcome(
       record.outcome,
@@ -1391,9 +1395,20 @@ export class ProcessSupervisor {
   childExited(parentPid: number, pid: number): boolean {
     return this.child(parentPid, pid).result !== null;
   }
-  wait(parentPid: number, pid: number): ProcessExit | null {
-    if (!this.child(parentPid, pid).result) return null;
-    return this.reap(parentPid, pid);
+  childStopped(parentPid: number, pid: number): boolean {
+    return hasWaitStopEvent(this.child(parentPid, pid).outcome);
+  }
+  childContinued(parentPid: number, pid: number): boolean {
+    return hasWaitContEvent(this.child(parentPid, pid).outcome);
+  }
+  wait(parentPid: number, pid: number): ProcessExit | null;
+  wait(parentPid: number, pid: number, flags: number): ProcessWaitResult | null;
+  wait(parentPid: number, pid: number, flags = 0): ProcessWaitResult | null {
+    const checked = checkedWaitFlags(flags);
+    const record = this.child(parentPid, pid);
+    if (record.result) return this.reap(parentPid, pid);
+    if (checked !== 0) return claimWaitEvent(record.outcome, checked);
+    return null;
   }
   /** Returns and reaps a completed job, retaining the leader's typed outcome even if it was reaped separately. */
   waitJob(parentPid: number, jobId: number): ProcessExit | null {

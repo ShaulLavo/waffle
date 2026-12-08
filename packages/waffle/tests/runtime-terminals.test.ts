@@ -1,5 +1,3 @@
-import { PipeController } from "../proc/pipes.js";
-import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { expect, test } from "bun:test";
 import {
   DescriptorTable,
@@ -76,13 +74,12 @@ test("null devices transfer without filesystem payloads or terminal provenance",
   }
 });
 
-test("a stdin-only resolver keeps checked default output and EOF for declined targets", () => {
+test("default host output checks activity and stdin defaults to EOF", () => {
   const state = fixture();
   const imported = new DescriptorTable();
   let active = true;
   const codec = createRuntimeTerminalCodec({
     fallback: state.fallback,
-    resolveTerminal: (target) => (target === 0 ? terminal() : undefined),
     output: deliveredTerminalOutput((fd, bytes) => {
       state.output.push([fd, new TextDecoder().decode(bytes)]);
       return bytes.length;
@@ -92,6 +89,14 @@ test("a stdin-only resolver keeps checked default output and EOF for declined ta
     },
   });
   try {
+    const stdinFd = imported.add(codec.import({ kind: "web-terminal", target: 0 }, 2), {
+      rightsBase: 0n,
+      rightsInheriting: 0n,
+    });
+    const stdinStream = imported.get(stdinFd)!.resource;
+    if (stdinStream.kind !== "terminal") throw Error("not a terminal");
+    expect(stdinStream.tryRead?.([new Uint8Array(1)])).toBe(0);
+    expect(stdinStream.readiness().hangup).toBe(true);
     for (const target of [1, 2] as const) {
       const description = codec.import({ kind: "web-terminal", target }, 2);
       const fd = imported.add(description, { rightsBase: 0n, rightsInheriting: 0n });
@@ -109,43 +114,6 @@ test("a stdin-only resolver keeps checked default output and EOF for declined ta
     ]);
   } finally {
     imported.dispose();
-    state.table.dispose();
-  }
-});
-
-test("declining stdin preserves EOF and cannot bypass revocation during resolution", () => {
-  const state = fixture();
-  let active = true;
-  const codec = createRuntimeTerminalCodec({
-    fallback: state.fallback,
-    resolveTerminal: () => undefined,
-    checkActive() {
-      if (!active) throw Error("revoked");
-    },
-  });
-  const table = new DescriptorTable();
-  try {
-    const fd = table.add(codec.import({ kind: "web-terminal", target: 0 }, 2), {
-      rightsBase: 0n,
-      rightsInheriting: 0n,
-    });
-    const stream = table.get(fd)!.resource;
-    if (stream.kind !== "terminal") throw Error("not a terminal");
-    expect(stream.tryRead?.([new Uint8Array(1)])).toBe(0);
-    expect(stream.readiness().hangup).toBe(true);
-    const revoked = createRuntimeTerminalCodec({
-      fallback: state.fallback,
-      resolveTerminal() {
-        active = false;
-        return undefined;
-      },
-      checkActive() {
-        if (!active) throw Error("revoked");
-      },
-    });
-    expect(() => revoked.import({ kind: "web-terminal", target: 1 }, 2)).toThrow("revoked");
-  } finally {
-    table.dispose();
     state.table.dispose();
   }
 });
@@ -193,9 +161,6 @@ function pipeFixture() {
       output.push([fd, new TextDecoder().decode(bytes)]);
       return bytes.length;
     }),
-    resolveTerminal: () => {
-      throw new Error("a pipe destination never resolves to an interactive terminal");
-    },
   });
   return { table, codec, output };
 }
@@ -327,245 +292,4 @@ test("nonterminal descriptor tokens delegate export/import/discard to the compos
   expect(codec.import(token, 2)).toBe(description);
   codec.discard(token);
   expect(calls).toEqual(["export", "import", "discard"]);
-});
-
-for (const kind of ["terminal", "pipe"] as const)
-  test(`terminal resolver supplies an interactive ${kind} stream, preserving provenance and one close per description`, () => {
-    const state = fixture();
-    const imported = new DescriptorTable();
-    let closed = 0;
-    const resolved: number[] = [];
-    const codec = createRuntimeTerminalCodec({
-      fallback: state.fallback,
-      resolveTerminal(target) {
-        resolved.push(target);
-        return {
-          kind,
-          read(chunks) {
-            chunks[0]!.set(text("in"));
-            return 2;
-          },
-          write: (chunks) => chunks.reduce((size, chunk) => size + chunk.length, 0),
-          readiness: () => ({ readable: true, writable: true, hangup: false }),
-          close() {
-            closed++;
-          },
-        };
-      },
-    });
-    try {
-      const token = state.codec.export(state.table.get(0)!, 2);
-      const description = codec.import(token, 2);
-      const fd = imported.add(description, { rightsBase: 0n, rightsInheriting: 0n });
-      const alias = imported.dup(fd);
-      const data = new Uint8Array(2);
-      expect((description.resource as Stream).read([data])).toBe(2);
-      expect(new TextDecoder().decode(data)).toBe("in");
-      expect((description.resource as Stream).readiness().hangup).toBe(false);
-      expect(codec.export(imported.get(alias)!, 3)).toEqual({ kind: "web-terminal", target: 0 });
-      imported.close(fd);
-      expect(closed).toBe(0);
-      imported.close(alias);
-      expect(closed).toBe(1);
-      expect(resolved).toEqual([0]);
-    } finally {
-      imported.dispose();
-      state.table.dispose();
-    }
-  });
-
-for (const cause of ["fatal outcome", "filesystem revocation"] as const)
-  test(`resolved endpoint stops every admission operation after ${cause}, preserving cleanup and provenance`, () => {
-    let active = true,
-      calls = 0,
-      closed = 0;
-    class Endpoint implements Stream {
-      readonly kind = "pipe";
-      #value = 7;
-      read() {
-        calls++;
-        return this.#value;
-      }
-      write() {
-        calls++;
-        return this.#value;
-      }
-      tryRead() {
-        calls++;
-        return this.#value;
-      }
-      tryWrite() {
-        calls++;
-        return this.#value;
-      }
-      readiness() {
-        calls++;
-        return { readable: true, writable: true, hangup: false };
-      }
-      forProcess() {
-        calls++;
-        return new Endpoint();
-      }
-      close() {
-        closed++;
-      }
-    }
-    const codec = createRuntimeTerminalCodec({
-      fallback: {
-        export() {
-          throw new Error("unexpected fallback");
-        },
-        import() {
-          throw new Error("unexpected fallback");
-        },
-        discard() {
-          throw new Error("unexpected fallback");
-        },
-      },
-      resolveTerminal: () => new Endpoint(),
-      checkActive() {
-        if (!active) throw new Error(cause);
-      },
-    });
-    const description = codec.import({ kind: "web-terminal", target: 0 }, 2);
-    const table = new DescriptorTable();
-    const fd = table.add(description, { rightsBase: 0n, rightsInheriting: 0n });
-    try {
-      const stream = description.resource as Stream;
-      expect(stream.read([])).toBe(7);
-      const child = stream.forProcess!(3);
-      expect(codec.export(borrowed(new OpenDescription(child)), 4)).toEqual({
-        kind: "web-terminal",
-        target: 0,
-      });
-      child.close!();
-      calls = 0;
-      active = false;
-      for (const operation of [
-        () => stream.read([]),
-        () => stream.write([]),
-        () => stream.tryRead!([]),
-        () => stream.tryWrite!([]),
-        () => stream.readiness(),
-        () => stream.forProcess!(3),
-      ])
-        expect(operation).toThrow(cause);
-      expect(calls).toBe(0);
-      table.close(fd);
-      expect(closed).toBe(2);
-    } finally {
-      table.dispose();
-    }
-  });
-
-for (const operation of ["read", "close"] as const)
-  test(`frozen resolved streams preserve own ${operation} methods without proxy invariant errors`, () => {
-    let active = true,
-      closed = 0;
-    const endpoint = Object.freeze({
-      kind: "pipe" as const,
-      read() {
-        expect(this).toBe(endpoint);
-        return 7;
-      },
-      write() {
-        expect(this).toBe(endpoint);
-        return 7;
-      },
-      readiness() {
-        return { readable: true, writable: true, hangup: false };
-      },
-      close() {
-        expect(this).toBe(endpoint);
-        closed++;
-      },
-    });
-    const codec = createRuntimeTerminalCodec({
-      fallback: {
-        export() {
-          throw new Error("unexpected fallback");
-        },
-        import() {
-          throw new Error("unexpected fallback");
-        },
-        discard() {
-          throw new Error("unexpected fallback");
-        },
-      },
-      resolveTerminal: () => endpoint,
-      checkActive() {
-        if (!active) throw new Error("revoked");
-      },
-    });
-    const table = new DescriptorTable();
-    const description = codec.import({ kind: "web-terminal", target: 0 }, 2);
-    const fd = table.add(description, { rightsBase: 0n, rightsInheriting: 0n });
-    try {
-      const stream = description.resource as Stream;
-      if (operation === "read") {
-        expect(stream.read([])).toBe(7);
-        active = false;
-        expect(() => stream.read([])).toThrow("revoked");
-      } else active = false;
-      table.close(fd);
-      expect(closed).toBe(1);
-    } finally {
-      try {
-        table.dispose();
-      } finally {
-        if (!closed) endpoint.close();
-      }
-    }
-  });
-
-test("resolver causal control distinguishes active empty input from the default terminal EOF", () => {
-  const state = fixture();
-  const token = state.codec.export(state.table.get(0)!, 2);
-  const defaultStream = state.codec.import(token, 2).resource as Stream;
-  try {
-    expect(defaultStream.tryRead!([new Uint8Array(1)])).toBe(0);
-    expect(defaultStream.readiness().hangup).toBe(true);
-    const codec = createRuntimeTerminalCodec({
-      fallback: state.fallback,
-      resolveTerminal: () => ({
-        kind: "terminal",
-        read: () => -6,
-        tryRead: () => -6,
-        write: () => -8,
-        readiness: () => ({ readable: false, writable: true, hangup: false }),
-      }),
-    });
-    const live = codec.import(token, 2).resource as Stream;
-    expect(live.tryRead!([new Uint8Array(1)])).toBe(-6);
-    expect(live.readiness()).toEqual({ readable: false, writable: true, hangup: false });
-  } finally {
-    state.table.dispose();
-  }
-});
-
-test("exec sees pipe-backed terminal provenance and a failed exec keeps it live", () => {
-  const pipe = new PipeController({ capacity: 16, relay: "manual" });
-  const reader = pipe.retain(1, "read");
-  const writer = pipe.retain(2, "write");
-  const table = new DescriptorTable();
-  const codec = createRuntimeTerminalCodec({
-    fallback: createWorkerPipeCodec(),
-    resolveTerminal: () => writer,
-  });
-  try {
-    const description = codec.import({ kind: "web-terminal", target: 1 }, 2);
-    const fd = table.add(description, { rightsBase: 0n, rightsInheriting: 0n });
-    const token = codec.export(table.get(fd)!, 2);
-    expect(token).toEqual({ kind: "web-terminal", target: 1 });
-    codec.discard(token);
-    expect(writer.tryWrite([text("continues")])).toBe(9);
-    const bytes = new Uint8Array(9);
-    expect(reader.tryRead([bytes])).toBe(9);
-    expect(new TextDecoder().decode(bytes)).toBe("continues");
-    expect(reader.tryRead([bytes])).toBe(-6);
-  } finally {
-    table.dispose();
-    reader.close();
-    pipe.dispose();
-  }
 });
