@@ -379,9 +379,10 @@ export type ReservedRowPublishMode =
   | { readonly kind: "preset-outcome"; readonly outcome: Pick<ProcessExit, "kind" | "code"> }
   | {
       readonly kind: "exec";
-      readonly initializeSignals: (
-        signalCells: TaggedCells,
-      ) => number | { readonly fatal: number; readonly stop: number };
+      readonly initializeSignals: (signalCells: TaggedCells) => {
+        readonly fatal: number;
+        readonly stop: number;
+      };
     };
 
 export interface PublishReservedRowOptions {
@@ -708,8 +709,8 @@ export function publishReservedDirectoryRow(
       atomicsStore(raw, 5, encodePresetOutcome(mode.outcome));
     } else {
       const initialized = mode.initializeSignals(cells(raw, pid, 6, 65));
-      const fatal = typeof initialized === "number" ? initialized : initialized.fatal;
-      pendingStop = typeof initialized === "number" || fatal !== 0 ? 0 : initialized.stop;
+      const fatal = initialized.fatal;
+      pendingStop = fatal !== 0 ? 0 : initialized.stop;
       atomicsStore(raw, 5, fatal !== 0 ? (BigInt(fatal) << 3n) | 2n : BigInt(pid) << 3n);
     }
     joinDirectoryJob(parent.directory, existing, parentState);

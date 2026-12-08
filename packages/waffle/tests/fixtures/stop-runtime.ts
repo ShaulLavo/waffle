@@ -3,7 +3,7 @@ import { createRuntime, type Runtime } from "../../runtime.js";
 
 export async function compileWat(name: string, wat: string): Promise<Uint8Array<ArrayBuffer>> {
   const compiler = await wabt();
-  const parsed = compiler.parseWat(name, wat);
+  const parsed = compiler.parseWat(name, wat, { threads: true });
   try {
     return new Uint8Array(parsed.toBinary({ log: false }).buffer.slice(0));
   } finally {

@@ -3,7 +3,6 @@
 // and run by tests/tty-libc.test.ts through the real runtime, broker, and Workers.
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <pty.h>
 #include <signal.h>
 #include <spawn.h>
@@ -194,15 +193,15 @@ static int role_caught_eintr(void) {
   if (ioctl(0, TCFLSH, TCIFLUSH) != -1 || errno != EINTR || ttou_hits != 3)
     return 38;
 
-  // Now ask parent to move us to foreground, stop us with SIGSTOP, and continue us with SIGCONT
-  // while we are blocked in read(0). Caught SIGCONT must wake read with EINTR and run on_sigcont
-  // without consuming pending master input.
-  if (write_byte(5, 'F') != 0)
+  // Reset SIGTTIN to default while still in background so read(0) deterministically stops us
+  // with SIGTTIN inside the TTY wait path (no timing sleep). Parent then moves us to foreground,
+  // buffers "ok!\n", and resumes us with SIGCONT -> caught SIGCONT wakes read(0) with EINTR and
+  // runs on_sigcont without consuming the buffered bytes.
+  struct sigaction dfl;
+  memset(&dfl, 0, sizeof dfl);
+  dfl.sa_handler = SIG_DFL;
+  if (sigaction(SIGTTIN, &dfl, NULL) != 0)
     return 39;
-  if (read_byte(4, &go) != 0 || go != 'S')
-    return 40;
-  if (write_byte(5, 'W') != 0)
-    return 41;
 
   errno = 0;
   ssize_t r = read(0, buf, sizeof buf);
@@ -215,6 +214,9 @@ static int role_caught_eintr(void) {
   ssize_t r2 = read(0, buf, sizeof buf);
   if (r2 != 4 || memcmp(buf, "ok!\n", 4) != 0)
     return 44;
+  // Wait for explicit parent release so child cannot exit before parent consumes WCONTINUED.
+  if (read_byte(4, &go) != 0 || go != 'E')
+    return 45;
   return 0;
 }
 
@@ -403,27 +405,22 @@ int main(int argc, char **argv) {
     CHECK(tcgetpgrp(slave) == shell_pgid);
     CHECK(write_byte(p2c[1], 'B') == 0);
 
-    char step = 0;
-    CHECK(read_byte(c2p[0], &step) == 0 && step == 'F');
-    CHECK(tcsetpgrp(slave, child) == 0);
-    CHECK(write_byte(p2c[1], 'S') == 0);
-    CHECK(read_byte(c2p[0], &step) == 0 && step == 'W');
-    // Allow child to enter blocking read(0) before stopping it.
-    poll(NULL, 0, 20);
-
-    // Stop foreground child (parked in read) with SIGSTOP, buffer ready input WHILE stopped,
-    // then continue with SIGCONT -> caught SIGCONT handler runs, read returns EINTR without
-    // consuming the already-buffered bytes, and child's next read consumes "ok!\n" intact.
-    CHECK(kill(-child, SIGSTOP) == 0);
+    // Wait for child to deterministically stop with SIGTTIN inside read(0) (causal barrier,
+    // no sleep), move it to foreground, buffer ready input WHILE stopped, then continue with
+    // SIGCONT -> caught SIGCONT handler runs, read returns EINTR without consuming the already-
+    // buffered bytes, and child's next read consumes "ok!\n" intact.
     int status = 0;
     CHECK(waitpid(child, &status, WUNTRACED) == child);
-    CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTIN);
+    CHECK(tcsetpgrp(slave, child) == 0);
     CHECK(write(master, "ok!\n", 4) == 4);
     CHECK(kill(-child, SIGCONT) == 0);
     status = 0;
     CHECK(waitpid(child, &status, WCONTINUED) == child);
     CHECK(WIFCONTINUED(status));
+    char step = 0;
     CHECK(read_byte(c2p[0], &step) == 0 && step == 'C');
+    CHECK(write_byte(p2c[1], 'E') == 0);
 
     status = 0;
     CHECK(waitpid(child, &status, 0) == child);

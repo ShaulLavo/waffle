@@ -210,7 +210,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor + positive control proves
         kind: "exec",
         initializeSignals: (signalCells) => {
           initializeSpawnSignals(signalCells, 0n);
-          return 0;
+          return { fatal: 0, stop: 0 };
         },
       },
       { armWitness: true },

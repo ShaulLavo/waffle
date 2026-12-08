@@ -69,6 +69,8 @@ export interface OwnerTtyLaneContext {
   readonly generation: number;
   readonly wake: Int32Array;
   readonly signals: SignalTransport | (() => SignalTransport);
+  /** Physical image's SignalTransport carrying the real `jobStop` cell (distinct from child view during Phase 1 fork). */
+  readonly physicalSignals?: SignalTransport;
   /** Checks terminal outcome / revocation / abort ONLY; never parks while lane is active. */
   checkAlive(): void;
   /** Parks on job-stop ONLY when the lane is idle (before publish, after cancel, or after reply). */
@@ -118,7 +120,7 @@ function pollInterruptibleCancel(
   id: number,
 ): OwnerTtyRequestReply | "retry" | "eintr" | undefined {
   const activeSignals = resolveSignals(ctx.signals);
-  if (isJobStopped(activeSignals)) {
+  if (isJobStopped(ctx.physicalSignals ?? activeSignals)) {
     const stopOutcome = tryCancelRequest(ctx.lane, id, true);
     if (stopOutcome === "cancelled") return "retry";
     return stopOutcome;
@@ -243,6 +245,7 @@ export function bindWorkerTtyTransport(
   checkAlive: () => void,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
   parkIfStopped?: () => void,
+  physicalSignals?: SignalTransport,
 ): OwnerTtyClientTransport {
   return createWorkerTtyClientTransport(
     workerProcessTtyTable(transport),
@@ -257,6 +260,7 @@ export function bindWorkerTtyTransport(
         generation: transport.generation,
         wake,
         signals: getSignals,
+        ...(physicalSignals ? { physicalSignals } : {}),
         checkAlive,
         ...(parkIfStopped ? { parkIfStopped } : {}),
       };

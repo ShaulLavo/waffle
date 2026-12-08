@@ -1,3 +1,4 @@
+import { ENOSYS } from "../../core/control/errno.ts";
 import { controlCas, controlLoad, controlNotify, controlStore } from "../control.js";
 import {
   directoryGroupMembers,
@@ -512,9 +513,10 @@ export function deliverLogicalJobControlSignal(
     wakeDirectory(root.directory);
     return { delivered: true, stopped: false, handled: true, pids: [targetRow.pid] };
   }
-  const sid = controlLoad(targetRow.membership, 1);
-  const pgid = controlLoad(targetRow.membership, 0);
-  const orphaned = options?.isOrphaned ?? isOrphanedProcessGroupLive(root.directory, sid, pgid);
+  const mem = safeRowMembership(targetRow);
+  if (!mem) return { delivered: false, stopped: false, handled: false, pids };
+  const orphaned =
+    options?.isOrphaned ?? isOrphanedProcessGroupLive(root.directory, mem.sid, mem.pgid);
   if (orphaned) return { delivered: true, stopped: false, handled: false, pids };
   const stopped = requestLogicalStop(root, logicalPid, signal, liveRows);
   return { delivered: stopped, stopped, handled: false, pids };
@@ -641,6 +643,14 @@ export function serveGuestSignalMask(
     readOutcome(selfRow.signals.outcome)
   )
     throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
+  if (selfRow.processKind === "thread") {
+    return {
+      result: -ENOSYS,
+      previous: 0n,
+      fatalPids: preSwept,
+      fatalSignal: preSwept.length > 0 ? Signal.SIGKILL : 0,
+    };
+  }
   if (set === undefined) {
     return {
       result: 0,

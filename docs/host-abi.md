@@ -905,8 +905,9 @@ Signal numbers use Linux numbering: `1..31` and `34..64`; `32` and `33` are inva
 Stop signals `19..22` (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`) and `SIGCONT` (`18`) are
 supported across process-owner logical processes. All `runtime_proc` errors, including `signal`
 registration, use negative WASI errno: `-28` (`EINVAL`) for invalid numbers/dispositions (including
-setting `SIGKILL` or `SIGSTOP` to ignore/handle) and `-58` (`ENOTSUP`) only when `default_signal`
-is invoked for `19..22` on an ownerless process without a process owner.
+setting `SIGKILL` or `SIGSTOP` to ignore/handle) and `-58` (`ENOTSUP`) when `default_signal`
+(or Phase 1 fork-child self `SIGSTOP`) cannot perform a stop action on an ownerless process or
+a hidden Phase 1 fork child.
 An executor without a signal adapter returns `-52` (`ENOSYS`), not a Linux errno.
 `signal(0,0)` dequeues a handled signal; `signal(0,4)` checks fatal state without
 consuming a delivery. Modes `0`, `1`, `2`, `3` select default, ignore, handler and
@@ -1016,9 +1017,12 @@ Default actions terminate with a typed signal outcome except `SIGCHLD` (17),
 Explicit handlers still receive these signals through the same pending-signal table.
 Restoring default disposition discards pending delivery for a default-ignored
 signal, but selects terminal default action for a pending terminating signal.
-`default_signal` is a forced self-exit: it applies the same default actions independently of
-registered handlers and of the mask, outside the cell rule above; ignored defaults return
-zero without revocation or terminal unwind.
+`default_signal` applies a signal's default action independently of registered handlers and of
+the mask, outside the cell rule above: terminating defaults force a terminal signal outcome,
+stop defaults (`19..22`) request a forced logical stop through the process owner (still
+honoring POSIX orphan suppression for catchable stops `20..22`, and returning `-58` `ENOTSUP`
+on ownerless processes or Phase 1 fork children), and ignored defaults return zero without
+revocation or terminal unwind.
 An already-selected `SIGKILL` remains authoritative across all these paths.
 
 ### Stop polling

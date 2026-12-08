@@ -229,7 +229,7 @@ export function createGroupMember(
       atomicsWait(reply, 0, current, 50);
       checkFatal();
     }
-    return [
+    const out = [
       atomicsLoad(reply, 1),
       atomicsLoad(reply, 2),
       atomicsLoad(reply, 3),
@@ -239,6 +239,8 @@ export function createGroupMember(
       atomicsLoad(reply, 7),
       atomicsLoad(reply, 8),
     ];
+    hooks.checkActive();
+    return out;
   };
   const inBounds = (addr: number, size: number) => addr % size === 0 && addr + size <= bytes();
   /** An aligned, in-bounds output span of `count` u32 words, checked before any mutation. */

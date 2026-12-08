@@ -39,7 +39,6 @@ import {
   SignalDisposition,
 } from "../proc/signals.js";
 import {
-  TTY_JOB_CONTROL_RETRY,
   TtyController,
   type TtyCaller,
   type TtyControllerHost,
@@ -58,6 +57,7 @@ import {
   createDefaultTermios,
   decodeTermios,
   decodeWinsize,
+  TTY_JOB_CONTROL_RETRY,
   encodeTermios,
   encodeWinsize,
   ensureTtyTableBootTime,

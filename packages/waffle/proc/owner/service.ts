@@ -1047,7 +1047,7 @@ export class ProcessOwnerService {
     this.fence.changed();
     if (image) {
       image.root.ttys.retireImage(key);
-      this.notifyTtyExitIfTerminal(image);
+      this.reconcileRootLifecycles(image.root);
     }
     const requests = Array.from(this.inflight.get(key) ?? []);
     void Promise.allSettled(requests)
@@ -1071,10 +1071,6 @@ export class ProcessOwnerService {
         this.postPageMessage({ type: "fork-disposed", key: imageKey, pid });
       },
     });
-  }
-
-  private notifyTtyExitIfTerminal(image: OwnerImage): void {
-    this.reconcileRootLifecycles(image.root);
   }
 
   private async imageRequest(image: OwnerImage, copy: OwnerRequestCopy): Promise<void> {

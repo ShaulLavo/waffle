@@ -70,8 +70,6 @@ export interface TtyTransferRecord extends TtyEndpointDescriptor {
   readonly transferId: number;
 }
 
-export { TTY_JOB_CONTROL_RETRY };
-
 interface TtyGroupSignalOutcome {
   readonly callerStopped: boolean;
   readonly callerHandled: boolean;
@@ -689,7 +687,9 @@ export class TtyController {
         const waiter = pair.waiters[w]!;
         if (waiter.settled || waiter.caller.logicalPid !== logicalPid) continue;
         matched = true;
-        if (interruptedImageKeys.has(waiter.imageKey)) waiter.interrupted = true;
+        if (!waiter.caller.forkChild && interruptedImageKeys.has(waiter.imageKey)) {
+          waiter.interrupted = true;
+        }
       }
       if (matched) this.wakeWaiters(pair);
     }

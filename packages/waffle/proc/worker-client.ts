@@ -1527,6 +1527,7 @@ export class WorkerProcessClient {
       () => this.checkAlive(),
       this.options.allocateShared,
       this.options.parkIfStopped,
+      this.signals,
     );
     return this.ttyTransportCache;
   }

@@ -67,13 +67,16 @@ function sidOf(row: Row): number {
 
 function admitted(row: Row, scope: GroupScope): boolean {
   if (row.rootPid !== scope.rootPid || !directoryMembershipEligible(row)) return false;
-  return scope.sid === undefined || sidOf(row) === scope.sid;
+  if (scope.sid === undefined) return true;
+  const mem = safeSidPgid(row);
+  return mem !== undefined && mem.sid === scope.sid;
 }
 
 function logicalRows(directory: SharedArrayBuffer, pid: number, rootPid: number): Row[] {
   const rows: Row[] = [];
   for (const row of directoryLogicalMembers(directory, pid)) {
-    if (pgidOf(row) !== 0 && admitted(row, { rootPid })) rows.push(row);
+    const mem = safeSidPgid(row);
+    if (mem && mem.pgid !== 0 && admitted(row, { rootPid })) rows.push(row);
   }
   return rows;
 }
@@ -370,7 +373,8 @@ export function hasLiveSessionGroup(
   pgid: number,
 ): boolean {
   for (const row of directoryGroupMembers(directory, pgid)) {
-    if (sidOf(row) === sessionId && rowUnexited(row)) return true;
+    const mem = safeSidPgid(row);
+    if (mem && mem.sid === sessionId && rowUnexited(row)) return true;
   }
   return false;
 }
@@ -385,7 +389,9 @@ export function deliverTtyGroupSignal(
 ): GroupSignalDeliveryOutcome {
   const grouped = new Map<number, { primary: Row; priority: number; members: Row[] }>();
   for (const row of directoryGroupMembers(root.directory, pgid)) {
-    if (row.parentPid === 0 || sidOf(row) !== sessionId) continue;
+    if (row.parentPid === 0) continue;
+    const mem = safeSidPgid(row);
+    if (!mem || mem.sid !== sessionId) continue;
     const priority = rowPriority(row);
     const existing = grouped.get(row.processIdentity.pid);
     if (!existing) {
@@ -426,7 +432,9 @@ export function deliverTtySessionLeaderSignal(
 ): GuestSignalOutcome {
   const rows: Row[] = [];
   for (const row of directoryLogicalMembers(root.directory, sessionId)) {
-    if (row.parentPid === 0 || sidOf(row) !== sessionId) continue;
+    if (row.parentPid === 0) continue;
+    const mem = safeSidPgid(row);
+    if (!mem || mem.sid !== sessionId) continue;
     rows.push(row);
   }
   if (rows.length === 0) return { pids: [], fatalPids: [], signal };

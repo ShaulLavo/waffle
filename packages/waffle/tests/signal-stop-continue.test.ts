@@ -53,9 +53,8 @@ import {
   SignalDisposition,
   SignalMaskHow,
 } from "../proc/signals.js";
-import { allocateTtyTable, TtyIoctl } from "../proc/tty/table.js";
+import { allocateTtyTable, TTY_JOB_CONTROL_RETRY, TtyIoctl } from "../proc/tty/table.js";
 import { decodeTtyEndpointReply } from "../proc/tty/endpoint.js";
-import { TTY_JOB_CONTROL_RETRY } from "../proc/tty/controller.js";
 import {
   checkedWaitFlags,
   ProcessError,
@@ -652,8 +651,9 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
     }
     expect(s.img.lane.result(pendingId)).toBe(-6); // -EAGAIN (nonblocking read)
 
-    // 2. Two callers in the same logical process with opposite SIGCONT masks:
-    //    leader has SIGCONT unblocked+handled; typed thread has SIGCONT blocked+handled!
+    // 2. Two callers in the same logical process with opposite SIGCONT masks using the public
+    //    guest contract: typed-thread signal_mask returns -ENOSYS (-52), while leader blocks
+    //    SIGCONT and typed thread keeps its spawned unblocked mask!
     const worker = await spawnChild(setup, s.img, { pgroup: 0 });
     const thread = await spawnChild(setup, worker.img, { processKind: "thread" });
     const workerRow = findDirectoryProcess(setup.root, worker.pid)!;
@@ -665,10 +665,14 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
         encodeOwnerSignalDisposition(Signal.SIGCONT, SignalDisposition.HANDLE),
       ),
     ).toBe(0);
-    // Block SIGCONT ONLY on thread row (simulating per-row mask divergence).
     const contBit = 1n << BigInt(Signal.SIGCONT - 1);
+    // Typed-thread signal_mask returns -ENOSYS (-52) per docs/host-abi.md.
     expect(
       await setup.runLane(thread.img.lane, encodeOwnerSignalMask(SignalMaskHow.BLOCK, contBit)),
+    ).toBe(-52);
+    // Block SIGCONT on the leader row only (supported public guest contract); thread stays unblocked.
+    expect(
+      await setup.runLane(worker.img.lane, encodeOwnerSignalMask(SignalMaskHow.BLOCK, contBit)),
     ).toBe(0);
     // Mark both callers in stoppedTtyWaiters so SIGCONT evaluates EACH caller's own mask!
     const fakeRoot = setup.ownerRoot();
@@ -678,18 +682,18 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
     ) => void;
     recordStopped.call(fakeRoot.ttys, worker.pid, worker.img.key);
     recordStopped.call(fakeRoot.ttys, worker.pid, thread.img.key);
-    // Deliver SIGCONT -> leader (unblocked) gets interrupt wake; thread (blocked) keeps SIGCONT pending without wake!
+    // Deliver SIGCONT -> thread (unblocked) gets interrupt wake; leader (blocked) stays pending without wake!
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(worker.pid, Signal.SIGCONT)),
     ).toBe(0);
-    expect(controlLoad(workerRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING).toBe(
-      SIGNAL_PENDING,
-    );
-    expect(controlLoad(workerRow.signals.interrupt, 0)).toBe(Signal.SIGCONT);
     expect(controlLoad(threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
     );
-    expect(controlLoad(threadRow.signals.interrupt, 0)).toBe(0);
+    expect(controlLoad(threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT);
+    expect(controlLoad(workerRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING).toBe(
+      SIGNAL_PENDING,
+    );
+    expect(controlLoad(workerRow.signals.interrupt, 0)).toBe(0);
 
     // 3. Single-snapshot session leader exit with controlling TTY delivers SIGHUP+SIGCONT once!
     expect(

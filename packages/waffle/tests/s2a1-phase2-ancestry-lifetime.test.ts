@@ -394,7 +394,7 @@ test("Gate 5: publishReservedDirectoryRow inherits pgid/sid, sets STARTED on pre
       kind: "exec",
       initializeSignals: (signalCells) => {
         initializeSpawnSignals(signalCells, 0n);
-        return 0;
+        return { fatal: 0, stop: 0 };
       },
     },
     {
