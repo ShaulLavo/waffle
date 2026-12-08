@@ -44,6 +44,7 @@ import {
   NET_LANE_HEADER_BYTES,
   NET_LANE_PAYLOAD_BYTES,
   NET_MSG_DONTWAIT,
+  NET_RECV_STOP,
   NET_MSG_KNOWN_MASK,
   NET_MSG_PEEK,
   NET_MSG_WAITALL,
@@ -85,6 +86,7 @@ import {
   doneReply,
   isEndpointTerminal,
   mapFsError,
+  recvContinueMode,
   recvTerminalReply,
   resolveCallDeadline,
   restartReply,
@@ -1371,12 +1373,12 @@ export class KernelSocketRouter {
         waitAll,
         timed,
         deadline,
-        1,
+        NET_RECV_STOP,
         tracker,
         (maxLen, forceStop, terminal) => {
           const data = ep.consumeBytes(maxLen);
-          const stopAfter = forceStop || (terminal && ep.queuedBytes === 0) ? 1 : 0;
-          return doneReply(0, data.byteLength, stopAfter, 0, 0, data);
+          const mode = recvContinueMode(forceStop, terminal, nonBlock, waitAll, ep.queuedBytes);
+          return doneReply(0, data.byteLength, mode, 0, 0, data);
         },
       );
     } finally {

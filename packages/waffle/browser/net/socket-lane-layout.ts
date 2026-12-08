@@ -43,6 +43,10 @@ export const NET_REPLY_DONE = 0;
 export const NET_REPLY_RESTART = 1;
 export const NET_REPLY_RESTART_NOHAND = 2;
 
+export const NET_RECV_CONTINUE_BLOCK = 0;
+export const NET_RECV_STOP = 1;
+export const NET_RECV_CONTINUE_NONBLOCK = 2;
+
 export const NetOp = {
   SOCKET: 1,
   SOCKETPAIR: 2,

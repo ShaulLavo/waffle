@@ -28,6 +28,9 @@ import {
 import type { NetConnect } from "./outbound.js";
 import {
   NET_LANE_PAYLOAD_BYTES,
+  NET_RECV_CONTINUE_BLOCK,
+  NET_RECV_CONTINUE_NONBLOCK,
+  NET_RECV_STOP,
   NET_REPLY_DONE,
   NET_REPLY_RESTART,
   NET_REPLY_RESTART_NOHAND,
@@ -209,6 +212,19 @@ export function resolveCallDeadline(
   const deadline = performance.now() + baseTimeo;
   const next = callId !== 0 ? { callId, timed: true, deadline } : undefined;
   return { next, timed: true, deadline, expired: false };
+}
+
+export function recvContinueMode(
+  forceStop: boolean,
+  terminal: boolean,
+  nonBlock: boolean,
+  waitAll: boolean,
+  remainingQueued: number,
+): number {
+  if (forceStop) return NET_RECV_STOP;
+  if (terminal && remainingQueued === 0) return NET_RECV_STOP;
+  if (nonBlock) return remainingQueued > 0 ? NET_RECV_CONTINUE_NONBLOCK : NET_RECV_STOP;
+  return waitAll ? NET_RECV_CONTINUE_BLOCK : NET_RECV_STOP;
 }
 
 export function defaultUnboundAddr(domain: number): KernelSocketAddr {

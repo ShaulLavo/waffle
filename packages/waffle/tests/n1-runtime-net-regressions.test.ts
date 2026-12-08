@@ -8,6 +8,7 @@ import {
   NET_LANE_BYTES,
   NET_LANE_HEADER_BYTES,
   NET_LANE_PAYLOAD_BYTES,
+  NET_MSG_DONTWAIT,
   NET_MSG_PEEK,
   NET_MSG_WAITALL,
   NET_PROTO_TCP,
@@ -27,6 +28,7 @@ import {
   NET_WORD_ARG1,
   NET_WORD_ARG2,
   NET_WORD_CANCEL,
+  NET_WORD_CLOSED,
   NET_WORD_DESC_ID,
   NET_WORD_FD,
   NET_WORD_INCARNATION,
@@ -55,6 +57,7 @@ import {
 import {
   EAGAIN,
   EBADF,
+  ECANCELED,
   ECONNREFUSED,
   EINPROGRESS,
   EINVAL,
@@ -82,8 +85,13 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 const activeRuntimes: ReturnType<typeof createRuntime>[] = [];
+const activeCleanups = new Set<() => void | Promise<void>>();
 
 afterEach(async () => {
+  for (const cleanup of Array.from(activeCleanups)) {
+    activeCleanups.delete(cleanup);
+    await Promise.resolve(cleanup()).catch(() => {});
+  }
   while (activeRuntimes.length > 0) {
     const rt = activeRuntimes.pop()!;
     await rt.dispose().catch(() => {});
@@ -137,6 +145,40 @@ async function createRawLaneSession(connect?: NetConnect): Promise<RawLaneSessio
     connect,
   });
   let seqCounter = 1;
+  let disposed = false;
+  const wakePollers = new Set<() => void>();
+  const waitPollTick = () =>
+    new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        wakePollers.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 2);
+      wakePollers.add(finish);
+    });
+  const closedReply = (errno: number): RawReply => ({
+    kind: NET_REPLY_DONE,
+    errno,
+    val0: 0,
+    val1: 0,
+    val2: 0,
+    payload: new Uint8Array(0),
+  });
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    activeCleanups.delete(dispose);
+    for (const wake of wakePollers) wake();
+    wakePollers.clear();
+    ch.port2.close();
+    await attached.detach();
+    vfs.dispose();
+    await h.fs.quiesce(identity);
+    await h.fs.reap(identity);
+    await h.dispose();
+  };
+  activeCleanups.add(dispose);
   return {
     h,
     slotWords,
@@ -162,7 +204,11 @@ async function createRawLaneSession(connect?: NetConnect): Promise<RawLaneSessio
       ch.port2.postMessage({ type: "request", seq } satisfies SocketLaneMessage);
       const done = (async (): Promise<RawReply> => {
         while (Atomics.load(words, NET_WORD_STATE) !== NET_STATE_DONE) {
-          await new Promise((r) => setTimeout(r, 2));
+          const closedErrno = Atomics.load(words, NET_WORD_CLOSED);
+          if (disposed || closedErrno !== 0) {
+            return closedReply(closedErrno !== 0 ? closedErrno : ECANCELED);
+          }
+          await waitPollTick();
         }
         const replyLen = Atomics.load(words, NET_WORD_REPLY_LEN);
         const res: RawReply = {
@@ -178,14 +224,7 @@ async function createRawLaneSession(connect?: NetConnect): Promise<RawLaneSessio
       })();
       return { seq, done };
     },
-    async dispose() {
-      ch.port2.close();
-      await attached.detach();
-      vfs.dispose();
-      await h.fs.quiesce(identity);
-      await h.fs.reap(identity);
-      await h.dispose();
-    },
+    dispose,
   };
 }
 
@@ -1437,23 +1476,56 @@ test("R3 P2 #9: AF_UNIX wire codec preserves leading UTF-8 BOM and classifies by
   }
 });
 
-function waitForEndpointParked(
+async function sendAndWaitParked(
   ep: { onStateChange(fn: () => void): () => void },
   observerCount: number,
-): Promise<void> {
+  start: () => { readonly seq: number; readonly done: Promise<RawReply> },
+  timeoutMs = 5_000,
+): Promise<{ readonly seq: number; readonly done: Promise<RawReply> }> {
   const original = ep.onStateChange;
   let seen = 0;
+  let settled = false;
   const deferred = Promise.withResolvers<void>();
   const spy = spyOn(ep, "onStateChange").mockImplementation((fn: () => void) => {
     const unsub = original.call(ep, fn);
     seen += 1;
-    if (seen >= observerCount) {
-      spy.mockRestore();
-      deferred.resolve();
-    }
+    if (seen >= observerCount) finish();
     return unsub;
   });
-  return deferred.promise;
+  const finish = (err?: Error) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    spy.mockRestore();
+    activeCleanups.delete(abortOnTeardown);
+    if (err) deferred.reject(err);
+    else deferred.resolve();
+  };
+  const abortOnTeardown = () => finish(new Error("test torn down while waiting to park"));
+  activeCleanups.add(abortOnTeardown);
+  const timer = setTimeout(
+    () =>
+      finish(new Error(`timed out waiting for ${observerCount} endpoint observers (saw ${seen})`)),
+    timeoutMs,
+  );
+  let req: { readonly seq: number; readonly done: Promise<RawReply> };
+  try {
+    req = start();
+  } catch (err) {
+    finish(err instanceof Error ? err : new Error(String(err)));
+    throw err;
+  }
+  void req.done.then(
+    (reply) =>
+      finish(
+        new Error(
+          `operation completed before parking (kind=${reply.kind}, errno=${reply.errno}, saw=${seen}/${observerCount})`,
+        ),
+      ),
+    (err) => finish(err instanceof Error ? err : new Error(String(err))),
+  );
+  await deferred.promise;
+  return req;
 }
 
 function createFakeClock(initialMs = 10_000): {
@@ -1462,13 +1534,16 @@ function createFakeClock(initialMs = 10_000): {
 } {
   let current = initialMs;
   const spy = spyOn(performance, "now").mockImplementation(() => current);
+  const restore = () => {
+    activeCleanups.delete(restore);
+    spy.mockRestore();
+  };
+  activeCleanups.add(restore);
   return {
     set(ms: number) {
       current = ms;
     },
-    restore() {
-      spy.mockRestore();
-    },
+    restore,
   };
 }
 
@@ -1493,9 +1568,9 @@ test("R4 P1: cancelled or timed-out MSG_WAITALL/MSG_PEEK never consumes post-can
     // 1. MSG_WAITALL observes 4 bytes ("head"), concurrent reader drains all 4, then cancel + "newbytes" arrive ->
     //    MUST return RESTART and leave all 8 bytes of "newbytes" untouched!
     expect(epA.writeBytes(enc.encode("head")).kind).toBe("sent");
-    const parked1 = waitForEndpointParked(epB, 2);
-    const waitAll = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
-    await parked1;
+    const waitAll = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL }),
+    );
     expect(dec.decode(epB.consumeBytes(4))).toBe("head");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
     expect(epA.writeBytes(enc.encode("newbytes")).kind).toBe("sent");
@@ -1507,9 +1582,9 @@ test("R4 P1: cancelled or timed-out MSG_WAITALL/MSG_PEEK never consumes post-can
     // 2. Partial concurrent drain: observes "abcd" ([8..12)), concurrent reader consumes "ab" ([8..10)),
     //    then cancel + "ZZZZ" ([12..16)) arrive -> commits ONLY remaining observed "cd" ([10..12))!
     expect(epA.writeBytes(enc.encode("abcd")).kind).toBe("sent");
-    const parked2 = waitForEndpointParked(epB, 2);
-    const partialWait = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
-    await parked2;
+    const partialWait = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL }),
+    );
     expect(dec.decode(epB.consumeBytes(2))).toBe("ab");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
     expect(epA.writeBytes(enc.encode("ZZZZ")).kind).toBe("sent");
@@ -1522,14 +1597,14 @@ test("R4 P1: cancelled or timed-out MSG_WAITALL/MSG_PEEK never consumes post-can
 
     // 3. MSG_PEEK | MSG_WAITALL observes "peek", concurrent reader drains "peek", then cancel + "fresh" -> RESTART!
     expect(epA.writeBytes(enc.encode("peek")).kind).toBe("sent");
-    const parked3 = waitForEndpointParked(epB, 2);
-    const peekWait = s.sendRaw({
-      op: NetOp.RECV,
-      fd: fdB,
-      arg0: 16,
-      arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
-    });
-    await parked3;
+    const peekWait = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({
+        op: NetOp.RECV,
+        fd: fdB,
+        arg0: 16,
+        arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
+      }),
+    );
     expect(dec.decode(epB.consumeBytes(4))).toBe("peek");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
     expect(epA.writeBytes(enc.encode("fresh")).kind).toBe("sent");
@@ -1551,9 +1626,9 @@ test("R4 P1: cancelled or timed-out MSG_WAITALL/MSG_PEEK never consumes post-can
       ).errno,
     ).toBe(SUCCESS);
     expect(epA.writeBytes(enc.encode("old4")).kind).toBe("sent");
-    const parked4 = waitForEndpointParked(epB, 2);
-    const timedWait = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
-    await parked4;
+    const timedWait = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL }),
+    );
     expect(dec.decode(epB.consumeBytes(4))).toBe("old4");
     clock.set(15_001);
     expect(epA.writeBytes(enc.encode("late")).kind).toBe("sent");
@@ -1579,9 +1654,9 @@ test("R5 P1: pre-cancel data arrival before microtask resume is committed by MSG
 
     // 1. Park MSG_WAITALL on empty queue; data arrives BEFORE cancel, then cancel is published BEFORE
     //    microtask resumes -> MUST commit "pre4" (not RESTART)!
-    const parked1 = waitForEndpointParked(epB, 2);
-    const emptyWait = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
-    await parked1;
+    const emptyWait = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL }),
+    );
     expect(epA.writeBytes(enc.encode("pre4")).kind).toBe("sent");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
     const emptyRes = await emptyWait.done;
@@ -1593,9 +1668,9 @@ test("R5 P1: pre-cancel data arrival before microtask resume is committed by MSG
     // 2. Partial pre-queued "aa", then "bb" arrives BEFORE cancel, then cancel published BEFORE microtask
     //    resumes, then "cc" arrives AFTER cancel -> commits "aabb" and leaves "cc" queued!
     expect(epA.writeBytes(enc.encode("aa")).kind).toBe("sent");
-    const parked2 = waitForEndpointParked(epB, 2);
-    const partialWait = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
-    await parked2;
+    const partialWait = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL }),
+    );
     expect(epA.writeBytes(enc.encode("bb")).kind).toBe("sent");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
     expect(epA.writeBytes(enc.encode("cc")).kind).toBe("sent");
@@ -1607,14 +1682,14 @@ test("R5 P1: pre-cancel data arrival before microtask resume is committed by MSG
     expect(dec.decode(epB.consumeBytes(2))).toBe("cc");
 
     // 3. MSG_PEEK | MSG_WAITALL on empty queue: "pk4" arrives BEFORE cancel -> commits snapshot "pk4"!
-    const parked3 = waitForEndpointParked(epB, 2);
-    const peekWait = s.sendRaw({
-      op: NetOp.RECV,
-      fd: fdB,
-      arg0: 16,
-      arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
-    });
-    await parked3;
+    const peekWait = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({
+        op: NetOp.RECV,
+        fd: fdB,
+        arg0: 16,
+        arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
+      }),
+    );
     expect(epA.writeBytes(enc.encode("pk4")).kind).toBe("sent");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
     const peekRes = await peekWait.done;
@@ -1646,9 +1721,9 @@ test("R5 P2: post-deadline data or send credit racing a delayed timer returns EA
         }).done
       ).errno,
     ).toBe(SUCCESS);
-    const parkedRecv = waitForEndpointParked(epB, 1);
-    const recvTimed = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: 0 });
-    await parkedRecv;
+    const recvTimed = await sendAndWaitParked(epB, 1, () =>
+      s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: 0 }),
+    );
     clock.set(15_001);
     expect(epA.writeBytes(enc.encode("post-deadline")).kind).toBe("sent");
     const recvRes = await recvTimed.done;
@@ -1677,15 +1752,15 @@ test("R5 P2: post-deadline data or send credit racing a delayed timer returns EA
       // Fill peer receive window until backpressure engages.
     }
     const queuedFull = epB.queuedBytes;
-    const parkedSend = waitForEndpointParked(epA, 1);
-    const sendTimed = s.sendRaw({
-      op: NetOp.SEND,
-      fd: fdA,
-      arg0: 0,
-      arg1: 0,
-      bytes: enc.encode("late-write"),
-    });
-    await parkedSend;
+    const sendTimed = await sendAndWaitParked(epA, 1, () =>
+      s.sendRaw({
+        op: NetOp.SEND,
+        fd: fdA,
+        arg0: 0,
+        arg1: 0,
+        bytes: enc.encode("late-write"),
+      }),
+    );
     clock.set(25_001);
     epB.consumeBytes(65_536);
     const sendRes = await sendTimed.done;
@@ -1709,14 +1784,14 @@ test("R6 P1: writable wake or multiple pre-cancel/pre-deadline arrivals before m
     const { fdB, epA, epB } = await openRawSocketPair(s);
 
     // 1. Spurious notifyChange (e.g. writable) wakes first, then "pre" arrives BEFORE cancel -> commits "pre"!
-    const parked1 = waitForEndpointParked(epB, 2);
-    const recvAfterWritable = s.sendRaw({
-      op: NetOp.RECV,
-      fd: fdB,
-      arg0: 16,
-      arg1: NET_MSG_WAITALL,
-    });
-    await parked1;
+    const recvAfterWritable = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({
+        op: NetOp.RECV,
+        fd: fdB,
+        arg0: 16,
+        arg1: NET_MSG_WAITALL,
+      }),
+    );
     epB.notifyChange();
     expect(epA.writeBytes(enc.encode("pre")).kind).toBe("sent");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
@@ -1727,14 +1802,14 @@ test("R6 P1: writable wake or multiple pre-cancel/pre-deadline arrivals before m
     expect(epB.queuedBytes).toBe(0);
 
     // 2. Same for MSG_PEEK | MSG_WAITALL: notifyChange -> "pk" -> cancel -> commits snapshot "pk"!
-    const parked2 = waitForEndpointParked(epB, 2);
-    const peekAfterWritable = s.sendRaw({
-      op: NetOp.RECV,
-      fd: fdB,
-      arg0: 16,
-      arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
-    });
-    await parked2;
+    const peekAfterWritable = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({
+        op: NetOp.RECV,
+        fd: fdB,
+        arg0: 16,
+        arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
+      }),
+    );
     epB.notifyChange();
     expect(epA.writeBytes(enc.encode("pk")).kind).toBe("sent");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
@@ -1746,9 +1821,9 @@ test("R6 P1: writable wake or multiple pre-cancel/pre-deadline arrivals before m
 
     // 3. Two separate pre-cancel chunks ("a", "b") before microtask resume, then cancel, then "c" ->
     //    commits BOTH "ab" and leaves post-cancel "c" queued!
-    const parked3 = waitForEndpointParked(epB, 2);
-    const multiChunk = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
-    await parked3;
+    const multiChunk = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL }),
+    );
     expect(epA.writeBytes(enc.encode("a")).kind).toBe("sent");
     expect(epA.writeBytes(enc.encode("b")).kind).toBe("sent");
     Atomics.store(s.words, NET_WORD_CANCEL, 1);
@@ -1773,9 +1848,9 @@ test("R6 P1: writable wake or multiple pre-cancel/pre-deadline arrivals before m
         }).done
       ).errno,
     ).toBe(SUCCESS);
-    const parked4 = waitForEndpointParked(epB, 2);
-    const timedMulti = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
-    await parked4;
+    const timedMulti = await sendAndWaitParked(epB, 2, () =>
+      s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL }),
+    );
     epB.notifyChange();
     expect(epA.writeBytes(enc.encode("ok")).kind).toBe("sent");
     clock.set(15_001);
@@ -1789,5 +1864,136 @@ test("R6 P1: writable wake or multiple pre-cancel/pre-deadline arrivals before m
   } finally {
     clock.restore();
     await s.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R8 P2: Nonblocking recv drains min(len, queued) across >64 KiB lane frames
+// ---------------------------------------------------------------------------
+
+test("R8 P2: nonblocking recv with MSG_DONTWAIT or SOCK_NONBLOCK drains min(len, queued) across 64 KiB frames", async () => {
+  const h = await createNetHarness();
+  try {
+    const w = await h.spawnWorker({ memoryPages: 32 });
+    const pair = await w.call<{ errno: number; fds: [number, number] }>({
+      op: "socketpair",
+      domain: NET_DOMAIN_UNIX,
+      type: NET_TYPE_STREAM,
+      protocol: 0,
+    });
+    expect(pair.errno).toBe(SUCCESS);
+    const [tx, rx] = pair.fds;
+
+    const fillPattern = (len: number, seed: number) => {
+      const buf = new Uint8Array(len);
+      for (let i = 0; i < len; i += 1) buf[i] = (i * 31 + seed) & 0xff;
+      return buf;
+    };
+
+    // 1. 128 KiB queued, request 128 KiB with MSG_DONTWAIT | MSG_WAITALL -> returns full 128 KiB.
+    const data128 = fillPattern(131_072, 1);
+    expect(
+      (
+        await w.call<{ errno: number; written: number }>({
+          op: "send",
+          fd: tx,
+          data: data128,
+          flags: 0,
+        })
+      ).written,
+    ).toBe(131_072);
+    const r1 = await w.call<{ errno: number; read: number; data: Uint8Array }>({
+      op: "recv",
+      fd: rx,
+      len: 131_072,
+      flags: NET_MSG_DONTWAIT | NET_MSG_WAITALL,
+    });
+    expect(r1.errno).toBe(SUCCESS);
+    expect(r1.read).toBe(131_072);
+    expect(r1.data).toEqual(data128);
+
+    // 2. 90 KiB queued, request 128 KiB with MSG_DONTWAIT | MSG_WAITALL -> returns 90 KiB without blocking.
+    const data90 = fillPattern(92_160, 7);
+    expect(
+      (
+        await w.call<{ errno: number; written: number }>({
+          op: "send",
+          fd: tx,
+          data: data90,
+          flags: 0,
+        })
+      ).written,
+    ).toBe(92_160);
+    const r2 = await w.call<{ errno: number; read: number; data: Uint8Array }>({
+      op: "recv",
+      fd: rx,
+      len: 131_072,
+      flags: NET_MSG_DONTWAIT | NET_MSG_WAITALL,
+    });
+    expect(r2.errno).toBe(SUCCESS);
+    expect(r2.read).toBe(92_160);
+    expect(r2.data).toEqual(data90);
+
+    // 3. 200 KiB queued, request 128 KiB with MSG_DONTWAIT -> returns exact 128 KiB, leaving 72 KiB queued.
+    const data200 = fillPattern(204_800, 13);
+    expect(
+      (
+        await w.call<{ errno: number; written: number }>({
+          op: "send",
+          fd: tx,
+          data: data200,
+          flags: 0,
+        })
+      ).written,
+    ).toBe(204_800);
+    const r3 = await w.call<{ errno: number; read: number; data: Uint8Array }>({
+      op: "recv",
+      fd: rx,
+      len: 131_072,
+      flags: NET_MSG_DONTWAIT,
+    });
+    expect(r3.errno).toBe(SUCCESS);
+    expect(r3.read).toBe(131_072);
+    expect(r3.data).toEqual(data200.subarray(0, 131_072));
+    const r3Rest = await w.call<{ errno: number; read: number; data: Uint8Array }>({
+      op: "recv",
+      fd: rx,
+      len: 131_072,
+      flags: NET_MSG_DONTWAIT,
+    });
+    expect(r3Rest.errno).toBe(SUCCESS);
+    expect(r3Rest.read).toBe(73_728);
+    expect(r3Rest.data).toEqual(data200.subarray(131_072));
+
+    // 4. SOCK_NONBLOCK socketpair with MSG_WAITALL drains 90 KiB across frames without blocking.
+    const nbPair = await w.call<{ errno: number; fds: [number, number] }>({
+      op: "socketpair",
+      domain: NET_DOMAIN_UNIX,
+      type: NET_TYPE_STREAM | NET_SOCK_NONBLOCK,
+      protocol: 0,
+    });
+    expect(nbPair.errno).toBe(SUCCESS);
+    const [nbTx, nbRx] = nbPair.fds;
+    expect(
+      (
+        await w.call<{ errno: number; written: number }>({
+          op: "send",
+          fd: nbTx,
+          data: data90,
+          flags: 0,
+        })
+      ).written,
+    ).toBe(92_160);
+    const r4 = await w.call<{ errno: number; read: number; data: Uint8Array }>({
+      op: "recv",
+      fd: nbRx,
+      len: 131_072,
+      flags: NET_MSG_WAITALL,
+    });
+    expect(r4.errno).toBe(SUCCESS);
+    expect(r4.read).toBe(92_160);
+    expect(r4.data).toEqual(data90);
+  } finally {
+    await h.dispose();
   }
 }, 30_000);

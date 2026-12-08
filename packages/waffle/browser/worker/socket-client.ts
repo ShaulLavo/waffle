@@ -19,6 +19,8 @@ import {
 import {
   NET_LANE_HEADER_BYTES,
   NET_LANE_PAYLOAD_BYTES,
+  NET_RECV_CONTINUE_NONBLOCK,
+  NET_RECV_STOP,
   NET_MSG_DONTWAIT,
   NET_MSG_NOSIGNAL,
   NET_MSG_PEEK,
@@ -496,13 +498,22 @@ export class KernelSocketClient {
     flags: number,
   ): SocketCountResult {
     const requested = typedArrayLength(out);
-    const waitAll = (flags & NET_MSG_WAITALL) !== 0 && (flags & NET_MSG_DONTWAIT) === 0;
     const callId = this.allocateCallId();
+    let frameFlags = flags;
     let copied = 0;
     while (copied < requested) {
       const remaining = requested - copied;
       const frameCap = Math.min(remaining, NET_LANE_PAYLOAD_BYTES);
-      const reply = this.request(NetOp.RECV, grant, frameCap, flags, callId, 0, undefined, true);
+      const reply = this.request(
+        NetOp.RECV,
+        grant,
+        frameCap,
+        frameFlags,
+        callId,
+        0,
+        undefined,
+        true,
+      );
       if (reply.kind !== NET_REPLY_DONE) {
         if (copied > 0) return { errno: 0, count: copied };
         if (this.resolveRestart(reply.kind) === "restart") continue;
@@ -517,8 +528,10 @@ export class KernelSocketClient {
         typedArraySet(out, typedArraySubarray(this.payload, 0, take), copied);
         copied += take;
       }
-      // Stop immediately for normal recv, EOF (take === 0), or partial stop signaled by Page (val1 !== 0).
-      if (!waitAll || take === 0 || reply.val1 !== 0) break;
+      if (take === 0 || reply.val1 === NET_RECV_STOP) break;
+      if (reply.val1 === NET_RECV_CONTINUE_NONBLOCK) {
+        frameFlags |= NET_MSG_DONTWAIT;
+      }
     }
     return { errno: 0, count: copied };
   }
