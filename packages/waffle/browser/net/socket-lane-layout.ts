@@ -47,6 +47,8 @@ export const NET_RECV_CONTINUE_BLOCK = 0;
 export const NET_RECV_STOP = 1;
 export const NET_RECV_CONTINUE_NONBLOCK = 2;
 
+export const NET_SEND_FLAG_NONBLOCK = 1;
+
 export const NetOp = {
   SOCKET: 1,
   SOCKETPAIR: 2,

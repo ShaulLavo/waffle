@@ -53,6 +53,7 @@ import {
   NET_POLL_READABLE,
   NET_POLL_WRITABLE,
   NET_REPLY_DONE,
+  NET_SEND_FLAG_NONBLOCK,
   NET_SOCK_CLOEXEC,
   NET_SOCK_FLAGS_MASK,
   NET_SOCK_NONBLOCK,
@@ -1142,19 +1143,12 @@ export class KernelSocketRouter {
     try {
       const ep = claimed.endpoint;
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
-      const baseTimeo = timeoutMsOf(ep.sndTimeoSec, ep.sndTimeoUsec);
+      const baseTimeo = nonBlock ? 0 : timeoutMsOf(ep.sndTimeoSec, ep.sndTimeoUsec);
       const resolved = resolveCallDeadline(lane.sendCallDeadline, callId, baseTimeo);
       lane.sendCallDeadline = resolved.next;
-      if (resolved.timed && resolved.expired) return doneReply(EAGAIN);
-      return await this.sendLoop(
-        lane,
-        control,
-        ep,
-        payload,
-        nonBlock,
-        resolved.timed,
-        resolved.deadline,
-      );
+      const timed = !nonBlock && resolved.timed;
+      if (timed && resolved.expired) return doneReply(EAGAIN);
+      return await this.sendLoop(lane, control, ep, payload, nonBlock, timed, resolved.deadline);
     } finally {
       claimed.release();
     }
@@ -1185,7 +1179,9 @@ export class KernelSocketRouter {
       if (ep.state !== "connected") return doneReply(ENOTCONN);
       if (payload.byteLength === 0) return doneReply(ep.shutWr ? EPIPE : 0, 0);
       const res = ep.writeBytes(payload);
-      if (res.kind === "sent") return doneReply(0, res.count);
+      if (res.kind === "sent") {
+        return doneReply(0, res.count, nonBlock ? NET_SEND_FLAG_NONBLOCK : 0);
+      }
       if (res.kind === "error") return doneReply(res.errno);
       if (nonBlock) return doneReply(EAGAIN);
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
@@ -1210,10 +1206,11 @@ export class KernelSocketRouter {
       const isPeek = (flags & NET_MSG_PEEK) !== 0;
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
       const waitAll = !nonBlock && (flags & NET_MSG_WAITALL) !== 0;
-      const baseTimeo = timeoutMsOf(ep.rcvTimeoSec, ep.rcvTimeoUsec);
+      const baseTimeo = nonBlock ? 0 : timeoutMsOf(ep.rcvTimeoSec, ep.rcvTimeoUsec);
       const resolved = resolveCallDeadline(lane.recvCallDeadline, callId, baseTimeo);
       lane.recvCallDeadline = resolved.next;
-      if (resolved.timed && resolved.expired) return doneReply(EAGAIN);
+      const timed = !nonBlock && resolved.timed;
+      if (timed && resolved.expired) return doneReply(EAGAIN);
       return await this.recvLoop(
         lane,
         control,
@@ -1222,7 +1219,7 @@ export class KernelSocketRouter {
         isPeek,
         nonBlock,
         waitAll,
-        resolved.timed,
+        timed,
         resolved.deadline,
       );
     } finally {

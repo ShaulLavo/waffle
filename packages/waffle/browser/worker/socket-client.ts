@@ -31,6 +31,7 @@ import {
   NET_POLL_WRITABLE,
   NET_REPLY_DONE,
   NET_REPLY_RESTART,
+  NET_SEND_FLAG_NONBLOCK,
   NET_SOCK_NONBLOCK,
   NET_STATE_DONE,
   NET_STATE_IDLE,
@@ -337,14 +338,14 @@ export class KernelSocketClient {
     if (total === 0) {
       return this.finishSendSingle(grant, data, flags);
     }
-    const nonBlockFlag = (flags & NET_MSG_DONTWAIT) !== 0;
     const callId = this.allocateCallId();
+    let frameFlags = flags;
     let offset = 0;
     while (offset < total) {
       const end = Math.min(total, offset + NET_LANE_PAYLOAD_BYTES);
       const chunkLen = end - offset;
       const chunk = typedArraySubarray(data, offset, end);
-      const reply = this.request(NetOp.SEND, grant, flags, callId, 0, 0, chunk, true);
+      const reply = this.request(NetOp.SEND, grant, frameFlags, callId, 0, 0, chunk, true);
       if (reply.kind !== NET_REPLY_DONE) {
         if (offset > 0) return { errno: 0, count: offset };
         if (this.resolveRestart(reply.kind) === "restart") continue;
@@ -352,11 +353,14 @@ export class KernelSocketClient {
       }
       if (reply.errno !== 0) {
         if (offset > 0) return { errno: 0, count: offset };
-        return this.handleSendErrno(reply.errno, flags);
+        return this.handleSendErrno(reply.errno, frameFlags);
       }
       offset += reply.val0;
-      if (reply.val0 < chunkLen || nonBlockFlag) {
+      if (reply.val0 < chunkLen) {
         return { errno: 0, count: offset };
+      }
+      if (reply.val1 === NET_SEND_FLAG_NONBLOCK) {
+        frameFlags |= NET_MSG_DONTWAIT;
       }
     }
     return { errno: 0, count: offset };

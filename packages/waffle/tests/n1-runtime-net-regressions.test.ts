@@ -76,7 +76,13 @@ import { Wasi } from "../core/wasi.ts";
 import { ProcessABI } from "../proc/abi.ts";
 import { createLocalSignalTransport } from "../proc/signals.ts";
 import { Signal } from "../proc/types.ts";
-import { readSharedSlot } from "../vfs/kernel/slot-table.ts";
+import {
+  SLOT_FLAG_NONBLOCK,
+  SLOT_FLAGS,
+  SLOT_WORDS,
+  SlotKind,
+  readSharedSlot,
+} from "../vfs/kernel/slot-table.ts";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.ts";
 import { createNetHarness, type NetTestHarness } from "./fixtures/n1-socket-harness.js";
 import { buildNetForkChildSigpipeWasm } from "./fixtures/n1-wasm-programs.ts";
@@ -1994,6 +2000,185 @@ test("R8 P2: nonblocking recv with MSG_DONTWAIT or SOCK_NONBLOCK drains min(len,
     expect(r4.read).toBe(92_160);
     expect(r4.data).toEqual(data90);
   } finally {
+    await h.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R9 P2: Nonblocking recv/send ignore timeouts and latch O_NONBLOCK across frames
+// ---------------------------------------------------------------------------
+
+test("R9 P2: nonblocking recv/send ignore SO_RCVTIMEO/SO_SNDTIMEO and latch O_NONBLOCK across concurrent clearing", async () => {
+  const h = await createNetHarness();
+  const clock = createFakeClock(10_000);
+  try {
+    const w = await h.spawnWorker({ memoryPages: 64 });
+    const slotWords = new Int32Array(w.identity.slotTable!);
+    const findSocketSlots = () => {
+      const found: { readonly slot: number; readonly endpointId: number }[] = [];
+      const cap = Math.floor(slotWords.length / SLOT_WORDS);
+      for (let slot = 0; slot < cap; slot += 1) {
+        const snap = readSharedSlot(slotWords, slot);
+        if (snap && snap.kind === SlotKind.SOCKET) {
+          found.push({ slot, endpointId: snap.endpointId });
+        }
+      }
+      return found;
+    };
+    const fillPattern = (len: number, seed: number) => {
+      const buf = new Uint8Array(len);
+      for (let i = 0; i < len; i += 1) buf[i] = (i * 17 + seed) & 0xff;
+      return buf;
+    };
+
+    // 1. SO_RCVTIMEO = 1 ms on a socket with 128 KiB queued: advancing clock past 1 ms between frames
+    //    MUST NOT truncate MSG_DONTWAIT | MSG_WAITALL (drains full 128 KiB).
+    const pair1 = await w.call<{ errno: number; fds: [number, number] }>({
+      op: "socketpair",
+      domain: NET_DOMAIN_UNIX,
+      type: NET_TYPE_STREAM,
+      protocol: 0,
+    });
+    expect(pair1.errno).toBe(SUCCESS);
+    const [tx1, rx1] = pair1.fds;
+    expect(
+      (
+        await w.call<{ errno: number }>({
+          op: "setsockopt",
+          fd: rx1,
+          level: NET_SOL_SOCKET,
+          optname: NET_SO_RCVTIMEO,
+          value: makeTimeval(0n, 1_000n),
+        })
+      ).errno,
+    ).toBe(SUCCESS);
+    const data128 = fillPattern(131_072, 3);
+    expect(
+      (await w.call<{ written: number }>({ op: "send", fd: tx1, data: data128, flags: 0 })).written,
+    ).toBe(131_072);
+    const [, rxSlot1] = findSocketSlots();
+    const epRx1 = h.sockets.get(rxSlot1!.endpointId)!;
+    expect(epRx1.queuedBytes).toBe(131_072);
+    const origConsume1 = epRx1.consumeBytes;
+    const spyConsume1 = spyOn(epRx1, "consumeBytes").mockImplementation((maxLen: number) => {
+      const out = origConsume1.call(epRx1, maxLen);
+      clock.set(99_999);
+      return out;
+    });
+    try {
+      const rTimed = await w.call<{ errno: number; read: number; data: Uint8Array }>({
+        op: "recv",
+        fd: rx1,
+        len: 131_072,
+        flags: NET_MSG_DONTWAIT | NET_MSG_WAITALL,
+      });
+      expect(rTimed.errno).toBe(SUCCESS);
+      expect(rTimed.read).toBe(131_072);
+      expect(rTimed.data).toEqual(data128);
+    } finally {
+      spyConsume1.mockRestore();
+    }
+
+    // 2. SOCK_NONBLOCK recv: sibling clears O_NONBLOCK and drains remaining bytes after Frame 1 ->
+    //    Frame 2 MUST stay nonblocking and return the first 64 KiB immediately without parking.
+    const pair2 = await w.call<{ errno: number; fds: [number, number] }>({
+      op: "socketpair",
+      domain: NET_DOMAIN_UNIX,
+      type: NET_TYPE_STREAM | NET_SOCK_NONBLOCK,
+      protocol: 0,
+    });
+    expect(pair2.errno).toBe(SUCCESS);
+    const [tx2, rx2] = pair2.fds;
+    const data65 = fillPattern(66_560, 11);
+    expect(
+      (await w.call<{ written: number }>({ op: "send", fd: tx2, data: data65, flags: 0 })).written,
+    ).toBe(66_560);
+    const slotsAfter2 = findSocketSlots();
+    const rxSlot2 = slotsAfter2[3]!;
+    const epRx2 = h.sockets.get(rxSlot2.endpointId)!;
+    expect(epRx2.queuedBytes).toBe(66_560);
+    const origConsume2 = epRx2.consumeBytes;
+    let clearedRecvFlag = false;
+    const spyConsume2 = spyOn(epRx2, "consumeBytes").mockImplementation((maxLen: number) => {
+      const out = origConsume2.call(epRx2, maxLen);
+      if (!clearedRecvFlag) {
+        clearedRecvFlag = true;
+        Atomics.and(slotWords, rxSlot2.slot * SLOT_WORDS + SLOT_FLAGS, ~SLOT_FLAG_NONBLOCK);
+        // Schedule sibling drain right after Frame 1 computes NET_RECV_CONTINUE_NONBLOCK (1 KiB left).
+        queueMicrotask(() => {
+          origConsume2.call(epRx2, 1024);
+        });
+      }
+      return out;
+    });
+    try {
+      const rFlip = await w.call<{ errno: number; read: number; data: Uint8Array }>({
+        op: "recv",
+        fd: rx2,
+        len: 131_072,
+        flags: 0,
+      });
+      expect(rFlip.errno).toBe(SUCCESS);
+      expect(rFlip.read).toBe(65_536);
+      expect(rFlip.data).toEqual(data65.subarray(0, 65_536));
+      expect(readSharedSlot(slotWords, rxSlot2.slot)!.nonBlock).toBe(false);
+    } finally {
+      spyConsume2.mockRestore();
+    }
+
+    // 3. SOCK_NONBLOCK send (>1 MiB peer receive window) with SO_SNDTIMEO = 1 ms:
+    //    after Frame 1, advance clock past SO_SNDTIMEO AND clear O_NONBLOCK on tx3 ->
+    //    subsequent frames MUST latch nonblocking mode, ignore SO_SNDTIMEO, fill the 1 MiB window,
+    //    and return 1_048_576 immediately instead of blocking!
+    clock.set(10_000);
+    const pair3 = await w.call<{ errno: number; fds: [number, number] }>({
+      op: "socketpair",
+      domain: NET_DOMAIN_UNIX,
+      type: NET_TYPE_STREAM | NET_SOCK_NONBLOCK,
+      protocol: 0,
+    });
+    expect(pair3.errno).toBe(SUCCESS);
+    const [tx3] = pair3.fds;
+    expect(
+      (
+        await w.call<{ errno: number }>({
+          op: "setsockopt",
+          fd: tx3,
+          level: NET_SOL_SOCKET,
+          optname: NET_SO_SNDTIMEO,
+          value: makeTimeval(0n, 1_000n),
+        })
+      ).errno,
+    ).toBe(SUCCESS);
+    const txSlot3 = findSocketSlots()[4]!;
+    const epTx3 = h.sockets.get(txSlot3.endpointId)!;
+    const origWrite3 = epTx3.writeBytes;
+    let clearedSendFlag = false;
+    const spyWrite3 = spyOn(epTx3, "writeBytes").mockImplementation((bytes: Uint8Array) => {
+      const res = origWrite3.call(epTx3, bytes);
+      if (!clearedSendFlag) {
+        clearedSendFlag = true;
+        clock.set(99_999);
+        Atomics.and(slotWords, txSlot3.slot * SLOT_WORDS + SLOT_FLAGS, ~SLOT_FLAG_NONBLOCK);
+      }
+      return res;
+    });
+    try {
+      const data125m = fillPattern(1_310_720, 29);
+      const sFlip = await w.call<{ errno: number; written: number }>({
+        op: "send",
+        fd: tx3,
+        data: data125m,
+        flags: 0,
+      });
+      expect(sFlip.errno).toBe(SUCCESS);
+      expect(sFlip.written).toBe(1_048_576);
+      expect(readSharedSlot(slotWords, txSlot3.slot)!.nonBlock).toBe(false);
+    } finally {
+      spyWrite3.mockRestore();
+    }
+  } finally {
+    clock.restore();
     await h.dispose();
   }
 }, 30_000);
