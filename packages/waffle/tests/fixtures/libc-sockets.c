@@ -558,6 +558,39 @@ static void test_nonblocking_connect_and_so_error(void) {
   CHECK(close(srv) == 0);
 }
 
+static size_t fill_socket_window(int fd, uint8_t tag) {
+  static uint8_t chunk[65536];
+  memset(chunk, tag, sizeof(chunk));
+  size_t total = 0;
+  for (;;) {
+    ssize_t n = send(fd, chunk, sizeof(chunk), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n < 0) {
+      CHECK(errno == EAGAIN);
+      break;
+    }
+    CHECK(n > 0);
+    total += (size_t)n;
+  }
+  struct pollfd pout = {.fd = fd, .events = POLLOUT, .revents = 0};
+  CHECK(poll(&pout, 1, 0) == 0);
+  return total;
+}
+
+static size_t drain_socket_nonblock(int fd) {
+  static uint8_t scratch[65536];
+  size_t total = 0;
+  for (;;) {
+    ssize_t n = recv(fd, scratch, sizeof(scratch), MSG_DONTWAIT);
+    if (n < 0) {
+      CHECK(errno == EAGAIN);
+      break;
+    }
+    CHECK(n > 0);
+    total += (size_t)n;
+  }
+  return total;
+}
+
 static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   int sv[2] = {-1, -1};
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -627,50 +660,88 @@ static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   CHECK(sigaction(SIGPIPE, &old_sa, NULL) == 0);
   CHECK(close(sv[0]) == 0);
 
-  // Blocking recv() and heap-buffered >4 KiB recvmsg() interrupted by a handled
-  // SIGUSR1 (sent by parent to child) deliver the handler immediately, preserve
-  // errno == EINTR, and leave no pending signal for the follow-up recv().
-  int rsv[2] = {-1, -1};
-  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, rsv) == 0);
-  char fd_arg[16];
-  snprintf(fd_arg, sizeof(fd_arg), "%d", rsv[1]);
-  char *sig_argv[] = {(char *)self_path, (char *)"--signal-child", fd_arg,
-                      NULL};
+  // Blocking recv/recvmsg EINTR, partial MSG_WAITALL recv/recvmsg, and partial
+  // write/writev signal delivery via a separate control socketpair (ctrl) and
+  // backpressure-gated data socketpair (dsv) — zero sleeps, zero races.
+  int ctrl[2] = {-1, -1};
+  int dsv[2] = {-1, -1};
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl) == 0);
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, dsv) == 0);
+  char ctrl_arg[16], dsv_arg[16];
+  snprintf(ctrl_arg, sizeof(ctrl_arg), "%d", ctrl[1]);
+  snprintf(dsv_arg, sizeof(dsv_arg), "%d", dsv[1]);
+  char *sig_argv[] = {(char *)self_path, (char *)"--signal-child", ctrl_arg,
+                      dsv_arg, NULL};
   pid_t sig_pid = -1;
   CHECK(posix_spawn(&sig_pid, self_path, NULL, NULL, sig_argv, environ) == 0);
-  CHECK(close(rsv[1]) == 0);
+  CHECK(close(ctrl[1]) == 0);
+  CHECK(close(dsv[1]) == 0);
 
-  // Handshake with zero sleeps:
-  // 1) Blocking recv() interrupted by SIGUSR1 -> EINTR + immediate handler ('G'/'A'/'K').
-  // 2) Heap-buffered >4 KiB recvmsg() interrupted by SIGUSR1 -> freed before handler ('M'/'B'/'Z').
-  // 3) Partial MSG_WAITALL recv() interrupted by SIGUSR1 -> returns 2 bytes + handler ('W'/'C'/'Q').
-  // 4) Partial MSG_WAITALL >4 KiB recvmsg() -> copies 2 bytes, frees heap buf, then handler ('X'/'D'/'Y').
   char sync = 0;
-  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'G');
+  // 1) Blocking recv() interrupted by SIGUSR1 -> EINTR + immediate handler.
+  CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'G');
   CHECK(kill(sig_pid, SIGUSR1) == 0);
-  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'A');
-  CHECK(send(rsv[0], "K", 1, MSG_NOSIGNAL) == 1);
-  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'M');
+  CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'A');
+  CHECK(send(ctrl[0], "K", 1, MSG_NOSIGNAL) == 1);
+
+  // 2) Heap-buffered >4 KiB recvmsg() interrupted by SIGUSR1 -> freed before handler.
+  CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'M');
   CHECK(kill(sig_pid, SIGUSR1) == 0);
-  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'B');
-  CHECK(send(rsv[0], "Z", 1, MSG_NOSIGNAL) == 1);
-  // Queue "XY" so child sees POLLIN, then signals 'W' right before MSG_WAITALL recv(6).
-  CHECK(send(rsv[0], "XY", 2, MSG_NOSIGNAL) == 2);
-  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'W');
+  CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'B');
+  CHECK(send(ctrl[0], "Z", 1, MSG_NOSIGNAL) == 1);
+
+  // 3) Partial MSG_WAITALL recv(): fill the entire 1 MiB dsv window until EAGAIN
+  //    (POLLOUT==0), then tell child '1'. poll(dsv[0], POLLOUT) CANNOT wake until
+  //    child's recv() has already consumed >=1 frame from dsv[1], and child asks
+  //    for window+1024 bytes so it cannot finish while parent sends nothing more.
+  size_t win = fill_socket_window(dsv[0], 0x41);
+  CHECK(win == 1048576u);
+  CHECK(send(ctrl[0], "1", 1, MSG_NOSIGNAL) == 1);
+  struct pollfd pout = {.fd = dsv[0], .events = POLLOUT, .revents = 0};
+  CHECK(poll(&pout, 1, 5000) == 1 && (pout.revents & POLLOUT) != 0);
   CHECK(kill(sig_pid, SIGUSR1) == 0);
-  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'C');
-  CHECK(send(rsv[0], "Q", 1, MSG_NOSIGNAL) == 1);
-  // Queue "PQ" for heap-buffered >4 KiB MSG_WAITALL recvmsg().
-  CHECK(send(rsv[0], "PQ", 2, MSG_NOSIGNAL) == 2);
-  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'X');
+  CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'a');
+  CHECK(send(ctrl[0], "k", 1, MSG_NOSIGNAL) == 1);
+
+  // 4) Partial MSG_WAITALL >4 KiB 2-iov recvmsg(): same POLLOUT backpressure gate,
+  //    plus proves heap buffer was freed BEFORE on_sigusr1 ran.
+  win = fill_socket_window(dsv[0], 0x42);
+  CHECK(win == 1048576u);
+  CHECK(send(ctrl[0], "2", 1, MSG_NOSIGNAL) == 1);
+  pout.revents = 0;
+  CHECK(poll(&pout, 1, 5000) == 1 && (pout.revents & POLLOUT) != 0);
   CHECK(kill(sig_pid, SIGUSR1) == 0);
-  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'D');
-  CHECK(send(rsv[0], "Y", 1, MSG_NOSIGNAL) == 1);
+  CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'b');
+  CHECK(send(ctrl[0], "z", 1, MSG_NOSIGNAL) == 1);
+
+  // 5) Partial write(): dsv[0] starts empty (POLLIN==0). Child writes 1 MiB + 64 KiB
+  //    (> 1 MiB window). poll(dsv[0], POLLIN) CANNOT wake until >=1 frame committed,
+  //    and write() cannot finish until parent drains dsv[0] after child reports 'c'.
+  struct pollfd pin = {.fd = dsv[0], .events = POLLIN, .revents = 0};
+  CHECK(poll(&pin, 1, 0) == 0);
+  CHECK(send(ctrl[0], "3", 1, MSG_NOSIGNAL) == 1);
+  CHECK(poll(&pin, 1, 5000) == 1 && (pin.revents & POLLIN) != 0);
+  CHECK(kill(sig_pid, SIGUSR1) == 0);
+  CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'c');
+  size_t drained = drain_socket_nonblock(dsv[0]);
+  CHECK(drained >= 65536u && drained <= 1048576u);
+
+  // 6) Partial writev(): same POLLIN backpressure gate for multi-iov writev().
+  pin.revents = 0;
+  CHECK(poll(&pin, 1, 0) == 0);
+  CHECK(send(ctrl[0], "4", 1, MSG_NOSIGNAL) == 1);
+  CHECK(poll(&pin, 1, 5000) == 1 && (pin.revents & POLLIN) != 0);
+  CHECK(kill(sig_pid, SIGUSR1) == 0);
+  CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'd');
+  drained = drain_socket_nonblock(dsv[0]);
+  CHECK(drained >= 65536u && drained <= 1048576u);
+  CHECK(send(ctrl[0], "f", 1, MSG_NOSIGNAL) == 1);
 
   int status = 0;
   CHECK(waitpid(sig_pid, &status, 0) == sig_pid);
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  CHECK(close(rsv[0]) == 0);
+  CHECK(close(dsv[0]) == 0);
+  CHECK(close(ctrl[0]) == 0);
 }
 
 static void test_spawn_and_exec_inheritance(const char *self_path) {
@@ -763,24 +834,26 @@ int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--outbound-nonblock") == 0) {
     return run_outbound_nonblock_refused();
   }
-  if (argc == 3 && strcmp(argv[1], "--signal-child") == 0) {
-    int fd = atoi(argv[2]);
+  if (argc == 4 && strcmp(argv[1], "--signal-child") == 0) {
+    int ctrl_fd = atoi(argv[2]);
+    int data_fd = atoi(argv[3]);
     struct sigaction usr_sa;
     memset(&usr_sa, 0, sizeof(usr_sa));
     usr_sa.sa_handler = on_sigusr1;
     CHECK(sigaction(SIGUSR1, &usr_sa, NULL) == 0);
     sigusr1_caught = 0;
 
-    CHECK(send(fd, "G", 1, MSG_NOSIGNAL) == 1);
+    // 1) Blocking recv() EINTR.
+    CHECK(send(ctrl_fd, "G", 1, MSG_NOSIGNAL) == 1);
     char byte = 0;
     errno = 0;
-    CHECK(recv(fd, &byte, 1, 0) == -1 && errno == EINTR);
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == -1 && errno == EINTR);
+    CHECK(sigusr1_caught == 1);
+    CHECK(send(ctrl_fd, "A", 1, MSG_NOSIGNAL) == 1);
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'K');
     CHECK(sigusr1_caught == 1);
 
-    CHECK(send(fd, "A", 1, MSG_NOSIGNAL) == 1);
-    CHECK(recv(fd, &byte, 1, 0) == 1 && byte == 'K');
-    CHECK(sigusr1_caught == 1);
-
+    // 2) Heap-buffered >4 KiB recvmsg() EINTR: buffer freed before handler.
     static char rx_a[3000];
     static char rx_b[3000];
     struct iovec rx_iov[2] = {
@@ -794,55 +867,91 @@ int main(int argc, char **argv) {
     sig_atomic_t allocs_before = total_large_allocs;
     CHECK(live_large_allocs == 0);
     sigusr1_live_large_allocs = -1;
-    CHECK(send(fd, "M", 1, MSG_NOSIGNAL) == 1);
+    CHECK(send(ctrl_fd, "M", 1, MSG_NOSIGNAL) == 1);
     errno = 0;
-    CHECK(recvmsg(fd, &rx_msg, 0) == -1 && errno == EINTR);
+    CHECK(recvmsg(ctrl_fd, &rx_msg, 0) == -1 && errno == EINTR);
     CHECK(sigusr1_caught == 2);
-    // Proves recvmsg allocated the temp buffer AND freed it BEFORE on_sigusr1 ran.
     CHECK(total_large_allocs == allocs_before + 1);
     CHECK(sigusr1_live_large_allocs == 0);
     CHECK(live_large_allocs == 0);
-
-    CHECK(send(fd, "B", 1, MSG_NOSIGNAL) == 1);
-    CHECK(recv(fd, &byte, 1, 0) == 1 && byte == 'Z');
+    CHECK(send(ctrl_fd, "B", 1, MSG_NOSIGNAL) == 1);
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'Z');
     CHECK(sigusr1_caught == 2);
 
-    // Partial MSG_WAITALL recv(): wait until parent's "XY" is queued, then
-    // send 'W' and immediately block in recv(..., 6, MSG_WAITALL).
-    struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
-    CHECK(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN) != 0);
-    char partial[8] = {0};
-    CHECK(send(fd, "W", 1, MSG_NOSIGNAL) == 1);
-    CHECK(recv(fd, partial, 6, MSG_WAITALL) == 2);
-    CHECK(memcmp(partial, "XY", 2) == 0);
+    // 3) Partial MSG_WAITALL recv() gated by parent's POLLOUT on filled dsv.
+    static uint8_t big_buf[1048576u + 65536u];
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == '1');
+    memset(big_buf, 0, 16);
+    errno = EEXIST;
+    ssize_t got = recv(data_fd, big_buf, 1048576u + 1024u, MSG_WAITALL);
+    CHECK(got >= 65536 && got <= 1048576);
+    CHECK(big_buf[0] == 0x41 && big_buf[got - 1] == 0x41);
+    CHECK(sigusr1_caught == 3);
+    CHECK(errno == EEXIST);
+    drain_socket_nonblock(data_fd);
+    CHECK(send(ctrl_fd, "a", 1, MSG_NOSIGNAL) == 1);
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'k');
     CHECK(sigusr1_caught == 3);
 
-    CHECK(send(fd, "C", 1, MSG_NOSIGNAL) == 1);
-    CHECK(recv(fd, &byte, 1, 0) == 1 && byte == 'Q');
-    CHECK(sigusr1_caught == 3);
-
-    // Partial MSG_WAITALL >4 KiB recvmsg(): copies "PQ", frees heap buffer, then
-    // dispatches on_sigusr1 immediately.
-    pfd.revents = 0;
-    CHECK(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN) != 0);
-    memset(rx_a, 0, 8);
-    rx_msg.msg_flags = 0x77;
+    // 4) Partial MSG_WAITALL >4 KiB 2-iov recvmsg(): copies data, frees heap
+    //    buffer, then dispatches on_sigusr1 immediately.
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == '2');
+    memset(big_buf, 0, 16);
+    struct iovec big_rx_iov[2] = {
+        {.iov_base = big_buf, .iov_len = 524288u},
+        {.iov_base = big_buf + 524288u, .iov_len = 524288u + 1024u},
+    };
+    struct msghdr big_rx_msg;
+    memset(&big_rx_msg, 0, sizeof(big_rx_msg));
+    big_rx_msg.msg_iov = big_rx_iov;
+    big_rx_msg.msg_iovlen = 2;
+    big_rx_msg.msg_flags = 0x77;
     allocs_before = total_large_allocs;
     CHECK(live_large_allocs == 0);
     sigusr1_live_large_allocs = -1;
-    CHECK(send(fd, "X", 1, MSG_NOSIGNAL) == 1);
-    CHECK(recvmsg(fd, &rx_msg, MSG_WAITALL) == 2);
-    CHECK(memcmp(rx_a, "PQ", 2) == 0);
-    CHECK(rx_msg.msg_flags == 0);
+    errno = EEXIST;
+    got = recvmsg(data_fd, &big_rx_msg, MSG_WAITALL);
+    CHECK(got >= 65536 && got <= 1048576);
+    CHECK(big_buf[0] == 0x42 && big_buf[got - 1] == 0x42);
+    CHECK(big_rx_msg.msg_flags == 0);
     CHECK(sigusr1_caught == 4);
+    CHECK(errno == EEXIST);
     CHECK(total_large_allocs == allocs_before + 1);
     CHECK(sigusr1_live_large_allocs == 0);
     CHECK(live_large_allocs == 0);
-
-    CHECK(send(fd, "D", 1, MSG_NOSIGNAL) == 1);
-    CHECK(recv(fd, &byte, 1, 0) == 1 && byte == 'Y');
+    drain_socket_nonblock(data_fd);
+    CHECK(send(ctrl_fd, "b", 1, MSG_NOSIGNAL) == 1);
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'z');
     CHECK(sigusr1_caught == 4);
-    CHECK(close(fd) == 0);
+
+    // 5) Partial write() gated by parent's POLLIN on empty dsv.
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == '3');
+    memset(big_buf, 0x55, sizeof(big_buf));
+    errno = EEXIST;
+    ssize_t sent = write(data_fd, big_buf, sizeof(big_buf));
+    CHECK(sent >= 65536 && sent <= 1048576);
+    CHECK(sigusr1_caught == 5);
+    CHECK(errno == EEXIST);
+    CHECK(send(ctrl_fd, "c", 1, MSG_NOSIGNAL) == 1);
+
+    // 6) Partial writev() gated by parent's POLLIN on empty dsv.
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == '4');
+    CHECK(sigusr1_caught == 5);
+    struct iovec big_tx_iov[2] = {
+        {.iov_base = big_buf, .iov_len = 524288u},
+        {.iov_base = big_buf + 524288u, .iov_len = 524288u + 65536u},
+    };
+    errno = EEXIST;
+    sent = writev(data_fd, big_tx_iov, 2);
+    CHECK(sent >= 65536 && sent <= 1048576);
+    CHECK(sigusr1_caught == 6);
+    CHECK(errno == EEXIST);
+    CHECK(send(ctrl_fd, "d", 1, MSG_NOSIGNAL) == 1);
+    CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'f');
+    CHECK(sigusr1_caught == 6);
+
+    CHECK(close(data_fd) == 0);
+    CHECK(close(ctrl_fd) == 0);
     return 0;
   }
   if (argc == 4 && strcmp(argv[1], "--child-spawn") == 0) {

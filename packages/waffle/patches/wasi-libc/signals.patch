@@ -51,7 +51,7 @@ index 00fe632..a850b19 100644
  #ifdef __wasip1__
  static_assert(offsetof(struct iovec, iov_base) ==
                    offsetof(__wasi_ciovec_t, buf),
-@@ -42,6 +47,8 @@ ssize_t writev(int fildes, const struct iovec *iov, int iovcnt) {
+@@ -42,9 +47,26 @@ ssize_t writev(int fildes, const struct iovec *iov, int iovcnt) {
    __wasi_errno_t error = __wasi_fd_write(
        fildes, (const __wasi_ciovec_t *)iov, iovcnt, &bytes_written);
    if (error != 0) {
@@ -60,6 +60,24 @@ index 00fe632..a850b19 100644
      errno = error;
      return -1;
    }
++  if (__waffle_signal_dispatch) {
++    size_t requested = 0;
++    for (int i = 0; i < iovcnt; i++) {
++      if (iov[i].iov_len > (size_t)-1 - requested) {
++        requested = (size_t)-1;
++        break;
++      }
++      requested += iov[i].iov_len;
++    }
++    if (bytes_written < requested) {
++      int saved = errno;
++      __waffle_signal_dispatch();
++      errno = saved;
++    }
++  }
+   return bytes_written;
+ #elif defined(__wasip2__) || defined(__wasip3__)
+   // Skip empty iovecs and then delegate to `read` with the first non-empty
 diff --git a/libc-bottom-half/cloudlibc/src/libc/unistd/read.c b/libc-bottom-half/cloudlibc/src/libc/unistd/read.c
 index 5ce69fe..1684575 100644
 --- a/libc-bottom-half/cloudlibc/src/libc/unistd/read.c
@@ -101,7 +119,7 @@ index 0b9dc4f..a173804 100644
  #ifndef __wasip1__
  #include <stddefer.h>
  #include <wasi/descriptor_table.h>
-@@ -22,6 +27,8 @@ ssize_t write(int fildes, const void *buf, size_t nbyte) {
+@@ -22,9 +27,16 @@ ssize_t write(int fildes, const void *buf, size_t nbyte) {
    __wasi_errno_t error =
        __wasi_fd_write(fildes, &iov, 1, &bytes_written);
    if (error != 0) {
@@ -110,6 +128,14 @@ index 0b9dc4f..a173804 100644
      errno = error == ENOTCAPABLE ? EBADF : error;
      return -1;
    }
++  if (bytes_written < nbyte && __waffle_signal_dispatch) {
++    int saved = errno;
++    __waffle_signal_dispatch();
++    errno = saved;
++  }
+   return bytes_written;
+ #else
+   descriptor_table_entry_t entry;
 diff --git a/libc-bottom-half/crt/waffle-command-cwd.c b/libc-bottom-half/crt/waffle-command-cwd.c
 index fa46639..d5e744a 100644
 --- a/libc-bottom-half/crt/waffle-command-cwd.c
