@@ -2204,23 +2204,27 @@ test("R10 P2: zero-length recv on a pending outbound connect returns ENOTCONN im
     const conn = await w.call<{ errno: number }>({ op: "connect", fd: sock.fd, addr });
     expect(conn.errno).toBe(EINPROGRESS);
 
-    // 1. With O_NONBLOCK still set, zero-length recv MUST return ENOTCONN immediately (not EAGAIN).
-    const rNonBlock = await w.call<{ errno: number; read: number }>({
-      op: "recv",
-      fd: sock.fd,
-      len: 0,
-      flags: 0,
-    });
-    expect(rNonBlock.errno).toBe(ENOTCONN);
-    expect(rNonBlock.read).toBe(0);
+    const flagMatrix = [0, NET_MSG_WAITALL, NET_MSG_PEEK, NET_MSG_DONTWAIT];
+
+    // 1. With O_NONBLOCK still set, zero-length recv MUST return ENOTCONN immediately across all flags (not EAGAIN).
+    for (const flags of flagMatrix) {
+      const rNonBlock = await w.call<{ errno: number; read: number }>({
+        op: "recv",
+        fd: sock.fd,
+        len: 0,
+        flags,
+      });
+      expect(rNonBlock.errno).toBe(ENOTCONN);
+      expect(rNonBlock.read).toBe(0);
+    }
 
     // 2. Clear O_NONBLOCK via fd_fdstat_set_flags while connect is still pending:
-    //    zero-length recv MUST still return ENOTCONN immediately (never park!).
+    //    zero-length recv MUST still return ENOTCONN immediately across all flags (never park!).
     expect(
       (await w.call<{ errno: number }>({ op: "wasiFdstatSetFlags", fd: sock.fd, fdflags: 0 }))
         .errno,
     ).toBe(SUCCESS);
-    for (const flags of [0, NET_MSG_WAITALL, NET_MSG_PEEK, NET_MSG_DONTWAIT]) {
+    for (const flags of flagMatrix) {
       const rBlocking = await w.call<{ errno: number; read: number }>({
         op: "recv",
         fd: sock.fd,

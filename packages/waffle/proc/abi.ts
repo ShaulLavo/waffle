@@ -300,9 +300,7 @@ export class ProcessABI {
   readonly signalView: SignalView;
   private readonly now: () => number;
   private readonly processIdentity: LogicalProcessIdentity;
-  private pollWatch:
-    | { readonly seen: Set<Stream>; readonly unregister: (() => void)[] }
-    | undefined;
+  private pollWatch: PollWatch | undefined;
   private childMode: ProcessChildMode | undefined;
   private landingPending = false;
   constructor(private readonly options: ProcessABIOptions) {
@@ -1382,19 +1380,13 @@ export class ProcessABI {
       // a previous asynchronous I/O has completed.
       // Waiting polls still follow those completions before retrying the I/O.
       if (sub.kind === 0 && timeout === 0) return READ_READY;
-      return (
-        fs.ioReadiness?.(resource.handle, sub.kind === 1) ?? {
-          readable: true,
-          writable: true,
-          hangup: false,
-        }
-      );
+      return fs.ioReadiness?.(resource.handle, sub.kind === 1) ?? RW_READY;
     }
-    if (resource.kind === "directory") return { readable: true, writable: true, hangup: false };
+    if (resource.kind === "directory") return RW_READY;
     // Preview1 terminal callbacks may block. Availability there is not immediate ABI I/O:
     // an unsupported direction must not report ready (including hangup) forever after EAGAIN.
     if (resource.kind === "terminal" && !(sub.kind === 1 ? resource.tryWrite : resource.tryRead)) {
-      return { readable: false, writable: false, hangup: false };
+      return NOT_READY;
     }
     if (this.pollWatch && resource.unwatchReadiness && !setHas(this.pollWatch.seen, resource)) {
       setAdd(this.pollWatch.seen, resource);
@@ -1584,4 +1576,7 @@ export class ProcessABI {
   }
 }
 
+type PollWatch = { readonly seen: Set<Stream>; readonly unregister: (() => void)[] };
 const READ_READY: Readiness = { readable: true, writable: false, hangup: false };
+const RW_READY: Readiness = { readable: true, writable: true, hangup: false };
+const NOT_READY: Readiness = { readable: false, writable: false, hangup: false };
