@@ -215,7 +215,7 @@ export interface RuntimeWorkerRequest {
   trace?: boolean;
 }
 
-export type SleepMode = "atomics" | "busy-wait";
+type SleepMode = "atomics" | "busy-wait";
 export type RuntimeWorkerMessage =
   | WorkerProcessMessage
   | WorkerLifetimeReply
@@ -405,7 +405,7 @@ export interface WorkerExecutor<R extends RuntimeWorkerRequest = RuntimeWorkerRe
 /** A Waffle-authored program that runs in the process worker in place of request.module: the
  * same admission, pid, descriptors, filesystem identity, signals and exit path, with no guest
  * instance. Its I/O goes through preview1 fd_write on a private two-page memory. */
-export interface HostProgramContext<
+interface HostProgramContext<
   R extends RuntimeWorkerRequest = RuntimeWorkerRequest,
 > extends WorkerBindingsContext<R> {
   /** The process's working directory at admission. */
@@ -417,7 +417,7 @@ export interface HostProgramContext<
    * node. The caller releases handle through fs.release. Returns a negative WASI errno. */
   open(path: string): HostOpenFile | number;
 }
-export interface HostOpenFile {
+interface HostOpenFile {
   readonly handle: number;
   readonly kind: "file" | "directory";
   readonly size: number;
@@ -945,7 +945,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         cleanup();
         return true;
       } catch (error) {
-        if (error instanceof ExecutionUnwind) throw error;
         collect(error);
         return false;
       }
