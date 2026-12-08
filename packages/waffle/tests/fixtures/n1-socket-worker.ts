@@ -10,6 +10,7 @@ import {
   type SignalRestartPolicy,
 } from "../../browser/worker/socket-client.js";
 import type { SocketLaneConnection } from "../../browser/net/socket-lane-layout.js";
+import { OpenDescription } from "../../core/descriptors.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
 import { Wasi } from "../../core/wasi.js";
 import { ProcessABI } from "../../proc/abi.js";
@@ -32,7 +33,9 @@ import {
   type SignalTransport,
 } from "../../proc/signals.js";
 import { Signal } from "../../proc/types.js";
+import { Errno, VfsErrnoError } from "../../vfs/errno.js";
 import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
+import { StatFlagBit, VfsOpcode } from "../../vfs/transport/lane-layout.js";
 import { guestModule } from "./publication-wasm.js";
 
 const wasiSocketModule = guestModule("wasi_snapshot_preview1", [
@@ -158,6 +161,31 @@ export type SocketWorkerCommandBody =
   | { readonly op: "exitForkChild" }
   | { readonly op: "efaultProbes"; readonly fd: number }
   | { readonly op: "kernelFdOf"; readonly fd: number }
+  | { readonly op: "adoptSocket"; readonly kernelFd: number; readonly slotIncarnation: number }
+  | {
+      readonly op: "rawSend";
+      readonly grant: {
+        readonly kernelFd: number;
+        readonly descId: number;
+        readonly slotIncarnation: number;
+      };
+      readonly data: Uint8Array;
+      readonly flags: number;
+    }
+  | {
+      readonly op: "rawRecv";
+      readonly grant: {
+        readonly kernelFd: number;
+        readonly descId: number;
+        readonly slotIncarnation: number;
+      };
+      readonly len: number;
+      readonly flags: number;
+    }
+  | { readonly op: "fsClose"; readonly fd: number }
+  | { readonly op: "fsCycle"; readonly prefix: string; readonly count: number }
+  | { readonly op: "fillFds"; readonly seedPath: string }
+  | { readonly op: "closeFds"; readonly fds: readonly number[] }
   | { readonly op: "dispose" };
 
 export type SocketWorkerCommand = SocketWorkerCommandBody & { readonly id: number };
@@ -174,6 +202,9 @@ interface WorkerEnv {
   readonly memory: WebAssembly.Memory;
   readonly client: KernelSocketClient;
   readonly net: RuntimeNetImports;
+  readonly createStream: (
+    handle: number,
+  ) => ReturnType<ReturnType<typeof attachKernelSockets>["createStream"]>;
   readonly wasiImports: Record<string, (...args: number[]) => number>;
   readonly signals: SignalTransport | undefined;
   readonly isThreadMember: boolean;
@@ -247,8 +278,7 @@ function initWorker(msg: SocketWorkerInit): void {
     stderr: () => {},
     sleep: () => {},
     checkActive,
-    interrupt: signals?.interrupt,
-    interruptPending,
+    ...(signals ? { interrupt: signals.interrupt, interruptPending } : {}),
     wait: (word, expected, ms) => {
       checkActive();
       Atomics.wait(word as Int32Array, 0, expected, ms);
@@ -268,9 +298,8 @@ function initWorker(msg: SocketWorkerInit): void {
       wasi_snapshot_preview1: Record<string, (...args: number[]) => number>;
     }
   ).wasi_snapshot_preview1;
-  // Keep reference to createRuntimeNetImports / INITIAL_WASI_SOCKET_RIGHTS clean.
+  // Keep reference to createRuntimeNetImports clean.
   void createRuntimeNetImports;
-  void INITIAL_WASI_SOCKET_RIGHTS;
 
   env = {
     fs,
@@ -278,6 +307,7 @@ function initWorker(msg: SocketWorkerInit): void {
     memory,
     client,
     net: attached.imports,
+    createStream: attached.createStream,
     wasiImports,
     signals,
     isThreadMember,
@@ -395,12 +425,109 @@ function runNetCommand(
   }
 }
 
+function runFsCycle(e: WorkerEnv, prefix: string, count: number): { readonly count: number } {
+  const enc = new TextEncoder();
+  for (let i = 0; i < count; i++) {
+    const p = `${prefix}-${i}.txt`;
+    const fd = e.fs.client.openSync(p, { access: "readwrite", create: true, exclusive: true });
+    const payload = enc.encode(`v-${i}`);
+    e.fs.client.writevSync(fd, [payload]);
+    e.fs.client.closeFdSync(fd);
+    const st = e.fs.client.statSync(p);
+    if (st.size !== BigInt(payload.byteLength)) {
+      throw new Error(`unexpected size ${st.size} for ${p}`);
+    }
+    const unlinkReply = e.fs.client.invokeSync(
+      VfsOpcode.UNLINK_AT,
+      StatFlagBit.ROOTED,
+      -1n,
+      0n,
+      0n,
+      enc.encode(p),
+    );
+    if (unlinkReply.errno !== 0) {
+      throw new Error(`unlink ${p} failed: errno ${unlinkReply.errno}`);
+    }
+  }
+  return { count };
+}
+
+function tryDupFd(e: WorkerEnv, base: number): number | undefined {
+  try {
+    return e.fs.client.dupSync(base);
+  } catch (err) {
+    if (err instanceof VfsErrnoError && err.errno === Errno.EMFILE) return undefined;
+    throw err;
+  }
+}
+
+function fillProcessFds(e: WorkerEnv, seedPath: string): { readonly fds: number[] } {
+  const base = e.fs.client.openSync(seedPath, { access: "read", create: true, exclusive: true });
+  const fds = [base];
+  for (;;) {
+    const next = tryDupFd(e, base);
+    if (next === undefined) return { fds };
+    fds.push(next);
+  }
+}
+
+function runFsFixtureCommand(e: WorkerEnv, cmd: SocketWorkerCommand): unknown {
+  switch (cmd.op) {
+    case "kernelFdOf": {
+      const entry = e.wasi.descriptors.get(cmd.fd);
+      const handle = entry?.resource.kind === "socket" ? entry.resource.kernelHandle : undefined;
+      const binding =
+        handle !== undefined ? e.fs.descriptorControl.inspectHandle(handle) : undefined;
+      return {
+        kernelFd: binding?.kernelFd ?? -1,
+        descId: binding?.snapshot?.descId ?? 0,
+        slotIncarnation: binding?.snapshot?.slotIncarnation ?? 0,
+      };
+    }
+    case "adoptSocket": {
+      const handle = e.fs.adoptKernelFd(cmd.kernelFd, "socket", cmd.slotIncarnation);
+      const stream = e.createStream(handle);
+      const desc = new OpenDescription(stream, () => {
+        e.fs.release(handle);
+      });
+      const fd = e.wasi.descriptors.add(desc, {
+        rightsBase: INITIAL_WASI_SOCKET_RIGHTS,
+        rightsInheriting: 0n,
+      });
+      return { fd };
+    }
+    case "rawSend": {
+      const res = e.client.send(cmd.grant, cmd.data, cmd.flags);
+      return { errno: res.errno, written: res.count };
+    }
+    case "rawRecv": {
+      const buf = new Uint8Array(cmd.len);
+      const res = e.client.recv(cmd.grant, buf, cmd.flags);
+      return { errno: res.errno, read: res.count, data: buf.slice(0, res.count) };
+    }
+    case "fsClose":
+      e.fs.client.closeFdSync(cmd.fd);
+      return { ok: true };
+    case "fsCycle":
+      return runFsCycle(e, cmd.prefix, cmd.count);
+    case "fillFds":
+      return fillProcessFds(e, cmd.seedPath);
+    case "closeFds":
+      for (const fd of cmd.fds) e.fs.client.closeFdSync(fd);
+      return { closed: cmd.fds.length };
+    default:
+      return NOT_HANDLED;
+  }
+}
+
 function runCommand(cmd: SocketWorkerCommand): unknown {
   const e = requireEnv();
   const view = new DataView(e.memory.buffer);
   const bytes = new Uint8Array(e.memory.buffer);
   const netResult = runNetCommand(e, view, bytes, cmd);
   if (netResult !== NOT_HANDLED) return netResult;
+  const fsResult = runFsFixtureCommand(e, cmd);
+  if (fsResult !== NOT_HANDLED) return fsResult;
 
   switch (cmd.op) {
     case "close":
@@ -569,16 +696,6 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         setsockoptOob: e.net.setsockopt!(cmd.fd, 1, 2, oob, 4),
         sendOob: e.net.send!(cmd.fd, oob, 4, 0, SCRATCH_OUT),
         recvOob: e.net.recv!(cmd.fd, oob, 4, 0, SCRATCH_OUT),
-      };
-    }
-    case "kernelFdOf": {
-      const entry = e.wasi.descriptors.get(cmd.fd);
-      const handle = entry?.resource.kind === "socket" ? entry.resource.kernelHandle : undefined;
-      const binding =
-        handle !== undefined ? e.fs.descriptorControl.inspectHandle(handle) : undefined;
-      return {
-        kernelFd: binding?.kernelFd ?? -1,
-        slotIncarnation: binding?.snapshot?.slotIncarnation ?? 0,
       };
     }
     case "dispose": {

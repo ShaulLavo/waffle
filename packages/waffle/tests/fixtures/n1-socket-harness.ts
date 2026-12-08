@@ -43,6 +43,7 @@ interface SpawnSocketWorkerOptions {
   readonly connect?: NetConnect;
   readonly withSignals?: boolean;
   readonly isThreadMember?: boolean;
+  readonly siblingOf?: VfsIdentity;
   readonly directorySignals?: {
     readonly directory: SharedArrayBuffer;
     readonly slot: number;
@@ -172,8 +173,9 @@ export async function createNetHarness(opts?: {
   const workers: SocketWorkerRig[] = [];
 
   const spawnWorker: NetTestHarness["spawnWorker"] = async (wOpts) => {
-    const identity = fs.createIdentity();
-    const fsConn = fs.connect(identity);
+    const isSibling = wOpts?.siblingOf !== undefined;
+    const identity = wOpts?.siblingOf ?? fs.createIdentity();
+    const fsConn = isSibling ? fs.connectSibling(identity) : fs.connect(identity);
     const laneSab = new SharedArrayBuffer(NET_LANE_BYTES);
     const park = new Int32Array(laneSab, NET_WORD_PARK * 4, 1);
     const ch = new MessageChannel();
@@ -216,6 +218,10 @@ export async function createNetHarness(opts?: {
           }
         }
         worker.terminate();
+        if (isSibling) {
+          fs.detachSibling(fsConn);
+          return;
+        }
         await fs.quiesce(identity);
         await fs.reap(identity);
       },
@@ -231,7 +237,8 @@ export async function createNetHarness(opts?: {
     router,
     spawnWorker,
     async dispose() {
-      for (const w of workers.splice(0)) await w.dispose();
+      // Dispose in reverse spawn order so sibling lanes detach before their owning identity is reaped.
+      for (const w of workers.splice(0).reverse()) await w.dispose();
       unsubClosed();
       unsubRef();
       await router.dispose();

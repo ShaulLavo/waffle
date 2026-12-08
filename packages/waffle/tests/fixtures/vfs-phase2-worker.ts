@@ -1,6 +1,6 @@
 import { Errno, VfsErrnoError } from "../../vfs/errno.js";
 import { ROOT_CALLER } from "../../vfs/index.js";
-import { PollEvent, STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../../vfs/kernel/index.js";
+import { PollEvent, STATUS_FLAG_APPEND } from "../../vfs/kernel/index.js";
 import { FcntlFdCmd, VfsGuestClient } from "../../vfs/transport/index.js";
 
 const enc = new TextEncoder();
@@ -39,27 +39,18 @@ self.onmessage = (ev: MessageEvent) => {
   client.closeFdSync(dupFd);
   client.closeFdSync(relFd);
 
-  // 3. Synchronous AF_UNIX socketpair + SCM_RIGHTS FD passing + pollSync
-  const [sockA, sockB] = client.socketpairSync();
-  client.fcntlFdSync(sockB, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK));
-  client.sendMsgSync(sockA, enc.encode("sync-scm"), [sharedFd]);
-  const sockPoll = client.pollSync([{ fd: sockB, events: PollEvent.POLLIN }], 100);
-  const rec = client.recvMsgSync(sockB, 32, { cmsgCloexec: true });
-  const passedFd = rec.fds[0]!;
+  // 3. Synchronous pollSync + sharedFd readvSync across the shared process FD table
+  const fdPoll = client.pollSync([{ fd: sharedFd, events: PollEvent.POLLIN }], 100);
   const sharedBuf = new Uint8Array(32);
-  const n = client.readvSync(passedFd, [sharedBuf], 0n);
+  const n = client.readvSync(sharedFd, [sharedBuf], 0n);
   const sharedText = dec.decode(sharedBuf.subarray(0, n));
-  client.closeFdSync(passedFd);
-  client.closeFdSync(sockA);
-  client.closeFdSync(sockB);
 
-  // 5. Park synchronously inside Atomics.wait acquiring exclusive flock until SIGINT arrives!
+  // 4. Park synchronously inside Atomics.wait acquiring exclusive flock until SIGINT arrives!
   self.postMessage({
     stage: "parking-on-lock",
     workerCwd,
     appendShared,
-    sockPollReady: sockPoll.length === 1 && (sockPoll[0]!.revents & PollEvent.POLLIN) !== 0,
-    scmPayload: dec.decode(rec.data),
+    fdPollReady: fdPoll.length === 1 && (fdPoll[0]!.revents & PollEvent.POLLIN) !== 0,
     sharedText,
   });
   let eintrCaught = false;
@@ -73,7 +64,7 @@ self.onmessage = (ev: MessageEvent) => {
     }
   }
 
-  // 6. After EINTR, verify the lane is immediately reusable for subsequent sync syscalls!
+  // 5. After EINTR, verify the lane is immediately reusable for subsequent sync syscalls!
   const postStat = client.statSync("sibling.txt");
   client.close();
   self.postMessage({

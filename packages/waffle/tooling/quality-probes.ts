@@ -265,6 +265,7 @@ async function retiredImportProbes(): Promise<void> {
   await rm(nestedSeed, { recursive: true });
   // An exemption covers one importer and the names it lists, and nothing else.
   const exempted = await seededMap({
+    "Retired imports": "| `vfs/kernel/index.ts` | `slotTableByteLength` | `procfs-from-owner` |",
     "Retired import exemptions": `| \`${seed}\` | \`vfs/kernel/index.ts\` | \`KernelProcessTable\` |`,
   });
   await writeFile(
@@ -274,12 +275,12 @@ async function retiredImportProbes(): Promise<void> {
   await ownersMustPass("an existing exemption for one retired name", ownersOptions(exempted));
   await writeFile(
     kernelSeed,
-    'import { UnixSocketEndpoint, type KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\nexport const probe = UnixSocketEndpoint;\n',
+    'import { slotTableByteLength, type KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\nexport const probe = slotTableByteLength;\n',
   );
   await ownersMustFail(
     "another retired name from the same importer",
     ownersOptions(exempted),
-    `${seed}:1 loads UnixSocketEndpoint from vfs/kernel/index.ts`,
+    `${seed}:1 loads slotTableByteLength from vfs/kernel/index.ts`,
   );
   await writeFile(
     kernelSeed,

@@ -45,4 +45,3 @@ export {
   unpinSharedSlot,
   type SharedSlotSnapshot,
 } from "./slot-table.js";
-export { SCM_MAX_FD, SocketShutdownHow, UnixSocketEndpoint } from "./unix-socket.js";

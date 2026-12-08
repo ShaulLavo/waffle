@@ -99,15 +99,7 @@ export const VfsOpcode = {
   GETCWD: 30,
   // 31 (PIPE) was retired in favor of proc/pipes.ts.
   POLL: 32,
-  SOCK_CREATE: 33,
-  SOCK_PAIR: 34,
-  SOCK_BIND: 35,
-  SOCK_LISTEN: 36,
-  SOCK_ACCEPT: 37,
-  SOCK_CONNECT: 38,
-  SOCK_SEND: 39,
-  SOCK_RECV: 40,
-  SOCK_SHUTDOWN: 41,
+  // 33-41 (SOCK_*) were retired in favor of browser/net/ (N1).
   // 42 (PTY_IOCTL) was retired in favor of proc/tty/.
   // Phase 3 capability-relative directory preopen syscalls (§11.3)
   OPENAT: 43,
@@ -259,13 +251,6 @@ export const FcntlLockCmd = {
   OFD_SETLK: 3,
   OFD_SETLKW: 4,
   OFD_GETLK: 5,
-} as const;
-
-export const SockFlagBit = {
-  DGRAM: 1 << 0,
-  CLOEXEC: 1 << 1,
-  NONBLOCK: 1 << 2,
-  CMSG_CLOEXEC: 1 << 3,
 } as const;
 
 export const StatFlagBit = {

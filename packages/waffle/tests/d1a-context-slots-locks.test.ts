@@ -35,7 +35,6 @@ import {
   type SharedSlotSnapshot,
 } from "../vfs/kernel/index.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
-import { UnixSocketEndpoint, UnixSocketRegistry } from "../vfs/kernel/unix-socket.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 
@@ -221,17 +220,22 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     nextUnreg();
     await tableP.close(liveFd);
 
-    // Kernel-only socket variants stay out of direct-plane resolution (SlotKind.VFS),
-    // preventing a pinned endpoint from racing with direct-plane hazard-pointer close.
-    const kSock = new UnixSocketEndpoint(new UnixSocketRegistry(), "stream");
-    const kSockOfd = new CanonicalOfd({ kind: "socket", socket: kSock });
-    const kSockFd = tableP.install(kSockOfd);
-    expect(readSharedSlot(slotsP.cells, kSockFd)?.kind).toBe(SlotKind.VFS);
+    // VFS file descriptors publish SlotKind.VFS and stay out of direct-plane socket pinning.
+    const engine = new VfsEngine();
+    await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o755 }), type: "tmpfs" });
+    const vfsFile = await engine.openPath(
+      "/slot-check.txt",
+      { access: "readwrite", create: true },
+      ROOT_CALLER,
+    );
+    const vfsOfd = new CanonicalOfd({ kind: "vfs", file: vfsFile });
+    const vfsFd = tableP.install(vfsOfd);
+    expect(readSharedSlot(slotsP.cells, vfsFd)?.kind).toBe(SlotKind.VFS);
     expect(
-      pinSharedSlot(slotsP.cells, kSockFd, dupPinWords, 0, SlotKind.SOCKET, SlotAccess.WRITE),
+      pinSharedSlot(slotsP.cells, vfsFd, dupPinWords, 0, SlotKind.SOCKET, SlotAccess.WRITE),
     ).toBeUndefined();
     expect(Atomics.load(dupPinWords, 0)).toBe(0);
-    await tableP.close(kSockFd);
+    await tableP.close(vfsFd);
   });
 
   test("I2: slot access bits reject read-only writes and rights narrowing bumps SLOT_GEN", async () => {

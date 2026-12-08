@@ -25,7 +25,6 @@ import {
   encodeFcntlGetLockFlags,
   encodeFcntlLockFlags,
   encodeOpenFlags,
-  encodeSockFlags,
   pollActive,
   type AppendResult,
   type FcntlGetLockOptions,
@@ -42,12 +41,9 @@ import {
   decodeAppendReply,
   decodeDirectoryEntries,
   decodeEntryVersion,
-  decodeFdPair,
   decodePathStat,
   decodePollResults,
-  decodeRecvMsgPayload,
   encodePollFds,
-  encodeSendMsgPayload,
   encodeTwoPaths,
   gatherFromIovecs,
   scatterIntoIovecs,
@@ -64,7 +60,6 @@ import {
   MAX_FUSED_READ_BYTES,
   OpenFlagBit,
   RenameFlagBit,
-  SockFlagBit,
   StatFlagBit,
   VfsOpcode,
   VfsOwnerLostError,
@@ -954,159 +949,6 @@ export class VfsGuestClient {
     return this.unwrapSimple(
       this.runSimpleSync(VfsOpcode.GETCWD, 0, 0n, 0n, 0n, EMPTY),
     ).payload.slice();
-  }
-
-  socketpairSync(options?: {
-    readonly type?: "stream" | "dgram";
-    readonly cloexec?: boolean;
-    readonly nonBlock?: boolean;
-  }): readonly [number, number] {
-    const res = this.unwrapSimple(
-      this.runSimpleSync(VfsOpcode.SOCK_PAIR, encodeSockFlags(options), 0n, 0n, 0n, EMPTY),
-    );
-    return decodeFdPair(res.payload);
-  }
-
-  sendMsgSync(
-    fd: number,
-    data: Uint8Array,
-    fds: readonly number[] = [],
-    options?: { readonly nonBlock?: boolean },
-  ): number {
-    const res = this.unwrapSimple(
-      this.runSimpleSync(
-        VfsOpcode.SOCK_SEND,
-        options?.nonBlock ? SockFlagBit.NONBLOCK : 0,
-        BigInt(fd),
-        0n,
-        0n,
-        encodeSendMsgPayload(data, fds),
-      ),
-    );
-    return Number(res.res);
-  }
-
-  recvMsgSync(
-    fd: number,
-    maxBytes = 4096,
-    options?: { readonly nonBlock?: boolean; readonly cmsgCloexec?: boolean },
-  ): { readonly data: Uint8Array; readonly fds: readonly number[] } {
-    const flags =
-      (options?.nonBlock ? SockFlagBit.NONBLOCK : 0) |
-      (options?.cmsgCloexec ? SockFlagBit.CMSG_CLOEXEC : 0);
-    const res = this.unwrapSimple(
-      this.runSimpleSync(VfsOpcode.SOCK_RECV, flags, BigInt(fd), BigInt(maxBytes), 0n, EMPTY),
-    );
-    return decodeRecvMsgPayload(res.payload);
-  }
-
-  async socket(options?: {
-    readonly type?: "stream" | "dgram";
-    readonly cloexec?: boolean;
-    readonly nonBlock?: boolean;
-  }): Promise<number> {
-    const flags =
-      (options?.type === "dgram" ? SockFlagBit.DGRAM : 0) |
-      (options?.cloexec ? SockFlagBit.CLOEXEC : 0) |
-      (options?.nonBlock ? SockFlagBit.NONBLOCK : 0);
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.SOCK_CREATE, flags, 0n, 0n, 0n, EMPTY),
-    );
-    return Number(res.res);
-  }
-
-  async socketpair(options?: {
-    readonly type?: "stream" | "dgram";
-    readonly cloexec?: boolean;
-    readonly nonBlock?: boolean;
-  }): Promise<readonly [number, number]> {
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.SOCK_PAIR, encodeSockFlags(options), 0n, 0n, 0n, EMPTY),
-    );
-    return decodeFdPair(res.payload);
-  }
-
-  async bind(fd: number, path: BytePath): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.SOCK_BIND, 0, BigInt(fd), 0n, 0n, encodeBytePath(path)),
-    );
-  }
-
-  async listen(fd: number, backlog = 128): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.SOCK_LISTEN, 0, BigInt(fd), BigInt(backlog), 0n, EMPTY),
-    );
-  }
-
-  async accept(
-    fd: number,
-    options?: { readonly cloexec?: boolean; readonly nonBlock?: boolean },
-  ): Promise<number> {
-    const flags =
-      (options?.cloexec ? SockFlagBit.CLOEXEC : 0) | (options?.nonBlock ? SockFlagBit.NONBLOCK : 0);
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.SOCK_ACCEPT, flags, BigInt(fd), 0n, 0n, EMPTY),
-    );
-    return Number(res.res);
-  }
-
-  async connect(fd: number, path: BytePath): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(
-        VfsOpcode.SOCK_CONNECT,
-        0,
-        BigInt(fd),
-        0n,
-        0n,
-        encodeBytePath(path),
-      ),
-    );
-  }
-
-  async sendMsg(
-    fd: number,
-    data: Uint8Array,
-    fds: readonly number[] = [],
-    options?: { readonly nonBlock?: boolean },
-  ): Promise<number> {
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(
-        VfsOpcode.SOCK_SEND,
-        options?.nonBlock ? SockFlagBit.NONBLOCK : 0,
-        BigInt(fd),
-        0n,
-        0n,
-        encodeSendMsgPayload(data, fds),
-      ),
-    );
-    return Number(res.res);
-  }
-
-  async recvMsg(
-    fd: number,
-    maxBytes = 4096,
-    options?: { readonly nonBlock?: boolean; readonly cmsgCloexec?: boolean },
-  ): Promise<{ readonly data: Uint8Array; readonly fds: readonly number[] }> {
-    const flags =
-      (options?.nonBlock ? SockFlagBit.NONBLOCK : 0) |
-      (options?.cmsgCloexec ? SockFlagBit.CMSG_CLOEXEC : 0);
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(
-        VfsOpcode.SOCK_RECV,
-        flags,
-        BigInt(fd),
-        BigInt(maxBytes),
-        0n,
-        EMPTY,
-      ),
-    );
-    return decodeRecvMsgPayload(res.payload);
-  }
-
-  async shutdown(fd: number, how: number): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.SOCK_SHUTDOWN, 0, BigInt(fd), BigInt(how), 0n, EMPTY),
-    );
   }
 
   /** Helper exposing FcntlFdCmd constants cleanly. */
