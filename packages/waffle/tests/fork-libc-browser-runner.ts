@@ -9,39 +9,56 @@ const CASE_HANG_CAP_MS = 120_000;
 const PHASE_PROBE_MS = 2_000;
 const MAX_PAGE_ERRORS = 20;
 
-async function boundedProbe<T>(work: Promise<T>, fallback: T): Promise<T> {
+type PhaseProbeResult =
+  | LibcFixturePhaseState
+  | (LibcFixturePhaseState & { readonly snapshotNote: string })
+  | string;
+
+function formatProbeError(prefix: string, error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return `${prefix}: ${message}`;
+}
+
+async function boundedProbe<T>(
+  work: Promise<T>,
+  onTimeout: T,
+  onError: (error: unknown) => T,
+): Promise<T> {
   void work.catch(() => {});
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timedOut = new Promise<T>((resolveTimeout) => {
-      timer = setTimeout(() => resolveTimeout(fallback), PHASE_PROBE_MS);
+      timer = setTimeout(() => resolveTimeout(onTimeout), PHASE_PROBE_MS);
     });
     return await Promise.race([work, timedOut]);
-  } catch {
-    return fallback;
+  } catch (error) {
+    return onError(error);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
 }
 
-async function readPagePhase(page: Page): Promise<LibcFixturePhaseState | string> {
-  const base = await boundedProbe<LibcFixturePhaseState | null | "page-unresponsive">(
+async function readPagePhase(page: Page): Promise<PhaseProbeResult> {
+  const base = await boundedProbe<LibcFixturePhaseState | null | string>(
     page.evaluate(
       () => (globalThis as { __waffleLibcPhase?: LibcFixturePhaseState }).__waffleLibcPhase ?? null,
     ),
     "page-unresponsive",
+    (error) => formatProbeError("page-probe-failed", error),
   );
-  if (base === "page-unresponsive") return base;
+  if (typeof base === "string") return base;
   if (base === null) return "no-phase-recorded";
-  const snapshot = await boundedProbe<LibcFixturePhaseState | null>(
+  const snapshot = await boundedProbe<LibcFixturePhaseState | null | string>(
     page.evaluate(async () => {
       const host = globalThis as {
         __waffleLibcSnapshot?: () => Promise<LibcFixturePhaseState | null>;
       };
       return host.__waffleLibcSnapshot ? await host.__waffleLibcSnapshot() : null;
     }),
-    null,
+    "snapshot-unresponsive",
+    (error) => formatProbeError("snapshot-probe-failed", error),
   );
+  if (typeof snapshot === "string") return { ...base, snapshotNote: snapshot };
   return snapshot ?? base;
 }
 
