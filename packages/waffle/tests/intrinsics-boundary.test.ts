@@ -917,7 +917,7 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
     };
     deadlineTimer = savedSetTimeout(() => {
       finish(new Error("poisoned VfsGuestClient test timed out"));
-    }, 5_000);
+    }, 2_500);
     try {
       (Atomics as unknown as Record<string, unknown>).load = poison;
       (Atomics as unknown as Record<string, unknown>).store = poison;
@@ -1003,4 +1003,4 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
       finish(error);
     }
   });
-});
+}, 10_000);

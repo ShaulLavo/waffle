@@ -1493,6 +1493,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
   test("SharedFilesystem unproven kernel exit proof transitions ThreadParkHold to permanent debt across disposal and finalization", async () => {
     const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
     const fs = new SharedFilesystem({ storage: "memory" });
+    cleanups.push(() => fs.dispose().catch(ignoreError));
     await fs.ready();
 
     const hold = new ThreadParkHold(reservations, 77, false);
@@ -1657,6 +1658,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
   const setupConnectedVfsPark = async () => {
     const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
     const fs = new SharedFilesystem({ storage: "memory" });
+    cleanups.push(() => fs.dispose().catch(ignoreError));
     await fs.ready();
     const identity = fs.createIdentity();
     const hold = new ThreadParkHold(reservations, identity.pid, false);
@@ -1748,6 +1750,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
   test("ambiguous VFS worker send keeps park hold retained until proven kernel exit", async () => {
     const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
     const fs = new SharedFilesystem({ storage: "memory" });
+    cleanups.push(() => fs.dispose().catch(ignoreError));
     await fs.ready();
 
     const realWorker = Reflect.get(Reflect.get(fs, "host") as object, "worker") as Worker;
