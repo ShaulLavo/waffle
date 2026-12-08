@@ -17,7 +17,13 @@ import { atomicsWaitAsync } from "../proc/intrinsics/host.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { CommandOptions, CommandOutput, CommandOutputOptions } from "../proc/start-command.js";
 import { allocateTtyFdflags } from "../proc/tty/endpoint.js";
-import { checkedSignal, type ProcessExit, type ProcessSignal } from "../proc/types.js";
+import {
+  checkedSignal,
+  ProcessErrno,
+  ProcessError,
+  type ProcessExit,
+  type ProcessSignal,
+} from "../proc/types.js";
 import {
   createWorkerProcessTransport,
   wakeWorkerProcess,
@@ -238,6 +244,12 @@ class Command {
     return this.runInRoot(owner);
   }
 
+  private isCancelledSpawn(error: unknown): boolean {
+    return (
+      error instanceof ProcessError && error.errno === ProcessErrno.CANCELED && this.stopped.aborted
+    );
+  }
+
   private async runOnHostTerminal(): Promise<ProcessExit | null> {
     const handle = lookupRuntimeTerminal(this.options.terminal);
     if (!handle || handle.runtime !== this.runtime)
@@ -264,6 +276,9 @@ class Command {
     try {
       try {
         if (!this.stopped.aborted) leader = await this.spawn(lease.broker, lease.root, lease);
+      } catch (error) {
+        if (this.runtime.disposed) return this.disposed();
+        if (!this.isCancelledSpawn(error)) throw error;
       } finally {
         try {
           this.descriptors.dispose();
@@ -327,9 +342,11 @@ class Command {
         owner.commandRootFailed(root.pid, filesystem);
         throw error;
       }
-      // The adopted root holds registrations, so a failure before or after the leader still
-      // stops, joins and retires it; the command reports the failure once that has settled.
-      this.failIO(error);
+      if (!this.isCancelledSpawn(error)) {
+        // The adopted root holds registrations, so a failure before or after the leader still
+        // stops, joins and retires it; the command reports the failure once that has settled.
+        this.failIO(error);
+      }
     } finally {
       try {
         this.descriptors.dispose();
@@ -411,7 +428,7 @@ class Command {
           codec,
           postMessage: post,
           processOwner,
-        }).spawnAsync(root.pid, request),
+        }).spawnAsync(root.pid, request, this.stopped),
       );
     } catch (error) {
       writer?.close();

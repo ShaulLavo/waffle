@@ -474,6 +474,8 @@ async function buildFixtures(): Promise<void> {
     () => buildSplitLtoSjljFixtures(sysroot),
     () => buildSignalFixtures(sysroot, commandCwdObject),
   ];
+  // Synchronize any rustup toolchain auto-install once before parallel rustc tasks run.
+  await run([process.env.RUSTC ?? "rustc", "--version"]);
   await runBounded(compileTasks, 6);
   // The program calls every profile hook, so its link must keep every profile import.
   await runOwnedToolOp({ kind: "verify-posix-modes", root, sdk });

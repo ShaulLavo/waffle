@@ -7,18 +7,16 @@ const context = globalThis as unknown as {
   ) => Promise<void>;
 };
 context.onmessage = async (event) => {
-  let implementation: typeof import("./worker.js");
   try {
-    implementation = await import("./worker.js");
+    const implementation = await import("./worker.js");
+    if (Array.isArray(event.data)) {
+      await implementation.bootstrapObservedPreview1(event.data);
+      return;
+    }
+    await implementation.bootstrapPreview1(event.data);
   } catch (error) {
     queueMicrotask(() => {
       throw error;
     });
-    return;
   }
-  if (Array.isArray(event.data)) {
-    await implementation.bootstrapObservedPreview1(event.data);
-    return;
-  }
-  await implementation.bootstrapPreview1(event.data);
 };
