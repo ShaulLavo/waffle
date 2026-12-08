@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import type { KernelSocketEndpoint } from "../browser/net/endpoints.js";
 import {
   encodeWireSockAddr,
   NET_DOMAIN_UNIX,
@@ -21,10 +22,29 @@ import {
   SUCCESS,
 } from "../core/control/errno.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_SOCK_SHUTDOWN } from "../core/rights.js";
-import { createNetHarness } from "./fixtures/n1-socket-harness.js";
+import { readSharedSlot } from "../vfs/kernel/index.js";
+import {
+  createNetHarness,
+  type NetTestHarness,
+  type SocketWorkerRig,
+} from "./fixtures/n1-socket-harness.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+const WASI_EVENTTYPE_FD_READ = 1 as const;
+const WASI_POLL_FD_USERDATA = 1;
+
+interface PollOneoffReply {
+  readonly errno: number;
+  readonly nevents: number;
+  readonly events: readonly {
+    readonly userdata: number;
+    readonly error: number;
+    readonly type: number;
+    readonly flags: number;
+  }[];
+}
 
 function unixAddr(path: string): Uint8Array {
   const bytes = encodeWireSockAddr({ domain: NET_DOMAIN_UNIX, path });
@@ -32,8 +52,161 @@ function unixAddr(path: string): Uint8Array {
   return bytes;
 }
 
+async function endpointForFd(
+  h: NetTestHarness,
+  worker: SocketWorkerRig,
+  fd: number,
+): Promise<KernelSocketEndpoint> {
+  const { kernelFd } = await worker.call<{ kernelFd: number }>({ op: "kernelFdOf", fd });
+  const snap = readSharedSlot(new Int32Array(worker.identity.slotTable!), kernelFd);
+  if (!snap) throw new Error(`slot ${kernelFd} is not populated`);
+  const ep = h.sockets.get(snap.endpointId);
+  if (!ep) throw new Error(`endpoint ${snap.endpointId} not found`);
+  return ep;
+}
+
+function spyParkHook(
+  ep: KernelSocketEndpoint,
+  hook: "onStateChange" | "waitForBacklogSpace",
+  onRegistered: () => void,
+) {
+  if (hook === "onStateChange") {
+    const orig = ep.onStateChange;
+    return spyOn(ep, "onStateChange").mockImplementation((fn) => {
+      const unsub = orig.call(ep, fn);
+      onRegistered();
+      return unsub;
+    });
+  }
+  const orig = ep.waitForBacklogSpace;
+  return spyOn(ep, "waitForBacklogSpace").mockImplementation((wake) => {
+    const unsub = orig.call(ep, wake);
+    onRegistered();
+    return unsub;
+  });
+}
+
+/**
+ * Start a blocking socket call and resolve only after the router registers its wait callback
+ * on `ep` (`onStateChange` for recv/accept4/poll watch, `waitForBacklogSpace` for full-backlog connect).
+ * Fails immediately if the operation completes without parking.
+ */
+async function startAndWaitParked<T>(
+  ep: KernelSocketEndpoint,
+  hook: "onStateChange" | "waitForBacklogSpace",
+  start: () => Promise<T>,
+  timeoutMs = 5_000,
+): Promise<{ readonly done: Promise<T> }> {
+  const deferred = Promise.withResolvers<void>();
+  let settled = false;
+  const finish = (err?: Error) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    spy.mockRestore();
+    if (err) deferred.reject(err);
+    else deferred.resolve();
+  };
+  const spy = spyParkHook(ep, hook, () => finish());
+  const timer = setTimeout(
+    () => finish(new Error(`timed out waiting for ${hook} registration`)),
+    timeoutMs,
+  );
+  const opPromise = start();
+  void opPromise.then(
+    (res) => finish(new Error(`operation settled before parking: ${JSON.stringify(res)}`)),
+    (err) => finish(err instanceof Error ? err : new Error(String(err))),
+  );
+  await deferred.promise;
+  return { done: opPromise };
+}
+
+async function runPlainStreamParity(
+  writer: SocketWorkerRig,
+  reader: SocketWorkerRig,
+  writeFd: number,
+  readFd: number,
+): Promise<void> {
+  const written = await writer.call<{ errno: number; written: number }>({
+    op: "wasiWrite",
+    fd: writeFd,
+    data: enc.encode("sock-msg"),
+  });
+  expect(written.errno).toBe(SUCCESS);
+  expect(written.written).toBe(8);
+
+  const polled = await reader.call<PollOneoffReply>({
+    op: "wasiPollOneoff",
+    fd: readFd,
+    eventType: WASI_EVENTTYPE_FD_READ,
+    timeoutNs: String(2_000_000_000n),
+  });
+  expect(polled.errno).toBe(SUCCESS);
+  expect(polled.nevents).toBe(1);
+  expect(polled.events[0]!.userdata).toBe(WASI_POLL_FD_USERDATA);
+  expect(polled.events[0]!.error).toBe(SUCCESS);
+  expect(polled.events[0]!.type).toBe(WASI_EVENTTYPE_FD_READ);
+
+  const got = await reader.call<{ errno: number; read: number; data: Uint8Array }>({
+    op: "wasiRead",
+    fd: readFd,
+    len: 8,
+  });
+  expect(got.errno).toBe(SUCCESS);
+  expect(got.read).toBe(8);
+  expect(dec.decode(got.data)).toBe("sock-msg");
+}
+
 describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
-  test("bind /run/wayland-0 socket inode, EADDRINUSE, unlink lifetime & rebind, and shutdown(SHUT_WR) EOF", async () => {
+  test("plain stream write -> poll_oneoff(FD_READ) -> read parity across same-worker and sibling-worker routes", async () => {
+    const h = await createNetHarness();
+    try {
+      // 1. Same-worker route.
+      const single = await h.spawnWorker();
+      const pair1 = await single.call<{ errno: number; fds: number[] }>({
+        op: "socketpair",
+        domain: NET_DOMAIN_UNIX,
+        type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
+        protocol: NET_PROTO_DEFAULT,
+      });
+      expect(pair1.errno).toBe(SUCCESS);
+      const [sr1, sw1] = pair1.fds as [number, number];
+      await runPlainStreamParity(single, single, sw1, sr1);
+      await single.call({ op: "close", fd: sr1 });
+      await single.call({ op: "close", fd: sw1 });
+
+      // 2. Sibling-worker route sharing one process FD table.
+      const t1 = await h.spawnWorker();
+      const t2 = await h.spawnWorker({ siblingOf: t1.identity });
+      const pair2 = await t1.call<{ errno: number; fds: number[] }>({
+        op: "socketpair",
+        domain: NET_DOMAIN_UNIX,
+        type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
+        protocol: NET_PROTO_DEFAULT,
+      });
+      expect(pair2.errno).toBe(SUCCESS);
+      const [sr2, sw2] = pair2.fds as [number, number];
+      const sr2Kernel = await t1.call<{ kernelFd: number; slotIncarnation: number }>({
+        op: "kernelFdOf",
+        fd: sr2,
+      });
+      const sr2T2 = (
+        await t2.call<{ fd: number }>({
+          op: "adoptSocket",
+          kernelFd: sr2Kernel.kernelFd,
+          slotIncarnation: sr2Kernel.slotIncarnation,
+        })
+      ).fd;
+      await runPlainStreamParity(t1, t2, sw2, sr2T2);
+      await t2.call({ op: "close", fd: sr2T2 });
+      await t1.call({ op: "close", fd: sr2 });
+      await t1.call({ op: "close", fd: sw2 });
+    } finally {
+      await h.dispose();
+    }
+  }, 30_000);
+
+  test("bind /run/wayland-0 socket inode, EADDRINUSE, unlink lifetime & rebind, and shutdown(SHUT_WR) poll wakeup + EOF", async () => {
     const h = await createNetHarness();
     try {
       await h.fs.mkdirp("/run");
@@ -84,12 +257,15 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         type: NET_TYPE_STREAM,
         protocol: NET_PROTO_DEFAULT,
       });
-      const acceptP = server.call<{ errno: number; fd: number }>({
-        op: "accept4",
-        fd: listen.fd,
-        flags: NET_SOCK_CLOEXEC,
-        omitAddr: true,
-      });
+      const listenEp = await endpointForFd(h, server, listen.fd);
+      const { done: acceptP } = await startAndWaitParked(listenEp, "onStateChange", () =>
+        server.call<{ errno: number; fd: number }>({
+          op: "accept4",
+          fd: listen.fd,
+          flags: NET_SOCK_CLOEXEC,
+          omitAddr: true,
+        }),
+      );
       expect(
         (
           await client.call<{ errno: number }>({
@@ -154,7 +330,17 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       expect(got.errno).toBe(SUCCESS);
       expect(dec.decode(got.data)).toBe("still-live");
 
-      // shutdown(SHUT_WR) delivers EOF and POLLIN readiness to peer.
+      // Register poll_oneoff(FD_READ) BEFORE shutdown(SHUT_WR) and wait for the watch to install,
+      // proving shutdown wakes the parked FD_READ subscription (not the clock timeout) and delivers EOF.
+      const cliEp = await endpointForFd(h, client, cli.fd);
+      const { done: pollP } = await startAndWaitParked(cliEp, "onStateChange", () =>
+        client.call<PollOneoffReply>({
+          op: "wasiPollOneoff",
+          fd: cli.fd,
+          eventType: WASI_EVENTTYPE_FD_READ,
+          timeoutNs: String(5_000_000_000n),
+        }),
+      );
       expect(
         (
           await server.call<{ errno: number }>({
@@ -164,14 +350,13 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
           })
         ).errno,
       ).toBe(SUCCESS);
-      const polled = await client.call<{ errno: number; nevents: number }>({
-        op: "wasiPollOneoff",
-        fd: cli.fd,
-        eventType: 1,
-        timeoutNs: String(2_000_000_000n),
-      });
+      const polled = await pollP;
       expect(polled.errno).toBe(SUCCESS);
       expect(polled.nevents).toBe(1);
+      expect(polled.events[0]!.userdata).toBe(WASI_POLL_FD_USERDATA);
+      expect(polled.events[0]!.error).toBe(SUCCESS);
+      expect(polled.events[0]!.type).toBe(WASI_EVENTTYPE_FD_READ);
+
       const eof = await client.call<{ errno: number; read: number }>({
         op: "recv",
         fd: cli.fd,
@@ -196,7 +381,7 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       const t1 = await h.spawnWorker();
       const t2 = await h.spawnWorker({ siblingOf: t1.identity });
 
-      // 1. With a dup'd FD retaining the socket OFD, closing sr lets in-flight recv receive "safe".
+      // 1. With a dup'd FD retaining the socket OFD, closing sr lets in-flight parked recv receive "safe".
       const pair = await t1.call<{ errno: number; fds: number[] }>({
         op: "socketpair",
         domain: NET_DOMAIN_UNIX,
@@ -226,13 +411,15 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         })
       ).fd;
 
-      const parkedKeep = t1.call<{ errno: number; read: number; data: Uint8Array }>({
-        op: "recv",
-        fd: sr,
-        len: 4,
-        flags: 0,
-      });
-      await new Promise((r) => setTimeout(r, 15));
+      const srEp = await endpointForFd(h, t1, sr);
+      const { done: parkedKeep } = await startAndWaitParked(srEp, "onStateChange", () =>
+        t1.call<{ errno: number; read: number; data: Uint8Array }>({
+          op: "recv",
+          fd: sr,
+          len: 4,
+          flags: 0,
+        }),
+      );
       await t2.call({ op: "fsClose", fd: srKernel.kernelFd });
       const sent = await t2.call<{ errno: number; written: number }>({
         op: "send",
@@ -247,13 +434,14 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       expect(dec.decode(got.data)).toBe("safe");
 
       // 2. Closing the LAST FD to the read end wakes a parked reader immediately and yields EPIPE on peer.
-      const parkedLast = t1.call<{ errno: number; read: number }>({
-        op: "recv",
-        fd: srDup,
-        len: 4,
-        flags: 0,
-      });
-      await new Promise((r) => setTimeout(r, 15));
+      const { done: parkedLast } = await startAndWaitParked(srEp, "onStateChange", () =>
+        t1.call<{ errno: number; read: number }>({
+          op: "recv",
+          fd: srDup,
+          len: 4,
+          flags: 0,
+        }),
+      );
       await t2.call({ op: "fsClose", fd: srDupKernel.kernelFd });
       const woke = await parkedLast;
       expect(woke.errno === SUCCESS || woke.errno === EBADF).toBe(true);
@@ -297,13 +485,15 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
           slotIncarnation: srvKernel.slotIncarnation,
         })
       ).fd;
-      const acceptP = t2.call<{ errno: number; fd: number }>({
-        op: "accept4",
-        fd: srvT2,
-        flags: 0,
-        omitAddr: true,
-      });
-      await new Promise((r) => setTimeout(r, 15));
+      const srvEp = await endpointForFd(h, t1, srv.fd);
+      const { done: acceptP } = await startAndWaitParked(srvEp, "onStateChange", () =>
+        t2.call<{ errno: number; fd: number }>({
+          op: "accept4",
+          fd: srvT2,
+          flags: 0,
+          omitAddr: true,
+        }),
+      );
       await t1.call({ op: "close", fd: srv.fd });
       expect((await acceptP).errno).toBe(EBADF);
     } finally {
@@ -338,13 +528,15 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         (await acceptor.call<{ errno: number }>({ op: "listen", fd: srv.fd, backlog: 4 })).errno,
       ).toBe(SUCCESS);
 
-      const parkedAccept = acceptor.call<{ errno: number; fd: number }>({
-        op: "accept4",
-        fd: srv.fd,
-        flags: 0,
-        omitAddr: true,
-      });
-      await new Promise((r) => setTimeout(r, 15));
+      const srvEp = await endpointForFd(h, acceptor, srv.fd);
+      const { done: parkedAccept } = await startAndWaitParked(srvEp, "onStateChange", () =>
+        acceptor.call<{ errno: number; fd: number }>({
+          op: "accept4",
+          fd: srv.fd,
+          flags: 0,
+          omitAddr: true,
+        }),
+      );
 
       // Sibling thread runs 50 full VFS create/write/stat/unlink cycles while accept4 is parked.
       const cycled = await runner.call<{ count: number }>({
@@ -406,13 +598,15 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         })
       ).fd;
 
-      const parked = p2.call<{ errno: number; read: number; data: Uint8Array }>({
-        op: "recv",
-        fd: sBP2,
-        len: 2,
-        flags: 0,
-      });
-      await new Promise((r) => setTimeout(r, 15));
+      const sBEp = await endpointForFd(h, p1, sB);
+      const { done: parked } = await startAndWaitParked(sBEp, "onStateChange", () =>
+        p2.call<{ errno: number; read: number; data: Uint8Array }>({
+          op: "recv",
+          fd: sBP2,
+          len: 2,
+          flags: 0,
+        }),
+      );
       await p1.call({ op: "send", fd: sA, data: enc.encode("123456"), flags: 0 });
       await p1.call({ op: "send", fd: sA, data: enc.encode("789"), flags: 0 });
 
@@ -549,12 +743,14 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         type: NET_TYPE_STREAM,
         protocol: NET_PROTO_DEFAULT,
       });
-      const connectP = p2.call<{ errno: number }>({
-        op: "connect",
-        fd: cBlk.fd,
-        addr: unixAddr("/run/r2-sock.sock"),
-      });
-      await new Promise((r) => setTimeout(r, 15));
+      const srvEp = await endpointForFd(h, p1, srv.fd);
+      const { done: connectP } = await startAndWaitParked(srvEp, "waitForBacklogSpace", () =>
+        p2.call<{ errno: number }>({
+          op: "connect",
+          fd: cBlk.fd,
+          addr: unixAddr("/run/r2-sock.sock"),
+        }),
+      );
       const a1 = await p1.call<{ errno: number; fd: number }>({
         op: "accept4",
         fd: srv.fd,

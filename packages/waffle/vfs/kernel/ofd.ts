@@ -427,7 +427,7 @@ export interface ProcessFdTableOptions {
 /**
  * Per-process canonical descriptor table shared across all threads of one process (Spec §14 K5/K7).
  * Separates per-FD `cloexec`, monotonic `rights`, and unique `slotId` lock-wait identity from
- * refcounted OFDs, enforces POSIX close-any record-lock release, and supports atomic `fork`/`SCM_RIGHTS`.
+ * refcounted OFDs, enforces POSIX close-any record-lock release, and supports atomic `fork`.
  */
 const EMPTY_DIRTY_SLOTS: ReadonlySet<number> = new Set();
 
