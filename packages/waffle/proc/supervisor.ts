@@ -1341,10 +1341,7 @@ export class ProcessSupervisor {
     if (!killed && stopsByDefault(sig)) {
       throw new ProcessError(ProcessErrno.NOTSUP, "stop signals require a process owner");
     }
-    if (!killed && !defaultSignalTerminates(sig)) {
-      if (stopsByDefault(sig)) this.recordSignal(record, sig);
-      return;
-    }
+    if (!killed && !defaultSignalTerminates(sig)) return;
     const winner = claimOutcome(
       record.outcome,
       {

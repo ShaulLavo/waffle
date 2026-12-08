@@ -37,9 +37,9 @@ interface LogicalMemberEntry {
 }
 
 interface LogicalStopRecord {
-  readonly stopId: number;
   readonly stopToken: number;
   readonly signal: number;
+  uncatchable: boolean;
   state: "stopping" | "stopped";
 }
 
@@ -52,7 +52,6 @@ export interface LogicalStopStore {
   readonly pendingStops: Set<number>;
   /** Edge-trigger set of previously non-orphaned `"${sid}:${pgid}"` groups. */
   readonly nonOrphanedGroups: Set<string>;
-  nextStopId: number;
   nextStopToken: number;
   /** Optional owner hook resolving an active `imageKey` to its live directory row. */
   resolveImageRow?: (imageKey: number) => DirectoryProcess | undefined;
@@ -80,7 +79,6 @@ export function createLogicalStopStore(
     logicalStops: new Map(),
     pendingStops: new Set(),
     nonOrphanedGroups: new Set(),
-    nextStopId: 1,
     nextStopToken: 1,
     ...(resolveImageRow ? { resolveImageRow } : {}),
   };
@@ -169,6 +167,20 @@ function safeClearPending(row: DirectoryProcess, signal: number): void {
   }
 }
 
+function safeRowMembership(
+  row: DirectoryProcess,
+): { readonly pgid: number; readonly sid: number } | undefined {
+  try {
+    return {
+      pgid: controlLoad(row.membership, 0),
+      sid: controlLoad(row.membership, 1),
+    };
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return undefined;
+  }
+}
+
 /** True when no live member in `(sessionId, pgid)` has a live logical parent in `sessionId` with a different pgid. */
 export function isOrphanedProcessGroupLive(
   directory: SharedArrayBuffer,
@@ -178,7 +190,9 @@ export function isOrphanedProcessGroupLive(
 ): boolean {
   if (sessionId <= 0 || pgid <= 0) return true;
   for (const row of directoryGroupMembers(directory, pgid)) {
-    if (row.parentPid === 0 || controlLoad(row.membership, 1) !== sessionId) continue;
+    if (row.parentPid === 0) continue;
+    const mem = safeRowMembership(row);
+    if (!mem || mem.sid !== sessionId) continue;
     const live = liveLogicalPids ? liveLogicalPids.has(row.processIdentity.pid) : rowUnexited(row);
     if (!live) continue;
     if (
@@ -206,9 +220,8 @@ function hasQualifyingParent(
   if (liveLogicalPids && !liveLogicalPids.has(parentLogicalPid)) return false;
   for (const parentRow of directoryLogicalMembers(directory, parentLogicalPid)) {
     if (!liveLogicalPids && !rowUnexited(parentRow)) continue;
-    const parentSid = controlLoad(parentRow.membership, 1);
-    const parentPgid = controlLoad(parentRow.membership, 0);
-    if (parentSid === sessionId && parentPgid !== pgid) return true;
+    const mem = safeRowMembership(parentRow);
+    if (mem && mem.sid === sessionId && mem.pgid !== pgid) return true;
   }
   return false;
 }
@@ -350,14 +363,18 @@ export function requestLogicalStop(
     allRows.every((r) => !rowUnexited(r))
   )
     return false;
-  if (store.logicalStops.has(logicalPid)) return true;
+  const existing = store.logicalStops.get(logicalPid);
+  if (existing) {
+    if (signal === Signal.SIGSTOP) existing.uncatchable = true;
+    return true;
+  }
   ensureLiveMembersTracked(root, logicalPid, allRows);
   const tracked = store.logicalMembers.get(logicalPid);
   if (!tracked || tracked.size === 0) return false;
   const record: LogicalStopRecord = {
-    stopId: store.nextStopId++,
     stopToken: nextStopToken(store),
     signal,
+    uncatchable: signal === Signal.SIGSTOP,
     state: "stopping",
   };
   store.logicalStops.set(logicalPid, record);
@@ -369,11 +386,27 @@ export function requestLogicalStop(
   return true;
 }
 
+/** Drop stop & membership records for logical processes with zero live rows in `liveLogicalPids`. */
+export function reconcileDeadLogicalProcesses(
+  root: OwnerRoot,
+  liveLogicalPids: ReadonlySet<number>,
+): void {
+  const store = root.jobControl;
+  for (const logicalPid of Array.from(store.logicalStops.keys())) {
+    if (liveLogicalPids.has(logicalPid)) continue;
+    store.logicalStops.delete(logicalPid);
+    store.pendingStops.delete(logicalPid);
+  }
+  for (const logicalPid of Array.from(store.logicalMembers.keys())) {
+    if (!liveLogicalPids.has(logicalPid)) store.logicalMembers.delete(logicalPid);
+  }
+}
+
 /** Cancel an incomplete catchable stop (e.g. when a group becomes orphaned mid-stop) without `WCONTINUED`. */
 export function cancelIncompleteCatchableStop(root: OwnerRoot, logicalPid: number): void {
   const store = root.jobControl;
   const record = store.logicalStops.get(logicalPid);
-  if (!record || record.state !== "stopping" || record.signal === Signal.SIGSTOP) return;
+  if (!record || record.state !== "stopping" || record.uncatchable) return;
   store.logicalStops.delete(logicalPid);
   store.pendingStops.delete(logicalPid);
   const rows = directoryLogicalMembers(root.directory, logicalPid);
@@ -512,30 +545,80 @@ export function serveGuestSignalDisposition(
     mode,
     selfRow.signals.interrupt,
   );
+  let triggeredFatal = outcome === "fatal";
+  let triggeredStop = outcome === "stop";
   const logicalPid = selfRow.processIdentity.pid;
   const allRows = directoryLogicalMembers(image.root.directory, logicalPid);
   for (let i = 0; i < allRows.length; i++) {
     const sibling = allRows[i]!;
     if (sibling.pid === selfRow.pid) continue;
     try {
-      mirrorSignalDisposition(sibling.signals.signalState, sig, mode, sibling.signals.interrupt);
+      const siblingOutcome = mirrorSignalDisposition(
+        sibling.signals.signalState,
+        sig,
+        mode,
+        sibling.signals.interrupt,
+      );
+      if (siblingOutcome === "fatal") triggeredFatal = true;
+      else if (siblingOutcome === "stop") triggeredStop = true;
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }
   }
-  if (outcome === "fatal") {
+  if (triggeredFatal) {
     const fatalPids = Array.from(
       new Set(preSwept.concat(claimFatalForLogical(image.root, selfRow, allRows, sig))),
     );
     wakeDirectory(image.root.directory);
     return { result: 0, fatalPids, fatalSignal: sig };
   }
-  if (outcome === "stop") {
+  if (triggeredStop) {
     const sid = controlLoad(selfRow.membership, 1);
     const pgid = controlLoad(selfRow.membership, 0);
     if (sig === Signal.SIGSTOP || !isOrphanedProcessGroupLive(image.root.directory, sid, pgid)) {
       requestLogicalStop(image.root, logicalPid, sig, allRows);
     }
+  }
+  return {
+    result: 0,
+    fatalPids: preSwept,
+    fatalSignal: preSwept.length > 0 ? Signal.SIGKILL : 0,
+  };
+}
+
+/** Guest forced `default_signal` for stop signals (19..22): ignores caller mask/disposition while
+ * preserving POSIX orphan suppression for catchable stop signals (20..22). */
+export function serveGuestDefaultStop(
+  image: OwnerImage,
+  signal: number,
+  preSwept: readonly number[] = [],
+): {
+  readonly result: number;
+  readonly fatalPids: readonly number[];
+  readonly fatalSignal: number;
+} {
+  const sig = checkedSignalNumber(signal);
+  if (
+    sig !== Signal.SIGSTOP &&
+    sig !== Signal.SIGTSTP &&
+    sig !== Signal.SIGTTIN &&
+    sig !== Signal.SIGTTOU
+  ) {
+    throw new ProcessError(ProcessErrno.INVAL, `not a stop signal: ${sig}`);
+  }
+  const selfRow = directoryState(image.handle);
+  if (
+    controlLoad(selfRow.imageAdmission) !== image.generation ||
+    readOutcome(selfRow.signals.outcome)
+  )
+    throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
+  const logicalPid = selfRow.processIdentity.pid;
+  const allRows = directoryLogicalMembers(image.root.directory, logicalPid);
+  for (let i = 0; i < allRows.length; i++) safeClearPending(allRows[i]!, Signal.SIGCONT);
+  const sid = controlLoad(selfRow.membership, 1);
+  const pgid = controlLoad(selfRow.membership, 0);
+  if (sig === Signal.SIGSTOP || !isOrphanedProcessGroupLive(image.root.directory, sid, pgid)) {
+    requestLogicalStop(image.root, logicalPid, sig, allRows);
   }
   return {
     result: 0,

@@ -379,7 +379,9 @@ export type ReservedRowPublishMode =
   | { readonly kind: "preset-outcome"; readonly outcome: Pick<ProcessExit, "kind" | "code"> }
   | {
       readonly kind: "exec";
-      readonly initializeSignals: (signalCells: TaggedCells) => number;
+      readonly initializeSignals: (
+        signalCells: TaggedCells,
+      ) => number | { readonly fatal: number; readonly stop: number };
     };
 
 export interface PublishReservedRowOptions {
@@ -666,7 +668,11 @@ export function publishReservedDirectoryRow(
   pid: number,
   mode: ReservedRowPublishMode,
   options?: PublishReservedRowOptions,
-): DirectoryHandle & { readonly kind: "directory"; readonly stamp: DirectoryStampUnit } {
+): DirectoryHandle & {
+  readonly kind: "directory";
+  readonly stamp: DirectoryStampUnit;
+  readonly pendingStop: number;
+} {
   const raw = row(parent.directory, slot);
   if (atomicsLoad(raw, 0) !== packedControl(pid, 2))
     throw new ProcessError(ProcessErrno.SRCH, "reserved process row is missing");
@@ -697,10 +703,13 @@ export function publishReservedDirectoryRow(
       "process",
       membership,
     );
+    let pendingStop = 0;
     if (mode.kind === "preset-outcome") {
       atomicsStore(raw, 5, encodePresetOutcome(mode.outcome));
     } else {
-      const fatal = mode.initializeSignals(cells(raw, pid, 6, 65));
+      const initialized = mode.initializeSignals(cells(raw, pid, 6, 65));
+      const fatal = typeof initialized === "number" ? initialized : initialized.fatal;
+      pendingStop = typeof initialized === "number" || fatal !== 0 ? 0 : initialized.stop;
       atomicsStore(raw, 5, fatal !== 0 ? (BigInt(fatal) << 3n) | 2n : BigInt(pid) << 3n);
     }
     joinDirectoryJob(parent.directory, existing, parentState);
@@ -714,6 +723,7 @@ export function publishReservedDirectoryRow(
       slot,
       pid,
       stamp: { directory: parent.directory, slot, pid },
+      pendingStop,
     };
   } catch (error) {
     if (options?.armWitness) releaseDirectoryStampUnit({ directory: parent.directory, slot, pid });

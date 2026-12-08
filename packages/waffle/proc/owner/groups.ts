@@ -33,6 +33,7 @@ import {
   cancelIncompleteCatchableStop,
   hasCompletedLogicalStop,
   isOrphanedProcessGroupLive,
+  reconcileDeadLogicalProcesses,
 } from "./stop.js";
 
 /**
@@ -229,7 +230,7 @@ export function serveGuestSetpgid(
   if (pgid !== pid && !groupExists(image.root.directory, pgid, scope))
     return { result: -ProcessErrno.PERM, swept };
   assign(image.root.directory, rows, pgid, sidOf(target));
-  recordGroupIfNonOrphaned(image.root, sidOf(target), pgid);
+  refreshNonOrphanedGroups(image.root);
   return { result: 0, swept };
 }
 
@@ -246,15 +247,34 @@ export function serveGuestSetsid(image: OwnerImage): GroupChangeOutcome {
     caller.pid,
   );
   image.root.ttys.onSetsid(caller.pid);
-  recordGroupIfNonOrphaned(image.root, caller.pid, caller.pid);
+  refreshNonOrphanedGroups(image.root);
   return { result: caller.pid, swept };
 }
 
-/** Record `(sid, pgid)` in the owner's orphan-edge tracking set whenever it is currently non-orphaned. */
-function recordGroupIfNonOrphaned(root: OwnerRoot, sid: number, pgid: number): void {
-  if (sid <= 0 || pgid <= 0) return;
-  if (!isOrphanedProcessGroupLive(root.directory, sid, pgid)) {
-    root.jobControl.nonOrphanedGroups.add(`${sid}:${pgid}`);
+function safeSidPgid(row: Row): { readonly sid: number; readonly pgid: number } | undefined {
+  try {
+    return { sid: sidOf(row), pgid: pgidOf(row) };
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return undefined;
+  }
+}
+
+/** Record every live `(sid, pgid)` group that is currently non-orphaned (including groups whose
+ * parent moved out via `setpgid`). */
+function refreshNonOrphanedGroups(root: OwnerRoot, liveLogicalPids?: ReadonlySet<number>): void {
+  const live = liveLogicalPids ?? collectLiveLogicalPids(root.directory);
+  const seen = new Set<string>();
+  for (const row of directoryProcesses(root.directory)) {
+    if (row.parentPid === 0 || !rowUnexited(row)) continue;
+    const mem = safeSidPgid(row);
+    if (!mem || mem.sid <= 0 || mem.pgid <= 0) continue;
+    const key = `${mem.sid}:${mem.pgid}`;
+    if (seen.has(key) || root.jobControl.nonOrphanedGroups.has(key)) continue;
+    seen.add(key);
+    if (!isOrphanedProcessGroupLive(root.directory, mem.sid, mem.pgid, live)) {
+      root.jobControl.nonOrphanedGroups.add(key);
+    }
   }
 }
 
@@ -274,7 +294,9 @@ function liveLogicalPidsInGroup(
 ): number[] {
   const seen = new Set<number>();
   for (const row of directoryGroupMembers(directory, pgid)) {
-    if (row.parentPid === 0 || sidOf(row) !== sid) continue;
+    if (row.parentPid === 0) continue;
+    const mem = safeSidPgid(row);
+    if (!mem || mem.sid !== sid) continue;
     const logicalPid = row.processIdentity.pid;
     if (liveLogicalPids.has(logicalPid)) seen.add(logicalPid);
   }
@@ -289,13 +311,9 @@ function liveLogicalPidsInGroup(
 export function reconcileOwnerGroupLifecycles(
   root: OwnerRoot,
   onSignalNotice?: (outcome: GuestSignalOutcome) => void,
-  preDetached?: { readonly sid: number; readonly pgid: number },
 ): void {
   const liveLogicalPids = collectLiveLogicalPids(root.directory);
   const signalledFgGroups = new Set<string>();
-  if (preDetached && preDetached.pgid > 0) {
-    signalledFgGroups.add(`${preDetached.sid}:${preDetached.pgid}`);
-  }
   for (const sid of root.ttys.attachedSessionIds()) {
     if (liveLogicalPids.has(sid)) continue;
     const detached = root.ttys.onSessionLeaderExit(sid);
@@ -303,6 +321,10 @@ export function reconcileOwnerGroupLifecycles(
       signalledFgGroups.add(`${detached.sid}:${detached.pgid}`);
     }
   }
+  for (const logicalPid of root.ttys.trackedLogicalPids()) {
+    if (!liveLogicalPids.has(logicalPid)) root.ttys.onProcessExit(logicalPid);
+  }
+  reconcileDeadLogicalProcesses(root, liveLogicalPids);
   for (const key of Array.from(root.jobControl.nonOrphanedGroups)) {
     const sep = key.indexOf(":");
     const sid = Number(key.slice(0, sep));
@@ -320,6 +342,7 @@ export function reconcileOwnerGroupLifecycles(
     }
     for (let i = 0; i < members.length; i++) cancelIncompleteCatchableStop(root, members[i]!);
   }
+  refreshNonOrphanedGroups(root, liveLogicalPids);
 }
 
 /** Caller's authoritative POSIX `(logicalPid, pgid, sid, rootPid)` from the shared directory. */

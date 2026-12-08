@@ -15,6 +15,7 @@ import {
 } from "../intrinsics.ts";
 import {
   isJobStopped,
+  publishSignal,
   SIGNAL_BLOCKED,
   SignalDisposition,
   signalPending,
@@ -22,9 +23,18 @@ import {
 } from "../signals.js";
 import { Signal } from "../types.js";
 import type { WorkerProcessOwner, WorkerProcessTransport } from "../worker-client.js";
-import { TTY_JOB_CONTROL_RETRY } from "./controller.js";
-import { createOwnerTtyTransport, type OwnerTtyRequestReply } from "./endpoint.js";
-import { TTY_TABLE_BYTES, TtyTableView } from "./table.js";
+import {
+  createOwnerTtyTransport,
+  type ChildTtySignalSnapshot,
+  type OwnerTtyRequestReply,
+} from "./endpoint.js";
+import {
+  TTY_FORK_CHILD_SIGTTIN,
+  TTY_FORK_CHILD_SIGTTOU,
+  TTY_JOB_CONTROL_RETRY,
+  TTY_TABLE_BYTES,
+  TtyTableView,
+} from "./table.js";
 
 /** Minimal structural surface of `OwnerRequestLane` used by guest TTY requests. */
 interface TtyRequestLane {
@@ -33,7 +43,7 @@ interface TtyRequestLane {
   result(id: number): number | undefined;
   reply(id: number): Uint8Array;
   cancel(id: number): boolean;
-  cancelParked?(id: number): boolean;
+  cancelParked(id: number): boolean;
 }
 
 /** Read the admitted root's shared `TtyTable` buffer from a claimed bootstrap transport. */
@@ -74,7 +84,7 @@ function tryCancelRequest(
   id: number,
   parkedOnly: boolean,
 ): OwnerTtyRequestReply | "cancelled" | undefined {
-  const won = parkedOnly && lane.cancelParked ? lane.cancelParked(id) : lane.cancel(id);
+  const won = parkedOnly ? lane.cancelParked(id) : lane.cancel(id);
   if (won) return "cancelled";
   const completed = lane.result(id);
   return completed !== undefined ? { result: completed, payload: lane.reply(id) } : undefined;
@@ -182,29 +192,44 @@ export function runOwnerTtyLaneBlocking(
       parkAndCheckInterrupt(ctx);
       continue;
     }
+    if (turn.result === TTY_FORK_CHILD_SIGTTIN || turn.result === TTY_FORK_CHILD_SIGTTOU) {
+      const sig = turn.result === TTY_FORK_CHILD_SIGTTIN ? Signal.SIGTTIN : Signal.SIGTTOU;
+      publishSignal(resolveSignals(ctx.signals).signalState, sig);
+      throw new ProcessError(EINTR, "TTY operation interrupted");
+    }
     return turn;
   }
 }
 
 export type OwnerTtyClientTransport = ReturnType<typeof createOwnerTtyTransport>;
 
-function isSigttouIgnoredOrBlocked(signals: SignalTransport): boolean {
-  const cell = controlLoad(signals.signalState, Signal.SIGTTOU);
-  return (cell & 3) === SignalDisposition.IGNORE || (cell & SIGNAL_BLOCKED) !== 0;
+function snapshotChildTtySignals(signals: SignalTransport): ChildTtySignalSnapshot {
+  const inCell = controlLoad(signals.signalState, Signal.SIGTTIN);
+  const outCell = controlLoad(signals.signalState, Signal.SIGTTOU);
+  const inBlocked = (inCell & SIGNAL_BLOCKED) !== 0;
+  const outBlocked = (outCell & SIGNAL_BLOCKED) !== 0;
+  const inDisp = inCell & 3;
+  const outDisp = outCell & 3;
+  return {
+    sigttinSuppressed: inDisp === SignalDisposition.IGNORE || inBlocked,
+    sigttinHandled: inDisp === SignalDisposition.HANDLE && !inBlocked,
+    sigttouSuppressed: outDisp === SignalDisposition.IGNORE || outBlocked,
+    sigttouHandled: outDisp === SignalDisposition.HANDLE && !outBlocked,
+  };
 }
 
 function createWorkerTtyClientTransport(
   tableBuffer: SharedArrayBuffer,
   context: () => OwnerTtyLaneContext,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
-  isSigttouSuppressed?: () => boolean,
+  childSignalState?: () => ChildTtySignalSnapshot,
 ): OwnerTtyClientTransport {
   const table = new TtyTableView(tableBuffer);
   return createOwnerTtyTransport(
     table,
     (body, interruptible) => runOwnerTtyLaneBlocking(context(), body, interruptible),
     allocateShared,
-    isSigttouSuppressed,
+    childSignalState,
   );
 }
 
@@ -237,7 +262,7 @@ export function bindWorkerTtyTransport(
       };
     },
     allocateShared,
-    () => isSigttouIgnoredOrBlocked(getSignals()),
+    () => snapshotChildTtySignals(getSignals()),
   );
 }
 

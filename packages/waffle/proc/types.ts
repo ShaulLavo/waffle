@@ -306,7 +306,12 @@ export const WaitFlag = {
 } as const;
 const WAIT_FLAGS_MASK = WaitFlag.UNTRACED | WaitFlag.CONTINUED;
 export function checkedWaitFlags(flags: number): number {
-  if (!Number.isInteger(flags) || (flags & ~WAIT_FLAGS_MASK) !== 0) {
+  if (
+    !Number.isInteger(flags) ||
+    flags < 0 ||
+    flags > 0xffffffff ||
+    (flags & ~WAIT_FLAGS_MASK) !== 0
+  ) {
     throw new ProcessError(ProcessErrno.INVAL, `invalid wait flags ${flags}`);
   }
   return flags;

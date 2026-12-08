@@ -15,7 +15,7 @@ import {
   initializeSpawnSignals,
   publishSignal,
   requestSignal,
-  resetImageSignals,
+  resetImageSignalsWithStop,
   setSignalDisposition,
   signalMask,
   signalPending,
@@ -290,7 +290,7 @@ test("exec keeps a handled blocked pending signal pending and blocked, with no c
   setSignalDisposition(state, 10, HANDLE, signals.interrupt);
   changeSignalMask(state, BLOCK, set(10), signals.interrupt);
   expect(requestSignal(signals, 10).action).toBe("blocked");
-  expect(resetImageSignals(state, signals.interrupt)).toBe(0);
+  expect(resetImageSignalsWithStop(state, signals.interrupt).fatal).toBe(0);
   expect(controlLoad(state, 10)).toBe(DEFAULT | SIGNAL_PENDING | SIGNAL_BLOCKED);
   expect(changeSignalMask(state, UNBLOCK, set(10)).fatal).toBe(10);
 });
@@ -300,7 +300,7 @@ test("exec keeps a blocked default SIGINT pending, and unblocking it later claim
   const state = signals.signalState;
   changeSignalMask(state, BLOCK, set(2));
   expect(requestSignal(signals, 2).action).toBe("blocked");
-  expect(resetImageSignals(state, signals.interrupt)).toBe(0);
+  expect(resetImageSignalsWithStop(state, signals.interrupt).fatal).toBe(0);
   expect(controlLoad(state, 2)).toBe(DEFAULT | SIGNAL_PENDING | SIGNAL_BLOCKED);
   expect(changeSignalMask(state, UNBLOCK, set(2)).fatal).toBe(2);
 });
@@ -311,7 +311,7 @@ test("exec keeps a blocked SIGCHLD pending, and unblocking it later discards it"
   setSignalDisposition(state, 17, HANDLE, signals.interrupt);
   changeSignalMask(state, BLOCK, set(17), signals.interrupt);
   expect(requestSignal(signals, 17).action).toBe("blocked");
-  expect(resetImageSignals(state, signals.interrupt)).toBe(0);
+  expect(resetImageSignalsWithStop(state, signals.interrupt).fatal).toBe(0);
   expect(controlLoad(state, 17)).toBe(DEFAULT | SIGNAL_PENDING | SIGNAL_BLOCKED);
   expect(blockedPendingSignals(state)).toBe(set(17));
   expect(changeSignalMask(state, UNBLOCK, set(17)).fatal).toBe(0);
@@ -324,7 +324,7 @@ test("exec of an unblocked handled pending terminating signal claims at once", (
   const state = signals.signalState;
   setSignalDisposition(state, 15, HANDLE, signals.interrupt);
   expect(requestSignal(signals, 15).action).toBe("handled");
-  expect(resetImageSignals(state, signals.interrupt)).toBe(15);
+  expect(resetImageSignalsWithStop(state, signals.interrupt).fatal).toBe(15);
   expect(controlLoad(state, 15)).toBe(DEFAULT);
 });
 

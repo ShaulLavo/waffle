@@ -1336,6 +1336,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         }
         return ok;
       },
+      cancelParked: (id: number) => raceGuest.cancelParked(id),
     };
     try {
       runOwnerTtyLaneBlocking(

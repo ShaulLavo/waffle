@@ -218,13 +218,15 @@ export function mirrorSignalDisposition(
   signal: number,
   disposition: number,
   interrupt?: ControlCells,
-): void {
+): SignalDispositionOutcome {
   checkedSignalNumber(signal);
-  if (signal === Signal.SIGKILL || signal === Signal.SIGSTOP) return;
+  if (signal === Signal.SIGKILL || signal === Signal.SIGSTOP) return "none";
   const kept = keepsPending(signal, disposition) ? SIGNAL_PENDING | SIGNAL_BLOCKED : SIGNAL_BLOCKED;
-  updateCell(state, signal, (previous) => disposition | (previous & kept));
+  const { fatal, stop } = updateCell(state, signal, (previous) => disposition | (previous & kept));
   if (interrupt && disposition !== SignalDisposition.HANDLE) releaseHint(state, signal, interrupt);
   else if (interrupt) rearmPendingSignal(state, interrupt);
+  if (fatal) return "fatal";
+  return stop ? "stop" : "none";
 }
 /** Copy all 2-bit process-wide dispositions from a parent row onto a new `processKind: "thread"` row. */
 export function copyThreadSignalDispositions(child: ControlCells, parent: ControlCells): void {
@@ -414,13 +416,6 @@ export function resetImageSignalsWithStop(
   }
   return { fatal, stop };
 }
-export function resetImageSignals(
-  state: ControlCells,
-  interrupt: ControlCells,
-  transport?: SignalTransport,
-): number {
-  return resetImageSignalsWithStop(state, interrupt, transport).fatal;
-}
 function claimExecResetOutcome(transport: SignalTransport, signal: number): void {
   const killed = controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL;
   const code = killed ? Signal.SIGKILL : signal;
@@ -502,11 +497,15 @@ export function snapshotForkExecSignals(state: ControlCells): ForkExecSignalInit
 
 /**
  * Initialize an unpublished phase-2 `FORK_EXEC` row's signal cells inside owner turn C using the
- * shared exec transition and `claimsDefaultAction` rule. Returns the lowest unblocked pending
- * terminating signal that claimed the row before publication, or `0` if none claimed.
+ * shared exec transition, `claimsDefaultAction`, and `claimsStopAction` rules. Consumes unblocked
+ * pending terminating and stop defaults, returning the lowest fatal and stop signals (or `0`).
  */
-export function initializeForkExecSignals(cells: ControlCells, init: ForkExecSignalInit): number {
-  let terminating = 0;
+export function initializeForkExecSignals(
+  cells: ControlCells,
+  init: ForkExecSignalInit,
+): { readonly fatal: number; readonly stop: number } {
+  let fatal = 0;
+  let stop = 0;
   for (let signal = 1; signal <= 64; signal++) {
     if (!signalCell(signal) || signal === Signal.SIGKILL) continue;
     const bit = signalBit(signal);
@@ -516,12 +515,14 @@ export function initializeForkExecSignals(cells: ControlCells, init: ForkExecSig
       signal !== Signal.SIGSTOP && (init.signalMask & bit) !== 0n ? SIGNAL_BLOCKED : 0;
     const pending = (init.signalPending & bit) !== 0n ? SIGNAL_PENDING : 0;
     const updated = execTransitionUpdatedCell(signal, disp | blocked | pending);
-    const fatal = claimsDefaultAction(signal, updated);
-    const next = fatal ? updated & ~SIGNAL_PENDING : updated;
+    const isFatal = claimsDefaultAction(signal, updated);
+    const isStop = !isFatal && claimsStopAction(signal, updated);
+    const next = isFatal || isStop ? updated & ~SIGNAL_PENDING : updated;
     if (next !== 0) controlStore(cells, signal, next);
-    if (fatal && terminating === 0) terminating = signal;
+    if (isFatal && fatal === 0) fatal = signal;
+    if (isStop && stop === 0) stop = signal;
   }
-  return terminating;
+  return { fatal, stop };
 }
 
 /**

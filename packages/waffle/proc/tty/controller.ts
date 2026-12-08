@@ -22,6 +22,10 @@ import {
   MAX_PTYS,
   MAX_TTY_GENERATION,
   TERMIOS_BYTES,
+  TTY_FORK_CHILD_SIGTTIN_ERRNO,
+  TTY_FORK_CHILD_SIGTTOU_ERRNO,
+  TTY_JOB_CONTROL_RETRY,
+  TTY_JOB_CONTROL_RETRY_ERRNO,
   TTY_OPEN_FLAGS_MASK,
   TtyFlowAction,
   TtyFlushSelector,
@@ -44,8 +48,14 @@ export interface TtyCaller {
   readonly groups?: readonly number[];
   /** True while executing inside a Phase 1 fork child sharing the parent's image/lane. */
   readonly forkChild?: true;
-  /** Child-mode request snapshot of whether `SIGTTOU` is ignored or blocked in the active child. */
+  /** Child-mode request snapshot of `SIGTTIN` ignored/blocked state in the active child. */
+  readonly forkChildSigttinSuppressed?: boolean;
+  /** Child-mode request snapshot of `SIGTTIN` unblocked-handled state in the active child. */
+  readonly forkChildSigttinHandled?: boolean;
+  /** Child-mode request snapshot of `SIGTTOU` ignored/blocked state in the active child. */
   readonly forkChildSigttouSuppressed?: boolean;
+  /** Child-mode request snapshot of `SIGTTOU` unblocked-handled state in the active child. */
+  readonly forkChildSigttouHandled?: boolean;
 }
 
 export interface TtyEndpointDescriptor {
@@ -60,9 +70,7 @@ export interface TtyTransferRecord extends TtyEndpointDescriptor {
   readonly transferId: number;
 }
 
-/** Internal lane reply code telling guest TTY lane to park for job stop and retry on SIGCONT. */
-const TTY_JOB_CONTROL_RETRY_ERRNO = 1024;
-export const TTY_JOB_CONTROL_RETRY = -TTY_JOB_CONTROL_RETRY_ERRNO;
+export { TTY_JOB_CONTROL_RETRY };
 
 interface TtyGroupSignalOutcome {
   readonly callerStopped: boolean;
@@ -642,6 +650,13 @@ export class TtyController {
     return sids;
   }
 
+  /** Logical PIDs currently tracked by controlling-terminal attachment or stopped-waiter state. */
+  trackedLogicalPids(): number[] {
+    const pids = new Set<number>(this.processCtty.keys());
+    for (const pid of this.stoppedTtyWaiters.keys()) pids.add(pid);
+    return Array.from(pids);
+  }
+
   /** Image keys currently parked on any PTY waiter for `logicalPid`. */
   parkedImageKeysForLogical(logicalPid: number): number[] {
     const keys: number[] = [];
@@ -1195,6 +1210,12 @@ export class TtyController {
     ) {
       throw fail(EIO, "background process group read from controlling terminal");
     }
+    if (caller.forkChild) {
+      if (caller.forkChildSigttinHandled) {
+        throw fail(TTY_FORK_CHILD_SIGTTIN_ERRNO, "fork child caught SIGTTIN");
+      }
+      throw fail(EIO, "fork child cannot stop on background SIGTTIN");
+    }
     const outcome = this.host.signalGroup(caller.sid, caller.pgid, Signal.SIGTTIN, caller);
     if (outcome?.callerHandled) {
       throw fail(EINTR, "background process group caught SIGTTIN");
@@ -1223,6 +1244,12 @@ export class TtyController {
     if (this.host.isSigttouIgnoredOrBlocked(caller)) return;
     if (this.host.isOrphanedProcessGroup?.(caller.sid, caller.pgid)) {
       throw fail(EIO, `orphaned background process group ${context}`);
+    }
+    if (caller.forkChild) {
+      if (caller.forkChildSigttouHandled) {
+        throw fail(TTY_FORK_CHILD_SIGTTOU_ERRNO, "fork child caught SIGTTOU");
+      }
+      throw fail(EIO, `fork child cannot stop on background ${context}`);
     }
     const outcome = this.host.signalGroup(caller.sid, caller.pgid, Signal.SIGTTOU, caller);
     if (outcome?.callerHandled) {
@@ -1298,14 +1325,17 @@ export class TtyController {
     return progressed;
   }
 
+  private recordStoppedIfCancelled(waiter: TtyWaiter): void {
+    if (waiter.settled || waiter.imageKey === HOST_TTY_IMAGE_KEY) return;
+    const current = this.resolveWaiterCaller(waiter);
+    if (current && this.host.isCallerStopped?.(current)) {
+      this.recordStoppedTtyWaiter(current.logicalPid, current.imageKey);
+    }
+  }
+
   private stepWaiter(pair: TtyPair, waiter: TtyWaiter): "removed" | "waiting" {
     if (waiter.settled || waiter.park.isCancelled?.() === true) {
-      if (!waiter.settled && waiter.imageKey !== HOST_TTY_IMAGE_KEY) {
-        const current = this.resolveWaiterCaller(waiter);
-        if (current && this.host.isCallerStopped?.(current)) {
-          this.recordStoppedTtyWaiter(current.logicalPid, current.imageKey);
-        }
-      }
+      this.recordStoppedIfCancelled(waiter);
       this.clearWaiterTimer(waiter);
       waiter.settled = true;
       return "removed";
@@ -1323,7 +1353,10 @@ export class TtyController {
     if (!current.forkChild || !waiter.caller.forkChild) return current;
     return {
       ...current,
+      forkChildSigttinSuppressed: waiter.caller.forkChildSigttinSuppressed === true,
+      forkChildSigttinHandled: waiter.caller.forkChildSigttinHandled === true,
       forkChildSigttouSuppressed: waiter.caller.forkChildSigttouSuppressed === true,
+      forkChildSigttouHandled: waiter.caller.forkChildSigttouHandled === true,
     };
   }
 

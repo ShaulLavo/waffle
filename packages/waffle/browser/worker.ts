@@ -1423,6 +1423,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         threadMember: isThreadMember,
         createPipe: () => runtimeProcess!.createPipe(),
         wait,
+        waitFatal: (ms, word, expected) => {
+          checkFatal();
+          controlWait(word, 0, expected, ms);
+          checkFatal();
+        },
       });
       installProcessImports(processImports, process.imports, checkActive, observedPoll);
       wasi.setTtyDeviceOpener(createWorkerTtyDeviceOpener(runtimeProcess, checkActive));

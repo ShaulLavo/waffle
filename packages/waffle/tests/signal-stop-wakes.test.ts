@@ -144,12 +144,15 @@ describe("JobStopController, sliceWorkerSleep, PipeEndpoint, and ProcessABI.poll
     expect(Atomics.load(doorbell, 0)).toBe(1);
     expect(fatalCalls).toBeGreaterThanOrEqual(1);
 
-    // Native futex wait enter sets JOB_STOP_ACK_FUTEX (-1) and rings doorbell if stop is active!
-    controlStore(jobStop, 0, encodeJobStop(Signal.SIGSTOP, 8));
-    controller.onFutexWaitEnter();
+    // Native futex wait enter publishes JOB_STOP_ACK_FUTEX (-1) when running, and aborts entry
+    // (returning false + clearing ack) if a stop raced before native Atomics.wait!
+    expect(controller.onFutexWaitEnter()).toBe(true);
     expect(controlLoad(jobStopAck, 0)).toBe(JOB_STOP_ACK_FUTEX);
-    expect(Atomics.load(doorbell, 0)).toBe(2);
     controller.onFutexWaitExit();
+    expect(controlLoad(jobStopAck, 0)).toBe(0);
+
+    controlStore(jobStop, 0, encodeJobStop(Signal.SIGSTOP, 8));
+    expect(controller.onFutexWaitEnter()).toBe(false);
     expect(controlLoad(jobStopAck, 0)).toBe(0);
   });
 
@@ -239,52 +242,159 @@ describe("JobStopController, sliceWorkerSleep, PipeEndpoint, and ProcessABI.poll
 });
 
 describe("Real Worker CPU-bound loop stop/continue and runtime.dispose() of a stopped worker", () => {
-  test("CPU-bound Wasm loop parks on SIGSTOP (zero progress while stopped), resumes on SIGCONT, and runtime.dispose() tears down a stopped worker cleanly", async () => {
-    // Child writes "S" to stdout, then spins in a tight loop checking a shared file or pipe
-    // until a byte arrives on stdin (fd 0), demonstrating interrupt-rewritten Wasm loop parking!
+  test("CPU-bound Wasm loop stops on acknowledged SIGSTOP with zero progress, resumes on SIGCONT, and disposes cleanly from a second acknowledged stop", async () => {
+    // Child runs a pure CPU-bound Wasm loop (20,000 iterations per tick) and emits "." to stdout
+    // on each tick so the parent can observe live progress before/during/after SIGSTOP/SIGCONT.
     const loopWat = `
       (module
         (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
         (memory (export "memory") 1)
-        (data (i32.const 16) "S")
+        (data (i32.const 16) ".")
         (func (export "_start")
           (local $i i32)
-          ;; Signal host we entered _start.
-          (i32.store (i32.const 0) (i32.const 16))
-          (i32.store (i32.const 4) (i32.const 1))
-          (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
-          ;; Pure CPU-bound Wasm loop (interrupt-rewritten with __waffle_fatal!).
-          (loop $spin
-            (local.set $i (i32.add (local.get $i) (i32.const 1)))
-            (br $spin)
+          (loop $outer
+            (i32.store (i32.const 0) (i32.const 16))
+            (i32.store (i32.const 4) (i32.const 1))
+            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+            (local.set $i (i32.const 0))
+            (loop $spin
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $spin (i32.lt_u (local.get $i) (i32.const 20000)))
+            )
+            (br $outer)
           )
         )
       )
     `;
-    const loopBytes = await compileWat("cpu-loop.wat", loopWat);
+    const spawnJson = JSON.stringify({
+      executable: "/bin/loop",
+      argv: ["/bin/loop"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      pgroup: 0,
+      fds: [{ parent: 11, child: 1 }],
+    });
+    const escapedJson = Array.from(
+      new TextEncoder().encode(spawnJson),
+      (b) => "\\" + b.toString(16).padStart(2, "0"),
+    ).join("");
+    const parentWat = `
+      (module
+        (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+        (import "runtime_proc" "pipe" (func $pipe (param i32) (result i32)))
+        (import "runtime_proc" "fd_dup" (func $fd_dup (param i32 i32 i32) (result i32)))
+        (import "runtime_proc" "read" (func $nb_read (param i32 i32 i32) (result i32)))
+        (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
+        (import "runtime_proc" "kill" (func $kill (param i32 i32) (result i32)))
+        (import "runtime_proc" "wait_pid" (func $wait_pid (param i32 i32 i32) (result i32)))
+        (import "runtime_proc" "poll" (func $poll (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 512) "${escapedJson}")
+        (data (i32.const 16) "P")
+        (func $fail (param $code i32)
+          (call $proc_exit (local.get $code))
+        )
+        (func (export "_start")
+          (local $child i32)
+          (local $pr i32)
+          (local $pw i32)
+          (if (call $pipe (i32.const 100)) (then (call $fail (i32.const 10))))
+          (local.set $pr (i32.load (i32.const 100)))
+          (local.set $pw (i32.load (i32.const 104)))
+          (if (i32.lt_s (call $fd_dup (local.get $pr) (i32.const 10) (i32.const 2)) (i32.const 0)) (then (call $fail (i32.const 11))))
+          (if (i32.lt_s (call $fd_dup (local.get $pw) (i32.const 11) (i32.const 2)) (i32.const 0)) (then (call $fail (i32.const 12))))
+
+          (local.set $child (call $spawn (i32.const 512) (i32.const ${spawnJson.length})))
+          (if (i32.le_s (local.get $child) (i32.const 0)) (then (call $fail (i32.const 13))))
+
+          ;; Wait for first tick "." proving the child CPU loop is actively running.
+          (i32.store (i32.const 0) (i32.const 32))
+          (i32.store (i32.const 4) (i32.const 1))
+          (if (call $fd_read (i32.const 10) (i32.const 0) (i32.const 1) (i32.const 8)) (then (call $fail (i32.const 14))))
+
+          ;; 1. SIGSTOP -> wait for acknowledged WUNTRACED via poll(8) + wait_pid(WUNTRACED).
+          (if (call $kill (local.get $child) (i32.const 19)) (then (call $fail (i32.const 15))))
+          (i32.store (i32.const 200) (i32.const 8))
+          (i32.store (i32.const 204) (local.get $child))
+          (i64.store (i32.const 208) (i64.const 1))
+          (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 16))))
+          (if (call $wait_pid (local.get $child) (i32.const 2) (i32.const 300)) (then (call $fail (i32.const 17))))
+          (if (i32.ne (i32.load (i32.const 300)) (i32.const 3)) (then (call $fail (i32.const 18))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 19)) (then (call $fail (i32.const 19))))
+
+          ;; Drain any ticks emitted before SIGSTOP parked the child.
+          (loop $drain
+            (br_if $drain (i32.gt_s (call $nb_read (i32.const 10) (i32.const 64) (i32.const 32)) (i32.const 0)))
+          )
+
+          ;; Verify ZERO progress while stopped: 30ms poll on pipe reader must time out (0 events).
+          (i32.store (i32.const 200) (i32.const 0))
+          (i32.store (i32.const 204) (i32.const 10))
+          (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const 30) (i32.const 256)) (i32.const 0)) (then (call $fail (i32.const 20))))
+
+          ;; 2. SIGCONT -> wait for WCONTINUED and prove the CPU loop produces fresh ticks!
+          (if (call $kill (local.get $child) (i32.const 18)) (then (call $fail (i32.const 21))))
+          (i32.store (i32.const 200) (i32.const 9))
+          (i32.store (i32.const 204) (local.get $child))
+          (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 22))))
+          (if (call $wait_pid (local.get $child) (i32.const 8) (i32.const 300)) (then (call $fail (i32.const 23))))
+          (if (i32.ne (i32.load (i32.const 300)) (i32.const 4)) (then (call $fail (i32.const 24))))
+
+          (i32.store (i32.const 0) (i32.const 32))
+          (i32.store (i32.const 4) (i32.const 1))
+          (if (call $fd_read (i32.const 10) (i32.const 0) (i32.const 1) (i32.const 8)) (then (call $fail (i32.const 25))))
+
+          ;; 3. Second SIGSTOP -> wait for second acknowledged WUNTRACED, then tell host "P" to test dispose().
+          (if (call $kill (local.get $child) (i32.const 19)) (then (call $fail (i32.const 26))))
+          (i32.store (i32.const 200) (i32.const 8))
+          (i32.store (i32.const 204) (local.get $child))
+          (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 27))))
+          (if (call $wait_pid (local.get $child) (i32.const 2) (i32.const 300)) (then (call $fail (i32.const 28))))
+
+          (i32.store (i32.const 0) (i32.const 16))
+          (i32.store (i32.const 4) (i32.const 1))
+          (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+          ;; Block until host disposes the runtime while child is stopped.
+          (i32.store (i32.const 200) (i32.const 2))
+          (i32.store (i32.const 204) (local.get $child))
+          (drop (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)))
+          (call $proc_exit (i32.const 0))
+        )
+      )
+    `;
+    const [loopBytes, parentBytes] = await Promise.all([
+      compileWat("cpu-loop.wat", loopWat),
+      compileWat("cpu-parent.wat", parentWat),
+    ]);
 
     const runtime = createStopRuntime();
     cleanup.push(() => runtime.dispose());
 
     await runtime.filesystem.writeFile("/bin/loop", loopBytes, { mode: 0o755 });
+    await runtime.filesystem.writeFile("/bin/parent", parentBytes, { mode: 0o755 });
     runtime.registerProgram("/bin/loop", { adapter: "preview1", source: loopBytes });
+    runtime.registerProgram("/bin/parent", { adapter: "preview1", source: parentBytes });
 
-    // Start the CPU-bound worker via runtime.spawn, wait for its "S" byte, then SIGSTOP it!
-    const started = Promise.withResolvers<string>();
-    const handle = await runtime.spawn("/bin/loop", [], {
+    const parkedSecond = Promise.withResolvers<string>();
+    const handle = await runtime.spawn("/bin/parent", [], {
       stdout: {
         onChunk: (chunk) => {
-          started.resolve(new TextDecoder().decode(chunk));
+          parkedSecond.resolve(new TextDecoder().decode(chunk));
         },
       },
     });
-    expect(await started.promise).toBe("S");
+    // Wait until parent confirmed: stop #1 -> 0 progress -> SIGCONT -> resumed ticks -> stop #2!
+    const ready = await Promise.race([
+      parkedSecond.promise,
+      handle.result.then((r) => {
+        throw new Error(`parent exited early with ${JSON.stringify(r)}`);
+      }),
+    ]);
+    expect(ready).toBe("P");
 
-    // Send SIGSTOP to the spinning Wasm loop!
-    await handle.signal(Signal.SIGSTOP);
-    // Give the rewritten loop a moment to park, then verify runtime.dispose() tears down a stopped worker cleanly without hanging!
-    await Bun.sleep(20);
     const doneOutcome = handle.result.catch((error: unknown) => error);
     await runtime.dispose();
     expect(await doneOutcome).toBeDefined();

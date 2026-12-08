@@ -56,6 +56,7 @@ import {
   type OwnerLaneTurns,
 } from "./owner/client-lane.js";
 import {
+  encodeOwnerDefaultStop,
   encodeOwnerKillGroup,
   encodeOwnerKillJob,
   encodeOwnerKillPid,
@@ -1355,7 +1356,7 @@ export class WorkerProcessClient {
       ) {
         if (!this.options.processOwner)
           throw new ProcessError(ProcessErrno.NOTSUP, "stop signals require a process owner");
-        this.runOwnerBlocking(encodeOwnerKillPid(pid, signal), "signal refused");
+        this.runOwnerBlocking(encodeOwnerDefaultStop(signal), "signal refused");
         return;
       }
     }

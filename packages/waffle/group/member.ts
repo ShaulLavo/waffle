@@ -63,8 +63,8 @@ export interface GroupMemberHooks {
   checkActive(): void;
   /** Fatal/revocation-only check (never parks for job stop); used in in-flight reply loops. */
   checkFatal?(): void;
-  /** Published immediately before entering a blocking native futex wait (after WAIT_CLOSED check). */
-  onWaitEnter?(): void;
+  /** Published immediately before entering a blocking native futex wait; returns false if a stop raced entry. */
+  onWaitEnter?(): boolean | void;
   /** Withdrawn first in finally before clearing WAIT_EPOCH and checking active/stop state. */
   onWaitExit?(): void;
   /** Wakes every poller of this member's process directory after a watch is hit. */
@@ -273,20 +273,24 @@ export function createGroupMember(
     throw new ProcessError(GroupErrno.SRCH, "memory group member stopped");
   };
   const wait = (addr: number, width: 4 | 8, expected: number | bigint, ns: bigint): number => {
-    hooks.checkActive();
     addr >>>= 0;
     if (!inBounds(addr, width)) return -GroupErrno.INVAL;
-    atomicsStore(reply, WAIT_ADDR, addr);
-    atomicsStore(reply, WAIT_WIDTH, width);
-    atomicsStore(reply, WAIT_EPOCH, (epoch = (epoch + 1) | 0));
-    let result: string;
-    try {
-      if (atomicsLoad(reply, WAIT_CLOSED) !== 0) stopped();
-      hooks.onWaitEnter?.();
-      result = nativeWait(addr, width, expected, ns);
-    } finally {
-      hooks.onWaitExit?.();
+    let result = "";
+    for (;;) {
+      hooks.checkActive();
+      atomicsStore(reply, WAIT_ADDR, addr);
+      atomicsStore(reply, WAIT_WIDTH, width);
       atomicsStore(reply, WAIT_EPOCH, (epoch = (epoch + 1) | 0));
+      let entered = true;
+      try {
+        if (atomicsLoad(reply, WAIT_CLOSED) !== 0) stopped();
+        if (hooks.onWaitEnter?.() === false) entered = false;
+        else result = nativeWait(addr, width, expected, ns);
+      } finally {
+        hooks.onWaitExit?.();
+        atomicsStore(reply, WAIT_EPOCH, (epoch = (epoch + 1) | 0));
+      }
+      if (entered) break;
     }
     if (atomicsLoad(reply, WAIT_CLOSED) !== 0) stopped();
     hooks.checkActive();

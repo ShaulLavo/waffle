@@ -255,10 +255,6 @@ export class OwnerRequestLane {
     ringOwnerDoorbell(this.doorbell);
     return true;
   }
-  /** Bump the owner's doorbell without touching the lane (e.g. after publishing jobStopAck). */
-  ring(): void {
-    ringOwnerDoorbell(this.doorbell);
-  }
 }
 
 /** A copied request body, or the errno that refuses it before any decode. */

@@ -547,6 +547,16 @@ export function ttyIoctlInputLength(req: number): number {
   return 0;
 }
 
+export const TTY_JOB_CONTROL_RETRY_ERRNO = 1024;
+/** Negative owner-lane reply code returned when a background TTY op stopped its caller. */
+export const TTY_JOB_CONTROL_RETRY = -TTY_JOB_CONTROL_RETRY_ERRNO;
+export const TTY_FORK_CHILD_SIGTTIN_ERRNO = 1025;
+/** Negative owner-lane reply code asking a Phase 1 fork child to dispatch its local SIGTTIN handler. */
+export const TTY_FORK_CHILD_SIGTTIN = -TTY_FORK_CHILD_SIGTTIN_ERRNO;
+export const TTY_FORK_CHILD_SIGTTOU_ERRNO = 1026;
+/** Negative owner-lane reply code asking a Phase 1 fork child to dispatch its local SIGTTOU handler. */
+export const TTY_FORK_CHILD_SIGTTOU = -TTY_FORK_CHILD_SIGTTOU_ERRNO;
+
 export function isTtyIntArgIoctl(req: number): boolean {
   return (
     req === TtyIoctl.TIOCSCTTY ||

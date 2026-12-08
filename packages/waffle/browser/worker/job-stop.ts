@@ -26,7 +26,8 @@ export interface JobStopController {
   ): void;
   clear(): void;
   parkWhileStopped(): void;
-  onFutexWaitEnter(): void;
+  /** Publishes futex sentinel and rechecks stop; returns false if a stop raced entry. */
+  onFutexWaitEnter(): boolean;
   onFutexWaitExit(): void;
 }
 
@@ -34,6 +35,36 @@ function ringDoorbell(doorbell: Int32Array | undefined): void {
   if (!doorbell) return;
   atomicsAdd(doorbell, 0, 1);
   atomicsNotify(doorbell, 0);
+}
+
+function ackStopToken(
+  jobStopAck: ControlCells,
+  token: number,
+  doorbell: Int32Array | undefined,
+): void {
+  if (controlLoad(jobStopAck, 0) === token) return;
+  controlStore(jobStopAck, 0, token);
+  ringDoorbell(doorbell);
+}
+
+function stepStopPark(
+  jobStop: ControlCells,
+  jobStopAck: ControlCells,
+  directoryWake: Int32Array | undefined,
+  doorbell: Int32Array | undefined,
+  checkFatal: () => void,
+  word: number,
+): number {
+  const token = jobStopToken(word);
+  const wakeSeq = directoryWake ? atomicsLoad(directoryWake, 0) : 0;
+  ackStopToken(jobStopAck, token, doorbell);
+  checkFatal();
+  const latest = controlLoad(jobStop, 0);
+  if (latest === 0 || latest !== word) return latest;
+  if (directoryWake) atomicsWait(directoryWake, 0, wakeSeq);
+  else controlWait(jobStop, 0, word, 10);
+  checkFatal();
+  return controlLoad(jobStop, 0);
 }
 
 function parkOneStopCycle(
@@ -46,25 +77,8 @@ function parkOneStopCycle(
   let word = controlLoad(jobStop, 0);
   if (word === 0) return;
   try {
-    for (;;) {
-      const token = jobStopToken(word);
-      const wakeSeq = directoryWake ? atomicsLoad(directoryWake, 0) : 0;
-      if (controlLoad(jobStopAck, 0) !== token) {
-        controlStore(jobStopAck, 0, token);
-        ringDoorbell(doorbell);
-      }
-      checkFatal();
-      const latest = controlLoad(jobStop, 0);
-      if (latest === 0) break;
-      if (latest !== word) {
-        word = latest;
-        continue;
-      }
-      if (directoryWake) atomicsWait(directoryWake, 0, wakeSeq);
-      else controlWait(jobStop, 0, word, 10);
-      checkFatal();
-      word = controlLoad(jobStop, 0);
-      if (word === 0) break;
+    while (word !== 0) {
+      word = stepStopPark(jobStop, jobStopAck, directoryWake, doorbell, checkFatal, word);
     }
   } finally {
     controlStore(jobStopAck, 0, 0);
@@ -103,9 +117,11 @@ export function createJobStopController(
       }
     },
     onFutexWaitEnter() {
-      if (!state.jobStopAck) return;
+      if (!state.jobStop || !state.jobStopAck) return true;
       controlStore(state.jobStopAck, 0, JOB_STOP_ACK_FUTEX);
-      if (state.jobStop && controlLoad(state.jobStop, 0) !== 0) ringDoorbell(doorbell);
+      if (controlLoad(state.jobStop, 0) === 0) return true;
+      controlStore(state.jobStopAck, 0, 0);
+      return false;
     },
     onFutexWaitExit() {
       if (state.jobStopAck) controlStore(state.jobStopAck, 0, 0);

@@ -200,6 +200,8 @@ export interface ProcessABIOptions {
   wake?: Int32Array;
   /** Synchronous wait hook, primarily for embedders and deterministic tests. poll and blocking wait_job call it. */
   wait?(milliseconds: number, word: ControlCells, expected: number): void;
+  /** Fatal-only wait hook (never parks on job stop); used while waiting for committed exec replacement. */
+  waitFatal?(milliseconds: number, word: ControlCells, expected: number): void;
   now?(): number;
   /** Poll kind 7: a memory group FUTEX watch by id. Undefined for an unknown watch. */
   futexReady?(id: number): boolean | undefined;
@@ -747,9 +749,11 @@ export class ProcessABI {
       if (result) {
         this.signalView.spawnDiagnostic = result.diagnostic;
         if (result.result === 0) throw new ProcessReplaced("process image replaced");
+        this.afterJobControlAction();
         return result.result;
       }
-      if (this.options.wait) this.options.wait(Infinity, wake, sequence);
+      const execWait = this.options.waitFatal ?? this.options.wait;
+      if (execWait) execWait(Infinity, wake, sequence);
       else controlWait(wake, 0, sequence);
       this.checkFatal();
     }
@@ -1144,6 +1148,7 @@ export class ProcessABI {
       )
         return -ProcessErrno.INVAL;
       if (!this.childMode && isJobControlSignal(signal)) return this.jobControlSignal(signal, mode);
+      if (this.childMode && mode === 3 && signal === Signal.SIGSTOP) return -ProcessErrno.NOTSUP;
       if (mode === 3) {
         const localScope =
           this.signalView.onTerminalSignal === undefined &&
@@ -1237,6 +1242,7 @@ export class ProcessABI {
     checkedSignalNumber(signal);
     if (this.signalView.onTerminalSignal !== undefined) {
       this.checkFatal();
+      if (stopsByDefault(signal)) return -ProcessErrno.NOTSUP;
       if (signal !== Signal.SIGKILL && !defaultSignalTerminates(signal)) return 0;
       return this.signalView.onTerminalSignal(signal);
     }

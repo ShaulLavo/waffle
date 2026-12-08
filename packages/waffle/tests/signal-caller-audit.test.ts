@@ -144,6 +144,12 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "self-delivery-or-fallback",
   },
   {
+    file: "proc/tty/client.ts",
+    callee: "publishSignal",
+    enclosure: "runOwnerTtyLaneBlocking",
+    category: "self-delivery-or-fallback",
+  },
+  {
     file: "proc/abi.ts",
     callee: "requestSignal",
     enclosure: "jobControlSignal",

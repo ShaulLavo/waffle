@@ -80,6 +80,7 @@ import {
   isOrphanedProcessGroupLive,
   reconcilePendingLogicalStops,
   removeLogicalMember,
+  serveGuestDefaultStop,
   serveGuestSignalDisposition,
   serveGuestSignalMask,
 } from "./stop.js";
@@ -443,7 +444,9 @@ export class ProcessOwnerService {
           hasLiveGroupInSession: (sessionId, pgid) =>
             hasLiveSessionGroup(message.directory, sessionId, pgid),
           isSigttinIgnoredOrBlocked: (caller) =>
-            this.isCallerSignalIgnoredOrBlocked(caller, Signal.SIGTTIN),
+            caller.forkChild
+              ? caller.forkChildSigttinSuppressed === true
+              : this.isCallerSignalIgnoredOrBlocked(caller, Signal.SIGTTIN),
           isSigttouIgnoredOrBlocked: (caller) =>
             caller.forkChild
               ? caller.forkChildSigttouSuppressed === true
@@ -534,18 +537,10 @@ export class ProcessOwnerService {
       case "tty-release-transfer":
         this.roots.get(message.root)?.ttys.releaseTransfer(message.transferId);
         return;
-      case "tty-session-leader-exit": {
-        const root = this.roots.get(message.root);
-        if (!root) return;
-        const detached = root.ttys.onSessionLeaderExit(message.sessionId);
-        this.reconcileRootLifecycles(root, detached);
-        return;
-      }
+      case "tty-session-leader-exit":
       case "tty-process-exit": {
         const root = this.roots.get(message.root);
-        if (!root) return;
-        root.ttys.onProcessExit(message.logicalPid);
-        this.reconcileRootLifecycles(root);
+        if (root) this.reconcileRootLifecycles(root);
         return;
       }
       case "host-tty-open":
@@ -663,15 +658,8 @@ export class ProcessOwnerService {
     }
   }
 
-  private reconcileRootLifecycles(
-    root: OwnerRoot,
-    preDetached?: { readonly sid: number; readonly pgid: number },
-  ): void {
-    reconcileOwnerGroupLifecycles(
-      root,
-      (outcome) => this.postSignalNotice(root.key, outcome),
-      preDetached,
-    );
+  private reconcileRootLifecycles(root: OwnerRoot): void {
+    reconcileOwnerGroupLifecycles(root, (outcome) => this.postSignalNotice(root.key, outcome));
   }
 
   private resolveLiveImageRow(imageKey: number): ReturnType<typeof directoryState> | undefined {
@@ -696,6 +684,7 @@ export class ProcessOwnerService {
   }
 
   private isCallerSignalPending(caller: TtyCaller): boolean {
+    if (caller.forkChild) return false;
     const row = this.resolveLiveImageRow(caller.imageKey);
     if (!row) return false;
     try {
@@ -1085,16 +1074,7 @@ export class ProcessOwnerService {
   }
 
   private notifyTtyExitIfTerminal(image: OwnerImage): void {
-    try {
-      const state = directoryState(image.handle);
-      if (!readOutcome(state.signals.outcome)) return;
-      if (state.processKind !== "thread") {
-        image.root.ttys.onProcessExit(state.processIdentity.pid);
-      }
-      this.reconcileRootLifecycles(image.root);
-    } catch {
-      /* Process already collected; exit cleanup already ran or root is retiring. */
-    }
+    this.reconcileRootLifecycles(image.root);
   }
 
   private async imageRequest(image: OwnerImage, copy: OwnerRequestCopy): Promise<void> {
@@ -1143,7 +1123,9 @@ export class ProcessOwnerService {
           break;
         case OwnerRequestKind.SIGNAL_DISPOSITION:
           emitRefused = false;
-          result = await this.claimedSignalDisposition(image, frame.signal, frame.mode);
+          result = await this.claimedStopControl(image, (preSwept) =>
+            serveGuestSignalDisposition(image, frame.signal, frame.mode, preSwept),
+          );
           break;
         case OwnerRequestKind.SIGNAL_MASK: {
           emitRefused = false;
@@ -1152,6 +1134,12 @@ export class ProcessOwnerService {
           replyPayload = encodeSignalMaskReply(outcome.previous);
           break;
         }
+        case OwnerRequestKind.DEFAULT_STOP:
+          emitRefused = false;
+          result = await this.claimedStopControl(image, (preSwept) =>
+            serveGuestDefaultStop(image, frame.signal, preSwept),
+          );
+          break;
         case OwnerRequestKind.TTY_OPENPT: {
           emitRefused = false;
           isTtyOp = true;
@@ -1203,7 +1191,10 @@ export class ProcessOwnerService {
           emitRefused = false;
           isTtyOp = true;
           const op = image.root.ttys.read(
-            this.ttyCallerOf(image),
+            this.ttyCallerOf(image, {
+              sigttinSuppressed: frame.sigttinSuppressed,
+              sigttinHandled: frame.sigttinHandled,
+            }),
             frame.endpointId,
             frame.maxBytes,
             frame.nonBlock,
@@ -1218,7 +1209,10 @@ export class ProcessOwnerService {
           emitRefused = false;
           isTtyOp = true;
           const op = image.root.ttys.write(
-            this.ttyCallerOf(image, frame.sigttouSuppressed),
+            this.ttyCallerOf(image, {
+              sigttouSuppressed: frame.sigttouSuppressed,
+              sigttouHandled: frame.sigttouHandled,
+            }),
             frame.endpointId,
             frame.bytes,
             frame.nonBlock,
@@ -1232,7 +1226,10 @@ export class ProcessOwnerService {
           emitRefused = false;
           isTtyOp = true;
           const op = image.root.ttys.ioctl(
-            this.ttyCallerOf(image, frame.sigttouSuppressed),
+            this.ttyCallerOf(image, {
+              sigttouSuppressed: frame.sigttouSuppressed,
+              sigttouHandled: frame.sigttouHandled,
+            }),
             frame.endpointId,
             frame.request,
             frame.argInt,
@@ -1348,7 +1345,15 @@ export class ProcessOwnerService {
     else holds.delete(endpointId);
   }
 
-  private ttyCallerOf(image: OwnerImage, forkChildSigttouSuppressed = false): TtyCaller {
+  private ttyCallerOf(
+    image: OwnerImage,
+    childSignals?: {
+      readonly sigttinSuppressed?: boolean;
+      readonly sigttinHandled?: boolean;
+      readonly sigttouSuppressed?: boolean;
+      readonly sigttouHandled?: boolean;
+    },
+  ): TtyCaller {
     if (!this.isImageCurrent(image))
       throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
     const member = readOwnerCallerMembership(image.handle);
@@ -1364,7 +1369,15 @@ export class ProcessOwnerService {
       uid: image.caller.uid,
       gid: image.caller.gid,
       groups: image.caller.groups,
-      ...(forkChild ? { forkChild: true as const, forkChildSigttouSuppressed } : {}),
+      ...(forkChild
+        ? {
+            forkChild: true as const,
+            forkChildSigttinSuppressed: childSignals?.sigttinSuppressed === true,
+            forkChildSigttinHandled: childSignals?.sigttinHandled === true,
+            forkChildSigttouSuppressed: childSignals?.sigttouSuppressed === true,
+            forkChildSigttouHandled: childSignals?.sigttouHandled === true,
+          }
+        : {}),
     };
   }
 
@@ -1403,13 +1416,16 @@ export class ProcessOwnerService {
     return outcome.result;
   }
 
-  private async claimedSignalDisposition(
+  private async claimedStopControl(
     image: OwnerImage,
-    signal: number,
-    mode: number,
+    run: (preSwept: readonly number[]) => {
+      readonly result: number;
+      readonly fatalPids: readonly number[];
+      readonly fatalSignal: number;
+    },
   ): Promise<number> {
     const preSwept = checkSignalCaller(image);
-    const outcome = serveGuestSignalDisposition(image, signal, mode, preSwept);
+    const outcome = run(preSwept);
     if (outcome.fatalPids.length > 0) {
       await this.claimedSignal(image, () => ({
         pids: outcome.fatalPids,

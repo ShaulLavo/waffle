@@ -3,6 +3,7 @@
 // and run by tests/tty-libc.test.ts through the real runtime, broker, and Workers.
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pty.h>
 #include <signal.h>
 #include <spawn.h>
@@ -210,7 +211,7 @@ static int role_caught_eintr(void) {
 
   if (write_byte(5, 'C') != 0)
     return 43;
-  // Next read should see the byte parent writes after confirming zero-byte consumption.
+  // Next read must receive the "ok!\n" bytes that were already buffered before SIGCONT interrupted read(0).
   ssize_t r2 = read(0, buf, sizeof buf);
   if (r2 != 4 || memcmp(buf, "ok!\n", 4) != 0)
     return 44;
@@ -407,19 +408,22 @@ int main(int argc, char **argv) {
     CHECK(tcsetpgrp(slave, child) == 0);
     CHECK(write_byte(p2c[1], 'S') == 0);
     CHECK(read_byte(c2p[0], &step) == 0 && step == 'W');
+    // Allow child to enter blocking read(0) before stopping it.
+    poll(NULL, 0, 20);
 
-    // Stop foreground child (blocked in read) with SIGSTOP, then continue with SIGCONT ->
-    // caught SIGCONT handler runs and read returns EINTR without consuming bytes.
+    // Stop foreground child (parked in read) with SIGSTOP, buffer ready input WHILE stopped,
+    // then continue with SIGCONT -> caught SIGCONT handler runs, read returns EINTR without
+    // consuming the already-buffered bytes, and child's next read consumes "ok!\n" intact.
     CHECK(kill(-child, SIGSTOP) == 0);
     int status = 0;
     CHECK(waitpid(child, &status, WUNTRACED) == child);
     CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    CHECK(write(master, "ok!\n", 4) == 4);
     CHECK(kill(-child, SIGCONT) == 0);
     status = 0;
     CHECK(waitpid(child, &status, WCONTINUED) == child);
     CHECK(WIFCONTINUED(status));
     CHECK(read_byte(c2p[0], &step) == 0 && step == 'C');
-    CHECK(write(master, "ok!\n", 4) == 4);
 
     status = 0;
     CHECK(waitpid(child, &status, 0) == child);
