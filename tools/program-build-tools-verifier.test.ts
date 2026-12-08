@@ -2403,5 +2403,157 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
       }),
       /reads linear memory through a post-snapshot stack address/,
     );
+
+    // 36. Asymmetric late predecessor widening try_table entry SP before a common SP write and throwing call:
+    const throwingTag1Callee = wasmFunctionBody(
+      [],
+      [0x23, 0, 0x41, 16, 0x6b, 0x24, 0, 0x08, 1], // lowers SP by 16 then throws tag 1
+    );
+    const makeAsymmetricTryEntryBody = (paddedArmLocal: number): number[] =>
+      wasmFunctionBody(
+        [[4, 0x7f]], // local 0: $f0 (-96), local 1: $f1 (-112), local 2: landed, local 3: cond
+        [
+          0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 0, 0x24, 0, // $f0 = -96
+          0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $f1 = -112
+          0x02, 0x40, // post-restore catch block (tag 1)
+          0x03, 0x40, // SjLj fork loop
+          0x02, 0x40, // fork catch block (tag 0)
+          0x1f, 0x40, 1, 0x00, 0, 0, // fork try_table (catch tag=0)
+          0x20, 2,
+          0x10, 3, // call __waffle_fork
+          0x45,
+          0x04, 0x40,
+          0x08, 0, // throw tag 0 -> fork catch
+          0x0b,
+          // Post-restore continuation: short arm enters try_table at $f0 (-96), padded arm enters at paddedArmLocal.
+          0x20, 3,
+          0x04, 0x40,
+          0x20, 0, 0x24, 0, // short arm sets sp = $f0 (-96) and visits try_table, call, and catch FIRST!
+          0x05,
+          0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, // 12 nops delay else arm
+          0x20, paddedArmLocal, 0x24, 0, // padded arm sets sp = $f1 (-112) (conflict) or $f0 (-96) (control)
+          0x0b,
+          0x1f, 0x40, 1, 0x00, 1, 3, // restored try_table (catch tag=1 -> outer post-restore catch block)
+          0x20, 1, 0x24, 0, // common SP write makes call's non-try state identical on both visits!
+          0x10, 4, // call throwingTag1Callee
+          0x0b, // end restored try_table
+          0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0, // epilogue: sp = $f0 + 96 = 0
+          0x41, 0, 0x0f,
+          0x0b, // end fork try_table
+          0x00,
+          0x0b, // end fork catch block
+          0x20, 1, 0x24, 0, // valid catch SP restore: sp = $f1
+          0x41, 1, 0x21, 2,
+          0x0c, 0, // br loop
+          0x0b, // end loop
+          0x00,
+          0x0b, // end post-restore catch block (tag 1)
+          0x20, 0, 0x24, 0, // catch tries to normalize SP using short arm's entry SP ($f0 = -96)
+          0x10, 5, // call noopCallee: rejects when try_table entry SP widened, passes when both entered at $f0
+          0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0, // epilogue: sp = $f0 + 96 = 0
+          0x41, 0, 0x0f,
+        ],
+      );
+    //     (a) Negative: padded arm enters try_table at $f1 (-112) -> must requeue throwing call past common SP write.
+    assertValidAndReject(
+      forkBinaryModule({
+        tagCount: 2,
+        definedTypes: [2, 0, 0, 1],
+        bodies: [cleanHelperBody, throwingTag1Callee, noopCallee, makeAsymmetricTryEntryBody(1)],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "thrower_tag1"],
+          [5, "noop_cont"],
+          [6, "bad_asymmetric_try_entry"],
+        ],
+      }),
+      /calls a function with an unnormalized __stack_pointer/,
+    );
+    //     (b) Positive control: both arms enter try_table at $f0 (-96) -> catch normalization to $f0 passes.
+    assertValidAndVerify(
+      forkBinaryModule({
+        tagCount: 2,
+        definedTypes: [2, 0, 0, 1],
+        bodies: [cleanHelperBody, throwingTag1Callee, noopCallee, makeAsymmetricTryEntryBody(0)],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "thrower_tag1"],
+          [5, "noop_cont"],
+          [6, "clean_asymmetric_try_entry"],
+        ],
+      }),
+      "required",
+    );
+
+    // 37. Catch-path read through an exact stack-relative address computed BEFORE fork_begin:
+    //     (a) Negative: pre-snapshot local saves Offset(-48) while fork_begin snapshots at -16; catch loads from it.
+    const makeCatchPreAddrBody = (catchReadInstrs: readonly number[]): number[] =>
+      wasmFunctionBody(
+        [[4, 0x7f]], // local 0: $fp (-16), local 1: landed, local 2: pre_below (-48), local 3: loaded
+        [
+          0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = sp - 16 (snapOffset = -16)
+          0x20, 0, 0x41, 32, 0x6b, 0x21, 2, // pre_below = $fp - 32 = Offset(-48) computed BEFORE fork_begin!
+          0x03, 0x40,
+          0x02, 0x40,
+          0x1f, 0x40, 1, 0x00, 0, 0,
+          0x20, 1,
+          0x10, 3, // call __waffle_fork (snapshots at -16)
+          0x45,
+          0x04, 0x40,
+          0x23, 0, 0x41, 32, 0x6b, 0x24, 0, // child allocates down to -48!
+          0x08, 0,
+          0x0b,
+          0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+          0x20, 3,
+          0x0f,
+          0x0b,
+          0x00,
+          0x0b,
+        ].concat(catchReadInstrs, [
+          0x20, 0, 0x24, 0, // clean SP restore afterwards
+          0x41, 1, 0x21, 1,
+          0x0c, 0,
+          0x0b,
+          0x41, 0,
+        ]),
+      );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, makeCatchPreAddrBody([0x20, 2, 0x28, 2, 0, 0x21, 3])],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_catch_pre_below_snap_load"],
+        ],
+      }),
+      /fork landing path in bad_catch_pre_below_snap_load reads linear memory through a post-snapshot stack address/,
+    );
+    //     (b) Negative: catch uses pre-snapshot Offset(-48) local as memory.copy source before fork_restore.
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [
+          cleanHelperBody,
+          makeCatchPreAddrBody([0x41, 64, 0x20, 2, 0x41, 4, 0xfc, 0x0a, 0x00, 0x00]),
+        ],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_catch_pre_below_snap_copy"],
+        ],
+      }),
+      /fork landing path in bad_catch_pre_below_snap_copy copies linear memory using a post-snapshot stack address/,
+    );
+    //     (c) Positive control: catch loads from $fp (exact Offset(-16) ON the snapshot frame) before fork_restore.
+    assertValidAndVerify(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, makeCatchPreAddrBody([0x20, 0, 0x28, 2, 0, 0x21, 3])],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "clean_catch_on_snap_load"],
+        ],
+      }),
+      "required",
+    );
   });
 });

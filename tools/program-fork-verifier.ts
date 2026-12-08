@@ -143,6 +143,7 @@ interface AbstractState {
   readonly localConsts: (number | undefined)[];
   readonly stack: number[];
   readonly consts: (number | undefined)[];
+  readonly tryEntrySp: number[];
   sp: number;
   restoreTargetOffset: number | undefined;
 }
@@ -153,6 +154,7 @@ function cloneState(state: AbstractState): AbstractState {
     localConsts: state.localConsts.slice(),
     stack: state.stack.slice(),
     consts: state.consts.slice(),
+    tryEntrySp: state.tryEntrySp.slice(),
     sp: state.sp,
     restoreTargetOffset: state.restoreTargetOffset,
   };
@@ -213,6 +215,13 @@ function mergeIntoState(
       changed = true;
     }
   }
+  for (let index = 0; index < existing.tryEntrySp.length; index++) {
+    const joined = joinProv(existing.tryEntrySp[index]!, incoming.tryEntrySp[index]!);
+    if (joined !== existing.tryEntrySp[index]) {
+      existing.tryEntrySp[index] = joined;
+      changed = true;
+    }
+  }
   if (changed && !inQueue[target]) {
     inQueue[target] = 1;
     queue.push(target);
@@ -232,7 +241,7 @@ interface AnalysisContext {
   readonly snapOffset: number;
   readonly expectedOffset: number;
   readonly preFrameOffsets: Set<number>;
-  readonly tryEntrySp: Map<number, number | undefined>;
+  readonly tryIndexByStart: ReadonlyMap<number, number>;
   readonly frameEntryHeight: Map<ControlFrame, number>;
 }
 
@@ -272,9 +281,9 @@ function checkNoPostStack(
       `${ctx.path}: fork landing ${phaseLabel} in ${ctx.fn.name} ${reason}`,
     );
     if (requireKnownPreInCatch && ctx.mode === "catch") {
-      assert.notEqual(
-        value,
-        PROV_DYN_PRE,
+      const belowSnapshot = isOffsetProv(value) && offsetFromProv(value) < ctx.snapOffset;
+      assert.ok(
+        value !== PROV_DYN_PRE && !belowSnapshot,
         `${ctx.path}: fork landing ${phaseLabel} in ${ctx.fn.name} ${reason}`,
       );
     }
@@ -298,6 +307,7 @@ function branchStateForFrame(
     localConsts: state.localConsts.slice(),
     stack: nextStack,
     consts: nextConsts,
+    tryEntrySp: state.tryEntrySp.slice(),
     sp: state.sp,
     restoreTargetOffset: state.restoreTargetOffset,
   };
@@ -324,14 +334,19 @@ function exceptionStateForEdge(
   if (calleeMayClobberSp) {
     nextSp = ctx.mode === "pre" ? PROV_DYN_PRE : PROV_POST_STACK;
     if (ctx.mode === "restored") {
-      restoreTargetOffset = ctx.tryEntrySp.get(edge.tryStartIdx);
+      const slot = ctx.tryIndexByStart.get(edge.tryStartIdx);
+      const entrySp = slot === undefined ? PROV_BOTTOM : state.tryEntrySp[slot]!;
+      restoreTargetOffset = isOffsetProv(entrySp) ? offsetFromProv(entrySp) : undefined;
     }
+  } else if (ctx.mode === "restored" && isOffsetProv(state.sp)) {
+    restoreTargetOffset = offsetFromProv(state.sp);
   }
   return {
     locals: state.locals.slice(),
     localConsts: state.localConsts.slice(),
     stack: nextStack,
     consts: nextConsts,
+    tryEntrySp: state.tryEntrySp.slice(),
     sp: nextSp,
     restoreTargetOffset,
   };
@@ -574,19 +589,6 @@ function mergeFiltered(
   mergeIntoState(states, target, incoming, queue, inQueue);
 }
 
-function recordTryEntrySp(
-  tryEntrySp: Map<number, number | undefined>,
-  index: number,
-  sp: number,
-): void {
-  const offset = isOffsetProv(sp) ? offsetFromProv(sp) : undefined;
-  if (!tryEntrySp.has(index)) {
-    tryEntrySp.set(index, offset);
-    return;
-  }
-  if (tryEntrySp.get(index) !== offset) tryEntrySp.set(index, undefined);
-}
-
 function propagateControlSuccessors(
   ctx: AnalysisContext,
   index: number,
@@ -605,8 +607,11 @@ function propagateControlSuccessors(
   ) {
     const frame = ctx.cfg.blockFrames.get(index)!;
     if (instr.kind === "if") popValue(state);
-    if (instr.kind === "try_table" && (ctx.mode === "pre" || ctx.mode === "restored")) {
-      recordTryEntrySp(ctx.tryEntrySp, index, state.sp);
+    if (instr.kind === "try_table") {
+      const slot = ctx.tryIndexByStart.get(index);
+      if (slot !== undefined) {
+        state.tryEntrySp[slot] = isOffsetProv(state.sp) ? state.sp : PROV_DYN_PRE;
+      }
     }
     ctx.frameEntryHeight.set(frame, Math.max(0, state.stack.length - frame.paramCount));
     for (const next of ctx.cfg.normalSucc[index]!) {
@@ -777,6 +782,23 @@ function stepCatchNode(
   );
 }
 
+function taintBelowSnapshot(state: AbstractState, snapOffset: number): void {
+  for (let index = 0; index < state.locals.length; index++) {
+    const prov = state.locals[index]!;
+    if (isOffsetProv(prov) && offsetFromProv(prov) < snapOffset) {
+      state.locals[index] = PROV_POST_STACK;
+      state.localConsts[index] = undefined;
+    }
+  }
+  for (let index = 0; index < state.stack.length; index++) {
+    const prov = state.stack[index]!;
+    if (isOffsetProv(prov) && offsetFromProv(prov) < snapOffset) {
+      state.stack[index] = PROV_POST_STACK;
+      state.consts[index] = undefined;
+    }
+  }
+}
+
 function runChildAndCatchWorklist(
   ctxChild: AnalysisContext,
   ctxCatch: AnalysisContext,
@@ -795,6 +817,7 @@ function runChildAndCatchWorklist(
 
   const postBegin = cloneState(preStateAtBegin);
   applyNonControlEffect(ctxChild, beginSite, postBegin);
+  taintBelowSnapshot(postBegin, ctxChild.snapOffset);
   for (const next of ctxChild.cfg.normalSucc[beginSite]!) {
     mergeIntoState(childStates, next, postBegin, childQueue, childInQueue);
   }
@@ -844,8 +867,15 @@ interface PreSnapshotResult {
   readonly snapOffset: number;
   readonly preStateAtBegin: AbstractState;
   readonly preFrameOffsets: Set<number>;
-  readonly tryEntrySp: Map<number, number | undefined>;
   readonly frameEntryHeight: Map<ControlFrame, number>;
+}
+
+function buildTryIndexMap(fn: DecodedFunction): Map<number, number> {
+  const map = new Map<number, number>();
+  for (let index = 0; index < fn.instrs.length; index++) {
+    if (fn.instrs[index]!.kind === "try_table") map.set(index, map.size);
+  }
+  return map;
 }
 
 function computePreSnapshot(
@@ -854,16 +884,17 @@ function computePreSnapshot(
   cfg: FunctionCfg,
   model: ModuleModel,
   stackPointerGlobal: number,
+  tryIndexByStart: ReadonlyMap<number, number>,
   beginSite: number,
 ): PreSnapshotResult | undefined {
   const frameEntryHeight = new Map<ControlFrame, number>();
   const preFrameOffsets = new Set<number>([0]);
-  const tryEntrySp = new Map<number, number | undefined>();
   const entryState: AbstractState = {
     locals: new Array<number>(fn.localCount).fill(PROV_SAFE),
     localConsts: new Array<number | undefined>(fn.localCount).fill(undefined),
     stack: [],
     consts: [],
+    tryEntrySp: new Array<number>(tryIndexByStart.size).fill(PROV_BOTTOM),
     sp: PROV_OFFSET_ZERO,
     restoreTargetOffset: undefined,
   };
@@ -878,7 +909,7 @@ function computePreSnapshot(
     snapOffset: 0,
     expectedOffset: 0,
     preFrameOffsets,
-    tryEntrySp,
+    tryIndexByStart,
     frameEntryHeight,
   };
   const statesPre = runAbstractWorklist(ctxPre, 0, entryState, beginSite);
@@ -893,7 +924,6 @@ function computePreSnapshot(
     snapOffset: offsetFromProv(preStateAtBegin.sp),
     preStateAtBegin,
     preFrameOffsets,
-    tryEntrySp,
     frameEntryHeight,
   };
 }
@@ -904,14 +934,14 @@ function verifyBeginToRestorePair(
   cfg: FunctionCfg,
   model: ModuleModel,
   stackPointerGlobal: number,
+  tryIndexByStart: ReadonlyMap<number, number>,
   site: number,
   beginInfo: PreSnapshotResult,
   beginIsSite: boolean,
   siteOwnOffset: number | undefined,
   canReachSite: ReadonlySet<number>,
 ): boolean {
-  const { beginSite, snapOffset, preStateAtBegin, preFrameOffsets, tryEntrySp, frameEntryHeight } =
-    beginInfo;
+  const { beginSite, snapOffset, preStateAtBegin, preFrameOffsets, frameEntryHeight } = beginInfo;
   if (beginSite !== site && beginIsSite && siteOwnOffset !== undefined && siteOwnOffset < snapOffset) {
     return false;
   }
@@ -926,7 +956,7 @@ function verifyBeginToRestorePair(
     snapOffset,
     expectedOffset: snapOffset,
     preFrameOffsets,
-    tryEntrySp,
+    tryIndexByStart,
     frameEntryHeight,
   };
   const ctxCatch: AnalysisContext = {
@@ -966,7 +996,6 @@ function verifyBeginToRestorePair(
     ...ctxCatch,
     mode: "restored",
     expectedOffset,
-    tryEntrySp: new Map(tryEntrySp),
   };
   runAbstractWorklist(ctxRestored, site, restoredSeed);
   return true;
@@ -1015,9 +1044,18 @@ function verifyEhLandingFunction(
     beginSites.length > 0,
     `${path}: fork landing function ${fn.name} has no reachable fork_begin snapshot site`,
   );
+  const tryIndexByStart = buildTryIndexMap(fn);
   const preByBegin = new Map<number, PreSnapshotResult>();
   for (const beginSite of beginSites) {
-    const info = computePreSnapshot(path, fn, cfg, model, stackPointerGlobal, beginSite);
+    const info = computePreSnapshot(
+      path,
+      fn,
+      cfg,
+      model,
+      stackPointerGlobal,
+      tryIndexByStart,
+      beginSite,
+    );
     if (info) preByBegin.set(beginSite, info);
   }
   const siteSet = new Set(sites);
@@ -1035,6 +1073,7 @@ function verifyEhLandingFunction(
           cfg,
           model,
           stackPointerGlobal,
+          tryIndexByStart,
           site,
           beginInfo,
           siteSet.has(beginInfo.beginSite),
