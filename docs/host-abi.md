@@ -649,7 +649,7 @@ it is separate from guest WaitResult kind 2. These are the eight produced errors
 | Error   | Host code | Guest WASI value | Cause                                                                                                     |
 | ------- | --------: | ---------------: | --------------------------------------------------------------------------------------------------------- |
 | ENOENT  |         2 |               44 | Missing executable or missing path component                                                              |
-| EACCES  |        13 |                2 | Directory, non-regular node, non-executable regular file, denied ancestor search, missing launchability, or command-root policy refusal (unregistered path, script, host command, or disallowed module) |
+| EACCES  |        13 |                2 | Directory, non-regular node, non-executable regular file, file on a `noexec` mount, denied ancestor search, missing launchability, or command-root policy refusal (script, host command, host adapter, non-Wasm file, or disallowed cooperative module) |
 | ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
 | ELOOP   |        40 |               32 | Symlink loop, bounded interpreter-script recursion, or an interpreter cycle                               |
 | ENOEXEC |         8 |               45 | Executable regular file without a supported image/shebang on guest exec/spawn, invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |

@@ -46,6 +46,7 @@ export type MountSpec = { readonly createMountPoint?: boolean } & (
       readonly type: "tmpfs";
       readonly maxBytes?: number;
       readonly rootMode?: number;
+      readonly noexec?: boolean;
     }
   | {
       readonly at: BytePath;

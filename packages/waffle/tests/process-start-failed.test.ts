@@ -2,11 +2,11 @@ import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.
 import { readOutcome, claimOutcome, outcomeWord, serializeOutcome } from "../proc/outcome.js";
 import { afterEach, expect, test } from "bun:test";
 import { ProcessABI } from "../proc/abi.js";
+import { createMockVfsExecutableRegistry } from "./fixtures/vfs-executable-registry.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 
 import { TestVfs, createTestVfsPair } from "./vfs-test-fs.js";
-import { normalize } from "../core/path.js";
 import { ProcessError } from "../proc/types.js";
 
 const filesystems: TestVfs[] = [];
@@ -33,15 +33,18 @@ for (const [error, code, wasi] of failures) {
   test(`${error} stays typed through consuming process and job ABI waits`, async () => {
     const fs = testFilesystem();
     fs.writeFile("/bin/fixture", "");
-    const registry = new ExecutableRegistry((path) => {
-      const result = fs.resolveAbsolute(path);
-      if (result.node === undefined) return undefined;
-      const kind = fs.stat(result.node).kind;
-      if (kind === "directory") return { path: normalize(path), kind: "dir" };
-      if (kind === "file") return { path: normalize(path), kind: "file", executable: true };
-      return { path: normalize(path), kind };
+    const reg = createMockVfsExecutableRegistry({
+      lookup: (path) => {
+        const result = fs.resolveAbsolute(path);
+        if (result.node === undefined) return undefined;
+        const kind = fs.stat(result.node).kind;
+        if (kind === "directory") return { kind: "dir" };
+        if (kind === "file") return { kind: "file", executable: true };
+        return { kind: "other" };
+      },
     });
-    registry.register("/bin/fixture", {
+    const registry = reg.registry;
+    reg.register("/bin/fixture", {
       adapter: "preview1",
       module: () => {
         if (error === "ENOEXEC") return new WebAssembly.Module(new Uint8Array([1, 2, 3]));

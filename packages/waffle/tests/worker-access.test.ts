@@ -25,7 +25,8 @@ function fixture() {
   fs.writeFile("/bin/plain", new Uint8Array());
   let lookup: ReturnType<typeof gate> | undefined;
   const started = gate();
-  const registry = new ExecutableRegistry(async (path) => {
+  const registered = new Map<string, unknown>();
+  const lookupEntry = async (path: string) => {
     if (lookup) {
       started.resolve();
       await lookup.promise;
@@ -41,11 +42,51 @@ function fixture() {
     const absolute = `/${current.join("/")}`,
       entry = fs.lookup(absolute);
     if (!entry) return undefined;
-    if (entry.kind === "file") return { path: absolute, kind: "file", executable: true };
-    return { path: absolute, kind: entry.kind };
+    if (entry.kind !== "file") throw { errno: 2 };
+    return {
+      path: absolute,
+      fileIdentity: `mock:${absolute}`,
+      contentVersion: "mock:c:1",
+      metadataVersion: "mock:m:1",
+      entryVersion: `mock:e:${absolute}`,
+      size: 0,
+      prefix: new Uint8Array(0),
+    };
+  };
+  const registry = new ExecutableRegistry({
+    bindings: {
+      rebindEpoch: 0,
+      hasPath: (p: string) => registered.has(p),
+      lookup: (fileId: string) => registered.get(fileId.slice("mock:".length)),
+      hasPendingFence: () => false,
+      awaitPendingFence: () => undefined,
+    } as never,
+    probe: lookupEntry,
+    acquireLease: async (path: string) => {
+      const hit = await lookupEntry(path);
+      if (!hit) return undefined;
+      return {
+        ...hit,
+        retain() {},
+        readAll: async () => new Uint8Array(0),
+        release() {},
+      };
+    },
+    compileRawWasm: async () => {
+      throw new Error("unused");
+    },
+    rawWasmAdapter: "waffle-preview1",
+    rawWasmExecution: {
+      kind: "guest",
+      threads: "refuse",
+      launch() {
+        throw new Error("unused");
+      },
+    },
   });
-  registry.register("/bin/guest", {
+  registered.set("/bin/guest", {
     adapter: "test",
+    interruptible: false,
     module: () => {
       throw new Error("queries never load modules");
     },
@@ -109,6 +150,7 @@ function fixture() {
     transport,
     messages,
     registry,
+    unregister: (path: string) => registered.delete(path),
     fs,
     defer() {
       lookup = gate();
@@ -138,7 +180,7 @@ for (const [path, expected] of [
   ["guest", 0],
   ["/bin/guest", 0],
   ["missing", -44],
-  ["plain", -2],
+  ["plain", -45],
   ["dir", -2],
   ["/bin/guest/../guest", -54],
   ["/missing/../bin/guest", -44],
@@ -172,11 +214,11 @@ test("generic worker bounds untaken requests, keeps IDs monotonic and rechecks l
     await f.deliver();
     expect(f.start()).toBe(-6);
     expect(f.abi.imports.access_take!(ids[0]!)).toBe(0);
-    f.registry.unregister("/bin/guest");
+    f.unregister("/bin/guest");
     const next = f.start();
     expect(next).toBeGreaterThan(ids.at(-1)!);
     await f.deliver();
-    expect(f.abi.imports.access_take!(next)).toBe(-2);
+    expect(f.abi.imports.access_take!(next)).toBe(-45);
     f.fs.remove("/bin/guest");
     const missing = f.start();
     await f.deliver();
@@ -305,8 +347,10 @@ test("cancel bypasses unrelated pending spawn admission and wakes its waiter", a
     await delivery;
     expect(f.abi.imports.access_take!(id)).toBe(-8);
     const requests = (
-      f.supervisor as unknown as { accesses: WeakMap<object, { requests: Map<number, unknown> }> }
-    ).accesses.get(f.supervisor.get(f.client.pid)!.image)!.requests;
+      f.supervisor as unknown as {
+        accesses: { accesses: WeakMap<object, { requests: Map<number, unknown> }> };
+      }
+    ).accesses.accesses.get(f.supervisor.get(f.client.pid)!.image)!.requests;
     expect(requests.size).toBe(0);
   } finally {
     admission.resolve();

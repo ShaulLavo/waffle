@@ -305,7 +305,7 @@ export async function restoreDiskfsArchiveMetadata(
   node.ctimeNs = meta.ctimeNs;
   node.inodeSealed = meta.inodeSeal;
   node.treeSealed = meta.treeSeal;
-  node.metadataVersion++;
+  node.metadataVersion = host.nextMetadataVersion(node.metadataVersion);
   await host.putInode(node);
   host.markDirty();
 }
@@ -487,8 +487,8 @@ export async function applyDiskfsReplaceContent(
   const now = nowNs();
   target.mtimeNs = now;
   target.ctimeNs = now;
-  target.contentVersion++;
-  target.metadataVersion++;
+  target.contentVersion = host.nextContentVersion(target.contentVersion);
+  target.metadataVersion = host.nextMetadataVersion(target.metadataVersion);
   await host.putInode(target);
 
   // Remove stage inode & stage registry entry (its data blocks are now owned by target.ino)
@@ -641,8 +641,8 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
     atimeNs: now,
     mtimeNs: now,
     ctimeNs: now,
-    contentVersion: 1n,
-    metadataVersion: 1n,
+    contentVersion: host.nextContentVersion(),
+    metadataVersion: host.nextMetadataVersion(),
     dirRevision: 1n,
     inodeSealed: false,
     treeSealed: false,
@@ -828,8 +828,8 @@ async function copyTmpfsDirToDiskfsSealed(
     atimeNs: now,
     mtimeNs: now,
     ctimeNs: now,
-    contentVersion: 1n,
-    metadataVersion: 1n,
+    contentVersion: host.nextContentVersion(),
+    metadataVersion: host.nextMetadataVersion(),
     dirRevision: 1n,
     inodeSealed: false,
     treeSealed: false,
@@ -885,7 +885,7 @@ async function copyTmpfsNodeToDiskfsSealed(
     const canonical = destInodesByDestId.get(existing.ino) ?? existing;
     canonical.nlink++;
     canonical.ctimeNs = nowNs();
-    canonical.metadataVersion++;
+    canonical.metadataVersion = host.nextMetadataVersion(canonical.metadataVersion);
     await host.putInode(canonical);
     return canonical;
   }
@@ -917,8 +917,8 @@ async function copyTmpfsNodeToDiskfsSealed(
       atimeNs: now,
       mtimeNs: now,
       ctimeNs: now,
-      contentVersion: 1n,
-      metadataVersion: 1n,
+      contentVersion: host.nextContentVersion(),
+      metadataVersion: host.nextMetadataVersion(),
       dirRevision: 1n,
       inodeSealed: true,
       treeSealed: false,
@@ -943,8 +943,8 @@ async function copyTmpfsNodeToDiskfsSealed(
     atimeNs: now,
     mtimeNs: now,
     ctimeNs: now,
-    contentVersion: 1n,
-    metadataVersion: 1n,
+    contentVersion: host.nextContentVersion(),
+    metadataVersion: host.nextMetadataVersion(),
     dirRevision: 1n,
     inodeSealed: true,
     treeSealed: false,
@@ -980,7 +980,7 @@ async function linkExistingSealedDiskInode(
   }
   target.nlink++;
   target.ctimeNs = nowNs();
-  target.metadataVersion++;
+  target.metadataVersion = host.nextMetadataVersion(target.metadataVersion);
   await host.putInode(target);
   // Clear any open-orphan entry in the same transaction so releasing the pin or crash
   // recovery cannot reclaim an inode that now has a live durable directory link.

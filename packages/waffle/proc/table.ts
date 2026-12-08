@@ -1,6 +1,6 @@
 import type { ProcessObservationSource } from "./observation.js";
 import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
-import type { CommandPrograms, ResolvedExecutable } from "./registry.js";
+import type { CommandPrograms, ExecutableLeaseHandle, ResolvedExecutable } from "./registry.js";
 import type { ControlCells } from "./control.js";
 import { type OutcomeWord, OutcomeCell, outcomeWord, readOutcome } from "./outcome.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -23,6 +23,8 @@ export interface ProcessImage {
   execution?: import("./registry.js").AdapterExecution;
   /** Single-use prepared target from precommit `FORK_EXEC` resolution; consumed on launch. */
   preparedExecutable?: ResolvedExecutable;
+  /** Page-owned VFS executable lease held until this image retires or fails. */
+  executableLease?: ExecutableLeaseHandle;
   /** True when this image came from a committed `FORK_EXEC` receipt (must never fall back to registry). */
   forkExec?: true;
   readonly generation: number;
@@ -137,6 +139,7 @@ export interface ProcessReplacement {
   install(successor: ProcessImage): boolean;
   discard(): Promise<void>;
   cancel(error?: unknown): Promise<void>;
+  releaseLease(): void;
 }
 export interface ProcessJob {
   readonly id: number;

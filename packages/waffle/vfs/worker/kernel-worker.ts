@@ -1,12 +1,12 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { bytesEqual, encodeBytePath, type ParsedBytePath } from "../bytes.js";
+import { encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
 import { ensureTtyTableBootTime, type TtyTableView } from "../../proc/tty/table.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { VfsEngine } from "../engine.js";
-import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-helpers.js";
+import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
@@ -35,13 +35,14 @@ import {
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
-  type ExecutableCwdContext,
+  type ContentVersion,
   type FileIdentity,
   type MountInfo,
   type RootOptions,
   type VolumeId,
   type WatchBatch,
 } from "../types.js";
+import { ExecutableLeaseTable } from "./executable-leases.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { SpawnHost } from "./spawn-host.js";
@@ -51,6 +52,7 @@ import {
   isDirectoryLeaf,
   lastComponent,
   newFile,
+  removeWholeFileIfContentMatches,
   replaceWholeFileIfMatches,
   replacesExisting,
   runDiskfsStagedPublish,
@@ -134,13 +136,6 @@ function hasErrno(err: unknown, errno: number): boolean {
   return isVfsErrnoError(err) && err.errno === errno;
 }
 
-/** An entry replaced or removed after it was read: a conditional mutation must not apply. */
-function isConditionLost(err: unknown): boolean {
-  if (!isVfsErrnoError(err)) return false;
-  const lost: readonly number[] = [Errno.ENOENT, Errno.ESTALE, Errno.EEXIST, Errno.EINVAL];
-  return lost.includes(err.errno);
-}
-
 /**
  * Authoritative single-owner VFS Kernel Worker runtime (Spec Sections 3, 9, 10, 14 Phase 5).
  * Owns one `VfsEngine`, one `VfsSupervisor`, one `VfsKernelDispatcher`, and all mounted disks
@@ -176,6 +171,7 @@ export class VfsKernelWorkerHost {
     { readonly controller: AbortController; readonly done: Promise<void> }
   >();
   private nextHostWatchId = 1;
+  private readonly executableLeases: ExecutableLeaseTable;
   private readonly emitEvent: KernelEventSink | undefined;
   private readonly unsubAutoSync: () => void;
   private readonly ownerId = Symbol("waffle-kernel-worker");
@@ -224,6 +220,11 @@ export class VfsKernelWorkerHost {
         this.ttyTables.delete(pid);
       },
     });
+    this.executableLeases = new ExecutableLeaseTable(
+      this.engine,
+      (ctx, fn) => this.processTable.withCwdRefForContext(ctx, fn),
+      HOST_CREATE_CALLER,
+    );
     this.socketReservations = new SocketReservationTracker({
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
@@ -451,7 +452,7 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true, result: st } };
       }
       case "readFile": {
-        const bytes = await this.readWholeFile(req.path, req.maxBytes, req.cwd);
+        const bytes = await this.readWholeFile(req.path, req.maxBytes);
         return { response: { id: req.id, ok: true, result: bytes } };
       }
       case "writeFile":
@@ -472,7 +473,13 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true } };
       }
       case "remove": {
-        await this.removePath(req.path, req.recursive ?? false, req.ifContent);
+        await this.removePath(
+          req.path,
+          req.recursive ?? false,
+          req.ifContent,
+          req.ifIdentity,
+          req.ifContentVersion,
+        );
         return { response: { id: req.id, ok: true } };
       }
       case "rename": {
@@ -493,23 +500,22 @@ export class VfsKernelWorkerHost {
         const resolved = await resolvePath(this.engine, req.path);
         return { response: { id: req.id, ok: true, result: resolved } };
       }
-      case "resolveExecutable": {
-        const resolved = req.cwd
-          ? await this.processTable.withCwdRefForContext(req.cwd, (cwd) =>
-              this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER, {
-                cwd,
-                allowRelative: true,
-                followFinal: true,
-              }),
-            )
-          : await this.engine.resolveExecutablePath(req.path, HOST_CREATE_CALLER);
-        return ok(req.id, resolved);
-      }
+      case "acquireExecutableLease":
+        return this.executableLeases.acquire(req.id, req.path, req.cwd);
+      case "readExecutableLease":
+        return this.executableLeases.read(req.id, req.leaseId, req.maxBytes);
+      case "releaseExecutableLease":
+        await this.executableLeases.release(req.leaseId);
+        return ok(req.id);
+      case "probeExecutable":
+        return ok(req.id, await this.executableLeases.probe(req.path, req.cwd));
+      case "statFileIdentity":
+        return ok(req.id, await this.engine.statFileIdentity(req.path));
       case "matchFileContent":
         validateMatchFileRequest(req);
         return ok(
           req.id,
-          await this.engine.matchFileContent(req.path, req.expected, req.ifIdentities),
+          await this.engine.matchFileContent(req.path, req.expected, req.ifRevisions),
         );
       case "symlink": {
         await this.symlinkPath(req.target, req.path);
@@ -771,6 +777,7 @@ export class VfsKernelWorkerHost {
         at: spec.at,
         driver,
         type: "tmpfs",
+        noexec: spec.noexec ?? false,
         createMountPoint: spec.createMountPoint ?? spec.at !== "/",
       });
     }
@@ -1099,16 +1106,16 @@ export class VfsKernelWorkerHost {
     };
   }
 
-  private async readWholeFile(
-    path: string,
-    maxBytes = 16 * 1024 * 1024,
-    cwdContext?: ExecutableCwdContext,
-  ): Promise<Uint8Array> {
-    const open = (cwd?: RetainedDirRef) =>
-      this.engine.openPath(encodeBytePath(path), { access: "read" }, HOST_CREATE_CALLER, cwd);
-    const file = cwdContext
-      ? await this.processTable.withCwdRefForContext(cwdContext, open)
-      : await open();
+  get activeExecutableLeaseCount(): number {
+    return this.executableLeases.size;
+  }
+
+  private async readWholeFile(path: string, maxBytes = 16 * 1024 * 1024): Promise<Uint8Array> {
+    const file = await this.engine.openPath(
+      encodeBytePath(path),
+      { access: "read" },
+      HOST_CREATE_CALLER,
+    );
     try {
       const st = await file.stat();
       if (st.kind === "directory") {
@@ -1132,7 +1139,11 @@ export class VfsKernelWorkerHost {
 
   private async handleWriteFileRequest(
     req: Extract<KernelWorkerRequest, { readonly type: "writeFile" }>,
-  ): Promise<{ readonly durable: boolean; readonly file?: FileIdentity }> {
+  ): Promise<{
+    readonly durable: boolean;
+    readonly file?: FileIdentity;
+    readonly contentVersion?: ContentVersion;
+  }> {
     validateWriteFileRequest(req);
     if (req.ifContent !== undefined) {
       return replaceWholeFileIfMatches(
@@ -1142,33 +1153,29 @@ export class VfsKernelWorkerHost {
         req.durable ?? false,
         req.ifContent,
         req.ifIdentity,
+        req.ifContentVersion,
       );
     }
-    const durable = await this.writeWholeFile(
+    return this.writeWholeFile(
       req.path,
       req.bytes,
       req.durable ?? false,
       req.mode ?? 0o644,
       req.exclusive ?? false,
     );
-    return { durable };
   }
 
-  /**
-   * Replace `path` atomically: the new bytes are staged off-namespace and published in one kernel
-   * mutation, so watchers see one change on the leaf and a failed, short or quota-limited write
-   * leaves the previous contents intact. An existing file swaps its contents in place, keeping
-   * its inode, links, mode and owner, as `open(O_TRUNC)` does. A durable request is refused up front on a volatile mount (tmpfs cannot earn a
-   * receipt) and resolves true only when the publish carries a durable commit receipt. Device
-   * and synthetic files have no replaceable contents and are written in place.
-   */
   private async writeWholeFile(
     path: string,
     bytes: Uint8Array,
     durable: boolean,
     mode: number,
     exclusive = false,
-  ): Promise<boolean> {
+  ): Promise<{
+    readonly durable: boolean;
+    readonly file?: FileIdentity;
+    readonly contentVersion?: ContentVersion;
+  }> {
     const target = await this.writeTarget(path, exclusive);
     if (isDirectoryLeaf(lastComponent(target))) {
       await this.engine.statPath(target);
@@ -1183,12 +1190,12 @@ export class VfsKernelWorkerHost {
       }
       if (!(driver instanceof DiskfsDriver) && !(driver instanceof TmpfsDriver)) {
         await this.writeInPlace(target, bytes, mode, exclusive);
-        return false;
+        return { durable: false };
       }
       const publish = { root: parent.parentRoot, leaf: parent.leaf, bytes, mode, exclusive };
       if (driver instanceof TmpfsDriver) {
-        await this.publishTmpfs(driver, publish);
-        return false;
+        const rev = await this.publishTmpfs(driver, publish);
+        return { durable: false, file: rev.file, contentVersion: rev.contentVersion };
       }
       return await this.publishDiskfs(driver, publish, durable);
     } finally {
@@ -1196,23 +1203,35 @@ export class VfsKernelWorkerHost {
     }
   }
 
-  private async publishTmpfs(driver: TmpfsDriver, publish: HostPublish): Promise<void> {
+  private async publishTmpfs(
+    driver: TmpfsDriver,
+    publish: HostPublish,
+  ): Promise<{ readonly file: FileIdentity; readonly contentVersion: ContentVersion }> {
+    let file!: FileIdentity;
+    let contentVersion!: ContentVersion;
     await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
       if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
       const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
       const published = replace
         ? driver.replaceFileContent(ctx.parent.ino, ctx.leaf, publish.bytes, {})
         : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish));
+      file = published.entryVersion.file;
+      contentVersion = published.entryVersion.content;
       await emitHostPublish(ctx, replace, published.inode.ino, published);
     });
+    return { file, contentVersion };
   }
 
   private async publishDiskfs(
     driver: DiskfsDriver,
     publish: HostPublish,
     durable: boolean,
-  ): Promise<boolean> {
-    const { durable: committedDurable } = await runDiskfsStagedPublish(
+  ): Promise<{
+    readonly durable: boolean;
+    readonly file: FileIdentity;
+    readonly contentVersion: ContentVersion;
+  }> {
+    const { durable: committedDurable, value } = await runDiskfsStagedPublish(
       this.engine,
       driver,
       publish.root,
@@ -1228,10 +1247,17 @@ export class VfsKernelWorkerHost {
               exclusive: true,
               durable,
             });
-        return { replace, committed, value: undefined };
+        return {
+          replace,
+          committed,
+          value: {
+            file: committed.entryVersion.file,
+            contentVersion: committed.entryVersion.content,
+          },
+        };
       },
     );
-    return committedDurable;
+    return { durable: committedDurable, file: value.file, contentVersion: value.contentVersion };
   }
 
   private async writeInPlace(
@@ -1457,36 +1483,23 @@ export class VfsKernelWorkerHost {
     path: string,
     recursive: boolean,
     ifContent?: Uint8Array,
+    ifIdentity?: FileIdentity,
+    ifContentVersion?: ContentVersion,
   ): Promise<void> {
     if (ifContent === undefined) {
       await this.removeEntryRecursive(path, recursive);
       return;
     }
-    if (!(await this.removeIfContent(path, ifContent))) {
+    if (
+      !(await removeWholeFileIfContentMatches(
+        this.engine,
+        path,
+        ifContent,
+        ifIdentity,
+        ifContentVersion,
+      ))
+    ) {
       throw new VfsErrnoError(Errno.EAGAIN, "Conditional remove did not match");
-    }
-  }
-
-  /**
-   * Remove a regular file only if it still holds `expected`. The version read with the bytes
-   * conditions the unlink itself, so a write or replacement after the read keeps the entry.
-   */
-  private async removeIfContent(path: string, expected: Uint8Array): Promise<boolean> {
-    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
-    try {
-      if (parent.trailingSlash) return false;
-      const st = await parent.parentRoot.stat(parent.leaf, { follow: false });
-      if (st.kind !== "file") return false;
-      const current = await parent.parentRoot.readFile(parent.leaf, {
-        maxBytes: Math.max(1, expected.byteLength),
-      });
-      if (!bytesEqual(current.bytes, expected)) return false;
-      return await parent.parentRoot.unlink(parent.leaf, { ifVersion: current.version });
-    } catch (err) {
-      if (isConditionLost(err) || hasErrno(err, Errno.ERANGE)) return false;
-      throw err;
-    } finally {
-      await parent.parentRoot.close();
     }
   }
 
@@ -1622,6 +1635,7 @@ export class VfsKernelWorkerHost {
     this.dispatcher.sealAdmission(true);
     this.dispatcher.interruptActiveRequests();
     await attempt(() => this.joinAdmitted());
+    await this.executableLeases.releaseAll(attempt);
     await this.remote.closeAll();
     await attempt(() => this.viewHost.revokeAll());
     await attempt(() => this.socketScopes.closeAll());

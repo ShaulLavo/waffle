@@ -469,7 +469,7 @@ export function digestToHex(bytes: Uint8Array): string {
 
 /** Convert an on-disk `DiskInode` to a public VFS `InodeRecord`. */
 export function diskInodeToRecord(
-  volumeId: string,
+  versionPrefix: string,
   devId: bigint,
   node: DiskInode,
 ): {
@@ -505,9 +505,9 @@ export function diskInodeToRecord(
     atimeNs: node.atimeNs,
     mtimeNs: node.mtimeNs,
     ctimeNs: node.ctimeNs,
-    fileIdentity: `${volumeId}:${node.ino.toString(16)}:${node.generation.toString(16)}`,
-    contentVersion: `${volumeId}:c:${node.contentVersion.toString(16)}`,
-    metadataVersion: `${volumeId}:m:${node.metadataVersion.toString(16)}`,
+    fileIdentity: `${versionPrefix}:${node.ino.toString(16)}:${node.generation.toString(16)}`,
+    contentVersion: `${versionPrefix}:c:${node.contentVersion.toString(16)}`,
+    metadataVersion: `${versionPrefix}:m:${node.metadataVersion.toString(16)}`,
     dirRevision: node.dirRevision,
     inodeSealed: node.inodeSealed,
     treeSealed: node.treeSealed,

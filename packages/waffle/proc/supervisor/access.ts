@@ -16,6 +16,8 @@ export function executableAccessResult(error: unknown): number {
       return -54;
     case "ELOOP":
       return -32;
+    case "ENOEXEC":
+      return -45;
     default:
       return -(error instanceof ProcessError ? error.errno : errno(error));
   }

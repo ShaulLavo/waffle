@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import {
+  createEngineExecutableRegistry,
+  createMockVfsExecutableRegistry,
+} from "./fixtures/vfs-executable-registry.js";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import { EACCES, EIO, ENOTCAPABLE } from "../core/control/errno.js";
@@ -105,7 +109,7 @@ import {
   WORD_OWNER_EPOCH,
 } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
-import { ROOT_CALLER, type CallerContext, type ExecutableCwdContext } from "../vfs/types.js";
+import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
 import { FilesystemError } from "../core/filesystem.js";
@@ -1293,15 +1297,17 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
       ["/child/relbin/tool", { kind: "file", executable: true }],
       ["/child/noexec/blocked", { kind: "file", executable: false }],
     ]);
-    const registry = new ExecutableRegistry(async (path) => {
-      const normalized = path.replace(/\/+/g, "/");
-      const hit = files.get(normalized);
-      return hit ? { path: normalized, ...hit } : undefined;
+    const reg = createMockVfsExecutableRegistry({
+      lookup: async (path) => {
+        const normalized = path.replace(/\/+/g, "/");
+        return files.get(normalized);
+      },
     });
-    registry.register("/parent/same", { module: modParent, adapter: "parent" });
-    registry.register("/child/same", { module: modChild, adapter: "child" });
-    registry.register("/parent/relbin/tool", { module: modParent, adapter: "parent-rel" });
-    registry.register("/child/relbin/tool", { module: modChild, adapter: "child-rel" });
+    const registry = reg.registry;
+    reg.register("/parent/same", { module: modParent, adapter: "parent" });
+    reg.register("/child/same", { module: modChild, adapter: "child" });
+    reg.register("/parent/relbin/tool", { module: modParent, adapter: "parent-rel" });
+    reg.register("/child/relbin/tool", { module: modChild, adapter: "child-rel" });
 
     // Empty PATH entry resolves against child's cwd, beating parent's identically named executable.
     const emptyRes = await registry.resolve("same", "/child", () => {}, ["same"], undefined, "");
@@ -1862,13 +1868,12 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         ["/same", { kind: "file" as const, executable: true }],
         ["/real/same", { kind: "file" as const, executable: true }],
       ]);
-      const registry = new ExecutableRegistry(async (path) => {
-        const normalized = normalize(path);
-        const hit = files.get(normalized);
-        return hit ? { path: normalized, ...hit } : undefined;
+      const reg = createMockVfsExecutableRegistry({
+        lookup: async (path) => files.get(normalize(path)),
       });
-      registry.register("/same", { module: modRoot, adapter: "root" });
-      registry.register("/real/same", { module: modReal, adapter: "real" });
+      const registry = reg.registry;
+      reg.register("/same", { module: modRoot, adapter: "root" });
+      reg.register("/real/same", { module: modReal, adapter: "real" });
       const resolved = await registry.resolve(
         payload.request.executable,
         payload.request.unresolvedCwd ? null : payload.request.cwd,
@@ -1905,17 +1910,14 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       const scripts = new Map<string, Uint8Array>([
         ["/bin/rel-script", enc.encode("#!./interp\n")],
       ]);
-      const registry = new ExecutableRegistry(
-        async (path) => {
-          const normalized = normalize(path);
-          const hit = files.get(normalized);
-          return hit ? { path: normalized, ...hit } : undefined;
-        },
-        async (path) => scripts.get(normalize(path)),
-      );
-      registry.register("/same", { module: mod, adapter: "root-same" });
-      registry.register("/interp", { module: mod, adapter: "root-interp" });
-      registry.register("/bin/tool", { module: mod, adapter: "abs-tool" });
+      const reg = createMockVfsExecutableRegistry({
+        lookup: async (path) => files.get(normalize(path)),
+        read: async (path) => scripts.get(normalize(path)),
+      });
+      const registry = reg.registry;
+      reg.register("/same", { module: mod, adapter: "root-same" });
+      reg.register("/interp", { module: mod, adapter: "root-interp" });
+      reg.register("/bin/tool", { module: mod, adapter: "abs-tool" });
 
       const lookupCwd = payload.request.unresolvedCwd ? null : payload.request.cwd;
       await expect(registry.resolve("./same", lookupCwd)).rejects.toThrow(/not found/i);
@@ -2546,44 +2548,8 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
   });
 });
 
-function createKernelBackedRegistry(
-  engine: VfsEngine,
-  processTable: KernelProcessTable,
-): ExecutableRegistry {
-  const lookup = (path: string, cwdContext?: ExecutableCwdContext) => {
-    if (!cwdContext) return engine.resolveExecutablePath(path, DEFAULT_EXEC_CALLER);
-    return processTable.withCwdRefForContext(cwdContext, (cwd) =>
-      engine.resolveExecutablePath(path, DEFAULT_EXEC_CALLER, {
-        cwd,
-        allowRelative: true,
-        followFinal: true,
-      }),
-    );
-  };
-  const read = async (
-    path: string,
-    cwdContext?: ExecutableCwdContext,
-  ): Promise<Uint8Array | undefined> => {
-    const open = (cwd?: Parameters<VfsEngine["openPath"]>[3]) =>
-      engine.openPath(encodeBytePath(path), { access: "read" }, DEFAULT_EXEC_CALLER, cwd);
-    try {
-      const file = cwdContext
-        ? await processTable.withCwdRefForContext(cwdContext, open)
-        : await open();
-      try {
-        const st = await file.stat();
-        if (st.kind === "directory") return undefined;
-        const out = new Uint8Array(Number(st.size));
-        const n = await file.read(out, { offset: 0n });
-        return out.subarray(0, n);
-      } finally {
-        await file.close();
-      }
-    } catch {
-      return undefined;
-    }
-  };
-  return new ExecutableRegistry(lookup, read);
+function createKernelBackedRegistry(engine: VfsEngine, processTable: KernelProcessTable) {
+  return createEngineExecutableRegistry(engine, processTable, DEFAULT_EXEC_CALLER);
 }
 
 async function writeExecutableFile(
@@ -2714,9 +2680,10 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       await h.parentVfs.chdir("/dir");
 
       const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
-      const registry = createKernelBackedRegistry(h.engine, h.processTable);
-      registry.register("/bin/prog-orig", { module: modOrig, adapter: "orig" });
-      registry.register("/bin/prog-repl", { module: modRepl, adapter: "repl" });
+      const reg = createKernelBackedRegistry(h.engine, h.processTable);
+      const registry = reg.registry;
+      await reg.register("/bin/prog-orig", { module: modOrig, adapter: "orig" });
+      await reg.register("/bin/prog-repl", { module: modRepl, adapter: "repl" });
 
       // Stage exact spawn while cwd is /dir; at post-stage "cloned" barrier rename /dir -> /dir-moved
       // and populate a replacement /dir pointing at /bin/prog-repl.
@@ -2889,7 +2856,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       await h.parentVfs.symlink("./prog", "link-prog");
 
       // Proves pathname concatenation exceeds PATH_MAX and fails.
-      await expect(h.engine.resolveExecutablePath(`${deepCwd}/prog`)).rejects.toMatchObject({
+      await expect(h.engine.probeExecutable(`${deepCwd}/prog`)).rejects.toMatchObject({
         errno: 36, // ENAMETOOLONG
       });
 
@@ -2899,8 +2866,9 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       );
       expect(childPid).toBeGreaterThan(0);
       const payload = h.payloads.at(-1)!;
-      const registry = createKernelBackedRegistry(h.engine, h.processTable);
-      registry.register("/bin/long-target", { module: mod, adapter: "long-ok" });
+      const reg = createKernelBackedRegistry(h.engine, h.processTable);
+      const registry = reg.registry;
+      await reg.register("/bin/long-target", { module: mod, adapter: "long-ok" });
 
       const direct = await registry.resolve(
         "./prog",
@@ -3270,8 +3238,9 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       expect(rawPayload.request.unresolvedCwd).toBe(true);
       expect(rawPayload.request.cwdContext).toEqual({ pid: rawPayload.vfsPid });
 
-      const registry = createKernelBackedRegistry(h.engine, h.processTable);
-      registry.register("/bin/abs-prog", { module: mod, adapter: "abs-ok" });
+      const reg = createKernelBackedRegistry(h.engine, h.processTable);
+      const registry = reg.registry;
+      await reg.register("/bin/abs-prog", { module: mod, adapter: "abs-ok" });
 
       const resolvedAbs = await registry.resolve(
         "/bin/abs-prog",

@@ -26,8 +26,8 @@ export { ExecutableRegistry, ExecutableNotFound, ExecutableNotRunnable } from ".
 export type {
   Executable,
   ResolvedExecutable,
-  ExecutableLookup,
-  ExecutableRead,
+  ExecutableLeaseHandle,
+  VfsExecutableProvider,
 } from "./registry.js";
 export { ProcessTable } from "./table.js";
 export type { ProcessRecord, ProcessJob } from "./table.js";

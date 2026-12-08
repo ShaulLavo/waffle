@@ -244,14 +244,33 @@ export interface RootedCommonOperations {
   close(): Promise<void>;
 }
 
+export const EXEC_LEASE_PREFIX_BYTES = 260;
+
 export interface ContentRoot {
   readonly inode: InodeId;
+  readonly fileIdentity: FileIdentity;
   readonly contentVersion: ContentVersion;
   readonly metadataVersion: MetadataVersion;
   readonly size: bigint;
   readonly revisionToken: bigint;
   /** Optional driver-persisted SHA-256 hex digest verified for this exact `contentVersion`. */
   readonly verifiedDigest?: string;
+}
+
+export interface VfsExecutableProbe {
+  readonly path: string;
+  readonly fileIdentity: FileIdentity;
+  readonly contentVersion: ContentVersion;
+  readonly metadataVersion: MetadataVersion;
+  readonly entryVersion: NamespaceVersion;
+  readonly size: bigint;
+  readonly verifiedDigest?: string;
+  readonly prefix: Uint8Array;
+}
+
+export interface VfsExecutableLease extends VfsExecutableProbe {
+  readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>;
+  release(): Promise<void>;
 }
 
 export interface ParentLink {
@@ -468,6 +487,9 @@ export interface FilesystemDriver {
 
   /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
   writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>;
+
+  /** Optional rollback notification hook for namespace-wide linearized walks. */
+  onRollback?(listener: () => void): () => void;
 
   release(): Promise<void>;
 }

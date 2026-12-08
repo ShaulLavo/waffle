@@ -1,11 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { lookupProcessPath as lookup } from "./fixtures/process-path-lookup.js";
+import {
+  createMockVfsExecutableRegistry,
+  lookupTestVfsExecutable,
+  testVfsFileRevision,
+} from "./fixtures/vfs-executable-registry.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import {
   ExecutableNotFound,
   ExecutableNotRunnable,
   ExecutableFormatError,
-  ExecutableRegistry,
   ProcessSupervisor,
   Signal,
   waitStatus,
@@ -83,14 +86,17 @@ test("registered final link target can traverse a directory symlink", async () =
   try {
     reviewSymlink(state.fs, "/alias", "/bin");
     reviewSymlink(state.fs, "/bin/indirect", "/alias/test-guest");
-    state.registry.register("/alias/test-guest", { module, adapter: "wrong-owner" });
+    // Registering through a directory symlink to the already-bound revision conflicts cleanly.
+    expect(() => state.register("/alias/test-guest", { module, adapter: "wrong-owner" })).toThrow(
+      /already bound/i,
+    );
     expect(await state.registry.resolve("/bin/indirect")).toMatchObject({
       module,
       adapter: "test",
     });
-    state.registry.unregister("/bin/test-guest");
-    await expect(state.registry.check("/bin/indirect")).rejects.toMatchObject({ code: "EACCES" });
-    state.registry.register("/bin/test-guest", { module, adapter: "replacement" });
+    state.unregister("/bin/test-guest");
+    await expect(state.registry.check("/bin/indirect")).rejects.toMatchObject({ code: "ENOEXEC" });
+    state.register("/bin/test-guest", { module, adapter: "replacement" });
     expect(await state.registry.resolve("/bin/indirect")).toMatchObject({ adapter: "replacement" });
   } finally {
     state.supervisor.dispose();
@@ -101,12 +107,12 @@ test("link registration cannot override target ownership and replacement is live
   const state = fixture();
   try {
     reviewSymlink(state.fs, "/bin/link", "test-guest");
-    state.registry.register("/bin/link", { module, adapter: "wrong-owner" });
-    expect(await state.registry.check("/bin/link")).toMatchObject({ adapter: "test" });
+    state.register("/bin/link", { module, adapter: "wrong-owner" });
+    await expect(state.registry.check("/bin/link")).resolves.toBeUndefined();
     expect(state.loads).toBe(0);
-    state.registry.unregister("/bin/test-guest");
-    await expect(state.registry.check("/bin/link")).rejects.toMatchObject({ code: "EACCES" });
-    state.registry.register("/bin/test-guest", { module, adapter: "replacement" });
+    state.unregister("/bin/test-guest");
+    await expect(state.registry.check("/bin/link")).rejects.toMatchObject({ code: "ENOEXEC" });
+    state.register("/bin/test-guest", { module, adapter: "replacement" });
     expect(await state.registry.resolve("/bin/link")).toMatchObject({ adapter: "replacement" });
     state.fs.remove("/bin/test-guest");
     state.fs.mkdirp("/bin/test-guest");
@@ -142,14 +148,16 @@ function fixture() {
   const lookups: string[] = [],
     contexts: ProcessContext[] = [],
     failures: unknown[] = [];
-  const registry = new ExecutableRegistry(
-    (path) => {
+  const reg = createMockVfsExecutableRegistry({
+    lookup: (path) => {
       lookups.push(path);
-      return lookup(fs, path);
+      return lookupTestVfsExecutable(fs, path);
     },
-    (path) => fs.readFile(path),
-  );
-  registry.register("/bin/test-guest", {
+    read: (path) => fs.readFile(path),
+    revisionForPath: (path) => testVfsFileRevision(fs, path),
+  });
+  const registry = reg.registry;
+  reg.register("/bin/test-guest", {
     adapter: "test",
     module: () => {
       loads++;
@@ -172,6 +180,8 @@ function fixture() {
   return {
     fs,
     registry,
+    register: reg.register,
+    unregister: reg.unregister,
     supervisor,
     root,
     lookups,
@@ -295,7 +305,7 @@ for (const [stateChange, code, error, status, failureType] of [
       if (stateChange === "missing") executable = "/bin/missing";
       if (stateChange === "deleted" || stateChange === "directory") state.fs.remove(executable);
       if (stateChange === "directory") state.fs.mkdirp(executable);
-      if (stateChange === "unregistered") state.registry.unregister(executable);
+      if (stateChange === "unregistered") state.unregister(executable);
       const pid = state.supervisor.reserveSpawn(state.root, request(executable));
       await state.supervisor.start(pid);
       const result = await state.supervisor.waitForExit(state.root, pid);
@@ -342,14 +352,12 @@ test("shebang execution substitutes the registered interpreter and preserves scr
   const state = fixture();
   try {
     state.fs.writeFile("/bin/interpreter", new Uint8Array(), 0o755);
-    state.registry.register("/bin/interpreter", {
+    state.register("/bin/interpreter", {
       adapter: "interpreter",
       module,
     });
     state.fs.writeFile("/bin/script", "#! /bin/interpreter -x y\nignored body", 0o755);
-    expect(await state.registry.check("./script", "/bin")).toMatchObject({
-      adapter: "interpreter",
-    });
+    await expect(state.registry.check("./script", "/bin")).resolves.toBeUndefined();
     const pid = state.supervisor.reserveSpawn(state.root, {
       ...request("./script", "/bin"),
       argv: ["./script", "first", "second"],
@@ -378,7 +386,7 @@ for (const suffix of ["   ", "\t\t", " \t \t"])
     const state = fixture();
     try {
       state.fs.writeFile("/usr/bin/env", new Uint8Array(), 0o755);
-      state.registry.register("/usr/bin/env", { adapter: "env-fixture", module });
+      state.register("/usr/bin/env", { adapter: "env-fixture", module });
       state.fs.writeFile("/bin/script", `#!/usr/bin/env node${suffix}\n`, 0o755);
       const pid = state.supervisor.reserveSpawn(state.root, {
         ...request("/bin/script"),
@@ -404,7 +412,7 @@ test("shebang lines with only trailing blanks have no optional argument", async 
   const state = fixture();
   try {
     state.fs.writeFile("/bin/interpreter", new Uint8Array(), 0o755);
-    state.registry.register("/bin/interpreter", { adapter: "interpreter", module });
+    state.register("/bin/interpreter", { adapter: "interpreter", module });
     state.fs.writeFile("/bin/script", "#!/bin/interpreter \t \t\n", 0o755);
     const pid = state.supervisor.reserveSpawn(state.root, request("/bin/script"));
     await state.supervisor.start(pid);
@@ -422,7 +430,7 @@ test("shebang execution follows a package-bin symlink while retaining its caller
   const state = fixture();
   try {
     state.fs.writeFile("/bin/interpreter", new Uint8Array(), 0o755);
-    state.registry.register("/bin/interpreter", { adapter: "interpreter", module });
+    state.register("/bin/interpreter", { adapter: "interpreter", module });
     state.fs.mkdirp("/project/node_modules/.bin");
     state.fs.writeFile("/project/vite.js", "#!/bin/interpreter\n", 0o755);
     const link = state.fs.resolveAbsolute("/project/node_modules/.bin/vite");
@@ -514,26 +522,48 @@ test("malformed shebangs retain ENOEXEC instead of guessing a shell", async () =
   }
 });
 
-test("asynchronous filesystem admission retains the exact registered program", async () => {
-  let release!: (file: { path: "/bin/test-guest"; kind: "file"; executable: true }) => void;
-  const lookup = new Promise<{ path: "/bin/test-guest"; kind: "file"; executable: true }>(
-    (resolve) => {
-      release = resolve;
+test("asynchronous filesystem admission retains the exact leased file revision", async () => {
+  let release!: (file: {
+    kind: "file";
+    executable: true;
+    fileIdentity: string;
+    contentVersion: string;
+  }) => void;
+  const firstLookup = new Promise<{
+    kind: "file";
+    executable: true;
+    fileIdentity: string;
+    contentVersion: string;
+  }>((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  let currentRev = { fileIdentity: "rev:1", contentVersion: "c:1" };
+  const reg = createMockVfsExecutableRegistry({
+    lookup: () => {
+      calls++;
+      if (calls === 1) return firstLookup;
+      return { kind: "file", executable: true, ...currentRev };
     },
-  );
-  const registry = new ExecutableRegistry(() => lookup);
-  registry.register("/bin/test-guest", { module, adapter: "original", interruptible: true });
-  const pending = registry.resolve("./test-guest", "/bin");
-  registry.unregister("/bin/test-guest");
-  registry.register("/bin/test-guest", { module, adapter: "replacement", interruptible: false });
-  release({ path: "/bin/test-guest", kind: "file", executable: true });
-  expect(await pending).toEqual({
+    revisionForPath: () => currentRev,
+  });
+  reg.register("/bin/test-guest", { module, adapter: "original", interruptible: true });
+  const pending = reg.registry.resolve("./test-guest", "/bin");
+  currentRev = { fileIdentity: "rev:2", contentVersion: "c:2" };
+  const secondToken = reg.bindings.reservePath("/bin/test-guest-v2", {
+    module,
+    adapter: "replacement",
+    interruptible: false,
+  });
+  secondToken.bind(currentRev);
+  release({ kind: "file", executable: true, fileIdentity: "rev:1", contentVersion: "c:1" });
+  expect(await pending).toMatchObject({
     kind: "module",
     module,
     adapter: "original",
     interruptible: true,
   });
-  expect(await registry.resolve("/bin/test-guest")).toEqual({
+  expect(await reg.registry.resolve("/bin/test-guest")).toMatchObject({
     kind: "module",
     module,
     adapter: "replacement",
@@ -542,15 +572,14 @@ test("asynchronous filesystem admission retains the exact registered program", a
 });
 
 test("cancellation during filesystem admission releases descriptors and never launches", async () => {
-  let release!: (file: { path: "/bin/test-guest"; kind: "file"; executable: true }) => void;
-  const lookup = new Promise<{ path: "/bin/test-guest"; kind: "file"; executable: true }>(
-    (resolve) => {
-      release = resolve;
-    },
-  );
-  const registry = new ExecutableRegistry(() => lookup);
+  let release!: (file: { kind: "file"; executable: true }) => void;
+  const lookup = new Promise<{ kind: "file"; executable: true }>((resolve) => {
+    release = resolve;
+  });
+  const reg = createMockVfsExecutableRegistry({ lookup: () => lookup });
+  const registry = reg.registry;
   let loads = 0;
-  registry.register("/bin/test-guest", {
+  reg.register("/bin/test-guest", {
     module: () => {
       loads++;
       return module;
@@ -586,13 +615,13 @@ test("cancellation during filesystem admission releases descriptors and never la
       status: 137,
     });
     expect(closed).toBe(1);
-    release({ path: "/bin/test-guest", kind: "file", executable: true });
+    release({ kind: "file", executable: true });
     await starting;
     expect(launched).toBe(0);
     expect(loads).toBe(0);
     expect(closed).toBe(1);
   } finally {
-    release({ path: "/bin/test-guest", kind: "file", executable: true });
+    release({ kind: "file", executable: true });
     supervisor.dispose();
   }
 });
@@ -600,10 +629,7 @@ test("cancellation during filesystem admission releases descriptors and never la
 test("executable checks share live admission rules without loading modules", async () => {
   const state = fixture();
   try {
-    expect(await state.registry.check("../bin/./test-guest", "/bin")).toMatchObject({
-      adapter: "test",
-      interruptible: true,
-    });
+    await expect(state.registry.check("../bin/./test-guest", "/bin")).resolves.toBeUndefined();
     expect(state.loads).toBe(0);
     expect(state.contexts).toHaveLength(0);
     for (const [path, code] of [
@@ -615,8 +641,10 @@ test("executable checks share live admission rules without loading modules", asy
     ]) {
       await expect(state.registry.check(path!)).rejects.toMatchObject({ code });
     }
-    state.registry.unregister("/bin/test-guest");
-    await expect(state.registry.check("/bin/test-guest")).rejects.toMatchObject({ code: "EACCES" });
+    state.unregister("/bin/test-guest");
+    await expect(state.registry.check("/bin/test-guest")).rejects.toMatchObject({
+      code: "ENOEXEC",
+    });
     state.fs.remove("/bin/test-guest");
     await expect(state.registry.check("/bin/test-guest")).rejects.toMatchObject({ code: "ENOENT" });
     expect(state.loads).toBe(0);
@@ -635,8 +663,11 @@ test("canceling a process does not cancel compilation shared with another proces
   });
   let loads = 0,
     launches = 0;
-  const registry = new ExecutableRegistry((path) => ({ path, kind: "file", executable: true }));
-  registry.register("/bin/test-guest", {
+  const reg = createMockVfsExecutableRegistry({
+    lookup: () => ({ kind: "file", executable: true }),
+  });
+  const registry = reg.registry;
+  reg.register("/bin/test-guest", {
     adapter: "test",
     module: () => {
       loads++;
@@ -677,9 +708,9 @@ test("absolute executable checks clamp parent-of-root without weakening WASI cap
   try {
     expect(state.fs.resolve(state.fs.preopen("/"), "../bin/test-guest")).toBe(63);
     for (const path of ["/../bin/test-guest", "/bin/../../bin/test-guest"]) {
-      expect(await state.registry.check(path)).toMatchObject({ adapter: "test" });
+      await expect(state.registry.check(path)).resolves.toBeUndefined();
     }
-    expect(await state.registry.check("../bin/test-guest", "/")).toMatchObject({ adapter: "test" });
+    await expect(state.registry.check("../bin/test-guest", "/")).resolves.toBeUndefined();
     expect(state.loads).toBe(0);
     expect(state.contexts).toHaveLength(0);
   } finally {

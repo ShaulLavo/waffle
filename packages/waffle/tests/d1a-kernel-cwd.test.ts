@@ -1136,9 +1136,10 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     // then commit FORK_EXEC sending transport cwd "/" with no stageActions chdir: fork child's
     // staged inode-pinned cwdRef must survive SpawnReceipts -> SpawnHost.attach.
     const brokerOptions = Reflect.get(f.broker, "options") as { registry: ExecutableRegistry };
-    const baseEntry = await brokerOptions.registry.check("guest", "/");
-    expect("command" in baseEntry).toBe(false);
-    if (!("command" in baseEntry)) {
+    const baseEntry = await brokerOptions.registry.resolve("guest", "/");
+    baseEntry.lease?.release();
+    expect(baseEntry.kind).toBe("module");
+    if (baseEntry.kind === "module") {
       brokerOptions.registry.register("fork-guest", {
         adapter: baseEntry.adapter,
         module: buildWasmFixture("valid"),

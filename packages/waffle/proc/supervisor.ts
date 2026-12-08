@@ -17,7 +17,6 @@ import {
   startFailureErrno,
 } from "./start-failure.js";
 import { ProcessRetirement } from "./supervisor/retirement.js";
-import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { controlLoad } from "./control.js";
 import {
   checkedSignalNumber,
@@ -30,16 +29,22 @@ import {
   terminateSignal,
 } from "./signals.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import type { ResolvedExecutable } from "./registry.js";
+import {
+  ExecutableLeaseHolder,
+  type ExecutableLeaseHandle,
+  type ResolvedExecutable,
+} from "./registry.js";
 import {
   admitPresetRecordInto,
   adoptSharedJob,
   allocateRecordSignals,
   buildRootRecord,
+  checkAdmittedIdentity,
   commitStandaloneExecSignals,
   inheritSpawnDescriptors,
   isMissingRecordError,
   prepareReservedControls,
+  ProcessAccessController,
   resolveSpawnCommandPrograms,
   snapshot,
   spawnIdentity,
@@ -97,15 +102,6 @@ import {
 
 export type { RootProcessOptions, SupervisorOptions };
 
-interface AccessRequest {
-  result?: number;
-  wake?: Int32Array;
-}
-interface ProcessAccesses {
-  next: number;
-  requests: Map<number, AccessRequest>;
-}
-
 /** Responsive control plane. launch must hand execution to a worker, never run a guest inline. */
 export class ProcessSupervisor {
   readonly table: ProcessTable;
@@ -116,14 +112,24 @@ export class ProcessSupervisor {
   private readonly jobReapClaims = new Set<(job: number) => boolean>();
   private readonly retirement: ProcessRetirement;
   private disposed = false;
-  private readonly accesses = new WeakMap<ProcessImage, ProcessAccesses>();
+  private readonly accesses: ProcessAccessController;
   constructor(options: SupervisorOptions) {
     this.options = options;
     this.table = options.table ?? new ProcessTable();
+    this.accesses = new ProcessAccessController({
+      table: this.table,
+      options: this.options,
+      accessOwner: (pid) => this.accessOwner(pid),
+      registerImageRevocation: (record, image, hook) =>
+        this.registerImageRevocation(record, image, hook),
+    });
     this.retirement = new ProcessRetirement(this.table, options, {
       disposed: () => this.disposed,
       recordKill: (record) => this.recordSignal(record, Signal.SIGKILL),
       releaseImage: (record, onError) => {
+        if (record.replacement && record.replacement.state.phase !== "done") {
+          this.safely(() => record.replacement!.releaseLease(), onError);
+        }
         this.revokeImage(record.image, (error) => {
           record.revocationFailure ??= { error };
         });
@@ -195,84 +201,16 @@ export class ProcessSupervisor {
   }
   /** Submission owns only metadata, never descriptors, workers or compiled modules. */
   accessStart(pid: number, path: string, cwd: string, wake?: Int32Array): number {
-    const record = this.accessOwner(pid);
-    const image = record.image;
-    if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0"))
-      throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if (wake && (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1))
-      throw new TypeError("access wake must be one shared int32");
-    let owner = this.accesses.get(image);
-    if (!owner) {
-      this.accesses.set(image, (owner = { next: 1, requests: new Map() }));
-      this.registerImageRevocation(record, image, () => {
-        owner!.requests.clear();
-        this.accesses.delete(image);
-      });
-    }
-    if (owner.requests.size >= MAX_ACCESS_REQUESTS || owner.next > 0x7fffffff)
-      return -ProcessErrno.AGAIN;
-    const id = owner.next++,
-      request: AccessRequest = { wake };
-    owner.requests.set(id, request);
-    void this.checkAccess(pid, image, id, path, cwd, owner, request);
-    return id;
-  }
-  private async checkAccess(
-    pid: number,
-    image: ProcessImage,
-    id: number,
-    path: string,
-    cwd: string,
-    owner: ProcessAccesses,
-    request: AccessRequest,
-  ): Promise<void> {
-    const active = () => {
-      if (this.accessOwner(pid).image !== image || image.phase !== "current")
-        throw new ProcessError(ProcessErrno.BADF, "executable query image was replaced");
-      if (owner.requests.get(id) !== request)
-        throw new ProcessError(ProcessErrno.BADF, "executable query was cancelled");
-    };
-    let result = 0;
-    try {
-      active();
-      await this.options.registry.check(path, cwd, active);
-      active();
-    } catch (error) {
-      result = executableAccessResult(error);
-    }
-    // Revocation/cancel removes the exact request before a late lookup can publish.
-    if (owner.requests.get(id) !== request) return;
-    const record = this.table.get(pid);
-    if (!record || record.image !== image || record.revoked || readOutcome(record.outcome)) {
-      owner.requests.clear();
-      this.accesses.delete(image);
-      return;
-    }
-    request.result = result;
-    if (request.wake) {
-      Atomics.add(request.wake, 0, 1);
-      Atomics.notify(request.wake, 0);
-    }
-  }
-  private access(pid: number, id: number): { owner: ProcessAccesses; request: AccessRequest } {
-    const image = this.accessOwner(pid).image;
-    const owner = this.accesses.get(image),
-      request = owner?.requests.get(id);
-    if (!owner || !request) throw new ProcessError(ProcessErrno.BADF, "unknown executable query");
-    return { owner, request };
+    return this.accesses.start(pid, path, cwd, wake);
   }
   accessReady(pid: number, id: number): boolean {
-    return this.access(pid, id).request.result !== undefined;
+    return this.accesses.ready(pid, id);
   }
   accessTake(pid: number, id: number): number {
-    const { owner, request } = this.access(pid, id);
-    if (request.result === undefined) return -ProcessErrno.AGAIN;
-    owner.requests.delete(id);
-    return request.result;
+    return this.accesses.take(pid, id);
   }
   accessCancel(pid: number, id: number): number {
-    this.access(pid, id).owner.requests.delete(id);
-    return 0;
+    return this.accesses.cancel(pid, id);
   }
   private requireLiveCaller(callerPid: number): ProcessRecord {
     const caller = this.table.require(callerPid);
@@ -557,7 +495,12 @@ export class ProcessSupervisor {
       readonly preparedExecutable?: ResolvedExecutable;
     },
   ): number {
-    this.options.assertProgramsCoherent?.();
+    try {
+      this.options.assertProgramsCoherent?.();
+    } catch (error) {
+      finalization?.preparedExecutable?.lease?.release();
+      throw error;
+    }
     return this.reserveProcess(
       parentPid,
       spec,
@@ -593,6 +536,39 @@ export class ProcessSupervisor {
       readonly preparedExecutable?: ResolvedExecutable;
     },
   ): number {
+    const preparedLease = new ExecutableLeaseHolder(finalization?.preparedExecutable?.lease);
+    try {
+      return this.reserveProcessOwned(
+        parentPid,
+        spec,
+        reservation,
+        admitted,
+        retainedDescriptors,
+        jobIdentity,
+        finalization,
+        preparedLease,
+      );
+    } finally {
+      preparedLease.release();
+    }
+  }
+  private reserveProcessOwned(
+    parentPid: number,
+    spec: SpawnRequest,
+    reservation: SpawnReservation,
+    admitted: boolean,
+    retainedDescriptors: DescriptorTable | undefined,
+    jobIdentity: SharedJobIdentity | undefined,
+    finalization:
+      | {
+          readonly finalizer: SpawnFinalizer;
+          readonly confirmDirect: () => void;
+          readonly forkExec?: true;
+          readonly preparedExecutable?: ResolvedExecutable;
+        }
+      | undefined,
+    preparedLease: ExecutableLeaseHolder,
+  ): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
     const selector = spec.job;
     const requestedLifetime = spec.jobLifetime;
@@ -603,7 +579,7 @@ export class ProcessSupervisor {
     if (!admitted && (spec.exactDescriptors || spec.fileActions?.length))
       throw new ProcessError(ProcessErrno.NOTSUP, "exact-descriptor spawn requires owner staging");
     const capturedIdentity = admitted
-      ? this.admittedIdentity(parentPid, spec, reservation)
+      ? checkAdmittedIdentity(parentPid, spec, reservation)
       : undefined;
     const parent = this.table.get(parentPid);
     const parentImage = parent?.image;
@@ -684,6 +660,8 @@ export class ProcessSupervisor {
         },
         admitted,
       );
+      // Table now owns `image.preparedExecutable` (and its lease) through launch or revokeImage.
+      preparedLease.take();
       const inserted = this.table.require(pid);
       this.retirement.trackConsumer(inserted);
       if (processKind === "process") this.retirement.clearLogicalFatal(processIdentity.pid);
@@ -777,28 +755,6 @@ export class ProcessSupervisor {
     if (controlLoad(directoryState(parent.observation).imageAdmission) !== image.generation)
       throw new ProcessError(ProcessErrno.SRCH, "spawning image admission is closed");
   }
-  private admittedIdentity(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation) {
-    const pair = snapshotLogicalProcessIdentity(reservation.processIdentity!);
-    const observation = reservation.observation;
-    if (observation?.kind !== "directory")
-      throw new ProcessError(
-        ProcessErrno.INVAL,
-        "admitted spawn requires a published directory row",
-      );
-    const state = directoryState(observation);
-    if (
-      state.parentPid !== parentPid ||
-      reservation.pid !== state.pid ||
-      checkedProcessKind(spec.processKind) !== state.processKind ||
-      pair.pid !== state.processIdentity.pid ||
-      pair.parentPid !== state.processIdentity.parentPid
-    )
-      throw new ProcessError(
-        ProcessErrno.INVAL,
-        "admitted process identity conflicts with published row",
-      );
-    return pair;
-  }
   private checkJobAdmission(job: number, admitted: boolean): void {
     if (admitted) return;
     if (this.table.job(job)?.lifetimeState === "closing")
@@ -847,6 +803,13 @@ export class ProcessSupervisor {
     const image = record.image;
     const prepared = image.preparedExecutable;
     image.preparedExecutable = undefined;
+    let leaseHolder = new ExecutableLeaseHolder(prepared?.lease);
+    const abort = new AbortController();
+    const stopAbort = this.registerImageRevocation(record, image, () => {
+      abort.abort(
+        new ProcessError(ProcessErrno.SRCH, "process exited before executable admission completed"),
+      );
+    });
     try {
       this.options.assertProgramsCoherent?.();
       if (image.forkExec && !prepared) {
@@ -869,17 +832,23 @@ export class ProcessSupervisor {
           record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
           image.request!.searchPath,
           image.request!.cwdContext,
+          { signal: abort.signal },
         ));
-      if (record.result || record.revoked) return;
+      if (!prepared && executable.lease) leaseHolder = new ExecutableLeaseHolder(executable.lease);
+      if (record.result || record.revoked || !this.imageActive(record, image)) return;
       const settled = readOutcome(record.outcome);
       if (settled) {
         this.retirement.finish(record.pid, settled);
         return;
       }
       this.options.assertProgramsCoherent?.();
+      image.executableLease = leaseHolder.take();
       await this.launchResolved(record, image, executable);
     } catch (error) {
       if (this.imageActive(record, image)) this.imageFailure(record, image, error);
+    } finally {
+      stopAbort();
+      leaseHolder.release();
     }
   }
   private async launchResolved(
@@ -1002,6 +971,14 @@ export class ProcessSupervisor {
     const image = record.image;
     let discarded: Promise<void> | undefined;
     let transferred = false;
+    const abort = new AbortController();
+    let replacementLease: ExecutableLeaseHandle | undefined;
+    const releaseReplacementLease = () => {
+      abort.abort(new ProcessError(ProcessErrno.SRCH, "replacement cancelled"));
+      const held = replacementLease;
+      replacementLease = undefined;
+      held?.release();
+    };
     const replacement: ProcessReplacement = {
       image,
       request: snapshot({ ...staged.request, job: record.job }, { job: record.job }),
@@ -1011,6 +988,8 @@ export class ProcessSupervisor {
       install: (successor) => {
         staged.install();
         if (!this.replacementActive(record, replacement)) return false;
+        successor.executableLease = replacementLease;
+        replacementLease = undefined;
         record.image = successor;
         transferred = true;
         return true;
@@ -1019,8 +998,10 @@ export class ProcessSupervisor {
         if (transferred) return Promise.resolve();
         return (discarded ??= Promise.resolve().then(() => staged.discard(staged.descriptors)));
       },
+      releaseLease: releaseReplacementLease,
       cancel: async (error = new ProcessError(ProcessErrno.SRCH, "replacement cancelled")) => {
         if (replacement.state.phase === "done") return;
+        releaseReplacementLease();
         if (replacement.state.phase === "resolving") replacement.admission?.rollback();
         replacement.state = { phase: "cancelled" };
         const discarding = replacement.discard();
@@ -1040,7 +1021,13 @@ export class ProcessSupervisor {
       },
     };
     record.replacement = replacement;
-    void this.resolveReplacement(record, replacement).catch((error) => this.report(error));
+    void this.resolveReplacement(record, replacement, abort.signal, (lease) => {
+      if (replacement.state.phase === "cancelled" || !this.replacementActive(record, replacement)) {
+        lease?.release();
+        return;
+      }
+      replacementLease = lease;
+    }).catch((error) => this.report(error));
     return replacement;
   }
   private replacementActive(record: ProcessRecord, replacement: ProcessReplacement): boolean {
@@ -1056,6 +1043,8 @@ export class ProcessSupervisor {
   private async resolveReplacement(
     record: ProcessRecord,
     replacement: ProcessReplacement,
+    abortSignal: AbortSignal,
+    adoptLease: (lease: ExecutableLeaseHandle | undefined) => void,
   ): Promise<void> {
     const active = () => {
       if (!this.replacementActive(record, replacement))
@@ -1071,7 +1060,9 @@ export class ProcessSupervisor {
         record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
         undefined,
         replacement.request.cwdContext,
+        { signal: abortSignal },
       );
+      adoptLease(resolved.lease);
       active();
       if (record.processKind === "thread")
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
@@ -1127,6 +1118,7 @@ export class ProcessSupervisor {
     try {
       await this.stopReplacementImage(record, replacement);
       if (!this.replacementActive(record, replacement)) {
+        replacement.releaseLease();
         this.adoptReplacementOutcome(record);
         return;
       }
@@ -1203,6 +1195,12 @@ export class ProcessSupervisor {
     const hooks = Array.from(image.revocations);
     image.revocations.clear();
     for (const hook of hooks) this.safely(hook, onError);
+    const prepared = image.preparedExecutable;
+    image.preparedExecutable = undefined;
+    if (prepared?.lease) this.safely(() => prepared.lease!.release(), onError);
+    const lease = image.executableLease;
+    image.executableLease = undefined;
+    if (lease) this.safely(() => lease.release(), onError);
   }
   private launchExecutable(
     context: ProcessLifecycle,

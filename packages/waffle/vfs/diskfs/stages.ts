@@ -82,6 +82,8 @@ export interface DiskfsStageHost extends DiskDirEntryOps {
   readonly released: boolean;
   allocIno(): bigint;
   allocIncarnation(): bigint;
+  nextContentVersion(current?: bigint): bigint;
+  nextMetadataVersion(current?: bigint): bigint;
   nextMutationSeq(): bigint;
   markDirty(): void;
   onStageCreated(): void;
@@ -188,8 +190,8 @@ export async function createFileStage(
     atimeNs: now,
     mtimeNs: now,
     ctimeNs: now,
-    contentVersion: 1n,
-    metadataVersion: 1n,
+    contentVersion: host.nextContentVersion(),
+    metadataVersion: host.nextMetadataVersion(),
     dirRevision: 1n,
     inodeSealed: false,
     treeSealed: false,
@@ -395,8 +397,8 @@ async function applyStageCommitMutations(
   const now = nowNs();
   node.mtimeNs = now;
   node.ctimeNs = now;
-  node.contentVersion++;
-  node.metadataVersion++;
+  node.contentVersion = host.nextContentVersion(node.contentVersion);
+  node.metadataVersion = host.nextMetadataVersion(node.metadataVersion);
   node.verifiedDigest = stage.contentHash.digest();
 
   await host.putInode(node);

@@ -6,6 +6,7 @@ import {
   type GuestLauncher,
   type ProgramPackage,
 } from "../programs/index.js";
+import { getProgramFsOwner, programFsOwners } from "../programs/fs-owner.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
@@ -223,19 +224,18 @@ test("a reinstall while disposing fails until cleanup ends, then keeps its marke
 // remove reaches the real filesystem worker. The replacement must survive.
 test("dispose never deletes a marker replaced while it runs", async () => {
   const replaced = new Set<string>();
-  const filesystem = Object.create(runtime.filesystem, {
-    remove: {
-      value: async (...args: Parameters<Runtime["filesystem"]["remove"]>) => {
-        const [path] = args;
-        if (!replaced.has(path)) {
-          replaced.add(path);
-          await runtime.filesystem.writeFile(path, `replacement ${path}\n`);
-        }
-        return runtime.filesystem.remove(...args);
-      },
+  const realOwner = getProgramFsOwner(runtime);
+  const gated: Runtime = Object.create(runtime);
+  programFsOwners.set(gated, {
+    ...realOwner,
+    async removeFileIfMatches(path, matchOptions) {
+      if (!replaced.has(path)) {
+        replaced.add(path);
+        await runtime.filesystem.writeFile(path, `replacement ${path}\n`);
+      }
+      return realOwner.removeFileIfMatches(path, matchOptions);
     },
   });
-  const gated: Runtime = Object.create(runtime, { filesystem: { value: filesystem } });
   const installation = await installPrograms(gated, [textutils], options);
   await installation.dispose();
   expect(Array.from(replaced).sort()).toEqual(["/bin/cat", "/usr/bin/cat"]);

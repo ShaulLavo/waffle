@@ -21,7 +21,6 @@ import type {
   ReconcileResult,
   RootedFilesystem,
   RuntimeViewGrants,
-  WorkspaceReleaseHandler,
 } from "../vfs/public/types.js";
 import {
   VFS_LANE_BYTES,
@@ -57,6 +56,7 @@ import {
 } from "../vfs/runtime-bridge.js";
 import type {
   BytePath,
+  ContentVersion,
   ExecutableCwdContext,
   FileIdentity,
   RootOptions,
@@ -71,12 +71,21 @@ import {
   ReplySendError,
   type Entry,
   type FileMatchResult,
-  type HostResolvedExecutable,
+  type HostAcquiredExecutableLease,
+  type HostExecutableProbe,
+  type HostFileIdentityRevision,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { RollbackError } from "./rollback-error.js";
 import type { SpawnLane, SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
+import {
+  HostPathWriteQueue,
+  runStopListenerSafe,
+  type ConditionalFileMatchOptions,
+  type HostWriteObserver,
+  type MatchFileContentOptions,
+} from "../vfs/worker/host-write-queue.js";
 import {
   FilesystemStartupStopError,
   abandonedStartupError,
@@ -92,11 +101,9 @@ import {
   movePathOnHost,
   normalizeError,
   openDirectoryHandleOnHost,
-  readExecutableOnHost,
   readFileOnHost,
   removePathOnHost,
   reportFailure,
-  resolveExecutableOnHost,
   resolvePathOnHost,
   resolveStorageKind,
   statFileOnHost,
@@ -105,13 +112,7 @@ import {
   type StorageKind,
 } from "../vfs/worker/shared-fs-helpers.js";
 export { FilesystemStartupStopError };
-import {
-  chmodOnHost,
-  matchFileContentOnHost,
-  replaceFileIfMatchesOnHost,
-  writeFileDurableOnHost,
-  writeFileOnHost,
-} from "../vfs/worker/write-file-options.js";
+import { chmodOnHost } from "../vfs/worker/write-file-options.js";
 
 export type { PathStat, StorageKind } from "../vfs/worker/shared-fs-helpers.js";
 
@@ -252,25 +253,6 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
 }
 
 /**
- * The page's answer to a kernel release request. A request delivered after the kernel's deadline
- * declines without calling the handler, and the handler gets only the time the kernel has left;
- * its signal also aborts when `ended` does, once disposal ends the kernel's parked waits.
- */
-function answerRelease(
-  handler: WorkspaceReleaseHandler,
-  workspace: string,
-  expiresAt: number,
-  ended: AbortSignal,
-): Promise<"release" | "decline"> {
-  const remainingMs = expiresAt - Date.now();
-  if (remainingMs <= 0) return Promise.resolve("decline");
-  return consentToRelease(handler, workspace, remainingMs, ended).then(
-    () => "release" as const,
-    () => "decline" as const,
-  );
-}
-
-/**
  * Page-side async filesystem façade backed by the authoritative `VfsKernelWorker`.
  * Owns no filesystem tree on the main thread; every mutation and guest lane routes
  * through the single kernel owner worker.
@@ -316,6 +298,7 @@ export class SharedFilesystem {
   private readonly siblingLanes = new Map<number, Map<number, VfsIdentity>>();
   /** Admitted host operations; `drain` joins them and sealing refuses new ones. */
   private readonly admitted = new Set<Promise<unknown>>();
+  private readonly hostOps: HostPathWriteQueue;
   /**
    * Reserves each 68 KiB lane against the runtime's shared-memory ledger before it exists. The
    * reservation is held for as long as the page can reach the lane, so a retired lane that this
@@ -480,8 +463,14 @@ export class SharedFilesystem {
     // to observe it; otherwise `readyPromise` reports that outcome.
     ready.catch(() => {});
     if (releaseHandler) {
-      client.onReleaseRequest = (workspace, expiresAt, ended) =>
-        answerRelease(releaseHandler, workspace, expiresAt, ended);
+      client.onReleaseRequest = (workspace, expiresAt, ended) => {
+        const remainingMs = expiresAt - Date.now();
+        if (remainingMs <= 0) return Promise.resolve("decline");
+        return consentToRelease(releaseHandler, workspace, remainingMs, ended).then(
+          () => "release" as const,
+          () => "decline" as const,
+        );
+      };
     }
     client.onFatal = (error) => this.failOwner(error);
     this.mounts = {
@@ -535,6 +524,12 @@ export class SharedFilesystem {
       throw this.abandonment ? this.abandonment.reason : err;
     });
     this.publicReady.catch(() => {});
+    this.hostOps = new HostPathWriteQueue({
+      host: this.host,
+      readyPromise: this.readyPromise,
+      admit: (work) => this.admit(work),
+      isClosed: () => this.sealed || this.ownershipLost || this.disposed,
+    });
     if (ownershipSignal)
       this.startupStep(() => this.abandonStartupOn(ownershipSignal), abortStartup);
   }
@@ -1102,7 +1097,7 @@ export class SharedFilesystem {
       if (admission === "admitted") return admission;
       wakeVfsLaneLost({ sab });
       if (admission === "lost") return admission;
-      if (unlisten()) runStopListener(stopped);
+      if (unlisten()) runStopListenerSafe(stopped);
       lane.kernelDone = true;
       this.retireAuthorityLane(lane);
       return admission;
@@ -1173,7 +1168,7 @@ export class SharedFilesystem {
   /** Returns whether the listener was still registered, so it ran here or will run at stop. */
   private onKernelStopped(listener: () => void): () => boolean {
     if (this.kernelStopped) {
-      runStopListener(listener);
+      runStopListenerSafe(listener);
       return () => false;
     }
     this.stopListeners.add(listener);
@@ -1684,7 +1679,7 @@ export class SharedFilesystem {
   private kernelExited(): void {
     const listeners = Array.from(this.stopListeners);
     this.stopListeners.clear();
-    for (const listener of listeners) runStopListener(listener);
+    for (const listener of listeners) runStopListenerSafe(listener);
     for (const lane of Array.from(this.authorityLanes.values())) {
       lane.kernelDone = true;
       this.retireAuthorityLane(lane);
@@ -1761,6 +1756,25 @@ export class SharedFilesystem {
     return bytes === undefined ? undefined : textDecoder.decode(bytes);
   }
 
+  /** Number of currently pinned executable leases held by this page facade. */
+  get activeExecutableLeaseCount(): number {
+    return this.hostOps.activeExecutableLeaseCount;
+  }
+
+  /** Internal observer for `ExecutableBindingStore` trusted host-write notifications. */
+  setHostWriteObserver(observer: HostWriteObserver | undefined): void {
+    this.hostOps.setHostWriteObserver(observer);
+  }
+
+  /** Internal inspection of an already-queued trusted host write at `path`. */
+  inFlightHostWrite(
+    path: string,
+  ):
+    | { readonly id: number; readonly promise: Promise<HostFileIdentityRevision | undefined> }
+    | undefined {
+    return this.hostOps.inFlightHostWrite(path);
+  }
+
   /**
    * Write and commit durably. Resolves only with a real durable commit receipt; a volatile
    * mount such as tmpfs cannot earn one, so the write rejects with `DurableWriteError`.
@@ -1770,39 +1784,25 @@ export class SharedFilesystem {
     content: Uint8Array | string,
     options?: WriteFileOptions,
   ): Promise<DurableWriteReceipt> {
-    return this.admit(() =>
-      writeFileDurableOnHost(this.host, this.readyPromise, path, content, options),
-    );
+    return this.hostOps.writeFileDurable(path, content, options);
   }
 
   flush(_path?: string): Promise<void> {
-    return this.admit(async () => {
-      await this.readyPromise;
-      await this.host.sync();
-    });
+    return this.hostOps.flush();
   }
 
   /** Every mount's commit or volatile barrier (Spec §12 `filesystem.sync`). */
   sync(): Promise<readonly SyncResult[]> {
-    return this.admit(async () => {
-      await this.readyPromise;
-      return this.host.sync();
-    });
+    return this.hostOps.sync();
   }
 
   /** A root capability served by the kernel Worker (Spec §12 `filesystem.root`). */
   root(path: BytePath, options?: RootOptions): Promise<RootedFilesystem> {
-    return this.admit(async () => {
-      await this.readyPromise;
-      return this.host.root(path, options);
-    });
+    return this.hostOps.root(path, options);
   }
 
   reconcile(volume: VolumeId, operation: OperationId): Promise<ReconcileResult> {
-    return this.admit(async () => {
-      await this.readyPromise;
-      return this.host.reconcile(volume, operation);
-    });
+    return this.hostOps.reconcile(volume, operation);
   }
 
   /** Scoped RuntimeView port for an owner-issued root (Spec §12 `createViewPort`). */
@@ -1856,46 +1856,68 @@ export class SharedFilesystem {
     return this.admit(() => resolvePathOnHost(this.host, this.readyPromise, path));
   }
 
-  /** Internal VFS-owned executable lookup for `ExecutableRegistry`. Never exposed publicly. */
-  resolveExecutable(
+  /** Internal VFS-owned executable lease acquisition for `ExecutableRegistry`. Never exposed publicly. */
+  acquireExecutableLease(
     path: string,
     cwd?: ExecutableCwdContext,
-  ): Promise<HostResolvedExecutable | undefined> {
-    return this.admit(() => resolveExecutableOnHost(this.host, this.readyPromise, path, cwd));
+    signal?: AbortSignal,
+  ): Promise<HostAcquiredExecutableLease | undefined> {
+    return this.hostOps.acquireExecutableLease(path, cwd, signal);
   }
 
-  /** Internal VFS-owned executable script/marker read for `ExecutableRegistry`. Never exposed publicly. */
-  readExecutable(path: string, cwd?: ExecutableCwdContext): Promise<Uint8Array | undefined> {
-    return this.admit(() => readExecutableOnHost(this.host, this.readyPromise, path, cwd));
+  /** Internal VFS-owned executable lease full-payload read. Never exposed publicly. */
+  readExecutableLease(leaseId: number, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+    return this.hostOps.readExecutableLease(leaseId, maxBytes);
+  }
+
+  /** Internal VFS-owned executable lease release (idempotent). Never exposed publicly. */
+  releaseExecutableLease(leaseId: number): Promise<void> {
+    return this.hostOps.releaseExecutableLease(leaseId);
+  }
+
+  /** Internal VFS-owned unpinned executable probe for `exec_access`. Never exposed publicly. */
+  probeExecutable(
+    path: string,
+    cwd?: ExecutableCwdContext,
+  ): Promise<HostExecutableProbe | undefined> {
+    return this.hostOps.probeExecutable(path, cwd);
+  }
+
+  /** Internal per-path serialized file identity lookup for `registerProgram`. Never exposed publicly. */
+  statFileIdentity(path: string): Promise<HostFileIdentityRevision | undefined> {
+    return this.hostOps.statFileIdentity(path);
+  }
+
+  /** Internal exclusive file write returning exact `{ fileIdentity, contentVersion }` for `installPrograms`. */
+  writeFileExclusiveReceipt(
+    path: string,
+    content: Uint8Array,
+    mode: number,
+  ): Promise<HostFileIdentityRevision> {
+    return this.hostOps.writeFileExclusiveReceipt(path, content, mode);
   }
 
   /** Internal read-only no-follow `ROOT_CALLER` marker/alias matcher for `installPrograms`. */
   matchFileContent(
     path: string,
     expected: Uint8Array,
-    options?: { readonly ifIdentities?: readonly FileIdentity[] },
+    options?: MatchFileContentOptions,
   ): Promise<FileMatchResult> {
-    return this.admit(() =>
-      matchFileContentOnHost(this.host, this.readyPromise, path, expected, options?.ifIdentities),
-    );
+    return this.hostOps.matchFileContent(path, expected, options);
   }
 
-  /** Internal identity-bound conditional replace-only write for `installPrograms`. */
+  /** Internal revision-bound conditional replace-only write for `installPrograms`. */
   replaceFileIfMatches(
     path: string,
     bytes: Uint8Array,
-    options: { readonly ifContent: Uint8Array; readonly ifIdentity?: FileIdentity },
-  ): Promise<FileIdentity | undefined> {
-    return this.admit(() =>
-      replaceFileIfMatchesOnHost(
-        this.host,
-        this.readyPromise,
-        path,
-        bytes,
-        options.ifContent,
-        options.ifIdentity,
-      ),
-    );
+    options: ConditionalFileMatchOptions,
+  ): Promise<{ readonly file: FileIdentity; readonly contentVersion: ContentVersion } | undefined> {
+    return this.hostOps.replaceFileIfMatches(path, bytes, options);
+  }
+
+  /** Internal revision-bound conditional remove for `installPrograms` uninstall/rollback. */
+  removeFileIfMatches(path: string, options: ConditionalFileMatchOptions): Promise<boolean> {
+    return this.hostOps.removeFileIfMatches(path, options);
   }
 
   /** Change POSIX mode bits on `path`, following symlinks across the full page namespace. */
@@ -1915,12 +1937,8 @@ export class SharedFilesystem {
     return this.admit(() => mkdirpOnHost(this.host, this.readyPromise, path));
   }
 
-  async writeFile(
-    path: string,
-    content: Uint8Array | string,
-    options?: WriteFileOptions,
-  ): Promise<void> {
-    await this.admit(() => writeFileOnHost(this.host, this.readyPromise, path, content, options));
+  writeFile(path: string, content: Uint8Array | string, options?: WriteFileOptions): Promise<void> {
+    return this.hostOps.writeFile(path, content, options);
   }
 
   remove(path: string, condition?: RemoveCondition): Promise<boolean> {
@@ -1993,13 +2011,4 @@ interface AuthorityLane {
   ownerDone: boolean;
   /** The kernel let go: it refused the lane, acknowledged its fence, or its exit was proven. */
   kernelDone: boolean;
-}
-
-/** A stop listener's throw must not stop the rest of the stop handling. */
-function runStopListener(listener: () => void): void {
-  try {
-    listener();
-  } catch {
-    // The listener's owner reports its own failure.
-  }
 }

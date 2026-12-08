@@ -20,26 +20,41 @@ import {
 import {
   DEFAULT_GUEST_GID,
   DEFAULT_GUEST_UID,
+  EXEC_LEASE_PREFIX_BYTES,
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
+  type ContentRoot,
+  type ContentVersion,
   type FileIdentity,
   type FilesystemDriver,
   type InodeId,
-  type NodeKind,
-  type InodeRecord,
-  type MountFlags,
   type MountId,
+  type NamespaceVersion,
+  type NodeKind,
+  type VfsExecutableLease,
+  type VfsExecutableProbe,
 } from "./types.js";
 
-export type ResolvedExecutablePath =
-  | { readonly path: string; readonly kind: "file"; readonly executable: boolean }
-  | { readonly path: string; readonly kind: "dir" | "socket" | "other" }
-  | { readonly path: string; readonly kind: "symlink"; readonly target: string };
+const MAX_ROLLBACK_RETRIES = 8;
+
+export interface FileRevisionMatchFilter {
+  readonly fileIdentity: FileIdentity;
+  readonly contentVersion?: ContentVersion;
+}
 
 export type MatchedFileContent =
-  | { readonly matched: true; readonly file: FileIdentity }
+  | {
+      readonly matched: true;
+      readonly file: FileIdentity;
+      readonly contentVersion: ContentVersion;
+    }
   | { readonly matched: false };
+
+export interface FileIdentityRevision {
+  readonly fileIdentity: FileIdentity;
+  readonly contentVersion: ContentVersion;
+}
 
 export const DEFAULT_EXEC_CALLER: CallerContext = Object.freeze({
   uid: DEFAULT_GUEST_UID,
@@ -49,10 +64,9 @@ export const DEFAULT_EXEC_CALLER: CallerContext = Object.freeze({
   umask: 0,
 });
 
-export interface ResolveExecutableOptions {
+export interface AcquireExecutableOptions {
   readonly cwd?: RetainedDirRef;
   readonly allowRelative?: boolean;
-  readonly followFinal?: boolean;
 }
 
 export interface EngineHostOpsBridge {
@@ -66,6 +80,7 @@ export interface EngineHostOpsBridge {
   resolveExisting(rawPath: Uint8Array, policy: ResolvePolicy): Promise<ExistingTarget>;
   readResolvedLink(target: ExistingTarget, caller: CallerContext): Promise<Uint8Array>;
   runSerializedMutation<T>(fn: () => Promise<T>): Promise<T>;
+  rollbackEpoch(): number;
   emitMutationAndInvalidate(event: {
     readonly mountId: MountId;
     readonly driver: FilesystemDriver;
@@ -79,38 +94,134 @@ export interface EngineHostOpsBridge {
   releaseMountRef(mountId: MountId): Promise<void>;
 }
 
+interface PinnedExecutableTarget {
+  readonly driver: FilesystemDriver;
+  readonly mountId: MountId;
+  readonly rev: ContentRoot;
+  readonly path: string;
+  readonly entryVersion: NamespaceVersion;
+}
+
 /**
- * Resolve an absolute path for executable admission under `caller` (default guest `1000:1000`)
- * without following a final symlink. Enforces ancestor search permissions, preserves canonical
- * paths and final symlink targets, classifies `device`/`fifo` as `"other"`, and evaluates
- * regular-file execute access via `checkInodeAccess` (deferring mount `noexec` to `exec-leases`).
+ * Linearized executable admission: resolves `path` (following symlinks), enforces ancestor search,
+ * `S_ISREG`, `X_OK`, and real mount `noexec`, pins an immutable `ContentRoot` + mount ref inside
+ * `runSerializedMutation`, retries the entire walk on any namespace rollback or metadata drift,
+ * and reads the 260-byte prefix outside the mutation turn.
  */
-export function resolveExecutablePathOp(
+export async function acquireExecutableLeaseOp(
   bridge: EngineHostOpsBridge,
   path: BytePath,
   caller: CallerContext = DEFAULT_EXEC_CALLER,
-  options?: ResolveExecutableOptions,
-): Promise<ResolvedExecutablePath | undefined> {
+  options?: AcquireExecutableOptions,
+): Promise<VfsExecutableLease | undefined> {
+  const pinned = await resolveAndPinExecutable(bridge, path, caller, options);
+  if (!pinned) return undefined;
+  let prefix: Uint8Array;
+  try {
+    prefix = await readExecutablePrefix(pinned.driver, pinned.rev);
+  } catch (err) {
+    pinned.driver.releaseRevision(pinned.rev);
+    await bridge.releaseMountRef(pinned.mountId);
+    throw err;
+  }
+  return buildExecutableLease(bridge, pinned, prefix);
+}
+
+/**
+ * Unpinned executable probe: executes the exact same linearized walk/permission/`noexec` check and
+ * prefix read as `acquireExecutableLeaseOp`, then releases `ContentRoot` and `mountRef` before
+ * returning so callers hold zero open kernel handles.
+ */
+export async function probeExecutableOp(
+  bridge: EngineHostOpsBridge,
+  path: BytePath,
+  caller: CallerContext = DEFAULT_EXEC_CALLER,
+  options?: AcquireExecutableOptions,
+): Promise<VfsExecutableProbe | undefined> {
+  const pinned = await resolveAndPinExecutable(bridge, path, caller, options);
+  if (!pinned) return undefined;
+  try {
+    const prefix = await readExecutablePrefix(pinned.driver, pinned.rev);
+    return toExecutableProbe(pinned, prefix);
+  } finally {
+    pinned.driver.releaseRevision(pinned.rev);
+    await bridge.releaseMountRef(pinned.mountId);
+  }
+}
+
+/**
+ * Linearized identity lookup for host binding (`registerProgram`): follows symlinks, checks no
+ * `X_OK` bit, and returns `{ fileIdentity, contentVersion }` for a regular file or `undefined`.
+ */
+export function statFileIdentityOp(
+  bridge: EngineHostOpsBridge,
+  path: BytePath,
+): Promise<FileIdentityRevision | undefined> {
+  const raw = encodeBytePath(path);
+  if (raw.byteLength === 0 || raw[0] !== 0x2f) {
+    return Promise.reject(
+      new VfsErrnoError(Errno.EINVAL, "File identity lookup requires an absolute path"),
+    );
+  }
+  return bridge.runSerializedMutation(async () => {
+    const root = bridge.requireRootMount();
+    for (let attempt = 0; attempt < MAX_ROLLBACK_RETRIES; attempt++) {
+      const epochBefore = bridge.rollbackEpoch();
+      let target: ExistingTarget | undefined;
+      try {
+        target = await bridge.resolveExisting(
+          raw,
+          bridge.unconfinedPolicy(root, ROOT_CALLER, true),
+        );
+      } catch (err) {
+        if (bridge.rollbackEpoch() !== epochBefore) continue;
+        if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.ENOTDIR)) {
+          return undefined;
+        }
+        throw err;
+      }
+      if (bridge.rollbackEpoch() !== epochBefore) continue;
+      if (target.inode.kind !== "file") return undefined;
+      return {
+        fileIdentity: target.inode.fileIdentity,
+        contentVersion: target.inode.contentVersion,
+      };
+    }
+    throw new VfsErrnoError(Errno.EIO, "File identity lookup exceeded rollback retries");
+  });
+}
+
+async function resolveAndPinExecutable(
+  bridge: EngineHostOpsBridge,
+  path: BytePath,
+  caller: CallerContext,
+  options?: AcquireExecutableOptions,
+): Promise<PinnedExecutableTarget | undefined> {
   const raw = encodeBytePath(path);
   const allowRelative = options?.allowRelative === true || options?.cwd !== undefined;
   if (raw.byteLength === 0 || (!allowRelative && raw[0] !== 0x2f)) {
-    return Promise.reject(
-      new VfsErrnoError(Errno.EINVAL, "Path resolution requires an absolute path"),
-    );
+    throw new VfsErrnoError(Errno.EINVAL, "Path resolution requires an absolute path");
   }
-  const followFinal = options?.followFinal === true;
-  return retryVanishedInode(() =>
-    resolveExecutablePathOnce(bridge, raw, caller, options?.cwd, followFinal),
-  );
+  return bridge.runSerializedMutation(async () => {
+    for (let attempt = 0; attempt < MAX_ROLLBACK_RETRIES; attempt++) {
+      const outcome = await attemptPinExecutable(bridge, raw, caller, options?.cwd);
+      if (outcome.kind === "retry") continue;
+      return outcome.target;
+    }
+    throw new VfsErrnoError(Errno.EIO, "Executable lease acquisition exceeded rollback retries");
+  });
 }
 
-async function resolveExecutablePathOnce(
+async function attemptPinExecutable(
   bridge: EngineHostOpsBridge,
   raw: Uint8Array,
   caller: CallerContext,
   cwd: RetainedDirRef | undefined,
-  followFinal: boolean,
-): Promise<ResolvedExecutablePath | undefined> {
+): Promise<
+  | { readonly kind: "done"; readonly target: PinnedExecutableTarget | undefined }
+  | { readonly kind: "retry" }
+> {
+  const epochBefore = bridge.rollbackEpoch();
   const root = bridge.requireRootMount();
   let finalParent:
     | { readonly mount: MountNode; readonly ino: InodeId; readonly leaf: Uint8Array }
@@ -118,30 +229,124 @@ async function resolveExecutablePathOnce(
   let target: ExistingTarget;
   try {
     target = await bridge.resolveExisting(raw, {
-      ...bridge.unconfinedPolicy(root, caller, followFinal, cwd),
+      ...bridge.unconfinedPolicy(root, caller, true, cwd),
       onFinalParent: (mount, ino, leaf) => {
         finalParent = { mount, ino, leaf };
       },
     });
   } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
+    if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT)
+      return { kind: "done", target: undefined };
     throw err;
   }
-  if (target.inode.kind === "directory") {
-    const canonical = await reconstructCanonicalDirPath(target.mount, target.inode.ino);
-    return { path: decodePathBytes(canonical), kind: "dir" };
+  if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+  if (target.inode.kind !== "file") {
+    throw new VfsErrnoError(Errno.EACCES, "Executable target is not a regular file");
   }
-  const resolved = await formatResolvedLeafPath(finalParent);
-  if (target.inode.kind === "symlink") {
-    const link = await bridge.readResolvedLink(target, caller);
-    return { path: resolved, kind: "symlink", target: decodePathBytes(link) };
+  try {
+    checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags);
+  } catch (err) {
+    if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+    throw err;
   }
-  if (target.inode.kind === "socket") return { path: resolved, kind: "socket" };
-  if (target.inode.kind !== "file") return { path: resolved, kind: "other" };
+  const canonicalPath = await formatResolvedLeafPath(finalParent);
+  if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+  const driver = target.mount.driver;
+  bridge.retainMountRef(target.mount.id);
+  let rev: ContentRoot;
+  try {
+    rev = await driver.captureRevision(caller, target.inode.ino);
+  } catch (err) {
+    await bridge.releaseMountRef(target.mount.id);
+    if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) {
+      throw new VfsErrnoError(Errno.EACCES, "Executable target does not support revision leases");
+    }
+    throw err;
+  }
+  const consistent =
+    bridge.rollbackEpoch() === epochBefore &&
+    rev.metadataVersion === target.inode.metadataVersion &&
+    rev.fileIdentity === target.inode.fileIdentity;
+  if (!consistent) {
+    driver.releaseRevision(rev);
+    await bridge.releaseMountRef(target.mount.id);
+    return { kind: "retry" };
+  }
   return {
-    path: resolved,
-    kind: "file",
-    executable: canExecuteInode(caller, target.inode, target.mount.flags),
+    kind: "done",
+    target: {
+      driver,
+      mountId: target.mount.id,
+      rev,
+      path: canonicalPath,
+      entryVersion: target.entryVersion,
+    },
+  };
+}
+
+async function readExecutablePrefix(
+  driver: FilesystemDriver,
+  rev: ContentRoot,
+): Promise<Uint8Array> {
+  const prefixLen =
+    rev.size >= BigInt(EXEC_LEASE_PREFIX_BYTES) ? EXEC_LEASE_PREFIX_BYTES : Number(rev.size);
+  if (prefixLen === 0) return new Uint8Array(0);
+  const buf = new Uint8Array(prefixLen);
+  const read = await readFromRevision(driver, rev, buf, 0n);
+  return read === prefixLen ? buf : buf.subarray(0, read);
+}
+
+function toExecutableProbe(pinned: PinnedExecutableTarget, prefix: Uint8Array): VfsExecutableProbe {
+  return {
+    path: pinned.path,
+    fileIdentity: pinned.rev.fileIdentity,
+    contentVersion: pinned.rev.contentVersion,
+    metadataVersion: pinned.rev.metadataVersion,
+    entryVersion: pinned.entryVersion,
+    size: pinned.rev.size,
+    ...(pinned.rev.verifiedDigest !== undefined
+      ? { verifiedDigest: pinned.rev.verifiedDigest }
+      : {}),
+    prefix,
+  };
+}
+
+function buildExecutableLease(
+  bridge: EngineHostOpsBridge,
+  pinned: PinnedExecutableTarget,
+  prefix: Uint8Array,
+): VfsExecutableLease {
+  let released = false;
+  let releasing: Promise<void> | undefined;
+  return {
+    ...toExecutableProbe(pinned, prefix),
+    async readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+      if (released) throw new VfsErrnoError(Errno.EBADF, "Executable lease has been released");
+      if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+        throw new VfsErrnoError(Errno.EINVAL, "Invalid executable read limit");
+      }
+      if (pinned.rev.size > BigInt(maxBytes)) {
+        throw new VfsErrnoError(Errno.ENOMEM, "Executable image exceeds maximum read size");
+      }
+      const total = Number(pinned.rev.size);
+      const buffer = new ArrayBuffer(total);
+      const bytes = new Uint8Array(buffer);
+      if (total === 0) return bytes;
+      const read = await readFromRevision(pinned.driver, pinned.rev, bytes, 0n);
+      if (read !== total) {
+        throw new VfsErrnoError(Errno.EIO, "Short read on pinned executable revision");
+      }
+      return bytes;
+    },
+    release(): Promise<void> {
+      if (releasing) return releasing;
+      released = true;
+      pinned.driver.releaseRevision(pinned.rev);
+      releasing = bridge.releaseMountRef(pinned.mountId);
+      return releasing;
+    },
   };
 }
 
@@ -193,27 +398,29 @@ export async function chmodPathOp(
 
 /**
  * Read-only, bounded, no-follow `ROOT_CALLER` check that `path` is a regular file whose live
- * revision matches `expected` bytes (and optionally one of `ifIdentities`). Never calls
+ * revision matches `expected` bytes (and optionally one of `ifRevisions`). Never calls
  * `runRootedPublish` or requires a writable mount.
  */
 export async function matchFileContentOp(
   bridge: EngineHostOpsBridge,
   path: BytePath,
   expected: Uint8Array,
-  ifIdentities?: readonly FileIdentity[],
+  ifRevisions?: readonly FileRevisionMatchFilter[],
 ): Promise<MatchedFileContent> {
-  if (ifIdentities !== undefined && ifIdentities.length === 0) return { matched: false };
+  if (ifRevisions !== undefined && ifRevisions.length === 0) return { matched: false };
   const raw = encodeBytePath(path);
   const root = bridge.requireRootMount();
   return retryVanishedInode(async () => {
     const target = await resolveNoFollowTarget(bridge, root, raw);
     if (!target || target.inode.kind !== "file") return { matched: false };
-    const file = target.inode.fileIdentity;
-    if (ifIdentities !== undefined && !ifIdentities.includes(file)) return { matched: false };
     bridge.retainMountRef(target.mount.id);
     try {
-      const matched = await inodeMatchesExpected(target.mount.driver, target.inode, expected);
-      return matched ? { matched: true, file } : { matched: false };
+      return await inodeMatchesExpected(
+        target.mount.driver,
+        target.inode.ino,
+        expected,
+        ifRevisions,
+      );
     } finally {
       await bridge.releaseMountRef(target.mount.id);
     }
@@ -248,20 +455,10 @@ async function formatResolvedLeafPath(
   return `${parentDir === "/" ? "" : parentDir}/${leaf}`;
 }
 
-function canExecuteInode(caller: CallerContext, inode: InodeRecord, flags: MountFlags): boolean {
-  try {
-    checkInodeAccess(caller, inode, ACCESS_EXEC, { ...flags, noexec: false });
-    return true;
-  } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.EACCES) return false;
-    throw err;
-  }
-}
-
 async function captureRevisionOrUnsupported(
   driver: FilesystemDriver,
   inode: InodeId,
-): Promise<Awaited<ReturnType<FilesystemDriver["captureRevision"]>> | undefined> {
+): Promise<ContentRoot | undefined> {
   try {
     return await useWalkedInode(driver.captureRevision(ROOT_CALLER, inode));
   } catch (err) {
@@ -270,19 +467,39 @@ async function captureRevisionOrUnsupported(
   }
 }
 
+function matchesRevisionFilter(
+  rev: ContentRoot,
+  ifRevisions: readonly FileRevisionMatchFilter[] | undefined,
+): boolean {
+  if (ifRevisions === undefined) return true;
+  for (const filter of ifRevisions) {
+    if (filter.fileIdentity !== rev.fileIdentity) continue;
+    if (filter.contentVersion !== undefined && filter.contentVersion !== rev.contentVersion) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 async function inodeMatchesExpected(
   driver: FilesystemDriver,
-  inode: InodeRecord,
+  inode: InodeId,
   expected: Uint8Array,
-): Promise<boolean> {
-  const rev = await captureRevisionOrUnsupported(driver, inode.ino);
-  if (!rev) return false;
+  ifRevisions?: readonly FileRevisionMatchFilter[],
+): Promise<MatchedFileContent> {
+  const rev = await captureRevisionOrUnsupported(driver, inode);
+  if (!rev) return { matched: false };
   try {
-    if (rev.size !== BigInt(expected.byteLength)) return false;
-    if (expected.byteLength === 0) return true;
+    if (!matchesRevisionFilter(rev, ifRevisions)) return { matched: false };
+    if (rev.size !== BigInt(expected.byteLength)) return { matched: false };
+    if (expected.byteLength === 0) {
+      return { matched: true, file: rev.fileIdentity, contentVersion: rev.contentVersion };
+    }
     const buf = new Uint8Array(expected.byteLength);
     const n = await readFromRevision(driver, rev, buf, 0n);
-    return n === buf.byteLength && bytesEqual(buf, expected);
+    if (n !== buf.byteLength || !bytesEqual(buf, expected)) return { matched: false };
+    return { matched: true, file: rev.fileIdentity, contentVersion: rev.contentVersion };
   } finally {
     driver.releaseRevision(rev);
   }

@@ -16,7 +16,7 @@ import {
 // Guest-spawn latency through the real runtime, broker and Workers, per workload (see
 // `SpawnLatencyWorkload`). Bun runs the default Workers in-process; browser engines use one
 // cross-origin-isolated page each. The last run of each workload also samples memory.
-//   bun tests/spawn-latency-benchmark.ts [--runs N] [--spawns N] [--workload none|file|exec]
+//   bun tests/spawn-latency-benchmark.ts [--runs N] [--spawns N] [--workload none|file|exec|pipe-cold|pipe-steady|raw-file|pipeline]
 //     [--serve PORT] [bun] [chromium] [firefox] [webkit]
 // --serve hosts a page that runs on load and reports back, for Safari on an iPhone simulator.
 const args = process.argv.slice(2);
@@ -79,6 +79,7 @@ if (targets.includes("bun")) {
           spawns,
           fsWorker: new URL("../browser/fs-worker.ts", import.meta.url),
           preview1Worker: new URL("../browser/preview1-worker.ts", import.meta.url).href,
+          ...(workload === "raw-file" ? { rawChild: true } : {}),
           ...(run === runs - 1 ? { memory: async () => process.memoryUsage().rss } : {}),
         }),
       );
@@ -103,11 +104,18 @@ const pageSources: Record<string, string> = {
   "/tests.js": "fixtures/spawn-latency.ts",
   "/fs-worker.js": "../browser/fs-worker.ts",
   "/preview1-worker.js": "../browser/preview1-worker.ts",
+  "/notification-worker.js": "../browser/notification-worker.ts",
 };
 if (ownerWorker) pageSources[ownerWorker] = OWNER_SOURCE;
 const pageOptions = (workload: SpawnLatencyWorkload) =>
   Object.assign(
-    { runs, spawns, wire: wire(workload) },
+    {
+      runs,
+      spawns,
+      wire: wire(workload),
+      notificationWorker: "/notification-worker.js",
+      ...(workload === "raw-file" ? { rawChild: true } : {}),
+    },
     ownerWorker ? { processOwnerWorker: ownerWorker } : {},
   );
 

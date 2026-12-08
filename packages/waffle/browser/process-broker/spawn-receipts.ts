@@ -122,7 +122,7 @@ interface SpawnReceived {
   readonly kind: "spawn";
   readonly pid: number;
   readonly payload: OwnerSpawnLaunchPayload;
-  readonly preparedExecutable?: ResolvedExecutable;
+  preparedExecutable?: ResolvedExecutable;
   transport?: WorkerProcessTransport;
   /** Raw wire resources before binding; kept off the transport until bound to real tokens. */
   readonly committed: readonly CommittedResource[];
@@ -500,11 +500,18 @@ export class SpawnReceipts {
   }
 
   private cleanupNoLifetimeResources(entry: SpawnReceived): unknown[] {
+    this.releasePreparedExecutable(entry);
     const reservationErrors = this.releaseReservations(entry);
     const discarded = this.discardPlain(entry.payload.transport.resources);
     entry.payload.transport.resources = discarded.remaining;
     const collectErrors = this.collectNoLifetimeProcess(entry);
     return reservationErrors.concat(discarded.errors, collectErrors);
+  }
+
+  private releasePreparedExecutable(entry: SpawnReceived): void {
+    const prepared = entry.preparedExecutable;
+    entry.preparedExecutable = undefined;
+    prepared?.lease?.release();
   }
 
   private collectNoLifetimeProcess(entry: SpawnReceived): unknown[] {
@@ -613,7 +620,15 @@ export class SpawnReceipts {
         open: () => this.host.open() && !entry.abandoned,
         rollback,
         ...(payload.forkExec ? { forkExec: true as const } : {}),
-        ...(entry.preparedExecutable ? { preparedExecutable: entry.preparedExecutable } : {}),
+        ...(entry.preparedExecutable
+          ? {
+              takePreparedExecutable: () => {
+                const prepared = entry.preparedExecutable;
+                entry.preparedExecutable = undefined;
+                return prepared;
+              },
+            }
+          : {}),
         registered: () => {
           registered = true;
           staged!.publish();
@@ -630,6 +645,8 @@ export class SpawnReceipts {
       // The child's start failure is its outcome; the admission already reported it.
     } finally {
       cancelled = true;
+      // Release any prepared FORK_EXEC executable lease never handed off to the supervisor.
+      this.releasePreparedExecutable(entry);
       // A refusal before the bind still holds raw reservations: they go back here.
       this.releaseReservations(entry);
       // A refusal the broker settled joined the undo and owns its failure; any other refusal,
@@ -823,6 +840,7 @@ export class SpawnReceipts {
   }
 
   private release(entry: Received): void {
+    if (entry.kind === "spawn") this.releasePreparedExecutable(entry);
     this.settleStamp(entry);
     this.untrack(entry);
   }

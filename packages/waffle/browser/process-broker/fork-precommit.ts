@@ -3,10 +3,11 @@ import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "../../proc/exec.js
 import { isSharedArrayBuffer } from "../../proc/intrinsics/host.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { OWNER_MAX_REQUEST_ID } from "../../proc/owner/lane.js";
-import type {
-  CommandPrograms,
-  ExecutableRegistry,
-  ResolvedExecutable,
+import {
+  ExecutableLeaseHolder,
+  type CommandPrograms,
+  type ExecutableRegistry,
+  type ResolvedExecutable,
 } from "../../proc/registry.js";
 import {
   ExecutableFormatError,
@@ -163,19 +164,25 @@ export class ForkPrecommitCache {
         context.cwdContext,
         { refuseHosted: true, signal: abort.signal },
       );
-      if (lookup.retired) return;
-      assertLive();
-      if (resolved.kind !== "module")
-        throw new ExecutableFormatError(`${context.executableName} is not a Wasm module`);
-      validateForkExecModule(resolved.module, context.executableName);
-      this.finishPending(lookup);
-      this.storePrepared({
-        sourceImage,
-        senderPid: sender.pid,
-        requestId: message.requestId,
-        reservationPid: message.reservationPid,
-        executable: resolved,
-      });
+      const leaseHolder = new ExecutableLeaseHolder(resolved.lease);
+      try {
+        if (lookup.retired) return;
+        assertLive();
+        if (resolved.kind !== "module")
+          throw new ExecutableFormatError(`${context.executableName} is not a Wasm module`);
+        validateForkExecModule(resolved.module, context.executableName);
+        this.finishPending(lookup);
+        const ownedLease = leaseHolder.take();
+        this.storePrepared({
+          sourceImage,
+          senderPid: sender.pid,
+          requestId: message.requestId,
+          reservationPid: message.reservationPid,
+          executable: ownedLease ? { ...resolved, lease: ownedLease } : resolved,
+        });
+      } finally {
+        leaseHolder.release();
+      }
       publishAndWake(sender, message.completion, 0);
     } catch (error) {
       if (lookup.retired) return;
@@ -205,7 +212,9 @@ export class ForkPrecommitCache {
     const bucket = this.prepared.get(sourceImage);
     if (!bucket) return;
     for (const [key, target] of Array.from(bucket.entries())) {
-      if (target.requestId === requestId) bucket.delete(key);
+      if (target.requestId !== requestId) continue;
+      bucket.delete(key);
+      target.executable.lease?.release();
     }
     if (bucket.size === 0) this.prepared.delete(sourceImage);
   }
@@ -230,7 +239,13 @@ export class ForkPrecommitCache {
 
   /** Evict all remaining cached targets and retire pending lookups on `image-settled`. */
   evictImage(sourceImage: number | undefined, senderPid?: number): void {
-    if (sourceImage !== undefined) this.prepared.delete(sourceImage);
+    if (sourceImage !== undefined) {
+      const bucket = this.prepared.get(sourceImage);
+      this.prepared.delete(sourceImage);
+      if (bucket) {
+        for (const target of bucket.values()) target.executable.lease?.release();
+      }
+    }
     this.retirePending(sourceImage, senderPid);
     if (senderPid !== undefined && sourceImage === undefined) {
       this.evictPreparedBySenderPid(senderPid);
@@ -246,7 +261,9 @@ export class ForkPrecommitCache {
 
   private evictBucketBySenderPid(bucket: Map<string, PreparedForkTarget>, senderPid: number): void {
     for (const [entryKey, target] of Array.from(bucket.entries())) {
-      if (target.senderPid === senderPid) bucket.delete(entryKey);
+      if (target.senderPid !== senderPid) continue;
+      bucket.delete(entryKey);
+      target.executable.lease?.release();
     }
   }
 
@@ -254,6 +271,9 @@ export class ForkPrecommitCache {
     for (const lookup of Array.from(this.pending.values())) this.failLookup(lookup);
     this.pending.clear();
     this.pendingByPid.clear();
+    for (const bucket of this.prepared.values()) {
+      for (const target of bucket.values()) target.executable.lease?.release();
+    }
     this.prepared.clear();
   }
 
@@ -307,7 +327,12 @@ export class ForkPrecommitCache {
       bucket = new Map();
       this.prepared.set(target.sourceImage, bucket);
     }
-    bucket.set(preparedKey(target.requestId, target.reservationPid), target);
+    const key = preparedKey(target.requestId, target.reservationPid);
+    const previous = bucket.get(key);
+    bucket.set(key, target);
+    if (previous && previous.executable.lease !== target.executable.lease) {
+      previous.executable.lease?.release();
+    }
   }
 
   private evictOlderForReservation(
@@ -320,6 +345,7 @@ export class ForkPrecommitCache {
     for (const [key, target] of Array.from(bucket.entries())) {
       if (target.reservationPid === reservationPid && target.requestId < currentRequestId) {
         bucket.delete(key);
+        target.executable.lease?.release();
       }
     }
     if (bucket.size === 0) this.prepared.delete(sourceImage);
@@ -335,6 +361,7 @@ export class ForkPrecommitCache {
       if (target.reservationPid !== reservationPid) continue;
       if (maxRequestId !== undefined && target.requestId > maxRequestId) continue;
       bucket.delete(key);
+      target.executable.lease?.release();
     }
     if (bucket.size === 0) this.prepared.delete(sourceImage);
   }

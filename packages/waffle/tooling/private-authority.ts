@@ -86,6 +86,10 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Page-owned one-shot spawn finalizer state machine, not imported by the guest bootstrap.",
   "proc/table.ts": "Page-owned process table, not imported by the guest bootstrap.",
   "proc/registry.ts": "Page-owned process registry, not imported by the guest bootstrap.",
+  "proc/bindings.ts":
+    "Page-owned VFS executable binding store, not imported by the guest bootstrap.",
+  "core/preview1-abi.ts":
+    "Page-owned static Preview 1 ABI inventory, not imported by the guest bootstrap.",
   "proc/supervisor/worker-broker-helpers.ts":
     "Page-owned worker-broker helpers, not imported by the guest bootstrap.",
   "proc/worker-broker.ts": "Page-owned message broker, not imported by the guest bootstrap.",

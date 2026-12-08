@@ -1,4 +1,4 @@
-import { joinPathComponents, parseBytePath, validateEntryName } from "./bytes.js";
+import { isDot, isDotDot, joinPathComponents, parseBytePath, validateEntryName } from "./bytes.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { SharedOfdState, VfsOpenFile } from "./ofd.js";
 import {
@@ -45,6 +45,7 @@ export interface DriverAttachment {
   readonly coveredInodes: Map<InodeId, number>;
   refCount: number;
   released: boolean;
+  unsubRollback?: () => void;
 }
 
 export interface MountNode {
@@ -365,7 +366,7 @@ export function buildSharedOfdState(params: {
 }
 
 /** Create a new regular file inside a resolved missing parent directory for `O_CREAT`. */
-export async function createFileInMissingParent(params: {
+async function createFileInMissingParent(params: {
   readonly mountId: MountId;
   readonly driver: FilesystemDriver;
   readonly flags: MountFlags;
@@ -765,6 +766,76 @@ interface ParentLeafTarget {
   };
   readonly leaf: Uint8Array;
   readonly trailingSlash: boolean;
+}
+
+export async function resolveOrCreateOpenTarget(params: {
+  readonly rawPath: Uint8Array;
+  readonly options: OpenOptions;
+  readonly policy: ResolvePolicy;
+  readonly assertLive?: () => Promise<void>;
+  readonly resolveUnified: (
+    rawPath: Uint8Array,
+    policy: ResolvePolicy,
+  ) => Promise<UnifiedResolveResult>;
+  readonly emitMutation: (ev: MutationWatchEvent) => Promise<void>;
+}): Promise<{ readonly target: ExistingTarget; readonly createdNow: boolean }> {
+  const { rawPath, options, policy, assertLive, resolveUnified, emitMutation } = params;
+  const followFinal = !options.noFollow && !options.exclusive;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (assertLive) await assertLive();
+    const resolved = await resolveUnified(rawPath, {
+      ...policy,
+      followFinal,
+      allowMissingLeaf: true,
+    });
+    if (resolved.kind === "existing") {
+      if (!options.exclusive) return { target: resolved, createdNow: false };
+      throw new VfsErrnoError(Errno.EEXIST, "File already exists");
+    }
+    try {
+      const created = await createFileInMissingParent({
+        mountId: resolved.mount.id,
+        driver: resolved.mount.driver,
+        flags: resolved.mount.flags,
+        parent: resolved.parent,
+        leaf: resolved.leaf,
+        trailingSlash: resolved.trailingSlash,
+        linkChainTag: resolved.linkChainTag,
+        options,
+        caller: policy.caller,
+        emitMutation,
+      });
+      return {
+        target: {
+          kind: "existing",
+          mount: resolved.mount,
+          inode: created.inode,
+          entryVersion: created.entryVersion,
+          linkChainTag: resolved.linkChainTag,
+          trailingSlash: false,
+        },
+        createdNow: true,
+      };
+    } catch (err) {
+      if (
+        !options.exclusive &&
+        isVfsErrnoError(err) &&
+        (err.errno === Errno.EEXIST || err.errno === Errno.ESTALE) &&
+        attempt === 0
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new VfsErrnoError(Errno.EEXIST, "Concurrent create contention");
+}
+
+export function walkVirtualDirectory(component: Uint8Array, depth: number): number {
+  if (isDot(component)) return depth;
+  if (isDotDot(component)) return depth - 1;
+  validateEntryName(component);
+  return depth + 1;
 }
 
 /** Enforce POSIX trailing-slash directory requirements on rename operands before mutation. */

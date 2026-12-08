@@ -282,8 +282,7 @@ test("a standalone registry admits custom module and script registrations withou
     adapter: "custom-script",
     script: { interpreter: "custom-module", prepare: async () => {} },
   });
-  const checked = await registry.check("custom-script");
-  expect(checked).toMatchObject({ adapter: "custom-script", module });
+  await expect(registry.check("custom-script")).resolves.toBeUndefined();
   const resolved = await registry.resolve("custom-script");
   expect(resolved).toMatchObject({ kind: "module", adapter: "custom-script", module });
 });
