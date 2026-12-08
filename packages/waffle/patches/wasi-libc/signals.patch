@@ -248,7 +248,7 @@ new file mode 100644
 index 0000000..97c8d5c
 --- /dev/null
 +++ i/libc-bottom-half/sources/waffle-signal.c
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,192 @@
 +// Signal dispositions, the signal mask and handler dispatch over Waffle's kernel.
 +//
 +// The kernel owns each signal's disposition, its pending delivery and whether the process
@@ -263,6 +263,7 @@ index 0000000..97c8d5c
 +#include <signal.h>
 +#include <stdint.h>
 +#include <string.h>
++#include <wasi/waffle_fork.h>
 +
 +#define WAFFLE_IMPORT(name) \
 +  __attribute__((__import_module__("runtime_proc"), __import_name__(#name)))
@@ -275,10 +276,6 @@ index 0000000..97c8d5c
 +int __waffle_runtime_signal_mask(int how, const uint64_t *set, uint64_t *old);
 +// The signals that are both blocked and pending.
 +WAFFLE_IMPORT(signal_pending) int __waffle_runtime_signal_pending(uint64_t *set);
-+
-+// Defined in waffle-fork.o when the fork profile is linked. Outside the fork profile this
-+// stays unresolved (null) so non-fork builds keep zero fork imports and zero setjmp links.
-+extern void __waffle_fork_longjmp(void) __attribute__((__weak__));
 +
 +__attribute__((__visibility__("hidden"))) int __sigaction(int, const struct sigaction *,
 +                                                          struct sigaction *);

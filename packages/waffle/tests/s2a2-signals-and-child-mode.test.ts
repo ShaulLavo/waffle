@@ -342,15 +342,22 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
   // spawn_error(0) reads child slot
   const errLen = imp.spawn_error!(0, 0, 64);
   expect(errLen).toBe("child-exec-err".length);
-  // EPERM rows
+  // EPERM rows (including non-self target with invalid signal -> EPERM takes precedence over EINVAL)
   expect(imp.kill!(parentPid, Signal.SIGTERM)).toBe(-EPERM);
   expect(imp.kill!(siblingPid, Signal.SIGTERM)).toBe(-EPERM);
+  expect(imp.kill!(-1, 999)).toBe(-EPERM);
+  expect(imp.kill!(-childPid, 999)).toBe(-EPERM);
+  expect(imp.kill!(parentPid, 999)).toBe(-EPERM);
+  expect(imp.kill!(siblingPid, 999)).toBe(-EPERM);
   expect(imp.kill_job!(1, Signal.SIGTERM)).toBe(-EPERM);
+  expect(imp.kill_job!(1, 999)).toBe(-EPERM);
   expect(imp.kill_group!(parentPid, Signal.SIGTERM)).toBe(-EPERM);
+  expect(imp.kill_group!(parentPid, 999)).toBe(-EPERM);
   expect(imp.getpgid!(siblingPid)).toBe(-EPERM);
   expect(imp.getsid!(siblingPid)).toBe(-EPERM);
-  // Child self-kill probe 0 -> 0
+  // Child self-kill: probe 0 -> 0, invalid signal -> EINVAL
   expect(imp.kill!(childPid, 0)).toBe(0);
+  expect(imp.kill!(childPid, 999)).toBe(-ProcessErrno.INVAL);
   // ENOSYS rows
   expect(imp.spawn!(0, 0)).toBe(-WASI_ENOSYS);
   expect(imp.access_start!(0, 0, 0, 0)).toBe(-WASI_ENOSYS);
@@ -489,13 +496,14 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
   expect(imp.default_signal!(Signal.SIGABRT)).toBe(1);
   expect(lastForkExit).toEqual({ kind: "signaled", code: Signal.SIGABRT });
 
-  // Restore parent view and confirm parent's spawnDiagnostic and descriptors survived untouched!
+  // Restore parent view and confirm parent's spawnDiagnostic, descriptors, and kill signal validation survived!
   abi.exitChildMode();
   descriptors.exitForkChild();
   signalView.signals = parentSignals;
   signalView.spawnDiagnostic = "parent-diag-kept";
   expect(descriptors.get(parentFd)).toBeDefined();
   expect(signalView.spawnDiagnostic).toBe("parent-diag-kept");
+  expect(imp.kill!(siblingPid, 999)).toBe(-ProcessErrno.INVAL);
 });
 
 test("Gate 6: memory snapshot, memory.grow zeroing, landing restore, observation charge/uncharge, pre-entry rollback, profile refusals, and thread route stubs", () => {

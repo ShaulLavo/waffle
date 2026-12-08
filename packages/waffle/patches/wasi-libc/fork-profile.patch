@@ -72,7 +72,7 @@ new file mode 100644
 index 0000000..e9ee09d
 --- /dev/null
 +++ w/libc-bottom-half/sources/waffle-fork.c
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,71 @@
 +// Waffle's opt-in Phase 1 C fork-to-exec profile over runtime_proc.fork_{begin,exit,restore}.
 +// Compiled at -O2 with exnref SjLj (-mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false
 +// -fno-lto) so __waffle_fork's landing path allocates no shadow stack frame.
@@ -133,11 +133,12 @@ index 0000000..e9ee09d
 +}
 +
 +void __waffle_fork_try_exit(int status) {
-+  if (!__waffle_in_fork_child)
++  if (!__waffle_fork_is_child())
 +    return;
 +  int32_t rc = __waffle_rp_fork_exit(status & 0xff);
 +  if (rc > 0)
 +    __waffle_fork_longjmp();
++  __builtin_trap();
 +}
 +
 +int __waffle_fork_is_child(void) {
@@ -165,17 +166,17 @@ index f1a9765..f02b45e 100644
 +
  int kill(pid_t pid, int sig) {
 +  if (__waffle_fork_is_child && __waffle_fork_is_child()) {
++    if (pid != 0 && pid != __waffle_rp_process_id()) {
++      errno = EPERM;
++      return -1;
++    }
 +    if (!valid_kill_signal(sig)) {
 +      errno = EINVAL;
 +      return -1;
 +    }
-+    if (pid == 0 || pid == __waffle_rp_process_id()) {
-+      if (sig == 0)
-+        return 0;
-+      return raise(sig);
-+    }
-+    errno = EPERM;
-+    return -1;
++    if (sig == 0)
++      return 0;
++    return raise(sig);
 +  }
    if (pid == 0)
      return kill_group_dispatch(0, sig);

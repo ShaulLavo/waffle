@@ -473,160 +473,523 @@ for (const retiredName of ["fd_filestat_get_ext", "path_filestat_get_ext"] as co
   });
 }
 
-function forkProfileModuleBytes(options: {
+function wasmFunctionBody(locals: readonly (readonly [number, number])[], instrs: readonly number[]) {
+  const localBytes = integer(locals.length).concat(
+    locals.flatMap(([count, type]) => integer(count).concat([type])),
+  );
+  const body = localBytes.concat(Array.from(instrs), [0x0b]);
+  return integer(body.length).concat(body);
+}
+
+function forkBinaryModule(options: {
   readonly forkImports?: readonly string[];
   readonly includeTag?: boolean;
   readonly mutableGlobals?: number;
+  readonly spGlobalName?: string;
+  readonly exportedMutableGlobalName?: string;
   readonly passiveData?: boolean;
+  readonly passiveElementFlags?: 1 | 5;
+  readonly includeTable?: boolean;
+  readonly definedTypes?: readonly number[];
+  readonly bodies?: readonly number[][];
+  readonly funcNames?: readonly (readonly [number, string])[];
+  readonly extraTypes?: readonly number[][];
 }) {
   const {
     forkImports = ["fork_begin", "fork_restore", "fork_exit"],
     includeTag = true,
     mutableGlobals = 1,
+    spGlobalName = "__stack_pointer",
+    exportedMutableGlobalName,
     passiveData = false,
+    passiveElementFlags,
+    includeTable = false,
+    definedTypes = [0],
+    bodies = [wasmFunctionBody([], [])],
+    funcNames = [],
+    extraTypes = [],
   } = options;
+  // Type 0: () -> ()
+  // Type 1: () -> i32  (fork_begin / fork_restore)
+  // Type 2: (i32) -> i32  (fork_exit / __waffle_fork)
+  const types: number[][] = [
+    [0x60, 0, 0],
+    [0x60, 0, 1, 0x7f],
+    [0x60, 1, 0x7f, 1, 0x7f],
+  ].concat(extraTypes.map((entry) => Array.from(entry)));
+  const importTypeOf = (name: string) => (name === "fork_exit" ? 2 : 1);
   const imports = integer(forkImports.length).concat(
-    forkImports.flatMap((name) => text("runtime_proc").concat(text(name), [0, 0])),
+    forkImports.flatMap((name) => text("runtime_proc").concat(text(name), [0, importTypeOf(name)])),
   );
+  const tableSection = includeTable ? section(4, [1, 0x70, 0, 1]) : [];
   const globals: number[] = [];
   for (let index = 0; index < mutableGlobals; index++) {
-    globals.push(0x7f, 1, 0x41, 0, 0x0b);
+    globals.push(0x7f, 1, 0x41, 0x80, 0x80, 0x04, 0x0b); // i32.const 65536
   }
   globals.push(0x7f, 0, 0x41, 0, 0x0b);
   const globalSection = section(6, integer(mutableGlobals + 1).concat(globals));
+  const exportSection = exportedMutableGlobalName
+    ? section(7, [1].concat(text(exportedMutableGlobalName), [3, 0]))
+    : [];
   const tagSection = includeTag ? section(13, [1, 0, 0]) : [];
-  const dataSection = passiveData ? section(11, [1, 1, 1, 0x41]) : [];
+  const elementSection =
+    passiveElementFlags === 1
+      ? section(9, [1, 1, 0x00, 0])
+      : passiveElementFlags === 5
+        ? section(9, [1, 5, 0x70, 0])
+        : [];
   const dataCountSection = passiveData ? section(12, [1]) : [];
+  const dataSection = passiveData ? section(11, [1, 1, 1, 0x41]) : [];
+  const nameSubsections: number[] = [];
+  if (funcNames.length > 0) {
+    const fnPayload = integer(funcNames.length).concat(
+      funcNames.flatMap(([idx, name]) => integer(idx).concat(text(name))),
+    );
+    nameSubsections.push(1, ...integer(fnPayload.length), ...fnPayload);
+  }
+  if (mutableGlobals > 0 && spGlobalName !== "") {
+    const globPayload = [1, 0].concat(text(spGlobalName));
+    nameSubsections.push(7, ...integer(globPayload.length), ...globPayload);
+  }
+  const nameSection =
+    nameSubsections.length > 0 ? section(0, text("name").concat(nameSubsections)) : [];
   return new Uint8Array(
     [0, 97, 115, 109, 1, 0, 0, 0].concat(
-      section(1, [1, 0x60, 0, 0]),
+      section(1, integer(types.length).concat(...types)),
       section(2, imports),
-      section(3, [1, 0]),
+      section(3, integer(definedTypes.length).concat(Array.from(definedTypes))),
+      tableSection,
       section(5, [1, 1, 1].concat(integer(4096))),
       tagSection,
       globalSection,
+      exportSection,
+      elementSection,
       dataCountSection,
-      section(10, [1, 2, 0, 0x0b]),
+      section(10, integer(bodies.length).concat(...bodies)),
       dataSection,
+      nameSection,
     ),
   );
 }
 
-test("Layer 3 fork profile verifier checks imports, standard EH, globals, data segments, and landing paths", () => {
-  fixture((path, sdk, setDisassembly) => {
-    const cleanHelper = [
-      "00000001 <__waffle_fork>:",
-      "  local.get 0",
-      "  if",
-      "    call 1",
-      "    return",
-      "  end",
-      "  call 0",
-      "  end",
-    ].join("\n");
-    const cleanInlined = [
-      "00000001 <main>:",
-      "  try_table (catch 0 0)",
-      "  local.get 0",
-      "  if",
-      "    call 1",
-      "    br 1",
-      "  end",
-      "  call 0",
-      "  end",
-    ].join("\n");
+// Helper func index 3 (__waffle_fork(i32) -> i32): frame-free, returns fork_restore() when arg != 0.
+const cleanHelperBody = wasmFunctionBody(
+  [],
+  [
+    0x20, 0, // local.get 0
+    0x04, 0x40, // if void
+    0x10, 1, // call 1 (fork_restore)
+    0x0f, // return
+    0x0b, // end
+    0x10, 0, // call 0 (fork_begin)
+  ],
+);
 
-    writeFileSync(path, forkProfileModuleBytes({}));
-    setDisassembly(cleanHelper);
-    verifyWasiGuest(path, { sdk, forkProfile: "required" });
+// EH caller func index 4 (main() -> i32): allocates pre-snapshot frame, loops with try_table catch
+// restoring pre-catch $fp, calls helper (func 3), then legitimately reads original fork frame.
+const cleanEhCallerBody = wasmFunctionBody(
+  [[2, 0x7f]], // local 0: $fp, local 1: landed
+  [
+    0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = sp - 16; sp = $fp
+    0x03, 0x40, // loop
+    0x02, 0x40, // block (catch target)
+    0x1f, 0x40, 1, 0x00, 0, 0, // try_table (catch tag=0 label=0)
+    0x20, 1, // local.get 1 (landed)
+    0x10, 3, // call 3 (__waffle_fork)
+    0x1a, // drop
+    0x20, 0, 0x28, 2, 0, // legitimate parent-frame read: i32.load [$fp+0]
+    0x20, 0, 0x41, 16, 0x6a, 0x24, 0, // epilogue: sp = $fp + 16
+    0x0f, // return
+    0x0b, // end try_table
+    0x00, // unreachable
+    0x0b, // end catch block
+    0x20, 0, 0x24, 0, // catch: restore sp = $fp
+    0x41, 1, 0x21, 1, // landed = 1
+    0x0c, 0, // br loop
+    0x0b, // end loop
+    0x41, 0,
+  ],
+);
+
+// Inlined EH landing func index 3 (main() -> i32): try_table catch reaches direct call fork_restore
+// with pre-snapshot frame + legitimate post-landing read from original fork frame.
+const cleanInlinedBody = wasmFunctionBody(
+  [[2, 0x7f]], // local 0: $fp, local 1: landed
+  [
+    0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = sp - 16; sp = $fp
+    0x03, 0x40, // loop
+    0x02, 0x40, // block (catch target)
+    0x1f, 0x40, 1, 0x00, 0, 0, // try_table (catch tag=0 label=0)
+    0x02, 0x7f, // block (result i32)
+    0x20, 1, // local.get 1
+    0x04, 0x40, // if
+    0x10, 1, // call 1 (fork_restore)
+    0x0c, 1, // br block
+    0x0b, // end if
+    0x10, 0, // call 0 (fork_begin)
+    0x0b, // end block
+    0x1a, // drop
+    0x20, 0, 0x28, 2, 0, // legitimate parent-frame read: i32.load [$fp+0]
+    0x20, 0, 0x41, 16, 0x6a, 0x24, 0, // epilogue
+    0x0f, // return
+    0x0b, // end try_table
+    0x00, // unreachable
+    0x0b, // end catch block
+    0x20, 0, 0x24, 0, // restore sp = $fp
+    0x41, 1, 0x21, 1, // landed = 1
+    0x0c, 0, // br loop
+    0x0b, // end loop
+    0x41, 0,
+  ],
+);
+
+test("Layer 3 fork profile binary verifier validates real Wasm control flow, frame provenance, and module state", () => {
+  fixture((path, sdk) => {
+    const assertValidAndVerify = (bytes: Uint8Array, mode: "required" | "none") => {
+      assert.ok(WebAssembly.validate(bytes), "test fixture must be a valid Wasm module");
+      writeFileSync(path, bytes);
+      verifyWasiGuest(path, { sdk, forkProfile: mode });
+    };
+    const assertValidAndReject = (bytes: Uint8Array, pattern: RegExp) => {
+      assert.ok(WebAssembly.validate(bytes), "negative fixture must be a valid Wasm module");
+      writeFileSync(path, bytes);
+      assert.throws(() => verifyWasiGuest(path, { sdk, forkProfile: "required" }), pattern);
+    };
+
+    // 1. Positive: out-of-line frame-free helper + EH caller reading original fork frame after landing.
+    const cleanOutOfLine = forkBinaryModule({
+      definedTypes: [2, 1],
+      bodies: [cleanHelperBody, cleanEhCallerBody],
+      funcNames: [
+        [3, "__waffle_fork"],
+        [4, "main"],
+      ],
+    });
+    assertValidAndVerify(cleanOutOfLine, "required");
     assert.throws(
       () => verifyWasiGuest(path, { sdk, forkProfile: "none" }),
       /non-fork guest must not import runtime_proc\.fork_begin/,
     );
 
-    setDisassembly(cleanInlined);
-    verifyWasiGuest(path, { sdk, forkProfile: "required" });
+    // 2. Positive: inlined fork_restore inside EH caller reading original fork frame after landing.
+    const cleanInlined = forkBinaryModule({
+      definedTypes: [1],
+      bodies: [cleanInlinedBody],
+      funcNames: [[3, "main"]],
+    });
+    assertValidAndVerify(cleanInlined, "required");
 
-    // Legacy EH opcodes fail Layer 3.
-    setDisassembly(["00000001 <__waffle_fork>:", "  try", "  call 1", "  catch 0", "  end"].join("\n"));
+    // 3. Negative: reload after conditional branch (br_if) fallthrough in frame-free landing helper.
+    const reloadAfterBrIf = wasmFunctionBody(
+      [[1, 0x7f]],
+      [
+        0x02, 0x40, // block
+        0x10, 1, // call 1 (fork_restore)
+        0x21, 1, // local.set 1
+        0x20, 0, 0x0d, 0, // local.get 0; br_if 0 (fallthrough still reloads!)
+        0x41, 0, 0x28, 2, 0, 0x0f, // i32.const 0; i32.load; return
+        0x0b, // end block
+        0x20, 1,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [reloadAfterBrIf, cleanEhCallerBody],
+        funcNames: [
+          [3, "bad_br_if_helper"],
+          [4, "main"],
+        ],
+      }),
+      /reads linear memory after fork_restore/,
+    );
+
+    // 4. Negative: reload at an if/end block join after fork_restore in landing helper.
+    const reloadAtBlockJoin = wasmFunctionBody(
+      [],
+      [
+        0x20, 0, // local.get 0
+        0x04, 0x7f, // if (result i32)
+        0x10, 1, // call 1 (fork_restore)
+        0x05, // else
+        0x10, 0, // call 0 (fork_begin)
+        0x0b, // end if -> join!
+        0x1a, // drop
+        0x41, 0, 0x28, 2, 0, // reload after block join
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [reloadAtBlockJoin, cleanEhCallerBody],
+        funcNames: [
+          [3, "bad_join_helper"],
+          [4, "main"],
+        ],
+      }),
+      /reads linear memory after fork_restore/,
+    );
+
+    // 5. Negative: reload across a helper call boundary (outer wrapper calls clean inner helper).
+    const innerCleanRestore = wasmFunctionBody([], [0x10, 1]); // func 3: () -> i32 { call fork_restore }
+    const outerWrapperWithFrameReload = wasmFunctionBody(
+      [[1, 0x7f]],
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // allocates frame!
+        0x10, 3, // call innerCleanRestore
+        0x1a,
+        0x20, 1, 0x28, 2, 0, // reloads from post-snapshot frame across helper boundary!
+        0x20, 1, 0x41, 16, 0x6a, 0x24, 0,
+      ],
+    ); // func 4: (i32) -> i32
+    const outerWrapperFrameFreeReload = wasmFunctionBody(
+      [],
+      [
+        0x10, 3, // call innerCleanRestore
+        0x1a,
+        0x41, 0, 0x28, 2, 0, // reloads memory across helper boundary even without SP alloc
+      ],
+    );
+    const callerOfFunc4 = wasmFunctionBody(
+      [[2, 0x7f]],
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1, 0x10, 4, // call 4 (outer wrapper)
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0, 0x0f,
+        0x0b, 0x00, 0x0b,
+        0x20, 0, 0x24, 0, 0x41, 1, 0x21, 1, 0x0c, 0,
+        0x0b, 0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1, 2, 1],
+        bodies: [innerCleanRestore, outerWrapperWithFrameReload, callerOfFunc4],
+        funcNames: [
+          [3, "inner_restore"],
+          [4, "outer_wrapper"],
+          [5, "main"],
+        ],
+      }),
+      /allocates a post-snapshot stack frame/,
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1, 2, 1],
+        bodies: [innerCleanRestore, outerWrapperFrameFreeReload, callerOfFunc4],
+        funcNames: [
+          [3, "inner_restore"],
+          [4, "outer_wrapper"],
+          [5, "main"],
+        ],
+      }),
+      /reads linear memory after fork_restore/,
+    );
+
+    // 6. Negative: unverified helper call after fork_restore inside landing helper.
+    const peekMemory = wasmFunctionBody([], [0x41, 0, 0x28, 2, 0]); // func 4: () -> i32
+    const helperCallsAfterRestore = wasmFunctionBody(
+      [],
+      [
+        0x10, 1, // call fork_restore
+        0x1a,
+        0x10, 4, // call peekMemory
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1, 1],
+        bodies: [helperCallsAfterRestore, peekMemory, cleanEhCallerBody],
+        funcNames: [
+          [3, "bad_call_after"],
+          [4, "peek"],
+          [5, "main"],
+        ],
+      }),
+      /calls an unverified function after fork_restore/,
+    );
+
+    // 7. Negative: stack allocation in a dominating block on the catch-to-restore path.
+    const dominatingBlockSpAlloc = wasmFunctionBody(
+      [[2, 0x7f]],
+      [
+        0x03, 0x40, // loop
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // post-catch SP allocation in dominating block!
+        0x02, 0x40, // block (catch target)
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x04, 0x40,
+        0x10, 1, // call fork_restore
+        0x0f,
+        0x0b,
+        0x10, 0, 0x0f,
+        0x0b, 0x00, 0x0b,
+        0x41, 1, 0x21, 1, 0x0c, 0, // catch loops back above the SP allocation!
+        0x0b, 0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [dominatingBlockSpAlloc],
+        funcNames: [[3, "bad_dom_alloc"]],
+      }),
+      /allocates or mutates __stack_pointer before fork_restore/,
+    );
+
+    // 8. Negative: disconnected try_table (catch exits without reaching fork_restore, or lives in another function).
+    const disconnectedTryTable = wasmFunctionBody(
+      [],
+      [
+        0x02, 0x40, // catch block: catches and immediately returns 0 without reaching call 1
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x10, 1, // call fork_restore (unreachable from catch target!)
+        0x0f,
+        0x0b,
+        0x0b,
+        0x41, 0,
+        0x0f,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [disconnectedTryTable],
+        funcNames: [[3, "disconnected_main"]],
+      }),
+      /disconnected from any standard EH try_table caller/,
+    );
+    const unrelatedTryTable = wasmFunctionBody(
+      [],
+      [
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x0b,
+        0x0b,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 0],
+        bodies: [cleanHelperBody, unrelatedTryTable],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "unrelated_eh"],
+        ],
+      }),
+      /disconnected from any standard EH try_table caller/,
+    );
+
+    // 9. Negative: passive element segments (flags 1 and 5).
+    for (const passiveElementFlags of [1, 5] as const) {
+      assertValidAndReject(
+        forkBinaryModule({
+          definedTypes: [2, 1],
+          bodies: [cleanHelperBody, cleanEhCallerBody],
+          passiveElementFlags,
+        }),
+        /forbids passive element segments/,
+      );
+    }
+
+    // 10. Negative: passive data segment.
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, cleanEhCallerBody],
+        passiveData: true,
+      }),
+      /forbids passive data segments/,
+    );
+
+    // 11. Negative: mutable global not named __stack_pointer (via name section or export).
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, cleanEhCallerBody],
+        spGlobalName: "not_stack_pointer",
+      }),
+      /must be named __stack_pointer/,
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, cleanEhCallerBody],
+        spGlobalName: "",
+        exportedMutableGlobalName: "leaked_global",
+      }),
+      /must be __stack_pointer/,
+    );
+
+    // 12. Negative: extra mutable global.
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, cleanEhCallerBody],
+        mutableGlobals: 2,
+      }),
+      /allows only __stack_pointer as a mutable global/,
+    );
+
+    // 13. Negative: table mutation instruction (table.set).
+    const tableMutBody = wasmFunctionBody([], [0x41, 0, 0xd0, 0x70, 0x26, 0]);
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1, 0],
+        bodies: [cleanHelperBody, cleanEhCallerBody, tableMutBody],
+        includeTable: true,
+      }),
+      /forbids mutable table instructions/,
+    );
+
+    // 14. Negative: legacy EH opcode (try/catch).
+    const legacyEhBody = wasmFunctionBody([], [0x06, 0x40, 0x10, 1, 0x1a, 0x07, 0, 0x0b, 0x41, 0]);
+    writeFileSync(
+      path,
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [legacyEhBody],
+      }),
+    );
     assert.throws(
       () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
       /forbids legacy EH opcodes/,
     );
 
-    // Post-snapshot stack frame in landing helper fails Layer 3.
-    setDisassembly(
-      [
-        "00000001 <__waffle_fork>:",
-        "  global.get 0",
-        "  i32.const 16",
-        "  i32.sub",
-        "  global.set 0",
-        "  call 1",
-        "  return",
-      ].join("\n"),
-    );
-    assert.throws(
-      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
-      /allocates a post-snapshot stack frame/,
-    );
-
-    // Memory load after fork_restore on an inlined landing arm fails Layer 3.
-    setDisassembly(
-      [
-        "00000001 <main>:",
-        "  try_table (catch 0 0)",
-        "  if",
-        "    call 1",
-        "    local.get 0",
-        "    i32.load 0",
-        "    return",
-        "  end",
-      ].join("\n"),
-    );
-    assert.throws(
-      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
-      /reads linear memory after fork_restore/,
-    );
-
-    // Table mutation instruction fails Layer 3.
-    setDisassembly(`${cleanHelper}\n00000020 <mut>:\n  table.set 0\n  end`);
-    assert.throws(
-      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
-      /forbids mutable table instructions/,
-    );
-
-    // Missing fork import fails Layer 3.
-    setDisassembly(cleanHelper);
-    writeFileSync(path, forkProfileModuleBytes({ forkImports: ["fork_begin", "fork_restore"] }));
-    assert.throws(
-      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
+    // 15. Negative: missing fork import and missing exception tag.
+    assertValidAndReject(
+      forkBinaryModule({
+        forkImports: ["fork_begin", "fork_restore"],
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, cleanEhCallerBody],
+      }),
       /missing runtime_proc\.fork_exit/,
     );
-
-    // Missing exception tag fails Layer 3.
-    writeFileSync(path, forkProfileModuleBytes({ includeTag: false }));
+    writeFileSync(
+      path,
+      forkBinaryModule({
+        includeTag: false,
+        definedTypes: [0],
+        bodies: [wasmFunctionBody([], [])],
+      }),
+    );
     assert.throws(
       () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
       /missing a Wasm exception tag/,
     );
 
-    // Extra mutable global fails Layer 3.
-    writeFileSync(path, forkProfileModuleBytes({ mutableGlobals: 2 }));
-    assert.throws(
-      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
-      /allows only __stack_pointer as a mutable global/,
+    // 16. Positive: non-fork module passes forkProfile: "none".
+    assertValidAndVerify(
+      forkBinaryModule({
+        forkImports: [],
+        includeTag: false,
+        definedTypes: [0],
+        bodies: [wasmFunctionBody([], [])],
+      }),
+      "none",
     );
-
-    // Passive data segment fails Layer 3.
-    writeFileSync(path, forkProfileModuleBytes({ passiveData: true }));
-    assert.throws(
-      () => verifyWasiGuest(path, { sdk, forkProfile: "required" }),
-      /forbids passive data segments/,
-    );
-
-    // Non-fork module passes forkProfile: "none".
-    writeFileSync(path, forkProfileModuleBytes({ forkImports: [], includeTag: false }));
-    verifyWasiGuest(path, { sdk, forkProfile: "none" });
   });
 });

@@ -614,6 +614,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
 test("the native WASI command harness and shared command-cwd startup inputs select libc qualification", () => {
   expect(selected("libc", "tools/program-wasi-command.ts")).toBe(true);
   expect(selected("libc", "tools/program-build-tools.ts")).toBe(true);
+  expect(selected("libc", "tools/program-fork-verifier.ts")).toBe(true);
   expect(selected("libc", "tools/program-optimize.ts")).toBe(true);
   expect(selected("libc", ".github/actions/program-optimizer/action.yml")).toBe(true);
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true);
@@ -631,6 +632,12 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-rust.rs")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-sjlj.c")).toBe(true);
+  expect(selected("libc", "packages/waffle/patches/wasi-libc/fork-profile.patch")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fork-libc.test.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fork-libc-tooling.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fork-libc-browser-runner.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/libc-fork-s2q.c")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/libc-fork-start-command.c")).toBe(true);
   const fixturesCache = browserWebkitSteps.find((step) => step.id === "fixtures");
   const fixturesKey = String(record(fixturesCache?.with).key);
   for (const input of [
@@ -642,6 +649,10 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
     "packages/waffle/tests/fixtures/signal-guest.c",
     "packages/waffle/tests/fixtures/abort-guest.c",
     "packages/waffle/tests/signal-libc-runtime.ts",
+    "tools/program-fork-verifier.ts",
+    "packages/waffle/tests/fixtures/libc-fork-s2q.c",
+    "packages/waffle/tests/fixtures/libc-fork-start-command.c",
+    "packages/waffle/tests/fork-libc-tooling.ts",
   ]) {
     expect(fixturesKey, input).toContain(input);
   }

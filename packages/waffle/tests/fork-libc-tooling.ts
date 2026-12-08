@@ -33,7 +33,11 @@ const forkVerifiedArtifacts: readonly string[] = [
   "libc-fork-single-opt.wasm",
 ];
 
-export const forkCachedArtifacts = forkVerifiedArtifacts.concat(["libc-fork-legacy.wasm"]);
+export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
+  "libc-fork-legacy.wasm",
+  "libc-fork-bad-join.wasm",
+  "libc-fork-bad-helper-boundary.wasm",
+]);
 
 export function optimizeForkArtifact(
   source: string,
@@ -60,6 +64,14 @@ export function verifyForkArtifactSet(root: string, sdk: string): void {
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-legacy.wasm"), forkContract),
     /forbids legacy EH opcodes/,
+  );
+  assert.throws(
+    () => verifyWasiGuest(join(root, "libc-fork-bad-join.wasm"), forkContract),
+    /allocates a post-snapshot stack frame|reads linear memory after fork_restore/,
+  );
+  assert.throws(
+    () => verifyWasiGuest(join(root, "libc-fork-bad-helper-boundary.wasm"), forkContract),
+    /allocates a post-snapshot stack frame|reads linear memory after fork_restore/,
   );
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-start-command.wasm"), { sdk, forkProfile: "none" }),
@@ -170,6 +182,85 @@ export async function buildForkFixtures(
       ["-Wl,-mllvm,-wasm-enable-sjlj", "-lsetjmp"],
       linkMem,
       ["-o", join(ctx.root, "libc-fork-legacy.wasm")],
+    ),
+  );
+
+  // Layer 3 real-binary negative controls: reload at a branch join and reload across a helper boundary.
+  const badJoinSource = join(ctx.root, "fork-bad-join.c");
+  writeFileSync(
+    badJoinSource,
+    [
+      "#include <setjmp.h>",
+      "#include <stdint.h>",
+      "#include <unistd.h>",
+      '__attribute__((import_module("runtime_proc"), import_name("fork_begin"))) extern int32_t rp_begin(void);',
+      '__attribute__((import_module("runtime_proc"), import_name("fork_restore"))) extern int32_t rp_restore(void);',
+      '__attribute__((import_module("runtime_proc"), import_name("fork_exit"))) extern int32_t rp_exit(int32_t);',
+      "jmp_buf __waffle_fork_jb[2];",
+      "int __waffle_fork_jb_free;",
+      "__attribute__((noinline)) pid_t __waffle_fork(int landed) {",
+      "  volatile int slot = landed;",
+      "  int32_t pid = landed ? rp_restore() : rp_begin();",
+      "  return pid + slot;",
+      "}",
+      "int main(void) {",
+      "  pid_t pid = fork();",
+      "  if (pid == 0) return rp_exit(0);",
+      "  return pid > 0 ? 0 : 1;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await ctx.run(
+    [clang].concat(
+      target,
+      ["-D_WAFFLE_FORK_PROFILE", "-O2"],
+      wasiSjljCompileFlags,
+      [badJoinSource, commandCwdObject, processObject],
+      wasiSjljLinkFlags,
+      linkMem,
+      ["-o", join(ctx.root, "libc-fork-bad-join.wasm")],
+    ),
+  );
+
+  const badHelperSource = join(ctx.root, "fork-bad-helper-boundary.c");
+  writeFileSync(
+    badHelperSource,
+    [
+      "#include <setjmp.h>",
+      "#include <stdint.h>",
+      "#include <unistd.h>",
+      '__attribute__((import_module("runtime_proc"), import_name("fork_begin"))) extern int32_t rp_begin(void);',
+      '__attribute__((import_module("runtime_proc"), import_name("fork_restore"))) extern int32_t rp_restore(void);',
+      '__attribute__((import_module("runtime_proc"), import_name("fork_exit"))) extern int32_t rp_exit(int32_t);',
+      "jmp_buf __waffle_fork_jb[2];",
+      "int __waffle_fork_jb_free;",
+      "__attribute__((noinline)) static int32_t inner_restore(void) { return rp_restore(); }",
+      "__attribute__((noinline)) pid_t __waffle_fork(int landed) {",
+      "  volatile int slot = landed;",
+      "  if (landed) {",
+      "    int32_t pid = inner_restore();",
+      "    return pid + slot;",
+      "  }",
+      "  return rp_begin();",
+      "}",
+      "int main(void) {",
+      "  pid_t pid = fork();",
+      "  if (pid == 0) return rp_exit(0);",
+      "  return pid > 0 ? 0 : 1;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await ctx.run(
+    [clang].concat(
+      target,
+      ["-D_WAFFLE_FORK_PROFILE", "-O2"],
+      wasiSjljCompileFlags,
+      [badHelperSource, commandCwdObject, processObject],
+      wasiSjljLinkFlags,
+      linkMem,
+      ["-o", join(ctx.root, "libc-fork-bad-helper-boundary.wasm")],
     ),
   );
 

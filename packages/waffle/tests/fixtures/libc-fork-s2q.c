@@ -373,8 +373,10 @@ __attribute__((noinline)) static pid_t wrapped_fork(void) {
 
 static void test_wrapper_negative(void) {
   pid_t pid = wrapped_fork();
-  if (pid == 0)
-    _exit(1);
+  if (pid == 0) {
+    say("wrapper-child-before-exit\n");
+    _exit(42);
+  }
   say("UNEXPECTED wrapper landed %d\n", (int)pid);
 }
 

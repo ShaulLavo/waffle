@@ -88,22 +88,29 @@ describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_comman
     }, 60_000);
   }
 
-  test("S2q wrapper negative control fails cleanly on uncaught longjmp past fork frame", async () => {
+  test("S2q wrapper negative control traps on uncaught longjmp past expired fork frame", async () => {
     for (const variant of ["libc-fork-s2q-O2.wasm", "libc-fork-s2q-Oz-lto-opt.wasm"]) {
       const result = await runForkFixture(variant, ["wrapper"]);
-      expect(result.stdout).not.toContain("UNEXPECTED wrapper landed");
-      const cleanZeroExit = result.exit?.kind === "exited" && result.exit.code === 0;
-      expect(cleanZeroExit).toBe(false);
+      expect(result.stdout).toBe("wrapper-child-before-exit\n");
+      expect(result.stderr).toMatch(/WebAssembly\.Exception|wasm exception/i);
+      expect(result.exit).toMatchObject({ kind: "exited", code: 1 });
     }
   }, 60_000);
 
   const badWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0xff, 0xff, 0xff, 0xff]);
 
   test("Git start_command-shaped E2E passes on real Workers including ENOEXEC retries", async () => {
+    const startCommandBytes = new Uint8Array(
+      readFileSync(join(fixtures!, "libc-fork-start-command.wasm")),
+    );
     const result = await runForkFixture(
       "libc-fork-start-command.wasm",
       ["--enoexec-targets", "/bin/no-start", "/bin/bad-wasm"],
-      { "/bin/no-start": noStartWasm, "/bin/bad-wasm": badWasm },
+      {
+        "/bin/no-start": noStartWasm,
+        "/bin/bad-wasm": badWasm,
+        "/rel-dir/rel-cmd": startCommandBytes,
+      },
     );
     expect(result.stderr).toBe("");
     expect(result.stdout).toBe(startCommandExpected);

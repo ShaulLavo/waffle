@@ -89,6 +89,7 @@ await runIsolatedPages({
               ? {
                   "/bin/no-start": new Uint8Array(noStart),
                   "/bin/bad-wasm": new Uint8Array(badWasm),
+                  "/rel-dir/rel-cmd": source,
                 }
               : {};
           return module.runLibcFixture(file, source, args, extra);
@@ -104,10 +105,11 @@ await runIsolatedPages({
         JSON.stringify({ engine, file: entry.file, args: entry.args, exit: report.exit }),
       );
       if (entry.expectFailure) {
-        const cleanZeroExit = report.exit?.kind === "exited" && report.exit.code === 0;
-        if (cleanZeroExit || report.stdout.includes("UNEXPECTED wrapper landed")) {
+        const failed = report.exit?.kind === "exited" && report.exit.code === 1;
+        const uncaughtWasmException = /WebAssembly\.Exception|wasm exception/i.test(report.stderr);
+        if (!failed || !uncaughtWasmException || report.stdout !== "wrapper-child-before-exit\n") {
           throw new Error(
-            `${engine}: ${entry.file} wrapper control unexpectedly succeeded\n${report.stdout}\n${report.stderr}`,
+            `${engine}: ${entry.file} wrapper control did not trap on escaped fork frame\nexit: ${JSON.stringify(report.exit)}\nstdout:\n${report.stdout}\nstderr:\n${report.stderr}`,
           );
         }
       } else {

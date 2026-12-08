@@ -87,6 +87,17 @@ static void child_abrt_returning_handler(int sig) {
   child_handler_hits++;
 }
 
+static void child_sigaction_dfl_handler(int sig) {
+  (void)sig;
+  // SIGTERM is pending and unblocked with HANDLE disposition while SIGUSR1 runs.
+  // Resetting SIGTERM to SIG_DFL must return +1 and land via check_fork_landing().
+  struct sigaction dfl;
+  memset(&dfl, 0, sizeof dfl);
+  dfl.sa_handler = SIG_DFL;
+  sigaction(SIGTERM, &dfl, NULL);
+  _exit(98);
+}
+
 static void write_file_text(const char *path, const char *text, mode_t mode) {
   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
   check(fd >= 0, "open write_file_text");
@@ -149,6 +160,11 @@ static int run_successor(int argc, char **argv) {
     sigprocmask(SIG_UNBLOCK, &unblk, NULL);
     // Must have been terminated by SIGINT on unblock.
     return 99;
+  }
+
+  if (strcmp(mode, "interpreter-retry") == 0) {
+    say("interp-retry: %s %s\n", argc > 2 ? argv[2] : "", argc > 3 ? argv[3] : "");
+    return 0;
   }
 
   check(0, "unknown successor mode");
@@ -517,7 +533,15 @@ int main(int argc, char **argv) {
       errno = 0;
       check(kill(-1, SIGTERM) == -1 && errno == EPERM, "child kill(-1) EPERM");
       errno = 0;
-      check(kill(getpid(), 999) == -1 && errno == EINVAL, "child kill invalid sig");
+      check(kill(-1, 999) == -1 && errno == EPERM, "child kill(-1, invalid) EPERM");
+      errno = 0;
+      check(kill(-getpid(), 999) == -1 && errno == EPERM, "child kill(-self, invalid) EPERM");
+      errno = 0;
+      check(kill(getppid(), 999) == -1 && errno == EPERM, "child kill(ppid, invalid) EPERM");
+      errno = 0;
+      check(kill(getpid(), 999) == -1 && errno == EINVAL, "child kill(self, invalid) EINVAL");
+      errno = 0;
+      check(kill(0, 999) == -1 && errno == EINVAL, "child kill(0, invalid) EINVAL");
 
       // Immediate self-kill handled signal dispatch (#1061).
       child_handler_hits = 0;
@@ -599,6 +623,169 @@ int main(int argc, char **argv) {
               WEXITSTATUS(status) == 23,
           "post-nested fork exit 23");
     say("nested-fork: EAGAIN\n");
+  }
+
+  // 11. Child-mode execvp PATH failure & retry contract:
+  //     (a) ENOEXEC candidate followed by caller-side interpreter retry,
+  //     (b) empty PATH component (leading, double, trailing) resolving relative to child cwd,
+  //     (c) EACCES surviving later ENOENT misses.
+  {
+    if (no_start_target != NULL) {
+      const char *ns_slash = strrchr(no_start_target, '/');
+      check(ns_slash != NULL, "no_start_target is absolute");
+      char ns_dir[256];
+      size_t ns_dlen = (size_t)(ns_slash - no_start_target);
+      snprintf(ns_dir, sizeof ns_dir, "%.*s", (int)(ns_dlen ? ns_dlen : 1u),
+               ns_dlen ? no_start_target : "/");
+      const char *ns_base = ns_slash + 1;
+
+      int interp_pipe[2];
+      check(pipe(interp_pipe) == 0, "interp pipe");
+      pid_t child = fork();
+      if (child == 0) {
+        check(dup2(interp_pipe[1], 1) == 1, "interp dup2 stdout");
+        close(interp_pipe[0]);
+        close(interp_pipe[1]);
+        char pbuf[512];
+        snprintf(pbuf, sizeof pbuf, "%s:%s", ns_dir, self_dir);
+        check(setenv("PATH", pbuf, 1) == 0, "interp setenv PATH");
+        char *first_argv[] = {(char *)ns_base, "script-arg", NULL};
+        errno = 0;
+        check(execvp(ns_base, first_argv) == -1 && errno == ENOEXEC,
+              "child execvp ENOEXEC before interpreter retry");
+        char *interp_argv[] = {(char *)self, "interpreter-retry", (char *)ns_base, "script-arg",
+                               NULL};
+        char *interp_env[] = {NULL};
+        execve(self, interp_argv, interp_env);
+        _exit(99);
+      }
+      close(interp_pipe[1]);
+      char interp_out[128];
+      read_all_pipe(interp_pipe[0], interp_out, sizeof interp_out);
+      close(interp_pipe[0]);
+      int status = 0;
+      check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 0,
+            "interp retry exit 0");
+      char expected_interp[128];
+      snprintf(expected_interp, sizeof expected_interp, "interp-retry: %s script-arg\n", ns_base);
+      check(strcmp(interp_out, expected_interp) == 0, "interp retry output match");
+    }
+
+    // Empty PATH components (leading, double colon, trailing) resolve relative to child cwd.
+    static const char *const empty_paths[] = {
+        ":/no-such-leading",
+        "/no-such-a::/no-such-b",
+        "/no-such-trailing:",
+    };
+    static const char *const empty_labels[] = {"lead", "mid", "trail"};
+    for (int i = 0; i < 3; i++) {
+      int rel_pipe[2];
+      check(pipe(rel_pipe) == 0, "rel empty PATH pipe");
+      pid_t child = fork();
+      if (child == 0) {
+        check(dup2(rel_pipe[1], 1) == 1, "rel dup2 stdout");
+        close(rel_pipe[0]);
+        close(rel_pipe[1]);
+        check(chdir("/rel-dir") == 0, "child chdir /rel-dir");
+        check(setenv("PATH", empty_paths[i], 1) == 0, "child setenv empty PATH");
+        char *rel_argv[] = {"rel-cmd", "successor-cwd", (char *)empty_labels[i], NULL};
+        execvp("rel-cmd", rel_argv);
+        _exit(99);
+      }
+      close(rel_pipe[1]);
+      char rel_out[256];
+      read_all_pipe(rel_pipe[0], rel_out, sizeof rel_out);
+      close(rel_pipe[0]);
+      int status = 0;
+      check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 0,
+            "empty PATH component exit 0");
+      char expected_rel[256];
+      snprintf(expected_rel, sizeof expected_rel, "ctor=/rel-dir main=/rel-dir arg=%s\n",
+               empty_labels[i]);
+      check(strcmp(rel_out, expected_rel) == 0, "empty PATH component output match");
+    }
+
+    // EACCES in an earlier PATH entry survives later ENOENT misses.
+    char eacces_dir[192], empty_dir[192], blocked_file[224];
+    snprintf(eacces_dir, sizeof eacces_dir, "%s/eacces-dir", work);
+    snprintf(empty_dir, sizeof empty_dir, "%s/empty-dir", work);
+    snprintf(blocked_file, sizeof blocked_file, "%s/blocked-tool", eacces_dir);
+    check(mkdir(eacces_dir, 0755) == 0, "mkdir eacces_dir");
+    check(mkdir(empty_dir, 0755) == 0, "mkdir empty_dir");
+    write_file_text(blocked_file, "non-executable payload\n", 0644);
+    int eacces_pipe[2];
+    check(pipe2(eacces_pipe, O_CLOEXEC) == 0, "eacces pipe2");
+    pid_t child = fork();
+    if (child == 0) {
+      close(eacces_pipe[0]);
+      char pbuf[512];
+      snprintf(pbuf, sizeof pbuf, "%s:%s", eacces_dir, empty_dir);
+      check(setenv("PATH", pbuf, 1) == 0, "setenv eacces PATH");
+      char *b_argv[] = {"blocked-tool", NULL};
+      execvp("blocked-tool", b_argv);
+      struct child_err ce = {errno, 3};
+      check(write(eacces_pipe[1], &ce, sizeof ce) == (ssize_t)sizeof ce, "write eacces child_err");
+      _exit(1);
+    }
+    close(eacces_pipe[1]);
+    struct child_err ce = {0, 0};
+    check(read(eacces_pipe[0], &ce, sizeof ce) == (ssize_t)sizeof ce, "read eacces child_err");
+    close(eacces_pipe[0]);
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 1,
+          "eacces child exit 1");
+    check(ce.err == EACCES && ce.step == 3, "execvp EACCES survived later ENOENT");
+    say("execvp-path: ok\n");
+  }
+
+  // 12. Child-mode sigprocmask unmasking a blocked pending terminating signal -> landing.
+  {
+    pid_t child = fork();
+    if (child == 0) {
+      sigset_t term;
+      sigemptyset(&term);
+      sigaddset(&term, SIGTERM);
+      check(sigprocmask(SIG_BLOCK, &term, NULL) == 0, "child block SIGTERM");
+      check(raise(SIGTERM) == 0, "child raise blocked SIGTERM");
+      sigset_t pend;
+      sigemptyset(&pend);
+      check(sigpending(&pend) == 0 && sigismember(&pend, SIGTERM) == 1,
+            "child SIGTERM pending while blocked");
+      sigprocmask(SIG_UNBLOCK, &term, NULL);
+      _exit(99);
+    }
+    check_signaled_reap(child, SIGTERM, "child sigprocmask unmask SIGTERM");
+    say("child-sigprocmask-unmask: SIGTERM\n");
+  }
+
+  // 13. Child-mode sigaction resetting a pending unblocked signal to SIG_DFL -> landing.
+  {
+    pid_t child = fork();
+    if (child == 0) {
+      sigset_t both;
+      sigemptyset(&both);
+      sigaddset(&both, SIGUSR1);
+      sigaddset(&both, SIGTERM);
+      check(sigprocmask(SIG_BLOCK, &both, NULL) == 0, "child block SIGUSR1+SIGTERM");
+      struct sigaction sa_usr1, sa_term;
+      memset(&sa_usr1, 0, sizeof sa_usr1);
+      memset(&sa_term, 0, sizeof sa_term);
+      sa_usr1.sa_handler = child_sigaction_dfl_handler;
+      sa_term.sa_handler = child_sigusr1_count;
+      check(sigaction(SIGUSR1, &sa_usr1, NULL) == 0, "child install SIGUSR1 handler");
+      check(sigaction(SIGTERM, &sa_term, NULL) == 0, "child install SIGTERM handler");
+      check(raise(SIGUSR1) == 0, "child raise blocked SIGUSR1");
+      check(raise(SIGTERM) == 0, "child raise blocked SIGTERM");
+      // Unblocking dispatches SIGUSR1 first while SIGTERM stays pending & unblocked;
+      // child_sigaction_dfl_handler resets SIGTERM to SIG_DFL and must land immediately.
+      sigprocmask(SIG_UNBLOCK, &both, NULL);
+      _exit(99);
+    }
+    check_signaled_reap(child, SIGTERM, "child sigaction SIG_DFL SIGTERM");
+    say("child-sigaction-dfl: SIGTERM\n");
   }
 
   return 0;

@@ -29,6 +29,7 @@ function sourceFixture(context: TestContext) {
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const sources = [
     "tools/program-build-tools.ts",
+    "tools/program-fork-verifier.ts",
     "tools/program-optimize.ts",
     "tools/program-derivation.ts",
     "tools/program-symbols.ts",

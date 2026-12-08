@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 
 export const programToolSources = [
   "program-build-tools.ts",
+  "program-fork-verifier.ts",
   "program-optimize.ts",
   "program-derivation.ts",
   "program-symbols.ts",

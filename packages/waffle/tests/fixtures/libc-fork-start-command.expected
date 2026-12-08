@@ -8,3 +8,6 @@ child-kill: ok
 pending-sigint: 1
 pending-sigint-reap: SIGINT
 nested-fork: EAGAIN
+execvp-path: ok
+child-sigprocmask-unmask: SIGTERM
+child-sigaction-dfl: SIGTERM

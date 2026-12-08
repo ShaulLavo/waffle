@@ -138,7 +138,9 @@ export class WorkerForkController {
 
   assertNotLanding(): void {
     if (this.pendingLanding !== undefined) {
-      throw new ErrorConstructor("pending fork landing: only fork_restore is permitted");
+      throw new ErrorConstructor(
+        "pending fork landing: only fork_restore and bounded __waffle_fatal checkpoints are permitted",
+      );
     }
   }
 

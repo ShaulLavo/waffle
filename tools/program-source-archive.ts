@@ -59,6 +59,7 @@ const REQUIRED_LOCALE_FILES = [
 
 export const REQUIRED_WASM_BUILD_TOOLS = [
   "tools/program-build-tools.ts",
+  "tools/program-fork-verifier.ts",
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
@@ -659,6 +660,7 @@ export function sharedBuildPaths(hasCargo: boolean): string[] {
     "bun.lock",
     "package.json",
     "tools/program-build-tools.ts",
+    "tools/program-fork-verifier.ts",
     "tools/program-optimize.ts",
     "tools/program-derivation.ts",
     "tools/program-symbols.ts",
