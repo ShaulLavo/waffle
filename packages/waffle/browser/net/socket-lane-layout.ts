@@ -124,7 +124,14 @@ export type WireSockAddr =
       readonly port: number;
       readonly scopeId: number;
     }
-  | { readonly domain: 3; readonly path: string };
+  | {
+      readonly domain: 3;
+      readonly path: string;
+      /** Exact raw `sun_path` wire bytes (`0..108` bytes), preserved losslessly across encode/decode. */
+      readonly pathBytes?: Uint8Array;
+      /** True when `pathBytes` is not valid UTF-8 (disallowed for VFS pathnames, bijective for abstract names). */
+      readonly rawNonUtf8?: boolean;
+    };
 
 /** Messages sent from the guest Worker shim to the Page `KernelSocketRouter` over the lane port. */
 export type SocketLaneMessage =
@@ -184,7 +191,15 @@ export function closeSocketLane(lane: SharedArrayBuffer, reason: SocketLaneClose
 }
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder();
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function bytesToBinaryString(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += String.fromCharCode(bytes[i]!);
+  }
+  return out;
+}
 
 function parseIpv4Bytes(address: string): Uint8Array | undefined {
   const parts = address.split(".");
@@ -333,7 +348,7 @@ export function encodeWireSockAddr(addr: WireSockAddr): Uint8Array | undefined {
     );
     return out;
   }
-  const raw = utf8Encoder.encode(addr.path);
+  const raw = addr.pathBytes ?? utf8Encoder.encode(addr.path);
   if (raw.byteLength > NET_UNIX_PATH_MAX) return undefined;
   const out = new Uint8Array(1 + raw.byteLength);
   out[0] = NET_DOMAIN_UNIX;
@@ -362,9 +377,19 @@ export function decodeWireSockAddr(bytes: Uint8Array): WireSockAddr | undefined 
     return { domain: 2, address, port, scopeId };
   }
   if (domain === NET_DOMAIN_UNIX) {
-    const pathBytes = bytes.subarray(1);
+    const pathBytes = bytes.slice(1);
     if (pathBytes.byteLength > NET_UNIX_PATH_MAX) return undefined;
-    return { domain: 3, path: utf8Decoder.decode(pathBytes) };
+    try {
+      return { domain: 3, path: utf8FatalDecoder.decode(pathBytes), pathBytes };
+    } catch {
+      // Non-UTF-8 raw bytes: prefix with lone surrogate \ud800 so keys never collide with valid UTF-8.
+      return {
+        domain: 3,
+        path: `\0\ud800${bytesToBinaryString(pathBytes)}`,
+        pathBytes,
+        rawNonUtf8: true,
+      };
+    }
   }
   return undefined;
 }

@@ -1,4 +1,4 @@
-import { EBADF, EINTR, EINVAL, EPIPE } from "../../core/control/errno.js";
+import { EBADF, EINTR, EINVAL, EIO, EPIPE } from "../../core/control/errno.js";
 import type { Readiness, Stream } from "../../core/descriptors.js";
 import type { DescriptorControl, FileHandle } from "../../core/filesystem.js";
 import {
@@ -59,7 +59,6 @@ import {
 } from "../net/socket-lane-layout.js";
 
 const WASI_FDFLAG_NONBLOCK = 0x04;
-const dateNow = Date.now;
 
 export type RestartClass = "restart" | "nohand";
 
@@ -128,6 +127,7 @@ export interface SocketCountResult {
 export interface SocketReadinessResult {
   readonly errno: number;
   readonly mask: number;
+  readonly soError: number;
 }
 
 function gatherChunks(chunks: readonly Uint8Array[]): Uint8Array {
@@ -180,6 +180,7 @@ export class KernelSocketClient {
   private readonly raiseSigpipe: () => void;
   private readonly signalRestartPolicy: SignalRestartPolicy | undefined;
   private nextSeq = 1;
+  private nextCallId = 1;
   private disposed = false;
   private pollWatched = false;
 
@@ -217,7 +218,7 @@ export class KernelSocketClient {
     return {
       errno: reply.errno,
       kernelFd: reply.val0,
-      slotIncarnation: reply.val1,
+      slotIncarnation: reply.val1 >>> 0,
       cloexec: reply.val2 !== 0,
       nonBlock: reply.val3 !== 0,
     };
@@ -237,9 +238,9 @@ export class KernelSocketClient {
     return {
       errno: reply.errno,
       fd0: reply.val0,
-      inc0: reply.val1,
+      inc0: reply.val1 >>> 0,
       fd1: reply.val2,
-      inc1: reply.val3,
+      inc1: reply.val3 >>> 0,
     };
   }
 
@@ -270,7 +271,7 @@ export class KernelSocketClient {
         return {
           errno: reply.errno,
           kernelFd: reply.val0,
-          slotIncarnation: reply.val1,
+          slotIncarnation: reply.val1 >>> 0,
           cloexec: reply.val2 !== 0,
           nonBlock: reply.val3 !== 0,
           peerAddr,
@@ -331,14 +332,13 @@ export class KernelSocketClient {
       return this.finishSendSingle(grant, data, flags);
     }
     const nonBlockFlag = (flags & NET_MSG_DONTWAIT) !== 0;
-    const startMs = dateNow();
+    const callId = this.allocateCallId();
     let offset = 0;
     while (offset < total) {
       const end = Math.min(total, offset + NET_LANE_PAYLOAD_BYTES);
       const chunkLen = end - offset;
       const chunk = typedArraySubarray(data, offset, end);
-      const elapsedMs = offset > 0 ? Math.min(0x7fffffff, Math.max(0, dateNow() - startMs)) : 0;
-      const reply = this.request(NetOp.SEND, grant, flags, elapsedMs, 0, 0, chunk, true);
+      const reply = this.request(NetOp.SEND, grant, flags, callId, 0, 0, chunk, true);
       if (reply.kind !== NET_REPLY_DONE) {
         if (offset > 0) return { errno: 0, count: offset };
         if (this.resolveRestart(reply.kind) === "restart") continue;
@@ -384,7 +384,7 @@ export class KernelSocketClient {
       false,
     );
     if (watch && reply.errno === 0) this.pollWatched = true;
-    return { errno: reply.errno, mask: reply.val0 };
+    return { errno: reply.errno, mask: reply.val0, soError: reply.val1 >>> 0 };
   }
 
   pollUnwatch(): void {
@@ -397,6 +397,12 @@ export class KernelSocketClient {
     if (this.disposed) return;
     this.disposed = true;
     closePort(this.port);
+  }
+
+  private allocateCallId(): number {
+    let id = this.nextCallId++ | 0;
+    if (id === 0) id = this.nextCallId++ | 0;
+    return id;
   }
 
   private finishSendSingle(
@@ -468,13 +474,12 @@ export class KernelSocketClient {
   ): SocketCountResult {
     const requested = typedArrayLength(out);
     const waitAll = (flags & NET_MSG_WAITALL) !== 0 && (flags & NET_MSG_DONTWAIT) === 0;
-    const startMs = dateNow();
+    const callId = this.allocateCallId();
     let copied = 0;
     while (copied < requested) {
       const remaining = requested - copied;
       const frameCap = Math.min(remaining, NET_LANE_PAYLOAD_BYTES);
-      const elapsedMs = copied > 0 ? Math.min(0x7fffffff, Math.max(0, dateNow() - startMs)) : 0;
-      const reply = this.request(NetOp.RECV, grant, frameCap, flags, elapsedMs, 0, undefined, true);
+      const reply = this.request(NetOp.RECV, grant, frameCap, flags, callId, 0, undefined, true);
       if (reply.kind !== NET_REPLY_DONE) {
         if (copied > 0) return { errno: 0, count: copied };
         if (this.resolveRestart(reply.kind) === "restart") continue;
@@ -610,7 +615,7 @@ export class KernelSocketClient {
 /** Narrow filesystem-adapter surface required by `KernelSocketStream` and `socket-abi.ts`. */
 export interface KernelSocketStreamHost {
   readonly descriptorControl: DescriptorControl;
-  adoptKernelFd(fd: number, kind: "socket"): FileHandle;
+  adoptKernelFd(fd: number, kind: "socket", expectedSlotIncarnation?: number): FileHandle;
   release(handle: FileHandle): void;
   getFileFlags(handle: FileHandle): number | undefined;
 }
@@ -695,7 +700,12 @@ export class KernelSocketStream implements Stream {
     const wireFlags = (flags & WASI_FDFLAG_NONBLOCK) !== 0 ? NET_SOCK_NONBLOCK : 0;
     const res = this.client.accept4(grant, wireFlags);
     if (res.errno !== 0) return -res.errno;
-    const handle = this.host.adoptKernelFd(res.kernelFd, "socket");
+    let handle: FileHandle;
+    try {
+      handle = this.host.adoptKernelFd(res.kernelFd, "socket", res.slotIncarnation);
+    } catch {
+      return -EBADF;
+    }
     return this.withHandle(handle);
   }
 
@@ -711,7 +721,7 @@ export class KernelSocketStream implements Stream {
       readable: (mask & NET_POLL_READABLE) !== 0,
       writable: (mask & NET_POLL_WRITABLE) !== 0,
       hangup: (mask & NET_POLL_HANGUP) !== 0,
-      ...((mask & NET_POLL_ERROR) !== 0 ? { error: 1 } : {}),
+      ...((mask & NET_POLL_ERROR) !== 0 ? { error: res.soError || EIO } : {}),
     };
   }
 

@@ -300,6 +300,9 @@ export class ProcessABI {
   readonly signalView: SignalView;
   private readonly now: () => number;
   private readonly processIdentity: LogicalProcessIdentity;
+  private pollWatch:
+    | { readonly seen: Set<Stream>; readonly unregister: (() => void)[] }
+    | undefined;
   private childMode: ProcessChildMode | undefined;
   private landingPending = false;
   constructor(private readonly options: ProcessABIOptions) {
@@ -1331,17 +1334,13 @@ export class ProcessABI {
     if (sub.kind === 7) return this.futexReadiness(sub.id);
     if (sub.kind === 6)
       return this.options.service.startStatus(this.options.pid, sub.id) !== -ProcessErrno.AGAIN
-        ? { readable: true, writable: false, hangup: false }
+        ? READ_READY
         : null;
     if (sub.kind === 5) return this.accessReadiness(sub.id);
     if (sub.kind === 4)
-      return this.options.service.jobEmpty(this.options.pid, sub.id)
-        ? { readable: true, writable: false, hangup: false }
-        : null;
+      return this.options.service.jobEmpty(this.options.pid, sub.id) ? READ_READY : null;
     if (sub.kind === 2)
-      return this.options.service.childExited(this.options.pid, sub.id)
-        ? { readable: true, writable: false, hangup: false }
-        : null;
+      return this.options.service.childExited(this.options.pid, sub.id) ? READ_READY : null;
     if (sub.kind === 3) return this.filesystemCompletionReadiness(sub.id);
     return this.descriptorReadiness(sub, timeout);
   }
@@ -1350,18 +1349,18 @@ export class ProcessABI {
       sub.kind === 8
         ? this.options.service.childStopped?.(this.options.pid, sub.id)
         : this.options.service.childContinued?.(this.options.pid, sub.id);
-    return ready ? { readable: true, writable: false, hangup: false } : null;
+    return ready ? READ_READY : null;
   }
   private futexReadiness(id: number): Readiness | null {
     const ready = this.options.futexReady?.(id);
     if (ready === undefined) throw new ProcessError(ProcessErrno.BADF, "unknown futex watch");
-    return ready ? { readable: true, writable: false, hangup: false } : null;
+    return ready ? READ_READY : null;
   }
   private accessReadiness(id: number): Readiness | null {
     const ready = this.options.service.accessReady?.(this.options.pid, id);
     if (ready === undefined)
       throw new ProcessError(NOSYS, "executable query service is unavailable");
-    return ready ? { readable: true, writable: false, hangup: false } : null;
+    return ready ? READ_READY : null;
   }
   private filesystemCompletionReadiness(id: number): Readiness | null {
     const fs: NonblockingFileSystem = this.options.fs;
@@ -1370,7 +1369,7 @@ export class ProcessABI {
       : fs.readiness?.(id)?.ready;
     if (ready === undefined)
       throw new ProcessError(NOSYS, "filesystem completion service is unavailable");
-    return ready ? { readable: true, writable: false, hangup: false } : null;
+    return ready ? READ_READY : null;
   }
   private descriptorReadiness(sub: Subscription, timeout: number): Readiness {
     const fs: NonblockingFileSystem = this.options.fs;
@@ -1379,8 +1378,7 @@ export class ProcessABI {
       // Zero-time read observation reports regular-file readiness, not whether
       // a previous asynchronous I/O has completed.
       // Waiting polls still follow those completions before retrying the I/O.
-      if (sub.kind === 0 && timeout === 0)
-        return { readable: true, writable: false, hangup: false };
+      if (sub.kind === 0 && timeout === 0) return READ_READY;
       return (
         fs.ioReadiness?.(resource.handle, sub.kind === 1) ?? {
           readable: true,
@@ -1394,6 +1392,10 @@ export class ProcessABI {
     // an unsupported direction must not report ready (including hangup) forever after EAGAIN.
     if (resource.kind === "terminal" && !(sub.kind === 1 ? resource.tryWrite : resource.tryRead)) {
       return { readable: false, writable: false, hangup: false };
+    }
+    if (this.pollWatch && resource.unwatchReadiness && !setHas(this.pollWatch.seen, resource)) {
+      setAdd(this.pollWatch.seen, resource);
+      arrayAppend(this.pollWatch.unregister, () => resource.unwatchReadiness!());
     }
     return resource.readiness();
   }
@@ -1475,7 +1477,10 @@ export class ProcessABI {
       this.checkFatal();
       const state = this.readiness(sub, timeout);
       this.checkFatal();
-      if (state && ((sub.kind === 1 ? state.writable : state.readable) || state.hangup)) {
+      if (
+        state &&
+        ((sub.kind === 1 ? state.writable : state.readable) || state.hangup || state.error)
+      ) {
         ready.push({ sub, flags: state.hangup ? 1 : 0 });
         continue;
       }
@@ -1522,6 +1527,8 @@ export class ProcessABI {
     this.checkFatal();
     if (this.pending()) return 0;
     const unregister: (() => void)[] = [];
+    const prevWatch = this.pollWatch;
+    this.pollWatch = { seen: new SetConstructor<Stream>(), unregister };
     const wake = this.options.wake;
     const fsWord = validWakeWord((this.options.fs as NonblockingFileSystem).signal);
     try {
@@ -1568,16 +1575,10 @@ export class ProcessABI {
         else controlWait(waitWord, 0, expected, milliseconds);
       }
     } finally {
+      this.pollWatch = prevWatch;
       for (let index = unregister.length - 1; index >= 0; index--) unregister[index]!();
-      unwatchPollStreams(this.options.descriptors, subscriptions);
     }
   }
 }
 
-function unwatchPollStreams(descriptors: DescriptorTable, subs: readonly Subscription[]): void {
-  for (const sub of subs) {
-    if (sub.kind !== 0 && sub.kind !== 1) continue;
-    const r = descriptors.get(sub.id)?.resource;
-    if (r && r.kind !== "file" && r.kind !== "directory") r.unwatchReadiness?.();
-  }
-}
+const READ_READY: Readiness = { readable: true, writable: false, hangup: false };

@@ -249,6 +249,7 @@ export async function prepareKernelSockets(options: {
   readonly hostCallFd: number | undefined;
   readonly getMemory: () => WebAssembly.Memory | undefined;
   readonly checkActive: () => void;
+  readonly guardImport?: () => void;
   readonly interruptPending: (() => boolean) | undefined;
   readonly isThreadMember: boolean;
   readonly signalView: SignalView | undefined;
@@ -270,12 +271,20 @@ export async function prepareKernelSockets(options: {
       return mem;
     },
     checkActive: options.checkActive,
+    ...(options.guardImport ? { guardImport: options.guardImport } : {}),
     interruptPending: options.interruptPending ?? (() => false),
     raiseSigpipe: () => {
       if (options.isThreadMember) return;
-      const signals = options.signalView?.signals;
-      if (signals) requestSignal(signals, Signal.SIGPIPE);
-      else options.defaultSignal(Signal.SIGPIPE);
+      const view = options.signalView;
+      if (!view) {
+        options.defaultSignal(Signal.SIGPIPE);
+        return;
+      }
+      const localChild = view.onTerminalSignal !== undefined;
+      const result = requestSignal(view.signals, Signal.SIGPIPE, localChild);
+      if (localChild && result.action === "default") {
+        view.onTerminalSignal!(Signal.SIGPIPE);
+      }
     },
   });
 }

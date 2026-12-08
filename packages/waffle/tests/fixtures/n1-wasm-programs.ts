@@ -564,3 +564,169 @@ export function buildNetTcpLoopbackWasm(payload = "tcp-loopback-ok"): Uint8Array
     dataSegments,
   });
 }
+
+/**
+ * Phase 1 fork child `SIGPIPE` Wasm binary importing `runtime_net`, `runtime_proc`, and WASI P1:
+ * creates a broken `AF_UNIX` socketpair, forks via `fork_begin`, writes in child via `runtime_net.send`,
+ * and lands back in parent to `wait` on the child and emit raw `[kind: u32le, value: u32le]` to stdout.
+ */
+export function buildNetForkChildSigpipeWasm(
+  mode: "default" | "ignore" | "post-landing-trap",
+): Uint8Array<ArrayBuffer> {
+  const boomBytes = enc.encode("boom");
+  const types = [
+    [0x60, 4, I32, I32, I32, I32, 1, I32], // 0: socketpair, fd_write
+    [0x60, 5, I32, I32, I32, I32, I32, 1, I32], // 1: send
+    [0x60, 2, I32, I32, 1, I32], // 2: shutdown, wait, signal
+    [0x60, 0, 1, I32], // 3: fork_begin, fork_restore
+    [0x60, 1, I32, 1, I32], // 4: fork_exit, fd_close
+    [0x60, 1, I32, 0], // 5: proc_exit
+    [0x60, 0, 0], // 6: _start
+  ];
+  const imports = [
+    wasmName("runtime_net").concat(wasmName("socketpair"), [0x00, 0]), // 0
+    wasmName("runtime_net").concat(wasmName("send"), [0x00, 1]), // 1
+    wasmName("runtime_net").concat(wasmName("shutdown"), [0x00, 2]), // 2
+    wasmName("runtime_proc").concat(wasmName("fork_begin"), [0x00, 3]), // 3
+    wasmName("runtime_proc").concat(wasmName("fork_exit"), [0x00, 4]), // 4
+    wasmName("runtime_proc").concat(wasmName("fork_restore"), [0x00, 3]), // 5
+    wasmName("runtime_proc").concat(wasmName("wait"), [0x00, 2]), // 6
+    wasmName("runtime_proc").concat(wasmName("signal"), [0x00, 2]), // 7
+    wasmName("wasi_snapshot_preview1").concat(wasmName("fd_close"), [0x00, 4]), // 8
+    wasmName("wasi_snapshot_preview1").concat(wasmName("fd_write"), [0x00, 0]), // 9
+    wasmName("wasi_snapshot_preview1").concat(wasmName("proc_exit"), [0x00, 5]), // 10
+  ];
+  const failIfNonZero = (code: number) => [0x04, 0x40, ...i32Const(code), 0x10, 10, 0x0b];
+  const ignoreSetup =
+    mode === "ignore" ? [...i32Const(13), ...i32Const(1), 0x10, 7, ...failIfNonZero(11)] : [];
+  let afterSendInChild: number[];
+  if (mode === "ignore") {
+    // Child survived SIGPIPE: exit child cleanly with send's errno (64 = EPIPE), then restore parent.
+    afterSendInChild = [0x20, 3, 0x10, 4, 0x1a];
+  } else if (mode === "post-landing-trap") {
+    // Child already landed on SIGPIPE: calling runtime_net.shutdown before fork_restore MUST trap!
+    afterSendInChild = [0x20, 0, ...i32Const(2), 0x10, 2, 0x1a];
+  } else {
+    // Default SIGPIPE already committed signaled exit + pendingLanding: restore parent immediately.
+    afterSendInChild = [];
+  }
+  const body = [
+    0x01,
+    0x04,
+    I32, // locals: 0=fd0, 1=fd1, 2=childPid, 3=sendErrno
+    // socketpair(AF_UNIX=3, SOCK_STREAM=1, 0, 0)
+    ...i32Const(3),
+    ...i32Const(1),
+    ...i32Const(0),
+    ...i32Const(0),
+    0x10,
+    0,
+    ...failIfNonZero(10),
+    ...i32Const(0),
+    0x28,
+    2,
+    0,
+    0x21,
+    0,
+    ...i32Const(4),
+    0x28,
+    2,
+    0,
+    0x21,
+    1,
+    // fd_close(fd1) so sending on fd0 hits EPIPE
+    0x20,
+    1,
+    0x10,
+    8,
+    0x1a,
+    ...ignoreSetup,
+    // fork_begin() -> 0 in child
+    0x10,
+    3,
+    ...failIfNonZero(12),
+    // Child sends "boom" on broken fd0 (flags=0 -> triggers SIGPIPE)
+    0x20,
+    0,
+    ...i32Const(128),
+    ...i32Const(boomBytes.byteLength),
+    ...i32Const(0),
+    ...i32Const(16),
+    0x10,
+    1,
+    0x21,
+    3,
+    ...afterSendInChild,
+    // fork_restore() -> returns childPid in local 2
+    0x10,
+    5,
+    0x22,
+    2,
+    ...i32Const(0),
+    0x4c,
+    ...failIfNonZero(13),
+    // wait(childPid, 32) -> writes [kind: u32, value: u32] at offset 32 (loop on -EAGAIN = -6)
+    0x02,
+    0x40,
+    0x03,
+    0x40,
+    0x20,
+    2,
+    ...i32Const(32),
+    0x10,
+    6,
+    0x22,
+    3,
+    ...i32Const(-6),
+    0x46,
+    0x0d,
+    0,
+    0x20,
+    3,
+    ...i32Const(0),
+    0x48,
+    ...failIfNonZero(14),
+    0x0c,
+    1,
+    0x0b,
+    0x0b,
+    // fd_write(1, iov@48 -> buf@32 len=8, nwritten@64)
+    ...i32Const(48),
+    ...i32Const(32),
+    0x36,
+    2,
+    0,
+    ...i32Const(52),
+    ...i32Const(8),
+    0x36,
+    2,
+    0,
+    ...i32Const(1),
+    ...i32Const(48),
+    ...i32Const(1),
+    ...i32Const(64),
+    0x10,
+    9,
+    ...failIfNonZero(15),
+    0x20,
+    0,
+    0x10,
+    8,
+    0x1a,
+    ...i32Const(0),
+    0x10,
+    10,
+    0x0b,
+  ];
+  const dataSegments = [
+    [0x00, ...i32Const(128), 0x0b, ...uleb(boomBytes.byteLength), ...Array.from(boomBytes)],
+  ];
+  return assembleWasmModule({
+    types,
+    imports,
+    startTypeIndex: 6,
+    startFuncIndex: 11,
+    body,
+    dataSegments,
+  });
+}

@@ -1348,10 +1348,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       },
       trace: req.trace ? (line) => console.debug(`[wasi] ${line}`) : undefined,
     });
-    const checkSocketActive = () => {
-      forkController?.assertNotLanding();
-      checkActive();
-    };
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
       netImports,
@@ -1359,7 +1355,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       descriptors: wasi.descriptors,
       hostCallFd,
       getMemory: () => boundMemory,
-      checkActive: checkSocketActive,
+      checkActive,
+      guardImport: () => forkController?.assertNotLanding(),
       interruptPending: workerSignalProbe(signalView, executor),
       isThreadMember,
       signalView,

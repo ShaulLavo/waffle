@@ -1,5 +1,10 @@
 import { type ControlCells, controlLoad, controlWait } from "../control/cells.js";
-import { type DescriptorTable, type Resource } from "../descriptors.js";
+import {
+  type DescriptorTable,
+  type Readiness,
+  type Resource,
+  type Stream,
+} from "../descriptors.js";
 import {
   F_GETLK,
   F_OFD_GETLK,
@@ -289,27 +294,34 @@ function fileReadableBytes(state: WasiState, handle: number): number {
   return offset >= size ? 0 : Number(size - offset);
 }
 
-function pollFdEvent(state: WasiState, sub: { userdata: bigint; type: number; fd: number }) {
+function pollFdEvent(
+  state: WasiState,
+  sub: { userdata: bigint; type: number; fd: number },
+  watchedStreams: Set<Stream>,
+) {
   const entry = state.descriptors.get(sub.fd);
   if (!entry) return { ...sub, error: EBADF, nbytes: 0n, flags: 0 };
   if (!(entry.rightsBase & RIGHT_POLL_FD_READWRITE))
     return { ...sub, error: ENOTCAPABLE, nbytes: 0n, flags: 0 };
   const resource = entry.resource;
-  const readiness =
-    resource.kind === "file" || resource.kind === "directory"
-      ? {
-          readable: true,
-          writable: true,
-          hangup: false,
-          nbytes:
-            resource.kind === "file" && sub.type === EVENTTYPE_FD_READ
-              ? fileReadableBytes(state, resource.handle)
-              : 0,
-        }
-      : resource.readiness();
+  let readiness: Readiness;
+  if (resource.kind === "file" || resource.kind === "directory") {
+    readiness = {
+      readable: true,
+      writable: true,
+      hangup: false,
+      nbytes:
+        resource.kind === "file" && sub.type === EVENTTYPE_FD_READ
+          ? fileReadableBytes(state, resource.handle)
+          : 0,
+    };
+  } else {
+    if (resource.unwatchReadiness) watchedStreams.add(resource);
+    readiness = resource.readiness();
+  }
   const hangup = pollHangup(resource.kind, sub.type, readiness);
-  if (!(sub.type === EVENTTYPE_FD_READ ? readiness.readable : readiness.writable) && !hangup)
-    return;
+  const readyDir = sub.type === EVENTTYPE_FD_READ ? readiness.readable : readiness.writable;
+  if (!readyDir && !hangup && !readiness.error) return;
   return {
     ...sub,
     error: readiness.error ?? SUCCESS,
@@ -366,20 +378,12 @@ type PollEvent = {
 type PollClock = { userdata: bigint; deadline: bigint; clock: SupportedClock };
 type PollSub = { userdata: bigint; type: number; fd: number };
 
-function unwatchPollSubscriptions(state: WasiState, subscriptions: readonly PollSub[]): void {
-  for (let i = 0; i < subscriptions.length; i++) {
-    const resource = state.descriptors.get(subscriptions[i]!.fd)?.resource;
-    if (resource && resource.kind !== "file" && resource.kind !== "directory") {
-      resource.unwatchReadiness?.();
-    }
-  }
-}
-
 function runPollOneoffLoop(
   state: WasiState,
   clocks: readonly PollClock[],
   subscriptions: readonly PollSub[],
   ready: PollEvent[],
+  watchedStreams: Set<Stream>,
 ): number {
   for (;;) {
     // Snapshot before checking readiness. A publisher racing the scan makes wait return
@@ -403,7 +407,7 @@ function runPollOneoffLoop(
       waitMs = Math.min(waitMs, Number(remaining) / 1e6);
     }
     for (const sub of subscriptions) {
-      const event = pollFdEvent(state, sub);
+      const event = pollFdEvent(state, sub, watchedStreams);
       if (event) ready.push(event);
     }
     if (ready.length > 0) return SUCCESS;
@@ -451,11 +455,12 @@ export function pollOneoff(
       subscriptions.push({ userdata, type, fd: view.getUint32(sub + 16, true) });
     } else ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
   }
+  const watchedStreams = new Set<Stream>();
   let loopResult = SUCCESS;
   try {
-    loopResult = runPollOneoffLoop(state, clocks, subscriptions, ready);
+    loopResult = runPollOneoffLoop(state, clocks, subscriptions, ready, watchedStreams);
   } finally {
-    unwatchPollSubscriptions(state, subscriptions);
+    for (const stream of watchedStreams) stream.unwatchReadiness?.();
   }
   if (loopResult !== SUCCESS) return loopResult;
   // A service may have reentered or grown memory while waiting.

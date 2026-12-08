@@ -50,6 +50,7 @@ export interface SocketAbiOptions {
   readonly hostCallFd?: number;
   memory(): WebAssembly.Memory;
   checkActive(): void;
+  guardImport?(): void;
 }
 
 export type RuntimeNetImports = Record<string, (...args: number[]) => number>;
@@ -102,7 +103,11 @@ function writeOutputSpan(
  * `DescriptorTable`, and `VfsRuntimeClient` host.
  */
 export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetImports {
-  const { client, host, descriptors, hostCallFd, checkActive } = options;
+  const { client, host, descriptors, hostCallFd, checkActive, guardImport } = options;
+  const enterImport = (): void => {
+    guardImport?.();
+    checkActive();
+  };
 
   const memViews = (): {
     readonly bytes: Uint8Array;
@@ -144,10 +149,16 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
 
   const installSocketDescriptor = (
     kernelFd: number,
+    expectedSlotIncarnation: number,
     rightsBase: bigint,
     cloexec: boolean,
   ): number => {
-    const handle = host.adoptKernelFd(kernelFd, "socket");
+    let handle: number;
+    try {
+      handle = host.adoptKernelFd(kernelFd, "socket", expectedSlotIncarnation);
+    } catch {
+      return -EBADF;
+    }
     const stream = new KernelSocketStream(client, host, handle);
     const desc = new OpenDescription(stream, () => {
       host.release(handle);
@@ -160,8 +171,20 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     }
   };
 
+  const releaseUnadoptedKernelSocket = (
+    kernelFd: number,
+    expectedSlotIncarnation: number,
+  ): void => {
+    try {
+      const handle = host.adoptKernelFd(kernelFd, "socket", expectedSlotIncarnation);
+      host.release(handle);
+    } catch {
+      // Slot was already closed or replaced by a sibling; never touch the replacement.
+    }
+  };
+
   const getName = (fd: number, addrPtr: number, addrLenPtr: number, peer: boolean): number => {
-    checkActive();
+    enterImport();
     const initial = memViews();
     const outSpec = checkOutputAddr(initial.view, initial.len, addrPtr, addrLenPtr);
     if (!outSpec) return EFAULT;
@@ -181,7 +204,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     addrLen: number,
     run: (grant: SocketDescriptorGrant, addrBytes: Uint8Array) => number,
   ): number => {
-    checkActive();
+    enterImport();
     const aPtr = addrPtr >>> 0;
     const aLen = addrLen >>> 0;
     const initial = memViews();
@@ -199,7 +222,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
 
   const imports: RuntimeNetImports = {
     socket(domain: number, type: number, protocol: number, outFdPtr: number): number {
-      checkActive();
+      enterImport();
       const outPtr = outFdPtr >>> 0;
       const initial = memViews();
       if (!checkSpan(initial.len, outPtr, 4)) return EFAULT;
@@ -208,6 +231,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       if (res.errno !== 0) return res.errno;
       const guestFd = installSocketDescriptor(
         res.kernelFd,
+        res.slotIncarnation,
         INITIAL_WASI_SOCKET_RIGHTS,
         res.cloexec,
       );
@@ -222,7 +246,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     socketpair(domain: number, type: number, protocol: number, outFdsPtr: number): number {
-      checkActive();
+      enterImport();
       const outPtr = outFdsPtr >>> 0;
       const initial = memViews();
       if (!checkSpan(initial.len, outPtr, 8)) return EFAULT;
@@ -230,13 +254,12 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       const res = client.socketpair(domain >>> 0, type >>> 0, protocol >>> 0);
       checkActive();
       if (res.errno !== 0) return res.errno;
-      const fd0 = installSocketDescriptor(res.fd0, INITIAL_WASI_SOCKET_RIGHTS, cloexec);
+      const fd0 = installSocketDescriptor(res.fd0, res.inc0, INITIAL_WASI_SOCKET_RIGHTS, cloexec);
       if (fd0 < 0) {
-        const h1 = host.adoptKernelFd(res.fd1, "socket");
-        host.release(h1);
+        releaseUnadoptedKernelSocket(res.fd1, res.inc1);
         return -fd0;
       }
-      const fd1 = installSocketDescriptor(res.fd1, INITIAL_WASI_SOCKET_RIGHTS, cloexec);
+      const fd1 = installSocketDescriptor(res.fd1, res.inc1, INITIAL_WASI_SOCKET_RIGHTS, cloexec);
       if (fd1 < 0) {
         descriptors.close(fd0);
         return -fd1;
@@ -259,7 +282,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     listen(fd: number, backlog: number): number {
-      checkActive();
+      enterImport();
       const resolved = resolveFd(fd, RIGHT_SOCK_ACCEPT);
       if (typeof resolved === "number") return resolved;
       const errno = client.listen(resolved.grant, backlog | 0);
@@ -280,7 +303,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       flags: number,
       outFdPtr: number,
     ): number {
-      checkActive();
+      enterImport();
       const outPtr = outFdPtr >>> 0;
       const initial = memViews();
       if (!checkSpan(initial.len, outPtr, 4)) return EFAULT;
@@ -292,7 +315,12 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       checkActive();
       if (res.errno !== 0) return res.errno;
       const acceptedRights = resolved.entry.rightsBase & INITIAL_WASI_SOCKET_RIGHTS;
-      const guestFd = installSocketDescriptor(res.kernelFd, acceptedRights, res.cloexec);
+      const guestFd = installSocketDescriptor(
+        res.kernelFd,
+        res.slotIncarnation,
+        acceptedRights,
+        res.cloexec,
+      );
       if (guestFd < 0) return -guestFd;
       const after = memViews();
       if (!checkSpan(after.len, outPtr, 4)) {
@@ -326,7 +354,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     getsockopt(fd: number, level: number, optname: number, valPtr: number, lenPtr: number): number {
-      checkActive();
+      enterImport();
       const lPtr = lenPtr >>> 0;
       const vPtr = valPtr >>> 0;
       const initial = memViews();
@@ -343,7 +371,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     setsockopt(fd: number, level: number, optname: number, valPtr: number, valLen: number): number {
-      checkActive();
+      enterImport();
       const vPtr = valPtr >>> 0;
       const vLen = valLen >>> 0;
       const initial = memViews();
@@ -360,7 +388,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     send(fd: number, bufPtr: number, bufLen: number, flags: number, outLenPtr: number): number {
-      checkActive();
+      enterImport();
       const bPtr = bufPtr >>> 0;
       const bLen = bufLen >>> 0;
       const oPtr = outLenPtr >>> 0;
@@ -383,7 +411,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     recv(fd: number, bufPtr: number, bufLen: number, flags: number, outLenPtr: number): number {
-      checkActive();
+      enterImport();
       const bPtr = bufPtr >>> 0;
       const bLen = bufLen >>> 0;
       const oPtr = outLenPtr >>> 0;
@@ -407,7 +435,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     shutdown(fd: number, how: number): number {
-      checkActive();
+      enterImport();
       const resolved = resolveFd(fd, RIGHT_SOCK_SHUTDOWN);
       if (typeof resolved === "number") return resolved;
       const errno = client.shutdown(resolved.grant, how >>> 0);
@@ -427,6 +455,7 @@ export interface WorkerKernelSocketsBootstrap {
   readonly netImports: RuntimeNetImports;
   memory(): WebAssembly.Memory;
   checkActive(): void;
+  guardImport?(): void;
   interruptPending(): boolean;
   raiseSigpipe(): void;
 }
@@ -465,6 +494,7 @@ export function bootstrapWorkerKernelSockets(
     hostCallFd: options.hostCallFd,
     memory: options.memory,
     checkActive: options.checkActive,
+    ...(options.guardImport ? { guardImport: options.guardImport } : {}),
   });
   Object.assign(options.netImports, attached.imports);
   return attached;

@@ -4,7 +4,6 @@ import {
   EBADF,
   ECANCELED,
   ECONNREFUSED,
-  ECONNRESET,
   EINPROGRESS,
   EINVAL,
   EMFILE,
@@ -16,15 +15,7 @@ import {
   EPIPE,
   ESRCH,
 } from "../../core/control/errno.js";
-import { isVfsErrnoError } from "../../vfs/errno.js";
 import {
-  FD_RIGHT_POLL,
-  FD_RIGHT_READ,
-  FD_RIGHT_SET_FLAGS,
-  FD_RIGHT_SOCK,
-  FD_RIGHT_SOCK_SHUTDOWN,
-  FD_RIGHT_STAT,
-  FD_RIGHT_WRITE,
   SlotAccess,
   SlotKind,
   pinSharedSlot,
@@ -32,19 +23,15 @@ import {
   unpinSharedSlot,
   type SharedSlotSnapshot,
 } from "../../vfs/kernel/slot-table.js";
-import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import type {
-  InstalledSocketFd,
   PosixBoundSocketPath,
   PosixSocketKey,
   ProcessContextRef,
   ReservedSocketSlot,
-  SocketInstallSpec,
 } from "../../vfs/worker/protocol.js";
 import {
   KernelSocketEndpoint,
   KernelSocketTable,
-  NetDomain,
   SOCKET_RECEIVE_WINDOW,
   type BacklogWaitOutcome,
   type ConnectResult,
@@ -64,13 +51,9 @@ import {
   NET_POLL_HANGUP,
   NET_POLL_READABLE,
   NET_POLL_WRITABLE,
-  NET_REPLY_DONE,
-  NET_REPLY_RESTART,
-  NET_REPLY_RESTART_NOHAND,
   NET_SOCK_CLOEXEC,
   NET_SOCK_FLAGS_MASK,
   NET_SOCK_NONBLOCK,
-  NET_STATE_DONE,
   NET_TYPE_MASK,
   NET_WORD_ARG0,
   NET_WORD_ARG1,
@@ -83,109 +66,48 @@ import {
   NET_WORD_PARK,
   NET_WORD_PAYLOAD_LEN,
   NET_WORD_POLL_NOTIFY,
-  NET_WORD_REPLY_ERRNO,
-  NET_WORD_REPLY_KIND,
-  NET_WORD_REPLY_LEN,
-  NET_WORD_REPLY_VAL0,
-  NET_WORD_REPLY_VAL1,
-  NET_WORD_REPLY_VAL2,
-  NET_WORD_REPLY_VAL3,
   NET_WORD_SEQ,
-  NET_WORD_STATE,
   NetOp,
   closeSocketLaneViews,
   decodeWireSockAddr,
   encodeWireSockAddr,
   wakeSocketWord,
   type SocketLaneMessage,
+  type WireSockAddr,
 } from "./socket-lane-layout.js";
+import {
+  INITIAL_SOCKET_RIGHTS,
+  PAGE_PIN_SLOT_COUNT,
+  PAGE_PIN_TABLE_BYTES,
+  accessToSocketRights,
+  defaultUnboundAddr,
+  doneReply,
+  isEndpointTerminal,
+  mapFsError,
+  recvTerminalReply,
+  resolveCallDeadline,
+  restartReply,
+  timeoutMsOf,
+  writeLaneReply,
+  type AttachSocketLaneOptions,
+  type AttachedSocketLaneHandle,
+  type CallDeadline,
+  type KernelSocketRouterOptions,
+  type ReplySpec,
+  type SocketForkResumeTarget,
+  type SocketKernelBridge,
+} from "./socket-router-helpers.js";
 
-/** Post-rewrite Phase 1 fork resume target supplied by the process owner via Page. */
-export type SocketForkResumeTarget =
-  | { readonly kind: "child"; readonly vfsPid: number; readonly contextKey: bigint }
-  | { readonly kind: "parent" };
+export {
+  PAGE_PIN_TABLE_BYTES,
+  type AttachSocketLaneOptions,
+  type AttachedSocketLaneHandle,
+  type KernelSocketRouterOptions,
+  type SocketForkResumeTarget,
+  type SocketKernelBridge,
+};
 
-/** Fixed size (4 KiB = 1024 Int32 slots) of the Page-private `pagePinWords` table (I13). */
-export const PAGE_PIN_TABLE_BYTES = 4096;
-const PAGE_PIN_SLOT_COUNT = PAGE_PIN_TABLE_BYTES / 4;
-
-const INITIAL_SOCKET_RIGHTS =
-  FD_RIGHT_READ |
-  FD_RIGHT_WRITE |
-  FD_RIGHT_STAT |
-  FD_RIGHT_SET_FLAGS |
-  FD_RIGHT_POLL |
-  FD_RIGHT_SOCK |
-  FD_RIGHT_SOCK_SHUTDOWN;
-
-const MAX_TIMEOUT_MS = 2_147_483_647;
 let nextPinTableId = 1;
-
-/** Trusted fs-kernel RPC surface used solely by the Page-owned `KernelSocketRouter`. */
-export interface SocketKernelBridge {
-  getProcessContext(pid: number): Promise<ProcessContextRef>;
-  installSocketFds(params: {
-    readonly contextKey: bigint;
-    readonly contextIncarnation: bigint;
-    readonly ownerToken: number;
-    readonly endpoints: readonly SocketInstallSpec[];
-  }): Promise<readonly InstalledSocketFd[]>;
-  reserveSocketSlot(params: {
-    readonly contextKey: bigint;
-    readonly contextIncarnation: bigint;
-    readonly ownerToken: number;
-  }): Promise<ReservedSocketSlot>;
-  commitSocketSlot(params: {
-    readonly reservationId: number;
-    readonly endpointId: number;
-    readonly cloexec: boolean;
-    readonly nonBlock: boolean;
-    readonly rights: bigint;
-    readonly label?: string;
-  }): Promise<InstalledSocketFd>;
-  cancelSocketSlot(reservationId: number): Promise<void>;
-  cancelWorkerSocketReservations(ownerToken: number): Promise<void>;
-  bindProcessSocketPath(params: {
-    readonly contextKey: bigint;
-    readonly contextIncarnation: bigint;
-    readonly path: string;
-  }): Promise<PosixBoundSocketPath>;
-  commitSocketPath(rollbackId: number): Promise<void>;
-  rollbackSocketPath(rollbackId: number): Promise<void>;
-  connectProcessSocketPath(params: {
-    readonly contextKey: bigint;
-    readonly contextIncarnation: bigint;
-    readonly path: string;
-  }): Promise<PosixSocketKey>;
-  registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void>;
-  unregisterPinTable(tableId: number): Promise<void>;
-  onKernelStopped(listener: () => void): () => boolean;
-}
-
-export interface KernelSocketRouterOptions {
-  readonly sockets: KernelSocketTable;
-  readonly fs: SocketKernelBridge;
-  /** Ticketed 4 KiB control buffer allocation (I13). */
-  allocatePinTable(length: number): SharedArrayBuffer;
-  /** Release 4 KiB control buffer charge once both Page and fs kernel have dropped it. */
-  releasePinTable(buffer: SharedArrayBuffer): void;
-}
-
-export interface AttachSocketLaneOptions {
-  readonly vfsPid: number;
-  readonly slotTable: SharedArrayBuffer;
-  readonly lane: SharedArrayBuffer;
-  readonly port: MessagePort;
-  readonly imageKey?: number;
-  readonly connect?: NetConnect;
-}
-
-export interface AttachedSocketLaneHandle {
-  readonly laneId: number;
-  readonly ownerToken: number;
-  /** Detach the lane, cancel any active op, and resolve once its pin slot is safely released. */
-  detach(): Promise<void>;
-}
 
 interface ActiveProcessContext {
   readonly contextKey: bigint;
@@ -224,80 +146,16 @@ interface AttachedLane {
   activeOp: Promise<void> | undefined;
   activeControl: ActiveOpControl | undefined;
   peekState: PeekSnapshotState | undefined;
+  sendCallDeadline: CallDeadline | undefined;
+  recvCallDeadline: CallDeadline | undefined;
   readonly pollWatches: Map<number, () => void>;
   detachPromise: Promise<void> | undefined;
-}
-
-interface ReplySpec {
-  readonly kind: number;
-  readonly errno: number;
-  readonly val0?: number;
-  readonly val1?: number;
-  readonly val2?: number;
-  readonly val3?: number;
-  readonly payload?: Uint8Array;
 }
 
 interface ClaimedSocket {
   readonly endpoint: KernelSocketEndpoint;
   readonly snapshot: SharedSlotSnapshot;
   release(): void;
-}
-
-function mapFsError(error: unknown): number {
-  if (isVfsErrnoError(error)) return posixToWasiErrno(error.errno);
-  return EBADF;
-}
-
-function accessToSocketRights(access: number): bigint {
-  let rights = 0n;
-  if ((access & SlotAccess.READ) !== 0) rights |= FD_RIGHT_READ;
-  if ((access & SlotAccess.WRITE) !== 0) rights |= FD_RIGHT_WRITE;
-  if ((access & SlotAccess.STAT) !== 0) rights |= FD_RIGHT_STAT;
-  if ((access & SlotAccess.SET_FLAGS) !== 0) rights |= FD_RIGHT_SET_FLAGS;
-  if ((access & SlotAccess.POLL) !== 0) rights |= FD_RIGHT_POLL;
-  if ((access & SlotAccess.CONNECT) !== 0) rights |= FD_RIGHT_SOCK;
-  if ((access & SlotAccess.SHUTDOWN) !== 0) rights |= FD_RIGHT_SOCK_SHUTDOWN;
-  return rights & INITIAL_SOCKET_RIGHTS;
-}
-
-function timeoutMsOf(sec: bigint, usec: bigint): number {
-  if (sec <= 0n && usec <= 0n) return 0;
-  const total = sec * 1000n + (usec + 999n) / 1000n;
-  if (total > BigInt(MAX_TIMEOUT_MS)) return MAX_TIMEOUT_MS;
-  return Number(total);
-}
-
-function defaultUnboundAddr(domain: number): KernelSocketAddr {
-  if (domain === NetDomain.INET4) return { domain: 1, address: "0.0.0.0", port: 0 };
-  if (domain === NetDomain.INET6) return { domain: 2, address: "::", port: 0, scopeId: 0 };
-  return { domain: 3, path: "" };
-}
-
-function doneReply(
-  errno: number,
-  val0 = 0,
-  val1 = 0,
-  val2 = 0,
-  val3 = 0,
-  payload?: Uint8Array,
-): ReplySpec {
-  return {
-    kind: NET_REPLY_DONE,
-    errno,
-    val0,
-    val1,
-    val2,
-    val3,
-    ...(payload ? { payload } : {}),
-  };
-}
-
-function restartReply(timed: boolean): ReplySpec {
-  return {
-    kind: timed ? NET_REPLY_RESTART_NOHAND : NET_REPLY_RESTART,
-    errno: 0,
-  };
 }
 
 function isOpCancelled(lane: AttachedLane, control: ActiveOpControl): boolean {
@@ -310,20 +168,7 @@ function isOpCancelled(lane: AttachedLane, control: ActiveOpControl): boolean {
 }
 
 function writeReply(lane: AttachedLane, reply: ReplySpec): void {
-  const bytes = reply.payload;
-  const payloadLen = bytes ? Math.min(bytes.byteLength, NET_LANE_PAYLOAD_BYTES) : 0;
-  if (bytes && payloadLen > 0) {
-    lane.payload.set(bytes.subarray(0, payloadLen), 0);
-  }
-  Atomics.store(lane.words, NET_WORD_REPLY_KIND, reply.kind);
-  Atomics.store(lane.words, NET_WORD_REPLY_ERRNO, reply.errno);
-  Atomics.store(lane.words, NET_WORD_REPLY_VAL0, (reply.val0 ?? 0) | 0);
-  Atomics.store(lane.words, NET_WORD_REPLY_VAL1, (reply.val1 ?? 0) | 0);
-  Atomics.store(lane.words, NET_WORD_REPLY_VAL2, (reply.val2 ?? 0) | 0);
-  Atomics.store(lane.words, NET_WORD_REPLY_VAL3, (reply.val3 ?? 0) | 0);
-  Atomics.store(lane.words, NET_WORD_REPLY_LEN, payloadLen);
-  Atomics.store(lane.words, NET_WORD_STATE, NET_STATE_DONE);
-  wakeSocketWord(lane.park);
+  writeLaneReply(lane.words, lane.park, lane.payload, reply);
 }
 
 /**
@@ -450,6 +295,8 @@ export class KernelSocketRouter {
       activeOp: undefined,
       activeControl: undefined,
       peekState: undefined,
+      sendCallDeadline: undefined,
+      recvCallDeadline: undefined,
       pollWatches: new Map(),
       detachPromise: undefined,
     };
@@ -483,6 +330,8 @@ export class KernelSocketRouter {
     if (lane.detachPromise) return lane.detachPromise;
     lane.detached = true;
     lane.peekState = undefined;
+    lane.sendCallDeadline = undefined;
+    lane.recvCallDeadline = undefined;
     this.clearPollWatches(lane);
     lane.port.onmessage = null;
     lane.port.close();
@@ -518,6 +367,8 @@ export class KernelSocketRouter {
     for (const lane of Array.from(lanes)) {
       lane.forkFenced = true;
       lane.peekState = undefined;
+      lane.sendCallDeadline = undefined;
+      lane.recvCallDeadline = undefined;
       this.clearPollWatches(lane);
       if (lane.activeControl) {
         lane.activeControl.cancelled = true;
@@ -689,7 +540,10 @@ export class KernelSocketRouter {
     }
     const kernelFd = Atomics.load(lane.words, NET_WORD_FD);
     const expectedDescId = Atomics.load(lane.words, NET_WORD_DESC_ID);
-    const expectedIncarnation = Atomics.load(lane.words, NET_WORD_INCARNATION);
+    const expectedIncarnation = Atomics.load(lane.words, NET_WORD_INCARNATION) >>> 0;
+    if (expectedDescId === 0 || expectedIncarnation === 0) {
+      return { error: EBADF };
+    }
     const snap = pinSharedSlot(
       lane.slotTable,
       kernelFd,
@@ -711,7 +565,7 @@ export class KernelSocketRouter {
         ),
       };
     }
-    if (expectedDescId !== 0 && snap.descId !== expectedDescId) {
+    if (snap.descId !== expectedDescId || snap.slotIncarnation !== expectedIncarnation) {
       unpinSharedSlot(pinWords, lane.pinIndex);
       return { error: EBADF };
     }
@@ -741,8 +595,8 @@ export class KernelSocketRouter {
   ): number {
     const status = readSharedSlotStatus(slotTable, kernelFd);
     if (!status || status === "closed") return EBADF;
-    if (expectedIncarnation !== 0 && status.slotIncarnation !== expectedIncarnation) return EBADF;
-    if (expectedDescId !== 0 && status.descId !== expectedDescId) return EBADF;
+    if (status.slotIncarnation !== expectedIncarnation) return EBADF;
+    if (status.descId !== expectedDescId) return EBADF;
     if (status.kind !== SlotKind.SOCKET) return ENOTSOCK;
     if ((status.access & requiredAccess) !== requiredAccess) return EACCES;
     return EBADF;
@@ -847,7 +701,7 @@ export class KernelSocketRouter {
       if (addr.domain === NET_DOMAIN_INET4 || addr.domain === NET_DOMAIN_INET6) {
         return doneReply(this.sockets.bindTcp(claimed.endpoint, addr));
       }
-      return await this.bindUnix(lane, claimed.endpoint, addr.path);
+      return await this.bindUnix(lane, claimed.endpoint, addr);
     } finally {
       claimed.release();
     }
@@ -856,12 +710,14 @@ export class KernelSocketRouter {
   private async bindUnix(
     lane: AttachedLane,
     endpoint: KernelSocketEndpoint,
-    path: string,
+    addr: Extract<WireSockAddr, { readonly domain: 3 }>,
   ): Promise<ReplySpec> {
+    const path = addr.path;
     if (path.length === 0) return doneReply(EINVAL);
     if (path.charCodeAt(0) === 0) {
-      return doneReply(this.sockets.bindUnixAbstract(endpoint, path));
+      return doneReply(this.sockets.bindUnixAbstract(endpoint, path, addr.pathBytes));
     }
+    if (addr.rawNonUtf8) return doneReply(EINVAL);
     if (endpoint.state !== "unbound") return doneReply(EINVAL);
     if (!this.sockets.namespace.reservePathListener()) return doneReply(ENOBUFS);
     const ctx = lane.activeContext;
@@ -914,7 +770,7 @@ export class KernelSocketRouter {
       if (addr.domain === NET_DOMAIN_INET4 || addr.domain === NET_DOMAIN_INET6) {
         return await this.connectTcp(lane, control, claimed.endpoint, addr, nonBlock);
       }
-      return await this.connectUnix(lane, control, claimed.endpoint, addr.path, nonBlock);
+      return await this.connectUnix(lane, control, claimed.endpoint, addr, nonBlock);
     } finally {
       claimed.release();
     }
@@ -945,9 +801,23 @@ export class KernelSocketRouter {
   ): Promise<ReplySpec> {
     while (endpoint.state === "connecting") {
       if (endpoint.fdsClosed) return doneReply(EBADF);
-      if (this.disposed || lane.detached) return doneReply(ECANCELED);
-      if (isOpCancelled(lane, control)) return restartReply(true);
-      await this.waitEndpointChange(lane, control, endpoint, 0);
+      if (this.disposed || lane.detached) {
+        endpoint.abortPendingConnect();
+        return doneReply(ECANCELED);
+      }
+      if (isOpCancelled(lane, control)) {
+        endpoint.abortPendingConnect();
+        return restartReply(true);
+      }
+      const reason = await this.waitEndpointChange(lane, control, endpoint, 0);
+      if (reason === "detached") {
+        endpoint.abortPendingConnect();
+        return doneReply(ECANCELED);
+      }
+      if (reason === "cancelled") {
+        endpoint.abortPendingConnect();
+        return restartReply(true);
+      }
     }
     if (endpoint.fdsClosed) return doneReply(EBADF);
     if (endpoint.state === "connected") return doneReply(0);
@@ -959,14 +829,16 @@ export class KernelSocketRouter {
     lane: AttachedLane,
     control: ActiveOpControl,
     endpoint: KernelSocketEndpoint,
-    path: string,
+    addr: Extract<WireSockAddr, { readonly domain: 3 }>,
     nonBlock: boolean,
   ): Promise<ReplySpec> {
+    const path = addr.path;
     if (path.length === 0) return doneReply(EINVAL);
     if (endpoint.fdsClosed) return doneReply(EBADF);
     if (this.disposed || lane.detached) return doneReply(ECANCELED);
     if (isOpCancelled(lane, control)) return restartReply(true);
     const isAbstract = path.charCodeAt(0) === 0;
+    if (!isAbstract && addr.rawNonUtf8) return doneReply(EINVAL);
     let resolvedKey: PosixSocketKey | undefined;
     if (!isAbstract) {
       if (endpoint.state !== "unbound" && endpoint.state !== "bound") {
@@ -984,14 +856,14 @@ export class KernelSocketRouter {
         return doneReply(mapFsError(error));
       }
     }
-    return this.connectUnixLoop(lane, control, endpoint, path, resolvedKey, nonBlock);
+    return this.connectUnixLoop(lane, control, endpoint, addr, resolvedKey, nonBlock);
   }
 
   private async connectUnixLoop(
     lane: AttachedLane,
     control: ActiveOpControl,
     endpoint: KernelSocketEndpoint,
-    path: string,
+    addr: Extract<WireSockAddr, { readonly domain: 3 }>,
     resolvedKey: PosixSocketKey | undefined,
     nonBlock: boolean,
   ): Promise<ReplySpec> {
@@ -1000,8 +872,8 @@ export class KernelSocketRouter {
       if (this.disposed || lane.detached) return doneReply(ECANCELED);
       if (isOpCancelled(lane, control)) return restartReply(true);
       const res: ConnectResult = resolvedKey
-        ? this.sockets.connectUnixPath(endpoint, resolvedKey, path)
-        : this.sockets.connectUnixAbstract(endpoint, path);
+        ? this.sockets.connectUnixPath(endpoint, resolvedKey, addr.path)
+        : this.sockets.connectUnixAbstract(endpoint, addr.path, addr.pathBytes);
       if (res.kind === "connected") return doneReply(0);
       if (res.kind === "error") return doneReply(res.errno);
       if (res.kind !== "backlog-full") return doneReply(EAGAIN);
@@ -1231,7 +1103,7 @@ export class KernelSocketRouter {
     lane: AttachedLane,
     control: ActiveOpControl,
     flags: number,
-    elapsedMs: number,
+    callId: number,
     payload: Uint8Array,
   ): Promise<ReplySpec> {
     if ((flags & ~NET_MSG_KNOWN_MASK) !== 0) return doneReply(ENOTSUP);
@@ -1242,10 +1114,10 @@ export class KernelSocketRouter {
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
       const baseTimeo = timeoutMsOf(ep.sndTimeoSec, ep.sndTimeoUsec);
       const timed = baseTimeo > 0;
-      const remainingTimeo = timed ? Math.max(0, baseTimeo - Math.max(0, elapsedMs)) : 0;
-      if (timed && elapsedMs > 0 && remainingTimeo <= 0) return doneReply(EAGAIN);
-      const deadline = timed ? Date.now() + remainingTimeo : 0;
-      return await this.sendLoop(lane, control, ep, payload, nonBlock, timed, deadline);
+      const resolved = resolveCallDeadline(lane.sendCallDeadline, callId, baseTimeo);
+      lane.sendCallDeadline = resolved.next;
+      if (timed && resolved.expired) return doneReply(EAGAIN);
+      return await this.sendLoop(lane, control, ep, payload, nonBlock, timed, resolved.deadline);
     } finally {
       claimed.release();
     }
@@ -1288,7 +1160,7 @@ export class KernelSocketRouter {
     control: ActiveOpControl,
     requestedLen: number,
     flags: number,
-    elapsedMs: number,
+    callId: number,
   ): Promise<ReplySpec> {
     lane.peekState = undefined;
     if ((flags & ~NET_MSG_KNOWN_MASK) !== 0) return doneReply(ENOTSUP);
@@ -1302,8 +1174,9 @@ export class KernelSocketRouter {
       const waitAll = !nonBlock && (flags & NET_MSG_WAITALL) !== 0;
       const baseTimeo = timeoutMsOf(ep.rcvTimeoSec, ep.rcvTimeoUsec);
       const timed = baseTimeo > 0;
-      const remainingTimeo = timed ? Math.max(0, baseTimeo - Math.max(0, elapsedMs)) : 0;
-      const deadline = timed ? Date.now() + remainingTimeo : 0;
+      const resolved = resolveCallDeadline(lane.recvCallDeadline, callId, baseTimeo);
+      lane.recvCallDeadline = resolved.next;
+      if (timed && resolved.expired) return doneReply(EAGAIN);
       return await this.recvLoop(
         lane,
         control,
@@ -1313,7 +1186,7 @@ export class KernelSocketRouter {
         nonBlock,
         waitAll,
         timed,
-        deadline,
+        resolved.deadline,
       );
     } finally {
       claimed.release();
@@ -1369,29 +1242,22 @@ export class KernelSocketRouter {
   ): Promise<ReplySpec> {
     const cap = Math.min(requestedLen, SOCKET_RECEIVE_WINDOW);
     const target = waitAll ? cap : 1;
+    let observedPartial = false;
     for (;;) {
-      if (ep.fdsClosed) return doneReply(EBADF);
-      if (this.disposed || lane.detached) return doneReply(ECANCELED);
-      const terminal = ep.peerEnded || ep.shutRd || ep.peerReset || ep.peekSoError() !== 0;
+      const abort = this.recvLoopGuard(lane, control, ep, waitAll, observedPartial, timed);
+      if (abort) return abort;
+      const terminal = isEndpointTerminal(ep);
       if (ep.queuedBytes >= target || (ep.queuedBytes > 0 && (nonBlock || terminal))) {
         return this.commitPeekSnapshot(lane, ep, cap);
       }
-      if (ep.queuedBytes === 0 && terminal) {
-        if (isOpCancelled(lane, control)) return restartReply(timed);
-        if (ep.peerReset || ep.peekSoError() !== 0) {
-          const err = ep.takeSoError();
-          return doneReply(err || ECONNRESET);
-        }
-        return doneReply(0, 0, 0);
-      }
+      if (ep.queuedBytes === 0 && terminal) return recvTerminalReply(ep, 0);
       if (nonBlock) return doneReply(EAGAIN);
+      if (waitAll && ep.queuedBytes > 0) observedPartial = true;
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
       if (waitRes !== "changed") {
-        if (this.disposed || lane.detached || ep.fdsClosed) {
-          return doneReply(ep.fdsClosed ? EBADF : ECANCELED);
-        }
-        // Unified signal/timeout commit rule: queued > 0 commits partial peek; queued === 0 returns restart/EAGAIN.
-        if (ep.queuedBytes > 0) return this.commitPeekSnapshot(lane, ep, cap);
+        const closed = this.recvWaitClosedReply(lane, ep);
+        if (closed) return closed;
+        if (waitAll && ep.queuedBytes > 0) return this.commitPeekSnapshot(lane, ep, cap);
         return waitRes;
       }
     }
@@ -1422,37 +1288,49 @@ export class KernelSocketRouter {
   ): Promise<ReplySpec> {
     const frameCap = Math.min(requestedLen, NET_LANE_PAYLOAD_BYTES);
     const target = waitAll ? frameCap : 1;
+    let observedPartial = false;
     for (;;) {
-      if (ep.fdsClosed) return doneReply(EBADF);
-      if (this.disposed || lane.detached) return doneReply(ECANCELED);
-      const terminal = ep.peerEnded || ep.shutRd || ep.peerReset || ep.peekSoError() !== 0;
+      const abort = this.recvLoopGuard(lane, control, ep, waitAll, observedPartial, timed);
+      if (abort) return abort;
+      const terminal = isEndpointTerminal(ep);
       if (ep.queuedBytes >= target || (ep.queuedBytes > 0 && (nonBlock || terminal))) {
         const data = ep.consumeBytes(frameCap);
-        const stopAfter = terminal && ep.queuedBytes === 0 ? 1 : 0;
-        return doneReply(0, data.byteLength, stopAfter, 0, 0, data);
+        return doneReply(0, data.byteLength, terminal && ep.queuedBytes === 0 ? 1 : 0, 0, 0, data);
       }
-      if (ep.queuedBytes === 0 && terminal) {
-        if (isOpCancelled(lane, control)) return restartReply(timed);
-        if (ep.peerReset || ep.peekSoError() !== 0) {
-          const err = ep.takeSoError();
-          return doneReply(err || ECONNRESET);
-        }
-        return doneReply(0, 0, 1);
-      }
+      if (ep.queuedBytes === 0 && terminal) return recvTerminalReply(ep, 1);
       if (nonBlock) return doneReply(EAGAIN);
+      if (waitAll && ep.queuedBytes > 0) observedPartial = true;
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
       if (waitRes !== "changed") {
-        if (this.disposed || lane.detached || ep.fdsClosed) {
-          return doneReply(ep.fdsClosed ? EBADF : ECANCELED);
-        }
-        // Unified signal/timeout commit rule: queued > 0 commits partial read; queued === 0 returns restart/EAGAIN.
-        if (ep.queuedBytes > 0) {
+        const closed = this.recvWaitClosedReply(lane, ep);
+        if (closed) return closed;
+        if (waitAll && ep.queuedBytes > 0) {
           const data = ep.consumeBytes(frameCap);
           return doneReply(0, data.byteLength, 1, 0, 0, data);
         }
         return waitRes;
       }
     }
+  }
+
+  private recvLoopGuard(
+    lane: AttachedLane,
+    control: ActiveOpControl,
+    ep: KernelSocketEndpoint,
+    waitAll: boolean,
+    observedPartial: boolean,
+    timed: boolean,
+  ): ReplySpec | undefined {
+    if (ep.fdsClosed) return doneReply(EBADF);
+    if (this.disposed || lane.detached) return doneReply(ECANCELED);
+    if ((!waitAll || !observedPartial) && isOpCancelled(lane, control)) return restartReply(timed);
+    return undefined;
+  }
+
+  private recvWaitClosedReply(lane: AttachedLane, ep: KernelSocketEndpoint): ReplySpec | undefined {
+    if (ep.fdsClosed) return doneReply(EBADF);
+    if (this.disposed || lane.detached) return doneReply(ECANCELED);
+    return undefined;
   }
 
   private opPeekNext(lane: AttachedLane, chunkCap: number): ReplySpec {
@@ -1495,7 +1373,7 @@ export class KernelSocketRouter {
       if (r.writable) mask |= NET_POLL_WRITABLE;
       if (r.hangup) mask |= NET_POLL_HANGUP;
       if (r.error) mask |= NET_POLL_ERROR;
-      return doneReply(0, mask);
+      return doneReply(0, mask, ep.peekSoError());
     } finally {
       claimed.release();
     }
@@ -1511,7 +1389,7 @@ export class KernelSocketRouter {
     if (isOpCancelled(lane, control)) return restartReply(timed);
     let remaining = 0;
     if (timed) {
-      remaining = deadline - Date.now();
+      remaining = deadline - performance.now();
       if (remaining <= 0) return doneReply(EAGAIN);
     }
     const reason = await this.waitEndpointChange(lane, control, ep, remaining);

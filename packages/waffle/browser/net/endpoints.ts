@@ -59,6 +59,12 @@ import { OutboundSocket, type OutboundSink } from "./outbound-socket.js";
 import { AGAIN, type NetError, type PeerAddr } from "./protocol.js";
 import { abstractNameError } from "./unix-paths.js";
 
+function abstractInputError(name: string, pathBytes?: Uint8Array): number {
+  if (!pathBytes) return abstractNameError(name);
+  if (pathBytes.byteLength < 2 || pathBytes.byteLength > 108 || pathBytes[0] !== 0) return EINVAL;
+  return 0;
+}
+
 /** Wire domain values for `runtime_net`. */
 export const NetDomain = {
   INET4: 1,
@@ -100,7 +106,7 @@ export type KernelSocketAddr =
       readonly port: number;
       readonly scopeId: number;
     }
-  | { readonly domain: 3; readonly path: string };
+  | { readonly domain: 3; readonly path: string; readonly pathBytes?: Uint8Array };
 
 export type KernelSocketState =
   | "unbound"
@@ -339,6 +345,7 @@ export class KernelSocketEndpoint {
   private readonly recvQueue = new ReceiveQueue();
   private readonly observers = new Set<() => void>();
   private transport: ActiveTransport | undefined;
+  private outboundAttemptGen = 0;
   private registration: ListenerRegistration | undefined;
   private soError = 0;
   private backlogLimit = 0;
@@ -527,11 +534,12 @@ export class KernelSocketEndpoint {
       return { readable: false, writable: false, hangup: false, error: this.soError !== 0 };
     }
     if (this.state !== "connected") {
+      const hasError = this.soError !== 0;
       return {
-        readable: false,
-        writable: false,
-        hangup: false,
-        error: this.soError !== 0,
+        readable: hasError,
+        writable: hasError,
+        hangup: hasError,
+        error: hasError,
       };
     }
     const readable =
@@ -540,7 +548,8 @@ export class KernelSocketEndpoint {
       this.peerReset ||
       this.shutRd ||
       this.soError !== 0;
-    const writable = !this.shutWr && !this.peerReset && this.transportWritableNow();
+    const writable =
+      (!this.shutWr && !this.peerReset && this.transportWritableNow()) || this.soError !== 0;
     const hangup = this.peerReset || (this.peerEnded && this.shutWr);
     return { readable, writable, hangup, error: this.soError !== 0 || this.peerReset };
   }
@@ -593,16 +602,18 @@ export class KernelSocketEndpoint {
 
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
   createOutboundSink(): OutboundSink {
+    const attemptGen = ++this.outboundAttemptGen;
     let pendingLocal: PeerAddr | undefined;
     let pendingPeer: PeerAddr | undefined;
+    const stale = () => attemptGen !== this.outboundAttemptGen;
     return {
       open: (local, peer) => {
-        if (this.fdsClosed || this.state !== "connecting") return;
+        if (stale() || this.fdsClosed || this.state !== "connecting") return;
         pendingLocal = local;
         pendingPeer = peer;
       },
       ready: () => {
-        if (this.fdsClosed || this.state !== "connecting") return;
+        if (stale() || this.fdsClosed || this.state !== "connecting") return;
         if (!this.localAddr && pendingLocal) {
           this.localAddr = peerAddrToKernel(this.domain, pendingLocal);
         }
@@ -613,6 +624,7 @@ export class KernelSocketEndpoint {
         this.notifyChange();
       },
       data: (bytes) => {
+        if (stale()) return;
         if (this.fdsClosed || this.shutRd) {
           this.transport?.socket.consumed(bytes.byteLength);
           return;
@@ -621,14 +633,16 @@ export class KernelSocketEndpoint {
         this.notifyChange();
       },
       end: () => {
-        if (this.peerEnded) return;
+        if (stale() || this.peerEnded) return;
         this.peerEnded = true;
         this.notifyChange();
       },
       writable: () => {
+        if (stale()) return;
         this.notifyChange();
       },
       error: (failure: NetError) => {
+        if (stale()) return;
         const errno = mapNetErrorCode(failure.code);
         this.setSoError(errno);
         if (this.state === "connecting") {
@@ -640,6 +654,17 @@ export class KernelSocketEndpoint {
         this.notifyChange();
       },
     };
+  }
+
+  /** Abort and disarm an in-flight blocking outbound connect attempt (I10 cancel-before-effect). */
+  abortPendingConnect(): void {
+    if (this.state !== "connecting") return;
+    this.outboundAttemptGen++;
+    const active = this.transport;
+    this.transport = undefined;
+    this.state = this.registration ? "bound" : "unbound";
+    active?.socket.close();
+    this.notifyChange();
   }
 
   setTransport(transport: ActiveTransport | undefined): void {
@@ -996,16 +1021,19 @@ export class KernelSocketTable {
   }
 
   /** Bind an `AF_UNIX` abstract-namespace socket (`accepting = false` until `listen()`). */
-  bindUnixAbstract(endpoint: KernelSocketEndpoint, name: string): number {
+  bindUnixAbstract(endpoint: KernelSocketEndpoint, name: string, pathBytes?: Uint8Array): number {
     if (this.disposed || endpoint.fdsClosed) return EBADF;
     if (endpoint.domain !== NetDomain.UNIX) return EINVAL;
     if (endpoint.state !== "unbound") return EINVAL;
-    const err = abstractNameError(name);
+    const err = abstractInputError(name, pathBytes);
     if (err !== 0) return err;
-    const listener = this.createPathListener(endpoint, { domain: 3, path: name });
+    const localAddr: KernelSocketAddr = pathBytes
+      ? { domain: 3, path: name, pathBytes }
+      : { domain: 3, path: name };
+    const listener = this.createPathListener(endpoint, localAddr);
     const bound = this.namespace.listenAbstract(name, listener);
     if (bound !== 0) return bound;
-    endpoint.localAddr = { domain: 3, path: name };
+    endpoint.localAddr = localAddr;
     endpoint.setRegistration({ kind: "unix-abstract", listener }, 0);
     endpoint.state = "bound";
     return 0;
@@ -1015,7 +1043,12 @@ export class KernelSocketTable {
    * Bind an `AF_UNIX` pathname socket using a pre-reserved listener slot (`reservePathListener`)
    * and mount-disambiguated `SocketKey` from `bindProcessSocketPath`.
    */
-  bindUnixPath(endpoint: KernelSocketEndpoint, key: SocketKey, displayPath: string): number {
+  bindUnixPath(
+    endpoint: KernelSocketEndpoint,
+    key: SocketKey,
+    displayPath: string,
+    pathBytes?: Uint8Array,
+  ): number {
     if (this.disposed || endpoint.fdsClosed) {
       this.namespace.releasePathListener();
       return EBADF;
@@ -1024,7 +1057,9 @@ export class KernelSocketTable {
       this.namespace.releasePathListener();
       return EINVAL;
     }
-    const localAddr: KernelSocketAddr = { domain: 3, path: displayPath };
+    const localAddr: KernelSocketAddr = pathBytes
+      ? { domain: 3, path: displayPath, pathBytes }
+      : { domain: 3, path: displayPath };
     const listener = this.createPathListener(endpoint, localAddr);
     const bound = this.namespace.listenPath(key, listener);
     if (bound !== 0) return bound;
@@ -1139,24 +1174,29 @@ export class KernelSocketTable {
     endpoint: KernelSocketEndpoint,
     key: SocketKey,
     displayPath: string,
+    pathBytes?: Uint8Array,
   ): ConnectResult {
     return this.connectUnixTarget(
       endpoint,
       () => this.namespace.connectPath(key, endpoint.createLoopbackSink()),
       () => this.namespace.getPathListener(key),
-      { domain: 3, path: displayPath },
+      pathBytes ? { domain: 3, path: displayPath, pathBytes } : { domain: 3, path: displayPath },
     );
   }
 
   /** Connect an `AF_UNIX` endpoint to an abstract-namespace name. */
-  connectUnixAbstract(endpoint: KernelSocketEndpoint, name: string): ConnectResult {
-    const invalid = abstractNameError(name);
+  connectUnixAbstract(
+    endpoint: KernelSocketEndpoint,
+    name: string,
+    pathBytes?: Uint8Array,
+  ): ConnectResult {
+    const invalid = abstractInputError(name, pathBytes);
     if (invalid !== 0) return { kind: "error", errno: invalid };
     return this.connectUnixTarget(
       endpoint,
       () => this.namespace.connectAbstract(name, endpoint.createLoopbackSink()),
       () => this.namespace.getAbstractListener(name),
-      { domain: 3, path: name },
+      pathBytes ? { domain: 3, path: name, pathBytes } : { domain: 3, path: name },
     );
   }
 
