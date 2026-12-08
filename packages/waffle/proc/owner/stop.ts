@@ -650,7 +650,7 @@ export function serveGuestSignalDisposition(
   const allRows = directoryLogicalMembers(image.root.directory, logicalPid);
   for (let i = 0; i < allRows.length; i++) {
     const sibling = allRows[i]!;
-    if (sibling.pid === selfRow.pid) continue;
+    if (sibling.pid === selfRow.pid || !rowUnexited(sibling)) continue;
     try {
       const siblingOutcome = mirrorSignalDisposition(
         sibling.signals.signalState,

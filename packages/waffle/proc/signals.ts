@@ -197,6 +197,9 @@ function updateCell(
 } {
   for (;;) {
     const previous = controlLoad(state, signal);
+    if (previous & SIGNAL_SEALED) {
+      return { previous, next: previous, fatal: false, stop: false };
+    }
     const updated = update(previous);
     const fatal = claimsDefaultAction(signal, updated);
     const stop = !fatal && claimsStopAction(signal, updated);
@@ -566,7 +569,6 @@ export function publishSignal(
   if (signal === Signal.SIGKILL) return "default";
   if (signal === Signal.SIGSTOP) return "stop";
   const { previous, fatal, stop } = updateCell(state, signal, (cell) => {
-    if (cell & SIGNAL_SEALED) return cell;
     const disposition = cell & DISPOSITION_MASK;
     if (disposition > SignalDisposition.HANDLE)
       throw new ProcessError(ProcessErrno.INVAL, "invalid shared signal disposition");
@@ -593,7 +595,7 @@ export function takeSignal(state: ControlCells, interrupt?: ControlCells): numbe
   return taken;
 }
 /** A handled delivery the image dequeues: pending and not blocked. */
-const PENDING_BITS = DISPOSITION_MASK | SIGNAL_PENDING | SIGNAL_BLOCKED;
+const PENDING_BITS = DISPOSITION_MASK | SIGNAL_PENDING | SIGNAL_BLOCKED | SIGNAL_SEALED;
 const HANDLED_PENDING = SignalDisposition.HANDLE | SIGNAL_PENDING;
 const TAGGED_PENDING_BITS = BigInt(PENDING_BITS);
 const TAGGED_HANDLED_PENDING = BigInt(HANDLED_PENDING);

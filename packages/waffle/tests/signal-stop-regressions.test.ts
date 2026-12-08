@@ -43,9 +43,11 @@ import {
   copyForkChildSignals,
   createLocalSignalTransport,
   jobStopToken,
+  mirrorSignalDisposition,
   publishSignal,
   SIGNAL_BLOCKED,
   SIGNAL_PENDING,
+  SIGNAL_SEALED,
   SignalDisposition,
   SignalMaskHow,
   signalPending,
@@ -1638,6 +1640,46 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     deliverLogicalJobControlSignal(root, leaderPid, [aRow, bRow], Signal.SIGCONT);
     serveGuestSignalDisposition(bImage, Signal.SIGTSTP, SignalDisposition.DEFAULT);
     expect(isLogicalProcessStopped(root, leaderPid)).toBe(false);
+  });
+
+  test("confirmed zombie with pending caught SIGTSTP stays sealed and cannot stop a surviving sibling restoring SIG_DFL", () => {
+    const env = makeS2a2OwnerEnv({ capacity: 10 });
+    const root = env.image.root;
+    const pair = spawnLeaderAndThread(env, root);
+
+    controlStore(pair.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
+    controlStore(pair.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
+    expect(publishSignal(pair.leaderRow.signals.signalState, Signal.SIGTSTP)).toBe("handled");
+
+    // Leader exits and is confirmed WITHOUT reaping, leaving HANDLE | SIGNAL_PENDING | SIGNAL_SEALED.
+    claimOutcome(pair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
+    confirmDirectoryProcess(pair.leaderHandle);
+    const sealedBefore = controlLoad(pair.leaderRow.signals.signalState, Signal.SIGTSTP);
+    expect((sealedBefore & SIGNAL_SEALED) !== 0).toBe(true);
+    expect((sealedBefore & SIGNAL_PENDING) !== 0).toBe(true);
+
+    // Direct mirrorSignalDisposition on the confirmed zombie must preserve SIGNAL_SEALED and never claim stop.
+    expect(
+      mirrorSignalDisposition(
+        pair.leaderRow.signals.signalState,
+        Signal.SIGTSTP,
+        SignalDisposition.DEFAULT,
+        pair.leaderRow.signals.interrupt,
+      ),
+    ).toBe("none");
+    expect(controlLoad(pair.leaderRow.signals.signalState, Signal.SIGTSTP)).toBe(sealedBefore);
+
+    // Surviving sibling restoring SIG_DFL through serveGuestSignalDisposition must stay runnable and leave the zombie sealed.
+    const siblingImage = { ...env.image, key: 4, handle: pair.threadHandle };
+    const dispRes = serveGuestSignalDisposition(
+      siblingImage,
+      Signal.SIGTSTP,
+      SignalDisposition.DEFAULT,
+    );
+    expect(dispRes).toEqual({ result: 0, fatalPids: [], fatalSignal: 0 });
+    expect(controlLoad(pair.leaderRow.signals.signalState, Signal.SIGTSTP)).toBe(sealedBefore);
+    expect(isLogicalProcessStopped(root, pair.groupId)).toBe(false);
+    expect(controlLoad(pair.threadRow.signals.jobStop!, 0)).toBe(0);
   });
 
   test("P1 #7: incomplete SIGTSTP upgraded by SIGSTOP survives orphan edge while catchable-only SIGTSTP control is cancelled", () => {

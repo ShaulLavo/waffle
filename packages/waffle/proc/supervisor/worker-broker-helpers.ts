@@ -1,5 +1,5 @@
 import { allocateSharedControl } from "../../memory/control.ts";
-import { controlLoad, controlStore, type ControlCells } from "../control.js";
+import { controlLoad, type ControlCells } from "../control.js";
 import {
   collectDirectoryJob,
   findDirectoryJob,
@@ -17,7 +17,6 @@ import { WorkerExecutableAccess } from "../worker-access.js";
 import {
   confirmWorkerProcessJob,
   workerProcessDirectoryId,
-  workerProcessState,
   type WorkerProcessTransport,
 } from "../worker-client.js";
 
@@ -198,7 +197,6 @@ export function confirmDisposedProcess(
 /** Rejected spawns have no supervisor record; their own cleanup state owns confirmation. */
 export function confirmRejectedDirectory(transport: WorkerProcessTransport): void {
   try {
-    controlStore(workerProcessState(transport).confirmed, 0, 1);
     confirmWorkerProcessJob(transport);
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
