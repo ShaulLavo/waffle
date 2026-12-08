@@ -138,8 +138,8 @@ export async function browserStartupPool(): Promise<void> {
     await wait(await spawn("after-cancel"));
     remove();
     const replacement = new Uint8Array(Array.from(source).concat([0, 2, 1, 120]));
-    runtime.registerProgram("/app", { adapter: "fixture", source: replacement });
     await runtime.filesystem.writeFile("/app", replacement, { mode: 0o755 });
+    runtime.registerProgram("/app", { adapter: "fixture", source: replacement });
     await wait(await spawn("replacement"));
     assert(modules.at(-1) !== modules[0], "replacement reused old compiled module");
     assert(

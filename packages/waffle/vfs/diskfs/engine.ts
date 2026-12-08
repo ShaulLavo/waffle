@@ -106,8 +106,10 @@ import {
 } from "./read-helpers.js";
 import {
   collectPinnedPendingPbns,
+  createOpenVersionCounter,
   hasActiveDiskRevision,
   minPinnedAllocation,
+  mintOpenVersion,
   pinDiskRevision,
   readPinnedRevisionPages,
   type PinnedDiskRevision,
@@ -187,8 +189,8 @@ export class DiskfsDriver implements FilesystemDriver {
   private readonly versionPrefix: string;
   private readonly maxBlocks: bigint;
   private readonly rollbackListeners = new Set<() => void>();
-  private highWaterContentVersion = 0n;
-  private highWaterMetadataVersion = 0n;
+  private readonly openContentCounter = createOpenVersionCounter();
+  private readonly openMetadataCounter = createOpenVersionCounter();
   private readonly btree: CowBTree;
   private readonly allocator = new DiskfsAllocator();
   private readonly dataCache = new Map<bigint, Uint8Array>();
@@ -278,7 +280,6 @@ export class DiskfsDriver implements FilesystemDriver {
     this.nextIncarnation = rootRecord.nextIncarnation;
     this.mutationSeq = rootRecord.mutationSeq;
     this.ownerEpoch = rootRecord.ownerEpoch;
-    this.raiseVersionFloors(this.ownerEpoch);
     this.roots = cloneRoots(rootRecord.roots);
 
     const storage: BTreeStorage = {
@@ -1235,24 +1236,12 @@ export class DiskfsDriver implements FilesystemDriver {
     };
   }
 
-  private raiseVersionFloors(epoch: bigint): void {
-    const floor = epoch << 32n;
-    if (this.highWaterContentVersion < floor) this.highWaterContentVersion = floor;
-    if (this.highWaterMetadataVersion < floor) this.highWaterMetadataVersion = floor;
-  }
-
   private nextContentVersion(current = 0n): bigint {
-    const base = current > this.highWaterContentVersion ? current : this.highWaterContentVersion;
-    const next = base + 1n;
-    this.highWaterContentVersion = next;
-    return next;
+    return mintOpenVersion(this.openContentCounter, current);
   }
 
   private nextMetadataVersion(current = 0n): bigint {
-    const base = current > this.highWaterMetadataVersion ? current : this.highWaterMetadataVersion;
-    const next = base + 1n;
-    this.highWaterMetadataVersion = next;
-    return next;
+    return mintOpenVersion(this.openMetadataCounter, current);
   }
 
   /**
@@ -1286,7 +1275,6 @@ export class DiskfsDriver implements FilesystemDriver {
     this.inRecovery = true;
     try {
       this.ownerEpoch++;
-      this.raiseVersionFloors(this.ownerEpoch);
       const res = await sweepRecoveryTrees(this.btree, this.roots, this.ownerEpoch, async (ino) => {
         await reclaimDetachedSubtreeIfDir(this.stageHost(), ino);
       });

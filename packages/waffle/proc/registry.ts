@@ -1,11 +1,11 @@
 import { defaultLauncherAbiSummary } from "../core/preview1-abi.js";
 import { threadModuleDeclaration } from "../memory/declarations.js";
 import type { ContentVersion, ExecutableCwdContext, FileIdentity } from "../vfs/types.js";
-import type { HostExecutableProbe } from "../vfs/worker/protocol.js";
+import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/worker/protocol.js";
 import type { ExecutableBindingStore } from "./bindings.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
 import { ExecutableFormatError } from "./start-failure.js";
-import type { ProcessContext, ProcessHandle } from "./types.js";
+import { ProcessErrno, ProcessError, type ProcessContext, type ProcessHandle } from "./types.js";
 
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
 export interface AdapterExecution {
@@ -56,6 +56,38 @@ export class ExecutableLeaseHolder {
   }
 }
 
+/** Build a refcounted page-side `ExecutableLeaseHandle` backed by host lease read/release callbacks. */
+export function createExecutableLeaseHandle(
+  acquired: HostAcquiredExecutableLease,
+  readLease: (leaseId: number, maxBytes: number) => Promise<Uint8Array<ArrayBuffer>>,
+  releaseLease: (leaseId: number) => Promise<void>,
+): ExecutableLeaseHandle {
+  let refs = 1;
+  let released = false;
+  return {
+    path: acquired.path,
+    fileIdentity: acquired.fileIdentity,
+    contentVersion: acquired.contentVersion,
+    size: acquired.size,
+    prefix: acquired.prefix,
+    retain() {
+      if (released) throw new Error("Cannot retain a released executable lease");
+      refs++;
+    },
+    readAll(maxBytes: number) {
+      if (released) return Promise.reject(new Error("Cannot read a released executable lease"));
+      return readLease(acquired.leaseId, maxBytes);
+    },
+    release() {
+      if (released) return;
+      refs--;
+      if (refs > 0) return;
+      released = true;
+      void releaseLease(acquired.leaseId).catch(() => {});
+    },
+  };
+}
+
 export interface VfsExecutableProvider {
   acquireLease(
     path: string,
@@ -71,6 +103,7 @@ export interface VfsExecutableProvider {
 
 const MAX_SHEBANG_DEPTH = 4;
 const MAX_SHEBANG_BYTES = 256;
+const MAX_BINDING_FENCE_RETRIES = 8;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
 
 const VFS_ERRNO = {
@@ -742,7 +775,42 @@ export class ExecutableRegistry {
       seen,
       scriptName,
       ctx,
-      false,
+    );
+  }
+
+  private async acquireStableVfsTarget(
+    vfs: VfsExecutableProvider,
+    lookupPath: string,
+    activeCwdContext: ExecutableCwdContext | undefined,
+    ctx: AdmitContext,
+  ): Promise<{ readonly probe: HostExecutableProbe; readonly holder: ExecutableLeaseHolder }> {
+    for (let attempt = 0; attempt < MAX_BINDING_FENCE_RETRIES; attempt++) {
+      const epochBefore = vfs.bindings.rebindEpoch;
+      const acquired = await this.acquireOrProbeVfs(vfs, lookupPath, activeCwdContext, ctx);
+      const holder = new ExecutableLeaseHolder(acquired?.lease);
+      let keep = false;
+      try {
+        ctx.assertActive();
+        if (!acquired) throw new ExecutableNotFound(lookupPath);
+        const { probe } = acquired;
+        const unstable =
+          vfs.bindings.hasPendingFence(probe.fileIdentity, probe.path) ||
+          vfs.bindings.rebindEpoch !== epochBefore;
+        if (!unstable) {
+          keep = true;
+          return { probe, holder };
+        }
+        const wait = vfs.bindings.awaitPendingFence(probe.fileIdentity, probe.path);
+        holder.release();
+        if (wait) await awaitAbortable(wait, ctx.signal);
+        ctx.assertActive();
+      } finally {
+        if (!keep) holder.release();
+      }
+    }
+    throw new ProcessError(
+      ProcessErrno.AGAIN,
+      `executable binding publication did not stabilize: ${lookupPath}`,
     );
   }
 
@@ -755,35 +823,14 @@ export class ExecutableRegistry {
     seen: Set<string>,
     scriptName: string,
     ctx: AdmitContext,
-    rebindRetried: boolean,
   ): Promise<AdmittedTarget> {
-    const epochBefore = vfs.bindings.rebindEpoch;
-    const acquired = await this.acquireOrProbeVfs(vfs, lookupPath, activeCwdContext, ctx);
-    ctx.assertActive();
-    if (!acquired) throw new ExecutableNotFound(lookupPath);
-    const holder = new ExecutableLeaseHolder(acquired.lease);
+    const { probe, holder } = await this.acquireStableVfsTarget(
+      vfs,
+      lookupPath,
+      activeCwdContext,
+      ctx,
+    );
     try {
-      const { probe } = acquired;
-      const fenceActive =
-        vfs.bindings.hasPendingFence(probe.fileIdentity, probe.path) ||
-        vfs.bindings.rebindEpoch !== epochBefore;
-      if (fenceActive && !rebindRetried) {
-        const wait = vfs.bindings.awaitPendingFence(probe.fileIdentity, probe.path);
-        holder.release();
-        if (wait) await awaitAbortable(wait, ctx.signal);
-        ctx.assertActive();
-        return await this.admitFromVfs(
-          vfs,
-          lookupPath,
-          activeCwdContext,
-          argv,
-          depth,
-          seen,
-          scriptName,
-          ctx,
-          true,
-        );
-      }
       const bound = vfs.bindings.lookup(probe.fileIdentity, probe.contentVersion);
       if (bound) {
         return await this.admitBoundEntry(
@@ -820,6 +867,7 @@ export class ExecutableRegistry {
       const lease = await awaitAbortable(
         vfs.acquireLease(lookupPath, cwdContext, ctx.signal),
         ctx.signal,
+        (abandoned) => abandoned?.release(),
       );
       if (!lease) return undefined;
       return {
@@ -1079,19 +1127,42 @@ function isShebangPrefix(prefix: Uint8Array): boolean {
   return prefix.byteLength >= 2 && prefix[0] === 0x23 && prefix[1] === 0x21;
 }
 
-function awaitAbortable<T>(pending: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+function awaitAbortable<T>(
+  pending: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbandoned?: (value: T) => void,
+): Promise<T> {
   if (!signal) return pending;
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) {
+    if (onAbandoned) {
+      void pending.then(
+        (value) => onAbandoned(value),
+        () => {},
+      );
+    }
+    return Promise.reject(signal.reason);
+  }
   const deferred = Promise.withResolvers<T>();
-  const onAbort = () => deferred.reject(signal.reason);
+  let settled = false;
+  const onAbort = () => {
+    settled = true;
+    deferred.reject(signal.reason);
+  };
   signal.addEventListener("abort", onAbort, { once: true });
   pending.then(
     (value) => {
       signal.removeEventListener("abort", onAbort);
+      if (settled) {
+        onAbandoned?.(value);
+        return;
+      }
+      settled = true;
       deferred.resolve(value);
     },
     (error) => {
       signal.removeEventListener("abort", onAbort);
+      if (settled) return;
+      settled = true;
       deferred.reject(error);
     },
   );

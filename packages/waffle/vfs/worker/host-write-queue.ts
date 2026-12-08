@@ -1,14 +1,15 @@
 import { FilesystemError } from "../../core/filesystem.js";
 import type { OperationId, ReconcileResult, RootedFilesystem } from "../public/types.js";
 import type { DurableWriteReceipt, WriteFileOptions } from "../runtime-bridge.js";
-import type {
-  BytePath,
-  ContentVersion,
-  ExecutableCwdContext,
-  FileIdentity,
-  RootOptions,
-  SyncResult,
-  VolumeId,
+import {
+  normalizeHostPathKey,
+  type BytePath,
+  type ContentVersion,
+  type ExecutableCwdContext,
+  type FileIdentity,
+  type RootOptions,
+  type SyncResult,
+  type VolumeId,
 } from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
 import type {
@@ -96,7 +97,7 @@ export class HostPathWriteQueue {
   ):
     | { readonly id: number; readonly promise: Promise<HostFileIdentityRevision | undefined> }
     | undefined {
-    return this.activeWrites.get(absolutePath(path));
+    return this.activeWrites.get(normalizeHostPathKey(path));
   }
 
   private enqueue<T>(normPath: string, run: () => Promise<T>): Promise<T> {
@@ -132,13 +133,14 @@ export class HostPathWriteQueue {
     options?: WriteFileOptions,
   ): Promise<void> {
     const norm = absolutePath(path);
+    const key = normalizeHostPathKey(norm);
     const writeId = this.nextWriteId++;
     const full = this.ctx.admit(() =>
-      this.enqueue(norm, () =>
+      this.enqueue(key, () =>
         writeFileOnHost(this.ctx.host, this.ctx.readyPromise, norm, content, options),
       ),
     );
-    this.recordActiveWrite(norm, writeId, extractRevision(full));
+    this.recordActiveWrite(key, writeId, extractRevision(full));
     await full;
   }
 
@@ -148,20 +150,22 @@ export class HostPathWriteQueue {
     options?: WriteFileOptions,
   ): Promise<DurableWriteReceipt> {
     const norm = absolutePath(path);
+    const key = normalizeHostPathKey(norm);
     const writeId = this.nextWriteId++;
     const full = this.ctx.admit(() =>
-      this.enqueue(norm, () =>
+      this.enqueue(key, () =>
         writeFileDurableOnHost(this.ctx.host, this.ctx.readyPromise, norm, content, options),
       ),
     );
-    this.recordActiveWrite(norm, writeId, extractRevision(full));
+    this.recordActiveWrite(key, writeId, extractRevision(full));
     return full.then((res) => res.receipt);
   }
 
   statFileIdentity(path: string): Promise<HostFileIdentityRevision | undefined> {
     const norm = absolutePath(path);
+    const key = normalizeHostPathKey(norm);
     return this.ctx.admit(() =>
-      this.enqueue(norm, () => statFileIdentityOnHost(this.ctx.host, this.ctx.readyPromise, norm)),
+      this.enqueue(key, () => statFileIdentityOnHost(this.ctx.host, this.ctx.readyPromise, norm)),
     );
   }
 
@@ -171,8 +175,9 @@ export class HostPathWriteQueue {
     mode: number,
   ): Promise<HostFileIdentityRevision> {
     const norm = absolutePath(path);
+    const key = normalizeHostPathKey(norm);
     return this.ctx.admit(() =>
-      this.enqueue(norm, async () => {
+      this.enqueue(key, async () => {
         const res = await writeFileOnHost(this.ctx.host, this.ctx.readyPromise, norm, content, {
           exclusive: true,
           mode,
@@ -190,7 +195,9 @@ export class HostPathWriteQueue {
     cwd?: ExecutableCwdContext,
     signal?: AbortSignal,
   ): Promise<HostAcquiredExecutableLease | undefined> {
+    if (signal?.aborted) return Promise.resolve(undefined);
     return this.ctx.admit(async () => {
+      if (signal?.aborted) return undefined;
       const acquired = await acquireExecutableLeaseOnHost(
         this.ctx.host,
         this.ctx.readyPromise,

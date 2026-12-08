@@ -273,8 +273,14 @@ export class VfsKernelWorkerHost {
       // This reply lets the owner stop this Worker: let the main thread finish delivering every
       // storage reply already observed first.
       if (failedInit || req.type === "dispose") await mainThreadGrace();
-      if (deliver) await deliver(handled);
-      else if (handled.settle) await handled.settle(true);
+      if (deliver) {
+        try {
+          await deliver(handled);
+        } catch (err) {
+          if (handled.settle) await Promise.resolve(handled.settle(false)).catch(() => {});
+          throw err;
+        }
+      } else if (handled.settle) await handled.settle(true);
       return handled;
     });
     if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {

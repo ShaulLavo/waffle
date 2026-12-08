@@ -21,7 +21,6 @@ import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
 import { preview1Workers, programLauncher } from "./programs/preview1.js";
 import { ExecutableBindingStore } from "./proc/bindings.js";
-import type { HostAcquiredExecutableLease } from "./vfs/worker/protocol.js";
 
 export type { OpenTerminalOptions, RuntimeTerminal } from "./core/terminal-handle.js";
 export type { WorkerSource } from "./browser/worker/source.js";
@@ -104,7 +103,6 @@ export type { RuntimeHostIdentity, RuntimeProcessIdentity } from "./browser/proc
 import { ProcessIdentityAllocator } from "./proc/identity.js";
 import type { HostCommand } from "./proc/command.js";
 import type {
-  ExecutableLeaseHandle,
   RegisteredCommand,
   RegisteredExecutable,
   ExecutableRegistry,
@@ -727,76 +725,82 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   });
   let registryActivation: Promise<ExecutableRegistry> | undefined;
   const getRegistry = (): Promise<ExecutableRegistry> => {
-    registryActivation ??= import("./proc/registry.js").then(({ ExecutableRegistry }) => {
-      const rawWasmLaunch = programLauncher(runtime);
-      const rawWasmExecution: AdapterExecution = Object.freeze({
-        kind: "guest",
-        threads: "refuse",
-        launch: (context: ProcessContext) =>
-          ownLaunch(() =>
-            rawWasmLaunch(
-              { ...context, identity: createProcessIdentity(context, hostIdentity) },
-              service!,
+    registryActivation ??= import("./proc/registry.js").then(
+      ({ createExecutableLeaseHandle, ExecutableRegistry }) => {
+        const rawWasmLaunch = programLauncher(runtime);
+        const rawWasmExecution: AdapterExecution = Object.freeze({
+          kind: "guest",
+          threads: "refuse",
+          launch: (context: ProcessContext) =>
+            ownLaunch(() =>
+              rawWasmLaunch(
+                { ...context, identity: createProcessIdentity(context, hostIdentity) },
+                service!,
+              ),
             ),
-          ),
-      });
-      registry = new ExecutableRegistry({
-        bindings,
-        rawWasmAdapter: "waffle-preview1",
-        rawWasmExecution,
-        acquireLease: async (path, cwdContext, signal) => {
-          const acquired = await filesystem.acquireExecutableLease(path, cwdContext, signal);
-          if (!acquired) return undefined;
-          return createVfsLeaseHandle(filesystem, acquired);
-        },
-        probe: (path, cwdContext) => filesystem.probeExecutable(path, cwdContext),
-        compileRawWasm: async (lease) => {
-          assertLive();
-          lease.retain();
-          let readHeld = true;
-          let readStarted = false;
-          const releaseReadHold = () => {
-            if (!readHeld) return;
-            readHeld = false;
-            lease.release();
-          };
-          try {
-            const [
-              { compileInterruptibleRevision, MAX_ACTIVE_REWRITE_BYTES },
-              { inspectThreadSource, declareThreadModule },
-            ] = await Promise.all([
-              import("./interrupt/loader-internal.js"),
-              import("./memory/declarations.js"),
-            ]);
-            let threadDecl: ReturnType<typeof inspectThreadSource> | undefined;
-            const revisionKey = `${lease.fileIdentity}\0${lease.contentVersion}`;
-            const compiled = await compileInterruptibleRevision(
-              revisionKey,
-              lease.size,
-              async () => {
-                readStarted = true;
-                try {
-                  assertLive();
-                  return await lease.readAll(MAX_ACTIVE_REWRITE_BYTES);
-                } finally {
-                  releaseReadHold();
-                }
-              },
-              (bytes) => {
-                threadDecl = inspectThreadSource(bytes);
-                return threadDecl ? "supervised-thread" : "ordinary";
-              },
+        });
+        registry = new ExecutableRegistry({
+          bindings,
+          rawWasmAdapter: "waffle-preview1",
+          rawWasmExecution,
+          acquireLease: async (path, cwdContext, signal) => {
+            const acquired = await filesystem.acquireExecutableLease(path, cwdContext, signal);
+            if (!acquired) return undefined;
+            return createExecutableLeaseHandle(
+              acquired,
+              (id, maxBytes) => filesystem.readExecutableLease(id, maxBytes),
+              (id) => filesystem.releaseExecutableLease(id),
             );
-            if (threadDecl) declareThreadModule(compiled, threadDecl);
+          },
+          probe: (path, cwdContext) => filesystem.probeExecutable(path, cwdContext),
+          compileRawWasm: async (lease) => {
             assertLive();
-            return compiled;
-          } finally {
-            if (!readStarted) releaseReadHold();
-          }
-        },
-      });
-      return registry;
-    });
+            lease.retain();
+            let readHeld = true;
+            let readStarted = false;
+            const releaseReadHold = () => {
+              if (!readHeld) return;
+              readHeld = false;
+              lease.release();
+            };
+            try {
+              const [
+                { compileInterruptibleRevision, MAX_ACTIVE_REWRITE_BYTES },
+                { inspectThreadSource, declareThreadModule },
+              ] = await Promise.all([
+                import("./interrupt/loader-internal.js"),
+                import("./memory/declarations.js"),
+              ]);
+              let threadDecl: ReturnType<typeof inspectThreadSource> | undefined;
+              const revisionKey = `${lease.fileIdentity}\0${lease.contentVersion}`;
+              const compiled = await compileInterruptibleRevision(
+                revisionKey,
+                lease.size,
+                async () => {
+                  readStarted = true;
+                  try {
+                    assertLive();
+                    return await lease.readAll(MAX_ACTIVE_REWRITE_BYTES);
+                  } finally {
+                    releaseReadHold();
+                  }
+                },
+                (bytes) => {
+                  threadDecl = inspectThreadSource(bytes);
+                  return threadDecl ? "supervised-thread" : "ordinary";
+                },
+              );
+              if (threadDecl) declareThreadModule(compiled, threadDecl);
+              assertLive();
+              return compiled;
+            } finally {
+              if (!readStarted) releaseReadHold();
+            }
+          },
+        });
+        return registry;
+      },
+    );
     return registryActivation;
   };
   const launching = new Set<Promise<ProcessHandle>>();
@@ -864,24 +868,31 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       onLoad?.({ kind: "preparing" });
       try {
         assertLive();
+        // Load compiler helpers before invoking the source loader so function-loader output
+        // reserves active budget and takes its private snapshot with no intervening await.
+        const [
+          { compileInterruptibleOwned, programStage },
+          { inspectThreadSource, declareThreadModule },
+        ] = await Promise.all([
+          import("./interrupt/loader-internal.js"),
+          import("./memory/declarations.js"),
+        ]);
+        assertLive();
         const sourceStart = sourceTime();
         const bytes = typeof ownedSource === "function" ? await ownedSource() : ownedSource;
         const sourceEnd = sourceTime();
         if (!(bytes instanceof Uint8Array))
           throw new TypeError("Program source loader must return Wasm bytes");
-        // Function loaders need a private snapshot before an asynchronous import can yield;
-        // direct sources were copied at registration and are already fixed and unshared.
-        const snapshot = typeof ownedSource === "function" ? new Uint8Array(bytes) : ownedSource;
-        const { compileInterruptibleOwned, programStage } =
-          await import("./interrupt/loader-internal.js");
         if (sourceStart !== undefined && sourceEnd !== undefined)
-          programStage("source", sourceStart, { bytes: snapshot.byteLength }, sourceEnd);
-        const { inspectThreadSource, declareThreadModule } =
-          await import("./memory/declarations.js");
-        const threaded = inspectThreadSource(snapshot);
+          programStage("source", sourceStart, { bytes: bytes.byteLength }, sourceEnd);
+        let threaded: ReturnType<typeof inspectThreadSource> | undefined;
         const compiled = await compileInterruptibleOwned(
-          snapshot,
-          threaded ? "supervised-thread" : "ordinary",
+          bytes,
+          (snapshot) => {
+            threaded = inspectThreadSource(snapshot);
+            return threaded ? "supervised-thread" : "ordinary";
+          },
+          { alreadyOwned: typeof ownedSource !== "function" },
         );
         if (threaded) declareThreadModule(compiled, threaded);
         assertLive();
@@ -1668,36 +1679,6 @@ async function disposeFailedBroker(created: BrowserProcessBroker, error: unknown
   } catch (cleanupError) {
     throw new AggregateError([error, cleanupError], "Process activation cleanup failed");
   }
-}
-
-function createVfsLeaseHandle(
-  filesystem: SharedFilesystem,
-  acquired: HostAcquiredExecutableLease,
-): ExecutableLeaseHandle {
-  let refs = 1;
-  let released = false;
-  return {
-    path: acquired.path,
-    fileIdentity: acquired.fileIdentity,
-    contentVersion: acquired.contentVersion,
-    size: acquired.size,
-    prefix: acquired.prefix,
-    retain() {
-      if (released) throw new Error("Cannot retain a released executable lease");
-      refs++;
-    },
-    readAll(maxBytes: number) {
-      if (released) return Promise.reject(new Error("Cannot read a released executable lease"));
-      return filesystem.readExecutableLease(acquired.leaseId, maxBytes);
-    },
-    release() {
-      if (released) return;
-      refs--;
-      if (refs > 0) return;
-      released = true;
-      void filesystem.releaseExecutableLease(acquired.leaseId).catch(() => {});
-    },
-  };
 }
 
 function sharedPreparation(

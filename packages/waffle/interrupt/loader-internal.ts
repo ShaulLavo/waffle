@@ -110,11 +110,7 @@ export class InterruptModuleCache {
     options?: InterruptCompileOptions,
   ): Promise<WebAssembly.Module> {
     const start = programTime();
-    this.checkSourceSize(source.byteLength);
-    // Reserve BEFORE copying or hashing whenever no active/completed entry can match this size.
-    const reservation = this.hasActiveOrCompletedSize(source.byteLength)
-      ? undefined
-      : this.reserveActive(source.byteLength, start);
+    const reservation = this.reserveActive(source.byteLength, start);
     try {
       const owned = new Uint8Array(source);
       const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics;
@@ -127,24 +123,29 @@ export class InterruptModuleCache {
       );
       return module;
     } finally {
-      reservation?.release();
+      reservation.release();
     }
   }
 
   async [compileOwned](
-    bytes: Uint8Array<ArrayBuffer>,
-    profile: InterruptRewriteProfile,
-    options?: InterruptCompileOptions,
+    source: Uint8Array,
+    profileOrResolver:
+      | InterruptRewriteProfile
+      | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile),
+    options?: InterruptCompileOptions & { readonly alreadyOwned?: boolean },
   ): Promise<WebAssembly.Module> {
     const start = programTime();
-    this.checkSourceSize(bytes.byteLength);
-    const reservation = this.hasActiveOrCompletedSize(bytes.byteLength)
-      ? undefined
-      : this.reserveActive(bytes.byteLength, start);
+    const reservation = this.reserveActive(source.byteLength, start);
     try {
+      const snapshot =
+        options?.alreadyOwned === true
+          ? (source as Uint8Array<ArrayBuffer>)
+          : new Uint8Array(source);
+      const profile =
+        typeof profileOrResolver === "function" ? profileOrResolver(snapshot) : profileOrResolver;
       const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics;
       const { module } = await this.compileWithReservation(
-        bytes,
+        snapshot,
         profile,
         diagnostics,
         reservation,
@@ -152,7 +153,7 @@ export class InterruptModuleCache {
       );
       return module;
     } finally {
-      reservation?.release();
+      reservation.release();
     }
   }
 
@@ -319,21 +320,11 @@ export class InterruptModuleCache {
     return makeHandle();
   }
 
-  private hasActiveOrCompletedSize(sourceBytes: number): boolean {
-    for (const entry of this.active.values()) {
-      if (entry.sourceBytes === sourceBytes) return true;
-    }
-    for (const entry of this.completed.values()) {
-      if (entry.sourceBytes === sourceBytes) return true;
-    }
-    return false;
-  }
-
   private async compileWithReservation(
     bytes: Uint8Array<ArrayBuffer>,
     profile: InterruptRewriteProfile,
     diagnostics: boolean,
-    reservation: ActiveReservation | undefined,
+    reservation: ActiveReservation,
     start: number | undefined,
   ): Promise<{ readonly module: WebAssembly.Module; readonly hashKey: string }> {
     const digestStart = programTime();
@@ -343,23 +334,21 @@ export class InterruptModuleCache {
     this.trim(programTime());
     const pending = this.active.get(key);
     if (pending) {
-      reservation?.release();
+      reservation.release();
       this.observe("join", start);
       return { module: await pending.promise, hashKey: key };
     }
     const completed = this.completed.get(key);
     if (completed) {
-      reservation?.release();
+      reservation.release();
       completed.lastUsed = programTime() ?? completed.lastUsed;
       this.completed.delete(key);
       this.completed.set(key, completed);
       this.observe("hit", start);
       return { module: completed.module, hashKey: key };
     }
-    // Hand the single pre-read/pre-copy reservation directly to the digest producer, or reserve now.
-    const producerReservation = reservation
-      ? reservation.handoff()
-      : this.reserveActive(bytes.byteLength, start);
+    // Hand the single pre-read/pre-copy reservation directly to the digest producer.
+    const producerReservation = reservation.handoff();
     const producer = Promise.resolve().then(() =>
       this.produce(key, hash, bytes, profile, diagnostics, producerReservation),
     );
@@ -724,14 +713,16 @@ export function compileInterruptible(
   return modules.compile(bytes, profile, options);
 }
 
-/** Internal runtime path for a fixed, unshared source snapshot. */
+/** Internal runtime path that reserves active budget before taking a private snapshot. */
 export function compileInterruptibleOwned(
-  bytes: Uint8Array<ArrayBuffer>,
-  profile: InterruptRewriteProfile = "ordinary",
-  options?: InterruptCompileOptions,
+  bytes: Uint8Array,
+  profileOrResolver:
+    | InterruptRewriteProfile
+    | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile) = "ordinary",
+  options?: InterruptCompileOptions & { readonly alreadyOwned?: boolean },
 ): Promise<WebAssembly.Module> {
   modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore());
-  return modules[compileOwned](bytes, profile, options);
+  return modules[compileOwned](bytes, profileOrResolver, options);
 }
 
 /** Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget. */

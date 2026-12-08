@@ -33,7 +33,7 @@ const WASM_FATAL_IMPORT = "__waffle_fatal";
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-interface WasmFunctionSignature {
+export interface WasmFunctionSignature {
   readonly params: readonly number[];
   readonly results: readonly number[];
 }
@@ -181,7 +181,7 @@ export const RUNTIME_NET_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> 
   ["getsockname", fn([I32, I32, I32])],
   ["getpeername", fn([I32, I32, I32])],
   ["getsockopt", fn([I32, I32, I32, I32, I32])],
-  ["setsockopt", fn([I32, I32, I32, I32])],
+  ["setsockopt", fn([I32, I32, I32, I32, I32])],
   ["send", fn([I32, I32, I32, I32, I32])],
   ["recv", fn([I32, I32, I32, I32, I32])],
   ["shutdown", fn([I32, I32])],
@@ -370,7 +370,7 @@ function sameValTypes(a: readonly number[], b: readonly number[]): boolean {
   return a.length === b.length && a.every((type, index) => type === b[index]);
 }
 
-function signatureMatches(
+export function wasmSignatureMatches(
   actual: WasmFunctionSignature | undefined,
   expected: WasmFunctionSignature,
 ): boolean {
@@ -399,7 +399,7 @@ function validateImportSection(
     funcTypeIndices.push(typeIndex);
     const expected = resolveExpectedImport(mod, name, allowInjectedFatal);
     if (!expected) return `unsupported import ${mod}.${name}`;
-    if (!signatureMatches(types[typeIndex], expected)) {
+    if (!wasmSignatureMatches(types[typeIndex], expected)) {
       return `invalid import signature for ${mod}.${name}`;
     }
   }
@@ -434,7 +434,7 @@ function validateExportSection(
         return { hasStart: false, hasMemory, reason: "exported _start is not a function" };
       }
       const typeIndex = funcTypeIndices[index];
-      if (typeIndex === undefined || !signatureMatches(types[typeIndex], START_SIGNATURE)) {
+      if (typeIndex === undefined || !wasmSignatureMatches(types[typeIndex], START_SIGNATURE)) {
         return {
           hasStart: false,
           hasMemory,

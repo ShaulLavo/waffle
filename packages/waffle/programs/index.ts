@@ -627,18 +627,20 @@ async function restoreBorrowedScripts(
     if (runtime.disposed) break;
     const current = entry.revision;
     if (!current || restoredFileIds.has(current.fileIdentity)) continue;
-    restoredFileIds.add(current.fileIdentity);
     const published = publishedByFileId.get(current.fileIdentity);
     const expectedBytes = published?.bytes ?? entry.marker;
     const expectedRev = published?.revision ?? current;
     restoredAny = true;
-    await fsOwner
-      .replaceFileIfMatches(entry.path, entry.initialMarker, {
+    try {
+      const receipt = await fsOwner.replaceFileIfMatches(entry.path, entry.initialMarker, {
         ifContent: expectedBytes,
         ifIdentity: expectedRev.fileIdentity,
         ifContentVersion: expectedRev.contentVersion,
-      })
-      .catch(collect);
+      });
+      if (receipt) restoredFileIds.add(current.fileIdentity);
+    } catch (failure) {
+      collect(failure);
+    }
   }
   if (restoredAny && !runtime.disposed) {
     await runtime.filesystem.drain().catch(collect);

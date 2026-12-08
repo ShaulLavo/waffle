@@ -493,3 +493,16 @@ export interface FilesystemDriver {
 
   release(): Promise<void>;
 }
+
+/**
+ * Normalize redundant `/` and `.` segments for host write-queue and executable-binding keys
+ * without lexically cancelling `..` (which POSIX resolves after following symlinks).
+ */
+export function normalizeHostPathKey(path: string): string {
+  const segments: string[] = [];
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    segments.push(segment);
+  }
+  return `/${segments.join("/")}`;
+}

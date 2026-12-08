@@ -1,4 +1,4 @@
-import type { ContentVersion, FileIdentity } from "../vfs/types.js";
+import { normalizeHostPathKey, type ContentVersion, type FileIdentity } from "../vfs/types.js";
 
 export interface ExecutableRevisionKey {
   readonly fileIdentity: FileIdentity;
@@ -91,7 +91,7 @@ export class ExecutableBindingStore<TDef> {
   }
 
   hasPath(path: string): boolean {
-    return this.reservedByPath.has(path);
+    return this.reservedByPath.has(normalizeHostPathKey(path));
   }
 
   pathDirectories(): string[] {
@@ -110,13 +110,13 @@ export class ExecutableBindingStore<TDef> {
   hasPendingFence(fileIdentity: FileIdentity, path: string): boolean {
     return (
       (this.pendingByFileId.get(fileIdentity)?.size ?? 0) > 0 ||
-      (this.pendingByPath.get(path)?.size ?? 0) > 0
+      (this.pendingByPath.get(normalizeHostPathKey(path))?.size ?? 0) > 0
     );
   }
 
   awaitPendingFence(fileIdentity: FileIdentity, path: string): Promise<void> | undefined {
     const fileSet = this.pendingByFileId.get(fileIdentity);
-    const pathSet = this.pendingByPath.get(path);
+    const pathSet = this.pendingByPath.get(normalizeHostPathKey(path));
     if (!fileSet?.size && !pathSet?.size) return undefined;
     const waits: Promise<void>[] = [];
     if (fileSet) for (const p of fileSet) waits.push(p);
@@ -134,13 +134,14 @@ export class ExecutableBindingStore<TDef> {
     definition: TDef,
     ownerGroupId: symbol = Symbol(path),
   ): ExecutableBindingToken {
-    if (this.reservedByPath.has(path)) {
-      throw new ExecutableBindingConflictError(path, `Program already registered: ${path}`);
+    const key = normalizeHostPathKey(path);
+    if (this.reservedByPath.has(key)) {
+      throw new ExecutableBindingConflictError(key, `Program already registered: ${key}`);
     }
-    const slot: PathSlot<TDef> = { path, ownerGroupId, definition, disposed: false };
-    this.reservedByPath.set(path, slot);
+    const slot: PathSlot<TDef> = { path: key, ownerGroupId, definition, disposed: false };
+    this.reservedByPath.set(key, slot);
     return {
-      path,
+      path: key,
       ownerGroupId,
       bind: (revision) => this.attachRevision(slot, revision),
       dispose: () => this.disposeSlot(slot),
@@ -152,18 +153,19 @@ export class ExecutableBindingStore<TDef> {
    * adoption and claiming one specific trusted host write receipt.
    */
   registerDirect(path: string, definition: TDef): () => void {
-    if (this.reservedByPath.has(path)) {
-      throw new ExecutableBindingConflictError(path, `Program already registered: ${path}`);
+    const key = normalizeHostPathKey(path);
+    if (this.reservedByPath.has(key)) {
+      throw new ExecutableBindingConflictError(key, `Program already registered: ${key}`);
     }
     const slot: PathSlot<TDef> = {
-      path,
-      ownerGroupId: Symbol(path),
+      path: key,
+      ownerGroupId: Symbol(key),
       definition,
       disposed: false,
       directState: DirectBindState.ResolvingExisting,
     };
-    this.reservedByPath.set(path, slot);
-    const inFlight = this.host.inFlightHostWrite(path);
+    this.reservedByPath.set(key, slot);
+    const inFlight = this.host.inFlightHostWrite(key);
     if (inFlight) {
       this.claimWriteForSlot(slot, inFlight.id, inFlight.promise);
     } else {
@@ -313,13 +315,14 @@ export class ExecutableBindingStore<TDef> {
   }
 
   private onHostWriteStarted(event: HostWriteObservation): void {
-    const awaiting = this.awaitingWriteByPath.get(event.path);
+    const key = normalizeHostPathKey(event.path);
+    const awaiting = this.awaitingWriteByPath.get(key);
     if (awaiting && !awaiting.disposed && awaiting.directState === DirectBindState.AwaitingWrite) {
-      this.awaitingWriteByPath.delete(event.path);
+      this.awaitingWriteByPath.delete(key);
       this.claimWriteForSlot(awaiting, event.writeId, event.promise);
       return;
     }
-    const resolving = this.reservedByPath.get(event.path);
+    const resolving = this.reservedByPath.get(key);
     if (
       resolving &&
       !resolving.disposed &&

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createRuntime, type Runtime } from "../index.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { defineProgramPackage, installPrograms } from "../programs/index.js";
@@ -13,7 +13,11 @@ import {
   type VfsExecutableProvider,
 } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
+import { Signal } from "../proc/types.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
+import { normalizeHostPathKey, ROOT_CALLER } from "../vfs/types.js";
+import { VfsEngine } from "../vfs/engine.js";
+import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
@@ -34,7 +38,10 @@ function makeRuntime(): Runtime {
   return runtime;
 }
 
-function makeInRealmFs(): { fs: SharedFilesystem; getHost: () => VfsKernelWorkerHost } {
+function makeInRealmFs(beforeRequest?: (req: KernelWorkerRequest) => Promise<void> | void): {
+  fs: SharedFilesystem;
+  getHost: () => VfsKernelWorkerHost;
+} {
   let host!: VfsKernelWorkerHost;
   const fs = new SharedFilesystem({
     storage: "memory",
@@ -50,11 +57,14 @@ function makeInRealmFs(): { fs: SharedFilesystem; getHost: () => VfsKernelWorker
           if (type === "message") listeners.delete(fn);
         },
         postMessage(req: KernelWorkerRequest) {
-          void host.handleRequest(req, async (handled) => {
-            const event = { data: handled.response } as MessageEvent;
-            fakeWorker.onmessage?.(event);
-            for (const fn of listeners) fn(event);
-          });
+          void (async () => {
+            if (beforeRequest) await beforeRequest(req);
+            await host.handleRequest(req, async (handled) => {
+              const event = { data: handled.response } as MessageEvent;
+              fakeWorker.onmessage?.(event);
+              for (const fn of listeners) fn(event);
+            });
+          })();
         },
         terminate() {
           listeners.clear();
@@ -379,29 +389,231 @@ test("InterruptModuleCache.compileRevision skips read on warm hit, bounds revisi
   ).rejects.toBeInstanceOf(RangeError);
   expect(sparseReads).toBe(0);
 
-  // 4. Unified pre-read + registered-source active budget rejects overlapping intake exceeding 192 MiB.
+  // 4. Unified pre-read + registered-source active budget rejects overlapping registered intake
+  //    (even with the exact same byte length as an active entry) BEFORE copying or hashing!
+  const tightCache = new InterruptModuleCache(4, null, {
+    maxActiveBytes: wasm.byteLength * 2 - 1,
+    maxActiveEntries: 4,
+  });
   const gate = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
-  const firstPending = cache.compileRevision(
-    "file:big1\0c:1",
-    120 * 1024 * 1024,
-    () => gate.promise,
-    () => "ordinary",
-  );
-  let secondReads = 0;
-  await expect(
-    cache.compileRevision(
-      "file:big2\0c:1",
-      100 * 1024 * 1024,
-      async () => {
-        secondReads++;
-        return new Uint8Array(wasm);
-      },
+  const digestSpy = spyOn(crypto.subtle, "digest");
+  try {
+    const rawPending = tightCache.compileRevision(
+      "file:big1\0c:1",
+      wasm.byteLength,
+      () => gate.promise,
       () => "ordinary",
-    ),
-  ).rejects.toBeInstanceOf(RangeError);
-  expect(secondReads).toBe(0);
-  gate.resolve(new Uint8Array(wasm));
-  await firstPending;
+    );
+    const digestsBefore = digestSpy.mock.calls.length;
+    await expect(tightCache.compile(wasm)).rejects.toBeInstanceOf(RangeError);
+    expect(digestSpy.mock.calls.length).toBe(digestsBefore);
+    gate.resolve(new Uint8Array(wasm));
+    await rawPending;
+  } finally {
+    digestSpy.mockRestore();
+  }
+});
+
+test("real HostPathWriteQueue normalizes equivalent path spellings for write-before-register and register-before-write without cancelling '..'", async () => {
+  expect(normalizeHostPathKey("/bin//./tool/")).toBe("/bin/tool");
+  expect(normalizeHostPathKey("/a/link/../tool")).toBe("/a/link/../tool");
+
+  // 1. Write-before-register with a paused write to /bin//tool and registerProgram("/bin/tool"):
+  const writeGate = Promise.withResolvers<void>();
+  const writeEntered = Promise.withResolvers<void>();
+  let holdFirstWrite = true;
+  const { fs } = makeInRealmFs(async (req) => {
+    if (holdFirstWrite && req.type === "writeFile") {
+      holdFirstWrite = false;
+      writeEntered.resolve();
+      await writeGate.promise;
+    }
+  });
+  await fs.ready();
+  await fs.mkdirp("/bin");
+
+  const store = new ExecutableBindingStore<string>({
+    statFileIdentity: (path) => fs.statFileIdentity(path),
+    inFlightHostWrite: (path) => fs.inFlightHostWrite(path),
+    setHostWriteObserver: (obs) => fs.setHostWriteObserver(obs),
+  });
+
+  const pendingWrite = fs.writeFile("/bin//tool", "v1", { mode: 0o755 });
+  await writeEntered.promise;
+  const dispose1 = store.registerDirect("/bin/tool", "def-tool");
+  // Fence MUST be active for /bin/tool while /bin//tool write is paused!
+  expect(store.hasPendingFence("any", "/bin/tool")).toBe(true);
+  writeGate.resolve();
+  await pendingWrite;
+  await store.awaitPendingFence("any", "/bin/tool");
+  const stat1 = (await fs.statFileIdentity("/bin/tool"))!;
+  expect(store.lookup(stat1.fileIdentity, stat1.contentVersion)).toBe("def-tool");
+  dispose1();
+
+  // 2. Register-before-write with registerProgram("/bin/tool2") followed by writeFile("/bin/./tool2"):
+  const dispose2 = store.registerDirect("/bin/tool2", "def-tool2");
+  await store.awaitPendingFence("any", "/bin/tool2");
+  await fs.writeFile("/bin/./tool2", "v2", { mode: 0o755 });
+  await store.awaitPendingFence("any", "/bin/tool2");
+  const stat2 = (await fs.statFileIdentity("/bin/tool2"))!;
+  expect(store.lookup(stat2.fileIdentity, stat2.contentVersion)).toBe("def-tool2");
+  dispose2();
+});
+
+test("rebind fence retry handles a second affected publication, exhausts to EAGAIN, and never blocks unrelated lookups", async () => {
+  const store = new ExecutableBindingStore<import("../proc/registry.js").RegisteredExecutable>({
+    statFileIdentity: async () => undefined,
+    inFlightHostWrite: () => undefined,
+    setHostWriteObserver: () => {},
+  });
+  const defFinal: import("../proc/registry.js").RegisteredExecutable = {
+    adapter: "bound-wrapper",
+    interruptible: false,
+    module: emptyModule,
+  };
+  const defOther: import("../proc/registry.js").RegisteredExecutable = {
+    adapter: "other-app",
+    interruptible: false,
+    module: emptyModule,
+  };
+  const tok = store.reservePath("/bin/script", defFinal);
+  tok.bind({ fileIdentity: "f:script", contentVersion: "c:1" });
+  const tokOther = store.reservePath("/bin/other", defOther);
+  tokOther.bind({ fileIdentity: "f:other", contentVersion: "c:1" });
+
+  let scriptAcquires = 0;
+  let activeLeases = 0;
+  let endFence2!: () => void;
+  const secondFenceActive = Promise.withResolvers<void>();
+  const provider: VfsExecutableProvider = {
+    bindings: store,
+    acquireLease: async (path) => {
+      activeLeases++;
+      if (path === "/bin/other") {
+        return {
+          path,
+          fileIdentity: "f:other",
+          contentVersion: "c:1",
+          size: 4,
+          prefix: enc.encode("mark"),
+          retain() {},
+          readAll: async () => new Uint8Array(0),
+          release() {
+            activeLeases--;
+          },
+        };
+      }
+      scriptAcquires++;
+      if (scriptAcquires === 1) {
+        // First rebind starts and settles while acquire #1 is in transit.
+        const end1 = store.beginFileRebind("f:script");
+        store.rebindGroupRevision(
+          tok.ownerGroupId,
+          { fileIdentity: "f:script", contentVersion: "c:1" },
+          { fileIdentity: "f:script", contentVersion: "c:2" },
+        );
+        end1();
+        return {
+          path,
+          fileIdentity: "f:script",
+          contentVersion: "c:1",
+          size: 10,
+          prefix: enc.encode("#!/bin/sh\n"),
+          retain() {},
+          readAll: async () => new Uint8Array(0),
+          release() {
+            activeLeases--;
+          },
+        };
+      }
+      if (scriptAcquires === 2) {
+        // Second rebind is STILL IN FLIGHT during retry #2!
+        endFence2 = store.beginFileRebind("f:script");
+        secondFenceActive.resolve();
+        return {
+          path,
+          fileIdentity: "f:script",
+          contentVersion: "c:2",
+          size: 10,
+          prefix: enc.encode("#!/bin/sh\n"),
+          retain() {},
+          readAll: async () => new Uint8Array(0),
+          release() {
+            activeLeases--;
+          },
+        };
+      }
+      // Third acquire sees the final settled revision c:3 cleanly.
+      return {
+        path,
+        fileIdentity: "f:script",
+        contentVersion: "c:3",
+        size: 10,
+        prefix: enc.encode("#!/bin/sh\n"),
+        retain() {},
+        readAll: async () => new Uint8Array(0),
+        release() {
+          activeLeases--;
+        },
+      };
+    },
+    probe: async () => undefined,
+    compileRawWasm: async () => emptyModule,
+    rawWasmAdapter: "waffle-preview1",
+    rawWasmExecution: Object.freeze({
+      kind: "guest",
+      threads: "refuse",
+      launch: () => ({ terminate() {} }),
+    }),
+  };
+  const registry = new ExecutableRegistry(provider);
+
+  const scriptResolve = registry.resolve("/bin/script");
+  await secondFenceActive.promise;
+  // Unrelated lookup MUST resolve immediately even while /bin/script's second fence is held!
+  const otherResolved = await registry.resolve("/bin/other");
+  expect(otherResolved.kind === "module" && otherResolved.adapter).toBe("other-app");
+  otherResolved.lease?.release();
+
+  // Complete second rebind (c:2 -> c:3) and verify /bin/script resolves to the bound wrapper (NOT raw #!).
+  store.rebindGroupRevision(
+    tok.ownerGroupId,
+    { fileIdentity: "f:script", contentVersion: "c:2" },
+    { fileIdentity: "f:script", contentVersion: "c:3" },
+  );
+  endFence2();
+  const scriptResolved = await scriptResolve;
+  expect(scriptResolved.kind === "module" && scriptResolved.adapter).toBe("bound-wrapper");
+  expect(scriptAcquires).toBe(3);
+  scriptResolved.lease?.release();
+  expect(activeLeases).toBe(0);
+
+  // Bounded retry exhaustion fails with EAGAIN (errno 6) and zero leaked leases.
+  const churnProvider: VfsExecutableProvider = {
+    ...provider,
+    acquireLease: async (path) => {
+      activeLeases++;
+      const end = store.beginFileRebind("f:script");
+      end();
+      return {
+        path,
+        fileIdentity: "f:script",
+        contentVersion: "c:3",
+        size: 10,
+        prefix: enc.encode("#!/bin/sh\n"),
+        retain() {},
+        readAll: async () => new Uint8Array(0),
+        release() {
+          activeLeases--;
+        },
+      };
+    },
+  };
+  const churnRegistry = new ExecutableRegistry(churnProvider);
+  await expect(churnRegistry.resolve("/bin/script")).rejects.toMatchObject({ errno: 6 });
+  expect(activeLeases).toBe(0);
+  tok.dispose();
+  tokOther.dispose();
 });
 
 test("zero lease leaks across caller abort during paused loader, abandoned acquire reply, ForkPrecommitCache refusal/eviction, and supervisor kill", async () => {
@@ -508,7 +720,42 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
   expect(getHost().activeExecutableLeaseCount).toBe(0);
   pausedLoader.resolve(emptyModule);
 
-  // 2. Abandoned acquire with already-aborted signal releases lease immediately without leaking.
+  // 2a. Abandoned acquire when caller's assertActive() throws right after acquireLease succeeds.
+  let activeCheckCalls = 0;
+  await expect(
+    registry.resolve("/bin/slow", "/", () => {
+      activeCheckCalls++;
+      // Call 1 is at admitTarget entry; call 2 is immediately after acquireOrProbeVfs returns!
+      if (activeCheckCalls >= 2) throw new Error("inactive after acquire");
+    }),
+  ).rejects.toThrow(/inactive after acquire/);
+  await fs.drain();
+  expect(fs.activeExecutableLeaseCount).toBe(0);
+  expect(getHost().activeExecutableLeaseCount).toBe(0);
+
+  // 2b. Abandoned acquire when signal aborts AFTER host-write-queue accepted leaseId and resolved,
+  //     right before awaitAbortable delivers the handle to acquireOrProbeVfs.
+  const lateAbort = new AbortController();
+  const lateProvider: VfsExecutableProvider = {
+    ...provider,
+    acquireLease: async (path, cwd, signal) => {
+      const acquired = await fs.acquireExecutableLease(path, cwd, signal);
+      // Abort AFTER fs.acquireExecutableLease already added leaseId to activeLeaseIds!
+      lateAbort.abort(new Error("aborted in delivery gap"));
+      return acquired ? makeLeaseHandle(acquired) : undefined;
+    },
+  };
+  const lateRegistry = new ExecutableRegistry(lateProvider);
+  await expect(
+    lateRegistry.resolve("/bin/slow", "/", () => {}, undefined, undefined, undefined, undefined, {
+      signal: lateAbort.signal,
+    }),
+  ).rejects.toThrow(/aborted in delivery gap/);
+  await fs.drain();
+  expect(fs.activeExecutableLeaseCount).toBe(0);
+  expect(getHost().activeExecutableLeaseCount).toBe(0);
+
+  // 2c. Pre-aborted acquire does not leak a kernel lease.
   const preAborted = new AbortController();
   preAborted.abort();
   expect(
@@ -543,7 +790,21 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
   expect(fs.activeExecutableLeaseCount).toBe(0);
   expect(getHost().activeExecutableLeaseCount).toBe(0);
 
-  // 4. ProcessSupervisor kill during launch and failed exec replacement both release leases cleanly.
+  // 4. ProcessSupervisor SIGKILL during a paused launch releases the acquired VFS lease BEFORE
+  //    the paused loader settles and BEFORE disposal!
+  const pausedKillLoader = Promise.withResolvers<WebAssembly.Module>();
+  const killLoaderEntered = Promise.withResolvers<void>();
+  await fs.writeFile("/bin/kill-me", wasiCat(), { mode: 0o755 });
+  const revKill = (await fs.statFileIdentity("/bin/kill-me"))!;
+  const tokKill = bindings.reservePath("/bin/kill-me", {
+    adapter: "kill-me",
+    interruptible: false,
+    module: () => {
+      killLoaderEntered.resolve();
+      return pausedKillLoader.promise;
+    },
+  });
+  tokKill.bind(revKill);
   const supervisor = new ProcessSupervisor({
     registry,
     stopImage: async () => {},
@@ -554,18 +815,28 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
   });
   const root = supervisor.createRoot();
   const child = supervisor.reserveSpawn(root, {
-    executable: "/bin/slow",
-    argv: ["/bin/slow"],
+    executable: "/bin/kill-me",
+    argv: ["/bin/kill-me"],
     env: {},
     cwd: "/",
     job: 0,
     fds: [],
   });
-  await supervisor.start(child);
-  expect(await supervisor.waitForExit(root, child)).toEqual({ kind: "exited", code: 0, status: 0 });
+  const starting = supervisor.start(child);
+  await killLoaderEntered.promise;
+  expect(fs.activeExecutableLeaseCount).toBe(1);
+  expect(getHost().activeExecutableLeaseCount).toBe(1);
+  supervisor.kill(child, Signal.SIGKILL);
+  await starting;
+  expect(await supervisor.waitForExit(root, child)).toMatchObject({
+    kind: "signaled",
+    code: Signal.SIGKILL,
+  });
   await fs.drain();
   expect(fs.activeExecutableLeaseCount).toBe(0);
   expect(getHost().activeExecutableLeaseCount).toBe(0);
+  pausedKillLoader.resolve(emptyModule);
+  tokKill.dispose();
 
   // 5. Replacement resolution that fails after acquiring a lease (commitReplacement throw) releases lease immediately.
   const replaceSupervisor = new ProcessSupervisor({
@@ -603,6 +874,54 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
   expect(fs.activeExecutableLeaseCount).toBe(0);
   expect(getHost().activeExecutableLeaseCount).toBe(0);
   replaceSupervisor.dispose();
+
+  // 6. Failed Worker reply send (`handled.settle` throws) releases kernel executable lease immediately.
+  await expect(
+    getHost().handleRequest(
+      { id: 9999, type: "acquireExecutableLease", path: "/bin/slow" },
+      async () => {
+        throw new Error("simulated postMessage failure");
+      },
+    ),
+  ).rejects.toThrow(/simulated postMessage failure/);
+  expect(getHost().activeExecutableLeaseCount).toBe(0);
+
+  // 7. Prefix-read failure during acquireExecutableLease releases pinned revision and mount ref.
+  const prefixEngine = new VfsEngine();
+  const prefixDriver = new TmpfsDriver({ rootMode: 0o755 });
+  cleanups.push(() => prefixDriver.release());
+  const prefixMount = await prefixEngine.mount({ at: "/", driver: prefixDriver, type: "tmpfs" });
+  const pf = await prefixEngine.openPath(
+    "/bin-fail",
+    { access: "write", create: true, exclusive: true, mode: 0o755 },
+    ROOT_CALLER,
+  );
+  await pf.write(enc.encode("prefix-bytes"));
+  await pf.close();
+  let capturedRevs = 0;
+  let releasedRevs = 0;
+  const origCap = prefixDriver.captureRevision.bind(prefixDriver);
+  const origRel = prefixDriver.releaseRevision.bind(prefixDriver);
+  const origRead = prefixDriver.readPages.bind(prefixDriver);
+  prefixDriver.captureRevision = async (c, ino) => {
+    capturedRevs++;
+    return origCap(c, ino);
+  };
+  prefixDriver.releaseRevision = (rev) => {
+    releasedRevs++;
+    origRel(rev);
+  };
+  prefixDriver.readPages = async () => {
+    throw new Error("simulated prefix read failure");
+  };
+  await expect(prefixEngine.acquireExecutableLease("/bin-fail")).rejects.toThrow(
+    /simulated prefix read failure/,
+  );
+  expect(capturedRevs).toBe(1);
+  expect(releasedRevs).toBe(1);
+  prefixDriver.readPages = origRead;
+  // Mount ref count must be back to 0 so unmount succeeds cleanly!
+  await expect(prefixEngine.unmount(prefixMount.id)).resolves.toBeUndefined();
 
   supervisor.dispose();
   cache.dispose();
@@ -664,8 +983,18 @@ test("hard-linked package script aliases materialize, rebind atomically, and res
   expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/myscript-alias"))).toBe(
     "#!/usr/bin/interp\necho hi\n",
   );
-  // Dispose restores borrowed hard-linked marker back to original bytes.
+  // Replace the second recorded alias with user-owned content (unlinking it from the shared inode):
+  // dispose MUST preserve the user replacement AND still restore the surviving alias's original marker!
+  const replaceRoot = await runtime.filesystem.root("/usr/bin");
+  await replaceRoot.unlink("myscript-alias");
+  await replaceRoot.close();
+  await runtime.filesystem.writeFile("/usr/bin/myscript-alias", "user-owned-replacement\n", {
+    mode: 0o755,
+  });
+
   await install.dispose();
+  expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/myscript-alias"))).toBe(
+    "user-owned-replacement\n",
+  );
   expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/myscript"))).toBe(marker);
-  expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/myscript-alias"))).toBe(marker);
 });

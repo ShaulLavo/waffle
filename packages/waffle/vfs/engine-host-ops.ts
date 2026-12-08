@@ -9,7 +9,6 @@ import {
 } from "./engine-helpers.js";
 import { Errno, isVfsErrnoError, VfsErrnoError } from "./errno.js";
 import { readFromRevision } from "./ofd.js";
-import { retryVanishedInode, useWalkedInode } from "./walk-retry.js";
 import {
   ACCESS_EXEC,
   assertOwnerOrRoot,
@@ -250,7 +249,13 @@ async function attemptPinExecutable(
     if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
     throw err;
   }
-  const canonicalPath = await formatResolvedLeafPath(finalParent);
+  let canonicalPath: string;
+  try {
+    canonicalPath = await formatResolvedLeafPath(finalParent);
+  } catch (err) {
+    if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+    throw err;
+  }
   if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
   const driver = target.mount.driver;
   bridge.retainMountRef(target.mount.id);
@@ -396,10 +401,17 @@ export async function chmodPathOp(
   });
 }
 
+interface PinnedMatchTarget {
+  readonly driver: FilesystemDriver;
+  readonly mountId: MountId;
+  readonly rev: ContentRoot;
+}
+
 /**
  * Read-only, bounded, no-follow `ROOT_CALLER` check that `path` is a regular file whose live
- * revision matches `expected` bytes (and optionally one of `ifRevisions`). Never calls
- * `runRootedPublish` or requires a writable mount.
+ * revision matches `expected` bytes (and optionally one of `ifRevisions`). Resolves and pins
+ * inside `runSerializedMutation` with rollback-epoch and identity validation, then compares the
+ * immutable pinned bytes outside the mutation lock.
  */
 export async function matchFileContentOp(
   bridge: EngineHostOpsBridge,
@@ -409,22 +421,64 @@ export async function matchFileContentOp(
 ): Promise<MatchedFileContent> {
   if (ifRevisions !== undefined && ifRevisions.length === 0) return { matched: false };
   const raw = encodeBytePath(path);
-  const root = bridge.requireRootMount();
-  return retryVanishedInode(async () => {
-    const target = await resolveNoFollowTarget(bridge, root, raw);
-    if (!target || target.inode.kind !== "file") return { matched: false };
-    bridge.retainMountRef(target.mount.id);
-    try {
-      return await inodeMatchesExpected(
-        target.mount.driver,
-        target.inode.ino,
-        expected,
-        ifRevisions,
-      );
-    } finally {
-      await bridge.releaseMountRef(target.mount.id);
+  const pinned = await bridge.runSerializedMutation(async () => {
+    for (let attempt = 0; attempt < MAX_ROLLBACK_RETRIES; attempt++) {
+      const outcome = await attemptPinNoFollowFile(bridge, raw);
+      if (outcome.kind === "retry") continue;
+      return outcome.target;
     }
+    throw new VfsErrnoError(Errno.EIO, "File content match exceeded rollback retries");
   });
+  if (!pinned) return { matched: false };
+  try {
+    return await pinnedRevisionMatchesExpected(pinned.driver, pinned.rev, expected, ifRevisions);
+  } finally {
+    pinned.driver.releaseRevision(pinned.rev);
+    await bridge.releaseMountRef(pinned.mountId);
+  }
+}
+
+async function attemptPinNoFollowFile(
+  bridge: EngineHostOpsBridge,
+  raw: Uint8Array,
+): Promise<
+  | { readonly kind: "done"; readonly target: PinnedMatchTarget | undefined }
+  | { readonly kind: "retry" }
+> {
+  const epochBefore = bridge.rollbackEpoch();
+  const root = bridge.requireRootMount();
+  let target: ExistingTarget | undefined;
+  try {
+    target = await resolveNoFollowTarget(bridge, root, raw);
+  } catch (err) {
+    if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+    throw err;
+  }
+  if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+  if (!target || target.inode.kind !== "file") return { kind: "done", target: undefined };
+  const driver = target.mount.driver;
+  bridge.retainMountRef(target.mount.id);
+  let rev: ContentRoot;
+  try {
+    rev = await driver.captureRevision(ROOT_CALLER, target.inode.ino);
+  } catch (err) {
+    await bridge.releaseMountRef(target.mount.id);
+    if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) {
+      return { kind: "done", target: undefined };
+    }
+    throw err;
+  }
+  const consistent =
+    bridge.rollbackEpoch() === epochBefore &&
+    rev.fileIdentity === target.inode.fileIdentity &&
+    rev.metadataVersion === target.inode.metadataVersion;
+  if (!consistent) {
+    driver.releaseRevision(rev);
+    await bridge.releaseMountRef(target.mount.id);
+    return { kind: "retry" };
+  }
+  return { kind: "done", target: { driver, mountId: target.mount.id, rev } };
 }
 
 async function resolveNoFollowTarget(
@@ -455,18 +509,6 @@ async function formatResolvedLeafPath(
   return `${parentDir === "/" ? "" : parentDir}/${leaf}`;
 }
 
-async function captureRevisionOrUnsupported(
-  driver: FilesystemDriver,
-  inode: InodeId,
-): Promise<ContentRoot | undefined> {
-  try {
-    return await useWalkedInode(driver.captureRevision(ROOT_CALLER, inode));
-  } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) return undefined;
-    throw err;
-  }
-}
-
 function matchesRevisionFilter(
   rev: ContentRoot,
   ifRevisions: readonly FileRevisionMatchFilter[] | undefined,
@@ -482,25 +524,19 @@ function matchesRevisionFilter(
   return false;
 }
 
-async function inodeMatchesExpected(
+async function pinnedRevisionMatchesExpected(
   driver: FilesystemDriver,
-  inode: InodeId,
+  rev: ContentRoot,
   expected: Uint8Array,
   ifRevisions?: readonly FileRevisionMatchFilter[],
 ): Promise<MatchedFileContent> {
-  const rev = await captureRevisionOrUnsupported(driver, inode);
-  if (!rev) return { matched: false };
-  try {
-    if (!matchesRevisionFilter(rev, ifRevisions)) return { matched: false };
-    if (rev.size !== BigInt(expected.byteLength)) return { matched: false };
-    if (expected.byteLength === 0) {
-      return { matched: true, file: rev.fileIdentity, contentVersion: rev.contentVersion };
-    }
-    const buf = new Uint8Array(expected.byteLength);
-    const n = await readFromRevision(driver, rev, buf, 0n);
-    if (n !== buf.byteLength || !bytesEqual(buf, expected)) return { matched: false };
+  if (!matchesRevisionFilter(rev, ifRevisions)) return { matched: false };
+  if (rev.size !== BigInt(expected.byteLength)) return { matched: false };
+  if (expected.byteLength === 0) {
     return { matched: true, file: rev.fileIdentity, contentVersion: rev.contentVersion };
-  } finally {
-    driver.releaseRevision(rev);
   }
+  const buf = new Uint8Array(expected.byteLength);
+  const n = await readFromRevision(driver, rev, buf, 0n);
+  if (n !== buf.byteLength || !bytesEqual(buf, expected)) return { matched: false };
+  return { matched: true, file: rev.fileIdentity, contentVersion: rev.contentVersion };
 }

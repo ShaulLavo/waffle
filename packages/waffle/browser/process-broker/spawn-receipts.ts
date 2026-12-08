@@ -453,6 +453,7 @@ export class SpawnReceipts {
 
   /** 0-byte buffer-free no-lifetime fallback when `allocateLifetime` fails (e.g. Safari budget). */
   private async admitNoLifetime(entry: SpawnReceived, ticketError: unknown): Promise<void> {
+    this.releasePreparedExecutable(entry);
     const { payload } = entry;
     let finalOutcome: ProcessExit;
     try {

@@ -14,14 +14,18 @@ import {
 import { Wasi } from "../core/wasi.js";
 import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { InterruptModuleCache } from "../interrupt/loader-internal.js";
+import { rewriteInterrupts } from "../interrupt/rewriter.js";
 import {
   sha256Hex,
   type AdmittedEntry,
   type AdmittedModuleStore,
 } from "../interrupt/admitted-store.js";
+import { ForkPrecommitCache } from "../browser/process-broker/fork-precommit.js";
+import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js";
 import { ProcessABI } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
+import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -292,6 +296,234 @@ test("DiskfsDriver never reuses contentVersion/metadataVersion across freezeComm
   await root2.close();
 });
 
+test("DiskfsDriver issues distinct revision tokens across two crash reopens from the same durable checkpoint", async () => {
+  const disk = new FaultingMemoryDisk();
+  const initial = await DiskfsDriver.open(disk, { formatIfEmpty: true, volumeId: "vol-crash2" });
+  const engine0 = new VfsEngine();
+  await engine0.mount({ at: "/", driver: initial, type: "diskfs" });
+  const r0 = await engine0.openRoot("/", {}, ROOT_CALLER);
+  const f0 = await r0.open("prog", {
+    access: "readwrite",
+    create: true,
+    exclusive: true,
+    mode: 0o755,
+  });
+  await f0.write(enc.encode("durable-v1"));
+  await f0.close();
+  await r0.close();
+  await initial.sync(0n);
+  await initial.release();
+
+  // Two independent crash reopens from the exact same unchanged durable checkpoint (nothing to clean).
+  const openAndMutate = async (payload: string) => {
+    const driver = await DiskfsDriver.open(disk.cloneAfterCrash(), {
+      formatIfEmpty: false,
+      volumeId: "vol-crash2",
+    });
+    cleanups.push(() => driver.release());
+    const engine = new VfsEngine();
+    await engine.mount({ at: "/", driver, type: "diskfs" });
+    const root = await engine.openRoot("/", {}, ROOT_CALLER);
+    const f = await root.open("prog", { access: "readwrite", truncate: true });
+    await f.write(enc.encode(payload));
+    await f.close();
+    const lease = await engine.acquireExecutableLease("/prog");
+    expect(lease).toBeDefined();
+    const snapshot = {
+      fileIdentity: lease!.fileIdentity,
+      contentVersion: lease!.contentVersion,
+      metadataVersion: lease!.metadataVersion,
+    };
+    await lease!.release();
+    await root.close();
+    return snapshot;
+  };
+
+  const firstCrashOpen = await openAndMutate("crash-branch-A");
+  const secondCrashOpen = await openAndMutate("crash-branch-B");
+  // Same durable inode identity, strictly distinct contentVersion & metadataVersion across
+  // independent crash reopens from the unchanged durable checkpoint!
+  expect(secondCrashOpen.fileIdentity).toBe(firstCrashOpen.fileIdentity);
+  expect(secondCrashOpen.contentVersion).not.toBe(firstCrashOpen.contentVersion);
+  expect(secondCrashOpen.metadataVersion).not.toBe(firstCrashOpen.metadataVersion);
+});
+
+test("cross-mount diskfs rollback during walk and path reconstruction retries cleanly, and concurrent chmod -x / write only linearizes legally", async () => {
+  const disk = new FaultingMemoryDisk();
+  const diskDriver = await DiskfsDriver.open(disk, { formatIfEmpty: true, volumeId: "vol-xmount" });
+  cleanups.push(() => diskDriver.release());
+  const tmpDriver = new TmpfsDriver({ rootMode: 0o755 });
+  cleanups.push(() => tmpDriver.release());
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: diskDriver, type: "diskfs" });
+  const root = await engine.openRoot("/", {}, ROOT_CALLER);
+  await root.mkdir("t", { mode: 0o755 });
+  await root.mkdir("dir", { mode: 0o755 });
+  await root.symlink("/t/app.wasm", "dir/link");
+  await root.close();
+  await driverSyncAndMount();
+
+  async function driverSyncAndMount() {
+    await diskDriver.sync(0n);
+    await engine.mount({ at: "/t", driver: tmpDriver, type: "tmpfs" });
+    const tf = await engine.openPath(
+      "/t/app.wasm",
+      { access: "write", create: true, exclusive: true, mode: 0o755 },
+      ROOT_CALLER,
+    );
+    await tf.write(enc.encode("\0asm-v1"));
+    await tf.close();
+  }
+
+  // Write dirty files on diskfs BEFORE calling acquireExecutableLease so triggering diskDriver.sync(0n)
+  // inside the mid-walk hook exercises a real background diskfs rollback without re-entering runSerializedMutation!
+  const dirty1 = await engine.openPath(
+    "/dir/dirty",
+    { access: "write", create: true, exclusive: true, mode: 0o644 },
+    ROOT_CALLER,
+  );
+  await dirty1.write(enc.encode("roll-me-back"));
+  await dirty1.close();
+
+  // Simulate a diskfs rollback mid-walk (during tmpfs captureRevision, after diskfs symlink traversal)
+  // AND a rollback during canonical path reconstruction (`getDirectoryParent` throws ENOENT once).
+  let injectMidWalkRollback = true;
+  const origCapture = tmpDriver.captureRevision.bind(tmpDriver);
+  tmpDriver.captureRevision = async (caller, ino) => {
+    const rev = await origCapture(caller, ino);
+    if (injectMidWalkRollback) {
+      injectMidWalkRollback = false;
+      disk.faults.shortWriteNext = true;
+      await diskDriver.sync(0n).catch(() => {});
+    }
+    return rev;
+  };
+  const leaseAfterMidWalk = await engine.acquireExecutableLease("/dir/link");
+  expect(leaseAfterMidWalk).toBeDefined();
+  expect(leaseAfterMidWalk!.path).toBe("/t/app.wasm");
+  expect(dec.decode(await leaseAfterMidWalk!.readAll(1024))).toBe("\0asm-v1");
+  await leaseAfterMidWalk!.release();
+
+  // Trigger a rollback + ENOENT throw inside `getDirectoryParent` (canonical path reconstruction):
+  // epoch advanced -> retries cleanly instead of escaping as ENOENT!
+  const dirty2 = await engine.openPath(
+    "/dir/dirty2",
+    { access: "write", create: true, exclusive: true, mode: 0o644 },
+    ROOT_CALLER,
+  );
+  await dirty2.write(enc.encode("roll-me-back-2"));
+  await dirty2.close();
+  let injectParentRollback = true;
+  const origParent = tmpDriver.getDirectoryParent.bind(tmpDriver);
+  tmpDriver.getDirectoryParent = async (ino) => {
+    if (injectParentRollback) {
+      injectParentRollback = false;
+      disk.faults.shortWriteNext = true;
+      await diskDriver.sync(0n).catch(() => {});
+      throw new (await import("../vfs/errno.js")).VfsErrnoError(
+        Errno.ENOENT,
+        "rolled back ancestor",
+      );
+    }
+    return origParent(ino);
+  };
+  const leaseAfterPathRetry = await engine.acquireExecutableLease("/dir/link");
+  expect(leaseAfterPathRetry).toBeDefined();
+  expect(leaseAfterPathRetry!.path).toBe("/t/app.wasm");
+  await leaseAfterPathRetry!.release();
+  tmpDriver.getDirectoryParent = origParent;
+  tmpDriver.captureRevision = origCapture;
+
+  // Concurrent chmod -x + write v2 vs acquireExecutableLease: every outcome is either EACCES
+  // or returns pre-chmod v1 bytes — NEVER post-chmod v2 bytes!
+  const chmodPromise = engine.chmodPath("/t/app.wasm", 0o644, ROOT_CALLER);
+  const writeV2Promise = (async () => {
+    await chmodPromise;
+    const wf = await engine.openPath(
+      "/t/app.wasm",
+      { access: "write", truncate: true },
+      ROOT_CALLER,
+    );
+    await wf.write(enc.encode("\0asm-v2-after-chmod-x"));
+    await wf.close();
+  })();
+  const racingLease = engine.acquireExecutableLease("/t/app.wasm").then(
+    async (lease) => {
+      if (!lease) return { kind: "none" as const };
+      const text = dec.decode(await lease.readAll(1024));
+      await lease.release();
+      return { kind: "lease" as const, text };
+    },
+    (error: unknown) => ({ kind: "error" as const, error }),
+  );
+  const [, outcome] = await Promise.all([writeV2Promise, racingLease]);
+  if (outcome.kind === "lease") {
+    expect(outcome.text).toBe("\0asm-v1");
+  } else {
+    expect(outcome.kind).toBe("error");
+    expect((outcome as { error: unknown }).error).toMatchObject({ errno: Errno.EACCES });
+  }
+});
+
+test("matchFileContentOp pins under runSerializedMutation so path replacement + alias write cannot certify the former inode", async () => {
+  const engine = new VfsEngine();
+  const driver = new TmpfsDriver({ rootMode: 0o755 });
+  cleanups.push(() => driver.release());
+  await engine.mount({ at: "/", driver, type: "tmpfs" });
+  const root = await engine.openRoot("/", {}, ROOT_CALLER);
+  const fa = await root.open("manifest", {
+    access: "readwrite",
+    create: true,
+    exclusive: true,
+    mode: 0o755,
+  });
+  await fa.write(enc.encode("old-bytes"));
+  await fa.close();
+  await root.link("manifest", "alias");
+  const fb = await root.open("replacement", {
+    access: "readwrite",
+    create: true,
+    exclusive: true,
+    mode: 0o755,
+  });
+  await fb.write(enc.encode("different-new-file"));
+  await fb.close();
+
+  // Pause inside lookup so a concurrent rename replaces /manifest with /replacement and mutates
+  // the former inode via /alias to "target-marker" if matchFileContentOp weren't serialized!
+  const lookupEntered = Promise.withResolvers<void>();
+  const lookupRelease = Promise.withResolvers<void>();
+  let holdNextLookup = true;
+  const origLookup = driver.lookup.bind(driver);
+  driver.lookup = async (caller, dir, name) => {
+    const res = await origLookup(caller, dir, name);
+    if (holdNextLookup && dec.decode(name) === "manifest") {
+      holdNextLookup = false;
+      lookupEntered.resolve();
+      await lookupRelease.promise;
+    }
+    return res;
+  };
+
+  const matchPromise = engine.matchFileContent("/manifest", enc.encode("target-marker"));
+  await lookupEntered.promise;
+  // Queue rename + write to /alias while matchFileContentOp is inside runSerializedMutation:
+  // both mutations MUST queue behind matchFileContentOp's lookup+pin turn!
+  const replaceAndMutate = (async () => {
+    await root.rename("replacement", "manifest");
+    const falias = await root.open("alias", { access: "write", truncate: true });
+    await falias.write(enc.encode("target-marker"));
+    await falias.close();
+  })();
+  await Promise.resolve();
+  lookupRelease.resolve();
+  const [matchResult] = await Promise.all([matchPromise, replaceAndMutate]);
+  driver.lookup = origLookup;
+  // /manifest held "old-bytes" before rename and "different-new-file" after rename — NEVER "target-marker"!
+  expect(matchResult.matched).toBe(false);
+  await root.close();
+});
+
 test("TmpfsDriver remount issues distinct fileIdentity and O(1) shared revision pages drop on mutation", async () => {
   const engine = new VfsEngine();
   const rootDriver = new TmpfsDriver({ rootMode: 0o755 });
@@ -509,13 +741,90 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   expect(inspectDefaultLauncherAbi(guestFatal, { allowInjectedFatal: false }).valid).toBe(false);
   expect(inspectDefaultLauncherAbi(guestFatal, { allowInjectedFatal: true }).valid).toBe(true);
 
-  // 6. CacheStorage reuse() attaches static ABI summary (allowInjectedFatal: true) so a cached
-  //    custom-launcher module with an unknown import STILL fails default-launcher ABI validation.
+  // 6. Live caller survives rejected invalid raw VFS Wasm (ENOEXEC) on both execve replacement
+  //    and ForkPrecommitCache fork-exec resolution.
+  const tables: DescriptorTable[] = [];
+  cleanups.push(() => {
+    for (const t of tables) t.dispose();
+  });
+  const shell = await createProgramShell(runtime, tables);
+  expect(await shell.exec("/tmp/bad-sig.wasm", ["bad-sig"])).toMatchObject({
+    kind: "start-failed",
+    error: "ENOEXEC",
+  });
+  // Caller process is still live after ENOEXEC and can subsequently execute a valid raw Wasm binary.
+  await runtime.filesystem.writeFile("/tmp/ok-after-bad.wasm", buildHelloWasiWasm("alive\n"), {
+    mode: 0o755,
+  });
+  expect(await shell.exec("/tmp/ok-after-bad.wasm", ["ok"])).toEqual({
+    kind: "exited",
+    code: 0,
+    status: 0,
+  });
+
+  // Also verify ForkPrecommitCache rejects raw VFS bad-sig with -ENOEXEC (-45) without killing caller.
+  const precommit = new ForkPrecommitCache();
+  cleanups.push(() => precommit.dispose());
+  const sender = createWorkerProcessTransport({ capacity: 4 });
+  const completion = new SharedArrayBuffer(EXEC_COMPLETION_BYTES);
+  const directCache = new InterruptModuleCache(4);
+  const { ExecutableBindingStore } = await import("../proc/bindings.js");
+  const badRegistry = new ExecutableRegistry({
+    bindings: new ExecutableBindingStore({
+      statFileIdentity: async () => undefined,
+      inFlightHostWrite: () => undefined,
+      setHostWriteObserver: () => {},
+    }),
+    acquireLease: async (path) => ({
+      path,
+      fileIdentity: "f:bad-sig",
+      contentVersion: "c:1",
+      size: badSig.byteLength,
+      prefix: badSig.subarray(0, 8),
+      retain() {},
+      readAll: async () => new Uint8Array(badSig),
+      release() {},
+    }),
+    probe: async () => undefined,
+    compileRawWasm: (lease) =>
+      directCache.compileRevision(
+        `${lease.fileIdentity}\0${lease.contentVersion}`,
+        lease.size,
+        () => lease.readAll(lease.size),
+        () => "ordinary",
+      ),
+    rawWasmAdapter: "waffle-preview1",
+    rawWasmExecution: Object.freeze({
+      kind: "guest",
+      threads: "refuse",
+      launch: () => ({ terminate() {} }),
+    }),
+  });
+  await precommit.handleResolve(
+    {
+      type: "runtime-proc",
+      operation: "fork-exec-resolve",
+      transport: sender,
+      requestId: 9,
+      reservationPid: 11,
+      executable: "/tmp/bad-sig.wasm",
+      cwd: "/",
+      argv: ["/tmp/bad-sig.wasm"],
+      completion,
+    },
+    sender,
+    9,
+    { registry: badRegistry, executableName: "/tmp/bad-sig.wasm", active: () => true },
+  );
+  expect(readExecCompletion(completion)?.result).toBe(-45);
+
+  // 7. CacheStorage reuse() attaches static ABI summary (allowInjectedFatal: true) for BOTH
+  //    a cached wrong-signature recognized import (rejected) AND a valid Preview 1 module (accepted).
   const storeEntries = new Map<
     string,
     { bytes: Uint8Array<ArrayBuffer>; admittedSha256: string }
   >();
-  const written = Promise.withResolvers<void>();
+  let written = Promise.withResolvers<void>();
   const fakeStore: AdmittedModuleStore = {
     async open(sourceSha256, profile = "ordinary"): Promise<AdmittedEntry | undefined> {
       const saved = storeEntries.get(`${profile}:${sourceSha256}`);
@@ -539,19 +848,26 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
     },
   };
   const cache1 = new InterruptModuleCache(8, fakeStore);
-  await cache1.compile(badImport, "ordinary");
+  await cache1.compile(badSig, "ordinary");
   await written.promise;
   expect(storeEntries.size).toBe(1);
   const cache2 = new InterruptModuleCache(8, fakeStore);
-  const reused = await cache2.compile(badImport, "ordinary");
-  expect(reused).toBeInstanceOf(WebAssembly.Module);
-  expect(defaultLauncherAbiSummary(reused)?.valid).toBe(false);
-  expect(inspectDefaultLauncherAbi(badImport, { allowInjectedFatal: false }).valid).toBe(false);
+  const reusedBadSig = await cache2.compile(badSig, "ordinary");
+  expect(reusedBadSig).toBeInstanceOf(WebAssembly.Module);
+  expect(defaultLauncherAbiSummary(reusedBadSig)?.valid).toBe(false);
+
+  written = Promise.withResolvers<void>();
   const validSource = wasiCat();
+  await cache1.compile(validSource, "ordinary");
+  await written.promise;
+  expect(storeEntries.size).toBe(2);
+  const reusedValid = await cache2.compile(validSource, "ordinary");
+  expect(reusedValid).toBeInstanceOf(WebAssembly.Module);
+  expect(defaultLauncherAbiSummary(reusedValid)?.valid).toBe(true);
   expect(inspectDefaultLauncherAbi(validSource, { allowInjectedFatal: false }).valid).toBe(true);
 });
 
-test("core/preview1-abi.ts signature tables match real Worker linker import keys 1:1", () => {
+test("core/preview1-abi.ts signature tables match real Worker linker imports and rewriter signatures 1:1", () => {
   const fs = new TestVfs();
   cleanups.push(() => fs.close());
   const wasi = new Wasi({
@@ -603,22 +919,107 @@ test("core/preview1-abi.ts signature tables match real Worker linker import keys
     defaultSignal: () => {},
     checkActive: () => {},
   });
-  const mergedProcKeys = Array.from(
-    new Set(Object.keys(baseProcImports).concat(Object.keys(procAbi.imports))),
-  )
+  const mergedProc: Record<string, unknown> = { ...baseProcImports, ...procAbi.imports };
+  const mergedProcKeys = Object.keys(mergedProc)
     .filter((k) => k !== "__waffle_fatal")
     .toSorted();
 
   const sortedKeys = (obj: object) => Object.keys(obj).toSorted();
   const wasiInternals = wasi as unknown as {
+    functions(): Record<string, (...args: never[]) => number | void>;
     filesystem: Record<string, unknown>;
     extension: Record<string, unknown>;
   };
-  const runtimeFsKeys = Object.keys(wasiInternals.filesystem)
-    .concat(Object.keys(wasiInternals.extension))
-    .toSorted();
+  const wasiPreview1 = wasiInternals.functions();
+  const mergedFs: Record<string, unknown> = {
+    ...wasiInternals.filesystem,
+    ...wasiInternals.extension,
+  };
+  const runtimeFsKeys = sortedKeys(mergedFs);
   expect(Array.from(WASI_PREVIEW1_SIGNATURES.keys()).toSorted()).toEqual(Wasi.implemented());
   expect(Array.from(RUNTIME_FS_SIGNATURES.keys()).toSorted()).toEqual(runtimeFsKeys);
   expect(Array.from(RUNTIME_PROC_SIGNATURES.keys()).toSorted()).toEqual(mergedProcKeys);
   expect(Array.from(RUNTIME_NET_SIGNATURES.keys()).toSorted()).toEqual(sortedKeys(netImports));
+
+  // Typed parity: build a real Wasm module importing EVERY signature from all 4 namespaces,
+  // verify static validator + interrupt rewriter admit it, and instantiate against real linker objects.
+  const allImports: {
+    mod: string;
+    name: string;
+    params: readonly number[];
+    results: readonly number[];
+  }[] = [];
+  const namespaces: readonly [
+    string,
+    ReadonlyMap<
+      string,
+      { readonly params: readonly number[]; readonly results: readonly number[] }
+    >,
+    Record<string, unknown>,
+  ][] = [
+    ["wasi_snapshot_preview1", WASI_PREVIEW1_SIGNATURES, wasiPreview1],
+    ["runtime_fs", RUNTIME_FS_SIGNATURES, mergedFs],
+    ["runtime_proc", RUNTIME_PROC_SIGNATURES, mergedProc],
+    ["runtime_net", RUNTIME_NET_SIGNATURES, netImports as Record<string, unknown>],
+  ];
+  for (const [mod, table, impls] of namespaces) {
+    for (const [name, sig] of table) {
+      const fnImpl = impls[name];
+      expect(typeof fnImpl, `${mod}.${name} must be a function`).toBe("function");
+      expect(
+        (fnImpl as (...args: unknown[]) => unknown).length,
+        `${mod}.${name} arity`,
+      ).toBeLessThanOrEqual(sig.params.length);
+      allImports.push({ mod, name, params: sig.params, results: sig.results });
+    }
+  }
+  const fullAbiWasm = buildAbiTestWasm({ imports: allImports });
+  expect(inspectDefaultLauncherAbi(fullAbiWasm, { allowInjectedFatal: false })).toEqual({
+    valid: true,
+  });
+  const rewritten = rewriteInterrupts(fullAbiWasm);
+  expect(inspectDefaultLauncherAbi(rewritten, { allowInjectedFatal: true })).toEqual({
+    valid: true,
+  });
+  const compiled = new WebAssembly.Module(rewritten);
+  const fullWasi = new Wasi({
+    fs,
+    preopens: { "/": "/" },
+    args: [],
+    env: {},
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+    namespaces: {
+      runtime_proc: mergedProc as WebAssembly.ModuleImports,
+      runtime_net: netImports as WebAssembly.ModuleImports,
+    },
+  });
+  cleanups.push(() => fullWasi.descriptors.dispose());
+  installLibcProfile(fullWasi);
+  const instance = new WebAssembly.Instance(compiled, fullWasi.imports(compiled));
+  expect(instance).toBeInstanceOf(WebAssembly.Instance);
+
+  // Rewriter and precommit validator share the exact same RUNTIME_PROC_SIGNATURES table and both
+  // reject wrong arity, wrong param type (i32 vs i64), and wrong result type.
+  const wrongProcArity = buildAbiTestWasm({
+    imports: [{ mod: "runtime_proc", name: "getpid", params: [0x7f], results: [0x7f] }],
+  });
+  const wrongProcType = buildAbiTestWasm({
+    imports: [
+      {
+        mod: "runtime_proc",
+        name: "fd_reopen",
+        params: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f],
+        results: [0x7f],
+      },
+    ],
+  });
+  const wrongProcResult = buildAbiTestWasm({
+    imports: [{ mod: "runtime_proc", name: "getpid", params: [], results: [] }],
+  });
+  for (const bad of [wrongProcArity, wrongProcType, wrongProcResult]) {
+    expect(inspectDefaultLauncherAbi(bad, { allowInjectedFatal: false }).valid).toBe(false);
+    expect(() => rewriteInterrupts(bad)).toThrow(WebAssembly.CompileError);
+  }
 });
