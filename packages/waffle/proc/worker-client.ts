@@ -714,9 +714,25 @@ export class WorkerProcessClient {
     } catch (error) {
       return Promise.reject(spawnError(error));
     }
-    const turn = spawn.turns.tail.then(() => this.spawnOnLane(spawn, signal));
+    return this.queueSpawnOnLane(spawn, signal);
+  }
+  private queueSpawnOnLane(spawn: DescribedSpawn, signal?: AbortSignal): Promise<number> {
+    const previous = spawn.turns.tail;
+    let started = false;
+    const settled = Promise.withResolvers<number>();
+    const onQueuedAbort = () => {
+      if (started) return;
+      settled.reject(new ProcessError(ProcessErrno.CANCELED, "spawn cancelled"));
+    };
+    signal?.addEventListener("abort", onQueuedAbort, { once: true });
+    const turn = previous.then(() => {
+      started = true;
+      signal?.removeEventListener("abort", onQueuedAbort);
+      return this.spawnOnLane(spawn, signal);
+    });
     spawn.turns.tail = turn.catch(() => {});
-    return turn;
+    void turn.then(settled.resolve, settled.reject);
+    return settled.promise;
   }
   private async spawnOnLane(spawn: DescribedSpawn, signal?: AbortSignal): Promise<number> {
     if (signal?.aborted) throw new ProcessError(ProcessErrno.CANCELED, "spawn cancelled");

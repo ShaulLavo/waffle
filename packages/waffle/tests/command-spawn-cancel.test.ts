@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { OwnerControlMessage, OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
@@ -14,6 +14,59 @@ const PHASE_PENDING = 1;
 const PHASE_CLAIMED = 2;
 const PHASE_DONE = 3;
 const PHASE_CANCELLED = 4;
+const CONTROLLED_DEADLINE_MS = 60_000;
+
+const nativeSetTimeout = globalThis.setTimeout;
+let restoreControlledTimer: (() => void) | undefined;
+
+afterEach(() => {
+  restoreControlledTimer?.();
+  restoreControlledTimer = undefined;
+});
+
+/**
+ * Intercepts the exact `startPreparedCommand` deadline timer (`CONTROLLED_DEADLINE_MS`) so tests
+ * can fire the deadline deterministically only after observing `PENDING` on the owner lane.
+ */
+function captureControlledDeadline(): {
+  readonly fire: () => void;
+  readonly restore: () => void;
+} {
+  let callback: (() => void) | undefined;
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    globalThis.setTimeout = nativeSetTimeout;
+    if (restoreControlledTimer === restore) restoreControlledTimer = undefined;
+  };
+  restoreControlledTimer = restore;
+  globalThis.setTimeout = ((
+    handler: Parameters<typeof setTimeout>[0],
+    timeout?: number,
+    ...args: unknown[]
+  ) => {
+    if (
+      typeof handler === "function" &&
+      typeof timeout === "number" &&
+      timeout >= CONTROLLED_DEADLINE_MS / 2 &&
+      timeout <= CONTROLLED_DEADLINE_MS
+    ) {
+      callback = () => (handler as (...values: unknown[]) => void)(...args);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }
+    return nativeSetTimeout(handler, timeout, ...(args as []));
+  }) as typeof setTimeout;
+  return {
+    fire() {
+      if (!callback) throw new Error("expected controlled deadline timer to be scheduled");
+      const run = callback;
+      callback = undefined;
+      run();
+    },
+    restore,
+  };
+}
 
 type LaneState = { readonly id: number; readonly phase: number };
 
@@ -85,15 +138,17 @@ async function createFixture(options: {
   readonly holdImages?: boolean;
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
   readonly launch?: Parameters<Runtime["registerAdapter"]>[1];
+  readonly onCommandSpawn?: (count: number) => void;
 }) {
   let owner: ControllableOwnerWorker | undefined;
+  let spawnCount = 0;
   const firstLane = Promise.withResolvers<SharedArrayBuffer>();
   const ttyOpened = Promise.withResolvers<void>();
   const runtime = createRuntime({
     workers: { fs: FS_WORKER },
     filesystem: { storage: "memory" },
     processHost(hostOptions) {
-      return new BrowserProcessBroker({
+      const broker = new BrowserProcessBroker({
         ...hostOptions,
         processOwnerWorker: () => {
           owner = new ControllableOwnerWorker({
@@ -105,6 +160,15 @@ async function createFixture(options: {
           return owner as unknown as Worker;
         },
       });
+      if (options.onCommandSpawn) {
+        const originalSpawn = broker.commandSpawn.bind(broker);
+        broker.commandSpawn = (root, spawn) => {
+          const pending = originalSpawn(root, spawn);
+          options.onCommandSpawn!(++spawnCount);
+          return pending;
+        };
+      }
+      return broker;
     },
   });
   const launch: Parameters<Runtime["registerAdapter"]>[1] =
@@ -131,17 +195,42 @@ async function createFixture(options: {
   };
 }
 
+async function openReadyTerminal(f: Awaited<ReturnType<typeof createFixture>>) {
+  const tty = f.runtime.openTerminal({ cols: 80, rows: 24 });
+  const lane = await f.waitLane();
+  await f.waitTtyOpened();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  return { tty, lane };
+}
+
+async function verifyTerminalFollowUpAndClose(
+  f: Awaited<ReturnType<typeof createFixture>>,
+  tty: ReturnType<Runtime["openTerminal"]>,
+  lane: SharedArrayBuffer,
+  args: readonly string[],
+): Promise<void> {
+  const followUp = await f.runtime.run("/fixture", args, { terminal: tty });
+  expect(followUp.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+  expect(laneState(lane)).toEqual({ id: 2, phase: PHASE_DONE });
+  tty.close();
+  await waitUntil(() => f.livePids().length === 0, "terminal root did not retire");
+  expect(f.livePids()).toEqual([]);
+}
+
 test("runtime.run with deadlineMs cancels a PENDING owner-lane spawn cleanly", async () => {
   const f = await createFixture({ holdImages: true });
+  const deadline = captureControlledDeadline();
   try {
-    const running = f.runtime.run("/fixture", [], { deadlineMs: 200 });
+    const running = f.runtime.run("/fixture", [], { deadlineMs: CONTROLLED_DEADLINE_MS });
     const lane = await f.waitLane();
     await waitForLaneState(lane, { id: 1, phase: PHASE_PENDING });
+    deadline.fire();
     const result = await running;
     expect(result).toMatchObject({ exit: null, stopRequested: "deadline" });
     expect(laneState(lane)).toEqual({ id: 1, phase: PHASE_CANCELLED });
     expect(f.livePids()).toEqual([]);
   } finally {
+    deadline.restore();
     await f.runtime.dispose();
   }
 });
@@ -163,26 +252,24 @@ test("cmd.kill cancels a PENDING owner-lane spawn cleanly", async () => {
 
 test("host RuntimeTerminal deadlineMs cancels a PENDING spawn, frees the lease, and runs a follow-up command", async () => {
   const f = await createFixture({ holdImages: true });
+  const deadline = captureControlledDeadline();
   try {
-    const tty = f.runtime.openTerminal({ cols: 80, rows: 24 });
-    const lane = await f.waitLane();
-    await f.waitTtyOpened();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    const { tty, lane } = await openReadyTerminal(f);
 
-    const first = f.runtime.run("/fixture", [], { terminal: tty, deadlineMs: 200 });
+    const first = f.runtime.run("/fixture", [], {
+      terminal: tty,
+      deadlineMs: CONTROLLED_DEADLINE_MS,
+    });
     await waitForLaneState(lane, { id: 1, phase: PHASE_PENDING });
+    deadline.fire();
     expect(await first).toMatchObject({ exit: null, stopRequested: "deadline" });
     expect(laneState(lane)).toEqual({ id: 1, phase: PHASE_CANCELLED });
+    deadline.restore();
 
     f.releaseImages();
-    const second = await f.runtime.run("/fixture", [], { terminal: tty });
-    expect(second.exit).toEqual({ kind: "exited", code: 0, status: 0 });
-    expect(laneState(lane)).toEqual({ id: 2, phase: PHASE_DONE });
-
-    tty.close();
-    await waitUntil(() => f.livePids().length === 0, "terminal root did not retire");
-    expect(f.livePids()).toEqual([]);
+    await verifyTerminalFollowUpAndClose(f, tty, lane, []);
   } finally {
+    deadline.restore();
     await f.runtime.dispose();
   }
 });
@@ -248,10 +335,7 @@ test("host RuntimeTerminal aborting after CLAIMED waits for commit, stops leader
     },
   });
   try {
-    const tty = f.runtime.openTerminal({ cols: 80, rows: 24 });
-    const lane = await f.waitLane();
-    await f.waitTtyOpened();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    const { tty, lane } = await openReadyTerminal(f);
 
     const first = f.runtime.spawn("/fixture", ["first"], { terminal: tty });
     let settled = false;
@@ -272,13 +356,58 @@ test("host RuntimeTerminal aborting after CLAIMED waits for commit, stops leader
     expect(firstResult.exit).toEqual({ kind: "signaled", code: 9, status: 137 });
     expect(laneState(lane)).toEqual({ id: 1, phase: PHASE_DONE });
 
-    const secondResult = await f.runtime.run("/fixture", ["second"], { terminal: tty });
-    expect(secondResult.exit).toEqual({ kind: "exited", code: 0, status: 0 });
-    expect(laneState(lane)).toEqual({ id: 2, phase: PHASE_DONE });
+    await verifyTerminalFollowUpAndClose(f, tty, lane, ["second"]);
+  } finally {
+    releasePrepared.resolve();
+    await f.runtime.dispose();
+  }
+});
 
-    tty.close();
-    await waitUntil(() => f.livePids().length === 0, "terminal root did not retire");
-    expect(f.livePids()).toEqual([]);
+test("queued command on a shared RuntimeTerminal cancels immediately without waiting for the preceding CLAIMED spawn", async () => {
+  const enteredPrepared = Promise.withResolvers<void>();
+  const releasePrepared = Promise.withResolvers<void>();
+  const secondQueued = Promise.withResolvers<void>();
+  let holdFirst = true;
+  const f = await createFixture({
+    holdImages: false,
+    onCommandSpawn: (count) => {
+      if (count === 2) secondQueued.resolve();
+    },
+    barrier: (step) => {
+      if (step !== "prepared" || !holdFirst) return;
+      holdFirst = false;
+      enteredPrepared.resolve();
+      return releasePrepared.promise;
+    },
+    launch: (context) => {
+      context.started();
+      context.exit(0);
+      return { terminate() {} };
+    },
+  });
+  try {
+    const { tty, lane } = await openReadyTerminal(f);
+
+    const first = f.runtime.spawn("/fixture", ["first"], { terminal: tty });
+    await enteredPrepared.promise;
+    expect(laneState(lane)).toEqual({ id: 1, phase: PHASE_CLAIMED });
+
+    const second = f.runtime.spawn("/fixture", ["second"], { terminal: tty });
+    await secondQueued.promise;
+
+    // Cancel B while A is still held at the prepared barrier: B must settle immediately
+    // without waiting for A and without publishing a lane request.
+    const secondResult = await second.kill();
+    expect(secondResult).toMatchObject({ exit: null, stopRequested: "kill" });
+    expect(laneState(lane)).toEqual({ id: 1, phase: PHASE_CLAIMED });
+
+    releasePrepared.resolve();
+    const firstResult = await first.result;
+    expect(firstResult.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+    expect(laneState(lane)).toEqual({ id: 1, phase: PHASE_DONE });
+
+    // Serialization chain remains intact: a third command publishes as id 2 and succeeds.
+    await verifyTerminalFollowUpAndClose(f, tty, lane, ["third"]);
   } finally {
     releasePrepared.resolve();
     await f.runtime.dispose();
