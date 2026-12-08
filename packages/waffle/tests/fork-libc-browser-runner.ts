@@ -9,27 +9,40 @@ const CASE_HANG_CAP_MS = 120_000;
 const PHASE_PROBE_MS = 2_000;
 const MAX_PAGE_ERRORS = 20;
 
-async function readPagePhase(page: Page): Promise<LibcFixturePhaseState | string> {
+async function boundedProbe<T>(work: Promise<T>, fallback: T): Promise<T> {
+  void work.catch(() => {});
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const probe = page.evaluate(async () => {
-      const host = globalThis as {
-        __waffleLibcPhase?: LibcFixturePhaseState;
-        __waffleLibcSnapshot?: () => Promise<LibcFixturePhaseState | null>;
-      };
-      if (host.__waffleLibcSnapshot) return await host.__waffleLibcSnapshot();
-      return host.__waffleLibcPhase ?? null;
+    const timedOut = new Promise<T>((resolveTimeout) => {
+      timer = setTimeout(() => resolveTimeout(fallback), PHASE_PROBE_MS);
     });
-    const timedOut = new Promise<string>((resolveTimeout) => {
-      timer = setTimeout(() => resolveTimeout("page-unresponsive"), PHASE_PROBE_MS);
-    });
-    const observed = await Promise.race([probe, timedOut]);
-    return observed ?? "no-phase-recorded";
-  } catch (error) {
-    return `probe-failed: ${error instanceof Error ? error.message : String(error)}`;
+    return await Promise.race([work, timedOut]);
+  } catch {
+    return fallback;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+async function readPagePhase(page: Page): Promise<LibcFixturePhaseState | string> {
+  const base = await boundedProbe<LibcFixturePhaseState | null | "page-unresponsive">(
+    page.evaluate(
+      () => (globalThis as { __waffleLibcPhase?: LibcFixturePhaseState }).__waffleLibcPhase ?? null,
+    ),
+    "page-unresponsive",
+  );
+  if (base === "page-unresponsive") return base;
+  if (base === null) return "no-phase-recorded";
+  const snapshot = await boundedProbe<LibcFixturePhaseState | null>(
+    page.evaluate(async () => {
+      const host = globalThis as {
+        __waffleLibcSnapshot?: () => Promise<LibcFixturePhaseState | null>;
+      };
+      return host.__waffleLibcSnapshot ? await host.__waffleLibcSnapshot() : null;
+    }),
+    null,
+  );
+  return snapshot ?? base;
 }
 
 function assertCaseReport(
@@ -63,8 +76,15 @@ async function evaluateCaseWithDiagnostics(
 ): Promise<LibcFixtureReport> {
   const work = page.evaluate(
     async ({ file, args, noStart, badWasm }) => {
+      const host = globalThis as {
+        __waffleLibcPhase?: LibcFixturePhaseState;
+        __waffleLibcSnapshot?: () => Promise<LibcFixturePhaseState | null>;
+      };
+      host.__waffleLibcSnapshot = undefined;
+      host.__waffleLibcPhase = { name: file, phase: "import", updatedAt: Date.now() };
       const path = "/tests.js";
       const module: typeof import("./libc-fixture-browser.js") = await import(path);
+      host.__waffleLibcPhase = { name: file, phase: "fetch", updatedAt: Date.now() };
       const source = new Uint8Array(await (await fetch(`/${file}`)).arrayBuffer());
       const extra: Record<string, Uint8Array> =
         args[0] === "--enoexec-targets"

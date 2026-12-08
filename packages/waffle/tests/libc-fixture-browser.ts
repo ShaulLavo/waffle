@@ -94,8 +94,11 @@ export async function runLibcFixture(
     };
   } finally {
     recordPhase(name, "dispose");
-    await runtime.dispose();
-    host.__waffleLibcSnapshot = undefined;
-    recordPhase(name, "done");
+    try {
+      await runtime.dispose();
+      recordPhase(name, "done");
+    } finally {
+      host.__waffleLibcSnapshot = undefined;
+    }
   }
 }
