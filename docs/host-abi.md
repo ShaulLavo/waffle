@@ -462,9 +462,10 @@ Worker guests submit `exec_access` over an 8-byte shared completion cell owned b
 the process directory wake word using sample-before-check ordering with no timer backstop. A
 deliverable handled signal atomically cancels a pending cell, detaches it so no unsettled cell is
 reused, and passes the interruption to the `RestartClass.SYS` signal-restart loop: when the guest
-exports `__waffle_signal_dispatch`, the host dispatches pending handled signals and retries the
-query if every handler that ran requested `SA_RESTART` (or if no handler ran), returning `-EINTR`
-(`-27`) otherwise; when the guest has no dispatcher, `-EINTR` (`-27`) is returned directly with
+exports `__waffle_signal_dispatch`, the host attempts to dispatch pending handled signals and
+retries the query only when dispatch completes with either no handler having run or every handler
+that ran requesting `SA_RESTART`, returning `-EINTR` (`-27`) otherwise (including when dispatch is
+deferred or capped); when the guest has no dispatcher, `-EINTR` (`-27`) is returned directly with
 the signal left pending. Fatal signals unwind immediately. The broker bounds total in-flight VFS
 `exec-access` queries per process (including cancelled queries still settling in the VFS) to 8,
 returning `-EAGAIN` (`-6`) when full, and aborts in-flight checks on revocation, image
