@@ -1,42 +1,18 @@
 diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
-index d766c91..606b1a3 100644
+index adf6e7f..c1b4c2d 100644
 --- c/libc-bottom-half/CMakeLists.txt
 +++ i/libc-bottom-half/CMakeLists.txt
-@@ -196,8 +196,10 @@ if (WASI STREQUAL "p1")
+@@ -196,9 +196,11 @@ if (WASI STREQUAL "p1")
    list(APPEND bottom_half_sources
      sources/__waffle_locks_default.c
+     sources/__waffle_sockets_default.c
      sources/flock.c
 +    sources/waffle_alarm.c
      sources/waffle_chown.c
      sources/waffle_group.c
-+    sources/waffle_net_stubs.c
++    sources/waffle_netdb_stubs.c
    )
  endif()
- 
-diff --git c/libc-bottom-half/headers/public/__header_sys_socket.h i/libc-bottom-half/headers/public/__header_sys_socket.h
-index a7ee66e..f1d0a25 100644
---- c/libc-bottom-half/headers/public/__header_sys_socket.h
-+++ i/libc-bottom-half/headers/public/__header_sys_socket.h
-@@ -22,6 +22,9 @@
- #define MSG_PEEK 0x0002
- #define MSG_WAITALL 0x0100
- #define MSG_TRUNC 0x0020
-+#else
-+#error "Unknown WASI version"
-+#endif
- 
- #define SOL_IP 0
- #define SOL_TCP 6
-@@ -47,10 +50,6 @@
- #define SO_SNDTIMEO 21
- #endif
- 
--#else
--#error "Unknown WASI version"
--#endif
--
- #define SOCK_DGRAM 5
- #define SOCK_STREAM 6
  
 diff --git c/libc-bottom-half/sources/waffle_alarm.c i/libc-bottom-half/sources/waffle_alarm.c
 new file mode 100644
@@ -55,68 +31,24 @@ index 0000000..fd950fa
 +  (void)seconds;
 +  return 0;
 +}
-diff --git c/libc-bottom-half/sources/waffle_net_stubs.c i/libc-bottom-half/sources/waffle_net_stubs.c
+diff --git c/libc-bottom-half/sources/waffle_netdb_stubs.c i/libc-bottom-half/sources/waffle_netdb_stubs.c
 new file mode 100644
-index 0000000..910e798
+index 0000000..8b3a2e1
 --- /dev/null
-+++ i/libc-bottom-half/sources/waffle_net_stubs.c
-@@ -0,0 +1,110 @@
-+// Waffle: POSIX socket creation and resolver declarations for WASI Preview 1.
++++ i/libc-bottom-half/sources/waffle_netdb_stubs.c
+@@ -0,0 +1,66 @@
++// Waffle: POSIX host/service resolver stubs for WASI Preview 1.
 +//
-+// WASI Preview 1 exposes pre-bound sockets only (send/recv/shutdown/accept).
-+// Client socket creation, option setting, and host/service lookup are declared
-+// for portable callers and fail cleanly with ENOSYS / EAI_SYSTEM / NO_RECOVERY
-+// until a guest socket ABI is wired.
++// WASI Preview 1 has no DNS or service database. Resolver entry points are
++// declared for portable callers and fail cleanly with EAI_SYSTEM / ENOSYS /
++// NO_RECOVERY until a guest resolver ABI is wired.
 +
 +#define _GNU_SOURCE
 +#include <errno.h>
 +#include <netdb.h>
 +#include <stddef.h>
-+#include <sys/socket.h>
 +
 +_Thread_local int h_errno;
-+
-+static int unsupported(void) {
-+  errno = ENOSYS;
-+  return -1;
-+}
-+
-+int socket(int domain, int type, int protocol) {
-+  (void)domain;
-+  (void)type;
-+  (void)protocol;
-+  return unsupported();
-+}
-+
-+int connect(int fd, const struct sockaddr *addr, socklen_t len) {
-+  (void)fd;
-+  (void)addr;
-+  (void)len;
-+  return unsupported();
-+}
-+
-+int bind(int fd, const struct sockaddr *addr, socklen_t len) {
-+  (void)fd;
-+  (void)addr;
-+  (void)len;
-+  return unsupported();
-+}
-+
-+int listen(int fd, int backlog) {
-+  (void)fd;
-+  (void)backlog;
-+  return unsupported();
-+}
-+
-+int setsockopt(int fd, int level, int optname, const void *optval,
-+               socklen_t optlen) {
-+  (void)fd;
-+  (void)level;
-+  (void)optname;
-+  (void)optval;
-+  (void)optlen;
-+  return unsupported();
-+}
 +
 +int getaddrinfo(const char *restrict host, const char *restrict serv,
 +                const struct addrinfo *restrict hint,
@@ -218,42 +150,6 @@ index 5cb5473..25dc127 100644
  extern _Thread_local int h_errno;
  #define h_errno h_errno
  #endif
-diff --git c/libc-top-half/musl/include/sys/socket.h i/libc-top-half/musl/include/sys/socket.h
-index cf26baa..f2b7d64 100644
---- c/libc-top-half/musl/include/sys/socket.h
-+++ i/libc-top-half/musl/include/sys/socket.h
-@@ -398,9 +398,7 @@ struct sockaddr_storage {
- #include <__struct_sockaddr_storage.h>
- #endif
- 
--#if (defined __wasilibc_unmodified_upstream) || !(defined __wasip1__)
- int socket (int, int, int);
--#endif
- 
- #ifdef __wasilibc_unmodified_upstream /* WASI has no socketpair */
- int socketpair (int, int, int, int [2]);
-@@ -408,11 +406,9 @@ int socketpair (int, int, int, int [2]);
- 
- int shutdown (int, int);
- 
--#if (defined __wasilibc_unmodified_upstream) || !(defined __wasip1__)
- int connect (int, const struct sockaddr *, socklen_t);
- int bind (int, const struct sockaddr *, socklen_t);
- int listen (int, int);
--#endif
- 
- int accept (int, struct sockaddr *__restrict, socklen_t *__restrict);
- int accept4(int, struct sockaddr *__restrict, socklen_t *__restrict, int);
-@@ -434,9 +430,7 @@ ssize_t recvmsg (int, struct msghdr *, int);
- #endif
- 
- int getsockopt (int, int, int, void *__restrict, socklen_t *__restrict);
--#if (defined __wasilibc_unmodified_upstream) || !(defined __wasip1__)
- int setsockopt (int, int, int, const void *, socklen_t);
--#endif
- 
- #ifdef __wasilibc_unmodified_upstream /* WASI has no sockatmark */
- int sockatmark (int);
 diff --git c/libc-top-half/musl/include/sys/time.h i/libc-top-half/musl/include/sys/time.h
 index 0f73655..3c2e51e 100644
 --- c/libc-top-half/musl/include/sys/time.h
@@ -278,15 +174,15 @@ diff --git c/libc-top-half/musl/include/unistd.h i/libc-top-half/musl/include/un
 index 7e8cc47..2d2068f 100644
 --- c/libc-top-half/musl/include/unistd.h
 +++ i/libc-top-half/musl/include/unistd.h
-@@ -122,9 +122,9 @@ int fchdir(int);
+@@ -122,10 +122,11 @@ int fchdir(int);
  int chdir(const char *);
  char *getcwd(char *, size_t);
  
 -#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
-+/* Declared for portable callers; WASI Preview 1 has no interval timers, so
-+   alarm() returns 0. See waffle_alarm.c. */
++/* Declared for Preview 1 where waffle_alarm.c returns 0 (no interval timers). */
++#if defined(__wasilibc_unmodified_upstream) || defined(__wasip1__)
  unsigned alarm(unsigned);
--#endif
+ #endif
  unsigned sleep(unsigned);
  #ifdef __wasilibc_unmodified_upstream /* WASI has no pause */
  int pause(void);

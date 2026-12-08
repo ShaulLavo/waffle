@@ -191,6 +191,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Git start_command-shaped E2E fork fixture linked with waffle-command-cwd.o, waffle-process.o, waffle-locks.o, and waffle-fork.o.",
   },
   {
+    id: "waffle-libc-sockets",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["libc-sockets"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/libc-sockets.c"],
+    note: "Compiled C POSIX sockets suite linked with waffle-command-cwd.o, waffle-process.o, and waffle-sockets.o.",
+  },
+  {
     id: "tar-libarchive-c",
     packageName: "tar",
     producer: "c-command",
@@ -246,6 +257,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     admissionProfile: "patched-libc-capped",
     reason:
       "Patched-libc control without waffle-process.o or waffle-locks.o: close-on-exec requests and advisory locks import neither runtime_proc nor runtime_fs and run on unmodified Wasmtime.",
+  },
+  {
+    id: "waffle-libc-sockets-stock-control",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["libc-sockets-stock", "libc-sockets-gc-unused"],
+    buildRoute: "packages/waffle/tests/fixtures/libc-sockets-stock.c",
+    status: "standalone-stock-wasi",
+    admissionProfile: "patched-libc-capped",
+    reason:
+      "Patched-libc socket stock and --gc-sections controls import zero runtime_net functions and run on unmodified Wasmtime.",
   },
   {
     id: "waffle-preview1-socket-guest",
@@ -960,6 +982,7 @@ function verifyRouteArtifact(
         filesystemAdapter: artifact.filesystemAdapter,
         commandCwd: "none",
         runtimeProc: route.admissionProfile === "patched-libc-signals" ? "signals" : "none",
+        runtimeNet: "none",
       });
       return;
     }

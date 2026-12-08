@@ -57,11 +57,15 @@ export interface WasiBuildOptions {
   readonly commandCwd?: boolean;
   /** Opt into Waffle's Phase 1 C fork-to-exec profile (`-D_WAFFLE_FORK_PROFILE`, `waffle-process.o`, `waffle-fork.o`). */
   readonly forkProfile?: boolean;
+  /** Link Waffle's opt-in POSIX sockets object (`waffle-sockets.o`) over `runtime_net`. */
+  readonly sockets?: boolean;
 }
 
 export type CommandCwdVerification = "shared" | "none";
 
 export type RuntimeProcVerification = "none" | "signals";
+
+export type RuntimeNetVerification = "none";
 
 export interface WasiGuestVerification {
   readonly sdk?: string;
@@ -89,6 +93,12 @@ export interface WasiGuestVerification {
    */
   readonly runtimeProc?: RuntimeProcVerification;
   /**
+   * Verify the guest's `runtime_net` imports in the final linked binary:
+   * - `"none"`: no `runtime_net` import at all, so stock-WASI controls stay free of Waffle's
+   *   opt-in socket surface.
+   */
+  readonly runtimeNet?: RuntimeNetVerification;
+  /**
    * Layer 3 verification for Waffle's opt-in C fork-to-exec profile:
    * - `"required"`: module imports `runtime_proc.fork_{begin,restore,exit}`, uses standard
    *   exnref exception handling (tag present, zero legacy EH opcodes), keeps `__stack_pointer`
@@ -112,6 +122,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/tty.patch",
   "patches/wasi-libc/posix-spawn-exec.patch",
   "patches/wasi-libc/fork-profile.patch",
+  "patches/wasi-libc/sockets.patch",
   "patches/wasi-libc/posix-net-timers.patch",
 ] as const;
 
@@ -161,11 +172,13 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
   const processObject = resolve(sysroot, "lib", wasiTarget, "waffle-process.o");
   const forkObject = resolve(sysroot, "lib", wasiTarget, "waffle-fork.o");
+  const socketsObject = resolve(sysroot, "lib", wasiTarget, "waffle-sockets.o");
   const cFlags: readonly string[] = options.forkProfile
     ? (wasiSjljCompileFlags as readonly string[]).concat("-D_WAFFLE_FORK_PROFILE")
     : wasiSjljCompileFlags;
   const cLinkFlags = (options.commandCwd ? [commandCwdObject] : [])
     .concat(options.forkProfile ? [processObject, forkObject] : [])
+    .concat(options.sockets ? [socketsObject] : [])
     .concat(wasiSjljLinkFlags);
   const rustflags = [
     "-C",
@@ -182,6 +195,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     "link-arg=-Wl,--max-memory=268435456",
   ]
     .concat(options.commandCwd ? ["-C", `link-arg=${commandCwdObject}`] : [])
+    .concat(options.sockets ? ["-C", `link-arg=${socketsObject}`] : [])
     .concat(wasiSjljLinkFlags.flatMap((flag) => ["-C", `link-arg=${flag}`]));
   return {
     sdk,
@@ -192,6 +206,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     commandCwdObject,
     processObject,
     forkObject,
+    socketsObject,
     cFlags,
     cLinkFlags,
     rustflags,
@@ -206,6 +221,7 @@ const wasiSysrootOutputs = [
   "waffle-process.o",
   "waffle-locks.o",
   "waffle-fork.o",
+  "waffle-sockets.o",
 ] as const;
 
 function hasSysrootOutputs(sysroot: string): boolean {
@@ -926,6 +942,20 @@ function verifyNoLibcProfileImports(path: string, module: WebAssembly.Module) {
   }
 }
 
+function verifyRuntimeNet(
+  path: string,
+  module: WebAssembly.Module,
+  mode?: RuntimeNetVerification,
+) {
+  if (mode === undefined) return;
+  for (const entry of WebAssembly.Module.imports(module)) {
+    assert.ok(
+      entry.module !== "runtime_net",
+      `${path}: stock guest must not import runtime_net.${entry.name}; only waffle-sockets.o links Waffle's socket surface`,
+    );
+  }
+}
+
 function verifyRequiredImports(
   path: string,
   imports: readonly WebAssembly.ModuleImportDescriptor[],
@@ -1019,6 +1049,7 @@ export function verifyStandaloneWasiModule(path: string, options: StandaloneWasi
     `${path}: standalone stock-WASI artifact must not link shared __wasilibc_set_initial_cwd`,
   );
   verifyNoLibcProfileImports(path, module);
+  verifyRuntimeNet(path, module, "none");
   if (options.allowDirectAbiProbe) {
     assert.notEqual(
       cwdImportIndex,
@@ -1063,6 +1094,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const commandAbort = options.commandCwd === "shared" && names.has("abort");
   const runtimeProc = options.runtimeProc ?? (commandAbort ? "signals" : undefined);
   verifyRuntimeProc(path, module, names, runtimeProc);
+  verifyRuntimeNet(path, module, options.runtimeNet);
   verifyForkProfile(path, bytes, module, options.forkProfile);
   verifyCappedMemory(path, bytes);
   const cwdSummary = commandCwdSummary(options.commandCwd);

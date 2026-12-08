@@ -223,6 +223,25 @@ test("inventory stock route admits the actual VFS benchmark guest and rejects ru
         ]),
       /blocked source draft cannot admit a linked Wasm artifact/,
     );
+
+    // Stock patched-libc-* inventory routes must also reject runtime_net imports.
+    const netImport = [1].concat(encodeText("runtime_net"), encodeText("socket"), [0, 0]);
+    const memorySection = [5, 5, 1, 1, 1, 0x80, 0x20];
+    const forgedNet = Uint8Array.from(
+      [0, 97, 115, 109, 1, 0, 0, 0]
+        .concat([1, 4, 1, 0x60, 0, 0])
+        .concat([2, netImport.length], netImport)
+        .concat(memorySection),
+    );
+    const forgedNetPath = resolve(root, "forged-net.wasm");
+    writeFileSync(forgedNetPath, forgedNet);
+    assert.throws(
+      () =>
+        verifyLinkedInventoryArtifacts([
+          { routeId: "waffle-libc-sockets-stock-control", wasmPath: forgedNetPath },
+        ]),
+      /must not import runtime_net\.socket;/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
