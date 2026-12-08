@@ -5,6 +5,7 @@ import { dirname, resolve, sep } from "node:path";
 
 export const stagedProgramFamilies = [
   "tar",
+  "git-wasi",
   "ripgrep",
   "diffutils",
   "jq",

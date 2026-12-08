@@ -8,6 +8,13 @@ import { ADDED_SCENARIOS, LOCAL_SCENARIOS } from "./scenarios.ts";
 
 const stagedGitWasm = resolve(gitWasiPackageRoot, "dist/git.wasm");
 const artifactsReady = existsSync(stagedGitWasm) && existsSync(nativeGitBinary);
+const requireArtifacts = Boolean(process.env.GIT_WASI_CHECK_ARTIFACTS);
+
+if (requireArtifacts && !artifactsReady) {
+  throw new Error(
+    `GIT_WASI_CHECK_ARTIFACTS is set but git-wasi artifacts are missing (staged=${existsSync(stagedGitWasm)}, native=${existsSync(nativeGitBinary)})`,
+  );
+}
 
 const SCENARIO_TIMEOUT_MS = 120_000;
 
@@ -29,7 +36,7 @@ describe.skipIf(!artifactsReady)("unmodified Git 2.56.0 local S3 verification", 
     expect(new Set(ADDED_SCENARIOS.map((s) => s.name)).size).toBe(4);
   });
 
-  describe("50 named local scenarios (foreground auto-maintenance with trace2 launch assertion)", () => {
+  describe("50 named local scenarios (foreground auto-maintenance with trace2 verification)", () => {
     let totalMaintenanceLaunches = 0;
 
     for (const scenario of LOCAL_SCENARIOS) {
@@ -47,7 +54,7 @@ describe.skipIf(!artifactsReady)("unmodified Git 2.56.0 local S3 verification", 
       );
     }
 
-    test("foreground auto-maintenance actually launched maintenance children across the suite", () => {
+    test("foreground auto-maintenance verified completed maintenance child processes across the suite", () => {
       expect(totalMaintenanceLaunches).toBeGreaterThan(0);
     });
   });
@@ -64,12 +71,24 @@ describe.skipIf(!artifactsReady)("unmodified Git 2.56.0 local S3 verification", 
     }
   });
 
-  describe("4 added S3 scenarios", () => {
+  describe("4 added S3 scenarios (foreground auto-maintenance)", () => {
     for (const scenario of ADDED_SCENARIOS) {
       test(
         scenario.name,
         async () => {
           await verifyScenarioAgainstOracle(scenario, fixtures, MaintenanceMode.FOREGROUND);
+        },
+        SCENARIO_TIMEOUT_MS,
+      );
+    }
+  });
+
+  describe("4 added S3 scenarios (maintenance.auto=false)", () => {
+    for (const scenario of ADDED_SCENARIOS) {
+      test(
+        scenario.name,
+        async () => {
+          await verifyScenarioAgainstOracle(scenario, fixtures, MaintenanceMode.DISABLED);
         },
         SCENARIO_TIMEOUT_MS,
       );

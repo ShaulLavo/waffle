@@ -3,6 +3,20 @@
 // plus the 4 added S3 scenarios.
 import { FixtureName, type FixtureId } from "./fixtures.ts";
 
+export interface NativePathField {
+  readonly stream: "stdout" | "stderr";
+  readonly before: string;
+  readonly virtualPath: string;
+  readonly after: string;
+  readonly base?: "root" | "nativeBin";
+}
+
+export interface RequiredTrace2Child {
+  readonly argv: readonly string[];
+  readonly cmdName: string;
+  readonly requireNoShell?: boolean;
+}
+
 export type ScenarioStep =
   | {
       readonly kind: "git";
@@ -11,7 +25,11 @@ export type ScenarioStep =
       readonly clearEnv?: readonly string[];
       readonly pty?: boolean;
       readonly markerFile?: string;
-      readonly requireTrace2Child?: string;
+      readonly requireTrace2Child?: RequiredTrace2Child;
+      readonly nativePathFields?: readonly NativePathField[];
+      readonly expectExit?: number;
+      readonly expectStdoutPrefix?: string;
+      readonly expectStderrExact?: string;
     }
   | { readonly kind: "write"; readonly path: string; readonly text: string }
   | { readonly kind: "remove"; readonly path: string }
@@ -27,7 +45,6 @@ export interface GitScenario {
 const g = (...args: string[]): ScenarioStep => ({ kind: "git", args });
 const w = (path: string, text: string): ScenarioStep => ({ kind: "write", path, text });
 const rm = (path: string): ScenarioStep => ({ kind: "remove", path });
-const md = (path: string): ScenarioStep => ({ kind: "mkdir", path });
 
 const base: readonly ScenarioStep[] = [
   g("init", "-q", "-b", "main"),
@@ -56,7 +73,25 @@ const conflict: readonly ScenarioStep[] = base.concat([
 ]);
 
 export const LOCAL_SCENARIOS: readonly GitScenario[] = [
-  { name: "init-status", area: "status", steps: [g("init", "-b", "main"), g("status")] },
+  {
+    name: "init-status",
+    area: "status",
+    steps: [
+      {
+        kind: "git",
+        args: ["init", "-b", "main"],
+        nativePathFields: [
+          {
+            stream: "stdout",
+            before: "Initialized empty Git repository in ",
+            virtualPath: "/repo/.git/",
+            after: "\n",
+          },
+        ],
+      },
+      g("status"),
+    ],
+  },
   {
     name: "status-untracked",
     area: "status",
@@ -468,7 +503,11 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
     steps: base.concat([
       g("hash-object", "-w", "a.txt"),
       g("write-tree"),
-      g("rev-parse", "HEAD", "HEAD^{tree}", "--git-dir", "--show-toplevel"),
+      {
+        kind: "git",
+        args: ["rev-parse", "HEAD", "HEAD^{tree}", "--git-dir", "--show-toplevel"],
+        nativePathFields: [{ stream: "stdout", before: ".git\n", virtualPath: "/repo", after: "\n" }],
+      },
       g("count-objects", "-v"),
       g("fsck", "--full"),
       g("cat-file", "--batch-check", "--batch-all-objects"),
@@ -501,7 +540,13 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
     steps: withBranch.concat([
       g("format-patch", "-1", "topic", "--stdout"),
       g("diff", "main", "topic", "--binary"),
-      g("format-patch", "-1", "topic", "-o", "/p"),
+      {
+        kind: "git",
+        args: ["format-patch", "-1", "topic", "-o", "/p"],
+        nativePathFields: [
+          { stream: "stdout", before: "", virtualPath: "/p/0001-topic-edit.patch", after: "\n" },
+        ],
+      },
       g("am", "/p/0001-topic-edit.patch"),
       g("log", "--oneline", "-2"),
     ]),
@@ -521,7 +566,14 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
     area: "worktree",
     steps: withBranch.concat([
       g("worktree", "add", "-q", "/wt", "topic"),
-      g("worktree", "list"),
+      {
+        kind: "git",
+        args: ["worktree", "list"],
+        nativePathFields: [
+          { stream: "stdout", before: "", virtualPath: "/repo", after: " " },
+          { stream: "stdout", before: "\n", virtualPath: "/wt", after: " " },
+        ],
+      },
       g("-C", "/wt", "status", "-s"),
     ]),
   },
@@ -539,7 +591,19 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
   {
     name: "pack-objects-direct",
     area: "maintenance",
-    steps: withBranch.concat([g("pack-objects", "--all", "--revs", "/tmp/pk", "--stdout")]),
+    steps: withBranch.concat([
+      {
+        kind: "git",
+        args: ["pack-objects", "-q", "--all", "--revs", "--stdout"],
+        expectExit: 0,
+        expectStdoutPrefix: "PACK\x00\x00\x00\x02",
+      },
+      {
+        kind: "git",
+        args: ["pack-objects", "-q", "--all", "--revs", "/pk"],
+        expectExit: 0,
+      },
+    ]),
   },
   {
     name: "archive-bundle",
@@ -547,7 +611,13 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
     steps: withBranch.concat([
       g("archive", "--format=tar", "-o", "/a.tar", "HEAD"),
       g("bundle", "create", "/b.bundle", "--all"),
-      g("bundle", "verify", "/b.bundle"),
+      {
+        kind: "git",
+        args: ["bundle", "verify", "/b.bundle"],
+        nativePathFields: [
+          { stream: "stderr", before: "", virtualPath: "/b.bundle", after: " is okay\n" },
+        ],
+      },
     ]),
   },
 ];
@@ -565,16 +635,36 @@ export const ADDED_SCENARIOS: readonly GitScenario[] = [
     name: "git-cmd-self-exec",
     area: "s3-added",
     steps: base.concat([
-      g("config", "alias.selfrev", "rev-parse --short HEAD"),
-      { kind: "git", args: ["selfrev"], requireTrace2Child: "git" },
+      {
+        kind: "git",
+        args: ["fsck", "--full"],
+        expectExit: 0,
+        requireTrace2Child: {
+          argv: ["git", "refs", "verify"],
+          cmdName: "refs",
+          requireNoShell: true,
+        },
+      },
     ]),
   },
   {
     name: "successor-command-cwd",
     area: "s3-added",
-    steps: base.concat([
-      md("sub/deep"),
-      g("-C", "/repo/sub/deep", "-c", `alias.where=!${FixtureName.CWD_SUCCESSOR}`, "where"),
+    steps: withBranch.concat([
+      {
+        kind: "install-hook",
+        path: ".git/hooks/post-checkout",
+        fixture: FixtureName.CWD_SUCCESSOR,
+      },
+      {
+        kind: "git",
+        args: ["worktree", "add", "-q", "/wt-child", "topic"],
+        expectExit: 0,
+        expectStderrExact: "cwd=/wt-child\n",
+        nativePathFields: [
+          { stream: "stderr", before: "cwd=", virtualPath: "/wt-child", after: "\n" },
+        ],
+      },
     ]),
   },
   {
@@ -582,7 +672,19 @@ export const ADDED_SCENARIOS: readonly GitScenario[] = [
     area: "s3-added",
     steps: base.concat([
       w("a.txt", "changed\n"),
-      g("-c", `diff.external=/usr/bin/${FixtureName.NOEXEC}`, "diff"),
+      {
+        kind: "git",
+        args: ["-c", `diff.external=/usr/bin/${FixtureName.NOEXEC}`, "diff"],
+        nativePathFields: [
+          {
+            stream: "stderr",
+            before: "cannot exec '",
+            virtualPath: `/usr/bin/${FixtureName.NOEXEC}`,
+            after: "': ",
+            base: "nativeBin",
+          },
+        ],
+      },
     ]),
   },
 ];

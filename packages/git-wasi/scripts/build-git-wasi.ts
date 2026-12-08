@@ -116,9 +116,9 @@ async function downloadVerified(
   return bytes;
 }
 
-function checkExtractedLicenses(): void {
+function checkExtractedLicenses(gitDir = gitUpstreamDir, zlibDir = zlibUpstreamDir): void {
   assert.equal(
-    sha256Hex(readFileSync(resolve(gitUpstreamDir, "COPYING"))),
+    sha256Hex(readFileSync(resolve(gitDir, "COPYING"))),
     lock.upstream.git.licenseSha256,
     "Git COPYING checksum mismatch",
   );
@@ -128,7 +128,7 @@ function checkExtractedLicenses(): void {
     "Tracked LICENSE.git checksum mismatch",
   );
   assert.equal(
-    sha256Hex(readFileSync(resolve(zlibUpstreamDir, "LICENSE"))),
+    sha256Hex(readFileSync(resolve(zlibDir, "LICENSE"))),
     lock.upstream.zlib.licenseSha256,
     "zlib LICENSE checksum mismatch",
   );
@@ -139,18 +139,24 @@ function checkExtractedLicenses(): void {
   );
 }
 
+function verifyPublishedSources(sourcesRoot: string, identity: string): void {
+  const receiptPath = resolve(sourcesRoot, ".waffle-source");
+  const gitDir = resolve(sourcesRoot, "git");
+  const zlibDir = resolve(sourcesRoot, "zlib");
+  assert.equal(readFileSync(receiptPath, "utf8"), identity, "git-wasi source receipt mismatch");
+  assert.ok(existsSync(gitDir), "Missing prepared Git source directory");
+  assert.ok(existsSync(zlibDir), "Missing prepared zlib source directory");
+  checkExtractedLicenses(gitDir, zlibDir);
+}
+
 export async function prepareGitSources(): Promise<void> {
   const identity = gitSourceIdentity();
   const receiptPath = resolve(gitSourcesRoot, ".waffle-source");
   if (existsSync(receiptPath)) {
-    assert.equal(readFileSync(receiptPath, "utf8"), identity, "git-wasi source receipt mismatch");
-    assert.ok(existsSync(gitUpstreamDir), "Missing prepared Git source directory");
-    assert.ok(existsSync(zlibUpstreamDir), "Missing prepared zlib source directory");
-    checkExtractedLicenses();
+    verifyPublishedSources(gitSourcesRoot, identity);
     return;
   }
-  assert.ok(!existsSync(gitUpstreamDir), `Unverified directory present: ${gitUpstreamDir}`);
-  assert.ok(!existsSync(zlibUpstreamDir), `Unverified directory present: ${zlibUpstreamDir}`);
+  assert.ok(!existsSync(gitSourcesRoot), `Unverified source directory present: ${gitSourcesRoot}`);
 
   const [gitBytes, zlibBytes] = await Promise.all([
     downloadVerified(
@@ -167,8 +173,10 @@ export async function prepareGitSources(): Promise<void> {
     ),
   ]);
 
-  mkdirSync(gitSourcesRoot, { recursive: true });
-  const stage = mkdtempSync(resolve(gitSourcesRoot, ".stage-"));
+  const sourcesParent = dirname(gitSourcesRoot);
+  mkdirSync(sourcesParent, { recursive: true });
+  const stage = mkdtempSync(resolve(sourcesParent, ".stage-"));
+  let published = false;
   try {
     const gitTarball = resolve(stage, "git.tar.xz");
     const zlibTarball = resolve(stage, "zlib.tar.gz");
@@ -180,12 +188,15 @@ export async function prepareGitSources(): Promise<void> {
     mkdirSync(zlibStage);
     executeBounded("tar", ["-xJf", gitTarball, "--strip-components=1", "-C", gitStage], stage);
     executeBounded("tar", ["-xzf", zlibTarball, "--strip-components=1", "-C", zlibStage], stage);
-    renameSync(gitStage, gitUpstreamDir);
-    renameSync(zlibStage, zlibUpstreamDir);
-    checkExtractedLicenses();
-    writeFileSync(receiptPath, identity);
+    rmSync(gitTarball, { force: true });
+    rmSync(zlibTarball, { force: true });
+    checkExtractedLicenses(gitStage, zlibStage);
+    writeFileSync(resolve(stage, ".waffle-source"), identity);
+    // Publish the validated git/, zlib/, and receipt atomically as one directory rename.
+    renameSync(stage, gitSourcesRoot);
+    published = true;
   } finally {
-    rmSync(stage, { recursive: true, force: true });
+    if (!published) rmSync(stage, { recursive: true, force: true });
   }
 }
 
@@ -349,7 +360,14 @@ export async function buildNativeOracle(): Promise<string> {
     const built = resolve(gitWork, "git");
     assert.ok(existsSync(built), `Native Git binary missing: ${built}`);
     mkdirSync(dirname(nativeGitBinary), { recursive: true });
-    copyFileSync(built, nativeGitBinary);
+    const stagedNative = `${nativeGitBinary}.tmp-${process.pid}`;
+    try {
+      copyFileSync(built, stagedNative);
+      renameSync(stagedNative, nativeGitBinary);
+    } catch (error) {
+      rmSync(stagedNative, { force: true });
+      throw error;
+    }
     writeFileSync(
       `${nativeGitBinary}.json`,
       JSON.stringify(

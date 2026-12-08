@@ -55,6 +55,36 @@ function scratchParent(): string {
   );
 }
 
+function compileTestFixture(
+  spec: FixtureSpec,
+  config: ReturnType<typeof wasiBuildConfiguration>,
+  wasmDir: string,
+  nativeBinDir: string,
+): { readonly wasmUrl: URL; readonly nativePath: string } {
+  const sourcePath = resolve(fixturesSourceDir, spec.source);
+  const wasmOut = resolve(wasmDir, `${spec.id}.wasm`);
+  const nativeOut = resolve(nativeBinDir, spec.id);
+
+  const wasmArgs = [
+    `--target=${wasiTarget}`,
+    `--sysroot=${config.sysroot}`,
+    "-O2",
+    "-Wl,--max-memory=268435456",
+    sourcePath,
+    "-o",
+    wasmOut,
+  ].concat(config.cFlags, config.cLinkFlags);
+  execFileSync(config.linker, wasmArgs, { stdio: "inherit" });
+
+  if (spec.id === FixtureName.CWD_SUCCESSOR) {
+    verifyWasiGuest(wasmOut, { sdk: config.sdk, commandCwd: "shared" });
+  }
+
+  execFileSync("cc", ["-O2", sourcePath, "-o", nativeOut], { stdio: "inherit" });
+  chmodSync(nativeOut, spec.executable ? 0o755 : 0o644);
+  return { wasmUrl: pathToFileURL(wasmOut), nativePath: nativeOut };
+}
+
 export function buildTestFixtures(): BuiltFixtures {
   const config = wasiBuildConfiguration(gitWasiRecipe, { commandCwd: true });
   const [sysrootCmd, sysrootArgs] = wasiSysrootCommand(gitWasiRecipe);
@@ -63,48 +93,33 @@ export function buildTestFixtures(): BuiltFixtures {
   const parent = scratchParent();
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(resolve(parent, "waffle-git-fixtures-"));
-  const wasmDir = resolve(root, "wasm");
-  const nativeBinDir = resolve(root, "native-bin");
-  mkdirSync(wasmDir, { recursive: true });
-  mkdirSync(nativeBinDir, { recursive: true });
+  const cleanup = () => {
+    rmSync(root, { recursive: true, force: true });
+  };
+  try {
+    const wasmDir = resolve(root, "wasm");
+    const nativeBinDir = resolve(root, "native-bin");
+    mkdirSync(wasmDir, { recursive: true });
+    mkdirSync(nativeBinDir, { recursive: true });
 
-  const wasmUrls = {} as Record<FixtureId, URL>;
-  const nativePaths = {} as Record<FixtureId, string>;
+    const wasmUrls = {} as Record<FixtureId, URL>;
+    const nativePaths = {} as Record<FixtureId, string>;
 
-  for (const spec of FIXTURE_SPECS) {
-    const sourcePath = resolve(fixturesSourceDir, spec.source);
-    const wasmOut = resolve(wasmDir, `${spec.id}.wasm`);
-    const nativeOut = resolve(nativeBinDir, spec.id);
-
-    const wasmArgs = [
-      `--target=${wasiTarget}`,
-      `--sysroot=${config.sysroot}`,
-      "-O2",
-      "-Wl,--max-memory=268435456",
-      sourcePath,
-      "-o",
-      wasmOut,
-    ].concat(config.cFlags, config.cLinkFlags);
-    execFileSync(config.linker, wasmArgs, { stdio: "inherit" });
-
-    if (spec.id === FixtureName.CWD_SUCCESSOR) {
-      verifyWasiGuest(wasmOut, { sdk: config.sdk, commandCwd: "shared" });
+    for (const spec of FIXTURE_SPECS) {
+      const compiled = compileTestFixture(spec, config, wasmDir, nativeBinDir);
+      wasmUrls[spec.id] = compiled.wasmUrl;
+      nativePaths[spec.id] = compiled.nativePath;
     }
 
-    execFileSync("cc", ["-O2", sourcePath, "-o", nativeOut], { stdio: "inherit" });
-    chmodSync(nativeOut, spec.executable ? 0o755 : 0o644);
-
-    wasmUrls[spec.id] = pathToFileURL(wasmOut);
-    nativePaths[spec.id] = nativeOut;
+    return {
+      root,
+      nativeBinDir,
+      wasmUrls,
+      nativePaths,
+      cleanup,
+    };
+  } catch (error) {
+    cleanup();
+    throw error;
   }
-
-  return {
-    root,
-    nativeBinDir,
-    wasmUrls,
-    nativePaths,
-    cleanup() {
-      rmSync(root, { recursive: true, force: true });
-    },
-  };
 }
