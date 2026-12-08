@@ -638,7 +638,6 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-sjlj.c")).toBe(true);
   expect(selected("libc", "packages/waffle/patches/wasi-libc/fork-profile.patch")).toBe(true);
   expect(selected("libc", "packages/waffle/patches/wasi-libc/posix-net-timers.patch")).toBe(true);
-  expect(selected("programs", "packages/git-wasi/scripts/build-git-wasi.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc.test.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc-tooling.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc-browser-runner.ts")).toBe(true);
@@ -1464,17 +1463,27 @@ test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-chec
   expect(String(programsSteps[gitWasiVerify]?.run)).toContain(
     "GIT_WASI_CHECK_ARTIFACTS=1 bun test packages/git-wasi/tests/git-local-wasi.test.ts",
   );
-  const gitWasiOnly = runCentralSelect({ P_GIT_WASI: "true" });
-  expect(gitWasiOnly.any_program).toBe("true");
-  expect(gitWasiOnly.git_wasi).toBe("true");
-  expect(gitWasiOnly.need_wasi_sdk).toBe("true");
-  expect(gitWasiOnly.need_wasi_libc).toBe("true");
-  expect(gitWasiOnly.need_optimizer).toBe("true");
-  expect(gitWasiOnly.need_rust_wasip1).toBe("false");
-  for (const path of [
+  const gitWasiPaths = [
     "packages/git-wasi/src/index.ts",
     "packages/git-wasi/scripts/build-git-wasi.ts",
     "packages/git-wasi/tests/harness.ts",
+    "packages/git-wasi/tests/fixtures/hook.c",
+  ];
+  for (const path of gitWasiPaths) {
+    const filterEnv: Record<string, string> = {};
+    for (const key of Object.keys(filters)) {
+      filterEnv[`P_${key.toUpperCase()}`] = String(selected(key, path));
+    }
+    const resolved = runCentralSelect(filterEnv);
+    expect(resolved.any_program, path).toBe("true");
+    expect(resolved.git_wasi, path).toBe("true");
+    expect(resolved.need_wasi_sdk, path).toBe("true");
+    expect(resolved.need_wasi_libc, path).toBe("true");
+    expect(resolved.need_optimizer, path).toBe("true");
+    expect(resolved.programs, path).toBe("false");
+    expect(resolved.need_rust_wasip1, path).toBe("false");
+  }
+  for (const path of [
     "packages/waffle/proc/abi.ts",
     "tools/program-fork-verifier.ts",
     "tools/wasi-command-startup-inventory.ts",
@@ -1482,6 +1491,13 @@ test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-chec
     expect(selected("git_wasi", path), path).toBe(true);
   }
   expect(selected("git_wasi", "packages/tar/src/index.ts")).toBe(false);
+  expect(
+    String(
+      JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")).scripts[
+        "programs:source"
+      ],
+    ),
+  ).not.toContain("packages/git-wasi");
 });
 
 test("leaf filters stay isolated from unrelated packages", () => {

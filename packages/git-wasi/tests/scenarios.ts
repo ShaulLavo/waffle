@@ -30,6 +30,7 @@ export type ScenarioStep =
       readonly expectExit?: number;
       readonly expectStdoutPrefix?: string;
       readonly expectStderrExact?: string;
+      readonly verifyPackPrefix?: string;
     }
   | { readonly kind: "write"; readonly path: string; readonly text: string }
   | { readonly kind: "remove"; readonly path: string }
@@ -481,10 +482,7 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
   {
     name: "rebase-interactive-exec",
     area: "sequencer",
-    steps: withBranch.concat([
-      g("switch", "-q", "topic"),
-      g("rebase", "--exec", "true", "main"),
-    ]),
+    steps: withBranch.concat([g("switch", "-q", "topic"), g("rebase", "--exec", "true", "main")]),
   },
   {
     name: "blame-grep-show",
@@ -506,7 +504,9 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
       {
         kind: "git",
         args: ["rev-parse", "HEAD", "HEAD^{tree}", "--git-dir", "--show-toplevel"],
-        nativePathFields: [{ stream: "stdout", before: ".git\n", virtualPath: "/repo", after: "\n" }],
+        nativePathFields: [
+          { stream: "stdout", before: ".git\n", virtualPath: "/repo", after: "\n" },
+        ],
       },
       g("count-objects", "-v"),
       g("fsck", "--full"),
@@ -602,6 +602,7 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
         kind: "git",
         args: ["pack-objects", "-q", "--all", "--revs", "/pk"],
         expectExit: 0,
+        verifyPackPrefix: "/pk",
       },
     ]),
   },
@@ -626,10 +627,7 @@ export const ADDED_SCENARIOS: readonly GitScenario[] = [
   {
     name: "missing-external-slash",
     area: "s3-added",
-    steps: base.concat([
-      w("a.txt", "changed\n"),
-      g("-c", "diff.external=/no/such/helper", "diff"),
-    ]),
+    steps: base.concat([w("a.txt", "changed\n"), g("-c", "diff.external=/no/such/helper", "diff")]),
   },
   {
     name: "git-cmd-self-exec",

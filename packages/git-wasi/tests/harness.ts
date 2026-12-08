@@ -44,10 +44,16 @@ export interface Trace2ChildProcess {
 export interface Trace2ChildLaunch {
   readonly parentSid: string;
   readonly childId: number;
+  readonly childPid: number | undefined;
   readonly useShell: boolean;
   readonly argv: readonly string[];
   readonly childExitCode: number | undefined;
   readonly childProcess: Trace2ChildProcess | undefined;
+}
+
+export interface PackFiles {
+  readonly pack: Buffer;
+  readonly idx: Buffer;
 }
 
 export interface StepOutcome {
@@ -56,6 +62,7 @@ export interface StepOutcome {
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly markerBytes?: Buffer;
+  readonly packFiles?: PackFiles;
   readonly expectedCountObjectsSizeKiB?: number;
   readonly trace2Launches: readonly Trace2ChildLaunch[];
 }
@@ -83,7 +90,11 @@ const FILE_MODE = 0o644;
 const EXEC_MODE = 0o755;
 const NEWLINE_BYTE = 0x0a;
 const PAGER_ACTIVE_HEADER = Buffer.from("PAGER-ACTIVE\n");
+const PACK_HEADER_V2 = Buffer.from("PACK\x00\x00\x00\x02", "latin1");
+const PACK_IDX_HEADER_V2 = Buffer.from([0xff, 0x74, 0x4f, 0x63, 0x00, 0x00, 0x00, 0x02]);
 const COUNT_OBJECTS_SIZE_PREFIX = Buffer.from("size: ");
+const OUTER_PTY_TIMEOUT_SLACK_MS = 10_000;
+const HEX_RADIX = 16;
 
 const ExitKind = {
   EXITED: "exited",
@@ -164,10 +175,16 @@ interface RawTrace2Event {
   readonly event?: unknown;
   readonly sid?: unknown;
   readonly child_id?: unknown;
+  readonly pid?: unknown;
   readonly use_shell?: unknown;
   readonly argv?: unknown;
   readonly name?: unknown;
   readonly code?: unknown;
+}
+
+interface RawChildExit {
+  readonly code: number;
+  readonly pid: number;
 }
 
 interface MutableProcessTrace {
@@ -198,6 +215,13 @@ function isDirectChildSid(parentSid: string, candidateSid: string): boolean {
   return !candidateSid.slice(prefix.length).includes("/");
 }
 
+function parseSidPid(sid: string): number | undefined {
+  const leaf = sid.slice(sid.lastIndexOf("/") + 1);
+  const match = /-P([0-9a-fA-F]+)$/.exec(leaf);
+  if (!match) return undefined;
+  return Number.parseInt(match[1]!, HEX_RADIX);
+}
+
 function getOrCreateProcessTrace(
   map: Map<string, MutableProcessTrace>,
   sid: string,
@@ -218,7 +242,7 @@ function recordTrace2Event(
   event: RawTrace2Event,
   processes: Map<string, MutableProcessTrace>,
   starts: RawChildStart[],
-  exits: Map<string, number>,
+  exits: Map<string, RawChildExit>,
 ): void {
   if (typeof event.sid !== "string") return;
   if (event.event === Trace2EventKind.START && Array.isArray(event.argv)) {
@@ -249,35 +273,37 @@ function recordTrace2Event(
   if (
     event.event === Trace2EventKind.CHILD_EXIT &&
     typeof event.child_id === "number" &&
-    typeof event.code === "number"
+    typeof event.code === "number" &&
+    typeof event.pid === "number"
   ) {
-    exits.set(`${event.sid}:${event.child_id}`, event.code);
+    exits.set(`${event.sid}:${event.child_id}`, { code: event.code, pid: event.pid });
   }
 }
 
 function matchDirectChildProcess(
   start: RawChildStart,
+  exit: RawChildExit | undefined,
   processes: readonly MutableProcessTrace[],
   consumedSids: Set<string>,
 ): Trace2ChildProcess | undefined {
   // Only git child processes emit GIT_TRACE2_EVENT entries; non-git hooks/helpers must not claim them.
   const firstArg = start.argv[0];
   if (!firstArg || (firstArg !== "git" && basename(firstArg) !== "git")) return undefined;
-  const expectedTail = start.argv.slice(1);
+  if (!exit || exit.pid <= 0) return undefined;
   for (const candidate of processes) {
     if (consumedSids.has(candidate.sid)) continue;
     if (!isDirectChildSid(start.parentSid, candidate.sid)) continue;
-    if (!stringArraysEqual(candidate.startArgv.slice(1), expectedTail)) continue;
+    if (parseSidPid(candidate.sid) !== exit.pid) continue;
     consumedSids.add(candidate.sid);
     return candidate;
   }
   return undefined;
 }
 
-function parseTrace2Launches(jsonl: string): Trace2ChildLaunch[] {
+export function parseTrace2Launches(jsonl: string): Trace2ChildLaunch[] {
   const processes = new Map<string, MutableProcessTrace>();
   const starts: RawChildStart[] = [];
-  const exits = new Map<string, number>();
+  const exits = new Map<string, RawChildExit>();
 
   for (const line of jsonl.split("\n")) {
     const trimmed = line.trim();
@@ -287,14 +313,18 @@ function parseTrace2Launches(jsonl: string): Trace2ChildLaunch[] {
 
   const processList = Array.from(processes.values());
   const consumedSids = new Set<string>();
-  return starts.map((start) => ({
-    parentSid: start.parentSid,
-    childId: start.childId,
-    useShell: start.useShell,
-    argv: start.argv,
-    childExitCode: exits.get(`${start.parentSid}:${start.childId}`),
-    childProcess: matchDirectChildProcess(start, processList, consumedSids),
-  }));
+  return starts.map((start) => {
+    const exit = exits.get(`${start.parentSid}:${start.childId}`);
+    return {
+      parentSid: start.parentSid,
+      childId: start.childId,
+      childPid: exit?.pid,
+      useShell: start.useShell,
+      argv: start.argv,
+      childExitCode: exit?.code,
+      childProcess: matchDirectChildProcess(start, exit, processList, consumedSids),
+    };
+  });
 }
 
 function isForegroundMaintenanceArgv(argv: readonly string[]): boolean {
@@ -322,7 +352,11 @@ function countVerifiedMaintenanceLaunches(
       isForegroundMaintenanceArgv(launch.argv),
       `${label} [${side}]: unexpected maintenance child argv ${JSON.stringify(launch.argv)}`,
     );
-    assert.equal(launch.useShell, false, `${label} [${side}]: maintenance child must not use shell`);
+    assert.equal(
+      launch.useShell,
+      false,
+      `${label} [${side}]: maintenance child must not use shell`,
+    );
     assert.equal(
       launch.childExitCode,
       0,
@@ -330,7 +364,11 @@ function countVerifiedMaintenanceLaunches(
     );
     assert.ok(
       launch.childProcess !== undefined,
-      `${label} [${side}]: maintenance child_start had no correlated child process trace2 events`,
+      `${label} [${side}]: maintenance child_start had no PID-correlated child process trace2 events (pid=${String(launch.childPid)})`,
+    );
+    assert.ok(
+      stringArraysEqual(launch.childProcess.startArgv.slice(1), launch.argv.slice(1)),
+      `${label} [${side}]: maintenance child start argv mismatch (${JSON.stringify(launch.childProcess.startArgv)} vs ${JSON.stringify(launch.argv)})`,
     );
     assert.equal(
       launch.childProcess.cmdName,
@@ -360,6 +398,7 @@ function assertRequiredTrace2Child(
       (!requireNoShell || launch.useShell === false) &&
       launch.childExitCode === 0 &&
       launch.childProcess !== undefined &&
+      stringArraysEqual(launch.childProcess.startArgv.slice(1), launch.argv.slice(1)) &&
       launch.childProcess.cmdName === spec.cmdName &&
       launch.childProcess.exitCode === 0,
   );
@@ -423,9 +462,7 @@ function makeFixturePackage(fixtures: BuiltFixtures) {
   });
 }
 
-async function readTerminalToEnd(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-): Promise<Buffer> {
+async function readTerminalToEnd(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (;;) {
@@ -457,6 +494,14 @@ async function runWafflePtyStep(
   const terminal = runtime.openTerminal({ cols: PTY_COLS, rows: PTY_ROWS });
   const reader = terminal.output.getReader();
   const outputPromise = readTerminalToEnd(reader);
+  void outputPromise.catch(() => undefined);
+  const outputFailure = outputPromise.then(
+    () => new Promise<never>(() => {}),
+    (error: unknown) => {
+      throw error;
+    },
+  );
+  void outputFailure.catch(() => undefined);
   let proc: ReturnType<Runtime["spawn"]> | undefined;
   let settled = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -469,16 +514,16 @@ async function runWafflePtyStep(
     });
     const timeoutError = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        reject(new Error(`Waffle PTY step timed out after ${STEP_TIMEOUT_MS}ms: git ${args.join(" ")}`));
+        reject(
+          new Error(`Waffle PTY step timed out after ${STEP_TIMEOUT_MS}ms: git ${args.join(" ")}`),
+        );
       }, STEP_TIMEOUT_MS + 5_000);
     });
-    const run = await Promise.race([proc.result, timeoutError]);
+    const run = await Promise.race([proc.result, timeoutError, outputFailure]);
     settled = true;
     clearTimeout(timer);
     if (run.stopRequested) {
-      throw new Error(
-        `Waffle PTY step stopped (${run.stopRequested}): git ${args.join(" ")}`,
-      );
+      throw new Error(`Waffle PTY step stopped (${run.stopRequested}): git ${args.join(" ")}`);
     }
     terminal.close();
     const rawOutput = await outputPromise;
@@ -521,6 +566,46 @@ async function applyWaffleFsStep(
   await runtime.programs.onDemand(hookPkg);
 }
 
+function parsePackHash(stdout: Buffer, label: string): string {
+  const hash = stdout.toString("utf8").trim();
+  assert.match(
+    hash,
+    /^[0-9a-f]{40}$/,
+    `${label}: expected 40-hex pack hash, got ${JSON.stringify(hash)}`,
+  );
+  return hash;
+}
+
+async function readWafflePackFiles(
+  runtime: Runtime,
+  prefix: string,
+  stdout: Buffer,
+  label: string,
+): Promise<PackFiles> {
+  const hash = parsePackHash(stdout, label);
+  const packPath = `${prefix}-${hash}.pack`;
+  const idxPath = `${prefix}-${hash}.idx`;
+  const pack = await readOptionalWaffleBytes(runtime, packPath);
+  const idx = await readOptionalWaffleBytes(runtime, idxPath);
+  assert.ok(pack !== undefined, `${label}: waffle packfile missing at ${packPath}`);
+  assert.ok(idx !== undefined, `${label}: waffle pack index missing at ${idxPath}`);
+  return { pack, idx };
+}
+
+function readNativePackFiles(
+  root: string,
+  prefix: string,
+  stdout: Buffer,
+  label: string,
+): PackFiles {
+  const hash = parsePackHash(stdout, label);
+  const packPath = `${root}${prefix}-${hash}.pack`;
+  const idxPath = `${root}${prefix}-${hash}.idx`;
+  assert.ok(existsSync(packPath), `${label}: native packfile missing at ${packPath}`);
+  assert.ok(existsSync(idxPath), `${label}: native pack index missing at ${idxPath}`);
+  return { pack: readFileSync(packPath), idx: readFileSync(idxPath) };
+}
+
 async function runWaffleGitStep(
   runtime: Runtime,
   step: GitStep,
@@ -549,9 +634,7 @@ async function runWaffleGitStep(
       stderr: { limitBytes: STDIO_LIMIT_BYTES },
     });
     if (run.stopRequested) {
-      throw new Error(
-        `Waffle git step stopped (${run.stopRequested}): git ${step.args.join(" ")}`,
-      );
+      throw new Error(`Waffle git step stopped (${run.stopRequested}): git ${step.args.join(" ")}`);
     }
     assert.equal(
       run.stdout.truncated,
@@ -575,6 +658,14 @@ async function runWaffleGitStep(
   const markerBytes = step.markerFile
     ? await readOptionalWaffleBytes(runtime, step.markerFile)
     : undefined;
+  const packFiles = step.verifyPackPrefix
+    ? await readWafflePackFiles(
+        runtime,
+        step.verifyPackPrefix,
+        output.stdout,
+        `waffle git ${step.args.join(" ")}`,
+      )
+    : undefined;
   const expectedCountObjectsSizeKiB = isCountObjectsStep(step.args)
     ? await computeWaffleLooseSizeKiB(runtime)
     : undefined;
@@ -585,6 +676,7 @@ async function runWaffleGitStep(
     stdout: output.stdout,
     stderr: output.stderr,
     markerBytes,
+    packFiles,
     expectedCountObjectsSizeKiB,
     trace2Launches,
   };
@@ -620,50 +712,115 @@ async function runWaffleScenario(
 }
 
 const NATIVE_PTY_PYTHON = `
-import fcntl, os, pty, select, struct, subprocess, sys, termios
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 
 cols = int(sys.argv[1])
 rows = int(sys.argv[2])
 cwd = sys.argv[3]
-cmd = sys.argv[4:]
+timeout_s = int(sys.argv[4]) / 1000.0
+max_bytes = int(sys.argv[5])
+cmd = sys.argv[6:]
+
+def retire_group(pgid, proc):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
 
 master, slave = pty.openpty()
 attrs = termios.tcgetattr(slave)
 attrs[1] |= termios.OPOST | termios.ONLCR
 termios.tcsetattr(slave, termios.TCSANOW, attrs)
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, cwd=cwd, close_fds=True)
+proc = subprocess.Popen(
+    cmd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    cwd=cwd,
+    close_fds=True,
+    start_new_session=True,
+)
 os.close(slave)
+pgid = proc.pid
 
 chunks = []
-while True:
-    r, _, _ = select.select([master], [], [], 0.2)
-    if r:
-        try:
-            data = os.read(master, 65536)
-        except OSError:
-            break
-        if not data:
-            break
-        chunks.append(data)
-    elif proc.poll() is not None:
-        try:
-            while True:
-                r2, _, _ = select.select([master], [], [], 0.05)
-                if not r2:
-                    break
-                data = os.read(master, 65536)
-                if not data:
-                    break
-                chunks.append(data)
-        except OSError:
-            pass
-        break
+total = 0
+deadline = time.monotonic() + timeout_s
+failure = None
 
-os.close(master)
-rc = proc.wait()
+def append_chunk(data):
+    global total, failure
+    total += len(data)
+    if total > max_bytes:
+        failure = f"native PTY output exceeded {max_bytes} bytes"
+        return False
+    chunks.append(data)
+    return True
+
+try:
+    while failure is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            failure = f"native PTY step timed out after {int(timeout_s * 1000)}ms"
+            break
+        r, _, _ = select.select([master], [], [], min(0.2, remaining))
+        if r:
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data or not append_chunk(data):
+                break
+        elif proc.poll() is not None:
+            try:
+                while failure is None:
+                    drain_left = deadline - time.monotonic()
+                    if drain_left <= 0:
+                        failure = f"native PTY drain timed out after {int(timeout_s * 1000)}ms"
+                        break
+                    r2, _, _ = select.select([master], [], [], min(0.05, drain_left))
+                    if not r2:
+                        break
+                    data = os.read(master, 65536)
+                    if not data or not append_chunk(data):
+                        break
+            except OSError:
+                pass
+            break
+    if failure is not None:
+        retire_group(pgid, proc)
+        sys.stderr.write(failure + "\\n")
+        sys.exit(1)
+    rc = proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+except subprocess.TimeoutExpired:
+    retire_group(pgid, proc)
+    sys.stderr.write(f"native PTY wait timed out after {int(timeout_s * 1000)}ms\\n")
+    sys.exit(1)
+finally:
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    if proc.poll() is None:
+        retire_group(pgid, proc)
+
+if rc < 0:
+    sys.stderr.write(f"native PTY git killed by signal {-rc}\\n")
+    sys.exit(1)
+
 sys.stdout.buffer.write(b"".join(chunks))
-sys.exit(rc if rc >= 0 else 128 - rc)
+sys.exit(rc)
 `;
 
 function assertNativeSpawnSucceeded(
@@ -691,23 +848,28 @@ function runNativePtyStep(
 ): RawStepOutput {
   const run = spawnSync(
     "python3",
-    ["-c", NATIVE_PTY_PYTHON, String(PTY_COLS), String(PTY_ROWS), cwd, nativeGitBinary].concat(
-      args,
-    ),
+    [
+      "-c",
+      NATIVE_PTY_PYTHON,
+      String(PTY_COLS),
+      String(PTY_ROWS),
+      cwd,
+      String(STEP_TIMEOUT_MS),
+      String(STDIO_LIMIT_BYTES),
+      nativeGitBinary,
+    ].concat(args),
     {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: STDIO_LIMIT_BYTES,
-      timeout: STEP_TIMEOUT_MS,
+      timeout: STEP_TIMEOUT_MS + OUTER_PTY_TIMEOUT_SLACK_MS,
     },
   );
   const exit = assertNativeSpawnSucceeded(run, `pty git ${args.join(" ")}`);
   const helperStderr = Buffer.isBuffer(run.stderr) ? run.stderr : Buffer.alloc(0);
   if (helperStderr.length > 0) {
-    throw new Error(
-      `Native PTY helper emitted unexpected stderr: ${helperStderr.toString("utf8")}`,
-    );
+    throw new Error(`Native PTY helper failed: ${helperStderr.toString("utf8").trim()}`);
   }
   return {
     exit,
@@ -847,6 +1009,9 @@ function runNativeGitStep(
       ? parseTrace2Launches(readFileSync(tracePath, "utf8"))
       : [];
   const markerBytes = markerPath && existsSync(markerPath) ? readFileSync(markerPath) : undefined;
+  const packFiles = step.verifyPackPrefix
+    ? readNativePackFiles(root, step.verifyPackPrefix, mappedStdout, stepLabel)
+    : undefined;
   const expectedCountObjectsSizeKiB = isCountObjectsStep(step.args)
     ? computeNativeLooseSizeKiB(join(root, "repo"))
     : undefined;
@@ -857,6 +1022,7 @@ function runNativeGitStep(
     stdout: mappedStdout,
     stderr: mappedStderr,
     markerBytes,
+    packFiles,
     expectedCountObjectsSizeKiB,
     trace2Launches,
   };
@@ -946,7 +1112,12 @@ function checkCountObjectsStdoutBytes(
 ): void {
   const nativeParts = splitCountObjectsSizeLine(nativeOut, label, "native");
   const waffleParts = splitCountObjectsSizeLine(waffleOut, label, "waffle");
-  assertExactBytes(label, "count-objects stdout (before size:)", waffleParts.before, nativeParts.before);
+  assertExactBytes(
+    label,
+    "count-objects stdout (before size:)",
+    waffleParts.before,
+    nativeParts.before,
+  );
   assertExactBytes(
     label,
     "count-objects native size: line",
@@ -959,14 +1130,15 @@ function checkCountObjectsStdoutBytes(
     waffleParts.line,
     Buffer.from(`size: ${expectedWaffleSize}`),
   );
-  assertExactBytes(label, "count-objects stdout (after size:)", waffleParts.after, nativeParts.after);
+  assertExactBytes(
+    label,
+    "count-objects stdout (after size:)",
+    waffleParts.after,
+    nativeParts.after,
+  );
 }
 
-function assertStepExpectations(
-  label: string,
-  spec: GitStep,
-  waffleOutcome: StepOutcome,
-): void {
+function assertStepExpectations(label: string, spec: GitStep, waffleOutcome: StepOutcome): void {
   if (spec.expectExit !== undefined) {
     assert.equal(waffleOutcome.exit, spec.expectExit, `${label}: unexpected exit code`);
   }
@@ -1024,9 +1196,44 @@ function assertStepOutcome(
     assertExactBytes(label, "pager marker", waffleOutcome.markerBytes, nativeOutcome.markerBytes);
   }
 
+  if (spec.verifyPackPrefix) {
+    assert.ok(nativeOutcome.packFiles !== undefined, `${label}: native pack files missing`);
+    assert.ok(waffleOutcome.packFiles !== undefined, `${label}: waffle pack files missing`);
+    assert.ok(
+      waffleOutcome.packFiles.pack.subarray(0, PACK_HEADER_V2.length).equals(PACK_HEADER_V2),
+      `${label}: waffle packfile missing PACK v2 header`,
+    );
+    assert.ok(
+      waffleOutcome.packFiles.idx.subarray(0, PACK_IDX_HEADER_V2.length).equals(PACK_IDX_HEADER_V2),
+      `${label}: waffle pack index missing v2 header`,
+    );
+    assertExactBytes(
+      label,
+      "packfile (.pack)",
+      waffleOutcome.packFiles.pack,
+      nativeOutcome.packFiles.pack,
+    );
+    assertExactBytes(
+      label,
+      "pack index (.idx)",
+      waffleOutcome.packFiles.idx,
+      nativeOutcome.packFiles.idx,
+    );
+  }
+
   if (spec.requireTrace2Child) {
-    assertRequiredTrace2Child(label, "native", nativeOutcome.trace2Launches, spec.requireTrace2Child);
-    assertRequiredTrace2Child(label, "waffle", waffleOutcome.trace2Launches, spec.requireTrace2Child);
+    assertRequiredTrace2Child(
+      label,
+      "native",
+      nativeOutcome.trace2Launches,
+      spec.requireTrace2Child,
+    );
+    assertRequiredTrace2Child(
+      label,
+      "waffle",
+      waffleOutcome.trace2Launches,
+      spec.requireTrace2Child,
+    );
   }
 
   if (mode !== MaintenanceMode.FOREGROUND) return 0;

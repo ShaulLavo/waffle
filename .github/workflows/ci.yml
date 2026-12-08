@@ -420,7 +420,6 @@ jobs:
               - "packages/git/**"
               - "docs/bun-patches.md"
               - "packages/tar/**"
-              - "packages/git-wasi/**"
             diffutils:
               - ".github/workflows/ci.yml"
               - ".github/actions/ubuntu-main-archive/**"

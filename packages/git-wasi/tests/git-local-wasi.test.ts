@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { gitWasiPackageRoot, nativeGitBinary } from "../scripts/build-git-wasi.ts";
 import { buildTestFixtures, type BuiltFixtures } from "./fixtures.ts";
-import { MaintenanceMode, verifyScenarioAgainstOracle } from "./harness.ts";
+import { MaintenanceMode, parseTrace2Launches, verifyScenarioAgainstOracle } from "./harness.ts";
 import { ADDED_SCENARIOS, LOCAL_SCENARIOS } from "./scenarios.ts";
 
 const stagedGitWasm = resolve(gitWasiPackageRoot, "dist/git.wasm");
@@ -17,6 +17,64 @@ if (requireArtifacts && !artifactsReady) {
 }
 
 const SCENARIO_TIMEOUT_MS = 120_000;
+
+describe("trace2 subprocess PID correlation", () => {
+  test("joins same-argv children by child_exit PID even when child event order differs from launch order", () => {
+    const parentSid = "20261208T100000.000000Z-H00000000-P00000001";
+    const childOneSid = `${parentSid}/20261208T100000.000100Z-H00000000-P0000000a`;
+    const childTwoSid = `${parentSid}/20261208T100000.000200Z-H00000000-P00000014`;
+    const argv = ["git", "maintenance", "run", "--auto", "--quiet", "--no-detach"];
+    const jsonl = [
+      { event: "child_start", sid: parentSid, child_id: 0, use_shell: false, argv },
+      { event: "child_start", sid: parentSid, child_id: 1, use_shell: false, argv },
+      // Child 2 (PID 0x14 = 20) emits events BEFORE Child 1 (PID 0x0a = 10).
+      { event: "start", sid: childTwoSid, argv },
+      { event: "cmd_name", sid: childTwoSid, name: "maintenance" },
+      { event: "exit", sid: childTwoSid, code: 0 },
+      { event: "start", sid: childOneSid, argv },
+      { event: "cmd_name", sid: childOneSid, name: "maintenance" },
+      { event: "exit", sid: childOneSid, code: 1 },
+      { event: "child_exit", sid: parentSid, child_id: 1, pid: 20, code: 0 },
+      { event: "child_exit", sid: parentSid, child_id: 0, pid: 10, code: 1 },
+    ]
+      .map((entry) => JSON.stringify(entry))
+      .join("\n");
+
+    const launches = parseTrace2Launches(jsonl);
+    expect(launches).toHaveLength(2);
+    expect(launches[0]?.childId).toBe(0);
+    expect(launches[0]?.childPid).toBe(10);
+    expect(launches[0]?.childExitCode).toBe(1);
+    expect(launches[0]?.childProcess?.sid).toBe(childOneSid);
+    expect(launches[0]?.childProcess?.exitCode).toBe(1);
+
+    expect(launches[1]?.childId).toBe(1);
+    expect(launches[1]?.childPid).toBe(20);
+    expect(launches[1]?.childExitCode).toBe(0);
+    expect(launches[1]?.childProcess?.sid).toBe(childTwoSid);
+    expect(launches[1]?.childProcess?.exitCode).toBe(0);
+  });
+
+  test("does not pair a same-argv child whose SID PID disagrees with child_exit.pid", () => {
+    const parentSid = "20261208T100000.000000Z-H00000000-P00000001";
+    const unrelatedChildSid = `${parentSid}/20261208T100000.000100Z-H00000000-P00000063`;
+    const argv = ["git", "refs", "verify"];
+    const jsonl = [
+      { event: "child_start", sid: parentSid, child_id: 0, use_shell: false, argv },
+      { event: "start", sid: unrelatedChildSid, argv },
+      { event: "cmd_name", sid: unrelatedChildSid, name: "refs" },
+      { event: "exit", sid: unrelatedChildSid, code: 0 },
+      { event: "child_exit", sid: parentSid, child_id: 0, pid: 42, code: 0 },
+    ]
+      .map((entry) => JSON.stringify(entry))
+      .join("\n");
+
+    const launches = parseTrace2Launches(jsonl);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]?.childPid).toBe(42);
+    expect(launches[0]?.childProcess).toBeUndefined();
+  });
+});
 
 describe.skipIf(!artifactsReady)("unmodified Git 2.56.0 local S3 verification", () => {
   let fixtures: BuiltFixtures;
