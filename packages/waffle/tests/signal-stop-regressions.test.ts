@@ -347,6 +347,77 @@ function assertCasCommitDequeueReapNoDoubleDelivery(
   expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(0);
 }
 
+function assertPreCasReapRedirects(
+  env: ReturnType<typeof makeS2a2OwnerEnv>,
+  root: OwnerRoot,
+  sig: number,
+): void {
+  const pair = spawnLeaderAndThread(env, root);
+  const leaderState = pair.leaderRow.signals.signalState as TaggedCells;
+  controlStore(leaderState, sig, SignalDisposition.HANDLE);
+  controlStore(pair.threadRow.signals.signalState, sig, SignalDisposition.HANDLE);
+  if (sig === Signal.SIGCONT) {
+    deliverLogicalJobControlSignal(
+      root,
+      pair.groupId,
+      [pair.leaderRow, pair.threadRow],
+      Signal.SIGSTOP,
+    );
+    expect(isLogicalProcessStopped(root, pair.groupId)).toBe(true);
+  }
+
+  // Pause strictly AFTER compareExchangeCommitted's header pre-check succeeds and BEFORE its raw
+  // atomicsCompareExchange runs, then exit + confirm + reap the leader without dequeuing.
+  const origCasCommitted = TaggedCells.prototype.compareExchangeCommitted;
+  const origCheck = TaggedCells.prototype.check;
+  let inTargetCas = false;
+  let reapedAfterPreCheck = false;
+  const casSpy = spyOn(TaggedCells.prototype, "compareExchangeCommitted").mockImplementation(
+    function (this: TaggedCells, index: number, expected: number, replacement: number) {
+      if (this !== leaderState || index !== sig) {
+        return origCasCommitted.call(this, index, expected, replacement);
+      }
+      inTargetCas = true;
+      try {
+        return origCasCommitted.call(this, index, expected, replacement);
+      } finally {
+        inTargetCas = false;
+      }
+    },
+  );
+  const checkSpy = spyOn(TaggedCells.prototype, "check").mockImplementation(function (
+    this: TaggedCells,
+  ) {
+    origCheck.call(this);
+    if (!inTargetCas || reapedAfterPreCheck || this !== leaderState) return;
+    reapedAfterPreCheck = true;
+    claimOutcome(pair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
+    confirmDirectoryProcess(pair.leaderHandle);
+    collectDirectoryProcess(pair.leaderHandle);
+  });
+  cleanup.push(() => {
+    checkSpy.mockRestore();
+    casSpy.mockRestore();
+  });
+
+  const res = deliverLogicalJobControlSignal(
+    root,
+    pair.groupId,
+    [pair.leaderRow, pair.threadRow],
+    sig,
+  );
+  checkSpy.mockRestore();
+  casSpy.mockRestore();
+  expect(reapedAfterPreCheck).toBe(true);
+  expect(res.delivered).toBe(true);
+  expect(res.handled).toBe(true);
+  if (sig === Signal.SIGTSTP) expect(res.pids).toEqual([pair.threadPid]);
+  expect(isLogicalProcessStopped(root, pair.groupId)).toBe(false);
+  expect(controlLoad(pair.threadRow.signals.jobStop!, 0)).toBe(0);
+  expect((controlLoad(pair.threadRow.signals.signalState, sig) & SIGNAL_PENDING) !== 0).toBe(true);
+  expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(sig);
+}
+
 function mountRegressionOwner(capacity: number) {
   const env = makeS2a2OwnerEnv({ capacity });
   const { service } = mountS2a2OwnerService(env, { includeTtyTable: true });
@@ -1321,7 +1392,7 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
   });
 
   test("terminal but unreaped leader: exit before publish or without dequeue redirects cleanly, while dequeue+exit (with or without reap) never double-delivers", () => {
-    const { env, root } = mountRegressionOwner(24);
+    const { env, root } = mountRegressionOwner(32);
 
     // 1. Caught SIGTSTP — exit BEFORE publish (while candidateRows checks sibling): dead leader
     // absorbs nothing and surviving sibling receives pending + interrupt.
@@ -1408,6 +1479,12 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     // MUST NOT redirect or double-deliver to surviving sibling!
     assertCasCommitDequeueReapNoDoubleDelivery(env, root, Signal.SIGTSTP);
     assertCasCommitDequeueReapNoDoubleDelivery(env, root, Signal.SIGCONT);
+
+    // 9 & 10. Leader EXITS, CONFIRMS, and is REAPED without dequeuing strictly AFTER the CAS
+    // header pre-check succeeds and BEFORE the raw atomicsCompareExchange runs: SIGNAL_SEALED
+    // fails the CAS so delivery redirects cleanly to the surviving sibling!
+    assertPreCasReapRedirects(env, root, Signal.SIGTSTP);
+    assertPreCasReapRedirects(env, root, Signal.SIGCONT);
   });
 
   test("P1 #5: controlling terminal survives leader exit in both notice orders and leader retire-image, then emits exactly one SIGHUP and one SIGCONT on last-member retirement", async () => {

@@ -134,6 +134,7 @@ import {
 import {
   initializeSpawnSignals,
   requestSignal,
+  SIGNAL_SEALED,
   signalMask,
   type SpawnSignalInit,
 } from "./signals.js";
@@ -142,6 +143,7 @@ import {
   atomicsCompareExchange,
   atomicsLoad,
   atomicsStore,
+  BigIntConstructor,
   typedArraySubarray,
   MapConstructor,
   mapGet,
@@ -732,12 +734,29 @@ export function publishReservedDirectoryRow(
     throw error;
   }
 }
+function sealOneSignalCell(raw: BigInt64Array, index: number, pid: number, pidBits: bigint): void {
+  for (;;) {
+    const word = atomicsLoad(raw, index);
+    if (word >> 32n !== pidBits) return;
+    const value = Number(word & 0xffffffffn);
+    if (value & SIGNAL_SEALED) return;
+    if (
+      atomicsCompareExchange(raw, index, word, packedControl(pid, value | SIGNAL_SEALED)) === word
+    )
+      return;
+  }
+}
+function sealDirectorySignals(raw: BigInt64Array, pid: number): void {
+  const pidBits = BigIntConstructor(pid);
+  for (let index = 7; index <= 70; index++) sealOneSignalCell(raw, index, pid, pidBits);
+}
 export function confirmDirectoryProcess(handle: DirectoryHandle): void {
   const state = directoryState(handle);
   const outcome = readOutcome(state.signals.outcome);
   if (!outcome) throw new Error("cannot confirm a running process");
   // Cache the typed leader outcome before a consuming wait can recycle its process row.
   if (state.pid === state.jobLeaderPid) claimOutcome(state.jobOutcome, outcome);
+  sealDirectorySignals(row(handle.directory, handle.slot), handle.pid);
   controlStore(state.confirmed, 0, 1);
   if (controlCas(state.jobConfirmed, 0, 0, 1) === 0) releaseJobPending(state);
   retireOrphans(handle);

@@ -45,6 +45,8 @@ import { ProcessErrno, ProcessError, Signal, checkedSignal, type ProcessExit } f
 export const SignalDisposition = objectFreeze({ DEFAULT: 0, IGNORE: 1, HANDLE: 2 });
 export const SIGNAL_PENDING = 4;
 export const SIGNAL_BLOCKED = 8;
+/** Set by `confirmDirectoryProcess` before `confirmed = 1` so no publication CAS can match after exit confirmation or collection. */
+export const SIGNAL_SEALED = 16;
 const DISPOSITION_MASK = 3;
 /** Sentinel in `jobStopAck` while a memory-group member is parked inside native `Atomics.wait`. */
 export const JOB_STOP_ACK_FUTEX = -1;
@@ -163,6 +165,7 @@ function keepsPending(signal: number, disposition: number): boolean {
  */
 function claimsDefaultAction(signal: number, cell: number): boolean {
   return (
+    (cell & SIGNAL_SEALED) === 0 &&
     (cell & DISPOSITION_MASK) === SignalDisposition.DEFAULT &&
     (cell & (SIGNAL_PENDING | SIGNAL_BLOCKED)) === SIGNAL_PENDING &&
     terminatesByDefault(signal)
@@ -171,6 +174,7 @@ function claimsDefaultAction(signal: number, cell: number): boolean {
 /** Same single-CAS authorization rule for default job-stop signals (19..22). */
 function claimsStopAction(signal: number, cell: number): boolean {
   return (
+    (cell & SIGNAL_SEALED) === 0 &&
     (cell & DISPOSITION_MASK) === SignalDisposition.DEFAULT &&
     (cell & (SIGNAL_PENDING | SIGNAL_BLOCKED)) === SIGNAL_PENDING &&
     stopsByDefault(signal)
@@ -557,17 +561,19 @@ function signalDispositionUnchecked(state: ControlCells, signal: number): number
 export function publishSignal(
   state: ControlCells,
   signal: number,
-): "default" | "stop" | "ignore" | "handled" | "blocked" {
+): "default" | "stop" | "ignore" | "handled" | "blocked" | "sealed" {
   checkedSignalNumber(signal);
   if (signal === Signal.SIGKILL) return "default";
   if (signal === Signal.SIGSTOP) return "stop";
   const { previous, fatal, stop } = updateCell(state, signal, (cell) => {
+    if (cell & SIGNAL_SEALED) return cell;
     const disposition = cell & DISPOSITION_MASK;
     if (disposition > SignalDisposition.HANDLE)
       throw new ProcessError(ProcessErrno.INVAL, "invalid shared signal disposition");
     if (!(cell & SIGNAL_BLOCKED) && !keepsPending(signal, disposition)) return cell;
     return cell | SIGNAL_PENDING;
   });
+  if (previous & SIGNAL_SEALED) return "sealed";
   if (fatal) return "default";
   if (stop) return "stop";
   if (previous & SIGNAL_BLOCKED) return "blocked";
@@ -724,6 +730,7 @@ function requestStandaloneJobControl(
       clearSignalPendingBit(transport.signalState, STOP_SIGNALS[i]!, transport.interrupt);
     }
     const action = publishSignal(transport.signalState, Signal.SIGCONT);
+    if (action === "sealed") return { action: "settled", outcome: readOutcome(transport.outcome) };
     const wasStopped =
       transport.jobStop !== undefined && (controlLoad(transport.jobStop, 0) & 0x7f) !== 0;
     if (wasStopped && transport.jobStop) {
@@ -743,6 +750,7 @@ function requestStandaloneJobControl(
   }
   clearSignalPendingBit(transport.signalState, Signal.SIGCONT, transport.interrupt);
   const action = publishSignal(transport.signalState, signal);
+  if (action === "sealed") return { action: "settled", outcome: readOutcome(transport.outcome) };
   if (action === "ignore" || action === "blocked") {
     return { action, outcome: readOutcome(transport.outcome) };
   }
@@ -787,6 +795,7 @@ export function requestSignal(
   if (isJobControlSignal(signal))
     return requestStandaloneJobControl(transport, signal, localSignal);
   const action = publishSignal(transport.signalState, signal);
+  if (action === "sealed") return { action: "settled", outcome: readOutcome(transport.outcome) };
   // A blocked signal stays pending with no wake and no outcome until its image unblocks it.
   if (action === "ignore" || action === "blocked")
     return { action, outcome: readOutcome(transport.outcome) };

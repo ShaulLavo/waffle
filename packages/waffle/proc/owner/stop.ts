@@ -197,11 +197,13 @@ function tryWithdrawUnconsumedPending(row: DirectoryProcess, signal: number): bo
   }
 }
 
+type PublishedSignalAction = Exclude<ReturnType<typeof publishSignal>, "sealed">;
+
 function revalidateCommittedSignal(
   row: DirectoryProcess,
   signal: number,
-  action: ReturnType<typeof publishSignal>,
-): ReturnType<typeof publishSignal> | undefined {
+  action: PublishedSignalAction,
+): PublishedSignalAction | undefined {
   try {
     if (readOutcome(row.signals.outcome) === null) return action;
     if (action !== "handled" && action !== "blocked") return undefined;
@@ -215,7 +217,7 @@ function revalidateCommittedSignal(
 function safePublishSignal(
   row: DirectoryProcess,
   signal: number,
-): ReturnType<typeof publishSignal> | undefined {
+): PublishedSignalAction | undefined {
   let action: ReturnType<typeof publishSignal>;
   try {
     if (readOutcome(row.signals.outcome) !== null) return undefined;
@@ -224,6 +226,7 @@ function safePublishSignal(
     if (!isCollectedProcess(error)) throw error;
     return undefined;
   }
+  if (action === "sealed") return undefined;
   return revalidateCommittedSignal(row, signal, action);
 }
 
