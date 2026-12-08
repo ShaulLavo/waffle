@@ -509,15 +509,16 @@ export function serveExecCommit(
   if (fatal) {
     root.pipes.revoke(pid);
     sweepRoot(root);
-  } else {
-    const logicalPid = state.processIdentity.pid;
-    addLogicalMember(root, logicalPid, slot, pid, generation + 1, state);
-    if (stop) {
-      const sid = controlLoad(state.membership, 1);
-      const pgid = controlLoad(state.membership, 0);
-      if (stop === Signal.SIGSTOP || !isOrphanedProcessGroupLive(root.directory, sid, pgid)) {
-        requestLogicalStop(root, logicalPid, stop);
-      }
+    wakeDirectory(root.directory);
+    return { ok: true, fatal };
+  }
+  const logicalPid = state.processIdentity.pid;
+  addLogicalMember(root, logicalPid, slot, pid, generation + 1, state);
+  if (stop) {
+    const sid = controlLoad(state.membership, 1);
+    const pgid = controlLoad(state.membership, 0);
+    if (stop === Signal.SIGSTOP || !isOrphanedProcessGroupLive(root.directory, sid, pgid)) {
+      requestLogicalStop(root, logicalPid, stop);
     }
   }
   wakeDirectory(root.directory);

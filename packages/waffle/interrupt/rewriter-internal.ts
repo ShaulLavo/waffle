@@ -1108,8 +1108,9 @@ export function rewriteInterruptsOwned(
   const definedGlobals = globalReader.u32();
   const { importedFunctions } = imports;
   const firstWaitWrapper = importedFunctions + addedImports + functionCount;
+  const startWrapperOffset = supervised ? 2 : 0;
   const startWrapperIndex =
-    importedStartIndex === undefined ? undefined : firstWaitWrapper + (supervised ? 2 : 0);
+    importedStartIndex === undefined ? undefined : firstWaitWrapper + startWrapperOffset;
   const context: InstructionContext = {
     importedFunctions,
     addedImports,

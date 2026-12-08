@@ -942,10 +942,10 @@ export class MemoryGroupOwner {
     // thread exited (plans/group-futex-retirement.md, gap 1). A member parked in futex_wait needs
     // no proof: see parkedAndClosed.
     const parkedClosed = member.reply ? this.parkedAndClosed(member.reply) : true;
-    const exit: Exit | undefined =
-      member.lifetime && !parkedClosed
-        ? { chunks: [], regions: [], ...(onExited ? { onExited } : {}) }
-        : undefined;
+    let exit: Exit | undefined;
+    if (member.lifetime && !parkedClosed) {
+      exit = onExited ? { chunks: [], regions: [], onExited } : { chunks: [], regions: [] };
+    }
     // Pins whose delivery this member owned have no remaining consumer.
     for (const pin of Array.from(this.pins.values())) {
       if (pin.owner.kind === "member" && pin.owner.member === member) this.dropPin(pin);

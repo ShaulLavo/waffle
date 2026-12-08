@@ -169,6 +169,19 @@ for (const [signal, errno] of [
   });
 }
 
+function assertDefaultSignalUnsupported(
+  client: { readonly pid: number; defaultSignal(pid: number, signal: number): void },
+  stop: number,
+): void {
+  try {
+    client.defaultSignal(client.pid, stop);
+    throw new Error("expected ENOTSUP");
+  } catch (error) {
+    expect(error).toBeInstanceOf(ProcessError);
+    expect((error as ProcessError).errno).toBe(58);
+  }
+}
+
 test("stop signals 19..22 validate as Linux signals, SIGSTOP rejects disposition changes, and ownerless default_signal returns ENOTSUP", () => {
   const f = fixture(),
     descriptors = new DescriptorTable();
@@ -190,13 +203,7 @@ test("stop signals 19..22 validate as Linux signals, SIGSTOP rejects disposition
     for (const stop of [19, 20, 21, 22]) {
       expect(checkedSignal(stop)).toBe(stop);
       expect(f.abi.imports.default_signal!(stop)).toBe(-58);
-      try {
-        client.defaultSignal(client.pid, stop);
-        throw new Error("expected ENOTSUP");
-      } catch (error) {
-        expect(error).toBeInstanceOf(ProcessError);
-        expect((error as ProcessError).errno).toBe(58);
-      }
+      assertDefaultSignalUnsupported(client, stop);
     }
     // SIGSTOP cannot be ignored or handled, but querying its disposition returns 0 (default).
     expect(f.abi.imports.signal!(19, 5)).toBe(0);

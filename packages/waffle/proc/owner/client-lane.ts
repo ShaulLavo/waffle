@@ -131,6 +131,28 @@ export function sampleDirectoryMembershipWord(
   return undefined;
 }
 
+function awaitOwnerReplyLoop(
+  owner: WorkerProcessOwner,
+  lane: OwnerRequestLane,
+  admission: ControlCells,
+  generation: number,
+  wake: Int32Array,
+  id: number,
+  failureMessage: string,
+  checkAlive: () => void,
+): Uint8Array {
+  for (;;) {
+    const sequence = atomicsLoad(wake, 0);
+    const result = lane.result(id);
+    if (result !== undefined) {
+      if (result < 0) throw new ProcessError(-result, failureMessage);
+      return lane.reply(id);
+    }
+    checkOwnerImageReady(owner, admission, generation, checkAlive);
+    atomicsWait(wake, 0, sequence);
+  }
+}
+
 /** Execute one blocking owner-lane frame and return the copied reply payload bytes. */
 export function runOwnerReplyBlocking(
   owner: WorkerProcessOwner,
@@ -146,17 +168,16 @@ export function runOwnerReplyBlocking(
   lane.checkIdle();
   const id = lane.publish(body);
   try {
-    for (;;) {
-      const sequence = atomicsLoad(wake, 0);
-      const result = lane.result(id);
-      if (result === undefined) {
-        checkOwnerImageReady(owner, admission, generation, checkAlive);
-        atomicsWait(wake, 0, sequence);
-        continue;
-      }
-      if (result < 0) throw new ProcessError(-result, failureMessage);
-      return lane.reply(id);
-    }
+    return awaitOwnerReplyLoop(
+      owner,
+      lane,
+      admission,
+      generation,
+      wake,
+      id,
+      failureMessage,
+      checkAlive,
+    );
   } catch (error) {
     lane.cancel(id);
     throw error;

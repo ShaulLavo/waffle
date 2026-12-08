@@ -21,7 +21,7 @@ import { encodeJobStop, JOB_STOP_ACK_FUTEX } from "../proc/signals.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { Signal } from "../proc/types.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
-import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import type { WorkerPipeDescriptorToken } from "../proc/worker-pipes.js";
 import type { SignalStopWorkerRequest } from "./fixtures/signal-stop-worker.ts";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js";
@@ -587,41 +587,53 @@ describe("JobStopController, sliceWorkerSleep, PipeEndpoint, ProcessABI.poll, an
     expect(new TextDecoder().decode(out.subarray(0, n))).toBe("hi");
   });
 
-  test("WorkerPipeHost.codec keeps bounded <=10ms waits for imported private-wake pipes even when its own registry shares state.wake", () => {
+  test("WorkerPipeHost.codec keeps bounded <=10ms waits for imported private-wake pipes even when its own registry shares state.wake", async () => {
     const transport = standaloneRuntimeProcess(createWorkerProcessTransport());
     const state = workerProcessState(transport);
-    let checks = 0;
-    // WorkerPipeHost's default registry shares state.wake (directory wake word).
-    const host = new WorkerPipeHost({
-      transport,
-      checkActive: () => {
-        checks++;
-        if (checks === 2) writer.write([new TextEncoder().encode("ok")]);
-      },
-    });
     // Inherited pipe created with its own private wake word (distinct from state.wake).
     const privateWake = new Int32Array(new SharedArrayBuffer(4));
     expect(privateWake.buffer).not.toBe(state.wake.buffer);
     const foreignPipe = new PipeController({ relay: "manual", wake: privateWake });
     const rawReader = foreignPipe.retain(state.pid, "read");
     const writer = foreignPipe.retain(state.pid + 1, "write");
-    const token = {
+    const token: WorkerPipeDescriptorToken = {
       kind: "pipe",
       endpoint: { ...rawReader.handle(), bootstrapClaim: transport.bootstrapClaim },
     };
-    const imported = host.codec().import(token, state.pid);
-    imported.retain();
+    const checksCell = new SharedArrayBuffer(4);
+    const checksView = new Int32Array(checksCell);
+    // Drive the synchronous blocking read on a separate stoppable Worker so a regression cannot
+    // hang the test runner: if sharedDirectoryWake were wrongly true, checksView[0] would stall at
+    // 1 on privateWake and waitUntil would fail cleanly while cleanup terminates the Worker.
+    const worker = new Worker(new URL("./fixtures/signal-stop-worker.ts", import.meta.url).href);
     cleanup.push(() => {
-      imported.drop();
+      worker.terminate();
       writer.close();
     });
-    const stream = imported.resource;
-    if (stream.kind !== "pipe") throw new Error("expected pipe stream");
-    const out = new Uint8Array(8);
-    const n = stream.read([out]);
-    expect(checks).toBeGreaterThanOrEqual(2);
-    expect(new TextDecoder().decode(out.subarray(0, n))).toBe("ok");
-  });
+    const done = new Promise<{ readonly text: string; readonly checks: number }>(
+      (resolve, reject) => {
+        worker.onmessage = ({
+          data,
+        }: MessageEvent<{ event: string; text?: string; checks?: number; message?: string }>) => {
+          if (data.event === "error") reject(new Error(data.message ?? "pipe worker error"));
+          else resolve({ text: data.text ?? "", checks: data.checks ?? 0 });
+        };
+        worker.onerror = (event) => reject(event.error ?? new Error(event.message));
+      },
+    );
+    const req: Extract<SignalStopWorkerRequest, { mode: "imported-private-pipe-read" }> = {
+      mode: "imported-private-pipe-read",
+      transport,
+      token,
+      checksCell,
+    };
+    worker.postMessage(req);
+    await waitUntil(() => Atomics.load(checksView, 0) >= 2, 2000);
+    writer.write([new TextEncoder().encode("ok")]);
+    const result = await done;
+    expect(result.checks).toBeGreaterThanOrEqual(2);
+    expect(result.text).toBe("ok");
+  }, 15_000);
 
   test("ProcessABI.poll caps wait at <=10ms and wait_job(2) runs parkIfStopped and unregisters on unwind", () => {
     const supervisor = new ProcessSupervisor({
@@ -920,13 +932,41 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       watchJobCleanup: true,
     });
 
-    // Positive witness: WorkerProcessClient.jobCleanupReady returned false inside ProcessABI.runCleanupWait!
+    // Positive witness #1 (jobStop === 0, so stepStopPark cannot run): prove the Worker entered
+    // Atomics.wait(state.wake, 0, ..., Infinity) inside ProcessABI.runCleanupWait / processPollWait.
+    // If cleanupWait were wired to any other word, Atomics.notify(state.wake, 0) would always
+    // return 0 and fail regardless of scheduling.
     await waitUntil(() => Atomics.load(markerView, 0) >= 1);
+    const checksBeforeDirectWake = Atomics.load(markerView, 0);
+    await waitUntil(() => Atomics.notify(state.wake, 0) >= 1);
+    await waitUntil(() => Atomics.load(markerView, 0) > checksBeforeDirectWake);
 
-    // Arm SIGSTOP + wake directory word -> runCleanupWait wakes from Atomics.wait(..., Infinity) and parks!
-    controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 9));
-    wakeDirectoryCell(state.wake);
-    await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === 9);
+    // Positive witness #2: interrupt the live blocking Atomics.wait(state.wake, ...) with SIGSTOP.
+    // Retry with a fresh token if SIGSTOP raced pre-wait checkActive() before Atomics.notify.
+    const tryInterruptBlockedWait = (token: number): boolean => {
+      controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, token));
+      if (controlLoad(state.signals.jobStopAck!, 0) !== 0) return false;
+      Atomics.add(state.wake, 0, 1);
+      return Atomics.notify(state.wake, 0) >= 1;
+    };
+    let token = 9;
+    let interruptedBlockingWait = false;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const checksBeforeStop = Atomics.load(markerView, 0);
+      await Bun.sleep(5);
+      if (tryInterruptBlockedWait(token)) {
+        await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === token);
+        interruptedBlockingWait = true;
+        break;
+      }
+      controlStore(state.signals.jobStop!, 0, 0);
+      wakeDirectoryCell(state.wake);
+      await waitUntil(() => Atomics.load(markerView, 0) > checksBeforeStop);
+      token++;
+    }
+    expect(interruptedBlockingWait).toBe(true);
+
+    // While parked, spurious directory wakes must NOT advance jobCleanupReady checks.
     const checksWhileStopped = Atomics.load(markerView, 0);
     wakeDirectoryCell(state.wake);
     await Bun.sleep(25);

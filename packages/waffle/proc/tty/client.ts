@@ -131,6 +131,31 @@ function pollInterruptibleCancel(
   return sigOutcome;
 }
 
+function pollTtyLaneLoop(
+  ctx: OwnerTtyLaneContext,
+  id: number,
+  interruptible: boolean,
+  onCancelled: () => void,
+): OwnerTtyRequestReply | "retry" {
+  for (;;) {
+    const sequence = atomicsLoad(ctx.wake, 0);
+    const result = ctx.lane.result(id);
+    if (result !== undefined) return { result, payload: ctx.lane.reply(id) };
+    checkOwnerLaneReady(ctx);
+    const cancelOutcome = interruptible ? pollInterruptibleCancel(ctx, id) : undefined;
+    if (cancelOutcome === "retry") {
+      onCancelled();
+      return "retry";
+    }
+    if (cancelOutcome === "eintr") {
+      onCancelled();
+      throw new ProcessError(EINTR, "TTY operation interrupted");
+    }
+    if (cancelOutcome) return cancelOutcome;
+    atomicsWait(ctx.wake, 0, sequence);
+  }
+}
+
 function awaitOneTtyLaneTurn(
   ctx: OwnerTtyLaneContext,
   id: number,
@@ -138,23 +163,9 @@ function awaitOneTtyLaneTurn(
 ): OwnerTtyRequestReply | "retry" {
   let cancelled = false;
   try {
-    for (;;) {
-      const sequence = atomicsLoad(ctx.wake, 0);
-      const result = ctx.lane.result(id);
-      if (result !== undefined) return { result, payload: ctx.lane.reply(id) };
-      checkOwnerLaneReady(ctx);
-      const cancelOutcome = interruptible ? pollInterruptibleCancel(ctx, id) : undefined;
-      if (cancelOutcome === "retry") {
-        cancelled = true;
-        return "retry";
-      }
-      if (cancelOutcome === "eintr") {
-        cancelled = true;
-        throw new ProcessError(EINTR, "TTY operation interrupted");
-      }
-      if (cancelOutcome) return cancelOutcome;
-      atomicsWait(ctx.wake, 0, sequence);
-    }
+    return pollTtyLaneLoop(ctx, id, interruptible, () => {
+      cancelled = true;
+    });
   } catch (error) {
     if (!cancelled && ctx.lane.result(id) === undefined) ctx.lane.cancel(id);
     throw error;

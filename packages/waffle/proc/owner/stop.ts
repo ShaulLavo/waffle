@@ -185,7 +185,10 @@ function safePublishSignal(
   signal: number,
 ): ReturnType<typeof publishSignal> | undefined {
   try {
-    return publishSignal(row.signals.signalState, signal);
+    if (readOutcome(row.signals.outcome) !== null) return undefined;
+    const action = publishSignal(row.signals.signalState, signal);
+    if (readOutcome(row.signals.outcome) !== null) return undefined;
+    return action;
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
     return undefined;
@@ -746,6 +749,22 @@ export function serveGuestSignalMask(
   };
 }
 
+function claimSiblingFatal(
+  root: OwnerRoot,
+  sibling: DirectoryProcess,
+  code: number,
+  fatalPids: number[],
+): void {
+  try {
+    const siblingWinner = claimOutcome(sibling.signals.outcome, { kind: "signaled", code });
+    if (siblingWinner.kind !== "signaled") return;
+    root.pipes.revoke(sibling.pid);
+    fatalPids.push(sibling.pid);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+  }
+}
+
 function claimFatalForLogical(
   root: OwnerRoot,
   selfRow: DirectoryProcess,
@@ -758,19 +777,7 @@ function claimFatalForLogical(
   root.pipes.revoke(selfRow.pid);
   for (let i = 0; i < allRows.length; i++) {
     const sibling = allRows[i]!;
-    if (sibling.pid === selfRow.pid) continue;
-    try {
-      const siblingWinner = claimOutcome(sibling.signals.outcome, {
-        kind: "signaled",
-        code: winner.code,
-      });
-      if (siblingWinner.kind === "signaled") {
-        root.pipes.revoke(sibling.pid);
-        fatalPids.push(sibling.pid);
-      }
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-    }
+    if (sibling.pid !== selfRow.pid) claimSiblingFatal(root, sibling, winner.code, fatalPids);
   }
   return fatalPids;
 }

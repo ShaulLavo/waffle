@@ -14,7 +14,12 @@ import {
   type SharedLinkPlan,
 } from "../../link/index.js";
 import { controlLoad, controlStore } from "../../proc/control.js";
-import { WorkerProcessClient } from "../../proc/worker-client.js";
+import {
+  WorkerProcessClient,
+  workerProcessState,
+  type WorkerProcessTransport,
+} from "../../proc/worker-client.js";
+import { WorkerPipeHost, type WorkerPipeDescriptorToken } from "../../proc/worker-pipes.js";
 import { createTestVfsPair } from "../vfs-test-fs.js";
 
 export type SignalStopWorkerRequest =
@@ -39,6 +44,12 @@ export type SignalStopWorkerRequest =
       readonly hostMarkerCell?: SharedArrayBuffer;
       readonly ttySlave?: { readonly slot: number; readonly generation: number };
       readonly watchJobCleanup?: boolean;
+    }
+  | {
+      readonly mode: "imported-private-pipe-read";
+      readonly transport: WorkerProcessTransport;
+      readonly token: WorkerPipeDescriptorToken;
+      readonly checksCell: SharedArrayBuffer;
     };
 
 interface SharedCpuLaunchRequest extends RuntimeWorkerRequest {
@@ -161,6 +172,80 @@ function stubTestFs(
   fs.access = () => ({ errno: 0 });
 }
 
+function runImportedPrivatePipeRead(
+  req: Extract<SignalStopWorkerRequest, { mode: "imported-private-pipe-read" }>,
+): void {
+  const checks = new Int32Array(req.checksCell);
+  const state = workerProcessState(req.transport);
+  const host = new WorkerPipeHost({
+    transport: req.transport,
+    checkActive: () => {
+      Atomics.add(checks, 0, 1);
+    },
+  });
+  const imported = host.codec().import(req.token, state.pid);
+  imported.retain();
+  try {
+    const stream = imported.resource;
+    if (stream.kind !== "pipe") throw new Error("expected pipe stream");
+    const out = new Uint8Array(16);
+    const n = stream.read([out]);
+    postMessage({
+      event: "done",
+      text: new TextDecoder().decode(out.subarray(0, n)),
+      checks: Atomics.load(checks, 0),
+    });
+  } catch (error) {
+    postMessage({ event: "error", message: String(error) });
+  } finally {
+    imported.drop();
+  }
+}
+
+function buildDirectEnvNamespace(
+  sharedMem: WebAssembly.Memory | undefined,
+  startCell: Int32Array | undefined,
+  markerCell: Int32Array | undefined,
+): Record<string, WebAssembly.ImportValue> {
+  const envNamespace: Record<string, WebAssembly.ImportValue> = {};
+  if (sharedMem) envNamespace.memory = sharedMem;
+  if (startCell) {
+    envNamespace.init = () => {
+      Atomics.add(startCell, 0, 1);
+    };
+  }
+  if (markerCell) {
+    envNamespace.mark = (value: number) => {
+      Atomics.store(markerCell, 0, value);
+    };
+  }
+  return envNamespace;
+}
+
+async function runDirectBootstrap(
+  req: Extract<SignalStopWorkerRequest, { mode: "bootstrap-entry" }>,
+  connection: ReturnType<typeof createTestVfsPair>,
+  host: { crossOriginIsolated: boolean; postMessage(message: RuntimeWorkerMessage): void },
+  startCell: Int32Array | undefined,
+  markerCell: Int32Array | undefined,
+): Promise<void> {
+  const envNamespace = buildDirectEnvNamespace(req.sharedMemory, startCell, markerCell);
+  const ttySlave = req.ttySlave;
+  const directExecutor: WorkerExecutor<RuntimeWorkerRequest> = {
+    ...preview1Executor,
+    setup({ fs }) {
+      stubTestFs(fs, ttySlave);
+    },
+    ...(Object.keys(envNamespace).length > 0 ? { namespaces: () => ({ env: envNamespace }) } : {}),
+  };
+  const directRequest: RuntimeWorkerRequest = {
+    ...req.request,
+    filesystem: connection.client,
+    controlGrant: { kind: "unbounded" },
+  };
+  await bootstrap(directRequest, directExecutor, host);
+}
+
 async function runBootstrapEntry(
   req: Extract<SignalStopWorkerRequest, { mode: "bootstrap-entry" }>,
 ): Promise<void> {
@@ -174,8 +259,6 @@ async function runBootstrapEntry(
       messages.push(message);
     },
   };
-  const sharedMem = req.sharedMemory;
-  const ttySlave = req.ttySlave;
   const origJobCleanupReady = WorkerProcessClient.prototype.jobCleanupReady;
   if (req.watchJobCleanup && markerCell) {
     WorkerProcessClient.prototype.jobCleanupReady = function (callerPid, job) {
@@ -214,33 +297,7 @@ async function runBootstrapEntry(
       };
       await bootstrap(linkedRequest, linkedExecutor, host);
     } else {
-      const envNamespace: Record<string, WebAssembly.ImportValue> = {};
-      if (sharedMem) envNamespace.memory = sharedMem;
-      if (startCell) {
-        envNamespace.init = () => {
-          Atomics.add(startCell, 0, 1);
-        };
-      }
-      if (markerCell) {
-        envNamespace.mark = (value: number) => {
-          Atomics.store(markerCell, 0, value);
-        };
-      }
-      const directExecutor: WorkerExecutor<RuntimeWorkerRequest> = {
-        ...preview1Executor,
-        setup({ fs }) {
-          stubTestFs(fs, ttySlave);
-        },
-        ...(Object.keys(envNamespace).length > 0
-          ? { namespaces: () => ({ env: envNamespace }) }
-          : {}),
-      };
-      const directRequest: RuntimeWorkerRequest = {
-        ...req.request,
-        filesystem: connection.client,
-        controlGrant: { kind: "unbounded" },
-      };
-      await bootstrap(directRequest, directExecutor, host);
+      await runDirectBootstrap(req, connection, host, startCell, markerCell);
     }
     postMessage({ event: "done", messages });
   } finally {
@@ -267,6 +324,10 @@ onmessage = ({ data }: MessageEvent<SignalStopWorkerRequest | SharedCpuLaunchReq
   if (data && typeof data === "object" && "mode" in data) {
     if (data.mode === "group-rpc-and-futex") {
       runGroupRpcAndFutex(data);
+      return;
+    }
+    if (data.mode === "imported-private-pipe-read") {
+      runImportedPrivatePipeRead(data);
       return;
     }
     runBootstrapEntry(data).catch((error: unknown) => {

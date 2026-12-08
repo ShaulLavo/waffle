@@ -1123,13 +1123,14 @@ export class ProcessOwnerService {
             serveGuestSignalDisposition(image, frame.signal, frame.mode, preSwept),
           );
           break;
-        case OwnerRequestKind.SIGNAL_MASK: {
+        case OwnerRequestKind.SIGNAL_MASK:
           emitRefused = false;
-          const outcome = await this.claimedSignalMask(image, frame.how, frame.set);
-          result = outcome.result;
-          replyPayload = encodeSignalMaskReply(outcome.previous);
+          ({ result, replyPayload } = await this.claimedSignalMaskReply(
+            image,
+            frame.how,
+            frame.set,
+          ));
           break;
-        }
         case OwnerRequestKind.DEFAULT_STOP:
           emitRefused = false;
           result = await this.claimedStopControl(image, (preSwept) =>
@@ -1432,11 +1433,11 @@ export class ProcessOwnerService {
     return outcome.result;
   }
 
-  private async claimedSignalMask(
+  private async claimedSignalMaskReply(
     image: OwnerImage,
     how: number,
     set: bigint | undefined,
-  ): Promise<{ readonly result: number; readonly previous: bigint }> {
+  ): Promise<{ readonly result: number; readonly replyPayload: Uint8Array }> {
     const preSwept = checkSignalCaller(image);
     const outcome = serveGuestSignalMask(image, how, set, preSwept);
     if (outcome.fatalPids.length > 0) {
@@ -1446,7 +1447,7 @@ export class ProcessOwnerService {
         signal: outcome.fatalSignal,
       }));
     }
-    return { result: outcome.result, previous: outcome.previous };
+    return { result: outcome.result, replyPayload: encodeSignalMaskReply(outcome.previous) };
   }
 
   private async claimedSignal(image: OwnerImage, run: () => GuestSignalOutcome): Promise<number> {

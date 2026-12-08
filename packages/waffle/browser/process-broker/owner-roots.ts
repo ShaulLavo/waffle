@@ -268,6 +268,15 @@ export class OwnerRoots {
     this.host.releaseTtyTransfer(rootKey, transferId);
   }
 
+  private notifyNoWorkerMemberStop(
+    rootKey: number,
+    logicalPid: number,
+    state: NonNullable<ReturnType<typeof findDirectoryProcess>>,
+  ): void {
+    const generation = Math.abs(controlLoad(state.imageAdmission, 0));
+    if (generation > 0) this.host.notifyMemberStopped(rootKey, logicalPid, state.pid, generation);
+  }
+
   notifyProcessExit(
     rootPid: number,
     pid: number,
@@ -281,10 +290,7 @@ export class OwnerRoots {
       if (!state) return;
       const logicalPid = state.processIdentity.pid;
       if (!hasLaunchedWorker && state.parentPid !== 0) {
-        const generation = Math.abs(controlLoad(state.imageAdmission, 0));
-        if (generation > 0) {
-          this.host.notifyMemberStopped(root.key, logicalPid, state.pid, generation);
-        }
+        this.notifyNoWorkerMemberStop(root.key, logicalPid, state);
       }
       if (state.processKind === "thread") return;
       const sid = controlLoad(state.membership, 1);
