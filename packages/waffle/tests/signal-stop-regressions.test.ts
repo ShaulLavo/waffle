@@ -150,6 +150,119 @@ function spyOnceOnOutcomeCheck(
   };
 }
 
+function spawnLeaderAndThread(env: ReturnType<typeof makeS2a2OwnerEnv>, root: OwnerRoot) {
+  const job = directoryState(env.root).job;
+  const leaderPid = env.root.pid;
+  const groupId = env.identities.pid();
+  const leaderHandle = reserveDirectorySpawn(
+    env.root,
+    groupId,
+    job,
+    leaderPid,
+    undefined,
+    false,
+    "independent",
+    "process",
+    { pgid: groupId, sid: leaderPid },
+  );
+  const leaderRow = directoryState(leaderHandle);
+  addLogicalMember(root, groupId, leaderHandle.slot, groupId, 1, leaderRow);
+
+  const threadPid = env.identities.pid();
+  const threadHandle = reserveDirectorySpawn(
+    leaderHandle,
+    threadPid,
+    job,
+    leaderPid,
+    undefined,
+    false,
+    "independent",
+    "thread",
+    { pgid: groupId, sid: leaderPid },
+  );
+  const threadRow = directoryState(threadHandle);
+  addLogicalMember(root, groupId, threadHandle.slot, threadPid, 1, threadRow);
+  return { groupId, leaderHandle, leaderRow, threadPid, threadHandle, threadRow };
+}
+
+function assertDequeueExitNoDoubleDelivery(
+  env: ReturnType<typeof makeS2a2OwnerEnv>,
+  root: OwnerRoot,
+  sig: number,
+  reapAfterExit: boolean,
+): void {
+  const pair = spawnLeaderAndThread(env, root);
+  controlStore(pair.leaderRow.signals.signalState, sig, SignalDisposition.HANDLE);
+  controlStore(pair.threadRow.signals.signalState, sig, SignalDisposition.HANDLE);
+  let dequeued = 0;
+  const dqSpy = spyOnceOnOutcomeCheck(
+    pair.leaderRow.signals.outcome,
+    () => (controlLoad(pair.leaderRow.signals.signalState, sig) & SIGNAL_PENDING) !== 0,
+    () => {
+      dequeued = takeSignal(pair.leaderRow.signals.signalState, pair.leaderRow.signals.interrupt);
+      claimOutcome(pair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
+      if (!reapAfterExit) return;
+      confirmDirectoryProcess(pair.leaderHandle);
+      collectDirectoryProcess(pair.leaderHandle);
+    },
+  );
+  const res = deliverLogicalJobControlSignal(
+    root,
+    pair.groupId,
+    [pair.leaderRow, pair.threadRow],
+    sig,
+  );
+  dqSpy.restore();
+  expect(dqSpy.fired).toBe(true);
+  expect(dequeued).toBe(sig);
+  expect(res.delivered).toBe(true);
+  expect(res.handled).toBe(true);
+  if (sig === Signal.SIGTSTP) expect(res.pids).toEqual([pair.groupId]);
+  expect((controlLoad(pair.threadRow.signals.signalState, sig) & SIGNAL_PENDING) === 0).toBe(true);
+  expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(0);
+}
+
+function assertExitWithoutDequeueRedirects(
+  env: ReturnType<typeof makeS2a2OwnerEnv>,
+  root: OwnerRoot,
+  sig: number,
+): void {
+  const pair = spawnLeaderAndThread(env, root);
+  controlStore(pair.leaderRow.signals.signalState, sig, SignalDisposition.HANDLE);
+  controlStore(pair.threadRow.signals.signalState, sig, SignalDisposition.HANDLE);
+  if (sig === Signal.SIGCONT) {
+    deliverLogicalJobControlSignal(
+      root,
+      pair.groupId,
+      [pair.leaderRow, pair.threadRow],
+      Signal.SIGSTOP,
+    );
+    expect(isLogicalProcessStopped(root, pair.groupId)).toBe(true);
+  }
+  const wdSpy = spyOnceOnOutcomeCheck(
+    pair.leaderRow.signals.outcome,
+    () => (controlLoad(pair.leaderRow.signals.signalState, sig) & SIGNAL_PENDING) !== 0,
+    () => claimOutcome(pair.leaderRow.signals.outcome, { kind: "exited", code: 0 }),
+  );
+  const res = deliverLogicalJobControlSignal(
+    root,
+    pair.groupId,
+    [pair.leaderRow, pair.threadRow],
+    sig,
+  );
+  wdSpy.restore();
+  expect(wdSpy.fired).toBe(true);
+  expect(res.delivered).toBe(true);
+  expect(res.handled).toBe(true);
+  if (sig === Signal.SIGTSTP) expect(res.pids).toEqual([pair.threadPid]);
+  expect(isLogicalProcessStopped(root, pair.groupId)).toBe(false);
+  expect(controlLoad(pair.threadRow.signals.jobStop!, 0)).toBe(0);
+  expect((controlLoad(pair.leaderRow.signals.signalState, sig) & SIGNAL_PENDING) === 0).toBe(true);
+  expect(controlLoad(pair.leaderRow.signals.interrupt, 0)).toBe(0);
+  expect((controlLoad(pair.threadRow.signals.signalState, sig) & SIGNAL_PENDING) !== 0).toBe(true);
+  expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(sig);
+}
+
 function mountRegressionOwner(capacity: number) {
   const env = makeS2a2OwnerEnv({ capacity });
   const { service } = mountS2a2OwnerService(env, { includeTtyTable: true });
@@ -1052,41 +1165,6 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     expect(continuedLogicals).toEqual([groupId, bPid, cPid]);
   });
 
-  const spawnLeaderAndThread = (env: ReturnType<typeof makeS2a2OwnerEnv>, root: OwnerRoot) => {
-    const job = directoryState(env.root).job;
-    const leaderPid = env.root.pid;
-    const groupId = env.identities.pid();
-    const leaderHandle = reserveDirectorySpawn(
-      env.root,
-      groupId,
-      job,
-      leaderPid,
-      undefined,
-      false,
-      "independent",
-      "process",
-      { pgid: groupId, sid: leaderPid },
-    );
-    const leaderRow = directoryState(leaderHandle);
-    addLogicalMember(root, groupId, leaderHandle.slot, groupId, 1, leaderRow);
-
-    const threadPid = env.identities.pid();
-    const threadHandle = reserveDirectorySpawn(
-      leaderHandle,
-      threadPid,
-      job,
-      leaderPid,
-      undefined,
-      false,
-      "independent",
-      "thread",
-      { pgid: groupId, sid: leaderPid },
-    );
-    const threadRow = directoryState(threadHandle);
-    addLogicalMember(root, groupId, threadHandle.slot, threadPid, 1, threadRow);
-    return { groupId, leaderHandle, leaderRow, threadPid, threadHandle, threadRow };
-  };
-
   test("reaping the selected leader row during safePublishSignal falls through to a surviving live sibling for catchable SIGTSTP and non-waiter SIGCONT", () => {
     const { env, root } = mountRegressionOwner(10);
 
@@ -1158,8 +1236,8 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     expect(controlLoad(contPair.threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT);
   });
 
-  test("terminal but unreaped leader: exit before publish or without dequeue redirects cleanly, while dequeue+exit never double-delivers", () => {
-    const { env, root } = mountRegressionOwner(16);
+  test("terminal but unreaped leader: exit before publish or without dequeue redirects cleanly, while dequeue+exit (with or without reap) never double-delivers", () => {
+    const { env, root } = mountRegressionOwner(24);
 
     // 1. Caught SIGTSTP — exit BEFORE publish (while candidateRows checks sibling): dead leader
     // absorbs nothing and surviving sibling receives pending + interrupt.
@@ -1228,104 +1306,18 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     ).toBe(true);
     expect(controlLoad(preCont.threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT);
 
-    // 3. Caught SIGTSTP — leader DEQUEUES via takeSignal AND EXITS between publishSignal and
-    // post-publication revalidation: MUST NOT double-deliver to surviving sibling!
-    const dqStop = spawnLeaderAndThread(env, root);
-    controlStore(dqStop.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
-    controlStore(dqStop.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
-    let dequeuedStop = 0;
-    const dqStopSpy = spyOnceOnOutcomeCheck(
-      dqStop.leaderRow.signals.outcome,
-      () =>
-        (controlLoad(dqStop.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
-      () => {
-        dequeuedStop = takeSignal(
-          dqStop.leaderRow.signals.signalState,
-          dqStop.leaderRow.signals.interrupt,
-        );
-        claimOutcome(dqStop.leaderRow.signals.outcome, { kind: "exited", code: 0 });
-      },
-    );
-    const dqStopRes = deliverLogicalJobControlSignal(
-      root,
-      dqStop.groupId,
-      [dqStop.leaderRow, dqStop.threadRow],
-      Signal.SIGTSTP,
-    );
-    dqStopSpy.restore();
-    expect(dqStopSpy.fired).toBe(true);
-    expect(dequeuedStop).toBe(Signal.SIGTSTP);
-    expect(dqStopRes.delivered).toBe(true);
-    expect(dqStopRes.handled).toBe(true);
-    expect(dqStopRes.pids).toEqual([dqStop.groupId]);
-    expect(
-      (controlLoad(dqStop.threadRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) === 0,
-    ).toBe(true);
-    expect(controlLoad(dqStop.threadRow.signals.interrupt, 0)).toBe(0);
-
-    // 4. Caught non-waiter SIGCONT — running leader DEQUEUES via takeSignal AND EXITS between
+    // 3 & 4. Leader DEQUEUES via takeSignal and EXITS (both retained and reaped!) between
     // publishSignal and post-publication revalidation: MUST NOT double-deliver to surviving sibling!
-    const dqCont = spawnLeaderAndThread(env, root);
-    controlStore(dqCont.leaderRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
-    controlStore(dqCont.threadRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
-    let dequeuedCont = 0;
-    const dqContSpy = spyOnceOnOutcomeCheck(
-      dqCont.leaderRow.signals.outcome,
-      () =>
-        (controlLoad(dqCont.leaderRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) !== 0,
-      () => {
-        dequeuedCont = takeSignal(
-          dqCont.leaderRow.signals.signalState,
-          dqCont.leaderRow.signals.interrupt,
-        );
-        claimOutcome(dqCont.leaderRow.signals.outcome, { kind: "exited", code: 0 });
-      },
-    );
-    const dqContRes = deliverLogicalJobControlSignal(
-      root,
-      dqCont.groupId,
-      [dqCont.leaderRow, dqCont.threadRow],
-      Signal.SIGCONT,
-    );
-    dqContSpy.restore();
-    expect(dqContSpy.fired).toBe(true);
-    expect(dequeuedCont).toBe(Signal.SIGCONT);
-    expect(dqContRes.delivered).toBe(true);
-    expect(dqContRes.handled).toBe(true);
-    expect(
-      (controlLoad(dqCont.threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) === 0,
-    ).toBe(true);
-    expect(controlLoad(dqCont.threadRow.signals.interrupt, 0)).toBe(0);
+    assertDequeueExitNoDoubleDelivery(env, root, Signal.SIGTSTP, false);
+    assertDequeueExitNoDoubleDelivery(env, root, Signal.SIGCONT, false);
+    assertDequeueExitNoDoubleDelivery(env, root, Signal.SIGTSTP, true);
+    assertDequeueExitNoDoubleDelivery(env, root, Signal.SIGCONT, true);
 
-    // 5. Caught SIGTSTP — leader EXITS WITHOUT dequeuing between publishSignal and revalidation:
-    // atomic withdrawal clears leader's pending bit and redirects cleanly to surviving sibling!
-    const wdStop = spawnLeaderAndThread(env, root);
-    controlStore(wdStop.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
-    controlStore(wdStop.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
-    const wdStopSpy = spyOnceOnOutcomeCheck(
-      wdStop.leaderRow.signals.outcome,
-      () =>
-        (controlLoad(wdStop.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
-      () => claimOutcome(wdStop.leaderRow.signals.outcome, { kind: "exited", code: 0 }),
-    );
-    const wdStopRes = deliverLogicalJobControlSignal(
-      root,
-      wdStop.groupId,
-      [wdStop.leaderRow, wdStop.threadRow],
-      Signal.SIGTSTP,
-    );
-    wdStopSpy.restore();
-    expect(wdStopSpy.fired).toBe(true);
-    expect(wdStopRes.delivered).toBe(true);
-    expect(wdStopRes.handled).toBe(true);
-    expect(wdStopRes.pids).toEqual([wdStop.threadPid]);
-    expect(
-      (controlLoad(wdStop.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) === 0,
-    ).toBe(true);
-    expect(
-      (controlLoad(wdStop.threadRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
-    ).toBe(true);
-    expect(controlLoad(wdStop.threadRow.signals.interrupt, 0)).toBe(Signal.SIGTSTP);
+    // 5 & 6. Leader EXITS WITHOUT dequeuing between publishSignal and revalidation (both SIGTSTP
+    // and stopped non-waiter SIGCONT): atomic withdrawal clears leader pending+interrupt and
+    // redirects cleanly to surviving sibling (and resumes the stopped sibling on SIGCONT).
+    assertExitWithoutDequeueRedirects(env, root, Signal.SIGTSTP);
+    assertExitWithoutDequeueRedirects(env, root, Signal.SIGCONT);
   });
 
   test("P1 #5: controlling terminal survives leader exit in both notice orders and leader retire-image, then emits exactly one SIGHUP and one SIGCONT on last-member retirement", async () => {

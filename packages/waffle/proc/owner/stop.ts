@@ -191,20 +191,34 @@ function tryWithdrawUnconsumedPending(row: DirectoryProcess, signal: number): bo
   }
 }
 
-function safePublishSignal(
+function revalidateCommittedSignal(
   row: DirectoryProcess,
   signal: number,
+  action: ReturnType<typeof publishSignal>,
 ): ReturnType<typeof publishSignal> | undefined {
   try {
-    if (readOutcome(row.signals.outcome) !== null) return undefined;
-    const action = publishSignal(row.signals.signalState, signal);
     if (readOutcome(row.signals.outcome) === null) return action;
     if (action !== "handled" && action !== "blocked") return undefined;
     return tryWithdrawUnconsumedPending(row, signal) ? undefined : action;
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
+    return action === "handled" || action === "blocked" ? action : undefined;
+  }
+}
+
+function safePublishSignal(
+  row: DirectoryProcess,
+  signal: number,
+): ReturnType<typeof publishSignal> | undefined {
+  let action: ReturnType<typeof publishSignal>;
+  try {
+    if (readOutcome(row.signals.outcome) !== null) return undefined;
+    action = publishSignal(row.signals.signalState, signal);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
     return undefined;
   }
+  return revalidateCommittedSignal(row, signal, action);
 }
 
 function safeReadOutcome(row: DirectoryProcess): ReturnType<typeof readOutcome> | "collected" {
