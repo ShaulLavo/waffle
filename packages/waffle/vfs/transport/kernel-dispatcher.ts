@@ -917,16 +917,16 @@ export class VfsKernelDispatcher {
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Read interrupted before admission");
 
     const ofd = entry.ofd;
+    if (ofd.resource.kind !== "vfs") {
+      if (req.opcode === VfsOpcode.PREAD) {
+        throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
+      }
+      if (this.canAdmit(state)) this.finishOk(state, 0n, 0);
+      return;
+    }
+
     ofd.pinIo();
     try {
-      if (ofd.resource.kind !== "vfs") {
-        if (req.opcode === VfsOpcode.PREAD) {
-          throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
-        }
-        if (this.canAdmit(state)) this.finishOk(state, 0n, 0);
-        return;
-      }
-
       const file = ofd.resource.file;
       let frameSeq = 1;
       let totalSent = 0;
@@ -1048,15 +1048,16 @@ export class VfsKernelDispatcher {
     }
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write interrupted before admission");
 
+    if (ofd.resource.kind !== "vfs") {
+      if (req.opcode === VfsOpcode.PWRITE) {
+        throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
+      }
+      if (this.canAdmit(state)) this.finishOk(state, 0n, 0);
+      return;
+    }
+
     ofd.pinIo();
     try {
-      if (ofd.resource.kind !== "vfs") {
-        if (req.opcode === VfsOpcode.PWRITE) {
-          throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
-        }
-        if (this.canAdmit(state)) this.finishOk(state, 0n, 0);
-        return;
-      }
       await this.writeVfsOfd(state, req, ofd.resource.file, ofd.nonBlock, totalExpected, signal);
     } finally {
       await ofd.unpinIo();

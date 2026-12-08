@@ -331,8 +331,9 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       expect(got.errno).toBe(SUCCESS);
       expect(dec.decode(got.data)).toBe("still-live");
 
-      // Register poll_oneoff(FD_READ) BEFORE shutdown(SHUT_WR) and wait for the watch to install,
-      // proving shutdown advances NET_WORD_POLL_NOTIFY, wakes the FD_READ subscription, and delivers EOF.
+      // Register poll_oneoff(FD_READ) BEFORE shutdown(SHUT_WR) and wait for the watch to install.
+      // Because `client` has no signals configured, poll_oneoff waits without 10 ms rescans;
+      // Atomics.waitAsync on NET_WORD_POLL_NOTIFY proves shutdown actively notifies the waiter.
       const cliEp = await endpointForFd(h, client, cli.fd);
       const pollNotify = new Int32Array(client.laneSab, NET_WORD_POLL_NOTIFY * 4, 1);
       const { done: pollP } = await startAndWaitParked(cliEp, "onStateChange", () =>
@@ -344,6 +345,8 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         }),
       );
       const notifyBefore = Atomics.load(pollNotify, 0);
+      const waitNotified = Atomics.waitAsync(pollNotify, 0, notifyBefore);
+      expect(waitNotified.async).toBe(true);
       expect(
         (
           await server.call<{ errno: number }>({
@@ -353,7 +356,8 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
           })
         ).errno,
       ).toBe(SUCCESS);
-      const polled = await pollP;
+      const [polled, wakeResult] = await Promise.all([pollP, waitNotified.value]);
+      expect(wakeResult).toBe("ok");
       expect(Atomics.load(pollNotify, 0)).toBeGreaterThan(notifyBefore);
       expect(polled.errno).toBe(SUCCESS);
       expect(polled.nevents).toBe(1);
@@ -647,7 +651,9 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       const p1 = await h.spawnWorker();
       const p2 = await h.spawnWorker({ siblingOf: p1.identity });
 
-      // 1. Both read and write rights attenuation on socketpair ends.
+      // 1. Both read and write rights attenuation: verify BOTH worker-side ABI checks (p1) AND
+      // page router-level SlotAccess enforcement (p2 retains full local rights after p1 narrows
+      // the canonical slot table, forcing the request all the way to KernelSocketRouter.claimSocket).
       const pair = await p1.call<{ errno: number; fds: number[] }>({
         op: "socketpair",
         domain: NET_DOMAIN_UNIX,
@@ -656,6 +662,29 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       });
       expect(pair.errno).toBe(SUCCESS);
       const [sA, sB] = pair.fds as [number, number];
+      const sAKernel = await p1.call<{ kernelFd: number; slotIncarnation: number }>({
+        op: "kernelFdOf",
+        fd: sA,
+      });
+      const sBKernel = await p1.call<{ kernelFd: number; slotIncarnation: number }>({
+        op: "kernelFdOf",
+        fd: sB,
+      });
+      const sAP2 = (
+        await p2.call<{ fd: number }>({
+          op: "adoptSocket",
+          kernelFd: sAKernel.kernelFd,
+          slotIncarnation: sAKernel.slotIncarnation,
+        })
+      ).fd;
+      const sBP2 = (
+        await p2.call<{ fd: number }>({
+          op: "adoptSocket",
+          kernelFd: sBKernel.kernelFd,
+          slotIncarnation: sBKernel.slotIncarnation,
+        })
+      ).fd;
+
       expect(
         (
           await p1.call<{ ok: number }>({
@@ -668,6 +697,16 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       expect(
         (await p1.call<{ errno: number }>({ op: "send", fd: sA, data: enc.encode("no"), flags: 0 }))
           .errno,
+      ).toBe(EACCES);
+      expect(
+        (
+          await p2.call<{ errno: number }>({
+            op: "send",
+            fd: sAP2,
+            data: enc.encode("no-router"),
+            flags: 0,
+          })
+        ).errno,
       ).toBe(EACCES);
 
       expect(
@@ -682,6 +721,11 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       expect(
         (await p1.call<{ errno: number }>({ op: "recv", fd: sB, len: 16, flags: 0 })).errno,
       ).toBe(EACCES);
+      expect(
+        (await p2.call<{ errno: number }>({ op: "recv", fd: sBP2, len: 16, flags: 0 })).errno,
+      ).toBe(EACCES);
+      await p2.call({ op: "close", fd: sAP2 });
+      await p2.call({ op: "close", fd: sBP2 });
       await p1.call({ op: "close", fd: sA });
       await p1.call({ op: "close", fd: sB });
 

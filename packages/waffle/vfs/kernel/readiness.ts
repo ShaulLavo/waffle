@@ -31,9 +31,9 @@ interface WaitOptions {
 }
 
 /**
- * Shared lost-wake-safe & reentry-safe wait primitive backing both single-resource waits
- * and multi-FD `poll()`. Subscribes BEFORE scanning, guards against reentrant notification
- * while `check()` runs, and routes every throw/abort/timeout through one cleanup path.
+ * Lost-wake-safe & reentry-safe wait primitive backing `pollDescriptors()`.
+ * Subscribes BEFORE scanning, guards against reentrant notification while `check()` runs,
+ * and routes every throw/abort/timeout through one cleanup path.
  */
 function waitForPredicate<T>(
   subscribeAll: (onNotify: () => void, addUnsub: (fn: () => void) => void) => void,

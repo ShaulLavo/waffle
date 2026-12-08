@@ -258,8 +258,7 @@ function initWorker(msg: SocketWorkerInit): void {
     stderr: () => {},
     sleep: () => {},
     checkActive,
-    interrupt: signals?.interrupt,
-    interruptPending,
+    ...(signals ? { interrupt: signals.interrupt, interruptPending } : {}),
     wait: (word, expected, ms) => {
       checkActive();
       Atomics.wait(word as Int32Array, 0, expected, ms);
