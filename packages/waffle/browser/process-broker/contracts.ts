@@ -62,6 +62,7 @@ export interface SpawnedFilesystem {
 /** Per-Worker 4-byte park word hold shared with the VFS kernel Worker for wakeups and I13 release. */
 export interface OwnerImageExtra {
   readonly parkLane?: SharedArrayBuffer;
+  readonly onAccepted?: () => void;
   readonly onSettled?: (proven: boolean) => void;
 }
 export interface ParkKernelHold {

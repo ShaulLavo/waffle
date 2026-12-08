@@ -12,6 +12,7 @@ import {
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import type { SharedLinkPlan } from "../link/index.js";
 import {
+  registerOwnerWithThreadPark,
   subscribeVfsRuntimeHooks,
   ThreadParkHold,
   ThreadParkManager,
@@ -51,7 +52,12 @@ import {
 import { encodeOwnerSignalDisposition } from "../proc/owner/request-codec.js";
 import { ProcessOwnerService } from "../proc/owner/service.js";
 import { SequenceWait } from "../proc/owner/wake.js";
-import { setSignalDisposition, SignalDisposition, SIGNAL_PENDING } from "../proc/signals.js";
+import {
+  createLocalSignalTransport,
+  setSignalDisposition,
+  SignalDisposition,
+  SIGNAL_PENDING,
+} from "../proc/signals.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
@@ -1574,5 +1580,199 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     const p2 = await runtime.spawn("/bin/s1a-linked", []);
     const r2 = await p2.result;
     expect(r2.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+  });
+
+  test("async VFS attach preserves guest-armed WORD_REPLY_KICK_ARMED across resetLaneControlForAttach and wakes via port kick", async () => {
+    const engine = new VfsEngine();
+    await engine.mount({
+      at: "/",
+      driver: new TmpfsDriver({ volumeId: "s1a-attach-kick", budget: new TmpfsBudget(1 << 20) }),
+      type: "tmpfs",
+    });
+    const supervisor = new LaneSupervisor();
+    const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
+      useWaitAsyncDoorbell: false,
+      doorbellRecheckMs: null,
+    });
+    cleanups.push(() => dispatcher.close());
+
+    const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+    const ctrl = new Int32Array(sab);
+    Atomics.store(ctrl, WORD_OWNER_EPOCH, 1);
+    Atomics.store(ctrl, WORD_TARGET_GENERATION, 1);
+    const ch = new MessageChannel();
+    cleanups.push(() => {
+      ch.port1.close();
+      ch.port2.close();
+    });
+
+    // Simulate a dropped native waitAsync on the guest side so ONLY the port kick can wake attach.
+    const client = new VfsGuestClient({
+      laneId: 404,
+      sab,
+      doorbellPort: ch.port2,
+      ownerEpoch: 1,
+      caller: { uid: 1000, gid: 1000, groups: [], pid: 404, umask: 0o022 },
+      attachGeneration: 1,
+      replyRecheckMs: null,
+    });
+    cleanups.push(() => client.close());
+
+    // Start async call BEFORE attachLane runs; force waitForSeqChangeAsync to rely purely on port kick.
+    const portKickOnlyWait = (seq: number): Promise<void> => {
+      Reflect.set(client, "portListening", false);
+      const ensure = Reflect.get(client, "ensurePortListener") as () => void;
+      ensure.call(client);
+      const deferred = Promise.withResolvers<void>();
+      const wake = () => {
+        Reflect.set(client, "replyWake", undefined);
+        Atomics.store(ctrl, WORD_REPLY_KICK_ARMED, 0);
+        deferred.resolve();
+      };
+      Reflect.set(client, "replyWake", wake);
+      Atomics.store(ctrl, WORD_REPLY_KICK_ARMED, 1);
+      if (Atomics.load(ctrl, WORD_WAIT_SEQ) !== seq) wake();
+      return deferred.promise;
+    };
+    Reflect.set(client, "waitForSeqChangeAsync", portKickOnlyWait);
+
+    const pending = client.stat(encodeBytePath("/"));
+    await Bun.sleep(5);
+    expect(Atomics.load(ctrl, WORD_REPLY_KICK_ARMED)).toBe(1);
+
+    const admitted = supervisor.registerExternalLane(404, sab);
+    dispatcher.attachLane(admitted.view, ch.port1, {
+      caller: { uid: 1000, gid: 1000, groups: [], pid: 404, umask: 0o022 },
+      generation: 1,
+    });
+    const st = await Promise.race([
+      pending,
+      Bun.sleep(1500).then(() => {
+        throw new Error("async VFS attach lost its reply port kick");
+      }),
+    ]);
+    expect(st.kind).toBe("directory");
+  });
+
+  test("refused VFS reconnect keeps previous park reservation tracked and settles it cleanly on proven kernel exit", async () => {
+    const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
+    const fs = new SharedFilesystem({ storage: "memory" });
+    await fs.ready();
+
+    const identity = fs.createIdentity();
+    const hold1 = new ThreadParkHold(reservations, identity.pid, false);
+    const conn1 = fs.connect(identity, null, undefined, hold1.vfsHold());
+    cleanups.push(() => conn1.port.close());
+    await Bun.sleep(20);
+    expect(ledger.snapshot().reservedBytes).toBe(4);
+
+    // Force the replacement attachGuestLane to reject with a clean refusal error.
+    const host = Reflect.get(fs, "host") as {
+      attachGuestLane: (...args: unknown[]) => Promise<void>;
+    };
+    const origAttach = host.attachGuestLane.bind(host);
+    host.attachGuestLane = () => Promise.reject(new Error("refused replacement attach"));
+
+    const hold2 = new ThreadParkHold(reservations, identity.pid, false);
+    const conn2 = fs.connect(identity, null, undefined, hold2.vfsHold());
+    cleanups.push(() => conn2.port.close());
+    await Bun.sleep(20);
+    host.attachGuestLane = origAttach;
+
+    // Refused replacement released hold2 while keeping hold1 retained until proven kernel exit.
+    expect(hold2.isReleased).toBe(true);
+    expect(hold1.isReleased).toBe(false);
+    expect(ledger.snapshot().reservedBytes).toBe(4);
+
+    await fs.dispose();
+    reservations.dispose();
+    fireReceipts();
+    expect(hold1.isReleased).toBe(true);
+    expect(ledger.snapshot().reservedBytes).toBe(0);
+    expect(ledger.snapshot().debtBytes).toBe(0);
+  });
+
+  test("ambiguous ProcessOwnerHost.registerImage send transitions ThreadParkHold to permanent debt instead of settling proven", async () => {
+    const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
+    let postCount = 0;
+    const fakeWorker = {
+      postMessage() {
+        postCount++;
+        if (postCount > 1) throw new Error("ambiguous wrapper send failure");
+      },
+      terminate() {},
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      dispatchEvent: () => true,
+    } as unknown as Worker;
+
+    const { host, transport, fakeIdentity, rootKey } = makeFakeOwnerFixture(
+      reservations,
+      () => fakeWorker,
+    );
+    const hold = new ThreadParkHold(reservations, transport.pid, false);
+    let errorCalled = false;
+    const registerFailing = (extra?: {
+      readonly parkLane: SharedArrayBuffer;
+      readonly onAccepted: () => void;
+      readonly onSettled: (proven: boolean) => void;
+    }) => host.registerImage(rootKey, transport, fakeIdentity, "guest", host.allocateArea(), extra);
+    const markError = () => {
+      errorCalled = true;
+    };
+    const attempt = () => registerOwnerWithThreadPark(hold, registerFailing, markError);
+    expect(attempt).toThrow();
+    expect(errorCalled).toBe(true);
+    await expect(host.ownerExitProof).rejects.toThrow(/unproven/i);
+
+    host.dispose();
+    reservations.dispose();
+    fireReceipts();
+    expect(hold.isReleased).toBe(false);
+    expect(ledger.snapshot().debtBytes).toBeGreaterThanOrEqual(4);
+  });
+
+  test("wait_job blocks with Infinity when wake is registered/shared, and uses bounded rescan for unregistered callers", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const sharedWake = new Int32Array(new SharedArrayBuffer(4));
+    const independentWake = new Int32Array(new SharedArrayBuffer(4));
+
+    const runCase = (opts: {
+      readonly sharedServiceWake: boolean;
+      readonly withRegisterJobWake: boolean;
+    }): number[] => {
+      let emptyChecks = 0;
+      const seenTimeouts: number[] = [];
+      const abi = new ProcessABI({
+        pid: 1,
+        processIdentity: { pid: 1, parentPid: 0 },
+        signals: createLocalSignalTransport(),
+        fs: undefined as never,
+        memory: () => memory,
+        descriptors: new DescriptorTable(),
+        wake: opts.sharedServiceWake ? sharedWake : independentWake,
+        wait: (timeout) => {
+          seenTimeouts.push(timeout);
+        },
+        service: {
+          wake: opts.sharedServiceWake ? sharedWake : undefined,
+          registerJobWake: opts.withRegisterJobWake ? () => () => {} : undefined,
+          jobEmpty: () => {
+            emptyChecks++;
+            return emptyChecks >= 2;
+          },
+          waitJob: () => ({ kind: "exited", code: 0, status: 0 }),
+          jobOf: () => 1,
+        } as unknown as ConstructorParameters<typeof ProcessABI>[0]["service"],
+      });
+      const rc = abi.imports.wait_job!(2, 0, 64);
+      expect(rc).toBe(0);
+      return seenTimeouts;
+    };
+
+    expect(runCase({ sharedServiceWake: true, withRegisterJobWake: false })).toEqual([Infinity]);
+    expect(runCase({ sharedServiceWake: false, withRegisterJobWake: true })).toEqual([Infinity]);
+    expect(runCase({ sharedServiceWake: false, withRegisterJobWake: false })).toEqual([10]);
   });
 });

@@ -26,6 +26,7 @@ export interface AuthoritySpawnLane {
 }
 
 interface LaneParkEntry {
+  readonly laneId: number;
   readonly pid: number;
   readonly view: Int32Array;
   readonly hold: ParkHoldHandle;
@@ -34,6 +35,7 @@ interface LaneParkEntry {
 /** Tracks per-lane 4-byte park word holds and owner-loss listeners for `SharedFilesystem`. */
 export class SharedFsParkRegistry {
   private readonly laneParks = new Map<number, LaneParkEntry>();
+  private readonly retainedParks = new Set<LaneParkEntry>();
   private readonly ownerLostListeners = new Set<() => void>();
   private readonly stopListeners = new Set<() => void>();
 
@@ -49,12 +51,16 @@ export class SharedFsParkRegistry {
     return this.laneParks.get(laneId)?.pid;
   }
 
+  private allEntries(): LaneParkEntry[] {
+    return Array.from(this.laneParks.values()).concat(Array.from(this.retainedParks));
+  }
+
   exposeAll(): void {
-    for (const park of this.laneParks.values()) park.hold.expose();
+    for (const park of this.allEntries()) park.hold.expose();
   }
 
   exposeProcess(pid: number): void {
-    for (const park of this.laneParks.values()) {
+    for (const park of this.allEntries()) {
       if (park.pid === pid) park.hold.expose();
     }
   }
@@ -65,22 +71,51 @@ export class SharedFsParkRegistry {
     park: ParkHoldHandle | undefined,
     accepting: boolean,
     exposed: boolean,
-  ): SharedArrayBuffer | undefined {
-    if (!park) return undefined;
+  ): { readonly sab: SharedArrayBuffer | undefined; readonly replaced: LaneParkEntry | undefined } {
+    const previous = this.laneParks.get(laneId);
+    if (!park) {
+      if (previous) {
+        this.laneParks.delete(laneId);
+        this.retainedParks.add(previous);
+      }
+      return { sab: undefined, replaced: previous };
+    }
     if (!accepting) {
       park.release();
-      return undefined;
+      return { sab: undefined, replaced: undefined };
     }
     if (exposed) park.expose();
-    this.laneParks.set(laneId, { pid, view: new Int32Array(park.sab), hold: park });
-    return park.sab;
+    if (previous) this.retainedParks.add(previous);
+    this.laneParks.set(laneId, { laneId, pid, view: new Int32Array(park.sab), hold: park });
+    return { sab: park.sab, replaced: previous };
   }
 
-  releaseForLane(laneId: number): void {
+  releaseReplaced(entry: LaneParkEntry | undefined): void {
+    if (!entry || !this.retainedParks.delete(entry)) return;
+    entry.hold.release();
+  }
+
+  releaseForLane(laneId: number, hold?: ParkHoldHandle): void {
     const entry = this.laneParks.get(laneId);
-    if (!entry) return;
+    if (!entry || (hold !== undefined && entry.hold !== hold)) return;
     this.laneParks.delete(laneId);
     entry.hold.release();
+  }
+
+  /** Settle replaced/new park holds for an async guest-lane attach or refusal. */
+  bindGuestAttach(
+    attach: Promise<unknown>,
+    laneId: number,
+    park: ParkHoldHandle | undefined,
+    replaced: LaneParkEntry | undefined,
+    onRefused: (error: unknown) => boolean,
+  ): void {
+    void attach.then(
+      () => this.releaseReplaced(replaced),
+      (error: unknown) => {
+        if (onRefused(error) && park) this.releaseForLane(laneId, park);
+      },
+    );
   }
 
   releaseForPid(pid: number): void {
@@ -89,17 +124,24 @@ export class SharedFsParkRegistry {
       this.laneParks.delete(laneId);
       entry.hold.release();
     }
+    for (const entry of Array.from(this.retainedParks)) {
+      if (entry.pid !== pid) continue;
+      this.retainedParks.delete(entry);
+      entry.hold.release();
+    }
   }
 
   releaseAll(): void {
-    const entries = Array.from(this.laneParks.values());
+    const entries = this.allEntries();
     this.laneParks.clear();
+    this.retainedParks.clear();
     for (const entry of entries) entry.hold.release();
   }
 
   markAllUnproven(): void {
-    const entries = Array.from(this.laneParks.values());
+    const entries = this.allEntries();
     this.laneParks.clear();
+    this.retainedParks.clear();
     for (const entry of entries) entry.hold.unproven();
   }
 
@@ -113,13 +155,19 @@ export class SharedFsParkRegistry {
 
   wakeLane(laneId: number): void {
     const entry = this.laneParks.get(laneId);
-    if (!entry) return;
-    Atomics.add(entry.view, 0, 1);
-    Atomics.notify(entry.view, 0);
+    if (entry) {
+      Atomics.add(entry.view, 0, 1);
+      Atomics.notify(entry.view, 0);
+    }
+    for (const retained of this.retainedParks) {
+      if (retained.laneId !== laneId) continue;
+      Atomics.add(retained.view, 0, 1);
+      Atomics.notify(retained.view, 0);
+    }
   }
 
   wakeAllAndNotifyLost(): void {
-    for (const park of this.laneParks.values()) {
+    for (const park of this.allEntries()) {
       Atomics.add(park.view, 0, 1);
       Atomics.notify(park.view, 0);
     }

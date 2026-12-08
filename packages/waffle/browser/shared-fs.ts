@@ -800,7 +800,7 @@ export class SharedFilesystem {
     park: ParkKernelHold | undefined,
   ): SharedArrayBuffer | undefined {
     const exposed = this.embedderKernel || this.lanesHandedOut || this.exposedPids.has(pid);
-    return this.parks.postingPark(pid, laneId, park, this.host.accepting, exposed);
+    return this.parks.postingPark(pid, laneId, park, this.host.accepting, exposed).sab;
   }
 
   /**
@@ -902,35 +902,34 @@ export class SharedFilesystem {
     const channel = new MessageChannelConstructor();
     const attachGeneration = beginLaneAttach(identity.sab);
     this.lanes.set(identity.laneId, identity);
-    const previousPark = this.parks.holdFor(identity.laneId);
-    const parkSab = this.postingPark(identity.pid, identity.laneId, park);
+    const { sab: parkSab, replaced: previousPark } = this.parks.postingPark(
+      identity.pid,
+      identity.laneId,
+      park,
+      this.host.accepting,
+      this.embedderKernel || this.lanesHandedOut || this.exposedPids.has(identity.pid),
+    );
     if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId));
     this.postingLane(identity);
-    void this.host
-      .attachGuestLane(
-        identity.laneId,
-        identity.pid,
-        identity.sab,
-        channel.port1,
-        identity.caller,
-        attachGeneration,
-        identity.slotTable,
-        parkSab,
-      )
-      .then(
-        () => {
-          previousPark?.release();
-        },
-        (error: unknown) => {
-          if (laneTargetGeneration(identity.sab) !== attachGeneration) return;
-          revokeVfsIdentity(identity);
-          this.parks.wakeLane(identity.laneId);
-          if (!this.canReleaseRefusedAttach(error)) return;
-          this.lanes.delete(identity.laneId);
-          this.unpinLane(identity.pid, identity.laneId);
-          this.parks.releaseForLane(identity.laneId);
-        },
-      );
+    const attach = this.host.attachGuestLane(
+      identity.laneId,
+      identity.pid,
+      identity.sab,
+      channel.port1,
+      identity.caller,
+      attachGeneration,
+      identity.slotTable,
+      parkSab,
+    );
+    this.parks.bindGuestAttach(attach, identity.laneId, park, previousPark, (error) => {
+      if (laneTargetGeneration(identity.sab) !== attachGeneration) return false;
+      revokeVfsIdentity(identity);
+      this.parks.wakeLane(identity.laneId);
+      if (!this.canReleaseRefusedAttach(error)) return false;
+      this.lanes.delete(identity.laneId);
+      this.unpinLane(identity.pid, identity.laneId);
+      return true;
+    });
     return { ...identity, port: channel.port2, attachGeneration };
   }
 

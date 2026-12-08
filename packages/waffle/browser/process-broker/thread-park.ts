@@ -276,23 +276,28 @@ export function registerOwnerWithThreadPark<T>(
   threadPark: ThreadParkHold | undefined,
   register: (extra?: {
     readonly parkLane: SharedArrayBuffer;
+    readonly onAccepted: () => void;
     readonly onSettled: (proven: boolean) => void;
   }) => T | undefined,
   onError: () => void,
 ): T | undefined {
   threadPark?.retain("owner");
+  let accepted = false;
   try {
     const extra = threadPark
       ? {
           parkLane: threadPark.sab,
+          onAccepted: () => {
+            accepted = true;
+          },
           onSettled: (proven: boolean) => threadPark.settle("owner", proven),
         }
       : undefined;
     const owner = register(extra);
-    if (!owner) threadPark?.settle("owner", true);
+    if (!owner && !accepted) threadPark?.settle("owner", true);
     return owner;
   } catch (error) {
-    threadPark?.settle("owner", true);
+    if (!accepted) threadPark?.settle("owner", true);
     onError();
     throw error;
   }

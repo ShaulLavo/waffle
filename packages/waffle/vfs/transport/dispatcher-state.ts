@@ -23,7 +23,6 @@ import {
   WORD_KICK_ARMED,
   WORD_OPCODE,
   WORD_PIN_DESC_ID,
-  WORD_REPLY_KICK_ARMED,
   WORD_REQUEST_INCARNATION,
   WORD_STATE,
   WORD_WATCH_KICK_ARMED,
@@ -235,7 +234,7 @@ export function resetLaneControlForAttach(ctrl: Int32Array): void {
   Atomics.store(ctrl, WORD_CANCEL, 0);
   Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
   Atomics.store(ctrl, WORD_KICK_ARMED, 0);
-  Atomics.store(ctrl, WORD_REPLY_KICK_ARMED, 0);
+  // Preserve WORD_REPLY_KICK_ARMED: a guest awaiting attach may already have armed it.
   Atomics.store(ctrl, WORD_WATCH_KICK_ARMED, 0);
   Atomics.store(ctrl, WORD_PIN_DESC_ID, 0);
   // Preserve monotonic WORD_DOORBELL_SEQ across re-attaches so a waiting reader never sees wrap/rewind.

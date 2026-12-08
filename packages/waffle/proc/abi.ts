@@ -63,6 +63,8 @@ import {
 } from "./tty/table.js";
 import { readOutcome, waitStatus } from "./outcome.js";
 import { WasiExit } from "../core/wasi.js";
+
+const UNREGISTERED_JOB_WAIT_MS = 10;
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
 import {
@@ -1048,10 +1050,16 @@ export class ProcessABI {
     const release = wake
       ? this.options.service.registerJobWake?.(this.options.pid, job, wake)
       : undefined;
+    const word = wake ?? this.signalView.physicalInterrupt;
+    // Block timer-free whenever a publisher wakes `word` (shared directory wake or registered job wake);
+    // standalone/unregistered callers without a completion publisher fall back to bounded rescan.
+    const waitTimeout =
+      release !== undefined || (wake !== undefined && sameWord(this.options.service.wake, wake))
+        ? Infinity
+        : UNREGISTERED_JOB_WAIT_MS;
     try {
       for (;;) {
         this.checkFatal();
-        const word = wake ?? this.signalView.physicalInterrupt;
         const sequence = controlLoad(word, 0);
         this.afterJobControlAction();
         const result = this.tryWaitJob(job, ptr);
@@ -1062,8 +1070,8 @@ export class ProcessABI {
         this.checkFatal();
         if (flags === 1) return -ProcessErrno.AGAIN;
         if (this.pending()) return -27; // EINTR; no signal consumed.
-        if (this.options.wait) this.options.wait(Infinity, word, sequence);
-        else controlWait(word, 0, sequence);
+        if (this.options.wait) this.options.wait(waitTimeout, word, sequence);
+        else controlWait(word, 0, sequence, waitTimeout);
       }
     } finally {
       release?.();

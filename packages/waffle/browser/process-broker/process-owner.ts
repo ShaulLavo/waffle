@@ -592,6 +592,7 @@ export class ProcessOwnerHost {
     area: OwnerRequestArea = this.allocateArea(),
     extra?: {
       readonly parkLane?: SharedArrayBuffer;
+      readonly onAccepted?: () => void;
       readonly onSettled?: (proven: boolean) => void;
     },
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
@@ -612,6 +613,9 @@ export class ProcessOwnerHost {
     this.lanes.set(key, new OwnerLaneView(area));
     // The page end belongs to the join, not the image: image shutdown never touches it.
     this.joins.open(key, workerProcessState(transport).rootPid, attachments.port1);
+    // Register the settlement witness before posting so any fault or ambiguous send settles it.
+    if (extra?.onSettled) this.imageSettledHooks.set(key, extra.onSettled);
+    extra?.onAccepted?.();
     try {
       this.post(
         {
@@ -637,9 +641,17 @@ export class ProcessOwnerHost {
       this.joins.ownerSettled(key);
       this.lanes.delete(key);
       this.settleImageArea(key);
+      // Only a provably unsent registration (never recorded or dropped by dropUnsent) settles true;
+      // an ambiguous send keeps its ownerBacking and waits for proven ownerExited or unproven fault.
+      if (!this.ownerBackings.has(key)) {
+        const onSettled = this.imageSettledHooks.get(key);
+        if (onSettled) {
+          this.imageSettledHooks.delete(key);
+          onSettled(true);
+        }
+      }
       throw error;
     }
-    if (extra?.onSettled) this.imageSettledHooks.set(key, extra.onSettled);
     // Only page-held images (`embedder` and `command`) keep their attachment & kick ports on the page;
     // a launched guest transfers both ports to its Worker and is never patched here.
     if (holder !== "guest" && this.joins.has(key)) {

@@ -1,4 +1,4 @@
-import { Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
+import { atomicsLoad, Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js";
 import type { CallerContext, PathStat } from "../types.js";
@@ -245,7 +245,7 @@ export class GuestStatCache {
   lookup(caller: CallerContext, rawPath: Uint8Array, follow: boolean): CachedStatEntry | undefined {
     this.assertOwnerLive();
     if (this.maxEntries <= 0 || rawPath.byteLength === 0 || rawPath[0] !== 0x2f) return undefined;
-    const curEpoch = Atomics.load(this.ctrl, WORD_NAMESPACE_EPOCH);
+    const curEpoch = atomicsLoad(this.ctrl, WORD_NAMESPACE_EPOCH);
     if (curEpoch === NAMESPACE_EPOCH_DISABLED || curEpoch !== this.epoch) {
       this.entries.clear();
       this.epoch = curEpoch;
@@ -259,7 +259,7 @@ export class GuestStatCache {
       return undefined;
     }
     this.assertOwnerLive();
-    if (Atomics.load(this.ctrl, WORD_NAMESPACE_EPOCH) !== curEpoch) {
+    if (atomicsLoad(this.ctrl, WORD_NAMESPACE_EPOCH) !== curEpoch) {
       this.entries.clear();
       this.misses++;
       return undefined;
@@ -288,7 +288,7 @@ export class GuestStatCache {
       return;
     }
     if (rawPath.byteLength === 0 || rawPath[0] !== 0x2f) return;
-    if (Atomics.load(this.ctrl, WORD_NAMESPACE_EPOCH) !== replyEpoch) return;
+    if (atomicsLoad(this.ctrl, WORD_NAMESPACE_EPOCH) !== replyEpoch) return;
     if (this.epoch !== replyEpoch) {
       this.entries.clear();
       this.epoch = replyEpoch;

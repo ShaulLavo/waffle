@@ -12,8 +12,11 @@ import {
   atomicsWaitAsyncFor,
   cancelTimeout,
   closePort,
+  createDeferredVoid,
   postPortMessage,
+  raceNativePromises,
   scheduleTimeout,
+  setPortMessageHandler,
 } from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
@@ -273,7 +276,7 @@ export class VfsGuestClient {
     this.ownerLost = true;
     this.replyWake?.();
     if (this.portListening) {
-      this.port.onmessage = null;
+      setPortMessageHandler(this.port, null);
       this.portListening = false;
     }
     closePort(this.port);
@@ -1051,7 +1054,7 @@ export class VfsGuestClient {
   }
 
   private async waitForAttachAsync(): Promise<void> {
-    const cancel = Promise.withResolvers<void>();
+    const cancel = createDeferredVoid();
     this.attachCancelled = false;
     this.cancelAttachWait = cancel.resolve;
     await this.pollAttachReadyAsync(cancel.promise);
@@ -1079,7 +1082,7 @@ export class VfsGuestClient {
       const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
       if (this.checkAttachReady()) return;
       try {
-        await Promise.race([this.waitForSeqChangeAsync(seq), cancelled]);
+        await raceNativePromises(this.waitForSeqChangeAsync(seq), cancelled);
       } finally {
         this.replyWake?.();
       }
@@ -1346,9 +1349,9 @@ export class VfsGuestClient {
   private ensurePortListener(): void {
     if (this.portListening) return;
     this.portListening = true;
-    this.port.onmessage = () => {
+    setPortMessageHandler(this.port, () => {
       this.replyWake?.();
-    };
+    });
   }
 
   /**
@@ -1359,7 +1362,7 @@ export class VfsGuestClient {
     if (this.ownerLost) return;
     const ctrl = this.view.ctrl;
     this.ensurePortListener();
-    const waiter = Promise.withResolvers<void>();
+    const waiter = createDeferredVoid();
     let settled = false;
     let timer: ReturnType<typeof scheduleTimeout> | undefined;
     const finish = () => {

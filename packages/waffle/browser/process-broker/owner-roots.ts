@@ -622,6 +622,7 @@ export class OwnerRoots {
     filesystem: FilesystemIdentity,
     extra?: {
       readonly parkLane?: SharedArrayBuffer;
+      readonly onAccepted?: () => void;
       readonly onSettled?: (proven: boolean) => void;
     },
   ) {
