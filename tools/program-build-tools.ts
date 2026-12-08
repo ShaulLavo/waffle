@@ -1048,6 +1048,7 @@ export function verifyStandaloneWasiModule(path: string, options: StandaloneWasi
     `${path}: standalone stock-WASI artifact must not link shared __wasilibc_set_initial_cwd`,
   );
   verifyNoLibcProfileImports(path, module);
+  verifyRuntimeNet(path, module, "none");
   if (options.allowDirectAbiProbe) {
     assert.notEqual(
       cwdImportIndex,
@@ -1062,7 +1063,6 @@ export function verifyStandaloneWasiModule(path: string, options: StandaloneWasi
     `${path}: standalone stock-WASI artifact must not import runtime_proc.cwd`,
   );
   verifyRuntimeProc(path, module, names, "none");
-  verifyRuntimeNet(path, module, "none");
 }
 
 export function verifyWasiGuest(path: string, options: WasiGuestVerification = {}) {

@@ -971,6 +971,7 @@ function verifyRouteArtifact(
         filesystemAdapter: artifact.filesystemAdapter,
         commandCwd: "none",
         runtimeProc: route.admissionProfile === "patched-libc-signals" ? "signals" : "none",
+        runtimeNet: "none",
       });
       return;
     }

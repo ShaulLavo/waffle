@@ -558,6 +558,25 @@ test("a stock link may import no runtime_fs import of Waffle's libc profile", ()
       () => verifyStandaloneWasiModule(netOnly),
       /must not import runtime_net\.socket;/,
     );
+    // A direct ABI probe that imports both runtime_proc.cwd and runtime_net.socket must also fail.
+    const text = new TextEncoder();
+    const enc = (value: string) => [value.length].concat(Array.from(text.encode(value)));
+    const probeImports = [2]
+      .concat(enc("runtime_proc"), enc("cwd"), [0, 0])
+      .concat(enc("runtime_net"), enc("socket"), [0, 0]);
+    const directProbeWithNet = resolve(root, "direct-probe-net.wasm");
+    writeFileSync(
+      directProbeWithNet,
+      new Uint8Array(
+        [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 2, probeImports.length].concat(
+          probeImports,
+        ),
+      ),
+    );
+    assert.throws(
+      () => verifyStandaloneWasiModule(directProbeWithNet, { allowDirectAbiProbe: true }),
+      /must not import runtime_net\.socket;/,
+    );
     assert.throws(
       () => verifyWasiGuest(netOnly, { commandCwd: "none", runtimeNet: "none" }),
       /must not import runtime_net\.socket;/,

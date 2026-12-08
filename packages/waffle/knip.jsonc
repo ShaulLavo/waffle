@@ -197,6 +197,7 @@
         "testing/page-runner/storage-page.ts",
         "tests/memory-group-browser{,-runner}.ts",
         "tests/fixtures/memory-group-worker.ts",
+        "tests/fixtures/n1-signal-gate-worker.ts",
       ],
       "project": [
         "*.ts",

@@ -77,14 +77,15 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
     });
     const SIGUSR1 = 10;
     const WINDOW = 1 << 20;
-    const FRAME = 65_536;
+    const GATE_RELEASED = 1;
+    const signalGateSab = new SharedArrayBuffer(4);
+    const signalGate = new Int32Array(signalGateSab);
     let ctrlController: ReadableStreamDefaultController<Uint8Array> | undefined;
     let signalGuest: ((sig: number) => Promise<void>) | undefined;
 
     function createDataStream(tag: number, ready: number, ack: number, port: number) {
       let pulls = 0;
       let sigStarted = false;
-      let sigDone = false;
       return {
         remote: { address: "198.51.100.42", port, family: "IPv4" as const },
         readable: new ReadableStream<Uint8Array>({
@@ -100,17 +101,15 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
               controller.enqueue(new Uint8Array([tag]));
               return;
             }
-            // pull >= 3 runs only after Frame 1 called consumed(65536); fire SIGUSR1 now and
-            // keep feeding frames until signal delivery resolves so read/readv cannot drain early.
+            // pull >= 3 runs only after Frame 1 called consumed(65536). Publish SIGUSR1 via the
+            // process owner and release Frame 2's worker gate ONLY after publication completes.
             if (!sigStarted) {
               sigStarted = true;
               void signalGuest?.(SIGUSR1).then(() => {
-                sigDone = true;
+                Atomics.store(signalGate, 0, GATE_RELEASED);
+                Atomics.notify(signalGate, 0);
                 ctrlController?.enqueue(new Uint8Array([ack]));
               });
-            }
-            if (!sigDone) {
-              controller.enqueue(new Uint8Array(FRAME).fill(tag));
             }
           },
         }),
@@ -119,9 +118,16 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
     }
 
     try {
-      runtime.registerAdapter("libc-net-nb", (context, service) =>
-        service.launchWorker(context, {
-          worker: new URL("../browser/preview1-worker.ts", import.meta.url).href,
+      runtime.registerAdapter("libc-net-nb", (context, service) => {
+        const workerRequest = {
+          module: context.module,
+          args: context.request.argv,
+          env: context.request.env,
+          interruptible: context.interruptible,
+          signalGate: signalGateSab,
+        };
+        return service.launchWorker(context, {
+          worker: new URL("./fixtures/n1-signal-gate-worker.ts", import.meta.url).href,
           networkConnect: async (target) => {
             if (target.port === 9001) {
               return {
@@ -135,17 +141,12 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
               };
             }
             if (target.port === 9002) return createDataStream(0x61, 0x31, 0x41, 9002);
-            if (target.port === 9003) return createDataStream(0x62, 0x32, 0x42, 9003);
+            if (target.port === 9003) return createDataStream(0x00, 0x32, 0x42, 9003);
             throw new NetConnectError("ECONNREFUSED", "unexpected port");
           },
-          request: {
-            module: context.module,
-            args: context.request.argv,
-            env: context.request.env,
-            interruptible: context.interruptible,
-          },
-        }),
-      );
+          request: workerRequest,
+        });
+      });
       runtime.registerProgram("/bin/libc-sockets", { adapter: "libc-net-nb", source });
       await runtime.filesystem.writeFile("/bin/libc-sockets", source, { mode: 0o755 });
       const handle = runtime.spawn("/bin/libc-sockets", ["--outbound-nonblock-read-signal"], {
@@ -158,6 +159,8 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
       expect(new TextDecoder().decode(stdout.bytes)).toBe("libc-sockets-nb-read-signal: ok\n");
       expect(exit).toMatchObject({ kind: "exited", code: 0 });
     } finally {
+      Atomics.store(signalGate, 0, GATE_RELEASED);
+      Atomics.notify(signalGate, 0);
       await runtime.dispose();
     }
   }, 60_000);
