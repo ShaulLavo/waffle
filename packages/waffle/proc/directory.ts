@@ -1,4 +1,10 @@
-import { TaggedCells, packedControl, controlCas, controlLoad, controlStore } from "./control.js";
+import {
+  TaggedCells,
+  packedControl,
+  controlCas,
+  controlCasCommitted,
+  controlLoad,
+} from "./control.js";
 import {
   OutcomeCell,
   OUTCOME_LIVE_FLAGS_MASK,
@@ -757,10 +763,23 @@ export function confirmDirectoryProcess(handle: DirectoryHandle): void {
   // Cache the typed leader outcome before a consuming wait can recycle its process row.
   if (state.pid === state.jobLeaderPid) claimOutcome(state.jobOutcome, outcome);
   sealDirectorySignals(row(handle.directory, handle.slot), handle.pid);
-  controlStore(state.confirmed, 0, 1);
-  if (controlCas(state.jobConfirmed, 0, 0, 1) === 0) releaseJobPending(state);
+  // Decrement job pending before `confirmed` makes the row individually collectible,
+  // so a spinning waiter cannot collect it and skip `releaseJobPending` with SRCH.
+  if (controlCasCommitted(state.jobConfirmed, 0, 0, 1)) releaseJobPending(state);
+  publishProcessConfirmed(state);
   retireOrphans(handle);
   wakeDirectory(handle.directory);
+}
+/**
+ * Releasing the last pending job unit can let `collectDirectoryJob` retire this row before
+ * `confirmed` is written; an already-collected incarnation still finishes orphan/wake cleanup.
+ */
+function publishProcessConfirmed(state: ReturnType<typeof directoryState>): void {
+  try {
+    controlCasCommitted(state.confirmed, 0, 0, 1);
+  } catch (error) {
+    rethrowUnlessCollected(error);
+  }
 }
 /**
  * The last pending decrement lets a waiter collect the job before `add` rechecks the header,
