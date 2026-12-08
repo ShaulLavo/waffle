@@ -233,6 +233,7 @@ function inspectTypeSection(path: string, section: BinaryReader): FunctionSignat
 interface ParsedImports {
   readonly funcTypes: number[];
   readonly tagTypes: number[];
+  readonly forkBeginIndex: number;
   readonly forkRestoreIndex: number;
 }
 
@@ -245,6 +246,7 @@ function inspectImportSection(
   const funcTypes: number[] = [];
   const tagTypes: number[] = [];
   const seenFork = new Set<string>();
+  let forkBeginIndex = -1;
   let forkRestoreIndex = -1;
 
   for (let index = 0; index < count; index++) {
@@ -260,6 +262,7 @@ function inspectImportSection(
         signatureMatches(types[typeIndex], expectedFork),
         `${path}: invalid runtime_proc.${name} signature`,
       );
+      if (name === "fork_begin") forkBeginIndex = funcTypes.length;
       if (name === "fork_restore") forkRestoreIndex = funcTypes.length;
       funcTypes.push(typeIndex);
       seenFork.add(name);
@@ -285,7 +288,7 @@ function inspectImportSection(
   for (const name of forkProfileImports) {
     assert.ok(seenFork.has(name), `${path}: fork guest is missing runtime_proc.${name}`);
   }
-  return { funcTypes, tagTypes, forkRestoreIndex };
+  return { funcTypes, tagTypes, forkBeginIndex, forkRestoreIndex };
 }
 
 function inspectFunctionSection(section: BinaryReader, funcTypes: number[]): void {
@@ -836,6 +839,7 @@ export interface ParsedForkModule {
   readonly funcTypes: readonly number[];
   readonly tagTypes: readonly number[];
   readonly functions: readonly DecodedFunction[];
+  readonly forkBeginIndex: number;
   readonly forkRestoreIndex: number;
   readonly stackPointerGlobal: number;
   readonly addressTaken: ReadonlySet<number>;
@@ -850,6 +854,7 @@ export function parseForkModule(path: string, bytes: Uint8Array): ParsedForkModu
   let funcTypes: number[] = [];
   let tagTypes: number[] = [];
   let importedFunctionCount = 0;
+  let forkBeginIndex = -1;
   let forkRestoreIndex = -1;
   let stackPointerGlobal = -1;
   let startFunc: number | undefined;
@@ -871,6 +876,7 @@ export function parseForkModule(path: string, bytes: Uint8Array): ParsedForkModu
       funcTypes = parsed.funcTypes;
       tagTypes = parsed.tagTypes;
       importedFunctionCount = funcTypes.length;
+      forkBeginIndex = parsed.forkBeginIndex;
       forkRestoreIndex = parsed.forkRestoreIndex;
     } else if (kind === 3) inspectFunctionSection(section, funcTypes);
     else if (kind === 6) stackPointerGlobal = inspectGlobalSection(path, section, addressTaken);
@@ -903,6 +909,7 @@ export function parseForkModule(path: string, bytes: Uint8Array): ParsedForkModu
     funcTypes,
     tagTypes,
     functions,
+    forkBeginIndex,
     forkRestoreIndex,
     stackPointerGlobal,
     addressTaken,
