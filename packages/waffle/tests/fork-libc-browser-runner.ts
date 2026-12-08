@@ -1,7 +1,105 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { Page } from "playwright";
 import { engines, runIsolatedPages } from "./isolated-page-runner.js";
-import type { LibcFixtureReport } from "./libc-fixture-browser.js";
+import type { LibcFixturePhaseState, LibcFixtureReport } from "./libc-fixture-browser.js";
+
+// Generous per-case hang guard: twice the 60 s guest deadlineMs, well under the 600 s runner cap.
+const CASE_HANG_CAP_MS = 120_000;
+const PHASE_PROBE_MS = 2_000;
+const MAX_PAGE_ERRORS = 20;
+
+async function readPagePhase(page: Page): Promise<LibcFixturePhaseState | string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const probe = page.evaluate(async () => {
+      const host = globalThis as {
+        __waffleLibcPhase?: LibcFixturePhaseState;
+        __waffleLibcSnapshot?: () => Promise<LibcFixturePhaseState | null>;
+      };
+      if (host.__waffleLibcSnapshot) return await host.__waffleLibcSnapshot();
+      return host.__waffleLibcPhase ?? null;
+    });
+    const timedOut = new Promise<string>((resolveTimeout) => {
+      timer = setTimeout(() => resolveTimeout("page-unresponsive"), PHASE_PROBE_MS);
+    });
+    const observed = await Promise.race([probe, timedOut]);
+    return observed ?? "no-phase-recorded";
+  } catch (error) {
+    return `probe-failed: ${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function assertCaseReport(
+  engine: string | undefined,
+  entry: BrowserCase,
+  report: LibcFixtureReport,
+): void {
+  if (entry.expectFailure) {
+    const failed = report.exit?.kind === "exited" && report.exit.code === 1;
+    const uncaughtWasmException = /WebAssembly\.Exception|wasm exception/i.test(report.stderr);
+    if (!failed || !uncaughtWasmException || report.stdout !== "wrapper-child-before-exit\n") {
+      throw new Error(
+        `${engine}: ${entry.file} wrapper control did not trap on escaped fork frame\nexit: ${JSON.stringify(report.exit)}\nstdout:\n${report.stdout}\nstderr:\n${report.stderr}`,
+      );
+    }
+    return;
+  }
+  const exited = report.exit?.kind === "exited" && report.exit.code === 0;
+  if (!exited || report.stdout !== entry.expected || report.stderr !== "") {
+    throw new Error(
+      `${engine}: ${entry.file} failed\nstdout:\n${report.stdout}\nstderr:\n${report.stderr}`,
+    );
+  }
+}
+
+async function evaluateCaseWithDiagnostics(
+  page: Page,
+  engine: string | undefined,
+  entry: BrowserCase,
+  pageErrors: readonly string[],
+): Promise<LibcFixtureReport> {
+  const work = page.evaluate(
+    async ({ file, args, noStart, badWasm }) => {
+      const path = "/tests.js";
+      const module: typeof import("./libc-fixture-browser.js") = await import(path);
+      const source = new Uint8Array(await (await fetch(`/${file}`)).arrayBuffer());
+      const extra: Record<string, Uint8Array> =
+        args[0] === "--enoexec-targets"
+          ? {
+              "/bin/no-start": new Uint8Array(noStart),
+              "/no-start": source,
+              "/bin/bad-wasm": new Uint8Array(badWasm),
+              "/rel-dir/rel-cmd": source,
+            }
+          : {};
+      return module.runLibcFixture(file, source, args, extra);
+    },
+    {
+      file: entry.file,
+      args: entry.args,
+      noStart: noStartWasmBytes,
+      badWasm: badWasmBytes,
+    },
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolveTimeout) => {
+    timer = setTimeout(() => resolveTimeout("timeout"), CASE_HANG_CAP_MS);
+  });
+  try {
+    const outcome = await Promise.race([work, timedOut]);
+    if (outcome !== "timeout") return outcome;
+    void work.catch(() => {});
+    const phase = await readPagePhase(page);
+    throw new Error(
+      `${engine}: ${entry.file} hung past ${CASE_HANG_CAP_MS} ms (phase=${JSON.stringify(phase)}, pageErrors=${JSON.stringify(pageErrors)})`,
+    );
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 const directory = process.env.WAFFLE_LIBC_FIXTURES;
 if (!directory) throw new Error("set WAFFLE_LIBC_FIXTURES to the built libc fixture directory");
@@ -77,52 +175,32 @@ await runIsolatedPages({
   parallelEngines: true,
   async evaluate(page) {
     const engine = page.context().browser()?.browserType().name();
+    const pageErrors: string[] = [];
+    const recordError = (entry: string) => {
+      if (pageErrors.length >= MAX_PAGE_ERRORS) pageErrors.shift();
+      pageErrors.push(entry);
+    };
+    const onPageError = (error: Error) => recordError(`pageerror: ${error.message}`);
+    const onConsole = (message: { type(): string; text(): string }) => {
+      if (message.type() === "error") recordError(`console.error: ${message.text()}`);
+    };
+    page.on("pageerror", onPageError);
+    page.on("console", onConsole);
     const results = [];
-    for (const entry of cases) {
-      const report: LibcFixtureReport = await page.evaluate(
-        async ({ file, args, noStart, badWasm }) => {
-          const path = "/tests.js";
-          const module: typeof import("./libc-fixture-browser.js") = await import(path);
-          const source = new Uint8Array(await (await fetch(`/${file}`)).arrayBuffer());
-          const extra: Record<string, Uint8Array> =
-            args[0] === "--enoexec-targets"
-              ? {
-                  "/bin/no-start": new Uint8Array(noStart),
-                  "/no-start": source,
-                  "/bin/bad-wasm": new Uint8Array(badWasm),
-                  "/rel-dir/rel-cmd": source,
-                }
-              : {};
-          return module.runLibcFixture(file, source, args, extra);
-        },
-        {
-          file: entry.file,
-          args: entry.args,
-          noStart: noStartWasmBytes,
-          badWasm: badWasmBytes,
-        },
-      );
-      console.log(
-        JSON.stringify({ engine, file: entry.file, args: entry.args, exit: report.exit }),
-      );
-      if (entry.expectFailure) {
-        const failed = report.exit?.kind === "exited" && report.exit.code === 1;
-        const uncaughtWasmException = /WebAssembly\.Exception|wasm exception/i.test(report.stderr);
-        if (!failed || !uncaughtWasmException || report.stdout !== "wrapper-child-before-exit\n") {
-          throw new Error(
-            `${engine}: ${entry.file} wrapper control did not trap on escaped fork frame\nexit: ${JSON.stringify(report.exit)}\nstdout:\n${report.stdout}\nstderr:\n${report.stderr}`,
-          );
-        }
-      } else {
-        const exited = report.exit?.kind === "exited" && report.exit.code === 0;
-        if (!exited || report.stdout !== entry.expected || report.stderr !== "") {
-          throw new Error(
-            `${engine}: ${entry.file} failed\nstdout:\n${report.stdout}\nstderr:\n${report.stderr}`,
-          );
-        }
+    try {
+      for (const entry of cases) {
+        pageErrors.length = 0;
+        const report = await evaluateCaseWithDiagnostics(page, engine, entry, pageErrors);
+        console.log(
+          JSON.stringify({ engine, file: entry.file, args: entry.args, exit: report.exit }),
+        );
+        assertCaseReport(engine, entry, report);
+        results.push({ file: entry.file, args: entry.args, ok: true });
       }
-      results.push({ file: entry.file, args: entry.args, ok: true });
+      return { engine, results };
+    } finally {
+      page.off("pageerror", onPageError);
+      page.off("console", onConsole);
     }
-    return { engine, results };
   },
 });
