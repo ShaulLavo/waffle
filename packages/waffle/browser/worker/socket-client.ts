@@ -17,6 +17,13 @@ import {
   Uint8ArrayConstructor,
 } from "../../proc/intrinsics.ts";
 import {
+  RestartClass,
+  RestartError,
+  runInterruptibleImport,
+  type RestartClassValue,
+  type SignalDispatcherHandle,
+} from "../../core/control/signal-restart.js";
+import {
   NET_LANE_HEADER_BYTES,
   NET_LANE_PAYLOAD_BYTES,
   NET_RECV_CONTINUE_NONBLOCK,
@@ -65,15 +72,11 @@ import {
 } from "../net/socket-lane-layout.js";
 
 const WASI_FDFLAG_NONBLOCK = 0x04;
+const NO_POST_EFFECT = { postEffect: false } as const;
 
-export type RestartClass = "restart" | "nohand";
-
-/**
- * Injectable signal restart policy hook (pre-Stream-S1 default: `"eintr"`).
- * Once Stream S1 exposes handler `SA_RESTART` flags, `browser/worker.ts` supplies this callback
- * so `"restart"` ops retry transparently while `"nohand"` ops always return `EINTR`.
- */
-export type SignalRestartPolicy = (restartClass: RestartClass) => "restart" | "eintr";
+function replyRestartClass(replyKind: number): RestartClassValue {
+  return replyKind === NET_REPLY_RESTART ? RestartClass.SYS : RestartClass.NOHAND;
+}
 
 export interface SocketDescriptorGrant {
   readonly kernelFd: number;
@@ -95,7 +98,8 @@ export interface KernelSocketClientOptions {
   interruptPending(): boolean;
   /** Mask-aware `SIGPIPE` publisher invoked on `EPIPE` without `MSG_NOSIGNAL`. */
   raiseSigpipe(): void;
-  readonly signalRestartPolicy?: SignalRestartPolicy;
+  /** Canonical per-image signal dispatcher replacing pre-S1 restart hooks. */
+  readonly signalDispatcher?: SignalDispatcherHandle;
 }
 
 interface RawReply {
@@ -196,7 +200,7 @@ export class KernelSocketClient {
   private readonly parkIfJobStopped: (() => void) | undefined;
   private readonly interruptPending: () => boolean;
   private readonly raiseSigpipe: () => void;
-  private readonly signalRestartPolicy: SignalRestartPolicy | undefined;
+  private readonly signalDispatcher: SignalDispatcherHandle | undefined;
   private nextSeq = 1;
   private nextCallId = 1;
   private disposed = false;
@@ -217,14 +221,7 @@ export class KernelSocketClient {
     this.parkIfJobStopped = options.parkIfJobStopped;
     this.interruptPending = options.interruptPending;
     this.raiseSigpipe = options.raiseSigpipe;
-    this.signalRestartPolicy = options.signalRestartPolicy;
-  }
-
-  /** Resolve a Page restart reply through `checkActive` and the injectable `signalRestartPolicy`. */
-  resolveRestart(replyKind: number): "restart" | "eintr" {
-    this.checkActive();
-    const restartClass: RestartClass = replyKind === NET_REPLY_RESTART ? "restart" : "nohand";
-    return this.signalRestartPolicy ? this.signalRestartPolicy(restartClass) : "eintr";
+    this.signalDispatcher = options.signalDispatcher;
   }
 
   socket(domain: number, typeWithFlags: number, protocol: number): SocketCreateResult {
@@ -278,18 +275,24 @@ export class KernelSocketClient {
 
   connect(grant: SocketDescriptorGrant, addrBytes: Uint8Array): number {
     if (typedArrayLength(addrBytes) > NET_LANE_PAYLOAD_BYTES) return EINVAL;
-    for (;;) {
-      const reply = this.request(NetOp.CONNECT, grant, 0, 0, 0, 0, addrBytes, true);
-      if (reply.kind === NET_REPLY_DONE) return reply.errno;
-      if (this.resolveRestart(reply.kind) === "restart") continue;
-      return EINTR;
-    }
+    return runInterruptibleImport(
+      this.signalDispatcher,
+      () => {
+        const reply = this.request(NetOp.CONNECT, grant, 0, 0, 0, 0, addrBytes, true);
+        if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
+        return reply.errno;
+      },
+      () => EINTR,
+      NO_POST_EFFECT,
+    );
   }
 
   accept4(grant: SocketDescriptorGrant, flags: number): SocketAcceptResult {
-    for (;;) {
-      const reply = this.request(NetOp.ACCEPT4, grant, flags, 0, 0, 0, undefined, true);
-      if (reply.kind === NET_REPLY_DONE) {
+    return runInterruptibleImport(
+      this.signalDispatcher,
+      () => {
+        const reply = this.request(NetOp.ACCEPT4, grant, flags, 0, 0, 0, undefined, true);
+        if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
         const peerAddr = this.copyReplyPayload(reply.payloadLen);
         return {
           errno: reply.errno,
@@ -299,17 +302,17 @@ export class KernelSocketClient {
           nonBlock: reply.val3 !== 0,
           peerAddr,
         };
-      }
-      if (this.resolveRestart(reply.kind) === "restart") continue;
-      return {
+      },
+      () => ({
         errno: EINTR,
         kernelFd: -1,
         slotIncarnation: 0,
         cloexec: false,
         nonBlock: false,
         peerAddr: new Uint8ArrayConstructor(0),
-      };
-    }
+      }),
+      NO_POST_EFFECT,
+    );
   }
 
   getsockname(grant: SocketDescriptorGrant): SocketBytesResult {
@@ -361,23 +364,11 @@ export class KernelSocketClient {
       const end = Math.min(total, offset + NET_LANE_PAYLOAD_BYTES);
       const chunkLen = end - offset;
       const chunk = typedArraySubarray(data, offset, end);
-      const reply = this.request(NetOp.SEND, grant, frameFlags, callId, 0, 0, chunk, true);
-      if (reply.kind !== NET_REPLY_DONE) {
-        if (offset > 0) return { errno: 0, count: offset };
-        if (this.resolveRestart(reply.kind) === "restart") continue;
-        return { errno: EINTR, count: 0 };
-      }
-      if (reply.errno !== 0) {
-        if (offset > 0) return { errno: 0, count: offset };
-        return this.handleSendErrno(reply.errno, frameFlags);
-      }
-      offset += reply.val0;
-      if (reply.val0 < chunkLen) {
-        return { errno: 0, count: offset };
-      }
-      if (reply.val1 === NET_SEND_FLAG_NONBLOCK) {
-        frameFlags |= NET_MSG_DONTWAIT;
-      }
+      const step = this.sendFrame(grant, frameFlags, callId, chunk, offset);
+      if (step.done) return step.result;
+      offset += step.written;
+      if (step.written < chunkLen) return { errno: 0, count: offset };
+      if (step.nextNonblock) frameFlags |= NET_MSG_DONTWAIT;
     }
     return { errno: 0, count: offset };
   }
@@ -450,20 +441,54 @@ export class KernelSocketClient {
     return id;
   }
 
+  private sendFrame(
+    grant: SocketDescriptorGrant,
+    frameFlags: number,
+    callId: number,
+    chunk: Uint8Array,
+    offset: number,
+  ):
+    | { readonly done: true; readonly result: SocketCountResult }
+    | { readonly done: false; readonly written: number; readonly nextNonblock: boolean } {
+    return runInterruptibleImport(
+      this.signalDispatcher,
+      () => {
+        const reply = this.request(NetOp.SEND, grant, frameFlags, callId, 0, 0, chunk, true);
+        if (reply.kind !== NET_REPLY_DONE) {
+          if (offset > 0) return { done: true, result: { errno: 0, count: offset } };
+          throw new RestartError(replyRestartClass(reply.kind));
+        }
+        if (reply.errno !== 0) {
+          if (offset > 0) return { done: true, result: { errno: 0, count: offset } };
+          return { done: true, result: this.handleSendErrno(reply.errno, frameFlags) };
+        }
+        return {
+          done: false,
+          written: reply.val0,
+          nextNonblock: reply.val1 === NET_SEND_FLAG_NONBLOCK,
+        };
+      },
+      () => ({ done: true, result: { errno: EINTR, count: 0 } }),
+      NO_POST_EFFECT,
+    );
+  }
+
   private finishSendSingle(
     grant: SocketDescriptorGrant,
     data: Uint8Array,
     flags: number,
   ): SocketCountResult {
-    for (;;) {
-      const reply = this.request(NetOp.SEND, grant, flags, 0, 0, 0, data, true);
-      if (reply.kind !== NET_REPLY_DONE) {
-        if (this.resolveRestart(reply.kind) === "restart") continue;
-        return { errno: EINTR, count: 0 };
-      }
-      if (reply.errno !== 0) return this.handleSendErrno(reply.errno, flags);
-      return { errno: 0, count: reply.val0 };
-    }
+    return runInterruptibleImport(
+      this.signalDispatcher,
+      () => {
+        const reply = this.request(NetOp.SEND, grant, flags, 0, 0, 0, data, true);
+        if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
+        if (reply.errno !== 0) return this.handleSendErrno(reply.errno, flags);
+        return { errno: 0, count: reply.val0 };
+      },
+      () => ({ errno: EINTR, count: 0 }),
+      NO_POST_EFFECT,
+    );
   }
 
   private handleSendErrno(errno: number, flags: number): SocketCountResult {
@@ -480,36 +505,91 @@ export class KernelSocketClient {
     flags: number,
   ): SocketCountResult {
     const requested = typedArrayLength(out);
-    for (;;) {
-      const reply = this.request(NetOp.RECV, grant, requested, flags, 0, 0, undefined, true);
-      if (reply.kind !== NET_REPLY_DONE) {
-        if (this.resolveRestart(reply.kind) === "restart") continue;
-        return { errno: EINTR, count: 0 };
-      }
-      if (reply.errno !== 0) return { errno: reply.errno, count: 0 };
-      const totalSnap = Math.min(reply.val0, requested);
-      let copied = Math.min(reply.payloadLen, totalSnap);
-      if (copied > 0) {
-        typedArraySet(out, typedArraySubarray(this.payload, 0, copied), 0);
-      }
-      while (copied < totalSnap) {
-        const next = this.request(
-          NetOp.PEEK_NEXT,
+    return runInterruptibleImport(
+      this.signalDispatcher,
+      () => {
+        const reply = this.request(NetOp.RECV, grant, requested, flags, 0, 0, undefined, true);
+        if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
+        if (reply.errno !== 0) return { errno: reply.errno, count: 0 };
+        const totalSnap = Math.min(reply.val0, requested);
+        let copied = Math.min(reply.payloadLen, totalSnap);
+        if (copied > 0) {
+          typedArraySet(out, typedArraySubarray(this.payload, 0, copied), 0);
+        }
+        while (copied < totalSnap) {
+          const next = this.request(
+            NetOp.PEEK_NEXT,
+            undefined,
+            totalSnap - copied,
+            0,
+            0,
+            0,
+            undefined,
+            false,
+          );
+          if (next.errno !== 0 || next.payloadLen === 0) break;
+          const take = Math.min(next.payloadLen, totalSnap - copied);
+          typedArraySet(out, typedArraySubarray(this.payload, 0, take), copied);
+          copied += take;
+        }
+        return { errno: 0, count: copied };
+      },
+      () => ({ errno: EINTR, count: 0 }),
+      NO_POST_EFFECT,
+    );
+  }
+
+  private recvConsumeFrame(
+    grant: SocketDescriptorGrant,
+    out: Uint8Array,
+    frameCap: number,
+    frameFlags: number,
+    callId: number,
+    copied: number,
+    remaining: number,
+  ):
+    | { readonly done: true; readonly result: SocketCountResult }
+    | {
+        readonly done: false;
+        readonly taken: number;
+        readonly stop: boolean;
+        readonly nextNonblock: boolean;
+      } {
+    return runInterruptibleImport(
+      this.signalDispatcher,
+      () => {
+        const reply = this.request(
+          NetOp.RECV,
+          grant,
+          frameCap,
+          frameFlags,
+          callId,
+          0,
           undefined,
-          totalSnap - copied,
-          0,
-          0,
-          0,
-          undefined,
-          false,
+          true,
         );
-        if (next.errno !== 0 || next.payloadLen === 0) break;
-        const take = Math.min(next.payloadLen, totalSnap - copied);
-        typedArraySet(out, typedArraySubarray(this.payload, 0, take), copied);
-        copied += take;
-      }
-      return { errno: 0, count: copied };
-    }
+        if (reply.kind !== NET_REPLY_DONE) {
+          if (copied > 0) return { done: true, result: { errno: 0, count: copied } };
+          throw new RestartError(replyRestartClass(reply.kind));
+        }
+        if (reply.errno !== 0) {
+          if (copied > 0) return { done: true, result: { errno: 0, count: copied } };
+          return { done: true, result: { errno: reply.errno, count: 0 } };
+        }
+        const take = Math.min(reply.payloadLen, remaining);
+        if (take > 0) {
+          typedArraySet(out, typedArraySubarray(this.payload, 0, take), copied);
+        }
+        return {
+          done: false,
+          taken: take,
+          stop: take === 0 || reply.val1 === NET_RECV_STOP,
+          nextNonblock: reply.val1 === NET_RECV_CONTINUE_NONBLOCK,
+        };
+      },
+      () => ({ done: true, result: { errno: EINTR, count: 0 } }),
+      NO_POST_EFFECT,
+    );
   }
 
   private recvConsume(
@@ -524,34 +604,19 @@ export class KernelSocketClient {
     while (copied < requested) {
       const remaining = requested - copied;
       const frameCap = Math.min(remaining, NET_LANE_PAYLOAD_BYTES);
-      const reply = this.request(
-        NetOp.RECV,
+      const step = this.recvConsumeFrame(
         grant,
+        out,
         frameCap,
         frameFlags,
         callId,
-        0,
-        undefined,
-        true,
+        copied,
+        remaining,
       );
-      if (reply.kind !== NET_REPLY_DONE) {
-        if (copied > 0) return { errno: 0, count: copied };
-        if (this.resolveRestart(reply.kind) === "restart") continue;
-        return { errno: EINTR, count: 0 };
-      }
-      if (reply.errno !== 0) {
-        if (copied > 0) return { errno: 0, count: copied };
-        return { errno: reply.errno, count: 0 };
-      }
-      const take = Math.min(reply.payloadLen, remaining);
-      if (take > 0) {
-        typedArraySet(out, typedArraySubarray(this.payload, 0, take), copied);
-        copied += take;
-      }
-      if (take === 0 || reply.val1 === NET_RECV_STOP) break;
-      if (reply.val1 === NET_RECV_CONTINUE_NONBLOCK) {
-        frameFlags |= NET_MSG_DONTWAIT;
-      }
+      if (step.done) return step.result;
+      copied += step.taken;
+      if (step.stop) break;
+      if (step.nextNonblock) frameFlags |= NET_MSG_DONTWAIT;
     }
     return { errno: 0, count: copied };
   }

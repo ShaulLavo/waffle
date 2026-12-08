@@ -35,7 +35,7 @@ import {
   NET_WORD_CLOSED,
 } from "../browser/net/socket-lane-layout.js";
 import { ProcessABI } from "../proc/abi.js";
-import { PollKind } from "../proc/abi-poll.js";
+import { PollKind } from "../proc/abi/poll.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import { attachPipeEndpoint, PipeController, PipePublicationRegistry } from "../proc/pipes.js";
 import { createRuntime } from "../runtime.js";

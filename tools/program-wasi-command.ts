@@ -11,12 +11,27 @@ import {
   signalMask,
   takeSignal,
 } from "../packages/waffle/proc/signals.ts";
-import { ProcessError } from "../packages/waffle/proc/types.ts";
+import { ProcessError, Signal } from "../packages/waffle/proc/types.ts";
 
 const EFAULT = 21;
+const EINTR = 27;
 const EINVAL = 28;
 const ENOSYS = 52;
 const ENOTTY = 59;
+const RAW_SIGINFO_BYTES = 24;
+const SIGSET_BYTES = 8;
+const MODE_DEFAULT = 0;
+const MODE_HANDLE = 2;
+const MODE_RAISE = 3;
+const MODE_CHECK_FATAL = 4;
+const MODE_QUERY = 5;
+const MODE_CRITICAL_ENTER = 6;
+const MODE_CRITICAL_EXIT = 7;
+const MODE_CRITICAL_EXIT_DISPATCH = 8;
+const CHLD_FLAG_MASK = 0x300;
+const SIGMASK_NO_DISPATCH = 0x100;
+const DISPATCH_RAN = 1;
+const MAX_SIGNAL_NESTING = 64;
 const unsupported = () => ENOSYS;
 
 /**
@@ -72,44 +87,97 @@ function signalResult(run: () => number): number {
   }
 }
 
+function dispatchStandaloneSignals(
+  getDispatch: (() => unknown) | undefined,
+  counters: { criticalDepth: number; hostDepth: number },
+): void {
+  const fn = getDispatch?.();
+  if (typeof fn !== "function" || counters.criticalDepth > 0) return;
+  const dispatch = fn as () => number;
+  while (counters.criticalDepth === 0 && counters.hostDepth < MAX_SIGNAL_NESTING) {
+    const savedCritical = counters.criticalDepth;
+    counters.criticalDepth = savedCritical + 1;
+    counters.hostDepth++;
+    let flags = 0;
+    try {
+      flags = dispatch() | 0;
+    } finally {
+      counters.hostDepth--;
+      counters.criticalDepth = savedCritical;
+    }
+    if ((flags & DISPATCH_RAN) === 0) break;
+  }
+}
+
 /**
- * `runtime_proc.signal`, `signal_mask` and `signal_pending` for one command outside Waffle,
- * over the kernel's own signal cells. Waffle's libc links them for `abort()` and the POSIX
- * signal calls. A default action that ends the command throws `CommandSignalExit`.
+ * `runtime_proc` signal imports (`signal`, `signal_mask`, `signal_pending`, `claim_signal`,
+ * `sigsuspend`) for one command outside Waffle, over the kernel's own signal cells. Waffle's libc
+ * links them for `abort()` and the POSIX signal calls. A default action that ends the command
+ * throws `CommandSignalExit`.
  */
-export function commandSignalImports(memory: () => WebAssembly.Memory) {
+export function commandSignalImports(
+  memory: () => WebAssembly.Memory,
+  getDispatch?: () => unknown,
+) {
   const state = createSignalState();
-  const view = (ptr: number) => {
+  const counters = { criticalDepth: 0, hostDepth: 0 };
+  const view = (ptr: number, length = SIGSET_BYTES) => {
     ptr >>>= 0;
     const buffer = memory().buffer;
-    if (ptr + 8 > buffer.byteLength) return undefined;
-    return new DataView(buffer, ptr, 8);
+    if (ptr + length > buffer.byteLength) return undefined;
+    return new DataView(buffer, ptr, length);
   };
   return {
     signal(signal: number, mode: number): number {
-      if (signal === 0 && mode === 0) return takeSignal(state);
-      if (signal === 0 && mode === 4) return 0;
-      return signalResult(() => {
-        if (mode === 5) return signalDisposition(state, signal);
-        if (mode === 3) {
-          if (publishSignal(state, signal) === "default") throw new CommandSignalExit(signal);
+      if (signal === 0) {
+        if (mode === MODE_DEFAULT) return takeSignal(state);
+        if (mode === MODE_CHECK_FATAL) return 0;
+        if (mode === MODE_CRITICAL_ENTER) {
+          counters.criticalDepth++;
           return 0;
         }
-        if (mode !== 0 && mode !== 1 && mode !== 2) return -EINVAL;
-        if (setSignalDisposition(state, signal, mode)) throw new CommandSignalExit(signal);
+        if (mode === MODE_CRITICAL_EXIT) {
+          if (counters.criticalDepth > 0) counters.criticalDepth--;
+          return 0;
+        }
+        if (mode === MODE_CRITICAL_EXIT_DISPATCH) {
+          if (counters.criticalDepth > 0) counters.criticalDepth--;
+          dispatchStandaloneSignals(getDispatch, counters);
+          return 0;
+        }
+        return -EINVAL;
+      }
+      return signalResult(() => {
+        if (mode === MODE_QUERY) return signalDisposition(state, signal);
+        const chldFlags = mode & CHLD_FLAG_MASK;
+        const baseMode = mode & ~CHLD_FLAG_MASK;
+        if (baseMode < MODE_DEFAULT || baseMode > MODE_RAISE) return -EINVAL;
+        if (chldFlags !== 0 && (signal !== Signal.SIGCHLD || baseMode === MODE_RAISE)) {
+          return -EINVAL;
+        }
+        if (baseMode === MODE_RAISE) {
+          if (publishSignal(state, signal) === "default") throw new CommandSignalExit(signal);
+          dispatchStandaloneSignals(getDispatch, counters);
+          return 0;
+        }
+        if (baseMode > MODE_HANDLE) return -EINVAL;
+        if (setSignalDisposition(state, signal, baseMode)) throw new CommandSignalExit(signal);
         return 0;
       });
     },
     signal_mask(how: number, setPtr: number, oldPtr: number): number {
+      const noDispatch = (how & SIGMASK_NO_DISPATCH) !== 0;
+      const baseHow = how & ~SIGMASK_NO_DISPATCH;
       const old = oldPtr === 0 ? undefined : view(oldPtr);
       const set = setPtr === 0 ? undefined : view(setPtr);
       if ((oldPtr !== 0 && !old) || (setPtr !== 0 && !set)) return -EFAULT;
       return signalResult(() => {
         const change = set
-          ? changeSignalMask(state, how, set.getBigUint64(0, true))
+          ? changeSignalMask(state, baseHow, set.getBigUint64(0, true))
           : { previous: signalMask(state), fatal: 0 };
         old?.setBigUint64(0, change.previous, true);
         if (change.fatal) throw new CommandSignalExit(change.fatal);
+        if (set && !noDispatch) dispatchStandaloneSignals(getDispatch, counters);
         return 0;
       });
     },
@@ -119,14 +187,47 @@ export function commandSignalImports(memory: () => WebAssembly.Memory) {
       target.setBigUint64(0, blockedPendingSignals(state), true);
       return 0;
     },
+    claim_signal(infoPtr: number): number {
+      const target = view(infoPtr, RAW_SIGINFO_BYTES);
+      if (!target) return -EFAULT;
+      const sig = takeSignal(state);
+      if (sig === 0) return 0;
+      for (let offset = 0; offset < RAW_SIGINFO_BYTES; offset += 4) {
+        target.setInt32(offset, 0, true);
+      }
+      return sig;
+    },
+    sigsuspend(maskPtr: number, maskLen: number): number {
+      const len = maskLen >>> 0;
+      if (len !== 0 && len !== SIGSET_BYTES) return -EINVAL;
+      const maskView = len === SIGSET_BYTES ? view(maskPtr, SIGSET_BYTES) : undefined;
+      if (len === SIGSET_BYTES && !maskView) return -EFAULT;
+      return signalResult(() => {
+        const oldMask = maskView
+          ? changeSignalMask(state, 2, maskView.getBigUint64(0, true))
+          : undefined;
+        if (oldMask?.fatal) throw new CommandSignalExit(oldMask.fatal);
+        dispatchStandaloneSignals(getDispatch, counters);
+        if (oldMask) {
+          const restored = changeSignalMask(state, 2, oldMask.previous);
+          if (restored.fatal) throw new CommandSignalExit(restored.fatal);
+          dispatchStandaloneSignals(getDispatch, counters);
+        }
+        return -EINTR;
+      });
+    },
   };
 }
 
 /** The `runtime_proc` namespace a Waffle command needs outside Waffle: its cwd, signals, and TTY stubs. */
-export function commandProcessImports(memory: () => WebAssembly.Memory, cwd: string) {
+export function commandProcessImports(
+  memory: () => WebAssembly.Memory,
+  cwd: string,
+  getDispatch?: () => unknown,
+) {
   return {
     cwd: commandCwdImport(memory, cwd),
-    ...commandSignalImports(memory),
+    ...commandSignalImports(memory, getDispatch),
     tty_openpt: () => -ENOSYS,
     tty_open_peer: () => -ENOSYS,
     tty_ioctl: () => -ENOTTY,
@@ -144,10 +245,15 @@ export function runWasiCommand(module: WebAssembly.Module, options: WasiCommandO
   const { args, env, preopens, cwd } = options;
   const wasi = new WASI({ version: "preview1", args, env, preopens, returnOnExit: true });
   let memory: WebAssembly.Memory | undefined;
-  const runtimeProc = commandProcessImports(() => {
-    if (!memory) throw new Error("WASI command memory is required before runtime_proc");
-    return memory;
-  }, cwd);
+  let dispatchExport: unknown;
+  const runtimeProc = commandProcessImports(
+    () => {
+      if (!memory) throw new Error("WASI command memory is required before runtime_proc");
+      return memory;
+    },
+    cwd,
+    () => dispatchExport,
+  );
   const instance = new WebAssembly.Instance(module, {
     ...wasi.getImportObject(),
     runtime_proc: runtimeProc,
@@ -156,6 +262,7 @@ export function runWasiCommand(module: WebAssembly.Module, options: WasiCommandO
   if (!(instance.exports.memory instanceof WebAssembly.Memory))
     throw new Error("Expected a WASI command exporting memory");
   memory = instance.exports.memory;
+  dispatchExport = instance.exports.__waffle_signal_dispatch;
   try {
     return wasi.start(instance);
   } catch (error) {

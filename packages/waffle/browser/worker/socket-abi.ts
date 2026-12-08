@@ -28,6 +28,7 @@ import {
 } from "../../proc/intrinsics.ts";
 
 const RangeErrorConstructor = RangeError;
+import type { SignalDispatcherHandle } from "../../core/control/signal-restart.js";
 import { NET_SOCK_CLOEXEC, type SocketLaneConnection } from "../net/socket-lane-layout.js";
 import {
   KernelSocketClient,
@@ -54,6 +55,7 @@ export interface SocketAbiOptions {
   memory(): WebAssembly.Memory;
   checkActive(): void;
   guardImport?(): void;
+  readonly signalDispatcher?: SignalDispatcherHandle;
 }
 
 export type RuntimeNetImports = Record<string, (...args: number[]) => number>;
@@ -106,7 +108,8 @@ function writeOutputSpan(
  * `DescriptorTable`, and `VfsRuntimeClient` host.
  */
 export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetImports {
-  const { client, host, descriptors, hostCallFd, checkActive, guardImport } = options;
+  const { client, host, descriptors, hostCallFd, checkActive, guardImport, signalDispatcher } =
+    options;
   const enterImport = (): void => {
     guardImport?.();
     checkActive();
@@ -311,9 +314,11 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     connect(fd: number, addrPtr: number, addrLen: number): number {
-      return callWithAddr(fd, addrPtr, addrLen, (grant, addrBytes) =>
+      const errno = callWithAddr(fd, addrPtr, addrLen, (grant, addrBytes) =>
         client.connect(grant, addrBytes),
       );
+      signalDispatcher?.dispatchAfterEffect();
+      return errno;
     },
 
     accept4(
@@ -333,7 +338,10 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       if (typeof resolved === "number") return resolved;
       const res = client.accept4(resolved.grant, flags >>> 0);
       checkActive();
-      if (res.errno !== 0) return res.errno;
+      if (res.errno !== 0) {
+        signalDispatcher?.dispatchAfterEffect();
+        return res.errno;
+      }
       const acceptedRights = resolved.entry.rightsBase & INITIAL_WASI_SOCKET_RIGHTS;
       const guestFd = installSocketDescriptor(
         res.kernelFd,
@@ -362,6 +370,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
         }
       }
       dataViewSetUint32(after.view, outPtr, guestFd, true);
+      signalDispatcher?.dispatchAfterEffect();
       return SUCCESS;
     },
 
@@ -423,10 +432,14 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
           : new Uint8ArrayConstructor(0);
       const res = client.send(resolved.grant, data, flags >>> 0);
       checkActive();
-      if (res.errno !== 0) return res.errno;
+      if (res.errno !== 0) {
+        signalDispatcher?.dispatchAfterEffect();
+        return res.errno;
+      }
       const after = memViews();
       if (!checkSpan(after.len, oPtr, 4)) return EFAULT;
       dataViewSetUint32(after.view, oPtr, res.count, true);
+      signalDispatcher?.dispatchAfterEffect();
       return SUCCESS;
     },
 
@@ -443,7 +456,10 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       const scratch = new Uint8ArrayConstructor(bLen);
       const res = client.recv(resolved.grant, scratch, flags >>> 0);
       checkActive();
-      if (res.errno !== 0) return res.errno;
+      if (res.errno !== 0) {
+        signalDispatcher?.dispatchAfterEffect();
+        return res.errno;
+      }
       const after = memViews();
       if (!checkSpan(after.len, oPtr, 4)) return EFAULT;
       if (res.count > 0) {
@@ -451,6 +467,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
         typedArraySet(after.bytes, typedArraySubarray(scratch, 0, res.count), bPtr);
       }
       dataViewSetUint32(after.view, oPtr, res.count, true);
+      signalDispatcher?.dispatchAfterEffect();
       return SUCCESS;
     },
 
@@ -482,6 +499,7 @@ export interface WorkerKernelSocketsBootstrap {
   guardImport?(): void;
   interruptPending(): boolean;
   raiseSigpipe(): void;
+  readonly signalDispatcher?: SignalDispatcherHandle;
 }
 
 /** Convenience factory used by `browser/worker.ts` when `req.socketLane` is present. */
@@ -514,6 +532,7 @@ export function bootstrapWorkerKernelSockets(
     ...(options.parkIfJobStopped ? { parkIfJobStopped: options.parkIfJobStopped } : {}),
     interruptPending: options.interruptPending,
     raiseSigpipe: options.raiseSigpipe,
+    ...(options.signalDispatcher ? { signalDispatcher: options.signalDispatcher } : {}),
   });
   const attached = attachKernelSockets({
     client,
@@ -523,6 +542,7 @@ export function bootstrapWorkerKernelSockets(
     memory: options.memory,
     checkActive: options.checkActive,
     ...(options.guardImport ? { guardImport: options.guardImport } : {}),
+    ...(options.signalDispatcher ? { signalDispatcher: options.signalDispatcher } : {}),
   });
   Object.assign(options.netImports, attached.imports);
   return attached;

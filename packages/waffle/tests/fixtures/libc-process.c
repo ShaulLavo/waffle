@@ -2,7 +2,7 @@
 // process surface. Built natively and against the patched wasi-libc sysroot
 // with waffle-process.o and waffle-locks.o; both builds print the same lines
 // (libc-process.expected).
-// Only spawning, exec and handled-signal plumbing differ between the two.
+// Only spawning and exec differ between the two.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -29,7 +29,6 @@ static int take_signal(void);
   __attribute__((import_module("runtime_proc"), import_name(name)))
 RUNTIME_PROC("spawn") extern int __waffle_spawn(const char *json, int length);
 RUNTIME_PROC("exec") extern int __waffle_exec(const char *json, int length);
-RUNTIME_PROC("signal") extern int __waffle_signal(int signal, int mode);
 #endif
 
 static const char *self_path;
@@ -91,17 +90,7 @@ static void exec_self(char *const argv[]) {
   errno = -__waffle_exec(json, length);
   check(0, "exec");
 }
-
-static void watch_usr1(void) { check(__waffle_signal(SIGUSR1, 2) == 0, "handler"); }
-
-static void ignore_usr1(void) { check(__waffle_signal(SIGUSR1, 1) == 0, "ignore"); }
-
-static int take_signal(void) { return __waffle_signal(0, 0); }
 #else
-static volatile sig_atomic_t delivered;
-
-static void on_signal(int signal) { delivered = signal; }
-
 static pid_t spawn_child(char *const argv[]) {
   pid_t pid = fork();
   check(pid >= 0, "fork");
@@ -115,6 +104,11 @@ static void exec_self(char *const argv[]) {
   execv(self_path, argv);
   check(0, "exec");
 }
+#endif
+
+static volatile sig_atomic_t delivered;
+
+static void on_signal(int signal) { delivered = signal; }
 
 static void watch_usr1(void) {
   struct sigaction action;
@@ -130,7 +124,6 @@ static int take_signal(void) {
   delivered = 0;
   return signal;
 }
-#endif
 
 static pid_t spawn_path(const char *path, char *const argv[]) {
   const char *saved = self_path;

@@ -2,6 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { createRuntime, Errno, type Runtime } from "../index.js";
 import { createRuntimeNetImports } from "../browser/worker/socket-abi.js";
 import { WorkerForkController } from "../browser/worker/fork-controller.js";
+import { createStandaloneProcImports } from "../browser/worker/standalone-proc-imports.js";
+import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
   defaultLauncherAbiSummary,
@@ -1060,13 +1062,17 @@ test("core/preview1-abi.ts signature tables match real Worker linker imports and
     rebindMemory: () => {},
     setSnapshotBytes: () => {},
   } as never);
-  const baseProcImports = forkController.buildProcessImports({
+  const baseProcImports = createStandaloneProcImports({
+    forkController,
     wasi: () => wasi,
     inherited: () => [],
+    dispatcher: new SignalDispatcher({ signalView: () => undefined, checkFatal: () => {} }),
     fatal: () => 0,
     defaultSignal: () => {},
     checkActive: () => {},
-  });
+    checkFatal: () => {},
+    parkIfStopped: () => {},
+  }).imports;
   const mergedProc: Record<string, unknown> = { ...baseProcImports, ...procAbi.imports };
   const mergedProcKeys = Object.keys(mergedProc)
     .filter((k) => k !== "__waffle_fatal")

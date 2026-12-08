@@ -53,7 +53,7 @@ export function isWorkerTtyDescriptorToken(token: unknown): token is WorkerTtyDe
 }
 export interface WorkerPipeCodecOptions extends Pick<
   PipeOptions,
-  "allocateShared" | "checkActive" | "sharedDirectoryWake"
+  "allocateShared" | "checkActive" | "interrupted" | "sharedDirectoryWake"
 > {
   /** Filesystem and terminal resources remain owned by their own transfer adapters. */
   fallback?: WorkerDescriptorCodec;
@@ -165,6 +165,7 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
       const endpoint = attachPipeEndpoint(token.endpoint, {
         allocateShared: options.allocateShared,
         checkActive: options.checkActive,
+        interrupted: options.interrupted,
         sharedDirectoryWake,
       });
       return new OpenDescription(endpoint, () => endpoint.close());
@@ -209,6 +210,7 @@ interface WorkerPipeHostBaseOptions {
   fallback?: WorkerDescriptorCodec;
   pipe?: Pick<PipeOptions, "capacity" | "maxWriters" | "maxReaders">;
   checkActive?(): void;
+  interrupted?(): boolean;
 }
 
 type WorkerPipeRegistry = PipePublicationRegistry | PipePublicationRegistryHandle;
@@ -248,6 +250,7 @@ export class WorkerPipeHost {
       fallback,
       allocateShared: this.options.allocateShared,
       checkActive: this.options.checkActive,
+      interrupted: this.options.interrupted,
       directoryWake: this.directoryWake,
       ...(ttyTransport ? { ttyTransport } : {}),
     });
@@ -258,6 +261,7 @@ export class WorkerPipeHost {
       registry: this.registry,
       allocateShared: this.options.allocateShared,
       checkActive: this.options.checkActive,
+      interrupted: this.options.interrupted,
       sharedDirectoryWake: this.sharedDirectoryWake,
       bootstrapClaim: this.options.transport.bootstrapClaim,
       relay: "manual",

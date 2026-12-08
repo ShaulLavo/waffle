@@ -22,11 +22,18 @@ function runScriptedStartupObs(
   const fs = new MemFS();
   const stdoutChunks: Uint8Array[] = [];
   const stderrChunks: Uint8Array[] = [];
-  const memoryRef: { current?: WebAssembly.Memory } = {};
+  const memoryRef: { current?: WebAssembly.Memory; dispatch?: () => number } = {};
   const dec = new TextDecoder();
   const enc = new TextEncoder();
   const dispositions = new Map<number, number>();
   const pending = hooks.pendingSignals ?? [];
+  const dispatchPending = () => {
+    const fn = memoryRef.dispatch;
+    if (!fn) return;
+    while (pending.length > 0) {
+      if ((fn() & 1) === 0) break;
+    }
+  };
   const readStr = (ptr: number, len: number) =>
     dec.decode(new Uint8Array(memoryRef.current!.buffer, ptr >>> 0, len >>> 0));
 
@@ -72,19 +79,31 @@ function runScriptedStartupObs(
         evView.setUint32(8, subKind, true);
         evView.setUint32(12, 1, true);
       }
+      dispatchPending();
       return res;
     },
     exec_access: (pPtr, pLen, cPtr, cLen) =>
       hooks.execAccess?.(readStr(pPtr!, pLen!), readStr(cPtr!, cLen!)) ?? -52,
     signal: (sig, modeArg) => {
       if (sig === 0 && modeArg === 0) return pending.shift() ?? 0;
-      if (sig === 0 && modeArg === 4) return 0;
+      if (sig === 0 && (modeArg === 4 || modeArg === 6 || modeArg === 7)) return 0;
       if (modeArg === 5) return dispositions.get(sig!) ?? 0;
       dispositions.set(sig!, modeArg!);
       return 0;
     },
     signal_mask: () => 0,
     signal_pending: () => 0,
+    claim_signal: (infoPtr) => {
+      const sig = pending.shift() ?? 0;
+      if (sig === 0) return 0;
+      const view = new DataView(memoryRef.current!.buffer, infoPtr! >>> 0, 24);
+      for (let off = 0; off < 24; off += 4) view.setInt32(off, 0, true);
+      return sig;
+    },
+    sigsuspend: () => {
+      dispatchPending();
+      return -27;
+    },
     kill: () => 0,
     kill_job: () => 0,
     kill_group: () => 0,
@@ -123,6 +142,9 @@ function runScriptedStartupObs(
   installLibcProfile(wasi);
   const instance = new WebAssembly.Instance(module, wasi.imports(module));
   memoryRef.current = instance.exports.memory as WebAssembly.Memory;
+  const exportedDispatch = instance.exports.__waffle_signal_dispatch;
+  memoryRef.dispatch =
+    typeof exportedDispatch === "function" ? (exportedDispatch as () => number) : undefined;
   const code = wasi.start(instance);
   const concat = (parts: Uint8Array[]) => dec.decode(Buffer.concat(parts));
   return { stdout: concat(stdoutChunks), stderr: concat(stderrChunks), code };

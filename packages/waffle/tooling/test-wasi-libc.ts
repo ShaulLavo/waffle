@@ -62,6 +62,7 @@ interface BoundedState {
   readonly onFailure?: (error: unknown) => void;
   next: number;
   failed: boolean;
+  triggerError?: unknown;
 }
 
 async function runBoundedWorker(state: BoundedState): Promise<void> {
@@ -70,7 +71,10 @@ async function runBoundedWorker(state: BoundedState): Promise<void> {
     try {
       await task();
     } catch (error) {
-      state.failed = true;
+      if (!state.failed) {
+        state.failed = true;
+        state.triggerError = error;
+      }
       state.onFailure?.(error);
       throw error;
     }
@@ -102,7 +106,7 @@ export async function runBounded(
     }
   }
   if (cleanupError) throw cleanupError;
-  if (hasError) throw firstError;
+  if (hasError) throw state.failed ? state.triggerError : firstError;
   signal.throwIfAborted();
 }
 
@@ -297,6 +301,7 @@ const nativeComparedFixtures = ["libc-posix-wiring"] as const;
 // Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj";
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`;
+const s1bSignalFixture = "s1b-signal-dispatch";
 
 const preopenVariants = [
   ["patched", false],
@@ -944,10 +949,20 @@ async function runProcessFixtures(): Promise<void> {
     );
     for (const name of ["kill-only.wasm", "kill-only-reordered.wasm", "kill-only-cwd.wasm"]) {
       const source = new Uint8Array(readFileSync(join(fixtures, name)));
-      const imported = WebAssembly.Module.imports(new WebAssembly.Module(source));
+      const compiled = new WebAssembly.Module(source);
+      const imported = WebAssembly.Module.imports(compiled);
+      const exported = WebAssembly.Module.exports(compiled);
       assert.ok(
-        imported.some((entry) => entry.module === "runtime_proc" && entry.name === "signal_mask"),
-        `${name}: kill-only guest must retain runtime_proc.signal_mask through the strong dispatcher reference`,
+        imported.some((entry) => entry.module === "runtime_proc" && entry.name === "kill"),
+        `${name}: kill-only guest must import runtime_proc.kill`,
+      );
+      assert.ok(
+        !imported.some((entry) => entry.module === "runtime_proc" && entry.name === "claim_signal"),
+        `${name}: kill-only guest must not pull signal handler dispatch imports`,
+      );
+      assert.ok(
+        !exported.some((entry) => entry.name === "__waffle_signal_dispatch"),
+        `${name}: kill-only guest must not export __waffle_signal_dispatch`,
       );
       const path = `/bin/${name}`;
       runtime.registerProgram(path, { adapter: "kill-only", source });
@@ -1069,7 +1084,10 @@ async function verifySplitLtoSjljFixtures(): Promise<void> {
 /** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
  * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
 async function runNativeComparedOracles(): Promise<void> {
-  const compared = (nativeComparedFixtures as readonly string[]).concat([sjljFixture]);
+  const compared = (nativeComparedFixtures as readonly string[]).concat([
+    sjljFixture,
+    s1bSignalFixture,
+  ]);
   for (const name of compared) {
     const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8");
     const cwd = mkdtempSync(join(root, `${name}-native-`));
@@ -1081,7 +1099,10 @@ async function runNativeComparedOracles(): Promise<void> {
 }
 
 async function runLibcFixtureBrowserRunner(): Promise<void> {
-  const compared = (nativeComparedFixtures as readonly string[]).concat([sjljFixture]);
+  const compared = (nativeComparedFixtures as readonly string[]).concat([
+    sjljFixture,
+    s1bSignalFixture,
+  ]);
   await run(
     ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
       ["--fixture", "libc-process", "--fixture", "libc-posix-spawn-exec"],
@@ -1137,6 +1158,27 @@ async function buildSignalFixtures(sysroot: string, commandCwdObject: string): P
       join(root, "abort-command.wasm"),
     ]),
   );
+  const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
+  const socketsObject = join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o");
+  const s1bSource = join(repo, `tests/fixtures/${s1bSignalFixture}.c`);
+  await run(
+    clang.concat(
+      ["-Wall", "-Werror"],
+      wasiSjljCompileFlags,
+      [s1bSource, commandCwdObject, processObject, socketsObject],
+      wasiSjljLinkFlags,
+      ["-o", join(root, `${s1bSignalFixture}.wasm`)],
+    ),
+  );
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    s1bSource,
+    "-o",
+    join(root, `${s1bSignalFixture}-native`),
+  ]);
 }
 
 // The same source natively on Linux states the semantics the Waffle runs must match. The spawn
@@ -1418,6 +1460,10 @@ async function runSetupPhase(): Promise<void> {
       },
       { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-sockets.wasm") },
       {
+        routeId: "waffle-s1b-signal-dispatch",
+        wasmPath: join(fixtures, `${s1bSignalFixture}.wasm`),
+      },
+      {
         routeId: "waffle-libc-sockets-stock-control",
         wasmPath: join(fixtures, "libc-sockets-stock.wasm"),
       },
@@ -1490,7 +1536,7 @@ async function runMain(): Promise<void> {
   ].concat(
     forkCachedArtifacts,
     (nativeComparedFixtures as readonly string[])
-      .concat([sjljFixture])
+      .concat([sjljFixture, s1bSignalFixture])
       .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
   );
   try {

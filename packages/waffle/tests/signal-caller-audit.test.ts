@@ -120,15 +120,15 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "self-delivery-or-fallback",
   },
   {
-    file: "proc/abi.ts",
+    file: "proc/abi/signal-handlers.ts",
     callee: "requestSignal",
-    enclosure: "signal",
+    enclosure: "createManagedSignalBackend",
     category: "self-delivery-or-fallback",
   },
   {
-    file: "proc/abi.ts",
+    file: "proc/abi/signal-handlers.ts",
     callee: "requestSignal",
-    enclosure: "jobControlSignal",
+    enclosure: "createManagedSignalBackend",
     category: "self-delivery-or-fallback",
   },
   {
@@ -138,15 +138,15 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "self-delivery-or-fallback",
   },
   {
-    file: "proc/abi.ts",
+    file: "proc/abi/signal-handlers.ts",
     callee: "requestSignal",
-    enclosure: "jobControlSignal",
+    enclosure: "createManagedSignalBackend",
     category: "self-delivery-or-fallback",
   },
   {
-    file: "proc/abi.ts",
+    file: "proc/abi/signal-handlers.ts",
     callee: "requestSignal",
-    enclosure: "signalMask",
+    enclosure: "applyManagedMaskSet",
     category: "self-delivery-or-fallback",
   },
   {

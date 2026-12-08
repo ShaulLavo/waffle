@@ -36,8 +36,9 @@ import {
   type PollSubscription,
   type PollWakeContext,
   type PollWakeRegistration,
-} from "./abi-poll.js";
+} from "./abi/poll.js";
 export type { PollSubscription, PollWakeRegistration };
+import { EINTR } from "../core/control/errno.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js";
 import { type ControlCells, controlLoad, controlWait } from "./control.js";
@@ -61,37 +62,29 @@ import {
   ttyIoctlOutputLength,
   TtyOpenFlag,
 } from "./tty/table.js";
-import { readOutcome, waitStatus } from "./outcome.js";
+import { readOutcome } from "./outcome.js";
 import { WasiExit } from "../core/wasi.js";
 
 const UNREGISTERED_JOB_WAIT_MS = 10;
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
 import {
-  applySignalDisposition,
-  blockedPendingSignals,
-  changeSignalMask,
-  checkedSignalNumber,
-  defaultSignalTerminates,
-  isJobControlSignal,
-  isLocalSignalScopeFor,
-  JOB_CONTROL_SIGNALS_MASK,
-  requestSignal,
-  setSignalDisposition,
-  signalDisposition,
-  signalMask,
-  SignalMaskHow,
-  signalPending,
-  stopsByDefault,
-  takeSignal,
-  type SignalTransport,
-  type SignalView,
-} from "./signals.js";
+  createManagedSignalBackend,
+  createSignalHandlers,
+  RuntimeSignalMode,
+  type SignalHandlerBackend,
+} from "./abi/signal-handlers.js";
+import type { SignalDispatcher } from "./abi/signal-dispatcher.js";
+import {
+  RestartClass,
+  RestartError,
+  runInterruptibleImport,
+} from "../core/control/signal-restart.js";
+import { signalPending, type SignalTransport, type SignalView } from "./signals.js";
 import {
   ExitCompletionError,
   ProcessErrno,
   ProcessError,
-  Signal,
   checkedKillSignal,
   checkedWaitFlags,
   snapshotLogicalProcessIdentity,
@@ -240,6 +233,10 @@ export interface ProcessABIOptions {
    * single-threaded, so `signal_mask` answers ENOSYS here rather than give one member a mask
    * of its own. */
   threadMember?: boolean;
+  /** Per-image signal dispatcher for interruptible blocking imports and synchronous dispatch. */
+  signalDispatcher?: SignalDispatcher;
+  /** Optional worker liveness check wrapped around canonical signal handlers. */
+  checkActive?(): void;
 }
 
 /** Explicit default-action unwind; an unrelated WASM trap must never be treated as a signal. */
@@ -277,6 +274,7 @@ type Subscription = { kind: number; id: number; userdata: bigint };
 export class ProcessABI {
   readonly imports: Readonly<Record<string, (...args: number[]) => number>>;
   readonly signalView: SignalView;
+  readonly signalBackend: SignalHandlerBackend;
   private readonly now: () => number;
   private readonly processIdentity: LogicalProcessIdentity;
   private pollWatch: PollWatch | undefined;
@@ -308,6 +306,34 @@ export class ProcessABI {
     };
     const processIdentity = snapshotLogicalProcessIdentity(options.processIdentity);
     this.processIdentity = processIdentity;
+    this.signalBackend = createManagedSignalBackend({
+      service: options.service,
+      pid: options.pid,
+      signalView: this.signalView,
+      signals: options.signals,
+      dispatcher: options.signalDispatcher,
+      park: options.park,
+      wake: options.wake,
+      wait: options.wait,
+      threadMember: options.threadMember,
+      inChildMode: () => this.childMode !== undefined,
+      hasPendingLanding: () => this.landingPending,
+      assertNotLanding: () => this.assertNotLanding(),
+      checkActive: () => options.checkActive?.(),
+      checkFatal: () => this.checkFatal(),
+      parkIfStopped: options.parkIfStopped,
+      afterJobControlAction: () => this.afterJobControlAction(),
+      notifyLocalWake: () => this.notifyLocalWake(),
+      view: (ptr, length) => this.view(ptr, length),
+      runResult: (op) => this.result(op),
+      exitWasi: (status) => {
+        throw new WasiExit(status);
+      },
+      exitSignal: (sig) => {
+        throw new ProcessSignalExit(sig);
+      },
+    });
+    const signalImports = createSignalHandlers(() => this.signalBackend);
     this.imports = objectFreeze({
       getpid: () => {
         this.assertNotLanding();
@@ -342,7 +368,20 @@ export class ProcessABI {
       tty_openpt: (flags, outFd) => this.result(() => this.ttyOpenpt(flags!, outFd!)),
       tty_open_peer: (masterFd, flags, outFd) =>
         this.result(() => this.ttyOpenPeer(masterFd!, flags!, outFd!)),
-      tty_ioctl: (fd, request, argPtr) => this.result(() => this.ttyIoctl(fd!, request!, argPtr!)),
+      tty_ioctl: (fd, request, argPtr) =>
+        this.result(() =>
+          runInterruptibleImport(
+            options.signalDispatcher,
+            () => {
+              const res = this.ttyIoctl(fd!, request!, argPtr!);
+              if (res === -EINTR && this.pending()) {
+                throw new RestartError(RestartClass.SYS);
+              }
+              return res;
+            },
+            () => -EINTR,
+          ),
+        ),
       dup: (fd) => {
         this.assertNotLanding();
         return options.descriptors.dup(fd! >>> 0);
@@ -363,8 +402,8 @@ export class ProcessABI {
         const result = this.result(() => this.reopen(fd, oflags, fdflags, BigInt(base), out));
         return result < 0 ? -result : 0;
       },
-      read: (fd, ptr, length) => this.result(() => this.io(false, fd!, ptr!, length!)),
-      write: (fd, ptr, length) => this.result(() => this.io(true, fd!, ptr!, length!)),
+      read: (fd, ptr, length) => this.result(() => this.interruptibleIo(false, fd!, ptr!, length!)),
+      write: (fd, ptr, length) => this.result(() => this.interruptibleIo(true, fd!, ptr!, length!)),
       wait: (pid, ptr) =>
         this.result(() => (this.childMode ? -ProcessErrno.CHILD : this.waitPid(pid!, 0, ptr!))),
       wait_pid: (pid, flags, ptr) =>
@@ -393,6 +432,9 @@ export class ProcessABI {
           if (!options.service.killGroup) return -NOSYS;
           const res = options.service.killGroup(options.pid, pgid!, checkedKillSignal(signal!));
           this.afterJobControlAction();
+          if (!this.landingPending && this.pending()) {
+            options.signalDispatcher?.dispatchPendingSignals();
+          }
           return res;
         }),
       probe_process: (pid) =>
@@ -407,29 +449,7 @@ export class ProcessABI {
         ),
       poll: (ptr, count, timeout, out) =>
         this.result(() => this.poll(ptr!, count!, timeout!, out!)),
-      interrupted: () => {
-        this.assertNotLanding();
-        return this.interrupted();
-      },
-      signal: (signal, mode) => {
-        this.assertNotLanding();
-        return this.signal(signal!, mode!);
-      },
-      default_signal: (signal) => this.result(() => this.defaultSignal(signal!)),
-      signal_mask: (how, setPtr, oldPtr) =>
-        this.result(() =>
-          options.threadMember ? -NOSYS : this.signalMask(how!, setPtr!, oldPtr!),
-        ),
-      signal_pending: (ptr) =>
-        this.result(() => {
-          dataViewSetBigUint64(
-            this.view(ptr!, 8),
-            0,
-            blockedPendingSignals(this.signalView.signals.signalState),
-            true,
-          );
-          return 0;
-        }),
+      ...signalImports,
     });
   }
   /** Enter Phase 1 fork child mode on this ABI instance. */
@@ -464,7 +484,7 @@ export class ProcessABI {
       if (pid !== this.childMode.childPid) return -ProcessErrno.PERM;
       const sig = checkedKillSignal(signal);
       if (sig === 0) return 0;
-      return this.signal(sig, 3);
+      return this.signalBackend.signal(sig, RuntimeSignalMode.RAISE);
     }
     const sig = checkedKillSignal(signal);
     const allowed =
@@ -475,6 +495,9 @@ export class ProcessABI {
     if (sig === 0 && allowed === true) return 0;
     this.options.service.kill(pid, sig);
     this.afterJobControlAction();
+    if (!this.landingPending && this.pending()) {
+      this.options.signalDispatcher?.dispatchPendingSignals();
+    }
     return 0;
   }
   private killJobImport(job: number, signal: number): number {
@@ -488,6 +511,9 @@ export class ProcessABI {
     if (sig === 0 && allowed === true) return 0;
     this.options.service.killJob(job, sig);
     this.afterJobControlAction();
+    if (!this.landingPending && this.pending()) {
+      this.options.signalDispatcher?.dispatchPendingSignals();
+    }
     return 0;
   }
   private getpgidImport(pid: number): number {
@@ -619,16 +645,26 @@ export class ProcessABI {
     if (!service.requestExecAccess) return -ProcessErrno.NOTSUP;
     const wake = this.options.wake;
     if (!wake) return -ProcessErrno.NOTSUP;
-    return waitForExecAccess(wake, {
-      submit: () => service.requestExecAccess!(this.options.pid, path, cwd),
-      ...(service.registerRevocation
-        ? { registerRevocation: (hook) => service.registerRevocation!(this.options.pid, hook) }
-        : {}),
-      checkFatal: () => this.checkFatal(),
-      afterJobControlAction: () => this.afterJobControlAction(),
-      pending: () => Boolean(this.pending()),
-      wait: this.options.wait,
-    });
+    return runInterruptibleImport(
+      this.options.signalDispatcher,
+      () => {
+        const res = waitForExecAccess(wake, {
+          submit: () => service.requestExecAccess!(this.options.pid, path, cwd),
+          ...(service.registerRevocation
+            ? { registerRevocation: (hook) => service.registerRevocation!(this.options.pid, hook) }
+            : {}),
+          checkFatal: () => this.checkFatal(),
+          afterJobControlAction: () => this.afterJobControlAction(),
+          pending: () => Boolean(this.pending()),
+          wait: this.options.wait,
+        });
+        if (res === -EINTR && this.pending()) {
+          throw new RestartError(RestartClass.SYS);
+        }
+        return res;
+      },
+      () => -EINTR,
+    );
   }
   private spawnRequest(ptr: number, length: number, replacing = false): SpawnRequest {
     // Guest memory may be resizable; TextDecoder's WebIDL input requires a fixed buffer.
@@ -942,6 +978,7 @@ export class ProcessABI {
     const controller = new PipeController({
       capacity: this.options.pipeCapacity,
       wake: this.options.wake,
+      interrupted: () => this.pending(),
     });
     const read = controller.retain(this.options.pid, "read");
     let write: PipeEndpoint;
@@ -980,6 +1017,25 @@ export class ProcessABI {
     if ((entry.rightsBase & rights) !== rights)
       throw new ProcessError(NOTCAPABLE, "descriptor rights denied");
     return entry;
+  }
+  private interruptibleIo(write: boolean, fd: number, ptr: number, length: number): number {
+    const entry = this.descriptor(fd, write ? WRITE : READ);
+    if (entry.resource.kind === "socket") {
+      const result = this.io(write, fd, ptr, length);
+      this.options.signalDispatcher?.dispatchAfterEffect();
+      return result;
+    }
+    return runInterruptibleImport(
+      this.options.signalDispatcher,
+      () => {
+        const result = this.io(write, fd, ptr, length);
+        if (result === -EINTR && this.pending()) {
+          throw new RestartError(RestartClass.SYS);
+        }
+        return result;
+      },
+      () => -EINTR,
+    );
   }
   private io(write: boolean, fd: number, ptr: number, length: number): number {
     const entry = this.descriptor(fd, write ? WRITE : READ),
@@ -1057,7 +1113,7 @@ export class ProcessABI {
       release !== undefined || (wake !== undefined && sameWord(this.options.service.wake, wake))
         ? Infinity
         : UNREGISTERED_JOB_WAIT_MS;
-    try {
+    const pollWaitJob = (): number => {
       for (;;) {
         this.checkFatal();
         const sequence = controlLoad(word, 0);
@@ -1069,10 +1125,13 @@ export class ProcessABI {
         }
         this.checkFatal();
         if (flags === 1) return -ProcessErrno.AGAIN;
-        if (this.pending()) return -27; // EINTR; no signal consumed.
+        if (this.pending()) throw new RestartError(RestartClass.SYS);
         if (this.options.wait) this.options.wait(waitTimeout, word, sequence);
         else controlWait(word, 0, sequence, waitTimeout);
       }
+    };
+    try {
+      return runInterruptibleImport(this.options.signalDispatcher, pollWaitJob, () => -EINTR);
     } finally {
       release?.();
     }
@@ -1137,158 +1196,6 @@ export class ProcessABI {
   }
   private pending(): boolean {
     return signalPending(this.signalView.signals);
-  }
-  private interrupted(): number {
-    this.options.parkIfStopped?.();
-    // Fatal outcomes are not handled deliveries. Stop before user code can run another handler.
-    const fatal = readOutcome(this.signalView.physicalOutcome);
-    if (fatal?.kind === "signaled") throw new ProcessSignalExit(fatal.code);
-    const signal = takeSignal(
-      this.signalView.signals.signalState,
-      this.signalView.signals.interrupt,
-    );
-    const raced = readOutcome(this.signalView.physicalOutcome);
-    if (raced?.kind === "signaled") throw new ProcessSignalExit(raced.code);
-    return signal;
-  }
-  private signal(signal: number, mode: number): number {
-    if (signal === 0 && mode === 0) return this.interrupted();
-    if (signal === 0 && mode === 4) {
-      this.options.parkIfStopped?.();
-      const fatal = readOutcome(this.signalView.physicalOutcome);
-      if (fatal?.kind === "signaled") throw new ProcessSignalExit(fatal.code);
-      return 0;
-    }
-    try {
-      checkedSignalNumber(signal);
-      // Mode 5 reads the disposition, so libc reports what an earlier image left, such as an
-      // ignore that exec kept.
-      if (mode === 5) return signalDisposition(this.signalView.signals.signalState, signal);
-      if (
-        !Number.isInteger(mode) ||
-        mode < 0 ||
-        mode > 3 ||
-        ((signal === Signal.SIGKILL || signal === Signal.SIGSTOP) && mode !== 3)
-      )
-        return -ProcessErrno.INVAL;
-      if (!this.childMode && isJobControlSignal(signal)) return this.jobControlSignal(signal, mode);
-      if (this.childMode && mode === 3 && signal === Signal.SIGSTOP) return -ProcessErrno.NOTSUP;
-      if (mode === 3) {
-        const localScope =
-          this.signalView.onTerminalSignal === undefined &&
-          isLocalSignalScopeFor(this.options.service, this.options.pid);
-        const result = requestSignal(this.signalView.signals, signal, localScope);
-        if (result.action === "default" && result.outcome?.kind === "signaled")
-          return this.defaultSignal(result.outcome.code);
-      } else if (
-        setSignalDisposition(
-          this.signalView.signals.signalState,
-          signal,
-          mode,
-          this.signalView.signals.interrupt,
-        )
-      )
-        return this.defaultSignal(signal);
-      return 0;
-    } catch (error) {
-      if (error instanceof ProcessError || error instanceof FilesystemError) return -error.errno;
-      if (error instanceof RangeError) return -48; // ENOMEM, including host buffer allocation.
-      throw error;
-    }
-  }
-  private jobControlSignal(signal: number, mode: number): number {
-    if (mode === 3) {
-      if (this.options.service.signalDisposition) {
-        this.options.service.kill(this.options.pid, signal);
-      } else {
-        requestSignal(
-          this.options.signals,
-          signal,
-          isLocalSignalScopeFor(this.options.service, this.options.pid),
-        );
-        this.notifyLocalWake();
-      }
-      this.afterJobControlAction();
-      return 0;
-    }
-    if (this.options.service.signalDisposition) {
-      this.options.service.signalDisposition(this.options.pid, signal, mode);
-      this.afterJobControlAction();
-      return 0;
-    }
-    const outcome = applySignalDisposition(
-      this.options.signals.signalState,
-      signal,
-      mode,
-      this.options.signals.interrupt,
-    );
-    if (outcome === "fatal") this.defaultSignal(signal);
-    else if (outcome === "stop") {
-      requestSignal(this.options.signals, signal, false);
-      this.notifyLocalWake();
-      this.afterJobControlAction();
-    }
-    return 0;
-  }
-  /** sigprocmask: a null `setPtr` (0) only reads the mask. Unblocking a pending terminating
-   * signal applies its default action here; a handled one is left for the image to dequeue. */
-  private signalMask(how: number, setPtr: number, oldPtr: number): number {
-    this.checkFatal();
-    const state = this.signalView.signals.signalState;
-    // Check both buffers before the mask changes, so a fault leaves it as it was.
-    const old = oldPtr === 0 ? undefined : this.view(oldPtr, 8);
-    const set = setPtr === 0 ? undefined : dataViewGetBigUint64(this.view(setPtr, 8), 0, true);
-    if (
-      !this.childMode &&
-      set !== undefined &&
-      this.options.service.signalMask &&
-      (how === SignalMaskHow.SETMASK || (set & JOB_CONTROL_SIGNALS_MASK) !== 0n)
-    ) {
-      const previous = this.options.service.signalMask(this.options.pid, how, set);
-      if (oldPtr !== 0) dataViewSetBigUint64(this.view(oldPtr, 8), 0, previous, true);
-      this.afterJobControlAction();
-      return 0;
-    }
-    const change =
-      set === undefined
-        ? { previous: signalMask(state), fatal: 0, stop: 0 }
-        : changeSignalMask(state, how, set, this.signalView.signals.interrupt);
-    if (old) dataViewSetBigUint64(old, 0, change.previous, true);
-    if (change.fatal) return this.defaultSignal(change.fatal);
-    if (!this.childMode && change.stop) {
-      requestSignal(this.signalView.signals, change.stop, false);
-      this.notifyLocalWake();
-      this.afterJobControlAction();
-    }
-    return 0;
-  }
-  private defaultSignal(signal: number): number {
-    checkedSignalNumber(signal);
-    if (this.signalView.onTerminalSignal !== undefined) {
-      this.checkFatal();
-      if (stopsByDefault(signal)) return -ProcessErrno.NOTSUP;
-      if (signal !== Signal.SIGKILL && !defaultSignalTerminates(signal)) return 0;
-      return this.signalView.onTerminalSignal(signal);
-    }
-    let winner = readOutcome(this.signalView.signals.outcome);
-    const killed = controlLoad(this.signalView.signals.requestedSignal, 0) === Signal.SIGKILL;
-    if (!winner && !killed && !defaultSignalTerminates(signal)) {
-      if (stopsByDefault(signal)) {
-        this.options.service.defaultSignal(this.options.pid, signal);
-        this.afterJobControlAction();
-      }
-      return 0;
-    }
-    if (!winner || winner.kind === "signaled") {
-      this.options.service.defaultSignal(
-        this.options.pid,
-        winner?.code ?? (killed ? Signal.SIGKILL : signal),
-      );
-      winner = readOutcome(this.signalView.signals.outcome);
-    }
-    if (!winner) throw new Error("default signal action did not publish a terminal outcome");
-    if (winner.kind !== "signaled") throw new WasiExit(waitStatus(winner));
-    throw new ProcessSignalExit(winner.code);
   }
   private validPollKind(kind: number): boolean {
     if (
@@ -1499,10 +1406,23 @@ export class ProcessABI {
     if (typeof parsed === "number") return parsed;
     this.span(out, count * 16);
     const subscriptions = parsed;
+    const deadline = timeout === -1 ? Infinity : this.now() + timeout;
+    return runInterruptibleImport(
+      this.options.signalDispatcher,
+      () => this.runPollAttempt(subscriptions, timeout, deadline, out),
+      () => 0,
+    );
+  }
+  private runPollAttempt(
+    subscriptions: readonly Subscription[],
+    timeout: number,
+    deadline: number,
+    out: number,
+  ): number {
     this.checkFatal();
     this.options.parkIfStopped?.();
     this.checkFatal();
-    if (this.pending()) return 0;
+    if (this.pending()) throw new RestartError(RestartClass.NOHAND);
     const unregister: (() => void)[] = [];
     const armWatchKicks: (() => void)[] = [];
     const prevWatch = this.pollWatch;
@@ -1512,7 +1432,6 @@ export class ProcessABI {
     const fsWord = validWakeWord((this.options.fs as NonblockingFileSystem).signal);
     try {
       const fullyNotified = registerPollWakes(ctx, subscriptions, wake, unregister, armWatchKicks);
-      const deadline = timeout === -1 ? Infinity : this.now() + timeout;
       for (;;) {
         for (let i = 0; i < armWatchKicks.length; i++) armWatchKicks[i]!();
         // Observe sequence before state; publication racing scan makes Atomics.wait return immediately.
@@ -1522,7 +1441,7 @@ export class ProcessABI {
         this.checkFatal();
         this.options.parkIfStopped?.();
         this.checkFatal();
-        if (this.pending()) return 0;
+        if (this.pending()) throw new RestartError(RestartClass.NOHAND);
         const { ready, waitOnFs, sawFile, allFs } = this.scanPollSubscriptions(
           subscriptions,
           timeout,
@@ -1541,7 +1460,7 @@ export class ProcessABI {
           return ready.length;
         }
         this.checkFatal();
-        if (this.pending()) return 0;
+        if (this.pending()) throw new RestartError(RestartClass.NOHAND);
         const remaining = deadline - this.now();
         if (remaining <= 0) return 0;
         if (allFs && sawFile && fsWord && controlLoad(fsWord, 0) !== fsSequence) continue;

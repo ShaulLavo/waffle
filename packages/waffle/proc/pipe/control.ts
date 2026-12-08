@@ -1,4 +1,4 @@
-import { EAGAIN, EBADF, EINVAL, ENFILE, EPIPE } from "../../core/control/errno.ts";
+import { EAGAIN, EBADF, EINTR, EINVAL, ENFILE, EPIPE } from "../../core/control/errno.ts";
 import {
   Int32ArrayConstructor,
   SharedArrayBufferConstructor,
@@ -11,6 +11,7 @@ import {
 export const PipeErrno = objectFreeze({
   AGAIN: EAGAIN,
   BADF: EBADF,
+  INTR: EINTR,
   INVAL: EINVAL,
   NFILE: ENFILE,
   PIPE: EPIPE,

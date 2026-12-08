@@ -166,6 +166,8 @@ export const RUNTIME_PROC_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature>
   ["default_signal", fn([I32])],
   ["signal_mask", fn([I32, I32, I32])],
   ["signal_pending", fn([I32])],
+  ["claim_signal", fn([I32])],
+  ["sigsuspend", fn([I32, I32])],
 ]);
 
 /** Kernel socket imports supplied by `browser/worker/socket-abi.ts` via `process-bindings.ts`. */

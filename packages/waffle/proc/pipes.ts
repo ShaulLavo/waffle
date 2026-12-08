@@ -90,6 +90,8 @@ export interface PipeOptions extends BootstrapClaimed {
   onClosed?(): void;
   /** Guest stop/fatal check run before blocking in `PipeEndpoint.read`/`write`. */
   checkActive?(): void;
+  /** Nonconsuming signal-pending probe; interrupts blocking pipe read/write with `-EINTR`. */
+  interrupted?(): boolean;
   /** True when `wake` is the process directory wake word notified on job stop. */
   sharedDirectoryWake?: boolean;
   /** Realm-local accounting hook. Never placed in cloneable endpoint handles. */
@@ -204,6 +206,7 @@ class PipeState {
   private readonly reservationOwner: number;
   private lastReader = 0;
   readonly checkActive?: () => void;
+  readonly interrupted?: () => boolean;
   readonly sharedDirectoryWake: boolean;
   constructor(
     handle: Pick<
@@ -220,8 +223,10 @@ class PipeState {
     private readonly allocateShared: (length: number) => SharedArrayBuffer = allocatePipeBuffer,
     checkActive?: () => void,
     sharedDirectoryWake = false,
+    interrupted?: () => boolean,
   ) {
     this.checkActive = checkActive;
+    this.interrupted = interrupted;
     this.sharedDirectoryWake = sharedDirectoryWake;
     // A handle a bootstrap carried enters no pipe section once the broker retired its image.
     requireBootstrapClaim(handle);
@@ -938,6 +943,7 @@ export class PipeEndpoint implements Stream {
       this.state.checkActive?.();
       const result = operation();
       if (result !== -PipeErrno.AGAIN) return result;
+      if (this.state.interrupted?.()) return -PipeErrno.INTR;
       if (this.state.sharedDirectoryWake) atomicsWait(this.notification, 0, observed);
       else atomicsWait(this.notification, 0, observed, 10);
     }
@@ -1028,6 +1034,7 @@ export class PipeController {
         options.allocateShared,
         options.checkActive,
         options.sharedDirectoryWake === true,
+        options.interrupted,
       );
     else {
       const capacity = options.capacity ?? 65536;
@@ -1068,6 +1075,7 @@ export class PipeController {
         options.allocateShared,
         options.checkActive,
         options.sharedDirectoryWake === true,
+        options.interrupted,
       );
     }
     if (options.relay !== "manual") this.startRelay();
@@ -1417,13 +1425,17 @@ export function pipeSharedHandle(handle: PipeEndpointHandle): PipeSharedHandle {
 
 export function attachPipeEndpoint(
   handle: PipeEndpointHandle,
-  options: Pick<PipeOptions, "allocateShared" | "checkActive" | "sharedDirectoryWake"> = {},
+  options: Pick<
+    PipeOptions,
+    "allocateShared" | "checkActive" | "interrupted" | "sharedDirectoryWake"
+  > = {},
 ): PipeEndpoint {
   const state = new PipeState(
     handle,
     options.allocateShared,
     options.checkActive,
     options.sharedDirectoryWake === true,
+    options.interrupted,
   );
   const limit = handle.mode === "write" ? state.maxWriters : state.maxReaders;
   if (!Number.isInteger(handle.slot) || handle.slot < 0 || handle.slot >= limit)

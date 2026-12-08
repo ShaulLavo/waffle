@@ -94,6 +94,7 @@ describe("canonical WASI errno table and POSIX-to-WASI translation", () => {
     expect(PipeErrno).toEqual({
       AGAIN: WasiErrno.EAGAIN,
       BADF: WasiErrno.EBADF,
+      INTR: WasiErrno.EINTR,
       INVAL: WasiErrno.EINVAL,
       NFILE: WasiErrno.ENFILE,
       PIPE: WasiErrno.EPIPE,

@@ -7,10 +7,10 @@ import {
   typedArrayBuffer,
   typedArrayByteOffset,
   typedArrayLength,
-} from "./intrinsics.ts";
-import { type Descriptor, type DescriptorTable, type Stream } from "../core/descriptors.js";
-import type { FileSystem } from "../core/filesystem.js";
-import type { ProcessService } from "./abi.js";
+} from "../intrinsics.ts";
+import { type Descriptor, type DescriptorTable, type Stream } from "../../core/descriptors.js";
+import type { FileSystem } from "../../core/filesystem.js";
+import type { ProcessService } from "../abi.js";
 
 export const PollKind = {
   FD_READ: 0,
