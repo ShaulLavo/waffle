@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -39,8 +40,18 @@ _Static_assert(sizeof(((struct sockaddr_un *)0)->sun_path) == 108,
 
 static volatile sig_atomic_t sigpipe_caught = 0;
 static void on_sigpipe(int sig) {
-  if (sig == SIGPIPE)
-    sigpipe_caught = 1;
+  if (sig == SIGPIPE) {
+    sigpipe_caught += 1;
+    errno = ENOENT;
+  }
+}
+
+static volatile sig_atomic_t sigusr1_caught = 0;
+static void on_sigusr1(int sig) {
+  if (sig == SIGUSR1) {
+    sigusr1_caught += 1;
+    errno = ENOENT;
+  }
 }
 
 static void recv_exact(int fd, void *buf, size_t len) {
@@ -344,6 +355,29 @@ static void test_socketpair_and_msg_io(void) {
   errno = 0;
   CHECK(recvmsg(sv[1], &rmsg, 0) == -1 && errno == EOPNOTSUPP);
 
+  // IOV_MAX + 1 vectors must be rejected with EMSGSIZE with zero transfer.
+  CHECK(send(sv[0], "keep", 4, 0) == 4);
+  struct iovec too_many[IOV_MAX + 1];
+  char one_byte = 'Z';
+  for (int i = 0; i < IOV_MAX + 1; i++) {
+    too_many[i].iov_base = &one_byte;
+    too_many[i].iov_len = 1;
+  }
+  struct msghdr big_msg;
+  memset(&big_msg, 0, sizeof(big_msg));
+  big_msg.msg_iov = too_many;
+  big_msg.msg_iovlen = IOV_MAX + 1;
+  errno = 0;
+  CHECK(sendmsg(sv[0], &big_msg, 0) == -1 && errno == EMSGSIZE);
+  errno = 0;
+  CHECK(recvmsg(sv[1], &big_msg, 0) == -1 && errno == EMSGSIZE);
+  char keep_buf[8] = {0};
+  CHECK(recv(sv[1], keep_buf, sizeof(keep_buf), MSG_DONTWAIT) == 4);
+  CHECK(memcmp(keep_buf, "keep", 4) == 0);
+  errno = 0;
+  CHECK(recv(sv[1], keep_buf, sizeof(keep_buf), MSG_DONTWAIT) == -1 &&
+        errno == EAGAIN);
+
   // sendto / recvfrom round-trip.
   CHECK(sendto(sv[0], "pair", 4, 0, NULL, 0) == 4);
   char b[8] = {0};
@@ -422,7 +456,7 @@ static void test_nonblocking_connect_and_so_error(void) {
   CHECK(close(srv) == 0);
 }
 
-static void test_msg_nosignal_and_sigpipe(void) {
+static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   int sv[2] = {-1, -1};
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
   CHECK(close(sv[1]) == 0);
@@ -431,7 +465,8 @@ static void test_msg_nosignal_and_sigpipe(void) {
   errno = 0;
   CHECK(send(sv[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
 
-  // Handled SIGPIPE delivers handler and returns EPIPE.
+  // Handled SIGPIPE delivers handler IMMEDIATELY inside send() (no sigprocmask needed)
+  // and preserves errno == EPIPE even though on_sigpipe clobbers errno.
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = on_sigpipe;
@@ -440,21 +475,45 @@ static void test_msg_nosignal_and_sigpipe(void) {
   sigpipe_caught = 0;
   errno = 0;
   CHECK(send(sv[0], "x", 1, 0) == -1 && errno == EPIPE);
-  // Trigger any pending handled signal dispatch if queued on return.
-  sigset_t empty;
-  sigemptyset(&empty);
-  CHECK(sigprocmask(SIG_UNBLOCK, &empty, NULL) == 0);
   CHECK(sigpipe_caught == 1);
 
   // MSG_NOSIGNAL must NOT fire the handler.
   sigpipe_caught = 0;
   errno = 0;
   CHECK(send(sv[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
-  CHECK(sigprocmask(SIG_UNBLOCK, &empty, NULL) == 0);
   CHECK(sigpipe_caught == 0);
 
   CHECK(sigaction(SIGPIPE, &old_sa, NULL) == 0);
   CHECK(close(sv[0]) == 0);
+
+  // Blocking recv() interrupted by a handled SIGUSR1 (sent by parent to child)
+  // delivers the handler inside recv(), preserves errno == EINTR, and leaves
+  // no pending signal for the follow-up recv().
+  int rsv[2] = {-1, -1};
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, rsv) == 0);
+  char fd_arg[16];
+  snprintf(fd_arg, sizeof(fd_arg), "%d", rsv[1]);
+  char *sig_argv[] = {(char *)self_path, (char *)"--signal-child", fd_arg,
+                      NULL};
+  pid_t sig_pid = -1;
+  CHECK(posix_spawn(&sig_pid, self_path, NULL, NULL, sig_argv, environ) == 0);
+  CHECK(close(rsv[1]) == 0);
+
+  // Handshake with zero sleeps:
+  // 1) Child installs SIGUSR1 handler, sends 'G', and immediately calls recv().
+  // 2) Parent reads 'G', sends SIGUSR1 to child, and waits for 'A'.
+  // 3) Child verifies recv()==-1, errno==EINTR, sigusr1_caught==1, then sends 'A'.
+  // 4) Parent sends 'K'; child verifies follow-up recv() gets 'K' with no extra signal.
+  char sync = 0;
+  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'G');
+  CHECK(kill(sig_pid, SIGUSR1) == 0);
+  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'A');
+  CHECK(send(rsv[0], "K", 1, MSG_NOSIGNAL) == 1);
+
+  int status = 0;
+  CHECK(waitpid(sig_pid, &status, 0) == sig_pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(close(rsv[0]) == 0);
 }
 
 static void test_spawn_and_exec_inheritance(const char *self_path) {
@@ -547,6 +606,26 @@ int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--outbound-nonblock") == 0) {
     return run_outbound_nonblock_refused();
   }
+  if (argc == 3 && strcmp(argv[1], "--signal-child") == 0) {
+    int fd = atoi(argv[2]);
+    struct sigaction usr_sa;
+    memset(&usr_sa, 0, sizeof(usr_sa));
+    usr_sa.sa_handler = on_sigusr1;
+    CHECK(sigaction(SIGUSR1, &usr_sa, NULL) == 0);
+    sigusr1_caught = 0;
+
+    CHECK(send(fd, "G", 1, MSG_NOSIGNAL) == 1);
+    char byte = 0;
+    errno = 0;
+    CHECK(recv(fd, &byte, 1, 0) == -1 && errno == EINTR);
+    CHECK(sigusr1_caught == 1);
+
+    CHECK(send(fd, "A", 1, MSG_NOSIGNAL) == 1);
+    CHECK(recv(fd, &byte, 1, 0) == 1 && byte == 'K');
+    CHECK(sigusr1_caught == 1);
+    CHECK(close(fd) == 0);
+    return 0;
+  }
   if (argc == 4 && strcmp(argv[1], "--child-spawn") == 0) {
     return run_child_io(atoi(argv[2]), atoi(argv[3]), "to-spawn", "from-spawn");
   }
@@ -571,7 +650,7 @@ int main(int argc, char **argv) {
   test_unix_pathname_and_abstract();
   test_socketpair_and_msg_io();
   test_nonblocking_connect_and_so_error();
-  test_msg_nosignal_and_sigpipe();
+  test_msg_nosignal_and_sigpipe(argv[0]);
   test_spawn_and_exec_inheritance(argv[0]);
 
   puts("libc-sockets: ok");

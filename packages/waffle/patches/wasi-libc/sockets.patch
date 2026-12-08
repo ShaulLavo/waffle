@@ -321,10 +321,10 @@ index 42514c8..029ac7d 100644
    if (flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) {
 diff --git a/libc-bottom-half/sources/waffle-sockets.c b/libc-bottom-half/sources/waffle-sockets.c
 new file mode 100644
-index 0000000..73c0d65
+index 0000000..bd2cc51
 --- /dev/null
 +++ b/libc-bottom-half/sources/waffle-sockets.c
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,700 @@
 +// Waffle's opt-in POSIX sockets layer over the runtime_net host imports.
 +// Compiled with -ffunction-sections so linking waffle-sockets.o with
 +// -Wl,--gc-sections emits only the runtime_net imports actually used.
@@ -382,6 +382,9 @@ index 0000000..73c0d65
 +                 uint32_t *out_len);
 +RUNTIME_NET("shutdown") extern uint32_t
 +__waffle_rn_shutdown(uint32_t fd, uint32_t how);
++
++__attribute__((__weak__, __visibility__("hidden"))) extern void
++__waffle_signal_dispatch(void);
 +
 +#define WIRE_DOMAIN_INET4 1u
 +#define WIRE_DOMAIN_INET6 2u
@@ -470,6 +473,11 @@ index 0000000..73c0d65
 +static ssize_t fail_ssize(uint32_t err) {
 +  errno = (int)err;
 +  return -1;
++}
++
++static void dispatch_pending_signals(void) {
++  if (__waffle_signal_dispatch)
++    __waffle_signal_dispatch();
 +}
 +
 +static int translate_socket_type(int type, uint32_t *out_wire) {
@@ -704,6 +712,8 @@ index 0000000..73c0d65
 +  if (enc_err != 0)
 +    return fail((uint32_t)enc_err);
 +  uint32_t rc = __waffle_rn_connect((uint32_t)fd, wire, wire_len);
++  if (rc == EINTR)
++    dispatch_pending_signals();
 +  return rc == 0 ? 0 : fail(rc);
 +}
 +
@@ -721,8 +731,11 @@ index 0000000..73c0d65
 +  uint32_t rc = __waffle_rn_accept4(
 +      (uint32_t)fd, addr != NULL ? wire : NULL,
 +      addr != NULL ? &wire_len : NULL, (uint32_t)flags, &out_fd);
-+  if (rc != 0)
++  if (rc != 0) {
++    if (rc == EINTR)
++      dispatch_pending_signals();
 +    return fail(rc);
++  }
 +  if (addr != NULL) {
 +    uint32_t clamped = wire_len < sizeof(wire) ? wire_len : sizeof(wire);
 +    int dec_err = decode_sockaddr(wire, clamped, addr, addrlen);
@@ -834,8 +847,11 @@ index 0000000..73c0d65
 +  uint32_t written = 0;
 +  uint32_t rc = __waffle_rn_send((uint32_t)fd, buffer != NULL ? buffer : &dummy,
 +                                 (uint32_t)length, (uint32_t)flags, &written);
-+  if (rc != 0)
++  if (rc != 0) {
++    if (rc == EINTR || (rc == EPIPE && (flags & MSG_NOSIGNAL) == 0))
++      dispatch_pending_signals();
 +    return fail_ssize(rc);
++  }
 +  return (ssize_t)written;
 +}
 +
@@ -857,8 +873,11 @@ index 0000000..73c0d65
 +  uint32_t read_len = 0;
 +  uint32_t rc = __waffle_rn_recv((uint32_t)fd, buffer != NULL ? buffer : &dummy,
 +                                 (uint32_t)length, (uint32_t)flags, &read_len);
-+  if (rc != 0)
++  if (rc != 0) {
++    if (rc == EINTR)
++      dispatch_pending_signals();
 +    return fail_ssize(rc);
++  }
 +  return (ssize_t)read_len;
 +}
 +
@@ -901,6 +920,8 @@ index 0000000..73c0d65
 +    return fail_ssize(EOPNOTSUPP);
 +  if (msg->msg_iovlen < 0)
 +    return fail_ssize(EINVAL);
++  if (msg->msg_iovlen > IOV_MAX)
++    return fail_ssize(EMSGSIZE);
 +  if (msg->msg_iovlen == 0)
 +    return send(fd, "", 0, flags);
 +  if (msg->msg_iov == NULL)
@@ -940,6 +961,8 @@ index 0000000..73c0d65
 +    return fail_ssize(EOPNOTSUPP);
 +  if (msg->msg_iovlen < 0)
 +    return fail_ssize(EINVAL);
++  if (msg->msg_iovlen > IOV_MAX)
++    return fail_ssize(EMSGSIZE);
 +  struct sockaddr *name = (struct sockaddr *)msg->msg_name;
 +  socklen_t *namelen = name != NULL ? &msg->msg_namelen : NULL;
 +  if (msg->msg_iovlen == 0) {
@@ -1003,10 +1026,10 @@ index 0000000..73c0d65
 +  return rc == 0 ? 0 : fail(rc);
 +}
 diff --git a/libc-top-half/musl/include/sys/socket.h b/libc-top-half/musl/include/sys/socket.h
-index cf26baa..b06fb5e 100644
+index cf26baa..3fa8777 100644
 --- a/libc-top-half/musl/include/sys/socket.h
 +++ b/libc-top-half/musl/include/sys/socket.h
-@@ -398,45 +398,31 @@ struct sockaddr_storage {
+@@ -398,45 +398,35 @@ struct sockaddr_storage {
  #include <__struct_sockaddr_storage.h>
  #endif
  
@@ -1015,8 +1038,9 @@ index cf26baa..b06fb5e 100644
 -#endif
  
 -#ifdef __wasilibc_unmodified_upstream /* WASI has no socketpair */
++#if defined(__wasilibc_unmodified_upstream) || defined(__wasip1__)
  int socketpair (int, int, int, int [2]);
--#endif
+ #endif
  
  int shutdown (int, int);
  
@@ -1041,9 +1065,10 @@ index cf26baa..b06fb5e 100644
  ssize_t recvfrom (int, void *__restrict, size_t, int, struct sockaddr *__restrict, socklen_t *__restrict);
 -#endif
 -#ifdef __wasilibc_unmodified_upstream /* WASI has no sendmsg/recvmsg */
++#if defined(__wasilibc_unmodified_upstream) || defined(__wasip1__)
  ssize_t sendmsg (int, const struct msghdr *, int);
  ssize_t recvmsg (int, struct msghdr *, int);
--#endif
+ #endif
  
  int getsockopt (int, int, int, void *__restrict, socklen_t *__restrict);
 -#if (defined __wasilibc_unmodified_upstream) || !(defined __wasip1__)
