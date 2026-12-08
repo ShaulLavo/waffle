@@ -36,6 +36,7 @@ interface ActiveExecAccessQuery {
   readonly generation: number;
   readonly sender: WorkerProcessTransport;
   readonly abort: AbortController;
+  settled: boolean;
 }
 
 export interface ExecAccessBrokerOptions {
@@ -69,6 +70,7 @@ function wakeSenderBestEffort(sender: WorkerProcessTransport): void {
 }
 
 function publishResult(cells: Int32Array, result: number, sender: WorkerProcessTransport): void {
+  if (atomicsLoad(cells, EXEC_ACCESS_CELL.STATE) !== ExecAccessState.PENDING) return;
   atomicsStore(cells, EXEC_ACCESS_CELL.RESULT, result);
   if (
     atomicsCompareExchange(
@@ -80,6 +82,12 @@ function publishResult(cells: Int32Array, result: number, sender: WorkerProcessT
   ) {
     wakeSenderBestEffort(sender);
   }
+}
+
+function publishQuery(query: ActiveExecAccessQuery, result: number): void {
+  if (query.settled) return;
+  query.settled = true;
+  publishResult(query.cells, result, query.sender);
 }
 
 /** Authenticated broker helper for synchronous Worker `runtime_proc.exec_access` queries. */
@@ -95,8 +103,10 @@ export class ExecAccessBroker {
     for (const query of queries) {
       if (directory !== undefined && query.directory !== directory) continue;
       if (generation !== undefined && query.generation !== generation) continue;
-      query.abort.abort();
-      publishResult(query.cells, -ProcessErrno.SRCH, query.sender);
+      query.abort.abort(
+        new ProcessError(ProcessErrno.SRCH, "querying process has exited or cancelled"),
+      );
+      publishQuery(query, -ProcessErrno.SRCH);
     }
   }
 
@@ -144,6 +154,7 @@ export class ExecAccessBroker {
       generation: sender.generation,
       sender,
       abort: new AbortController(),
+      settled: false,
     };
     queries.add(query);
     await this.runQuery(state, query, message.path, message.cwd, queries);
@@ -204,9 +215,9 @@ export class ExecAccessBroker {
       queryFinished = true;
       releaseIfSettled();
     }
-    if (atomicsLoad(query.cells, EXEC_ACCESS_CELL.STATE) !== ExecAccessState.PENDING) return;
+    if (query.settled) return;
     const outcome = this.isQueryLive(state, query) ? result : -ProcessErrno.SRCH;
-    publishResult(query.cells, outcome, query.sender);
+    publishQuery(query, outcome);
   }
 }
 

@@ -136,9 +136,14 @@ function createFixture() {
   });
 
   let launchedGenerations = 0;
+  let stopFence: { entered: ReturnType<typeof gate>; release: ReturnType<typeof gate> } | undefined;
   const supervisor = new ProcessSupervisor({
     registry,
-    stopImage: async () => {},
+    stopImage: async () => {
+      if (!stopFence) return;
+      stopFence.entered.resolve();
+      await stopFence.release.promise;
+    },
     launch(ctx) {
       launchedGenerations++;
       ctx.started();
@@ -213,6 +218,18 @@ function createFixture() {
           g.resolve();
         },
         waitStarted: waitPathStarted,
+      };
+    },
+    deferStopImage() {
+      const entered = gate();
+      const release = gate();
+      stopFence = { entered, release };
+      return {
+        entered: entered.promise,
+        release: () => {
+          release.resolve();
+          stopFence = undefined;
+        },
       };
     },
     defer() {
@@ -483,6 +500,7 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
   const newHandlers: Promise<void>[] = [];
   const oldCount = 5;
   const remainingSlots = MAX_ACTIVE_EXEC_ACCESS - oldCount;
+  let stopFence: ReturnType<typeof f.deferStopImage> | undefined;
   try {
     // Spawn a non-root child so it can perform real same-PID exec image replacement.
     const rootState = workerProcessState(f.transport);
@@ -524,7 +542,7 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
       postMessage: (message) => childMessages.push(structuredClone(message)),
     });
 
-    // 1. Generation 1 leaves 5 VFS probes paused on a slow path (/bin/guest).
+    // 1. Generation 1 leaves 5 transport VFS probes + 1 direct supervisor.execAccess probe paused.
     const oldTickets = [];
     for (let i = 0; i < oldCount; i++) {
       const ticket = childClient.requestExecAccess(childPid, "guest", "/bin");
@@ -534,9 +552,12 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
       // Interrupt 2 of them like a handled signal; leave 3 still awaiting completion.
       if (i < 2) expect(ticket.cancel()).toBeUndefined();
     }
+    const directQuery = f.supervisor.execAccess(childPid, "guest", "/bin");
+    await slowOld.waitStarted(oldCount + 1);
 
-    // 2. Same-PID image replacement (`exec` -> /bin/successor, generation 1 -> generation 2) while
-    //    all 5 old VFS probes are STILL unsettled!
+    // 2. Same-PID image replacement (`exec` -> /bin/successor, generation 1 -> generation 2) with
+    //    async physical teardown (`stopImage`) held open while all old VFS probes are unsettled.
+    stopFence = f.deferStopImage();
     const execCompletion = childClient.exec(childPid, {
       executable: "/bin/successor",
       argv: ["/bin/successor"],
@@ -554,10 +575,18 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
     }
     expect(Atomics.load(execWords, 0)).toBe(1);
     expect(Atomics.load(execWords, 1)).toBe(0);
-    await f.supervisor.acknowledgeReplacement(childPid, 1);
-    expect(Atomics.load(childClient.wake, 0)).toBeGreaterThan(wakeBeforeReplace);
-    // Generation 1's still-waiting queries woke immediately with -ESRCH even though VFS is paused!
+    const replacementAck = f.supervisor.acknowledgeReplacement(childPid, 1);
+    await stopFence.entered;
+    // Before stopImage releases (and before install()'s revoke runs), both the direct supervisor
+    // query and every uncancelled transport ticket must already settle to -ESRCH (never -EIO).
+    expect(await directQuery).toBe(-ProcessErrno.SRCH);
     await Promise.all(oldHandlers);
+    for (let i = 2; i < oldCount; i++) {
+      expect(oldTickets[i]!.poll()).toBe(-ProcessErrno.SRCH);
+    }
+    stopFence.release();
+    await replacementAck;
+    expect(Atomics.load(childClient.wake, 0)).toBeGreaterThan(wakeBeforeReplace);
     for (let i = 2; i < oldCount; i++) {
       expect(oldTickets[i]!.poll()).toBe(-ProcessErrno.SRCH);
     }
@@ -578,7 +607,7 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
       const ticket = successorClient.requestExecAccess(childPid, "plain", "/bin");
       newTickets.push(ticket);
       newHandlers.push(f.broker.handle(successorMessages.shift()!, childPid));
-      await slowNew.waitStarted(oldCount + i + 1);
+      await slowNew.waitStarted(oldCount + 1 + i + 1);
     }
 
     // 4. The next query on generation 2 (9th total settling VFS probe for this PID) MUST fail -EAGAIN + wake!
@@ -600,9 +629,55 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
     await Promise.all(newHandlers);
     for (const ticket of newTickets) expect(ticket.poll()).toBe(-45);
   } finally {
+    stopFence?.release();
     slowOld.release();
     slowNew.release();
     await Promise.allSettled(oldHandlers.concat(newHandlers));
+    f.close();
+  }
+});
+
+test("late revoke never overwrites an already-published or reused completion cell", async () => {
+  const f = createFixture();
+  const slow = f.deferPath("/bin/guest");
+  const handlers: Promise<void>[] = [];
+  try {
+    // 1. Complete a query normally (RESULT = 0, STATE = DONE), then dispose/revoke broker.
+    const doneTicket = f.client.requestExecAccess(f.client.pid, "/bin/successor", "/");
+    const doneMsg = f.messages.shift()!;
+    if (doneMsg.operation !== "exec-access") throw new Error("expected exec-access message");
+    const doneWords = new Int32Array(doneMsg.completion);
+    await f.broker.handle(doneMsg, f.client.pid);
+    expect(Atomics.load(doneWords, EXEC_ACCESS_CELL.STATE)).toBe(ExecAccessState.DONE);
+    expect(Atomics.load(doneWords, EXEC_ACCESS_CELL.RESULT)).toBe(0);
+    // Replaying the same message with an unauthorized sender must not overwrite RESULT.
+    await f.broker.handle(structuredClone(doneMsg), f.client.pid + 99);
+    expect(Atomics.load(doneWords, EXEC_ACCESS_CELL.RESULT)).toBe(0);
+    expect(doneTicket.poll()).toBe(0);
+
+    // 2. Start a slow query, revoke via process exit so it publishes -ESRCH while VFS is still
+    //    settling, then simulate a second revoke — RESULT must remain intact and never rewrite.
+    const slowTicket = f.client.requestExecAccess(f.client.pid, "guest", "/bin");
+    const slowMsg = f.messages.shift()!;
+    if (slowMsg.operation !== "exec-access") throw new Error("expected exec-access message");
+    const slowWords = new Int32Array(slowMsg.completion);
+    handlers.push(f.broker.handle(slowMsg, f.client.pid));
+    await slow.waitStarted(1);
+    f.supervisor.kill(f.client.pid, 9);
+    await Promise.all(handlers);
+    expect(Atomics.load(slowWords, EXEC_ACCESS_CELL.STATE)).toBe(ExecAccessState.DONE);
+    expect(Atomics.load(slowWords, EXEC_ACCESS_CELL.RESULT)).toBe(-ProcessErrno.SRCH);
+    expect(slowTicket.poll()).toBe(-ProcessErrno.SRCH);
+    // Even if a caller resets the SAB to PENDING after DONE, a late revoke on the already-settled
+    // query must NOT touch the buffer while its old VFS probe is still settling.
+    Atomics.store(slowWords, EXEC_ACCESS_CELL.RESULT, 0);
+    Atomics.store(slowWords, EXEC_ACCESS_CELL.STATE, ExecAccessState.PENDING);
+    await f.broker.dispose();
+    expect(Atomics.load(slowWords, EXEC_ACCESS_CELL.STATE)).toBe(ExecAccessState.PENDING);
+    expect(Atomics.load(slowWords, EXEC_ACCESS_CELL.RESULT)).toBe(0);
+  } finally {
+    slow.release();
+    await Promise.allSettled(handlers);
     f.close();
   }
 });

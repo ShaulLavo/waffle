@@ -57,7 +57,11 @@ async function runSupervisorExecAccess(
   const abort = new AbortController();
   const onExternalAbort = (): void => abort.abort(signal?.reason);
   signal?.addEventListener("abort", onExternalAbort, { once: true });
-  const unregister = host.registerImageRevocation(record, image, () => abort.abort());
+  let imageRevoked = false;
+  const unregister = host.registerImageRevocation(record, image, () => {
+    imageRevoked = true;
+    abort.abort(new ProcessError(ProcessErrno.SRCH, "executable query image was replaced"));
+  });
   const active = (): void => {
     if (host.accessOwner(pid).image !== image || image.phase !== "current") {
       throw new ProcessError(ProcessErrno.SRCH, "executable query image was replaced");
@@ -86,7 +90,10 @@ async function runSupervisorExecAccess(
     active();
     return 0;
   } catch (error) {
-    if (signal?.aborted && host.table.get(pid)?.image === image) return -ProcessErrno.CANCELED;
+    if (imageRevoked || host.table.get(pid)?.image !== image || image.phase !== "current") {
+      return -ProcessErrno.SRCH;
+    }
+    if (signal?.aborted) return -ProcessErrno.CANCELED;
     return executableAccessResult(error);
   } finally {
     unregister();
