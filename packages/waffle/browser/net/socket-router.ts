@@ -1206,7 +1206,8 @@ export class KernelSocketRouter {
       const isPeek = (flags & NET_MSG_PEEK) !== 0;
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
       const waitAll = !nonBlock && (flags & NET_MSG_WAITALL) !== 0;
-      const baseTimeo = nonBlock ? 0 : timeoutMsOf(ep.rcvTimeoSec, ep.rcvTimeoUsec);
+      const baseTimeo =
+        nonBlock || requestedLen === 0 ? 0 : timeoutMsOf(ep.rcvTimeoSec, ep.rcvTimeoUsec);
       const resolved = resolveCallDeadline(lane.recvCallDeadline, callId, baseTimeo);
       lane.recvCallDeadline = resolved.next;
       const timed = !nonBlock && resolved.timed;
@@ -1238,6 +1239,15 @@ export class KernelSocketRouter {
     timed: boolean,
     deadline: number,
   ): Promise<ReplySpec> {
+    // Zero-length stream recv validates connected state & sticky SO_ERROR immediately without blocking (§4.7).
+    if (requestedLen === 0) {
+      if (ep.fdsClosed) return doneReply(EBADF);
+      if (this.disposed || lane.detached) return doneReply(ECANCELED);
+      const pendingErr = ep.takeSoError();
+      if (pendingErr !== 0) return doneReply(pendingErr);
+      if (ep.state !== "connected") return doneReply(ENOTCONN);
+      return doneReply(0, 0, NET_RECV_STOP);
+    }
     while (ep.state === "connecting") {
       if (ep.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) return doneReply(ECANCELED);
@@ -1252,11 +1262,6 @@ export class KernelSocketRouter {
     if (ep.state !== "connected") {
       const pendingErr = ep.takeSoError();
       return doneReply(pendingErr !== 0 ? pendingErr : ENOTCONN);
-    }
-    // Zero-length stream recv returns 0 immediately after checking sticky SO_ERROR (§4.7).
-    if (requestedLen === 0) {
-      const pendingErr = ep.takeSoError();
-      return doneReply(pendingErr, 0, 1);
     }
     if (isPeek) {
       return this.recvPeek(lane, control, ep, requestedLen, nonBlock, waitAll, timed, deadline);

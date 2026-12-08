@@ -62,6 +62,7 @@ import {
   EINPROGRESS,
   EINVAL,
   EISCONN,
+  ENOTCONN,
   SUCCESS,
 } from "../core/control/errno.ts";
 import {
@@ -2179,6 +2180,61 @@ test("R9 P2: nonblocking recv/send ignore SO_RCVTIMEO/SO_SNDTIMEO and latch O_NO
     }
   } finally {
     clock.restore();
+    await h.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R10 P2: Zero-length recv on a connecting socket never blocks or returns EAGAIN
+// ---------------------------------------------------------------------------
+
+test("R10 P2: zero-length recv on a pending outbound connect returns ENOTCONN immediately with or without O_NONBLOCK", async () => {
+  const h = await createNetHarness();
+  try {
+    const deferred = makeDeferredOutboundConnect();
+    const w = await h.spawnWorker({ connect: deferred.connect });
+    const sock = await w.call<{ errno: number; fd: number }>({
+      op: "socket",
+      domain: NET_DOMAIN_INET4,
+      type: NET_TYPE_STREAM | NET_SOCK_NONBLOCK,
+      protocol: NET_PROTO_TCP,
+    });
+    expect(sock.errno).toBe(SUCCESS);
+    const addr = encodeWireSockAddr({ domain: 1, address: "198.51.100.10", port: 443 })!;
+    const conn = await w.call<{ errno: number }>({ op: "connect", fd: sock.fd, addr });
+    expect(conn.errno).toBe(EINPROGRESS);
+
+    // 1. With O_NONBLOCK still set, zero-length recv MUST return ENOTCONN immediately (not EAGAIN).
+    const rNonBlock = await w.call<{ errno: number; read: number }>({
+      op: "recv",
+      fd: sock.fd,
+      len: 0,
+      flags: 0,
+    });
+    expect(rNonBlock.errno).toBe(ENOTCONN);
+    expect(rNonBlock.read).toBe(0);
+
+    // 2. Clear O_NONBLOCK via fd_fdstat_set_flags while connect is still pending:
+    //    zero-length recv MUST still return ENOTCONN immediately (never park!).
+    expect(
+      (await w.call<{ errno: number }>({ op: "wasiFdstatSetFlags", fd: sock.fd, fdflags: 0 }))
+        .errno,
+    ).toBe(SUCCESS);
+    for (const flags of [0, NET_MSG_WAITALL, NET_MSG_PEEK, NET_MSG_DONTWAIT]) {
+      const rBlocking = await w.call<{ errno: number; read: number }>({
+        op: "recv",
+        fd: sock.fd,
+        len: 0,
+        flags,
+      });
+      expect(rBlocking.errno).toBe(ENOTCONN);
+      expect(rBlocking.read).toBe(0);
+    }
+
+    // 3. Reject the pending outbound connect so teardown settles cleanly.
+    deferred.gate().reject(new NetConnectError("ECONNREFUSED", "refused"));
+    await w.call({ op: "close", fd: sock.fd });
+  } finally {
     await h.dispose();
   }
 }, 30_000);
