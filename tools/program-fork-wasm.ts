@@ -6,7 +6,7 @@ export interface FunctionSignature {
   readonly results: readonly number[];
 }
 
-const forkImportSignatures: ReadonlyMap<string, FunctionSignature> = new Map([
+export const forkImportSignatures: ReadonlyMap<string, FunctionSignature> = new Map([
   ["fork_begin", { params: [], results: [0x7f] }],
   ["fork_exit", { params: [0x7f], results: [0x7f] }],
   ["fork_restore", { params: [], results: [0x7f] }],

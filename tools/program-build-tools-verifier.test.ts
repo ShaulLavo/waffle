@@ -495,6 +495,8 @@ function forkBinaryModule(options: {
   readonly funcNames?: readonly (readonly [number, string])[];
   readonly extraTypes?: readonly number[][];
   readonly forkImportTypeOverrides?: Readonly<Record<string, number>>;
+  readonly tagCount?: number;
+  readonly extraRawImports?: readonly number[][];
 }) {
   const {
     forkImports = ["fork_begin", "fork_restore", "fork_exit"],
@@ -510,6 +512,8 @@ function forkBinaryModule(options: {
     funcNames = [],
     extraTypes = [],
     forkImportTypeOverrides = {},
+    tagCount = 1,
+    extraRawImports = [],
   } = options;
   // Type 0: () -> ()
   // Type 1: () -> i32  (fork_begin / fork_restore)
@@ -521,9 +525,10 @@ function forkBinaryModule(options: {
   ].concat(extraTypes.map((entry) => Array.from(entry)));
   const importTypeOf = (name: string) =>
     forkImportTypeOverrides[name] ?? (name === "fork_exit" ? 2 : 1);
-  const imports = integer(forkImports.length).concat(
-    forkImports.flatMap((name) => text("runtime_proc").concat(text(name), [0, importTypeOf(name)])),
-  );
+  const importEntries: number[][] = forkImports
+    .map((name) => text("runtime_proc").concat(text(name), [0, importTypeOf(name)]))
+    .concat(extraRawImports.map((entry) => Array.from(entry)));
+  const imports = integer(importEntries.length).concat(...importEntries);
   const tableSection = includeTable ? section(4, [1, 0x70, 0, 1]) : [];
   const globals: number[] = [];
   for (let index = 0; index < mutableGlobals; index++) {
@@ -534,7 +539,9 @@ function forkBinaryModule(options: {
   const exportSection = exportedMutableGlobalName
     ? section(7, [1].concat(text(exportedMutableGlobalName), [3, 0]))
     : [];
-  const tagSection = includeTag ? section(13, [1, 0, 0]) : [];
+  const tagEntries: number[] = [];
+  for (let idx = 0; idx < tagCount; idx++) tagEntries.push(0, 0);
+  const tagSection = includeTag ? section(13, integer(tagCount).concat(tagEntries)) : [];
   let elementSection: number[] = [];
   if (passiveElementFlags === 1) elementSection = section(9, [1, 1, 0x00, 0]);
   else if (passiveElementFlags === 5) elementSection = section(9, [1, 5, 0x70, 0]);
@@ -1232,6 +1239,276 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         bodies: [cleanHelperBody, cleanEhCallerBody],
       }),
       /duplicate runtime_proc\.fork_restore import/,
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        forkImports: ["fork_restore", "fork_exit"],
+        extraRawImports: [text("runtime_proc").concat(text("fork_begin"), [4, 0, 0])], // tag import!
+        definedTypes: [1],
+        bodies: [wasmFunctionBody([], [0x41, 0])],
+      }),
+      /runtime_proc\.fork_begin must be a function import/,
+    );
+
+    // 23. Live __stack_pointer preservation across catch, restore, and Phase B:
+    //     (a) Positive: genuinely frame-free direct-throw EH caller needs no redundant SP write.
+    const frameFreeDirectThrowCaller = wasmFunctionBody(
+      [[1, 0x7f]], // local 0: landed
+      [
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 0,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x08, 0, // direct throw (never touched SP)
+        0x0b,
+        0x23, 0, 0x28, 2, 0, // safe global.get $sp load (SP still pre-snapshot!)
+        0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x41, 1, 0x21, 0, // catch: no redundant global.set 0 needed on genuinely frame-free path
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndVerify(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, frameFreeDirectThrowCaller],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "frame_free_eh_caller"],
+        ],
+      }),
+      "required",
+    );
+
+    //     (b) Negative: catch omits __stack_pointer restore after child-arm allocation; continuation reloads via global.get $sp.
+    const omittedSpRestoreChildAlloc = wasmFunctionBody(
+      [[2, 0x7f]], // local 0: $fp, local 1: landed
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x10, 3,
+        0x45,
+        0x04, 0x40,
+        0x23, 0, 0x41, 32, 0x6b, 0x24, 0, // child lowers global $sp!
+        0x08, 0,
+        0x0b,
+        0x23, 0, 0x28, 2, 0, // INVALID reload via unnormalized live global.get $sp!
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        // catch OMITS `local.get 0; global.set 0`!
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, omittedSpRestoreChildAlloc],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_omitted_sp_restore"],
+        ],
+      }),
+      /reads linear memory through a post-snapshot stack address/,
+    );
+
+    //     (c) Negative: catch omits __stack_pointer restore after throwing callee (callee may have clobbered SP); continuation reloads via global.get $sp.
+    const throwingCallee = wasmFunctionBody([], [0x08, 0]); // func 4: () -> () { throw 0 }
+    const omittedSpRestoreCalleeThrow = wasmFunctionBody(
+      [[2, 0x7f]],
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x10, 4, // call throwingCallee (skips epilogue!)
+        0x0b,
+        0x23, 0, 0x28, 2, 0, // INVALID reload via live global.get $sp!
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        // catch OMITS `local.get 0; global.set 0`!
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 0, 1],
+        bodies: [cleanHelperBody, throwingCallee, omittedSpRestoreCalleeThrow],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "thrower"],
+          [5, "bad_callee_sp_restore"],
+        ],
+      }),
+      /calls a function with an unnormalized __stack_pointer/,
+    );
+    //     (d) Negative: inlined fork_restore after throwing callee with omitted SP restore reloads directly via global.get $sp.
+    const inlinedOmittedSpCalleeThrow = wasmFunctionBody(
+      [[2, 0x7f]],
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x04, 0x40,
+        0x10, 1, // call fork_restore (landed path goes straight to global.get $sp load!)
+        0x1a,
+        0x23, 0, 0x28, 2, 0, // INVALID reload via unnormalized live global.get $sp!
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x0f,
+        0x0b,
+        0x10, 0, // call fork_begin
+        0x1a,
+        0x10, 3, // call throwingCallee (func 3: skips epilogue -> clobbers SP!)
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x41, 0, 0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        // catch OMITS `local.get 0; global.set 0`!
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [0, 1],
+        bodies: [throwingCallee, inlinedOmittedSpCalleeThrow],
+        funcNames: [
+          [3, "thrower"],
+          [4, "bad_inlined_callee_sp_reload"],
+        ],
+      }),
+      /reads linear memory through a post-snapshot stack address/,
+    );
+
+    // 24. Negative: two catch arms (inner handles tag 1 cleanly, outer handles tag 0 with bad SP write) joining at one landing site.
+    const twoCatchArmsJoin = wasmFunctionBody(
+      [[3, 0x7f]], // local 0: $fp, local 1: landed, local 2: child_sp
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40, // loop (depth 0 from outer catch)
+        0x02, 0x40, // outer catch block (tag 0)
+        0x1f, 0x40, 1, 0x00, 0, 0, // outer try_table (catch tag=0 -> outer block)
+        0x02, 0x40, // inner catch block (tag 1)
+        0x1f, 0x40, 1, 0x00, 1, 0, // inner try_table (catch tag=1 -> inner block)
+        0x20, 1,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x23, 0, 0x41, 32, 0x6b, 0x22, 2, 0x24, 0, // child_sp = sp - 32
+        0x20, 2, 0x04, 0x40,
+        0x08, 1, // throws tag 1 -> inner catch (valid restore!)
+        0x0b,
+        0x08, 0, // throws tag 0 -> outer catch (INVALID restore!)
+        0x0b,
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x41, 0, 0x0f,
+        0x0b, // end inner try_table
+        0x00,
+        0x0b, // end inner catch block
+        0x20, 0, 0x24, 0, // inner catch: valid sp = $fp
+        0x41, 1, 0x21, 1,
+        0x0c, 2, // br loop
+        0x0b, // end outer try_table
+        0x00,
+        0x0b, // end outer catch block
+        0x20, 2, 0x24, 0, // outer catch: INVALID sp = child_sp!
+        0x41, 1, 0x21, 1,
+        0x0c, 0, // br loop
+        0x0b, // end loop
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        tagCount: 2,
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, twoCatchArmsJoin],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_outer_catch_arm"],
+        ],
+      }),
+      /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
+    );
+
+    // 25. Negative: post-restore exception edge transfers control to a continuation catch block that reads through child_sp.
+    const postRestoreCatchReload = wasmFunctionBody(
+      [[3, 0x7f]], // local 0: $fp, local 1: landed, local 2: child_sp
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x02, 0x40, // post-restore continuation catch block (tag 1)
+        0x03, 0x40, // SjLj fork loop
+        0x02, 0x40, // fork catch block (tag 0)
+        0x1f, 0x40, 1, 0x00, 0, 0, // fork try_table (catch tag=0)
+        0x20, 1,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x23, 0, 0x41, 32, 0x6b, 0x22, 2, 0x24, 0, // child_sp = sp - 32
+        0x08, 0, // throw tag 0 -> fork catch
+        0x0b,
+        // Parent continuation after restore throws tag 1 caught by post-restore catch block!
+        0x1f, 0x40, 1, 0x00, 1, 3, // try_table (catch tag=1 -> outer post-restore catch block)
+        0x08, 1, // throw tag 1
+        0x0b, // end post-restore try_table
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x41, 0, 0x0f,
+        0x0b, // end fork try_table
+        0x00,
+        0x0b, // end fork catch block
+        0x20, 0, 0x24, 0, // valid catch SP restore: sp = $fp
+        0x41, 1, 0x21, 1,
+        0x0c, 0, // br loop
+        0x0b, // end loop
+        0x00,
+        0x0b, // end post-restore catch block (ONLY reachable via post-restore exception edge!)
+        0x20, 0, 0x24, 0,
+        0x20, 2, 0x28, 2, 0, // INVALID post-restore reload through child_sp inside catch continuation!
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x0f,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        tagCount: 2,
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, postRestoreCatchReload],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_post_restore_exc_reload"],
+        ],
+      }),
+      /reads linear memory through a post-snapshot stack address/,
     );
   });
 });

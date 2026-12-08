@@ -20,6 +20,13 @@ interface ModuleModel {
   readonly mayThrow: ReadonlySet<number>;
 }
 
+function hasThrowingCallee(callees: ReadonlySet<number>, mayThrow: ReadonlySet<number>): boolean {
+  for (const callee of callees) {
+    if (mayThrow.has(callee)) return true;
+  }
+  return false;
+}
+
 function computeMayThrow(functions: readonly DecodedFunction[]): Set<number> {
   const mayThrow = new Set<number>();
   const directCalls = new Map<number, Set<number>>();
@@ -43,13 +50,9 @@ function computeMayThrow(functions: readonly DecodedFunction[]): Set<number> {
   while (changed) {
     changed = false;
     for (const [caller, callees] of directCalls) {
-      if (mayThrow.has(caller)) continue;
-      for (const callee of callees) {
-        if (!mayThrow.has(callee)) continue;
-        mayThrow.add(caller);
-        changed = true;
-        break;
-      }
+      if (mayThrow.has(caller) || !hasThrowingCallee(callees, mayThrow)) continue;
+      mayThrow.add(caller);
+      changed = true;
     }
   }
   return mayThrow;
@@ -139,6 +142,50 @@ function canInstrThrow(instr: DecodedInstr, mayThrow: ReadonlySet<number>): bool
   return instr.kind === "call" && mayThrow.has(instr.index!);
 }
 
+function recordExceptionEdge(
+  from: number,
+  scopeStartIdx: number,
+  clause: ResolvedTryClause,
+  excEdges: ExceptionEdge[],
+  excEdgesFrom: ExceptionEdge[][],
+  addAllEdge: (from: number, to: number) => void,
+): void {
+  const edge: ExceptionEdge = {
+    from,
+    to: clause.targetFrame.branchTarget,
+    scopeStartIdx,
+    targetFrame: clause.targetFrame,
+    pushedCount: clause.pushedCount,
+  };
+  excEdges.push(edge);
+  excEdgesFrom[from]!.push(edge);
+  addAllEdge(from, edge.to);
+}
+
+function emitScopeExceptionClauses(
+  index: number,
+  knownTag: number | undefined,
+  scope: TryTableScope,
+  interceptedTags: Set<number>,
+  excEdges: ExceptionEdge[],
+  excEdgesFrom: ExceptionEdge[][],
+  addAllEdge: (from: number, to: number) => void,
+): boolean {
+  for (const clause of scope.clauses) {
+    if (clause.kind === "catch_all" || clause.kind === "catch_all_ref") {
+      recordExceptionEdge(index, scope.startIdx, clause, excEdges, excEdgesFrom, addAllEdge);
+      return true;
+    }
+    const tag = clause.tag!;
+    if (knownTag !== undefined && tag !== knownTag) continue;
+    if (interceptedTags.has(tag)) continue;
+    interceptedTags.add(tag);
+    recordExceptionEdge(index, scope.startIdx, clause, excEdges, excEdgesFrom, addAllEdge);
+    if (knownTag !== undefined) return true;
+  }
+  return false;
+}
+
 function emitExceptionEdgesForInstr(
   index: number,
   instr: DecodedInstr,
@@ -150,37 +197,16 @@ function emitExceptionEdgesForInstr(
   const knownTag = instr.kind === "throw" ? instr.index : undefined;
   const interceptedTags = new Set<number>();
   for (let depth = activeTryScopes.length - 1; depth >= 0; depth--) {
-    const scope = activeTryScopes[depth]!;
-    for (const clause of scope.clauses) {
-      if (clause.kind === "catch_all" || clause.kind === "catch_all_ref") {
-        const edge: ExceptionEdge = {
-          from: index,
-          to: clause.targetFrame.branchTarget,
-          scopeStartIdx: scope.startIdx,
-          targetFrame: clause.targetFrame,
-          pushedCount: clause.pushedCount,
-        };
-        excEdges.push(edge);
-        excEdgesFrom[index]!.push(edge);
-        addAllEdge(index, edge.to);
-        return;
-      }
-      const tag = clause.tag!;
-      if (knownTag !== undefined && tag !== knownTag) continue;
-      if (interceptedTags.has(tag)) continue;
-      interceptedTags.add(tag);
-      const edge: ExceptionEdge = {
-        from: index,
-        to: clause.targetFrame.branchTarget,
-        scopeStartIdx: scope.startIdx,
-        targetFrame: clause.targetFrame,
-        pushedCount: clause.pushedCount,
-      };
-      excEdges.push(edge);
-      excEdgesFrom[index]!.push(edge);
-      addAllEdge(index, edge.to);
-      if (knownTag !== undefined) return;
-    }
+    const interceptedAll = emitScopeExceptionClauses(
+      index,
+      knownTag,
+      activeTryScopes[depth]!,
+      interceptedTags,
+      excEdges,
+      excEdgesFrom,
+      addAllEdge,
+    );
+    if (interceptedAll) return;
   }
 }
 
@@ -229,6 +255,40 @@ function connectNormalInstruction(
   addNormal(index, index + 1);
 }
 
+function openControlFrame(
+  path: string,
+  name: string,
+  index: number,
+  instr: DecodedInstr,
+  model: ModuleModel,
+  stack: ControlFrame[],
+  tryStack: TryTableScope[],
+  blockFrames: Map<number, ControlFrame>,
+): void {
+  const kind = instr.kind as "block" | "loop" | "if" | "try_table";
+  const arity = instr.blockArity!;
+  const frame: ControlFrame = {
+    kind,
+    startIdx: index,
+    paramCount: arity.params,
+    resultCount: arity.results,
+    branchArity: kind === "loop" ? arity.params : arity.results,
+    endIdx: -1,
+    branchTarget: -1,
+  };
+  if (kind === "try_table" && instr.clauses) {
+    const clauses = instr.clauses.map((clause) => ({
+      kind: clause.kind,
+      tag: clause.tag,
+      targetFrame: resolveControlLabel(path, name, stack, clause.label),
+      pushedCount: clausePushedCount(path, clause, model),
+    }));
+    tryStack.push({ startIdx: index, endIdx: -1, clauses });
+  }
+  stack.push(frame);
+  blockFrames.set(index, frame);
+}
+
 function buildFunctionCfg(path: string, fn: DecodedFunction, model: ModuleModel): FunctionCfg {
   const { instrs, name } = fn;
   const last = instrs.length - 1;
@@ -258,27 +318,7 @@ function buildFunctionCfg(path: string, fn: DecodedFunction, model: ModuleModel)
       instr.kind === "if" ||
       instr.kind === "try_table"
     ) {
-      const arity = instr.blockArity!;
-      const frame: ControlFrame = {
-        kind: instr.kind,
-        startIdx: index,
-        paramCount: arity.params,
-        resultCount: arity.results,
-        branchArity: instr.kind === "loop" ? arity.params : arity.results,
-        endIdx: -1,
-        branchTarget: -1,
-      };
-      if (instr.kind === "try_table" && instr.clauses) {
-        const clauses = instr.clauses.map((clause) => ({
-          kind: clause.kind,
-          tag: clause.tag,
-          targetFrame: resolveControlLabel(path, name, stack, clause.label),
-          pushedCount: clausePushedCount(path, clause, model),
-        }));
-        tryStack.push({ startIdx: index, endIdx: -1, clauses });
-      }
-      stack.push(frame);
-      blockFrames.set(index, frame);
+      openControlFrame(path, name, index, instr, model, stack, tryStack, blockFrames);
       continue;
     }
     if (instr.kind === "else") {
@@ -428,6 +468,19 @@ function intersectDominators(
   return finger1;
 }
 
+function computeNodeIdom(
+  preds: readonly number[],
+  idom: Int32Array,
+  rpoIndex: Int32Array,
+): number {
+  let nextIdom = -1;
+  for (const pred of preds) {
+    if (idom[pred] === -1) continue;
+    nextIdom = nextIdom === -1 ? pred : intersectDominators(idom, rpoIndex, pred, nextIdom);
+  }
+  return nextIdom;
+}
+
 function computeImmediateDominators(cfg: FunctionCfg, nodeCount: number): Int32Array {
   const { order, rpoIndex } = computeReversePostorder(cfg.allSucc, nodeCount);
   const idom = new Int32Array(nodeCount).fill(-1);
@@ -437,15 +490,10 @@ function computeImmediateDominators(cfg: FunctionCfg, nodeCount: number): Int32A
     changed = false;
     for (let idx = 1; idx < order.length; idx++) {
       const node = order[idx]!;
-      let nextIdom = -1;
-      for (const pred of cfg.allPreds[node]!) {
-        if (idom[pred] === -1) continue;
-        nextIdom = nextIdom === -1 ? pred : intersectDominators(idom, rpoIndex, pred, nextIdom);
-      }
-      if (nextIdom !== -1 && idom[node] !== nextIdom) {
-        idom[node] = nextIdom;
-        changed = true;
-      }
+      const nextIdom = computeNodeIdom(cfg.allPreds[node]!, idom, rpoIndex);
+      if (nextIdom === -1 || idom[node] === nextIdom) continue;
+      idom[node] = nextIdom;
+      changed = true;
     }
   }
   return idom;
@@ -633,7 +681,7 @@ interface AnalysisContext {
   readonly idom: Int32Array;
   readonly stackPointerGlobal: number;
   readonly site: number;
-  readonly catchTarget: number;
+  readonly catchTargets: readonly number[];
   readonly catchPath: ReadonlySet<number>;
   readonly childRegion: ReadonlySet<number>;
   readonly postSnapshot: ReadonlySet<number>;
@@ -688,19 +736,29 @@ function branchStateForFrame(
   return { locals: state.locals.slice(), stack: nextStack, consts: nextConsts, sp: state.sp };
 }
 
+function dominatesLanding(ctx: AnalysisContext, dominator: number): boolean {
+  if (!dominates(ctx.idom, dominator, ctx.site)) return false;
+  return ctx.catchTargets.every((target) => dominates(ctx.idom, dominator, target));
+}
+
 function exceptionStateForEdge(
+  ctx: AnalysisContext,
+  srcInstr: DecodedInstr,
   state: AbstractState,
   edge: ExceptionEdge,
-  frameEntryHeight: ReadonlyMap<ControlFrame, number>,
 ): AbstractState {
-  const baseHeight = frameEntryHeight.get(edge.targetFrame) ?? 0;
+  const baseHeight = ctx.frameEntryHeight.get(edge.targetFrame) ?? 0;
   const nextStack = state.stack.slice(0, baseHeight);
   const nextConsts = state.consts.slice(0, baseHeight);
   for (let idx = 0; idx < edge.pushedCount; idx++) {
     nextStack.push(PROV_SAFE);
     nextConsts.push(undefined);
   }
-  return { locals: state.locals.slice(), stack: nextStack, consts: nextConsts, sp: state.sp };
+  const calleeMayClobberSp =
+    ctx.stackPointerGlobal >= 0 &&
+    (srcInstr.kind === "call" || srcInstr.kind === "call_indirect");
+  const nextSp = calleeMayClobberSp ? PROV_POST_STACK : state.sp;
+  return { locals: state.locals.slice(), stack: nextStack, consts: nextConsts, sp: nextSp };
 }
 
 function evalStackArithmetic(
@@ -718,9 +776,7 @@ function evalStackArithmetic(
   if (!isAllocation) return PROV_SAFE;
   if (ctx.phase === "B") return PROV_SAFE;
   if (ctx.postSnapshot.has(index)) return PROV_POST_STACK;
-  const dominatesLanding =
-    dominates(ctx.idom, index, ctx.site) && dominates(ctx.idom, index, ctx.catchTarget);
-  return dominatesLanding ? PROV_PRE_FRAME_BASE + index : PROV_PRE_SP;
+  return dominatesLanding(ctx, index) ? PROV_PRE_FRAME_BASE + index : PROV_PRE_SP;
 }
 
 function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractState): void {
@@ -733,7 +789,7 @@ function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractSta
       PROV_POST_STACK,
       `${ctx.path}: fork landing continuation in ${ctx.fn.name} writes post-snapshot stack address to __stack_pointer`,
     );
-    state.sp = PROV_PRE_SP;
+    state.sp = isPreFrame(prov) ? prov : PROV_PRE_SP;
     return;
   }
   if (ctx.catchPath.has(index)) {
@@ -763,12 +819,24 @@ function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractSta
   state.sp = isPreFrame(prov) ? prov : PROV_PRE_SP;
 }
 
+function checkSpNormalized(ctx: AnalysisContext, state: AbstractState, reason: string): void {
+  if (ctx.phase !== "B" || ctx.stackPointerGlobal < 0) return;
+  assert.notEqual(
+    state.sp,
+    PROV_POST_STACK,
+    `${ctx.path}: fork landing continuation in ${ctx.fn.name} ${reason}`,
+  );
+}
+
 function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractState): boolean {
   const instr = ctx.fn.instrs[index]!;
   if (instr.kind === "call" || instr.kind === "return_call") {
     const sig = ctx.model.types[ctx.model.funcTypes[instr.index!]!]!;
     const args = popMany(state, sig.params.length);
     checkNoPostStack(ctx, args, "passes a post-snapshot stack address to a callee");
+    if (index !== ctx.site) {
+      checkSpNormalized(ctx, state, "calls a function with an unnormalized __stack_pointer");
+    }
     if (instr.kind === "call") pushSafeMany(state, sig.results.length);
     return true;
   }
@@ -776,6 +844,7 @@ function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractSta
     const sig = ctx.model.types[instr.index!]!;
     const args = popMany(state, sig.params.length + 1);
     checkNoPostStack(ctx, args, "passes a post-snapshot stack address to an indirect callee");
+    checkSpNormalized(ctx, state, "calls an indirect function with an unnormalized __stack_pointer");
     if (instr.kind === "call_indirect") pushSafeMany(state, sig.results.length);
     return true;
   }
@@ -821,19 +890,14 @@ function applyNonControlEffect(ctx: AnalysisContext, index: number, state: Abstr
       return;
     }
     if (ctx.phase === "B") {
-      pushValue(state, PROV_PRE_SP);
+      pushValue(state, state.sp);
       return;
     }
-    if (ctx.postSnapshot.has(index)) {
-      pushValue(state, state.sp === PROV_POST_STACK ? PROV_POST_STACK : state.sp);
+    if (ctx.postSnapshot.has(index) || state.sp === PROV_POST_STACK) {
+      pushValue(state, state.sp);
       return;
     }
-    if (state.sp === PROV_POST_STACK) {
-      pushValue(state, PROV_POST_STACK);
-      return;
-    }
-    const dom = dominates(ctx.idom, index, ctx.site) && dominates(ctx.idom, index, ctx.catchTarget);
-    pushValue(state, dom ? PROV_PRE_FRAME_BASE + index : PROV_PRE_SP);
+    pushValue(state, dominatesLanding(ctx, index) ? PROV_PRE_FRAME_BASE + index : PROV_PRE_SP);
     return;
   }
   if (instr.kind === "global_set") {
@@ -927,9 +991,32 @@ function propagateControlSuccessors(
     }
     return;
   }
-  if (instr.kind === "return" || instr.kind === "unreachable") return;
+  if (instr.kind === "return") {
+    checkSpNormalized(ctx, state, "returns with an unnormalized __stack_pointer");
+    return;
+  }
+  if (instr.kind === "unreachable") return;
+  if (instr.kind === "end" && index === ctx.fn.instrs.length - 1) {
+    checkSpNormalized(ctx, state, "returns with an unnormalized __stack_pointer");
+    return;
+  }
   for (const next of ctx.cfg.normalSucc[index]!) {
     mergeIntoState(states, next, state, queue, inQueue);
+  }
+}
+
+function propagateExceptionEdges(
+  ctx: AnalysisContext,
+  index: number,
+  preState: AbstractState,
+  states: (AbstractState | undefined)[],
+  queue: number[],
+  inQueue: Uint8Array,
+): void {
+  const srcInstr = ctx.fn.instrs[index]!;
+  for (const edge of ctx.cfg.excEdgesFrom[index]!) {
+    const excState = exceptionStateForEdge(ctx, srcInstr, preState, edge);
+    mergeIntoState(states, edge.to, excState, queue, inQueue);
   }
 }
 
@@ -950,10 +1037,7 @@ function runAbstractWorklist(
     inQueue[index] = 0;
     const preState = states[index]!;
     if (includeExceptions) {
-      for (const edge of ctx.cfg.excEdgesFrom[index]!) {
-        const excState = exceptionStateForEdge(preState, edge, ctx.frameEntryHeight);
-        mergeIntoState(states, edge.to, excState, queue, inQueue);
-      }
+      propagateExceptionEdges(ctx, index, preState, states, queue, inQueue);
     }
     const postState = cloneState(preState);
     applyNonControlEffect(ctx, index, postState);
@@ -962,7 +1046,7 @@ function runAbstractWorklist(
   return states;
 }
 
-function verifyEhLandingPair(
+function verifyEhLandingSite(
   path: string,
   fn: DecodedFunction,
   cfg: FunctionCfg,
@@ -971,21 +1055,25 @@ function verifyEhLandingPair(
   entryReachable: ReadonlySet<number>,
   site: number,
   siteSet: ReadonlySet<number>,
-  catchTarget: number,
+  catchTargets: readonly number[],
   stackPointerGlobal: number,
 ): void {
+  const catchTargetSet = new Set(catchTargets);
   const bothStop = new Set(siteSet);
-  bothStop.add(catchTarget);
-  const fwdCatch = reachableNodes(cfg.normalSucc, [catchTarget], siteSet);
-  const bwdSite = reachableNodes(cfg.normalPreds, cfg.normalPreds[site]!, bothStop);
+  for (const target of catchTargets) bothStop.add(target);
+
   const catchPath = new Set<number>();
-  for (const node of fwdCatch) {
-    if (!siteSet.has(node) && (node === catchTarget || bwdSite.has(node))) catchPath.add(node);
+  const bwdSite = reachableNodes(cfg.normalPreds, cfg.normalPreds[site]!, bothStop);
+  for (const catchTarget of catchTargets) {
+    const fwdCatch = reachableNodes(cfg.normalSucc, [catchTarget], siteSet);
+    for (const node of fwdCatch) {
+      if (!siteSet.has(node) && (node === catchTarget || bwdSite.has(node))) catchPath.add(node);
+    }
   }
 
   const excSources: number[] = [];
   for (const edge of cfg.excEdges) {
-    if (edge.to === catchTarget && entryReachable.has(edge.from)) excSources.push(edge.from);
+    if (catchTargetSet.has(edge.to) && entryReachable.has(edge.from)) excSources.push(edge.from);
   }
   const fwdAfterSite = reachableNodes(cfg.allSucc, cfg.normalSucc[site]!, bothStop);
   const bwdFromExc = reachableNodes(cfg.allPreds, excSources, bothStop);
@@ -1014,7 +1102,7 @@ function verifyEhLandingPair(
     idom,
     stackPointerGlobal,
     site,
-    catchTarget,
+    catchTargets,
     catchPath,
     childRegion,
     postSnapshot,
@@ -1038,13 +1126,30 @@ function verifyEhLandingPair(
     landingState !== undefined,
     `${path}: fork landing site in ${fn.name} has no reachable catch-to-landing execution path`,
   );
-  landingState.sp = PROV_PRE_SP;
 
   const ctxB: AnalysisContext = {
     ...ctxA,
     phase: "B",
   };
-  runAbstractWorklist(ctxB, site, landingState, false);
+  runAbstractWorklist(ctxB, site, landingState, true);
+}
+
+function catchTargetsFromScopeSpan(
+  cfg: FunctionCfg,
+  entryReachable: ReadonlySet<number>,
+  site: number,
+  siteSet: ReadonlySet<number>,
+  scopeStart: number,
+  scopeEnd: number,
+): number[] {
+  const targets = new Set<number>();
+  for (const edge of cfg.excEdges) {
+    if (edge.from <= scopeStart || edge.from >= scopeEnd) continue;
+    if (!entryReachable.has(edge.from) || targets.has(edge.to)) continue;
+    const forward = reachableNodes(cfg.normalSucc, [edge.to], siteSet);
+    if (forward.has(site)) targets.add(edge.to);
+  }
+  return Array.from(targets);
 }
 
 function reachableCatchTargetsForSite(
@@ -1055,23 +1160,18 @@ function reachableCatchTargetsForSite(
 ): number[] {
   const scopes = cfg.enclosingTryStarts[site]!;
   for (let depth = scopes.length - 1; depth >= 0; depth--) {
-    const scopeStart = scopes[depth]!;
-    const targets = new Set<number>();
-    for (const edge of cfg.excEdges) {
-      if (edge.scopeStartIdx !== scopeStart || !entryReachable.has(edge.from)) continue;
-      if (targets.has(edge.to)) continue;
-      const forward = reachableNodes(cfg.normalSucc, [edge.to], siteSet);
-      if (forward.has(site)) targets.add(edge.to);
-    }
-    if (targets.size > 0) return Array.from(targets);
+    const scopeFrame = cfg.blockFrames.get(scopes[depth]!)!;
+    const targets = catchTargetsFromScopeSpan(
+      cfg,
+      entryReachable,
+      site,
+      siteSet,
+      scopeFrame.startIdx,
+      scopeFrame.endIdx,
+    );
+    if (targets.length > 0) return targets;
   }
-  const fallback = new Set<number>();
-  for (const edge of cfg.excEdges) {
-    if (!entryReachable.has(edge.from) || fallback.has(edge.to)) continue;
-    const forward = reachableNodes(cfg.normalSucc, [edge.to], siteSet);
-    if (forward.has(site)) fallback.add(edge.to);
-  }
-  return Array.from(fallback);
+  return catchTargetsFromScopeSpan(cfg, entryReachable, site, siteSet, -1, cfg.normalSucc.length);
 }
 
 function isEhLandingConnected(
@@ -1104,20 +1204,18 @@ function verifyEhLandingFunction(
       catchTargets.length > 0,
       `${path}: fork landing site in ${fn.name} is not reachable from a real SjLj exception edge`,
     );
-    for (const catchTarget of catchTargets) {
-      verifyEhLandingPair(
-        path,
-        fn,
-        cfg,
-        model,
-        idom,
-        entryReachable,
-        site,
-        siteSet,
-        catchTarget,
-        stackPointerGlobal,
-      );
-    }
+    verifyEhLandingSite(
+      path,
+      fn,
+      cfg,
+      model,
+      idom,
+      entryReachable,
+      site,
+      siteSet,
+      catchTargets,
+      stackPointerGlobal,
+    );
   }
 }
 
