@@ -117,10 +117,6 @@ for (const [signal, errno] of [
   [33, 28],
   [65, 28],
   [1.5, 28],
-  [19, 58],
-  [20, 58],
-  [21, 58],
-  [22, 58],
 ]) {
   test(`signal ${signal} validates consistently across supervisor, shared delivery, ABI and worker`, () => {
     const f = fixture(),
@@ -172,6 +168,61 @@ for (const [signal, errno] of [
     }
   });
 }
+
+function assertDefaultSignalUnsupported(
+  client: { readonly pid: number; defaultSignal(pid: number, signal: number): void },
+  stop: number,
+): void {
+  try {
+    client.defaultSignal(client.pid, stop);
+    throw new Error("expected ENOTSUP");
+  } catch (error) {
+    expect(error).toBeInstanceOf(ProcessError);
+    expect((error as ProcessError).errno).toBe(58);
+  }
+}
+
+test("stop signals 19..22 validate as Linux signals, SIGSTOP rejects disposition changes, and ownerless default_signal returns ENOTSUP", () => {
+  const f = fixture(),
+    descriptors = new DescriptorTable();
+  const client = new WorkerProcessClient({
+    transport: createWorkerProcessTransport(),
+    descriptors,
+    codec: {
+      export() {
+        throw new Error("unused");
+      },
+      import() {
+        throw new Error("unused");
+      },
+      discard() {},
+    },
+    postMessage() {},
+  });
+  try {
+    for (const stop of [19, 20, 21, 22]) {
+      expect(checkedSignal(stop)).toBe(stop);
+      expect(f.abi.imports.default_signal!(stop)).toBe(-58);
+      assertDefaultSignalUnsupported(client, stop);
+    }
+    // SIGSTOP cannot be ignored or handled, but querying its disposition returns 0 (default).
+    expect(f.abi.imports.signal!(19, 5)).toBe(0);
+    expect(f.abi.imports.signal!(19, 1)).toBe(-28);
+    expect(f.abi.imports.signal!(19, 2)).toBe(-28);
+    // SIGTSTP, SIGTTIN, and SIGTTOU accept ignore/handle/default dispositions.
+    for (const stop of [20, 21, 22]) {
+      expect(f.abi.imports.signal!(stop, 1)).toBe(0);
+      expect(f.abi.imports.signal!(stop, 5)).toBe(1);
+      expect(f.abi.imports.signal!(stop, 2)).toBe(0);
+      expect(f.abi.imports.signal!(stop, 5)).toBe(2);
+      expect(f.abi.imports.signal!(stop, 0)).toBe(0);
+    }
+    expect(readOutcome(f.record.outcome)).toBeNull();
+  } finally {
+    descriptors.dispose();
+    f.supervisor.dispose();
+  }
+});
 
 test("default-ignore disposition reset discards pending without claiming a fatal action", () => {
   const state = createSignalState();

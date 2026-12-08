@@ -88,6 +88,10 @@ export interface PipeOptions extends BootstrapClaimed {
   registry?: PipePublicationRegistry;
   /** Supervisor lifecycle callback after every reference/reservation is gone. */
   onClosed?(): void;
+  /** Guest stop/fatal check run before blocking in `PipeEndpoint.read`/`write`. */
+  checkActive?(): void;
+  /** True when `wake` is the process directory wake word notified on job stop. */
+  sharedDirectoryWake?: boolean;
   /** Realm-local accounting hook. Never placed in cloneable endpoint handles. */
   allocateShared?: (length: number) => SharedArrayBuffer;
   /** How an automatic relay yields one task after its own progress. Defaults to
@@ -199,6 +203,8 @@ class PipeState {
   private readonly bootstrap?: Int32Array;
   private readonly reservationOwner: number;
   private lastReader = 0;
+  readonly checkActive?: () => void;
+  readonly sharedDirectoryWake: boolean;
   constructor(
     handle: Pick<
       PipeEndpointHandle,
@@ -212,7 +218,11 @@ class PipeState {
       | "bootstrapClaim"
     >,
     private readonly allocateShared: (length: number) => SharedArrayBuffer = allocatePipeBuffer,
+    checkActive?: () => void,
+    sharedDirectoryWake = false,
   ) {
+    this.checkActive = checkActive;
+    this.sharedDirectoryWake = sharedDirectoryWake;
     // A handle a bootstrap carried enters no pipe section once the broker retired its image.
     requireBootstrapClaim(handle);
     if (handle.bootstrapClaim) this.bootstrap = new Int32ArrayConstructor(handle.bootstrapClaim);
@@ -925,9 +935,11 @@ export class PipeEndpoint implements Stream {
   private block(operation: () => number): number {
     for (;;) {
       const observed = atomicsLoad(this.notification, 0);
+      this.state.checkActive?.();
       const result = operation();
       if (result !== -PipeErrno.AGAIN) return result;
-      atomicsWait(this.notification, 0, observed);
+      if (this.state.sharedDirectoryWake) atomicsWait(this.notification, 0, observed);
+      else atomicsWait(this.notification, 0, observed, 10);
     }
   }
   readiness(): Readiness {
@@ -1010,7 +1022,13 @@ export class PipeController {
     this.onClosed = options.onClosed;
     // Guest code creates option objects too; an inherited getter must never see one.
     this.relayYield = objectHasOwn(options, "relayYield") ? options.relayYield : undefined;
-    if (attached) this.state = new PipeState(attached, options.allocateShared);
+    if (attached)
+      this.state = new PipeState(
+        attached,
+        options.allocateShared,
+        options.checkActive,
+        options.sharedDirectoryWake === true,
+      );
     else {
       const capacity = options.capacity ?? 65536;
       const maxWriters = options.maxWriters ?? 16,
@@ -1048,6 +1066,8 @@ export class PipeController {
           bootstrapClaim: options.bootstrapClaim,
         },
         options.allocateShared,
+        options.checkActive,
+        options.sharedDirectoryWake === true,
       );
     }
     if (options.relay !== "manual") this.startRelay();
@@ -1397,9 +1417,14 @@ export function pipeSharedHandle(handle: PipeEndpointHandle): PipeSharedHandle {
 
 export function attachPipeEndpoint(
   handle: PipeEndpointHandle,
-  options: Pick<PipeOptions, "allocateShared"> = {},
+  options: Pick<PipeOptions, "allocateShared" | "checkActive" | "sharedDirectoryWake"> = {},
 ): PipeEndpoint {
-  const state = new PipeState(handle, options.allocateShared);
+  const state = new PipeState(
+    handle,
+    options.allocateShared,
+    options.checkActive,
+    options.sharedDirectoryWake === true,
+  );
   const limit = handle.mode === "write" ? state.maxWriters : state.maxReaders;
   if (!Number.isInteger(handle.slot) || handle.slot < 0 || handle.slot >= limit)
     throw new RangeError("invalid pipe slot");

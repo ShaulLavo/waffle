@@ -54,6 +54,14 @@ function runScriptedStartupObs(
       };
       return hooks.wait?.(pid!, writeResult) ?? -12;
     },
+    wait_pid: (pid, _flags, ptr) => {
+      const writeResult = (kind: number, code: number) => {
+        const view = new DataView(memoryRef.current!.buffer, ptr! >>> 0, 8);
+        view.setUint32(0, kind, true);
+        view.setInt32(4, code, true);
+      };
+      return hooks.wait?.(pid!, writeResult) ?? -12;
+    },
     poll: (subPtr, _count, _timeout, evPtr) => {
       const subView = new DataView(memoryRef.current!.buffer, subPtr! >>> 0, 16);
       const subKind = subView.getUint32(0, true);

@@ -809,6 +809,7 @@ async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void>
     '    writeFileSync(markerPath, "cleaned");',
     "  },",
     "};",
+    'process.once("SIGHUP", () => console.log("SIGHUP_RECEIVED"));',
     "await runIsolatedPages({",
     `  label: ${JSON.stringify(`isolated-sighup-${phase}`)},`,
     "  scratchRoot,",
@@ -831,7 +832,7 @@ async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void>
     await waitForOutputLine(child.stdout, readyToken);
     process.kill(child.pid, "SIGHUP");
     if (phase === "dispose") {
-      await Bun.sleep(50);
+      await waitForOutputLine(child.stdout, "SIGHUP_RECEIVED");
       await child.stdin.end();
     }
     const exitCode = await child.exited;
@@ -855,4 +856,4 @@ async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void>
 test("SIGHUP triggers and completes isolated-page runner cleanup during evaluation and dispose", async () => {
   await verifySighupCleanup("evaluate");
   await verifySighupCleanup("dispose");
-});
+}, 30_000);

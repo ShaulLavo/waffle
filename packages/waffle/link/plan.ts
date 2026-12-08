@@ -44,6 +44,7 @@ export interface LinkHost {
   readonly wasi: Wasi;
   readonly coreImports?: WebAssembly.Imports;
   checkActive(): void;
+  enterGuest?(): void;
   bindMemory?(memory: WebAssembly.Memory): void;
 }
 interface OwnedMember extends LinkMemberSource {

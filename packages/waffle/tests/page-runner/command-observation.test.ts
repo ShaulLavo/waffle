@@ -22,15 +22,39 @@ async function emitFailedRequest(
     client.emit("request.performance", { request, error });
   });
 }
-function partialBody(headers: ReturnType<typeof Promise.withResolvers<void>>): Response {
+function partialBody(): Response {
   return new Response(
     new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new TextEncoder().encode('{"value":'));
-        headers.resolve();
       },
     }),
   );
+}
+function wrapReaderForSecondRead(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  ready: ReturnType<typeof Promise.withResolvers<void>>,
+): ReadableStreamDefaultReader<Uint8Array> {
+  const read = reader.read.bind(reader);
+  let calls = 0;
+  Reflect.set(reader, "read", () => {
+    calls++;
+    if (calls === 2) ready.resolve();
+    return read();
+  });
+  return reader;
+}
+function observeSecondBodyRead(
+  ready: ReturnType<typeof Promise.withResolvers<void>>,
+): (input: string | URL | Request, init?: RequestInit) => Promise<Response> {
+  return async (input, init) => {
+    const response = await fetch(input, init);
+    const body = response.body;
+    if (!body) return response;
+    const getReader = body.getReader.bind(body);
+    Reflect.set(body, "getReader", () => wrapReaderForSecondRead(getReader(), ready));
+    return response;
+  };
 }
 function queueFixture() {
   const faults: string[] = [];
@@ -108,15 +132,15 @@ test("attached request/response values and one-time thenable assimilation stay u
 
 test("direct failures identify headers versus body and preserve the exact caller rejection", async () => {
   const release = Promise.withResolvers<void>();
-  const headers = Promise.withResolvers<void>();
+  const headersPending = Promise.withResolvers<void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       if (new URL(request.url).pathname.endsWith("/execute/sync")) {
-        return partialBody(headers);
+        return partialBody();
       }
-      headers.resolve();
+      headersPending.resolve();
       await release.promise;
       return Response.json({ value: null });
     },
@@ -124,7 +148,13 @@ test("direct failures identify headers versus body and preserve the exact caller
   const failures: CommandFailure[] = [];
   try {
     for (const stage of ["headers", "body"] as const) {
-      const driver = new SafariDriver("not-native", "no-resources", (fact) => failures.push(fact));
+      const bodyReading = Promise.withResolvers<void>();
+      const driver = new SafariDriver(
+        "not-native",
+        "no-resources",
+        (fact) => failures.push(fact),
+        stage === "body" ? { fetch: observeSecondBodyRead(bodyReading) } : {},
+      );
       Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
       Reflect.set(driver, "session", "private-session");
       const controller = new AbortController();
@@ -133,8 +163,7 @@ test("direct failures identify headers versus body and preserve the exact caller
         stage === "body"
           ? driver.script("private-script", controller.signal)
           : driver.handle(controller.signal);
-      await headers.promise;
-      await Bun.sleep(20);
+      await (stage === "body" ? bodyReading.promise : headersPending.promise);
       controller.abort(rejection);
       expect(await pending.catch((error: unknown) => error)).toBe(rejection);
       const fact = failures.at(-1);

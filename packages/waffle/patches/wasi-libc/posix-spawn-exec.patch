@@ -1,7 +1,7 @@
-diff --git i/libc-bottom-half/sources/waffle-process.c w/libc-bottom-half/sources/waffle-process.c
-index a69ae41..75d7f62 100644
---- i/libc-bottom-half/sources/waffle-process.c
-+++ w/libc-bottom-half/sources/waffle-process.c
+diff --git a/libc-bottom-half/sources/waffle-process.c b/libc-bottom-half/sources/waffle-process.c
+index 1d97ed4..0b4b53f 100644
+--- a/libc-bottom-half/sources/waffle-process.c
++++ b/libc-bottom-half/sources/waffle-process.c
 @@ -1,6 +1,7 @@
  // Waffle's POSIX process surface over the runtime_proc kernel imports.
  // Linking waffle-process.o replaces libc.a's stock WASI pipe, dup and
@@ -10,8 +10,7 @@ index a69ae41..75d7f62 100644
  #include <wasi/api.h>
  #if !defined(__wasip1__)
  #error "waffle-process.c is only built for WASI preview 1"
-@@ -8,11 +9,15 @@
- #include <errno.h>
+@@ -9,10 +10,14 @@
  #include <fcntl.h>
  #include <limits.h>
  #include <signal.h>
@@ -26,7 +25,7 @@ index a69ae41..75d7f62 100644
  
  #define RUNTIME_PROC(name)                                                     \
    __attribute__((import_module("runtime_proc"), import_name(name)))
-@@ -44,6 +49,13 @@ RUNTIME_PROC("poll") extern int32_t __waffle_rp_poll(const void *subscriptions,
+@@ -45,6 +50,13 @@ RUNTIME_PROC("poll") extern int32_t __waffle_rp_poll(const void *subscriptions,
                                                       uint32_t count,
                                                       int32_t timeout,
                                                       void *events);
@@ -40,19 +39,18 @@ index a69ae41..75d7f62 100644
  
  // Defined in waffle-signal.c (libc.a). Strong reference ensures kill() pulls
  // in signal dispatch regardless of link order and runs deliverable handled
-@@ -56,9 +68,9 @@ __waffle_signal_dispatch(void);
+@@ -65,8 +77,9 @@ __attribute__((__visibility__("hidden"))) int32_t (
  #define RP_DUP_EXACT 2u
  // runtime_proc.signal mode 4 checks for a selected fatal outcome.
  #define RP_SIGNAL_CHECK_FATAL 4
--// runtime_proc.poll subscription kind 2 is readable once the child can be
--// collected.
+-// runtime_proc.poll subscription kinds for child exit, stop and continue.
 +// runtime_proc.poll subscription kinds.
  #define RP_POLL_CHILD 2u
 +#define RP_POLL_CHILD_START 6u
+ #define RP_POLL_CHILD_STOPPED 8u
+ #define RP_POLL_CHILD_CONTINUED 9u
  
- // WaitResult kinds.
- #define RP_WAIT_EXITED 0u
-@@ -283,3 +295,515 @@ pid_t waitpid(pid_t pid, int *status, int options) {
+@@ -311,3 +324,515 @@ pid_t waitpid(pid_t pid, int *status, int options) {
      }
    }
  }
@@ -307,7 +305,7 @@ index a69ae41..75d7f62 100644
 +static void reap_failed_spawn(int32_t child) {
 +  for (;;) {
 +    struct wait_result wr;
-+    int32_t waited = __waffle_rp_wait(child, &wr);
++    int32_t waited = __waffle_rp_wait_pid(child, 0, &wr);
 +    if (waited == 0)
 +      return;
 +    if (waited == -EINTR) {
@@ -568,11 +566,11 @@ index a69ae41..75d7f62 100644
 +  errno = seen_eacces ? EACCES : ENOENT;
 +  return -1;
 +}
-diff --git i/libc-top-half/CMakeLists.txt w/libc-top-half/CMakeLists.txt
-index b179a29..8b5d467 100644
---- i/libc-top-half/CMakeLists.txt
-+++ w/libc-top-half/CMakeLists.txt
-@@ -104,7 +104,6 @@ list(REMOVE_ITEM globbed_headers
+diff --git a/libc-top-half/CMakeLists.txt b/libc-top-half/CMakeLists.txt
+index 98c9d0f..26543e2 100644
+--- a/libc-top-half/CMakeLists.txt
++++ b/libc-top-half/CMakeLists.txt
+@@ -102,7 +102,6 @@ list(REMOVE_ITEM globbed_headers
    musl/include/scsi/scsi_ioctl.h
    musl/include/scsi/sg.h
    musl/include/shadow.h
@@ -580,7 +578,7 @@ index b179a29..8b5d467 100644
    musl/include/sys/acct.h
    musl/include/sys/auxv.h
    musl/include/sys/cachectl.h
-@@ -464,6 +463,28 @@ list(APPEND top_half_sources
+@@ -471,6 +470,28 @@ list(APPEND top_half_sources
    musl/src/signal/sigismember.c
    musl/src/signal/signal.c
    musl/src/signal/sigprocmask.c
@@ -609,10 +607,10 @@ index b179a29..8b5d467 100644
  )
  
  if (NOT (WASI STREQUAL "p1"))
-diff --git i/libc-top-half/musl/include/spawn.h w/libc-top-half/musl/include/spawn.h
+diff --git a/libc-top-half/musl/include/spawn.h b/libc-top-half/musl/include/spawn.h
 index 8eb73e0..32f1e1a 100644
---- i/libc-top-half/musl/include/spawn.h
-+++ w/libc-top-half/musl/include/spawn.h
+--- a/libc-top-half/musl/include/spawn.h
++++ b/libc-top-half/musl/include/spawn.h
 @@ -59,10 +59,12 @@ int posix_spawnattr_getsigmask(const posix_spawnattr_t *__restrict, sigset_t *__
  int posix_spawnattr_setsigdefault(posix_spawnattr_t *__restrict, const sigset_t *__restrict);
  int posix_spawnattr_getsigdefault(const posix_spawnattr_t *__restrict, sigset_t *__restrict);
@@ -634,10 +632,10 @@ index 8eb73e0..32f1e1a 100644
  #endif
  
  #ifdef __cplusplus
-diff --git i/libc-top-half/musl/include/unistd.h w/libc-top-half/musl/include/unistd.h
-index ba1e5cf..524dca1 100644
---- i/libc-top-half/musl/include/unistd.h
-+++ w/libc-top-half/musl/include/unistd.h
+diff --git a/libc-top-half/musl/include/unistd.h b/libc-top-half/musl/include/unistd.h
+index ca5f2b9..25880d1 100644
+--- a/libc-top-half/musl/include/unistd.h
++++ b/libc-top-half/musl/include/unistd.h
 @@ -130,15 +130,18 @@ unsigned sleep(unsigned);
  int pause(void);
  #endif
@@ -658,10 +656,10 @@ index ba1e5cf..524dca1 100644
  int fexecve(int, char *const [], char *const []);
  #endif
  _Noreturn void _exit(int);
-diff --git i/libc-top-half/musl/src/process/execv.c w/libc-top-half/musl/src/process/execv.c
+diff --git a/libc-top-half/musl/src/process/execv.c b/libc-top-half/musl/src/process/execv.c
 index 2ac0dec..8dbdb78 100644
---- i/libc-top-half/musl/src/process/execv.c
-+++ w/libc-top-half/musl/src/process/execv.c
+--- a/libc-top-half/musl/src/process/execv.c
++++ b/libc-top-half/musl/src/process/execv.c
 @@ -1,8 +1,16 @@
  #include <unistd.h>
  
@@ -679,10 +677,10 @@ index 2ac0dec..8dbdb78 100644
 +	return execve(path, argv, environ);
 +#endif
  }
-diff --git i/libc-top-half/musl/src/process/fdop.h w/libc-top-half/musl/src/process/fdop.h
+diff --git a/libc-top-half/musl/src/process/fdop.h b/libc-top-half/musl/src/process/fdop.h
 index 7cf733b..fbdc41a 100644
---- i/libc-top-half/musl/src/process/fdop.h
-+++ w/libc-top-half/musl/src/process/fdop.h
+--- a/libc-top-half/musl/src/process/fdop.h
++++ b/libc-top-half/musl/src/process/fdop.h
 @@ -3,6 +3,7 @@
  #define FDOP_OPEN 3
  #define FDOP_CHDIR 4
@@ -701,11 +699,11 @@ index 7cf733b..fbdc41a 100644
  #define realloc undef
  #define free __libc_free
 +#endif
-diff --git i/libc-top-half/musl/src/process/posix_spawn_file_actions_addclosefrom.c w/libc-top-half/musl/src/process/posix_spawn_file_actions_addclosefrom.c
+diff --git a/libc-top-half/musl/src/process/posix_spawn_file_actions_addclosefrom.c b/libc-top-half/musl/src/process/posix_spawn_file_actions_addclosefrom.c
 new file mode 100644
 index 0000000..1e2df86
 --- /dev/null
-+++ w/libc-top-half/musl/src/process/posix_spawn_file_actions_addclosefrom.c
++++ b/libc-top-half/musl/src/process/posix_spawn_file_actions_addclosefrom.c
 @@ -0,0 +1,17 @@
 +#include <spawn.h>
 +#include <stdlib.h>

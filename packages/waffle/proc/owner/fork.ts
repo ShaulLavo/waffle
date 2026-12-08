@@ -1,8 +1,10 @@
 import { ENOSYS } from "../../core/control/errno.js";
+import { controlLoad } from "../control.js";
 import {
   activateDirectoryTerminalCredit,
   armDirectoryStampUnit,
   directoryHasProcessSibling,
+  directoryState,
   publishReservedDirectoryRow,
   releaseDirectoryStampUnit,
   releaseDirectoryTerminalCredit,
@@ -23,6 +25,7 @@ import {
   inheritedCgroup,
   ProcessErrno,
   ProcessError,
+  Signal,
   type ProcessExit,
   type SpawnRequest,
 } from "../types.js";
@@ -49,6 +52,7 @@ import {
   type PreparedSpawn,
   type PreparedStage,
 } from "./spawn.js";
+import { addLogicalMember, isOrphanedProcessGroupLive, requestLogicalStop } from "./stop.js";
 
 export interface OwnerForkHost extends OwnerSpawnHost {
   /** Fault the process owner immediately (e.g. on `KernelLaneLost` or unexpected kernel rejection) and abort the turn. */
@@ -478,6 +482,21 @@ function commitForkExec(
     bindings,
     resources,
   );
+  const childRow = directoryState({
+    directory: published.directory,
+    slot: published.slot,
+    pid: published.pid,
+  });
+  addLogicalMember(image.root, published.pid, published.slot, published.pid, 1, childRow);
+  const childPgid = controlLoad(childRow.membership, 0);
+  const childSid = controlLoad(childRow.membership, 1);
+  const orphaned = isOrphanedProcessGroupLive(image.root.directory, childSid, childPgid);
+  if (!orphaned) {
+    image.root.jobControl.nonOrphanedGroups.add(`${childSid}:${childPgid}`);
+  }
+  if (published.pendingStop !== 0 && (published.pendingStop === Signal.SIGSTOP || !orphaned)) {
+    requestLogicalStop(image.root, published.pid, published.pendingStop, [childRow]);
+  }
   return { transport, stamp: published.stamp };
 }
 

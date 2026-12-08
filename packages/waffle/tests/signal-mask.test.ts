@@ -15,7 +15,7 @@ import {
   initializeSpawnSignals,
   publishSignal,
   requestSignal,
-  resetImageSignals,
+  resetImageSignalsWithStop,
   setSignalDisposition,
   signalMask,
   signalPending,
@@ -36,13 +36,19 @@ class SteppedCells extends TaggedCells {
     // Every cell carries this incarnation's identity tag over a zero value.
     super(new BigInt64Array(new SharedArrayBuffer(65 * 8)).fill(1n << 32n), 1);
   }
-  override compareExchange(index: number, expected: number, replacement: number): number {
+  private runPending(index: number): void {
     const pending = this.pending;
-    if (pending?.cell === index) {
-      this.pending = undefined;
-      pending.step();
-    }
+    if (pending?.cell !== index) return;
+    this.pending = undefined;
+    pending.step();
+  }
+  override compareExchange(index: number, expected: number, replacement: number): number {
+    this.runPending(index);
     return super.compareExchange(index, expected, replacement);
+  }
+  override compareExchangeCommitted(index: number, expected: number, replacement: number): boolean {
+    this.runPending(index);
+    return super.compareExchangeCommitted(index, expected, replacement);
   }
   /** Run `step` before the next CAS on `cell` made inside `run`, and require that it ran. */
   interleave<T>(cell: number, step: () => void, run: () => T): T {
@@ -290,7 +296,7 @@ test("exec keeps a handled blocked pending signal pending and blocked, with no c
   setSignalDisposition(state, 10, HANDLE, signals.interrupt);
   changeSignalMask(state, BLOCK, set(10), signals.interrupt);
   expect(requestSignal(signals, 10).action).toBe("blocked");
-  expect(resetImageSignals(state, signals.interrupt)).toBe(0);
+  expect(resetImageSignalsWithStop(state, signals.interrupt).fatal).toBe(0);
   expect(controlLoad(state, 10)).toBe(DEFAULT | SIGNAL_PENDING | SIGNAL_BLOCKED);
   expect(changeSignalMask(state, UNBLOCK, set(10)).fatal).toBe(10);
 });
@@ -300,7 +306,7 @@ test("exec keeps a blocked default SIGINT pending, and unblocking it later claim
   const state = signals.signalState;
   changeSignalMask(state, BLOCK, set(2));
   expect(requestSignal(signals, 2).action).toBe("blocked");
-  expect(resetImageSignals(state, signals.interrupt)).toBe(0);
+  expect(resetImageSignalsWithStop(state, signals.interrupt).fatal).toBe(0);
   expect(controlLoad(state, 2)).toBe(DEFAULT | SIGNAL_PENDING | SIGNAL_BLOCKED);
   expect(changeSignalMask(state, UNBLOCK, set(2)).fatal).toBe(2);
 });
@@ -311,7 +317,7 @@ test("exec keeps a blocked SIGCHLD pending, and unblocking it later discards it"
   setSignalDisposition(state, 17, HANDLE, signals.interrupt);
   changeSignalMask(state, BLOCK, set(17), signals.interrupt);
   expect(requestSignal(signals, 17).action).toBe("blocked");
-  expect(resetImageSignals(state, signals.interrupt)).toBe(0);
+  expect(resetImageSignalsWithStop(state, signals.interrupt).fatal).toBe(0);
   expect(controlLoad(state, 17)).toBe(DEFAULT | SIGNAL_PENDING | SIGNAL_BLOCKED);
   expect(blockedPendingSignals(state)).toBe(set(17));
   expect(changeSignalMask(state, UNBLOCK, set(17)).fatal).toBe(0);
@@ -324,7 +330,7 @@ test("exec of an unblocked handled pending terminating signal claims at once", (
   const state = signals.signalState;
   setSignalDisposition(state, 15, HANDLE, signals.interrupt);
   expect(requestSignal(signals, 15).action).toBe("handled");
-  expect(resetImageSignals(state, signals.interrupt)).toBe(15);
+  expect(resetImageSignalsWithStop(state, signals.interrupt).fatal).toBe(15);
   expect(controlLoad(state, 15)).toBe(DEFAULT);
 });
 

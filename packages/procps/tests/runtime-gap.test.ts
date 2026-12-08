@@ -102,8 +102,8 @@ test("ordinary supervisor authority still denies a pkill sibling without delegat
   expect(Array.from(supervisor.table.values())).toEqual([]);
 });
 
-test("current Waffle signal validation still rejects signal zero and unsupported stop signals", () => {
-  for (const signal of [1, 2, 9, 10, 13, 15, 18, 64]) expect(checkedSignal(signal)).toBe(signal);
-  for (const signal of [0, 19, 20, 21, 22, 32, 33, 65])
-    expect(() => checkedSignal(signal)).toThrow();
+test("current Waffle signal validation accepts stop signals and rejects signal zero and reserved signals", () => {
+  for (const signal of [1, 2, 9, 10, 13, 15, 18, 19, 20, 21, 22, 64])
+    expect(checkedSignal(signal)).toBe(signal);
+  for (const signal of [0, 32, 33, 65]) expect(() => checkedSignal(signal)).toThrow();
 });

@@ -49,12 +49,15 @@ function reserveMemory(
   reserve: string,
   memory: WebAssembly.Memory,
   libraries: readonly LinkedLibrary[],
+  host: LinkHost,
 ): number {
   const info = member.layout;
   if (!info) return invalid(member.id, "missing side layout");
   const size = Math.max(1, info.memorySize),
     alignment = 2 ** info.memoryAlignment;
-  const result: unknown = exportedFunction(core, "core", reserve, 2)(size, alignment);
+  const allocator = exportedFunction(core, "core", reserve, 2);
+  host.enterGuest?.();
+  const result: unknown = allocator(size, alignment);
   if (
     typeof result !== "number" ||
     !Number.isInteger(result) ||
@@ -226,7 +229,9 @@ function runStages(
   for (const name of names) {
     host.checkActive();
     live();
-    exportedFunction(instance, member.id, name, 0)();
+    const stage = exportedFunction(instance, member.id, name, 0);
+    host.enterGuest?.();
+    stage();
     live();
   }
 }
@@ -261,7 +266,7 @@ function linkLibrary(
 ): void {
   host.checkActive();
   live();
-  const memoryBase = reserveMemory(core, member, plan.reserve, memory, libraries);
+  const memoryBase = reserveMemory(core, member, plan.reserve, memory, libraries, host);
   live();
   host.checkActive();
   live();

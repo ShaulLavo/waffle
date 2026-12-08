@@ -1,7 +1,15 @@
 import { allocateSharedControl } from "../memory/control.ts";
 import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import { startFailureName, startFailureErrno } from "./start-errno.ts";
-import { ProcessErrno, ProcessError, type ProcessExit } from "./types.ts";
+import {
+  ProcessErrno,
+  ProcessError,
+  Signal,
+  WaitFlag,
+  checkedWaitFlags,
+  type ProcessExit,
+  type ProcessWaitStateEvent,
+} from "./types.ts";
 import {
   packedControl,
   type CellValidity,
@@ -55,6 +63,14 @@ const STARTED = 4n;
 const SIGNAL_CODE_MASK = 0xffn;
 /** Bit 11 on a `signaled` (tag 2) outcome atomically marks a row-local thread death. */
 const SIGNAL_SCOPE_LOCAL = 1n << 11n;
+/** Live-only (tag === 0n) wait-event bits packed into unused high bits 35..42.
+ * Terminal encodings (tag 1..3) are unchanged and never interpret these bits. */
+const OUTCOME_STOP_SIG_SHIFT = 35n;
+const OUTCOME_STOP_SIG_MASK = 0x7fn << OUTCOME_STOP_SIG_SHIFT;
+const OUTCOME_CONT_EVENT = 1n << 42n;
+const LIVE_EVENT_MASK = OUTCOME_STOP_SIG_MASK | OUTCOME_CONT_EVENT;
+/** Bitmask of all non-PID live flags in a tag-0 outcome word (STARTED | stop signal | continued). */
+export const OUTCOME_LIVE_FLAGS_MASK = STARTED | LIVE_EVENT_MASK;
 /** An outcome's running sentinel and record identity are captured, never readopted. */
 export class OutcomeCell {
   readonly running: bigint;
@@ -231,7 +247,7 @@ function load(word: OutcomeWord): bigint {
   const encoded = atomicsLoad(cells(word), 0);
   if (isInstance(word, OutcomeCell)) word.check();
   // Neither an old pending nor an old started producer may adopt a recycled row.
-  if ((encoded & 3n) === 0n && (encoded & ~STARTED) !== running(word))
+  if ((encoded & 3n) === 0n && (encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== running(word))
     throw new ProcessError(ProcessErrno.SRCH, "outcome incarnation changed");
   return encoded;
 }
@@ -301,6 +317,89 @@ export function claimOutcome(
   }
 }
 
+function updateLiveWaitEvent(word: OutcomeWord, transform: (previous: bigint) => bigint): boolean {
+  for (;;) {
+    const previous = load(word);
+    if ((previous & 3n) !== 0n) return false;
+    const next = transform(previous);
+    if (next === previous) return true;
+    const observed = atomicsCompareExchange(cells(word), 0, previous, next);
+    if (isInstance(word, OutcomeCell)) word.check();
+    if (observed === previous) return true;
+  }
+}
+
+/** Atomically publish a completed job-stop event onto a live outcome word.
+ * Refuses (returns false) once a terminal outcome has been selected. */
+export function publishWaitStopEvent(word: OutcomeWord, signal: number): boolean {
+  const stopBits =
+    (BigIntConstructor(signal & 0x7f) << OUTCOME_STOP_SIG_SHIFT) & OUTCOME_STOP_SIG_MASK;
+  return updateLiveWaitEvent(word, (previous) => (previous & ~LIVE_EVENT_MASK) | stopBits);
+}
+/** Atomically publish a continue event onto a live outcome word, clearing any unreported stop.
+ * Refuses (returns false) once a terminal outcome has been selected. */
+export function publishWaitContEvent(word: OutcomeWord): boolean {
+  return updateLiveWaitEvent(
+    word,
+    (previous) => (previous & ~OUTCOME_STOP_SIG_MASK) | OUTCOME_CONT_EVENT,
+  );
+}
+/** Clear any unreported stop event while preserving any previously unconsumed continue event. */
+export function clearWaitStopEvent(word: OutcomeWord): boolean {
+  return updateLiveWaitEvent(word, (previous) => previous & ~OUTCOME_STOP_SIG_MASK);
+}
+/** Non-consuming readiness probe for WUNTRACED on a live outcome word. */
+export function hasWaitStopEvent(word: OutcomeWord): boolean {
+  const encoded = load(word);
+  return (encoded & 3n) === 0n && (encoded & OUTCOME_STOP_SIG_MASK) !== 0n;
+}
+/** Non-consuming readiness probe for WCONTINUED on a live outcome word. */
+export function hasWaitContEvent(word: OutcomeWord): boolean {
+  const encoded = load(word);
+  return (encoded & 3n) === 0n && (encoded & OUTCOME_CONT_EVENT) !== 0n;
+}
+function tryClaimWaitStop(
+  word: OutcomeWord,
+  previous: bigint,
+): ProcessWaitStateEvent | null | undefined {
+  const stopSig = NumberConstructor((previous & OUTCOME_STOP_SIG_MASK) >> OUTCOME_STOP_SIG_SHIFT);
+  if (stopSig === 0) return undefined;
+  const next = previous & ~OUTCOME_STOP_SIG_MASK;
+  const observed = atomicsCompareExchange(cells(word), 0, previous, next);
+  if (isInstance(word, OutcomeCell)) word.check();
+  return observed === previous ? objectFreeze({ kind: "stopped", code: stopSig }) : null;
+}
+function tryClaimWaitCont(
+  word: OutcomeWord,
+  previous: bigint,
+): ProcessWaitStateEvent | null | undefined {
+  if ((previous & OUTCOME_CONT_EVENT) === 0n) return undefined;
+  const next = previous & ~OUTCOME_CONT_EVENT;
+  const observed = atomicsCompareExchange(cells(word), 0, previous, next);
+  if (isInstance(word, OutcomeCell)) word.check();
+  return observed === previous ? objectFreeze({ kind: "continued", code: Signal.SIGCONT }) : null;
+}
+/** Atomically claim one live WUNTRACED or WCONTINUED wait event against the same 64-bit CAS
+ * as terminal outcome selection. Returns null once a terminal outcome is selected. */
+export function claimWaitEvent(word: OutcomeWord, flags: number): ProcessWaitStateEvent | null {
+  const checked = checkedWaitFlags(flags);
+  if (checked === 0) return null;
+  for (;;) {
+    const previous = load(word);
+    if ((previous & 3n) !== 0n) return null;
+    if ((checked & WaitFlag.UNTRACED) !== 0) {
+      const claimed = tryClaimWaitStop(word, previous);
+      if (claimed) return claimed;
+      if (claimed === null) continue;
+    }
+    if ((checked & WaitFlag.CONTINUED) !== 0) {
+      const claimed = tryClaimWaitCont(word, previous);
+      if (claimed) return claimed;
+      if (claimed === null) continue;
+    }
+    return null;
+  }
+}
 /** The POSIX wait status of a settled process: a start failure is 127 (not found) or 126. */
 export function waitStatus(result: ProcessExit): number {
   if (result.kind !== "start-failed") return result.status;

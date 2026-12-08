@@ -211,6 +211,16 @@ export class ProcessOwnerHost {
     number,
     { readonly area: OwnerRequestArea; guest: "running" | "unmapped" | "unproven" }
   >();
+  /** Registered guest image identities for positive physical-stop `image-stopped` notifications. */
+  private readonly imageIdentities = new Map<
+    number,
+    {
+      readonly root: number;
+      readonly logicalPid: number;
+      readonly pid: number;
+      readonly generation: number;
+    }
+  >();
   /** Command-root areas, returned once the owner settles their image or stops. */
   private readonly commandAreas = new Map<number, OwnerRequestArea>();
   /** Command images that take host spawns: registered and not yet retired. */
@@ -566,7 +576,16 @@ export class ProcessOwnerHost {
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const attachments = new MessageChannelConstructor();
-    if (holder === "guest") this.guestLanes.set(key, { area, guest: "running" });
+    if (holder === "guest") {
+      const state = workerProcessState(transport);
+      this.guestLanes.set(key, { area, guest: "running" });
+      this.imageIdentities.set(key, {
+        root,
+        logicalPid: state.processIdentity.pid,
+        pid: transport.pid,
+        generation: transport.generation,
+      });
+    }
     if (holder === "command") this.commandAreas.set(key, area);
     this.lanes.set(key, new OwnerLaneView(area));
     // The page end belongs to the join, not the image: image shutdown never touches it.
@@ -630,12 +649,26 @@ export class ProcessOwnerHost {
     this.joins.stopSettled(key);
   }
 
+  /** Notify the owner that a guest image's execution has positively stopped (idempotent per key). */
+  notifyImageStopped(key: number): void {
+    const identity = this.imageIdentities.get(key);
+    if (!identity) return;
+    this.imageIdentities.delete(key);
+    this.postQuietly({ type: "image-stopped", ...identity });
+  }
+
+  /** Notify the owner that an unlaunched or rolled-back `(pid, generation)` will never run. */
+  notifyMemberStopped(root: number, logicalPid: number, pid: number, generation: number): void {
+    this.postQuietly({ type: "image-stopped", root, logicalPid, pid, generation });
+  }
+
   /**
    * Record the guest's exit proof independently of the owner's drop. An unproven guest exit keeps
    * the charge until collection even after the owner has dropped the lane.
    */
   imageStopped(key: number, unmapped: boolean): void {
     this.joins.stopSettled(key);
+    if (unmapped) this.notifyImageStopped(key);
     const entry = this.guestLanes.get(key);
     if (!entry) return;
     entry.guest = unmapped ? "unmapped" : "unproven";
@@ -1070,7 +1103,10 @@ export class ProcessOwnerHost {
       this.dropRootPipes(message.key);
       this.settleRelease(message.key, true);
     }
-    if (message.type === "image") this.dropImageBacking(message.key);
+    if (message.type === "image") {
+      this.imageIdentities.delete(message.key);
+      this.dropImageBacking(message.key);
+    }
     if (message.type === "pipe-register") this.dropOwnerPipe(message.root, message.pipe.id);
     if (message.type === "exec-commit") {
       const pending = this.pendingExecCommits.get(message.id);

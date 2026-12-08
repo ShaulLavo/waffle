@@ -95,6 +95,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor proves zero owner SABs ac
     const { LaneKernel } = await import(${JSON.stringify(`${procDir}/owner/kernel-lane.ts`)});
     const { OwnerPipeDirectory } = await import(${JSON.stringify(`${procDir}/owner/pipe-directory.ts`)});
     const { serveForkReserve, serveForkCancel, serveForkExit, serveForkExec } = await import(${JSON.stringify(`${procDir}/owner/fork.ts`)});
+    const { createLogicalStopStore } = await import(${JSON.stringify(`${procDir}/owner/stop.ts`)});
     const { writeOwnerForkReserveFixed, writeOwnerForkCancelFixed, writeOwnerForkExitFixed, decodeOwnerRequestFrame } = await import(${JSON.stringify(`${procDir}/owner/request-codec.ts`)});
     const { PipePublicationRegistry } = await import(${JSON.stringify(`${procDir}/pipe/registry.ts`)});
     const { TtyController } = await import(${JSON.stringify(`${procDir}/tty/controller.ts`)});
@@ -155,7 +156,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor proves zero owner SABs ac
       root: {
         key: 1, directory: root.directory, identity: root.identity, identities,
         pipes, pipeRegistry: pipes.handle(), pipeDirectory: new OwnerPipeDirectory(),
-        vfsAllocator, ttyTable, ttys,
+        vfsAllocator, ttyTable, ttys, jobControl: createLogicalStopStore(),
       },
       handle: { directory: root.directory, slot: root.slot, pid: root.pid },
       generation: 1, vfsPid: 1, vfsLaneId: 10,

@@ -394,9 +394,10 @@ test("signal validation runs before permission checks and non-kill paths still r
         -ProcessErrno.INVAL,
       );
     }
+    // Stop signals 19..22 are valid and enforce normal authority/existence checks.
     for (const stop of [19, 20, 21, 22]) {
-      expect(childAbi.imports.kill!(sibling, stop)).toBe(-ProcessErrno.NOTSUP);
-      expect(childAbi.imports.kill!(99999, stop)).toBe(-ProcessErrno.NOTSUP);
+      expect(childAbi.imports.kill!(sibling, stop)).toBe(-ProcessErrno.PERM);
+      expect(childAbi.imports.kill!(99999, stop)).toBe(-ProcessErrno.SRCH);
     }
 
     // Non-kill APIs keep rejecting signal 0.

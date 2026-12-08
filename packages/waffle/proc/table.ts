@@ -97,6 +97,8 @@ export interface ProcessRecord {
   readonly interrupt: ControlCells;
   readonly requestedSignal: ControlCells;
   readonly signalState: ControlCells;
+  readonly jobStop?: ControlCells;
+  readonly jobStopAck?: ControlCells;
   readonly outcome: OutcomeWord;
   nativeReturn?: () => void;
   /** One-shot no-Worker finalizer installed for owner-published directory rows. */

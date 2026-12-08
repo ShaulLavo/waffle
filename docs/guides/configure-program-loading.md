@@ -155,6 +155,6 @@ await service.adoptRuntimeRoot(root, {
 
 The broker copies the package identities at root adoption. Picks preserve the original package identity. A different package at the same path does not inherit trust. A command cannot choose its root or act as its parent.
 
-A granted command receives `signals.send(pid, signal)`. It returns `"sent"` only for a live process under its captured root, excluding the anchor root itself. Other results are `"missing"`, `"denied"`, and `"revoked"`. It validates the current runtime signal set before lookup. Signal zero, signals 32 and 33, and values outside 1 through 64 are invalid. Stop signals 19 through 22 are unsupported.
+A granted command receives `signals.send(pid, signal)`. It returns `"sent"` only for a live process under its captured root, excluding the anchor root itself. Other results are `"missing"`, `"denied"`, and `"revoked"`. It validates the current runtime signal set before lookup. Signal zero, signals 32 and 33, and values outside 1 through 64 are invalid.
 
 Exit, installation removal, root exit, and runtime disposal revoke retained grants. Process queries stay root-local whether or not signaling is granted. Ordinary guest self-and-descendant signaling policy is unchanged.

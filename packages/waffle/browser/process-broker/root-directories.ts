@@ -4,7 +4,7 @@ import { allocateSharedControl, type SharedControlGrant } from "../../memory/con
 import { isInt32Array } from "../../proc/intrinsics/host.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
 import { bytes, type LaunchedTicket, type Ticket } from "../../memory/reservations.js";
-import { controlLoad, controlStore, TaggedCells, type ControlCells } from "../../proc/control.js";
+import { controlLoad, TaggedCells, type ControlCells } from "../../proc/control.js";
 import { directoryGroups, directoryProcesses, isCollectedProcess } from "../../proc/directory.js";
 import {
   admitProcessObservation,
@@ -136,7 +136,6 @@ export class RootDirectories {
   confirm(pid: number): void {
     const transport = this.#roots.get(pid);
     if (!transport) return;
-    controlStore(workerProcessState(transport).confirmed, 0, 1);
     confirmWorkerProcessJob(transport);
   }
 
@@ -238,6 +237,8 @@ export class RootDirectories {
       outcome: outcomeWord(root.outcome),
       interrupt: rootControlWord(root.interrupt),
       requestedSignal: rootControlWord(root.requestedSignal),
+      jobStop: root.jobStop ? rootControlWord(root.jobStop) : undefined,
+      jobStopAck: root.jobStopAck ? rootControlWord(root.jobStopAck) : undefined,
       processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
     };
     const observation = admitProcessObservation(pid, reserved.outcome, root.observation);
