@@ -1422,7 +1422,7 @@ mod wasi_execution {
     fn process_error(error: Error) -> CommandExecutionError {
         match error {
             Error::Host {
-                operation: "access_take" | "spawn",
+                operation: "exec_access" | "spawn",
                 errno: 44,
             } => CommandExecutionError::NotFound,
             Error::Interrupted(signal) => CommandExecutionError::Interrupted(signal),

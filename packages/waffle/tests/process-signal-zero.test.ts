@@ -531,11 +531,13 @@ test("signal 0 probes racing with caller exit do not retire pending executable a
   const rootTransport = createWorkerProcessTransport();
   const root = createWorkerClient(rootTransport, messages, () => {});
   try {
-    const requestId = root.client.accessStart(root.client.pid, "/bin/fixture", "/");
-    expect(requestId).toBeGreaterThan(0);
-    const accessMsg = messages.find((message) => message.operation === "access");
-    if (!accessMsg || accessMsg.operation !== "access") throw new Error("expected access message");
-    const completion = new Int32Array(accessMsg.request.completion);
+    const ticket = root.client.requestExecAccess(root.client.pid, "/bin/fixture", "/");
+    expect(ticket.poll()).toBeUndefined();
+    const accessMsg = messages.find((message) => message.operation === "exec-access");
+    if (!accessMsg || accessMsg.operation !== "exec-access") {
+      throw new Error("expected exec-access message");
+    }
+    const completion = new Int32Array(accessMsg.completion);
     expect(Atomics.load(completion, 0)).toBe(0);
 
     // Select caller exit without running teardown yet.
@@ -545,7 +547,7 @@ test("signal 0 probes racing with caller exit do not retire pending executable a
     expect(root.abi.imports.probe_process!(root.client.processIdentity.pid)).toBe(
       -ProcessErrno.SRCH,
     );
-    // Access completion word must remain pending (0), not retired (2).
+    // Access completion word must remain pending (0), not cancelled (2).
     expect(Atomics.load(completion, 0)).toBe(0);
   } finally {
     root.descriptors.dispose();
@@ -571,10 +573,7 @@ test("signal 0 probes racing with caller exit do not retire pending executable a
     expect(childAbi.imports.kill_job!(f.supervisor.jobOf(child), 0)).toBe(-ProcessErrno.SRCH);
     expect(childAbi.imports.probe_process!(child)).toBe(-ProcessErrno.SRCH);
 
-    // Select caller exit outcome without running teardown yet; pending access stays untouched.
-    const accessWake = new Int32Array(new SharedArrayBuffer(4));
-    const accessId = f.supervisor.accessStart(f.root, "/bin/fixture", "/", accessWake);
-    expect(accessId).toBeGreaterThan(0);
+    // Select caller exit outcome without running teardown yet; probes return ESRCH without revoking.
     const rootRecord = f.supervisor.get(f.root)!;
     claimOutcome(rootRecord.outcome, { kind: "exited", code: 0 });
     expect(rootAbi.imports.kill!(f.root, 0)).toBe(-ProcessErrno.SRCH);
@@ -583,7 +582,7 @@ test("signal 0 probes racing with caller exit do not retire pending executable a
     expect(readOutcome(rootRecord.outcome)).toMatchObject({ kind: "exited", code: 0 });
     expect(rootRecord.result).toBeNull();
     expect(rootRecord.revoked).toBe(false);
-    expect(Atomics.load(accessWake, 0)).toBe(0);
+    expect(f.supervisor.execAccessSync(f.root, "/bin/fixture", "/")).toBe(-ProcessErrno.SRCH);
   } finally {
     f.supervisor.dispose();
   }

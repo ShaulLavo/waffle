@@ -310,8 +310,9 @@ test("DiskfsDriver issues distinct revision tokens across two crash reopens from
   });
   await f0.write(enc.encode("durable-v1"));
   await f0.close();
-  await r0.close();
   await initial.sync(0n);
+  const preCloseStat = await r0.stat("prog");
+  await r0.close();
   await initial.release();
 
   // Two independent crash reopens from the exact same unchanged durable checkpoint (nothing to clean).
@@ -361,7 +362,8 @@ test("DiskfsDriver issues distinct revision tokens across two crash reopens from
   const untouchedRoot2 = await untouchedEngine2.openRoot("/", {}, ROOT_CALLER);
   const untouchedStat2 = await untouchedRoot2.stat("prog");
   await untouchedRoot2.close();
-  expect(untouchedStat2.version).toEqual(untouchedStat.version);
+  expect(untouchedStat.version).toEqual(preCloseStat.version);
+  expect(untouchedStat2.version).toEqual(preCloseStat.version);
 
   const firstCrashOpen = await openAndMutate("crash-branch-A");
   const secondCrashOpen = await openAndMutate("crash-branch-B");
@@ -1109,41 +1111,63 @@ test("core/preview1-abi.ts signature tables match real Worker linker imports and
     ["runtime_net", RUNTIME_NET_SIGNATURES, netImports as Record<string, unknown>],
   ];
   // 1. Independent exact-arity check against the real Worker linker implementations.
-  //    Only the explicit `fdOp`/rest-argument wrappers below have `fn.length < sig.params.length`;
-  //    100% of `runtime_proc` (45/45) and `runtime_net` (13/13) and all other functions must match exact arity.
-  const restWrappedImpls = new Set([
-    "wasi_snapshot_preview1.fd_advise",
-    "wasi_snapshot_preview1.fd_allocate",
-    "wasi_snapshot_preview1.fd_fdstat_set_flags",
-    "wasi_snapshot_preview1.fd_filestat_get",
-    "wasi_snapshot_preview1.fd_filestat_set_size",
-    "wasi_snapshot_preview1.fd_filestat_set_times",
-    "wasi_snapshot_preview1.fd_pread",
-    "wasi_snapshot_preview1.fd_pwrite",
-    "wasi_snapshot_preview1.fd_read",
-    "wasi_snapshot_preview1.fd_readdir",
-    "wasi_snapshot_preview1.fd_tell",
-    "wasi_snapshot_preview1.fd_write",
-    "wasi_snapshot_preview1.proc_raise",
-    "runtime_fs.fd_filestat_set_mode",
+  //    Only the explicit `fdOp`/rest-argument wrappers below have reduced JS `.length`;
+  //    every other function across all four namespaces must match exact Wasm arity.
+  const wrappedImplArity = new Map<string, number>([
+    ["wasi_snapshot_preview1.fd_advise", 1],
+    ["wasi_snapshot_preview1.fd_allocate", 1],
+    ["wasi_snapshot_preview1.fd_fdstat_set_flags", 1],
+    ["wasi_snapshot_preview1.fd_filestat_get", 1],
+    ["wasi_snapshot_preview1.fd_filestat_set_size", 1],
+    ["wasi_snapshot_preview1.fd_filestat_set_times", 1],
+    ["wasi_snapshot_preview1.fd_pread", 1],
+    ["wasi_snapshot_preview1.fd_pwrite", 1],
+    ["wasi_snapshot_preview1.fd_read", 1],
+    ["wasi_snapshot_preview1.fd_readdir", 1],
+    ["wasi_snapshot_preview1.fd_tell", 1],
+    ["wasi_snapshot_preview1.fd_write", 1],
+    ["wasi_snapshot_preview1.proc_raise", 0],
+    ["runtime_fs.fd_filestat_set_mode", 1],
   ]);
   for (const [mod, table, impls] of namespaces) {
     for (const [name, sig] of table) {
       const fnImpl = impls[name];
       expect(typeof fnImpl, `${mod}.${name} must be a function`).toBe("function");
-      const arity = (fnImpl as (...args: unknown[]) => unknown).length;
-      if (restWrappedImpls.has(`${mod}.${name}`)) {
-        expect(arity, `${mod}.${name} wrapped arity`).toBeLessThan(sig.params.length);
-      } else {
-        expect(arity, `${mod}.${name} exact arity`).toBe(sig.params.length);
-      }
+      const expectedArity = wrappedImplArity.get(`${mod}.${name}`) ?? sig.params.length;
+      expect((fnImpl as (...args: unknown[]) => unknown).length, `${mod}.${name} arity`).toBe(
+        expectedArity,
+      );
       allImports.push({ mod, name, params: sig.params, results: sig.results });
     }
   }
 
-  // 2. Independent guest/host typed declaration cross-checks:
+  // 2. Independent guest/host typed declaration cross-checks using strict type allowlists:
   //    a) Parse Rust `#[link(wasm_import_module = "runtime_proc")]` extern declarations in
   //       `packages/process-consumer/src/wasi.rs` and verify exact Wasm param & result types.
+  const RUST_WASM_TYPES = new Map<string, number>([
+    ["i32", 0x7f],
+    ["u32", 0x7f],
+    ["usize", 0x7f],
+    ["isize", 0x7f],
+    ["*const u8", 0x7f],
+    ["*mut u8", 0x7f],
+    ["i64", 0x7e],
+    ["u64", 0x7e],
+  ]);
+  const mapRustType = (t: string): number => {
+    const wasmType = RUST_WASM_TYPES.get(t);
+    if (wasmType === undefined) throw new Error(`Unsupported Rust Wasm ABI type: ${t}`);
+    return wasmType;
+  };
+  const parseTypedParams = (raw: string, mapType: (t: string) => number): number[] => {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    return trimmed
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => mapType(p.split(":")[1]!.trim()));
+  };
   const wasiRs = await Bun.file(
     new URL("../../process-consumer/src/wasi.rs", import.meta.url),
   ).text();
@@ -1151,22 +1175,14 @@ test("core/preview1-abi.ts signature tables match real Worker linker imports and
     /#\[link\(wasm_import_module\s*=\s*"runtime_proc"\)\][\s\S]*?unsafe extern "C"\s*\{([\s\S]*?)\}/,
   );
   expect(rustImportBlock).not.toBeNull();
-  const rustTypeToWasm = (t: string): number => (t === "u64" || t === "i64" ? 0x7e : 0x7f);
   const rustFnMatches = Array.from(
     rustImportBlock![1]!.matchAll(/fn\s+([a-z0-9_]+)\s*\(([\s\S]*?)\)\s*->\s*([a-z0-9_]+)\s*;/g),
   );
   expect(rustFnMatches.length).toBeGreaterThanOrEqual(10);
   for (const match of rustFnMatches) {
     const fnName = match[1]!;
-    const rawParams = match[2]!.trim();
-    const params = rawParams
-      ? rawParams
-          .split(",")
-          .map((p) => p.trim())
-          .filter(Boolean)
-          .map((p) => rustTypeToWasm(p.split(":")[1]!.trim()))
-      : [];
-    const results = [rustTypeToWasm(match[3]!.trim())];
+    const params = parseTypedParams(match[2]!, mapRustType);
+    const results = [mapRustType(match[3]!.trim())];
     expect(RUNTIME_PROC_SIGNATURES.get(fnName), `process-consumer runtime_proc.${fnName}`).toEqual({
       params,
       results,
@@ -1175,6 +1191,15 @@ test("core/preview1-abi.ts signature tables match real Worker linker imports and
 
   //    b) Parse TypeScript method signatures in `browser/worker/socket-abi.ts` and verify every
   //       `runtime_net` method's exact param types (`number` -> i32, `bigint` -> i64) and return type.
+  const TS_WASM_TYPES = new Map<string, number>([
+    ["number", 0x7f],
+    ["bigint", 0x7e],
+  ]);
+  const mapTsType = (t: string): number => {
+    const wasmType = TS_WASM_TYPES.get(t);
+    if (wasmType === undefined) throw new Error(`Unsupported TS Wasm ABI type: ${t}`);
+    return wasmType;
+  };
   const socketAbiSrc = await Bun.file(
     new URL("../browser/worker/socket-abi.ts", import.meta.url),
   ).text();
@@ -1186,15 +1211,8 @@ test("core/preview1-abi.ts signature tables match real Worker linker imports and
       new RegExp(`\\n    ${netName}\\s*\\(([\\s\\S]*?)\\)\\s*:\\s*([a-zA-Z]+)\\s*\\{`),
     );
     expect(m, `socket-abi.ts method ${netName}`).not.toBeNull();
-    const rawParams = m![1]!.trim();
-    const params = rawParams
-      ? rawParams
-          .split(",")
-          .map((p) => p.trim())
-          .filter(Boolean)
-          .map((p) => (p.split(":")[1]!.trim() === "bigint" ? 0x7e : 0x7f))
-      : [];
-    const results = m![2] === "void" ? [] : [m![2] === "bigint" ? 0x7e : 0x7f];
+    const params = parseTypedParams(m![1]!, mapTsType);
+    const results = m![2] === "void" ? [] : [mapTsType(m![2]!)];
     expect(sig, `socket-abi.ts runtime_net.${netName}`).toEqual({ params, results });
   }
   const fullAbiWasm = buildAbiTestWasm({ imports: allImports });

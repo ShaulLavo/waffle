@@ -20,6 +20,7 @@ import { VfsEngine } from "../vfs/engine.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import { ExecutableLeaseTable } from "../vfs/worker/executable-leases.js";
+import { deliverHandledRequest, postPageReply } from "../vfs/worker/page-replies.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
@@ -1213,4 +1214,28 @@ test("ExecutableLeaseTable releases target revision and mount ref when releasing
   expect(releasedRevs).toBe(1);
   // Target mount ref MUST be back to 0 so unmounting `/target` succeeds cleanly!
   await expect(engine.unmount(targetMount.id)).resolves.toBeUndefined();
+});
+
+test("deliverHandledRequest + postPageReply runs undelivered settlement at most once when both primary and fallback sends throw", async () => {
+  let settles = 0;
+  let posts = 0;
+  const req: KernelWorkerRequest = { id: 7, type: "acquireExecutableLease", path: "/bin/app" };
+  const failingPost = () => {
+    posts++;
+    throw new Error(`post failed #${posts}`);
+  };
+  await expect(
+    deliverHandledRequest(
+      {
+        response: { id: 7, ok: true, result: { leaseId: 1 } },
+        settle: (delivered) => {
+          expect(delivered).toBe(false);
+          settles++;
+        },
+      },
+      (handled) => postPageReply(failingPost, req, handled),
+    ),
+  ).rejects.toThrow(/Could not send filesystem worker reply/);
+  expect(posts).toBe(2);
+  expect(settles).toBe(1);
 });

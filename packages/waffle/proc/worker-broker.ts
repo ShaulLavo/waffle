@@ -2,7 +2,7 @@ import { commandExecTransfer } from "./command-transfer.js";
 import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
 import { atomicsWaitAsync, isSharedArrayBuffer } from "./intrinsics/host.js";
-import { rejectWorkerAccess } from "./worker-access.js";
+import { rejectExecAccess } from "./exec-access.js";
 import { startFailure, spawnError } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import {
@@ -479,7 +479,7 @@ export class WorkerProcessBroker {
       wakeWorkerProcess(message.transport);
       return Promise.resolve();
     }
-    if (message.operation === "access" || message.operation === "access-cancel") {
+    if (message.operation === "exec-access") {
       const sender = this.get(senderPid ?? message.transport.pid);
       let authenticated = false;
       try {
@@ -487,6 +487,7 @@ export class WorkerProcessBroker {
           !!sender &&
           !this.disposed &&
           sender.pid === message.transport.pid &&
+          sender.generation === message.transport.generation &&
           workerProcessDirectoryId(sender) === workerProcessDirectoryId(message.transport) &&
           !readOutcome(workerProcessState(sender).signals.outcome) &&
           workerProcessState(message.transport).pid === sender.pid;
@@ -494,12 +495,11 @@ export class WorkerProcessBroker {
         if (!isCollectedProcess(error)) throw error;
       }
       if (!authenticated) {
-        rejectWorkerAccess(message);
+        rejectExecAccess(message);
         return Promise.resolve();
       }
       // Query completion must not hold the spawn admission queue, including while its
-      // metadata lookup is deferred. Child notices wait only for parent admission.
-      if (message.operation === "access-cancel") return this.accesses.handle(message, sender!);
+      // metadata lookup is deferred.
       return this.admission.then(() => this.accesses.handle(message, sender!));
     }
     let state: ReturnType<typeof workerProcessState>;
@@ -704,7 +704,11 @@ export class WorkerProcessBroker {
             -(transport.generation - 1),
             transport.generation,
           );
-          this.accesses.revoke(transport.pid, workerProcessDirectoryId(transport));
+          this.accesses.revoke(
+            transport.pid,
+            workerProcessDirectoryId(transport),
+            transport.generation - 1,
+          );
           this.setTransport(transport.pid, transport);
           this.confirmExec(transport);
         },

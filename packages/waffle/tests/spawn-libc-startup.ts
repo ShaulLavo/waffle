@@ -10,9 +10,7 @@ interface ScriptedProcHooks {
   startStatus?(pid: number): number;
   wait?(pid: number, writeResult: (kind: number, code: number) => void): number;
   poll?(subKind: number, subId: number): number;
-  accessStart?(path: string, cwd: string): number;
-  accessTake?(req: number): number;
-  accessCancel?(req: number): number;
+  execAccess?(path: string, cwd: string): number;
   pendingSignals?: number[];
 }
 
@@ -76,10 +74,8 @@ function runScriptedStartupObs(
       }
       return res;
     },
-    access_start: (pPtr, pLen, cPtr, cLen) =>
-      hooks.accessStart?.(readStr(pPtr!, pLen!), readStr(cPtr!, cLen!)) ?? -38,
-    access_take: (req) => hooks.accessTake?.(req!) ?? -38,
-    access_cancel: (req) => hooks.accessCancel?.(req!) ?? 0,
+    exec_access: (pPtr, pLen, cPtr, cLen) =>
+      hooks.execAccess?.(readStr(pPtr!, pLen!), readStr(cPtr!, cLen!)) ?? -52,
     signal: (sig, modeArg) => {
       if (sig === 0 && modeArg === 0) return pending.shift() ?? 0;
       if (sig === 0 && modeArg === 4) return 0;

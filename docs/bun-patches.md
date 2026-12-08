@@ -1018,7 +1018,7 @@ Adapted upstream files:
 Original Waffle additions:
 
 - `libc-top-half/musl/src/process/posix_spawn_file_actions_addclosefrom.c`: records `FDOP_CLOSEFROM` in musl's `fdop` action list.
-- `libc-bottom-half/sources/waffle-process.c`: implements `posix_spawn`, `posix_spawnp`, `execve` and `execvp` over `runtime_proc.{spawn,exec,start_status,poll,wait,access_start,access_take,access_cancel,job_of,cwd}` using exact-table staging (`exactDescriptors: true`), startup observation via `CHILD_START` (kind 6) with `START_FAILED` reaping and `EINTR` signal dispatch, `PATH` search via `POLL_ACCESS` (kind 5) preserving `EACCES` over `ENOENT`, `POSIX_SPAWN_SETSIGMASK`/`POSIX_SPAWN_SETSIGDEF`, and `ENOSYS` for `POSIX_SPAWN_SETPGROUP`/scheduling/session flags.
+- `libc-bottom-half/sources/waffle-process.c`: implements `posix_spawn`, `posix_spawnp`, `execve` and `execvp` over `runtime_proc.{spawn,exec,start_status,poll,wait,job_of,cwd}` using exact-table staging (`exactDescriptors: true`), startup observation via `CHILD_START` (kind 6) with `START_FAILED` reaping and `EINTR` signal dispatch, `PATH` search via `searchPath` on `spawn`/`exec`, `POSIX_SPAWN_SETSIGMASK`/`POSIX_SPAWN_SETSIGDEF`, and `ENOSYS` for `POSIX_SPAWN_SETPGROUP`/scheduling/session flags.
 
 ## Opt-in fork profile in shared libc
 

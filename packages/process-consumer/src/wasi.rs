@@ -28,15 +28,12 @@ mod imports {
         pub(super) fn interrupted() -> i32;
         pub(super) fn fd_kind(fd: u32) -> i32;
         pub(super) fn inherited_fd(index: u32) -> i32;
-        pub(super) fn access_start(
+        pub(super) fn exec_access(
             path: *const u8,
             length: usize,
             cwd: *const u8,
             cwd_len: usize,
-            mode: i32,
         ) -> i32;
-        pub(super) fn access_take(request: u32) -> i32;
-        pub(super) fn access_cancel(request: u32) -> i32;
     }
 }
 
@@ -228,80 +225,70 @@ fn park(kind: u32, id: u32) -> Result<bool, Error> {
     Ok(count == 1)
 }
 
-struct Access(u32);
-impl Access {
-    fn check(path: &str, cwd: &str) -> Result<(), Error> {
-        validate_path(path, false)?;
-        let id = decode_host_result("access_start", unsafe {
-            imports::access_start(path.as_ptr(), path.len(), cwd.as_ptr(), cwd.len(), 1)
-        })?;
-        if id == 0 {
-            return Err(Error::InvalidRecord);
-        }
-        let query = Self(id);
-        query.wait()
+fn check_executable(path: &str, cwd: &str) -> Result<(), Error> {
+    validate_path(path, false)?;
+    if let Some(signal) = take_signal()? {
+        return Err(Error::Interrupted(signal));
     }
-    fn wait(self) -> Result<(), Error> {
-        loop {
-            if let Some(signal) = take_signal()? {
-                return Err(Error::Interrupted(signal));
-            }
-            let result = unsafe { imports::access_take(self.0) };
-            if result == -6 {
-                park(5, self.0)?;
-                continue;
-            }
-            // take consumed the query, including an executable-access error.
-            std::mem::forget(self);
-            return match decode_host_result("access_take", result)? {
-                0 => Ok(()),
-                _ => Err(Error::InvalidRecord),
-            };
-        }
+    let result =
+        unsafe { imports::exec_access(path.as_ptr(), path.len(), cwd.as_ptr(), cwd.len()) };
+    if let Some(signal) = take_signal()? {
+        return Err(Error::Interrupted(signal));
+    }
+    match decode_host_result("exec_access", result)? {
+        0 => Ok(()),
+        _ => Err(Error::InvalidRecord),
     }
 }
-impl Drop for Access {
-    fn drop(&mut self) {
-        let result = unsafe { imports::access_cancel(self.0) };
-        if let Err(error) = decode_host_result("access_cancel", result) {
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "wasi-process: executable query cleanup failed: {error}"
-            );
-        }
+
+fn candidate_errno_rank(errno: i32) -> u8 {
+    match errno {
+        2 => 3,  // EACCES
+        45 => 2, // ENOEXEC
+        32 => 1, // ELOOP
+        _ => 0,
     }
 }
 
 /// Search with the caller's post-edit PATH, without loading any candidate module.
 /// An absent PATH uses /bin:/usr/bin. Empty components mean cwd. A slash bypasses PATH.
-/// EACCES wins over missing/non-directory candidates; unrelated host failures stop search.
+/// Precedence on exhaustion is EACCES > ENOEXEC > ELOOP > ENOENT; unrelated failures stop search.
 pub fn resolve_executable(program: &str, path: Option<&str>, cwd: &str) -> Result<String, Error> {
     validate_path(program, false)?;
     validate_path(cwd, true)?;
     if program.contains('/') {
-        Access::check(program, cwd)?;
+        check_executable(program, cwd)?;
         return Ok(program.to_owned());
     }
     let path = path.unwrap_or("/bin:/usr/bin");
     if path.contains('\0') || path.len() > super::MAX_REQUEST_BYTES {
         return Err(Error::InvalidInput("invalid PATH"));
     }
-    let mut denied = false;
+    let mut best_errno: Option<i32> = None;
     for directory in path.split(':') {
         let candidate = if directory.is_empty() {
             program.to_owned()
         } else {
             format!("{directory}/{program}")
         };
-        match Access::check(&candidate, cwd) {
+        match check_executable(&candidate, cwd) {
             Ok(()) => return Ok(candidate),
-            Err(Error::Host { errno: 2, .. }) => denied = true,
+            Err(Error::Host {
+                errno: errno @ (2 | 32 | 45),
+                ..
+            }) => {
+                if best_errno
+                    .is_none_or(|prev| candidate_errno_rank(errno) > candidate_errno_rank(prev))
+                {
+                    best_errno = Some(errno);
+                }
+            }
             Err(Error::Host { errno: 44 | 54, .. }) => (),
             Err(error) => return Err(error),
         }
     }
     Err(Error::Host {
-        operation: "access_take",
-        errno: if denied { 2 } else { 44 },
+        operation: "exec_access",
+        errno: best_errno.unwrap_or(44),
     })
 }

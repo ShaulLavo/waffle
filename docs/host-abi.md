@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_pid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_pid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `shutdown`
@@ -441,33 +441,37 @@ Standard Preview 1 `path_open` retains its four-byte result and process descript
 
 ## Executable access queries
 
-`runtime_proc.access_start(path_ptr, path_len, cwd_ptr, cwd_len, mode)` copies both UTF-8
-strings before returning. `cwd` must be absolute and `mode` must be X_OK (`1`); other modes,
-invalid UTF-8, empty strings and NUL bytes return `-EINVAL` (`-28`). The returned positive
-request ID belongs to the calling process. `access_take(request)` is `-EAGAIN` (`-6`) until
-the asynchronous registry/filesystem check publishes, then consumes the request and returns
-zero or `-ENOENT` (`-44`), `-EACCES` (`-2`), or `-ENOTDIR` (`-54`). `access_cancel` retires
-ownership and causes a late completion to be discarded. Unknown or consumed IDs return
-`-EBADF` (`-8`). There are at most 64 live requests per process, and process death retires
-all of them. Queries call the same live `ExecutableRegistry.check(name, cwd)` used by spawn,
-without activating the module loader, supervisor, filesystem descriptors, or process launch.
-The result is point-in-time: spawn checks the live file and registration again, so an earlier
-success cannot authorize an unlinked or unregistered program. Other filesystem failures retain
-their WASI errno (unexpected failures are EIO, never invented ENOENT).
+`runtime_proc.exec_access(path_ptr: i32, path_len: i32, cwd_ptr: i32, cwd_len: i32) -> i32`
+checks whether `path` is currently admissible for execution from `cwd` without loading or
+compiling a module, opening descriptors, or launching a process. `path` must be non-empty,
+valid UTF-8, and NUL-free; `cwd` must be valid UTF-8, NUL-free, and either empty (`""`,
+resolving relative paths against the caller's live kernel working directory) or absolute
+(starting with `/`). Out-of-bounds memory spans return `-EFAULT` (`-21`); invalid UTF-8,
+empty `path`, NUL bytes, or a non-empty relative `cwd` return `-EINVAL` (`-28`). Phase 1
+`fork()` child mode returns `-ENOSYS` (`-52`).
 
-The process broker owns worker requests because the filesystem worker has no executable registry.
-Reusing filesystem request kind 3 would couple storage to the optional process/module graph.
-Cooperative in-process guests use the same imports through their existing `ProcessSupervisor`,
-with the same registry check, result codes, 64-request bound and take/cancel/death ownership.
-Request maps and worker completion cells are created only on first use; there is no registry
-snapshot or activation of another supervisor. The imports never await, call `Atomics.wait`,
-compile, spawn, or allocate descriptors.
+The query runs the same live `ExecutableRegistry.check(...)` policy as `spawn` and `exec`
+(including `CommandPrograms`, `noexec` mounts, symlink/shebang depth and cycle checks, and
+raw VFS `\0asm` header detection) and returns `0` or a negative WASI errno: `-ENOENT` (`-44`),
+`-EACCES` (`-2`), `-ENOTDIR` (`-54`), `-ELOOP` (`-32`), `-ENOEXEC` (`-45`), `-EINTR` (`-27`),
+`-ESRCH` (`-71`), `-ENOSYS` (`-52`), `-ENOTSUP` (`-58`), `-EAGAIN` (`-6`), or `-EIO` (`-29`).
+The result is point-in-time: `spawn` and `exec` revalidate the live file and binding at commit.
 
-Poll kind 5 subscribes to an executable query request ID. Both adapters store the result before
-publishing completion and increment their ABI's common wake sequence only after publication,
-so a completion racing `poll` cannot be lost. `ProcessABI` forwards its supplied shared `wake`
-word to the in-process query service; worker clients use their process directory's wake word.
-Cancellation and process death do not publish a late completion.
+Worker guests submit `exec_access` over an 8-byte shared completion cell owned by
+`WorkerProcessClient` (lazily allocated and reused only after observing completion) and wait on
+the process directory wake word using sample-before-check ordering with no timer backstop. A
+deliverable handled signal atomically cancels a pending cell, detaches it so no unsettled cell
+is reused, and returns `-EINTR` (`-27`) while leaving the signal unconsumed; fatal signals
+unwind immediately. The broker bounds total in-flight VFS `exec-access` queries per process
+(including cancelled queries still settling in the VFS) to 8, returning `-EAGAIN` (`-6`) when
+full, and aborts in-flight checks on revocation, image replacement, or disposal.
+
+In-process synchronous hosts with a non-VFS standalone `ExecutableRegistry` evaluate
+`exec_access` synchronously via `execAccessSync`; in-process JavaScript embedders query
+`ProcessSupervisor.execAccess(pid, path, cwd)`. An unmigrated single-thread in-process Wasm
+guest running against an async VFS receives `-ENOTSUP` (`-58`); migrate such guests onto a
+Worker host (`WorkerProcessClient` + `WorkerProcessBroker` / `BrowserProcessBroker`). Poll
+subscription kind 5 is retired and returns `-EINVAL` (`-28`).
 
 ## Process image replacement
 
@@ -1594,6 +1598,8 @@ Consumers pin the exact runtime build in their dependency and lockfile. Host com
 The native-return execution-observation contract requires `waffleHostInterface` 2.
 The 88-byte length-checked extended filestat cutover (`fd_filestat_ext`, `path_filestat_ext`,
 removing the 80-byte `*_get_ext` imports) and `path_access` require `waffleHostInterface` 5.
+Replacing `runtime_proc.{access_start,access_take,access_cancel}` and poll kind 5 with
+synchronous `runtime_proc.exec_access` requires `waffleHostInterface` 6.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
@@ -1655,7 +1661,7 @@ calls (`path_open_cooperative`, `path_permissions_get`, `path_filestat_set_mode`
   watch event names. Raw `0xff` is `"\uDCFF"`, distinct from a literal `"\uFFFD"`, and a leading
   `U+FEFF` stays part of the name, so every listed key looks up the entry it came from.
 - Process JSON (`spawn` and `exec`), `runtime_proc.cwd`, and executable lookup or access queries
-  (`runtime_proc.access_start`) remain strict UTF-8.
+  (`runtime_proc.exec_access`) remain strict UTF-8.
 
 ## Inode permission query
 

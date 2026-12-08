@@ -62,11 +62,11 @@ fn process_error(error: waffle_process_consumer::Error) -> Box<dyn uucore::error
     use waffle_process_consumer::Error;
     let status = match error {
         Error::Host {
-            operation: "access_take" | "spawn",
+            operation: "exec_access" | "spawn",
             errno: 44,
         } => 127,
         Error::Host {
-            operation: "access_take" | "spawn",
+            operation: "exec_access" | "spawn",
             ..
         } => 126,
         Error::Interrupted(signal) => 128 + i32::from(signal),

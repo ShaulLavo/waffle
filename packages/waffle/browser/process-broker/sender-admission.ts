@@ -8,7 +8,13 @@ import {
 import { isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
-import { rejectWorkerAccess, type WorkerExecutableAccess } from "../../proc/worker-access.js";
+import {
+  createRegistryExecAccessBroker,
+  rejectExecAccess,
+  type ExecAccessBroker,
+} from "../../proc/exec-access.js";
+import type { CommandPrograms, ExecutableRegistry } from "../../proc/registry.js";
+import type { ProcessTable } from "../../proc/table.js";
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {
   workerProcessDirectoryId,
@@ -27,10 +33,47 @@ export function senderRevoked(
   return result?.kind === "signaled" || (!result && filesystemRevoked);
 }
 
+export interface ChildExecAccessState {
+  readonly active: boolean;
+  readonly hostPrograms: CommandPrograms | undefined;
+  readonly filesystemPid: number;
+}
+
+/** Single `ExecAccessBroker` shared across root and child image generations in `BrowserProcessBroker`. */
+export function createBrowserExecAccessBroker(options: {
+  readonly registry: ExecutableRegistry;
+  readonly table: ProcessTable;
+  readonly commands: CommandScopes;
+  suspended(): boolean;
+  childState(pid: number, generation: number): ChildExecAccessState | undefined;
+}): ExecAccessBroker {
+  return createRegistryExecAccessBroker({
+    registry: options.registry,
+    active: (sender) => {
+      const child = options.childState(sender.pid, sender.generation);
+      if (child) return child.active;
+      return !options.suspended() && !isRevoked(filesystemIdentity(sender));
+    },
+    commandPrograms: (sender) => {
+      const child = options.childState(sender.pid, sender.generation);
+      const record = options.table.get(sender.pid);
+      return (
+        child?.hostPrograms ??
+        sender.hostPrograms ??
+        record?.commandPrograms ??
+        options.commands.programsFor(record?.rootPid ?? sender.pid)
+      );
+    },
+    filesystemPid: (sender) =>
+      options.childState(sender.pid, sender.generation)?.filesystemPid ??
+      filesystemIdentity(sender).pid,
+  });
+}
+
 interface SenderHost {
   suspended(): boolean;
   keepsDirectory(directory: string): boolean;
-  accessFor(pid: number): WorkerExecutableAccess;
+  accessFor(pid: number): ExecAccessBroker;
   revoke(pid: number, directory: string): void;
   discardCodec(): WorkerDescriptorCodec;
   quiesceUnstarted(transport: WorkerProcessTransport): Promise<void>;
@@ -100,7 +143,7 @@ export class SenderAdmission {
     }
   }
   async accessMessage(
-    message: Extract<WorkerProcessMessage, { operation: "access" | "access-cancel" }>,
+    message: Extract<WorkerProcessMessage, { operation: "exec-access" }>,
     senderPid: number,
     sender: WorkerProcessTransport | undefined,
     result: ProcessExit | null,
@@ -108,6 +151,7 @@ export class SenderAdmission {
     if (
       !sender ||
       result ||
+      sender.generation !== message.transport.generation ||
       workerProcessState(message.transport).pid !== senderPid ||
       workerProcessDirectoryId(sender) !== workerProcessDirectoryId(message.transport)
     ) {
@@ -141,8 +185,8 @@ export class SenderAdmission {
         .catch((error) => this.host.report(error));
       return;
     }
-    if (message.operation === "access" || message.operation === "access-cancel") {
-      rejectWorkerAccess(message);
+    if (message.operation === "exec-access") {
+      rejectExecAccess(message);
       return;
     }
     if (message.operation === "fork-exec-resolve") {

@@ -22,7 +22,7 @@ import { SocketLaneManager, type SocketLaneHold } from "./socket-lanes.js";
 import type { ThreadAggregate } from "../../thread/runtime-protocol.js";
 import { threadModuleDeclaration, moduleMemoryDeclarations } from "../../memory/declarations.js";
 import type { Preview1Network } from "../preview1-network-types.js";
-import { SenderAdmission, senderRevoked } from "./sender-admission.js";
+import { SenderAdmission, senderRevoked, type ChildExecAccessState } from "./sender-admission.js";
 import { TerminalOutputs } from "./terminal-outputs.js";
 import { CommandScopes } from "./command-scopes.js";
 import { RootDirectories } from "./root-directories.js";
@@ -40,7 +40,6 @@ import { createNotificationBridge, type NotificationBridge } from "../notificati
 import type { ProcessOwnerChannel } from "./process-owner.js";
 import { type RuntimeHostIdentity } from "../process-context.js";
 import { type MemberLease } from "../../group/state.js";
-import { WorkerExecutableAccess } from "../../proc/worker-access.js";
 import {
   directoryAdmissionVersion,
   commitDirectoryAdmission,
@@ -103,7 +102,6 @@ interface RuntimeChild {
   readonly launch: ImageLaunch;
   /** Shared with the pending launch that created this child. */
   readonly start: ProcessStartRecord;
-  accesses?: WorkerExecutableAccess;
   controllerStopping?: { pending: Promise<void>; controllerStop: boolean };
   controller?: ProcessController;
   controllerQuiet?: boolean;
@@ -240,6 +238,7 @@ interface ImageHost {
   report(error: unknown): void;
   runtimeMessage(message: WorkerProcessMessage, pid: number): Promise<void>;
   rejectRuntimeMessage(message: WorkerProcessMessage, pid: number): void;
+  revokeExecAccess(pid: number, directory: string, generation: number): void;
 }
 
 /** Owns each incarnation from local acquisition through its exact physical stop. */
@@ -481,12 +480,19 @@ export class ProcessImages {
     return true;
   }
 
-  disposeAccess(pid: number): void {
-    this.children.get(pid)?.accesses?.dispose();
-  }
-
-  accessFor(pid: number): WorkerExecutableAccess | undefined {
-    return this.children.get(pid)?.accesses;
+  childExecAccessState(pid: number, generation: number): ChildExecAccessState | undefined {
+    const child = this.children.get(pid);
+    if (!child) return undefined;
+    return {
+      active:
+        child.generation === generation &&
+        this.currentChild(child) &&
+        !this.host.suspended() &&
+        !isRevoked(child.filesystem) &&
+        this.options.table.get(pid)?.image.phase === "current",
+      hostPrograms: child.transport.hostPrograms,
+      filesystemPid: child.filesystem.pid,
+    };
   }
 
   /**
@@ -1341,17 +1347,6 @@ export class ProcessImages {
     const pid = child.context.pid;
     if (this.owners.rootDirectories.hasRoot(pid)) return;
     Object.assign(child, this.host.takeController(pid));
-    child.accesses = new WorkerExecutableAccess({
-      active: () =>
-        this.currentChild(child) &&
-        !this.host.suspended() &&
-        !isRevoked(child.filesystem) &&
-        this.options.table.get(pid)?.image.phase === "current",
-      check: async (_sender, path, cwd, active) => {
-        await this.options.registry.check(path, cwd, active);
-        return 0;
-      },
-    });
     this.host.forgetController(pid);
   }
   private currentChild(child: RuntimeChild): boolean {
@@ -1456,7 +1451,11 @@ export class ProcessImages {
   }
   private stopPhysical(child: RuntimeChild, replacing = false): void | Promise<void> {
     if (child.stopping) return child.stopping;
-    child.accesses?.dispose();
+    this.host.revokeExecAccess(
+      child.context.pid,
+      workerProcessDirectoryId(child.transport),
+      child.generation,
+    );
     if (child.threads) {
       child.stopping = child.threads
         .then((owner) => (owner ? owner.stop() : this.stopUnstartedThread(child)))

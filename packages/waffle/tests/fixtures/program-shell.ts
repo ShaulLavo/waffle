@@ -57,10 +57,8 @@ export async function createProgramShell(runtime: Runtime, tables: DescriptorTab
   return {
     output,
     /** The guest-facing access query a shell uses for `command -v`: metadata only. */
-    async access(path: string): Promise<number> {
-      const id = supervisor.accessStart(pid, path, "/");
-      while (!supervisor.accessReady(pid, id)) await Bun.sleep(1);
-      return supervisor.accessTake(pid, id);
+    access(path: string): Promise<number> {
+      return supervisor.execAccess(pid, path, "/");
     },
     async spawn(
       executable: string,

@@ -35,6 +35,11 @@ import {
   type ResolvedExecutable,
 } from "./registry.js";
 import {
+  createSupervisorExecAccess,
+  type SupervisorExecAccess,
+  type SupervisorExecAccessOptions,
+} from "./supervisor/access.js";
+import {
   admitPresetRecordInto,
   adoptSharedJob,
   allocateRecordSignals,
@@ -44,7 +49,6 @@ import {
   inheritSpawnDescriptors,
   isMissingRecordError,
   prepareReservedControls,
-  ProcessAccessController,
   resolveSpawnCommandPrograms,
   snapshot,
   spawnIdentity,
@@ -111,14 +115,15 @@ export class ProcessSupervisor {
   private readonly childAccess = new Set<(pid: number, consume: boolean) => boolean>();
   private readonly jobReapClaims = new Set<(job: number) => boolean>();
   private readonly retirement: ProcessRetirement;
+  private readonly accesses: SupervisorExecAccess;
   private disposed = false;
-  private readonly accesses: ProcessAccessController;
   constructor(options: SupervisorOptions) {
     this.options = options;
     this.table = options.table ?? new ProcessTable();
-    this.accesses = new ProcessAccessController({
+    this.accesses = createSupervisorExecAccess({
       table: this.table,
-      options: this.options,
+      registry: options.registry,
+      commandPrograms: options.commandPrograms,
       accessOwner: (pid) => this.accessOwner(pid),
       registerImageRevocation: (record, image, hook) =>
         this.registerImageRevocation(record, image, hook),
@@ -199,18 +204,16 @@ export class ProcessSupervisor {
       throw new ProcessError(ProcessErrno.SRCH, "querying process has exited");
     return record;
   }
-  /** Submission owns only metadata, never descriptors, workers or compiled modules. */
-  accessStart(pid: number, path: string, cwd: string, wake?: Int32Array): number {
-    return this.accesses.start(pid, path, cwd, wake);
+  execAccess(
+    pid: number,
+    path: string,
+    cwd = "",
+    options?: SupervisorExecAccessOptions,
+  ): Promise<number> {
+    return this.accesses.check(pid, path, cwd, options);
   }
-  accessReady(pid: number, id: number): boolean {
-    return this.accesses.ready(pid, id);
-  }
-  accessTake(pid: number, id: number): number {
-    return this.accesses.take(pid, id);
-  }
-  accessCancel(pid: number, id: number): number {
-    return this.accesses.cancel(pid, id);
+  execAccessSync(pid: number, path: string, cwd = ""): number {
+    return this.accesses.checkSync(pid, path, cwd);
   }
   private requireLiveCaller(callerPid: number): ProcessRecord {
     const caller = this.table.require(callerPid);

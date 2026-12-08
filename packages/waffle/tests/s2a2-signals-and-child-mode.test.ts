@@ -285,10 +285,7 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
     canSignalProcess: () => true,
     startStatus: () => 0,
     spawnDiagnostic: () => "sibling-diag",
-    accessStart: () => 1,
-    accessReady: () => true,
-    accessTake: () => 0,
-    accessCancel: () => 0,
+    execAccessSync: () => 0,
     defaultSignal: () => {},
     childExited: () => true,
     jobEmpty: () => true,
@@ -361,20 +358,18 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
   expect(imp.kill!(childPid, 999)).toBe(-ProcessErrno.INVAL);
   // ENOSYS rows
   expect(imp.spawn!(0, 0)).toBe(-WASI_ENOSYS);
-  expect(imp.access_start!(0, 0, 0, 0)).toBe(-WASI_ENOSYS);
-  expect(imp.access_take!(1)).toBe(-WASI_ENOSYS);
-  expect(imp.access_cancel!(1)).toBe(-WASI_ENOSYS);
+  expect(imp.exec_access!(0, 0, 0, 0)).toBe(-WASI_ENOSYS);
   expect(imp.setpgid!(0, 0)).toBe(-WASI_ENOSYS);
   expect(imp.setsid!()).toBe(-WASI_ENOSYS);
 
-  // Poll kinds 2/4/6 -> -ECHILD; kinds 3/5/7 -> -ENOSYS
+  // Poll kinds 2/4/6 -> -ECHILD; kinds 3/7 -> -ENOSYS; retired kind 5 -> -EINVAL
   const view = new DataView(memory.buffer);
   for (const [kind, expected] of [
     [2, -ECHILD],
     [4, -ECHILD],
     [6, -ECHILD],
     [3, -WASI_ENOSYS],
-    [5, -WASI_ENOSYS],
+    [5, -ProcessErrno.INVAL],
     [7, -WASI_ENOSYS],
   ] as const) {
     view.setUint32(256, kind, true);
