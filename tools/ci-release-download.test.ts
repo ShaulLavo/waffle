@@ -198,6 +198,7 @@ test("stale cache refresh never deletes a concurrently published valid inode", a
   await scratch(async (cache) => {
     const cachePath = join(cache, releaseCacheKey(url));
     await writeFile(cachePath, "corrupt-old-inode");
+    const corruptStat = await stat(cachePath);
 
     let markReaderPaused!: () => void;
     const readerPaused = new Promise<void>((resolve) => {
@@ -220,6 +221,8 @@ test("stale cache refresh never deletes a concurrently published valid inode", a
       },
     });
     await readerPaused;
+    // Reader 1 must leave the cache path in place rather than unlinking before atomic rename.
+    expect((await stat(cachePath)).ino).toBe(corruptStat.ino);
 
     // Writer 2 publishes the verified entry atomically while reader 1 is paused.
     const writer = await releaseDownload(url, {

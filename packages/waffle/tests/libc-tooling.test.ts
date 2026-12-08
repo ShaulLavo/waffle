@@ -530,6 +530,25 @@ toolingTest(
         expect(readdirSync(destination)).toEqual([]);
         expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
       }
+
+      // Unverified destination filesystem fails closed without publishing or leaving staging behind.
+      const archivePath = join(f.root, "fs-check.tar.gz");
+      writeFileSync(archivePath, tarball);
+      const nfsOut = join(f.root, "nfs-output");
+      await expect(
+        installWasiLibcSysroot(
+          waffleDir,
+          nfsOut,
+          {
+            ...process.env,
+            WASI_SDK_PATH: join(f.root, "sdk"),
+            WAFFLE_WASI_LIBC_ARCHIVE: archivePath,
+          },
+          { statFsType: () => 0x6969 },
+        ),
+      ).rejects.toThrow(/not verified to support atomic RENAME_NOREPLACE/);
+      expect(existsSync(nfsOut)).toBe(false);
+      expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
     } finally {
       f.cleanup();
     }
@@ -621,6 +640,32 @@ test("strict tar reader enforces complete framing, octal sizes, PAX consumption,
       ),
     ).toThrow(/unconsumed PAX metadata/);
   }
+
+  // Consecutive mtime-only PAX headers without an intervening entry are rejected.
+  const mtimePaxBytes = Buffer.from("15 mtime=12345\n", "utf8");
+  const mtimePaxHeader = makeRawTarHeader(
+    "PaxHeader/m",
+    mtimePaxBytes.length.toString(8).padStart(11, "0"),
+    "x",
+  );
+  const mtimePaxBlock = Buffer.alloc(512);
+  mtimePaxBytes.copy(mtimePaxBlock);
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(
+        Buffer.concat([
+          mtimePaxHeader,
+          mtimePaxBlock,
+          mtimePaxHeader,
+          mtimePaxBlock,
+          validFileHeader,
+          validPayload,
+          Buffer.alloc(1024),
+        ]),
+      ),
+      "consecutive-pax-mtime",
+    ),
+  ).toThrow(/duplicate unconsumed PAX metadata/);
 
   // Duplicate directory entry.
   expect(() =>

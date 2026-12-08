@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statfsSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -126,6 +127,18 @@ const SYSROOT_PREFIX = "sysroot/";
 const SYSROOT_ROOT = "sysroot";
 const ENV_STAGE_DIR = "WAFFLE_WASI_LIBC_STAGE_DIR";
 
+/** Linux `statfs.f_type` magics for local filesystems with native `renameat2(RENAME_NOREPLACE)`. */
+const LINUX_NOREPLACE_FS_MAGIC = {
+  EXT_SUPER: 0xef53,
+  TMPFS: 0x01021994,
+  BTRFS: 0x9123683e,
+  XFS: 0x58465342,
+  F2FS: 0xf2f52010,
+  OVERLAYFS: 0x794c7630,
+} as const;
+
+const SUPPORTED_LINUX_NOREPLACE_FS = new Set<number>(Object.values(LINUX_NOREPLACE_FS_MAGIC));
+
 function lstatOrNull(path: string): ReturnType<typeof lstatSync> | undefined {
   try {
     return lstatSync(path);
@@ -195,6 +208,7 @@ function assertProducerOutputContract(staging: string, pin: WasiLibcPin): void {
 
 export interface InstallWasiLibcOptions {
   readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>;
+  readonly statFsType?: (path: string) => number;
 }
 
 async function loadVerifiedTarballBytes(
@@ -252,12 +266,36 @@ function prepareStagingDirectory(
   return staging;
 }
 
-function publishDirectoryNoReplace(staging: string, destination: string): void {
+function assertAtomicNoReplaceFilesystem(
+  path: string,
+  statFsType: (target: string) => number,
+): number {
   if (process.platform !== "linux") {
     throw new Error(
-      `Atomic no-replace directory publish requires Linux mv -nT (got ${process.platform})`,
+      `Atomic no-replace directory publish requires Linux RENAME_NOREPLACE (got ${process.platform})`,
     );
   }
+  const fsType = statFsType(path);
+  if (!SUPPORTED_LINUX_NOREPLACE_FS.has(fsType)) {
+    throw new Error(
+      `Destination filesystem 0x${fsType.toString(16)} is not verified to support atomic RENAME_NOREPLACE: ${path}`,
+    );
+  }
+  return fsType;
+}
+
+function publishDirectoryNoReplace(
+  staging: string,
+  destination: string,
+  statFsType: (target: string) => number,
+): void {
+  const parentFsType = assertAtomicNoReplaceFilesystem(dirname(destination), statFsType);
+  const stagingFsType = statFsType(staging);
+  assert.equal(
+    stagingFsType,
+    parentFsType,
+    `Staging and destination must share a filesystem: ${staging} -> ${destination}`,
+  );
   try {
     execFileSync("mv", ["-nT", staging, destination], { stdio: "pipe" });
   } catch (error) {
@@ -301,6 +339,8 @@ export async function installWasiLibcSysroot(
 
   const parent = dirname(output);
   mkdirSync(parent, { recursive: true });
+  const statFsType = options?.statFsType ?? ((target: string) => statfsSync(target).type);
+  assertAtomicNoReplaceFilesystem(parent, statFsType);
   const staging = prepareStagingDirectory(parent, basename(output), env);
   try {
     for (const [entryPath, payload] of files) {
@@ -323,7 +363,7 @@ export async function installWasiLibcSysroot(
       hasSysrootOutputs(staging, pin.target),
       `${pin.sysrootAsset}: extracted sysroot is missing required outputs`,
     );
-    publishDirectoryNoReplace(staging, output);
+    publishDirectoryNoReplace(staging, output, statFsType);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
