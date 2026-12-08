@@ -4,6 +4,7 @@ import {
   directoryLogicalMembers,
   idleDirectoryAdmission,
   isCollectedProcess,
+  wakeDirectory,
 } from "../directory.js";
 import {
   claimOutcome,
@@ -363,6 +364,7 @@ export class ProcessRetirement {
       winner = claimOutcome(record.outcome, { kind: "exited", code: 126 }, ownClaim);
       failedExecutor = claimed;
     }
+    this.wakeClaimedDirectory(record, claimed);
     this.notifyStart(pid);
     // Only a host-owned terminal claim can abandon an executor that cannot acknowledge.
     // If a worker exit wins instead, its queued output must still drain first.
@@ -426,6 +428,12 @@ export class ProcessRetirement {
     }
     this.complete(record, winner);
   }
+  private wakeClaimedDirectory(record: ProcessRecord, claimed: boolean): void {
+    if (claimed && record.observation.kind === "directory") {
+      wakeDirectory(record.observation.directory);
+    }
+  }
+
   private complete(record: ProcessRecord, winner: ProcessExit): void {
     const pid = record.pid;
     if (winner.kind === "signaled" && winner.code === Signal.SIGKILL) this.publishKill(record);

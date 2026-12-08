@@ -179,6 +179,7 @@ export type KernelWorkerRequest =
       readonly caller?: CallerContext;
       readonly generation?: number;
       readonly slotTable?: SharedArrayBuffer;
+      readonly park?: SharedArrayBuffer;
       readonly retiresChildContextKey?: bigint;
     }
   | {
@@ -238,6 +239,7 @@ export type KernelWorkerRequest =
       readonly parentCaller: CallerContext;
       readonly generation?: number;
       readonly slotTable?: SharedArrayBuffer;
+      readonly park?: SharedArrayBuffer;
       readonly retiresChildContextKey?: bigint;
       readonly cwd?: string;
     }
@@ -248,6 +250,7 @@ export type KernelWorkerRequest =
       readonly type: "attachAuthorityLane";
       readonly laneId: number;
       readonly sab: SharedArrayBuffer;
+      readonly doorbellPort?: MessagePort;
     }
   /** Seal an authority lane, join its in-flight request, then reap its pending records. */
   | { readonly id: number; readonly type: "fenceSpawnLane"; readonly laneId: number }
@@ -552,6 +555,12 @@ interface HostLastRefDropNotification {
   readonly drop: LastRefDrop;
 }
 
+/** Watch notification for a lane parked on `directory.wake` with `WORD_WATCH_KICK_ARMED`. */
+interface HostWatchWakeNotification {
+  readonly type: "watch-wake";
+  readonly laneId: number;
+}
+
 /** Unsolicited kernel-to-page messages. */
 export type KernelWorkerNotification =
   | WorkerLifetimeReply
@@ -560,7 +569,8 @@ export type KernelWorkerNotification =
   | HostExitLockNotification
   | HostReleaseRequestNotification
   | HostLastFdClosedNotification
-  | HostLastRefDropNotification;
+  | HostLastRefDropNotification
+  | HostWatchWakeNotification;
 
 /** Posts one notification to the page, moving `transfer` with it. */
 export type KernelEventSink = (msg: KernelWorkerNotification, transfer?: Transferable[]) => void;

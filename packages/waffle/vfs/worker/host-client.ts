@@ -106,6 +106,7 @@ export class VfsWorkerHostClient {
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>();
   private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>();
+  private readonly watchWakeListeners = new Set<(laneId: number) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
   private nextId = 1;
@@ -272,6 +273,12 @@ export class VfsWorkerHostClient {
     if (data.type === "last-ref-drop") {
       for (const listener of Array.from(this.lastRefDropListeners)) {
         isolate(() => listener(data.drop));
+      }
+      return;
+    }
+    if (data.type === "watch-wake") {
+      for (const listener of Array.from(this.watchWakeListeners)) {
+        isolate(() => listener(data.laneId));
       }
       return;
     }
@@ -506,6 +513,7 @@ export class VfsWorkerHostClient {
     caller?: CallerContext,
     generation?: number,
     slotTable?: SharedArrayBuffer,
+    park?: SharedArrayBuffer,
   ): Promise<void> {
     return this.call(
       {
@@ -517,6 +525,7 @@ export class VfsWorkerHostClient {
         ...(caller ? { caller } : {}),
         ...(generation !== undefined ? { generation } : {}),
         ...(slotTable ? { slotTable } : {}),
+        ...(park ? { park } : {}),
       },
       [doorbellPort],
     ) as Promise<void>;
@@ -591,6 +600,7 @@ export class VfsWorkerHostClient {
     slotTable?: SharedArrayBuffer,
     retiresChildContextKey?: bigint,
     cwd?: string,
+    park?: SharedArrayBuffer,
   ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     return this.call(
       {
@@ -606,6 +616,7 @@ export class VfsWorkerHostClient {
         ...(slotTable ? { slotTable } : {}),
         ...(retiresChildContextKey !== undefined ? { retiresChildContextKey } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
+        ...(park ? { park } : {}),
       },
       [doorbellPort],
     ) as Promise<{ readonly stagedCwd: string | null } | undefined>;
@@ -616,14 +627,36 @@ export class VfsWorkerHostClient {
   }
 
   /** Admit the process owner's authority lane; its id tags the records it clones. */
-  attachAuthorityLane(laneId: number, sab: SharedArrayBuffer): Promise<LaneAdmission> {
+  attachAuthorityLane(
+    laneId: number,
+    sab: SharedArrayBuffer,
+    doorbellPort?: MessagePort,
+  ): Promise<LaneAdmission> {
     const outcome = Promise.withResolvers<LaneAdmission>();
-    const request = { type: "attachAuthorityLane", laneId, sab } as const;
-    this.call(request, [], undefined, () => outcome.resolve("lost")).then(
+    const request = {
+      type: "attachAuthorityLane" as const,
+      laneId,
+      sab,
+      ...(doorbellPort ? { doorbellPort } : {}),
+    };
+    const transfer = doorbellPort ? [doorbellPort] : [];
+    const accepting = this.accepting;
+    this.call(request, transfer, undefined, () => outcome.resolve("lost")).then(
       () => outcome.resolve("admitted"),
-      () => outcome.resolve("refused"),
+      () => {
+        if (!accepting) doorbellPort?.close();
+        outcome.resolve("refused");
+      },
     );
     return outcome.promise;
+  }
+
+  /** Subscribe to mixed-poll watch-wake notifications for guest lanes. */
+  onWatchWake(listener: (laneId: number) => void): () => void {
+    this.watchWakeListeners.add(listener);
+    return () => {
+      this.watchWakeListeners.delete(listener);
+    };
   }
 
   /** Seal the authority lane, join its in-flight request and reap its pending records. */

@@ -141,17 +141,20 @@ export async function guestWatchCase(
     registry,
     processOwnerWorker,
     filesystem: {
-      connect(identity) {
-        return page.connect(identity);
+      connect(identity, headroom, operations, park) {
+        return page.connect(identity, headroom, operations, park);
       },
       revoke: (identity) => page.revoke(identity),
       reap: (identity) => page.reap(identity),
       quiesce: (identity) => page.quiesce(identity),
-      attachSpawned: (template, child) => page.attachSpawned(template, child),
+      attachSpawned: (template, child, park) => page.attachSpawned(template, child, park),
       exitSpawned: (pid) => page.exitSpawned(pid),
       openSpawnLane: (stopped) => page.openSpawnLane(stopped),
       fenceSpawnLane: (laneId) => page.fenceSpawnLane(laneId),
       releaseSpawnLane: (laneId) => page.releaseSpawnLane(laneId),
+      onWatchWake: (listener) => page.onWatchWake(listener),
+      onOwnerLost: (listener) => page.onOwnerLost(listener),
+      pidForLane: (laneId) => page.pidForLane(laneId),
     },
     launch(context) {
       return broker.launchWorker<GuestWatchRuntimeRequest>(context, {

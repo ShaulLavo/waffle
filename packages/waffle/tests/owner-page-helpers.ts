@@ -105,11 +105,40 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
   hooks: SpawnableHooks = {},
 ): T {
   const exited = hooks.exited;
+  const origConnect = filesystem.connect.bind(filesystem);
+  const origReap = filesystem.reap.bind(filesystem);
+  const stagedParks = new Map<number, { readonly sab: SharedArrayBuffer; release(): void }>();
+  const releasePark = (laneId: number) => {
+    const hold = stagedParks.get(laneId);
+    if (!hold) return;
+    stagedParks.delete(laneId);
+    hold.release();
+  };
   return Object.assign(filesystem, {
-    async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
+    connect(
+      identity: VfsIdentity,
+      headroom?: unknown,
+      operations?: unknown,
+      park?: { readonly sab: SharedArrayBuffer; release(): void },
+    ) {
+      const staged = stagedParks.get(identity.laneId);
+      const effective = park ?? staged;
+      if (park && staged && park !== staged) releasePark(identity.laneId);
+      return origConnect(identity, headroom as never, operations as never, effective as never);
+    },
+    reap(identity: VfsIdentity) {
+      releasePark(identity.laneId);
+      return origReap(identity);
+    },
+    async attachSpawned(
+      template: VfsIdentity,
+      child: SpawnedFilesystem,
+      park?: { readonly sab: SharedArrayBuffer; release(): void },
+    ): Promise<StagedSuccessor> {
       try {
         await hooks.attach?.(child);
       } catch (error) {
+        park?.release();
         exited?.push(child.pid);
         // The real filesystem's contract: a failed exit keeps the refusal and the cleanup apart.
         try {
@@ -120,11 +149,13 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
         throw error;
       }
       const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);
+      if (park) stagedParks.set(identity.laneId, park);
       return {
         identity,
         kernelFds: [],
         publish() {},
         rollback: async () => {
+          releasePark(identity.laneId);
           exited?.push(child.pid);
           await hooks.rollback?.(child);
         },

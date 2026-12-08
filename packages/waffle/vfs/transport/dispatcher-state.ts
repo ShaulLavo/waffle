@@ -16,13 +16,17 @@ import {
   WORD_ARG2_LO,
   WORD_AUX_LEN,
   WORD_CANCEL,
+  WORD_DOORBELL_SEQ,
   WORD_DOORBELL_STATE,
   WORD_FLAGS,
   WORD_FRAME_LEN,
+  WORD_KICK_ARMED,
   WORD_OPCODE,
   WORD_PIN_DESC_ID,
+  WORD_REPLY_KICK_ARMED,
   WORD_REQUEST_INCARNATION,
   WORD_STATE,
+  WORD_WATCH_KICK_ARMED,
   loadI64,
   loadU64,
   type LaneView,
@@ -45,8 +49,10 @@ export interface RequestSnapshot {
 
 export interface AttachedLaneState {
   readonly view: LaneView;
-  /** A guest's doorbell port. An authority lane has none: it is woken only through waitAsync. */
+  /** Doorbell / reply-kick MessagePort (present for both guest and authority lanes). */
   readonly port: MessagePort | undefined;
+  /** Optional 4-byte per-thread park word woken alongside `WORD_WAIT_SEQ` and `WORD_WATCH_SEQ`. */
+  readonly park: Int32Array | undefined;
   /** Set on an authority lane: it has no process binding and may only run authority opcodes. */
   readonly authority: AuthorityServer | undefined;
   readonly basePid: number;
@@ -173,10 +179,12 @@ export function idleLane(
   processGeneration: bigint,
   contextKey = 0n,
   attachGeneration = 0,
+  park?: Int32Array,
 ): AttachedLaneState {
   return {
     view,
     port,
+    park,
     authority,
     basePid: pid,
     baseGeneration: processGeneration,
@@ -226,5 +234,10 @@ export function resetLaneControlForAttach(ctrl: Int32Array): void {
   }
   Atomics.store(ctrl, WORD_CANCEL, 0);
   Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
+  Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+  Atomics.store(ctrl, WORD_REPLY_KICK_ARMED, 0);
+  Atomics.store(ctrl, WORD_WATCH_KICK_ARMED, 0);
   Atomics.store(ctrl, WORD_PIN_DESC_ID, 0);
+  // Preserve monotonic WORD_DOORBELL_SEQ across re-attaches so a waiting reader never sees wrap/rewind.
+  Atomics.add(ctrl, WORD_DOORBELL_SEQ, 1);
 }

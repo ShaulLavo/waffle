@@ -56,6 +56,7 @@ import {
 export interface ForkLaneContext {
   readonly transport: WorkerProcessTransport;
   readonly wake: Int32Array;
+  readonly park?: Int32Array;
   readonly owner: WorkerProcessOwner;
   readonly lane: OwnerRequestLane;
   readonly admission: ControlCells;
@@ -107,14 +108,15 @@ export function runOwnerFrameBlocking(
   body: Uint8Array,
   failureMessage?: string,
 ): number {
+  const waitWord = ctx.park ?? ctx.wake;
   const ticket = publishOwnerFrameOnLane(ctx, body, failureMessage);
   try {
     for (;;) {
-      const sequence = atomicsLoad(ctx.wake, 0);
+      const sequence = atomicsLoad(waitWord, 0);
       const result = ticket.poll();
       if (result !== undefined) return result;
       ctx.checkAlive();
-      atomicsWait(ctx.wake, 0, sequence);
+      atomicsWait(waitWord, 0, sequence);
     }
   } catch (error) {
     ticket.cancel();
@@ -143,15 +145,16 @@ export async function runOwnerFrameAsync(
 }
 
 function awaitOwnerReply(ctx: ForkLaneContext, id: number, cancel: () => void): number {
+  const waitWord = ctx.park ?? ctx.wake;
   try {
     for (;;) {
-      const sequence = atomicsLoad(ctx.wake, 0);
+      const sequence = atomicsLoad(waitWord, 0);
       const result = ctx.lane.result(id);
       if (result !== undefined) return result;
       if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
       ctx.checkImage(ctx.admission);
       ctx.checkAlive();
-      atomicsWait(ctx.wake, 0, sequence);
+      atomicsWait(waitWord, 0, sequence);
     }
   } catch (error) {
     cancel();

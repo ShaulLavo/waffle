@@ -27,20 +27,29 @@ export function fakeKernelLane(kernel: FakeKernel): SpawnLane & { close(): void 
   const laneId = 1;
   const sab = laneBuffer(supervisor.ownerEpoch);
   const admitted = supervisor.registerExternalLane(laneId, sab);
-  dispatcher.attachAuthorityLane(admitted.view, (request) => {
-    if (request.type === "spawnFds") {
-      return kernel.spawnFds(request.parentPid, request.childPid, request.fds);
-    }
-    if (request.type === "exitProcess") {
-      return kernel.exitProcess(request.pid);
-    }
-    return Promise.reject(new Error(`Unsupported fake authority request: ${request.type}`));
-  });
+  const channel = new MessageChannel();
+  dispatcher.attachAuthorityLane(
+    admitted.view,
+    (request) => {
+      if (request.type === "spawnFds") {
+        return kernel.spawnFds(request.parentPid, request.childPid, request.fds);
+      }
+      if (request.type === "exitProcess") {
+        return kernel.exitProcess(request.pid);
+      }
+      return Promise.reject(new Error(`Unsupported fake authority request: ${request.type}`));
+    },
+    channel.port1,
+  );
   return {
     laneId,
     sab,
     ownerEpoch: supervisor.ownerEpoch,
-    close: () => void dispatcher.close(),
+    port: channel.port2,
+    close: () => {
+      channel.port2.close();
+      void dispatcher.close();
+    },
   };
 }
 
@@ -56,9 +65,16 @@ export function localSpawnLanes(spawns: SpawnHost, supervisor: LaneSupervisor) {
     openSpawnLane(stopped: () => void): SpawnLane {
       const laneId = nextLane++;
       const sab = laneBuffer(supervisor.ownerEpoch);
-      listeners.add(stopped);
-      void spawns.handle({ id: 0, type: "attachAuthorityLane", laneId, sab }, 0);
-      return { laneId, sab, ownerEpoch: supervisor.ownerEpoch };
+      const channel = new MessageChannel();
+      listeners.add(() => {
+        channel.port2.close();
+        stopped();
+      });
+      void spawns.handle(
+        { id: 0, type: "attachAuthorityLane", laneId, sab, doorbellPort: channel.port1 },
+        0,
+      );
+      return { laneId, sab, ownerEpoch: supervisor.ownerEpoch, port: channel.port2 };
     },
     async fenceSpawnLane(laneId: number): Promise<boolean> {
       await spawns.handle({ id: 0, type: "fenceSpawnLane", laneId }, 0);

@@ -193,7 +193,10 @@ export class ThreadService {
     if (this.phase !== "open") return;
     this.phase = "draining";
     revokeFilesystem(this.options.filesystem.connection);
-    for (const { sab } of this.threadClients.values()) wakeVfsLaneLost({ sab });
+    for (const { client, sab } of this.threadClients.values()) {
+      wakeVfsLaneLost({ sab });
+      client.notifyOwnerLost();
+    }
     this.cancelled.resolve();
     this.retirement = this.retireRemote();
   }

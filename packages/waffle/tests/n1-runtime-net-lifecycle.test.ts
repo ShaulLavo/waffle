@@ -807,25 +807,19 @@ test("I13 68 KiB socket lane reservation: exact delta, pre-construction refusal,
   expect(hold).toBeDefined();
   expect(ledger.snapshot().reservedBytes).toBe(NET_LANE_BYTES);
 
-  const extra = mgr.ownerExtra(hold)!;
-  hold.postedToOwner = true;
-  mgr.publish(hold, false, 10, fakeIdentity, 1, undefined);
+  // Socket lanes are mapped only in the guest Worker and KernelSocketRouter (never ProcessOwner):
+  // once both router detach and proven guest exit settle, the 68 KiB lane refunds immediately.
+  mgr.publish(hold, false, fakeIdentity, 1, undefined);
   await mgr.detach(hold);
-  mgr.settleGuest(hold, true);
-
-  // Guest and router are settled, but owner image-settled is STILL pending -> debt MUST stay 69,632 B!
   expect(ledger.snapshot().reservedBytes).toBe(NET_LANE_BYTES);
-  extra.onSettled();
+  mgr.settleGuest(hold, true);
   expect(ledger.snapshot().reservedBytes).toBe(0);
 
-  // 3. Unproven guest exit retains debt even after owner and router settle.
+  // 3. Unproven guest exit retains debt even after router detach settles.
   const hold2 = mgr.prepare(fakeLaunch, fakeTransport, fakeIdentity)!;
   expect(ledger.snapshot().reservedBytes).toBe(NET_LANE_BYTES);
-  const extra2 = mgr.ownerExtra(hold2)!;
-  hold2.postedToOwner = true;
-  mgr.publish(hold2, false, 10, fakeIdentity, 2, undefined);
+  mgr.publish(hold2, false, fakeIdentity, 2, undefined);
   await mgr.detach(hold2);
-  extra2.onSettled();
   mgr.settleGuest(hold2, false);
   expect(ledger.snapshot().reservedBytes).toBe(NET_LANE_BYTES);
 });
@@ -1048,7 +1042,7 @@ test("I7 SocketLaneManager.fenceForkContext waits for in-flight async socket-lan
 
   try {
     const imageKey = 303;
-    mgr.publish(hold, false, parentIdentity.pid, parentIdentity, imageKey, undefined);
+    mgr.publish(hold, false, parentIdentity, imageKey, undefined);
 
     // Fork starts BEFORE activateSocketRouter resolves: fence must wait for attachment.
     let fenceResolved = false;
@@ -1286,7 +1280,7 @@ test("SocketLaneManager activation failure publishes terminal NET_WORD_CLOSED so
   });
 
   try {
-    mgr.publish(hold, false, identity.pid, identity, 505, undefined);
+    mgr.publish(hold, false, identity, 505, undefined);
 
     // 1. Guest parks in waitReply BEFORE router activation fails -> must wake with ENOBUFS!
     const firstReq = raw.call<{ errno: number }>({

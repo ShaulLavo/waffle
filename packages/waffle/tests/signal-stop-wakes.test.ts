@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { RuntimeWorkerMessage } from "../browser/worker.js";
-import { createJobStopController, sliceWorkerSleep } from "../browser/worker/job-stop.js";
+import { createJobStopController, parkWorkerSleep } from "../browser/worker/job-stop.js";
 import { createGroupMember } from "../group/member.js";
 import { MemoryGroups, type MemberLease } from "../group/state.js";
 import { WAIT_EPOCH } from "../group/protocol.js";
@@ -578,9 +578,9 @@ describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex r
   }, 15_000);
 });
 
-describe("JobStopController, sliceWorkerSleep, PipeEndpoint, ProcessABI.poll, and wait_job(2) wake inventory", () => {
+describe("JobStopController, parkWorkerSleep, PipeEndpoint, ProcessABI.poll, and wait_job(2) wake inventory", () => {
   test("JobStopController rings doorbell once per token, clears ack on resume, and handles futex enter/exit", () => {
-    const doorbellBuf = new SharedArrayBuffer(4);
+    const doorbellBuf = new SharedArrayBuffer(8);
     const doorbell = new Int32Array(doorbellBuf);
     const jobStop = makeControlCell();
     const jobStopAck = makeControlCell();
@@ -617,20 +617,21 @@ describe("JobStopController, sliceWorkerSleep, PipeEndpoint, ProcessABI.poll, an
     expect(controlLoad(jobStopAck, 0)).toBe(0);
   });
 
-  test("sliceWorkerSleep slices long waits into <=10ms chunks and calls checkActive on each slice", () => {
-    const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+  test("parkWorkerSleep parks once until deadline without 10ms slicing and wakes immediately when notified", () => {
+    const parkCell = new Int32Array(new SharedArrayBuffer(4));
     let activeChecks = 0;
-    let now = 0;
-    sliceWorkerSleep(
-      35,
-      sleepCell,
-      () => now,
+    const t0 = performance.now();
+    parkWorkerSleep(
+      25,
+      parkCell,
+      () => performance.now(),
       () => {
         activeChecks++;
-        now += 10;
       },
     );
-    expect(activeChecks).toBeGreaterThanOrEqual(4);
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(20);
+    // Entry check + pre-wait check + post-wait check + final loop recheck = <= 4 (no 10ms slicing).
+    expect(activeChecks).toBeLessThanOrEqual(4);
   });
 
   test("PipeEndpoint.read invokes checkActive during private-wake blocking fallback (<=10ms cap)", () => {

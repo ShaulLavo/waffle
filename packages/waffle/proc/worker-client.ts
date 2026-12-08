@@ -302,6 +302,8 @@ export interface WorkerProcessOwner {
   readonly body: SharedArrayBuffer;
   readonly doorbell: SharedArrayBuffer;
   readonly fault: SharedArrayBuffer;
+  /** Coalesced doorbell kick port to ProcessOwner (present for runtime-owned images). */
+  readonly kick?: MessagePort;
   /** The image's attachment port: launch attachments and pipe notices, in posting order. */
   readonly attachments: { postMessage(message: AttachmentPortMessage): void };
 }
@@ -358,6 +360,8 @@ export interface WorkerProcessClientOptions {
   signalView?: SignalView;
   createPipe?(): readonly [Stream, Stream];
   allocateShared?(length: number): SharedArrayBuffer;
+  /** Per-thread park word woken by ProcessOwner replies, signals, and owner loss. */
+  park?: Int32Array;
   parkIfStopped?(): void;
   onError?(error: unknown): void;
 }
@@ -444,6 +448,7 @@ export class WorkerProcessClient {
   readonly job: number;
   readonly signals: SignalTransport;
   readonly wake: Int32Array;
+  readonly park: Int32Array | undefined;
   readonly registerRevocation?: (pid: number, hook: () => void) => () => void;
   private readonly identities: ProcessIdentityAllocator;
   private readonly completion: CompletionContext;
@@ -464,6 +469,7 @@ export class WorkerProcessClient {
     this.job = state.job;
     this.signals = state.signals;
     this.wake = state.wake;
+    this.park = options.park;
     this.completion = completionContext(options, state);
     this.identities = new ProcessIdentityAllocator(options.transport.identity);
     this.initialCwd = checkedProcessCwd(options.transport.cwd);
@@ -753,12 +759,13 @@ export class WorkerProcessClient {
     }
   }
   private awaitSpawn(ticket: OwnerSpawnTicket): number {
+    const waitWord = this.park ?? this.wake;
     for (;;) {
-      const sequence = atomicsLoad(this.wake, 0);
+      const sequence = atomicsLoad(waitWord, 0);
       const result = ticket.poll();
       if (result !== undefined) return result;
       this.checkAlive();
-      atomicsWait(this.wake, 0, sequence);
+      atomicsWait(waitWord, 0, sequence);
     }
   }
   /**
@@ -1315,6 +1322,7 @@ export class WorkerProcessClient {
     return {
       transport: this.options.transport,
       wake: this.wake,
+      ...(this.park ? { park: this.park } : {}),
       owner,
       lane,
       admission,
@@ -1339,7 +1347,7 @@ export class WorkerProcessClient {
       turns.lane,
       workerProcessState(this.options.transport).imageAdmission,
       this.options.transport.generation,
-      this.wake,
+      this.park ?? this.wake,
       body,
       failureMessage,
       () => this.checkAlive(),
@@ -1545,6 +1553,7 @@ export class WorkerProcessClient {
       this.options.allocateShared,
       this.options.parkIfStopped,
       this.signals,
+      this.park,
     );
     return this.ttyTransportCache;
   }

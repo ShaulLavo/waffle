@@ -43,7 +43,6 @@ import {
 import type { SpawnFinalizer } from "../proc/supervisor/spawn-finalizer.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
-import { reportWithCauses } from "../core/control/error-causes.js";
 import { bytes } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
 import {
@@ -93,6 +92,12 @@ import type { FileHandle } from "../core/filesystem.js";
 import type { OperationDiagnostics } from "./operations/types.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
 import { OwnerRoots, type HostSpawn } from "./process-broker/owner-roots.js";
+import {
+  lazyThreadParkReceiptHooks,
+  lazyThreadParkStagingHooks,
+  reportBrokerError,
+  subscribeVfsRuntimeHooks,
+} from "./process-broker/thread-park.js";
 
 import {
   NativeObservationOwner,
@@ -159,7 +164,7 @@ export class BrowserProcessBroker {
   private readonly neverConstructed = new WeakMap<object, number>();
   private readonly nativeLaunchReturns = new Map<number, () => void>();
   private readonly membership: GroupMembership;
-  private readonly stopTrackingConsumers: () => void;
+  private readonly stopTracking: () => void;
   private readonly accesses: ExecAccessBroker;
   private readonly forkPrecommit = new ForkPrecommitCache();
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -212,6 +217,7 @@ export class BrowserProcessBroker {
       forkPrecommit: this.forkPrecommit,
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
+      ...lazyThreadParkReceiptHooks(() => this.images.threadParks),
       handedOut: (transport) => this.images.handedOut(transport),
       allocateLifetime: (directory, pid) => this.images.allocateLifetime(directory, pid),
       releaseLifetime: (lifetime) => this.images.releaseLifetime(lifetime),
@@ -240,6 +246,7 @@ export class BrowserProcessBroker {
       this.pipes,
       this.descriptors,
       this.owners.execTtyHooks(() => this.images),
+      lazyThreadParkStagingHooks(() => this.images.threadParks),
     );
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
@@ -390,11 +397,17 @@ export class BrowserProcessBroker {
         report: (error) => this.report(error),
       },
     );
-    this.stopTrackingConsumers = options.table.onRemove((record) => {
-      this.releaseAcquiredProcess(record.pid);
-      this.membership.pendingAcquisition(record.observation);
-      this.membership.settleStopping();
-    });
+    this.stopTracking = subscribeVfsRuntimeHooks(
+      options.filesystem,
+      (vfsPid) => this.images.rootTransportForVfsPid(vfsPid),
+      () => this.rootDirectories.transports(),
+      () => this.owners.host.notifyVfsOwnerLost(),
+      options.table.onRemove((record) => {
+        this.releaseAcquiredProcess(record.pid);
+        this.membership.pendingAcquisition(record.observation);
+        this.membership.settleStopping();
+      }),
+    );
   }
   ready(): Promise<ProcessSupervisor> {
     return (this.activation ??= (this.options.activate?.() ?? import("../proc/index.js")).then(
@@ -826,6 +839,7 @@ export class BrowserProcessBroker {
   }
   /** Embedder code may now reach every live command root: their buffers keep their charges. */
   exposeCommandRoots(): void {
+    this.images.exposeAllThreadParks();
     for (const root of this.commands.roots()) this.images.exposeCommandRoot(root);
   }
   /**
@@ -1539,42 +1553,36 @@ export class BrowserProcessBroker {
     await settleNoWorkerFinalizers(this.noWorkerFinalizers, errors);
     this.membership.retrySeals();
     if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed");
-    this.clearDisposedState();
-  }
-  private clearDisposedState(): void {
-    const maps = [
-      this.rootDirectories,
-      this.commandLaunch,
-      this.commands,
-      this.terminalOutputs,
-      this.controllers,
-      this.capturedControllerRevocations,
-      this.retainedRootStops,
-      this.controllerNativeStops,
-      this.capturedControllerStops,
-      this.controllerNativeReturns,
-      this.quiescedControllers,
-      this.revokedControllers,
-      this.fences,
-      this.acquiredProcesses,
-      this.signals,
-      this.controllerStops,
-      this.launches,
-      this.pendingLaunches,
-    ];
-    clearDisposedBrokerState(maps, {
-      disposeForkPrecommit: () => this.forkPrecommit.dispose(),
-      closeWatches: () => this.membership.closeWatches(),
-      observationOwners: this.observationOwners.values(),
-      stopTracking: this.stopTrackingConsumers,
-    });
+    clearDisposedBrokerState(
+      [
+        this.rootDirectories,
+        this.commandLaunch,
+        this.commands,
+        this.terminalOutputs,
+        this.controllers,
+        this.capturedControllerRevocations,
+        this.retainedRootStops,
+        this.controllerNativeStops,
+        this.capturedControllerStops,
+        this.controllerNativeReturns,
+        this.quiescedControllers,
+        this.revokedControllers,
+        this.fences,
+        this.acquiredProcesses,
+        this.signals,
+        this.controllerStops,
+        this.launches,
+        this.pendingLaunches,
+      ],
+      {
+        disposeForkPrecommit: () => this.forkPrecommit.dispose(),
+        closeWatches: () => this.membership.closeWatches(),
+        observationOwners: this.observationOwners.values(),
+        stopTracking: this.stopTracking,
+      },
+    );
   }
   private report(error: unknown): void {
-    try {
-      if (this.options.onError) this.options.onError(error);
-      else reportWithCauses("runtime: process controller failed", error);
-    } catch {
-      /* Diagnostics must not interrupt consumer fencing or cleanup. */
-    }
+    reportBrokerError(this.options.onError, error);
   }
 }

@@ -2,10 +2,12 @@ import type { GroupMember, GroupMemberHooks } from "../../group/member.js";
 import { controlLoad, controlStore, controlWait, type ControlCells } from "../../proc/control.js";
 import {
   atomicsAdd,
+  atomicsCompareExchange,
   atomicsLoad,
   atomicsNotify,
   atomicsWait,
   Int32ArrayConstructor,
+  postPortMessage,
 } from "../../proc/intrinsics.ts";
 import { JOB_STOP_ACK_FUTEX, jobStopToken } from "../../proc/signals.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
@@ -16,6 +18,7 @@ interface JobStopState {
   jobStop?: ControlCells;
   jobStopAck?: ControlCells;
   directoryWake?: Int32Array;
+  parkWord?: Int32Array;
 }
 
 export interface JobStopController {
@@ -23,46 +26,60 @@ export interface JobStopController {
     jobStop: ControlCells | undefined,
     jobStopAck: ControlCells | undefined,
     directoryWake: Int32Array | undefined,
+    parkWord?: Int32Array,
   ): void;
   clear(): void;
+  isStopped(): boolean;
   parkWhileStopped(): void;
   /** Publishes futex sentinel and rechecks stop; returns false if a stop raced entry. */
   onFutexWaitEnter(): boolean;
   onFutexWaitExit(): void;
 }
 
-function ringDoorbell(doorbell: Int32Array | undefined): void {
+const DOORBELL_SEQ = 0;
+const DOORBELL_KICK_ARMED = 1;
+
+function ringDoorbell(doorbell: Int32Array | undefined, kickPort: MessagePort | undefined): void {
   if (!doorbell) return;
-  atomicsAdd(doorbell, 0, 1);
-  atomicsNotify(doorbell, 0);
+  atomicsAdd(doorbell, DOORBELL_SEQ, 1);
+  atomicsNotify(doorbell, DOORBELL_SEQ);
+  if (kickPort && atomicsCompareExchange(doorbell, DOORBELL_KICK_ARMED, 1, 0) === 1) {
+    try {
+      postPortMessage(kickPort, 0);
+    } catch {
+      /* Port closed during teardown; owner retirement rescans live lanes. */
+    }
+  }
 }
 
 function ackStopToken(
   jobStopAck: ControlCells,
   token: number,
   doorbell: Int32Array | undefined,
+  kickPort: MessagePort | undefined,
 ): void {
   if (controlLoad(jobStopAck, 0) === token) return;
   controlStore(jobStopAck, 0, token);
-  ringDoorbell(doorbell);
+  ringDoorbell(doorbell, kickPort);
 }
 
 function stepStopPark(
   jobStop: ControlCells,
   jobStopAck: ControlCells,
-  directoryWake: Int32Array | undefined,
+  waitWord: Int32Array | undefined,
   doorbell: Int32Array | undefined,
+  kickPort: MessagePort | undefined,
   checkFatal: () => void,
   word: number,
 ): number {
   const token = jobStopToken(word);
-  const wakeSeq = directoryWake ? atomicsLoad(directoryWake, 0) : 0;
-  ackStopToken(jobStopAck, token, doorbell);
+  const wakeSeq = waitWord ? atomicsLoad(waitWord, 0) : 0;
+  ackStopToken(jobStopAck, token, doorbell, kickPort);
   checkFatal();
   const latest = controlLoad(jobStop, 0);
   if (latest === 0 || latest !== word) return latest;
-  if (directoryWake) atomicsWait(directoryWake, 0, wakeSeq);
-  else controlWait(jobStop, 0, word, 10);
+  if (waitWord) atomicsWait(waitWord, 0, wakeSeq);
+  else controlWait(jobStop, 0, word);
   checkFatal();
   return controlLoad(jobStop, 0);
 }
@@ -70,15 +87,16 @@ function stepStopPark(
 function parkOneStopCycle(
   jobStop: ControlCells,
   jobStopAck: ControlCells,
-  directoryWake: Int32Array | undefined,
+  waitWord: Int32Array | undefined,
   doorbell: Int32Array | undefined,
+  kickPort: MessagePort | undefined,
   checkFatal: () => void,
 ): void {
   let word = controlLoad(jobStop, 0);
   if (word === 0) return;
   try {
     while (word !== 0) {
-      word = stepStopPark(jobStop, jobStopAck, directoryWake, doorbell, checkFatal, word);
+      word = stepStopPark(jobStop, jobStopAck, waitWord, doorbell, kickPort, checkFatal, word);
     }
   } finally {
     controlStore(jobStopAck, 0, 0);
@@ -89,30 +107,31 @@ export function createJobStopController(
   doorbellBuffer: SharedArrayBuffer | undefined,
   isStarted: () => boolean,
   checkFatal: () => void,
+  kickPort?: MessagePort,
 ): JobStopController {
   const doorbell = doorbellBuffer ? new Int32ArrayConstructor(doorbellBuffer) : undefined;
   const state: JobStopState = {};
   return {
-    bind(jobStop, jobStopAck, directoryWake) {
+    bind(jobStop, jobStopAck, directoryWake, parkWord) {
       state.jobStop = jobStop;
       state.jobStopAck = jobStopAck;
       state.directoryWake = directoryWake;
+      state.parkWord = parkWord;
     },
     clear() {
       state.jobStop = undefined;
       state.jobStopAck = undefined;
       state.directoryWake = undefined;
+      state.parkWord = undefined;
+    },
+    isStopped() {
+      return isStarted() && state.jobStop !== undefined && controlLoad(state.jobStop, 0) !== 0;
     },
     parkWhileStopped() {
       if (!isStarted() || !state.jobStop || !state.jobStopAck) return;
+      const waitWord = state.parkWord ?? state.directoryWake;
       while (controlLoad(state.jobStop, 0) !== 0) {
-        parkOneStopCycle(
-          state.jobStop,
-          state.jobStopAck,
-          state.directoryWake,
-          doorbell,
-          checkFatal,
-        );
+        parkOneStopCycle(state.jobStop, state.jobStopAck, waitWord, doorbell, kickPort, checkFatal);
         checkFatal();
       }
     },
@@ -132,13 +151,14 @@ export function createJobStopController(
 function spinSlice(perfNow: () => number, slice: number): void {
   const end = perfNow() + slice;
   while (perfNow() < end) {
-    /* worker-local spin */
+    /* worker-local spin when SharedArrayBuffer is unavailable */
   }
 }
 
-export function sliceWorkerSleep(
+/** Park once until `ms` elapses or `parkWord` is woken by a signal, stop, or exit. */
+export function parkWorkerSleep(
   ms: number,
-  sleepCell: Int32Array | null,
+  parkWord: Int32Array | null,
   perfNow: () => number,
   checkActive: () => void,
 ): void {
@@ -146,11 +166,12 @@ export function sliceWorkerSleep(
   if (ms <= 0) return;
   const deadline = perfNow() + ms;
   for (;;) {
+    const seq = parkWord ? atomicsLoad(parkWord, 0) : 0;
+    checkActive();
     const remaining = deadline - perfNow();
     if (remaining <= 0) break;
-    const slice = Math.min(remaining, 10);
-    if (sleepCell) atomicsWait(sleepCell, 0, 0, slice);
-    else spinSlice(perfNow, slice);
+    if (parkWord) atomicsWait(parkWord, 0, seq, remaining);
+    else spinSlice(perfNow, Math.min(remaining, 10));
     checkActive();
   }
 }

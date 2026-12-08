@@ -36,6 +36,8 @@ import {
   wakeParkWord,
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
+import type { TtyParkContext } from "../tty/controller.js";
+import type { OwnerLaneView } from "./lane.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
 
 type DirectoryProcess = ReturnType<typeof directoryState>;
@@ -824,4 +826,41 @@ function claimFatalForLogical(
     if (sibling.pid !== selfRow.pid) claimSiblingFatal(root, sibling, winner.code, fatalPids);
   }
   return fatalPids;
+}
+
+const EMPTY_TTY_REPLY = new Uint8Array(0);
+
+/** Wake `root.directory` and every registered image park word in `root` on TTY readiness change. */
+export function wakeRootTtyWaiters(root: OwnerRoot | undefined): void {
+  if (!root) return;
+  wakeDirectory(root.directory);
+  if (!root.imageParks) return;
+  for (const parks of root.imageParks.values()) {
+    for (const park of parks) wakeParkWord(park);
+  }
+}
+
+/** Build the per-request TTY park context that wakes both directory and per-thread park word. */
+export function createTtyParkContext(
+  image: OwnerImage,
+  lane: OwnerLaneView,
+  id: number,
+  isActive: () => boolean,
+  isFaulted: () => boolean,
+): TtyParkContext {
+  return {
+    onPark: () => {
+      lane.park(id);
+      wakeDirectory(image.handle.directory);
+      if (image.park) wakeParkWord(image.park);
+    },
+    isCancelled: () => isFaulted() || !isActive() || !lane.isParked(id),
+    tryClaim: () => !isFaulted() && isActive() && lane.claimParked(id),
+    complete: (result, payload) => {
+      if (isFaulted()) return;
+      lane.complete(id, result, payload ?? EMPTY_TTY_REPLY);
+      wakeDirectory(image.handle.directory);
+      if (image.park) wakeParkWord(image.park);
+    },
+  };
 }

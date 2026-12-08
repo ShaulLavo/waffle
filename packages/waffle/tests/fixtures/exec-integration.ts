@@ -60,24 +60,30 @@ interface LocalKernel {
  * page receipt claims the child's record, which its lane adopts when the child connects.
  * Teardown closes the dispatcher, as the kernel Worker's exit would.
  */
-function ownerSpawnKernel(kernel: LocalKernel) {
+function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localProcessFilesystem>) {
   const table = kernel.processTable;
   const lanes = localSpawnLanes(new SpawnHost(kernel), kernel.supervisor);
   return {
     openSpawnLane: lanes.openSpawnLane,
     fenceSpawnLane: lanes.fenceSpawnLane,
     releaseSpawnLane: lanes.releaseSpawnLane,
-    async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
+    async attachSpawned(
+      template: VfsIdentity,
+      child: SpawnedFilesystem,
+      park?: { readonly sab: SharedArrayBuffer; release(): void },
+    ): Promise<StagedSuccessor> {
       const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);
       const mode = child.cloned ? "adopt" : "create";
       table.claimSpawned(child.pid, mode, child.parentPid, child.parentCaller).pendingPort =
         undefined;
+      localFs.stagePark(identity.laneId, park);
       return {
         identity,
         kernelFds: [],
         publish: () => table.publishProcess(child.pid),
         rollback: async () => {
           revokeVfsIdentity(identity);
+          localFs.releasePark(identity.laneId);
           await table.exitProcess(child.pid);
         },
       };
@@ -253,7 +259,10 @@ export async function runExecIntegration(options: {
     // installed Node Worker host runs guests only.
     processOwnerWorker: inProcessOwner().source,
     // Page receipt claims each child's kernel record; its lane adopts it on first connect.
-    filesystem: Object.assign(localProcessFilesystem(kernel, ports), ownerSpawnKernel(kernel)),
+    filesystem: (() => {
+      const localFs = localProcessFilesystem(kernel, ports);
+      return Object.assign(localFs, ownerSpawnKernel(kernel, localFs));
+    })(),
     launch(context) {
       launching = `${context.pid}:${context.generation}`;
       events.push(`admitting:${launching}`);

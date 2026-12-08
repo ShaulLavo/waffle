@@ -153,6 +153,9 @@ export type RuntimeFilesystem = Omit<
   | "socketKernelBridge"
   | "onLastFdClosed"
   | "onLastRefDrop"
+  | "onWatchWake"
+  | "onOwnerLost"
+  | "pidForLane"
   | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
@@ -1111,26 +1114,31 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         processesPrivate: () => !processesHandedOut,
         hostIdentity,
         filesystem: {
-          connect: (identity, headroom, operations) =>
+          connect: (identity, headroom, operations, park) =>
             operations
-              ? filesystem.connectObserved(identity, headroom, operations)
-              : filesystem.connect(identity, headroom),
-          connectSibling: (identity, headroom) => filesystem.connectSibling(identity, headroom),
+              ? filesystem.connectObserved(identity, headroom, operations, park)
+              : filesystem.connect(identity, headroom, undefined, park),
+          connectSibling: (identity, headroom, park) =>
+            filesystem.connectSibling(identity, headroom, park),
           detachSibling: (sibling) => filesystem.detachSibling(sibling),
           revoke: (identity) => filesystem.revoke(identity),
           reap: (identity) => filesystem.reapProcess(identity),
           quiesce: (identity) => filesystem.quiesce(identity),
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
-          stageSuccessor: (source, keptFds, cwd, keptIncarnations) =>
-            filesystem.stageSuccessor(source, keptFds, cwd, keptIncarnations),
+          stageSuccessor: (source, keptFds, cwd, keptIncarnations, park) =>
+            filesystem.stageSuccessor(source, keptFds, cwd, keptIncarnations, park),
           initProcessCwd: (identity, cwd) => filesystem.initProcessCwd(identity, cwd),
           setTtyTable: (pid, buffer) => filesystem.setTtyTable(pid, buffer),
-          attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
-          exitSpawned: (pid) => filesystem.exitSpawned(pid),
+          attachSpawned: (template, child, park) => filesystem.attachSpawned(template, child, park),
+          exitSpawned: (pid, retiresChildContextKey) =>
+            filesystem.exitSpawned(pid, retiresChildContextKey),
           exposeProcess: (pid) => filesystem.exposeProcess(pid),
           openSpawnLane: (stopped) => filesystem.openSpawnLane(stopped),
           fenceSpawnLane: (laneId) => filesystem.fenceSpawnLane(laneId),
           releaseSpawnLane: (laneId) => filesystem.releaseSpawnLane(laneId),
+          onWatchWake: (listener) => filesystem.onWatchWake(listener),
+          onOwnerLost: (listener) => filesystem.onOwnerLost(listener),
+          pidForLane: (laneId) => filesystem.pidForLane(laneId),
         },
         identities,
         registry: activeRegistry,

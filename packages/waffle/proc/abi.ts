@@ -25,6 +25,18 @@ import {
   setHas,
   setAdd,
 } from "./intrinsics.ts";
+import {
+  registerPollWakes,
+  releasePollWakes,
+  sameWord,
+  selectPollWake,
+  sharedPollSource,
+  validWakeWord,
+  type PollSubscription,
+  type PollWakeContext,
+  type PollWakeRegistration,
+} from "./abi-poll.js";
+export type { PollSubscription, PollWakeRegistration };
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js";
 import { type ControlCells, controlLoad, controlWait } from "./control.js";
@@ -208,13 +220,17 @@ export interface ProcessABIOptions {
   ttyOpenPeer?(master: TtyEndpoint, flags: number): TtyEndpoint;
   /** One shared readiness sequence. Publishers increment and notify after publishing state. */
   wake?: Int32Array;
+  /** Per-thread park word woken by signals, sockets, VFS, TTY, and owner replies/loss. */
+  park?: Int32Array;
   /** Synchronous wait hook, primarily for embedders and deterministic tests. poll and blocking wait_job call it. */
   wait?(milliseconds: number, word: ControlCells, expected: number): void;
-  /** Fatal-only wait hook (never parks on job stop); used while waiting for committed exec replacement. */
+  /** Fatal-only wait hook (never parks on job stop); used while waiting for committed exec replacement or owner spawn. */
   waitFatal?(milliseconds: number, word: ControlCells, expected: number): void;
   now?(): number;
   /** Poll kind 7: a memory group FUTEX watch by id. Undefined for an unknown watch. */
   futexReady?(id: number): boolean | undefined;
+  /** Returns true when this image is job-stopped; used to cancel unclaimed spawns before parking. */
+  isJobStopped?(): boolean;
   /** Park while this logical process is job-stopped; never called while holding owner lanes. */
   parkIfStopped?(): void;
   /** A typed-thread member's row. Signal masks are per process and images that use them are
@@ -251,56 +267,6 @@ const pathDecode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const clock = performance.now.bind(performance);
 type Subscription = { kind: number; id: number; userdata: bigint };
 
-export type PollSubscription = Readonly<Pick<Subscription, "kind" | "id">>;
-
-export interface PollWakeRegistration {
-  readonly wake: Int32Array | undefined;
-  readonly covered: boolean;
-  dispose(): void;
-}
-
-interface CleanupResult {
-  readonly failed: boolean;
-  readonly error: unknown;
-}
-
-function invokeCleanup(cleanup: () => void): CleanupResult {
-  try {
-    cleanup();
-    return { failed: false, error: undefined };
-  } catch (error) {
-    return { failed: true, error };
-  }
-}
-
-function releasePollWakes(unregister: (() => void)[]): CleanupResult {
-  let failed = false;
-  let firstError: unknown;
-  for (let index = unregister.length - 1; index >= 0; index--) {
-    const result = invokeCleanup(unregister[index]!);
-    if (!result.failed || failed) continue;
-    failed = true;
-    firstError = result.error;
-  }
-  unregister.length = 0;
-  return { failed, error: firstError };
-}
-
-function sameWord(first: Int32Array | undefined, second: Int32Array): boolean {
-  return (
-    first !== undefined &&
-    typedArrayBuffer(first) === typedArrayBuffer(second) &&
-    typedArrayByteOffset(first) === typedArrayByteOffset(second) &&
-    typedArrayLength(first) === 1
-  );
-}
-
-function validWakeWord(word: Int32Array | undefined): Int32Array | undefined {
-  return word && isSharedArrayBuffer(typedArrayBuffer(word)) && typedArrayLength(word) === 1
-    ? word
-    : undefined;
-}
-
 /** Guest adapter for the runtime_proc WASM namespace. Only poll, blocking wait_job, and
  * bounded regular-file RPCs on direct-disabled backends wait. FileSystem supplies immediate
  * nonblocking I/O whenever direct shared-memory access is enabled; streams with potentially
@@ -319,6 +285,12 @@ export class ProcessABI {
       (!isSharedArrayBuffer(typedArrayBuffer(options.wake)) || typedArrayLength(options.wake) !== 1)
     ) {
       throw new TypeError("poll wake must be one shared int32");
+    }
+    if (
+      options.park &&
+      (!isSharedArrayBuffer(typedArrayBuffer(options.park)) || typedArrayLength(options.park) !== 1)
+    ) {
+      throw new TypeError("thread park must be one shared int32");
     }
     this.now = options.now ?? clock;
     this.signalView = options.signalView ?? {
@@ -723,34 +695,57 @@ export class ProcessABI {
       throw normalized;
     }
   }
-  /** The guest has nothing to unwind: a fatal signal withdraws or abandons the request. */
+  /** The guest has nothing to unwind: a fatal signal withdraws or abandons the request.
+   * On job stop, cancel only if unclaimed; if the owner already claimed the lane, finish waiting
+   * for the committed result and park only after observing it (I10). */
   private ownerSpawn(request: SpawnRequest): number {
     const service = this.options.service;
-    const wake = this.options.wake;
-    if (!wake) throw new ProcessError(ProcessErrno.NOTSUP, "owner spawn requires a process wake");
+    const waitWord = this.options.park ?? this.options.wake;
+    if (!waitWord)
+      throw new ProcessError(ProcessErrno.NOTSUP, "owner spawn requires a process wake");
     const unregister = service.registerRevocation?.(this.options.pid, () => {
-      atomicsAdd(wake, 0, 1);
-      atomicsNotify(wake, 0);
+      atomicsAdd(waitWord, 0, 1);
+      atomicsNotify(waitWord, 0);
     });
     try {
-      const ticket = service.requestSpawn!(this.options.pid, request);
-      try {
-        return this.waitSpawn(ticket, wake);
-      } catch (error) {
-        if (error instanceof ExecutionUnwind) ticket.cancel();
-        throw error;
+      for (;;) {
+        const outcome = this.runOwnerSpawnAttempt(request, waitWord);
+        if (outcome === "retry") continue;
+        this.afterJobControlAction();
+        return outcome;
       }
     } finally {
       unregister?.();
     }
   }
-  private waitSpawn(ticket: OwnerSpawnTicket, wake: Int32Array): number {
+  private runOwnerSpawnAttempt(request: SpawnRequest, waitWord: Int32Array): number | "retry" {
+    this.checkFatal();
+    this.afterJobControlAction();
+    const ticket = this.options.service.requestSpawn!(this.options.pid, request);
+    try {
+      return this.waitSpawn(ticket, waitWord);
+    } catch (error) {
+      if (error instanceof ExecutionUnwind) ticket.cancel();
+      throw error;
+    }
+  }
+  private tryCancelStoppedSpawn(ticket: OwnerSpawnTicket): number | "retry" | "claimed" {
+    if (ticket.cancel()) return "retry";
+    return ticket.poll() ?? "claimed";
+  }
+  private waitSpawn(ticket: OwnerSpawnTicket, wake: Int32Array): number | "retry" {
+    let claimed = false;
+    const spawnWait = this.options.waitFatal ?? this.options.wait;
     for (;;) {
       const sequence = controlLoad(wake, 0);
       this.checkFatal();
       const result = ticket.poll();
       if (result !== undefined) return result;
-      if (this.options.wait) this.options.wait(Infinity, wake, sequence);
+      const stopAction =
+        !claimed && this.options.isJobStopped?.() ? this.tryCancelStoppedSpawn(ticket) : undefined;
+      if (stopAction !== undefined && stopAction !== "claimed") return stopAction;
+      if (stopAction === "claimed") claimed = true;
+      if (spawnWait) spawnWait(Infinity, wake, sequence);
       else controlWait(wake, 0, sequence);
     }
   }
@@ -1043,6 +1038,9 @@ export class ProcessABI {
     const release = wake
       ? this.options.service.registerJobWake?.(this.options.pid, job, wake)
       : undefined;
+    const covered =
+      wake !== undefined && (sameWord(this.options.service.wake, wake) || release !== undefined);
+    const waitMs = covered ? Infinity : 10;
     try {
       for (;;) {
         this.checkFatal();
@@ -1057,8 +1055,8 @@ export class ProcessABI {
         this.checkFatal();
         if (flags === 1) return -ProcessErrno.AGAIN;
         if (this.pending()) return -27; // EINTR; no signal consumed.
-        if (this.options.wait) this.options.wait(10, word, sequence);
-        else controlWait(word, 0, sequence, 10);
+        if (this.options.wait) this.options.wait(waitMs, word, sequence);
+        else controlWait(word, 0, sequence, waitMs);
       }
     } finally {
       release?.();
@@ -1286,6 +1284,18 @@ export class ProcessABI {
     if (kind === 9) return Boolean(this.options.service.childContinued);
     return true;
   }
+  private pollWakeContext(): PollWakeContext {
+    return {
+      pid: this.options.pid,
+      service: this.options.service,
+      fs: this.options.fs,
+      descriptors: this.options.descriptors,
+      wake: this.options.wake,
+      park: this.options.park,
+      pollRight: POLL,
+      descriptor: (fd, rights) => this.descriptor(fd, rights),
+    };
+  }
   registerPoll(
     subscriptions: readonly PollSubscription[],
     ownership: "local" | "shared" = "local",
@@ -1296,15 +1306,12 @@ export class ProcessABI {
       if (!Number.isInteger(subscription.id) || subscription.id < 0 || subscription.id > 0xffffffff)
         throw new ProcessError(ProcessErrno.INVAL, "invalid poll subscription id");
     }
-    if (ownership === "shared") return this.sharedPollRegistration(subscriptions);
+    const ctx = this.pollWakeContext();
+    if (ownership === "shared") return this.sharedPollRegistration(ctx, subscriptions);
     const unregister: (() => void)[] = [];
     let disposed = false;
     try {
-      const covered = this.registerPollWakes(
-        subscriptions.map((subscription) => ({ ...subscription, userdata: 0n })),
-        this.options.wake,
-        unregister,
-      );
+      const covered = registerPollWakes(ctx, subscriptions, this.options.wake, unregister);
       return {
         wake: this.options.wake,
         covered,
@@ -1321,22 +1328,16 @@ export class ProcessABI {
     }
   }
 
-  private sharedPollRegistration(subscriptions: readonly PollSubscription[]): PollWakeRegistration {
+  private sharedPollRegistration(
+    ctx: PollWakeContext,
+    subscriptions: readonly PollSubscription[],
+  ): PollWakeRegistration {
     const wake = this.options.wake;
     let covered = !!wake && sameWord(this.options.service.wake, wake);
     for (let index = 0; index < subscriptions.length; index++) {
-      if (!this.sharedPollSource(subscriptions[index]!, wake)) covered = false;
+      if (!sharedPollSource(ctx, subscriptions[index]!, wake)) covered = false;
     }
     return { wake, covered, dispose() {} };
-  }
-  private sharedPollSource(sub: PollSubscription, wake: Int32Array | undefined): boolean {
-    if (!wake || sub.kind === 3 || sub.kind === 6) return false;
-    // A wake that hits a watch increments the group's process directory word.
-    if (sub.kind === 2 || sub.kind === 4 || sub.kind === 7 || sub.kind === 8 || sub.kind === 9)
-      return sameWord(this.options.service.wake, wake);
-    const stream = this.descriptor(sub.id, POLL).resource;
-    if (stream.kind === "file" || stream.kind === "directory") return false;
-    return sameWord(stream.notification, wake);
   }
   private readiness(sub: Subscription, timeout: number): Readiness | null {
     if (sub.kind === 8 || sub.kind === 9) return this.childStateReadiness(sub);
@@ -1394,56 +1395,6 @@ export class ProcessABI {
       arrayAppend(this.pollWatch.unregister, () => resource.unwatchReadiness!());
     }
     return resource.readiness();
-  }
-  private registerPollWake(
-    sub: PollSubscription,
-    wake: Int32Array,
-    directory: boolean,
-    unregister: (() => void)[],
-    resources: Set<Stream>,
-    notified: Set<Stream>,
-  ): boolean {
-    if (sub.kind === 2 || sub.kind === 7 || sub.kind === 8 || sub.kind === 9) return directory;
-    if (sub.kind === 3) return false;
-    if (sub.kind === 4 || sub.kind === 6) {
-      // Early directory startup failures can publish before the cleanup fence wakes this word.
-      if (directory) return sub.kind === 4;
-      const release =
-        sub.kind === 4
-          ? this.options.service.registerJobWake?.(this.options.pid, sub.id, wake)
-          : this.options.service.registerChildStartWake?.(this.options.pid, sub.id, wake);
-      if (!release) return false;
-      arrayAppend(unregister, release);
-      return true;
-    }
-    const resource = this.descriptor(sub.id, POLL).resource;
-    if (resource.kind === "file" || resource.kind === "directory") return false;
-    if (setHas(notified, resource)) return true;
-    if (setHas(resources, resource)) return false;
-    setAdd(resources, resource);
-    const stream: NonblockingStream = resource;
-    const shared = sameWord(stream.notification, wake);
-    const release = stream.registerWake?.(wake);
-    if (release) arrayAppend(unregister, release);
-    if (!shared && !release) return false;
-    setAdd(notified, resource);
-    return true;
-  }
-  private registerPollWakes(
-    subscriptions: readonly PollSubscription[],
-    wake: Int32Array | undefined,
-    unregister: (() => void)[],
-  ): boolean {
-    if (!wake) return false;
-    const directory = sameWord(this.options.service.wake, wake);
-    let fullyNotified = directory;
-    const resources = new SetConstructor<Stream>();
-    const notified = new SetConstructor<Stream>();
-    for (const sub of subscriptions) {
-      const covered = this.registerPollWake(sub, wake, directory, unregister, resources, notified);
-      if (!covered) fullyNotified = false;
-    }
-    return fullyNotified;
   }
   private pollFilesystemWait(sub: Subscription): "pending" | "file" | "none" {
     if (sub.kind === 3) return this.options.service.filesystemReady ? "none" : "pending";
@@ -1521,14 +1472,17 @@ export class ProcessABI {
     this.checkFatal();
     if (this.pending()) return 0;
     const unregister: (() => void)[] = [];
+    const armWatchKicks: (() => void)[] = [];
     const prevWatch = this.pollWatch;
     this.pollWatch = { seen: new SetConstructor<Stream>(), unregister };
-    const wake = this.options.wake;
+    const ctx = this.pollWakeContext();
+    const wake = selectPollWake(ctx, subscriptions);
     const fsWord = validWakeWord((this.options.fs as NonblockingFileSystem).signal);
     try {
-      const fullyNotified = this.registerPollWakes(subscriptions, wake, unregister);
+      const fullyNotified = registerPollWakes(ctx, subscriptions, wake, unregister, armWatchKicks);
       const deadline = timeout === -1 ? Infinity : this.now() + timeout;
       for (;;) {
+        for (let i = 0; i < armWatchKicks.length; i++) armWatchKicks[i]!();
         // Observe sequence before state; publication racing scan makes Atomics.wait return immediately.
         const word = wake ?? this.signalView.physicalInterrupt;
         const sequence = controlLoad(word, 0);

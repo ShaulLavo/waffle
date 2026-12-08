@@ -96,6 +96,8 @@ export interface TtyControllerHost {
   allocateTransferId?(): number;
   /** Live caller lookup for rechecking session/pgid/liveness when a parked waiter resumes. */
   resolveCaller?(imageKey: number): TtyCaller | undefined;
+  /** Called whenever any TTY slot publishes a readiness change, waking root directory/park words. */
+  onSlotNotify?(): void;
   /** Optional initial endpoint ID / slot generation seed for deterministic boundary tests. */
   readonly initialEndpointId?: number;
   readonly initialGeneration?: number;
@@ -276,7 +278,7 @@ export class TtyController {
   private nextTransferId = 1;
 
   constructor(tableBuffer: SharedArrayBuffer, host: TtyControllerHost = DEFAULT_HOST) {
-    this.writer = new TtyTableWriter(tableBuffer);
+    this.writer = new TtyTableWriter(tableBuffer, host.onSlotNotify);
     this.host = host;
     if (host.initialEndpointId !== undefined) this.nextEndpointId = host.initialEndpointId;
     if (host.initialGeneration !== undefined) {

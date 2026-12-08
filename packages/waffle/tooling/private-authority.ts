@@ -204,6 +204,7 @@ export const enforcedModules = [
   "group/protocol.ts",
   "link/dylink.ts",
   "proc/abi.ts",
+  "proc/abi-poll.ts",
   "proc/owner/spawn-action-parse.ts",
   "proc/supervisor/access.ts",
   "proc/admission.ts",

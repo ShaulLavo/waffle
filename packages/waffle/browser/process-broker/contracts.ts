@@ -59,12 +59,22 @@ export interface SpawnedFilesystem {
   /** Initial working directory to apply in the kernel unless already set by staged actions. */
   readonly cwd?: string;
 }
+/** Per-Worker 4-byte park word hold shared with the VFS kernel Worker for wakeups and I13 release. */
+export interface ParkKernelHold {
+  readonly sab: SharedArrayBuffer;
+  /** Kernel proved it no longer maps `sab` (refusal, detach, process exit, or proven kernel stop). */
+  release(): void;
+  /** `sab` reached an embedder-controlled Worker or exposed handle; keep charge until receipt. */
+  expose(): void;
+}
 /** The process owner's authority lane on the filesystem kernel. */
 export interface SpawnLane {
   readonly laneId: number;
   readonly sab: SharedArrayBuffer;
   /** The kernel epoch the lane serves; a cleared epoch word means the kernel is lost. */
   readonly ownerEpoch: number;
+  /** Coalesced request/reply kick port paired with the kernel's authority lane attachment. */
+  readonly port: MessagePort;
 }
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
@@ -78,6 +88,7 @@ export interface ProcessFilesystem {
     keptFds: readonly number[],
     cwd?: string,
     keptIncarnations?: readonly number[],
+    park?: ParkKernelHold,
   ): Promise<StagedSuccessor>;
   /**
    * Initialize an adopted root process's kernel working directory before its guest runs.
@@ -94,7 +105,11 @@ export interface ProcessFilesystem {
    * Page receipt: attach a spawned child's lane. A rejection has exited the pid, or rejects
    * with `RollbackError` when that exit failed.
    */
-  attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
+  attachSpawned?(
+    template: FilesystemIdentity,
+    child: SpawnedFilesystem,
+    park?: ParkKernelHold,
+  ): Promise<StagedSuccessor>;
   /** Exit a spawned pid that never attached (retiring any linked fork child context idempotently). */
   exitSpawned?(pid: number, retiresChildContextKey?: bigint): Promise<void>;
   /**
@@ -116,12 +131,23 @@ export interface ProcessFilesystem {
   fenceSpawnLane?(laneId: number): Promise<boolean>;
   /** The process owner can no longer map the authority lane. */
   releaseSpawnLane?(laneId: number): void;
+  /** Subscribe to mixed-poll watch-wake notifications for guest lanes. */
+  onWatchWake?(listener: (laneId: number) => void): () => void;
+  /** Subscribe to Page-side VFS owner loss notifications (fired after `OWNER_LOST` is published). */
+  onOwnerLost?(listener: () => void): () => void;
+  /** Resolve the VFS pid owning an attached guest lane id, if still live. */
+  pidForLane?(laneId: number): number | undefined;
   connect(
     identity: FilesystemIdentity,
     headroom?: Headroom | null,
     operations?: OperationBinding,
+    park?: ParkKernelHold,
   ): FilesystemConnection;
-  connectSibling?(identity: FilesystemIdentity, headroom?: Headroom | null): FilesystemConnection;
+  connectSibling?(
+    identity: FilesystemIdentity,
+    headroom?: Headroom | null,
+    park?: ParkKernelHold,
+  ): FilesystemConnection;
   detachSibling?(sibling: FilesystemIdentity): void;
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void | Promise<void>;
@@ -243,6 +269,7 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
     | "controlGrant"
     | "network"
     | "socketLane"
+    | "parkLane"
     | "graphics"
   >;
   /** Join a memory group. Admission is reserved before the Worker is constructed. */

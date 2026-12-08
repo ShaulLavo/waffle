@@ -11,6 +11,7 @@ import {
   isSharedArrayBuffer,
   numberIsInteger,
   objectFreeze,
+  postPortMessage,
   sharedArrayBufferByteLength,
   typedArrayBuffer,
   Uint8ArrayConstructor,
@@ -47,8 +48,10 @@ export const OWNER_FIXED_FRAME_BYTES = 24;
 /** The encoded-body limit: the wasi-sysroot `ARG_MAX` of 131,072 bytes. */
 export const OWNER_BODY_MAX_BYTES = 131_072;
 export const OWNER_BODY_INITIAL_BYTES = 8_192;
-/** The owner's doorbell: one 32-bit sequence every image bumps after it publishes. */
-export const OWNER_DOORBELL_BYTES = 4;
+/** The owner's doorbell: word 0 is the 32-bit publish sequence; word 1 is `KICK_ARMED` (0 | 1). */
+export const OWNER_DOORBELL_BYTES = 8;
+export const OWNER_DOORBELL_SEQ = 0;
+export const OWNER_DOORBELL_KICK_ARMED = 1;
 
 const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4, PARKED: 5 });
 
@@ -104,10 +107,17 @@ function checkedDoorbell(doorbell: SharedArrayBuffer): Int32Array {
   return new Int32ArrayConstructor(doorbell);
 }
 
-/** Bump the owner's sequence and wake it, once per publication. */
-function ringOwnerDoorbell(doorbell: Int32Array): void {
-  atomicsAdd(doorbell, 0, 1);
-  atomicsNotify(doorbell, 0);
+/** Bump the owner's sequence and wake it, once per publication, with a coalesced port kick. */
+function ringOwnerDoorbell(doorbell: Int32Array, kickPort?: MessagePort): void {
+  atomicsAdd(doorbell, OWNER_DOORBELL_SEQ, 1);
+  atomicsNotify(doorbell, OWNER_DOORBELL_SEQ);
+  if (kickPort && atomicsCompareExchange(doorbell, OWNER_DOORBELL_KICK_ARMED, 1, 0) === 1) {
+    try {
+      postPortMessage(kickPort, 0);
+    } catch {
+      /* Port closed during image teardown; ProcessOwner retirement rescans live lanes. */
+    }
+  }
 }
 
 /**
@@ -125,6 +135,7 @@ export class OwnerRequestLane {
   constructor(
     readonly area: OwnerRequestArea,
     doorbell: SharedArrayBuffer,
+    private readonly kickPort?: MessagePort,
   ) {
     checkedArea(area);
     this.state = new BigInt64ArrayConstructor(area.lane, 0, 1);
@@ -165,7 +176,7 @@ export class OwnerRequestLane {
     }
     atomicsStore(this.words, RESULT, 0);
     atomicsStore(this.state, 0, packed(id, OwnerLanePhase.PENDING));
-    ringOwnerDoorbell(this.doorbell);
+    ringOwnerDoorbell(this.doorbell, this.kickPort);
     return id;
   }
   /**
@@ -183,7 +194,7 @@ export class OwnerRequestLane {
     const id = this.nextId;
     atomicsStore(this.words, RESULT, 0);
     atomicsStore(this.state, 0, packed(id, OwnerLanePhase.PENDING));
-    ringOwnerDoorbell(this.doorbell);
+    ringOwnerDoorbell(this.doorbell, this.kickPort);
     return id;
   }
   /** Throws unless `FORK_RESERVE` can publish and still leave `OWNER_MAX_REQUEST_ID` free. */
@@ -252,7 +263,7 @@ export class OwnerRequestLane {
     const parked = packed(id, OwnerLanePhase.PARKED);
     if (atomicsCompareExchange(this.state, 0, parked, cancelled) !== parked) return false;
     // Wake the owner doorbell so the cancelled parked waiter is pruned/tracked immediately.
-    ringOwnerDoorbell(this.doorbell);
+    ringOwnerDoorbell(this.doorbell, this.kickPort);
     return true;
   }
 }

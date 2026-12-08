@@ -236,6 +236,9 @@ export class VfsKernelWorkerHost {
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
       useWaitAsyncDoorbell: true,
+      onWatchWake: (laneId) => {
+        if (!this.disposed) this.emitEvent?.({ type: "watch-wake", laneId });
+      },
     });
     this.spawns = new SpawnHost({
       supervisor: this.supervisor,
@@ -400,6 +403,7 @@ export class VfsKernelWorkerHost {
             caller,
             generation: req.generation,
             ...(req.slotTable ? { slotTable: req.slotTable } : {}),
+            ...(req.park ? { park: req.park } : {}),
           };
           const attached = await this.dispatcher.attachLaneSettled(view, req.doorbellPort, opts);
           const undo = attached ? () => this.dispatcher.detachLaneSettled(req.laneId) : undefined;

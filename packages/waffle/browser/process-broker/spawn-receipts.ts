@@ -2,6 +2,7 @@ import {
   directoryState,
   isCollectedProcess,
   releaseDirectoryStampUnit,
+  wakeDirectory,
   type DirectoryHandle,
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
@@ -38,6 +39,7 @@ import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../pro
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
+import type { ThreadParkHold } from "./thread-park.js";
 
 export interface SpawnReceiptsHost {
   readonly filesystem: ProcessFilesystem;
@@ -99,6 +101,12 @@ export interface SpawnReceiptsHost {
   evictPreparedReservation?(sourceImage: number, reservationPid: number): void;
   /** Undo a refused child's attach: its lane returns once no admitted transport serves it. */
   rollback(pid: number, staged: StagedSuccessor): Promise<void>;
+  /** Allocate a per-Worker 4-byte park hold before pre-attaching a spawned VFS lane. */
+  allocateThreadPark?(pid: number): ThreadParkHold;
+  /** Bind a staged park hold to the pre-attached VFS lane id. */
+  stageThreadPark?(laneId: number, hold: ThreadParkHold): void;
+  /** Forget a staged park hold when admission closes before launch claims it. */
+  forgetStagedThreadPark?(laneId: number): void;
   /** True once `transportFor` handed `transport` out of the page. */
   handedOut(transport: WorkerProcessTransport): boolean;
   report(error: unknown): void;
@@ -464,6 +472,7 @@ export class SpawnReceipts {
         undefined,
         describeStartError(ticketError),
       );
+      wakeDirectory(payload.transport.directory);
       finalOutcome = readOutcome(state.signals.outcome) ?? startFailure(ticketError);
     } catch (error) {
       const cleanupErrors = this.cleanupNoLifetimeResources(entry);
@@ -772,17 +781,31 @@ export class SpawnReceipts {
       }
       throw closed;
     }
-    const staged = await filesystem.attachSpawned(template, {
-      pid: payload.vfsPid,
-      cloned: payload.cloned,
-      parentPid: payload.parentVfsPid,
-      parentCaller: payload.parentCaller,
-      ...(payload.retiresChildContextKey !== undefined
-        ? { retiresChildContextKey: payload.retiresChildContextKey }
-        : {}),
-      ...(payload.cwdStaged ? {} : { cwd: transport.cwd }),
-    });
+    const park = this.host.allocateThreadPark?.(payload.transport.pid);
+    let staged: StagedSuccessor;
+    try {
+      staged = await filesystem.attachSpawned(
+        template,
+        {
+          pid: payload.vfsPid,
+          cloned: payload.cloned,
+          parentPid: payload.parentVfsPid,
+          parentCaller: payload.parentCaller,
+          ...(payload.retiresChildContextKey !== undefined
+            ? { retiresChildContextKey: payload.retiresChildContextKey }
+            : {}),
+          ...(payload.cwdStaged ? {} : { cwd: transport.cwd }),
+        },
+        park?.vfsHold(),
+      );
+    } catch (error) {
+      park?.settleGuest(true);
+      throw error;
+    }
+    if (park) this.host.stageThreadPark?.(staged.identity.laneId, park);
     if (this.host.open()) return staged;
+    this.host.forgetStagedThreadPark?.(staged.identity.laneId);
+    park?.settleGuest(true);
     await staged.rollback().catch((cleanup: unknown) => {
       throw new RollbackError(closed, cleanup);
     });

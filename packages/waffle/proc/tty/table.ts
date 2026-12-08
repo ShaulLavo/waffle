@@ -403,9 +403,11 @@ function checkedSlot(slot: number): number {
 export class TtyTableWriter {
   readonly buffer: SharedArrayBuffer;
   private readonly words: Int32Array;
-  constructor(buffer: SharedArrayBuffer) {
+  private readonly onSlotNotify: (() => void) | undefined;
+  constructor(buffer: SharedArrayBuffer, onSlotNotify?: () => void) {
     this.words = checkedTtyTable(buffer);
     this.buffer = buffer;
+    this.onSlotNotify = onSlotNotify;
   }
   publish(slot: number, state: TtySlotPublish): void {
     const base = checkedSlot(slot) * SLOT_WORDS;
@@ -442,6 +444,7 @@ export class TtyTableWriter {
     atomicsStore(this.words, base + W_SEQ, (seq + 2) | 0);
 
     const slotChanged = prevGen !== (state.generation | 0) || prevState !== nextState;
+    let notified = false;
     if (
       slotChanged ||
       prevMasterBits !== nextMasterBits ||
@@ -450,11 +453,14 @@ export class TtyTableWriter {
     ) {
       atomicsAdd(this.words, base + W_MASTER_NOTIFY, 1);
       atomicsNotify(this.words, base + W_MASTER_NOTIFY);
+      notified = true;
     }
     if (slotChanged || prevSlaveBits !== nextSlaveBits || prevSlaveNbytes !== slaveNbytes) {
       atomicsAdd(this.words, base + W_SLAVE_NOTIFY, 1);
       atomicsNotify(this.words, base + W_SLAVE_NOTIFY);
+      notified = true;
     }
+    if (notified) this.onSlotNotify?.();
   }
   notifySlot(slot: number): void {
     const base = checkedSlot(slot) * SLOT_WORDS;
@@ -462,6 +468,7 @@ export class TtyTableWriter {
     atomicsNotify(this.words, base + W_MASTER_NOTIFY);
     atomicsAdd(this.words, base + W_SLAVE_NOTIFY, 1);
     atomicsNotify(this.words, base + W_SLAVE_NOTIFY);
+    this.onSlotNotify?.();
   }
 }
 

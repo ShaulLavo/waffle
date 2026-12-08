@@ -233,7 +233,7 @@ describe("private process authority builtin boundary", () => {
       const transport = processAPI.createWorkerProcessTransport({ capacity: 4 });
       const posted = [];
       const area = laneAPI.allocateOwnerRequestArea();
-      const doorbell = new SharedArrayBuffer(4);
+      const doorbell = new SharedArrayBuffer(8);
       const unavailable = () => { throw Error('unexpected descriptor transfer'); };
       const client = new processAPI.WorkerProcessClient({
         transport,

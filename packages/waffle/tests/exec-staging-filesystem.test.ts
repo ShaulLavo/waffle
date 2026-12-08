@@ -169,16 +169,18 @@ async function fixture(
       return owner;
     },
     filesystem: {
-      connect: (identity, headroom) => fs.connect(identity, headroom),
-      connectSibling: (identity, headroom) => fs.connectSibling(identity, headroom),
+      connect: (identity, headroom, operations, park) =>
+        fs.connect(identity, headroom, operations, park),
+      connectSibling: (identity, headroom, park) => fs.connectSibling(identity, headroom, park),
       detachSibling: (sibling) => fs.detachSibling(sibling),
       revoke: (identity) => fs.revoke(identity),
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
       releaseLanes: (identity, unmapped) => fs.releaseLanes(identity, unmapped),
-      stageSuccessor: (source, keptFds, cwd) => fs.stageSuccessor(source, keptFds, cwd),
+      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park) =>
+        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park),
       initProcessCwd: (identity, cwd) => fs.initProcessCwd(identity, cwd),
-      attachSpawned: (template, child) => fs.attachSpawned(template, child),
+      attachSpawned: (template, child, park) => fs.attachSpawned(template, child, park),
       exitSpawned: (pid) => fs.exitSpawned(pid),
       exposeProcess: (pid) => fs.exposeProcess(pid),
       openSpawnLane: (stopped) => fs.openSpawnLane(stopped),
@@ -671,9 +673,9 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
-  // Exactly one more successor lane + slot table fits the budget.
+  // Exactly one more successor lane + slot table + 4-byte park word fits the budget.
   const available = reservations.snapshot().availableBytes!;
-  const successorBytes = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES;
+  const successorBytes = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES + 4;
   const filler = reservations.buffer("control", {
     kind: "fixed-buffer",
     length: bytes(available - successorBytes),
@@ -1576,9 +1578,9 @@ test("a lane attached after a refused spawn's transport was served stays charged
   // The child's attach waits while the page refuses its admission and publishes the transport.
   const held = Promise.withResolvers<void>();
   const attach = f.fs.attachSpawned.bind(f.fs);
-  f.fs.attachSpawned = async (template, child) => {
+  f.fs.attachSpawned = async (template, child, park) => {
     await held.promise;
-    return attach(template, child);
+    return attach(template, child, park);
   };
   const commands = Reflect.get(f.broker, "commands") as {
     checkAdmission(transport: WorkerProcessTransport): void;

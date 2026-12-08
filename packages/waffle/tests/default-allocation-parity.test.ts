@@ -145,10 +145,12 @@ function withOwnerRequestAreas(expected: string[]) {
   const body = { initial: 8192, maximum: 131072, growable: true };
   return expected
     .concat(
-      made("connection", { initial: 4, maximum: 4, growable: false }),
+      made("connection", { initial: 8, maximum: 8, growable: false }),
       made("connection", body),
       made("group", body),
       made("guest", body),
+      made("group", { initial: 4, maximum: 4, growable: false }),
+      made("guest", { initial: 4, maximum: 4, growable: false }),
     )
     .sort();
 }

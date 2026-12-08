@@ -34,6 +34,7 @@ import {
   KernelSocketTable,
   SOCKET_RECEIVE_WINDOW,
   type BacklogWaitOutcome,
+  type ConnectAttempt,
   type ConnectResult,
   type KernelSocketAddr,
 } from "./endpoints.js";
@@ -289,7 +290,9 @@ export class KernelSocketRouter {
       slotTable: new Int32Array(options.slotTable),
       port: options.port,
       words: new Int32Array(options.lane, 0, NET_LANE_HEADER_BYTES / 4),
-      park: new Int32Array(options.lane, NET_WORD_PARK * 4, 1),
+      park: options.park
+        ? new Int32Array(options.park, 0, 1)
+        : new Int32Array(options.lane, NET_WORD_PARK * 4, 1),
       pollNotify: new Int32Array(options.lane, NET_WORD_POLL_NOTIFY * 4, 1),
       payload: new Uint8Array(options.lane, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES),
       connect: options.connect,
@@ -820,40 +823,45 @@ export class KernelSocketRouter {
     if (result.kind === "error") return doneReply(result.errno);
     if (result.kind !== "pending") return doneReply(EAGAIN);
     if (nonBlock) return doneReply(EINPROGRESS);
-    return this.waitConnectComplete(lane, control, endpoint);
+    return this.waitConnectComplete(lane, control, endpoint, result.attempt);
   }
 
   private async waitConnectComplete(
     lane: AttachedLane,
     control: ActiveOpControl,
     endpoint: KernelSocketEndpoint,
+    attempt: ConnectAttempt,
   ): Promise<ReplySpec> {
-    while (endpoint.state === "connecting") {
+    while (attempt.outcome.kind === "pending") {
       if (endpoint.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) {
         endpoint.abortPendingConnect();
-        return doneReply(ECANCELED);
+        break;
       }
       if (isOpCancelled(lane, control)) {
         endpoint.abortPendingConnect();
-        return restartReply(true);
+        break;
       }
       const reason = await this.waitEndpointChange(lane, control, endpoint, 0);
-      if (reason === "detached") {
+      if (attempt.outcome.kind !== "pending") break;
+      if (reason === "detached" || reason === "cancelled") {
         endpoint.abortPendingConnect();
-        return doneReply(ECANCELED);
-      }
-      if (reason === "cancelled") {
-        endpoint.abortPendingConnect();
-        return restartReply(true);
+        break;
       }
     }
-    if (endpoint.fdsClosed) return doneReply(EBADF);
-    if (endpoint.state === "connected") return doneReply(0);
-    if (this.disposed || lane.detached) return doneReply(ECANCELED);
-    if (isOpCancelled(lane, control)) return restartReply(true);
-    const err = endpoint.takeSoError();
-    return doneReply(err || ECONNREFUSED);
+    switch (attempt.outcome.kind) {
+      case "connected":
+        return doneReply(0);
+      case "failed":
+        endpoint.takeSoError();
+        return doneReply(attempt.outcome.errno);
+      case "retired":
+        return doneReply(EBADF);
+      case "cancelled":
+      case "pending":
+        if (this.disposed || lane.detached) return doneReply(ECANCELED);
+        return restartReply(true);
+    }
   }
 
   private async connectUnix(

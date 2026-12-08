@@ -27,14 +27,17 @@ import {
   WORD_ARG2_LO,
   WORD_AUX_LEN,
   WORD_CANCEL,
+  WORD_DOORBELL_SEQ,
   WORD_DOORBELL_STATE,
   WORD_ERRNO,
   WORD_FLAGS,
   WORD_FRAME_LEN,
   WORD_GUEST_FRAME_SEQ,
+  WORD_KICK_ARMED,
   WORD_OPCODE,
   WORD_OWNER_EPOCH,
   WORD_REPLY_INCARNATION,
+  WORD_REPLY_KICK_ARMED,
   WORD_REQUEST_INCARNATION,
   WORD_RES_HI,
   WORD_RES_LO,
@@ -43,11 +46,14 @@ import {
 } from "../../vfs/transport/lane-layout.js";
 import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import {
+  atomicsAdd,
   atomicsCompareExchange,
   atomicsLoad,
   atomicsNotify,
   atomicsStore,
+  closePort,
   Int32ArrayConstructor,
+  postPortMessage,
   PromiseConstructor,
   Uint8ArrayConstructor,
 } from "../intrinsics.js";
@@ -149,12 +155,18 @@ export class LaneKernel {
     sab: SharedArrayBuffer,
     private readonly epoch: number,
     private readonly barrier?: (step: KernelLaneStep) => Promise<void> | void,
-    /** The owner's shared backstop. Tests slow it past their hang cap, so no outcome needs it. */
-    private readonly tick = new WakeTick(REPLY_RECHECK_MS),
+    /** The owner's shared backstop. Tests pass `null` to prove progress without it. */
+    private readonly tick: WakeTick | null = new WakeTick(REPLY_RECHECK_MS),
+    private readonly port?: MessagePort,
   ) {
     this.ctrl = new Int32ArrayConstructor(sab);
     this.payloadBytes = new Uint8ArrayConstructor(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES);
     this.sequence = new SequenceWait(this.ctrl, WORD_WAIT_SEQ);
+    if (this.port) {
+      this.port.onmessage = () => {
+        this.wakeReply?.();
+      };
+    }
   }
 
   spawnFds(
@@ -324,6 +336,13 @@ export class LaneKernel {
     return this.stop;
   }
 
+  /** Page observed VFS owner loss; wake any parked authority reply without waiting for backstop. */
+  notifyOwnerLost(): void {
+    this.lost = true;
+    this.sequence?.disarm();
+    this.wakeReply?.();
+  }
+
   /**
    * The page stopped the kernel Worker: every record is gone, so held exits resolve. Resolves once
    * every call has settled: each sees the loss at its next check and drops its view of the lane.
@@ -333,6 +352,10 @@ export class LaneKernel {
     // A call parked on the reply rechecks now, sees the loss and lets its view go.
     this.sequence?.disarm();
     this.wakeReply?.();
+    if (this.port) {
+      this.port.onmessage = null;
+      closePort(this.port);
+    }
     this.ctrl = undefined;
     this.payloadBytes = undefined;
     this.sequence = undefined;
@@ -372,6 +395,7 @@ export class LaneKernel {
     if (atomicsCompareExchange(ctrl, WORD_STATE, state, LaneState.REQUEST_READY) !== state)
       return { kind: "lost", published: false };
     if (this.isLost()) return { kind: "lost", published: true };
+    atomicsAdd(ctrl, WORD_DOORBELL_SEQ, 1);
     if (
       atomicsCompareExchange(
         ctrl,
@@ -379,8 +403,12 @@ export class LaneKernel {
         DoorbellState.IDLE,
         DoorbellState.SCHEDULED,
       ) === DoorbellState.IDLE
-    )
+    ) {
       atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
+    }
+    if (this.port && atomicsCompareExchange(ctrl, WORD_KICK_ARMED, 1, 0) === 1) {
+      postPortMessage(this.port, 0);
+    }
     return this.reply(ctrl, payloadBytes, inc, request.readReply);
   }
 
@@ -427,25 +455,36 @@ export class LaneKernel {
       await this.barrier?.("waiting");
       const sequence = this.sequence;
       if (!sequence) return { kind: "lost", published: true };
-      await this.waitReply(sequence, seq);
+      await this.waitReply(ctrl, sequence, seq);
     }
   }
 
-  private waitReply(sequence: SequenceWait, seq: number): Promise<void> {
-    const unwatch = sequence.watch(seq, () => finish());
-    if (!unwatch) return PromiseConstructor.resolve();
+  private waitReply(ctrl: Int32Array, sequence: SequenceWait, seq: number): Promise<void> {
     const waiter = PromiseConstructor.withResolvers<void>();
     let settled = false;
-    const untick = this.tick.subscribe(() => finish());
+    const cleanups: (() => void)[] = [];
     const finish = () => {
       if (settled) return;
       settled = true;
       if (this.wakeReply === finish) this.wakeReply = undefined;
-      unwatch();
-      untick();
+      atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, 0);
+      for (let i = 0; i < cleanups.length; i++) cleanups[i]!();
       waiter.resolve();
     };
     this.wakeReply = finish;
+    atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, 1);
+    if (this.isLost() || atomicsLoad(ctrl, WORD_WAIT_SEQ) !== seq) {
+      finish();
+      return waiter.promise;
+    }
+    const watchCancel = sequence.watch(seq, finish);
+    if (!watchCancel) {
+      finish();
+      return waiter.promise;
+    }
+    cleanups.push(watchCancel);
+    const tickCancel = this.tick?.subscribe(finish);
+    if (tickCancel) cleanups.push(tickCancel);
     return waiter.promise;
   }
 }

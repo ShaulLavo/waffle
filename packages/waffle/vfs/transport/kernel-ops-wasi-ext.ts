@@ -44,6 +44,8 @@ interface GuestWatchSub {
   readonly group: DrainGroup;
   closed: boolean;
   overflowed: boolean;
+  /** Callback invoked when a watch commits or closes, waking park words and mixed-poll bridges. */
+  readonly onNotify?: (ctrl: Int32Array) => void;
   /** A kernel-side end has been returned to the guest at least once. */
   endReported: boolean;
 }
@@ -81,6 +83,8 @@ export class WasiExtRegistry {
   private readonly groupsByLane = new WeakMap<Int32Array, Map<number, DrainGroup>>();
   private nextWatchId = 1;
   private closed = false;
+
+  constructor(private readonly onWatchNotify?: (ctrl: Int32Array) => void) {}
 
   /**
    * Register a watch on the node behind `fd`. Registration that loses a race with the process's
@@ -128,6 +132,7 @@ export class WasiExtRegistry {
       closed: false,
       overflowed: false,
       endReported: false,
+      ...(this.onWatchNotify ? { onNotify: this.onWatchNotify } : {}),
     };
     this.watches.set(id, sub);
     void pumpWatch(sub, batches);
@@ -149,6 +154,7 @@ export class WasiExtRegistry {
     ) as TakenWatchBatch;
     if (watchPending(sub)) {
       wakeWatchWaiters(sub.ctrl);
+      sub.onNotify?.(sub.ctrl);
       return batch;
     }
     sub.ready.delete(sub);
@@ -255,6 +261,7 @@ async function pumpWatch(sub: GuestWatchSub, batches: AsyncIterable<WatchBatch>)
 function markWatchReady(sub: GuestWatchSub): void {
   sub.ready.add(sub);
   wakeWatchWaiters(sub.ctrl);
+  sub.onNotify?.(sub.ctrl);
 }
 
 /** The guest has something to read: events, an overflow, or a kernel-side end not yet reported. */

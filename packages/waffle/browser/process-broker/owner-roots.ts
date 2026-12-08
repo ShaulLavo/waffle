@@ -34,6 +34,7 @@ import {
 import type { OwnerRequestArea } from "../../proc/owner/lane.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js";
+import type { ThreadParkHold } from "./thread-park.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import {
   ProcessOwnerHost,
@@ -70,6 +71,10 @@ export interface OwnerRootsHost {
   readonly forkPrecommit?: ForkPrecommitCache;
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
   rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
+  /** Allocate/stage/forget per-Worker 4-byte park holds across pre-attached spawned VFS lanes. */
+  allocateThreadPark?(pid: number): ThreadParkHold;
+  stageThreadPark?(laneId: number, hold: ThreadParkHold): void;
+  forgetStagedThreadPark?(laneId: number): void;
   /** See `SpawnReceiptsHost.handedOut`. */
   handedOut(transport: WorkerProcessTransport): boolean;
   /** Page-side 16-byte lifetime SAB allocation & charge tracking. */
@@ -184,6 +189,18 @@ export class OwnerRoots {
         this.ttyTransferRoots.delete(transferId);
       },
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
+      ...(broker.allocateThreadPark
+        ? { allocateThreadPark: (pid: number) => broker.allocateThreadPark!(pid) }
+        : {}),
+      ...(broker.stageThreadPark
+        ? {
+            stageThreadPark: (laneId: number, hold: ThreadParkHold) =>
+              broker.stageThreadPark!(laneId, hold),
+          }
+        : {}),
+      ...(broker.forgetStagedThreadPark
+        ? { forgetStagedThreadPark: (laneId: number) => broker.forgetStagedThreadPark!(laneId) }
+        : {}),
       handedOut: (transport) => broker.handedOut(transport),
       consumePreparedExecutable: (sourceImage, id, pid) =>
         broker.forkPrecommit?.consume(sourceImage, id, pid),

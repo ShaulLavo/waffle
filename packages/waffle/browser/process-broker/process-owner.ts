@@ -41,6 +41,8 @@ export interface ProcessOwnerChannel {
   readonly fault: SharedArrayBuffer;
   /** The image's end of its attachment port: launch attachments and pipe notices. */
   readonly attachments: MessagePort;
+  /** The image's end of its coalesced doorbell kick port (`OWNER_DOORBELL_KICK_ARMED`). */
+  readonly kick?: MessagePort;
 }
 
 export interface OwnerSignalResult {
@@ -258,6 +260,8 @@ export class ProcessOwnerHost {
   private readonly lanes = new Map<number, OwnerLaneView>();
   /** The producer ends of page-held images' attachment ports, closed with their image. */
   private readonly pageAttachmentPorts = new Map<number, MessagePort>();
+  /** The producer ends of page-held images' doorbell kick ports, closed with their image. */
+  private readonly pageKickPorts = new Map<number, MessagePort>();
   /** What each page-held image's attachment port sent, for the ledger to alias on receipt. */
   private readonly pageSent = new Map<number, PageSent>();
   /** Every guest image's attachment join; see AttachmentJoins. */
@@ -464,6 +468,11 @@ export class ProcessOwnerHost {
     this.postQuietly({ type: "tty-session-leader-exit", root, sessionId });
   }
 
+  /** Notify the process owner Worker that VFS owner loss occurred, waking parked authority replies. */
+  notifyVfsOwnerLost(): void {
+    this.postQuietly({ type: "vfs-owner-lost" });
+  }
+
   /** Notify the owner that a process exited so its controlling-terminal mapping is cleared. */
   notifyTtyProcessExit(root: number, logicalPid: number): void {
     this.postQuietly({ type: "tty-process-exit", root, logicalPid });
@@ -585,6 +594,7 @@ export class ProcessOwnerHost {
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const attachments = new MessageChannelConstructor();
+    const kickChannel = new MessageChannelConstructor();
     if (holder === "guest") {
       const state = workerProcessState(transport);
       this.guestLanes.set(key, { area, guest: "running" });
@@ -607,14 +617,16 @@ export class ProcessOwnerHost {
           lane: area.lane,
           body: area.body,
           ...(extra?.parkLane ? { parkLane: extra.parkLane } : {}),
+          kickPort: kickChannel.port1,
         },
-        [],
+        [kickChannel.port1],
         this.launchBackings.get(transport),
       );
       // A command image starts the owner with its first host spawn.
       if (holder !== "command") this.start();
     } catch (error) {
       attachments.port2.close();
+      kickChannel.port2.close();
       this.commandAreas.delete(key);
       if (holder !== "guest") this.guestLanes.set(key, { area, guest: "unmapped" });
       this.imageStopped(key, true);
@@ -625,11 +637,15 @@ export class ProcessOwnerHost {
       throw error;
     }
     if (extra?.onSettled) this.imageSettledHooks.set(key, extra.onSettled);
-    // Only page-held images (`embedder` and `command`) keep their attachment port on the page;
-    // a launched guest transfers `port2` to its Worker and is never patched here.
-    if (holder !== "guest" && this.joins.has(key))
+    // Only page-held images (`embedder` and `command`) keep their attachment & kick ports on the page;
+    // a launched guest transfers both ports to its Worker and is never patched here.
+    if (holder !== "guest" && this.joins.has(key)) {
       this.trackPageAttachmentPort(key, attachments.port2);
-    else if (holder !== "guest") attachments.port2.close();
+      this.pageKickPorts.set(key, kickChannel.port2);
+    } else if (holder !== "guest") {
+      attachments.port2.close();
+      kickChannel.port2.close();
+    }
     if (holder === "command") this.liveCommands.add(key);
     return {
       key,
@@ -639,6 +655,7 @@ export class ProcessOwnerHost {
         doorbell: this.doorbell,
         fault: this.fault,
         attachments: attachments.port2,
+        kick: kickChannel.port2,
       },
     };
   }
@@ -797,6 +814,11 @@ export class ProcessOwnerHost {
     for (const each of keys) {
       this.pageAttachmentPorts.get(each)?.close();
       this.pageAttachmentPorts.delete(each);
+    }
+    const kickKeys = key === undefined ? Array.from(this.pageKickPorts.keys()) : [key];
+    for (const each of kickKeys) {
+      this.pageKickPorts.get(each)?.close();
+      this.pageKickPorts.delete(each);
     }
   }
 
@@ -1264,7 +1286,9 @@ export class ProcessOwnerHost {
     this.kernelLane = lane.laneId;
     this.ownerBackings.set(KERNEL_LANE, { buffers: [lane.sab] });
     opening.done = true;
-    this.send(worker, { type: "kernel", lane: lane.sab, epoch: lane.ownerEpoch }, []);
+    this.send(worker, { type: "kernel", lane: lane.sab, epoch: lane.ownerEpoch, port: lane.port }, [
+      lane.port,
+    ]);
     if (opening.stopped) this.kernelStopped();
     // A stop proof that could not be sent faulted the owner: register nothing more.
     if (this.faulted) throw this.faulted;
@@ -1491,19 +1515,26 @@ export class ProcessOwnerHost {
     if (this.faulted || this.disposed) return;
     this.faulted = error;
     const directories = new Set<SharedArrayBuffer>();
+    const parks = new Set<SharedArrayBuffer>();
     for (const held of this.ownerBackings.values()) {
       if (!("registration" in held)) continue;
       const { registration } = held;
       if (registration.type === "root" || registration.type === "image")
         directories.add(registration.directory);
+      if (registration.type === "image" && registration.parkLane) parks.add(registration.parkLane);
     }
     this.dropQueued();
     this.tryStopWorker();
     // Step 1 of the receipt fence: no join may hold a receipt, a port or a SAB past the fault.
     this.releaseJoins(error);
     Atomics.store(new Int32Array(this.fault), 0, 1);
-    // Every guest waiting on a lane rechecks the fault word now.
+    // Every guest waiting on a lane or per-Worker park word rechecks the fault word now.
     for (const directory of directories) wakeDirectory(directory);
+    for (const park of parks) {
+      const view = new Int32Array(park, 0, 1);
+      Atomics.add(view, 0, 1);
+      Atomics.notify(view, 0);
+    }
     // Fail every internal owner request at once, before any teardown can join a command or handle.
     this.rejectHostWaiters(error);
     this.rejectInternalRequests(error);

@@ -1,3 +1,5 @@
+import { postPortMessage } from "../../proc/intrinsics/host.js";
+
 /**
  * Fixed 68 KiB (4 KiB control + 64 KiB payload) SAB lane layout (Spec Section 10.1).
  * Frozen post-Phase 0: includes one 32-bit atomic `namespaceEpoch` word inside the existing
@@ -59,6 +61,14 @@ export const WORD_WATCH_CELLS_BASE = 28;
 const WORD_WATCH_SEQ = 31;
 /** Guest-published hazard-pointer pin word holding the active direct-plane `slotDescId` (`0` = unpinned). */
 export const WORD_PIN_DESC_ID = 32;
+/** Monotonic guest/authority publish sequence bumped on every request, cancel, and frame. */
+export const WORD_DOORBELL_SEQ = 33;
+/** Kernel-armed kick flag (`0` = draining/idle, `1` = armed `waitAsync` wants a coalesced port kick). */
+export const WORD_KICK_ARMED = 34;
+/** Async client reply kick flag (`0` = active, `1` = async waiter wants a coalesced port reply kick). */
+export const WORD_REPLY_KICK_ARMED = 35;
+/** Mixed-poll VFS watch kick flag (`1` = guest wants a coalesced Page `watch-wake` -> `directory.wake`). */
+export const WORD_WATCH_KICK_ARMED = 36;
 
 export const LaneState = {
   IDLE: 0,
@@ -336,15 +346,30 @@ export function loadU64(ctrl: Int32Array, loWord: number, hiWord: number): bigin
 }
 
 /** Notify waiters on a lane after publishing all reply words and payload bytes. */
-export function wakeLaneWaiters(ctrl: Int32Array): void {
+export function wakeLaneWaiters(ctrl: Int32Array, park?: Int32Array, port?: MessagePort): void {
   Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
   Atomics.notify(ctrl, WORD_WAIT_SEQ);
+  if (park) {
+    Atomics.add(park, 0, 1);
+    Atomics.notify(park, 0);
+  }
+  if (port && Atomics.compareExchange(ctrl, WORD_REPLY_KICK_ARMED, 1, 0) === 1) {
+    try {
+      postPortMessage(port, 0);
+    } catch {
+      /* Port closed during lane teardown. */
+    }
+  }
 }
 
 /** Notify watch/notification waiters observing the lane's watch cell sequence word. */
-export function wakeWatchWaiters(ctrl: Int32Array): void {
+export function wakeWatchWaiters(ctrl: Int32Array, park?: Int32Array): void {
   Atomics.add(ctrl, WORD_WATCH_SEQ, 1);
   Atomics.notify(ctrl, WORD_WATCH_SEQ);
+  if (park) {
+    Atomics.add(park, 0, 1);
+    Atomics.notify(park, 0);
+  }
 }
 
 /** Advance a non-zero signed Int32 attachment generation, wrapping past reserved 0. */

@@ -28,6 +28,7 @@ import {
   captureNetworkPort,
   captureOperations,
   createWorkerTtyDeviceOpener,
+  createWorkerWasi,
   detachTerminalListeners,
   disposeKernelSockets,
   installProcessImports,
@@ -62,14 +63,13 @@ import {
 } from "../core/control/errno.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced } from "../proc/exec.js";
-import { directoryState, isCollectedProcess } from "../proc/directory.js";
+import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js";
 import {
   attachGroupMember,
   createJobStopController,
   entryMemory,
   instantiateGuestModule,
   noGroup,
-  sliceWorkerSleep,
   writeWorkerFile,
   type GroupAttachment,
 } from "./worker/job-stop.js";
@@ -101,7 +101,6 @@ import {
   closeDiscardedStdio,
   disposeProcessDescriptors,
   hostOutputWriter,
-  initialPreopens,
   initialStdio,
   ownedStreams,
   type PosixTeardownMode,
@@ -161,6 +160,7 @@ async function prepareGraphics(
   );
 }
 import {
+  closePort,
   Int32ArrayConstructor,
   SharedArrayBufferConstructor,
   typedArrayLength,
@@ -194,6 +194,8 @@ export interface RuntimeWorkerRequest {
   network?: Preview1NetworkConnection;
   /** Kernel POSIX socket lane (68 KiB SAB + MessagePort); present only when sockets are used. */
   socketLane?: SocketLaneConnection;
+  /** Per-thread 4-byte park word woken by signals, sockets, VFS, TTY, and owner loss. */
+  parkLane?: SharedArrayBuffer;
   graphics?: GraphicsConnection;
   /** Supplied by the owning page or broker, never read from guest env. */
   hostIdentity?: RuntimeHostIdentity | null;
@@ -325,12 +327,6 @@ function workerCompletionMessage(
 export type RuntimeWorkerState = ReturnType<typeof workerProcessState>;
 function logicalProcessIdentity(state: RuntimeWorkerState | null) {
   return state?.processIdentity ?? null;
-}
-function wasiProcessPid(
-  state: RuntimeWorkerState | null,
-  identity: RuntimeProcessIdentity | null,
-): number | undefined {
-  return logicalProcessIdentity(state)?.pid ?? identity?.pid;
 }
 
 export interface WorkerSetupContext<R extends RuntimeWorkerRequest = RuntimeWorkerRequest> {
@@ -567,6 +563,10 @@ function requestProcessObserver<R extends RuntimeWorkerRequest>(
   return captureProcessObserver(observation);
 }
 
+function closeOptionalPort(port: MessagePort | undefined): void {
+  if (port) closePort(port);
+}
+
 /** Instantiate one process using explicit capabilities; never creates a page runtime. */
 export function bootstrap<R extends RuntimeWorkerRequest>(
   req: R,
@@ -637,7 +637,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   const lifetimeReady = startWorkerLifetime(req.lifetime, postToHost);
   let started = false;
   const recording = operations ? await captureOperations(operations) : undefined;
-  const fs = new FilesystemClient(req.filesystem);
+  const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined;
+  const fs = new FilesystemClient(req.filesystem, threadPark);
   const { cancellation, notifications, startupCancelled, cancelStartup } = startupControl(
     req.notifications,
     fs,
@@ -650,7 +651,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let forkController: WorkerForkController | undefined;
   let processSignalExit: typeof import("../proc/abi.js").ProcessSignalExit | undefined;
   let discardedStdio: Stream[] = [];
-  const sleepCell = createSleepCell(host);
+  const sleepCell = threadPark ?? createSleepCell(host);
   const isolated = sleepCell !== null;
   const sleepMode: SleepMode = sleepCell ? "atomics" : "busy-wait";
   // A delayed physical Worker can start after its process incarnation was collected.
@@ -672,7 +673,13 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     if (winner) throw new WasiExit(waitStatus(winner));
     if (retired) throw new WasiExit(1);
   };
-  const jobStop = createJobStopController(req.processOwner?.doorbell, () => started, checkFatal);
+  const jobStop = createJobStopController(
+    req.processOwner?.doorbell,
+    () => started,
+    checkFatal,
+    req.processOwner?.kick,
+  );
+  const isJobStopped = () => jobStop.isStopped();
   const parkWhileJobStopped = () => jobStop.parkWhileStopped();
   const detachCollectedProcess = (error: unknown): void => {
     if (!isCollectedProcess(error)) throw error;
@@ -703,7 +710,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const selected = observedOutcome();
     if (selected) return selected;
     try {
-      if (outcome) return (localOutcome = claimOutcome(outcome, result, undefined, diagnostic));
+      if (outcome) {
+        localOutcome = claimOutcome(outcome, result, undefined, diagnostic);
+        if (req.runtimeProcess) wakeDirectory(req.runtimeProcess.directory);
+        return localOutcome;
+      }
     } catch (error) {
       detachCollectedProcess(error);
     }
@@ -866,6 +877,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       graphics ? graphics.dispose(settled?.kind === "signaled") : releaseGraphicsPort(),
     );
     attempt(releaseNetworkPort);
+    attempt(() => closeOptionalPort(req.processOwner?.kick));
     const filesystemReleased = attempt(() => fs.dispose());
     return { descriptorsReleased, filesystemReleased };
   };
@@ -1087,6 +1099,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         runtimeState.signals.jobStop,
         runtimeState.signals.jobStopAck,
         runtimeState.wake,
+        threadPark,
       );
     }
     return { runtimeState, interrupt };
@@ -1310,42 +1323,33 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const hostCallFd = executor.hostCallFd;
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd);
     const netImports: Record<string, (...args: number[]) => number> = {};
-    wasi = new Wasi({
-      pid: wasiProcessPid(runtimeState, identity),
-      hostCallFd,
-      args: req.args,
+    wasi = createWorkerWasi({
+      req,
       env,
       fs,
-      preopens: initialPreopens(req.runtimeProcess),
-      reservedFds,
       stdio,
-      stdout: (data) => {
-        output("stdout", data);
-      },
-      stderr: (data) => {
-        output("stderr", data);
-      },
-      diagnostic: (data) => {
-        post("stderr", data);
-      },
-      sleep: (ms) => sliceWorkerSleep(ms, sleepCell, perfNow, checkActive),
+      output,
+      post,
+      sleepCell,
+      perfNow,
       checkActive,
-      guardImport: () => forkController?.assertNotLanding(),
+      checkFatal,
+      isJobStopped,
+      parkWhileJobStopped,
+      threadPark,
+      runtimeState,
+      identity,
+      hostCallFd,
+      reservedFds,
       interrupt,
-      interruptPending: workerSignalProbe(signalView, executor),
-      wait: (word, expected, ms) => {
-        checkActive();
-        controlWait(word, 0, expected, ms);
-        checkActive();
-      },
-      namespaces: {
-        ...namespaces,
-        ...groupMember.namespaces,
-        ...graphics?.imports,
-        runtime_net: netImports,
-        runtime_proc: processImports,
-      },
-      trace: req.trace ? (line) => console.debug(`[wasi] ${line}`) : undefined,
+      signalView,
+      executor,
+      forkController,
+      namespaces,
+      groupMember,
+      graphics,
+      netImports,
+      processImports,
     });
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
@@ -1355,6 +1359,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       hostCallFd,
       getMemory: () => boundMemory,
       checkActive,
+      checkFatal,
+      isJobStopped,
+      parkIfJobStopped: parkWhileJobStopped,
+      park: threadPark,
       guardImport: () => forkController?.assertNotLanding(),
       interruptPending: workerSignalProbe(signalView, executor),
       isThreadMember,
@@ -1392,6 +1400,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           postMessage: (message) => postToHost(message),
           checkActive,
           checkIoActive,
+          park: threadPark,
           parkIfStopped: parkWhileJobStopped,
           onExecCommit: (handoff) => {
             execHandoff = handoff;
@@ -1401,8 +1410,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           },
           ttyTransport: () => runtimeProcess!.ttyTransport(),
           importSocket: socketImporter(kernelSockets),
-          ...(req.processOwner ? { processOwner: req.processOwner } : {}),
-          ...(signalView ? { signalView } : {}),
+          processOwner: req.processOwner,
+          signalView,
         },
         {
           WorkerPipeHost,
@@ -1441,9 +1450,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         processIdentity: runtimeProcess.processIdentity,
         service: runtimeProcess,
         signals: runtimeProcess.signals,
-        ...(signalView ? { signalView } : {}),
+        signalView,
         wake: runtimeProcess.wake,
+        park: threadPark,
         futexReady: groupMember.watchReady,
+        isJobStopped,
         parkIfStopped: parkWhileJobStopped,
         threadMember: isThreadMember,
         createPipe: () => runtimeProcess!.createPipe(),

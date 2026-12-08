@@ -48,12 +48,14 @@ import {
   VfsOpcode,
   WORD_ATTACH_GENERATION,
   WORD_CANCEL,
+  WORD_DOORBELL_SEQ,
   WORD_DOORBELL_STATE,
   WORD_ERRNO,
   WORD_FRAME_EOF,
   WORD_FRAME_LEN,
   WORD_FRAME_SEQ,
   WORD_GUEST_FRAME_SEQ,
+  WORD_KICK_ARMED,
   WORD_NAMESPACE_EPOCH,
   WORD_OWNER_EPOCH,
   WORD_PIN_DESC_ID,
@@ -64,11 +66,13 @@ import {
   WORD_RES_HI,
   WORD_RES_LO,
   WORD_STATE,
+  WORD_WATCH_KICK_ARMED,
   compareAttachGeneration,
   maxAttachGeneration,
   nextAttachGeneration,
   storeI64,
   wakeLaneWaiters,
+  wakeWatchWaiters,
   type LaneView,
 } from "./lane-layout.js";
 import type { LaneSupervisor } from "./supervisor.js";
@@ -80,6 +84,10 @@ export interface KernelDispatcherOptions {
   readonly pinRegistry?: PinWordRegistry;
   /** Use Atomics.waitAsync on WORD_DOORBELL_STATE for low-latency Worker wakeups (with MessagePort fallback). */
   readonly useWaitAsyncDoorbell?: boolean;
+  /** Backstop recheck interval for waitAsync doorbells; `null` disables the timer for tests. */
+  readonly doorbellRecheckMs?: number | null;
+  /** Called when a watch fires on a lane with `WORD_WATCH_KICK_ARMED` set (mixed-poll wake bridge). */
+  readonly onWatchWake?: (laneId: number) => void;
 }
 
 export interface AttachLaneOptions {
@@ -89,6 +97,8 @@ export interface AttachLaneOptions {
   readonly generation?: number | undefined;
   /** Context shared descriptor slot table to attach and hydrate before acknowledging attach. */
   readonly slotTable?: SharedArrayBuffer | undefined;
+  /** Per-Worker 4-byte park word woken on replies, frames, watches, and owner loss. */
+  readonly park?: SharedArrayBuffer | undefined;
 }
 
 /** No process record has this pid, so a process exit never retires an authority lane. */
@@ -126,9 +136,11 @@ export class VfsKernelDispatcher {
   private readonly unsubTerminate: () => void;
   private readonly unsubLaneRelease: () => void;
   private readonly unsubProcessExit: () => void;
-  private readonly wasiExt = new WasiExtRegistry();
+  private readonly wasiExt: WasiExtRegistry;
   private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly useWaitAsyncDoorbell: boolean;
+  private readonly doorbellRecheckMs: number | null;
+  private readonly onWatchWake: ((laneId: number) => void) | undefined;
   private closed = false;
   private terminated = false;
   private admissionSealed = false;
@@ -139,6 +151,10 @@ export class VfsKernelDispatcher {
     options: KernelDispatcherOptions = {},
   ) {
     this.pinRegistry = options.pinRegistry;
+    this.onWatchWake = options.onWatchWake;
+    this.doorbellRecheckMs =
+      options.doorbellRecheckMs === undefined ? DOORBELL_RECHECK_MS : options.doorbellRecheckMs;
+    this.wasiExt = new WasiExtRegistry((ctrl) => this.handleWatchNotify(ctrl));
     this.processTable =
       options.processTable ??
       new KernelProcessTable(
@@ -245,6 +261,7 @@ export class VfsKernelDispatcher {
               pending?.attachGeneration ?? 0,
             ),
           );
+    const park = options.park ? new Int32Array(options.park) : undefined;
     const state = idleLane(
       view,
       port,
@@ -253,6 +270,7 @@ export class VfsKernelDispatcher {
       proc.incarnation,
       proc.contextKey,
       attachGeneration,
+      park,
     );
     const retiring = this.retiring.get(view.laneId);
     if (!retiring) {
@@ -317,9 +335,16 @@ export class VfsKernelDispatcher {
       };
     }
     let needsDrain = Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY;
-    if (!needsDrain && this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) {
-      // A retired waiter or concurrent ring left the doorbell non-IDLE; drain it once.
-      needsDrain = true;
+    if (!needsDrain) {
+      if (state.port) Atomics.store(ctrl, WORD_KICK_ARMED, 1);
+      if (Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
+        Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+        needsDrain = true;
+      } else if (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) {
+        // A retired waiter or concurrent ring left the doorbell non-IDLE; drain it once.
+        Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+        needsDrain = true;
+      }
     }
     if (
       state.attachGeneration !== 0 &&
@@ -327,23 +352,30 @@ export class VfsKernelDispatcher {
         0
     ) {
       Atomics.store(ctrl, WORD_ATTACH_GENERATION, state.attachGeneration);
-      wakeLaneWaiters(ctrl);
+      wakeLaneWaiters(ctrl, state.park, state.port);
     }
     if (needsDrain) queueMicrotask(() => this.onDoorbell(state));
   }
 
   /**
    * Attach the process owner's authority lane. It is bound to no process and registers no
-   * thread cancel; the page owns its lifecycle. It may make only the two requests `serve`
-   * answers, and it is woken only through its waitAsync doorbell.
+   * thread cancel; the page owns its lifecycle. It may make only the authority requests `serve`
+   * answers, woken via its waitAsync doorbell and coalesced port kick.
    */
-  attachAuthorityLane(view: LaneView, serve: AuthorityServer): void {
+  attachAuthorityLane(view: LaneView, serve: AuthorityServer, port?: MessagePort): void {
     if (this.closed || this.terminated || this.supervisor.isTerminated) {
       throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
     }
-    if (!atomicsWaitAsync) throw new VfsErrnoError(Errno.ENOTSUP, "Atomics.waitAsync is missing");
-    const state = idleLane(view, undefined, serve, AUTHORITY_PID, -1n, 0n);
+    if (!atomicsWaitAsync && !port) {
+      throw new VfsErrnoError(Errno.ENOTSUP, "Atomics.waitAsync is missing");
+    }
+    const state = idleLane(view, port, serve, AUTHORITY_PID, -1n, 0n);
     this.attached.set(view.laneId, state);
+    if (port) {
+      port.onmessage = () => {
+        this.onDoorbell(state);
+      };
+    }
     this.startDoorbell(state);
   }
 
@@ -442,14 +474,40 @@ export class VfsKernelDispatcher {
    * drains instead, as a re-arm does.
    */
   private startDoorbell(state: AttachedLaneState): void {
-    const published = Atomics.load(state.view.ctrl, WORD_STATE) === LaneState.REQUEST_READY;
+    const ctrl = state.view.ctrl;
+    if (state.port) Atomics.store(ctrl, WORD_KICK_ARMED, 1);
+    const published = Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY;
     if (published || (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state))) {
+      Atomics.store(ctrl, WORD_KICK_ARMED, 0);
       queueMicrotask(() => this.onDoorbell(state));
     }
   }
 
   private waitsAsync(state: AttachedLaneState): boolean {
-    return state.authority !== undefined || this.useWaitAsyncDoorbell;
+    return (
+      atomicsWaitAsync !== undefined && (state.authority !== undefined || this.useWaitAsyncDoorbell)
+    );
+  }
+
+  private handleWatchNotify(ctrl: Int32Array): void {
+    let matched: AttachedLaneState | undefined;
+    for (const candidate of this.attached.values()) {
+      if (candidate.view.ctrl === ctrl) {
+        matched = candidate;
+        break;
+      }
+    }
+    if (matched?.park) {
+      Atomics.add(matched.park, 0, 1);
+      Atomics.notify(matched.park, 0);
+    }
+    if (
+      matched &&
+      this.onWatchWake &&
+      Atomics.compareExchange(ctrl, WORD_WATCH_KICK_ARMED, 1, 0) === 1
+    ) {
+      this.onWatchWake(matched.view.laneId);
+    }
   }
 
   /** Detach a single lane, retiring its port and waking any blocked guest waiter. */
@@ -538,7 +596,7 @@ export class VfsKernelDispatcher {
   private async handleOwnerTermination(): Promise<void> {
     if (this.terminated) return;
     this.terminated = true;
-    this.retireAllLanes(false);
+    this.retireAllLanes(true);
     await this.wasiExt.closeAll().catch(() => {});
     await this.processTable.exitAll();
     await Promise.allSettled(Array.from(this.inFlightPromises));
@@ -607,21 +665,25 @@ export class VfsKernelDispatcher {
     state.unsubCancel?.();
     state.unsubCancel = undefined;
     interruptRequest(state);
-    if (state.port) {
-      state.port.onmessage = null;
-      state.port.close();
-    }
     const ctrl = state.view.ctrl;
+    Atomics.store(ctrl, WORD_KICK_ARMED, 0);
     if (state.waitAsyncArmed) {
       Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.SCHEDULED);
       Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
     }
-    if (!wakeGuest) return;
-    Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
-    Atomics.store(ctrl, WORD_OWNER_EPOCH, 0);
-    Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
-    Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
-    wakeLaneWaiters(ctrl);
+    if (state.port) state.port.onmessage = null;
+    if (wakeGuest) {
+      Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
+      Atomics.store(ctrl, WORD_OWNER_EPOCH, 0);
+      Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
+      Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
+      wakeLaneWaiters(ctrl, state.park, state.port);
+      wakeWatchWaiters(ctrl, state.park);
+      if (this.onWatchWake && Atomics.compareExchange(ctrl, WORD_WATCH_KICK_ARMED, 1, 0) === 1) {
+        this.onWatchWake(state.view.laneId);
+      }
+    }
+    state.port?.close();
   }
 
   private canAdmit(state: AttachedLaneState): boolean {
@@ -639,7 +701,9 @@ export class VfsKernelDispatcher {
     if (!this.canAdmit(state)) return;
     const ctrl = state.view.ctrl;
     while (true) {
+      Atomics.store(ctrl, WORD_KICK_ARMED, 0);
       Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.DRAINING);
+      const seqBefore = Atomics.load(ctrl, WORD_DOORBELL_SEQ);
       this.serviceLaneWake(state);
       const prev = Atomics.compareExchange(
         ctrl,
@@ -649,23 +713,41 @@ export class VfsKernelDispatcher {
       );
       if (prev !== DoorbellState.DRAINING) continue;
       if (this.laneNeedsAnotherPass(state)) continue;
-      if (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) continue;
+      if (state.port) {
+        Atomics.store(ctrl, WORD_KICK_ARMED, 1);
+        if (
+          Atomics.load(ctrl, WORD_DOORBELL_SEQ) !== seqBefore ||
+          Atomics.load(ctrl, WORD_DOORBELL_STATE) !== DoorbellState.IDLE ||
+          this.laneNeedsAnotherPass(state)
+        ) {
+          Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+          continue;
+        }
+      }
+      if (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) {
+        Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+        continue;
+      }
       return;
     }
   }
 
   /**
-   * Arms one bounded waiter on IDLE; returns false if the doorbell already changed. WebKit can
-   * lose a waitAsync wake (plans/browser-workarounds.md), so each expiry runs a recheck pass.
+   * Arms one waiter on IDLE; returns false if the doorbell already changed. Coalesced port kicks
+   * (`WORD_KICK_ARMED`) carry wakeups even if WebKit drops a waitAsync notification; the optional
+   * recheck timer stays as a defense-in-depth backstop when non-null.
    */
   private armWaitAsyncDoorbell(state: AttachedLaneState): boolean {
     if (state.waitAsyncArmed || !this.canAdmit(state)) return true;
-    const res = atomicsWaitAsyncFor(
-      state.view.ctrl,
-      WORD_DOORBELL_STATE,
-      DoorbellState.IDLE,
-      DOORBELL_RECHECK_MS,
-    );
+    const res =
+      this.doorbellRecheckMs === null
+        ? atomicsWaitAsync!(state.view.ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE)
+        : atomicsWaitAsyncFor(
+            state.view.ctrl,
+            WORD_DOORBELL_STATE,
+            DoorbellState.IDLE,
+            this.doorbellRecheckMs,
+          );
     if (!res.async) return false;
     state.waitAsyncArmed = true;
     void res.value.then(() => {
@@ -1314,7 +1396,7 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_FRAME_LEN, frameLen);
     Atomics.store(ctrl, WORD_FRAME_EOF, eof ? 1 : 0);
     Atomics.store(ctrl, WORD_STATE, LaneState.FRAME_TO_GUEST);
-    wakeLaneWaiters(ctrl);
+    wakeLaneWaiters(ctrl, state.park, state.port);
     await this.waitForLaneTransition(state, LaneState.IN_PROGRESS, signal);
     if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === 0) return "retracted";
     const cancelled = Boolean(signal?.aborted) || Atomics.load(ctrl, WORD_CANCEL) !== 0;
@@ -1349,7 +1431,7 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_FRAME_SEQ, frameSeq);
     Atomics.store(ctrl, WORD_FRAME_LEN, 0);
     Atomics.store(ctrl, WORD_STATE, LaneState.FRAME_TO_GUEST);
-    wakeLaneWaiters(ctrl);
+    wakeLaneWaiters(ctrl, state.park, state.port);
     await this.waitForLaneTransition(state, LaneState.FRAME_FROM_GUEST, signal);
     if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === 0) return undefined;
     // Mutually exclusive cancellation arbitration against guest's CAS(FRAME_TO_GUEST -> FRAME_FROM_GUEST):
@@ -1430,7 +1512,7 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_REPLY_EPOCH, replyEpoch);
     Atomics.store(ctrl, WORD_ERRNO, 0);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
-    wakeLaneWaiters(ctrl);
+    wakeLaneWaiters(ctrl, state.park, state.port);
   }
 
   private finishError(
@@ -1451,7 +1533,7 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_REPLY_EPOCH, replyEpoch);
     Atomics.store(ctrl, WORD_ERRNO, errno === ERRNO_OWNER_LOST ? ERRNO_OWNER_LOST : errno);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
-    wakeLaneWaiters(ctrl);
+    wakeLaneWaiters(ctrl, state.park, state.port);
   }
 
   private ensureProcess(caller: CallerContext): ReturnType<KernelProcessTable["ensureProcess"]> {

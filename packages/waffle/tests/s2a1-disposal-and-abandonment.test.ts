@@ -425,7 +425,12 @@ function createUnfencedLaneFs() {
     ...fs,
     openSpawnLane(stopped) {
       triggerKernelStopped = stopped;
-      return { laneId: 1, sab: new SharedArrayBuffer(64), ownerEpoch: 1 };
+      return {
+        laneId: 1,
+        sab: new SharedArrayBuffer(64),
+        ownerEpoch: 1,
+        port: new MessageChannel().port2,
+      };
     },
     async fenceSpawnLane() {
       return false;

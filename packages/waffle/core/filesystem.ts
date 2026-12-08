@@ -433,6 +433,12 @@ export interface FileLockConflict {
 export interface LockWaitControl {
   /** Checks for fatal signals / process termination before sleeping; throws ExecutionUnwind if fatal. */
   checkActive?(): void;
+  /** Fatal-only check (never parks on job stop); used while a lock RPC is live on the lane. */
+  checkFatal?(): void;
+  /** Returns true when this process image is job-stopped; used to cancel-before-park while live. */
+  isJobStopped?(): boolean;
+  /** Parks while job-stopped once no lock RPC is live on the lane. */
+  parkIfJobStopped?(): void;
   /** Returns true when a signal is pending so a blocking lock wait returns EINTR. */
   interruptPending?(): boolean;
   /** Optional custom wait hook for deterministic tests or embedders. */
@@ -501,5 +507,7 @@ export interface WatchFileSystem {
   read(id: number): WatchBatch;
   /** Optional batched drain, in one round trip, of the ready watches opened under `group`. */
   drain?(group: number): WatchDrainResult;
+  /** Arm coalesced watch-wake kick when polling on a shared directory wake; returns disarm cleanup. */
+  armWatchKick?(): () => void;
   close(id: number): void;
 }

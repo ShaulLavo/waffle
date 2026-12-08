@@ -118,6 +118,16 @@ export interface WasiOptions {
   sleep(ms: number): void;
   /** Checked before blocking waits so fatal signals unwind instead of returning EINTR. */
   checkActive?(): void;
+  /** Fatal-only check (never parks on job stop); used while a service request is live. */
+  checkFatal?(): void;
+  /** Returns true when this process image is job-stopped; used to cancel-before-park while live. */
+  isJobStopped?(): boolean;
+  /** Parks while job-stopped once no service request is live. */
+  parkIfJobStopped?(): void;
+  /** Per-thread park word woken by signals, sockets, VFS, TTY, and owner loss. */
+  park?: Int32Array;
+  /** Process-directory wake word shared by same-root pipes, child/job events, and signals. */
+  directoryWake?: Int32Array;
   /** Checked before every WASI / runtime_fs import (e.g. post-landing restore-only trap). */
   guardImport?(name: string): void;
   /** Wake word; without interruptPending, a nonzero value is ready. Poll never consumes it. */

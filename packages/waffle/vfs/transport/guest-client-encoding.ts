@@ -13,9 +13,15 @@ import {
 
 const NativeRangeError = RangeError;
 
-/** Signal hooks polled while a blocking synchronous call parks (structurally `LockWaitControl`). */
+/** Signal and job-stop hooks polled while a blocking synchronous call parks (structurally `LockWaitControl`). */
 export interface SyncWaitControl {
-  /** Throws to unwind the caller on a fatal signal; the kernel call is cancelled first. */
+  /** Throws to unwind on a fatal signal without parking for job-stop; kernel call is cancelled first. */
+  checkFatal?(): void;
+  /** True while job-stop is pending; cancels the live kernel request before parking. */
+  isJobStopped?(): boolean;
+  /** Parks while job-stopped after the live kernel request has cancelled and settled. */
+  parkIfJobStopped?(): void;
+  /** Fallback active check for callers without separate fatal/job-stop probes. */
   checkActive?(): void;
   /** True while a signal is pending: the kernel call is cancelled and fails with `EINTR`. */
   interruptPending?(): boolean;
@@ -117,7 +123,11 @@ export function createSlotTableCells(sab: SharedArrayBuffer | undefined): Int32A
 
 export function pollActive(control: SyncWaitControl): { readonly error: unknown } | undefined {
   try {
-    control.checkActive?.();
+    if (control.checkFatal) {
+      control.checkFatal();
+    } else if (!control.isJobStopped) {
+      control.checkActive?.();
+    }
     return undefined;
   } catch (error) {
     return { error };
@@ -160,6 +170,10 @@ export interface GuestClientOptions {
   readonly attachGeneration?: number | undefined;
   /** Per-context shared descriptor slot table for lock-free direct-plane validation and pinning. */
   readonly slotTable?: SharedArrayBuffer | undefined;
+  /** Per-Worker 4-byte park word for untimed sync waits woken by replies, signals, and job-stop. */
+  readonly park?: Int32Array | undefined;
+  /** Backstop recheck interval for async reply waits; `null` disables the timer for tests. */
+  readonly replyRecheckMs?: number | null | undefined;
 }
 
 export interface AppendResult {

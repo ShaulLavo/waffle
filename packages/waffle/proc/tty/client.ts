@@ -12,6 +12,8 @@ import {
   Int32ArrayConstructor,
   isSharedArrayBuffer,
   sharedArrayBufferByteLength,
+  typedArrayBuffer,
+  typedArrayByteOffset,
 } from "../intrinsics.ts";
 import {
   isJobStopped,
@@ -231,11 +233,20 @@ function snapshotChildTtySignals(signals: SignalTransport): ChildTtySignalSnapsh
   };
 }
 
+function sameWake(left: Int32Array | undefined, right: Int32Array | undefined): boolean {
+  if (!left || !right) return false;
+  return (
+    typedArrayBuffer(left) === typedArrayBuffer(right) &&
+    typedArrayByteOffset(left) === typedArrayByteOffset(right)
+  );
+}
+
 function createWorkerTtyClientTransport(
   tableBuffer: SharedArrayBuffer,
   context: () => OwnerTtyLaneContext,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
   childSignalState?: () => ChildTtySignalSnapshot,
+  isCoveredWake?: (wake: Int32Array) => boolean,
 ): OwnerTtyClientTransport {
   const table = new TtyTableView(tableBuffer);
   return createOwnerTtyTransport(
@@ -243,6 +254,7 @@ function createWorkerTtyClientTransport(
     (body, interruptible) => runOwnerTtyLaneBlocking(context(), body, interruptible),
     allocateShared,
     childSignalState,
+    isCoveredWake,
   );
 }
 
@@ -257,7 +269,9 @@ export function bindWorkerTtyTransport(
   allocateShared?: (bytes: number) => SharedArrayBuffer,
   parkIfStopped?: () => void,
   physicalSignals?: SignalTransport,
+  park?: Int32Array,
 ): OwnerTtyClientTransport {
+  const laneWake = park ?? wake;
   return createWorkerTtyClientTransport(
     workerProcessTtyTable(transport),
     () => {
@@ -269,7 +283,7 @@ export function bindWorkerTtyTransport(
         lane,
         admission,
         generation: transport.generation,
-        wake,
+        wake: laneWake,
         signals: getSignals,
         ...(physicalSignals ? { physicalSignals } : {}),
         checkAlive,
@@ -278,6 +292,7 @@ export function bindWorkerTtyTransport(
     },
     allocateShared,
     () => snapshotChildTtySignals(getSignals()),
+    (candidate) => sameWake(candidate, wake) || sameWake(candidate, park),
   );
 }
 

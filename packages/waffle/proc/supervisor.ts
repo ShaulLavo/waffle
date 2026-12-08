@@ -6,6 +6,7 @@ import {
   probeDirectoryJob,
   probeDirectoryLogicalPid,
   probeDirectoryProcess,
+  wakeDirectory,
   type DirectoryHandle,
 } from "./directory.js";
 import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
@@ -1235,6 +1236,7 @@ export class ProcessSupervisor {
     const record = this.table.require(pid);
     if (record.revoked || !markStarted(record.outcome)) return false;
     record.state = "running";
+    if (record.observation.kind === "directory") wakeDirectory(record.observation.directory);
     this.retirement.notifyStart(pid);
     return true;
   }

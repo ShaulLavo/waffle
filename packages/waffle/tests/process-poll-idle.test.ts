@@ -201,7 +201,7 @@ test("an independent stream cell retains the bounded readiness fallback", () => 
   }
 });
 
-test("mixed CHILD_START subscriptions retain bounded rescans across idle processes", async () => {
+test("mixed CHILD_START subscriptions park once without bounded rescans across idle processes", async () => {
   const processes = Array.from({ length: 4 }, () => fixture());
   try {
     for (const process of processes) {
@@ -211,7 +211,7 @@ test("mixed CHILD_START subscriptions retain bounded rescans across idle process
       process.subscribe(2, 4, job);
       process.subscribe(3, 6, child);
       expect(process.poll(4, 35)).toBe(0);
-      expect(process.waits).toEqual([10, 10, 10, 5]);
+      expect(process.waits).toEqual([35]);
     }
   } finally {
     for (const process of processes) process.close();
@@ -266,7 +266,7 @@ async function brokerStartupFailure(mixed: boolean) {
     expect(process.service.startStatus(process.service.pid, child)).toBe(29);
     expect(controlLoad(state.confirmed)).toBe(0);
     expect(process.service.childExited(process.service.pid, child)).toBe(false);
-    expect(Atomics.load(process.service.wake, 0)).toBe(sequence);
+    expect(Atomics.load(process.service.wake, 0)).toBeGreaterThan(sequence);
     const [done] = await Promise.race([completed, deadline.expired]);
     expect(done).toMatchObject({
       phase: "done",
@@ -277,10 +277,9 @@ async function brokerStartupFailure(mixed: boolean) {
       exited: false,
       waitResult: -6,
     });
-    expect(done.waits.length).toBeGreaterThan(0);
-    expect(done.waits.every((milliseconds: number) => milliseconds === 10)).toBe(true);
-    expect(done.nativeWaits.every((result: string) => result === "timed-out")).toBe(true);
-    expect(Atomics.load(process.service.wake, 0)).toBe(sequence);
+    expect(done.waits).toEqual([Infinity]);
+    expect(done.nativeWaits.every((result: string) => result !== "timed-out")).toBe(true);
+    expect(Atomics.load(process.service.wake, 0)).toBeGreaterThan(sequence);
     expect(controlLoad(state.confirmed)).toBe(0);
   } finally {
     deadline.close();
@@ -319,12 +318,21 @@ test("poll registrations span all rescans, deduplicate streams and release in re
   const log: string[] = [];
   const first = process.descriptors.open(registeredStream(log, "first"), ALL, ALL);
   const second = process.descriptors.open(registeredStream(log, "second"), ALL, ALL);
+  const uncovered = process.descriptors.open(
+    {
+      kind: "pipe",
+      read: () => 0,
+      write: () => 0,
+      readiness: () => ({ readable: false, writable: false, hangup: false }),
+    },
+    ALL,
+    ALL,
+  );
   try {
     process.subscribe(0, 0, first);
     process.subscribe(1, 0, first);
     process.subscribe(2, 0, second);
-    const { child } = await process.spawn();
-    process.subscribe(3, 6, child);
+    process.subscribe(3, 0, uncovered);
     process.act(() => {
       expect(log).toEqual(["register:first", "register:second"]);
     });

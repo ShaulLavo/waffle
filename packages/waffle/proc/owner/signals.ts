@@ -13,7 +13,8 @@ import {
   type DirectoryHandle,
 } from "../directory.js";
 import { hasLiveDirectoryLeader } from "./directory-siblings.js";
-import { readOutcome } from "../outcome.js";
+import { claimOutcome, readOutcome } from "../outcome.js";
+import { failures } from "../start-errno.js";
 import {
   checkedSignalNumber,
   isJobControlSignal,
@@ -603,4 +604,42 @@ export function serveExecCommit(
   }
   wakeDirectory(root.directory);
   return { ok: true, fatal };
+}
+
+/** Adopt pending TTY transfer ids for an admitted image, failing its outcome on refusal. */
+export function adoptImageTtyTransfers(
+  root: OwnerRoot,
+  image: OwnerImage,
+  transferIds: readonly number[],
+): boolean {
+  try {
+    for (const transferId of transferIds) root.ttys.adoptTransfer(image.key, transferId);
+    return true;
+  } catch {
+    root.ttys.retireImage(image.key);
+    for (const transferId of transferIds) root.ttys.releaseTransfer(transferId);
+    failRejectedImage(image);
+    return false;
+  }
+}
+
+function failRejectedImage(image: OwnerImage): void {
+  image.retired = true;
+  clearImagePark(image, true);
+  try {
+    const outcome = directoryState(image.handle).signals.outcome;
+    try {
+      claimOutcome(
+        outcome,
+        { kind: "start-failed", code: failures.EIO.code },
+        undefined,
+        "TTY transfer adoption failed",
+      );
+    } catch {
+      claimOutcome(outcome, { kind: "signaled", code: Signal.SIGKILL });
+    }
+    wakeDirectory(image.handle.directory);
+  } catch {
+    /* Process row already collected or invalid. */
+  }
 }
