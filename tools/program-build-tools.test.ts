@@ -45,6 +45,7 @@ printf 'fixture archive' > "$1/lib/wasm32-wasip1/libc.a"
 printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
 [[ "\${OMIT_OBJECT:-}" == waffle-process.o ]] || printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
 [[ "\${OMIT_OBJECT:-}" == waffle-locks.o ]] || printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
+[[ "\${OMIT_OBJECT:-}" == waffle-fork.o ]] || printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
 `,
     );
     run(root, {
@@ -142,7 +143,25 @@ test("opting into shared command-cwd startup appends waffle-command-cwd.o to C a
   });
 });
 
-for (const object of ["waffle-process.o", "waffle-locks.o"]) {
+test("opting into fork profile appends -D_WAFFLE_FORK_PROFILE, waffle-process.o and waffle-fork.o", () => {
+  fixture((_root, recipe) => {
+    const stock = wasiBuildConfiguration(recipe);
+    const forked = wasiBuildConfiguration(recipe, { commandCwd: true, forkProfile: true });
+    assert.equal(stock.sysroot, forked.sysroot);
+    assert.deepEqual(
+      forked.cFlags,
+      (expectedSjljCompileFlags as readonly string[]).concat("-D_WAFFLE_FORK_PROFILE"),
+    );
+    assert.deepEqual(
+      forked.cLinkFlags,
+      [forked.commandCwdObject, forked.processObject, forked.forkObject].concat(
+        expectedSjljLinkFlags,
+      ),
+    );
+  });
+});
+
+for (const object of ["waffle-process.o", "waffle-locks.o", "waffle-fork.o"]) {
   test(`a sysroot without ${object} publishes nothing and leaves no receipt`, () => {
     fixture((_root, recipe) => {
       const config = wasiBuildConfiguration(recipe);
@@ -182,6 +201,7 @@ fi
 printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
 printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
 printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
+printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
 `,
     );
     const recipe: WasiBuildRecipe = {
@@ -289,6 +309,7 @@ fi
 printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
 printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
 printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
+printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
 `,
     );
     const recipe: WasiBuildRecipe = {
@@ -407,7 +428,13 @@ test("explicit sysroot override verifies recipes, routes canonical overrides thr
     const canonicalDir = resolve(root, "canonical-copy");
     const canonicalSysroot = resolve(canonicalDir, "sysroot");
     mkdirSync(resolve(canonicalSysroot, "lib/wasm32-wasip1"), { recursive: true });
-    for (const file of ["libc.a", "waffle-command-cwd.o", "waffle-process.o", "waffle-locks.o"]) {
+    for (const file of [
+      "libc.a",
+      "waffle-command-cwd.o",
+      "waffle-process.o",
+      "waffle-locks.o",
+      "waffle-fork.o",
+    ]) {
       writeFileSync(resolve(canonicalSysroot, "lib/wasm32-wasip1", file), "ok");
     }
     writeFileSync(resolve(canonicalDir, "recipe.sha256"), "mismatch");

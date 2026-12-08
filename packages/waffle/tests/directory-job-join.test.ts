@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { TaggedCells, controlCas, controlLoad } from "../proc/control.js";
 import {
   collectDirectoryJob,
+  collectDirectoryProcess,
   confirmDirectoryProcess,
   directoryCapacity,
   directoryJob,
@@ -572,4 +573,208 @@ test("directory scans reach the highest claimed slot after the slots below it ar
   const refill = member();
   expect(refill.slot).toBeLessThan(highest.slot);
   expect(directoryJobs(root.directory)).toEqual([0, refill.slot, highest.slot]);
+});
+
+/** Create a confirmed child whose parent has already exited, waiting for the next `retireOrphans` pass. */
+function makeConfirmedOrphan(
+  root: WorkerProcessTransport,
+  parentPid: number,
+  orphanPid: number,
+): WorkerProcessTransport {
+  const orphanParent = {
+    ...root,
+    ...reserveDirectoryProcess(root, parentPid, root.pid, parentPid, root.pid),
+  };
+  const orphan = {
+    ...root,
+    ...reserveDirectoryProcess(orphanParent, orphanPid, orphanParent.pid, orphanPid, root.pid),
+  };
+  // Confirm the child while its parent is still running so it stays live until parent exits.
+  confirmExit(orphan);
+  expect(findDirectoryProcess(root, orphan.pid)?.pid).toBe(orphan.pid);
+  // Claim the parent's exit outcome without confirming it so `orphan` is now an uncollected orphan.
+  claimOutcome(workerProcessState(orphanParent).signals.outcome, { kind: "exited", code: 0 });
+  expect(findDirectoryProcess(root, orphan.pid)?.pid).toBe(orphan.pid);
+  return orphan;
+}
+
+function peekLowWord(cells: TaggedCells): number {
+  return Number(cells.peek(0) & 0xffffffffn);
+}
+
+test("concurrent collection at confirmDirectoryProcess collectibility transition never leaks job pending or skips cleanup", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const leader = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
+  const leaderState = workerProcessState(leader);
+  const child = {
+    ...root,
+    ...reserveDirectoryProcess(leader, 3, leader.pid, 2, root.pid, leaderState.jobSlot),
+  };
+  const childState = workerProcessState(child);
+  const orphan = makeConfirmedOrphan(root, 4, 5);
+  claimOutcome(childState.signals.outcome, { kind: "exited", code: 0 });
+  expect(controlLoad(directoryJob(root.directory, leaderState.jobSlot, 2).pending)).toBe(2);
+
+  const confirmedOffset = childState.confirmed.byteOffset;
+  const jobConfirmedOffset = childState.jobConfirmed.byteOffset;
+  const wakeBefore = Atomics.load(childState.wake, 0);
+  let inProbe = false;
+  let postCasCheckHits = 0;
+  let sawJobConfirmedFirst = false;
+  let collected = false;
+  let wakeAfterCollect = wakeBefore;
+
+  const isTargetCell = (cell: TaggedCells): boolean =>
+    cell.buffer === root.directory &&
+    (cell.byteOffset === confirmedOffset || cell.byteOffset === jobConfirmedOffset);
+
+  const probeCollectibility = (): void => {
+    if (inProbe) return;
+    const confirmedNow = peekLowWord(childState.confirmed);
+    const jobConfirmedNow = peekLowWord(childState.jobConfirmed);
+    inProbe = true;
+    try {
+      if (jobConfirmedNow === 1 && confirmedNow === 0) {
+        sawJobConfirmedFirst = true;
+        expect(thrown(() => collectDirectoryProcess(child)).errno).toBe(ProcessErrno.AGAIN);
+        return;
+      }
+      if (confirmedNow !== 1 || jobConfirmedNow !== 1 || collected) return;
+      collected = true;
+      expect(collectDirectoryProcess(child)).toMatchObject({ kind: "exited", code: 0 });
+      wakeAfterCollect = Atomics.load(childState.wake, 0);
+    } finally {
+      inProbe = false;
+    }
+  };
+
+  const origCheck = TaggedCells.prototype.check;
+  const origCas = TaggedCells.prototype.compareExchange;
+  const origCasCommitted = TaggedCells.prototype.compareExchangeCommitted;
+  const checkSpy = spyOn(TaggedCells.prototype, "check").mockImplementation(function (
+    this: TaggedCells,
+  ) {
+    if (
+      !inProbe &&
+      isTargetCell(this) &&
+      peekLowWord(childState.confirmed) === 1 &&
+      peekLowWord(childState.jobConfirmed) === 1
+    ) {
+      postCasCheckHits++;
+      probeCollectibility();
+    }
+    return origCheck.call(this);
+  });
+  const casSpy = spyOn(TaggedCells.prototype, "compareExchange").mockImplementation(function (
+    this: TaggedCells,
+    index: number,
+    expected: number,
+    replacement: number,
+  ) {
+    const previous = origCas.call(this, index, expected, replacement);
+    if (isTargetCell(this) && replacement === 1) probeCollectibility();
+    return previous;
+  });
+  const casCommittedSpy = spyOn(
+    TaggedCells.prototype,
+    "compareExchangeCommitted",
+  ).mockImplementation(function (
+    this: TaggedCells,
+    index: number,
+    expected: number,
+    replacement: number,
+  ) {
+    const won = origCasCommitted.call(this, index, expected, replacement);
+    if (won && isTargetCell(this) && replacement === 1) probeCollectibility();
+    return won;
+  });
+
+  try {
+    confirmDirectoryProcess(child);
+  } finally {
+    casCommittedSpy.mockRestore();
+    casSpy.mockRestore();
+    checkSpy.mockRestore();
+  }
+
+  expect(postCasCheckHits).toBe(0);
+  expect(sawJobConfirmedFirst).toBe(true);
+  expect(collected).toBe(true);
+  expect(findDirectoryProcess(root, child.pid)).toBeUndefined();
+  expect(controlLoad(directoryJob(root.directory, leaderState.jobSlot, 2).pending)).toBe(1);
+  expect(findDirectoryProcess(root, orphan.pid)).toBeUndefined();
+  expect(Atomics.load(childState.wake, 0)).toBeGreaterThan(wakeAfterCollect);
+  expect(Atomics.load(childState.wake, 0)).toBeGreaterThan(wakeBefore);
+});
+
+test("concurrent job collection after last pending decrement still runs orphan retirement and wake", () => {
+  const root = createWorkerProcessTransport({ capacity: 8 });
+  const leader = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
+  const leaderState = workerProcessState(leader);
+  const orphan = makeConfirmedOrphan(root, 4, 5);
+  claimOutcome(leaderState.signals.outcome, { kind: "exited", code: 0 });
+  expect(controlLoad(directoryJob(root.directory, leaderState.jobSlot, 2).pending)).toBe(1);
+
+  const pendingOffset = leaderState.jobPending.byteOffset;
+  let inCollect = false;
+  let jobCollected = false;
+  let wakeAfterJobCollect = Atomics.load(leaderState.wake, 0);
+
+  const origCheck = TaggedCells.prototype.check;
+  const checkSpy = spyOn(TaggedCells.prototype, "check").mockImplementation(function (
+    this: TaggedCells,
+  ) {
+    const shouldCollect =
+      !inCollect &&
+      !jobCollected &&
+      this.buffer === root.directory &&
+      this.byteOffset === pendingOffset &&
+      peekLowWord(leaderState.jobPending) === 0;
+    if (!shouldCollect) return origCheck.call(this);
+    jobCollected = true;
+    inCollect = true;
+    try {
+      expect(collectDirectoryJob(root.directory, leaderState.jobSlot, 2)).toMatchObject({
+        kind: "exited",
+        code: 0,
+      });
+      wakeAfterJobCollect = Atomics.load(leaderState.wake, 0);
+    } finally {
+      inCollect = false;
+    }
+    return origCheck.call(this);
+  });
+
+  try {
+    confirmDirectoryProcess(leader);
+  } finally {
+    checkSpy.mockRestore();
+  }
+
+  expect(jobCollected).toBe(true);
+  expect(findDirectoryJob(root.directory, 2)).toBeUndefined();
+  expect(findDirectoryProcess(root, leader.pid)).toBeUndefined();
+  expect(findDirectoryProcess(root, orphan.pid)).toBeUndefined();
+  expect(Atomics.load(leaderState.wake, 0)).toBeGreaterThan(wakeAfterJobCollect);
+});
+
+test("confirmDirectoryProcess is idempotent when called twice before collection", () => {
+  const root = createWorkerProcessTransport({ capacity: 6 });
+  const leader = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
+  const leaderState = workerProcessState(leader);
+  const child = {
+    ...root,
+    ...reserveDirectoryProcess(leader, 3, leader.pid, 2, root.pid, leaderState.jobSlot),
+  };
+  const childState = workerProcessState(child);
+  claimOutcome(childState.signals.outcome, { kind: "exited", code: 0 });
+  expect(controlLoad(directoryJob(root.directory, leaderState.jobSlot, 2).pending)).toBe(2);
+
+  confirmDirectoryProcess(child);
+  confirmDirectoryProcess(child);
+
+  expect(controlLoad(directoryJob(root.directory, leaderState.jobSlot, 2).pending)).toBe(1);
+  expect(controlLoad(childState.confirmed)).toBe(1);
+  expect(controlLoad(childState.jobConfirmed)).toBe(1);
+  expect(findDirectoryProcess(root, child.pid)?.pid).toBe(child.pid);
 });

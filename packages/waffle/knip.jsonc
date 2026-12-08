@@ -141,6 +141,8 @@
         // Libc C fixtures compared with native output (tooling/test-wasi-libc.ts). Its runner
         // bundles the page.
         "tests/libc-fixture-browser{,-runner}.ts",
+        // Fork-profile S2q matrix & Git start_command E2E browser runner (tooling/test-wasi-libc.ts).
+        "tests/fork-libc-browser-runner.ts",
         // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
         "tests/vfs-silent-exit-browser{,-runner}.ts",
         "tests/fixtures/silent-exit-fs-worker.ts",

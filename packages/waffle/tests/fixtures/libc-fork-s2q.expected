@@ -1,0 +1,9 @@
+s2q basic: ok
+s2q forms: ok
+s2q loop: 40
+s2q exec_retry: ok
+s2q nested: ok
+s2q deep: ok
+s2q state: ok
+s2q child_local: ok
+s2q grow: ok

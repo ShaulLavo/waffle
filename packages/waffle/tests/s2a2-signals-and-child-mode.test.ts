@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { forkImportSignatures } from "../../../tools/program-fork-wasm.ts";
 import { createWorkerMemorySampler } from "../browser/worker/memory.js";
 import { WorkerForkController, createWorkerSignalView } from "../browser/worker/fork-controller.js";
 import { attachTerminalOutput, createTerminalOutput } from "../browser/terminal-output.js";
@@ -342,15 +343,22 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
   // spawn_error(0) reads child slot
   const errLen = imp.spawn_error!(0, 0, 64);
   expect(errLen).toBe("child-exec-err".length);
-  // EPERM rows
+  // EPERM rows (including non-self target with invalid signal -> EPERM takes precedence over EINVAL)
   expect(imp.kill!(parentPid, Signal.SIGTERM)).toBe(-EPERM);
   expect(imp.kill!(siblingPid, Signal.SIGTERM)).toBe(-EPERM);
+  expect(imp.kill!(-1, 999)).toBe(-EPERM);
+  expect(imp.kill!(-childPid, 999)).toBe(-EPERM);
+  expect(imp.kill!(parentPid, 999)).toBe(-EPERM);
+  expect(imp.kill!(siblingPid, 999)).toBe(-EPERM);
   expect(imp.kill_job!(1, Signal.SIGTERM)).toBe(-EPERM);
+  expect(imp.kill_job!(1, 999)).toBe(-EPERM);
   expect(imp.kill_group!(parentPid, Signal.SIGTERM)).toBe(-EPERM);
+  expect(imp.kill_group!(parentPid, 999)).toBe(-EPERM);
   expect(imp.getpgid!(siblingPid)).toBe(-EPERM);
   expect(imp.getsid!(siblingPid)).toBe(-EPERM);
-  // Child self-kill probe 0 -> 0
+  // Child self-kill: probe 0 -> 0, invalid signal -> EINVAL
   expect(imp.kill!(childPid, 0)).toBe(0);
+  expect(imp.kill!(childPid, 999)).toBe(-ProcessErrno.INVAL);
   // ENOSYS rows
   expect(imp.spawn!(0, 0)).toBe(-WASI_ENOSYS);
   expect(imp.access_start!(0, 0, 0, 0)).toBe(-WASI_ENOSYS);
@@ -489,13 +497,14 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
   expect(imp.default_signal!(Signal.SIGABRT)).toBe(1);
   expect(lastForkExit).toEqual({ kind: "signaled", code: Signal.SIGABRT });
 
-  // Restore parent view and confirm parent's spawnDiagnostic and descriptors survived untouched!
+  // Restore parent view and confirm parent's spawnDiagnostic, descriptors, and kill signal validation survived!
   abi.exitChildMode();
   descriptors.exitForkChild();
   signalView.signals = parentSignals;
   signalView.spawnDiagnostic = "parent-diag-kept";
   expect(descriptors.get(parentFd)).toBeDefined();
   expect(signalView.spawnDiagnostic).toBe("parent-diag-kept");
+  expect(imp.kill!(siblingPid, 999)).toBe(-ProcessErrno.INVAL);
 });
 
 test("Gate 6: memory snapshot, memory.grow zeroing, landing restore, observation charge/uncharge, pre-entry rollback, profile refusals, and thread route stubs", () => {
@@ -713,8 +722,10 @@ function buildForkLandingWasmBytes(): Uint8Array {
   const imp1 = wasmStr("runtime_proc").concat(wasmStr("fork_exit"), [0, 1]);
   const imp2 = wasmStr("runtime_proc").concat(wasmStr("fork_restore"), [0, 0]);
   const imports = wasmSection(2, [3].concat(imp0, imp1, imp2));
-  // Defined functions: 3: _start (type 2), 4: land (type 0), 5: loop_after_exit (type 0)
-  const funcs = wasmSection(3, [3, 2, 0, 0]);
+  // Defined functions:
+  // 3: _start (type 2), 4: land (type 0), 5: loop_after_exit (type 0),
+  // 6: throw_helper (type 2), 7: restore_helper (type 0), 8: land_multi (type 0)
+  const funcs = wasmSection(3, [6, 2, 0, 0, 2, 0, 0]);
   const memory = wasmSection(5, [1, 0, 1]);
   // Tag section (13): 1 tag, attribute 0, type 2 (() -> ())
   const tags = wasmSection(13, [1, 0, 2]);
@@ -722,7 +733,8 @@ function buildForkLandingWasmBytes(): Uint8Array {
   const expStart = wasmStr("_start").concat([0, 3]);
   const expLand = wasmStr("land").concat([0, 4]);
   const expLoop = wasmStr("loop_after_exit").concat([0, 5]);
-  const exportsSec = wasmSection(7, [4].concat(expMem, expStart, expLand, expLoop));
+  const expLandMulti = wasmStr("land_multi").concat([0, 8]);
+  const exportsSec = wasmSection(7, [5].concat(expMem, expStart, expLand, expLoop, expLandMulti));
 
   const startBody = [0, 0x0b];
   // block void (try_table void (catch 0 0) call 0; drop; i32.const 0; call 1; drop; throw 0; end; i32.const -1; return) end; call 2; end
@@ -775,14 +787,54 @@ function buildForkLandingWasmBytes(): Uint8Array {
     0,
     0x0b,
   ];
+  // Helper 6: throws tag 0 (mirrors __waffle_fork_longjmp -> longjmp -> __wasm_longjmp).
+  const throwHelperBody = [0, 0x08, 0, 0x0b];
+  // Helper 7: calls fork_restore (mirrors __waffle_fork(1)).
+  const restoreHelperBody = [0, 0x10, 2, 0x0b];
+  // Multi-function landing 8: fork_begin -> fork_exit -> call throw_helper -> catch -> call restore_helper.
+  const landMultiBody = [
+    0,
+    0x02,
+    0x40, // block void ($caught)
+    0x1f,
+    0x40,
+    1,
+    0x00,
+    0,
+    0, // try_table void (1 catch: tag 0 -> label 0)
+    0x10,
+    0, // call fork_begin
+    0x1a, // drop
+    0x41,
+    0, // i32.const 0
+    0x10,
+    1, // call fork_exit
+    0x1a, // drop
+    0x10,
+    6, // call throw_helper (hits __waffle_fatal prologue under interval: 1)
+    0x0b, // end try_table
+    0x41,
+    0x7f, // i32.const -1
+    0x0f, // return
+    0x0b, // end block
+    0x10,
+    7, // call restore_helper (hits __waffle_fatal prologue under interval: 1)
+    0x0b, // end func
+  ];
   const code = wasmSection(
     10,
-    [3, startBody.length].concat(
+    [6, startBody.length].concat(
       startBody,
       [landBody.length],
       landBody,
       [loopBody.length],
       loopBody,
+      [throwHelperBody.length],
+      throwHelperBody,
+      [restoreHelperBody.length],
+      restoreHelperBody,
+      [landMultiBody.length],
+      landMultiBody,
     ),
   );
   return new Uint8Array(
@@ -820,13 +872,18 @@ test("Gate 6 (P2 #7): pendingLanding guards resolved runtime_proc.__waffle_fatal
     signalView,
   });
   let nextPid = 200;
+  let killOnExit = false;
+  let physicalFatal = 0;
   const mockClient = {
     pid: 10,
     processIdentity: { pid: 10, parentPid: 1 },
     hasLiveSibling: () => false,
     forkReserve: () => nextPid++,
     forkCancel: () => {},
-    forkExit: (pid: number) => pid,
+    forkExit: (pid: number) => {
+      if (killOnExit) physicalFatal = 9;
+      return pid;
+    },
     forkExec: (pid: number) => pid,
   } as unknown as WorkerProcessClient;
 
@@ -854,7 +911,7 @@ test("Gate 6 (P2 #7): pendingLanding guards resolved runtime_proc.__waffle_fatal
   const procImports = controller.buildProcessImports({
     wasi: () => wasi,
     inherited: () => [],
-    fatal: () => 0,
+    fatal: () => physicalFatal,
     defaultSignal: () => {},
     checkActive: () => {},
   });
@@ -874,20 +931,34 @@ test("Gate 6 (P2 #7): pendingLanding guards resolved runtime_proc.__waffle_fatal
   memRef.current = instance.exports.memory as WebAssembly.Memory;
   wasiWithProc.bindMemory(memRef.current);
 
-  // 1. Actual interrupt-rewritten (interval: 1) EH throw -> catch -> fork_restore completes cleanly!
+  // 1. Actual interrupt-rewritten (interval: 1) EH throw -> catch -> fork_restore completes cleanly,
+  // including multi-function C-style landings that cross instrumented helper prologues!
   const land = instance.exports.land as () => number;
   expect(land()).toBe(200);
   expect(controller.inChildMode).toBe(false);
   expect(controller.hasPendingLanding).toBe(false);
 
-  // 2. Resolved runtime_proc.__waffle_fatal traps during pendingLanding (both directly and via instrumented loop)!
+  const landMulti = instance.exports.land_multi as () => number;
+  expect(landMulti()).toBe(201);
+  expect(controller.inChildMode).toBe(false);
+  expect(controller.hasPendingLanding).toBe(false);
+
+  // Physical fatal kill arriving during the landing grace ticks still traps via `unreachable` immediately.
+  killOnExit = true;
+  expect(() => landMulti()).toThrow(/unreachable/i);
+  killOnExit = false;
+  physicalFatal = 0;
+  expect(controller.hasPendingLanding).toBe(true);
+  expect(controller.forkRestore()).toBe(202);
+
+  // 2. Resolved runtime_proc.__waffle_fatal traps during pendingLanding once grace expires (loop + direct)!
   const loopAfterExit = instance.exports.loop_after_exit as () => number;
   expect(() => loopAfterExit()).toThrow(/pending fork landing/);
   const resolvedFatal = (resolved.runtime_proc as Record<string, (...args: number[]) => number>)
     .__waffle_fatal!;
   expect(() => resolvedFatal()).toThrow(/pending fork landing/);
   // fork_restore still succeeds and clears pendingLanding!
-  expect(controller.forkRestore()).toBe(201);
+  expect(controller.forkRestore()).toBe(203);
   expect(resolvedFatal()).toBe(0);
 });
 
@@ -1794,4 +1865,32 @@ test("S2a-2 R2-P2 #4: wait_job checks physical cancellation before consuming a j
   expect(waitJobCalls).toBe(0);
   expect(outView[0]).toBe(0x33333333);
   expect(outView[1]).toBe(0x44444444);
+});
+
+test("Layer 3 forkImportSignatures matches interrupt rewriter runtime_proc ABI contract", () => {
+  const textBytes = (value: string) => {
+    const encoded = Array.from(new TextEncoder().encode(value));
+    return [encoded.length].concat(encoded);
+  };
+  const section = (id: number, payload: readonly number[]) => [id, payload.length].concat(payload);
+  const singleForkImportModule = (
+    name: string,
+    params: readonly number[],
+    results: readonly number[],
+  ) => {
+    const typeSec = section(1, [1, 0x60, params.length].concat(params, [results.length], results));
+    const importSec = section(2, [1].concat(textBytes("runtime_proc"), textBytes(name), [0, 0]));
+    return new Uint8Array(
+      [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00].concat(typeSec, importSec),
+    );
+  };
+  for (const [name, sig] of forkImportSignatures) {
+    const valid = singleForkImportModule(name, sig.params, sig.results);
+    expect(WebAssembly.validate(valid)).toBe(true);
+    expect(() => rewriteInterrupts(valid)).not.toThrow();
+    const wrongParams = sig.params.length === 0 ? [0x7f] : [];
+    const invalid = singleForkImportModule(name, wrongParams, sig.results);
+    expect(WebAssembly.validate(invalid)).toBe(true);
+    expect(() => rewriteInterrupts(invalid)).toThrow(/invalid runtime_proc/);
+  }
 });
