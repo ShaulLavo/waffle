@@ -1,4 +1,3 @@
-import { allocateSharedControl } from "../../memory/control.ts";
 import { controlLoad, type ControlCells } from "../control.js";
 import {
   collectDirectoryJob,
@@ -6,14 +5,13 @@ import {
   isCollectedProcess,
   type DirectoryHandle,
 } from "../directory.js";
-import { atomicsWaitAsync } from "../intrinsics/host.js";
 import { readOutcome } from "../outcome.js";
 import type { ProcessAdmissionEvent } from "../admission.js";
 import type { SignalTransport } from "../signals.js";
 import type { SpawnFinalizer } from "./spawn-finalizer.js";
 import type { ProcessSupervisor } from "../supervisor.js";
 import { ProcessErrno, ProcessError, type ProcessExit } from "../types.js";
-import { WorkerExecutableAccess } from "../worker-access.js";
+import { ExecAccessBroker } from "../exec-access.js";
 import {
   confirmWorkerProcessJob,
   workerProcessDirectoryId,
@@ -206,67 +204,21 @@ export function confirmRejectedDirectory(transport: WorkerProcessTransport): voi
 export function createBrokerAccesses(
   active: (sender: WorkerProcessTransport) => boolean,
   ready: () => Promise<ProcessSupervisor>,
-): WorkerExecutableAccess {
-  const accesses = new WorkerExecutableAccess({
+): ExecAccessBroker {
+  const accesses = new ExecAccessBroker({
     active,
-    check: async (sender, path, cwd, ensureActive, onCancel) => {
+    check: async (sender, path, cwd, ensureActive, signal) => {
       const supervisor = await ready();
       ensureActive();
-      const wake = new Int32Array(allocateSharedControl(4));
-      const id = supervisor.accessStart(sender.pid, path, cwd, wake);
-      if (id < 0) return id;
-      let cancelled = false,
-        retired = false;
       const stop = supervisor.registerRevocation(sender.pid, () =>
         accesses.revoke(sender.pid, workerProcessDirectoryId(sender)),
       );
-      const retire = () => {
-        if (retired) return;
-        retired = true;
-        cancelAccessQuery(supervisor, sender.pid, id, wake);
-      };
-      onCancel(() => {
-        cancelled = true;
-        retire();
-      });
       try {
-        for (;;) {
-          const expected = Atomics.load(wake, 0);
-          if (cancelled) return -ProcessErrno.BADF;
-          ensureActive();
-          if (supervisor.accessReady(sender.pid, id)) {
-            const result = supervisor.accessTake(sender.pid, id);
-            retired = true;
-            return result;
-          }
-          // No timeout: completion, cancellation and revocation all notify this word.
-          await atomicsWaitAsync(wake, 0, expected).value;
-        }
+        return await supervisor.execAccess(sender.pid, path, cwd, { signal });
       } finally {
         stop();
-        retire();
       }
     },
   });
   return accesses;
-}
-
-function cancelAccessQuery(
-  supervisor: ProcessSupervisor,
-  pid: number,
-  id: number,
-  wake: Int32Array,
-): void {
-  try {
-    supervisor.accessCancel(pid, id);
-  } catch (error) {
-    if (
-      !(error instanceof ProcessError) ||
-      (error.errno !== ProcessErrno.SRCH && error.errno !== ProcessErrno.BADF)
-    )
-      throw error;
-  } finally {
-    Atomics.add(wake, 0, 1);
-    Atomics.notify(wake, 0);
-  }
 }

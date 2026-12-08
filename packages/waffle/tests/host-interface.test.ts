@@ -101,22 +101,22 @@ test("source families keep a workspace development edge and exact runtime metada
 });
 
 test("the repository source metadata gate covers every Waffle family", () => {
-  assert.equal(assertSourceWaffleMetadata(repository), 5);
+  assert.equal(assertSourceWaffleMetadata(repository), 6);
 });
 
-test("rejects an interface-4 family manifest against the interface-5 runtime", () => {
+test("rejects an interface-5 family manifest against the interface-6 runtime", () => {
   const runtimeManifest = JSON.parse(
     readFileSync(resolve(repository, "packages/waffle/package.json"), "utf8"),
   ) as Record<string, unknown>;
   const provided = assertRuntimeManifest(runtimeManifest, "packages/waffle/package.json");
-  assert.equal(provided, 5);
+  assert.equal(provided, 6);
   const required = assertWaffleFamilyManifest(
-    familyManifest({ waffleHostInterface: 4 }),
+    familyManifest({ waffleHostInterface: 5 }),
     "legacy-family",
   );
-  assert.equal(required, 4);
+  assert.equal(required, 5);
   expect(() => assertExactHostInterface(required, provided, "legacy-family")).toThrow(
-    "legacy-family requires waffleHostInterface 4, runtime provides 5",
+    "legacy-family requires waffleHostInterface 5, runtime provides 6",
   );
 });
 

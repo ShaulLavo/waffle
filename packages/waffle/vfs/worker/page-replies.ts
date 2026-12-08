@@ -56,14 +56,20 @@ export async function deliverHandledRequest(
   handled: HandledRequest,
   deliver: ((handled: HandledRequest) => Promise<void>) | undefined,
 ): Promise<void> {
+  let settled = false;
+  const settleOnce = async (delivered: boolean): Promise<void> => {
+    if (settled || !handled.settle) return;
+    settled = true;
+    await handled.settle(delivered);
+  };
   if (!deliver) {
-    if (handled.settle) await handled.settle(true);
+    await settleOnce(true);
     return;
   }
   try {
-    await deliver(handled);
+    await deliver(handled.settle ? { ...handled, settle: settleOnce } : handled);
   } catch (err) {
-    if (handled.settle) await Promise.resolve(handled.settle(false)).catch(() => {});
+    await settleOnce(false).catch(() => {});
     throw err;
   }
 }

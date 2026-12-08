@@ -40,7 +40,7 @@ import { createNotificationBridge, type NotificationBridge } from "../notificati
 import type { ProcessOwnerChannel } from "./process-owner.js";
 import { type RuntimeHostIdentity } from "../process-context.js";
 import { type MemberLease } from "../../group/state.js";
-import { WorkerExecutableAccess } from "../../proc/worker-access.js";
+import { createRegistryExecAccessBroker, type ExecAccessBroker } from "../../proc/exec-access.js";
 import {
   directoryAdmissionVersion,
   commitDirectoryAdmission,
@@ -103,7 +103,7 @@ interface RuntimeChild {
   readonly launch: ImageLaunch;
   /** Shared with the pending launch that created this child. */
   readonly start: ProcessStartRecord;
-  accesses?: WorkerExecutableAccess;
+  accesses?: ExecAccessBroker;
   controllerStopping?: { pending: Promise<void>; controllerStop: boolean };
   controller?: ProcessController;
   controllerQuiet?: boolean;
@@ -485,7 +485,7 @@ export class ProcessImages {
     this.children.get(pid)?.accesses?.dispose();
   }
 
-  accessFor(pid: number): WorkerExecutableAccess | undefined {
+  accessFor(pid: number): ExecAccessBroker | undefined {
     return this.children.get(pid)?.accesses;
   }
 
@@ -1341,16 +1341,22 @@ export class ProcessImages {
     const pid = child.context.pid;
     if (this.owners.rootDirectories.hasRoot(pid)) return;
     Object.assign(child, this.host.takeController(pid));
-    child.accesses = new WorkerExecutableAccess({
+    child.accesses = createRegistryExecAccessBroker({
+      registry: this.options.registry,
       active: () =>
         this.currentChild(child) &&
         !this.host.suspended() &&
         !isRevoked(child.filesystem) &&
         this.options.table.get(pid)?.image.phase === "current",
-      check: async (_sender, path, cwd, active) => {
-        await this.options.registry.check(path, cwd, active);
-        return 0;
+      commandPrograms: () => {
+        const record = this.options.table.get(pid);
+        return (
+          child.transport.hostPrograms ??
+          record?.commandPrograms ??
+          this.owners.commands.programsFor(record?.rootPid ?? pid)
+        );
       },
+      filesystemPid: () => child.filesystem.pid,
     });
     this.host.forgetController(pid);
   }

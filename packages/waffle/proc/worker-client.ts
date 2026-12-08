@@ -9,7 +9,13 @@ import {
   type ProcessObservation,
   type ProcessObservationTransfer,
 } from "./observation.js";
-import { EXEC_COMPLETION_BYTES } from "./exec.js";
+import {
+  EXEC_ACCESS_CELL,
+  EXEC_ACCESS_COMPLETION_BYTES,
+  EXEC_COMPLETION_BYTES,
+  ExecAccessState,
+  isValidExecAccessInput,
+} from "./exec.js";
 import {
   exportExactExecBindings,
   exportExactSpawnBindings,
@@ -30,6 +36,7 @@ import {
   isSharedArrayBuffer,
   isInstance,
   Uint32ArrayConstructor,
+  atomicsCompareExchange,
   atomicsLoad,
   atomicsStore,
   atomicsWait,
@@ -38,15 +45,9 @@ import {
   typedArrayByteLength,
   typedArrayByteOffset,
   MapConstructor,
-  mapGet,
-  mapSet,
-  mapDelete,
-  mapClear,
-  mapSize,
-  mapForEach,
 } from "./intrinsics.ts";
 import { spawnError } from "./start-failure.js";
-import type { OwnerSpawnTicket } from "./abi.js";
+import type { ExecAccessTicket, OwnerSpawnTicket } from "./abi.js";
 import {
   isOwnerFaulted,
   ownerLaneTurns,
@@ -87,7 +88,6 @@ import {
   type AttachmentPortMessage,
   type SpawnAttachment,
 } from "./owner/attachment.js";
-import { MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
 import { type ControlCells, controlCas, controlLoad } from "./control.js";
 import {
   directoryState,
@@ -170,11 +170,6 @@ import {
   type SpawnRequest,
   type ExecRequest,
 } from "./types.js";
-
-export { MAX_ACCESS_REQUESTS } from "./supervisor/access.js";
-// Two words: pending=0, complete=1, retired=2; then the signed WASI result.
-// The broker stores the result before publishing complete and the common wake.
-export type WorkerAccessRequest = { id: number; completion: SharedArrayBuffer };
 
 export interface WorkerDescriptorBinding {
   fd: number;
@@ -263,17 +258,11 @@ export type WorkerProcessMessage =
   | { type: "runtime-proc"; operation: "reap-process"; transport: WorkerProcessTransport }
   | {
       type: "runtime-proc";
-      operation: "access";
+      operation: "exec-access";
       transport: WorkerProcessTransport;
-      request: WorkerAccessRequest;
       path: string;
       cwd: string;
-    }
-  | {
-      type: "runtime-proc";
-      operation: "access-cancel";
-      transport: WorkerProcessTransport;
-      request: WorkerAccessRequest;
+      completion: SharedArrayBuffer;
     }
   | {
       type: "runtime-proc";
@@ -460,8 +449,8 @@ export class WorkerProcessClient {
   private readonly completion: CompletionContext;
   private readonly initialCwd: string;
   private readonly cgroup: string | undefined;
-  private accesses?: Map<number, Int32Array>;
-  private nextAccess = 1;
+  /** Lazily allocated 8-byte completion cell, reused only after observing `DONE`. */
+  private execAccessCells?: Int32Array;
   /** Resolved at construction; a page root may attach its owner channel later. */
   private ownerLane?: OwnerLaneTurns;
   private ttyTransportCache?: OwnerTtyClientTransport;
@@ -613,77 +602,65 @@ export class WorkerProcessClient {
   }
   private admit(): void {
     if (readOutcome(this.signals.outcome)) {
-      this.retireAccesses();
+      this.retireExecAccess();
       throw new ProcessError(ProcessErrno.SRCH, "process has exited");
     }
   }
-  accessStart(pid: number, path: string, cwd: string): number {
+  requestExecAccess(pid: number, path: string, cwd: string): ExecAccessTicket {
     this.admit();
     if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid querying process");
-    if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0"))
+    if (!isValidExecAccessInput(path, cwd)) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if (
-      (this.accesses ? mapSize(this.accesses) : 0) >= MAX_ACCESS_REQUESTS ||
-      this.nextAccess > 0x7fffffff
-    )
-      return -ProcessErrno.AGAIN;
-    const id = this.nextAccess++,
-      cells = new Int32ArrayConstructor(allocateSharedControl(8));
-    mapSet((this.accesses ??= new MapConstructor()), id, cells);
+    }
+    const cells =
+      this.execAccessCells ??
+      (this.execAccessCells = new Int32ArrayConstructor(
+        allocateSharedControl(EXEC_ACCESS_COMPLETION_BYTES),
+      ));
+    atomicsStore(cells, EXEC_ACCESS_CELL.RESULT, 0);
+    atomicsStore(cells, EXEC_ACCESS_CELL.STATE, ExecAccessState.PENDING);
+    const detach = (): void => {
+      if (this.execAccessCells === cells) this.execAccessCells = undefined;
+    };
     try {
       this.options.postMessage({
         type: "runtime-proc",
-        operation: "access",
+        operation: "exec-access",
         transport: this.options.transport,
-        request: { id, completion: typedArrayBuffer(cells) as SharedArrayBuffer },
         path,
         cwd,
+        completion: typedArrayBuffer(cells) as SharedArrayBuffer,
       });
     } catch (error) {
-      atomicsStore(cells, 0, 2);
-      mapDelete(this.accesses, id);
+      atomicsStore(cells, EXEC_ACCESS_CELL.STATE, ExecAccessState.CANCELLED);
+      detach();
       throw error;
     }
-    return id;
+    return {
+      poll: () =>
+        atomicsLoad(cells, EXEC_ACCESS_CELL.STATE) === ExecAccessState.DONE
+          ? atomicsLoad(cells, EXEC_ACCESS_CELL.RESULT)
+          : undefined,
+      cancel: () => {
+        const previous = atomicsCompareExchange(
+          cells,
+          EXEC_ACCESS_CELL.STATE,
+          ExecAccessState.PENDING,
+          ExecAccessState.CANCELLED,
+        );
+        if (previous === ExecAccessState.DONE) {
+          return atomicsLoad(cells, EXEC_ACCESS_CELL.RESULT);
+        }
+        detach();
+        return undefined;
+      },
+    };
   }
-  private access(pid: number, id: number): Int32Array {
-    this.admit();
-    if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid querying process");
-    const cells = this.accesses ? mapGet(this.accesses, id) : undefined;
-    if (!cells || atomicsLoad(cells, 0) === 2) {
-      if (this.accesses) mapDelete(this.accesses, id);
-      throw new ProcessError(ProcessErrno.BADF, "unknown executable query");
-    }
-    return cells;
-  }
-  accessReady(pid: number, id: number): boolean {
-    return atomicsLoad(this.access(pid, id), 0) === 1;
-  }
-  accessTake(pid: number, id: number): number {
-    const cells = this.access(pid, id);
-    if (atomicsLoad(cells, 0) === 0) return -ProcessErrno.AGAIN;
-    atomicsStore(cells, 0, 2);
-    mapDelete(this.accesses!, id);
-    return atomicsLoad(cells, 1);
-  }
-  accessCancel(pid: number, id: number): number {
-    const cells = this.access(pid, id);
-    atomicsStore(cells, 0, 2);
-    mapDelete(this.accesses!, id);
-    this.options.postMessage({
-      type: "runtime-proc",
-      operation: "access-cancel",
-      transport: this.options.transport,
-      request: { id, completion: typedArrayBuffer(cells) as SharedArrayBuffer },
-    });
-    return 0;
-  }
-  private retireAccesses(): void {
-    if (!this.accesses) return;
-    mapForEach(this.accesses, (cells) => {
-      atomicsStore(cells, 0, 2);
-    });
-    mapClear(this.accesses);
+  private retireExecAccess(): void {
+    const cells = this.execAccessCells;
+    if (!cells) return;
+    atomicsStore(cells, EXEC_ACCESS_CELL.STATE, ExecAccessState.CANCELLED);
+    this.execAccessCells = undefined;
   }
   /** Blocking spawn for a caller that may wait on its process wake. */
   spawn(parentPid: number, request: SpawnRequest): number {
@@ -1436,7 +1413,7 @@ export class WorkerProcessClient {
     } catch (error) {
       if (!isCollectedProcess(error) || !isInstance(outcome, OutcomeCell) || outcome.valid())
         throw error;
-      this.retireAccesses();
+      this.retireExecAccess();
       return false;
     }
     const siblings =
@@ -1444,7 +1421,7 @@ export class WorkerProcessClient {
         ? terminateDirectorySiblings(transport, logicalPid, processKind, winner.code)
         : [];
     settleDirectoryJobLifetimes(transport.directory);
-    this.retireAccesses();
+    this.retireExecAccess();
     if (winner.kind !== "signaled" || !revokeProcess) {
       this.announceExit();
       return true;
@@ -1520,7 +1497,7 @@ export class WorkerProcessClient {
       winner = select();
     } catch (error) {
       const selected = this.collectedOutcome(error);
-      this.retireAccesses();
+      this.retireExecAccess();
       return selected;
     }
     if (winner) this.completeSelectedOutcome(winner);

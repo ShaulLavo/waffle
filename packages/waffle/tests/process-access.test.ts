@@ -1,29 +1,39 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { afterEach, expect, spyOn, test } from "bun:test";
-import { BrowserProcessBroker } from "../browser/process-broker";
-import { DescriptorTable } from "../core/descriptors";
+import { afterEach, expect, test } from "bun:test";
+import { BrowserProcessBroker } from "../browser/process-broker.js";
+import { DescriptorTable } from "../core/descriptors.js";
+import { inspectDefaultLauncherAbi } from "../core/preview1-abi.js";
+import { rewriteInterrupts } from "../interrupt/rewriter.js";
 import {
   createMockVfsExecutableRegistry,
   lookupTestVfsExecutable,
   testVfsFileRevision,
 } from "./fixtures/vfs-executable-registry.js";
 import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
-import { ProcessABI } from "../proc/abi";
-import { ProcessIdentityAllocator } from "../proc/identity";
-import { ProcessSupervisor } from "../proc/supervisor";
-import { ProcessTable } from "../proc/table";
+import { ProcessABI } from "../proc/abi.js";
+import { EXEC_ACCESS_CELL, ExecAccessState } from "../proc/exec.js";
+import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { ExecutableRegistry } from "../proc/registry.js";
+import { requestSignal } from "../proc/signals.js";
+import { ProcessSupervisor } from "../proc/supervisor.js";
+import { ProcessTable } from "../proc/table.js";
+import { ProcessErrno, Signal } from "../proc/types.js";
 import {
-  MAX_ACCESS_REQUESTS,
   WorkerProcessClient,
   createWorkerProcessTransport,
+  wakeWorkerProcess,
   workerProcessSlots,
   type WorkerProcessMessage,
-} from "../proc/worker-client";
+} from "../proc/worker-client.js";
+import type { ExecAccessWorkerCallResult } from "./fixtures/exec-access-worker.js";
 
 const filesystems: TestVfs[] = [];
+const activeWorkers: Worker[] = [];
 afterEach(() => {
+  for (const worker of activeWorkers.splice(0)) worker.terminate();
   for (const fs of filesystems.splice(0)) fs.close();
 });
+
 function testFilesystem(): TestVfs {
   const fs = new TestVfs();
   filesystems.push(fs);
@@ -31,34 +41,78 @@ function testFilesystem(): TestVfs {
 }
 
 const encoder = new TextEncoder();
+
 function gate() {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
+  return Promise.withResolvers<void>();
 }
-async function fixture() {
+
+function execAccessWasmBytes(options?: {
+  readonly imports?: readonly {
+    name: string;
+    params: readonly number[];
+    results: readonly number[];
+  }[];
+}): Uint8Array {
+  const specs = options?.imports ?? [
+    { name: "exec_access", params: [0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] },
+    { name: "interrupted", params: [], results: [0x7f] },
+    { name: "getpid", params: [], results: [0x7f] },
+  ];
+  const encodeStr = (text: string): number[] => {
+    const bytes = Array.from(encoder.encode(text));
+    return [bytes.length].concat(bytes);
+  };
+  const section = (id: number, body: readonly number[]): number[] => [id, body.length].concat(body);
+  const types = [specs.length].concat(
+    specs.flatMap((s) => [0x60, s.params.length].concat(s.params, [s.results.length], s.results)),
+  );
+  const imports = [specs.length].concat(
+    specs.flatMap((s, idx) => encodeStr("runtime_proc").concat(encodeStr(s.name), [0, idx])),
+  );
+  const exports = [specs.length].concat(
+    specs.flatMap((s, idx) => encodeStr(s.name).concat([0, idx])),
+  );
+  return new Uint8Array(
+    [0, 97, 115, 109, 1, 0, 0, 0].concat(
+      section(1, types),
+      section(2, imports),
+      section(7, exports),
+    ),
+  );
+}
+
+async function createAsyncVfsFixture(options?: {
+  readonly commandPrograms?: "byte-backed" | "guest";
+  readonly kernelCwd?: string;
+}) {
   const fs = testFilesystem();
   fs.writeFile("/bin/guest", new Uint8Array(), 0o755);
-  fs.writeFile("/bin/plain", new Uint8Array(), 0o755);
+  fs.writeFile("/bin/plain", encoder.encode("not-wasm"), 0o755);
+  fs.writeFile("/bin/raw.wasm", new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), 0o755);
   fs.mkdirp("/bin/sub");
+  fs.writeFile("/bin/sub/local-tool", new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), 0o755);
+
   let deferred: ReturnType<typeof gate> | undefined;
   let lookupStarted: ReturnType<typeof gate> | undefined;
-  let loads = 0,
-    activations = 0,
-    launches = 0,
-    transfers = 0,
-    waits = 0;
-  const lookups: string[] = [];
+  let loads = 0;
+  let activations = 0;
+  let launches = 0;
+  let transfers = 0;
+  const lookups: { path: string; cwdPid?: number }[] = [];
+
   const reg = createMockVfsExecutableRegistry({
-    lookup: async (path) => {
-      lookups.push(path);
+    lookup: async (path, cwdContext) => {
+      const cwdPid = cwdContext && "pid" in cwdContext ? cwdContext.pid : undefined;
+      lookups.push({ path, ...(cwdPid === undefined ? {} : { cwdPid }) });
       if (deferred) {
-        lookupStarted?.release();
+        lookupStarted?.resolve();
         await deferred.promise;
       }
-      return lookupTestVfsExecutable(fs, path);
+      const effectivePath =
+        !path.startsWith("/") && cwdContext && options?.kernelCwd
+          ? `${options.kernelCwd}/${path}`
+          : path;
+      return lookupTestVfsExecutable(fs, effectivePath);
     },
     revisionForPath: (path) => testVfsFileRevision(fs, path),
   });
@@ -66,14 +120,17 @@ async function fixture() {
   const register = () =>
     reg.register("/bin/guest", {
       adapter: "test",
+      interruptible: true,
+      execution: { kind: "guest", launch: () => ({ terminate() {} }) },
       module: () => {
         loads++;
         throw new Error("query must not load modules");
       },
     });
   register();
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities);
+
+  const identities = new ProcessIdentityAllocator();
+  const table = new ProcessTable(identities);
   const broker = new BrowserProcessBroker({
     reservations: testReservations(),
     identities,
@@ -81,7 +138,7 @@ async function fixture() {
     registry,
     activate: async () => {
       activations++;
-      return import("../proc");
+      return import("../proc/index.js");
     },
     filesystem: {
       connect() {
@@ -96,15 +153,31 @@ async function fixture() {
       throw new Error("query must not launch processes");
     },
   });
-  const transport = createWorkerProcessTransport({
+
+  const baseTransport = createWorkerProcessTransport({
     pid: identities.pid(),
     job: identities.job(),
     identity: identities.buffer,
   });
-  transport.data = { filesystem: createFilesystemIdentity() };
+  const transport = options?.commandPrograms
+    ? { ...baseTransport, hostPrograms: options.commandPrograms }
+    : baseTransport;
+  const fsIdentity = createFilesystemIdentity();
+  transport.data = { filesystem: fsIdentity };
   await broker.adoptRuntimeRoot(transport, { memory: [] });
-  const descriptors = new DescriptorTable(),
-    messages: WorkerProcessMessage[] = [];
+
+  const supervisor = new ProcessSupervisor({
+    registry,
+    ...(options?.commandPrograms ? { commandPrograms: () => options.commandPrograms } : {}),
+    launch() {
+      launches++;
+      throw new Error("query must not launch processes");
+    },
+  });
+  const supervisorRoot = supervisor.createRoot();
+
+  const descriptors = new DescriptorTable();
+  const messages: WorkerProcessMessage[] = [];
   const codec = {
     export() {
       transfers++;
@@ -127,6 +200,8 @@ async function fixture() {
     },
   });
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+  const waitLog: { timeout: number; expected: number }[] = [];
+  let onWait: ((timeout: number, word: Int32Array, expected: number) => void) | undefined;
   const abi = new ProcessABI({
     processIdentity: client.processIdentity,
     memory,
@@ -136,77 +211,124 @@ async function fixture() {
     service: client,
     signals: client.signals,
     wake: client.wake,
-    wait() {
-      waits++;
-      throw new Error("nonblocking executable query slept");
+    wait(timeout, word, expected) {
+      waitLog.push({ timeout, expected });
+      if (onWait) {
+        onWait(timeout, word as Int32Array, expected);
+        return;
+      }
+      throw new Error("unexpected blocking wait in deterministic test");
     },
   });
-  const put = (value: string, offset: number) => {
+  const put = (value: string, offset: number): number => {
     const bytes = encoder.encode(value);
     new Uint8Array(memory.buffer).set(bytes, offset);
     return bytes.length;
   };
-  const start = (path = "./guest", cwd = "/bin", mode = 1) =>
-    abi.imports.access_start!(1024, put(path, 1024), 2048, put(cwd, 2048), mode);
-  const poll = (id: number) => {
-    const view = new DataView(memory.buffer);
-    view.setUint32(256, 5, true);
-    view.setUint32(260, id, true);
-    view.setBigUint64(264, 99n, true);
-    return abi.imports.poll!(256, 1, 0, 512);
-  };
   const deliver = () =>
-    messages.splice(0).map((message) => broker.runtimeMessage(message, client.pid));
+    Promise.all(messages.splice(0).map((message) => broker.runtimeMessage(message, client.pid)));
+
   return {
     fs,
+    fsIdentity,
     registry,
     register,
     unregister: (path: string) => reg.unregister(path),
     broker,
+    supervisor,
+    supervisorRoot,
     transport,
     table,
     client,
     memory,
     abi,
     put,
-    start,
-    poll,
     deliver,
     messages,
     lookups,
+    waitLog,
+    setOnWait(
+      handler: ((timeout: number, word: Int32Array, expected: number) => void) | undefined,
+    ) {
+      onWait = handler;
+    },
     defer() {
       deferred = gate();
       lookupStarted = gate();
-      return { ...deferred, started: lookupStarted.promise };
+      return {
+        release: () => {
+          deferred?.resolve();
+          deferred = undefined;
+        },
+        started: lookupStarted.promise,
+      };
     },
-    counts: () => ({ loads, activations, launches, transfers, waits }),
+    counts: () => ({ loads, activations, launches, transfers }),
     async close() {
-      deferred?.release();
+      deferred?.resolve();
+      supervisor.dispose();
       await broker.dispose();
       descriptors.dispose();
     },
   };
 }
 
-test("deferred executable query returns through Wasm while the guest scheduler stays live", async () => {
-  const f = await fixture(),
-    gate = f.defer();
-  const nativeWait = Atomics.wait;
-  const wait = spyOn(Atomics, "wait").mockImplementation((array, index, value, timeout) => {
-    if (array.buffer === f.client.wake.buffer) throw new Error("access called Atomics.wait");
-    return nativeWait(array as Int32Array, index, value as number, timeout);
+function runWorkerExecAccess(
+  broker: BrowserProcessBroker,
+  transport: ReturnType<typeof createWorkerProcessTransport>,
+  calls: readonly { readonly path: string; readonly cwd: string }[],
+  options?: {
+    readonly installHandledSignal?: number;
+    readonly readInterruptedAfter?: boolean;
+    readonly onMessage?: (
+      message: WorkerProcessMessage,
+      forward: () => Promise<void>,
+    ) => Promise<void> | void;
+  },
+): Promise<readonly ExecAccessWorkerCallResult[]> {
+  const worker = new Worker(new URL("./fixtures/exec-access-worker.ts", import.meta.url));
+  activeWorkers.push(worker);
+  const done = Promise.withResolvers<readonly ExecAccessWorkerCallResult[]>();
+  const pendingBrokerCalls: Promise<void>[] = [];
+  worker.onmessage = (event: MessageEvent) => {
+    const data = event.data as
+      | { kind: "runtime-proc"; message: WorkerProcessMessage }
+      | { kind: "done"; results: readonly ExecAccessWorkerCallResult[] }
+      | { kind: "error"; message: string };
+    if (data.kind === "runtime-proc") {
+      const forward = () => broker.runtimeMessage(data.message, transport.pid);
+      const task = Promise.resolve(
+        options?.onMessage ? options.onMessage(data.message, forward) : forward(),
+      ).catch((error) => done.reject(error));
+      pendingBrokerCalls.push(task);
+      return;
+    }
+    if (data.kind === "error") {
+      done.reject(new Error(data.message));
+      return;
+    }
+    void Promise.allSettled(pendingBrokerCalls).then(() => done.resolve(data.results));
+  };
+  worker.onerror = (event) => done.reject(new Error(event.message || "worker error"));
+  worker.postMessage({
+    transport,
+    moduleBytes: execAccessWasmBytes(),
+    calls,
+    installHandledSignal: options?.installHandledSignal,
+    readInterruptedAfter: options?.readInterruptedAfter,
   });
-  let pending: Promise<void>[] = [];
+  return done.promise.finally(() => {
+    worker.terminate();
+  });
+}
+
+test("migrated Wasm guest in a Worker runs runtime_proc.exec_access synchronously against async VFS while page scheduler stays live", async () => {
+  const f = await createAsyncVfsFixture();
+  const deferred = f.defer();
   try {
-    const guest = new WebAssembly.Instance(accessModule(), { runtime_proc: f.abi.imports });
-    const calls = guest.exports as Record<string, (...args: number[]) => number>;
-    const id = calls.access_start!(1024, f.put("guest", 1024), 2048, f.put("/bin", 2048), 1);
-    expect(id).toBeGreaterThan(0);
-    pending = f.deliver();
-    await gate.started;
-    expect(calls.access_take!(id)).toBe(-6);
-    expect(f.poll(id)).toBe(0);
-    // An async guest's scheduler can run a real task while the page lookup is pending.
+    const run = runWorkerExecAccess(f.broker, f.transport, [{ path: "guest", cwd: "/bin" }]);
+    await deferred.started;
+    // Page scheduler stays completely live while the Worker blocks on Atomics.wait.
     let scheduled = false;
     await new Promise<void>((resolve) =>
       setTimeout(() => {
@@ -215,320 +337,22 @@ test("deferred executable query returns through Wasm while the guest scheduler s
       }, 0),
     );
     expect(scheduled).toBe(true);
-    expect(calls.getpid!()).toBe(f.client.pid);
-    expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0, waits: 0 });
-    gate.release();
-    await Promise.all(pending);
-    expect(calls.access_take!(id)).toBe(0);
-  } finally {
-    wait.mockRestore();
-    gate.release();
-    await Promise.all(pending);
-    await f.close();
-  }
-});
-
-test("completion before poll is visible with its result and common wake; take consumes exactly once", async () => {
-  const f = await fixture();
-  try {
-    const before = Atomics.load(f.client.wake, 0),
-      id = f.start();
-    await Promise.all(f.deliver());
-    expect(Atomics.load(f.client.wake, 0)).toBeGreaterThan(before);
-    expect(f.poll(id)).toBe(1);
-    const view = new DataView(f.memory.buffer);
-    expect(view.getBigUint64(512, true)).toBe(99n);
-    expect(view.getUint32(520, true)).toBe(5);
-    expect(f.abi.imports.access_take!(id)).toBe(0);
-    expect(f.abi.imports.access_take!(id)).toBe(-8);
-    expect(f.poll(id)).toBe(-8);
+    expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0 });
+    deferred.release();
+    const results = await run;
+    expect(results).toEqual([{ result: 0, interrupted: 0, pid: f.transport.pid }]);
     expect(workerProcessSlots(f.transport)).toEqual([f.transport.slot]);
     expect(Array.from(f.table.values())).toHaveLength(0);
-    expect(f.client.options.descriptors.get(0)).toBeUndefined();
-    expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0, waits: 0 });
+    expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0 });
   } finally {
+    deferred.release();
     await f.close();
   }
 });
 
-test("cancel retires ownership across structured clones and discards a late completion", async () => {
-  const f = await fixture(),
-    gate = f.defer();
-  let pending: Promise<void>[] = [];
-  try {
-    const id = f.start();
-    pending = f.deliver();
-    await gate.started;
-    expect(f.abi.imports.access_cancel!(id)).toBe(0);
-    await Promise.all(f.deliver());
-    const sequence = Atomics.load(f.client.wake, 0);
-    expect(f.abi.imports.access_take!(id)).toBe(-8);
-    expect(f.abi.imports.access_cancel!(id)).toBe(-8);
-    gate.release();
-    await Promise.all(pending);
-    expect(Atomics.load(f.client.wake, 0)).toBe(sequence);
-    const next = f.start();
-    expect(next).toBeGreaterThan(id);
-    await Promise.all(f.deliver());
-    expect(f.abi.imports.access_take!(next)).toBe(0);
-  } finally {
-    gate.release();
-    await Promise.all(pending);
-    await f.close();
-  }
-});
-
-for (const death of ["exit", "signal", "dispose"] as const)
-  test(`${death} retires pending executable queries without waiting for lookup`, async () => {
-    const f = await fixture(),
-      gate = f.defer();
-    let pending: Promise<void>[] = [];
-    try {
-      const id = f.start();
-      const message = f.messages[0]!;
-      if (message.operation !== "access") throw new Error("missing query");
-      const cells = new Int32Array(message.request.completion);
-      pending = f.deliver();
-      await gate.started;
-      if (death === "exit") {
-        f.client.exit({ kind: "exited", code: 0 });
-        await f.broker.rootExit(f.client.pid, 0);
-      } else if (death === "signal") {
-        f.client.defaultSignal(f.client.pid, 9);
-        f.broker.revokeRuntimeProcess(f.client.pid);
-      } else await f.broker.dispose();
-      expect(Atomics.load(cells, 0)).toBe(2);
-      const sequence = Atomics.load(f.client.wake, 0);
-      gate.release();
-      await Promise.all(pending);
-      expect(Atomics.load(cells, 0)).toBe(2);
-      expect(Atomics.load(f.client.wake, 0)).toBe(sequence);
-      expect(f.abi.imports.access_take!(id)).toBe(-71);
-      expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0, waits: 0 });
-    } finally {
-      gate.release();
-      await Promise.all(pending);
-      await f.close();
-    }
-  });
-
-test("submission copies path and absolute cwd before guest memory changes", async () => {
-  const f = await fixture();
-  try {
-    const id = f.start("../guest", "/bin/sub");
-    new Uint8Array(f.memory.buffer).fill(0, 1024, 4096);
-    f.memory.grow(1);
-    await Promise.all(f.deliver());
-    expect(f.abi.imports.access_take!(id)).toBe(0);
-    expect(f.messages).toHaveLength(0);
-    expect(f.lookups).toContain("/bin/sub/../guest");
-  } finally {
-    await f.close();
-  }
-});
-
-for (const [path, cwd, expected] of [
-  ["guest", "/bin", 0],
-  ["./guest", "/bin", 0],
-  ["../guest", "/bin/sub", 0],
-  ["﻿guest", "/bin", -44],
-  ["/bin/guest", "/no-such-cwd", 0],
-  ["/bin/guest/../guest", "/", -54],
-  ["/absent/../bin/guest", "/", -44],
-  ["missing", "/bin", -44],
-  ["plain", "/bin", -45],
-  ["sub", "/bin", -2],
-] as const)
-  test(`query ${path} from ${cwd} returns ${expected} without loading or spawning`, async () => {
-    const f = await fixture();
-    try {
-      const id = f.start(path, cwd);
-      expect(id).toBeGreaterThan(0);
-      await Promise.all(f.deliver());
-      expect(f.abi.imports.access_take!(id)).toBe(expected);
-      expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0, waits: 0 });
-    } finally {
-      await f.close();
-    }
-  });
-
-for (const change of ["unregister", "unlink"] as const)
-  test(`query and spawn revalidate ${change} after an earlier success`, async () => {
-    const f = await fixture();
-    const supervisor = new ProcessSupervisor({
-      registry: f.registry,
-      launch() {
-        throw new Error("must reject before launch");
-      },
-    });
-    try {
-      const first = f.start();
-      await Promise.all(f.deliver());
-      expect(f.abi.imports.access_take!(first)).toBe(0);
-      if (change === "unregister") f.unregister("/bin/guest");
-      else f.fs.remove("/bin/guest");
-      const second = f.start();
-      await Promise.all(f.deliver());
-      expect(f.abi.imports.access_take!(second)).toBe(change === "unlink" ? -44 : -45);
-      const root = supervisor.createRoot();
-      const child = supervisor.reserveSpawn(root, {
-        executable: "./guest",
-        argv: [],
-        env: {},
-        cwd: "/bin",
-        job: 0,
-        fds: [],
-      });
-      await supervisor.start(child);
-      expect(await supervisor.waitForExit(root, child)).toMatchObject({
-        kind: "start-failed",
-        error: change === "unlink" ? "ENOENT" : "ENOEXEC",
-      });
-      expect(f.counts().loads).toBe(0);
-    } finally {
-      supervisor.dispose();
-      await f.close();
-    }
-  });
-
-test("live requests are bounded and take/cancel release capacity without recycling IDs", async () => {
-  const f = await fixture();
-  try {
-    const ids = Array.from({ length: MAX_ACCESS_REQUESTS }, () => f.start());
-    expect(ids.every((id) => id > 0)).toBe(true);
-    expect(f.start()).toBe(-6);
-    expect(f.abi.imports.access_cancel!(ids[0]!)).toBe(0);
-    const extra = f.start();
-    expect(extra).toBeGreaterThan(ids.at(-1)!);
-    await Promise.all(f.deliver());
-    expect(f.start()).toBe(-6); // Completed but untaken requests still own their slots.
-    expect(f.abi.imports.access_take!(ids[1]!)).toBe(0);
-    const next = f.start();
-    expect(next).toBeGreaterThan(extra);
-    expect(f.abi.imports.access_cancel!(next)).toBe(0);
-    await Promise.all(f.deliver());
-  } finally {
-    await f.close();
-  }
-});
-
-test("invalid mode, encoding, empty/NUL paths, relative cwd and memory faults never submit requests", async () => {
-  const f = await fixture();
-  try {
-    for (const mode of [0, 2, 3, 4, 5, -1]) expect(f.start("guest", "/bin", mode)).toBe(-28);
-    for (const [path, cwd] of [
-      ["", "/bin"],
-      ["a\0b", "/bin"],
-      ["guest", "bin"],
-      ["guest", ""],
-      ["guest", "/bin\0"],
-    ])
-      expect(f.start(path, cwd)).toBe(-28);
-    new Uint8Array(f.memory.buffer)[1024] = 255;
-    expect(f.abi.imports.access_start!(1024, 1, 2048, f.put("/bin", 2048), 1)).toBe(-28);
-    expect(f.abi.imports.access_start!(65536, 1, 2048, 4, 1)).toBe(-21);
-    expect(f.abi.imports.access_start!(1024, f.put("guest", 1024), 65536, 1, 1)).toBe(-21);
-    expect(f.messages).toHaveLength(0);
-    expect(f.abi.imports.access_take!(1)).toBe(-8);
-    expect(f.abi.imports.access_cancel!(1)).toBe(-8);
-  } finally {
-    await f.close();
-  }
-});
-
-function accessModule(): WebAssembly.Module {
-  const functions = [
-    { name: "access_start", typeIndex: 0 },
-    { name: "access_take", typeIndex: 1 },
-    { name: "access_cancel", typeIndex: 1 },
-    { name: "getpid", typeIndex: 2 },
-  ];
-  const string = (text: string) => {
-    const bytes = Array.from(encoder.encode(text));
-    return [bytes.length].concat(bytes);
-  };
-  const section = (id: number, bytes: number[]) => [id, bytes.length].concat(bytes);
-  const types = [
-    3, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f,
-  ];
-  const imports = [functions.length].concat(
-    functions.flatMap(({ name, typeIndex }) =>
-      string("runtime_proc").concat(string(name), [0, typeIndex]),
-    ),
-  );
-  const exports = [functions.length].concat(
-    functions.flatMap(({ name }, i) => string(name).concat([0, i])),
-  );
-  return new WebAssembly.Module(
-    new Uint8Array(
-      [0, 97, 115, 109, 1, 0, 0, 0].concat(
-        section(1, types),
-        section(2, imports),
-        section(7, exports),
-      ),
-    ),
-  );
-}
-
-async function parityFixture(kind: "worker" | "cooperative") {
-  const f = await fixture();
-  const supervisor = new ProcessSupervisor({
-    registry: f.registry,
-    launch() {
-      throw new Error("queries must not launch");
-    },
-  });
-  const root = supervisor.createRoot();
-  const descriptors = supervisor.get(root)!.image.descriptors;
-  const abi =
-    kind === "worker"
-      ? f.abi
-      : new ProcessABI({
-          processIdentity: supervisor.get(root)!.processIdentity,
-          memory: f.memory,
-          fs: f.fs,
-          descriptors,
-          pid: root,
-          service: supervisor,
-          signals: supervisor.get(root)!,
-          wake: f.client.wake,
-          wait() {
-            throw new Error("nonblocking query slept");
-          },
-        });
-  return {
-    ...f,
-    abi,
-    supervisor,
-    root,
-    descriptors,
-    start(path = "./guest", cwd = "/bin", mode = 1) {
-      return abi.imports.access_start!(1024, f.put(path, 1024), 2048, f.put(cwd, 2048), mode);
-    },
-    poll(id: number) {
-      const view = new DataView(f.memory.buffer);
-      view.setUint32(256, 5, true);
-      view.setUint32(260, id, true);
-      view.setBigUint64(264, 99n, true);
-      return abi.imports.poll!(256, 1, 0, 512);
-    },
-    settle: () =>
-      kind === "worker"
-        ? Promise.all(f.deliver())
-        : new Promise<void>((resolve) => setTimeout(resolve, 0)),
-    die() {
-      if (kind === "worker") f.client.defaultSignal(f.client.pid, 9);
-      else supervisor.kill(root, 9);
-    },
-    async close() {
-      supervisor.dispose();
-      await f.close();
-    },
-  };
-}
-
-for (const kind of ["worker", "cooperative"] as const) {
-  for (const [path, cwd, expected] of [
+test("Worker Wasm guest and ProcessSupervisor.execAccess return identical outcomes across paths, live mutations, and empty kernel cwd", async () => {
+  const f = await createAsyncVfsFixture({ kernelCwd: "/bin/sub" });
+  const cases: readonly [string, string, number][] = [
     ["guest", "/bin", 0],
     ["./guest", "/bin", 0],
     ["../guest", "/bin/sub", 0],
@@ -536,142 +360,312 @@ for (const kind of ["worker", "cooperative"] as const) {
     ["/../bin/guest", "/", 0],
     ["../bin/guest", "/", 0],
     ["/bin/../../bin/guest", "/", 0],
+    ["raw.wasm", "/bin", 0],
+    ["local-tool", "", 0],
     ["missing", "/bin", -44],
     ["plain", "/bin", -45],
     ["sub", "/bin", -2],
     ["/bin/guest/", "/", -54],
     ["/bin/guest/../guest", "/", -54],
     ["/missing/../bin/guest", "/", -44],
-    ["﻿guest", "/bin", -44],
-  ] as const)
-    test(`${kind} access parity: ${path} from ${cwd} gives ${expected}`, async () => {
-      const f = await parityFixture(kind);
-      try {
-        const before = Atomics.load(f.client.wake, 0),
-          id = f.start(path, cwd);
-        expect(id).toBeGreaterThan(0);
-        await f.settle();
-        expect(Atomics.load(f.client.wake, 0)).toBeGreaterThan(before);
-        expect(f.poll(id)).toBe(1);
-        expect(f.abi.imports.access_take!(id)).toBe(expected);
-        expect(f.abi.imports.access_take!(id)).toBe(-8);
-        expect(Array.from(f.supervisor.table.values())).toHaveLength(1);
-        expect(f.descriptors.get(0)).toBeUndefined();
-        expect(f.counts()).toEqual({
-          loads: 0,
-          activations: 0,
-          launches: 0,
-          transfers: 0,
-          waits: 0,
-        });
-      } finally {
-        await f.close();
-      }
+    ["\uFEFFguest", "/bin", -44],
+  ];
+  try {
+    const workerResults = await runWorkerExecAccess(
+      f.broker,
+      f.transport,
+      cases.map(([path, cwd]) => ({ path, cwd })),
+    );
+    for (let i = 0; i < cases.length; i++) {
+      const [path, cwd, expected] = cases[i]!;
+      expect(workerResults[i]!.result, `worker ${path} from ${cwd}`).toBe(expected);
+      expect(await f.supervisor.execAccess(f.supervisorRoot, path, cwd), `sup ${path}`).toBe(
+        expected,
+      );
+    }
+    // Empty cwd forwarded the caller's kernel filesystem PID via cwdContext.
+    expect(f.lookups.some((l) => l.path === "local-tool" && l.cwdPid === f.fsIdentity.pid)).toBe(
+      true,
+    );
+
+    // Live revalidation after unregister (-ENOEXEC) and unlink (-ENOENT).
+    f.unregister("/bin/guest");
+    const afterUnreg = await runWorkerExecAccess(f.broker, f.transport, [
+      { path: "./guest", cwd: "/bin" },
+    ]);
+    expect(afterUnreg[0]!.result).toBe(-45);
+    expect(await f.supervisor.execAccess(f.supervisorRoot, "./guest", "/bin")).toBe(-45);
+
+    f.fs.remove("/bin/guest");
+    const afterUnlink = await runWorkerExecAccess(f.broker, f.transport, [
+      { path: "./guest", cwd: "/bin" },
+    ]);
+    expect(afterUnlink[0]!.result).toBe(-44);
+    expect(await f.supervisor.execAccess(f.supervisorRoot, "./guest", "/bin")).toBe(-44);
+    expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0 });
+  } finally {
+    await f.close();
+  }
+});
+
+test("Worker exec_access enforces caller commandPrograms policy parity (raw \\0asm admitted, plain rejected EACCES)", async () => {
+  const f = await createAsyncVfsFixture({ commandPrograms: "byte-backed" });
+  try {
+    const record = f.supervisor.get(f.supervisorRoot)!;
+    const results = await runWorkerExecAccess(f.broker, f.transport, [
+      { path: "/bin/raw.wasm", cwd: "/" },
+      { path: "/bin/guest", cwd: "/" },
+      { path: "/bin/plain", cwd: "/" },
+    ]);
+    expect(results.map((r) => r.result)).toEqual([0, 0, -2]);
+    expect(await f.supervisor.execAccess(record.pid, "/bin/raw.wasm", "/")).toBe(0);
+    expect(await f.supervisor.execAccess(record.pid, "/bin/guest", "/")).toBe(0);
+    expect(await f.supervisor.execAccess(record.pid, "/bin/plain", "/")).toBe(-2);
+  } finally {
+    await f.close();
+  }
+});
+
+test("sample-before-check handles a wake forced between check and park with zero timer backstop", async () => {
+  const f = await createAsyncVfsFixture();
+  try {
+    f.setOnWait((timeout, word, expected) => {
+      // Zero timer backstop: exec_access always passes Infinity.
+      expect(timeout).toBe(Infinity);
+      expect(Atomics.load(word, 0)).toBe(expected);
+      // Simulate broker publishing DONE and incrementing wake right after sequence was sampled.
+      const msg = f.messages.shift();
+      if (!msg || msg.operation !== "exec-access") throw new Error("expected exec-access message");
+      const cells = new Int32Array(msg.completion);
+      Atomics.store(cells, EXEC_ACCESS_CELL.RESULT, -44);
+      Atomics.store(cells, EXEC_ACCESS_CELL.STATE, ExecAccessState.DONE);
+      wakeWorkerProcess(f.transport);
     });
+    const result = f.abi.imports.exec_access!(
+      1024,
+      f.put("missing", 1024),
+      2048,
+      f.put("/bin", 2048),
+    );
+    expect(result).toBe(-44);
+    expect(f.waitLog).toHaveLength(1);
+    expect(f.waitLog[0]!.timeout).toBe(Infinity);
+  } finally {
+    await f.close();
+  }
+});
 
-  test(`${kind} access parity: pending queries keep scheduler live and cancellation drops late completion`, async () => {
-    const f = await parityFixture(kind),
-      deferred = f.defer();
-    let pending: Promise<unknown> | undefined;
-    try {
-      const id = f.start();
-      expect(id).toBeGreaterThan(0);
-      pending = f.settle();
-      await deferred.started;
-      expect(f.abi.imports.access_take!(id)).toBe(-6);
-      expect(f.poll(id)).toBe(0);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      expect(f.abi.imports.getpid!()).toBe(kind === "worker" ? f.client.pid : f.root);
-      expect(f.abi.imports.access_cancel!(id)).toBe(0);
-      const sequence = Atomics.load(f.client.wake, 0);
-      deferred.release();
-      await pending;
-      await f.settle();
-      expect(f.abi.imports.access_take!(id)).toBe(-8);
-      expect(Atomics.load(f.client.wake, 0)).toBe(sequence);
-      expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0, waits: 0 });
-    } finally {
-      deferred.release();
-      await pending;
-      await f.close();
-    }
-  });
+test("handled signal interrupts pending exec_access with -EINTR, leaves signal unconsumed, detaches cell, and allows a clean next query", async () => {
+  const f = await createAsyncVfsFixture();
+  const deferred = f.defer();
+  let firstMsg!: Extract<WorkerProcessMessage, { operation: "exec-access" }>;
+  let firstSettled!: Promise<void>;
+  let callIndex = 0;
+  try {
+    const run = runWorkerExecAccess(
+      f.broker,
+      f.transport,
+      [
+        { path: "guest", cwd: "/bin" },
+        { path: "guest", cwd: "/bin" },
+      ],
+      {
+        installHandledSignal: Signal.SIGUSR1,
+        readInterruptedAfter: true,
+        onMessage: async (message, forward) => {
+          callIndex++;
+          if (callIndex === 1) {
+            if (message.operation !== "exec-access") throw new Error("expected exec-access");
+            firstMsg = message;
+            firstSettled = forward();
+            await deferred.started;
+            requestSignal(f.client.signals, Signal.SIGUSR1);
+            wakeWorkerProcess(f.transport);
+            return;
+          }
+          // Second query runs while first lookup is STILL paused in VFS; release gate only after 2nd submits!
+          deferred.release();
+          await forward();
+        },
+      },
+    );
+    const results = await run;
+    await firstSettled;
+    // Call 1 interrupted with -27 (-EINTR) and left SIGUSR1 unconsumed for interrupted().
+    expect(results[0]).toEqual({
+      result: -27,
+      interrupted: Signal.SIGUSR1,
+      pid: f.transport.pid,
+    });
+    // Abandoned cell stayed CANCELLED (2) even after first lookup finished.
+    expect(Atomics.load(new Int32Array(firstMsg.completion), EXEC_ACCESS_CELL.STATE)).toBe(
+      ExecAccessState.CANCELLED,
+    );
+    // Call 2 allocated a fresh cell and succeeded cleanly.
+    expect(results[1]).toEqual({ result: 0, interrupted: 0, pid: f.transport.pid });
+  } finally {
+    deferred.release();
+    await f.close();
+  }
+});
 
-  test(`${kind} access parity: bounds, live registration checks and death retirement`, async () => {
-    const f = await parityFixture(kind);
-    try {
-      const ids = Array.from({ length: MAX_ACCESS_REQUESTS }, () => f.start());
-      expect(ids.every((id) => id > 0)).toBe(true);
-      expect(f.start()).toBe(-6);
-      await f.settle();
-      expect(f.start()).toBe(-6);
-      expect(f.abi.imports.access_take!(ids[0]!)).toBe(0);
-      f.unregister("/bin/guest");
-      const missingRegistration = f.start();
-      await f.settle();
-      expect(f.abi.imports.access_take!(missingRegistration)).toBe(-45);
-      f.register();
-      f.fs.remove("/bin/guest");
-      const missingFile = f.start();
-      await f.settle();
-      expect(f.abi.imports.access_take!(missingFile)).toBe(-44);
-      f.die();
-      expect(f.abi.imports.access_take!(ids[1]!)).toBe(-71);
-      expect(f.abi.imports.access_cancel!(ids[2]!)).toBe(-71);
-      expect(f.start()).toBe(-71);
-      expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0, waits: 0 });
-    } finally {
-      await f.close();
-    }
-  });
-}
+test("handled-signal / ready-result race leaves handled signal unconsumed for caller consumption (process-consumer semantics)", async () => {
+  const f = await createAsyncVfsFixture();
+  try {
+    f.abi.imports.signal!(Signal.SIGUSR1, 2);
+    f.setOnWait(() => {
+      const msg = f.messages.shift();
+      if (!msg || msg.operation !== "exec-access") throw new Error("expected exec-access");
+      // Both handled signal AND broker DONE publish before wait returns.
+      const cells = new Int32Array(msg.completion);
+      Atomics.store(cells, EXEC_ACCESS_CELL.RESULT, 0);
+      Atomics.store(cells, EXEC_ACCESS_CELL.STATE, ExecAccessState.DONE);
+      requestSignal(f.client.signals, Signal.SIGUSR1);
+      wakeWorkerProcess(f.transport);
+    });
+    const result = f.abi.imports.exec_access!(
+      1024,
+      f.put("guest", 1024),
+      2048,
+      f.put("/bin", 2048),
+    );
+    // Broker result is observed, AND the handled signal stays pending so Rust `take_signal()`
+    // immediately surfaces `Error::Interrupted(SIGUSR1)`.
+    expect(result).toBe(0);
+    expect(f.abi.imports.interrupted!()).toBe(Signal.SIGUSR1);
+  } finally {
+    await f.close();
+  }
+});
 
-for (const kind of ["worker", "cooperative"] as const)
-  test(`${kind} access parity: death discards a pending lookup without a late wake`, async () => {
-    const f = await parityFixture(kind),
-      deferred = f.defer();
-    let pending: Promise<unknown> | undefined;
-    try {
-      const id = f.start();
-      expect(id).toBeGreaterThan(0);
-      pending = f.settle();
-      await deferred.started;
-      f.die();
-      const sequence = Atomics.load(f.client.wake, 0);
-      expect(f.abi.imports.access_take!(id)).toBe(-71);
-      deferred.release();
-      await pending;
-      await f.settle();
-      expect(Atomics.load(f.client.wake, 0)).toBe(sequence);
-      expect(f.abi.imports.access_cancel!(id)).toBe(-71);
-    } finally {
-      deferred.release();
-      await pending;
-      await f.close();
+test("invalid inputs, memory faults, and retired poll kind 5 fail synchronously without submitting requests", async () => {
+  const f = await createAsyncVfsFixture();
+  try {
+    for (const [path, cwd] of [
+      ["", "/bin"],
+      ["a\0b", "/bin"],
+      ["guest", "bin"],
+      ["guest", "/bin\0"],
+    ] as const) {
+      const res = f.abi.imports.exec_access!(1024, f.put(path, 1024), 2048, f.put(cwd, 2048));
+      expect(res, `${path} / ${cwd}`).toBe(-ProcessErrno.INVAL);
     }
-  });
+    new Uint8Array(f.memory.buffer)[1024] = 0xff;
+    expect(f.abi.imports.exec_access!(1024, 1, 2048, f.put("/bin", 2048))).toBe(
+      -ProcessErrno.INVAL,
+    );
+    expect(f.abi.imports.exec_access!(65536, 1, 2048, 4)).toBe(-21);
+    expect(f.abi.imports.exec_access!(1024, f.put("guest", 1024), 65536, 1)).toBe(-21);
+    expect(f.messages).toHaveLength(0);
 
-for (const kind of ["worker", "cooperative"] as const)
-  test(`${kind} access parity: copied inputs, invalid modes and request ownership`, async () => {
-    const f = await parityFixture(kind);
-    try {
-      for (const mode of [0, 2, 3, -1]) expect(f.start("guest", "/bin", mode)).toBe(-28);
-      for (const [path, cwd] of [
-        ["", "/bin"],
-        ["guest", "bin"],
-        ["a\0b", "/bin"],
-      ])
-        expect(f.start(path, cwd)).toBe(-28);
-      const id = f.start("../guest", "/bin/sub");
-      expect(id).toBeGreaterThan(0);
-      new Uint8Array(f.memory.buffer).fill(0, 1024, 4096);
-      f.memory.grow(1);
-      await f.settle();
-      expect(f.abi.imports.access_take!(id)).toBe(0);
-      expect(f.abi.imports.access_cancel!(id)).toBe(-8);
-      expect(f.lookups).toEqual(["/bin/sub/../guest"]);
-      expect(f.counts()).toEqual({ loads: 0, activations: 0, launches: 0, transfers: 0, waits: 0 });
-    } finally {
-      await f.close();
-    }
+    // Poll kind 5 is retired and returns -EINVAL in both poll() and registerPoll().
+    const view = new DataView(f.memory.buffer);
+    view.setUint32(256, 5, true);
+    view.setUint32(260, 1, true);
+    view.setBigUint64(264, 99n, true);
+    expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(-ProcessErrno.INVAL);
+    expect(() => f.abi.registerPoll([{ kind: 5, id: 1 }])).toThrow(
+      /invalid poll subscription kind/,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("standalone sync ProcessABI evaluates exec_access synchronously while unmigrated single-thread async VFS returns -ENOTSUP", async () => {
+  // 1. Standalone non-VFS ExecutableRegistry: synchronous checkSync path.
+  const fs = testFilesystem();
+  const emptyMod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  const syncRegistry = new ExecutableRegistry();
+  syncRegistry.register("/bin/ok", { adapter: "sync", module: emptyMod });
+  syncRegistry.register("/bin/cmd", { command: { load: async () => async () => 0 } });
+  syncRegistry.register("/bin/script-to-cmd", {
+    adapter: "s",
+    script: { interpreter: "/bin/cmd", prepare: async () => {} },
   });
+  syncRegistry.register("/bin/loop-a", {
+    adapter: "s",
+    script: { interpreter: "/bin/loop-b", prepare: async () => {} },
+  });
+  syncRegistry.register("/bin/loop-b", {
+    adapter: "s",
+    script: { interpreter: "/bin/loop-a", prepare: async () => {} },
+  });
+  const syncSup = new ProcessSupervisor({
+    registry: syncRegistry,
+    launch: () => ({ terminate() {} }),
+  });
+  const syncPid = syncSup.createRoot();
+  const syncRec = syncSup.get(syncPid)!;
+  const syncMem = new WebAssembly.Memory({ initial: 1 });
+  const syncAbi = new ProcessABI({
+    processIdentity: syncRec.processIdentity,
+    memory: syncMem,
+    descriptors: syncRec.image.descriptors,
+    fs,
+    pid: syncPid,
+    service: syncSup,
+    signals: syncRec,
+  });
+  const putSync = (text: string, offset: number): number => {
+    const bytes = encoder.encode(text);
+    new Uint8Array(syncMem.buffer).set(bytes, offset);
+    return bytes.length;
+  };
+  try {
+    expect(syncAbi.imports.exec_access!(1024, putSync("/bin/ok", 1024), 2048, 0)).toBe(0);
+    expect(syncAbi.imports.exec_access!(1024, putSync("/bin/missing", 1024), 2048, 0)).toBe(-44);
+    expect(syncAbi.imports.exec_access!(1024, putSync("/bin/script-to-cmd", 1024), 2048, 0)).toBe(
+      -45,
+    );
+    expect(syncAbi.imports.exec_access!(1024, putSync("/bin/loop-a", 1024), 2048, 0)).toBe(-32);
+  } finally {
+    syncSup.dispose();
+  }
+
+  // 2. Unmigrated single-thread in-process ProcessABI backed by async VFS ProcessSupervisor -> -ENOTSUP (-58).
+  const f = await createAsyncVfsFixture();
+  try {
+    const rec = f.supervisor.get(f.supervisorRoot)!;
+    const singleThreadAbi = new ProcessABI({
+      processIdentity: rec.processIdentity,
+      memory: f.memory,
+      descriptors: rec.image.descriptors,
+      fs: f.fs,
+      pid: f.supervisorRoot,
+      service: f.supervisor,
+      signals: rec,
+    });
+    expect(
+      singleThreadAbi.imports.exec_access!(1024, f.put("guest", 1024), 2048, f.put("/bin", 2048)),
+    ).toBe(-ProcessErrno.NOTSUP);
+  } finally {
+    await f.close();
+  }
+});
+
+test("rewriter and static ABI validator admit exact runtime_proc.exec_access and reject legacy access_* imports", () => {
+  const valid = execAccessWasmBytes({
+    imports: [{ name: "exec_access", params: [0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] }],
+  });
+  expect(() => rewriteInterrupts(valid)).not.toThrow();
+
+  const legacyCases = [
+    execAccessWasmBytes({
+      imports: [{ name: "access_start", params: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] }],
+    }),
+    execAccessWasmBytes({
+      imports: [{ name: "access_take", params: [0x7f], results: [0x7f] }],
+    }),
+    execAccessWasmBytes({
+      imports: [{ name: "access_cancel", params: [0x7f], results: [0x7f] }],
+    }),
+    execAccessWasmBytes({
+      imports: [{ name: "exec_access", params: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] }],
+    }),
+  ];
+  for (const bytes of legacyCases) {
+    expect(inspectDefaultLauncherAbi(bytes, { allowInjectedFatal: false }).valid).toBe(false);
+    expect(() => rewriteInterrupts(bytes)).toThrow(WebAssembly.CompileError);
+  }
+});

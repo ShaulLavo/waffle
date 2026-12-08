@@ -27,7 +27,7 @@
     "src/string_expander.rs": "0b232ca38c0b51f90be8400a697325b649e0e151436416c9f24efb076e5bd3ab",
     "src/string_parser.rs": "b0e58c1dccdf3e68627a7813463e3c599c863c4eb403158c317ed09fd62af19a",
     "src/variable_parser.rs": "eccf830341f02bafc1f6abfd88d6cfe36028256b4f4f5ef32a4f6203b0940704",
-    "src/wasi_support.rs": "e14da8d468a6fb91ebc9a96a2c17b4bf6dce5a51c4f0dc58d2af809d27cb5e23",
-    "wasi.patch": "52ba71b2c33aaff64c65e67f57989ef0c1af455d75b50c8a29500efe72823017"
+    "src/wasi_support.rs": "64679b236bdb9ca4c8dc84f4dfe240cb1228f410407ca26ba430e7a0aea28c0b",
+    "wasi.patch": "5edb58888408ed0b97963926dcf8e2f8833f697b0628ad7dca5e07357bca2c27"
   }
 }

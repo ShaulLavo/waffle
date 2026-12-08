@@ -61,7 +61,7 @@ import { yieldTask } from "./yield-task.js";
 import { processStartRecord, startSnapshot, type ProcessStartState } from "./process-start.js";
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
-import { WorkerExecutableAccess } from "../proc/worker-access.js";
+import { createRegistryExecAccessBroker, type ExecAccessBroker } from "../proc/exec-access.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
@@ -158,18 +158,25 @@ export class BrowserProcessBroker {
   private readonly nativeLaunchReturns = new Map<number, () => void>();
   private readonly membership: GroupMembership;
   private readonly stopTrackingConsumers: () => void;
-  private readonly accesses = new WorkerExecutableAccess({
-    active: (sender) => !this.suspended && !isRevoked(filesystemIdentity(sender)),
-    check: async (_sender, path, cwd, active) => {
-      await this.options.registry.check(path, cwd, active);
-      return 0;
-    },
-  });
+  private readonly accesses: ExecAccessBroker;
   private readonly forkPrecommit = new ForkPrecommitCache();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly transport: WorkerProcessBroker;
   private readonly owners: OwnerRoots;
   constructor(private readonly options: BrowserProcessBrokerOptions) {
+    this.accesses = createRegistryExecAccessBroker({
+      registry: options.registry,
+      active: (sender) => !this.suspended && !isRevoked(filesystemIdentity(sender)),
+      commandPrograms: (sender) => {
+        const record = this.options.table.get(sender.pid);
+        return (
+          sender.hostPrograms ??
+          record?.commandPrograms ??
+          this.commands.programsFor(record?.rootPid ?? sender.pid)
+        );
+      },
+      filesystemPid: (sender) => filesystemIdentity(sender).pid,
+    });
     this.commandLaunch = new CommandLaunch(options, {
       suspended: () => this.suspended,
       faulted: () => this.owners.fault() !== undefined,
@@ -998,7 +1005,7 @@ export class BrowserProcessBroker {
   async runtimeMessage(message: WorkerProcessMessage, senderPid: number): Promise<void> {
     const sender = this.admission.authorize(message, senderPid);
     if (!sender) return;
-    if (message.operation === "access" || message.operation === "access-cancel") {
+    if (message.operation === "exec-access") {
       await this.admission.accessMessage(message, senderPid, sender.transport, sender.result);
       return;
     }
@@ -1375,6 +1382,7 @@ export class BrowserProcessBroker {
     if (this.suspended) return this.owners.retryStop();
     this.suspended = true;
     this.forkPrecommit.dispose();
+    this.accesses.dispose();
     this.images.cancelExecWaits();
     this.owners.host.dispose();
     this.workers.dispose();

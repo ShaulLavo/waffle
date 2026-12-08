@@ -330,6 +330,45 @@ export class ExecutableRegistry {
     return this.vfs === undefined;
   }
 
+  /** Synchronous admission check for standalone opaque-name registries without an async VFS. */
+  checkSync(name: string, commandPrograms?: CommandPrograms): void {
+    if (this.vfs) {
+      throw new ProcessError(
+        ProcessErrno.NOTSUP,
+        "synchronous executable check requires a non-VFS registry",
+      );
+    }
+    const policy = commandPrograms ?? "execute";
+    const seen = new Set<string>();
+    let target = name;
+    for (let depth = 0; ; depth++) {
+      if (!target) throw new ExecutableNotFound(target);
+      const entry = this.entries.get(target);
+      if (policy === "byte-backed" || policy === "guest") {
+        this.admitGuestBound(entry, target, undefined, undefined, policy);
+        return;
+      }
+      if (!entry) throw new ExecutableNotFound(target);
+      if ("script" in entry) {
+        if (seen.has(target) || depth >= MAX_SHEBANG_DEPTH) {
+          throw new ExecutableNotRunnable(target, false, "ELOOP");
+        }
+        seen.add(target);
+        target = entry.script.interpreter;
+        continue;
+      }
+      if ("command" in entry) {
+        if (depth > 0) {
+          throw new ExecutableFormatError(
+            `${name} interpreter ${target} is a host command; scripts require a Wasm interpreter`,
+          );
+        }
+        this.checkCommand(entry.command);
+      }
+      return;
+    }
+  }
+
   /**
    * Validate live metadata, permissions, `noexec`, bindings, and scripts without loading or
    * compiling any module and without retaining a VFS lease.

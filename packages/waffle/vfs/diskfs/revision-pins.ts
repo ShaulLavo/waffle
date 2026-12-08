@@ -31,9 +31,9 @@ export function createOpenVersionCounter(): OpenVersionCounter {
 /**
  * Mint a 64-bit content/metadata version from a per-open 48-bit CSPRNG starting tag and
  * never-rolled-back monotonic sequence counter. Rollover advances `tag` deterministically
- * (strict in-open non-reuse for 2^48 * 65,535 mints), while independent crash reopens draw
- * fresh 48-bit CSPRNG starting tags and already-committed durable `EntryVersion` tokens stay
- * unchanged across clean reopens.
+ * (strict in-open non-reuse for (2^48 - 1) * 65,535 mints, skipping tag 0), while independent
+ * crash reopens draw fresh 48-bit CSPRNG starting tags and already-committed durable
+ * `EntryVersion` tokens stay unchanged across clean reopens.
  */
 export function mintOpenVersion(counter: OpenVersionCounter, current: bigint): bigint {
   const step = (): bigint => {

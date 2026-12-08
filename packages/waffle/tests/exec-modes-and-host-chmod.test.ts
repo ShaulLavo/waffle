@@ -254,7 +254,7 @@ test("VfsEngine.probeExecutable evaluates guest credentials, ancestor search, no
   await expect(reg.registry.check("/root-645")).resolves.toBeUndefined();
 });
 
-test("runtime surface outcomes enforce execute mode across exec, spawn, runtime.run, and access_start", async () => {
+test("runtime surface outcomes enforce execute mode across exec, spawn, runtime.run, and exec_access", async () => {
   const runtime = makeRuntime();
   const tables: DescriptorTable[] = [];
   cleanups.push(() => {
@@ -343,7 +343,7 @@ test("runtime surface outcomes enforce execute mode across exec, spawn, runtime.
     error: "EACCES",
   });
 
-  // Executable unregistered text (0o755) -> ENOEXEC on guest spawn, exec & access_start; EACCES on runtime.run.
+  // Executable unregistered text (0o755) -> ENOEXEC on guest spawn, exec & exec_access; EACCES on runtime.run.
   expect(await shell.access("/bin/plain-0755")).toBe(-45);
   expect(await shell.exec("/bin/plain-0755", ["plain"])).toMatchObject({
     kind: "start-failed",

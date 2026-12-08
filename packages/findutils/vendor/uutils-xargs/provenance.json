@@ -6,10 +6,10 @@
   "localPath": "src/lib.rs",
   "upstreamSha256": "8fa9777ff191bef065ffac7a5f862b7ffd0e0716105808ae6e0d8a9ae159dc7b",
   "files": {
-    "src/lib.rs": "4d90e049978cd815c70f0417f5e9584a2346ad4b042e460a019574b03e6ba889",
+    "src/lib.rs": "bfc2530aa6ab73f68c9bbdd02898b92827342e26bc80c62caadc180923b09cc7",
     "LICENSE": "b2888851106d2281b01ff2b807b4950463725c39895dd064770c43d28d419a71",
     "Cargo.toml": "1a4b190bf23930d5a19444b330e96fbfe9c81186d74819b34e455739288d818c",
-    "wasi.patch": "7fe298be2a6e1d3fd13c0dacdc0a74c0549873dfb247e0c8490a21d1d4fd1954"
+    "wasi.patch": "b0a494e8adfc5dc4512197c78789fa8580d210da0fd1e18125160668f507faa5"
   },
   "changes": [
     "Copy only the upstream xargs module; omit unrelated find/locate dependencies.",

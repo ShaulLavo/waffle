@@ -26,7 +26,7 @@ import {
   setAdd,
 } from "./intrinsics.ts";
 import { ExecutionUnwind } from "../core/unwind.js";
-import { ProcessReplaced, readExecCompletion } from "./exec.js";
+import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js";
 import { type ControlCells, controlLoad, controlWait } from "./control.js";
 import {
   MAX_DESCRIPTOR,
@@ -97,6 +97,16 @@ export interface OwnerSpawnTicket {
 
 /** Synchronous control plane. Implementations reserve/retain before returning from spawn;
  * module loading and guest startup happen elsewhere, never on this import's stack. */
+export interface ExecAccessTicket {
+  /** Returns the signed WASI result once `DONE`, or `undefined` while still pending. */
+  poll(): number | undefined;
+  /**
+   * Atomically cancels a pending query and detaches its unsettled cell.
+   * If a result already raced to `DONE`, returns that result instead.
+   */
+  cancel(): number | undefined;
+}
+
 export interface ProcessService {
   /** Directory services notify signals and cleanup-confirmed child/job readiness here. */
   readonly wake?: Int32Array;
@@ -145,10 +155,10 @@ export interface ProcessService {
   /** Owner-backed TTY open operations. */
   ttyOpenpt?(callerPid: number, flags: number): TtyEndpoint;
   ttyOpenPeer?(callerPid: number, masterEndpointId: number, flags: number): TtyEndpoint;
-  accessStart?(pid: number, path: string, cwd: string, wake?: Int32Array): number;
-  accessTake?(pid: number, request: number): number;
-  accessCancel?(pid: number, request: number): number;
-  accessReady?(pid: number, request: number): boolean;
+  /** Worker-transport synchronous executable admission query. */
+  requestExecAccess?(pid: number, path: string, cwd: string): ExecAccessTicket;
+  /** In-process synchronous executable admission query (non-VFS standalone registries). */
+  execAccessSync?(pid: number, path: string, cwd: string): number;
   filesystemReady?(pid: number, request: number): boolean;
   registerRevocation?(pid: number, hook: () => void): () => void;
 }
@@ -337,19 +347,9 @@ export class ProcessABI {
         return this.childMode ? this.childMode.parentLogicalPid : processIdentity.parentPid;
       },
       cwd: (ptr, capacity) => this.result(() => this.cwd(ptr!, capacity!)),
-      access_start: (ptr, length, cwdPtr, cwdLength, mode) =>
+      exec_access: (ptr, length, cwdPtr, cwdLength) =>
         this.result(() =>
-          this.childMode ? -NOSYS : this.accessStart(ptr!, length!, cwdPtr!, cwdLength!, mode!),
-        ),
-      access_take: (request) =>
-        this.result(() =>
-          this.childMode ? -NOSYS : (options.service.accessTake?.(options.pid, request!) ?? -NOSYS),
-        ),
-      access_cancel: (request) =>
-        this.result(() =>
-          this.childMode
-            ? -NOSYS
-            : (options.service.accessCancel?.(options.pid, request!) ?? -NOSYS),
+          this.childMode ? -NOSYS : this.execAccess(ptr!, length!, cwdPtr!, cwdLength!),
         ),
       spawn: (ptr, length) =>
         this.result(() => (this.childMode ? -NOSYS : this.spawn(ptr!, length!))),
@@ -620,31 +620,40 @@ export class ProcessABI {
       typedArrayByteLength(bytes),
     );
   }
-  private accessPath(ptr: number, length: number): string {
+  private decodeAccessString(ptr: number, length: number, allowEmpty: boolean): string {
     const bytes = new Uint8ArrayConstructor(this.span(ptr, length));
-    let path: string;
+    let text: string;
     try {
-      path = pathDecode.decode(bytes);
+      text = pathDecode.decode(bytes);
     } catch {
       throw new ProcessError(ProcessErrno.INVAL, "invalid path encoding");
     }
-    if (!path || path.includes("\0")) throw new ProcessError(ProcessErrno.INVAL, "invalid path");
-    return path;
+    if ((!allowEmpty && !text) || text.includes("\0")) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid path");
+    }
+    return text;
   }
-  private accessStart(
-    ptr: number,
-    length: number,
-    cwdPtr: number,
-    cwdLength: number,
-    mode: number,
-  ): number {
-    if (mode !== 1) return -ProcessErrno.INVAL;
-    const path = this.accessPath(ptr, length),
-      cwd = this.accessPath(cwdPtr, cwdLength);
-    if (!cwd.startsWith("/")) return -ProcessErrno.INVAL;
-    return (
-      this.options.service.accessStart?.(this.options.pid, path, cwd, this.options.wake) ?? -NOSYS
-    );
+  private execAccess(ptr: number, length: number, cwdPtr: number, cwdLength: number): number {
+    const path = this.decodeAccessString(ptr, length, false);
+    const cwd = this.decodeAccessString(cwdPtr, cwdLength, true);
+    if (cwd !== "" && !cwd.startsWith("/")) return -ProcessErrno.INVAL;
+    const service = this.options.service;
+    if (service.execAccessSync) {
+      return service.execAccessSync(this.options.pid, path, cwd);
+    }
+    if (!service.requestExecAccess) return -ProcessErrno.NOTSUP;
+    const wake = this.options.wake;
+    if (!wake) return -ProcessErrno.NOTSUP;
+    return waitForExecAccess(wake, {
+      submit: () => service.requestExecAccess!(this.options.pid, path, cwd),
+      ...(service.registerRevocation
+        ? { registerRevocation: (hook) => service.registerRevocation!(this.options.pid, hook) }
+        : {}),
+      checkFatal: () => this.checkFatal(),
+      afterJobControlAction: () => this.afterJobControlAction(),
+      pending: () => Boolean(this.pending()),
+      wait: this.options.wait,
+    });
   }
   private spawnRequest(ptr: number, length: number, replacing = false): SpawnRequest {
     // Guest memory may be resizable; TextDecoder's WebIDL input requires a fixed buffer.
@@ -1271,7 +1280,7 @@ export class ProcessABI {
     throw new ProcessSignalExit(winner.code);
   }
   private validPollKind(kind: number): boolean {
-    if (!Number.isInteger(kind) || kind < 0 || kind > 9) return false;
+    if (!Number.isInteger(kind) || kind < 0 || kind > 9 || kind === 5) return false;
     if (kind === 7) return Boolean(this.options.futexReady);
     if (kind === 8) return Boolean(this.options.service.childStopped);
     if (kind === 9) return Boolean(this.options.service.childContinued);
@@ -1322,7 +1331,6 @@ export class ProcessABI {
   }
   private sharedPollSource(sub: PollSubscription, wake: Int32Array | undefined): boolean {
     if (!wake || sub.kind === 3 || sub.kind === 6) return false;
-    if (sub.kind === 5) return true;
     // A wake that hits a watch increments the group's process directory word.
     if (sub.kind === 2 || sub.kind === 4 || sub.kind === 7 || sub.kind === 8 || sub.kind === 9)
       return sameWord(this.options.service.wake, wake);
@@ -1337,7 +1345,6 @@ export class ProcessABI {
       return this.options.service.startStatus(this.options.pid, sub.id) !== -ProcessErrno.AGAIN
         ? READ_READY
         : null;
-    if (sub.kind === 5) return this.accessReadiness(sub.id);
     if (sub.kind === 4)
       return this.options.service.jobEmpty(this.options.pid, sub.id) ? READ_READY : null;
     if (sub.kind === 2)
@@ -1355,12 +1362,6 @@ export class ProcessABI {
   private futexReadiness(id: number): Readiness | null {
     const ready = this.options.futexReady?.(id);
     if (ready === undefined) throw new ProcessError(ProcessErrno.BADF, "unknown futex watch");
-    return ready ? READ_READY : null;
-  }
-  private accessReadiness(id: number): Readiness | null {
-    const ready = this.options.service.accessReady?.(this.options.pid, id);
-    if (ready === undefined)
-      throw new ProcessError(NOSYS, "executable query service is unavailable");
     return ready ? READ_READY : null;
   }
   private filesystemCompletionReadiness(id: number): Readiness | null {
@@ -1402,8 +1403,6 @@ export class ProcessABI {
     resources: Set<Stream>,
     notified: Set<Stream>,
   ): boolean {
-    // accessStart received this ABI's wake and publishes its result before notification.
-    if (sub.kind === 5) return true;
     if (sub.kind === 2 || sub.kind === 7 || sub.kind === 8 || sub.kind === 9) return directory;
     if (sub.kind === 3) return false;
     if (sub.kind === 4 || sub.kind === 6) {
@@ -1503,7 +1502,7 @@ export class ProcessABI {
       if (this.childMode) {
         if (sub.kind === 2 || sub.kind === 4 || sub.kind === 6 || sub.kind === 8 || sub.kind === 9)
           return -ProcessErrno.CHILD;
-        if (sub.kind === 3 || sub.kind === 5 || sub.kind === 7) return -NOSYS;
+        if (sub.kind === 3 || sub.kind === 7) return -NOSYS;
       }
       if (!this.validPollKind(sub.kind)) return -ProcessErrno.INVAL;
       subscriptions.push(sub);

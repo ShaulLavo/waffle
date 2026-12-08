@@ -16,8 +16,7 @@ import {
 import { directoryState, type DirectoryHandle } from "../directory.js";
 import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
-import { outcomeWord, publishWaitStopEvent, readOutcome } from "../outcome.js";
-import { executableAccessResult, MAX_ACCESS_REQUESTS } from "./access.js";
+import { outcomeWord, publishWaitStopEvent } from "../outcome.js";
 import type { ProcessRetirementOptions } from "./retirement.js";
 import type { CommandPrograms, ExecutableRegistry, ResolvedExecutable } from "../registry.js";
 import {
@@ -27,12 +26,7 @@ import {
   resetImageSignalsWithStop,
   signalMask,
 } from "../signals.js";
-import {
-  createProcessImage,
-  type ProcessImage,
-  type ProcessRecord,
-  type ProcessTable,
-} from "../table.js";
+import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
   ProcessErrno,
   ProcessError,
@@ -438,125 +432,4 @@ export function buildRootRecord(
     revocations: new Set(),
     waiters: new Set(),
   };
-}
-
-interface AccessRequest {
-  result?: number;
-  wake?: Int32Array;
-  readonly abort: AbortController;
-}
-
-interface ProcessAccesses {
-  next: number;
-  requests: Map<number, AccessRequest>;
-}
-
-export interface ProcessAccessHost {
-  readonly table: ProcessTable;
-  readonly options: SupervisorOptions;
-  accessOwner(pid: number): ProcessRecord;
-  registerImageRevocation(record: ProcessRecord, image: ProcessImage, hook: () => void): () => void;
-}
-
-/** Per-image asynchronous executable-access query tracker for `ProcessSupervisor`. */
-export class ProcessAccessController {
-  private readonly accesses = new WeakMap<ProcessImage, ProcessAccesses>();
-
-  constructor(private readonly host: ProcessAccessHost) {}
-
-  start(pid: number, path: string, cwd: string, wake?: Int32Array): number {
-    const record = this.host.accessOwner(pid);
-    const image = record.image;
-    if (!path || path.includes("\0") || !cwd.startsWith("/") || cwd.includes("\0"))
-      throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
-    if (wake && (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1))
-      throw new TypeError("access wake must be one shared int32");
-    let owner = this.accesses.get(image);
-    if (!owner) {
-      this.accesses.set(image, (owner = { next: 1, requests: new Map() }));
-      this.host.registerImageRevocation(record, image, () => {
-        for (const pending of owner!.requests.values()) pending.abort.abort();
-        owner!.requests.clear();
-        this.accesses.delete(image);
-      });
-    }
-    if (owner.requests.size >= MAX_ACCESS_REQUESTS || owner.next > 0x7fffffff)
-      return -ProcessErrno.AGAIN;
-    const id = owner.next++,
-      request: AccessRequest = { wake, abort: new AbortController() };
-    owner.requests.set(id, request);
-    void this.check(pid, image, id, path, cwd, owner, request);
-    return id;
-  }
-
-  private async check(
-    pid: number,
-    image: ProcessImage,
-    id: number,
-    path: string,
-    cwd: string,
-    owner: ProcessAccesses,
-    request: AccessRequest,
-  ): Promise<void> {
-    const active = () => {
-      if (this.host.accessOwner(pid).image !== image || image.phase !== "current")
-        throw new ProcessError(ProcessErrno.BADF, "executable query image was replaced");
-      if (owner.requests.get(id) !== request)
-        throw new ProcessError(ProcessErrno.BADF, "executable query was cancelled");
-    };
-    let result = 0;
-    try {
-      active();
-      const record = this.host.accessOwner(pid);
-      await this.host.options.registry.check(
-        path,
-        cwd,
-        active,
-        record.commandPrograms ?? this.host.options.commandPrograms?.(record.rootPid),
-        undefined,
-        request.abort.signal,
-      );
-      active();
-    } catch (error) {
-      result = executableAccessResult(error);
-    }
-    if (owner.requests.get(id) !== request) return;
-    const record = this.host.table.get(pid);
-    if (!record || record.image !== image || record.revoked || readOutcome(record.outcome)) {
-      owner.requests.clear();
-      this.accesses.delete(image);
-      return;
-    }
-    request.result = result;
-    if (request.wake) {
-      Atomics.add(request.wake, 0, 1);
-      Atomics.notify(request.wake, 0);
-    }
-  }
-
-  private lookup(pid: number, id: number): { owner: ProcessAccesses; request: AccessRequest } {
-    const image = this.host.accessOwner(pid).image;
-    const owner = this.accesses.get(image),
-      request = owner?.requests.get(id);
-    if (!owner || !request) throw new ProcessError(ProcessErrno.BADF, "unknown executable query");
-    return { owner, request };
-  }
-
-  ready(pid: number, id: number): boolean {
-    return this.lookup(pid, id).request.result !== undefined;
-  }
-
-  take(pid: number, id: number): number {
-    const { owner, request } = this.lookup(pid, id);
-    if (request.result === undefined) return -ProcessErrno.AGAIN;
-    owner.requests.delete(id);
-    return request.result;
-  }
-
-  cancel(pid: number, id: number): number {
-    const { owner, request } = this.lookup(pid, id);
-    owner.requests.delete(id);
-    request.abort.abort();
-    return 0;
-  }
 }

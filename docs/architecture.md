@@ -529,8 +529,8 @@ The browser loads this adapter lazily for modules importing the extended process
 `adapter: "preview1"` runs a generic WASI executable without Bun's slot adapter. Existing Bun
 slots and the signal-only preview1 path remain available.
 
-Every guest ABI call is nonblocking except `poll`, blocking `wait_job`, and regular-file `read`
-and `write`, which wait on the process's VFS lane for the kernel worker's reply. See
+Every guest ABI call is nonblocking except `poll`, blocking `wait_job`, `exec_access`, and regular-file `read`
+and `write`, which wait on the process's VFS lane or broker completion cell. See
 [the host ABI reference](host-abi.md) for the full contract and startup-result error table. Descriptor I/O returns a byte count, zero for EOF or
 zero-length I/O, or a negative WASI errno; a partial write is permitted. EAGAIN is -6 and EPIPE
 is -64. Spawn reserves inherited capabilities before returning the child PID.
@@ -538,9 +538,7 @@ is -64. Spawn reserves inherited capabilities before returning the child PID.
 | Import                                                       | Contract                                                                                                                                                                                                                                                 |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `spawn(ptr, len)`                                            | UTF-8 JSON `{ executable, argv, env, cwd, job, fds: [{ child, parent }] }`; job 0 creates a foreground job, -1 creates a background job, and a positive value joins an existing job. Returns PID or negative errno.                                      |
-| `access_start(path_ptr, path_len, cwd_ptr, cwd_len, mode)`   | Copies a UTF-8 executable name and absolute cwd synchronously. `mode` must be X_OK (`1`). Returns a positive process-owned request ID, or a negative errno; it never loads a module or allocates descriptors.                                            |
-| `access_take(request)`                                       | Returns `-EAGAIN` (`-6`) while the query is pending, then consumes it and returns `0` when the live registered file is runnable, or `-ENOENT` (`-44`), `-EACCES` (`-2`), or `-ENOTDIR` (`-54`). A consumed or unknown request returns `-EBADF` (`-8`).   |
-| `access_cancel(request)`                                     | Retires the request and discards any late filesystem/registry completion. Returns `0`, or `-EBADF` for an already retired request.                                                                                                                       |
+| `exec_access(path_ptr, path_len, cwd_ptr, cwd_len)`          | Synchronously checks whether UTF-8 `path` is admissible for execution from `cwd` (`""` for live kernel cwd or absolute `/...`), returning `0` or a negative WASI errno (`-ENOENT`, `-EACCES`, `-ENOTDIR`, `-ELOOP`, `-ENOEXEC`, `-EINTR`, `-EAGAIN`, `-ENOTSUP`). Never loads a module or allocates descriptors. |
 | `pipe(out)`                                                  | Writes two little-endian u32 fds, reader then writer; returns 0.                                                                                                                                                                                         |
 | `dup(fd)`                                                    | Returns a new fd sharing the open description and offset. Use preview1 `fd_close` to close either binding.                                                                                                                                               |
 | `read(fd, ptr, len)`, `write(fd, ptr, len)`                  | Use the same fd namespace as preview1. Regular files make one synchronous VFS lane call at the descriptor's shared offset and advance it by the bytes moved. Streams use their immediate `tryRead`/`tryWrite`; a terminal without them returns `EAGAIN`. |
@@ -554,9 +552,9 @@ is -64. Spawn reserves inherited capabilities before returning the child PID.
 
 Poll subscriptions are 16 bytes: u32 kind, u32 id, u64 userdata. Output events are 16 bytes:
 u64 userdata, u32 kind, u32 flags. All fields are little-endian. Kinds are readable fd (0),
-writable fd (1), child exit (2), filesystem completion (3), job completion (4), and executable
-query completion (5), and child startup (6); flag bit 0 means hangup. Executable query requests are bounded to 64 live
-requests per process and are retired automatically when the process exits.
+writable fd (1), child exit (2), filesystem completion (3), job completion (4), and child
+startup (6); kind 5 is retired (`-EINVAL`). Flag bit 0 means hangup. In-flight Worker
+`exec_access` VFS queries are bounded to 8 per process and aborted on revocation or disposal.
 Signals wake poll without being consumed. Pipe publication notifies a shared readiness sequence;
 independent signal, local child and filesystem sources are also rescanned within 10 ms until
 all publishers guarantee the same wake address. The wait hook receives the sequence observed

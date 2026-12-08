@@ -49,5 +49,5 @@
   "engines": {
     "node": ">=26.7.0"
   },
-  "waffleHostInterface": 5
+  "waffleHostInterface": 6
 }
