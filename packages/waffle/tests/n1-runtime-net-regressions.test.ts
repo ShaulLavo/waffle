@@ -1646,3 +1646,96 @@ test("R5 P2: post-deadline data or send credit racing a delayed timer returns EA
     await s.dispose();
   }
 }, 30_000);
+
+// ---------------------------------------------------------------------------
+// R6 P1: Multi-event wakes before microtask resume (writable + multi-chunk)
+// ---------------------------------------------------------------------------
+
+test("R6 P1: writable wake or multiple pre-cancel/pre-deadline arrivals before microtask resume are all preserved in watermark", async () => {
+  const s = await createRawLaneSession();
+  try {
+    const { fdB, epA, epB } = await openRawSocketPair(s);
+
+    // 1. Spurious notifyChange (e.g. writable) wakes first, then "pre" arrives BEFORE cancel -> commits "pre"!
+    const recvAfterWritable = s.sendRaw({
+      op: NetOp.RECV,
+      fd: fdB,
+      arg0: 16,
+      arg1: NET_MSG_WAITALL,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    epB.notifyChange();
+    expect(epA.writeBytes(enc.encode("pre")).kind).toBe("sent");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    const res1 = await recvAfterWritable.done;
+    expect(res1.kind).toBe(NET_REPLY_DONE);
+    expect(res1.errno).toBe(SUCCESS);
+    expect(dec.decode(res1.payload)).toBe("pre");
+    expect(epB.queuedBytes).toBe(0);
+
+    // 2. Same for MSG_PEEK | MSG_WAITALL: notifyChange -> "pk" -> cancel -> commits snapshot "pk"!
+    const peekAfterWritable = s.sendRaw({
+      op: NetOp.RECV,
+      fd: fdB,
+      arg0: 16,
+      arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    epB.notifyChange();
+    expect(epA.writeBytes(enc.encode("pk")).kind).toBe("sent");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    const res2 = await peekAfterWritable.done;
+    expect(res2.kind).toBe(NET_REPLY_DONE);
+    expect(res2.errno).toBe(SUCCESS);
+    expect(dec.decode(res2.payload)).toBe("pk");
+    epB.consumeBytes(2);
+
+    // 3. Two separate pre-cancel chunks ("a", "b") before microtask resume, then cancel, then "c" ->
+    //    commits BOTH "ab" and leaves post-cancel "c" queued!
+    const multiChunk = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(epA.writeBytes(enc.encode("a")).kind).toBe("sent");
+    expect(epA.writeBytes(enc.encode("b")).kind).toBe("sent");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    expect(epA.writeBytes(enc.encode("c")).kind).toBe("sent");
+    const res3 = await multiChunk.done;
+    expect(res3.kind).toBe(NET_REPLY_DONE);
+    expect(res3.errno).toBe(SUCCESS);
+    expect(dec.decode(res3.payload)).toBe("ab");
+    expect(epB.queuedBytes).toBe(1);
+    expect(dec.decode(epB.consumeBytes(1))).toBe("c");
+
+    // 4. Timed MSG_WAITALL: notifyChange -> "ok" arrives BEFORE deadline -> spin past deadline -> "late" arrives ->
+    //    commits "ok" and leaves post-deadline "late" queued!
+    const tv25 = new Uint8Array(16);
+    new DataView(tv25.buffer).setBigInt64(8, 25_000n, true);
+    expect(
+      (
+        await s.sendRaw({
+          op: NetOp.SETSOCKOPT,
+          fd: fdB,
+          arg0: NET_SOL_SOCKET,
+          arg1: NET_SO_RCVTIMEO,
+          bytes: tv25,
+        }).done
+      ).errno,
+    ).toBe(SUCCESS);
+    const timedMulti = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 5));
+    epB.notifyChange();
+    expect(epA.writeBytes(enc.encode("ok")).kind).toBe("sent");
+    const spinUntil = performance.now() + 35;
+    while (performance.now() < spinUntil) {
+      // Advance past deadline before microtask resumes.
+    }
+    expect(epA.writeBytes(enc.encode("late")).kind).toBe("sent");
+    const res4 = await timedMulti.done;
+    expect(res4.kind).toBe(NET_REPLY_DONE);
+    expect(res4.errno).toBe(SUCCESS);
+    expect(dec.decode(res4.payload)).toBe("ok");
+    expect(epB.queuedBytes).toBe(4);
+    expect(dec.decode(epB.consumeBytes(4))).toBe("late");
+  } finally {
+    await s.dispose();
+  }
+}, 30_000);
