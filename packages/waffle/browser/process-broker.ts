@@ -8,11 +8,10 @@ import {
   clearDisposedBrokerState,
   collectDisposalStopTasks,
   collectPendingFences,
-  collectSettledStopErrors,
   completeBrokerRootExit,
   createControllerRevocation,
   deletePidFromMaps,
-  finalizeDisposedStops,
+  disposeBrokerProcesses,
   finalizeStoppedBrokerProcess,
   findRuntimeProcessLifetime,
   getOrCreateLaunchState,
@@ -23,10 +22,8 @@ import {
   revokeAllControllers,
   revokeRootProcess,
   runSuspendFences,
-  settleNoWorkerFinalizers,
   stopDisposalControllerRecord,
   stopManagedController,
-  stopObservationOwners,
   takeControllerBindings,
   wrapExternalLaunchHandle,
 } from "./process-broker/broker-helpers.js";
@@ -1492,95 +1489,72 @@ export class BrowserProcessBroker {
     // OwnerRoots publishes the shared disposal promise before running synchronous revocations.
     return this.owners.dispose(() => (this.disposing ??= this.disposeProcesses()));
   }
-  private async disposeProcesses(): Promise<void> {
-    const errors = attemptEach([() => this.suspended || this.suspend()]);
-    if (this.activation) {
-      try {
-        await this.activation;
-      } catch (error) {
-        this.report(error);
-      }
-      this.supervisor?.dispose();
-    }
-    await Promise.allSettled(this.diagnostics.drains());
-    await this.owners.fenceAndSweep();
-    try {
-      await this.owners.receipts.fence(false);
-    } catch (error) {
-      errors.push(error);
-    }
-    await this.quiesce();
-    // A controller stop may release a physical handle, but cannot consume authority
-    // before a pending launcher acquires it. Then settle both stops before retirement.
-    await Promise.all(
-      Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.acquired).concat(
-        this.images.launches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
-      ),
-    );
-    const physicalHandles = this.supervisor?.retireFencedProcesses();
-    // Suspension freezes every owned pipe cursor; the filesystem fence above is still
-    // mandatory. Attempt and settle every physical stop even if another consumer fails.
-    const failedControllers = new Set<ProcessController>();
-    const stops = collectDisposalStopTasks({
-      imageStops: this.images.stopAll(),
-      controllers: this.controllers,
-      retainedRootStops: this.retainedRootStops,
-      controllerStops: this.controllerStops,
-      pendingLaunches: this.pendingLaunches,
-      imageLaunches: this.images.launches(),
-      physicalHandles,
-      stopController: (pid, controller) =>
-        this.stopDisposalController(pid, controller, failedControllers),
-    });
-    await collectSettledStopErrors(stops, errors);
-    try {
-      this.pipes.dispose();
-    } catch (error) {
-      errors.push(error);
-    }
-    await finalizeDisposedStops(this.images.stops(), (pid) => this.finalizeProcess(pid), errors);
-    await stopObservationOwners(this.observationOwners.values(), errors);
-    this.retireDisposedControllers(failedControllers, errors);
-    const unsettled = this.membership.unsettled();
-    if (unsettled)
-      errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
-    if (errors.length) {
-      const failure = new AggregateError(errors, "Process broker cleanup failed");
-      this.retirementGate.reject(failure);
-      throw failure;
-    }
-    this.retirementGate.resolve();
-    await settleNoWorkerFinalizers(this.noWorkerFinalizers, errors);
-    this.membership.retrySeals();
-    if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed");
-    clearDisposedBrokerState(
-      [
-        this.rootDirectories,
-        this.commandLaunch,
-        this.commands,
-        this.terminalOutputs,
-        this.controllers,
-        this.capturedControllerRevocations,
-        this.retainedRootStops,
-        this.controllerNativeStops,
-        this.capturedControllerStops,
-        this.controllerNativeReturns,
-        this.quiescedControllers,
-        this.revokedControllers,
-        this.fences,
-        this.acquiredProcesses,
-        this.signals,
-        this.controllerStops,
-        this.launches,
-        this.pendingLaunches,
-      ],
-      {
-        disposeForkPrecommit: () => this.forkPrecommit.dispose(),
-        closeWatches: () => this.membership.closeWatches(),
-        observationOwners: this.observationOwners.values(),
-        stopTracking: this.stopTracking,
+  private disposeProcesses(): Promise<void> {
+    return disposeBrokerProcesses({
+      suspend: () => {
+        if (!this.suspended) this.suspend();
       },
-    );
+      activation: this.activation,
+      disposeSupervisor: () => this.supervisor?.dispose(),
+      drains: () => this.diagnostics.drains(),
+      fenceAndSweep: () => this.owners.fenceAndSweep(),
+      fenceReceipts: () => this.owners.receipts.fence(false),
+      quiesce: () => this.quiesce(),
+      pendingLaunches: this.pendingLaunches,
+      imageLaunches: () => this.images.launches(),
+      retireFencedProcesses: () => this.supervisor?.retireFencedProcesses(),
+      collectStops: (physicalHandles, failedControllers) =>
+        collectDisposalStopTasks({
+          imageStops: this.images.stopAll(),
+          controllers: this.controllers,
+          retainedRootStops: this.retainedRootStops,
+          controllerStops: this.controllerStops,
+          pendingLaunches: this.pendingLaunches,
+          imageLaunches: this.images.launches(),
+          physicalHandles,
+          stopController: (pid, controller) =>
+            this.stopDisposalController(pid, controller, failedControllers),
+        }),
+      disposePipes: () => this.pipes.dispose(),
+      imageStops: () => this.images.stops(),
+      finalizeProcess: (pid) => this.finalizeProcess(pid),
+      observationOwners: () => this.observationOwners.values(),
+      retireDisposedControllers: (failed, errors) => this.retireDisposedControllers(failed, errors),
+      unsettledGroupMembers: () => this.membership.unsettled(),
+      retirementGate: this.retirementGate,
+      noWorkerFinalizers: this.noWorkerFinalizers,
+      retryGroupSeals: () => this.membership.retrySeals(),
+      clearState: () =>
+        clearDisposedBrokerState(
+          [
+            this.rootDirectories,
+            this.commandLaunch,
+            this.commands,
+            this.terminalOutputs,
+            this.controllers,
+            this.capturedControllerRevocations,
+            this.retainedRootStops,
+            this.controllerNativeStops,
+            this.capturedControllerStops,
+            this.controllerNativeReturns,
+            this.quiescedControllers,
+            this.revokedControllers,
+            this.fences,
+            this.acquiredProcesses,
+            this.signals,
+            this.controllerStops,
+            this.launches,
+            this.pendingLaunches,
+          ],
+          {
+            disposeForkPrecommit: () => this.forkPrecommit.dispose(),
+            closeWatches: () => this.membership.closeWatches(),
+            observationOwners: this.observationOwners.values(),
+            stopTracking: this.stopTracking,
+          },
+        ),
+      report: (error) => this.report(error),
+    });
   }
   private report(error: unknown): void {
     reportBrokerError(this.options.onError, error);

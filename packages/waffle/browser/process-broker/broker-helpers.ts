@@ -2,6 +2,7 @@ import type { MemberLease } from "../../group/state.js";
 import { directoryProcesses } from "../../proc/directory.js";
 import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
+import { attemptEach } from "../../proc/worker-broker.js";
 import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { ProcessController, ProcessFilesystem, RuntimeLaunch } from "./contracts.js";
@@ -94,7 +95,7 @@ export function collectPendingFences(
   return new Set(Array.from(tablePids).concat(Array.from(controllerPids), Array.from(statePids)));
 }
 
-export async function stopObservationOwners(
+async function stopObservationOwners(
   owners: Iterable<NativeObservationOwner>,
   errors: unknown[],
 ): Promise<void> {
@@ -104,7 +105,7 @@ export async function stopObservationOwners(
   }
 }
 
-export async function settleNoWorkerFinalizers(
+async function settleNoWorkerFinalizers(
   tracked: Set<SpawnFinalizer>,
   errors: unknown[],
 ): Promise<void> {
@@ -470,7 +471,7 @@ function closeDisposedObservationOwners(owners: Iterable<NativeObservationOwner>
   }
 }
 
-export async function collectSettledStopErrors(
+async function collectSettledStopErrors(
   stops: readonly Promise<void>[],
   errors: unknown[],
 ): Promise<void> {
@@ -479,7 +480,7 @@ export async function collectSettledStopErrors(
   }
 }
 
-export async function finalizeDisposedStops(
+async function finalizeDisposedStops(
   pids: Iterable<number>,
   finalize: (pid: number) => Promise<void>,
   errors: unknown[],
@@ -545,4 +546,94 @@ export function stopDisposalControllerRecord(options: {
       failed.add(controller);
       throw error;
     });
+}
+
+export interface BrokerDisposalContext {
+  readonly suspend: () => void;
+  readonly activation?: Promise<unknown>;
+  readonly disposeSupervisor: () => void;
+  readonly drains: () => Iterable<Promise<void>>;
+  readonly fenceAndSweep: () => Promise<void>;
+  readonly fenceReceipts: () => Promise<void>;
+  readonly quiesce: () => Promise<void>;
+  readonly pendingLaunches?: ReadonlyMap<number, { readonly acquired: Promise<unknown> }>;
+  readonly imageLaunches: () => readonly {
+    readonly pending?: { readonly acquired: Promise<unknown> };
+  }[];
+  readonly retireFencedProcesses: () => Promise<void> | undefined;
+  readonly collectStops: (
+    physicalHandles: Promise<void> | undefined,
+    failed: Set<ProcessController>,
+  ) => Promise<void>[];
+  readonly disposePipes: () => void;
+  readonly imageStops: () => Iterable<number>;
+  readonly finalizeProcess: (pid: number) => Promise<void>;
+  readonly observationOwners: () => Iterable<NativeObservationOwner>;
+  readonly retireDisposedControllers: (
+    failed: ReadonlySet<ProcessController>,
+    errors: unknown[],
+  ) => void;
+  readonly unsettledGroupMembers: () => number;
+  readonly retirementGate: {
+    readonly resolve: () => void;
+    readonly reject: (reason?: unknown) => void;
+  };
+  readonly noWorkerFinalizers: Set<SpawnFinalizer>;
+  readonly retryGroupSeals: () => void;
+  readonly clearState: () => void;
+  readonly report: (error: unknown) => void;
+}
+
+export async function disposeBrokerProcesses(ctx: BrokerDisposalContext): Promise<void> {
+  const errors = attemptEach([() => ctx.suspend()]);
+  if (ctx.activation) {
+    try {
+      await ctx.activation;
+    } catch (error) {
+      ctx.report(error);
+    }
+    ctx.disposeSupervisor();
+  }
+  await Promise.allSettled(ctx.drains());
+  await ctx.fenceAndSweep();
+  try {
+    await ctx.fenceReceipts();
+  } catch (error) {
+    errors.push(error);
+  }
+  await ctx.quiesce();
+  // A controller stop may release a physical handle, but cannot consume authority
+  // before a pending launcher acquires it. Then settle both stops before retirement.
+  await Promise.all(
+    Array.from(ctx.pendingLaunches?.values() ?? [], (launch) => launch.acquired).concat(
+      ctx.imageLaunches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
+    ),
+  );
+  const physicalHandles = ctx.retireFencedProcesses();
+  // Suspension freezes every owned pipe cursor; the filesystem fence above is still
+  // mandatory. Attempt and settle every physical stop even if another consumer fails.
+  const failedControllers = new Set<ProcessController>();
+  const stops = ctx.collectStops(physicalHandles, failedControllers);
+  await collectSettledStopErrors(stops, errors);
+  try {
+    ctx.disposePipes();
+  } catch (error) {
+    errors.push(error);
+  }
+  await finalizeDisposedStops(ctx.imageStops(), ctx.finalizeProcess, errors);
+  await stopObservationOwners(ctx.observationOwners(), errors);
+  ctx.retireDisposedControllers(failedControllers, errors);
+  const unsettled = ctx.unsettledGroupMembers();
+  if (unsettled)
+    errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
+  if (errors.length) {
+    const failure = new AggregateError(errors, "Process broker cleanup failed");
+    ctx.retirementGate.reject(failure);
+    throw failure;
+  }
+  ctx.retirementGate.resolve();
+  await settleNoWorkerFinalizers(ctx.noWorkerFinalizers, errors);
+  ctx.retryGroupSeals();
+  if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed");
+  ctx.clearState();
 }
