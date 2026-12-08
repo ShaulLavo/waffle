@@ -1516,3 +1516,133 @@ test("R4 P1: cancelled or timed-out MSG_WAITALL/MSG_PEEK never consumes post-can
     await s.dispose();
   }
 }, 30_000);
+
+// ---------------------------------------------------------------------------
+// R5 P1 & P2: Pre-cancel wake watermark & post-deadline arrival vs delayed timer
+// ---------------------------------------------------------------------------
+
+test("R5 P1: pre-cancel data arrival before microtask resume is committed by MSG_WAITALL and MSG_PEEK|MSG_WAITALL", async () => {
+  const s = await createRawLaneSession();
+  try {
+    const { fdB, epA, epB } = await openRawSocketPair(s);
+
+    // 1. Park MSG_WAITALL on empty queue; data arrives BEFORE cancel, then cancel is published BEFORE
+    //    microtask resumes -> MUST commit "pre4" (not RESTART)!
+    const emptyWait = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(epA.writeBytes(enc.encode("pre4")).kind).toBe("sent");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    const emptyRes = await emptyWait.done;
+    expect(emptyRes.kind).toBe(NET_REPLY_DONE);
+    expect(emptyRes.errno).toBe(SUCCESS);
+    expect(dec.decode(emptyRes.payload)).toBe("pre4");
+    expect(epB.queuedBytes).toBe(0);
+
+    // 2. Partial pre-queued "aa", then "bb" arrives BEFORE cancel, then cancel published BEFORE microtask
+    //    resumes, then "cc" arrives AFTER cancel -> commits "aabb" and leaves "cc" queued!
+    expect(epA.writeBytes(enc.encode("aa")).kind).toBe("sent");
+    const partialWait = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(epA.writeBytes(enc.encode("bb")).kind).toBe("sent");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    expect(epA.writeBytes(enc.encode("cc")).kind).toBe("sent");
+    const partialRes = await partialWait.done;
+    expect(partialRes.kind).toBe(NET_REPLY_DONE);
+    expect(partialRes.errno).toBe(SUCCESS);
+    expect(dec.decode(partialRes.payload)).toBe("aabb");
+    expect(epB.queuedBytes).toBe(2);
+    expect(dec.decode(epB.consumeBytes(2))).toBe("cc");
+
+    // 3. MSG_PEEK | MSG_WAITALL on empty queue: "pk4" arrives BEFORE cancel -> commits snapshot "pk4"!
+    const peekWait = s.sendRaw({
+      op: NetOp.RECV,
+      fd: fdB,
+      arg0: 16,
+      arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(epA.writeBytes(enc.encode("pk4")).kind).toBe("sent");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    const peekRes = await peekWait.done;
+    expect(peekRes.kind).toBe(NET_REPLY_DONE);
+    expect(peekRes.errno).toBe(SUCCESS);
+    expect(dec.decode(peekRes.payload)).toBe("pk4");
+    expect(epB.queuedBytes).toBe(3);
+  } finally {
+    await s.dispose();
+  }
+}, 30_000);
+
+test("R5 P2: post-deadline data or send credit racing a delayed timer returns EAGAIN without committing", async () => {
+  const s = await createRawLaneSession();
+  try {
+    const { fdA, fdB, epA, epB } = await openRawSocketPair(s);
+
+    // 1. SO_RCVTIMEO = 15 ms: busy-spin past deadline so delayed timer hasn't run yet, then deliver data ->
+    //    ep.onStateChange MUST observe performance.now() >= deadline -> EAGAIN and data remains queued!
+    const tv15 = new Uint8Array(16);
+    new DataView(tv15.buffer).setBigInt64(8, 15_000n, true);
+    expect(
+      (
+        await s.sendRaw({
+          op: NetOp.SETSOCKOPT,
+          fd: fdB,
+          arg0: NET_SOL_SOCKET,
+          arg1: NET_SO_RCVTIMEO,
+          bytes: tv15,
+        }).done
+      ).errno,
+    ).toBe(SUCCESS);
+    const recvTimed = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: 0 });
+    await new Promise((r) => setTimeout(r, 5));
+    const spinRecvUntil = performance.now() + 25;
+    while (performance.now() < spinRecvUntil) {
+      // Hold the event loop past SO_RCVTIMEO so the timer callback is delayed behind onStateChange.
+    }
+    expect(epA.writeBytes(enc.encode("post-deadline")).kind).toBe("sent");
+    const recvRes = await recvTimed.done;
+    expect(recvRes.kind).toBe(NET_REPLY_DONE);
+    expect(recvRes.errno).toBe(EAGAIN);
+    expect(epB.queuedBytes).toBe(13);
+    epB.consumeBytes(13);
+
+    // 2. SO_SNDTIMEO = 15 ms: fill the 1 MiB receive window so send blocks, busy-spin past deadline,
+    //    then drain credit before delayed timer fires -> MUST return EAGAIN without writing!
+    expect(
+      (
+        await s.sendRaw({
+          op: NetOp.SETSOCKOPT,
+          fd: fdA,
+          arg0: NET_SOL_SOCKET,
+          arg1: NET_SO_SNDTIMEO,
+          bytes: tv15,
+        }).done
+      ).errno,
+    ).toBe(SUCCESS);
+    const chunk = new Uint8Array(65_536);
+    chunk.fill(0x41);
+    while (epA.writeBytes(chunk).kind === "sent") {
+      // Fill peer receive window until backpressure engages.
+    }
+    const queuedFull = epB.queuedBytes;
+    const sendTimed = s.sendRaw({
+      op: NetOp.SEND,
+      fd: fdA,
+      arg0: 0,
+      arg1: 0,
+      bytes: enc.encode("late-write"),
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    const spinSendUntil = performance.now() + 25;
+    while (performance.now() < spinSendUntil) {
+      // Hold the event loop past SO_SNDTIMEO so the timer callback is delayed behind writable wake.
+    }
+    epB.consumeBytes(65_536);
+    const sendRes = await sendTimed.done;
+    expect(sendRes.kind).toBe(NET_REPLY_DONE);
+    expect(sendRes.errno).toBe(EAGAIN);
+    expect(epB.queuedBytes).toBe(queuedFull - 65_536);
+  } finally {
+    await s.dispose();
+  }
+}, 30_000);

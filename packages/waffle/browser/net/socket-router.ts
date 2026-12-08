@@ -1171,6 +1171,7 @@ export class KernelSocketRouter {
       if (ep.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) return doneReply(ECANCELED);
       if (isOpCancelled(lane, control)) return restartReply(timed);
+      if (timed && performance.now() >= deadline) return doneReply(EAGAIN);
       const pendingErr = ep.takeSoError();
       if (pendingErr !== 0) return doneReply(pendingErr);
       if (ep.state === "connecting") {
@@ -1277,6 +1278,14 @@ export class KernelSocketRouter {
     const cap = Math.min(requestedLen, SOCKET_RECEIVE_WINDOW);
     const target = waitAll ? cap : 1;
     let observedEndOffset = 0;
+    const recordObserved = () => {
+      if (waitAll && ep.queuedBytes > 0) {
+        observedEndOffset = Math.max(
+          observedEndOffset,
+          Math.min(ep.recvHeadOffset + cap, ep.recvTailOffset),
+        );
+      }
+    };
     for (;;) {
       const abort = this.recvLoopGuard(lane, control, ep, timed);
       if (abort) {
@@ -1286,26 +1295,31 @@ export class KernelSocketRouter {
         }
         return abort;
       }
+      if (timed && performance.now() >= deadline) {
+        const eligible = waitAll ? Math.min(cap, observedEndOffset - ep.recvHeadOffset) : 0;
+        if (eligible > 0 && ep.queuedBytes > 0) return this.commitPeekSnapshot(lane, ep, eligible);
+        return doneReply(EAGAIN);
+      }
       const terminal = isEndpointTerminal(ep);
       if (ep.queuedBytes >= target || (ep.queuedBytes > 0 && (nonBlock || terminal))) {
         return this.commitPeekSnapshot(lane, ep, cap);
       }
       if (ep.queuedBytes === 0 && terminal) return recvTerminalReply(ep, 0);
       if (nonBlock) return doneReply(EAGAIN);
-      if (waitAll && ep.queuedBytes > 0) {
-        observedEndOffset = Math.max(
-          observedEndOffset,
-          Math.min(ep.recvHeadOffset + cap, ep.recvTailOffset),
-        );
-      }
-      const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
+      recordObserved();
+      const waitRes = await this.waitForProgress(
+        lane,
+        control,
+        ep,
+        timed,
+        deadline,
+        recordObserved,
+      );
       if (waitRes !== "changed") {
         const closed = this.recvWaitClosedReply(lane, ep);
         if (closed) return closed;
         const eligible = waitAll ? Math.min(cap, observedEndOffset - ep.recvHeadOffset) : 0;
-        if (eligible > 0 && ep.queuedBytes > 0) {
-          return this.commitPeekSnapshot(lane, ep, eligible);
-        }
+        if (eligible > 0 && ep.queuedBytes > 0) return this.commitPeekSnapshot(lane, ep, eligible);
         return waitRes;
       }
     }
@@ -1337,6 +1351,14 @@ export class KernelSocketRouter {
     const frameCap = Math.min(requestedLen, NET_LANE_PAYLOAD_BYTES);
     const target = waitAll ? frameCap : 1;
     let observedEndOffset = 0;
+    const recordObserved = () => {
+      if (waitAll && ep.queuedBytes > 0) {
+        observedEndOffset = Math.max(
+          observedEndOffset,
+          Math.min(ep.recvHeadOffset + frameCap, ep.recvTailOffset),
+        );
+      }
+    };
     for (;;) {
       const abort = this.recvLoopGuard(lane, control, ep, timed);
       if (abort) {
@@ -1347,6 +1369,14 @@ export class KernelSocketRouter {
         }
         return abort;
       }
+      if (timed && performance.now() >= deadline) {
+        const eligible = waitAll ? Math.min(frameCap, observedEndOffset - ep.recvHeadOffset) : 0;
+        if (eligible > 0 && ep.queuedBytes > 0) {
+          const data = ep.consumeBytes(eligible);
+          return doneReply(0, data.byteLength, 1, 0, 0, data);
+        }
+        return doneReply(EAGAIN);
+      }
       const terminal = isEndpointTerminal(ep);
       if (ep.queuedBytes >= target || (ep.queuedBytes > 0 && (nonBlock || terminal))) {
         const data = ep.consumeBytes(frameCap);
@@ -1354,13 +1384,15 @@ export class KernelSocketRouter {
       }
       if (ep.queuedBytes === 0 && terminal) return recvTerminalReply(ep, 1);
       if (nonBlock) return doneReply(EAGAIN);
-      if (waitAll && ep.queuedBytes > 0) {
-        observedEndOffset = Math.max(
-          observedEndOffset,
-          Math.min(ep.recvHeadOffset + frameCap, ep.recvTailOffset),
-        );
-      }
-      const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
+      recordObserved();
+      const waitRes = await this.waitForProgress(
+        lane,
+        control,
+        ep,
+        timed,
+        deadline,
+        recordObserved,
+      );
       if (waitRes !== "changed") {
         const closed = this.recvWaitClosedReply(lane, ep);
         if (closed) return closed;
@@ -1445,6 +1477,7 @@ export class KernelSocketRouter {
     ep: KernelSocketEndpoint,
     timed: boolean,
     deadline: number,
+    onProgress?: () => void,
   ): Promise<"changed" | ReplySpec> {
     if (isOpCancelled(lane, control)) return restartReply(timed);
     let remaining = 0;
@@ -1452,7 +1485,14 @@ export class KernelSocketRouter {
       remaining = deadline - performance.now();
       if (remaining <= 0) return doneReply(EAGAIN);
     }
-    const reason = await this.waitEndpointChange(lane, control, ep, remaining);
+    const reason = await this.waitEndpointChange(
+      lane,
+      control,
+      ep,
+      remaining,
+      timed ? deadline : 0,
+      onProgress,
+    );
     if (reason === "timeout") return doneReply(EAGAIN);
     if (reason === "cancelled") return restartReply(timed);
     if (reason === "detached") return doneReply(ECANCELED);
@@ -1464,6 +1504,8 @@ export class KernelSocketRouter {
     control: ActiveOpControl,
     ep: KernelSocketEndpoint,
     timeoutMs: number,
+    deadline = 0,
+    onProgress?: () => void,
   ): Promise<"changed" | "timeout" | "cancelled" | "detached"> {
     if (this.disposed || lane.detached) return Promise.resolve("detached");
     if (isOpCancelled(lane, control)) return Promise.resolve("cancelled");
@@ -1478,13 +1520,15 @@ export class KernelSocketRouter {
       unsub();
       deferred.resolve(reason);
     };
-    const unsub = ep.onStateChange(() => finish("changed"));
-    control.onCancel = () => {
-      finish(lane.detached || this.disposed ? "detached" : "cancelled");
-    };
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => finish("timeout"), timeoutMs);
-    }
+    const unsub = ep.onStateChange(() => {
+      if (this.disposed || lane.detached) return finish("detached");
+      if (isOpCancelled(lane, control)) return finish("cancelled");
+      if (deadline > 0 && performance.now() >= deadline) return finish("timeout");
+      onProgress?.();
+      finish("changed");
+    });
+    control.onCancel = () => finish(lane.detached || this.disposed ? "detached" : "cancelled");
+    if (timeoutMs > 0) timer = setTimeout(() => finish("timeout"), timeoutMs);
     if (isOpCancelled(lane, control)) {
       finish(lane.detached || this.disposed ? "detached" : "cancelled");
     }
