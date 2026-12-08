@@ -266,12 +266,7 @@ function pushSafeMany(state: AbstractState, count: number): void {
   for (let idx = 0; idx < count; idx++) pushValue(state, PROV_SAFE);
 }
 
-function checkNoPostStack(
-  ctx: AnalysisContext,
-  values: readonly number[],
-  reason: string,
-  requireKnownPreInCatch = false,
-): void {
+function checkNoPostStack(ctx: AnalysisContext, values: readonly number[], reason: string): void {
   if (ctx.mode !== "catch" && ctx.mode !== "restored") return;
   const phaseLabel = ctx.mode === "catch" ? "path" : "continuation";
   for (const value of values) {
@@ -280,7 +275,7 @@ function checkNoPostStack(
       PROV_POST_STACK,
       `${ctx.path}: fork landing ${phaseLabel} in ${ctx.fn.name} ${reason}`,
     );
-    if (requireKnownPreInCatch && ctx.mode === "catch") {
+    if (ctx.mode === "catch") {
       const belowSnapshot = isOffsetProv(value) && offsetFromProv(value) < ctx.snapOffset;
       assert.ok(
         value !== PROV_DYN_PRE && !belowSnapshot,
@@ -488,7 +483,7 @@ function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractSta
   }
   if (instr.kind === "mem_load") {
     const args = popMany(state, instr.pops ?? 1);
-    checkNoPostStack(ctx, args, "reads linear memory through a post-snapshot stack address", true);
+    checkNoPostStack(ctx, args, "reads linear memory through a post-snapshot stack address");
     pushSafeMany(state, instr.pushes ?? 1);
     return true;
   }
@@ -501,10 +496,7 @@ function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractSta
   }
   if (instr.kind === "mem_copy") {
     const args = popMany(state, instr.pops ?? 3);
-    const addrs = args.slice(1);
-    const len = args.slice(0, 1);
-    checkNoPostStack(ctx, addrs, "copies linear memory using a post-snapshot stack address", true);
-    checkNoPostStack(ctx, len, "copies linear memory using a post-snapshot stack address");
+    checkNoPostStack(ctx, args, "copies linear memory using a post-snapshot stack address");
     return true;
   }
   return false;
@@ -589,6 +581,12 @@ function mergeFiltered(
   mergeIntoState(states, target, incoming, queue, inQueue);
 }
 
+function recordTryEntryInState(ctx: AnalysisContext, index: number, state: AbstractState): void {
+  const slot = ctx.tryIndexByStart.get(index);
+  if (slot === undefined) return;
+  state.tryEntrySp[slot] = isOffsetProv(state.sp) ? state.sp : PROV_DYN_PRE;
+}
+
 function propagateControlSuccessors(
   ctx: AnalysisContext,
   index: number,
@@ -607,12 +605,7 @@ function propagateControlSuccessors(
   ) {
     const frame = ctx.cfg.blockFrames.get(index)!;
     if (instr.kind === "if") popValue(state);
-    if (instr.kind === "try_table") {
-      const slot = ctx.tryIndexByStart.get(index);
-      if (slot !== undefined) {
-        state.tryEntrySp[slot] = isOffsetProv(state.sp) ? state.sp : PROV_DYN_PRE;
-      }
-    }
+    if (instr.kind === "try_table") recordTryEntryInState(ctx, index, state);
     ctx.frameEntryHeight.set(frame, Math.max(0, state.stack.length - frame.paramCount));
     for (const next of ctx.cfg.normalSucc[index]!) {
       mergeFiltered(states, next, state, queue, inQueue, allowed);

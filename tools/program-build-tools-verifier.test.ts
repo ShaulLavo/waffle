@@ -2411,46 +2411,46 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
     );
     const makeAsymmetricTryEntryBody = (paddedArmLocal: number): number[] =>
       wasmFunctionBody(
-        [[4, 0x7f]], // local 0: $f0 (-96), local 1: $f1 (-112), local 2: landed, local 3: cond
+        [[3, 0x7f]], // param 0: cond, local 1: $f0 (-96), local 2: $f1 (-112), local 3: landed
         [
-          0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 0, 0x24, 0, // $f0 = -96
-          0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $f1 = -112
+          0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 1, 0x24, 0, // $f0 = -96
+          0x23, 0, 0x41, 16, 0x6b, 0x22, 2, 0x24, 0, // $f1 = -112
           0x02, 0x40, // post-restore catch block (tag 1)
           0x03, 0x40, // SjLj fork loop
           0x02, 0x40, // fork catch block (tag 0)
           0x1f, 0x40, 1, 0x00, 0, 0, // fork try_table (catch tag=0)
-          0x20, 2,
+          0x20, 3,
           0x10, 3, // call __waffle_fork
           0x45,
           0x04, 0x40,
           0x08, 0, // throw tag 0 -> fork catch
           0x0b,
           // Post-restore continuation: short arm enters try_table at $f0 (-96), padded arm enters at paddedArmLocal.
-          0x20, 3,
+          0x20, 0, // runtime parameter cond makes both branches feasible
           0x04, 0x40,
-          0x20, 0, 0x24, 0, // short arm sets sp = $f0 (-96) and visits try_table, call, and catch FIRST!
+          0x20, 1, 0x24, 0, // short arm sets sp = $f0 (-96) and visits try_table, call, and catch FIRST!
           0x05,
           0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, // 12 nops delay else arm
           0x20, paddedArmLocal, 0x24, 0, // padded arm sets sp = $f1 (-112) (conflict) or $f0 (-96) (control)
           0x0b,
           0x1f, 0x40, 1, 0x00, 1, 3, // restored try_table (catch tag=1 -> outer post-restore catch block)
-          0x20, 1, 0x24, 0, // common SP write makes call's non-try state identical on both visits!
+          0x20, 2, 0x24, 0, // common SP write makes call's non-try state identical on both visits!
           0x10, 4, // call throwingTag1Callee
           0x0b, // end restored try_table
-          0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0, // epilogue: sp = $f0 + 96 = 0
+          0x20, 1, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0, // epilogue: sp = $f0 + 96 = 0
           0x41, 0, 0x0f,
           0x0b, // end fork try_table
           0x00,
           0x0b, // end fork catch block
-          0x20, 1, 0x24, 0, // valid catch SP restore: sp = $f1
-          0x41, 1, 0x21, 2,
+          0x20, 2, 0x24, 0, // valid catch SP restore: sp = $f1
+          0x41, 1, 0x21, 3,
           0x0c, 0, // br loop
           0x0b, // end loop
           0x00,
           0x0b, // end post-restore catch block (tag 1)
-          0x20, 0, 0x24, 0, // catch tries to normalize SP using short arm's entry SP ($f0 = -96)
+          0x20, 1, 0x24, 0, // catch tries to normalize SP using short arm's entry SP ($f0 = -96)
           0x10, 5, // call noopCallee: rejects when try_table entry SP widened, passes when both entered at $f0
-          0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0, // epilogue: sp = $f0 + 96 = 0
+          0x20, 1, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0, // epilogue: sp = $f0 + 96 = 0
           0x41, 0, 0x0f,
         ],
       );
@@ -2458,8 +2458,8 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
     assertValidAndReject(
       forkBinaryModule({
         tagCount: 2,
-        definedTypes: [2, 0, 0, 1],
-        bodies: [cleanHelperBody, throwingTag1Callee, noopCallee, makeAsymmetricTryEntryBody(1)],
+        definedTypes: [2, 0, 0, 2],
+        bodies: [cleanHelperBody, throwingTag1Callee, noopCallee, makeAsymmetricTryEntryBody(2)],
         funcNames: [
           [3, "__waffle_fork"],
           [4, "thrower_tag1"],
@@ -2473,8 +2473,8 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
     assertValidAndVerify(
       forkBinaryModule({
         tagCount: 2,
-        definedTypes: [2, 0, 0, 1],
-        bodies: [cleanHelperBody, throwingTag1Callee, noopCallee, makeAsymmetricTryEntryBody(0)],
+        definedTypes: [2, 0, 0, 2],
+        bodies: [cleanHelperBody, throwingTag1Callee, noopCallee, makeAsymmetricTryEntryBody(1)],
         funcNames: [
           [3, "__waffle_fork"],
           [4, "thrower_tag1"],
@@ -2534,7 +2534,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         definedTypes: [2, 1],
         bodies: [
           cleanHelperBody,
-          makeCatchPreAddrBody([0x41, 64, 0x20, 2, 0x41, 4, 0xfc, 0x0a, 0x00, 0x00]),
+          makeCatchPreAddrBody([0x41, 32, 0x20, 2, 0x41, 4, 0xfc, 0x0a, 0x00, 0x00]),
         ],
         funcNames: [
           [3, "__waffle_fork"],
@@ -2551,6 +2551,89 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         funcNames: [
           [3, "__waffle_fork"],
           [4, "clean_catch_on_snap_load"],
+        ],
+      }),
+      "required",
+    );
+
+    // 38. Catch-path call arguments carrying a pre-snapshot joined stack address (DynPre):
+    const ptrReaderCallee = wasmFunctionBody([], [0x20, 0, 0x28, 2, 0]); // (i32) -> i32: i32.load [arg0]
+    const makeCatchCallArgBody = (catchCallInstrs: readonly number[]): number[] =>
+      wasmFunctionBody(
+        [[4, 0x7f]], // param 0: cond, local 1: $fp (-16), local 2: landed, local 3: joined_ptr, local 4: loaded
+        [
+          0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $fp = sp - 16 (snapOffset = -16)
+          0x20, 0,
+          0x04, 0x7f, // if (result i32)
+          0x20, 1, // $fp = Offset(-16)
+          0x05,
+          0x20, 1, 0x41, 32, 0x6b, // $fp - 32 = Offset(-48) (below snapshot!)
+          0x0b,
+          0x21, 3, // joined_ptr = join(Offset(-16), Offset(-48)) = PROV_DYN_PRE
+          0x03, 0x40,
+          0x02, 0x40,
+          0x1f, 0x40, 1, 0x00, 0, 0,
+          0x20, 2,
+          0x10, 3, // call __waffle_fork (snapshots at -16)
+          0x45,
+          0x04, 0x40,
+          0x23, 0, 0x41, 32, 0x6b, 0x24, 0, // child allocates down to -48
+          0x08, 0,
+          0x0b,
+          0x20, 1, 0x41, 16, 0x6a, 0x24, 0,
+          0x20, 4,
+          0x0f,
+          0x0b,
+          0x00,
+          0x0b,
+        ].concat(catchCallInstrs, [
+          0x20, 1, 0x24, 0, // clean SP restore afterwards
+          0x41, 1, 0x21, 2,
+          0x0c, 0,
+          0x0b,
+          0x41, 0,
+        ]),
+      );
+    //     (a) Negative: catch passes pre-snapshot joined stack address (DynPre) to a direct callee.
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 2, 2],
+        bodies: [cleanHelperBody, ptrReaderCallee, makeCatchCallArgBody([0x20, 3, 0x10, 4, 0x21, 4])],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "ptr_reader"],
+          [5, "bad_catch_joined_call_arg"],
+        ],
+      }),
+      /fork landing path in bad_catch_joined_call_arg passes a post-snapshot stack address to a callee/,
+    );
+    //     (b) Negative: catch passes pre-snapshot joined stack address (DynPre) to an indirect callee.
+    assertValidAndReject(
+      forkBinaryModule({
+        includeTable: true,
+        definedTypes: [2, 2, 2],
+        bodies: [
+          cleanHelperBody,
+          ptrReaderCallee,
+          makeCatchCallArgBody([0x20, 3, 0x41, 0, 0x11, 2, 0, 0x21, 4]),
+        ],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "ptr_reader"],
+          [5, "bad_catch_joined_indirect_arg"],
+        ],
+      }),
+      /fork landing path in bad_catch_joined_indirect_arg passes a post-snapshot stack address to an indirect callee/,
+    );
+    //     (c) Positive control: catch passes exact on-snapshot frame address $fp (-16) to a direct callee.
+    assertValidAndVerify(
+      forkBinaryModule({
+        definedTypes: [2, 2, 2],
+        bodies: [cleanHelperBody, ptrReaderCallee, makeCatchCallArgBody([0x20, 1, 0x10, 4, 0x21, 4])],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "ptr_reader"],
+          [5, "clean_catch_on_snap_call_arg"],
         ],
       }),
       "required",
