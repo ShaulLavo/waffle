@@ -91,8 +91,8 @@ import {
 export interface OwnerSpawnTicket {
   /** The child pid once the owner answered; throws its refusal, or EIO once the owner faulted. */
   poll(): number | undefined;
-  /** Withdraw a request the owner has not claimed; a claimed one finishes on its own. */
-  cancel(): void;
+  /** Withdraw a request the owner has not claimed; returns true when cancellation won. */
+  cancel(): boolean;
 }
 
 /** Synchronous control plane. Implementations reserve/retain before returning from spawn;
