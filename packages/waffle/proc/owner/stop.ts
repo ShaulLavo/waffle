@@ -1,5 +1,11 @@
 import { ENOSYS } from "../../core/control/errno.ts";
-import { controlCas, controlLoad, controlNotify, controlStore } from "../control.js";
+import {
+  controlCas,
+  controlCasCommitted,
+  controlLoad,
+  controlNotify,
+  controlStore,
+} from "../control.js";
 import {
   directoryGroupMembers,
   directoryLogicalMembers,
@@ -187,7 +193,7 @@ function tryWithdrawUnconsumedPending(row: DirectoryProcess, signal: number): bo
     const previous = controlLoad(row.signals.signalState, signal);
     if ((previous & SIGNAL_PENDING) === 0) return false;
     const next = previous & ~SIGNAL_PENDING;
-    if (controlCas(row.signals.signalState, signal, previous, next) === previous) return true;
+    if (controlCasCommitted(row.signals.signalState, signal, previous, next)) return true;
   }
 }
 

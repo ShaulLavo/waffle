@@ -263,6 +263,90 @@ function assertExitWithoutDequeueRedirects(
   expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(sig);
 }
 
+function assertCasCommitDequeueReapNoDoubleDelivery(
+  env: ReturnType<typeof makeS2a2OwnerEnv>,
+  root: OwnerRoot,
+  sig: number,
+): void {
+  const pair = spawnLeaderAndThread(env, root);
+  const leaderState = pair.leaderRow.signals.signalState as TaggedCells;
+  controlStore(leaderState, sig, SignalDisposition.HANDLE);
+  controlStore(pair.threadRow.signals.signalState, sig, SignalDisposition.HANDLE);
+
+  // Guard #1: if any trailing TaggedCells.check() ran on leaderState AFTER the CAS installed
+  // SIGNAL_PENDING, inject dequeue + exit + reap right there so a regression to post-CAS check()
+  // throws SRCH and fails with double delivery.
+  const origCheck = TaggedCells.prototype.check;
+  let postCasStateChecks = 0;
+  let inTestDequeue = false;
+  const checkSpy = spyOn(TaggedCells.prototype, "check").mockImplementation(function (
+    this: TaggedCells,
+  ) {
+    const pendingNow =
+      !inTestDequeue &&
+      this === leaderState &&
+      (Number(this.peek(sig) & 0xffffffffn) & SIGNAL_PENDING) !== 0;
+    if (!pendingNow) return origCheck.call(this);
+    postCasStateChecks++;
+    inTestDequeue = true;
+    try {
+      takeSignal(leaderState, pair.leaderRow.signals.interrupt);
+      claimOutcome(pair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
+      confirmDirectoryProcess(pair.leaderHandle);
+      collectDirectoryProcess(pair.leaderHandle);
+    } finally {
+      inTestDequeue = false;
+    }
+    return origCheck.call(this);
+  });
+  cleanup.push(() => {
+    checkSpy.mockRestore();
+  });
+
+  // Guard #2: right after the hardware CAS in compareExchangeCommitted succeeds (before
+  // publishSignal returns), dequeue via takeSignal, exit, and reap the leader.
+  const origCasCommitted = TaggedCells.prototype.compareExchangeCommitted;
+  let casHit = false;
+  let dequeued = 0;
+  const casSpy = spyOn(TaggedCells.prototype, "compareExchangeCommitted").mockImplementation(
+    function (this: TaggedCells, index: number, expected: number, replacement: number) {
+      const won = origCasCommitted.call(this, index, expected, replacement);
+      if (!won || casHit || this !== leaderState || index !== sig) return won;
+      casHit = true;
+      inTestDequeue = true;
+      try {
+        dequeued = takeSignal(leaderState, pair.leaderRow.signals.interrupt);
+        claimOutcome(pair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
+        confirmDirectoryProcess(pair.leaderHandle);
+        collectDirectoryProcess(pair.leaderHandle);
+      } finally {
+        inTestDequeue = false;
+      }
+      return won;
+    },
+  );
+  cleanup.push(() => {
+    casSpy.mockRestore();
+  });
+
+  const res = deliverLogicalJobControlSignal(
+    root,
+    pair.groupId,
+    [pair.leaderRow, pair.threadRow],
+    sig,
+  );
+  casSpy.mockRestore();
+  checkSpy.mockRestore();
+  expect(casHit).toBe(true);
+  expect(postCasStateChecks).toBe(0);
+  expect(dequeued).toBe(sig);
+  expect(res.delivered).toBe(true);
+  expect(res.handled).toBe(true);
+  if (sig === Signal.SIGTSTP) expect(res.pids).toEqual([pair.groupId]);
+  expect((controlLoad(pair.threadRow.signals.signalState, sig) & SIGNAL_PENDING) === 0).toBe(true);
+  expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(0);
+}
+
 function mountRegressionOwner(capacity: number) {
   const env = makeS2a2OwnerEnv({ capacity });
   const { service } = mountS2a2OwnerService(env, { includeTtyTable: true });
@@ -1318,6 +1402,12 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     // redirects cleanly to surviving sibling (and resumes the stopped sibling on SIGCONT).
     assertExitWithoutDequeueRedirects(env, root, Signal.SIGTSTP);
     assertExitWithoutDequeueRedirects(env, root, Signal.SIGCONT);
+
+    // 7 & 8. Leader DEQUEUES, EXITS, and is REAPED immediately after the publish CAS commits
+    // (before publishSignal returns, with zero trailing post-CAS check() on leaderState):
+    // MUST NOT redirect or double-deliver to surviving sibling!
+    assertCasCommitDequeueReapNoDoubleDelivery(env, root, Signal.SIGTSTP);
+    assertCasCommitDequeueReapNoDoubleDelivery(env, root, Signal.SIGCONT);
   });
 
   test("P1 #5: controlling terminal survives leader exit in both notice orders and leader retire-image, then emits exactly one SIGHUP and one SIGCONT on last-member retirement", async () => {

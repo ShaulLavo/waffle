@@ -21,6 +21,7 @@ import {
   controlLoad,
   controlStore,
   controlCas,
+  controlCasCommitted,
   controlExchange,
   controlNotify,
 } from "./control.ts";
@@ -198,7 +199,7 @@ function updateCell(
     const next = fatal || stop ? updated & ~SIGNAL_PENDING : updated;
     if (
       (next === previous && !fatal && !stop) ||
-      controlCas(state, signal, previous, next) === previous
+      controlCasCommitted(state, signal, previous, next)
     )
       return { previous, next, fatal, stop };
   }

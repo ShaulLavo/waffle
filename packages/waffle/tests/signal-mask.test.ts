@@ -36,13 +36,19 @@ class SteppedCells extends TaggedCells {
     // Every cell carries this incarnation's identity tag over a zero value.
     super(new BigInt64Array(new SharedArrayBuffer(65 * 8)).fill(1n << 32n), 1);
   }
-  override compareExchange(index: number, expected: number, replacement: number): number {
+  private runPending(index: number): void {
     const pending = this.pending;
-    if (pending?.cell === index) {
-      this.pending = undefined;
-      pending.step();
-    }
+    if (pending?.cell !== index) return;
+    this.pending = undefined;
+    pending.step();
+  }
+  override compareExchange(index: number, expected: number, replacement: number): number {
+    this.runPending(index);
     return super.compareExchange(index, expected, replacement);
+  }
+  override compareExchangeCommitted(index: number, expected: number, replacement: number): boolean {
+    this.runPending(index);
+    return super.compareExchangeCommitted(index, expected, replacement);
   }
   /** Run `step` before the next CAS on `cell` made inside `run`, and require that it ran. */
   interleave<T>(cell: number, step: () => void, run: () => T): T {
