@@ -495,7 +495,12 @@ export class Wasi {
   ): WebAssembly.ImportValue | undefined {
     const guard = this.opts.guardImport;
     if (!guard || imp.kind !== "function" || typeof resolved !== "function") return resolved;
-    if (imp.module === "runtime_proc" && imp.name === "fork_restore") return resolved;
+    if (
+      imp.module === "runtime_proc" &&
+      (imp.name === "fork_restore" || imp.name === "__waffle_fatal")
+    ) {
+      return resolved;
+    }
     const fn = resolved as (...args: unknown[]) => unknown;
     return (...args: unknown[]) => {
       guard(imp.name);

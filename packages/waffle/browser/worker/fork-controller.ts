@@ -28,6 +28,13 @@ import type { WorkerProcessClient } from "../../proc/worker-client.js";
 const WASI_EAGAIN = ProcessErrno.AGAIN;
 const WASI_ENOMEM = 48;
 const WASI_ENOSYS = 52;
+// Straight-line C wasi-libc fork landings cross a fixed handful of defined Wasm
+// function prologues (`__waffle_fork_longjmp` -> `longjmp` -> `__wasm_longjmp` ->
+// `__wasm_setjmp_test` -> `__waffle_fork`) before reaching `fork_restore`. Each
+// prologue carries a `rewriteInterrupts` countdown tick; granting a small finite
+// checkpoint budget lets legitimate landings finish (even under `interval: 1`)
+// while physical kills still unwind immediately and post-landing loops still trap.
+const MAX_LANDING_FATAL_CHECKS = 16;
 
 function isAllowedForkModule(name: string): boolean {
   return (
@@ -108,6 +115,7 @@ export class WorkerForkController {
   private readonly staticProfileAllowed: boolean;
   private active?: ActiveForkChild;
   private pendingLanding?: number;
+  private landingFatalChecksRemaining = 0;
 
   constructor(private readonly options: ForkControllerOptions) {
     this.staticProfileAllowed =
@@ -130,7 +138,9 @@ export class WorkerForkController {
 
   assertNotLanding(): void {
     if (this.pendingLanding !== undefined) {
-      throw new ErrorConstructor("pending fork landing: only fork_restore is permitted");
+      throw new ErrorConstructor(
+        "pending fork landing: only fork_restore and bounded __waffle_fatal checkpoints are permitted",
+      );
     }
   }
 
@@ -182,6 +192,7 @@ export class WorkerForkController {
     this.options.rebindMemory(memory);
     this.active = undefined;
     this.pendingLanding = undefined;
+    this.landingFatalChecksRemaining = 0;
     this.options.setSnapshotBytes(0);
     wasi.descriptors.exitForkChild();
     signalView.signals = active.parentSignals;
@@ -195,6 +206,7 @@ export class WorkerForkController {
     if (!this.active) return;
     this.active = undefined;
     this.pendingLanding = undefined;
+    this.landingFatalChecksRemaining = 0;
     this.options.setSnapshotBytes(0);
   }
 
@@ -250,7 +262,10 @@ export class WorkerForkController {
         return host.signal?.(0, 0) ?? 0;
       },
       __waffle_fatal: () => {
-        this.assertNotLanding();
+        if (this.pendingLanding !== undefined) {
+          if (this.landingFatalChecksRemaining <= 0) this.assertNotLanding();
+          this.landingFatalChecksRemaining--;
+        }
         return host.fatal();
       },
       default_signal: (signal) => {
@@ -371,6 +386,7 @@ export class WorkerForkController {
       const committedPid = runtimeProcess.forkExit(active.childPid, kind, code);
       this.options.checkActive();
       this.pendingLanding = committedPid;
+      this.landingFatalChecksRemaining = MAX_LANDING_FATAL_CHECKS;
       process.markLandingPending();
       return 1;
     } catch (error) {
@@ -395,6 +411,7 @@ export class WorkerForkController {
     if (result < 0) return result;
     this.options.checkActive();
     this.pendingLanding = result;
+    this.landingFatalChecksRemaining = MAX_LANDING_FATAL_CHECKS;
     process.markLandingPending();
     return 1;
   }

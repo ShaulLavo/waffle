@@ -27,6 +27,8 @@ import {
   programSymbolsOperation,
   programSymbolsReference,
 } from "./program-symbols.ts";
+import { verifyForkProfile, type ForkProfileVerification } from "./program-fork-verifier.ts";
+export type { ForkProfileVerification };
 import { fileURLToPath } from "node:url";
 import {
   brotliCompressSync,
@@ -53,6 +55,8 @@ export interface WasiBuildRecipe {
 export interface WasiBuildOptions {
   /** Link Waffle's shared Preview 1 command-cwd startup object (`waffle-command-cwd.o`). */
   readonly commandCwd?: boolean;
+  /** Opt into Waffle's Phase 1 C fork-to-exec profile (`-D_WAFFLE_FORK_PROFILE`, `waffle-process.o`, `waffle-fork.o`). */
+  readonly forkProfile?: boolean;
 }
 
 export type CommandCwdVerification = "shared" | "none";
@@ -84,6 +88,15 @@ export interface WasiGuestVerification {
    *   resolves it. `commandCwd: "shared"` implies this check whenever `abort` is linked.
    */
   readonly runtimeProc?: RuntimeProcVerification;
+  /**
+   * Layer 3 verification for Waffle's opt-in C fork-to-exec profile:
+   * - `"required"`: module imports `runtime_proc.fork_{begin,restore,exit}`, uses standard
+   *   exnref exception handling (tag present, zero legacy EH opcodes), keeps `__stack_pointer`
+   *   as the sole mutable global with no passive data segments or table mutations, and its
+   *   landing path reads nothing from a frame allocated after the snapshot.
+   * - `"none"`: module imports none of `runtime_proc.fork_{begin,restore,exit}`.
+   */
+  readonly forkProfile?: ForkProfileVerification;
 }
 
 export const wasiLibcBuildInputs = [
@@ -98,6 +111,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/process-groups.patch",
   "patches/wasi-libc/tty.patch",
   "patches/wasi-libc/posix-spawn-exec.patch",
+  "patches/wasi-libc/fork-profile.patch",
 ] as const;
 
 /**
@@ -144,8 +158,14 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const directory = dirname(sysroot);
   const linker = resolve(sdk, "bin/clang");
   const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
-  const cFlags: readonly string[] = wasiSjljCompileFlags;
-  const cLinkFlags = (options.commandCwd ? [commandCwdObject] : []).concat(wasiSjljLinkFlags);
+  const processObject = resolve(sysroot, "lib", wasiTarget, "waffle-process.o");
+  const forkObject = resolve(sysroot, "lib", wasiTarget, "waffle-fork.o");
+  const cFlags: readonly string[] = options.forkProfile
+    ? (wasiSjljCompileFlags as readonly string[]).concat("-D_WAFFLE_FORK_PROFILE")
+    : wasiSjljCompileFlags;
+  const cLinkFlags = (options.commandCwd ? [commandCwdObject] : [])
+    .concat(options.forkProfile ? [processObject, forkObject] : [])
+    .concat(wasiSjljLinkFlags);
   const rustflags = [
     "-C",
     "link-self-contained=no",
@@ -169,6 +189,8 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     sysroot,
     linker,
     commandCwdObject,
+    processObject,
+    forkObject,
     cFlags,
     cLinkFlags,
     rustflags,
@@ -182,6 +204,7 @@ const wasiSysrootOutputs = [
   "waffle-command-cwd.o",
   "waffle-process.o",
   "waffle-locks.o",
+  "waffle-fork.o",
 ] as const;
 
 function hasSysrootOutputs(sysroot: string): boolean {
@@ -1039,6 +1062,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const commandAbort = options.commandCwd === "shared" && names.has("abort");
   const runtimeProc = options.runtimeProc ?? (commandAbort ? "signals" : undefined);
   verifyRuntimeProc(path, module, names, runtimeProc);
+  verifyForkProfile(path, bytes, module, options.forkProfile);
   verifyCappedMemory(path, bytes);
   const cwdSummary = commandCwdSummary(options.commandCwd);
   process.stdout.write(

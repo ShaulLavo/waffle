@@ -461,7 +461,7 @@ export class ProcessABI {
     this.childMode = mode;
     this.landingPending = false;
   }
-  /** Latch pending fork landing: every non-restore import traps until `exitChildMode()`. */
+  /** Latch pending fork landing: only fork_restore and bounded __waffle_fatal checkpoints may run until `exitChildMode()`. */
   markLandingPending(): void {
     this.landingPending = true;
   }
@@ -478,16 +478,19 @@ export class ProcessABI {
   }
   private assertNotLanding(): void {
     if (this.landingPending) {
-      throw new ErrorConstructor("pending fork landing: only fork_restore is permitted");
+      throw new ErrorConstructor(
+        "pending fork landing: only fork_restore and bounded __waffle_fatal checkpoints are permitted",
+      );
     }
   }
   private killImport(pid: number, signal: number): number {
-    const sig = checkedKillSignal(signal);
     if (this.childMode) {
       if (pid !== this.childMode.childPid) return -ProcessErrno.PERM;
+      const sig = checkedKillSignal(signal);
       if (sig === 0) return 0;
       return this.signal(sig, 3);
     }
+    const sig = checkedKillSignal(signal);
     const allowed =
       sig === 0 && this.options.service.canProbe
         ? this.options.service.canProbe(this.options.pid, pid)

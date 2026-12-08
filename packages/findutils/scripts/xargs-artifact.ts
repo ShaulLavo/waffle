@@ -27,6 +27,8 @@ const inputs = [
   "packages/findutils/scripts/xargs-artifact.ts",
   "packages/process-consumer",
   "tools/program-build-tools.ts",
+  "tools/program-fork-verifier.ts",
+  "tools/program-fork-wasm.ts",
   "tools/program-locales",
 ].concat(waffleLibcInputPaths);
 

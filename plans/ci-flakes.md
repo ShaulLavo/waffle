@@ -961,3 +961,53 @@ yields between "running" and the stop. With that case and main's `group/` code, 
 of 60 runs under the same load, each with no client id at the stop; with the fix 0 of 120 Firefox
 and 0 of 120 Chromium runs failed. Two unit cases in `tests/memory-group-exit-lock.test.ts` fail
 on the old code and pass with the fix.
+
+## Fork libc browser hang from `confirmDirectoryProcess` pending leak, 2026-12-08
+
+Status: Fixed.
+
+PR 1115 at `8d1e8f20` (run 47983314889, job 147197706857), "Browser (WebKit, reporter and libc)":
+`packages/waffle/tests/fork-libc-browser-runner.ts` passed all 9 cases on Firefox and all 9 cases on
+WebKit, completed cases 1–4 on Chromium (`libc-fork-s2q-O0`, `O2`, `Oz-lto`, `O0-opt`), and then
+hung silently on case 5 (`libc-fork-s2q-O2-opt.wasm`) for 9m 41s past its 60 s `deadlineMs` until
+`runOwned` terminated the runner at the 600 s cap (exit 143). `dmesg` recorded no segfaults, OOMs,
+or killed processes. With phase diagnostics enabled, the same hang reproduced locally on Firefox
+(`libc-fork-s2q-Oz-lto-opt.wasm` and `libc-fork-s2q-O0-opt.wasm`, 2 of 80 four-way parallel runs
+pinned to two cores): `Command.runInRoot` remained stuck in `join` with `startStates: []`,
+`workerMemory: []`, `retired: true`, and `group 2` stuck at `pending: 1` after every child row had
+been collected.
+
+Root cause (fixed in [PR 1119](https://github.com/ShaulLavo/waffle/pull/1119)):
+
+- `confirmDirectoryProcess` (`packages/waffle/proc/directory.ts`) stored `state.confirmed = 1`
+  (`cells[71]`) before calling `controlCas(state.jobConfirmed, 0, 0, 1)` (`cells[72]`). Because
+  `TaggedCells.compareExchange` re-checks row validity after the hardware CAS, a parent Worker
+  spinning in `waitpid()` -> `collectDirectoryProcess` could observe both cells equal to `1` and
+  collect the child row before that post-CAS check ran. `controlCas` then threw `ESRCH`, skipping
+  `releaseJobPending(state)` (`group.pending -= 1`), `retireOrphans`, and `wakeDirectory`; callers
+  such as `WorkerBroker.admitPresetOutcome` treated `isCollectedProcess` as benign, permanently
+  leaking `group.pending` by `+1`.
+- Fix: `confirmDirectoryProcess` now transitions `state.jobConfirmed` and calls
+  `releaseJobPending(state)` via linearizing `controlCasCommitted` while `state.confirmed` is still
+  `0` (so no parent can collect the row before `group.pending` decrements), then publishes
+  `state.confirmed = 1` via `controlCasCommitted` (guarded against concurrent `collectDirectoryJob`
+  collection) so `retireOrphans` and `wakeDirectory` always run. Three deterministic unit tests in
+  `packages/waffle/tests/directory-job-join.test.ts` cover concurrent process collection, concurrent
+  job collection, and idempotent repeat confirmation.
+
+Related pre-existing bugs fixed during the same audit in [PR 1118](https://github.com/ShaulLavo/waffle/pull/1118):
+
+- `Command.spawn()` (`browser/run-command.ts` + `proc/worker-client.ts`) now propagates
+  `this.stopped` into `spawnAsync()`, cancelling unclaimed or queued spawns on `deadlineMs`/`kill()`
+  while waiting for already-claimed spawns to commit before stopping their leaders.
+- `finishOwned()`'s `attempt()` (`browser/worker.ts`) now collects `ExecutionUnwind` during
+  post-execution cleanup instead of aborting resource release and completion publication, and
+  `browser/preview1-worker.ts` forwards uncaught bootstrap rejections to `worker.onerror`.
+- `tooling/test-wasi-libc.ts` serializes one `rustc --version` check before `runBounded` so
+  concurrent `rustc` fixture compiles cannot race `rustup` toolchain auto-install on cold runners.
+
+Added diagnostics in `tests/libc-fixture-browser.ts` and `tests/fork-libc-browser-runner.ts`:
+`runLibcFixture` records its active phase (`create-runtime`, `write-file`, `run`, `dispose`,
+`done`) and exposes a `startStates()`/`workerMemory()` snapshot helper, and
+`fork-libc-browser-runner.ts` captures page/console errors and bounds each case at 120 s (twice
+`deadlineMs`), reporting the last recorded phase and snapshot if a stall recurs.

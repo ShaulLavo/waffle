@@ -31,6 +31,14 @@ import {
   runOwned,
   startOwned,
 } from "../scripts/owned-command.ts";
+import {
+  buildForkFixtures,
+  forkCachedArtifacts,
+  optimizeForkArtifact,
+  verifyForkArtifactSet,
+  verifyForkFixtures,
+  type ForkToolRunner,
+} from "../tests/fork-libc-tooling.ts";
 
 const selfPath = fileURLToPath(import.meta.url);
 const repo = dirname(dirname(selfPath));
@@ -164,6 +172,18 @@ type ToolOp =
       readonly kind: "verify-inventory";
       readonly artifacts: readonly { readonly routeId: string; readonly wasmPath: string }[];
       readonly sdk: string;
+    }
+  | {
+      readonly kind: "optimize-fork";
+      readonly source: string;
+      readonly destination: string;
+      readonly sdk: string;
+      readonly executable: string;
+    }
+  | {
+      readonly kind: "verify-fork-artifacts";
+      readonly root: string;
+      readonly sdk: string;
     };
 
 function runToolOp(op: ToolOp): void {
@@ -215,6 +235,14 @@ function runToolOp(op: ToolOp): void {
     );
     assert.ok(!existsSync(op.invalid), "invalid command startup was published");
     stageProgram(op.plain, op.staged, verification, undefined, options);
+    return;
+  }
+  if (op.kind === "optimize-fork") {
+    optimizeForkArtifact(op.source, op.destination, op.sdk, op.executable);
+    return;
+  }
+  if (op.kind === "verify-fork-artifacts") {
+    verifyForkArtifactSet(op.root, op.sdk);
     return;
   }
   verifyLinkedInventoryArtifacts(op.artifacts, { sdk: op.sdk });
@@ -440,6 +468,7 @@ async function buildFixtures(): Promise<void> {
         join(root, "reactor-cwd.wasm"),
       ]),
     () => buildProcessFixtures(sysroot, commandCwdObject),
+    () => buildForkFixtures(forkToolRunner(), sysroot, commandCwdObject),
     () => proveCommandStaging(sysroot, commandCwdObject),
     () => buildNativeComparedFixtures(sysroot, commandCwdObject),
     () => buildSplitLtoSjljFixtures(sysroot),
@@ -632,6 +661,28 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
     join(root, "libc-posix-spawn-exec-native"),
   ]);
   await verifySysWaitHeaderAndKillLinks(sysroot, processObject, commandCwdObject);
+}
+
+function forkToolRunner(): ForkToolRunner {
+  return {
+    repo,
+    root,
+    fixtures,
+    sdk,
+    wasmOptExecutable,
+    run,
+    capture,
+    optimizeFork: (source, destination) =>
+      runOwnedToolOp({
+        kind: "optimize-fork",
+        source,
+        destination,
+        sdk,
+        executable: wasmOptExecutable,
+      }),
+    verifyForkArtifacts: () =>
+      runOwnedToolOp({ kind: "verify-fork-artifacts", root: fixtures, sdk }),
+  };
 }
 
 /**
@@ -1130,9 +1181,11 @@ async function runHostVerification(): Promise<void> {
           "./tests/posix-modes-libc.test.ts",
           "./tests/process-groups-libc.test.ts",
           "./tests/tty-libc.test.ts",
+          "./tests/fork-libc.test.ts",
         ],
         { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
       ),
+    () => verifyForkFixtures(forkToolRunner()),
     () => runNativeSignalCases(),
     () => runSteppedResetHandler(join(fixtures, "signal-guest.wasm")),
     () => runAbortGuest(join(fixtures, "abort-guest.wasm")),
@@ -1190,6 +1243,11 @@ async function runVerificationPhase(): Promise<void> {
           ],
           { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, STORAGE_SCRATCH_ROOT: scratch },
         ),
+      () =>
+        run(
+          ["bun", join(repo, "tests/fork-libc-browser-runner.ts"), "chromium", "firefox", "webkit"],
+          { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
+        ),
       runLibcFixtureBrowserRunner,
     ],
     4,
@@ -1230,6 +1288,15 @@ async function runSetupPhase(): Promise<void> {
       { routeId: "waffle-signal-guest", wasmPath: join(fixtures, "signal-guest.wasm") },
       { routeId: "waffle-abort-guest", wasmPath: join(fixtures, "abort-guest.wasm") },
       { routeId: "waffle-abort-command", wasmPath: join(fixtures, "abort-command.wasm") },
+      { routeId: "waffle-libc-fork-s2q", wasmPath: join(fixtures, "libc-fork-s2q-O2.wasm") },
+      {
+        routeId: "waffle-libc-fork-s2q",
+        wasmPath: join(fixtures, "libc-fork-s2q-Oz-lto-opt.wasm"),
+      },
+      {
+        routeId: "waffle-libc-fork-start-command",
+        wasmPath: join(fixtures, "libc-fork-start-command.wasm"),
+      },
     ],
     sdk,
   });
@@ -1288,6 +1355,7 @@ async function runMain(): Promise<void> {
     "kill-only-cwd.wasm",
     sjljLegacyArtifact,
   ].concat(
+    forkCachedArtifacts,
     (nativeComparedFixtures as readonly string[])
       .concat([sjljFixture])
       .flatMap((name) => [`${name}.wasm`, `${name}-native`]),

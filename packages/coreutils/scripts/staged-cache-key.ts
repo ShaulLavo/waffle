@@ -78,6 +78,8 @@ export const coreutilsStagedTrackedInputPaths = [
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/patches/wasi-libc",
   "tools/program-build-tools.ts",
+  "tools/program-fork-verifier.ts",
+  "tools/program-fork-wasm.ts",
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
