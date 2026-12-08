@@ -726,6 +726,35 @@ async function buildSocketFixtures(
       join(root, "libc-sockets-pair-only.wasm"),
     ]),
   );
+  verifyWasiGuest(join(root, "libc-sockets-stock.wasm"), {
+    sdk,
+    commandCwd: "none",
+    runtimeProc: "none",
+    runtimeNet: "none",
+  });
+  verifyWasiGuest(join(root, "libc-sockets-gc-unused.wasm"), {
+    sdk,
+    commandCwd: "none",
+    runtimeProc: "none",
+    runtimeNet: "none",
+  });
+  // Sockets-only link (without waffle-command-cwd.o) passes commandCwd: "none",
+  // and fails only when runtimeNet: "none" is requested explicitly.
+  verifyWasiGuest(join(root, "libc-sockets-pair-only.wasm"), {
+    sdk,
+    commandCwd: "none",
+    runtimeProc: "none",
+  });
+  assert.throws(
+    () =>
+      verifyWasiGuest(join(root, "libc-sockets-pair-only.wasm"), {
+        sdk,
+        commandCwd: "none",
+        runtimeProc: "none",
+        runtimeNet: "none",
+      }),
+    /must not import runtime_net\./,
+  );
 }
 
 function forkToolRunner(): ForkToolRunner {

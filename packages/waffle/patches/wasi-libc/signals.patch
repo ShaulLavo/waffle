@@ -26,7 +26,7 @@ index 90ed31a..01bd1a3 100644
  #ifdef __wasip1__
  static_assert(offsetof(struct iovec, iov_base) ==
                    offsetof(__wasi_iovec_t, buf),
-@@ -37,6 +42,8 @@ ssize_t readv(int fildes, const struct iovec *iov, int iovcnt) {
+@@ -37,9 +42,26 @@ ssize_t readv(int fildes, const struct iovec *iov, int iovcnt) {
    __wasi_errno_t error = __wasi_fd_read(
        fildes, (const __wasi_iovec_t *)iov, iovcnt, &bytes_read);
    if (error != 0) {
@@ -35,6 +35,24 @@ index 90ed31a..01bd1a3 100644
      errno = error;
      return -1;
    }
++  if (__waffle_signal_dispatch) {
++    size_t requested = 0;
++    for (int i = 0; i < iovcnt; i++) {
++      if (iov[i].iov_len > (size_t)-1 - requested) {
++        requested = (size_t)-1;
++        break;
++      }
++      requested += iov[i].iov_len;
++    }
++    if (bytes_read < requested) {
++      int saved = errno;
++      __waffle_signal_dispatch();
++      errno = saved;
++    }
++  }
+   return bytes_read;
+ #elif defined(__wasip2__) || defined(__wasip3__)
+   // Skip empty iovecs and then delegate to `read` with the first non-empty
 diff --git a/libc-bottom-half/cloudlibc/src/libc/sys/uio/writev.c b/libc-bottom-half/cloudlibc/src/libc/sys/uio/writev.c
 index 00fe632..a850b19 100644
 --- a/libc-bottom-half/cloudlibc/src/libc/sys/uio/writev.c
@@ -94,7 +112,7 @@ index 5ce69fe..1684575 100644
  #ifndef __wasip1__
  #include <stddefer.h>
  #include <wasi/descriptor_table.h>
-@@ -21,6 +26,8 @@ ssize_t read(int fildes, void *buf, size_t nbyte) {
+@@ -21,9 +26,16 @@ ssize_t read(int fildes, void *buf, size_t nbyte) {
    size_t bytes_read;
    __wasi_errno_t error = __wasi_fd_read(fildes, &iov, 1, &bytes_read);
    if (error != 0) {
@@ -103,6 +121,14 @@ index 5ce69fe..1684575 100644
      errno = error == ENOTCAPABLE ? EBADF : error;
      return -1;
    }
++  if (bytes_read < nbyte && __waffle_signal_dispatch) {
++    int saved = errno;
++    __waffle_signal_dispatch();
++    errno = saved;
++  }
+   return bytes_read;
+ #else
+   descriptor_table_entry_t entry;
 diff --git a/libc-bottom-half/cloudlibc/src/libc/unistd/write.c b/libc-bottom-half/cloudlibc/src/libc/unistd/write.c
 index 0b9dc4f..a173804 100644
 --- a/libc-bottom-half/cloudlibc/src/libc/unistd/write.c

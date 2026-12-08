@@ -830,9 +830,75 @@ static int run_outbound_nonblock_refused(void) {
   return 0;
 }
 
+static int connect_outbound_port(uint16_t port) {
+  int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  CHECK(fd >= 0);
+  struct sockaddr_in dst;
+  memset(&dst, 0, sizeof(dst));
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons(port);
+  CHECK(inet_pton(AF_INET, "198.51.100.42", &dst.sin_addr) == 1);
+  CHECK(connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
+  return fd;
+}
+
+static int run_outbound_nonblock_read_signal(void) {
+  struct sigaction usr_sa;
+  memset(&usr_sa, 0, sizeof(usr_sa));
+  usr_sa.sa_handler = on_sigusr1;
+  CHECK(sigaction(SIGUSR1, &usr_sa, NULL) == 0);
+  sigusr1_caught = 0;
+
+  static uint8_t nb_buf[4u * 1048576u];
+  int ctrl = connect_outbound_port(9001);
+  char marker = 0;
+
+  // 1) Multi-frame nonblocking read() cancelled after Frame 1.
+  int data1 = connect_outbound_port(9002);
+  CHECK(recv(ctrl, &marker, 1, 0) == 1 && marker == '1');
+  int fl = fcntl(data1, F_GETFL);
+  CHECK(fl >= 0 && fcntl(data1, F_SETFL, fl | O_NONBLOCK) == 0);
+  memset(nb_buf, 0, 16);
+  errno = EEXIST;
+  ssize_t n = read(data1, nb_buf, sizeof(nb_buf));
+  CHECK(n >= 65536 && (size_t)n < sizeof(nb_buf));
+  CHECK(nb_buf[0] == 0x61 && nb_buf[n - 1] == 0x61);
+  CHECK(sigusr1_caught == 1);
+  CHECK(errno == EEXIST);
+  CHECK(recv(ctrl, &marker, 1, 0) == 1 && marker == 'A');
+  CHECK(sigusr1_caught == 1);
+  CHECK(close(data1) == 0);
+
+  // 2) Multi-frame nonblocking 2-iov readv() cancelled after Frame 1.
+  int data2 = connect_outbound_port(9003);
+  CHECK(recv(ctrl, &marker, 1, 0) == 1 && marker == '2');
+  fl = fcntl(data2, F_GETFL);
+  CHECK(fl >= 0 && fcntl(data2, F_SETFL, fl | O_NONBLOCK) == 0);
+  memset(nb_buf, 0, 16);
+  struct iovec riov[2] = {
+      {.iov_base = nb_buf, .iov_len = 2u * 1048576u},
+      {.iov_base = nb_buf + 2u * 1048576u, .iov_len = 2u * 1048576u},
+  };
+  errno = EEXIST;
+  n = readv(data2, riov, 2);
+  CHECK(n >= 65536 && (size_t)n < sizeof(nb_buf));
+  CHECK(nb_buf[0] == 0x62 && nb_buf[n - 1] == 0x62);
+  CHECK(sigusr1_caught == 2);
+  CHECK(errno == EEXIST);
+  CHECK(recv(ctrl, &marker, 1, 0) == 1 && marker == 'B');
+  CHECK(sigusr1_caught == 2);
+  CHECK(close(data2) == 0);
+  CHECK(close(ctrl) == 0);
+  puts("libc-sockets-nb-read-signal: ok");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--outbound-nonblock") == 0) {
     return run_outbound_nonblock_refused();
+  }
+  if (argc == 2 && strcmp(argv[1], "--outbound-nonblock-read-signal") == 0) {
+    return run_outbound_nonblock_read_signal();
   }
   if (argc == 4 && strcmp(argv[1], "--signal-child") == 0) {
     int ctrl_fd = atoi(argv[2]);

@@ -65,6 +65,8 @@ export type CommandCwdVerification = "shared" | "none";
 
 export type RuntimeProcVerification = "none" | "signals";
 
+export type RuntimeNetVerification = "none";
+
 export interface WasiGuestVerification {
   readonly sdk?: string;
   /** Rust module prefix, for example `waffle_program_support::runtime::wasi`. */
@@ -90,6 +92,12 @@ export interface WasiGuestVerification {
    *   resolves it. `commandCwd: "shared"` implies this check whenever `abort` is linked.
    */
   readonly runtimeProc?: RuntimeProcVerification;
+  /**
+   * Verify the guest's `runtime_net` imports in the final linked binary:
+   * - `"none"`: no `runtime_net` import at all, so stock-WASI controls stay free of Waffle's
+   *   opt-in socket surface.
+   */
+  readonly runtimeNet?: RuntimeNetVerification;
   /**
    * Layer 3 verification for Waffle's opt-in C fork-to-exec profile:
    * - `"required"`: module imports `runtime_proc.fork_{begin,restore,exit}`, uses standard
@@ -930,9 +938,19 @@ function verifyNoLibcProfileImports(path: string, module: WebAssembly.Module) {
       entry.module !== "runtime_fs" || !waffleLibcProfileImports.has(entry.name),
       `${path}: standalone stock-WASI or reactor guest must not import runtime_fs.${entry.name}; only waffle-command-cwd.o links Waffle's libc profile`,
     );
+  }
+}
+
+function verifyRuntimeNet(
+  path: string,
+  module: WebAssembly.Module,
+  mode?: RuntimeNetVerification,
+) {
+  if (mode === undefined) return;
+  for (const entry of WebAssembly.Module.imports(module)) {
     assert.ok(
       entry.module !== "runtime_net",
-      `${path}: standalone stock-WASI or reactor guest must not import runtime_net.${entry.name}; only waffle-sockets.o links Waffle's socket surface`,
+      `${path}: stock guest must not import runtime_net.${entry.name}; only waffle-sockets.o links Waffle's socket surface`,
     );
   }
 }
@@ -1044,6 +1062,7 @@ export function verifyStandaloneWasiModule(path: string, options: StandaloneWasi
     `${path}: standalone stock-WASI artifact must not import runtime_proc.cwd`,
   );
   verifyRuntimeProc(path, module, names, "none");
+  verifyRuntimeNet(path, module, "none");
 }
 
 export function verifyWasiGuest(path: string, options: WasiGuestVerification = {}) {
@@ -1074,6 +1093,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const commandAbort = options.commandCwd === "shared" && names.has("abort");
   const runtimeProc = options.runtimeProc ?? (commandAbort ? "signals" : undefined);
   verifyRuntimeProc(path, module, names, runtimeProc);
+  verifyRuntimeNet(path, module, options.runtimeNet);
   verifyForkProfile(path, bytes, module, options.forkProfile);
   verifyCappedMemory(path, bytes);
   const cwdSummary = commandCwdSummary(options.commandCwd);

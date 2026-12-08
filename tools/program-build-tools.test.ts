@@ -14,6 +14,7 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import {
   verifyStandaloneWasiModule,
+  verifyWasiGuest,
   waffleLibcProfileImports,
   wasiBuildConfiguration,
   wasiBuildEnvironment,
@@ -517,6 +518,21 @@ function importingModule(module: string, name: string): Uint8Array {
   );
 }
 
+/** A module importing one `(i32, i32) -> i32` function with a capped 1-page memory. */
+function importingModuleWithMemory(module: string, name: string): Uint8Array {
+  const text = new TextEncoder();
+  const moduleBytes = Array.from(text.encode(module));
+  const nameBytes = Array.from(text.encode(name));
+  const imports = [1, moduleBytes.length]
+    .concat(moduleBytes, [nameBytes.length], nameBytes, [0, 0]);
+  // Memory section (id 5): 1 memory with limits flag 1 (min=1, max=4096 pages = 256 MiB).
+  const memorySection = [5, 5, 1, 1, 1, 0x80, 0x20];
+  return new Uint8Array(
+    [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 2, imports.length]
+      .concat(imports, memorySection),
+  );
+}
+
 test("a stock link may import no runtime_fs import of Waffle's libc profile", () => {
   const parent = resolve(import.meta.dirname, "../.build");
   mkdirSync(parent, { recursive: true });
@@ -533,6 +549,20 @@ test("a stock link may import no runtime_fs import of Waffle's libc profile", ()
     const other = resolve(root, "other.wasm");
     writeFileSync(other, importingModule("runtime_fs", "path_open_cooperative"));
     verifyStandaloneWasiModule(other);
+
+    // runtime_net is rejected on standalone/stock checks, but allowed on sockets-only
+    // links verified with commandCwd: "none" (without runtimeNet: "none").
+    const netOnly = resolve(root, "sockets-only.wasm");
+    writeFileSync(netOnly, importingModuleWithMemory("runtime_net", "socket"));
+    assert.throws(
+      () => verifyStandaloneWasiModule(netOnly),
+      /must not import runtime_net\.socket;/,
+    );
+    assert.throws(
+      () => verifyWasiGuest(netOnly, { commandCwd: "none", runtimeNet: "none" }),
+      /must not import runtime_net\.socket;/,
+    );
+    verifyWasiGuest(netOnly, { commandCwd: "none", runtimeProc: "none" });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
