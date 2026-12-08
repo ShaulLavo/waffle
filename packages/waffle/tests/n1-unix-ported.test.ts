@@ -3,6 +3,7 @@ import type { KernelSocketEndpoint } from "../browser/net/endpoints.js";
 import {
   encodeWireSockAddr,
   NET_DOMAIN_UNIX,
+  NET_MSG_DONTWAIT,
   NET_MSG_NOSIGNAL,
   NET_PROTO_DEFAULT,
   NET_SHUT_WR,
@@ -10,6 +11,7 @@ import {
   NET_SOCK_NONBLOCK,
   NET_TYPE_STREAM,
   NET_WORD_POLL_NOTIFY,
+  NET_WORD_SEQ,
 } from "../browser/net/socket-lane-layout.js";
 import {
   EACCES,
@@ -672,6 +674,8 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         slotIncarnation: number;
       }>({ op: "kernelFdOf", fd: sB });
 
+      const seqWord = new Int32Array(p1.laneSab, NET_WORD_SEQ * 4, 1);
+
       expect(
         (
           await p1.call<{ ok: number }>({
@@ -681,10 +685,12 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
           })
         ).ok,
       ).toBe(SUCCESS);
+      const seqBeforeSend = Atomics.load(seqWord, 0);
       expect(
         (await p1.call<{ errno: number }>({ op: "send", fd: sA, data: enc.encode("no"), flags: 0 }))
           .errno,
       ).toBe(EACCES);
+      expect(Atomics.load(seqWord, 0)).toBe(seqBeforeSend);
       expect(
         (
           await p1.call<{ errno: number }>({
@@ -695,6 +701,7 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
           })
         ).errno,
       ).toBe(EACCES);
+      expect(Atomics.load(seqWord, 0)).toBeGreaterThan(seqBeforeSend);
 
       expect(
         (
@@ -705,13 +712,29 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
           })
         ).ok,
       ).toBe(SUCCESS);
+      const seqBeforeRecv = Atomics.load(seqWord, 0);
       expect(
-        (await p1.call<{ errno: number }>({ op: "recv", fd: sB, len: 16, flags: 0 })).errno,
+        (
+          await p1.call<{ errno: number }>({
+            op: "recv",
+            fd: sB,
+            len: 16,
+            flags: NET_MSG_DONTWAIT,
+          })
+        ).errno,
       ).toBe(EACCES);
+      expect(Atomics.load(seqWord, 0)).toBe(seqBeforeRecv);
       expect(
-        (await p1.call<{ errno: number }>({ op: "rawRecv", grant: grantB, len: 16, flags: 0 }))
-          .errno,
+        (
+          await p1.call<{ errno: number }>({
+            op: "rawRecv",
+            grant: grantB,
+            len: 16,
+            flags: NET_MSG_DONTWAIT,
+          })
+        ).errno,
       ).toBe(EACCES);
+      expect(Atomics.load(seqWord, 0)).toBeGreaterThan(seqBeforeRecv);
 
       // Positive control on the same raw KernelSocketClient path: allowed directions still work.
       const rawSent = await p1.call<{ errno: number; written: number }>({
