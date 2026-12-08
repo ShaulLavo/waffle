@@ -1,5 +1,11 @@
 import { TaggedCells, packedControl, controlCas, controlLoad, controlStore } from "./control.js";
-import { OutcomeCell, claimOutcome, decodeOutcome, readOutcome } from "./outcome.js";
+import {
+  OutcomeCell,
+  OUTCOME_LIVE_FLAGS_MASK,
+  claimOutcome,
+  decodeOutcome,
+  readOutcome,
+} from "./outcome.js";
 import {
   PROCESS_ID,
   PROCESS_PARENT,
@@ -128,6 +134,7 @@ import {
 import {
   initializeSpawnSignals,
   requestSignal,
+  SIGNAL_SEALED,
   signalMask,
   type SpawnSignalInit,
 } from "./signals.js";
@@ -136,6 +143,7 @@ import {
   atomicsCompareExchange,
   atomicsLoad,
   atomicsStore,
+  BigIntConstructor,
   typedArraySubarray,
   MapConstructor,
   mapGet,
@@ -373,7 +381,10 @@ export type ReservedRowPublishMode =
   | { readonly kind: "preset-outcome"; readonly outcome: Pick<ProcessExit, "kind" | "code"> }
   | {
       readonly kind: "exec";
-      readonly initializeSignals: (signalCells: TaggedCells) => number;
+      readonly initializeSignals: (signalCells: TaggedCells) => {
+        readonly fatal: number;
+        readonly stop: number;
+      };
     };
 
 export interface PublishReservedRowOptions {
@@ -660,7 +671,11 @@ export function publishReservedDirectoryRow(
   pid: number,
   mode: ReservedRowPublishMode,
   options?: PublishReservedRowOptions,
-): DirectoryHandle & { readonly kind: "directory"; readonly stamp: DirectoryStampUnit } {
+): DirectoryHandle & {
+  readonly kind: "directory";
+  readonly stamp: DirectoryStampUnit;
+  readonly pendingStop: number;
+} {
   const raw = row(parent.directory, slot);
   if (atomicsLoad(raw, 0) !== packedControl(pid, 2))
     throw new ProcessError(ProcessErrno.SRCH, "reserved process row is missing");
@@ -691,10 +706,13 @@ export function publishReservedDirectoryRow(
       "process",
       membership,
     );
+    let pendingStop = 0;
     if (mode.kind === "preset-outcome") {
       atomicsStore(raw, 5, encodePresetOutcome(mode.outcome));
     } else {
-      const fatal = mode.initializeSignals(cells(raw, pid, 6, 65));
+      const initialized = mode.initializeSignals(cells(raw, pid, 6, 65));
+      const fatal = initialized.fatal;
+      pendingStop = fatal !== 0 ? 0 : initialized.stop;
       atomicsStore(raw, 5, fatal !== 0 ? (BigInt(fatal) << 3n) | 2n : BigInt(pid) << 3n);
     }
     joinDirectoryJob(parent.directory, existing, parentState);
@@ -708,6 +726,7 @@ export function publishReservedDirectoryRow(
       slot,
       pid,
       stamp: { directory: parent.directory, slot, pid },
+      pendingStop,
     };
   } catch (error) {
     if (options?.armWitness) releaseDirectoryStampUnit({ directory: parent.directory, slot, pid });
@@ -715,12 +734,29 @@ export function publishReservedDirectoryRow(
     throw error;
   }
 }
+function sealOneSignalCell(raw: BigInt64Array, index: number, pid: number, pidBits: bigint): void {
+  for (;;) {
+    const word = atomicsLoad(raw, index);
+    if (word >> 32n !== pidBits) return;
+    const value = Number(word & 0xffffffffn);
+    if (value & SIGNAL_SEALED) return;
+    if (
+      atomicsCompareExchange(raw, index, word, packedControl(pid, value | SIGNAL_SEALED)) === word
+    )
+      return;
+  }
+}
+function sealDirectorySignals(raw: BigInt64Array, pid: number): void {
+  const pidBits = BigIntConstructor(pid);
+  for (let index = 7; index <= 70; index++) sealOneSignalCell(raw, index, pid, pidBits);
+}
 export function confirmDirectoryProcess(handle: DirectoryHandle): void {
   const state = directoryState(handle);
   const outcome = readOutcome(state.signals.outcome);
   if (!outcome) throw new Error("cannot confirm a running process");
   // Cache the typed leader outcome before a consuming wait can recycle its process row.
   if (state.pid === state.jobLeaderPid) claimOutcome(state.jobOutcome, outcome);
+  sealDirectorySignals(row(handle.directory, handle.slot), handle.pid);
   controlStore(state.confirmed, 0, 1);
   if (controlCas(state.jobConfirmed, 0, 0, 1) === 0) releaseJobPending(state);
   retireOrphans(handle);
@@ -768,7 +804,7 @@ function readTaggedProcessOutcome(
     const after = atomicsLoad(ownerRaw, 0);
     if (after !== live && after !== retiring) continue;
     if ((encoded & 3n) !== 0n) return { found: true, outcome: decodeOutcome(encoded) };
-    if ((encoded & ~4n) !== BigInt(pid) << 3n) continue;
+    if ((encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== BigInt(pid) << 3n) continue;
     return { found: true, outcome: null };
   }
   return { found: false };

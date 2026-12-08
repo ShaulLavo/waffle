@@ -244,14 +244,16 @@ export class OwnerRequestLane {
     const cancelled = packed(id, OwnerLanePhase.CANCELLED);
     const pending = packed(id, OwnerLanePhase.PENDING);
     if (atomicsCompareExchange(this.state, 0, pending, cancelled) === pending) return true;
+    return this.cancelParked(id);
+  }
+  /** True only when cancellation won from PARKED (leaves unclaimed PENDING for the owner to claim). */
+  cancelParked(id: number): boolean {
+    const cancelled = packed(id, OwnerLanePhase.CANCELLED);
     const parked = packed(id, OwnerLanePhase.PARKED);
-    if (atomicsCompareExchange(this.state, 0, parked, cancelled) === parked) {
-      // Wake the owner doorbell so the cancelled parked waiter is pruned immediately.
-      atomicsAdd(this.doorbell, 0, 1);
-      atomicsNotify(this.doorbell, 0, 1);
-      return true;
-    }
-    return false;
+    if (atomicsCompareExchange(this.state, 0, parked, cancelled) !== parked) return false;
+    // Wake the owner doorbell so the cancelled parked waiter is pruned/tracked immediately.
+    ringOwnerDoorbell(this.doorbell);
+    return true;
   }
 }
 

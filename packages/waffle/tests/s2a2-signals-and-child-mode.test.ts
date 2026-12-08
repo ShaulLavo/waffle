@@ -117,8 +117,8 @@ test("Gate 6 (Sol R3 F2): initializeForkExecSignals preserves blocked pending, c
   // 1. Blocked pending SIGINT + SIGCHLD across fork-exec: no fatal claim yet.
   const snap1 = snapshotForkExecSignals(childLocal.signalState);
   const target1 = createLocalSignalTransport();
-  const fatal1 = initializeForkExecSignals(target1.signalState, snap1);
-  expect(fatal1).toBe(0);
+  const init1 = initializeForkExecSignals(target1.signalState, snap1);
+  expect(init1).toEqual({ fatal: 0, stop: 0 });
   expect(signalDisposition(target1.signalState, Signal.SIGUSR1)).toBe(SignalDisposition.IGNORE);
   expect(signalDisposition(target1.signalState, Signal.SIGUSR2)).toBe(SignalDisposition.DEFAULT);
   // Blocked pending signals survive; unblocking SIGCHLD discards it (fatal === 0), unblocking SIGINT terminates (fatal === SIGINT)!
@@ -1581,6 +1581,9 @@ test("S2a-2 R2-P2 #3: background child TTY writes and termios mutations honor ch
         return new Uint8Array(0);
       },
       cancel() {
+        return false;
+      },
+      cancelParked() {
         return false;
       },
     };

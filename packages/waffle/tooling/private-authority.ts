@@ -72,6 +72,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker signal and exec-commit turns; guests never import it.",
   "proc/owner/groups.ts":
     "Process-owner Worker process-group and session turns; guests never import it.",
+  "proc/owner/stop.ts":
+    "Process-owner Worker logical job-control stop/continue state; guests never import it.",
   "proc/tty/discipline.ts": "Process-owner Worker TTY line discipline; guests never import it.",
   "proc/tty/controller.ts":
     "Process-owner Worker TTY controller and slot authority; guests never import it.",
@@ -183,6 +185,7 @@ export const enforcedModules = [
   "thread/lane.ts",
   "thread/protocol.ts",
   "browser/worker.ts",
+  "browser/worker/job-stop.ts",
   "browser/worker/process-bindings.ts",
   "browser/worker/preview1.ts",
   "browser/worker/memory.ts",
@@ -224,6 +227,7 @@ export const enforcedModules = [
   "proc/worker-client.ts",
   "proc/owner/lane.ts",
   "proc/client-fork.ts",
+  "proc/owner/client-lane.ts",
   "proc/owner/request-codec.ts",
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",

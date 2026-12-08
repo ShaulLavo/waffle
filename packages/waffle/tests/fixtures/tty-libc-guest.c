@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
   CHECK(cfgetospeed(&t_def) == B38400);
   CHECK(t_def.c_cc[VINTR] == 0x03);
   CHECK(t_def.c_cc[VEOF] == 0x04);
-  CHECK(t_def.c_cc[VSUSP] == 0);
+  CHECK(t_def.c_cc[VSUSP] == 0x1a);
 
   // Canonical line read + FIONREAD + master echo.
   CHECK(write(m1, "hello\n", 6) == 6);

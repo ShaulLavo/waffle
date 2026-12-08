@@ -515,6 +515,16 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
       join(root, "tty-libc.wasm"),
     ]),
   );
+  await run(
+    wasm.concat([
+      "-D_GNU_SOURCE",
+      join(repo, "tests/fixtures/job-control-shell.c"),
+      commandCwdObject,
+      processObject,
+      "-o",
+      join(root, "job-control-shell.wasm"),
+    ]),
+  );
   await run([
     process.env.RUSTC ?? "rustc",
     "--edition=2024",
@@ -1264,6 +1274,7 @@ async function runMain(): Promise<void> {
     "libc-process-native",
     "process-groups.wasm",
     "tty-libc.wasm",
+    "job-control-shell.wasm",
     "tty-rust-layout.wasm",
     "libc-posix-spawn-exec.wasm",
     "libc-posix-spawn-exec-native",

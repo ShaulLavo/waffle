@@ -102,6 +102,21 @@ export class TaggedCells {
       ),
     );
   }
+  /** Linearizing tagged CAS: if `atomicsCompareExchange` matches `this.prefix | expected`, the
+   * write committed onto this exact incarnation even if the row is collected immediately after. */
+  compareExchangeCommitted(index: number, expected: number, replacement: number): boolean {
+    this.check();
+    const expectedWord = this.prefix | BigIntConstructor(expected >>> 0);
+    const observed = atomicsCompareExchange(
+      this.cells,
+      index,
+      expectedWord,
+      this.prefix | BigIntConstructor(replacement >>> 0),
+    );
+    if (observed === expectedWord) return true;
+    this.checked(observed);
+    return false;
+  }
   store(index: number, value: number): number {
     for (;;) {
       const previous = this.load(index);
@@ -166,6 +181,16 @@ export function controlCas(
   return isInstance(word, TaggedCells)
     ? word.compareExchange(index, expected, value)
     : atomicsCompareExchange(word, index, expected, value);
+}
+export function controlCasCommitted(
+  word: ControlCells,
+  index: number,
+  expected: number,
+  value: number,
+): boolean {
+  return isInstance(word, TaggedCells)
+    ? word.compareExchangeCommitted(index, expected, value)
+    : atomicsCompareExchange(word, index, expected, value) === expected;
 }
 export function controlAdd(word: ControlCells, index: number, value: number): number {
   return isInstance(word, TaggedCells) ? word.add(index, value) : atomicsAdd(word, index, value);

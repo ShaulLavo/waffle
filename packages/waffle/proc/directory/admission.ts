@@ -31,7 +31,11 @@ export const PROCESS_SID = PROCESS_ID + 5;
 export const PROCESS_EXEC_COMMITTED = PROCESS_ID + 6;
 /** Row-backed release witness for active ADMISSION_WORD ownership: packedControl(pid, 0 | 1). */
 export const STAMP_WITNESS = PROCESS_ID + 7;
-export const PROCESS_WORDS = PROCESS_ID + 8;
+/** Per-row job-stop control word written by proc/owner/: 0 = running, else (sig & 0x7f) | (token << 7). */
+export const PROCESS_JOB_STOP = PROCESS_ID + 8;
+/** Per-row job-stop quiescence ack written by worker: 0 = running, token = parked, -1 = native futex. */
+export const PROCESS_JOB_STOP_ACK = PROCESS_ID + 9;
+export const PROCESS_WORDS = PROCESS_ID + 10;
 export const JOB_WORDS = 10;
 
 const ADMISSION_BYTE_OFFSET = 16;

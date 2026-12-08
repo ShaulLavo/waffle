@@ -1,7 +1,7 @@
-diff --git i/libc-bottom-half/CMakeLists.txt w/libc-bottom-half/CMakeLists.txt
+diff --git a/libc-bottom-half/CMakeLists.txt b/libc-bottom-half/CMakeLists.txt
 index 24ea7b7..4923984 100644
---- i/libc-bottom-half/CMakeLists.txt
-+++ w/libc-bottom-half/CMakeLists.txt
+--- a/libc-bottom-half/CMakeLists.txt
++++ b/libc-bottom-half/CMakeLists.txt
 @@ -151,6 +151,8 @@ if (WASI STREQUAL "p1")
      sources/waffle_chmod.c
      sources/waffle_identity.c
@@ -11,10 +11,10 @@ index 24ea7b7..4923984 100644
    )
  else()
    list(APPEND bottom_half_sources
-diff --git i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c w/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
+diff --git a/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c b/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
 index c6e9342..2e62068 100644
---- i/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
-+++ w/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
+--- a/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
++++ b/libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c
 @@ -108,17 +108,19 @@ int __wasilibc_nocwd_openat_nomode(int fd, const char *path, int oflag) {
    __wasi_rights_t fs_rights_base = max & fsb_cur.fs_rights_inheriting;
    __wasi_rights_t fs_rights_inheriting = fsb_cur.fs_rights_inheriting;
@@ -44,11 +44,11 @@ index c6e9342..2e62068 100644
    if (error != 0) {
      errno = error;
      return -1;
-diff --git i/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c w/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
-index 8da1a6b..908c42a 100644
---- i/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
-+++ w/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
-@@ -9,14 +9,76 @@
+diff --git a/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c b/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
+index 8da1a6b..cf2fb71 100644
+--- a/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
++++ b/libc-bottom-half/cloudlibc/src/libc/sys/ioctl/ioctl.c
+@@ -9,14 +9,83 @@
  #include <wasi/api.h>
  #include <wasi/descriptor_table.h>
  
@@ -58,6 +58,9 @@ index 8da1a6b..908c42a 100644
 +#include <stdint.h>
 +#include <wasi/waffle_tty.h>
 +
++__attribute__((__weak__, __visibility__("hidden"))) extern void
++__waffle_signal_dispatch(void);
++
 +static int waffle_tty_ioctl(int fd, uint32_t req, uint32_t arg) {
 +  if (!__waffle_tty_ioctl_hook) {
 +    errno = ENOTTY;
@@ -65,6 +68,8 @@ index 8da1a6b..908c42a 100644
 +  }
 +  int32_t res = __waffle_tty_ioctl_hook(fd, req, arg);
 +  if (res < 0) {
++    if (res == -EINTR && __waffle_signal_dispatch)
++      __waffle_signal_dispatch();
 +    errno = -res;
 +    return -1;
 +  }
@@ -121,6 +126,8 @@ index 8da1a6b..908c42a 100644
 +        if (tty_res == 0)
 +          return 0;
 +        if (tty_res != -ENOTTY && tty_res != -ENOSYS) {
++          if (tty_res == -EINTR && __waffle_signal_dispatch)
++            __waffle_signal_dispatch();
 +          errno = -tty_res;
 +          return -1;
 +        }
@@ -128,7 +135,7 @@ index 8da1a6b..908c42a 100644
        // Poll the file descriptor to determine how many bytes can be read.
        __wasi_subscription_t subscriptions[2] = {
            {
-@@ -37,12 +99,6 @@ int ioctl(int fildes, int request, ...) {
+@@ -37,12 +106,6 @@ int ioctl(int fildes, int request, ...) {
          return -1;
        }
  
@@ -141,7 +148,7 @@ index 8da1a6b..908c42a 100644
        // Extract number of bytes for reading from poll results.
        for (size_t i = 0; i < nevents; ++i) {
          __wasi_event_t *event = &events[i];
-@@ -59,14 +115,16 @@ int ioctl(int fildes, int request, ...) {
+@@ -59,14 +122,16 @@ int ioctl(int fildes, int request, ...) {
        // No data available for reading.
        *result = 0;
        return 0;
@@ -159,7 +166,7 @@ index 8da1a6b..908c42a 100644
      case FIONBIO: {
  #if defined(__wasip1__)
        // Obtain the current file descriptor flags.
-@@ -112,6 +170,52 @@ int ioctl(int fildes, int request, ...) {
+@@ -112,6 +177,52 @@ int ioctl(int fildes, int request, ...) {
  # error "Unknown WASI version"
  #endif
      }
@@ -212,10 +219,10 @@ index 8da1a6b..908c42a 100644
      default:
        // Invalid request.
        errno = EINVAL;
-diff --git i/libc-bottom-half/crt/waffle-command-cwd.c w/libc-bottom-half/crt/waffle-command-cwd.c
+diff --git a/libc-bottom-half/crt/waffle-command-cwd.c b/libc-bottom-half/crt/waffle-command-cwd.c
 index 41a16ca..135041f 100644
---- i/libc-bottom-half/crt/waffle-command-cwd.c
-+++ w/libc-bottom-half/crt/waffle-command-cwd.c
+--- a/libc-bottom-half/crt/waffle-command-cwd.c
++++ b/libc-bottom-half/crt/waffle-command-cwd.c
 @@ -101,6 +101,12 @@ __attribute__((noinline)) void __waffle_init_command_cwd(void) {
  extern void __waffle_abort(void);
  __attribute__((__visibility__("hidden"))) void (*const __waffle_abort_link)(void) = __waffle_abort;
@@ -229,10 +236,10 @@ index 41a16ca..135041f 100644
  // The Waffle profile's hooks (wasi/waffle_posix.h) over runtime_fs. See
  // docs/host-abi.md in the Waffle repository.
  
-diff --git i/libc-bottom-half/headers/private/wasi/waffle_posix.h w/libc-bottom-half/headers/private/wasi/waffle_posix.h
+diff --git a/libc-bottom-half/headers/private/wasi/waffle_posix.h b/libc-bottom-half/headers/private/wasi/waffle_posix.h
 index 94faba0..97d7df7 100644
---- i/libc-bottom-half/headers/private/wasi/waffle_posix.h
-+++ w/libc-bottom-half/headers/private/wasi/waffle_posix.h
+--- a/libc-bottom-half/headers/private/wasi/waffle_posix.h
++++ b/libc-bottom-half/headers/private/wasi/waffle_posix.h
 @@ -26,6 +26,7 @@ typedef struct __waffle_filestat_ext {
  #define __WAFFLE_FILESTAT_EXT_MODE 1u
  #define __WAFFLE_FILESTAT_EXT_OWNER 2u
@@ -241,11 +248,11 @@ index 94faba0..97d7df7 100644
  
  // The Waffle profile's hooks. waffle-command-cwd.o defines each over a
  // runtime_fs import; a plain link leaves them null and imports nothing new.
-diff --git i/libc-bottom-half/headers/private/wasi/waffle_tty.h w/libc-bottom-half/headers/private/wasi/waffle_tty.h
+diff --git a/libc-bottom-half/headers/private/wasi/waffle_tty.h b/libc-bottom-half/headers/private/wasi/waffle_tty.h
 new file mode 100644
 index 0000000..4dab799
 --- /dev/null
-+++ w/libc-bottom-half/headers/private/wasi/waffle_tty.h
++++ b/libc-bottom-half/headers/private/wasi/waffle_tty.h
 @@ -0,0 +1,32 @@
 +#ifndef __wasi_waffle_tty_h
 +#define __wasi_waffle_tty_h
@@ -279,10 +286,10 @@ index 0000000..4dab799
 +                                                         uint32_t arg);
 +
 +#endif
-diff --git i/libc-bottom-half/headers/public/__header_fcntl.h w/libc-bottom-half/headers/public/__header_fcntl.h
+diff --git a/libc-bottom-half/headers/public/__header_fcntl.h b/libc-bottom-half/headers/public/__header_fcntl.h
 index 52a83ee..543ab47 100644
---- i/libc-bottom-half/headers/public/__header_fcntl.h
-+++ w/libc-bottom-half/headers/public/__header_fcntl.h
+--- a/libc-bottom-half/headers/public/__header_fcntl.h
++++ b/libc-bottom-half/headers/public/__header_fcntl.h
 @@ -32,7 +32,12 @@
   */
  #define O_TTY_INIT (0)
@@ -297,10 +304,10 @@ index 52a83ee..543ab47 100644
  
  #define O_RDWR (O_RDONLY | O_WRONLY)
  #define O_ACCMODE (O_EXEC | O_RDWR | O_SEARCH)
-diff --git i/libc-bottom-half/headers/public/__header_sys_ioctl.h w/libc-bottom-half/headers/public/__header_sys_ioctl.h
+diff --git a/libc-bottom-half/headers/public/__header_sys_ioctl.h b/libc-bottom-half/headers/public/__header_sys_ioctl.h
 index f2cf4ee..e4e6ccf 100644
---- i/libc-bottom-half/headers/public/__header_sys_ioctl.h
-+++ w/libc-bottom-half/headers/public/__header_sys_ioctl.h
+--- a/libc-bottom-half/headers/public/__header_sys_ioctl.h
++++ b/libc-bottom-half/headers/public/__header_sys_ioctl.h
 @@ -1,9 +1,31 @@
  #ifndef __wasilibc___header_sys_ioctl_h
  #define __wasilibc___header_sys_ioctl_h
@@ -333,11 +340,11 @@ index f2cf4ee..e4e6ccf 100644
  #ifdef __cplusplus
  extern "C" {
  #endif
-diff --git i/libc-bottom-half/sources/waffle-process.c w/libc-bottom-half/sources/waffle-process.c
-index acb4b3d..2fd8a3a 100644
---- i/libc-bottom-half/sources/waffle-process.c
-+++ w/libc-bottom-half/sources/waffle-process.c
-@@ -51,6 +51,14 @@ RUNTIME_PROC("poll") extern int32_t __waffle_rp_poll(const void *subscriptions,
+diff --git a/libc-bottom-half/sources/waffle-process.c b/libc-bottom-half/sources/waffle-process.c
+index 5379ef4..1d97ed4 100644
+--- a/libc-bottom-half/sources/waffle-process.c
++++ b/libc-bottom-half/sources/waffle-process.c
+@@ -52,6 +52,14 @@ RUNTIME_PROC("poll") extern int32_t __waffle_rp_poll(const void *subscriptions,
  __attribute__((__visibility__("hidden"))) extern void
  __waffle_signal_dispatch(void);
  
@@ -352,11 +359,11 @@ index acb4b3d..2fd8a3a 100644
  // runtime_proc flag bits (docs/host-abi.md, "Descriptor flags").
  #define RP_CLOEXEC 1u
  #define RP_DUP_EXACT 2u
-diff --git i/libc-bottom-half/sources/waffle-tty-hooks.c w/libc-bottom-half/sources/waffle-tty-hooks.c
+diff --git a/libc-bottom-half/sources/waffle-tty-hooks.c b/libc-bottom-half/sources/waffle-tty-hooks.c
 new file mode 100644
 index 0000000..86208b1
 --- /dev/null
-+++ w/libc-bottom-half/sources/waffle-tty-hooks.c
++++ b/libc-bottom-half/sources/waffle-tty-hooks.c
 @@ -0,0 +1,31 @@
 +#if defined(__wasip1__)
 +// Strong TTY hook definitions pulled from libc.a when waffle-command-cwd.o or
@@ -389,11 +396,11 @@ index 0000000..86208b1
 +  return __waffle_rp_tty_ioctl(fd, request, arg);
 +}
 +#endif
-diff --git i/libc-bottom-half/sources/waffle-tty.c w/libc-bottom-half/sources/waffle-tty.c
+diff --git a/libc-bottom-half/sources/waffle-tty.c b/libc-bottom-half/sources/waffle-tty.c
 new file mode 100644
-index 0000000..e5bb5d4
+index 0000000..e7506f5
 --- /dev/null
-+++ w/libc-bottom-half/sources/waffle-tty.c
++++ b/libc-bottom-half/sources/waffle-tty.c
 @@ -0,0 +1,247 @@
 +#if defined(__wasip1__)
 +// Waffle POSIX TTY & PTY library functions over ioctl and runtime_proc.tty_*.
@@ -642,10 +649,10 @@ index 0000000..e5bb5d4
 +  return 0;
 +}
 +#endif
-diff --git i/libc-top-half/CMakeLists.txt w/libc-top-half/CMakeLists.txt
+diff --git a/libc-top-half/CMakeLists.txt b/libc-top-half/CMakeLists.txt
 index b179a29..98c9d0f 100644
---- i/libc-top-half/CMakeLists.txt
-+++ w/libc-top-half/CMakeLists.txt
+--- a/libc-top-half/CMakeLists.txt
++++ b/libc-top-half/CMakeLists.txt
 @@ -82,7 +82,6 @@ list(REMOVE_ITEM globbed_headers
    musl/arch/generic/bits/shm.h
    musl/arch/generic/bits/soundcard.h
@@ -696,10 +703,10 @@ index b179a29..98c9d0f 100644
    musl/src/fenv/fegetexceptflag.c
    musl/src/fenv/feholdexcept.c
    musl/src/fenv/fenv.c
-diff --git i/libc-top-half/musl/include/pty.h w/libc-top-half/musl/include/pty.h
+diff --git a/libc-top-half/musl/include/pty.h b/libc-top-half/musl/include/pty.h
 index db63853..947f49a 100644
---- i/libc-top-half/musl/include/pty.h
-+++ w/libc-top-half/musl/include/pty.h
+--- a/libc-top-half/musl/include/pty.h
++++ b/libc-top-half/musl/include/pty.h
 @@ -9,7 +9,10 @@ extern "C" {
  #include <sys/ioctl.h>
  
@@ -711,10 +718,10 @@ index db63853..947f49a 100644
  
  #ifdef __cplusplus
  }
-diff --git i/libc-top-half/musl/include/stdlib.h w/libc-top-half/musl/include/stdlib.h
+diff --git a/libc-top-half/musl/include/stdlib.h b/libc-top-half/musl/include/stdlib.h
 index eae532e..2371fbc 100644
---- i/libc-top-half/musl/include/stdlib.h
-+++ w/libc-top-half/musl/include/stdlib.h
+--- a/libc-top-half/musl/include/stdlib.h
++++ b/libc-top-half/musl/include/stdlib.h
 @@ -132,12 +132,10 @@ void srandom (unsigned int);
  char *initstate (unsigned int, char *, size_t);
  char *setstate (char *);
@@ -738,10 +745,10 @@ index eae532e..2371fbc 100644
  char *ecvt(double, int, int *, int *);
  char *fcvt(double, int, int *, int *);
  char *gcvt(double, int, char *);
-diff --git i/libc-top-half/musl/include/unistd.h w/libc-top-half/musl/include/unistd.h
+diff --git a/libc-top-half/musl/include/unistd.h b/libc-top-half/musl/include/unistd.h
 index f7b3e0b..ca5f2b9 100644
---- i/libc-top-half/musl/include/unistd.h
-+++ w/libc-top-half/musl/include/unistd.h
+--- a/libc-top-half/musl/include/unistd.h
++++ b/libc-top-half/musl/include/unistd.h
 @@ -152,15 +152,11 @@ pid_t getpgid(pid_t);
  int setpgid(pid_t, pid_t);
  pid_t setsid(void);

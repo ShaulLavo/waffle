@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `access_start`, `access_take`, `access_cancel`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_pid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 
@@ -144,8 +144,9 @@ runtime_proc.kill_group(pgid: i32, signal: i32) -> i32
   root itself; `SIGKILL` and any terminating catchable delivery retire every execution row of
   each targeted logical process (including typed threads in independent jobs). Returns `0` when
   at least one eligible target matched, `-EINVAL` (`-28`) for negative `pgid` or invalid signal,
-  `-ENOTSUP` (`-58`) for unsupported stop signals, or `-ESRCH` (`-71`) when no eligible member
-  exists in the group.
+  or `-ESRCH` (`-71`) when no eligible member exists in the group. Stop signals (`SIGSTOP`,
+  `SIGTSTP`, `SIGTTIN`, `SIGTTOU`) and `SIGCONT` route through the process owner's logical stop
+  state machine for each matched logical process.
 - Membership visibility: in-flight reservations, running processes, and unreaped exited or
   signaled zombies retain their `(pgid, sid)` membership and keep their process group alive
   until reaped; `start-failed` rows never join a group and are invisible to `getpgid`, `getsid`,
@@ -215,6 +216,23 @@ Both master and slave endpoints report `fd_kind === 2` (`terminal`), WASI `fd_fd
 filetype `FT_CHAR` (`2`), share open-description `FDFLAG_NONBLOCK` across `dup`/`spawn`/`exec`
 aliases, support blocking and nonblocking WASI `fd_read`/`fd_write` and `runtime_proc.read`/`write`,
 and publish readiness and wake notifications in the root's shared `TtyTable`.
+
+Job control on controlling terminals follows POSIX semantics:
+
+- `VSUSP` defaults to `0x1a` (`^Z`) in `struct termios.c_cc`; with `ISIG` enabled, input matching
+  `VSUSP` (when not `_POSIX_VDISABLE` / `0`) echoes `^Z` (unless `NOFLSH` or `!ECHOCTL`) and
+  delivers `SIGTSTP` to the foreground process group.
+- Background reads on a process's controlling terminal return `-EIO` when `SIGTTIN` is ignored or
+  blocked or the process group is orphaned, and otherwise deliver `SIGTTIN` to the caller's process
+  group (pausing until resumed or failing with `-EINTR` if `SIGTTIN` is caught).
+- Background writes when `TOSTOP` is set, and background mutating terminal ioctls (`TCSETS*`,
+  `TCFLSH`, `TCSBRK`, `TCXONC`, `TIOCSPGRP`), return `-EIO` for an orphaned process group and
+  otherwise deliver `SIGTTOU` to the caller's process group (proceeding directly if `SIGTTOU` is
+  ignored or blocked).
+- A process group becomes newly orphaned when its last member whose parent lives in a different
+  process group of the same session exits or leaves the group. If the newly orphaned group contains
+  at least one stopped logical process, the process owner sends `SIGHUP` followed by `SIGCONT` to
+  the group.
 
 ## Descriptor flags and duplication
 
@@ -603,18 +621,23 @@ Both imports use the same consuming result shape:
 
 ```text
 runtime_proc.wait(pid: i32, out: i32) -> i32
+runtime_proc.wait_pid(pid: i32, flags: u32, out: i32) -> i32
 runtime_proc.wait_job(job: i32, flags: i32, out: i32) -> i32
 
 WaitResult (8 bytes, little-endian)
-offset 0: u32 kind   0 = EXITED, 1 = SIGNALED, 2 = START_FAILED
-offset 4: i32 value  exit code, signal number, or positive WASI errno
+offset 0: u32 kind   0 = EXITED, 1 = SIGNALED, 2 = START_FAILED, 3 = STOPPED, 4 = CONTINUED
+offset 4: i32 value  exit code, signal number, positive WASI errno, stop signal, or 0
 ```
 
-A return of `0` means a terminal result was collected, **including START_FAILED**.
-A negative return is an error of the wait call, not an executable-start errno.
-Pending calls return `-EAGAIN` (`-6`). Both calls validate the entire 8-byte output
-span before consuming; an output fault leaves the child/job available. Waffle
-writes only kinds 0, 1 and 2; guests must reject any unknown kind as a decode error.
+`wait(pid, out)` is equivalent to `wait_pid(pid, 0, out)`. `wait_pid` accepts `flags` bits
+`2` (`WUNTRACED`) and `8` (`WCONTINUED`); any other bit returns `-EINVAL` (`-28`). A return of
+`0` means a result was collected, **including START_FAILED, STOPPED, and CONTINUED**. A terminal
+result (`EXITED`, `SIGNALED`, `START_FAILED`) reaps the child; `STOPPED` (kind `3`, `value` = stop
+signal) and `CONTINUED` (kind `4`, `value` = `0`) consume only the matching unconsumed state-change
+event while leaving the child alive and waitable. A negative return is an error of the wait call,
+not an executable-start errno. Pending calls return `-EAGAIN` (`-6`). All wait calls validate the
+entire 8-byte output span before consuming; an output fault leaves the child/job or state event
+available. Waffle writes only kinds `0..4`; guests must reject any unknown kind as a decode error.
 Actual program exits 126 and 127 remain `{kind: 0, value: 126/127}`; signals use
 `{kind: 1, value: signal}`, without adding 128 in the runtime ABI.
 
@@ -779,6 +802,11 @@ nor querying collects a startup or terminal result. Hosts publish the atomic sta
 before incrementing the common wake sequence, so publication racing a poll scan or
 its wait cannot be lost.
 
+Poll subscription **kind 8, CHILD_STOPPED**, and **kind 9, CHILD_CONTINUED**, use the child PID
+as `id` and become readable (non-consuming, level-triggered) while the child has an unconsumed
+completed stop event or unconsumed continue event respectively, matching `wait_pid(pid, WUNTRACED)`
+and `wait_pid(pid, WCONTINUED)`. Neither kind consumes the event; `wait_pid` consumes it.
+
 Host adapters that compose a blocking wait can call
 `ProcessABI.registerPoll(subscriptions)` with readonly `{ kind, id }` pairs. It
 returns `{ wake, covered, dispose }`: `wake` is the process common word when one
@@ -802,13 +830,17 @@ without consuming the signal or input.
 
 ### Host executable-entry boundary
 
-The browser bootstrap completes `WebAssembly.Instance` construction (including a
-Wasm start section), validates callable `_start` and exported memory, runs
-`executor.instantiated`, and initializes Waffle's WASI memory views. Only then does
-it atomically commit entry, directly before calling `_start`, with no fallible
-user hook or setup between commitment and the call. A trap inside `_start` is a
-post-start execution failure. A Wasm start section that calls `proc_exit` before
-`_start` instead yields `-ECANCELED` and retains its real exit code.
+The browser bootstrap validates module exports (`_start` and exported memory for
+non-group modules) before instantiation, constructs `WebAssembly.Instance`, runs
+`executor.instantiated`, and initializes Waffle's WASI memory views. It
+atomically commits entry immediately before the first guest Wasm instruction
+runs — at the start of a rewritten Wasm start section, before the first linked
+core stage or reservation allocator call, or directly before `_start` when no
+earlier guest code runs — with no fallible host setup between commitment and
+guest entry, and parks there if a job-stop signal is already active. A trap or
+invalid allocator result after entry commitment is a post-start execution
+failure rather than `start-failed`. A Wasm start section that calls `proc_exit`
+before `_start` retains its real exit code.
 
 Custom supervisor executors call `ProcessContext.started()` at this boundary;
 worker clients call `WorkerProcessClient.started()`. Both publish readiness after
@@ -874,23 +906,52 @@ completed member records, including
 orphaned grandchildren; individual child reaping does not discard the job outcome.
 
 Signal numbers use Linux numbering: `1..31` and `34..64`; `32` and `33` are invalid.
-Stop signals `19..22` are not supported because Waffle has no stopped-process state.
-All `runtime_proc` errors, including `signal` registration, use negative WASI errno:
-`-28` (`EINVAL`) for invalid numbers/dispositions and `-58` (`ENOTSUP`) for stop signals.
+Stop signals `19..22` (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`) and `SIGCONT` (`18`) are
+supported across process-owner logical processes. All `runtime_proc` errors, including `signal`
+registration, use negative WASI errno: `-28` (`EINVAL`) for invalid numbers/dispositions (including
+setting `SIGKILL` or `SIGSTOP` to ignore/handle) and `-58` (`ENOTSUP`) when `default_signal`
+(or Phase 1 fork-child self `SIGSTOP`) cannot perform a stop action on an ownerless process or
+a hidden Phase 1 fork child.
 An executor without a signal adapter returns `-52` (`ENOSYS`), not a Linux errno.
 `signal(0,0)` dequeues a handled signal; `signal(0,4)` checks fatal state without
 consuming a delivery. Modes `0`, `1`, `2`, `3` select default, ignore, handler and
 self-raise respectively. Mode `5` returns the current disposition (`0`, `1` or `2`) without
-changing it, so a new image reads what it inherited across exec. `SIGKILL` cannot be ignored
-or handled.
+changing it, so a new image reads what it inherited across exec. `SIGKILL` and `SIGSTOP` cannot
+be ignored or handled.
+
+### Logical process stop and continue
+
+Job-control stop and continue state is owned per logical process by the process owner
+(`proc/owner/stop.ts`) and coordinated with live execution rows via two per-row shared `Int32`
+control words (`jobStop` and `jobStopAck`) and a root-level doorbell word:
+
+- `SIGSTOP` (19) cannot be caught, ignored, or blocked; it always requests a logical stop.
+- `SIGTSTP` (20), `SIGTTIN` (21), and `SIGTTOU` (22) respect disposition and mask: ignored signals
+  are discarded, caught signals set their pending bit for handler dispatch, blocked signals stay
+  pending until unblocked or restored to default, and unblocked default signals request a logical
+  stop.
+- When a logical stop is requested, the owner writes a monotonically increasing odd token into
+  `jobStop` for every live execution row of the logical process and wakes blocked workers (WASI
+  `poll`/`sleep`, pipes, TTYs, shared-memory futex waits, and interrupt-rewritten Wasm loops,
+  including pre-entry start sections and linked allocators). Each live member parks on `jobStop`
+  while holding no kernel/VFS/pipe/TTY locks, acknowledges the token in `jobStopAck`, and rings the
+  owner doorbell once. Only once every live member has parked (or physically stopped) does the
+  owner mark the logical stop complete and publish the unconsumed `STOPPED` event to the parent's
+  `wait_pid(..., WUNTRACED)` / `CHILD_STOPPED` poll.
+- `SIGCONT` (18) cancels any pending stop signals (`19..22`) and any in-progress or completed
+  logical stop, advances `jobStop` to the next even token, wakes all parked workers, and publishes
+  an unconsumed `CONTINUED` event if the process had completed a stop (while also delivering
+  `SIGCONT` to a registered handler if caught and unblocked).
+- `SIGKILL` (and fatal unblocked signals on continue or teardown) always wins over a parked stop:
+  workers exit the stop park immediately once a fatal outcome is selected.
 
 `runtime_proc.kill(pid, 0)` and `runtime_proc.kill_job(job, 0)` perform the POSIX
 null-signal probe on execution handles and job IDs: they validate the signal number
 first, check target existence and caller permission, deliver nothing, and cause no
 side effects (no pending-signal change, no wake, no revocation, no sealed-job
 collection assistance, no access retirement, and no host signal message). Signal
-validation runs before lookup and permission checks, so invalid or unsupported signal
-numbers fail with `-28` (`EINVAL`) or `-58` (`ENOTSUP`) regardless of target authority.
+validation runs before lookup and permission checks, so invalid signal numbers
+fail with `-28` (`EINVAL`) regardless of target authority.
 For signal `0`, an existing target in the caller's table or directory that the caller
 may signal (itself or a descendant, or an owned job) returns `0`; an existing visible
 target outside the caller's ancestry returns `-63` (`EPERM`); and a missing, invalid,
@@ -960,9 +1021,12 @@ Default actions terminate with a typed signal outcome except `SIGCHLD` (17),
 Explicit handlers still receive these signals through the same pending-signal table.
 Restoring default disposition discards pending delivery for a default-ignored
 signal, but selects terminal default action for a pending terminating signal.
-`default_signal` is a forced self-exit: it applies the same default actions independently of
-registered handlers and of the mask, outside the cell rule above; ignored defaults return
-zero without revocation or terminal unwind.
+`default_signal` applies a signal's default action independently of registered handlers and of
+the mask, outside the cell rule above: terminating defaults force a terminal signal outcome,
+stop defaults (`19..22`) request a forced logical stop through the process owner (still
+honoring POSIX orphan suppression for catchable stops `20..22`, and returning `-58` `ENOTSUP`
+on ownerless processes or Phase 1 fork children), and ignored defaults return zero without
+revocation or terminal unwind.
 An already-selected `SIGKILL` remains authoritative across all these paths.
 
 ### Stop polling

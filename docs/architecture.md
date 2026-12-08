@@ -89,9 +89,13 @@ supervisor with Bun subprocesses. Its codec and broker chunks remain lazy; ordin
 does not load the generic ownership adapters. Startup failure releases the transferred capabilities.
 
 Each process has per-signal default, ignored or handled dispositions. Signal numbers are
-Linux `1..31` and `34..64`; `32` and `33` are invalid. Stop signals `19..22` return
-WASI ENOTSUP: no stopped state is implemented. `SIGCHLD`, `SIGCONT`, `SIGURG` and
-`SIGWINCH` default to no action on a running process. Other accepted signals immediately
+Linux `1..31` and `34..64`; `32` and `33` are invalid. Stop signals `19..22` (`SIGSTOP`,
+`SIGTSTP`, `SIGTTIN`, `SIGTTOU`) and `SIGCONT` (`18`) drive the process owner's per-logical-process
+stop state machine (`proc/owner/stop.ts`), parking every live execution row on its shared
+`jobStop` control word until resumed by `SIGCONT` or terminated by `SIGKILL` and publishing
+`WUNTRACED`/`WCONTINUED` state events to the parent. `SIGCHLD`, `SIGCONT`, `SIGURG` and
+`SIGWINCH` default to no action on a running process (with `SIGCONT` still resuming a stopped
+process and clearing pending stop signals). Other accepted signals immediately
 select a signaled outcome (`128 + signal`) and revoke descriptors when no handler is registered. Ignored signals do nothing; handled signals set their own pending bit
 without revoking the guest, whose ordinary `exit` retains its code. Registration and removal are
 synchronous, including restoring the default when the last listener is removed. Distinct pending

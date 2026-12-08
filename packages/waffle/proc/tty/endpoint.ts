@@ -110,11 +110,13 @@ export function encodeOwnerTtyRead(
   endpointId: number,
   maxBytes: number,
   nonBlock: boolean,
+  sigttinSuppressed = false,
+  sigttinHandled = false,
 ): Uint8Array {
   const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_READ, 9);
   dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
   dataViewSetUint32(view, 6, checkedNonNegativeU32(maxBytes), true);
-  bytes[10] = nonBlock ? 1 : 0;
+  bytes[10] = (nonBlock ? 1 : 0) | (sigttinSuppressed ? 2 : 0) | (sigttinHandled ? 4 : 0);
   return bytes;
 }
 
@@ -124,11 +126,12 @@ export function encodeOwnerTtyWrite(
   payload: Uint8Array,
   nonBlock: boolean,
   sigttouSuppressed = false,
+  sigttouHandled = false,
 ): Uint8Array {
   const count = typedArrayByteLength(payload);
   const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_WRITE, 9 + count);
   dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
-  bytes[6] = (nonBlock ? 1 : 0) | (sigttouSuppressed ? 2 : 0);
+  bytes[6] = (nonBlock ? 1 : 0) | (sigttouSuppressed ? 2 : 0) | (sigttouHandled ? 4 : 0);
   dataViewSetUint32(view, 7, count, true);
   typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(bytes), 11, count), payload);
   return bytes;
@@ -141,6 +144,7 @@ export function encodeOwnerTtyIoctl(
   argInt: number,
   payload: Uint8Array,
   sigttouSuppressed = false,
+  sigttouHandled = false,
 ): Uint8Array {
   if (!isInt(request) || !isInt(argInt)) throw badTtyFrame();
   const count = typedArrayByteLength(payload);
@@ -148,7 +152,7 @@ export function encodeOwnerTtyIoctl(
   dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
   dataViewSetUint32(view, 6, request >>> 0, true);
   dataViewSetUint32(view, 10, (argInt | 0) >>> 0, true);
-  bytes[14] = sigttouSuppressed ? 1 : 0;
+  bytes[14] = (sigttouSuppressed ? 1 : 0) | (sigttouHandled ? 2 : 0);
   dataViewSetUint32(view, 15, count, true);
   typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(bytes), 19, count), payload);
   return bytes;
@@ -484,12 +488,19 @@ function openWrappedEndpoint(
   }
 }
 
+export interface ChildTtySignalSnapshot {
+  readonly sigttinSuppressed: boolean;
+  readonly sigttinHandled: boolean;
+  readonly sigttouSuppressed: boolean;
+  readonly sigttouHandled: boolean;
+}
+
 /** Guest-side `TtyEndpointTransport` forwarding every TTY operation over `OwnerRequestLane`. */
 export function createOwnerTtyTransport(
   table: TtyTableView,
   run: OwnerTtyRunner,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
-  isSigttouSuppressed?: () => boolean,
+  childSignalState?: () => ChildTtySignalSnapshot,
 ): TtyEndpointTransport & {
   openpt(flags: number): TtyEndpoint;
   openPeer(masterEndpointId: number, flags: number): TtyEndpoint;
@@ -560,17 +571,42 @@ export function createOwnerTtyTransport(
       return openWrappedEndpoint(transport, run, encodeOwnerTtyOpenCtty(flags), flags, checked);
     },
     read(endpointId, maxBytes, nonBlock) {
-      return run(encodeOwnerTtyRead(endpointId, maxBytes, nonBlock), !nonBlock);
+      const sig = childSignalState?.();
+      return run(
+        encodeOwnerTtyRead(
+          endpointId,
+          maxBytes,
+          nonBlock,
+          sig?.sigttinSuppressed === true,
+          sig?.sigttinHandled === true,
+        ),
+        !nonBlock,
+      );
     },
     write(endpointId, bytes, nonBlock) {
+      const sig = childSignalState?.();
       return run(
-        encodeOwnerTtyWrite(endpointId, bytes, nonBlock, isSigttouSuppressed?.() === true),
+        encodeOwnerTtyWrite(
+          endpointId,
+          bytes,
+          nonBlock,
+          sig?.sigttouSuppressed === true,
+          sig?.sigttouHandled === true,
+        ),
         !nonBlock,
       ).result;
     },
     ioctl(endpointId, request, argInt, payload) {
+      const sig = childSignalState?.();
       return run(
-        encodeOwnerTtyIoctl(endpointId, request, argInt, payload, isSigttouSuppressed?.() === true),
+        encodeOwnerTtyIoctl(
+          endpointId,
+          request,
+          argInt,
+          payload,
+          sig?.sigttouSuppressed === true,
+          sig?.sigttouHandled === true,
+        ),
         true,
       );
     },

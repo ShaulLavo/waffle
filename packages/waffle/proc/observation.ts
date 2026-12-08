@@ -8,6 +8,7 @@ import { packedControl } from "./control.js";
 import {
   decodeOutcome,
   OutcomeCell,
+  OUTCOME_LIVE_FLAGS_MASK,
   reviveOutcome,
   serializeOutcome,
   readOutcome,
@@ -182,7 +183,7 @@ function readDirectorySource(
   if (phase !== 1n && phase !== 3n && phase !== 4n) return invalid();
   const tag = encoded & 3n;
   if (tag === 0n) {
-    if ((encoded & ~4n) !== BigIntConstructor(pid) << 3n) return invalid();
+    if ((encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== BigIntConstructor(pid) << 3n) return invalid();
     return { kind: "pending" };
   }
   return {

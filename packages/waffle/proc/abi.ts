@@ -41,27 +41,33 @@ import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { decodeTtyEndpointReply, TtyEndpoint } from "./tty/endpoint.js";
 import {
-  TERMIOS_BYTES,
+  isTtyIntArgIoctl,
   TTY_OPEN_FLAGS_MASK,
   TtyIoctl,
+  ttyIoctlInputLength,
+  ttyIoctlOutputLength,
   TtyOpenFlag,
-  WINSIZE_BYTES,
 } from "./tty/table.js";
 import { readOutcome, waitStatus } from "./outcome.js";
 import { WasiExit } from "../core/wasi.js";
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
 import {
+  applySignalDisposition,
   blockedPendingSignals,
   changeSignalMask,
   checkedSignalNumber,
   defaultSignalTerminates,
+  isJobControlSignal,
   isLocalSignalScopeFor,
+  JOB_CONTROL_SIGNALS_MASK,
   requestSignal,
   setSignalDisposition,
   signalDisposition,
   signalMask,
+  SignalMaskHow,
   signalPending,
+  stopsByDefault,
   takeSignal,
   type SignalTransport,
   type SignalView,
@@ -72,9 +78,11 @@ import {
   ProcessError,
   Signal,
   checkedKillSignal,
+  checkedWaitFlags,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
   type ProcessExit,
+  type ProcessWaitResult,
   type SpawnRequest,
   type ExecRequest,
 } from "./types.js";
@@ -100,10 +108,16 @@ export interface ProcessService {
    */
   requestSpawn?(parentPid: number, request: SpawnRequest): OwnerSpawnTicket;
   exec?(pid: number, request: ExecRequest): SharedArrayBuffer;
-  /** Consume one safely exited child; null means it is still pending. */
+  /** Consume one safely exited child (or, with flags, a pending stop/continue event); null if pending. */
   wait(parentPid: number, pid: number): ProcessExit | null;
+  wait(parentPid: number, pid: number, flags: number): ProcessWaitResult | null;
   /** Observe child readiness without consuming its status or capacity. */
   childExited(parentPid: number, pid: number): boolean;
+  childStopped?(parentPid: number, pid: number): boolean;
+  childContinued?(parentPid: number, pid: number): boolean;
+  /** Owner-serialized signal disposition and mask mutations for job-control signals. */
+  signalDisposition?(pid: number, signal: number, mode: number): void;
+  signalMask?(pid: number, how: number, set?: bigint): bigint;
   startStatus(parentPid: number, pid: number): number;
   spawnDiagnostic?(parentPid: number, pid: number): string | null;
   registerChildStartWake?(parentPid: number, pid: number, wake: Int32Array): () => void;
@@ -186,9 +200,13 @@ export interface ProcessABIOptions {
   wake?: Int32Array;
   /** Synchronous wait hook, primarily for embedders and deterministic tests. poll and blocking wait_job call it. */
   wait?(milliseconds: number, word: ControlCells, expected: number): void;
+  /** Fatal-only wait hook (never parks on job stop); used while waiting for committed exec replacement. */
+  waitFatal?(milliseconds: number, word: ControlCells, expected: number): void;
   now?(): number;
   /** Poll kind 7: a memory group FUTEX watch by id. Undefined for an unknown watch. */
   futexReady?(id: number): boolean | undefined;
+  /** Park while this logical process is job-stopped; never called while holding owner lanes. */
+  parkIfStopped?(): void;
   /** A typed-thread member's row. Signal masks are per process and images that use them are
    * single-threaded, so `signal_mask` answers ENOSYS here rather than give one member a mask
    * of its own. */
@@ -271,36 +289,6 @@ function validWakeWord(word: Int32Array | undefined): Int32Array | undefined {
   return word && isSharedArrayBuffer(typedArrayBuffer(word)) && typedArrayLength(word) === 1
     ? word
     : undefined;
-}
-
-function ttyIoctlOutputLength(req: number): number {
-  if (req === TtyIoctl.TCGETS) return TERMIOS_BYTES;
-  if (req === TtyIoctl.TIOCGWINSZ) return WINSIZE_BYTES;
-  if (
-    req === TtyIoctl.TIOCGPGRP ||
-    req === TtyIoctl.TIOCGSID ||
-    req === TtyIoctl.TIOCGPTN ||
-    req === TtyIoctl.FIONREAD
-  )
-    return 4;
-  return 0;
-}
-
-function ttyIoctlInputLength(req: number): number {
-  if (req === TtyIoctl.TCSETS || req === TtyIoctl.TCSETSW || req === TtyIoctl.TCSETSF)
-    return TERMIOS_BYTES;
-  if (req === TtyIoctl.TIOCSWINSZ) return WINSIZE_BYTES;
-  return 0;
-}
-
-function isTtyIntArgIoctl(req: number): boolean {
-  return (
-    req === TtyIoctl.TIOCSCTTY ||
-    req === TtyIoctl.TIOCNOTTY ||
-    req === TtyIoctl.TCFLSH ||
-    req === TtyIoctl.TCSBRK ||
-    req === TtyIoctl.TCXONC
-  );
 }
 
 /** Guest adapter for the runtime_proc WASM namespace. Only poll, blocking wait_job, and
@@ -402,7 +390,11 @@ export class ProcessABI {
       read: (fd, ptr, length) => this.result(() => this.io(false, fd!, ptr!, length!)),
       write: (fd, ptr, length) => this.result(() => this.io(true, fd!, ptr!, length!)),
       wait: (pid, ptr) =>
-        this.result(() => (this.childMode ? -ProcessErrno.CHILD : this.wait(pid!, ptr!))),
+        this.result(() => (this.childMode ? -ProcessErrno.CHILD : this.waitPid(pid!, 0, ptr!))),
+      wait_pid: (pid, flags, ptr) =>
+        this.result(() =>
+          this.childMode ? -ProcessErrno.CHILD : this.waitPid(pid!, flags!, ptr!),
+        ),
       wait_job: (job, flags, ptr) =>
         this.result(() =>
           this.childMode ? -ProcessErrno.CHILD : this.waitJob(job!, flags!, ptr!),
@@ -420,12 +412,13 @@ export class ProcessABI {
       getpgid: (pid) => this.result(() => this.getpgidImport(pid!)),
       getsid: (pid) => this.result(() => this.getsidImport(pid!)),
       kill_group: (pgid, signal) =>
-        this.result(() =>
-          this.childMode
-            ? -ProcessErrno.PERM
-            : (options.service.killGroup?.(options.pid, pgid!, checkedKillSignal(signal!)) ??
-              -NOSYS),
-        ),
+        this.result(() => {
+          if (this.childMode) return -ProcessErrno.PERM;
+          if (!options.service.killGroup) return -NOSYS;
+          const res = options.service.killGroup(options.pid, pgid!, checkedKillSignal(signal!));
+          this.afterJobControlAction();
+          return res;
+        }),
       probe_process: (pid) =>
         this.result(() => {
           if (this.childMode) return -ProcessErrno.CHILD;
@@ -502,6 +495,7 @@ export class ProcessABI {
     if (allowed === false) return -ProcessErrno.PERM;
     if (sig === 0 && allowed === true) return 0;
     this.options.service.kill(pid, sig);
+    this.afterJobControlAction();
     return 0;
   }
   private killJobImport(job: number, signal: number): number {
@@ -514,6 +508,7 @@ export class ProcessABI {
     if (allowed === false) return -ProcessErrno.PERM;
     if (sig === 0 && allowed === true) return 0;
     this.options.service.killJob(job, sig);
+    this.afterJobControlAction();
     return 0;
   }
   private getpgidImport(pid: number): number {
@@ -754,9 +749,11 @@ export class ProcessABI {
       if (result) {
         this.signalView.spawnDiagnostic = result.diagnostic;
         if (result.result === 0) throw new ProcessReplaced("process image replaced");
+        this.afterJobControlAction();
         return result.result;
       }
-      if (this.options.wait) this.options.wait(Infinity, wake, sequence);
+      const execWait = this.options.waitFatal ?? this.options.wait;
+      if (execWait) execWait(Infinity, wake, sequence);
       else controlWait(wake, 0, sequence);
       this.checkFatal();
     }
@@ -993,25 +990,37 @@ export class ProcessABI {
     }
     return fs.tryWrite ? fs.tryWrite(resource.handle, [bytes]) : fs.write(resource.handle, [bytes]);
   }
-  private wait(pid: number, ptr: number): number {
+  private waitPid(pid: number, flags: number, ptr: number): number {
+    const checked = checkedWaitFlags(flags);
     this.span(ptr, 8);
-    const result = this.options.service.wait(this.options.pid, pid);
+    const result =
+      checked === 0
+        ? this.options.service.wait(this.options.pid, pid)
+        : this.options.service.wait(this.options.pid, pid, checked);
     if (!result) return -ProcessErrno.AGAIN;
     this.writeWaitResult(ptr, result);
     return 0;
   }
-  private writeWaitResult(ptr: number, result: ProcessExit): void {
+  private writeWaitResult(ptr: number, result: ProcessWaitResult): void {
     const output = this.view(ptr, 8);
-    let kind = 2;
-    if (result.kind === "exited") kind = 0;
-    else if (result.kind === "signaled") kind = 1;
+    let kind = 4;
+    let value = 0;
+    if (result.kind === "exited") [kind, value] = [0, result.code];
+    else if (result.kind === "signaled") [kind, value] = [1, result.code];
+    else if (result.kind === "start-failed") [kind, value] = [2, startFailureErrno(result.error)];
+    else if (result.kind === "stopped") [kind, value] = [3, result.code];
     dataViewSetUint32(output, 0, kind, true);
-    dataViewSetInt32(
-      output,
-      4,
-      result.kind === "start-failed" ? startFailureErrno(result.error) : result.code,
-      true,
-    );
+    dataViewSetInt32(output, 4, value, true);
+  }
+  private afterJobControlAction(): void {
+    this.options.parkIfStopped?.();
+    this.checkFatal();
+  }
+  private notifyLocalWake(): void {
+    const wake = this.options.wake;
+    if (!wake) return;
+    atomicsAdd(wake, 0, 1);
+    atomicsNotify(wake, 0);
   }
   private waitJob(job: number, flags: number, ptr: number): number {
     if (flags !== 0 && flags !== 1 && flags !== 2) return -ProcessErrno.INVAL;
@@ -1026,6 +1035,7 @@ export class ProcessABI {
         this.checkFatal();
         const word = wake ?? this.signalView.physicalInterrupt;
         const sequence = controlLoad(word, 0);
+        this.afterJobControlAction();
         const result = this.tryWaitJob(job, ptr);
         if (result) {
           this.writeWaitResult(ptr, result);
@@ -1077,13 +1087,15 @@ export class ProcessABI {
     }
   }
   private runCleanupWait(job: number, ptr: number, wake: Int32Array): number {
+    const waitMs =
+      !this.options.parkIfStopped || sameWord(this.options.service.wake, wake) ? Infinity : 10;
     for (;;) {
       const sequence = controlLoad(wake, 0);
-      this.checkFatal();
+      this.afterJobControlAction();
       if (this.collectCleanup(job, ptr)) return 0;
-      if (this.options.wait) this.options.wait(Infinity, wake, sequence);
-      else controlWait(wake, 0, sequence);
-      this.checkFatal();
+      if (this.options.wait) this.options.wait(waitMs, wake, sequence);
+      else controlWait(wake, 0, sequence, waitMs);
+      this.afterJobControlAction();
     }
   }
   private collectCleanup(job: number, ptr: number): boolean {
@@ -1103,6 +1115,7 @@ export class ProcessABI {
     return signalPending(this.signalView.signals);
   }
   private interrupted(): number {
+    this.options.parkIfStopped?.();
     // Fatal outcomes are not handled deliveries. Stop before user code can run another handler.
     const fatal = readOutcome(this.signalView.physicalOutcome);
     if (fatal?.kind === "signaled") throw new ProcessSignalExit(fatal.code);
@@ -1117,6 +1130,7 @@ export class ProcessABI {
   private signal(signal: number, mode: number): number {
     if (signal === 0 && mode === 0) return this.interrupted();
     if (signal === 0 && mode === 4) {
+      this.options.parkIfStopped?.();
       const fatal = readOutcome(this.signalView.physicalOutcome);
       if (fatal?.kind === "signaled") throw new ProcessSignalExit(fatal.code);
       return 0;
@@ -1130,9 +1144,11 @@ export class ProcessABI {
         !Number.isInteger(mode) ||
         mode < 0 ||
         mode > 3 ||
-        (signal === Signal.SIGKILL && mode !== 3)
+        ((signal === Signal.SIGKILL || signal === Signal.SIGSTOP) && mode !== 3)
       )
         return -ProcessErrno.INVAL;
+      if (!this.childMode && isJobControlSignal(signal)) return this.jobControlSignal(signal, mode);
+      if (this.childMode && mode === 3 && signal === Signal.SIGSTOP) return -ProcessErrno.NOTSUP;
       if (mode === 3) {
         const localScope =
           this.signalView.onTerminalSignal === undefined &&
@@ -1156,6 +1172,40 @@ export class ProcessABI {
       throw error;
     }
   }
+  private jobControlSignal(signal: number, mode: number): number {
+    if (mode === 3) {
+      if (this.options.service.signalDisposition) {
+        this.options.service.kill(this.options.pid, signal);
+      } else {
+        requestSignal(
+          this.options.signals,
+          signal,
+          isLocalSignalScopeFor(this.options.service, this.options.pid),
+        );
+        this.notifyLocalWake();
+      }
+      this.afterJobControlAction();
+      return 0;
+    }
+    if (this.options.service.signalDisposition) {
+      this.options.service.signalDisposition(this.options.pid, signal, mode);
+      this.afterJobControlAction();
+      return 0;
+    }
+    const outcome = applySignalDisposition(
+      this.options.signals.signalState,
+      signal,
+      mode,
+      this.options.signals.interrupt,
+    );
+    if (outcome === "fatal") this.defaultSignal(signal);
+    else if (outcome === "stop") {
+      requestSignal(this.options.signals, signal, false);
+      this.notifyLocalWake();
+      this.afterJobControlAction();
+    }
+    return 0;
+  }
   /** sigprocmask: a null `setPtr` (0) only reads the mask. Unblocking a pending terminating
    * signal applies its default action here; a handled one is left for the image to dequeue. */
   private signalMask(how: number, setPtr: number, oldPtr: number): number {
@@ -1164,24 +1214,47 @@ export class ProcessABI {
     // Check both buffers before the mask changes, so a fault leaves it as it was.
     const old = oldPtr === 0 ? undefined : this.view(oldPtr, 8);
     const set = setPtr === 0 ? undefined : dataViewGetBigUint64(this.view(setPtr, 8), 0, true);
+    if (
+      !this.childMode &&
+      set !== undefined &&
+      this.options.service.signalMask &&
+      (how === SignalMaskHow.SETMASK || (set & JOB_CONTROL_SIGNALS_MASK) !== 0n)
+    ) {
+      const previous = this.options.service.signalMask(this.options.pid, how, set);
+      if (oldPtr !== 0) dataViewSetBigUint64(this.view(oldPtr, 8), 0, previous, true);
+      this.afterJobControlAction();
+      return 0;
+    }
     const change =
       set === undefined
-        ? { previous: signalMask(state), fatal: 0 }
+        ? { previous: signalMask(state), fatal: 0, stop: 0 }
         : changeSignalMask(state, how, set, this.signalView.signals.interrupt);
     if (old) dataViewSetBigUint64(old, 0, change.previous, true);
     if (change.fatal) return this.defaultSignal(change.fatal);
+    if (!this.childMode && change.stop) {
+      requestSignal(this.signalView.signals, change.stop, false);
+      this.notifyLocalWake();
+      this.afterJobControlAction();
+    }
     return 0;
   }
   private defaultSignal(signal: number): number {
     checkedSignalNumber(signal);
     if (this.signalView.onTerminalSignal !== undefined) {
       this.checkFatal();
+      if (stopsByDefault(signal)) return -ProcessErrno.NOTSUP;
       if (signal !== Signal.SIGKILL && !defaultSignalTerminates(signal)) return 0;
       return this.signalView.onTerminalSignal(signal);
     }
     let winner = readOutcome(this.signalView.signals.outcome);
     const killed = controlLoad(this.signalView.signals.requestedSignal, 0) === Signal.SIGKILL;
-    if (!winner && !killed && !defaultSignalTerminates(signal)) return 0;
+    if (!winner && !killed && !defaultSignalTerminates(signal)) {
+      if (stopsByDefault(signal)) {
+        this.options.service.defaultSignal(this.options.pid, signal);
+        this.afterJobControlAction();
+      }
+      return 0;
+    }
     if (!winner || winner.kind === "signaled") {
       this.options.service.defaultSignal(
         this.options.pid,
@@ -1193,17 +1266,19 @@ export class ProcessABI {
     if (winner.kind !== "signaled") throw new WasiExit(waitStatus(winner));
     throw new ProcessSignalExit(winner.code);
   }
+  private validPollKind(kind: number): boolean {
+    if (!Number.isInteger(kind) || kind < 0 || kind > 9) return false;
+    if (kind === 7) return Boolean(this.options.futexReady);
+    if (kind === 8) return Boolean(this.options.service.childStopped);
+    if (kind === 9) return Boolean(this.options.service.childContinued);
+    return true;
+  }
   registerPoll(
     subscriptions: readonly PollSubscription[],
     ownership: "local" | "shared" = "local",
   ): PollWakeRegistration {
     for (const subscription of subscriptions) {
-      if (
-        !Number.isInteger(subscription.kind) ||
-        subscription.kind < 0 ||
-        subscription.kind > 7 ||
-        (subscription.kind === 7 && !this.options.futexReady)
-      )
+      if (!this.validPollKind(subscription.kind))
         throw new ProcessError(ProcessErrno.INVAL, "invalid poll subscription kind");
       if (!Number.isInteger(subscription.id) || subscription.id < 0 || subscription.id > 0xffffffff)
         throw new ProcessError(ProcessErrno.INVAL, "invalid poll subscription id");
@@ -1245,28 +1320,20 @@ export class ProcessABI {
     if (!wake || sub.kind === 3 || sub.kind === 6) return false;
     if (sub.kind === 5) return true;
     // A wake that hits a watch increments the group's process directory word.
-    if (sub.kind === 2 || sub.kind === 4 || sub.kind === 7)
+    if (sub.kind === 2 || sub.kind === 4 || sub.kind === 7 || sub.kind === 8 || sub.kind === 9)
       return sameWord(this.options.service.wake, wake);
     const stream = this.descriptor(sub.id, POLL).resource;
     if (stream.kind === "file" || stream.kind === "directory") return false;
     return sameWord(stream.notification, wake);
   }
   private readiness(sub: Subscription, timeout: number): Readiness | null {
-    if (sub.kind === 7) {
-      const ready = this.options.futexReady?.(sub.id);
-      if (ready === undefined) throw new ProcessError(ProcessErrno.BADF, "unknown futex watch");
-      return ready ? { readable: true, writable: false, hangup: false } : null;
-    }
+    if (sub.kind === 8 || sub.kind === 9) return this.childStateReadiness(sub);
+    if (sub.kind === 7) return this.futexReadiness(sub.id);
     if (sub.kind === 6)
       return this.options.service.startStatus(this.options.pid, sub.id) !== -ProcessErrno.AGAIN
         ? { readable: true, writable: false, hangup: false }
         : null;
-    if (sub.kind === 5) {
-      const ready = this.options.service.accessReady?.(this.options.pid, sub.id);
-      if (ready === undefined)
-        throw new ProcessError(NOSYS, "executable query service is unavailable");
-      return ready ? { readable: true, writable: false, hangup: false } : null;
-    }
+    if (sub.kind === 5) return this.accessReadiness(sub.id);
     if (sub.kind === 4)
       return this.options.service.jobEmpty(this.options.pid, sub.id)
         ? { readable: true, writable: false, hangup: false }
@@ -1275,15 +1342,38 @@ export class ProcessABI {
       return this.options.service.childExited(this.options.pid, sub.id)
         ? { readable: true, writable: false, hangup: false }
         : null;
+    if (sub.kind === 3) return this.filesystemCompletionReadiness(sub.id);
+    return this.descriptorReadiness(sub, timeout);
+  }
+  private childStateReadiness(sub: Subscription): Readiness | null {
+    const ready =
+      sub.kind === 8
+        ? this.options.service.childStopped?.(this.options.pid, sub.id)
+        : this.options.service.childContinued?.(this.options.pid, sub.id);
+    return ready ? { readable: true, writable: false, hangup: false } : null;
+  }
+  private futexReadiness(id: number): Readiness | null {
+    const ready = this.options.futexReady?.(id);
+    if (ready === undefined) throw new ProcessError(ProcessErrno.BADF, "unknown futex watch");
+    return ready ? { readable: true, writable: false, hangup: false } : null;
+  }
+  private accessReadiness(id: number): Readiness | null {
+    const ready = this.options.service.accessReady?.(this.options.pid, id);
+    if (ready === undefined)
+      throw new ProcessError(NOSYS, "executable query service is unavailable");
+    return ready ? { readable: true, writable: false, hangup: false } : null;
+  }
+  private filesystemCompletionReadiness(id: number): Readiness | null {
     const fs: NonblockingFileSystem = this.options.fs;
-    if (sub.kind === 3) {
-      const ready = this.options.service.filesystemReady
-        ? this.options.service.filesystemReady(this.options.pid, sub.id)
-        : fs.readiness?.(sub.id)?.ready;
-      if (ready === undefined)
-        throw new ProcessError(NOSYS, "filesystem completion service is unavailable");
-      return ready ? { readable: true, writable: false, hangup: false } : null;
-    }
+    const ready = this.options.service.filesystemReady
+      ? this.options.service.filesystemReady(this.options.pid, id)
+      : fs.readiness?.(id)?.ready;
+    if (ready === undefined)
+      throw new ProcessError(NOSYS, "filesystem completion service is unavailable");
+    return ready ? { readable: true, writable: false, hangup: false } : null;
+  }
+  private descriptorReadiness(sub: Subscription, timeout: number): Readiness {
+    const fs: NonblockingFileSystem = this.options.fs;
     const resource = this.descriptor(sub.id, POLL).resource;
     if (resource.kind === "file") {
       // Zero-time read observation reports regular-file readiness, not whether
@@ -1317,7 +1407,7 @@ export class ProcessABI {
   ): boolean {
     // accessStart received this ABI's wake and publishes its result before notification.
     if (sub.kind === 5) return true;
-    if (sub.kind === 2 || sub.kind === 7) return directory;
+    if (sub.kind === 2 || sub.kind === 7 || sub.kind === 8 || sub.kind === 9) return directory;
     if (sub.kind === 3) return false;
     if (sub.kind === 4 || sub.kind === 6) {
       // Early directory startup failures can publish before the cleanup fence wakes this word.
@@ -1411,10 +1501,11 @@ export class ProcessABI {
         userdata: dataViewGetBigUint64(input, at + 8, true),
       };
       if (this.childMode) {
-        if (sub.kind === 2 || sub.kind === 4 || sub.kind === 6) return -ProcessErrno.CHILD;
+        if (sub.kind === 2 || sub.kind === 4 || sub.kind === 6 || sub.kind === 8 || sub.kind === 9)
+          return -ProcessErrno.CHILD;
         if (sub.kind === 3 || sub.kind === 5 || sub.kind === 7) return -NOSYS;
       }
-      if (sub.kind > 7 || (sub.kind === 7 && !this.options.futexReady)) return -ProcessErrno.INVAL;
+      if (!this.validPollKind(sub.kind)) return -ProcessErrno.INVAL;
       subscriptions.push(sub);
     }
     return subscriptions;
@@ -1426,6 +1517,8 @@ export class ProcessABI {
     if (typeof parsed === "number") return parsed;
     this.span(out, count * 16);
     const subscriptions = parsed;
+    this.checkFatal();
+    this.options.parkIfStopped?.();
     this.checkFatal();
     if (this.pending()) return 0;
     const unregister: (() => void)[] = [];
@@ -1439,6 +1532,8 @@ export class ProcessABI {
         const word = wake ?? this.signalView.physicalInterrupt;
         const sequence = controlLoad(word, 0);
         const fsSequence = fsWord ? controlLoad(fsWord, 0) : 0;
+        this.checkFatal();
+        this.options.parkIfStopped?.();
         this.checkFatal();
         if (this.pending()) return 0;
         const { ready, waitOnFs, sawFile, allFs } = this.scanPollSubscriptions(
@@ -1468,7 +1563,7 @@ export class ProcessABI {
         const useFsWake = allFs && waitOnFs && fsWord !== undefined;
         const waitWord = useFsWake ? fsWord : word;
         const expected = useFsWake ? fsSequence : sequence;
-        const milliseconds = fullyNotified ? remaining : Math.min(remaining, 10);
+        const milliseconds = fullyNotified && !useFsWake ? remaining : Math.min(remaining, 10);
         if (this.options.wait) this.options.wait(milliseconds, waitWord, expected);
         else controlWait(waitWord, 0, expected, milliseconds);
       }

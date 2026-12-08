@@ -114,6 +114,9 @@ export const OwnerRequestKind = objectFreeze({
   FORK_CANCEL: 17,
   FORK_EXEC: 18,
   FORK_EXIT: 19,
+  SIGNAL_DISPOSITION: 20,
+  SIGNAL_MASK: 21,
+  DEFAULT_STOP: 22,
 } as const);
 
 /** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
@@ -164,12 +167,15 @@ export type DecodedOwnerRequest =
       readonly endpointId: number;
       readonly maxBytes: number;
       readonly nonBlock: boolean;
+      readonly sigttinSuppressed: boolean;
+      readonly sigttinHandled: boolean;
     }
   | {
       readonly kind: typeof OwnerRequestKind.TTY_WRITE;
       readonly endpointId: number;
       readonly nonBlock: boolean;
       readonly sigttouSuppressed: boolean;
+      readonly sigttouHandled: boolean;
       readonly bytes: Uint8Array;
     }
   | {
@@ -178,6 +184,7 @@ export type DecodedOwnerRequest =
       readonly request: number;
       readonly argInt: number;
       readonly sigttouSuppressed: boolean;
+      readonly sigttouHandled: boolean;
       readonly payload: Uint8Array;
     }
   | {
@@ -210,7 +217,18 @@ export type DecodedOwnerRequest =
       readonly reservationPid: number;
       readonly signals: OwnerForkSignalMasks;
       readonly body: OwnerRequestBody;
-    };
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.SIGNAL_DISPOSITION;
+      readonly signal: number;
+      readonly mode: number;
+    }
+  | {
+      readonly kind: typeof OwnerRequestKind.SIGNAL_MASK;
+      readonly how: number;
+      readonly set?: bigint;
+    }
+  | { readonly kind: typeof OwnerRequestKind.DEFAULT_STOP; readonly signal: number };
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
 export const KNOWN_RIGHTS = 0x3_3fff_ffffn;
@@ -1113,6 +1131,33 @@ export function encodeOwnerKillGroup(pgid: number, signal: number): Uint8Array {
   return writer.finish();
 }
 
+export function encodeOwnerSignalDisposition(signal: number, mode: number): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.SIGNAL_DISPOSITION);
+  writer.i32(signal);
+  writer.i32(mode);
+  return writer.finish();
+}
+
+export function encodeOwnerSignalMask(how: number, set?: bigint): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.SIGNAL_MASK);
+  writer.i32(how);
+  writer.u8(set === undefined ? 0 : 1);
+  if (set !== undefined) writer.u64(set);
+  return writer.finish();
+}
+
+export function encodeOwnerDefaultStop(signal: number): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.DEFAULT_STOP);
+  writer.i32(signal);
+  return writer.finish();
+}
+
 export {
   encodeOwnerTtyClose,
   encodeOwnerTtyIoctl,
@@ -1175,20 +1220,22 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
     case OwnerRequestKind.TTY_READ: {
       const endpointId = reader.u32();
       const maxBytes = reader.u32();
-      const nonBlockByte = reader.u8();
-      if (nonBlockByte > 1) throw malformed();
+      const flagsByte = reader.u8();
+      if ((flagsByte & ~7) !== 0) throw malformed();
       reader.end();
       return {
         kind: OwnerRequestKind.TTY_READ,
         endpointId,
         maxBytes,
-        nonBlock: nonBlockByte === 1,
+        nonBlock: (flagsByte & 1) !== 0,
+        sigttinSuppressed: (flagsByte & 2) !== 0,
+        sigttinHandled: (flagsByte & 4) !== 0,
       };
     }
     case OwnerRequestKind.TTY_WRITE: {
       const endpointId = reader.u32();
       const flagsByte = reader.u8();
-      if ((flagsByte & ~3) !== 0) throw malformed();
+      if ((flagsByte & ~7) !== 0) throw malformed();
       const data = reader.rawBytes();
       reader.end();
       return {
@@ -1196,6 +1243,7 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
         endpointId,
         nonBlock: (flagsByte & 1) !== 0,
         sigttouSuppressed: (flagsByte & 2) !== 0,
+        sigttouHandled: (flagsByte & 4) !== 0,
         bytes: data,
       };
     }
@@ -1204,7 +1252,7 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       const request = reader.u32();
       const argInt = reader.i32();
       const flagsByte = reader.u8();
-      if ((flagsByte & ~1) !== 0) throw malformed();
+      if ((flagsByte & ~3) !== 0) throw malformed();
       const payload = reader.rawBytes();
       reader.end();
       return {
@@ -1213,6 +1261,7 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
         request,
         argInt,
         sigttouSuppressed: (flagsByte & 1) !== 0,
+        sigttouHandled: (flagsByte & 2) !== 0,
         payload,
       };
     }
@@ -1272,6 +1321,29 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
         signals: { signalMask, signalIgnore, signalPending },
         body: readSpawnBody(reader),
       };
+    }
+    case OwnerRequestKind.SIGNAL_DISPOSITION: {
+      const signal = reader.i32();
+      const mode = reader.i32();
+      reader.end();
+      return { kind: OwnerRequestKind.SIGNAL_DISPOSITION, signal, mode };
+    }
+    case OwnerRequestKind.SIGNAL_MASK: {
+      const how = reader.i32();
+      const hasSet = reader.u8();
+      if (hasSet > 1) throw malformed();
+      const set = hasSet === 1 ? reader.u64() : undefined;
+      reader.end();
+      return {
+        kind: OwnerRequestKind.SIGNAL_MASK,
+        how,
+        ...(set === undefined ? {} : { set }),
+      };
+    }
+    case OwnerRequestKind.DEFAULT_STOP: {
+      const signal = reader.i32();
+      reader.end();
+      return { kind: OwnerRequestKind.DEFAULT_STOP, signal };
     }
     default:
       throw malformed();

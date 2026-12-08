@@ -56,7 +56,7 @@ Every process carries a POSIX process group ID (`pgid`) and session ID (`sid`) i
 
 ## Signals and cooperative interruption
 
-Waffle supports Linux signal numbers 1 to 31 and 34 to 64 (stop signals 19 to 22 return `ENOTSUP`; there is no stopped state).
+Waffle supports Linux signal numbers 1 to 31 and 34 to 64, including job-control stop and continue (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `SIGCONT`, `waitpid` with `WUNTRACED`/`WCONTINUED`, `VSUSP` (`^Z`), background controlling-TTY enforcement, and orphaned-group `SIGHUP`+`SIGCONT`).
 
 Because browsers cannot preempt a synchronous WebAssembly loop from outside the worker, Waffle solves interruption in two layers:
 
