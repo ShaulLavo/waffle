@@ -270,22 +270,19 @@ export function serveChildConfirmed(
     autoReap = suppressChildSigchld || (chldFlags & SigchldFlags.NOCLDWAIT) !== 0;
   }
 
+  // Populate any admission-reserved startup receipt strictly before publishing `confirmed = 1`,
+  // releasing job pending count, or auto-reaping so a concurrent Worker wait/collect can never
+  // recycle the child's slot before the receipt captures its terminal startup status.
+  recordSpawnStartReceipt(root, state.parentPid, state.pid, state.signals.outcome);
+
   let result: ReturnType<typeof confirmDirectoryProcessWithPolicy>;
   try {
-    result = confirmDirectoryProcessWithPolicy(handle, {
-      autoReap,
-      onBeforeAutoReap: () =>
-        recordSpawnStartReceipt(root, state.parentPid, state.pid, state.signals.outcome),
-    });
+    result = confirmDirectoryProcessWithPolicy(handle, { autoReap });
   } catch (error) {
     if (isCollectedProcess(error)) {
       return { confirmed: false, autoReaped: false, pid, job: state.job };
     }
     throw error;
-  }
-
-  if (!result.autoReaped) {
-    recordSpawnStartReceipt(root, state.parentPid, state.pid, state.signals.outcome);
   }
 
   if (

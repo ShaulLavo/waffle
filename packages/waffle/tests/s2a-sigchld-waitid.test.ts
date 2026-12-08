@@ -108,6 +108,31 @@ function readRawSiginfo(memory: WebAssembly.Memory, ptr: number) {
   };
 }
 
+async function startSpinWaiter(directory: SharedArrayBuffer, parentPid: number, childPid: number) {
+  const control = new SharedArrayBuffer(24);
+  const words = new Int32Array(control);
+  const worker = new Worker(
+    new URL("./fixtures/s2a-auto-reap-spin-worker.ts", import.meta.url).href,
+    { type: "module" },
+  );
+  cleanups.push(() => worker.terminate());
+  const done = new Promise<{
+    iterations: number;
+    sawChild: number;
+    sawEchild: number;
+    unexpectedErrno: number;
+  }>((resolve, reject) => {
+    worker.onmessage = (event) => resolve(event.data);
+    worker.onerror = (event) => reject(event.error ?? new Error(event.message));
+  });
+  worker.postMessage({ directory, parentPid, childPid, control });
+  while (Atomics.load(words, 0) === 0) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  return { worker, done };
+}
+
 describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical waitid", () => {
   test("zero-window auto-reap under SIG_IGN and SA_NOCLDWAIT: real concurrent spinning Worker waiter never observes child", async () => {
     for (const mode of ["SIG_IGN", "SA_NOCLDWAIT"] as const) {
@@ -121,34 +146,7 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
       for (let round = 0; round < 10; round++) {
         const child = spawnChildRow(env);
         markStarted(child.state.signals.outcome);
-        const control = new SharedArrayBuffer(24);
-        const words = new Int32Array(control);
-        const worker = new Worker(
-          new URL("./fixtures/s2a-auto-reap-spin-worker.ts", import.meta.url).href,
-          { type: "module" },
-        );
-        cleanups.push(() => worker.terminate());
-        const done = new Promise<{
-          iterations: number;
-          sawChild: number;
-          sawEchild: number;
-          unexpectedErrno: number;
-        }>((resolve, reject) => {
-          worker.onmessage = (event) => resolve(event.data);
-          worker.onerror = (event) => reject(event.error ?? new Error(event.message));
-        });
-
-        worker.postMessage({
-          directory: env.root.directory,
-          parentPid: env.root.pid,
-          childPid: child.pid,
-          control,
-        });
-        while (Atomics.load(words, 0) === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 1));
-        }
-        // Let the worker actively spin on waitid(WNOHANG) before and across confirmation.
-        await new Promise((resolve) => setTimeout(resolve, 2));
+        const { worker, done } = await startSpinWaiter(env.root.directory, env.root.pid, child.pid);
         claimOutcome(child.state.signals.outcome, { kind: "exited", code: 7 });
         const confirmed = serveChildConfirmed(env.image.root, child.handle.slot, child.pid);
         expect(confirmed.autoReaped).toBe(true);
@@ -182,6 +180,36 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
         });
       }
     }
+  }, 30_000);
+
+  test("ordinary reap populates observeStart receipt strictly before confirmed=1 under concurrent spinning Worker waiter", async () => {
+    const env = makeS2a2OwnerEnv({ capacity: 16 });
+    for (let round = 0; round < 10; round++) {
+      const started = round % 2 === 0;
+      const child = spawnChildRow(env, { observeStart: true });
+      if (started) markStarted(child.state.signals.outcome);
+      const { worker, done } = await startSpinWaiter(env.root.directory, env.root.pid, child.pid);
+      claimOutcome(
+        child.state.signals.outcome,
+        started ? { kind: "exited", code: 11 } : { kind: "signaled", code: Signal.SIGKILL },
+      );
+      returnDirectoryProcess(child.handle);
+      const confirmed = serveChildConfirmed(env.image.root, child.handle.slot, child.pid);
+      expect(confirmed.autoReaped).toBe(false);
+      expect(confirmed.confirmed).toBe(true);
+
+      const result = await done;
+      worker.terminate();
+      expect(result.iterations).toBeGreaterThan(0);
+      expect(result.sawChild).toBe(1);
+      expect(result.unexpectedErrno).toBe(0);
+      expect(findDirectoryProcess(env.root, child.pid)).toBeUndefined();
+      expect(readSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(
+        started ? 0 : -ProcessErrno.CANCELED,
+      );
+      expect(releaseSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(0);
+    }
+    expect(env.image.root.spawnStartReceipts.size).toBe(0);
   }, 30_000);
 
   test("observeStart receipts survive auto-reap (0 and -ECANCELED) under 550+ burst auto-reaps, zero leak across 4,200 release-before-auto-reap spawns, and exact 4,096 backpressure cap", () => {

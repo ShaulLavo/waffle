@@ -759,7 +759,6 @@ function sealDirectorySignals(raw: BigInt64Array, pid: number): void {
 }
 export interface ConfirmDirectoryOptions {
   readonly autoReap?: boolean;
-  readonly onBeforeAutoReap?: (outcome: ProcessExit) => void;
 }
 export interface ConfirmDirectoryResult {
   readonly newlyConfirmed: boolean;
@@ -768,9 +767,9 @@ export interface ConfirmDirectoryResult {
 }
 /**
  * Confirm a safely exited process row. When `options.autoReap` is true (and the outcome is not
- * `start-failed`), skips publishing `confirmed = 1` completely, runs `onBeforeAutoReap` while the
- * row is still phase 1, releases its job pending unit, and directly retires phase 1 -> phase 3
- * so no concurrent waiter ever sees an auto-reaped child as collectible.
+ * `start-failed`), skips publishing `confirmed = 1` completely, releases its job pending unit,
+ * and directly retires phase 1 -> phase 3 so no concurrent waiter ever sees an auto-reaped
+ * child as collectible.
  */
 export function confirmDirectoryProcessWithPolicy(
   handle: DirectoryHandle,
@@ -784,7 +783,6 @@ export function confirmDirectoryProcessWithPolicy(
   const raw = row(handle.directory, handle.slot);
   sealDirectorySignals(raw, handle.pid);
   if (options?.autoReap && outcome.kind !== "start-failed" && controlLoad(state.confirmed) === 0) {
-    options.onBeforeAutoReap?.(outcome);
     const jobNewlyConfirmed = controlCasCommitted(state.jobConfirmed, 0, 0, 1);
     if (jobNewlyConfirmed) releaseJobPending(state);
     const live = packedControl(handle.pid, 1);

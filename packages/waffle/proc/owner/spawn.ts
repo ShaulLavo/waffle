@@ -1223,6 +1223,30 @@ export function buildOwnerLaunchTransport(
 }
 
 /** Turn C: recheck, claim row & arm STAMP_WITNESS, then publish. Zero owner SABs allocated. */
+function registerSpawnProcessTty(
+  image: OwnerImage,
+  parent: ReturnType<typeof directoryState>,
+  prepared: PreparedSpawn,
+): void {
+  if (prepared.processKind !== "process") return;
+  image.root.ttys.onSpawnProcess(
+    parent.processIdentity.pid,
+    prepared.pid,
+    Boolean(prepared.request.setsid),
+  );
+  if (
+    prepared.request.setsid &&
+    prepared.hostTerminalCtty &&
+    !image.root.ttys.attachSessionControllingTty(
+      prepared.hostTerminalCtty.slot,
+      prepared.hostTerminalCtty.generation,
+      prepared.pid,
+    )
+  ) {
+    throw fail(EIO, "host terminal attachment failed");
+  }
+}
+
 function commit(
   image: OwnerImage,
   prepared: PreparedSpawn,
@@ -1252,9 +1276,8 @@ function commit(
   if (prepared.observeStart) {
     reserveSpawnStartReceipt(image.root, image.handle.pid, prepared.pid);
   }
-  let reserved: ReturnType<typeof reserveDirectorySpawn>;
   try {
-    reserved = reserveDirectorySpawn(
+    const reserved = reserveDirectorySpawn(
       image.handle,
       prepared.pid,
       prepared.job,
@@ -1271,52 +1294,36 @@ function commit(
         signalInit: spawnSignalInit(prepared),
       },
     );
+    registerSpawnProcessTty(image, parent, prepared);
+    const transport = buildOwnerLaunchTransport(
+      image,
+      reserved,
+      prepared,
+      effectiveCwd,
+      bindings,
+      resources,
+    );
+    const childRow = directoryState({
+      directory: reserved.directory,
+      slot: reserved.slot,
+      pid: reserved.pid,
+    });
+    if (prepared.processKind === "thread") {
+      copyThreadSignalDispositions(childRow.signals.signalState, parent.signals.signalState);
+    }
+    const logicalPid =
+      prepared.processKind === "thread" ? parent.processIdentity.pid : reserved.pid;
+    addLogicalMember(image.root, logicalPid, reserved.slot, reserved.pid, 1, childRow);
+    if (!isOrphanedProcessGroupLive(image.root.directory, membership.sid, membership.pgid)) {
+      image.root.jobControl.nonOrphanedGroups.add(`${membership.sid}:${membership.pgid}`);
+    }
+    return { transport, stamp: reserved.stamp };
   } catch (error) {
     if (prepared.observeStart) {
       releaseSpawnStartReceipt(image.root, image.handle.pid, prepared.pid);
     }
     throw error;
   }
-  if (prepared.processKind === "process") {
-    image.root.ttys.onSpawnProcess(
-      parent.processIdentity.pid,
-      prepared.pid,
-      Boolean(prepared.request.setsid),
-    );
-    if (
-      prepared.request.setsid &&
-      prepared.hostTerminalCtty &&
-      !image.root.ttys.attachSessionControllingTty(
-        prepared.hostTerminalCtty.slot,
-        prepared.hostTerminalCtty.generation,
-        prepared.pid,
-      )
-    ) {
-      throw fail(EIO, "host terminal attachment failed");
-    }
-  }
-  const transport = buildOwnerLaunchTransport(
-    image,
-    reserved,
-    prepared,
-    effectiveCwd,
-    bindings,
-    resources,
-  );
-  const childRow = directoryState({
-    directory: reserved.directory,
-    slot: reserved.slot,
-    pid: reserved.pid,
-  });
-  if (prepared.processKind === "thread") {
-    copyThreadSignalDispositions(childRow.signals.signalState, parent.signals.signalState);
-  }
-  const logicalPid = prepared.processKind === "thread" ? parent.processIdentity.pid : reserved.pid;
-  addLogicalMember(image.root, logicalPid, reserved.slot, reserved.pid, 1, childRow);
-  if (!isOrphanedProcessGroupLive(image.root.directory, membership.sid, membership.pgid)) {
-    image.root.jobControl.nonOrphanedGroups.add(`${membership.sid}:${membership.pgid}`);
-  }
-  return { transport, stamp: reserved.stamp };
 }
 
 function snapshotRequest(
