@@ -8,13 +8,20 @@ import { rewriteInterruptsOwned } from "../interrupt/rewriter-internal.js";
 import { prepareLinkPlan } from "../link/index.js";
 import { ProcessABI } from "../proc/abi.js";
 import { controlLoad, controlStore, type ControlCells } from "../proc/control.js";
-import { outcomeWord, readOutcome, startStatus } from "../proc/outcome.js";
+import {
+  confirmDirectoryProcess,
+  directoryState,
+  findDirectoryJob,
+  reserveDirectorySpawn,
+} from "../proc/directory.js";
+import { claimOutcome, outcomeWord, readOutcome, startStatus } from "../proc/outcome.js";
 import { attachPipeEndpoint, PipeController } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { encodeJobStop, JOB_STOP_ACK_FUTEX } from "../proc/signals.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { Signal } from "../proc/types.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
+import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import type { SignalStopWorkerRequest } from "./fixtures/signal-stop-worker.ts";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js";
@@ -580,6 +587,42 @@ describe("JobStopController, sliceWorkerSleep, PipeEndpoint, ProcessABI.poll, an
     expect(new TextDecoder().decode(out.subarray(0, n))).toBe("hi");
   });
 
+  test("WorkerPipeHost.codec keeps bounded <=10ms waits for imported private-wake pipes even when its own registry shares state.wake", () => {
+    const transport = standaloneRuntimeProcess(createWorkerProcessTransport());
+    const state = workerProcessState(transport);
+    let checks = 0;
+    // WorkerPipeHost's default registry shares state.wake (directory wake word).
+    const host = new WorkerPipeHost({
+      transport,
+      checkActive: () => {
+        checks++;
+        if (checks === 2) writer.write([new TextEncoder().encode("ok")]);
+      },
+    });
+    // Inherited pipe created with its own private wake word (distinct from state.wake).
+    const privateWake = new Int32Array(new SharedArrayBuffer(4));
+    expect(privateWake.buffer).not.toBe(state.wake.buffer);
+    const foreignPipe = new PipeController({ relay: "manual", wake: privateWake });
+    const rawReader = foreignPipe.retain(state.pid, "read");
+    const writer = foreignPipe.retain(state.pid + 1, "write");
+    const token = {
+      kind: "pipe",
+      endpoint: { ...rawReader.handle(), bootstrapClaim: transport.bootstrapClaim },
+    };
+    const imported = host.codec().import(token, state.pid);
+    imported.retain();
+    cleanup.push(() => {
+      imported.drop();
+      writer.close();
+    });
+    const stream = imported.resource;
+    if (stream.kind !== "pipe") throw new Error("expected pipe stream");
+    const out = new Uint8Array(8);
+    const n = stream.read([out]);
+    expect(checks).toBeGreaterThanOrEqual(2);
+    expect(new TextDecoder().decode(out.subarray(0, n))).toBe("ok");
+  });
+
   test("ProcessABI.poll caps wait at <=10ms and wait_job(2) runs parkIfStopped and unregisters on unwind", () => {
     const supervisor = new ProcessSupervisor({
       registry: new ExecutableRegistry(),
@@ -822,24 +865,102 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
     expect(await doneOutcome).toBeDefined();
   }, 30_000);
 
+  test("real bootstrap Worker positively witnessed inside wait_job(2) runCleanupWait parks on SIGSTOP, resumes on SIGCONT, and completes after child job retirement", async () => {
+    const waiterWat = `
+      (module
+        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+        (import "runtime_proc" "wait_job" (func $wait_job (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "_start")
+          (if (call $wait_job (i32.const 2) (i32.const 2) (i32.const 300))
+            (then (call $proc_exit (i32.const 12))))
+          (if (i32.ne (i32.load (i32.const 300)) (i32.const 0))
+            (then (call $proc_exit (i32.const 13))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 0))
+            (then (call $proc_exit (i32.const 14))))
+          (call $proc_exit (i32.const 0))
+        )
+      )
+    `;
+    const module = new WebAssembly.Module(
+      rewriteInterruptsOwned(await compileWat("real-wait-job-witness.wat", waiterWat)),
+    );
+    const transport = standaloneRuntimeProcess(createWorkerProcessTransport());
+    const state = workerProcessState(transport);
+    const rootHandle = {
+      directory: transport.directory,
+      slot: transport.slot,
+      pid: transport.pid,
+    };
+    const childHandle = reserveDirectorySpawn(
+      rootHandle,
+      2,
+      2,
+      transport.pid,
+      undefined,
+      false,
+      "independent",
+      "process",
+    );
+    const childGroup = findDirectoryJob(transport.directory, 2)!;
+    expect(childGroup).toBeDefined();
+    const markerCell = new SharedArrayBuffer(4);
+    const markerView = new Int32Array(markerCell);
+
+    const { done } = launchBootstrapWorker({
+      mode: "bootstrap-entry",
+      request: {
+        module,
+        args: [],
+        env: {},
+        runtimeProcess: transport,
+        interruptible: true,
+      },
+      hostMarkerCell: markerCell,
+      watchJobCleanup: true,
+    });
+
+    // Positive witness: WorkerProcessClient.jobCleanupReady returned false inside ProcessABI.runCleanupWait!
+    await waitUntil(() => Atomics.load(markerView, 0) >= 1);
+
+    // Arm SIGSTOP + wake directory word -> runCleanupWait wakes from Atomics.wait(..., Infinity) and parks!
+    controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 9));
+    wakeDirectoryCell(state.wake);
+    await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === 9);
+    const checksWhileStopped = Atomics.load(markerView, 0);
+    wakeDirectoryCell(state.wake);
+    await Bun.sleep(25);
+    expect(Atomics.load(markerView, 0)).toBe(checksWhileStopped);
+
+    // Clear jobStop + wake -> runCleanupWait resumes and re-checks jobCleanupReady while child job is still live!
+    controlStore(state.signals.jobStop!, 0, 0);
+    wakeDirectoryCell(state.wake);
+    await waitUntil(() => Atomics.load(markerView, 0) > checksWhileStopped);
+
+    // Retire the child job -> wait_job(2) completes with exit 0!
+    const childRow = directoryState(childHandle);
+    claimOutcome(childRow.signals.outcome, { kind: "exited", code: 0 });
+    confirmDirectoryProcess(childHandle);
+    controlStore(childGroup.retirement, 0, 1);
+    wakeDirectoryCell(state.wake);
+
+    const messages = await done;
+    expect(messages.some((m) => m.type === "exit" && m.code === 0)).toBe(true);
+  }, 15_000);
+
   test("real Worker held in wait_job(2) on a live child job acknowledges SIGSTOP through WUNTRACED, resumes on SIGCONT, and completes after child exits", async () => {
     const encodeWat = (text: string) =>
       Array.from(
         new TextEncoder().encode(text),
         (b) => "\\" + b.toString(16).padStart(2, "0"),
       ).join("");
-    // Grandchild writes "R" on fd 1 and blocks on fd 0 until grandparent releases it.
+    // Grandchild blocks on fd 0 until grandparent releases it.
     const grandchildWat = `
       (module
         (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
-        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
         (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
         (memory (export "memory") 1)
-        (data (i32.const 16) "R")
         (func (export "_start")
-          (i32.store (i32.const 0) (i32.const 16))
-          (i32.store (i32.const 4) (i32.const 1))
-          (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
           (i32.store (i32.const 0) (i32.const 32))
           (i32.store (i32.const 4) (i32.const 1))
           (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
@@ -853,19 +974,18 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       env: {},
       cwd: "/",
       job: -1,
-      fds: [
-        { parent: 0, child: 0 },
-        { parent: 1, child: 1 },
-      ],
+      fds: [{ parent: 0, child: 0 }],
     });
-    // Waiter spawns grandchild in a new job, reads its job id via job_of, and blocks in wait_job(job, 2, 300)!
+    // Waiter spawns grandchild in a new job, reads its job id via job_of, writes "R" on fd 1 right before entering wait_job(job, 2, 300)!
     const waiterWat = `
       (module
+        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
         (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
         (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
         (import "runtime_proc" "job_of" (func $job_of (param i32) (result i32)))
         (import "runtime_proc" "wait_job" (func $wait_job (param i32 i32 i32) (result i32)))
         (memory (export "memory") 1)
+        (data (i32.const 16) "R")
         (data (i32.const 512) "${encodeWat(gcSpawnJson)}")
         (func (export "_start")
           (local $gc i32)
@@ -874,6 +994,9 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
           (if (i32.le_s (local.get $gc) (i32.const 0)) (then (call $proc_exit (i32.const 10))))
           (local.set $job (call $job_of (local.get $gc)))
           (if (i32.le_s (local.get $job) (i32.const 0)) (then (call $proc_exit (i32.const 11))))
+          (i32.store (i32.const 0) (i32.const 16))
+          (i32.store (i32.const 4) (i32.const 1))
+          (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
           (if (call $wait_job (local.get $job) (i32.const 2) (i32.const 300))
             (then (call $proc_exit (i32.const 12))))
           (call $proc_exit (i32.const 0))

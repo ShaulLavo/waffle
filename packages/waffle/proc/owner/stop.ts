@@ -128,17 +128,28 @@ function rowUnexited(row: DirectoryProcess): boolean {
   }
 }
 
-function pickPrimaryRow(members: readonly DirectoryProcess[]): DirectoryProcess | undefined {
-  let fallback: DirectoryProcess | undefined;
+function candidateRows(members: readonly DirectoryProcess[]): DirectoryProcess[] {
+  const leaders: DirectoryProcess[] = [];
+  const siblings: DirectoryProcess[] = [];
   for (let i = 0; i < members.length; i++) {
     const row = members[i]!;
-    if (!fallback) fallback = row;
-    if (rowUnexited(row) && row.processKind === "process") return row;
+    if (!rowUnexited(row)) continue;
+    if (row.processKind === "process") leaders.push(row);
+    else siblings.push(row);
   }
-  for (let i = 0; i < members.length; i++) {
-    if (rowUnexited(members[i]!)) return members[i]!;
-  }
-  return fallback;
+  return leaders.concat(siblings);
+}
+
+function stopCandidates(
+  root: OwnerRoot,
+  liveRows: readonly DirectoryProcess[],
+  callerImageKey?: number,
+): DirectoryProcess[] {
+  const ordered = candidateRows(liveRows);
+  if (callerImageKey === undefined) return ordered;
+  const callerRow = root.jobControl.resolveImageRow?.(callerImageKey);
+  if (!callerRow || !rowUnexited(callerRow)) return ordered;
+  return [callerRow].concat(ordered.filter((row) => row.pid !== callerRow.pid));
 }
 
 function safeWriteJobStop(row: DirectoryProcess, word: number): void {
@@ -462,6 +473,19 @@ export function cancelIncompleteCatchableStop(root: OwnerRoot, logicalPid: numbe
   root.ttys.onProcessContinued(logicalPid, new Set());
 }
 
+function publishContinueFallback(members: readonly DirectoryProcess[]): boolean {
+  const candidates = candidateRows(members);
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i]!;
+    const action = safePublishSignal(candidate, Signal.SIGCONT);
+    if (!action) continue;
+    if (action !== "handled") return false;
+    safeNotifyHandled(candidate, Signal.SIGCONT);
+    return true;
+  }
+  return false;
+}
+
 /** Deliver SIGCONT to `logicalPid`: clear pending stops, publish per-row caught SIGCONT BEFORE clearing `jobStop`, then wake & re-drive TTY waiters. */
 function deliverLogicalContinue(
   root: OwnerRoot,
@@ -492,15 +516,7 @@ function deliverLogicalContinue(
     interruptedImageKeys.add(imageKey);
     safeNotifyHandled(row, Signal.SIGCONT);
   }
-  if (!publishedToWaiter) {
-    const primary = pickPrimaryRow(members);
-    const action =
-      primary && rowUnexited(primary) ? safePublishSignal(primary, Signal.SIGCONT) : undefined;
-    if (primary && action === "handled") {
-      handled = true;
-      safeNotifyHandled(primary, Signal.SIGCONT);
-    }
-  }
+  if (!publishedToWaiter && publishContinueFallback(members)) handled = true;
 
   const store = root.jobControl;
   const existing = store.logicalStops.get(logicalPid);
@@ -541,30 +557,28 @@ export function deliverLogicalJobControlSignal(
     return { delivered: stopped, stopped, handled: false, pids };
   }
 
-  const callerRow =
-    options?.callerImageKey !== undefined
-      ? root.jobControl.resolveImageRow?.(options.callerImageKey)
-      : undefined;
-  const targetRow = callerRow && rowUnexited(callerRow) ? callerRow : pickPrimaryRow(liveRows);
-  if (!targetRow || !rowUnexited(targetRow))
-    return { delivered: false, stopped: false, handled: false, pids };
-
-  const action = safePublishSignal(targetRow, signal);
-  if (!action) return { delivered: false, stopped: false, handled: false, pids };
-  if (action === "ignore") return { delivered: true, stopped: false, handled: false, pids };
-  if (action === "blocked") return { delivered: true, stopped: false, handled: false, pids };
-  if (action === "handled") {
-    safeNotifyHandled(targetRow, signal);
-    wakeDirectory(root.directory);
-    return { delivered: true, stopped: false, handled: true, pids: [targetRow.pid] };
+  const candidates = stopCandidates(root, liveRows, options?.callerImageKey);
+  for (let i = 0; i < candidates.length; i++) {
+    const targetRow = candidates[i]!;
+    const action = safePublishSignal(targetRow, signal);
+    if (!action) continue;
+    if (action === "ignore" || action === "blocked") {
+      return { delivered: true, stopped: false, handled: false, pids };
+    }
+    if (action === "handled") {
+      safeNotifyHandled(targetRow, signal);
+      wakeDirectory(root.directory);
+      return { delivered: true, stopped: false, handled: true, pids: [targetRow.pid] };
+    }
+    const mem = safeRowMembership(targetRow);
+    if (!mem) continue;
+    const orphaned =
+      options?.isOrphaned ?? isOrphanedProcessGroupLive(root.directory, mem.sid, mem.pgid);
+    if (orphaned) return { delivered: true, stopped: false, handled: false, pids };
+    const stopped = requestLogicalStop(root, logicalPid, signal, liveRows);
+    return { delivered: stopped, stopped, handled: false, pids };
   }
-  const mem = safeRowMembership(targetRow);
-  if (!mem) return { delivered: false, stopped: false, handled: false, pids };
-  const orphaned =
-    options?.isOrphaned ?? isOrphanedProcessGroupLive(root.directory, mem.sid, mem.pgid);
-  if (orphaned) return { delivered: true, stopped: false, handled: false, pids };
-  const stopped = requestLogicalStop(root, logicalPid, signal, liveRows);
-  return { delivered: stopped, stopped, handled: false, pids };
+  return { delivered: false, stopped: false, handled: false, pids };
 }
 
 /** Guest `SIGNAL_DISPOSITION` serialized on the owner: mirrors 2-bit disposition across all live rows

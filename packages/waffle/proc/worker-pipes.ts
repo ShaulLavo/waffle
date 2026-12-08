@@ -1,6 +1,7 @@
 import { OpenDescription } from "../core/descriptors.js";
 import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import {
+  Int32ArrayConstructor,
   isInstance,
   isSharedArrayBuffer,
   sharedArrayBufferByteLength,
@@ -62,6 +63,22 @@ export interface WorkerPipeCodecOptions extends Pick<
   ttyTransport?: TtyEndpointTransport | (() => TtyEndpointTransport);
   /** Page-side rollback hook releasing an unadopted TTY transfer hold on discard. */
   onReleaseTtyTransfer?(transferId: number): void;
+  /** Directory wake word notified on job stop; imported pipes match this per endpoint. */
+  directoryWake?: Int32Array;
+}
+
+function sameWakeWord(left: Int32Array | undefined, right: Int32Array | undefined): boolean {
+  if (
+    !left ||
+    !right ||
+    !isInstance(left, Int32ArrayConstructor) ||
+    !isInstance(right, Int32ArrayConstructor)
+  )
+    return false;
+  return (
+    typedArrayBuffer(left) === typedArrayBuffer(right) &&
+    typedArrayByteOffset(left) === typedArrayByteOffset(right)
+  );
 }
 
 /** An endpoint token transfers its retained lifetime, rather than cloning a new reference on
@@ -141,7 +158,15 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
         throw new TypeError("pipe descriptor belongs to another process");
       requireBootstrapClaim(token.endpoint);
       options.onPipe?.(token.endpoint);
-      const endpoint = attachPipeEndpoint(token.endpoint, options);
+      const sharedDirectoryWake =
+        options.directoryWake !== undefined
+          ? sameWakeWord(token.endpoint.wake, options.directoryWake)
+          : options.sharedDirectoryWake === true;
+      const endpoint = attachPipeEndpoint(token.endpoint, {
+        allocateShared: options.allocateShared,
+        checkActive: options.checkActive,
+        sharedDirectoryWake,
+      });
       return new OpenDescription(endpoint, () => endpoint.close());
     },
     discard(token): void {
@@ -200,18 +225,18 @@ export type WorkerPipeHostOptions = WorkerPipeHostBaseOptions &
 export class WorkerPipeHost {
   readonly registry: PipePublicationRegistry;
   private readonly pid: number;
+  private readonly directoryWake: Int32Array;
   private readonly sharedDirectoryWake: boolean;
   constructor(private readonly options: WorkerPipeHostOptions) {
     if (options.allocateShared && !options.registry)
       throw new TypeError("tracked pipe allocation requires a supplied registry");
     const state = workerProcessState(options.transport);
     this.pid = state.pid;
+    this.directoryWake = state.wake;
     if (isInstance(options.registry, PipePublicationRegistry)) this.registry = options.registry;
     else if (options.registry) this.registry = attachPipePublicationRegistry(options.registry);
     else this.registry = new PipePublicationRegistry({ wake: state.wake });
-    this.sharedDirectoryWake =
-      typedArrayBuffer(this.registry.wake) === typedArrayBuffer(state.wake) &&
-      typedArrayByteOffset(this.registry.wake) === typedArrayByteOffset(state.wake);
+    this.sharedDirectoryWake = sameWakeWord(this.registry.wake, state.wake);
     if (!options.registry) this.registry.registerProcess(this.pid);
     else if (this.registry.isRevoked(this.pid)) throw new Error("pipe process is revoked");
   }
@@ -223,7 +248,7 @@ export class WorkerPipeHost {
       fallback,
       allocateShared: this.options.allocateShared,
       checkActive: this.options.checkActive,
-      sharedDirectoryWake: this.sharedDirectoryWake,
+      directoryWake: this.directoryWake,
       ...(ttyTransport ? { ttyTransport } : {}),
     });
   }

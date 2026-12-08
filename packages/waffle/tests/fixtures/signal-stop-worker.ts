@@ -14,6 +14,7 @@ import {
   type SharedLinkPlan,
 } from "../../link/index.js";
 import { controlLoad, controlStore } from "../../proc/control.js";
+import { WorkerProcessClient } from "../../proc/worker-client.js";
 import { createTestVfsPair } from "../vfs-test-fs.js";
 
 export type SignalStopWorkerRequest =
@@ -37,6 +38,7 @@ export type SignalStopWorkerRequest =
       readonly importedStartCell?: SharedArrayBuffer;
       readonly hostMarkerCell?: SharedArrayBuffer;
       readonly ttySlave?: { readonly slot: number; readonly generation: number };
+      readonly watchJobCleanup?: boolean;
     };
 
 interface SharedCpuLaunchRequest extends RuntimeWorkerRequest {
@@ -174,6 +176,14 @@ async function runBootstrapEntry(
   };
   const sharedMem = req.sharedMemory;
   const ttySlave = req.ttySlave;
+  const origJobCleanupReady = WorkerProcessClient.prototype.jobCleanupReady;
+  if (req.watchJobCleanup && markerCell) {
+    WorkerProcessClient.prototype.jobCleanupReady = function (callerPid, job) {
+      const ready = origJobCleanupReady.call(this, callerPid, job);
+      if (!ready) Atomics.add(markerCell, 0, 1);
+      return ready;
+    };
+  }
 
   try {
     if (req.request.linkPlan) {
@@ -234,6 +244,7 @@ async function runBootstrapEntry(
     }
     postMessage({ event: "done", messages });
   } finally {
+    WorkerProcessClient.prototype.jobCleanupReady = origJobCleanupReady;
     connection.client.port.close();
     connection.server.port.close();
   }
