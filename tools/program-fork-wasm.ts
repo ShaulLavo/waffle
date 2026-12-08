@@ -917,3 +917,410 @@ export function parseForkModule(path: string, bytes: Uint8Array): ParsedForkModu
     startFunc,
   };
 }
+
+export interface ModuleModel {
+  readonly types: readonly FunctionSignature[];
+  readonly funcTypes: readonly number[];
+  readonly tagTypes: readonly number[];
+  readonly functions: readonly DecodedFunction[];
+  readonly forkBeginIndex: number;
+  readonly mayThrow: ReadonlySet<number>;
+}
+
+function hasThrowingCallee(callees: ReadonlySet<number>, mayThrow: ReadonlySet<number>): boolean {
+  for (const callee of callees) {
+    if (mayThrow.has(callee)) return true;
+  }
+  return false;
+}
+
+function scanFunctionThrows(fn: DecodedFunction, mayThrow: Set<number>): Set<number> {
+  const callees = new Set<number>();
+  for (const instr of fn.instrs) {
+    if (
+      instr.kind === "throw" ||
+      instr.kind === "throw_ref" ||
+      instr.kind === "call_indirect" ||
+      instr.kind === "return_call_indirect"
+    ) {
+      mayThrow.add(fn.funcIndex);
+      continue;
+    }
+    if (instr.kind === "call" || instr.kind === "return_call") {
+      callees.add(instr.index!);
+    }
+  }
+  return callees;
+}
+
+export function computeMayThrow(functions: readonly DecodedFunction[]): Set<number> {
+  const mayThrow = new Set<number>();
+  const directCalls = new Map<number, Set<number>>();
+  for (const fn of functions) {
+    directCalls.set(fn.funcIndex, scanFunctionThrows(fn, mayThrow));
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [caller, callees] of directCalls) {
+      if (mayThrow.has(caller) || !hasThrowingCallee(callees, mayThrow)) continue;
+      mayThrow.add(caller);
+      changed = true;
+    }
+  }
+  return mayThrow;
+}
+
+export interface ControlFrame {
+  readonly kind: "func" | "block" | "loop" | "if" | "try_table";
+  readonly startIdx: number;
+  readonly paramCount: number;
+  readonly resultCount: number;
+  readonly branchArity: number;
+  elseIdx?: number;
+  endIdx: number;
+  branchTarget: number;
+}
+
+interface ResolvedTryClause {
+  readonly kind: TryClauseKind;
+  readonly tag?: number;
+  readonly targetFrame: ControlFrame;
+  readonly pushedCount: number;
+}
+
+interface TryTableScope {
+  readonly startIdx: number;
+  readonly endIdx: number;
+  readonly clauses: readonly ResolvedTryClause[];
+}
+
+export interface ExceptionEdge {
+  readonly from: number;
+  readonly to: number;
+  readonly targetFrame: ControlFrame;
+  readonly pushedCount: number;
+}
+
+export interface FunctionCfg {
+  readonly normalSucc: readonly (readonly number[])[];
+  readonly normalPreds: readonly (readonly number[])[];
+  readonly allSucc: readonly (readonly number[])[];
+  readonly allPreds: readonly (readonly number[])[];
+  readonly excEdges: readonly ExceptionEdge[];
+  readonly excEdgesFrom: readonly (readonly ExceptionEdge[])[];
+  readonly blockFrames: ReadonlyMap<number, ControlFrame>;
+  readonly elseFrames: ReadonlyMap<number, ControlFrame>;
+  readonly endFrames: ReadonlyMap<number, ControlFrame>;
+  readonly branchTargets: ReadonlyMap<number, readonly ControlFrame[]>;
+}
+
+function resolveControlLabel(
+  path: string,
+  fnName: string,
+  stack: readonly ControlFrame[],
+  depth: number,
+): ControlFrame {
+  const frame = stack[stack.length - 1 - depth];
+  assert.ok(frame !== undefined, `${path}: invalid branch depth ${depth} in ${fnName}`);
+  return frame;
+}
+
+function frameBranchTarget(frame: ControlFrame, endIdx: number): number {
+  if (frame.kind === "loop") return frame.startIdx + 1;
+  if (frame.kind === "func") return endIdx;
+  return endIdx + 1;
+}
+
+function clausePushedCount(
+  path: string,
+  clause: TryTableClause,
+  model: ModuleModel,
+): number {
+  if (clause.kind === "catch_all") return 0;
+  if (clause.kind === "catch_all_ref") return 1;
+  const tagTypeIdx = model.tagTypes[clause.tag!];
+  assert.ok(tagTypeIdx !== undefined, `${path}: invalid exception tag index ${clause.tag}`);
+  const sig = model.types[tagTypeIdx];
+  assert.ok(sig !== undefined, `${path}: invalid tag type index ${tagTypeIdx}`);
+  return sig.params.length + (clause.kind === "catch_ref" ? 1 : 0);
+}
+
+function canInstrThrow(instr: DecodedInstr, mayThrow: ReadonlySet<number>): boolean {
+  if (instr.kind === "throw" || instr.kind === "throw_ref" || instr.kind === "call_indirect") {
+    return true;
+  }
+  return instr.kind === "call" && mayThrow.has(instr.index!);
+}
+
+function recordExceptionEdge(
+  from: number,
+  clause: ResolvedTryClause,
+  excEdges: ExceptionEdge[],
+  excEdgesFrom: ExceptionEdge[][],
+  addAllEdge: (from: number, to: number) => void,
+): void {
+  const edge: ExceptionEdge = {
+    from,
+    to: clause.targetFrame.branchTarget,
+    targetFrame: clause.targetFrame,
+    pushedCount: clause.pushedCount,
+  };
+  excEdges.push(edge);
+  excEdgesFrom[from]!.push(edge);
+  addAllEdge(from, edge.to);
+}
+
+function emitScopeExceptionClauses(
+  index: number,
+  knownTag: number | undefined,
+  scope: TryTableScope,
+  interceptedTags: Set<number>,
+  excEdges: ExceptionEdge[],
+  excEdgesFrom: ExceptionEdge[][],
+  addAllEdge: (from: number, to: number) => void,
+): boolean {
+  for (const clause of scope.clauses) {
+    if (clause.kind === "catch_all" || clause.kind === "catch_all_ref") {
+      recordExceptionEdge(index, clause, excEdges, excEdgesFrom, addAllEdge);
+      return true;
+    }
+    const tag = clause.tag!;
+    if (knownTag !== undefined && tag !== knownTag) continue;
+    if (interceptedTags.has(tag)) continue;
+    interceptedTags.add(tag);
+    recordExceptionEdge(index, clause, excEdges, excEdgesFrom, addAllEdge);
+    if (knownTag !== undefined) return true;
+  }
+  return false;
+}
+
+function emitExceptionEdgesForInstr(
+  index: number,
+  instr: DecodedInstr,
+  activeTryScopes: readonly TryTableScope[],
+  excEdges: ExceptionEdge[],
+  excEdgesFrom: ExceptionEdge[][],
+  addAllEdge: (from: number, to: number) => void,
+): void {
+  const knownTag = instr.kind === "throw" ? instr.index : undefined;
+  const interceptedTags = new Set<number>();
+  for (let depth = activeTryScopes.length - 1; depth >= 0; depth--) {
+    const interceptedAll = emitScopeExceptionClauses(
+      index,
+      knownTag,
+      activeTryScopes[depth]!,
+      interceptedTags,
+      excEdges,
+      excEdgesFrom,
+      addAllEdge,
+    );
+    if (interceptedAll) return;
+  }
+}
+
+function connectNormalInstruction(
+  index: number,
+  last: number,
+  instr: DecodedInstr,
+  blockFrames: ReadonlyMap<number, ControlFrame>,
+  elseFrames: ReadonlyMap<number, ControlFrame>,
+  branchTargets: ReadonlyMap<number, readonly ControlFrame[]>,
+  addNormal: (from: number, to: number) => void,
+): void {
+  if (
+    instr.kind === "unreachable" ||
+    instr.kind === "return" ||
+    instr.kind === "return_call" ||
+    instr.kind === "return_call_indirect" ||
+    instr.kind === "throw" ||
+    instr.kind === "throw_ref"
+  ) {
+    return;
+  }
+  if (instr.kind === "br" || instr.kind === "br_table") {
+    for (const frame of branchTargets.get(index)!) addNormal(index, frame.branchTarget);
+    return;
+  }
+  if (instr.kind === "br_if") {
+    addNormal(index, index + 1);
+    addNormal(index, branchTargets.get(index)![0]!.branchTarget);
+    return;
+  }
+  if (instr.kind === "if") {
+    const frame = blockFrames.get(index)!;
+    addNormal(index, index + 1);
+    addNormal(index, frame.elseIdx !== undefined ? frame.elseIdx + 1 : frame.endIdx + 1);
+    return;
+  }
+  if (instr.kind === "else") {
+    addNormal(index, elseFrames.get(index)!.endIdx + 1);
+    return;
+  }
+  if (instr.kind === "end") {
+    if (index < last) addNormal(index, index + 1);
+    return;
+  }
+  addNormal(index, index + 1);
+}
+
+function openControlFrame(
+  path: string,
+  name: string,
+  index: number,
+  instr: DecodedInstr,
+  model: ModuleModel,
+  stack: ControlFrame[],
+  tryStack: TryTableScope[],
+  blockFrames: Map<number, ControlFrame>,
+): void {
+  const kind = instr.kind as "block" | "loop" | "if" | "try_table";
+  const arity = instr.blockArity!;
+  const frame: ControlFrame = {
+    kind,
+    startIdx: index,
+    paramCount: arity.params,
+    resultCount: arity.results,
+    branchArity: kind === "loop" ? arity.params : arity.results,
+    endIdx: -1,
+    branchTarget: -1,
+  };
+  if (kind === "try_table" && instr.clauses) {
+    const clauses = instr.clauses.map((clause) => ({
+      kind: clause.kind,
+      tag: clause.tag,
+      targetFrame: resolveControlLabel(path, name, stack, clause.label),
+      pushedCount: clausePushedCount(path, clause, model),
+    }));
+    tryStack.push({ startIdx: index, endIdx: -1, clauses });
+  }
+  stack.push(frame);
+  blockFrames.set(index, frame);
+}
+
+export function buildFunctionCfg(path: string, fn: DecodedFunction, model: ModuleModel): FunctionCfg {
+  const { instrs, name } = fn;
+  const last = instrs.length - 1;
+  const root: ControlFrame = {
+    kind: "func",
+    startIdx: -1,
+    paramCount: fn.paramCount,
+    resultCount: fn.resultCount,
+    branchArity: fn.resultCount,
+    endIdx: last,
+    branchTarget: last,
+  };
+  const stack: ControlFrame[] = [root];
+  const tryStack: TryTableScope[] = [];
+  const activeTriesPerInstr: (readonly TryTableScope[])[] = new Array(instrs.length);
+  const blockFrames = new Map<number, ControlFrame>();
+  const elseFrames = new Map<number, ControlFrame>();
+  const endFrames = new Map<number, ControlFrame>();
+  const branchTargets = new Map<number, ControlFrame[]>();
+
+  for (let index = 0; index < instrs.length; index++) {
+    const instr = instrs[index]!;
+    activeTriesPerInstr[index] = tryStack.slice();
+    if (
+      instr.kind === "block" ||
+      instr.kind === "loop" ||
+      instr.kind === "if" ||
+      instr.kind === "try_table"
+    ) {
+      openControlFrame(path, name, index, instr, model, stack, tryStack, blockFrames);
+      continue;
+    }
+    if (instr.kind === "else") {
+      const top = stack[stack.length - 1];
+      assert.ok(top && top.kind === "if", `${path}: unmatched else in ${name}`);
+      top.elseIdx = index;
+      elseFrames.set(index, top);
+      continue;
+    }
+    if (instr.kind === "end") {
+      const frame = stack.pop();
+      assert.ok(frame !== undefined, `${path}: unmatched end in ${name}`);
+      frame.endIdx = index;
+      frame.branchTarget = frameBranchTarget(frame, index);
+      endFrames.set(index, frame);
+      if (frame.kind === "try_table") tryStack.pop();
+      continue;
+    }
+    if (instr.kind === "br" || instr.kind === "br_if") {
+      branchTargets.set(index, [resolveControlLabel(path, name, stack, instr.index!)]);
+      continue;
+    }
+    if (instr.kind === "br_table" && instr.labels) {
+      branchTargets.set(
+        index,
+        instr.labels.map((label) => resolveControlLabel(path, name, stack, label)),
+      );
+    }
+  }
+  assert.equal(stack.length, 0, `${path}: unclosed block in ${name}`);
+
+  const normalSucc: number[][] = Array.from({ length: instrs.length }, () => []);
+  const normalPreds: number[][] = Array.from({ length: instrs.length }, () => []);
+  const allSucc: number[][] = Array.from({ length: instrs.length }, () => []);
+  const allPreds: number[][] = Array.from({ length: instrs.length }, () => []);
+  const excEdges: ExceptionEdge[] = [];
+  const excEdgesFrom: ExceptionEdge[][] = Array.from({ length: instrs.length }, () => []);
+
+  const addAllEdge = (from: number, to: number) => {
+    if (allSucc[from]!.includes(to)) return;
+    allSucc[from]!.push(to);
+    allPreds[to]!.push(from);
+  };
+  const addNormal = (from: number, to: number) => {
+    if (!normalSucc[from]!.includes(to)) {
+      normalSucc[from]!.push(to);
+      normalPreds[to]!.push(from);
+    }
+    addAllEdge(from, to);
+  };
+
+  for (let index = 0; index < instrs.length; index++) {
+    const instr = instrs[index]!;
+    connectNormalInstruction(index, last, instr, blockFrames, elseFrames, branchTargets, addNormal);
+    const activeTries = activeTriesPerInstr[index]!;
+    if (activeTries.length > 0 && canInstrThrow(instr, model.mayThrow)) {
+      emitExceptionEdgesForInstr(index, instr, activeTries, excEdges, excEdgesFrom, addAllEdge);
+    }
+  }
+  return {
+    normalSucc,
+    normalPreds,
+    allSucc,
+    allPreds,
+    excEdges,
+    excEdgesFrom,
+    blockFrames,
+    elseFrames,
+    endFrames,
+    branchTargets,
+  };
+}
+
+export function reachableNodes(
+  graph: readonly (readonly number[])[],
+  seeds: readonly number[],
+  stopAt?: ReadonlySet<number>,
+): Set<number> {
+  const visited = new Set<number>();
+  const queue: number[] = [];
+  for (const seed of seeds) {
+    if (visited.has(seed)) continue;
+    visited.add(seed);
+    queue.push(seed);
+  }
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head]!;
+    if (stopAt?.has(current)) continue;
+    for (const next of graph[current]!) {
+      if (visited.has(next)) continue;
+      visited.add(next);
+      queue.push(next);
+    }
+  }
+  return visited;
+}

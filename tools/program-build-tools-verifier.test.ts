@@ -1793,6 +1793,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
           0x0b, // end inner exit block
           0x20, 1, 0x41, 16, 0x6a, 0x24, 0, // inner epilogue: sp = $f1 + 16
           0x20, 2, 0x04, 0x40,
+          0x23, 0, 0x41, 32, 0x6b, 0x24, 0, // outer thrower lowers SP before throwing
           0x08, 0, // outer throw -> outer catch
           0x0b,
           0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0, // outer epilogue: sp = $f0 + 96
@@ -1841,6 +1842,256 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
           [3, "__waffle_fork"],
           [4, "bad_nested_inlined_omit_sp"],
         ],
+      }),
+      /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
+    );
+
+    // 30. Straight-line split fork_begin/fork_restore where a child-only allocation dominates both catch and restore:
+    //     (a) Negative: catch omits SP restore before tail-call fork_restore.
+    const straightLineSplitBody = (restoreSpInCatch: boolean) =>
+      wasmFunctionBody(
+        [[1, 0x7f]], // local 0: $fp
+        [
+          0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = sp - 16; sp = $fp
+          0x02, 0x40, // catch block
+          0x1f, 0x40, 1, 0x00, 0, 0, // try_table (catch tag=0 -> catch block)
+          0x10, 0, // call fork_begin (snapshot taken at sp = $fp!)
+          0x1a, // drop pid
+          0x23, 0, 0x41, 32, 0x6b, 0x24, 0, // child-only prologue dominating both catch and restore!
+          0x08, 0, // throw tag 0
+          0x0b, // end try_table
+          0x00,
+          0x0b, // end catch block
+        ]
+          .concat(restoreSpInCatch ? [0x20, 0, 0x24, 0] : [])
+          .concat([
+            0x12, 1, // return_call fork_restore
+          ]),
+      );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [straightLineSplitBody(false)],
+        funcNames: [[3, "bad_dominating_child_alloc"]],
+      }),
+      /calls a function with an unnormalized __stack_pointer/,
+    );
+    //     (b) Positive: clean baseline explicitly restores pre-snapshot $fp in catch.
+    assertValidAndVerify(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [straightLineSplitBody(true)],
+        funcNames: [[3, "clean_dominating_child_alloc"]],
+      }),
+      "required",
+    );
+
+    // 31. Negative: shared catch handler outside a landing site's lexical scopes writes child_sp
+    //     and reaches both landing sites while site 1 also has its own local clean catch.
+    const sharedOuterHandlerBody = wasmFunctionBody(
+      [[3, 0x7f]], // local 0: $fp, local 1: flag, local 2: child_sp
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = sp - 16; sp = $fp
+        0x02, 0x40, // shared outer catch block (outside both inner loops!)
+        0x1f, 0x40, 1, 0x00, 0, 0, // outer try_table (catch tag=0 -> shared block)
+        0x10, 0, // call fork_begin
+        0x1a,
+        0x23, 0, 0x41, 32, 0x6b, 0x22, 2, 0x24, 0, // child_sp = sp - 32
+        0x08, 0, // throw tag 0 -> shared catch block!
+        0x0b, // end outer try_table
+        0x00,
+        0x0b, // end shared catch block (outside site 1 & site 2 lexical scopes!)
+        0x20, 2, 0x24, 0, // INVALID: shared handler writes child_sp to SP!
+        0x20, 1,
+        0x04, 0x40,
+        // Site 1 inside its own lexical loop/try_table with a local clean catch:
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x10, 1, // site 1: call fork_restore
+        0x1a,
+        0x08, 0,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 0, 0x24, 0,
+        0x0c, 0,
+        0x0b,
+        0x05,
+        // Site 2: reachable from the same shared handler
+        0x12, 1, // site 2: return_call fork_restore
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [sharedOuterHandlerBody],
+        funcNames: [[3, "bad_shared_outer_handler"]],
+      }),
+      /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
+    );
+
+    // 32. Direct exception edge targeting the fork_restore instruction itself:
+    //     (a) Positive: clean frame-free direct exception entry into call fork_restore.
+    const cleanDirectExcEntry = wasmFunctionBody(
+      [],
+      [
+        0x02, 0x40, // catch block ends immediately before call fork_restore
+        0x1f, 0x40, 1, 0x00, 0, 0, // try_table (catch tag=0 -> call fork_restore!)
+        0x10, 0, // call fork_begin
+        0x1a,
+        0x08, 0, // direct throw (no SP mutation) -> lands directly on call fork_restore!
+        0x0b, // end try_table
+        0x00,
+        0x0b, // end catch block (target IS the next instruction: call fork_restore!)
+        0x10, 1, // call fork_restore
+        0x0f, // return
+      ],
+    );
+    assertValidAndVerify(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [cleanDirectExcEntry],
+        funcNames: [[3, "clean_direct_exc_entry"]],
+      }),
+      "required",
+    );
+    //     (b) Negative: dirty direct exception entry alongside a clean normal-predecessor catch arm.
+    const dirtyDirectExcEntry = wasmFunctionBody(
+      [[2, 0x7f]], // local 0: $fp, local 1: flag
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = sp - 16
+        0x02, 0x40, // outer catch block (ends immediately before call fork_restore -> direct edge!)
+        0x02, 0x40, // inner catch block (normal predecessor restoring $fp!)
+        0x1f, 0x40, 2, 0x00, 0, 0, 0x00, 1, 1, // catch tag 0 -> inner (normal), catch tag 1 -> outer (direct!)
+        0x10, 0, // call fork_begin
+        0x1a,
+        0x23, 0, 0x41, 32, 0x6b, 0x24, 0, // child allocates sp - 32!
+        0x20, 1,
+        0x04, 0x40,
+        0x08, 1, // tag 1 -> lands DIRECTLY on call fork_restore with dirty SP!
+        0x0b,
+        0x08, 0, // tag 0 -> inner catch arm (restores $fp, falls into call fork_restore!)
+        0x0b, // end try_table
+        0x00,
+        0x0b, // end inner catch block
+        0x20, 0, 0x24, 0, // clean normal predecessor restores SP = $fp
+        0x0b, // end outer catch block (direct target IS call fork_restore!)
+        0x10, 1, // call fork_restore
+        0x1a,
+        0x23, 0, 0x28, 2, 0, // reads memory through live __stack_pointer (dirty on direct edge!)
+        0x0f,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        tagCount: 2,
+        definedTypes: [1],
+        bodies: [dirtyDirectExcEntry],
+        funcNames: [[3, "bad_dirty_direct_exc_entry"]],
+      }),
+      /reads linear memory through a post-snapshot stack address/,
+    );
+
+    // 33. Catch-path offset reconstruction & const-join invalidation:
+    //     (a) Negative: catch writes valid-base constant offset ($f0 - 8) that never matched a saved frame.
+    const unreservedOffsetCatch = wasmFunctionBody(
+      [[3, 0x7f]], // local 0: $f0, local 1: $f1, local 2: landed
+      [
+        0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 0, 0x24, 0, // $f0 = sp - 96
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $f1 = sp - 112 (snapshot SP!)
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 2,
+        0x10, 3, // call __waffle_fork
+        0x45,
+        0x04, 0x40,
+        0x08, 0,
+        0x0b,
+        0x20, 0, 0x41, 0xe0, 0x00, 0x6a, 0x24, 0,
+        0x41, 0, 0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 0, 0x41, 8, 0x6b, 0x24, 0, // INVALID: $f0 - 8 = -104 (not in preFrameOffsets!)
+        0x41, 1, 0x21, 2,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, unreservedOffsetCatch],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_unreserved_offset_catch"],
+        ],
+      }),
+      /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
+    );
+    //     (b) Negative: catch writes outer frame $f0 (-96) instead of saved snapshot frame $f1 (-112) before tail restore.
+    const wrongFrameDepthTail = wasmFunctionBody(
+      [[2, 0x7f]], // local 0: $f0, local 1: $f1
+      [
+        0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 0, 0x24, 0, // $f0 = -96
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $f1 = -112 (snapshot SP!)
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x10, 0, // call fork_begin (D_snap = -112)
+        0x1a,
+        0x08, 0,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 0, 0x24, 0, // restores $f0 (-96), NOT $f1 (-112)!
+        0x12, 1, // return_call fork_restore with wrong frame depth!
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [wrongFrameDepthTail],
+        funcNames: [[3, "bad_wrong_frame_depth_tail"]],
+      }),
+      /calls a function with an unnormalized __stack_pointer/,
+    );
+    //     (c) Negative: late predecessor joins a different constant on the operand stack before i32.sub in catch.
+    const constJoinInvalidation = wasmFunctionBody(
+      [[3, 0x7f]], // local 0: $f0, local 1: $f1, local 2: flag
+      [
+        0x23, 0, 0x41, 0xe0, 0x00, 0x6b, 0x22, 0, 0x24, 0, // $f0 = -96
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 1, 0x24, 0, // $f1 = -112
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x10, 0, // call fork_begin (D_snap = -112)
+        0x1a,
+        0x08, 0,
+        0x0b,
+        0x00,
+        0x0b,
+        // Catch computes $f0 - (flag ? 16 : 32) via block result join on operand stack:
+        0x20, 0, // push $f0
+        0x20, 2,
+        0x04, 0x7f, // if (result i32)
+        0x41, 16, // first predecessor pushes constant 16 (matching -112!)
+        0x05, // else
+        0x41, 32, // late predecessor pushes constant 32 (invalidates constant!)
+        0x0b, // end if -> joined stack slot has constVal = undefined!
+        0x6b, // i32.sub ($f0 - unknown) -> PROV_POST_STACK!
+        0x24, 0, // global.set 0 -> MUST BE REJECTED!
+        0x12, 1, // return_call fork_restore
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [constJoinInvalidation],
+        funcNames: [[3, "bad_const_join_invalidation"]],
       }),
       /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
     );

@@ -1,512 +1,20 @@
 // Layer 3 fail-closed Wasm binary verifier for Waffle's opt-in C fork-to-exec profile.
 import assert from "node:assert/strict";
 import {
+  buildFunctionCfg,
+  computeMayThrow,
   forkProfileImports,
   parseForkModule,
+  reachableNodes,
+  type ControlFrame,
   type DecodedFunction,
   type DecodedInstr,
-  type FunctionSignature,
-  type TryClauseKind,
-  type TryTableClause,
+  type ExceptionEdge,
+  type FunctionCfg,
+  type ModuleModel,
 } from "./program-fork-wasm.ts";
 
 export type ForkProfileVerification = "required" | "none";
-
-interface ModuleModel {
-  readonly types: readonly FunctionSignature[];
-  readonly funcTypes: readonly number[];
-  readonly tagTypes: readonly number[];
-  readonly functions: readonly DecodedFunction[];
-  readonly forkBeginIndex: number;
-  readonly mayThrow: ReadonlySet<number>;
-}
-
-function hasThrowingCallee(callees: ReadonlySet<number>, mayThrow: ReadonlySet<number>): boolean {
-  for (const callee of callees) {
-    if (mayThrow.has(callee)) return true;
-  }
-  return false;
-}
-
-function scanFunctionThrows(fn: DecodedFunction, mayThrow: Set<number>): Set<number> {
-  const callees = new Set<number>();
-  for (const instr of fn.instrs) {
-    if (
-      instr.kind === "throw" ||
-      instr.kind === "throw_ref" ||
-      instr.kind === "call_indirect" ||
-      instr.kind === "return_call_indirect"
-    ) {
-      mayThrow.add(fn.funcIndex);
-      continue;
-    }
-    if (instr.kind === "call" || instr.kind === "return_call") {
-      callees.add(instr.index!);
-    }
-  }
-  return callees;
-}
-
-function computeMayThrow(functions: readonly DecodedFunction[]): Set<number> {
-  const mayThrow = new Set<number>();
-  const directCalls = new Map<number, Set<number>>();
-  for (const fn of functions) {
-    directCalls.set(fn.funcIndex, scanFunctionThrows(fn, mayThrow));
-  }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const [caller, callees] of directCalls) {
-      if (mayThrow.has(caller) || !hasThrowingCallee(callees, mayThrow)) continue;
-      mayThrow.add(caller);
-      changed = true;
-    }
-  }
-  return mayThrow;
-}
-
-interface ControlFrame {
-  readonly kind: "func" | "block" | "loop" | "if" | "try_table";
-  readonly startIdx: number;
-  readonly paramCount: number;
-  readonly resultCount: number;
-  readonly branchArity: number;
-  elseIdx?: number;
-  endIdx: number;
-  branchTarget: number;
-}
-
-interface ResolvedTryClause {
-  readonly kind: TryClauseKind;
-  readonly tag?: number;
-  readonly targetFrame: ControlFrame;
-  readonly pushedCount: number;
-}
-
-interface TryTableScope {
-  readonly startIdx: number;
-  readonly endIdx: number;
-  readonly clauses: readonly ResolvedTryClause[];
-}
-
-interface ExceptionEdge {
-  readonly from: number;
-  readonly to: number;
-  readonly targetFrame: ControlFrame;
-  readonly pushedCount: number;
-}
-
-interface FunctionCfg {
-  readonly normalSucc: readonly (readonly number[])[];
-  readonly normalPreds: readonly (readonly number[])[];
-  readonly allSucc: readonly (readonly number[])[];
-  readonly allPreds: readonly (readonly number[])[];
-  readonly excEdges: readonly ExceptionEdge[];
-  readonly excEdgesFrom: readonly (readonly ExceptionEdge[])[];
-  readonly blockFrames: ReadonlyMap<number, ControlFrame>;
-  readonly elseFrames: ReadonlyMap<number, ControlFrame>;
-  readonly endFrames: ReadonlyMap<number, ControlFrame>;
-  readonly branchTargets: ReadonlyMap<number, readonly ControlFrame[]>;
-}
-
-function resolveControlLabel(
-  path: string,
-  fnName: string,
-  stack: readonly ControlFrame[],
-  depth: number,
-): ControlFrame {
-  const frame = stack[stack.length - 1 - depth];
-  assert.ok(frame !== undefined, `${path}: invalid branch depth ${depth} in ${fnName}`);
-  return frame;
-}
-
-function frameBranchTarget(frame: ControlFrame, endIdx: number): number {
-  if (frame.kind === "loop") return frame.startIdx + 1;
-  if (frame.kind === "func") return endIdx;
-  return endIdx + 1;
-}
-
-function clausePushedCount(
-  path: string,
-  clause: TryTableClause,
-  model: ModuleModel,
-): number {
-  if (clause.kind === "catch_all") return 0;
-  if (clause.kind === "catch_all_ref") return 1;
-  const tagTypeIdx = model.tagTypes[clause.tag!];
-  assert.ok(tagTypeIdx !== undefined, `${path}: invalid exception tag index ${clause.tag}`);
-  const sig = model.types[tagTypeIdx];
-  assert.ok(sig !== undefined, `${path}: invalid tag type index ${tagTypeIdx}`);
-  return sig.params.length + (clause.kind === "catch_ref" ? 1 : 0);
-}
-
-function canInstrThrow(instr: DecodedInstr, mayThrow: ReadonlySet<number>): boolean {
-  if (instr.kind === "throw" || instr.kind === "throw_ref" || instr.kind === "call_indirect") {
-    return true;
-  }
-  return instr.kind === "call" && mayThrow.has(instr.index!);
-}
-
-function recordExceptionEdge(
-  from: number,
-  clause: ResolvedTryClause,
-  excEdges: ExceptionEdge[],
-  excEdgesFrom: ExceptionEdge[][],
-  addAllEdge: (from: number, to: number) => void,
-): void {
-  const edge: ExceptionEdge = {
-    from,
-    to: clause.targetFrame.branchTarget,
-    targetFrame: clause.targetFrame,
-    pushedCount: clause.pushedCount,
-  };
-  excEdges.push(edge);
-  excEdgesFrom[from]!.push(edge);
-  addAllEdge(from, edge.to);
-}
-
-function emitScopeExceptionClauses(
-  index: number,
-  knownTag: number | undefined,
-  scope: TryTableScope,
-  interceptedTags: Set<number>,
-  excEdges: ExceptionEdge[],
-  excEdgesFrom: ExceptionEdge[][],
-  addAllEdge: (from: number, to: number) => void,
-): boolean {
-  for (const clause of scope.clauses) {
-    if (clause.kind === "catch_all" || clause.kind === "catch_all_ref") {
-      recordExceptionEdge(index, clause, excEdges, excEdgesFrom, addAllEdge);
-      return true;
-    }
-    const tag = clause.tag!;
-    if (knownTag !== undefined && tag !== knownTag) continue;
-    if (interceptedTags.has(tag)) continue;
-    interceptedTags.add(tag);
-    recordExceptionEdge(index, clause, excEdges, excEdgesFrom, addAllEdge);
-    if (knownTag !== undefined) return true;
-  }
-  return false;
-}
-
-function emitExceptionEdgesForInstr(
-  index: number,
-  instr: DecodedInstr,
-  activeTryScopes: readonly TryTableScope[],
-  excEdges: ExceptionEdge[],
-  excEdgesFrom: ExceptionEdge[][],
-  addAllEdge: (from: number, to: number) => void,
-): void {
-  const knownTag = instr.kind === "throw" ? instr.index : undefined;
-  const interceptedTags = new Set<number>();
-  for (let depth = activeTryScopes.length - 1; depth >= 0; depth--) {
-    const interceptedAll = emitScopeExceptionClauses(
-      index,
-      knownTag,
-      activeTryScopes[depth]!,
-      interceptedTags,
-      excEdges,
-      excEdgesFrom,
-      addAllEdge,
-    );
-    if (interceptedAll) return;
-  }
-}
-
-function connectNormalInstruction(
-  index: number,
-  last: number,
-  instr: DecodedInstr,
-  blockFrames: ReadonlyMap<number, ControlFrame>,
-  elseFrames: ReadonlyMap<number, ControlFrame>,
-  branchTargets: ReadonlyMap<number, readonly ControlFrame[]>,
-  addNormal: (from: number, to: number) => void,
-): void {
-  if (
-    instr.kind === "unreachable" ||
-    instr.kind === "return" ||
-    instr.kind === "return_call" ||
-    instr.kind === "return_call_indirect" ||
-    instr.kind === "throw" ||
-    instr.kind === "throw_ref"
-  ) {
-    return;
-  }
-  if (instr.kind === "br" || instr.kind === "br_table") {
-    for (const frame of branchTargets.get(index)!) addNormal(index, frame.branchTarget);
-    return;
-  }
-  if (instr.kind === "br_if") {
-    addNormal(index, index + 1);
-    addNormal(index, branchTargets.get(index)![0]!.branchTarget);
-    return;
-  }
-  if (instr.kind === "if") {
-    const frame = blockFrames.get(index)!;
-    addNormal(index, index + 1);
-    addNormal(index, frame.elseIdx !== undefined ? frame.elseIdx + 1 : frame.endIdx + 1);
-    return;
-  }
-  if (instr.kind === "else") {
-    addNormal(index, elseFrames.get(index)!.endIdx + 1);
-    return;
-  }
-  if (instr.kind === "end") {
-    if (index < last) addNormal(index, index + 1);
-    return;
-  }
-  addNormal(index, index + 1);
-}
-
-function openControlFrame(
-  path: string,
-  name: string,
-  index: number,
-  instr: DecodedInstr,
-  model: ModuleModel,
-  stack: ControlFrame[],
-  tryStack: TryTableScope[],
-  blockFrames: Map<number, ControlFrame>,
-): void {
-  const kind = instr.kind as "block" | "loop" | "if" | "try_table";
-  const arity = instr.blockArity!;
-  const frame: ControlFrame = {
-    kind,
-    startIdx: index,
-    paramCount: arity.params,
-    resultCount: arity.results,
-    branchArity: kind === "loop" ? arity.params : arity.results,
-    endIdx: -1,
-    branchTarget: -1,
-  };
-  if (kind === "try_table" && instr.clauses) {
-    const clauses = instr.clauses.map((clause) => ({
-      kind: clause.kind,
-      tag: clause.tag,
-      targetFrame: resolveControlLabel(path, name, stack, clause.label),
-      pushedCount: clausePushedCount(path, clause, model),
-    }));
-    tryStack.push({ startIdx: index, endIdx: -1, clauses });
-  }
-  stack.push(frame);
-  blockFrames.set(index, frame);
-}
-
-function buildFunctionCfg(path: string, fn: DecodedFunction, model: ModuleModel): FunctionCfg {
-  const { instrs, name } = fn;
-  const last = instrs.length - 1;
-  const root: ControlFrame = {
-    kind: "func",
-    startIdx: -1,
-    paramCount: fn.paramCount,
-    resultCount: fn.resultCount,
-    branchArity: fn.resultCount,
-    endIdx: last,
-    branchTarget: last,
-  };
-  const stack: ControlFrame[] = [root];
-  const tryStack: TryTableScope[] = [];
-  const activeTriesPerInstr: (readonly TryTableScope[])[] = new Array(instrs.length);
-  const blockFrames = new Map<number, ControlFrame>();
-  const elseFrames = new Map<number, ControlFrame>();
-  const endFrames = new Map<number, ControlFrame>();
-  const branchTargets = new Map<number, ControlFrame[]>();
-
-  for (let index = 0; index < instrs.length; index++) {
-    const instr = instrs[index]!;
-    activeTriesPerInstr[index] = tryStack.slice();
-    if (
-      instr.kind === "block" ||
-      instr.kind === "loop" ||
-      instr.kind === "if" ||
-      instr.kind === "try_table"
-    ) {
-      openControlFrame(path, name, index, instr, model, stack, tryStack, blockFrames);
-      continue;
-    }
-    if (instr.kind === "else") {
-      const top = stack[stack.length - 1];
-      assert.ok(top && top.kind === "if", `${path}: unmatched else in ${name}`);
-      top.elseIdx = index;
-      elseFrames.set(index, top);
-      continue;
-    }
-    if (instr.kind === "end") {
-      const frame = stack.pop();
-      assert.ok(frame !== undefined, `${path}: unmatched end in ${name}`);
-      frame.endIdx = index;
-      frame.branchTarget = frameBranchTarget(frame, index);
-      endFrames.set(index, frame);
-      if (frame.kind === "try_table") tryStack.pop();
-      continue;
-    }
-    if (instr.kind === "br" || instr.kind === "br_if") {
-      branchTargets.set(index, [resolveControlLabel(path, name, stack, instr.index!)]);
-      continue;
-    }
-    if (instr.kind === "br_table" && instr.labels) {
-      branchTargets.set(
-        index,
-        instr.labels.map((label) => resolveControlLabel(path, name, stack, label)),
-      );
-    }
-  }
-  assert.equal(stack.length, 0, `${path}: unclosed block in ${name}`);
-
-  const normalSucc: number[][] = Array.from({ length: instrs.length }, () => []);
-  const normalPreds: number[][] = Array.from({ length: instrs.length }, () => []);
-  const allSucc: number[][] = Array.from({ length: instrs.length }, () => []);
-  const allPreds: number[][] = Array.from({ length: instrs.length }, () => []);
-  const excEdges: ExceptionEdge[] = [];
-  const excEdgesFrom: ExceptionEdge[][] = Array.from({ length: instrs.length }, () => []);
-
-  const addAllEdge = (from: number, to: number) => {
-    if (allSucc[from]!.includes(to)) return;
-    allSucc[from]!.push(to);
-    allPreds[to]!.push(from);
-  };
-  const addNormal = (from: number, to: number) => {
-    if (!normalSucc[from]!.includes(to)) {
-      normalSucc[from]!.push(to);
-      normalPreds[to]!.push(from);
-    }
-    addAllEdge(from, to);
-  };
-
-  for (let index = 0; index < instrs.length; index++) {
-    const instr = instrs[index]!;
-    connectNormalInstruction(index, last, instr, blockFrames, elseFrames, branchTargets, addNormal);
-    const activeTries = activeTriesPerInstr[index]!;
-    if (activeTries.length > 0 && canInstrThrow(instr, model.mayThrow)) {
-      emitExceptionEdgesForInstr(index, instr, activeTries, excEdges, excEdgesFrom, addAllEdge);
-    }
-  }
-  return {
-    normalSucc,
-    normalPreds,
-    allSucc,
-    allPreds,
-    excEdges,
-    excEdgesFrom,
-    blockFrames,
-    elseFrames,
-    endFrames,
-    branchTargets,
-  };
-}
-
-function reachableNodes(
-  graph: readonly (readonly number[])[],
-  seeds: readonly number[],
-  stopAt?: ReadonlySet<number>,
-): Set<number> {
-  const visited = new Set<number>();
-  const queue: number[] = [];
-  for (const seed of seeds) {
-    if (visited.has(seed)) continue;
-    visited.add(seed);
-    queue.push(seed);
-  }
-  for (let head = 0; head < queue.length; head++) {
-    const current = queue[head]!;
-    if (stopAt?.has(current)) continue;
-    for (const next of graph[current]!) {
-      if (visited.has(next)) continue;
-      visited.add(next);
-      queue.push(next);
-    }
-  }
-  return visited;
-}
-
-function computeReversePostorder(
-  succ: readonly (readonly number[])[],
-  nodeCount: number,
-): { readonly order: number[]; readonly rpoIndex: Int32Array } {
-  const visited = new Uint8Array(nodeCount);
-  const postorder: number[] = [];
-  const stackNode: number[] = [0];
-  const stackChild: number[] = [0];
-  visited[0] = 1;
-  while (stackNode.length > 0) {
-    const top = stackNode.length - 1;
-    const node = stackNode[top]!;
-    const childIdx = stackChild[top]!;
-    const children = succ[node]!;
-    if (childIdx < children.length) {
-      stackChild[top] = childIdx + 1;
-      const next = children[childIdx]!;
-      if (visited[next]) continue;
-      visited[next] = 1;
-      stackNode.push(next);
-      stackChild.push(0);
-      continue;
-    }
-    stackNode.pop();
-    stackChild.pop();
-    postorder.push(node);
-  }
-  const order = postorder.toReversed();
-  const rpoIndex = new Int32Array(nodeCount).fill(-1);
-  for (let idx = 0; idx < order.length; idx++) rpoIndex[order[idx]!] = idx;
-  return { order, rpoIndex };
-}
-
-function intersectDominators(
-  idom: Int32Array,
-  rpoIndex: Int32Array,
-  left: number,
-  right: number,
-): number {
-  let finger1 = left;
-  let finger2 = right;
-  while (finger1 !== finger2) {
-    while (rpoIndex[finger1]! > rpoIndex[finger2]!) finger1 = idom[finger1]!;
-    while (rpoIndex[finger2]! > rpoIndex[finger1]!) finger2 = idom[finger2]!;
-  }
-  return finger1;
-}
-
-function computeNodeIdom(
-  preds: readonly number[],
-  idom: Int32Array,
-  rpoIndex: Int32Array,
-): number {
-  let nextIdom = -1;
-  for (const pred of preds) {
-    if (idom[pred] === -1) continue;
-    nextIdom = nextIdom === -1 ? pred : intersectDominators(idom, rpoIndex, pred, nextIdom);
-  }
-  return nextIdom;
-}
-
-function computeImmediateDominators(cfg: FunctionCfg, nodeCount: number): Int32Array {
-  const { order, rpoIndex } = computeReversePostorder(cfg.allSucc, nodeCount);
-  const idom = new Int32Array(nodeCount).fill(-1);
-  idom[0] = 0;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (let idx = 1; idx < order.length; idx++) {
-      const node = order[idx]!;
-      const nextIdom = computeNodeIdom(cfg.allPreds[node]!, idom, rpoIndex);
-      if (nextIdom === -1 || idom[node] === nextIdom) continue;
-      idom[node] = nextIdom;
-      changed = true;
-    }
-  }
-  return idom;
-}
-
-function dominates(idom: Int32Array, dominator: number, node: number): boolean {
-  let cursor = node;
-  while (cursor !== -1) {
-    if (cursor === dominator) return true;
-    if (cursor === 0) return false;
-    cursor = idom[cursor]!;
-  }
-  return false;
-}
 
 function isCallInstr(instr: DecodedInstr): boolean {
   return (
@@ -589,24 +97,36 @@ function verifyFrameFreeLandingHelper(
   }
 }
 
-// Abstract provenance lattice for EH landing caller verification:
+// Abstract provenance lattice for snapshot-relative EH landing verification:
 //   0 = Bottom (unreached)
-//   1 = Safe (non-stack / pre-snapshot in-frame / constants / loads / call returns)
-//   2 = PreSp (non-dominating pre-snapshot SP)
-//   3 = PostStack (TOP: post-snapshot stack allocation or value derived from one)
-//   >= 10 = PreFrame(defIdx) = 10 + defIdx (proven dominating pre-snapshot frame base)
+//   1 = Safe (non-stack scalar / heap / call return)
+//   2 = DynPre (pre-snapshot stack address with unknown offset)
+//   3 = PostStack (TOP: post-snapshot child frame or clobbered/unnormalized SP)
+//   [500_000_000 .. 1_500_000_000] = Offset(d) = PROV_OFFSET_ZERO + d (exact offset from entry SP)
 const PROV_BOTTOM = 0;
 const PROV_SAFE = 1;
-const PROV_PRE_SP = 2;
+const PROV_DYN_PRE = 2;
 const PROV_POST_STACK = 3;
-const PROV_PRE_FRAME_BASE = 10;
+const PROV_OFFSET_MIN = 500_000_000;
+const PROV_OFFSET_ZERO = 1_000_000_000;
+const PROV_OFFSET_MAX = 1_500_000_000;
 
-function isPreFrame(value: number): boolean {
-  return value >= PROV_PRE_FRAME_BASE;
+function isOffsetProv(value: number): boolean {
+  return value >= PROV_OFFSET_MIN && value <= PROV_OFFSET_MAX;
+}
+
+function offsetFromProv(value: number): number {
+  return value - PROV_OFFSET_ZERO;
+}
+
+function provFromOffset(offset: number): number {
+  const encoded = PROV_OFFSET_ZERO + offset;
+  if (encoded < PROV_OFFSET_MIN || encoded > PROV_OFFSET_MAX) return PROV_DYN_PRE;
+  return encoded;
 }
 
 function isStackBase(value: number): boolean {
-  return value === PROV_PRE_SP || value >= PROV_PRE_FRAME_BASE;
+  return value === PROV_DYN_PRE || isOffsetProv(value);
 }
 
 function joinProv(left: number, right: number): number {
@@ -614,11 +134,13 @@ function joinProv(left: number, right: number): number {
   if (right === PROV_BOTTOM) return left;
   if (left === right) return left;
   if (left === PROV_POST_STACK || right === PROV_POST_STACK) return PROV_POST_STACK;
+  if (isStackBase(left) || isStackBase(right)) return PROV_DYN_PRE;
   return PROV_SAFE;
 }
 
 interface AbstractState {
   readonly locals: number[];
+  readonly localConsts: (number | undefined)[];
   readonly stack: number[];
   readonly consts: (number | undefined)[];
   sp: number;
@@ -627,6 +149,7 @@ interface AbstractState {
 function cloneState(state: AbstractState): AbstractState {
   return {
     locals: state.locals.slice(),
+    localConsts: state.localConsts.slice(),
     stack: state.stack.slice(),
     consts: state.consts.slice(),
     sp: state.sp,
@@ -661,6 +184,13 @@ function mergeIntoState(
       existing.locals[index] = joined;
       changed = true;
     }
+    if (
+      existing.localConsts[index] !== undefined &&
+      existing.localConsts[index] !== incoming.localConsts[index]
+    ) {
+      existing.localConsts[index] = undefined;
+      changed = true;
+    }
   }
   const depth = Math.min(existing.stack.length, incoming.stack.length);
   for (let index = 0; index < depth; index++) {
@@ -669,8 +199,9 @@ function mergeIntoState(
       existing.stack[index] = joined;
       changed = true;
     }
-    if (existing.consts[index] !== incoming.consts[index]) {
+    if (existing.consts[index] !== undefined && existing.consts[index] !== incoming.consts[index]) {
       existing.consts[index] = undefined;
+      changed = true;
     }
   }
   if (changed && !inQueue[target]) {
@@ -679,19 +210,20 @@ function mergeIntoState(
   }
 }
 
+type AnalysisMode = "pre" | "child" | "catch" | "restored";
+
 interface AnalysisContext {
   readonly path: string;
   readonly fn: DecodedFunction;
   readonly cfg: FunctionCfg;
   readonly model: ModuleModel;
-  readonly idom: Int32Array;
   readonly stackPointerGlobal: number;
   readonly site: number;
-  readonly catchTargets: readonly number[];
-  readonly catchPath: ReadonlySet<number>;
-  readonly childRegion: ReadonlySet<number>;
-  readonly postSnapshot: ReadonlySet<number>;
-  readonly phase: "A" | "B";
+  readonly mode: AnalysisMode;
+  readonly snapOffset: number;
+  readonly expectedOffset: number;
+  readonly preFrameOffsets: Set<number>;
+  readonly restoredFrameOffsets: Set<number>;
   readonly frameEntryHeight: Map<ControlFrame, number>;
 }
 
@@ -717,7 +249,7 @@ function pushSafeMany(state: AbstractState, count: number): void {
 }
 
 function checkNoPostStack(ctx: AnalysisContext, values: readonly number[], reason: string): void {
-  if (ctx.phase !== "B") return;
+  if (ctx.mode !== "restored") return;
   for (const value of values) {
     assert.notEqual(
       value,
@@ -739,12 +271,13 @@ function branchStateForFrame(
     arity > 0 ? state.consts.slice(Math.max(0, state.consts.length - arity)) : [];
   const nextStack = state.stack.slice(0, baseHeight).concat(carried);
   const nextConsts = state.consts.slice(0, baseHeight).concat(carriedConsts);
-  return { locals: state.locals.slice(), stack: nextStack, consts: nextConsts, sp: state.sp };
-}
-
-function dominatesLanding(ctx: AnalysisContext, dominator: number): boolean {
-  if (!dominates(ctx.idom, dominator, ctx.site)) return false;
-  return ctx.catchTargets.every((target) => dominates(ctx.idom, dominator, target));
+  return {
+    locals: state.locals.slice(),
+    localConsts: state.localConsts.slice(),
+    stack: nextStack,
+    consts: nextConsts,
+    sp: state.sp,
+  };
 }
 
 function exceptionStateForEdge(
@@ -763,62 +296,83 @@ function exceptionStateForEdge(
   const calleeMayClobberSp =
     ctx.stackPointerGlobal >= 0 &&
     (srcInstr.kind === "call" || srcInstr.kind === "call_indirect");
-  const nextSp = calleeMayClobberSp ? PROV_POST_STACK : state.sp;
-  return { locals: state.locals.slice(), stack: nextStack, consts: nextConsts, sp: nextSp };
+  let nextSp = state.sp;
+  if (calleeMayClobberSp) {
+    nextSp = ctx.mode === "pre" ? PROV_DYN_PRE : PROV_POST_STACK;
+  }
+  return {
+    locals: state.locals.slice(),
+    localConsts: state.localConsts.slice(),
+    stack: nextStack,
+    consts: nextConsts,
+    sp: nextSp,
+  };
+}
+
+function evalOffsetArithmetic(
+  ctx: AnalysisContext,
+  isSub: boolean,
+  baseOffset: number,
+  constOperand: number,
+): number {
+  const next = isSub ? baseOffset - constOperand : baseOffset + constOperand;
+  if ((ctx.mode === "child" || ctx.mode === "catch") && next < ctx.snapOffset) {
+    return PROV_POST_STACK;
+  }
+  return provFromOffset(next);
 }
 
 function evalStackArithmetic(
   ctx: AnalysisContext,
-  index: number,
   isSub: boolean,
   lhs: { readonly prov: number; readonly constVal?: number },
   rhs: { readonly prov: number; readonly constVal?: number },
 ): number {
   if (lhs.prov === PROV_POST_STACK || rhs.prov === PROV_POST_STACK) return PROV_POST_STACK;
-  const isAllocation =
-    (isSub && isStackBase(lhs.prov)) ||
-    (!isSub && isStackBase(lhs.prov) && rhs.constVal !== undefined && rhs.constVal < 0) ||
-    (!isSub && isStackBase(rhs.prov) && lhs.constVal !== undefined && lhs.constVal < 0);
-  if (!isAllocation) return PROV_SAFE;
-  if (ctx.phase === "B") return PROV_SAFE;
-  const isConstOffsetFromPreFrame =
-    (isSub && isPreFrame(lhs.prov) && rhs.constVal !== undefined && rhs.constVal >= 0) ||
-    (!isSub && isPreFrame(lhs.prov) && rhs.constVal !== undefined && rhs.constVal < 0) ||
-    (!isSub && isPreFrame(rhs.prov) && lhs.constVal !== undefined && lhs.constVal < 0);
-  if (
-    !ctx.childRegion.has(index) &&
-    isConstOffsetFromPreFrame &&
-    dominates(ctx.idom, index, ctx.site)
-  ) {
-    return PROV_PRE_FRAME_BASE + index;
+  if (isOffsetProv(lhs.prov) && rhs.constVal !== undefined) {
+    return evalOffsetArithmetic(ctx, isSub, offsetFromProv(lhs.prov), rhs.constVal);
   }
-  if (ctx.postSnapshot.has(index)) return PROV_POST_STACK;
-  return dominatesLanding(ctx, index) ? PROV_PRE_FRAME_BASE + index : PROV_PRE_SP;
+  if (!isSub && isOffsetProv(rhs.prov) && lhs.constVal !== undefined) {
+    return evalOffsetArithmetic(ctx, false, offsetFromProv(rhs.prov), lhs.constVal);
+  }
+  if (isSub && isStackBase(lhs.prov)) {
+    return ctx.mode === "child" || ctx.mode === "catch" ? PROV_POST_STACK : PROV_DYN_PRE;
+  }
+  if (!isSub && (isStackBase(lhs.prov) || isStackBase(rhs.prov))) {
+    return ctx.mode === "pre" ? PROV_DYN_PRE : PROV_SAFE;
+  }
+  return PROV_SAFE;
+}
+
+function isValidPreFrameWrite(
+  prov: number,
+  minOffset: number,
+  preFrameOffsets: ReadonlySet<number>,
+): boolean {
+  if (!isOffsetProv(prov)) return false;
+  const offset = offsetFromProv(prov);
+  return offset >= minOffset && preFrameOffsets.has(offset);
 }
 
 function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractState): void {
   const { prov } = popValue(state);
   const instr = ctx.fn.instrs[index]!;
   if (instr.index !== ctx.stackPointerGlobal) return;
-  if (ctx.phase === "B") {
-    assert.notEqual(
-      prov,
-      PROV_POST_STACK,
-      `${ctx.path}: fork landing continuation in ${ctx.fn.name} writes post-snapshot stack address to __stack_pointer`,
-    );
-    state.sp = isPreFrame(prov) ? prov : PROV_PRE_SP;
+  if (ctx.mode === "pre") {
+    if (isOffsetProv(prov)) ctx.preFrameOffsets.add(offsetFromProv(prov));
+    state.sp = prov;
     return;
   }
-  if (ctx.catchPath.has(index)) {
+  if (ctx.mode === "catch") {
     assert.ok(
-      isPreFrame(prov),
+      isValidPreFrameWrite(prov, ctx.snapOffset, ctx.preFrameOffsets),
       `${ctx.path}: fork landing path in ${ctx.fn.name} writes non-pre-snapshot value to __stack_pointer before fork_restore`,
     );
     state.sp = prov;
     return;
   }
-  if (ctx.childRegion.has(index)) {
-    if (isPreFrame(prov)) {
+  if (ctx.mode === "child") {
+    if (isOffsetProv(prov) && offsetFromProv(prov) >= ctx.snapOffset) {
       state.sp = prov;
       return;
     }
@@ -826,18 +380,31 @@ function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractSta
     const prev = index > 0 ? ctx.fn.instrs[index - 1] : undefined;
     if (prev && (prev.kind === "local_get" || prev.kind === "local_tee")) {
       state.locals[prev.index!] = PROV_POST_STACK;
+      state.localConsts[prev.index!] = undefined;
     }
     return;
   }
-  if (prov === PROV_POST_STACK) {
-    state.sp = PROV_POST_STACK;
+  assert.notEqual(
+    prov,
+    PROV_POST_STACK,
+    `${ctx.path}: fork landing continuation in ${ctx.fn.name} writes post-snapshot stack address to __stack_pointer`,
+  );
+  if (state.sp === PROV_POST_STACK) {
+    if (isOffsetProv(prov) && ctx.restoredFrameOffsets.has(offsetFromProv(prov))) {
+      state.sp = prov;
+    }
     return;
   }
-  state.sp = isPreFrame(prov) ? prov : PROV_PRE_SP;
+  if (isOffsetProv(prov)) {
+    ctx.restoredFrameOffsets.add(offsetFromProv(prov));
+    state.sp = prov;
+    return;
+  }
+  state.sp = PROV_DYN_PRE;
 }
 
 function checkSpNormalized(ctx: AnalysisContext, state: AbstractState, reason: string): void {
-  if (ctx.phase !== "B" || ctx.stackPointerGlobal < 0) return;
+  if (ctx.mode !== "restored" || ctx.stackPointerGlobal < 0) return;
   assert.notEqual(
     state.sp,
     PROV_POST_STACK,
@@ -888,33 +455,28 @@ function applyNonControlEffect(ctx: AnalysisContext, index: number, state: Abstr
   const instr = ctx.fn.instrs[index]!;
   if (handleCallOrMem(ctx, index, state)) return;
   if (instr.kind === "local_get") {
-    pushValue(state, state.locals[instr.index!] ?? PROV_SAFE);
+    pushValue(
+      state,
+      state.locals[instr.index!] ?? PROV_SAFE,
+      state.localConsts[instr.index!],
+    );
     return;
   }
   if (instr.kind === "local_set") {
-    state.locals[instr.index!] = popValue(state).prov;
+    const value = popValue(state);
+    state.locals[instr.index!] = value.prov;
+    state.localConsts[instr.index!] = value.constVal;
     return;
   }
   if (instr.kind === "local_tee") {
     const value = popValue(state);
     state.locals[instr.index!] = value.prov;
+    state.localConsts[instr.index!] = value.constVal;
     pushValue(state, value.prov, value.constVal);
     return;
   }
   if (instr.kind === "global_get") {
-    if (instr.index !== ctx.stackPointerGlobal) {
-      pushValue(state, PROV_SAFE);
-      return;
-    }
-    if (ctx.phase === "B") {
-      pushValue(state, state.sp);
-      return;
-    }
-    if (ctx.postSnapshot.has(index) || state.sp === PROV_POST_STACK) {
-      pushValue(state, state.sp);
-      return;
-    }
-    pushValue(state, dominatesLanding(ctx, index) ? PROV_PRE_FRAME_BASE + index : PROV_PRE_SP);
+    pushValue(state, instr.index === ctx.stackPointerGlobal ? state.sp : PROV_SAFE);
     return;
   }
   if (instr.kind === "global_set") {
@@ -928,7 +490,7 @@ function applyNonControlEffect(ctx: AnalysisContext, index: number, state: Abstr
   if (instr.kind === "i32_add" || instr.kind === "i32_sub") {
     const rhs = popValue(state);
     const lhs = popValue(state);
-    pushValue(state, evalStackArithmetic(ctx, index, instr.kind === "i32_sub", lhs, rhs));
+    pushValue(state, evalStackArithmetic(ctx, instr.kind === "i32_sub", lhs, rhs));
     return;
   }
   if (instr.kind === "select") {
@@ -951,6 +513,18 @@ function applyNonControlEffect(ctx: AnalysisContext, index: number, state: Abstr
   }
 }
 
+function mergeFiltered(
+  states: (AbstractState | undefined)[],
+  target: number,
+  incoming: AbstractState,
+  queue: number[],
+  inQueue: Uint8Array,
+  allowed?: ReadonlySet<number>,
+): void {
+  if (allowed && !allowed.has(target)) return;
+  mergeIntoState(states, target, incoming, queue, inQueue);
+}
+
 function propagateControlSuccessors(
   ctx: AnalysisContext,
   index: number,
@@ -958,6 +532,7 @@ function propagateControlSuccessors(
   states: (AbstractState | undefined)[],
   queue: number[],
   inQueue: Uint8Array,
+  allowed?: ReadonlySet<number>,
 ): void {
   const instr = ctx.fn.instrs[index]!;
   if (
@@ -970,7 +545,7 @@ function propagateControlSuccessors(
     if (instr.kind === "if") popValue(state);
     ctx.frameEntryHeight.set(frame, Math.max(0, state.stack.length - frame.paramCount));
     for (const next of ctx.cfg.normalSucc[index]!) {
-      mergeIntoState(states, next, state, queue, inQueue);
+      mergeFiltered(states, next, state, queue, inQueue, allowed);
     }
     return;
   }
@@ -979,7 +554,7 @@ function propagateControlSuccessors(
     const nextState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
     const exitTarget = frame.endIdx + 1;
     if (exitTarget < ctx.fn.instrs.length) {
-      mergeIntoState(states, exitTarget, nextState, queue, inQueue);
+      mergeFiltered(states, exitTarget, nextState, queue, inQueue, allowed);
     }
     return;
   }
@@ -987,7 +562,7 @@ function propagateControlSuccessors(
     if (instr.kind === "br_table") popValue(state);
     for (const frame of ctx.cfg.branchTargets.get(index)!) {
       const targetState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
-      mergeIntoState(states, frame.branchTarget, targetState, queue, inQueue);
+      mergeFiltered(states, frame.branchTarget, targetState, queue, inQueue, allowed);
     }
     return;
   }
@@ -995,8 +570,8 @@ function propagateControlSuccessors(
     popValue(state);
     const frame = ctx.cfg.branchTargets.get(index)![0]!;
     const targetState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
-    mergeIntoState(states, frame.branchTarget, targetState, queue, inQueue);
-    mergeIntoState(states, index + 1, state, queue, inQueue);
+    mergeFiltered(states, frame.branchTarget, targetState, queue, inQueue, allowed);
+    mergeFiltered(states, index + 1, state, queue, inQueue, allowed);
     return;
   }
   if (instr.kind === "throw" || instr.kind === "throw_ref") {
@@ -1018,7 +593,7 @@ function propagateControlSuccessors(
     return;
   }
   for (const next of ctx.cfg.normalSucc[index]!) {
-    mergeIntoState(states, next, state, queue, inQueue);
+    mergeFiltered(states, next, state, queue, inQueue, allowed);
   }
 }
 
@@ -1029,11 +604,12 @@ function propagateExceptionEdges(
   states: (AbstractState | undefined)[],
   queue: number[],
   inQueue: Uint8Array,
+  allowed?: ReadonlySet<number>,
 ): void {
   const srcInstr = ctx.fn.instrs[index]!;
   for (const edge of ctx.cfg.excEdgesFrom[index]!) {
     const excState = exceptionStateForEdge(ctx, srcInstr, preState, edge);
-    mergeIntoState(states, edge.to, excState, queue, inQueue);
+    mergeFiltered(states, edge.to, excState, queue, inQueue, allowed);
   }
 }
 
@@ -1041,7 +617,7 @@ function runAbstractWorklist(
   ctx: AnalysisContext,
   seedNode: number,
   seedState: AbstractState,
-  includeExceptions: boolean,
+  stopAtNode?: number,
 ): (AbstractState | undefined)[] {
   const count = ctx.fn.instrs.length;
   const states: (AbstractState | undefined)[] = new Array(count);
@@ -1052,10 +628,9 @@ function runAbstractWorklist(
   for (let head = 0; head < queue.length; head++) {
     const index = queue[head]!;
     inQueue[index] = 0;
+    if (index === stopAtNode) continue;
     const preState = states[index]!;
-    if (includeExceptions) {
-      propagateExceptionEdges(ctx, index, preState, states, queue, inQueue);
-    }
+    propagateExceptionEdges(ctx, index, preState, states, queue, inQueue);
     const postState = cloneState(preState);
     applyNonControlEffect(ctx, index, postState);
     propagateControlSuccessors(ctx, index, postState, states, queue, inQueue);
@@ -1063,170 +638,277 @@ function runAbstractWorklist(
   return states;
 }
 
-function dominatesAll(
-  idom: Int32Array,
-  dominator: number,
-  site: number,
-  catchTargets: readonly number[],
+function didPopSnapshotFrame(
+  ctx: AnalysisContext,
+  index: number,
+  postState: AbstractState,
 ): boolean {
-  if (!dominates(idom, dominator, site)) return false;
-  return catchTargets.every((target) => dominates(idom, dominator, target));
+  const instr = ctx.fn.instrs[index]!;
+  if (instr.kind !== "global_set" || instr.index !== ctx.stackPointerGlobal) return false;
+  return isOffsetProv(postState.sp) && offsetFromProv(postState.sp) > ctx.snapOffset;
 }
 
-function enclosingScopesForSite(cfg: FunctionCfg, site: number): readonly ControlFrame[] {
-  const scopes: ControlFrame[] = [];
-  for (const frame of cfg.blockFrames.values()) {
-    if (frame.kind !== "try_table" && frame.kind !== "loop") continue;
-    if (frame.startIdx < site && site < frame.endIdx) scopes.push(frame);
+function stepChildNode(
+  ctxChild: AnalysisContext,
+  index: number,
+  preState: AbstractState,
+  childStates: (AbstractState | undefined)[],
+  childQueue: number[],
+  childInQueue: Uint8Array,
+  catchStates: (AbstractState | undefined)[],
+  catchQueue: number[],
+  catchInQueue: Uint8Array,
+  canReachSite: ReadonlySet<number>,
+  stopOnFramePop: boolean,
+): void {
+  propagateExceptionEdges(ctxChild, index, preState, childStates, childQueue, childInQueue);
+  propagateExceptionEdges(
+    ctxChild,
+    index,
+    preState,
+    catchStates,
+    catchQueue,
+    catchInQueue,
+    canReachSite,
+  );
+  const postState = cloneState(preState);
+  applyNonControlEffect(ctxChild, index, postState);
+  if (stopOnFramePop && didPopSnapshotFrame(ctxChild, index, postState)) return;
+  propagateControlSuccessors(ctxChild, index, postState, childStates, childQueue, childInQueue);
+}
+
+function stepCatchNode(
+  ctxCatch: AnalysisContext,
+  index: number,
+  preState: AbstractState,
+  childStates: (AbstractState | undefined)[],
+  childQueue: number[],
+  childInQueue: Uint8Array,
+  catchStates: (AbstractState | undefined)[],
+  catchQueue: number[],
+  catchInQueue: Uint8Array,
+  canReachSite: ReadonlySet<number>,
+): void {
+  propagateExceptionEdges(ctxCatch, index, preState, childStates, childQueue, childInQueue);
+  propagateExceptionEdges(
+    ctxCatch,
+    index,
+    preState,
+    catchStates,
+    catchQueue,
+    catchInQueue,
+    canReachSite,
+  );
+  const postState = cloneState(preState);
+  applyNonControlEffect(ctxCatch, index, postState);
+  propagateControlSuccessors(
+    ctxCatch,
+    index,
+    postState,
+    catchStates,
+    catchQueue,
+    catchInQueue,
+    canReachSite,
+  );
+}
+
+function runChildAndCatchWorklist(
+  ctxChild: AnalysisContext,
+  ctxCatch: AnalysisContext,
+  beginSite: number,
+  preStateAtBegin: AbstractState,
+  canReachSite: ReadonlySet<number>,
+  stopOnFramePop: boolean,
+): AbstractState | undefined {
+  const count = ctxChild.fn.instrs.length;
+  const childStates: (AbstractState | undefined)[] = new Array(count);
+  const childInQueue = new Uint8Array(count);
+  const childQueue: number[] = [];
+  const catchStates: (AbstractState | undefined)[] = new Array(count);
+  const catchInQueue = new Uint8Array(count);
+  const catchQueue: number[] = [];
+
+  const postBegin = cloneState(preStateAtBegin);
+  applyNonControlEffect(ctxChild, beginSite, postBegin);
+  for (const next of ctxChild.cfg.normalSucc[beginSite]!) {
+    mergeIntoState(childStates, next, postBegin, childQueue, childInQueue);
   }
-  return scopes;
-}
 
-function insideAnyScope(index: number, scopes: readonly ControlFrame[]): boolean {
-  for (const scope of scopes) {
-    if (index > scope.startIdx && index < scope.endIdx) return true;
+  let childHead = 0;
+  let catchHead = 0;
+  while (childHead < childQueue.length || catchHead < catchQueue.length) {
+    if (childHead < childQueue.length) {
+      const index = childQueue[childHead++]!;
+      childInQueue[index] = 0;
+      stepChildNode(
+        ctxChild,
+        index,
+        childStates[index]!,
+        childStates,
+        childQueue,
+        childInQueue,
+        catchStates,
+        catchQueue,
+        catchInQueue,
+        canReachSite,
+        stopOnFramePop,
+      );
+      continue;
+    }
+    const index = catchQueue[catchHead++]!;
+    catchInQueue[index] = 0;
+    if (index === ctxCatch.site || index === beginSite) continue;
+    stepCatchNode(
+      ctxCatch,
+      index,
+      catchStates[index]!,
+      childStates,
+      childQueue,
+      childInQueue,
+      catchStates,
+      catchQueue,
+      catchInQueue,
+      canReachSite,
+    );
   }
-  return false;
+  return catchStates[ctxCatch.site];
 }
 
-function collectChildSeeds(
-  fn: DecodedFunction,
-  cfg: FunctionCfg,
-  model: ModuleModel,
-  site: number,
-  scopes: readonly ControlFrame[],
-): number[] {
-  const seeds = cfg.normalSucc[site]!.slice();
-  for (let index = 0; index < fn.instrs.length; index++) {
-    const instr = fn.instrs[index]!;
-    if (instr.kind !== "call" || instr.index !== model.forkBeginIndex) continue;
-    if (scopes.length > 0 && !insideAnyScope(index, scopes)) continue;
-    for (const next of cfg.normalSucc[index]!) seeds.push(next);
-  }
-  return seeds;
+interface PreSnapshotResult {
+  readonly beginSite: number;
+  readonly snapOffset: number;
+  readonly preStateAtBegin: AbstractState;
+  readonly preFrameOffsets: Set<number>;
+  readonly frameEntryHeight: Map<ControlFrame, number>;
 }
 
-function verifyEhLandingSite(
+function computePreSnapshot(
   path: string,
   fn: DecodedFunction,
   cfg: FunctionCfg,
   model: ModuleModel,
-  idom: Int32Array,
-  entryReachable: ReadonlySet<number>,
-  site: number,
-  siteSet: ReadonlySet<number>,
-  catchTargets: readonly number[],
   stackPointerGlobal: number,
-): void {
-  const catchTargetSet = new Set(catchTargets);
-  const scopes = enclosingScopesForSite(cfg, site);
-
-  const catchPath = new Set<number>();
-  const bwdSite = reachableNodes(cfg.normalPreds, cfg.normalPreds[site]!, siteSet);
-  for (const catchTarget of catchTargets) {
-    const fwdCatch = reachableNodes(cfg.normalSucc, [catchTarget], siteSet);
-    for (const node of fwdCatch) {
-      if (!siteSet.has(node) && bwdSite.has(node)) catchPath.add(node);
-    }
-  }
-
-  const excSources: number[] = [];
-  for (const edge of cfg.excEdges) {
-    if (catchTargetSet.has(edge.to) && entryReachable.has(edge.from)) excSources.push(edge.from);
-  }
-  const bwdFromExc = reachableNodes(cfg.allPreds, excSources, catchTargetSet);
-  const childSeeds = collectChildSeeds(fn, cfg, model, site, scopes);
-  const fwdChild = reachableNodes(cfg.allSucc, childSeeds, catchTargetSet);
-  const hasSeededExc = excSources.some((src) => fwdChild.has(src));
-  const childRegion = new Set<number>();
-  for (const node of bwdFromExc) {
-    if (catchPath.has(node) || dominatesAll(idom, node, site, catchTargets)) continue;
-    if (!hasSeededExc || fwdChild.has(node)) {
-      childRegion.add(node);
-    }
-  }
-  const postSnapshot = new Set<number>(catchPath);
-  for (const node of childRegion) postSnapshot.add(node);
-
+  beginSite: number,
+): PreSnapshotResult | undefined {
   const frameEntryHeight = new Map<ControlFrame, number>();
+  const preFrameOffsets = new Set<number>([0]);
   const entryState: AbstractState = {
     locals: new Array<number>(fn.localCount).fill(PROV_SAFE),
+    localConsts: new Array<number | undefined>(fn.localCount).fill(undefined),
     stack: [],
     consts: [],
-    sp: PROV_PRE_SP,
+    sp: PROV_OFFSET_ZERO,
   };
-  const ctxA: AnalysisContext = {
+  const ctxPre: AnalysisContext = {
     path,
     fn,
     cfg,
     model,
-    idom,
     stackPointerGlobal,
-    site,
-    catchTargets,
-    catchPath,
-    childRegion,
-    postSnapshot,
-    phase: "A",
+    site: beginSite,
+    mode: "pre",
+    snapOffset: 0,
+    expectedOffset: 0,
+    preFrameOffsets,
+    restoredFrameOffsets: new Set<number>(),
     frameEntryHeight,
   };
-  const statesA = runAbstractWorklist(ctxA, 0, entryState, true);
-
-  const landingStates: (AbstractState | undefined)[] = new Array(fn.instrs.length);
-  const scratchInQueue = new Uint8Array(fn.instrs.length);
-  for (const pred of cfg.normalPreds[site]!) {
-    if (!catchPath.has(pred)) continue;
-    const predPre = statesA[pred];
-    if (!predPre) continue;
-    const predPost = cloneState(predPre);
-    applyNonControlEffect(ctxA, pred, predPost);
-    propagateControlSuccessors(ctxA, pred, predPost, landingStates, [], scratchInQueue);
-  }
-  const landingState = landingStates[site];
+  const statesPre = runAbstractWorklist(ctxPre, 0, entryState, beginSite);
+  const preStateAtBegin = statesPre[beginSite];
+  if (!preStateAtBegin) return undefined;
   assert.ok(
-    landingState !== undefined,
-    `${path}: fork landing site in ${fn.name} has no reachable catch-to-landing execution path`,
+    isOffsetProv(preStateAtBegin.sp),
+    `${path}: fork snapshot in ${fn.name} does not have a deterministic pre-snapshot __stack_pointer`,
   );
-
-  const ctxB: AnalysisContext = {
-    ...ctxA,
-    phase: "B",
+  return {
+    beginSite,
+    snapOffset: offsetFromProv(preStateAtBegin.sp),
+    preStateAtBegin,
+    preFrameOffsets,
+    frameEntryHeight,
   };
-  runAbstractWorklist(ctxB, site, landingState, true);
 }
 
-function reachesOtherLandingSite(
-  forward: ReadonlySet<number>,
-  site: number,
-  siteSet: ReadonlySet<number>,
-): boolean {
-  for (const other of siteSet) {
-    if (other !== site && forward.has(other)) return true;
-  }
-  return false;
-}
-
-function reachableCatchTargetsForSite(
+function verifyBeginToRestorePair(
+  path: string,
+  fn: DecodedFunction,
   cfg: FunctionCfg,
-  entryReachable: ReadonlySet<number>,
+  model: ModuleModel,
+  stackPointerGlobal: number,
   site: number,
-  siteSet: ReadonlySet<number>,
-): number[] {
-  const scopes = enclosingScopesForSite(cfg, site);
-  const fwdFromSite = reachableNodes(cfg.allSucc, cfg.normalSucc[site]!);
-  const targets = new Set<number>();
-  for (const edge of cfg.excEdges) {
-    if (!entryReachable.has(edge.from) || targets.has(edge.to)) continue;
-    const forward = reachableNodes(cfg.normalSucc, [edge.to], siteSet);
-    if (!forward.has(site)) continue;
-    const belongsToSite =
-      scopes.length === 0 ||
-      fwdFromSite.has(edge.from) ||
-      insideAnyScope(edge.from, scopes) ||
-      !reachesOtherLandingSite(forward, site, siteSet);
-    if (belongsToSite) targets.add(edge.to);
+  beginInfo: PreSnapshotResult,
+  beginIsSite: boolean,
+  siteOwnOffset: number | undefined,
+  canReachSite: ReadonlySet<number>,
+): boolean {
+  const { beginSite, snapOffset, preStateAtBegin, preFrameOffsets, frameEntryHeight } = beginInfo;
+  if (beginSite !== site && beginIsSite && siteOwnOffset !== undefined && siteOwnOffset < snapOffset) {
+    return false;
   }
-  return Array.from(targets);
+  const ctxChild: AnalysisContext = {
+    path,
+    fn,
+    cfg,
+    model,
+    stackPointerGlobal,
+    site,
+    mode: "child",
+    snapOffset,
+    expectedOffset: snapOffset,
+    preFrameOffsets,
+    restoredFrameOffsets: new Set<number>(),
+    frameEntryHeight,
+  };
+  const ctxCatch: AnalysisContext = {
+    ...ctxChild,
+    mode: "catch",
+  };
+  const stopOnFramePop = beginSite !== site && beginIsSite && siteOwnOffset !== undefined;
+  const landingState = runChildAndCatchWorklist(
+    ctxChild,
+    ctxCatch,
+    beginSite,
+    preStateAtBegin,
+    canReachSite,
+    stopOnFramePop,
+  );
+  if (!landingState) return false;
+
+  const expectedOffset =
+    beginSite !== site && siteOwnOffset !== undefined ? siteOwnOffset : snapOffset;
+  assert.ok(
+    expectedOffset >= snapOffset,
+    `${path}: fork landing site in ${fn.name} expects a deeper frame than snapshot`,
+  );
+  const restoredSeed = cloneState(landingState);
+  if (stackPointerGlobal >= 0) {
+    const matchesExpected =
+      isOffsetProv(restoredSeed.sp) && offsetFromProv(restoredSeed.sp) === expectedOffset;
+    if (!matchesExpected) restoredSeed.sp = PROV_POST_STACK;
+  }
+  const restoredFrameOffsets = new Set<number>();
+  for (const offset of preFrameOffsets) {
+    if (offset >= expectedOffset) restoredFrameOffsets.add(offset);
+  }
+  const ctxRestored: AnalysisContext = {
+    ...ctxCatch,
+    mode: "restored",
+    expectedOffset,
+    restoredFrameOffsets,
+  };
+  runAbstractWorklist(ctxRestored, site, restoredSeed);
+  return true;
+}
+
+function beginCallSites(fn: DecodedFunction, mayCallForkBegin: ReadonlySet<number>): number[] {
+  const sites: number[] = [];
+  for (let index = 0; index < fn.instrs.length; index++) {
+    const instr = fn.instrs[index]!;
+    if (instr.kind === "call" && mayCallForkBegin.has(instr.index!)) {
+      sites.push(index);
+    }
+  }
+  return sites;
 }
 
 function isEhLandingConnected(
@@ -1234,11 +916,16 @@ function isEhLandingConnected(
   entryReachable: ReadonlySet<number>,
   sites: readonly number[],
 ): boolean {
-  if (sites.length === 0) return false;
+  if (sites.length === 0 || cfg.excEdges.length === 0) return false;
   const siteSet = new Set(sites);
   return sites.every((site) => {
     if (!entryReachable.has(site)) return false;
-    return reachableCatchTargetsForSite(cfg, entryReachable, site, siteSet).length > 0;
+    const otherSites = new Set(siteSet);
+    otherSites.delete(site);
+    const canReach = reachableNodes(cfg.normalPreds, [site], otherSites);
+    return cfg.excEdges.some(
+      (edge) => entryReachable.has(edge.from) && canReach.has(edge.to),
+    );
   });
 }
 
@@ -1247,31 +934,91 @@ function verifyEhLandingFunction(
   fn: DecodedFunction,
   cfg: FunctionCfg,
   model: ModuleModel,
-  entryReachable: ReadonlySet<number>,
   sites: readonly number[],
+  mayCallForkBegin: ReadonlySet<number>,
   stackPointerGlobal: number,
 ): void {
-  const idom = computeImmediateDominators(cfg, fn.instrs.length);
+  const beginSites = beginCallSites(fn, mayCallForkBegin);
+  assert.ok(
+    beginSites.length > 0,
+    `${path}: fork landing function ${fn.name} has no reachable fork_begin snapshot site`,
+  );
+  const preByBegin = new Map<number, PreSnapshotResult>();
+  for (const beginSite of beginSites) {
+    const info = computePreSnapshot(path, fn, cfg, model, stackPointerGlobal, beginSite);
+    if (info) preByBegin.set(beginSite, info);
+  }
   const siteSet = new Set(sites);
   for (const site of sites) {
-    const catchTargets = reachableCatchTargetsForSite(cfg, entryReachable, site, siteSet);
+    const otherSites = new Set(siteSet);
+    otherSites.delete(site);
+    const canReachSite = reachableNodes(cfg.normalPreds, [site], otherSites);
+    const siteOwnOffset = preByBegin.get(site)?.snapOffset;
+    let landedCount = 0;
+    for (const beginInfo of preByBegin.values()) {
+      if (
+        verifyBeginToRestorePair(
+          path,
+          fn,
+          cfg,
+          model,
+          stackPointerGlobal,
+          site,
+          beginInfo,
+          siteSet.has(beginInfo.beginSite),
+          siteOwnOffset,
+          canReachSite,
+        )
+      ) {
+        landedCount++;
+      }
+    }
     assert.ok(
-      catchTargets.length > 0,
-      `${path}: fork landing site in ${fn.name} is not reachable from a real SjLj exception edge`,
-    );
-    verifyEhLandingSite(
-      path,
-      fn,
-      cfg,
-      model,
-      idom,
-      entryReachable,
-      site,
-      siteSet,
-      catchTargets,
-      stackPointerGlobal,
+      landedCount > 0,
+      `${path}: fork landing site in ${fn.name} has no reachable catch-to-landing execution path`,
     );
   }
+}
+
+function callsTargetSet(fn: DecodedFunction, targets: ReadonlySet<number>): boolean {
+  for (const instr of fn.instrs) {
+    if ((instr.kind === "call" || instr.kind === "return_call") && targets.has(instr.index!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function computeInitialMayCallForkBegin(
+  functions: readonly DecodedFunction[],
+  forkBeginIndex: number,
+  forkRestoreIndex: number,
+): Set<number> {
+  const callsRestore = new Set<number>([forkRestoreIndex]);
+  let restoreChanged = true;
+  while (restoreChanged) {
+    restoreChanged = false;
+    for (const fn of functions) {
+      if (callsRestore.has(fn.funcIndex)) continue;
+      if (callsTargetSet(fn, callsRestore)) {
+        callsRestore.add(fn.funcIndex);
+        restoreChanged = true;
+      }
+    }
+  }
+  const mayBegin = new Set<number>([forkBeginIndex]);
+  let beginChanged = true;
+  while (beginChanged) {
+    beginChanged = false;
+    for (const fn of functions) {
+      if (mayBegin.has(fn.funcIndex) || callsRestore.has(fn.funcIndex)) continue;
+      if (callsTargetSet(fn, mayBegin)) {
+        mayBegin.add(fn.funcIndex);
+        beginChanged = true;
+      }
+    }
+  }
+  return mayBegin;
 }
 
 interface CallGraphState {
@@ -1286,6 +1033,7 @@ interface CallGraphState {
   readonly verifiedHelpers: Set<number>;
   readonly verifiedEhFunctions: Set<number>;
   readonly landingTargets: Set<number>;
+  readonly mayCallForkBegin: Set<number>;
   readonly frontier: number[];
 }
 
@@ -1323,8 +1071,8 @@ function classifyLandingCaller(state: CallGraphState, fn: DecodedFunction): void
       fn,
       cfg,
       state.model,
-      entryReachable,
       allSites,
+      state.mayCallForkBegin,
       state.stackPointerGlobal,
     );
     state.verifiedEhFunctions.add(fn.funcIndex);
@@ -1347,6 +1095,9 @@ function classifyLandingCaller(state: CallGraphState, fn: DecodedFunction): void
   );
   state.verifiedHelpers.add(fn.funcIndex);
   state.landingTargets.add(fn.funcIndex);
+  if (callsTargetSet(fn, state.mayCallForkBegin)) {
+    state.mayCallForkBegin.add(fn.funcIndex);
+  }
   state.frontier.push(fn.funcIndex);
 }
 
@@ -1365,6 +1116,12 @@ function verifyForkCallGraph(
       startFunc !== forkRestoreIndex,
     `${path}: runtime_proc.fork_restore must not be exported, address-taken, or the start function`,
   );
+  assert.ok(
+    !addressTaken.has(model.forkBeginIndex) &&
+      !exportedFuncs.has(model.forkBeginIndex) &&
+      startFunc !== model.forkBeginIndex,
+    `${path}: runtime_proc.fork_begin must not be exported, address-taken, or the start function`,
+  );
   const state: CallGraphState = {
     path,
     model,
@@ -1377,6 +1134,11 @@ function verifyForkCallGraph(
     verifiedHelpers: new Set(),
     verifiedEhFunctions: new Set(),
     landingTargets: new Set([forkRestoreIndex]),
+    mayCallForkBegin: computeInitialMayCallForkBegin(
+      model.functions,
+      model.forkBeginIndex,
+      forkRestoreIndex,
+    ),
     frontier: [forkRestoreIndex],
   };
 
