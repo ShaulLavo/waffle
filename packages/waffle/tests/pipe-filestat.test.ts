@@ -103,8 +103,17 @@ test("pipe metadata rights and filestat survive local supervisor inheritance wit
     assertPipeFilestat(childGuest, 17, pipeReadRights);
     assertPipeFilestat(childGuest, 18, pipeWriteRights);
     // The syscall remains capability-checked: removing the new right still denies metadata.
-    childWasi.descriptors.get(17)!.rightsBase &= ~(1n << 21n);
-    expect(childGuest.fd_filestat_get(17, 256)).toBe(76);
+    const rightFdFilestatGet = 1n << 21n;
+    const rightFdFdstatSetFlags = 1n << 3n;
+    const fdflagNonblock = 4;
+    const errnoNotCapable = 76;
+    childWasi.descriptors.get(17)!.rightsBase &= ~rightFdFilestatGet;
+    expect(childGuest.fd_filestat_get(17, 256)).toBe(errnoNotCapable);
+    // Pipe endpoints carry FDSTAT_SET_FLAGS so O_NONBLOCK works, and dropping it denies changes.
+    expect(childGuest.fd_fdstat_set_flags(17, fdflagNonblock)).toBe(0);
+    expect(childGuest.fd_fdstat_set_flags(17, 0)).toBe(0);
+    childWasi.descriptors.get(17)!.rightsBase &= ~rightFdFdstatSetFlags;
+    expect(childGuest.fd_fdstat_set_flags(17, fdflagNonblock)).toBe(errnoNotCapable);
   } finally {
     childWasi.descriptors.dispose();
     supervisor.dispose();

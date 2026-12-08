@@ -8,12 +8,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <netdb.h>
 #include <paths.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
@@ -254,6 +257,36 @@ static void system_log(void) {
   closelog();
 }
 
+static void net_and_timers(void) {
+  struct itimerval itv = {{0, 0}, {0, 0}};
+  say("itimer constants: %d %d %d\n", ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF);
+  say("itimerval zero: %d\n", itv.it_value.tv_sec == 0 && itv.it_interval.tv_usec == 0);
+  say("alarm(0): %u\n", alarm(0));
+  say("SO_KEEPALIVE nonzero: %d\n", SO_KEEPALIVE != 0);
+  say("hstrerror non-empty: %d\n", strlen(hstrerror(HOST_NOT_FOUND)) > 0);
+  say("gai_strerror non-empty: %d\n", strlen(gai_strerror(EAI_NONAME)) > 0);
+#ifdef __wasi__
+  errno = 0;
+  check(socket(AF_INET, SOCK_STREAM, 0) == -1 && errno == ENOSYS, "socket is ENOSYS");
+  errno = 0;
+  struct sockaddr sa = {0};
+  check(connect(0, &sa, sizeof sa) == -1 && errno == ENOSYS, "connect is ENOSYS");
+  errno = 0;
+  int opt = 1;
+  check(setsockopt(0, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof opt) == -1 && errno == ENOSYS,
+        "setsockopt is ENOSYS");
+  errno = 0;
+  struct addrinfo *ai = (struct addrinfo *)1;
+  check(getaddrinfo("localhost", "80", NULL, &ai) == EAI_SYSTEM && errno == ENOSYS && ai == NULL,
+        "getaddrinfo is EAI_SYSTEM/ENOSYS");
+  freeaddrinfo(NULL);
+  h_errno = 0;
+  check(gethostbyname("localhost") == NULL && h_errno == NO_RECOVERY,
+        "gethostbyname is NO_RECOVERY");
+  check(getservbyname("http", "tcp") == NULL, "getservbyname is NULL");
+#endif
+}
+
 int main(void) {
   check(mkdir("posix-wiring.d", 0755) == 0, "mkdir scratch");
   check(chdir("posix-wiring.d") == 0, "chdir scratch");
@@ -263,6 +296,7 @@ int main(void) {
   timezone_utc();
   ownership();
   system_log();
+  net_and_timers();
   say("done\n");
   return 0;
 }

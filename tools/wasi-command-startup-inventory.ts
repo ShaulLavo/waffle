@@ -212,6 +212,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     sourceFiles: ["packages/tar/patches/wasi.patch"],
     note: "Upstream libarchive 3.8.11 (bsdtar) + zlib 1.4 C command linked against patched sysroot + waffle-command-cwd.o with no per-program cwd hook.",
   },
+  {
+    id: "git-wasi-upstream-c",
+    packageName: "git-wasi",
+    producer: "c-command",
+    commands: ["git"],
+    buildRoute: "packages/git-wasi/scripts/build-git-wasi.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/git-wasi/scripts/build-git-wasi.ts", "packages/git-wasi/src/index.ts"],
+    note: "Unmodified upstream Git 2.56.0 (NO_PTHREADS) + zlib 1.4 C command linked against patched sysroot + waffle-command-cwd.o + waffle-process.o + waffle-fork.o with Layer 3 fork-profile verification.",
+  },
 
   // Intentional standalone stock-WASI routes, reactors, benches, and low-level fixtures
   {

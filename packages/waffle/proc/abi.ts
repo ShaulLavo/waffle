@@ -771,12 +771,12 @@ export class ProcessABI {
     let read: number | undefined, write: number | undefined;
     try {
       read = this.options.descriptors.add(describeResource(endpoints[0]), {
-        rightsBase: READ | FILESTAT_GET | POLL,
+        rightsBase: READ | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
         rightsInheriting: 0n,
         cloexec,
       });
       write = this.options.descriptors.add(describeResource(endpoints[1]), {
-        rightsBase: WRITE | FILESTAT_GET | POLL,
+        rightsBase: WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
         rightsInheriting: 0n,
         cloexec,
       });

@@ -151,6 +151,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     CURL: "false",
     AWK: "false",
     TAR: "false",
+    GIT_WASI: "false",
     PROCPS: "false",
     ANY_PROGRAM: "false",
     NEED_WASI_SDK: "false",
@@ -427,6 +428,7 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
         P_CURL: "false",
         P_AWK: "false",
         P_TAR: "false",
+        P_GIT_WASI: "false",
         P_PROCPS: "false",
         ...env,
       },
@@ -605,6 +607,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "curl",
       "awk",
       "tar",
+      "git_wasi",
       "procps",
     ])
       expect(all[key], `${JSON.stringify(fallbackEnv)}: ${key}`).toBe("true");
@@ -634,6 +637,7 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-rust.rs")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-sjlj.c")).toBe(true);
   expect(selected("libc", "packages/waffle/patches/wasi-libc/fork-profile.patch")).toBe(true);
+  expect(selected("libc", "packages/waffle/patches/wasi-libc/posix-net-timers.patch")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc.test.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc-tooling.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc-browser-runner.ts")).toBe(true);
@@ -746,6 +750,7 @@ const consumerFilters = [
   "curl",
   "awk",
   "tar",
+  "git_wasi",
   "procps",
   "browser",
   "libc",
@@ -786,11 +791,12 @@ test("shared workflow inputs select the gates that consume them", () => {
     "jq",
     "curl",
     "tar",
+    "git_wasi",
     "procps",
     "browser",
   ])
     expect(selected(name, ".github/actions/setup-wasmtime/action.yml"), name).toBe(false);
-  for (const name of ["awk", "diffutils"])
+  for (const name of ["awk", "diffutils", "git_wasi"])
     expect(selected(name, "tools/program-wasi-command.ts"), name).toBe(true);
   expect(selected("findutils", ".github/workflows/findutils-xargs.yml")).toBe(true);
   expect(selected("coreutils", ".github/workflows/findutils-xargs.yml")).toBe(true);
@@ -804,6 +810,7 @@ test("shared workflow inputs select the gates that consume them", () => {
     "curl",
     "awk",
     "tar",
+    "git_wasi",
     "procps",
     "browser",
     "libc",
@@ -1327,6 +1334,7 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     "diffutils",
     "awk",
     "tar",
+    "git_wasi",
     "checksums",
   ]) {
     expect(selected(filter, "tools/program-optimize.ts"), filter).toBe(true);
@@ -1436,6 +1444,62 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   expect(matrix).toContain('engines: ["--page-controls", "chromium"]');
 });
 
+test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-checked native oracle in PR CI", () => {
+  const gitWasiScratch = programsSteps.findIndex(
+    (step) => step.name === "Set run-owned git-wasi scratch root",
+  );
+  const gitWasiVerify = programsSteps.findIndex(
+    (step) => step.name === "Build and verify git-wasi",
+  );
+  expect(gitWasiScratch).toBeGreaterThan(0);
+  expect(gitWasiVerify).toBeGreaterThan(gitWasiScratch);
+  expect(String(programsSteps[gitWasiScratch]?.run)).toContain("GIT_WASI_SCRATCH_ROOT=%s");
+  expect(String(programsSteps[gitWasiVerify]?.run)).toContain(
+    "GIT_WASI_CHECK_ARTIFACTS=1 node --test packages/git-wasi/tests/source.test.ts",
+  );
+  expect(String(programsSteps[gitWasiVerify]?.run)).toContain(
+    "node tools/program-package.ts pack packages/git-wasi",
+  );
+  expect(String(programsSteps[gitWasiVerify]?.run)).toContain(
+    "GIT_WASI_CHECK_ARTIFACTS=1 bun test packages/git-wasi/tests/git-local-wasi.test.ts",
+  );
+  const gitWasiPaths = [
+    "packages/git-wasi/src/index.ts",
+    "packages/git-wasi/scripts/build-git-wasi.ts",
+    "packages/git-wasi/tests/harness.ts",
+    "packages/git-wasi/tests/fixtures/hook.c",
+  ];
+  for (const path of gitWasiPaths) {
+    const filterEnv: Record<string, string> = {};
+    for (const key of Object.keys(filters)) {
+      filterEnv[`P_${key.toUpperCase()}`] = String(selected(key, path));
+    }
+    const resolved = runCentralSelect(filterEnv);
+    expect(resolved.any_program, path).toBe("true");
+    expect(resolved.git_wasi, path).toBe("true");
+    expect(resolved.need_wasi_sdk, path).toBe("true");
+    expect(resolved.need_wasi_libc, path).toBe("true");
+    expect(resolved.need_optimizer, path).toBe("true");
+    expect(resolved.programs, path).toBe("false");
+    expect(resolved.need_rust_wasip1, path).toBe("false");
+  }
+  for (const path of [
+    "packages/waffle/proc/abi.ts",
+    "tools/program-fork-verifier.ts",
+    "tools/wasi-command-startup-inventory.ts",
+  ]) {
+    expect(selected("git_wasi", path), path).toBe(true);
+  }
+  expect(selected("git_wasi", "packages/tar/src/index.ts")).toBe(false);
+  expect(
+    String(
+      JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")).scripts[
+        "programs:source"
+      ],
+    ),
+  ).not.toContain("packages/git-wasi");
+});
+
 test("leaf filters stay isolated from unrelated packages", () => {
   expect(selected("gh", "packages/gh/src/program.ts")).toBe(true);
   for (const name of ["programs", "coreutils", "findutils", "network", "browser", "libc"])
@@ -1463,7 +1527,17 @@ test("leaf filters stay isolated from unrelated packages", () => {
   expect(selected("diffutils", "packages/diffutils/src/index.ts")).toBe(true);
   expect(selected("diffutils", "packages/grep/src/index.ts")).toBe(false);
   // The pack check reads the shared wasi-libc notice, so every family that packs selects it.
-  for (const group of ["coreutils", "sed", "findutils", "search", "diffutils", "jq", "awk", "tar"])
+  for (const group of [
+    "coreutils",
+    "sed",
+    "findutils",
+    "search",
+    "diffutils",
+    "jq",
+    "awk",
+    "tar",
+    "git_wasi",
+  ])
     for (const path of ["tools/program-notices.ts", "tools/licenses/wasi-libc/LICENSE.txt"])
       expect(selected(group, path), `${group} ${path}`).toBe(true);
   // JavaScript-only families read the packer code but never the wasi-libc notice data.
@@ -1551,6 +1625,7 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
     ["diffutils", "diffutils"],
     ["jq", "jq"],
     ["tar", "tar"],
+    ["git-wasi", "git_wasi"],
     ["findutils", "findutils"],
   ] as const) {
     const restore = programsSteps.find((item) => item.id === `${family}-staged`);
@@ -1704,7 +1779,7 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   ).toHaveLength(1);
 });
 
-test("all seven non-Coreutils WASI program families use exact-input staged caches with post-gate saves", () => {
+test("all eight non-Coreutils WASI program families use exact-input staged caches with post-gate saves", () => {
   const families = [
     {
       family: "ripgrep",
@@ -1743,6 +1818,12 @@ test("all seven non-Coreutils WASI program families use exact-input staged cache
       noticeNeedle: "packages/tar/scripts/notices.ts",
     },
     {
+      family: "git-wasi",
+      restoreGate: "git_wasi",
+      saveGate: "git_wasi",
+      noticeNeedle: "packages/git-wasi/scripts/notices.ts",
+    },
+    {
       family: "findutils",
       restoreGate: "xargs_or_echo",
       saveGate: "findutils",
@@ -1753,7 +1834,7 @@ test("all seven non-Coreutils WASI program families use exact-input staged cache
   const awkBisonIndex = programsSteps.findIndex((step) => step.name === "Install awk build tools");
   expect(awkBisonIndex).toBeGreaterThan(0);
   expect(programsSteps[awkBisonIndex]?.if).toBe(
-    "needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true'",
+    "needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true' || needs.artifacts.outputs.git_wasi == 'true'",
   );
 
   for (const { family, restoreGate, saveGate, noticeNeedle } of families) {
@@ -1775,7 +1856,7 @@ test("all seven non-Coreutils WASI program families use exact-input staged cache
     );
 
     expect(keyIndex, `${family} key`).toBeGreaterThan(0);
-    if (["awk", "diffutils", "jq", "tar"].includes(family)) {
+    if (["awk", "diffutils", "jq", "tar", "git-wasi"].includes(family)) {
       expect(awkBisonIndex, `${family} build tools before key`).toBeLessThan(keyIndex);
     }
     expect(cacheIndex, `${family} cache`).toBeGreaterThan(keyIndex);
@@ -1803,15 +1884,20 @@ test("all seven non-Coreutils WASI program families use exact-input staged cache
     );
   }
 
-  for (const { family, prepareCmd } of [
-    { family: "jq", prepareCmd: "node packages/jq/scripts/build-jq.ts --prepare" },
-    { family: "tar", prepareCmd: "node packages/tar/scripts/build-tar.ts --prepare" },
+  for (const { family, gate, prepareCmd } of [
+    { family: "jq", gate: "jq", prepareCmd: "node packages/jq/scripts/build-jq.ts --prepare" },
+    { family: "tar", gate: "tar", prepareCmd: "node packages/tar/scripts/build-tar.ts --prepare" },
+    {
+      family: "git-wasi",
+      gate: "git_wasi",
+      prepareCmd: "node packages/git-wasi/scripts/build-git-wasi.ts --prepare",
+    },
   ]) {
     const sourceCache = programsSteps.find((step) => step.id === `${family}-cache`);
     const restoreStep = programsSteps.find((step) =>
       String(step.run ?? "").includes(`tools/program-staged-cache.ts restore ${family}`),
     );
-    expect(sourceCache?.if, `${family}-cache`).toBe(`needs.artifacts.outputs.${family} == 'true'`);
+    expect(sourceCache?.if, `${family}-cache`).toBe(`needs.artifacts.outputs.${gate} == 'true'`);
     expect(record(sourceCache?.with).path, `${family}-cache path`).toBe(
       `packages/${family}/.sources`,
     );

@@ -1,0 +1,50 @@
+{
+  "name": "@waffle-os/git-wasi",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Unmodified upstream Git 2.56.0 (NO_PTHREADS) built against Waffle's WASI fork-to-exec profile.",
+  "license": "GPL-2.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ShaulLavo/waffle.git",
+    "directory": "packages/git-wasi"
+  },
+  "files": [
+    "src",
+    "dist",
+    "scripts",
+    "tests",
+    "licenses",
+    "sources.lock.json",
+    "build-recipe.json",
+    "package-artifacts.json",
+    "LICENSE",
+    "README.md",
+    "tsconfig.json"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "node scripts/build-git-wasi.ts",
+    "build:native": "node scripts/build-git-wasi.ts --native",
+    "notices": "node scripts/notices.ts",
+    "prepare:package": "bun run build && bun run notices",
+    "test:source": "node --test tests/source.test.ts",
+    "test:wasi": "bun test tests/git-local-wasi.test.ts",
+    "typecheck": "tsc -p .",
+    "pack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts pack",
+    "prepack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts check"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.3",
+    "@types/node": "26.6.3",
+    "@waffle-os/runtime": "workspace:*",
+    "typescript": "7.0.2"
+  },
+  "peerDependencies": {
+    "@waffle-os/runtime": "*"
+  },
+  "waffleHostInterface": 5
+}

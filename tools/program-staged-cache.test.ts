@@ -105,9 +105,10 @@ function seedFamilyWorkspace(root: string, family: StagedProgramFamily) {
     );
     artifactFiles.push(`dist/${program.name}.wasm`, `dist/${program.name}-program.json`);
   }
-  if (family === "tar" || family === "awk") {
-    writeFileSync(resolve(distDir, `${family}.sizes.json`), JSON.stringify({ ok: true }) + "\n");
-    artifactFiles.push(`dist/${family}.sizes.json`);
+  if (family === "tar" || family === "awk" || family === "git-wasi") {
+    const sizesName = family === "git-wasi" ? "git.sizes.json" : `${family}.sizes.json`;
+    writeFileSync(resolve(distDir, sizesName), JSON.stringify({ ok: true }) + "\n");
+    artifactFiles.push(`dist/${sizesName}`);
   }
   for (const excluded of spec.excludedDistFiles) {
     artifactFiles.push(excluded);
@@ -130,7 +131,7 @@ function seedFamilyWorkspace(root: string, family: StagedProgramFamily) {
   return { pkgRoot, rawDir, distDir, nativeDir, snapshotDir: resolve(root, "snapshot", family) };
 }
 
-test("populate and restore round-trips all seven families cleanly while excluding notices and regenerated markers", () => {
+test("populate and restore round-trips all eight families cleanly while excluding notices and regenerated markers", () => {
   for (const family of stagedProgramFamilies) {
     withScratch((root) => {
       const fixture = seedFamilyWorkspace(root, family);

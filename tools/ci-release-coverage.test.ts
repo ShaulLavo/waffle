@@ -744,6 +744,7 @@ test("indirect native and package downloads enter the shared transport", () => {
   for (const path of [
     "packages/waffle-relay/scripts/stage-server.ts",
     "packages/jq/scripts/build-jq.ts",
+    "packages/git-wasi/scripts/build-git-wasi.ts",
     "scripts/program-release.ts",
     "scripts/program-rebind.ts",
     "tools/ci-standards-tools.ts",

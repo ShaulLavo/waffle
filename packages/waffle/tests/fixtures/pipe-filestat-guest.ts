@@ -1,8 +1,9 @@
 const encoder = new TextEncoder();
+const setFlags = 1n << 3n;
 const metadata = 1n << 21n;
 const poll = 1n << 27n;
-export const pipeReadRights = (1n << 1n) | metadata | poll;
-export const pipeWriteRights = (1n << 6n) | metadata | poll;
+export const pipeReadRights = (1n << 1n) | setFlags | metadata | poll;
+export const pipeWriteRights = (1n << 6n) | setFlags | metadata | poll;
 
 function leb(value: number): number[] {
   const result: number[] = [];
@@ -31,6 +32,7 @@ export function pipeFilestatModule(): WebAssembly.Module {
     ["runtime_proc", "dup", 0],
     ["wasi_snapshot_preview1", "fd_filestat_get", 1],
     ["wasi_snapshot_preview1", "fd_fdstat_get", 1],
+    ["wasi_snapshot_preview1", "fd_fdstat_set_flags", 1],
   ]);
 }
 
@@ -76,6 +78,7 @@ export type PipeFilestatGuest = {
   spawn(ptr: number, length: number): number;
   fd_filestat_get(fd: number, ptr: number): number;
   fd_fdstat_get(fd: number, ptr: number): number;
+  fd_fdstat_set_flags(fd: number, flags: number): number;
 };
 
 export function assertPipeFilestat(guest: PipeFilestatGuest, fd: number, rights: bigint): void {

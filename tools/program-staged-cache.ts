@@ -43,6 +43,7 @@ export interface FamilySnapshotSpec {
   /** Generated recipe files excluded from the snapshot and regenerated fresh before pack. */
   readonly excludedDistFiles: readonly string[];
   readonly recreatePublic: boolean;
+  readonly forkProfile?: "required";
   readonly native?: NativeOutputSpec;
 }
 
@@ -70,6 +71,21 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
       directory: "packages/tar/.build/native",
       executable: "tar",
       receipt: "tar.json",
+    },
+  },
+  "git-wasi": {
+    family: "git-wasi",
+    packageDir: "packages/git-wasi",
+    rawDir: ".build/git-wasi/wasm32-wasip1/release",
+    rawPrograms: [{ name: "git", rawFile: "git.wasm" }],
+    usesLocales: false,
+    excludedDistFiles: ["dist/THIRD_PARTY_NOTICES.txt", "dist/git.source.json"],
+    recreatePublic: false,
+    forkProfile: "required",
+    native: {
+      directory: "packages/git-wasi/.build/native",
+      executable: "git",
+      receipt: "git.json",
     },
   },
   ripgrep: {
@@ -255,7 +271,10 @@ function verifyRawProgram(
   const verifier = options.verifier ?? verifyWasiGuest;
   const rawPath = resolve(snapshotDir, "raw", program.rawFile);
   const rawBytes = assertRegularFile(rawPath, `Raw ${spec.family} guest ${program.name}`);
-  verifier(rawPath, { commandCwd: "shared" });
+  verifier(rawPath, {
+    commandCwd: "shared",
+    ...(spec.forkProfile ? { forkProfile: spec.forkProfile } : {}),
+  });
   if (spec.usesLocales) {
     assertRegularFile(`${rawPath}.locales.json`, `${spec.family} locale proof ${program.name}`);
     if (options.localeProof) options.localeProof(rawPath, program.name);

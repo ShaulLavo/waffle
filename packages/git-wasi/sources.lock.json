@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 2,
+  "upstream": {
+    "git": {
+      "name": "Git",
+      "version": "2.56.0",
+      "repository": "https://github.com/git/git",
+      "tag": "v2.56.0",
+      "commit": "a018953688f1b10bddf91bff8747068f5f4746a4",
+      "archive": "https://www.kernel.org/pub/software/scm/git/git-2.56.0.tar.xz",
+      "archiveSha256": "26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3",
+      "archiveBytes": 8489656,
+      "spdx": "GPL-2.0-only",
+      "licensePath": "licenses/LICENSE.git",
+      "licenseSha256": "5b2198d1645f767585e8a88ac0499b04472164c0d2da22e75ecf97ef443ab32e"
+    },
+    "zlib": {
+      "name": "zlib",
+      "version": "1.4",
+      "repository": "https://github.com/madler/zlib",
+      "tag": "v1.4",
+      "archive": "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+      "archiveSha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+      "archiveBytes": 1507140,
+      "spdx": "Zlib",
+      "licensePath": "licenses/LICENSE.zlib",
+      "licenseSha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+    }
+  },
+  "patches": [],
+  "wasiLibc": {
+    "metadataPath": "licenses/wasi-libc.json",
+    "revision": "2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13",
+    "spdx": "Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause"
+  },
+  "spdxClosure": "GPL-2.0-only AND Zlib AND Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause",
+  "adaptation": "Unmodified upstream Git 2.56.0 (NO_PTHREADS) statically linked with pinned zlib 1.4 against Waffle's patched wasi-libc sysroot using the opt-in Phase 1 C fork-to-exec profile (waffle-command-cwd.o, waffle-process.o, waffle-fork.o, and exnref SjLj flags) with zero Git source patches."
+}
