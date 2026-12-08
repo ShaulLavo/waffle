@@ -1,16 +1,21 @@
 import { bytes, type RuntimeReservations } from "../../memory/reservations.js";
 import { isSocketKernelFdToken } from "../../proc/filesystem-codec.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
-import { wakeParkWord } from "../../proc/signals.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { NetConnect } from "../net/outbound.js";
 import {
+  closeSocketLane,
   NET_LANE_BYTES,
   NET_WORD_PARK,
+  type SocketLaneCloseReason,
   type SocketLaneConnection,
 } from "../net/socket-lane-layout.js";
-import type { AttachedSocketLaneHandle, KernelSocketRouter } from "../net/socket-router.js";
+import type {
+  AttachedSocketLaneHandle,
+  KernelSocketRouter,
+  SocketForkResumeTarget,
+} from "../net/socket-router.js";
 import type { WorkerLaunchOptions } from "./contracts.js";
 
 /** Tracks a 68 KiB socket lane SAB and its three I13 alias-holder release witnesses. */
@@ -28,6 +33,8 @@ export interface SocketLaneHold {
   routerSettled: boolean;
   detached: boolean;
   released: boolean;
+  imageKey?: number;
+  router?: KernelSocketRouter;
   attached?: Promise<AttachedSocketLaneHandle | undefined>;
   detachPromise?: Promise<void>;
   unregisterSignalPark?: () => void;
@@ -36,8 +43,16 @@ export interface SocketLaneHold {
 export interface SocketLaneBrokerHost {
   readonly reservations: RuntimeReservations;
   readonly activateSocketRouter?: () => Promise<KernelSocketRouter | undefined>;
+  readonly currentSocketRouter?: () => KernelSocketRouter | undefined;
   suspended(): boolean;
   report(error: unknown): void;
+}
+
+function attachFailureReason(error: unknown): SocketLaneCloseReason {
+  if (error instanceof Error && /pin table|reservation|budget|memory/i.test(error.message)) {
+    return "nobufs";
+  }
+  return "io";
 }
 
 function moduleImportsRuntimeNet(module: WebAssembly.Module): boolean {
@@ -100,6 +115,7 @@ function attachSocketLane(
 ): void {
   const activate = host.activateSocketRouter;
   if (!activate || !filesystem.slotTable || hold.detached) {
+    closeSocketLane(hold.lane, "canceled");
     hold.pagePort.close();
     hold.routerSettled = true;
     tryReleaseSocketLane(host, hold);
@@ -108,9 +124,11 @@ function attachSocketLane(
   hold.attached = activate()
     .then(async (router) => {
       if (!router || hold.detached) {
+        closeSocketLane(hold.lane, "canceled");
         hold.pagePort.close();
         return undefined;
       }
+      hold.router = router;
       const attached = await router.attachWorker({
         vfsPid: filesystem.pid,
         slotTable: filesystem.slotTable!,
@@ -120,14 +138,15 @@ function attachSocketLane(
         ...(connect ? { connect } : {}),
       });
       if (hold.detached) {
+        closeSocketLane(hold.lane, "canceled");
         await attached.detach();
         return undefined;
       }
       return attached;
     })
     .catch((error) => {
+      closeSocketLane(hold.lane, hold.detached ? "canceled" : attachFailureReason(error));
       hold.pagePort.close();
-      wakeParkWord(hold.park);
       if (!hold.detached && !host.suspended()) host.report(error);
       return undefined;
     });
@@ -136,6 +155,7 @@ function attachSocketLane(
 function detachSocketLane(
   host: SocketLaneBrokerHost,
   hold: SocketLaneHold | undefined,
+  onSettled?: (hold: SocketLaneHold) => void,
 ): Promise<void> {
   if (!hold) return Promise.resolve();
   if (hold.detachPromise) return hold.detachPromise;
@@ -143,12 +163,13 @@ function detachSocketLane(
   const unregisterPark = hold.unregisterSignalPark;
   hold.unregisterSignalPark = undefined;
   unregisterPark?.();
-  wakeParkWord(hold.park);
+  closeSocketLane(hold.lane, "canceled");
   if (!hold.postedToGuest) hold.guestPort.close();
   const pending = hold.attached;
   if (!pending) {
     hold.pagePort.close();
     hold.routerSettled = true;
+    onSettled?.(hold);
     tryReleaseSocketLane(host, hold);
     hold.detachPromise = Promise.resolve();
     return hold.detachPromise;
@@ -159,6 +180,7 @@ function detachSocketLane(
     .finally(() => {
       hold.pagePort.close();
       hold.routerSettled = true;
+      onSettled?.(hold);
       tryReleaseSocketLane(host, hold);
     });
   return hold.detachPromise;
@@ -166,6 +188,8 @@ function detachSocketLane(
 
 /** Broker-side coordinator for per-worker 68 KiB socket lanes and their I13 witnesses. */
 export class SocketLaneManager {
+  private readonly holdsByImageKey = new Map<number, Set<SocketLaneHold>>();
+
   constructor(private readonly host: SocketLaneBrokerHost) {}
 
   prepare(
@@ -197,6 +221,15 @@ export class SocketLaneManager {
     connect: NetConnect | undefined,
     registerSignalPark?: (pid: number, park: Int32Array) => () => void,
   ): void {
+    if (hold && !failed && imageKey !== undefined) {
+      hold.imageKey = imageKey;
+      let set = this.holdsByImageKey.get(imageKey);
+      if (!set) {
+        set = new Set();
+        this.holdsByImageKey.set(imageKey, set);
+      }
+      set.add(hold);
+    }
     publishSocketLane(
       this.host,
       hold,
@@ -210,11 +243,51 @@ export class SocketLaneManager {
   }
 
   detach(hold: SocketLaneHold | undefined): Promise<void> {
-    return detachSocketLane(this.host, hold);
+    return detachSocketLane(this.host, hold, (settled) => this.untrackHold(settled));
   }
 
   settleGuest(hold: SocketLaneHold | undefined, proven: boolean): void {
     settleSocketLaneGuest(this.host, hold, proven);
+  }
+
+  /**
+   * Wait for any in-flight asynchronous socket-lane attachment for `imageKey` before fencing so a
+   * Phase 1 fork transition can never overtake `router.attachWorker(...)` (I7).
+   */
+  async fenceForkContext(imageKey: number): Promise<void> {
+    const router = await this.awaitAttachedRouter(imageKey);
+    await router?.fenceForkContext(imageKey);
+  }
+
+  /** Wait for any in-flight socket-lane attachment for `imageKey`, then resume in `target` context. */
+  async resumeForkContext(imageKey: number, target: SocketForkResumeTarget): Promise<void> {
+    const router = await this.awaitAttachedRouter(imageKey);
+    await router?.resumeForkContext(imageKey, target);
+  }
+
+  private async awaitAttachedRouter(imageKey: number): Promise<KernelSocketRouter | undefined> {
+    const holds = this.holdsByImageKey.get(imageKey);
+    let resolvedRouter = this.host.currentSocketRouter?.();
+    if (!holds || holds.size === 0) return resolvedRouter;
+    const pending: Promise<unknown>[] = [];
+    for (const hold of Array.from(holds)) {
+      if (hold.attached) pending.push(hold.attached);
+    }
+    if (pending.length > 0) await Promise.allSettled(pending);
+    resolvedRouter ??= this.host.currentSocketRouter?.();
+    if (resolvedRouter) return resolvedRouter;
+    for (const hold of Array.from(holds)) {
+      if (hold.router) return hold.router;
+    }
+    return undefined;
+  }
+
+  private untrackHold(hold: SocketLaneHold): void {
+    if (hold.imageKey === undefined) return;
+    const set = this.holdsByImageKey.get(hold.imageKey);
+    if (!set) return;
+    set.delete(hold);
+    if (set.size === 0) this.holdsByImageKey.delete(hold.imageKey);
   }
 }
 

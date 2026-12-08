@@ -93,6 +93,7 @@ import {
   NET_WORD_SEQ,
   NET_WORD_STATE,
   NetOp,
+  closeSocketLaneViews,
   decodeWireSockAddr,
   encodeWireSockAddr,
   wakeSocketWord,
@@ -392,6 +393,13 @@ export class KernelSocketRouter {
     return this.freePinIndices.length;
   }
 
+  /** Total active `poll_oneoff` endpoint watches retained across all attached worker lanes. */
+  get pollWatchCount(): number {
+    let total = 0;
+    for (const lane of this.lanes.values()) total += lane.pollWatches.size;
+    return total;
+  }
+
   /** Attach one guest Worker's ticketed 68 KiB socket lane and port to this router. */
   async attachWorker(options: AttachSocketLaneOptions): Promise<AttachedSocketLaneHandle> {
     if (this.disposed || !this.pagePinWords) {
@@ -482,8 +490,7 @@ export class KernelSocketRouter {
       lane.activeControl.cancelled = true;
       lane.activeControl.onCancel?.();
     }
-    wakeSocketWord(lane.park);
-    wakeSocketWord(lane.pollNotify);
+    closeSocketLaneViews(lane.words, lane.park, lane.pollNotify, "canceled");
     const cancelReservations = this.fs
       .cancelWorkerSocketReservations(lane.ownerToken)
       .catch(() => {});
@@ -658,7 +665,7 @@ export class KernelSocketRouter {
       case NetOp.SETSOCKOPT:
         return this.opSetSockOpt(lane, arg0, arg1, payload);
       case NetOp.SEND:
-        return this.opSend(lane, control, arg0, payload);
+        return this.opSend(lane, control, arg0, arg1, payload);
       case NetOp.RECV:
         return this.opRecv(lane, control, arg0, arg1, arg2);
       case NetOp.SHUTDOWN:
@@ -920,6 +927,9 @@ export class KernelSocketRouter {
     addr: KernelSocketAddr,
     nonBlock: boolean,
   ): Promise<ReplySpec> {
+    if (endpoint.fdsClosed) return doneReply(EBADF);
+    if (this.disposed || lane.detached) return doneReply(ECANCELED);
+    if (isOpCancelled(lane, control)) return restartReply(true);
     const result = this.sockets.connectTcp(endpoint, addr, lane.connect);
     if (result.kind === "connected") return doneReply(0);
     if (result.kind === "error") return doneReply(result.errno);
@@ -953,6 +963,9 @@ export class KernelSocketRouter {
     nonBlock: boolean,
   ): Promise<ReplySpec> {
     if (path.length === 0) return doneReply(EINVAL);
+    if (endpoint.fdsClosed) return doneReply(EBADF);
+    if (this.disposed || lane.detached) return doneReply(ECANCELED);
+    if (isOpCancelled(lane, control)) return restartReply(true);
     const isAbstract = path.charCodeAt(0) === 0;
     let resolvedKey: PosixSocketKey | undefined;
     if (!isAbstract) {
@@ -1117,9 +1130,9 @@ export class KernelSocketRouter {
     for (;;) {
       if (listener.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) return doneReply(ECANCELED);
+      if (isOpCancelled(lane, control)) return restartReply(false);
       if (listener.pendingAccepts.some((entry) => entry.claimedBy === undefined)) return "ready";
       if (nonBlock) return doneReply(EAGAIN);
-      if (isOpCancelled(lane, control)) return restartReply(false);
       await this.waitEndpointChange(lane, control, listener, 0);
     }
   }
@@ -1218,6 +1231,7 @@ export class KernelSocketRouter {
     lane: AttachedLane,
     control: ActiveOpControl,
     flags: number,
+    elapsedMs: number,
     payload: Uint8Array,
   ): Promise<ReplySpec> {
     if ((flags & ~NET_MSG_KNOWN_MASK) !== 0) return doneReply(ENOTSUP);
@@ -1226,9 +1240,12 @@ export class KernelSocketRouter {
     try {
       const ep = claimed.endpoint;
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
-      const timeoMs = timeoutMsOf(ep.sndTimeoSec, ep.sndTimeoUsec);
-      const deadline = timeoMs > 0 ? Date.now() + timeoMs : 0;
-      return await this.sendLoop(lane, control, ep, payload, nonBlock, timeoMs > 0, deadline);
+      const baseTimeo = timeoutMsOf(ep.sndTimeoSec, ep.sndTimeoUsec);
+      const timed = baseTimeo > 0;
+      const remainingTimeo = timed ? Math.max(0, baseTimeo - Math.max(0, elapsedMs)) : 0;
+      if (timed && elapsedMs > 0 && remainingTimeo <= 0) return doneReply(EAGAIN);
+      const deadline = timed ? Date.now() + remainingTimeo : 0;
+      return await this.sendLoop(lane, control, ep, payload, nonBlock, timed, deadline);
     } finally {
       claimed.release();
     }
@@ -1246,6 +1263,7 @@ export class KernelSocketRouter {
     for (;;) {
       if (ep.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) return doneReply(ECANCELED);
+      if (isOpCancelled(lane, control)) return restartReply(timed);
       const pendingErr = ep.takeSoError();
       if (pendingErr !== 0) return doneReply(pendingErr);
       if (ep.state === "connecting") {
@@ -1316,11 +1334,14 @@ export class KernelSocketRouter {
     while (ep.state === "connecting") {
       if (ep.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) return doneReply(ECANCELED);
+      if (isOpCancelled(lane, control)) return restartReply(timed);
       if (nonBlock) return doneReply(EAGAIN);
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
       if (waitRes !== "changed") return waitRes;
     }
     if (ep.fdsClosed) return doneReply(EBADF);
+    if (this.disposed || lane.detached) return doneReply(ECANCELED);
+    if (isOpCancelled(lane, control)) return restartReply(timed);
     if (ep.state !== "connected") {
       const pendingErr = ep.takeSoError();
       return doneReply(pendingErr !== 0 ? pendingErr : ENOTCONN);
@@ -1356,6 +1377,7 @@ export class KernelSocketRouter {
         return this.commitPeekSnapshot(lane, ep, cap);
       }
       if (ep.queuedBytes === 0 && terminal) {
+        if (isOpCancelled(lane, control)) return restartReply(timed);
         if (ep.peerReset || ep.peekSoError() !== 0) {
           const err = ep.takeSoError();
           return doneReply(err || ECONNRESET);
@@ -1410,6 +1432,7 @@ export class KernelSocketRouter {
         return doneReply(0, data.byteLength, stopAfter, 0, 0, data);
       }
       if (ep.queuedBytes === 0 && terminal) {
+        if (isOpCancelled(lane, control)) return restartReply(timed);
         if (ep.peerReset || ep.peekSoError() !== 0) {
           const err = ep.takeSoError();
           return doneReply(err || ECONNRESET);

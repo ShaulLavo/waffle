@@ -249,7 +249,7 @@ export class ProcessImages {
   #operations?: OperationOwner;
   #operationsUnavailable = false;
 
-  readonly #socketLanes: SocketLaneManager;
+  readonly socketLanes: SocketLaneManager;
 
   constructor(
     private readonly options: Pick<
@@ -263,6 +263,7 @@ export class ProcessImages {
       | "observeOperations"
       | "processesPrivate"
       | "activateSocketRouter"
+      | "currentSocketRouter"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -281,9 +282,10 @@ export class ProcessImages {
       options.reservations,
       () => options.processesPrivate?.() ?? true,
     );
-    this.#socketLanes = new SocketLaneManager({
+    this.socketLanes = new SocketLaneManager({
       reservations: options.reservations,
       activateSocketRouter: options.activateSocketRouter,
+      currentSocketRouter: options.currentSocketRouter,
       suspended: () => host.suspended(),
       report: (error) => host.report(error),
     });
@@ -1028,7 +1030,7 @@ export class ProcessImages {
       connection = this.connectWorkerFilesystem(filesystem, ticket.arena, operations);
       if (readOutcome(context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker construction");
-      child.socketLane = this.#socketLanes.prepare(options, transport, filesystem);
+      child.socketLane = this.socketLanes.prepare(options, transport, filesystem);
       workerImage.construct(
         this.owners.workers,
         options.worker,
@@ -1073,7 +1075,7 @@ export class ProcessImages {
       notifications: child.notifications?.connection,
       terminalOutput: output.buffer,
       network: options.network?.connection,
-      socketLane: this.#socketLanes.connectionOf(socketHold),
+      socketLane: this.socketLanes.connectionOf(socketHold),
       graphics: options.graphics?.connection,
     };
     const group = child.group?.launch();
@@ -1086,12 +1088,12 @@ export class ProcessImages {
         child.failed = true;
         this.disposeNotifications(child);
         request.filesystem.port.close();
-        this.#socketLanes.closeGuestPort(socketHold);
+        this.socketLanes.closeGuestPort(socketHold);
         processOwner?.attachments.close();
         this.disposeNetwork(child);
       },
     });
-    this.#socketLanes.publish(
+    this.socketLanes.publish(
       socketHold,
       child.failed,
       context.pid,
@@ -1119,7 +1121,7 @@ export class ProcessImages {
       const owner = this.host.processOwnerImage(
         transport,
         filesystem,
-        this.#socketLanes.ownerExtra(socketHold),
+        this.socketLanes.ownerExtra(socketHold),
       );
       if (!owner) return undefined;
       if (socketHold) socketHold.postedToOwner = true;
@@ -1309,7 +1311,7 @@ export class ProcessImages {
   }
   private disposeNetwork(child: RuntimeChild): void {
     this.settlePorts(child);
-    void this.#socketLanes.detach(child.socketLane);
+    void this.socketLanes.detach(child.socketLane);
     try {
       child.graphics?.dispose();
     } catch (error) {
@@ -1479,7 +1481,7 @@ export class ProcessImages {
           this.#lifetimes.workerStopped(child.transport.lifetime, true);
           if (child.ownerImage !== undefined)
             this.host.processOwnerImageStopped(child.ownerImage, true);
-          this.#socketLanes.settleGuest(child.socketLane, true);
+          this.socketLanes.settleGuest(child.socketLane, true);
           if (this.children.get(child.context.pid) === child)
             this.children.delete(child.context.pid);
           this.host.retireController(child.context.pid, child.controller);
@@ -1544,7 +1546,7 @@ export class ProcessImages {
       this.#directories.stopped(directory, token, proven);
       this.#lifetimes.workerStopped(child.transport.lifetime, proven);
       if (ownerImage !== undefined) this.host.processOwnerImageStopped(ownerImage, proven);
-      this.#socketLanes.settleGuest(child.socketLane, proven);
+      this.socketLanes.settleGuest(child.socketLane, proven);
     };
     if (child.group || !detached) {
       // A group member's stop is no exit proof: its Worker may still map its lanes.
@@ -1580,8 +1582,7 @@ export class ProcessImages {
     child.stopped = true;
     const errors: unknown[] = [];
     this.disposeNetwork(child);
-    if (child.socketLane)
-      await settleStop(() => this.#socketLanes.detach(child.socketLane), errors);
+    if (child.socketLane) await settleStop(() => this.socketLanes.detach(child.socketLane), errors);
     if (child.graphics) await settleStop(() => child.graphics!.retired(), errors);
     if (child.notifications) await this.stopNotifications(child, errors);
     await settleStop(

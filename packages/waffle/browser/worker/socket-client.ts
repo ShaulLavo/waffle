@@ -36,6 +36,7 @@ import {
   NET_WORD_ARG2,
   NET_WORD_ARG3,
   NET_WORD_CANCEL,
+  NET_WORD_CLOSED,
   NET_WORD_DESC_ID,
   NET_WORD_FD,
   NET_WORD_INCARNATION,
@@ -181,6 +182,7 @@ export class KernelSocketClient {
   private readonly signalRestartPolicy: SignalRestartPolicy | undefined;
   private nextSeq = 1;
   private disposed = false;
+  private pollWatched = false;
 
   constructor(options: KernelSocketClientOptions) {
     const sab = options.connection.lane;
@@ -330,12 +332,14 @@ export class KernelSocketClient {
       return this.finishSendSingle(grant, data, flags);
     }
     const nonBlockFlag = (flags & NET_MSG_DONTWAIT) !== 0;
+    const startMs = dateNow();
     let offset = 0;
     while (offset < total) {
       const end = Math.min(total, offset + NET_LANE_PAYLOAD_BYTES);
       const chunkLen = end - offset;
       const chunk = typedArraySubarray(data, offset, end);
-      const reply = this.request(NetOp.SEND, grant, flags, 0, 0, 0, chunk, true);
+      const elapsedMs = offset > 0 ? Math.min(0x7fffffff, Math.max(0, dateNow() - startMs)) : 0;
+      const reply = this.request(NetOp.SEND, grant, flags, elapsedMs, 0, 0, chunk, true);
       if (reply.kind !== NET_REPLY_DONE) {
         if (offset > 0) return { errno: 0, count: offset };
         if (this.resolveRestart(reply.kind) === "restart") continue;
@@ -380,11 +384,13 @@ export class KernelSocketClient {
       undefined,
       false,
     );
+    if (watch && reply.errno === 0) this.pollWatched = true;
     return { errno: reply.errno, mask: reply.val0 };
   }
 
   pollUnwatch(): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.pollWatched) return;
+    this.pollWatched = false;
     this.post({ type: "poll-unwatch" });
   }
 
@@ -502,6 +508,18 @@ export class KernelSocketClient {
     postPortMessage(this.port, message);
   }
 
+  private errorReply(errno: number): RawReply {
+    return {
+      kind: NET_REPLY_DONE,
+      errno,
+      val0: 0,
+      val1: 0,
+      val2: 0,
+      val3: 0,
+      payloadLen: 0,
+    };
+  }
+
   private request(
     op: NetOpCode,
     grant: SocketDescriptorGrant | undefined,
@@ -513,17 +531,9 @@ export class KernelSocketClient {
     interruptible: boolean,
   ): RawReply {
     this.checkActive();
-    if (this.disposed) {
-      return {
-        kind: NET_REPLY_DONE,
-        errno: EBADF,
-        val0: 0,
-        val1: 0,
-        val2: 0,
-        val3: 0,
-        payloadLen: 0,
-      };
-    }
+    if (this.disposed) return this.errorReply(EBADF);
+    const closedErrno = atomicsLoad(this.words, NET_WORD_CLOSED);
+    if (closedErrno !== 0) return this.errorReply(closedErrno);
     const seq = this.nextSeq++;
     const payloadLen = payload ? typedArrayLength(payload) : 0;
     if (payload && payloadLen > 0) {
@@ -555,6 +565,11 @@ export class KernelSocketClient {
     for (;;) {
       const parkSeq = atomicsLoad(this.park, 0);
       if (atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE) break;
+      const closedErrno = atomicsLoad(this.words, NET_WORD_CLOSED);
+      if (closedErrno !== 0) {
+        atomicsStore(this.words, NET_WORD_STATE, NET_STATE_IDLE);
+        return this.errorReply(closedErrno);
+      }
       let fatalError: unknown;
       let hasFatal = false;
       try {
@@ -700,6 +715,10 @@ export class KernelSocketStream implements Stream {
       hangup: (mask & NET_POLL_HANGUP) !== 0,
       ...((mask & NET_POLL_ERROR) !== 0 ? { error: 1 } : {}),
     };
+  }
+
+  unwatchReadiness(): void {
+    this.client.pollUnwatch();
   }
 
   close(): void {

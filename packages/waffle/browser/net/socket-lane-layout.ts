@@ -32,6 +32,8 @@ export const NET_WORD_REPLY_VAL3 = 21;
 export const NET_WORD_REPLY_LEN = 22;
 /** Dedicated poll-readiness notification word (bumped on socket readiness transitions, not RPC replies). */
 export const NET_WORD_POLL_NOTIFY = 24;
+/** Monotonic terminal closed/failed lane errno (0 = live; non-zero = WASI errno published by Page). */
+export const NET_WORD_CLOSED = 25;
 
 export const NET_STATE_IDLE = 0;
 export const NET_STATE_PENDING = 1;
@@ -140,6 +142,45 @@ export interface SocketLaneConnection {
 export function wakeSocketWord(word: Int32Array): void {
   Atomics.add(word, 0, 1);
   Atomics.notify(word, 0);
+}
+
+export type SocketLaneCloseReason = "canceled" | "io" | "nobufs";
+
+const NET_ERRNO_CANCELED = 11;
+const NET_ERRNO_IO = 29;
+const NET_ERRNO_NOBUFS = 42;
+
+function closeReasonErrno(reason: SocketLaneCloseReason): number {
+  if (reason === "nobufs") return NET_ERRNO_NOBUFS;
+  if (reason === "io") return NET_ERRNO_IO;
+  return NET_ERRNO_CANCELED;
+}
+
+/**
+ * Permanently mark a socket lane closed/failed using pre-created typed views and wake both
+ * `NET_WORD_PARK` and `NET_WORD_POLL_NOTIFY` so no guest wait can hang.
+ */
+export function closeSocketLaneViews(
+  words: Int32Array,
+  park: Int32Array,
+  pollNotify: Int32Array,
+  reason: SocketLaneCloseReason,
+): void {
+  Atomics.compareExchange(words, NET_WORD_CLOSED, 0, closeReasonErrno(reason));
+  wakeSocketWord(park);
+  wakeSocketWord(pollNotify);
+}
+
+/**
+ * Permanently mark a socket lane SAB closed/failed with `reason` and wake both park and poll words.
+ */
+export function closeSocketLane(lane: SharedArrayBuffer, reason: SocketLaneCloseReason): void {
+  closeSocketLaneViews(
+    new Int32Array(lane, 0, NET_LANE_HEADER_BYTES / 4),
+    new Int32Array(lane, NET_WORD_PARK * 4, 1),
+    new Int32Array(lane, NET_WORD_POLL_NOTIFY * 4, 1),
+    reason,
+  );
 }
 
 const utf8Encoder = new TextEncoder();

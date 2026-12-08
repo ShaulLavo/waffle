@@ -832,9 +832,12 @@ export class ProcessOwnerService {
       throw new ProcessError(ProcessErrno.AGAIN, "image is already in fork child mode");
     }
     image.forkTransitioning = true;
+    let fenced = false;
+    let enteredChildKey: bigint | undefined;
     try {
       if (image.root.fenceForkContexts) {
         await this.requestPageForkFence(image.root.key, imageKey);
+        fenced = true;
       }
       if (image.retired || this.faulted || !this.live(image.root)) {
         throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
@@ -844,19 +847,32 @@ export class ProcessOwnerService {
         childVfsPid,
         childTaskPid,
       );
+      enteredChildKey = childContextKey;
       if (image.retired || this.faulted || !this.live(image.root)) {
         await this.kernel.forkExitChild(parentLaneId, childContextKey, "exit").catch(() => {});
+        enteredChildKey = undefined;
         throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
       }
-      image.activeForkChild = { parentLaneId, childContextKey, childVfsPid, childTaskPid };
       if (image.root.fenceForkContexts) {
         await this.requestPageForkResume(image.root.key, imageKey, {
           kind: "child",
           vfsPid: childVfsPid,
           contextKey: childContextKey,
         });
+        fenced = false;
       }
+      image.activeForkChild = { parentLaneId, childContextKey, childVfsPid, childTaskPid };
       return childContextKey;
+    } catch (error) {
+      if (enteredChildKey !== undefined) {
+        await this.kernel.forkExitChild(parentLaneId, enteredChildKey, "exit").catch(() => {});
+      }
+      if (fenced && !image.retired && !this.faulted && this.live(image.root)) {
+        await this.requestPageForkResume(image.root.key, imageKey, { kind: "parent" }).catch(
+          () => {},
+        );
+      }
+      throw error;
     } finally {
       image.forkTransitioning = false;
     }

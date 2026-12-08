@@ -2,20 +2,49 @@ import { afterEach, expect, test } from "bun:test";
 import { KernelSocketTable } from "../browser/net/endpoints.js";
 import { NetNamespace } from "../browser/net/namespace.js";
 import {
+  encodeWireSockAddr,
   NET_DOMAIN_INET4,
   NET_DOMAIN_UNIX,
   NET_LANE_BYTES,
+  NET_LANE_HEADER_BYTES,
   NET_PROTO_TCP,
+  NET_REPLY_DONE,
+  NET_REPLY_RESTART,
+  NET_REPLY_RESTART_NOHAND,
+  NET_SO_SNDTIMEO,
+  NET_SOL_SOCKET,
+  NET_STATE_DONE,
+  NET_STATE_IDLE,
+  NET_STATE_PENDING,
   NET_TYPE_STREAM,
+  NET_WORD_ARG0,
+  NET_WORD_ARG1,
+  NET_WORD_ARG2,
+  NET_WORD_CANCEL,
+  NET_WORD_DESC_ID,
+  NET_WORD_FD,
+  NET_WORD_INCARNATION,
+  NET_WORD_OP,
+  NET_WORD_PAYLOAD_LEN,
+  NET_WORD_POLL_NOTIFY,
+  NET_WORD_REPLY_ERRNO,
+  NET_WORD_REPLY_KIND,
+  NET_WORD_REPLY_VAL0,
+  NET_WORD_REPLY_VAL2,
+  NET_WORD_SEQ,
+  NET_WORD_STATE,
+  NetOp,
 } from "../browser/net/socket-lane-layout.js";
 import {
   KernelSocketRouter,
   PAGE_PIN_TABLE_BYTES,
+  type SocketForkResumeTarget,
   type SocketKernelBridge,
 } from "../browser/net/socket-router.js";
 import { SignalDispatch } from "../browser/process-broker/signal-dispatch.js";
 import { SocketLaneManager } from "../browser/process-broker/socket-lanes.js";
-import { ECANCELED, EINTR, SUCCESS } from "../core/control/errno.js";
+import { ECANCELED, EINTR, ENOBUFS, SUCCESS } from "../core/control/errno.js";
+import { readSharedSlot } from "../vfs/kernel/slot-table.js";
 import {
   SharedMemoryAdmissionError,
   SharedMemoryLedger,
@@ -863,3 +892,585 @@ test("createRuntime() parent runtime_net socketpair inherited by child Wasm modu
   expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 });
   expect(dec.decode(res.stdout.bytes)).toBe("hello-via-inherited-socket");
 }, 60_000);
+
+// ---------------------------------------------------------------------------
+// 6. Review regression suite (fork failure/race, pre-dispatch cancel, attach failure,
+//    shared SO_SNDTIMEO deadline, and poll_oneoff unwatch cleanup)
+// ---------------------------------------------------------------------------
+
+test("I7 failed forkEnterChild resumes the parent socket lane instead of leaving it fenced", async () => {
+  const h = await createNetHarness();
+  const rootTransport = createWorkerProcessTransport({ cwd: "/" });
+  const imageKey = 404;
+  const w = await h.spawnWorker({ imageKey });
+  const spawnLane = h.fs.openSpawnLane(() => {});
+  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+  const pipeRegistry = new PipePublicationRegistry();
+  const vfsAllocator = createIdentityAllocator();
+  let fenceCount = 0;
+  const resumeTargets: SocketForkResumeTarget[] = [];
+  const service = new ProcessOwnerService({
+    postMessage(message: OwnerPageMessage) {
+      if (message.type === "fence-fork-context") {
+        fenceCount++;
+        void h.router.fenceForkContext(message.imageKey).then(
+          () => service.handle({ type: "fork-context-fenced", id: message.id, ok: true }),
+          () => service.handle({ type: "fork-context-fenced", id: message.id, ok: false }),
+        );
+      }
+      if (message.type === "resume-fork-context") {
+        resumeTargets.push(message.target);
+        void h.router.resumeForkContext(message.imageKey, message.target).then(
+          () => service.handle({ type: "fork-context-resumed", id: message.id, ok: true }),
+          () => service.handle({ type: "fork-context-resumed", id: message.id, ok: false }),
+        );
+      }
+    },
+  });
+
+  try {
+    service.handle({ type: "doorbell", doorbell });
+    service.handle({ type: "kernel", lane: spawnLane.sab, epoch: spawnLane.ownerEpoch });
+    service.handle({
+      type: "root",
+      key: 1,
+      directory: rootTransport.directory,
+      identity: rootTransport.identity,
+      pipeRegistry: pipeRegistry.handle(),
+      vfsAllocator,
+      fenceForkContexts: true,
+    });
+    const reqArea = allocateOwnerRequestArea();
+    service.handle({
+      type: "image",
+      key: imageKey,
+      root: 1,
+      directory: rootTransport.directory,
+      slot: rootTransport.slot,
+      pid: rootTransport.pid,
+      generation: rootTransport.generation,
+      vfsPid: w.identity.pid,
+      caller: ROOT_CALLER,
+      lane: reqArea.lane,
+      body: reqArea.body,
+      parkLane: w.laneSab,
+    });
+
+    const pair = await w.call<{ errno: number; fds: number[] }>({
+      op: "socketpair",
+      domain: NET_DOMAIN_UNIX,
+      type: NET_TYPE_STREAM,
+      protocol: 0,
+    });
+    expect(pair.errno).toBe(SUCCESS);
+
+    // Real fs-kernel rejects forkEnterChild for a nonexistent parentLaneId while the parent stays live.
+    await expect(service.enterForkChild(imageKey, 999_999, 200, 200)).rejects.toThrow();
+    expect(fenceCount).toBe(1);
+    expect(resumeTargets).toEqual([{ kind: "parent" }]);
+
+    // Subsequent parent socket calls succeed instead of returning ECANCELED indefinitely.
+    const sent = await w.call<{ errno: number; written: number }>({
+      op: "send",
+      fd: pair.fds[0]!,
+      data: enc.encode("still-live"),
+      flags: 0,
+    });
+    expect(sent).toMatchObject({ errno: SUCCESS, written: 10 });
+    const got = await w.call<{ errno: number; data: Uint8Array }>({
+      op: "recv",
+      fd: pair.fds[1]!,
+      len: 16,
+      flags: 0,
+    });
+    expect(got.errno).toBe(SUCCESS);
+    expect(dec.decode(got.data)).toBe("still-live");
+  } finally {
+    service.stop();
+    await h.fs.fenceSpawnLane(spawnLane.laneId);
+    h.fs.releaseSpawnLane(spawnLane.laneId);
+    await h.dispose();
+  }
+}, 30_000);
+
+test("I7 SocketLaneManager.fenceForkContext waits for in-flight async socket-lane attachment", async () => {
+  const h = await createNetHarness();
+  const parentIdentity = h.fs.createIdentity();
+  const parentConn = h.fs.connect(parentIdentity);
+  parentConn.port.close();
+  const childIdentity = h.fs.createIdentity();
+  const childConn = h.fs.connect(childIdentity);
+  childConn.port.close();
+
+  const activateGate = Promise.withResolvers<void>();
+  let activated = false;
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(NET_LANE_BYTES * 4),
+    counts: BOUNDED_COUNTS,
+  });
+  const ledger = new SharedMemoryLedger(platform, ALLOCATIONS).openRuntime(platform);
+  const mgr = new SocketLaneManager({
+    reservations: ledger,
+    activateSocketRouter: async () => {
+      await activateGate.promise;
+      activated = true;
+      return h.router;
+    },
+    currentSocketRouter: () => (activated ? h.router : undefined),
+    suspended: () => false,
+    report: () => {},
+  });
+  const dummyNetModule = new WebAssembly.Module(buildNetParentSpawnEchoWasm());
+  const fakeLaunch = {
+    request: { module: dummyNetModule },
+  } as unknown as Parameters<SocketLaneManager["prepare"]>[0];
+  const fakeTransport = { resources: [] } as unknown as Parameters<SocketLaneManager["prepare"]>[1];
+  const hold = mgr.prepare(fakeLaunch, fakeTransport, parentIdentity)!;
+
+  try {
+    const imageKey = 303;
+    mgr.publish(hold, false, parentIdentity.pid, parentIdentity, imageKey, undefined);
+
+    // Fork starts BEFORE activateSocketRouter resolves: fence must wait for attachment.
+    let fenceResolved = false;
+    const fencePromise = mgr.fenceForkContext(imageKey).then(() => {
+      fenceResolved = true;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fenceResolved).toBe(false);
+
+    // Release activation: fence attaches, fences, and resolves; resume switches to child context.
+    activateGate.resolve();
+    await fencePromise;
+    expect(fenceResolved).toBe(true);
+
+    const childRef = await h.fs.socketKernelBridge().getProcessContext(childIdentity.pid);
+    await mgr.resumeForkContext(imageKey, {
+      kind: "child",
+      vfsPid: childIdentity.pid,
+      contextKey: childRef.contextKey,
+    });
+
+    // Issue NetOp.SOCKET over the lane: the newly created fd MUST be installed in childIdentity!
+    const words = new Int32Array(hold.lane, 0, NET_LANE_HEADER_BYTES / 4);
+    Atomics.store(words, NET_WORD_CANCEL, 0);
+    Atomics.store(words, NET_WORD_SEQ, 1);
+    Atomics.store(words, NET_WORD_OP, NetOp.SOCKET);
+    Atomics.store(words, NET_WORD_ARG0, NET_DOMAIN_INET4);
+    Atomics.store(words, NET_WORD_ARG1, NET_TYPE_STREAM);
+    Atomics.store(words, NET_WORD_ARG2, NET_PROTO_TCP);
+    Atomics.store(words, NET_WORD_PAYLOAD_LEN, 0);
+    Atomics.store(words, NET_WORD_STATE, NET_STATE_PENDING);
+    hold.guestPort.postMessage({ type: "request", seq: 1 });
+    while (Atomics.load(words, NET_WORD_STATE) !== NET_STATE_DONE) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    expect(Atomics.load(words, NET_WORD_REPLY_ERRNO)).toBe(SUCCESS);
+    const createdFd = Atomics.load(words, NET_WORD_REPLY_VAL0);
+    expect(readSharedSlot(new Int32Array(childIdentity.slotTable!), createdFd)).toBeDefined();
+    expect(readSharedSlot(new Int32Array(parentIdentity.slotTable!), createdFd)).toBeUndefined();
+  } finally {
+    await mgr.detach(hold);
+    mgr.settleGuest(hold, true);
+    await h.fs.quiesce(childIdentity);
+    await h.fs.reap(childIdentity);
+    await h.fs.quiesce(parentIdentity);
+    await h.fs.reap(parentIdentity);
+    await h.dispose();
+  }
+}, 30_000);
+
+test("I10 pre-published NET_WORD_CANCEL prevents side effects across send, connect, recv, and accept4", async () => {
+  const h = await createNetHarness();
+  const identity = h.fs.createIdentity();
+  const fsConn = h.fs.connect(identity);
+  fsConn.port.close();
+  const slotWords = new Int32Array(identity.slotTable!);
+  const laneSab = new SharedArrayBuffer(NET_LANE_BYTES);
+  const words = new Int32Array(laneSab, 0, NET_LANE_HEADER_BYTES / 4);
+  const payload = new Uint8Array(laneSab, NET_LANE_HEADER_BYTES);
+  const ch = new MessageChannel();
+  let outboundCalls = 0;
+  const attached = await h.router.attachWorker({
+    vfsPid: identity.pid,
+    slotTable: identity.slotTable!,
+    lane: laneSab,
+    port: ch.port1,
+    connect: () => {
+      outboundCalls++;
+      return {
+        write: () => 0,
+        consumed: () => {},
+        shutdown: () => {},
+        close: () => {},
+      };
+    },
+  });
+
+  let seq = 1;
+  const rawReq = async (opts: {
+    op: number;
+    fd?: number;
+    arg0?: number;
+    arg1?: number;
+    arg2?: number;
+    bytes?: Uint8Array;
+    preCancel?: boolean;
+  }) => {
+    const snap = opts.fd !== undefined ? readSharedSlot(slotWords, opts.fd) : undefined;
+    const len = opts.bytes?.byteLength ?? 0;
+    if (opts.bytes && len > 0) payload.set(opts.bytes, 0);
+    Atomics.store(words, NET_WORD_CANCEL, opts.preCancel ? 1 : 0);
+    Atomics.store(words, NET_WORD_SEQ, seq);
+    Atomics.store(words, NET_WORD_OP, opts.op);
+    Atomics.store(words, NET_WORD_FD, opts.fd ?? -1);
+    Atomics.store(words, NET_WORD_DESC_ID, snap?.descId ?? 0);
+    Atomics.store(words, NET_WORD_INCARNATION, snap?.slotIncarnation ?? 0);
+    Atomics.store(words, NET_WORD_ARG0, opts.arg0 ?? 0);
+    Atomics.store(words, NET_WORD_ARG1, opts.arg1 ?? 0);
+    Atomics.store(words, NET_WORD_ARG2, opts.arg2 ?? 0);
+    Atomics.store(words, NET_WORD_PAYLOAD_LEN, len);
+    Atomics.store(words, NET_WORD_STATE, NET_STATE_PENDING);
+    ch.port2.postMessage({ type: "request", seq });
+    seq++;
+    while (Atomics.load(words, NET_WORD_STATE) !== NET_STATE_DONE) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const res = {
+      kind: Atomics.load(words, NET_WORD_REPLY_KIND),
+      errno: Atomics.load(words, NET_WORD_REPLY_ERRNO),
+      val0: Atomics.load(words, NET_WORD_REPLY_VAL0),
+      val2: Atomics.load(words, NET_WORD_REPLY_VAL2),
+    };
+    Atomics.store(words, NET_WORD_STATE, NET_STATE_IDLE);
+    return res;
+  };
+
+  try {
+    // 1. Pre-cancelled SEND writes zero bytes.
+    const pair = await rawReq({
+      op: NetOp.SOCKETPAIR,
+      arg0: NET_DOMAIN_UNIX,
+      arg1: NET_TYPE_STREAM,
+    });
+    expect(pair.errno).toBe(SUCCESS);
+    const [fdA, fdB] = [pair.val0, pair.val2];
+    const cancelSend = await rawReq({
+      op: NetOp.SEND,
+      fd: fdA,
+      bytes: enc.encode("must-not-send"),
+      preCancel: true,
+    });
+    expect(cancelSend.kind).toBe(NET_REPLY_RESTART);
+    const epB = h.sockets.get(readSharedSlot(slotWords, fdB)!.endpointId)!;
+    expect(epB.queuedBytes).toBe(0);
+
+    // 2. Pre-cancelled RECV consumes zero bytes when data is already queued.
+    const realSend = await rawReq({ op: NetOp.SEND, fd: fdA, bytes: enc.encode("keep5") });
+    expect(realSend.errno).toBe(SUCCESS);
+    expect(epB.queuedBytes).toBe(5);
+    const cancelRecv = await rawReq({ op: NetOp.RECV, fd: fdB, arg0: 5, preCancel: true });
+    expect(cancelRecv.kind).toBe(NET_REPLY_RESTART);
+    expect(epB.queuedBytes).toBe(5);
+
+    // 3. Pre-cancelled TCP CONNECT never invokes connectTcp / outbound connector.
+    const tcpSock = await rawReq({
+      op: NetOp.SOCKET,
+      arg0: NET_DOMAIN_INET4,
+      arg1: NET_TYPE_STREAM,
+      arg2: NET_PROTO_TCP,
+    });
+    expect(tcpSock.errno).toBe(SUCCESS);
+    const cancelConn = await rawReq({
+      op: NetOp.CONNECT,
+      fd: tcpSock.val0,
+      bytes: encodeWireSockAddr({ domain: 1, address: "203.0.113.10", port: 80 }),
+      preCancel: true,
+    });
+    expect(cancelConn.kind).toBe(NET_REPLY_RESTART_NOHAND);
+    expect(outboundCalls).toBe(0);
+
+    // 4. Pre-cancelled ACCEPT4 leaves a pending connection unclaimed in the listener queue.
+    const srv = await rawReq({
+      op: NetOp.SOCKET,
+      arg0: NET_DOMAIN_INET4,
+      arg1: NET_TYPE_STREAM,
+      arg2: NET_PROTO_TCP,
+    });
+    expect(
+      (
+        await rawReq({
+          op: NetOp.BIND,
+          fd: srv.val0,
+          bytes: encodeWireSockAddr({ domain: 1, address: "127.0.0.1", port: 0 }),
+        })
+      ).errno,
+    ).toBe(SUCCESS);
+    expect((await rawReq({ op: NetOp.LISTEN, fd: srv.val0, arg0: 8 })).errno).toBe(SUCCESS);
+    const epSrv = h.sockets.get(readSharedSlot(slotWords, srv.val0)!.endpointId)!;
+    const srvPort = (epSrv.localAddr as { domain: 1; port: number }).port;
+    const cli = await rawReq({
+      op: NetOp.SOCKET,
+      arg0: NET_DOMAIN_INET4,
+      arg1: NET_TYPE_STREAM,
+      arg2: NET_PROTO_TCP,
+    });
+    expect(
+      (
+        await rawReq({
+          op: NetOp.CONNECT,
+          fd: cli.val0,
+          bytes: encodeWireSockAddr({ domain: 1, address: "127.0.0.1", port: srvPort }),
+        })
+      ).errno,
+    ).toBe(SUCCESS);
+    expect(epSrv.pendingAccepts.length).toBe(1);
+    const cancelAccept = await rawReq({ op: NetOp.ACCEPT4, fd: srv.val0, preCancel: true });
+    expect(cancelAccept.kind).toBe(NET_REPLY_RESTART);
+    expect(epSrv.pendingAccepts.length).toBe(1);
+    const realAccept = await rawReq({ op: NetOp.ACCEPT4, fd: srv.val0 });
+    expect(realAccept.kind).toBe(NET_REPLY_DONE);
+    expect(realAccept.errno).toBe(SUCCESS);
+  } finally {
+    ch.port2.close();
+    await attached.detach();
+    await h.fs.quiesce(identity);
+    await h.fs.reap(identity);
+    await h.dispose();
+  }
+}, 30_000);
+
+test("SocketLaneManager activation failure publishes terminal NET_WORD_CLOSED so parked and later guest ops never hang", async () => {
+  const h = await createNetHarness();
+  const identity = h.fs.createIdentity();
+  const fsConn = h.fs.connect(identity);
+  const failGate = Promise.withResolvers<never>();
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(NET_LANE_BYTES * 4),
+    counts: BOUNDED_COUNTS,
+  });
+  const ledger = new SharedMemoryLedger(platform, ALLOCATIONS).openRuntime(platform);
+  const reported: unknown[] = [];
+  const mgr = new SocketLaneManager({
+    reservations: ledger,
+    activateSocketRouter: () => failGate.promise,
+    suspended: () => false,
+    report: (error) => reported.push(error),
+  });
+  const dummyNetModule = new WebAssembly.Module(buildNetParentSpawnEchoWasm());
+  const fakeLaunch = {
+    request: { module: dummyNetModule },
+  } as unknown as Parameters<SocketLaneManager["prepare"]>[0];
+  const fakeTransport = { resources: [] } as unknown as Parameters<SocketLaneManager["prepare"]>[1];
+  const hold = mgr.prepare(fakeLaunch, fakeTransport, identity)!;
+
+  const worker = new Worker(new URL("./fixtures/n1-socket-worker.ts", import.meta.url).href, {
+    type: "module",
+  });
+  const pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
+  const ready = Promise.withResolvers<void>();
+  let nextId = 1;
+  worker.onmessage = (event: MessageEvent) => {
+    const data = event.data as
+      | { type: "ready" }
+      | { type: "init-error"; error: string }
+      | { id: number; ok: boolean; result?: unknown; error?: string };
+    if ("type" in data) {
+      if (data.type === "ready") ready.resolve();
+      else ready.reject(new Error(data.error));
+      return;
+    }
+    const entry = pending.get(data.id);
+    if (!entry) return;
+    pending.delete(data.id);
+    if (data.ok) entry.resolve(data.result);
+    else entry.reject(new Error(data.error ?? "worker command failed"));
+  };
+  const call = <T>(cmd: Record<string, unknown>): Promise<T> => {
+    const id = nextId++;
+    const d = Promise.withResolvers<T>();
+    pending.set(id, { resolve: (v) => d.resolve(v as T), reject: d.reject });
+    worker.postMessage({ ...cmd, id });
+    return d.promise;
+  };
+
+  try {
+    worker.postMessage({ type: "init", filesystem: fsConn, socketLane: hold.connection }, [
+      fsConn.port,
+      hold.guestPort,
+    ]);
+    await ready.promise;
+    mgr.publish(hold, false, identity.pid, identity, 505, undefined);
+
+    // 1. Guest parks in waitReply BEFORE router activation fails -> must wake with ENOBUFS!
+    const firstReq = call<{ errno: number }>({
+      op: "socket",
+      domain: NET_DOMAIN_INET4,
+      type: NET_TYPE_STREAM,
+      protocol: NET_PROTO_TCP,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    failGate.reject(new Error("KernelSocketRouter pin table exhausted"));
+    expect((await firstReq).errno).toBe(ENOBUFS);
+    expect(reported.length).toBe(1);
+
+    // 2. Subsequent guest call AFTER activation failure fails immediately without blocking!
+    const secondReq = await call<{ errno: number }>({
+      op: "socket",
+      domain: NET_DOMAIN_INET4,
+      type: NET_TYPE_STREAM,
+      protocol: NET_PROTO_TCP,
+    });
+    expect(secondReq.errno).toBe(ENOBUFS);
+  } finally {
+    await mgr.detach(hold);
+    worker.terminate();
+    mgr.settleGuest(hold, true);
+    await h.fs.quiesce(identity);
+    await h.fs.reap(identity);
+    await h.dispose();
+  }
+}, 30_000);
+
+test("SO_SNDTIMEO shares one absolute deadline across >64 KiB multi-frame sends", async () => {
+  const h = await createNetHarness();
+  try {
+    const sender = await h.spawnWorker({ memoryPages: 64 });
+    const pair = await sender.call<{ errno: number; fds: number[] }>({
+      op: "socketpair",
+      domain: NET_DOMAIN_UNIX,
+      type: NET_TYPE_STREAM,
+      protocol: 0,
+    });
+    expect(pair.errno).toBe(SUCCESS);
+    const [txFd, rxFd] = pair.fds as [number, number];
+
+    // Configure SO_SNDTIMEO = 60 ms (timeval: 0 sec, 60_000 usec).
+    const tv = new Uint8Array(16);
+    const tvView = new DataView(tv.buffer);
+    tvView.setBigInt64(0, 0n, true);
+    tvView.setBigInt64(8, 60_000n, true);
+    expect(
+      (
+        await sender.call<{ errno: number }>({
+          op: "setsockopt",
+          fd: txFd,
+          level: NET_SOL_SOCKET,
+          optname: NET_SO_SNDTIMEO,
+          value: tv,
+        })
+      ).errno,
+    ).toBe(SUCCESS);
+
+    // Slowly drain 64 KiB every 30 ms on the peer endpoint directly from the Page side.
+    // SOCKET_RECEIVE_WINDOW is 1 MiB, so sending 2 MiB fills the 1 MiB window and blocks on the
+    // remaining 16 frames. A per-frame resetting timeout would keep resetting 60 ms > 30 ms and
+    // send all 2 MiB; a shared 60 ms absolute deadline must stop early with a partial count.
+    const rxKernel = await sender.call<{ kernelFd: number }>({ op: "kernelFdOf", fd: rxFd });
+    const rxEp = h.sockets.get(
+      readSharedSlot(new Int32Array(sender.identity.slotTable!), rxKernel.kernelFd)!.endpointId,
+    )!;
+    const totalBytes = 2 * 1024 * 1024;
+    const payload = new Uint8Array(totalBytes);
+    payload.fill(0x5a);
+    let stopped = false;
+    const drainTimer = setInterval(() => {
+      if (!stopped && rxEp.queuedBytes > 0) rxEp.consumeBytes(65_536);
+    }, 30);
+    try {
+      const res = await sender.call<{ errno: number; written: number }>({
+        op: "send",
+        fd: txFd,
+        data: payload,
+        flags: 0,
+      });
+      expect(res.errno).toBe(SUCCESS);
+      expect(res.written).toBeGreaterThan(0);
+      expect(res.written).toBeLessThan(totalBytes);
+    } finally {
+      stopped = true;
+      clearInterval(drainTimer);
+    }
+  } finally {
+    await h.dispose();
+  }
+}, 30_000);
+
+test("poll_oneoff removes endpoint watches on ready, timeout, and EINTR paths without retaining closures", async () => {
+  const h = await createNetHarness();
+  try {
+    const w = await h.spawnWorker({ withSignals: true });
+    setSignalDisposition(
+      w.signals!.transport.signalState,
+      Signal.SIGUSR1,
+      SignalDisposition.HANDLE,
+    );
+    const pollNotify = new Int32Array(w.laneSab, NET_WORD_POLL_NOTIFY * 4, 1);
+
+    const pair = await w.call<{ errno: number; fds: number[] }>({
+      op: "socketpair",
+      domain: NET_DOMAIN_UNIX,
+      type: NET_TYPE_STREAM,
+      protocol: 0,
+    });
+    expect(pair.errno).toBe(SUCCESS);
+    const [fdA, fdB] = pair.fds as [number, number];
+
+    // 1. Immediate-ready poll (writable) cleans up its watch on return.
+    const writablePoll = await w.call<{ errno: number; nevents: number }>({
+      op: "wasiPollOneoff",
+      fd: fdA,
+      eventType: 2,
+    });
+    expect(writablePoll.errno).toBe(SUCCESS);
+    expect(writablePoll.nevents).toBe(1);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.router.pollWatchCount).toBe(0);
+
+    // 2. Timeout-expired poll (readable with no data) cleans up its watch on return.
+    const timedPoll = await w.call<{ errno: number; nevents: number }>({
+      op: "wasiPollOneoff",
+      fd: fdA,
+      eventType: 1,
+      timeoutNs: String(15_000_000),
+    });
+    expect(timedPoll.errno).toBe(SUCCESS);
+    expect(timedPoll.nevents).toBe(1);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.router.pollWatchCount).toBe(0);
+
+    // 3. Signal-interrupted poll (EINTR) cleans up its watch on return.
+    const blockedPoll = w.call<{ errno: number }>({
+      op: "wasiPollOneoff",
+      fd: fdA,
+      eventType: 1,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.router.pollWatchCount).toBe(1);
+    requestSignal(w.signals!.transport, Signal.SIGUSR1);
+    expect((await blockedPoll).errno).toBe(EINTR);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.router.pollWatchCount).toBe(0);
+
+    // 4. Clear handled SIGUSR1 and verify peer traffic on an unpolled socket triggers ZERO pollNotify wakes.
+    controlStore(w.signals!.transport.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    controlStore(w.signals!.transport.interrupt, 0, 0);
+    const notifyBefore = Atomics.load(pollNotify, 0);
+    expect(
+      (
+        await w.call<{ errno: number }>({
+          op: "send",
+          fd: fdB,
+          data: enc.encode("quiet"),
+          flags: 0,
+        })
+      ).errno,
+    ).toBe(SUCCESS);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(Atomics.load(pollNotify, 0)).toBe(notifyBefore);
+  } finally {
+    await h.dispose();
+  }
+}, 30_000);

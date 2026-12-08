@@ -1391,6 +1391,17 @@ export class ProcessABI {
       }
     } finally {
       for (let index = unregister.length - 1; index >= 0; index--) unregister[index]!();
+      this.unwatchPollStreams(subscriptions);
+    }
+  }
+  private unwatchPollStreams(subscriptions: readonly Subscription[]): void {
+    for (let index = 0; index < subscriptions.length; index++) {
+      const sub = subscriptions[index]!;
+      if (sub.kind !== 0 && sub.kind !== 1) continue;
+      const resource = this.options.descriptors.get(sub.id)?.resource;
+      if (resource && resource.kind !== "file" && resource.kind !== "directory") {
+        resource.unwatchReadiness?.();
+      }
     }
   }
 }

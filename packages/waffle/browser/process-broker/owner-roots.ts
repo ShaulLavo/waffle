@@ -6,6 +6,7 @@ import {
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
+import type { SocketLaneManager } from "./socket-lanes.js";
 import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import type {
   PipeEndpointHandle,
@@ -99,6 +100,8 @@ export interface OwnerRootsHost {
   transportFor(pid: number): WorkerProcessTransport | undefined;
   /** Revoke host resources and wake waiters for a fatally signaled process. */
   revokeFatal(pid: number, directoryId: string): void;
+  /** Broker socket-lane manager for Phase 1 fork fence/resume synchronization (I7). */
+  socketLanes?(): Pick<SocketLaneManager, "fenceForkContext" | "resumeForkContext">;
   report(error: unknown): void;
   /** Tear the process layer down completely, as runtime disposal does. */
   dispose(): Promise<void>;
@@ -214,9 +217,14 @@ export class OwnerRoots {
       },
       launch: (payload) => this.receipts.receive(payload),
       signalNotice: (notice) => this.handleSignalNotice(notice),
-      fenceForkContext: (imageKey) => options.currentSocketRouter?.()?.fenceForkContext(imageKey),
+      fenceForkContext: (imageKey) =>
+        broker.socketLanes
+          ? broker.socketLanes().fenceForkContext(imageKey)
+          : options.currentSocketRouter?.()?.fenceForkContext(imageKey),
       resumeForkContext: (imageKey, target) =>
-        options.currentSocketRouter?.()?.resumeForkContext(imageKey, target),
+        broker.socketLanes
+          ? broker.socketLanes().resumeForkContext(imageKey, target)
+          : options.currentSocketRouter?.()?.resumeForkContext(imageKey, target),
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
       settlePorts: (key) => broker.settlePorts(key),

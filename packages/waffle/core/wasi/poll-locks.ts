@@ -351,6 +351,70 @@ function observePollNotifications(
   return { notification, observed, mixedSources };
 }
 
+type PollEvent = {
+  userdata: bigint;
+  type: number;
+  error: number;
+  nbytes: bigint;
+  flags: number;
+};
+
+type PollClock = { userdata: bigint; deadline: bigint; clock: SupportedClock };
+type PollSub = { userdata: bigint; type: number; fd: number };
+
+function unwatchPollSubscriptions(state: WasiState, subscriptions: readonly PollSub[]): void {
+  for (let i = 0; i < subscriptions.length; i++) {
+    const resource = state.descriptors.get(subscriptions[i]!.fd)?.resource;
+    if (resource && resource.kind !== "file" && resource.kind !== "directory") {
+      resource.unwatchReadiness?.();
+    }
+  }
+}
+
+function runPollOneoffLoop(
+  state: WasiState,
+  clocks: readonly PollClock[],
+  subscriptions: readonly PollSub[],
+  ready: PollEvent[],
+): number {
+  for (;;) {
+    // Snapshot before checking readiness. A publisher racing the scan makes wait return
+    // not-equal instead of sleeping after its only notification has already happened.
+    const { notification, observed, mixedSources } = observePollNotifications(state, subscriptions);
+    if (isInterruptPending(state.opts)) return EINTR;
+    let waitMs = Infinity;
+    for (const c of clocks) {
+      const remaining = c.deadline - nowNs(c.clock);
+      if (remaining <= 0n) {
+        ready.push({
+          userdata: c.userdata,
+          type: EVENTTYPE_CLOCK,
+          error: SUCCESS,
+          nbytes: 0n,
+          flags: 0,
+        });
+        continue;
+      }
+      waitMs = Math.min(waitMs, Number(remaining) / 1e6);
+    }
+    for (const sub of subscriptions) {
+      const event = pollFdEvent(state, sub);
+      if (event) ready.push(event);
+    }
+    if (ready.length > 0) return SUCCESS;
+    if (isInterruptPending(state.opts)) return EINTR;
+    // Advisory signal hints can repeat the same value after the readiness scan, losing
+    // a notify before wait. Bound rescans for those as well as independent sources.
+    if (mixedSources || state.opts.interruptPending) waitMs = Math.min(waitMs, 10);
+    if (notification) {
+      if (state.opts.wait) state.opts.wait(notification, observed, waitMs);
+      else controlWait(notification, 0, observed, waitMs);
+      continue;
+    }
+    state.opts.sleep(subscriptions.length > 0 ? Math.min(waitMs, 10) : waitMs);
+  }
+}
+
 export function pollOneoff(
   state: WasiState,
   inPtr: number,
@@ -361,10 +425,9 @@ export function pollOneoff(
   const view = state.memory.view();
   const memoryError = pollMemoryError(view.byteLength, inPtr, outPtr, nsubs, neventsPtr);
   if (memoryError) return memoryError;
-  type Event = { userdata: bigint; type: number; error: number; nbytes: bigint; flags: number };
-  const ready: Event[] = [];
-  const clocks: { userdata: bigint; deadline: bigint; clock: SupportedClock }[] = [];
-  const subscriptions: { userdata: bigint; type: number; fd: number }[] = [];
+  const ready: PollEvent[] = [];
+  const clocks: PollClock[] = [];
+  const subscriptions: PollSub[] = [];
   for (let i = 0; i < nsubs; i++) {
     const sub = inPtr + i * 48;
     const userdata = view.getBigUint64(sub, true);
@@ -382,38 +445,13 @@ export function pollOneoff(
       subscriptions.push({ userdata, type, fd: view.getUint32(sub + 16, true) });
     } else ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
   }
-  for (;;) {
-    // Snapshot before checking readiness. A publisher racing the scan makes wait return
-    // not-equal instead of sleeping after its only notification has already happened.
-    const { notification, observed, mixedSources } = observePollNotifications(state, subscriptions);
-    if (isInterruptPending(state.opts)) return EINTR;
-    let waitMs = Infinity;
-    for (const c of clocks) {
-      const remaining = c.deadline - nowNs(c.clock);
-      if (remaining <= 0n)
-        ready.push({
-          userdata: c.userdata,
-          type: EVENTTYPE_CLOCK,
-          error: SUCCESS,
-          nbytes: 0n,
-          flags: 0,
-        });
-      else waitMs = Math.min(waitMs, Number(remaining) / 1e6);
-    }
-    for (const sub of subscriptions) {
-      const event = pollFdEvent(state, sub);
-      if (event) ready.push(event);
-    }
-    if (ready.length > 0) break;
-    if (isInterruptPending(state.opts)) return EINTR;
-    // Advisory signal hints can repeat the same value after the readiness scan, losing
-    // a notify before wait. Bound rescans for those as well as independent sources.
-    if (mixedSources || state.opts.interruptPending) waitMs = Math.min(waitMs, 10);
-    if (notification) {
-      if (state.opts.wait) state.opts.wait(notification, observed, waitMs);
-      else controlWait(notification, 0, observed, waitMs);
-    } else state.opts.sleep(subscriptions.length > 0 ? Math.min(waitMs, 10) : waitMs);
+  let loopResult = SUCCESS;
+  try {
+    loopResult = runPollOneoffLoop(state, clocks, subscriptions, ready);
+  } finally {
+    unwatchPollSubscriptions(state, subscriptions);
   }
+  if (loopResult !== SUCCESS) return loopResult;
   // A service may have reentered or grown memory while waiting.
   const output = state.memory.view();
   ready.forEach((ev, i) => {

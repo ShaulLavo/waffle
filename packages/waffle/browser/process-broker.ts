@@ -80,11 +80,9 @@ import type { RuntimeWorkerRequest } from "./worker.js";
 import type { RuntimeNetworkPathScope } from "./net/runtime.js";
 import type { FileHandle } from "../core/filesystem.js";
 import type { OperationDiagnostics } from "./operations/types.js";
-
 import { RootDescendantPreparations } from "./terminal/descendant-preparation.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
 import { OwnerRoots, type HostSpawn } from "./process-broker/owner-roots.js";
-
 export type {
   RootDescendantPreparation,
   RootPreparationCompletion,
@@ -235,6 +233,7 @@ export class BrowserProcessBroker {
         this.signals.handleOwnerNotice(directoryId, pids, fatalPids, signal),
       transportFor: (pid) => this.transport.get(pid),
       revokeFatal: (pid, directoryId) => this.signals.revokeAndWake(pid, directoryId),
+      socketLanes: () => this.images.socketLanes,
       report: (error) => this.report(error),
       dispose: () => this.dispose(),
     });

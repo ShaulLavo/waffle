@@ -49,6 +49,8 @@ export interface Stream {
   tryRead?(chunks: readonly Uint8Array[]): number;
   tryWrite?(chunks: readonly Uint8Array[]): number;
   readiness(): Readiness;
+  /** Optional cleanup hook called when a poll loop finishes observing this stream. */
+  unwatchReadiness?(): void;
   /** Shared sequence incremented and notified after readiness changes. */
   readonly notification?: Int32Array;
   recv?(chunks: readonly Uint8Array[], waitall: boolean): number;
