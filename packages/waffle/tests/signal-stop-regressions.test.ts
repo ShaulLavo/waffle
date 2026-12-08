@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { EINTR, EIO } from "../core/control/errno.ts";
 import { DescriptorTable } from "../core/descriptors.ts";
 import { controlLoad, controlStore } from "../proc/control.ts";
@@ -9,7 +9,7 @@ import {
   reserveDirectoryProcess,
   reserveDirectorySpawn,
 } from "../proc/directory.ts";
-import { claimOutcome, hasWaitStopEvent } from "../proc/outcome.ts";
+import { claimOutcome, hasWaitStopEvent, OutcomeCell } from "../proc/outcome.ts";
 import { ProcessABI } from "../proc/abi.ts";
 import {
   deliverTtyGroupSignal,
@@ -31,6 +31,7 @@ import {
 import { deliverOwnerGroupTargets } from "../proc/owner/signals.ts";
 import {
   addLogicalMember,
+  cancelIncompleteCatchableStop,
   deliverLogicalJobControlSignal,
   hasCompletedLogicalStop,
   isLogicalProcessStopped,
@@ -62,7 +63,9 @@ import {
 import { createWorkerSignalView } from "../browser/worker/fork-controller.ts";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.ts";
 import { checkedWaitFlags, ProcessErrno, ProcessError, Signal } from "../proc/types.ts";
+import type { RuntimeWorkerMessage } from "../browser/worker.ts";
 import type { SignalStopWorkerRequest } from "./fixtures/signal-stop-worker.ts";
+import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.ts";
 import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.ts";
 import { makeS2a2OwnerEnv, mountS2a2OwnerService } from "./fixtures/s2a2-harness.ts";
 import { TestVfs } from "./vfs-test-fs.ts";
@@ -111,7 +114,10 @@ function mountRegressionOwner(capacity: number) {
   return { env, service, root, sendFrame };
 }
 
-function spawnStopWorker<T>(req: SignalStopWorkerRequest): {
+function spawnStopWorker<T>(
+  req: SignalStopWorkerRequest,
+  transfer: Transferable[] = [],
+): {
   readonly worker: Worker;
   readonly result: Promise<T>;
 } {
@@ -120,10 +126,16 @@ function spawnStopWorker<T>(req: SignalStopWorkerRequest): {
     worker.terminate();
   });
   const result = new Promise<T>((resolve, reject) => {
-    worker.onmessage = ({ data }: MessageEvent<T>) => resolve(data);
+    worker.onmessage = ({ data }: MessageEvent<T>) => {
+      if (data && typeof data === "object" && "event" in data && data.event === "error") {
+        reject(new Error(String((data as { message?: string }).message ?? "worker error")));
+        return;
+      }
+      resolve(data);
+    };
     worker.onerror = (event) => reject(event.error ?? new Error(event.message));
   });
-  worker.postMessage(req);
+  worker.postMessage(req, transfer);
   return { worker, result };
 }
 
@@ -277,9 +289,9 @@ describe("P1 #1: real same-PID exec with pending caught SIGTSTP at commit bounda
   }, 30_000);
 });
 
-describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, parked stop/WUNTRACED, and positive PARKED witness", () => {
-  test("parked Phase 1 fork-child TTY read acknowledges physical-parent SIGSTOP through WUNTRACED and resumes under parent-only SIGCONT handler without false EINTR", async () => {
-    const { env, service, root, sendFrame } = mountRegressionOwner(8);
+describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, real WorkerForkController/WorkerProcessClient parked stop, and positive PARKED witness", () => {
+  test("real Wasm fork_begin + WorkerProcessClient.ttyTransport() parked fd_read acknowledges physical-parent SIGSTOP through WUNTRACED and isolates parent-only SIGCONT", async () => {
+    const { env, root } = mountRegressionOwner(8);
 
     const hostCaller = {
       imageKey: 0,
@@ -292,20 +304,24 @@ describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, parked stop/WUNTRA
     };
     const master = root.ttys.openPtmx(hostCaller, 0);
     root.ttys.ioctl(hostCaller, master.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
-    const slave = root.ttys.openSlaveBySlot(
-      {
-        imageKey: 2,
-        pid: env.root.pid,
-        logicalPid: env.root.pid,
-        pgid: env.root.pid,
-        sid: env.root.pid,
-        uid: 0,
-        gid: 0,
-      },
-      master.slot,
-      master.generation,
+    const gotTermios = root.ttys.ioctl(
+      hostCaller,
+      master.endpointId,
+      TtyIoctl.TCGETS,
       0,
+      new Uint8Array(0),
     );
+    const rawTermios = new Uint8Array(TERMIOS_BYTES);
+    const decoded = decodeTermios(
+      gotTermios.kind === "done" && gotTermios.payload
+        ? gotTermios.payload
+        : new Uint8Array(TERMIOS_BYTES),
+    );
+    encodeTermios({ ...decoded, lflag: decoded.lflag & ~TermiosLFlag.ICANON }, rawTermios);
+    expect(root.ttys.ioctl(hostCaller, master.endpointId, TtyIoctl.TCSETS, 0, rawTermios)).toEqual({
+      kind: "done",
+      result: 0,
+    });
     const writeMaster = (text: string) => {
       const res = root.ttys.write(
         hostCaller,
@@ -316,124 +332,156 @@ describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, parked stop/WUNTRA
       expect(res).toEqual({ kind: "done", result: text.length });
     };
 
-    // Put slave in raw (non-canonical) mode so 2-byte writes complete read immediately.
-    const gotTermios = await sendFrame(
-      encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCGETS, 0, new Uint8Array(0)),
-    );
-    const rawTermios = new Uint8Array(TERMIOS_BYTES);
-    const decoded = decodeTermios(gotTermios.payload);
-    encodeTermios({ ...decoded, lflag: decoded.lflag & ~TermiosLFlag.ICANON }, rawTermios);
-    expect(
-      (await sendFrame(encodeOwnerTtyIoctl(slave.endpointId, TtyIoctl.TCSETS, 0, rawTermios))).res,
-    ).toBe(0);
+    const guestWat = `
+      (module
+        (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+        (import "runtime_proc" "fork_begin" (func $fork_begin (result i32)))
+        (import "runtime_proc" "fork_exit" (func $fork_exit (param i32) (result i32)))
+        (import "runtime_proc" "fork_restore" (func $fork_restore (result i32)))
+        (import "runtime_proc" "signal" (func $signal (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 16) "pts")
+        (func $fail (param $code i32)
+          (call $proc_exit (local.get $code))
+        )
+        (func (export "_start")
+          (local $fd i32)
+          (local $err i32)
+          (local $n i32)
+          ;; Open /pts slave via production createWorkerTtyDeviceOpener -> WorkerProcessClient.ttyTransport().
+          (if (call $path_open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 3) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 32))
+            (then (call $fail (i32.const 10))))
+          (local.set $fd (i32.load (i32.const 32)))
 
+          ;; Round 1: real fork child parked in fd_read -> physical-parent SIGSTOP -> WUNTRACED ->
+          ;; parent-only SIGCONT handler + "hi" -> must read "hi" with ZERO false EINTR!
+          (if (call $fork_begin) (then (call $fail (i32.const 11))))
+          (i32.store (i32.const 64) (i32.const 128))
+          (i32.store (i32.const 68) (i32.const 16))
+          (local.set $err (call $fd_read (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)))
+          (if (local.get $err) (then (call $fail (i32.const 12))))
+          (local.set $n (i32.load (i32.const 72)))
+          (if (i32.ne (local.get $n) (i32.const 2)) (then (call $fail (i32.const 13))))
+          (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 104)) (then (call $fail (i32.const 14))))
+          (if (i32.ne (i32.load8_u (i32.const 129)) (i32.const 105)) (then (call $fail (i32.const 15))))
+          (if (i32.ne (call $fork_exit (i32.const 0)) (i32.const 1)) (then (call $fail (i32.const 16))))
+          (if (i32.le_s (call $fork_restore) (i32.const 0)) (then (call $fail (i32.const 17))))
+
+          ;; Round 2: real fork child parked in fd_read -> bare SIGCONT with parent-only handler ->
+          ;; must stay parked and read "ok" with ZERO false EINTR!
+          (if (call $fork_begin) (then (call $fail (i32.const 18))))
+          (i32.store (i32.const 64) (i32.const 128))
+          (i32.store (i32.const 68) (i32.const 16))
+          (local.set $err (call $fd_read (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)))
+          (if (local.get $err) (then (call $fail (i32.const 19))))
+          (local.set $n (i32.load (i32.const 72)))
+          (if (i32.ne (local.get $n) (i32.const 2)) (then (call $fail (i32.const 20))))
+          (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 111)) (then (call $fail (i32.const 21))))
+          (if (i32.ne (i32.load8_u (i32.const 129)) (i32.const 107)) (then (call $fail (i32.const 22))))
+          (if (i32.ne (call $fork_exit (i32.const 0)) (i32.const 1)) (then (call $fail (i32.const 23))))
+          (if (i32.le_s (call $fork_restore) (i32.const 0)) (then (call $fail (i32.const 24))))
+
+          ;; Round 3: restored parent sees its own pending SIGCONT (18), then enters non-fork fd_read ->
+          ;; SIGSTOP -> WUNTRACED -> "ok!\\n" buffered -> caught SIGCONT -> EINTR (27), then next read gets "ok!\\n"!
+          (if (i32.ne (call $signal (i32.const 0) (i32.const 0)) (i32.const 18)) (then (call $fail (i32.const 25))))
+          (i32.store (i32.const 64) (i32.const 128))
+          (i32.store (i32.const 68) (i32.const 16))
+          (local.set $err (call $fd_read (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)))
+          (if (i32.ne (local.get $err) (i32.const 27)) (then (call $fail (i32.const 26))))
+          (if (i32.ne (call $signal (i32.const 0) (i32.const 0)) (i32.const 18)) (then (call $fail (i32.const 27))))
+
+          (i32.store (i32.const 64) (i32.const 128))
+          (i32.store (i32.const 68) (i32.const 16))
+          (local.set $err (call $fd_read (local.get $fd) (i32.const 64) (i32.const 1) (i32.const 72)))
+          (if (local.get $err) (then (call $fail (i32.const 28))))
+          (if (i32.ne (i32.load (i32.const 72)) (i32.const 4)) (then (call $fail (i32.const 29))))
+          (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 111)) (then (call $fail (i32.const 30))))
+          (if (i32.ne (i32.load8_u (i32.const 129)) (i32.const 107)) (then (call $fail (i32.const 31))))
+          (if (i32.ne (i32.load8_u (i32.const 130)) (i32.const 33)) (then (call $fail (i32.const 32))))
+          (if (i32.ne (i32.load8_u (i32.const 131)) (i32.const 10)) (then (call $fail (i32.const 33))))
+          (call $proc_exit (i32.const 0))
+        )
+      )
+    `;
+    const guestModule = new WebAssembly.Module(await compileWat("fork-tty-parked.wat", guestWat));
+    const runtimeProcess = standaloneRuntimeProcess(env.root);
+    runtimeProcess.data = {
+      ...(runtimeProcess.data as Record<string, unknown>),
+      ttyTable: { buffer: root.ttyTable },
+    };
+    const attachments = new MessageChannel();
+    cleanup.push(() => {
+      attachments.port1.close();
+      attachments.port2.close();
+    });
     const parentRow = directoryState(env.image.handle);
     const laneState = new Int32Array(env.area.lane);
-    const wakeBuf = env.root.directory.slice(0, 4); // directory wake is at byte 0 of directory SAB? Use real directory wake!
-    void wakeBuf;
-    const dirWake = env.root.directory;
-
-    // 1. Fork child enters real blocking ttyClient.read() -> wait for POSITIVE owner-side PARKED witness!
-    const run1 = spawnStopWorker<{ ok: boolean; text?: string; errno?: number }>({
-      mode: "tty-parked-read",
-      handle: env.image.handle,
-      lane: env.area.lane,
-      body: env.area.body,
-      doorbell: env.doorbell,
-      ttyTable: root.ttyTable,
-      wake: dirWake,
-      slaveId: slave.endpointId,
-      forkChild: true,
-    });
     const ownerImageKey = 2;
-    await Promise.race([
-      waitUntil(
-        () =>
-          root.ttys.parkedImageKeysForLogical(env.root.pid).includes(ownerImageKey) &&
-          (Atomics.load(laneState, 0) & 0xff) === 5,
-        2000,
-      ),
-      run1.result.then((r) => {
-        throw new Error(`run1 finished before parking: ${JSON.stringify(r)}`);
-      }),
-    ]);
 
-    // Send external SIGSTOP to physical parent -> worker cancels parked via physicalSignals,
-    // parks & acks jobStopAck, and owner publishes WUNTRACED!
+    const run = spawnStopWorker<{ event: string; messages: RuntimeWorkerMessage[] }>(
+      {
+        mode: "bootstrap-entry",
+        request: {
+          module: guestModule,
+          args: ["fork-tty"],
+          env: {},
+          runtimeProcess,
+          processOwner: {
+            lane: env.area.lane,
+            body: env.area.body,
+            doorbell: env.doorbell,
+            fault: new SharedArrayBuffer(4),
+            attachments: attachments.port2,
+          },
+        },
+        ttySlave: { slot: master.slot, generation: master.generation },
+      },
+      [attachments.port2],
+    );
+    const earlyFinish = run.result.then((r) => {
+      throw new Error(`guest exited before expected barrier: ${JSON.stringify(r)}`);
+    });
+    earlyFinish.catch(() => {});
+
+    const waitParked = () =>
+      Promise.race([
+        waitUntil(
+          () =>
+            root.ttys.parkedImageKeysForLogical(env.root.pid).includes(ownerImageKey) &&
+            (Atomics.load(laneState, 0) & 0xff) === 5,
+        ),
+        earlyFinish,
+      ]);
+
+    // Round 1: wait for positive PARKED witness inside fork child fd_read -> send physical-parent SIGSTOP!
+    await waitParked();
     deliverLogicalJobControlSignal(root, env.root.pid, [parentRow], Signal.SIGSTOP);
-    await waitUntil(() => hasWaitStopEvent(parentRow.signals.outcome));
+    await Promise.race([waitUntil(() => hasWaitStopEvent(parentRow.signals.outcome)), earlyFinish]);
     expect(hasCompletedLogicalStop(root, env.root.pid)).toBe(true);
-
-    // Install parent-only SIGCONT handler (child kept DEFAULT), write "hi" to master, send SIGCONT.
+    // Install parent-only SIGCONT handler, buffer "hi", and continue -> child reads "hi" without EINTR!
     controlStore(parentRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
     writeMaster("hi");
     deliverLogicalJobControlSignal(root, env.root.pid, [parentRow], Signal.SIGCONT);
 
-    // Fork child resumes and reads "hi" intact with ZERO false EINTR!
-    expect(await run1.result).toEqual({ ok: true, text: "hi" });
-    run1.worker.terminate();
-
-    // 2. Bare SIGCONT (no stop) while fork child is positively PARKED with parent-only SIGCONT handler:
-    //    onProcessContinued must NOT latch waiter.interrupted onto the fork child waiter!
-    const run2 = spawnStopWorker<{ ok: boolean; text?: string; errno?: number }>({
-      mode: "tty-parked-read",
-      handle: env.image.handle,
-      lane: env.area.lane,
-      body: env.area.body,
-      doorbell: env.doorbell,
-      ttyTable: root.ttyTable,
-      wake: dirWake,
-      slaveId: slave.endpointId,
-      forkChild: true,
-    });
-    await waitUntil(
-      () =>
-        root.ttys.parkedImageKeysForLogical(env.root.pid).includes(ownerImageKey) &&
-        (Atomics.load(laneState, 0) & 0xff) === 5,
-    );
+    // Round 2: child exits/restores cleanly, forks a second child, and parks in fd_read -> bare SIGCONT!
+    await waitParked();
     deliverLogicalJobControlSignal(root, env.root.pid, [parentRow], Signal.SIGCONT);
-    // Give owner a tick; waiter must remain parked (NOT interrupted with EINTR).
-    await Bun.sleep(10);
+    await Bun.sleep(15);
     expect(root.ttys.parkedImageKeysForLogical(env.root.pid)).toContain(ownerImageKey);
     writeMaster("ok");
-    expect(await run2.result).toEqual({ ok: true, text: "ok" });
-    run2.worker.terminate();
 
-    // 3. Non-fork foreground process positively PARKED -> SIGSTOP through WUNTRACED -> buffer "ok!\n"
-    //    while stopped -> caught SIGCONT -> read throws ProcessError(EINTR) WITHOUT consuming bytes,
-    //    and next read receives "ok!\n" intact!
-    (Reflect.get(service, "images") as Map<number, { forkReservation?: number }>).get(
-      ownerImageKey,
-    )!.forkReservation = undefined;
-    takeSignal(parentRow.signals.signalState, parentRow.signals.interrupt);
-    const run3 = spawnStopWorker<{
-      ok: boolean;
-      text?: string;
-      errno?: number;
-      secondText?: string;
-    }>({
-      mode: "tty-parked-read",
-      handle: env.image.handle,
-      lane: env.area.lane,
-      body: env.area.body,
-      doorbell: env.doorbell,
-      ttyTable: root.ttyTable,
-      wake: dirWake,
-      slaveId: slave.endpointId,
-      forkChild: false,
-      secondRead: true,
-    });
-    await waitUntil(
-      () =>
-        root.ttys.parkedImageKeysForLogical(env.root.pid).includes(ownerImageKey) &&
-        (Atomics.load(laneState, 0) & 0xff) === 5,
-    );
+    // Round 3: restored parent drains its own SIGCONT, parks in non-fork fd_read -> SIGSTOP -> WUNTRACED ->
+    // buffer "ok!\n" -> caught SIGCONT -> EINTR without consuming bytes -> next read gets "ok!\n"!
+    await waitParked();
     deliverLogicalJobControlSignal(root, env.root.pid, [parentRow], Signal.SIGSTOP);
-    await waitUntil(() => hasWaitStopEvent(parentRow.signals.outcome));
+    await Promise.race([waitUntil(() => hasWaitStopEvent(parentRow.signals.outcome)), earlyFinish]);
     writeMaster("ok!\n");
     deliverLogicalJobControlSignal(root, env.root.pid, [parentRow], Signal.SIGCONT);
-    expect(await run3.result).toEqual({ ok: false, errno: EINTR, secondText: "ok!\n" });
-    run3.worker.terminate();
+
+    const completed = await run.result;
+    expect(completed.messages.some((m) => m.type === "exit" && m.code === 0)).toBe(true);
   }, 20_000);
 
   test("opposite parent/child SIGTTIN & SIGTTOU dispositions isolate child from parent row and throw ProcessError(EINTR)", async () => {
@@ -802,69 +850,242 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     );
   });
 
-  test("P1 #5: controlling terminal survives leader exit in both notice orders and retire-image, then emits exactly one SIGHUP and one SIGCONT on last member exit", async () => {
-    const { env, service, root, sendFrame } = mountRegressionOwner(12);
+  test("R3 P1 #1: reaping wait-event anchor AFTER capture completes SIGCONT/cancel for live sibling and remaining group members", () => {
+    const env = makeS2a2OwnerEnv({ capacity: 12 });
+    const root = env.image.root;
     const job = directoryState(env.root).job;
+    const leaderPid = env.root.pid;
+    const groupId = env.identities.pid();
 
-    const mOpen = await sendFrame(encodeOwnerTtyOpenpt(0));
-    const master = decodeTtyEndpointReply(mOpen.payload);
-    await sendFrame(
-      encodeOwnerTtyIoctl(master.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0)),
-    );
-    await sendFrame(encodeOwnerTtyOpenPeer(master.endpointId, 0));
-    expect(root.ttys.attachedSessionIds()).toContain(env.root.pid);
-
-    const threadPid = env.identities.pid();
-    const tHandle = reserveDirectorySpawn(
+    const aHandle = reserveDirectorySpawn(
       env.root,
-      threadPid,
+      groupId,
       job,
-      env.root.pid,
+      leaderPid,
+      undefined,
+      false,
+      "independent",
+      "process",
+      { pgid: groupId, sid: leaderPid },
+    );
+    const aRow = directoryState(aHandle);
+    addLogicalMember(root, groupId, aHandle.slot, groupId, 1, aRow);
+
+    const tPid = env.identities.pid();
+    const tHandle = reserveDirectorySpawn(
+      aHandle,
+      tPid,
+      job,
+      leaderPid,
       undefined,
       false,
       "independent",
       "thread",
-      { pgid: env.root.pid, sid: env.root.pid },
+      { pgid: groupId, sid: leaderPid },
     );
     const tRow = directoryState(tHandle);
-    addLogicalMember(root, env.root.pid, tHandle.slot, threadPid, 1, tRow);
+    addLogicalMember(root, groupId, tHandle.slot, tPid, 1, tRow);
 
-    let hupCount = 0;
-    let contCount = 0;
-    const origSignalGroup = Reflect.get(root.ttys, "host").signalGroup;
-    Reflect.get(root.ttys, "host").signalGroup = (
-      sid: number,
-      pgid: number,
-      sig: number,
-      caller?: import("../proc/tty/controller.js").TtyCaller,
-    ) => {
-      if (sig === Signal.SIGHUP) hupCount++;
-      if (sig === Signal.SIGCONT) contCount++;
-      return origSignalGroup(sid, pgid, sig, caller);
-    };
+    const bPid = env.identities.pid();
+    const bHandle = reserveDirectorySpawn(
+      env.root,
+      bPid,
+      job,
+      leaderPid,
+      undefined,
+      false,
+      "independent",
+      "process",
+      { pgid: groupId, sid: leaderPid },
+    );
+    const bRow = directoryState(bHandle);
+    addLogicalMember(root, bPid, bHandle.slot, bPid, 1, bRow);
 
-    // Leader row exits, reverse notice order (tty-process-exit FIRST, then tty-session-leader-exit),
-    // PLUS actual retire-image on leader key while thread sibling T is STILL LIVE!
-    const leaderRow = directoryState(env.root);
-    claimOutcome(leaderRow.signals.outcome, { kind: "exited", code: 0 });
-    service.handle({ type: "tty-process-exit", root: 1, logicalPid: env.root.pid });
-    service.handle({ type: "tty-session-leader-exit", root: 1, sessionId: env.root.pid });
-    service.handle({ type: "retire-image", key: env.image.key });
-    expect(root.ttys.attachedSessionIds()).toContain(env.root.pid);
-    expect(hupCount).toBe(0);
-    expect(contCount).toBe(0);
+    deliverLogicalJobControlSignal(root, groupId, [aRow, tRow], Signal.SIGSTOP);
+    controlStore(aRow.signals.jobStopAck!, 0, jobStopToken(controlLoad(aRow.signals.jobStop!, 0)));
+    controlStore(tRow.signals.jobStopAck!, 0, jobStopToken(controlLoad(tRow.signals.jobStop!, 0)));
+    deliverLogicalJobControlSignal(root, bPid, [bRow], Signal.SIGSTOP);
+    controlStore(bRow.signals.jobStopAck!, 0, jobStopToken(controlLoad(bRow.signals.jobStop!, 0)));
+    reconcilePendingLogicalStops(root);
+    expect(hasCompletedLogicalStop(root, groupId)).toBe(true);
+    expect(hasCompletedLogicalStop(root, bPid)).toBe(true);
 
-    // Now last thread sibling T exits -> controlling terminal detaches with EXACTLY 1 SIGHUP & 1 SIGCONT!
-    claimOutcome(tRow.signals.outcome, { kind: "exited", code: 0 });
-    service.handle({ type: "tty-process-exit", root: 1, logicalPid: env.root.pid });
-    expect(root.ttys.attachedSessionIds()).not.toContain(env.root.pid);
-    expect(hupCount).toBe(1);
-    expect(contCount).toBe(1);
+    claimOutcome(aRow.signals.outcome, { kind: "exited", code: 0 });
+    confirmDirectoryProcess(aHandle);
 
-    // Duplicate notice is idempotent.
-    service.handle({ type: "tty-session-leader-exit", root: 1, sessionId: env.root.pid });
-    expect(hupCount).toBe(1);
-    expect(contCount).toBe(1);
+    const origCheck = OutcomeCell.prototype.check;
+    let reapedOnAnchorAccess = false;
+    const checkSpy = spyOn(OutcomeCell.prototype, "check").mockImplementation(function (
+      this: OutcomeCell,
+    ) {
+      if (
+        !reapedOnAnchorAccess &&
+        this.buffer === aRow.signals.outcome.buffer &&
+        this.byteOffset === aRow.signals.outcome.byteOffset
+      ) {
+        reapedOnAnchorAccess = true;
+        collectDirectoryProcess(aHandle);
+      }
+      return origCheck.call(this);
+    });
+    cleanup.push(() => {
+      checkSpy.mockRestore();
+    });
+
+    const dirWake = new Int32Array(root.directory, 4, 1);
+    const wakeBefore = Atomics.load(dirWake, 0);
+    const contRes = deliverTtyGroupSignal(root, leaderPid, groupId, Signal.SIGCONT);
+    checkSpy.mockRestore();
+
+    expect(reapedOnAnchorAccess).toBe(true);
+    expect(contRes.delivered).toBe(true);
+    expect(isLogicalProcessStopped(root, groupId)).toBe(false);
+    expect(isLogicalProcessStopped(root, bPid)).toBe(false);
+    expect(controlLoad(tRow.signals.jobStop!, 0)).toBe(0);
+    expect(controlLoad(bRow.signals.jobStop!, 0)).toBe(0);
+    expect(Atomics.load(dirWake, 0)).toBeGreaterThan(wakeBefore);
+
+    // Incomplete-stop cancellation also tolerates a post-capture collected anchor cleanly.
+    const cPid = env.identities.pid();
+    const cHandle = reserveDirectorySpawn(
+      env.root,
+      cPid,
+      job,
+      leaderPid,
+      undefined,
+      false,
+      "independent",
+      "process",
+      { pgid: cPid, sid: leaderPid },
+    );
+    const cRow = directoryState(cHandle);
+    addLogicalMember(root, cPid, cHandle.slot, cPid, 1, cRow);
+    deliverLogicalJobControlSignal(root, cPid, [cRow], Signal.SIGTSTP);
+    claimOutcome(cRow.signals.outcome, { kind: "exited", code: 0 });
+    confirmDirectoryProcess(cHandle);
+    let reapedCancel = false;
+    const cancelSpy = spyOn(OutcomeCell.prototype, "check").mockImplementation(function (
+      this: OutcomeCell,
+    ) {
+      if (
+        !reapedCancel &&
+        this.buffer === cRow.signals.outcome.buffer &&
+        this.byteOffset === cRow.signals.outcome.byteOffset
+      ) {
+        reapedCancel = true;
+        collectDirectoryProcess(cHandle);
+      }
+      return origCheck.call(this);
+    });
+    cleanup.push(() => {
+      cancelSpy.mockRestore();
+    });
+    cancelIncompleteCatchableStop(root, cPid);
+    cancelSpy.mockRestore();
+    expect(reapedCancel).toBe(true);
+    expect(isLogicalProcessStopped(root, cPid)).toBe(false);
+  });
+
+  test("P1 #5: controlling terminal survives leader exit in both notice orders and leader retire-image, then emits exactly one SIGHUP and one SIGCONT on last-member retirement", async () => {
+    for (const order of ["leader-then-process", "process-then-leader"] as const) {
+      const { env, service, root, sendFrame } = mountRegressionOwner(12);
+      const job = directoryState(env.root).job;
+
+      const hostCaller = {
+        imageKey: 0,
+        pid: 0,
+        logicalPid: 0,
+        pgid: 0,
+        sid: 0,
+        uid: 0,
+        gid: 0,
+      };
+      const master = root.ttys.openPtmx(hostCaller, 0);
+      root.ttys.ioctl(hostCaller, master.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
+      root.ttys.openSlaveBySlot(
+        {
+          imageKey: 2,
+          pid: env.root.pid,
+          logicalPid: env.root.pid,
+          pgid: env.root.pid,
+          sid: env.root.pid,
+          uid: 0,
+          gid: 0,
+        },
+        master.slot,
+        master.generation,
+        0,
+      );
+      expect(root.ttys.attachedSessionIds()).toContain(env.root.pid);
+      void sendFrame;
+
+      const threadPid = env.identities.pid();
+      const tHandle = reserveDirectorySpawn(
+        env.root,
+        threadPid,
+        job,
+        env.root.pid,
+        undefined,
+        false,
+        "independent",
+        "thread",
+        { pgid: env.root.pid, sid: env.root.pid },
+      );
+      const tRow = directoryState(tHandle);
+      addLogicalMember(root, env.root.pid, tHandle.slot, threadPid, 1, tRow);
+      const threadLaneArea = allocateOwnerRequestArea();
+      service.handle({
+        type: "image",
+        root: 1,
+        key: 50,
+        directory: env.root.directory,
+        slot: tHandle.slot,
+        pid: threadPid,
+        generation: 1,
+        vfsPid: threadPid,
+        caller: { pid: threadPid, uid: 0, gid: 0, umask: 0o022 },
+        lane: threadLaneArea.lane,
+        body: threadLaneArea.body,
+      });
+
+      let hupCount = 0;
+      let contCount = 0;
+      const origSignalGroup = Reflect.get(root.ttys, "host").signalGroup;
+      Reflect.get(root.ttys, "host").signalGroup = (
+        sid: number,
+        pgid: number,
+        sig: number,
+        caller?: import("../proc/tty/controller.js").TtyCaller,
+      ) => {
+        if (sig === Signal.SIGHUP) hupCount++;
+        if (sig === Signal.SIGCONT) contCount++;
+        return origSignalGroup(sid, pgid, sig, caller);
+      };
+
+      const leaderRow = directoryState(env.root);
+      claimOutcome(leaderRow.signals.outcome, { kind: "exited", code: 0 });
+      if (order === "leader-then-process") {
+        service.handle({ type: "tty-session-leader-exit", root: 1, sessionId: env.root.pid });
+        service.handle({ type: "tty-process-exit", root: 1, logicalPid: env.root.pid });
+      } else {
+        service.handle({ type: "tty-process-exit", root: 1, logicalPid: env.root.pid });
+        service.handle({ type: "tty-session-leader-exit", root: 1, sessionId: env.root.pid });
+      }
+      service.handle({ type: "retire-image", key: 2 });
+      expect(root.ttys.attachedSessionIds()).toContain(env.root.pid);
+      expect(hupCount).toBe(0);
+      expect(contCount).toBe(0);
+
+      claimOutcome(tRow.signals.outcome, { kind: "exited", code: 0 });
+      service.handle({ type: "retire-image", key: 50 });
+      expect(root.ttys.attachedSessionIds()).not.toContain(env.root.pid);
+      expect(hupCount).toBe(1);
+      expect(contCount).toBe(1);
+
+      service.handle({ type: "tty-session-leader-exit", root: 1, sessionId: env.root.pid });
+      expect(hupCount).toBe(1);
+      expect(contCount).toBe(1);
+    }
   });
 
   test("P1 #6: sibling restoring SIG_DFL consumes pending SIGTSTP on another row and stops the logical process", () => {

@@ -3,35 +3,20 @@ import {
   preview1Executor,
   type RuntimeWorkerMessage,
   type RuntimeWorkerRequest,
+  type WorkerExecutor,
 } from "../../browser/worker.js";
-import { createWorkerSignalView } from "../../browser/worker/fork-controller.js";
 import { createJobStopController } from "../../browser/worker/job-stop.js";
 import { createGroupMember } from "../../group/member.js";
 import type { MemoryGroupMemberRequest } from "../../group/protocol.js";
-import { linkedWorkerHooks, type SharedLinkPlan } from "../../link/index.js";
+import {
+  linkedWorkerHooks,
+  type LinkedWorkerRequest,
+  type SharedLinkPlan,
+} from "../../link/index.js";
 import { controlLoad, controlStore } from "../../proc/control.js";
-import { directoryState, type DirectoryHandle } from "../../proc/directory.js";
-import { OwnerRequestLane } from "../../proc/owner/lane.js";
-import { writeOwnerForkReserveFixed } from "../../proc/owner/request-codec.js";
-import { copyForkChildSignals, createLocalSignalTransport } from "../../proc/signals.js";
-import { bindWorkerTtyTransport } from "../../proc/tty/client.js";
-import { ProcessError } from "../../proc/types.js";
-import { createWorkerProcessTransport, workerProcessState } from "../../proc/worker-client.js";
 import { createTestVfsPair } from "../vfs-test-fs.js";
 
 export type SignalStopWorkerRequest =
-  | {
-      readonly mode: "tty-parked-read";
-      readonly handle: DirectoryHandle;
-      readonly lane: SharedArrayBuffer;
-      readonly body: SharedArrayBuffer;
-      readonly doorbell: SharedArrayBuffer;
-      readonly ttyTable: SharedArrayBuffer;
-      readonly wake: SharedArrayBuffer;
-      readonly slaveId: number;
-      readonly forkChild: boolean;
-      readonly secondRead?: boolean;
-    }
   | {
       readonly mode: "group-rpc-and-futex";
       readonly request: MemoryGroupMemberRequest;
@@ -51,75 +36,11 @@ export type SignalStopWorkerRequest =
       readonly sharedMemory?: WebAssembly.Memory;
       readonly importedStartCell?: SharedArrayBuffer;
       readonly hostMarkerCell?: SharedArrayBuffer;
+      readonly ttySlave?: { readonly slot: number; readonly generation: number };
     };
 
-type LaunchWorkerRequest = RuntimeWorkerRequest & {
+interface SharedCpuLaunchRequest extends RuntimeWorkerRequest {
   readonly sharedMemory?: WebAssembly.Memory;
-  readonly linkPlan?: SharedLinkPlan;
-};
-
-function runTtyParkedRead(
-  req: Extract<SignalStopWorkerRequest, { mode: "tty-parked-read" }>,
-): void {
-  const row = directoryState(req.handle);
-  const parentSignals = row.signals;
-  const signalView = createWorkerSignalView(parentSignals)!;
-  const lane = new OwnerRequestLane({ lane: req.lane, body: req.body }, req.doorbell);
-  const wake = new Int32Array(req.wake, 4, 1);
-  const jobStop = createJobStopController(
-    req.doorbell,
-    () => true,
-    () => {},
-  );
-  jobStop.bind(parentSignals.jobStop, parentSignals.jobStopAck, wake);
-
-  if (req.forkChild) {
-    const childSignals = createLocalSignalTransport();
-    const reserveId = lane.publishFixed(writeOwnerForkReserveFixed(lane.scratch), false);
-    while (lane.result(reserveId) === undefined) Atomics.wait(wake, 0, Atomics.load(wake, 0), 5);
-    copyForkChildSignals(parentSignals.signalState, childSignals.signalState);
-    signalView.signals = childSignals;
-  }
-
-  const clientTransport = createWorkerProcessTransport({ capacity: 4 });
-  clientTransport.data = { ttyTable: { buffer: req.ttyTable } };
-  const clientState = workerProcessState(clientTransport);
-  controlStore(clientState.imageAdmission, 0, clientTransport.generation);
-  const ttyClient = bindWorkerTtyTransport(
-    clientTransport,
-    {
-      lane: req.lane,
-      body: req.body,
-      doorbell: req.doorbell,
-      fault: new SharedArrayBuffer(4),
-      attachments: { postMessage() {} },
-    },
-    () => lane,
-    clientState.imageAdmission,
-    wake,
-    () => signalView.signals,
-    () => {},
-    undefined,
-    () => jobStop.parkWhileStopped(),
-    parentSignals,
-  );
-
-  try {
-    const reply = ttyClient.read(req.slaveId, 16, false);
-    postMessage({ ok: true, text: new TextDecoder().decode(reply.payload) });
-  } catch (error) {
-    const errno = error instanceof ProcessError ? error.errno : -1;
-    let secondText: string | undefined;
-    if (req.secondRead) {
-      secondText = new TextDecoder().decode(ttyClient.read(req.slaveId, 16, false).payload);
-    }
-    postMessage({
-      ok: false,
-      errno,
-      secondText,
-      ...(errno === -1 ? { error: String(error) } : {}),
-    });
-  }
 }
 
 function runGroupRpcAndFutex(
@@ -196,6 +117,48 @@ function runGroupRpcAndFutex(
   }
 }
 
+function stubTestFs(
+  fs: {
+    preopen: unknown;
+    retain: unknown;
+    release: unknown;
+    resolve?: unknown;
+    stat?: unknown;
+    access?: unknown;
+  },
+  ttySlave?: { readonly slot: number; readonly generation: number },
+): void {
+  fs.preopen = () => 1;
+  fs.retain = () => {};
+  fs.release = () => {};
+  if (!ttySlave) return;
+  fs.resolve = () => ({ parent: 1, name: "pts", node: 2 });
+  fs.stat = (handle: number) =>
+    handle === 2
+      ? {
+          kind: "character-device",
+          size: 0,
+          mtime: 0n,
+          atime: 0n,
+          ctime: 0n,
+          ino: 2n,
+          nlink: 1,
+          mode: 0o666,
+          ttyDevice: { kind: "slave", slot: ttySlave.slot, generation: ttySlave.generation },
+        }
+      : {
+          kind: "directory",
+          size: 0,
+          mtime: 0n,
+          atime: 0n,
+          ctime: 0n,
+          ino: 1n,
+          nlink: 2,
+          mode: 0o755,
+        };
+  fs.access = () => ({ errno: 0 });
+}
+
 async function runBootstrapEntry(
   req: Extract<SignalStopWorkerRequest, { mode: "bootstrap-entry" }>,
 ): Promise<void> {
@@ -210,14 +173,15 @@ async function runBootstrapEntry(
     },
   };
   const sharedMem = req.sharedMemory;
-  const hooks = req.request.linkPlan ? linkedWorkerHooks() : undefined;
-  const baseExecutor = hooks
-    ? {
+  const ttySlave = req.ttySlave;
+
+  try {
+    if (req.request.linkPlan) {
+      const hooks = linkedWorkerHooks();
+      const linkedExecutor: WorkerExecutor<LinkedWorkerRequest> = {
         ...hooks,
-        setup({ fs }: { fs: { preopen: () => number; retain: () => void; release: () => void } }) {
-          fs.preopen = () => 1;
-          fs.retain = () => {};
-          fs.release = () => {};
+        setup({ fs }) {
+          stubTestFs(fs);
         },
         namespaces() {
           return {
@@ -230,47 +194,44 @@ async function runBootstrapEntry(
             test: { check() {} },
           };
         },
-        run: (_ctx: unknown, exit: number | undefined) => exit ?? 0,
-      }
-    : {
-        ...preview1Executor,
-        setup({ fs }: { fs: { preopen: () => number; retain: () => void; release: () => void } }) {
-          fs.preopen = () => 1;
-          fs.retain = () => {};
-          fs.release = () => {};
-        },
-        namespaces() {
-          return {
-            env: {
-              ...(sharedMem ? { memory: sharedMem } : {}),
-              ...(startCell
-                ? {
-                    init() {
-                      Atomics.add(startCell, 0, 1);
-                    },
-                  }
-                : {}),
-              ...(markerCell
-                ? {
-                    mark(value: number) {
-                      Atomics.store(markerCell, 0, value);
-                    },
-                  }
-                : {}),
-            },
-          };
-        },
+        run: (_ctx, exit) => exit ?? 0,
       };
-  try {
-    await bootstrap(
-      {
+      const linkedRequest: LinkedWorkerRequest = {
+        ...req.request,
+        linkPlan: req.request.linkPlan,
+        filesystem: connection.client,
+        controlGrant: { kind: "unbounded" },
+      };
+      await bootstrap(linkedRequest, linkedExecutor, host);
+    } else {
+      const envNamespace: Record<string, WebAssembly.ImportValue> = {};
+      if (sharedMem) envNamespace.memory = sharedMem;
+      if (startCell) {
+        envNamespace.init = () => {
+          Atomics.add(startCell, 0, 1);
+        };
+      }
+      if (markerCell) {
+        envNamespace.mark = (value: number) => {
+          Atomics.store(markerCell, 0, value);
+        };
+      }
+      const directExecutor: WorkerExecutor<RuntimeWorkerRequest> = {
+        ...preview1Executor,
+        setup({ fs }) {
+          stubTestFs(fs, ttySlave);
+        },
+        ...(Object.keys(envNamespace).length > 0
+          ? { namespaces: () => ({ env: envNamespace }) }
+          : {}),
+      };
+      const directRequest: RuntimeWorkerRequest = {
         ...req.request,
         filesystem: connection.client,
         controlGrant: { kind: "unbounded" },
-      } as RuntimeWorkerRequest,
-      baseExecutor as never,
-      host,
-    );
+      };
+      await bootstrap(directRequest, directExecutor, host);
+    }
     postMessage({ event: "done", messages });
   } finally {
     connection.client.port.close();
@@ -278,9 +239,9 @@ async function runBootstrapEntry(
   }
 }
 
-async function runLaunchedWorker(req: LaunchWorkerRequest): Promise<void> {
+async function runLaunchedWorker(req: SharedCpuLaunchRequest): Promise<void> {
   const sharedMem = req.sharedMemory;
-  const executor = sharedMem
+  const executor: WorkerExecutor<SharedCpuLaunchRequest> = sharedMem
     ? {
         ...preview1Executor,
         namespaces() {
@@ -288,15 +249,11 @@ async function runLaunchedWorker(req: LaunchWorkerRequest): Promise<void> {
         },
       }
     : preview1Executor;
-  await bootstrap(req, executor as never);
+  await bootstrap(req, executor);
 }
 
-onmessage = ({ data }: MessageEvent<SignalStopWorkerRequest | LaunchWorkerRequest>) => {
+onmessage = ({ data }: MessageEvent<SignalStopWorkerRequest | SharedCpuLaunchRequest>) => {
   if (data && typeof data === "object" && "mode" in data) {
-    if (data.mode === "tty-parked-read") {
-      runTtyParkedRead(data);
-      return;
-    }
     if (data.mode === "group-rpc-and-futex") {
       runGroupRpcAndFutex(data);
       return;

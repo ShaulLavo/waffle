@@ -830,13 +830,17 @@ without consuming the signal or input.
 
 ### Host executable-entry boundary
 
-The browser bootstrap completes `WebAssembly.Instance` construction (including a
-Wasm start section), validates callable `_start` and exported memory, runs
-`executor.instantiated`, and initializes Waffle's WASI memory views. Only then does
-it atomically commit entry, directly before calling `_start`, with no fallible
-user hook or setup between commitment and the call. A trap inside `_start` is a
-post-start execution failure. A Wasm start section that calls `proc_exit` before
-`_start` instead yields `-ECANCELED` and retains its real exit code.
+The browser bootstrap validates module exports (`_start` and exported memory for
+non-group modules) before instantiation, constructs `WebAssembly.Instance`, runs
+`executor.instantiated`, and initializes Waffle's WASI memory views. It
+atomically commits entry immediately before the first guest Wasm instruction
+runs — at the start of a rewritten Wasm start section, before the first linked
+core stage or reservation allocator call, or directly before `_start` when no
+earlier guest code runs — with no fallible host setup between commitment and
+guest entry, and parks there if a job-stop signal is already active. A trap or
+invalid allocator result after entry commitment is a post-start execution
+failure rather than `start-failed`. A Wasm start section that calls `proc_exit`
+before `_start` retains its real exit code.
 
 Custom supervisor executors call `ProcessContext.started()` at this boundary;
 worker clients call `WorkerProcessClient.started()`. Both publish readiness after

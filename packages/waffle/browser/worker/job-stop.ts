@@ -161,10 +161,7 @@ function validateDirectModuleExports(
 ): void {
   const exports = WebAssembly.Module.exports(module);
   const hasMemory = exports.some((entry) => entry.name === "memory" && entry.kind === "memory");
-  const importsMemory =
-    importedMemory !== undefined ||
-    WebAssembly.Module.imports(module).some((entry) => entry.kind === "memory");
-  if (!hasMemory && !importsMemory) throw new ExecutableFormatError("guest has no memory");
+  if (!hasMemory && !importedMemory) throw new ExecutableFormatError("guest has no memory");
   const hasStart = exports.some((entry) => entry.name === "_start" && entry.kind === "function");
   if (!hasStart) throw new ExecutableFormatError("guest has no _start entry point");
 }

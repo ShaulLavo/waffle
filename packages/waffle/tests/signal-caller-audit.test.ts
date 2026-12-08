@@ -50,19 +50,7 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
   {
     file: "proc/owner/stop.ts",
     callee: "publishSignal",
-    enclosure: "deliverLogicalContinue",
-    category: "owner-worker",
-  },
-  {
-    file: "proc/owner/stop.ts",
-    callee: "publishSignal",
-    enclosure: "deliverLogicalContinue",
-    category: "owner-worker",
-  },
-  {
-    file: "proc/owner/stop.ts",
-    callee: "publishSignal",
-    enclosure: "deliverLogicalJobControlSignal",
+    enclosure: "safePublishSignal",
     category: "owner-worker",
   },
   {

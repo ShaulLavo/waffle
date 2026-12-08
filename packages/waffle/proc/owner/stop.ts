@@ -13,6 +13,7 @@ import {
   publishWaitContEvent,
   publishWaitStopEvent,
   readOutcome,
+  type OutcomeWord,
 } from "../outcome.js";
 import {
   applySignalDisposition,
@@ -165,6 +166,48 @@ function safeClearPending(row: DirectoryProcess, signal: number): void {
     clearSignalPendingBit(row.signals.signalState, signal, row.signals.interrupt);
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
+  }
+}
+
+function safePublishSignal(
+  row: DirectoryProcess,
+  signal: number,
+): ReturnType<typeof publishSignal> | undefined {
+  try {
+    return publishSignal(row.signals.signalState, signal);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return undefined;
+  }
+}
+
+function safeReadOutcome(row: DirectoryProcess): ReturnType<typeof readOutcome> | "collected" {
+  try {
+    return readOutcome(row.signals.outcome);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return "collected";
+  }
+}
+
+function safeUpdateAnchorOutcome(
+  anchor: DirectoryProcess | undefined,
+  update: (outcome: OutcomeWord) => void,
+): void {
+  if (!anchor) return;
+  try {
+    update(anchor.signals.outcome);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+  }
+}
+
+function safeImageGeneration(row: DirectoryProcess): number {
+  try {
+    return Math.abs(controlLoad(row.imageAdmission, 0));
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return 0;
   }
 }
 
@@ -321,7 +364,7 @@ function tryCompleteOneLogicalStop(root: OwnerRoot, logicalPid: number): boolean
   record.state = "stopped";
   store.pendingStops.delete(logicalPid);
   const anchor = findRetainedAnchor(root.directory, logicalPid);
-  if (anchor) publishWaitStopEvent(anchor.signals.outcome, record.signal);
+  safeUpdateAnchorOutcome(anchor, (outcome) => publishWaitStopEvent(outcome, record.signal));
   return true;
 }
 
@@ -340,7 +383,7 @@ function ensureLiveMembersTracked(
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
     if (!rowUnexited(row)) continue;
-    const gen = Math.abs(controlLoad(row.imageAdmission, 0));
+    const gen = safeImageGeneration(row);
     if (gen <= 0) continue;
     const key = memberKey(row.pid, gen);
     if (!tracked.has(key)) tracked.set(key, { slot: row.slot, pid: row.pid, generation: gen });
@@ -358,9 +401,10 @@ export function requestLogicalStop(
   const allRows = rows ?? directoryLogicalMembers(root.directory, logicalPid);
   if (allRows.length === 0) return false;
   const anchor = findRetainedAnchor(root.directory, logicalPid);
+  const anchorOutcome = anchor ? safeReadOutcome(anchor) : null;
   if (
-    anchor &&
-    readOutcome(anchor.signals.outcome) !== null &&
+    anchorOutcome !== null &&
+    anchorOutcome !== "collected" &&
     allRows.every((r) => !rowUnexited(r))
   )
     return false;
@@ -413,7 +457,7 @@ export function cancelIncompleteCatchableStop(root: OwnerRoot, logicalPid: numbe
   const rows = directoryLogicalMembers(root.directory, logicalPid);
   for (let i = 0; i < rows.length; i++) safeWriteJobStop(rows[i]!, 0);
   const anchor = findRetainedAnchor(root.directory, logicalPid);
-  if (anchor) clearWaitStopEvent(anchor.signals.outcome);
+  safeUpdateAnchorOutcome(anchor, (outcome) => clearWaitStopEvent(outcome));
   wakeDirectory(root.directory);
   root.ttys.onProcessContinued(logicalPid, new Set());
 }
@@ -440,8 +484,9 @@ function deliverLogicalContinue(
   for (const imageKey of waiterKeys) {
     const row = root.jobControl.resolveImageRow?.(imageKey);
     if (!row || !rowUnexited(row)) continue;
+    const action = safePublishSignal(row, Signal.SIGCONT);
+    if (!action) continue;
     publishedToWaiter = true;
-    const action = publishSignal(row.signals.signalState, Signal.SIGCONT);
     if (action !== "handled") continue;
     handled = true;
     interruptedImageKeys.add(imageKey);
@@ -449,12 +494,11 @@ function deliverLogicalContinue(
   }
   if (!publishedToWaiter) {
     const primary = pickPrimaryRow(members);
-    if (primary && rowUnexited(primary)) {
-      const action = publishSignal(primary.signals.signalState, Signal.SIGCONT);
-      if (action === "handled") {
-        handled = true;
-        safeNotifyHandled(primary, Signal.SIGCONT);
-      }
+    const action =
+      primary && rowUnexited(primary) ? safePublishSignal(primary, Signal.SIGCONT) : undefined;
+    if (primary && action === "handled") {
+      handled = true;
+      safeNotifyHandled(primary, Signal.SIGCONT);
     }
   }
 
@@ -466,10 +510,10 @@ function deliverLogicalContinue(
     store.pendingStops.delete(logicalPid);
     for (let i = 0; i < members.length; i++) safeWriteJobStop(members[i]!, 0);
     const anchor = findRetainedAnchor(root.directory, logicalPid);
-    if (anchor) {
-      if (wasCompleted) publishWaitContEvent(anchor.signals.outcome);
-      else clearWaitStopEvent(anchor.signals.outcome);
-    }
+    safeUpdateAnchorOutcome(anchor, (outcome) => {
+      if (wasCompleted) publishWaitContEvent(outcome);
+      else clearWaitStopEvent(outcome);
+    });
   }
   wakeDirectory(root.directory);
   root.ttys.onProcessContinued(logicalPid, interruptedImageKeys);
@@ -505,7 +549,8 @@ export function deliverLogicalJobControlSignal(
   if (!targetRow || !rowUnexited(targetRow))
     return { delivered: false, stopped: false, handled: false, pids };
 
-  const action = publishSignal(targetRow.signals.signalState, signal);
+  const action = safePublishSignal(targetRow, signal);
+  if (!action) return { delivered: false, stopped: false, handled: false, pids };
   if (action === "ignore") return { delivered: true, stopped: false, handled: false, pids };
   if (action === "blocked") return { delivered: true, stopped: false, handled: false, pids };
   if (action === "handled") {

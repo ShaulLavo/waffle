@@ -682,17 +682,27 @@ export class TtyController {
     for (let i = 0; i < MAX_PTYS; i++) {
       const pair = this.slots[i];
       if (!pair || pair.waiters.length === 0) continue;
-      let matched = false;
-      for (let w = 0; w < pair.waiters.length; w++) {
-        const waiter = pair.waiters[w]!;
-        if (waiter.settled || waiter.caller.logicalPid !== logicalPid) continue;
-        matched = true;
-        if (!waiter.caller.forkChild && interruptedImageKeys.has(waiter.imageKey)) {
-          waiter.interrupted = true;
-        }
+      if (this.latchContinuedWaiters(pair, logicalPid, interruptedImageKeys)) {
+        this.wakeWaiters(pair);
       }
-      if (matched) this.wakeWaiters(pair);
     }
+  }
+
+  private latchContinuedWaiters(
+    pair: TtyPair,
+    logicalPid: number,
+    interruptedImageKeys: ReadonlySet<number>,
+  ): boolean {
+    let matched = false;
+    for (let w = 0; w < pair.waiters.length; w++) {
+      const waiter = pair.waiters[w]!;
+      if (waiter.settled || waiter.caller.logicalPid !== logicalPid) continue;
+      matched = true;
+      if (!waiter.caller.forkChild && interruptedImageKeys.has(waiter.imageKey)) {
+        waiter.interrupted = true;
+      }
+    }
+    return matched;
   }
 
   onProcessExit(logicalPid: number): void {

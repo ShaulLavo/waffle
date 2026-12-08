@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { RuntimeWorkerMessage } from "../browser/worker.js";
 import { createJobStopController, sliceWorkerSleep } from "../browser/worker/job-stop.js";
+import { createGroupMember } from "../group/member.js";
 import { MemoryGroups, type MemberLease } from "../group/state.js";
 import { WAIT_EPOCH } from "../group/protocol.js";
 import { rewriteInterruptsOwned } from "../interrupt/rewriter-internal.js";
@@ -310,7 +311,8 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
     expect(startStatus(s1.signals.outcome)).toBe(0);
     expect(readOutcome(s1.signals.outcome)).toMatchObject({ kind: "exited", code: 1 });
 
-    // 2. Pre-entry format error (missing _start export): never enters guest -> start-failed!
+    // 2. Pre-entry format errors (missing _start export, AND direct import-only memory with no export
+    //    even with a rewritten start section): never commit STARTED or run start -> start-failed!
     const noStartBytes = await compileWat("no-start.wat", `(module (memory (export "memory") 1))`);
     const t2 = standaloneRuntimeProcess(createWorkerProcessTransport());
     const s2 = workerProcessState(t2);
@@ -326,6 +328,37 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
     await run2.done;
     expect(startStatus(s2.signals.outcome)).toBeGreaterThan(0);
     expect(readOutcome(s2.signals.outcome)).toMatchObject({ kind: "start-failed" });
+
+    const importOnlyMem = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const importOnlyView = new Int32Array(importOnlyMem.buffer);
+    const importOnlyWat = `
+      (module
+        (import "env" "memory" (memory 1 1 shared))
+        (func $init (i32.atomic.store (i32.const 0) (i32.const 99)))
+        (start $init)
+        (func (export "_start"))
+      )
+    `;
+    const importOnlyMod = new WebAssembly.Module(
+      rewriteInterruptsOwned(await compileWat("import-only-mem.wat", importOnlyWat)),
+    );
+    const t3 = standaloneRuntimeProcess(createWorkerProcessTransport());
+    const s3 = workerProcessState(t3);
+    const run3 = launchBootstrapWorker({
+      mode: "bootstrap-entry",
+      request: {
+        module: importOnlyMod,
+        args: [],
+        env: {},
+        runtimeProcess: t3,
+        interruptible: true,
+      },
+      sharedMemory: importOnlyMem,
+    });
+    await run3.done;
+    expect(startStatus(s3.signals.outcome)).toBeGreaterThan(0);
+    expect(readOutcome(s3.signals.outcome)).toMatchObject({ kind: "start-failed" });
+    expect(Atomics.load(importOnlyView, 0)).toBe(0);
   }, 20_000);
 });
 
@@ -431,9 +464,19 @@ describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex r
     expect(res.ackAfter).toBe(0);
   }, 15_000);
 
-  test("real native futex waiter holds JOB_STOP_ACK_FUTEX (-1) across SIGSTOP/SIGCONT and wakes on one-shot notify with no value change", async () => {
+  test("real native futex waiter holds JOB_STOP_ACK_FUTEX (-1) across SIGSTOP/SIGCONT and wakes on positive second-member futex_wake(1) with no value change", async () => {
     const groups = new MemoryGroups({ maximumPages: 4, members: 4 });
     const lease = groups.admit(3, "futex-oneshot", "new", null);
+    const wakerLease = groups.admit(4, "futex-oneshot", lease.group, null);
+    const wakerLaunch = wakerLease.launch();
+    const waker = createGroupMember(wakerLaunch.request, { checkActive() {} });
+    cleanup.push(() => {
+      waker.dispose();
+      wakerLaunch.request.port.close();
+      wakerLease.stopRequested();
+      wakerLease.abort();
+      wakerLease.stopped();
+    });
     const run = launchGroupWorker(lease, "futex-oneshot");
     await waitUntil(() => hasEvent(run.events, "futex-entered"));
     expect(controlLoad(run.jobStopAck, 0)).toBe(JOB_STOP_ACK_FUTEX);
@@ -445,10 +488,16 @@ describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex r
     controlStore(run.jobStop, 0, 0);
     wakeDirectoryCell(run.directoryWake);
 
-    // Single one-shot Atomics.notify with memory value UNCHANGED (still 0) wakes native waiter cleanly!
+    // Positive witness via a second group member's real futex_wake(64, 1) with memory value UNCHANGED (0):
+    // retry only if the worker has not yet entered native Atomics.wait (0 woken), and assert exact 1 woken!
     const mem = new Int32Array(run.launched.request.memory.buffer);
+    let woken = 0;
+    await waitUntil(() => {
+      woken = waker.imports.futex_wake!(64, 1);
+      return woken > 0;
+    });
+    expect(woken).toBe(1);
     expect(Atomics.load(mem, 64 / 4)).toBe(0);
-    Atomics.notify(mem, 64 / 4, 1);
     const res = await run.done;
     expect(res.event).toBe("done");
     expect(res.result).toBe(0);
@@ -771,5 +820,160 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
     const doneOutcome = handle.result.catch((error: unknown) => error);
     await runtime.dispose();
     expect(await doneOutcome).toBeDefined();
+  }, 30_000);
+
+  test("real Worker held in wait_job(2) on a live child job acknowledges SIGSTOP through WUNTRACED, resumes on SIGCONT, and completes after child exits", async () => {
+    const encodeWat = (text: string) =>
+      Array.from(
+        new TextEncoder().encode(text),
+        (b) => "\\" + b.toString(16).padStart(2, "0"),
+      ).join("");
+    // Grandchild writes "R" on fd 1 and blocks on fd 0 until grandparent releases it.
+    const grandchildWat = `
+      (module
+        (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 16) "R")
+        (func (export "_start")
+          (i32.store (i32.const 0) (i32.const 16))
+          (i32.store (i32.const 4) (i32.const 1))
+          (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+          (i32.store (i32.const 0) (i32.const 32))
+          (i32.store (i32.const 4) (i32.const 1))
+          (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+          (call $proc_exit (i32.const 0))
+        )
+      )
+    `;
+    const gcSpawnJson = JSON.stringify({
+      executable: "/bin/gc",
+      argv: ["/bin/gc"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [
+        { parent: 0, child: 0 },
+        { parent: 1, child: 1 },
+      ],
+    });
+    // Waiter spawns grandchild in a new job, reads its job id via job_of, and blocks in wait_job(job, 2, 300)!
+    const waiterWat = `
+      (module
+        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+        (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
+        (import "runtime_proc" "job_of" (func $job_of (param i32) (result i32)))
+        (import "runtime_proc" "wait_job" (func $wait_job (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 512) "${encodeWat(gcSpawnJson)}")
+        (func (export "_start")
+          (local $gc i32)
+          (local $job i32)
+          (local.set $gc (call $spawn (i32.const 512) (i32.const ${gcSpawnJson.length})))
+          (if (i32.le_s (local.get $gc) (i32.const 0)) (then (call $proc_exit (i32.const 10))))
+          (local.set $job (call $job_of (local.get $gc)))
+          (if (i32.le_s (local.get $job) (i32.const 0)) (then (call $proc_exit (i32.const 11))))
+          (if (call $wait_job (local.get $job) (i32.const 2) (i32.const 300))
+            (then (call $proc_exit (i32.const 12))))
+          (call $proc_exit (i32.const 0))
+        )
+      )
+    `;
+    const waiterSpawnJson = JSON.stringify({
+      executable: "/bin/waiter",
+      argv: ["/bin/waiter"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      pgroup: 0,
+      fds: [
+        { parent: 10, child: 0 },
+        { parent: 13, child: 1 },
+      ],
+    });
+    // Grandparent waits for grandchild "R", stops waiter while blocked in wait_job(2) -> WUNTRACED ->
+    // continues waiter -> WCONTINUED -> releases grandchild via pipe -> reaps waiter exit 0!
+    const gpWat = `
+      (module
+        (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+        (import "runtime_proc" "pipe" (func $pipe (param i32) (result i32)))
+        (import "runtime_proc" "fd_dup" (func $fd_dup (param i32 i32 i32) (result i32)))
+        (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
+        (import "runtime_proc" "kill" (func $kill (param i32 i32) (result i32)))
+        (import "runtime_proc" "wait_pid" (func $wait_pid (param i32 i32 i32) (result i32)))
+        (import "runtime_proc" "poll" (func $poll (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 512) "${encodeWat(waiterSpawnJson)}")
+        (data (i32.const 16) "X")
+        (func $fail (param $code i32) (call $proc_exit (local.get $code)))
+        (func (export "_start")
+          (local $w i32)
+          (if (call $pipe (i32.const 100)) (then (call $fail (i32.const 20))))
+          (if (call $pipe (i32.const 108)) (then (call $fail (i32.const 21))))
+          (if (i32.lt_s (call $fd_dup (i32.load (i32.const 100)) (i32.const 10) (i32.const 2)) (i32.const 0)) (then (call $fail (i32.const 22))))
+          (if (i32.lt_s (call $fd_dup (i32.load (i32.const 104)) (i32.const 11) (i32.const 2)) (i32.const 0)) (then (call $fail (i32.const 23))))
+          (if (i32.lt_s (call $fd_dup (i32.load (i32.const 108)) (i32.const 12) (i32.const 2)) (i32.const 0)) (then (call $fail (i32.const 24))))
+          (if (i32.lt_s (call $fd_dup (i32.load (i32.const 112)) (i32.const 13) (i32.const 2)) (i32.const 0)) (then (call $fail (i32.const 25))))
+          (local.set $w (call $spawn (i32.const 512) (i32.const ${waiterSpawnJson.length})))
+          (if (i32.le_s (local.get $w) (i32.const 0)) (then (call $fail (i32.const 26))))
+
+          ;; Wait for grandchild "R" proving waiter has spawned gc and entered wait_job(2).
+          (i32.store (i32.const 0) (i32.const 32))
+          (i32.store (i32.const 4) (i32.const 1))
+          (if (call $fd_read (i32.const 12) (i32.const 0) (i32.const 1) (i32.const 8)) (then (call $fail (i32.const 27))))
+
+          ;; Stop waiter -> observe acknowledged WUNTRACED while held in wait_job(2)!
+          (if (call $kill (local.get $w) (i32.const 19)) (then (call $fail (i32.const 28))))
+          (i32.store (i32.const 200) (i32.const 8))
+          (i32.store (i32.const 204) (local.get $w))
+          (i64.store (i32.const 208) (i64.const 1))
+          (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 29))))
+          (if (call $wait_pid (local.get $w) (i32.const 2) (i32.const 300)) (then (call $fail (i32.const 30))))
+          (if (i32.ne (i32.load (i32.const 300)) (i32.const 3)) (then (call $fail (i32.const 31))))
+
+          ;; Continue waiter -> observe WCONTINUED while still waiting on live child job!
+          (if (call $kill (local.get $w) (i32.const 18)) (then (call $fail (i32.const 32))))
+          (i32.store (i32.const 200) (i32.const 9))
+          (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 33))))
+          (if (call $wait_pid (local.get $w) (i32.const 8) (i32.const 300)) (then (call $fail (i32.const 34))))
+          (if (i32.ne (i32.load (i32.const 300)) (i32.const 4)) (then (call $fail (i32.const 35))))
+
+          ;; Release grandchild -> child job cleans up -> waiter's wait_job(2) returns 0 and exits 0!
+          (i32.store (i32.const 0) (i32.const 16))
+          (i32.store (i32.const 4) (i32.const 1))
+          (if (call $fd_write (i32.const 11) (i32.const 0) (i32.const 1) (i32.const 8)) (then (call $fail (i32.const 36))))
+          (i32.store (i32.const 200) (i32.const 2))
+          (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 37))))
+          (if (call $wait_pid (local.get $w) (i32.const 0) (i32.const 300)) (then (call $fail (i32.const 38))))
+          (if (i32.ne (i32.load (i32.const 300)) (i32.const 0)) (then (call $fail (i32.const 39))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 0)) (then (call $fail (i32.const 40))))
+          (drop (call $fd_close (i32.const 10)))
+          (drop (call $fd_close (i32.const 11)))
+          (drop (call $fd_close (i32.const 12)))
+          (drop (call $fd_close (i32.const 13)))
+          (call $proc_exit (i32.const 0))
+        )
+      )
+    `;
+    const [gcBytes, waiterBytes, gpBytes] = await Promise.all([
+      compileWat("wait-job-gc.wat", grandchildWat),
+      compileWat("wait-job-waiter.wat", waiterWat),
+      compileWat("wait-job-gp.wat", gpWat),
+    ]);
+    const runtime = createStopRuntime();
+    cleanup.push(() => runtime.dispose());
+    await runtime.filesystem.writeFile("/bin/gc", gcBytes, { mode: 0o755 });
+    await runtime.filesystem.writeFile("/bin/waiter", waiterBytes, { mode: 0o755 });
+    await runtime.filesystem.writeFile("/bin/gp", gpBytes, { mode: 0o755 });
+    runtime.registerProgram("/bin/gc", { adapter: "preview1", source: gcBytes });
+    runtime.registerProgram("/bin/waiter", { adapter: "preview1", source: waiterBytes });
+    runtime.registerProgram("/bin/gp", { adapter: "preview1", source: gpBytes });
+
+    const res = await runtime.run("/bin/gp", [], { deadlineMs: 30_000 });
+    expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 });
   }, 30_000);
 });
