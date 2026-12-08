@@ -230,7 +230,8 @@ fn check_executable(path: &str, cwd: &str) -> Result<(), Error> {
     if let Some(signal) = take_signal()? {
         return Err(Error::Interrupted(signal));
     }
-    let result = unsafe { imports::exec_access(path.as_ptr(), path.len(), cwd.as_ptr(), cwd.len()) };
+    let result =
+        unsafe { imports::exec_access(path.as_ptr(), path.len(), cwd.as_ptr(), cwd.len()) };
     if let Some(signal) = take_signal()? {
         return Err(Error::Interrupted(signal));
     }

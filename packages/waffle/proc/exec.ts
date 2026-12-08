@@ -1,3 +1,4 @@
+import { EINTR } from "../core/control/errno.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { controlLoad, controlWait, type ControlCells } from "./control.js";
 import {
@@ -25,8 +26,6 @@ export function isValidExecAccessInput(path: string, cwd: string): boolean {
   if (cwd === "") return true;
   return cwd[0] === "/" && !stringIncludes(cwd, "\0");
 }
-
-const EXEC_ACCESS_INTR = 27;
 
 export interface ExecAccessWaitHooks {
   submit(): { poll(): number | undefined; cancel(): number | undefined };
@@ -59,7 +58,7 @@ export function waitForExecAccess(wake: Int32Array, hooks: ExecAccessWaitHooks):
       if (hooks.pending()) {
         const raced = ticket.cancel();
         settled = true;
-        return raced ?? -EXEC_ACCESS_INTR;
+        return raced ?? -EINTR;
       }
       if (hooks.wait) hooks.wait(Infinity, wake, sequence);
       else controlWait(wake, 0, sequence);

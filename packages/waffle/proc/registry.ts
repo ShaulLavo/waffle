@@ -271,6 +271,7 @@ interface AdmitContext {
   readonly refuseHosted: boolean;
   readonly cwdContext: ExecutableCwdContext | undefined;
   readonly signal: AbortSignal | undefined;
+  readonly trackPendingVfs?: (pending: Promise<unknown>) => void;
 }
 
 function validateResolvedModulePrecommit(name: string, resolved: ResolvedModule): void {
@@ -380,6 +381,7 @@ export class ExecutableRegistry {
     commandPrograms?: CommandPrograms,
     cwdContext?: ExecutableCwdContext,
     signal?: AbortSignal,
+    trackPendingVfs?: (pending: Promise<unknown>) => void,
   ): Promise<void> {
     const target = await this.admit(name, undefined, undefined, {
       cwd,
@@ -389,6 +391,7 @@ export class ExecutableRegistry {
       refuseHosted: false,
       cwdContext,
       signal,
+      trackPendingVfs,
     });
     target.lease?.release();
   }
@@ -928,7 +931,9 @@ export class ExecutableRegistry {
   > {
     try {
       if (ctx.lookupOnly) {
-        const probe = await awaitAbortable(vfs.probe(lookupPath, cwdContext), ctx.signal);
+        const probePromise = vfs.probe(lookupPath, cwdContext);
+        ctx.trackPendingVfs?.(probePromise);
+        const probe = await awaitAbortable(probePromise, ctx.signal);
         return probe ? { probe } : undefined;
       }
       const lease = await awaitAbortable(

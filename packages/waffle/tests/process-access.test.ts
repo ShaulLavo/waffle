@@ -11,7 +11,8 @@ import {
 } from "./fixtures/vfs-executable-registry.js";
 import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
-import { EXEC_ACCESS_CELL, ExecAccessState } from "../proc/exec.js";
+import { EXEC_ACCESS_CELL, EXEC_ACCESS_COMPLETION_BYTES, ExecAccessState } from "../proc/exec.js";
+import { MAX_ACTIVE_EXEC_ACCESS } from "../proc/exec-access.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { requestSignal } from "../proc/signals.js";
@@ -667,5 +668,118 @@ test("rewriter and static ABI validator admit exact runtime_proc.exec_access and
   for (const bytes of legacyCases) {
     expect(inspectDefaultLauncherAbi(bytes, { allowInjectedFatal: false }).valid).toBe(false);
     expect(() => rewriteInterrupts(bytes)).toThrow(WebAssembly.CompileError);
+  }
+});
+
+test("BrowserProcessBroker keeps per-PID exec_access VFS accounting across same-PID image replacement", async () => {
+  const f = await createAsyncVfsFixture();
+  const slowGate = gate();
+  let slowEntered = 0;
+  const slowWaiters = new Set<() => void>();
+  const origCheck = f.registry.check.bind(f.registry);
+  let holdSlowPath = true;
+  f.registry.check = (name, cwd, assertActive, commandPrograms, cwdContext, signal, track) => {
+    if (holdSlowPath && name === "guest") {
+      const pendingProbe = (async () => {
+        slowEntered++;
+        for (const notify of slowWaiters) notify();
+        await slowGate.promise;
+      })();
+      track?.(pendingProbe);
+      return new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(signal?.reason ?? new Error("aborted"));
+        if (signal?.aborted) return onAbort();
+        signal?.addEventListener("abort", onAbort, { once: true });
+        void pendingProbe.then(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+    }
+    return origCheck(name, cwd, assertActive, commandPrograms, cwdContext, signal, track);
+  };
+  const waitEntered = (n: number) =>
+    new Promise<void>((resolve) => {
+      if (slowEntered >= n) return resolve();
+      const check = () => {
+        if (slowEntered < n) return;
+        slowWaiters.delete(check);
+        resolve();
+      };
+      slowWaiters.add(check);
+    });
+  const pendingHandlers: Promise<void>[] = [];
+  try {
+    // Fill all MAX_ACTIVE_EXEC_ACCESS (8) slots on generation 1 and revoke generation 1 (as on execve).
+    const cellsGen1: Int32Array[] = [];
+    for (let i = 0; i < MAX_ACTIVE_EXEC_ACCESS; i++) {
+      const completion = new SharedArrayBuffer(EXEC_ACCESS_COMPLETION_BYTES);
+      cellsGen1.push(new Int32Array(completion));
+      pendingHandlers.push(
+        f.broker.runtimeMessage(
+          {
+            type: "runtime-proc",
+            operation: "exec-access",
+            transport: f.transport,
+            path: "guest",
+            cwd: "/bin",
+            completion,
+          },
+          f.transport.pid,
+        ),
+      );
+      await waitEntered(i + 1);
+    }
+
+    // Revoke generation 1 while all 8 VFS probes are STILL unsettled.
+    (
+      f.broker as unknown as {
+        accesses: { revoke(pid: number, dir?: string, gen?: number): void };
+      }
+    ).accesses.revoke(f.transport.pid, undefined, f.transport.generation);
+    await Promise.all(pendingHandlers);
+    for (const c of cellsGen1) {
+      expect(Atomics.load(c, EXEC_ACCESS_CELL.STATE)).toBe(ExecAccessState.DONE);
+      expect(Atomics.load(c, EXEC_ACCESS_CELL.RESULT)).toBe(-ProcessErrno.SRCH);
+    }
+
+    // Before the old VFS probes settle, a new query on the same PID MUST still see -EAGAIN!
+    holdSlowPath = false;
+    const blockedComp = new SharedArrayBuffer(EXEC_ACCESS_COMPLETION_BYTES);
+    await f.broker.runtimeMessage(
+      {
+        type: "runtime-proc",
+        operation: "exec-access",
+        transport: f.transport,
+        path: "raw.wasm",
+        cwd: "/bin",
+        completion: blockedComp,
+      },
+      f.transport.pid,
+    );
+    expect(Atomics.load(new Int32Array(blockedComp), EXEC_ACCESS_CELL.RESULT)).toBe(
+      -ProcessErrno.AGAIN,
+    );
+
+    // Once the old VFS probes settle, slots are freed and the same PID succeeds cleanly.
+    slowGate.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const okComp = new SharedArrayBuffer(EXEC_ACCESS_COMPLETION_BYTES);
+    await f.broker.runtimeMessage(
+      {
+        type: "runtime-proc",
+        operation: "exec-access",
+        transport: f.transport,
+        path: "raw.wasm",
+        cwd: "/bin",
+        completion: okComp,
+      },
+      f.transport.pid,
+    );
+    expect(Atomics.load(new Int32Array(okComp), EXEC_ACCESS_CELL.RESULT)).toBe(0);
+  } finally {
+    slowGate.resolve();
+    await Promise.allSettled(pendingHandlers);
+    await f.close();
   }
 });

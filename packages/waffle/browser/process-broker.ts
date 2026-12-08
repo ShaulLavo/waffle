@@ -46,7 +46,10 @@ import { type SharedControlGrant } from "../memory/control.js";
 import { reportWithCauses } from "../core/control/error-causes.js";
 import { bytes } from "../memory/reservations.js";
 import { type MemoryDeclaration } from "../memory/declarations.js";
-import { SenderAdmission } from "./process-broker/sender-admission.js";
+import {
+  createBrowserExecAccessBroker,
+  SenderAdmission,
+} from "./process-broker/sender-admission.js";
 import { TerminalOutputs } from "./process-broker/terminal-outputs.js";
 import { CommandLaunch } from "./process-broker/command-launch.js";
 import { requestSignalIfPresent, SignalDispatch } from "./process-broker/signal-dispatch.js";
@@ -61,8 +64,7 @@ import { yieldTask } from "./yield-task.js";
 import { processStartRecord, startSnapshot, type ProcessStartState } from "./process-start.js";
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
-import { createRegistryExecAccessBroker, type ExecAccessBroker } from "../proc/exec-access.js";
-import { isRevoked } from "../core/filesystem-section.js";
+import { type ExecAccessBroker } from "../proc/exec-access.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js";
@@ -164,18 +166,12 @@ export class BrowserProcessBroker {
   private readonly transport: WorkerProcessBroker;
   private readonly owners: OwnerRoots;
   constructor(private readonly options: BrowserProcessBrokerOptions) {
-    this.accesses = createRegistryExecAccessBroker({
+    this.accesses = createBrowserExecAccessBroker({
       registry: options.registry,
-      active: (sender) => !this.suspended && !isRevoked(filesystemIdentity(sender)),
-      commandPrograms: (sender) => {
-        const record = this.options.table.get(sender.pid);
-        return (
-          sender.hostPrograms ??
-          record?.commandPrograms ??
-          this.commands.programsFor(record?.rootPid ?? sender.pid)
-        );
-      },
-      filesystemPid: (sender) => filesystemIdentity(sender).pid,
+      table: options.table,
+      commands: this.commands,
+      suspended: () => this.suspended,
+      childState: (pid, generation) => this.images.childExecAccessState(pid, generation),
     });
     this.commandLaunch = new CommandLaunch(options, {
       suspended: () => this.suspended,
@@ -314,7 +310,7 @@ export class BrowserProcessBroker {
         Array.from(this.rootDirectories.transports()).some(
           (root) => workerProcessDirectoryId(root) === directory,
         ),
-      accessFor: (pid) => this.images.accessFor(pid) ?? this.accesses,
+      accessFor: () => this.accesses,
       revoke: (pid, directory) => this.revokeRuntimeProcess(pid, directory),
       discardCodec: () => this.descriptors.discard(),
       quiesceUnstarted: (transport) => this.quiesceUnstarted(transport),
@@ -379,6 +375,8 @@ export class BrowserProcessBroker {
         report: (error) => this.report(error),
         runtimeMessage: (message, pid) => this.runtimeMessage(message, pid),
         rejectRuntimeMessage: (message, pid) => this.rejectRuntimeMessage(message, pid),
+        revokeExecAccess: (pid, directory, generation) =>
+          this.accesses.revoke(pid, directory, generation),
       },
     );
     this.diagnostics = new StartupDiagnostics(
@@ -993,7 +991,6 @@ export class BrowserProcessBroker {
       this.images.ownerImageKey(pid) ?? this.owners.imageKey(pid),
       pid,
     );
-    this.images.disposeAccess(pid);
     if (directoryId === undefined) this.images.releasePorts(pid);
     // A root directory owns its publication registry. Rejected foreign identities cannot
     // revoke an admitted or still-pending process that happens to use the same numeric PID.

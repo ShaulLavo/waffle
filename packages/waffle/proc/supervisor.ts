@@ -35,9 +35,9 @@ import {
   type ResolvedExecutable,
 } from "./registry.js";
 import {
-  runSupervisorExecAccess,
-  runSupervisorExecAccessSync,
-  type SupervisorExecAccessHost,
+  createSupervisorExecAccess,
+  type SupervisorExecAccess,
+  type SupervisorExecAccessOptions,
 } from "./supervisor/access.js";
 import {
   admitPresetRecordInto,
@@ -115,10 +115,19 @@ export class ProcessSupervisor {
   private readonly childAccess = new Set<(pid: number, consume: boolean) => boolean>();
   private readonly jobReapClaims = new Set<(job: number) => boolean>();
   private readonly retirement: ProcessRetirement;
+  private readonly accesses: SupervisorExecAccess;
   private disposed = false;
   constructor(options: SupervisorOptions) {
     this.options = options;
     this.table = options.table ?? new ProcessTable();
+    this.accesses = createSupervisorExecAccess({
+      table: this.table,
+      registry: options.registry,
+      commandPrograms: options.commandPrograms,
+      accessOwner: (pid) => this.accessOwner(pid),
+      registerImageRevocation: (record, image, hook) =>
+        this.registerImageRevocation(record, image, hook),
+    });
     this.retirement = new ProcessRetirement(this.table, options, {
       disposed: () => this.disposed,
       recordKill: (record) => this.recordSignal(record, Signal.SIGKILL),
@@ -195,28 +204,16 @@ export class ProcessSupervisor {
       throw new ProcessError(ProcessErrno.SRCH, "querying process has exited");
     return record;
   }
-  private execAccessHost(): SupervisorExecAccessHost {
-    return {
-      table: this.table,
-      registry: this.options.registry,
-      commandPrograms: this.options.commandPrograms,
-      accessOwner: (pid) => this.accessOwner(pid),
-      registerImageRevocation: (record, image, hook) =>
-        this.registerImageRevocation(record, image, hook),
-    };
-  }
-  /** Asynchronous executable admission query enforcing liveness, revocation, image replacement, and policy. */
   execAccess(
     pid: number,
     path: string,
     cwd = "",
-    options?: { readonly signal?: AbortSignal },
+    options?: SupervisorExecAccessOptions,
   ): Promise<number> {
-    return runSupervisorExecAccess(this.execAccessHost(), pid, path, cwd, options?.signal);
+    return this.accesses.check(pid, path, cwd, options);
   }
-  /** Synchronous executable admission check for non-VFS standalone registries; `-ENOTSUP` on async VFS. */
   execAccessSync(pid: number, path: string, cwd = ""): number {
-    return runSupervisorExecAccessSync(this.execAccessHost(), pid, path, cwd);
+    return this.accesses.checkSync(pid, path, cwd);
   }
   private requireLiveCaller(callerPid: number): ProcessRecord {
     const caller = this.table.require(callerPid);

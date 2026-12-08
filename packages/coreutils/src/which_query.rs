@@ -2,12 +2,7 @@
 //! this runtime_proc import; no candidate module is loaded.
 #[link(wasm_import_module = "runtime_proc")]
 unsafe extern "C" {
-    fn exec_access(
-        path: *const u8,
-        length: usize,
-        cwd: *const u8,
-        cwd_length: usize,
-    ) -> i32;
+    fn exec_access(path: *const u8, length: usize, cwd: *const u8, cwd_length: usize) -> i32;
 }
 
 pub fn registered(path: &str, cwd: &str) -> Result<bool, i32> {

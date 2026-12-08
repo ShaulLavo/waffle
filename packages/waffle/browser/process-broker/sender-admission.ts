@@ -8,7 +8,13 @@ import {
 import { isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
-import { rejectExecAccess, type ExecAccessBroker } from "../../proc/exec-access.js";
+import {
+  createRegistryExecAccessBroker,
+  rejectExecAccess,
+  type ExecAccessBroker,
+} from "../../proc/exec-access.js";
+import type { CommandPrograms, ExecutableRegistry } from "../../proc/registry.js";
+import type { ProcessTable } from "../../proc/table.js";
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {
   workerProcessDirectoryId,
@@ -25,6 +31,43 @@ export function senderRevoked(
   filesystemRevoked: boolean,
 ): boolean {
   return result?.kind === "signaled" || (!result && filesystemRevoked);
+}
+
+export interface ChildExecAccessState {
+  readonly active: boolean;
+  readonly hostPrograms: CommandPrograms | undefined;
+  readonly filesystemPid: number;
+}
+
+/** Single `ExecAccessBroker` shared across root and child image generations in `BrowserProcessBroker`. */
+export function createBrowserExecAccessBroker(options: {
+  readonly registry: ExecutableRegistry;
+  readonly table: ProcessTable;
+  readonly commands: CommandScopes;
+  suspended(): boolean;
+  childState(pid: number, generation: number): ChildExecAccessState | undefined;
+}): ExecAccessBroker {
+  return createRegistryExecAccessBroker({
+    registry: options.registry,
+    active: (sender) => {
+      const child = options.childState(sender.pid, sender.generation);
+      if (child) return child.active;
+      return !options.suspended() && !isRevoked(filesystemIdentity(sender));
+    },
+    commandPrograms: (sender) => {
+      const child = options.childState(sender.pid, sender.generation);
+      const record = options.table.get(sender.pid);
+      return (
+        child?.hostPrograms ??
+        sender.hostPrograms ??
+        record?.commandPrograms ??
+        options.commands.programsFor(record?.rootPid ?? sender.pid)
+      );
+    },
+    filesystemPid: (sender) =>
+      options.childState(sender.pid, sender.generation)?.filesystemPid ??
+      filesystemIdentity(sender).pid,
+  });
 }
 
 interface SenderHost {

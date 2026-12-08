@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
+import { reserveDirectoryProcess } from "../proc/directory.js";
 import { EXEC_ACCESS_CELL, EXEC_ACCESS_COMPLETION_BYTES, ExecAccessState } from "../proc/exec.js";
 import { MAX_ACTIVE_EXEC_ACCESS } from "../proc/exec-access.js";
 import { ProcessErrno } from "../proc/types.js";
-import type { WorkerProcessMessage } from "../proc/worker-client.js";
+import type { WorkerProcessMessage, WorkerProcessTransport } from "../proc/worker-client.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
 
@@ -30,11 +31,20 @@ function createFixture() {
   const startedWaiters = new Set<() => void>();
   let abortedSignals = 0;
   const registered = new Map<string, unknown>();
+  const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 
+  const slowGates = new Map<string, ReturnType<typeof gate>>();
+  let slowStarted = 0;
+  const slowWaiters = new Set<() => void>();
   const lookupEntry = async (path: string) => {
     startedCount++;
     for (const notify of startedWaiters) notify();
-    if (lookupGate) {
+    const pathGate = slowGates.get(path);
+    if (pathGate) {
+      slowStarted++;
+      for (const notify of slowWaiters) notify();
+      await pathGate.promise;
+    } else if (lookupGate) {
       await lookupGate.promise;
     }
     const components = path.split("/").filter(Boolean);
@@ -93,7 +103,15 @@ function createFixture() {
     },
   });
   const origCheck = registry.check.bind(registry);
-  registry.check = (name, cwd, assertActive, commandPrograms, cwdContext, signal) => {
+  registry.check = (
+    name,
+    cwd,
+    assertActive,
+    commandPrograms,
+    cwdContext,
+    signal,
+    trackPendingVfs,
+  ) => {
     signal?.addEventListener(
       "abort",
       () => {
@@ -101,7 +119,7 @@ function createFixture() {
       },
       { once: true },
     );
-    return origCheck(name, cwd, assertActive, commandPrograms, cwdContext, signal);
+    return origCheck(name, cwd, assertActive, commandPrograms, cwdContext, signal, trackPendingVfs);
   };
   registered.set("/bin/guest", {
     adapter: "test",
@@ -110,11 +128,21 @@ function createFixture() {
       throw new Error("queries never load modules");
     },
   });
+  fs.writeFile("/bin/successor", new Uint8Array());
+  registered.set("/bin/successor", {
+    adapter: "test",
+    interruptible: false,
+    module: emptyModule,
+  });
 
+  let launchedGenerations = 0;
   const supervisor = new ProcessSupervisor({
     registry,
-    launch() {
-      throw new Error("queries never launch");
+    stopImage: async () => {},
+    launch(ctx) {
+      launchedGenerations++;
+      ctx.started();
+      return { terminate() {} };
     },
   });
   const transport = createWorkerProcessTransport();
@@ -136,12 +164,19 @@ function createFixture() {
     },
     discard() {},
   };
-  const broker = new WorkerProcessBroker({ supervisor: () => Promise.resolve(supervisor), codec });
+  const broker = new WorkerProcessBroker({
+    supervisor: () => Promise.resolve(supervisor),
+    codec,
+    canExec: () => true,
+    stageExec: async () => ({ resources: [] }),
+  });
   broker.adoptRoot(transport);
   const client = new WorkerProcessClient({
     transport,
     descriptors,
     codec,
+    prepareExec: () => ({}),
+    registerRevocation: (hook) => supervisor.registerRevocation(transport.pid, hook),
     postMessage: (message) => messages.push(structuredClone(message)),
   });
 
@@ -149,6 +184,9 @@ function createFixture() {
     supervisor,
     broker,
     client,
+    descriptors,
+    codec,
+    launchedGenerations: () => launchedGenerations,
     transport,
     messages,
     registry,
@@ -156,6 +194,27 @@ function createFixture() {
     unregister: (path: string) => registered.delete(path),
     startedCount: () => startedCount,
     abortedSignals: () => abortedSignals,
+    deferPath(path: string) {
+      const g = gate();
+      slowGates.set(path, g);
+      const waitPathStarted = (targetCount: number) =>
+        new Promise<void>((resolve) => {
+          if (slowStarted >= targetCount) return resolve();
+          const check = () => {
+            if (slowStarted < targetCount) return;
+            slowWaiters.delete(check);
+            resolve();
+          };
+          slowWaiters.add(check);
+        });
+      return {
+        release: () => {
+          slowGates.delete(path);
+          g.resolve();
+        },
+        waitStarted: waitPathStarted,
+      };
+    },
     defer() {
       lookupGate = gate();
       const waitStarted = (targetCount: number) =>
@@ -412,6 +471,138 @@ test("every broker refusal path wakes and invalid SAB shapes are rejected safely
     await f.broker.handle(dup, f.client.pid + 1);
     expect(ticket.poll()).toBe(0);
   } finally {
+    f.close();
+  }
+});
+
+test("same-PID image replacement keeps settling old VFS probes charged against the successor until VFS settles", async () => {
+  const f = createFixture();
+  const slowOld = f.deferPath("/bin/guest");
+  const slowNew = f.deferPath("/bin/plain");
+  const oldHandlers: Promise<void>[] = [];
+  const newHandlers: Promise<void>[] = [];
+  const oldCount = 5;
+  const remainingSlots = MAX_ACTIVE_EXEC_ACCESS - oldCount;
+  try {
+    // Spawn a non-root child so it can perform real same-PID exec image replacement.
+    const rootState = workerProcessState(f.transport);
+    const childPid = f.client.pid + 1;
+    const childJob = rootState.job + 1;
+    const childTransport: WorkerProcessTransport = {
+      ...reserveDirectoryProcess(f.transport, childPid, f.client.pid, childJob, f.client.pid),
+      generation: 1,
+      identity: f.transport.identity,
+      bindings: [],
+      resources: [],
+      cwd: "/",
+    };
+    await f.broker.admitSpawned(
+      childTransport,
+      {
+        executable: "/bin/successor",
+        argv: ["/bin/successor"],
+        env: {},
+        cwd: "/",
+        fds: [],
+        job: childJob,
+      },
+      {
+        attached: Promise.resolve(),
+        open: () => true,
+        rollback: async () => {},
+        registered() {},
+      },
+    );
+    expect(f.broker.get(childPid)?.generation).toBe(1);
+    const childMessages: WorkerProcessMessage[] = [];
+    const childClient = new WorkerProcessClient({
+      transport: childTransport,
+      descriptors: f.descriptors,
+      codec: f.codec,
+      prepareExec: () => ({}),
+      registerRevocation: (hook) => f.supervisor.registerRevocation(childPid, hook),
+      postMessage: (message) => childMessages.push(structuredClone(message)),
+    });
+
+    // 1. Generation 1 leaves 5 VFS probes paused on a slow path (/bin/guest).
+    const oldTickets = [];
+    for (let i = 0; i < oldCount; i++) {
+      const ticket = childClient.requestExecAccess(childPid, "guest", "/bin");
+      oldTickets.push(ticket);
+      oldHandlers.push(f.broker.handle(childMessages.shift()!, childPid));
+      await slowOld.waitStarted(i + 1);
+      // Interrupt 2 of them like a handled signal; leave 3 still awaiting completion.
+      if (i < 2) expect(ticket.cancel()).toBeUndefined();
+    }
+
+    // 2. Same-PID image replacement (`exec` -> /bin/successor, generation 1 -> generation 2) while
+    //    all 5 old VFS probes are STILL unsettled!
+    const execCompletion = childClient.exec(childPid, {
+      executable: "/bin/successor",
+      argv: ["/bin/successor"],
+      env: {},
+      cwd: "/",
+      fds: [],
+    });
+    const execMsg = childMessages.shift()!;
+    if (execMsg.operation !== "exec") throw new Error("expected exec message");
+    const wakeBeforeReplace = Atomics.load(childClient.wake, 0);
+    await f.broker.handle(execMsg, childPid);
+    const execWords = new Int32Array(execCompletion);
+    for (let i = 0; i < 100 && Atomics.load(execWords, 0) === 0; i++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
+    expect(Atomics.load(execWords, 0)).toBe(1);
+    expect(Atomics.load(execWords, 1)).toBe(0);
+    await f.supervisor.acknowledgeReplacement(childPid, 1);
+    expect(Atomics.load(childClient.wake, 0)).toBeGreaterThan(wakeBeforeReplace);
+    // Generation 1's still-waiting queries woke immediately with -ESRCH even though VFS is paused!
+    await Promise.all(oldHandlers);
+    for (let i = 2; i < oldCount; i++) {
+      expect(oldTickets[i]!.poll()).toBe(-ProcessErrno.SRCH);
+    }
+
+    // 3. Successor image (same PID, generation 2) only gets the remaining 3 slots while the 5 old
+    //    VFS probes are still settling!
+    const successorTransport = f.broker.get(childPid)!;
+    expect(successorTransport.generation).toBe(2);
+    const successorMessages: WorkerProcessMessage[] = [];
+    const successorClient = new WorkerProcessClient({
+      transport: successorTransport,
+      descriptors: f.descriptors,
+      codec: f.codec,
+      postMessage: (message) => successorMessages.push(structuredClone(message)),
+    });
+    const newTickets = [];
+    for (let i = 0; i < remainingSlots; i++) {
+      const ticket = successorClient.requestExecAccess(childPid, "plain", "/bin");
+      newTickets.push(ticket);
+      newHandlers.push(f.broker.handle(successorMessages.shift()!, childPid));
+      await slowNew.waitStarted(oldCount + i + 1);
+    }
+
+    // 4. The next query on generation 2 (9th total settling VFS probe for this PID) MUST fail -EAGAIN + wake!
+    const overflow = successorClient.requestExecAccess(childPid, "/bin/successor", "/");
+    const wakeBeforeOverflow = Atomics.load(successorClient.wake, 0);
+    await f.broker.handle(successorMessages.shift()!, childPid);
+    expect(overflow.poll()).toBe(-ProcessErrno.AGAIN);
+    expect(Atomics.load(successorClient.wake, 0)).toBeGreaterThan(wakeBeforeOverflow);
+
+    // 5. Once generation 1's VFS probes settle, those 5 slots are freed for generation 2 while late
+    //    old completions never disturb generation 2!
+    slowOld.release();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const afterOldSettled = successorClient.requestExecAccess(childPid, "/bin/successor", "/");
+    await f.broker.handle(successorMessages.shift()!, childPid);
+    expect(afterOldSettled.poll()).toBe(0);
+
+    slowNew.release();
+    await Promise.all(newHandlers);
+    for (const ticket of newTickets) expect(ticket.poll()).toBe(-45);
+  } finally {
+    slowOld.release();
+    slowNew.release();
+    await Promise.allSettled(oldHandlers.concat(newHandlers));
     f.close();
   }
 });

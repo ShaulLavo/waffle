@@ -612,8 +612,13 @@ export class WorkerProcessClient {
     if (!isValidExecAccessInput(path, cwd)) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid executable query");
     }
+    const reusable =
+      this.execAccessCells &&
+      atomicsLoad(this.execAccessCells, EXEC_ACCESS_CELL.STATE) === ExecAccessState.DONE
+        ? this.execAccessCells
+        : undefined;
     const cells =
-      this.execAccessCells ??
+      reusable ??
       (this.execAccessCells = new Int32ArrayConstructor(
         allocateSharedControl(EXEC_ACCESS_COMPLETION_BYTES),
       ));

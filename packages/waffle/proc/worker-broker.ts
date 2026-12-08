@@ -704,7 +704,11 @@ export class WorkerProcessBroker {
             -(transport.generation - 1),
             transport.generation,
           );
-          this.accesses.revoke(transport.pid, workerProcessDirectoryId(transport));
+          this.accesses.revoke(
+            transport.pid,
+            workerProcessDirectoryId(transport),
+            transport.generation - 1,
+          );
           this.setTransport(transport.pid, transport);
           this.confirmExec(transport);
         },

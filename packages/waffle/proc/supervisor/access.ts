@@ -31,13 +31,20 @@ export interface SupervisorExecAccessHost {
   registerImageRevocation(record: ProcessRecord, image: ProcessImage, hook: () => void): () => void;
 }
 
-export async function runSupervisorExecAccess(
+export interface SupervisorExecAccessOptions {
+  readonly signal?: AbortSignal;
+  readonly trackPendingVfs?: (pending: Promise<unknown>) => void;
+}
+
+async function runSupervisorExecAccess(
   host: SupervisorExecAccessHost,
   pid: number,
   path: string,
   cwd: string,
-  signal?: AbortSignal,
+  options?: SupervisorExecAccessOptions,
 ): Promise<number> {
+  const signal = options?.signal;
+  const trackPendingVfs = options?.trackPendingVfs;
   let record: ProcessRecord;
   try {
     record = host.accessOwner(pid);
@@ -67,7 +74,15 @@ export async function runSupervisorExecAccess(
     const commandPrograms = record.commandPrograms ?? host.commandPrograms?.(record.rootPid);
     const cwdArg = cwd === "" ? null : cwd;
     const cwdContext = cwd === "" ? { pid } : undefined;
-    await host.registry.check(path, cwdArg, active, commandPrograms, cwdContext, abort.signal);
+    await host.registry.check(
+      path,
+      cwdArg,
+      active,
+      commandPrograms,
+      cwdContext,
+      abort.signal,
+      trackPendingVfs,
+    );
     active();
     return 0;
   } catch (error) {
@@ -79,7 +94,7 @@ export async function runSupervisorExecAccess(
   }
 }
 
-export function runSupervisorExecAccessSync(
+function runSupervisorExecAccessSync(
   host: SupervisorExecAccessHost,
   pid: number,
   path: string,
@@ -100,4 +115,21 @@ export function runSupervisorExecAccessSync(
   } catch (error) {
     return executableAccessResult(error);
   }
+}
+
+export interface SupervisorExecAccess {
+  check(
+    pid: number,
+    path: string,
+    cwd: string,
+    options?: SupervisorExecAccessOptions,
+  ): Promise<number>;
+  checkSync(pid: number, path: string, cwd: string): number;
+}
+
+export function createSupervisorExecAccess(host: SupervisorExecAccessHost): SupervisorExecAccess {
+  return {
+    check: (pid, path, cwd, options) => runSupervisorExecAccess(host, pid, path, cwd, options),
+    checkSync: (pid, path, cwd) => runSupervisorExecAccessSync(host, pid, path, cwd),
+  };
 }

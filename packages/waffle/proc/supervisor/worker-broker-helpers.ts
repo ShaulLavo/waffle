@@ -207,14 +207,14 @@ export function createBrokerAccesses(
 ): ExecAccessBroker {
   const accesses = new ExecAccessBroker({
     active,
-    check: async (sender, path, cwd, ensureActive, signal) => {
+    check: async (sender, path, cwd, ensureActive, signal, trackPendingVfs) => {
       const supervisor = await ready();
       ensureActive();
       const stop = supervisor.registerRevocation(sender.pid, () =>
-        accesses.revoke(sender.pid, workerProcessDirectoryId(sender)),
+        accesses.revoke(sender.pid, workerProcessDirectoryId(sender), sender.generation),
       );
       try {
-        return await supervisor.execAccess(sender.pid, path, cwd, { signal });
+        return await supervisor.execAccess(sender.pid, path, cwd, { signal, trackPendingVfs });
       } finally {
         stop();
       }

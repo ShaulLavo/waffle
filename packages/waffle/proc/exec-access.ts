@@ -46,6 +46,7 @@ export interface ExecAccessBrokerOptions {
     cwd: string,
     active: () => void,
     signal: AbortSignal,
+    trackPendingVfs: (pending: Promise<unknown>) => void,
   ): Promise<number>;
 }
 
@@ -88,11 +89,12 @@ export class ExecAccessBroker {
 
   constructor(private readonly options: ExecAccessBrokerOptions) {}
 
-  revoke(pid: number, directory?: string): void {
+  revoke(pid: number, directory?: string, generation?: number): void {
     const queries = this.inFlight.get(pid);
     if (!queries) return;
     for (const query of queries) {
       if (directory !== undefined && query.directory !== directory) continue;
+      if (generation !== undefined && query.generation !== generation) continue;
       query.abort.abort();
       publishResult(query.cells, -ProcessErrno.SRCH, query.sender);
     }
@@ -169,16 +171,38 @@ export class ExecAccessBroker {
         throw new ProcessError(ProcessErrno.SRCH, "querying process has exited or cancelled");
       }
     };
+    let settlingVfs = 0;
+    let queryFinished = false;
+    const releaseIfSettled = (): void => {
+      if (!queryFinished || settlingVfs > 0) return;
+      queries.delete(query);
+      if (queries.size === 0) this.inFlight.delete(state.pid);
+    };
+    const trackPendingVfs = (pending: Promise<unknown>): void => {
+      settlingVfs++;
+      const done = (): void => {
+        settlingVfs--;
+        releaseIfSettled();
+      };
+      void pending.then(done, done);
+    };
     let result = 0;
     try {
       active();
-      result = await this.options.check(query.sender, path, cwd, active, query.abort.signal);
+      result = await this.options.check(
+        query.sender,
+        path,
+        cwd,
+        active,
+        query.abort.signal,
+        trackPendingVfs,
+      );
       active();
     } catch (error) {
       result = executableAccessResult(error);
     } finally {
-      queries.delete(query);
-      if (queries.size === 0) this.inFlight.delete(state.pid);
+      queryFinished = true;
+      releaseIfSettled();
     }
     if (atomicsLoad(query.cells, EXEC_ACCESS_CELL.STATE) !== ExecAccessState.PENDING) return;
     const outcome = this.isQueryLive(state, query) ? result : -ProcessErrno.SRCH;
@@ -202,7 +226,7 @@ export function createRegistryExecAccessBroker(options: {
 }): ExecAccessBroker {
   return new ExecAccessBroker({
     active: options.active,
-    check: async (sender, path, cwd, active, signal) => {
+    check: async (sender, path, cwd, active, signal, trackPendingVfs) => {
       const cwdArg = cwd === "" ? null : cwd;
       const cwdContext = cwd === "" ? { pid: options.filesystemPid(sender) } : undefined;
       await options.registry.check(
@@ -212,6 +236,7 @@ export function createRegistryExecAccessBroker(options: {
         options.commandPrograms(sender),
         cwdContext,
         signal,
+        trackPendingVfs,
       );
       return 0;
     },
