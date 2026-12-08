@@ -246,6 +246,34 @@ async function runDirectBootstrap(
   await bootstrap(directRequest, directExecutor, host);
 }
 
+async function runLinkedBootstrap(
+  req: Extract<SignalStopWorkerRequest, { mode: "bootstrap-entry" }>,
+  linkPlan: SharedLinkPlan,
+  connection: ReturnType<typeof createTestVfsPair>,
+  host: { crossOriginIsolated: boolean; postMessage(message: RuntimeWorkerMessage): void },
+  markerCell: Int32Array | undefined,
+): Promise<void> {
+  const hooks = linkedWorkerHooks();
+  const mark = (value: number) => {
+    if (markerCell) Atomics.store(markerCell, 0, value);
+  };
+  const linkedExecutor: WorkerExecutor<LinkedWorkerRequest> = {
+    ...hooks,
+    setup({ fs }) {
+      stubTestFs(fs);
+    },
+    namespaces: () => ({ env: { check() {}, mark }, test: { check() {} } }),
+    run: (_ctx, exit) => exit ?? 0,
+  };
+  const linkedRequest: LinkedWorkerRequest = {
+    ...req.request,
+    linkPlan,
+    filesystem: connection.client,
+    controlGrant: { kind: "unbounded" },
+  };
+  await bootstrap(linkedRequest, linkedExecutor, host);
+}
+
 async function runBootstrapEntry(
   req: Extract<SignalStopWorkerRequest, { mode: "bootstrap-entry" }>,
 ): Promise<void> {
@@ -270,32 +298,7 @@ async function runBootstrapEntry(
 
   try {
     if (req.request.linkPlan) {
-      const hooks = linkedWorkerHooks();
-      const linkedExecutor: WorkerExecutor<LinkedWorkerRequest> = {
-        ...hooks,
-        setup({ fs }) {
-          stubTestFs(fs);
-        },
-        namespaces() {
-          return {
-            env: {
-              check() {},
-              mark(value: number) {
-                if (markerCell) Atomics.store(markerCell, 0, value);
-              },
-            },
-            test: { check() {} },
-          };
-        },
-        run: (_ctx, exit) => exit ?? 0,
-      };
-      const linkedRequest: LinkedWorkerRequest = {
-        ...req.request,
-        linkPlan: req.request.linkPlan,
-        filesystem: connection.client,
-        controlGrant: { kind: "unbounded" },
-      };
-      await bootstrap(linkedRequest, linkedExecutor, host);
+      await runLinkedBootstrap(req, req.request.linkPlan, connection, host, markerCell);
     } else {
       await runDirectBootstrap(req, connection, host, startCell, markerCell);
     }

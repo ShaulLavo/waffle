@@ -24,6 +24,7 @@ import {
   JOB_STOP_ACK_FUTEX,
   mirrorSignalDisposition,
   publishSignal,
+  SIGNAL_PENDING,
   signalMask,
   STOP_SIGNALS,
 } from "../signals.js";
@@ -165,6 +166,7 @@ function safeWriteJobStop(row: DirectoryProcess, word: number): void {
 
 function safeNotifyHandled(row: DirectoryProcess, signal: number): void {
   try {
+    if (readOutcome(row.signals.outcome) !== null) return;
     controlCas(row.signals.interrupt, 0, 0, signal);
     controlNotify(row.signals.interrupt, 0);
   } catch (error) {
@@ -180,6 +182,15 @@ function safeClearPending(row: DirectoryProcess, signal: number): void {
   }
 }
 
+function tryWithdrawUnconsumedPending(row: DirectoryProcess, signal: number): boolean {
+  for (;;) {
+    const previous = controlLoad(row.signals.signalState, signal);
+    if ((previous & SIGNAL_PENDING) === 0) return false;
+    const next = previous & ~SIGNAL_PENDING;
+    if (controlCas(row.signals.signalState, signal, previous, next) === previous) return true;
+  }
+}
+
 function safePublishSignal(
   row: DirectoryProcess,
   signal: number,
@@ -187,8 +198,9 @@ function safePublishSignal(
   try {
     if (readOutcome(row.signals.outcome) !== null) return undefined;
     const action = publishSignal(row.signals.signalState, signal);
-    if (readOutcome(row.signals.outcome) !== null) return undefined;
-    return action;
+    if (readOutcome(row.signals.outcome) === null) return action;
+    if (action !== "handled" && action !== "blocked") return undefined;
+    return tryWithdrawUnconsumedPending(row, signal) ? undefined : action;
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
     return undefined;

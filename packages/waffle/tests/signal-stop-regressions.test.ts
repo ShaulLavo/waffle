@@ -99,6 +99,57 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 5000): Promise<vo
   }
 }
 
+function spyOnceOnSignalLoad(targetState: TaggedCells, targetSignal: number, onHit: () => void) {
+  const origLoad = TaggedCells.prototype.load;
+  let fired = false;
+  const spy = spyOn(TaggedCells.prototype, "load").mockImplementation(function (
+    this: TaggedCells,
+    index = 0,
+  ) {
+    if (fired || this !== targetState || index !== targetSignal) return origLoad.call(this, index);
+    fired = true;
+    onHit();
+    return origLoad.call(this, index);
+  });
+  cleanup.push(() => {
+    spy.mockRestore();
+  });
+  return {
+    restore: () => spy.mockRestore(),
+    get fired() {
+      return fired;
+    },
+  };
+}
+
+function spyOnceOnOutcomeCheck(
+  targetOutcome: OutcomeCell,
+  shouldFire: () => boolean,
+  onHit: () => void,
+) {
+  const origCheck = OutcomeCell.prototype.check;
+  let fired = false;
+  const spy = spyOn(OutcomeCell.prototype, "check").mockImplementation(function (
+    this: OutcomeCell,
+  ) {
+    const sameCell =
+      this.buffer === targetOutcome.buffer && this.byteOffset === targetOutcome.byteOffset;
+    if (fired || !sameCell || !shouldFire()) return origCheck.call(this);
+    fired = true;
+    onHit();
+    return origCheck.call(this);
+  });
+  cleanup.push(() => {
+    spy.mockRestore();
+  });
+  return {
+    restore: () => spy.mockRestore(),
+    get fired() {
+      return fired;
+    },
+  };
+}
+
 function mountRegressionOwner(capacity: number) {
   const env = makeS2a2OwnerEnv({ capacity });
   const { service } = mountS2a2OwnerService(env, { includeTtyTable: true });
@@ -1042,28 +1093,15 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     // 1. Catchable SIGTSTP: leader is live at selection time, collected inside safePublishSignal,
     // and delivery falls through to surviving live typed-thread sibling so the logical process stops.
     const stopPair = spawnLeaderAndThread(env, root);
-
-    const origLoad = TaggedCells.prototype.load;
-    let reapedStopLeader = false;
-    const stopSpy = spyOn(TaggedCells.prototype, "load").mockImplementation(function (
-      this: TaggedCells,
-      index = 0,
-    ) {
-      if (
-        !reapedStopLeader &&
-        this === stopPair.leaderRow.signals.signalState &&
-        index === Signal.SIGTSTP
-      ) {
-        reapedStopLeader = true;
+    const stopSpy = spyOnceOnSignalLoad(
+      stopPair.leaderRow.signals.signalState as TaggedCells,
+      Signal.SIGTSTP,
+      () => {
         claimOutcome(stopPair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
         confirmDirectoryProcess(stopPair.leaderHandle);
         collectDirectoryProcess(stopPair.leaderHandle);
-      }
-      return origLoad.call(this, index);
-    });
-    cleanup.push(() => {
-      stopSpy.mockRestore();
-    });
+      },
+    );
 
     const stopRes = deliverLogicalJobControlSignal(
       root,
@@ -1071,8 +1109,8 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
       [stopPair.leaderRow, stopPair.threadRow],
       Signal.SIGTSTP,
     );
-    stopSpy.mockRestore();
-    expect(reapedStopLeader).toBe(true);
+    stopSpy.restore();
+    expect(stopSpy.fired).toBe(true);
     expect(stopRes.delivered).toBe(true);
     expect(stopRes.stopped).toBe(true);
     expect(isLogicalProcessStopped(root, stopPair.groupId)).toBe(true);
@@ -1092,26 +1130,15 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     );
     expect(isLogicalProcessStopped(root, contPair.groupId)).toBe(true);
 
-    let reapedContLeader = false;
-    const contSpy = spyOn(TaggedCells.prototype, "load").mockImplementation(function (
-      this: TaggedCells,
-      index = 0,
-    ) {
-      if (
-        !reapedContLeader &&
-        this === contPair.leaderRow.signals.signalState &&
-        index === Signal.SIGCONT
-      ) {
-        reapedContLeader = true;
+    const contSpy = spyOnceOnSignalLoad(
+      contPair.leaderRow.signals.signalState as TaggedCells,
+      Signal.SIGCONT,
+      () => {
         claimOutcome(contPair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
         confirmDirectoryProcess(contPair.leaderHandle);
         collectDirectoryProcess(contPair.leaderHandle);
-      }
-      return origLoad.call(this, index);
-    });
-    cleanup.push(() => {
-      contSpy.mockRestore();
-    });
+      },
+    );
 
     const contRes = deliverLogicalJobControlSignal(
       root,
@@ -1119,8 +1146,8 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
       [contPair.leaderRow, contPair.threadRow],
       Signal.SIGCONT,
     );
-    contSpy.mockRestore();
-    expect(reapedContLeader).toBe(true);
+    contSpy.restore();
+    expect(contSpy.fired).toBe(true);
     expect(contRes.delivered).toBe(true);
     expect(contRes.handled).toBe(true);
     expect(isLogicalProcessStopped(root, contPair.groupId)).toBe(false);
@@ -1131,108 +1158,174 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     expect(controlLoad(contPair.threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT);
   });
 
-  test("terminal but unreaped leader exiting after candidate selection does not absorb caught SIGTSTP or non-waiter SIGCONT from a surviving sibling", () => {
-    const { env, root } = mountRegressionOwner(10);
-    const origCheck = OutcomeCell.prototype.check;
+  test("terminal but unreaped leader: exit before publish or without dequeue redirects cleanly, while dequeue+exit never double-delivers", () => {
+    const { env, root } = mountRegressionOwner(16);
 
-    // 1. Caught SIGTSTP: leader passes candidateRows liveness, then exits WITHOUT reaping while
-    // candidateRows examines the sibling's outcome. The dead retained row must NOT absorb SIGTSTP.
-    const stopPair = spawnLeaderAndThread(env, root);
-
-    controlStore(stopPair.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
-    controlStore(stopPair.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
-
-    let settledStopLeader = false;
-    const stopCheckSpy = spyOn(OutcomeCell.prototype, "check").mockImplementation(function (
-      this: OutcomeCell,
-    ) {
-      if (
-        !settledStopLeader &&
-        this.buffer === stopPair.threadRow.signals.outcome.buffer &&
-        this.byteOffset === stopPair.threadRow.signals.outcome.byteOffset
-      ) {
-        settledStopLeader = true;
-        claimOutcome(stopPair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
-      }
-      return origCheck.call(this);
-    });
-    cleanup.push(() => {
-      stopCheckSpy.mockRestore();
-    });
-
-    const stopRes = deliverLogicalJobControlSignal(
+    // 1. Caught SIGTSTP — exit BEFORE publish (while candidateRows checks sibling): dead leader
+    // absorbs nothing and surviving sibling receives pending + interrupt.
+    const preStop = spawnLeaderAndThread(env, root);
+    controlStore(preStop.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
+    controlStore(preStop.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
+    const preStopSpy = spyOnceOnOutcomeCheck(
+      preStop.threadRow.signals.outcome,
+      () => true,
+      () => claimOutcome(preStop.leaderRow.signals.outcome, { kind: "exited", code: 0 }),
+    );
+    const preStopRes = deliverLogicalJobControlSignal(
       root,
-      stopPair.groupId,
-      [stopPair.leaderRow, stopPair.threadRow],
+      preStop.groupId,
+      [preStop.leaderRow, preStop.threadRow],
       Signal.SIGTSTP,
     );
-    stopCheckSpy.mockRestore();
-    expect(settledStopLeader).toBe(true);
-    expect(stopRes.delivered).toBe(true);
-    expect(stopRes.handled).toBe(true);
-    expect(stopRes.pids).toEqual([stopPair.threadPid]);
+    preStopSpy.restore();
+    expect(preStopSpy.fired).toBe(true);
+    expect(preStopRes.delivered).toBe(true);
+    expect(preStopRes.handled).toBe(true);
+    expect(preStopRes.pids).toEqual([preStop.threadPid]);
     expect(
-      (controlLoad(stopPair.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) === 0,
+      (controlLoad(preStop.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) === 0,
     ).toBe(true);
-    expect(controlLoad(stopPair.leaderRow.signals.interrupt, 0)).toBe(0);
+    expect(controlLoad(preStop.leaderRow.signals.interrupt, 0)).toBe(0);
     expect(
-      (controlLoad(stopPair.threadRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
+      (controlLoad(preStop.threadRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
     ).toBe(true);
-    expect(controlLoad(stopPair.threadRow.signals.interrupt, 0)).toBe(Signal.SIGTSTP);
+    expect(controlLoad(preStop.threadRow.signals.interrupt, 0)).toBe(Signal.SIGTSTP);
 
-    // 2. Caught non-waiter SIGCONT: leader passes candidateRows liveness, then exits WITHOUT
-    // reaping while candidateRows examines the sibling. The sibling must receive caught SIGCONT.
-    const contPair = spawnLeaderAndThread(env, root);
-
-    controlStore(contPair.leaderRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
-    controlStore(contPair.threadRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
+    // 2. Caught non-waiter SIGCONT — exit BEFORE publish: dead leader absorbs nothing and sibling
+    // receives caught SIGCONT pending + interrupt.
+    const preCont = spawnLeaderAndThread(env, root);
+    controlStore(preCont.leaderRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
+    controlStore(preCont.threadRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
     deliverLogicalJobControlSignal(
       root,
-      contPair.groupId,
-      [contPair.leaderRow, contPair.threadRow],
+      preCont.groupId,
+      [preCont.leaderRow, preCont.threadRow],
       Signal.SIGSTOP,
     );
-    expect(isLogicalProcessStopped(root, contPair.groupId)).toBe(true);
-
-    let settledContLeader = false;
-    const contCheckSpy = spyOn(OutcomeCell.prototype, "check").mockImplementation(function (
-      this: OutcomeCell,
-    ) {
-      if (
-        !settledContLeader &&
-        this.buffer === contPair.threadRow.signals.outcome.buffer &&
-        this.byteOffset === contPair.threadRow.signals.outcome.byteOffset
-      ) {
-        // Check 1 is candidateRows' sibling scan (deliverLogicalContinue's `members.some` short-circuits on leaderRow).
-        settledContLeader = true;
-        claimOutcome(contPair.leaderRow.signals.outcome, { kind: "exited", code: 0 });
-      }
-      return origCheck.call(this);
-    });
-    cleanup.push(() => {
-      contCheckSpy.mockRestore();
-    });
-
-    const contRes = deliverLogicalJobControlSignal(
+    const preContSpy = spyOnceOnOutcomeCheck(
+      preCont.threadRow.signals.outcome,
+      () => true,
+      () => claimOutcome(preCont.leaderRow.signals.outcome, { kind: "exited", code: 0 }),
+    );
+    const preContRes = deliverLogicalJobControlSignal(
       root,
-      contPair.groupId,
-      [contPair.leaderRow, contPair.threadRow],
+      preCont.groupId,
+      [preCont.leaderRow, preCont.threadRow],
       Signal.SIGCONT,
     );
-    contCheckSpy.mockRestore();
-    expect(settledContLeader).toBe(true);
-    expect(contRes.delivered).toBe(true);
-    expect(contRes.handled).toBe(true);
-    expect(isLogicalProcessStopped(root, contPair.groupId)).toBe(false);
-    expect(controlLoad(contPair.threadRow.signals.jobStop!, 0)).toBe(0);
+    preContSpy.restore();
+    expect(preContSpy.fired).toBe(true);
+    expect(preContRes.delivered).toBe(true);
+    expect(preContRes.handled).toBe(true);
+    expect(isLogicalProcessStopped(root, preCont.groupId)).toBe(false);
+    expect(controlLoad(preCont.threadRow.signals.jobStop!, 0)).toBe(0);
     expect(
-      (controlLoad(contPair.leaderRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) === 0,
+      (controlLoad(preCont.leaderRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) === 0,
     ).toBe(true);
-    expect(controlLoad(contPair.leaderRow.signals.interrupt, 0)).toBe(0);
+    expect(controlLoad(preCont.leaderRow.signals.interrupt, 0)).toBe(0);
     expect(
-      (controlLoad(contPair.threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) !== 0,
+      (controlLoad(preCont.threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) !== 0,
     ).toBe(true);
-    expect(controlLoad(contPair.threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT);
+    expect(controlLoad(preCont.threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT);
+
+    // 3. Caught SIGTSTP — leader DEQUEUES via takeSignal AND EXITS between publishSignal and
+    // post-publication revalidation: MUST NOT double-deliver to surviving sibling!
+    const dqStop = spawnLeaderAndThread(env, root);
+    controlStore(dqStop.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
+    controlStore(dqStop.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
+    let dequeuedStop = 0;
+    const dqStopSpy = spyOnceOnOutcomeCheck(
+      dqStop.leaderRow.signals.outcome,
+      () =>
+        (controlLoad(dqStop.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
+      () => {
+        dequeuedStop = takeSignal(
+          dqStop.leaderRow.signals.signalState,
+          dqStop.leaderRow.signals.interrupt,
+        );
+        claimOutcome(dqStop.leaderRow.signals.outcome, { kind: "exited", code: 0 });
+      },
+    );
+    const dqStopRes = deliverLogicalJobControlSignal(
+      root,
+      dqStop.groupId,
+      [dqStop.leaderRow, dqStop.threadRow],
+      Signal.SIGTSTP,
+    );
+    dqStopSpy.restore();
+    expect(dqStopSpy.fired).toBe(true);
+    expect(dequeuedStop).toBe(Signal.SIGTSTP);
+    expect(dqStopRes.delivered).toBe(true);
+    expect(dqStopRes.handled).toBe(true);
+    expect(dqStopRes.pids).toEqual([dqStop.groupId]);
+    expect(
+      (controlLoad(dqStop.threadRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) === 0,
+    ).toBe(true);
+    expect(controlLoad(dqStop.threadRow.signals.interrupt, 0)).toBe(0);
+
+    // 4. Caught non-waiter SIGCONT — running leader DEQUEUES via takeSignal AND EXITS between
+    // publishSignal and post-publication revalidation: MUST NOT double-deliver to surviving sibling!
+    const dqCont = spawnLeaderAndThread(env, root);
+    controlStore(dqCont.leaderRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
+    controlStore(dqCont.threadRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE);
+    let dequeuedCont = 0;
+    const dqContSpy = spyOnceOnOutcomeCheck(
+      dqCont.leaderRow.signals.outcome,
+      () =>
+        (controlLoad(dqCont.leaderRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) !== 0,
+      () => {
+        dequeuedCont = takeSignal(
+          dqCont.leaderRow.signals.signalState,
+          dqCont.leaderRow.signals.interrupt,
+        );
+        claimOutcome(dqCont.leaderRow.signals.outcome, { kind: "exited", code: 0 });
+      },
+    );
+    const dqContRes = deliverLogicalJobControlSignal(
+      root,
+      dqCont.groupId,
+      [dqCont.leaderRow, dqCont.threadRow],
+      Signal.SIGCONT,
+    );
+    dqContSpy.restore();
+    expect(dqContSpy.fired).toBe(true);
+    expect(dequeuedCont).toBe(Signal.SIGCONT);
+    expect(dqContRes.delivered).toBe(true);
+    expect(dqContRes.handled).toBe(true);
+    expect(
+      (controlLoad(dqCont.threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) === 0,
+    ).toBe(true);
+    expect(controlLoad(dqCont.threadRow.signals.interrupt, 0)).toBe(0);
+
+    // 5. Caught SIGTSTP — leader EXITS WITHOUT dequeuing between publishSignal and revalidation:
+    // atomic withdrawal clears leader's pending bit and redirects cleanly to surviving sibling!
+    const wdStop = spawnLeaderAndThread(env, root);
+    controlStore(wdStop.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
+    controlStore(wdStop.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE);
+    const wdStopSpy = spyOnceOnOutcomeCheck(
+      wdStop.leaderRow.signals.outcome,
+      () =>
+        (controlLoad(wdStop.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
+      () => claimOutcome(wdStop.leaderRow.signals.outcome, { kind: "exited", code: 0 }),
+    );
+    const wdStopRes = deliverLogicalJobControlSignal(
+      root,
+      wdStop.groupId,
+      [wdStop.leaderRow, wdStop.threadRow],
+      Signal.SIGTSTP,
+    );
+    wdStopSpy.restore();
+    expect(wdStopSpy.fired).toBe(true);
+    expect(wdStopRes.delivered).toBe(true);
+    expect(wdStopRes.handled).toBe(true);
+    expect(wdStopRes.pids).toEqual([wdStop.threadPid]);
+    expect(
+      (controlLoad(wdStop.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) === 0,
+    ).toBe(true);
+    expect(
+      (controlLoad(wdStop.threadRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
+    ).toBe(true);
+    expect(controlLoad(wdStop.threadRow.signals.interrupt, 0)).toBe(Signal.SIGTSTP);
   });
 
   test("P1 #5: controlling terminal survives leader exit in both notice orders and leader retire-image, then emits exactly one SIGHUP and one SIGCONT on last-member retirement", async () => {
