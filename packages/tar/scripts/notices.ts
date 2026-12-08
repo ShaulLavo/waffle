@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { wasiLibcNotices } from "../../../tools/program-notices.ts";
 import lock from "../sources.lock.json" with { type: "json" };
 
 const packageRoot = resolve(import.meta.dirname, "..");
@@ -13,28 +14,6 @@ function readVerifiedLicense(relativePath: string, expectedSha256: string): stri
   const bytes = readFileSync(resolve(packageRoot, relativePath));
   assert.equal(sha256(bytes), expectedSha256, `License checksum mismatch: ${relativePath}`);
   return bytes.toString("utf8");
-}
-
-function readWasiLibcNotices(): string[] {
-  const metadataPath = resolve(packageRoot, lock.wasiLibc.metadataPath);
-  const metadata: unknown = JSON.parse(readFileSync(metadataPath, "utf8"));
-  assert.ok(
-    metadata &&
-      typeof metadata === "object" &&
-      "revision" in metadata &&
-      metadata.revision === lock.wasiLibc.revision &&
-      "files" in metadata &&
-      metadata.files &&
-      typeof metadata.files === "object",
-    "Invalid wasi-libc license metadata",
-  );
-  return Object.entries(metadata.files).map(([name, value]: [string, unknown]) => {
-    assert.ok(value && typeof value === "object" && "sha256" in value);
-    assert.equal(typeof value.sha256, "string", `Invalid wasi-libc hash for ${name}`);
-    const bytes = readFileSync(resolve(packageRoot, "licenses", name));
-    assert.equal(sha256(bytes), value.sha256, name);
-    return `## wasi-libc / ${name}\n\n${bytes.toString("utf8")}\n`;
-  });
 }
 
 export function generateNotices(): string {
@@ -50,7 +29,6 @@ export function generateNotices(): string {
     const text = readVerifiedLicense(notice.licensePath, notice.sha256);
     return `## libarchive / ${notice.sourcePath}\n\n${text}\n`;
   });
-  const libcSections = readWasiLibcNotices();
 
   const branches = Object.entries(lock.upstream.libarchive.selectedLicenseBranches)
     .map(([file, choice]) => `- ${file}: ${choice}`)
@@ -69,7 +47,7 @@ export function generateNotices(): string {
       `Archive SHA-256: ${lock.upstream.zlib.archiveSha256}\n` +
       `SPDX: ${lock.upstream.zlib.spdx}\n\n` +
       `${zlibLicense}\n`,
-  ].concat(libarchiveSections, libcSections);
+  ].concat(libarchiveSections, [wasiLibcNotices()]);
 
   const notices = sections.join("\n");
   mkdirSync(resolve(packageRoot, "dist"), { recursive: true });

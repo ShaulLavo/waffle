@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16,6 +17,7 @@ import { resolve } from "node:path";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { ensureXargsSysroot } from "../packages/findutils/scripts/xargs-artifact.ts";
 import { programBytesIdentity, transformationSourceIdentity } from "./program-derivation.ts";
+import { familyKeySpecs, programStagedCacheKey } from "./program-staged-cache-key.ts";
 import {
   programOptimizationEnvironment,
   programOptimizationFlags,
@@ -309,6 +311,77 @@ test("Node CLI smoke test runs under node without importing Bun", () => {
     expect(verifyResult.stderr).not.toMatch(/ERR_MODULE_NOT_FOUND|Cannot find package 'bun'/);
     // Past module load, root/dist inventory checks, and admitProgramPackage into verifyWasiGuest.
     expect(verifyResult.stderr).toMatch(/memory|WASI|preopen|commandCwd|disassembl|sdk/i);
+  });
+});
+
+test("programStagedCacheKey invalidates on a wasi-libc pin-only change", () => {
+  for (const family of stagedProgramFamilies) {
+    const tracked = familyKeySpecs[family].trackedInputPaths;
+    for (const required of [
+      "packages/waffle/scripts/wasi-libc.json",
+      "tools/tar-gz.ts",
+      "tools/ci-release-download.ts",
+      "tools/wasi-libc-install.ts",
+    ]) {
+      expect(tracked, `${family} ${required}`).toContain(required);
+    }
+  }
+  withScratch((root) => {
+    const repo = resolve(root, "repo");
+    mkdirSync(resolve(repo, ".github/workflows"), { recursive: true });
+    mkdirSync(resolve(repo, "packages/waffle/scripts"), { recursive: true });
+    symlinkSync(
+      resolve(workspaceRoot, ".github/workflows/ci.yml"),
+      resolve(repo, ".github/workflows/ci.yml"),
+    );
+    symlinkSync(
+      resolve(workspaceRoot, "packages/waffle/scripts/build-wasi-libc.sh"),
+      resolve(repo, "packages/waffle/scripts/build-wasi-libc.sh"),
+    );
+    const pinPath = resolve(repo, "packages/waffle/scripts/wasi-libc.json");
+    const originalPin = readFileSync(
+      resolve(workspaceRoot, "packages/waffle/scripts/wasi-libc.json"),
+      "utf8",
+    );
+    writeFileSync(pinPath, originalPin);
+    const fakeSdk = resolve(root, "wasi-sdk");
+    mkdirSync(resolve(fakeSdk, "bin"), { recursive: true });
+    writeFileSync(resolve(fakeSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+    writeFileSync(resolve(fakeSdk, "bin/clang"), "clang");
+    const fakeWasmOpt = resolve(root, "wasm-opt");
+    writeFileSync(fakeWasmOpt, '#!/bin/sh\necho "wasm-opt version 133 (version_133)"\n');
+    chmodSync(fakeWasmOpt, 0o755);
+    const fakeBin = resolve(root, "bin");
+    mkdirSync(fakeBin, { recursive: true });
+    for (const tool of ["cmake", "ninja"]) {
+      const p = resolve(fakeBin, tool);
+      writeFileSync(p, `#!/bin/sh\necho "${tool} 1.0.0"\n`);
+      chmodSync(p, 0o755);
+    }
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+      HOME: process.env.HOME,
+      RUNNER_OS: "Linux",
+      RUNNER_ARCH: "X64",
+      ImageOS: "ubuntu24",
+      ImageVersion: "test",
+      WASI_SDK_PATH: fakeSdk,
+      WASM_OPT: fakeWasmOpt,
+    };
+    const fileHashes = [{ path: "packages/jq/sources.lock.json", sha256: "a".repeat(64) }];
+    const before = programStagedCacheKey("jq", {
+      root: repo,
+      env: baseEnv,
+      fileHashes,
+    });
+    const updated = { ...(JSON.parse(originalPin) as Record<string, unknown>), tag: "waffle-v0.1.99" };
+    writeFileSync(pinPath, `${JSON.stringify(updated, null, 2)}\n`);
+    const after = programStagedCacheKey("jq", {
+      root: repo,
+      env: baseEnv,
+      fileHashes,
+    });
+    expect(after).not.toBe(before);
   });
 });
 

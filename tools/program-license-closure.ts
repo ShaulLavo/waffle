@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, posix, relative, resolve, sep } from "node:path";
@@ -12,6 +13,7 @@ import {
   wasiLibcNoticePaths,
   wasmFile,
 } from "./program-notices.ts";
+import { parseWasiLibcPin, readWasiLibcPin } from "./wasi-libc-install.ts";
 import {
   assertCategoryPermitted,
   assertGpl2OnlyCompatible,
@@ -86,6 +88,7 @@ export interface ResolvedNpmPackage {
 
 export interface CollectSpdxOptions {
   readonly repoRoot: string;
+  readonly sourceCommit?: string;
   readonly packageName: string;
   readonly packageDirectory: string;
   readonly sourceRoot: string;
@@ -104,7 +107,7 @@ export interface CollectSpdxOptions {
 const LICENSE_FILE_PATTERN = /^(licen[cs]e|copying|notice|unlicense)([._-]|$)/i;
 const PINNED_LICENSES_DIR = resolve(import.meta.dirname, "licenses") + sep;
 const WASI_LIBC_SPDX = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT";
-const WASI_LIBC_REVISION = "2e6fb9d8ee0c";
+const WASI_LIBC_PIN_REPO_PATH = "packages/waffle/scripts/wasi-libc.json";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1470,6 +1473,38 @@ function wasiLibcLicenseRefs(
   return wasiLibcNoticePaths(notices, packageName).map((path) => readLocalFile(packedRoot, path));
 }
 
+function resolveWasiLibcIdentity(
+  repoRoot: string,
+  sourceCommit?: string,
+): {
+  readonly version: string;
+  readonly source: string;
+} {
+  if (sourceCommit) {
+    const raw = execFileSync(
+      "git",
+      ["-C", repoRoot, "show", `${sourceCommit}:${WASI_LIBC_PIN_REPO_PATH}`],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const pin = parseWasiLibcPin(raw, `${sourceCommit}:${WASI_LIBC_PIN_REPO_PATH}`);
+    return {
+      version: `${pin.tag}+${pin.commit.slice(0, 12)}`,
+      source: `https://github.com/${pin.repository}`,
+    };
+  }
+  const waffleRoot = resolve(repoRoot, "packages/waffle");
+  const pinPath = resolve(waffleRoot, "scripts/wasi-libc.json");
+  assert.ok(
+    existsSync(pinPath),
+    `Missing wasi-libc pin manifest for Wasm SPDX closure: ${pinPath}`,
+  );
+  const pin = readWasiLibcPin(waffleRoot);
+  return {
+    version: `${pin.tag}+${pin.commit.slice(0, 12)}`,
+    source: `https://github.com/${pin.repository}`,
+  };
+}
+
 function collectWasiLibcComponent(
   options: CollectSpdxOptions,
   policy: LicensePolicy,
@@ -1479,15 +1514,17 @@ function collectWasiLibcComponent(
     return { extraTexts: [] };
   }
   const records = wasiLibcLicenseRefs(options.packedRoot, options.packageName, packedFiles);
+  const identity = resolveWasiLibcIdentity(options.repoRoot, options.sourceCommit);
   return {
     component: buildComponent(
       "wasi-libc",
-      WASI_LIBC_REVISION,
+      identity.version,
       "wasi-libc",
       WASI_LIBC_SPDX,
       policy,
       records.map((item) => ({ path: item.path, sha256: item.sha256 })),
       `${options.packageName} wasi-libc`,
+      identity.source,
     ),
     extraTexts: records,
   };

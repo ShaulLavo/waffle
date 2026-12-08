@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -18,6 +20,7 @@ import {
   verifyPackedSpdxClosure,
 } from "./program-license-closure.ts";
 import { wasiLibcNotices } from "./program-notices.ts";
+import { readWasiLibcPin } from "./wasi-libc-install.ts";
 
 const repository = resolve(import.meta.dirname, "..");
 let scratch = "";
@@ -471,6 +474,7 @@ describe("artifact-level SPDX license closure", () => {
     cpSync(resolve(jqDir, "licenses"), resolve(packed, "licenses"), { recursive: true });
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/jq.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
     const artifacts = [{ path: "dist/jq.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) }];
     const manifest = JSON.parse(readFileSync(resolve(jqDir, "package.json"), "utf8"));
     const closure = collectPackageSpdxClosure({
@@ -532,6 +536,7 @@ describe("artifact-level SPDX license closure", () => {
     cpSync(resolve(tarDir, "licenses"), resolve(packed, "licenses"), { recursive: true });
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/tar.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
     const artifacts = [{ path: "dist/tar.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) }];
     const manifest = JSON.parse(readFileSync(resolve(tarDir, "package.json"), "utf8"));
     const closure = collectPackageSpdxClosure({
@@ -596,6 +601,9 @@ describe("artifact-level SPDX license closure", () => {
     const noticeSha = sha256(readFileSync(noticePath));
     const closure = collect(upperPath);
     const wasiLibc = closure.components.find((component) => component.role === "wasi-libc");
+    const pin = readWasiLibcPin(resolve(repository, "packages/waffle"));
+    expect(wasiLibc?.version).toBe(`${pin.tag}+${pin.commit.slice(0, 12)}`);
+    expect(wasiLibc?.source).toBe("https://github.com/ShaulLavo/wasi-libc");
     expect(wasiLibc?.licenseTexts).toEqual([
       { path: "dist/THIRD_PARTY_NOTICES.txt", sha256: noticeSha },
     ]);
@@ -613,10 +621,13 @@ describe("artifact-level SPDX license closure", () => {
     // Separate packed notice files under licenses/ are all cited, never an external repo file.
     const splitRoot = resolve(scratch, "wasi-libc-split");
     mkdirSync(resolve(splitRoot, "dist"), { recursive: true });
+    mkdirSync(resolve(splitRoot, "licenses"), { recursive: true });
     cpSync(resolve(repository, "packages/jq/LICENSE"), resolve(splitRoot, "LICENSE"));
-    cpSync(resolve(repository, "packages/jq/licenses"), resolve(splitRoot, "licenses"), {
-      recursive: true,
-    });
+    const canonicalLibcDir = resolve(repository, "tools/licenses/wasi-libc");
+    for (const file of readdirSync(canonicalLibcDir)) {
+      if (!file.endsWith(".txt")) continue;
+      cpSync(resolve(canonicalLibcDir, file), resolve(splitRoot, "licenses", `wasi-libc-${file}`));
+    }
     writeFileSync(resolve(splitRoot, "dist/TOOL.WASM"), wasmBytes);
     const splitClosure = collectPackageSpdxClosure({
       repoRoot: repository,
@@ -898,5 +909,77 @@ describe("artifact-level SPDX license closure", () => {
         "bundled-wasm",
       ),
     ).toThrow(/missing wasi-libc component for packed Wasm module/);
+  });
+
+  test("wasi-libc SPDX closure reads sourceCommit pin, derives repository URL, and fails closed when missing", () => {
+    const missingRepo = resolve(scratch, "missing-wasi-pin-repo");
+    const packed = resolve(scratch, "wasi-pin-packed");
+    mkdirSync(missingRepo, { recursive: true });
+    mkdirSync(packed, { recursive: true });
+    cpSync(resolve(repository, "packages/coreutils/LICENSE"), resolve(packed, "LICENSE"));
+    const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    writeFileSync(resolve(packed, "guest.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
+    const manifest = { name: "@waffle-os/pin-check", version: "0.0.0", license: "MIT" };
+    const artifacts = [{ path: "guest.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) }];
+
+    expect(() =>
+      collectPackageSpdxClosure({
+        repoRoot: missingRepo,
+        packageName: "@waffle-os/pin-check",
+        packageDirectory: "pin-check",
+        sourceRoot: packed,
+        packedRoot: packed,
+        manifest,
+        artifacts,
+        inBaseClosure: true,
+        allowCopyleftFamilies: new Set(),
+      }),
+    ).toThrow(/Missing wasi-libc pin manifest/);
+
+    const gitRepo = resolve(scratch, "committed-wasi-pin-repo");
+    mkdirSync(resolve(gitRepo, "packages/waffle/scripts"), { recursive: true });
+    const basePin = JSON.parse(
+      readFileSync(resolve(repository, "packages/waffle/scripts/wasi-libc.json"), "utf8"),
+    ) as Record<string, string>;
+    const committedPin = {
+      ...basePin,
+      repository: "ExampleOrg/custom-wasi-libc",
+      tag: "waffle-v9.9.9",
+      commit: "1".repeat(40),
+    };
+    const pinFile = resolve(gitRepo, "packages/waffle/scripts/wasi-libc.json");
+    writeFileSync(pinFile, `${JSON.stringify(committedPin, null, 2)}\n`);
+    execFileSync("git", ["init", "-q"], { cwd: gitRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: gitRepo });
+    execFileSync("git", ["add", "packages/waffle/scripts/wasi-libc.json"], { cwd: gitRepo });
+    execFileSync("git", ["commit", "-q", "-m", "pin"], { cwd: gitRepo });
+    const committedSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: gitRepo,
+      encoding: "utf8",
+    }).trim();
+
+    // Dirty the working tree with a different pin; sourceCommit must win.
+    writeFileSync(
+      pinFile,
+      `${JSON.stringify({ ...committedPin, repository: "DirtyOrg/wrong", tag: "waffle-v0.0.0" }, null, 2)}\n`,
+    );
+
+    const closure = collectPackageSpdxClosure({
+      repoRoot: gitRepo,
+      sourceCommit: committedSha,
+      packageName: "@waffle-os/pin-check",
+      packageDirectory: "pin-check",
+      sourceRoot: packed,
+      packedRoot: packed,
+      manifest,
+      artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const wasiLibc = closure.components.find((component) => component.role === "wasi-libc");
+    expect(wasiLibc?.version).toBe(`waffle-v9.9.9+${"1".repeat(12)}`);
+    expect(wasiLibc?.source).toBe("https://github.com/ExampleOrg/custom-wasi-libc");
   });
 });

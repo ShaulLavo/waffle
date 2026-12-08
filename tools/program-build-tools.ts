@@ -28,7 +28,15 @@ import {
   programSymbolsReference,
 } from "./program-symbols.ts";
 import { verifyForkProfile, type ForkProfileVerification } from "./program-fork-verifier.ts";
-export type { ForkProfileVerification };
+import {
+  assertWasiSdkMatchesPin,
+  hasSysrootOutputs,
+  readWasiLibcPin,
+  wasiSysrootOutputs,
+  type WasiLibcPin,
+} from "./wasi-libc-install.ts";
+export type { ForkProfileVerification, WasiLibcPin };
+export { hasSysrootOutputs, readWasiLibcPin, wasiSysrootOutputs };
 import { fileURLToPath } from "node:url";
 import {
   brotliCompressSync,
@@ -111,19 +119,7 @@ export interface WasiGuestVerification {
 
 export const wasiLibcBuildInputs = [
   "scripts/build-wasi-libc.sh",
-  "patches/wasi-libc/preopen-scan.patch",
-  "patches/wasi-libc/command-cwd-startup.patch",
-  "patches/wasi-libc/process-descriptors.patch",
-  "patches/wasi-libc/signals.patch",
-  "patches/wasi-libc/posix-wiring.patch",
-  "patches/wasi-libc/posix-modes.patch",
-  "patches/wasi-libc/kernel-cwd.patch",
-  "patches/wasi-libc/process-groups.patch",
-  "patches/wasi-libc/tty.patch",
-  "patches/wasi-libc/posix-spawn-exec.patch",
-  "patches/wasi-libc/fork-profile.patch",
-  "patches/wasi-libc/sockets.patch",
-  "patches/wasi-libc/posix-net-timers.patch",
+  "scripts/wasi-libc.json",
 ] as const;
 
 /**
@@ -145,8 +141,6 @@ export const wasiSjljLinkFlags = [
   "-lsetjmp",
 ] as const;
 
-export const wasiLibcPatchPaths = wasiLibcBuildInputs.slice(1);
-
 function recipeEnvironment(recipe: WasiBuildRecipe): Environment {
   return recipe.env ?? process.env;
 }
@@ -155,15 +149,17 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const root = resolve(recipe.root);
   const waffle = resolve(recipe.waffle);
   const env = recipeEnvironment(recipe);
+  const pin = readWasiLibcPin(waffle);
   const sdk = resolve(env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux");
-  const version = readFileSync(resolve(sdk, "VERSION"), "utf8");
-  if (!version.split("\n").includes("34.0") || !version.includes("wasi-libc: 2e6fb9d8ee0c\n")) {
-    throw new Error("WASI_SDK_PATH must name wasi-sdk 34.0 with wasi-libc 2e6fb9d8ee0c");
-  }
+  const version = assertWasiSdkMatchesPin(sdk, pin);
   const builder = resolve(waffle, "scripts/build-wasi-libc.sh");
-  const hash = createHash("sha256").update(sdk).update(version).update(readFileSync(builder));
-  for (const patchPath of wasiLibcPatchPaths) hash.update(readFileSync(resolve(waffle, patchPath)));
-  const identity = hash.digest("hex");
+  const pinPath = resolve(waffle, "scripts/wasi-libc.json");
+  const identity = createHash("sha256")
+    .update(sdk)
+    .update(version)
+    .update(readFileSync(builder))
+    .update(readFileSync(pinPath))
+    .digest("hex");
   const sysroot = recipe.sysroot
     ? resolve(recipe.sysroot)
     : resolve(root, ".build/wasi-libc", identity, "sysroot");
@@ -212,20 +208,6 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     rustflags,
     identity,
   };
-}
-
-/** What a patched sysroot must contain before it is accepted or receipted. */
-const wasiSysrootOutputs = [
-  "libc.a",
-  "waffle-command-cwd.o",
-  "waffle-process.o",
-  "waffle-locks.o",
-  "waffle-fork.o",
-  "waffle-sockets.o",
-] as const;
-
-function hasSysrootOutputs(sysroot: string): boolean {
-  return wasiSysrootOutputs.every((name) => existsSync(resolve(sysroot, "lib", wasiTarget, name)));
 }
 
 function resolvePhysicalPath(target: string): string {

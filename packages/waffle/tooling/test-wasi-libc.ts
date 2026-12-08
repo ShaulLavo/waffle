@@ -4,6 +4,7 @@ import { copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  hasSysrootOutputs,
   stageProgram,
   verifyWasiGuest,
   waffleLibcProfileImports,
@@ -305,6 +306,16 @@ const preopenVariants = [
 ] as const;
 
 async function resolveSysroot(): Promise<string> {
+  const devSysroot = process.env.WAFFLE_DEV_SYSROOT;
+  if (devSysroot) {
+    const resolved = resolve(devSysroot);
+    assert.ok(
+      hasSysrootOutputs(resolved),
+      `WAFFLE_DEV_SYSROOT is missing required sysroot outputs: ${resolved}`,
+    );
+    console.log(`Using local development wasi-libc sysroot: ${resolved}`);
+    return resolved;
+  }
   const override = process.env.WASI_LIBC_SYSROOT_CACHE;
   const recipe = override
     ? { root: monorepoRoot, waffle: repo, sysroot: override, env: process.env }
@@ -1436,7 +1447,8 @@ async function runMain(): Promise<void> {
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
 
-  const cache = process.env.WASI_LIBC_FIXTURE_CACHE;
+  const devSysrootActive = Boolean(process.env.WAFFLE_DEV_SYSROOT);
+  const cache = devSysrootActive ? undefined : process.env.WASI_LIBC_FIXTURE_CACHE;
   fixtures = cache && existsSync(cache) ? cache : root;
   const fixtureNames = [
     "patched.wasm",

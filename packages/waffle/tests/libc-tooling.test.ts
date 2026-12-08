@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -6,11 +7,19 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
+import { createDeterministicTarGz, readDeterministicTarGzEntries } from "../../../tools/tar-gz.ts";
+import {
+  hasSysrootOutputs,
+  installWasiLibcSysroot,
+  wasiSysrootOutputs,
+} from "../../../tools/wasi-libc-install.ts";
 import { runOwned } from "../scripts/owned-command.ts";
 
 const repo = resolve(import.meta.dir, "..");
@@ -54,27 +63,29 @@ function fixture() {
     writeFileSync(path, `#!/usr/bin/env bash\nset -eu\n${body}\n`, { mode: 0o755 });
   const marker = `waffle-tmp-probe-${root.split("/").at(-1)}`;
   writeFileSync(join(sdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+  script(join(sdk, "bin/clang"), ":");
   script(
-    join(sdk, "bin/clang"),
-    'printf "%s" "${TMPDIR:-/tmp}" > "$PROBE/tmpdir"; touch "${TMPDIR:-/tmp}/$MARKER"',
-  );
-  script(join(bin, "curl"), 'if [[ -n "${SETUP_DELAY:-}" ]]; then sleep "$SETUP_DELAY"; fi');
-  script(join(bin, "tar"), ":");
-  script(join(bin, "ninja"), ":");
-  script(join(bin, "patch"), 'test -n "$(cat)"');
-  script(join(bin, "sha256sum"), "cat >/dev/null");
-  script(
-    join(bin, "cmake"),
+    join(bin, "node"),
     `
+if [[ -n "\${SETUP_DELAY:-}" ]]; then sleep "$SETUP_DELAY"; fi
 if [[ "\${HANG:-0}" == 1 ]]; then
+  if [[ -n "\${WAFFLE_WASI_LIBC_STAGE_DIR:-}" ]]; then
+    mkdir -p "$WAFFLE_WASI_LIBC_STAGE_DIR/lib/wasm32-wasip1"
+    printf 'partial' > "$WAFFLE_WASI_LIBC_STAGE_DIR/lib/wasm32-wasip1/libc.a"
+  fi
   sleep 60 &
   printf '%s %s' "$$" "$!" > "$PROBE/pids"
   ps -o pgid= -p $$ | tr -d ' ' > "$PROBE/group"
   touch "$PROBE/ready"
   wait "$!"
+elif [[ "\${FAIL_INSTALL:-0}" == 1 ]]; then
+  exit 1
 else
-  "$WASI_SDK_PATH/bin/clang"
-  if [[ "$1" == --build ]]; then mkdir -p "$2/sysroot"; fi
+  printf "%s" "\${TMPDIR:-/tmp}" > "$PROBE/tmpdir"
+  touch "\${TMPDIR:-/tmp}/$MARKER"
+  output="$3"
+  mkdir -p "$output/lib/wasm32-wasip1"
+  printf 'stub' > "$output/lib/wasm32-wasip1/libc.a"
 fi`,
   );
   const env = {
@@ -119,6 +130,8 @@ for (const mode of ["signal", "timeout"] as const)
         const pids = readFileSync(join(f.root, "pids"), "utf8").split(" ").map(Number);
         for (const pid of pids) expect(alive(pid)).toBe(false);
         expect(readdirSync(f.scratch)).toEqual([]);
+        expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+        expect(existsSync(join(f.root, "output"))).toBe(false);
       } finally {
         child.kill("SIGKILL");
         await child.exited;
@@ -149,13 +162,13 @@ toolingTest("standalone libc build confines compiler intermediates to owned TMPD
   }
 });
 
-for (const missing of [["cmake"], ["ninja"], ["cmake", "ninja"]])
+for (const missing of [["node"], ["python3"], ["timeout"], ["node", "timeout"]])
   toolingTest(`standalone libc build names missing ${missing.join(" and ")}`, async () => {
     const f = fixture();
     try {
-      // Only stubs, real setsid and timeout, and what the script runs before its check.
+      // Only stubs, real python3/setsid/timeout, and what the script runs before its check.
       const bin = join(f.root, "bin");
-      for (const tool of ["dirname", "grep", "setsid", "timeout"])
+      for (const tool of ["dirname", "python3", "setsid", "timeout"])
         symlinkSync(Bun.which(tool)!, join(bin, tool));
       for (const tool of missing) rmSync(join(bin, tool));
       const child = Bun.spawn([Bun.which("bash")!].concat(f.command.slice(1)), {
@@ -173,6 +186,122 @@ for (const missing of [["cmake"], ["ninja"], ["cmake", "ninja"]])
       f.cleanup();
     }
   });
+
+toolingTest("standalone libc build leaves no partial output on failure", async () => {
+  const f = fixture();
+  try {
+    const child = Bun.spawn(f.command, {
+      cwd: repo,
+      env: { ...f.env, FAIL_INSTALL: "1" },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect(await child.exited).not.toBe(0);
+    expect(existsSync(join(f.root, "output"))).toBe(false);
+    expect(readdirSync(f.scratch)).toEqual([]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+toolingTest(
+  "standalone libc build defaults scratch portably and publishes atomically across filesystems",
+  async () => {
+    const f = fixture();
+    const altBase =
+      existsSync("/work/tmp") && statSync("/work/tmp").dev !== statSync(tmpdir()).dev
+        ? tmpdir()
+        : f.scratch;
+    const crossScratch = mkdtempSync(join(altBase, "waffle-libc-cross-scratch-"));
+    const crossOutput = join(f.root, "cross-sysroot");
+    try {
+      const tarEntries = wasiSysrootOutputs
+        .map((rel) => ({
+          path: `sysroot/${rel}`,
+          bytes: Buffer.from(`cross:${rel}\n`),
+          mode: 0o644,
+        }))
+        .concat([
+          {
+            path: "sysroot/share/wasm32-wasip1/sysroot-outputs.txt",
+            bytes: Buffer.from(`${wasiSysrootOutputs.join("\n")}\n`),
+            mode: 0o644,
+          },
+        ]);
+      const archiveBytes = createDeterministicTarGz(tarEntries);
+      const archiveSha = createHash("sha256").update(archiveBytes).digest("hex");
+      const archivePath = join(f.root, "fixture-sysroot.tar.gz");
+      writeFileSync(archivePath, archiveBytes);
+
+      const isolatedWaffle = join(f.root, "waffle-copy");
+      mkdirSync(join(isolatedWaffle, "scripts"), { recursive: true });
+      mkdirSync(join(isolatedWaffle, "tooling/program"), { recursive: true });
+      writeFileSync(join(isolatedWaffle, "package.json"), '{"type":"module"}\n');
+      writeFileSync(
+        join(isolatedWaffle, "scripts/build-wasi-libc.sh"),
+        readFileSync(join(repo, "scripts/build-wasi-libc.sh")),
+        { mode: 0o755 },
+      );
+      const pin = JSON.parse(readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      writeFileSync(
+        join(isolatedWaffle, "scripts/wasi-libc.json"),
+        `${JSON.stringify({ ...pin, sysrootSha256: archiveSha }, null, 2)}\n`,
+      );
+      for (const tool of ["tar-gz.ts", "ci-release-download.ts", "wasi-libc-install.ts"]) {
+        writeFileSync(
+          join(isolatedWaffle, "tooling/program", tool),
+          readFileSync(join(repo, "../../tools", tool)),
+        );
+      }
+
+      const child = Bun.spawn(
+        ["bash", join(isolatedWaffle, "scripts/build-wasi-libc.sh"), crossOutput],
+        {
+          cwd: isolatedWaffle,
+          env: {
+            ...process.env,
+            WASI_SDK_PATH: join(f.root, "sdk"),
+            WASI_LIBC_SCRATCH_ROOT: crossScratch,
+            WAFFLE_WASI_LIBC_ARCHIVE: archivePath,
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+      const stderr = await new Response(child.stderr).text();
+      expect(await child.exited, stderr).toBe(0);
+      expect(hasSysrootOutputs(crossOutput)).toBe(true);
+      expect(readdirSync(crossScratch)).toEqual([]);
+
+      // Unset WASI_LIBC_SCRATCH_ROOT uses portable fallback cleanly.
+      const defaultOut = join(f.root, "default-scratch-sysroot");
+      const defaultChild = Bun.spawn(
+        ["bash", join(isolatedWaffle, "scripts/build-wasi-libc.sh"), defaultOut],
+        {
+          cwd: isolatedWaffle,
+          env: {
+            ...process.env,
+            WASI_SDK_PATH: join(f.root, "sdk"),
+            WASI_LIBC_SCRATCH_ROOT: undefined,
+            TMPDIR: crossScratch,
+            WAFFLE_WASI_LIBC_ARCHIVE: archivePath,
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+      const defaultStderr = await new Response(defaultChild.stderr).text();
+      expect(await defaultChild.exited, defaultStderr).toBe(0);
+      expect(hasSysrootOutputs(defaultOut)).toBe(true);
+    } finally {
+      rmSync(crossScratch, { recursive: true, force: true });
+      f.cleanup();
+    }
+  },
+);
 
 toolingTest("standalone libc build names an unusable scratch root", async () => {
   const f = fixture();
@@ -257,6 +386,8 @@ for (const mode of ["signal", "timeout"] as const)
         for (const pid of readFileSync(join(f.root, "pids"), "utf8").split(" ").map(Number))
           expect(alive(pid)).toBe(false);
         expect(readdirSync(f.scratch)).toEqual([]);
+        expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+        expect(existsSync(join(f.root, "output"))).toBe(false);
       } finally {
         controller.abort();
         await result;
@@ -307,6 +438,286 @@ toolingTest("owned command retires a background descendant after its leader succ
     );
     for (const pid of readFileSync(join(f.root, "pids"), "utf8").split(" ").map(Number))
       expect(alive(pid)).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+function makeRawTarHeader(
+  name: string,
+  sizeText: string,
+  typeflag: string,
+  mode = "0000644",
+): Buffer {
+  const header = Buffer.alloc(512);
+  Buffer.from(name, "utf8").copy(header, 0);
+  Buffer.from(`${mode}\0`, "ascii").copy(header, 100);
+  Buffer.from("0000000\0", "ascii").copy(header, 108);
+  Buffer.from("0000000\0", "ascii").copy(header, 116);
+  Buffer.from(`${sizeText}\0`, "ascii").copy(header, 124);
+  Buffer.from("00000000000\0", "ascii").copy(header, 136);
+  header.fill(0x20, 148, 156);
+  header.write(typeflag, 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += header[i] ?? 0;
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+  return header;
+}
+
+function makeFakeSysrootTarGz(): Buffer {
+  const entries = wasiSysrootOutputs
+    .map((rel) => ({
+      path: `sysroot/${rel}`,
+      bytes: Buffer.from(`fake-${rel}`),
+      mode: 0o644,
+    }))
+    .concat({
+      path: "sysroot/share/wasm32-wasip1/sysroot-outputs.txt",
+      bytes: Buffer.from(`${wasiSysrootOutputs.join("\n")}\n`),
+      mode: 0o644,
+    });
+  return createDeterministicTarGz(entries);
+}
+
+toolingTest(
+  "installWasiLibcSysroot does not replace an empty destination created during download",
+  async () => {
+    const f = fixture();
+    try {
+      const waffleDir = join(f.root, "waffle");
+      mkdirSync(join(waffleDir, "scripts"), { recursive: true });
+      const tarball = makeFakeSysrootTarGz();
+      const sha = createHash("sha256").update(tarball).digest("hex");
+      const basePin = JSON.parse(
+        readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8"),
+      ) as Record<string, string>;
+      writeFileSync(
+        join(waffleDir, "scripts/wasi-libc.json"),
+        `${JSON.stringify({ ...basePin, sysrootSha256: sha }, null, 2)}\n`,
+      );
+      const assetApiUrl = "https://api.github.com/repos/ShaulLavo/wasi-libc/releases/assets/99";
+      for (const mode of ["public", "ci"] as const) {
+        const destination = join(f.root, `race-output-${mode}`);
+        await expect(
+          installWasiLibcSysroot(
+            waffleDir,
+            destination,
+            {
+              ...process.env,
+              WASI_SDK_PATH: join(f.root, "sdk"),
+              CI_RELEASE_CACHE: "",
+              GITHUB_ACTIONS: mode === "ci" ? "true" : undefined,
+              GITHUB_TOKEN: mode === "ci" ? "fixture-token" : undefined,
+            },
+            {
+              fetch: async (input) => {
+                if (input.includes("/releases/tags/")) {
+                  return Response.json({
+                    assets: [{ name: basePin.sysrootAsset, url: assetApiUrl }],
+                  });
+                }
+                // Simulate another actor creating an empty directory at destination during asset download.
+                mkdirSync(destination);
+                return new Response(new Uint8Array(tarball), { status: 200 });
+              },
+            },
+          ),
+        ).rejects.toThrow(/already exists/);
+        expect(existsSync(destination)).toBe(true);
+        expect(statSync(destination).isDirectory()).toBe(true);
+        expect(readdirSync(destination)).toEqual([]);
+        expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+      }
+
+      // Unavailable atomic renameat2(RENAME_NOREPLACE) (ENOSYS or EXDEV) on a normal filesystem
+      // must fail closed without falling back to plain rename/copy or leaving staging behind.
+      const archivePath = join(f.root, "fs-check.tar.gz");
+      writeFileSync(archivePath, tarball);
+      for (const [code, message] of [
+        ["ENOSYS", "Function not implemented"],
+        ["EXDEV", "Invalid cross-device link"],
+      ] as const) {
+        const stubBin = join(f.root, `stub-bin-${code}`);
+        mkdirSync(stubBin, { recursive: true });
+        writeFileSync(
+          join(stubBin, "python3"),
+          `#!/usr/bin/env bash\nprintf '%s: %s\\n' ${JSON.stringify(code)} ${JSON.stringify(message)} >&2\nexit 1\n`,
+          { mode: 0o755 },
+        );
+        const failOut = join(f.root, `fail-output-${code}`);
+        await expect(
+          installWasiLibcSysroot(waffleDir, failOut, {
+            ...process.env,
+            PATH: `${stubBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            WASI_SDK_PATH: join(f.root, "sdk"),
+            WAFFLE_WASI_LIBC_ARCHIVE: archivePath,
+          }),
+        ).rejects.toThrow(new RegExp(`Atomic renameat2\\(RENAME_NOREPLACE\\) failed.*${code}`));
+        expect(existsSync(failOut)).toBe(false);
+        expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+      }
+    } finally {
+      f.cleanup();
+    }
+  },
+);
+
+test("strict tar reader enforces complete framing, octal sizes, PAX consumption, and directory constraints", async () => {
+  const validDir = makeRawTarHeader("sysroot/", "00000000000", "5", "0000755");
+  const validFileHeader = makeRawTarHeader("sysroot/a.txt", "00000000005", "0");
+  const validPayload = Buffer.alloc(512);
+  validPayload.write("hello", 0, "utf8");
+  const tenKibZeroTail = Buffer.alloc(512 * 9);
+
+  // GNU/Python-tar-shaped archive with directory record and 9 zero tail blocks parses cleanly.
+  const gnuTar = gzipSync(Buffer.concat([validDir, validFileHeader, validPayload, tenKibZeroTail]));
+  const parsed = readDeterministicTarGzEntries(gnuTar, "gnu-compat");
+  expect(parsed.directories.has("sysroot")).toBe(true);
+  expect(parsed.files.get("sysroot/a.txt")?.toString("utf8")).toBe("hello");
+
+  // Missing end-of-archive zero blocks.
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validFileHeader, validPayload])),
+      "no-eof",
+    ),
+  ).toThrow(/missing end-of-archive zero blocks/);
+
+  // Only one zero block instead of two.
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validFileHeader, validPayload, Buffer.alloc(512)])),
+      "one-eof",
+    ),
+  ).toThrow(/incomplete end-of-archive zero blocks/);
+
+  // Non-zero trailing garbage after the two zero blocks.
+  const badTail = Buffer.alloc(1536);
+  badTail[1024] = 0x41;
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validFileHeader, validPayload, badTail])),
+      "bad-tail",
+    ),
+  ).toThrow(/non-zero trailing data/);
+
+  // Truncated non-512-aligned padding.
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validFileHeader, Buffer.from("hello"), Buffer.alloc(1024)])),
+      "unpadded",
+    ),
+  ).toThrow(/invalid tar stream length/);
+
+  // Invalid non-octal size field ("12xyz" would parse as 10 under parseInt without regex).
+  const badSizeHeader = makeRawTarHeader("sysroot/bad.txt", "00000012xyz", "0");
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([badSizeHeader, Buffer.alloc(1536)])),
+      "bad-size",
+    ),
+  ).toThrow(/invalid tar entry size/);
+
+  // Octal digits followed by NUL and non-padding bytes inside the 12-byte size field.
+  const nulGarbageSizeHeader = makeRawTarHeader("sysroot/bad2.txt", "00005\0bad!!", "0");
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([nulGarbageSizeHeader, Buffer.alloc(1536)])),
+      "nul-garbage-size",
+    ),
+  ).toThrow(/invalid tar entry size/);
+
+  // Unconsumed PAX header before end-of-archive blocks (both path-carrying and mtime-only).
+  for (const [tag, record] of [
+    ["dangling-pax-path", "18 path=sysroot/x\n"],
+    ["dangling-pax-mtime", "15 mtime=12345\n"],
+  ] as const) {
+    const paxBytes = Buffer.from(record, "utf8");
+    const paxHeader = makeRawTarHeader(
+      "PaxHeader/x",
+      paxBytes.length.toString(8).padStart(11, "0"),
+      "x",
+    );
+    const paxBlock = Buffer.alloc(512);
+    paxBytes.copy(paxBlock);
+    expect(() =>
+      readDeterministicTarGzEntries(
+        gzipSync(Buffer.concat([paxHeader, paxBlock, Buffer.alloc(1024)])),
+        tag,
+      ),
+    ).toThrow(/unconsumed PAX metadata/);
+  }
+
+  // Consecutive mtime-only PAX headers without an intervening entry are rejected.
+  const mtimePaxBytes = Buffer.from("15 mtime=12345\n", "utf8");
+  const mtimePaxHeader = makeRawTarHeader(
+    "PaxHeader/m",
+    mtimePaxBytes.length.toString(8).padStart(11, "0"),
+    "x",
+  );
+  const mtimePaxBlock = Buffer.alloc(512);
+  mtimePaxBytes.copy(mtimePaxBlock);
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(
+        Buffer.concat([
+          mtimePaxHeader,
+          mtimePaxBlock,
+          mtimePaxHeader,
+          mtimePaxBlock,
+          validFileHeader,
+          validPayload,
+          Buffer.alloc(1024),
+        ]),
+      ),
+      "consecutive-pax-mtime",
+    ),
+  ).toThrow(/duplicate unconsumed PAX metadata/);
+
+  // Duplicate directory entry.
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validDir, validDir, Buffer.alloc(1024)])),
+      "dup-dir",
+    ),
+  ).toThrow(/duplicate tar entry sysroot/);
+
+  // Directory colliding with a regular file of the same path.
+  const collideFile = makeRawTarHeader("sysroot", "00000000005", "0");
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validDir, collideFile, validPayload, Buffer.alloc(1024)])),
+      "dir-file-collision",
+    ),
+  ).toThrow(/duplicate tar entry sysroot/);
+
+  // Directory outside sysroot/ is rejected by installWasiLibcSysroot.
+  const f = fixture();
+  try {
+    const waffleDir = join(f.root, "waffle-outside-dir");
+    mkdirSync(join(waffleDir, "scripts"), { recursive: true });
+    const outsideDir = makeRawTarHeader("outside/", "00000000000", "5", "0000755");
+    const badTar = gzipSync(
+      Buffer.concat([outsideDir, validFileHeader, validPayload, Buffer.alloc(1024)]),
+    );
+    const badArchivePath = join(f.root, "outside-dir.tar.gz");
+    writeFileSync(badArchivePath, badTar);
+    const basePin = JSON.parse(
+      readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8"),
+    ) as Record<string, string>;
+    writeFileSync(
+      join(waffleDir, "scripts/wasi-libc.json"),
+      `${JSON.stringify({ ...basePin, sysrootSha256: createHash("sha256").update(badTar).digest("hex") }, null, 2)}\n`,
+    );
+    await expect(
+      installWasiLibcSysroot(waffleDir, join(f.root, "out-bad-dir"), {
+        ...process.env,
+        WASI_SDK_PATH: join(f.root, "sdk"),
+        WAFFLE_WASI_LIBC_ARCHIVE: badArchivePath,
+      }),
+    ).rejects.toThrow(/unexpected directory outside sysroot\//);
   } finally {
     f.cleanup();
   }

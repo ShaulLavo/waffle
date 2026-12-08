@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { releaseCacheInventory } from "./ci-release-cache.ts";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -136,6 +137,109 @@ test("connection failure and redirect loops cannot run indefinitely", async () =
     }),
   ).rejects.toThrow("redirect");
   expect(calls).toBe(4);
+});
+
+test("expectedSha256 rejects bad downloads before caching and repairs corrupt cache entries", async () => {
+  const good = "verified-archive-payload";
+  const goodSha = createHash("sha256").update(good).digest("hex");
+  await scratch(async (cache) => {
+    await expect(
+      releaseDownload(url, {
+        cache,
+        expectedSha256: goodSha,
+        fetch: async (input) => (input === api ? metadata() : new Response("tampered")),
+      }),
+    ).rejects.toThrow("SHA-256 mismatch");
+    expect(await readdir(cache)).toEqual([]);
+
+    const cachePath = join(cache, releaseCacheKey(url));
+    await writeFile(cachePath, "corrupt-cached-bytes");
+    let calls = 0;
+    const repaired = await releaseDownload(url, {
+      cache,
+      expectedSha256: goodSha,
+      fetch: async (input) => {
+        calls++;
+        return input === api ? metadata() : new Response(good);
+      },
+    });
+    expect(await repaired.text()).toBe(good);
+    expect(calls).toBe(2);
+    expect(await readFile(cachePath, "utf8")).toBe(good);
+  });
+});
+
+test("verified cache hit serves the verified handle even if the cache path is replaced or removed", async () => {
+  const verified = "verified-original-payload";
+  const verifiedSha = createHash("sha256").update(verified).digest("hex");
+  await scratch(async (cache) => {
+    const cachePath = join(cache, releaseCacheKey(url));
+    await writeFile(cachePath, verified);
+
+    const response = await releaseDownload(url, {
+      cache,
+      expectedSha256: verifiedSha,
+      fetch: async () => {
+        throw new Error("should not fetch on verified cache hit");
+      },
+    });
+    // Atomically replace and then unlink the cache path before reading the response stream.
+    const replacement = join(cache, "replacement-after-verify.tmp");
+    await writeFile(replacement, "mutated-after-verify");
+    await rename(replacement, cachePath);
+    await rm(cachePath, { force: true });
+    expect(await response.text()).toBe(verified);
+  });
+});
+
+test("stale cache refresh never deletes a concurrently published valid inode", async () => {
+  const good = "fresh-valid-payload";
+  const goodSha = createHash("sha256").update(good).digest("hex");
+  await scratch(async (cache) => {
+    const cachePath = join(cache, releaseCacheKey(url));
+    await writeFile(cachePath, "corrupt-old-inode");
+    const corruptStat = await stat(cachePath);
+
+    let markReaderPaused!: () => void;
+    const readerPaused = new Promise<void>((resolve) => {
+      markReaderPaused = resolve;
+    });
+    let releaseReader!: () => void;
+    const readerGate = new Promise<void>((resolve) => {
+      releaseReader = resolve;
+    });
+
+    // Reader 1 sees the corrupt cache entry and pauses during its refresh asset fetch.
+    const staleReader = releaseDownload(url, {
+      cache,
+      expectedSha256: goodSha,
+      fetch: async (input) => {
+        if (input === api) return metadata();
+        markReaderPaused();
+        await readerGate;
+        return new Response("bad-retry-bytes");
+      },
+    });
+    await readerPaused;
+    // Reader 1 must leave the cache path in place rather than unlinking before atomic rename.
+    expect((await stat(cachePath)).ino).toBe(corruptStat.ino);
+
+    // Writer 2 publishes the verified entry atomically while reader 1 is paused.
+    const writer = await releaseDownload(url, {
+      cache,
+      expectedSha256: goodSha,
+      fetch: async (input) => (input === api ? metadata() : new Response(good)),
+    });
+    expect(await writer.text()).toBe(good);
+    const publishedStat = await stat(cachePath);
+
+    // Reader 1 resumes and fails SHA-256 verification; writer 2's exact published inode must survive.
+    releaseReader();
+    await expect(staleReader).rejects.toThrow("SHA-256 mismatch");
+    const survivingStat = await stat(cachePath);
+    expect(survivingStat.ino).toBe(publishedStat.ino);
+    expect(await readFile(cachePath, "utf8")).toBe(good);
+  });
 });
 
 test("interrupted asset streams cannot publish a partial cache entry", async () => {

@@ -15,9 +15,25 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, posix, relative, resolve, sep } from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
 import { releaseDownload } from "./ci-release-download.ts";
-import { wasiLibcBuildInputs, wasiLibcPatchPaths } from "./program-build-tools.ts";
+import { wasiLibcBuildInputs } from "./program-build-tools.ts";
+import {
+  assertInternalRelativeSymlink,
+  createDeterministicTarGz,
+  readDeterministicTarGz,
+  readDeterministicTarGzEntries,
+  readUpstreamTarGzRootFile,
+  type ParsedTarArchive,
+  type TarEntry,
+} from "./tar-gz.ts";
+import { parseWasiLibcPin } from "./wasi-libc-install.ts";
+export {
+  createDeterministicTarGz,
+  readDeterministicTarGz,
+  readDeterministicTarGzEntries,
+  type ParsedTarArchive,
+  type TarEntry,
+};
 import { transformationSourceIdentity } from "./program-derivation.ts";
 import {
   assertUniqueSpdxComponents,
@@ -58,6 +74,9 @@ const REQUIRED_LOCALE_FILES = [
 ] as const;
 
 export const REQUIRED_WASM_BUILD_TOOLS = [
+  "tools/tar-gz.ts",
+  "tools/ci-release-download.ts",
+  "tools/wasi-libc-install.ts",
   "tools/program-build-tools.ts",
   "tools/program-fork-verifier.ts",
   "tools/program-fork-wasm.ts",
@@ -120,8 +139,16 @@ export interface ToolchainIdentity {
     readonly version: string;
     readonly wasiLibc: string;
     readonly builderSha256: string;
-    /** sha256 of each wasi-libc patch, keyed by its path under `packages/waffle/`. */
-    readonly patchSha256: Readonly<Record<string, string>>;
+    readonly pinSha256: string;
+    readonly fork: {
+      readonly repository: string;
+      readonly tag: string;
+      readonly commit: string;
+      readonly sysrootAsset: string;
+      readonly sysrootSha256: string;
+      readonly sourceAsset: string;
+      readonly sourceSha256: string;
+    };
   };
   readonly optimizer: {
     readonly policy: string;
@@ -218,13 +245,6 @@ export interface VerifySourceContext {
   readonly sourceDirectory?: string;
 }
 
-export interface TarEntry {
-  readonly path: string;
-  readonly bytes: Uint8Array;
-  readonly mode: number;
-  readonly linkname?: string;
-}
-
 interface VendoredManifestResult {
   readonly records: DependencyArchiveRecord[];
   readonly entries: TarEntry[];
@@ -292,293 +312,6 @@ export function assertContentAddressedSourceFilename(
     sourceArchiveFilename(packageName, digest),
     `${packageName}: source archive filename is not content-addressed`,
   );
-}
-
-function writeOctal(buffer: Buffer, offset: number, length: number, value: number): void {
-  const digits = value.toString(8).padStart(length - 1, "0");
-  assert.ok(digits.length <= length - 1, `Tar field overflow: ${value}`);
-  buffer.write(`${digits}\0`, offset, length, "ascii");
-}
-
-function tarHeader(
-  name: string,
-  size: number,
-  mode: number,
-  typeflag: string,
-  linkname = "",
-): Buffer {
-  const header = Buffer.alloc(512);
-  const nameBytes = Buffer.from(name, "utf8");
-  assert.ok(nameBytes.length <= 100, `Tar header name exceeds 100 bytes: ${name}`);
-  nameBytes.copy(header, 0);
-  writeOctal(header, 100, 8, mode);
-  writeOctal(header, 108, 8, 0);
-  writeOctal(header, 116, 8, 0);
-  writeOctal(header, 124, 12, size);
-  writeOctal(header, 136, 12, 0);
-  header.fill(0x20, 148, 156);
-  header.write(typeflag, 156, 1, "ascii");
-  if (linkname.length > 0) {
-    const linkBytes = Buffer.from(linkname, "utf8");
-    assert.ok(linkBytes.length <= 100, `Tar header linkname exceeds 100 bytes: ${linkname}`);
-    linkBytes.copy(header, 157);
-  }
-  header.write("ustar\0", 257, 6, "ascii");
-  header.write("00", 263, 2, "ascii");
-  let checksum = 0;
-  for (let i = 0; i < 512; i++) checksum += header[i] ?? 0;
-  const sum = checksum.toString(8).padStart(6, "0");
-  header.write(`${sum}\0 `, 148, 8, "ascii");
-  return header;
-}
-
-function paxRecord(key: string, value: string): Buffer {
-  const payload = ` ${key}=${value}\n`;
-  let total = Buffer.byteLength(payload) + 1;
-  while (String(total).length + Buffer.byteLength(payload) !== total) {
-    total = String(total).length + Buffer.byteLength(payload);
-  }
-  return Buffer.from(`${total}${payload}`, "utf8");
-}
-
-function padTarBlock(bytes: Uint8Array): Buffer {
-  const remainder = bytes.byteLength % 512;
-  if (remainder === 0) return Buffer.from(bytes);
-  return Buffer.concat([bytes, Buffer.alloc(512 - remainder)]);
-}
-
-function encodeTarEntry(entry: TarEntry): Buffer[] {
-  assertSafeArchiveEntryPath(entry.path, "Tar entry");
-  const chunks: Buffer[] = [];
-  const paxChunks: Buffer[] = [];
-  const pathBytes = Buffer.from(entry.path, "utf8");
-  let shortName = entry.path;
-  if (pathBytes.length > 100) {
-    paxChunks.push(paxRecord("path", entry.path));
-    shortName = `longpath/${sha256(pathBytes).slice(0, 32)}`;
-  }
-  let shortLink = entry.linkname ?? "";
-  if (shortLink.length > 0) {
-    assert.ok(!shortLink.startsWith("/"), `Unsafe absolute tar symlink target: ${shortLink}`);
-    if (Buffer.byteLength(shortLink, "utf8") > 100) {
-      paxChunks.push(paxRecord("linkpath", shortLink));
-      shortLink = `longlink/${sha256(shortLink).slice(0, 32)}`;
-    }
-  }
-  if (paxChunks.length > 0) {
-    const paxData = Buffer.concat(paxChunks);
-    const paxName = `PaxHeader/${sha256(pathBytes).slice(0, 24)}`;
-    chunks.push(tarHeader(paxName, paxData.length, 0o644, "x"));
-    chunks.push(padTarBlock(paxData));
-  }
-  if (entry.linkname !== undefined) {
-    chunks.push(tarHeader(shortName, 0, entry.mode, "2", shortLink));
-    return chunks;
-  }
-  chunks.push(tarHeader(shortName, entry.bytes.byteLength, entry.mode, "0"));
-  if (entry.bytes.byteLength > 0) chunks.push(padTarBlock(entry.bytes));
-  return chunks;
-}
-
-/** Deterministic POSIX tar+gzip bytes: sorted entries, zero mtime/uid/gid, fixed Unix OS byte. */
-export function createDeterministicTarGz(entries: readonly TarEntry[]): Buffer {
-  const sorted = entries.toSorted((a, b) => lexCompare(a.path, b.path));
-  const seen = new Set<string>();
-  const chunks: Buffer[] = [];
-  for (const entry of sorted) {
-    assert.ok(!seen.has(entry.path), `Duplicate tar entry: ${entry.path}`);
-    seen.add(entry.path);
-    chunks.push(...encodeTarEntry(entry));
-  }
-  chunks.push(Buffer.alloc(1024));
-  const gz = Buffer.from(gzipSync(Buffer.concat(chunks), { level: 6 }));
-  gz[4] = 0;
-  gz[5] = 0;
-  gz[6] = 0;
-  gz[7] = 0;
-  gz[9] = 3;
-  return gz;
-}
-
-function readTarString(buffer: Buffer, start: number, end: number): string {
-  const slice = buffer.subarray(start, end);
-  const nul = slice.indexOf(0);
-  return slice.subarray(0, nul === -1 ? slice.length : nul).toString("utf8");
-}
-
-function verifyTarHeaderChecksum(header: Buffer, label: string): void {
-  const expectedText = readTarString(header, 148, 156).trim();
-  assert.match(expectedText, /^[0-7]+$/, `${label}: invalid tar checksum field`);
-  const expected = Number.parseInt(expectedText, 8);
-  let actual = 0;
-  for (let i = 0; i < 512; i++) {
-    actual += i >= 148 && i < 156 ? 0x20 : (header[i] ?? 0);
-  }
-  assert.equal(actual, expected, `${label}: tar header checksum mismatch`);
-}
-
-interface PaxFields {
-  readonly path?: string;
-  readonly linkpath?: string;
-}
-
-function parsePaxHeaders(payload: Buffer): PaxFields {
-  let offset = 0;
-  let path: string | undefined;
-  let linkpath: string | undefined;
-  while (offset < payload.length) {
-    const space = payload.indexOf(0x20, offset);
-    assert.ok(space > offset, "Invalid PAX header record length");
-    const lengthText = payload.subarray(offset, space).toString("ascii");
-    assert.match(lengthText, /^\d+$/, "Invalid PAX header record length");
-    const length = Number.parseInt(lengthText, 10);
-    assert.ok(
-      Number.isFinite(length) && length > space - offset + 1 && offset + length <= payload.length,
-      "Invalid PAX header record length",
-    );
-    assert.equal(payload[offset + length - 1], 0x0a, "Invalid PAX header record terminator");
-    const recordText = payload.subarray(space + 1, offset + length - 1).toString("utf8");
-    offset += length;
-    if (recordText.startsWith("path=")) path = recordText.slice(5);
-    if (recordText.startsWith("linkpath=")) linkpath = recordText.slice(9);
-  }
-  return { path, linkpath };
-}
-
-function assertSafeArchiveEntryPath(entryPath: string, label: string): void {
-  assert.ok(
-    entryPath.length > 0 && !entryPath.startsWith("/"),
-    `${label}: unsafe path ${entryPath}`,
-  );
-  const segments = entryPath.split("/");
-  assert.ok(
-    !segments.some((segment) => segment === ".." || segment === ""),
-    `${label}: invalid path segment in ${entryPath}`,
-  );
-}
-
-function assertInternalRelativeSymlink(entryPath: string, linkname: string, label: string): void {
-  assert.ok(
-    linkname.length > 0 && !linkname.startsWith("/"),
-    `${label}: unsafe symlink target '${linkname}' for ${entryPath}`,
-  );
-  const slash = entryPath.indexOf("/");
-  assert.ok(slash > 0, `${label}: symlink outside root prefix: ${entryPath}`);
-  const rootPrefix = entryPath.slice(0, slash);
-  const resolvedTarget = posix.normalize(posix.join(posix.dirname(entryPath), linkname));
-  assert.ok(
-    resolvedTarget === rootPrefix || resolvedTarget.startsWith(`${rootPrefix}/`),
-    `${label}: symlink '${linkname}' at ${entryPath} escapes ${rootPrefix}`,
-  );
-}
-
-export interface ParsedTarArchive {
-  readonly files: Map<string, Buffer>;
-  readonly symlinks: Map<string, string>;
-}
-
-export function readDeterministicTarGzEntries(
-  bytes: Uint8Array,
-  label = "archive",
-  allowInternalSymlinks = false,
-): ParsedTarArchive {
-  const tar = gunzipSync(bytes);
-  const files = new Map<string, Buffer>();
-  const symlinks = new Map<string, string>();
-  let offset = 0;
-  let pendingPax: PaxFields = {};
-
-  while (offset + 512 <= tar.length) {
-    const header = tar.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) break;
-    verifyTarHeaderChecksum(header, label);
-    const sizeText = readTarString(header, 124, 136).trim();
-    const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
-    assert.ok(Number.isSafeInteger(size) && size >= 0, `${label}: invalid tar entry size`);
-    const typeflag = String.fromCharCode(header[156] ?? 0);
-    const payloadStart = offset + 512;
-    const payloadEnd = payloadStart + size;
-    assert.ok(payloadEnd <= tar.length, `${label}: truncated tar entry`);
-    const payload = Buffer.from(tar.subarray(payloadStart, payloadEnd));
-    offset = payloadStart + Math.ceil(size / 512) * 512;
-
-    if (typeflag === "x") {
-      pendingPax = parsePaxHeaders(payload);
-      continue;
-    }
-    if (typeflag === "5") {
-      pendingPax = {};
-      continue;
-    }
-    const rawName = readTarString(header, 0, 100);
-    const prefix = readTarString(header, 345, 500);
-    const fullPath = pendingPax.path ?? (prefix ? `${prefix}/${rawName}` : rawName);
-    const linkTarget = pendingPax.linkpath ?? readTarString(header, 157, 257);
-    pendingPax = {};
-    assertSafeArchiveEntryPath(fullPath, label);
-    assert.ok(
-      !files.has(fullPath) && !symlinks.has(fullPath),
-      `${label}: duplicate tar entry ${fullPath}`,
-    );
-    if (typeflag === "2" && allowInternalSymlinks) {
-      assert.equal(size, 0, `${label}: symlink entry has non-zero size ${fullPath}`);
-      assertInternalRelativeSymlink(fullPath, linkTarget, label);
-      symlinks.set(fullPath, linkTarget);
-      continue;
-    }
-    assert.ok(
-      typeflag === "0" || typeflag === "\0",
-      `${label}: unsupported non-regular tar entry type '${typeflag}'`,
-    );
-    files.set(fullPath, payload);
-  }
-  return { files, symlinks };
-}
-
-/** Strictly parses a POSIX ustar/PAX .tar.gz archive into a regular-file map in memory. */
-export function readDeterministicTarGz(bytes: Uint8Array, label = "archive"): Map<string, Buffer> {
-  return readDeterministicTarGzEntries(bytes, label, false).files;
-}
-
-/** Reads a single top-level file `<topDir>/<fileName>` from a pinned upstream `.tar.gz` archive. */
-function readUpstreamTarGzRootFile(
-  bytes: Uint8Array,
-  fileName: string,
-  label: string,
-): Buffer | undefined {
-  const tar = gunzipSync(bytes);
-  let offset = 0;
-  let pendingPath: string | undefined;
-  while (offset + 512 <= tar.length) {
-    const header = tar.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) break;
-    verifyTarHeaderChecksum(header, label);
-    const sizeText = readTarString(header, 124, 136).trim();
-    const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
-    const typeflag = String.fromCharCode(header[156] ?? 0);
-    const payloadStart = offset + 512;
-    const payloadEnd = payloadStart + size;
-    assert.ok(payloadEnd <= tar.length, `${label}: truncated upstream tar entry`);
-    const payload = tar.subarray(payloadStart, payloadEnd);
-    offset = payloadStart + Math.ceil(size / 512) * 512;
-    if (typeflag === "x") {
-      pendingPath = parsePaxHeaders(Buffer.from(payload)).path;
-      continue;
-    }
-    if (typeflag === "L") {
-      pendingPath = readTarString(Buffer.from(payload), 0, payload.length);
-      continue;
-    }
-    const rawName = readTarString(header, 0, 100);
-    const prefix = readTarString(header, 345, 500);
-    const fullPath = pendingPath ?? (prefix ? `${prefix}/${rawName}` : rawName);
-    pendingPath = undefined;
-    if (typeflag !== "0" && typeflag !== "\0") continue;
-    const clean = fullPath.replace(/^\.\//, "");
-    const parts = clean.split("/");
-    if (parts.length === 2 && parts[1] === fileName) return Buffer.from(payload);
-  }
-  return undefined;
 }
 
 function listTrackedFiles(
@@ -660,6 +393,9 @@ export function sharedBuildPaths(hasCargo: boolean): string[] {
     "rust-toolchain.toml",
     "bun.lock",
     "package.json",
+    "tools/tar-gz.ts",
+    "tools/ci-release-download.ts",
+    "tools/wasi-libc-install.ts",
     "tools/program-build-tools.ts",
     "tools/program-fork-verifier.ts",
     "tools/program-fork-wasm.ts",
@@ -675,8 +411,8 @@ export function sharedBuildPaths(hasCargo: boolean): string[] {
     "tools/licenses",
     "packages/waffle/package.json",
     "packages/waffle/scripts/build-wasi-libc.sh",
+    "packages/waffle/scripts/wasi-libc.json",
     "packages/waffle/scripts/owned-command.ts",
-    "packages/waffle/patches/wasi-libc",
     "packages/waffle/tooling/host-interface.ts",
     "packages/waffle/LICENSE",
     "packages/waffle/LICENSES",
@@ -841,9 +577,56 @@ function compactUpstreamRef(ref: UpstreamSourceReference): UpstreamSourceReferen
   return Object.fromEntries(entries) as unknown as UpstreamSourceReference;
 }
 
+const WASI_LIBC_PIN_PATH = "packages/waffle/scripts/wasi-libc.json";
+const WASI_LIBC_LICENSE = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT";
+
+function hasWasmArtifacts(artifacts: readonly { readonly path: string }[]): boolean {
+  return artifacts.some((item) => /\.wasm$/i.test(item.path));
+}
+
+function packageDeclaresWasmArtifacts(
+  fileBytes: ReadonlyMap<string, Buffer>,
+  sourceDirectory: string,
+): boolean {
+  const receipt = parseJsonEntry(fileBytes, sourceDirectory, "package-artifacts.json");
+  if (!receipt || !Array.isArray(receipt.files)) return false;
+  return receipt.files.some((entry) => typeof entry === "string" && /\.wasm$/i.test(entry));
+}
+
+function wasiLibcUpstreamReferences(
+  fileBytes: ReadonlyMap<string, Buffer>,
+  hasWasm: boolean,
+): UpstreamSourceReference[] {
+  if (!hasWasm) return [];
+  const pinBytes = fileBytes.get(WASI_LIBC_PIN_PATH);
+  if (!pinBytes) return [];
+  const pin = parseWasiLibcPin(pinBytes, WASI_LIBC_PIN_PATH);
+  return [
+    {
+      id: "wasi-libc:fork-source",
+      repository: pin.repository,
+      revision: pin.commit,
+      version: pin.tag,
+      archiveUrl: pin.sourceUrl,
+      archiveSha256: pin.sourceSha256,
+      license: WASI_LIBC_LICENSE,
+    },
+    {
+      id: "wasi-libc:fork-sysroot",
+      repository: pin.repository,
+      revision: pin.commit,
+      version: pin.tag,
+      archiveUrl: pin.sysrootUrl,
+      archiveSha256: pin.sysrootSha256,
+      license: WASI_LIBC_LICENSE,
+    },
+  ];
+}
+
 function collectUpstreamReferences(
   fileBytes: ReadonlyMap<string, Buffer>,
   sourceDirectory: string,
+  hasWasm: boolean,
 ): UpstreamSourceReference[] {
   const refs: UpstreamSourceReference[] = [];
   for (const lockRef of lockUpstreamReferences(fileBytes, sourceDirectory)) {
@@ -853,6 +636,9 @@ function collectUpstreamReferences(
   if (recipeRef) refs.push(compactUpstreamRef(recipeRef));
   for (const prov of provenanceUpstreamReferences(fileBytes, sourceDirectory)) {
     refs.push(compactUpstreamRef(prov));
+  }
+  for (const libcRef of wasiLibcUpstreamReferences(fileBytes, hasWasm)) {
+    refs.push(compactUpstreamRef(libcRef));
   }
   return refs.sort((a, b) => lexCompare(a.id, b.id));
 }
@@ -973,6 +759,8 @@ function loadPackageReceiptBytes(
     if (!item.path.endsWith(".json")) continue;
     fileBytes.set(item.path, gitShowBytes(repoRoot, `${sourceCommit}:${item.path}`));
   }
+  const pinBytes = gitShowBytesIfExists(repoRoot, sourceCommit, WASI_LIBC_PIN_PATH);
+  if (pinBytes) fileBytes.set(WASI_LIBC_PIN_PATH, pinBytes);
   return { fileBytes, hasTrackedCargoToml };
 }
 
@@ -985,7 +773,7 @@ async function downloadVerifiedUpstream(
   const failures: unknown[] = [];
   for (const url of candidates) {
     try {
-      const response = await download(url, { signal });
+      const response = await download(url, { signal, expectedSha256: payload.sha256 });
       if (!response.ok) await response.body?.cancel();
       assert.ok(response.ok, `Upstream download failed (${response.status}): ${url}`);
       const bytes = new Uint8Array(await response.arrayBuffer());
@@ -1020,7 +808,8 @@ export async function ensurePinnedUpstreamPayloads(
     sourceCommit,
     sourceDirectory,
   );
-  const refs = collectUpstreamReferences(fileBytes, sourceDirectory);
+  const hasWasm = packageDeclaresWasmArtifacts(fileBytes, sourceDirectory);
+  const refs = collectUpstreamReferences(fileBytes, sourceDirectory, hasWasm);
   const required = requiredUpstreamPayloads(refs, hasTrackedCargoToml);
   const existingBySha = new Map<string, UpstreamPayloadInput>();
   for (const input of existingInputs) {
@@ -1070,14 +859,15 @@ export async function ensurePinnedUpstreamPayloads(
   return resolved;
 }
 
-function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): ToolchainIdentity {
+function collectToolchainIdentity(
+  fileBytes: ReadonlyMap<string, Buffer>,
+  hasWasm: boolean,
+): ToolchainIdentity {
   const rustBytes = fileBytes.get("rust-toolchain.toml");
   const rustChannel = rustBytes?.toString("utf8").match(/channel\s*=\s*"([^"]+)"/)?.[1];
   const builderBytes = fileBytes.get("packages/waffle/scripts/build-wasi-libc.sh");
-  const patches = wasiLibcPatchPaths.map((path) => ({
-    path,
-    bytes: fileBytes.get(`packages/waffle/${path}`),
-  }));
+  const pinBytes = fileBytes.get(WASI_LIBC_PIN_PATH);
+  const pin = hasWasm && pinBytes ? parseWasiLibcPin(pinBytes, WASI_LIBC_PIN_PATH) : undefined;
   const fallbackTransformer = transformationSourceIdentity();
   const buildToolsBytes = fileBytes.get("tools/program-build-tools.ts");
   const optimizerBytes = fileBytes.get("tools/program-optimize.ts");
@@ -1098,15 +888,22 @@ function collectToolchainIdentity(fileBytes: ReadonlyMap<string, Buffer>): Toolc
           },
         }
       : {}),
-    ...(builderBytes && patches.every(({ bytes }) => bytes)
+    ...(hasWasm && builderBytes && pinBytes && pin
       ? {
           wasiSdk: {
-            version: "34.0",
-            wasiLibc: "2e6fb9d8ee0c",
+            version: pin.wasiSdkVersion,
+            wasiLibc: pin.wasiSdkLibcRevision,
             builderSha256: sha256(builderBytes),
-            patchSha256: Object.fromEntries(
-              patches.map(({ path, bytes }) => [path, sha256(bytes!)]),
-            ),
+            pinSha256: sha256(pinBytes),
+            fork: {
+              repository: pin.repository,
+              tag: pin.tag,
+              commit: pin.commit,
+              sysrootAsset: pin.sysrootAsset,
+              sysrootSha256: pin.sysrootSha256,
+              sourceAsset: pin.sourceAsset,
+              sourceSha256: pin.sourceSha256,
+            },
           },
         }
       : {}),
@@ -1806,7 +1603,8 @@ export function buildCorrespondingSourceArchive(
     .concat(prepared.preparedCargoLocks)
     .sort((a, b) => lexCompare(a.path, b.path));
 
-  const upstreamSources = collectUpstreamReferences(fileBytes, options.sourceDirectory);
+  const hasWasm = hasWasmArtifacts(options.artifacts);
+  const upstreamSources = collectUpstreamReferences(fileBytes, options.sourceDirectory, hasWasm);
   const upstream = resolveUpstreamPayloadsForBuild(options, upstreamSources, hasPkgCargo);
   tarEntries.push(...upstream.entries);
 
@@ -1818,7 +1616,7 @@ export function buildCorrespondingSourceArchive(
     sourceCommit: options.sourceCommit,
     sourceTree: options.sourceTree,
     spdx: options.spdx,
-    toolchain: collectToolchainIdentity(fileBytes),
+    toolchain: collectToolchainIdentity(fileBytes, hasWasm),
     upstreamSources,
     lockedDependencies: {
       cargoLocks: allCargoLocks,
@@ -1951,6 +1749,7 @@ function assertUpstreamCompleteness(
   entries: ReadonlyMap<string, Buffer>,
   manifest: CorrespondingSourceManifest,
   packageName: string,
+  hasWasm: boolean,
 ): void {
   const repoFiles = new Map<string, Buffer>();
   for (const input of manifest.buildInputs) {
@@ -1960,7 +1759,9 @@ function assertUpstreamCompleteness(
     const bytes = entries.get(`repo/${input.path}`);
     if (bytes) repoFiles.set(input.path, bytes);
   }
-  const derivedRefs = collectUpstreamReferences(repoFiles, manifest.sourceDirectory);
+  const pinBytes = entries.get(`repo/${WASI_LIBC_PIN_PATH}`);
+  if (pinBytes) repoFiles.set(WASI_LIBC_PIN_PATH, pinBytes);
+  const derivedRefs = collectUpstreamReferences(repoFiles, manifest.sourceDirectory, hasWasm);
   assert.deepEqual(
     manifest.upstreamSources,
     derivedRefs,
@@ -2311,7 +2112,13 @@ function assertToolchainIdentityMatchesArchive(
   packageName: string,
   hasWasm: boolean,
 ): void {
-  if (hasWasm || manifest.toolchain.wasiSdk !== undefined) {
+  if (!hasWasm) {
+    assert.equal(
+      manifest.toolchain.wasiSdk,
+      undefined,
+      `${packageName}: non-Wasm corresponding source must not declare wasiSdk toolchain identity`,
+    );
+  } else {
     const sdk = manifest.toolchain.wasiSdk;
     assert.ok(
       sdk,
@@ -2324,20 +2131,40 @@ function assertToolchainIdentityMatchesArchive(
       sha256(builderBytes),
       `${packageName}: wasiSdk.builderSha256 differs from archived build-wasi-libc.sh`,
     );
-    assert.deepEqual(
-      Object.keys(sdk.patchSha256).toSorted(),
-      wasiLibcPatchPaths.toSorted(),
-      `${packageName}: wasiSdk.patchSha256 does not list exactly the wasi-libc patches`,
+    const pinBytes = entries.get(`repo/${WASI_LIBC_PIN_PATH}`);
+    assert.ok(pinBytes, `${packageName}: missing archived ${WASI_LIBC_PIN_PATH}`);
+    assert.equal(
+      sdk.pinSha256,
+      sha256(pinBytes),
+      `${packageName}: wasiSdk.pinSha256 differs from archived ${WASI_LIBC_PIN_PATH}`,
     );
-    for (const path of wasiLibcPatchPaths) {
-      const bytes = entries.get(`repo/packages/waffle/${path}`);
-      assert.ok(bytes, `${packageName}: missing archived ${path}`);
-      assert.equal(
-        sdk.patchSha256[path],
-        sha256(bytes),
-        `${packageName}: wasiSdk.patchSha256 differs from archived ${path}`,
-      );
-    }
+    const pin = parseWasiLibcPin(pinBytes, WASI_LIBC_PIN_PATH);
+    assert.equal(sdk.version, pin.wasiSdkVersion, `${packageName}: wasiSdk.version mismatch`);
+    assert.equal(sdk.wasiLibc, pin.wasiSdkLibcRevision, `${packageName}: wasiSdk.wasiLibc mismatch`);
+    assert.deepEqual(
+      sdk.fork,
+      {
+        repository: pin.repository,
+        tag: pin.tag,
+        commit: pin.commit,
+        sysrootAsset: pin.sysrootAsset,
+        sysrootSha256: pin.sysrootSha256,
+        sourceAsset: pin.sourceAsset,
+        sourceSha256: pin.sourceSha256,
+      },
+      `${packageName}: wasiSdk.fork differs from archived ${WASI_LIBC_PIN_PATH}`,
+    );
+    const payloadByPath = new Map(manifest.upstreamPayloads.map((item) => [item.path, item.sha256]));
+    assert.equal(
+      payloadByPath.get(`upstream/${pin.sourceAsset}`),
+      pin.sourceSha256,
+      `${packageName}: missing or mismatched archived wasi-libc fork source tarball`,
+    );
+    assert.equal(
+      payloadByPath.get(`upstream/${pin.sysrootAsset}`),
+      pin.sysrootSha256,
+      `${packageName}: missing or mismatched archived wasi-libc sysroot tarball`,
+    );
   }
   const rustBytes = entries.get("repo/rust-toolchain.toml");
   if (rustBytes || manifest.toolchain.rustToolchain !== undefined) {
@@ -2386,7 +2213,7 @@ function assertBuildInputCompleteness(
     inputPaths.has(pkgManifest),
     `${packageName}: corresponding source missing package manifest ${pkgManifest}`,
   );
-  const hasWasm = expectedArtifacts.some((item) => item.path.endsWith(".wasm"));
+  const hasWasm = hasWasmArtifacts(expectedArtifacts);
   if (hasWasm) {
     for (const required of REQUIRED_WASM_BUILD_TOOLS) {
       assert.ok(
@@ -2405,7 +2232,7 @@ function assertBuildInputCompleteness(
     }
   }
   assertCargoWorkspaceCompleteness(entries, inputPaths, manifest, packageName);
-  assertUpstreamCompleteness(entries, manifest, packageName);
+  assertUpstreamCompleteness(entries, manifest, packageName, hasWasm);
 
   const patchPaths = new Map(manifest.patches.map((item) => [item.path, item]));
   for (const input of manifest.buildInputs) {
@@ -3176,6 +3003,12 @@ function hydrateNpmDependencies(
  * vendored Cargo sources + offline `.cargo/config.toml`, prepared source directories and npm
  * dependencies so an offline rebuild runs with zero network access and an empty CARGO_HOME.
  */
+export interface OfflineBuildContext {
+  readonly repoRoot: string;
+  readonly upstreamRoot: string;
+  readonly wasiLibcArchive?: string;
+}
+
 export function prepareExtractedOfflineBuild(
   archivePath: string,
   packageName: string,
@@ -3183,11 +3016,7 @@ export function prepareExtractedOfflineBuild(
   expectedArtifacts: readonly FileDigestRecord[],
   destination: string,
   verifyContext?: VerifySourceContext,
-): {
-  readonly repoRoot: string;
-  readonly upstreamRoot: string;
-  readonly manifest: CorrespondingSourceManifest;
-} {
+): OfflineBuildContext & { readonly manifest: CorrespondingSourceManifest } {
   const manifest = verifyCorrespondingSourceArchive(
     archivePath,
     packageName,
@@ -3199,10 +3028,14 @@ export function prepareExtractedOfflineBuild(
   mkdirSync(destination, { recursive: true });
   execFileSync("tar", ["-xzf", archivePath, "-C", destination], { timeout: localCommandTimeoutMs });
   const repoRoot = resolve(destination, "repo");
+  const upstreamRoot = resolve(destination, "upstream");
   hydrateCargoVendorDir(destination, repoRoot, manifest);
   hydratePreparedSources(destination, repoRoot, manifest);
   hydrateNpmDependencies(destination, repoRoot, manifest);
-  return { repoRoot, upstreamRoot: resolve(destination, "upstream"), manifest };
+  const wasiLibcArchive = manifest.toolchain.wasiSdk
+    ? resolve(upstreamRoot, manifest.toolchain.wasiSdk.fork.sysrootAsset)
+    : undefined;
+  return { repoRoot, upstreamRoot, wasiLibcArchive, manifest };
 }
 
 /**
@@ -3218,12 +3051,13 @@ export function reconstructFromSourceArchive(
   reconstruct: (
     extractedRoot: string,
     manifest: CorrespondingSourceManifest,
+    context: OfflineBuildContext,
   ) => Record<string, Uint8Array>,
   verifyContext?: VerifySourceContext,
 ): void {
   const scratch = mkdtempSync(resolve(tmpdir(), "waffle-source-reconstruct-"));
   try {
-    const { manifest } = prepareExtractedOfflineBuild(
+    const { manifest, repoRoot, upstreamRoot, wasiLibcArchive } = prepareExtractedOfflineBuild(
       archivePath,
       packageName,
       receipt,
@@ -3231,7 +3065,7 @@ export function reconstructFromSourceArchive(
       scratch,
       verifyContext,
     );
-    const outputs = reconstruct(scratch, manifest);
+    const outputs = reconstruct(scratch, manifest, { repoRoot, upstreamRoot, wasiLibcArchive });
     const bound = new Map(manifest.artifacts.map((item) => [item.path, item]));
     const keys = Object.keys(outputs).sort(lexCompare);
     assert.ok(keys.length > 0, `${packageName}: reconstruction produced no outputs`);

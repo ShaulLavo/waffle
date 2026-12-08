@@ -12,6 +12,9 @@ import {
 import { join, resolve } from "node:path";
 
 export const programToolSources = [
+  "tar-gz.ts",
+  "ci-release-download.ts",
+  "wasi-libc-install.ts",
   "program-build-tools.ts",
   "program-fork-verifier.ts",
   "program-fork-wasm.ts",

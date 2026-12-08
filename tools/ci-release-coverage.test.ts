@@ -748,6 +748,7 @@ test("indirect native and package downloads enter the shared transport", () => {
     "scripts/program-release.ts",
     "scripts/program-rebind.ts",
     "tools/ci-standards-tools.ts",
+    "tools/wasi-libc-install.ts",
   ]) {
     const source = readFileSync(join(root, path), "utf8");
     expect(source, path).toContain("releaseDownload");
@@ -755,6 +756,10 @@ test("indirect native and package downloads enter the shared transport", () => {
       /await fetch\((?:url|sourceLock\.upstream\.archive)|execFileSync\("curl"/,
     );
   }
+  expect(readFileSync(join(root, "tools/wasi-libc-install.ts"), "utf8")).not.toMatch(/\bfetch\(/);
+  const libcBuilder = readFileSync(join(root, "packages/waffle/scripts/build-wasi-libc.sh"), "utf8");
+  expect(libcBuilder).toContain("wasi-libc-install");
+  expect(libcBuilder).not.toMatch(/\bcurl\b/);
   expect(readFileSync(join(root, "tools/ci-standards-tools.ts"), "utf8")).not.toMatch(/\bfetch\(/);
   const ciWorkflow = workflows.find(({ path }) => path.endsWith("/ci.yml"))?.workflow;
   const coreSteps = steps(record(record(ciWorkflow?.jobs).core).steps);

@@ -229,10 +229,10 @@ async function prepareArchive(
   )
     throw new Error("archive has the wrong upstream license notice");
   assertWasiLibcBuildInputs(packedRoot);
-  for (const patch of wasiLibcBuildInputs.slice(1)) {
-    const sourcePatch = await readFile(join(packageRoot, patch));
-    const packedPatch = await readFile(join(packedRoot, patch));
-    if (!sourcePatch.equals(packedPatch)) throw new Error(`archive changed ${patch} bytes`);
+  for (const input of wasiLibcBuildInputs) {
+    const sourceInput = await readFile(join(packageRoot, input));
+    const packedInput = await readFile(join(packedRoot, input));
+    if (!sourceInput.equals(packedInput)) throw new Error(`archive changed ${input} bytes`);
   }
   const metadata = record(JSON.parse(await readFile(join(packedRoot, "package.json"), "utf8")));
   const peers = record(metadata.peerDependencies);

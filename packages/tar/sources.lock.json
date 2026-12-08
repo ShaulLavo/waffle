@@ -47,7 +47,6 @@
     "sha256": "1b18b6e71f10e44b2af91677e7d6e1bfc9f7950c1fac7976922e83e13ffdc942"
   },
   "wasiLibc": {
-    "metadataPath": "licenses/wasi-libc.json",
     "revision": "2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13",
     "spdx": "Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause"
   },

@@ -27,6 +27,7 @@ import {
   type PythonPayloadManifest,
 } from "./python-source.ts";
 import {
+  hasSysrootOutputs,
   stageProgram,
   verifyWasiGuest,
   wasiBuildConfiguration,
@@ -603,7 +604,6 @@ export async function compilePythonWasi(work: string, options: PythonCompileOpti
   mkdirSync(tmpDir, { recursive: true });
   const env: NodeJS.ProcessEnv = {
     ...(recipe.env ?? process.env),
-    WASI_LIBC_JOBS: "2",
     WASI_LIBC_SCRATCH_ROOT: work,
     TMPDIR: tmpDir,
     GIT_CEILING_DIRECTORIES: work,
@@ -624,15 +624,7 @@ export async function compilePythonWasi(work: string, options: PythonCompileOpti
   const [command, args] = wasiSysrootCommand(recipe);
   execute(command, args, { cwd: recipe.root, env, stdio: "inherit" });
   const config = wasiBuildConfiguration({ ...recipe, env }, { commandCwd: true });
-  for (const library of [
-    "libc.a",
-    "waffle-command-cwd.o",
-    "libwasi-emulated-signal.a",
-    "libwasi-emulated-getpid.a",
-    "libwasi-emulated-process-clocks.a",
-  ]) {
-    assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1", library)), library);
-  }
+  assert.ok(hasSysrootOutputs(config.sysroot), `Incomplete Waffle sysroot: ${config.sysroot}`);
   const steps = pythonBuildRecipe(config, env);
   for (const step of steps) {
     execute("python3", ["-X", "cpu_count=2", "Platforms/WASI"].concat(step.args), {

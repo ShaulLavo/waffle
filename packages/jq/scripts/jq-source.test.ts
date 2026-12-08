@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { type WasiGuestVerification } from "../../../tools/program-build-tools.ts";
+import { wasiLibcLicenseTexts } from "../../../tools/program-notices.ts";
 import {
   createReceiptedWasiRecipe,
   expectedSjljCompileFlags,
@@ -52,17 +53,7 @@ test("upstream jq archive and license closure are immutably pinned", () => {
       notice.fileName,
     );
   }
-  const libc = JSON.parse(
-    readFileSync(resolve(packageRoot, "licenses/wasi-libc.json"), "utf8"),
-  ) as { files: Record<string, { sha256: string }> };
-  assert.ok(Object.keys(libc.files).length > 0);
-  for (const [fileName, entry] of Object.entries(libc.files)) {
-    assert.equal(
-      sha256(readFileSync(resolve(packageRoot, "licenses", fileName))),
-      entry.sha256,
-      fileName,
-    );
-  }
+  assert.ok(wasiLibcLicenseTexts().length > 0);
   for (const obsolete of [
     "LICENSE.jaq",
     "patches/jaq-wasi.patch",
@@ -70,6 +61,7 @@ test("upstream jq archive and license closure are immutably pinned", () => {
     "scripts/jaq-source.test.ts",
     "licenses/defmt-parser-1.0.0",
     "licenses/hifijson-0.5.0",
+    "licenses/wasi-libc.json",
   ]) {
     assert.equal(existsSync(resolve(packageRoot, obsolete)), false, `obsolete file: ${obsolete}`);
   }

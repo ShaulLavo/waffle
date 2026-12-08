@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { buildNetwork, verifyNetwork, NETWORK_ASSETS } from "../tooling/build-network";
 import { buildFrameworkBootstrap, buildNodeModules, rewriteNodeImports } from "../build";
-import { assertWasiLibcBuildInputs, wasiLibcPatchPaths } from "../tooling/package-inputs";
+import { assertWasiLibcBuildInputs } from "../tooling/package-inputs";
 import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
@@ -73,7 +73,7 @@ test("framework browser controls prepare only their bootstrap in a clean output"
   }
 });
 
-test("WASI libc package-input check rejects a missing patch", async () => {
+test("WASI libc package-input check rejects a missing or invalid pin", async () => {
   const root = await mkdtemp(
     join(
       process.env.TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
@@ -82,15 +82,16 @@ test("WASI libc package-input check rejects a missing patch", async () => {
   );
   const packageRoot = fileURLToPath(new URL("../", import.meta.url));
   const builder = join(root, "scripts/build-wasi-libc.sh");
+  const pinPath = join(root, "scripts/wasi-libc.json");
   try {
     await mkdir(join(root, "scripts"), { recursive: true });
-    await mkdir(join(root, "patches/wasi-libc"), { recursive: true });
     expect(() => assertWasiLibcBuildInputs(packageRoot)).not.toThrow();
+    expect(() => assertWasiLibcBuildInputs(root)).toThrow("scripts/build-wasi-libc.sh");
     await copyFile(join(packageRoot, "scripts/build-wasi-libc.sh"), builder);
-    for (const patch of wasiLibcPatchPaths) {
-      expect(() => assertWasiLibcBuildInputs(root)).toThrow(patch);
-      await copyFile(join(packageRoot, patch), join(root, patch));
-    }
+    expect(() => assertWasiLibcBuildInputs(root)).toThrow("scripts/wasi-libc.json");
+    await writeFile(pinPath, '{"schema": 99}\n');
+    expect(() => assertWasiLibcBuildInputs(root)).toThrow("wasi-libc.json");
+    await copyFile(join(packageRoot, "scripts/wasi-libc.json"), pinPath);
     expect(() => assertWasiLibcBuildInputs(root)).not.toThrow();
   } finally {
     await rm(root, { recursive: true, force: true });
