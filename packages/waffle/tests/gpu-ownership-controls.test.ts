@@ -13,7 +13,7 @@ function controlSnapshot(live: number, retired: number) {
       Array.from({ length: retired }, () => ({
         label: "guest-control",
         state: "debt",
-        shape: { kind: "fixed-buffer", length: 5505220 },
+        shape: { kind: "fixed-buffer", length: 5505216 },
       })),
     ),
   };

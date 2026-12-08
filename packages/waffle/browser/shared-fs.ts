@@ -5,7 +5,6 @@ import { ExitDeadline } from "./exit-deadline.js";
 import { createSocketKernelBridge } from "../vfs/worker/socket-bridge.js";
 import {
   AuthorityLanePool,
-  runStopListener,
   SharedFsParkRegistry,
   ShutdownDeadlineTracker,
   SiblingLaneMap,
@@ -92,7 +91,6 @@ import type {
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 import {
   HostPathWriteQueue,
-  runStopListenerSafe,
   type ConditionalFileMatchOptions,
   type HostWriteObserver,
   type MatchFileContentOptions,
@@ -280,8 +278,6 @@ export class SharedFilesystem {
   /** Spec §12 mount manager over the kernel Worker's namespace. */
   readonly mounts: MountManager;
   ownershipLost = false;
-  /** Run once the kernel Worker is stopped: the process owner's proof that its records died. */
-  private readonly stopListeners = new Set<() => void>();
   /** The process owner's authority lanes, woken on loss; each stays until its fence proves it gone. */
   private readonly authorityLanes: AuthorityLanePool;
   onOwnershipLost?: () => void;
@@ -928,16 +924,11 @@ export class SharedFilesystem {
         (error: unknown) => {
           if (laneTargetGeneration(identity.sab) !== attachGeneration) return;
           revokeVfsIdentity(identity);
-          if (
-            !this.disposed &&
-            !this.kernelHalted &&
-            !this.ownershipLost &&
-            !(error instanceof VfsOwnerLostError)
-          ) {
-            this.lanes.delete(identity.laneId);
-            this.unpinLane(identity.pid, identity.laneId);
-            this.parks.releaseForLane(identity.laneId);
-          }
+          this.parks.wakeLane(identity.laneId);
+          if (!this.canReleaseRefusedAttach(error)) return;
+          this.lanes.delete(identity.laneId);
+          this.unpinLane(identity.pid, identity.laneId);
+          this.parks.releaseForLane(identity.laneId);
         },
       );
     return { ...identity, port: channel.port2, attachGeneration };
@@ -1173,12 +1164,7 @@ export class SharedFilesystem {
 
   /** Returns whether the listener was still registered, so it ran here or will run at stop. */
   private onKernelStopped(listener: () => void): () => boolean {
-    if (this.kernelStopped) {
-      runStopListenerSafe(listener);
-      return () => false;
-    }
-    this.stopListeners.add(listener);
-    return () => this.stopListeners.delete(listener);
+    return this.parks.onKernelStopped(this.kernelStopped, listener);
   }
 
   /**
@@ -1298,15 +1284,9 @@ export class SharedFilesystem {
         if (laneTargetGeneration(sibling.sab) !== attachGeneration) return;
         this.siblingLanes.forget(sibling);
         wakeVfsLaneLost(sibling, this.parks.viewFor(sibling.laneId));
-        if (
-          !this.disposed &&
-          !this.kernelHalted &&
-          !this.ownershipLost &&
-          !(error instanceof VfsOwnerLostError)
-        ) {
-          this.unpinLane(sibling.pid, sibling.laneId);
-          this.parks.releaseForLane(sibling.laneId);
-        }
+        if (!this.canReleaseRefusedAttach(error)) return;
+        this.unpinLane(sibling.pid, sibling.laneId);
+        this.parks.releaseForLane(sibling.laneId);
       });
     return { ...sibling, port: channel.port2, attachGeneration };
   }
@@ -1616,7 +1596,7 @@ export class SharedFilesystem {
       this.finishKernelStop();
       return;
     }
-    this.kernelExit = proof.then(() => this.finishKernelStop());
+    this.kernelExit = this.parks.bindKernelExit(proof, () => this.finishKernelStop());
     const deadline = this.exitDeadline;
     deadline.start();
     const settled = () => deadline.settled();
@@ -1643,9 +1623,7 @@ export class SharedFilesystem {
 
   /** The kernel's exit is proven: no record an authority lane cloned is live any more. */
   private kernelExited(): void {
-    const listeners = Array.from(this.stopListeners);
-    this.stopListeners.clear();
-    for (const listener of listeners) runStopListener(listener);
+    this.parks.notifyKernelExited();
     this.authorityLanes?.onKernelExited();
   }
 
@@ -1655,6 +1633,10 @@ export class SharedFilesystem {
    */
   private get kernelHalted(): boolean {
     return this.kernelStopped || this.kernelExit !== undefined;
+  }
+  private canReleaseRefusedAttach(error: unknown): boolean {
+    if (this.disposed || this.kernelHalted || this.ownershipLost) return false;
+    return !(error instanceof VfsOwnerLostError);
   }
 
   /**

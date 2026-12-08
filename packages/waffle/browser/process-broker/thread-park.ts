@@ -53,9 +53,9 @@ export class ThreadParkHold {
 
   /** Record a recipient hold before posting `this.sab` to that recipient. */
   retain(recipient: ThreadParkRecipient): void {
-    if (this.released) return;
+    if (this.released || this.unprovenDebt) return;
     this.holds.add(recipient);
-    if (recipient === "guest" && !this.deferred && !this.unprovenDebt) {
+    if (!this.deferred) {
       this.deferred = true;
       this.charge?.defer();
     }
@@ -86,17 +86,12 @@ export class ThreadParkHold {
     this.charge?.expose();
   }
 
-  /** Settle a non-guest recipient hold (owner, vfs, or socket). */
-  settle(recipient: Exclude<ThreadParkRecipient, "guest">): void {
+  /** Settle any managed recipient hold (`proven === false` records permanent unproven debt). */
+  settle(recipient: ThreadParkRecipient, proven = true): void {
+    if (recipient === "guest") this.unbindSignalWake();
     this.holds.delete(recipient);
-    this.trySettle();
-  }
-
-  /** Settle the guest Worker hold (`proven === false` records permanent unproven debt). */
-  settleGuest(proven: boolean): void {
-    this.unbindSignalWake();
-    this.holds.delete("guest");
     if (!proven) {
+      if (this.unprovenDebt || this.released) return;
       this.unprovenDebt = true;
       this.deferred = false;
       this.charge?.unproven();
@@ -104,24 +99,27 @@ export class ThreadParkHold {
       this.onRetired?.(this);
       return;
     }
-    if (this.deferred) {
-      this.deferred = false;
-      this.charge?.undefer();
-    }
     this.trySettle();
+  }
+
+  /** Settle the guest Worker hold (`proven === false` records permanent unproven debt). */
+  settleGuest(proven: boolean): void {
+    this.settle("guest", proven);
   }
 
   /** Build a `ParkKernelHold` for `SharedFilesystem` that tracks VFS kernel mapping. */
   vfsHold(): ParkKernelHold {
     this.retain("vfs");
     let settled = false;
+    const finish = (proven: boolean) => {
+      if (settled) return;
+      settled = true;
+      this.settle("vfs", proven);
+    };
     return {
       sab: this.sab,
-      release: () => {
-        if (settled) return;
-        settled = true;
-        this.settle("vfs");
-      },
+      release: () => finish(true),
+      unproven: () => finish(false),
       expose: () => this.expose(),
     };
   }
@@ -130,10 +128,6 @@ export class ThreadParkHold {
   abortUnposted(): void {
     this.unbindSignalWake();
     this.holds.delete("guest");
-    if (this.deferred) {
-      this.deferred = false;
-      this.charge?.undefer();
-    }
     this.trySettle();
   }
 
@@ -141,6 +135,10 @@ export class ThreadParkHold {
     if (this.released || this.unprovenDebt || this.holds.size > 0) return;
     this.released = true;
     this.pinnedSab = undefined;
+    if (this.deferred) {
+      this.deferred = false;
+      this.charge?.undefer();
+    }
     if (!this.exposed) this.charge?.release();
     this.onRetired?.(this);
   }
@@ -278,20 +276,23 @@ export function registerOwnerWithThreadPark<T>(
   threadPark: ThreadParkHold | undefined,
   register: (extra?: {
     readonly parkLane: SharedArrayBuffer;
-    readonly onSettled: () => void;
+    readonly onSettled: (proven: boolean) => void;
   }) => T | undefined,
   onError: () => void,
 ): T | undefined {
   threadPark?.retain("owner");
   try {
     const extra = threadPark
-      ? { parkLane: threadPark.sab, onSettled: () => threadPark.settle("owner") }
+      ? {
+          parkLane: threadPark.sab,
+          onSettled: (proven: boolean) => threadPark.settle("owner", proven),
+        }
       : undefined;
     const owner = register(extra);
-    if (!owner) threadPark?.settle("owner");
+    if (!owner) threadPark?.settle("owner", true);
     return owner;
   } catch (error) {
-    threadPark?.settle("owner");
+    threadPark?.settle("owner", true);
     onError();
     throw error;
   }
@@ -314,7 +315,10 @@ export function subscribeVfsRuntimeHooks(
     }
     for (const candidate of allRoots()) wakeWorkerProcess(candidate);
   });
-  const stopLost = filesystem.onOwnerLost?.(onOwnerLost);
+  const stopLost = filesystem.onOwnerLost?.(() => {
+    for (const candidate of allRoots()) wakeWorkerProcess(candidate);
+    onOwnerLost();
+  });
   return () => {
     extraCleanup?.();
     stopWatch?.();

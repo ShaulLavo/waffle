@@ -12,6 +12,30 @@ import { type Descriptor, type DescriptorTable, type Stream } from "../core/desc
 import type { FileSystem } from "../core/filesystem.js";
 import type { ProcessService } from "./abi.js";
 
+export const PollKind = {
+  FD_READ: 0,
+  FD_WRITE: 1,
+  CHILD_EXIT: 2,
+  FS_COMPLETION: 3,
+  JOB_EMPTY: 4,
+  RETIRED_EXEC_ACCESS: 5,
+  CHILD_START: 6,
+  FUTEX: 7,
+  CHILD_STOP: 8,
+  CHILD_CONTINUE: 9,
+} as const;
+
+function isDirectoryPollKind(kind: number): boolean {
+  return (
+    kind === PollKind.CHILD_EXIT ||
+    kind === PollKind.JOB_EMPTY ||
+    kind === PollKind.CHILD_START ||
+    kind === PollKind.FUTEX ||
+    kind === PollKind.CHILD_STOP ||
+    kind === PollKind.CHILD_CONTINUE
+  );
+}
+
 export type PollSubscription = { readonly kind: number; readonly id: number };
 
 export interface PollWakeRegistration {
@@ -88,17 +112,8 @@ export function selectPollWake(
   if (!dirWake) return park;
   for (let i = 0; i < subscriptions.length; i++) {
     const sub = subscriptions[i]!;
-    if (
-      sub.kind === 2 ||
-      sub.kind === 4 ||
-      sub.kind === 5 ||
-      sub.kind === 6 ||
-      sub.kind === 7 ||
-      sub.kind === 8 ||
-      sub.kind === 9
-    )
-      return dirWake;
-    if (sub.kind !== 0 && sub.kind !== 1) continue;
+    if (isDirectoryPollKind(sub.kind)) return dirWake;
+    if (sub.kind !== PollKind.FD_READ && sub.kind !== PollKind.FD_WRITE) continue;
     const resource = ctx.descriptors.get(sub.id >>> 0)?.resource;
     if (
       resource &&
@@ -116,17 +131,8 @@ export function sharedPollSource(
   sub: PollSubscription,
   wake: Int32Array | undefined,
 ): boolean {
-  if (!wake || sub.kind === 3) return false;
-  if (sub.kind === 5) return true;
-  if (
-    sub.kind === 2 ||
-    sub.kind === 4 ||
-    sub.kind === 6 ||
-    sub.kind === 7 ||
-    sub.kind === 8 ||
-    sub.kind === 9
-  )
-    return sameWord(ctx.service.wake, wake);
+  if (!wake || sub.kind === PollKind.FS_COMPLETION) return false;
+  if (isDirectoryPollKind(sub.kind)) return sameWord(ctx.service.wake, wake);
   const stream = ctx.descriptor(sub.id, ctx.pollRight).resource;
   if (stream.kind === "file" || stream.kind === "directory") return false;
   return sameWord(stream.notification, wake);
@@ -165,14 +171,19 @@ function registerOnePollWake(
   notified: Set<Stream>,
   armWatchKicks: (() => void)[],
 ): boolean {
-  if (sub.kind === 5) return directory || sameWord(ctx.wake, wake);
-  if (sub.kind === 2 || sub.kind === 7 || sub.kind === 8 || sub.kind === 9) return directory;
-  if (sub.kind === 3)
+  if (
+    sub.kind === PollKind.CHILD_EXIT ||
+    sub.kind === PollKind.FUTEX ||
+    sub.kind === PollKind.CHILD_STOP ||
+    sub.kind === PollKind.CHILD_CONTINUE
+  )
+    return directory;
+  if (sub.kind === PollKind.FS_COMPLETION)
     return registerWatchPollWake(ctx, directory, usingPark, unregister, armWatchKicks);
-  if (sub.kind === 4 || sub.kind === 6) {
+  if (sub.kind === PollKind.JOB_EMPTY || sub.kind === PollKind.CHILD_START) {
     if (directory) return true;
     const release =
-      sub.kind === 4
+      sub.kind === PollKind.JOB_EMPTY
         ? ctx.service.registerJobWake?.(ctx.pid, sub.id, wake)
         : ctx.service.registerChildStartWake?.(ctx.pid, sub.id, wake);
     if (!release) return false;

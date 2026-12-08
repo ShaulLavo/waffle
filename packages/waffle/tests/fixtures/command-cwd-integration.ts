@@ -180,6 +180,13 @@ export async function runCommandCwdIntegration(
   const disposals: (() => void)[] = [];
   // Successor lanes attached at exec staging, handed to the successor image's `connect`.
   const staged = new Map<number, ReturnType<typeof connectTestVfsIdentity>>();
+  const parks = new Map<number, { readonly sab: SharedArrayBuffer; release(): void }>();
+  const releasePark = (laneId: number) => {
+    const hold = parks.get(laneId);
+    if (!hold) return;
+    parks.delete(laneId);
+    hold.release();
+  };
   const spawnedCwds = new Map<number, string>();
   const rootConn = connectTestVfsIdentity(rootFs);
   disposals.push(() => rootConn.dispose());
@@ -200,23 +207,56 @@ export async function runCommandCwdIntegration(
     processOwnerWorker: owner,
     filesystem: spawnableFilesystem(
       {
-        connect(identity) {
+        connect(identity, _headroom, _operations, park) {
           const cwd = spawnedCwds.get(identity.pid);
           spawnedCwds.delete(identity.pid);
-          const connected =
-            staged.get(identity.laneId) ?? connectTestVfsIdentity(identity, "tmpfs", cwd);
+          const stagedConn = staged.get(identity.laneId);
           staged.delete(identity.laneId);
-          disposals.push(() => connected.dispose());
+          if (stagedConn) {
+            park?.release();
+            disposals.push(() => {
+              stagedConn.dispose();
+              releasePark(identity.laneId);
+            });
+            return stagedConn.client;
+          }
+          if (park) parks.set(identity.laneId, park);
+          const connected = connectTestVfsIdentity(identity, "tmpfs", cwd, park?.sab);
+          disposals.push(() => {
+            connected.dispose();
+            releasePark(identity.laneId);
+          });
           return connected.client;
         },
-        async stageSuccessor(source, keptFds, cwd) {
-          const successor = await stageTestVfsSuccessor(source, keptFds, cwd);
-          staged.set(successor.staged.identity.laneId, successor.connection);
-          return successor.staged;
+        async stageSuccessor(source, keptFds, cwd, _keptIncarnations, park) {
+          let successor: Awaited<ReturnType<typeof stageTestVfsSuccessor>>;
+          try {
+            successor = await stageTestVfsSuccessor(source, keptFds, cwd, park?.sab);
+          } catch (error) {
+            park?.release();
+            throw error;
+          }
+          const laneId = successor.staged.identity.laneId;
+          if (park) parks.set(laneId, park);
+          staged.set(laneId, successor.connection);
+          const origRollback = successor.staged.rollback;
+          return {
+            ...successor.staged,
+            rollback: async () => {
+              staged.delete(laneId);
+              releasePark(laneId);
+              await origRollback();
+            },
+          };
         },
         revoke: revokeVfsIdentity,
-        reap: revokeVfsIdentity,
-        async quiesce() {},
+        reap(identity) {
+          releasePark(identity.laneId);
+          revokeVfsIdentity(identity);
+        },
+        async quiesce(identity) {
+          releasePark(identity.laneId);
+        },
       },
       {
         attach(child) {

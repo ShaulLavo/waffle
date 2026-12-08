@@ -299,6 +299,7 @@ async function createLockFixture() {
       conn = filesystem.connect(filesystem.createIdentity(), null, undefined, {
         sab: park,
         release() {},
+        unproven() {},
         expose() {},
       });
     }

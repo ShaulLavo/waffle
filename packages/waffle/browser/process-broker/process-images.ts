@@ -93,6 +93,7 @@ import {
 import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
+  OwnerImageExtra,
   ParkKernelHold,
   ProcessController,
   StagedSuccessor,
@@ -212,7 +213,7 @@ interface ImageHost {
   processOwnerImage(
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
-    extra?: { readonly parkLane?: SharedArrayBuffer; readonly onSettled?: () => void },
+    extra?: OwnerImageExtra,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
   retireProcessOwnerImage(key: number): void;
   /** The launched image's Worker stop settled (terminate returned); close its attachment join. */

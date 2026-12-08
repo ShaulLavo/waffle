@@ -620,7 +620,10 @@ export class OwnerRoots {
   image(
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
-    extra?: { readonly parkLane?: SharedArrayBuffer; readonly onSettled?: () => void },
+    extra?: {
+      readonly parkLane?: SharedArrayBuffer;
+      readonly onSettled?: (proven: boolean) => void;
+    },
   ) {
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root || this.failure !== undefined) return undefined;

@@ -26,6 +26,7 @@ import {
   setAdd,
 } from "./intrinsics.ts";
 import {
+  PollKind,
   registerPollWakes,
   releasePollWakes,
   sameWord,
@@ -709,13 +710,22 @@ export class ProcessABI {
     });
     try {
       for (;;) {
-        const outcome = this.runOwnerSpawnAttempt(request, waitWord);
+        const outcome = this.runOwnerSpawnStep(request, waitWord);
         if (outcome === "retry") continue;
         this.afterJobControlAction();
         return outcome;
       }
     } finally {
       unregister?.();
+    }
+  }
+  private runOwnerSpawnStep(request: SpawnRequest, waitWord: Int32Array): number | "retry" {
+    try {
+      return this.runOwnerSpawnAttempt(request, waitWord);
+    } catch (error) {
+      if (error instanceof ExecutionUnwind) throw error;
+      this.afterJobControlAction();
+      throw error;
     }
   }
   private runOwnerSpawnAttempt(request: SpawnRequest, waitWord: Int32Array): number | "retry" {
@@ -1034,13 +1044,10 @@ export class ProcessABI {
     if (flags !== 0 && flags !== 1 && flags !== 2) return -ProcessErrno.INVAL;
     if (flags === 2) return this.cleanupWait(job, ptr);
     this.span(ptr, 8); // Faults must not consume a completed job.
-    const wake = this.options.wake;
+    const wake = this.options.wake ?? this.options.park;
     const release = wake
       ? this.options.service.registerJobWake?.(this.options.pid, job, wake)
       : undefined;
-    const covered =
-      wake !== undefined && (sameWord(this.options.service.wake, wake) || release !== undefined);
-    const waitMs = covered ? Infinity : 10;
     try {
       for (;;) {
         this.checkFatal();
@@ -1055,8 +1062,8 @@ export class ProcessABI {
         this.checkFatal();
         if (flags === 1) return -ProcessErrno.AGAIN;
         if (this.pending()) return -27; // EINTR; no signal consumed.
-        if (this.options.wait) this.options.wait(waitMs, word, sequence);
-        else controlWait(word, 0, sequence, waitMs);
+        if (this.options.wait) this.options.wait(Infinity, word, sequence);
+        else controlWait(word, 0, sequence);
       }
     } finally {
       release?.();
@@ -1098,14 +1105,12 @@ export class ProcessABI {
     }
   }
   private runCleanupWait(job: number, ptr: number, wake: Int32Array): number {
-    const waitMs =
-      !this.options.parkIfStopped || sameWord(this.options.service.wake, wake) ? Infinity : 10;
     for (;;) {
       const sequence = controlLoad(wake, 0);
       this.afterJobControlAction();
       if (this.collectCleanup(job, ptr)) return 0;
-      if (this.options.wait) this.options.wait(waitMs, wake, sequence);
-      else controlWait(wake, 0, sequence, waitMs);
+      if (this.options.wait) this.options.wait(Infinity, wake, sequence);
+      else controlWait(wake, 0, sequence);
       this.afterJobControlAction();
     }
   }
@@ -1278,10 +1283,16 @@ export class ProcessABI {
     throw new ProcessSignalExit(winner.code);
   }
   private validPollKind(kind: number): boolean {
-    if (!Number.isInteger(kind) || kind < 0 || kind > 9 || kind === 5) return false;
-    if (kind === 7) return Boolean(this.options.futexReady);
-    if (kind === 8) return Boolean(this.options.service.childStopped);
-    if (kind === 9) return Boolean(this.options.service.childContinued);
+    if (
+      !Number.isInteger(kind) ||
+      kind < PollKind.FD_READ ||
+      kind > PollKind.CHILD_CONTINUE ||
+      kind === PollKind.RETIRED_EXEC_ACCESS
+    )
+      return false;
+    if (kind === PollKind.FUTEX) return Boolean(this.options.futexReady);
+    if (kind === PollKind.CHILD_STOP) return Boolean(this.options.service.childStopped);
+    if (kind === PollKind.CHILD_CONTINUE) return Boolean(this.options.service.childContinued);
     return true;
   }
   private pollWakeContext(): PollWakeContext {
@@ -1340,22 +1351,23 @@ export class ProcessABI {
     return { wake, covered, dispose() {} };
   }
   private readiness(sub: Subscription, timeout: number): Readiness | null {
-    if (sub.kind === 8 || sub.kind === 9) return this.childStateReadiness(sub);
-    if (sub.kind === 7) return this.futexReadiness(sub.id);
-    if (sub.kind === 6)
+    if (sub.kind === PollKind.CHILD_STOP || sub.kind === PollKind.CHILD_CONTINUE)
+      return this.childStateReadiness(sub);
+    if (sub.kind === PollKind.FUTEX) return this.futexReadiness(sub.id);
+    if (sub.kind === PollKind.CHILD_START)
       return this.options.service.startStatus(this.options.pid, sub.id) !== -ProcessErrno.AGAIN
         ? READ_READY
         : null;
-    if (sub.kind === 4)
+    if (sub.kind === PollKind.JOB_EMPTY)
       return this.options.service.jobEmpty(this.options.pid, sub.id) ? READ_READY : null;
-    if (sub.kind === 2)
+    if (sub.kind === PollKind.CHILD_EXIT)
       return this.options.service.childExited(this.options.pid, sub.id) ? READ_READY : null;
-    if (sub.kind === 3) return this.filesystemCompletionReadiness(sub.id);
+    if (sub.kind === PollKind.FS_COMPLETION) return this.filesystemCompletionReadiness(sub.id);
     return this.descriptorReadiness(sub, timeout);
   }
   private childStateReadiness(sub: Subscription): Readiness | null {
     const ready =
-      sub.kind === 8
+      sub.kind === PollKind.CHILD_STOP
         ? this.options.service.childStopped?.(this.options.pid, sub.id)
         : this.options.service.childContinued?.(this.options.pid, sub.id);
     return ready ? READ_READY : null;
@@ -1381,13 +1393,16 @@ export class ProcessABI {
       // Zero-time read observation reports regular-file readiness, not whether
       // a previous asynchronous I/O has completed.
       // Waiting polls still follow those completions before retrying the I/O.
-      if (sub.kind === 0 && timeout === 0) return READ_READY;
-      return fs.ioReadiness?.(resource.handle, sub.kind === 1) ?? RW_READY;
+      if (sub.kind === PollKind.FD_READ && timeout === 0) return READ_READY;
+      return fs.ioReadiness?.(resource.handle, sub.kind === PollKind.FD_WRITE) ?? RW_READY;
     }
     if (resource.kind === "directory") return RW_READY;
     // Preview1 terminal callbacks may block. Availability there is not immediate ABI I/O:
     // an unsupported direction must not report ready (including hangup) forever after EAGAIN.
-    if (resource.kind === "terminal" && !(sub.kind === 1 ? resource.tryWrite : resource.tryRead)) {
+    if (
+      resource.kind === "terminal" &&
+      !(sub.kind === PollKind.FD_WRITE ? resource.tryWrite : resource.tryRead)
+    ) {
       return NOT_READY;
     }
     if (this.pollWatch && resource.unwatchReadiness && !setHas(this.pollWatch.seen, resource)) {
@@ -1397,12 +1412,13 @@ export class ProcessABI {
     return resource.readiness();
   }
   private pollFilesystemWait(sub: Subscription): "pending" | "file" | "none" {
-    if (sub.kind === 3) return this.options.service.filesystemReady ? "none" : "pending";
-    if (sub.kind !== 0 && sub.kind !== 1) return "none";
+    if (sub.kind === PollKind.FS_COMPLETION)
+      return this.options.service.filesystemReady ? "none" : "pending";
+    if (sub.kind !== PollKind.FD_READ && sub.kind !== PollKind.FD_WRITE) return "none";
     const resource = this.descriptor(sub.id, POLL).resource;
     if (resource.kind !== "file") return "none";
     const fs: NonblockingFileSystem = this.options.fs;
-    return fs.ioPending?.(resource.handle, sub.kind === 1) ? "pending" : "file";
+    return fs.ioPending?.(resource.handle, sub.kind === PollKind.FD_WRITE) ? "pending" : "file";
   }
   private scanPollSubscriptions(
     subscriptions: readonly Subscription[],
@@ -1424,7 +1440,9 @@ export class ProcessABI {
       this.checkFatal();
       if (
         state &&
-        ((sub.kind === 1 ? state.writable : state.readable) || state.hangup || state.error)
+        ((sub.kind === PollKind.FD_WRITE ? state.writable : state.readable) ||
+          state.hangup ||
+          state.error)
       ) {
         ready.push({ sub, flags: state.hangup ? 1 : 0 });
         continue;
@@ -1451,9 +1469,15 @@ export class ProcessABI {
         userdata: dataViewGetBigUint64(input, at + 8, true),
       };
       if (this.childMode) {
-        if (sub.kind === 2 || sub.kind === 4 || sub.kind === 6 || sub.kind === 8 || sub.kind === 9)
+        if (
+          sub.kind === PollKind.CHILD_EXIT ||
+          sub.kind === PollKind.JOB_EMPTY ||
+          sub.kind === PollKind.CHILD_START ||
+          sub.kind === PollKind.CHILD_STOP ||
+          sub.kind === PollKind.CHILD_CONTINUE
+        )
           return -ProcessErrno.CHILD;
-        if (sub.kind === 3 || sub.kind === 7) return -NOSYS;
+        if (sub.kind === PollKind.FS_COMPLETION || sub.kind === PollKind.FUTEX) return -NOSYS;
       }
       if (!this.validPollKind(sub.kind)) return -ProcessErrno.INVAL;
       subscriptions.push(sub);

@@ -1,9 +1,19 @@
-import { atomicsCompareExchange, atomicsLoad } from "../../proc/intrinsics/core.js";
 import {
+  atomicsAdd,
+  atomicsCompareExchange,
+  atomicsLoad,
+  atomicsNotify,
+  atomicsStore,
+  atomicsWait,
+} from "../../proc/intrinsics/core.js";
+import {
+  afterNativePromise,
   atomicsWaitAsync,
   atomicsWaitAsyncFor,
+  cancelTimeout,
   closePort,
   postPortMessage,
+  scheduleTimeout,
 } from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
@@ -144,10 +154,10 @@ export class VfsGuestClient {
       options.replyRecheckMs === undefined ? REPLY_RECHECK_MS : options.replyRecheckMs;
     this.ownerEpoch = options.ownerEpoch;
     this.attachGeneration =
-      (options.attachGeneration ?? Atomics.load(this.view.ctrl, WORD_TARGET_GENERATION)) | 0;
+      (options.attachGeneration ?? atomicsLoad(this.view.ctrl, WORD_TARGET_GENERATION)) | 0;
     this.attachReady =
       this.attachGeneration === 0 ||
-      Atomics.load(this.view.ctrl, WORD_ATTACH_GENERATION) === this.attachGeneration;
+      atomicsLoad(this.view.ctrl, WORD_ATTACH_GENERATION) === this.attachGeneration;
     this.caller = { ...options.caller, groups: Array.from(options.caller.groups ?? []) };
     this.statCache = new GuestStatCache(this.view.ctrl, options.maxStatCacheEntries ?? 256, () =>
       this.assertOwnerLive(),
@@ -177,7 +187,7 @@ export class VfsGuestClient {
       return;
     }
     if (!this.attachReady) return;
-    Atomics.store(this.view.ctrl, WORD_CANCEL, 1);
+    atomicsStore(this.view.ctrl, WORD_CANCEL, 1);
     this.ringDoorbell();
   }
 
@@ -1019,7 +1029,7 @@ export class VfsGuestClient {
     const ctrl = this.view.ctrl;
     const park = this.park;
     while (true) {
-      const seq = park ? Atomics.load(park, 0) : Atomics.load(ctrl, WORD_WAIT_SEQ);
+      const seq = park ? atomicsLoad(park, 0) : atomicsLoad(ctrl, WORD_WAIT_SEQ);
       if (this.checkAttachReady()) return;
       if (control) {
         const unwind = pollActive(control);
@@ -1033,9 +1043,9 @@ export class VfsGuestClient {
         }
       }
       if (park) {
-        Atomics.wait(park, 0, seq);
+        atomicsWait(park, 0, seq);
       } else {
-        Atomics.wait(ctrl, WORD_WAIT_SEQ, seq);
+        atomicsWait(ctrl, WORD_WAIT_SEQ, seq);
       }
     }
   }
@@ -1066,20 +1076,24 @@ export class VfsGuestClient {
       if (this.attachCancelled) {
         throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach");
       }
-      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
+      const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
       if (this.checkAttachReady()) return;
-      await Promise.race([this.waitForSeqChangeAsync(seq), cancelled]);
+      try {
+        await Promise.race([this.waitForSeqChangeAsync(seq), cancelled]);
+      } finally {
+        this.replyWake?.();
+      }
     }
   }
 
   private checkAttachReady(): boolean {
     this.assertOwnerLive();
     const ctrl = this.view.ctrl;
-    if (Atomics.load(ctrl, WORD_STATE) === LaneState.OWNER_LOST) {
+    if (atomicsLoad(ctrl, WORD_STATE) === LaneState.OWNER_LOST) {
       throw new VfsOwnerLostError();
     }
     const order = compareAttachGeneration(
-      Atomics.load(ctrl, WORD_ATTACH_GENERATION),
+      atomicsLoad(ctrl, WORD_ATTACH_GENERATION),
       this.attachGeneration,
     );
     if (order < 0) return false;
@@ -1143,7 +1157,7 @@ export class VfsGuestClient {
     let cancelled = false;
     let stoppedByJob = false;
     while (true) {
-      const seq = park ? Atomics.load(park, 0) : Atomics.load(ctrl, WORD_WAIT_SEQ);
+      const seq = park ? atomicsLoad(park, 0) : atomicsLoad(ctrl, WORD_WAIT_SEQ);
       const st = this.settledLaneState();
       if (st !== undefined) {
         this.rethrowIfUnwound(st, unwind);
@@ -1155,14 +1169,14 @@ export class VfsGuestClient {
         cancelled = trigger.cancelled;
         stoppedByJob = trigger.stoppedByJob;
       }
-      if (park) Atomics.wait(park, 0, seq);
-      else Atomics.wait(ctrl, WORD_WAIT_SEQ, seq);
+      if (park) atomicsWait(park, 0, seq);
+      else atomicsWait(ctrl, WORD_WAIT_SEQ, seq);
     }
   }
 
   private rethrowIfUnwound(state: number, unwind: { readonly error: unknown } | undefined): void {
     if (!unwind) return;
-    if (state === LaneState.DONE) Atomics.store(this.view.ctrl, WORD_STATE, LaneState.IDLE);
+    if (state === LaneState.DONE) atomicsStore(this.view.ctrl, WORD_STATE, LaneState.IDLE);
     throw unwind.error;
   }
 
@@ -1185,11 +1199,11 @@ export class VfsGuestClient {
 
   private settledLaneState(): number | undefined {
     const ctrl = this.view.ctrl;
-    const st = Atomics.load(ctrl, WORD_STATE);
+    const st = atomicsLoad(ctrl, WORD_STATE);
     if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
       return st;
     }
-    if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
+    if (atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
     return undefined;
   }
 
@@ -1210,7 +1224,7 @@ export class VfsGuestClient {
   }
 
   private assertOwnerLive(): void {
-    const epoch = Atomics.load(this.view.ctrl, WORD_OWNER_EPOCH);
+    const epoch = atomicsLoad(this.view.ctrl, WORD_OWNER_EPOCH);
     if (epoch !== this.ownerEpoch || epoch === 0) {
       this.statCache.clear();
       throw new VfsOwnerLostError();
@@ -1267,31 +1281,31 @@ export class VfsGuestClient {
     auxLen: number,
   ): void {
     const ctrl = this.view.ctrl;
-    Atomics.store(ctrl, WORD_OPCODE, opcode);
-    Atomics.store(ctrl, WORD_FLAGS, flags);
+    atomicsStore(ctrl, WORD_OPCODE, opcode);
+    atomicsStore(ctrl, WORD_FLAGS, flags);
     storeI64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI, arg0);
     storeI64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, arg1);
     storeI64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, arg2);
-    Atomics.store(ctrl, WORD_FRAME_LEN, frameLen);
-    Atomics.store(ctrl, WORD_AUX_LEN, auxLen);
-    Atomics.store(ctrl, WORD_CANCEL, 0);
-    Atomics.store(ctrl, WORD_GUEST_FRAME_SEQ, 0);
-    Atomics.store(ctrl, WORD_REQUEST_INCARNATION, inc);
-    Atomics.store(ctrl, WORD_STATE, LaneState.REQUEST_READY);
+    atomicsStore(ctrl, WORD_FRAME_LEN, frameLen);
+    atomicsStore(ctrl, WORD_AUX_LEN, auxLen);
+    atomicsStore(ctrl, WORD_CANCEL, 0);
+    atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, 0);
+    atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
+    atomicsStore(ctrl, WORD_STATE, LaneState.REQUEST_READY);
     this.ringDoorbell();
   }
 
   private ringDoorbell(): void {
     const ctrl = this.view.ctrl;
-    Atomics.add(ctrl, WORD_DOORBELL_SEQ, 1);
-    const prev = Atomics.compareExchange(
+    atomicsAdd(ctrl, WORD_DOORBELL_SEQ, 1);
+    const prev = atomicsCompareExchange(
       ctrl,
       WORD_DOORBELL_STATE,
       DoorbellState.IDLE,
       DoorbellState.SCHEDULED,
     );
-    if (prev === DoorbellState.IDLE) Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
-    if (Atomics.compareExchange(ctrl, WORD_KICK_ARMED, 1, 0) === 1) {
+    if (prev === DoorbellState.IDLE) atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
+    if (atomicsCompareExchange(ctrl, WORD_KICK_ARMED, 1, 0) === 1) {
       postPortMessage(this.port, 0);
     }
   }
@@ -1300,16 +1314,16 @@ export class VfsGuestClient {
     const ctrl = this.view.ctrl;
     const park = this.park;
     while (true) {
-      const seq = park ? Atomics.load(park, 0) : Atomics.load(ctrl, WORD_WAIT_SEQ);
-      const st = Atomics.load(ctrl, WORD_STATE);
+      const seq = park ? atomicsLoad(park, 0) : atomicsLoad(ctrl, WORD_WAIT_SEQ);
+      const st = atomicsLoad(ctrl, WORD_STATE);
       if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
         return st;
       }
-      if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
+      if (atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
       if (park) {
-        Atomics.wait(park, 0, seq);
+        atomicsWait(park, 0, seq);
       } else {
-        Atomics.wait(ctrl, WORD_WAIT_SEQ, seq);
+        atomicsWait(ctrl, WORD_WAIT_SEQ, seq);
       }
     }
   }
@@ -1317,12 +1331,12 @@ export class VfsGuestClient {
   private async waitForNonActiveAsync(): Promise<number> {
     const ctrl = this.view.ctrl;
     while (true) {
-      const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
-      const st = Atomics.load(ctrl, WORD_STATE);
+      const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
+      const st = atomicsLoad(ctrl, WORD_STATE);
       if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
         return st;
       }
-      if (this.ownerLost || Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) {
+      if (this.ownerLost || atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) {
         return LaneState.OWNER_LOST;
       }
       await this.waitForSeqChangeAsync(seq);
@@ -1347,21 +1361,23 @@ export class VfsGuestClient {
     this.ensurePortListener();
     const waiter = Promise.withResolvers<void>();
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: ReturnType<typeof scheduleTimeout> | undefined;
     const finish = () => {
       if (settled) return;
       settled = true;
-      if (this.replyWake === finish) this.replyWake = undefined;
       if (timer !== undefined) {
-        clearTimeout(timer);
+        cancelTimeout(timer);
         timer = undefined;
       }
-      Atomics.store(ctrl, WORD_REPLY_KICK_ARMED, 0);
+      if (this.replyWake === finish) {
+        this.replyWake = undefined;
+        atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, 0);
+      }
       waiter.resolve();
     };
     this.replyWake = finish;
-    Atomics.store(ctrl, WORD_REPLY_KICK_ARMED, 1);
-    if (this.ownerLost || Atomics.load(ctrl, WORD_WAIT_SEQ) !== seq) {
+    atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, 1);
+    if (this.ownerLost || atomicsLoad(ctrl, WORD_WAIT_SEQ) !== seq) {
       finish();
       return;
     }
@@ -1374,17 +1390,17 @@ export class VfsGuestClient {
         finish();
         return;
       }
-      void res.value.then(finish);
+      afterNativePromise(res.value, finish, finish);
     } else if (this.replyRecheckMs !== null) {
-      timer = setTimeout(finish, this.replyRecheckMs);
+      timer = scheduleTimeout(finish, this.replyRecheckMs);
     }
     await waiter.promise;
   }
 
   private assertFrameMatch(inc: number, expectedFrameSeq: number): void {
     const ctrl = this.view.ctrl;
-    const replyInc = Atomics.load(ctrl, WORD_REPLY_INCARNATION);
-    const frameSeq = Atomics.load(ctrl, WORD_FRAME_SEQ);
+    const replyInc = atomicsLoad(ctrl, WORD_REPLY_INCARNATION);
+    const frameSeq = atomicsLoad(ctrl, WORD_FRAME_SEQ);
     if (replyInc !== inc || frameSeq !== expectedFrameSeq) {
       throw new VfsErrnoError(Errno.EIO, "VFS transport frame sequence/incarnation mismatch");
     }
@@ -1393,17 +1409,17 @@ export class VfsGuestClient {
   private collectTerminalReply(inc: number): TerminalReply {
     this.assertOwnerLive();
     const ctrl = this.view.ctrl;
-    const errno = Atomics.load(ctrl, WORD_ERRNO);
+    const errno = atomicsLoad(ctrl, WORD_ERRNO);
     if (errno === ERRNO_OWNER_LOST) throw new VfsOwnerLostError();
-    if (Atomics.load(ctrl, WORD_REPLY_INCARNATION) !== inc) {
+    if (atomicsLoad(ctrl, WORD_REPLY_INCARNATION) !== inc) {
       throw new VfsErrnoError(Errno.EIO, "VFS transport terminal reply incarnation mismatch");
     }
     const res = loadI64(ctrl, WORD_RES_LO, WORD_RES_HI);
-    const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, Atomics.load(ctrl, WORD_FRAME_LEN)));
+    const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, atomicsLoad(ctrl, WORD_FRAME_LEN)));
     const payload = this.view.payload.slice(0, len);
-    const replyFlags = Atomics.load(ctrl, WORD_REPLY_FLAGS);
-    const replyEpoch = Atomics.load(ctrl, WORD_REPLY_EPOCH);
-    Atomics.store(ctrl, WORD_STATE, LaneState.IDLE);
+    const replyFlags = atomicsLoad(ctrl, WORD_REPLY_FLAGS);
+    const replyEpoch = atomicsLoad(ctrl, WORD_REPLY_EPOCH);
+    atomicsStore(ctrl, WORD_STATE, LaneState.IDLE);
     return { errno, res, payload, replyFlags, replyEpoch };
   }
 
@@ -1426,12 +1442,12 @@ export class VfsGuestClient {
     this.assertFrameMatch(inc, expectedSeq);
     const len = Math.max(
       0,
-      Math.min(LANE_PAYLOAD_BYTES, Atomics.load(this.view.ctrl, WORD_FRAME_LEN)),
+      Math.min(LANE_PAYLOAD_BYTES, atomicsLoad(this.view.ctrl, WORD_FRAME_LEN)),
     );
     const copy = this.view.payload.slice(0, len);
-    Atomics.store(this.view.ctrl, WORD_GUEST_FRAME_SEQ, expectedSeq);
+    atomicsStore(this.view.ctrl, WORD_GUEST_FRAME_SEQ, expectedSeq);
     // Mutually exclusive CAS so guest ACK can never overwrite a concurrent terminal DONE/OWNER_LOST!
-    const prev = Atomics.compareExchange(
+    const prev = atomicsCompareExchange(
       this.view.ctrl,
       WORD_STATE,
       LaneState.FRAME_TO_GUEST,
@@ -1525,10 +1541,10 @@ export class VfsGuestClient {
     this.assertOwnerLive();
     this.assertFrameMatch(inc, expectedSeq);
     const nextLen = gatherFromIovecs(iovecs, cursor, this.view.payload, LANE_PAYLOAD_BYTES);
-    Atomics.store(this.view.ctrl, WORD_FRAME_LEN, nextLen);
-    Atomics.store(this.view.ctrl, WORD_GUEST_FRAME_SEQ, expectedSeq);
+    atomicsStore(this.view.ctrl, WORD_FRAME_LEN, nextLen);
+    atomicsStore(this.view.ctrl, WORD_GUEST_FRAME_SEQ, expectedSeq);
     // Mutually exclusive CAS so guest input frame can never overwrite concurrent terminal DONE!
-    const prev = Atomics.compareExchange(
+    const prev = atomicsCompareExchange(
       this.view.ctrl,
       WORD_STATE,
       LaneState.FRAME_TO_GUEST,
@@ -1593,7 +1609,7 @@ export class VfsGuestClient {
 
   /** Current owner-published atomic namespace epoch (0 when caching is disabled). */
   get currentNamespaceEpoch(): number {
-    return Atomics.load(this.view.ctrl, WORD_NAMESPACE_EPOCH);
+    return atomicsLoad(this.view.ctrl, WORD_NAMESPACE_EPOCH);
   }
 
   /** Low-level synchronous SAB RPC hook for companion frontends (e.g. WASI FileSystem adapter). */

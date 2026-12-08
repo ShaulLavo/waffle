@@ -209,7 +209,7 @@ export function quotaImports(value: unknown) {
   proof(opens.length === 28, "wrong same-incarnation open count");
   const first = quota(opens[0]!.quota);
   proof(
-    first.consumed === 4 && JSON.stringify(first.lengths) === "[4]",
+    first.consumed === 0 && JSON.stringify(first.lengths) === "[]",
     "wrong actual initial controls",
   );
   let consumed = first.consumed;
@@ -258,7 +258,7 @@ export function quotaImports(value: unknown) {
         exit.phase === "return" &&
         enter.call === exit.call &&
         exit.result === 0 &&
-        quota(enter.quota).consumed === 4 + cycle * openBytes &&
+        quota(enter.quota).consumed === cycle * openBytes &&
         JSON.stringify(enter.quota) === JSON.stringify(exit.quota),
       "normal close refunded quota or wrong close result",
     );
@@ -274,11 +274,11 @@ function ledger(value: unknown, liveCount: number, consumed?: number) {
     live.length === liveCount && live.every((holder) => record(holder.shape).length === allowance),
     "live reservation refunded before physical stop",
   );
-  const expectedDebts = [5505220].concat(consumed === undefined ? [] : [consumed]);
+  const expectedDebts = [5505216].concat(consumed === undefined ? [] : [consumed]);
   const debts = controls
     .filter((holder) => holder.state !== "live")
     .map((holder) => number(record(holder.shape).length));
-  if (liveCount <= 1) expectedDebts.push(5505220);
+  if (liveCount <= 1) expectedDebts.push(5505216);
   proof(
     JSON.stringify(debts) === JSON.stringify(expectedDebts),
     "unused allowance release or retained debt differs",

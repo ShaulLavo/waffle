@@ -1,13 +1,19 @@
 import type { GroupMember, GroupMemberHooks } from "../../group/member.js";
-import { controlLoad, controlStore, controlWait, type ControlCells } from "../../proc/control.js";
+import {
+  controlLoad,
+  controlStore,
+  controlWait,
+  OWNER_DOORBELL_KICK_ARMED,
+  OWNER_DOORBELL_SEQ,
+  type ControlCells,
+} from "../../proc/control.js";
 import {
   atomicsAdd,
-  atomicsCompareExchange,
   atomicsLoad,
   atomicsNotify,
   atomicsWait,
   Int32ArrayConstructor,
-  postPortMessage,
+  postCoalescedPortKick,
 } from "../../proc/intrinsics.ts";
 import { JOB_STOP_ACK_FUTEX, jobStopToken } from "../../proc/signals.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
@@ -36,20 +42,11 @@ export interface JobStopController {
   onFutexWaitExit(): void;
 }
 
-const DOORBELL_SEQ = 0;
-const DOORBELL_KICK_ARMED = 1;
-
 function ringDoorbell(doorbell: Int32Array | undefined, kickPort: MessagePort | undefined): void {
   if (!doorbell) return;
-  atomicsAdd(doorbell, DOORBELL_SEQ, 1);
-  atomicsNotify(doorbell, DOORBELL_SEQ);
-  if (kickPort && atomicsCompareExchange(doorbell, DOORBELL_KICK_ARMED, 1, 0) === 1) {
-    try {
-      postPortMessage(kickPort, 0);
-    } catch {
-      /* Port closed during teardown; owner retirement rescans live lanes. */
-    }
-  }
+  atomicsAdd(doorbell, OWNER_DOORBELL_SEQ, 1);
+  atomicsNotify(doorbell, OWNER_DOORBELL_SEQ);
+  postCoalescedPortKick(doorbell, OWNER_DOORBELL_KICK_ARMED, kickPort);
 }
 
 function ackStopToken(

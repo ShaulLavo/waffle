@@ -186,6 +186,7 @@ function totalChunkLength(chunks: readonly Uint8Array[]): number {
 export class KernelSocketClient {
   readonly park: Int32Array;
   readonly pollNotify: Int32Array;
+  private readonly lanePark: Int32Array;
   private readonly words: Int32Array;
   private readonly payload: Uint8Array;
   private readonly port: MessagePort;
@@ -205,7 +206,8 @@ export class KernelSocketClient {
   constructor(options: KernelSocketClientOptions) {
     const sab = options.connection.lane;
     this.words = new Int32ArrayConstructor(sab, 0, NET_LANE_HEADER_BYTES / 4);
-    this.park = options.park ?? new Int32ArrayConstructor(sab, NET_WORD_PARK * 4, 1);
+    this.lanePark = new Int32ArrayConstructor(sab, NET_WORD_PARK * 4, 1);
+    this.park = options.park ?? this.lanePark;
     this.pollNotify = new Int32ArrayConstructor(sab, NET_WORD_POLL_NOTIFY * 4, 1);
     this.payload = new Uint8ArrayConstructor(sab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
     this.port = options.connection.port;
@@ -611,7 +613,8 @@ export class KernelSocketClient {
       atomicsStore(this.words, NET_WORD_PAYLOAD_LEN, payloadLen);
       atomicsStore(this.words, NET_WORD_STATE, NET_STATE_PENDING);
       this.post({ type: "request", seq });
-      const waited = this.waitReply(seq, interruptible);
+      const waitWord = op === NetOp.POLL_READINESS ? this.lanePark : this.park;
+      const waited = this.waitReply(seq, interruptible, waitWord);
       if (waited.stoppedByJob && waited.reply.kind !== NET_REPLY_DONE) {
         this.parkIfJobStopped?.();
         if (interruptible && this.interruptPending()) return waited.reply;
@@ -673,13 +676,14 @@ export class KernelSocketClient {
   private waitReply(
     seq: number,
     interruptible: boolean,
+    waitWord: Int32Array,
   ): { readonly reply: RawReply; readonly stoppedByJob: boolean } {
     let cancelSent = false;
     let stoppedByJob = false;
     let fatalError: unknown;
     let hasFatal = false;
     for (;;) {
-      const parkSeq = atomicsLoad(this.park, 0);
+      const parkSeq = atomicsLoad(waitWord, 0);
       if (atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE) break;
       const closedErrno = atomicsLoad(this.words, NET_WORD_CLOSED);
       if (closedErrno !== 0) {
@@ -695,7 +699,7 @@ export class KernelSocketClient {
         fatalError = trigger.fatalError;
         if (trigger.doneNow) break;
       }
-      atomicsWait(this.park, 0, parkSeq);
+      atomicsWait(waitWord, 0, parkSeq);
     }
     const reply: RawReply = {
       kind: atomicsLoad(this.words, NET_WORD_REPLY_KIND),

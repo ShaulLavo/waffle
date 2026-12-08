@@ -544,8 +544,8 @@ function runPollOneoffLoop(
       else controlWait(chosenWord, 0, observedState.observed, waitMs);
       continue;
     }
-    // Legacy single-word mode without unified park/directoryWake: bound rescans for advisory signals or mixed sources.
-    if (observedState.mixedSources || state.opts.interruptPending) waitMs = Math.min(waitMs, 10);
+    // Legacy single-word mode without unified park/directoryWake: bound rescans only for mixed/unregistered sources.
+    if (observedState.mixedSources) waitMs = Math.min(waitMs, 10);
     if (observedState.notification) {
       if (state.opts.wait)
         state.opts.wait(observedState.notification, observedState.observed, waitMs);

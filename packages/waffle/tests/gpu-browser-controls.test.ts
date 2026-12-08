@@ -55,11 +55,11 @@ test("compiled guest control accounting includes its one MiB payload arena", () 
       { label: "guest-control", state: "debt", shape: { kind: "fixed-buffer", length } },
     ],
   });
-  expect(() => assertControlAccounting(snapshot(5_505_220))).not.toThrow();
-  expect(() => assertControlAccounting(snapshot(4_456_644))).toThrow(
+  expect(() => assertControlAccounting(snapshot(5_505_216))).not.toThrow();
+  expect(() => assertControlAccounting(snapshot(4_456_640))).toThrow(
     "GPU fixed backing charge missing",
   );
-  expect(() => assertControlAccounting(snapshot(5_505_219))).toThrow(
+  expect(() => assertControlAccounting(snapshot(5_505_215))).toThrow(
     "GPU fixed backing charge missing",
   );
 });

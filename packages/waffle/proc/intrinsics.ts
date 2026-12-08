@@ -40,6 +40,7 @@ export {
 export {
   MessageChannelConstructor,
   cloneStructured,
+  postCoalescedPortKick,
   postPortMessage,
   closePort,
   atomicsOr,

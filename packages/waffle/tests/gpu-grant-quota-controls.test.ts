@@ -4,7 +4,7 @@ import { quotaImports, validateGrantQuotaResult } from "./gpu-grant-quota-browse
 
 const limit = 67108864,
   unit = 5505216,
-  consumed = 66062724;
+  consumed = 66062720;
 function audit() {
   return {
     canaries: Array.from({ length: 33 }, (_, index) => `canary-${index}`),
@@ -12,7 +12,7 @@ function audit() {
   };
 }
 function guest() {
-  let lengths = [4],
+  let lengths: number[] = [],
     call = 0;
   const state = () => ({
     limit,
@@ -59,9 +59,9 @@ function ledger(live: number, victim = false, peer = false) {
   return {
     platform: { kind: "bounded" },
     holders: Array.from({ length: live }, () => holder("live", limit)).concat(
-      [holder("debt", 5505220)],
+      [holder("debt", 5505216)],
       victim ? [holder("debt", consumed)] : [],
-      peer ? [holder("debt", 5505220)] : [],
+      peer ? [holder("debt", 5505216)] : [],
     ),
   };
 }
@@ -251,7 +251,7 @@ function rejects(change: (value: Result) => void, reason: RegExp) {
 
 test("same-incarnation accounting preserves partial allocations on both refusals", () => {
   expect(quotaImports(guest())).toBe(consumed);
-  expect(consumed).toBe(4 + 12 * unit + 128);
+  expect(consumed).toBe(12 * unit + 128);
 });
 test("complete same-grant proof remains functional rather than hardware qualification", () => {
   expect(validateGrantQuotaResult(result())).toMatchObject({
@@ -298,7 +298,7 @@ test("full live reservation and conservative retirement debt cannot be refunded 
     value.stop.snapshot.holders.at(-1)!.shape.length = limit;
   }, /unused allowance release/);
   rejects((value) => {
-    value.phases[6]!.accounting.holders.find((holder) => holder.shape.length === 5505220)!.state =
+    value.phases[6]!.accounting.holders.find((holder) => holder.shape.length === 5505216)!.state =
       "released";
   }, /invalid retired ledger/);
   rejects((value) => {

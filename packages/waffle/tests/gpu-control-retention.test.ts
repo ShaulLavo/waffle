@@ -172,11 +172,11 @@ test("real bounded graphics ledger preserves exact active-grant and consumed-deb
     root = controlTicket(runtime, 1);
   const seed = controlTicket(runtime, 2);
   seed.retainControlsForGraphics();
-  const stopped = allocateControls(seed, 5_505_220);
+  const stopped = allocateControls(seed, 5_505_216);
   stopped.stopped();
   const peer = controlTicket(runtime, 3);
   peer.retainControlsForGraphics();
-  const running = allocateControls(peer, 5_505_220);
+  const running = allocateControls(peer, 5_505_216);
   const controls = () =>
     runtime
       .snapshot()
@@ -185,14 +185,14 @@ test("real bounded graphics ledger preserves exact active-grant and consumed-deb
   try {
     expect(controls()).toEqual([
       { state: "live", declaredBytes: 67_108_864 },
-      { state: "debt", declaredBytes: 5_505_220 },
+      { state: "debt", declaredBytes: 5_505_216 },
       { state: "live", declaredBytes: 67_108_864 },
     ]);
     running.stopped();
     expect(controls()).toEqual([
       { state: "live", declaredBytes: 67_108_864 },
-      { state: "debt", declaredBytes: 5_505_220 },
-      { state: "debt", declaredBytes: 5_505_220 },
+      { state: "debt", declaredBytes: 5_505_216 },
+      { state: "debt", declaredBytes: 5_505_216 },
     ]);
   } finally {
     running.stopped();

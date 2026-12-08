@@ -6,6 +6,26 @@ import { ExecutableRegistry } from "../proc/registry.ts";
 import { ProcessSupervisor } from "../proc/supervisor.ts";
 import { decodeOwnerRequest } from "../proc/owner/request-codec.ts";
 import type * as Intrinsics from "../proc/intrinsics.ts";
+import { VfsGuestClient } from "../vfs/transport/guest-client.ts";
+import {
+  LANE_TOTAL_BYTES,
+  LaneState,
+  WORD_ATTACH_GENERATION,
+  WORD_ERRNO,
+  WORD_FRAME_LEN,
+  WORD_KICK_ARMED,
+  WORD_OWNER_EPOCH,
+  WORD_REPLY_INCARNATION,
+  WORD_REPLY_KICK_ARMED,
+  WORD_REQUEST_INCARNATION,
+  WORD_RES_HI,
+  WORD_RES_LO,
+  WORD_STATE,
+  WORD_TARGET_GENERATION,
+  WORD_WAIT_SEQ,
+  wakeLaneWaiters,
+  wakeWatchWaiters,
+} from "../vfs/transport/lane-layout.ts";
 import {
   enforcedModules,
   payloadExceptions,
@@ -808,5 +828,94 @@ test("page-side process validation accepts cross-realm shared signal words and w
     expect(() => supervisor.registerJobWake(pid, record.job, foreignUint8)).toThrow(TypeError);
   } finally {
     supervisor.dispose();
+  }
+});
+
+test("VFS park, doorbell kick, and async reply wait paths bypass live Atomics and Promise.prototype.then", () => {
+  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+  const ctrl = new Int32Array(sab);
+  const park = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.store(ctrl, WORD_OWNER_EPOCH, 1);
+  Atomics.store(ctrl, WORD_TARGET_GENERATION, 1);
+  Atomics.store(ctrl, WORD_ATTACH_GENERATION, 1);
+  Atomics.store(ctrl, WORD_KICK_ARMED, 1);
+  const ch = new MessageChannel();
+  const client = new VfsGuestClient({
+    laneId: 77,
+    sab,
+    doorbellPort: ch.port2,
+    ownerEpoch: 1,
+    caller: { uid: 1000, gid: 1000, groups: [], pid: 77, umask: 0o022 },
+    park,
+    replyRecheckMs: null,
+  });
+
+  const savedLoad = Atomics.load;
+  const savedStore = Atomics.store;
+  const savedAdd = Atomics.add;
+  const savedNotify = Atomics.notify;
+  const savedWait = Atomics.wait;
+  const savedCas = Atomics.compareExchange;
+  const savedPost = MessagePort.prototype.postMessage;
+  const savedThen = Promise.prototype.then;
+  let observed = 0;
+  const poison = () => {
+    observed++;
+    throw new Error("live intrinsic observed");
+  };
+  try {
+    (Atomics as unknown as Record<string, unknown>).load = poison;
+    (Atomics as unknown as Record<string, unknown>).store = poison;
+    (Atomics as unknown as Record<string, unknown>).add = poison;
+    (Atomics as unknown as Record<string, unknown>).notify = poison;
+    (Atomics as unknown as Record<string, unknown>).wait = poison;
+    (Atomics as unknown as Record<string, unknown>).compareExchange = poison;
+    MessagePort.prototype.postMessage =
+      poison as unknown as typeof MessagePort.prototype.postMessage;
+    Reflect.set(Promise.prototype, "then", poison);
+
+    // 1. wakeLaneWaiters + wakeWatchWaiters with armed reply kick.
+    savedStore(ctrl, WORD_REPLY_KICK_ARMED, 1);
+    wakeLaneWaiters(ctrl, park, ch.port1);
+    wakeWatchWaiters(ctrl, park);
+
+    // 2. VfsGuestClient sync wait + cancel + ringDoorbell over park word (commit on cancel callback).
+    savedStore(ctrl, WORD_KICK_ARMED, 1);
+    client.flockSync(3, "exclusive", true, {
+      isJobStopped: () => {
+        const inc = savedLoad(ctrl, WORD_REQUEST_INCARNATION);
+        savedStore(ctrl, WORD_REPLY_INCARNATION, inc);
+        savedStore(ctrl, WORD_ERRNO, 0);
+        savedStore(ctrl, WORD_RES_LO, 0);
+        savedStore(ctrl, WORD_RES_HI, 0);
+        savedStore(ctrl, WORD_FRAME_LEN, 0);
+        savedStore(ctrl, WORD_STATE, LaneState.DONE);
+        savedAdd(park, 0, 1);
+        return false;
+      },
+    });
+
+    // 3. VfsGuestClient async reply wait arming waitAsync + afterNativePromise without touching Promise.prototype.then.
+    const seqBefore = savedLoad(ctrl, WORD_WAIT_SEQ);
+    const waitMethod = Reflect.get(client, "waitForSeqChangeAsync") as (
+      seq: number,
+    ) => Promise<void>;
+    void waitMethod.call(client, seqBefore);
+    savedStore(ctrl, WORD_REPLY_KICK_ARMED, 0);
+    client.notifyOwnerLost();
+
+    expect(observed).toBe(0);
+  } finally {
+    (Atomics as unknown as Record<string, unknown>).load = savedLoad;
+    (Atomics as unknown as Record<string, unknown>).store = savedStore;
+    (Atomics as unknown as Record<string, unknown>).add = savedAdd;
+    (Atomics as unknown as Record<string, unknown>).notify = savedNotify;
+    (Atomics as unknown as Record<string, unknown>).wait = savedWait;
+    (Atomics as unknown as Record<string, unknown>).compareExchange = savedCas;
+    MessagePort.prototype.postMessage = savedPost;
+    Reflect.set(Promise.prototype, "then", savedThen);
+    client.close();
+    ch.port1.close();
+    ch.port2.close();
   }
 });

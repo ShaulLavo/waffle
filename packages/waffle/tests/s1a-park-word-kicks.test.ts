@@ -7,8 +7,15 @@ import {
   declareSharedMemoryPlatform,
   SharedMemoryAdmissionError,
   SharedMemoryLedger,
+  type RuntimeReservations,
 } from "../memory/reservations.js";
-import { ThreadParkHold, ThreadParkManager } from "../browser/process-broker/thread-park.js";
+import type { RuntimeWorkerRequest } from "../browser/worker.js";
+import type { SharedLinkPlan } from "../link/index.js";
+import {
+  subscribeVfsRuntimeHooks,
+  ThreadParkHold,
+  ThreadParkManager,
+} from "../browser/process-broker/thread-park.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import {
   KernelSocketEndpoint,
@@ -18,9 +25,19 @@ import {
   NetType,
 } from "../browser/net/endpoints.js";
 import { NetNamespace } from "../browser/net/namespace.js";
+import {
+  encodeWireSockAddr,
+  NET_DOMAIN_INET4,
+  NET_LANE_HEADER_BYTES,
+  NET_PROTO_TCP,
+  NET_TYPE_STREAM,
+  NET_WORD_CLOSED,
+} from "../browser/net/socket-lane-layout.js";
 import { ProcessABI } from "../proc/abi.js";
+import { PollKind } from "../proc/abi-poll.js";
 import { controlLoad, controlStore } from "../proc/control.js";
-import { PipePublicationRegistry } from "../proc/pipes.js";
+import { attachPipeEndpoint, PipeController, PipePublicationRegistry } from "../proc/pipes.js";
+import { createRuntime } from "../runtime.js";
 import { OwnerDoorbell } from "../proc/owner/doorbell.js";
 import { KernelLaneLost, LaneKernel } from "../proc/owner/kernel-lane.js";
 import {
@@ -31,13 +48,18 @@ import {
   OwnerLaneView,
   OwnerRequestLane,
 } from "../proc/owner/lane.js";
+import { encodeOwnerSignalDisposition } from "../proc/owner/request-codec.js";
+import { ProcessOwnerService } from "../proc/owner/service.js";
 import { SequenceWait } from "../proc/owner/wake.js";
 import { setSignalDisposition, SignalDisposition, SIGNAL_PENDING } from "../proc/signals.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { Signal } from "../proc/types.js";
+import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
+import { TtyController } from "../proc/tty/controller.js";
+import { allocateTtyTable } from "../proc/tty/table.js";
 import { VfsEngine } from "../vfs/engine.js";
+import { Errno } from "../vfs/errno.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
@@ -45,6 +67,7 @@ import {
   LANE_TOTAL_BYTES,
   LaneState,
   VfsOwnerLostError,
+  WORD_ATTACH_GENERATION,
   WORD_ERRNO,
   WORD_FRAME_LEN,
   WORD_KICK_ARMED,
@@ -55,17 +78,21 @@ import {
   WORD_RES_HI,
   WORD_RES_LO,
   WORD_STATE,
-  WORD_WATCH_CELLS_BASE,
-  WORD_WATCH_KICK_ARMED,
+  WORD_TARGET_GENERATION,
+  WORD_WAIT_SEQ,
 } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { encodeBytePath } from "../vfs/bytes.js";
-import { VfsRuntimeClient, wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { NetConnectError, type NetOutboundStream } from "../browser/net/outbound.js";
+import { groupLinkProgram } from "./fixtures/group-link-program.js";
+import { createNetHarness } from "./fixtures/n1-socket-harness.js";
+import { compileWat } from "./fixtures/stop-runtime.js";
 import { guestModule } from "./fixtures/publication-wasm.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
+const ignoreError = () => {};
 
 afterEach(async () => {
   for (const step of cleanups.splice(0).reverse()) await step();
@@ -101,6 +128,120 @@ function makeBoundedReservations(budgetBytes: number) {
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
   });
   return new SharedMemoryLedger(platform).openRuntime(platform);
+}
+
+function makeReceiptLedger(budgetBytes: number) {
+  const receipts: (() => void)[] = [];
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(budgetBytes),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const ledger = new SharedMemoryLedger(platform, undefined, (receive) => ({
+    register(_target: object, id: number) {
+      receipts.push(() => receive(id));
+    },
+    unregister() {
+      return true;
+    },
+  }));
+  return {
+    ledger,
+    reservations: ledger.openRuntime(platform),
+    fireReceipts: () => {
+      for (const fire of receipts.splice(0)) fire();
+    },
+  };
+}
+
+function makeFakeOwnerFixture(reservations: RuntimeReservations, workerFactory: () => Worker) {
+  const host = new ProcessOwnerHost({
+    worker: workerFactory,
+    allocate: (len) => reservations.buffer("control", { kind: "fixed-buffer", length: bytes(len) }),
+    allocateGrowable: (initial, maximum) =>
+      reservations.buffer("control", {
+        kind: "growable-buffer",
+        initial,
+        maximum: bytes(maximum),
+      }),
+    release: (buf) => reservations.release("control", buf),
+    attachPipe: () => {
+      throw new Error("unused");
+    },
+    rootLive: () => true,
+    launch: () => {},
+    fault: () => {},
+    report: () => {},
+  });
+  const transport = createWorkerProcessTransport({ capacity: 4 });
+  const registry = new PipePublicationRegistry({
+    wake: workerProcessState(transport).wake,
+    processCapacity: 4,
+    cellsPerProcess: 2,
+    maxCells: 8,
+  });
+  const fakeIdentity = {
+    owner: 1,
+    laneId: 1,
+    pid: 1,
+    ownerEpoch: 1,
+    sab: new SharedArrayBuffer(LANE_TOTAL_BYTES),
+    slotTable: new SharedArrayBuffer(81920),
+    ownerStates: new SharedArrayBuffer(4),
+    sections: new SharedArrayBuffer(4),
+    revocations: [new SharedArrayBuffer(4)],
+    allocator: new SharedArrayBuffer(4),
+    caller: { uid: 1000, gid: 1000, groups: [], pid: 1, umask: 0o022 },
+  };
+  transport.data = { pipeRegistry: registry.handle() };
+  const rootKey = host.registerRoot(transport, fakeIdentity);
+  return { host, transport, fakeIdentity, rootKey };
+}
+
+function makeSpawnStopFixture(
+  executable: string,
+  hooks: {
+    readonly isJobStopped: () => boolean;
+    readonly parkIfStopped: () => void;
+    readonly waitFatal: () => void;
+    readonly requestSpawn: () => { poll: () => number | undefined; cancel: () => boolean };
+  },
+) {
+  const transport = createWorkerProcessTransport({ capacity: 8 });
+  const state = workerProcessState(transport);
+  const park = new Int32Array(new SharedArrayBuffer(4));
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const spawnJson = JSON.stringify({
+    executable,
+    argv: [executable],
+    env: {},
+    cwd: "/",
+    job: -1,
+    fds: [],
+  });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode(spawnJson), 256);
+  const abi = new ProcessABI({
+    memory: () => memory,
+    descriptors: new DescriptorTable(),
+    fs: {} as never,
+    pid: transport.pid,
+    processIdentity: state.processIdentity,
+    signals: state.signals,
+    wake: state.wake,
+    park,
+    isJobStopped: hooks.isJobStopped,
+    parkIfStopped: hooks.parkIfStopped,
+    waitFatal: hooks.waitFatal,
+    service: {
+      pid: transport.pid,
+      wake: state.wake,
+      spawn: () => {
+        throw new Error("unused");
+      },
+      requestSpawn: hooks.requestSpawn,
+    } as never,
+  });
+  return { abi, length: spawnJson.length };
 }
 
 describe("S1a: Coalesced KICK_ARMED kicks & producer-stop rescan (backstops disabled)", () => {
@@ -140,10 +281,18 @@ describe("S1a: Coalesced KICK_ARMED kicks & producer-stop rescan (backstops disa
     expect(doorbell.stats.backstopFinds).toBe(0);
   });
 
-  test("abrupt kick-producer stop after clearing KICK_ARMED does not strand a second live lane once retired", async () => {
+  test("abrupt kick-producer stop after clearing KICK_ARMED unsticks a second live lane via ProcessOwnerService retire-image", async () => {
     dropSequenceWaits();
     const doorbellSab = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
     const doorbellView = new Int32Array(doorbellSab);
+    const transport = createWorkerProcessTransport({ capacity: 8 });
+    const state = workerProcessState(transport);
+    const registry = new PipePublicationRegistry({
+      wake: state.wake,
+      processCapacity: 8,
+      cellsPerProcess: 2,
+      maxCells: 16,
+    });
     const areaA = allocateOwnerRequestArea();
     const areaB = allocateOwnerRequestArea();
     const chA = new MessageChannel();
@@ -155,45 +304,85 @@ describe("S1a: Coalesced KICK_ARMED kicks & producer-stop rescan (backstops disa
       chB.port2.close();
     });
 
-    const servedKeys: number[] = [];
-    const doorbell = new OwnerDoorbell(
-      doorbellSab,
-      (key, req) => {
-        servedKeys.push(key);
-        const lane = key === 1 ? new OwnerLaneView(areaA) : new OwnerLaneView(areaB);
-        lane.complete(req.id, key * 10);
+    const retiredKeys: number[] = [];
+    const service = new ProcessOwnerService(
+      {
+        postMessage(message) {
+          if (message.type === "image-settled") retiredKeys.push(message.key);
+        },
       },
-      null, // backstop disabled
+      undefined,
+      undefined,
+      undefined,
+      null, // backstop tick disabled
     );
-    cleanups.push(() => doorbell.stop());
+    cleanups.push(() => service.stop());
 
-    doorbell.add(1, new OwnerLaneView(areaA), chA.port1);
-    doorbell.add(2, new OwnerLaneView(areaB), chB.port1);
+    service.handle({ type: "doorbell", doorbell: doorbellSab });
+    service.handle({
+      type: "root",
+      key: 1,
+      directory: transport.directory,
+      identity: transport.identity,
+      pipeRegistry: registry.handle(),
+      vfsAllocator: new SharedArrayBuffer(4),
+    });
+    const caller = { uid: 1000, gid: 1000, groups: [], pid: 1, umask: 0o022 };
+    service.handle({
+      type: "image",
+      key: 11,
+      root: 1,
+      directory: transport.directory,
+      slot: transport.slot,
+      pid: transport.pid,
+      generation: transport.generation,
+      vfsPid: 1,
+      caller,
+      lane: areaA.lane,
+      body: areaA.body,
+      kickPort: chA.port1,
+    });
+    service.handle({
+      type: "image",
+      key: 12,
+      root: 1,
+      directory: transport.directory,
+      slot: transport.slot,
+      pid: transport.pid,
+      generation: transport.generation,
+      vfsPid: 1,
+      caller,
+      lane: areaB.lane,
+      body: areaB.body,
+      kickPort: chB.port1,
+    });
+
     await waitUntil(
       () => Atomics.load(doorbellView, OWNER_DOORBELL_KICK_ARMED) === 1,
-      "kick armed",
+      "kick armed by ProcessOwnerService",
     );
 
     // Producer A wins CAS(KICK_ARMED: 1 -> 0) and is terminated BEFORE posting its kick.
     expect(Atomics.compareExchange(doorbellView, OWNER_DOORBELL_KICK_ARMED, 1, 0)).toBe(1);
     Atomics.add(doorbellView, OWNER_DOORBELL_SEQ, 1);
 
-    // Producer B publishes while KICK_ARMED === 0 (no kick posted) and waitAsync is dropped.
+    // Producer B publishes a real SIGNAL_DISPOSITION request while KICK_ARMED === 0 and waitAsync is dropped.
     const guestB = new OwnerRequestLane(areaB, doorbellSab, chB.port2);
-    const idB = guestB.publish(new Uint8Array([9]));
+    const idB = guestB.publish(
+      encodeOwnerSignalDisposition(Signal.SIGUSR1, SignalDisposition.IGNORE),
+    );
 
     await Bun.sleep(15);
     expect(guestB.result(idB)).toBeUndefined();
 
-    // Producer A retires -> delete + rescan unsticks Producer B without any backstop timer.
-    doorbell.delete(1);
-    doorbell.rescan();
+    // Production retire-image message for Producer A must rescan live lanes and serve Producer B.
+    service.handle({ type: "retire-image", key: 11 });
     await waitUntil(
-      () => guestB.result(idB) === 20,
-      "lane B served after producer A retirement rescan",
+      () => guestB.result(idB) === 0,
+      "lane B served after production retire-image rescan",
     );
-    expect(servedKeys).toEqual([2]);
-    expect(doorbell.stats.backstopFinds).toBe(0);
+    await waitUntil(() => retiredKeys.includes(11), "image 11 settled");
+    expect(retiredKeys).toContain(11);
   });
 });
 
@@ -298,90 +487,371 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     expect(served).toEqual([77]);
   });
 
-  test("Page-side VFS owner loss wakes parked async guest and parked authority LaneKernel immediately without backstops", async () => {
+  test("Page-side VFS owner loss routes through SharedFilesystem -> subscribeVfsRuntimeHooks to wake directory.wake, parked async guest, and authority LaneKernel", async () => {
     dropSequenceWaits();
-    const sabGuest = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-    const ctrlGuest = new Int32Array(sabGuest);
-    Atomics.store(ctrlGuest, WORD_OWNER_EPOCH, 1);
-    const chGuest = new MessageChannel();
-    cleanups.push(() => {
-      chGuest.port1.close();
-      chGuest.port2.close();
-    });
-
-    const guest = new VfsGuestClient({
-      laneId: 21,
-      sab: sabGuest,
-      doorbellPort: chGuest.port2,
-      ownerEpoch: 1,
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 21, umask: 0o022 },
-      replyRecheckMs: null,
-    });
-    cleanups.push(() => guest.close());
-
-    const pendingGuest = guest.stat(encodeBytePath("/never"));
-    await waitUntil(
-      () => Atomics.load(ctrlGuest, WORD_REPLY_KICK_ARMED) === 1,
-      "guest async reply parked",
-    );
-    wakeVfsLaneLost({ sab: sabGuest });
-    guest.notifyOwnerLost();
-    await expect(pendingGuest).rejects.toBeInstanceOf(VfsOwnerLostError);
-
-    // Authority LaneKernel parked with tick=null wakes immediately on notifyOwnerLost().
-    const sabAuth = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-    const ctrlAuth = new Int32Array(sabAuth);
-    Atomics.store(ctrlAuth, WORD_OWNER_EPOCH, 1);
-    const chAuth = new MessageChannel();
-    cleanups.push(() => {
-      chAuth.port1.close();
-      chAuth.port2.close();
-    });
-    const auth = new LaneKernel(sabAuth, 1, undefined, null, chAuth.port2);
-    cleanups.push(() => auth.stopped());
-    const pendingAuth = auth.spawnFds(1, 2, [0]);
-    await waitUntil(
-      () => Atomics.load(ctrlAuth, WORD_REPLY_KICK_ARMED) === 1,
-      "authority reply parked",
-    );
-    wakeVfsLaneLost({ sab: sabAuth });
-    auth.notifyOwnerLost();
-    await expect(pendingAuth).rejects.toBeInstanceOf(KernelLaneLost);
-  });
-
-  test("mixed VFS-watch wake routes WORD_WATCH_KICK_ARMED -> watch-wake -> SharedFilesystem.onWatchWake", async () => {
     const fs = new SharedFilesystem({ storage: "memory" });
-    cleanups.push(() => fs.dispose());
+    cleanups.push(() => fs.dispose().catch(ignoreError));
     await fs.ready();
-    await fs.mkdirp("/watched");
+
+    const transport = createWorkerProcessTransport({ capacity: 4 });
+    const rootWake = workerProcessState(transport).wake;
+    const wakeBefore = Atomics.load(rootWake, 0);
 
     const identity = fs.createIdentity();
     const conn = fs.connect(identity);
     cleanups.push(() => conn.port.close());
-
-    const wokenLanes: number[] = [];
-    const stopWatch = fs.onWatchWake((laneId) => {
-      wokenLanes.push(laneId);
+    const guest = new VfsGuestClient({
+      laneId: conn.laneId,
+      sab: conn.sab,
+      doorbellPort: conn.port,
+      ownerEpoch: conn.ownerEpoch,
+      caller: conn.caller,
+      attachGeneration: conn.attachGeneration,
+      replyRecheckMs: null,
     });
-    cleanups.push(stopWatch);
+    cleanups.push(() => guest.close());
+    // Ensure attach settled before parking on a silent lane.
+    await guest.stat(encodeBytePath("/"));
 
-    const ctrl = new Int32Array(identity.sab, 0, 64);
-    const watchSeqIndex = WORD_WATCH_CELLS_BASE + 3;
-    const watchBefore = Atomics.load(ctrl, watchSeqIndex);
-    const client = new VfsRuntimeClient(conn);
-    cleanups.push(() => client.dispose());
-    const dirHandle = client.preopen("/watched");
-    const watchId = client.watches!.open(dirHandle, false, 0);
-    expect(watchId).toBeGreaterThan(0);
+    const authLane = fs.openSpawnLane(() => {});
+    cleanups.push(() => authLane.port.close());
+    const auth = new LaneKernel(authLane.sab, authLane.ownerEpoch, undefined, null, authLane.port);
+    cleanups.push(() => auth.stopped());
 
-    const disarm = client.watches!.armWatchKick!();
-    cleanups.push(disarm);
-    expect(Atomics.load(ctrl, WORD_WATCH_KICK_ARMED)).toBe(1);
-    await fs.writeFile("/watched/a.txt", new Uint8Array([65]));
+    const stopHooks = subscribeVfsRuntimeHooks(
+      fs,
+      () => transport,
+      () => [transport],
+      () => {
+        guest.notifyOwnerLost();
+        auth.notifyOwnerLost();
+      },
+    );
+    cleanups.push(stopHooks);
 
-    await waitUntil(() => wokenLanes.includes(conn.laneId), "watch-wake delivered to page");
-    expect(Atomics.load(ctrl, watchSeqIndex)).toBeGreaterThan(watchBefore);
-    expect(Atomics.load(ctrl, WORD_WATCH_KICK_ARMED)).toBe(0);
+    // Silence kernel responses by clearing WORD_KICK_ARMED and intercepting failOwner after requests park.
+    const ctrlGuest = new Int32Array(conn.sab);
+    const ctrlAuth = new Int32Array(authLane.sab);
+    // Park both clients against a non-responsive kernel by terminating the kernel worker silently.
+    const worker = Reflect.get(fs, "kernelWorker") as Worker;
+    worker.terminate();
+    const pendingGuest = guest.stat(encodeBytePath("/after-crash"));
+    const pendingAuth = auth.spawnFds(1, 2, [0]);
+    await waitUntil(
+      () =>
+        Atomics.load(ctrlGuest, WORD_REPLY_KICK_ARMED) === 1 &&
+        Atomics.load(ctrlAuth, WORD_REPLY_KICK_ARMED) === 1,
+      "both guest and authority clients parked",
+    );
+
+    const failOwner = Reflect.get(fs, "failOwner") as (error: Error) => void;
+    failOwner.call(fs, new VfsOwnerLostError("injected kernel crash"));
+
+    await expect(pendingGuest).rejects.toBeInstanceOf(VfsOwnerLostError);
+    await expect(pendingAuth).rejects.toBeInstanceOf(KernelLaneLost);
+    expect(Atomics.load(rootWake, 0)).toBeGreaterThan(wakeBefore);
+  });
+
+  test("primary VFS attach refusal wakes parked threadPark before releasing park registration", async () => {
+    const fs = new SharedFilesystem({ storage: "memory" });
+    cleanups.push(() => fs.dispose());
+    await fs.ready();
+
+    const reservations = makeBoundedReservations(1024);
+    const hold = new ThreadParkHold(reservations, 42, false);
+    const parkBefore = Atomics.load(hold.view, 0);
+
+    const host = Reflect.get(fs, "host") as {
+      attachGuestLane: (...args: unknown[]) => Promise<void>;
+    };
+    const origAttach = host.attachGuestLane.bind(host);
+    host.attachGuestLane = () => Promise.reject(new Error("attach refused"));
+    cleanups.push(() => {
+      host.attachGuestLane = origAttach;
+    });
+
+    const identity = fs.createIdentity();
+    const conn = fs.connect(identity, null, undefined, hold.vfsHold());
+    cleanups.push(() => conn.port.close());
+
+    await waitUntil(() => hold.isReleased, "park hold released after attach refusal");
+    expect(Atomics.load(hold.view, 0)).toBeGreaterThan(parkBefore);
+    expect(Atomics.load(new Int32Array(identity.sab), WORD_OWNER_EPOCH)).toBe(0);
+  });
+
+  test("cancelled async attach settles sequence waiter before releasing lane and never disarms a newer reply waiter", async () => {
+    const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+    const ctrl = new Int32Array(sab);
+    Atomics.store(ctrl, WORD_OWNER_EPOCH, 1);
+    Atomics.store(ctrl, WORD_TARGET_GENERATION, 1);
+    Atomics.store(ctrl, WORD_ATTACH_GENERATION, 0);
+    const ch = new MessageChannel();
+    cleanups.push(() => {
+      ch.port1.close();
+      ch.port2.close();
+    });
+
+    const client = new VfsGuestClient({
+      laneId: 22,
+      sab,
+      doorbellPort: ch.port2,
+      ownerEpoch: 1,
+      caller: { uid: 1000, gid: 1000, groups: [], pid: 22, umask: 0o022 },
+      attachGeneration: 1,
+      replyRecheckMs: null,
+    });
+    cleanups.push(() => client.close());
+
+    // Call 1 parks awaiting attach generation 1.
+    const first = client.stat(encodeBytePath("/a"));
+    await waitUntil(
+      () => Atomics.load(ctrl, WORD_REPLY_KICK_ARMED) === 1,
+      "first attach wait armed",
+    );
+
+    // Cancel call 1 -> attach waiter settles and clears WORD_REPLY_KICK_ARMED before lane release.
+    client.requestCancel();
+    await expect(first).rejects.toMatchObject({ errno: Errno.EINTR });
+    expect(Atomics.load(ctrl, WORD_REPLY_KICK_ARMED)).toBe(0);
+
+    // Attach succeeds; start call 2 which arms a fresh reply waiter with backstops disabled.
+    Atomics.store(ctrl, WORD_ATTACH_GENERATION, 1);
+    const second = client.getcwd();
+    await waitUntil(
+      () => Atomics.load(ctrl, WORD_REPLY_KICK_ARMED) === 1,
+      "second reply wait armed",
+    );
+
+    // Stale notification on WORD_WAIT_SEQ (without advancing seq) must NOT disarm call 2.
+    Atomics.notify(ctrl, WORD_WAIT_SEQ);
+    await Bun.sleep(10);
+    expect(Atomics.load(ctrl, WORD_REPLY_KICK_ARMED)).toBe(1);
+
+    // Deliver call 2 reply solely via coalesced reply kick (replyRecheckMs === null).
+    const inc = Atomics.load(ctrl, WORD_REQUEST_INCARNATION);
+    const payload = new Uint8Array(sab, 4096, 1);
+    payload[0] = 47; // "/"
+    Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
+    Atomics.store(ctrl, WORD_ERRNO, 0);
+    Atomics.store(ctrl, WORD_RES_LO, 1);
+    Atomics.store(ctrl, WORD_RES_HI, 0);
+    Atomics.store(ctrl, WORD_FRAME_LEN, 1);
+    Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
+    Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
+    expect(Atomics.compareExchange(ctrl, WORD_REPLY_KICK_ARMED, 1, 0)).toBe(1);
+    ch.port1.postMessage(0);
+
+    const cwd = await second;
+    expect(new TextDecoder().decode(cwd)).toBe("/");
+  });
+
+  test("mixed VFS-watch runtime_proc.poll arms WORD_WATCH_KICK_ARMED and wakes directory.wake via subscribeVfsRuntimeHooks", async () => {
+    const harness = await createNetHarness();
+    cleanups.push(() => harness.dispose());
+    await harness.fs.mkdirp("/watched");
+
+    const transport = createWorkerProcessTransport({ capacity: 4 });
+    const stopHooks = subscribeVfsRuntimeHooks(
+      harness.fs,
+      () => transport,
+      () => [transport],
+      () => {},
+    );
+    cleanups.push(stopHooks);
+
+    const parkSab = new SharedArrayBuffer(4);
+    const worker = await harness.spawnWorker({ parkSab });
+    const readySab = new SharedArrayBuffer(4);
+    const readyCell = new Int32Array(readySab);
+    const dirWake = workerProcessState(transport).wake;
+    const pollCall = worker.call<{
+      count: number;
+      userdata: number;
+      armedDuringWait: boolean;
+      waitResult: string;
+      watchSeqAfter: number;
+      watchSeqBefore: number;
+      kickArmedAfter: number;
+    }>({
+      op: "mixedWatchPoll",
+      dirPath: "/watched",
+      directoryWake: dirWake.buffer as SharedArrayBuffer,
+      directoryWakeByteOffset: dirWake.byteOffset,
+      laneSab: worker.identity.sab,
+      readySab,
+      timeoutMs: 5_000,
+    });
+
+    await waitUntil(() => Atomics.load(readyCell, 0) === 1, "mixed watch poll entered wait");
+    await harness.fs.writeFile("/watched/a.txt", new Uint8Array([65]));
+
+    const res = await pollCall;
+    expect(res.count).toBe(1);
+    expect(res.userdata).toBe(111);
+    expect(res.armedDuringWait).toBe(true);
+    expect(res.waitResult).toBe("ok");
+    expect(res.watchSeqAfter).toBeGreaterThan(res.watchSeqBefore);
+    expect(res.kickArmedAfter).toBe(0);
+  });
+});
+
+describe("S1a: Idle socket polls park cleanly on threadPark and socket detach wakes externalPollWake", () => {
+  test("idle socket parks without spinning on BOTH Wasi.poll_oneoff and runtime_proc.poll, then wakes on peer data", async () => {
+    const harness = await createNetHarness();
+    cleanups.push(() => harness.dispose());
+
+    const parkSab = new SharedArrayBuffer(4);
+    const waitStatsSab = new SharedArrayBuffer(16);
+    const waitStats = new Int32Array(waitStatsSab);
+    const workerA = await harness.spawnWorker({ parkSab, waitStats: waitStatsSab });
+    const workerB = await harness.spawnWorker();
+
+    // Establish a real loopback TCP connection between workerA (server) and workerB (peer).
+    const listenSock = await workerA.call<{ errno: number; fd: number }>({
+      op: "socket",
+      domain: NET_DOMAIN_INET4,
+      type: NET_TYPE_STREAM,
+      protocol: NET_PROTO_TCP,
+    });
+    expect(listenSock.errno).toBe(0);
+    const bindAddr = encodeWireSockAddr({ domain: 1, address: "127.0.0.1", port: 0 })!;
+    expect(
+      (await workerA.call<{ errno: number }>({ op: "bind", fd: listenSock.fd, addr: bindAddr }))
+        .errno,
+    ).toBe(0);
+    expect(
+      (await workerA.call<{ errno: number }>({ op: "listen", fd: listenSock.fd, backlog: 4 }))
+        .errno,
+    ).toBe(0);
+    const bound = await workerA.call<{ errno: number; addr: Uint8Array }>({
+      op: "getsockname",
+      fd: listenSock.fd,
+      bufLen: 64,
+    });
+    expect(bound.errno).toBe(0);
+
+    const peerSock = await workerB.call<{ errno: number; fd: number }>({
+      op: "socket",
+      domain: NET_DOMAIN_INET4,
+      type: NET_TYPE_STREAM,
+      protocol: NET_PROTO_TCP,
+    });
+    expect(peerSock.errno).toBe(0);
+    expect(
+      (await workerB.call<{ errno: number }>({ op: "connect", fd: peerSock.fd, addr: bound.addr }))
+        .errno,
+    ).toBe(0);
+    const accepted = await workerA.call<{ errno: number; fd: number }>({
+      op: "accept4",
+      fd: listenSock.fd,
+      flags: 0,
+    });
+    expect(accepted.errno).toBe(0);
+    const fd0 = accepted.fd;
+    const fd1 = peerSock.fd;
+
+    // 1. Wasi.poll_oneoff on idle fd0 must block once (not-equal === 0) and wake on peer write.
+    const pollOneoffCall = workerA.call<{
+      errno: number;
+      nevents: number;
+      events: { userdata: number; type: number }[];
+    }>({
+      op: "wasiPollOneoff",
+      fd: fd0,
+      eventType: 1,
+      timeoutNs: "10000000000",
+    });
+    await waitUntil(() => Atomics.load(waitStats, 0) >= 1, "poll_oneoff entered wait");
+    await Bun.sleep(25);
+    expect(Atomics.load(waitStats, 0)).toBe(1);
+    expect(Atomics.load(waitStats, 2)).toBe(0);
+
+    const sent1 = await workerB.call<{ errno: number; count: number }>({
+      op: "send",
+      fd: fd1,
+      data: new Uint8Array([104, 105]),
+      flags: 0,
+    });
+    expect(sent1.errno).toBe(0);
+    const res1 = await pollOneoffCall;
+    expect(res1.errno).toBe(0);
+    expect(res1.nevents).toBe(1);
+    expect(Atomics.load(waitStats, 1)).toBe(1);
+    expect(Atomics.load(waitStats, 2)).toBe(0);
+
+    // Drain bytes so fd0 is idle again.
+    await workerA.call({ op: "recv", fd: fd0, len: 8, flags: 0 });
+    Atomics.store(waitStats, 0, 0);
+    Atomics.store(waitStats, 1, 0);
+    Atomics.store(waitStats, 2, 0);
+    Atomics.store(waitStats, 3, 0);
+
+    // 2. runtime_proc.poll on idle fd0 must block once (not-equal === 0) and wake on peer write.
+    const procPollCall = workerA.call<{ count: number; userdata: number }>({
+      op: "procPoll",
+      kind: PollKind.FD_READ,
+      fd: fd0,
+      timeoutMs: 10_000,
+    });
+    await waitUntil(() => Atomics.load(waitStats, 0) >= 1, "runtime_proc.poll entered wait");
+    await Bun.sleep(25);
+    expect(Atomics.load(waitStats, 0)).toBe(1);
+    expect(Atomics.load(waitStats, 2)).toBe(0);
+
+    const sent2 = await workerB.call<{ errno: number; count: number }>({
+      op: "send",
+      fd: fd1,
+      data: new Uint8Array([121, 111]),
+      flags: 0,
+    });
+    expect(sent2.errno).toBe(0);
+    const res2 = await procPollCall;
+    expect(res2.count).toBe(1);
+    expect(res2.userdata).toBe(99);
+    expect(Atomics.load(waitStats, 1)).toBe(1);
+    expect(Atomics.load(waitStats, 2)).toBe(0);
+  });
+
+  test("socket detach publishes NET_WORD_CLOSED and wakes externalPollWake before clearing it", async () => {
+    const harness = await createNetHarness();
+    cleanups.push(() => harness.dispose());
+
+    const identity = harness.fs.createIdentity();
+    const fsConn = harness.fs.connect(identity);
+    cleanups.push(() => fsConn.port.close());
+    const vfsClient = new VfsRuntimeClient(fsConn);
+    cleanups.push(() => vfsClient.dispose());
+    // Wait until the kernel has attached the identity's process context.
+    vfsClient.preopen("/");
+    const laneSab = new SharedArrayBuffer(69_632);
+    const parkSab = new SharedArrayBuffer(4);
+    const extWakeSab = new SharedArrayBuffer(4);
+    const park = new Int32Array(parkSab);
+    const extWake = new Int32Array(extWakeSab);
+    const ch = new MessageChannel();
+    cleanups.push(() => {
+      ch.port1.close();
+      ch.port2.close();
+    });
+
+    const attached = await harness.router.attachWorker({
+      vfsPid: identity.pid,
+      slotTable: identity.slotTable!,
+      lane: laneSab,
+      park: parkSab,
+      port: ch.port1,
+    });
+    ch.port2.postMessage({ type: "poll-wake", wake: extWakeSab, byteOffset: 0 });
+    await Bun.sleep(10);
+
+    const parkBefore = Atomics.load(park, 0);
+    const extBefore = Atomics.load(extWake, 0);
+    await attached.detach();
+    expect(
+      Atomics.load(new Int32Array(laneSab, 0, NET_LANE_HEADER_BYTES / 4), NET_WORD_CLOSED),
+    ).not.toBe(0);
+    expect(Atomics.load(park, 0)).toBeGreaterThan(parkBefore);
+    expect(Atomics.load(extWake, 0)).toBeGreaterThan(extBefore);
   });
 });
 
@@ -545,34 +1015,11 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
   });
 
   test("ProcessABI.ownerSpawn cancels only when unclaimed and finishes committed child pid when claimed under SIGSTOP", () => {
-    const transport = createWorkerProcessTransport({ capacity: 8 });
-    const state = workerProcessState(transport);
-    const park = new Int32Array(new SharedArrayBuffer(4));
-    const memory = new WebAssembly.Memory({ initial: 1 });
-    const spawnJson = JSON.stringify({
-      executable: "/bin/true",
-      argv: ["/bin/true"],
-      env: {},
-      cwd: "/",
-      job: -1,
-      fds: [],
-    });
-    new Uint8Array(memory.buffer).set(new TextEncoder().encode(spawnJson), 256);
-
     const events: string[] = [];
     let attempt = 0;
     let stopped = false;
     let pollCalls = 0;
-
-    const abi = new ProcessABI({
-      memory: () => memory,
-      descriptors: new DescriptorTable(),
-      fs: {} as never,
-      pid: transport.pid,
-      processIdentity: state.processIdentity,
-      signals: state.signals,
-      wake: state.wake,
-      park,
+    const { abi, length } = makeSpawnStopFixture("/bin/true", {
       isJobStopped: () => stopped,
       parkIfStopped: () => {
         if (!stopped) return;
@@ -583,40 +1030,33 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
         events.push("waitFatal");
         if (attempt === 1) stopped = true;
       },
-      service: {
-        pid: transport.pid,
-        wake: state.wake,
-        spawn: () => {
-          throw new Error("unused");
-        },
-        requestSpawn: () => {
-          attempt++;
-          events.push(`request:${attempt}`);
-          if (attempt === 1) {
-            return {
-              poll: () => undefined,
-              cancel: () => {
-                events.push("cancel:unclaimed");
-                return true;
-              },
-            };
-          }
-          stopped = true;
+      requestSpawn: () => {
+        attempt++;
+        events.push(`request:${attempt}`);
+        if (attempt === 1) {
           return {
-            poll: () => {
-              pollCalls++;
-              return pollCalls >= 3 ? 99 : undefined;
-            },
+            poll: () => undefined,
             cancel: () => {
-              events.push("cancel:claimed-refused");
-              return false;
+              events.push("cancel:unclaimed");
+              return true;
             },
           };
-        },
-      } as never,
+        }
+        stopped = true;
+        return {
+          poll: () => {
+            pollCalls++;
+            return pollCalls >= 3 ? 99 : undefined;
+          },
+          cancel: () => {
+            events.push("cancel:claimed-refused");
+            return false;
+          },
+        };
+      },
     });
 
-    const childPid = abi.imports.spawn!(256, spawnJson.length);
+    const childPid = abi.imports.spawn!(256, length);
     expect(childPid).toBe(99);
     expect(events).toEqual([
       "request:1",
@@ -628,6 +1068,45 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
       "waitFatal",
       "park",
     ]);
+  });
+
+  test("ProcessABI.ownerSpawn parks on SIGSTOP and preserves original errno without republishing when a claimed spawn commits a failure", () => {
+    const events: string[] = [];
+    let publications = 0;
+    let pollCalls = 0;
+    let stopped = false;
+    const { abi, length } = makeSpawnStopFixture("/bin/missing", {
+      isJobStopped: () => stopped,
+      parkIfStopped: () => {
+        if (!stopped) return;
+        events.push("park");
+        stopped = false;
+      },
+      waitFatal: () => {
+        events.push("waitFatal");
+      },
+      requestSpawn: () => {
+        publications++;
+        events.push(`publish:${publications}`);
+        stopped = true;
+        return {
+          poll: () => {
+            pollCalls++;
+            if (pollCalls >= 2) throw new ProcessError(ProcessErrno.NOMEM, "spawn refused");
+            return undefined;
+          },
+          cancel: () => {
+            events.push("cancel:claimed-refused");
+            return false;
+          },
+        };
+      },
+    });
+
+    const rc = abi.imports.spawn!(256, length);
+    expect(rc).toBe(-ProcessErrno.NOMEM);
+    expect(publications).toBe(1);
+    expect(events).toEqual(["publish:1", "cancel:claimed-refused", "park"]);
   });
 
   test("wait_job(CLEANUP) preserves pending caught signal without EINTR while parking on SIGSTOP/SIGCONT", () => {
@@ -706,32 +1185,118 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
 
     let parkedAfterCommit = false;
     let laneStateAtPark = -1;
-    const origWait = Atomics.wait;
-    (Atomics as unknown as { wait: unknown }).wait = (arr: Int32Array, idx: number) => {
-      const inc = Atomics.load(ctrl, WORD_REQUEST_INCARNATION);
-      Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
-      Atomics.store(ctrl, WORD_ERRNO, 0);
-      Atomics.store(ctrl, WORD_RES_LO, 0);
-      Atomics.store(ctrl, WORD_RES_HI, 0);
-      Atomics.store(ctrl, WORD_FRAME_LEN, 0);
-      Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
-      Atomics.add(arr, idx, 1);
-      return "ok";
-    };
+    let committed = false;
 
-    try {
-      client.flockSync(3, "exclusive", true, {
-        isJobStopped: () => true,
-        parkIfJobStopped: () => {
-          parkedAfterCommit = true;
-          laneStateAtPark = Atomics.load(ctrl, WORD_STATE);
-        },
-      });
-      expect(parkedAfterCommit).toBe(true);
-      expect(laneStateAtPark).toBe(LaneState.IDLE);
-    } finally {
-      (Atomics as unknown as { wait: typeof Atomics.wait }).wait = origWait;
-    }
+    client.flockSync(3, "exclusive", true, {
+      isJobStopped: () => {
+        if (!committed) {
+          committed = true;
+          const inc = Atomics.load(ctrl, WORD_REQUEST_INCARNATION);
+          Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
+          Atomics.store(ctrl, WORD_ERRNO, 0);
+          Atomics.store(ctrl, WORD_RES_LO, 0);
+          Atomics.store(ctrl, WORD_RES_HI, 0);
+          Atomics.store(ctrl, WORD_FRAME_LEN, 0);
+          Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
+          Atomics.add(park, 0, 1);
+        }
+        return true;
+      },
+      parkIfJobStopped: () => {
+        parkedAfterCommit = true;
+        laneStateAtPark = Atomics.load(ctrl, WORD_STATE);
+      },
+    });
+    expect(parkedAfterCommit).toBe(true);
+    expect(laneStateAtPark).toBe(LaneState.IDLE);
+  });
+
+  test("I10 matrix: pipe partial read/write, accept4, tty_ioctl, and wait_pid preserve committed results vs clean EINTR", async () => {
+    // 1. Pipe read/write partial count preserved while zero-byte wait yields -EAGAIN / EINTR.
+    const pipe = new PipeController({ capacity: 16 });
+    const reader = attachPipeEndpoint(pipe.retain(1, "read").handle());
+    const writer = attachPipeEndpoint(pipe.retain(1, "write").handle());
+    expect(writer.tryWrite([new Uint8Array([1, 2, 3, 4])])).toBe(4);
+    const readBuf = new Uint8Array(8);
+    expect(reader.tryRead([readBuf])).toBe(4);
+    expect(reader.tryRead([readBuf])).toBe(-ProcessErrno.AGAIN);
+
+    // 2. Socket accept4: pending peer queued -> accepted cleanly; empty listener -> EAGAIN.
+    const ns = await NetNamespace.create();
+    const table = new KernelSocketTable(ns);
+    const listener = table.createSocket(NetDomain.INET4, NetType.STREAM, NetProtocol.DEFAULT);
+    if (!(listener instanceof KernelSocketEndpoint)) throw new Error("expected socket");
+    expect(
+      table.bindTcp(listener, { domain: NetDomain.INET4, address: "127.0.0.1", port: 0 }),
+    ).toBe(0);
+    expect(table.listen(listener, 4)).toBe(0);
+    expect(listener.claimNextAccept(1)).toBeUndefined();
+    const clientSock = table.createSocket(NetDomain.INET4, NetType.STREAM, NetProtocol.DEFAULT);
+    if (!(clientSock instanceof KernelSocketEndpoint)) throw new Error("expected socket");
+    const bound = listener.localAddr!;
+    const connRes = table.connectTcp(clientSock, bound);
+    expect(connRes.kind).toBe("connected");
+    // Cancel/rollback before fd install returns the exact same peer to the front of the queue.
+    const claimed1 = listener.claimNextAccept(10);
+    expect(claimed1).toBeInstanceOf(KernelSocketEndpoint);
+    expect(listener.releaseClaimedAccept(10)).toBe(true);
+    const claimed2 = listener.claimNextAccept(11);
+    expect(claimed2).toBe(claimed1);
+    expect(listener.commitClaimedAccept(11)).toBe(true);
+    expect(listener.claimNextAccept(12)).toBeUndefined();
+    table.dispose();
+    ns.dispose();
+
+    // 3. TTY ioctl: non-blocking foreground tcgetattr commits synchronously without losing state.
+    const ttyTable = allocateTtyTable();
+    const ttyCtrl = new TtyController(ttyTable);
+    const ttyCaller = {
+      imageKey: 1,
+      pid: 1,
+      logicalPid: 1,
+      pgid: 1,
+      sid: 1,
+      uid: 1000,
+      gid: 1000,
+    };
+    const masterDesc = ttyCtrl.openPtmx(ttyCaller, 0);
+    expect(masterDesc.endpointId).toBeGreaterThan(0);
+    const tcget = ttyCtrl.ioctl(ttyCaller, masterDesc.endpointId, 0x5401, 0, new Uint8Array(0));
+    expect(tcget.kind).toBe("done");
+    if (tcget.kind === "done") expect(tcget.result).toBe(0);
+
+    // 4. wait_pid: committed child exit collected intact; empty wait with pending signal returns EINTR.
+    const supervisor = new ProcessSupervisor({
+      registry: new ExecutableRegistry(),
+      launch: () => {
+        throw new Error("unused");
+      },
+    });
+    cleanups.push(() => supervisor.dispose());
+    const root = supervisor.createRoot();
+    const record = supervisor.get(root)!;
+    setSignalDisposition(record.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    controlStore(record.signalState, Signal.SIGUSR1 - 1, SIGNAL_PENDING);
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const abi = new ProcessABI({
+      memory: () => mem,
+      descriptors: record.image.descriptors,
+      fs: {} as never,
+      pid: root,
+      processIdentity: record.processIdentity,
+      service: supervisor,
+      signals: record,
+      wake: new Int32Array(new SharedArrayBuffer(4)),
+    });
+    // wait_pid: unknown child -> ECHILD; live child -> EAGAIN (nothing consumed); exited child -> 0 + status copied out.
+    expect(abi.imports.wait_pid!(999, 0, 64)).toBe(-ProcessErrno.CHILD);
+    supervisor.wait = () => null;
+    expect(abi.imports.wait_pid!(999, 0, 64)).toBe(-ProcessErrno.AGAIN);
+    supervisor.wait = () => ({ kind: "exited", code: 7, status: 7 });
+    expect(abi.imports.wait_pid!(999, 0, 64)).toBe(0);
+    const waitOut = new DataView(mem.buffer, 64, 8);
+    expect(waitOut.getUint32(0, true)).toBe(0);
+    expect(waitOut.getInt32(4, true)).toBe(7);
   });
 });
 
@@ -845,49 +1410,9 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
 
   test("dropped queued image in ProcessOwnerHost settles ThreadParkHold owner witness before Worker starts", () => {
     const reservations = makeBoundedReservations(1024 * 1024);
-    const host = new ProcessOwnerHost({
-      worker: () => {
-        throw new Error("should not launch for queued command image");
-      },
-      allocate: (len) =>
-        reservations.buffer("control", { kind: "fixed-buffer", length: bytes(len) }),
-      allocateGrowable: (initial, maximum) =>
-        reservations.buffer("control", {
-          kind: "growable-buffer",
-          initial,
-          maximum: bytes(maximum),
-        }),
-      release: (buf) => reservations.release("control", buf),
-      attachPipe: () => {
-        throw new Error("unused");
-      },
-      rootLive: () => true,
-      launch: () => {},
-      fault: () => {},
-      report: () => {},
+    const { host, transport, fakeIdentity, rootKey } = makeFakeOwnerFixture(reservations, () => {
+      throw new Error("should not launch for queued command image");
     });
-    const transport = createWorkerProcessTransport({ capacity: 4 });
-    const registry = new PipePublicationRegistry({
-      wake: workerProcessState(transport).wake,
-      processCapacity: 4,
-      cellsPerProcess: 2,
-      maxCells: 8,
-    });
-    const fakeIdentity = {
-      owner: 1,
-      laneId: 1,
-      pid: 1,
-      ownerEpoch: 1,
-      sab: new SharedArrayBuffer(LANE_TOTAL_BYTES),
-      slotTable: new SharedArrayBuffer(81920),
-      ownerStates: new SharedArrayBuffer(4),
-      sections: new SharedArrayBuffer(4),
-      revocations: [new SharedArrayBuffer(4)],
-      allocator: new SharedArrayBuffer(4),
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 1, umask: 0o022 },
-    };
-    transport.data = { pipeRegistry: registry.handle() };
-    const rootKey = host.registerRoot(transport, fakeIdentity);
     const hold = new ThreadParkHold(reservations, transport.pid, false);
     hold.retain("owner");
     const { key } = host.registerImage(
@@ -904,5 +1429,150 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     expect(hold.isReleased).toBe(false);
     host.retireImage(key);
     expect(hold.isReleased).toBe(true);
+  });
+
+  test("defer stays held across runtime disposal and collection receipts until ALL managed recipients settle", () => {
+    const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024);
+    const hold = new ThreadParkHold(reservations, 61, true);
+    const vfs = hold.vfsHold();
+    hold.retain("owner");
+    hold.retain("guest");
+
+    // Guest proves exit while owner and vfs still hold the park word -> must stay deferred!
+    hold.settleGuest(true);
+    reservations.dispose();
+    fireReceipts();
+    expect(ledger.snapshot().reservedBytes).toBe(4);
+
+    // Still deferred while vfs holds it after owner settles.
+    hold.settle("owner", true);
+    expect(ledger.snapshot().reservedBytes).toBe(4);
+
+    // Once all managed recipients settle, undefer lets finalization retire the exposed charge.
+    vfs.release();
+    expect(hold.isReleased).toBe(true);
+    expect(ledger.snapshot().reservedBytes).toBe(0);
+  });
+
+  test("ProcessOwnerHost unproven exit proof transitions ThreadParkHold to permanent debt across disposal and finalization", async () => {
+    const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
+    const fakeWorker = {
+      postMessage() {},
+      terminate() {},
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      dispatchEvent: () => true,
+    } as unknown as Worker;
+
+    const { host, transport, fakeIdentity, rootKey } = makeFakeOwnerFixture(
+      reservations,
+      () => fakeWorker,
+    );
+    const hold = new ThreadParkHold(reservations, transport.pid, false);
+    hold.retain("owner");
+    host.registerImage(rootKey, transport, fakeIdentity, "guest", host.allocateArea(), {
+      parkLane: hold.sab,
+      onSettled: (proven) => hold.settle("owner", proven),
+    });
+
+    // Stopping fakeWorker with no exit-proof source fails owner exit proof -> permanent 4-byte debt.
+    host.dispose();
+    reservations.dispose();
+    fireReceipts();
+    expect(hold.isReleased).toBe(false);
+    expect(ledger.snapshot().debtBytes).toBeGreaterThanOrEqual(4);
+  });
+
+  test("SharedFilesystem unproven kernel exit proof transitions ThreadParkHold to permanent debt across disposal and finalization", async () => {
+    const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
+    const fs = new SharedFilesystem({ storage: "memory" });
+    await fs.ready();
+
+    const hold = new ThreadParkHold(reservations, 77, false);
+    const identity = fs.createIdentity();
+    const conn = fs.connect(identity, null, undefined, hold.vfsHold());
+    cleanups.push(() => conn.port.close());
+
+    // Simulate permanent VFS kernel exit-proof failure (rejected proof promise from stopOwnedWorker).
+    const host = Reflect.get(fs, "host") as {
+      stopOwnedWorker: () => void | Promise<void>;
+    };
+    const origStop = host.stopOwnedWorker.bind(host);
+    host.stopOwnedWorker = () => {
+      try {
+        origStop();
+      } catch {
+        /* ignore */
+      }
+      return Promise.reject(new Error("Kernel Worker exit is unproven"));
+    };
+
+    await fs.dispose().catch(() => {});
+    reservations.dispose();
+    fireReceipts();
+    expect(hold.isReleased).toBe(false);
+    expect(ledger.snapshot().debtBytes).toBe(4);
+  });
+
+  test("both link profiles (standard Preview 1 and dynamic link-plan) spawn and exit cleanly with per-Worker park words", async () => {
+    const exitWat = `
+      (module
+        (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+        (memory (export "memory") 1)
+        (func (export "_start") (call $exit (i32.const 0)))
+      )
+    `;
+    const [exitBytes, linked] = await Promise.all([
+      compileWat("s1a-exit.wat", exitWat),
+      groupLinkProgram(),
+    ]);
+
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      memoryGroups: { maximumPages: 65536, stackBytes: 65536 },
+      workers: {
+        fs: new URL("../browser/fs-worker.ts", import.meta.url),
+        processOwner: new URL("../browser/process-owner-worker.ts", import.meta.url),
+      },
+    });
+    cleanups.push(() => runtime.dispose());
+    runtime.registerAdapter("preview1", (context, service) =>
+      service.launchWorker(context, {
+        worker: new URL("../browser/preview1-worker.ts", import.meta.url).href,
+        request: {
+          module: context.module,
+          args: context.request.argv,
+          env: context.request.env,
+          interruptible: context.interruptible,
+        },
+      }),
+    );
+    runtime.registerAdapter("linked-preview1", (context, service) =>
+      service.launchWorker<RuntimeWorkerRequest & { readonly linkPlan: SharedLinkPlan }>(context, {
+        worker: new URL("./fixtures/exec-browser-worker.ts", import.meta.url).href,
+        memoryGroup: "new",
+        request: {
+          module: linked.module,
+          args: context.request.argv,
+          env: context.request.env,
+          linkPlan: linked.linkPlan,
+        },
+      }),
+    );
+
+    // 1. Standard Preview 1 link profile.
+    await runtime.filesystem.writeFile("/bin/s1a-exit", exitBytes, { mode: 0o755 });
+    runtime.registerProgram("/bin/s1a-exit", { adapter: "preview1", source: exitBytes });
+    const p1 = await runtime.spawn("/bin/s1a-exit", []);
+    const r1 = await p1.result;
+    expect(r1.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+
+    // 2. Dynamic link-plan profile (`groupLinkProgram` + `memoryGroup: "new"`).
+    await runtime.filesystem.writeFile("/bin/s1a-linked", exitBytes, { mode: 0o755 });
+    runtime.registerProgram("/bin/s1a-linked", { adapter: "linked-preview1", source: exitBytes });
+    const p2 = await runtime.spawn("/bin/s1a-linked", []);
+    const r2 = await p2.result;
+    expect(r2.exit).toEqual({ kind: "exited", code: 0, status: 0 });
   });
 });

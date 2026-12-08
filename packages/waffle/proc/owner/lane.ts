@@ -1,4 +1,6 @@
 import { allocateSharedControl } from "../../memory/control.ts";
+import { OWNER_DOORBELL_BYTES, OWNER_DOORBELL_KICK_ARMED, OWNER_DOORBELL_SEQ } from "../control.js";
+export { OWNER_DOORBELL_BYTES, OWNER_DOORBELL_KICK_ARMED, OWNER_DOORBELL_SEQ };
 import {
   atomicsAdd,
   atomicsCompareExchange,
@@ -11,7 +13,7 @@ import {
   isSharedArrayBuffer,
   numberIsInteger,
   objectFreeze,
-  postPortMessage,
+  postCoalescedPortKick,
   sharedArrayBufferByteLength,
   typedArrayBuffer,
   Uint8ArrayConstructor,
@@ -48,10 +50,6 @@ export const OWNER_FIXED_FRAME_BYTES = 24;
 /** The encoded-body limit: the wasi-sysroot `ARG_MAX` of 131,072 bytes. */
 export const OWNER_BODY_MAX_BYTES = 131_072;
 export const OWNER_BODY_INITIAL_BYTES = 8_192;
-/** The owner's doorbell: word 0 is the 32-bit publish sequence; word 1 is `KICK_ARMED` (0 | 1). */
-export const OWNER_DOORBELL_BYTES = 8;
-export const OWNER_DOORBELL_SEQ = 0;
-export const OWNER_DOORBELL_KICK_ARMED = 1;
 
 const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4, PARKED: 5 });
 
@@ -111,13 +109,7 @@ function checkedDoorbell(doorbell: SharedArrayBuffer): Int32Array {
 function ringOwnerDoorbell(doorbell: Int32Array, kickPort?: MessagePort): void {
   atomicsAdd(doorbell, OWNER_DOORBELL_SEQ, 1);
   atomicsNotify(doorbell, OWNER_DOORBELL_SEQ);
-  if (kickPort && atomicsCompareExchange(doorbell, OWNER_DOORBELL_KICK_ARMED, 1, 0) === 1) {
-    try {
-      postPortMessage(kickPort, 0);
-    } catch {
-      /* Port closed during image teardown; ProcessOwner retirement rescans live lanes. */
-    }
-  }
+  postCoalescedPortKick(doorbell, OWNER_DOORBELL_KICK_ARMED, kickPort);
 }
 
 /**

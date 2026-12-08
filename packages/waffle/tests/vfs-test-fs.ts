@@ -406,6 +406,7 @@ export async function stageTestVfsSuccessor(
   source: VfsIdentity,
   keptFds: readonly number[],
   cwd?: string,
+  park?: SharedArrayBuffer,
 ): Promise<{
   readonly staged: StagedSuccessor;
   readonly connection: { readonly client: VfsConnection; dispose(): void };
@@ -424,6 +425,7 @@ export async function stageTestVfsSuccessor(
       sab: identity.sab,
       slotTable: identity.slotTable,
       ...(cwd !== undefined ? { cwd } : {}),
+      ...(park ? { park } : {}),
       port: channel.port1,
     },
     [channel.port1],

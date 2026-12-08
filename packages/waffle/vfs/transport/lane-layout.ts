@@ -1,4 +1,10 @@
-import { postPortMessage } from "../../proc/intrinsics/host.js";
+import {
+  atomicsAdd,
+  atomicsLoad,
+  atomicsNotify,
+  atomicsStore,
+} from "../../proc/intrinsics/core.js";
+import { postCoalescedPortKick } from "../../proc/intrinsics/host.js";
 
 /**
  * Fixed 68 KiB (4 KiB control + 64 KiB payload) SAB lane layout (Spec Section 10.1).
@@ -329,46 +335,40 @@ export function createLaneView(laneId: number, sab: SharedArrayBuffer): LaneView
 export function storeI64(ctrl: Int32Array, loWord: number, hiWord: number, value: bigint): void {
   const lo = Number(BigInt.asIntN(32, value & 0xffff_ffffn));
   const hi = Number(BigInt.asIntN(32, (value >> 32n) & 0xffff_ffffn));
-  Atomics.store(ctrl, loWord, lo);
-  Atomics.store(ctrl, hiWord, hi);
+  atomicsStore(ctrl, loWord, lo);
+  atomicsStore(ctrl, hiWord, hi);
 }
 
 export function loadI64(ctrl: Int32Array, loWord: number, hiWord: number): bigint {
-  const lo = BigInt(Atomics.load(ctrl, loWord) >>> 0);
-  const hi = BigInt(Atomics.load(ctrl, hiWord));
+  const lo = BigInt(atomicsLoad(ctrl, loWord) >>> 0);
+  const hi = BigInt(atomicsLoad(ctrl, hiWord));
   return (hi << 32n) | lo;
 }
 
 export function loadU64(ctrl: Int32Array, loWord: number, hiWord: number): bigint {
-  const lo = BigInt(Atomics.load(ctrl, loWord) >>> 0);
-  const hi = BigInt(Atomics.load(ctrl, hiWord) >>> 0);
+  const lo = BigInt(atomicsLoad(ctrl, loWord) >>> 0);
+  const hi = BigInt(atomicsLoad(ctrl, hiWord) >>> 0);
   return (hi << 32n) | lo;
 }
 
 /** Notify waiters on a lane after publishing all reply words and payload bytes. */
 export function wakeLaneWaiters(ctrl: Int32Array, park?: Int32Array, port?: MessagePort): void {
-  Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
-  Atomics.notify(ctrl, WORD_WAIT_SEQ);
+  atomicsAdd(ctrl, WORD_WAIT_SEQ, 1);
+  atomicsNotify(ctrl, WORD_WAIT_SEQ);
   if (park) {
-    Atomics.add(park, 0, 1);
-    Atomics.notify(park, 0);
+    atomicsAdd(park, 0, 1);
+    atomicsNotify(park, 0);
   }
-  if (port && Atomics.compareExchange(ctrl, WORD_REPLY_KICK_ARMED, 1, 0) === 1) {
-    try {
-      postPortMessage(port, 0);
-    } catch {
-      /* Port closed during lane teardown. */
-    }
-  }
+  postCoalescedPortKick(ctrl, WORD_REPLY_KICK_ARMED, port);
 }
 
 /** Notify watch/notification waiters observing the lane's watch cell sequence word. */
 export function wakeWatchWaiters(ctrl: Int32Array, park?: Int32Array): void {
-  Atomics.add(ctrl, WORD_WATCH_SEQ, 1);
-  Atomics.notify(ctrl, WORD_WATCH_SEQ);
+  atomicsAdd(ctrl, WORD_WATCH_SEQ, 1);
+  atomicsNotify(ctrl, WORD_WATCH_SEQ);
   if (park) {
-    Atomics.add(park, 0, 1);
-    Atomics.notify(park, 0);
+    atomicsAdd(park, 0, 1);
+    atomicsNotify(park, 0);
   }
 }
 

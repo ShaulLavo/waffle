@@ -234,7 +234,7 @@ export function accounting(value: unknown, liveCount: number, retiredCount: numb
     retired.some(
       (holder) =>
         (holder.state !== "debt" && holder.state !== "awaiting-collection") ||
-        record(holder.shape).length !== 5_505_220,
+        record(holder.shape).length !== 5_505_216,
     )
   )
     throw new Error("Ownership shared-control monotonic debt was reset or mischarged");

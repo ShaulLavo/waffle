@@ -23,7 +23,7 @@ function ledger(live: number, stopped: number) {
   });
   return {
     platform: { kind: "bounded" },
-    holders: Array.from({ length: stopped }, () => holder("debt", 5505220)).concat(
+    holders: Array.from({ length: stopped }, () => holder("debt", 5505216)).concat(
       Array.from({ length: live }, () => holder("live", 67108864)),
     ),
   };

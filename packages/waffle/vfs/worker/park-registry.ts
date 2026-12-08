@@ -9,19 +9,12 @@ import {
   type VfsIdentity,
 } from "../runtime-bridge.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
-
-/** A stop listener's throw must not stop the rest of the stop handling. */
-export function runStopListener(listener: () => void): void {
-  try {
-    listener();
-  } catch {
-    // The listener's owner reports its own failure.
-  }
-}
+import { runStopListenerSafe } from "./host-write-queue.js";
 
 export interface ParkHoldHandle {
   readonly sab: SharedArrayBuffer;
   release(): void;
+  unproven(): void;
   expose(): void;
 }
 
@@ -42,6 +35,7 @@ interface LaneParkEntry {
 export class SharedFsParkRegistry {
   private readonly laneParks = new Map<number, LaneParkEntry>();
   private readonly ownerLostListeners = new Set<() => void>();
+  private readonly stopListeners = new Set<() => void>();
 
   viewFor(laneId: number): Int32Array | undefined {
     return this.laneParks.get(laneId)?.view;
@@ -103,6 +97,20 @@ export class SharedFsParkRegistry {
     for (const entry of entries) entry.hold.release();
   }
 
+  markAllUnproven(): void {
+    const entries = Array.from(this.laneParks.values());
+    this.laneParks.clear();
+    for (const entry of entries) entry.hold.unproven();
+  }
+
+  /** Attach kernel exit proof settlement to `proof`: releases parks on proof, marks permanent debt on failure. */
+  bindKernelExit(proof: Promise<void>, onProven: () => void): Promise<void> {
+    return proof.then(onProven, (error: unknown) => {
+      this.markAllUnproven();
+      throw error;
+    });
+  }
+
   wakeLane(laneId: number): void {
     const entry = this.laneParks.get(laneId);
     if (!entry) return;
@@ -115,18 +123,33 @@ export class SharedFsParkRegistry {
       Atomics.add(park.view, 0, 1);
       Atomics.notify(park.view, 0);
     }
-    for (const listener of Array.from(this.ownerLostListeners)) runStopListener(listener);
+    for (const listener of Array.from(this.ownerLostListeners)) runStopListenerSafe(listener);
   }
 
   onOwnerLost(ownershipLost: boolean, listener: () => void): () => void {
     if (ownershipLost) {
-      runStopListener(listener);
+      runStopListenerSafe(listener);
       return () => {};
     }
     this.ownerLostListeners.add(listener);
     return () => {
       this.ownerLostListeners.delete(listener);
     };
+  }
+
+  onKernelStopped(kernelStopped: boolean, listener: () => void): () => boolean {
+    if (kernelStopped) {
+      runStopListenerSafe(listener);
+      return () => false;
+    }
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
+  notifyKernelExited(): void {
+    const listeners = Array.from(this.stopListeners);
+    this.stopListeners.clear();
+    for (const listener of listeners) runStopListenerSafe(listener);
   }
 }
 
@@ -210,7 +233,7 @@ export class AuthorityLanePool {
         if (admission === "admitted") return admission;
         wakeVfsLaneLost({ sab });
         if (admission === "lost") return admission;
-        if (unlisten()) runStopListener(stopped);
+        if (unlisten()) runStopListenerSafe(stopped);
         lane.kernelDone = true;
         this.retire(lane);
         return admission;

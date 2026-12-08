@@ -1,5 +1,4 @@
 import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
-import { LaneState, WORD_STATE } from "../../vfs/transport/lane-layout.js";
 import { atomicHost } from "./wasi-atomic-host";
 
 interface GuestRequest {
@@ -62,32 +61,24 @@ function parkInsideWrite(fs: VfsRuntimeClient, size: number, gate: Int32Array): 
   const opened = host.open("shared");
   if (opened.error) throw new Error(`open failed: ${opened.error}`);
   host.iovecs([new Uint8Array(size).fill(90)]);
-  const exchange = Atomics.compareExchange;
+  const client = Reflect.get(fs, "client") as object;
+  const origSend = Reflect.get(client, "sendNextWriteFrame") as (...args: unknown[]) => boolean;
   let handoffs = 0;
-  Atomics.compareExchange = ((array: Int32Array, index: number, expected: number, next: number) => {
-    if (isFrameHandoff(index, expected, next) && ++handoffs === 2) {
-      Atomics.compareExchange = exchange;
+  Reflect.set(client, "sendNextWriteFrame", (...args: unknown[]) => {
+    if (++handoffs === 2) {
+      Reflect.set(client, "sendNextWriteFrame", origSend);
       self.postMessage({ writing: true });
       Atomics.wait(gate, 0, 0);
     }
-    return exchange(array, index, expected, next);
-  }) as typeof Atomics.compareExchange;
+    return origSend.apply(client, args);
+  });
   try {
     const error = host.calls.fd_write!(opened.fd, 0, 1, 1024);
     self.postMessage({ error, written: host.view().getUint32(1024, true), errors: host.errors });
   } finally {
-    Atomics.compareExchange = exchange;
+    Reflect.set(client, "sendNextWriteFrame", origSend);
     host.wasi.descriptors.dispose();
   }
-}
-
-/** The guest's CAS that hands the kernel its next write frame. */
-function isFrameHandoff(index: number, expected: number, next: number): boolean {
-  return (
-    index === WORD_STATE &&
-    expected === LaneState.FRAME_TO_GUEST &&
-    next === LaneState.FRAME_FROM_GUEST
-  );
 }
 
 function appendOnRequest(fs: VfsRuntimeClient, byte: number, sizes: readonly number[]): void {

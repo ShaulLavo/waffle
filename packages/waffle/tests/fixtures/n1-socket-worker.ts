@@ -35,7 +35,12 @@ import {
 import { Signal } from "../../proc/types.js";
 import { Errno, VfsErrnoError } from "../../vfs/errno.js";
 import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
-import { StatFlagBit, VfsOpcode } from "../../vfs/transport/lane-layout.js";
+import {
+  StatFlagBit,
+  VfsOpcode,
+  WORD_WATCH_CELLS_BASE,
+  WORD_WATCH_KICK_ARMED,
+} from "../../vfs/transport/lane-layout.js";
 import { guestModule } from "./publication-wasm.js";
 
 const wasiSocketModule = guestModule("wasi_snapshot_preview1", [
@@ -72,6 +77,8 @@ export interface SocketWorkerInit {
       };
   readonly restartPolicy?: "eintr" | "restart-allowed";
   readonly memoryPages?: number;
+  readonly park?: SharedArrayBuffer;
+  readonly waitStats?: SharedArrayBuffer;
 }
 
 export type SocketWorkerCommandBody =
@@ -186,6 +193,15 @@ export type SocketWorkerCommandBody =
   | { readonly op: "fsCycle"; readonly prefix: string; readonly count: number }
   | { readonly op: "fillFds"; readonly seedPath: string }
   | { readonly op: "closeFds"; readonly fds: readonly number[] }
+  | {
+      readonly op: "mixedWatchPoll";
+      readonly dirPath: string;
+      readonly directoryWake: SharedArrayBuffer;
+      readonly directoryWakeByteOffset: number;
+      readonly laneSab: SharedArrayBuffer;
+      readonly readySab: SharedArrayBuffer;
+      readonly timeoutMs: number;
+    }
   | { readonly op: "dispose" };
 
 export type SocketWorkerCommand = SocketWorkerCommandBody & { readonly id: number };
@@ -209,6 +225,8 @@ interface WorkerEnv {
   readonly signals: SignalTransport | undefined;
   readonly isThreadMember: boolean;
   readonly sigpipeCount: { value: number };
+  readonly park: Int32Array | undefined;
+  readonly waitStats: Int32Array | undefined;
 }
 
 let env: WorkerEnv | undefined;
@@ -257,8 +275,19 @@ function initWorker(msg: SocketWorkerInit): void {
       ? (cls: RestartClass) => (cls === "restart" ? "restart" : "eintr")
       : undefined;
 
+  const park = msg.park ? new Int32Array(msg.park, 0, 1) : undefined;
+  const waitStats = msg.waitStats ? new Int32Array(msg.waitStats, 0, 4) : undefined;
+  const recordWait = (word: Int32Array, expected: number, ms?: number): void => {
+    if (waitStats) Atomics.add(waitStats, 0, 1);
+    const res = Atomics.wait(word, 0, expected, ms);
+    if (!waitStats) return;
+    if (res === "ok") Atomics.add(waitStats, 1, 1);
+    else if (res === "not-equal") Atomics.add(waitStats, 2, 1);
+    else Atomics.add(waitStats, 3, 1);
+  };
   const client = new KernelSocketClient({
     connection: msg.socketLane,
+    ...(park ? { park } : {}),
     checkActive,
     interruptPending,
     raiseSigpipe: () => {
@@ -278,10 +307,11 @@ function initWorker(msg: SocketWorkerInit): void {
     stderr: () => {},
     sleep: () => {},
     checkActive,
+    ...(park ? { park } : {}),
     ...(signals ? { interrupt: signals.interrupt, interruptPending } : {}),
     wait: (word, expected, ms) => {
       checkActive();
-      Atomics.wait(word as Int32Array, 0, expected, ms);
+      recordWait(word as Int32Array, expected, ms);
       checkActive();
     },
   });
@@ -312,6 +342,8 @@ function initWorker(msg: SocketWorkerInit): void {
     signals,
     isThreadMember,
     sigpipeCount,
+    park,
+    waitStats,
   };
 }
 
@@ -632,9 +664,15 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         service: { wake } as never,
         signals: e.signals ?? createLocalSignalTransport(),
         wake,
+        ...(e.park ? { park: e.park } : {}),
         wait: (ms, word, expected) => {
           waitTimeouts.push(ms);
-          controlWait(word, 0, expected, ms);
+          if (e.waitStats) Atomics.add(e.waitStats, 0, 1);
+          const res = controlWait(word, 0, expected, ms);
+          if (!e.waitStats) return;
+          if (res === "ok") Atomics.add(e.waitStats, 1, 1);
+          else if (res === "not-equal") Atomics.add(e.waitStats, 2, 1);
+          else Atomics.add(e.waitStats, 3, 1);
         },
       });
       const inPtr = SCRATCH_BUF;
@@ -646,6 +684,56 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
       const userdata = count > 0 ? Number(view.getBigUint64(outPtr, true)) : 0;
       const flags = count > 0 ? view.getUint32(outPtr + 12, true) : 0;
       return { count, userdata, flags, waitTimeouts };
+    }
+    case "mixedWatchPoll": {
+      const dirHandle = e.fs.preopen(cmd.dirPath);
+      const watchId = e.fs.watches!.open(dirHandle, false, 0);
+      const ctrl = new Int32Array(cmd.laneSab, 0, 64);
+      const watchSeqIndex = WORD_WATCH_CELLS_BASE + 3;
+      const watchBefore = Atomics.load(ctrl, watchSeqIndex);
+      const dirWake = new Int32Array(cmd.directoryWake, cmd.directoryWakeByteOffset, 1);
+      const readyCell = new Int32Array(cmd.readySab, 0, 1);
+      Reflect.set(e.fs, "readiness", () => ({
+        ready: Atomics.load(ctrl, watchSeqIndex) !== watchBefore,
+      }));
+      let armedDuringWait = false;
+      let waitResult = "";
+      const procAbi = new ProcessABI({
+        pid: 1,
+        processIdentity: { pid: 1, parentPid: 0 },
+        memory: () => e.memory,
+        descriptors: e.wasi.descriptors,
+        fs: e.fs as never,
+        service: { wake: dirWake, childExited: () => false } as never,
+        signals: e.signals ?? createLocalSignalTransport(),
+        wake: dirWake,
+        ...(e.park ? { park: e.park } : {}),
+        wait: (ms, word, expected) => {
+          armedDuringWait = Atomics.load(ctrl, WORD_WATCH_KICK_ARMED) === 1;
+          Atomics.store(readyCell, 0, 1);
+          waitResult = controlWait(word, 0, expected, ms);
+        },
+      });
+      const inPtr = SCRATCH_BUF;
+      const outPtr = SCRATCH_BUF + 256;
+      view.setUint32(inPtr, 3, true); // FS_COMPLETION
+      view.setUint32(inPtr + 4, watchId, true);
+      view.setBigUint64(inPtr + 8, 111n, true);
+      view.setUint32(inPtr + 16, 2, true); // CHILD_EXIT -> forces directoryWake
+      view.setUint32(inPtr + 20, 999, true);
+      view.setBigUint64(inPtr + 24, 222n, true);
+      const count = procAbi.imports.poll!(inPtr, 2, cmd.timeoutMs, outPtr);
+      const userdata = count > 0 ? Number(view.getBigUint64(outPtr, true)) : 0;
+      e.fs.watches!.close(watchId);
+      return {
+        count,
+        userdata,
+        armedDuringWait,
+        waitResult,
+        watchSeqAfter: Atomics.load(ctrl, watchSeqIndex),
+        watchSeqBefore: watchBefore,
+        kickArmedAfter: Atomics.load(ctrl, WORD_WATCH_KICK_ARMED),
+      };
     }
     case "fdKind":
       return { kind: e.wasi.descriptors.kind(cmd.fd) };

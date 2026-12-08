@@ -1,4 +1,5 @@
 import {
+  atomicsCompareExchange,
   atomicsLoad,
   descriptor,
   reflectApply as apply,
@@ -24,6 +25,19 @@ const nativePortClose = portPrototype?.close;
 
 export function postPortMessage(receiver: MessagePort, message: unknown): void {
   apply(nativePortPostMessage!, receiver, [message]);
+}
+
+export function postCoalescedPortKick(
+  words: Int32Array,
+  armedIndex: number,
+  port?: MessagePort,
+): void {
+  if (!port || atomicsCompareExchange(words, armedIndex, 1, 0) !== 1) return;
+  try {
+    postPortMessage(port, 0);
+  } catch {
+    /* Port closed during teardown; owner retirement or lane loss rescans live lanes. */
+  }
 }
 
 export function closePort(receiver: MessagePort): void {

@@ -248,8 +248,8 @@ export class ProcessOwnerHost {
     number,
     { resolve(transfer: TtyTransferRecord): void; reject(error: unknown): void }
   >();
-  /** One-shot witnesses fired once the owner drops an image's backing (e.g. `parkLane`). */
-  private readonly imageSettledHooks = new Map<number, () => void>();
+  /** One-shot witnesses fired once the owner drops an image's backing (e.g. `parkLane`), or fails exit proof (`false`). */
+  private readonly imageSettledHooks = new Map<number, (proven: boolean) => void>();
   private readonly pendingHostTty = new Map<
     number,
     { resolve(value: unknown): void; reject(error: unknown): void }
@@ -590,7 +590,10 @@ export class ProcessOwnerHost {
     filesystem: VfsIdentity,
     holder: ImageHolder = "embedder",
     area: OwnerRequestArea = this.allocateArea(),
-    extra?: { readonly parkLane?: SharedArrayBuffer; readonly onSettled?: () => void },
+    extra?: {
+      readonly parkLane?: SharedArrayBuffer;
+      readonly onSettled?: (proven: boolean) => void;
+    },
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const attachments = new MessageChannelConstructor();
@@ -765,7 +768,7 @@ export class ProcessOwnerHost {
     const onSettled = this.imageSettledHooks.get(key);
     if (onSettled) {
       this.imageSettledHooks.delete(key);
-      onSettled();
+      onSettled(true);
     }
   }
 
@@ -956,6 +959,7 @@ export class ProcessOwnerHost {
         const error = new ProcessOwnerFault("process owner exit is unproven");
         this.ownerExitLost ??= { error };
         this.ownerExitDeferred?.reject(error);
+        this.settleAllImageHooks(false);
       }
     } catch (error) {
       this.terminationFailure = { error };
@@ -971,7 +975,14 @@ export class ProcessOwnerHost {
     const error = new ProcessOwnerFault("process owner exit is unproven");
     this.ownerExitLost ??= { error };
     this.ownerExitDeferred?.reject(error);
+    this.settleAllImageHooks(false);
     this.enterFault(error);
+  }
+
+  private settleAllImageHooks(proven: boolean): void {
+    const settledHooks = Array.from(this.imageSettledHooks.values());
+    this.imageSettledHooks.clear();
+    for (const onSettled of settledHooks) onSettled(proven);
   }
 
   private ownerExited(worker: Worker): void {
@@ -992,9 +1003,7 @@ export class ProcessOwnerHost {
     for (const key of this.guestLanes.keys()) this.settleLane(key);
     this.liveCommands.clear();
     for (const key of this.commandAreas.keys()) this.releaseCommandArea(key);
-    const settledHooks = Array.from(this.imageSettledHooks.values());
-    this.imageSettledHooks.clear();
-    for (const onSettled of settledHooks) onSettled();
+    this.settleAllImageHooks(true);
     this.options.ownerStopped?.();
   }
 
