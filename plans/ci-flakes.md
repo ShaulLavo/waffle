@@ -611,6 +611,11 @@ Three page-runner unit tests failed once in a full `bun test ./tests/page-runner
 at a load average of about 200, and passed 3 of 3 when their two files ran on their own. None
 touches the reporter heartbeat.
 
+- `tests/isolated-page-runner.test.ts`, "SIGHUP triggers and completes isolated-page runner
+  cleanup during evaluation and dispose": timed out at Bun's 5 s default in hosted CI run
+  47978193461 while running two sequential `bun -e` subprocesses importing `playwright` under
+  parallel load. Fixed: gave the test an explicit 30 s hang cap and replaced its `Bun.sleep(50)`
+  before closing `stdin` in the `dispose` phase with a `SIGHUP_RECEIVED` stdout handshake.
 - `tests/page-runner/command-observation.test.ts`, "direct failures identify headers versus body
   and preserve the exact caller rejection": the `body` stage recorded `stage: "headers"` (also hit
   in hosted CI run 47975829610). Cause: a single `headers` promise was created outside the
