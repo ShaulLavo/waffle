@@ -365,29 +365,10 @@ static void test_grow(void) {
   say("s2q grow: ok\n");
 }
 
-// ---------- negative: fork in a wrapper whose frame the child leaves ----------
-__attribute__((noinline)) static pid_t wrapped_fork(void) {
-  pid_t pid = fork();
-  return pid;
-}
-
-static void test_wrapper_negative(void) {
-  pid_t pid = wrapped_fork();
-  if (pid == 0) {
-    say("wrapper-child-before-exit\n");
-    _exit(42);
-  }
-  say("UNEXPECTED wrapper landed %d\n", (int)pid);
-}
-
 int main(int argc, char **argv) {
   self_path = argv[0];
   if (argc >= 3 && strcmp(argv[1], "child-exit") == 0)
     return atoi(argv[2]);
-  if (argc >= 2 && strcmp(argv[1], "wrapper") == 0) {
-    test_wrapper_negative();
-    return 0;
-  }
   test_basic();
   test_forms();
   test_loop();

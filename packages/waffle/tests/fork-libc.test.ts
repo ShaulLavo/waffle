@@ -89,8 +89,8 @@ describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_comman
   }
 
   test("S2q wrapper negative control traps on uncaught longjmp past expired fork frame", async () => {
-    for (const variant of ["libc-fork-s2q-O2.wasm", "libc-fork-s2q-Oz-lto-opt.wasm"]) {
-      const result = await runForkFixture(variant, ["wrapper"]);
+    for (const variant of ["libc-fork-wrapper-O2.wasm", "libc-fork-wrapper-Oz-lto-opt.wasm"]) {
+      const result = await runForkFixture(variant);
       expect(result.stdout).toBe("wrapper-child-before-exit\n");
       expect(result.stderr).toMatch(/WebAssembly\.Exception|wasm exception/i);
       expect(result.exit).toMatchObject({ kind: "exited", code: 1 });
@@ -108,6 +108,7 @@ describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_comman
       ["--enoexec-targets", "/bin/no-start", "/bin/bad-wasm"],
       {
         "/bin/no-start": noStartWasm,
+        "/no-start": startCommandBytes,
         "/bin/bad-wasm": badWasm,
         "/rel-dir/rel-cmd": startCommandBytes,
       },

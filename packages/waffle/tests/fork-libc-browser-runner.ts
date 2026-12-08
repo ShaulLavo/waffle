@@ -36,8 +36,8 @@ const cases: readonly BrowserCase[] = [
   { file: "libc-fork-s2q-O0-opt.wasm", args: [], expected: s2qExpected },
   { file: "libc-fork-s2q-O2-opt.wasm", args: [], expected: s2qExpected },
   { file: "libc-fork-s2q-Oz-lto-opt.wasm", args: [], expected: s2qExpected },
-  { file: "libc-fork-s2q-O2.wasm", args: ["wrapper"], expectFailure: true },
-  { file: "libc-fork-s2q-Oz-lto-opt.wasm", args: ["wrapper"], expectFailure: true },
+  { file: "libc-fork-wrapper-O2.wasm", args: [], expectFailure: true },
+  { file: "libc-fork-wrapper-Oz-lto-opt.wasm", args: [], expectFailure: true },
   {
     file: "libc-fork-start-command.wasm",
     args: ["--enoexec-targets", "/bin/no-start", "/bin/bad-wasm"],
@@ -88,6 +88,7 @@ await runIsolatedPages({
             args[0] === "--enoexec-targets"
               ? {
                   "/bin/no-start": new Uint8Array(noStart),
+                  "/no-start": source,
                   "/bin/bad-wasm": new Uint8Array(badWasm),
                   "/rel-dir/rel-cmd": source,
                 }

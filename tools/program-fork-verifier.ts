@@ -1,633 +1,104 @@
 // Layer 3 fail-closed Wasm binary verifier for Waffle's opt-in C fork-to-exec profile.
 import assert from "node:assert/strict";
+import {
+  forkProfileImports,
+  parseForkModule,
+  type DecodedFunction,
+  type DecodedInstr,
+  type FunctionSignature,
+  type TryClauseKind,
+  type TryTableClause,
+} from "./program-fork-wasm.ts";
 
 export type ForkProfileVerification = "required" | "none";
 
-const forkProfileImports = ["fork_begin", "fork_restore", "fork_exit"] as const;
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+interface ModuleModel {
+  readonly types: readonly FunctionSignature[];
+  readonly funcTypes: readonly number[];
+  readonly tagTypes: readonly number[];
+  readonly functions: readonly DecodedFunction[];
+  readonly mayThrow: ReadonlySet<number>;
+}
 
-class BinaryReader {
-  offset = 0;
-  readonly bytes: Uint8Array;
-  constructor(bytes: Uint8Array) {
-    this.bytes = bytes;
+function computeMayThrow(functions: readonly DecodedFunction[]): Set<number> {
+  const mayThrow = new Set<number>();
+  const directCalls = new Map<number, Set<number>>();
+  for (const fn of functions) {
+    const callees = new Set<number>();
+    for (const instr of fn.instrs) {
+      if (
+        instr.kind === "throw" ||
+        instr.kind === "throw_ref" ||
+        instr.kind === "call_indirect" ||
+        instr.kind === "return_call_indirect"
+      ) {
+        mayThrow.add(fn.funcIndex);
+      } else if (instr.kind === "call" || instr.kind === "return_call") {
+        callees.add(instr.index!);
+      }
+    }
+    directCalls.set(fn.funcIndex, callees);
   }
-  byte(): number {
-    const value = this.bytes[this.offset++];
-    assert.ok(value !== undefined, "truncated Wasm byte");
-    return value;
-  }
-  integer(): number {
-    let value = 0;
-    let shift = 0;
-    for (;;) {
-      const byte = this.bytes[this.offset++];
-      assert.ok(byte !== undefined, "truncated Wasm integer");
-      value += (byte & 127) * 2 ** shift;
-      assert.ok(value <= 0xffff_ffff, "oversized Wasm integer");
-      if (!(byte & 128)) return value;
-      shift += 7;
-      assert.ok(shift < 35, "oversized Wasm integer");
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [caller, callees] of directCalls) {
+      if (mayThrow.has(caller)) continue;
+      for (const callee of callees) {
+        if (!mayThrow.has(callee)) continue;
+        mayThrow.add(caller);
+        changed = true;
+        break;
+      }
     }
   }
-  signed(maxBytes: number): number {
-    let result = 0;
-    let multiplier = 1;
-    for (let count = 0; count < maxBytes; count++) {
-      const byte = this.byte();
-      result += (byte & 127) * multiplier;
-      multiplier *= 128;
-      if (!(byte & 128)) return byte & 64 ? result - multiplier : result;
-    }
-    throw new Error("oversized signed Wasm integer");
-  }
-  slice(length: number): Uint8Array {
-    const start = this.offset;
-    this.offset += length;
-    assert.ok(this.offset <= this.bytes.length, "truncated Wasm section");
-    return this.bytes.subarray(start, this.offset);
-  }
-  name(): string {
-    return utf8Decoder.decode(this.slice(this.integer()));
-  }
-}
-
-const simdMemoryOpcodes = new Set([
-  0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x54, 0x55, 0x56, 0x57,
-  0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d,
-]);
-const simdLoadOpcodes = new Set([
-  0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x54, 0x55, 0x56, 0x57, 0x5c,
-  0x5d,
-]);
-const simdLaneOpcodes = new Set([
-  0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22,
-]);
-const simdNoImmediateRanges: readonly (readonly [number, number])[] = [
-  [0x0e, 0x14],
-  [0x23, 0x53],
-  [0x5e, 0x7f],
-  [0x80, 0x99],
-  [0x9b, 0x9f],
-  [0xa0, 0xa1],
-  [0xa3, 0xa4],
-  [0xa7, 0xae],
-  [0xb1, 0xb1],
-  [0xb5, 0xba],
-  [0xbc, 0xc1],
-  [0xc3, 0xc4],
-  [0xc7, 0xce],
-  [0xd1, 0xd1],
-  [0xd5, 0xe1],
-  [0xe3, 0xed],
-  [0xef, 0xff],
-];
-const legacyEhOpcodes = new Set([0x06, 0x07, 0x09, 0x18, 0x19]);
-
-function skipValueType(reader: BinaryReader, path: string): number {
-  const value = reader.byte();
-  if (
-    value === 0x7f ||
-    value === 0x7e ||
-    value === 0x7d ||
-    value === 0x7c ||
-    value === 0x7b ||
-    value === 0x69 ||
-    value === 0x70 ||
-    value === 0x6f
-  ) {
-    return value;
-  }
-  throw new Error(`${path}: unsupported Wasm value type 0x${value.toString(16)}`);
-}
-
-function skipBlockType(reader: BinaryReader, path: string): void {
-  const type = reader.signed(5);
-  if (type >= 0 || [-64, -1, -2, -3, -4, -5, -16, -17, -23].includes(type)) return;
-  throw new Error(`${path}: unsupported Wasm block type ${type}`);
-}
-
-function skipMemoryArg(reader: BinaryReader, path: string): void {
-  const align = reader.integer();
-  assert.ok(align < 64, `${path}: multi-memory or unknown memory argument flags`);
-  reader.integer();
-}
-
-function skipConstExpr(reader: BinaryReader, path: string, addressTaken: Set<number>): void {
-  for (;;) {
-    const opcode = reader.byte();
-    if (opcode === 0x0b) return;
-    if (opcode === 0x41 || opcode === 0xd0) {
-      reader.signed(5);
-      continue;
-    }
-    if (opcode === 0x42) {
-      reader.signed(10);
-      continue;
-    }
-    if (opcode === 0x43) {
-      reader.slice(4);
-      continue;
-    }
-    if (opcode === 0x44) {
-      reader.slice(8);
-      continue;
-    }
-    if (opcode === 0x23) {
-      reader.integer();
-      continue;
-    }
-    if (opcode === 0xd2) {
-      addressTaken.add(reader.integer());
-      continue;
-    }
-    if (opcode === 0xfd) {
-      const sub = reader.integer();
-      assert.equal(sub, 0x0c, `${path}: unsupported SIMD constant-expression opcode 0xfd:${sub}`);
-      reader.slice(16);
-      continue;
-    }
-    if (
-      opcode === 0x6a ||
-      opcode === 0x6b ||
-      opcode === 0x6c ||
-      opcode === 0x7c ||
-      opcode === 0x7d ||
-      opcode === 0x7e
-    ) {
-      continue;
-    }
-    throw new Error(`${path}: unsupported constant-expression opcode 0x${opcode.toString(16)}`);
-  }
-}
-
-function inspectGlobalSection(
-  path: string,
-  section: BinaryReader,
-  addressTaken: Set<number>,
-): number {
-  const count = section.integer();
-  let mutableIndex = -1;
-  for (let index = 0; index < count; index++) {
-    const valueType = skipValueType(section, path);
-    const mutable = section.byte();
-    assert.ok(mutable === 0 || mutable === 1, `${path}: invalid global mutability ${mutable}`);
-    skipConstExpr(section, path, addressTaken);
-    if (mutable === 0) continue;
-    assert.equal(
-      mutableIndex,
-      -1,
-      `${path}: fork profile allows only __stack_pointer as a mutable global (found second mutable global ${index})`,
-    );
-    assert.equal(
-      valueType,
-      0x7f,
-      `${path}: fork profile mutable global ${index} must be i32 __stack_pointer`,
-    );
-    mutableIndex = index;
-  }
-  return mutableIndex;
-}
-
-function skipFuncIdxVec(section: BinaryReader, addressTaken: Set<number>): void {
-  const count = section.integer();
-  for (let index = 0; index < count; index++) addressTaken.add(section.integer());
-}
-
-function skipConstExprVec(path: string, section: BinaryReader, addressTaken: Set<number>): void {
-  const count = section.integer();
-  for (let index = 0; index < count; index++) skipConstExpr(section, path, addressTaken);
-}
-
-function inspectElementSection(
-  path: string,
-  section: BinaryReader,
-  addressTaken: Set<number>,
-): void {
-  const count = section.integer();
-  for (let index = 0; index < count; index++) {
-    const flags = section.integer();
-    assert.ok(flags <= 7, `${path}: unsupported element segment flags ${flags}`);
-    assert.notEqual(flags & 3, 1, `${path}: fork profile forbids passive element segments`);
-    if (flags === 0) {
-      skipConstExpr(section, path, addressTaken);
-      skipFuncIdxVec(section, addressTaken);
-      continue;
-    }
-    if (flags === 2) {
-      section.integer();
-      skipConstExpr(section, path, addressTaken);
-      assert.equal(section.byte(), 0, `${path}: unsupported element kind`);
-      skipFuncIdxVec(section, addressTaken);
-      continue;
-    }
-    if (flags === 3) {
-      assert.equal(section.byte(), 0, `${path}: unsupported element kind`);
-      skipFuncIdxVec(section, addressTaken);
-      continue;
-    }
-    if (flags === 4) {
-      skipConstExpr(section, path, addressTaken);
-      skipConstExprVec(path, section, addressTaken);
-      continue;
-    }
-    if (flags === 6) {
-      section.integer();
-      skipConstExpr(section, path, addressTaken);
-      skipValueType(section, path);
-      skipConstExprVec(path, section, addressTaken);
-      continue;
-    }
-    skipValueType(section, path);
-    skipConstExprVec(path, section, addressTaken);
-  }
-}
-
-function inspectDataSection(
-  path: string,
-  section: BinaryReader,
-  addressTaken: Set<number>,
-): void {
-  const count = section.integer();
-  for (let index = 0; index < count; index++) {
-    const flags = section.integer();
-    assert.notEqual(flags, 1, `${path}: fork profile forbids passive data segments`);
-    assert.ok(flags === 0 || flags === 2, `${path}: unsupported data segment flags ${flags}`);
-    if (flags === 2) section.integer();
-    skipConstExpr(section, path, addressTaken);
-    section.slice(section.integer());
-  }
-}
-
-function inspectExportSection(
-  section: BinaryReader,
-  exportedFuncs: Set<number>,
-  exportedGlobals: { index: number; name: string }[],
-): void {
-  const count = section.integer();
-  for (let index = 0; index < count; index++) {
-    const name = section.name();
-    const kind = section.byte();
-    const target = section.integer();
-    if (kind === 0) exportedFuncs.add(target);
-    else if (kind === 3) exportedGlobals.push({ index: target, name });
-  }
-}
-
-function inspectNameSubsection(data: BinaryReader, target: Map<number, string>): void {
-  const count = data.integer();
-  for (let index = 0; index < count; index++) {
-    const itemIndex = data.integer();
-    target.set(itemIndex, data.name());
-  }
-}
-
-function inspectCustomSection(
-  section: BinaryReader,
-  funcNames: Map<number, string>,
-  globalNames: Map<number, string>,
-): void {
-  if (section.name() !== "name") return;
-  while (section.offset < section.bytes.length) {
-    const kind = section.integer();
-    const payload = new BinaryReader(section.slice(section.integer()));
-    if (kind === 1) inspectNameSubsection(payload, funcNames);
-    else if (kind === 7) inspectNameSubsection(payload, globalNames);
-  }
-}
-
-function verifyStackPointerIdentity(
-  path: string,
-  stackPointerGlobal: number,
-  globalNames: ReadonlyMap<number, string>,
-  exportedGlobals: readonly { readonly index: number; readonly name: string }[],
-): void {
-  for (const [index, name] of globalNames) {
-    if (index === stackPointerGlobal) continue;
-    assert.notEqual(
-      name,
-      "__stack_pointer",
-      `${path}: __stack_pointer global ${index} does not match sole mutable global ${stackPointerGlobal}`,
-    );
-  }
-  for (const entry of exportedGlobals) {
-    if (entry.index === stackPointerGlobal) {
-      assert.equal(
-        entry.name,
-        "__stack_pointer",
-        `${path}: fork profile mutable global ${entry.index} must be __stack_pointer (exported as ${entry.name})`,
-      );
-      continue;
-    }
-    assert.notEqual(
-      entry.name,
-      "__stack_pointer",
-      `${path}: exported __stack_pointer global ${entry.index} does not match sole mutable global ${stackPointerGlobal}`,
-    );
-  }
-  if (stackPointerGlobal < 0 || globalNames.size === 0) return;
-  assert.equal(
-    globalNames.get(stackPointerGlobal),
-    "__stack_pointer",
-    `${path}: fork profile mutable global ${stackPointerGlobal} must be named __stack_pointer`,
-  );
-}
-
-type DecodedInstrKind =
-  | "block"
-  | "loop"
-  | "if"
-  | "else"
-  | "end"
-  | "try_table"
-  | "br"
-  | "br_if"
-  | "br_table"
-  | "return"
-  | "unreachable"
-  | "throw"
-  | "call"
-  | "return_call"
-  | "call_indirect"
-  | "return_call_indirect"
-  | "local_get"
-  | "local_write"
-  | "global_set"
-  | "mem_load"
-  | "other";
-
-interface DecodedInstr {
-  readonly kind: DecodedInstrKind;
-  readonly index?: number;
-  readonly labels?: readonly number[];
-}
-
-function decodePrefixedFc(path: string, reader: BinaryReader): DecodedInstr {
-  const sub = reader.integer();
-  if (sub <= 7) return { kind: "other" };
-  if (sub === 8 || sub === 9 || sub === 13) {
-    throw new Error(`${path}: fork profile forbids passive segment instruction 0xfc:${sub}`);
-  }
-  if (sub === 10) {
-    assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
-    assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
-    return { kind: "mem_load" };
-  }
-  if (sub === 11) {
-    assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
-    return { kind: "other" };
-  }
-  if (sub === 12 || sub === 14 || sub === 15 || sub === 17) {
-    throw new Error(`${path}: fork profile forbids mutable table instructions`);
-  }
-  if (sub === 16) {
-    reader.integer();
-    return { kind: "other" };
-  }
-  throw new Error(`${path}: unsupported Wasm opcode 0xfc:${sub}`);
-}
-
-function decodeSimd(path: string, reader: BinaryReader): DecodedInstr {
-  const sub = reader.integer();
-  if (simdMemoryOpcodes.has(sub)) {
-    skipMemoryArg(reader, path);
-    if (sub >= 0x54 && sub <= 0x5b) reader.byte();
-    return { kind: simdLoadOpcodes.has(sub) ? "mem_load" : "other" };
-  }
-  if (sub === 0x0c || sub === 0x0d) {
-    reader.slice(16);
-    return { kind: "other" };
-  }
-  if (simdLaneOpcodes.has(sub)) {
-    reader.byte();
-    return { kind: "other" };
-  }
-  if (simdNoImmediateRanges.some(([start, end]) => sub >= start && sub <= end)) {
-    return { kind: "other" };
-  }
-  throw new Error(`${path}: unsupported SIMD opcode 0xfd:${sub}`);
-}
-
-function decodeAtomic(path: string, reader: BinaryReader): DecodedInstr {
-  const sub = reader.integer();
-  if (sub === 3) {
-    assert.equal(reader.byte(), 0, `${path}: invalid atomic.fence flags`);
-    return { kind: "other" };
-  }
-  if (sub === 0 || sub === 1 || sub === 2 || (sub >= 0x10 && sub <= 0x4e)) {
-    skipMemoryArg(reader, path);
-    const isLoad = (sub >= 0x10 && sub <= 0x16) || (sub >= 0x1e && sub <= 0x4e);
-    return { kind: isLoad ? "mem_load" : "other" };
-  }
-  throw new Error(`${path}: unsupported atomic opcode 0xfe:${sub}`);
-}
-
-function decodeTryTable(path: string, reader: BinaryReader): DecodedInstr {
-  skipBlockType(reader, path);
-  const count = reader.integer();
-  const labels: number[] = [];
-  for (let index = 0; index < count; index++) {
-    const clause = reader.byte();
-    if (clause === 0 || clause === 1) {
-      reader.integer();
-      labels.push(reader.integer());
-      continue;
-    }
-    if (clause === 2 || clause === 3) {
-      labels.push(reader.integer());
-      continue;
-    }
-    throw new Error(`${path}: unsupported try_table catch clause ${clause}`);
-  }
-  return { kind: "try_table", labels };
-}
-
-function decodeBrTable(reader: BinaryReader): DecodedInstr {
-  const count = reader.integer();
-  const labels: number[] = [];
-  for (let index = 0; index <= count; index++) labels.push(reader.integer());
-  return { kind: "br_table", labels };
-}
-
-function decodeControlOpcode(
-  path: string,
-  reader: BinaryReader,
-  opcode: number,
-): DecodedInstr | undefined {
-  if (opcode === 0x00) return { kind: "unreachable" };
-  if (opcode === 0x01) return { kind: "other" };
-  if (opcode === 0x02) {
-    skipBlockType(reader, path);
-    return { kind: "block" };
-  }
-  if (opcode === 0x03) {
-    skipBlockType(reader, path);
-    return { kind: "loop" };
-  }
-  if (opcode === 0x04) {
-    skipBlockType(reader, path);
-    return { kind: "if" };
-  }
-  if (opcode === 0x05) return { kind: "else" };
-  if (opcode === 0x08) {
-    reader.integer();
-    return { kind: "throw" };
-  }
-  if (opcode === 0x0a) return { kind: "throw" };
-  if (opcode === 0x0b) return { kind: "end" };
-  if (opcode === 0x0c) return { kind: "br", index: reader.integer() };
-  if (opcode === 0x0d) return { kind: "br_if", index: reader.integer() };
-  if (opcode === 0x0e) return decodeBrTable(reader);
-  if (opcode === 0x0f) return { kind: "return" };
-  if (opcode === 0x10) return { kind: "call", index: reader.integer() };
-  if (opcode === 0x11) {
-    reader.integer();
-    reader.integer();
-    return { kind: "call_indirect" };
-  }
-  if (opcode === 0x12) return { kind: "return_call", index: reader.integer() };
-  if (opcode === 0x13) {
-    reader.integer();
-    reader.integer();
-    return { kind: "return_call_indirect" };
-  }
-  if (opcode === 0x1f) return decodeTryTable(path, reader);
-  return undefined;
-}
-
-function decodeValueOpcode(
-  path: string,
-  reader: BinaryReader,
-  opcode: number,
-  addressTaken: Set<number>,
-): DecodedInstr {
-  if (opcode === 0x1a || opcode === 0x1b || opcode === 0xd1) return { kind: "other" };
-  if (opcode === 0x1c) {
-    const count = reader.integer();
-    for (let index = 0; index < count; index++) skipValueType(reader, path);
-    return { kind: "other" };
-  }
-  if (opcode === 0x20) return { kind: "local_get", index: reader.integer() };
-  if (opcode === 0x21 || opcode === 0x22) return { kind: "local_write", index: reader.integer() };
-  if (opcode === 0x23 || opcode === 0x25) {
-    reader.integer();
-    return { kind: "other" };
-  }
-  if (opcode === 0x24) return { kind: "global_set", index: reader.integer() };
-  if (opcode === 0x26) throw new Error(`${path}: fork profile forbids mutable table instructions`);
-  if (opcode >= 0x28 && opcode <= 0x35) {
-    skipMemoryArg(reader, path);
-    return { kind: "mem_load" };
-  }
-  if (opcode >= 0x36 && opcode <= 0x3e) {
-    skipMemoryArg(reader, path);
-    return { kind: "other" };
-  }
-  if (opcode === 0x3f || opcode === 0x40) {
-    assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
-    return { kind: "other" };
-  }
-  if (opcode === 0x41 || opcode === 0xd0) {
-    reader.signed(5);
-    return { kind: "other" };
-  }
-  if (opcode === 0x42) {
-    reader.signed(10);
-    return { kind: "other" };
-  }
-  if (opcode === 0x43) {
-    reader.slice(4);
-    return { kind: "other" };
-  }
-  if (opcode === 0x44) {
-    reader.slice(8);
-    return { kind: "other" };
-  }
-  if (opcode >= 0x45 && opcode <= 0xc4) return { kind: "other" };
-  if (opcode === 0xd2) {
-    addressTaken.add(reader.integer());
-    return { kind: "other" };
-  }
-  if (opcode === 0xfc) return decodePrefixedFc(path, reader);
-  if (opcode === 0xfd) return decodeSimd(path, reader);
-  if (opcode === 0xfe) return decodeAtomic(path, reader);
-  throw new Error(`${path}: unsupported Wasm opcode 0x${opcode.toString(16)}`);
-}
-
-function decodeOpcode(
-  path: string,
-  reader: BinaryReader,
-  opcode: number,
-  addressTaken: Set<number>,
-): DecodedInstr {
-  if (legacyEhOpcodes.has(opcode)) {
-    throw new Error(
-      `${path}: fork profile forbids legacy EH opcodes; compile and link with -wasm-use-legacy-eh=false`,
-    );
-  }
-  return decodeControlOpcode(path, reader, opcode) ?? decodeValueOpcode(path, reader, opcode, addressTaken);
-}
-
-interface DecodedFunction {
-  readonly funcIndex: number;
-  readonly name: string;
-  readonly instrs: readonly DecodedInstr[];
-}
-
-function decodeFunctionBody(
-  path: string,
-  funcIndex: number,
-  name: string,
-  bodyBytes: Uint8Array,
-  addressTaken: Set<number>,
-): DecodedFunction {
-  const reader = new BinaryReader(bodyBytes);
-  const localGroups = reader.integer();
-  for (let group = 0; group < localGroups; group++) {
-    reader.integer();
-    skipValueType(reader, path);
-  }
-  const instrs: DecodedInstr[] = [];
-  let depth = 0;
-  for (;;) {
-    const instr = decodeOpcode(path, reader, reader.byte(), addressTaken);
-    instrs.push(instr);
-    if (
-      instr.kind === "block" ||
-      instr.kind === "loop" ||
-      instr.kind === "if" ||
-      instr.kind === "try_table"
-    ) {
-      depth++;
-      continue;
-    }
-    if (instr.kind !== "end") continue;
-    if (depth === 0) break;
-    depth--;
-  }
-  assert.equal(reader.offset, bodyBytes.length, `${path}: trailing bytes in function ${name}`);
-  return { funcIndex, name, instrs };
+  return mayThrow;
 }
 
 interface ControlFrame {
   readonly kind: "func" | "block" | "loop" | "if" | "try_table";
   readonly startIdx: number;
+  readonly paramCount: number;
+  readonly resultCount: number;
+  readonly branchArity: number;
   elseIdx?: number;
   endIdx: number;
   branchTarget: number;
 }
 
+interface ResolvedTryClause {
+  readonly kind: TryClauseKind;
+  readonly tag?: number;
+  readonly targetFrame: ControlFrame;
+  readonly pushedCount: number;
+}
+
 interface TryTableScope {
   readonly startIdx: number;
   readonly endIdx: number;
-  readonly catchTargets: readonly number[];
+  readonly clauses: readonly ResolvedTryClause[];
+}
+
+interface ExceptionEdge {
+  readonly from: number;
+  readonly to: number;
+  readonly scopeStartIdx: number;
+  readonly targetFrame: ControlFrame;
+  readonly pushedCount: number;
 }
 
 interface FunctionCfg {
-  readonly succ: readonly (readonly number[])[];
-  readonly preds: readonly (readonly number[])[];
-  readonly catchTargets: readonly number[];
-  readonly tryTables: readonly TryTableScope[];
+  readonly normalSucc: readonly (readonly number[])[];
+  readonly normalPreds: readonly (readonly number[])[];
+  readonly allSucc: readonly (readonly number[])[];
+  readonly allPreds: readonly (readonly number[])[];
+  readonly excEdges: readonly ExceptionEdge[];
+  readonly excEdgesFrom: readonly (readonly ExceptionEdge[])[];
+  readonly enclosingTryStarts: readonly (readonly number[])[];
+  readonly blockFrames: ReadonlyMap<number, ControlFrame>;
+  readonly elseFrames: ReadonlyMap<number, ControlFrame>;
+  readonly endFrames: ReadonlyMap<number, ControlFrame>;
+  readonly branchTargets: ReadonlyMap<number, readonly ControlFrame[]>;
 }
 
 function resolveControlLabel(
@@ -647,79 +118,165 @@ function frameBranchTarget(frame: ControlFrame, endIdx: number): number {
   return endIdx + 1;
 }
 
-function connectCfgInstruction(
+function clausePushedCount(
+  path: string,
+  clause: TryTableClause,
+  model: ModuleModel,
+): number {
+  if (clause.kind === "catch_all") return 0;
+  if (clause.kind === "catch_all_ref") return 1;
+  const tagTypeIdx = model.tagTypes[clause.tag!];
+  assert.ok(tagTypeIdx !== undefined, `${path}: invalid exception tag index ${clause.tag}`);
+  const sig = model.types[tagTypeIdx];
+  assert.ok(sig !== undefined, `${path}: invalid tag type index ${tagTypeIdx}`);
+  return sig.params.length + (clause.kind === "catch_ref" ? 1 : 0);
+}
+
+function canInstrThrow(instr: DecodedInstr, mayThrow: ReadonlySet<number>): boolean {
+  if (instr.kind === "throw" || instr.kind === "throw_ref" || instr.kind === "call_indirect") {
+    return true;
+  }
+  return instr.kind === "call" && mayThrow.has(instr.index!);
+}
+
+function emitExceptionEdgesForInstr(
+  index: number,
+  instr: DecodedInstr,
+  activeTryScopes: readonly TryTableScope[],
+  excEdges: ExceptionEdge[],
+  excEdgesFrom: ExceptionEdge[][],
+  addAllEdge: (from: number, to: number) => void,
+): void {
+  const knownTag = instr.kind === "throw" ? instr.index : undefined;
+  const interceptedTags = new Set<number>();
+  for (let depth = activeTryScopes.length - 1; depth >= 0; depth--) {
+    const scope = activeTryScopes[depth]!;
+    for (const clause of scope.clauses) {
+      if (clause.kind === "catch_all" || clause.kind === "catch_all_ref") {
+        const edge: ExceptionEdge = {
+          from: index,
+          to: clause.targetFrame.branchTarget,
+          scopeStartIdx: scope.startIdx,
+          targetFrame: clause.targetFrame,
+          pushedCount: clause.pushedCount,
+        };
+        excEdges.push(edge);
+        excEdgesFrom[index]!.push(edge);
+        addAllEdge(index, edge.to);
+        return;
+      }
+      const tag = clause.tag!;
+      if (knownTag !== undefined && tag !== knownTag) continue;
+      if (interceptedTags.has(tag)) continue;
+      interceptedTags.add(tag);
+      const edge: ExceptionEdge = {
+        from: index,
+        to: clause.targetFrame.branchTarget,
+        scopeStartIdx: scope.startIdx,
+        targetFrame: clause.targetFrame,
+        pushedCount: clause.pushedCount,
+      };
+      excEdges.push(edge);
+      excEdgesFrom[index]!.push(edge);
+      addAllEdge(index, edge.to);
+      if (knownTag !== undefined) return;
+    }
+  }
+}
+
+function connectNormalInstruction(
   index: number,
   last: number,
   instr: DecodedInstr,
   blockFrames: ReadonlyMap<number, ControlFrame>,
   elseFrames: ReadonlyMap<number, ControlFrame>,
   branchTargets: ReadonlyMap<number, readonly ControlFrame[]>,
-  addEdge: (from: number, to: number) => void,
+  addNormal: (from: number, to: number) => void,
 ): void {
   if (
     instr.kind === "unreachable" ||
     instr.kind === "return" ||
     instr.kind === "return_call" ||
     instr.kind === "return_call_indirect" ||
-    instr.kind === "throw"
+    instr.kind === "throw" ||
+    instr.kind === "throw_ref"
   ) {
     return;
   }
   if (instr.kind === "br" || instr.kind === "br_table") {
-    for (const frame of branchTargets.get(index)!) addEdge(index, frame.branchTarget);
+    for (const frame of branchTargets.get(index)!) addNormal(index, frame.branchTarget);
     return;
   }
   if (instr.kind === "br_if") {
-    addEdge(index, index + 1);
-    addEdge(index, branchTargets.get(index)![0]!.branchTarget);
+    addNormal(index, index + 1);
+    addNormal(index, branchTargets.get(index)![0]!.branchTarget);
     return;
   }
   if (instr.kind === "if") {
     const frame = blockFrames.get(index)!;
-    addEdge(index, index + 1);
-    addEdge(index, frame.elseIdx !== undefined ? frame.elseIdx + 1 : frame.endIdx + 1);
+    addNormal(index, index + 1);
+    addNormal(index, frame.elseIdx !== undefined ? frame.elseIdx + 1 : frame.endIdx + 1);
     return;
   }
   if (instr.kind === "else") {
-    addEdge(index, elseFrames.get(index)!.endIdx + 1);
+    addNormal(index, elseFrames.get(index)!.endIdx + 1);
     return;
   }
   if (instr.kind === "end") {
-    if (index < last) addEdge(index, index + 1);
+    if (index < last) addNormal(index, index + 1);
     return;
   }
-  addEdge(index, index + 1);
+  addNormal(index, index + 1);
 }
 
-function buildFunctionCfg(path: string, fn: DecodedFunction): FunctionCfg {
+function buildFunctionCfg(path: string, fn: DecodedFunction, model: ModuleModel): FunctionCfg {
   const { instrs, name } = fn;
   const last = instrs.length - 1;
-  const root: ControlFrame = { kind: "func", startIdx: -1, endIdx: last, branchTarget: last };
+  const root: ControlFrame = {
+    kind: "func",
+    startIdx: -1,
+    paramCount: fn.paramCount,
+    resultCount: fn.resultCount,
+    branchArity: fn.resultCount,
+    endIdx: last,
+    branchTarget: last,
+  };
   const stack: ControlFrame[] = [root];
+  const tryStack: TryTableScope[] = [];
+  const activeTriesPerInstr: (readonly TryTableScope[])[] = new Array(instrs.length);
   const blockFrames = new Map<number, ControlFrame>();
   const elseFrames = new Map<number, ControlFrame>();
+  const endFrames = new Map<number, ControlFrame>();
   const branchTargets = new Map<number, ControlFrame[]>();
-  const rawTryTables: { readonly frame: ControlFrame; readonly targets: ControlFrame[] }[] = [];
 
   for (let index = 0; index < instrs.length; index++) {
     const instr = instrs[index]!;
+    activeTriesPerInstr[index] = tryStack.slice();
     if (
       instr.kind === "block" ||
       instr.kind === "loop" ||
       instr.kind === "if" ||
       instr.kind === "try_table"
     ) {
-      const catchFrames =
-        instr.kind === "try_table" && instr.labels
-          ? instr.labels.map((label) => resolveControlLabel(path, name, stack, label))
-          : undefined;
+      const arity = instr.blockArity!;
       const frame: ControlFrame = {
         kind: instr.kind,
         startIdx: index,
+        paramCount: arity.params,
+        resultCount: arity.results,
+        branchArity: instr.kind === "loop" ? arity.params : arity.results,
         endIdx: -1,
         branchTarget: -1,
       };
-      if (catchFrames) rawTryTables.push({ frame, targets: catchFrames });
+      if (instr.kind === "try_table" && instr.clauses) {
+        const clauses = instr.clauses.map((clause) => ({
+          kind: clause.kind,
+          tag: clause.tag,
+          targetFrame: resolveControlLabel(path, name, stack, clause.label),
+          pushedCount: clausePushedCount(path, clause, model),
+        }));
+        tryStack.push({ startIdx: index, endIdx: -1, clauses });
+      }
       stack.push(frame);
       blockFrames.set(index, frame);
       continue;
@@ -736,6 +293,8 @@ function buildFunctionCfg(path: string, fn: DecodedFunction): FunctionCfg {
       assert.ok(frame !== undefined, `${path}: unmatched end in ${name}`);
       frame.endIdx = index;
       frame.branchTarget = frameBranchTarget(frame, index);
+      endFrames.set(index, frame);
+      if (frame.kind === "try_table") tryStack.pop();
       continue;
     }
     if (instr.kind === "br" || instr.kind === "br_if") {
@@ -751,31 +310,50 @@ function buildFunctionCfg(path: string, fn: DecodedFunction): FunctionCfg {
   }
   assert.equal(stack.length, 0, `${path}: unclosed block in ${name}`);
 
-  const succ: number[][] = Array.from({ length: instrs.length }, () => []);
-  const preds: number[][] = Array.from({ length: instrs.length }, () => []);
-  const addEdge = (from: number, to: number) => {
-    if (succ[from]!.includes(to)) return;
-    succ[from]!.push(to);
-    preds[to]!.push(from);
+  const normalSucc: number[][] = Array.from({ length: instrs.length }, () => []);
+  const normalPreds: number[][] = Array.from({ length: instrs.length }, () => []);
+  const allSucc: number[][] = Array.from({ length: instrs.length }, () => []);
+  const allPreds: number[][] = Array.from({ length: instrs.length }, () => []);
+  const excEdges: ExceptionEdge[] = [];
+  const excEdgesFrom: ExceptionEdge[][] = Array.from({ length: instrs.length }, () => []);
+
+  const addAllEdge = (from: number, to: number) => {
+    if (allSucc[from]!.includes(to)) return;
+    allSucc[from]!.push(to);
+    allPreds[to]!.push(from);
   };
+  const addNormal = (from: number, to: number) => {
+    if (!normalSucc[from]!.includes(to)) {
+      normalSucc[from]!.push(to);
+      normalPreds[to]!.push(from);
+    }
+    addAllEdge(from, to);
+  };
+
   for (let index = 0; index < instrs.length; index++) {
-    connectCfgInstruction(
-      index,
-      last,
-      instrs[index]!,
-      blockFrames,
-      elseFrames,
-      branchTargets,
-      addEdge,
-    );
+    const instr = instrs[index]!;
+    connectNormalInstruction(index, last, instr, blockFrames, elseFrames, branchTargets, addNormal);
+    const activeTries = activeTriesPerInstr[index]!;
+    if (activeTries.length > 0 && canInstrThrow(instr, model.mayThrow)) {
+      emitExceptionEdgesForInstr(index, instr, activeTries, excEdges, excEdgesFrom, addAllEdge);
+    }
   }
-  const tryTables: TryTableScope[] = rawTryTables.map(({ frame, targets }) => ({
-    startIdx: frame.startIdx,
-    endIdx: frame.endIdx,
-    catchTargets: Array.from(new Set(targets.map((target) => target.branchTarget))),
-  }));
-  const catchTargets = Array.from(new Set(tryTables.flatMap((scope) => scope.catchTargets)));
-  return { succ, preds, catchTargets, tryTables };
+  const enclosingTryStarts = activeTriesPerInstr.map((scopes) =>
+    scopes.map((scope) => scope.startIdx),
+  );
+  return {
+    normalSucc,
+    normalPreds,
+    allSucc,
+    allPreds,
+    excEdges,
+    excEdgesFrom,
+    enclosingTryStarts,
+    blockFrames,
+    elseFrames,
+    endFrames,
+    branchTargets,
+  };
 }
 
 function reachableNodes(
@@ -800,6 +378,87 @@ function reachableNodes(
     }
   }
   return visited;
+}
+
+function computeReversePostorder(
+  succ: readonly (readonly number[])[],
+  nodeCount: number,
+): { readonly order: number[]; readonly rpoIndex: Int32Array } {
+  const visited = new Uint8Array(nodeCount);
+  const postorder: number[] = [];
+  const stackNode: number[] = [0];
+  const stackChild: number[] = [0];
+  visited[0] = 1;
+  while (stackNode.length > 0) {
+    const top = stackNode.length - 1;
+    const node = stackNode[top]!;
+    const childIdx = stackChild[top]!;
+    const children = succ[node]!;
+    if (childIdx < children.length) {
+      stackChild[top] = childIdx + 1;
+      const next = children[childIdx]!;
+      if (visited[next]) continue;
+      visited[next] = 1;
+      stackNode.push(next);
+      stackChild.push(0);
+      continue;
+    }
+    stackNode.pop();
+    stackChild.pop();
+    postorder.push(node);
+  }
+  const order = postorder.toReversed();
+  const rpoIndex = new Int32Array(nodeCount).fill(-1);
+  for (let idx = 0; idx < order.length; idx++) rpoIndex[order[idx]!] = idx;
+  return { order, rpoIndex };
+}
+
+function intersectDominators(
+  idom: Int32Array,
+  rpoIndex: Int32Array,
+  left: number,
+  right: number,
+): number {
+  let finger1 = left;
+  let finger2 = right;
+  while (finger1 !== finger2) {
+    while (rpoIndex[finger1]! > rpoIndex[finger2]!) finger1 = idom[finger1]!;
+    while (rpoIndex[finger2]! > rpoIndex[finger1]!) finger2 = idom[finger2]!;
+  }
+  return finger1;
+}
+
+function computeImmediateDominators(cfg: FunctionCfg, nodeCount: number): Int32Array {
+  const { order, rpoIndex } = computeReversePostorder(cfg.allSucc, nodeCount);
+  const idom = new Int32Array(nodeCount).fill(-1);
+  idom[0] = 0;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let idx = 1; idx < order.length; idx++) {
+      const node = order[idx]!;
+      let nextIdom = -1;
+      for (const pred of cfg.allPreds[node]!) {
+        if (idom[pred] === -1) continue;
+        nextIdom = nextIdom === -1 ? pred : intersectDominators(idom, rpoIndex, pred, nextIdom);
+      }
+      if (nextIdom !== -1 && idom[node] !== nextIdom) {
+        idom[node] = nextIdom;
+        changed = true;
+      }
+    }
+  }
+  return idom;
+}
+
+function dominates(idom: Int32Array, dominator: number, node: number): boolean {
+  let cursor = node;
+  while (cursor !== -1) {
+    if (cursor === dominator) return true;
+    if (cursor === 0) return false;
+    cursor = idom[cursor]!;
+  }
+  return false;
 }
 
 function isCallInstr(instr: DecodedInstr): boolean {
@@ -851,10 +510,10 @@ function verifyFrameFreeLandingHelper(
   const preSeeds: number[] = [];
   const postSeeds: number[] = [];
   for (const site of sites) {
-    for (const pred of cfg.preds[site]!) preSeeds.push(pred);
-    for (const next of cfg.succ[site]!) postSeeds.push(next);
+    for (const pred of cfg.normalPreds[site]!) preSeeds.push(pred);
+    for (const next of cfg.normalSucc[site]!) postSeeds.push(next);
   }
-  const preNodes = reachableNodes(cfg.preds, preSeeds, siteSet);
+  const preNodes = reachableNodes(cfg.normalPreds, preSeeds, siteSet);
   for (const node of preNodes) {
     if (siteSet.has(node)) continue;
     assert.ok(
@@ -862,11 +521,11 @@ function verifyFrameFreeLandingHelper(
       `${path}: fork landing helper ${fn.name} calls an unverified function before fork_restore`,
     );
   }
-  const postNodes = reachableNodes(cfg.succ, postSeeds);
+  const postNodes = reachableNodes(cfg.normalSucc, postSeeds);
   for (const node of postNodes) {
     const instr = fn.instrs[node]!;
     assert.ok(
-      instr.kind !== "mem_load",
+      instr.kind !== "mem_load" && instr.kind !== "mem_copy",
       `${path}: fork landing helper ${fn.name} reads linear memory after fork_restore`,
     );
     assert.ok(
@@ -876,85 +535,671 @@ function verifyFrameFreeLandingHelper(
   }
 }
 
-function findOwningCatchForward(
-  cfg: FunctionCfg,
-  site: number,
-  siteSet: ReadonlySet<number>,
-): Set<number> | undefined {
-  const enclosing = cfg.tryTables
-    .filter((scope) => scope.startIdx < site && site < scope.endIdx && scope.catchTargets.length > 0)
-    .toSorted((left, right) => right.startIdx - left.startIdx);
-  for (const scope of enclosing) {
-    const forward = reachableNodes(cfg.succ, scope.catchTargets, siteSet);
-    if (forward.has(site)) return forward;
-  }
-  const fallback = reachableNodes(cfg.succ, cfg.catchTargets, siteSet);
-  return fallback.has(site) ? fallback : undefined;
+// Abstract provenance lattice for EH landing caller verification:
+//   0 = Bottom (unreached)
+//   1 = Safe (non-stack / pre-snapshot in-frame / constants / loads / call returns)
+//   2 = PreSp (non-dominating pre-snapshot SP)
+//   3 = PostStack (TOP: post-snapshot stack allocation or value derived from one)
+//   >= 10 = PreFrame(defIdx) = 10 + defIdx (proven dominating pre-snapshot frame base)
+const PROV_BOTTOM = 0;
+const PROV_SAFE = 1;
+const PROV_PRE_SP = 2;
+const PROV_POST_STACK = 3;
+const PROV_PRE_FRAME_BASE = 10;
+
+function isPreFrame(value: number): boolean {
+  return value >= PROV_PRE_FRAME_BASE;
 }
 
-function verifyEhLandingSite(
+function isStackBase(value: number): boolean {
+  return value === PROV_PRE_SP || value >= PROV_PRE_FRAME_BASE;
+}
+
+function joinProv(left: number, right: number): number {
+  if (left === PROV_BOTTOM) return right;
+  if (right === PROV_BOTTOM) return left;
+  if (left === right) return left;
+  if (left === PROV_POST_STACK || right === PROV_POST_STACK) return PROV_POST_STACK;
+  return PROV_SAFE;
+}
+
+interface AbstractState {
+  readonly locals: number[];
+  readonly stack: number[];
+  readonly consts: (number | undefined)[];
+  sp: number;
+}
+
+function cloneState(state: AbstractState): AbstractState {
+  return {
+    locals: state.locals.slice(),
+    stack: state.stack.slice(),
+    consts: state.consts.slice(),
+    sp: state.sp,
+  };
+}
+
+function mergeIntoState(
+  states: (AbstractState | undefined)[],
+  target: number,
+  incoming: AbstractState,
+  queue: number[],
+  inQueue: Uint8Array,
+): void {
+  const existing = states[target];
+  if (!existing) {
+    states[target] = cloneState(incoming);
+    if (!inQueue[target]) {
+      inQueue[target] = 1;
+      queue.push(target);
+    }
+    return;
+  }
+  let changed = false;
+  const nextSp = joinProv(existing.sp, incoming.sp);
+  if (nextSp !== existing.sp) {
+    existing.sp = nextSp;
+    changed = true;
+  }
+  for (let index = 0; index < existing.locals.length; index++) {
+    const joined = joinProv(existing.locals[index]!, incoming.locals[index]!);
+    if (joined !== existing.locals[index]) {
+      existing.locals[index] = joined;
+      changed = true;
+    }
+  }
+  const depth = Math.min(existing.stack.length, incoming.stack.length);
+  for (let index = 0; index < depth; index++) {
+    const joined = joinProv(existing.stack[index]!, incoming.stack[index]!);
+    if (joined !== existing.stack[index]) {
+      existing.stack[index] = joined;
+      changed = true;
+    }
+    if (existing.consts[index] !== incoming.consts[index]) {
+      existing.consts[index] = undefined;
+    }
+  }
+  if (changed && !inQueue[target]) {
+    inQueue[target] = 1;
+    queue.push(target);
+  }
+}
+
+interface AnalysisContext {
+  readonly path: string;
+  readonly fn: DecodedFunction;
+  readonly cfg: FunctionCfg;
+  readonly model: ModuleModel;
+  readonly idom: Int32Array;
+  readonly stackPointerGlobal: number;
+  readonly site: number;
+  readonly catchTarget: number;
+  readonly catchPath: ReadonlySet<number>;
+  readonly childRegion: ReadonlySet<number>;
+  readonly postSnapshot: ReadonlySet<number>;
+  readonly phase: "A" | "B";
+  readonly frameEntryHeight: Map<ControlFrame, number>;
+}
+
+function popValue(state: AbstractState): { readonly prov: number; readonly constVal?: number } {
+  const prov = state.stack.pop() ?? PROV_SAFE;
+  const constVal = state.consts.pop();
+  return { prov, constVal };
+}
+
+function pushValue(state: AbstractState, prov: number, constVal?: number): void {
+  state.stack.push(prov);
+  state.consts.push(constVal);
+}
+
+function popMany(state: AbstractState, count: number): number[] {
+  const values: number[] = [];
+  for (let idx = 0; idx < count; idx++) values.push(popValue(state).prov);
+  return values;
+}
+
+function pushSafeMany(state: AbstractState, count: number): void {
+  for (let idx = 0; idx < count; idx++) pushValue(state, PROV_SAFE);
+}
+
+function checkNoPostStack(ctx: AnalysisContext, values: readonly number[], reason: string): void {
+  if (ctx.phase !== "B") return;
+  for (const value of values) {
+    assert.notEqual(
+      value,
+      PROV_POST_STACK,
+      `${ctx.path}: fork landing continuation in ${ctx.fn.name} ${reason}`,
+    );
+  }
+}
+
+function branchStateForFrame(
+  state: AbstractState,
+  frame: ControlFrame,
+  frameEntryHeight: ReadonlyMap<ControlFrame, number>,
+): AbstractState {
+  const baseHeight = frameEntryHeight.get(frame) ?? 0;
+  const arity = frame.branchArity;
+  const carried = arity > 0 ? state.stack.slice(Math.max(0, state.stack.length - arity)) : [];
+  const carriedConsts =
+    arity > 0 ? state.consts.slice(Math.max(0, state.consts.length - arity)) : [];
+  const nextStack = state.stack.slice(0, baseHeight).concat(carried);
+  const nextConsts = state.consts.slice(0, baseHeight).concat(carriedConsts);
+  return { locals: state.locals.slice(), stack: nextStack, consts: nextConsts, sp: state.sp };
+}
+
+function exceptionStateForEdge(
+  state: AbstractState,
+  edge: ExceptionEdge,
+  frameEntryHeight: ReadonlyMap<ControlFrame, number>,
+): AbstractState {
+  const baseHeight = frameEntryHeight.get(edge.targetFrame) ?? 0;
+  const nextStack = state.stack.slice(0, baseHeight);
+  const nextConsts = state.consts.slice(0, baseHeight);
+  for (let idx = 0; idx < edge.pushedCount; idx++) {
+    nextStack.push(PROV_SAFE);
+    nextConsts.push(undefined);
+  }
+  return { locals: state.locals.slice(), stack: nextStack, consts: nextConsts, sp: state.sp };
+}
+
+function evalStackArithmetic(
+  ctx: AnalysisContext,
+  index: number,
+  isSub: boolean,
+  lhs: { readonly prov: number; readonly constVal?: number },
+  rhs: { readonly prov: number; readonly constVal?: number },
+): number {
+  if (lhs.prov === PROV_POST_STACK || rhs.prov === PROV_POST_STACK) return PROV_POST_STACK;
+  const isAllocation =
+    (isSub && isStackBase(lhs.prov)) ||
+    (!isSub && isStackBase(lhs.prov) && rhs.constVal !== undefined && rhs.constVal < 0) ||
+    (!isSub && isStackBase(rhs.prov) && lhs.constVal !== undefined && lhs.constVal < 0);
+  if (!isAllocation) return PROV_SAFE;
+  if (ctx.phase === "B") return PROV_SAFE;
+  if (ctx.postSnapshot.has(index)) return PROV_POST_STACK;
+  const dominatesLanding =
+    dominates(ctx.idom, index, ctx.site) && dominates(ctx.idom, index, ctx.catchTarget);
+  return dominatesLanding ? PROV_PRE_FRAME_BASE + index : PROV_PRE_SP;
+}
+
+function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractState): void {
+  const { prov } = popValue(state);
+  const instr = ctx.fn.instrs[index]!;
+  if (instr.index !== ctx.stackPointerGlobal) return;
+  if (ctx.phase === "B") {
+    assert.notEqual(
+      prov,
+      PROV_POST_STACK,
+      `${ctx.path}: fork landing continuation in ${ctx.fn.name} writes post-snapshot stack address to __stack_pointer`,
+    );
+    state.sp = PROV_PRE_SP;
+    return;
+  }
+  if (ctx.catchPath.has(index)) {
+    assert.ok(
+      isPreFrame(prov),
+      `${ctx.path}: fork landing path in ${ctx.fn.name} writes non-pre-snapshot value to __stack_pointer before fork_restore`,
+    );
+    state.sp = prov;
+    return;
+  }
+  if (ctx.childRegion.has(index)) {
+    if (isPreFrame(prov)) {
+      state.sp = prov;
+      return;
+    }
+    state.sp = PROV_POST_STACK;
+    const prev = index > 0 ? ctx.fn.instrs[index - 1] : undefined;
+    if (prev && (prev.kind === "local_get" || prev.kind === "local_tee")) {
+      state.locals[prev.index!] = PROV_POST_STACK;
+    }
+    return;
+  }
+  if (prov === PROV_POST_STACK) {
+    state.sp = PROV_POST_STACK;
+    return;
+  }
+  state.sp = isPreFrame(prov) ? prov : PROV_PRE_SP;
+}
+
+function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractState): boolean {
+  const instr = ctx.fn.instrs[index]!;
+  if (instr.kind === "call" || instr.kind === "return_call") {
+    const sig = ctx.model.types[ctx.model.funcTypes[instr.index!]!]!;
+    const args = popMany(state, sig.params.length);
+    checkNoPostStack(ctx, args, "passes a post-snapshot stack address to a callee");
+    if (instr.kind === "call") pushSafeMany(state, sig.results.length);
+    return true;
+  }
+  if (instr.kind === "call_indirect" || instr.kind === "return_call_indirect") {
+    const sig = ctx.model.types[instr.index!]!;
+    const args = popMany(state, sig.params.length + 1);
+    checkNoPostStack(ctx, args, "passes a post-snapshot stack address to an indirect callee");
+    if (instr.kind === "call_indirect") pushSafeMany(state, sig.results.length);
+    return true;
+  }
+  if (instr.kind === "mem_load") {
+    const args = popMany(state, instr.pops ?? 1);
+    checkNoPostStack(ctx, args, "reads linear memory through a post-snapshot stack address");
+    pushSafeMany(state, instr.pushes ?? 1);
+    return true;
+  }
+  if (instr.kind === "mem_store") {
+    const args = popMany(state, instr.pops ?? 2);
+    checkNoPostStack(ctx, args, "writes linear memory using a post-snapshot stack address");
+    return true;
+  }
+  if (instr.kind === "mem_copy") {
+    const args = popMany(state, instr.pops ?? 3);
+    checkNoPostStack(ctx, args, "copies linear memory using a post-snapshot stack address");
+    return true;
+  }
+  return false;
+}
+
+function applyNonControlEffect(ctx: AnalysisContext, index: number, state: AbstractState): void {
+  const instr = ctx.fn.instrs[index]!;
+  if (handleCallOrMem(ctx, index, state)) return;
+  if (instr.kind === "local_get") {
+    pushValue(state, state.locals[instr.index!] ?? PROV_SAFE);
+    return;
+  }
+  if (instr.kind === "local_set") {
+    state.locals[instr.index!] = popValue(state).prov;
+    return;
+  }
+  if (instr.kind === "local_tee") {
+    const value = popValue(state);
+    state.locals[instr.index!] = value.prov;
+    pushValue(state, value.prov, value.constVal);
+    return;
+  }
+  if (instr.kind === "global_get") {
+    if (instr.index !== ctx.stackPointerGlobal) {
+      pushValue(state, PROV_SAFE);
+      return;
+    }
+    if (ctx.phase === "B") {
+      pushValue(state, PROV_PRE_SP);
+      return;
+    }
+    if (ctx.postSnapshot.has(index)) {
+      pushValue(state, state.sp === PROV_POST_STACK ? PROV_POST_STACK : state.sp);
+      return;
+    }
+    if (state.sp === PROV_POST_STACK) {
+      pushValue(state, PROV_POST_STACK);
+      return;
+    }
+    const dom = dominates(ctx.idom, index, ctx.site) && dominates(ctx.idom, index, ctx.catchTarget);
+    pushValue(state, dom ? PROV_PRE_FRAME_BASE + index : PROV_PRE_SP);
+    return;
+  }
+  if (instr.kind === "global_set") {
+    handleGlobalSet(ctx, index, state);
+    return;
+  }
+  if (instr.kind === "i32_const") {
+    pushValue(state, PROV_SAFE, instr.constValue);
+    return;
+  }
+  if (instr.kind === "i32_add" || instr.kind === "i32_sub") {
+    const rhs = popValue(state);
+    const lhs = popValue(state);
+    pushValue(state, evalStackArithmetic(ctx, index, instr.kind === "i32_sub", lhs, rhs));
+    return;
+  }
+  if (instr.kind === "select") {
+    popValue(state);
+    const val2 = popValue(state).prov;
+    const val1 = popValue(state).prov;
+    pushValue(state, joinProv(val1, val2));
+    return;
+  }
+  if (instr.kind === "drop") {
+    popValue(state);
+    return;
+  }
+  if (instr.kind === "other") {
+    const operands = popMany(state, instr.pops ?? 0);
+    const tainted = operands.includes(PROV_POST_STACK);
+    for (let idx = 0; idx < (instr.pushes ?? 0); idx++) {
+      pushValue(state, tainted ? PROV_POST_STACK : PROV_SAFE);
+    }
+  }
+}
+
+function propagateControlSuccessors(
+  ctx: AnalysisContext,
+  index: number,
+  state: AbstractState,
+  states: (AbstractState | undefined)[],
+  queue: number[],
+  inQueue: Uint8Array,
+): void {
+  const instr = ctx.fn.instrs[index]!;
+  if (
+    instr.kind === "block" ||
+    instr.kind === "loop" ||
+    instr.kind === "if" ||
+    instr.kind === "try_table"
+  ) {
+    const frame = ctx.cfg.blockFrames.get(index)!;
+    if (instr.kind === "if") popValue(state);
+    ctx.frameEntryHeight.set(frame, Math.max(0, state.stack.length - frame.paramCount));
+    for (const next of ctx.cfg.normalSucc[index]!) {
+      mergeIntoState(states, next, state, queue, inQueue);
+    }
+    return;
+  }
+  if (instr.kind === "else") {
+    const frame = ctx.cfg.elseFrames.get(index)!;
+    const nextState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
+    const exitTarget = frame.endIdx + 1;
+    if (exitTarget < ctx.fn.instrs.length) {
+      mergeIntoState(states, exitTarget, nextState, queue, inQueue);
+    }
+    return;
+  }
+  if (instr.kind === "br" || instr.kind === "br_table") {
+    if (instr.kind === "br_table") popValue(state);
+    for (const frame of ctx.cfg.branchTargets.get(index)!) {
+      const targetState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
+      mergeIntoState(states, frame.branchTarget, targetState, queue, inQueue);
+    }
+    return;
+  }
+  if (instr.kind === "br_if") {
+    popValue(state);
+    const frame = ctx.cfg.branchTargets.get(index)![0]!;
+    const targetState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
+    mergeIntoState(states, frame.branchTarget, targetState, queue, inQueue);
+    mergeIntoState(states, index + 1, state, queue, inQueue);
+    return;
+  }
+  if (instr.kind === "throw" || instr.kind === "throw_ref") {
+    if (instr.kind === "throw") {
+      const sig = ctx.model.types[ctx.model.tagTypes[instr.index!]!]!;
+      popMany(state, sig.params.length);
+    } else {
+      popValue(state);
+    }
+    return;
+  }
+  if (instr.kind === "return" || instr.kind === "unreachable") return;
+  for (const next of ctx.cfg.normalSucc[index]!) {
+    mergeIntoState(states, next, state, queue, inQueue);
+  }
+}
+
+function runAbstractWorklist(
+  ctx: AnalysisContext,
+  seedNode: number,
+  seedState: AbstractState,
+  includeExceptions: boolean,
+): (AbstractState | undefined)[] {
+  const count = ctx.fn.instrs.length;
+  const states: (AbstractState | undefined)[] = new Array(count);
+  const inQueue = new Uint8Array(count);
+  const queue: number[] = [];
+  mergeIntoState(states, seedNode, seedState, queue, inQueue);
+
+  for (let head = 0; head < queue.length; head++) {
+    const index = queue[head]!;
+    inQueue[index] = 0;
+    const preState = states[index]!;
+    if (includeExceptions) {
+      for (const edge of ctx.cfg.excEdgesFrom[index]!) {
+        const excState = exceptionStateForEdge(preState, edge, ctx.frameEntryHeight);
+        mergeIntoState(states, edge.to, excState, queue, inQueue);
+      }
+    }
+    const postState = cloneState(preState);
+    applyNonControlEffect(ctx, index, postState);
+    propagateControlSuccessors(ctx, index, postState, states, queue, inQueue);
+  }
+  return states;
+}
+
+function verifyEhLandingPair(
   path: string,
   fn: DecodedFunction,
   cfg: FunctionCfg,
+  model: ModuleModel,
+  idom: Int32Array,
+  entryReachable: ReadonlySet<number>,
   site: number,
   siteSet: ReadonlySet<number>,
+  catchTarget: number,
   stackPointerGlobal: number,
 ): void {
-  const forwardFromCatch = findOwningCatchForward(cfg, site, siteSet);
+  const bothStop = new Set(siteSet);
+  bothStop.add(catchTarget);
+  const fwdCatch = reachableNodes(cfg.normalSucc, [catchTarget], siteSet);
+  const bwdSite = reachableNodes(cfg.normalPreds, cfg.normalPreds[site]!, bothStop);
+  const catchPath = new Set<number>();
+  for (const node of fwdCatch) {
+    if (!siteSet.has(node) && (node === catchTarget || bwdSite.has(node))) catchPath.add(node);
+  }
+
+  const excSources: number[] = [];
+  for (const edge of cfg.excEdges) {
+    if (edge.to === catchTarget && entryReachable.has(edge.from)) excSources.push(edge.from);
+  }
+  const fwdAfterSite = reachableNodes(cfg.allSucc, cfg.normalSucc[site]!, bothStop);
+  const bwdFromExc = reachableNodes(cfg.allPreds, excSources, bothStop);
+  const childRegion = new Set<number>();
+  for (const node of fwdAfterSite) {
+    if (bwdFromExc.has(node)) childRegion.add(node);
+  }
+  for (const src of excSources) {
+    if (fwdAfterSite.has(src)) childRegion.add(src);
+  }
+  const postSnapshot = new Set<number>(catchPath);
+  for (const node of childRegion) postSnapshot.add(node);
+
+  const frameEntryHeight = new Map<ControlFrame, number>();
+  const entryState: AbstractState = {
+    locals: new Array<number>(fn.localCount).fill(PROV_SAFE),
+    stack: [],
+    consts: [],
+    sp: PROV_PRE_SP,
+  };
+  const ctxA: AnalysisContext = {
+    path,
+    fn,
+    cfg,
+    model,
+    idom,
+    stackPointerGlobal,
+    site,
+    catchTarget,
+    catchPath,
+    childRegion,
+    postSnapshot,
+    phase: "A",
+    frameEntryHeight,
+  };
+  const statesA = runAbstractWorklist(ctxA, 0, entryState, true);
+
+  const landingStates: (AbstractState | undefined)[] = new Array(fn.instrs.length);
+  const scratchInQueue = new Uint8Array(fn.instrs.length);
+  for (const pred of cfg.normalPreds[site]!) {
+    if (!catchPath.has(pred)) continue;
+    const predPre = statesA[pred];
+    if (!predPre) continue;
+    const predPost = cloneState(predPre);
+    applyNonControlEffect(ctxA, pred, predPost);
+    propagateControlSuccessors(ctxA, pred, predPost, landingStates, [], scratchInQueue);
+  }
+  const landingState = landingStates[site];
   assert.ok(
-    forwardFromCatch !== undefined,
-    `${path}: fork landing site in ${fn.name} is not reachable from a standard EH try_table catch`,
+    landingState !== undefined,
+    `${path}: fork landing site in ${fn.name} has no reachable catch-to-landing execution path`,
   );
-  if (stackPointerGlobal < 0) return;
-  const backwardToLanding = reachableNodes(cfg.preds, cfg.preds[site]!, siteSet);
-  const landingPre = new Set<number>();
-  for (const node of forwardFromCatch) {
-    if (!siteSet.has(node) && backwardToLanding.has(node)) landingPre.add(node);
+  landingState.sp = PROV_PRE_SP;
+
+  const ctxB: AnalysisContext = {
+    ...ctxA,
+    phase: "B",
+  };
+  runAbstractWorklist(ctxB, site, landingState, false);
+}
+
+function reachableCatchTargetsForSite(
+  cfg: FunctionCfg,
+  entryReachable: ReadonlySet<number>,
+  site: number,
+  siteSet: ReadonlySet<number>,
+): number[] {
+  const scopes = cfg.enclosingTryStarts[site]!;
+  for (let depth = scopes.length - 1; depth >= 0; depth--) {
+    const scopeStart = scopes[depth]!;
+    const targets = new Set<number>();
+    for (const edge of cfg.excEdges) {
+      if (edge.scopeStartIdx !== scopeStart || !entryReachable.has(edge.from)) continue;
+      if (targets.has(edge.to)) continue;
+      const forward = reachableNodes(cfg.normalSucc, [edge.to], siteSet);
+      if (forward.has(site)) targets.add(edge.to);
+    }
+    if (targets.size > 0) return Array.from(targets);
   }
-  const writtenInLandingPre = new Set<number>();
-  for (const node of landingPre) {
-    const instr = fn.instrs[node]!;
-    if (instr.kind === "local_write") writtenInLandingPre.add(instr.index!);
+  const fallback = new Set<number>();
+  for (const edge of cfg.excEdges) {
+    if (!entryReachable.has(edge.from) || fallback.has(edge.to)) continue;
+    const forward = reachableNodes(cfg.normalSucc, [edge.to], siteSet);
+    if (forward.has(site)) fallback.add(edge.to);
   }
-  for (const node of landingPre) {
-    const instr = fn.instrs[node]!;
-    if (instr.kind !== "global_set" || instr.index !== stackPointerGlobal) continue;
-    const preds = cfg.preds[node]!;
-    const prev = node > 0 ? fn.instrs[node - 1] : undefined;
-    const restoresPreCatchFrame =
-      preds.length === 1 &&
-      preds[0] === node - 1 &&
-      prev?.kind === "local_get" &&
-      !writtenInLandingPre.has(prev.index!);
-    assert.ok(
-      restoresPreCatchFrame,
-      `${path}: fork landing path in ${fn.name} allocates or mutates __stack_pointer before fork_restore`,
-    );
-  }
+  return Array.from(fallback);
+}
+
+function isEhLandingConnected(
+  cfg: FunctionCfg,
+  entryReachable: ReadonlySet<number>,
+  sites: readonly number[],
+): boolean {
+  if (sites.length === 0) return false;
+  const siteSet = new Set(sites);
+  return sites.every((site) => {
+    if (!entryReachable.has(site)) return false;
+    return reachableCatchTargetsForSite(cfg, entryReachable, site, siteSet).length > 0;
+  });
 }
 
 function verifyEhLandingFunction(
   path: string,
   fn: DecodedFunction,
   cfg: FunctionCfg,
+  model: ModuleModel,
+  entryReachable: ReadonlySet<number>,
   sites: readonly number[],
   stackPointerGlobal: number,
 ): void {
+  const idom = computeImmediateDominators(cfg, fn.instrs.length);
   const siteSet = new Set(sites);
   for (const site of sites) {
-    verifyEhLandingSite(path, fn, cfg, site, siteSet, stackPointerGlobal);
+    const catchTargets = reachableCatchTargetsForSite(cfg, entryReachable, site, siteSet);
+    assert.ok(
+      catchTargets.length > 0,
+      `${path}: fork landing site in ${fn.name} is not reachable from a real SjLj exception edge`,
+    );
+    for (const catchTarget of catchTargets) {
+      verifyEhLandingPair(
+        path,
+        fn,
+        cfg,
+        model,
+        idom,
+        entryReachable,
+        site,
+        siteSet,
+        catchTarget,
+        stackPointerGlobal,
+      );
+    }
   }
 }
 
-function isEhLandingConnected(cfg: FunctionCfg, sites: readonly number[]): boolean {
-  if (cfg.catchTargets.length === 0) return false;
-  const fwd = reachableNodes(cfg.succ, cfg.catchTargets, new Set(sites));
-  return sites.every((site) => fwd.has(site));
+interface CallGraphState {
+  readonly path: string;
+  readonly model: ModuleModel;
+  readonly stackPointerGlobal: number;
+  readonly addressTaken: ReadonlySet<number>;
+  readonly exportedFuncs: ReadonlySet<number>;
+  readonly startFunc: number | undefined;
+  readonly cfgs: Map<number, FunctionCfg>;
+  readonly entryReachables: Map<number, Set<number>>;
+  readonly verifiedHelpers: Set<number>;
+  readonly verifiedEhFunctions: Set<number>;
+  readonly landingTargets: Set<number>;
+  readonly frontier: number[];
+}
+
+function cfgForFunction(state: CallGraphState, fn: DecodedFunction): FunctionCfg {
+  const cached = state.cfgs.get(fn.funcIndex);
+  if (cached) return cached;
+  const built = buildFunctionCfg(state.path, fn, state.model);
+  state.cfgs.set(fn.funcIndex, built);
+  return built;
+}
+
+function entryReachableForFunction(
+  state: CallGraphState,
+  fn: DecodedFunction,
+  cfg: FunctionCfg,
+): Set<number> {
+  const cached = state.entryReachables.get(fn.funcIndex);
+  if (cached) return cached;
+  const computed = reachableNodes(cfg.allSucc, [0]);
+  state.entryReachables.set(fn.funcIndex, computed);
+  return computed;
+}
+
+function classifyLandingCaller(state: CallGraphState, fn: DecodedFunction): void {
+  assert.ok(
+    !state.verifiedHelpers.has(fn.funcIndex),
+    `${state.path}: recursive fork landing helper cycle involving ${fn.name}`,
+  );
+  const cfg = cfgForFunction(state, fn);
+  const entryReachable = entryReachableForFunction(state, fn, cfg);
+  const allSites = landingCallSites(fn, state.landingTargets);
+  if (isEhLandingConnected(cfg, entryReachable, allSites)) {
+    verifyEhLandingFunction(
+      state.path,
+      fn,
+      cfg,
+      state.model,
+      entryReachable,
+      allSites,
+      state.stackPointerGlobal,
+    );
+    state.verifiedEhFunctions.add(fn.funcIndex);
+    return;
+  }
+  state.verifiedEhFunctions.delete(fn.funcIndex);
+  assert.notEqual(
+    state.startFunc,
+    fn.funcIndex,
+    `${state.path}: fork landing helper ${fn.name} must not be the start function`,
+  );
+  verifyFrameFreeLandingHelper(
+    state.path,
+    fn,
+    cfg,
+    allSites,
+    state.stackPointerGlobal,
+    state.addressTaken,
+    state.exportedFuncs,
+  );
+  state.verifiedHelpers.add(fn.funcIndex);
+  state.landingTargets.add(fn.funcIndex);
+  state.frontier.push(fn.funcIndex);
 }
 
 function verifyForkCallGraph(
   path: string,
-  functions: readonly DecodedFunction[],
+  model: ModuleModel,
   forkRestoreIndex: number,
   stackPointerGlobal: number,
   addressTaken: ReadonlySet<number>,
@@ -967,55 +1212,29 @@ function verifyForkCallGraph(
       startFunc !== forkRestoreIndex,
     `${path}: runtime_proc.fork_restore must not be exported, address-taken, or the start function`,
   );
-  const cfgs = new Map<number, FunctionCfg>();
-  const cfgOf = (fn: DecodedFunction): FunctionCfg => {
-    const cached = cfgs.get(fn.funcIndex);
-    if (cached) return cached;
-    const built = buildFunctionCfg(path, fn);
-    cfgs.set(fn.funcIndex, built);
-    return built;
+  const state: CallGraphState = {
+    path,
+    model,
+    stackPointerGlobal,
+    addressTaken,
+    exportedFuncs,
+    startFunc,
+    cfgs: new Map(),
+    entryReachables: new Map(),
+    verifiedHelpers: new Set(),
+    verifiedEhFunctions: new Set(),
+    landingTargets: new Set([forkRestoreIndex]),
+    frontier: [forkRestoreIndex],
   };
-  const verifiedHelpers = new Set<number>();
-  const verifiedEhFunctions = new Set<number>();
-  const landingTargets = new Set<number>([forkRestoreIndex]);
-  const frontier: number[] = [forkRestoreIndex];
 
-  for (let head = 0; head < frontier.length; head++) {
-    const target = frontier[head]!;
+  for (let head = 0; head < state.frontier.length; head++) {
+    const target = state.frontier[head]!;
     const targetOnly = new Set([target]);
     let callerCount = 0;
-    for (const fn of functions) {
+    for (const fn of model.functions) {
       if (landingCallSites(fn, targetOnly).length === 0) continue;
       callerCount++;
-      assert.ok(
-        !verifiedHelpers.has(fn.funcIndex),
-        `${path}: recursive fork landing helper cycle involving ${fn.name}`,
-      );
-      const cfg = cfgOf(fn);
-      const allSites = landingCallSites(fn, landingTargets);
-      if (isEhLandingConnected(cfg, allSites)) {
-        verifyEhLandingFunction(path, fn, cfg, allSites, stackPointerGlobal);
-        verifiedEhFunctions.add(fn.funcIndex);
-        continue;
-      }
-      verifiedEhFunctions.delete(fn.funcIndex);
-      assert.notEqual(
-        startFunc,
-        fn.funcIndex,
-        `${path}: fork landing helper ${fn.name} must not be the start function`,
-      );
-      verifyFrameFreeLandingHelper(
-        path,
-        fn,
-        cfg,
-        allSites,
-        stackPointerGlobal,
-        addressTaken,
-        exportedFuncs,
-      );
-      verifiedHelpers.add(fn.funcIndex);
-      landingTargets.add(fn.funcIndex);
-      frontier.push(fn.funcIndex);
+      classifyLandingCaller(state, fn);
     }
     const missingMessage =
       target === forkRestoreIndex
@@ -1024,76 +1243,18 @@ function verifyForkCallGraph(
     assert.ok(callerCount > 0, missingMessage);
   }
   assert.ok(
-    verifiedEhFunctions.size > 0,
+    state.verifiedEhFunctions.size > 0,
     `${path}: fork_restore is not connected to any standard EH try_table catch`,
   );
 }
 
-function inspectAndVerifyForkBinary(
-  path: string,
-  bytes: Uint8Array,
-  forkRestoreIndex: number,
-  importedFunctionCount: number,
-  hasImportedTag: boolean,
-): void {
-  const reader = new BinaryReader(bytes);
-  reader.slice(8);
-  let hasTagSection = false;
-  let stackPointerGlobal = -1;
-  let startFunc: number | undefined;
-  let codeSectionBytes: Uint8Array | undefined;
-  const addressTaken = new Set<number>();
-  const exportedFuncs = new Set<number>();
-  const exportedGlobals: { index: number; name: string }[] = [];
-  const funcNames = new Map<number, string>();
-  const globalNames = new Map<number, string>();
-
-  while (reader.offset < bytes.length) {
-    const kind = reader.integer();
-    const payload = reader.slice(reader.integer());
-    const section = new BinaryReader(payload);
-    if (kind === 0) inspectCustomSection(section, funcNames, globalNames);
-    else if (kind === 6) stackPointerGlobal = inspectGlobalSection(path, section, addressTaken);
-    else if (kind === 7) inspectExportSection(section, exportedFuncs, exportedGlobals);
-    else if (kind === 8) startFunc = section.integer();
-    else if (kind === 9) inspectElementSection(path, section, addressTaken);
-    else if (kind === 10) codeSectionBytes = payload;
-    else if (kind === 11) inspectDataSection(path, section, addressTaken);
-    else if (kind === 13) hasTagSection = section.integer() > 0;
-  }
-
-  assert.ok(
-    hasTagSection || hasImportedTag,
-    `${path}: fork guest is missing a Wasm exception tag for SjLj`,
-  );
-  verifyStackPointerIdentity(path, stackPointerGlobal, globalNames, exportedGlobals);
-  assert.ok(codeSectionBytes !== undefined, `${path}: fork guest is missing a code section`);
-
-  const codeReader = new BinaryReader(codeSectionBytes);
-  const bodyCount = codeReader.integer();
-  const functions: DecodedFunction[] = [];
-  for (let bodyIndex = 0; bodyIndex < bodyCount; bodyIndex++) {
-    const funcIndex = importedFunctionCount + bodyIndex;
-    const name = funcNames.get(funcIndex) ?? `func[${funcIndex}]`;
-    const bodyBytes = codeReader.slice(codeReader.integer());
-    functions.push(decodeFunctionBody(path, funcIndex, name, bodyBytes, addressTaken));
-  }
-  verifyForkCallGraph(
-    path,
-    functions,
-    forkRestoreIndex,
-    stackPointerGlobal,
-    addressTaken,
-    exportedFuncs,
-    startFunc,
-  );
-}
 
 /**
  * Layer 3 binary verification for Waffle's opt-in C fork-to-exec profile:
- * decodes Wasm sections and function bodies directly (no objdump regexes) to enforce
- * standard exnref EH connectivity, immutable global/data/element/table state, and
- * frame-safe `fork_restore` landing paths.
+ * decodes Wasm sections, import ABI signatures, exception-edge CFG, and abstract
+ * stack-frame provenance directly to enforce standard exnref EH connectivity,
+ * immutable global/data/element/table state, frame-free out-of-line landing helpers,
+ * and pre-snapshot frame provenance across EH landing continuations.
  */
 export function verifyForkProfile(
   path: string,
@@ -1102,11 +1263,10 @@ export function verifyForkProfile(
   mode?: ForkProfileVerification,
 ): void {
   if (mode === undefined) return;
-  const imports = WebAssembly.Module.imports(module);
-  const imported = imports
-    .filter((entry) => entry.module === "runtime_proc")
-    .map((entry) => entry.name);
   if (mode === "none") {
+    const imported = WebAssembly.Module.imports(module)
+      .filter((entry) => entry.module === "runtime_proc")
+      .map((entry) => entry.name);
     for (const name of forkProfileImports) {
       assert.ok(
         !imported.includes(name),
@@ -1115,25 +1275,21 @@ export function verifyForkProfile(
     }
     return;
   }
-  for (const name of forkProfileImports) {
-    assert.ok(imported.includes(name), `${path}: fork guest is missing runtime_proc.${name}`);
-  }
-  for (const entry of imports) {
-    assert.ok(
-      entry.kind !== "table" && entry.kind !== "global",
-      `${path}: fork profile forbids imported ${entry.kind} ${entry.module}.${entry.name}`,
-    );
-  }
-  const functionImports = imports.filter((entry) => entry.kind === "function");
-  const forkRestoreIndex = functionImports.findIndex(
-    (entry) => entry.module === "runtime_proc" && entry.name === "fork_restore",
-  );
-  const hasImportedTag = imports.some((entry) => String(entry.kind) === "tag");
-  inspectAndVerifyForkBinary(
+  const parsed = parseForkModule(path, bytes);
+  const model: ModuleModel = {
+    types: parsed.types,
+    funcTypes: parsed.funcTypes,
+    tagTypes: parsed.tagTypes,
+    functions: parsed.functions,
+    mayThrow: computeMayThrow(parsed.functions),
+  };
+  verifyForkCallGraph(
     path,
-    bytes,
-    forkRestoreIndex,
-    functionImports.length,
-    hasImportedTag,
+    model,
+    parsed.forkRestoreIndex,
+    parsed.stackPointerGlobal,
+    parsed.addressTaken,
+    parsed.exportedFuncs,
+    parsed.startFunc,
   );
 }

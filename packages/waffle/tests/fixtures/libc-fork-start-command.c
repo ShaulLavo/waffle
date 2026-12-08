@@ -646,6 +646,8 @@ int main(int argc, char **argv) {
         check(dup2(interp_pipe[1], 1) == 1, "interp dup2 stdout");
         close(interp_pipe[0]);
         close(interp_pipe[1]);
+        // self_dir also has a runnable candidate with the same basename (ns_base),
+        // proving execvp stops searching PATH immediately on ENOEXEC.
         char pbuf[512];
         snprintf(pbuf, sizeof pbuf, "%s:%s", ns_dir, self_dir);
         check(setenv("PATH", pbuf, 1) == 0, "interp setenv PATH");

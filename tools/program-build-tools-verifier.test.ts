@@ -494,6 +494,7 @@ function forkBinaryModule(options: {
   readonly bodies?: readonly number[][];
   readonly funcNames?: readonly (readonly [number, string])[];
   readonly extraTypes?: readonly number[][];
+  readonly forkImportTypeOverrides?: Readonly<Record<string, number>>;
 }) {
   const {
     forkImports = ["fork_begin", "fork_restore", "fork_exit"],
@@ -508,6 +509,7 @@ function forkBinaryModule(options: {
     bodies = [wasmFunctionBody([], [])],
     funcNames = [],
     extraTypes = [],
+    forkImportTypeOverrides = {},
   } = options;
   // Type 0: () -> ()
   // Type 1: () -> i32  (fork_begin / fork_restore)
@@ -517,7 +519,8 @@ function forkBinaryModule(options: {
     [0x60, 0, 1, 0x7f],
     [0x60, 1, 0x7f, 1, 0x7f],
   ].concat(extraTypes.map((entry) => Array.from(entry)));
-  const importTypeOf = (name: string) => (name === "fork_exit" ? 2 : 1);
+  const importTypeOf = (name: string) =>
+    forkImportTypeOverrides[name] ?? (name === "fork_exit" ? 2 : 1);
   const imports = integer(forkImports.length).concat(
     forkImports.flatMap((name) => text("runtime_proc").concat(text(name), [0, importTypeOf(name)])),
   );
@@ -532,12 +535,9 @@ function forkBinaryModule(options: {
     ? section(7, [1].concat(text(exportedMutableGlobalName), [3, 0]))
     : [];
   const tagSection = includeTag ? section(13, [1, 0, 0]) : [];
-  const elementSection =
-    passiveElementFlags === 1
-      ? section(9, [1, 1, 0x00, 0])
-      : passiveElementFlags === 5
-        ? section(9, [1, 5, 0x70, 0])
-        : [];
+  let elementSection: number[] = [];
+  if (passiveElementFlags === 1) elementSection = section(9, [1, 1, 0x00, 0]);
+  else if (passiveElementFlags === 5) elementSection = section(9, [1, 5, 0x70, 0]);
   const dataCountSection = passiveData ? section(12, [1]) : [];
   const dataSection = passiveData ? section(11, [1, 1, 1, 0x41]) : [];
   const nameSubsections: number[] = [];
@@ -586,7 +586,8 @@ const cleanHelperBody = wasmFunctionBody(
 );
 
 // EH caller func index 4 (main() -> i32): allocates pre-snapshot frame, loops with try_table catch
-// restoring pre-catch $fp, calls helper (func 3), then legitimately reads original fork frame.
+// restoring pre-catch $fp, calls helper (func 3), throws on child arm (pid == 0), and legitimately
+// reads the original pre-snapshot fork frame after landing.
 const cleanEhCallerBody = wasmFunctionBody(
   [[2, 0x7f]], // local 0: $fp, local 1: landed
   [
@@ -596,7 +597,10 @@ const cleanEhCallerBody = wasmFunctionBody(
     0x1f, 0x40, 1, 0x00, 0, 0, // try_table (catch tag=0 label=0)
     0x20, 1, // local.get 1 (landed)
     0x10, 3, // call 3 (__waffle_fork)
-    0x1a, // drop
+    0x45, // i32.eqz (child arm: pid == 0)
+    0x04, 0x40, // if
+    0x08, 0, // throw tag 0 (SjLj longjmp into catch!)
+    0x0b, // end if
     0x20, 0, 0x28, 2, 0, // legitimate parent-frame read: i32.load [$fp+0]
     0x20, 0, 0x41, 16, 0x6a, 0x24, 0, // epilogue: sp = $fp + 16
     0x0f, // return
@@ -612,7 +616,7 @@ const cleanEhCallerBody = wasmFunctionBody(
 );
 
 // Inlined EH landing func index 3 (main() -> i32): try_table catch reaches direct call fork_restore
-// with pre-snapshot frame + legitimate post-landing read from original fork frame.
+// with pre-snapshot frame, real SjLj throw on child arm, and legitimate post-landing read from original frame.
 const cleanInlinedBody = wasmFunctionBody(
   [[2, 0x7f]], // local 0: $fp, local 1: landed
   [
@@ -628,7 +632,10 @@ const cleanInlinedBody = wasmFunctionBody(
     0x0b, // end if
     0x10, 0, // call 0 (fork_begin)
     0x0b, // end block
-    0x1a, // drop
+    0x45, // i32.eqz (child arm)
+    0x04, 0x40, // if
+    0x08, 0, // throw tag 0
+    0x0b, // end if
     0x20, 0, 0x28, 2, 0, // legitimate parent-frame read: i32.load [$fp+0]
     0x20, 0, 0x41, 16, 0x6a, 0x24, 0, // epilogue
     0x0f, // return
@@ -758,7 +765,8 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         0x02, 0x40,
         0x1f, 0x40, 1, 0x00, 0, 0,
         0x20, 1, 0x10, 4, // call 4 (outer wrapper)
-        0x20, 0, 0x41, 16, 0x6a, 0x24, 0, 0x0f,
+        0x45, 0x04, 0x40, 0x08, 0, 0x0b, // child arm throws tag 0
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0, 0x41, 0, 0x0f,
         0x0b, 0x00, 0x0b,
         0x20, 0, 0x24, 0, 0x41, 1, 0x21, 1, 0x0c, 0,
         0x0b, 0x41, 0,
@@ -825,7 +833,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         0x10, 1, // call fork_restore
         0x0f,
         0x0b,
-        0x10, 0, 0x0f,
+        0x10, 0, 0x45, 0x04, 0x40, 0x08, 0, 0x0b, 0x41, 0, 0x0f,
         0x0b, 0x00, 0x0b,
         0x41, 1, 0x21, 1, 0x0c, 0, // catch loops back above the SP allocation!
         0x0b, 0x41, 0,
@@ -837,7 +845,7 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         bodies: [dominatingBlockSpAlloc],
         funcNames: [[3, "bad_dom_alloc"]],
       }),
-      /allocates or mutates __stack_pointer before fork_restore/,
+      /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
     );
 
     // 8. Negative: disconnected try_table (catch exits without reaching fork_restore, or lives in another function).
@@ -990,6 +998,240 @@ test("Layer 3 fork profile binary verifier validates real Wasm control flow, fra
         bodies: [wasmFunctionBody([], [])],
       }),
       "none",
+    );
+
+    // 17. Negative: EH caller reloads from a child-arm stack allocation after fork_restore
+    //     (out-of-line helper is frame-free and catch restores the valid pre-snapshot $fp).
+    const ehCallerChildFrameReload = wasmFunctionBody(
+      [[3, 0x7f]], // local 0: $fp, local 1: landed, local 2: child_sp
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0, // $fp = sp - 16; sp = $fp
+        0x03, 0x40, // loop
+        0x02, 0x40, // block (catch target)
+        0x1f, 0x40, 1, 0x00, 0, 0, // try_table (catch tag=0 label=0)
+        0x20, 1, // local.get 1 (landed)
+        0x10, 3, // call 3 (__waffle_fork)
+        0x45, // child arm (pid == 0)
+        0x04, 0x40, // if
+        0x23, 0, 0x41, 32, 0x6b, 0x22, 2, 0x24, 0, // child_sp = sp - 32; sp = child_sp
+        0x08, 0, // throw tag 0
+        0x0b, // end if
+        0x20, 2, 0x28, 2, 0, // INVALID post-restore reload through child_sp!
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x0f, // return
+        0x0b, // end try_table
+        0x00, // unreachable
+        0x0b, // end catch block
+        0x20, 0, 0x24, 0, // valid catch SP restore: sp = $fp
+        0x41, 1, 0x21, 1, // landed = 1
+        0x0c, 0, // br loop
+        0x0b, // end loop
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, ehCallerChildFrameReload],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_eh_reload"],
+        ],
+      }),
+      /reads linear memory through a post-snapshot stack address/,
+    );
+
+    // 18. Negative: inlined EH caller reloads from a child-arm stack allocation after direct fork_restore.
+    const inlinedEhChildFrameReload = wasmFunctionBody(
+      [[3, 0x7f]], // local 0: $fp, local 1: landed, local 2: child_sp
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x02, 0x7f,
+        0x20, 1,
+        0x04, 0x40,
+        0x10, 1, // call fork_restore
+        0x0c, 1,
+        0x0b,
+        0x10, 0, // call fork_begin
+        0x0b,
+        0x45,
+        0x04, 0x40,
+        0x23, 0, 0x41, 32, 0x6b, 0x22, 2, 0x24, 0, // child_sp = sp - 32
+        0x08, 0, // throw tag 0
+        0x0b,
+        0x20, 2, 0x28, 2, 0, // INVALID post-restore reload through child_sp!
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 0, 0x24, 0,
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [inlinedEhChildFrameReload],
+        funcNames: [[3, "bad_inlined_eh_reload"]],
+      }),
+      /reads linear memory through a post-snapshot stack address/,
+    );
+
+    // 19. Negative: catch restores __stack_pointer from a child-arm stack address (not pre-snapshot $fp).
+    const catchRestoresChildSp = wasmFunctionBody(
+      [[3, 0x7f]],
+      [
+        0x23, 0, 0x41, 16, 0x6b, 0x22, 0, 0x24, 0,
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x10, 3,
+        0x45,
+        0x04, 0x40,
+        0x23, 0, 0x41, 32, 0x6b, 0x22, 2, 0x24, 0, // child_sp = sp - 32
+        0x08, 0,
+        0x0b,
+        0x20, 0, 0x41, 16, 0x6a, 0x24, 0,
+        0x41, 0, 0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 2, 0x24, 0, // INVALID: restores sp from child_sp instead of pre-snapshot $fp!
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, catchRestoresChildSp],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_catch_child_sp"],
+        ],
+      }),
+      /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
+    );
+
+    // 20. Negative: catch restores __stack_pointer from an unproven parameter local.
+    const catchRestoresParam = wasmFunctionBody(
+      [[1, 0x7f]], // param 0: unproven i32, local 1: landed
+      [
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0,
+        0x20, 1,
+        0x10, 3,
+        0x45,
+        0x04, 0x40,
+        0x08, 0,
+        0x0b,
+        0x41, 0, 0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x20, 0, 0x24, 0, // INVALID: restores sp from unproven param 0!
+        0x41, 1, 0x21, 1,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 2],
+        bodies: [cleanHelperBody, catchRestoresParam],
+        funcNames: [
+          [3, "__waffle_fork"],
+          [4, "bad_catch_param_sp"],
+        ],
+      }),
+      /writes non-pre-snapshot value to __stack_pointer before fork_restore/,
+    );
+
+    // 21. Negative: declared try_table catch label with no actual reachable throwing edge inside body.
+    // Frame-free so rejection proves the declared catch label itself is not a reachable SjLj landing.
+    const nonThrowingTryTable = wasmFunctionBody(
+      [[1, 0x7f]],
+      [
+        0x03, 0x40,
+        0x02, 0x40,
+        0x1f, 0x40, 1, 0x00, 0, 0, // declared catch label, but body only calls non-throwing imports!
+        0x20, 0,
+        0x04, 0x40,
+        0x10, 1, // call fork_restore (host import; never throws)
+        0x0f,
+        0x0b,
+        0x10, 0, // call fork_begin (host import; never throws)
+        0x0f,
+        0x0b,
+        0x00,
+        0x0b,
+        0x41, 1, 0x21, 0,
+        0x0c, 0,
+        0x0b,
+        0x41, 0,
+      ],
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [1],
+        bodies: [nonThrowingTryTable],
+        funcNames: [[3, "dead_catch_label"]],
+      }),
+      /disconnected from any standard EH try_table caller/,
+    );
+
+    // 22. Negative: valid Wasm modules with wrong fork import ABI signatures or duplicate fork import.
+    const helperWithArgRestore = wasmFunctionBody(
+      [],
+      [0x41, 0, 0x10, 1], // calls fork_restore(0) with wrong (i32)->i32 signature
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [helperWithArgRestore, cleanEhCallerBody],
+        forkImportTypeOverrides: { fork_restore: 2 },
+      }),
+      /invalid runtime_proc\.fork_restore signature/,
+    );
+    const helperWithArgBegin = wasmFunctionBody(
+      [],
+      [0x20, 0, 0x04, 0x40, 0x10, 1, 0x0f, 0x0b, 0x41, 0, 0x10, 0], // calls fork_begin(0)
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [helperWithArgBegin, cleanEhCallerBody],
+        forkImportTypeOverrides: { fork_begin: 2 },
+      }),
+      /invalid runtime_proc\.fork_begin signature/,
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, cleanEhCallerBody],
+        forkImportTypeOverrides: { fork_exit: 1 },
+      }),
+      /invalid runtime_proc\.fork_exit signature/,
+    );
+    assertValidAndReject(
+      forkBinaryModule({
+        forkImports: ["fork_begin", "fork_restore", "fork_exit", "fork_restore"],
+        definedTypes: [2, 1],
+        bodies: [cleanHelperBody, cleanEhCallerBody],
+      }),
+      /duplicate runtime_proc\.fork_restore import/,
     );
   });
 });

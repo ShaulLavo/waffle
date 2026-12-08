@@ -34,9 +34,12 @@ const forkVerifiedArtifacts: readonly string[] = [
 ];
 
 export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
+  "libc-fork-wrapper-O2.wasm",
+  "libc-fork-wrapper-Oz-lto-opt.wasm",
   "libc-fork-legacy.wasm",
   "libc-fork-bad-join.wasm",
   "libc-fork-bad-helper-boundary.wasm",
+  "libc-fork-bad-eh-alloca.wasm",
 ]);
 
 export function optimizeForkArtifact(
@@ -62,16 +65,28 @@ export function verifyForkArtifactSet(root: string, sdk: string): void {
     verifyWasiGuest(join(root, file), forkContract);
   }
   assert.throws(
+    () => verifyWasiGuest(join(root, "libc-fork-wrapper-O2.wasm"), forkContract),
+    /allocates a post-snapshot stack frame|disconnected from any standard EH try_table caller/,
+  );
+  assert.throws(
+    () => verifyWasiGuest(join(root, "libc-fork-wrapper-Oz-lto-opt.wasm"), forkContract),
+    /allocates a post-snapshot stack frame|disconnected from any standard EH try_table caller/,
+  );
+  assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-legacy.wasm"), forkContract),
     /forbids legacy EH opcodes/,
   );
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-bad-join.wasm"), forkContract),
-    /allocates a post-snapshot stack frame|reads linear memory after fork_restore/,
+    /reads linear memory after fork_restore/,
   );
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-bad-helper-boundary.wasm"), forkContract),
-    /allocates a post-snapshot stack frame|reads linear memory after fork_restore/,
+    /reads linear memory after fork_restore/,
+  );
+  assert.throws(
+    () => verifyWasiGuest(join(root, "libc-fork-bad-eh-alloca.wasm"), forkContract),
+    /writes non-pre-snapshot value to __stack_pointer before fork_restore|reads linear memory through a post-snapshot stack address/,
   );
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-start-command.wasm"), { sdk, forkProfile: "none" }),
@@ -173,6 +188,43 @@ export async function buildForkFixtures(
   );
   await ctx.optimizeFork(singleWasm, join(ctx.root, "libc-fork-single-opt.wasm"));
 
+  // Escaped-wrapper negative control (O2 and Oz -flto + wasm-opt): rejected statically by Layer 3
+  // and also executed at runtime to prove uncaught-exception defense in depth.
+  const wrapperSource = join(ctx.repo, "tests/fixtures/libc-fork-wrapper.c");
+  await ctx.run(
+    [clang].concat(
+      target,
+      strictFork,
+      wasiSjljCompileFlags,
+      ["-O2", wrapperSource],
+      s2qObjects,
+      wasiSjljLinkFlags,
+      linkMem,
+      ["-o", join(ctx.root, "libc-fork-wrapper-O2.wasm")],
+    ),
+  );
+  const wrapperLto = join(ctx.root, "libc-fork-wrapper-Oz-lto.wasm");
+  await ctx.run(
+    [clang].concat(
+      target,
+      strictFork,
+      wasiSjljCompileFlags,
+      ["-Oz", "-flto", wrapperSource],
+      s2qObjects,
+      wasiSjljLinkFlags,
+      linkMem,
+      ["-o", wrapperLto],
+    ),
+  );
+  optimizeProgram(
+    {
+      source: wrapperLto,
+      destination: join(ctx.root, "libc-fork-wrapper-Oz-lto-opt.wasm"),
+      verify: (path) => verifyWasiGuest(path, { sdk: ctx.sdk, commandCwd: "shared" }),
+    },
+    { executable: ctx.wasmOptExecutable },
+  );
+
   // Layer 3 negative control: compiled with legacy EH (omitting -wasm-use-legacy-eh=false).
   await ctx.run(
     [clang].concat(
@@ -185,7 +237,8 @@ export async function buildForkFixtures(
     ),
   );
 
-  // Layer 3 real-binary negative controls: reload at a branch join and reload across a helper boundary.
+  // Layer 3 real-binary negative controls: frame-free helpers reloading linear memory at a branch
+  // join and across a helper boundary, plus an EH caller allocating a child-arm dynamic alloca.
   const badJoinSource = join(ctx.root, "fork-bad-join.c");
   writeFileSync(
     badJoinSource,
@@ -198,10 +251,10 @@ export async function buildForkFixtures(
       '__attribute__((import_module("runtime_proc"), import_name("fork_exit"))) extern int32_t rp_exit(int32_t);',
       "jmp_buf __waffle_fork_jb[2];",
       "int __waffle_fork_jb_free;",
+      "volatile int g_bad_join = 1;",
       "__attribute__((noinline)) pid_t __waffle_fork(int landed) {",
-      "  volatile int slot = landed;",
       "  int32_t pid = landed ? rp_restore() : rp_begin();",
-      "  return pid + slot;",
+      "  return pid + g_bad_join;",
       "}",
       "int main(void) {",
       "  pid_t pid = fork();",
@@ -235,12 +288,12 @@ export async function buildForkFixtures(
       '__attribute__((import_module("runtime_proc"), import_name("fork_exit"))) extern int32_t rp_exit(int32_t);',
       "jmp_buf __waffle_fork_jb[2];",
       "int __waffle_fork_jb_free;",
+      "volatile int g_bad_boundary = 1;",
       "__attribute__((noinline)) static int32_t inner_restore(void) { return rp_restore(); }",
       "__attribute__((noinline)) pid_t __waffle_fork(int landed) {",
-      "  volatile int slot = landed;",
       "  if (landed) {",
       "    int32_t pid = inner_restore();",
-      "    return pid + slot;",
+      "    return pid + g_bad_boundary;",
       "  }",
       "  return rp_begin();",
       "}",
@@ -261,6 +314,39 @@ export async function buildForkFixtures(
       wasiSjljLinkFlags,
       linkMem,
       ["-o", join(ctx.root, "libc-fork-bad-helper-boundary.wasm")],
+    ),
+  );
+
+  const badEhAllocaSource = join(ctx.root, "fork-bad-eh-alloca.c");
+  writeFileSync(
+    badEhAllocaSource,
+    [
+      "#include <unistd.h>",
+      "volatile int g_alloca_size = 32;",
+      "__attribute__((noinline)) static void finish_child(int *p) { if (*p == 77) _exit(0); }",
+      "int main(void) {",
+      "  int *saved = 0;",
+      "  pid_t pid = fork();",
+      "  if (pid == 0) {",
+      "    int *child_buf = (int *)__builtin_alloca((size_t)g_alloca_size);",
+      "    child_buf[0] = 77;",
+      "    saved = child_buf;",
+      "    finish_child(child_buf);",
+      "  }",
+      "  return saved ? *saved : 0;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  await ctx.run(
+    [clang].concat(
+      target,
+      ["-D_WAFFLE_FORK_PROFILE", "-O2"],
+      wasiSjljCompileFlags,
+      [badEhAllocaSource, commandCwdObject, processObject, forkObject],
+      wasiSjljLinkFlags,
+      linkMem,
+      ["-o", join(ctx.root, "libc-fork-bad-eh-alloca.wasm")],
     ),
   );
 
