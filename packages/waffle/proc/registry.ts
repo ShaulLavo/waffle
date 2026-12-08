@@ -778,35 +778,64 @@ export class ExecutableRegistry {
     );
   }
 
+  private async attemptAcquireStableVfsTarget(
+    vfs: VfsExecutableProvider,
+    lookupPath: string,
+    activeCwdContext: ExecutableCwdContext | undefined,
+    ctx: AdmitContext,
+  ): Promise<
+    | {
+        readonly kind: "stable";
+        readonly probe: HostExecutableProbe;
+        readonly bound: RegisteredExecutable | ScriptExecutable | undefined;
+        readonly holder: ExecutableLeaseHolder;
+      }
+    | { readonly kind: "retry"; readonly wait: Promise<void> | undefined }
+  > {
+    const epochBefore = vfs.bindings.rebindEpoch;
+    const acquired = await this.acquireOrProbeVfs(vfs, lookupPath, activeCwdContext, ctx);
+    const holder = new ExecutableLeaseHolder(acquired?.lease);
+    let keep = false;
+    try {
+      ctx.assertActive();
+      if (!acquired) throw new ExecutableNotFound(lookupPath);
+      const { probe } = acquired;
+      if (vfs.bindings.isSnapshotUnstable(probe.fileIdentity, probe.path, epochBefore)) {
+        return {
+          kind: "retry",
+          wait: vfs.bindings.awaitPendingFence(probe.fileIdentity, probe.path),
+        };
+      }
+      // Capture the bound definition in the same synchronous turn as the stability check so a
+      // rebind settling before the caller resumes cannot delete the selected revision key.
+      const bound = vfs.bindings.lookup(probe.fileIdentity, probe.contentVersion);
+      keep = true;
+      return { kind: "stable", probe, bound, holder };
+    } finally {
+      if (!keep) holder.release();
+    }
+  }
+
   private async acquireStableVfsTarget(
     vfs: VfsExecutableProvider,
     lookupPath: string,
     activeCwdContext: ExecutableCwdContext | undefined,
     ctx: AdmitContext,
-  ): Promise<{ readonly probe: HostExecutableProbe; readonly holder: ExecutableLeaseHolder }> {
+  ): Promise<{
+    readonly probe: HostExecutableProbe;
+    readonly bound: RegisteredExecutable | ScriptExecutable | undefined;
+    readonly holder: ExecutableLeaseHolder;
+  }> {
     for (let attempt = 0; attempt < MAX_BINDING_FENCE_RETRIES; attempt++) {
-      const epochBefore = vfs.bindings.rebindEpoch;
-      const acquired = await this.acquireOrProbeVfs(vfs, lookupPath, activeCwdContext, ctx);
-      const holder = new ExecutableLeaseHolder(acquired?.lease);
-      let keep = false;
-      try {
-        ctx.assertActive();
-        if (!acquired) throw new ExecutableNotFound(lookupPath);
-        const { probe } = acquired;
-        const unstable =
-          vfs.bindings.hasPendingFence(probe.fileIdentity, probe.path) ||
-          vfs.bindings.rebindEpoch !== epochBefore;
-        if (!unstable) {
-          keep = true;
-          return { probe, holder };
-        }
-        const wait = vfs.bindings.awaitPendingFence(probe.fileIdentity, probe.path);
-        holder.release();
-        if (wait) await awaitAbortable(wait, ctx.signal);
-        ctx.assertActive();
-      } finally {
-        if (!keep) holder.release();
-      }
+      const result = await this.attemptAcquireStableVfsTarget(
+        vfs,
+        lookupPath,
+        activeCwdContext,
+        ctx,
+      );
+      if (result.kind === "stable") return result;
+      if (result.wait) await awaitAbortable(result.wait, ctx.signal);
+      ctx.assertActive();
     }
     throw new ProcessError(
       ProcessErrno.AGAIN,
@@ -824,14 +853,13 @@ export class ExecutableRegistry {
     scriptName: string,
     ctx: AdmitContext,
   ): Promise<AdmittedTarget> {
-    const { probe, holder } = await this.acquireStableVfsTarget(
+    const { probe, bound, holder } = await this.acquireStableVfsTarget(
       vfs,
       lookupPath,
       activeCwdContext,
       ctx,
     );
     try {
-      const bound = vfs.bindings.lookup(probe.fileIdentity, probe.contentVersion);
       if (bound) {
         return await this.admitBoundEntry(
           bound,

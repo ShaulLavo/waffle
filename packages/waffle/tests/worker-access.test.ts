@@ -59,6 +59,7 @@ function fixture() {
       hasPath: (p: string) => registered.has(p),
       lookup: (fileId: string) => registered.get(fileId.slice("mock:".length)),
       hasPendingFence: () => false,
+      isSnapshotUnstable: () => false,
       awaitPendingFence: () => undefined,
     } as never,
     probe: lookupEntry,

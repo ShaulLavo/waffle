@@ -339,6 +339,30 @@ test("DiskfsDriver issues distinct revision tokens across two crash reopens from
     return snapshot;
   };
 
+  // Clean reopen of untouched durable file preserves exact full EntryVersion (`file`, `entry`, `content`, `metadata`)!
+  const untouchedDriver = await DiskfsDriver.open(disk.cloneAfterCrash(), {
+    formatIfEmpty: false,
+    volumeId: "vol-crash2",
+  });
+  cleanups.push(() => untouchedDriver.release());
+  const untouchedEngine = new VfsEngine();
+  await untouchedEngine.mount({ at: "/", driver: untouchedDriver, type: "diskfs" });
+  const untouchedRoot = await untouchedEngine.openRoot("/", {}, ROOT_CALLER);
+  const untouchedStat = await untouchedRoot.stat("prog");
+  await untouchedRoot.close();
+  // Compare against an independent clean reopen of the exact same durable checkpoint:
+  const untouchedDriver2 = await DiskfsDriver.open(disk.cloneAfterCrash(), {
+    formatIfEmpty: false,
+    volumeId: "vol-crash2",
+  });
+  cleanups.push(() => untouchedDriver2.release());
+  const untouchedEngine2 = new VfsEngine();
+  await untouchedEngine2.mount({ at: "/", driver: untouchedDriver2, type: "diskfs" });
+  const untouchedRoot2 = await untouchedEngine2.openRoot("/", {}, ROOT_CALLER);
+  const untouchedStat2 = await untouchedRoot2.stat("prog");
+  await untouchedRoot2.close();
+  expect(untouchedStat2.version).toEqual(untouchedStat.version);
+
   const firstCrashOpen = await openAndMutate("crash-branch-A");
   const secondCrashOpen = await openAndMutate("crash-branch-B");
   // Same durable inode identity, strictly distinct contentVersion & metadataVersion across
@@ -346,6 +370,8 @@ test("DiskfsDriver issues distinct revision tokens across two crash reopens from
   expect(secondCrashOpen.fileIdentity).toBe(firstCrashOpen.fileIdentity);
   expect(secondCrashOpen.contentVersion).not.toBe(firstCrashOpen.contentVersion);
   expect(secondCrashOpen.metadataVersion).not.toBe(firstCrashOpen.metadataVersion);
+  expect(firstCrashOpen.contentVersion).not.toBe(untouchedStat.version.content);
+  expect(secondCrashOpen.contentVersion).not.toBe(untouchedStat.version.content);
 });
 
 test("cross-mount diskfs rollback during walk and path reconstruction retries cleanly, and concurrent chmod -x / write only linearizes legally", async () => {
@@ -359,21 +385,20 @@ test("cross-mount diskfs rollback during walk and path reconstruction retries cl
   const root = await engine.openRoot("/", {}, ROOT_CALLER);
   await root.mkdir("t", { mode: 0o755 });
   await root.mkdir("dir", { mode: 0o755 });
-  await root.symlink("/t/app.wasm", "dir/link");
+  await root.symlink("/t/sub/app.wasm", "dir/link");
   await root.close();
-  await driverSyncAndMount();
-
-  async function driverSyncAndMount() {
-    await diskDriver.sync(0n);
-    await engine.mount({ at: "/t", driver: tmpDriver, type: "tmpfs" });
-    const tf = await engine.openPath(
-      "/t/app.wasm",
-      { access: "write", create: true, exclusive: true, mode: 0o755 },
-      ROOT_CALLER,
-    );
-    await tf.write(enc.encode("\0asm-v1"));
-    await tf.close();
-  }
+  await diskDriver.sync(0n);
+  await engine.mount({ at: "/t", driver: tmpDriver, type: "tmpfs" });
+  const tRoot = await engine.openRoot("/t", {}, ROOT_CALLER);
+  await tRoot.mkdir("sub", { mode: 0o755 });
+  await tRoot.close();
+  const tf = await engine.openPath(
+    "/t/sub/app.wasm",
+    { access: "write", create: true, exclusive: true, mode: 0o755 },
+    ROOT_CALLER,
+  );
+  await tf.write(enc.encode("\0asm-v1"));
+  await tf.close();
 
   // Write dirty files on diskfs BEFORE calling acquireExecutableLease so triggering diskDriver.sync(0n)
   // inside the mid-walk hook exercises a real background diskfs rollback without re-entering runSerializedMutation!
@@ -385,27 +410,29 @@ test("cross-mount diskfs rollback during walk and path reconstruction retries cl
   await dirty1.write(enc.encode("roll-me-back"));
   await dirty1.close();
 
-  // Simulate a diskfs rollback mid-walk (during tmpfs captureRevision, after diskfs symlink traversal)
-  // AND a rollback during canonical path reconstruction (`getDirectoryParent` throws ENOENT once).
+  // 1. Mid-walk diskfs rollback during tmpfs captureRevision retries cleanly.
+  let captureHookFired = false;
   let injectMidWalkRollback = true;
   const origCapture = tmpDriver.captureRevision.bind(tmpDriver);
   tmpDriver.captureRevision = async (caller, ino) => {
     const rev = await origCapture(caller, ino);
     if (injectMidWalkRollback) {
       injectMidWalkRollback = false;
+      captureHookFired = true;
       disk.faults.shortWriteNext = true;
       await diskDriver.sync(0n).catch(() => {});
     }
     return rev;
   };
   const leaseAfterMidWalk = await engine.acquireExecutableLease("/dir/link");
+  expect(captureHookFired).toBe(true);
   expect(leaseAfterMidWalk).toBeDefined();
-  expect(leaseAfterMidWalk!.path).toBe("/t/app.wasm");
+  expect(leaseAfterMidWalk!.path).toBe("/t/sub/app.wasm");
   expect(dec.decode(await leaseAfterMidWalk!.readAll(1024))).toBe("\0asm-v1");
   await leaseAfterMidWalk!.release();
 
-  // Trigger a rollback + ENOENT throw inside `getDirectoryParent` (canonical path reconstruction):
-  // epoch advanced -> retries cleanly instead of escaping as ENOENT!
+  // 2. Rollback + ENOENT throw inside `tmpDriver.getDirectoryParent` (reconstructing `/t/sub`):
+  //    epoch advanced -> retries cleanly and hook MUST actually fire!
   const dirty2 = await engine.openPath(
     "/dir/dirty2",
     { access: "write", create: true, exclusive: true, mode: 0o644 },
@@ -413,56 +440,99 @@ test("cross-mount diskfs rollback during walk and path reconstruction retries cl
   );
   await dirty2.write(enc.encode("roll-me-back-2"));
   await dirty2.close();
+  let parentHookFired = false;
   let injectParentRollback = true;
+  const { VfsErrnoError } = await import("../vfs/errno.js");
   const origParent = tmpDriver.getDirectoryParent.bind(tmpDriver);
   tmpDriver.getDirectoryParent = async (ino) => {
     if (injectParentRollback) {
       injectParentRollback = false;
+      parentHookFired = true;
       disk.faults.shortWriteNext = true;
       await diskDriver.sync(0n).catch(() => {});
-      throw new (await import("../vfs/errno.js")).VfsErrnoError(
-        Errno.ENOENT,
-        "rolled back ancestor",
-      );
+      throw new VfsErrnoError(Errno.ENOENT, "rolled back ancestor");
     }
     return origParent(ino);
   };
   const leaseAfterPathRetry = await engine.acquireExecutableLease("/dir/link");
+  expect(parentHookFired).toBe(true);
   expect(leaseAfterPathRetry).toBeDefined();
-  expect(leaseAfterPathRetry!.path).toBe("/t/app.wasm");
+  expect(leaseAfterPathRetry!.path).toBe("/t/sub/app.wasm");
   await leaseAfterPathRetry!.release();
+
+  // 3. Genuine ENOENT from `getDirectoryParent` WITHOUT any rollback MUST NOT be swallowed.
+  let genuineErrFired = false;
+  tmpDriver.getDirectoryParent = async () => {
+    genuineErrFired = true;
+    throw new VfsErrnoError(Errno.ENOENT, "genuine detached ancestor");
+  };
+  expect(await caught(engine.acquireExecutableLease("/dir/link"))).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(genuineErrFired).toBe(true);
   tmpDriver.getDirectoryParent = origParent;
   tmpDriver.captureRevision = origCapture;
 
-  // Concurrent chmod -x + write v2 vs acquireExecutableLease: every outcome is either EACCES
-  // or returns pre-chmod v1 bytes — NEVER post-chmod v2 bytes!
-  const chmodPromise = engine.chmodPath("/t/app.wasm", 0o644, ROOT_CALLER);
-  const writeV2Promise = (async () => {
-    await chmodPromise;
+  // 4. Explicitly gated chmod -x / write interleave proving BOTH legal linearization orders:
+  // Order A: acquire enters runSerializedMutation first (paused inside captureRevision),
+  //          chmod 0o644 + write v2 queue behind it -> acquire sees v1 bytes; next acquire fails EACCES!
+  const capEntered = Promise.withResolvers<void>();
+  const capRelease = Promise.withResolvers<void>();
+  let holdCap = true;
+  tmpDriver.captureRevision = async (caller, ino) => {
+    const rev = await origCapture(caller, ino);
+    if (holdCap) {
+      holdCap = false;
+      capEntered.resolve();
+      await capRelease.promise;
+    }
+    return rev;
+  };
+  const orderALease = engine.acquireExecutableLease("/t/sub/app.wasm");
+  await capEntered.promise;
+  const orderAChmod = engine.chmodPath("/t/sub/app.wasm", 0o644, ROOT_CALLER);
+  const orderAWrite = (async () => {
+    await orderAChmod;
     const wf = await engine.openPath(
-      "/t/app.wasm",
+      "/t/sub/app.wasm",
       { access: "write", truncate: true },
       ROOT_CALLER,
     );
     await wf.write(enc.encode("\0asm-v2-after-chmod-x"));
     await wf.close();
   })();
-  const racingLease = engine.acquireExecutableLease("/t/app.wasm").then(
-    async (lease) => {
-      if (!lease) return { kind: "none" as const };
-      const text = dec.decode(await lease.readAll(1024));
-      await lease.release();
-      return { kind: "lease" as const, text };
-    },
-    (error: unknown) => ({ kind: "error" as const, error }),
-  );
-  const [, outcome] = await Promise.all([writeV2Promise, racingLease]);
-  if (outcome.kind === "lease") {
-    expect(outcome.text).toBe("\0asm-v1");
-  } else {
-    expect(outcome.kind).toBe("error");
-    expect((outcome as { error: unknown }).error).toMatchObject({ errno: Errno.EACCES });
-  }
+  capRelease.resolve();
+  const [leaseA] = await Promise.all([orderALease, orderAWrite]);
+  tmpDriver.captureRevision = origCapture;
+  expect(leaseA).toBeDefined();
+  expect(dec.decode(await leaseA!.readAll(1024))).toBe("\0asm-v1");
+  await leaseA!.release();
+  expect(await caught(engine.acquireExecutableLease("/t/sub/app.wasm"))).toMatchObject({
+    errno: Errno.EACCES,
+  });
+
+  // Order B: chmod 0o644 enters runSerializedMutation first (paused inside apply),
+  //          acquire queues behind it -> acquire MUST fail EACCES (never sees v2)!
+  await engine.chmodPath("/t/sub/app.wasm", 0o755, ROOT_CALLER);
+  const applyEntered = Promise.withResolvers<void>();
+  const applyRelease = Promise.withResolvers<void>();
+  let holdApply = true;
+  const origApply = tmpDriver.apply.bind(tmpDriver);
+  tmpDriver.apply = async (caller, tx) => {
+    if (holdApply && tx.kind === "chmod") {
+      holdApply = false;
+      applyEntered.resolve();
+      await applyRelease.promise;
+    }
+    return origApply(caller, tx);
+  };
+  const orderBChmod = engine.chmodPath("/t/sub/app.wasm", 0o644, ROOT_CALLER);
+  await applyEntered.promise;
+  const orderBAcquire = engine.acquireExecutableLease("/t/sub/app.wasm");
+  applyRelease.resolve();
+  await orderBChmod;
+  tmpDriver.apply = origApply;
+  expect(await caught(orderBAcquire)).toMatchObject({ errno: Errno.EACCES });
 });
 
 test("matchFileContentOp pins under runSerializedMutation so path replacement + alias write cannot certify the former inode", async () => {
@@ -741,50 +811,39 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   expect(inspectDefaultLauncherAbi(guestFatal, { allowInjectedFatal: false }).valid).toBe(false);
   expect(inspectDefaultLauncherAbi(guestFatal, { allowInjectedFatal: true }).valid).toBe(true);
 
-  // 6. Live caller survives rejected invalid raw VFS Wasm (ENOEXEC) on both execve replacement
-  //    and ForkPrecommitCache fork-exec resolution.
-  const tables: DescriptorTable[] = [];
-  cleanups.push(() => {
-    for (const t of tables) t.dispose();
-  });
-  const shell = await createProgramShell(runtime, tables);
-  expect(await shell.exec("/tmp/bad-sig.wasm", ["bad-sig"])).toMatchObject({
-    kind: "start-failed",
-    error: "ENOEXEC",
-  });
-  // Caller process is still live after ENOEXEC and can subsequently execute a valid raw Wasm binary.
-  await runtime.filesystem.writeFile("/tmp/ok-after-bad.wasm", buildHelloWasiWasm("alive\n"), {
-    mode: 0o755,
-  });
-  expect(await shell.exec("/tmp/ok-after-bad.wasm", ["ok"])).toEqual({
-    kind: "exited",
-    code: 0,
-    status: 0,
-  });
-
-  // Also verify ForkPrecommitCache rejects raw VFS bad-sig with -ENOEXEC (-45) without killing caller.
+  // 6. Live caller image survives rejected in-place execve (`ProcessSupervisor.beginReplacement`)
+  //    AND ForkPrecommitCache fork-exec resolution with -ENOEXEC (-45), keeping original image alive.
+  const okAfterBadBytes = buildHelloWasiWasm("alive\n");
   const precommit = new ForkPrecommitCache();
   cleanups.push(() => precommit.dispose());
   const sender = createWorkerProcessTransport({ capacity: 4 });
   const completion = new SharedArrayBuffer(EXEC_COMPLETION_BYTES);
   const directCache = new InterruptModuleCache(4);
   const { ExecutableBindingStore } = await import("../proc/bindings.js");
+  const rawFiles = new Map<string, Uint8Array>([
+    ["/tmp/bad-sig.wasm", badSig],
+    ["/tmp/ok-after-bad.wasm", okAfterBadBytes],
+  ]);
   const badRegistry = new ExecutableRegistry({
     bindings: new ExecutableBindingStore({
       statFileIdentity: async () => undefined,
       inFlightHostWrite: () => undefined,
       setHostWriteObserver: () => {},
     }),
-    acquireLease: async (path) => ({
-      path,
-      fileIdentity: "f:bad-sig",
-      contentVersion: "c:1",
-      size: badSig.byteLength,
-      prefix: badSig.subarray(0, 8),
-      retain() {},
-      readAll: async () => new Uint8Array(badSig),
-      release() {},
-    }),
+    acquireLease: async (path) => {
+      const bytes = rawFiles.get(path);
+      if (!bytes) return undefined;
+      return {
+        path,
+        fileIdentity: `f:${path}`,
+        contentVersion: "c:1",
+        size: bytes.byteLength,
+        prefix: bytes.subarray(0, 8),
+        retain() {},
+        readAll: async () => new Uint8Array(bytes),
+        release() {},
+      };
+    },
     probe: async () => undefined,
     compileRawWasm: (lease) =>
       directCache.compileRevision(
@@ -800,6 +859,82 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
       launch: () => ({ terminate() {} }),
     }),
   });
+  // 6a. In-image `execve` replacement on a live process rejects bad-sig with -45 (-ENOEXEC)
+  //     without installing a replacement or killing the original process; a subsequent execve
+  //     on the EXACT SAME live process succeeds!
+  let installedImages = 0;
+  let discardedCalls = 0;
+  const execSupervisor = new ProcessSupervisor({
+    registry: badRegistry,
+    stopImage: async () => {},
+    launch: (ctx) => {
+      ctx.started();
+      return { terminate() {} };
+    },
+  });
+  cleanups.push(() => execSupervisor.dispose());
+  const callerPid = execSupervisor.createRoot();
+  const initialGen = execSupervisor.get(callerPid)!.image.generation;
+  execSupervisor.stageReplacement(callerPid, Promise.resolve());
+  const badExecDone = Promise.withResolvers<number>();
+  const badFds = new DescriptorTable();
+  cleanups.push(() => badFds.dispose());
+  execSupervisor.beginReplacement(callerPid, {
+    request: {
+      executable: "/tmp/bad-sig.wasm",
+      argv: ["/tmp/bad-sig.wasm"],
+      env: {},
+      cwd: "/",
+      fds: [],
+    },
+    descriptors: badFds,
+    complete: (result) => badExecDone.resolve(result),
+    install: () => {
+      installedImages++;
+    },
+    discard: () => {
+      discardedCalls++;
+    },
+  });
+  expect(await badExecDone.promise).toBe(-45);
+  expect(installedImages).toBe(0);
+  expect(discardedCalls).toBe(1);
+  // Original caller image is STILL live and unchanged!
+  expect(execSupervisor.get(callerPid)?.state).toBe("running");
+  expect(execSupervisor.get(callerPid)?.image.generation).toBe(initialGen);
+
+  // Follow-up execve on the EXACT SAME live callerPid with valid raw Wasm succeeds and replaces image!
+  execSupervisor.stageReplacement(callerPid, Promise.resolve());
+  const okExecDone = Promise.withResolvers<number>();
+  const okInstalled = Promise.withResolvers<void>();
+  const okFds = new DescriptorTable();
+  cleanups.push(() => okFds.dispose());
+  execSupervisor.beginReplacement(callerPid, {
+    request: {
+      executable: "/tmp/ok-after-bad.wasm",
+      argv: ["/tmp/ok-after-bad.wasm"],
+      env: {},
+      cwd: "/",
+      fds: [],
+    },
+    descriptors: okFds,
+    complete: (result) => okExecDone.resolve(result),
+    install: () => {
+      installedImages++;
+      okInstalled.resolve();
+    },
+    discard: () => {
+      discardedCalls++;
+    },
+  });
+  expect(await okExecDone.promise).toBe(0);
+  // Acknowledge the ready replacement for `initialGen` so stopImage -> install promotes the new image!
+  await execSupervisor.acknowledgeReplacement(callerPid, initialGen);
+  await okInstalled.promise;
+  expect(installedImages).toBe(1);
+  expect(execSupervisor.get(callerPid)?.image.generation).toBeGreaterThan(initialGen);
+
+  // 6b. ForkPrecommitCache rejects raw VFS bad-sig with -ENOEXEC (-45).
   await precommit.handleResolve(
     {
       type: "runtime-proc",
@@ -819,16 +954,20 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   expect(readExecCompletion(completion)?.result).toBe(-45);
 
   // 7. CacheStorage reuse() attaches static ABI summary (allowInjectedFatal: true) for BOTH
-  //    a cached wrong-signature recognized import (rejected) AND a valid Preview 1 module (accepted).
+  //    a cached wrong-signature recognized import (rejected) AND a valid Preview 1 module (accepted),
+  //    proving reuse() hit the store without falling back to fresh compile (0 new `put()` calls).
   const storeEntries = new Map<
     string,
     { bytes: Uint8Array<ArrayBuffer>; admittedSha256: string }
   >();
   let written = Promise.withResolvers<void>();
+  let openHits = 0;
+  let putCalls = 0;
   const fakeStore: AdmittedModuleStore = {
     async open(sourceSha256, profile = "ordinary"): Promise<AdmittedEntry | undefined> {
       const saved = storeEntries.get(`${profile}:${sourceSha256}`);
       if (!saved) return undefined;
+      openHits++;
       return {
         admittedSha256: saved.admittedSha256,
         response: new Response(saved.bytes.slice(), {
@@ -837,6 +976,7 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
       };
     },
     async put(sourceSha256, admitted, profile = "ordinary") {
+      putCalls++;
       storeEntries.set(`${profile}:${sourceSha256}`, {
         bytes: admitted.slice(),
         admittedSha256: await sha256Hex(admitted),
@@ -851,8 +991,11 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   await cache1.compile(badSig, "ordinary");
   await written.promise;
   expect(storeEntries.size).toBe(1);
+  expect(putCalls).toBe(1);
   const cache2 = new InterruptModuleCache(8, fakeStore);
   const reusedBadSig = await cache2.compile(badSig, "ordinary");
+  expect(openHits).toBe(1);
+  expect(putCalls).toBe(1); // MUST NOT fall back to fresh compile!
   expect(reusedBadSig).toBeInstanceOf(WebAssembly.Module);
   expect(defaultLauncherAbiSummary(reusedBadSig)?.valid).toBe(false);
 
@@ -861,13 +1004,16 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   await cache1.compile(validSource, "ordinary");
   await written.promise;
   expect(storeEntries.size).toBe(2);
+  expect(putCalls).toBe(2);
   const reusedValid = await cache2.compile(validSource, "ordinary");
+  expect(openHits).toBe(2);
+  expect(putCalls).toBe(2); // MUST NOT fall back to fresh compile!
   expect(reusedValid).toBeInstanceOf(WebAssembly.Module);
   expect(defaultLauncherAbiSummary(reusedValid)?.valid).toBe(true);
   expect(inspectDefaultLauncherAbi(validSource, { allowInjectedFatal: false }).valid).toBe(true);
 });
 
-test("core/preview1-abi.ts signature tables match real Worker linker imports and rewriter signatures 1:1", () => {
+test("core/preview1-abi.ts signature tables match real Worker linker imports and independent ABI declarations 1:1", async () => {
   const fs = new TestVfs();
   cleanups.push(() => fs.close());
   const wasi = new Wasi({
@@ -962,16 +1108,94 @@ test("core/preview1-abi.ts signature tables match real Worker linker imports and
     ["runtime_proc", RUNTIME_PROC_SIGNATURES, mergedProc],
     ["runtime_net", RUNTIME_NET_SIGNATURES, netImports as Record<string, unknown>],
   ];
+  // 1. Independent exact-arity check against the real Worker linker implementations.
+  //    Only the explicit `fdOp`/rest-argument wrappers below have `fn.length < sig.params.length`;
+  //    100% of `runtime_proc` (45/45) and `runtime_net` (13/13) and all other functions must match exact arity.
+  const restWrappedImpls = new Set([
+    "wasi_snapshot_preview1.fd_advise",
+    "wasi_snapshot_preview1.fd_allocate",
+    "wasi_snapshot_preview1.fd_fdstat_set_flags",
+    "wasi_snapshot_preview1.fd_filestat_get",
+    "wasi_snapshot_preview1.fd_filestat_set_size",
+    "wasi_snapshot_preview1.fd_filestat_set_times",
+    "wasi_snapshot_preview1.fd_pread",
+    "wasi_snapshot_preview1.fd_pwrite",
+    "wasi_snapshot_preview1.fd_read",
+    "wasi_snapshot_preview1.fd_readdir",
+    "wasi_snapshot_preview1.fd_tell",
+    "wasi_snapshot_preview1.fd_write",
+    "wasi_snapshot_preview1.proc_raise",
+    "runtime_fs.fd_filestat_set_mode",
+  ]);
   for (const [mod, table, impls] of namespaces) {
     for (const [name, sig] of table) {
       const fnImpl = impls[name];
       expect(typeof fnImpl, `${mod}.${name} must be a function`).toBe("function");
-      expect(
-        (fnImpl as (...args: unknown[]) => unknown).length,
-        `${mod}.${name} arity`,
-      ).toBeLessThanOrEqual(sig.params.length);
+      const arity = (fnImpl as (...args: unknown[]) => unknown).length;
+      if (restWrappedImpls.has(`${mod}.${name}`)) {
+        expect(arity, `${mod}.${name} wrapped arity`).toBeLessThan(sig.params.length);
+      } else {
+        expect(arity, `${mod}.${name} exact arity`).toBe(sig.params.length);
+      }
       allImports.push({ mod, name, params: sig.params, results: sig.results });
     }
+  }
+
+  // 2. Independent guest/host typed declaration cross-checks:
+  //    a) Parse Rust `#[link(wasm_import_module = "runtime_proc")]` extern declarations in
+  //       `packages/process-consumer/src/wasi.rs` and verify exact Wasm param & result types.
+  const wasiRs = await Bun.file(
+    new URL("../../process-consumer/src/wasi.rs", import.meta.url),
+  ).text();
+  const rustImportBlock = wasiRs.match(
+    /#\[link\(wasm_import_module\s*=\s*"runtime_proc"\)\][\s\S]*?unsafe extern "C"\s*\{([\s\S]*?)\}/,
+  );
+  expect(rustImportBlock).not.toBeNull();
+  const rustTypeToWasm = (t: string): number => (t === "u64" || t === "i64" ? 0x7e : 0x7f);
+  const rustFnMatches = Array.from(
+    rustImportBlock![1]!.matchAll(/fn\s+([a-z0-9_]+)\s*\(([\s\S]*?)\)\s*->\s*([a-z0-9_]+)\s*;/g),
+  );
+  expect(rustFnMatches.length).toBeGreaterThanOrEqual(10);
+  for (const match of rustFnMatches) {
+    const fnName = match[1]!;
+    const rawParams = match[2]!.trim();
+    const params = rawParams
+      ? rawParams
+          .split(",")
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .map((p) => rustTypeToWasm(p.split(":")[1]!.trim()))
+      : [];
+    const results = [rustTypeToWasm(match[3]!.trim())];
+    expect(RUNTIME_PROC_SIGNATURES.get(fnName), `process-consumer runtime_proc.${fnName}`).toEqual({
+      params,
+      results,
+    });
+  }
+
+  //    b) Parse TypeScript method signatures in `browser/worker/socket-abi.ts` and verify every
+  //       `runtime_net` method's exact param types (`number` -> i32, `bigint` -> i64) and return type.
+  const socketAbiSrc = await Bun.file(
+    new URL("../browser/worker/socket-abi.ts", import.meta.url),
+  ).text();
+  const socketImportsBody = socketAbiSrc.slice(
+    socketAbiSrc.indexOf("export function createRuntimeNetImports"),
+  );
+  for (const [netName, sig] of RUNTIME_NET_SIGNATURES) {
+    const m = socketImportsBody.match(
+      new RegExp(`\\n    ${netName}\\s*\\(([\\s\\S]*?)\\)\\s*:\\s*([a-zA-Z]+)\\s*\\{`),
+    );
+    expect(m, `socket-abi.ts method ${netName}`).not.toBeNull();
+    const rawParams = m![1]!.trim();
+    const params = rawParams
+      ? rawParams
+          .split(",")
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .map((p) => (p.split(":")[1]!.trim() === "bigint" ? 0x7e : 0x7f))
+      : [];
+    const results = m![2] === "void" ? [] : [m![2] === "bigint" ? 0x7e : 0x7f];
+    expect(sig, `socket-abi.ts runtime_net.${netName}`).toEqual({ params, results });
   }
   const fullAbiWasm = buildAbiTestWasm({ imports: allImports });
   expect(inspectDefaultLauncherAbi(fullAbiWasm, { allowInjectedFatal: false })).toEqual({

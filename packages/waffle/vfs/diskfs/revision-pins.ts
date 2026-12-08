@@ -7,6 +7,7 @@ import { encodeFileBlockKey } from "./keys.js";
 
 const OPEN_VERSION_SEQ_BITS = 16n;
 const MAX_OPEN_VERSION_SEQ = (1n << OPEN_VERSION_SEQ_BITS) - 1n;
+const OPEN_VERSION_TAG_MASK = (1n << 48n) - 1n;
 
 export interface OpenVersionCounter {
   tag: bigint;
@@ -28,14 +29,17 @@ export function createOpenVersionCounter(): OpenVersionCounter {
 }
 
 /**
- * Mint a non-reusable 64-bit content/metadata version from a per-open 48-bit CSPRNG tag and
- * never-rolled-back monotonic sequence counter, keeping independent crash reopens distinct while
- * leaving already-committed durable `EntryVersion` tokens unchanged across clean reopens.
+ * Mint a 64-bit content/metadata version from a per-open 48-bit CSPRNG starting tag and
+ * never-rolled-back monotonic sequence counter. Rollover advances `tag` deterministically
+ * (strict in-open non-reuse for 2^48 * 65,535 mints), while independent crash reopens draw
+ * fresh 48-bit CSPRNG starting tags and already-committed durable `EntryVersion` tokens stay
+ * unchanged across clean reopens.
  */
 export function mintOpenVersion(counter: OpenVersionCounter, current: bigint): bigint {
   const step = (): bigint => {
     if (counter.seq >= MAX_OPEN_VERSION_SEQ) {
-      counter.tag = randomOpenVersionTag();
+      const nextTag = (counter.tag + 1n) & OPEN_VERSION_TAG_MASK;
+      counter.tag = nextTag === 0n ? 1n : nextTag;
       counter.seq = 0n;
     }
     counter.seq += 1n;

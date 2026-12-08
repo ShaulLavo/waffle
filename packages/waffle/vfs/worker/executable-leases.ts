@@ -49,13 +49,7 @@ export class ExecutableLeaseTable {
     cwdContext?: ExecutableCwdContext,
   ): Promise<HandledRequest> {
     const lease = cwdContext
-      ? await this.withCwdRef(cwdContext, (cwd) =>
-          this.engine.acquireExecutableLease(
-            path,
-            this.caller,
-            cwd ? { cwd, allowRelative: true } : { allowRelative: true },
-          ),
-        )
+      ? await this.acquireWithCwd(path, cwdContext)
       : await this.engine.acquireExecutableLease(path, this.caller);
     if (!lease) return ok(reqId, undefined);
     const leaseId = this.nextId++;
@@ -65,6 +59,27 @@ export class ExecutableLeaseTable {
       ...serializeExecutableProbe(lease),
     };
     return ok(reqId, payload, () => this.release(leaseId));
+  }
+
+  private async acquireWithCwd(
+    path: string,
+    cwdContext: ExecutableCwdContext,
+  ): Promise<VfsExecutableLease | undefined> {
+    let acquired: VfsExecutableLease | undefined;
+    try {
+      return await this.withCwdRef(cwdContext, async (cwd) => {
+        const lease = await this.engine.acquireExecutableLease(
+          path,
+          this.caller,
+          cwd ? { cwd, allowRelative: true } : { allowRelative: true },
+        );
+        acquired = lease;
+        return lease;
+      });
+    } catch (error) {
+      if (acquired) await acquired.release().catch(() => {});
+      throw error;
+    }
   }
 
   async read(reqId: number, leaseId: number, maxBytes: number): Promise<HandledRequest> {

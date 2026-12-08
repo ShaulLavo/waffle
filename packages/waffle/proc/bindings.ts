@@ -68,6 +68,24 @@ function executableRevisionKey(fileIdentity: FileIdentity, contentVersion: Conte
   return `${fileIdentity}\0${contentVersion}`;
 }
 
+const MAX_SCOPED_EPOCH_ENTRIES = 1024;
+
+function recordScopedEpoch<K>(
+  map: Map<K, number>,
+  key: K,
+  epoch: number,
+  raiseFloor: (evicted: number) => void,
+): void {
+  map.delete(key);
+  map.set(key, epoch);
+  while (map.size > MAX_SCOPED_EPOCH_ENTRIES) {
+    const oldest = map.entries().next().value as [K, number] | undefined;
+    if (!oldest) break;
+    map.delete(oldest[0]);
+    raiseFloor(oldest[1]);
+  }
+}
+
 /**
  * Single runtime owner of VFS lease-identity executable bindings, path reservations,
  * alias-grouped installer revisions, and scoped per-file/per-path publication fences.
@@ -78,6 +96,10 @@ export class ExecutableBindingStore<TDef> {
   private readonly pendingByPath = new Map<string, Set<Promise<void>>>();
   private readonly pendingByFileId = new Map<FileIdentity, Set<Promise<void>>>();
   private readonly awaitingWriteByPath = new Map<string, PathSlot<TDef>>();
+  private readonly lastFileChangeEpoch = new Map<FileIdentity, number>();
+  private readonly lastPathChangeEpoch = new Map<string, number>();
+  private evictedFileEpoch = 0;
+  private evictedPathEpoch = 0;
   private readonly host: ExecutableBindingHost;
   private _rebindEpoch = 0;
 
@@ -112,6 +134,20 @@ export class ExecutableBindingStore<TDef> {
       (this.pendingByFileId.get(fileIdentity)?.size ?? 0) > 0 ||
       (this.pendingByPath.get(normalizeHostPathKey(path))?.size ?? 0) > 0
     );
+  }
+
+  /**
+   * True when a publication affecting `(fileIdentity, path)` is currently fenced OR settled
+   * strictly after `epochBefore`. Unrelated publications never mark this snapshot unstable.
+   */
+  isSnapshotUnstable(fileIdentity: FileIdentity, path: string, epochBefore: number): boolean {
+    const key = normalizeHostPathKey(path);
+    if (this.hasPendingFence(fileIdentity, key)) return true;
+    if (this._rebindEpoch === epochBefore) return false;
+    const fileEpoch = this.lastFileChangeEpoch.get(fileIdentity) ?? this.evictedFileEpoch;
+    if (fileEpoch > epochBefore) return true;
+    const pathEpoch = this.lastPathChangeEpoch.get(key) ?? this.evictedPathEpoch;
+    return pathEpoch > epochBefore;
   }
 
   awaitPendingFence(fileIdentity: FileIdentity, path: string): Promise<void> | undefined {
@@ -179,7 +215,7 @@ export class ExecutableBindingStore<TDef> {
    * materializes a new revision and rebinds the group.
    */
   beginFileRebind(fileIdentity: FileIdentity): () => void {
-    this._rebindEpoch++;
+    this.touchFileEpoch(fileIdentity);
     const gate = Promise.withResolvers<void>();
     const set = this.getOrCreateSet(this.pendingByFileId, fileIdentity);
     set.add(gate.promise);
@@ -189,7 +225,7 @@ export class ExecutableBindingStore<TDef> {
       finished = true;
       set.delete(gate.promise);
       if (set.size === 0) this.pendingByFileId.delete(fileIdentity);
-      this._rebindEpoch++;
+      this.touchFileEpoch(fileIdentity);
       gate.resolve();
     };
   }
@@ -229,6 +265,10 @@ export class ExecutableBindingStore<TDef> {
     }
     oldSlot.refs.clear();
     if (target.refs.size > 0) this.boundByRevision.set(nextKey, target);
+    this.touchFileEpoch(oldRevision.fileIdentity);
+    if (nextRevision.fileIdentity !== oldRevision.fileIdentity) {
+      this.touchFileEpoch(nextRevision.fileIdentity);
+    }
   }
 
   clear(): void {
@@ -242,6 +282,10 @@ export class ExecutableBindingStore<TDef> {
     this.awaitingWriteByPath.clear();
     this.pendingByPath.clear();
     this.pendingByFileId.clear();
+    this.lastFileChangeEpoch.clear();
+    this.lastPathChangeEpoch.clear();
+    this.evictedFileEpoch = 0;
+    this.evictedPathEpoch = 0;
   }
 
   private attachRevision(slot: PathSlot<TDef>, revision: ExecutableRevisionKey): void {
@@ -363,11 +407,27 @@ export class ExecutableBindingStore<TDef> {
   }
 
   private trackPendingPath(path: string, promise: Promise<void>): void {
+    this.touchPathEpoch(path);
     const set = this.getOrCreateSet(this.pendingByPath, path);
     set.add(promise);
     void promise.finally(() => {
       set.delete(promise);
       if (set.size === 0) this.pendingByPath.delete(path);
+      this.touchPathEpoch(path);
+    });
+  }
+
+  private touchFileEpoch(fileIdentity: FileIdentity): void {
+    this._rebindEpoch++;
+    recordScopedEpoch(this.lastFileChangeEpoch, fileIdentity, this._rebindEpoch, (evicted) => {
+      if (evicted > this.evictedFileEpoch) this.evictedFileEpoch = evicted;
+    });
+  }
+
+  private touchPathEpoch(path: string): void {
+    this._rebindEpoch++;
+    recordScopedEpoch(this.lastPathChangeEpoch, path, this._rebindEpoch, (evicted) => {
+      if (evicted > this.evictedPathEpoch) this.evictedPathEpoch = evicted;
     });
   }
 

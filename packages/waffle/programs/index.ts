@@ -721,7 +721,9 @@ async function prepareScript(installed: Installed, entries: readonly Entry[]): P
     if (installed.activity.closing) throw new Error("Program is being uninstalled");
     const bytes = encoder.encode(`#!${script.interpreter}\n${text}`);
     const materializedByFileId = new Map<ProgramFileIdentity, ProgramFileRevision>();
-    for (const entry of entries) await writeScript(installed, entry, bytes, materializedByFileId);
+    for (const entry of entries) {
+      await writeScript(installed, entry, bytes, materializedByFileId, entries);
+    }
   } finally {
     leave();
   }
@@ -732,6 +734,7 @@ async function writeScript(
   entry: Entry,
   bytes: Uint8Array,
   materializedByFileId: Map<ProgramFileIdentity, ProgramFileRevision>,
+  allEntries: readonly Entry[],
 ): Promise<void> {
   if (installed.activity.closing) throw new Error("Program is being uninstalled");
   const prior = entry.revision;
@@ -746,7 +749,7 @@ async function writeScript(
     });
     if (nextRevision !== undefined) {
       installed.fsOwner.rebindScriptGroup(entry.ownerGroupId, prior, nextRevision);
-      recordMaterialized(installed, entry, nextRevision, bytes, materializedByFileId);
+      recordMaterialized(installed, entry, nextRevision, bytes, materializedByFileId, allEntries);
       return;
     }
   } finally {
@@ -772,12 +775,20 @@ function recordMaterialized(
   revision: ProgramFileRevision,
   bytes: Uint8Array,
   materializedByFileId: Map<ProgramFileIdentity, ProgramFileRevision>,
+  allEntries: readonly Entry[],
 ): void {
   entry.revision = revision;
   entry.marker = bytes;
   installed.publishedByFileId.set(revision.fileIdentity, { revision, bytes });
   materializedByFileId.set(revision.fileIdentity, revision);
   recordBorrowedEntry(installed, entry);
+  // Record every verified borrowed alias sharing this inode immediately so partial preparation
+  // failure on an unrelated entry never omits an already-materialized hard link from restore.
+  for (const other of allEntries) {
+    if (other !== entry && other.revision?.fileIdentity === revision.fileIdentity) {
+      recordBorrowedEntry(installed, other);
+    }
+  }
 }
 
 function recordBorrowedEntry(installed: Installed, entry: Entry): void {

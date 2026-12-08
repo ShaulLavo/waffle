@@ -19,6 +19,7 @@ import { normalizeHostPathKey, ROOT_CALLER } from "../vfs/types.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
+import { ExecutableLeaseTable } from "../vfs/worker/executable-leases.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
@@ -414,8 +415,10 @@ test("InterruptModuleCache.compileRevision skips read on warm hit, bounds revisi
   }
 });
 
-test("real HostPathWriteQueue normalizes equivalent path spellings for write-before-register and register-before-write without cancelling '..'", async () => {
-  expect(normalizeHostPathKey("/bin//./tool/")).toBe("/bin/tool");
+test("real HostPathWriteQueue normalizes equivalent path spellings without erasing terminal directory markers or cancelling '..'", async () => {
+  expect(normalizeHostPathKey("/bin//./tool")).toBe("/bin/tool");
+  expect(normalizeHostPathKey("/bin/tool/")).toBe("/bin/tool/");
+  expect(normalizeHostPathKey("/bin/tool/.")).toBe("/bin/tool/");
   expect(normalizeHostPathKey("/a/link/../tool")).toBe("/a/link/../tool");
 
   // 1. Write-before-register with a paused write to /bin//tool and registerProgram("/bin/tool"):
@@ -450,14 +453,28 @@ test("real HostPathWriteQueue normalizes equivalent path spellings for write-bef
   expect(store.lookup(stat1.fileIdentity, stat1.contentVersion)).toBe("def-tool");
   dispose1();
 
-  // 2. Register-before-write with registerProgram("/bin/tool2") followed by writeFile("/bin/./tool2"):
+  // 2. Register-before-write with registerProgram("/bin/tool2") followed by an invalid trailing-slash
+  //    write `/bin/tool2/` (rejected by kernel) and then a valid `/bin/./tool2` write:
+  //    the invalid trailing-slash write MUST NOT consume `/bin/tool2`'s registration!
   const dispose2 = store.registerDirect("/bin/tool2", "def-tool2");
   await store.awaitPendingFence("any", "/bin/tool2");
+  expect(
+    await failure(fs.writeFile("/bin/tool2/", "invalid-dir-write", { mode: 0o755 })),
+  ).toThrow();
   await fs.writeFile("/bin/./tool2", "v2", { mode: 0o755 });
   await store.awaitPendingFence("any", "/bin/tool2");
   const stat2 = (await fs.statFileIdentity("/bin/tool2"))!;
   expect(store.lookup(stat2.fileIdentity, stat2.contentVersion)).toBe("def-tool2");
   dispose2();
+
+  // 3. Write-before-register: an in-flight invalid write to `/bin/tool/` MUST NOT prevent adopting
+  //    the already-existing `/bin/tool` file!
+  const invalidWrite = fs.writeFile("/bin/tool/", "bad", { mode: 0o755 }).catch(() => {});
+  const dispose3 = store.registerDirect("/bin/tool", "def-existing");
+  await invalidWrite;
+  await store.awaitPendingFence("any", "/bin/tool");
+  expect(store.lookup(stat1.fileIdentity, stat1.contentVersion)).toBe("def-existing");
+  dispose3();
 });
 
 test("rebind fence retry handles a second affected publication, exhausts to EAGAIN, and never blocks unrelated lookups", async () => {
@@ -612,6 +629,87 @@ test("rebind fence retry handles a second affected publication, exhausts to EAGA
   const churnRegistry = new ExecutableRegistry(churnProvider);
   await expect(churnRegistry.resolve("/bin/script")).rejects.toMatchObject({ errno: 6 });
   expect(activeLeases).toBe(0);
+
+  // Unrelated rebind churn (> MAX_BINDING_FENCE_RETRIES) MUST NOT cause retries or EAGAIN for `/bin/other`!
+  let otherAcquires = 0;
+  const unrelatedChurnProvider: VfsExecutableProvider = {
+    ...provider,
+    acquireLease: async (path) => {
+      otherAcquires++;
+      activeLeases++;
+      for (let i = 0; i < 12; i++) {
+        const end = store.beginFileRebind(`f:unrelated-${i}`);
+        end();
+      }
+      return {
+        path,
+        fileIdentity: "f:other",
+        contentVersion: "c:1",
+        size: 4,
+        prefix: enc.encode("mark"),
+        retain() {},
+        readAll: async () => new Uint8Array(0),
+        release() {
+          activeLeases--;
+        },
+      };
+    },
+  };
+  const unrelatedRegistry = new ExecutableRegistry(unrelatedChurnProvider);
+  const okUnrelated = await unrelatedRegistry.resolve("/bin/other");
+  expect(okUnrelated.kind === "module" && okUnrelated.adapter).toBe("other-app");
+  expect(otherAcquires).toBe(1);
+  okUnrelated.lease?.release();
+  expect(activeLeases).toBe(0);
+
+  // Post-stability rebind settling right after stability check (before caller resumes) MUST NOT
+  // drop the synchronously selected bound definition!
+  const postStabilityStore = new ExecutableBindingStore<
+    import("../proc/registry.js").RegisteredExecutable
+  >({
+    statFileIdentity: async () => undefined,
+    inFlightHostWrite: () => undefined,
+    setHostWriteObserver: () => {},
+  });
+  const tokPost = postStabilityStore.reservePath("/bin/post", defFinal);
+  tokPost.bind({ fileIdentity: "f:post", contentVersion: "c:1" });
+  const origIsUnstable = postStabilityStore.isSnapshotUnstable.bind(postStabilityStore);
+  postStabilityStore.isSnapshotUnstable = (fileId, path, epoch) => {
+    const res = origIsUnstable(fileId, path, epoch);
+    // Schedule a rebind that deletes c:1 in the immediately following microtask (after check returns false).
+    queueMicrotask(() => {
+      postStabilityStore.rebindGroupRevision(
+        tokPost.ownerGroupId,
+        { fileIdentity: "f:post", contentVersion: "c:1" },
+        { fileIdentity: "f:post", contentVersion: "c:2" },
+      );
+    });
+    return res;
+  };
+  const postRegistry = new ExecutableRegistry({
+    ...provider,
+    bindings: postStabilityStore,
+    acquireLease: async (path) => {
+      activeLeases++;
+      return {
+        path,
+        fileIdentity: "f:post",
+        contentVersion: "c:1",
+        size: 10,
+        prefix: enc.encode("retired-marker"),
+        retain() {},
+        readAll: async () => new Uint8Array(0),
+        release() {
+          activeLeases--;
+        },
+      };
+    },
+  });
+  const postResolved = await postRegistry.resolve("/bin/post");
+  expect(postResolved.kind === "module" && postResolved.adapter).toBe("bound-wrapper");
+  postResolved.lease?.release();
+  expect(activeLeases).toBe(0);
+  tokPost.dispose();
   tok.dispose();
   tokOther.dispose();
 });
@@ -997,4 +1095,122 @@ test("hard-linked package script aliases materialize, rebind atomically, and res
     "user-owned-replacement\n",
   );
   expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/myscript"))).toBe(marker);
+});
+
+test("partial script preparation failure still restores unvisited hard-linked borrowed alias after visited alias is replaced", async () => {
+  const runtime = makeRuntime();
+  await runtime.filesystem.ready();
+  const marker = "waffle program: partial-pkg /usr/bin/p-a\n";
+  await runtime.filesystem.mkdirp("/usr/bin");
+  // A and C are hard-linked to the same inode; B is a separate inode carrying the same package marker.
+  await runtime.filesystem.writeFile("/usr/bin/p-a", marker, { mode: 0o755 });
+  const usrBin = await runtime.filesystem.root("/usr/bin");
+  await usrBin.link("p-a", "p-c");
+  await usrBin.close();
+  await runtime.filesystem.writeFile("/usr/bin/p-b", marker, { mode: 0o755 });
+  await runtime.filesystem.writeFile("/usr/bin/interp", wasiCat(), { mode: 0o755 });
+
+  const pkg = defineProgramPackage({
+    name: "partial-pkg",
+    programs: [
+      {
+        path: "/usr/bin/p-a",
+        aliases: ["/usr/bin/p-b", "/usr/bin/p-c"],
+        script: {
+          interpreter: "/usr/bin/interp",
+          source: async () => "echo partial\n",
+        },
+      },
+    ],
+  });
+  const install = await installPrograms(runtime, [pkg], {
+    launchInterpreter: (_interp, context) => {
+      context.exit(0);
+      return { terminate() {} };
+    },
+  });
+
+  // Replace B after install so preparation publishes through A (updating C via hard link),
+  // then fails on B BEFORE ever visiting C!
+  const replaceRoot = await runtime.filesystem.root("/usr/bin");
+  await replaceRoot.unlink("p-b");
+  await replaceRoot.close();
+  await runtime.filesystem.writeFile("/usr/bin/p-b", "user-b\n", { mode: 0o755 });
+
+  const tables: DescriptorTable[] = [];
+  cleanups.push(() => {
+    for (const t of tables) t.dispose();
+  });
+  const shell = await createProgramShell(runtime, tables);
+  expect(await shell.exec("/usr/bin/p-a", ["p-a"])).toMatchObject({ kind: "start-failed" });
+
+  // C already received materialized script bytes through the hard link with A.
+  const dec = new TextDecoder();
+  expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/p-c"))).toBe(
+    "#!/usr/bin/interp\necho partial\n",
+  );
+
+  // Now replace the only visited alias A with user content before dispose.
+  const r2 = await runtime.filesystem.root("/usr/bin");
+  await r2.unlink("p-a");
+  await r2.close();
+  await runtime.filesystem.writeFile("/usr/bin/p-a", "user-a\n", { mode: 0o755 });
+
+  await install.dispose();
+  // User replacements at A and B survive; unvisited hard-linked alias C MUST restore to original marker!
+  expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/p-a"))).toBe("user-a\n");
+  expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/p-b"))).toBe("user-b\n");
+  expect(dec.decode(await runtime.filesystem.readFile("/usr/bin/p-c"))).toBe(marker);
+});
+
+test("ExecutableLeaseTable releases target revision and mount ref when releasing temporary cwd reference fails", async () => {
+  const engine = new VfsEngine();
+  const rootDriver = new TmpfsDriver({ rootMode: 0o755 });
+  const targetDriver = new TmpfsDriver({ rootMode: 0o755 });
+  cleanups.push(() => rootDriver.release());
+  cleanups.push(() => targetDriver.release());
+  await engine.mount({ at: "/", driver: rootDriver, type: "tmpfs" });
+  const root = await engine.openRoot("/", {}, ROOT_CALLER);
+  await root.mkdir("target", { mode: 0o755 });
+  await root.close();
+  const targetMount = await engine.mount({ at: "/target", driver: targetDriver, type: "tmpfs" });
+  const f = await engine.openPath(
+    "/target/app.wasm",
+    { access: "write", create: true, exclusive: true, mode: 0o755 },
+    ROOT_CALLER,
+  );
+  await f.write(enc.encode("\0asm\x01\x00\x00\x00"));
+  await f.close();
+
+  let capturedRevs = 0;
+  let releasedRevs = 0;
+  const origCap = targetDriver.captureRevision.bind(targetDriver);
+  const origRel = targetDriver.releaseRevision.bind(targetDriver);
+  targetDriver.captureRevision = async (c, ino) => {
+    capturedRevs++;
+    return origCap(c, ino);
+  };
+  targetDriver.releaseRevision = (rev) => {
+    releasedRevs++;
+    origRel(rev);
+  };
+
+  // Simulate `withCwdRef` succeeding in its callback (acquiring a live target lease!) and then
+  // throwing when dropping the cloned cwd reference (e.g. final sync failure on a detached mount).
+  const table = new ExecutableLeaseTable(
+    engine,
+    async (_cwdContext, fn) => {
+      await fn(undefined);
+      throw new Error("simulated detached cwd mount release failure");
+    },
+    ROOT_CALLER,
+  );
+  await expect(table.acquire(1, "/target/app.wasm", { pid: 42 })).rejects.toThrow(
+    /detached cwd mount release failure/,
+  );
+  expect(table.size).toBe(0);
+  expect(capturedRevs).toBe(1);
+  expect(releasedRevs).toBe(1);
+  // Target mount ref MUST be back to 0 so unmounting `/target` succeeds cleanly!
+  await expect(engine.unmount(targetMount.id)).resolves.toBeUndefined();
 });

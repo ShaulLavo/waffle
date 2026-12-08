@@ -495,14 +495,21 @@ export interface FilesystemDriver {
 }
 
 /**
- * Normalize redundant `/` and `.` segments for host write-queue and executable-binding keys
- * without lexically cancelling `..` (which POSIX resolves after following symlinks).
+ * Normalize redundant interior `/` and `.` segments for host write-queue and executable-binding
+ * keys without lexically cancelling `..` (which POSIX resolves after following symlinks) and
+ * without erasing a terminal directory requirement (`/` or `/.`).
  */
 export function normalizeHostPathKey(path: string): string {
+  const raw = path.startsWith("/") ? path : `/${path}`;
+  const rawParts = raw.split("/");
+  const lastRaw = rawParts[rawParts.length - 1] ?? "";
+  const trailingDir = lastRaw === "" || lastRaw === ".";
   const segments: string[] = [];
-  for (const segment of path.split("/")) {
+  for (const segment of rawParts) {
     if (segment === "" || segment === ".") continue;
     segments.push(segment);
   }
-  return `/${segments.join("/")}`;
+  if (segments.length === 0) return "/";
+  const normalized = `/${segments.join("/")}`;
+  return trailingDir ? `${normalized}/` : normalized;
 }
