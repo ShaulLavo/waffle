@@ -55,7 +55,7 @@ index 00fe632..a850b19 100644
    __wasi_errno_t error = __wasi_fd_write(
        fildes, (const __wasi_ciovec_t *)iov, iovcnt, &bytes_written);
    if (error != 0) {
-+    if (error == EINTR && __waffle_signal_dispatch)
++    if ((error == EINTR || error == EPIPE) && __waffle_signal_dispatch)
 +      __waffle_signal_dispatch();
      errno = error;
      return -1;
@@ -105,7 +105,7 @@ index 0b9dc4f..a173804 100644
    __wasi_errno_t error =
        __wasi_fd_write(fildes, &iov, 1, &bytes_written);
    if (error != 0) {
-+    if (error == EINTR && __waffle_signal_dispatch)
++    if ((error == EINTR || error == EPIPE) && __waffle_signal_dispatch)
 +      __waffle_signal_dispatch();
      errno = error == ENOTCAPABLE ? EBADF : error;
      return -1;

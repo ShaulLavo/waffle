@@ -97,6 +97,19 @@ static void test_tcp_ipv4(void) {
   socklen_t vlen = sizeof(val);
   CHECK(getsockopt(srv, SOL_SOCKET, SO_TYPE, &val, &vlen) == 0);
   CHECK(vlen == sizeof(int) && val == SOCK_STREAM);
+  // Truncated getsockopt reports bytes actually copied (POSIX getsockopt).
+  uint8_t trunc_type = 0xff;
+  socklen_t tlen = 1;
+  CHECK(getsockopt(srv, SOL_SOCKET, SO_TYPE, &trunc_type, &tlen) == 0);
+  CHECK(tlen == 1 && trunc_type == (uint8_t)(SOCK_STREAM & 0xff));
+  uint8_t trunc_dom = 0xff;
+  socklen_t dlen = 1;
+  CHECK(getsockopt(srv, SOL_SOCKET, SO_DOMAIN, &trunc_dom, &dlen) == 0);
+  CHECK(dlen == 1 && trunc_dom == (uint8_t)(AF_INET & 0xff));
+  socklen_t zlen = 0;
+  CHECK(getsockopt(srv, SOL_SOCKET, SO_TYPE, NULL, &zlen) == 0 && zlen == 0);
+  zlen = 0;
+  CHECK(getsockopt(srv, SOL_SOCKET, SO_DOMAIN, NULL, &zlen) == 0 && zlen == 0);
   CHECK(getsockopt(srv, SOL_SOCKET, SO_DOMAIN, &val, &vlen) == 0 &&
         val == AF_INET);
   CHECK(getsockopt(srv, SOL_SOCKET, SO_PROTOCOL, &val, &vlen) == 0 &&
@@ -465,8 +478,9 @@ static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   errno = 0;
   CHECK(send(sv[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
 
-  // Handled SIGPIPE delivers handler IMMEDIATELY inside send() (no sigprocmask needed)
-  // and preserves errno == EPIPE even though on_sigpipe clobbers errno.
+  // Handled SIGPIPE delivers handler IMMEDIATELY inside send(), write(), writev(),
+  // and heap-buffered >4 KiB sendmsg(), preserving errno == EPIPE even though
+  // on_sigpipe clobbers errno.
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = on_sigpipe;
@@ -475,6 +489,37 @@ static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   sigpipe_caught = 0;
   errno = 0;
   CHECK(send(sv[0], "x", 1, 0) == -1 && errno == EPIPE);
+  CHECK(sigpipe_caught == 1);
+
+  sigpipe_caught = 0;
+  errno = 0;
+  CHECK(write(sv[0], "w", 1) == -1 && errno == EPIPE);
+  CHECK(sigpipe_caught == 1);
+
+  char wv1[] = "w";
+  char wv2[] = "v";
+  struct iovec wiov[2] = {
+      {.iov_base = wv1, .iov_len = 1},
+      {.iov_base = wv2, .iov_len = 1},
+  };
+  sigpipe_caught = 0;
+  errno = 0;
+  CHECK(writev(sv[0], wiov, 2) == -1 && errno == EPIPE);
+  CHECK(sigpipe_caught == 1);
+
+  static char big_a[3000];
+  static char big_b[3000];
+  struct iovec big_iov[2] = {
+      {.iov_base = big_a, .iov_len = sizeof(big_a)},
+      {.iov_base = big_b, .iov_len = sizeof(big_b)},
+  };
+  struct msghdr big_smsg;
+  memset(&big_smsg, 0, sizeof(big_smsg));
+  big_smsg.msg_iov = big_iov;
+  big_smsg.msg_iovlen = 2;
+  sigpipe_caught = 0;
+  errno = 0;
+  CHECK(sendmsg(sv[0], &big_smsg, 0) == -1 && errno == EPIPE);
   CHECK(sigpipe_caught == 1);
 
   // MSG_NOSIGNAL must NOT fire the handler.
@@ -486,9 +531,9 @@ static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   CHECK(sigaction(SIGPIPE, &old_sa, NULL) == 0);
   CHECK(close(sv[0]) == 0);
 
-  // Blocking recv() interrupted by a handled SIGUSR1 (sent by parent to child)
-  // delivers the handler inside recv(), preserves errno == EINTR, and leaves
-  // no pending signal for the follow-up recv().
+  // Blocking recv() and heap-buffered >4 KiB recvmsg() interrupted by a handled
+  // SIGUSR1 (sent by parent to child) deliver the handler immediately, preserve
+  // errno == EINTR, and leave no pending signal for the follow-up recv().
   int rsv[2] = {-1, -1};
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, rsv) == 0);
   char fd_arg[16];
@@ -504,11 +549,16 @@ static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   // 2) Parent reads 'G', sends SIGUSR1 to child, and waits for 'A'.
   // 3) Child verifies recv()==-1, errno==EINTR, sigusr1_caught==1, then sends 'A'.
   // 4) Parent sends 'K'; child verifies follow-up recv() gets 'K' with no extra signal.
+  // 5) Repeat via 'M' / 'B' / 'Z' for heap-buffered >4 KiB multi-iov recvmsg().
   char sync = 0;
   CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'G');
   CHECK(kill(sig_pid, SIGUSR1) == 0);
   CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'A');
   CHECK(send(rsv[0], "K", 1, MSG_NOSIGNAL) == 1);
+  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'M');
+  CHECK(kill(sig_pid, SIGUSR1) == 0);
+  CHECK(recv(rsv[0], &sync, 1, 0) == 1 && sync == 'B');
+  CHECK(send(rsv[0], "Z", 1, MSG_NOSIGNAL) == 1);
 
   int status = 0;
   CHECK(waitpid(sig_pid, &status, 0) == sig_pid);
@@ -623,6 +673,25 @@ int main(int argc, char **argv) {
     CHECK(send(fd, "A", 1, MSG_NOSIGNAL) == 1);
     CHECK(recv(fd, &byte, 1, 0) == 1 && byte == 'K');
     CHECK(sigusr1_caught == 1);
+
+    static char rx_a[3000];
+    static char rx_b[3000];
+    struct iovec rx_iov[2] = {
+        {.iov_base = rx_a, .iov_len = sizeof(rx_a)},
+        {.iov_base = rx_b, .iov_len = sizeof(rx_b)},
+    };
+    struct msghdr rx_msg;
+    memset(&rx_msg, 0, sizeof(rx_msg));
+    rx_msg.msg_iov = rx_iov;
+    rx_msg.msg_iovlen = 2;
+    CHECK(send(fd, "M", 1, MSG_NOSIGNAL) == 1);
+    errno = 0;
+    CHECK(recvmsg(fd, &rx_msg, 0) == -1 && errno == EINTR);
+    CHECK(sigusr1_caught == 2);
+
+    CHECK(send(fd, "B", 1, MSG_NOSIGNAL) == 1);
+    CHECK(recv(fd, &byte, 1, 0) == 1 && byte == 'Z');
+    CHECK(sigusr1_caught == 2);
     CHECK(close(fd) == 0);
     return 0;
   }

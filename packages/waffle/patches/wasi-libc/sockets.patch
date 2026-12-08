@@ -324,7 +324,7 @@ new file mode 100644
 index 0000000..bd2cc51
 --- /dev/null
 +++ b/libc-bottom-half/sources/waffle-sockets.c
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,728 @@
 +// Waffle's opt-in POSIX sockets layer over the runtime_net host imports.
 +// Compiled with -ffunction-sections so linking waffle-sockets.o with
 +// -Wl,--gc-sections emits only the runtime_net imports actually used.
@@ -802,21 +802,23 @@ index 0000000..bd2cc51
 +      return fail(rc);
 +    int32_t c_type =
 +        wire_type == (int32_t)WIRE_TYPE_STREAM ? SOCK_STREAM : wire_type;
-+    socklen_t copy_len =
-+        *option_len < sizeof(c_type) ? *option_len : (socklen_t)sizeof(c_type);
++    socklen_t copy_len = *option_len < (socklen_t)sizeof(c_type)
++                             ? *option_len
++                             : (socklen_t)sizeof(c_type);
 +    if (copy_len > 0)
 +      memcpy(option_value, &c_type, copy_len);
-+    *option_len = (socklen_t)sizeof(c_type);
++    *option_len = copy_len;
 +    return 0;
 +  }
 +  uint8_t dummy = 0;
-+  uint32_t len = *option_len;
++  uint32_t orig_len = *option_len;
++  uint32_t len = orig_len;
 +  uint32_t rc = __waffle_rn_getsockopt(
 +      (uint32_t)fd, wire_level, wire_opt,
 +      option_value != NULL ? option_value : &dummy, &len);
 +  if (rc != 0)
 +    return fail(rc);
-+  *option_len = len;
++  *option_len = len < orig_len ? len : orig_len;
 +  return 0;
 +}
 +
@@ -836,7 +838,8 @@ index 0000000..bd2cc51
 +  return rc == 0 ? 0 : fail(rc);
 +}
 +
-+ssize_t send(int fd, const void *buffer, size_t length, int flags) {
++static ssize_t send_impl(int fd, const void *buffer, size_t length, int flags,
++                         int dispatch) {
 +  if (fd < 0)
 +    return fail_ssize(EBADF);
 +  if (length > 0 && buffer == NULL)
@@ -848,11 +851,16 @@ index 0000000..bd2cc51
 +  uint32_t rc = __waffle_rn_send((uint32_t)fd, buffer != NULL ? buffer : &dummy,
 +                                 (uint32_t)length, (uint32_t)flags, &written);
 +  if (rc != 0) {
-+    if (rc == EINTR || (rc == EPIPE && (flags & MSG_NOSIGNAL) == 0))
++    if (dispatch &&
++        (rc == EINTR || (rc == EPIPE && (flags & MSG_NOSIGNAL) == 0)))
 +      dispatch_pending_signals();
 +    return fail_ssize(rc);
 +  }
 +  return (ssize_t)written;
++}
++
++ssize_t send(int fd, const void *buffer, size_t length, int flags) {
++  return send_impl(fd, buffer, length, flags, 1);
 +}
 +
 +ssize_t sendto(int fd, const void *buf, size_t len, int flags,
@@ -862,7 +870,8 @@ index 0000000..bd2cc51
 +  return send(fd, buf, len, flags);
 +}
 +
-+ssize_t recv(int fd, void *restrict buffer, size_t length, int flags) {
++static ssize_t recv_impl(int fd, void *restrict buffer, size_t length,
++                         int flags, int dispatch) {
 +  if (fd < 0)
 +    return fail_ssize(EBADF);
 +  if (length > 0 && buffer == NULL)
@@ -874,19 +883,23 @@ index 0000000..bd2cc51
 +  uint32_t rc = __waffle_rn_recv((uint32_t)fd, buffer != NULL ? buffer : &dummy,
 +                                 (uint32_t)length, (uint32_t)flags, &read_len);
 +  if (rc != 0) {
-+    if (rc == EINTR)
++    if (dispatch && rc == EINTR)
 +      dispatch_pending_signals();
 +    return fail_ssize(rc);
 +  }
 +  return (ssize_t)read_len;
 +}
 +
-+ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags,
-+                 struct sockaddr *restrict src_addr,
-+                 socklen_t *restrict addrlen) {
++ssize_t recv(int fd, void *restrict buffer, size_t length, int flags) {
++  return recv_impl(fd, buffer, length, flags, 1);
++}
++
++static ssize_t recvfrom_impl(int fd, void *restrict buf, size_t len, int flags,
++                             struct sockaddr *restrict src_addr,
++                             socklen_t *restrict addrlen, int dispatch) {
 +  if (src_addr != NULL && addrlen == NULL)
 +    return fail_ssize(EFAULT);
-+  ssize_t n = recv(fd, buf, len, flags);
++  ssize_t n = recv_impl(fd, buf, len, flags, dispatch);
 +  if (n < 0)
 +    return -1;
 +  if (src_addr != NULL) {
@@ -897,6 +910,12 @@ index 0000000..bd2cc51
 +    }
 +  }
 +  return n;
++}
++
++ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags,
++                 struct sockaddr *restrict src_addr,
++                 socklen_t *restrict addrlen) {
++  return recvfrom_impl(fd, buf, len, flags, src_addr, addrlen, 1);
 +}
 +
 +static int compute_iov_total(const struct iovec *iov, int iovlen,
@@ -945,11 +964,16 @@ index 0000000..bd2cc51
 +      offset += msg->msg_iov[i].iov_len;
 +    }
 +  }
-+  ssize_t n = send(fd, buf, total, flags);
++  ssize_t n = send_impl(fd, buf, total, flags, 0);
++  int saved = errno;
 +  if (buf != stack_buf) {
-+    int saved = errno;
 +    free(buf);
 +    errno = saved;
++  }
++  if (n < 0) {
++    if (saved == EINTR || (saved == EPIPE && (flags & MSG_NOSIGNAL) == 0))
++      dispatch_pending_signals();
++    return fail_ssize((uint32_t)saved);
 +  }
 +  return n;
 +}
@@ -996,7 +1020,8 @@ index 0000000..bd2cc51
 +  uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : malloc(total);
 +  if (buf == NULL)
 +    return fail_ssize(ENOMEM);
-+  ssize_t n = recvfrom(fd, buf, total, flags, name, namelen);
++  ssize_t n = recvfrom_impl(fd, buf, total, flags, name, namelen, 0);
++  int saved = errno;
 +  if (n > 0) {
 +    size_t rem = (size_t)n;
 +    size_t offset = 0;
@@ -1010,12 +1035,15 @@ index 0000000..bd2cc51
 +    }
 +  }
 +  if (buf != stack_buf) {
-+    int saved = errno;
 +    free(buf);
 +    errno = saved;
 +  }
-+  if (n >= 0)
-+    msg->msg_flags = 0;
++  if (n < 0) {
++    if (saved == EINTR)
++      dispatch_pending_signals();
++    return fail_ssize((uint32_t)saved);
++  }
++  msg->msg_flags = 0;
 +  return n;
 +}
 +
