@@ -137,7 +137,9 @@ export type WireSockAddr =
 export type SocketLaneMessage =
   | { readonly type: "request"; readonly seq: number }
   | { readonly type: "cancel"; readonly seq: number }
-  | { readonly type: "poll-unwatch" };
+  | { readonly type: "poll-unwatch" }
+  | { readonly type: "poll-wake"; readonly wake: SharedArrayBuffer; readonly byteOffset: number }
+  | { readonly type: "poll-wake-clear" };
 
 /** Bootstrap capability transferred into a guest Worker when a kernel socket lane is attached. */
 export interface SocketLaneConnection {
@@ -191,7 +193,7 @@ export function closeSocketLane(lane: SharedArrayBuffer, reason: SocketLaneClose
 }
 
 const utf8Encoder = new TextEncoder();
-const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function bytesToBinaryString(bytes: Uint8Array): string {
   let out = "";
@@ -379,13 +381,16 @@ export function decodeWireSockAddr(bytes: Uint8Array): WireSockAddr | undefined 
   if (domain === NET_DOMAIN_UNIX) {
     const pathBytes = bytes.slice(1);
     if (pathBytes.byteLength > NET_UNIX_PATH_MAX) return undefined;
+    const isAbstract = pathBytes.byteLength > 0 && pathBytes[0] === 0;
     try {
       return { domain: 3, path: utf8FatalDecoder.decode(pathBytes), pathBytes };
     } catch {
-      // Non-UTF-8 raw bytes: prefix with lone surrogate \ud800 so keys never collide with valid UTF-8.
+      // Non-UTF-8 raw bytes: prefix abstract keys with \0\ud800 so they never collide with valid UTF-8,
+      // and non-abstract keys with \ud800 (never \0) so first-byte classification stays exact.
+      const prefix = isAbstract ? "\0\ud800" : "\ud800";
       return {
         domain: 3,
-        path: `\0\ud800${bytesToBinaryString(pathBytes)}`,
+        path: `${prefix}${bytesToBinaryString(pathBytes)}`,
         pathBytes,
         rawNonUtf8: true,
       };

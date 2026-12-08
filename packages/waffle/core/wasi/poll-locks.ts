@@ -1,4 +1,28 @@
+import {
+  arrayAppend,
+  descriptor,
+  Int32ArrayConstructor,
+  isInstance,
+  MapConstructor,
+  mapHas,
+  mapSet,
+  reflectApply,
+  typedArrayBuffer,
+  typedArrayByteOffset,
+  typedArrayLength,
+} from "../../proc/intrinsics/core.js";
 import { type ControlCells, controlLoad, controlWait } from "../control/cells.js";
+
+const arrayBufferByteLengthGetter = descriptor(ArrayBuffer.prototype, "byteLength")!.get!;
+
+function isSharedBackingBuffer(buffer: ArrayBufferLike): boolean {
+  try {
+    reflectApply(arrayBufferByteLengthGetter, buffer, []);
+    return false;
+  } catch {
+    return true;
+  }
+}
 import {
   type DescriptorTable,
   type Readiness,
@@ -297,7 +321,8 @@ function fileReadableBytes(state: WasiState, handle: number): number {
 function pollFdEvent(
   state: WasiState,
   sub: { userdata: bigint; type: number; fd: number },
-  watchedStreams: Set<Stream>,
+  watched: Stream[],
+  watchedMap: Map<Stream, true>,
 ) {
   const entry = state.descriptors.get(sub.fd);
   if (!entry) return { ...sub, error: EBADF, nbytes: 0n, flags: 0 };
@@ -316,7 +341,10 @@ function pollFdEvent(
           : 0,
     };
   } else {
-    if (resource.unwatchReadiness) watchedStreams.add(resource);
+    if (resource.unwatchReadiness && !mapHas(watchedMap, resource)) {
+      mapSet(watchedMap, resource, true);
+      arrayAppend(watched, resource);
+    }
     readiness = resource.readiness();
   }
   const hangup = pollHangup(resource.kind, sub.type, readiness);
@@ -335,25 +363,29 @@ function observePollNotifications(
   subscriptions: readonly { userdata: bigint; type: number; fd: number }[],
 ): { notification?: ControlCells; observed: number; mixedSources: boolean } {
   let notification: ControlCells | undefined;
+  let notificationBuffer: ArrayBufferLike | undefined;
+  let notificationOffset = 0;
   let observed = 0;
   let mixedSources = false;
   const observe = (word?: ControlCells) => {
-    if (
-      !word ||
-      typeof SharedArrayBuffer === "undefined" ||
-      !(word.buffer instanceof SharedArrayBuffer) ||
-      word.length !== 1
-    ) {
+    if (!word || !isInstance(word, Int32ArrayConstructor)) {
       mixedSources = true;
       return;
     }
+    const wordBuffer = typedArrayBuffer(word);
+    if (!isSharedBackingBuffer(wordBuffer) || typedArrayLength(word) !== 1) {
+      mixedSources = true;
+      return;
+    }
+    const wordOffset = typedArrayByteOffset(word);
     if (!notification) {
       notification = word;
+      notificationBuffer = wordBuffer;
+      notificationOffset = wordOffset;
       observed = controlLoad(word, 0);
       return;
     }
-    if (notification.buffer !== word.buffer || notification.byteOffset !== word.byteOffset)
-      mixedSources = true;
+    if (notificationBuffer !== wordBuffer || notificationOffset !== wordOffset) mixedSources = true;
   };
   for (const sub of subscriptions) {
     const resource = state.descriptors.get(sub.fd)?.resource;
@@ -383,7 +415,8 @@ function runPollOneoffLoop(
   clocks: readonly PollClock[],
   subscriptions: readonly PollSub[],
   ready: PollEvent[],
-  watchedStreams: Set<Stream>,
+  watched: Stream[],
+  watchedMap: Map<Stream, true>,
 ): number {
   for (;;) {
     // Snapshot before checking readiness. A publisher racing the scan makes wait return
@@ -407,7 +440,7 @@ function runPollOneoffLoop(
       waitMs = Math.min(waitMs, Number(remaining) / 1e6);
     }
     for (const sub of subscriptions) {
-      const event = pollFdEvent(state, sub, watchedStreams);
+      const event = pollFdEvent(state, sub, watched, watchedMap);
       if (event) ready.push(event);
     }
     if (ready.length > 0) return SUCCESS;
@@ -455,12 +488,13 @@ export function pollOneoff(
       subscriptions.push({ userdata, type, fd: view.getUint32(sub + 16, true) });
     } else ready.push({ userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
   }
-  const watchedStreams = new Set<Stream>();
+  const watched: Stream[] = [];
+  const watchedMap = new MapConstructor<Stream, true>();
   let loopResult = SUCCESS;
   try {
-    loopResult = runPollOneoffLoop(state, clocks, subscriptions, ready, watchedStreams);
+    loopResult = runPollOneoffLoop(state, clocks, subscriptions, ready, watched, watchedMap);
   } finally {
-    for (const stream of watchedStreams) stream.unwatchReadiness?.();
+    for (let i = 0; i < watched.length; i++) watched[i]!.unwatchReadiness?.();
   }
   if (loopResult !== SUCCESS) return loopResult;
   // A service may have reentered or grown memory while waiting.

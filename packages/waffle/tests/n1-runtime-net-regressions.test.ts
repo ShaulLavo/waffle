@@ -40,14 +40,16 @@ import {
   NET_WORD_SEQ,
   NET_WORD_STATE,
   NetOp,
+  decodeWireSockAddr,
   encodeWireSockAddr,
   type NetOpCode,
   type SocketLaneMessage,
 } from "../browser/net/socket-lane-layout.ts";
 import { createRuntimeNetImports } from "../browser/worker/socket-abi.ts";
-import type {
-  KernelSocketClient,
-  KernelSocketStreamHost,
+import {
+  KernelSocketStream,
+  type KernelSocketClient,
+  type KernelSocketStreamHost,
 } from "../browser/worker/socket-client.ts";
 import {
   EAGAIN,
@@ -55,6 +57,7 @@ import {
   ECONNREFUSED,
   EINPROGRESS,
   EINVAL,
+  EISCONN,
   SUCCESS,
 } from "../core/control/errno.ts";
 import {
@@ -185,6 +188,45 @@ async function createRawLaneSession(connect?: NetConnect): Promise<RawLaneSessio
   };
 }
 
+async function openRawSocketPair(s: RawLaneSession) {
+  const pair = await s.sendRaw({
+    op: NetOp.SOCKETPAIR,
+    arg0: NET_DOMAIN_UNIX,
+    arg1: NET_TYPE_STREAM,
+  }).done;
+  expect(pair.errno).toBe(SUCCESS);
+  const [fdA, fdB] = [pair.val0, pair.val2];
+  const epA = s.h.sockets.get(readSharedSlot(s.slotWords, fdA)!.endpointId)!;
+  const epB = s.h.sockets.get(readSharedSlot(s.slotWords, fdB)!.endpointId)!;
+  return { fdA, fdB, epA, epB };
+}
+
+function makeDeferredOutboundConnect() {
+  let openGate: PromiseWithResolvers<Awaited<ReturnType<NetConnect>>> | undefined;
+  const connect: NetConnect = () => {
+    openGate = Promise.withResolvers<Awaited<ReturnType<NetConnect>>>();
+    return openGate.promise;
+  };
+  return { connect, gate: () => openGate! };
+}
+
+const POLL_ONEOFF_MODULE = new WebAssembly.Module(
+  new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x01, 0x60, 0x04, 0x7f, 0x7f, 0x7f,
+    0x7f, 0x01, 0x7f, 0x02, 0x26, 0x01, 0x16, 0x77, 0x61, 0x73, 0x69, 0x5f, 0x73, 0x6e, 0x61, 0x70,
+    0x73, 0x68, 0x6f, 0x74, 0x5f, 0x70, 0x72, 0x65, 0x76, 0x69, 0x65, 0x77, 0x31, 0x0b, 0x70, 0x6f,
+    0x6c, 0x6c, 0x5f, 0x6f, 0x6e, 0x65, 0x6f, 0x66, 0x66, 0x00, 0x00,
+  ]),
+);
+
+function wasiPollImport(wasi: Wasi): (...args: number[]) => number {
+  const ns = wasi.imports(POLL_ONEOFF_MODULE).wasi_snapshot_preview1 as Record<
+    string,
+    (...args: number[]) => number
+  >;
+  return ns.poll_oneoff!;
+}
+
 // ---------------------------------------------------------------------------
 // R2 P1 #1: Cancelled recv / MSG_PEEK must not consume or snapshot after wake
 // ---------------------------------------------------------------------------
@@ -192,15 +234,7 @@ async function createRawLaneSession(connect?: NetConnect): Promise<RawLaneSessio
 test("R2 P1 #1: post-wake cancelled recv and MSG_PEEK consume zero bytes while partial MSG_WAITALL still commits", async () => {
   const s = await createRawLaneSession();
   try {
-    const pair = await s.sendRaw({
-      op: NetOp.SOCKETPAIR,
-      arg0: NET_DOMAIN_UNIX,
-      arg1: NET_TYPE_STREAM,
-    }).done;
-    expect(pair.errno).toBe(SUCCESS);
-    const [fdA, fdB] = [pair.val0, pair.val2];
-    const epA = s.h.sockets.get(readSharedSlot(s.slotWords, fdA)!.endpointId)!;
-    const epB = s.h.sockets.get(readSharedSlot(s.slotWords, fdB)!.endpointId)!;
+    const { fdB, epA, epB } = await openRawSocketPair(s);
 
     // 1. Ordinary blocking recv parks -> NET_WORD_CANCEL published BEFORE data arrives -> data wakes waitEndpointChange
     //    -> recvLoop MUST observe cancel and return RESTART without consuming a single byte!
@@ -247,13 +281,8 @@ test("R2 P1 #1: post-wake cancelled recv and MSG_PEEK consume zero bytes while p
 
 test("R2 P1 #2: interrupted blocking outbound connect aborts pending attempt so late open never connects", async () => {
   let closeCalls = 0;
-  let openGate: PromiseWithResolvers<Awaited<ReturnType<NetConnect>>> | undefined;
-  const connect: NetConnect = () => {
-    openGate = Promise.withResolvers<Awaited<ReturnType<NetConnect>>>();
-    return openGate.promise;
-  };
-
-  const s = await createRawLaneSession(connect);
+  const outbound = makeDeferredOutboundConnect();
+  const s = await createRawLaneSession(outbound.connect);
   try {
     const created = await s.sendRaw({
       op: NetOp.SOCKET,
@@ -280,7 +309,7 @@ test("R2 P1 #2: interrupted blocking outbound connect aborts pending attempt so 
     expect(ep.state).toBe("unbound");
 
     // Late connector completion after EINTR MUST close the late connection and NEVER connect the socket!
-    openGate!.resolve({
+    outbound.gate().resolve({
       readable: new ReadableStream<Uint8Array>({
         cancel() {
           closeCalls++;
@@ -711,19 +740,7 @@ test("R2 P2 #8: poll_oneoff and runtime_proc.poll unwatch original stream even w
   v1.setBigUint64(0, 1n, true);
   v1.setUint8(8, 1); // EVENTTYPE_FD_READ
   v1.setUint32(16, holder1.fd, true);
-  const pollMod = new WebAssembly.Module(
-    new Uint8Array([
-      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x01, 0x60, 0x04, 0x7f, 0x7f,
-      0x7f, 0x7f, 0x01, 0x7f, 0x02, 0x26, 0x01, 0x16, 0x77, 0x61, 0x73, 0x69, 0x5f, 0x73, 0x6e,
-      0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x70, 0x72, 0x65, 0x76, 0x69, 0x65, 0x77, 0x31,
-      0x0b, 0x70, 0x6f, 0x6c, 0x6c, 0x5f, 0x6f, 0x6e, 0x65, 0x6f, 0x66, 0x66, 0x00, 0x00,
-    ]),
-  );
-  const wasiImp = wasi.imports(pollMod).wasi_snapshot_preview1 as Record<
-    string,
-    (...args: number[]) => number
-  >;
-  expect(wasiImp.poll_oneoff!(0, 64, 1, 128)).toBe(SUCCESS);
+  expect(wasiPollImport(wasi)(0, 64, 1, 128)).toBe(SUCCESS);
   expect(s1.counts().originalUnwatched).toBe(1);
   expect(s1.counts().replacementUnwatched).toBe(0);
 
@@ -824,3 +841,597 @@ test("R2 P2 #9: non-UTF-8 AF_UNIX abstract names bind distinctly and round-trip 
     await s.dispose();
   }
 }, 30_000);
+
+// ---------------------------------------------------------------------------
+// R3 P1 #1: Cancelled MSG_WAITALL must not consume/snapshot post-cancel arrivals
+// ---------------------------------------------------------------------------
+
+test("R3 P1 #1: cancelled MSG_WAITALL and MSG_PEEK|MSG_WAITALL never consume or snapshot post-cancel arrivals", async () => {
+  const s = await createRawLaneSession();
+  try {
+    const { fdB, epA, epB } = await openRawSocketPair(s);
+
+    // 1. MSG_WAITALL with 4 bytes pre-queued, then cancel published, then 12 MORE bytes arrive ->
+    //    MUST commit ONLY the 4 pre-cancel bytes and leave all 12 post-cancel bytes queued!
+    expect(epA.writeBytes(enc.encode("head")).kind).toBe("sent");
+    const waitAll = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 15));
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    expect(epA.writeBytes(enc.encode("tail12345678")).kind).toBe("sent");
+    const partial = await waitAll.done;
+    expect(partial.kind).toBe(NET_REPLY_DONE);
+    expect(partial.errno).toBe(SUCCESS);
+    expect(dec.decode(partial.payload)).toBe("head");
+    expect(epB.queuedBytes).toBe(12);
+
+    // Drain the 12 post-cancel bytes intact.
+    const rest = await s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: 0 }).done;
+    expect(rest.errno).toBe(SUCCESS);
+    expect(dec.decode(rest.payload)).toBe("tail12345678");
+    expect(epB.queuedBytes).toBe(0);
+
+    // 2. MSG_PEEK | MSG_WAITALL with 4 bytes pre-queued, then cancel + 12 more bytes -> snapshots ONLY 4 bytes!
+    expect(epA.writeBytes(enc.encode("pre4")).kind).toBe("sent");
+    const waitPeek = s.sendRaw({
+      op: NetOp.RECV,
+      fd: fdB,
+      arg0: 16,
+      arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    expect(epA.writeBytes(enc.encode("post12345678")).kind).toBe("sent");
+    const peekPartial = await waitPeek.done;
+    expect(peekPartial.kind).toBe(NET_REPLY_DONE);
+    expect(peekPartial.errno).toBe(SUCCESS);
+    expect(dec.decode(peekPartial.payload)).toBe("pre4");
+    expect(epB.queuedBytes).toBe(16);
+
+    // Drain all 16 bytes so queue is empty.
+    const drained = await s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 32, arg1: 0 }).done;
+    expect(dec.decode(drained.payload)).toBe("pre4post12345678");
+
+    // 3. MSG_WAITALL starting at 0 bytes, then cancel + 4 bytes arrive -> RESTART with 0 bytes consumed!
+    const zeroWaitAll = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 15));
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    expect(epA.writeBytes(enc.encode("late")).kind).toBe("sent");
+    const zeroRes = await zeroWaitAll.done;
+    expect(zeroRes.kind).toBe(NET_REPLY_RESTART);
+    expect(epB.queuedBytes).toBe(4);
+  } finally {
+    await s.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R3 P1 #2: Outbound completion racing AFTER NET_WORD_CANCEL before cancel msg
+// ---------------------------------------------------------------------------
+
+test("R3 P1 #2: outbound completion after NET_WORD_CANCEL is published aborts instead of connecting", async () => {
+  let closeCalls = 0;
+  const outbound = makeDeferredOutboundConnect();
+  const s = await createRawLaneSession(outbound.connect);
+  try {
+    const created = await s.sendRaw({
+      op: NetOp.SOCKET,
+      arg0: NET_DOMAIN_INET4,
+      arg1: NET_TYPE_STREAM,
+      arg2: NET_PROTO_TCP,
+    }).done;
+    const fd = created.val0;
+    const ep = s.h.sockets.get(readSharedSlot(s.slotWords, fd)!.endpointId)!;
+
+    const pendingConn = s.sendRaw({
+      op: NetOp.CONNECT,
+      fd,
+      bytes: encodeWireSockAddr({ domain: 1, address: "203.0.113.21", port: 443 })!,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(ep.state).toBe("connecting");
+
+    // Publish NET_WORD_CANCEL in shared memory WITHOUT posting `{ type: "cancel" }`, then resolve
+    // the outbound connector so sink.open/ready race directly against the published cancel word!
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    outbound.gate().resolve({
+      readable: new ReadableStream<Uint8Array>({
+        cancel() {
+          closeCalls++;
+        },
+      }),
+      writable: new WritableStream<Uint8Array>({
+        abort() {
+          closeCalls++;
+        },
+        close() {
+          closeCalls++;
+        },
+      }),
+      remote: { address: "203.0.113.21", family: "IPv4", port: 443 },
+    });
+
+    const res = await pendingConn.done;
+    expect(res.kind).toBe(NET_REPLY_RESTART_NOHAND);
+    expect(ep.state).toBe("unbound");
+    expect(ep.peerAddr).toBeUndefined();
+    expect(closeCalls).toBeGreaterThanOrEqual(1);
+  } finally {
+    await s.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R3 P1 #5: Slot replacement between adoptKernelFd & DescriptorTable.add / stream I/O
+// ---------------------------------------------------------------------------
+
+test("R3 P1 #5: sibling slot replacement after adoption is rejected by DescriptorTable.add and KernelSocketStream", async () => {
+  const h = await createNetHarness();
+  const identity = h.fs.createIdentity();
+  const conn = h.fs.connect(identity);
+  const vfs = new VfsRuntimeClient(conn);
+  try {
+    const bridge = h.fs.socketKernelBridge();
+    const ctx = await bridge.getProcessContext(identity.pid);
+    const ep1 = h.sockets.createSocket(NET_DOMAIN_UNIX, NET_TYPE_STREAM, 0);
+    if ("error" in ep1) throw new Error("socket create 1 failed");
+    const [inst1] = await bridge.installSocketFds({
+      contextKey: ctx.contextKey,
+      contextIncarnation: ctx.contextIncarnation,
+      ownerToken: 1,
+      endpoints: [{ endpointId: ep1.id, cloexec: false, nonBlock: false, rights: 0xffffn }],
+    });
+    const fd = inst1!.fd;
+    const inc1 = inst1!.slotIncarnation;
+
+    // Adopt handle h1 while inc1 is live, and construct KernelSocketStream locking grant inc1.
+    const h1 = vfs.adoptKernelFd(fd, "socket", inc1);
+    const clientCalls: number[] = [];
+    const spyClient = {
+      pollNotify: new Int32Array(new SharedArrayBuffer(4)),
+      send: (grant: { slotIncarnation: number }) => {
+        clientCalls.push(grant.slotIncarnation);
+        return { errno: 0, count: 1 };
+      },
+      recv: (grant: { slotIncarnation: number }) => {
+        clientCalls.push(grant.slotIncarnation);
+        return { errno: 0, count: 0 };
+      },
+      pollReadiness: (grant: { slotIncarnation: number }) => {
+        clientCalls.push(grant.slotIncarnation);
+        return { errno: 0, mask: 0, soError: 0 };
+      },
+    } as unknown as KernelSocketClient;
+    const host = vfs as unknown as KernelSocketStreamHost;
+    const stream = new KernelSocketStream(spyClient, host, h1);
+
+    // Sibling closes fd (via its own handle) and installs ep2 (inc2) into the SAME numeric fd!
+    const siblingHandle = vfs.adoptKernelFd(fd, "socket", inc1);
+    vfs.release(siblingHandle);
+    const ep2 = h.sockets.createSocket(NET_DOMAIN_UNIX, NET_TYPE_STREAM, 0);
+    if ("error" in ep2) throw new Error("socket create 2 failed");
+    const [inst2] = await bridge.installSocketFds({
+      contextKey: ctx.contextKey,
+      contextIncarnation: ctx.contextIncarnation,
+      ownerToken: 1,
+      endpoints: [{ endpointId: ep2.id, cloexec: false, nonBlock: false, rights: 0xffffn }],
+    });
+    expect(inst2!.fd).toBe(fd);
+    expect(inst2!.slotIncarnation).not.toBe(inc1);
+
+    // 1. inspectHandle and readSlot on h1 reject mismatched inc2!
+    expect(vfs.descriptorControl.inspectHandle(h1)?.snapshot).toBeUndefined();
+    expect(vfs.descriptorControl.readSlot(h1)).toBe("closed");
+
+    // 2. DescriptorTable.add with h1 MUST refuse to bind sibling's inc2!
+    const table = new DescriptorTable();
+    table.attachKernelControl(vfs.descriptorControl);
+    expect(() =>
+      table.add(new OpenDescription(stream), {
+        rightsBase: RIGHT_POLL_FD_READWRITE,
+        rightsInheriting: 0n,
+      }),
+    ).toThrow();
+
+    // 3. KernelSocketStream I/O and readiness return EBADF without ever issuing a client call for inc2!
+    expect(stream.write([enc.encode("x")])).toBe(-EBADF);
+    expect(stream.read([new Uint8Array(4)])).toBe(-EBADF);
+    expect(stream.readiness().error).toBe(EBADF);
+    expect(clientCalls).toEqual([]);
+
+    // 4. Releasing h1 leaves sibling's inc2 untouched and open!
+    vfs.release(h1);
+    const liveSlot = readSharedSlot(new Int32Array(identity.slotTable!), fd)!;
+    expect(liveSlot.slotIncarnation).toBe(inst2!.slotIncarnation);
+    expect(liveSlot.endpointId).toBe(ep2.id);
+  } finally {
+    vfs.dispose();
+    await h.fs.quiesce(identity);
+    await h.fs.reap(identity);
+    await h.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R3 P1 (backlog): Concurrent AF_UNIX connects on aliases never strand waiter #1
+// ---------------------------------------------------------------------------
+
+test("R3 P1: concurrent AF_UNIX connects on aliases of the same socket settle both waiters cleanly", async () => {
+  const h = await createNetHarness();
+  const identity = h.fs.createIdentity();
+  const conn = h.fs.connect(identity);
+  const vfs = new VfsRuntimeClient(conn);
+  const slotWords = new Int32Array(identity.slotTable!);
+
+  const makeLane = async () => {
+    const laneSab = new SharedArrayBuffer(NET_LANE_BYTES);
+    const words = new Int32Array(laneSab, 0, NET_LANE_HEADER_BYTES / 4);
+    const payload = new Uint8Array(laneSab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
+    const ch = new MessageChannel();
+    const attached = await h.router.attachWorker({
+      vfsPid: identity.pid,
+      slotTable: identity.slotTable!,
+      lane: laneSab,
+      port: ch.port1,
+    });
+    let seq = 1;
+    return {
+      send(op: NetOpCode, fd?: number, arg0 = 0, arg1 = 0, bytes?: Uint8Array) {
+        const s = seq++;
+        const slot = fd !== undefined ? readSharedSlot(slotWords, fd) : undefined;
+        Atomics.store(words, NET_WORD_CANCEL, 0);
+        Atomics.store(words, NET_WORD_SEQ, s);
+        Atomics.store(words, NET_WORD_OP, op);
+        Atomics.store(words, NET_WORD_FD, fd ?? -1);
+        Atomics.store(words, NET_WORD_DESC_ID, slot?.descId ?? 0);
+        Atomics.store(words, NET_WORD_INCARNATION, slot?.slotIncarnation ?? 0);
+        Atomics.store(words, NET_WORD_ARG0, arg0 | 0);
+        Atomics.store(words, NET_WORD_ARG1, arg1 | 0);
+        Atomics.store(words, NET_WORD_ARG2, 0);
+        const len = bytes?.byteLength ?? 0;
+        if (bytes && len > 0) payload.set(bytes, 0);
+        Atomics.store(words, NET_WORD_PAYLOAD_LEN, len);
+        Atomics.store(words, NET_WORD_STATE, NET_STATE_PENDING);
+        ch.port2.postMessage({ type: "request", seq: s } satisfies SocketLaneMessage);
+        return (async () => {
+          while (Atomics.load(words, NET_WORD_STATE) !== NET_STATE_DONE) {
+            await new Promise((r) => setTimeout(r, 2));
+          }
+          const res = {
+            kind: Atomics.load(words, NET_WORD_REPLY_KIND),
+            errno: Atomics.load(words, NET_WORD_REPLY_ERRNO),
+            val0: Atomics.load(words, NET_WORD_REPLY_VAL0),
+          };
+          Atomics.store(words, NET_WORD_STATE, NET_STATE_IDLE);
+          return res;
+        })();
+      },
+      async close() {
+        ch.port2.close();
+        await attached.detach();
+      },
+    };
+  };
+
+  const lane1 = await makeLane();
+  const lane2 = await makeLane();
+  const lane3 = await makeLane();
+  try {
+    const addr = encodeWireSockAddr({ domain: 3, path: "\0concurrent-unix-backlog" })!;
+    const srv = (await lane3.send(NetOp.SOCKET, undefined, NET_DOMAIN_UNIX, NET_TYPE_STREAM)).val0;
+    expect((await lane3.send(NetOp.BIND, srv, 0, 0, addr)).errno).toBe(SUCCESS);
+    expect((await lane3.send(NetOp.LISTEN, srv, 1)).errno).toBe(SUCCESS);
+
+    // Fill backlog = 1 with one pre-connected client.
+    const filler = (await lane3.send(NetOp.SOCKET, undefined, NET_DOMAIN_UNIX, NET_TYPE_STREAM))
+      .val0;
+    expect((await lane3.send(NetOp.CONNECT, filler, 0, 0, addr)).errno).toBe(SUCCESS);
+
+    // Create one client socket and park BOTH lane1 and lane2 concurrently on the same socket!
+    const sharedCli = (await lane1.send(NetOp.SOCKET, undefined, NET_DOMAIN_UNIX, NET_TYPE_STREAM))
+      .val0;
+    const c1 = lane1.send(NetOp.CONNECT, sharedCli, 0, 0, addr);
+    await new Promise((r) => setTimeout(r, 15));
+    const c2 = lane2.send(NetOp.CONNECT, sharedCli, 0, 0, addr);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const srvEp = h.sockets.get(readSharedSlot(slotWords, srv)!.endpointId)!;
+    expect(srvEp.backlogWaiterCount()).toBe(2);
+
+    // Accept the filler -> frees backlog slot -> c1 connects (SUCCESS), c2 wakes with EISCONN (NOT stranded!).
+    expect((await lane3.send(NetOp.ACCEPT4, srv, 0)).errno).toBe(SUCCESS);
+    const [r1, r2] = await Promise.all([c1, c2]);
+    expect([r1.errno, r2.errno].sort((a, b) => a - b)).toEqual([SUCCESS, EISCONN]);
+  } finally {
+    await lane1.close();
+    await lane2.close();
+    await lane3.close();
+    vfs.dispose();
+    await h.fs.quiesce(identity);
+    await h.fs.reap(identity);
+    await h.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R3 P1 #8: WASI poll_oneoff private authority under tampered prototypes
+// ---------------------------------------------------------------------------
+
+test("R3 P1 #8: WASI poll_oneoff uses captured Set and TypedArray intrinsics under prototype tampering", () => {
+  const wasi = new Wasi({
+    args: [],
+    env: {},
+    fs: {} as never,
+    preopens: {},
+    stdout: () => {},
+    stderr: () => {},
+    sleep: () => {},
+  });
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  wasi.bindMemory(mem);
+  let unwatched = 0;
+  const notifyWord = new Int32Array(new SharedArrayBuffer(4));
+  const stream: Stream = {
+    kind: "socket",
+    notification: notifyWord,
+    read: () => 0,
+    write: () => 0,
+    readiness: () => ({ readable: true, writable: false, hangup: false }),
+    unwatchReadiness: () => {
+      unwatched++;
+    },
+    close: () => {},
+  };
+  const fd = wasi.descriptors.add(new OpenDescription(stream), {
+    rightsBase: RIGHT_POLL_FD_READWRITE,
+    rightsInheriting: 0n,
+  });
+  const v = new DataView(mem.buffer);
+  v.setBigUint64(0, 1n, true);
+  v.setUint8(8, 1); // EVENTTYPE_FD_READ
+  v.setUint32(16, fd, true);
+  const pollOneoff = wasiPollImport(wasi);
+
+  let tamperedHits = 0;
+  const origSetAdd = Set.prototype.add;
+  const origSetIter = Set.prototype[Symbol.iterator];
+  const origMapSet = Map.prototype.set;
+  const origMapHas = Map.prototype.has;
+  const origMapIter = Map.prototype[Symbol.iterator];
+  const taProto = Object.getPrototypeOf(Int32Array.prototype) as object;
+  const origBufDesc = Object.getOwnPropertyDescriptor(taProto, "buffer")!;
+  const origLenDesc = Object.getOwnPropertyDescriptor(taProto, "length")!;
+  const origOffDesc = Object.getOwnPropertyDescriptor(taProto, "byteOffset")!;
+  try {
+    Set.prototype.add = function (...args) {
+      tamperedHits++;
+      return origSetAdd.apply(this, args);
+    };
+    Set.prototype[Symbol.iterator] = function () {
+      tamperedHits++;
+      return origSetIter.call(this);
+    };
+    Map.prototype.set = function (...args) {
+      tamperedHits++;
+      return origMapSet.apply(this, args);
+    };
+    Map.prototype.has = function (...args) {
+      tamperedHits++;
+      return origMapHas.apply(this, args);
+    };
+    Map.prototype[Symbol.iterator] = function () {
+      tamperedHits++;
+      return origMapIter.call(this);
+    };
+    Object.defineProperty(taProto, "buffer", {
+      configurable: true,
+      get() {
+        tamperedHits++;
+        return origBufDesc.get!.call(this);
+      },
+    });
+    Object.defineProperty(taProto, "length", {
+      configurable: true,
+      get() {
+        tamperedHits++;
+        return origLenDesc.get!.call(this);
+      },
+    });
+    Object.defineProperty(taProto, "byteOffset", {
+      configurable: true,
+      get() {
+        tamperedHits++;
+        return origOffDesc.get!.call(this);
+      },
+    });
+    expect(pollOneoff(0, 64, 1, 128)).toBe(SUCCESS);
+  } finally {
+    Set.prototype.add = origSetAdd;
+    Set.prototype[Symbol.iterator] = origSetIter;
+    Map.prototype.set = origMapSet;
+    Map.prototype.has = origMapHas;
+    Map.prototype[Symbol.iterator] = origMapIter;
+    Object.defineProperty(taProto, "buffer", origBufDesc);
+    Object.defineProperty(taProto, "length", origLenDesc);
+    Object.defineProperty(taProto, "byteOffset", origOffDesc);
+  }
+  expect(tamperedHits).toBe(0);
+  expect(unwatched).toBe(1);
+});
+
+// ---------------------------------------------------------------------------
+// R3 P2 #3: Blocked runtime_proc.poll wakes directly on wake word (no 10ms fallback)
+// ---------------------------------------------------------------------------
+
+test("R3 P2 #3: blocked runtime_proc.poll wakes directly on KernelSocketStream failed connect without 10ms fallback", async () => {
+  let openGate: PromiseWithResolvers<Awaited<ReturnType<NetConnect>>> | undefined;
+  const connect: NetConnect = () => {
+    openGate = Promise.withResolvers<Awaited<ReturnType<NetConnect>>>();
+    return openGate.promise;
+  };
+  const h = await createNetHarness();
+  try {
+    const w = await h.spawnWorker({ connect });
+    const sock = await w.call<{ errno: number; fd: number }>({
+      op: "socket",
+      domain: NET_DOMAIN_INET4,
+      type: NET_TYPE_STREAM | NET_SOCK_NONBLOCK,
+      protocol: NET_PROTO_TCP,
+    });
+    expect(sock.errno).toBe(SUCCESS);
+    expect(
+      (
+        await w.call<{ errno: number }>({
+          op: "connect",
+          fd: sock.fd,
+          addr: encodeWireSockAddr({ domain: 1, address: "203.0.113.31", port: 443 })!,
+        })
+      ).errno,
+    ).toBe(EINPROGRESS);
+
+    // Block in real runtime_proc.poll with 5000 ms timeout; KernelSocketStream.registerWake(wake)
+    // must make poll fullyNotified so wait() parks for ~5000 ms (NOT 10 ms!) and wakes on reject!
+    const pendingPoll = w.call<{
+      count: number;
+      userdata: number;
+      flags: number;
+      waitTimeouts: number[];
+    }>({
+      op: "procPoll",
+      fd: sock.fd,
+      kind: 1,
+      timeoutMs: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(h.router.pollWatchCount).toBe(1);
+    openGate!.reject(new NetConnectError("ECONNREFUSED", "refused"));
+
+    const res = await pendingPoll;
+    expect(res.count).toBe(1);
+    expect(res.userdata).toBe(99);
+    expect(res.waitTimeouts.length).toBe(1);
+    expect(res.waitTimeouts[0]!).toBeGreaterThan(1000);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.router.pollWatchCount).toBe(0);
+  } finally {
+    await h.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R3 P2 #7: Clearing SO_SNDTIMEO mid-call cannot erase an in-flight callId deadline
+// ---------------------------------------------------------------------------
+
+test("R3 P2 #7: clearing or setting SO_SNDTIMEO mid-call preserves the callId's initial timed/untimed state", async () => {
+  const s = await createRawLaneSession();
+  try {
+    const pair = await s.sendRaw({
+      op: NetOp.SOCKETPAIR,
+      arg0: NET_DOMAIN_UNIX,
+      arg1: NET_TYPE_STREAM,
+    }).done;
+    const [fdA, fdB] = [pair.val0, pair.val2];
+    const epB = s.h.sockets.get(readSharedSlot(s.slotWords, fdB)!.endpointId)!;
+
+    // 1. Frame 1 starts timed (35 ms); sibling clears SO_SNDTIMEO = 0 before frame 2 -> frame 2 STILL expires!
+    const tv35 = new Uint8Array(16);
+    new DataView(tv35.buffer).setBigInt64(8, 35_000n, true);
+    const tvZero = new Uint8Array(16);
+    expect(
+      (
+        await s.sendRaw({
+          op: NetOp.SETSOCKOPT,
+          fd: fdA,
+          arg0: NET_SOL_SOCKET,
+          arg1: NET_SO_SNDTIMEO,
+          bytes: tv35,
+        }).done
+      ).errno,
+    ).toBe(SUCCESS);
+
+    expect(
+      (
+        await s.sendRaw({ op: NetOp.SEND, fd: fdA, arg0: 0, arg1: 91, bytes: enc.encode("f1") })
+          .done
+      ).errno,
+    ).toBe(SUCCESS);
+    // Sibling clears SO_SNDTIMEO to 0 mid-call!
+    expect(
+      (
+        await s.sendRaw({
+          op: NetOp.SETSOCKOPT,
+          fd: fdA,
+          arg0: NET_SOL_SOCKET,
+          arg1: NET_SO_SNDTIMEO,
+          bytes: tvZero,
+        }).done
+      ).errno,
+    ).toBe(SUCCESS);
+    await new Promise((r) => setTimeout(r, 55));
+    expect(
+      (
+        await s.sendRaw({ op: NetOp.SEND, fd: fdA, arg0: 0, arg1: 91, bytes: enc.encode("f2") })
+          .done
+      ).errno,
+    ).toBe(EAGAIN);
+    expect(epB.queuedBytes).toBe(2);
+
+    // 2. Reverse: Frame 1 starts untimed (0); sibling sets SO_SNDTIMEO = 1 ms -> frame 2 stays untimed!
+    expect(
+      (
+        await s.sendRaw({ op: NetOp.SEND, fd: fdA, arg0: 0, arg1: 92, bytes: enc.encode("u1") })
+          .done
+      ).errno,
+    ).toBe(SUCCESS);
+    const tv1 = new Uint8Array(16);
+    new DataView(tv1.buffer).setBigInt64(8, 1_000n, true);
+    expect(
+      (
+        await s.sendRaw({
+          op: NetOp.SETSOCKOPT,
+          fd: fdA,
+          arg0: NET_SOL_SOCKET,
+          arg1: NET_SO_SNDTIMEO,
+          bytes: tv1,
+        }).done
+      ).errno,
+    ).toBe(SUCCESS);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(
+      (
+        await s.sendRaw({ op: NetOp.SEND, fd: fdA, arg0: 0, arg1: 92, bytes: enc.encode("u2") })
+          .done
+      ).errno,
+    ).toBe(SUCCESS);
+    expect(epB.queuedBytes).toBe(6);
+  } finally {
+    await s.dispose();
+  }
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// R3 P2 #9: AF_UNIX pathname preserves leading UTF-8 BOM without collapsing
+// ---------------------------------------------------------------------------
+
+test("R3 P2 #9: AF_UNIX wire codec preserves leading UTF-8 BOM and classifies by first wire byte", () => {
+  const plainBytes = new Uint8Array([NET_DOMAIN_UNIX, ...enc.encode("/bom-test")]);
+  const bomBytes = new Uint8Array([NET_DOMAIN_UNIX, 0xef, 0xbb, 0xbf, ...enc.encode("/bom-test")]);
+  const nonAbstractInvalid = new Uint8Array([NET_DOMAIN_UNIX, 0xff, 0x80]);
+
+  const plainDecoded = decodeWireSockAddr(plainBytes);
+  const bomDecoded = decodeWireSockAddr(bomBytes);
+  const invalidDecoded = decodeWireSockAddr(nonAbstractInvalid);
+
+  expect(plainDecoded?.domain).toBe(3);
+  expect(bomDecoded?.domain).toBe(3);
+  expect(invalidDecoded?.domain).toBe(3);
+  if (plainDecoded?.domain === 3 && bomDecoded?.domain === 3 && invalidDecoded?.domain === 3) {
+    expect(plainDecoded.path).toBe("/bom-test");
+    expect(bomDecoded.path).toBe("\uFEFF/bom-test");
+    expect(bomDecoded.path).not.toBe(plainDecoded.path);
+    expect(Array.from(encodeWireSockAddr(bomDecoded)!)).toEqual(Array.from(bomBytes));
+    // Non-abstract invalid UTF-8 never starts with '\0' and is marked rawNonUtf8.
+    expect(invalidDecoded.rawNonUtf8).toBe(true);
+    expect(invalidDecoded.path.charCodeAt(0)).not.toBe(0);
+    expect(invalidDecoded.pathBytes?.[0]).toBe(0xff);
+  }
+});

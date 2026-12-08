@@ -7,7 +7,10 @@ import {
   atomicsWait,
   closePort,
   Int32ArrayConstructor,
+  isSharedArrayBuffer,
   postPortMessage,
+  typedArrayBuffer,
+  typedArrayByteOffset,
   typedArrayLength,
   typedArraySet,
   typedArraySubarray,
@@ -183,6 +186,7 @@ export class KernelSocketClient {
   private nextCallId = 1;
   private disposed = false;
   private pollWatched = false;
+  private pollWakeCount = 0;
 
   constructor(options: KernelSocketClientOptions) {
     const sab = options.connection.lane;
@@ -391,6 +395,25 @@ export class KernelSocketClient {
     if (this.disposed || !this.pollWatched) return;
     this.pollWatched = false;
     this.post({ type: "poll-unwatch" });
+  }
+
+  registerPollWake(wake: Int32Array): (() => void) | undefined {
+    if (this.disposed) return undefined;
+    const buffer = typedArrayBuffer(wake);
+    if (!isSharedArrayBuffer(buffer) || typedArrayLength(wake) !== 1) return undefined;
+    const byteOffset = typedArrayByteOffset(wake);
+    this.pollWakeCount++;
+    this.post({ type: "poll-wake", wake: buffer, byteOffset });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.pollWakeCount--;
+      if (!this.disposed && this.pollWakeCount <= 0) {
+        this.pollWakeCount = 0;
+        this.post({ type: "poll-wake-clear" });
+      }
+    };
   }
 
   dispose(): void {
@@ -624,7 +647,20 @@ export interface KernelSocketStreamHost {
 function resolveSocketGrant(
   host: KernelSocketStreamHost,
   handle: FileHandle,
+  boundGrant?: SocketDescriptorGrant,
 ): SocketDescriptorGrant | undefined {
+  if (boundGrant) {
+    const live = host.descriptorControl.readSlot(handle);
+    if (
+      !live ||
+      live === "closed" ||
+      live.slotIncarnation !== boundGrant.slotIncarnation ||
+      live.descId !== boundGrant.descId
+    ) {
+      return undefined;
+    }
+    return boundGrant;
+  }
   const binding = host.descriptorControl.inspectHandle(handle);
   if (!binding || !binding.snapshot) return undefined;
   return {
@@ -645,14 +681,17 @@ export class KernelSocketStream implements Stream {
   readonly kind = "socket" as const;
   readonly kernelHandle: FileHandle;
   readonly notification: Int32Array;
+  private readonly boundGrant: SocketDescriptorGrant | undefined;
 
   constructor(
     private readonly client: KernelSocketClient,
     private readonly host: KernelSocketStreamHost,
     kernelHandle: FileHandle,
+    expectedGrant?: SocketDescriptorGrant,
   ) {
     this.kernelHandle = kernelHandle;
     this.notification = client.pollNotify;
+    this.boundGrant = expectedGrant ?? resolveSocketGrant(host, kernelHandle);
   }
 
   get fdflags(): number {
@@ -688,14 +727,14 @@ export class KernelSocketStream implements Stream {
   }
 
   shutdown(how: number): number {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
     if (!grant) return -EBADF;
     const errno = this.client.shutdown(grant, how);
     return errno === 0 ? 0 : -errno;
   }
 
   accept(flags: number): Stream | number {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
     if (!grant) return -EBADF;
     const wireFlags = (flags & WASI_FDFLAG_NONBLOCK) !== 0 ? NET_SOCK_NONBLOCK : 0;
     const res = this.client.accept4(grant, wireFlags);
@@ -706,11 +745,16 @@ export class KernelSocketStream implements Stream {
     } catch {
       return -EBADF;
     }
-    return this.withHandle(handle);
+    const acceptedGrant = resolveSocketGrant(this.host, handle);
+    if (!acceptedGrant || acceptedGrant.slotIncarnation !== res.slotIncarnation) {
+      this.host.release(handle);
+      return -EBADF;
+    }
+    return new KernelSocketStream(this.client, this.host, handle, acceptedGrant);
   }
 
   readiness(): Readiness {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
     if (!grant) return { readable: false, writable: false, hangup: true, error: EBADF };
     const res = this.client.pollReadiness(grant, true);
     if (res.errno !== 0) {
@@ -725,6 +769,10 @@ export class KernelSocketStream implements Stream {
     };
   }
 
+  registerWake(wake: Int32Array): (() => void) | undefined {
+    return this.client.registerPollWake(wake);
+  }
+
   unwatchReadiness(): void {
     this.client.pollUnwatch();
   }
@@ -734,7 +782,7 @@ export class KernelSocketStream implements Stream {
   }
 
   private readWithFlags(chunks: readonly Uint8Array[], flags: number): number {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
     if (!grant) return -EBADF;
     const total = totalChunkLength(chunks);
     const scratch = new Uint8ArrayConstructor(total);
@@ -744,7 +792,7 @@ export class KernelSocketStream implements Stream {
   }
 
   private writeWithFlags(chunks: readonly Uint8Array[], flags: number): number {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle);
+    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
     if (!grant) return -EBADF;
     const gathered = gatherChunks(chunks);
     const res = this.client.send(grant, gathered, flags);

@@ -131,6 +131,7 @@ export interface AttachedSocketLaneHandle {
 
 export interface CallDeadline {
   readonly callId: number;
+  readonly timed: boolean;
   readonly deadline: number;
 }
 
@@ -186,17 +187,28 @@ export function resolveCallDeadline(
   baseTimeo: number,
 ): {
   readonly next: CallDeadline | undefined;
+  readonly timed: boolean;
   readonly deadline: number;
   readonly expired: boolean;
 } {
-  if (baseTimeo <= 0) return { next: undefined, deadline: 0, expired: false };
-  const now = performance.now();
   if (callId !== 0 && current && current.callId === callId) {
-    return { next: current, deadline: current.deadline, expired: now >= current.deadline };
+    if (!current.timed) {
+      return { next: current, timed: false, deadline: 0, expired: false };
+    }
+    return {
+      next: current,
+      timed: true,
+      deadline: current.deadline,
+      expired: performance.now() >= current.deadline,
+    };
   }
-  const deadline = now + baseTimeo;
-  const next = callId !== 0 ? { callId, deadline } : undefined;
-  return { next, deadline, expired: false };
+  if (baseTimeo <= 0) {
+    const next = callId !== 0 ? { callId, timed: false, deadline: 0 } : undefined;
+    return { next, timed: false, deadline: 0, expired: false };
+  }
+  const deadline = performance.now() + baseTimeo;
+  const next = callId !== 0 ? { callId, timed: true, deadline } : undefined;
+  return { next, timed: true, deadline, expired: false };
 }
 
 export function defaultUnboundAddr(domain: number): KernelSocketAddr {

@@ -571,6 +571,13 @@ export class DescriptorTable {
       this.#applyKernelBinding(binding, duped, true);
       return 0;
     }
+    if (
+      binding.resource.kind === "socket" &&
+      !existing.snapshot &&
+      control.readSlot(handle) === "closed"
+    ) {
+      return -8;
+    }
     if (retainExisting) control.retainHandle(handle);
     if (binding.cloexec) {
       const err = control.setCloexec(handle, true);

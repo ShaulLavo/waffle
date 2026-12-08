@@ -20,11 +20,14 @@ import {
   Uint8ArrayConstructor,
   dataViewGetUint32,
   dataViewSetUint32,
+  isInstance,
   typedArrayLength,
   typedArraySet,
   typedArraySubarray,
   wasmMemoryBuffer,
 } from "../../proc/intrinsics.ts";
+
+const RangeErrorConstructor = RangeError;
 import { NET_SOCK_CLOEXEC, type SocketLaneConnection } from "../net/socket-lane-layout.js";
 import {
   KernelSocketClient,
@@ -159,16 +162,33 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     } catch {
       return -EBADF;
     }
-    const stream = new KernelSocketStream(client, host, handle);
+    const binding = host.descriptorControl.inspectHandle(handle);
+    if (!binding?.snapshot || binding.snapshot.slotIncarnation !== expectedSlotIncarnation) {
+      host.release(handle);
+      return -EBADF;
+    }
+    const expectedGrant: SocketDescriptorGrant = {
+      kernelFd: binding.kernelFd,
+      descId: binding.snapshot.descId,
+      slotIncarnation: binding.snapshot.slotIncarnation,
+    };
+    const stream = new KernelSocketStream(client, host, handle, expectedGrant);
     const desc = new OpenDescription(stream, () => {
       host.release(handle);
     });
+    let guestFd: number;
     try {
-      return descriptors.add(desc, { rightsBase, rightsInheriting: 0n, cloexec }, hostCallFd);
-    } catch {
+      guestFd = descriptors.add(desc, { rightsBase, rightsInheriting: 0n, cloexec }, hostCallFd);
+    } catch (error) {
       host.release(handle);
-      return -EMFILE;
+      return isInstance(error, RangeErrorConstructor) ? -EMFILE : -EBADF;
     }
+    const bound = descriptors.get(guestFd);
+    if (!bound || descriptorSlotIncarnation(bound) !== expectedSlotIncarnation) {
+      descriptors.close(guestFd);
+      return -EBADF;
+    }
+    return guestFd;
   };
 
   const releaseUnadoptedKernelSocket = (

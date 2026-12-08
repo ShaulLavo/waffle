@@ -12,7 +12,8 @@ import {
 import type { SocketLaneConnection } from "../../browser/net/socket-lane-layout.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
 import { Wasi } from "../../core/wasi.js";
-import { controlLoad, type ControlCells } from "../../proc/control.js";
+import { ProcessABI } from "../../proc/abi.js";
+import { controlLoad, controlWait, type ControlCells } from "../../proc/control.js";
 import { directoryState } from "../../proc/directory.js";
 import {
   readOutcome,
@@ -22,6 +23,7 @@ import {
 } from "../../proc/outcome.js";
 import {
   changeSignalMask,
+  createLocalSignalTransport,
   requestSignal,
   setSignalDisposition,
   signalPending,
@@ -142,6 +144,12 @@ export type SocketWorkerCommandBody =
       readonly fd: number;
       readonly eventType: 1 | 2;
       readonly timeoutNs?: string;
+    }
+  | {
+      readonly op: "procPoll";
+      readonly fd: number;
+      readonly kind: 0 | 1;
+      readonly timeoutMs: number;
     }
   | { readonly op: "fdKind"; readonly fd: number }
   | { readonly op: "setSigpipeMode"; readonly mode: "default" | "ignore" | "handle" | "block" }
@@ -484,6 +492,33 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         });
       }
       return { errno, nevents, events };
+    }
+    case "procPoll": {
+      const wake = new Int32Array(new SharedArrayBuffer(4));
+      const waitTimeouts: number[] = [];
+      const procAbi = new ProcessABI({
+        pid: 1,
+        processIdentity: { pid: 1, parentPid: 0 },
+        memory: () => e.memory,
+        descriptors: e.wasi.descriptors,
+        fs: e.fs as never,
+        service: { wake } as never,
+        signals: e.signals ?? createLocalSignalTransport(),
+        wake,
+        wait: (ms, word, expected) => {
+          waitTimeouts.push(ms);
+          controlWait(word, 0, expected, ms);
+        },
+      });
+      const inPtr = SCRATCH_BUF;
+      const outPtr = SCRATCH_BUF + 256;
+      view.setUint32(inPtr, cmd.kind, true);
+      view.setUint32(inPtr + 4, cmd.fd, true);
+      view.setBigUint64(inPtr + 8, 99n, true);
+      const count = procAbi.imports.poll!(inPtr, 1, cmd.timeoutMs, outPtr);
+      const userdata = count > 0 ? Number(view.getBigUint64(outPtr, true)) : 0;
+      const flags = count > 0 ? view.getUint32(outPtr + 12, true) : 0;
+      return { count, userdata, flags, waitTimeouts };
     }
     case "fdKind":
       return { kind: e.wasi.descriptors.kind(cmd.fd) };

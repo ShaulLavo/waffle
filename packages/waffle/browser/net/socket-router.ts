@@ -51,6 +51,7 @@ import {
   NET_POLL_HANGUP,
   NET_POLL_READABLE,
   NET_POLL_WRITABLE,
+  NET_REPLY_DONE,
   NET_SOCK_CLOEXEC,
   NET_SOCK_FLAGS_MASK,
   NET_SOCK_NONBLOCK,
@@ -148,6 +149,7 @@ interface AttachedLane {
   peekState: PeekSnapshotState | undefined;
   sendCallDeadline: CallDeadline | undefined;
   recvCallDeadline: CallDeadline | undefined;
+  externalPollWake: Int32Array | undefined;
   readonly pollWatches: Map<number, () => void>;
   detachPromise: Promise<void> | undefined;
 }
@@ -297,6 +299,7 @@ export class KernelSocketRouter {
       peekState: undefined,
       sendCallDeadline: undefined,
       recvCallDeadline: undefined,
+      externalPollWake: undefined,
       pollWatches: new Map(),
       detachPromise: undefined,
     };
@@ -332,6 +335,7 @@ export class KernelSocketRouter {
     lane.peekState = undefined;
     lane.sendCallDeadline = undefined;
     lane.recvCallDeadline = undefined;
+    lane.externalPollWake = undefined;
     this.clearPollWatches(lane);
     lane.port.onmessage = null;
     lane.port.close();
@@ -369,6 +373,7 @@ export class KernelSocketRouter {
       lane.peekState = undefined;
       lane.sendCallDeadline = undefined;
       lane.recvCallDeadline = undefined;
+      lane.externalPollWake = undefined;
       this.clearPollWatches(lane);
       if (lane.activeControl) {
         lane.activeControl.cancelled = true;
@@ -444,6 +449,23 @@ export class KernelSocketRouter {
 
   private onLaneMessage(lane: AttachedLane, message: SocketLaneMessage): void {
     if (lane.detached) return;
+    if (message.type === "poll-wake") {
+      const { wake, byteOffset } = message;
+      if (
+        wake instanceof SharedArrayBuffer &&
+        Number.isInteger(byteOffset) &&
+        byteOffset >= 0 &&
+        (byteOffset & 3) === 0 &&
+        byteOffset + 4 <= wake.byteLength
+      ) {
+        lane.externalPollWake = new Int32Array(wake, byteOffset, 1);
+      }
+      return;
+    }
+    if (message.type === "poll-wake-clear") {
+      lane.externalPollWake = undefined;
+      return;
+    }
     if (message.type === "poll-unwatch") {
       this.clearPollWatches(lane);
       return;
@@ -713,8 +735,9 @@ export class KernelSocketRouter {
     addr: Extract<WireSockAddr, { readonly domain: 3 }>,
   ): Promise<ReplySpec> {
     const path = addr.path;
+    const isAbstract = addr.pathBytes ? addr.pathBytes[0] === 0 : path.charCodeAt(0) === 0;
     if (path.length === 0) return doneReply(EINVAL);
-    if (path.charCodeAt(0) === 0) {
+    if (isAbstract) {
       return doneReply(this.sockets.bindUnixAbstract(endpoint, path, addr.pathBytes));
     }
     if (addr.rawNonUtf8) return doneReply(EINVAL);
@@ -786,7 +809,10 @@ export class KernelSocketRouter {
     if (endpoint.fdsClosed) return doneReply(EBADF);
     if (this.disposed || lane.detached) return doneReply(ECANCELED);
     if (isOpCancelled(lane, control)) return restartReply(true);
-    const result = this.sockets.connectTcp(endpoint, addr, lane.connect);
+    const shouldAbort = nonBlock
+      ? undefined
+      : () => this.disposed || lane.detached || isOpCancelled(lane, control);
+    const result = this.sockets.connectTcp(endpoint, addr, lane.connect, shouldAbort);
     if (result.kind === "connected") return doneReply(0);
     if (result.kind === "error") return doneReply(result.errno);
     if (result.kind !== "pending") return doneReply(EAGAIN);
@@ -821,6 +847,8 @@ export class KernelSocketRouter {
     }
     if (endpoint.fdsClosed) return doneReply(EBADF);
     if (endpoint.state === "connected") return doneReply(0);
+    if (this.disposed || lane.detached) return doneReply(ECANCELED);
+    if (isOpCancelled(lane, control)) return restartReply(true);
     const err = endpoint.takeSoError();
     return doneReply(err || ECONNREFUSED);
   }
@@ -837,7 +865,7 @@ export class KernelSocketRouter {
     if (endpoint.fdsClosed) return doneReply(EBADF);
     if (this.disposed || lane.detached) return doneReply(ECANCELED);
     if (isOpCancelled(lane, control)) return restartReply(true);
-    const isAbstract = path.charCodeAt(0) === 0;
+    const isAbstract = addr.pathBytes ? addr.pathBytes[0] === 0 : path.charCodeAt(0) === 0;
     if (!isAbstract && addr.rawNonUtf8) return doneReply(EINVAL);
     let resolvedKey: PosixSocketKey | undefined;
     if (!isAbstract) {
@@ -1113,11 +1141,18 @@ export class KernelSocketRouter {
       const ep = claimed.endpoint;
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
       const baseTimeo = timeoutMsOf(ep.sndTimeoSec, ep.sndTimeoUsec);
-      const timed = baseTimeo > 0;
       const resolved = resolveCallDeadline(lane.sendCallDeadline, callId, baseTimeo);
       lane.sendCallDeadline = resolved.next;
-      if (timed && resolved.expired) return doneReply(EAGAIN);
-      return await this.sendLoop(lane, control, ep, payload, nonBlock, timed, resolved.deadline);
+      if (resolved.timed && resolved.expired) return doneReply(EAGAIN);
+      return await this.sendLoop(
+        lane,
+        control,
+        ep,
+        payload,
+        nonBlock,
+        resolved.timed,
+        resolved.deadline,
+      );
     } finally {
       claimed.release();
     }
@@ -1173,10 +1208,9 @@ export class KernelSocketRouter {
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
       const waitAll = !nonBlock && (flags & NET_MSG_WAITALL) !== 0;
       const baseTimeo = timeoutMsOf(ep.rcvTimeoSec, ep.rcvTimeoUsec);
-      const timed = baseTimeo > 0;
       const resolved = resolveCallDeadline(lane.recvCallDeadline, callId, baseTimeo);
       lane.recvCallDeadline = resolved.next;
-      if (timed && resolved.expired) return doneReply(EAGAIN);
+      if (resolved.timed && resolved.expired) return doneReply(EAGAIN);
       return await this.recvLoop(
         lane,
         control,
@@ -1185,7 +1219,7 @@ export class KernelSocketRouter {
         isPeek,
         nonBlock,
         waitAll,
-        timed,
+        resolved.timed,
         resolved.deadline,
       );
     } finally {
@@ -1242,22 +1276,29 @@ export class KernelSocketRouter {
   ): Promise<ReplySpec> {
     const cap = Math.min(requestedLen, SOCKET_RECEIVE_WINDOW);
     const target = waitAll ? cap : 1;
-    let observedPartial = false;
+    let observedBytes = 0;
     for (;;) {
-      const abort = this.recvLoopGuard(lane, control, ep, waitAll, observedPartial, timed);
-      if (abort) return abort;
+      const abort = this.recvLoopGuard(lane, control, ep, timed);
+      if (abort) {
+        if (abort.kind !== NET_REPLY_DONE && waitAll && observedBytes > 0 && ep.queuedBytes > 0) {
+          return this.commitPeekSnapshot(lane, ep, Math.min(cap, observedBytes));
+        }
+        return abort;
+      }
       const terminal = isEndpointTerminal(ep);
       if (ep.queuedBytes >= target || (ep.queuedBytes > 0 && (nonBlock || terminal))) {
         return this.commitPeekSnapshot(lane, ep, cap);
       }
       if (ep.queuedBytes === 0 && terminal) return recvTerminalReply(ep, 0);
       if (nonBlock) return doneReply(EAGAIN);
-      if (waitAll && ep.queuedBytes > 0) observedPartial = true;
+      if (waitAll && ep.queuedBytes > 0) observedBytes = Math.min(cap, ep.queuedBytes);
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
       if (waitRes !== "changed") {
         const closed = this.recvWaitClosedReply(lane, ep);
         if (closed) return closed;
-        if (waitAll && ep.queuedBytes > 0) return this.commitPeekSnapshot(lane, ep, cap);
+        if (waitAll && observedBytes > 0 && ep.queuedBytes > 0) {
+          return this.commitPeekSnapshot(lane, ep, Math.min(cap, observedBytes));
+        }
         return waitRes;
       }
     }
@@ -1288,10 +1329,16 @@ export class KernelSocketRouter {
   ): Promise<ReplySpec> {
     const frameCap = Math.min(requestedLen, NET_LANE_PAYLOAD_BYTES);
     const target = waitAll ? frameCap : 1;
-    let observedPartial = false;
+    let observedBytes = 0;
     for (;;) {
-      const abort = this.recvLoopGuard(lane, control, ep, waitAll, observedPartial, timed);
-      if (abort) return abort;
+      const abort = this.recvLoopGuard(lane, control, ep, timed);
+      if (abort) {
+        if (abort.kind !== NET_REPLY_DONE && waitAll && observedBytes > 0 && ep.queuedBytes > 0) {
+          const data = ep.consumeBytes(Math.min(frameCap, observedBytes));
+          return doneReply(0, data.byteLength, 1, 0, 0, data);
+        }
+        return abort;
+      }
       const terminal = isEndpointTerminal(ep);
       if (ep.queuedBytes >= target || (ep.queuedBytes > 0 && (nonBlock || terminal))) {
         const data = ep.consumeBytes(frameCap);
@@ -1299,13 +1346,13 @@ export class KernelSocketRouter {
       }
       if (ep.queuedBytes === 0 && terminal) return recvTerminalReply(ep, 1);
       if (nonBlock) return doneReply(EAGAIN);
-      if (waitAll && ep.queuedBytes > 0) observedPartial = true;
+      if (waitAll && ep.queuedBytes > 0) observedBytes = Math.min(frameCap, ep.queuedBytes);
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
       if (waitRes !== "changed") {
         const closed = this.recvWaitClosedReply(lane, ep);
         if (closed) return closed;
-        if (waitAll && ep.queuedBytes > 0) {
-          const data = ep.consumeBytes(frameCap);
+        if (waitAll && observedBytes > 0 && ep.queuedBytes > 0) {
+          const data = ep.consumeBytes(Math.min(frameCap, observedBytes));
           return doneReply(0, data.byteLength, 1, 0, 0, data);
         }
         return waitRes;
@@ -1317,13 +1364,11 @@ export class KernelSocketRouter {
     lane: AttachedLane,
     control: ActiveOpControl,
     ep: KernelSocketEndpoint,
-    waitAll: boolean,
-    observedPartial: boolean,
     timed: boolean,
   ): ReplySpec | undefined {
     if (ep.fdsClosed) return doneReply(EBADF);
     if (this.disposed || lane.detached) return doneReply(ECANCELED);
-    if ((!waitAll || !observedPartial) && isOpCancelled(lane, control)) return restartReply(timed);
+    if (isOpCancelled(lane, control)) return restartReply(timed);
     return undefined;
   }
 
@@ -1364,6 +1409,7 @@ export class KernelSocketRouter {
         const unsub = ep.onStateChange(() => {
           wakeSocketWord(lane.pollNotify);
           wakeSocketWord(lane.park);
+          if (lane.externalPollWake) wakeSocketWord(lane.externalPollWake);
         });
         lane.pollWatches.set(ep.id, unsub);
       }

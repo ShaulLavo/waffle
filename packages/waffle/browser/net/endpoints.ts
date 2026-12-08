@@ -131,7 +131,7 @@ export interface PendingAcceptEntry {
 export type BacklogWaitOutcome = "space" | "closed" | "ebadf";
 
 interface WaitingOnListener {
-  cancel(notifyEbadf: boolean): void;
+  cancel(notifyOutcome: BacklogWaitOutcome | undefined): void;
 }
 
 export type ConnectResult =
@@ -339,7 +339,7 @@ export class KernelSocketEndpoint {
   destroyed = false;
 
   readonly pendingAccepts: PendingAcceptEntry[] = [];
-  waitingOnListener: WaitingOnListener | undefined;
+  private readonly waitingOnListeners = new Set<WaitingOnListener>();
 
   private readonly backlogQueue = new BacklogWaitQueue();
   private readonly recvQueue = new ReceiveQueue();
@@ -601,7 +601,7 @@ export class KernelSocketEndpoint {
   }
 
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
-  createOutboundSink(): OutboundSink {
+  createOutboundSink(shouldAbortConnect?: () => boolean): OutboundSink {
     const attemptGen = ++this.outboundAttemptGen;
     let pendingLocal: PeerAddr | undefined;
     let pendingPeer: PeerAddr | undefined;
@@ -609,11 +609,19 @@ export class KernelSocketEndpoint {
     return {
       open: (local, peer) => {
         if (stale() || this.fdsClosed || this.state !== "connecting") return;
+        if (shouldAbortConnect?.()) {
+          this.abortPendingConnect();
+          return;
+        }
         pendingLocal = local;
         pendingPeer = peer;
       },
       ready: () => {
         if (stale() || this.fdsClosed || this.state !== "connecting") return;
+        if (shouldAbortConnect?.()) {
+          this.abortPendingConnect();
+          return;
+        }
         if (!this.localAddr && pendingLocal) {
           this.localAddr = peerAddrToKernel(this.domain, pendingLocal);
         }
@@ -761,34 +769,48 @@ export class KernelSocketEndpoint {
     listener: PathListener,
     wake: (reason: BacklogWaitOutcome) => void,
   ): () => void {
-    this.cancelWaitingOnListener();
     let settled = false;
     const unsubscribe = listener.waitForBacklogSpace?.((outcome) => {
       if (settled) return;
       settled = true;
-      if (this.waitingOnListener === handle) this.waitingOnListener = undefined;
+      this.waitingOnListeners.delete(handle);
       wake(outcome);
     });
     const handle: WaitingOnListener = {
-      cancel: (notifyEbadf: boolean) => {
+      cancel: (notifyOutcome: BacklogWaitOutcome | undefined) => {
         if (settled) return;
         settled = true;
+        this.waitingOnListeners.delete(handle);
         unsubscribe?.();
-        if (notifyEbadf) wake("ebadf");
+        if (notifyOutcome !== undefined) wake(notifyOutcome);
       },
     };
-    this.waitingOnListener = handle;
+    this.waitingOnListeners.add(handle);
     return () => {
-      if (this.waitingOnListener === handle) this.waitingOnListener = undefined;
-      handle.cancel(false);
+      handle.cancel(undefined);
     };
   }
 
+  /** Number of active backlog waiters parked on behalf of this connecting endpoint. */
+  waitingOnListenerCount(): number {
+    return this.waitingOnListeners.size;
+  }
+
   cancelWaitingOnListener(notifyEbadf = false): void {
-    const waiting = this.waitingOnListener;
-    if (!waiting) return;
-    this.waitingOnListener = undefined;
-    waiting.cancel(notifyEbadf);
+    this.settleWaitingOnListeners(notifyEbadf ? "ebadf" : undefined);
+  }
+
+  wakeWaitingOnListeners(): void {
+    this.settleWaitingOnListeners("space");
+  }
+
+  private settleWaitingOnListeners(notifyOutcome: BacklogWaitOutcome | undefined): void {
+    if (this.waitingOnListeners.size === 0) return;
+    const waiters = Array.from(this.waitingOnListeners);
+    this.waitingOnListeners.clear();
+    for (const waiter of waiters) {
+      waiter.cancel(notifyOutcome);
+    }
   }
 
   /** Capture an immutable contiguous peek snapshot without removing bytes or releasing credit. */
@@ -1109,6 +1131,7 @@ export class KernelSocketTable {
     endpoint: KernelSocketEndpoint,
     addr: KernelSocketAddr,
     outboundConnect?: NetConnect,
+    shouldAbortConnect?: () => boolean,
   ): ConnectResult {
     if (this.disposed || endpoint.fdsClosed) return { kind: "error", errno: EBADF };
     if (endpoint.domain === NetDomain.UNIX || addr.domain !== endpoint.domain) {
@@ -1160,7 +1183,7 @@ export class KernelSocketTable {
     if (sourceLocal) return { kind: "error", errno: EADDRNOTAVAIL };
     const outbound = new OutboundSocket(
       { host: addr.address, port: addr.port },
-      endpoint.createOutboundSink(),
+      endpoint.createOutboundSink(shouldAbortConnect),
       () => {},
     );
     endpoint.setTransport({ kind: "outbound", socket: outbound });
@@ -1216,6 +1239,7 @@ export class KernelSocketTable {
       endpoint.setTransport({ kind: "loopback", socket: result });
       endpoint.peerAddr = peerAddr;
       endpoint.state = "connected";
+      endpoint.wakeWaitingOnListeners();
       endpoint.notifyChange();
       return { kind: "connected" };
     }
