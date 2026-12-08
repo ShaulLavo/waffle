@@ -864,12 +864,23 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
   const savedRace = Promise.race;
   const savedWithResolvers = Promise.withResolvers;
   const savedSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const savedClearTimeout = globalThis.clearTimeout.bind(globalThis);
   let observed = 0;
+  let settled = false;
+  let attachTimer: ReturnType<typeof setTimeout> | undefined;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   const poison = () => {
     observed++;
     throw new Error("live intrinsic observed");
   };
   const restore = () => {
+    if (attachTimer !== undefined) savedClearTimeout(attachTimer);
+    if (pollTimer !== undefined) savedClearTimeout(pollTimer);
+    if (deadlineTimer !== undefined) savedClearTimeout(deadlineTimer);
+    attachTimer = undefined;
+    pollTimer = undefined;
+    deadlineTimer = undefined;
     (Atomics as unknown as Record<string, unknown>).load = savedLoad;
     (Atomics as unknown as Record<string, unknown>).store = savedStore;
     (Atomics as unknown as Record<string, unknown>).add = savedAdd;
@@ -890,6 +901,8 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
 
   return new Promise<void>((resolve, reject) => {
     const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
       restore();
       if (err) {
         reject(err);
@@ -902,6 +915,9 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
         reject(assertionError);
       }
     };
+    deadlineTimer = savedSetTimeout(() => {
+      finish(new Error("poisoned VfsGuestClient test timed out"));
+    }, 5_000);
     try {
       (Atomics as unknown as Record<string, unknown>).load = poison;
       (Atomics as unknown as Record<string, unknown>).store = poison;
@@ -962,12 +978,14 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
       );
 
       // Complete attach after waitForAttachAsync arms WORD_REPLY_KICK_ARMED.
-      savedSetTimeout(() => {
+      attachTimer = savedSetTimeout(() => {
+        if (settled) return;
         savedStore(ctrl, WORD_ATTACH_GENERATION, 1);
         wakeLaneWaiters(ctrl, park, ch.port1);
         const pollRequest = () => {
+          if (settled) return;
           if (savedLoad(ctrl, WORD_STATE) !== LaneState.REQUEST_READY) {
-            savedSetTimeout(pollRequest, 1);
+            pollTimer = savedSetTimeout(pollRequest, 1);
             return;
           }
           const inc = savedLoad(ctrl, WORD_REQUEST_INCARNATION);
@@ -979,7 +997,7 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
           savedStore(ctrl, WORD_STATE, LaneState.DONE);
           wakeLaneWaiters(ctrl, park, ch.port1);
         };
-        savedSetTimeout(pollRequest, 1);
+        pollTimer = savedSetTimeout(pollRequest, 1);
       }, 10);
     } catch (error) {
       finish(error);

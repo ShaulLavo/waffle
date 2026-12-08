@@ -5,6 +5,7 @@ import { ExitDeadline } from "./exit-deadline.js";
 import { createSocketKernelBridge } from "../vfs/worker/socket-bridge.js";
 import {
   AuthorityLanePool,
+  isCleanAttachRefusal,
   SharedFsParkRegistry,
   ShutdownDeadlineTracker,
   SiblingLaneMap,
@@ -922,10 +923,11 @@ export class SharedFilesystem {
       parkSab,
     );
     this.parks.bindGuestAttach(attach, identity.laneId, park, previousPark, (error) => {
-      if (laneTargetGeneration(identity.sab) !== attachGeneration) return false;
+      const releasable = this.canReleaseRefusedAttach(error);
+      if (laneTargetGeneration(identity.sab) !== attachGeneration) return releasable;
       revokeVfsIdentity(identity);
       this.parks.wakeLane(identity.laneId);
-      if (!this.canReleaseRefusedAttach(error)) return false;
+      if (!releasable) return false;
       this.lanes.delete(identity.laneId);
       this.unpinLane(identity.pid, identity.laneId);
       return true;
@@ -1268,25 +1270,25 @@ export class SharedFilesystem {
     const parkSab = this.postingPark(sibling.pid, sibling.laneId, park);
     if (this.ownershipLost) wakeVfsLaneLost(sibling, this.parks.viewFor(sibling.laneId));
     this.postingLane(sibling);
-    void this.host
-      .attachGuestLane(
-        sibling.laneId,
-        sibling.pid,
-        sibling.sab,
-        channel.port1,
-        sibling.caller,
-        attachGeneration,
-        sibling.slotTable,
-        parkSab,
-      )
-      .catch((error: unknown) => {
-        if (laneTargetGeneration(sibling.sab) !== attachGeneration) return;
-        this.siblingLanes.forget(sibling);
-        wakeVfsLaneLost(sibling, this.parks.viewFor(sibling.laneId));
-        if (!this.canReleaseRefusedAttach(error)) return;
-        this.unpinLane(sibling.pid, sibling.laneId);
-        this.parks.releaseForLane(sibling.laneId);
-      });
+    const attach = this.host.attachGuestLane(
+      sibling.laneId,
+      sibling.pid,
+      sibling.sab,
+      channel.port1,
+      sibling.caller,
+      attachGeneration,
+      sibling.slotTable,
+      parkSab,
+    );
+    this.parks.bindSiblingAttach(attach, sibling.laneId, park, (error) => {
+      const releasable = this.canReleaseRefusedAttach(error);
+      if (laneTargetGeneration(sibling.sab) !== attachGeneration) return releasable;
+      this.siblingLanes.forget(sibling);
+      wakeVfsLaneLost(sibling, this.parks.viewFor(sibling.laneId));
+      if (!releasable) return false;
+      this.unpinLane(sibling.pid, sibling.laneId);
+      return true;
+    });
     return { ...sibling, port: channel.port2, attachGeneration };
   }
 
@@ -1634,8 +1636,7 @@ export class SharedFilesystem {
     return this.kernelStopped || this.kernelExit !== undefined;
   }
   private canReleaseRefusedAttach(error: unknown): boolean {
-    if (this.disposed || this.kernelHalted || this.ownershipLost) return false;
-    return !(error instanceof VfsOwnerLostError);
+    return isCleanAttachRefusal(error, this.disposed || this.kernelHalted || this.ownershipLost);
   }
 
   /**

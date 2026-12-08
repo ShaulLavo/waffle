@@ -2,14 +2,22 @@ import { FilesystemError } from "../../core/filesystem.js";
 import type { RuntimeReservations } from "../../memory/reservations.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { VfsOwnerLostError } from "../transport/lane-layout.js";
+import { isAmbiguousWorkerSend, type VfsWorkerHostClient } from "./host-client.js";
+import { ReplySendError } from "./protocol.js";
 import {
   initializeLane,
   wakeVfsLaneLost,
   type LaneAllocator,
   type VfsIdentity,
 } from "../runtime-bridge.js";
-import type { VfsWorkerHostClient } from "./host-client.js";
 import { runStopListenerSafe } from "./host-write-queue.js";
+
+/** True when an attach rejection proves the kernel never mapped the refused park hold. */
+export function isCleanAttachRefusal(error: unknown, unavailable: boolean): boolean {
+  if (unavailable) return false;
+  if (error instanceof VfsOwnerLostError || error instanceof ReplySendError) return false;
+  return !isAmbiguousWorkerSend(error);
+}
 
 export interface ParkHoldHandle {
   readonly sab: SharedArrayBuffer;
@@ -97,9 +105,17 @@ export class SharedFsParkRegistry {
 
   releaseForLane(laneId: number, hold?: ParkHoldHandle): void {
     const entry = this.laneParks.get(laneId);
-    if (!entry || (hold !== undefined && entry.hold !== hold)) return;
-    this.laneParks.delete(laneId);
-    entry.hold.release();
+    if (entry && (hold === undefined || entry.hold === hold)) {
+      this.laneParks.delete(laneId);
+      entry.hold.release();
+      if (hold !== undefined) return;
+    }
+    for (const retained of Array.from(this.retainedParks)) {
+      if (hold !== undefined ? retained.hold !== hold : retained.laneId !== laneId) continue;
+      this.retainedParks.delete(retained);
+      retained.hold.release();
+      if (hold !== undefined) return;
+    }
   }
 
   /** Settle replaced/new park holds for an async guest-lane attach or refusal. */
@@ -116,6 +132,18 @@ export class SharedFsParkRegistry {
         if (onRefused(error) && park) this.releaseForLane(laneId, park);
       },
     );
+  }
+
+  /** Settle a sibling lane's park hold if its async attach is cleanly refused. */
+  bindSiblingAttach(
+    attach: Promise<unknown>,
+    laneId: number,
+    park: ParkHoldHandle | undefined,
+    onRefused: (error: unknown) => boolean,
+  ): void {
+    void attach.catch((error: unknown) => {
+      if (onRefused(error) && park) this.releaseForLane(laneId, park);
+    });
   }
 
   releaseForPid(pid: number): void {

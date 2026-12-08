@@ -1244,20 +1244,18 @@ export class ProcessOwnerHost {
   }
 
   private flush(worker: Worker): void {
-    const queued = this.queued;
-    this.queued = [];
-    let attempted = 0;
     try {
       // The doorbell precedes every image: the owner scans each image as it registers.
+      // Keep unattempted messages in `this.queued` so an ambiguous send's `enterFault()` drops the
+      // untouched suffix as provably unsent before `tryStopWorker()` settles attempted hooks unproven.
       this.send(worker, { type: "doorbell", doorbell: this.doorbell }, []);
       if (this.options.kernel) this.openKernel(worker, this.options.kernel);
-      for (const { message, transfer } of queued) {
-        attempted++;
-        this.send(worker, message, transfer);
+      while (this.queued.length) {
+        const next = this.queued.shift()!;
+        this.send(worker, next.message, next.transfer);
       }
     } catch (error) {
-      for (const { message, transfer } of queued.slice(attempted))
-        this.dropUnsent(message, transfer);
+      this.dropQueued();
       this.failStartup(error);
     }
   }

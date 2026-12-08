@@ -1324,10 +1324,19 @@ export class VfsWorkerHostClient {
         abandon ? { resolve, reject, onPart, abandon } : { resolve, reject, onPart },
       );
     });
+    let send: Worker["postMessage"] | undefined;
     try {
-      this.worker.postMessage({ ...body, id }, transfer);
+      send = this.worker.postMessage;
+      Reflect.apply(send, this.worker, [{ ...body, id }, transfer]);
     } catch (error) {
       this.pending.delete(id);
+      if (send && send !== nativeWorkerPost) {
+        if (error !== null && (typeof error === "object" || typeof error === "function")) {
+          ambiguousWorkerSends.add(error);
+          throw error;
+        }
+        throw new AmbiguousWorkerSendError(error);
+      }
       throw error;
     }
     this.onKernelWait?.(this.awaiting, false);
@@ -1341,6 +1350,26 @@ interface StartedKernelClient {
 }
 
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
+
+/** Error thrown by a non-native Worker wrapper whose send outcome is unknown. */
+class AmbiguousWorkerSendError extends Error {
+  override readonly name = "AmbiguousWorkerSendError";
+  constructor(cause: unknown) {
+    super(`VFS worker send outcome is ambiguous: ${String(cause)}`, { cause });
+  }
+}
+
+const nativeWorkerPost = typeof Worker === "function" ? Worker.prototype.postMessage : undefined;
+const ambiguousWorkerSends = new WeakSet<object>();
+
+/** True when a Worker send threw through a non-native wrapper and may still have delivered. */
+export function isAmbiguousWorkerSend(error: unknown): boolean {
+  if (error instanceof AmbiguousWorkerSendError) return true;
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    return ambiguousWorkerSends.has(error);
+  }
+  return false;
+}
 
 function disposedError(): VfsErrnoError {
   return new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is disposed");

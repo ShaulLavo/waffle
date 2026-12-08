@@ -1654,17 +1654,36 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     expect(st.kind).toBe("directory");
   });
 
-  test("refused VFS reconnect keeps previous park reservation tracked and settles it cleanly on proven kernel exit", async () => {
+  const setupConnectedVfsPark = async () => {
     const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
     const fs = new SharedFilesystem({ storage: "memory" });
     await fs.ready();
-
     const identity = fs.createIdentity();
-    const hold1 = new ThreadParkHold(reservations, identity.pid, false);
-    const conn1 = fs.connect(identity, null, undefined, hold1.vfsHold());
-    cleanups.push(() => conn1.port.close());
+    const hold = new ThreadParkHold(reservations, identity.pid, false);
+    const conn = fs.connect(identity, null, undefined, hold.vfsHold());
+    cleanups.push(() => conn.port.close());
     await Bun.sleep(20);
     expect(ledger.snapshot().reservedBytes).toBe(4);
+    const settleAfterDispose = async () => {
+      await fs.dispose();
+      reservations.dispose();
+      fireReceipts();
+      expect(hold.isReleased).toBe(true);
+      expect(ledger.snapshot().reservedBytes).toBe(0);
+      expect(ledger.snapshot().debtBytes).toBe(0);
+    };
+    return { ledger, reservations, fs, identity, hold, settleAfterDispose };
+  };
+
+  test("refused VFS reconnect keeps previous park reservation tracked and settles it cleanly on proven kernel exit", async () => {
+    const {
+      ledger,
+      reservations,
+      fs,
+      identity,
+      hold: hold1,
+      settleAfterDispose,
+    } = await setupConnectedVfsPark();
 
     // Force the replacement attachGuestLane to reject with a clean refusal error.
     const host = Reflect.get(fs, "host") as {
@@ -1683,54 +1702,136 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     expect(hold2.isReleased).toBe(true);
     expect(hold1.isReleased).toBe(false);
     expect(ledger.snapshot().reservedBytes).toBe(4);
+    await settleAfterDispose();
+  });
+
+  test("back-to-back superseded clean VFS refusals release both refused holds without stranding retainedParks", async () => {
+    const {
+      ledger,
+      reservations,
+      fs,
+      identity,
+      hold: hold1,
+      settleAfterDispose,
+    } = await setupConnectedVfsPark();
+
+    const host = Reflect.get(fs, "host") as {
+      attachGuestLane: (...args: unknown[]) => Promise<void>;
+    };
+    const origAttach = host.attachGuestLane.bind(host);
+    const refusals: Array<(error: Error) => void> = [];
+    host.attachGuestLane = () =>
+      new Promise<void>((_, reject) => {
+        refusals.push(reject);
+      });
+
+    const hold2 = new ThreadParkHold(reservations, identity.pid, false);
+    const conn2 = fs.connect(identity, null, undefined, hold2.vfsHold());
+    cleanups.push(() => conn2.port.close());
+    const hold3 = new ThreadParkHold(reservations, identity.pid, false);
+    const conn3 = fs.connect(identity, null, undefined, hold3.vfsHold());
+    cleanups.push(() => conn3.port.close());
+    host.attachGuestLane = origAttach;
+
+    expect(refusals.length).toBe(2);
+    refusals[0]!(new Error("superseded clean refusal"));
+    refusals[1]!(new Error("latest clean refusal"));
+    await Bun.sleep(20);
+
+    expect(hold2.isReleased).toBe(true);
+    expect(hold3.isReleased).toBe(true);
+    expect(hold1.isReleased).toBe(false);
+    expect(ledger.snapshot().reservedBytes).toBe(4);
+    await settleAfterDispose();
+  });
+
+  test("ambiguous VFS worker send keeps park hold retained until proven kernel exit", async () => {
+    const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
+    const fs = new SharedFilesystem({ storage: "memory" });
+    await fs.ready();
+
+    const realWorker = Reflect.get(Reflect.get(fs, "host") as object, "worker") as Worker;
+    const origPost = realWorker.postMessage.bind(realWorker);
+    realWorker.postMessage = ((msg: unknown, transfer?: Transferable[]) => {
+      origPost(msg, transfer as StructuredSerializeOptions | undefined);
+      if (msg && typeof msg === "object" && Reflect.get(msg, "type") === "attachLane") {
+        throw new Error("ambiguous wrapper threw after forwarding attachLane");
+      }
+    }) as Worker["postMessage"];
+
+    const identity = fs.createIdentity();
+    const hold = new ThreadParkHold(reservations, identity.pid, false);
+    const conn = fs.connect(identity, null, undefined, hold.vfsHold());
+    cleanups.push(() => conn.port.close());
+    await Bun.sleep(25);
+    realWorker.postMessage = origPost;
+
+    // Ambiguous send may have been mapped by the kernel, so the hold must stay retained.
+    expect(hold.isReleased).toBe(false);
+    expect(ledger.snapshot().reservedBytes).toBe(4);
 
     await fs.dispose();
     reservations.dispose();
     fireReceipts();
-    expect(hold1.isReleased).toBe(true);
+    expect(hold.isReleased).toBe(true);
     expect(ledger.snapshot().reservedBytes).toBe(0);
     expect(ledger.snapshot().debtBytes).toBe(0);
   });
 
-  test("ambiguous ProcessOwnerHost.registerImage send transitions ThreadParkHold to permanent debt instead of settling proven", async () => {
-    const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
-    let postCount = 0;
-    const fakeWorker = {
-      postMessage() {
-        postCount++;
-        if (postCount > 1) throw new Error("ambiguous wrapper send failure");
-      },
-      terminate() {},
-      onmessage: null,
-      onerror: null,
-      onmessageerror: null,
-      dispatchEvent: () => true,
-    } as unknown as Worker;
+  test("ProcessOwnerHost flush settles unsent image proven on root failure and unproven on ambiguous image send", async () => {
+    const runStartupFailure = async (throwOnType: "root" | "image") => {
+      const { ledger, reservations, fireReceipts } = makeReceiptLedger(1024 * 1024);
+      const sentTypes: string[] = [];
+      const fakeWorker = {
+        postMessage(msg: unknown) {
+          const type = msg && typeof msg === "object" ? String(Reflect.get(msg, "type")) : "";
+          sentTypes.push(type);
+          if (type === throwOnType) throw new Error(`ambiguous wrapper failure on ${type}`);
+        },
+        terminate() {},
+        onmessage: null,
+        onerror: null,
+        onmessageerror: null,
+        dispatchEvent: () => true,
+      } as unknown as Worker;
 
-    const { host, transport, fakeIdentity, rootKey } = makeFakeOwnerFixture(
-      reservations,
-      () => fakeWorker,
-    );
-    const hold = new ThreadParkHold(reservations, transport.pid, false);
-    let errorCalled = false;
-    const registerFailing = (extra?: {
-      readonly parkLane: SharedArrayBuffer;
-      readonly onAccepted: () => void;
-      readonly onSettled: (proven: boolean) => void;
-    }) => host.registerImage(rootKey, transport, fakeIdentity, "guest", host.allocateArea(), extra);
-    const markError = () => {
-      errorCalled = true;
+      const { host, transport, fakeIdentity, rootKey } = makeFakeOwnerFixture(
+        reservations,
+        () => fakeWorker,
+      );
+      const hold = new ThreadParkHold(reservations, transport.pid, false);
+      let errorCalled = false;
+      const registerFailing = (extra?: {
+        readonly parkLane: SharedArrayBuffer;
+        readonly onAccepted: () => void;
+        readonly onSettled: (proven: boolean) => void;
+      }) =>
+        host.registerImage(rootKey, transport, fakeIdentity, "guest", host.allocateArea(), extra);
+      const markError = () => {
+        errorCalled = true;
+      };
+      const attempt = () => registerOwnerWithThreadPark(hold, registerFailing, markError);
+      expect(attempt).toThrow();
+      expect(errorCalled).toBe(true);
+      await expect(host.ownerExitProof).rejects.toThrow(/unproven/i);
+
+      host.dispose();
+      reservations.dispose();
+      fireReceipts();
+      return { sentTypes, released: hold.isReleased, debtBytes: ledger.snapshot().debtBytes };
     };
-    const attempt = () => registerOwnerWithThreadPark(hold, registerFailing, markError);
-    expect(attempt).toThrow();
-    expect(errorCalled).toBe(true);
-    await expect(host.ownerExitProof).rejects.toThrow(/unproven/i);
 
-    host.dispose();
-    reservations.dispose();
-    fireReceipts();
-    expect(hold.isReleased).toBe(false);
-    expect(ledger.snapshot().debtBytes).toBeGreaterThanOrEqual(4);
+    // Case 1: root send fails during flush before image is ever attempted -> image is provably unsent.
+    const rootCase = await runStartupFailure("root");
+    expect(rootCase.sentTypes).toEqual(["doorbell", "root"]);
+    expect(rootCase.released).toBe(true);
+    expect(rootCase.debtBytes).toBe(0);
+
+    // Case 2: image send itself fails ambiguously -> image transitions to permanent unproven debt.
+    const imageCase = await runStartupFailure("image");
+    expect(imageCase.sentTypes).toEqual(["doorbell", "root", "image"]);
+    expect(imageCase.released).toBe(false);
+    expect(imageCase.debtBytes).toBeGreaterThanOrEqual(4);
   });
 
   test("wait_job blocks with Infinity when wake is registered/shared, and uses bounded rescan for unregistered callers", () => {
