@@ -1276,12 +1276,13 @@ export class KernelSocketRouter {
   ): Promise<ReplySpec> {
     const cap = Math.min(requestedLen, SOCKET_RECEIVE_WINDOW);
     const target = waitAll ? cap : 1;
-    let observedBytes = 0;
+    let observedEndOffset = 0;
     for (;;) {
       const abort = this.recvLoopGuard(lane, control, ep, timed);
       if (abort) {
-        if (abort.kind !== NET_REPLY_DONE && waitAll && observedBytes > 0 && ep.queuedBytes > 0) {
-          return this.commitPeekSnapshot(lane, ep, Math.min(cap, observedBytes));
+        const eligible = waitAll ? Math.min(cap, observedEndOffset - ep.recvHeadOffset) : 0;
+        if (abort.kind !== NET_REPLY_DONE && eligible > 0 && ep.queuedBytes > 0) {
+          return this.commitPeekSnapshot(lane, ep, eligible);
         }
         return abort;
       }
@@ -1291,13 +1292,19 @@ export class KernelSocketRouter {
       }
       if (ep.queuedBytes === 0 && terminal) return recvTerminalReply(ep, 0);
       if (nonBlock) return doneReply(EAGAIN);
-      if (waitAll && ep.queuedBytes > 0) observedBytes = Math.min(cap, ep.queuedBytes);
+      if (waitAll && ep.queuedBytes > 0) {
+        observedEndOffset = Math.max(
+          observedEndOffset,
+          Math.min(ep.recvHeadOffset + cap, ep.recvTailOffset),
+        );
+      }
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
       if (waitRes !== "changed") {
         const closed = this.recvWaitClosedReply(lane, ep);
         if (closed) return closed;
-        if (waitAll && observedBytes > 0 && ep.queuedBytes > 0) {
-          return this.commitPeekSnapshot(lane, ep, Math.min(cap, observedBytes));
+        const eligible = waitAll ? Math.min(cap, observedEndOffset - ep.recvHeadOffset) : 0;
+        if (eligible > 0 && ep.queuedBytes > 0) {
+          return this.commitPeekSnapshot(lane, ep, eligible);
         }
         return waitRes;
       }
@@ -1329,12 +1336,13 @@ export class KernelSocketRouter {
   ): Promise<ReplySpec> {
     const frameCap = Math.min(requestedLen, NET_LANE_PAYLOAD_BYTES);
     const target = waitAll ? frameCap : 1;
-    let observedBytes = 0;
+    let observedEndOffset = 0;
     for (;;) {
       const abort = this.recvLoopGuard(lane, control, ep, timed);
       if (abort) {
-        if (abort.kind !== NET_REPLY_DONE && waitAll && observedBytes > 0 && ep.queuedBytes > 0) {
-          const data = ep.consumeBytes(Math.min(frameCap, observedBytes));
+        const eligible = waitAll ? Math.min(frameCap, observedEndOffset - ep.recvHeadOffset) : 0;
+        if (abort.kind !== NET_REPLY_DONE && eligible > 0 && ep.queuedBytes > 0) {
+          const data = ep.consumeBytes(eligible);
           return doneReply(0, data.byteLength, 1, 0, 0, data);
         }
         return abort;
@@ -1346,13 +1354,19 @@ export class KernelSocketRouter {
       }
       if (ep.queuedBytes === 0 && terminal) return recvTerminalReply(ep, 1);
       if (nonBlock) return doneReply(EAGAIN);
-      if (waitAll && ep.queuedBytes > 0) observedBytes = Math.min(frameCap, ep.queuedBytes);
+      if (waitAll && ep.queuedBytes > 0) {
+        observedEndOffset = Math.max(
+          observedEndOffset,
+          Math.min(ep.recvHeadOffset + frameCap, ep.recvTailOffset),
+        );
+      }
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
       if (waitRes !== "changed") {
         const closed = this.recvWaitClosedReply(lane, ep);
         if (closed) return closed;
-        if (waitAll && observedBytes > 0 && ep.queuedBytes > 0) {
-          const data = ep.consumeBytes(Math.min(frameCap, observedBytes));
+        const eligible = waitAll ? Math.min(frameCap, observedEndOffset - ep.recvHeadOffset) : 0;
+        if (eligible > 0 && ep.queuedBytes > 0) {
+          const data = ep.consumeBytes(eligible);
           return doneReply(0, data.byteLength, 1, 0, 0, data);
         }
         return waitRes;

@@ -159,9 +159,18 @@ class ReceiveQueue {
   private readonly chunks: Uint8Array[] = [];
   private headOffset = 0;
   private queued = 0;
+  private consumedTotal = 0;
 
   get length(): number {
     return this.queued;
+  }
+
+  get streamHeadOffset(): number {
+    return this.consumedTotal;
+  }
+
+  get streamTailOffset(): number {
+    return this.consumedTotal + this.queued;
   }
 
   push(bytes: Uint8Array): void {
@@ -206,10 +215,12 @@ class ReceiveQueue {
       }
     }
     this.queued -= written;
+    this.consumedTotal += written;
     return out;
   }
 
   clear(): void {
+    this.consumedTotal += this.queued;
     this.chunks.length = 0;
     this.headOffset = 0;
     this.queued = 0;
@@ -365,6 +376,16 @@ export class KernelSocketEndpoint {
 
   get queuedBytes(): number {
     return this.recvQueue.length;
+  }
+
+  /** Monotonic stream byte offset of the first currently-queued unread byte. */
+  get recvHeadOffset(): number {
+    return this.recvQueue.streamHeadOffset;
+  }
+
+  /** Monotonic stream byte offset immediately past the last currently-queued unread byte. */
+  get recvTailOffset(): number {
+    return this.recvQueue.streamTailOffset;
   }
 
   get currentBacklogLimit(): number {

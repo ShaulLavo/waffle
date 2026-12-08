@@ -17,6 +17,7 @@ import {
   NET_SOCK_NONBLOCK,
   NET_SOL_SOCKET,
   NET_SO_ERROR,
+  NET_SO_RCVTIMEO,
   NET_SO_SNDTIMEO,
   NET_STATE_DONE,
   NET_STATE_IDLE,
@@ -1435,3 +1436,83 @@ test("R3 P2 #9: AF_UNIX wire codec preserves leading UTF-8 BOM and classifies by
     expect(invalidDecoded.pathBytes?.[0]).toBe(0xff);
   }
 });
+
+// ---------------------------------------------------------------------------
+// R4 P1: Concurrent reader draining observed MSG_WAITALL bytes before cancel/timeout
+// ---------------------------------------------------------------------------
+
+test("R4 P1: cancelled or timed-out MSG_WAITALL/MSG_PEEK never consumes post-cancel bytes after a concurrent reader drains observed bytes", async () => {
+  const s = await createRawLaneSession();
+  try {
+    const { fdB, epA, epB } = await openRawSocketPair(s);
+
+    // 1. MSG_WAITALL observes 4 bytes ("head"), concurrent reader drains all 4, then cancel + "newbytes" arrive ->
+    //    MUST return RESTART and leave all 8 bytes of "newbytes" untouched!
+    expect(epA.writeBytes(enc.encode("head")).kind).toBe("sent");
+    const waitAll = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(dec.decode(epB.consumeBytes(4))).toBe("head");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    expect(epA.writeBytes(enc.encode("newbytes")).kind).toBe("sent");
+    const cancelRes = await waitAll.done;
+    expect(cancelRes.kind).toBe(NET_REPLY_RESTART);
+    expect(epB.queuedBytes).toBe(8);
+    expect(dec.decode(epB.consumeBytes(8))).toBe("newbytes");
+
+    // 2. Partial concurrent drain: observes "abcd" ([8..12)), concurrent reader consumes "ab" ([8..10)),
+    //    then cancel + "ZZZZ" ([12..16)) arrive -> commits ONLY remaining observed "cd" ([10..12))!
+    expect(epA.writeBytes(enc.encode("abcd")).kind).toBe("sent");
+    const partialWait = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(dec.decode(epB.consumeBytes(2))).toBe("ab");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    expect(epA.writeBytes(enc.encode("ZZZZ")).kind).toBe("sent");
+    const partialRes = await partialWait.done;
+    expect(partialRes.kind).toBe(NET_REPLY_DONE);
+    expect(partialRes.errno).toBe(SUCCESS);
+    expect(dec.decode(partialRes.payload)).toBe("cd");
+    expect(epB.queuedBytes).toBe(4);
+    expect(dec.decode(epB.consumeBytes(4))).toBe("ZZZZ");
+
+    // 3. MSG_PEEK | MSG_WAITALL observes "peek", concurrent reader drains "peek", then cancel + "fresh" -> RESTART!
+    expect(epA.writeBytes(enc.encode("peek")).kind).toBe("sent");
+    const peekWait = s.sendRaw({
+      op: NetOp.RECV,
+      fd: fdB,
+      arg0: 16,
+      arg1: NET_MSG_PEEK | NET_MSG_WAITALL,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(dec.decode(epB.consumeBytes(4))).toBe("peek");
+    Atomics.store(s.words, NET_WORD_CANCEL, 1);
+    expect(epA.writeBytes(enc.encode("fresh")).kind).toBe("sent");
+    const peekRes = await peekWait.done;
+    expect(peekRes.kind).toBe(NET_REPLY_RESTART);
+    expect(dec.decode(epB.consumeBytes(5))).toBe("fresh");
+
+    // 4. Timeout path: SO_RCVTIMEO = 30 ms, observes "old4", concurrent reader drains "old4",
+    //    timeout expires -> returns EAGAIN (not stale count) even if new bytes arrive later!
+    const tv = new Uint8Array(16);
+    new DataView(tv.buffer).setBigInt64(8, 30_000n, true);
+    expect(
+      (
+        await s.sendRaw({
+          op: NetOp.SETSOCKOPT,
+          fd: fdB,
+          arg0: NET_SOL_SOCKET,
+          arg1: NET_SO_RCVTIMEO,
+          bytes: tv,
+        }).done
+      ).errno,
+    ).toBe(SUCCESS);
+    expect(epA.writeBytes(enc.encode("old4")).kind).toBe("sent");
+    const timedWait = s.sendRaw({ op: NetOp.RECV, fd: fdB, arg0: 16, arg1: NET_MSG_WAITALL });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(dec.decode(epB.consumeBytes(4))).toBe("old4");
+    const timedRes = await timedWait.done;
+    expect(timedRes.kind).toBe(NET_REPLY_DONE);
+    expect(timedRes.errno).toBe(EAGAIN);
+  } finally {
+    await s.dispose();
+  }
+}, 30_000);
