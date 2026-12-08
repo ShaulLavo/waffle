@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { releaseCacheInventory } from "./ci-release-cache.ts";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -192,29 +192,49 @@ test("verified cache hit serves the verified handle even if the cache path is re
   });
 });
 
-test("concurrent stale cache eviction does not delete a freshly published valid inode", async () => {
+test("stale cache refresh never deletes a concurrently published valid inode", async () => {
   const good = "fresh-valid-payload";
   const goodSha = createHash("sha256").update(good).digest("hex");
   await scratch(async (cache) => {
     const cachePath = join(cache, releaseCacheKey(url));
     await writeFile(cachePath, "corrupt-old-inode");
-    const lockPath = join(cache, `.${releaseCacheKey(url)}.lock`);
 
-    // Hold the key lock briefly while a second writer atomically replaces cachePath with valid bytes.
-    await writeFile(lockPath, "");
-    const staleRefresh = releaseDownload(url, {
+    let markReaderPaused!: () => void;
+    const readerPaused = new Promise<void>((resolve) => {
+      markReaderPaused = resolve;
+    });
+    let releaseReader!: () => void;
+    const readerGate = new Promise<void>((resolve) => {
+      releaseReader = resolve;
+    });
+
+    // Reader 1 sees the corrupt cache entry and pauses during its refresh asset fetch.
+    const staleReader = releaseDownload(url, {
+      cache,
+      expectedSha256: goodSha,
+      fetch: async (input) => {
+        if (input === api) return metadata();
+        markReaderPaused();
+        await readerGate;
+        return new Response("bad-retry-bytes");
+      },
+    });
+    await readerPaused;
+
+    // Writer 2 publishes the verified entry atomically while reader 1 is paused.
+    const writer = await releaseDownload(url, {
       cache,
       expectedSha256: goodSha,
       fetch: async (input) => (input === api ? metadata() : new Response(good)),
     });
-    await Bun.sleep(25);
-    const replacementTmp = join(cache, "replacement.tmp");
-    await writeFile(replacementTmp, good);
-    await rename(replacementTmp, cachePath);
-    await rm(lockPath, { force: true });
+    expect(await writer.text()).toBe(good);
+    const publishedStat = await stat(cachePath);
 
-    const response = await staleRefresh;
-    expect(await response.text()).toBe(good);
+    // Reader 1 resumes and fails SHA-256 verification; writer 2's exact published inode must survive.
+    releaseReader();
+    await expect(staleReader).rejects.toThrow("SHA-256 mismatch");
+    const survivingStat = await stat(cachePath);
+    expect(survivingStat.ino).toBe(publishedStat.ino);
     expect(await readFile(cachePath, "utf8")).toBe(good);
   });
 });

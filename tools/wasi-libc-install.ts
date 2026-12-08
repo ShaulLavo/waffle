@@ -7,7 +7,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -210,8 +209,7 @@ async function loadVerifiedTarballBytes(
   } else {
     const response = await releaseDownload(pin.sysrootUrl, {
       expectedSha256: pin.sysrootSha256,
-      cache: env.CI_RELEASE_CACHE,
-      token: env.GITHUB_ACTIONS === "true" ? env.GITHUB_TOKEN : undefined,
+      env,
       fetch: options?.fetch,
     });
     assert.ok(
@@ -255,24 +253,22 @@ function prepareStagingDirectory(
 }
 
 function publishDirectoryNoReplace(staging: string, destination: string): void {
-  assert.ok(!lstatOrNull(destination), `Sysroot output path already exists: ${destination}`);
-  if (process.platform === "linux") {
-    try {
-      execFileSync("mv", ["-T", "--update=none-fail", staging, destination], { stdio: "pipe" });
-      return;
-    } catch (error) {
-      const stderr =
-        error && typeof error === "object" && "stderr" in error
-          ? String((error as { stderr?: unknown }).stderr ?? "")
-          : "";
-      if (lstatOrNull(destination) || /not replacing|file exists/i.test(stderr)) {
-        throw new Error(`Sysroot output path already exists: ${destination}`, { cause: error });
-      }
-      if (!/unrecognized option|invalid option/i.test(stderr)) throw error;
-    }
+  if (process.platform !== "linux") {
+    throw new Error(
+      `Atomic no-replace directory publish requires Linux mv -nT (got ${process.platform})`,
+    );
   }
-  assert.ok(!lstatOrNull(destination), `Sysroot output path already exists: ${destination}`);
-  renameSync(staging, destination);
+  try {
+    execFileSync("mv", ["-nT", staging, destination], { stdio: "pipe" });
+  } catch (error) {
+    if (lstatOrNull(staging) && lstatOrNull(destination)) {
+      throw new Error(`Sysroot output path already exists: ${destination}`, { cause: error });
+    }
+    throw error;
+  }
+  if (lstatOrNull(staging)) {
+    throw new Error(`Sysroot output path already exists: ${destination}`);
+  }
 }
 
 /**

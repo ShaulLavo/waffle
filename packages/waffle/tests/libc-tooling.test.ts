@@ -497,25 +497,39 @@ toolingTest(
         join(waffleDir, "scripts/wasi-libc.json"),
         `${JSON.stringify({ ...basePin, sysrootSha256: sha }, null, 2)}\n`,
       );
-      const destination = join(f.root, "race-output");
-      await expect(
-        installWasiLibcSysroot(
-          waffleDir,
-          destination,
-          { ...process.env, WASI_SDK_PATH: join(f.root, "sdk"), CI_RELEASE_CACHE: "" },
-          {
-            fetch: async () => {
-              // Simulate another actor creating an empty directory at destination mid-download.
-              mkdirSync(destination);
-              return new Response(new Uint8Array(tarball), { status: 200 });
+      const assetApiUrl = "https://api.github.com/repos/ShaulLavo/wasi-libc/releases/assets/99";
+      for (const mode of ["public", "ci"] as const) {
+        const destination = join(f.root, `race-output-${mode}`);
+        await expect(
+          installWasiLibcSysroot(
+            waffleDir,
+            destination,
+            {
+              ...process.env,
+              WASI_SDK_PATH: join(f.root, "sdk"),
+              CI_RELEASE_CACHE: "",
+              GITHUB_ACTIONS: mode === "ci" ? "true" : undefined,
+              GITHUB_TOKEN: mode === "ci" ? "fixture-token" : undefined,
             },
-          },
-        ),
-      ).rejects.toThrow(/already exists/);
-      expect(existsSync(destination)).toBe(true);
-      expect(statSync(destination).isDirectory()).toBe(true);
-      expect(readdirSync(destination)).toEqual([]);
-      expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+            {
+              fetch: async (input) => {
+                if (input.includes("/releases/tags/")) {
+                  return Response.json({
+                    assets: [{ name: basePin.sysrootAsset, url: assetApiUrl }],
+                  });
+                }
+                // Simulate another actor creating an empty directory at destination during asset download.
+                mkdirSync(destination);
+                return new Response(new Uint8Array(tarball), { status: 200 });
+              },
+            },
+          ),
+        ).rejects.toThrow(/already exists/);
+        expect(existsSync(destination)).toBe(true);
+        expect(statSync(destination).isDirectory()).toBe(true);
+        expect(readdirSync(destination)).toEqual([]);
+        expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+      }
     } finally {
       f.cleanup();
     }
@@ -578,21 +592,35 @@ test("strict tar reader enforces complete framing, octal sizes, PAX consumption,
     ),
   ).toThrow(/invalid tar entry size/);
 
-  // Unconsumed PAX header before end-of-archive blocks.
-  const paxBytes = Buffer.from("18 path=sysroot/x\n", "utf8");
-  const paxHeader = makeRawTarHeader(
-    "PaxHeader/x",
-    paxBytes.length.toString(8).padStart(11, "0"),
-    "x",
-  );
-  const paxBlock = Buffer.alloc(512);
-  paxBytes.copy(paxBlock);
+  // Octal digits followed by NUL and non-padding bytes inside the 12-byte size field.
+  const nulGarbageSizeHeader = makeRawTarHeader("sysroot/bad2.txt", "00005\0bad!!", "0");
   expect(() =>
     readDeterministicTarGzEntries(
-      gzipSync(Buffer.concat([paxHeader, paxBlock, Buffer.alloc(1024)])),
-      "dangling-pax",
+      gzipSync(Buffer.concat([nulGarbageSizeHeader, Buffer.alloc(1536)])),
+      "nul-garbage-size",
     ),
-  ).toThrow(/unconsumed PAX metadata/);
+  ).toThrow(/invalid tar entry size/);
+
+  // Unconsumed PAX header before end-of-archive blocks (both path-carrying and mtime-only).
+  for (const [tag, record] of [
+    ["dangling-pax-path", "18 path=sysroot/x\n"],
+    ["dangling-pax-mtime", "15 mtime=12345\n"],
+  ] as const) {
+    const paxBytes = Buffer.from(record, "utf8");
+    const paxHeader = makeRawTarHeader(
+      "PaxHeader/x",
+      paxBytes.length.toString(8).padStart(11, "0"),
+      "x",
+    );
+    const paxBlock = Buffer.alloc(512);
+    paxBytes.copy(paxBlock);
+    expect(() =>
+      readDeterministicTarGzEntries(
+        gzipSync(Buffer.concat([paxHeader, paxBlock, Buffer.alloc(1024)])),
+        tag,
+      ),
+    ).toThrow(/unconsumed PAX metadata/);
+  }
 
   // Duplicate directory entry.
   expect(() =>

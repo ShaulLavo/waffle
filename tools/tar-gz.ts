@@ -29,7 +29,7 @@ const TAR_PREFIX_START = 345;
 const TAR_PREFIX_END = 500;
 const TAR_EOF_BLOCKS_SIZE = 1024;
 const GZIP_OS_UNIX = 3;
-const OCTAL_PATTERN = /^[0-7]+$/;
+const STRICT_OCTAL_SIZE_FIELD = /^ *[0-7]+[ \0]*$/;
 
 const TAR_TYPE = {
   REGULAR: "0",
@@ -241,10 +241,6 @@ function parsePaxHeaders(payload: Buffer): PaxFields {
   return { path, linkpath };
 }
 
-function hasPendingPax(pax: PaxFields): boolean {
-  return pax.path !== undefined || pax.linkpath !== undefined;
-}
-
 function isAllZero(buffer: Uint8Array, start: number, end = buffer.length): boolean {
   for (let i = start; i < end; i++) {
     if (buffer[i] !== 0) return false;
@@ -253,10 +249,15 @@ function isAllZero(buffer: Uint8Array, start: number, end = buffer.length): bool
 }
 
 function parseTarEntrySize(header: Buffer, label: string, strictFraming: boolean): number {
-  const sizeText = readTarString(header, TAR_SIZE_START, TAR_SIZE_END).trim();
   if (strictFraming) {
-    assert.match(sizeText, OCTAL_PATTERN, `${label}: invalid tar entry size`);
+    const rawField = header.subarray(TAR_SIZE_START, TAR_SIZE_END).toString("latin1");
+    assert.match(rawField, STRICT_OCTAL_SIZE_FIELD, `${label}: invalid tar entry size`);
+    const digits = rawField.replace(/[ \0]+$/g, "").trim();
+    const size = Number.parseInt(digits, 8);
+    assert.ok(Number.isSafeInteger(size) && size >= 0, `${label}: invalid tar entry size`);
+    return size;
   }
+  const sizeText = readTarString(header, TAR_SIZE_START, TAR_SIZE_END).trim();
   const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
   assert.ok(Number.isSafeInteger(size) && size >= 0, `${label}: invalid tar entry size`);
   return size;
@@ -265,18 +266,15 @@ function parseTarEntrySize(header: Buffer, label: string, strictFraming: boolean
 function verifyStrictEndOfArchive(
   tar: Buffer,
   offset: number,
-  pendingPax: PaxFields,
+  hasPendingPaxRecord: boolean,
   label: string,
 ): void {
-  assert.ok(!hasPendingPax(pendingPax), `${label}: unconsumed PAX metadata before end of archive`);
+  assert.ok(!hasPendingPaxRecord, `${label}: unconsumed PAX metadata before end of archive`);
   assert.ok(
     offset + TAR_EOF_BLOCKS_SIZE <= tar.length,
     `${label}: incomplete end-of-archive zero blocks`,
   );
-  assert.ok(
-    isAllZero(tar, offset),
-    `${label}: non-zero trailing data after end-of-archive block`,
-  );
+  assert.ok(isAllZero(tar, offset), `${label}: non-zero trailing data after end-of-archive block`);
 }
 
 /** Shared tar.gz block walker handling ustar headers, PAX headers, and optional GNU L longnames. */
@@ -295,13 +293,14 @@ function walkTarGzRecords(
   }
   let offset = 0;
   let pendingPax: PaxFields = {};
+  let hasPendingPaxRecord = false;
   let sawEof = false;
 
   while (offset + TAR_BLOCK_SIZE <= tar.length) {
     const header = tar.subarray(offset, offset + TAR_BLOCK_SIZE);
     if (isAllZero(header, 0)) {
       sawEof = true;
-      if (options.strictFraming) verifyStrictEndOfArchive(tar, offset, pendingPax, label);
+      if (options.strictFraming) verifyStrictEndOfArchive(tar, offset, hasPendingPaxRecord, label);
       break;
     }
     verifyTarHeaderChecksum(header, label);
@@ -320,26 +319,30 @@ function walkTarGzRecords(
 
     if (typeflag === TAR_TYPE.PAX) {
       if (options.strictFraming) {
-        assert.ok(!hasPendingPax(pendingPax), `${label}: duplicate unconsumed PAX metadata`);
+        assert.ok(!hasPendingPaxRecord, `${label}: duplicate unconsumed PAX metadata`);
       }
       pendingPax = parsePaxHeaders(payload);
+      hasPendingPaxRecord = true;
       continue;
     }
     if (options.allowGnuLongname && typeflag === TAR_TYPE.GNU_LONGNAME) {
       pendingPax = { path: readTarString(payload, 0, payload.length) };
+      hasPendingPaxRecord = true;
       continue;
     }
     const rawName = readTarString(header, 0, TAR_NAME_LIMIT);
     const prefix = readTarString(header, TAR_PREFIX_START, TAR_PREFIX_END);
     const fullPath = pendingPax.path ?? (prefix ? `${prefix}/${rawName}` : rawName);
-    const linkTarget = pendingPax.linkpath ?? readTarString(header, TAR_LINKNAME_START, TAR_LINKNAME_END);
+    const linkTarget =
+      pendingPax.linkpath ?? readTarString(header, TAR_LINKNAME_START, TAR_LINKNAME_END);
     pendingPax = {};
+    hasPendingPaxRecord = false;
     if (onRecord({ fullPath, typeflag, size, linkTarget, payload }) === true) return;
   }
 
   if (options.strictFraming) {
     assert.ok(sawEof, `${label}: missing end-of-archive zero blocks`);
-    assert.ok(!hasPendingPax(pendingPax), `${label}: unconsumed PAX metadata at end of archive`);
+    assert.ok(!hasPendingPaxRecord, `${label}: unconsumed PAX metadata at end of archive`);
   }
 }
 

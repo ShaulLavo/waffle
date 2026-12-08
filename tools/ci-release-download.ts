@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, open, rename, rm, type FileHandle } from "node:fs/promises";
-import { createWriteStream, type Stats } from "node:fs";
+import { mkdir, mkdtemp, open, rename, rm, type FileHandle } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 
 type Options = {
+  env?: NodeJS.ProcessEnv;
   token?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -110,12 +111,8 @@ async function authenticatedRelease(url: string, options: Options): Promise<Resp
 }
 
 const HANDLE_READ_CHUNK_BYTES = 64 * 1024;
-const KEY_LOCK_RETRY_MS = 10;
-const KEY_LOCK_MAX_WAIT_MS = 10_000;
-const STALE_LOCK_AGE_MS = 30_000;
 const FS_ERROR_CODE = {
   ENOENT: "ENOENT",
-  EEXIST: "EEXIST",
 } as const;
 
 function fsErrorCode(error: unknown): string | undefined {
@@ -189,78 +186,10 @@ async function verifyStreamDigest(
   return new Response(bytes, { status: response.status, headers: response.headers });
 }
 
-async function tryBreakStaleLock(lockPath: string): Promise<void> {
-  try {
-    const info = await lstat(lockPath);
-    if (Date.now() - info.mtimeMs > STALE_LOCK_AGE_MS) {
-      await rm(lockPath, { force: true });
-    }
-  } catch (error) {
-    if (fsErrorCode(error) !== FS_ERROR_CODE.ENOENT) throw error;
-  }
-}
-
-async function withCacheKeyLock<T>(
-  cacheDir: string,
-  key: string,
-  action: () => Promise<T>,
-  sleepFn: (ms: number) => Promise<void> = setTimeout,
-): Promise<T> {
-  await mkdir(cacheDir, { recursive: true });
-  const lockPath = join(cacheDir, `.${key}.lock`);
-  const deadline = Date.now() + KEY_LOCK_MAX_WAIT_MS;
-  for (;;) {
-    try {
-      const lock = await open(lockPath, "wx");
-      await lock.close();
-      break;
-    } catch (error) {
-      if (fsErrorCode(error) !== FS_ERROR_CODE.EEXIST) throw error;
-      await tryBreakStaleLock(lockPath);
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for release cache lock: ${lockPath}`);
-      }
-      await sleepFn(KEY_LOCK_RETRY_MS);
-    }
-  }
-  try {
-    return await action();
-  } finally {
-    await rm(lockPath, { force: true });
-  }
-}
-
-async function evictStaleCacheEntry(
-  cacheDir: string,
-  key: string,
-  path: string,
-  staleStat: Stats,
-  sleepFn?: (ms: number) => Promise<void>,
-): Promise<void> {
-  await withCacheKeyLock(
-    cacheDir,
-    key,
-    async () => {
-      try {
-        const current = await lstat(path);
-        if (current.ino === staleStat.ino && current.dev === staleStat.dev) {
-          await rm(path, { force: true });
-        }
-      } catch (error) {
-        if (fsErrorCode(error) !== FS_ERROR_CODE.ENOENT) throw error;
-      }
-    },
-    sleepFn,
-  );
-}
-
 async function readCachedRelease(
-  cacheDir: string,
-  key: string,
   path: string,
   url: string,
   expectedSha256: string | undefined,
-  sleepFn?: (ms: number) => Promise<void>,
 ): Promise<Response | undefined> {
   let openHandle: FileHandle | undefined;
   try {
@@ -276,10 +205,9 @@ async function readCachedRelease(
       console.error(`GitHub release cache hit: ${url}`);
       return handleResponse(verified);
     }
-    const staleStat = await openHandle.stat();
     await openHandle.close();
     openHandle = undefined;
-    await evictStaleCacheEntry(cacheDir, key, path, staleStat, sleepFn);
+    // Leave path intact rather than unlinking so a concurrent verified rename is never deleted.
     console.error(`GitHub release cache digest mismatch; refreshing: ${url}`);
     return undefined;
   } catch (error) {
@@ -290,7 +218,6 @@ async function readCachedRelease(
 
 async function stageAndPublishRelease(
   cacheDir: string,
-  key: string,
   path: string,
   url: string,
   response: Response,
@@ -311,7 +238,7 @@ async function stageAndPublishRelease(
         );
       }
     }
-    await withCacheKeyLock(cacheDir, key, () => rename(stagedAsset, path), selected.sleep);
+    await rename(stagedAsset, path);
     const verified = handle;
     handle = undefined;
     console.error(
@@ -325,9 +252,10 @@ async function stageAndPublishRelease(
 }
 
 export async function releaseDownload(url: string, options: Options = {}): Promise<Response> {
+  const env = options.env ?? process.env;
   const selected = {
-    token: process.env.GITHUB_ACTIONS === "true" ? process.env.GITHUB_TOKEN : undefined,
-    cache: process.env.CI_RELEASE_CACHE,
+    token: env.GITHUB_ACTIONS === "true" ? env.GITHUB_TOKEN : undefined,
+    cache: env.CI_RELEASE_CACHE,
     ...options,
     signal: options.signal ?? AbortSignal.timeout(options.timeoutMs ?? 180_000),
   };
@@ -338,12 +266,9 @@ export async function releaseDownload(url: string, options: Options = {}): Promi
   }
   const key = releaseCacheKey(url);
   const path = selected.cache ? join(selected.cache, key) : undefined;
-  const cached =
-    selected.cache && path
-      ? await readCachedRelease(selected.cache, key, path, url, selected.expectedSha256, selected.sleep)
-      : undefined;
+  const cached = path ? await readCachedRelease(path, url, selected.expectedSha256) : undefined;
   if (cached) return cached;
-  if (process.env.GITHUB_ACTIONS === "true" && !selected.token)
+  if (env.GITHUB_ACTIONS === "true" && !selected.token)
     throw new Error("CI GitHub release downloads require GITHUB_TOKEN");
   const response = await authenticatedRelease(url, selected);
   if (!response.ok) return response;
@@ -352,7 +277,7 @@ export async function releaseDownload(url: string, options: Options = {}): Promi
       ? verifyStreamDigest(response, selected.expectedSha256, url)
       : response;
   }
-  return stageAndPublishRelease(selected.cache, key, path, url, response, selected);
+  return stageAndPublishRelease(selected.cache, path, url, response, selected);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
