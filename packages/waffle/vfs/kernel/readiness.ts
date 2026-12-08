@@ -134,64 +134,6 @@ function waitForPredicate<T>(
   });
 }
 
-/**
- * Lost-wake-safe, reentry-safe level-triggered readiness notifier (Spec §14 K8/K9).
- * Nested `notify()` calls triggered by a listener's predicate are deferred until the active
- * listener finishes settling so a waiter can never reenter itself and double-consume data.
- */
-export class ReadinessNotifier {
-  private readonly listeners = new Set<() => void>();
-  private notifying = false;
-  private pendingNotify = false;
-
-  notify(): void {
-    if (this.listeners.size === 0) return;
-    if (this.notifying) {
-      this.pendingNotify = true;
-      return;
-    }
-    this.notifying = true;
-    try {
-      do {
-        this.pendingNotify = false;
-        this.dispatchPass();
-      } while (this.pendingNotify && this.listeners.size > 0);
-    } finally {
-      this.notifying = false;
-      this.pendingNotify = false;
-    }
-  }
-
-  private dispatchPass(): void {
-    for (const fn of Array.from(this.listeners)) {
-      if (this.listeners.has(fn)) fn();
-    }
-  }
-
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-
-  /**
-   * Wait until `check()` returns a defined result, aborting with `EINTR` on signal
-   * or returning `undefined` on timeout.
-   */
-  waitUntil<T>(check: () => T | undefined, options?: WaitOptions): Promise<T | undefined> {
-    return waitForPredicate<T | undefined>(
-      (onNotify, addUnsub) => {
-        addUnsub(this.subscribe(onNotify));
-      },
-      check,
-      () => undefined,
-      "Interrupted while waiting",
-      options,
-    );
-  }
-}
-
 function scanPollTargets(targets: readonly PollTarget[]): PollResult[] {
   const ready: PollResult[] = [];
   for (const t of targets) {

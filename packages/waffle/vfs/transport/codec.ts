@@ -343,29 +343,3 @@ export function decodePollResults(res: {
   }
   return out;
 }
-
-export function decodeFdPair(payload: Uint8Array): readonly [number, number] {
-  const v = new DataView(payload.buffer, payload.byteOffset, 8);
-  return [v.getInt32(0, true), v.getInt32(4, true)];
-}
-
-export function encodeSendMsgPayload(data: Uint8Array, fds: readonly number[]): Uint8Array {
-  const header = 4 + fds.length * 4;
-  const payload = new Uint8Array(header + data.byteLength);
-  const v = new DataView(payload.buffer);
-  v.setUint32(0, fds.length, true);
-  for (let i = 0; i < fds.length; i++) v.setInt32(4 + i * 4, fds[i]!, true);
-  payload.set(data, header);
-  return payload;
-}
-
-export function decodeRecvMsgPayload(payload: Uint8Array): {
-  readonly data: Uint8Array;
-  readonly fds: readonly number[];
-} {
-  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const fdCount = v.getUint32(0, true);
-  const fds: number[] = [];
-  for (let i = 0; i < fdCount; i++) fds.push(v.getInt32(4 + i * 4, true));
-  return { data: payload.slice(4 + fdCount * 4), fds };
-}

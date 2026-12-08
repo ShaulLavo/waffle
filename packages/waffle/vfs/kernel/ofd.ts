@@ -81,28 +81,8 @@ const STATUS_FLAG_RDONLY = 0x0;
 const STATUS_FLAG_WRONLY = 0x1;
 const STATUS_FLAG_RDWR = 0x2;
 
-/** Structural interface implemented by canonical AF_UNIX socket resources (avoids cycles). */
-export interface KernelSocketResource {
-  readonly socketId: bigint;
-  readonly socketType: "stream" | "dgram";
-  read(
-    into: Uint8Array,
-    options?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
-  ): Promise<number>;
-  write(
-    bytes: Uint8Array,
-    options?: { readonly nonBlock?: boolean; readonly signal?: AbortSignal },
-  ): Promise<number>;
-  readiness(): number;
-  subscribeReadiness(listener: () => void): () => void;
-  bindOwnerOfd?(ofd: CanonicalOfd): void;
-  collectCycles?(): Promise<void>;
-  close(): Promise<void>;
-}
-
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
-  | { readonly kind: "socket"; readonly socket: KernelSocketResource }
   | {
       readonly kind: "pipe-end";
       readonly endpointId: number;
@@ -208,14 +188,6 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         append: false,
         accessMask: accessMaskForDirection(resource.direction),
       };
-    case "socket":
-      // Kernel-lane-only Unix socket: keep out of direct-plane resolution (I1/I3).
-      return {
-        kind: SlotKind.VFS,
-        endpointId: 0,
-        append: false,
-        accessMask: SLOT_ACCESS_ALL,
-      };
     case "socket-end":
       return {
         kind: SlotKind.SOCKET,
@@ -241,8 +213,8 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
 }
 
 /**
- * Refcounted kernel Open File Description (OFD) shared across `dup`, `fork`, and `SCM_RIGHTS`
- * transfers (Spec §14 K7). Dropping the final reference tears down the underlying resource.
+ * Refcounted kernel Open File Description (OFD) shared across `dup` and `fork` (Spec §14 K7).
+ * Dropping the final reference tears down the underlying resource.
  */
 export class CanonicalOfd {
   readonly id: bigint = nextCanonicalOfdId++;
@@ -252,7 +224,6 @@ export class CanonicalOfd {
   nonBlock: boolean;
 
   private refs = 1;
-  private inflightRefs = 0;
   private ioPins = 0;
   private dropped = false;
   private resourceClosed = false;
@@ -270,9 +241,6 @@ export class CanonicalOfd {
     this.pinRegistry = options?.pinRegistry;
     this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
-    if (resource.kind === "socket") {
-      resource.socket.bindOwnerOfd?.(this);
-    }
   }
 
   /** Attach default pin registry and close/drop callbacks when installed into a context table. */
@@ -314,27 +282,14 @@ export class CanonicalOfd {
     return this.refs;
   }
 
-  get inflightRefCount(): number {
-    return this.inflightRefs;
-  }
-
   get isClosed(): boolean {
     return this.dropped;
   }
 
-  /** Retain an ownership reference (FD slot or queued `SCM_RIGHTS` transfer). */
+  /** Retain an ownership reference (FD slot or fork/spawn clone). */
   retain(): void {
     if (this.dropped) throw new VfsErrnoError(Errno.EBADF, "Cannot retain dropped OFD");
     this.refs++;
-  }
-
-  /** Track references held inside unread `SCM_RIGHTS` socket queues for cycle collection. */
-  markInflight(): void {
-    this.inflightRefs++;
-  }
-
-  unmarkInflight(): void {
-    if (this.inflightRefs > 0) this.inflightRefs--;
   }
 
   /** Pin an in-flight syscall without blocking stream/listener close wakeups on last FD drop. */
@@ -358,26 +313,11 @@ export class CanonicalOfd {
     await this.closeResource();
   }
 
-  async drop(options?: { readonly skipCycleGc?: boolean }): Promise<void> {
+  async drop(): Promise<void> {
     if (this.dropped) return;
     this.refs--;
-    if (this.refs > 0) {
-      if (
-        !options?.skipCycleGc &&
-        this.resource.kind === "socket" &&
-        this.inflightRefs > 0 &&
-        this.refs === this.inflightRefs
-      ) {
-        await this.resource.socket.collectCycles?.();
-      }
-      return;
-    }
+    if (this.refs > 0) return;
     this.dropped = true;
-    // Blocking stream/listener endpoints must close immediately on last FD drop to wake parked waits.
-    if (this.resource.kind === "socket") {
-      await this.closeResource();
-      return;
-    }
     if (this.resource.kind === "vfs") {
       if (this.ioPins === 0) {
         await this.closeResource();
@@ -420,24 +360,16 @@ export class CanonicalOfd {
     this.resourceClosed = true;
     if (this.resource.kind === "vfs") {
       await this.resource.file.close({ skipPosixRelease: true }).catch(() => {});
-      return;
-    }
-    if (this.resource.kind === "socket") {
-      await this.resource.socket.close().catch(() => {});
     }
   }
 
   readiness(): number {
     if (this.dropped) return PollEvent.POLLNVAL;
     if (this.resource.kind === "vfs") return PollEvent.POLLIN | PollEvent.POLLOUT;
-    if (this.resource.kind === "socket") return this.resource.socket.readiness();
     return PollEvent.POLLIN;
   }
 
-  subscribeReadiness(listener: () => void): () => void {
-    if (this.dropped) return () => {};
-    if (this.resource.kind === "vfs") return () => {};
-    if (this.resource.kind === "socket") return this.resource.socket.subscribeReadiness(listener);
+  subscribeReadiness(_listener: () => void): () => void {
     return () => {};
   }
 }
@@ -452,12 +384,6 @@ export interface ProcessFdEntry {
   readonly ofd: CanonicalOfd;
   cloexec: boolean;
   rights: bigint;
-}
-
-/** Retained descriptor transferred across `SCM_RIGHTS` preserving monotonic rights attenuation. */
-export interface AncillaryDescriptor {
-  readonly ofd: CanonicalOfd;
-  readonly rights: bigint;
 }
 
 /** Pre-reserved FD slot that commits atomically without stranding accepted resources on EMFILE. */
@@ -766,25 +692,6 @@ export class ProcessFdTable {
     }
   }
 
-  /** Atomically reserve two free descriptor slots, throwing `EMFILE` when fewer than 2 exist. */
-  reservePair(): readonly [FdSlotReservation, FdSlotReservation] {
-    if (this.entries.size + this.reserved.size + 2 > this.maxFds) {
-      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
-    }
-    const slotA = this.reserveSlot(0);
-    if (slotA.fd + 1 >= this.maxFds) {
-      slotA.release();
-      throw new VfsErrnoError(Errno.EMFILE, "Insufficient descriptor slots for pair");
-    }
-    try {
-      const slotB = this.reserveSlot(slotA.fd + 1);
-      return [slotA, slotB];
-    } catch (err) {
-      slotA.release();
-      throw err;
-    }
-  }
-
   /** Install at an exact fd number (used for stdio 0/1/2 or dup2/dup3). */
   async installAt(
     targetFd: number,
@@ -931,54 +838,6 @@ export class ProcessFdTable {
       ofd.resource.file.setAppend((flags & STATUS_FLAG_APPEND) !== 0);
     }
     ofd.syncBoundSlotTables();
-  }
-
-  /** Retain OFDs and their attenuated rights for `SCM_RIGHTS` sendmsg before enqueueing. */
-  exportAncillary(fds: readonly number[]): AncillaryDescriptor[] {
-    const out: AncillaryDescriptor[] = [];
-    for (const fd of fds) {
-      const entry = this.require(fd);
-      out.push({ ofd: entry.ofd, rights: entry.rights });
-    }
-    for (const item of out) item.ofd.retain();
-    return out;
-  }
-
-  /**
-   * Atomically reserve slots and install received `SCM_RIGHTS` OFDs preserving shared OFD
-   * identity and attenuated rights. Zero awaits occur while mutating the table; on EMFILE,
-   * every received OFD is dropped cleanly.
-   */
-  async importAncillary(
-    items: readonly AncillaryDescriptor[],
-    options?: { readonly cloexec?: boolean },
-  ): Promise<number[]> {
-    const slots: FdSlotReservation[] = [];
-    try {
-      let nextMin = 0;
-      for (let i = 0; i < items.length; i++) {
-        const slot = this.reserveSlot(nextMin);
-        slots.push(slot);
-        nextMin = slot.fd + 1;
-      }
-    } catch (err) {
-      for (const slot of slots) slot.release();
-      for (const item of items) await item.ofd.drop().catch(() => {});
-      throw err;
-    }
-    const cloexec = Boolean(options?.cloexec);
-    const installed: number[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i]!;
-      installed.push(
-        slots[i]!.commit(item.ofd, {
-          cloexec,
-          rights: item.rights,
-          retain: false,
-        }),
-      );
-    }
-    return installed;
   }
 
   /**

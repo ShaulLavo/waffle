@@ -8,7 +8,6 @@ import {
   NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
   ReplyFlagBit,
-  SockFlagBit,
   WORD_NAMESPACE_EPOCH,
 } from "./lane-layout.js";
 
@@ -200,18 +199,6 @@ export function decodeFcntlGetLockReply(reply: {
     start: v.getBigInt64(8, true),
     length: v.getBigInt64(16, true),
   };
-}
-
-export function encodeSockFlags(options?: {
-  readonly type?: "stream" | "dgram";
-  readonly cloexec?: boolean;
-  readonly nonBlock?: boolean;
-}): number {
-  return (
-    (options?.type === "dgram" ? SockFlagBit.DGRAM : 0) |
-    (options?.cloexec ? SockFlagBit.CLOEXEC : 0) |
-    (options?.nonBlock ? SockFlagBit.NONBLOCK : 0)
-  );
 }
 
 /** Epoch- and credential-scoped guest-local LRU stat/ENOENT cache for `VfsGuestClient`. */

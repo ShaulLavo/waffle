@@ -24,7 +24,6 @@ import {
   type LastRefDrop,
 } from "./ofd.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
-import { UnixSocketRegistry } from "./unix-socket.js";
 import {
   applyGuestCloseFrom,
   applyGuestDup2,
@@ -217,11 +216,8 @@ function adjustCount(counts: Map<number, number>, key: number, delta: number): v
  * - multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, and `caller`
  * - signal delivery cancels parked lanes (`EINTR`); `exitProcess` retires incarnation lanes, releases POSIX locks, `cwdRef`, and FDs
  * - `forkProcess` atomically snapshots shared OFDs and `cwdRef` synchronously; `execProcess` applies `FD_CLOEXEC`
- * - shared `UnixSocketRegistry` for `AF_UNIX` bind/connect/`SCM_RIGHTS` with cycle collection
  */
 export class KernelProcessTable {
-  readonly sockets = new UnixSocketRegistry();
-
   private readonly processes = new Map<number, KernelProcessState>();
   private readonly contextsByKey = new Map<bigint, KernelProcessState>();
   /**

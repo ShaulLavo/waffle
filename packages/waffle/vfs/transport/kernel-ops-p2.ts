@@ -4,12 +4,7 @@ import {
   CanonicalOfd,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
-  FD_RIGHT_READ,
-  FD_RIGHT_SOCK,
-  FD_RIGHT_WRITE,
   PollEvent,
-  SCM_MAX_FD,
-  UnixSocketEndpoint,
   pollDescriptors,
   type KernelProcessTable,
   type PollTarget,
@@ -20,7 +15,6 @@ import {
   FcntlLockCmd,
   LANE_PAYLOAD_BYTES,
   OpenFlagBit,
-  SockFlagBit,
   VfsOpcode,
   type LaneView,
 } from "./lane-layout.js";
@@ -49,14 +43,7 @@ export interface Phase2DispatchHost {
 const LOCK_TYPE_BY_CODE = ["unlock", "shared", "exclusive"] as const;
 const LOCK_WHENCE_BY_CODE = ["set", "current", "end"] as const;
 
-function requireSocketOfd(ofd: CanonicalOfd): UnixSocketEndpoint {
-  if (ofd.resource.kind !== "socket" || !(ofd.resource.socket instanceof UnixSocketEndpoint)) {
-    throw new VfsErrnoError(Errno.ENOTSOCK, "Descriptor is not a Unix domain socket");
-  }
-  return ofd.resource.socket;
-}
-
-/** Dispatch Phase 2 canonical opcodes (`dup2`, `fcntl`, `chdir`/`getcwd`, `poll`, `AF_UNIX`). */
+/** Dispatch Phase 2 canonical opcodes (`dup2`, `fcntl`, `chdir`/`getcwd`, `umask`, `poll`). */
 export async function dispatchPhase2Op(
   host: Phase2DispatchHost,
   pid: number,
@@ -87,33 +74,6 @@ export async function dispatchPhase2Op(
       return true;
     case VfsOpcode.POLL:
       await handlePoll(host, pid, req, signal);
-      return true;
-    case VfsOpcode.SOCK_CREATE:
-      handleSockCreate(host, pid, req);
-      return true;
-    case VfsOpcode.SOCK_PAIR:
-      handleSockPair(host, pid, req);
-      return true;
-    case VfsOpcode.SOCK_BIND:
-      await handleSockPathOp(host, pid, req, "bind", signal);
-      return true;
-    case VfsOpcode.SOCK_LISTEN:
-      handleSockListen(host, pid, req);
-      return true;
-    case VfsOpcode.SOCK_ACCEPT:
-      await handleSockAccept(host, pid, req, signal);
-      return true;
-    case VfsOpcode.SOCK_CONNECT:
-      await handleSockPathOp(host, pid, req, "connect", signal);
-      return true;
-    case VfsOpcode.SOCK_SEND:
-      await handleSockSend(host, pid, req, signal);
-      return true;
-    case VfsOpcode.SOCK_RECV:
-      await handleSockRecv(host, pid, req, signal);
-      return true;
-    case VfsOpcode.SOCK_SHUTDOWN:
-      await handleSockShutdown(host, pid, req);
       return true;
     default:
       return false;
@@ -358,231 +318,6 @@ async function handlePoll(
       await ofd.unpinIo();
     }
   }
-}
-
-function handleSockCreate(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
-  const type = (req.flags & SockFlagBit.DGRAM) !== 0 ? "dgram" : "stream";
-  const cloexec = (req.flags & SockFlagBit.CLOEXEC) !== 0;
-  const nonBlock = (req.flags & SockFlagBit.NONBLOCK) !== 0;
-  // Reserve the FD slot BEFORE registering the socket so EMFILE never leaks a registry entry!
-  const slot = proc.fds.reserveSlot(0);
-  try {
-    const sock = host.processTable.sockets.createSocket(type);
-    const ofd = new CanonicalOfd(
-      { kind: "socket", socket: sock },
-      { label: `socket:[${sock.socketId}]`, nonBlock },
-    );
-    const fd = slot.commit(ofd, { cloexec });
-    host.finishOk(BigInt(fd), 0);
-  } catch (err) {
-    slot.release();
-    throw err;
-  }
-}
-
-function handleSockPair(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
-  const type = (req.flags & SockFlagBit.DGRAM) !== 0 ? "dgram" : "stream";
-  const cloexec = (req.flags & SockFlagBit.CLOEXEC) !== 0;
-  const nonBlock = (req.flags & SockFlagBit.NONBLOCK) !== 0;
-  const [slotA, slotB] = proc.fds.reservePair();
-  try {
-    const [a, b] = host.processTable.sockets.createSocketPair(type);
-    const ofdA = new CanonicalOfd(
-      { kind: "socket", socket: a },
-      { label: `socket:[${a.socketId}]`, nonBlock },
-    );
-    const ofdB = new CanonicalOfd(
-      { kind: "socket", socket: b },
-      { label: `socket:[${b.socketId}]`, nonBlock },
-    );
-    const fdA = slotA.commit(ofdA, { cloexec });
-    const fdB = slotB.commit(ofdB, { cloexec });
-    const dst = host.getPayloadView();
-    const view = new DataView(dst.buffer, dst.byteOffset, 8);
-    view.setInt32(0, fdA, true);
-    view.setInt32(4, fdB, true);
-    host.finishOk(0n, 8);
-  } catch (err) {
-    slotA.release();
-    slotB.release();
-    throw err;
-  }
-}
-
-async function handleSockPathOp(
-  host: Phase2DispatchHost,
-  pid: number,
-  req: Phase2OpRequest,
-  op: "bind" | "connect",
-  signal: AbortSignal,
-): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK);
-  const sock = requireSocketOfd(entry.ofd);
-  entry.ofd.pinIo();
-  try {
-    await host.processTable.withCwdRef(pid, async (cwd) => {
-      if (op === "bind") {
-        await sock.bind(host.engine, req.caller, req.payload, cwd);
-      } else {
-        await sock.connect(host.engine, req.caller, req.payload, {
-          nonBlock: entry.ofd.nonBlock,
-          signal,
-          ...(cwd ? { cwd } : {}),
-        });
-      }
-    });
-    host.finishOk(0n, 0);
-  } finally {
-    await entry.ofd.unpinIo();
-  }
-}
-
-function handleSockListen(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK);
-  const sock = requireSocketOfd(entry.ofd);
-  sock.listen(Number(req.arg1));
-  host.finishOk(0n, 0);
-}
-
-async function handleSockAccept(
-  host: Phase2DispatchHost,
-  pid: number,
-  req: Phase2OpRequest,
-  signal: AbortSignal,
-): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK);
-  const sock = requireSocketOfd(entry.ofd);
-  const cloexec = (req.flags & SockFlagBit.CLOEXEC) !== 0;
-  const nonBlock = (req.flags & SockFlagBit.NONBLOCK) !== 0;
-  entry.ofd.pinIo();
-  try {
-    const { socket: accepted, slot } = await sock.accept({
-      nonBlock: entry.ofd.nonBlock,
-      signal,
-      reserveSlot: () => {
-        if (!host.canAdmit() || !proc.alive) {
-          throw new VfsErrnoError(Errno.EINTR, "Lane or process retired during accept");
-        }
-        return proc.fds.reserveSlot(0);
-      },
-    });
-    if (!slot || !host.canAdmit() || !proc.alive) {
-      slot?.release();
-      await accepted.close();
-      return;
-    }
-    const ofd = new CanonicalOfd(
-      { kind: "socket", socket: accepted },
-      { label: `socket:[${accepted.socketId}]`, nonBlock },
-    );
-    const newFd = slot.commit(ofd, { cloexec });
-    host.finishOk(BigInt(newFd), 0);
-  } finally {
-    await entry.ofd.unpinIo();
-  }
-}
-
-/**
- * Payload wire layout for `SOCK_SEND`:
- * `[fdCount: u32][fd0: i32 ... fdN: i32][data bytes...]`
- */
-async function handleSockSend(
-  host: Phase2DispatchHost,
-  pid: number,
-  req: Phase2OpRequest,
-  signal: AbortSignal,
-): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK | FD_RIGHT_WRITE);
-  const sock = requireSocketOfd(entry.ofd);
-  if (req.payload.byteLength < 4) throw new VfsErrnoError(Errno.EINVAL, "Truncated SOCK_SEND");
-  const view = new DataView(req.payload.buffer, req.payload.byteOffset, req.payload.byteLength);
-  const fdCount = view.getUint32(0, true);
-  if (fdCount > SCM_MAX_FD) {
-    throw new VfsErrnoError(Errno.EINVAL, `SCM_RIGHTS exceeds max ${SCM_MAX_FD} FDs`);
-  }
-  const headerBytes = 4 + fdCount * 4;
-  if (headerBytes > req.payload.byteLength) {
-    throw new VfsErrnoError(Errno.EINVAL, "Invalid SCM_RIGHTS FD header");
-  }
-  const fdsToSend: number[] = [];
-  for (let i = 0; i < fdCount; i++) {
-    fdsToSend.push(view.getInt32(4 + i * 4, true));
-  }
-  const data = req.payload.subarray(headerBytes);
-  const nonBlock = entry.ofd.nonBlock || (req.flags & SockFlagBit.NONBLOCK) !== 0;
-  entry.ofd.pinIo();
-  try {
-    const ancillary = proc.fds.exportAncillary(fdsToSend);
-    const sent = await sock.sendMsg(data, ancillary, { nonBlock, signal });
-    host.finishOk(BigInt(sent), 0);
-  } finally {
-    await entry.ofd.unpinIo();
-  }
-}
-
-const SCM_RECV_HEADER_CAP = 4 + SCM_MAX_FD * 4;
-
-/**
- * Payload wire layout for `SOCK_RECV`:
- * `[fdCount: u32][fd0: i32 ... fdN: i32][data bytes...]`
- */
-async function handleSockRecv(
-  host: Phase2DispatchHost,
-  pid: number,
-  req: Phase2OpRequest,
-  signal: AbortSignal,
-): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK | FD_RIGHT_READ);
-  const sock = requireSocketOfd(entry.ofd);
-  const requested = Number(req.arg1);
-  if (!Number.isSafeInteger(requested) || requested < 0) {
-    throw new VfsErrnoError(Errno.EINVAL, "Invalid socket recv byte count");
-  }
-  const maxBytes = Math.min(requested, LANE_PAYLOAD_BYTES - SCM_RECV_HEADER_CAP);
-  const nonBlock = entry.ofd.nonBlock || (req.flags & SockFlagBit.NONBLOCK) !== 0;
-  const cmsgCloexec = (req.flags & SockFlagBit.CMSG_CLOEXEC) !== 0;
-  entry.ofd.pinIo();
-  try {
-    const msg = await sock.recvMsg(maxBytes, { nonBlock, signal });
-    if (!host.canAdmit() || !proc.alive) {
-      for (const item of msg.ancillary) await item.ofd.drop();
-      return;
-    }
-    const installedFds =
-      msg.ancillary.length > 0
-        ? await proc.fds.importAncillary(msg.ancillary, { cloexec: cmsgCloexec })
-        : [];
-    const headerBytes = 4 + installedFds.length * 4;
-    const dst = host.getPayloadView();
-    const view = new DataView(dst.buffer, dst.byteOffset, headerBytes);
-    view.setUint32(0, installedFds.length, true);
-    for (let i = 0; i < installedFds.length; i++) {
-      view.setInt32(4 + i * 4, installedFds[i]!, true);
-    }
-    dst.set(msg.data, headerBytes);
-    host.finishOk(BigInt(msg.data.byteLength), headerBytes + msg.data.byteLength);
-  } finally {
-    await entry.ofd.unpinIo();
-  }
-}
-
-async function handleSockShutdown(
-  host: Phase2DispatchHost,
-  pid: number,
-  req: Phase2OpRequest,
-): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_SOCK);
-  const sock = requireSocketOfd(entry.ofd);
-  await sock.shutdown(Number(req.arg1));
-  host.finishOk(0n, 0);
 }
 
 export function createPhase2HostAdapter(

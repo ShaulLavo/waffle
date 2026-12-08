@@ -841,7 +841,7 @@ export class VfsKernelDispatcher {
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_STAT);
     if (entry.ofd.resource.kind !== "vfs") {
-      const kind: PathStat["kind"] = entry.ofd.resource.kind === "socket" ? "socket" : "fifo";
+      const kind: PathStat["kind"] = entry.ofd.resource.kind === "socket-end" ? "socket" : "fifo";
       const mode = 0o600;
       const now = BigInt(Date.now()) * 1_000_000n;
       const synth: PathStat = {
@@ -898,8 +898,7 @@ export class VfsKernelDispatcher {
 
   /**
    * Multi-frame regular read / pread holding one OFD cursor lock and one captured revision
-   * across all frames (no interleaved offsets or torn revisions across lanes), plus unified
-   * pipe, PTY, and Unix socket reads with OFD retention across concurrent close(fd).
+   * across all frames (no interleaved offsets or torn revisions across lanes).
    */
   private async handleRead(
     state: AttachedLaneState,
@@ -921,7 +920,10 @@ export class VfsKernelDispatcher {
     ofd.pinIo();
     try {
       if (ofd.resource.kind !== "vfs") {
-        await this.readStreamOfd(state, req, ofd, totalRequested, signal);
+        if (req.opcode === VfsOpcode.PREAD) {
+          throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
+        }
+        if (this.canAdmit(state)) this.finishOk(state, 0n, 0);
         return;
       }
 
@@ -976,25 +978,6 @@ export class VfsKernelDispatcher {
     } finally {
       await ofd.unpinIo();
     }
-  }
-
-  private async readStreamOfd(
-    state: AttachedLaneState,
-    req: RequestSnapshot,
-    ofd: CanonicalOfd,
-    totalRequested: number,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const buf = new Uint8Array(Math.min(totalRequested, LANE_PAYLOAD_BYTES));
-    if (req.opcode === VfsOpcode.PREAD) {
-      throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
-    }
-    const ioOpts = { nonBlock: ofd.nonBlock, signal };
-    let n = 0;
-    if (ofd.resource.kind === "socket") n = await ofd.resource.socket.read(buf, ioOpts);
-    if (!this.canAdmit(state)) return;
-    if (n > 0) state.view.payload.set(buf.subarray(0, n), 0);
-    this.finishOk(state, BigInt(n), n);
   }
 
   private createWriteFramePuller(
@@ -1068,33 +1051,16 @@ export class VfsKernelDispatcher {
     ofd.pinIo();
     try {
       if (ofd.resource.kind !== "vfs") {
-        await this.writeStreamOfd(state, req, ofd, totalExpected, signal);
+        if (req.opcode === VfsOpcode.PWRITE) {
+          throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
+        }
+        if (this.canAdmit(state)) this.finishOk(state, 0n, 0);
         return;
       }
       await this.writeVfsOfd(state, req, ofd.resource.file, ofd.nonBlock, totalExpected, signal);
     } finally {
       await ofd.unpinIo();
     }
-  }
-
-  private async writeStreamOfd(
-    state: AttachedLaneState,
-    req: RequestSnapshot,
-    ofd: CanonicalOfd,
-    totalExpected: number,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const len = Math.min(totalExpected, req.frameLen, LANE_PAYLOAD_BYTES);
-    const bytes = state.view.payload.slice(0, len);
-    if (req.opcode === VfsOpcode.PWRITE) {
-      throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
-    }
-    const ioOpts = { nonBlock: ofd.nonBlock, signal };
-    let written = 0;
-    if (ofd.resource.kind === "socket") {
-      written = await ofd.resource.socket.write(bytes, ioOpts);
-    }
-    if (this.canAdmit(state)) this.finishOk(state, BigInt(written), 0);
   }
 
   private async writeVfsOfd(
