@@ -1,7 +1,7 @@
 # Shared libc follow-ups
 
 Status: Idea. Follows the shared libc gaining file modes, umask, identity and
-`mkstemp` (`packages/waffle/patches/wasi-libc/posix-modes.patch`).
+`mkstemp` in `ShaulLavo/wasi-libc`.
 
 ## Name the shared startup object for what it does
 

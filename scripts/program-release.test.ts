@@ -617,6 +617,9 @@ describe("refusals", () => {
     };
     await expect(buildRelease(options)).rejects.toThrow(/uncommitted changes/);
     git(root, ["checkout", "--", "packages/sed/README.md"]);
+    writeFileSync(resolve(root, "packages/waffle/scripts/wasi-libc.json"), "{}\n");
+    await expect(buildRelease(options)).rejects.toThrow(/uncommitted changes/);
+    git(root, ["checkout", "--", "packages/waffle/scripts/wasi-libc.json"]);
     const wrong = { ...options, runtime: { ...options.runtime, sha256: "0".repeat(64) } };
     await expect(buildRelease(wrong)).rejects.toThrow(/Runtime asset hash differs/);
   }, 60_000);

@@ -638,7 +638,7 @@ describe("content-addressed corresponding source archive", () => {
 
     const archivePath = resolve(outDir, receipt.filename);
     const extracted = resolve(scratch, "sed-offline-extracted");
-    const { repoRoot, manifest } = prepareExtractedOfflineBuild(
+    const { repoRoot, wasiLibcArchive, manifest } = prepareExtractedOfflineBuild(
       archivePath,
       "@waffle-os/sed",
       receipt,
@@ -646,6 +646,7 @@ describe("content-addressed corresponding source archive", () => {
       extracted,
       { repoRoot: repository, sourceDirectory: "packages/sed" },
     );
+    expect(wasiLibcArchive).toBeDefined();
     const inputPaths = new Set(manifest.buildInputs.map((item) => item.path));
     expect(inputPaths.has("tools/program-locales/prepare.ts")).toBe(true);
     expect(inputPaths.has("tools/program-locales/rustc-wrapper.ts")).toBe(true);
@@ -696,7 +697,14 @@ describe("content-addressed corresponding source archive", () => {
     // Prove offline Cargo graph + locale preparation succeed from extracted inputs with an empty CARGO_HOME.
     const emptyCargoHome = resolve(scratch, "empty-cargo-home");
     mkdirSync(emptyCargoHome, { recursive: true });
-    const offlineEnv = { ...process.env, CARGO_HOME: emptyCargoHome };
+    const offlineEnv = {
+      ...process.env,
+      CARGO_HOME: emptyCargoHome,
+      WAFFLE_WASI_LIBC_ARCHIVE: wasiLibcArchive!,
+      CI_RELEASE_CACHE: "",
+      GITHUB_ACTIONS: "true",
+      GITHUB_TOKEN: "",
+    };
     const metadataRaw = execFileSync(
       "cargo",
       [
@@ -817,7 +825,7 @@ describe("content-addressed corresponding source archive", () => {
 
     const archivePath = resolve(outDir, receipt.filename);
     const extracted = resolve(scratch, "coreutils-offline-extracted");
-    const { repoRoot, manifest } = prepareExtractedOfflineBuild(
+    const { repoRoot, wasiLibcArchive, manifest } = prepareExtractedOfflineBuild(
       archivePath,
       "@waffle-os/coreutils",
       receipt,
@@ -825,6 +833,7 @@ describe("content-addressed corresponding source archive", () => {
       extracted,
       { repoRoot: repository, sourceDirectory: "packages/coreutils" },
     );
+    expect(wasiLibcArchive).toBeDefined();
     const inputPaths = new Set(manifest.buildInputs.map((item) => item.path));
     expect(inputPaths.has("Cargo.toml")).toBe(true);
     expect(inputPaths.has("packages/findutils/Cargo.toml")).toBe(true);
@@ -936,7 +945,14 @@ describe("content-addressed corresponding source archive", () => {
     // Prove offline root-workspace Cargo metadata succeeds with an empty CARGO_HOME.
     const emptyCargoHome = resolve(scratch, "coreutils-empty-cargo");
     mkdirSync(emptyCargoHome, { recursive: true });
-    const offlineEnv = { ...process.env, CARGO_HOME: emptyCargoHome };
+    const offlineEnv = {
+      ...process.env,
+      CARGO_HOME: emptyCargoHome,
+      WAFFLE_WASI_LIBC_ARCHIVE: wasiLibcArchive!,
+      CI_RELEASE_CACHE: "",
+      GITHUB_ACTIONS: "true",
+      GITHUB_TOKEN: "",
+    };
     const metadataRaw = execFileSync(
       "cargo",
       [
@@ -1023,7 +1039,7 @@ describe("content-addressed corresponding source archive", () => {
 
     const archivePath = resolve(outDir, receipt.filename);
     const extracted = resolve(scratch, "diffutils-offline-extracted");
-    const { repoRoot, upstreamRoot, manifest } = prepareExtractedOfflineBuild(
+    const { repoRoot, upstreamRoot, wasiLibcArchive, manifest } = prepareExtractedOfflineBuild(
       archivePath,
       "@waffle-os/diffutils",
       receipt,
@@ -1031,6 +1047,16 @@ describe("content-addressed corresponding source archive", () => {
       extracted,
       { repoRoot: repository, sourceDirectory: "packages/diffutils" },
     );
+    expect(wasiLibcArchive).toBeDefined();
+    const publishedSysroot = readDeterministicTarGzEntries(
+      readFileSync(wasiLibcArchive!),
+      "published-wasi-libc-sysroot",
+    );
+    expect(publishedSysroot.files.size).toBeGreaterThan(100);
+    expect(publishedSysroot.directories.size).toBeGreaterThan(0);
+    for (const dirPath of publishedSysroot.directories) {
+      expect(dirPath === "sysroot" || dirPath.startsWith("sysroot/")).toBe(true);
+    }
     expect(manifest.upstreamPayloads.some((p) => p.path === "upstream/diffutils-3.12.tar.xz")).toBe(
       true,
     );
@@ -1088,6 +1114,10 @@ describe("content-addressed corresponding source archive", () => {
         env: {
           ...process.env,
           WAFFLE_UPSTREAM_ARCHIVE: resolve(upstreamRoot, "diffutils-3.12.tar.xz"),
+          WAFFLE_WASI_LIBC_ARCHIVE: wasiLibcArchive!,
+          CI_RELEASE_CACHE: "",
+          GITHUB_ACTIONS: "true",
+          GITHUB_TOKEN: "",
         },
         stdio: "inherit",
         timeout: 300_000,
@@ -1197,7 +1227,7 @@ describe("content-addressed corresponding source archive", () => {
 
     const archivePath = resolve(outDir, receipt.filename);
     const extracted = resolve(scratch, "coreutils-checksums-extracted");
-    const { repoRoot, manifest } = prepareExtractedOfflineBuild(
+    const { repoRoot, wasiLibcArchive, manifest } = prepareExtractedOfflineBuild(
       archivePath,
       "@waffle-os/coreutils",
       receipt,
@@ -1205,6 +1235,7 @@ describe("content-addressed corresponding source archive", () => {
       extracted,
       { repoRoot: cloneRoot, sourceDirectory: "packages/coreutils" },
     );
+    expect(wasiLibcArchive).toBeDefined();
     expect(
       manifest.preparedArchives?.some(
         (item) => item.path === "prepared/packages/coreutils/.sources/checksums.tar.gz",
@@ -1367,7 +1398,14 @@ describe("content-addressed corresponding source archive", () => {
     // Offline verification with empty CARGO_HOME: sealed checksum source + cargo metadata + locale prep.
     const emptyCargoHome = resolve(scratch, "coreutils-checksums-empty-cargo");
     mkdirSync(emptyCargoHome, { recursive: true });
-    const offlineEnv = { ...process.env, CARGO_HOME: emptyCargoHome };
+    const offlineEnv = {
+      ...process.env,
+      CARGO_HOME: emptyCargoHome,
+      WAFFLE_WASI_LIBC_ARCHIVE: wasiLibcArchive!,
+      CI_RELEASE_CACHE: "",
+      GITHUB_ACTIONS: "true",
+      GITHUB_TOKEN: "",
+    };
     execFileSync(
       "cargo",
       [
@@ -1523,7 +1561,7 @@ describe("content-addressed corresponding source archive", () => {
 
     const archivePath = resolve(outDir, receipt.filename);
     const extracted = resolve(scratch, "ripgrep-offline-extracted");
-    const { repoRoot, upstreamRoot, manifest } = prepareExtractedOfflineBuild(
+    const { repoRoot, upstreamRoot, wasiLibcArchive, manifest } = prepareExtractedOfflineBuild(
       archivePath,
       "@waffle-os/ripgrep",
       receipt,
@@ -1531,6 +1569,7 @@ describe("content-addressed corresponding source archive", () => {
       extracted,
       { repoRoot: cloneRoot, sourceDirectory: "packages/ripgrep" },
     );
+    expect(wasiLibcArchive).toBeDefined();
     const preparedLockPath = "prepared/packages/ripgrep/.sources/ripgrep/Cargo.lock";
     expect(manifest.preparedFiles?.some((f) => f.path === preparedLockPath)).toBe(true);
     expect(manifest.lockedDependencies.cargoLocks.some((f) => f.path === preparedLockPath)).toBe(
@@ -1631,6 +1670,10 @@ describe("content-addressed corresponding source archive", () => {
       ...process.env,
       CARGO_HOME: emptyCargoHome,
       WAFFLE_UPSTREAM_ARCHIVE: resolve(upstreamRoot, "ripgrep-6892bc2b7efe.tar.gz"),
+      WAFFLE_WASI_LIBC_ARCHIVE: wasiLibcArchive!,
+      CI_RELEASE_CACHE: "",
+      GITHUB_ACTIONS: "true",
+      GITHUB_TOKEN: "",
     };
     execFileSync(
       "node",

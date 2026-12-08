@@ -47,6 +47,7 @@ writeFileSync(resolve(waffle, "scripts/wasi-libc.json"), pinJson);
 const outputs = ${JSON.stringify(wasiSysrootOutputs)};
 const builderLines = ['set -eu'].concat(
   outputs.map((rel) => 'mkdir -p "$(dirname "$1/' + rel + '")" && printf ' + (rel.endsWith('/libc.a') ? 'fixture' : 'ok') + ' > "$1/' + rel + '"'),
+  ['mkdir -p "$1/share/wasm32-wasip1" && printf ' + JSON.stringify(outputs.join("\\n") + "\\n") + ' > "$1/share/wasm32-wasip1/sysroot-outputs.txt"'],
 );
 writeFileSync(resolve(waffle, "scripts/build-wasi-libc.sh"), builderLines.join("\\n") + "\\n");
 const recipe: WasiBuildRecipe = {

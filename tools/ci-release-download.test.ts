@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { releaseCacheInventory } from "./ci-release-cache.ts";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -165,6 +165,56 @@ test("expectedSha256 rejects bad downloads before caching and repairs corrupt ca
     });
     expect(await repaired.text()).toBe(good);
     expect(calls).toBe(2);
+    expect(await readFile(cachePath, "utf8")).toBe(good);
+  });
+});
+
+test("verified cache hit serves the verified handle even if the cache path is replaced or removed", async () => {
+  const verified = "verified-original-payload";
+  const verifiedSha = createHash("sha256").update(verified).digest("hex");
+  await scratch(async (cache) => {
+    const cachePath = join(cache, releaseCacheKey(url));
+    await writeFile(cachePath, verified);
+
+    const response = await releaseDownload(url, {
+      cache,
+      expectedSha256: verifiedSha,
+      fetch: async () => {
+        throw new Error("should not fetch on verified cache hit");
+      },
+    });
+    // Atomically replace and then unlink the cache path before reading the response stream.
+    const replacement = join(cache, "replacement-after-verify.tmp");
+    await writeFile(replacement, "mutated-after-verify");
+    await rename(replacement, cachePath);
+    await rm(cachePath, { force: true });
+    expect(await response.text()).toBe(verified);
+  });
+});
+
+test("concurrent stale cache eviction does not delete a freshly published valid inode", async () => {
+  const good = "fresh-valid-payload";
+  const goodSha = createHash("sha256").update(good).digest("hex");
+  await scratch(async (cache) => {
+    const cachePath = join(cache, releaseCacheKey(url));
+    await writeFile(cachePath, "corrupt-old-inode");
+    const lockPath = join(cache, `.${releaseCacheKey(url)}.lock`);
+
+    // Hold the key lock briefly while a second writer atomically replaces cachePath with valid bytes.
+    await writeFile(lockPath, "");
+    const staleRefresh = releaseDownload(url, {
+      cache,
+      expectedSha256: goodSha,
+      fetch: async (input) => (input === api ? metadata() : new Response(good)),
+    });
+    await Bun.sleep(25);
+    const replacementTmp = join(cache, "replacement.tmp");
+    await writeFile(replacementTmp, good);
+    await rename(replacementTmp, cachePath);
+    await rm(lockPath, { force: true });
+
+    const response = await staleRefresh;
+    expect(await response.text()).toBe(good);
     expect(await readFile(cachePath, "utf8")).toBe(good);
   });
 });

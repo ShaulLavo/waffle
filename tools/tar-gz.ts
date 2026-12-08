@@ -13,15 +13,23 @@ export interface TarEntry {
 export interface ParsedTarArchive {
   readonly files: Map<string, Buffer>;
   readonly symlinks: Map<string, string>;
+  readonly directories: Set<string>;
 }
 
 const TAR_BLOCK_SIZE = 512;
 const TAR_NAME_LIMIT = 100;
+const TAR_SIZE_START = 124;
+const TAR_SIZE_END = 136;
 const TAR_CHECKSUM_START = 148;
 const TAR_CHECKSUM_END = 156;
 const TAR_TYPEFLAG_OFFSET = 156;
+const TAR_LINKNAME_START = 157;
+const TAR_LINKNAME_END = 257;
+const TAR_PREFIX_START = 345;
+const TAR_PREFIX_END = 500;
 const TAR_EOF_BLOCKS_SIZE = 1024;
 const GZIP_OS_UNIX = 3;
+const OCTAL_PATTERN = /^[0-7]+$/;
 
 const TAR_TYPE = {
   REGULAR: "0",
@@ -233,45 +241,105 @@ function parsePaxHeaders(payload: Buffer): PaxFields {
   return { path, linkpath };
 }
 
+function hasPendingPax(pax: PaxFields): boolean {
+  return pax.path !== undefined || pax.linkpath !== undefined;
+}
+
+function isAllZero(buffer: Uint8Array, start: number, end = buffer.length): boolean {
+  for (let i = start; i < end; i++) {
+    if (buffer[i] !== 0) return false;
+  }
+  return true;
+}
+
+function parseTarEntrySize(header: Buffer, label: string, strictFraming: boolean): number {
+  const sizeText = readTarString(header, TAR_SIZE_START, TAR_SIZE_END).trim();
+  if (strictFraming) {
+    assert.match(sizeText, OCTAL_PATTERN, `${label}: invalid tar entry size`);
+  }
+  const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
+  assert.ok(Number.isSafeInteger(size) && size >= 0, `${label}: invalid tar entry size`);
+  return size;
+}
+
+function verifyStrictEndOfArchive(
+  tar: Buffer,
+  offset: number,
+  pendingPax: PaxFields,
+  label: string,
+): void {
+  assert.ok(!hasPendingPax(pendingPax), `${label}: unconsumed PAX metadata before end of archive`);
+  assert.ok(
+    offset + TAR_EOF_BLOCKS_SIZE <= tar.length,
+    `${label}: incomplete end-of-archive zero blocks`,
+  );
+  assert.ok(
+    isAllZero(tar, offset),
+    `${label}: non-zero trailing data after end-of-archive block`,
+  );
+}
+
 /** Shared tar.gz block walker handling ustar headers, PAX headers, and optional GNU L longnames. */
 function walkTarGzRecords(
   bytes: Uint8Array,
   label: string,
-  allowGnuLongname: boolean,
+  options: { readonly allowGnuLongname: boolean; readonly strictFraming: boolean },
   onRecord: (record: WalkedTarRecord) => boolean | void,
 ): void {
   const tar = gunzipSync(bytes);
+  if (options.strictFraming) {
+    assert.ok(
+      tar.length >= TAR_EOF_BLOCKS_SIZE && tar.length % TAR_BLOCK_SIZE === 0,
+      `${label}: invalid tar stream length`,
+    );
+  }
   let offset = 0;
   let pendingPax: PaxFields = {};
+  let sawEof = false;
 
   while (offset + TAR_BLOCK_SIZE <= tar.length) {
     const header = tar.subarray(offset, offset + TAR_BLOCK_SIZE);
-    if (header.every((byte) => byte === 0)) break;
+    if (isAllZero(header, 0)) {
+      sawEof = true;
+      if (options.strictFraming) verifyStrictEndOfArchive(tar, offset, pendingPax, label);
+      break;
+    }
     verifyTarHeaderChecksum(header, label);
-    const sizeText = readTarString(header, 124, 136).trim();
-    const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
-    assert.ok(Number.isSafeInteger(size) && size >= 0, `${label}: invalid tar entry size`);
+    const size = parseTarEntrySize(header, label, options.strictFraming);
     const typeflag = String.fromCharCode(header[TAR_TYPEFLAG_OFFSET] ?? 0);
     const payloadStart = offset + TAR_BLOCK_SIZE;
     const payloadEnd = payloadStart + size;
+    const paddedEnd = payloadStart + Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
     assert.ok(payloadEnd <= tar.length, `${label}: truncated tar entry`);
+    if (options.strictFraming) {
+      assert.ok(paddedEnd <= tar.length, `${label}: truncated tar entry padding`);
+      assert.ok(isAllZero(tar, payloadEnd, paddedEnd), `${label}: non-zero tar entry padding`);
+    }
     const payload = Buffer.from(tar.subarray(payloadStart, payloadEnd));
-    offset = payloadStart + Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
+    offset = paddedEnd;
 
     if (typeflag === TAR_TYPE.PAX) {
+      if (options.strictFraming) {
+        assert.ok(!hasPendingPax(pendingPax), `${label}: duplicate unconsumed PAX metadata`);
+      }
       pendingPax = parsePaxHeaders(payload);
       continue;
     }
-    if (allowGnuLongname && typeflag === TAR_TYPE.GNU_LONGNAME) {
+    if (options.allowGnuLongname && typeflag === TAR_TYPE.GNU_LONGNAME) {
       pendingPax = { path: readTarString(payload, 0, payload.length) };
       continue;
     }
     const rawName = readTarString(header, 0, TAR_NAME_LIMIT);
-    const prefix = readTarString(header, 345, 500);
+    const prefix = readTarString(header, TAR_PREFIX_START, TAR_PREFIX_END);
     const fullPath = pendingPax.path ?? (prefix ? `${prefix}/${rawName}` : rawName);
-    const linkTarget = pendingPax.linkpath ?? readTarString(header, 157, 257);
+    const linkTarget = pendingPax.linkpath ?? readTarString(header, TAR_LINKNAME_START, TAR_LINKNAME_END);
     pendingPax = {};
     if (onRecord({ fullPath, typeflag, size, linkTarget, payload }) === true) return;
+  }
+
+  if (options.strictFraming) {
+    assert.ok(sawEof, `${label}: missing end-of-archive zero blocks`);
+    assert.ok(!hasPendingPax(pendingPax), `${label}: unconsumed PAX metadata at end of archive`);
   }
 }
 
@@ -282,31 +350,44 @@ export function readDeterministicTarGzEntries(
 ): ParsedTarArchive {
   const files = new Map<string, Buffer>();
   const symlinks = new Map<string, string>();
+  const directories = new Set<string>();
 
-  walkTarGzRecords(bytes, label, false, ({ fullPath, typeflag, size, linkTarget, payload }) => {
-    if (typeflag === TAR_TYPE.DIRECTORY) {
-      assertSafeArchiveEntryPath(fullPath, label, true);
-      return;
-    }
-    assertSafeArchiveEntryPath(fullPath, label);
-    assert.ok(
-      !files.has(fullPath) && !symlinks.has(fullPath),
-      `${label}: duplicate tar entry ${fullPath}`,
-    );
-    if (typeflag === TAR_TYPE.SYMLINK && allowInternalSymlinks) {
-      assert.equal(size, 0, `${label}: symlink entry has non-zero size ${fullPath}`);
-      assertInternalRelativeSymlink(fullPath, linkTarget, label);
-      symlinks.set(fullPath, linkTarget);
-      return;
-    }
-    assert.ok(
-      typeflag === TAR_TYPE.REGULAR || typeflag === TAR_TYPE.REGULAR_LEGACY,
-      `${label}: unsupported non-regular tar entry type '${typeflag}'`,
-    );
-    files.set(fullPath, payload);
-  });
+  walkTarGzRecords(
+    bytes,
+    label,
+    { allowGnuLongname: false, strictFraming: true },
+    ({ fullPath, typeflag, size, linkTarget, payload }) => {
+      if (typeflag === TAR_TYPE.DIRECTORY) {
+        assertSafeArchiveEntryPath(fullPath, label, true);
+        assert.equal(size, 0, `${label}: directory entry has non-zero size ${fullPath}`);
+        const normalized = fullPath.replace(/\/+$/, "");
+        assert.ok(
+          !directories.has(normalized) && !files.has(normalized) && !symlinks.has(normalized),
+          `${label}: duplicate tar entry ${normalized}`,
+        );
+        directories.add(normalized);
+        return;
+      }
+      assertSafeArchiveEntryPath(fullPath, label);
+      assert.ok(
+        !files.has(fullPath) && !symlinks.has(fullPath) && !directories.has(fullPath),
+        `${label}: duplicate tar entry ${fullPath}`,
+      );
+      if (typeflag === TAR_TYPE.SYMLINK && allowInternalSymlinks) {
+        assert.equal(size, 0, `${label}: symlink entry has non-zero size ${fullPath}`);
+        assertInternalRelativeSymlink(fullPath, linkTarget, label);
+        symlinks.set(fullPath, linkTarget);
+        return;
+      }
+      assert.ok(
+        typeflag === TAR_TYPE.REGULAR || typeflag === TAR_TYPE.REGULAR_LEGACY,
+        `${label}: unsupported non-regular tar entry type '${typeflag}'`,
+      );
+      files.set(fullPath, payload);
+    },
+  );
 
-  return { files, symlinks };
+  return { files, symlinks, directories };
 }
 
 /** Strictly parses a POSIX ustar/PAX .tar.gz archive into a regular-file map in memory. */
@@ -321,13 +402,18 @@ export function readUpstreamTarGzRootFile(
   label: string,
 ): Buffer | undefined {
   let matched: Buffer | undefined;
-  walkTarGzRecords(bytes, label, true, ({ fullPath, typeflag, payload }) => {
-    if (typeflag !== TAR_TYPE.REGULAR && typeflag !== TAR_TYPE.REGULAR_LEGACY) return;
-    const clean = fullPath.replace(/^\.\//, "");
-    const parts = clean.split("/");
-    if (parts.length !== 2 || parts[1] !== fileName) return;
-    matched = payload;
-    return true;
-  });
+  walkTarGzRecords(
+    bytes,
+    label,
+    { allowGnuLongname: true, strictFraming: false },
+    ({ fullPath, typeflag, payload }) => {
+      if (typeflag !== TAR_TYPE.REGULAR && typeflag !== TAR_TYPE.REGULAR_LEGACY) return;
+      const clean = fullPath.replace(/^\.\//, "");
+      const parts = clean.split("/");
+      if (parts.length !== 2 || parts[1] !== fileName) return;
+      matched = payload;
+      return true;
+    },
+  );
   return matched;
 }

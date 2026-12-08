@@ -13,8 +13,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createDeterministicTarGz } from "../../../tools/tar-gz.ts";
-import { hasSysrootOutputs, wasiSysrootOutputs } from "../../../tools/wasi-libc-install.ts";
+import { gzipSync } from "node:zlib";
+import { createDeterministicTarGz, readDeterministicTarGzEntries } from "../../../tools/tar-gz.ts";
+import {
+  hasSysrootOutputs,
+  installWasiLibcSysroot,
+  wasiSysrootOutputs,
+} from "../../../tools/wasi-libc-install.ts";
 import { runOwned } from "../scripts/owned-command.ts";
 
 const repo = resolve(import.meta.dir, "..");
@@ -64,6 +69,10 @@ function fixture() {
     `
 if [[ -n "\${SETUP_DELAY:-}" ]]; then sleep "$SETUP_DELAY"; fi
 if [[ "\${HANG:-0}" == 1 ]]; then
+  if [[ -n "\${WAFFLE_WASI_LIBC_STAGE_DIR:-}" ]]; then
+    mkdir -p "$WAFFLE_WASI_LIBC_STAGE_DIR/lib/wasm32-wasip1"
+    printf 'partial' > "$WAFFLE_WASI_LIBC_STAGE_DIR/lib/wasm32-wasip1/libc.a"
+  fi
   sleep 60 &
   printf '%s %s' "$$" "$!" > "$PROBE/pids"
   ps -o pgid= -p $$ | tr -d ' ' > "$PROBE/group"
@@ -121,6 +130,8 @@ for (const mode of ["signal", "timeout"] as const)
         const pids = readFileSync(join(f.root, "pids"), "utf8").split(" ").map(Number);
         for (const pid of pids) expect(alive(pid)).toBe(false);
         expect(readdirSync(f.scratch)).toEqual([]);
+        expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+        expect(existsSync(join(f.root, "output"))).toBe(false);
       } finally {
         child.kill("SIGKILL");
         await child.exited;
@@ -151,13 +162,13 @@ toolingTest("standalone libc build confines compiler intermediates to owned TMPD
   }
 });
 
-for (const missing of [["node"], ["timeout"], ["node", "timeout"]])
+for (const missing of [["node"], ["mv"], ["timeout"], ["node", "timeout"]])
   toolingTest(`standalone libc build names missing ${missing.join(" and ")}`, async () => {
     const f = fixture();
     try {
-      // Only stubs, real setsid and timeout, and what the script runs before its check.
+      // Only stubs, real mv/setsid/timeout, and what the script runs before its check.
       const bin = join(f.root, "bin");
-      for (const tool of ["dirname", "setsid", "timeout"])
+      for (const tool of ["dirname", "mv", "setsid", "timeout"])
         symlinkSync(Bun.which(tool)!, join(bin, tool));
       for (const tool of missing) rmSync(join(bin, tool));
       const child = Bun.spawn([Bun.which("bash")!].concat(f.command.slice(1)), {
@@ -375,6 +386,8 @@ for (const mode of ["signal", "timeout"] as const)
         for (const pid of readFileSync(join(f.root, "pids"), "utf8").split(" ").map(Number))
           expect(alive(pid)).toBe(false);
         expect(readdirSync(f.scratch)).toEqual([]);
+        expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+        expect(existsSync(join(f.root, "output"))).toBe(false);
       } finally {
         controller.abort();
         await result;
@@ -425,6 +438,204 @@ toolingTest("owned command retires a background descendant after its leader succ
     );
     for (const pid of readFileSync(join(f.root, "pids"), "utf8").split(" ").map(Number))
       expect(alive(pid)).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+function makeRawTarHeader(
+  name: string,
+  sizeText: string,
+  typeflag: string,
+  mode = "0000644",
+): Buffer {
+  const header = Buffer.alloc(512);
+  Buffer.from(name, "utf8").copy(header, 0);
+  Buffer.from(`${mode}\0`, "ascii").copy(header, 100);
+  Buffer.from("0000000\0", "ascii").copy(header, 108);
+  Buffer.from("0000000\0", "ascii").copy(header, 116);
+  Buffer.from(`${sizeText}\0`, "ascii").copy(header, 124);
+  Buffer.from("00000000000\0", "ascii").copy(header, 136);
+  header.fill(0x20, 148, 156);
+  header.write(typeflag, 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += header[i] ?? 0;
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+  return header;
+}
+
+function makeFakeSysrootTarGz(): Buffer {
+  const entries = wasiSysrootOutputs
+    .map((rel) => ({
+      path: `sysroot/${rel}`,
+      bytes: Buffer.from(`fake-${rel}`),
+      mode: 0o644,
+    }))
+    .concat({
+      path: "sysroot/share/wasm32-wasip1/sysroot-outputs.txt",
+      bytes: Buffer.from(`${wasiSysrootOutputs.join("\n")}\n`),
+      mode: 0o644,
+    });
+  return createDeterministicTarGz(entries);
+}
+
+toolingTest(
+  "installWasiLibcSysroot does not replace an empty destination created during download",
+  async () => {
+    const f = fixture();
+    try {
+      const waffleDir = join(f.root, "waffle");
+      mkdirSync(join(waffleDir, "scripts"), { recursive: true });
+      const tarball = makeFakeSysrootTarGz();
+      const sha = createHash("sha256").update(tarball).digest("hex");
+      const basePin = JSON.parse(
+        readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8"),
+      ) as Record<string, string>;
+      writeFileSync(
+        join(waffleDir, "scripts/wasi-libc.json"),
+        `${JSON.stringify({ ...basePin, sysrootSha256: sha }, null, 2)}\n`,
+      );
+      const destination = join(f.root, "race-output");
+      await expect(
+        installWasiLibcSysroot(
+          waffleDir,
+          destination,
+          { ...process.env, WASI_SDK_PATH: join(f.root, "sdk"), CI_RELEASE_CACHE: "" },
+          {
+            fetch: async () => {
+              // Simulate another actor creating an empty directory at destination mid-download.
+              mkdirSync(destination);
+              return new Response(new Uint8Array(tarball), { status: 200 });
+            },
+          },
+        ),
+      ).rejects.toThrow(/already exists/);
+      expect(existsSync(destination)).toBe(true);
+      expect(statSync(destination).isDirectory()).toBe(true);
+      expect(readdirSync(destination)).toEqual([]);
+      expect(readdirSync(f.root).filter((entry) => entry.includes("install-stage"))).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  },
+);
+
+test("strict tar reader enforces complete framing, octal sizes, PAX consumption, and directory constraints", async () => {
+  const validDir = makeRawTarHeader("sysroot/", "00000000000", "5", "0000755");
+  const validFileHeader = makeRawTarHeader("sysroot/a.txt", "00000000005", "0");
+  const validPayload = Buffer.alloc(512);
+  validPayload.write("hello", 0, "utf8");
+  const tenKibZeroTail = Buffer.alloc(512 * 9);
+
+  // GNU/Python-tar-shaped archive with directory record and 9 zero tail blocks parses cleanly.
+  const gnuTar = gzipSync(Buffer.concat([validDir, validFileHeader, validPayload, tenKibZeroTail]));
+  const parsed = readDeterministicTarGzEntries(gnuTar, "gnu-compat");
+  expect(parsed.directories.has("sysroot")).toBe(true);
+  expect(parsed.files.get("sysroot/a.txt")?.toString("utf8")).toBe("hello");
+
+  // Missing end-of-archive zero blocks.
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validFileHeader, validPayload])),
+      "no-eof",
+    ),
+  ).toThrow(/missing end-of-archive zero blocks/);
+
+  // Only one zero block instead of two.
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validFileHeader, validPayload, Buffer.alloc(512)])),
+      "one-eof",
+    ),
+  ).toThrow(/incomplete end-of-archive zero blocks/);
+
+  // Non-zero trailing garbage after the two zero blocks.
+  const badTail = Buffer.alloc(1536);
+  badTail[1024] = 0x41;
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validFileHeader, validPayload, badTail])),
+      "bad-tail",
+    ),
+  ).toThrow(/non-zero trailing data/);
+
+  // Truncated non-512-aligned padding.
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validFileHeader, Buffer.from("hello"), Buffer.alloc(1024)])),
+      "unpadded",
+    ),
+  ).toThrow(/invalid tar stream length/);
+
+  // Invalid non-octal size field ("12xyz" would parse as 10 under parseInt without regex).
+  const badSizeHeader = makeRawTarHeader("sysroot/bad.txt", "00000012xyz", "0");
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([badSizeHeader, Buffer.alloc(1536)])),
+      "bad-size",
+    ),
+  ).toThrow(/invalid tar entry size/);
+
+  // Unconsumed PAX header before end-of-archive blocks.
+  const paxBytes = Buffer.from("18 path=sysroot/x\n", "utf8");
+  const paxHeader = makeRawTarHeader(
+    "PaxHeader/x",
+    paxBytes.length.toString(8).padStart(11, "0"),
+    "x",
+  );
+  const paxBlock = Buffer.alloc(512);
+  paxBytes.copy(paxBlock);
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([paxHeader, paxBlock, Buffer.alloc(1024)])),
+      "dangling-pax",
+    ),
+  ).toThrow(/unconsumed PAX metadata/);
+
+  // Duplicate directory entry.
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validDir, validDir, Buffer.alloc(1024)])),
+      "dup-dir",
+    ),
+  ).toThrow(/duplicate tar entry sysroot/);
+
+  // Directory colliding with a regular file of the same path.
+  const collideFile = makeRawTarHeader("sysroot", "00000000005", "0");
+  expect(() =>
+    readDeterministicTarGzEntries(
+      gzipSync(Buffer.concat([validDir, collideFile, validPayload, Buffer.alloc(1024)])),
+      "dir-file-collision",
+    ),
+  ).toThrow(/duplicate tar entry sysroot/);
+
+  // Directory outside sysroot/ is rejected by installWasiLibcSysroot.
+  const f = fixture();
+  try {
+    const waffleDir = join(f.root, "waffle-outside-dir");
+    mkdirSync(join(waffleDir, "scripts"), { recursive: true });
+    const outsideDir = makeRawTarHeader("outside/", "00000000000", "5", "0000755");
+    const badTar = gzipSync(
+      Buffer.concat([outsideDir, validFileHeader, validPayload, Buffer.alloc(1024)]),
+    );
+    const badArchivePath = join(f.root, "outside-dir.tar.gz");
+    writeFileSync(badArchivePath, badTar);
+    const basePin = JSON.parse(
+      readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8"),
+    ) as Record<string, string>;
+    writeFileSync(
+      join(waffleDir, "scripts/wasi-libc.json"),
+      `${JSON.stringify({ ...basePin, sysrootSha256: createHash("sha256").update(badTar).digest("hex") }, null, 2)}\n`,
+    );
+    await expect(
+      installWasiLibcSysroot(waffleDir, join(f.root, "out-bad-dir"), {
+        ...process.env,
+        WASI_SDK_PATH: join(f.root, "sdk"),
+        WAFFLE_WASI_LIBC_ARCHIVE: badArchivePath,
+      }),
+    ).rejects.toThrow(/unexpected directory outside sysroot\//);
   } finally {
     f.cleanup();
   }

@@ -36,6 +36,9 @@ function fixtureBuilderScript(extra = ""): string {
       const body = rel === "lib/wasm32-wasip1/libc.a" ? "fixture archive" : `fixture ${base}`;
       return `[[ "\${OMIT_OBJECT:-}" == ${JSON.stringify(base)} ]] || { mkdir -p "$(dirname "$1/${rel}")"; printf ${JSON.stringify(body)} > "$1/${rel}"; }`;
     })
+    .concat(
+      `mkdir -p "$1/share/wasm32-wasip1" && printf ${JSON.stringify(`${wasiSysrootOutputs.join("\n")}\n`)} > "$1/share/wasm32-wasip1/sysroot-outputs.txt"`,
+    )
     .join("\n");
   return `#!/bin/bash\nset -eu\n[[ ! -e "$1" ]]\nprintf 'build\\n' >> "$PWD/builds"\n${extra}\n${outputLines}\n`;
 }
@@ -433,6 +436,9 @@ test("explicit sysroot override verifies recipes, routes canonical overrides thr
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, "ok");
     }
+    const canonicalManifest = resolve(canonicalSysroot, "share/wasm32-wasip1/sysroot-outputs.txt");
+    mkdirSync(dirname(canonicalManifest), { recursive: true });
+    writeFileSync(canonicalManifest, `${wasiSysrootOutputs.join("\n")}\n`);
     writeFileSync(resolve(canonicalDir, "recipe.sha256"), "mismatch");
     const [mismatchCmd, mismatchArgs] = wasiSysrootCommand({
       ...baseRecipe,
@@ -562,4 +568,39 @@ test("a stock link may import no runtime_fs import of Waffle's libc profile", ()
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("warm canonical and override receipts reject missing or mismatched sysroot-outputs.txt", () => {
+  fixture((root, recipe) => {
+    const expectIncomplete = (targetRecipe: WasiBuildRecipe) => {
+      const [cmd, args] = wasiSysrootCommand(targetRecipe);
+      const run = spawnSync(cmd, args, { cwd: root, env: targetRecipe.env, encoding: "utf8" });
+      assert.notEqual(run.status, 0);
+      assert.match(run.stderr, /Incomplete patched libc cache/);
+    };
+
+    const config = wasiBuildConfiguration(recipe);
+    wasiBuildEnvironment(recipe, ".build/guest");
+    const canonicalManifest = resolve(config.sysroot, "share/wasm32-wasip1/sysroot-outputs.txt");
+    const originalManifest = readFileSync(canonicalManifest, "utf8");
+
+    rmSync(canonicalManifest);
+    expectIncomplete(recipe);
+    writeFileSync(canonicalManifest, "lib/wasm32-wasip1/libc.a\n");
+    expectIncomplete(recipe);
+    writeFileSync(canonicalManifest, originalManifest);
+    wasiBuildEnvironment(recipe, ".build/guest");
+
+    const overrideSysroot = resolve(root, "override-sysroot");
+    const overrideRecipe = { ...recipe, sysroot: overrideSysroot };
+    wasiBuildEnvironment(overrideRecipe, ".build/guest");
+    const overrideManifest = resolve(overrideSysroot, "share/wasm32-wasip1/sysroot-outputs.txt");
+
+    rmSync(overrideManifest);
+    expectIncomplete(overrideRecipe);
+    writeFileSync(overrideManifest, "lib/wasm32-wasip1/libc.a\n");
+    expectIncomplete(overrideRecipe);
+    writeFileSync(overrideManifest, originalManifest);
+    wasiBuildEnvironment(overrideRecipe, ".build/guest");
+  });
 });

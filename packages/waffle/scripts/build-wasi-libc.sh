@@ -28,11 +28,11 @@ if [[ ! -x "$sdk/bin/clang" || ! -f "$sdk/VERSION" ]]; then
 fi
 
 missing=()
-for tool in node setsid timeout; do
+for tool in node mv setsid timeout; do
   command -v "$tool" >/dev/null || missing+=("$tool")
 done
 if ((${#missing[@]})); then
-  echo "build-wasi-libc.sh needs ${missing[*]} on PATH (Node.js, GNU coreutils timeout, util-linux setsid)" >&2
+  echo "build-wasi-libc.sh needs ${missing[*]} on PATH (Node.js, GNU coreutils mv/timeout, util-linux setsid)" >&2
   exit 1
 fi
 
@@ -53,7 +53,11 @@ else
 fi
 
 readonly output=$(realpath -m "$1")
+readonly output_parent=$(dirname "$output")
+readonly output_name=$(basename "$output")
+mkdir -p -- "$output_parent"
 readonly work=$(mktemp -d "$scratch/waffle-wasi-libc-XXXXXX")
+readonly stage=$(mktemp -d "$output_parent/.${output_name}.install-stage.XXXXXX")
 active=
 stop_group() {
   [[ -n "$active" ]] || return 0
@@ -64,12 +68,12 @@ stop_group() {
     if ! kill -0 -- "-$active" 2>/dev/null; then active=; return 0; fi
     sleep 0.01
   done
-  echo "Process group $active did not disappear; retained scratch: $work" >&2
+  echo "Process group $active did not disappear; retained scratch: $work $stage" >&2
   return 1
 }
 cleanup() {
   trap '' INT TERM
-  if stop_group; then rm -rf -- "$work"; fi
+  if stop_group; then rm -rf -- "$work" "$stage"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -78,6 +82,7 @@ trap 'exit 143' TERM
 mkdir "$work/tmp"
 export TMPDIR="$work/tmp" TMP="$work/tmp" TEMP="$work/tmp"
 export WASI_SDK_PATH="$sdk"
+export WAFFLE_WASI_LIBC_STAGE_DIR="$stage"
 # Background wait is interruptible in Bash; a foreground external command would
 # defer the TERM trap until after child descendants finished.
 set +m

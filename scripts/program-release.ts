@@ -1177,7 +1177,9 @@ function packageGuests(item: StagedPackage, receipt: InstallReceipt): GuestReach
 }
 
 function sourceState(root: string, order: WorkspacePackage[], allowDirty: boolean) {
-  const paths = order.map((entry) => `packages/${entry.directory}`).concat("tools", "scripts");
+  const paths = order
+    .map((entry) => `packages/${entry.directory}`)
+    .concat("tools", "scripts", "packages/waffle/scripts/wasi-libc.json");
   const dirty = git(root, ["status", "--porcelain", "--"].concat(paths)) !== "";
   assert.ok(allowDirty || !dirty, `Release sources have uncommitted changes in ${paths.join(" ")}`);
   return { commit: git(root, ["rev-parse", "HEAD"]), dirty };
@@ -1237,6 +1239,7 @@ async function buildPackageCompliance(
   const artifacts = artifactRecords(item);
   const spdx = collectPackageSpdxClosure({
     repoRoot: root,
+    sourceCommit,
     packageName: item.entry.name,
     packageDirectory: item.entry.directory,
     sourceRoot: item.entry.root,

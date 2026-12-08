@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { releaseDownload } from "./ci-release-download.ts";
-import { readDeterministicTarGz } from "./tar-gz.ts";
+import { readDeterministicTarGzEntries } from "./tar-gz.ts";
 
 export interface WasiLibcPin {
   readonly repository: string;
@@ -120,10 +122,43 @@ export function readWasiLibcPin(waffleRoot: string): WasiLibcPin {
   return parseWasiLibcPin(readFileSync(pinPath), pinPath);
 }
 
-export function hasSysrootOutputs(sysroot: string): boolean {
+export const DEFAULT_WASI_TARGET = "wasm32-wasip1";
+const SYSROOT_PREFIX = "sysroot/";
+const SYSROOT_ROOT = "sysroot";
+const ENV_STAGE_DIR = "WAFFLE_WASI_LIBC_STAGE_DIR";
+
+function lstatOrNull(path: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function readProducerOutputContract(sysroot: string, target = DEFAULT_WASI_TARGET): string[] | undefined {
+  const contractPath = resolve(sysroot, `share/${target}/sysroot-outputs.txt`);
+  const stat = lstatOrNull(contractPath);
+  if (!stat || !stat.isFile()) return undefined;
+  return readFileSync(contractPath, "utf8").trim().split("\n").filter(Boolean);
+}
+
+export function hasProducerOutputContract(
+  sysroot: string,
+  target = DEFAULT_WASI_TARGET,
+): boolean {
+  const producerOutputs = readProducerOutputContract(sysroot, target);
+  if (!producerOutputs || producerOutputs.length !== wasiSysrootOutputs.length) return false;
+  return producerOutputs.every((item, index) => item === wasiSysrootOutputs[index]);
+}
+
+export function hasSysrootOutputs(sysroot: string, target = DEFAULT_WASI_TARGET): boolean {
+  if (!hasProducerOutputContract(sysroot, target)) return false;
   return wasiSysrootOutputs.every((rel) => {
-    const full = resolve(sysroot, rel);
-    return existsSync(full) && lstatSync(full).isFile();
+    const stat = lstatOrNull(resolve(sysroot, rel));
+    return Boolean(stat && stat.isFile());
   });
 }
 
@@ -147,15 +182,11 @@ function sha256(bytes: Uint8Array): string {
 }
 
 function assertProducerOutputContract(staging: string, pin: WasiLibcPin): void {
-  const contractPath = resolve(staging, `share/${pin.target}/sysroot-outputs.txt`);
+  const producerOutputs = readProducerOutputContract(staging, pin.target);
   assert.ok(
-    existsSync(contractPath) && lstatSync(contractPath).isFile(),
+    producerOutputs !== undefined,
     `Missing producer output contract: share/${pin.target}/sysroot-outputs.txt`,
   );
-  const producerOutputs = readFileSync(contractPath, "utf8")
-    .trim()
-    .split("\n")
-    .filter(Boolean);
   assert.deepEqual(
     producerOutputs,
     Array.from(wasiSysrootOutputs),
@@ -163,9 +194,14 @@ function assertProducerOutputContract(staging: string, pin: WasiLibcPin): void {
   );
 }
 
+export interface InstallWasiLibcOptions {
+  readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>;
+}
+
 async function loadVerifiedTarballBytes(
   pin: WasiLibcPin,
   env: NodeJS.ProcessEnv,
+  options?: InstallWasiLibcOptions,
 ): Promise<Uint8Array> {
   const archiveOverride = env.WAFFLE_WASI_LIBC_ARCHIVE;
   let bytes: Uint8Array;
@@ -176,6 +212,7 @@ async function loadVerifiedTarballBytes(
       expectedSha256: pin.sysrootSha256,
       cache: env.CI_RELEASE_CACHE,
       token: env.GITHUB_ACTIONS === "true" ? env.GITHUB_TOKEN : undefined,
+      fetch: options?.fetch,
     });
     assert.ok(
       response.ok,
@@ -192,39 +229,91 @@ async function loadVerifiedTarballBytes(
   return bytes;
 }
 
+function prepareStagingDirectory(
+  parent: string,
+  outputName: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  const provided = env[ENV_STAGE_DIR];
+  if (!provided) {
+    return mkdtempSync(join(parent, `.${outputName}.install-stage.`));
+  }
+  const staging = resolve(provided);
+  assert.equal(
+    dirname(staging),
+    parent,
+    `${ENV_STAGE_DIR} must be a sibling of the destination directory: ${staging}`,
+  );
+  const stat = lstatOrNull(staging);
+  assert.ok(stat && stat.isDirectory(), `${ENV_STAGE_DIR} must be an existing directory: ${staging}`);
+  assert.equal(
+    readdirSync(staging).length,
+    0,
+    `${ENV_STAGE_DIR} must be empty before installation: ${staging}`,
+  );
+  return staging;
+}
+
+function publishDirectoryNoReplace(staging: string, destination: string): void {
+  assert.ok(!lstatOrNull(destination), `Sysroot output path already exists: ${destination}`);
+  if (process.platform === "linux") {
+    try {
+      execFileSync("mv", ["-T", "--update=none-fail", staging, destination], { stdio: "pipe" });
+      return;
+    } catch (error) {
+      const stderr =
+        error && typeof error === "object" && "stderr" in error
+          ? String((error as { stderr?: unknown }).stderr ?? "")
+          : "";
+      if (lstatOrNull(destination) || /not replacing|file exists/i.test(stderr)) {
+        throw new Error(`Sysroot output path already exists: ${destination}`, { cause: error });
+      }
+      if (!/unrecognized option|invalid option/i.test(stderr)) throw error;
+    }
+  }
+  assert.ok(!lstatOrNull(destination), `Sysroot output path already exists: ${destination}`);
+  renameSync(staging, destination);
+}
+
 /**
  * Installs the pinned Waffle sysroot into a new destination directory.
- * Always verifies SHA-256, strictly parses the tar.gz archive, stages into a sibling directory on
- * the destination filesystem, validates the complete output contract, and atomically renames.
+ * Always verifies SHA-256, strictly parses the tar.gz archive, stages into an exclusive sibling
+ * directory on the destination filesystem, validates the complete output contract, and publishes
+ * with no-replace semantics.
  */
 export async function installWasiLibcSysroot(
   waffleRoot: string,
   destination: string,
   env: NodeJS.ProcessEnv = process.env,
+  options?: InstallWasiLibcOptions,
 ): Promise<void> {
   const output = resolve(destination);
-  assert.ok(!existsSync(output), `Sysroot output path already exists: ${output}`);
+  assert.ok(!lstatOrNull(output), `Sysroot output path already exists: ${output}`);
   const pin = readWasiLibcPin(waffleRoot);
   const sdk = resolve(env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux");
   assertWasiSdkMatchesPin(sdk, pin);
 
-  const tarballBytes = await loadVerifiedTarballBytes(pin, env);
-  const files = readDeterministicTarGz(tarballBytes, pin.sysrootAsset);
+  const tarballBytes = await loadVerifiedTarballBytes(pin, env, options);
+  const { files, directories } = readDeterministicTarGzEntries(tarballBytes, pin.sysrootAsset, false);
   assert.ok(files.size > 0, `${pin.sysrootAsset}: archive contains no files`);
+  for (const dirPath of directories) {
+    assert.ok(
+      dirPath === SYSROOT_ROOT || dirPath.startsWith(SYSROOT_PREFIX),
+      `${pin.sysrootAsset}: unexpected directory outside ${SYSROOT_PREFIX}: ${dirPath}`,
+    );
+  }
 
   const parent = dirname(output);
   mkdirSync(parent, { recursive: true });
-  const staging = resolve(parent, `.${basename(output)}.install-${process.pid}`);
-  rmSync(staging, { recursive: true, force: true });
+  const staging = prepareStagingDirectory(parent, basename(output), env);
   try {
-    mkdirSync(staging, { recursive: true });
     for (const [entryPath, payload] of files) {
       assert.ok(
-        entryPath.startsWith("sysroot/"),
-        `${pin.sysrootAsset}: unexpected entry outside sysroot/: ${entryPath}`,
+        entryPath.startsWith(SYSROOT_PREFIX),
+        `${pin.sysrootAsset}: unexpected entry outside ${SYSROOT_PREFIX}: ${entryPath}`,
       );
-      const rel = entryPath.slice("sysroot/".length);
-      assert.ok(rel.length > 0, `${pin.sysrootAsset}: empty relative path under sysroot/`);
+      const rel = entryPath.slice(SYSROOT_PREFIX.length);
+      assert.ok(rel.length > 0, `${pin.sysrootAsset}: empty relative path under ${SYSROOT_PREFIX}`);
       const targetPath = resolve(staging, rel);
       assert.ok(
         targetPath.startsWith(`${staging}/`),
@@ -235,10 +324,10 @@ export async function installWasiLibcSysroot(
     }
     assertProducerOutputContract(staging, pin);
     assert.ok(
-      hasSysrootOutputs(staging),
+      hasSysrootOutputs(staging, pin.target),
       `${pin.sysrootAsset}: extracted sysroot is missing required outputs`,
     );
-    renameSync(staging, output);
+    publishDirectoryNoReplace(staging, output);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
