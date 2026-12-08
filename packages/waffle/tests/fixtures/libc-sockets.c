@@ -444,25 +444,25 @@ static void test_socketpair_and_msg_io(void) {
   CHECK(memcmp(r1, "hello", 5) == 0 && memcmp(r2, "-world", 6) == 0);
 
   // Self-overlapping recvmsg(): first iovec overwrites the iovec array with 0x00,
-  // zeroing riov[1].iov_len mid-scatter. Snapshotted iovecs must still copy into tail.
-  uint8_t ov_payload[24];
-  memset(ov_payload, 0, 16);
-  memcpy(ov_payload + 16, "TAILBYTE", 8);
-  CHECK(send(sv[0], ov_payload, sizeof(ov_payload), 0) == (ssize_t)sizeof(ov_payload));
-  _Alignas(struct iovec) uint8_t ov_buf[16];
+  // zeroing ov_iov[1].iov_len mid-scatter. Snapshotted iovecs must still copy into tail.
+  struct iovec ov_iov[2];
   char ov_tail[8] = {0};
-  struct iovec *ov_iov = (struct iovec *)ov_buf;
-  ov_iov[0].iov_base = ov_buf;
-  ov_iov[0].iov_len = 16;
+  uint8_t ov_payload[sizeof(ov_iov) + sizeof(ov_tail)];
+  memset(ov_payload, 0, sizeof(ov_iov));
+  memcpy(ov_payload + sizeof(ov_iov), "TAILBYTE", sizeof(ov_tail));
+  CHECK(send(sv[0], ov_payload, sizeof(ov_payload), 0) ==
+        (ssize_t)sizeof(ov_payload));
+  ov_iov[0].iov_base = ov_iov;
+  ov_iov[0].iov_len = sizeof(ov_iov);
   ov_iov[1].iov_base = ov_tail;
-  ov_iov[1].iov_len = 8;
+  ov_iov[1].iov_len = sizeof(ov_tail);
   struct msghdr ov_msg;
   memset(&ov_msg, 0, sizeof(ov_msg));
   ov_msg.msg_iov = ov_iov;
   ov_msg.msg_iovlen = 2;
-  CHECK(recvmsg(sv[1], &ov_msg, MSG_WAITALL) == 24);
+  CHECK(recvmsg(sv[1], &ov_msg, MSG_WAITALL) == (ssize_t)sizeof(ov_payload));
   CHECK(ov_iov[1].iov_len == 0);
-  CHECK(memcmp(ov_tail, "TAILBYTE", 8) == 0);
+  CHECK(memcmp(ov_tail, "TAILBYTE", sizeof(ov_tail)) == 0);
 
   // Ancillary control data must be rejected with EOPNOTSUPP.
   char ctrl[16] = {0};
@@ -890,7 +890,7 @@ static int run_outbound_nonblock_read_signal(void) {
   CHECK(sigaction(SIGUSR1, &usr_sa, NULL) == 0);
   sigusr1_caught = 0;
 
-  static _Alignas(struct iovec) uint8_t nb_buf[131072u];
+  static uint8_t nb_buf[131072u];
   int ctrl = connect_outbound_port(9001);
   char marker = 0;
 
@@ -910,22 +910,24 @@ static int run_outbound_nonblock_read_signal(void) {
   CHECK(sigusr1_caught == 1);
   CHECK(close(data1) == 0);
 
-  // 2) Multi-frame nonblocking 2-iov readv() whose destination overlaps the iovec
-  //    array itself (Frame 1 overwrites riov[0..1] with 0x00 bytes), gated on
+  // 2) Multi-frame nonblocking readv() whose first iovec overwrites the declared
+  //    struct iovec array itself with 0x00 bytes during Frame 1, gated on
   //    SIGUSR1 publication before Frame 2.
   int data2 = connect_outbound_port(9003);
   CHECK(recv(ctrl, &marker, 1, 0) == 1 && marker == '2');
   fl = fcntl(data2, F_GETFL);
   CHECK(fl >= 0 && fcntl(data2, F_SETFL, fl | O_NONBLOCK) == 0);
-  struct iovec *riov = (struct iovec *)nb_buf;
-  riov[0].iov_base = nb_buf;
-  riov[0].iov_len = 65536u;
-  riov[1].iov_base = nb_buf + 65536u;
-  riov[1].iov_len = 65536u;
+  struct iovec riov[3];
+  riov[0].iov_base = riov;
+  riov[0].iov_len = sizeof(riov);
+  riov[1].iov_base = nb_buf;
+  riov[1].iov_len = 65536u - sizeof(riov);
+  riov[2].iov_base = nb_buf + 65536u;
+  riov[2].iov_len = 65536u;
   errno = EEXIST;
-  n = readv(data2, riov, 2);
+  n = readv(data2, riov, 3);
   CHECK(n == 65536);
-  CHECK(riov[0].iov_len == 0 && riov[1].iov_len == 0);
+  CHECK(riov[0].iov_len == 0 && riov[1].iov_len == 0 && riov[2].iov_len == 0);
   CHECK(sigusr1_caught == 2);
   CHECK(errno == EEXIST);
   CHECK(recv(ctrl, &marker, 1, 0) == 1 && marker == 'B');
