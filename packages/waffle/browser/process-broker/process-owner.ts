@@ -12,6 +12,7 @@ import {
 import type { AttachmentPortMessage, SpawnAttachment } from "../../proc/owner/attachment.js";
 import { sharedSpawnBacking } from "../../proc/owner/backing.js";
 import type {
+  ForkResumeTarget,
   OwnerControlMessage,
   OwnerPageMessage,
   PipeNoticeDisposition,
@@ -82,6 +83,10 @@ export interface ProcessOwnerHostOptions {
   launch(payload: OwnerLaunchPayload): void;
   /** Synchronous host revocation and observation for a guest lane signal request. */
   signalNotice?(notice: OwnerSignalNotice): void;
+  /** Pre-rewrite fork fence: freeze Page socket lane claims for `imageKey` and await settlement. */
+  fenceForkContext?(imageKey: number): Promise<void> | void;
+  /** Post-rewrite fork resume: switch Page socket lane context for `imageKey` and un-fence. */
+  resumeForkContext?(imageKey: number, target: ForkResumeTarget): Promise<void> | void;
   /** The canonical attach of a guest's pipe notice under the root it was admitted with. */
   attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition;
   /** False once the page released the root `rootPid`. */
@@ -241,6 +246,8 @@ export class ProcessOwnerHost {
     number,
     { resolve(transfer: TtyTransferRecord): void; reject(error: unknown): void }
   >();
+  /** One-shot witnesses fired once the owner drops an image's backing (e.g. `parkLane`). */
+  private readonly imageSettledHooks = new Map<number, () => void>();
   private readonly pendingHostTty = new Map<
     number,
     { resolve(value: unknown): void; reject(error: unknown): void }
@@ -377,6 +384,7 @@ export class ProcessOwnerHost {
       vfsAllocator: filesystem.allocator,
       ...(filesystem.machineId === undefined ? {} : { machineId: filesystem.machineId }),
       acknowledgeSignals: true,
+      fenceForkContexts: true,
     });
     return key;
   }
@@ -573,6 +581,7 @@ export class ProcessOwnerHost {
     filesystem: VfsIdentity,
     holder: ImageHolder = "embedder",
     area: OwnerRequestArea = this.allocateArea(),
+    extra?: { readonly parkLane?: SharedArrayBuffer; readonly onSettled?: () => void },
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const attachments = new MessageChannelConstructor();
@@ -597,6 +606,7 @@ export class ProcessOwnerHost {
           ...(holder === "command" ? { hostCommand: true } : {}),
           lane: area.lane,
           body: area.body,
+          ...(extra?.parkLane ? { parkLane: extra.parkLane } : {}),
         },
         [],
         this.launchBackings.get(transport),
@@ -614,6 +624,7 @@ export class ProcessOwnerHost {
       this.settleImageArea(key);
       throw error;
     }
+    if (extra?.onSettled) this.imageSettledHooks.set(key, extra.onSettled);
     // Only page-held images (`embedder` and `command`) keep their attachment port on the page;
     // a launched guest transfers `port2` to its Worker and is never patched here.
     if (holder !== "guest" && this.joins.has(key))
@@ -734,6 +745,11 @@ export class ProcessOwnerHost {
     this.dropBacking(key);
     this.joins.ownerSettled(key);
     this.settleImageArea(key);
+    const onSettled = this.imageSettledHooks.get(key);
+    if (onSettled) {
+      this.imageSettledHooks.delete(key);
+      onSettled();
+    }
   }
 
   private settleImageArea(key: number): void {
@@ -954,6 +970,9 @@ export class ProcessOwnerHost {
     for (const key of this.guestLanes.keys()) this.settleLane(key);
     this.liveCommands.clear();
     for (const key of this.commandAreas.keys()) this.releaseCommandArea(key);
+    const settledHooks = Array.from(this.imageSettledHooks.values());
+    this.imageSettledHooks.clear();
+    for (const onSettled of settledHooks) onSettled();
     this.options.ownerStopped?.();
   }
 
@@ -1320,12 +1339,45 @@ export class ProcessOwnerHost {
       case "tty-transfer-retained":
         this.settleTtyTransferRetain(message);
         return;
+      case "fence-fork-context":
+        void this.handleForkPageControl(message.id, "fork-context-fenced", () =>
+          this.options.fenceForkContext?.(message.imageKey),
+        );
+        return;
+      case "resume-fork-context":
+        void this.handleForkPageControl(message.id, "fork-context-resumed", () =>
+          this.options.resumeForkContext?.(message.imageKey, message.target),
+        );
+        return;
       case "host-tty-opened":
       case "host-tty-written":
       case "host-tty-read-reply":
         this.settleHostTty(message);
         return;
     }
+  }
+
+  private async handleForkPageControl(
+    id: number,
+    replyType: "fork-context-fenced" | "fork-context-resumed",
+    run: () => Promise<void> | void,
+  ): Promise<void> {
+    if (this.faulted || this.disposed) return;
+    let ok = true;
+    let errno: number | undefined;
+    try {
+      await run();
+    } catch (error) {
+      ok = false;
+      errno = error instanceof ProcessError ? error.errno : WASI_EIO;
+      this.options.report(error);
+    }
+    if (this.faulted || this.disposed) return;
+    this.postQuietly(
+      ok
+        ? { type: replyType, id, ok: true }
+        : { type: replyType, id, ok: false, errno: errno ?? WASI_EIO },
+    );
   }
 
   private settleHostTty(

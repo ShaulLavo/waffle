@@ -23,6 +23,8 @@ import type { WorkerSource } from "../worker/source.js";
 import type { SignalDelegation } from "../../programs/index.js";
 import type { ThreadLaunchOptions } from "../../thread/runtime-protocol.js";
 import type { GraphicsGrant } from "../display/protocol.js";
+import type { NetConnect } from "../net/outbound.js";
+import type { KernelSocketRouter } from "../net/socket-router.js";
 import type { OperationBinding } from "../operations/protocol.js";
 import type { Preview1Network } from "../preview1-network-types.js";
 import type { RuntimeHostIdentity } from "../process-context.js";
@@ -179,6 +181,10 @@ export interface BrowserProcessBrokerOptions {
   memoryGroups?: MemoryGroupPolicyOptions;
   /** Fails closed on new process admission once program rollback/uninstall leaves dirty state. */
   assertProgramsCoherent?(): void;
+  /** Lazily activate `runtime.network()` and return its `KernelSocketRouter` on socket use. */
+  activateSocketRouter?(): Promise<KernelSocketRouter | undefined>;
+  /** Return the active `KernelSocketRouter` without triggering network activation. */
+  currentSocketRouter?(): KernelSocketRouter | undefined;
 }
 /** "new" leads a fresh group; "inherit" joins the parent's group; a handle joins that group. */
 export type MemoryGroupLaunch = "new" | "inherit" | MemoryGroupHandle;
@@ -220,6 +226,8 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
   threaded?: ThreadLaunchOptions;
   /** Ownership moves to the broker, including all failed launch and termination paths. */
   network?: Preview1Network;
+  /** Optional Page-only outbound TCP connector policy (never serialized to guest Workers). */
+  networkConnect?: NetConnect;
   graphics?: GraphicsGrant;
   request: Omit<
     T,
@@ -234,6 +242,7 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
     | "memoryGroup"
     | "controlGrant"
     | "network"
+    | "socketLane"
     | "graphics"
   >;
   /** Join a memory group. Admission is reserved before the Worker is constructed. */

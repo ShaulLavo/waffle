@@ -25,9 +25,9 @@ function rememberFilesystem(client: VfsRuntimeClient): void {
   filesystem ??= client;
 }
 const adoptKernelFd = VfsRuntimeClient.prototype.adoptKernelFd;
-VfsRuntimeClient.prototype.adoptKernelFd = function (fd, kind) {
+VfsRuntimeClient.prototype.adoptKernelFd = function (fd, kind, expectedSlotIncarnation) {
   rememberFilesystem(this);
-  return adoptKernelFd.call(this, fd, kind);
+  return adoptKernelFd.call(this, fd, kind, expectedSlotIncarnation);
 };
 const close = DescriptorTable.prototype.close;
 DescriptorTable.prototype.close = function (fd) {

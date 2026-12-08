@@ -21,13 +21,11 @@ import {
   HOST_TTY_IMAGE_KEY,
   TtyController,
   type TtyCaller,
-  type TtyEndpointDescriptor,
   type TtyParkContext,
   type TtyTransferRecord,
 } from "../tty/controller.js";
 import { allocateTtyTable, TtyIoctl, TtyOpenFlag } from "../tty/table.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
-import { requestNeedsAttachment } from "./attachment.js";
 import {
   deliverTtyGroupSignal,
   deliverTtySessionLeaderSignal,
@@ -47,7 +45,10 @@ import { decodeOwnerRequestFrame, OwnerRequestKind } from "./request-codec.js";
 import { OwnerPipeDirectory } from "./pipe-directory.js";
 import { NamedPipeFence, OwnerFaulted, namedPipeIds } from "./pipe-fence.js";
 import {
+  addImagePark,
   checkSignalCaller,
+  clearImagePark,
+  encodeSignalMaskReply,
   serveExecCommit,
   serveGuestKillJob,
   serveGuestKillPid,
@@ -58,13 +59,20 @@ import {
   type OwnerSignalTarget,
 } from "./signals.js";
 import {
+  bodyNeedsAttachment,
+  encodeTtyDescriptorReply,
+  ForkContextFence,
   retireForkReservation,
   serveForkCancel,
   serveForkExec,
   serveForkExit,
   serveForkReserve,
+  type ForkFenceControlMessage,
+  type ForkFencePageMessage,
+  type ForkResumeTarget,
   type OwnerForkHost,
 } from "./fork.js";
+export type { ForkResumeTarget };
 import {
   serveSpawn,
   type OwnerImage,
@@ -112,6 +120,8 @@ export type OwnerControlMessage =
       readonly ttyTable?: SharedArrayBuffer;
       /** Whether fatal guest signals await a page `signal-ack` before completing the lane. */
       readonly acknowledgeSignals?: boolean;
+      /** Whether Phase 1 fork transitions fence the page socket lane before rewriting the slot table. */
+      readonly fenceForkContexts?: boolean;
     }
   | { readonly type: "release-root"; readonly key: number }
   /** Irrevocable exec-commit for a fenced generation: runs the mask-aware signal reset. */
@@ -190,6 +200,8 @@ export type OwnerControlMessage =
       readonly body: SharedArrayBuffer;
       /** TTY transfer holds inherited by this image; adopted atomically at registration. */
       readonly ttyTransfers?: readonly number[];
+      /** Optional socket lane SAB whose word 0 (`NET_WORD_PARK`) wakes on owner signals/retirement. */
+      readonly parkLane?: SharedArrayBuffer;
     }
   | { readonly type: "retire-image"; readonly key: number }
   /** Positive physical-stop proof for a guest image (or irrevocable pre-launch rollback). */
@@ -214,6 +226,7 @@ export type OwnerControlMessage =
   | { readonly type: "tty-session-leader-exit"; readonly root: number; readonly sessionId: number }
   /** Page reports a logical process exit to clear its per-process controlling terminal entry. */
   | { readonly type: "tty-process-exit"; readonly root: number; readonly logicalPid: number }
+  | ForkFenceControlMessage
   /** Page opens a host-held PTY master on `root` (`runtime.openTerminal`). */
   | {
       readonly type: "host-tty-open";
@@ -313,6 +326,7 @@ export type OwnerPageMessage =
       readonly transfer?: TtyTransferRecord;
       readonly errno?: number;
     }
+  | ForkFencePageMessage
   /** Reply to `host-tty-open`. */
   | {
       readonly type: "host-tty-opened";
@@ -367,6 +381,7 @@ export class ProcessOwnerService {
     number,
     { readonly root: number; resolve(result: number): void }
   >();
+  private readonly forkFence: ForkContextFence;
   private readonly hostTtyReads = new Map<number, { readonly root: number; cancel(): void }>();
   private nextSignalAck = 1;
   private nextTtyTransferId = 1;
@@ -390,6 +405,11 @@ export class ProcessOwnerService {
       faulted: () => this.faulted,
       ...(fenceRecheckMs === undefined ? {} : { recheckMs: fenceRecheckMs }),
     });
+    this.forkFence = new ForkContextFence(
+      (message) => this.postPageMessage(message),
+      () => this.faulted,
+      () => new OwnerFaulted(),
+    );
   }
 
   /** The realm is ending (a test's in-process owner): stop scanning lanes. */
@@ -397,6 +417,7 @@ export class ProcessOwnerService {
     this.doorbell?.stop();
     this.tick.stop();
     this.releaseAllSignalAcks();
+    this.forkFence.releaseAll();
   }
 
   handle(message: OwnerControlMessage): void {
@@ -473,8 +494,10 @@ export class ProcessOwnerService {
           ttys,
           jobControl: createLogicalStopStore((imageKey) => this.resolveLiveImageRow(imageKey)),
           vfsAllocator: message.vfsAllocator,
+          imageParks: new Map(),
           ...(message.machineId === undefined ? {} : { machineId: message.machineId }),
           ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
+          ...(message.fenceForkContexts ? { fenceForkContexts: true } : {}),
         };
         this.roots.set(message.key, root);
         return;
@@ -561,6 +584,10 @@ export class ProcessOwnerService {
       case "host-tty-close":
         this.roots.get(message.root)?.ttys.closeHold(HOST_TTY_IMAGE_KEY, message.endpointId);
         return;
+      case "fork-context-fenced":
+      case "fork-context-resumed":
+        this.forkFence.acknowledge(message.id, message.ok, message.errno);
+        return;
     }
   }
 
@@ -576,7 +603,11 @@ export class ProcessOwnerService {
     const root = this.roots.get(message.root);
     if (!root || !this.doorbell) return;
     const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
-    const image = {
+    const park =
+      message.parkLane && message.parkLane.byteLength >= 4
+        ? new Int32Array(message.parkLane, 0, 1)
+        : undefined;
+    const image: OwnerImage = {
       key: message.key,
       root,
       handle: { directory: message.directory, slot: message.slot, pid: message.pid },
@@ -589,8 +620,10 @@ export class ProcessOwnerService {
       ...(message.commandTransfer ? { commandTransfer: message.commandTransfer } : {}),
       ...(message.hostCommand ? { hostCommand: true } : {}),
       lane,
+      ...(park ? { park } : {}),
       retired: false,
     };
+    if (park) addImagePark(root, message.pid, park);
     if (message.ttyTransfers && !this.adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
       return;
     }
@@ -633,6 +666,7 @@ export class ProcessOwnerService {
 
   private failRejectedImage(image: OwnerImage): void {
     image.retired = true;
+    clearImagePark(image, true);
     try {
       const outcome = directoryState(image.handle).signals.outcome;
       try {
@@ -751,6 +785,7 @@ export class ProcessOwnerService {
     this.roots.delete(key);
     this.releasedRoots.add(key);
     this.releaseRootSignalAcks(key);
+    this.forkFence.releaseRoot(key);
     this.cancelRootHostTtyReads(key);
     this.rootUnreferenced(key);
   }
@@ -1040,7 +1075,10 @@ export class ProcessOwnerService {
   private retire(key: number): void {
     const image = this.images.get(key);
     if (image?.retired) return;
-    if (image) image.retired = true;
+    if (image) {
+      image.retired = true;
+      clearImagePark(image, true);
+    }
     this.doorbell?.delete(key);
     // Ends the image's claimed fences: their sequence state goes with the image.
     this.received.delete(key);
@@ -1070,6 +1108,10 @@ export class ProcessOwnerService {
       forkDisposed: (imageKey, pid) => {
         this.postPageMessage({ type: "fork-disposed", key: imageKey, pid });
       },
+      fenceForkContext: (img) =>
+        img.root.fenceForkContexts && !this.faulted
+          ? this.forkFence.fence(img.root.key, img.key).catch(() => {})
+          : Promise.resolve(),
     });
   }
 
@@ -1493,7 +1535,7 @@ export class ProcessOwnerService {
     id: number,
     request: unknown,
   ): Promise<number> {
-    if (needsAttachment(request) && lane.attached() !== id)
+    if (bodyNeedsAttachment(request) && lane.attached() !== id)
       throw new ProcessError(ProcessErrno.INVAL, "spawn attachment was not posted");
     const named = namedPipeIds(request);
     if (named.length) await this.fence.wait(image, lane, named);
@@ -1508,7 +1550,7 @@ export class ProcessOwnerService {
     signals: import("../signals.js").ForkExecSignalInit,
     request: unknown,
   ): Promise<number> {
-    if (needsAttachment(request) && lane.attached() !== id)
+    if (bodyNeedsAttachment(request) && lane.attached() !== id)
       throw new ProcessError(ProcessErrno.INVAL, "fork-exec attachment was not posted");
     const named = namedPipeIds(request);
     if (named.length) await this.fence.wait(image, lane, named);
@@ -1522,6 +1564,14 @@ export class ProcessOwnerService {
       forkDisposed: (key, pid) => {
         this.postPageMessage({ type: "fork-disposed", key, pid });
       },
+      fenceForkContext: (img) =>
+        img.root.fenceForkContexts && !this.faulted
+          ? this.forkFence.fence(img.root.key, img.key)
+          : Promise.resolve(),
+      resumeForkContext: (img, target) =>
+        img.root.fenceForkContexts && !img.retired && !this.faulted && this.live(img.root)
+          ? this.forkFence.resume(img.root.key, img.key, target)
+          : Promise.resolve(),
       fault: (error) => {
         this.faultOwner(error);
         throw new OwnerFaulted();
@@ -1568,6 +1618,8 @@ export class ProcessOwnerService {
     this.tick.stop();
     this.fence.changed();
     this.releaseAllSignalAcks();
+    this.forkFence.releaseAll();
+    for (const image of this.images.values()) clearImagePark(image, true);
     this.hostTtyReads.clear();
     for (const root of this.roots.values()) root.ttys.dispose();
     this.reportFault(error);
@@ -1597,36 +1649,8 @@ export class ProcessOwnerService {
   }
 }
 
-function encodeSignalMaskReply(mask: bigint): Uint8Array {
-  const out = new Uint8Array(8);
-  new DataView(out.buffer).setBigUint64(0, mask, true);
-  return out;
-}
-
-function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Array {
-  const out = new Uint8Array(16);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, info.slot >>> 0, true);
-  view.setUint32(4, info.generation >>> 0, true);
-  view.setUint32(8, info.endpointId >>> 0, true);
-  let roleWord = 1;
-  if (info.role === "master") roleWord = 0;
-  else if (info.viaCtty) roleWord = 3;
-  view.setUint32(12, roleWord, true);
-  return out;
-}
-
 function reportError(error: unknown): void {
   queueMicrotask(() => {
     throw error;
-  });
-}
-/** Whether a request as sent needs an attachment. A malformed body is refused later, by P. */
-function needsAttachment(request: unknown): boolean {
-  const body = request as { resources?: unknown; launchData?: unknown } | null;
-  if (!body || typeof body !== "object" || !Array.isArray(body.resources)) return false;
-  return requestNeedsAttachment({
-    resources: body.resources,
-    launchData: body.launchData === true,
   });
 }

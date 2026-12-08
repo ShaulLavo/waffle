@@ -34,6 +34,7 @@ const runners = [
   "tests/browser-navigation-browser-runner.ts",
   "tests/network-browser-runner.ts",
   "tests/network-listener-browser-runner.ts",
+  "tests/n1-runtime-net-browser-runner.ts",
   "tests/threads-runtime-browser-runner.ts",
   "tests/link-browser-runner.ts",
   "tests/guest-watch-browser-runner.ts",

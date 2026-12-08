@@ -22,6 +22,25 @@ import {
 } from "../../core/control/errno.js";
 import { isIpv4MappedAddress, tcpAddress } from "./address.js";
 import {
+  NET_IPV6_V6ONLY,
+  NET_SOL_IPV6,
+  NET_SOL_SOCKET,
+  NET_SOL_TCP,
+  NET_SO_ACCEPTCONN,
+  NET_SO_DOMAIN,
+  NET_SO_ERROR,
+  NET_SO_KEEPALIVE,
+  NET_SO_LINGER,
+  NET_SO_PROTOCOL,
+  NET_SO_RCVBUF,
+  NET_SO_RCVTIMEO,
+  NET_SO_REUSEADDR,
+  NET_SO_SNDBUF,
+  NET_SO_SNDTIMEO,
+  NET_SO_TYPE,
+  NET_TCP_NODELAY,
+} from "./socket-lane-layout.js";
+import {
   BACKLOG_FULL,
   BacklogWaitQueue,
   LoopbackSocket,
@@ -39,6 +58,12 @@ import type { NetConnect } from "./outbound.js";
 import { OutboundSocket, type OutboundSink } from "./outbound-socket.js";
 import { AGAIN, type NetError, type PeerAddr } from "./protocol.js";
 import { abstractNameError } from "./unix-paths.js";
+
+function abstractInputError(name: string, pathBytes?: Uint8Array): number {
+  if (!pathBytes) return abstractNameError(name);
+  if (pathBytes.byteLength < 2 || pathBytes.byteLength > 108 || pathBytes[0] !== 0) return EINVAL;
+  return 0;
+}
 
 /** Wire domain values for `runtime_net`. */
 export const NetDomain = {
@@ -81,7 +106,7 @@ export type KernelSocketAddr =
       readonly port: number;
       readonly scopeId: number;
     }
-  | { readonly domain: 3; readonly path: string };
+  | { readonly domain: 3; readonly path: string; readonly pathBytes?: Uint8Array };
 
 export type KernelSocketState =
   | "unbound"
@@ -106,7 +131,7 @@ export interface PendingAcceptEntry {
 export type BacklogWaitOutcome = "space" | "closed" | "ebadf";
 
 interface WaitingOnListener {
-  cancel(notifyEbadf: boolean): void;
+  cancel(notifyOutcome: BacklogWaitOutcome | undefined): void;
 }
 
 export type ConnectResult =
@@ -134,9 +159,18 @@ class ReceiveQueue {
   private readonly chunks: Uint8Array[] = [];
   private headOffset = 0;
   private queued = 0;
+  private consumedTotal = 0;
 
   get length(): number {
     return this.queued;
+  }
+
+  get streamHeadOffset(): number {
+    return this.consumedTotal;
+  }
+
+  get streamTailOffset(): number {
+    return this.consumedTotal + this.queued;
   }
 
   push(bytes: Uint8Array): void {
@@ -181,10 +215,12 @@ class ReceiveQueue {
       }
     }
     this.queued -= written;
+    this.consumedTotal += written;
     return out;
   }
 
   clear(): void {
+    this.consumedTotal += this.queued;
     this.chunks.length = 0;
     this.headOffset = 0;
     this.queued = 0;
@@ -199,6 +235,28 @@ function clampBacklog(domain: NetDomainValue, backlog: number): number {
 
 function clampSockBuf(size: number): number {
   return Math.max(MIN_SOCKBUF, Math.min(SOCKET_RECEIVE_WINDOW, size));
+}
+
+function encodeOptionInt32(value: number): Uint8Array {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setInt32(0, value | 0, true);
+  return out;
+}
+
+function encodeOptionLinger(onoff: boolean, lingerSec: number): Uint8Array {
+  const out = new Uint8Array(8);
+  const view = new DataView(out.buffer);
+  view.setInt32(0, onoff ? 1 : 0, true);
+  view.setInt32(4, lingerSec | 0, true);
+  return out;
+}
+
+function encodeOptionTimeval(sec: bigint, usec: bigint): Uint8Array {
+  const out = new Uint8Array(16);
+  const view = new DataView(out.buffer);
+  view.setBigInt64(0, sec, true);
+  view.setBigInt64(8, usec, true);
+  return out;
 }
 
 function mapNetErrorCode(code: string | undefined): number {
@@ -292,12 +350,13 @@ export class KernelSocketEndpoint {
   destroyed = false;
 
   readonly pendingAccepts: PendingAcceptEntry[] = [];
-  waitingOnListener: WaitingOnListener | undefined;
+  private readonly waitingOnListeners = new Set<WaitingOnListener>();
 
   private readonly backlogQueue = new BacklogWaitQueue();
   private readonly recvQueue = new ReceiveQueue();
   private readonly observers = new Set<() => void>();
   private transport: ActiveTransport | undefined;
+  private outboundAttemptGen = 0;
   private registration: ListenerRegistration | undefined;
   private soError = 0;
   private backlogLimit = 0;
@@ -317,6 +376,16 @@ export class KernelSocketEndpoint {
 
   get queuedBytes(): number {
     return this.recvQueue.length;
+  }
+
+  /** Monotonic stream byte offset of the first currently-queued unread byte. */
+  get recvHeadOffset(): number {
+    return this.recvQueue.streamHeadOffset;
+  }
+
+  /** Monotonic stream byte offset immediately past the last currently-queued unread byte. */
+  get recvTailOffset(): number {
+    return this.recvQueue.streamTailOffset;
   }
 
   get currentBacklogLimit(): number {
@@ -351,6 +420,115 @@ export class KernelSocketEndpoint {
     return 0;
   }
 
+  /** Read a POSIX socket option payload for `runtime_net.getsockopt` (`undefined` = `ENOPROTOOPT`). */
+  getOption(level: number, optname: number): Uint8Array | undefined {
+    if (level === NET_SOL_SOCKET) return this.getSolSocketOption(optname);
+    if (level === NET_SOL_TCP && optname === NET_TCP_NODELAY && this.domain !== NetDomain.UNIX) {
+      return encodeOptionInt32(this.tcpNoDelay ? 1 : 0);
+    }
+    if (level === NET_SOL_IPV6 && optname === NET_IPV6_V6ONLY && this.domain === NetDomain.INET6) {
+      return encodeOptionInt32(this.v6only ? 1 : 0);
+    }
+    return undefined;
+  }
+
+  /** Write a POSIX socket option payload for `runtime_net.setsockopt` (returns WASI errno). */
+  setOption(level: number, optname: number, payload: Uint8Array): number {
+    if (level === NET_SOL_SOCKET) return this.setSolSocketOption(optname, payload);
+    if (level === NET_SOL_TCP && optname === NET_TCP_NODELAY) {
+      if (this.domain === NetDomain.UNIX) return ENOPROTOOPT;
+      if (payload.byteLength !== 4) return EINVAL;
+      this.tcpNoDelay = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
+      return 0;
+    }
+    if (level === NET_SOL_IPV6 && optname === NET_IPV6_V6ONLY) {
+      if (this.domain !== NetDomain.INET6) return ENOPROTOOPT;
+      if (payload.byteLength !== 4) return EINVAL;
+      const enabled = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
+      return this.setV6Only(enabled);
+    }
+    return ENOPROTOOPT;
+  }
+
+  private getSolSocketOption(optname: number): Uint8Array | undefined {
+    switch (optname) {
+      case NET_SO_TYPE:
+        return encodeOptionInt32(this.type);
+      case NET_SO_DOMAIN:
+        return encodeOptionInt32(this.domain);
+      case NET_SO_PROTOCOL:
+        return encodeOptionInt32(this.protocol);
+      case NET_SO_ACCEPTCONN:
+        return encodeOptionInt32(this.state === "listening" ? 1 : 0);
+      case NET_SO_ERROR:
+        return encodeOptionInt32(this.takeSoError());
+      case NET_SO_REUSEADDR:
+        return encodeOptionInt32(this.reuseAddr ? 1 : 0);
+      case NET_SO_KEEPALIVE:
+        return encodeOptionInt32(this.keepAlive ? 1 : 0);
+      case NET_SO_SNDBUF:
+        return encodeOptionInt32(this.sndBuf);
+      case NET_SO_RCVBUF:
+        return encodeOptionInt32(this.rcvBuf);
+      case NET_SO_LINGER:
+        return encodeOptionLinger(this.lingerOn, this.lingerSec);
+      case NET_SO_RCVTIMEO:
+        return encodeOptionTimeval(this.rcvTimeoSec, this.rcvTimeoUsec);
+      case NET_SO_SNDTIMEO:
+        return encodeOptionTimeval(this.sndTimeoSec, this.sndTimeoUsec);
+      default:
+        return undefined;
+    }
+  }
+
+  private setSolSocketOption(optname: number, payload: Uint8Array): number {
+    switch (optname) {
+      case NET_SO_TYPE:
+      case NET_SO_DOMAIN:
+      case NET_SO_PROTOCOL:
+      case NET_SO_ACCEPTCONN:
+      case NET_SO_ERROR:
+        return ENOPROTOOPT;
+      case NET_SO_REUSEADDR:
+      case NET_SO_KEEPALIVE:
+      case NET_SO_SNDBUF:
+      case NET_SO_RCVBUF: {
+        if (payload.byteLength !== 4) return EINVAL;
+        const val = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true);
+        if (optname === NET_SO_REUSEADDR) this.reuseAddr = val !== 0;
+        else if (optname === NET_SO_KEEPALIVE) this.keepAlive = val !== 0;
+        else if (optname === NET_SO_SNDBUF) this.setBufferSize("snd", val);
+        else this.setBufferSize("rcv", val);
+        return 0;
+      }
+      case NET_SO_LINGER: {
+        if (payload.byteLength !== 8) return EINVAL;
+        const view = new DataView(payload.buffer, payload.byteOffset, 8);
+        this.lingerOn = view.getInt32(0, true) !== 0;
+        this.lingerSec = Math.max(0, view.getInt32(4, true));
+        return 0;
+      }
+      case NET_SO_RCVTIMEO:
+      case NET_SO_SNDTIMEO: {
+        if (payload.byteLength !== 16) return EINVAL;
+        const view = new DataView(payload.buffer, payload.byteOffset, 16);
+        const sec = view.getBigInt64(0, true);
+        const usec = view.getBigInt64(8, true);
+        if (sec < 0n || usec < 0n || usec >= 1_000_000n) return EINVAL;
+        if (optname === NET_SO_RCVTIMEO) {
+          this.rcvTimeoSec = sec;
+          this.rcvTimeoUsec = usec;
+        } else {
+          this.sndTimeoSec = sec;
+          this.sndTimeoUsec = usec;
+        }
+        return 0;
+      }
+      default:
+        return ENOPROTOOPT;
+    }
+  }
+
   /** Subscribe to any readiness or lifecycle transition on this endpoint. */
   onStateChange(listener: () => void): () => void {
     this.observers.add(listener);
@@ -377,11 +555,12 @@ export class KernelSocketEndpoint {
       return { readable: false, writable: false, hangup: false, error: this.soError !== 0 };
     }
     if (this.state !== "connected") {
+      const hasError = this.soError !== 0;
       return {
-        readable: false,
-        writable: false,
-        hangup: false,
-        error: this.soError !== 0,
+        readable: hasError,
+        writable: hasError,
+        hangup: hasError,
+        error: hasError,
       };
     }
     const readable =
@@ -390,7 +569,8 @@ export class KernelSocketEndpoint {
       this.peerReset ||
       this.shutRd ||
       this.soError !== 0;
-    const writable = !this.shutWr && !this.peerReset && this.transportWritableNow();
+    const writable =
+      (!this.shutWr && !this.peerReset && this.transportWritableNow()) || this.soError !== 0;
     const hangup = this.peerReset || (this.peerEnded && this.shutWr);
     return { readable, writable, hangup, error: this.soError !== 0 || this.peerReset };
   }
@@ -442,17 +622,27 @@ export class KernelSocketEndpoint {
   }
 
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
-  createOutboundSink(): OutboundSink {
+  createOutboundSink(shouldAbortConnect?: () => boolean): OutboundSink {
+    const attemptGen = ++this.outboundAttemptGen;
     let pendingLocal: PeerAddr | undefined;
     let pendingPeer: PeerAddr | undefined;
+    const stale = () => attemptGen !== this.outboundAttemptGen;
     return {
       open: (local, peer) => {
-        if (this.fdsClosed || this.state !== "connecting") return;
+        if (stale() || this.fdsClosed || this.state !== "connecting") return;
+        if (shouldAbortConnect?.()) {
+          this.abortPendingConnect();
+          return;
+        }
         pendingLocal = local;
         pendingPeer = peer;
       },
       ready: () => {
-        if (this.fdsClosed || this.state !== "connecting") return;
+        if (stale() || this.fdsClosed || this.state !== "connecting") return;
+        if (shouldAbortConnect?.()) {
+          this.abortPendingConnect();
+          return;
+        }
         if (!this.localAddr && pendingLocal) {
           this.localAddr = peerAddrToKernel(this.domain, pendingLocal);
         }
@@ -463,6 +653,7 @@ export class KernelSocketEndpoint {
         this.notifyChange();
       },
       data: (bytes) => {
+        if (stale()) return;
         if (this.fdsClosed || this.shutRd) {
           this.transport?.socket.consumed(bytes.byteLength);
           return;
@@ -471,14 +662,16 @@ export class KernelSocketEndpoint {
         this.notifyChange();
       },
       end: () => {
-        if (this.peerEnded) return;
+        if (stale() || this.peerEnded) return;
         this.peerEnded = true;
         this.notifyChange();
       },
       writable: () => {
+        if (stale()) return;
         this.notifyChange();
       },
       error: (failure: NetError) => {
+        if (stale()) return;
         const errno = mapNetErrorCode(failure.code);
         this.setSoError(errno);
         if (this.state === "connecting") {
@@ -490,6 +683,17 @@ export class KernelSocketEndpoint {
         this.notifyChange();
       },
     };
+  }
+
+  /** Abort and disarm an in-flight blocking outbound connect attempt (I10 cancel-before-effect). */
+  abortPendingConnect(): void {
+    if (this.state !== "connecting") return;
+    this.outboundAttemptGen++;
+    const active = this.transport;
+    this.transport = undefined;
+    this.state = this.registration ? "bound" : "unbound";
+    active?.socket.close();
+    this.notifyChange();
   }
 
   setTransport(transport: ActiveTransport | undefined): void {
@@ -586,34 +790,48 @@ export class KernelSocketEndpoint {
     listener: PathListener,
     wake: (reason: BacklogWaitOutcome) => void,
   ): () => void {
-    this.cancelWaitingOnListener();
     let settled = false;
     const unsubscribe = listener.waitForBacklogSpace?.((outcome) => {
       if (settled) return;
       settled = true;
-      if (this.waitingOnListener === handle) this.waitingOnListener = undefined;
+      this.waitingOnListeners.delete(handle);
       wake(outcome);
     });
     const handle: WaitingOnListener = {
-      cancel: (notifyEbadf: boolean) => {
+      cancel: (notifyOutcome: BacklogWaitOutcome | undefined) => {
         if (settled) return;
         settled = true;
+        this.waitingOnListeners.delete(handle);
         unsubscribe?.();
-        if (notifyEbadf) wake("ebadf");
+        if (notifyOutcome !== undefined) wake(notifyOutcome);
       },
     };
-    this.waitingOnListener = handle;
+    this.waitingOnListeners.add(handle);
     return () => {
-      if (this.waitingOnListener === handle) this.waitingOnListener = undefined;
-      handle.cancel(false);
+      handle.cancel(undefined);
     };
   }
 
+  /** Number of active backlog waiters parked on behalf of this connecting endpoint. */
+  waitingOnListenerCount(): number {
+    return this.waitingOnListeners.size;
+  }
+
   cancelWaitingOnListener(notifyEbadf = false): void {
-    const waiting = this.waitingOnListener;
-    if (!waiting) return;
-    this.waitingOnListener = undefined;
-    waiting.cancel(notifyEbadf);
+    this.settleWaitingOnListeners(notifyEbadf ? "ebadf" : undefined);
+  }
+
+  wakeWaitingOnListeners(): void {
+    this.settleWaitingOnListeners("space");
+  }
+
+  private settleWaitingOnListeners(notifyOutcome: BacklogWaitOutcome | undefined): void {
+    if (this.waitingOnListeners.size === 0) return;
+    const waiters = Array.from(this.waitingOnListeners);
+    this.waitingOnListeners.clear();
+    for (const waiter of waiters) {
+      waiter.cancel(notifyOutcome);
+    }
   }
 
   /** Capture an immutable contiguous peek snapshot without removing bytes or releasing credit. */
@@ -846,16 +1064,19 @@ export class KernelSocketTable {
   }
 
   /** Bind an `AF_UNIX` abstract-namespace socket (`accepting = false` until `listen()`). */
-  bindUnixAbstract(endpoint: KernelSocketEndpoint, name: string): number {
+  bindUnixAbstract(endpoint: KernelSocketEndpoint, name: string, pathBytes?: Uint8Array): number {
     if (this.disposed || endpoint.fdsClosed) return EBADF;
     if (endpoint.domain !== NetDomain.UNIX) return EINVAL;
     if (endpoint.state !== "unbound") return EINVAL;
-    const err = abstractNameError(name);
+    const err = abstractInputError(name, pathBytes);
     if (err !== 0) return err;
-    const listener = this.createPathListener(endpoint, { domain: 3, path: name });
+    const localAddr: KernelSocketAddr = pathBytes
+      ? { domain: 3, path: name, pathBytes }
+      : { domain: 3, path: name };
+    const listener = this.createPathListener(endpoint, localAddr);
     const bound = this.namespace.listenAbstract(name, listener);
     if (bound !== 0) return bound;
-    endpoint.localAddr = { domain: 3, path: name };
+    endpoint.localAddr = localAddr;
     endpoint.setRegistration({ kind: "unix-abstract", listener }, 0);
     endpoint.state = "bound";
     return 0;
@@ -865,7 +1086,12 @@ export class KernelSocketTable {
    * Bind an `AF_UNIX` pathname socket using a pre-reserved listener slot (`reservePathListener`)
    * and mount-disambiguated `SocketKey` from `bindProcessSocketPath`.
    */
-  bindUnixPath(endpoint: KernelSocketEndpoint, key: SocketKey, displayPath: string): number {
+  bindUnixPath(
+    endpoint: KernelSocketEndpoint,
+    key: SocketKey,
+    displayPath: string,
+    pathBytes?: Uint8Array,
+  ): number {
     if (this.disposed || endpoint.fdsClosed) {
       this.namespace.releasePathListener();
       return EBADF;
@@ -874,7 +1100,9 @@ export class KernelSocketTable {
       this.namespace.releasePathListener();
       return EINVAL;
     }
-    const localAddr: KernelSocketAddr = { domain: 3, path: displayPath };
+    const localAddr: KernelSocketAddr = pathBytes
+      ? { domain: 3, path: displayPath, pathBytes }
+      : { domain: 3, path: displayPath };
     const listener = this.createPathListener(endpoint, localAddr);
     const bound = this.namespace.listenPath(key, listener);
     if (bound !== 0) return bound;
@@ -924,6 +1152,7 @@ export class KernelSocketTable {
     endpoint: KernelSocketEndpoint,
     addr: KernelSocketAddr,
     outboundConnect?: NetConnect,
+    shouldAbortConnect?: () => boolean,
   ): ConnectResult {
     if (this.disposed || endpoint.fdsClosed) return { kind: "error", errno: EBADF };
     if (endpoint.domain === NetDomain.UNIX || addr.domain !== endpoint.domain) {
@@ -975,7 +1204,7 @@ export class KernelSocketTable {
     if (sourceLocal) return { kind: "error", errno: EADDRNOTAVAIL };
     const outbound = new OutboundSocket(
       { host: addr.address, port: addr.port },
-      endpoint.createOutboundSink(),
+      endpoint.createOutboundSink(shouldAbortConnect),
       () => {},
     );
     endpoint.setTransport({ kind: "outbound", socket: outbound });
@@ -989,24 +1218,29 @@ export class KernelSocketTable {
     endpoint: KernelSocketEndpoint,
     key: SocketKey,
     displayPath: string,
+    pathBytes?: Uint8Array,
   ): ConnectResult {
     return this.connectUnixTarget(
       endpoint,
       () => this.namespace.connectPath(key, endpoint.createLoopbackSink()),
       () => this.namespace.getPathListener(key),
-      { domain: 3, path: displayPath },
+      pathBytes ? { domain: 3, path: displayPath, pathBytes } : { domain: 3, path: displayPath },
     );
   }
 
   /** Connect an `AF_UNIX` endpoint to an abstract-namespace name. */
-  connectUnixAbstract(endpoint: KernelSocketEndpoint, name: string): ConnectResult {
-    const invalid = abstractNameError(name);
+  connectUnixAbstract(
+    endpoint: KernelSocketEndpoint,
+    name: string,
+    pathBytes?: Uint8Array,
+  ): ConnectResult {
+    const invalid = abstractInputError(name, pathBytes);
     if (invalid !== 0) return { kind: "error", errno: invalid };
     return this.connectUnixTarget(
       endpoint,
       () => this.namespace.connectAbstract(name, endpoint.createLoopbackSink()),
       () => this.namespace.getAbstractListener(name),
-      { domain: 3, path: name },
+      pathBytes ? { domain: 3, path: name, pathBytes } : { domain: 3, path: name },
     );
   }
 
@@ -1026,6 +1260,7 @@ export class KernelSocketTable {
       endpoint.setTransport({ kind: "loopback", socket: result });
       endpoint.peerAddr = peerAddr;
       endpoint.state = "connected";
+      endpoint.wakeWaitingOnListeners();
       endpoint.notifyChange();
       return { kind: "connected" };
     }

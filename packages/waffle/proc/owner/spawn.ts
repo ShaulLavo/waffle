@@ -95,6 +95,10 @@ export interface OwnerRoot {
   readonly machineId?: string;
   /** Whether fatal guest signals wait for the page's synchronous host-revocation acknowledgement. */
   readonly acknowledgeSignals?: boolean;
+  /** Whether Phase 1 fork transitions fence the page socket lane before rewriting the slot table. */
+  readonly fenceForkContexts?: boolean;
+  /** Per-pid non-recycled park words (e.g. `NET_WORD_PARK`) registered by active images. */
+  readonly imageParks?: Map<number, Set<Int32Array>>;
 }
 
 /** Active Phase 1 fork child context bound to an image while child mode executes (I7). */
@@ -130,6 +134,8 @@ export interface OwnerImage {
   readonly commandTransfer?: SharedArrayBuffer;
   readonly hostCommand?: boolean;
   readonly lane: OwnerLaneView;
+  /** Per-lane park word woken on owner signal delivery and image retirement, cleared before `image-settled`. */
+  park?: Int32Array;
   retired: boolean;
   forkReservation?: OwnerForkReservation;
   activeChildContext?: OwnerActiveChildContext;

@@ -51,6 +51,8 @@ export interface Stream {
   tryRead?(chunks: readonly Uint8Array[]): number;
   tryWrite?(chunks: readonly Uint8Array[]): number;
   readiness(): Readiness;
+  /** Optional cleanup hook called when a poll loop finishes observing this stream. */
+  unwatchReadiness?(): void;
   /** Shared sequence incremented and notified after readiness changes. */
   readonly notification?: Int32Array;
   recv?(chunks: readonly Uint8Array[], waitall: boolean): number;
@@ -568,6 +570,13 @@ export class DescriptorTable {
       if (typeof duped === "number") return duped;
       this.#applyKernelBinding(binding, duped, true);
       return 0;
+    }
+    if (
+      binding.resource.kind === "socket" &&
+      !existing.snapshot &&
+      control.readSlot(handle) === "closed"
+    ) {
+      return -8;
     }
     if (retainExisting) control.retainHandle(handle);
     if (binding.cloexec) {

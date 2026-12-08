@@ -52,13 +52,130 @@ import {
   type PreparedSpawn,
   type PreparedStage,
 } from "./spawn.js";
+import { requestNeedsAttachment } from "./attachment.js";
+import type { TtyEndpointDescriptor } from "../tty/controller.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, requestLogicalStop } from "./stop.js";
+
+/** Encode a 16-byte TTY endpoint descriptor reply payload. */
+export function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Array {
+  const out = new Uint8Array(16);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, info.slot >>> 0, true);
+  view.setUint32(4, info.generation >>> 0, true);
+  view.setUint32(8, info.endpointId >>> 0, true);
+  let roleWord = 1;
+  if (info.role === "master") roleWord = 0;
+  else if (info.viaCtty) roleWord = 3;
+  view.setUint32(12, roleWord, true);
+  return out;
+}
+
+/** Whether a request body needs a launch attachment before Turn P. */
+export function bodyNeedsAttachment(request: unknown): boolean {
+  const body = request as { resources?: unknown; launchData?: unknown } | null;
+  if (!body || typeof body !== "object" || !Array.isArray(body.resources)) return false;
+  return requestNeedsAttachment({
+    resources: body.resources,
+    launchData: body.launchData === true,
+  });
+}
+
+/** Target context for resuming a Page socket lane after a Phase 1 fork rewrite. */
+export type ForkResumeTarget =
+  | { readonly kind: "child"; readonly vfsPid: number; readonly contextKey: bigint }
+  | { readonly kind: "parent" };
+
+/** Control messages from Page acknowledging fork socket-lane fence/resume. */
+export type ForkFenceControlMessage =
+  | {
+      readonly type: "fork-context-fenced";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly errno?: number;
+    }
+  | {
+      readonly type: "fork-context-resumed";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly errno?: number;
+    };
+
+/** Page-bound messages requesting pre-rewrite fork fence / post-rewrite fork resume. */
+export type ForkFencePageMessage =
+  | { readonly type: "fence-fork-context"; readonly id: number; readonly imageKey: number }
+  | {
+      readonly type: "resume-fork-context";
+      readonly id: number;
+      readonly imageKey: number;
+      readonly target: ForkResumeTarget;
+    };
+
+/** Tracks pending Page acknowledgements for pre-rewrite fork fence and post-rewrite resume (I7). */
+export class ForkContextFence {
+  private readonly pending = new Map<
+    number,
+    { readonly root: number; resolve(): void; reject(error: unknown): void }
+  >();
+  private nextId = 1;
+
+  constructor(
+    private readonly post: (message: ForkFencePageMessage) => boolean,
+    private readonly isFaulted: () => boolean,
+    private readonly faultError: () => Error,
+  ) {}
+
+  acknowledge(id: number, ok: boolean, errno?: number): void {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    if (ok) entry.resolve();
+    else entry.reject(new ProcessError(errno ?? 29, "page fork fence failed"));
+  }
+
+  releaseRoot(root: number): void {
+    for (const [id, entry] of Array.from(this.pending)) {
+      if (entry.root !== root) continue;
+      this.pending.delete(id);
+      entry.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"));
+    }
+  }
+
+  releaseAll(): void {
+    const error = new ProcessError(29, "process owner stopped");
+    for (const entry of Array.from(this.pending.values())) entry.reject(error);
+    this.pending.clear();
+  }
+
+  fence(root: number, imageKey: number): Promise<void> {
+    return this.request(root, (id) => ({ type: "fence-fork-context", id, imageKey }));
+  }
+
+  resume(root: number, imageKey: number, target: ForkResumeTarget): Promise<void> {
+    return this.request(root, (id) => ({ type: "resume-fork-context", id, imageKey, target }));
+  }
+
+  private request(root: number, build: (id: number) => ForkFencePageMessage): Promise<void> {
+    if (this.isFaulted()) return Promise.reject(this.faultError());
+    const id = this.nextId++;
+    const deferred = Promise.withResolvers<void>();
+    this.pending.set(id, { root, resolve: deferred.resolve, reject: deferred.reject });
+    if (!this.post(build(id))) {
+      this.pending.delete(id);
+      return Promise.reject(this.faultError());
+    }
+    return deferred.promise;
+  }
+}
 
 export interface OwnerForkHost extends OwnerSpawnHost {
   /** Fault the process owner immediately (e.g. on `KernelLaneLost` or unexpected kernel rejection) and abort the turn. */
   fault(error: unknown): never;
   /** Notify the page that a fork reservation `(key, pid)` was disposed without launch/preset. */
   forkDisposed?(key: number, pid: number): void;
+  /** Pre-rewrite Phase 1 fork fence (I7): freeze Page socket lanes for `image` before rewriting its slot table. */
+  fenceForkContext?(image: OwnerImage): Promise<void>;
+  /** Post-rewrite Phase 1 fork resume (I7): switch Page socket lanes for `image` to `target` and un-fence. */
+  resumeForkContext?(image: OwnerImage, target: ForkResumeTarget): Promise<void>;
 }
 
 function releaseChildTtyHolds(image: OwnerImage, reservation: OwnerForkReservation): void {
@@ -131,11 +248,24 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
 
   let childVfsPid = 0;
   let childContextKey = 0n;
+  let fenced = false;
   if (host.kernel) {
     childVfsPid = Atomics.add(new Int32Array(image.root.vfsAllocator), 1, 1);
     try {
+      if (host.fenceForkContext) {
+        await host.fenceForkContext(image);
+        fenced = true;
+      }
+      if (image.retired) {
+        releaseReservedDirectoryRow(directory, reservedSlot, childPid);
+        releaseDirectoryTerminalCredit(directory);
+        return -ProcessErrno.SRCH;
+      }
       childContextKey = await host.kernel.forkEnterChild(image.vfsLaneId!, childVfsPid, childPid);
     } catch (error) {
+      if (fenced && !image.retired) {
+        await host.resumeForkContext?.(image, { kind: "parent" }).catch(() => {});
+      }
       releaseReservedDirectoryRow(directory, reservedSlot, childPid);
       releaseDirectoryTerminalCredit(directory);
       if (error instanceof KernelLaneLost) host.fault(error);
@@ -148,6 +278,24 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
     releaseReservedDirectoryRow(directory, reservedSlot, childPid);
     releaseDirectoryTerminalCredit(directory);
     return -ProcessErrno.SRCH;
+  }
+
+  if (host.kernel && fenced && host.resumeForkContext) {
+    try {
+      await host.resumeForkContext(image, {
+        kind: "child",
+        vfsPid: childVfsPid,
+        contextKey: childContextKey,
+      });
+    } catch (error) {
+      await retireAbortedForkChild(image, childContextKey, host);
+      if (!image.retired) {
+        await host.resumeForkContext(image, { kind: "parent" }).catch(() => {});
+      }
+      releaseReservedDirectoryRow(directory, reservedSlot, childPid);
+      releaseDirectoryTerminalCredit(directory);
+      return forkFailure(error);
+    }
   }
 
   image.forkReservation = {
@@ -181,11 +329,14 @@ async function exitForkChildForTerminalCommit(
   const active = image.activeChildContext;
   if (active && host.kernel) {
     try {
+      await host.fenceForkContext?.(image);
       await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, "exit");
+      image.activeChildContext = undefined;
+      if (!image.retired) await host.resumeForkContext?.(image, { kind: "parent" });
     } catch (error) {
+      image.activeChildContext = undefined;
       host.fault(error);
     }
-    image.activeChildContext = undefined;
   }
   return reservation;
 }
@@ -439,7 +590,9 @@ export async function serveForkExec(
 
   if (active && host.kernel) {
     try {
+      await host.fenceForkContext?.(image);
       await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, "exec-commit");
+      if (!image.retired) await host.resumeForkContext?.(image, { kind: "parent" });
     } catch (error) {
       host.fault(error);
     }
@@ -529,11 +682,13 @@ export async function retireForkReservation(
     readonly kernel?: LaneKernel;
     fault(error: unknown): void;
     forkDisposed?(key: number, pid: number): void;
+    fenceForkContext?(image: OwnerImage): Promise<void>;
   },
 ): Promise<boolean> {
   const active = image.activeChildContext;
   if (active) {
     image.activeChildContext = undefined;
+    await host.fenceForkContext?.(image).catch(() => {});
     if (!(await exitForkChildOnRetire(active, host))) return false;
   }
   const reservation = image.forkReservation;

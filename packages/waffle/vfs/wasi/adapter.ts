@@ -290,7 +290,18 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   /** Take ownership of a kernel fd the page cloned into this process's own table. */
-  adoptKernelFd(fd: number, kind: FileStat["kind"]): FileHandle {
+  adoptKernelFd(fd: number, kind: FileStat["kind"], expectedSlotIncarnation?: number): FileHandle {
+    if (expectedSlotIncarnation !== undefined) {
+      const liveIncarnation = this.slotIncarnationFor(fd);
+      if (
+        expectedSlotIncarnation === 0 ||
+        liveIncarnation === undefined ||
+        liveIncarnation !== expectedSlotIncarnation
+      ) {
+        throw new FilesystemError(8, "Stale or mismatched kernel fd incarnation");
+      }
+      return this.registerOpen(this.adoptFd(fd), kind, 1, expectedSlotIncarnation);
+    }
     return this.registerOpen(this.adoptFd(fd), kind);
   }
 
@@ -1240,12 +1251,17 @@ export class VfsWasiFileSystem implements FileSystem {
     return posixToWasiErrno(reply.errno);
   }
 
-  private registerOpen(fd: number, nodeKind: FileStat["kind"], refCount = 1): FileHandle {
+  private registerOpen(
+    fd: number,
+    nodeKind: FileStat["kind"],
+    refCount = 1,
+    slotIncarnation?: number,
+  ): FileHandle {
     const handle = this.nextHandle++;
     this.handles.set(handle, {
       kind: "open",
       fd,
-      slotIncarnation: this.slotIncarnationFor(fd),
+      slotIncarnation: slotIncarnation ?? this.slotIncarnationFor(fd),
       refCount,
       nodeKind,
       cachedEpoch: NAMESPACE_EPOCH_DISABLED,

@@ -25,14 +25,22 @@ import {
   attachStartupStderr,
   attachWorkerSockets,
   bindingTargets,
+  captureNetworkPort,
+  captureOperations,
   createWorkerTtyDeviceOpener,
   detachTerminalListeners,
+  disposeKernelSockets,
   installProcessImports,
   installWorkerLibcProfile,
+  prepareKernelSockets,
   processBindingOptions,
+  processPollWait,
+  socketImporter,
+  workerSignalProbe,
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
+import type { SocketLaneConnection } from "./net/socket-lane-layout.js";
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js";
 import {
   WorkerForkController,
@@ -80,12 +88,7 @@ import {
 } from "../proc/outcome.js";
 // Process bootstrap shared by preview1 commands and injected guest executors.
 import { checkedSignal, ProcessErrno, ProcessError, type ProcessExit } from "../proc/types.js";
-import {
-  defaultSignalTerminates,
-  signalPending,
-  stopsByDefault,
-  type SignalView,
-} from "../proc/signals.js";
+import { defaultSignalTerminates, stopsByDefault } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
   isVfsIdentityRevoked as isRevoked,
@@ -189,6 +192,8 @@ export interface RuntimeWorkerRequest {
   memoryObservation?: SharedArrayBuffer;
   notifications?: NotificationConnection;
   network?: Preview1NetworkConnection;
+  /** Kernel POSIX socket lane (68 KiB SAB + MessagePort); present only when sockets are used. */
+  socketLane?: SocketLaneConnection;
   graphics?: GraphicsConnection;
   /** Supplied by the owning page or broker, never read from guest env. */
   hostIdentity?: RuntimeHostIdentity | null;
@@ -631,9 +636,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   postToHost({ type: "phase", name: "worker-start", duration: 0 });
   const lifetimeReady = startWorkerLifetime(req.lifetime, postToHost);
   let started = false;
-  const recording = operations
-    ? await captureOperations(operations, req.filesystem, () => started)
-    : undefined;
+  const recording = operations ? await captureOperations(operations) : undefined;
   const fs = new FilesystemClient(req.filesystem);
   const { cancellation, notifications, startupCancelled, cancelStartup } = startupControl(
     req.notifications,
@@ -763,7 +766,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let socketNetwork:
     | ReturnType<(typeof import("./preview1-socket.js"))["attachPreview1Sockets"]>
     | undefined;
+  let kernelSockets:
+    | ReturnType<(typeof import("./worker/socket-abi.js"))["attachKernelSockets"]>
+    | undefined;
   const releaseNetworkPort = captureNetworkPort(req.network);
+  const releaseSocketLanePort = captureNetworkPort(req.socketLane);
   const releaseGraphicsPort = captureNetworkPort(req.graphics);
   // Import/capture before executor hooks or guest entry can poison builtins.
   let boundMemory: WebAssembly.Memory | undefined;
@@ -853,6 +860,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       disposeProcessDescriptors(wasi, discardedStdio, posixMode);
     });
     attempt(() => socketNetwork?.dispose());
+    attempt(() => disposeKernelSockets(kernelSockets, releaseSocketLanePort));
     // Only a terminal authenticated before finish may authorize signaled graphics cleanup.
     attempt(() =>
       graphics ? graphics.dispose(settled?.kind === "signaled") : releaseGraphicsPort(),
@@ -1301,6 +1309,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     });
     const hostCallFd = executor.hostCallFd;
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd);
+    const netImports: Record<string, (...args: number[]) => number> = {};
     wasi = new Wasi({
       pid: wasiProcessPid(runtimeState, identity),
       hostCallFd,
@@ -1333,9 +1342,24 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         ...namespaces,
         ...groupMember.namespaces,
         ...graphics?.imports,
+        runtime_net: netImports,
         runtime_proc: processImports,
       },
       trace: req.trace ? (line) => console.debug(`[wasi] ${line}`) : undefined,
+    });
+    kernelSockets = await prepareKernelSockets({
+      socketLane: req.socketLane,
+      netImports,
+      host: fs,
+      descriptors: wasi.descriptors,
+      hostCallFd,
+      getMemory: () => boundMemory,
+      checkActive,
+      guardImport: () => forkController?.assertNotLanding(),
+      interruptPending: workerSignalProbe(signalView, executor),
+      isThreadMember,
+      signalView,
+      defaultSignal,
     });
     const bindMemory = (memory: WebAssembly.Memory) => {
       checkActive();
@@ -1376,6 +1400,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
             hasSpawnedThread = true;
           },
           ttyTransport: () => runtimeProcess!.ttyTransport(),
+          importSocket: socketImporter(kernelSockets),
           ...(req.processOwner ? { processOwner: req.processOwner } : {}),
           ...(signalView ? { signalView } : {}),
         },
@@ -1402,6 +1427,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         memory: () => boundMemory,
         descriptors,
         checkActive,
+        stopped: (error) => isInstance(error, WasiExit) || isInstance(error, RuntimeWorkerSignal),
       });
       process = new ProcessABI({
         memory: () => {
@@ -1475,71 +1501,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       detachTerminalListeners(removeListener, host, onError, onRejection);
     }
   }
-}
-
-function workerSignalProbe(
-  signalView: SignalView | undefined,
-  executor: Pick<WorkerExecutor, "interruptPending">,
-): (() => boolean) | undefined {
-  if (signalView) return () => signalPending(signalView.signals);
-  if (executor.interruptPending) return () => executor.interruptPending!();
-  return undefined;
-}
-
-async function captureOperations(
-  binding: GuestOperationBinding,
-  _filesystem: FilesystemConnection,
-  _entered: () => boolean,
-) {
-  try {
-    const { createOperationWriters, observePipePoll } = await import("./operations/guest.js");
-    const { pipe } = createOperationWriters(binding);
-    return { observePipePoll, writer: pipe };
-  } catch {
-    return undefined;
-  }
-}
-
-type PipeObserver = typeof import("./operations/guest.js").observePipePoll;
-function processPollWait(
-  recording: Awaited<ReturnType<typeof captureOperations>>,
-  options: Omit<Parameters<PipeObserver>[0], "writer" | "stopped">,
-) {
-  const observedPoll = recording && setupPipeObservation(recording, options);
-  const { checkActive } = options;
-  return {
-    observedPoll,
-    wait:
-      observedPoll?.wait ??
-      ((ms: number, word: Int32Array, expected: number) => {
-        checkActive();
-        controlWait(word, 0, expected, ms);
-        checkActive();
-      }),
-  };
-}
-
-function setupPipeObservation(
-  recording: NonNullable<Awaited<ReturnType<typeof captureOperations>>>,
-  options: Omit<Parameters<PipeObserver>[0], "writer" | "stopped">,
-): ReturnType<PipeObserver> | undefined {
-  const { observePipePoll, writer } = recording;
-  try {
-    return observePipePoll({
-      ...options,
-      writer,
-      stopped: (error) => isInstance(error, WasiExit) || isInstance(error, RuntimeWorkerSignal),
-    });
-  } catch {
-    return;
-  }
-}
-
-function captureNetworkPort(connection: { readonly port: MessagePort } | undefined): () => void {
-  if (!connection) return () => {};
-  const port = connection.port;
-  const close = port.close;
-  return () => reflectApply(close, port, []);
 }
 
 // Iovec and nwritten in the first page, payload in the second.
