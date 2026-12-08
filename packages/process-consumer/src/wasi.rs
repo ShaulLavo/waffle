@@ -190,7 +190,10 @@ const CLD_EXITED: i32 = 1;
 const CLD_KILLED: i32 = 2;
 const CLD_DUMPED: i32 = 3;
 
-fn decode_waitid_outcome(bytes: [u8; 20], start_errno: Option<u16>) -> Result<Option<Outcome>, Error> {
+fn decode_waitid_outcome(
+    bytes: [u8; 20],
+    start_errno: Option<u16>,
+) -> Result<Option<Outcome>, Error> {
     let si_pid = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     if si_pid == 0 {
         return Ok(None);
@@ -202,7 +205,9 @@ fn decode_waitid_outcome(bytes: [u8; 20], start_errno: Option<u16>) -> Result<Op
     let si_status = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     match si_code {
         CLD_EXITED => Ok(Some(Outcome::Exited(si_status))),
-        CLD_KILLED | CLD_DUMPED if (1..=64).contains(&si_status) && si_status != 32 && si_status != 33 => {
+        CLD_KILLED | CLD_DUMPED
+            if (1..=64).contains(&si_status) && si_status != 32 && si_status != 33 =>
+        {
             Ok(Some(Outcome::Signaled(si_status as u8)))
         }
         _ => Err(Error::InvalidRecord),
