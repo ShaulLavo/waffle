@@ -43,8 +43,9 @@ writeFileSync(resolve(waffle, "patches/wasi-libc/process-groups.patch"), "select
 writeFileSync(resolve(waffle, "patches/wasi-libc/tty.patch"), "selected tty patch");
 writeFileSync(resolve(waffle, "patches/wasi-libc/posix-spawn-exec.patch"), "selected posix spawn exec patch");
 writeFileSync(resolve(waffle, "patches/wasi-libc/fork-profile.patch"), "selected fork profile patch");
+writeFileSync(resolve(waffle, "patches/wasi-libc/sockets.patch"), "selected sockets patch");
 writeFileSync(resolve(waffle, "scripts/build-wasi-libc.sh"),
-  'set -eu\\nmkdir -p "$1/lib/wasm32-wasip1"\\nprintf fixture > "$1/lib/wasm32-wasip1/libc.a"\\nprintf startup > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"\\nprintf process > "$1/lib/wasm32-wasip1/waffle-process.o"\\nprintf locks > "$1/lib/wasm32-wasip1/waffle-locks.o"\\nprintf fork > "$1/lib/wasm32-wasip1/waffle-fork.o"\\n');
+  'set -eu\\nmkdir -p "$1/lib/wasm32-wasip1"\\nprintf fixture > "$1/lib/wasm32-wasip1/libc.a"\\nprintf startup > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"\\nprintf process > "$1/lib/wasm32-wasip1/waffle-process.o"\\nprintf locks > "$1/lib/wasm32-wasip1/waffle-locks.o"\\nprintf fork > "$1/lib/wasm32-wasip1/waffle-fork.o"\\nprintf sockets > "$1/lib/wasm32-wasip1/waffle-sockets.o"\\n');
 const recipe: WasiBuildRecipe = {
   root, waffle, env: { ...process.env, WASI_SDK_PATH: sdk, RUSTFLAGS: "discard" },
 };
@@ -65,6 +66,7 @@ assert.equal(config.identity, createHash("sha256").update(sdk)
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/tty.patch")))
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/posix-spawn-exec.patch")))
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/fork-profile.patch")))
+  .update(readFileSync(resolve(waffle, "patches/wasi-libc/sockets.patch")))
   .digest("hex"));
 assert.equal(existsSync(config.sysroot), false);
 assert.equal(wasiCargoEnvironment(recipe, "target").RUSTFLAGS, undefined);
@@ -190,6 +192,7 @@ test(
         "patches/wasi-libc/tty.patch",
         "patches/wasi-libc/posix-spawn-exec.patch",
         "patches/wasi-libc/fork-profile.patch",
+        "patches/wasi-libc/sockets.patch",
       ])
         assert.deepEqual(
           readFileSync(join(installed, file)),

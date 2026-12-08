@@ -31,6 +31,7 @@ const defaultSysrootLibraries = [
   "waffle-process.o",
   "waffle-locks.o",
   "waffle-fork.o",
+  "waffle-sockets.o",
 ] as const;
 
 export interface ReceiptedWasiRecipeOptions {

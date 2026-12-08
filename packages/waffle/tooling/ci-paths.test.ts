@@ -640,6 +640,10 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-fork-s2q.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-fork-wrapper.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-fork-start-command.c")).toBe(true);
+  expect(selected("libc", "packages/waffle/patches/wasi-libc/sockets.patch")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/sockets-libc.test.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/libc-sockets.c")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/fixtures/libc-sockets-stock.c")).toBe(true);
   const fixturesCache = browserWebkitSteps.find((step) => step.id === "fixtures");
   const fixturesKey = String(record(fixturesCache?.with).key);
   for (const input of [
@@ -657,6 +661,8 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
     "packages/waffle/tests/fixtures/libc-fork-wrapper.c",
     "packages/waffle/tests/fixtures/libc-fork-start-command.c",
     "packages/waffle/tests/fork-libc-tooling.ts",
+    "packages/waffle/tests/fixtures/libc-sockets.c",
+    "packages/waffle/tests/fixtures/libc-sockets-stock.c",
   ]) {
     expect(fixturesKey, input).toContain(input);
   }

@@ -14,6 +14,7 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import {
   verifyStandaloneWasiModule,
+  verifyWasiGuest,
   waffleLibcProfileImports,
   wasiBuildConfiguration,
   wasiBuildEnvironment,
@@ -46,6 +47,7 @@ printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
 [[ "\${OMIT_OBJECT:-}" == waffle-process.o ]] || printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
 [[ "\${OMIT_OBJECT:-}" == waffle-locks.o ]] || printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
 [[ "\${OMIT_OBJECT:-}" == waffle-fork.o ]] || printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
+[[ "\${OMIT_OBJECT:-}" == waffle-sockets.o ]] || printf 'fixture sockets' > "$1/lib/wasm32-wasip1/waffle-sockets.o"
 `,
     );
     run(root, {
@@ -161,7 +163,21 @@ test("opting into fork profile appends -D_WAFFLE_FORK_PROFILE, waffle-process.o 
   });
 });
 
-for (const object of ["waffle-process.o", "waffle-locks.o", "waffle-fork.o"]) {
+test("opting into sockets appends waffle-sockets.o to cLinkFlags and rustflags", () => {
+  fixture((_root, recipe) => {
+    const stock = wasiBuildConfiguration(recipe);
+    const withSockets = wasiBuildConfiguration(recipe, { commandCwd: true, sockets: true });
+    assert.equal(stock.sysroot, withSockets.sysroot);
+    assert.ok(!stock.cLinkFlags.includes(stock.socketsObject));
+    assert.deepEqual(
+      withSockets.cLinkFlags,
+      [withSockets.commandCwdObject, withSockets.socketsObject].concat(expectedSjljLinkFlags),
+    );
+    assert.ok(withSockets.rustflags.includes(`link-arg=${withSockets.socketsObject}`));
+  });
+});
+
+for (const object of ["waffle-process.o", "waffle-locks.o", "waffle-fork.o", "waffle-sockets.o"]) {
   test(`a sysroot without ${object} publishes nothing and leaves no receipt`, () => {
     fixture((_root, recipe) => {
       const config = wasiBuildConfiguration(recipe);
@@ -202,6 +218,7 @@ printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
 printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
 printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
 printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
+printf 'fixture sockets' > "$1/lib/wasm32-wasip1/waffle-sockets.o"
 `,
     );
     const recipe: WasiBuildRecipe = {
@@ -310,6 +327,7 @@ printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
 printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
 printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
 printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
+printf 'fixture sockets' > "$1/lib/wasm32-wasip1/waffle-sockets.o"
 `,
     );
     const recipe: WasiBuildRecipe = {
@@ -434,6 +452,7 @@ test("explicit sysroot override verifies recipes, routes canonical overrides thr
       "waffle-process.o",
       "waffle-locks.o",
       "waffle-fork.o",
+      "waffle-sockets.o",
     ]) {
       writeFileSync(resolve(canonicalSysroot, "lib/wasm32-wasip1", file), "ok");
     }
@@ -499,6 +518,21 @@ function importingModule(module: string, name: string): Uint8Array {
   );
 }
 
+/** A module importing one `(i32, i32) -> i32` function with a capped 1-page memory. */
+function importingModuleWithMemory(module: string, name: string): Uint8Array {
+  const text = new TextEncoder();
+  const moduleBytes = Array.from(text.encode(module));
+  const nameBytes = Array.from(text.encode(name));
+  const imports = [1, moduleBytes.length]
+    .concat(moduleBytes, [nameBytes.length], nameBytes, [0, 0]);
+  // Memory section (id 5): 1 memory with limits flag 1 (min=1, max=4096 pages = 256 MiB).
+  const memorySection = [5, 5, 1, 1, 1, 0x80, 0x20];
+  return new Uint8Array(
+    [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 2, imports.length]
+      .concat(imports, memorySection),
+  );
+}
+
 test("a stock link may import no runtime_fs import of Waffle's libc profile", () => {
   const parent = resolve(import.meta.dirname, "../.build");
   mkdirSync(parent, { recursive: true });
@@ -515,6 +549,39 @@ test("a stock link may import no runtime_fs import of Waffle's libc profile", ()
     const other = resolve(root, "other.wasm");
     writeFileSync(other, importingModule("runtime_fs", "path_open_cooperative"));
     verifyStandaloneWasiModule(other);
+
+    // runtime_net is rejected on standalone/stock checks, but allowed on sockets-only
+    // links verified with commandCwd: "none" (without runtimeNet: "none").
+    const netOnly = resolve(root, "sockets-only.wasm");
+    writeFileSync(netOnly, importingModuleWithMemory("runtime_net", "socket"));
+    assert.throws(
+      () => verifyStandaloneWasiModule(netOnly),
+      /must not import runtime_net\.socket;/,
+    );
+    // A direct ABI probe that imports both runtime_proc.cwd and runtime_net.socket must also fail.
+    const text = new TextEncoder();
+    const enc = (value: string) => [value.length].concat(Array.from(text.encode(value)));
+    const probeImports = [2]
+      .concat(enc("runtime_proc"), enc("cwd"), [0, 0])
+      .concat(enc("runtime_net"), enc("socket"), [0, 0]);
+    const directProbeWithNet = resolve(root, "direct-probe-net.wasm");
+    writeFileSync(
+      directProbeWithNet,
+      new Uint8Array(
+        [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 2, probeImports.length].concat(
+          probeImports,
+        ),
+      ),
+    );
+    assert.throws(
+      () => verifyStandaloneWasiModule(directProbeWithNet, { allowDirectAbiProbe: true }),
+      /must not import runtime_net\.socket;/,
+    );
+    assert.throws(
+      () => verifyWasiGuest(netOnly, { commandCwd: "none", runtimeNet: "none" }),
+      /must not import runtime_net\.socket;/,
+    );
+    verifyWasiGuest(netOnly, { commandCwd: "none", runtimeProc: "none" });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
