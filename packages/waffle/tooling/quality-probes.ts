@@ -889,7 +889,7 @@ async function messageProbes(): Promise<void> {
 
 async function runtimeImportProbes(): Promise<void> {
   checkStopped();
-  const documented = ["signal", "signal_mask", "spawn"];
+  const documented = ["signal", "signal_mask", "fd_kind", "spawn"];
   const standalone = await workerProcSnapshot(false, documented);
   checkStopped();
   const managed = await workerProcSnapshot(true, documented);
@@ -899,12 +899,16 @@ async function runtimeImportProbes(): Promise<void> {
     sites.some((site) => site.name === name && site.at === at);
   if (
     !hasSite(liveSites, "signal", "browser/worker.ts") ||
-    !hasSite(liveSites, "signal", "proc/abi.ts") ||
+    hasSite(liveSites, "signal", "proc/abi.ts") ||
     !hasSite(liveSites, "signal_mask", "browser/worker.ts") ||
-    !hasSite(liveSites, "signal_mask", "proc/abi.ts") ||
+    hasSite(liveSites, "signal_mask", "proc/abi.ts") ||
+    !hasSite(liveSites, "fd_kind", "browser/worker.ts") ||
+    !hasSite(liveSites, "fd_kind", "proc/abi.ts") ||
     !hasSite(liveSites, "spawn", "proc/abi.ts")
   )
-    throw new Error("runtime_proc bootstrap snapshot did not attribute live signal/spawn bindings");
+    throw new Error(
+      "runtime_proc bootstrap snapshot did not attribute live signal/fd_kind/spawn bindings",
+    );
   console.log("PASS quality probe: live runtime_proc managed replacement attribution");
 
   const missingStandaloneMask = new Set(standalone.afterLinked);
@@ -916,16 +920,16 @@ async function runtimeImportProbes(): Promise<void> {
     );
   console.log("PASS quality probe: missing standalone runtime_proc.signal_mask rejected");
 
-  const skippedSignalAfter = new Map(managed.afterBindings);
-  skippedSignalAfter.set("signal", managed.beforeBindings.get("signal"));
-  const skippedSignalSites = attributeProcBindings(
-    { ...managed, afterBindings: skippedSignalAfter },
+  const skippedFdKindAfter = new Map(managed.afterBindings);
+  skippedFdKindAfter.set("fd_kind", managed.beforeBindings.get("fd_kind"));
+  const skippedFdKindSites = attributeProcBindings(
+    { ...managed, afterBindings: skippedFdKindAfter },
     standalone.afterLinked,
     documented,
   );
-  if (hasSite(skippedSignalSites, "signal", "proc/abi.ts"))
-    throw new Error("runtime_proc credited proc/abi.ts when signal binding was not replaced");
-  console.log("PASS quality probe: skipped runtime_proc.signal managed replacement rejected");
+  if (hasSite(skippedFdKindSites, "fd_kind", "proc/abi.ts"))
+    throw new Error("runtime_proc credited proc/abi.ts when fd_kind binding was not replaced");
+  console.log("PASS quality probe: skipped runtime_proc.fd_kind managed replacement rejected");
 
   const skippedSpawnLinked = new Set(managed.afterLinked);
   skippedSpawnLinked.delete("spawn");

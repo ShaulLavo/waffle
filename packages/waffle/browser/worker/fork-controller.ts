@@ -3,7 +3,6 @@ import { ExecutionUnwind } from "../../core/unwind.js";
 import type { ProcessABI } from "../../proc/abi.js";
 import {
   ArrayBufferConstructor,
-  BigIntConstructor,
   ErrorConstructor,
   Uint8ArrayConstructor,
   isSharedArrayBuffer,
@@ -96,6 +95,7 @@ export interface ForkControllerOptions {
   readonly signalView: () => SignalView | undefined;
   readonly checkActive: () => void;
   readonly setSnapshotBytes: (bytes: number) => void;
+  readonly onForkRestore?: () => void;
 }
 
 interface ActiveForkChild {
@@ -199,6 +199,7 @@ export class WorkerForkController {
     signalView.spawnDiagnostic = active.parentDiagnostic;
     signalView.onTerminalSignal = undefined;
     process.exitChildMode();
+    this.options.onForkRestore?.();
     return childPid;
   }
 
@@ -210,73 +211,23 @@ export class WorkerForkController {
     this.options.setSnapshotBytes(0);
   }
 
-  /** Build the standalone `runtime_proc` import object wired to this fork controller. */
-  buildProcessImports(host: {
-    readonly wasi: () => Wasi | undefined;
-    readonly inherited: () => readonly number[];
-    readonly signal?: (signal: number, mode: number) => number;
-    readonly fatal: () => number;
-    readonly defaultSignal: (signal: number) => void;
-    readonly checkActive: () => void;
-  }): Record<string, (...args: number[]) => number | void> {
+  /** Build strictly the fork and landing-guarded `__waffle_fatal` `runtime_proc` imports. */
+  buildForkImports(
+    fatal: () => number,
+  ): Record<
+    "fork_begin" | "fork_exit" | "fork_restore" | "__waffle_fatal",
+    (...args: number[]) => number
+  > {
     return {
-      fd_reopen: (
-        fd: number,
-        oflags: number,
-        fdflags: number,
-        base: number | bigint,
-        out: number,
-      ) => {
-        this.assertNotLanding();
-        host.checkActive();
-        return host.wasi()!.fdReopen(fd, oflags, fdflags, BigIntConstructor(base), out);
-      },
-      fd_kind: (fd) => {
-        this.assertNotLanding();
-        host.checkActive();
-        return host.wasi()!.descriptors.kind(fd! >>> 0);
-      },
-      inherited_fd: (index) => {
-        this.assertNotLanding();
-        host.checkActive();
-        if (this.inChildMode) return -WASI_ENOSYS;
-        return host.inherited()[index! >>> 0] ?? -44;
-      },
       fork_begin: () => this.forkBegin(),
       fork_exit: (code) => this.forkExit(code!),
       fork_restore: () => this.forkRestore(),
-      signal: (signal, mode) => {
-        this.assertNotLanding();
-        return host.signal?.(signal!, mode!) ?? -WASI_ENOSYS;
-      },
-      signal_mask: () => {
-        this.assertNotLanding();
-        return -WASI_ENOSYS;
-      },
-      signal_pending: () => {
-        this.assertNotLanding();
-        return -WASI_ENOSYS;
-      },
-      interrupted: () => {
-        this.assertNotLanding();
-        return host.signal?.(0, 0) ?? 0;
-      },
       __waffle_fatal: () => {
         if (this.pendingLanding !== undefined) {
           if (this.landingFatalChecksRemaining <= 0) this.assertNotLanding();
           this.landingFatalChecksRemaining--;
         }
-        return host.fatal();
-      },
-      default_signal: (signal) => {
-        this.assertNotLanding();
-        try {
-          host.defaultSignal(signal!);
-          return 0;
-        } catch (error) {
-          if (error instanceof ProcessError) return -error.errno;
-          throw error;
-        }
+        return fatal();
       },
     };
   }

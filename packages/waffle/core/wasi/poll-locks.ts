@@ -12,6 +12,7 @@ import {
   typedArrayLength,
 } from "../../proc/intrinsics/core.js";
 import { type ControlCells, controlLoad, controlWait } from "../control/cells.js";
+import { RestartClass, RestartError, runInterruptibleImport } from "../control/signal-restart.js";
 
 const arrayBufferByteLengthGetter = descriptor(ArrayBuffer.prototype, "byteLength")!.get!;
 
@@ -220,19 +221,30 @@ export function fdFlock(state: WasiState, fd: number, operation: number): number
   if ((operation & ~(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN)) !== 0) return EINVAL;
   const base = operation & ~LOCK_NB;
   if (base !== LOCK_SH && base !== LOCK_EX && base !== LOCK_UN) return EINVAL;
+  const resource = entry.resource;
   const locks = state.opts.fs.locks;
   if (!locks) return ENOTSUP;
   const owner = locks.owner ?? 0;
-  const ofdId = resourceOfdId(entry.resource, owner);
+  const ofdId = resourceOfdId(resource, owner);
   const blocking = (operation & LOCK_NB) === 0 && base !== LOCK_UN;
-  const err = locks.flock(
-    entry.resource.handle,
-    ofdId,
-    operation,
-    blocking ? lockWaitControl(state.opts) : undefined,
+  if (!blocking) {
+    const err = locks.flock(resource.handle, ofdId, operation, undefined);
+    if (err === SUCCESS && base !== LOCK_UN) markResourceOfdLocked(resource, owner);
+    return err;
+  }
+  const control = lockWaitControl(state.opts);
+  return runInterruptibleImport(
+    state.opts.signalDispatcher,
+    () => {
+      const err = locks.flock(resource.handle, ofdId, operation, control);
+      if (err === EINTR && isInterruptPending(state.opts)) {
+        throw new RestartError(RestartClass.SYS);
+      }
+      if (err === SUCCESS) markResourceOfdLocked(resource, owner);
+      return err;
+    },
+    () => EINTR,
   );
-  if (err === SUCCESS && base !== LOCK_UN) markResourceOfdLocked(entry.resource, owner);
-  return err;
 }
 
 function writeLockConflict(
@@ -301,21 +313,30 @@ export function fdLock(
     return typeof conflict === "number" ? conflict : writeLockConflict(state, out, conflict);
   }
   const blocking = (cmd === F_SETLKW || cmd === F_OFD_SETLKW) && type !== F_UNLCK;
-  const err = locks.setRangeLock(
-    resource.handle,
-    ofdId,
-    pid,
-    range,
-    blocking,
-    blocking ? lockWaitControl(state.opts) : undefined,
-  );
-  if (err !== SUCCESS || type === F_UNLCK) return err;
-  if (isOfd) {
-    markResourceOfdLocked(resource, owner);
+  const finishLock = (err: number): number => {
+    if (err !== SUCCESS || type === F_UNLCK) return err;
+    if (isOfd) {
+      markResourceOfdLocked(resource, owner);
+      return err;
+    }
+    (state.posixLockedHandles ??= new Set()).add(resource.handle);
     return err;
+  };
+  if (!blocking) {
+    return finishLock(locks.setRangeLock(resource.handle, ofdId, pid, range, false, undefined));
   }
-  (state.posixLockedHandles ??= new Set()).add(resource.handle);
-  return err;
+  const control = lockWaitControl(state.opts);
+  return runInterruptibleImport(
+    state.opts.signalDispatcher,
+    () => {
+      const err = locks.setRangeLock(resource.handle, ofdId, pid, range, true, control);
+      if (err === EINTR && isInterruptPending(state.opts)) {
+        throw new RestartError(RestartClass.SYS);
+      }
+      return finishLock(err);
+    },
+    () => EINTR,
+  );
 }
 
 function isInterruptPending(opts: WasiOptions): boolean {
@@ -586,40 +607,52 @@ export function pollOneoff(
       arrayAppend(subscriptions, { userdata, type, fd: view.getUint32(sub + 16, true) });
     } else arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 });
   }
-  const watched: Stream[] = [];
-  const watchedMap = new MapConstructor<Stream, true>();
-  const unregister: (() => void)[] = [];
-  const chosenWord = selectUnifiedPollWord(state, subscriptions);
-  let loopResult = SUCCESS;
-  try {
-    const hasUnregisteredAdapter = chosenWord
-      ? registerUnifiedPollWakes(state, subscriptions, chosenWord, unregister)
-      : false;
-    loopResult = runPollOneoffLoop(
-      state,
-      clocks,
-      subscriptions,
-      ready,
-      watched,
-      watchedMap,
-      chosenWord,
-      hasUnregisteredAdapter,
-    );
-  } finally {
-    for (let i = unregister.length - 1; i >= 0; i--) unregister[i]!();
-    for (let i = 0; i < watched.length; i++) watched[i]!.unwatchReadiness?.();
-  }
-  if (loopResult !== SUCCESS) return loopResult;
-  // A service may have reentered or grown memory while waiting.
-  const output = state.memory.view();
-  ready.forEach((ev, i) => {
-    const at = outPtr + i * 32;
-    output.setBigUint64(at, ev.userdata, true);
-    output.setUint16(at + 8, ev.error, true);
-    output.setUint8(at + 10, ev.type);
-    output.setBigUint64(at + 16, ev.nbytes, true);
-    output.setUint16(at + 24, ev.flags, true);
-  });
-  output.setUint32(neventsPtr, ready.length, true);
-  return SUCCESS;
+  const initialCount = ready.length;
+  return runInterruptibleImport(
+    state.opts.signalDispatcher,
+    () => {
+      const attemptReady: PollEvent[] = [];
+      for (let i = 0; i < initialCount; i++) arrayAppend(attemptReady, ready[i]!);
+      const watched: Stream[] = [];
+      const watchedMap = new MapConstructor<Stream, true>();
+      const unregister: (() => void)[] = [];
+      const chosenWord = selectUnifiedPollWord(state, subscriptions);
+      let loopResult = SUCCESS;
+      try {
+        const hasUnregisteredAdapter = chosenWord
+          ? registerUnifiedPollWakes(state, subscriptions, chosenWord, unregister)
+          : false;
+        loopResult = runPollOneoffLoop(
+          state,
+          clocks,
+          subscriptions,
+          attemptReady,
+          watched,
+          watchedMap,
+          chosenWord,
+          hasUnregisteredAdapter,
+        );
+      } finally {
+        for (let i = unregister.length - 1; i >= 0; i--) unregister[i]!();
+        for (let i = 0; i < watched.length; i++) watched[i]!.unwatchReadiness?.();
+      }
+      if (loopResult === EINTR && isInterruptPending(state.opts)) {
+        throw new RestartError(RestartClass.NOHAND);
+      }
+      if (loopResult !== SUCCESS) return loopResult;
+      // A service may have reentered or grown memory while waiting.
+      const output = state.memory.view();
+      attemptReady.forEach((ev, i) => {
+        const at = outPtr + i * 32;
+        output.setBigUint64(at, ev.userdata, true);
+        output.setUint16(at + 8, ev.error, true);
+        output.setUint8(at + 10, ev.type);
+        output.setBigUint64(at + 16, ev.nbytes, true);
+        output.setUint16(at + 24, ev.flags, true);
+      });
+      output.setUint32(neventsPtr, attemptReady.length, true);
+      return SUCCESS;
+    },
+    () => EINTR,
+  );
 }

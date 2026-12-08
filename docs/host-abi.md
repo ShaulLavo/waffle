@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_pid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `wait`, `wait_pid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `shutdown`
@@ -460,11 +460,16 @@ The result is point-in-time: `spawn` and `exec` revalidate the live file and bin
 Worker guests submit `exec_access` over an 8-byte shared completion cell owned by
 `WorkerProcessClient` (lazily allocated and reused only after observing completion) and wait on
 the process directory wake word using sample-before-check ordering with no timer backstop. A
-deliverable handled signal atomically cancels a pending cell, detaches it so no unsettled cell
-is reused, and returns `-EINTR` (`-27`) while leaving the signal unconsumed; fatal signals
-unwind immediately. The broker bounds total in-flight VFS `exec-access` queries per process
-(including cancelled queries still settling in the VFS) to 8, returning `-EAGAIN` (`-6`) when
-full, and aborts in-flight checks on revocation, image replacement, or disposal.
+deliverable handled signal atomically cancels a pending cell, detaches it so no unsettled cell is
+reused, and passes the interruption to the `RestartClass.SYS` signal-restart loop: when the guest
+exports `__waffle_signal_dispatch`, the host attempts to dispatch pending handled signals and
+retries the query only when dispatch completes with either no handler having run or every handler
+that ran requesting `SA_RESTART`, returning `-EINTR` (`-27`) otherwise (including when dispatch is
+deferred or capped); when the guest has no dispatcher, `-EINTR` (`-27`) is returned directly with
+the signal left pending. Fatal signals unwind immediately. The broker bounds total in-flight VFS
+`exec-access` queries per process (including cancelled queries still settling in the VFS) to 8,
+returning `-EAGAIN` (`-6`) when full, and aborts in-flight checks on revocation, image
+replacement, or disposal.
 
 In-process synchronous hosts with a non-VFS standalone `ExecutableRegistry` evaluate
 `exec_access` synchronously via `execAccessSync`; in-process JavaScript embedders query
@@ -983,16 +988,77 @@ non-zero signal keeps its existing rules.
 ### Signal mask
 
 Each process has a signal mask. `runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32`
-changes it like `sigprocmask`: `how` is `0` (block), `1` (unblock) or `2` (set), `set` and
+changes it like `sigprocmask`: `how` is `0` (block), `1` (unblock) or `2` (set), optionally ORed
+with `0x100` (`NO_DISPATCH`, used by libc's dispatch prelude to defer synchronous host dispatch
+to the host's iterative drain loop). `set` and
 `old` point at 64-bit little-endian sets where bit `n - 1` is signal `n`, and the previous
 mask is stored at `old` when it is not `0`. A `set` of `0` only reads the mask, whatever
 `how` is; otherwise an unknown `how` returns `-28` (`EINVAL`). Bits for invalid signal
 numbers are ignored. `SIGKILL` and `SIGSTOP` can never be blocked, and asking for them is
-not an error. `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
+not an error. When `set` is non-zero and `NO_DISPATCH` is clear, unblocking a deliverable
+handled signal dispatches it synchronously via `__waffle_signal_dispatch` before returning
+(unless a Phase 1 fork landing is pending). `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
 blocked and pending. Both return `0` or a negative WASI errno. The mask belongs to the
 process, not to a thread: on a typed-thread member's row `signal_mask` returns `-52`
 (`ENOSYS`). An executor without a runtime process links both calls and they return `-52`
 (`ENOSYS`), as `signal` does.
+
+`runtime_proc.signal(0, 6)` (`CRITICAL_ENTER`), `runtime_proc.signal(0, 7)` (`CRITICAL_EXIT`),
+and `runtime_proc.signal(0, 8)` (`CRITICAL_EXIT_DISPATCH`) bracket cooperating libc `sigaction`
+updates and buffered multi-iovec socket wrappers against rewriter-checkpoint and host-import
+signal dispatch. Mode `8` decrements `criticalDepth`, drains deferred signals once the outer
+critical section exits, and returns `1` iff an interruption deferred inside that critical
+section qualifies for restart under the host's canonical restart class (`0` otherwise).
+`runtime_proc.signal(SIGCHLD, mode)` validates and accepts `SA_NOCLDSTOP` (`0x100`) and
+`SA_NOCLDWAIT` (`0x200`) flag bits on disposition modes `0..2` (rejecting them on other signals
+or `RAISE` with `-EINVAL`); libc preserves those flags across `sigaction` queries and `SA_RESETHAND`
+resets, while host-side child-stop suppression and `SA_NOCLDWAIT` auto-reap enforcement land with
+`runtime_proc.waitid`. `runtime_proc.signal(0, 4)` (`CHECK_FATAL`) is permitted while a Phase 1
+fork landing is pending and returns `+1` in that state (still unwinding immediately on physical
+kill).
+
+`runtime_proc.claim_signal(info_ptr: u32) -> i32` rejects typed-thread members with `-52`
+(`ENOSYS`), validates a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,
+`val_lo`, `val_hi`, `overrun`) before consuming any signal, checks job-stop and fatal outcomes,
+claims the lowest deliverable handled signal (returning `0` if none is deliverable or a Phase 1
+fork landing is pending), writes the coherent metadata record, and returns the claimed signal
+number.
+
+`runtime_proc.sigsuspend(mask_ptr: u32, mask_len: u32) -> i32` implements `pause()` when
+`mask_len === 0` and `sigsuspend()` when `mask_len === 8` (rejecting other lengths with
+`-28` `EINVAL`). When `mask_len === 8`, it atomically replaces the process signal mask
+(preserving `SIGKILL`/`SIGSTOP` unblocked), parks on the thread park word across job-stop
+and continue until a handled signal runs (or a guest without `__waffle_signal_dispatch`
+observes a pending signal), restores the previous mask on normal return (never on Wasm
+exception unwind such as `longjmp`/`siglongjmp`), dispatches any newly unblocked signals,
+and returns `-27` (`EINTR`).
+
+### Host-driven signal dispatch and syscall restart
+
+If a guest exports `__waffle_signal_dispatch() -> i32`, the worker bootstrap captures it once
+after instantiation before `_start()` runs. The host invokes it iteratively across four
+delivery points:
+
+1. Interrupted blocking imports (`Wasi` `fd_read`/`fd_write`/`fd_pread`/`fd_pwrite`/`poll_oneoff`,
+   `runtime_fs.fd_flock`/`fd_lock`, `runtime_proc.read`/`write`/`tty_ioctl`/`wait_job(0)`/`poll`,
+   owner-backed `runtime_proc.exec_access`, `runtime_proc.spawn` unclaimed cancellation, and
+   `runtime_net.connect`/`accept4`/`recv`/`send`), plus post-effect delivery after committed
+   results (bypassed during pending Phase 1 fork landings and by `wait_job(CLEANUP)`).
+2. Rewriter checkpoints (`runtime_proc.__waffle_fatal`) whenever `criticalDepth === 0` and no
+   fork landing is pending.
+3. Synchronous unmasking via `signal_mask` (without `NO_DISPATCH`) and self-targeting
+   `signal(..., RAISE)`, `kill`, `kill_job`, and `kill_group`.
+4. `runtime_proc.sigsuspend` / `pause`.
+
+`__waffle_signal_dispatch()` returns bit `1` (`RAN`) when a user handler ran and bit `2`
+(`SA_RESTART`) when that handler carried `SA_RESTART`. Restartable imports (`SYS` — including
+blocking child-only `runtime_proc.poll` calls with `timeout = -1` and only
+`CHILD_EXIT`/`CHILD_STOP`/`CHILD_CONTINUE` subscriptions used by `waitpid`) restart when every
+executed handler set `SA_RESTART`; non-restartable imports (`NOHAND`: `poll_oneoff`, generic or
+timed `runtime_proc.poll`, `connect`, and timed sockets) return `EINTR` (or `0` for
+`runtime_proc.poll`) whenever any handler ran. Raw Wasm guests that do not export
+`__waffle_signal_dispatch` receive immediate `EINTR` (or `0` for `runtime_proc.poll`) with the
+signal left pending for explicit `interrupted()` / `claim_signal()` polling.
 
 Each signal's cell holds its disposition, a pending bit and a blocked bit, so every
 transition below is one compare-and-swap of one cell:
@@ -2100,7 +2166,7 @@ Phase 1 fork supports single-threaded, statically linked images with private lin
   - `getpid` and `process_id` return the child PID; `parent_process_id` returns the parent's logical PID.
   - `exec` runs precommit target validation on the page (checking static `_start` and `memory` exports and refusing hosted targets with `ENOEXEC` after admission policy) before committing a staged child successor through the owner. Negative errnos keep child mode active for retry or `_exit`.
   - `fork_exit(code)` commits a preset-outcome exit without launching a Worker.
-  - Child-mode terminal triggers (`fork_exit`, successful `exec`, or a child-local terminating signal via `signal`, `signal_mask`, or `default_signal`) return `+1` to signal a pending parent landing. Until `fork_restore()` runs, every other host import traps, except up to 16 internal `runtime_proc.__waffle_fatal` checkpoints inserted by `rewriteInterrupts` on landing function prologues (each still polls the physical outcome so a physical kill unwinds immediately; the 17th checkpoint traps).
+  - Child-mode terminal triggers (`fork_exit`, successful `exec`, or a child-local terminating signal via `signal`, `signal_mask`, or `default_signal`) return `+1` to signal a pending parent landing. Until `fork_restore()` runs, every other host import traps, except `runtime_proc.signal(0, 4)` (`CHECK_FATAL`, which returns `+1` so libc `EPIPE` write/send wrappers can jump to `fork_restore`) and up to 16 internal `runtime_proc.__waffle_fatal` checkpoints inserted by `rewriteInterrupts` on landing function prologues (each still polls the physical outcome so a physical kill unwinds immediately; the 17th checkpoint traps).
   - Refusals in child mode: `spawn`, `inherited_fd`, `access_*`, `setpgid`, `setsid`, `poll` kinds 3/5/7, `path_open_cooperative`, and `runtime_fs.watch_*` return `-ENOSYS` (`ENOSYS` for WASI/fs calls); `wait`, `wait_job`, `start_status`, `probe_process`, `job_of`, `spawn_error(pid != 0)`, and `poll` kinds 2/4/6 return `-ECHILD`; non-self `kill`, `kill_job`, `kill_group`, `getpgid`, and `getsid` return `-EPERM`; POSIX `runtime_fs.fd_lock` returns `ENOLCK` (OFD locks remain allowed); `wasi_snapshot_preview1.proc_exit` traps.
 - `fork_restore()` restores the snapshotted linear memory (zeroing any grown extent and refreshing host views), drops the snapshot charge, exits the child descriptor layer and signal view, and returns the child PID (`> 0`). Calling `fork_restore()` with no pending landing traps.
 ## Internal network module

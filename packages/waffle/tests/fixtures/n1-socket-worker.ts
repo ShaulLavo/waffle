@@ -4,11 +4,9 @@ import {
   INITIAL_WASI_SOCKET_RIGHTS,
   type RuntimeNetImports,
 } from "../../browser/worker/socket-abi.js";
-import {
-  KernelSocketClient,
-  type RestartClass,
-  type SignalRestartPolicy,
-} from "../../browser/worker/socket-client.js";
+import { KernelSocketClient } from "../../browser/worker/socket-client.js";
+import { DispatchFlags } from "../../core/control/signal-restart.js";
+import { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
 import type { SocketLaneConnection } from "../../browser/net/socket-lane-layout.js";
 import { OpenDescription } from "../../core/descriptors.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
@@ -30,6 +28,7 @@ import {
   signalPending,
   SignalDisposition,
   SignalMaskHow,
+  takeSignal,
   type SignalTransport,
 } from "../../proc/signals.js";
 import { Signal } from "../../proc/types.js";
@@ -270,10 +269,23 @@ function initWorker(msg: SocketWorkerInit): void {
     }
   };
   const interruptPending = () => (signals ? signalPending(signals) : false);
-  const signalRestartPolicy: SignalRestartPolicy | undefined =
-    msg.restartPolicy === "restart-allowed"
-      ? (cls: RestartClass) => (cls === "restart" ? "restart" : "eintr")
-      : undefined;
+  let signalDispatcher: SignalDispatcher | undefined;
+  if (signals && msg.restartPolicy === "restart-allowed") {
+    const signalView = {
+      physicalOutcome: signals.outcome,
+      physicalInterrupt: signals.interrupt,
+      signals,
+      spawnDiagnostic: "",
+    };
+    signalDispatcher = new SignalDispatcher({
+      signalView: () => signalView,
+      checkFatal: checkActive,
+    });
+    signalDispatcher.bind(() => {
+      const sig = takeSignal(signals.signalState, signals.interrupt);
+      return sig > 0 ? DispatchFlags.RAN | DispatchFlags.SA_RESTART : DispatchFlags.NONE;
+    });
+  }
 
   const park = msg.park ? new Int32Array(msg.park, 0, 1) : undefined;
   const waitStats = msg.waitStats ? new Int32Array(msg.waitStats, 0, 4) : undefined;
@@ -295,7 +307,7 @@ function initWorker(msg: SocketWorkerInit): void {
       if (isThreadMember || !signals) return;
       requestSignal(signals, Signal.SIGPIPE);
     },
-    ...(signalRestartPolicy ? { signalRestartPolicy } : {}),
+    ...(signalDispatcher ? { signalDispatcher } : {}),
   });
 
   const wasi = new Wasi({

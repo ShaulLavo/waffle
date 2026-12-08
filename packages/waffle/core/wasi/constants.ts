@@ -17,6 +17,7 @@ import {
 } from "../filesystem.js";
 import { type GuestWatchTable } from "../guest-watch.js";
 import { type MemoryViews } from "../memory-views.js";
+import type { SignalDispatcherHandle } from "../control/signal-restart.js";
 import { decodePathBytes, snapshotPathBytes } from "../path-bytes.js";
 import { RIGHT_FD_SEEK, RIGHT_FD_TELL, RIGHTS_ALL } from "../rights.js";
 
@@ -137,6 +138,8 @@ export interface WasiOptions {
   /** Shared readiness wait. Preserve expected, observed before the readiness scan, to avoid
    * losing a publication. Embedders may check process liveness before and after this wait. */
   wait?(word: ControlCells, expected: number, milliseconds: number): void;
+  /** Per-image signal dispatcher for interruptible blocking WASI / `runtime_fs` imports. */
+  signalDispatcher?: SignalDispatcherHandle;
   /** Optional devfs TTY device opener backing `/dev/ptmx`, `/dev/tty`, and `/dev/pts/N`. */
   openTtyDevice?: TtyDeviceOpener;
   trace?: (line: string) => void;

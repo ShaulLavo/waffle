@@ -202,6 +202,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Compiled C POSIX sockets suite linked with waffle-command-cwd.o, waffle-process.o, and waffle-sockets.o.",
   },
   {
+    id: "waffle-s1b-signal-dispatch",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["s1b-signal-dispatch"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/s1b-signal-dispatch.c"],
+    note: "Compiled C S1b signal dispatch, SA_RESTART, sigsuspend/pause, and sigsetjmp/siglongjmp parity fixture linked with waffle-command-cwd.o, waffle-process.o, and waffle-sockets.o.",
+  },
+  {
     id: "tar-libarchive-c",
     packageName: "tar",
     producer: "c-command",

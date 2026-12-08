@@ -19,11 +19,14 @@ const wasi = new WASI({
   env: {},
   returnOnExit: true,
 });
-const bound: { memory?: WebAssembly.Memory } = {};
-const signals = commandSignalImports(() => {
-  assert.ok(bound.memory, "memory is bound before any signal call");
-  return bound.memory;
-});
+const bound: { memory?: WebAssembly.Memory; dispatch?: unknown } = {};
+const signals = commandSignalImports(
+  () => {
+    assert.ok(bound.memory, "memory is bound before any signal call");
+    return bound.memory;
+  },
+  () => bound.dispatch,
+);
 let sent = false;
 const runtimeProc: Record<string, (...args: number[]) => number> = {
   // This case spawns and execs nothing.
@@ -31,11 +34,13 @@ const runtimeProc: Record<string, (...args: number[]) => number> = {
   exec: () => -ENOSYS,
   job_of: () => -ENOSYS,
   wait_job: () => -ENOSYS,
+  signal: signals.signal,
   signal_mask: signals.signal_mask,
   signal_pending: signals.signal_pending,
-  signal(signal: number, mode: number): number {
-    const taken = signals.signal(signal, mode);
-    if (signal !== 0 || mode !== 0 || taken !== SIGUSR1 || sent) return taken;
+  sigsuspend: signals.sigsuspend,
+  claim_signal(infoPtr: number): number {
+    const taken = signals.claim_signal(infoPtr);
+    if (taken !== SIGUSR1 || sent) return taken;
     sent = true;
     assert.equal(signals.signal(SIGUSR1, 3), 0, "the second send ended the process");
     return taken;
@@ -50,6 +55,7 @@ const instance = new WebAssembly.Instance(module, {
 });
 assert.ok(instance.exports.memory instanceof WebAssembly.Memory);
 bound.memory = instance.exports.memory;
+bound.dispatch = instance.exports.__waffle_signal_dispatch;
 let status: number;
 try {
   status = wasi.start(instance);

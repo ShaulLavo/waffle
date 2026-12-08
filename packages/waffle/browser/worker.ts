@@ -48,6 +48,11 @@ import {
   createWorkerSignalView,
   hasNonEmptyRecord,
 } from "./worker/fork-controller.js";
+import {
+  createFatalCheckpoint,
+  createStandaloneProcImports,
+} from "./worker/standalone-proc-imports.js";
+import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { NotificationWaitScope } from "./notification-wait.js";
 import type { NotificationConnection } from "./notification-relay.js";
 import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
@@ -649,6 +654,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let execHandoff: ExecDescriptorHandoff | undefined;
   let process: ProcessABI | undefined;
   let forkController: WorkerForkController | undefined;
+  let signalDispatcher: SignalDispatcher | undefined;
   let processSignalExit: typeof import("../proc/abi.js").ProcessSignalExit | undefined;
   let discardedStdio: Stream[] = [];
   const sleepCell = threadPark ?? createSleepCell(host);
@@ -1154,6 +1160,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     bindMemory(entryMemory(instance, groupMember.memory));
     if (typeof instance.exports._start !== "function")
       throw new ExecutableFormatError("guest has no _start entry point");
+    signalDispatcher?.bind(instance.exports.__waffle_signal_dispatch);
     postToHost({ type: "phase", name: "instantiate", duration: perfNow() - instantiating });
     return { ...context, wasi: wasi!, instance, process };
   };
@@ -1181,9 +1188,16 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     startStep(memorySampler, "runtime-loaded");
     const { runtimeState, interrupt } = adoptRuntimeState(runtime);
     const signalView = createWorkerSignalView(runtimeState?.signals);
+    signalDispatcher = new SignalDispatcher({
+      signalView: () => signalView,
+      hasPendingLanding: () => forkController?.hasPendingLanding === true,
+      checkFatal,
+      parkIfJobStopped: parkWhileJobStopped,
+    });
+    const workerInterrupted = workerSignalProbe(signalView, executor);
     hostOutput = hostOutputWriter(req.terminalOutput, {
       checkActive: checkIoActive,
-      interrupted: workerSignalProbe(signalView, executor) ?? (() => false),
+      interrupted: workerInterrupted ?? (() => false),
       doorbell: () => postToHost({ type: "terminal-output" }),
     });
     const initial = initialStdio(
@@ -1286,6 +1300,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       signalView: () => signalView,
       checkActive,
       setSnapshotBytes: (bytes) => memorySampler?.setExtraBytes(bytes),
+      onForkRestore: () => signalDispatcher?.resetCritical(),
     });
     const enter = () => {
       checkFatal();
@@ -1302,24 +1317,34 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     };
     // Launch descriptors, snapshotted after bindings and before the guest can open its own.
     let inherited: readonly number[] = [];
-    const processImports = forkController.buildProcessImports({
+    const checkFatalCheckpoint = () =>
+      pollWasmFatal(
+        observer,
+        outcome,
+        localOutcome,
+        observedOutcome,
+        () => revoked() || cancellation.signal.aborted,
+      );
+    const fatalCheckpoint = createFatalCheckpoint(
+      enter,
+      () => started,
+      parkWhileJobStopped,
+      checkFatalCheckpoint,
+      signalDispatcher!,
+    );
+    const standaloneProc = createStandaloneProcImports({
+      forkController,
       wasi: () => wasi ?? undefined,
       inherited: () => inherited,
-      signal: executor.signal ? (sig, mode) => executor.signal!(sig, mode) : undefined,
-      fatal: () => {
-        if (!started) enter();
-        else parkWhileJobStopped();
-        return pollWasmFatal(
-          observer,
-          outcome,
-          localOutcome,
-          observedOutcome,
-          () => revoked() || cancellation.signal.aborted,
-        );
-      },
+      dispatcher: signalDispatcher,
+      executorSignal: executor.signal ? (sig, mode) => executor.signal!(sig, mode) : undefined,
+      fatal: fatalCheckpoint,
       defaultSignal,
       checkActive,
+      checkFatal,
+      parkIfStopped: parkWhileJobStopped,
     });
+    const processImports = standaloneProc.imports;
     const hostCallFd = executor.hostCallFd;
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd);
     const netImports: Record<string, (...args: number[]) => number> = {};
@@ -1350,6 +1375,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       graphics,
       netImports,
       processImports,
+      signalDispatcher,
     });
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
@@ -1364,10 +1390,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       parkIfJobStopped: parkWhileJobStopped,
       park: threadPark,
       guardImport: () => forkController?.assertNotLanding(),
-      interruptPending: workerSignalProbe(signalView, executor),
+      interruptPending: workerInterrupted,
       isThreadMember,
       signalView,
       defaultSignal,
+      signalDispatcher,
     });
     const bindMemory = (memory: WebAssembly.Memory) => {
       checkActive();
@@ -1400,6 +1427,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           postMessage: (message) => postToHost(message),
           checkActive,
           checkIoActive,
+          interrupted: workerInterrupted,
           park: threadPark,
           parkIfStopped: parkWhileJobStopped,
           onExecCommit: (handoff) => {
@@ -1457,6 +1485,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         isJobStopped,
         parkIfStopped: parkWhileJobStopped,
         threadMember: isThreadMember,
+        signalDispatcher,
+        checkActive,
         createPipe: () => runtimeProcess!.createPipe(),
         wait,
         waitFatal: (ms, word, expected) => {
@@ -1465,6 +1495,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           checkFatal();
         },
       });
+      standaloneProc.attachSignalBackend(process.signalBackend);
       installProcessImports(processImports, process.imports, checkActive, observedPoll);
       wasi.setTtyDeviceOpener(createWorkerTtyDeviceOpener(runtimeProcess, checkActive));
     } else {

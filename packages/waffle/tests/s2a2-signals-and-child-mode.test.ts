@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { forkImportSignatures } from "../../../tools/program-fork-wasm.ts";
 import { createWorkerMemorySampler } from "../browser/worker/memory.js";
 import { WorkerForkController, createWorkerSignalView } from "../browser/worker/fork-controller.js";
+import { createStandaloneProcImports } from "../browser/worker/standalone-proc-imports.js";
+import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { attachTerminalOutput, createTerminalOutput } from "../browser/terminal-output.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import { EINTR, EIO } from "../core/control/errno.js";
@@ -903,13 +905,17 @@ test("Gate 6 (P2 #7): pendingLanding guards resolved runtime_proc.__waffle_fatal
     setSnapshotBytes: () => {},
   });
 
-  const procImports = controller.buildProcessImports({
+  const procImports = createStandaloneProcImports({
+    forkController: controller,
     wasi: () => wasi,
     inherited: () => [],
+    dispatcher: new SignalDispatcher({ signalView: () => signalView, checkFatal: () => {} }),
     fatal: () => physicalFatal,
     defaultSignal: () => {},
     checkActive: () => {},
-  });
+    checkFatal: () => {},
+    parkIfStopped: () => {},
+  }).imports;
   const wasiWithProc = new Wasi({
     fs: createDummyFs(),
     args: ["landing"],

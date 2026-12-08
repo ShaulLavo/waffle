@@ -1,4 +1,5 @@
 import { objectHasOwn, objectKeys, RangeErrorConstructor } from "./intrinsics.ts";
+import { isGuestWasmThrow } from "../core/control/signal-restart.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { ProcessError, type ProcessExit } from "./types.ts";
@@ -42,7 +43,7 @@ export function startFailure(error: unknown): Extract<ProcessExit, { kind: "star
 
 /** Reservation failures remain spawn syscall errors, not collectable child outcomes. */
 export function spawnError(error: unknown): ProcessError {
-  if (errorInstance(error, ExecutionUnwind)) throw error;
+  if (errorInstance(error, ExecutionUnwind) || isGuestWasmThrow(error)) throw error;
   if (errorInstance(error, ProcessError) && error.errno !== 41) return error;
   const errno = spawnFailureErrno(error);
   return new ProcessError(errno, startErrorMessage(error), { cause: error });

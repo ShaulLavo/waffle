@@ -118,6 +118,17 @@ describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_comman
     expect(result.exit).toMatchObject({ kind: "exited", code: 0 });
   }, 60_000);
 
+  test("Phase 1 fork child buffered multi-iovec sendmsg SIGPIPE lands cleanly with __waffle_signal_dispatch exported", async () => {
+    const bytes = new Uint8Array(readFileSync(join(fixtures!, "s1b-fork-sendmsg.wasm")));
+    rewriteInterrupts(bytes);
+    const result = await runForkFixture("s1b-fork-sendmsg.wasm");
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe(
+      "stack-sendmsg: signaled=1 term=13\nheap-sendmsg: signaled=1 term=13\nparent-alive usr1=0\n",
+    );
+    expect(result.exit).toMatchObject({ kind: "exited", code: 0 });
+  }, 60_000);
+
   test("non-fork libc builds import zero runtime_proc.fork_* symbols", () => {
     const forkImports = new Set(["fork_begin", "fork_restore", "fork_exit"]);
     for (const file of [

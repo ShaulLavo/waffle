@@ -16,6 +16,8 @@ import {
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import { controlWait, type ControlCells } from "../../proc/control.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
+import { isSignalImportName } from "../../proc/abi/signal-handlers.js";
+import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
 import { requestSignal, signalPending, type SignalView } from "../../proc/signals.js";
 import { ProcessError, Signal } from "../../proc/types.js";
 import type {
@@ -66,6 +68,7 @@ interface ProcessBindingOptions {
   postMessage(message: WorkerProcessMessage): void;
   checkActive(): void;
   checkIoActive(): void;
+  interrupted?(): boolean;
   park?: Int32Array;
   parkIfStopped?(): void;
   onExecCommit(handoff: ExecDescriptorHandoff): void;
@@ -106,6 +109,7 @@ export function processBindingOptions(
     allocateShared: options.allocateShared,
     transport,
     checkActive,
+    ...(options.interrupted ? { interrupted: options.interrupted } : {}),
     ...(attachments ? { notice: (handle) => attachments.postPipe(handle) } : {}),
     fallback: createFilesystemDescriptorCodec(fs, fsCodecOptions),
     registry: workerProcessPipeRegistry(transport),
@@ -244,6 +248,7 @@ export function installProcessImports(
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index]!;
     const name = entry[0];
+    if (isSignalImportName(name)) continue;
     const call = name === "poll" && observedPoll ? observedPoll.wrap(entry[1]) : entry[1];
     target[name] = (...args) => {
       checkActive();
@@ -270,6 +275,7 @@ export async function prepareKernelSockets(options: {
   readonly isThreadMember: boolean;
   readonly signalView: SignalView | undefined;
   readonly defaultSignal: (signal: number) => void;
+  readonly signalDispatcher?: SignalDispatcher;
 }) {
   if (!options.socketLane) return undefined;
   const { bootstrapWorkerKernelSockets } = await import("./socket-abi.js");
@@ -292,6 +298,7 @@ export async function prepareKernelSockets(options: {
     ...(options.parkIfJobStopped ? { parkIfJobStopped: options.parkIfJobStopped } : {}),
     ...(options.park ? { park: options.park } : {}),
     ...(options.guardImport ? { guardImport: options.guardImport } : {}),
+    ...(options.signalDispatcher ? { signalDispatcher: options.signalDispatcher } : {}),
     interruptPending: options.interruptPending ?? (() => false),
     raiseSigpipe: () => {
       if (options.isThreadMember) return;
@@ -462,6 +469,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
   readonly graphics: { readonly imports: WebAssembly.Imports } | undefined;
   readonly netImports: Record<string, (...args: number[]) => number>;
   readonly processImports: Record<string, (...args: number[]) => number | void>;
+  readonly signalDispatcher?: SignalDispatcher;
 }): Wasi {
   const { req, checkActive } = options;
   return new Wasi({
@@ -492,6 +500,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     guardImport: () => options.forkController?.assertNotLanding(),
     interrupt: options.interrupt,
     interruptPending: workerSignalProbe(options.signalView, options.executor),
+    ...(options.signalDispatcher ? { signalDispatcher: options.signalDispatcher } : {}),
     wait: (word, expected, ms) => {
       checkActive();
       controlWait(word, 0, expected, ms);
