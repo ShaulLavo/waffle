@@ -249,10 +249,12 @@ function runToolOp(op: ToolOp): void {
 }
 
 async function runOwnedToolOp(op: ToolOp): Promise<void> {
+  // Generous hang cap: verify-fork-artifacts runs 17 verifyWasiGuest checks
+  // concurrently with the multi-browser libc suite on 4-vCPU CI runners.
   const result = await capture(
     [process.execPath, selfPath, "--tool-op", JSON.stringify(op)],
     repo,
-    120_000,
+    300_000,
   );
   assertCompleted(result);
 }
