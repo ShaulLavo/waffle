@@ -3,18 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { wasiLibcNotices } from "../../../tools/program-notices.ts";
 import { packageRoot, sourceLock } from "./build-config.ts";
-
-interface LibcNoticeEntry {
-  readonly sourcePath: string;
-  readonly sha256: string;
-}
-
-interface LibcNoticeMetadata {
-  readonly revision: string;
-  readonly archiveSha256: string;
-  readonly files: Readonly<Record<string, LibcNoticeEntry>>;
-}
 
 function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -24,25 +14,6 @@ function readVerifiedFile(path: string, expectedSha256: string, label: string): 
   const bytes = readFileSync(path);
   assert.equal(sha256(bytes), expectedSha256, `${label} license SHA-256 mismatch`);
   return bytes.toString("utf8");
-}
-
-function readLibcMetadata(): LibcNoticeMetadata {
-  const parsed: unknown = JSON.parse(
-    readFileSync(resolve(packageRoot, "licenses/wasi-libc.json"), "utf8"),
-  );
-  assert.ok(
-    parsed &&
-      typeof parsed === "object" &&
-      "revision" in parsed &&
-      typeof parsed.revision === "string" &&
-      "archiveSha256" in parsed &&
-      typeof parsed.archiveSha256 === "string" &&
-      "files" in parsed &&
-      parsed.files &&
-      typeof parsed.files === "object",
-    "Invalid licenses/wasi-libc.json metadata",
-  );
-  return parsed as LibcNoticeMetadata;
 }
 
 export function generateJqNotices(distDirectory = resolve(packageRoot, "dist")): string {
@@ -60,15 +31,6 @@ export function generateJqNotices(distDirectory = resolve(packageRoot, "dist")):
   const onigSourceSections = onig.sourceNotices.map(({ sourcePath, fileName, sha256 }) => {
     const license = readVerifiedFile(resolve(packageRoot, "licenses", fileName), sha256, fileName);
     return `## Oniguruma / ${sourcePath}\n\n${license}\n`;
-  });
-  const libc = readLibcMetadata();
-  const libcSections = Object.entries(libc.files).map(([fileName, entry]) => {
-    const text = readVerifiedFile(
-      resolve(packageRoot, "licenses", fileName),
-      entry.sha256,
-      fileName,
-    );
-    return `## wasi-libc / ${fileName}\n\n${text}\n`;
   });
 
   const sections = [
@@ -96,15 +58,14 @@ export function generateJqNotices(distDirectory = resolve(packageRoot, "dist")):
       onigLicense,
       "",
     ].join("\n"),
-    `## wasi-libc ${libc.revision}\n\nArchive SHA-256: ${libc.archiveSha256}\n`,
-  ].concat(onigSourceSections, libcSections);
+  ].concat(onigSourceSections, [wasiLibcNotices()]);
 
   const notices = sections.join("\n");
   mkdirSync(distDirectory, { recursive: true });
   writeFileSync(resolve(distDirectory, "THIRD_PARTY_NOTICES.txt"), notices);
   assert.ok(notices.includes(`## jq ${sourceLock.upstream.version}`));
   assert.ok(notices.includes(`## ${onig.name} ${onig.version}`));
-  assert.ok(notices.includes(`## wasi-libc ${libc.revision}`));
+  assert.ok(notices.includes("## wasi-libc / LICENSE"));
   return notices;
 }
 

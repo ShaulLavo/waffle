@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { releaseDownload } from "./ci-release-download.ts";
 import { ensurePinnedUpstreamPayloads } from "./program-source-archive.ts";
@@ -40,7 +41,13 @@ function fetchCargo(manifest?: string): void {
 }
 
 if (!process.argv.includes("--archives-only")) {
-  assert.equal(ripgrep.length, 1, "expected one pinned ripgrep archive");
+  const ripgrepRecipe = JSON.parse(
+    readFileSync(resolve(root, "packages/ripgrep/build-recipe.json"), "utf8"),
+  ) as { archiveSha256: string };
+  const ripgrepArchive = ripgrep.find(
+    (payload) => payload.expectedSha256 === ripgrepRecipe.archiveSha256,
+  );
+  assert.ok(ripgrepArchive, "expected pinned ripgrep upstream archive");
   fetchCargo();
   fetchCargo("packages/sed/Cargo.toml");
   execFileSync("node", ["packages/coreutils/scripts/prepare-checksum-source.ts"], {
@@ -55,7 +62,7 @@ if (!process.argv.includes("--archives-only")) {
   fetchCargo("packages/coreutils/crates/utilities/Cargo.toml");
   execFileSync("node", ["packages/ripgrep/scripts/build-rg.ts", "--prepare-only"], {
     cwd: root,
-    env: { ...process.env, WAFFLE_UPSTREAM_ARCHIVE: ripgrep[0]!.path },
+    env: { ...process.env, WAFFLE_UPSTREAM_ARCHIVE: ripgrepArchive.path },
     stdio: "inherit",
   });
   fetchCargo("packages/ripgrep/.sources/ripgrep/Cargo.toml");

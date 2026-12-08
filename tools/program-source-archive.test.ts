@@ -15,6 +15,7 @@ import {
 import { resolve } from "node:path";
 import { collectPackageSpdxClosure } from "./program-license-closure.ts";
 import { wasiLibcNotices } from "./program-notices.ts";
+import { readWasiLibcPin } from "./wasi-libc-install.ts";
 import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
@@ -23,6 +24,7 @@ import {
   readDeterministicTarGz,
   readDeterministicTarGzEntries,
   reconstructFromSourceArchive,
+  REQUIRED_WASM_BUILD_TOOLS,
   sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
   verifyCorrespondingSourceBytes,
@@ -569,7 +571,7 @@ describe("content-addressed corresponding source archive", () => {
     ).toMatchObject({ packageName: "@waffle-os/git" });
   }, 60_000);
 
-  test("real sed corresponding-source archive retains locales and vendored Cargo crates and rejects spoofed nested crates", () => {
+  test("real sed corresponding-source archive retains locales and vendored Cargo crates and rejects spoofed nested crates", async () => {
     const sedDir = resolve(repository, "packages/sed");
     const packed = resolve(scratch, "sed-source-packed");
     mkdirSync(resolve(packed, "dist"), { recursive: true });
@@ -611,6 +613,13 @@ describe("content-addressed corresponding source archive", () => {
       inBaseClosure: true,
       allowCopyleftFamilies: new Set(),
     });
+    const sedUpstreamPayloads = await ensurePinnedUpstreamPayloads(
+      repository,
+      commit,
+      "packages/sed",
+      [],
+      { download: false },
+    );
     const outDir = resolve(scratch, "sed-source-out");
     const receipt = buildCorrespondingSourceArchive({
       repoRoot: repository,
@@ -624,6 +633,7 @@ describe("content-addressed corresponding source archive", () => {
       artifacts,
       destinationDir: outDir,
       assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      upstreamPayloads: sedUpstreamPayloads,
     });
 
     const archivePath = resolve(outDir, receipt.filename);
@@ -824,48 +834,34 @@ describe("content-addressed corresponding source archive", () => {
     expect(inputPaths.has("packages/coreutils/clear/LICENSE.ncurses")).toBe(true);
     expect(inputPaths.has("packages/coreutils/clear/compat/termios.h")).toBe(false);
     expect(inputPaths.has("packages/coreutils/clear/patches/clear-wasi.patch")).toBe(true);
+    const pin = readWasiLibcPin(resolve(repository, "packages/waffle"));
     expect(inputPaths.has("packages/waffle/package.json")).toBe(true);
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
-      true,
-    );
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/signals.patch")).toBe(true);
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/posix-wiring.patch")).toBe(true);
-    expect(
-      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/command-cwd-startup.patch"],
-    ).toMatch(/^[a-f0-9]{64}$/);
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/process-descriptors.patch")).toBe(
-      true,
-    );
-    expect(
-      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/process-descriptors.patch"],
-    ).toMatch(/^[a-f0-9]{64}$/);
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/signals.patch")).toBe(true);
-    expect(
-      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/signals.patch"],
-    ).toMatch(/^[a-f0-9]{64}$/);
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/posix-modes.patch")).toBe(true);
-    expect(
-      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/posix-modes.patch"],
-    ).toMatch(/^[a-f0-9]{64}$/);
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/process-groups.patch")).toBe(true);
-    expect(
-      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/process-groups.patch"],
-    ).toMatch(/^[a-f0-9]{64}$/);
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/tty.patch")).toBe(true);
-    expect(manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/tty.patch"]).toMatch(
-      /^[a-f0-9]{64}$/,
-    );
-    expect(
-      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/signals.patch"],
-    ).toMatch(/^[a-f0-9]{64}$/);
-    expect(
-      manifest.toolchain.wasiSdk?.patchSha256["patches/wasi-libc/posix-wiring.patch"],
-    ).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/scripts/build-wasi-libc.sh")).toBe(true);
+    expect(inputPaths.has("packages/waffle/scripts/wasi-libc.json")).toBe(true);
+    expect(inputPaths.has("tools/tar-gz.ts")).toBe(true);
+    expect(inputPaths.has("tools/ci-release-download.ts")).toBe(true);
+    expect(inputPaths.has("tools/wasi-libc-install.ts")).toBe(true);
+    expect(manifest.toolchain.wasiSdk?.pinSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(manifest.toolchain.wasiSdk?.fork).toEqual({
+      repository: pin.repository,
+      tag: pin.tag,
+      commit: pin.commit,
+      sysrootAsset: pin.sysrootAsset,
+      sysrootSha256: pin.sysrootSha256,
+      sourceAsset: pin.sourceAsset,
+      sourceSha256: pin.sourceSha256,
+    });
     expect(
       manifest.licenseFiles.some((item) => item.path === "licenses/clear/LICENSE.ncurses"),
     ).toBe(true);
     expect(
       manifest.upstreamPayloads.some((item) => item.path === "upstream/ncurses-6.6.tar.gz"),
+    ).toBe(true);
+    expect(
+      manifest.upstreamPayloads.some((item) => item.path === `upstream/${pin.sourceAsset}`),
+    ).toBe(true);
+    expect(
+      manifest.upstreamPayloads.some((item) => item.path === `upstream/${pin.sysrootAsset}`),
     ).toBe(true);
 
     // Negative gate: omitting a root Cargo workspace member fails closed even with recomputed hashes.
@@ -901,7 +897,7 @@ describe("content-addressed corresponding source archive", () => {
       ),
     ).toThrow(/missing Cargo workspace member packages\/findutils\/Cargo\.toml/);
 
-    // Negative gate: tampering a patch's manifest.toolchain.wasiSdk.patchSha256 fails closed even with recomputed hashes.
+    // Negative gate: tampering manifest.toolchain.wasiSdk.pinSha256 fails closed even with recomputed hashes.
     const tamperedSdkEntries = readDeterministicTarGz(readFileSync(archivePath));
     const tamperedSdkManifest: CorrespondingSourceManifest = {
       ...manifest,
@@ -909,10 +905,7 @@ describe("content-addressed corresponding source archive", () => {
         ...manifest.toolchain,
         wasiSdk: {
           ...manifest.toolchain.wasiSdk!,
-          patchSha256: {
-            ...manifest.toolchain.wasiSdk!.patchSha256,
-            "patches/wasi-libc/command-cwd-startup.patch": "0".repeat(64),
-          },
+          pinSha256: "0".repeat(64),
         },
       },
     };
@@ -938,9 +931,7 @@ describe("content-addressed corresponding source archive", () => {
         artifacts,
         spdx,
       ),
-    ).toThrow(
-      /wasiSdk\.patchSha256 differs from archived patches\/wasi-libc\/command-cwd-startup\.patch/,
-    );
+    ).toThrow(/wasiSdk\.pinSha256 differs from archived packages\/waffle\/scripts\/wasi-libc\.json/);
 
     // Prove offline root-workspace Cargo metadata succeeds with an empty CARGO_HOME.
     const emptyCargoHome = resolve(scratch, "coreutils-empty-cargo");
@@ -1012,7 +1003,8 @@ describe("content-addressed corresponding source archive", () => {
       [],
       { download: false },
     );
-    expect(upstreamPayloads).toHaveLength(1);
+    expect(upstreamPayloads).toHaveLength(3);
+    expect(upstreamPayloads.some((item) => item.name === "diffutils-3.12.tar.xz")).toBe(true);
     const outDir = resolve(scratch, "diffutils-source-out");
     const receipt = buildCorrespondingSourceArchive({
       repoRoot: repository,
@@ -1048,7 +1040,9 @@ describe("content-addressed corresponding source archive", () => {
     entries.delete("upstream/diffutils-3.12.tar.xz");
     const strippedManifest: CorrespondingSourceManifest = {
       ...manifest,
-      upstreamPayloads: [],
+      upstreamPayloads: manifest.upstreamPayloads.filter(
+        (item) => item.path !== "upstream/diffutils-3.12.tar.xz",
+      ),
     };
     const strippedBytes = Buffer.from(`${JSON.stringify(strippedManifest, null, 2)}\n`);
     entries.set("source-manifest.json", strippedBytes);
@@ -1472,10 +1466,15 @@ describe("content-addressed corresponding source archive", () => {
       [],
       { download: false },
     );
-    expect(upstreamPayloads).toHaveLength(1);
+    expect(upstreamPayloads).toHaveLength(3);
+    const rgRecipe = JSON.parse(
+      readFileSync(resolve(rgDir, "build-recipe.json"), "utf8"),
+    ) as { archiveSha256: string };
+    const rgPayload = upstreamPayloads.find((item) => item.expectedSha256 === rgRecipe.archiveSha256);
+    expect(rgPayload).toBeDefined();
     execFileSync("node", [resolve(rgDir, "scripts/build-rg.ts"), "--prepare-only"], {
       cwd: cloneRoot,
-      env: { ...process.env, WAFFLE_UPSTREAM_ARCHIVE: upstreamPayloads[0]!.path },
+      env: { ...process.env, WAFFLE_UPSTREAM_ARCHIVE: rgPayload!.path },
       stdio: "pipe",
     });
     execFileSync(
@@ -1768,7 +1767,7 @@ describe("content-addressed corresponding source archive", () => {
     );
   });
 
-  test("corresponding source verification rejects bogus Cargo/repo/tools license refs and duplicate components", () => {
+  test("corresponding source verification rejects bogus Cargo/repo/tools license refs and duplicate components", async () => {
     const rewriteSpdxArchive = (
       packageName: string,
       archivePath: string,
@@ -1842,6 +1841,13 @@ describe("content-addressed corresponding source archive", () => {
       inBaseClosure: true,
       allowCopyleftFamilies: new Set(),
     });
+    const sedUpstreamPayloads = await ensurePinnedUpstreamPayloads(
+      repository,
+      commit,
+      "packages/sed",
+      [],
+      { download: false },
+    );
     const sedOutDir = resolve(scratch, "sed-ref-check-out");
     const sedReceipt = buildCorrespondingSourceArchive({
       repoRoot: repository,
@@ -1855,6 +1861,7 @@ describe("content-addressed corresponding source archive", () => {
       artifacts: sedArtifacts,
       destinationDir: sedOutDir,
       assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      upstreamPayloads: sedUpstreamPayloads,
     });
     const sedArchive = resolve(sedOutDir, sedReceipt.filename);
     const externalCrate = sedSpdx.components.find(
@@ -2024,7 +2031,7 @@ describe("content-addressed corresponding source archive", () => {
     ).toThrow(/duplicate SPDX component npm-dependency:/);
   }, 60_000);
 
-  test("prepared-source license verification resolves internal directory symlinks and checks hashes", () => {
+  test("prepared-source license verification resolves internal directory symlinks and checks hashes", async () => {
     const sedDir = resolve(repository, "packages/sed");
     const sedPacked = resolve(scratch, "sed-dir-symlink-packed");
     mkdirSync(resolve(sedPacked, "dist"), { recursive: true });
@@ -2055,6 +2062,13 @@ describe("content-addressed corresponding source archive", () => {
       inBaseClosure: true,
       allowCopyleftFamilies: new Set(),
     });
+    const sedUpstreamPayloads = await ensurePinnedUpstreamPayloads(
+      repository,
+      commit,
+      "packages/sed",
+      [],
+      { download: false },
+    );
     const sedOutDir = resolve(scratch, "sed-dir-symlink-out");
     const sedReceipt = buildCorrespondingSourceArchive({
       repoRoot: repository,
@@ -2068,6 +2082,7 @@ describe("content-addressed corresponding source archive", () => {
       artifacts: sedArtifacts,
       destinationDir: sedOutDir,
       assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      upstreamPayloads: sedUpstreamPayloads,
     });
     const sedArchive = resolve(sedOutDir, sedReceipt.filename);
     const { files, symlinks } = readDeterministicTarGzEntries(
@@ -2161,6 +2176,195 @@ describe("content-addressed corresponding source archive", () => {
       ),
     ).toThrow(
       /corresponding source .* license hash differs: packages\/sed\/\.\.vendor\/docs-link\/LICENSE/,
+    );
+  }, 60_000);
+
+  test("cold offline reconstruction rebuilds a real libc-linked C guest byte-for-byte with network disabled", async () => {
+    const sdkPath =
+      process.env.WASI_SDK_PATH ??
+      (existsSync("/work/cache/wasi-sdk-34.0-x86_64-linux/VERSION")
+        ? "/work/cache/wasi-sdk-34.0-x86_64-linux"
+        : "");
+    expect(existsSync(resolve(sdkPath, "bin/clang"))).toBe(true);
+
+    const commit = git(repository, ["rev-parse", "HEAD"]);
+    const payloads = await ensurePinnedUpstreamPayloads(
+      repository,
+      commit,
+      "packages/sed",
+      [],
+      { download: false },
+    );
+    const pin = readWasiLibcPin(resolve(repository, "packages/waffle"));
+    const sysrootPayload = payloads.find((item) => item.expectedSha256 === pin.sysrootSha256);
+    expect(sysrootPayload).toBeDefined();
+
+    // Build the reference C guest against the pinned prebuilt sysroot.
+    const refWork = resolve(scratch, "c-guest-ref");
+    const refSysroot = resolve(refWork, "sysroot");
+    const refScratch = resolve(refWork, "scratch");
+    mkdirSync(refScratch, { recursive: true });
+    execFileSync("bash", [resolve(repository, "packages/waffle/scripts/build-wasi-libc.sh"), refSysroot], {
+      cwd: repository,
+      env: {
+        ...process.env,
+        WASI_SDK_PATH: sdkPath,
+        WASI_LIBC_SCRATCH_ROOT: refScratch,
+        WAFFLE_WASI_LIBC_ARCHIVE: sysrootPayload!.path,
+        CI_RELEASE_CACHE: "",
+        GITHUB_ACTIONS: "true",
+        GITHUB_TOKEN: "",
+      },
+      stdio: "pipe",
+    });
+    const guestSource = readFileSync(
+      resolve(repository, "packages/waffle/tests/fixtures/command-cwd-guest.c"),
+      "utf8",
+    );
+    const compileGuest = (sourceFile: string, sysrootDir: string, outWasm: string) => {
+      execFileSync(
+        resolve(sdkPath, "bin/clang"),
+        [
+          "--target=wasm32-wasip1",
+          `--sysroot=${sysrootDir}`,
+          "-Oz",
+          `-ffile-prefix-map=${resolve(sourceFile, "..")}=/guest`,
+          `-ffile-prefix-map=${sysrootDir}=/sysroot`,
+          "-Wl,--build-id=none",
+          sourceFile,
+          resolve(sysrootDir, "lib/wasm32-wasip1/waffle-command-cwd.o"),
+          "-o",
+          outWasm,
+        ],
+        {
+          env: { ...process.env, SOURCE_DATE_EPOCH: "0", LC_ALL: "C", TZ: "UTC" },
+          stdio: "pipe",
+        },
+      );
+    };
+    const refC = resolve(refWork, "guest.c");
+    const refWasmPath = resolve(refWork, "guest.wasm");
+    writeFileSync(refC, guestSource);
+    compileGuest(refC, refSysroot, refWasmPath);
+    const refWasmBytes = readFileSync(refWasmPath);
+
+    // Create a self-contained git repo with the real Waffle pin/installer + this C guest.
+    const repo = resolve(scratch, "c-guest-repo");
+    const pkgDir = resolve(repo, "packages/c-guest");
+    mkdirSync(resolve(pkgDir, "src"), { recursive: true });
+    mkdirSync(resolve(pkgDir, "dist"), { recursive: true });
+    for (const rel of REQUIRED_WASM_BUILD_TOOLS.concat(["packages/waffle/LICENSE"])) {
+      mkdirSync(resolve(repo, rel, ".."), { recursive: true });
+      cpSync(resolve(repository, rel), resolve(repo, rel));
+    }
+    cpSync(resolve(repository, "packages/coreutils/LICENSE"), resolve(pkgDir, "LICENSE"));
+    writeFileSync(resolve(pkgDir, "src/guest.c"), guestSource);
+    const pkgManifest = {
+      name: "@waffle-os/c-guest-fixture",
+      version: "0.0.0",
+      private: true,
+      license: "MIT",
+    };
+    writeFileSync(resolve(pkgDir, "package.json"), `${JSON.stringify(pkgManifest, null, 2)}\n`);
+    writeFileSync(resolve(repo, "package.json"), '{"name":"fixture","private":true}\n');
+    git(repo, ["init", "-q"]);
+    git(repo, ["add", "."]);
+    git(repo, [
+      "-c",
+      "user.name=Waffle Test",
+      "-c",
+      "user.email=test@waffle.invalid",
+      "commit",
+      "-qm",
+      "c-guest fixture",
+    ]);
+    const fixtureCommit = git(repo, ["rev-parse", "HEAD"]);
+    const fixtureTree = git(repo, ["rev-parse", "HEAD:packages/c-guest"]);
+
+    const packed = resolve(scratch, "c-guest-packed");
+    mkdirSync(resolve(packed, "dist"), { recursive: true });
+    cpSync(resolve(pkgDir, "LICENSE"), resolve(packed, "LICENSE"));
+    writeFileSync(resolve(packed, "dist/guest.wasm"), refWasmBytes);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
+    const noticeBytes = readFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"));
+    const artifacts = [
+      { path: "dist/guest.wasm", bytes: refWasmBytes.length, sha256: sha256(refWasmBytes) },
+      {
+        path: "dist/THIRD_PARTY_NOTICES.txt",
+        bytes: noticeBytes.length,
+        sha256: sha256(noticeBytes),
+      },
+    ];
+    const spdx = collectPackageSpdxClosure({
+      repoRoot: repo,
+      packageName: "@waffle-os/c-guest-fixture",
+      packageDirectory: "c-guest",
+      sourceRoot: pkgDir,
+      packedRoot: packed,
+      manifest: pkgManifest,
+      artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    });
+    const outDir = resolve(scratch, "c-guest-archive-out");
+    const receipt = buildCorrespondingSourceArchive({
+      repoRoot: repo,
+      packageName: "@waffle-os/c-guest-fixture",
+      sourceDirectory: "packages/c-guest",
+      sourceCommit: fixtureCommit,
+      sourceTree: fixtureTree,
+      packedRoot: packed,
+      manifest: pkgManifest,
+      spdx,
+      artifacts,
+      destinationDir: outDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      upstreamPayloads: payloads,
+    });
+    const archivePath = resolve(outDir, receipt.filename);
+
+    // Cold offline reconstruction with empty caches and network disabled.
+    reconstructFromSourceArchive(
+      archivePath,
+      "@waffle-os/c-guest-fixture",
+      receipt,
+      artifacts,
+      (extractedRoot, _manifest, ctx) => {
+        expect(ctx.wasiLibcArchive).toBeDefined();
+        const coldSysroot = resolve(extractedRoot, "cold-sysroot");
+        const coldScratch = resolve(extractedRoot, "cold-scratch");
+        const coldDist = resolve(extractedRoot, "cold-dist");
+        mkdirSync(coldScratch, { recursive: true });
+        mkdirSync(coldDist, { recursive: true });
+        const extractedRepo = resolve(extractedRoot, "repo");
+        execFileSync(
+          "bash",
+          [resolve(extractedRepo, "packages/waffle/scripts/build-wasi-libc.sh"), coldSysroot],
+          {
+            cwd: extractedRepo,
+            env: {
+              ...process.env,
+              WASI_SDK_PATH: sdkPath,
+              WASI_LIBC_SCRATCH_ROOT: coldScratch,
+              WAFFLE_WASI_LIBC_ARCHIVE: ctx.wasiLibcArchive!,
+              CI_RELEASE_CACHE: "",
+              GITHUB_ACTIONS: "true",
+              GITHUB_TOKEN: "",
+            },
+            stdio: "pipe",
+          },
+        );
+        const rebuiltWasm = resolve(coldDist, "guest.wasm");
+        compileGuest(
+          resolve(extractedRepo, "packages/c-guest/src/guest.c"),
+          coldSysroot,
+          rebuiltWasm,
+        );
+        return {
+          "dist/guest.wasm": readFileSync(rebuiltWasm),
+          "dist/THIRD_PARTY_NOTICES.txt": Buffer.from(wasiLibcNotices()),
+        };
+      },
     );
   }, 60_000);
 });

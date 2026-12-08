@@ -548,6 +548,13 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(jqOnly.need_optimizer).toBe("true");
   expect(jqOnly.need_rust_wasip1).toBe("false");
 
+  const programsOnly = runCentralSelect({ P_PROGRAMS: "true" });
+  expect(programsOnly.any_program).toBe("true");
+  expect(programsOnly.programs).toBe("true");
+  expect(programsOnly.need_wasi_sdk).toBe("true");
+  expect(programsOnly.need_optimizer).toBe("true");
+  expect(programsOnly.need_rust_wasip1).toBe("true");
+
   const ghOnly = runCentralSelect({ P_GH: "true" });
   expect(ghOnly.any_program).toBe("true");
   expect(ghOnly.need_wasi_sdk).toBe("false");
@@ -617,6 +624,8 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
 test("the native WASI command harness and shared command-cwd startup inputs select libc qualification", () => {
   expect(selected("libc", "tools/program-wasi-command.ts")).toBe(true);
   expect(selected("libc", "tools/program-build-tools.ts")).toBe(true);
+  expect(selected("libc", "tools/tar-gz.ts")).toBe(true);
+  expect(selected("libc", "tools/wasi-libc-install.ts")).toBe(true);
   expect(selected("libc", "tools/program-fork-verifier.ts")).toBe(true);
   expect(selected("libc", "tools/program-fork-wasm.ts")).toBe(true);
   expect(selected("libc", "tools/program-optimize.ts")).toBe(true);
@@ -624,10 +633,8 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tooling/test-wasi-libc.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tooling/vfs-guest.ts")).toBe(true);
-  expect(selected("libc", "packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
-    true,
-  );
-  expect(selected("libc", "packages/waffle/patches/wasi-libc/signals.patch")).toBe(true);
+  expect(selected("libc", "packages/waffle/scripts/wasi-libc.json")).toBe(true);
+  expect(selected("libc", "packages/waffle/scripts/build-wasi-libc.sh")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/signal-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/signal-libc.test.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/signal-libc-runtime.ts")).toBe(true);
@@ -636,18 +643,43 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-rust.rs")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-sjlj.c")).toBe(true);
-  expect(selected("libc", "packages/waffle/patches/wasi-libc/fork-profile.patch")).toBe(true);
-  expect(selected("libc", "packages/waffle/patches/wasi-libc/posix-net-timers.patch")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc.test.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc-tooling.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc-browser-runner.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-fork-s2q.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-fork-wrapper.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-fork-start-command.c")).toBe(true);
-  expect(selected("libc", "packages/waffle/patches/wasi-libc/sockets.patch")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/sockets-libc.test.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-sockets.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-sockets-stock.c")).toBe(true);
+  for (const group of [
+    "libc",
+    "checksums",
+    "coreutils",
+    "sed",
+    "findutils",
+    "search",
+    "diffutils",
+    "jq",
+    "awk",
+    "tar",
+    "git_wasi",
+    "programs",
+  ]) {
+    expect(selected(group, "packages/waffle/scripts/wasi-libc.json"), group).toBe(true);
+    expect(selected(group, "tools/tar-gz.ts"), group).toBe(true);
+    expect(selected(group, "tools/wasi-libc-install.ts"), group).toBe(true);
+    expect(selected(group, "tools/ci-release-download.ts"), group).toBe(true);
+  }
+  for (const unrelated of ["relay_server", "network", "curl", "git_browser"]) {
+    expect(selected(unrelated, "packages/waffle/scripts/wasi-libc.json"), unrelated).toBe(false);
+  }
+  const sharedProgramToolTests = programsSteps.find(
+    (step) => step.name === "Run shared program tool tests",
+  );
+  expect(record(sharedProgramToolTests?.env).WASI_SDK_PATH).toBe(
+    "${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux",
+  );
   const fixturesCache = browserWebkitSteps.find((step) => step.id === "fixtures");
   const fixturesKey = String(record(fixturesCache?.with).key);
   for (const input of [

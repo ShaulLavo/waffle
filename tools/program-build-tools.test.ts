@@ -18,11 +18,27 @@ import {
   waffleLibcProfileImports,
   wasiBuildConfiguration,
   wasiBuildEnvironment,
-  wasiLibcPatchPaths,
   wasiSysrootCommand,
   type WasiBuildRecipe,
 } from "./program-build-tools.ts";
+import { wasiSysrootOutputs } from "./wasi-libc-install.ts";
 import { expectedSjljCompileFlags, expectedSjljLinkFlags } from "./wasi-sjlj-flags-fixture.ts";
+
+const realPinJson = readFileSync(
+  resolve(import.meta.dirname, "../packages/waffle/scripts/wasi-libc.json"),
+  "utf8",
+);
+
+function fixtureBuilderScript(extra = ""): string {
+  const outputLines = wasiSysrootOutputs
+    .map((rel) => {
+      const base = rel.split("/").at(-1)!;
+      const body = rel === "lib/wasm32-wasip1/libc.a" ? "fixture archive" : `fixture ${base}`;
+      return `[[ "\${OMIT_OBJECT:-}" == ${JSON.stringify(base)} ]] || { mkdir -p "$(dirname "$1/${rel}")"; printf ${JSON.stringify(body)} > "$1/${rel}"; }`;
+    })
+    .join("\n");
+  return `#!/bin/bash\nset -eu\n[[ ! -e "$1" ]]\nprintf 'build\\n' >> "$PWD/builds"\n${extra}\n${outputLines}\n`;
+}
 
 function fixture(run: (root: string, recipe: WasiBuildRecipe) => void) {
   const parent = resolve(import.meta.dirname, "../.build");
@@ -34,22 +50,8 @@ function fixture(run: (root: string, recipe: WasiBuildRecipe) => void) {
       writeFileSync(resolve(root, path), contents);
     };
     put("sdk/VERSION", "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
-    for (const patch of wasiLibcPatchPaths) put(`waffle/${patch}`, `fixture ${patch}`);
-    put(
-      "waffle/scripts/build-wasi-libc.sh",
-      `#!/bin/bash
-set -eu
-[[ ! -e "$1" ]]
-printf 'build\\n' >> "$PWD/builds"
-mkdir -p "$1/lib/wasm32-wasip1"
-printf 'fixture archive' > "$1/lib/wasm32-wasip1/libc.a"
-printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
-[[ "\${OMIT_OBJECT:-}" == waffle-process.o ]] || printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
-[[ "\${OMIT_OBJECT:-}" == waffle-locks.o ]] || printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
-[[ "\${OMIT_OBJECT:-}" == waffle-fork.o ]] || printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
-[[ "\${OMIT_OBJECT:-}" == waffle-sockets.o ]] || printf 'fixture sockets' > "$1/lib/wasm32-wasip1/waffle-sockets.o"
-`,
-    );
+    put("waffle/scripts/wasi-libc.json", realPinJson);
+    put("waffle/scripts/build-wasi-libc.sh", fixtureBuilderScript());
     run(root, {
       root,
       waffle: resolve(root, "waffle"),
@@ -109,21 +111,20 @@ test("final Rust link uses patched WASI sysroot, clang target, no bundled libc, 
   });
 });
 
-test("changing any pinned libc patch builds a fresh output instead of accepting stale libc", () => {
+test("changing the pinned wasi-libc manifest builds a fresh output instead of accepting stale libc", () => {
   fixture((root, recipe) => {
-    let previous = wasiBuildConfiguration(recipe);
+    const previous = wasiBuildConfiguration(recipe);
     wasiBuildEnvironment(recipe, ".build/guest");
-    for (const patch of wasiLibcPatchPaths) {
-      writeFileSync(resolve(root, "waffle", patch), `changed ${patch}`);
-      const changed = wasiBuildConfiguration(recipe);
-      assert.notEqual(previous.sysroot, changed.sysroot, patch);
-      wasiBuildEnvironment(recipe, ".build/guest");
-      previous = changed;
-    }
-    assert.equal(
-      readFileSync(resolve(root, "builds"), "utf8"),
-      "build\n".repeat(wasiLibcPatchPaths.length + 1),
+    const parsed = JSON.parse(realPinJson) as Record<string, unknown>;
+    const updated = { ...parsed, tag: "waffle-v0.1.99" };
+    writeFileSync(
+      resolve(root, "waffle/scripts/wasi-libc.json"),
+      `${JSON.stringify(updated, null, 2)}\n`,
     );
+    const changed = wasiBuildConfiguration(recipe);
+    assert.notEqual(previous.sysroot, changed.sysroot);
+    wasiBuildEnvironment(recipe, ".build/guest");
+    assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\n");
   });
 });
 
@@ -177,7 +178,14 @@ test("opting into sockets appends waffle-sockets.o to cLinkFlags and rustflags",
   });
 });
 
-for (const object of ["waffle-process.o", "waffle-locks.o", "waffle-fork.o", "waffle-sockets.o"]) {
+for (const object of [
+  "waffle-process.o",
+  "waffle-locks.o",
+  "waffle-fork.o",
+  "waffle-sockets.o",
+  "libsetjmp.a",
+  "libwasi-emulated-signal.a",
+]) {
   test(`a sysroot without ${object} publishes nothing and leaves no receipt`, () => {
     fixture((_root, recipe) => {
       const config = wasiBuildConfiguration(recipe);
@@ -203,23 +211,12 @@ test("an interrupted cold sysroot build publishes nothing and the next build rec
   try {
     const startedMarker = resolve(root, "started");
     put("sdk/VERSION", "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
-    for (const patch of wasiLibcPatchPaths) put(`waffle/${patch}`, `fixture ${patch}`);
+    put("waffle/scripts/wasi-libc.json", realPinJson);
     put(
       "waffle/scripts/build-wasi-libc.sh",
-      `#!/bin/bash
-set -eu
-mkdir -p "$1/lib/wasm32-wasip1"
-printf 'partial archive' > "$1/lib/wasm32-wasip1/libc.a"
-if [[ "\${HANG_FIRST:-}" == "1" ]]; then
-  printf 'started' > ${JSON.stringify(startedMarker)}
-  sleep 60
-fi
-printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
-printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
-printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
-printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
-printf 'fixture sockets' > "$1/lib/wasm32-wasip1/waffle-sockets.o"
-`,
+      fixtureBuilderScript(
+        `if [[ "\${HANG_FIRST:-}" == "1" ]]; then\n  mkdir -p "$1/lib/wasm32-wasip1"\n  printf 'partial archive' > "$1/lib/wasm32-wasip1/libc.a"\n  printf 'started' > ${JSON.stringify(startedMarker)}\n  sleep 60\nfi`,
+      ),
     );
     const recipe: WasiBuildRecipe = {
       root,
@@ -309,26 +306,12 @@ test("killing only the JS helper preserves a live Bash writer's staging dir unti
       writeFileSync(full, contents);
     };
     put("sdk/VERSION", "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
-    for (const patch of wasiLibcPatchPaths) put(`waffle/${patch}`, `fixture ${patch}`);
+    put("waffle/scripts/wasi-libc.json", realPinJson);
     put(
       "waffle/scripts/build-wasi-libc.sh",
-      `#!/bin/bash
-set -eu
-mkdir -p "$1/lib/wasm32-wasip1"
-printf 'partial archive' > "$1/lib/wasm32-wasip1/libc.a"
-if [[ "\${BLOCK_WRITER:-}" == "1" ]]; then
-  printf '%s' "$$" > ${JSON.stringify(bashPidFile)}
-  printf '%s' "$PPID" > ${JSON.stringify(helperPidFile)}
-  while [[ ! -f ${JSON.stringify(releaseFile)} ]]; do sleep 0.02; done
-  printf 'late write' > "$1/late.txt"
-  printf 'done' > ${JSON.stringify(doneFile)}
-fi
-printf 'fixture startup' > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"
-printf 'fixture process' > "$1/lib/wasm32-wasip1/waffle-process.o"
-printf 'fixture locks' > "$1/lib/wasm32-wasip1/waffle-locks.o"
-printf 'fixture fork' > "$1/lib/wasm32-wasip1/waffle-fork.o"
-printf 'fixture sockets' > "$1/lib/wasm32-wasip1/waffle-sockets.o"
-`,
+      fixtureBuilderScript(
+        `if [[ "\${BLOCK_WRITER:-}" == "1" ]]; then\n  mkdir -p "$1/lib/wasm32-wasip1"\n  printf 'partial archive' > "$1/lib/wasm32-wasip1/libc.a"\n  printf '%s' "$$" > ${JSON.stringify(bashPidFile)}\n  printf '%s' "$PPID" > ${JSON.stringify(helperPidFile)}\n  while [[ ! -f ${JSON.stringify(releaseFile)} ]]; do sleep 0.02; done\n  printf 'late write' > "$1/late.txt"\n  printf 'done' > ${JSON.stringify(doneFile)}\nfi`,
+      ),
     );
     const recipe: WasiBuildRecipe = {
       root,
@@ -445,16 +428,10 @@ test("explicit sysroot override verifies recipes, routes canonical overrides thr
     // Tampered adjacent recipe.sha256 fails closed.
     const canonicalDir = resolve(root, "canonical-copy");
     const canonicalSysroot = resolve(canonicalDir, "sysroot");
-    mkdirSync(resolve(canonicalSysroot, "lib/wasm32-wasip1"), { recursive: true });
-    for (const file of [
-      "libc.a",
-      "waffle-command-cwd.o",
-      "waffle-process.o",
-      "waffle-locks.o",
-      "waffle-fork.o",
-      "waffle-sockets.o",
-    ]) {
-      writeFileSync(resolve(canonicalSysroot, "lib/wasm32-wasip1", file), "ok");
+    for (const rel of wasiSysrootOutputs) {
+      const full = resolve(canonicalSysroot, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, "ok");
     }
     writeFileSync(resolve(canonicalDir, "recipe.sha256"), "mismatch");
     const [mismatchCmd, mismatchArgs] = wasiSysrootCommand({

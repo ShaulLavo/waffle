@@ -357,10 +357,10 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
     assert.ok(notices.includes("## oniguruma 6.9.10"));
     assert.ok(notices.includes("Copyright (c) 2016-2024  K.Kosako"));
     assert.ok(notices.includes("Copyright (c) 2017-2024  K.Kosako"));
-    assert.ok(notices.includes("## wasi-libc "));
+    assert.ok(notices.includes("## wasi-libc / LICENSE"));
+    assert.ok(notices.includes("## wasi-libc / libc-top-half/musl/COPYRIGHT"));
     assert.ok(existsSync(resolve(installedJq, "LICENSE.jq")));
     assert.ok(existsSync(resolve(installedJq, "licenses/oniguruma-COPYING.txt")));
-    assert.ok(existsSync(resolve(installedJq, "licenses/wasi-libc.json")));
 
     const receipt = JSON.parse(
       readFileSync(resolve(installedJq, "dist/jq.sizes.json"), "utf8"),

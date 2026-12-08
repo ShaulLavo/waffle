@@ -80,7 +80,7 @@ export interface HostToolFingerprint {
 }
 
 export const defaultBuildEnvPattern =
-  /^(CARGO(?:$|_)|RUSTFLAGS$|RUSTC(?:$|_)|RUSTUP_TOOLCHAIN$|CC$|CFLAGS$|CPPFLAGS$|LDFLAGS$|WASI_SDK_PATH$|WASI_LIBC_JOBS$|WASM_OPT$|BINARYEN_|SOURCE_DATE_EPOCH$)/;
+  /^(CARGO(?:$|_)|RUSTFLAGS$|RUSTC(?:$|_)|RUSTUP_TOOLCHAIN$|CC$|CFLAGS$|CPPFLAGS$|LDFLAGS$|WASI_SDK_PATH$|WASM_OPT$|BINARYEN_|SOURCE_DATE_EPOCH$)/;
 
 export function fileSha256(path: string): string {
   return sha256(readFileSync(path));

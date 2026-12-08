@@ -9,7 +9,7 @@
   "files": [
     "dist",
     "scripts/build-wasi-libc.sh",
-    "patches",
+    "scripts/wasi-libc.json",
     "browser",
     "core",
     "vfs",
@@ -70,6 +70,8 @@
     "./tooling/build-network.ts",
     "./tooling/check-package-metadata.ts",
     "./tooling/program/program-build-tools.ts",
+    "./tooling/program/ci-release-download.ts",
+    "./tooling/program/wasi-libc-install.ts",
     "./build.ts",
     "./prepare.ts",
     "./dist/browser/fs-worker.js",
@@ -82,7 +84,9 @@
     "./dist/thread/guest-bootstrap.js",
     "./dist/thread/service-worker.js",
     "./dist/tooling/program/program-build-tools.js",
-    "./dist/tooling/program/program-build-tools.ts"
+    "./dist/tooling/program/program-build-tools.ts",
+    "./dist/tooling/program/ci-release-download.js",
+    "./dist/tooling/program/wasi-libc-install.js"
   ],
   "exports": {
     ".": {

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { wasiLibcNotices } from "../../../tools/program-notices.ts";
 import lock from "../sources.lock.json" with { type: "json" };
 
 const packageDir = resolve(import.meta.dirname, "..");
@@ -15,24 +16,6 @@ function loadCheckedText(relativePath: string, expectedDigest: string): string {
   const bytes = readFileSync(resolve(packageDir, relativePath));
   assert.equal(digestHex(bytes), expectedDigest, `Checksum mismatch for ${relativePath}`);
   return bytes.toString("utf8");
-}
-
-function collectLibcLicenseBlocks(): string[] {
-  const raw: unknown = JSON.parse(
-    readFileSync(resolve(packageDir, lock.wasiLibc.metadataPath), "utf8"),
-  );
-  assert.ok(raw !== null && typeof raw === "object" && !Array.isArray(raw));
-  const record = raw as Record<string, unknown>;
-  assert.equal(record.revision, lock.wasiLibc.revision, "wasi-libc metadata revision mismatch");
-  const files = record.files;
-  assert.ok(files !== null && typeof files === "object" && !Array.isArray(files));
-  return Object.entries(files as Record<string, unknown>).map(([filename, meta]) => {
-    assert.ok(meta !== null && typeof meta === "object" && !Array.isArray(meta));
-    const expected = (meta as Record<string, unknown>).sha256;
-    assert.equal(typeof expected, "string", `Missing sha256 for ${filename}`);
-    const body = loadCheckedText(`licenses/${filename}`, expected as string);
-    return `## wasi-libc / ${filename}\n\n${body}\n`;
-  });
 }
 
 function formatUpstreamBlock(
@@ -61,7 +44,8 @@ export function emitGitWasiNotices(): string {
     `# Third-party notices\n\nSPDX closure: ${lock.spdxClosure}\n`,
     formatUpstreamBlock(lock.upstream.git, [`Commit: ${lock.upstream.git.commit}`]),
     formatUpstreamBlock(lock.upstream.zlib),
-  ].concat(collectLibcLicenseBlocks());
+    wasiLibcNotices(),
+  ];
   const output = blocks.join("\n");
   mkdirSync(resolve(packageDir, "dist"), { recursive: true });
   writeFileSync(resolve(packageDir, "dist/THIRD_PARTY_NOTICES.txt"), output);

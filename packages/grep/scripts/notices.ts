@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { wasiLibcNotices } from "../../../tools/program-notices.ts";
 
 const packageRoot = resolve(import.meta.dirname, "..");
 
@@ -47,24 +48,8 @@ export function generateNotices(): void {
     lock.upstream.licenseSha256,
     lock.upstream.licensePath,
   );
-  const metadata: unknown = JSON.parse(
-    readFileSync(resolve(packageRoot, "licenses/wasi-libc.json"), "utf8"),
-  );
-  assert.ok(
-    metadata &&
-      typeof metadata === "object" &&
-      "files" in metadata &&
-      metadata.files &&
-      typeof metadata.files === "object",
-  );
-  const included = Object.entries(metadata.files).map(([name, value]: [string, unknown]) => {
-    assert.ok(value && typeof value === "object" && "sha256" in value);
-    const bytes = readFileSync(resolve(packageRoot, "licenses", name));
-    assert.equal(createHash("sha256").update(bytes).digest("hex"), value.sha256, name);
-    return `## wasi-libc / ${name}\n\n${bytes.toString()}\n`;
-  });
   const header = `# Third-party notices\n\n## ${lock.upstream.name} (${lock.upstream.version})\n\nSource revision: ${lock.upstream.revision}\n\n${licenseBytes.toString()}\n`;
-  const notices = [header].concat(included).join("\n");
+  const notices = [header, wasiLibcNotices()].join("\n");
   mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
   writeFileSync(resolve(packageRoot, "dist/THIRD_PARTY_NOTICES.txt"), notices);
 }

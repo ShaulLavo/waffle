@@ -208,6 +208,8 @@ jobs:
               - "packages/process-consumer/**"
               - "packages/findutils/**"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -240,6 +242,8 @@ jobs:
               - "rust-toolchain.toml"
               - ".cargo/**"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -263,7 +267,7 @@ jobs:
               - "packages/waffle/browser/worker/**"
               - "packages/waffle/package.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
-              - "packages/waffle/patches/wasi-libc/**"
+              - "packages/waffle/scripts/wasi-libc.json"
               - "packages/coreutils/package.json"
               - "packages/coreutils/src/index.ts"
               - "packages/coreutils/crates/checksums/**"
@@ -295,6 +299,8 @@ jobs:
               - "rust-toolchain.toml"
               - ".cargo/**"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -331,6 +337,8 @@ jobs:
               - "packages/process-consumer/**"
               - "packages/program-support/**"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -362,6 +370,8 @@ jobs:
               - "rust-toolchain.toml"
               - ".cargo/**"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -431,6 +441,8 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -472,6 +484,8 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -513,6 +527,8 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -541,6 +557,8 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -569,6 +587,8 @@ jobs:
               - "package.json"
               - "bun.lock"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
@@ -659,12 +679,14 @@ jobs:
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
               - "tools/program-build-tools.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-optimize.ts"
               - "tools/program-wasi-command.ts"
               - "tools/wasi-command-startup-inventory.ts"
-              - "packages/waffle/patches/**"
+              - "packages/waffle/scripts/wasi-libc.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/waffle/tooling/test-wasi-libc.ts"
               - "packages/waffle/scripts/owned-command.ts"
@@ -765,7 +787,7 @@ jobs:
           procps=$(pick "$P_PROCPS")
           xargs_or_echo=$(any "$findutils" "$coreutils")
           any_program=$(any "$programs" "$coreutils" "$checksums" "$sed" "$findutils" "$search" "$diffutils" "$gh" "$jq" "$curl" "$awk" "$tar" "$git_wasi" "$procps")
-          need_wasi_sdk=$(any "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums")
+          need_wasi_sdk=$(any "$programs" "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums")
           need_optimizer=$(any "$programs" "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums")
           need_rust_wasip1=$(any "$programs" "$search" "$sed" "$xargs_or_echo" "$checksums")
           need_wasi_libc=$(any "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums")
@@ -1298,7 +1320,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .build/wasi-libc
-          key: wasi-libc-34.0-runner-temp-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          key: wasi-libc-34.0-runner-temp-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
 
       # Programs checks (each gated by its exact path filter).
       - name: Fetch locked Cargo sources for selected program checks
@@ -1342,7 +1364,7 @@ jobs:
             .build/coreutils-checksums
             .build/program-locales
             packages/coreutils/.sources/checksums
-          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
       - name: Discard a generated source restored from a different checksum recipe
         if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true' && steps.checksum-cache.outputs.cache-hit != 'true'
@@ -1367,9 +1389,13 @@ jobs:
           bun run programs:check
           bun run --cwd packages/git test:unit
           bun run --cwd packages/waffle tsc -p ../../scripts/tsconfig.json
-          bun run programs:tools -- scripts/program-release.test.ts scripts/program-rebind.test.ts scripts/host-interface.test.ts scripts/publish-programs-npm.test.ts scripts/npm-release-archive.test.ts
           bun run programs:routes
           bun run programs:source
+      - name: Run shared program tool tests
+        if: needs.artifacts.outputs.programs == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: bun run programs:tools -- scripts/program-release.test.ts scripts/program-rebind.test.ts scripts/host-interface.test.ts scripts/publish-programs-npm.test.ts scripts/npm-release-archive.test.ts
       - name: Record exact GNU date source and native compiler identity
         if: needs.artifacts.outputs.programs == 'true' && needs.artifacts.outputs.coreutils == 'true'
         id: gnu-date-identity
@@ -1543,7 +1569,7 @@ jobs:
           path: |
             .build/sed
             .build/program-locales
-          key: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-${{ hashFiles('bun.lock', 'rust-toolchain.toml', 'packages/sed/Cargo.toml', 'packages/sed/Cargo.lock', 'packages/sed/src/**', 'packages/sed/third-party/**', 'packages/sed/scripts/**', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-${{ hashFiles('bun.lock', 'rust-toolchain.toml', 'packages/sed/Cargo.toml', 'packages/sed/Cargo.lock', 'packages/sed/src/**', 'packages/sed/third-party/**', 'packages/sed/scripts/**', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-
       - name: Verify and restore staged sed snapshot
         if: needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit == 'true'
@@ -1555,7 +1581,6 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: |
           bun run --cwd packages/sed build
           node tools/program-staged-cache.ts populate sed "$RUNNER_TEMP/program-staged/sed"
@@ -1564,7 +1589,6 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
         run: |
           bun run --cwd packages/sed notices
@@ -1668,7 +1692,7 @@ jobs:
           path: |
             packages/diffutils/.build
             packages/diffutils/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v3-${{ hashFiles('packages/diffutils/sources.lock.json', 'packages/diffutils/patches/**', 'packages/diffutils/scripts/**', 'packages/diffutils/src/**', 'packages/diffutils/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v3-${{ hashFiles('packages/diffutils/sources.lock.json', 'packages/diffutils/patches/**', 'packages/diffutils/scripts/**', 'packages/diffutils/src/**', 'packages/diffutils/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'tools/program-build-tools.ts', 'tools/program-package.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-diffutils-v3-
       - name: Check program types before diffutils when programs did not run
         if: needs.artifacts.outputs.diffutils == 'true' && needs.artifacts.outputs.programs != 'true'
@@ -1726,7 +1750,7 @@ jobs:
         id: jq-cache
         with:
           path: packages/jq/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-jq-v4-${{ hashFiles('bun.lock', 'packages/jq/sources.lock.json', 'packages/jq/LICENSE.jq', 'packages/jq/licenses/**', 'packages/jq/scripts/**', 'packages/jq/src/**', 'packages/jq/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/program-wasi-command.ts', 'tools/wasi-command-startup-inventory.ts') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-jq-v4-${{ hashFiles('bun.lock', 'packages/jq/sources.lock.json', 'packages/jq/LICENSE.jq', 'packages/jq/licenses/**', 'packages/jq/scripts/**', 'packages/jq/src/**', 'packages/jq/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/program-wasi-command.ts', 'tools/wasi-command-startup-inventory.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-jq-v4-
       - uses: actions/cache@v4
         if: needs.artifacts.outputs.jq == 'true'
@@ -1814,7 +1838,7 @@ jobs:
         id: tar-cache
         with:
           path: packages/tar/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v4-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-tar-v4-${{ hashFiles('bun.lock', 'packages/tar/sources.lock.json', 'packages/tar/patches/**', 'packages/tar/licenses/**', 'packages/tar/scripts/**', 'packages/tar/src/**', 'packages/tar/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'tools/program-build-tools.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-tar-v4-
       - name: Verify and restore staged tar snapshot
         if: needs.artifacts.outputs.tar == 'true' && steps.tar-staged.outputs.cache-hit == 'true'
@@ -1874,7 +1898,7 @@ jobs:
         id: git-wasi-cache
         with:
           path: packages/git-wasi/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-git-wasi-v1-${{ hashFiles('bun.lock', 'packages/git-wasi/sources.lock.json', 'packages/git-wasi/licenses/**', 'packages/git-wasi/scripts/**', 'packages/git-wasi/src/**', 'packages/git-wasi/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-git-wasi-v1-${{ hashFiles('bun.lock', 'packages/git-wasi/sources.lock.json', 'packages/git-wasi/licenses/**', 'packages/git-wasi/scripts/**', 'packages/git-wasi/src/**', 'packages/git-wasi/tests/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-package.ts', 'tools/wasi-command-startup-inventory.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-git-wasi-v1-
       - name: Verify and restore staged git-wasi snapshot
         if: needs.artifacts.outputs.git_wasi == 'true' && steps.git-wasi-staged.outputs.cache-hit == 'true'
@@ -1934,8 +1958,8 @@ jobs:
             .build/findutils
             .build/coreutils
             .build/program-locales
-          key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/Cargo.toml', 'packages/coreutils/src/**/*.rs', 'packages/coreutils/crates/echo/**', 'packages/coreutils/crates/date/**', 'packages/coreutils/crates/cut/**', 'packages/coreutils/crates/tr/**', 'packages/coreutils/crates/wc/**', 'packages/coreutils/vendor/uutils-env/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/Cargo.toml', 'packages/coreutils/src/**/*.rs', 'packages/coreutils/crates/echo/**', 'packages/coreutils/crates/date/**', 'packages/coreutils/crates/cut/**', 'packages/coreutils/crates/tr/**', 'packages/coreutils/crates/wc/**', 'packages/coreutils/vendor/uutils-env/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-
       - name: Verify and restore staged findutils snapshot
         if: needs.artifacts.outputs.xargs_or_echo == 'true' && steps.findutils-staged.outputs.cache-hit == 'true'
         env:
@@ -1946,14 +1970,12 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: bun run --cwd packages/findutils build:xargs
       - name: Build and qualify findutils xargs
         if: needs.artifacts.outputs.xargs_or_echo == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: |
           bun run --cwd packages/findutils test:types
           bun packages/findutils/scripts/xargs-artifact.ts .build/xargs-process-input
@@ -1962,14 +1984,12 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: bun run --cwd packages/findutils build:find
       - name: Run find WASI suite
         if: needs.artifacts.outputs.findutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: bun run --cwd packages/findutils test:find:wasi
       - name: Run findutils xargs WASI suite
         if: needs.artifacts.outputs.findutils == 'true'
@@ -1982,7 +2002,6 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: |
           bun run --cwd packages/findutils build
           node tools/program-staged-cache.ts populate findutils "$RUNNER_TEMP/program-staged/findutils"
@@ -1991,7 +2010,6 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
         run: |
           bun run --cwd packages/findutils notices
@@ -2008,14 +2026,12 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: bun run --cwd packages/coreutils build:echo
       - name: Qualify coreutils echo with the same-run xargs artifact
         if: needs.artifacts.outputs.coreutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
           ECHO_XARGS_ARTIFACT: ${{ github.workspace }}/.build/xargs-process-input
         run: |
           bun run --cwd packages/coreutils test:echo:types
@@ -2037,7 +2053,7 @@ jobs:
             .build/coreutils-utilities
             .build/program-locales
             packages/coreutils/.sources/utilities
-          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/utilities/Cargo.toml', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/coreutils/crates/utilities/build.rs', 'packages/coreutils/crates/utilities/**/*.rs', 'packages/coreutils/crates/utilities/patches/**', 'packages/coreutils/scripts/build-utilities.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/prepare-utilities-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/utilities/Cargo.toml', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/coreutils/crates/utilities/build.rs', 'packages/coreutils/crates/utilities/**/*.rs', 'packages/coreutils/crates/utilities/patches/**', 'packages/coreutils/scripts/build-utilities.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/prepare-utilities-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-
       - name: Discard a generated source restored from a different utilities recipe
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true' && steps.utilities-cache.outputs.cache-hit != 'true'
@@ -2047,14 +2063,12 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: bun run --cwd packages/coreutils build:utilities
       - name: Qualify upstream cat, mkdir, seq, tail and head
         if: needs.artifacts.outputs.coreutils == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: bun run --cwd packages/coreutils test:utilities:wasi
       - name: Compute pinned ncurses 6.6 native oracle identity
         if: needs.artifacts.outputs.coreutils == 'true'
@@ -2077,7 +2091,6 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: bun run --cwd packages/coreutils build:clear
 
       # coreutils-checksums
@@ -2113,7 +2126,6 @@ jobs:
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
       - name: Read back the exact admitted checksum guests
         if: needs.artifacts.outputs.checksums == 'true'
         run: node packages/coreutils/scripts/checksum-artifact.ts "$GITHUB_WORKSPACE/.build/checksum-artifact"
@@ -2141,7 +2153,6 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: bun run --cwd packages/coreutils build:remaining
       - name: Pack and qualify coreutils
         if: needs.artifacts.outputs.coreutils == 'true'
@@ -2150,7 +2161,6 @@ jobs:
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
           CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
           PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
-          WASI_LIBC_JOBS: "4"
         run: |
           bun run --cwd packages/coreutils notices
           pack_output=$(bun run --cwd packages/coreutils pack)
@@ -2519,12 +2529,12 @@ jobs:
         if: needs.artifacts.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/patches/wasi-libc/**', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/process-groups-guest.c', 'packages/waffle/tests/fixtures/posix-modes-guest.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/libc-posix-wiring.c', 'packages/waffle/tests/fixtures/libc-sjlj.c', 'packages/waffle/tests/fixtures/libc-fixture.h', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/fixtures/libc-fork-s2q.c', 'packages/waffle/tests/fixtures/libc-fork-wrapper.c', 'packages/waffle/tests/fixtures/libc-fork-start-command.c', 'packages/waffle/tests/fork-libc-tooling.ts', 'packages/waffle/tests/fixtures/libc-sockets.c', 'packages/waffle/tests/fixtures/libc-sockets-stock.c') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/process-groups-guest.c', 'packages/waffle/tests/fixtures/posix-modes-guest.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/libc-posix-wiring.c', 'packages/waffle/tests/fixtures/libc-sjlj.c', 'packages/waffle/tests/fixtures/libc-fixture.h', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/fixtures/libc-fork-s2q.c', 'packages/waffle/tests/fixtures/libc-fork-wrapper.c', 'packages/waffle/tests/fixtures/libc-fork-start-command.c', 'packages/waffle/tests/fork-libc-tooling.ts', 'packages/waffle/tests/fixtures/libc-sockets.c', 'packages/waffle/tests/fixtures/libc-sockets-stock.c') }}
       - uses: actions/cache@v4
         if: needs.artifacts.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/libc-sysroot
-          key: ${{ runner.os }}-libc-sysroot-receipted-v1-sdk34-${{ hashFiles('tools/program-build-tools.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/patches/wasi-libc/**') }}
+          key: ${{ runner.os }}-libc-sysroot-receipted-v1-sdk34-${{ hashFiles('tools/program-build-tools.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
       - name: Test the wasm32 source sentinel with the pinned SDK
         if: needs.artifacts.outputs.libc_or_browser == 'true'
         env:
@@ -2847,7 +2857,7 @@ jobs:
           require_derived need_browser_wasi_sdk "$NEED_BROWSER_WASI_SDK" "$LIBC_OR_BROWSER"
           require_derived xargs_or_echo "$XARGS_OR_ECHO" "$(any "$FINDUTILS" "$COREUTILS")"
           require_derived any_program "$ANY_PROGRAM" "$(any "$PROGRAMS_SELECTED" "$COREUTILS" "$CHECKSUMS" "$SED" "$FINDUTILS" "$SEARCH" "$DIFFUTILS" "$GH" "$JQ" "$CURL" "$AWK" "$TAR" "$GIT_WASI" "$PROCPS")"
-          require_derived need_wasi_sdk "$NEED_WASI_SDK" "$(any "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived need_wasi_sdk "$NEED_WASI_SDK" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"
           require_derived need_optimizer "$NEED_OPTIMIZER" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"
           require_derived need_rust_wasip1 "$NEED_RUST_WASIP1" "$(any "$PROGRAMS_SELECTED" "$SEARCH" "$SED" "$XARGS_OR_ECHO" "$CHECKSUMS")"
           require_derived need_wasi_libc "$NEED_WASI_LIBC" "$(any "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"

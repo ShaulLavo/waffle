@@ -12,6 +12,7 @@ import {
   wasiLibcNoticePaths,
   wasmFile,
 } from "./program-notices.ts";
+import { readWasiLibcPin } from "./wasi-libc-install.ts";
 import {
   assertCategoryPermitted,
   assertGpl2OnlyCompatible,
@@ -105,6 +106,7 @@ const LICENSE_FILE_PATTERN = /^(licen[cs]e|copying|notice|unlicense)([._-]|$)/i;
 const PINNED_LICENSES_DIR = resolve(import.meta.dirname, "licenses") + sep;
 const WASI_LIBC_SPDX = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT";
 const WASI_LIBC_REVISION = "2e6fb9d8ee0c";
+const WASI_LIBC_SOURCE = "https://github.com/ShaulLavo/wasi-libc";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1470,6 +1472,21 @@ function wasiLibcLicenseRefs(
   return wasiLibcNoticePaths(notices, packageName).map((path) => readLocalFile(packedRoot, path));
 }
 
+function resolveWasiLibcIdentity(repoRoot: string): {
+  readonly version: string;
+  readonly source?: string;
+} {
+  const waffleRoot = resolve(repoRoot, "packages/waffle");
+  if (!existsSync(resolve(waffleRoot, "scripts/wasi-libc.json"))) {
+    return { version: WASI_LIBC_REVISION };
+  }
+  const pin = readWasiLibcPin(waffleRoot);
+  return {
+    version: `${pin.tag}+${pin.commit.slice(0, 12)}`,
+    source: WASI_LIBC_SOURCE,
+  };
+}
+
 function collectWasiLibcComponent(
   options: CollectSpdxOptions,
   policy: LicensePolicy,
@@ -1479,15 +1496,17 @@ function collectWasiLibcComponent(
     return { extraTexts: [] };
   }
   const records = wasiLibcLicenseRefs(options.packedRoot, options.packageName, packedFiles);
+  const identity = resolveWasiLibcIdentity(options.repoRoot);
   return {
     component: buildComponent(
       "wasi-libc",
-      WASI_LIBC_REVISION,
+      identity.version,
       "wasi-libc",
       WASI_LIBC_SPDX,
       policy,
       records.map((item) => ({ path: item.path, sha256: item.sha256 })),
       `${options.packageName} wasi-libc`,
+      identity.source,
     ),
     extraTexts: records,
   };

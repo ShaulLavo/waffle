@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { releaseCacheInventory } from "./ci-release-cache.ts";
 import { expect, test } from "bun:test";
@@ -136,6 +137,36 @@ test("connection failure and redirect loops cannot run indefinitely", async () =
     }),
   ).rejects.toThrow("redirect");
   expect(calls).toBe(4);
+});
+
+test("expectedSha256 rejects bad downloads before caching and repairs corrupt cache entries", async () => {
+  const good = "verified-archive-payload";
+  const goodSha = createHash("sha256").update(good).digest("hex");
+  await scratch(async (cache) => {
+    await expect(
+      releaseDownload(url, {
+        cache,
+        expectedSha256: goodSha,
+        fetch: async (input) => (input === api ? metadata() : new Response("tampered")),
+      }),
+    ).rejects.toThrow("SHA-256 mismatch");
+    expect(await readdir(cache)).toEqual([]);
+
+    const cachePath = join(cache, releaseCacheKey(url));
+    await writeFile(cachePath, "corrupt-cached-bytes");
+    let calls = 0;
+    const repaired = await releaseDownload(url, {
+      cache,
+      expectedSha256: goodSha,
+      fetch: async (input) => {
+        calls++;
+        return input === api ? metadata() : new Response(good);
+      },
+    });
+    expect(await repaired.text()).toBe(good);
+    expect(calls).toBe(2);
+    expect(await readFile(cachePath, "utf8")).toBe(good);
+  });
 });
 
 test("interrupted asset streams cannot publish a partial cache entry", async () => {

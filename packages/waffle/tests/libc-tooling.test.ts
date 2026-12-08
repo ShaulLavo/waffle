@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -6,11 +7,14 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createDeterministicTarGz } from "../../../tools/tar-gz.ts";
+import { hasSysrootOutputs, wasiSysrootOutputs } from "../../../tools/wasi-libc-install.ts";
 import { runOwned } from "../scripts/owned-command.ts";
 
 const repo = resolve(import.meta.dir, "..");
@@ -54,27 +58,25 @@ function fixture() {
     writeFileSync(path, `#!/usr/bin/env bash\nset -eu\n${body}\n`, { mode: 0o755 });
   const marker = `waffle-tmp-probe-${root.split("/").at(-1)}`;
   writeFileSync(join(sdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+  script(join(sdk, "bin/clang"), ":");
   script(
-    join(sdk, "bin/clang"),
-    'printf "%s" "${TMPDIR:-/tmp}" > "$PROBE/tmpdir"; touch "${TMPDIR:-/tmp}/$MARKER"',
-  );
-  script(join(bin, "curl"), 'if [[ -n "${SETUP_DELAY:-}" ]]; then sleep "$SETUP_DELAY"; fi');
-  script(join(bin, "tar"), ":");
-  script(join(bin, "ninja"), ":");
-  script(join(bin, "patch"), 'test -n "$(cat)"');
-  script(join(bin, "sha256sum"), "cat >/dev/null");
-  script(
-    join(bin, "cmake"),
+    join(bin, "node"),
     `
+if [[ -n "\${SETUP_DELAY:-}" ]]; then sleep "$SETUP_DELAY"; fi
 if [[ "\${HANG:-0}" == 1 ]]; then
   sleep 60 &
   printf '%s %s' "$$" "$!" > "$PROBE/pids"
   ps -o pgid= -p $$ | tr -d ' ' > "$PROBE/group"
   touch "$PROBE/ready"
   wait "$!"
+elif [[ "\${FAIL_INSTALL:-0}" == 1 ]]; then
+  exit 1
 else
-  "$WASI_SDK_PATH/bin/clang"
-  if [[ "$1" == --build ]]; then mkdir -p "$2/sysroot"; fi
+  printf "%s" "\${TMPDIR:-/tmp}" > "$PROBE/tmpdir"
+  touch "\${TMPDIR:-/tmp}/$MARKER"
+  output="$3"
+  mkdir -p "$output/lib/wasm32-wasip1"
+  printf 'stub' > "$output/lib/wasm32-wasip1/libc.a"
 fi`,
   );
   const env = {
@@ -149,13 +151,13 @@ toolingTest("standalone libc build confines compiler intermediates to owned TMPD
   }
 });
 
-for (const missing of [["cmake"], ["ninja"], ["cmake", "ninja"]])
+for (const missing of [["node"], ["timeout"], ["node", "timeout"]])
   toolingTest(`standalone libc build names missing ${missing.join(" and ")}`, async () => {
     const f = fixture();
     try {
       // Only stubs, real setsid and timeout, and what the script runs before its check.
       const bin = join(f.root, "bin");
-      for (const tool of ["dirname", "grep", "setsid", "timeout"])
+      for (const tool of ["dirname", "setsid", "timeout"])
         symlinkSync(Bun.which(tool)!, join(bin, tool));
       for (const tool of missing) rmSync(join(bin, tool));
       const child = Bun.spawn([Bun.which("bash")!].concat(f.command.slice(1)), {
@@ -173,6 +175,122 @@ for (const missing of [["cmake"], ["ninja"], ["cmake", "ninja"]])
       f.cleanup();
     }
   });
+
+toolingTest("standalone libc build leaves no partial output on failure", async () => {
+  const f = fixture();
+  try {
+    const child = Bun.spawn(f.command, {
+      cwd: repo,
+      env: { ...f.env, FAIL_INSTALL: "1" },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect(await child.exited).not.toBe(0);
+    expect(existsSync(join(f.root, "output"))).toBe(false);
+    expect(readdirSync(f.scratch)).toEqual([]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+toolingTest(
+  "standalone libc build defaults scratch portably and publishes atomically across filesystems",
+  async () => {
+    const f = fixture();
+    const altBase =
+      existsSync("/work/tmp") && statSync("/work/tmp").dev !== statSync(tmpdir()).dev
+        ? tmpdir()
+        : f.scratch;
+    const crossScratch = mkdtempSync(join(altBase, "waffle-libc-cross-scratch-"));
+    const crossOutput = join(f.root, "cross-sysroot");
+    try {
+      const tarEntries = wasiSysrootOutputs
+        .map((rel) => ({
+          path: `sysroot/${rel}`,
+          bytes: Buffer.from(`cross:${rel}\n`),
+          mode: 0o644,
+        }))
+        .concat([
+          {
+            path: "sysroot/share/wasm32-wasip1/sysroot-outputs.txt",
+            bytes: Buffer.from(`${wasiSysrootOutputs.join("\n")}\n`),
+            mode: 0o644,
+          },
+        ]);
+      const archiveBytes = createDeterministicTarGz(tarEntries);
+      const archiveSha = createHash("sha256").update(archiveBytes).digest("hex");
+      const archivePath = join(f.root, "fixture-sysroot.tar.gz");
+      writeFileSync(archivePath, archiveBytes);
+
+      const isolatedWaffle = join(f.root, "waffle-copy");
+      mkdirSync(join(isolatedWaffle, "scripts"), { recursive: true });
+      mkdirSync(join(isolatedWaffle, "tooling/program"), { recursive: true });
+      writeFileSync(join(isolatedWaffle, "package.json"), '{"type":"module"}\n');
+      writeFileSync(
+        join(isolatedWaffle, "scripts/build-wasi-libc.sh"),
+        readFileSync(join(repo, "scripts/build-wasi-libc.sh")),
+        { mode: 0o755 },
+      );
+      const pin = JSON.parse(readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      writeFileSync(
+        join(isolatedWaffle, "scripts/wasi-libc.json"),
+        `${JSON.stringify({ ...pin, sysrootSha256: archiveSha }, null, 2)}\n`,
+      );
+      for (const tool of ["tar-gz.ts", "ci-release-download.ts", "wasi-libc-install.ts"]) {
+        writeFileSync(
+          join(isolatedWaffle, "tooling/program", tool),
+          readFileSync(join(repo, "../../tools", tool)),
+        );
+      }
+
+      const child = Bun.spawn(
+        ["bash", join(isolatedWaffle, "scripts/build-wasi-libc.sh"), crossOutput],
+        {
+          cwd: isolatedWaffle,
+          env: {
+            ...process.env,
+            WASI_SDK_PATH: join(f.root, "sdk"),
+            WASI_LIBC_SCRATCH_ROOT: crossScratch,
+            WAFFLE_WASI_LIBC_ARCHIVE: archivePath,
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+      const stderr = await new Response(child.stderr).text();
+      expect(await child.exited, stderr).toBe(0);
+      expect(hasSysrootOutputs(crossOutput)).toBe(true);
+      expect(readdirSync(crossScratch)).toEqual([]);
+
+      // Unset WASI_LIBC_SCRATCH_ROOT uses portable fallback cleanly.
+      const defaultOut = join(f.root, "default-scratch-sysroot");
+      const defaultChild = Bun.spawn(
+        ["bash", join(isolatedWaffle, "scripts/build-wasi-libc.sh"), defaultOut],
+        {
+          cwd: isolatedWaffle,
+          env: {
+            ...process.env,
+            WASI_SDK_PATH: join(f.root, "sdk"),
+            WASI_LIBC_SCRATCH_ROOT: undefined,
+            TMPDIR: crossScratch,
+            WAFFLE_WASI_LIBC_ARCHIVE: archivePath,
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+      const defaultStderr = await new Response(defaultChild.stderr).text();
+      expect(await defaultChild.exited, defaultStderr).toBe(0);
+      expect(hasSysrootOutputs(defaultOut)).toBe(true);
+    } finally {
+      rmSync(crossScratch, { recursive: true, force: true });
+      f.cleanup();
+    }
+  },
+);
 
 toolingTest("standalone libc build names an unusable scratch root", async () => {
   const f = fixture();

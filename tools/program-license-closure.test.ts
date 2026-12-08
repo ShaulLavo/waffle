@@ -4,6 +4,7 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -18,6 +19,7 @@ import {
   verifyPackedSpdxClosure,
 } from "./program-license-closure.ts";
 import { wasiLibcNotices } from "./program-notices.ts";
+import { readWasiLibcPin } from "./wasi-libc-install.ts";
 
 const repository = resolve(import.meta.dirname, "..");
 let scratch = "";
@@ -471,6 +473,7 @@ describe("artifact-level SPDX license closure", () => {
     cpSync(resolve(jqDir, "licenses"), resolve(packed, "licenses"), { recursive: true });
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/jq.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
     const artifacts = [{ path: "dist/jq.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) }];
     const manifest = JSON.parse(readFileSync(resolve(jqDir, "package.json"), "utf8"));
     const closure = collectPackageSpdxClosure({
@@ -532,6 +535,7 @@ describe("artifact-level SPDX license closure", () => {
     cpSync(resolve(tarDir, "licenses"), resolve(packed, "licenses"), { recursive: true });
     const wasmBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     writeFileSync(resolve(packed, "dist/tar.wasm"), wasmBytes);
+    writeFileSync(resolve(packed, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
     const artifacts = [{ path: "dist/tar.wasm", bytes: wasmBytes.length, sha256: sha256(wasmBytes) }];
     const manifest = JSON.parse(readFileSync(resolve(tarDir, "package.json"), "utf8"));
     const closure = collectPackageSpdxClosure({
@@ -596,6 +600,9 @@ describe("artifact-level SPDX license closure", () => {
     const noticeSha = sha256(readFileSync(noticePath));
     const closure = collect(upperPath);
     const wasiLibc = closure.components.find((component) => component.role === "wasi-libc");
+    const pin = readWasiLibcPin(resolve(repository, "packages/waffle"));
+    expect(wasiLibc?.version).toBe(`${pin.tag}+${pin.commit.slice(0, 12)}`);
+    expect(wasiLibc?.source).toBe("https://github.com/ShaulLavo/wasi-libc");
     expect(wasiLibc?.licenseTexts).toEqual([
       { path: "dist/THIRD_PARTY_NOTICES.txt", sha256: noticeSha },
     ]);
@@ -613,10 +620,13 @@ describe("artifact-level SPDX license closure", () => {
     // Separate packed notice files under licenses/ are all cited, never an external repo file.
     const splitRoot = resolve(scratch, "wasi-libc-split");
     mkdirSync(resolve(splitRoot, "dist"), { recursive: true });
+    mkdirSync(resolve(splitRoot, "licenses"), { recursive: true });
     cpSync(resolve(repository, "packages/jq/LICENSE"), resolve(splitRoot, "LICENSE"));
-    cpSync(resolve(repository, "packages/jq/licenses"), resolve(splitRoot, "licenses"), {
-      recursive: true,
-    });
+    const canonicalLibcDir = resolve(repository, "tools/licenses/wasi-libc");
+    for (const file of readdirSync(canonicalLibcDir)) {
+      if (!file.endsWith(".txt")) continue;
+      cpSync(resolve(canonicalLibcDir, file), resolve(splitRoot, "licenses", `wasi-libc-${file}`));
+    }
     writeFileSync(resolve(splitRoot, "dist/TOOL.WASM"), wasmBytes);
     const splitClosure = collectPackageSpdxClosure({
       repoRoot: repository,

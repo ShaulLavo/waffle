@@ -11,6 +11,7 @@ type Options = {
   timeoutMs?: number;
   signal?: AbortSignal;
   cache?: string;
+  expectedSha256?: string;
   fetch?: (url: string, init?: RequestInit) => Promise<Response>;
   sleep?: (milliseconds: number) => Promise<void>;
 };
@@ -150,6 +151,44 @@ export async function saveReleaseResponse(path: string, response: Response): Pro
   await pipeline(response.body, createWriteStream(path));
 }
 
+async function fileSha256(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  const input = createReadStream(path);
+  for await (const chunk of input) hash.update(chunk as Uint8Array);
+  return hash.digest("hex");
+}
+
+async function verifyExpectedSha256(path: string, expectedSha256: string, url: string): Promise<void> {
+  const actual = await fileSha256(path);
+  if (actual !== expectedSha256) {
+    throw new Error(`Release download SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${actual}`);
+  }
+}
+
+async function verifyStreamDigest(response: Response, expectedSha256: string, url: string): Promise<Response> {
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const actual = createHash("sha256").update(bytes).digest("hex");
+  if (actual !== expectedSha256) {
+    throw new Error(`Release download SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${actual}`);
+  }
+  return new Response(bytes, { status: response.status, headers: response.headers });
+}
+
+async function readCachedRelease(
+  path: string,
+  url: string,
+  expectedSha256: string | undefined,
+): Promise<Response | undefined> {
+  if (!(await exists(path))) return undefined;
+  if (!expectedSha256 || (await fileSha256(path)) === expectedSha256) {
+    console.error(`GitHub release cache hit: ${url}`);
+    return fileResponse(path);
+  }
+  await rm(path, { force: true });
+  console.error(`GitHub release cache digest mismatch; refreshing: ${url}`);
+  return undefined;
+}
+
 export async function releaseDownload(url: string, options: Options = {}): Promise<Response> {
   const selected = {
     token: process.env.GITHUB_ACTIONS === "true" ? process.env.GITHUB_TOKEN : undefined,
@@ -157,21 +196,32 @@ export async function releaseDownload(url: string, options: Options = {}): Promi
     ...options,
     signal: options.signal ?? AbortSignal.timeout(options.timeoutMs ?? 180_000),
   };
-  if (!releasePattern.test(url)) return (selected.fetch ?? fetch)(url, { signal: selected.signal });
-  const path = selected.cache ? join(selected.cache, releaseCacheKey(url)) : undefined;
-  if (path && (await exists(path))) {
-    console.error(`GitHub release cache hit: ${url}`);
-    return fileResponse(path);
+  if (!releasePattern.test(url)) {
+    const response = await (selected.fetch ?? fetch)(url, { signal: selected.signal });
+    if (!response.ok || !selected.expectedSha256) return response;
+    return verifyStreamDigest(response, selected.expectedSha256, url);
   }
+  const path = selected.cache ? join(selected.cache, releaseCacheKey(url)) : undefined;
+  const cached = path ? await readCachedRelease(path, url, selected.expectedSha256) : undefined;
+  if (cached) return cached;
   if (process.env.GITHUB_ACTIONS === "true" && !selected.token)
     throw new Error("CI GitHub release downloads require GITHUB_TOKEN");
   const response = await authenticatedRelease(url, selected);
-  if (!response.ok || !path) return response;
+  if (!response.ok) return response;
+  if (!path) {
+    return selected.expectedSha256
+      ? verifyStreamDigest(response, selected.expectedSha256, url)
+      : response;
+  }
   await mkdir(selected.cache!, { recursive: true });
   const stage = await mkdtemp(join(selected.cache!, ".download-"));
   try {
-    await saveReleaseResponse(join(stage, "asset"), response);
-    await rename(join(stage, "asset"), path);
+    const stagedAsset = join(stage, "asset");
+    await saveReleaseResponse(stagedAsset, response);
+    if (selected.expectedSha256) {
+      await verifyExpectedSha256(stagedAsset, selected.expectedSha256, url);
+    }
+    await rename(stagedAsset, path);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
@@ -182,9 +232,13 @@ export async function releaseDownload(url: string, options: Options = {}): Promi
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [url, destination, timeout] = process.argv.slice(2);
-  if (!url || !destination) throw new Error("Usage: ci-release-download.ts URL DESTINATION");
-  const response = await releaseDownload(url, timeout ? { timeoutMs: Number(timeout) } : {});
+  const [url, destination, timeout, expectedSha256] = process.argv.slice(2);
+  if (!url || !destination)
+    throw new Error("Usage: ci-release-download.ts URL DESTINATION [TIMEOUT_MS] [EXPECTED_SHA256]");
+  const response = await releaseDownload(url, {
+    ...(timeout ? { timeoutMs: Number(timeout) } : {}),
+    ...(expectedSha256 ? { expectedSha256 } : {}),
+  });
   if (!response.ok) throw new Error(`Release download failed: HTTP ${response.status} ${url}`);
   await saveReleaseResponse(destination, response);
 }

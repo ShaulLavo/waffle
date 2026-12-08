@@ -91,15 +91,14 @@ function createLiveRepoFixture(scratch: string) {
   const repo = resolve(scratch, "repo");
   mkdirSync(resolve(repo, ".github/workflows"), { recursive: true });
   mkdirSync(resolve(repo, "packages/waffle/scripts"), { recursive: true });
-  mkdirSync(resolve(repo, "packages/waffle/patches"), { recursive: true });
   symlinkSync(workflowPath, resolve(repo, ".github/workflows/ci.yml"));
   symlinkSync(
     resolve(workspaceRoot, "packages/waffle/scripts/build-wasi-libc.sh"),
     resolve(repo, "packages/waffle/scripts/build-wasi-libc.sh"),
   );
-  symlinkSync(
-    resolve(workspaceRoot, "packages/waffle/patches/wasi-libc"),
-    resolve(repo, "packages/waffle/patches/wasi-libc"),
+  writeFileSync(
+    resolve(repo, "packages/waffle/scripts/wasi-libc.json"),
+    readFileSync(resolve(workspaceRoot, "packages/waffle/scripts/wasi-libc.json")),
   );
 
   const fakeSdk = resolve(scratch, "wasi-sdk");
@@ -136,8 +135,8 @@ test("coreutils staged cache key forces a miss on producer step, toolchain, env,
 
   // 1. Adding CARGO_PROFILE_RELEASE_OPT_LEVEL=0 to the echo build step must change the key.
   const mutatedEchoWorkflow = baseWorkflow.replace(
-    '          WASI_LIBC_JOBS: "4"\n        run: bun run --cwd packages/coreutils build:echo',
-    '          WASI_LIBC_JOBS: "4"\n          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"\n        run: bun run --cwd packages/coreutils build:echo',
+    "          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}\n        run: bun run --cwd packages/coreutils build:echo",
+    '          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}\n          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"\n        run: bun run --cwd packages/coreutils build:echo',
   );
   expect(mutatedEchoWorkflow).not.toBe(baseWorkflow);
   expect(computeKey({ workflowText: mutatedEchoWorkflow })).not.toBe(baseline);
@@ -297,6 +296,13 @@ test("live key follows Cargo config precedence, includes, CARGO_HOME relative pa
     writeFileSync(fakeCargo, '#!/bin/sh\necho "should-not-run" >&2\nexit 99\n');
     chmodSync(fakeCargo, 0o755);
     expect(() => keyFor({ CARGO: fakeCargo })).not.toThrow();
+
+    // Case 11: Mutating only packages/waffle/scripts/wasi-libc.json invalidates the live key.
+    const beforePin = keyFor();
+    const pinPath = resolve(repo, "packages/waffle/scripts/wasi-libc.json");
+    const pin = JSON.parse(readFileSync(pinPath, "utf8")) as Record<string, unknown>;
+    writeFileSync(pinPath, `${JSON.stringify({ ...pin, tag: "waffle-v0.1.99" }, null, 2)}\n`);
+    expect(keyFor()).not.toBe(beforePin);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

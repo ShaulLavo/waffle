@@ -1,9 +1,20 @@
 import { setDefaultTimeout, test } from "bun:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createDeterministicTarGz } from "../../../tools/tar-gz.ts";
+import { hasSysrootOutputs, wasiSysrootOutputs } from "../../../tools/wasi-libc-install.ts";
 import { packageProgramTools, programToolSources } from "../tooling/program-tools-package";
 import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
 
@@ -29,24 +40,15 @@ const root = resolve("fixture-" + process.env.RUNTIME);
 const waffle = resolve(root, "selected-waffle");
 const sdk = resolve(root, "sdk");
 mkdirSync(resolve(waffle, "scripts"), { recursive: true });
-mkdirSync(resolve(waffle, "patches/wasi-libc"), { recursive: true });
 mkdirSync(sdk, { recursive: true });
 writeFileSync(resolve(sdk, "VERSION"), "34.0\\nwasi-libc: 2e6fb9d8ee0c\\n");
-writeFileSync(resolve(waffle, "patches/wasi-libc/preopen-scan.patch"), "selected patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/command-cwd-startup.patch"), "selected cwd patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/process-descriptors.patch"), "selected process patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/signals.patch"), "selected signal patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/posix-wiring.patch"), "selected posix patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/posix-modes.patch"), "selected modes patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/kernel-cwd.patch"), "selected kernel cwd patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/process-groups.patch"), "selected process-groups patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/tty.patch"), "selected tty patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/posix-spawn-exec.patch"), "selected posix spawn exec patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/fork-profile.patch"), "selected fork profile patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/sockets.patch"), "selected sockets patch");
-writeFileSync(resolve(waffle, "patches/wasi-libc/posix-net-timers.patch"), "selected net timers patch");
-writeFileSync(resolve(waffle, "scripts/build-wasi-libc.sh"),
-  'set -eu\\nmkdir -p "$1/lib/wasm32-wasip1"\\nprintf fixture > "$1/lib/wasm32-wasip1/libc.a"\\nprintf startup > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"\\nprintf process > "$1/lib/wasm32-wasip1/waffle-process.o"\\nprintf locks > "$1/lib/wasm32-wasip1/waffle-locks.o"\\nprintf fork > "$1/lib/wasm32-wasip1/waffle-fork.o"\\nprintf sockets > "$1/lib/wasm32-wasip1/waffle-sockets.o"\\n');
+const pinJson = readFileSync(resolve("node_modules/@waffle-os/runtime/scripts/wasi-libc.json"), "utf8");
+writeFileSync(resolve(waffle, "scripts/wasi-libc.json"), pinJson);
+const outputs = ${JSON.stringify(wasiSysrootOutputs)};
+const builderLines = ['set -eu'].concat(
+  outputs.map((rel) => 'mkdir -p "$(dirname "$1/' + rel + '")" && printf ' + (rel.endsWith('/libc.a') ? 'fixture' : 'ok') + ' > "$1/' + rel + '"'),
+);
+writeFileSync(resolve(waffle, "scripts/build-wasi-libc.sh"), builderLines.join("\\n") + "\\n");
 const recipe: WasiBuildRecipe = {
   root, waffle, env: { ...process.env, WASI_SDK_PATH: sdk, RUSTFLAGS: "discard" },
 };
@@ -56,19 +58,7 @@ assert.equal(config.builder, resolve(waffle, "scripts/build-wasi-libc.sh"));
 assert.equal(config.identity, createHash("sha256").update(sdk)
   .update(readFileSync(resolve(sdk, "VERSION")))
   .update(readFileSync(config.builder))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/preopen-scan.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/command-cwd-startup.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/process-descriptors.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/signals.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/posix-wiring.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/posix-modes.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/kernel-cwd.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/process-groups.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/tty.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/posix-spawn-exec.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/fork-profile.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/sockets.patch")))
-  .update(readFileSync(resolve(waffle, "patches/wasi-libc/posix-net-timers.patch")))
+  .update(readFileSync(resolve(waffle, "scripts/wasi-libc.json")))
   .digest("hex"));
 assert.equal(existsSync(config.sysroot), false);
 assert.equal(wasiCargoEnvironment(recipe, "target").RUSTFLAGS, undefined);
@@ -80,7 +70,8 @@ const env = wasiBuildEnvironment(recipe, "target");
 assert.equal(env.CARGO_TARGET_DIR, resolve(root, "target"));
 assert.ok(env.CARGO_ENCODED_RUSTFLAGS?.includes("--max-memory=268435456"));
 assert.equal(readFileSync(resolve(config.sysroot, "lib/wasm32-wasip1/libc.a"), "utf8"), "fixture");
-writeFileSync(resolve(waffle, "patches/wasi-libc/preopen-scan.patch"), "different selected patch");
+const updatedPin = { ...JSON.parse(pinJson), tag: "waffle-v0.1.99" };
+writeFileSync(resolve(waffle, "scripts/wasi-libc.json"), JSON.stringify(updatedPin, null, 2) + "\\n");
 assert.notEqual(wasiBuildConfiguration(recipe).identity, config.identity);
 const header = [0, 97, 115, 109, 1, 0, 0, 0];
 const custom = (payload: number[]) => [0, payload.length + 5, 4, 110, 97, 109, 101].concat(payload);
@@ -181,22 +172,7 @@ test(
         assert.deepEqual(readFileSync(join(installed, "tooling/program", file)), original);
         assert.deepEqual(readFileSync(join(installed, "dist/tooling/program", file)), original);
       }
-      for (const file of [
-        "scripts/build-wasi-libc.sh",
-        "patches/wasi-libc/preopen-scan.patch",
-        "patches/wasi-libc/command-cwd-startup.patch",
-        "patches/wasi-libc/process-descriptors.patch",
-        "patches/wasi-libc/signals.patch",
-        "patches/wasi-libc/posix-wiring.patch",
-        "patches/wasi-libc/posix-modes.patch",
-        "patches/wasi-libc/kernel-cwd.patch",
-        "patches/wasi-libc/process-groups.patch",
-        "patches/wasi-libc/tty.patch",
-        "patches/wasi-libc/posix-spawn-exec.patch",
-        "patches/wasi-libc/fork-profile.patch",
-        "patches/wasi-libc/sockets.patch",
-        "patches/wasi-libc/posix-net-timers.patch",
-      ])
+      for (const file of ["scripts/build-wasi-libc.sh", "scripts/wasi-libc.json"])
         assert.deepEqual(
           readFileSync(join(installed, file)),
           readFileSync(join(packageRoot, file)),
@@ -268,6 +244,107 @@ test(
       execFileSync(join(packageRoot, "node_modules/.bin/tsc"), ["-p", scratch], {
         stdio: "inherit",
       });
+
+      // Standalone npm consumer (no Waffle checkout) runs packaged build-wasi-libc.sh with
+      // GITHUB_ACTIONS=true, GITHUB_TOKEN, and cold CI_RELEASE_CACHE over GitHub-shaped fetch.
+      const standalone = mkdtempSync(join(tmpdir(), "waffle-standalone-libc-"));
+      try {
+        const standalonePkg = join(standalone, "pkg");
+        const standaloneSdk = join(standalone, "sdk");
+        const releaseCache = join(standalone, "release-cache");
+        const output = join(standalone, "sysroot");
+        mkdirSync(standalonePkg, { recursive: true });
+        mkdirSync(join(standaloneSdk, "bin"), { recursive: true });
+        mkdirSync(releaseCache, { recursive: true });
+        execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", standalonePkg]);
+        writeFileSync(join(standaloneSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+        writeFileSync(join(standaloneSdk, "bin/clang"), "#!/bin/sh\n", { mode: 0o755 });
+        const tarEntries = wasiSysrootOutputs
+          .map((rel) => ({
+            path: `sysroot/${rel}`,
+            bytes: Buffer.from(`standalone:${rel}\n`),
+            mode: 0o644,
+          }))
+          .concat([
+            {
+              path: "sysroot/share/wasm32-wasip1/sysroot-outputs.txt",
+              bytes: Buffer.from(`${wasiSysrootOutputs.join("\n")}\n`),
+              mode: 0o644,
+            },
+          ]);
+        const sysrootTarGz = createDeterministicTarGz(tarEntries);
+        const sysrootSha = createHash("sha256").update(sysrootTarGz).digest("hex");
+        const pinPath = join(standalonePkg, "scripts/wasi-libc.json");
+        const pin = JSON.parse(readFileSync(pinPath, "utf8")) as {
+          repository: string;
+          tag: string;
+          sysrootAsset: string;
+          sysrootSha256: string;
+        };
+        const patchedPin = { ...pin, sysrootSha256: sysrootSha };
+        writeFileSync(pinPath, `${JSON.stringify(patchedPin, null, 2)}\n`);
+        const tarPath = join(standalone, "fixture-sysroot.tar.gz");
+        writeFileSync(tarPath, sysrootTarGz);
+        const fetchLog = join(standalone, "fetch-log.json");
+        const preloadPath = join(standalone, "fetch-preload.mjs");
+        const assetName = patchedPin.sysrootAsset;
+        const apiUrl = `https://api.github.com/repos/${patchedPin.repository}/releases/tags/${patchedPin.tag}`;
+        const assetApiUrl = `https://api.github.com/repos/${patchedPin.repository}/releases/assets/99`;
+        const signedUrl = "https://release-assets.githubusercontent.com/waffle-sysroot?sig=test";
+        writeFileSync(
+          preloadPath,
+          `import { readFileSync, writeFileSync } from "node:fs";
+const log = [];
+globalThis.fetch = async (input, init) => {
+  const url = String(input);
+  const auth = new Headers(init?.headers).get("authorization");
+  log.push({ url, auth });
+  writeFileSync(${JSON.stringify(fetchLog)}, JSON.stringify(log));
+  if (url === ${JSON.stringify(apiUrl)}) {
+    return Response.json({ assets: [{ name: ${JSON.stringify(assetName)}, url: ${JSON.stringify(assetApiUrl)} }] });
+  }
+  if (url === ${JSON.stringify(assetApiUrl)}) {
+    return new Response(null, { status: 302, headers: { location: ${JSON.stringify(signedUrl)} } });
+  }
+  if (url === ${JSON.stringify(signedUrl)}) {
+    return new Response(readFileSync(${JSON.stringify(tarPath)}));
+  }
+  return new Response("unexpected url: " + url, { status: 404 });
+};
+`,
+        );
+        execFileSync("bash", [join(standalonePkg, "scripts/build-wasi-libc.sh"), output], {
+          cwd: standalone,
+          env: {
+            ...process.env,
+            WASI_SDK_PATH: standaloneSdk,
+            WASI_LIBC_SCRATCH_ROOT: standalone,
+            CI_RELEASE_CACHE: releaseCache,
+            GITHUB_ACTIONS: "true",
+            GITHUB_TOKEN: "fixture-token",
+            WAFFLE_WASI_LIBC_ARCHIVE: "",
+            NODE_OPTIONS: `--import=${preloadPath}`,
+          },
+          stdio: "pipe",
+        });
+        assert.equal(hasSysrootOutputs(output), true);
+        assert.equal(
+          readFileSync(join(output, "lib/wasm32-wasip1/libc.a"), "utf8"),
+          "standalone:lib/wasm32-wasip1/libc.a\n",
+        );
+        const requests = JSON.parse(readFileSync(fetchLog, "utf8")) as Array<{
+          url: string;
+          auth: string | null;
+        }>;
+        assert.deepEqual(requests, [
+          { url: apiUrl, auth: "Bearer fixture-token" },
+          { url: assetApiUrl, auth: "Bearer fixture-token" },
+          { url: signedUrl, auth: null },
+        ]);
+        assert.equal(existsSync(join(standalone, "tools")), false);
+      } finally {
+        rmSync(standalone, { recursive: true, force: true });
+      }
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

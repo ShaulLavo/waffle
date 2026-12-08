@@ -1,0 +1,13 @@
+{
+  "repository": "ShaulLavo/wasi-libc",
+  "upstreamRevision": "2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13",
+  "wasiSdkVersion": "34.0",
+  "wasiSdkLibcRevision": "2e6fb9d8ee0c",
+  "tag": "waffle-v0.1.1",
+  "commit": "5fe58f6755e1430d63897c814399b11a49ab2e67",
+  "target": "wasm32-wasip1",
+  "sysrootAsset": "waffle-sysroot-waffle-v0.1.1-wasm32-wasip1.tar.gz",
+  "sysrootSha256": "2d550f9197e984914f5b1ba6f5629a5a1468201cb2696142c9bf9ecda9671173",
+  "sourceAsset": "waffle-wasi-libc-source-waffle-v0.1.1.tar.gz",
+  "sourceSha256": "4ada997dbcf9f8ec7862e11fb942cc718878b32c89b864eb38333e4792599fda"
+}

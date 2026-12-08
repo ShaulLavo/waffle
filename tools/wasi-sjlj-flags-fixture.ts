@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   wasiBuildConfiguration,
   wasiTarget,
   type WasiBuildRecipe,
 } from "./program-build-tools.ts";
+import { wasiSysrootOutputs } from "./wasi-libc-install.ts";
 
 /**
  * The exnref setjmp/longjmp flags every C and Rust WASI producer must pass, written out
@@ -25,14 +26,6 @@ export const expectedSjljLinkFlags = [
 ] as const;
 
 const workspaceRoot = resolve(import.meta.dirname, "..");
-const defaultSysrootLibraries = [
-  "libc.a",
-  "waffle-command-cwd.o",
-  "waffle-process.o",
-  "waffle-locks.o",
-  "waffle-fork.o",
-  "waffle-sockets.o",
-] as const;
 
 export interface ReceiptedWasiRecipeOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -57,12 +50,16 @@ export function createReceiptedWasiRecipe(options: ReceiptedWasiRecipeOptions = 
     env: { ...process.env, ...options.env, WASI_SDK_PATH: sdk },
   };
   const config = wasiBuildConfiguration(recipe, { commandCwd: true });
+  for (const rel of wasiSysrootOutputs) {
+    const target = resolve(config.sysroot, rel);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, `fixture ${rel}`);
+  }
   const libDir = resolve(config.sysroot, "lib", wasiTarget);
   mkdirSync(libDir, { recursive: true });
-  const libraries = (defaultSysrootLibraries as readonly string[]).concat(
-    options.extraLibraries ?? [],
-  );
-  for (const name of libraries) writeFileSync(resolve(libDir, name), `fixture ${name}`);
+  for (const name of options.extraLibraries ?? []) {
+    writeFileSync(resolve(libDir, name), `fixture ${name}`);
+  }
   writeFileSync(resolve(config.directory, "recipe.sha256"), config.identity);
   return {
     root,

@@ -28,6 +28,9 @@ function sourceFixture(context: TestContext) {
   const root = mkdtempSync(resolve(parent, "program-staging-"));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const sources = [
+    "tools/tar-gz.ts",
+    "tools/ci-release-download.ts",
+    "tools/wasi-libc-install.ts",
     "tools/program-build-tools.ts",
     "tools/program-fork-verifier.ts",
     "tools/program-fork-wasm.ts",

@@ -10,7 +10,7 @@ runs:
     - uses: actions/cache@v4
       with:
         path: .build/upstream-cache
-        key: program-source-archives-${{ inputs.cache-scope }}-v2-${{ hashFiles('packages/coreutils/provenance/*.source.json', 'packages/diffutils/sources.lock.json', 'packages/ripgrep/build-recipe.json', 'packages/python/third-party/cpython/provenance.json') }}
+        key: program-source-archives-${{ inputs.cache-scope }}-v3-${{ hashFiles('packages/coreutils/provenance/*.source.json', 'packages/diffutils/sources.lock.json', 'packages/ripgrep/build-recipe.json', 'packages/python/third-party/cpython/provenance.json', 'packages/waffle/scripts/wasi-libc.json') }}
     - shell: bash
       run: |
         bun tools/prepare-program-source-archive-tests.ts --archives-only
