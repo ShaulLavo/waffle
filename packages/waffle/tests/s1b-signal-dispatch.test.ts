@@ -9,7 +9,12 @@ import {
 } from "../core/control/signal-restart.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { Wasi } from "../core/wasi.js";
-import { ProcessABI, type OwnerSpawnTicket, type ProcessService } from "../proc/abi.js";
+import {
+  ProcessABI,
+  ProcessSignalExit,
+  type OwnerSpawnTicket,
+  type ProcessService,
+} from "../proc/abi.js";
 import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { RuntimeSignalMode } from "../proc/abi/signal-handlers.js";
 import { controlLoad, type ControlCells } from "../proc/control.js";
@@ -30,7 +35,7 @@ import {
   type SignalTransport,
   type SignalView,
 } from "../proc/signals.js";
-import { Signal } from "../proc/types.js";
+import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
 import { createRuntime } from "../runtime.js";
 import { defineProgramPackage, installPrograms } from "../programs/index.js";
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts";
@@ -948,7 +953,7 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     expect(caughtTrap).toBe(wasmTrap);
   });
 
-  test("WASI socket fd_read and single-iovec fd_write survive memory.grow() inside an SA_RESTART handler", () => {
+  test("WASI socket fd_read/fd_write and runtime_proc.read survive fixed-buffer memory.grow() in SA_RESTART without double staging", () => {
     const transport = makeTransport();
     const view = makeSignalView(transport);
     setSignalDisposition(transport.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
@@ -956,7 +961,7 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
       signalView: () => view,
       checkFatal: () => {},
     });
-    const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 8 });
     // Force fixed-length buffer mode so memory.grow() genuinely detaches the old ArrayBuffer.
     Object.defineProperty(memory, "toResizableBuffer", { value: undefined });
     const wasi = new Wasi({
@@ -973,49 +978,56 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     dispatcher.bind(() => {
       dispatcher.exitCritical();
       takeSignal(transport.signalState, transport.interrupt);
-      // Growing non-shared Wasm memory detaches the previous ArrayBuffer!
+      // Growing fixed-buffer Wasm memory detaches the previous ArrayBuffer!
       memory.grow(1);
       return DispatchFlags.RAN | DispatchFlags.SA_RESTART;
     });
 
     const receivedFromGuest: Uint8Array[] = [];
     let readAttempt = 0;
+    let tryReadAttempt = 0;
     let writeAttempt = 0;
+    let writeReceivedDirectGuestView = false;
+    // Matches KernelSocketStream's propagateRestart=true contract: throws RestartError straight to
+    // Wasi/ProcessABI's outer runInterruptibleImport so guest views are rebuilt after memory.grow().
     const socketStream: Stream = {
       kind: "socket",
       read(chunks) {
-        return runInterruptibleImport(
-          dispatcher,
-          () => {
-            readAttempt++;
-            if (readAttempt === 1) {
-              requestSignal(transport, Signal.SIGUSR1, true);
-              throw new RestartError(RestartClass.SYS);
-            }
-            const payload = new TextEncoder().encode("ABCD");
-            chunks[0]!.set(payload, 0);
-            return payload.length;
-          },
-          () => -EINTR,
-          { postEffect: false },
-        );
+        readAttempt++;
+        if (readAttempt === 1) {
+          requestSignal(transport, Signal.SIGUSR1, true);
+          throw new RestartError(RestartClass.SYS);
+        }
+        const payload = new TextEncoder().encode("ABCD");
+        let off = 0;
+        for (const chunk of chunks) {
+          const take = Math.min(chunk.length, payload.length - off);
+          chunk.set(payload.subarray(off, off + take), 0);
+          off += take;
+        }
+        return off;
+      },
+      tryRead(chunks) {
+        tryReadAttempt++;
+        if (tryReadAttempt === 1) {
+          requestSignal(transport, Signal.SIGUSR1, true);
+          throw new RestartError(RestartClass.SYS);
+        }
+        const payload = new TextEncoder().encode("WXYZ");
+        chunks[0]!.set(payload, 0);
+        return payload.length;
       },
       write(chunks) {
-        return runInterruptibleImport(
-          dispatcher,
-          () => {
-            writeAttempt++;
-            if (writeAttempt === 1) {
-              requestSignal(transport, Signal.SIGUSR1, true);
-              throw new RestartError(RestartClass.SYS);
-            }
-            const copy = new Uint8Array(chunks[0]!);
-            receivedFromGuest.push(copy);
-            return copy.length;
-          },
-          () => -EINTR,
-          { postEffect: false },
-        );
+        writeAttempt++;
+        if (writeAttempt === 1) {
+          requestSignal(transport, Signal.SIGUSR1, true);
+          throw new RestartError(RestartClass.SYS);
+        }
+        // Single-iovec send passes the live guest view directly with zero staging copy in Wasi.
+        writeReceivedDirectGuestView = chunks.length === 1 && chunks[0]!.buffer === memory.buffer;
+        const copy = new Uint8Array(chunks[0]!);
+        receivedFromGuest.push(copy);
+        return copy.length;
       },
       readiness: () => ({ readable: true, writable: true, hangup: false }),
       close() {},
@@ -1027,7 +1039,7 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     wasi.start({ exports: { memory, _start() {} } });
     const fns = wasi["functions"]();
 
-    // 1. Multi-iovec socket fd_read across memory.grow(): bytes must scatter into the NEW buffer.
+    // 1. Multi-iovec socket fd_read across memory.grow(): bytes scatter into the NEW buffer.
     const beforeReadBuf = memory.buffer;
     const dv1 = new DataView(beforeReadBuf);
     dv1.setUint32(64, 200, true);
@@ -1036,11 +1048,12 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     dv1.setUint32(76, 2, true);
     expect(fns.fd_read(fd, 64, 2, 96)).toBe(0);
     expect(memory.buffer).not.toBe(beforeReadBuf);
+    expect(beforeReadBuf.byteLength).toBe(0);
     expect(new DataView(memory.buffer).getUint32(96, true)).toBe(4);
     expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 200, 2))).toBe("AB");
     expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 300, 2))).toBe("CD");
 
-    // 2. Single-iovec socket fd_write across memory.grow(): guest payload must arrive intact.
+    // 2. Single-iovec socket fd_write across memory.grow(): zero Wasi staging copy, payload intact.
     const beforeWriteBuf = memory.buffer;
     new Uint8Array(beforeWriteBuf, 400, 5).set(new TextEncoder().encode("HELLO"));
     const dv2 = new DataView(beforeWriteBuf);
@@ -1048,8 +1061,229 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     dv2.setUint32(116, 5, true);
     expect(fns.fd_write(fd, 112, 1, 128)).toBe(0);
     expect(memory.buffer).not.toBe(beforeWriteBuf);
+    expect(beforeWriteBuf.byteLength).toBe(0);
+    expect(writeReceivedDirectGuestView).toBe(true);
     expect(new DataView(memory.buffer).getUint32(128, true)).toBe(5);
     expect(new TextDecoder().decode(receivedFromGuest[0])).toBe("HELLO");
+
+    // 3. runtime_proc.read (KernelSocketStream.tryRead) across memory.grow(): count & bytes intact.
+    const abi = new ProcessABI({
+      pid: 3,
+      processIdentity: { pid: 3, parentPid: 1 },
+      memory: () => memory,
+      descriptors: wasi.descriptors,
+      fs: new TestVfs(),
+      service: makeBaseService(),
+      signals: transport,
+      signalView: view,
+      signalDispatcher: dispatcher,
+    });
+    const beforeProcReadBuf = memory.buffer;
+    expect(abi.imports.read!(fd, 500, 4)).toBe(4);
+    expect(memory.buffer).not.toBe(beforeProcReadBuf);
+    expect(beforeProcReadBuf.byteLength).toBe(0);
+    expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 500, 4))).toBe("WXYZ");
+  });
+
+  test("real Worker socket fd_read (2-iovec), fd_write, and runtime_proc.read survive memory.grow() in SA_RESTART handler", async () => {
+    const wasm = await compileWat(
+      "socket-memgrow-restart.wat",
+      `
+      (module
+        (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+        (import "runtime_proc" "signal" (func $rp_signal (param i32 i32) (result i32)))
+        (import "runtime_proc" "claim_signal" (func $claim_signal (param i32) (result i32)))
+        (import "runtime_proc" "read" (func $rp_read (param i32 i32 i32) (result i32)))
+        (import "runtime_net" "socketpair" (func $socketpair (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1 8)
+        (data (i32.const 100) "ready\\0a")
+        (data (i32.const 120) "ABCD")
+        (data (i32.const 140) "WXYZ")
+        (func (export "__waffle_signal_dispatch") (result i32)
+          (local $sig i32)
+          (local.set $sig (call $claim_signal (i32.const 64)))
+          (if (i32.eq (local.get $sig) (i32.const 10))
+            (then
+              (drop (memory.grow (i32.const 1)))
+              (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))
+              ;; Return RAN (1) | SA_RESTART (2) = 3
+              (return (i32.const 3))
+            )
+          )
+          (i32.const 0)
+        )
+        (func (export "_start")
+          (local $fd0 i32)
+          (local $fd1 i32)
+          (local $rc i32)
+          ;; Install SIGUSR1 handler
+          (drop (call $rp_signal (i32.const 10) (i32.const 2)))
+          ;; Create NET_DOMAIN_UNIX (3), NET_TYPE_STREAM (1), proto 0 socketpair into offset 16..24
+          (if (i32.ne (call $socketpair (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 16)) (i32.const 0))
+            (then (call $proc_exit (i32.const 10)))
+          )
+          (local.set $fd0 (i32.load (i32.const 16)))
+          (local.set $fd1 (i32.load (i32.const 20)))
+
+          ;; 1. Single-iovec fd_write "ABCD" onto fd1
+          (i32.store (i32.const 200) (i32.const 120))
+          (i32.store (i32.const 204) (i32.const 4))
+          (if (i32.ne (call $fd_write (local.get $fd1) (i32.const 200) (i32.const 1) (i32.const 208)) (i32.const 0))
+            (then (call $proc_exit (i32.const 11)))
+          )
+          (if (i32.ne (i32.load (i32.const 208)) (i32.const 4))
+            (then (call $proc_exit (i32.const 12)))
+          )
+
+          ;; 2. Enter critical section, raise SIGUSR1 while queued, exit without dispatch, then
+          ;;    call 2-iovec fd_read on fd0 -> socket router returns restart -> SA_RESTART grows memory
+          ;;    -> restarted fd_read scatters "AB" at 300 and "CD" at 320!
+          (drop (call $rp_signal (i32.const 0) (i32.const 6)))
+          (drop (call $rp_signal (i32.const 10) (i32.const 3)))
+          (drop (call $rp_signal (i32.const 0) (i32.const 7)))
+          (i32.store (i32.const 220) (i32.const 300))
+          (i32.store (i32.const 224) (i32.const 2))
+          (i32.store (i32.const 228) (i32.const 320))
+          (i32.store (i32.const 232) (i32.const 2))
+          (if (i32.ne (call $fd_read (local.get $fd0) (i32.const 220) (i32.const 2) (i32.const 240)) (i32.const 0))
+            (then (call $proc_exit (i32.const 13)))
+          )
+          (if (i32.ne (i32.load (i32.const 240)) (i32.const 4))
+            (then (call $proc_exit (i32.const 14)))
+          )
+          (if (i32.ne (i32.load8_u (i32.const 300)) (i32.const 65)) (then (call $proc_exit (i32.const 15))))
+          (if (i32.ne (i32.load8_u (i32.const 301)) (i32.const 66)) (then (call $proc_exit (i32.const 16))))
+          (if (i32.ne (i32.load8_u (i32.const 320)) (i32.const 67)) (then (call $proc_exit (i32.const 17))))
+          (if (i32.ne (i32.load8_u (i32.const 321)) (i32.const 68)) (then (call $proc_exit (i32.const 18))))
+
+          ;; 3. Single-iovec fd_write "WXYZ" onto fd1 with pending SIGUSR1 -> SA_RESTART grows memory
+          ;;    -> restarted fd_write sends "WXYZ" intact!
+          (drop (call $rp_signal (i32.const 0) (i32.const 6)))
+          (drop (call $rp_signal (i32.const 10) (i32.const 3)))
+          (drop (call $rp_signal (i32.const 0) (i32.const 7)))
+          (i32.store (i32.const 200) (i32.const 140))
+          (i32.store (i32.const 204) (i32.const 4))
+          (if (i32.ne (call $fd_write (local.get $fd1) (i32.const 200) (i32.const 1) (i32.const 208)) (i32.const 0))
+            (then (call $proc_exit (i32.const 19)))
+          )
+          (if (i32.ne (i32.load (i32.const 208)) (i32.const 4))
+            (then (call $proc_exit (i32.const 20)))
+          )
+
+          ;; 4. runtime_proc.read (KernelSocketStream.tryRead) with pending SIGUSR1 -> SA_RESTART grows
+          ;;    memory -> restarted runtime_proc.read returns 4 and writes "WXYZ" at offset 400!
+          (drop (call $rp_signal (i32.const 0) (i32.const 6)))
+          (drop (call $rp_signal (i32.const 10) (i32.const 3)))
+          (drop (call $rp_signal (i32.const 0) (i32.const 7)))
+          (local.set $rc (call $rp_read (local.get $fd0) (i32.const 400) (i32.const 4)))
+          (if (i32.ne (local.get $rc) (i32.const 4))
+            (then (call $proc_exit (i32.const 21)))
+          )
+          (if (i32.ne (i32.load8_u (i32.const 400)) (i32.const 87)) (then (call $proc_exit (i32.const 22))))
+          (if (i32.ne (i32.load8_u (i32.const 401)) (i32.const 88)) (then (call $proc_exit (i32.const 23))))
+          (if (i32.ne (i32.load8_u (i32.const 402)) (i32.const 89)) (then (call $proc_exit (i32.const 24))))
+          (if (i32.ne (i32.load8_u (i32.const 403)) (i32.const 90)) (then (call $proc_exit (i32.const 25))))
+
+          ;; Verify all 3 SA_RESTART handlers ran and memory grew by 3 pages (1 -> 4).
+          (if (i32.and (i32.eq (i32.load (i32.const 0)) (i32.const 3)) (i32.eq (memory.size) (i32.const 4)))
+            (then (call $proc_exit (i32.const 0)))
+          )
+          (call $proc_exit (i32.const 26))
+        )
+      )
+    `,
+    );
+    const runtime = makeRuntime();
+    await installPrograms(runtime, [
+      defineProgramPackage({
+        name: "s1b-socket-memgrow",
+        programs: [{ path: "/bin/socket-memgrow", source: async () => wasm }],
+      }),
+    ]);
+    const result = await runtime.run("/bin/socket-memgrow", [], { deadlineMs: 10_000 });
+    expect(new TextDecoder().decode(result.stderr.bytes)).toBe("");
+    expect(result.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+  });
+
+  test("ProcessABI.spawn: reentrant handler cannot overwrite outer failure diagnostic or leak inner diagnostic after outer success", () => {
+    const transport = makeTransport();
+    const view = makeSignalView(transport);
+    setSignalDisposition(transport.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    const dispatcher = new SignalDispatcher({
+      signalView: () => view,
+      checkFatal: () => {},
+    });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const outerReq = new TextEncoder().encode(
+      JSON.stringify({
+        executable: "/bin/outer",
+        argv: ["/bin/outer"],
+        env: {},
+        cwd: "/",
+        job: 0,
+        fds: [],
+      }),
+    );
+    const innerReq = new TextEncoder().encode(
+      JSON.stringify({
+        executable: "/bin/inner",
+        argv: ["/bin/inner"],
+        env: {},
+        cwd: "/",
+        job: 0,
+        fds: [],
+      }),
+    );
+    new Uint8Array(memory.buffer, 256, outerReq.length).set(outerReq);
+    new Uint8Array(memory.buffer, 512, innerReq.length).set(innerReq);
+
+    let mode: "outer-fail-inner-ok" | "outer-ok-inner-fail" = "outer-fail-inner-ok";
+    const abi = new ProcessABI({
+      pid: 1,
+      processIdentity: { pid: 1, parentPid: 0 },
+      memory: () => memory,
+      descriptors: new DescriptorTable(),
+      fs: new TestVfs(),
+      service: makeBaseService({
+        spawn: (_pid, req) => {
+          if (req.executable === "/bin/outer") {
+            requestSignal(transport, Signal.SIGUSR1, true);
+            if (mode === "outer-fail-inner-ok") {
+              throw new ProcessError(ProcessErrno.PERM, "outer-missing");
+            }
+            return 55;
+          }
+          if (mode === "outer-fail-inner-ok") return 88;
+          throw new ProcessError(ProcessErrno.ACCES, "inner-denied");
+        },
+      }),
+      signals: transport,
+      signalView: view,
+      signalDispatcher: dispatcher,
+    });
+    const imp = abi.imports;
+    let innerSpawnResult = 0;
+    dispatcher.bind(() => {
+      dispatcher.exitCritical();
+      const sig = takeSignal(transport.signalState, transport.interrupt);
+      if (sig === 0) return DispatchFlags.NONE;
+      innerSpawnResult = imp.spawn!(512, innerReq.length);
+      return DispatchFlags.RAN;
+    });
+
+    // 1. Outer fails, nested handler's spawn succeeds: outer diagnostic must remain intact.
+    mode = "outer-fail-inner-ok";
+    expect(imp.spawn!(256, outerReq.length)).toBe(-ProcessErrno.PERM);
+    expect(innerSpawnResult).toBe(88);
+    expect(view.spawnDiagnostic).toContain("outer-missing");
+
+    // 2. Outer succeeds, nested handler's spawn fails: outer success must clear diagnostic.
+    mode = "outer-ok-inner-fail";
+    expect(imp.spawn!(256, outerReq.length)).toBe(55);
+    expect(innerSpawnResult).toBe(-ProcessErrno.ACCES);
+    expect(view.spawnDiagnostic).toBe("");
   });
 
   test("ProcessABI.spawn: unclaimed spawn cancels, dispatches handler, and retries (NOINTR); claimed spawn finishes once and dispatches on committed result", () => {
@@ -1191,26 +1425,59 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
       SignalDisposition.HANDLE,
     );
 
-    // Queue SIGUSR1 on leader while handled; leader claims it cleanly before any DFL reset.
-    expect(publishSignal(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe("handled");
-    expect(takeSignal(leaderRow.signals.signalState, leaderRow.signals.interrupt)).toBe(
-      Signal.SIGUSR1,
+    // Two-writer lockstep: leader switches to IGNORE, sibling back to HANDLE -> both rows agree.
+    serveGuestSignalDisposition(env.image, Signal.SIGUSR1, SignalDisposition.IGNORE);
+    expect(signalDisposition(siblingRow.signals.signalState, Signal.SIGUSR1)).toBe(
+      SignalDisposition.IGNORE,
+    );
+    serveGuestSignalDisposition(siblingImage, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    expect(signalDisposition(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe(
+      SignalDisposition.HANDLE,
     );
 
-    // Queue SIGUSR1 again, then sibling resets HANDLE -> DEFAULT: must atomically claim fatal
-    // across the logical process so a racing claim_signal cannot observe a stale handled state.
+    const leaderMemory = new WebAssembly.Memory({ initial: 1 });
+    const leaderAbi = new ProcessABI({
+      pid: leaderPid,
+      processIdentity: leaderRow.processIdentity,
+      memory: () => leaderMemory,
+      descriptors: new DescriptorTable(),
+      fs: new TestVfs(),
+      service: makeBaseService(),
+      signals: leaderRow.signals,
+      signalView: makeSignalView(leaderRow.signals),
+    });
+
+    // Ordering A (claim beats HANDLE->DEFAULT on the SAME pending SIGUSR1 delivery):
+    // claim_signal consumes SIGUSR1 -> subsequent sibling reset observes no pending signal and
+    // must NOT claim fatal (exactly one action wins).
     expect(publishSignal(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe("handled");
-    const resetRes = serveGuestSignalDisposition(
+    expect(leaderAbi.imports.claim_signal!(64)).toBe(Signal.SIGUSR1);
+    const resetAfterClaim = serveGuestSignalDisposition(
       siblingImage,
       Signal.SIGUSR1,
       SignalDisposition.DEFAULT,
     );
-    expect(resetRes.fatalSignal).toBe(Signal.SIGUSR1);
-    expect(resetRes.fatalPids).toContain(leaderPid);
+    expect(resetAfterClaim.fatalSignal).toBe(0);
+    expect(resetAfterClaim.fatalPids).toEqual([]);
+    expect(readOutcome(leaderRow.signals.outcome)).toBeNull();
+
+    // Ordering B (HANDLE->DEFAULT beats claim on the SAME pending SIGUSR1 delivery):
+    // sibling reset claims fatal across the logical process -> subsequent leader claim_signal
+    // unwinds fatally and NEVER returns SIGUSR1 (exactly one action wins).
+    serveGuestSignalDisposition(siblingImage, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    expect(publishSignal(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe("handled");
+    const resetBeforeClaim = serveGuestSignalDisposition(
+      siblingImage,
+      Signal.SIGUSR1,
+      SignalDisposition.DEFAULT,
+    );
+    expect(resetBeforeClaim.fatalSignal).toBe(Signal.SIGUSR1);
+    expect(resetBeforeClaim.fatalPids).toContain(leaderPid);
     expect(readOutcome(leaderRow.signals.outcome)).toEqual({
       kind: "signaled",
       code: Signal.SIGUSR1,
       status: 128 + Signal.SIGUSR1,
     });
+    expect(() => leaderAbi.imports.claim_signal!(64)).toThrow(ProcessSignalExit);
   });
 });

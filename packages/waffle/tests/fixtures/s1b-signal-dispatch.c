@@ -200,7 +200,8 @@ static int child_main(int argc, char **argv) {
     if (j == 0) {
       CHECK(write(fd1, "r", 1) == 1);
       char ch = 0;
-      (void)read(fd2, &ch, 1);
+      ssize_t ignored = read(fd2, &ch, 1);
+      (void)ignored;
       CHECK(0);
     }
     CHECK(signal(SIGUSR1, SIG_IGN) != SIG_ERR);
@@ -209,7 +210,8 @@ static int child_main(int argc, char **argv) {
   }
   if (!strcmp(role, "waitpid-child-sleep")) {
     char ch = 0;
-    (void)read(fd1, &ch, 1);
+    ssize_t ignored = read(fd1, &ch, 1);
+    (void)ignored;
     return 0;
   }
   if (!strcmp(role, "waitpid-no-restart")) {

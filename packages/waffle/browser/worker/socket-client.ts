@@ -152,6 +152,7 @@ function gatherChunks(chunks: readonly Uint8Array[]): Uint8Array {
   let total = 0;
   for (let i = 0; i < chunks.length; i++) total += typedArrayLength(chunks[i]!);
   if (total === 0) return new Uint8ArrayConstructor(0);
+  if (chunks.length === 1) return chunks[0]!;
   const out = new Uint8ArrayConstructor(total);
   let offset = 0;
   for (let i = 0; i < chunks.length; i++) {
@@ -351,10 +352,15 @@ export class KernelSocketClient {
     return this.request(NetOp.SETSOCKOPT, grant, level, optname, 0, 0, valueBytes, false).errno;
   }
 
-  send(grant: SocketDescriptorGrant, data: Uint8Array, flags: number): SocketCountResult {
+  send(
+    grant: SocketDescriptorGrant,
+    data: Uint8Array,
+    flags: number,
+    propagateRestart = false,
+  ): SocketCountResult {
     const total = typedArrayLength(data);
     if (total === 0) {
-      return this.finishSendSingle(grant, data, flags);
+      return this.finishSendSingle(grant, data, flags, propagateRestart);
     }
     const callId = this.allocateCallId();
     let frameFlags = flags;
@@ -363,7 +369,7 @@ export class KernelSocketClient {
       const end = Math.min(total, offset + NET_LANE_PAYLOAD_BYTES);
       const chunkLen = end - offset;
       const chunk = typedArraySubarray(data, offset, end);
-      const step = this.sendFrame(grant, frameFlags, callId, chunk, offset);
+      const step = this.sendFrame(grant, frameFlags, callId, chunk, offset, propagateRestart);
       if (step.done) return step.result;
       offset += step.written;
       if (step.written < chunkLen) return { errno: 0, count: offset };
@@ -372,16 +378,21 @@ export class KernelSocketClient {
     return { errno: 0, count: offset };
   }
 
-  recv(grant: SocketDescriptorGrant, out: Uint8Array, flags: number): SocketCountResult {
+  recv(
+    grant: SocketDescriptorGrant,
+    out: Uint8Array,
+    flags: number,
+    propagateRestart = false,
+  ): SocketCountResult {
     const requested = typedArrayLength(out);
     if (requested === 0) {
       const reply = this.request(NetOp.RECV, grant, 0, flags, 0, 0, undefined, false);
       return { errno: reply.errno, count: 0 };
     }
     if ((flags & NET_MSG_PEEK) !== 0) {
-      return this.recvPeek(grant, out, flags);
+      return this.recvPeek(grant, out, flags, propagateRestart);
     }
-    return this.recvConsume(grant, out, flags);
+    return this.recvConsume(grant, out, flags, propagateRestart);
   }
 
   shutdown(grant: SocketDescriptorGrant, how: number): number {
@@ -440,17 +451,23 @@ export class KernelSocketClient {
     return id;
   }
 
+  private runSocketAttempt<T>(propagateRestart: boolean, op: () => T, onInterrupted: () => T): T {
+    if (propagateRestart) return op();
+    return runInterruptibleImport(this.signalDispatcher, op, onInterrupted, NO_POST_EFFECT);
+  }
+
   private sendFrame(
     grant: SocketDescriptorGrant,
     frameFlags: number,
     callId: number,
     chunk: Uint8Array,
     offset: number,
+    propagateRestart: boolean,
   ):
     | { readonly done: true; readonly result: SocketCountResult }
     | { readonly done: false; readonly written: number; readonly nextNonblock: boolean } {
-    return runInterruptibleImport(
-      this.signalDispatcher,
+    return this.runSocketAttempt(
+      propagateRestart,
       () => {
         const reply = this.request(NetOp.SEND, grant, frameFlags, callId, 0, 0, chunk, true);
         if (reply.kind !== NET_REPLY_DONE) {
@@ -468,7 +485,6 @@ export class KernelSocketClient {
         };
       },
       () => ({ done: true, result: { errno: EINTR, count: 0 } }),
-      NO_POST_EFFECT,
     );
   }
 
@@ -476,9 +492,10 @@ export class KernelSocketClient {
     grant: SocketDescriptorGrant,
     data: Uint8Array,
     flags: number,
+    propagateRestart: boolean,
   ): SocketCountResult {
-    return runInterruptibleImport(
-      this.signalDispatcher,
+    return this.runSocketAttempt(
+      propagateRestart,
       () => {
         const reply = this.request(NetOp.SEND, grant, flags, 0, 0, 0, data, true);
         if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
@@ -486,7 +503,6 @@ export class KernelSocketClient {
         return { errno: 0, count: reply.val0 };
       },
       () => ({ errno: EINTR, count: 0 }),
-      NO_POST_EFFECT,
     );
   }
 
@@ -502,10 +518,11 @@ export class KernelSocketClient {
     grant: SocketDescriptorGrant,
     out: Uint8Array,
     flags: number,
+    propagateRestart: boolean,
   ): SocketCountResult {
     const requested = typedArrayLength(out);
-    return runInterruptibleImport(
-      this.signalDispatcher,
+    return this.runSocketAttempt(
+      propagateRestart,
       () => {
         const reply = this.request(NetOp.RECV, grant, requested, flags, 0, 0, undefined, true);
         if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
@@ -534,7 +551,6 @@ export class KernelSocketClient {
         return { errno: 0, count: copied };
       },
       () => ({ errno: EINTR, count: 0 }),
-      NO_POST_EFFECT,
     );
   }
 
@@ -546,6 +562,7 @@ export class KernelSocketClient {
     callId: number,
     copied: number,
     remaining: number,
+    propagateRestart: boolean,
   ):
     | { readonly done: true; readonly result: SocketCountResult }
     | {
@@ -554,8 +571,8 @@ export class KernelSocketClient {
         readonly stop: boolean;
         readonly nextNonblock: boolean;
       } {
-    return runInterruptibleImport(
-      this.signalDispatcher,
+    return this.runSocketAttempt(
+      propagateRestart,
       () => {
         const reply = this.request(
           NetOp.RECV,
@@ -587,7 +604,6 @@ export class KernelSocketClient {
         };
       },
       () => ({ done: true, result: { errno: EINTR, count: 0 } }),
-      NO_POST_EFFECT,
     );
   }
 
@@ -595,6 +611,7 @@ export class KernelSocketClient {
     grant: SocketDescriptorGrant,
     out: Uint8Array,
     flags: number,
+    propagateRestart: boolean,
   ): SocketCountResult {
     const requested = typedArrayLength(out);
     const callId = this.allocateCallId();
@@ -611,6 +628,7 @@ export class KernelSocketClient {
         callId,
         copied,
         remaining,
+        propagateRestart,
       );
       if (step.done) return step.result;
       copied += step.taken;
@@ -929,9 +947,13 @@ export class KernelSocketStream implements Stream {
   private readWithFlags(chunks: readonly Uint8Array[], flags: number): number {
     const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
     if (!grant) return -EBADF;
+    if (chunks.length === 1) {
+      const res = this.client.recv(grant, chunks[0]!, flags, true);
+      return res.errno !== 0 ? -res.errno : res.count;
+    }
     const total = totalChunkLength(chunks);
     const scratch = new Uint8ArrayConstructor(total);
-    const res = this.client.recv(grant, scratch, flags);
+    const res = this.client.recv(grant, scratch, flags, true);
     if (res.errno !== 0) return -res.errno;
     return scatterBytes(scratch, res.count, chunks);
   }
@@ -940,7 +962,7 @@ export class KernelSocketStream implements Stream {
     const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
     if (!grant) return -EBADF;
     const gathered = gatherChunks(chunks);
-    const res = this.client.send(grant, gathered, flags);
+    const res = this.client.send(grant, gathered, flags, true);
     if (res.errno !== 0) return -res.errno;
     return res.count;
   }

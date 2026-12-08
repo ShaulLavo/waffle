@@ -1035,9 +1035,10 @@ after instantiation before `_start()` runs. The host invokes it iteratively acro
 delivery points:
 
 1. Interrupted blocking imports (`Wasi` `fd_read`/`fd_write`/`fd_pread`/`fd_pwrite`/`poll_oneoff`,
-   `runtime_fs.fd_flock`/`fd_lock`, `runtime_proc.read`/`write`/`tty_ioctl`/`wait_job(0)`/`poll`/`exec_access`,
-   and `runtime_net.connect`/`accept4`/`recv`/`send`), plus post-effect delivery after committed
-   results (bypassed during pending Phase 1 fork landings and by `wait_job(CLEANUP)`).
+   `runtime_fs.fd_flock`/`fd_lock`, `runtime_proc.read`/`write`/`tty_ioctl`/`wait_job(0)`/`poll`,
+   `runtime_proc.spawn` unclaimed cancellation, and `runtime_net.connect`/`accept4`/`recv`/`send`),
+   plus post-effect delivery after committed results (bypassed during pending Phase 1 fork landings
+   and by `wait_job(CLEANUP)`).
 2. Rewriter checkpoints (`runtime_proc.__waffle_fatal`) whenever `criticalDepth === 0` and no
    fork landing is pending.
 3. Synchronous unmasking via `signal_mask` (without `NO_DISPATCH`) and self-targeting
@@ -1045,12 +1046,14 @@ delivery points:
 4. `runtime_proc.sigsuspend` / `pause`.
 
 `__waffle_signal_dispatch()` returns bit `1` (`RAN`) when a user handler ran and bit `2`
-(`SA_RESTART`) when that handler carried `SA_RESTART`. Restartable imports (`SYS`) restart
-when every executed handler set `SA_RESTART`; non-restartable imports (`NOHAND`: `poll_oneoff`,
-`runtime_proc.poll`, `connect`, and timed sockets) return `EINTR` (or `0` for `runtime_proc.poll`)
-whenever any handler ran. Raw Wasm guests that do not export `__waffle_signal_dispatch`
-receive immediate `EINTR` (or `0` for `runtime_proc.poll`) with the signal left pending for
-explicit `interrupted()` / `claim_signal()` polling.
+(`SA_RESTART`) when that handler carried `SA_RESTART`. Restartable imports (`SYS` — including
+blocking child-only `runtime_proc.poll` calls with `timeout = -1` and only
+`CHILD_EXIT`/`CHILD_STOP`/`CHILD_CONTINUE` subscriptions used by `waitpid`) restart when every
+executed handler set `SA_RESTART`; non-restartable imports (`NOHAND`: `poll_oneoff`, generic or
+timed `runtime_proc.poll`, `connect`, and timed sockets) return `EINTR` (or `0` for
+`runtime_proc.poll`) whenever any handler ran. Raw Wasm guests that do not export
+`__waffle_signal_dispatch` receive immediate `EINTR` (or `0` for `runtime_proc.poll`) with the
+signal left pending for explicit `interrupted()` / `claim_signal()` polling.
 
 Each signal's cell holds its disposition, a pending bit and a blocked bit, so every
 transition below is one compare-and-swap of one cell:

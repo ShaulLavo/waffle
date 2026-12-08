@@ -93,15 +93,12 @@ import {
   WASI_AT_FDCWD,
   encoder,
   followsFinal,
-  gatherSocketIoSpans,
   getRandomValues,
   isSupportedClock,
   isSupportedFileSize,
   lookupFlags,
   nowNs,
   requestedTimes,
-  scatterSocketIoSpans,
-  snapshotSocketIoSpans,
   wasiReadPathname,
   wasiRootNamespace,
   wasiRooted,
@@ -630,41 +627,46 @@ export class Wasi {
     );
   }
 
-  private socketReadIo(
+  private socketIovecs(
     ptr: number,
     count: number,
     out: number,
-    op: (scratch: Uint8Array) => number,
     flagsOut?: number,
-  ): number {
-    const plan = snapshotSocketIoSpans(this.state, ptr, count, out, flagsOut);
-    if (typeof plan === "number") return plan;
-    const scratch = new Uint8Array(plan.total);
-    const result = op(scratch);
-    if (result < 0) {
-      this.opts.signalDispatcher?.dispatchAfterEffect();
-      return -result;
+  ): Uint8Array[] | number {
+    ptr >>>= 0;
+    count >>>= 0;
+    out >>>= 0;
+    const size = this.bytes().length;
+    if (out + 4 > size || count * 8 > size - ptr || ptr > size) return EFAULT;
+    if (flagsOut !== undefined && (flagsOut >>> 0) + 2 > size) return EFAULT;
+    const view = this.view();
+    for (let i = 0; i < count; i++) {
+      const at = view.getUint32(ptr + i * 8, true);
+      const length = view.getUint32(ptr + i * 8 + 4, true);
+      if (at + length > size) return EFAULT;
     }
-    if (!scatterSocketIoSpans(this.state, scratch, result, plan.spans)) return EFAULT;
-    if (flagsOut !== undefined) this.view().setUint16(flagsOut >>> 0, 0, true);
-    const errno = wasiWriteResult(this.state, result, out >>> 0);
-    this.opts.signalDispatcher?.dispatchAfterEffect();
-    return errno;
+    return this.iovecs(ptr, count);
   }
 
-  private socketWriteIo(
+  private runSocketIo(
     ptr: number,
     count: number,
     out: number,
-    op: (gathered: Uint8Array) => number,
+    op: (chunks: readonly Uint8Array[]) => number,
+    flagsOut?: number,
   ): number {
-    const plan = snapshotSocketIoSpans(this.state, ptr, count, out);
-    if (typeof plan === "number") return plan;
-    const gathered = gatherSocketIoSpans(this.state, plan);
-    const result = op(gathered);
-    const errno = wasiWriteResult(this.state, result, out >>> 0);
-    this.opts.signalDispatcher?.dispatchAfterEffect();
-    return errno;
+    return runInterruptibleImport(
+      this.opts.signalDispatcher,
+      () => {
+        const chunks = this.socketIovecs(ptr, count, out, flagsOut);
+        if (typeof chunks === "number") return chunks;
+        const result = op(chunks);
+        if (result < 0) return -result;
+        if (flagsOut !== undefined) this.view().setUint16(flagsOut >>> 0, 0, true);
+        return wasiWriteResult(this.state, result, out >>> 0);
+      },
+      () => EINTR,
+    );
   }
 
   private resolve(
@@ -1044,10 +1046,10 @@ export class Wasi {
         (resource, iovs: number, count: number, nreadPtr: number) => {
           if (resource.kind === "directory") return EISDIR;
           if (resource.kind === "socket") {
-            return this.socketReadIo(iovs, count, nreadPtr, (scratch) =>
+            return this.runSocketIo(iovs, count, nreadPtr, (chunks) =>
               (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
-                ? (resource.tryRead?.([scratch]) ?? -ENOTSUP)
-                : resource.read([scratch]),
+                ? (resource.tryRead?.(chunks) ?? -ENOTSUP)
+                : resource.read(chunks),
             );
           }
           if (resource.kind === "file") {
@@ -1125,10 +1127,10 @@ export class Wasi {
             );
           }
           if (resource.kind === "socket") {
-            return this.socketWriteIo(iovs, count, nwrittenPtr, (gathered) =>
+            return this.runSocketIo(iovs, count, nwrittenPtr, (chunks) =>
               (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
-                ? (resource.tryWrite?.([gathered]) ?? -ENOTSUP)
-                : resource.write([gathered]),
+                ? (resource.tryWrite?.(chunks) ?? -ENOTSUP)
+                : resource.write(chunks),
             );
           }
           return this.runInterruptibleIo(() => {
@@ -1304,11 +1306,11 @@ export class Wasi {
       ) =>
         this.socketCall(fd, RIGHT_FD_READ, (socket) => {
           if (flags & ~2) return ENOTSUP;
-          return this.socketReadIo(
+          return this.runSocketIo(
             data,
             count,
             out,
-            (scratch) => socket.recv!([scratch], (flags & 2) !== 0),
+            (chunks) => socket.recv!(chunks, (flags & 2) !== 0),
             ro,
           );
         }),
@@ -1316,10 +1318,10 @@ export class Wasi {
         if (fd !== this.opts.hostCallFd)
           return this.socketCall(fd, RIGHT_FD_WRITE, (socket) => {
             if (_flags !== 0) return ENOTSUP;
-            return this.socketWriteIo(siData, siLen, retPtr, (gathered) =>
+            return this.runSocketIo(siData, siLen, retPtr, (chunks) =>
               (socket.fdflags ?? 0) & FDFLAG_NONBLOCK
-                ? socket.tryWrite!([gathered])
-                : socket.write([gathered]),
+                ? socket.tryWrite!(chunks)
+                : socket.write(chunks),
             );
           });
         if (!this.hostCall || siLen !== 5) return ENOTSUP;

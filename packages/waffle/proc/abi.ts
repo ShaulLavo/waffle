@@ -730,12 +730,14 @@ export class ProcessABI {
         ? this.options.service.spawn(this.options.pid, request)
         : this.ownerSpawn(request);
       this.options.signalDispatcher?.dispatchAfterEffect();
+      this.signalView.spawnDiagnostic = "";
       return result;
     } catch (error) {
       // spawnError rethrows an unwind or guest Wasm throw; it reads hostile throws without trapping.
       const normalized = spawnError(error);
-      this.signalView.spawnDiagnostic = describeStartError(error);
+      const diagnostic = describeStartError(error);
       this.options.signalDispatcher?.dispatchAfterEffect();
+      this.signalView.spawnDiagnostic = diagnostic;
       throw normalized;
     }
   }
@@ -1067,12 +1069,7 @@ export class ProcessABI {
     return entry;
   }
   private interruptibleIo(write: boolean, fd: number, ptr: number, length: number): number {
-    const entry = this.descriptor(fd, write ? WRITE : READ);
-    if (entry.resource.kind === "socket") {
-      const result = this.io(write, fd, ptr, length);
-      this.options.signalDispatcher?.dispatchAfterEffect();
-      return result;
-    }
+    this.descriptor(fd, write ? WRITE : READ);
     return runInterruptibleImport(
       this.options.signalDispatcher,
       () => {
