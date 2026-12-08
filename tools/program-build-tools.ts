@@ -57,6 +57,8 @@ export interface WasiBuildOptions {
   readonly commandCwd?: boolean;
   /** Opt into Waffle's Phase 1 C fork-to-exec profile (`-D_WAFFLE_FORK_PROFILE`, `waffle-process.o`, `waffle-fork.o`). */
   readonly forkProfile?: boolean;
+  /** Link Waffle's opt-in POSIX sockets object (`waffle-sockets.o`) over `runtime_net`. */
+  readonly sockets?: boolean;
 }
 
 export type CommandCwdVerification = "shared" | "none";
@@ -112,6 +114,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/tty.patch",
   "patches/wasi-libc/posix-spawn-exec.patch",
   "patches/wasi-libc/fork-profile.patch",
+  "patches/wasi-libc/sockets.patch",
 ] as const;
 
 /**
@@ -160,11 +163,13 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
   const processObject = resolve(sysroot, "lib", wasiTarget, "waffle-process.o");
   const forkObject = resolve(sysroot, "lib", wasiTarget, "waffle-fork.o");
+  const socketsObject = resolve(sysroot, "lib", wasiTarget, "waffle-sockets.o");
   const cFlags: readonly string[] = options.forkProfile
     ? (wasiSjljCompileFlags as readonly string[]).concat("-D_WAFFLE_FORK_PROFILE")
     : wasiSjljCompileFlags;
   const cLinkFlags = (options.commandCwd ? [commandCwdObject] : [])
     .concat(options.forkProfile ? [processObject, forkObject] : [])
+    .concat(options.sockets ? [socketsObject] : [])
     .concat(wasiSjljLinkFlags);
   const rustflags = [
     "-C",
@@ -181,6 +186,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     "link-arg=-Wl,--max-memory=268435456",
   ]
     .concat(options.commandCwd ? ["-C", `link-arg=${commandCwdObject}`] : [])
+    .concat(options.sockets ? ["-C", `link-arg=${socketsObject}`] : [])
     .concat(wasiSjljLinkFlags.flatMap((flag) => ["-C", `link-arg=${flag}`]));
   return {
     sdk,
@@ -191,6 +197,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     commandCwdObject,
     processObject,
     forkObject,
+    socketsObject,
     cFlags,
     cLinkFlags,
     rustflags,
@@ -205,6 +212,7 @@ const wasiSysrootOutputs = [
   "waffle-process.o",
   "waffle-locks.o",
   "waffle-fork.o",
+  "waffle-sockets.o",
 ] as const;
 
 function hasSysrootOutputs(sysroot: string): boolean {
@@ -921,6 +929,10 @@ function verifyNoLibcProfileImports(path: string, module: WebAssembly.Module) {
     assert.ok(
       entry.module !== "runtime_fs" || !waffleLibcProfileImports.has(entry.name),
       `${path}: standalone stock-WASI or reactor guest must not import runtime_fs.${entry.name}; only waffle-command-cwd.o links Waffle's libc profile`,
+    );
+    assert.ok(
+      entry.module !== "runtime_net",
+      `${path}: standalone stock-WASI or reactor guest must not import runtime_net.${entry.name}; only waffle-sockets.o links Waffle's socket surface`,
     );
   }
 }
