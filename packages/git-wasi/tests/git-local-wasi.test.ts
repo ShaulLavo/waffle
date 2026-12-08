@@ -1,9 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { gitWasiPackageRoot, nativeGitBinary } from "../scripts/build-git-wasi.ts";
 import { buildTestFixtures, type BuiltFixtures } from "./fixtures.ts";
-import { MaintenanceMode, parseTrace2Launches, verifyScenarioAgainstOracle } from "./harness.ts";
+import {
+  MaintenanceMode,
+  parseTrace2Launches,
+  runNativePtyCommand,
+  verifyScenarioAgainstOracle,
+} from "./harness.ts";
 import { ADDED_SCENARIOS, LOCAL_SCENARIOS } from "./scenarios.ts";
 
 const stagedGitWasm = resolve(gitWasiPackageRoot, "dist/git.wasm");
@@ -73,6 +79,94 @@ describe("trace2 subprocess PID correlation", () => {
     expect(launches).toHaveLength(1);
     expect(launches[0]?.childPid).toBe(42);
     expect(launches[0]?.childProcess).toBeUndefined();
+  });
+});
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+function forceKillIfAlive(pid: number | undefined): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Already exited.
+  }
+}
+
+describe("native PTY helper lifecycle", () => {
+  test("escalates to SIGKILL for a same-group child ignoring SIGTERM after the leader exits on timeout", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-pty-group-"));
+    const childPidFile = join(scratch, "child.pid");
+    let leakedChildPid: number | undefined;
+    try {
+      const childScript =
+        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(60)";
+      const leaderScript = [
+        "import pathlib, subprocess, sys, time",
+        `child = subprocess.Popen([sys.executable, '-c', ${JSON.stringify(childScript)}], stdout=subprocess.PIPE)`,
+        "assert child.stdout is not None and child.stdout.readline() == b'READY\\n'",
+        `pathlib.Path(${JSON.stringify(childPidFile)}).write_text(str(child.pid))`,
+        "time.sleep(60)",
+      ].join("\n");
+
+      expect(() =>
+        runNativePtyCommand(
+          ["python3", "-c", leaderScript],
+          scratch,
+          { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          1_500,
+        ),
+      ).toThrow(/timed out/);
+
+      expect(existsSync(childPidFile)).toBe(true);
+      const childPid = Number.parseInt(readFileSync(childPidFile, "utf8").trim(), 10);
+      leakedChildPid = childPid;
+      expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+      expect(isProcessAlive(childPid)).toBe(false);
+    } finally {
+      forceKillIfAlive(leakedChildPid);
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("retires a surviving same-group child in finally even when the leader exits 0 first", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-pty-group-clean-"));
+    const childPidFile = join(scratch, "child.pid");
+    let leakedChildPid: number | undefined;
+    try {
+      const childScript =
+        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(60)";
+      const leaderScript = [
+        "import pathlib, subprocess, sys",
+        `child = subprocess.Popen([sys.executable, '-c', ${JSON.stringify(childScript)}], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)`,
+        "assert child.stdout is not None and child.stdout.readline() == b'READY\\n'",
+        `pathlib.Path(${JSON.stringify(childPidFile)}).write_text(str(child.pid))`,
+      ].join("\n");
+
+      const output = runNativePtyCommand(
+        ["python3", "-c", leaderScript],
+        scratch,
+        { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        5_000,
+      );
+      expect(output.exit).toBe(0);
+      expect(existsSync(childPidFile)).toBe(true);
+      const childPid = Number.parseInt(readFileSync(childPidFile, "utf8").trim(), 10);
+      leakedChildPid = childPid;
+      expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+      expect(isProcessAlive(childPid)).toBe(false);
+    } finally {
+      forceKillIfAlive(leakedChildPid);
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 });
 

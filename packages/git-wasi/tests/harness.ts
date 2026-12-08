@@ -721,21 +721,86 @@ timeout_s = int(sys.argv[4]) / 1000.0
 max_bytes = int(sys.argv[5])
 cmd = sys.argv[6:]
 
-def retire_group(pgid, proc):
+def group_alive(pgid):
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+def signal_group(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
     except ProcessLookupError:
         pass
-    try:
-        proc.wait(timeout=0.5)
+
+def reap_or_sleep(proc):
+    if proc.poll() is not None:
+        time.sleep(0.02)
         return
+    try:
+        proc.wait(timeout=0.05)
     except subprocess.TimeoutExpired:
         pass
+
+def retire_group(pgid, proc):
+    signal_group(pgid, signal.SIGTERM)
+    grace_deadline = time.monotonic() + 0.5
+    while group_alive(pgid) and time.monotonic() < grace_deadline:
+        reap_or_sleep(proc)
+    if group_alive(pgid):
+        signal_group(pgid, signal.SIGKILL)
+    if proc.poll() is None:
+        proc.wait()
+    kill_deadline = time.monotonic() + 2.0
+    while group_alive(pgid) and time.monotonic() < kill_deadline:
+        time.sleep(0.02)
+
+def close_fd(fd):
     try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+        os.close(fd)
+    except OSError:
         pass
-    proc.wait()
+
+def read_pty_once(master, wait_s):
+    ready, _, _ = select.select([master], [], [], wait_s)
+    if not ready:
+        return None
+    try:
+        return os.read(master, 65536)
+    except OSError:
+        return b""
+
+def drain_pty(master, deadline, chunks, total, limit):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return f"native PTY drain timed out after {int(timeout_s * 1000)}ms"
+        data = read_pty_once(master, min(0.05, remaining))
+        if not data:
+            return None
+        total += len(data)
+        if total > limit:
+            return f"native PTY output exceeded {limit} bytes"
+        chunks.append(data)
+
+def read_pty_until_exit(master, proc, deadline, chunks, limit):
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return f"native PTY step timed out after {int(timeout_s * 1000)}ms"
+        data = read_pty_once(master, min(0.2, remaining))
+        if data is None and proc.poll() is not None:
+            return drain_pty(master, deadline, chunks, total, limit)
+        if data is None:
+            continue
+        if data == b"":
+            return None
+        total += len(data)
+        if total > limit:
+            return f"native PTY output exceeded {limit} bytes"
+        chunks.append(data)
 
 master, slave = pty.openpty()
 attrs = termios.tcgetattr(slave)
@@ -755,49 +820,10 @@ os.close(slave)
 pgid = proc.pid
 
 chunks = []
-total = 0
 deadline = time.monotonic() + timeout_s
-failure = None
-
-def append_chunk(data):
-    global total, failure
-    total += len(data)
-    if total > max_bytes:
-        failure = f"native PTY output exceeded {max_bytes} bytes"
-        return False
-    chunks.append(data)
-    return True
 
 try:
-    while failure is None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            failure = f"native PTY step timed out after {int(timeout_s * 1000)}ms"
-            break
-        r, _, _ = select.select([master], [], [], min(0.2, remaining))
-        if r:
-            try:
-                data = os.read(master, 65536)
-            except OSError:
-                break
-            if not data or not append_chunk(data):
-                break
-        elif proc.poll() is not None:
-            try:
-                while failure is None:
-                    drain_left = deadline - time.monotonic()
-                    if drain_left <= 0:
-                        failure = f"native PTY drain timed out after {int(timeout_s * 1000)}ms"
-                        break
-                    r2, _, _ = select.select([master], [], [], min(0.05, drain_left))
-                    if not r2:
-                        break
-                    data = os.read(master, 65536)
-                    if not data or not append_chunk(data):
-                        break
-            except OSError:
-                pass
-            break
+    failure = read_pty_until_exit(master, proc, deadline, chunks, max_bytes)
     if failure is not None:
         retire_group(pgid, proc)
         sys.stderr.write(failure + "\\n")
@@ -808,11 +834,8 @@ except subprocess.TimeoutExpired:
     sys.stderr.write(f"native PTY wait timed out after {int(timeout_s * 1000)}ms\\n")
     sys.exit(1)
 finally:
-    try:
-        os.close(master)
-    except OSError:
-        pass
-    if proc.poll() is None:
+    close_fd(master)
+    if proc.poll() is None or group_alive(pgid):
         retire_group(pgid, proc)
 
 if rc < 0:
@@ -841,10 +864,11 @@ function assertNativeSpawnSucceeded(
   return run.status;
 }
 
-function runNativePtyStep(
-  args: readonly string[],
+export function runNativePtyCommand(
+  cmd: readonly string[],
   cwd: string,
   env: Record<string, string>,
+  timeoutMs: number = STEP_TIMEOUT_MS,
 ): RawStepOutput {
   const run = spawnSync(
     "python3",
@@ -854,19 +878,18 @@ function runNativePtyStep(
       String(PTY_COLS),
       String(PTY_ROWS),
       cwd,
-      String(STEP_TIMEOUT_MS),
+      String(timeoutMs),
       String(STDIO_LIMIT_BYTES),
-      nativeGitBinary,
-    ].concat(args),
+    ].concat(cmd),
     {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: STDIO_LIMIT_BYTES,
-      timeout: STEP_TIMEOUT_MS + OUTER_PTY_TIMEOUT_SLACK_MS,
+      timeout: timeoutMs + OUTER_PTY_TIMEOUT_SLACK_MS,
     },
   );
-  const exit = assertNativeSpawnSucceeded(run, `pty git ${args.join(" ")}`);
+  const exit = assertNativeSpawnSucceeded(run, `pty ${cmd.join(" ")}`);
   const helperStderr = Buffer.isBuffer(run.stderr) ? run.stderr : Buffer.alloc(0);
   if (helperStderr.length > 0) {
     throw new Error(`Native PTY helper failed: ${helperStderr.toString("utf8").trim()}`);
@@ -876,6 +899,14 @@ function runNativePtyStep(
     stdout: Buffer.isBuffer(run.stdout) ? run.stdout : Buffer.alloc(0),
     stderr: Buffer.alloc(0),
   };
+}
+
+function runNativePtyStep(
+  args: readonly string[],
+  cwd: string,
+  env: Record<string, string>,
+): RawStepOutput {
+  return runNativePtyCommand([nativeGitBinary].concat(args), cwd, env);
 }
 
 function mapNativeArg(arg: string, root: string, nativeBinDir: string): string {
