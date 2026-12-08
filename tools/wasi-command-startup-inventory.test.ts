@@ -26,6 +26,12 @@ test("startup inventory covers every workspace package and matches live sources"
   if (tarRoute?.status === "shared-crt") {
     assert.equal(tarRoute.linkedAdmission, "waffle-command-cwd.o");
   }
+  const gitWasiRoute = byId.get("git-wasi-upstream-c");
+  assert.equal(gitWasiRoute?.producer, "c-command");
+  assert.equal(gitWasiRoute?.status, "shared-crt");
+  if (gitWasiRoute?.status === "shared-crt") {
+    assert.equal(gitWasiRoute.linkedAdmission, "waffle-command-cwd.o");
+  }
   assert.equal(byId.get("coreutils-utilities-crate-rust")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-file-ops-rust")?.status, "shared-crt");
   assert.equal(byId.get("coreutils-ls-rust")?.status, "shared-crt");

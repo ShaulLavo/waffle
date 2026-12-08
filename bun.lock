@@ -125,6 +125,19 @@
         "@waffle-os/runtime": "*",
       },
     },
+    "packages/git-wasi": {
+      "name": "@waffle-os/git-wasi",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@types/bun": "^1.4.3",
+        "@types/node": "26.6.3",
+        "@waffle-os/runtime": "workspace:*",
+        "typescript": "7.0.2",
+      },
+      "peerDependencies": {
+        "@waffle-os/runtime": "*",
+      },
+    },
     "packages/grep": {
       "name": "@waffle-os/grep",
       "version": "0.0.0",
@@ -704,6 +717,8 @@
     "@waffle-os/gh": ["@waffle-os/gh@workspace:packages/gh"],
 
     "@waffle-os/git": ["@waffle-os/git@workspace:packages/git"],
+
+    "@waffle-os/git-wasi": ["@waffle-os/git-wasi@workspace:packages/git-wasi"],
 
     "@waffle-os/grep": ["@waffle-os/grep@workspace:packages/grep"],
 

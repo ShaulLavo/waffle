@@ -26,4 +26,10 @@ fchownat unknown flag: EINVAL
 setlogmask default: 1
 setlogmask current: 1
 syslog LOG_PERROR: posix-wiring: error 7: No such file or directory
+itimer constants: 0 1 2
+itimerval zero: 1
+alarm(0): 0
+SO_KEEPALIVE nonzero: 1
+hstrerror non-empty: 1
+gai_strerror non-empty: 1
 done

@@ -1,0 +1,292 @@
+diff --git c/libc-bottom-half/CMakeLists.txt i/libc-bottom-half/CMakeLists.txt
+index d766c91..606b1a3 100644
+--- c/libc-bottom-half/CMakeLists.txt
++++ i/libc-bottom-half/CMakeLists.txt
+@@ -196,8 +196,10 @@ if (WASI STREQUAL "p1")
+   list(APPEND bottom_half_sources
+     sources/__waffle_locks_default.c
+     sources/flock.c
++    sources/waffle_alarm.c
+     sources/waffle_chown.c
+     sources/waffle_group.c
++    sources/waffle_net_stubs.c
+   )
+ endif()
+ 
+diff --git c/libc-bottom-half/headers/public/__header_sys_socket.h i/libc-bottom-half/headers/public/__header_sys_socket.h
+index a7ee66e..f1d0a25 100644
+--- c/libc-bottom-half/headers/public/__header_sys_socket.h
++++ i/libc-bottom-half/headers/public/__header_sys_socket.h
+@@ -22,6 +22,9 @@
+ #define MSG_PEEK 0x0002
+ #define MSG_WAITALL 0x0100
+ #define MSG_TRUNC 0x0020
++#else
++#error "Unknown WASI version"
++#endif
+ 
+ #define SOL_IP 0
+ #define SOL_TCP 6
+@@ -47,10 +50,6 @@
+ #define SO_SNDTIMEO 21
+ #endif
+ 
+-#else
+-#error "Unknown WASI version"
+-#endif
+-
+ #define SOCK_DGRAM 5
+ #define SOCK_STREAM 6
+ 
+diff --git c/libc-bottom-half/sources/waffle_alarm.c i/libc-bottom-half/sources/waffle_alarm.c
+new file mode 100644
+index 0000000..fd950fa
+--- /dev/null
++++ i/libc-bottom-half/sources/waffle_alarm.c
+@@ -0,0 +1,11 @@
++// Waffle: POSIX alarm(3) stub.
++//
++// WASI Preview 1 has no interval timers, so no prior alarm is pending and
++// alarm() returns 0 (matching POSIX, where alarm has no error return).
++
++#include <unistd.h>
++
++unsigned alarm(unsigned seconds) {
++  (void)seconds;
++  return 0;
++}
+diff --git c/libc-bottom-half/sources/waffle_net_stubs.c i/libc-bottom-half/sources/waffle_net_stubs.c
+new file mode 100644
+index 0000000..910e798
+--- /dev/null
++++ i/libc-bottom-half/sources/waffle_net_stubs.c
+@@ -0,0 +1,110 @@
++// Waffle: POSIX socket creation and resolver declarations for WASI Preview 1.
++//
++// WASI Preview 1 exposes pre-bound sockets only (send/recv/shutdown/accept).
++// Client socket creation, option setting, and host/service lookup are declared
++// for portable callers and fail cleanly with ENOSYS / EAI_SYSTEM / NO_RECOVERY
++// until a guest socket ABI is wired.
++
++#define _GNU_SOURCE
++#include <errno.h>
++#include <netdb.h>
++#include <stddef.h>
++#include <sys/socket.h>
++
++_Thread_local int h_errno;
++
++static int unsupported(void) {
++  errno = ENOSYS;
++  return -1;
++}
++
++int socket(int domain, int type, int protocol) {
++  (void)domain;
++  (void)type;
++  (void)protocol;
++  return unsupported();
++}
++
++int connect(int fd, const struct sockaddr *addr, socklen_t len) {
++  (void)fd;
++  (void)addr;
++  (void)len;
++  return unsupported();
++}
++
++int bind(int fd, const struct sockaddr *addr, socklen_t len) {
++  (void)fd;
++  (void)addr;
++  (void)len;
++  return unsupported();
++}
++
++int listen(int fd, int backlog) {
++  (void)fd;
++  (void)backlog;
++  return unsupported();
++}
++
++int setsockopt(int fd, int level, int optname, const void *optval,
++               socklen_t optlen) {
++  (void)fd;
++  (void)level;
++  (void)optname;
++  (void)optval;
++  (void)optlen;
++  return unsupported();
++}
++
++int getaddrinfo(const char *restrict host, const char *restrict serv,
++                const struct addrinfo *restrict hint,
++                struct addrinfo **restrict res) {
++  (void)host;
++  (void)serv;
++  (void)hint;
++  if (res)
++    *res = NULL;
++  errno = ENOSYS;
++  return EAI_SYSTEM;
++}
++
++void freeaddrinfo(struct addrinfo *p) { (void)p; }
++
++int getnameinfo(const struct sockaddr *restrict sa, socklen_t salen,
++                char *restrict node, socklen_t nodelen, char *restrict serv,
++                socklen_t servlen, int flags) {
++  (void)sa;
++  (void)salen;
++  (void)node;
++  (void)nodelen;
++  (void)serv;
++  (void)servlen;
++  (void)flags;
++  errno = ENOSYS;
++  return EAI_SYSTEM;
++}
++
++struct hostent *gethostbyname(const char *name) {
++  (void)name;
++  h_errno = NO_RECOVERY;
++  return NULL;
++}
++
++struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type) {
++  (void)addr;
++  (void)len;
++  (void)type;
++  h_errno = NO_RECOVERY;
++  return NULL;
++}
++
++struct servent *getservbyname(const char *name, const char *prots) {
++  (void)name;
++  (void)prots;
++  return NULL;
++}
++
++struct servent *getservbyport(int port, const char *prots) {
++  (void)port;
++  (void)prots;
++  return NULL;
++}
+diff --git c/libc-top-half/CMakeLists.txt i/libc-top-half/CMakeLists.txt
+index 26543e2..6c690fb 100644
+--- c/libc-top-half/CMakeLists.txt
++++ i/libc-top-half/CMakeLists.txt
+@@ -147,12 +147,7 @@ list(REMOVE_ITEM globbed_headers
+   musl/include/wordexp.h
+ )
+ 
+-# Exclude `netdb.h` from all of the p1 targets.
+-if(WASI STREQUAL "p1")
+-  list(REMOVE_ITEM globbed_headers
+-    musl/include/netdb.h
+-  )
+-endif()
++# Waffle installs netdb.h on p1 alongside its resolver stubs.
+ 
+ foreach(header ${globbed_headers})
+   if(${header} MATCHES "^musl/include/")
+@@ -494,11 +489,10 @@ list(APPEND top_half_sources
+   musl/src/process/posix_spawn_file_actions_init.c
+ )
+ 
+-if (NOT (WASI STREQUAL "p1"))
+-  list(APPEND top_half_sources
+-    musl/src/network/gai_strerror.c
+-  )
+-endif()
++list(APPEND top_half_sources
++  musl/src/network/gai_strerror.c
++  musl/src/network/hstrerror.c
++)
+ 
+ if (TARGET_TRIPLE MATCHES "wasip1-threads")
+   # pthreads functions needed for actual thread support
+diff --git c/libc-top-half/musl/include/netdb.h i/libc-top-half/musl/include/netdb.h
+index 5cb5473..25dc127 100644
+--- c/libc-top-half/musl/include/netdb.h
++++ i/libc-top-half/musl/include/netdb.h
+@@ -125,7 +125,7 @@ __attribute__((const))
+ #if !defined(__wasip1__) && !defined(__wasip2__)
+ int *__h_errno_location(void);
+ #define h_errno (*__h_errno_location())
+-#elif !(defined __wasip1__)
++#else
+ extern _Thread_local int h_errno;
+ #define h_errno h_errno
+ #endif
+diff --git c/libc-top-half/musl/include/sys/socket.h i/libc-top-half/musl/include/sys/socket.h
+index cf26baa..f2b7d64 100644
+--- c/libc-top-half/musl/include/sys/socket.h
++++ i/libc-top-half/musl/include/sys/socket.h
+@@ -398,9 +398,7 @@ struct sockaddr_storage {
+ #include <__struct_sockaddr_storage.h>
+ #endif
+ 
+-#if (defined __wasilibc_unmodified_upstream) || !(defined __wasip1__)
+ int socket (int, int, int);
+-#endif
+ 
+ #ifdef __wasilibc_unmodified_upstream /* WASI has no socketpair */
+ int socketpair (int, int, int, int [2]);
+@@ -408,11 +406,9 @@ int socketpair (int, int, int, int [2]);
+ 
+ int shutdown (int, int);
+ 
+-#if (defined __wasilibc_unmodified_upstream) || !(defined __wasip1__)
+ int connect (int, const struct sockaddr *, socklen_t);
+ int bind (int, const struct sockaddr *, socklen_t);
+ int listen (int, int);
+-#endif
+ 
+ int accept (int, struct sockaddr *__restrict, socklen_t *__restrict);
+ int accept4(int, struct sockaddr *__restrict, socklen_t *__restrict, int);
+@@ -434,9 +430,7 @@ ssize_t recvmsg (int, struct msghdr *, int);
+ #endif
+ 
+ int getsockopt (int, int, int, void *__restrict, socklen_t *__restrict);
+-#if (defined __wasilibc_unmodified_upstream) || !(defined __wasip1__)
+ int setsockopt (int, int, int, const void *, socklen_t);
+-#endif
+ 
+ #ifdef __wasilibc_unmodified_upstream /* WASI has no sockatmark */
+ int sockatmark (int);
+diff --git c/libc-top-half/musl/include/sys/time.h i/libc-top-half/musl/include/sys/time.h
+index 0f73655..3c2e51e 100644
+--- c/libc-top-half/musl/include/sys/time.h
++++ i/libc-top-half/musl/include/sys/time.h
+@@ -10,7 +10,6 @@ extern "C" {
+ 
+ int gettimeofday (struct timeval *__restrict, void *__restrict);
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no getitimer */
+ #define ITIMER_REAL    0
+ #define ITIMER_VIRTUAL 1
+ #define ITIMER_PROF    2
+@@ -20,6 +19,7 @@ struct itimerval {
+ 	struct timeval it_value;
+ };
+ 
++#ifdef __wasilibc_unmodified_upstream /* WASI has no getitimer */
+ int getitimer (int, struct itimerval *);
+ int setitimer (int, const struct itimerval *__restrict, struct itimerval *__restrict);
+ #endif
+diff --git c/libc-top-half/musl/include/unistd.h i/libc-top-half/musl/include/unistd.h
+index 7e8cc47..2d2068f 100644
+--- c/libc-top-half/musl/include/unistd.h
++++ i/libc-top-half/musl/include/unistd.h
+@@ -122,9 +122,9 @@ int fchdir(int);
+ int chdir(const char *);
+ char *getcwd(char *, size_t);
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
++/* Declared for portable callers; WASI Preview 1 has no interval timers, so
++   alarm() returns 0. See waffle_alarm.c. */
+ unsigned alarm(unsigned);
+-#endif
+ unsigned sleep(unsigned);
+ #ifdef __wasilibc_unmodified_upstream /* WASI has no pause */
+ int pause(void);

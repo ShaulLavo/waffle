@@ -1,0 +1,44 @@
+{
+  "schema": "waffle-program-build-recipe/v1",
+  "status": "optional package implementation",
+  "sharedTools": "../../../tools/program-build-tools.ts",
+  "copiedHelpers": false,
+  "familyRecipe": {
+    "root": "monorepo root",
+    "waffle": "packages/waffle",
+    "targetDirectory": ".build/git-wasi",
+    "releaseDirectory": ".build/git-wasi/wasm32-wasip1/release"
+  },
+  "wasiSdk": "34.0",
+  "wasiLibc": "2e6fb9d8ee0c",
+  "maxMemoryBytes": 268435456,
+  "forkProfile": true,
+  "toolRecipe": "scripts/build-git-wasi.ts",
+  "generatedOutputs": [
+    "git.wasm",
+    "git-program.json",
+    "git.wasm.gz",
+    "git.wasm.br",
+    "git.sizes.json",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "upstream": {
+    "git": {
+      "version": "2.56.0",
+      "commit": "a018953688f1b10bddf91bff8747068f5f4746a4",
+      "repository": "https://github.com/git/git",
+      "archiveSha256": "26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3",
+      "licenseSha256": "5b2198d1645f767585e8a88ac0499b04472164c0d2da22e75ecf97ef443ab32e"
+    },
+    "zlib": {
+      "version": "1.4",
+      "repository": "https://github.com/madler/zlib",
+      "archiveSha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+      "licenseSha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+    }
+  },
+  "patches": [],
+  "nativeOracle": "The native executable is compiled from the same pinned Git 2.56.0 and zlib 1.4 source trees with matching local build knobs.",
+  "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest with commandCwd=shared and forkProfile=required, strips names, and stages derivation and compression receipts.",
+  "optimizationPolicy": "waffle-program-size-v2"
+}

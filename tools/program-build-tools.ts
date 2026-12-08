@@ -112,6 +112,7 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/tty.patch",
   "patches/wasi-libc/posix-spawn-exec.patch",
   "patches/wasi-libc/fork-profile.patch",
+  "patches/wasi-libc/posix-net-timers.patch",
 ] as const;
 
 /**

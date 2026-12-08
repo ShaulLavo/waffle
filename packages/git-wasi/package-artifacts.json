@@ -1,0 +1,11 @@
+{
+  "files": [
+    "dist/git.wasm",
+    "dist/git-program.json",
+    "dist/git.wasm.gz",
+    "dist/git.wasm.br",
+    "dist/git.sizes.json",
+    "dist/git.source.json",
+    "dist/THIRD_PARTY_NOTICES.txt"
+  ]
+}

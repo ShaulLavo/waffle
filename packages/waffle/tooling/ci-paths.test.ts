@@ -634,6 +634,8 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-rust.rs")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/libc-sjlj.c")).toBe(true);
   expect(selected("libc", "packages/waffle/patches/wasi-libc/fork-profile.patch")).toBe(true);
+  expect(selected("libc", "packages/waffle/patches/wasi-libc/posix-net-timers.patch")).toBe(true);
+  expect(selected("programs", "packages/git-wasi/scripts/build-git-wasi.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc.test.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc-tooling.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fork-libc-browser-runner.ts")).toBe(true);
