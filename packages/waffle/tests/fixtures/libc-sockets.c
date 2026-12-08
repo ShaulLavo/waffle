@@ -210,7 +210,18 @@ static void test_tcp_ipv4(void) {
   CHECK(cli >= 0);
   CHECK(connect(cli, (struct sockaddr *)&bound, sizeof(bound)) == 0);
 
+  // Out-of-bounds addr or addrlen in accept4() must fail with EFAULT BEFORE
+  // dequeuing the pending peer so the next valid accept4() accepts that peer.
+  socklen_t oob_len = sizeof(struct sockaddr_storage);
+  errno = 0;
+  CHECK(accept4(srv, (struct sockaddr *)(uintptr_t)0xfffffff0u, &oob_len, 0) == -1 &&
+        errno == EFAULT);
   struct sockaddr_storage peer_st;
+  errno = 0;
+  CHECK(accept4(srv, (struct sockaddr *)&peer_st,
+                (socklen_t *)(uintptr_t)0xfffffff0u, 0) == -1 &&
+        errno == EFAULT);
+
   socklen_t plen = sizeof(peer_st);
   int acc = accept4(srv, (struct sockaddr *)&peer_st, &plen,
                     SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -359,8 +370,17 @@ static void test_unix_pathname_and_abstract(void) {
 }
 
 static void test_socketpair_and_msg_io(void) {
+  // Out-of-bounds sv in socketpair() must fail with EFAULT without leaking fds.
+  int probe_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(probe_fd >= 0);
+  CHECK(close(probe_fd) == 0);
+  errno = 0;
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, (int *)(uintptr_t)0xfffffff0u) == -1 &&
+        errno == EFAULT);
+
   int sv[2] = {-1, -1};
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  CHECK(sv[0] == probe_fd);
 
   // Multi-iov sendmsg + multi-iov recvmsg (MSG_PEEK then consume).
   char p1[] = "hel";
@@ -422,6 +442,27 @@ static void test_socketpair_and_msg_io(void) {
   CHECK(recvmsg(sv[1], &rmsg, 0) == 11);
   CHECK(rmsg.msg_namelen == 17);
   CHECK(memcmp(r1, "hello", 5) == 0 && memcmp(r2, "-world", 6) == 0);
+
+  // Self-overlapping recvmsg(): first iovec overwrites the iovec array with 0x00,
+  // zeroing riov[1].iov_len mid-scatter. Snapshotted iovecs must still copy into tail.
+  uint8_t ov_payload[24];
+  memset(ov_payload, 0, 16);
+  memcpy(ov_payload + 16, "TAILBYTE", 8);
+  CHECK(send(sv[0], ov_payload, sizeof(ov_payload), 0) == (ssize_t)sizeof(ov_payload));
+  _Alignas(struct iovec) uint8_t ov_buf[16];
+  char ov_tail[8] = {0};
+  struct iovec *ov_iov = (struct iovec *)ov_buf;
+  ov_iov[0].iov_base = ov_buf;
+  ov_iov[0].iov_len = 16;
+  ov_iov[1].iov_base = ov_tail;
+  ov_iov[1].iov_len = 8;
+  struct msghdr ov_msg;
+  memset(&ov_msg, 0, sizeof(ov_msg));
+  ov_msg.msg_iov = ov_iov;
+  ov_msg.msg_iovlen = 2;
+  CHECK(recvmsg(sv[1], &ov_msg, MSG_WAITALL) == 24);
+  CHECK(ov_iov[1].iov_len == 0);
+  CHECK(memcmp(ov_tail, "TAILBYTE", 8) == 0);
 
   // Ancillary control data must be rejected with EOPNOTSUPP.
   char ctrl[16] = {0};

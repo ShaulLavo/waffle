@@ -324,7 +324,7 @@ new file mode 100644
 index 0000000..bd2cc51
 --- /dev/null
 +++ b/libc-bottom-half/sources/waffle-sockets.c
-@@ -0,0 +1,755 @@
+@@ -0,0 +1,798 @@
 +// Waffle's opt-in POSIX sockets layer over the runtime_net host imports.
 +// Compiled with -ffunction-sections so linking waffle-sockets.o with
 +// -Wl,--gc-sections emits only the runtime_net imports actually used.
@@ -480,6 +480,16 @@ index 0000000..bd2cc51
 +    __waffle_signal_dispatch();
 +}
 +
++static int valid_user_span(const void *ptr, size_t len) {
++  if (len == 0)
++    return 1;
++  if (ptr == NULL)
++    return 0;
++  uint64_t mem_bytes = (uint64_t)__builtin_wasm_memory_size(0) * 65536ull;
++  uint64_t addr = (uint64_t)(uintptr_t)ptr;
++  return addr <= mem_bytes && (uint64_t)len <= mem_bytes - addr;
++}
++
 +static int translate_socket_type(int type, uint32_t *out_wire) {
 +  uint32_t u = (uint32_t)type;
 +  uint32_t flags = u & (uint32_t)(SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -533,6 +543,8 @@ index 0000000..bd2cc51
 +    return EFAULT;
 +  if (addrlen < (socklen_t)sizeof(sa_family_t))
 +    return EINVAL;
++  if (!valid_user_span(addr, addrlen))
++    return EFAULT;
 +  const uint8_t *raw = (const uint8_t *)addr;
 +  sa_family_t family = 0;
 +  memcpy(&family, raw, sizeof(family));
@@ -668,7 +680,7 @@ index 0000000..bd2cc51
 +}
 +
 +int socketpair(int domain, int type, int protocol, int sv[2]) {
-+  if (sv == NULL)
++  if (!valid_user_span(sv, 2u * sizeof(int)))
 +    return fail(EFAULT);
 +  uint32_t wire_type = 0;
 +  int err = translate_socket_type(type, &wire_type);
@@ -721,8 +733,12 @@ index 0000000..bd2cc51
 +            int flags) {
 +  if (fd < 0)
 +    return fail(EBADF);
-+  if (addr != NULL && addrlen == NULL)
-+    return fail(EFAULT);
++  if (addr != NULL) {
++    if (!valid_user_span(addrlen, sizeof(*addrlen)))
++      return fail(EFAULT);
++    if (!valid_user_span(addr, *addrlen))
++      return fail(EFAULT);
++  }
 +  if (((uint32_t)flags & ~(uint32_t)(SOCK_NONBLOCK | SOCK_CLOEXEC)) != 0)
 +    return fail(EINVAL);
 +  uint8_t wire[WIRE_ADDR_BUF_LEN];
@@ -754,7 +770,9 @@ index 0000000..bd2cc51
 +                socklen_t *restrict addrlen) {
 +  if (fd < 0)
 +    return fail(EBADF);
-+  if (addr == NULL || addrlen == NULL)
++  if (addr == NULL || !valid_user_span(addrlen, sizeof(*addrlen)))
++    return fail(EFAULT);
++  if (!valid_user_span(addr, *addrlen))
 +    return fail(EFAULT);
 +  uint8_t wire[WIRE_ADDR_BUF_LEN];
 +  uint32_t wire_len = sizeof(wire);
@@ -770,7 +788,9 @@ index 0000000..bd2cc51
 +                socklen_t *restrict addrlen) {
 +  if (fd < 0)
 +    return fail(EBADF);
-+  if (addr == NULL || addrlen == NULL)
++  if (addr == NULL || !valid_user_span(addrlen, sizeof(*addrlen)))
++    return fail(EFAULT);
++  if (!valid_user_span(addr, *addrlen))
 +    return fail(EFAULT);
 +  uint8_t wire[WIRE_ADDR_BUF_LEN];
 +  uint32_t wire_len = sizeof(wire);
@@ -786,9 +806,9 @@ index 0000000..bd2cc51
 +               socklen_t *restrict option_len) {
 +  if (fd < 0)
 +    return fail(EBADF);
-+  if (option_len == NULL)
++  if (!valid_user_span(option_len, sizeof(*option_len)))
 +    return fail(EFAULT);
-+  if (*option_len > 0 && option_value == NULL)
++  if (!valid_user_span(option_value, *option_len))
 +    return fail(EFAULT);
 +  int32_t wire_level = 0;
 +  int32_t wire_opt = 0;
@@ -826,7 +846,7 @@ index 0000000..bd2cc51
 +               socklen_t option_len) {
 +  if (fd < 0)
 +    return fail(EBADF);
-+  if (option_len > 0 && option_value == NULL)
++  if (!valid_user_span(option_value, option_len))
 +    return fail(EFAULT);
 +  int32_t wire_level = 0;
 +  int32_t wire_opt = 0;
@@ -907,8 +927,12 @@ index 0000000..bd2cc51
 +ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags,
 +                 struct sockaddr *restrict src_addr,
 +                 socklen_t *restrict addrlen) {
-+  if (src_addr != NULL && addrlen == NULL)
-+    return fail_ssize(EFAULT);
++  if (src_addr != NULL) {
++    if (!valid_user_span(addrlen, sizeof(*addrlen)))
++      return fail_ssize(EFAULT);
++    if (!valid_user_span(src_addr, *addrlen))
++      return fail_ssize(EFAULT);
++  }
 +  size_t clamped = len > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len;
 +  ssize_t n = recv_impl(fd, buf, clamped, flags, 0);
 +  int saved = errno;
@@ -934,18 +958,20 @@ index 0000000..bd2cc51
 +                             size_t *out_total) {
 +  size_t total = 0;
 +  for (int i = 0; i < iovlen; i++) {
-+    if (iov[i].iov_len > 0 && iov[i].iov_base == NULL)
-+      return EFAULT;
 +    if (iov[i].iov_len > (size_t)SSIZE_MAX - total)
 +      return EINVAL;
 +    total += iov[i].iov_len;
++  }
++  for (int i = 0; i < iovlen; i++) {
++    if (!valid_user_span(iov[i].iov_base, iov[i].iov_len))
++      return EFAULT;
 +  }
 +  *out_total = total;
 +  return 0;
 +}
 +
 +ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
-+  if (msg == NULL)
++  if (!valid_user_span(msg, sizeof(*msg)))
 +    return fail_ssize(EFAULT);
 +  if (msg->msg_controllen > 0)
 +    return fail_ssize(EOPNOTSUPP);
@@ -955,7 +981,8 @@ index 0000000..bd2cc51
 +    return fail_ssize(EMSGSIZE);
 +  if (msg->msg_iovlen == 0)
 +    return send(fd, "", 0, flags);
-+  if (msg->msg_iov == NULL)
++  if (!valid_user_span(msg->msg_iov,
++                       (size_t)msg->msg_iovlen * sizeof(struct iovec)))
 +    return fail_ssize(EFAULT);
 +  size_t total = 0;
 +  int err = compute_iov_total(msg->msg_iov, msg->msg_iovlen, &total);
@@ -995,7 +1022,7 @@ index 0000000..bd2cc51
 +}
 +
 +ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
-+  if (msg == NULL)
++  if (!valid_user_span(msg, sizeof(*msg)))
 +    return fail_ssize(EFAULT);
 +  if (msg->msg_controllen > 0)
 +    return fail_ssize(EOPNOTSUPP);
@@ -1010,7 +1037,8 @@ index 0000000..bd2cc51
 +      msg->msg_flags = 0;
 +    return n;
 +  }
-+  if (msg->msg_iov == NULL)
++  if (!valid_user_span(msg->msg_iov,
++                       (size_t)msg->msg_iovlen * sizeof(struct iovec)))
 +    return fail_ssize(EFAULT);
 +  size_t total = 0;
 +  int err = compute_iov_total(msg->msg_iov, msg->msg_iovlen, &total);
@@ -1039,19 +1067,30 @@ index 0000000..bd2cc51
 +    }
 +    return n;
 +  }
++  struct iovec iov_stack[16];
++  int iovlen = msg->msg_iovlen;
++  struct iovec *iov_snap =
++      iovlen <= 16 ? iov_stack
++                   : malloc((size_t)iovlen * sizeof(struct iovec));
++  if (iov_snap == NULL)
++    return fail_ssize(ENOMEM);
++  memcpy(iov_snap, msg->msg_iov, (size_t)iovlen * sizeof(struct iovec));
 +  uint8_t stack_buf[MSG_STACK_BUF_LEN];
 +  uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : malloc(total);
-+  if (buf == NULL)
++  if (buf == NULL) {
++    if (iov_snap != iov_stack)
++      free(iov_snap);
 +    return fail_ssize(ENOMEM);
++  }
 +  ssize_t n = recv_impl(fd, buf, total, flags, 0);
 +  int saved = errno;
 +  if (n > 0) {
 +    size_t rem = (size_t)n;
 +    size_t offset = 0;
-+    for (int i = 0; i < msg->msg_iovlen && rem > 0; i++) {
-+      size_t take = msg->msg_iov[i].iov_len < rem ? msg->msg_iov[i].iov_len : rem;
++    for (int i = 0; i < iovlen && rem > 0; i++) {
++      size_t take = iov_snap[i].iov_len < rem ? iov_snap[i].iov_len : rem;
 +      if (take > 0) {
-+        memcpy(msg->msg_iov[i].iov_base, buf + offset, take);
++        memcpy(iov_snap[i].iov_base, buf + offset, take);
 +        offset += take;
 +        rem -= take;
 +      }
@@ -1059,6 +1098,10 @@ index 0000000..bd2cc51
 +  }
 +  if (buf != stack_buf) {
 +    free(buf);
++    errno = saved;
++  }
++  if (iov_snap != iov_stack) {
++    free(iov_snap);
 +    errno = saved;
 +  }
 +  if (n < 0) {

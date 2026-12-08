@@ -6,6 +6,11 @@ interface GatedWorkerRequest extends RuntimeWorkerRequest {
   readonly signalGate?: SharedArrayBuffer;
 }
 
+interface HeldPost {
+  readonly port: MessagePort;
+  readonly args: unknown[];
+}
+
 const GATE_WAIT = 0;
 
 const origPost = MessagePort.prototype.postMessage;
@@ -13,21 +18,33 @@ let activePort: MessagePort | undefined;
 let activeWords: Int32Array | undefined;
 let activeGate: Int32Array | undefined;
 let lastRecvCallId = 0;
+let heldFrame2: HeldPost | undefined;
 
-function gateSecondRecvFrame(port: MessagePort, message: unknown): void {
-  if (activePort !== port || !activeWords || !activeGate) return;
-  if (typeof message !== "object" || message === null) return;
-  if ((message as { type?: unknown }).type !== "request") return;
-  if (Atomics.load(activeWords, NET_WORD_OP) !== NetOp.RECV) return;
+function shouldHoldFrame2(port: MessagePort, message: unknown): boolean {
+  if (activePort !== port || !activeWords || !activeGate) return false;
+  if (typeof message !== "object" || message === null) return false;
+  if ((message as { type?: unknown }).type !== "request") return false;
+  if (Atomics.load(activeWords, NET_WORD_OP) !== NetOp.RECV) return false;
   const callId = Atomics.load(activeWords, NET_WORD_ARG2);
-  if (callId !== 0 && callId === lastRecvCallId) {
-    // Pause Frame 2 of a multi-frame recv until the test finishes publishing SIGUSR1.
-    while (Atomics.load(activeGate, 0) === GATE_WAIT) {
-      Atomics.wait(activeGate, 0, GATE_WAIT);
-    }
-    Atomics.store(activeGate, 0, GATE_WAIT);
-  }
+  const isSecondFrame = callId !== 0 && callId === lastRecvCallId;
   lastRecvCallId = callId;
+  if (!isSecondFrame) return false;
+  // Wait for SIGUSR1 publication, then hold the request until waitReply() posts its real cancel
+  // so NET_WORD_CANCEL === 1 is guaranteed visible before the router ever sees Frame 2.
+  while (Atomics.load(activeGate, 0) === GATE_WAIT) {
+    Atomics.wait(activeGate, 0, GATE_WAIT);
+  }
+  Atomics.store(activeGate, 0, GATE_WAIT);
+  return true;
+}
+
+function flushHeldOnCancel(port: MessagePort, message: unknown): void {
+  if (!heldFrame2 || activePort !== port) return;
+  if (typeof message !== "object" || message === null) return;
+  if ((message as { type?: unknown }).type !== "cancel") return;
+  const held = heldFrame2;
+  heldFrame2 = undefined;
+  Reflect.apply(origPost, held.port, held.args);
 }
 
 MessagePort.prototype.postMessage = function postMessage(
@@ -35,8 +52,13 @@ MessagePort.prototype.postMessage = function postMessage(
   message: unknown,
   ...rest: unknown[]
 ): void {
-  gateSecondRecvFrame(this, message);
-  Reflect.apply(origPost, this, [message].concat(rest));
+  const args = [message].concat(rest);
+  if (shouldHoldFrame2(this, message)) {
+    heldFrame2 = { port: this, args };
+    return;
+  }
+  flushHeldOnCancel(this, message);
+  Reflect.apply(origPost, this, args);
 };
 
 const context = globalThis as unknown as {
