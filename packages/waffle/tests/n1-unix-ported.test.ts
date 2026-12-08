@@ -24,6 +24,7 @@ import {
   EPIPE,
   SUCCESS,
 } from "../core/control/errno.js";
+import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_SOCK_SHUTDOWN } from "../core/rights.js";
 import { readSharedSlot } from "../vfs/kernel/index.js";
 import {
@@ -37,7 +38,6 @@ const dec = new TextDecoder();
 
 const WASI_EVENTTYPE_FD_READ = 1 as const;
 const WASI_POLL_FD_USERDATA = 1;
-const WASI_FDFLAG_NONBLOCK = 0x04;
 
 interface PollOneoffReply {
   readonly errno: number;
@@ -879,7 +879,7 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
           await p1.call<{ errno: number }>({
             op: "wasiFdstatSetFlags",
             fd: srv.fd,
-            fdflags: WASI_FDFLAG_NONBLOCK,
+            fdflags: FDFLAG_NONBLOCK,
           })
         ).errno,
       ).toBe(SUCCESS);
