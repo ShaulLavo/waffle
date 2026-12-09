@@ -50,6 +50,11 @@ export const SLOT_ENDPOINT = 3;
 /** Word offset of the non-zero monotonic slot grant incarnation (`0` = empty/closed). */
 export const SLOT_INCARNATION = 4;
 
+/** The value of every slot word except the generation while the slot is empty or closed. */
+const SLOT_WORD_EMPTY = 0;
+/** A pin word holding no `slotDescId`. */
+const PIN_WORD_EMPTY = 0;
+
 const SLOT_KIND_MASK = 0xf;
 const SLOT_ACCESS_MASK = 0x00ffff00;
 
@@ -219,16 +224,16 @@ export class SharedSlotTableWriter {
     const base = fd * SLOT_WORDS;
     const g = atomicsLoad(this.cells, base + SLOT_GEN);
     atomicsStore(this.cells, base + SLOT_GEN, (g + 1) | 0);
-    atomicsStore(this.cells, base + SLOT_DESC_ID, 0);
-    atomicsStore(this.cells, base + SLOT_FLAGS, 0);
-    atomicsStore(this.cells, base + SLOT_ENDPOINT, 0);
-    atomicsStore(this.cells, base + SLOT_INCARNATION, 0);
+    atomicsStore(this.cells, base + SLOT_DESC_ID, SLOT_WORD_EMPTY);
+    atomicsStore(this.cells, base + SLOT_FLAGS, SLOT_WORD_EMPTY);
+    atomicsStore(this.cells, base + SLOT_ENDPOINT, SLOT_WORD_EMPTY);
+    atomicsStore(this.cells, base + SLOT_INCARNATION, SLOT_WORD_EMPTY);
     atomicsStore(this.cells, base + SLOT_GEN, (g + 2) | 0);
   }
 
   clearAll(): void {
     for (let fd = 0; fd < this.capacity; fd++) {
-      if (atomicsLoad(this.cells, fd * SLOT_WORDS + SLOT_DESC_ID) === 0) continue;
+      if (atomicsLoad(this.cells, fd * SLOT_WORDS + SLOT_DESC_ID) === SLOT_WORD_EMPTY) continue;
       this.clearSlot(fd);
     }
   }
@@ -343,14 +348,14 @@ export function pinSharedSlot(
     ) {
       return snapshot;
     }
-    atomicsStore(pinWords, pinIndex, 0);
+    atomicsStore(pinWords, pinIndex, PIN_WORD_EMPTY);
   }
   return undefined;
 }
 
 /** Release a direct-plane hazard-pointer pin published by `pinSharedSlot`. */
 export function unpinSharedSlot(pinWords: Int32Array, pinIndex: number): void {
-  atomicsStore(pinWords, pinIndex, 0);
+  atomicsStore(pinWords, pinIndex, PIN_WORD_EMPTY);
 }
 
 interface LanePinBinding {
@@ -403,7 +408,7 @@ export class PinWordRegistry {
     const len = typedArrayLength(table);
     let clearedAny = false;
     for (let i = 0; i < len; i++) {
-      if (atomicsExchange(table, i, 0) !== 0) clearedAny = true;
+      if (atomicsExchange(table, i, PIN_WORD_EMPTY) !== PIN_WORD_EMPTY) clearedAny = true;
     }
     if (clearedAny || this.waiters.size > 0) this.notifyReleased();
   }
@@ -433,8 +438,8 @@ export class PinWordRegistry {
       if (!active || this.lanes.get(laneId) !== binding) return;
       active = false;
       this.lanes.delete(laneId);
-      const prev = atomicsExchange(pinWords, pinIndex, 0);
-      if (prev !== 0) {
+      const prev = atomicsExchange(pinWords, pinIndex, PIN_WORD_EMPTY);
+      if (prev !== PIN_WORD_EMPTY) {
         this.notifyReleased(prev);
         return;
       }
@@ -465,8 +470,8 @@ export class PinWordRegistry {
     }
     if (candidates.length === 0) return;
     const probe = this.allocateProbeSentinel();
-    const initial = atomicsCompareExchange(pinWords, pinIndex, 0, probe);
-    if (initial !== 0) {
+    const initial = atomicsCompareExchange(pinWords, pinIndex, PIN_WORD_EMPTY, probe);
+    if (initial !== PIN_WORD_EMPTY) {
       throw new NativeRangeError(`Pin word at byte offset ${byteOffset} is already active`);
     }
     let aliased = false;
@@ -476,7 +481,7 @@ export class PinWordRegistry {
         break;
       }
     }
-    const restored = atomicsCompareExchange(pinWords, pinIndex, probe, 0);
+    const restored = atomicsCompareExchange(pinWords, pinIndex, probe, PIN_WORD_EMPTY);
     if (aliased || restored !== probe) {
       throw new NativeRangeError(`Pin word at byte offset ${byteOffset} aliases a registered lane`);
     }

@@ -25,6 +25,8 @@ const RENAME = 2;
 const OVERFLOW = 3;
 const NULL_NAME = 0xffffffff;
 const LAST_ID = 0xffffffff;
+/** The root's watch cells: the word that moves on every committed record and revocation. */
+const WATCH_COMMIT_WORD = 3;
 
 /** What a guest's network wait needs to know about its filesystem watches. */
 export interface GuestWatchReadiness {
@@ -142,7 +144,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
       this.#activeCount > 0 &&
       (mapSize(this.#buffered) > 0 ||
         mapSize(this.#errored) > 0 ||
-        !this.#allObserved(atomicsLoad(this.#fs.cells, 3)))
+        !this.#allObserved(atomicsLoad(this.#fs.cells, WATCH_COMMIT_WORD)))
     );
   }
 
@@ -154,7 +156,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
       mapSize(this.#buffered) > 0 ||
       mapSize(this.#errored) > 0 ||
       mapSize(this.#ended) > 0 ||
-      (this.#activeCount > 0 && !this.#allObserved(atomicsLoad(this.#fs.cells, 3)))
+      (this.#activeCount > 0 && !this.#allObserved(atomicsLoad(this.#fs.cells, WATCH_COMMIT_WORD)))
     );
   }
 
@@ -192,7 +194,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
   /** Throws FilesystemError from the service. */
   open(handle: FileHandle, recursive: boolean): number {
     if (this.#nextId > LAST_ID) throw new FilesystemError(EAGAIN, "watch ids exhausted");
-    const observed = atomicsLoad(this.#fs.cells, 3);
+    const observed = atomicsLoad(this.#fs.cells, WATCH_COMMIT_WORD);
     const service = this.#fs.open(handle, recursive, this.#group);
     if (this.#group === 0) this.#group = service;
     const id = this.#nextId++;
@@ -344,7 +346,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
 
   /** Drain ready watches in one service RPC. Returns true if drain is unsupported. */
   #drainService(): boolean {
-    const generation = atomicsLoad(this.#fs.cells, 3);
+    const generation = atomicsLoad(this.#fs.cells, WATCH_COMMIT_WORD);
     if (!this.#drainMore && this.#allObserved(generation)) return false;
     const previous = this.#tableObserved;
     this.#tableObserved = generation;
@@ -384,7 +386,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
       if (this.#fs.remote) this.#revocationNotified = true;
       return failure(ECANCELED);
     }
-    const generation = atomicsLoad(this.#fs.cells, 3);
+    const generation = atomicsLoad(this.#fs.cells, WATCH_COMMIT_WORD);
     if (
       !force &&
       !this.#fs.remote &&

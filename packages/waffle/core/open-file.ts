@@ -38,6 +38,17 @@ interface SharedOfdCells {
 const OFD_FLAG_LOCKED = 1;
 const OFD_FLAG_ORIGIN_CLOSED = 2;
 
+/** Int32 word indexes of one shared open-file-description cell buffer. */
+const OfdCell = {
+  /** In-flight lock operations. */
+  IN_FLIGHT: 6,
+  /** `OFD_FLAG_*` bits. */
+  FLAGS: 7,
+} as const;
+const OFD_IN_FLIGHT_NONE = 0;
+const OFD_ID_PAIR_UNSET = 0n;
+const OFD_ID_PAIR_INDEX = 0;
+
 const sharedOfds = new WeakMapConstructor<LockableResource, SharedOfdCells>();
 const localOfds = new WeakMapConstructor<LockableResource, LocalOfd>();
 let nextLocalOfdSeq = 1;
@@ -74,20 +85,20 @@ function initOfdCells(
   const local = getLocalOfd(resource);
   const originOwner = local ? local.originOwner || identity.owner : identity.owner;
   const originSeq = local ? local.originSeq : nextLocalOfdSeq++;
-  atomicsStore(idPair, 0, packOfdPair(originOwner, originSeq));
-  atomicsStore(cells, 6, 0);
-  if (local?.locked) atomicsStore(cells, 7, OFD_FLAG_LOCKED);
+  atomicsStore(idPair, OFD_ID_PAIR_INDEX, packOfdPair(originOwner, originSeq));
+  atomicsStore(cells, OfdCell.IN_FLIGHT, OFD_IN_FLIGHT_NONE);
+  if (local?.locked) atomicsStore(cells, OfdCell.FLAGS, OFD_FLAG_LOCKED);
   return { cells, idPair };
 }
 
 function sharedOfdId(shared: SharedOfdCells, sessionOwner: number): string {
-  const existing = unpackOfdPair(atomicsLoad(shared.idPair, 0));
+  const existing = unpackOfdPair(atomicsLoad(shared.idPair, OFD_ID_PAIR_INDEX));
   if (existing) return formatOfdId(existing.owner, existing.seq);
   const owner = sessionOwner || shared.identity.owner;
   const seq = nextLocalOfdSeq++;
   const packed = packOfdPair(owner, seq);
-  const prev = atomicsCompareExchange(shared.idPair, 0, 0n, packed);
-  const winner = unpackOfdPair(prev === 0n ? packed : prev)!;
+  const prev = atomicsCompareExchange(shared.idPair, OFD_ID_PAIR_INDEX, OFD_ID_PAIR_UNSET, packed);
+  const winner = unpackOfdPair(prev === OFD_ID_PAIR_UNSET ? packed : prev)!;
   return formatOfdId(winner.owner, winner.seq);
 }
 
@@ -113,7 +124,7 @@ export function markResourceOfdLocked(resource: LockableResource, sessionOwner =
   const id = resourceOfdId(resource, sessionOwner);
   const shared = getSharedOfd(resource);
   if (shared) {
-    atomicsOr(shared.cells, 7, OFD_FLAG_LOCKED);
+    atomicsOr(shared.cells, OfdCell.FLAGS, OFD_FLAG_LOCKED);
     return id;
   }
   const local = getLocalOfd(resource);
@@ -123,7 +134,7 @@ export function markResourceOfdLocked(resource: LockableResource, sessionOwner =
 
 function markOriginOfdClosed(resource: LockableResource): void {
   const shared = getSharedOfd(resource);
-  if (shared) atomicsOr(shared.cells, 7, OFD_FLAG_ORIGIN_CLOSED);
+  if (shared) atomicsOr(shared.cells, OfdCell.FLAGS, OFD_FLAG_ORIGIN_CLOSED);
 }
 
 function resourceOfdLockState(
@@ -131,13 +142,13 @@ function resourceOfdLockState(
 ): { readonly id: string; readonly shared: boolean; readonly inFlight: boolean } | undefined {
   const shared = getSharedOfd(resource);
   if (shared) {
-    if ((atomicsLoad(shared.cells, 7) & OFD_FLAG_LOCKED) === 0) return undefined;
-    const pair = unpackOfdPair(atomicsLoad(shared.idPair, 0));
+    if ((atomicsLoad(shared.cells, OfdCell.FLAGS) & OFD_FLAG_LOCKED) === 0) return undefined;
+    const pair = unpackOfdPair(atomicsLoad(shared.idPair, OFD_ID_PAIR_INDEX));
     if (!pair) return undefined;
     return {
       id: formatOfdId(pair.owner, pair.seq),
       shared: true,
-      inFlight: atomicsLoad(shared.cells, 6) > 0,
+      inFlight: atomicsLoad(shared.cells, OfdCell.IN_FLIGHT) > OFD_IN_FLIGHT_NONE,
     };
   }
   const local = getLocalOfd(resource);
