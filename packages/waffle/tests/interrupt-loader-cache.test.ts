@@ -1,10 +1,14 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { InterruptModuleCache } from "../interrupt/loader.js";
 import { emptyWasm, tickWasm } from "./interrupt-admitted-fixture.js";
 import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { Signal, type SpawnRequest } from "../proc/types.js";
+
+// A test abandoned at its timeout never reaches its `finally`; restore every spy here so a
+// held `WebAssembly.compile` stub cannot leak into the next test.
+afterEach(() => mock.restore());
 
 const source = (id: number) => new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 3, 1, 120, id]);
 

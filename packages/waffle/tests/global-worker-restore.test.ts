@@ -24,9 +24,20 @@ class FakeWorkerB {}
 class FakeWorkerC {}
 
 /**
- * Runs one Bun test file in a child. Bun prints `(pass)` lines only outside agent shells
- * (`CLAUDECODE`, `AI_AGENT` and similar hide them), so callers identify the passing test by
- * the pass/fail counts and the absence of its `(fail)` line, never by a `(pass)` line.
+ * The child's environment with forced color removed. Under `FORCE_COLOR` Bun prints `✗`
+ * instead of `(fail)` even into a pipe, and `NO_COLOR` alone does not override it.
+ */
+function plainOutputEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env, NO_COLOR: "1" };
+  delete env.FORCE_COLOR;
+  return env;
+}
+
+/**
+ * Runs one Bun test file in a child with plain output. Bun prints `(pass)` lines only outside
+ * agent shells (`CLAUDECODE`, `AI_AGENT` and similar hide them), so callers identify the
+ * passing test by the pass/fail counts and the absence of its `(fail)` line, never by a
+ * `(pass)` line.
  */
 async function runTempBunTest(source: string): Promise<{
   readonly exitCode: number;
@@ -37,6 +48,7 @@ async function runTempBunTest(source: string): Promise<{
   const file = join(dir, "case.test.ts");
   await writeFile(file, source, "utf8");
   const child = Bun.spawn([process.execPath, "test", file], {
+    env: plainOutputEnv(),
     stdout: "pipe",
     stderr: "pipe",
     timeout: CHILD_LIMIT_MS,
