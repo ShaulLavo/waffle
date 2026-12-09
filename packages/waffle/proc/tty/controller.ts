@@ -34,7 +34,7 @@ import {
   TtyTableWriter,
   WINSIZE_BYTES,
   type Termios,
-  type TtyRole,
+  TtyRole,
 } from "./table.js";
 
 export interface TtyCaller {
@@ -221,7 +221,7 @@ function encodeU32(value: number): Uint8Array {
 }
 
 function encodeEndpointRoleWord(info: TtyEndpointDescriptor): number {
-  if (info.role === "master") return 0;
+  if (info.role === TtyRole.MASTER) return 0;
   return info.viaCtty ? 3 : 1;
 }
 
@@ -355,11 +355,11 @@ export class TtyController {
       waiters: [],
     };
     this.slots[slot] = pair;
-    this.endpoints.set(masterEndpointId, { pair, role: "master" });
-    this.endpoints.set(slaveEndpointId, { pair, role: "slave" });
-    this.addHold(caller.imageKey, pair, "master", masterEndpointId);
+    this.endpoints.set(masterEndpointId, { pair, role: TtyRole.MASTER });
+    this.endpoints.set(slaveEndpointId, { pair, role: TtyRole.SLAVE });
+    this.addHold(caller.imageKey, pair, TtyRole.MASTER, masterEndpointId);
     this.publish(pair);
-    return { slot, generation, endpointId: masterEndpointId, role: "master" };
+    return { slot, generation, endpointId: masterEndpointId, role: TtyRole.MASTER };
   }
 
   /** Open an unlocked host-held PTY master with initial geometry (`runtime.openTerminal`). */
@@ -375,7 +375,7 @@ export class TtyController {
   /** Resize a host-held PTY master and send `SIGWINCH` to its foreground process group if changed. */
   resizeHostMaster(masterEndpointId: number, cols: number, rows: number): void {
     const entry = this.requireHeldEndpoint(HOST_TTY_IMAGE_KEY, masterEndpointId);
-    if (entry.role !== "master" || !entry.pair.discipline.masterOpen) {
+    if (entry.role !== TtyRole.MASTER || !entry.pair.discipline.masterOpen) {
       throw fail(EIO, "host terminal is closed");
     }
     const pair = entry.pair;
@@ -389,20 +389,24 @@ export class TtyController {
   /** Retain a slave transfer hold from a live host-held master for `runtime.spawn(..., { terminal })`. */
   retainHostSlaveTransfer(masterEndpointId: number): TtyTransferRecord {
     const entry = this.requireHeldEndpoint(HOST_TTY_IMAGE_KEY, masterEndpointId);
-    if (entry.role !== "master" || !entry.pair.openable || !entry.pair.discipline.masterOpen) {
+    if (
+      entry.role !== TtyRole.MASTER ||
+      !entry.pair.openable ||
+      !entry.pair.discipline.masterOpen
+    ) {
       throw fail(EIO, "host terminal is closed");
     }
     const transferId = this.host.allocateTransferId
       ? this.host.allocateTransferId()
       : this.nextTransferId++;
     entry.pair.transferHolds++;
-    this.retainEndpointRef(entry.pair, "slave");
+    this.retainEndpointRef(entry.pair, TtyRole.SLAVE);
     const record: TtyTransferRecord = {
       transferId,
       slot: entry.pair.slot,
       generation: entry.pair.generation,
       endpointId: entry.pair.slaveEndpointId,
-      role: "slave",
+      role: TtyRole.SLAVE,
     };
     this.transfers.set(transferId, record);
     this.publish(entry.pair);
@@ -416,7 +420,7 @@ export class TtyController {
   } {
     const entry = this.requireHeldEndpoint(HOST_TTY_IMAGE_KEY, masterEndpointId);
     const pair = entry.pair;
-    if (entry.role !== "master" || !pair.openable || !pair.discipline.masterOpen) {
+    if (entry.role !== TtyRole.MASTER || !pair.openable || !pair.discipline.masterOpen) {
       throw fail(EIO, "host terminal is closed");
     }
     if (pair.sid !== 0) {
@@ -481,7 +485,7 @@ export class TtyController {
   ): TtyEndpointDescriptor {
     if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) throw fail(EINVAL, "invalid tty_open_peer flags");
     const entry = this.requireHeldEndpoint(caller.imageKey, masterEndpointId);
-    if (entry.role !== "master") throw fail(ENOTTY, "descriptor is not a PTY master");
+    if (entry.role !== TtyRole.MASTER) throw fail(ENOTTY, "descriptor is not a PTY master");
     return this.openSlavePair(caller, entry.pair, flags);
   }
 
@@ -753,15 +757,16 @@ export class TtyController {
     if (maxBytes < 0 || maxBytes > 65_536) throw fail(EINVAL, "invalid TTY read length");
     const stopped = this.checkFirstPassStopped(caller);
     if (stopped) return stopped;
-    if (entry.role === "slave") this.checkBackgroundRead(caller, entry.pair);
+    if (entry.role === TtyRole.SLAVE) this.checkBackgroundRead(caller, entry.pair);
 
     const immediate =
-      entry.role === "master"
+      entry.role === TtyRole.MASTER
         ? entry.pair.discipline.readMaster(maxBytes)
         : entry.pair.discipline.readSlave(maxBytes, false, nonBlock);
 
     if (immediate.kind === "eio") {
-      if (!keepOpenOnSlaveHup || entry.role !== "master") return { kind: "done", result: -EIO };
+      if (!keepOpenOnSlaveHup || entry.role !== TtyRole.MASTER)
+        return { kind: "done", result: -EIO };
       if (!entry.pair.discipline.masterOpen) return { kind: "done", result: 0 };
     }
     if (immediate.kind === "data") {
@@ -777,7 +782,7 @@ export class TtyController {
       caller,
       role: entry.role,
       maxBytes,
-      keepOpenOnSlaveHup: keepOpenOnSlaveHup && entry.role === "master",
+      keepOpenOnSlaveHup: keepOpenOnSlaveHup && entry.role === TtyRole.MASTER,
       park,
       timerStarted: false,
       timerExpired: false,
@@ -803,7 +808,7 @@ export class TtyController {
     const entry = this.requireHeldEndpoint(caller.imageKey, endpointId);
     const stopped = this.checkFirstPassStopped(caller);
     if (stopped) return stopped;
-    if (entry.role === "slave") this.checkBackgroundWrite(caller, entry.pair);
+    if (entry.role === TtyRole.SLAVE) this.checkBackgroundWrite(caller, entry.pair);
     if (!entry.pair.discipline.masterOpen) return { kind: "done", result: -EIO };
     if (bytes.byteLength === 0) return { kind: "done", result: 0 };
 
@@ -890,7 +895,7 @@ export class TtyController {
     const pair = entry.pair;
     switch (req) {
       case TtyIoctl.TIOCGPGRP: {
-        if (entry.role === "slave" && this.controllingPairFor(caller) !== pair) {
+        if (entry.role === TtyRole.SLAVE && this.controllingPairFor(caller) !== pair) {
           throw fail(ENOTTY, "descriptor is not the caller's controlling terminal");
         }
         return { kind: "done", result: 0, payload: encodeU32(pair.foregroundPgid) };
@@ -898,7 +903,7 @@ export class TtyController {
       case TtyIoctl.TIOCSPGRP:
         return this.handleTiocspgrp(caller, entry, argInt);
       case TtyIoctl.TIOCGSID: {
-        if (entry.role === "slave" && this.controllingPairFor(caller) !== pair) {
+        if (entry.role === TtyRole.SLAVE && this.controllingPairFor(caller) !== pair) {
           throw fail(ENOTTY, "descriptor is not the caller's controlling terminal");
         }
         if (pair.sid === 0) throw fail(ENOTTY, "terminal has no controlling session");
@@ -931,21 +936,21 @@ export class TtyController {
       case TtyIoctl.TIOCSWINSZ:
         return this.handleTiocswinsz(caller, entry, payload);
       case TtyIoctl.TIOCGPTN:
-        if (entry.role !== "master") throw fail(ENOTTY, "TIOCGPTN requires a PTY master");
+        if (entry.role !== TtyRole.MASTER) throw fail(ENOTTY, "TIOCGPTN requires a PTY master");
         return { kind: "done", result: 0, payload: encodeU32(pair.slot) };
       case TtyIoctl.TIOCSPTLCK:
-        if (entry.role !== "master") throw fail(ENOTTY, "TIOCSPTLCK requires a PTY master");
+        if (entry.role !== TtyRole.MASTER) throw fail(ENOTTY, "TIOCSPTLCK requires a PTY master");
         pair.locked = argInt !== 0;
         this.publish(pair);
         return { kind: "done", result: 0 };
       case TtyIoctl.TIOCGPTPEER: {
-        if (entry.role !== "master") throw fail(ENOTTY, "TIOCGPTPEER requires a PTY master");
+        if (entry.role !== TtyRole.MASTER) throw fail(ENOTTY, "TIOCGPTPEER requires a PTY master");
         const peer = this.openPeerByMaster(caller, endpointId, argInt);
         return { kind: "done", result: 0, payload: encodeEndpointInfo(peer) };
       }
       case TtyIoctl.FIONREAD: {
         const count =
-          entry.role === "master"
+          entry.role === TtyRole.MASTER
             ? pair.discipline.pendingOutputBytes
             : pair.discipline.fionreadBytes;
         return { kind: "done", result: 0, payload: encodeU32(count) };
@@ -1095,7 +1100,7 @@ export class TtyController {
       throw fail(EPERM, "terminal session control is unsupported in fork child mode");
     }
     const pair = entry.pair;
-    if (entry.role !== "slave")
+    if (entry.role !== TtyRole.SLAVE)
       throw fail(ENOTTY, "TIOCSPGRP requires a controlling terminal slave");
     if (this.controllingPairFor(caller) !== pair) {
       throw fail(ENOTTY, "descriptor is not the caller's controlling terminal");
@@ -1117,7 +1122,8 @@ export class TtyController {
       throw fail(EPERM, "terminal session control is unsupported in fork child mode");
     }
     const pair = entry.pair;
-    if (entry.role !== "slave") throw fail(EINVAL, "TIOCSCTTY requires a PTY slave descriptor");
+    if (entry.role !== TtyRole.SLAVE)
+      throw fail(EINVAL, "TIOCSCTTY requires a PTY slave descriptor");
     if (!pair.openable || !pair.discipline.masterOpen) {
       throw fail(EIO, "cannot attach hung-up terminal as controlling terminal");
     }
@@ -1144,7 +1150,7 @@ export class TtyController {
       throw fail(EPERM, "terminal session control is unsupported in fork child mode");
     }
     const pair = entry.pair;
-    if (entry.role !== "slave" || this.controllingPairFor(caller) !== pair) {
+    if (entry.role !== TtyRole.SLAVE || this.controllingPairFor(caller) !== pair) {
       throw fail(ENOTTY, "descriptor is not the caller's controlling terminal");
     }
     if (caller.logicalPid !== caller.sid) {
@@ -1167,7 +1173,7 @@ export class TtyController {
     if (!pair.openable || !pair.discipline.masterOpen)
       throw fail(ENOENT, "PTY is no longer openable");
     if (pair.locked) throw fail(EACCES, "PTY slave is locked");
-    this.addHold(caller.imageKey, pair, "slave", pair.slaveEndpointId);
+    this.addHold(caller.imageKey, pair, TtyRole.SLAVE, pair.slaveEndpointId);
     if (
       !caller.forkChild &&
       (flags & TtyOpenFlag.NOCTTY) === 0 &&
@@ -1183,7 +1189,7 @@ export class TtyController {
       slot: pair.slot,
       generation: pair.generation,
       endpointId: pair.slaveEndpointId,
-      role: "slave",
+      role: TtyRole.SLAVE,
     };
   }
 
@@ -1278,7 +1284,7 @@ export class TtyController {
 
   private checkMutateAuthorization(caller: TtyCaller, entry: EndpointLookup): void {
     this.checkSessionForMutate(caller, entry.pair);
-    if (entry.role === "slave") this.checkBackgroundMutate(caller, entry.pair);
+    if (entry.role === TtyRole.SLAVE) this.checkBackgroundMutate(caller, entry.pair);
   }
 
   private tryWrite(
@@ -1286,7 +1292,7 @@ export class TtyController {
     role: TtyRole,
     bytes: Uint8Array,
   ): { readonly consumed: number; readonly signals: readonly number[]; readonly eio: boolean } {
-    if (role === "master") {
+    if (role === TtyRole.MASTER) {
       if (!pair.discipline.masterOpen) return { consumed: 0, signals: [], eio: true };
       const outcome = pair.discipline.writeMaster(bytes);
       return { consumed: outcome.consumed, signals: outcome.signals, eio: false };
@@ -1409,7 +1415,7 @@ export class TtyController {
     if (guard) return guard;
     const accessErr = this.checkWaiterAccess(() => {
       this.checkSessionForMutate(current, pair);
-      if (waiter.role === "slave") this.checkBackgroundMutate(current, pair);
+      if (waiter.role === TtyRole.SLAVE) this.checkBackgroundMutate(current, pair);
     });
     if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
     if (pair.discipline.pendingOutputBytes > 0 && pair.discipline.masterOpen) return "waiting";
@@ -1428,13 +1434,13 @@ export class TtyController {
     if (!current) return this.dropOrFailWaiter(waiter);
     const guard = this.checkParkedWaiterStopOrInterrupt(waiter, current);
     if (guard) return guard;
-    if (waiter.role === "slave") {
+    if (waiter.role === TtyRole.SLAVE) {
       const accessErr = this.checkWaiterAccess(() => this.checkBackgroundWrite(current, pair));
       if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
     }
     if (!pair.discipline.masterOpen) return this.dropOrFailWaiter(waiter, EIO);
     const hasSpace =
-      waiter.role === "master"
+      waiter.role === TtyRole.MASTER
         ? pair.discipline.masterIngress.space > 0
         : pair.discipline.outputQueue.space >=
           pair.discipline.neededSlaveWriteSpace(waiter.bytes[0]!);
@@ -1456,7 +1462,7 @@ export class TtyController {
     if (!current) return this.dropOrFailWaiter(waiter);
     const guard = this.checkParkedWaiterStopOrInterrupt(waiter, current);
     if (guard) return guard;
-    if (waiter.role === "slave") {
+    if (waiter.role === TtyRole.SLAVE) {
       const accessErr = this.checkWaiterAccess(() => this.checkBackgroundRead(current, pair));
       if (accessErr !== 0) return this.dropOrFailWaiter(waiter, accessErr);
     }
@@ -1469,7 +1475,7 @@ export class TtyController {
     this.clearWaiterTimer(waiter);
     waiter.settled = true;
     const outcome =
-      waiter.role === "master"
+      waiter.role === TtyRole.MASTER
         ? pair.discipline.readMaster(waiter.maxBytes)
         : pair.discipline.readSlave(waiter.maxBytes, waiter.timerExpired, false);
     if (outcome.kind === "eio") {
@@ -1486,7 +1492,7 @@ export class TtyController {
   }
 
   private reconcileReadTimer(pair: TtyPair, waiter: ReadWaiter): void {
-    if (waiter.role !== "slave") return;
+    if (waiter.role !== TtyRole.SLAVE) return;
     const d = pair.discipline;
     const modeChanged = waiter.lastTermiosEpoch !== d.termiosEpoch;
     const inputFlushed = waiter.lastInputResetEpoch !== d.inputResetEpoch;
@@ -1502,7 +1508,7 @@ export class TtyController {
 
   private isReadWaiterReady(pair: TtyPair, waiter: ReadWaiter): boolean {
     const d = pair.discipline;
-    if (waiter.role === "master") {
+    if (waiter.role === TtyRole.MASTER) {
       if (waiter.keepOpenOnSlaveHup) return d.pendingOutputBytes > 0 || !d.masterOpen;
       return d.pendingOutputBytes > 0 || !d.masterOpen || (d.hadSlave && d.slaveHolds === 0);
     }
@@ -1523,7 +1529,7 @@ export class TtyController {
    */
   private armReadTimerIfNeeded(pair: TtyPair, waiter: ReadWaiter): void {
     const d = pair.discipline;
-    if (waiter.role !== "slave") return;
+    if (waiter.role !== TtyRole.SLAVE) return;
     this.reconcileReadTimer(pair, waiter);
     if (d.isCanonical || d.vtime <= 0) return;
     if (d.vmin === 0 && waiter.timerStarted) return;
@@ -1573,7 +1579,7 @@ export class TtyController {
   }
 
   private retainEndpointRef(pair: TtyPair, role: TtyRole): void {
-    if (role === "master") {
+    if (role === TtyRole.MASTER) {
       pair.masterHolds++;
       return;
     }
@@ -1588,7 +1594,7 @@ export class TtyController {
   }
 
   private releaseEndpointRef(pair: TtyPair, role: TtyRole): void {
-    if (role === "master") {
+    if (role === TtyRole.MASTER) {
       pair.masterHolds = Math.max(0, pair.masterHolds - 1);
       if (pair.masterHolds === 0 && pair.discipline.masterOpen) {
         this.handleMasterLastClose(pair);

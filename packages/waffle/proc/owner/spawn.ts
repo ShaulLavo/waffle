@@ -67,6 +67,7 @@ import {
 import type { OwnerPipeDirectory } from "./pipe-directory.js";
 import type { OwnerRequestBody, OwnerWireBinding } from "./request-codec.js";
 import type { TtyController } from "../tty/controller.js";
+import { TtyRole } from "../tty/table.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, type LogicalStopStore } from "./stop.js";
 import {
   MAX_UNRELEASED_START_RECEIPTS,
@@ -838,7 +839,7 @@ function retainTtyResource(
     into.resources.push({
       kind: "deferred-tty",
       endpointId: resource.endpointId,
-      ...(resource.viaCtty && resource.role === "slave" ? { viaCtty: true } : {}),
+      ...(resource.viaCtty && resource.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
     });
     return;
   }
@@ -847,7 +848,7 @@ function retainTtyResource(
   into.resources.push({
     kind: "tty",
     ...transfer,
-    ...(resource.viaCtty && transfer.role === "slave" ? { viaCtty: true } : {}),
+    ...(resource.viaCtty && transfer.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
   });
 }
 
@@ -909,7 +910,7 @@ function commitExactResources(
       committed.push({
         kind: "tty",
         ...transfer,
-        ...(resource.viaCtty && transfer.role === "slave" ? { viaCtty: true } : {}),
+        ...(resource.viaCtty && transfer.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
       });
       continue;
     }
