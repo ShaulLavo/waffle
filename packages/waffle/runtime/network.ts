@@ -12,8 +12,9 @@ export interface RuntimeNetworkSlot {
   /** The live owner, once activation has published it. */
   readonly current: RuntimeNetworkOwner | undefined;
   /** Await any activation in flight and dispose its owner. Resolves true while socket cleanup
-   * is retained and still needs the filesystem. */
-  retire(attempt: (operation: () => unknown) => Promise<void>): Promise<boolean>;
+   * is retained and still needs the filesystem. Returns undefined, scheduling nothing, when the
+   * network was never activated. */
+  retire(attempt: (operation: () => unknown) => Promise<void>): Promise<boolean> | undefined;
 }
 
 export function createNetworkSlot({
@@ -94,11 +95,20 @@ export function createNetworkSlot({
     get current() {
       return networkOwner;
     },
-    async retire(attempt) {
-      let network: RuntimeNetworkOwner | undefined;
-      if (ownedNetwork) await attempt(async () => (network = await ownedNetwork));
-      if (network) await attempt(() => network?.dispose());
-      return network?.retained() ?? false;
+    retire(attempt) {
+      const owned = ownedNetwork;
+      if (!owned) return undefined;
+      return retireOwner(owned, attempt);
     },
   };
+}
+
+async function retireOwner(
+  owned: Promise<RuntimeNetworkOwner | undefined>,
+  attempt: (operation: () => unknown) => Promise<void>,
+): Promise<boolean> {
+  let network: RuntimeNetworkOwner | undefined;
+  await attempt(async () => (network = await owned));
+  if (network) await attempt(() => network?.dispose());
+  return network?.retained() ?? false;
 }

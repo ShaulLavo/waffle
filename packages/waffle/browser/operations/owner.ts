@@ -99,18 +99,40 @@ function copy(summary: OperationSummary | undefined): OperationSummary | undefin
   };
 }
 
+/**
+ * Where an owner's counters start. A new owner starts both at zero; a start value is an integer
+ * from 0 to `MAX_VALUE`.
+ */
+export interface OperationOwnerStart {
+  /** The capture tag the latest enrollment took; the next enrollment takes the one after it. */
+  readonly captureId?: number;
+  /** Images already refused for want of a slot. */
+  readonly skippedImages?: number;
+}
+
+function counterStart(name: keyof OperationOwnerStart, value: number | undefined): number {
+  if (value === undefined) return 0;
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_VALUE)
+    throw new RangeError(`Operation ${name} must start at an integer from 0 to ${MAX_VALUE}`);
+  return value;
+}
+
 export class OperationOwner {
   private buffer?: SharedArrayBuffer;
   private unavailable = false;
   private readonly slots = Array.from<Capture | undefined>({ length: OPERATION_SLOTS });
   private readonly history: OperationImage[] = [];
   private nextHistory = 0;
-  private captureId = 0;
-  private skippedImages = 0;
+  private captureId: number;
+  private skippedImages: number;
   constructor(
     private readonly allocate: (length: number) => SharedArrayBuffer,
     private readonly owned: (image: Image) => boolean,
-  ) {}
+    start: OperationOwnerStart = {},
+  ) {
+    this.captureId = counterStart("captureId", start.captureId);
+    this.skippedImages = counterStart("skippedImages", start.skippedImages);
+  }
 
   enroll(pid: number, generation: number): GuestOperationBinding | undefined {
     if (this.unavailable || this.captureId === MAX_VALUE) return;
