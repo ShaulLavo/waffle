@@ -903,15 +903,15 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
     expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 });
   }, 30_000);
 
-  test("late defaultSignal/observeSignal/kill after shared row collection during async quiescent confirmation do not throw", async () => {
+  const createDirectorySupervisorFixture = () => {
     const rootTransport = createWorkerProcessTransport({ capacity: 8, pid: 1, job: 1 });
     const rootState = directoryState(rootTransport);
-    const registry = new ExecutableRegistry();
-
+    const errors: unknown[] = [];
     const supervisor = new ProcessSupervisor({
-      registry,
+      registry: new ExecutableRegistry(),
       stopImage: async () => {},
       launch: () => ({ terminate() {} }),
+      onError: (error) => errors.push(error),
     });
     const rootPid = supervisor.createRoot({
       pid: rootTransport.pid,
@@ -924,7 +924,6 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
       jobStopAck: rootState.signals.jobStopAck,
       outcome: rootState.signals.outcome,
     });
-
     const reserveChild = (pid: number) => {
       const handle = reserveDirectoryProcess(
         rootTransport,
@@ -952,9 +951,13 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
           outcome: state.signals.outcome,
         },
       );
-      return { pid: reserved, handle };
+      return { pid: reserved, handle, state };
     };
+    return { supervisor, rootPid, reserveChild, errors };
+  };
 
+  test("late defaultSignal/observeSignal/kill after shared row collection during async quiescent confirmation do not throw", async () => {
+    const { supervisor, rootPid, reserveChild } = createDirectorySupervisorFixture();
     const collectedChild = reserveChild(2);
     const uncollectedChild = reserveChild(3);
     const releaseCollected = Promise.withResolvers<void>();
@@ -1012,5 +1015,42 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
       code: Signal.SIGKILL,
       status: 137,
     });
+  });
+
+  test("dispose while a collected child is held open in async quiescent confirmation completes teardown for remaining records", async () => {
+    const { supervisor, rootPid, reserveChild, errors } = createDirectorySupervisorFixture();
+    const collectedChild = reserveChild(2);
+    const liveSibling = reserveChild(3);
+    const releaseCollected = Promise.withResolvers<void>();
+    const collectedReady = Promise.withResolvers<void>();
+
+    supervisor.onProcessQuiescent((event) => {
+      if (event.pid !== collectedChild.pid) return undefined;
+      confirmDirectoryProcess(collectedChild.handle);
+      collectDirectoryProcess(collectedChild.handle);
+      collectedReady.resolve();
+      return releaseCollected.promise;
+    });
+
+    supervisor.kill(collectedChild.pid, Signal.SIGKILL);
+    await collectedReady.promise;
+    expect(supervisor.get(collectedChild.pid)?.revoked).toBe(true);
+    expect(supervisor.get(collectedChild.pid)?.result).toBeNull();
+
+    // Dispose while collectedChild's row is already collected and its confirmation gate is still open.
+    expect(() => supervisor.dispose()).not.toThrow();
+    expect(supervisor.get(collectedChild.pid)).toBeUndefined();
+    expect(supervisor.get(liveSibling.pid)).toBeUndefined();
+    expect(supervisor.get(rootPid)).toBeUndefined();
+    expect(readOutcome(liveSibling.state.signals.outcome)).toEqual({
+      kind: "signaled",
+      code: Signal.SIGKILL,
+      status: 137,
+    });
+
+    releaseCollected.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errors).toEqual([]);
   });
 });
