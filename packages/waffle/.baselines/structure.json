@@ -1,24 +1,14 @@
 {
   "entries": [
     {
-      "key": "scattered-string-domain .::current",
-      "allowance": 14,
-      "reason": "raw \"current\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::error",
       "allowance": 20,
       "reason": "raw \"error\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
-      "key": "scattered-string-domain .::pending",
-      "allowance": 8,
-      "reason": "raw \"pending\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::retiring",
+      "key": "scattered-string-domain .::exec",
       "allowance": 5,
-      "reason": "raw \"retiring\" literals predate scattered-string-domain; move them into a named const domain"
+      "reason": "raw \"exec\" literals predate scattered-string-domain; move them into a named const domain"
     }
   ]
 }

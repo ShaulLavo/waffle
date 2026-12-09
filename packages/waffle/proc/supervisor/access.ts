@@ -2,7 +2,7 @@ import { ErrnoName } from "../../core/control/errno-name.ts";
 import { fsErrno as errno } from "../../vfs/runtime-bridge.js";
 import { isValidExecAccessInput } from "../exec.js";
 import type { ExecutableRegistry } from "../registry.js";
-import type { ProcessImage, ProcessRecord, ProcessTable } from "../table.js";
+import { ImagePhase, type ProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import { CommandPrograms, ProcessErrno, ProcessError } from "../types.js";
 
 /** Both process adapters expose the same signed WASI result for admission errors. */
@@ -64,7 +64,7 @@ async function runSupervisorExecAccess(
     abort.abort(new ProcessError(ProcessErrno.SRCH, "executable query image was replaced"));
   });
   const active = (): void => {
-    if (host.accessOwner(pid).image !== image || image.phase !== "current") {
+    if (host.accessOwner(pid).image !== image || image.phase !== ImagePhase.CURRENT) {
       throw new ProcessError(ProcessErrno.SRCH, "executable query image was replaced");
     }
     if (abort.signal.aborted) {
@@ -91,7 +91,11 @@ async function runSupervisorExecAccess(
     active();
     return 0;
   } catch (error) {
-    if (imageRevoked || host.table.get(pid)?.image !== image || image.phase !== "current") {
+    if (
+      imageRevoked ||
+      host.table.get(pid)?.image !== image ||
+      image.phase !== ImagePhase.CURRENT
+    ) {
       return -ProcessErrno.SRCH;
     }
     if (signal?.aborted) return -ProcessErrno.CANCELED;

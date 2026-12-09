@@ -115,6 +115,8 @@ import type {
 import { START_PROGRESS_INITIAL } from "../worker/memory.js";
 import { WorkerMessageType } from "../worker/message-types.js";
 import { ExecutionKind, type ResolvedExecutable } from "../../proc/registry.js";
+import { ImagePhase } from "../../proc/table.js";
+import { GroupIntent } from "./group-membership.js";
 
 /** The initial thread of a process image, the only thread attached in a non-threaded image. */
 const MAIN_THREAD = Object.freeze({ tid: MAIN_THREAD_ID });
@@ -395,7 +397,7 @@ export class ProcessImages {
         this.currentChild(child) &&
         !this.host.suspended() &&
         !isRevoked(child.filesystem) &&
-        this.options.table.get(pid)?.image.phase === "current",
+        this.options.table.get(pid)?.image.phase === ImagePhase.CURRENT,
       hostPrograms: child.transport.hostPrograms,
       filesystemPid: child.filesystem.pid,
     };
@@ -451,10 +453,10 @@ export class ProcessImages {
     return !!child.launch.pending?.acquiring;
   }
 
-  groupIntent(pid: number): "pending" | "current" | undefined {
+  groupIntent(pid: number): GroupIntent | undefined {
     const child = this.children.get(pid);
-    if (child?.launch.pending) return "pending";
-    if (child && this.currentChild(child) && !child.failed) return "current";
+    if (child?.launch.pending) return GroupIntent.PENDING;
+    if (child && this.currentChild(child) && !child.failed) return GroupIntent.CURRENT;
   }
 
   quiesceFinal(pid: number): void | Promise<void> {
@@ -1106,7 +1108,7 @@ export class ProcessImages {
       return;
     }
     if (data.type === WorkerMessageType.CLEANUP_ERROR) {
-      if (this.options.table.get(context.pid)?.image.phase === "retiring") {
+      if (this.options.table.get(context.pid)?.image.phase === ImagePhase.RETIRING) {
         child.failed = true;
         context.fail(new Error(`Worker replacement cleanup: ${data.message}`));
         return;
@@ -1339,7 +1341,7 @@ export class ProcessImages {
     return (
       this.children.get(child.context.pid) === child &&
       image?.generation === child.generation &&
-      (image.phase === "current" || image.phase === "retiring")
+      (image.phase === ImagePhase.CURRENT || image.phase === ImagePhase.RETIRING)
     );
   }
   canExec(transport: WorkerProcessTransport): boolean {
@@ -1355,7 +1357,7 @@ export class ProcessImages {
       !this.owners.rootDirectories.transportFor(transport.pid) &&
       !this.owners.rootDirectories.reserved(transport.pid) &&
       !this.owners.rootDirectories.hasAllocation(transport.pid) &&
-      this.options.table.get(transport.pid)?.image.phase === "current" &&
+      this.options.table.get(transport.pid)?.image.phase === ImagePhase.CURRENT &&
       child.generation === transport.generation &&
       !this.options.table.get(transport.pid)?.image.request?.worker &&
       workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
@@ -1378,7 +1380,8 @@ export class ProcessImages {
       releaseArbiterExecing(arbiter, MAIN_THREAD_ID);
       throw new ProcessError(ProcessErrno.NOTSUP, "replacement source image admission is closed");
     }
-    const current = () => this.options.table.get(pid)?.image === image && image.phase === "current";
+    const current = () =>
+      this.options.table.get(pid)?.image === image && image.phase === ImagePhase.CURRENT;
     let membership: { rollback(): void } | undefined;
     const rollback = () => {
       if (!current()) return;
