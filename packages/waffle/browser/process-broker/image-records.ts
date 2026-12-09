@@ -76,6 +76,9 @@ export interface RuntimeChild {
   threadPark?: ThreadParkHold;
   /** The main image's park, wait, socket, filesystem and owner attachments. */
   attachments?: ThreadAttachmentEpoch;
+  /** The main thread's revocation settlement, once started; `revoked` once it settled. */
+  revocation?: Promise<void>;
+  revoked?: boolean;
   graphics?: GraphicsGrant;
   cleanup?(): void;
   wake?(): void;

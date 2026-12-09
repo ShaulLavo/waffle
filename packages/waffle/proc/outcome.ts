@@ -23,7 +23,7 @@ import {
   reviveTaggedCells,
   type TaggedCellsTransfer,
 } from "./control.ts";
-import { claimArbiterExiting } from "./directory/arbiter.ts";
+import { arbiterSelection, SELECTION_LIMIT, selectArbiterExit } from "./directory/arbiter.ts";
 import { START_DIAGNOSTIC_WORDS, diagnosticBytes, diagnosticText } from "./start-diagnostic.ts";
 import {
   atomicsCompareExchange,
@@ -294,18 +294,95 @@ export function markStarted(word: OutcomeWord): boolean {
     const previous = load(word);
     if ((previous & 3n) !== 0n) return false;
     if (previous & STARTED) return true;
+    // A result selected before entry wins: it is published now, so the caller's check sees it.
+    if (publishSelected(word)) return false;
     const observed = atomicsCompareExchange(cells(word), 0, previous, previous | STARTED);
     if (isInstance(word, OutcomeCell)) word.check();
-    if (observed === previous) return true;
+    if (observed !== previous) continue;
+    return !publishSelected(word);
   }
 }
 function outcomeTag(kind: ProcessExit["kind"]): bigint {
   if (kind === "exited") return 1n;
   return kind === "signaled" ? 2n : 3n;
 }
-/** A stale producer can only CAS its captured running sentinel, not a new occupant's.
- * STARTED is sticky, but never itself a terminal result. onClaim only runs for this
- * caller's successful terminal CAS, so host failures need not await a failed executor. */
+/** The largest exit code a row's arbiter selection carries; larger ones keep their low byte. */
+const SELECTABLE_EXIT_CODE_LIMIT = SELECTION_LIMIT >> 3;
+const START_FAILED_TAG = 3n;
+const SIGKILL_OUTCOME = (BigIntConstructor(Signal.SIGKILL) << 3n) | 2n;
+
+function terminalValue(
+  word: OutcomeWord,
+  result: Pick<ProcessExit, "kind" | "code">,
+  localSignal: boolean,
+): bigint {
+  if (!numberIsSafeInteger(result.code))
+    throw new RangeError("process outcome code must be a safe integer");
+  if (result.kind === "start-failed") startFailureName(result.code);
+  if (result.kind === "signaled" && (result.code < 0 || result.code > 255))
+    throw new RangeError("process signal outcome code must be between 0 and 255");
+  let code = result.code;
+  // The status a parent sees keeps only the low byte of an exit code, as in POSIX `exit`.
+  if (arbiterOf(word) && (code < 0 || code >= SELECTABLE_EXIT_CODE_LIMIT)) code &= 0xff;
+  const scopeBit = result.kind === "signaled" && localSignal ? SIGNAL_SCOPE_LOCAL : 0n;
+  return (BigIntConstructor(code) << 3n) | outcomeTag(result.kind) | scopeBit;
+}
+function arbiterOf(word: OutcomeWord): ControlCells | undefined {
+  return isInstance(word, OutcomeCell) ? word.arbiter : undefined;
+}
+/**
+ * Publish a selected terminal `value` unless an outcome is already terminal. A start failure
+ * selected while executable entry committed publishes SIGKILL: the image entered first.
+ */
+function publishTerminal(
+  word: OutcomeWord,
+  value: bigint,
+): { readonly encoded: bigint; readonly published: boolean } {
+  for (;;) {
+    const previous = load(word);
+    if ((previous & 3n) !== 0n) return { encoded: previous, published: false };
+    const started = previous & STARTED;
+    const entered = started !== 0n && (value & 3n) === START_FAILED_TAG;
+    const encoded = (entered ? SIGKILL_OUTCOME : value) | started;
+    const observed = atomicsCompareExchange(cells(word), 0, previous, encoded);
+    if (isInstance(word, OutcomeCell)) word.check();
+    if (observed === previous) return { encoded, published: true };
+  }
+}
+/** Publish the row's selected result if the arbiter holds one. Returns whether it did or was. */
+function publishSelected(word: OutcomeWord): boolean {
+  const arbiter = arbiterOf(word);
+  const selection = arbiter ? arbiterSelection(arbiter) : undefined;
+  if (selection === undefined) return false;
+  publishTerminal(word, BigIntConstructor(selection));
+  return true;
+}
+/**
+ * Select `result` as the row's terminal result without publishing it, for a terminal writer
+ * that must finish cleanup and drain output before observers see the outcome (`proc_exit`).
+ * The first selection wins; returns the selected result, or null for a word without an arbiter.
+ */
+export function selectOutcome(
+  word: OutcomeWord,
+  result: Pick<ProcessExit, "kind" | "code">,
+): ProcessExit | null {
+  const arbiter = arbiterOf(word);
+  if (!arbiter) return null;
+  const current = load(word);
+  if ((current & 3n) !== 0n) return decodeOutcome(current);
+  const value = terminalValue(word, result, false);
+  return decodeOutcome(
+    BigIntConstructor(selectArbiterExit(arbiter, NumberConstructor(value)).selection),
+  );
+}
+/**
+ * Claim the terminal outcome. On a row with an arbiter, the arbiter's selection decides: the
+ * first selection wins in one transition, and any claimant publishes it, so a caller that loses
+ * the selection still sees the winner's result and never replaces it. A stale producer can only
+ * CAS its captured running sentinel, not a new occupant's. STARTED is sticky, but never itself a
+ * terminal result. onClaim only runs for the claimant that made the selection (or, without an
+ * arbiter, published it), so host failures need not await a failed executor.
+ */
 export function claimOutcome(
   word: OutcomeWord,
   result: Pick<ProcessExit, "kind" | "code">,
@@ -313,28 +390,22 @@ export function claimOutcome(
   diagnostic?: string,
   localSignal = false,
 ): ProcessExit {
-  if (!numberIsSafeInteger(result.code))
-    throw new RangeError("process outcome code must be a safe integer");
-  if (result.kind === "start-failed") startFailureName(result.code);
-  if (result.kind === "signaled" && (result.code < 0 || result.code > 255))
-    throw new RangeError("process signal outcome code must be between 0 and 255");
-  const scopeBit = result.kind === "signaled" && localSignal ? SIGNAL_SCOPE_LOCAL : 0n;
-  const value = (BigIntConstructor(result.code) << 3n) | outcomeTag(result.kind) | scopeBit;
-  for (;;) {
-    const previous = load(word);
-    if ((previous & 3n) !== 0n) return decodeOutcome(previous);
-    if (result.kind === "start-failed" && previous & STARTED)
-      throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
-    const encoded = value | (previous & STARTED);
-    // Exit, trap and fatal signal all end here: the arbiter turns EXITING before the outcome.
-    if (isInstance(word, OutcomeCell) && word.arbiter) claimArbiterExiting(word.arbiter);
-    const observed = atomicsCompareExchange(cells(word), 0, previous, encoded);
-    if (isInstance(word, OutcomeCell)) word.check();
-    if (observed !== previous) continue;
-    if (result.kind === "start-failed") publishDiagnostic(word, diagnostic ?? "");
+  const value = terminalValue(word, result, localSignal);
+  const current = load(word);
+  if ((current & 3n) !== 0n) return decodeOutcome(current);
+  if (result.kind === "start-failed" && current & STARTED)
+    throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
+  const arbiter = arbiterOf(word);
+  const selection = arbiter ? selectArbiterExit(arbiter, NumberConstructor(value)) : undefined;
+  const { encoded, published } = publishTerminal(
+    word,
+    selection ? BigIntConstructor(selection.selection) : value,
+  );
+  if (selection ? selection.own : published) {
+    if ((encoded & 3n) === START_FAILED_TAG) publishDiagnostic(word, diagnostic ?? "");
     onClaim?.();
-    return decodeOutcome(encoded);
   }
+  return decodeOutcome(encoded);
 }
 
 function updateLiveWaitEvent(word: OutcomeWord, transform: (previous: bigint) => bigint): boolean {

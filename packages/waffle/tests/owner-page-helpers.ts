@@ -107,6 +107,7 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
   const exited = hooks.exited;
   const origConnect = filesystem.connect.bind(filesystem);
   const origReap = filesystem.reap.bind(filesystem);
+  const origQuiesce = filesystem.quiesce.bind(filesystem);
   const stagedParks = new Map<number, { readonly sab: SharedArrayBuffer; release(): void }>();
   const releasePark = (laneId: number) => {
     const hold = stagedParks.get(laneId);
@@ -129,6 +130,11 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
     reap(identity: VfsIdentity) {
       releasePark(identity.laneId);
       return origReap(identity);
+    },
+    // As the shared filesystem's quiesce, the lane's kernel release unpins its park.
+    async quiesce(identity: VfsIdentity) {
+      await origQuiesce(identity);
+      releasePark(identity.laneId);
     },
     async attachSpawned(
       template: VfsIdentity,

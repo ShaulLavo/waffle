@@ -64,16 +64,24 @@ export function parkLaneWaitCells(lane: SharedArrayBuffer): Int32Array {
 }
 
 /**
- * Park the image's Worker until its permit leaves `PENDING`. Returns whether it was granted.
- * `stopped` is polled on every wake: a process already exiting needs no owner decision.
+ * Park the image's Worker until its permit leaves `PENDING`. Returns whether the image may start.
+ * `stopped` is polled on every wake and once more after a grant: a process already exiting needs
+ * no owner decision. A grant is then confirmed by `admits`, the image's own read of its epoch
+ * (`epochAdmits`). The owner checks the epoch and stores `GRANTED` in two steps, and an exit or
+ * exec seal from another realm can land between them; this read, after the grant was observed,
+ * is what orders the start against that seal.
  */
-export function awaitStartPermit(lane: SharedArrayBuffer, stopped: () => boolean): boolean {
+export function awaitStartPermit(
+  lane: SharedArrayBuffer,
+  stopped: () => boolean,
+  admits: () => boolean,
+): boolean {
   const words = new Int32ArrayConstructor(lane, 0, ParkLaneWord.WAIT);
   for (;;) {
     const parked = atomicsLoad(words, ParkLaneWord.PARK);
     const permit = atomicsLoad(words, ParkLaneWord.PERMIT);
-    if (permit === PermitState.GRANTED) return true;
     if (permit === PermitState.REVOKED || stopped()) return false;
+    if (permit === PermitState.GRANTED) return admits();
     atomicsWait(words, ParkLaneWord.PARK, parked);
   }
 }

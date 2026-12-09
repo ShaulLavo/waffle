@@ -4,7 +4,7 @@ import {
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js";
 import type { CallerContext } from "../../vfs/types.js";
-import { controlLoad, type ControlCells } from "../control.js";
+import { controlLoad } from "../control.js";
 import { directoryState, wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
 import { readOutcome } from "../outcome.js";
@@ -547,7 +547,9 @@ export class ProcessOwnerService {
         if (!root) return;
         if (message.key === undefined) root.threads?.epochStopped(message.pid, message.generation);
         else root.threads?.imageStopped(message.key);
-        removeLogicalMember(root, message.logicalPid, message.pid, message.generation);
+        // The member leaves only once no image of its epoch still owes a stop witness.
+        if (!root.threads?.epochLive(message.pid, message.generation))
+          removeLogicalMember(root, message.logicalPid, message.pid, message.generation);
         this.reconcileRootLifecycles(root);
         return;
       }
@@ -671,10 +673,9 @@ export class ProcessOwnerService {
     }
     this.images.set(message.key, image);
     this.received.set(message.key, 0);
-    let ack: ControlCells | undefined;
+    let row: ReturnType<typeof directoryState> | undefined;
     try {
-      const row = directoryState(image.handle);
-      ack = row.signals.jobStopAck;
+      row = directoryState(image.handle);
       if (row.parentPid !== 0) {
         addLogicalMember(
           root,
@@ -688,14 +689,16 @@ export class ProcessOwnerService {
     } catch {
       /* Row already collected before registration arrived. */
     }
-    // The permit is decided in this turn, after the member joined any job stop in progress.
-    root.threads?.registerMain({
-      key: message.key,
-      handle: image.handle,
-      generation: message.generation,
-      ...(message.parkLane ? { parkLane: message.parkLane } : {}),
-      ...(ack ? { ack } : {}),
-    });
+    // A launched CPU image (it has a park lane; page-held command and embedder channels do not)
+    // has its permit decided in this turn, after the member joined any job stop in progress.
+    if (message.parkLane)
+      root.threads?.registerMain({
+        key: message.key,
+        handle: image.handle,
+        generation: message.generation,
+        parkLane: message.parkLane,
+        ...(row ? { row, ack: row.signals.jobStopAck } : {}),
+      });
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane, message.kickPort);
   }

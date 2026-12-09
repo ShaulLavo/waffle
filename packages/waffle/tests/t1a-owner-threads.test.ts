@@ -8,14 +8,26 @@ import { bytes, declareSharedMemoryPlatform } from "../memory/platform.ts";
 import { SharedMemoryLedger } from "../memory/reservations.ts";
 import {
   ArbiterState,
+  arbiterSelection,
   claimArbiterExecing,
-  claimArbiterExiting,
   MAIN_THREAD_ID,
   readArbiter,
   releaseArbiterExecing,
+  selectArbiterExit,
 } from "../proc/directory/arbiter.ts";
-import { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.ts";
+import {
+  claimOutcome,
+  markStarted,
+  outcomeWord,
+  readOutcome,
+  selectOutcome,
+} from "../proc/outcome.ts";
 import { OwnerThreads, ThreadImagePhase } from "../proc/owner/threads.ts";
+import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/lane.ts";
+import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.ts";
+import { selectRowExit } from "../browser/worker/process-bindings.ts";
+import { reserveOwnerChild } from "./owner-harness.ts";
+import { PipePublicationRegistry } from "../proc/pipe/registry.ts";
 import {
   awaitStartPermit,
   PARK_LANE_BYTES,
@@ -23,20 +35,28 @@ import {
   PermitState,
   WAIT_REGISTRATION_WORDS,
 } from "../core/control/park-lane.ts";
-import { JOB_STOP_ACK_FUTEX } from "../proc/signals.ts";
+import { createLocalSignalTransport, JOB_STOP_ACK_FUTEX } from "../proc/signals.ts";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.ts";
-import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.ts";
+import {
+  createWorkerProcessTransport,
+  workerProcessState,
+  type WorkerProcessTransport,
+} from "../proc/worker-client.ts";
 import { defineProgramPackage, installPrograms } from "../programs/index.ts";
 import { createRuntime } from "../runtime.ts";
 import {
   AttachmentStep,
   DetachWitness,
+  filesystemAttachment,
   notifySupervisedWait,
+  ownerAttachment,
   parkAttachment,
   ThreadAttachmentEpoch,
   type ThreadAttachmentProvider,
 } from "../browser/process-broker/thread-attachments.ts";
 import { ThreadParkHold } from "../browser/process-broker/thread-park.ts";
+import { createWorkerSignalView } from "../browser/worker/fork-controller.ts";
+import { createManagedSignalBackend, createSignalHandlers } from "../proc/abi/signal-handlers.ts";
 import { interruptWaitFixture } from "./fixtures/interrupt-wait-wasm.ts";
 import type { WaitWorkerInput } from "./fixtures/interrupt-wait-worker.ts";
 import { compileWat } from "./fixtures/stop-runtime.ts";
@@ -51,11 +71,16 @@ function process() {
   const transport = createWorkerProcessTransport({ capacity: 4 });
   const row = workerProcessState(transport);
   return {
+    transport,
     row,
     handle: { directory: transport.directory, slot: transport.slot, pid: transport.pid },
     epoch: controlLoad(row.imageAdmission, 0),
   };
 }
+
+const KILLED = { kind: "signaled", code: Signal.SIGKILL } as const;
+/** An outcome value: `code << 3 | tag`, the payload an arbiter selection carries. */
+const selected = (code: number, tag: number) => code * 8 + tag;
 type Process = ReturnType<typeof process>;
 
 function lane() {
@@ -96,17 +121,25 @@ async function until(ready: () => boolean, label: string): Promise<void> {
 }
 
 describe("process arbiter", () => {
-  test("EXITING overrides EXECING and nothing overrides EXITING", () => {
+  test("EXITING overrides EXECING, carries the first selection, and nothing overrides it", () => {
     const arbiter = process().row.signals.arbiter;
     expect(readArbiter(arbiter)).toEqual({ kind: ArbiterState.RUNNING, tid: 0 });
     expect(claimArbiterExecing(arbiter, 3)).toBe(true);
     expect(readArbiter(arbiter)).toEqual({ kind: ArbiterState.EXECING, tid: 3 });
     expect(claimArbiterExecing(arbiter, MAIN_THREAD_ID)).toBe(false);
-    expect(claimArbiterExiting(arbiter)).toBe(true);
-    expect(claimArbiterExiting(arbiter)).toBe(false);
+    expect(arbiterSelection(arbiter)).toBeUndefined();
+    expect(selectArbiterExit(arbiter, selected(42, 1))).toEqual({
+      selection: selected(42, 1),
+      own: true,
+    });
+    expect(selectArbiterExit(arbiter, selected(9, 2))).toEqual({
+      selection: selected(42, 1),
+      own: false,
+    });
     expect(releaseArbiterExecing(arbiter, 3)).toBe(false);
     expect(claimArbiterExecing(arbiter, 3)).toBe(false);
-    expect(readArbiter(arbiter).kind).toBe(ArbiterState.EXITING);
+    expect(readArbiter(arbiter)).toEqual({ kind: ArbiterState.EXITING, tid: 0 });
+    expect(arbiterSelection(arbiter)).toBe(selected(42, 1));
   });
 
   test("a released exec returns to RUNNING and thread ids stay below 2^29", () => {
@@ -131,7 +164,46 @@ describe("process arbiter", () => {
     }
   });
 
-  test("T-I9: proc_exit claims the arbiter before descriptors, locks and watches go", async () => {
+  test("the first selection owns the outcome: a later claimant publishes it, never its own", () => {
+    const { row } = process();
+    let claimed = 0;
+    expect(selectOutcome(row.signals.outcome, { kind: "exited", code: 42 })).toMatchObject({
+      kind: "exited",
+      code: 42,
+    });
+    expect(readOutcome(row.signals.outcome)).toBeNull();
+    // A kill between the selection and its publication gets the selected exit back.
+    const killer = claimOutcome(row.signals.outcome, KILLED, () => claimed++);
+    expect(killer).toMatchObject({ kind: "exited", code: 42 });
+    expect(claimed).toBe(0);
+    expect(readOutcome(row.signals.outcome)).toMatchObject({ kind: "exited", code: 42 });
+    expect(claimOutcome(row.signals.outcome, { kind: "exited", code: 42 })).toMatchObject({
+      kind: "exited",
+      code: 42,
+    });
+  });
+
+  test("a result selected before executable entry publishes and refuses the entry", () => {
+    const { row } = process();
+    expect(selectOutcome(row.signals.outcome, KILLED)).toMatchObject(KILLED);
+    expect(markStarted(row.signals.outcome)).toBe(false);
+    expect(readOutcome(row.signals.outcome)).toMatchObject(KILLED);
+  });
+
+  test("exit codes outside the selection keep their low byte, as a parent's status does", () => {
+    const { row } = process();
+    expect(claimOutcome(row.signals.outcome, { kind: "exited", code: 2 ** 30 + 7 })).toMatchObject({
+      kind: "exited",
+      code: 7,
+    });
+    const other = process();
+    expect(claimOutcome(other.row.signals.outcome, { kind: "exited", code: -1 })).toMatchObject({
+      kind: "exited",
+      code: 255,
+    });
+  });
+
+  test("T-I9: proc_exit selects its code before cleanup, and a kill in that window keeps it", async () => {
     const { row } = process();
     const fs = new TestVfs();
     cleanup.push(() => fs.close());
@@ -142,7 +214,8 @@ describe("process arbiter", () => {
         (memory (export "memory") 1)
         (func (export "_start") (call $exit (i32.const 7))))`,
     );
-    const seen: { arbiter: number; preopen: boolean }[] = [];
+    const seen: { arbiter: number; preopen: boolean; killer: unknown }[] = [];
+    const select = selectRowExit(row);
     const wasi: Wasi = new Wasi({
       args: [],
       env: {},
@@ -151,19 +224,28 @@ describe("process arbiter", () => {
       stdout() {},
       stderr() {},
       sleep() {},
-      exiting() {
-        claimArbiterExiting(row.signals.arbiter);
+      exiting(status) {
+        select(status);
         seen.push({
           arbiter: readArbiter(row.signals.arbiter).kind,
           preopen: wasi.descriptors.get(3) !== undefined,
+          // A page SIGKILL lands after the selection and before descriptors close.
+          killer: claimOutcome(row.signals.outcome, KILLED),
         });
       },
     });
     const module = new WebAssembly.Module(guest);
     expect(wasi.descriptors.get(3)).toBeDefined();
     expect(wasi.launch(new WebAssembly.Instance(module, wasi.imports(module)))).toBe(7);
-    expect(seen).toEqual([{ arbiter: ArbiterState.EXITING, preopen: true }]);
+    expect(seen).toEqual([
+      {
+        arbiter: ArbiterState.EXITING,
+        preopen: true,
+        killer: expect.objectContaining({ kind: "exited", code: 7 }),
+      },
+    ]);
     expect(wasi.descriptors.get(3)).toBeUndefined();
+    expect(readOutcome(row.signals.outcome)).toMatchObject({ kind: "exited", code: 7 });
     // A sibling image racing this exit can no longer seal an exec.
     expect(claimArbiterExecing(row.signals.arbiter, 2)).toBe(false);
   });
@@ -288,18 +370,52 @@ describe("T-I2: owner-granted start permits", () => {
     const { threads } = owner();
     threads.registerMain({ key: 30, handle: p.handle, generation: p.epoch, parkLane: lane().lane });
     const sibling = lane();
-    threads.admitThread(p.handle, p.epoch, {
-      key: 31,
-      parkLane: sibling.lane,
-      ack: p.row.signals.jobStopAck,
-    });
+    const ack = p.row.signals.jobStopAck;
+    threads.admitThread(p.handle, p.epoch, { key: 31, parkLane: sibling.lane, ack });
     threads.settlePermits(p.handle.pid);
     expect(sibling.permit()).toBe(PermitState.GRANTED);
     expect(threads.ready(31, p.epoch - 1)).toBeUndefined();
     expect(threads.ready(31, p.epoch)?.tid).toBe(2);
+    // Retired but not yet stopped: no readiness, and still owed in the stop quorum.
+    threads.retire(31);
+    expect(threads.ready(31, p.epoch)).toBeUndefined();
+    expect(threads.quorumAcked(p.handle.pid, p.epoch, 8)).toBe(false);
+    expect(threads.epochLive(p.handle.pid, p.epoch)).toBe(true);
     threads.imageStopped(31);
     expect(threads.ready(31, p.epoch)).toBeUndefined();
     expect(threads.ready(99, p.epoch)).toBeUndefined();
+  });
+
+  test("retirement drops every park-lane view and keeps only the quorum entry", () => {
+    const p = process();
+    const state = owner();
+    state.stopped = true;
+    const pending = lane();
+    const granted = lane();
+    const ack = p.row.signals.jobStopAck;
+    state.threads.registerMain({
+      key: 32,
+      handle: p.handle,
+      generation: p.epoch,
+      parkLane: granted.lane,
+      ack,
+    });
+    state.stopped = false;
+    state.threads.settlePermits(p.handle.pid);
+    state.stopped = true;
+    state.threads.admitThread(p.handle, p.epoch, { key: 33, parkLane: pending.lane, ack });
+    for (const key of [32, 33]) state.threads.retire(key);
+    expect(pending.permit()).toBe(PermitState.REVOKED);
+    for (const key of [32, 33]) {
+      const image = state.threads.image(key)!;
+      expect(image.retired).toBe(true);
+      expect(image.permit).toBeUndefined();
+      expect(image.park).toBeUndefined();
+    }
+    // The granted image still owes its acknowledgement; the refused one never counted.
+    expect(state.threads.quorumAcked(p.handle.pid, p.epoch, 4)).toBe(false);
+    ack.store(0, 4);
+    expect(state.threads.quorumAcked(p.handle.pid, p.epoch, 4)).toBe(true);
   });
 
   test("a retired image's pending permit is refused and its exec successor becomes main", () => {
@@ -331,30 +447,74 @@ describe("T-I2: owner-granted start permits", () => {
   });
 
   test("a Worker parked on its permit runs only after a grant and never after a revoke", async () => {
-    const parkAndDecide = async (decide: (permits: SharedArrayBuffer) => void) => {
-      const l = lane();
-      const worker = new Worker(new URL("./fixtures/t1a-permit-worker.ts", import.meta.url), {
-        workerData: { lane: l.lane },
-      });
-      cleanup.push(() => worker.terminate());
-      return new Promise<boolean>((resolve, reject) => {
-        worker.once("error", reject);
-        worker.on("message", (message: { kind: string; granted?: boolean }) => {
-          if (message.kind === "parked") decide(l.lane);
-          else resolve(message.granted!);
-        });
-      });
-    };
-    const register = (exiting: boolean) => (parkLane: SharedArrayBuffer) => {
-      const p = process();
-      if (exiting) claimArbiterExiting(p.row.signals.arbiter);
+    const register = (exiting: boolean) => (p: Process, parkLane: SharedArrayBuffer) => {
+      if (exiting) claimOutcome(p.row.signals.outcome, KILLED);
       owner().threads.registerMain({ key: 50, handle: p.handle, generation: p.epoch, parkLane });
     };
-    expect(await parkAndDecide(register(false))).toBe(true);
-    expect(await parkAndDecide(register(true))).toBe(false);
-    expect(awaitStartPermit(lane().lane, () => true)).toBe(false);
+    expect(await parkAndDecide(register(false))).toEqual({ granted: true, entered: 1 });
+    expect(await parkAndDecide(register(true))).toEqual({ granted: false, entered: 0 });
+    expect(
+      awaitStartPermit(
+        lane().lane,
+        () => true,
+        () => true,
+      ),
+    ).toBe(false);
   }, 20_000);
+
+  // The owner's epoch check and its GRANTED store are two steps; the gate runs between them.
+  for (const [label, seal] of [
+    ["a page SIGKILL", (p: Process) => void claimOutcome(p.row.signals.outcome, KILLED)],
+    ["an exec seal", sealExec],
+  ] as const) {
+    test(`${label} between the owner's check and its grant never starts guest code`, async () => {
+      let written: number | undefined;
+      const decided = await parkAndDecide((p, parkLane) => {
+        let sealed = false;
+        const threads = new OwnerThreads({
+          jobStopped: () => {
+            if (!sealed) seal(p);
+            sealed = true;
+            return false;
+          },
+        });
+        threads.registerMain({ key: 51, handle: p.handle, generation: p.epoch, parkLane });
+        written = Atomics.load(new Int32Array(parkLane), ParkLaneWord.PERMIT);
+      });
+      // The owner checked before the seal, so its store happened; the Worker's own read refused.
+      expect(written).toBe(PermitState.GRANTED);
+      expect(decided).toEqual({ granted: false, entered: 0 });
+    }, 20_000);
+  }
 });
+
+/** The permit fixture Worker, parked on a fresh lane of a fresh process until `decide` runs. */
+async function parkAndDecide(
+  decide: (p: Process, parkLane: SharedArrayBuffer) => void,
+): Promise<{ granted: boolean; entered: number }> {
+  const p = process();
+  const l = lane();
+  const entered = new Int32Array(new SharedArrayBuffer(4));
+  const guest = await compileWat(
+    "entered.wat",
+    `(module
+      (import "env" "entered" (func $entered))
+      (start $entered))`,
+  );
+  const transport: WorkerProcessTransport = p.transport;
+  const worker = new Worker(new URL("./fixtures/t1a-permit-worker.ts", import.meta.url), {
+    workerData: { lane: l.lane, transport, guest, entered },
+  });
+  cleanup.push(() => worker.terminate());
+  const granted = await new Promise<boolean>((resolve, reject) => {
+    worker.once("error", reject);
+    worker.on("message", (message: { kind: string; granted?: boolean }) => {
+      if (message.kind === "parked") decide(p, l.lane);
+      else resolve(message.granted!);
+    });
+  });
+  return { granted, entered: Atomics.load(entered, 0) };
+}
 
 function waitInput(width: 4 | 8): WaitWorkerInput {
   return {
@@ -410,6 +570,7 @@ describe("T-I7: supervised wait wake", () => {
 interface FakeProvider {
   readonly provider: ThreadAttachmentProvider;
   live: number;
+  attaches: number;
   closes: number;
   readonly detaches: DetachWitness[];
   witness?: () => void;
@@ -419,12 +580,13 @@ function fakeProvider(
   name: string,
   options: { readonly refuse?: boolean; readonly settle?: Promise<void> } = {},
 ): FakeProvider {
-  const fake: Omit<FakeProvider, "provider"> = { live: 0, closes: 0, detaches: [] };
+  const fake: Omit<FakeProvider, "provider"> = { live: 0, attaches: 0, closes: 0, detaches: [] };
   const provider: ThreadAttachmentProvider = {
     name,
     attach: (_thread, witness) => {
       if (options.refuse) throw new Error(`${name} refused`);
       fake.live++;
+      fake.attaches++;
       fake.witness = () => witness.noMoreAccess();
       return name;
     },
@@ -483,6 +645,66 @@ describe("thread attachment lifecycle", () => {
     expect(reservations.snapshot().reservedBytes).toBe(baseline);
   });
 
+  test("I13: an owner refusal after the filesystem attach releases the lane and the park", async () => {
+    const platform = declareSharedMemoryPlatform({
+      kind: "bounded",
+      budgetBytes: bytes(1024 * 1024),
+      counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+    });
+    const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+    const baseline = reservations.snapshot().reservedBytes;
+    const hold = new ThreadParkHold(reservations, 8, false);
+    const lanes: boolean[] = [];
+    let portClosed = false;
+    // The kernel's park hold stands for the lane the connect claims; its revocation lets it go.
+    let kernel: ReturnType<ThreadParkHold["vfsHold"]> | undefined;
+    const epoch = new ThreadAttachmentEpoch(
+      1,
+      [
+        parkAttachment(hold, () => () => {}),
+        filesystemAttachment(
+          {
+            connect: () => {
+              kernel = hold.vfsHold();
+              return {
+                port: {
+                  close: () => {
+                    portClosed = true;
+                  },
+                },
+              } as never;
+            },
+            revoke: async () => {
+              await Bun.sleep(1);
+              kernel?.release();
+            },
+            stopped: (proven) => lanes.push(proven),
+          },
+          (error) => {
+            throw error;
+          },
+        ),
+        ownerAttachment({
+          register: () => {
+            throw new Error("owner refused");
+          },
+          retire() {},
+          stopped() {},
+        }),
+      ],
+      () => {},
+    );
+    expect(() => epoch.attach({ tid: MAIN_THREAD_ID })).toThrow("owner refused");
+    expect(portClosed).toBe(true);
+    // The lane record is released as unmapped: no Worker ever held it.
+    expect(lanes).toEqual([true]);
+    // No later revocation reaches the detached attachment, so the detach itself revokes the
+    // kernel's lane, which unpins the park.
+    expect(hold.isReleased).toBe(false);
+    await until(() => hold.isReleased, "the kernel lane release");
+    expect(reservations.snapshot().reservedBytes).toBe(baseline);
+  });
+
   test("T-I6: revoke waits for a delayed settlement, and a repeat rejoins it", async () => {
     const settled = Promise.withResolvers<void>();
     const slow = fakeProvider("graphics", { settle: settled.promise });
@@ -536,11 +758,45 @@ describe("thread attachment lifecycle", () => {
     expect((caught(() => epoch.attach({ tid: 3 })) as ProcessError).errno).toBe(ProcessErrno.AGAIN);
     epoch.detach({ tid: 1 }, DetachWitness.STOPPED);
     expect(provider.closes).toBe(0);
-    epoch.detach({ tid: 2 }, DetachWitness.UNPROVEN);
     epoch.detach({ tid: 2 }, DetachWitness.STOPPED);
+    expect(provider.closes).toBe(1);
     epoch.retire();
     expect(provider.closes).toBe(1);
-    expect(provider.detaches).toEqual([DetachWitness.STOPPED, DetachWitness.UNPROVEN]);
+    expect(provider.detaches).toEqual([DetachWitness.STOPPED, DetachWitness.STOPPED]);
+  });
+
+  test("an unproven stop keeps the provider open as debt until its own witness", () => {
+    const provider = fakeProvider("graphics");
+    const epoch = new ThreadAttachmentEpoch(2, [provider.provider], () => {});
+    epoch.attach({ tid: 1 });
+    epoch.detach({ tid: 1 }, DetachWitness.UNPROVEN);
+    epoch.retire();
+    // Debt is no proof: neither a later stop report nor retirement closes the provider.
+    epoch.detach({ tid: 1 }, DetachWitness.STOPPED);
+    epoch.retire();
+    expect(epoch.step("graphics", 1)).toBe(AttachmentStep.UNPROVEN);
+    expect(provider.closes).toBe(0);
+    expect(provider.detaches).toEqual([DetachWitness.UNPROVEN]);
+    provider.witness!();
+    expect(provider.closes).toBe(1);
+    expect(provider.detaches).toEqual([DetachWitness.UNPROVEN]);
+  });
+
+  test("a witnessed provider is withheld from every later attach of the epoch", () => {
+    const graphics = fakeProvider("graphics");
+    const lanes = fakeProvider("fs");
+    const epoch = new ThreadAttachmentEpoch(5, [lanes.provider, graphics.provider], () => {});
+    expect(epoch.attach({ tid: 1 })).toEqual({ fs: "fs", graphics: "graphics" });
+    graphics.witness!();
+    expect(graphics.closes).toBe(1);
+    expect(epoch.attach({ tid: 2 })).toEqual({ fs: "fs", graphics: null });
+    expect(graphics.attaches).toBe(1);
+    expect(epoch.step("graphics", 2)).toBeUndefined();
+    // Revoke and detach of the later thread never reach the closed provider.
+    void epoch.revoke({ tid: 2 });
+    epoch.detach({ tid: 2 }, DetachWitness.STOPPED);
+    expect(graphics.detaches).toEqual([DetachWitness.PROVIDER]);
+    expect(graphics.closes).toBe(1);
   });
 
   test("a synchronous revoke refusal is rethrown after every provider was revoked", () => {
@@ -562,6 +818,138 @@ describe("thread attachment lifecycle", () => {
     epoch.attach({ tid: 1 });
     expect(() => epoch.revoke({ tid: 1 })).toThrow("fs revoke failed");
     expect(revoked).toEqual(["fs", "owner"]);
+  });
+});
+
+describe("owner retirement at the service boundary", () => {
+  interface ServiceRoot {
+    readonly threads: OwnerThreads;
+    readonly jobControl: { readonly logicalMembers: Map<number, Map<string, unknown>> };
+  }
+  const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+
+  function ownerService() {
+    const root = createWorkerProcessTransport({ capacity: 8 });
+    const registry = new PipePublicationRegistry();
+    registry.registerProcess(root.pid);
+    const posted: OwnerPageMessage[] = [];
+    const onPosted: ((message: OwnerPageMessage) => void)[] = [];
+    const service = new ProcessOwnerService({
+      postMessage(message: OwnerPageMessage) {
+        posted.push(message);
+        for (const hook of onPosted) hook(message);
+      },
+    });
+    cleanup.push(() => service.stop());
+    service.handle({ type: "doorbell", doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES) });
+    service.handle({
+      type: "root",
+      key: 1,
+      directory: root.directory,
+      identity: root.identity,
+      pipeRegistry: registry.handle(),
+      vfsAllocator: new SharedArrayBuffer(8),
+    });
+    const ownerRoot = (service as unknown as { roots: Map<number, ServiceRoot> }).roots.get(1)!;
+    const child = reserveOwnerChild(root);
+    const row = workerProcessState(child);
+    const epoch = controlLoad(row.imageAdmission, 0);
+    const logicalPid = row.processIdentity.pid;
+    const register = (key: number) => {
+      const area = allocateOwnerRequestArea();
+      service.handle({
+        type: "image",
+        key,
+        root: 1,
+        directory: child.directory,
+        slot: child.slot,
+        pid: child.pid,
+        generation: epoch,
+        vfsPid: 1000 + key,
+        caller,
+        lane: area.lane,
+        body: area.body,
+        parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
+      });
+    };
+    const stopped = (key: number) =>
+      service.handle({
+        type: "image-stopped",
+        root: 1,
+        logicalPid,
+        pid: child.pid,
+        generation: epoch,
+        key,
+      });
+    const member = () => ownerRoot.jobControl.logicalMembers.get(logicalPid)?.size ?? 0;
+    return { service, posted, onPosted, ownerRoot, child, row, epoch, register, stopped, member };
+  }
+
+  test("a retired image drops its park views before image-settled and stays owed until stopped", async () => {
+    const o = ownerService();
+    o.register(10);
+    const { threads } = o.ownerRoot;
+    expect(threads.image(10)?.phase).toBe(ThreadImagePhase.GRANTED);
+    expect(o.member()).toBe(1);
+    let viewsAtSettle: unknown;
+    const recordViews = (message: OwnerPageMessage) => {
+      if (message.type !== "image-settled") return;
+      const image = threads.image(10);
+      viewsAtSettle = { permit: image?.permit, park: image?.park };
+    };
+    o.onPosted.push(recordViews);
+    o.service.handle({ type: "retire-image", key: 10 });
+    const settled = (message: OwnerPageMessage) => message.type === "image-settled";
+    await until(() => o.posted.some(settled), "image-settled");
+    // The page may release the park on this message: the owner no longer maps it.
+    expect(viewsAtSettle).toEqual({ permit: undefined, park: undefined });
+    // image-stopped is delayed: the retired image reports no readiness but stays in the quorum.
+    expect(threads.ready(10, o.epoch)).toBeUndefined();
+    expect(threads.quorumAcked(o.child.pid, o.epoch, 3)).toBe(false);
+    expect(o.member()).toBe(1);
+    o.stopped(10);
+    expect(threads.image(10)).toBeUndefined();
+    expect(o.member()).toBe(0);
+  });
+
+  test("the logical member stays while a sibling image of its epoch owes a stop witness", () => {
+    const o = ownerService();
+    o.register(20);
+    const { threads } = o.ownerRoot;
+    const handle = { directory: o.child.directory, slot: o.child.slot, pid: o.child.pid };
+    threads.admitThread(handle, o.epoch, {
+      key: 21,
+      parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
+      ack: o.row.signals.jobStopAck,
+    });
+    threads.settlePermits(o.child.pid);
+    expect(threads.image(21)?.phase).toBe(ThreadImagePhase.GRANTED);
+    o.stopped(20);
+    expect(o.member()).toBe(1);
+    expect(threads.quorumAcked(o.child.pid, o.epoch, 5)).toBe(false);
+    o.stopped(21);
+    expect(o.member()).toBe(0);
+  });
+
+  test("a page-held command channel is never a granted CPU image", () => {
+    const o = ownerService();
+    const area = allocateOwnerRequestArea();
+    o.service.handle({
+      type: "image",
+      key: 30,
+      root: 1,
+      directory: o.child.directory,
+      slot: o.child.slot,
+      pid: o.child.pid,
+      generation: o.epoch,
+      vfsPid: 1030,
+      caller,
+      lane: area.lane,
+      body: area.body,
+      hostCommand: true,
+    });
+    expect(o.ownerRoot.threads.image(30)).toBeUndefined();
+    expect(o.ownerRoot.threads.quorumAcked(o.child.pid, o.epoch, 1)).toBeUndefined();
   });
 });
 
@@ -617,6 +1005,45 @@ describe("ABORT signal mode", () => {
       (call $exit (i32.const 4))`);
     expect(await run(wasm)).toMatchObject({ kind: "signaled", code: Signal.SIGABRT });
   }, 30_000);
+
+  test("in a Phase 1 fork child, commits the simulated child's SIGABRT and returns the landing indicator", () => {
+    const signals = createLocalSignalTransport();
+    const signalView = createWorkerSignalView(signals)!;
+    const landed: number[] = [];
+    // The fork controller's hook: commit the child's exit and report a pending landing.
+    signalView.onTerminalSignal = (signal) => {
+      landed.push(signal);
+      return 1;
+    };
+    let checks = 0;
+    const unexpected = () => {
+      throw new Error("a fork child's ABORT reached the physical process");
+    };
+    const backend = createManagedSignalBackend({
+      service: {} as never,
+      pid: 7,
+      signalView,
+      signals,
+      inChildMode: () => true,
+      hasPendingLanding: () => false,
+      assertNotLanding() {},
+      checkActive: () => {
+        checks++;
+      },
+      checkFatal() {},
+      afterJobControlAction() {},
+      notifyLocalWake() {},
+      view: unexpected,
+      runResult: (operation) => operation(),
+      exitWasi: unexpected,
+      exitSignal: unexpected,
+    });
+    const imports = createSignalHandlers(() => backend);
+    expect(imports.signal(Signal.SIGABRT, RuntimeSignalMode.ABORT)).toBe(1);
+    expect(landed).toEqual([Signal.SIGABRT]);
+    expect(checks).toBeGreaterThan(0);
+    expect(readOutcome(signals.outcome)).toBeNull();
+  });
 
   test("refuses any other signal with EINVAL and leaves the process running", async () => {
     const wasm = await guest(`
