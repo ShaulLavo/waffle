@@ -935,20 +935,11 @@ export class ProcessABI {
     const descriptors = this.options.descriptors;
     let fds: readonly [number, number];
     try {
-      fds = descriptors.addPipe(
-        describeResource(endpoints[0]),
-        describeResource(endpoints[1]),
-        {
-          rightsBase: READ | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
-          rightsInheriting: 0n,
-          cloexec,
-        },
-        {
-          rightsBase: WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
-          rightsInheriting: 0n,
-          cloexec,
-        },
-      );
+      fds = descriptors.addPipe(describeResource(endpoints[0]), describeResource(endpoints[1]), {
+        readBase: READ | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
+        writeBase: WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
+        cloexec,
+      });
     } catch (error) {
       // Neither end stayed in the table; closing an end its descriptor already closed is a no-op.
       endpoints[0].close?.();

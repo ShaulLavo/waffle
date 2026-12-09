@@ -6,13 +6,14 @@ import {
   DescriptorTable,
   type Stream,
 } from "../core/descriptors.js";
-import type { DescriptorControl } from "../core/filesystem.js";
+import { FilesystemError, type DescriptorControl } from "../core/filesystem.js";
 import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
   RIGHT_FD_WRITE,
   RIGHT_POLL_FD_READWRITE,
 } from "../core/rights.js";
+import { ENFILE } from "../core/control/errno.js";
 import { SlotKind } from "../core/slot-kind.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { exportExactSpawnBindings } from "../proc/owner/exact-bindings.js";
@@ -67,8 +68,7 @@ function tablePipe(lane: KernelLane, cloexec = false): TablePipe {
   const [readFd, writeFd] = lane.wasi.descriptors.addPipe(
     describeResource(pipe.retain(PARENT, "read")),
     describeResource(pipe.retain(PARENT, "write")),
-    { rightsBase: PIPE_READ_RIGHTS, rightsInheriting: 0n, cloexec },
-    { rightsBase: PIPE_WRITE_RIGHTS, rightsInheriting: 0n, cloexec },
+    { readBase: PIPE_READ_RIGHTS, writeBase: PIPE_WRITE_RIGHTS, cloexec },
   );
   return { readFd, writeFd, reader, writer };
 }
@@ -225,12 +225,10 @@ test("pipe() on a full kernel table installs neither end", () => {
     const read = pipe.retain(PARENT, "read");
     const write = pipe.retain(PARENT, "write");
     expect(() =>
-      table.addPipe(
-        describeResource(read),
-        describeResource(write),
-        { rightsBase: PIPE_READ_RIGHTS, rightsInheriting: 0n },
-        { rightsBase: PIPE_WRITE_RIGHTS, rightsInheriting: 0n },
-      ),
+      table.addPipe(describeResource(read), describeResource(write), {
+        readBase: PIPE_READ_RIGHTS,
+        writeBase: PIPE_WRITE_RIGHTS,
+      }),
     ).toThrow(RangeError);
     expect(table.snapshotAll()).toHaveLength(before);
     // The free kernel fd is still free.
@@ -315,4 +313,26 @@ test("a fork child keeps its parent's pipe and terminal slots and leaves them to
   } finally {
     await sharedFs.dispose();
   }
+});
+
+test("pipe() on a kernel out of pipe ids fails with ENFILE and installs neither end", () => {
+  withLane((lane) => {
+    const table = lane.wasi.descriptors;
+    const before = table.snapshotAll().length;
+    lane.fs.descriptorControl!.installPipe = () => -ENFILE;
+    const pipe = new PipeController({ capacity: 64 });
+    let failure: unknown;
+    try {
+      table.addPipe(
+        describeResource(pipe.retain(PARENT, "read")),
+        describeResource(pipe.retain(PARENT, "write")),
+        { readBase: PIPE_READ_RIGHTS, writeBase: PIPE_WRITE_RIGHTS },
+      );
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(FilesystemError);
+    expect((failure as FilesystemError).errno).toBe(ENFILE);
+    expect(table.snapshotAll()).toHaveLength(before);
+  });
 });

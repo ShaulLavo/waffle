@@ -306,7 +306,9 @@ export interface SlotClose {
   readonly incarnation: number;
 }
 
+/** A `CLOSE_MANY` entry: its fd, then at this offset its expected incarnation. */
 const CLOSE_ENTRY_BYTES = 8;
+const CLOSE_ENTRY_INCARNATION = 4;
 
 /**
  * Close `slots` in as few `CLOSE_MANY` requests as the lane payload allows; a slot already
@@ -322,7 +324,7 @@ export function closeSlots(client: VfsGuestClient, slots: readonly SlotClose[], 
     for (let index = 0; index < count; index++) {
       const slot = slots[start + index]!;
       view.setUint32(index * CLOSE_ENTRY_BYTES, slot.fd, true);
-      view.setUint32(index * CLOSE_ENTRY_BYTES + 4, slot.incarnation, true);
+      view.setUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, slot.incarnation, true);
     }
     const reply = client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload);
     if (errno === 0) errno = reply.errno;
@@ -338,7 +340,7 @@ export function decodeSlotCloses(payload: Uint8Array, count: number): readonly S
   const view = new DataView(payload.buffer, payload.byteOffset, count * CLOSE_ENTRY_BYTES);
   return Array.from({ length: count }, (_, index) => ({
     fd: view.getUint32(index * CLOSE_ENTRY_BYTES, true),
-    incarnation: view.getUint32(index * CLOSE_ENTRY_BYTES + 4, true),
+    incarnation: view.getUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, true),
   }));
 }
 

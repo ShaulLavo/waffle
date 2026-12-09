@@ -15,6 +15,7 @@ import {
   mapForEach,
 } from "../proc/intrinsics/core.ts";
 import { DeviceEndpoint, type DeviceEndpointValue, SlotKind } from "./slot-kind.js";
+import { FilesystemError } from "./filesystem.js";
 import type {
   DescriptorControl,
   FileHandle,
@@ -25,7 +26,7 @@ import type {
   SlotCacheSnapshot,
   SlotGrantView,
 } from "./filesystem.js";
-import { EBADF, ESTALE } from "./control/errno.js";
+import { EBADF, EMFILE, ENFILE, ESTALE } from "./control/errno.js";
 import { NodeKinds } from "./node-kinds.js";
 import { SLOT_CLOSED } from "./slot-closed.js";
 
@@ -150,6 +151,12 @@ export interface DescriptorRightCheck {
   readonly anyOf?: boolean;
 }
 /** Per-binding attributes a new descriptor starts with. */
+/** The rights `pipe()` grants its two ends; both ends share one close-on-exec flag. */
+export interface PipeRights {
+  readonly readBase: bigint;
+  readonly writeBase: bigint;
+  readonly cloexec?: boolean;
+}
 export interface DescriptorRights {
   rightsBase: bigint;
   rightsInheriting: bigint;
@@ -252,17 +259,19 @@ interface ForkTableSnapshot {
   readonly next: number;
 }
 let nextTableId = 1;
-/** WASI `EMFILE`: the kernel's descriptor table is full. */
-const WASI_EMFILE = 33;
-/** The error a refused kernel bind throws; a full kernel table reads as a full descriptor table. */
 /** Whether `resource` is a pipe end the kernel installs in `INSTALL_PIPE`'s `secondary` role. */
 function isPipeEnd(resource: Resource, secondary: boolean): boolean {
   if (!isStream(resource)) return false;
   const endpoint = resource.kernelEndpoint;
   return endpoint?.slotKind === SlotKind.PIPE && endpoint.secondary === secondary;
 }
+/**
+ * The error a refused kernel bind throws. A full kernel table reads as a full descriptor table,
+ * and a kernel out of pipe ids reaches the guest as ENFILE.
+ */
 function bindFailure(bound: number): Error {
-  if (bound === -WASI_EMFILE) return new RangeError("descriptor table is full");
+  if (bound === -EMFILE) return new RangeError("descriptor table is full");
+  if (bound === -ENFILE) return new FilesystemError(ENFILE, "kernel open file limit reached");
   return new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
 }
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
@@ -933,9 +942,18 @@ export class DescriptorTable {
   addPipe(
     read: OpenDescription,
     write: OpenDescription,
-    readRights: DescriptorRights,
-    writeRights: DescriptorRights,
+    rights: PipeRights,
   ): readonly [number, number] {
+    const readRights = {
+      rightsBase: rights.readBase,
+      rightsInheriting: 0n,
+      cloexec: rights.cloexec,
+    };
+    const writeRights = {
+      rightsBase: rights.writeBase,
+      rightsInheriting: 0n,
+      cloexec: rights.cloexec,
+    };
     const pair = this.#bindPipe(this.#binding(read, readRights), this.#binding(write, writeRights));
     if (!pair) return this.#addEach(read, write, readRights, writeRights);
     const readBinding = pair[0];
