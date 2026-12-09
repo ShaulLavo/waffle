@@ -944,7 +944,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           failures.push(new Error("Display retirement is retained"));
         if (failures.length !== beforeDisplay) throwFailures();
         // Unsettled socket cleanup needs the filesystem: retain it like a failed physical stop.
-        const networkFailed = await networkSlot.retire(attempt);
+        const networkRetirement = networkSlot.retire(attempt);
+        const networkFailed = networkRetirement ? await networkRetirement : false;
         let finalized = false;
         return async () => {
           const stopErrors: unknown[] = [];
