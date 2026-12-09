@@ -1,5 +1,6 @@
 import type { RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { ForkExitMode } from "../kernel/fork-exit-mode.js";
 import type { KernelProcessTable } from "../kernel/process-table.js";
 import type { AuthorityRequest } from "../transport/authority-lane.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
@@ -101,7 +102,7 @@ export class SpawnHost {
         return this.exitForkChild(req.childContextKey, req.mode);
       case KernelRequestType.EXIT_PROCESS:
         if (req.retiresChildContextKey !== undefined) {
-          await this.exitForkChild(req.retiresChildContextKey, "exit");
+          await this.exitForkChild(req.retiresChildContextKey, ForkExitMode.EXIT);
         }
         return table.exitProcess(req.pid);
       case KernelRequestType.ATTACH_SPAWNED_LANE:
@@ -222,13 +223,13 @@ export class SpawnHost {
     try {
       dispatcher.bindLaneToForkChild(parentLaneId, child);
     } catch (err) {
-      void this.exitForkChild(child.childContextKey, "exit").catch(() => {});
+      void this.exitForkChild(child.childContextKey, ForkExitMode.EXIT).catch(() => {});
       throw err;
     }
     return child.childContextKey;
   }
 
-  private exitForkChild(childContextKey: bigint, mode: "exit" | "exec-commit"): Promise<void> {
+  private exitForkChild(childContextKey: bigint, mode: ForkExitMode): Promise<void> {
     const { dispatcher, processTable } = this.kernel;
     return processTable.exitForkChild(childContextKey, mode, (parentContextKey) => {
       dispatcher.rebindLaneFromForkChild(childContextKey, parentContextKey);
@@ -239,7 +240,7 @@ export class SpawnHost {
     const { dispatcher, processTable } = this.kernel;
     await dispatcher.detachLaneSettled(laneId);
     const forkChildKeys = processTable.listForkChildrenByAuthority(laneId);
-    await Promise.all(forkChildKeys.map((key) => this.exitForkChild(key, "exit")));
+    await Promise.all(forkChildKeys.map((key) => this.exitForkChild(key, ForkExitMode.EXIT)));
     await processTable.reapPending(laneId);
   }
 
@@ -250,7 +251,7 @@ export class SpawnHost {
     const { supervisor, processTable, dispatcher } = this.kernel;
     // Retire any fork child context idempotently before hydrating or refusing the successor (I7).
     if (req.retiresChildContextKey !== undefined) {
-      await this.exitForkChild(req.retiresChildContextKey, "exec-commit");
+      await this.exitForkChild(req.retiresChildContextKey, ForkExitMode.EXEC_COMMIT);
     }
     // A lane id already attached belongs to another request: refuse it and leave it untouched.
     if (supervisor.hasLane(req.laneId)) {

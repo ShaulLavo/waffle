@@ -47,7 +47,7 @@ import {
   WORD_STATE,
   WORD_WAIT_SEQ,
 } from "../../vfs/transport/lane-layout.js";
-import { ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
+import { forkExitModeToWire, type ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
 import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import {
   atomicsAdd,
@@ -310,7 +310,7 @@ export class LaneKernel {
         flags: 0,
         arg0: BigInt(parentLaneId),
         arg1: childContextKey,
-        arg2: mode === ForkExitMode.EXEC_COMMIT ? 1n : 0n,
+        arg2: BigInt(forkExitModeToWire(mode)),
         readReply: "none",
       });
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);

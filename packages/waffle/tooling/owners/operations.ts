@@ -529,12 +529,51 @@ function declaredMessageMembers(
   return { members: messageVariantTypes(type, checker, decl), symbol };
 }
 
-/** The text of a string literal, or of a named constant whose type is that single literal. */
+const freezeCallees: ReadonlySet<string> = new Set(["freeze", "objectFreeze"]);
+
+function isConstAssertion(node: ts.Node): boolean {
+  return (
+    ts.isAsExpression(node) &&
+    ts.isTypeReferenceNode(node.type) &&
+    node.type.typeName.getText() === "const"
+  );
+}
+
+/** Whether the table literal sits in a `const` declaration, frozen or asserted `as const`. */
+function isFixedConstTable(table: ts.ObjectLiteralExpression): boolean {
+  let fixed = false;
+  let node: ts.Node = table;
+  while (node.parent) {
+    const parent: ts.Node = node.parent;
+    if (ts.isVariableDeclaration(parent))
+      return fixed && (ts.getCombinedNodeFlags(parent) & ts.NodeFlags.Const) !== 0;
+    if (ts.isCallExpression(parent) && freezeCallees.has(calleeName(parent.expression) ?? ""))
+      fixed = true;
+    else if (isConstAssertion(parent)) fixed = true;
+    else if (!ts.isParenthesizedExpression(parent) && !ts.isSatisfiesExpression(parent))
+      return false;
+    node = parent;
+  }
+  return false;
+}
+
+/**
+ * The text of a string literal, or of a member of a frozen `const` table written as
+ * `Table.NAME` whose value is a string literal. Anything else, such as a computed key or a
+ * record looked up by runtime state, is not a fixed label and resolves to nothing.
+ */
 function stringLiteralText(expr: ts.Expression, checker: ts.TypeChecker): string | undefined {
   const node = unwrapExpr(expr);
   if (ts.isStringLiteralLike(node)) return node.text;
-  const type = checker.getTypeAtLocation(node);
-  return type.isStringLiteral() ? type.value : undefined;
+  if (!ts.isPropertyAccessExpression(node)) return undefined;
+  const member = checker
+    .getSymbolAtLocation(node.name)
+    ?.declarations?.find(ts.isPropertyAssignment);
+  if (!member) return undefined;
+  const value = unwrapExpr(member.initializer);
+  if (!ts.isStringLiteralLike(value) || !ts.isObjectLiteralExpression(member.parent))
+    return undefined;
+  return isFixedConstTable(member.parent) ? value.text : undefined;
 }
 
 function isVoidReturnExpr(expr: ts.Expression | undefined): boolean {

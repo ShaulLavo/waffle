@@ -1439,12 +1439,12 @@ export class ProcessOwnerHost {
         this.settleTtyTransferRetain(message);
         return;
       case OwnerPageType.FENCE_FORK_CONTEXT:
-        void this.handleForkPageControl(message.id, "fork-context-fenced", () =>
+        void this.handleForkPageControl(message.id, OwnerControlType.FORK_CONTEXT_FENCED, () =>
           this.options.fenceForkContext?.(message.imageKey),
         );
         return;
       case OwnerPageType.RESUME_FORK_CONTEXT:
-        void this.handleForkPageControl(message.id, "fork-context-resumed", () =>
+        void this.handleForkPageControl(message.id, OwnerControlType.FORK_CONTEXT_RESUMED, () =>
           this.options.resumeForkContext?.(message.imageKey, message.target),
         );
         return;
