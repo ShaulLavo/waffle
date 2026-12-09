@@ -30,6 +30,7 @@ import {
   type WorkerDescriptorCodec,
   type WorkerProcessTransport,
 } from "./worker-client.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 export interface WorkerPipeDescriptorToken {
   kind: "pipe";
@@ -46,7 +47,9 @@ export interface WorkerTtyDescriptorToken extends BootstrapClaimed {
   transferId?: number;
 }
 export function isWorkerPipeDescriptorToken(token: unknown): token is WorkerPipeDescriptorToken {
-  return typeof token === "object" && token !== null && "kind" in token && token.kind === "pipe";
+  return (
+    typeof token === "object" && token !== null && "kind" in token && token.kind === NodeKinds.PIPE
+  );
 }
 export function isWorkerTtyDescriptorToken(token: unknown): token is WorkerTtyDescriptorToken {
   return typeof token === "object" && token !== null && "kind" in token && token.kind === "tty";
@@ -104,7 +107,10 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
         throw new TypeError(`unsupported worker descriptor: ${descriptor.resource.kind}`);
       }
       const endpoint = descriptor.resource.forProcess(pid);
-      return { kind: "pipe", endpoint: endpoint.handle() } satisfies WorkerPipeDescriptorToken;
+      return {
+        kind: NodeKinds.PIPE,
+        endpoint: endpoint.handle(),
+      } satisfies WorkerPipeDescriptorToken;
     },
     import(token, pid): OpenDescription {
       if (isWorkerTtyDescriptorToken(token)) {
@@ -125,7 +131,7 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
           };
           return new OpenDescription(
             {
-              kind: "terminal",
+              kind: NodeKinds.TERMINAL,
               read: () => 0,
               write: () => 0,
               readiness: () => ({ readable: false, writable: false, hangup: false }),
@@ -195,7 +201,7 @@ export function retainSuccessorToken(
   if (!isWorkerPipeDescriptorToken(token)) return undefined;
   if (token.endpoint.pid !== pid) throw new TypeError("pipe descriptor belongs to another process");
   const endpoint = attachPipeEndpoint(token.endpoint, options).retainSuccessor();
-  return { kind: "pipe", endpoint: endpoint.handle() };
+  return { kind: NodeKinds.PIPE, endpoint: endpoint.handle() };
 }
 
 interface WorkerPipeHostBaseOptions {

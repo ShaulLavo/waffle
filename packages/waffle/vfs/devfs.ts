@@ -19,6 +19,8 @@ import type {
   SyncResult,
   VolumeId,
 } from "./types.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { SyntheticName } from "../core/synthetic-names.js";
 
 const utf8Encoder = new TextEncoder();
 const MAX_CRYPTO_CHUNK = 65_536;
@@ -43,18 +45,18 @@ interface StaticDevEntry {
 
 const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
   {
-    nameBytes: utf8Encoder.encode("null"),
+    nameBytes: utf8Encoder.encode(SyntheticName.NULL),
     ino: INO_NULL,
-    kind: "device",
+    kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
-    deviceId: "null",
+    deviceId: SyntheticName.NULL,
     versionTag: "dev:null",
   },
   {
     nameBytes: utf8Encoder.encode("ptmx"),
     ino: INO_PTMX,
-    kind: "device",
+    kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
     deviceId: "ptmx",
@@ -63,7 +65,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
   {
     nameBytes: utf8Encoder.encode("pts"),
     ino: INO_PTS_DIR,
-    kind: "directory",
+    kind: NodeKinds.DIRECTORY,
     mode: 0o755,
     nlink: 2n,
     deviceId: undefined,
@@ -72,7 +74,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
   {
     nameBytes: utf8Encoder.encode("tty"),
     ino: INO_TTY,
-    kind: "device",
+    kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
     deviceId: "tty",
@@ -81,7 +83,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
   {
     nameBytes: utf8Encoder.encode("urandom"),
     ino: INO_URANDOM,
-    kind: "device",
+    kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
     deviceId: "urandom",
@@ -90,7 +92,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
   {
     nameBytes: utf8Encoder.encode("zero"),
     ino: INO_ZERO,
-    kind: "device",
+    kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
     deviceId: "zero",

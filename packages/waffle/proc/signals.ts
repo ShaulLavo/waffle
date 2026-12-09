@@ -252,15 +252,15 @@ export function mirrorSignalDisposition(
   interrupt?: ControlCells,
 ): SignalDispositionOutcome {
   checkedSignalNumber(signal);
-  if (signal === Signal.SIGKILL || signal === Signal.SIGSTOP) return "none";
+  if (signal === Signal.SIGKILL || signal === Signal.SIGSTOP) return SignalDispositionOutcome.NONE;
   const kept = keepsPending(signal, disposition)
     ? SIGNAL_ANY_PENDING | SIGNAL_BLOCKED
     : SIGNAL_BLOCKED;
   const { fatal, stop } = updateCell(state, signal, (previous) => disposition | (previous & kept));
   if (interrupt && disposition !== SignalDisposition.HANDLE) releaseHint(state, signal, interrupt);
   else if (interrupt) rearmPendingSignal(state, interrupt);
-  if (fatal) return "fatal";
-  return stop ? "stop" : "none";
+  if (fatal) return SignalDispositionOutcome.FATAL;
+  return stop ? SignalDispositionOutcome.STOP : SignalDispositionOutcome.NONE;
 }
 /** Copy all 2-bit process-wide dispositions from a parent row onto a new `processKind: "thread"` row. */
 export function copyThreadSignalDispositions(child: ControlCells, parent: ControlCells): void {
@@ -277,7 +277,31 @@ function releaseHint(state: ControlCells, signal: number, interrupt: ControlCell
   controlCas(interrupt, 0, signal, 0);
   rearmPendingSignal(state, interrupt);
 }
-export type SignalDispositionOutcome = "none" | "fatal" | "stop";
+/** What a disposition change does to a pending signal: nothing, a fatal default, or a job stop. */
+export const SignalDispositionOutcome = objectFreeze({
+  NONE: "none",
+  FATAL: "fatal",
+  STOP: "stop",
+} as const);
+export type SignalDispositionOutcome =
+  (typeof SignalDispositionOutcome)[keyof typeof SignalDispositionOutcome];
+/** What publishing a signal to a process did. `SEALED` is internal to delivery: callers see
+ * `SETTLED`. `CONTINUE` and `SETTLED` only appear in delivery results. */
+export const SignalAction = objectFreeze({
+  DEFAULT: "default",
+  STOP: "stop",
+  CONTINUE: "continue",
+  IGNORE: "ignore",
+  HANDLED: "handled",
+  BLOCKED: "blocked",
+  SEALED: "sealed",
+  SETTLED: "settled",
+} as const);
+export type SignalAction = (typeof SignalAction)[keyof typeof SignalAction];
+export type PublishedSignalAction = Exclude<
+  SignalAction,
+  typeof SignalAction.CONTINUE | typeof SignalAction.SETTLED
+>;
 /** Change one signal's disposition and report whether an unblocked pending delivery triggered
  * a default fatal or job-stop action. SIGKILL and SIGSTOP reject disposition changes with EINVAL. */
 export function applySignalDisposition(
@@ -302,8 +326,8 @@ export function applySignalDisposition(
   const { fatal, stop } = updateCell(state, signal, (previous) => disposition | (previous & kept));
   if (interrupt && disposition !== SignalDisposition.HANDLE) releaseHint(state, signal, interrupt);
   else if (interrupt) rearmPendingSignal(state, interrupt);
-  if (fatal) return "fatal";
-  return stop ? "stop" : "none";
+  if (fatal) return SignalDispositionOutcome.FATAL;
+  return stop ? SignalDispositionOutcome.STOP : SignalDispositionOutcome.NONE;
 }
 /** The caller must synchronously claim the default terminal outcome when this returns true. */
 export function setSignalDisposition(
@@ -312,7 +336,9 @@ export function setSignalDisposition(
   disposition: number,
   interrupt?: ControlCells,
 ): boolean {
-  return applySignalDisposition(state, signal, disposition, interrupt) === "fatal";
+  return (
+    applySignalDisposition(state, signal, disposition, interrupt) === SignalDispositionOutcome.FATAL
+  );
 }
 
 /** The process's signal mask as a 64-bit set, bit `signal - 1`, read from the cells. */
@@ -459,10 +485,10 @@ export function resetImageSignalsWithStop(
   for (let signal = 1; signal <= 64; signal++) {
     if (signalDispositionUnchecked(state, signal) !== SignalDisposition.HANDLE) continue;
     const outcome = execDefaultSignal(state, signal, interrupt);
-    if (outcome === "fatal" && !fatal) {
+    if (outcome === SignalDispositionOutcome.FATAL && !fatal) {
       fatal = signal;
       if (transport) claimExecResetOutcome(transport, signal);
-    } else if (outcome === "stop" && !stop) {
+    } else if (outcome === SignalDispositionOutcome.STOP && !stop) {
       stop = signal;
     }
   }
@@ -593,8 +619,8 @@ function execDefaultSignal(
     return execTransitionUpdatedCell(signal, cell);
   });
   releaseHint(state, signal, interrupt);
-  if (fatal) return "fatal";
-  return stop ? "stop" : "none";
+  if (fatal) return SignalDispositionOutcome.FATAL;
+  return stop ? SignalDispositionOutcome.STOP : SignalDispositionOutcome.NONE;
 }
 
 function signalDispositionUnchecked(state: ControlCells, signal: number): number {
@@ -605,13 +631,10 @@ function signalDispositionUnchecked(state: ControlCells, signal: number): number
  * unblocked ignored one is discarded. An unblocked terminating default is published and
  * consumed by the same CAS, which authorizes the caller's claim. SIGKILL is not a cell
  * delivery: it cannot be blocked, ignored or handled, and always claims. */
-export function publishSignal(
-  state: ControlCells,
-  signal: number,
-): "default" | "stop" | "ignore" | "handled" | "blocked" | "sealed" {
+export function publishSignal(state: ControlCells, signal: number): PublishedSignalAction {
   checkedSignalNumber(signal);
-  if (signal === Signal.SIGKILL) return "default";
-  if (signal === Signal.SIGSTOP) return "stop";
+  if (signal === Signal.SIGKILL) return SignalAction.DEFAULT;
+  if (signal === Signal.SIGSTOP) return SignalAction.STOP;
   const { previous, fatal, stop } = updateCell(state, signal, (cell) => {
     const disposition = cell & DISPOSITION_MASK;
     if (disposition > SignalDisposition.HANDLE)
@@ -619,11 +642,13 @@ export function publishSignal(
     if (!(cell & SIGNAL_BLOCKED) && !keepsPending(signal, disposition)) return cell;
     return cell | SIGNAL_PENDING;
   });
-  if (previous & SIGNAL_SEALED) return "sealed";
-  if (fatal) return "default";
-  if (stop) return "stop";
-  if (previous & SIGNAL_BLOCKED) return "blocked";
-  return (previous & DISPOSITION_MASK) === SignalDisposition.HANDLE ? "handled" : "ignore";
+  if (previous & SIGNAL_SEALED) return SignalAction.SEALED;
+  if (fatal) return SignalAction.DEFAULT;
+  if (stop) return SignalAction.STOP;
+  if (previous & SIGNAL_BLOCKED) return SignalAction.BLOCKED;
+  return (previous & DISPOSITION_MASK) === SignalDisposition.HANDLE
+    ? SignalAction.HANDLED
+    : SignalAction.IGNORE;
 }
 /**
  * Publish one POSIX timer notification (`SIGNAL_TIMER_PENDING`) through `updateCell`.
@@ -634,10 +659,10 @@ export function publishTimerPendingBit(
   state: ControlCells,
   signal: number,
   interrupt?: ControlCells,
-): "default" | "stop" | "ignore" | "handled" | "blocked" | "sealed" {
+): PublishedSignalAction {
   checkedSignalNumber(signal);
-  if (signal === Signal.SIGKILL) return "default";
-  if (signal === Signal.SIGSTOP) return "stop";
+  if (signal === Signal.SIGKILL) return SignalAction.DEFAULT;
+  if (signal === Signal.SIGSTOP) return SignalAction.STOP;
   const { previous, next, fatal, stop } = updateCell(state, signal, (cell) => {
     const disposition = cell & DISPOSITION_MASK;
     if (disposition > SignalDisposition.HANDLE)
@@ -645,13 +670,13 @@ export function publishTimerPendingBit(
     if (!keepsPending(signal, disposition)) return cell;
     return cell | SIGNAL_TIMER_PENDING;
   });
-  if (previous & SIGNAL_SEALED) return "sealed";
-  if (fatal) return "default";
-  if (stop) return "stop";
-  if (!keepsPending(signal, previous & DISPOSITION_MASK)) return "ignore";
-  if (previous & SIGNAL_BLOCKED) return "blocked";
+  if (previous & SIGNAL_SEALED) return SignalAction.SEALED;
+  if (fatal) return SignalAction.DEFAULT;
+  if (stop) return SignalAction.STOP;
+  if (!keepsPending(signal, previous & DISPOSITION_MASK)) return SignalAction.IGNORE;
+  if (previous & SIGNAL_BLOCKED) return SignalAction.BLOCKED;
   if (isDeliverableCell(next) && interrupt) controlCas(interrupt, 0, 0, signal);
-  return "handled";
+  return SignalAction.HANDLED;
 }
 /** Clear before dispatch: removing a once handler must not reinterpret its delivered pending bit.
  * Keep the wake hint armed while another authoritative pending bit remains, including for WASI
@@ -820,7 +845,7 @@ export function createLocalSignalTransport(): SignalTransport {
   };
 }
 export interface SignalRequestResult {
-  readonly action: "default" | "stop" | "continue" | "ignore" | "handled" | "blocked" | "settled";
+  readonly action: Exclude<SignalAction, typeof SignalAction.SEALED>;
   readonly outcome: ProcessExit | null;
 }
 // Preserve KILL across writers, including publication racing an already consumed wake hint.
@@ -872,7 +897,8 @@ function requestStandaloneJobControl(
       clearSignalPendingBit(transport.signalState, STOP_SIGNALS[i]!, transport.interrupt);
     }
     const action = publishSignal(transport.signalState, Signal.SIGCONT);
-    if (action === "sealed") return { action: "settled", outcome: readOutcome(transport.outcome) };
+    if (action === SignalAction.SEALED)
+      return { action: SignalAction.SETTLED, outcome: readOutcome(transport.outcome) };
     const wasStopped =
       transport.jobStop !== undefined && (controlLoad(transport.jobStop, 0) & 0x7f) !== 0;
     if (wasStopped && transport.jobStop) {
@@ -884,23 +910,27 @@ function requestStandaloneJobControl(
     } else {
       clearWaitStopEvent(transport.outcome);
     }
-    if (action === "handled") {
+    if (action === SignalAction.HANDLED) {
       publishWake(transport, Signal.SIGCONT, localSignal);
       reconcileHandledWake(transport, Signal.SIGCONT);
-      return { action: "handled", outcome: readOutcome(transport.outcome) };
+      return { action: SignalAction.HANDLED, outcome: readOutcome(transport.outcome) };
     }
-    return { action: wasStopped ? "continue" : action, outcome: readOutcome(transport.outcome) };
+    return {
+      action: wasStopped ? SignalAction.CONTINUE : action,
+      outcome: readOutcome(transport.outcome),
+    };
   }
   clearSignalPendingBit(transport.signalState, Signal.SIGCONT, transport.interrupt);
   const action = publishSignal(transport.signalState, signal);
-  if (action === "sealed") return { action: "settled", outcome: readOutcome(transport.outcome) };
-  if (action === "ignore" || action === "blocked") {
+  if (action === SignalAction.SEALED)
+    return { action: SignalAction.SETTLED, outcome: readOutcome(transport.outcome) };
+  if (action === SignalAction.IGNORE || action === SignalAction.BLOCKED) {
     return { action, outcome: readOutcome(transport.outcome) };
   }
-  if (action === "handled") {
+  if (action === SignalAction.HANDLED) {
     publishWake(transport, signal, localSignal);
     reconcileHandledWake(transport, signal);
-    return { action: "handled", outcome: readOutcome(transport.outcome) };
+    return { action: SignalAction.HANDLED, outcome: readOutcome(transport.outcome) };
   }
   if (transport.jobStop && (controlLoad(transport.jobStop, 0) & 0x7f) === 0) {
     controlStore(transport.jobStop, 0, encodeJobStop(signal, nextStandaloneStopToken()));
@@ -909,7 +939,7 @@ function requestStandaloneJobControl(
     controlNotify(transport.interrupt, 0);
     wakeParkWord(transport.park);
   }
-  return { action: "stop", outcome: readOutcome(transport.outcome) };
+  return { action: SignalAction.STOP, outcome: readOutcome(transport.outcome) };
 }
 function reconcileHandledWake(transport: SignalTransport, signal: number): void {
   if (deliverable(transport.signalState, signal)) return;
@@ -933,17 +963,18 @@ export function requestSignal(
   if (settled) {
     if (settled.kind === "signaled" && settled.code === Signal.SIGKILL)
       publishWake(transport, Signal.SIGKILL, localSignal);
-    return { action: "settled", outcome: settled };
+    return { action: SignalAction.SETTLED, outcome: settled };
   }
   if (controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL) signal = Signal.SIGKILL;
   if (isJobControlSignal(signal))
     return requestStandaloneJobControl(transport, signal, localSignal);
   const action = publishSignal(transport.signalState, signal);
-  if (action === "sealed") return { action: "settled", outcome: readOutcome(transport.outcome) };
+  if (action === SignalAction.SEALED)
+    return { action: SignalAction.SETTLED, outcome: readOutcome(transport.outcome) };
   // A blocked signal stays pending with no wake and no outcome until its image unblocks it.
-  if (action === "ignore" || action === "blocked")
+  if (action === SignalAction.IGNORE || action === SignalAction.BLOCKED)
     return { action, outcome: readOutcome(transport.outcome) };
-  if (action === "default") {
+  if (action === SignalAction.DEFAULT) {
     const outcome = claimOutcome(
       transport.outcome,
       { kind: "signaled", code: signal },
@@ -952,10 +983,10 @@ export function requestSignal(
       localSignal,
     );
     if (outcome.kind !== "signaled" || outcome.code !== signal)
-      return { action: "settled", outcome };
+      return { action: SignalAction.SETTLED, outcome };
   }
   publishWake(transport, signal, localSignal);
-  if (action === "handled") reconcileHandledWake(transport, signal);
+  if (action === SignalAction.HANDLED) reconcileHandledWake(transport, signal);
   return { action, outcome: readOutcome(transport.outcome) };
 }
 

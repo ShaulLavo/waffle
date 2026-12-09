@@ -36,6 +36,7 @@ import {
   PagedMetadataRestoreLog,
   type PageSpillBacking,
 } from "./paged-map.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 const MAX_TREE_DEPTH = 512;
 
@@ -341,7 +342,7 @@ async function handleDirectoryFrame(ctx: ImportContext, payload: Uint8Array): Pr
     kind: MutationKind.CREATE,
     parent: parent.targetIno,
     name: dir.name,
-    nodeKind: "directory",
+    nodeKind: NodeKinds.DIRECTORY,
     mode: 0o700, // writable during restore; real mode/seals applied at finalization!
     uid: dir.metadata.uid,
     gid: dir.metadata.gid,
@@ -373,7 +374,7 @@ async function handleFileFrame(ctx: ImportContext, payload: Uint8Array): Promise
     kind: MutationKind.CREATE,
     parent: parent.targetIno,
     name: file.name,
-    nodeKind: "file",
+    nodeKind: NodeKinds.FILE,
     mode: 0o600,
     uid: file.metadata.uid,
     gid: file.metadata.gid,
@@ -492,7 +493,7 @@ async function handleFifoFrame(ctx: ImportContext, payload: Uint8Array): Promise
     kind: MutationKind.CREATE,
     parent: parent.targetIno,
     name: fifo.name,
-    nodeKind: "fifo",
+    nodeKind: NodeKinds.FIFO,
     mode: 0o600,
     uid: fifo.metadata.uid,
     gid: fifo.metadata.gid,

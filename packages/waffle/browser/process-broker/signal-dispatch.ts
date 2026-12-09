@@ -6,7 +6,12 @@ import {
   settleDirectoryJobLifetimes,
 } from "../../proc/directory.js";
 import { OutcomeCell } from "../../proc/outcome.js";
-import { requestSignal, wakeParkWord, type SignalTransport } from "../../proc/signals.js";
+import {
+  requestSignal,
+  wakeParkWord,
+  type SignalTransport,
+  SignalAction,
+} from "../../proc/signals.js";
 import type { ProcessSupervisor } from "../../proc/supervisor.js";
 import type { ProcessJob, ProcessRecord, ProcessTable } from "../../proc/table.js";
 import { checkedKillSignal, ProcessErrno, ProcessError, Signal } from "../../proc/types.js";
@@ -526,7 +531,7 @@ export class SignalDispatch {
 function publishFallbackSignal(target: SignalTransport, signal: number): boolean {
   try {
     const result = requestSignal(target, signal);
-    return result.action === "default" || result.action === "handled";
+    return result.action === SignalAction.DEFAULT || result.action === SignalAction.HANDLED;
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
     return false;

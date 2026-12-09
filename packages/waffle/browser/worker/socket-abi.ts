@@ -36,6 +36,7 @@ import {
   type KernelSocketStreamHost,
   type SocketDescriptorGrant,
 } from "./socket-client.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 /** Full WASI rights mask granted to newly created kernel sockets (`socket`, `socketpair`). */
 export const INITIAL_WASI_SOCKET_RIGHTS =
@@ -131,7 +132,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
   ): { readonly entry: Descriptor; readonly grant: SocketDescriptorGrant } | number => {
     const entry = descriptors.get(fd >>> 0);
     if (!entry) return EBADF;
-    if (entry.resource.kind !== "socket") return ENOTSOCK;
+    if (entry.resource.kind !== NodeKinds.SOCKET) return ENOTSOCK;
     const handle = entry.resource.kernelHandle;
     if (handle === undefined) return ENOTSOCK;
     if ((entry.rightsBase & requiredRight) !== requiredRight) return EACCES;

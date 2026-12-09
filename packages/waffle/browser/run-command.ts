@@ -38,6 +38,7 @@ import type { BrowserProcessBroker } from "./process-broker.js";
 import { createRuntimeTerminalCodec, hostPipeDestination } from "./runtime-terminals.js";
 import { CommandInput } from "./command-input.js";
 import { yieldTask } from "./yield-task.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const READ = 1n << 1n;
 const WRITE = 1n << 6n;
@@ -448,7 +449,7 @@ class Command {
     if (this.options.stderr !== "closed") fds.push(2);
     if (fds.length === 0) return undefined;
     const slave: Stream = {
-      kind: "terminal",
+      kind: NodeKinds.TERMINAL,
       read: () => 0,
       write: () => 0,
       readiness: () => ({ readable: true, writable: true, hangup: false }),

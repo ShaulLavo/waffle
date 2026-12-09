@@ -12,6 +12,8 @@ import {
 } from "../../core/filesystem.js";
 import { dirname, normalize } from "../../core/path.js";
 import { canonical, splitParentAndLeaf } from "./adapter-helpers.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { SyntheticName, stdioFdForName } from "../../core/synthetic-names.js";
 
 const VIRTUAL_DIRECTORIES: readonly string[] = [
   "/dev",
@@ -44,20 +46,13 @@ interface ReservedParents {
   etc?: DirIdentity;
 }
 
-function stdioAlias(name: string): number | undefined {
-  if (name === "stdin") return 0;
-  if (name === "stdout") return 1;
-  if (name === "stderr") return 2;
-  return undefined;
-}
-
 /** Direct logical alias spelling without `..`, trailing slash, or symlink hops. */
 function directLogicalAlias(path: string): number | undefined {
   const parts = path.split("/");
   const last = parts[parts.length - 1];
   if (!last || last === "." || last === ".." || parts.includes("..")) return undefined;
   const normalized = parts.filter((part) => part && part !== ".").join("/");
-  if (normalized === `dev/${last}`) return stdioAlias(last);
+  if (normalized === `dev/${last}`) return stdioFdForName(last);
   if (normalized === `dev/fd/${last}` || normalized === `proc/self/fd/${last}`) {
     return /^\d+$/.test(last) ? Number(last) : undefined;
   }
@@ -81,7 +76,7 @@ function resolveReservedDir(
     const found = fs.resolve(root, nextRel, false, true);
     if (typeof found === "number" || found.node === undefined) return undefined;
     const stat = fs.stat(found.node);
-    if (stat.kind === "symlink") {
+    if (stat.kind === NodeKinds.SYMLINK) {
       if (relPath !== "proc" || part !== "self" || !stat.procSelf) return undefined;
       const target = fs.readlink(found.node);
       if (!/^\d+$/.test(target)) return undefined;
@@ -89,12 +84,12 @@ function resolveReservedDir(
       const pidFound = fs.resolve(root, pidRel, false, true);
       if (typeof pidFound === "number" || pidFound.node === undefined) return undefined;
       const pidStat = fs.stat(pidFound.node);
-      if (pidStat.kind !== "directory") return undefined;
+      if (pidStat.kind !== NodeKinds.DIRECTORY) return undefined;
       relPath = pidRel;
       lastStat = pidStat;
       continue;
     }
-    if (stat.kind !== "directory") return undefined;
+    if (stat.kind !== NodeKinds.DIRECTORY) return undefined;
     relPath = nextRel;
     lastStat = stat;
   }
@@ -102,7 +97,7 @@ function resolveReservedDir(
 }
 
 function checkDirectorySearch(fs: FileSystem, root: FileHandle, entry: WalkEntry): number {
-  if (entry.kind !== "directory") return 54;
+  if (entry.kind !== NodeKinds.DIRECTORY) return 54;
   if (entry.relPath === undefined) return 0;
   const target = entry.relPath === "" ? "." : `${entry.relPath}/.`;
   const result = fs.resolve(root, target, false, true);
@@ -226,8 +221,8 @@ function tryOrdinaryFastPath(
     const stat = raw.node === undefined ? undefined : fs.stat(raw.node);
     const kind = stat?.kind;
     if (stat?.ttyDevice) return undefined;
-    if (kind === "symlink" && (followFinal || trailingSlash)) return undefined;
-    if (trailingSlash && kind !== undefined && kind !== "directory") return undefined;
+    if (kind === NodeKinds.SYMLINK && (followFinal || trailingSlash)) return undefined;
+    if (trailingSlash && kind !== undefined && kind !== NodeKinds.DIRECTORY) return undefined;
     return retainInode(fs, raw, trailingSlash);
   } finally {
     if (pinned.handle !== rootHandle) fs.release(pinned.handle);
@@ -299,7 +294,7 @@ class CooperativeWalk {
     if (!part) return undefined;
     const searchErr = checkDirectorySearch(this.fs, this.rootHandle, this.current);
     if (searchErr) return searchErr;
-    if (this.current.syntheticEtc && part !== "." && part !== "machine-id") return 44;
+    if (this.current.syntheticEtc && part !== "." && part !== SyntheticName.MACHINE_ID) return 44;
     if (part === ".") return undefined;
     if (part === "..") return this.up();
     const special = this.matchReserved(part);
@@ -309,9 +304,10 @@ class CooperativeWalk {
 
   private matchReserved(part: string): CooperativePathLease | number | undefined {
     const dev = this.isDevParent();
-    if (dev && part === "null") return this.finishNonAlias({ kind: "null" });
+    if (dev && part === SyntheticName.NULL)
+      return this.finishNonAlias({ kind: SyntheticName.NULL });
     if (dev) {
-      const stdio = stdioAlias(part);
+      const stdio = stdioFdForName(part);
       if (stdio !== undefined) return this.finishAlias(stdio);
     }
     if (this.isFdParent() && /^\d+$/.test(part)) {
@@ -391,8 +387,8 @@ class CooperativeWalk {
     if (typeof resolved === "number") return resolved;
     if (resolved.node === undefined) return this.finishFinalMissing(part, resolved);
     const stat = this.fs.stat(resolved.node);
-    if (stat.kind === "symlink") return this.stepFinalSymlink(resolved.node, resolved);
-    if (this.trailing() && stat.kind !== "directory") return 54;
+    if (stat.kind === NodeKinds.SYMLINK) return this.stepFinalSymlink(resolved.node, resolved);
+    if (this.trailing() && stat.kind !== NodeKinds.DIRECTORY) return 54;
     if (this.options.expectedAlias !== null) return 76;
     const ttyLease = ttyDeviceLease(stat, this.trailing());
     if (ttyLease !== undefined) return ttyLease;
@@ -400,8 +396,8 @@ class CooperativeWalk {
   }
 
   private finishFinalMissing(part: string, resolved: ResolvedPath): CooperativePathLease | number {
-    if (this.options.machineId && part === "machine-id" && this.isEtcParent()) {
-      return this.finishNonAlias({ kind: "machine-id" });
+    if (this.options.machineId && part === SyntheticName.MACHINE_ID && this.isEtcParent()) {
+      return this.finishNonAlias({ kind: SyntheticName.MACHINE_ID });
     }
     if (this.options.expectedAlias !== null) return 76;
     return retainInode(this.fs, resolved, this.trailing());
@@ -426,7 +422,7 @@ class CooperativeWalk {
   ): CooperativePathLease | number | undefined {
     const node = resolved.node!;
     const stat = this.fs.stat(node);
-    if (stat.kind === "symlink") return this.stepSymlink(prefix, node, stat);
+    if (stat.kind === NodeKinds.SYMLINK) return this.stepSymlink(prefix, node, stat);
     this.parents.push(this.current);
     this.current = { prefix, kind: stat.kind, relPath: childRel };
     return undefined;
@@ -469,10 +465,10 @@ class CooperativeWalk {
     const pidRel = `${this.current.relPath}/${target}`;
     const pidDir = this.fs.resolve(this.rootHandle, pidRel, false, true);
     if (typeof pidDir === "number" || pidDir.node === undefined) return undefined;
-    if (this.fs.stat(pidDir.node).kind !== "directory") return undefined;
+    if (this.fs.stat(pidDir.node).kind !== NodeKinds.DIRECTORY) return undefined;
     this.expansions++;
     this.parents.push(this.current);
-    this.current = { prefix: "/proc/self", kind: "directory", relPath: pidRel };
+    this.current = { prefix: "/proc/self", kind: NodeKinds.DIRECTORY, relPath: pidRel };
     return 0;
   }
 
@@ -480,14 +476,14 @@ class CooperativeWalk {
     prefix: string | undefined,
     part: string,
   ): CooperativePathLease | number | undefined {
-    if (this.options.machineId && part === "machine-id" && this.isEtcParent()) {
-      return this.finishNonAlias({ kind: "machine-id" });
+    if (this.options.machineId && part === SyntheticName.MACHINE_ID && this.isEtcParent()) {
+      return this.finishNonAlias({ kind: SyntheticName.MACHINE_ID });
     }
     if (!this.final() && isVirtualDirectory(prefix, this.options.machineId)) {
       this.parents.push(this.current);
       this.current = {
         prefix,
-        kind: "directory",
+        kind: NodeKinds.DIRECTORY,
         ...(prefix === "/etc" ? { syntheticEtc: true as const } : {}),
       };
       return undefined;
@@ -516,7 +512,7 @@ class CooperativeWalk {
 
   private finish(): CooperativePathLease | number {
     const trailing = this.trailing();
-    if (trailing && this.current.kind !== "directory") return 54;
+    if (trailing && this.current.kind !== NodeKinds.DIRECTORY) return 54;
     if (this.options.expectedAlias !== null) return 76;
     if (this.current.relPath === undefined) return 44;
     if (this.current.relPath === "") {
@@ -544,6 +540,6 @@ export function resolveCooperativePath(
   if (path.startsWith("/") || !sameInode(fs, directory, rootHandle)) return 76;
   const fast = tryOrdinaryFastPath(fs, rootHandle, path, followFinal, options);
   if (fast !== undefined) return fast;
-  const rootEntry: WalkEntry = { prefix: "", kind: "directory", relPath: "" };
+  const rootEntry: WalkEntry = { prefix: "", kind: NodeKinds.DIRECTORY, relPath: "" };
   return new CooperativeWalk(fs, rootHandle, rootEntry, path, followFinal, options).run();
 }

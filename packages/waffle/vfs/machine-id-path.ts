@@ -3,6 +3,8 @@ import type { VfsEngine } from "./engine.js";
 import type { RetainedDirRef, UnifiedResolveResult, WasiEngineHost } from "./engine-helpers.js";
 import { Errno, isVfsErrnoError } from "./errno.js";
 import { SYMLOOP_MAX, type CallerContext } from "./types.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { SyntheticName } from "../core/synthetic-names.js";
 
 interface LookupScope {
   readonly caller: CallerContext;
@@ -36,7 +38,7 @@ export async function namesVirtualMachineId(
   }
   if (target.kind !== "missing" || target.trailingSlash || etc === undefined) return false;
   return (
-    decodePathBytes(target.leaf) === "machine-id" &&
+    decodePathBytes(target.leaf) === SyntheticName.MACHINE_ID &&
     target.mount.id === etc.mount.id &&
     target.parent.ino === etc.inode.ino
   );
@@ -86,11 +88,11 @@ async function walkWithoutEtc(
         parent.inode.ino === root.inode.ino;
       return atRoot && syntheticTail(part, pending.slice(offset));
     }
-    if (child.inode.kind === "directory") {
+    if (child.inode.kind === NodeKinds.DIRECTORY) {
       directory = at;
       continue;
     }
-    if (child.inode.kind !== "symlink" || ++expansions > SYMLOOP_MAX) return false;
+    if (child.inode.kind !== NodeKinds.SYMLINK || ++expansions > SYMLOOP_MAX) return false;
     const target = decodePathBytes(
       (await child.mount.driver.readlink(scope.caller, child.inode.ino)).target,
     );
@@ -110,5 +112,5 @@ async function walkWithoutEtc(
 function syntheticTail(part: string, rest: readonly string[]): boolean {
   if (part !== "etc") return false;
   const name = rest.findIndex((next) => next !== "" && next !== ".");
-  return name !== -1 && rest[name] === "machine-id" && name === rest.length - 1;
+  return name !== -1 && rest[name] === SyntheticName.MACHINE_ID && name === rest.length - 1;
 }

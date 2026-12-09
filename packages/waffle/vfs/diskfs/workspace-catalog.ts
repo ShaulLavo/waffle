@@ -1,6 +1,7 @@
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { removalPending, type RemovalSlotStates } from "../ownership/removal.js";
 import type { WorkspaceId, WorkspaceInfo } from "../public/types.js";
+import { IdbTxMode } from "./workspace-database.js";
 
 /** The origin's one workspace catalog: an IndexedDB database of one row per issued workspace. */
 export const WORKSPACE_CATALOG_NAME = "waffle-workspace-catalog-v1";
@@ -95,7 +96,7 @@ function readRow(db: IDBDatabase, id: WorkspaceId): Promise<CatalogRow | undefin
     }
     // Settle on the transaction's end, not the request's: the kernel's reply that lets its owner
     // stop it waits only for storage replies already observed (see main-thread-grace.ts).
-    const tx = db.transaction(WORKSPACE_CATALOG_STORE, "readonly");
+    const tx = db.transaction(WORKSPACE_CATALOG_STORE, IdbTxMode.READONLY);
     const request = tx.objectStore(WORKSPACE_CATALOG_STORE).get(id);
     tx.oncomplete = () => resolve(request.result as CatalogRow | undefined);
     tx.onabort = () =>

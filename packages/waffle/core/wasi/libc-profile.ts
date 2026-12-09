@@ -31,6 +31,8 @@ import {
 } from "./constants.js";
 import { encodeFilestat, type FilestatRecord, type FilestatWriter } from "./filestat.js";
 import { pathOpen, resolvePathDir, resolveVirtualMachineId } from "./paths.js";
+import { NodeKinds } from "../node-kinds.js";
+import { SyntheticName } from "../synthetic-names.js";
 
 /** Extended filestat flag: the mode word carries the inode's permission bits. */
 const FILESTAT_EXT_MODE = 1;
@@ -110,7 +112,7 @@ function pathAccess(
     if (result.errno !== ENOENT) return result.errno;
     const virtual = resolveVirtualMachineId(state, entry, name, follow, handle);
     if (typeof virtual === "number") return virtual;
-    if (virtual !== "machine-id") return ENOENT;
+    if (virtual !== SyntheticName.MACHINE_ID) return ENOENT;
     const virtualErr = virtualMachineIdAccessError(amode);
     if (virtualErr !== SUCCESS) return virtualErr;
     isDirectory = false;
@@ -120,7 +122,7 @@ function pathAccess(
 
 function cwdRootAuthorityError(state: WasiState): number {
   const root = state.descriptors.rootPreopen();
-  if (!root || root.resource.kind !== "directory" || !wasiRooted(state)) return ENOTCAPABLE;
+  if (!root || root.resource.kind !== NodeKinds.DIRECTORY || !wasiRooted(state)) return ENOTCAPABLE;
   return (root.rightsBase & RIGHT_PATH_FILESTAT_GET) !== 0n ? SUCCESS : ENOTCAPABLE;
 }
 
@@ -138,7 +140,7 @@ function cwdFchdir(state: WasiState, fd: number): number {
   if (!fchdir) return ENOSYS;
   const entry = state.descriptors.get(fd >>> 0);
   if (!entry) return EBADF;
-  if (entry.resource.kind !== "directory") return ENOTDIR;
+  if (entry.resource.kind !== NodeKinds.DIRECTORY) return ENOTDIR;
   const denied = cwdRootAuthorityError(state);
   if (denied !== SUCCESS) return denied;
   return fchdir.call(state.opts.fs, entry.resource.handle);

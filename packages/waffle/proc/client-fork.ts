@@ -60,6 +60,7 @@ import {
   writeOwnerForkExitFixed,
   writeOwnerForkReserveFixed,
 } from "./owner/request-codec.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 export interface ForkLaneContext {
   readonly transport: WorkerProcessTransport;
@@ -337,7 +338,7 @@ export function resolveSpawnSources(
     setAdd(fds, binding.child);
     const source = descriptors.get(binding.parent);
     if (!source) throw new ProcessError(ProcessErrno.BADF, "missing inherited descriptor");
-    if (source.resource.kind === "socket" && descriptorKernelFd(source) === undefined)
+    if (source.resource.kind === NodeKinds.SOCKET && descriptorKernelFd(source) === undefined)
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
     arrayAppend(sources, source);
   }
@@ -445,7 +446,7 @@ export function buildCompletionContext(
 ): CompletionContext {
   const live = options.transport;
   const transport: WorkerProcessTransport = objectFreeze({
-    kind: "directory",
+    kind: NodeKinds.DIRECTORY,
     bootstrapClaim: objectHasOwn(live, "bootstrapClaim") ? live.bootstrapClaim : undefined,
     generation: live.generation,
     directory: live.directory,
@@ -468,7 +469,7 @@ export function buildCompletionContext(
     transport,
     source: live,
     observation: objectFreeze({
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       directory: live.directory,
       slot: live.slot,
       pid: live.pid,

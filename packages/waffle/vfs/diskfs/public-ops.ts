@@ -1,7 +1,11 @@
 import type { ArchiveMetadata } from "../archive/format.js";
 import { bytesEqual, validateEntryName } from "../bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import { assertUnsealedDirectory, assertUnsealedForContent } from "../permissions.js";
+import {
+  assertUnsealedDirectory,
+  assertUnsealedForContent,
+  restoreInodeMetadata,
+} from "../permissions.js";
 import type { TmpfsDriver } from "../tmpfs.js";
 import {
   BLOCK_SIZE,
@@ -58,6 +62,7 @@ import {
   type DiskfsStageHost,
   type FileStageHandle,
 } from "./stages.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 
@@ -222,7 +227,7 @@ function freshVolume(
     rootInode: {
       ino: 1n,
       generation: 1n,
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       mode: (options.rootMode ?? 0o755) & 0o7777,
       uid: options.uid ?? 0,
       gid: options.gid ?? 0,
@@ -294,17 +299,7 @@ export async function restoreDiskfsArchiveMetadata(
   meta: ArchiveMetadata,
 ): Promise<void> {
   const node = await host.requireInode(ino);
-  if (meta.treeSeal && node.kind !== "directory") {
-    throw new VfsErrnoError(Errno.EINVAL, "treeSeal is only valid on directories");
-  }
-  node.mode = meta.mode & 0o7777;
-  node.uid = meta.uid >>> 0;
-  node.gid = meta.gid >>> 0;
-  node.atimeNs = meta.atimeNs;
-  node.mtimeNs = meta.mtimeNs;
-  node.ctimeNs = meta.ctimeNs;
-  node.inodeSealed = meta.inodeSeal;
-  node.treeSealed = meta.treeSeal;
+  restoreInodeMetadata(node, meta);
   node.metadataVersion = host.nextMetadataVersion(node.metadataVersion);
   await host.putInode(node);
   host.markDirty();
@@ -443,7 +438,7 @@ export async function applyDiskfsReplaceContent(
     await host.assertFullEntryVersion(parentIno, existingRaw, options.expectEntry);
   }
   const target = await host.requireInode(dirEntry.targetIno);
-  if (target.kind !== "file") {
+  if (target.kind !== NodeKinds.FILE) {
     throw new VfsErrnoError(Errno.EISDIR, "replaceContent requires a regular file");
   }
   assertUnsealedForContent(host.toRecord(target));
@@ -623,7 +618,7 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
   if (options.expectEntry) {
     await host.assertFullEntryVersion(parentIno, existingRaw, options.expectEntry);
   }
-  if (existingRaw && decodeDirEntry(existingRaw).kind === "directory") {
+  if (existingRaw && decodeDirEntry(existingRaw).kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
   }
   const now = nowNs();
@@ -631,7 +626,7 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
   const node: DiskInode = {
     ino,
     generation: host.allocIncarnation(),
-    kind: "symlink",
+    kind: NodeKinds.SYMLINK,
     mode: 0o777,
     uid: 0,
     gid: 0,
@@ -776,7 +771,7 @@ export async function applyDiskfsUnpublishSealedTree(
   await host.assertFullEntryVersion(parentIno, existingRaw, options.expectEntry);
   const dirEntry = decodeDirEntry(existingRaw!);
   const target = await host.requireInode(dirEntry.targetIno);
-  if (target.kind !== "directory") {
+  if (target.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "unpublishTree target must be a directory");
   }
   if (!target.treeSealed) {
@@ -818,7 +813,7 @@ async function copyTmpfsDirToDiskfsSealed(
   const dirNode: DiskInode = {
     ino: host.allocIno(),
     generation: host.allocIncarnation(),
-    kind: "directory",
+    kind: NodeKinds.DIRECTORY,
     mode: srcRec.mode & 0o7777,
     uid: srcRec.uid,
     gid: srcRec.gid,
@@ -870,7 +865,7 @@ async function copyTmpfsNodeToDiskfsSealed(
   destInodesByDestId: Map<InodeId, DiskInode>,
   externalLinks?: ReadonlyMap<InodeId, SealedExternalLinkRef>,
 ): Promise<DiskInode> {
-  if (srcRec.kind === "directory") {
+  if (srcRec.kind === NodeKinds.DIRECTORY) {
     return copyTmpfsDirToDiskfsSealed(
       host,
       source,
@@ -902,12 +897,12 @@ async function copyTmpfsNodeToDiskfsSealed(
 
   const now = nowNs();
   const ino = host.allocIno();
-  if (srcRec.kind === "symlink") {
+  if (srcRec.kind === NodeKinds.SYMLINK) {
     const link = await source.readlink(ROOT_CALLER, srcRec.ino);
     const sym: DiskInode = {
       ino,
       generation: host.allocIncarnation(),
-      kind: "symlink",
+      kind: NodeKinds.SYMLINK,
       mode: 0o777,
       uid: srcRec.uid,
       gid: srcRec.gid,
@@ -972,7 +967,7 @@ async function linkExistingSealedDiskInode(
   if (host.toRecord(target).fileIdentity !== extLink.fileIdentity) {
     throw new VfsErrnoError(Errno.ESTALE, "Linked sealed store inode identity mismatch");
   }
-  if (target.kind === "directory") {
+  if (target.kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EPERM, "Cannot hardlink directory into TreeStage");
   }
   if (!target.inodeSealed) {
@@ -999,7 +994,7 @@ async function writeSealedFilePayload(
   srcRec: InodeRecord,
   destIno: InodeId,
 ): Promise<{ readonly inlineData?: Uint8Array; readonly blocks: bigint }> {
-  if (srcRec.kind !== "file") return { blocks: 0n };
+  if (srcRec.kind !== NodeKinds.FILE) return { blocks: 0n };
   if (srcRec.size === 0n) return { inlineData: new Uint8Array(0), blocks: 0n };
   const raw = new Uint8Array(Number(srcRec.size));
   await source.readRange(ROOT_CALLER, srcRec.ino, 0n, raw);
@@ -1040,7 +1035,7 @@ export async function reclaimDetachedSubtreeIfDir(
   // The claim keeps a concurrent open from pinning the inode while its deletion is under way.
   if (!host.beginReclaiming(ino)) return false;
   try {
-    if (decoded.kind === "directory") await deleteSubtreeChildrenFromDiskfs(host, ino);
+    if (decoded.kind === NodeKinds.DIRECTORY) await deleteSubtreeChildrenFromDiskfs(host, ino);
     await host.deleteInodeAndBlocks(ino);
     return true;
   } finally {
@@ -1086,7 +1081,7 @@ async function collectAndClaimChildDirs(
     const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, afterKey, 128);
     for (const entry of batch) {
       const child = decodeDirEntry(entry.value);
-      if (child.kind !== "directory" || !host.beginReclaiming(child.targetIno)) continue;
+      if (child.kind !== NodeKinds.DIRECTORY || !host.beginReclaiming(child.targetIno)) continue;
       claimedChildren.push(child.targetIno);
       visitStack.push(child.targetIno);
     }

@@ -11,6 +11,7 @@ import type {
 } from "./codec.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { LANE_PAYLOAD_BYTES, StatFlagBit, VfsOpcode, wakeWatchWaiters } from "./lane-layout.js";
+import { OfdResourceKind } from "../kernel/ofd.js";
 
 const utf8Encoder = new TextEncoder();
 /** Unread events one guest watch holds before it reports overflow (the guest then ends it). */
@@ -233,7 +234,7 @@ export class WasiExtRegistry {
 }
 
 function watchedNode(ofd: CanonicalOfd): { readonly mountId: MountId; readonly inode: InodeId } {
-  if (ofd.resource.kind === "vfs") {
+  if (ofd.resource.kind === OfdResourceKind.VFS) {
     return { mountId: ofd.resource.file.mountId, inode: ofd.resource.file.inode };
   }
   throw new VfsErrnoError(Errno.EINVAL, "watch requires a VFS file or directory descriptor");
@@ -446,7 +447,7 @@ async function withSocketDirFd<T>(
 }
 
 function extractVfsDirRef(ofd: CanonicalOfd) {
-  if (ofd.resource.kind === "vfs") {
+  if (ofd.resource.kind === OfdResourceKind.VFS) {
     return { mountId: ofd.resource.file.mountId, dirIno: ofd.resource.file.inode };
   }
   throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");

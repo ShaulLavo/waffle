@@ -22,6 +22,7 @@ import {
   ProcessFdTable,
   openRightsForAccess,
   type LastRefDrop,
+  OfdResourceKind,
 } from "./ofd.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import {
@@ -36,6 +37,7 @@ import {
   type StageVfsEntry,
   type StagedVirtualOfdMeta,
 } from "./staged-open.js";
+import { OpenAccess } from "../../core/open-access.js";
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
 
 const utf8Encoder = new TextEncoder();
@@ -571,7 +573,7 @@ export class KernelProcessTable {
   private requireStageRootAuthority(staged: KernelProcessState, rootFd: number | undefined): void {
     if (rootFd === undefined) return;
     const entry = staged.fds.get(rootFd);
-    if (!entry || entry.ofd.isClosed || entry.ofd.resource.kind !== "vfs") {
+    if (!entry || entry.ofd.isClosed || entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EACCES, `Root preopen descriptor ${rootFd} is not open`);
     }
     if ((entry.rights & FD_RIGHT_STAT) === 0n) {
@@ -591,7 +593,7 @@ export class KernelProcessTable {
     if (!entry || entry.ofd.isClosed) {
       throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${action.fd}`);
     }
-    if (entry.ofd.resource.kind !== "vfs") {
+    if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${action.fd} is not a directory`);
     }
     this.requireStageRootAuthority(staged, action.rootFd);
@@ -723,7 +725,7 @@ export class KernelProcessTable {
       const file = await this.withCwdRef(staged.pid, (cwd) =>
         this.engine.openPath(
           encodeBytePath(spec.path),
-          { access: "read", directory: true },
+          { access: OpenAccess.READ, directory: true },
           staged.caller,
           cwd,
         ),
@@ -1103,7 +1105,7 @@ export class KernelProcessTable {
     if (!entry || entry.ofd.isClosed) {
       throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${dirFd}`);
     }
-    if (entry.ofd.resource.kind !== "vfs") {
+    if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${dirFd} is not a directory`);
     }
     const file = entry.ofd.resource.file;

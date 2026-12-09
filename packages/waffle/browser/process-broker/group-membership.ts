@@ -12,7 +12,7 @@ import { controlLoad } from "../../proc/control.js";
 import { directoryProcesses } from "../../proc/directory.js";
 import type { ProcessObservationSource } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
-import { ProcessErrno, ProcessError } from "../../proc/types.js";
+import { ProcessErrno, ProcessError, ObservationSourceKind } from "../../proc/types.js";
 import {
   workerProcessDirectoryId,
   workerProcessState,
@@ -194,7 +194,8 @@ export class GroupMembership {
     if (!this.host.suspended() || !this.host.ownerProvenClosed()) return false;
     const domain = Atomics.load(new BigInt64Array(directory, 8, 1), 0);
     const sameDirectory = (source: ProcessObservationSource) =>
-      (source.kind === "directory" || source.kind === "directory-preset") &&
+      (source.kind === ObservationSourceKind.DIRECTORY ||
+        source.kind === ObservationSourceKind.DIRECTORY_PRESET) &&
       Atomics.load(new BigInt64Array(source.directory, 8, 1), 0) === domain;
     for (const launch of this.host.pendingLaunches())
       if (launch.acquiring && sameDirectory(launch.observation)) return false;
@@ -210,7 +211,8 @@ export class GroupMembership {
     const domainWords = new Uint32Array(directory, 8, 2);
     const lifetimeDomain = `${domainWords[0]}:${domainWords[1]}`;
     const sameDirectory = (source: ProcessObservationSource) =>
-      (source.kind === "directory" || source.kind === "directory-preset") &&
+      (source.kind === ObservationSourceKind.DIRECTORY ||
+        source.kind === ObservationSourceKind.DIRECTORY_PRESET) &&
       Atomics.load(new BigInt64Array(source.directory, 8, 1), 0) === domain;
     for (const launch of this.host.pendingLaunches())
       if (launch.acquiring && sameDirectory(launch.observation)) return false;

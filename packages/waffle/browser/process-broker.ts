@@ -71,6 +71,7 @@ import {
   type ProcessHandle,
   ProcessErrno,
   ProcessError,
+  ObservationSourceKind,
 } from "../proc/types.js";
 import { type SignalTransport } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
@@ -939,7 +940,7 @@ export class BrowserProcessBroker {
   rootObservation(pid: number): ProcessObservationTransfer {
     const observation =
       this.rootDirectories.reserved(pid)?.observation ?? this.options.table.get(pid)?.observation;
-    if (!observation || observation.kind === "directory-preset")
+    if (!observation || observation.kind === ObservationSourceKind.DIRECTORY_PRESET)
       throw new ProcessError(ProcessErrno.SRCH, "Process is not admitted");
     return observation;
   }

@@ -17,6 +17,7 @@ import type {
   SyncResult,
   VolumeId,
 } from "./types.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const utf8Encoder = new TextEncoder();
 
@@ -201,22 +202,22 @@ export class ProcfsDriver implements FilesystemDriver {
           {
             name: new Uint8Array(NAME_CMDLINE),
             ino: this.internIno(proc.pid, gen, "cmdline", 0),
-            kind: "file",
+            kind: NodeKinds.FILE,
           },
           {
             name: new Uint8Array(NAME_EXE),
             ino: this.internIno(proc.pid, gen, "exe", 0),
-            kind: "symlink",
+            kind: NodeKinds.SYMLINK,
           },
           {
             name: new Uint8Array(NAME_FD),
             ino: this.internIno(proc.pid, gen, "fd_dir", 0),
-            kind: "directory",
+            kind: NodeKinds.DIRECTORY,
           },
           {
             name: new Uint8Array(NAME_STATUS),
             ino: this.internIno(proc.pid, gen, "status", 0),
-            kind: "file",
+            kind: NodeKinds.FILE,
           },
         ],
       }));
@@ -408,7 +409,7 @@ export class ProcfsDriver implements FilesystemDriver {
       items.push({
         name: utf8Encoder.encode(String(pid)),
         ino: this.internIno(pid, requireProcGeneration(proc), "dir", 0),
-        kind: "directory",
+        kind: NodeKinds.DIRECTORY,
       });
     }
     return items.sort((a, b) => compareBytes(a.name, b.name));
@@ -422,7 +423,7 @@ export class ProcfsDriver implements FilesystemDriver {
       items.push({
         name: utf8Encoder.encode(String(entry.fd)),
         ino: this.internIno(proc.pid, gen, "fd_entry", entry.fd),
-        kind: "symlink",
+        kind: NodeKinds.SYMLINK,
       });
     }
     return items.sort((a, b) => compareBytes(a.name, b.name));

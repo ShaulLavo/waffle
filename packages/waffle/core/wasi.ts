@@ -132,6 +132,8 @@ import {
   resolvePathDir,
   resolveVirtualMachineId,
 } from "./wasi/paths.js";
+import { NodeKinds } from "./node-kinds.js";
+import { SyntheticName } from "./synthetic-names.js";
 
 export type { WasiOptions } from "./wasi/constants.js";
 
@@ -171,7 +173,7 @@ export class Wasi {
   private env: Uint8Array[];
   private virtualMachineIdStat(): FileStat {
     return {
-      kind: "file",
+      kind: NodeKinds.FILE,
       ino: MACHINE_ID_INO,
       nlink: 1,
       size: MACHINE_ID_FILE_SIZE,
@@ -230,7 +232,7 @@ export class Wasi {
       this.descriptors.openAt(
         which,
         opts.stdio?.[which] ?? {
-          kind: "terminal",
+          kind: NodeKinds.TERMINAL,
           read: (chunks) => (which === 0 ? this.readStdin(chunks) : 0),
           // stdin's preview1 callback may block. Async guests need an explicit nonblocking
           // endpoint supplied through stdio; they must not enter that callback accidentally.
@@ -268,7 +270,7 @@ export class Wasi {
       const handle = opts.fs.preopen(path);
       if (name === "/" && path === "/") this.state.literalRoot = handle;
       const rights = RIGHTS_ALL | RIGHTS_SET_MODE;
-      this.openFileAt(fd, { kind: "directory", handle }, rights, rights, name);
+      this.openFileAt(fd, { kind: NodeKinds.DIRECTORY, handle }, rights, rights, name);
       fd++;
     }
     if (opts.fs.locks) {
@@ -309,7 +311,8 @@ export class Wasi {
       fd_filestat_set_mode: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_MODE,
         (resource, mode: number) => {
-          if (resource.kind !== "file" && resource.kind !== "directory") return ENOTSUP;
+          if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY)
+            return ENOTSUP;
           return this.opts.fs.setMode?.(resource.handle, mode >>> 0) ?? ENOTSUP;
         },
       ),
@@ -580,7 +583,7 @@ export class Wasi {
   private socketCall(fd: number, right: bigint, run: (socket: Stream) => number): number {
     const entry = this.descriptors.get(fd >>> 0);
     if (!entry) return EBADF;
-    if (entry.resource.kind !== "socket") return ENOTSOCK;
+    if (entry.resource.kind !== NodeKinds.SOCKET) return ENOTSOCK;
     if ((entry.rightsBase & right) !== right) return ENOTCAPABLE;
     return run(entry.resource);
   }
@@ -630,7 +633,7 @@ export class Wasi {
     if (
       result === -EPIPE &&
       !resource.suppressSigpipe &&
-      (resource.kind === "pipe" || resource.kind === "socket") &&
+      (resource.kind === NodeKinds.PIPE || resource.kind === NodeKinds.SOCKET) &&
       hasNonEmptyChunks(chunks)
     ) {
       this.opts.raiseSigpipe?.();
@@ -733,17 +736,17 @@ export class Wasi {
     ptr >>>= 0;
     if (ptr + record.bytes > this.bytes().length) return EFAULT;
     const encode = record.encode;
-    if (resource.kind === "device" && resource.virtualFile) {
+    if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
       encode(this.filestatWriter(), ptr, this.virtualMachineIdStat(), FT_CHAR);
       return SUCCESS;
     }
     let streamType = FT_CHAR;
-    if (resource.kind === "pipe") streamType = 0;
-    else if (resource.kind === "socket") streamType = FT_SOCKET;
+    if (resource.kind === NodeKinds.PIPE) streamType = 0;
+    else if (resource.kind === NodeKinds.SOCKET) streamType = FT_SOCKET;
     let node: FileStat | null = null;
-    if (resource.kind === "file" || resource.kind === "directory") {
+    if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) {
       node = this.opts.fs.stat(resource.handle);
-    } else if (resource.kind === "terminal") {
+    } else if (resource.kind === NodeKinds.TERMINAL) {
       node = resource.stat?.() ?? null;
     }
     encode(this.filestatWriter(), ptr, node, streamType);
@@ -773,7 +776,7 @@ export class Wasi {
       if (typeof path === "number" && path !== ENOENT) return path;
       const virtual = resolveVirtualMachineId(this.state, entry, name, follow, handle);
       if (typeof virtual === "number") return virtual;
-      if (virtual !== "machine-id") return ENOENT;
+      if (virtual !== SyntheticName.MACHINE_ID) return ENOENT;
       encode(this.filestatWriter(), buf, this.virtualMachineIdStat(), FT_CHAR);
       return SUCCESS;
     }
@@ -867,7 +870,7 @@ export class Wasi {
     };
 
     const sync = (resource: Resource) =>
-      resource.kind === "file" || resource.kind === "directory"
+      resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY
         ? (this.opts.fs.sync?.(resource.handle) ?? SUCCESS)
         : SUCCESS;
 
@@ -896,7 +899,7 @@ export class Wasi {
       fd_allocate: this.descriptorCall(
         RIGHT_FD_ALLOCATE,
         (resource, offset: bigint, len: bigint) => {
-          if (resource.kind !== "file") return EINVAL;
+          if (resource.kind !== NodeKinds.FILE) return EINVAL;
           const end = offset + len;
           if (
             !isSupportedFileSize(offset) ||
@@ -926,23 +929,24 @@ export class Wasi {
         const view = this.view();
         const resource = entry.resource;
         let filetype = FT_FILE;
-        if (resource.kind === "terminal") filetype = FT_CHAR;
-        else if (resource.kind === "device") filetype = resource.virtualFile ? FT_FILE : FT_CHAR;
-        else if (resource.kind === "directory") filetype = FT_DIR;
-        else if (resource.kind === "socket") filetype = FT_SOCKET;
-        else if (resource.kind === "pipe") filetype = 0;
+        if (resource.kind === NodeKinds.TERMINAL) filetype = FT_CHAR;
+        else if (resource.kind === NodeKinds.DEVICE)
+          filetype = resource.virtualFile ? FT_FILE : FT_CHAR;
+        else if (resource.kind === NodeKinds.DIRECTORY) filetype = FT_DIR;
+        else if (resource.kind === NodeKinds.SOCKET) filetype = FT_SOCKET;
+        else if (resource.kind === NodeKinds.PIPE) filetype = 0;
         let fdflags = 0;
-        if (resource.kind === "file") {
+        if (resource.kind === NodeKinds.FILE) {
           const live = this.opts.fs.getFileFlags?.(resource.handle);
           const base = resource.fdflags ?? 0;
           fdflags =
             live !== undefined
               ? (base & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
               : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
-        } else if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
+        } else if (resource.kind === NodeKinds.SOCKET && resource.kernelHandle !== undefined) {
           const live = this.opts.fs.getFileFlags?.(resource.kernelHandle);
           fdflags = live !== undefined ? live & FDFLAG_NONBLOCK : (resource.fdflags ?? 0);
-        } else if (resource.kind !== "directory") {
+        } else if (resource.kind !== NodeKinds.DIRECTORY) {
           fdflags = resource.fdflags ?? 0;
         }
         view.setUint8(ptr, filetype);
@@ -956,15 +960,15 @@ export class Wasi {
         (resource, flags: number) => {
           const invalidFlags = descriptorFlagError(flags);
           if (invalidFlags) return invalidFlags;
-          if (resource.kind === "file") {
+          if (resource.kind === NodeKinds.FILE) {
             const err = this.opts.fs.setFileFlags?.(resource.handle, flags);
             if (err) return err;
             resource.fdflags = flags;
             resource.append = (flags & FDFLAG_APPEND) !== 0;
             return SUCCESS;
           }
-          if (resource.kind === "directory") return SUCCESS;
-          if (resource.kind === "terminal") {
+          if (resource.kind === NodeKinds.DIRECTORY) return SUCCESS;
+          if (resource.kind === NodeKinds.TERMINAL) {
             if (flags & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) return ENOTSUP;
             if (flags && resource.fdflags === undefined) return ENOTSUP;
             if ((flags & FDFLAG_NONBLOCK) !== 0 && (!resource.tryRead || !resource.tryWrite)) {
@@ -974,7 +978,7 @@ export class Wasi {
             return SUCCESS;
           }
           if (flags & ~FDFLAG_NONBLOCK) return ENOTSUP;
-          if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
+          if (resource.kind === NodeKinds.SOCKET && resource.kernelHandle !== undefined) {
             const err = this.opts.fs.setFileFlags?.(resource.kernelHandle, flags);
             if (err) return err;
             if (resource.fdflags !== undefined) resource.fdflags = flags;
@@ -994,8 +998,8 @@ export class Wasi {
       fd_filestat_set_size: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_SIZE,
         (resource, size: bigint) => {
-          if (resource.kind === "device" && resource.virtualFile) return EACCES;
-          if (resource.kind !== "file") return EINVAL;
+          if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return EACCES;
+          if (resource.kind !== NodeKinds.FILE) return EINVAL;
           if (!isSupportedFileSize(size)) return EFBIG;
           return this.opts.fs.resize(resource.handle, Number(size), true);
         },
@@ -1003,7 +1007,7 @@ export class Wasi {
       fd_filestat_set_times: this.descriptorCall(
         RIGHT_FD_FILESTAT_SET_TIMES,
         (resource, atim: bigint, mtim: bigint, flags: number) => {
-          if (resource.kind === "file" || resource.kind === "directory")
+          if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY)
             return this.setTimes(resource.handle, atim, mtim, flags);
           return typeof requestedTimes(atim, mtim, flags) === "number" ? EINVAL : SUCCESS;
         },
@@ -1011,8 +1015,8 @@ export class Wasi {
       fd_pread: this.descriptorCall(
         RIGHT_FD_READ | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nreadPtr: number) => {
-          if (resource.kind === "directory") return EISDIR;
-          if (resource.kind === "device" && resource.virtualFile) {
+          if (resource.kind === NodeKinds.DIRECTORY) return EISDIR;
+          if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
             if (offset < 0n) return EINVAL;
             return wasiWriteResult(
               this.state,
@@ -1024,7 +1028,7 @@ export class Wasi {
               nreadPtr,
             );
           }
-          if (resource.kind !== "file") return ESPIPE;
+          if (resource.kind !== NodeKinds.FILE) return ESPIPE;
           if (offset < 0n) return EINVAL;
           return this.runInterruptibleIo(
             () => this.readIn(resource, this.iovecs(iovs, count), Number(offset)),
@@ -1035,9 +1039,9 @@ export class Wasi {
       fd_pwrite: this.descriptorCall(
         RIGHT_FD_WRITE | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nwrittenPtr: number) => {
-          if (resource.kind === "directory") return EISDIR;
-          if (resource.kind === "device" && resource.virtualFile) return EACCES;
-          if (resource.kind !== "file") return ESPIPE;
+          if (resource.kind === NodeKinds.DIRECTORY) return EISDIR;
+          if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return EACCES;
+          if (resource.kind !== NodeKinds.FILE) return ESPIPE;
           if (offset < 0n) return EINVAL;
           return this.runInterruptibleIo(
             () => this.writeOut(resource, iovs, count, Number(offset)),
@@ -1047,7 +1051,7 @@ export class Wasi {
       ),
       fd_prestat_get: (fd: number, ptr: number) => {
         const entry = this.descriptors.get(fd);
-        if (!entry || entry.resource.kind !== "directory" || entry.preopen === undefined)
+        if (!entry || entry.resource.kind !== NodeKinds.DIRECTORY || entry.preopen === undefined)
           return EBADF;
         ptr >>>= 0;
         const view = this.view();
@@ -1058,7 +1062,7 @@ export class Wasi {
       },
       fd_prestat_dir_name: (fd: number, ptr: number, len: number) => {
         const entry = this.descriptors.get(fd);
-        if (!entry || entry.resource.kind !== "directory" || entry.preopen === undefined)
+        if (!entry || entry.resource.kind !== NodeKinds.DIRECTORY || entry.preopen === undefined)
           return EBADF;
         ptr >>>= 0;
         len = Math.min(len >>> 0, pathByteLength(entry.preopen));
@@ -1069,15 +1073,15 @@ export class Wasi {
       fd_read: this.descriptorCall(
         RIGHT_FD_READ,
         (resource, iovs: number, count: number, nreadPtr: number) => {
-          if (resource.kind === "directory") return EISDIR;
-          if (resource.kind === "socket") {
+          if (resource.kind === NodeKinds.DIRECTORY) return EISDIR;
+          if (resource.kind === NodeKinds.SOCKET) {
             return this.runSocketIo(iovs, count, nreadPtr, (chunks) =>
               (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
                 ? (resource.tryRead?.(chunks) ?? -ENOTSUP)
                 : resource.read(chunks),
             );
           }
-          if (resource.kind === "file") {
+          if (resource.kind === NodeKinds.FILE) {
             return this.runInterruptibleIo(
               () => this.readIn(resource, this.iovecs(iovs, count), null),
               nreadPtr,
@@ -1094,7 +1098,7 @@ export class Wasi {
       fd_readdir: this.descriptorCall(
         RIGHT_FD_READDIR,
         (resource, buf: number, bufLen: number, cookie: bigint, usedPtr: number) => {
-          if (resource.kind !== "directory") return ENOTDIR;
+          if (resource.kind !== NodeKinds.DIRECTORY) return ENOTDIR;
           const mem = this.bytes();
           buf >>>= 0;
           bufLen >>>= 0;
@@ -1117,14 +1121,14 @@ export class Wasi {
         if (!entry) return EBADF;
         const right = offset === 0n && whence === 1 ? RIGHT_FD_TELL | RIGHT_FD_SEEK : RIGHT_FD_SEEK;
         if (!(entry.rightsBase & right)) return ENOTCAPABLE;
-        if (entry.resource.kind === "directory") return EISDIR;
-        if (entry.resource.kind === "device" && entry.resource.virtualFile) {
+        if (entry.resource.kind === NodeKinds.DIRECTORY) return EISDIR;
+        if (entry.resource.kind === NodeKinds.DEVICE && entry.resource.virtualFile) {
           const next = seekVirtualFile(entry.resource.virtualFile, offset, whence);
           if (typeof next === "number") return -next;
           this.view().setBigUint64(newOffsetPtr, next, true);
           return SUCCESS;
         }
-        if (entry.resource.kind !== "file") return ESPIPE;
+        if (entry.resource.kind !== NodeKinds.FILE) return ESPIPE;
         const mode = SEEK_WHENCE[whence];
         if (!mode) return EINVAL;
         const pos = this.opts.fs.seek(entry.resource.handle, offset, mode);
@@ -1132,11 +1136,11 @@ export class Wasi {
         return SUCCESS;
       },
       fd_tell: this.descriptorCall(RIGHT_FD_TELL, (resource, ptr: number) => {
-        if (resource.kind === "device" && resource.virtualFile) {
+        if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
           this.view().setBigUint64(ptr, tellVirtualFile(resource.virtualFile), true);
           return SUCCESS;
         }
-        if (resource.kind !== "file") return ESPIPE;
+        if (resource.kind !== NodeKinds.FILE) return ESPIPE;
         const pos = this.opts.fs.seek(resource.handle, 0n, "current");
         this.view().setBigUint64(ptr, pos, true);
         return SUCCESS;
@@ -1144,14 +1148,14 @@ export class Wasi {
       fd_write: this.descriptorCall(
         RIGHT_FD_WRITE,
         (resource, iovs: number, count: number, nwrittenPtr: number) => {
-          if (resource.kind === "directory") return EISDIR;
-          if (resource.kind === "file") {
+          if (resource.kind === NodeKinds.DIRECTORY) return EISDIR;
+          if (resource.kind === NodeKinds.FILE) {
             return this.runInterruptibleIo(
               () => this.writeOut(resource, iovs, count, null),
               nwrittenPtr,
             );
           }
-          if (resource.kind === "socket") {
+          if (resource.kind === NodeKinds.SOCKET) {
             return this.runSocketIo(iovs, count, nwrittenPtr, (chunks) =>
               this.finishStreamWrite(
                 resource,
