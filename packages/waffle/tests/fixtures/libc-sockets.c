@@ -632,6 +632,34 @@ static size_t drain_socket_nonblock(int fd) {
   return total;
 }
 
+/* The child announces a blocking call before it enters it, so one SIGUSR1 can land in
+ * the gap and run its handler first; the call then blocks with nothing left to
+ * interrupt it. Re-signal until the child answers; each kill gets a full second
+ * (generous for a loaded runner) before the next, so none is ever sent late. Returns
+ * how many were sent, which the child needs to account for its handler runs. */
+static unsigned char signal_until_reply(pid_t pid, int reply_fd) {
+  struct pollfd pfd = {.fd = reply_fd, .events = POLLIN, .revents = 0};
+  for (unsigned char sent = 1; sent <= 30; sent++) {
+    CHECK(kill(pid, SIGUSR1) == 0);
+    if (poll(&pfd, 1, 1000) == 1)
+      return sent;
+  }
+  CHECK(0 && "child never answered the signal");
+  return 0;
+}
+
+/* Reads how many signals the parent sent for one step. Between one and that many
+ * handler runs happened since `before` (a kill that lands while another is pending
+ * coalesces, but none runs twice). The step counts as one run, so the exact counts in
+ * the later steps stay absolute. */
+static void settle_signal_runs(int ctrl_fd, sig_atomic_t before) {
+  unsigned char sent = 0;
+  CHECK(recv(ctrl_fd, &sent, 1, 0) == 1);
+  sig_atomic_t ran = sigusr1_caught - before;
+  CHECK(ran >= 1 && ran <= sent);
+  sigusr1_caught = before + 1;
+}
+
 static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   int sv[2] = {-1, -1};
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -721,15 +749,17 @@ static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   char sync = 0;
   // 1) Blocking recv() interrupted by SIGUSR1 -> EINTR + immediate handler.
   CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'G');
-  CHECK(kill(sig_pid, SIGUSR1) == 0);
+  unsigned char sent_signals = signal_until_reply(sig_pid, ctrl[0]);
   CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'A');
   CHECK(send(ctrl[0], "K", 1, MSG_NOSIGNAL) == 1);
+  CHECK(send(ctrl[0], &sent_signals, 1, MSG_NOSIGNAL) == 1);
 
   // 2) Heap-buffered >4 KiB recvmsg() interrupted by SIGUSR1 -> freed before handler.
   CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'M');
-  CHECK(kill(sig_pid, SIGUSR1) == 0);
+  sent_signals = signal_until_reply(sig_pid, ctrl[0]);
   CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'B');
   CHECK(send(ctrl[0], "Z", 1, MSG_NOSIGNAL) == 1);
+  CHECK(send(ctrl[0], &sent_signals, 1, MSG_NOSIGNAL) == 1);
 
   // 3) Partial MSG_WAITALL recv(): fill the entire 1 MiB dsv window until EAGAIN
   //    (POLLOUT==0), then tell child '1'. poll(dsv[0], POLLOUT) CANNOT wake until
@@ -966,9 +996,10 @@ int main(int argc, char **argv) {
     char byte = 0;
     errno = 0;
     CHECK(recv(ctrl_fd, &byte, 1, 0) == -1 && errno == EINTR);
-    CHECK(sigusr1_caught == 1);
+    CHECK(sigusr1_caught >= 1);
     CHECK(send(ctrl_fd, "A", 1, MSG_NOSIGNAL) == 1);
     CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'K');
+    settle_signal_runs(ctrl_fd, 0);
     CHECK(sigusr1_caught == 1);
 
     // 2) Heap-buffered >4 KiB recvmsg() EINTR: buffer freed before handler.
@@ -988,12 +1019,13 @@ int main(int argc, char **argv) {
     CHECK(send(ctrl_fd, "M", 1, MSG_NOSIGNAL) == 1);
     errno = 0;
     CHECK(recvmsg(ctrl_fd, &rx_msg, 0) == -1 && errno == EINTR);
-    CHECK(sigusr1_caught == 2);
+    CHECK(sigusr1_caught >= 2);
     CHECK(total_large_allocs == allocs_before + 1);
     CHECK(sigusr1_live_large_allocs == 0);
     CHECK(live_large_allocs == 0);
     CHECK(send(ctrl_fd, "B", 1, MSG_NOSIGNAL) == 1);
     CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'Z');
+    settle_signal_runs(ctrl_fd, 1);
     CHECK(sigusr1_caught == 2);
 
     // 3) Partial MSG_WAITALL recv() gated by parent's POLLOUT on filled dsv.
