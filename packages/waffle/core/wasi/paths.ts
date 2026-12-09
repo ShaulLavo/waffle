@@ -713,7 +713,8 @@ function openResolvedPath(
       fdflags,
       rightsBase,
       fdOut,
-      path.trailingSlash,
+      // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- An embedder-supplied FileSystem.resolve() result; only the literal `true` marks a trailing slash.
+      path.trailingSlash === true,
       noctty,
     );
   }

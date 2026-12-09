@@ -488,7 +488,8 @@ export class WorkerProcessBroker {
     releaseDirectoryStampUnit(stamp);
     let autoReaped = false;
     try {
-      autoReaped = await this.confirmDirectory(handle, false);
+      // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- The owner worker's reply crossed a message boundary unchecked; only the literal `true` means it reaped the child.
+      autoReaped = (await this.confirmDirectory(handle, false)) === true;
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }

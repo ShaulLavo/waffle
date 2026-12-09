@@ -133,7 +133,7 @@ function workerHistory(before: Record<string, unknown>, after: Record<string, un
       "original physical worker identity changed",
     );
     requireProof(
-      typeof next.stopped === "boolean" && (!original.stopped || next.stopped),
+      typeof next.stopped === "boolean" && (original.stopped !== true || next.stopped),
       "original physical worker revived",
     );
   }
