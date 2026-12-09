@@ -630,6 +630,7 @@ jobs:
               - "tools/ci-*.ts"
               - "package.json"
               - "bun.lock"
+              - "standards.json"
               - "packages/waffle/**"
               - "packages/procps/**"
             browser:
