@@ -76,6 +76,8 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - ".github/actions/relay-cargo-cache/**"
+              - ".github/actions/playwright-browsers/**"
+              - ".github/actions/ubuntu-main-archive/**"
               - "tools/ci-*.ts"
               - "packages/waffle/Cargo.toml"
               - "packages/waffle/Cargo.lock"
