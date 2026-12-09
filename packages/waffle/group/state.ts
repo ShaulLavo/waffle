@@ -276,11 +276,12 @@ export interface MemoryGroupProbes {
   readonly dispatched?: (op: number) => void;
 }
 
-/** Ids are positive: 0 is never a live identity. */
-function validateIdentityStart(name: string, value: number | undefined): void {
-  if (value === undefined) return;
+/** Validates a seed the caller read once. Ids are positive: 0 is never a live identity. */
+function identityStart(name: string, value: number | undefined): number {
+  if (value === undefined) return 1;
   if (!Number.isSafeInteger(value) || value < 1 || value > IDENTITY_END)
     throw new RangeError(`memory group ${name} must be an integer from 1 to 2^32`);
+  return value;
 }
 
 /** Owner-side lifecycle of one admitted member incarnation. Each transition happens once. */
@@ -350,7 +351,6 @@ export class MemoryGroupOwner {
   private readonly published = new Map<number, Publication>();
   private readonly handles: IdentityCounter;
   private readonly pinIds: IdentityCounter;
-  private readonly dispatched: MemoryGroupProbes["dispatched"];
   private ended = false;
   private admission: GroupAdmission | { readonly member: Member } = GroupAdmission.OPEN;
   /** Only private incarnation records survive reusable slot release. No guest memory aliases. */
@@ -380,7 +380,9 @@ export class MemoryGroupOwner {
     private readonly budget: GroupBackingBudget,
     /** Page-wide, so a token from another group is absent from this group's directory. */
     private readonly tokens: IdentityCounter,
-    probes: MemoryGroupProbes | undefined,
+    handleStart: number,
+    pinStart: number,
+    private readonly dispatched: MemoryGroupProbes["dispatched"],
     private readonly onEnd: (group: MemoryGroupOwner) => void,
     /** The backing was retired, at group end or after the last exit proof that outlived it. */
     private readonly onRetired: (group: MemoryGroupOwner) => void,
@@ -388,9 +390,8 @@ export class MemoryGroupOwner {
     private readonly backing?: GroupBacking,
     private readonly terminalAdmission?: () => boolean,
   ) {
-    this.handles = new IdentityCounter(probes?.handleStart);
-    this.pinIds = new IdentityCounter(probes?.pinStart);
-    this.dispatched = probes?.dispatched;
+    this.handles = new IdentityCounter(handleStart);
+    this.pinIds = new IdentityCounter(pinStart);
     if (!budget.charge(PAGE_BYTES))
       throw new ProcessError(GroupErrno.NOMEM, "memory group budget is exhausted");
     let memory: WebAssembly.Memory;
@@ -1151,6 +1152,9 @@ export class MemoryGroups {
   readonly policy: MemoryGroupPolicy;
   readonly budget: GroupBackingBudget;
   private readonly tokens: IdentityCounter;
+  private readonly handleStart: number;
+  private readonly pinStart: number;
+  private readonly dispatched: MemoryGroupProbes["dispatched"];
   private readonly groups = new Map<string, MemoryGroupOwner>();
   /** Ended groups whose backing still waits for an exit proof; reported, never joinable. */
   private readonly draining = new Set<MemoryGroupOwner>();
@@ -1161,12 +1165,13 @@ export class MemoryGroups {
     options?: MemoryGroupPolicyOptions,
     private readonly memories?: GroupMemorySource,
     private readonly sizing?: ReservationSizing,
-    private readonly probes?: MemoryGroupProbes,
+    probes?: MemoryGroupProbes,
   ) {
-    validateIdentityStart("tokenStart", probes?.tokenStart);
-    validateIdentityStart("handleStart", probes?.handleStart);
-    validateIdentityStart("pinStart", probes?.pinStart);
-    this.tokens = new IdentityCounter(probes?.tokenStart);
+    // Each probe field is read exactly once, so a getter cannot change it after validation.
+    this.tokens = new IdentityCounter(identityStart("tokenStart", probes?.tokenStart));
+    this.handleStart = identityStart("handleStart", probes?.handleStart);
+    this.pinStart = identityStart("pinStart", probes?.pinStart);
+    this.dispatched = probes?.dispatched;
     this.explicitMaximum = options?.maximumPages;
     this.policy = memoryGroupPolicy(options);
     this.budget = new GroupBackingBudget(this.policy.budgetBytes);
@@ -1193,7 +1198,9 @@ export class MemoryGroups {
         this.policy,
         this.budget,
         this.tokens,
-        this.probes,
+        this.handleStart,
+        this.pinStart,
+        this.dispatched,
         (ended) => {
           this.groups.delete(ended.id);
           if (ended.draining()) this.draining.add(ended);

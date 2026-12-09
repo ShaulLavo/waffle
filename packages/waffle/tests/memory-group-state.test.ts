@@ -560,3 +560,26 @@ test("identity start seeds accept 1 through 2^32 and reject anything else", () =
         RangeError,
       );
 });
+
+test("each identity start seed is read once, so a getter cannot swap it after validation", () => {
+  const reads = { tokenStart: 0, handleStart: 0, pinStart: 0 };
+  // Valid on the first read, NaN on every later one.
+  const probes: MemoryGroupProbes = {
+    get tokenStart() {
+      return reads.tokenStart++ === 0 ? 7000 : Number.NaN;
+    },
+    get handleStart() {
+      return reads.handleStart++ === 0 ? 8000 : Number.NaN;
+    },
+    get pinStart() {
+      return reads.pinStart++ === 0 ? 9000 : Number.NaN;
+    },
+  };
+  const { join, op, publishMemory } = publishing({}, probes);
+  const member = join(1);
+  const published = publishMemory(member);
+  expect(published.token).toBe(7000);
+  expect(published.data).toBe(8000);
+  expect(op(member, GroupOp.PIN, published.data)[1]).toBe(9000);
+  expect(reads).toEqual({ tokenStart: 1, handleStart: 1, pinStart: 1 });
+});
