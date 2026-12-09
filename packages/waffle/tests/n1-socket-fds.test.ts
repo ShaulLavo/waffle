@@ -83,6 +83,7 @@ import {
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { FcntlFdCmd } from "../vfs/transport/lane-layout.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import { wasiBaseWithin } from "./grant-helpers.js";
 
 const ESTALE = 72;
 const ENOTCAPABLE = 76;
@@ -231,8 +232,10 @@ test("SLOT_WORDS=5 publishes SLOT_INCARNATION and guards same-OFD dup2 replaceme
   expect(snapBefore.slotIncarnation).toBe(origInc);
 
   // Create a peer dup of the SAME socket OFD (same descId and endpointId!), then dup2 over origFd.
-  const peerFd = table.dup(origFd, { attenuateRights: FD_RIGHT_READ | FD_RIGHT_STAT });
-  await table.dup2(peerFd, origFd);
+  const peerFd = table.dup(origFd, {
+    attenuateWasiBase: wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT, true),
+  });
+  table.dup2(peerFd, origFd);
 
   const snapAfter = readSharedSlot(slots.cells, origFd)!;
   expect(snapAfter.descId).toBe(snapBefore.descId);
@@ -267,7 +270,7 @@ test("SLOT_WORDS=5 publishes SLOT_INCARNATION and guards same-OFD dup2 replaceme
   expect(livePin?.slotIncarnation).toBe(snapAfter.slotIncarnation);
   unpinSharedSlot(pinWords, 0);
 
-  // Guarded F_SETFL / F_SETFD / ATTENUATE_RIGHTS reject stale expectedIncarnation with ESTALE.
+  // Guarded F_SETFL / F_SETFD / NARROW_GRANT reject stale expectedIncarnation with ESTALE.
   expect(() => table.setFdFlags(origFd, FD_FLAG_CLOEXEC, origInc)).toThrow(VfsErrnoError);
   try {
     table.setStatusFlags(origFd, STATUS_FLAG_NONBLOCK, origInc);
@@ -277,7 +280,7 @@ test("SLOT_WORDS=5 publishes SLOT_INCARNATION and guards same-OFD dup2 replaceme
     expect((err as VfsErrnoError).errno).toBe(Errno.ESTALE);
   }
   try {
-    table.attenuateRights(origFd, FD_RIGHT_READ, origInc);
+    table.narrowGrant(origFd, 0n, 0n, { expectedIncarnation: origInc, kernelRights: true });
     throw new Error("expected ESTALE");
   } catch (err) {
     expect(err).toBeInstanceOf(VfsErrnoError);

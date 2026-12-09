@@ -28,6 +28,9 @@ import {
   type SharedSlotSnapshot,
   type SlotKindValue,
 } from "../kernel/slot-table.js";
+import type { SlotDescription } from "../kernel/ofd.js";
+import { decodeSlotDescription } from "./slot-description.js";
+import { encodePathBytes } from "../../core/path-bytes.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
 import {
   FLOCK_MODE_CODE,
@@ -116,6 +119,7 @@ import {
   LaneCancel,
   PIN_DESC_NONE,
   GUEST_FRAME_SEQ_START,
+  NarrowGrantFlag,
 } from "./lane-layout.js";
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
@@ -348,7 +352,7 @@ export class VfsGuestClient {
       encodeDupFlags(options),
       BigInt(fd),
       BigInt(options?.expectedSrcIncarnation ?? 0),
-      options?.attenuateRights ?? 0n,
+      options?.attenuateWasiBase ?? 0n,
       EMPTY,
     );
     return Number(this.unwrapSimple(res).res);
@@ -540,7 +544,7 @@ export class VfsGuestClient {
       encodeDupFlags(options),
       BigInt(fd),
       BigInt(options?.expectedSrcIncarnation ?? 0),
-      options?.attenuateRights ?? 0n,
+      options?.attenuateWasiBase ?? 0n,
       EMPTY,
     );
     return Number(this.unwrapSimple(res).res);
@@ -923,6 +927,47 @@ export class VfsGuestClient {
       ),
     );
     return decodePollResults(res);
+  }
+
+  /** The kernel's exact grant and identity for slot `fd` (`expectedIncarnation` `0`: any). */
+  describeSlotSync(fd: number, expectedIncarnation = 0): SlotDescription {
+    const reply = this.unwrapSimple(
+      this.runSimpleSync(
+        VfsOpcode.DESCRIBE_SLOT,
+        0,
+        BigInt(fd),
+        BigInt(expectedIncarnation),
+        0n,
+        EMPTY,
+      ),
+    );
+    return decodeSlotDescription(fd, reply.res, reply.payload);
+  }
+
+  /**
+   * Ask the kernel to narrow slot `fd`'s grant (never widens), naming its preopen once when
+   * `preopen` is given and narrowing its kernel rights too with `kernelRights`, and return the
+   * slot's resulting exact description.
+   */
+  narrowGrantSync(
+    fd: number,
+    base: bigint,
+    inheriting: bigint,
+    expectedIncarnation = 0,
+    options?: { readonly preopen?: string; readonly kernelRights?: boolean },
+  ): SlotDescription {
+    const preopen = options?.preopen;
+    const reply = this.unwrapSimple(
+      this.runSimpleSync(
+        VfsOpcode.NARROW_GRANT,
+        options?.kernelRights ? NarrowGrantFlag.KERNEL_RIGHTS : 0,
+        BigInt(fd) | (BigInt(expectedIncarnation >>> 0) << 32n),
+        BigInt.asUintN(64, base),
+        BigInt.asUintN(64, inheriting),
+        preopen === undefined ? EMPTY : encodePathBytes(preopen),
+      ),
+    );
+    return decodeSlotDescription(fd, reply.res, reply.payload);
   }
 
   fcntlFdSync(fd: number, cmd: number, arg = 0n, expectedIncarnation = 0): bigint {

@@ -54,11 +54,12 @@ function bytesToHex(bytes: Uint8Array): string {
 export interface GuestDupOptions {
   readonly cloexec?: boolean;
   readonly expectedSrcIncarnation?: number;
-  readonly attenuateRights?: bigint;
+  /** Narrow the new slot's WASI rights base to this mask in the same kernel turn. */
+  readonly attenuateWasiBase?: bigint;
 }
 
 export function encodeDupFlags(options?: GuestDupOptions): number {
-  return (options?.cloexec ? 1 : 0) | (options?.attenuateRights !== undefined ? 2 : 0);
+  return (options?.cloexec ? 1 : 0) | (options?.attenuateWasiBase !== undefined ? 2 : 0);
 }
 
 export interface GuestOpenOptions {

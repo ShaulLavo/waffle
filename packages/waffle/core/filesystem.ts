@@ -89,6 +89,14 @@ export interface RetainIntent {
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
+  /** WASI `path_open` rights; a kernel-backed filesystem authorizes them against the directory
+   * descriptor the path was resolved from and sets them as the new descriptor's grant. */
+  readonly grant?: WasiGrantRequest;
+}
+/** The rights a WASI `path_open` asks for. */
+export interface WasiGrantRequest {
+  readonly base: bigint;
+  readonly inheriting: bigint;
 }
 /**
  * How `create` opens a file. `truncate` empties a file that already existed; a new one is empty.
@@ -339,9 +347,18 @@ export interface SlotCacheSnapshot {
   readonly cloexec: boolean;
   readonly nonBlock?: boolean;
   readonly access: number;
-  readonly writable: boolean;
-  readonly initialRightsMask: bigint;
-  readonly rightsMask: bigint;
+}
+
+/** The kernel's exact WASI grant for one slot, valid only for slot generation `generation`. */
+export interface SlotGrantView {
+  readonly generation: number;
+  readonly slotIncarnation: number;
+  readonly cloexec: boolean;
+  /** The slot's direct-plane access bits at `generation`. */
+  readonly access: number;
+  readonly rightsBase: bigint;
+  readonly rightsInheriting: bigint;
+  readonly preopen?: string;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
@@ -392,8 +409,19 @@ export interface DescriptorControl {
   getCloexec(handle: FileHandle): boolean | undefined;
   /** Update a handle's `FD_CLOEXEC` flag (`F_SETFD`). Zero on success, positive WASI errno on failure. */
   setCloexec(handle: FileHandle, cloexec: boolean): number;
-  /** Monotonically attenuate kernel descriptor rights (`ATTENUATE_RIGHTS`). Zero on success, positive WASI errno on failure. */
-  attenuateRights(handle: FileHandle, wasiBase: bigint): number;
+  /** The kernel's exact grant for `handle`'s slot, or a negative WASI errno. */
+  describeGrant(handle: FileHandle): SlotGrantView | number;
+  /**
+   * Ask the kernel to narrow `handle`'s slot grant (it never widens) and name its preopen once;
+   * `kernelRights` narrows the slot's kernel rights to the new base as well. Returns the slot's
+   * resulting exact grant, or a negative WASI errno.
+   */
+  narrowGrant(
+    handle: FileHandle,
+    base: bigint,
+    inheriting: bigint,
+    options?: { readonly preopen?: string; readonly kernelRights?: boolean },
+  ): SlotGrantView | number;
 }
 
 /** Advisory whole-file lock operations matching sys/file.h (flock(2)). */

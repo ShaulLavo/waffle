@@ -218,6 +218,16 @@ export class VfsKernelDispatcher {
     return false;
   }
 
+  private hasOtherLaneForPid(pid: number, laneId: number): boolean {
+    for (const state of this.attached.values()) {
+      if (state.pid === pid && state.view.laneId !== laneId && !state.detached) return true;
+    }
+    for (const state of this.pendingAttach.values()) {
+      if (state.pid === pid && state.view.laneId !== laneId) return true;
+    }
+    return false;
+  }
+
   attachLane(view: LaneView, port: MessagePort, options: AttachLaneOptions = {}): void {
     void this.beginAttachLane(view, port, options);
   }
@@ -245,7 +255,7 @@ export class VfsKernelDispatcher {
     }
     const slotWriter = options.slotTable ? new SharedSlotTableWriter(options.slotTable) : undefined;
     const caller = cloneCaller(options.caller ?? ROOT_CALLER);
-    const proc = this.ensureProcess(caller);
+    const proc = this.ensureProcess(caller, view.laneId);
     if (slotWriter) proc.fds.attachSlotTable(slotWriter);
     const previous = this.attached.get(view.laneId);
     const pending = this.pendingAttach.get(view.laneId);
@@ -978,12 +988,12 @@ export class VfsKernelDispatcher {
     const cloexec = (req.flags & 1) !== 0;
     const hasAttenuate = (req.flags & 2) !== 0;
     const expectedSrcIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
-    const attenuateRights = hasAttenuate ? req.arg2 : undefined;
+    const attenuateWasiBase = hasAttenuate ? req.arg2 : undefined;
     const newFd = proc.fds.dup(Number(req.arg0), {
       minFd: 0,
       cloexec,
       expectedSrcIncarnation,
-      attenuateRights,
+      attenuateWasiBase,
     });
     this.finishOk(state, BigInt(newFd), 0);
   }
@@ -1549,11 +1559,21 @@ export class VfsKernelDispatcher {
     wakeLaneWaiters(ctrl, state.park, state.port);
   }
 
-  private ensureProcess(caller: CallerContext): ReturnType<KernelProcessTable["ensureProcess"]> {
+  /**
+   * The process row a lane attaches to. A lane attaching beside another live lane of the same
+   * process (a sibling) carries the context's current caller and never changes it.
+   */
+  private ensureProcess(
+    caller: CallerContext,
+    laneId: number,
+  ): ReturnType<KernelProcessTable["ensureProcess"]> {
     const existing = this.processTable.getProcess(caller.pid);
     if (existing) {
       const next = cloneCaller(caller);
       if (!callersEqual(existing.caller, next)) {
+        if (this.hasOtherLaneForPid(caller.pid, laneId)) {
+          throw new VfsErrnoError(Errno.EPERM, "A sibling lane must carry the context's caller");
+        }
         this.processTable.setCaller(caller.pid, next);
         this.supervisor.bumpNamespaceEpoch();
       }

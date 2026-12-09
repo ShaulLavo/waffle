@@ -195,7 +195,8 @@ export function openInode(
     const error = fs.resize(handle, 0, true);
     if (error) return -error;
   }
-  fs.retain(handle, retainIntent(base, fdflags));
+  // A kernel-backed filesystem authorizes these rights against the directory's exact grant.
+  fs.retain(handle, { ...retainIntent(base, fdflags), grant: { base, inheriting } });
   const resource =
     kind === "directory"
       ? ({ kind, handle } as const)

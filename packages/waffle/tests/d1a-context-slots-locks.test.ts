@@ -34,9 +34,11 @@ import {
   type LastRefDrop,
   type SharedSlotSnapshot,
 } from "../vfs/kernel/index.js";
+import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
+import { wasiBaseWithin } from "./grant-helpers.js";
 
 const dec = new TextDecoder();
 
@@ -282,7 +284,14 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(writablePin?.generation).toBe(before.generation);
     unpinSharedSlot(pinWords, 0);
 
-    table.attenuateRights(rwFd, FD_RIGHT_READ | FD_RIGHT_SET_FLAGS);
+    table.narrowGrant(
+      rwFd,
+      wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_SET_FLAGS, true),
+      WASI_GRANT_ALL,
+      {
+        kernelRights: true,
+      },
+    );
     const after = readSharedSlot(slots.cells, rwFd)!;
     expect(after.generation).toBeGreaterThan(before.generation);
     expect(after.generation & 1).toBe(0);

@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js";
+import { authorizeOpenGrant, type OpenGrantRequest, type SlotGrant } from "../kernel/grant.js";
 import {
   CanonicalOfd,
   FD_RIGHT_READ,
@@ -12,6 +13,7 @@ import { encodeDirectoryEntries } from "./codec.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
+import { takeGrantOpenPayload } from "./slot-description.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
@@ -50,19 +52,38 @@ function requiredEmptyPathRights(options: OpenOptions): bigint {
   return required;
 }
 
+function takeGrantRequest(req: Phase2OpRequest): {
+  readonly req: Phase2OpRequest;
+  readonly grant?: OpenGrantRequest;
+} {
+  if ((req.flags & OpenFlagBit.WASI_GRANT) === 0) return { req };
+  const { grant, path } = takeGrantOpenPayload(req.payload);
+  const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
+  return {
+    req: { ...req, payload: path },
+    grant: {
+      base: grant.base,
+      inheriting: grant.inheriting,
+      create: options.create === true,
+      truncate: options.truncate === true,
+    },
+  };
+}
+
 async function handleOpenAt(
   host: Phase2DispatchHost,
   pid: number,
-  req: Phase2OpRequest,
+  request: Phase2OpRequest,
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
+  const { req, grant } = takeGrantRequest(request);
   const dirFd = Number(req.arg0);
   const emptyPath = (req.flags & OpenFlagBit.EMPTY_PATH) !== 0;
   if (dirFd < 0) {
     if (emptyPath) {
       throw new VfsErrnoError(Errno.EBADF, "O_EMPTY_PATH requires an open descriptor");
     }
-    await handleOpenAtCwd(host, pid, proc, req);
+    await handleOpenAtCwd(host, pid, proc, req, grant);
     return;
   }
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
@@ -72,7 +93,24 @@ async function handleOpenAt(
       `Descriptor ${dirFd} is not a VFS handle`,
     );
   }
-  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath);
+  if (grant) authorizeOpenGrant(dirEntry.grant, grant);
+  const authorize = grant
+    ? () => authorizeOpenGrant(directoryGrantAtCommit(proc, dirFd, dirEntry.slotIncarnation), grant)
+    : undefined;
+  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath, authorize);
+}
+
+/** The directory slot's grant when the open commits; the slot must still be the one opened at. */
+function directoryGrantAtCommit(
+  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
+  dirFd: number,
+  slotIncarnation: number,
+): SlotGrant {
+  const entry = proc.fds.get(dirFd);
+  if (!entry || entry.slotIncarnation !== slotIncarnation) {
+    throw new VfsErrnoError(Errno.EBADF, `Directory descriptor ${dirFd} closed during open`);
+  }
+  return entry.grant;
 }
 
 async function handleOpenAtCwd(
@@ -80,6 +118,7 @@ async function handleOpenAtCwd(
   pid: number,
   proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
   req: Phase2OpRequest,
+  grant: OpenGrantRequest | undefined,
 ): Promise<void> {
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
@@ -104,7 +143,11 @@ async function handleOpenAtCwd(
     if (!host.canAdmit() || !proc.alive) {
       throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
     }
-    const fd = slot.commit(openedOfd, { cloexec, rights: openRightsFor(options.access) });
+    const fd = slot.commit(openedOfd, {
+      cloexec,
+      rights: openRightsFor(options.access),
+      ...(grant ? { grant: { base: grant.base, inheriting: grant.inheriting } } : {}),
+    });
     committed = true;
     host.finishOk(BigInt(fd), 0);
   } catch (err) {
@@ -145,6 +188,7 @@ async function handleOpenAtVfsDir(
   dirRights: bigint,
   req: Phase2OpRequest,
   emptyPath: boolean,
+  authorize: (() => SlotGrant) | undefined,
 ): Promise<void> {
   if (dirOfd.resource.kind !== "vfs") return;
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
@@ -173,7 +217,9 @@ async function handleOpenAtVfsDir(
     }
     const baseRights = openRightsFor(options.access);
     const rights = emptyPath ? baseRights & dirRights : baseRights;
-    const fd = slot.commit(openedOfd, { cloexec, rights });
+    // The commit is the open's linearization point: the directory grant is checked again here.
+    const grant = authorize?.();
+    const fd = slot.commit(openedOfd, { cloexec, rights, ...(grant ? { grant } : {}) });
     committed = true;
     host.finishOk(BigInt(fd), 0);
   } catch (err) {

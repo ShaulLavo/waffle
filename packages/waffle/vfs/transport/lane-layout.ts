@@ -201,6 +201,17 @@ export const VfsOpcode = {
    * descriptor `arg0`.
    */
   FCHDIR: 72,
+  /**
+   * Describe slot `arg0` of the calling process (`arg1`: expected slot incarnation, `0` for any):
+   * `res` is the slot generation the reply is exact for; the payload is `encodeSlotDescription`.
+   */
+  DESCRIBE_SLOT: 73,
+  /**
+   * Narrow the WASI grant of slot `arg0 & 0xffffffff` (expected slot incarnation `arg0 >> 32`,
+   * `0` for any) to base `arg1` and inheriting `arg2`; `flags` are `NarrowGrantFlag` bits. A
+   * non-empty payload names the slot's preopen, once. Replies as `DESCRIBE_SLOT` afterwards.
+   */
+  NARROW_GRANT: 74,
 } as const;
 
 /**
@@ -282,6 +293,17 @@ export const OpenFlagBit = {
   SEARCH: 1 << 13,
   /** Reopen `arg0`'s open inode as a fresh independent OFD (`payload` must be empty). */
   EMPTY_PATH: 1 << 14,
+  /**
+   * WASI `path_open`: the payload starts with the requested rights base and inheriting (two
+   * little-endian u64). The kernel authorizes them against `arg0`'s grant and sets them as the
+   * new slot's grant.
+   */
+  WASI_GRANT: 1 << 15,
+} as const;
+
+export const NarrowGrantFlag = {
+  /** Also narrow the slot's kernel rights to the projection of the new base (`fd_fdstat_set_rights`). */
+  KERNEL_RIGHTS: 1,
 } as const;
 
 export const FcntlFdCmd = {
@@ -291,7 +313,6 @@ export const FcntlFdCmd = {
   F_GETFL: 3,
   F_SETFL: 4,
   F_DUPFD_CLOEXEC: 5,
-  ATTENUATE_RIGHTS: 6,
 } as const;
 
 export const FcntlLockCmd = {

@@ -719,7 +719,16 @@ function openCreatedFile(
   mode: number | undefined,
   fdOut: number,
 ): number {
-  const result = createFile(state, path, oflags, rightsBase, fdflags, follow, mode);
+  const result = createFile(
+    state,
+    path,
+    oflags,
+    rightsBase,
+    rightsInheriting,
+    fdflags,
+    follow,
+    mode,
+  );
   if (typeof result !== "number") return result.error;
   const createdStat = state.opts.fs.stat(result);
   if (createdStat.kind === "directory") {
@@ -747,6 +756,7 @@ function createFile(
   path: ResolvedPath,
   oflags: number,
   rightsBase: bigint,
+  rightsInheriting: bigint,
   fdflags: number,
   follow: boolean,
   mode: number | undefined,
@@ -758,6 +768,7 @@ function createFile(
     access: retained?.access ?? ("readwrite" as const),
     truncate,
     follow,
+    grant: { base: rightsBase, inheriting: rightsInheriting },
   };
   return state.opts.fs.create(path, "file", (oflags & O_EXCL) !== 0, intent, mode);
 }

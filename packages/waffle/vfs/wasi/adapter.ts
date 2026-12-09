@@ -17,6 +17,7 @@ import {
   type CreateIntent,
   type RetainIntent,
   type SocketBinding,
+  type WasiGrantRequest,
   type WatchFileSystem,
 } from "../../core/filesystem.js";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
@@ -37,6 +38,7 @@ import {
   StatFlagBit,
   VfsOpcode,
 } from "../transport/lane-layout.js";
+import { grantOpenFlag, grantOpenPayload } from "../transport/slot-description.js";
 import type { DirectoryEntry as VfsDirectoryEntry, PathStat } from "../types.js";
 import {
   canonical,
@@ -1080,11 +1082,11 @@ export class VfsWasiFileSystem implements FileSystem {
       (loc.rooted ? OpenFlagBit.ROOTED : 0);
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
-      flags,
+      flags | grantOpenFlag(intent?.grant),
       BigInt(loc.dirFd),
       BigInt((mode ?? PREVIEW1_FILE_MODE) & 0o7777),
       0n,
-      encodePathBytes(loc.relPath),
+      grantOpenPayload(intent?.grant, encodePathBytes(loc.relPath)),
     );
     if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
     // Starts at refCount 0: openInode's retain() takes it to 1 and fd_close's release() closes it.
@@ -1394,12 +1396,14 @@ export class VfsWasiFileSystem implements FileSystem {
     rooted: boolean,
     intent: RetainIntent | undefined,
   ): number {
+    const grant = intent?.grant;
     if (isDir) {
       return this.openRelativeFd(dirFd, relPath, {
         access: "read",
         directory: true,
         noFollow: !follow,
         rooted,
+        ...(grant ? { grant } : {}),
       });
     }
     // Every open description that reopens this inode shares the handle, so take read-write when
@@ -1411,6 +1415,7 @@ export class VfsWasiFileSystem implements FileSystem {
       append: intent?.append === true,
       sync: intent?.sync === true,
       nonblock: intent?.nonblock === true,
+      ...(grant ? { grant } : {}),
     };
     try {
       return this.openRelativeFd(dirFd, relPath, { ...options, access: "readwrite" });
@@ -1431,6 +1436,7 @@ export class VfsWasiFileSystem implements FileSystem {
       readonly append?: boolean;
       readonly sync?: boolean;
       readonly nonblock?: boolean;
+      readonly grant?: WasiGrantRequest;
     },
   ): number {
     let flags = 0;
@@ -1445,11 +1451,11 @@ export class VfsWasiFileSystem implements FileSystem {
     if (options.nonblock) flags |= OpenFlagBit.NONBLOCK;
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
-      flags,
+      flags | grantOpenFlag(options.grant),
       BigInt(dirFd),
       BigInt(0o600),
       0n,
-      encodePathBytes(relPath),
+      grantOpenPayload(options.grant, encodePathBytes(relPath)),
     );
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
     return this.adoptFd(Number(reply.res));

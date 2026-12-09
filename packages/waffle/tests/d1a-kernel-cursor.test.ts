@@ -9,7 +9,9 @@ import {
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { FD_RIGHT_READ, FD_RIGHT_STAT } from "../vfs/kernel/ofd.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
-import { FcntlFdCmd, FcntlLockCmd, OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import { FcntlLockCmd, OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
+import { wasiBaseWithin } from "./grant-helpers.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import {
   connectTestVfsIdentity,
@@ -448,10 +450,14 @@ test("kernel OPENAT EMPTY_PATH bounds reopen access and rights to the source des
   expect(readText(pair.parentFs, pair.parentHandle, 16, 0)).toBe("keep-me");
 
   // Attenuate FD_RIGHT_SEEK off roFd, then reopen for reading: reopened fd keeps FD_RIGHT_SEEK stripped.
-  pair.parentFs.client.fcntlFdSync(
+  pair.parentFs.client.narrowGrantSync(
     roFd,
-    FcntlFdCmd.ATTENUATE_RIGHTS,
-    FD_RIGHT_READ | FD_RIGHT_STAT,
+    wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT),
+    WASI_GRANT_ALL,
+    0,
+    {
+      kernelRights: true,
+    },
   );
   const narrowedReply = pair.parentFs.client.invokeSync(
     VfsOpcode.OPENAT,
