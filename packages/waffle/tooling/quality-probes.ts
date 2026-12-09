@@ -868,32 +868,71 @@ async function messageProbes(): Promise<void> {
     messageOpts,
     "ProbeMessage.b is declared",
   );
-  const tableReceiver = (names: readonly string[]): string =>
+  const labelsFile = join(transportSeed, "labels.ts");
+  const frozenLabels = 'export const Labels = Object.freeze({ A: "a", B: "b", C: "c" });\n';
+  const labelReceiver = (b: string, extraImports = "") =>
     [
       'import type { ProbeMessage } from "./messages.ts";',
-      'const ProbeKind = { A: "a", B: "b", C: "c" } as const;',
+      `import { Labels${extraImports} } from "./labels.ts";`,
       "export class Receiver {",
       "  private readonly known = new Set<number>([1]);",
-      "  handle(message: ProbeMessage): void {",
+      "  private readonly table = Labels;",
+      "  private state: 'running' | 'stopped' = 'running';",
+      "  handle(message: ProbeMessage, key: 'x' = 'x'): number {",
+      "    const Table = { x: Labels };",
       "    switch (message.type) {",
-    ]
-      .concat(
-        names.flatMap((name) => [
-          `      case ProbeKind.${name}:`,
-          "        this.known.add(2);",
-          "        return;",
-        ]),
-      )
-      .concat(["    }", "  }", "}", ""])
-      .join("\n");
-  await writeFile(receiveFile, tableReceiver(["A", "B", "C"]));
-  await ownersMustPass("switch cases named by members of an `as const` table", messageOpts);
-  await writeFile(receiveFile, tableReceiver(["A", "C"]));
-  await ownersMustFail(
-    "an `as const` table member case removed from the switch",
-    messageOpts,
-    "ProbeMessage.b is declared",
-  );
+      "      case Labels.A:",
+      "        return 1;",
+      `      case ${b}:`,
+      "        return this.known.size + (key === 'x' && this.state === 'running' ? 0 : Table.x.A.length);",
+      "      case Labels.C:",
+      "        return 3;",
+      "    }",
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+  const labelCase = async (declarations: string, label: string, extraImports = "") => {
+    await writeFile(labelsFile, declarations);
+    await writeFile(receiveFile, labelReceiver(label, extraImports));
+  };
+  const stateTable =
+    'export const ByState = Object.freeze({ running: Object.freeze({ B: "b" }), stopped: Object.freeze({ B: "b" }) });\n';
+  await labelCase(frozenLabels, "Labels.B");
+  await ownersMustPass("message cases named by a frozen constant table", messageOpts);
+  await labelCase(frozenLabels, 'Labels["B"]');
+  await ownersMustPass("message cases named by a frozen table's string key", messageOpts);
+  await labelCase('export const Labels = { A: "a", B: "b", C: "c" } as const;\n', "Labels.B");
+  await ownersMustPass("message cases named by an `as const` constant table", messageOpts);
+  const unresolved: readonly (readonly [string, string, string, string])[] = [
+    [
+      "state-keyed nested table member",
+      frozenLabels + stateTable,
+      "ByState[this.state].B",
+      ", ByState",
+    ],
+    ["key-computed table member", frozenLabels, "Table[key].B", ""],
+    ["table reached through this", frozenLabels, "this.table.B", ""],
+    ["computed member of a table", frozenLabels, "Labels[key as 'B']", ""],
+    ["optional-chained table member", frozenLabels, "Labels?.B", ""],
+    ["reassignable table", frozenLabels.replace("const", "let"), "Labels.B", ""],
+    [
+      "table whose literal is overwritten by a spread",
+      'export const Other = { B: "x" };\nexport const Labels = Object.freeze({ A: "a", B: "b", C: "c", ...Other });\n',
+      "Labels.B",
+      "",
+    ],
+    ["unfrozen table", 'export const Labels = { A: "a", B: "b", C: "c" };\n', "Labels.B", ""],
+  ];
+  for (const [name, declarations, label, extraImports] of unresolved) {
+    await labelCase(declarations, label, extraImports);
+    await ownersMustFail(
+      `a message case named by a ${name}`,
+      messageOpts,
+      "ProbeMessage.b is declared",
+    );
+  }
+  await rm(labelsFile);
   await writeFile(receiveFile, fullReceiver);
   const badSenderMap = await minimalProbeMap(
     `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.sends\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,

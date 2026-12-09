@@ -11,7 +11,8 @@
 //   sender class from reachable files, inspecting only the opcode parameter slot derived backwards
 //   from the named leaf encoder method;
 // - a message union (`type M = { type: "name" } | ...`): handlers are non-empty `case "name":`
-//   clauses of `switch (<param>.type)` inside the resolved entry dispatch method; senders are
+//   clauses (literal or a named constant of that literal type) of `switch (<param>.type)` inside
+//   the resolved entry dispatch method; senders are
 //   arguments whose resolved type flows into one of the resolved outbound method declarations
 //   typed as `M` in a reachable sender file;
 // - a guest import module documented in a Markdown index: handlers are the actual keys linked at
@@ -528,13 +529,93 @@ function declaredMessageMembers(
   return { members: messageVariantTypes(type, checker, decl), symbol };
 }
 
-/** The literal a `case` label names: a string literal, or a member of an `as const` table. */
-function caseLabelText(expr: ts.Expression, checker: ts.TypeChecker): string | undefined {
+const freezeCallees: ReadonlySet<string> = new Set(["freeze", "objectFreeze"]);
+
+function isConstAssertion(node: ts.AsExpression): boolean {
+  return ts.isTypeReferenceNode(node.type) && node.type.typeName.getText() === "const";
+}
+
+/** A spread or computed key can overwrite or hide a named member, so such a table resolves nothing. */
+function hasOnlyNamedMembers(table: ts.ObjectLiteralExpression): boolean {
+  return table.properties.every(
+    (member) => ts.isPropertyAssignment(member) && propertyKey(member.name) !== undefined,
+  );
+}
+
+/** The object literal of a frozen or `as const` table initializer, or undefined for any other shape. */
+function fixedTableLiteral(init: ts.Expression): ts.ObjectLiteralExpression | undefined {
+  let fixed = false;
+  let current = init;
+  for (;;) {
+    if (ts.isParenthesizedExpression(current) || ts.isSatisfiesExpression(current)) {
+      current = current.expression;
+    } else if (ts.isAsExpression(current)) {
+      fixed ||= isConstAssertion(current);
+      current = current.expression;
+    } else if (
+      ts.isCallExpression(current) &&
+      current.arguments.length === 1 &&
+      freezeCallees.has(calleeName(current.expression) ?? "")
+    ) {
+      fixed = true;
+      current = current.arguments[0]!;
+    } else {
+      return fixed && ts.isObjectLiteralExpression(current) && hasOnlyNamedMembers(current)
+        ? current
+        : undefined;
+    }
+  }
+}
+
+/** The initializer of a top-level `const` that a plain identifier names, following one import. */
+function topLevelConstInitializer(
+  id: ts.Identifier,
+  checker: ts.TypeChecker,
+): ts.Expression | undefined {
+  let symbol = checker.getSymbolAtLocation(id);
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol?.valueDeclaration;
+  if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer) return undefined;
+  const statement = decl.parent.parent;
+  const topLevel = ts.isVariableStatement(statement) && ts.isSourceFile(statement.parent);
+  return topLevel && (decl.parent.flags & ts.NodeFlags.Const) !== 0 ? decl.initializer : undefined;
+}
+
+function propertyKey(name: ts.PropertyName): string | undefined {
+  return ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : undefined;
+}
+
+/** The table identifier and member name of `Table.NAME` or `Table["NAME"]`, with nothing computed. */
+function tableMember(node: ts.Expression): { table: ts.Identifier; key: string } | undefined {
+  if (ts.isPropertyAccessExpression(node) && !node.questionDotToken)
+    return ts.isIdentifier(node.expression)
+      ? { table: node.expression, key: node.name.text }
+      : undefined;
+  if (!ts.isElementAccessExpression(node) || node.questionDotToken) return undefined;
+  const key = node.argumentExpression;
+  if (!ts.isIdentifier(node.expression) || !ts.isStringLiteralLike(key)) return undefined;
+  return { table: node.expression, key: key.text };
+}
+
+/**
+ * The text of a string literal, or of a string member of a frozen or `as const` top-level
+ * `const` table named directly as `Table.NAME` or `Table["NAME"]`. Every other shape, including
+ * any computed access, optional chain, call or `this` access, is not a fixed label and
+ * resolves to nothing.
+ */
+function stringLiteralText(expr: ts.Expression, checker: ts.TypeChecker): string | undefined {
   const node = unwrapExpr(expr);
   if (ts.isStringLiteralLike(node)) return node.text;
-  if (!ts.isPropertyAccessExpression(node)) return undefined;
-  const type = checker.getTypeAtLocation(node);
-  return type.isStringLiteral() ? type.value : undefined;
+  const member = tableMember(node);
+  const init = member && topLevelConstInitializer(member.table, checker);
+  const table = init && fixedTableLiteral(init);
+  const property = table?.properties.find(
+    (candidate) =>
+      ts.isPropertyAssignment(candidate) && propertyKey(candidate.name) === member?.key,
+  );
+  if (!property || !ts.isPropertyAssignment(property)) return undefined;
+  const value = unwrapExpr(property.initializer);
+  return ts.isStringLiteralLike(value) ? value.text : undefined;
 }
 
 function isVoidReturnExpr(expr: ts.Expression | undefined): boolean {
@@ -599,14 +680,14 @@ function collectSwitchMessageCases(
   file: ts.SourceFile,
   sw: ts.SwitchStatement,
   declared: ReadonlySet<string>,
-  sites: Site[],
   checker: ts.TypeChecker,
+  sites: Site[],
 ): void {
   const clauses = sw.caseBlock.clauses;
   for (let i = 0; i < clauses.length; i++) {
     const clause = clauses[i]!;
     if (!ts.isCaseClause(clause)) continue;
-    const text = caseLabelText(clause.expression, checker);
+    const text = stringLiteralText(clause.expression, checker);
     if (text && declared.has(text) && caseHasAction(clauses, i))
       sites.push({ name: text, at: locationOf(file, clause.expression) });
   }
@@ -629,7 +710,7 @@ function messageHandlers(
     if (!paramSymbol) continue;
     walkTs(decl.body, (node) => {
       if (ts.isSwitchStatement(node) && isParamTypeAccess(node.expression, paramSymbol, checker))
-        collectSwitchMessageCases(file, node, declared, sites, checker);
+        collectSwitchMessageCases(file, node, declared, checker, sites);
     });
   }
   return { sites, missingHandlers: missing };
