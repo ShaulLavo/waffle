@@ -58,6 +58,7 @@ import {
   RECLAIMING,
   SECTION_MASK,
   Ring,
+  RingBindKind,
   type PipeRecord,
   checkPipeLayout,
   length,
@@ -675,7 +676,7 @@ class PipeState {
       // No producer can publish bytes until its reservation has returned the endpoint.
       if (mode === "write" && !this.relay) {
         const reader = ringFind(this.readers, (candidate) => this.readerAlive(candidate));
-        if (reader) rings[selected]!.bind(reader.owner, "consumed");
+        if (reader) rings[selected]!.bind(reader.owner, RingBindKind.CONSUMED);
       }
       if (mode === "read") this.bindReader(pid);
       this.signal();
@@ -690,7 +691,7 @@ class PipeState {
       this.switchToRelay();
     if (this.relay) return;
     ringForEach(this.writers, (source) => {
-      if (source.owner > 0) source.bind(pid, "consumed");
+      if (source.owner > 0) source.bind(pid, RingBindKind.CONSUMED);
     });
   }
   private claimOwn(ring: Ring, pid: number): number | undefined {
@@ -765,8 +766,8 @@ class PipeState {
       ring.sweep(true);
       atomicsStore(ring.refs, 0, RingRefs.NONE);
       atomicsStore(ring.demand, 0, NO_DEMAND);
-      ring.reopen(pid, "published");
-      if (mode === "read") ring.reopen(pid, "consumed");
+      ring.reopen(pid, RingBindKind.PUBLISHED);
+      if (mode === "read") ring.reopen(pid, RingBindKind.CONSUMED);
       atomicsStore(ring.pid, 0, -pid);
       if (mode === "read") this.switchToRelay();
       this.occupy(ring, pid, mode);
@@ -778,11 +779,11 @@ class PipeState {
   }
   private occupy(ring: Ring, pid: number, mode: PipeMode): void {
     this.admit();
-    ring.bind(pid, "published");
-    if (mode === "read") ring.bind(pid, "consumed");
+    ring.bind(pid, RingBindKind.PUBLISHED);
+    if (mode === "read") ring.bind(pid, RingBindKind.CONSUMED);
     else if (!this.relay) {
       const reader = ringFind(this.readers, (candidate) => this.readerAlive(candidate));
-      if (reader) ring.bind(reader.owner, "consumed");
+      if (reader) ring.bind(reader.owner, RingBindKind.CONSUMED);
     }
     if (this.registry?.isRevoked(pid)) throw new Error("pipe process is revoked");
     if (atomicsCompareExchange(ring.refs, 0, RingRefs.NONE, RingRefs.FIRST) !== RingRefs.NONE)
