@@ -15,7 +15,6 @@ import {
   bytes,
   GroupPlan,
   type Headroom,
-  type Ticket,
   type ProcessGuestPlan,
   type ProcessPlan,
 } from "../../memory/reservations.js";
