@@ -612,7 +612,6 @@ export async function runPageSuiteWith<R>(
     }
     if (scratch) scratchCleanup = await removeScratch(scratch, stopped && diagnosticsSaved);
   };
-  const stopInterrupts = onInterrupt(options.signal, interrupted);
   const signal = controller.signal;
   const runDeadline = started + budgets.run;
   let resultWait: { state: DocumentState; deadline: number } | undefined;
@@ -662,7 +661,6 @@ export async function runPageSuiteWith<R>(
     decide();
     signal.throwIfAborted();
   };
-  decide();
   async function document(
     group: Group,
     item: SuiteCase<R> | null,
@@ -854,9 +852,15 @@ export async function runPageSuiteWith<R>(
       collector.fail("storage-cleanup", String(cleanupError));
     }
   }
+  // Installed after every setup step that can throw, and removed in the outermost `finally`, so a
+  // failed setup or teardown never leaves them registered. `checkExecution` settles any expiry first.
+  const stopInterrupts = onInterrupt(options.signal, interrupted);
   try {
     checkExecution();
-    const root = scratchRoot(options);
+    const root =
+      options.scratchRoot ??
+      process.env.STORAGE_SCRATCH_ROOT ??
+      (process.platform === "darwin" ? join(homedir(), "tmp") : "/work/tmp");
     validateDeclarations(adapter, required, page);
     application = selectedFixture(adapter.fixture, selected, (detail, cause) => {
       if (!sealed) collector.fail("fixture", detail, undefined, cause);
@@ -934,9 +938,12 @@ export async function runPageSuiteWith<R>(
     await interruptedFinish(error);
     storage = storageCleanup(adapter, collector, RunEnd.stopped);
   } finally {
-    endExecution();
-    await stop();
-    stopInterrupts();
+    try {
+      endExecution();
+      await stop();
+    } finally {
+      stopInterrupts();
+    }
   }
   sealed = true;
   sealAssets(fixture);
@@ -1044,13 +1051,6 @@ function onInterrupt(signal: AbortSignal | undefined, interrupted: () => void): 
     process.removeListener("SIGTERM", interrupted);
     signal?.removeEventListener("abort", interrupted);
   };
-}
-function scratchRoot(options: RunOptions): string {
-  return (
-    options.scratchRoot ??
-    process.env.STORAGE_SCRATCH_ROOT ??
-    (process.platform === "darwin" ? join(homedir(), "tmp") : "/work/tmp")
-  );
 }
 /** How the run's case execution ended. */
 const RunEnd = { finished: "finished", stopped: "stopped" } as const;
