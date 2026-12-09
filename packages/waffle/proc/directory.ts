@@ -145,7 +145,7 @@ import {
   ProcessErrno,
   ProcessError,
   type ProcessExit,
-  type JobLifetime,
+  JobLifetime,
 } from "./types.js";
 import {
   initializeSpawnSignals,
@@ -319,7 +319,9 @@ function initializeDirectoryJob(
     JobRow.LIFETIME,
     packedControl(
       job,
-      jobLifetime === "caller-fatal" ? JobLifetimeWord.CALLER_FATAL : JobLifetimeWord.INDEPENDENT,
+      jobLifetime === JobLifetime.CALLER_FATAL
+        ? JobLifetimeWord.CALLER_FATAL
+        : JobLifetimeWord.INDEPENDENT,
     ),
   );
 }
@@ -445,7 +447,7 @@ export function reserveDirectoryProcess(
   ownerPid: number,
   jobSlot?: number,
   foreground = true,
-  jobLifetime: JobLifetime = "independent",
+  jobLifetime: JobLifetime = JobLifetime.INDEPENDENT,
   processKind: ProcessKind = "process",
 ): DirectoryHandle & { readonly kind: "directory"; readonly lifetime: SharedArrayBuffer } {
   // Root bootstrap starts with a fresh directory. Descendants must own a live caller row
@@ -604,7 +606,7 @@ function reserveDirectoryProcessIntent(
   ownerPid: number,
   jobSlot?: number,
   foreground = true,
-  jobLifetime: JobLifetime = "independent",
+  jobLifetime: JobLifetime = JobLifetime.INDEPENDENT,
   processKind: ProcessKind = "process",
   membership?: DirectoryMembership,
   options?: DirectorySpawnOptions,
@@ -679,7 +681,7 @@ function reserveDirectoryProcessIntent(
     // No fallible allocation remains once other workers can join the published job.
     if (created) atomicsStore(created.raw, 0, phaseToken(job, RowPhase.LIVE));
     atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE));
-    if (created && jobLifetime === "caller-fatal")
+    if (created && jobLifetime === JobLifetime.CALLER_FATAL)
       signalPublishedIfClosing(
         handle.directory,
         reserved.slot,

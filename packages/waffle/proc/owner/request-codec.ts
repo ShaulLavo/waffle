@@ -18,7 +18,7 @@ import {
   type ProcessCompletionKind,
   ProcessErrno,
   ProcessError,
-  type JobLifetime,
+  JobLifetime,
   type ProcessKind,
 } from "../types.js";
 import {
@@ -918,7 +918,7 @@ function writeSpawnPayload(writer: Writer, request: OwnerRequestBody): void {
   writer.string(request.cwd);
   writer.i32(request.job);
   if (optional.jobLifetime !== undefined)
-    writer.u8(optional.jobLifetime === "caller-fatal" ? 1 : 0);
+    writer.u8(optional.jobLifetime === JobLifetime.CALLER_FATAL ? 1 : 0);
   writer.u32(request.fds.length);
   for (let index = 0; index < request.fds.length; index++) {
     writer.i32(request.fds[index]!.child);
@@ -1384,7 +1384,9 @@ function readSpawnBody(reader: Reader): OwnerRequestBody {
   const cwd = reader.string();
   const job = reader.i32();
   const jobLifetime =
-    flags & FLAG_JOB_LIFETIME ? readEnum(reader, "independent", "caller-fatal") : undefined;
+    flags & FLAG_JOB_LIFETIME
+      ? readEnum(reader, JobLifetime.INDEPENDENT, JobLifetime.CALLER_FATAL)
+      : undefined;
   const fds: { child: number; parent: number }[] = [];
   const fdc = reader.count(8);
   for (let index = 0; index < fdc; index++)

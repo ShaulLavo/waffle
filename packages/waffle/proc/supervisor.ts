@@ -60,6 +60,7 @@ import {
   type SupervisorOptions,
 } from "./supervisor/helpers.js";
 import {
+  JobLifetimeState,
   ProcessTable,
   type ProcessJob,
   type ProcessRecord,
@@ -94,7 +95,7 @@ import {
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type AdmittedSpawnReservation,
-  type JobLifetime,
+  JobLifetime,
   type ProcessKind,
   type ChildExitEvent,
   type ProcessLifecycle,
@@ -333,7 +334,10 @@ export class ProcessSupervisor {
   createRoot(options: RootProcessOptions = {}): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
     this.options.assertProgramsCoherent?.();
-    if (options.job !== undefined && this.table.job(options.job)?.jobLifetime === "caller-fatal")
+    if (
+      options.job !== undefined &&
+      this.table.job(options.job)?.jobLifetime === JobLifetime.CALLER_FATAL
+    )
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs");
     const initialCwd = options.cwd;
     const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd);
@@ -360,7 +364,7 @@ export class ProcessSupervisor {
                   foreground: options.foreground ?? true,
                 }
               : undefined,
-            "independent",
+            JobLifetime.INDEPENDENT,
             pid,
           );
     this.table.insert(
@@ -670,7 +674,7 @@ export class ProcessSupervisor {
   }
   private checkJobAdmission(job: number, admitted: boolean): void {
     if (admitted) return;
-    if (this.table.job(job)?.lifetimeState === "closing")
+    if (this.table.job(job)?.lifetimeState === JobLifetimeState.CLOSING)
       throw new ProcessError(ProcessErrno.CHILD, "owned job is closing");
   }
   spawn(parentPid: number, spec: SpawnRequest, reservation?: SpawnReservation): number {

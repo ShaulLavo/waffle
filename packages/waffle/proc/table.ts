@@ -4,6 +4,7 @@ import type { CommandPrograms, ExecutableLeaseHandle, ResolvedExecutable } from 
 import type { ControlCells } from "./control.js";
 import { type OutcomeWord, OutcomeCell, outcomeWord, readOutcome } from "./outcome.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { objectFreeze } from "./intrinsics.ts";
 import { ProcessIdentityAllocator } from "./identity.js";
 
 import {
@@ -13,7 +14,7 @@ import {
   type ProcessHandle,
   type SpawnRequest,
   type SharedJobIdentity,
-  type JobLifetime,
+  JobLifetime,
   type LogicalProcessIdentity,
   type ProcessKind,
 } from "./types.js";
@@ -141,6 +142,14 @@ export interface ProcessReplacement {
   cancel(error?: unknown): Promise<void>;
   releaseLease(): void;
 }
+/** Where a job stands against its owner's death: whether the owner's exit closes it, and how far that has gone. */
+export const JobLifetimeState = objectFreeze({
+  INDEPENDENT: "independent",
+  ATTACHED: "attached",
+  DISARMED: "disarmed",
+  CLOSING: "closing",
+});
+export type JobLifetimeState = (typeof JobLifetimeState)[keyof typeof JobLifetimeState];
 export interface ProcessJob {
   readonly id: number;
   readonly ownerPid: number;
@@ -148,7 +157,7 @@ export interface ProcessJob {
   controlParent: number;
   readonly foreground: boolean;
   readonly jobLifetime: JobLifetime;
-  lifetimeState: "independent" | "attached" | "disarmed" | "closing";
+  lifetimeState: JobLifetimeState;
   readonly shared: boolean;
   /** The first member is the job leader; its outcome remains available after ordinary child reap. */
   readonly leaderPid: number | undefined;
@@ -231,7 +240,7 @@ export class ProcessTable {
     foreground: boolean,
     id = this.identities.job(),
     identity?: SharedJobIdentity,
-    jobLifetime: JobLifetime = "independent",
+    jobLifetime: JobLifetime = JobLifetime.INDEPENDENT,
     rootPid?: number,
   ): ProcessJob {
     if (identity?.outcome instanceof OutcomeCell) identity.outcome.check();
@@ -247,7 +256,9 @@ export class ProcessTable {
       foreground,
       jobLifetime: identity?.jobLifetime ?? jobLifetime,
       lifetimeState:
-        (identity?.jobLifetime ?? jobLifetime) === "caller-fatal" ? "attached" : "independent",
+        (identity?.jobLifetime ?? jobLifetime) === JobLifetime.CALLER_FATAL
+          ? JobLifetimeState.ATTACHED
+          : JobLifetimeState.INDEPENDENT,
       shared: identity !== undefined,
       leaderPid: identity?.leaderPid,
       leaderResult: null,
@@ -282,7 +293,7 @@ export class ProcessTable {
     if (
       job.ownerPid !== identity.ownerPid ||
       job.foreground !== identity.foreground ||
-      job.jobLifetime !== (identity.jobLifetime ?? "independent") ||
+      job.jobLifetime !== (identity.jobLifetime ?? JobLifetime.INDEPENDENT) ||
       (job.leaderPid !== undefined && job.leaderPid !== identity.leaderPid) ||
       (previous && !rootSource && !sameOutcomeLocation(previous, outcome))
     ) {
