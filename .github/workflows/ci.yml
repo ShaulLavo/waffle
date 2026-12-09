@@ -697,6 +697,7 @@ jobs:
               - "tools/tar-gz.ts"
               - "tools/wasi-libc-install.ts"
               - "tools/wasi-command-startup-inventory.ts"
+              - "tools/program-wasi-command.ts"
               - "packages/waffle/scripts/wasi-libc.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/python/scripts/build-python.ts"
