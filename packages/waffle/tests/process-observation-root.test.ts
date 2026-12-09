@@ -76,7 +76,10 @@ test("a retained old root membership cannot terminate or acknowledge the new inc
   const f = await rootFixture({ stop() {} }, "group");
   const program = await groupLinkProgram();
   const old = f.broker.admitRootMemoryGroup(f.transport.pid, program);
-  const handles: unknown = Reflect.get(f.broker, "controllerNativeStops");
+  const handles: unknown = Reflect.get(
+    Reflect.get(f.broker, "controllers"),
+    "controllerNativeStops",
+  );
   if (!(handles instanceof Map)) throw new Error("missing native controller captures");
   const oldHandle: unknown = handles.get(f.transport.pid);
   if (
@@ -129,7 +132,10 @@ for (const mode of ["throw", "reject"] as const) {
 
 test("failed exact-consumer binding releases a bootstrap that never escaped", async () => {
   const f = await rootFixture({ stop() {} }, "group");
-  const captures: unknown = Reflect.get(f.broker, "controllerNativeStops");
+  const captures: unknown = Reflect.get(
+    Reflect.get(f.broker, "controllers"),
+    "controllerNativeStops",
+  );
   if (!(captures instanceof Map)) throw new Error("missing native consumer captures");
   const handle: unknown = captures.get(f.transport.pid);
   if (!handle || typeof handle !== "object") throw new Error("missing native consumer");
