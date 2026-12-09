@@ -1,3 +1,4 @@
+import { NotificationCell, NotificationPark } from "./notification-layout.js";
 import {
   createNotificationWaiters,
   notificationBlockingWait,
@@ -61,7 +62,7 @@ class RelayConnection {
     if (this.closed || this.failed) return;
     if (!data || typeof data !== "object") throw new TypeError("malformed notification request");
     if (data.type === "dispose") return this.dispose(true);
-    if (Atomics.load(this.state, 1)) return;
+    if (Atomics.load(this.state, NotificationCell.Fence)) return;
     if (data.type === "park") return this.park(data);
     if (data.type !== "arm" || this.words) throw new TypeError("unexpected notification request");
     try {
@@ -132,13 +133,21 @@ class RelayConnection {
   private publish(): void {
     const parked = this.parked!;
     this.parked = undefined;
-    if (Atomics.load(this.state, 1)) return;
+    if (Atomics.load(this.state, NotificationCell.Fence)) return;
     // Every wait attempt has a fresh id that the guest never reactivates. A failed claim means
     // this id is dead: the guest retired it and is running, or a newer park's message carries
     // the current one. Either way that guest is not asleep on this park.
-    if (Atomics.compareExchange(this.state, 2, parked.id, 0) !== parked.id) return;
-    Atomics.add(this.state, 0, 1);
-    Atomics.notify(this.state, 0);
+    if (
+      Atomics.compareExchange(
+        this.state,
+        NotificationCell.ActivePark,
+        parked.id,
+        NotificationPark.None,
+      ) !== parked.id
+    )
+      return;
+    Atomics.add(this.state, NotificationCell.Sequence, 1);
+    Atomics.notify(this.state, NotificationCell.Sequence);
   }
 
   private reply(value: NotificationRelayReply): void {

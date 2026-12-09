@@ -12,11 +12,17 @@ export const NET_LANE_BYTES = NET_LANE_HEADER_BYTES + NET_LANE_PAYLOAD_BYTES;
 export const NET_WORD_PARK = 0;
 export const NET_WORD_STATE = 1;
 export const NET_WORD_CANCEL = 2;
+/** Values of `NET_WORD_CANCEL`: the guest sets it for an op it abandons and clears it per request. */
+export const NET_CANCEL_CLEAR = 0;
+export const NET_CANCEL_SET = 1;
 export const NET_WORD_SEQ = 3;
 export const NET_WORD_OP = 4;
 export const NET_WORD_FD = 5;
 export const NET_WORD_DESC_ID = 6;
 export const NET_WORD_INCARNATION = 7;
+/** Request words published for an op that carries no descriptor grant. */
+export const NET_NO_FD = -1;
+export const NET_NO_GRANT = 0;
 export const NET_WORD_ARG0 = 8;
 export const NET_WORD_ARG1 = 9;
 export const NET_WORD_ARG2 = 10;
@@ -34,6 +40,8 @@ export const NET_WORD_REPLY_LEN = 22;
 export const NET_WORD_POLL_NOTIFY = 24;
 /** Monotonic terminal closed/failed lane errno (0 = live; non-zero = WASI errno published by Page). */
 export const NET_WORD_CLOSED = 25;
+/** `NET_WORD_CLOSED` value while the lane is live. */
+export const NET_CLOSED_LIVE = 0;
 
 export const NET_STATE_IDLE = 0;
 export const NET_STATE_PENDING = 1;
@@ -181,7 +189,7 @@ export function closeSocketLaneViews(
   pollNotify: Int32Array,
   reason: SocketLaneCloseReason,
 ): void {
-  Atomics.compareExchange(words, NET_WORD_CLOSED, 0, closeReasonErrno(reason));
+  Atomics.compareExchange(words, NET_WORD_CLOSED, NET_CLOSED_LIVE, closeReasonErrno(reason));
   wakeSocketWord(park);
   wakeSocketWord(pollNotify);
 }

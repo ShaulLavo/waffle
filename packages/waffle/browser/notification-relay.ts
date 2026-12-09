@@ -1,5 +1,6 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { allocateSharedControl } from "../memory/control.js";
+import { NotificationCell, NotificationFence } from "./notification-layout.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 const defaultNotificationWorker = () =>
@@ -156,9 +157,9 @@ export function createNotificationBridge(
   const dispose = (): Promise<void> => {
     if (disposed) return closed;
     disposed = true;
-    Atomics.store(state, 1, 1);
-    Atomics.add(state, 0, 1);
-    Atomics.notify(state, 0);
+    Atomics.store(state, NotificationCell.Fence, NotificationFence.Closed);
+    Atomics.add(state, NotificationCell.Sequence, 1);
+    Atomics.notify(state, NotificationCell.Sequence);
     channel.port2.close();
     relay.remove(id).then(finish, fail);
     return closed;

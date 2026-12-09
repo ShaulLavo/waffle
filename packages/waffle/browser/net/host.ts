@@ -19,6 +19,7 @@ import {
   AGAIN,
   BADF,
   ERROR,
+  FETCH,
   Kind,
   type NetError,
   type NetRequest,
@@ -30,6 +31,8 @@ import {
   type SocketAddr,
   UNSUPPORTED,
 } from "./protocol.js";
+import { HttpMethod, IpFamily, TcpReplyCell, TcpReplyDone } from "./net-constants.js";
+import { WATCH_CELL_SEQ } from "../../vfs/transport/lane-layout.js";
 import { ENOTSUP, unixCode } from "./unix-status.js";
 import { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET } from "./tcp-status.js";
 import { RingReader } from "./ring.js";
@@ -50,7 +53,7 @@ interface NetworkByteStream {
 }
 
 interface FetchHandle extends NetworkByteStream {
-  kind: "fetch";
+  kind: typeof FETCH;
   head: Uint8Array | null;
 }
 
@@ -225,9 +228,9 @@ export class NetHost {
     this.filesystemWait = word;
     const turn = (): void => {
       if (this.disposed) return;
-      const seen = atomicsLoad(word, 3);
+      const seen = atomicsLoad(word, WATCH_CELL_SEQ);
       if (this.notifications?.watches()?.pending()) this.newsCallback?.();
-      const waiting = atomicsWaitAsync(word, 3, seen);
+      const waiting = atomicsWaitAsync(word, WATCH_CELL_SEQ, seen);
       if (waiting.async) afterNativePromise(waiting.value, turn, ignore);
       else afterMicrotask(turn);
     };
@@ -291,15 +294,15 @@ export class NetHost {
       return this.fail({ name: "TypeError", message: `Failed to parse URL from ${url}` });
 
     const id = this.nextHandle++;
-    const method = (meta.method ?? "GET").toUpperCase();
+    const method = (meta.method ?? HttpMethod.Get).toUpperCase();
     const body =
-      bodyBytes && bodyBytes.length > 0 && method !== "GET" && method !== "HEAD"
+      bodyBytes && bodyBytes.length > 0 && method !== HttpMethod.Get && method !== HttpMethod.Head
         ? new Uint8Array(bodyBytes)
         : null;
-    this.handles.set(id, { kind: "fetch", head: null, chunks: [], ended: false, error: null });
+    this.handles.set(id, { kind: FETCH, head: null, chunks: [], ended: false, error: null });
     this.send(
       {
-        type: "fetch",
+        type: FETCH,
         id,
         method,
         url,
@@ -315,7 +318,7 @@ export class NetHost {
   fetchHead(handle: number): Uint8Array | number {
     this.drain();
     const h = this.handles.get(handle);
-    if (h?.kind !== "fetch") return BADF;
+    if (h?.kind !== FETCH) return BADF;
     if (h.head) return h.head;
     return h.error ? ERROR : AGAIN;
   }
@@ -349,12 +352,12 @@ export class NetHost {
   read(handle: number, cap: number): Uint8Array | number {
     this.drain();
     const h = this.handles.get(handle);
-    if (h?.kind !== "conn" && h?.kind !== "fetch") return BADF;
+    if (h?.kind !== "conn" && h?.kind !== FETCH) return BADF;
     if (h.kind === "conn" && h.readEnded) return 0;
-    if (h.kind === "fetch" && !h.head) return h.error ? ERROR : AGAIN;
+    if (h.kind === FETCH && !h.head) return h.error ? ERROR : AGAIN;
     if (h.chunks.length > 0) {
       const chunk = this.take(h, cap);
-      if (h.kind === "fetch") this.send({ type: "ack", id: handle, bytes: chunk.length });
+      if (h.kind === FETCH) this.send({ type: "ack", id: handle, bytes: chunk.length });
       else if (h.pipe !== null) this.news();
       else if (this.options.shared)
         this.send({ type: "tcp-read", id: handle, bytes: chunk.length });
@@ -685,7 +688,7 @@ export class NetHost {
     }
     this.handles.set(id, {
       kind: "conn",
-      local: { address: "0.0.0.0", family: "IPv4", port: 0 },
+      local: { address: "0.0.0.0", family: IpFamily.V4, port: 0 },
       peer: null,
       connecting: status === TCP_PENDING,
       pipe: null,
@@ -703,7 +706,7 @@ export class NetHost {
     this.newsCallback = null;
     this.notifications = undefined;
     // Settle the pending onNews filesystem wait; other waiters on the word re-check and re-wait.
-    if (this.filesystemWait) atomicsNotify(this.filesystemWait, 3);
+    if (this.filesystemWait) atomicsNotify(this.filesystemWait, WATCH_CELL_SEQ);
     this.filesystemWait = undefined;
     setForEach(this.notificationSinks, (wake) => setDelete(this.notificationSinks, wake));
     const failures: unknown[] = [];
@@ -746,8 +749,9 @@ export class NetHost {
     const reply = allocateSharedControl(12);
     const cells = new Int32Array(reply);
     this.send({ ...request, reply }, transfer);
-    while (Atomics.load(cells, 0) === 0) Atomics.wait(cells, 0, 0);
-    return [Atomics.load(cells, 1), Atomics.load(cells, 2)];
+    while (Atomics.load(cells, TcpReplyCell.Done) === TcpReplyDone.Pending)
+      Atomics.wait(cells, TcpReplyCell.Done, TcpReplyDone.Pending);
+    return [Atomics.load(cells, TcpReplyCell.Status), Atomics.load(cells, TcpReplyCell.Value)];
   }
 
   private listenShared(host: string, port: number, address: Omit<PeerAddr, "port">): number {
@@ -869,7 +873,7 @@ export class NetHost {
         h.error = JSON.parse(decoder.decode(this.lookupPayload(h, payload))) as NetError;
       return;
     }
-    if (kind === Kind.Head && h.kind === "fetch") h.head = payload;
+    if (kind === Kind.Head && h.kind === FETCH) h.head = payload;
     else if (kind === Kind.Data) {
       if (h.kind === "conn" && h.readEnded)
         this.send({ type: "tcp-read", id: handle, bytes: payload.length });

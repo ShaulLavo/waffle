@@ -47,6 +47,11 @@ import {
   NET_WORD_ARG1,
   NET_WORD_ARG2,
   NET_WORD_ARG3,
+  NET_CANCEL_CLEAR,
+  NET_CANCEL_SET,
+  NET_CLOSED_LIVE,
+  NET_NO_FD,
+  NET_NO_GRANT,
   NET_WORD_CANCEL,
   NET_WORD_CLOSED,
   NET_WORD_DESC_ID,
@@ -676,18 +681,18 @@ export class KernelSocketClient {
       this.checkActive();
       if (this.disposed) return this.errorReply(EBADF);
       const closedErrno = atomicsLoad(this.words, NET_WORD_CLOSED);
-      if (closedErrno !== 0) return this.errorReply(closedErrno);
+      if (closedErrno !== NET_CLOSED_LIVE) return this.errorReply(closedErrno);
       const seq = this.nextSeq++;
       const payloadLen = payload ? typedArrayLength(payload) : 0;
       if (payload && payloadLen > 0) {
         typedArraySet(this.payload, payload, 0);
       }
-      atomicsStore(this.words, NET_WORD_CANCEL, 0);
+      atomicsStore(this.words, NET_WORD_CANCEL, NET_CANCEL_CLEAR);
       atomicsStore(this.words, NET_WORD_SEQ, seq);
       atomicsStore(this.words, NET_WORD_OP, op);
-      atomicsStore(this.words, NET_WORD_FD, grant ? grant.kernelFd : -1);
-      atomicsStore(this.words, NET_WORD_DESC_ID, grant ? grant.descId : 0);
-      atomicsStore(this.words, NET_WORD_INCARNATION, grant ? grant.slotIncarnation : 0);
+      atomicsStore(this.words, NET_WORD_FD, grant ? grant.kernelFd : NET_NO_FD);
+      atomicsStore(this.words, NET_WORD_DESC_ID, grant ? grant.descId : NET_NO_GRANT);
+      atomicsStore(this.words, NET_WORD_INCARNATION, grant ? grant.slotIncarnation : NET_NO_GRANT);
       atomicsStore(this.words, NET_WORD_ARG0, arg0 | 0);
       atomicsStore(this.words, NET_WORD_ARG1, arg1 | 0);
       atomicsStore(this.words, NET_WORD_ARG2, arg2 | 0);
@@ -744,7 +749,7 @@ export class KernelSocketClient {
         doneNow: false,
       };
     }
-    atomicsStore(this.words, NET_WORD_CANCEL, 1);
+    atomicsStore(this.words, NET_WORD_CANCEL, NET_CANCEL_SET);
     this.post({ type: "cancel", seq });
     return {
       cancelled: true,
@@ -765,10 +770,10 @@ export class KernelSocketClient {
     let fatalError: unknown;
     let hasFatal = false;
     for (;;) {
-      const parkSeq = atomicsLoad(waitWord, 0);
+      const parkSeq = atomicsLoad(waitWord, NET_WORD_PARK);
       if (atomicsLoad(this.words, NET_WORD_STATE) === NET_STATE_DONE) break;
       const closedErrno = atomicsLoad(this.words, NET_WORD_CLOSED);
-      if (closedErrno !== 0) {
+      if (closedErrno !== NET_CLOSED_LIVE) {
         atomicsStore(this.words, NET_WORD_STATE, NET_STATE_IDLE);
         if (hasFatal) throw fatalError;
         return { reply: this.errorReply(closedErrno), stoppedByJob: false };
@@ -781,7 +786,7 @@ export class KernelSocketClient {
         fatalError = trigger.fatalError;
         if (trigger.doneNow) break;
       }
-      atomicsWait(waitWord, 0, parkSeq);
+      atomicsWait(waitWord, NET_WORD_PARK, parkSeq);
     }
     const reply: RawReply = {
       kind: atomicsLoad(this.words, NET_WORD_REPLY_KIND),

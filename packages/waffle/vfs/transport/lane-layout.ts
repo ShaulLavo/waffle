@@ -64,7 +64,9 @@ export const WORD_ATTACH_GENERATION = 26;
 export const WORD_TARGET_GENERATION = 27;
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28;
-const WORD_WATCH_SEQ = 31;
+/** Offset of the committed-watch-record counter inside the watch-cell slice. */
+export const WATCH_CELL_SEQ = 3;
+const WORD_WATCH_SEQ = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ;
 /** Guest-published hazard-pointer pin word holding the active direct-plane `slotDescId` (`0` = unpinned). */
 export const WORD_PIN_DESC_ID = 32;
 /** Monotonic guest/authority publish sequence bumped on every request, cancel, and frame. */
