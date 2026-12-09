@@ -930,27 +930,37 @@ export class ProcessABI {
     this.span(ptr, 8);
     const endpoints = this.options.createPipe?.() ?? this.localPipeEndpoints();
     const cloexec = (flags & DESCRIPTOR_CLOEXEC) !== 0;
-    let read: number | undefined, write: number | undefined;
+    const descriptors = this.options.descriptors;
+    let fds: readonly [number, number];
     try {
-      read = this.options.descriptors.add(describeResource(endpoints[0]), {
-        rightsBase: READ | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
-        rightsInheriting: 0n,
-        cloexec,
-      });
-      write = this.options.descriptors.add(describeResource(endpoints[1]), {
-        rightsBase: WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
-        rightsInheriting: 0n,
-        cloexec,
-      });
+      fds = descriptors.addPipe(
+        describeResource(endpoints[0]),
+        describeResource(endpoints[1]),
+        {
+          rightsBase: READ | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
+          rightsInheriting: 0n,
+          cloexec,
+        },
+        {
+          rightsBase: WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
+          rightsInheriting: 0n,
+          cloexec,
+        },
+      );
+    } catch (error) {
+      // Neither end stayed in the table; closing an end its descriptor already closed is a no-op.
+      endpoints[0].close?.();
+      endpoints[1].close?.();
+      throw error;
+    }
+    try {
       const output = this.view(ptr, 8);
-      dataViewSetUint32(output, 0, read, true);
-      dataViewSetUint32(output, 4, write, true);
+      dataViewSetUint32(output, 0, fds[0], true);
+      dataViewSetUint32(output, 4, fds[1], true);
       return 0;
     } catch (error) {
-      if (read !== undefined) this.options.descriptors.close(read);
-      else endpoints[0].close?.();
-      if (write !== undefined) this.options.descriptors.close(write);
-      else endpoints[1].close?.();
+      descriptors.close(fds[0]);
+      descriptors.close(fds[1]);
       throw error;
     }
   }

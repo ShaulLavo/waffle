@@ -397,8 +397,6 @@ export interface KernelEndpoint {
   readonly endpointId: number;
   /** A pipe's write end or a terminal pair's slave. */
   readonly secondary: boolean;
-  /** The endpoint's state stays in this realm; another lane reaches it through a relay. */
-  readonly relay?: boolean;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
@@ -427,6 +425,8 @@ export interface DescriptorControl {
   retainHandle(handle: FileHandle): void;
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */
   releaseHandle(handle: FileHandle): void;
+  /** `releaseHandle` each of `handles`, closing the kernel slots they free in one kernel call. */
+  releaseHandles(handles: readonly FileHandle[]): void;
   /** Duplicate `srcHandle`'s kernel fd into a new owned `FileHandle`. Negative = -WASI errno. */
   dupHandle(
     srcHandle: FileHandle,
@@ -445,6 +445,15 @@ export interface DescriptorControl {
     grant: WasiGrantRequest,
     cloexec: boolean,
   ): KernelBinding | number;
+  /**
+   * Install both ends of a new pipe, read end first, or neither, with WASI grant bases `readBase`
+   * and `writeBase`, each bound to a fresh owned `FileHandle`. Negative = -WASI errno.
+   */
+  installPipe(
+    readBase: bigint,
+    writeBase: bigint,
+    cloexec: boolean,
+  ): readonly [KernelBinding, KernelBinding] | number;
   /** Adopt an already-installed kernel fd into a fresh owned `FileHandle` (e.g. fork child mode). */
   adoptKernelFd?(kernelFd: number, nodeKind: FileStat["kind"]): KernelBinding;
   /** Forget a `FileHandle` locally without closing its kernel fd (used after fork child exit). */

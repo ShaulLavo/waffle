@@ -32,7 +32,8 @@ export function carriesGrantRequirements(opcode: number): boolean {
   return (
     opcode !== VfsOpcode.DESCRIBE_SLOT &&
     opcode !== VfsOpcode.NARROW_GRANT &&
-    opcode !== VfsOpcode.CLOSE
+    opcode !== VfsOpcode.CLOSE &&
+    opcode !== VfsOpcode.CLOSE_MANY
   );
 }
 

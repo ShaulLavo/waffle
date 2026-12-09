@@ -160,19 +160,18 @@ test("a host stream and a terminal-less stream are bound as host devices", () =>
   });
 });
 
-test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids and non-endpoint kinds", async () => {
+test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids, unknown devices and non-endpoint kinds", async () => {
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
   const table = new KernelProcessTable(engine);
   const proc = table.createProcess({ pid: 77, caller: { pid: 77, uid: 0, gid: 0, umask: 0o022 } });
   const grant = { base: RIGHT_FD_READ, inheriting: 0n };
-  const install = (kind: number, endpointId: number, relay = false) =>
+  const install = (kind: number, endpointId: number) =>
     proc.fds.installEndpoint({
       kind: kind as never,
       endpointId,
       secondary: false,
       cloexec: false,
-      relay,
       grant,
     });
   const refused = (kind: number, endpointId: number) => {
@@ -187,6 +186,7 @@ test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids and non-
   expect(refused(SlotKind.PIPE, 9)).toBe(Errno.EINVAL);
   expect(refused(SlotKind.TTY, 0)).toBe(Errno.EINVAL);
   expect(refused(SlotKind.DEVICE, 0)).toBe(Errno.EINVAL);
+  expect(refused(SlotKind.DEVICE, 99)).toBe(Errno.EINVAL);
   expect(refused(SlotKind.VFS, 1)).toBe(Errno.EINVAL);
   const tty = install(SlotKind.TTY, 31);
   expect(proc.fds.describe(tty)).toMatchObject({
@@ -195,13 +195,15 @@ test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids and non-
     grant,
     relay: false,
   });
-  // The relay mark belongs to the endpoint, so every duplicate reports it.
-  const relayed = install(SlotKind.DEVICE, DeviceEndpoint.HOST_STREAM, true);
+  // The kernel marks host streams relay from their kind, and every duplicate reports it.
+  const relayed = install(SlotKind.DEVICE, DeviceEndpoint.HOST_STREAM);
   const copy = proc.fds.dup(relayed);
   expect(proc.fds.describe(copy)).toMatchObject({ kind: SlotKind.DEVICE, relay: true });
+  expect(proc.fds.describe(install(SlotKind.PIPE, 0)).relay).toBe(false);
+  expect(proc.fds.describe(install(SlotKind.DEVICE, DeviceEndpoint.NULL)).relay).toBe(false);
 });
 
-test("socket drop subscribers never see pipe, terminal or device slot drops", async () => {
+test("the kernel posts drop events for socket ends only, never for pipe, terminal or device slots", async () => {
   const sharedFs = new SharedFilesystem({ storage: "memory" });
   const drops: number[] = [];
   try {

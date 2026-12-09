@@ -13,9 +13,8 @@ import {
   mapDelete,
   mapSize,
   mapForEach,
-  objectFreeze,
 } from "../proc/intrinsics/core.ts";
-import { SlotKind } from "./slot-kind.js";
+import { DeviceEndpoint, type DeviceEndpointValue, SlotKind } from "./slot-kind.js";
 import type {
   DescriptorControl,
   FileHandle,
@@ -90,26 +89,15 @@ export interface Stream {
   readonly kernelEndpoint?: KernelEndpoint;
 }
 
-/** Device kinds of `SlotKind.DEVICE` endpoint slots. */
-export const DeviceEndpoint = objectFreeze({
-  NULL: 1,
-  MACHINE_ID: 2,
-  /** A stream the host serves (stdio callbacks, launch sockets, page outputs). */
-  HOST_STREAM: 3,
-} as const);
+export { DeviceEndpoint };
 
 /** The endpoint slot of a device kind. */
-export function deviceEndpoint(
-  device: (typeof DeviceEndpoint)[keyof typeof DeviceEndpoint],
-): KernelEndpoint {
+export function deviceEndpoint(device: DeviceEndpointValue): KernelEndpoint {
   return { slotKind: SlotKind.DEVICE, endpointId: device, secondary: false };
 }
 
-/** Host streams are callbacks in the realm that made them, so no other lane can map them. */
-const HOST_STREAM_ENDPOINT: KernelEndpoint = {
-  ...deviceEndpoint(DeviceEndpoint.HOST_STREAM),
-  relay: true,
-};
+/** Host streams are callbacks in the realm that made them; the kernel marks their slots relay. */
+const HOST_STREAM_ENDPOINT = deviceEndpoint(DeviceEndpoint.HOST_STREAM);
 export type Resource =
   | { kind: "file"; handle: FileHandle; append: boolean; fdflags?: number }
   | { kind: "directory"; handle: FileHandle }
@@ -267,6 +255,12 @@ let nextTableId = 1;
 /** WASI `EMFILE`: the kernel's descriptor table is full. */
 const WASI_EMFILE = 33;
 /** The error a refused kernel bind throws; a full kernel table reads as a full descriptor table. */
+/** Whether `resource` is a pipe end the kernel installs in `INSTALL_PIPE`'s `secondary` role. */
+function isPipeEnd(resource: Resource, secondary: boolean): boolean {
+  if (!isStream(resource)) return false;
+  const endpoint = resource.kernelEndpoint;
+  return endpoint?.slotKind === SlotKind.PIPE && endpoint.secondary === secondary;
+}
 function bindFailure(bound: number): Error {
   if (bound === -WASI_EMFILE) return new RangeError("descriptor table is full");
   return new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
@@ -274,13 +268,14 @@ function bindFailure(bound: number): Error {
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
 /**
- * Whether the grant the creating operation reported is already this binding's grant, so binding
- * needs no narrowing call. A stale report is safe: its generation no longer matches the slot.
+ * Whether the grant the creating operation reported needs no narrowing call: it grants nothing the
+ * binding asked to drop (narrowing would leave it as it is) and names the binding's preopen. A
+ * stale report is safe: its generation no longer matches the slot.
  */
-function grantMatches(binding: Binding, grant: SlotGrantView): boolean {
+function grantWithinBinding(binding: Binding, grant: SlotGrantView): boolean {
   return (
-    grant.rightsBase === binding.rightsBase &&
-    grant.rightsInheriting === binding.rightsInheriting &&
+    (grant.rightsBase & ~binding.rightsBase) === 0n &&
+    (grant.rightsInheriting & ~binding.rightsInheriting) === 0n &&
     (binding.preopen === undefined || grant.preopen === binding.preopen)
   );
 }
@@ -294,6 +289,8 @@ export class DescriptorTable {
   readonly #tableId = nextTableId++;
   readonly #forkStack: ForkTableSnapshot[] = [];
   #control?: DescriptorControl;
+  /** Handles a bulk close releases together, in one kernel call, once it finishes. */
+  #pendingReleases: FileHandle[] | undefined;
   #onClose?: (entry: Descriptor) => void;
   /** True while executing inside a Phase 1 fork child descriptor layer. */
   get inForkChild(): boolean {
@@ -578,7 +575,7 @@ export class DescriptorTable {
     binding.handleReleased = false;
     this.#syncSnapshot(binding, info.snapshot);
     if (!this.#control || !info.snapshot) return 0;
-    if (info.grant && grantMatches(binding, info.grant)) {
+    if (info.grant && grantWithinBinding(binding, info.grant)) {
       this.#applyGrant(binding, info.grant);
       return 0;
     }
@@ -646,7 +643,10 @@ export class DescriptorTable {
   #validate(fd: number): Binding | undefined {
     const entry = mapGet(this.entries, fd);
     if (!entry || !this.#control || entry.kernelFd === undefined) return entry;
-    // An unchanged generation means an unchanged slot: the cached grant is still exact.
+    // An unchanged generation means an unchanged slot: the cached grant is still exact. Every slot
+    // write moves the generation by 2, so it repeats only after 2^31 writes to one slot between
+    // two uses. This path skips the lane-admission check `readSlot` makes; a revoked lane returns
+    // the entry on both paths, so a change that evicts on revocation must change this path too.
     if (
       entry.slotGen !== undefined &&
       this.#control.slotGeneration(entry.kernelFd) === entry.slotGen
@@ -775,7 +775,24 @@ export class DescriptorTable {
     if (!entry.ownsHandle && !hasSibling) return;
     entry.handleReleased = true;
     entry.ownsHandle = false;
-    this.#control.releaseHandle(handle);
+    if (this.#pendingReleases) arrayAppend(this.#pendingReleases, handle);
+    else this.#control.releaseHandle(handle);
+  }
+  /** Run a bulk close whose kernel slot releases go out as one batch when it finishes. */
+  #batchReleases(run: () => void): void {
+    const control = this.#control;
+    if (!control || this.#pendingReleases) {
+      run();
+      return;
+    }
+    const pending: FileHandle[] = [];
+    this.#pendingReleases = pending;
+    try {
+      run();
+    } finally {
+      this.#pendingReleases = undefined;
+      if (pending.length > 0) control.releaseHandles(pending);
+    }
   }
   /** Iterate raw table entries without slot eviction (for teardown/cleanup callers). */
   forEach(callback: (entry: Descriptor, fd: number) => void): void {
@@ -889,6 +906,12 @@ export class DescriptorTable {
     }
   }
   add(description: OpenDescription, rights: DescriptorRights, excluded?: number): number {
+    const fd = this.#lowestFree(excluded);
+    this.addAt(fd, description, rights);
+    this.#advance(fd);
+    return fd;
+  }
+  #lowestFree(excluded?: number): number {
     const reserved =
       excluded !== undefined &&
       excluded >= 0 &&
@@ -901,9 +924,84 @@ export class DescriptorTable {
       throw new RangeError("descriptor table is full");
     let fd = this.next;
     while (mapHas(this.entries, fd) || fd === excluded) fd = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
-    this.addAt(fd, description, rights);
-    this.#advance(fd);
     return fd;
+  }
+  /**
+   * Add both ends of a new pipe at the two lowest free descriptors, read end first, or neither. A
+   * kernel-attached table installs both slots in one kernel call.
+   */
+  addPipe(
+    read: OpenDescription,
+    write: OpenDescription,
+    readRights: DescriptorRights,
+    writeRights: DescriptorRights,
+  ): readonly [number, number] {
+    const pair = this.#bindPipe(this.#binding(read, readRights), this.#binding(write, writeRights));
+    if (!pair) return this.#addEach(read, write, readRights, writeRights);
+    const readBinding = pair[0];
+    const writeBinding = pair[1];
+    let readFd: number, writeFd: number;
+    try {
+      readFd = this.#lowestFree();
+      writeFd = this.#lowestFree(readFd);
+      this.#retainAndCommit(readFd, readBinding);
+    } catch (error) {
+      this.#releaseBindingHandle(readBinding, false);
+      this.#releaseBindingHandle(writeBinding, false);
+      throw error;
+    }
+    try {
+      this.#retainAndCommit(writeFd, writeBinding);
+    } catch (error) {
+      this.close(readFd);
+      throw error;
+    }
+    this.#advance(readFd);
+    this.#advance(writeFd);
+    return [readFd, writeFd];
+  }
+  #addEach(
+    read: OpenDescription,
+    write: OpenDescription,
+    readRights: DescriptorRights,
+    writeRights: DescriptorRights,
+  ): readonly [number, number] {
+    const readFd = this.add(read, readRights);
+    try {
+      return [readFd, this.add(write, writeRights)];
+    } catch (error) {
+      this.close(readFd);
+      throw error;
+    }
+  }
+  /** Install and bind both pipe slots; `undefined` when the table has no kernel to install in. */
+  #bindPipe(read: Binding, write: Binding): readonly [Binding, Binding] | undefined {
+    const control = this.#control;
+    if (!control || !isPipeEnd(read.resource, false) || !isPipeEnd(write.resource, true)) {
+      return undefined;
+    }
+    const slots = control.installPipe(read.rightsBase, write.rightsBase, read.cloexec);
+    if (typeof slots === "number") throw bindFailure(slots);
+    const readBound = this.#bindOwned(read, slots[0]);
+    if (readBound < 0) {
+      control.releaseHandle(slots[1].handle);
+      throw bindFailure(readBound);
+    }
+    const writeBound = this.#bindOwned(write, slots[1]);
+    if (writeBound < 0) {
+      this.#releaseBindingHandle(read, false);
+      throw bindFailure(writeBound);
+    }
+    return [read, write];
+  }
+  #retainAndCommit(fd: number, binding: Binding): void {
+    try {
+      binding.description.retain();
+    } catch (error) {
+      this.#releaseBindingHandle(binding, false);
+      throw error;
+    }
+    this.#commit(fd, binding);
   }
   /** The cursor is a lower bound: every descriptor below it is open. Every path that frees a slot
    * lowers it, so after inserting `fd` it only walks forward over the prefix this insertion
@@ -926,13 +1024,7 @@ export class DescriptorTable {
     const binding = this.#binding(description, rights);
     const bound = this.#bindKernelSlot(binding, false, false);
     if (bound < 0) throw bindFailure(bound);
-    try {
-      description.retain();
-    } catch (error) {
-      this.#releaseBindingHandle(binding, false);
-      throw error;
-    }
-    this.#commit(fd, binding);
+    this.#retainAndCommit(fd, binding);
     return fd;
   }
   /** The one place a binding is constructed, before its description is retained. Every field is
@@ -1375,28 +1467,28 @@ export class DescriptorTable {
   dispose(): void {
     const errors = this.cleanupFailures;
     this.cleanupFailures = [];
-    mapForEach(this.entries, (_entry, fd) => {
-      try {
-        this.close(fd);
-      } catch (error) {
-        arrayAppend(errors, error);
-      }
-      this.#drainCleanupFailures(errors);
-    });
+    this.#batchReleases(() =>
+      mapForEach(this.entries, (_entry, fd) => this.#closeCollecting(fd, errors, true)),
+    );
     if (errors.length) throw createAggregateError(errors, "descriptor release failed");
+  }
+  #closeCollecting(fd: number, errors: unknown[], drainCleanup: boolean): void {
+    try {
+      this.close(fd);
+    } catch (error) {
+      arrayAppend(errors, error);
+    }
+    if (drainCleanup) this.#drainCleanupFailures(errors);
   }
   closeUnlisted(fds: readonly number[]): void {
     const keep = new MapConstructor<number, true>();
     for (let index = 0; index < fds.length; index++) mapSet(keep, fds[index]!, true);
     const errors: unknown[] = [];
-    mapForEach(this.entries, (_entry, fd) => {
-      if (mapHas(keep, fd)) return;
-      try {
-        this.close(fd);
-      } catch (error) {
-        arrayAppend(errors, error);
-      }
-    });
+    this.#batchReleases(() =>
+      mapForEach(this.entries, (_entry, fd) => {
+        if (!mapHas(keep, fd)) this.#closeCollecting(fd, errors, false);
+      }),
+    );
     if (errors.length) throw createAggregateError(errors, "unlisted descriptor release failed");
   }
 }

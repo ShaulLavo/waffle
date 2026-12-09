@@ -35,6 +35,7 @@ import {
   describeSlot,
   dupSlot,
   installEndpointSlot,
+  installPipeSlots,
   narrowSlotGrant,
   unpackGenerationStep,
 } from "../transport/slot-description.js";
@@ -411,6 +412,7 @@ interface VfsDescriptorControlHost {
   noteFlagStep(handle: FileHandle, step: GenerationStep): void;
   retainOpenHandle(handle: FileHandle): void;
   releaseOpenHandle(handle: FileHandle): void;
+  releaseOpenHandles(handles: readonly FileHandle[]): void;
   discardOpenHandle(handle: FileHandle): void;
   adoptDuplicatedFd(fd: number, nodeKind: FileStat["kind"]): FileHandle;
   replaceAfterDup2(dstHandle: FileHandle, newFd: number, nodeKind: FileStat["kind"]): FileHandle;
@@ -471,6 +473,7 @@ export function createVfsDescriptorControl(
     },
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
+    releaseHandles: (handles) => host.releaseOpenHandles(handles),
     dupHandle: (srcHandle, cloexec, options) => {
       const src = host.inspectOpenHandle(srcHandle);
       if (!src) return -8;
@@ -496,11 +499,32 @@ export function createVfsDescriptorControl(
           endpointId: endpoint.endpointId,
           secondary: endpoint.secondary,
           cloexec,
-          relay: endpoint.relay === true,
           grant,
         });
         const handle = host.adoptDuplicatedFd(description.fd, ENDPOINT_NODE_KIND);
         return bindingFor(handle, description.fd, undefined, description);
+      } catch (err) {
+        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        throw err;
+      }
+    },
+    installPipe: (readBase, writeBase, cloexec) => {
+      try {
+        const ends = installPipeSlots(client, readBase, writeBase, cloexec);
+        return [
+          bindingFor(
+            host.adoptDuplicatedFd(ends[0].fd, ENDPOINT_NODE_KIND),
+            ends[0].fd,
+            undefined,
+            ends[0],
+          ),
+          bindingFor(
+            host.adoptDuplicatedFd(ends[1].fd, ENDPOINT_NODE_KIND),
+            ends[1].fd,
+            undefined,
+            ends[1],
+          ),
+        ] as const;
       } catch (err) {
         if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
         throw err;

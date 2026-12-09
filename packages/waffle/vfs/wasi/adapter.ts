@@ -30,6 +30,7 @@ import type { VfsGuestClient } from "../transport/guest-client.js";
 import {
   FcntlFdCmd,
   FtruncateFlagBit,
+  LANE_PAYLOAD_BYTES,
   NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
   ProbeStatus,
@@ -39,11 +40,13 @@ import {
   VfsOpcode,
 } from "../transport/lane-layout.js";
 import {
+  closeSlots,
   decodeSlotReply,
   grantOpenFlag,
   grantOpenPayload,
   NO_GRANT_AUTHORITY,
   type OpenGrantRequestWire,
+  type SlotClose,
   unpackGenerationStep,
 } from "../transport/slot-description.js";
 import type { SlotDescription } from "../kernel/ofd.js";
@@ -67,6 +70,7 @@ import {
   type RelativeOpenOptions,
 } from "./adapter-helpers.js";
 import { resolveCooperativePath } from "./cooperative.js";
+import { bindSocketAt, connectSocketAt, unlinkSocketAt } from "./socket-paths.js";
 import { FileContentCache } from "./file-content-cache.js";
 import {
   encodeProbePayload,
@@ -168,6 +172,7 @@ export class VfsWasiFileSystem implements FileSystem {
         if (rec?.kind === "open") rec.refCount++;
       },
       releaseOpenHandle: (handle) => this.release(handle),
+      releaseOpenHandles: (handles) => this.releaseMany(handles),
       discardOpenHandle: (handle) => {
         const rec = this.handles.get(handle);
         if (rec?.kind === "open") this.dropIncarnationCaches(rec.fd);
@@ -450,16 +455,38 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   release(handle: FileHandle): void {
+    const freed = this.dropReference(handle);
+    if (freed) this.closeKernelFd(freed.fd, freed.incarnation);
+  }
+
+  /** `release` each of `handles`, closing the kernel fds they free in one request, best effort. */
+  releaseMany(handles: readonly FileHandle[]): void {
+    const freed: SlotClose[] = [];
+    for (let index = 0; index < handles.length; index++) {
+      const slot = this.dropReference(handles[index]!);
+      if (slot) freed.push(slot);
+    }
+    if (freed.length === 0) return;
+    for (let index = 0; index < freed.length; index++) this.dropIncarnationCaches(freed[index]!.fd);
+    try {
+      closeSlots(this.client, freed, LANE_PAYLOAD_BYTES);
+    } catch {
+      // Best effort, as a single close is (a revoked lane leaves nothing to close).
+    }
+  }
+
+  /** Drop one reference to `handle`; the kernel slot it frees, if that was the last. */
+  private dropReference(handle: FileHandle): SlotClose | undefined {
     const rec = this.handles.get(handle);
-    if (!rec) return;
+    if (!rec) return undefined;
     if (rec.kind !== "open") {
       this.handles.delete(handle);
-      return;
+      return undefined;
     }
     rec.refCount--;
-    if (rec.refCount > 0) return;
+    if (rec.refCount > 0) return undefined;
     this.handles.delete(handle);
-    this.closeKernelFd(rec.fd, rec.slotIncarnation);
+    return { fd: rec.fd, incarnation: rec.slotIncarnation ?? 0 };
   }
 
   resolve(
@@ -1092,40 +1119,18 @@ export class VfsWasiFileSystem implements FileSystem {
     const dirFd = this.requireDirFd(parent);
     if (dirFd === null) return { error: 8 };
     const parentIno = this.stat(parent).ino;
-    const reply = this.client.invokeSync(
-      VfsOpcode.BIND_SOCKET_AT,
-      0,
-      BigInt(dirFd),
-      0n,
-      0n,
-      encodePathBytes(name),
-    );
-    if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
-    const ino = Number(reply.res);
+    const bound = bindSocketAt(this.client, dirFd, name);
+    if ("error" in bound) return bound;
     const node = this.registerTransient({
       kind: "transient",
       dirFd,
       relPath: name,
       follow: false,
       rooted: false,
-      stat: {
-        ino: reply.res,
-        dev: 0n,
-        kind: NodeKinds.SOCKET,
-        mode: 0o600,
-        uid: 0,
-        gid: 0,
-        nlink: 1n,
-        size: 0n,
-        blocks: 0n,
-        atimeNs: 0n,
-        mtimeNs: 0n,
-        ctimeNs: 0n,
-        version: { file: "", entry: "", content: "", metadata: "" },
-      },
+      stat: bound.stat,
       epoch: NAMESPACE_EPOCH_DISABLED,
     });
-    return { node, parent, ino, parentIno };
+    return { node, parent, ino: Number(bound.stat.ino), parentIno };
   }
 
   unbindSocket(binding: SocketBinding, name: string, _lease: number, unlink: boolean): number {
@@ -1138,31 +1143,14 @@ export class VfsWasiFileSystem implements FileSystem {
     if (current.kind === CachedStatKind.ENOENT) return 0;
     if (current.stat.kind !== NodeKinds.SOCKET || Number(current.stat.ino) !== binding.ino)
       return 0;
-    const reply = this.client.invokeSync(
-      VfsOpcode.UNLINK_AT,
-      0,
-      BigInt(dirFd),
-      0n,
-      0n,
-      encodePathBytes(name),
-    );
-    return posixToWasiErrno(reply.errno);
+    return unlinkSocketAt(this.client, dirFd, name);
   }
 
   connectSocket(directory: FileHandle, path: string): { ino: number } | { error: number } {
     if (!canonical(path)) return { error: 28 };
     const dirFd = this.requireDirFd(directory);
     if (dirFd === null) return { error: 8 };
-    const reply = this.client.invokeSync(
-      VfsOpcode.CONNECT_SOCKET_AT,
-      0,
-      BigInt(dirFd),
-      0n,
-      0n,
-      encodePathBytes(path),
-    );
-    if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
-    return { ino: Number(reply.res) };
+    return connectSocketAt(this.client, dirFd, path);
   }
 
   link(from: ResolvedPath, to: ResolvedPath): number {

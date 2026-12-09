@@ -1,0 +1,122 @@
+import { expect, test } from "bun:test";
+import {
+  RIGHT_FD_FDSTAT_SET_FLAGS,
+  RIGHT_FD_FILESTAT_GET,
+  RIGHT_FD_READ,
+  RIGHT_FD_SEEK,
+  RIGHT_FD_TELL,
+  RIGHT_FD_WRITE,
+  RIGHT_PATH_OPEN,
+  RIGHT_PATH_UNLINK_FILE,
+  RIGHT_POLL_FD_READWRITE,
+} from "../core/rights.js";
+import { DeviceEndpoint, SlotKind } from "../core/slot-kind.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { ProcessFdTable } from "../vfs/kernel/index.js";
+import { pipeEndpointId } from "../vfs/kernel/ofd.js";
+import { MAX_OPEN_FDS_PER_PROCESS } from "../vfs/kernel/slot-table.js";
+
+// The kernel bounds an endpoint slot's grant by what its kind can serve, whatever the lane asks.
+
+const PIPE_END_RIGHTS = RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE | RIGHT_FD_FDSTAT_SET_FLAGS;
+const OVERREACH =
+  RIGHT_FD_READ |
+  RIGHT_FD_WRITE |
+  RIGHT_PATH_OPEN |
+  RIGHT_PATH_UNLINK_FILE |
+  RIGHT_FD_SEEK |
+  RIGHT_FD_TELL |
+  PIPE_END_RIGHTS;
+
+function install(
+  fds: ProcessFdTable,
+  kind: number,
+  endpointId: number,
+  secondary = false,
+): ReturnType<ProcessFdTable["describe"]> {
+  const fd = fds.installEndpoint({
+    kind: kind as never,
+    endpointId,
+    secondary,
+    cloexec: false,
+    grant: { base: OVERREACH, inheriting: RIGHT_PATH_OPEN },
+  });
+  return fds.describe(fd);
+}
+
+test("a pipe end's grant keeps only its own direction's rights", () => {
+  const fds = new ProcessFdTable(1);
+  const read = install(fds, SlotKind.PIPE, 0);
+  expect(read.grant).toEqual({ base: RIGHT_FD_READ | PIPE_END_RIGHTS, inheriting: 0n });
+  const write = install(fds, SlotKind.PIPE, 0, true);
+  expect(write.grant).toEqual({ base: RIGHT_FD_WRITE | PIPE_END_RIGHTS, inheriting: 0n });
+});
+
+test("terminals and host streams lose path, seek and inheriting rights; devices keep seek", () => {
+  const fds = new ProcessFdTable(1);
+  for (const slot of [
+    install(fds, SlotKind.TTY, 7),
+    install(fds, SlotKind.DEVICE, DeviceEndpoint.HOST_STREAM),
+  ]) {
+    expect(slot.grant).toEqual({
+      base: RIGHT_FD_READ | RIGHT_FD_WRITE | PIPE_END_RIGHTS,
+      inheriting: 0n,
+    });
+  }
+  const devNull = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
+  expect(devNull.grant).toEqual({
+    base: OVERREACH & ~(RIGHT_PATH_OPEN | RIGHT_PATH_UNLINK_FILE),
+    inheriting: 0n,
+  });
+});
+
+test("INSTALL_PIPE installs both ends of one pipe at the two lowest free fds", () => {
+  const fds = new ProcessFdTable(1);
+  const [read, write] = fds.installPipe({
+    cloexec: true,
+    readBase: OVERREACH,
+    writeBase: OVERREACH,
+  });
+  expect([read, write]).toEqual([0, 1]);
+  const readSlot = fds.describe(read);
+  const writeSlot = fds.describe(write);
+  expect(readSlot).toMatchObject({ kind: SlotKind.PIPE, cloexec: true, relay: false });
+  expect(writeSlot.endpointId).toBe(readSlot.endpointId + 1);
+  expect(readSlot.endpointId % 2).toBe(0);
+  expect(readSlot.grant.base).toBe(RIGHT_FD_READ | PIPE_END_RIGHTS);
+  expect(writeSlot.grant.base).toBe(RIGHT_FD_WRITE | PIPE_END_RIGHTS);
+  const next = fds.installPipe({ cloexec: false, readBase: 0n, writeBase: 0n });
+  expect(fds.describe(next[0]).endpointId).toBe(readSlot.endpointId + 2);
+  expect(pipeEndpointId(readSlot.endpointId / 2, "write")).toBe(writeSlot.endpointId);
+});
+
+test("INSTALL_PIPE installs neither end when only one fd is free", () => {
+  const fds = new ProcessFdTable(1);
+  for (let fd = 0; fd < MAX_OPEN_FDS_PER_PROCESS - 1; fd++) {
+    install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
+  }
+  let errno: number | undefined;
+  try {
+    fds.installPipe({ cloexec: false, readBase: RIGHT_FD_READ, writeBase: RIGHT_FD_WRITE });
+  } catch (error) {
+    expect(error).toBeInstanceOf(VfsErrnoError);
+    errno = (error as VfsErrnoError).errno;
+  }
+  expect(errno).toBe(Errno.EMFILE);
+  expect(fds.listEntries()).toHaveLength(MAX_OPEN_FDS_PER_PROCESS - 1);
+  // The free fd is still the lowest free one.
+  expect(install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL).fd).toBe(MAX_OPEN_FDS_PER_PROCESS - 1);
+});
+
+test("CLOSE_MANY's kernel step skips slots already closed or reused", () => {
+  const fds = new ProcessFdTable(1);
+  const first = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
+  const second = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
+  fds.close(second.fd);
+  const reused = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
+  expect(reused.fd).toBe(second.fd);
+  expect(fds.closeIfCurrent(second.fd, second.slotIncarnation)).toBe(false);
+  expect(fds.closeIfCurrent(first.fd, first.slotIncarnation)).toBe(true);
+  expect(fds.closeIfCurrent(first.fd)).toBe(false);
+  expect(fds.listEntries().map((entry) => entry.fd)).toEqual([reused.fd]);
+});

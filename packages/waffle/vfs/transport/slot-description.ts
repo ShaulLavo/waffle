@@ -245,7 +245,6 @@ export interface EndpointInstallRequest {
   readonly endpointId: number;
   readonly secondary: boolean;
   readonly cloexec: boolean;
-  readonly relay: boolean;
   readonly grant: WasiGrantRequest;
 }
 
@@ -257,7 +256,6 @@ export function installEndpointSlot(
   let flags = request.kind & EndpointInstallFlag.KIND_MASK;
   if (request.cloexec) flags |= EndpointInstallFlag.CLOEXEC;
   if (request.secondary) flags |= EndpointInstallFlag.SECONDARY;
-  if (request.relay) flags |= EndpointInstallFlag.RELAY;
   const reply = client.invokeSync(
     VfsOpcode.INSTALL_ENDPOINT,
     flags,
@@ -266,6 +264,79 @@ export function installEndpointSlot(
     BigInt.asUintN(64, request.grant.inheriting),
   );
   return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** Install both ends of a new pipe (`INSTALL_PIPE`) and describe them, read end first. */
+export function installPipeSlots(
+  client: VfsGuestClient,
+  readBase: bigint,
+  writeBase: bigint,
+  cloexec: boolean,
+): readonly [SlotDescription, SlotDescription] {
+  const reply = client.invokeSync(
+    VfsOpcode.INSTALL_PIPE,
+    cloexec ? EndpointInstallFlag.CLOEXEC : 0,
+    BigInt.asUintN(64, readBase),
+    BigInt.asUintN(64, writeBase),
+    0n,
+  );
+  if (reply.errno !== 0) {
+    throw new VfsErrnoError(reply.errno as ErrnoCode, "Pipe slots install failed");
+  }
+  const fds = BigInt.asUintN(64, reply.res);
+  return [
+    decodeSlotDescription(Number(fds & 0xffff_ffffn), reply.payload),
+    decodeSlotDescription(Number(fds >> 32n), reply.payload.subarray(DescriptionLayout.BYTES)),
+  ];
+}
+
+/** Encode an `INSTALL_PIPE` reply's two descriptions into `dst`; returns the payload length. */
+export function encodePipeSlotDescriptions(
+  read: SlotDescription,
+  write: SlotDescription,
+  dst: Uint8Array,
+): number {
+  const length = encodeSlotDescription(read, dst);
+  return length + encodeSlotDescription(write, dst.subarray(length));
+}
+
+/** One `CLOSE_MANY` entry: a slot and the incarnation it must still hold (`0`: any). */
+export interface SlotClose {
+  readonly fd: number;
+  readonly incarnation: number;
+}
+
+const CLOSE_ENTRY_BYTES = 8;
+
+/**
+ * Close `slots` best effort in as few `CLOSE_MANY` requests as the lane payload allows; a slot
+ * already closed or replaced is skipped.
+ */
+export function closeSlots(client: VfsGuestClient, slots: readonly SlotClose[], capacity: number) {
+  const perRequest = Math.floor(capacity / CLOSE_ENTRY_BYTES);
+  for (let start = 0; start < slots.length; start += perRequest) {
+    const count = Math.min(perRequest, slots.length - start);
+    const payload = new Uint8Array(count * CLOSE_ENTRY_BYTES);
+    const view = new DataView(payload.buffer);
+    for (let index = 0; index < count; index++) {
+      const slot = slots[start + index]!;
+      view.setUint32(index * CLOSE_ENTRY_BYTES, slot.fd, true);
+      view.setUint32(index * CLOSE_ENTRY_BYTES + 4, slot.incarnation, true);
+    }
+    client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload);
+  }
+}
+
+/** Decode a `CLOSE_MANY` payload of `count` entries. */
+export function decodeSlotCloses(payload: Uint8Array, count: number): readonly SlotClose[] {
+  if (count < 0 || count * CLOSE_ENTRY_BYTES > payload.byteLength) {
+    throw new VfsErrnoError(Errno.EINVAL, "Truncated close list");
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, count * CLOSE_ENTRY_BYTES);
+  return Array.from({ length: count }, (_, index) => ({
+    fd: view.getUint32(index * CLOSE_ENTRY_BYTES, true),
+    incarnation: view.getUint32(index * CLOSE_ENTRY_BYTES + 4, true),
+  }));
 }
 
 /** The slot description an `OPENAT` reply carries when its request named WASI rights. */

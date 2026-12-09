@@ -249,10 +249,23 @@ export const VfsOpcode = {
    * Install a direct-plane endpoint slot at the calling process's lowest free fd: kind
    * `flags & EndpointInstallFlag.KIND_MASK` (`SlotKind.PIPE`, `TTY` or `DEVICE`), endpoint `arg0`
    * (`0` for a pipe end asks the kernel to allocate one), WASI grant base `arg1` and inheriting
-   * `arg2`; `EndpointInstallFlag.RELAY` marks an endpoint no other lane can map. `res` is the
-   * new fd; the payload is the slot's `encodeSlotDescription`.
+   * `arg2`, which the kernel bounds by what the kind can serve. `res` is the new fd; the payload
+   * is the slot's `encodeSlotDescription`.
    */
   INSTALL_ENDPOINT: 75,
+  /**
+   * Install both ends of a new pipe at the calling process's two lowest free fds, or neither:
+   * read-end WASI grant base `arg0`, write-end base `arg1`, `EndpointInstallFlag.CLOEXEC` in
+   * `flags`. `res` is the read fd in its low 32 bits and the write fd in its high 32; the payload
+   * is the read end's `encodeSlotDescription` followed by the write end's.
+   */
+  INSTALL_PIPE: 76,
+  /**
+   * Close `arg0` slots, best effort: the payload holds that many `(fd, expected slot
+   * incarnation)` little-endian u32 pairs (`0` for any incarnation). A slot already closed or
+   * replaced is skipped. `res` is the number of slots closed.
+   */
+  CLOSE_MANY: 77,
 } as const;
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode);
@@ -348,15 +361,13 @@ export const OpenFlagBit = objectFreeze({
   WASI_GRANT: 1 << 15,
 } as const);
 
-/** `INSTALL_ENDPOINT` flag bits. */
+/** `INSTALL_ENDPOINT` and `INSTALL_PIPE` flag bits. */
 export const EndpointInstallFlag = objectFreeze({
   /** The `SlotKind` of the new slot. */
   KIND_MASK: 0xf,
   CLOEXEC: 0x10,
   /** A pipe's write end, or a terminal pair's slave; clear for a read end or a master. */
   SECONDARY: 0x20,
-  /** The endpoint's state lives where it was made: another lane reaches it through a relay. */
-  RELAY: 0x40,
 } as const);
 
 export const NarrowGrantFlag = objectFreeze({

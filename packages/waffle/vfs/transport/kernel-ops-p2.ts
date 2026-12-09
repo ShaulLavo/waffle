@@ -23,6 +23,8 @@ import {
 } from "./lane-layout.js";
 import {
   assertDescriptionFits,
+  decodeSlotCloses,
+  encodePipeSlotDescriptions,
   encodeSlotDescription,
   packGenerationStep,
 } from "./slot-description.js";
@@ -72,6 +74,12 @@ export async function dispatchPhase2Op(
       return true;
     case VfsOpcode.INSTALL_ENDPOINT:
       handleInstallEndpoint(host, pid, req);
+      return true;
+    case VfsOpcode.INSTALL_PIPE:
+      handleInstallPipe(host, pid, req);
+      return true;
+    case VfsOpcode.CLOSE_MANY:
+      handleCloseMany(host, pid, req);
       return true;
     case VfsOpcode.FCNTL_FD:
       handleFcntlFd(host, pid, req);
@@ -150,10 +158,36 @@ function handleInstallEndpoint(host: Phase2DispatchHost, pid: number, req: Phase
     endpointId: Number(BigInt.asUintN(32, req.arg0)),
     secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
     cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
-    relay: (req.flags & EndpointInstallFlag.RELAY) !== 0,
     grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
   });
   host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()));
+}
+
+function handleInstallPipe(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(pid);
+  const [readFd, writeFd] = proc.fds.installPipe({
+    cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
+    readBase: BigInt.asUintN(64, req.arg0),
+    writeBase: BigInt.asUintN(64, req.arg1),
+  });
+  const length = encodePipeSlotDescriptions(
+    proc.fds.describe(readFd),
+    proc.fds.describe(writeFd),
+    host.getPayloadView(),
+  );
+  host.finishOk(BigInt(readFd) | (BigInt(writeFd) << 32n), length);
+}
+
+/** Close each listed slot that still holds its expected incarnation; skip the rest. */
+function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(pid);
+  const slots = decodeSlotCloses(req.payload, Number(BigInt.asUintN(32, req.arg0)));
+  let closed = 0;
+  for (let index = 0; index < slots.length; index++) {
+    const slot = slots[index]!;
+    if (proc.fds.closeIfCurrent(slot.fd, expectedSlotIncarnation(slot.incarnation))) closed++;
+  }
+  host.finishOk(BigInt(closed), 0);
 }
 
 function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
