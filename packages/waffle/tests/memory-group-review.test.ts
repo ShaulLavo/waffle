@@ -209,9 +209,8 @@ test("invalid output spans leave regions, holds and pins unchanged", async () =>
 });
 
 test("publication imports cross a real port with full-width unsigned words", async () => {
-  const groups = new MemoryGroups();
   // Above the signed boundary, a token read as a return value would look like a negative errno.
-  Reflect.set(Reflect.get(groups, "tokens"), "next", 0xffffffff);
+  const groups = new MemoryGroups(undefined, undefined, undefined, { tokenStart: 0xffffffff });
   const lease = groups.admit(1, "d", "new");
   const worker = new Worker(new URL("./fixtures/memory-group-abi-worker.ts", import.meta.url).href);
   try {

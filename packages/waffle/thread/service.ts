@@ -36,6 +36,11 @@ const filetypes: Readonly<Record<Resource["kind"], number>> = {
   device: 2,
   socket: 6,
 };
+/** A stream's Preview 1 filetype; a socket reports its own, so datagram sockets read as `SOCKET_DGRAM`. */
+function resourceFiletype(resource: Resource): number {
+  if (resource.kind === NodeKinds.SOCKET) return resource.filetype?.() ?? filetypes.socket;
+  return filetypes[resource.kind];
+}
 const FDFLAG_APPEND = 1;
 const FDFLAG_NONBLOCK = 4;
 const MAX_SAFE_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
@@ -59,7 +64,7 @@ function descriptorFlags(resource: Resource, filesystem: FilesystemClient): numb
 function descriptorStat(entry: Descriptor, filesystem: FilesystemClient): ThreadDescriptorStat {
   const resource = entry.resource;
   return {
-    filetype: filetypes[resource.kind],
+    filetype: resourceFiletype(resource),
     flags: descriptorFlags(resource, filesystem),
     rightsBase: entry.rightsBase,
     rightsInheriting: entry.rightsInheriting,
@@ -438,7 +443,7 @@ export class ThreadService {
   private async stat(operation: Operation): Promise<ThreadResult> {
     const resource = operation.pin.resource;
     if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY)
-      return { kind: ThreadResultKind.OK, value: { stream: filetypes[resource.kind] } };
+      return { kind: ThreadResultKind.OK, value: { stream: resourceFiletype(resource) } };
     const value = await this.request(operation, FsCall.STAT, [resource.handle]);
     this.live();
     return { kind: ThreadResultKind.OK, value };

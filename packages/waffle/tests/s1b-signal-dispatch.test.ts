@@ -61,6 +61,7 @@ import { createRuntime } from "../runtime.js";
 import { defineProgramPackage, installPrograms } from "../programs/index.js";
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts";
 import { compileWat } from "./fixtures/stop-runtime.js";
+import { withoutResizableBuffer } from "./fixtures/memory-conversion.js";
 import { TestVfs } from "./vfs-test-fs.js";
 
 const CHLD_FLAG_NOCLDSTOP = 0x100;
@@ -988,7 +989,7 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     });
     const memory = new WebAssembly.Memory({ initial: 1, maximum: 8 });
     // Force fixed-length buffer mode so memory.grow() genuinely detaches the old ArrayBuffer.
-    Object.defineProperty(memory, "toResizableBuffer", { value: undefined });
+    withoutResizableBuffer(memory);
     const wasi = new Wasi({
       args: [],
       env: {},

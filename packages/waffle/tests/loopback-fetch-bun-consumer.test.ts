@@ -10,6 +10,7 @@ import {
   head,
   loopbackFetchPairs,
 } from "./loopback-fetch-fixture.js";
+import { replaceNativeProperty } from "./fixtures/native-property.js";
 
 const openPairs = loopbackFetchPairs(beforeEach, afterEach);
 
@@ -24,7 +25,9 @@ function factory(source: string): (...args: unknown[]) => unknown {
 
 class ConsumerResponse extends Response {
   static _setNetwork(response: Response, url: string, redirected: boolean) {
-    Object.defineProperties(response, { url: { value: url }, redirected: { value: redirected } });
+    // The native Response exposes both as read-only accessors.
+    replaceNativeProperty(response, "url", { value: url });
+    replaceNativeProperty(response, "redirected", { value: redirected });
   }
 }
 

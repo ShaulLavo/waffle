@@ -34,6 +34,7 @@ const forkVerifiedArtifacts: readonly string[] = [
   "s1b-fork-sendmsg.wasm",
   "s2b-sigpipe.wasm",
   "libc-fork-udp.wasm",
+  "libc-egress.wasm",
 ];
 
 export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
@@ -218,6 +219,20 @@ export async function buildForkFixtures(
       wasiSjljLinkFlags,
       linkMem,
       ["-o", join(ctx.root, "libc-fork-udp.wasm")],
+    ),
+  );
+
+  await ctx.run(
+    [clang].concat(
+      target,
+      strictFork,
+      wasiSjljCompileFlags,
+      ["-O2", join(ctx.repo, "tests/fixtures/libc-egress.c")],
+      s2qObjects,
+      [socketsObject],
+      wasiSjljLinkFlags,
+      linkMem,
+      ["-o", join(ctx.root, "libc-egress.wasm")],
     ),
   );
 

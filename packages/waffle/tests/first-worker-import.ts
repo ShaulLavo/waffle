@@ -6,6 +6,8 @@ import {
   startStep,
 } from "../browser/worker/memory.js";
 import * as workerProcessBindings from "../browser/worker/process-bindings.js";
+import * as workerCompletion from "../browser/worker/completion.js";
+import { RuntimeWorkerSignal } from "../browser/worker/contracts.js";
 import * as workerForkController from "../browser/worker/fork-controller.js";
 import * as jobStopHelpers from "../browser/worker/job-stop.js";
 import { fatalInterrupt } from "../interrupt/check.js";
@@ -48,7 +50,7 @@ const source = new Bun.Transpiler({ loader: "ts" })
   .transformSync(
     readFileSync(workerSource, "utf8")
       .replace(/^import\s+[\s\S]*?;\r?\n/gm, "")
-      .replace(/^export \{[^\n]+\} from [^\n]+;\r?\n/gm, "")
+      .replace(/^export \{[^}]*\} from [^\n]+;\r?\n/gm, "")
       .replace(/^export /gm, ""),
   )
   .replace(/import\("(\.\.?\/[^"]+)"\)/g, (_, specifier: string) =>
@@ -72,6 +74,8 @@ export async function failFirstWorkerImport(
     },
     ...processIntrinsics,
     ...workerProcessBindings,
+    ...workerCompletion,
+    RuntimeWorkerSignal,
     ...workerForkController,
     ...jobStopHelpers,
     fatalInterrupt,

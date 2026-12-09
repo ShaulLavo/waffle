@@ -37,6 +37,7 @@ import {
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
+import type { NetworkEgress } from "../net/outbound.js";
 import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import type { ThreadParkHold } from "./thread-park.js";
@@ -73,6 +74,10 @@ export interface SpawnReceiptsHost {
     request: SpawnRequest,
     receipt: SpawnReceipt,
   ): Promise<void>;
+  /** The outbound record of the accepted image `sourceImage`; none when the page has no such image. */
+  sourceEgress?(sourceImage: number): NetworkEgress | undefined;
+  /** A registered child takes the record its spawn captured. */
+  holdEgress?(pid: number, record: NetworkEgress | undefined): void;
   /** The executable as the parent image's launch names it. */
   executableName(parentPid: number, executable: string): string;
   /**
@@ -132,6 +137,8 @@ interface SpawnReceived {
   readonly pid: number;
   readonly payload: OwnerSpawnLaunchPayload;
   preparedExecutable?: ResolvedExecutable;
+  /** The source image's outbound record, captured when the page received the spawn. */
+  readonly egress: NetworkEgress | undefined;
   transport?: WorkerProcessTransport;
   /** Raw wire resources before binding; kept off the transport until bound to real tokens. */
   readonly committed: readonly CommittedResource[];
@@ -287,6 +294,7 @@ export class SpawnReceipts {
       pid,
       payload,
       ...(preparedExecutable ? { preparedExecutable } : {}),
+      egress: this.host.sourceEgress?.(payload.sourceImage),
       committed,
       reservations: new Set(committedReservations(committed)),
       ttyTransfers: new Set(ttyTransferIds),
@@ -645,6 +653,7 @@ export class SpawnReceipts {
           : {}),
         registered: () => {
           registered = true;
+          this.host.holdEgress?.(transport.pid, entry.egress);
           staged!.publish();
           if (!entry.finalizer) this.release(entry);
         },

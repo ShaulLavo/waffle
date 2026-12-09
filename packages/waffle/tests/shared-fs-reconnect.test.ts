@@ -42,7 +42,7 @@ function hangCap<T>(promise: Promise<T>, label: string, ms = 2000): Promise<T> {
   return Promise.race([promise, capped]).finally(() => clearTimeout(timer));
 }
 
-function guestOf(connection: VfsConnection): VfsGuestClient {
+function guestOf(connection: VfsConnection, onAttachReady?: () => void): VfsGuestClient {
   return new VfsGuestClient({
     laneId: connection.laneId,
     sab: connection.sab,
@@ -50,7 +50,19 @@ function guestOf(connection: VfsConnection): VfsGuestClient {
     ownerEpoch: connection.ownerEpoch,
     caller: connection.caller,
     attachGeneration: connection.attachGeneration,
+    onAttachReady,
   });
+}
+
+/** A guest that queues its own cancel the moment it finds generation 2 attached, before it publishes. */
+function guestCancellingAtReattach(connection: VfsConnection, ctrl: Int32Array) {
+  const queued = { cancel: false };
+  const client: VfsGuestClient = guestOf(connection, () => {
+    if (queued.cancel || Atomics.load(ctrl, WORD_ATTACH_GENERATION) !== 2) return;
+    queued.cancel = true;
+    queueMicrotask(() => client.requestCancel());
+  });
+  return { client, queued };
 }
 
 async function waitForLaneState(sab: SharedArrayBuffer, expected: number): Promise<void> {
@@ -377,20 +389,12 @@ test("requestCancel queued between attach acknowledgement and first publication 
       first.close();
 
       const attachHeld = held.holdNextAttach();
-      const second = guestOf(filesystem.connect(identity));
-      const origCheckAttach = Reflect.get(second, "checkAttachReady") as () => boolean;
-      const queueCancel = () => second.requestCancel();
-      let cancelQueued = false;
+      const { client: second, queued } = guestCancellingAtReattach(
+        filesystem.connect(identity),
+        ctrl,
+      );
       try {
         await hangCap(attachHeld, "reconnect attach intercepted");
-        Reflect.set(second, "checkAttachReady", () => {
-          const ready = origCheckAttach.call(second);
-          if (ready && !cancelQueued && Atomics.load(ctrl, WORD_ATTACH_GENERATION) === 2) {
-            cancelQueued = true;
-            queueMicrotask(queueCancel);
-          }
-          return ready;
-        });
 
         const pendingLock = second.flock(waiter, "exclusive").then(
           () => ({ ok: true as const }),
@@ -398,7 +402,7 @@ test("requestCancel queued between attach acknowledgement and first publication 
         );
         held.releaseAttach();
         const outcome = await hangCap(pendingLock, "cancel between attach ack and publish");
-        expect(cancelQueued).toBe(true);
+        expect(queued.cancel).toBe(true);
         expect(outcome.ok).toBe(false);
         if (!outcome.ok) {
           expect(outcome.error).toBeInstanceOf(VfsErrnoError);
@@ -416,7 +420,6 @@ test("requestCancel queued between attach acknowledgement and first publication 
           ),
         ).toBe(1);
       } finally {
-        Reflect.set(second, "checkAttachReady", origCheckAttach);
         held.releaseAttach();
         second.close();
       }

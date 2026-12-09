@@ -249,7 +249,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     const table = new ProcessFdTable(20, undefined, { slotTable: slots });
 
     // Read-only grant rejects WRITE pin immediately without polluting pinWords.
-    const roOfd = new CanonicalOfd({ kind: "socket-end", endpointId: 401 });
+    const roOfd = new CanonicalOfd({ kind: "socket-end", endpointId: 401, datagram: false });
     const roFd = table.install(roOfd, { rights: FD_RIGHT_READ | FD_RIGHT_STAT });
     expect(pinSharedSlot(slots.cells, roFd, pinWords, 0, SlotKind.SOCKET, SlotAccess.WRITE)).toBe(
       undefined,
@@ -261,7 +261,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     unpinSharedSlot(pinWords, 0);
 
     // Writable descriptor narrows rights -> SLOT_GEN bumps (even, strictly increasing) & rejects WRITE.
-    const rwOfd = new CanonicalOfd({ kind: "socket-end", endpointId: 402 });
+    const rwOfd = new CanonicalOfd({ kind: "socket-end", endpointId: 402, datagram: false });
     const rwFd = table.install(rwOfd, {
       rights: FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_SET_FLAGS,
     });
@@ -332,7 +332,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
 
     const ttyMaster = new CanonicalOfd({ kind: "tty", endpointId: 12, role: "master" });
     const ttySlave = new CanonicalOfd({ kind: "tty", endpointId: 13, role: "slave" });
-    const sockEnd = new CanonicalOfd({ kind: "socket-end", endpointId: 505 });
+    const sockEnd = new CanonicalOfd({ kind: "socket-end", endpointId: 505, datagram: false });
     const devOfd = new CanonicalOfd({ kind: "device", deviceKind: 9 });
 
     const fdMaster = parent.install(ttyMaster);
@@ -447,7 +447,11 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       });
       const ttyOfd = new CanonicalOfd({ kind: "tty", endpointId: 55, role: "slave" });
       const fdTty = ctxA.fds.install(ttyOfd);
-      const sockCloexecOfd = new CanonicalOfd({ kind: "socket-end", endpointId: 66 });
+      const sockCloexecOfd = new CanonicalOfd({
+        kind: "socket-end",
+        endpointId: 66,
+        datagram: false,
+      });
       const fdSockCloexec = ctxA.fds.install(sockCloexecOfd, { cloexec: true });
 
       await clientA.fcntlLock(fdLock, {

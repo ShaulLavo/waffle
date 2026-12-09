@@ -19,17 +19,13 @@ interface HookableStore {
 }
 
 interface HookableTransaction {
-  error: DOMException | null;
-  abort(): void;
+  abortWithoutError(): void;
   objectStore(name: string): HookableStore;
 }
 
 /** Abort `tx` once `request` has succeeded, leaving no error on the transaction. */
 function abortOnSuccess(tx: HookableTransaction, request: HookableRequest): void {
-  request.onsuccess = () => {
-    tx.abort();
-    Object.defineProperty(tx, "error", { configurable: true, get: () => null, set: () => {} });
-  };
+  request.onsuccess = () => tx.abortWithoutError();
 }
 
 /** Make every `get` on `tx` abort the transaction once it has succeeded. */

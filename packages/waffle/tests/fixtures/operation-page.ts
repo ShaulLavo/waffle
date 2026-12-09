@@ -141,8 +141,10 @@ async function positive(runtime: Runtime) {
     // Reentrant reads and caller failure must leave the active snapshot intact.
     const callerError = new Error("snapshot consumer");
     try {
-      const active = row(runtime, reader.pid)!.pipeReadWait!.active!;
-      ok(Reflect.set(active, "elapsedMs", -1), "mutable result copy");
+      // A frozen result would throw here, in place of the caller's own error.
+      const active: { elapsedMs: number | null } = row(runtime, reader.pid)!.pipeReadWait!.active!;
+      active.elapsedMs = -1;
+      equal(active.elapsedMs, -1, "mutable result copy");
       equal(recording(runtime)?.owned.length, 1, "reentrant snapshot");
       throw callerError;
     } catch (error) {

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import type { FileSystem } from "../core/filesystem.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
@@ -306,7 +307,9 @@ test("query reports an adapter without metadata as unsupported and leaves output
   const { permissionsHost } = await import("./fixtures/permissions-guest.js");
   const fs = newFs();
   file(fs);
-  Object.defineProperty(fs, "permissions", { value: undefined });
+  // The adapter without metadata: no `permissions` query at all.
+  const adapter: Pick<FileSystem, "permissions"> = fs;
+  adapter.permissions = undefined;
   const host = permissionsHost(fs);
   cleanup.push(() => host.wasi.descriptors.dispose());
   new Uint8Array(host.memory.buffer).fill(0xa5, 512, 528);

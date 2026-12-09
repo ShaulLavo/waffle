@@ -61,7 +61,7 @@ describe("slot grants are bounded by the slot's kernel rights at install", () =>
 
   test("socket and pipe installs follow their own kernel masks", () => {
     const table = new ProcessFdTable(1);
-    const socket = new CanonicalOfd({ kind: "socket-end", endpointId: 7 });
+    const socket = new CanonicalOfd({ kind: "socket-end", endpointId: 7, datagram: false });
     const socketFd = table.install(socket, { rights: FD_RIGHT_READ | FD_RIGHT_STAT });
     const socketGrant = table.describe(socketFd).grant;
     expect(socketGrant.base & (RIGHT_FD_WRITE | RIGHT_SOCK_SHUTDOWN)).toBe(0n);
