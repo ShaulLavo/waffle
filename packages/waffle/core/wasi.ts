@@ -241,7 +241,6 @@ export class Wasi {
       reserved.add(fd);
     }
     this.descriptors.attachKernelControl(opts.fs.descriptorControl);
-    if (opts.endpoints) this.descriptors.shareEndpoints(opts.endpoints);
     // A `/dev/null` slot another lane opened is the same device here.
     this.descriptors.setSlotMaterializer(SlotKind.DEVICE, (slot) =>
       slot.endpointId === DeviceEndpoint.NULL ? createNullDevice() : undefined,
@@ -293,7 +292,7 @@ export class Wasi {
         fd++;
       }
       if (fd > MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
-      const handle = opts.fs.preopen(path);
+      const handle = opts.fs.preopen(path, fd);
       if (name === "/" && path === "/") this.state.literalRoot = handle;
       const rights = RIGHTS_ALL | RIGHTS_SET_MODE;
       this.openFileAt(fd, { kind: NodeKinds.DIRECTORY, handle }, rights, rights, name);

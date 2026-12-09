@@ -232,7 +232,13 @@ export function retainCooperativePath(
  * No tree nodes or owned file buffers cross this interface.
  */
 export interface FileSystem {
-  preopen(path: string): FileHandle;
+  /**
+   * A directory handle for preopen `path`. Without `fd` it is the filesystem's own cached handle.
+   * With `fd`, the guest's preopen number, a filesystem that numbers with the kernel opens a new
+   * slot at the lowest free fd from `fd` and keeps no reference of its own: the caller's retain is
+   * the first, and the guest's close of that number closes the slot.
+   */
+  preopen(path: string, fd?: number): FileHandle;
   /** True iff `handle` opens the active filesystem root (`/`), without opening a new kernel fd. */
   isRootDirectory?(handle: FileHandle): boolean;
   /** One retain/release pair per open description; duplicates share that lifetime. Returns the
@@ -512,6 +518,10 @@ export interface DescriptorControl {
   adoptKernelFd?(kernelFd: number, nodeKind: FileStat["kind"]): KernelBinding;
   /** Forget a `FileHandle` locally without closing its kernel fd (used after fork child exit). */
   discardHandle?(handle: FileHandle): void;
+  /** A Phase 1 fork child starts in this realm: what the runtime opens from here on is the child's. */
+  enterForkChild?(): void;
+  /** The fork child exited: forget what the runtime opened in it, whose slots died with the child. */
+  exitForkChild?(): void;
   /** Kernel slot `kernelFd`'s seqlock generation, or `undefined` without a slot table. */
   slotGeneration(kernelFd: number): number | undefined;
   /** Whether this realm can block on the control's lane, as every kernel slot call does. */

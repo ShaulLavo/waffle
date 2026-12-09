@@ -8,6 +8,7 @@ import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import { EACCES, EIO, ENOTCAPABLE } from "../core/control/errno.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { RUNTIME_FD_BASE } from "../core/fd-numbering.js";
 import { decodePathBytes } from "../core/path-bytes.js";
 import { normalize } from "../core/path.js";
 import {
@@ -99,6 +100,7 @@ import {
   KernelProcessTable,
   MAX_OPEN_FDS_PER_PROCESS,
   PinWordRegistry,
+  SlotKind,
   slotTableByteLength,
 } from "../vfs/kernel/index.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
@@ -109,6 +111,7 @@ import {
   WORD_OWNER_EPOCH,
 } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
+import { encodeSlotDescription } from "../vfs/transport/slot-description.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
@@ -4150,6 +4153,28 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
 
   test("VfsWasiFileSystem.isRootDirectory handles attenuated root handles lacking FD_RIGHT_STAT without throwing EACCES", () => {
     let fstatCalls = 0;
+    // The runtime opens its root in the descriptor band; answer that open with a real description.
+    const rootReply = () => {
+      const payload = new Uint8Array(64);
+      const length = encodeSlotDescription(
+        {
+          fd: RUNTIME_FD_BASE,
+          generation: 0,
+          slotIncarnation: 1,
+          kind: SlotKind.VFS,
+          endpointId: 0,
+          datagram: false,
+          cloexec: true,
+          access: 0,
+          grant: { base: WASI_GRANT_ALL, inheriting: WASI_GRANT_ALL },
+          relay: false,
+          directory: true,
+          append: false,
+        },
+        payload,
+      );
+      return { errno: 0, res: BigInt(RUNTIME_FD_BASE), payload: payload.subarray(0, length) };
+    };
     const fakeClient = {
       view: { sab: makeLaneSab(1) },
       currentNamespaceEpoch: 0n,
@@ -4160,6 +4185,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         return undefined;
       },
       invokeSync(op: number) {
+        if (op === VfsOpcode.OPENAT) return rootReply();
         expect(op).toBe(VfsOpcode.FSTAT);
         fstatCalls++;
         return { errno: 13, payload: new Uint8Array(0) };

@@ -14,11 +14,7 @@ import {
   mapForEach,
 } from "../proc/intrinsics/core.ts";
 import { DeviceEndpoint, type DeviceEndpointValue, SlotKind } from "./slot-kind.js";
-import {
-  type EndpointRegistry,
-  type SlotMaterializer,
-  unmappableEndpoint,
-} from "./descriptor-adopt.js";
+import { type SlotMaterializer, unmappableEndpoint } from "./descriptor-adopt.js";
 import {
   FilesystemError,
   type AdoptedSlot,
@@ -31,7 +27,7 @@ import {
   type SlotCacheSnapshot,
   type SlotGrantView,
 } from "./filesystem.js";
-import { EBADF, ESTALE } from "./control/errno.js";
+import { EBADF, EMFILE, ESTALE } from "./control/errno.js";
 import { NodeKinds } from "./node-kinds.js";
 import { SLOT_CLOSED } from "./slot-closed.js";
 import { isRuntimeFd } from "./fd-numbering.js";
@@ -224,8 +220,6 @@ export class DescriptorTable {
   private cleanupFailures: unknown[] = [];
   /** Numbers no allocation takes: the guest's host-call descriptor. */
   readonly #reserved = new MapConstructor<number, true>();
-  /** Endpoint streams other lanes of this process in this realm bound, for adoption. */
-  #registry?: EndpointRegistry;
   readonly #materializers = new MapConstructor<number, SlotMaterializer>();
   readonly #tableId = nextTableId++;
   readonly #forkStack: ForkTableSnapshot[] = [];
@@ -274,13 +268,6 @@ export class DescriptorTable {
     const errno = this.#control?.reserveFd(fd) ?? 0;
     if (errno !== 0) throw new FilesystemError(errno, `descriptor ${fd} cannot be reserved`);
   }
-  /**
-   * Share `registry` with the other lanes of this process in this realm, so a descriptor one of
-   * them created adopts the endpoint stream it bound.
-   */
-  shareEndpoints(registry: EndpointRegistry): void {
-    this.#registry = registry;
-  }
   /** Build the stream of an adopted slot of kind `slotKind` (the fs kernel's `SlotKind`). */
   setSlotMaterializer(slotKind: number, materialize: SlotMaterializer): void {
     mapSet(this.#materializers, slotKind, materialize);
@@ -292,6 +279,7 @@ export class DescriptorTable {
    * parent grant incarnation snapshotted by `cloneForFork` and never escalates cached access bits.
    */
   enterForkChild(): void {
+    this.#control?.enterForkChild?.();
     const parentSnapshot: ForkTableSnapshot = {
       entries: this.entries,
       boundHandles: this.boundHandles,
@@ -396,6 +384,7 @@ export class DescriptorTable {
       }
       entry.description.drop();
     });
+    control?.exitForkChild?.();
     this.entries = parentSnapshot.entries;
     this.boundHandles = parentSnapshot.boundHandles;
     this.boundDescriptions = parentSnapshot.boundDescriptions;
@@ -665,7 +654,6 @@ export class DescriptorTable {
     if (fd < this.next) this.next = fd;
     this.#untrackBinding(entry);
     this.#retireHandle(entry);
-    const descId = entry.slotDescId;
     entry.slotGen = undefined;
     entry.slotDescId = undefined;
     entry.slotIncarnation = undefined;
@@ -677,7 +665,6 @@ export class DescriptorTable {
     } catch (error) {
       this.recordCleanupFailure(error);
     }
-    this.#forgetEndpoint(descId, entry.description);
   }
   /** Forget the kernel handle `entry` holds without closing its slot, which is gone or replaced. */
   #retireHandle(entry: Binding): void {
@@ -691,9 +678,6 @@ export class DescriptorTable {
   #evictAt(fd: number): void {
     const stale = mapGet(this.entries, fd);
     if (stale) this.#evictStale(fd, stale);
-  }
-  #forgetEndpoint(descId: number | undefined, description: OpenDescription): void {
-    if (descId !== undefined) this.#registry?.forget(descId, description);
   }
   /**
    * Bind the kernel slot at `fd`, which another lane of this process created or a spawn staged,
@@ -731,8 +715,9 @@ export class DescriptorTable {
     return binding;
   }
   /**
-   * The open description an adopted slot binds: a file or directory on its own handle, the endpoint
-   * stream another lane in this realm bound, a stream its kind builds, or an unmappable endpoint.
+   * The open description an adopted slot binds: a file or directory on its own handle, a stream its
+   * kind builds, or an unmappable endpoint. Another lane's pipe ring or terminal is in its own
+   * Worker, so this realm reaches it only through the kernel's endpoint relay.
    */
   #adoptedDescription(slot: AdoptedSlot): OpenDescription {
     const handle = slot.binding.handle;
@@ -743,10 +728,6 @@ export class DescriptorTable {
           : { kind: NodeKinds.FILE, handle, append: slot.append },
       );
     }
-    const descId = slot.binding.snapshot?.descId;
-    const shared = descId === undefined ? undefined : this.#registry?.lookup(descId);
-    // A socket stream serves I/O through its own lane's handle, so it is always built here.
-    if (shared !== undefined && slot.slotKind !== SlotKind.SOCKET) return shared;
     const materialize = mapGet(this.#materializers, slot.slotKind);
     return describeResource(materialize?.(slot) ?? unmappableEndpoint(slot.slotKind));
   }
@@ -852,7 +833,7 @@ export class DescriptorTable {
       !existing.snapshot &&
       control.readSlot(held) === SLOT_CLOSED
     ) {
-      return -8;
+      return -EBADF;
     }
     if (retainExisting) control.retainHandle(held);
     if (binding.cloexec) {
@@ -1043,7 +1024,7 @@ export class DescriptorTable {
   /** Non-consuming runtime_proc classification; independent of rights and preview1 filetype. */
   kind(fd: number): number {
     const entry = this.#validate(fd);
-    if (!entry) return -8; // WASI EBADF
+    if (!entry) return -EBADF;
     switch (entry.resource.kind) {
       case NodeKinds.PIPE:
         return 1;
@@ -1268,10 +1249,6 @@ export class DescriptorTable {
     if (binding.kernelFd !== undefined && handle !== undefined) {
       this.#trackHandle(handle);
     }
-    // Another lane of this process in this realm adopts an endpoint stream from here.
-    if (this.#registry && binding.slotDescId !== undefined && binding.slotHandle !== undefined) {
-      this.#registry.register(binding.slotDescId, binding.description);
-    }
     if (fd === this.next) this.next = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
   }
   open(
@@ -1324,7 +1301,7 @@ export class DescriptorTable {
    * when no descriptor at or above `minimum` is free. */
   dupFrom(fd: number, minimum: number, cloexec: boolean): number {
     const entry = this.#validate(fd);
-    if (!entry) return -8;
+    if (!entry) return -EBADF;
     // Preopen discovery belongs to the binding, not the shared description.
     const binding = this.#binding(entry.description, {
       rightsBase: entry.rightsBase,
@@ -1335,9 +1312,9 @@ export class DescriptorTable {
     if (this.#control) {
       const bound = this.#bindKernelSlot(binding, true, bindingHandle(entry), { minFd: minimum });
       if (bound >= 0) return this.#commitAllocated(binding);
-      if (bound !== -8 && bound !== -72) return bound;
+      if (bound !== -EBADF && bound !== -ESTALE) return bound;
       this.#evictStale(fd, entry);
-      return -8;
+      return -EBADF;
     }
     const target = this.#findDupTarget(minimum);
     if (target < 0) return target;
@@ -1350,7 +1327,7 @@ export class DescriptorTable {
   #findDupTarget(minimum: number): number {
     const taken = (fd: number) => mapHas(this.entries, fd) || mapHas(this.#reserved, fd);
     if (minimum <= this.next) {
-      if (mapSize(this.entries) + mapSize(this.#reserved) > MAX_DESCRIPTOR) return -33;
+      if (mapSize(this.entries) + mapSize(this.#reserved) > MAX_DESCRIPTOR) return -EMFILE;
       let candidate = this.next;
       while (taken(candidate)) {
         candidate = candidate === MAX_DESCRIPTOR ? 0 : candidate + 1;
@@ -1359,7 +1336,7 @@ export class DescriptorTable {
     }
     let target = minimum;
     while (taken(target)) {
-      if (target === MAX_DESCRIPTOR) return -33;
+      if (target === MAX_DESCRIPTOR) return -EMFILE;
       target++;
     }
     return target;
@@ -1371,7 +1348,7 @@ export class DescriptorTable {
    * this table had bound it. */
   dupTo(fd: number, target: number, cloexec: boolean): number {
     const entry = this.#validate(fd);
-    if (!entry) return -8;
+    if (!entry) return -EBADF;
     if (fd === target) return target;
     const binding = this.#binding(entry.description, {
       rightsBase: entry.rightsBase,
@@ -1391,9 +1368,9 @@ export class DescriptorTable {
     }
     if (bound < 0) {
       binding.description.drop();
-      if (bound === -8 || bound === -72) {
+      if (bound === -EBADF || bound === -ESTALE) {
         this.#evictStale(fd, entry);
-        return -8;
+        return -EBADF;
       }
       return bound;
     }
@@ -1420,7 +1397,6 @@ export class DescriptorTable {
     } catch (error) {
       this.recordCleanupFailure(error);
     }
-    this.#forgetEndpoint(entry.slotDescId, description);
   }
   /** Close-on-exec for `fd`, or undefined when the descriptor is not open. */
   closeOnExec(fd: number): boolean | undefined {
@@ -1606,7 +1582,6 @@ export class DescriptorTable {
     } catch (error) {
       arrayAppend(errors, error);
     }
-    this.#forgetEndpoint(entry.slotDescId, description);
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw createAggregateError(errors, "descriptor close failed");
   }

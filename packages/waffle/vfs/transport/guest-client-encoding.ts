@@ -94,6 +94,8 @@ export interface GuestOpenOptions {
   readonly noctty?: boolean;
   /** Allocate in the runtime band (`OpenFlagBit.RUNTIME`): a runtime-held descriptor. */
   readonly runtime?: boolean;
+  /** The lowest fd the new slot may take (`OPENAT`'s `arg2`). */
+  readonly minFd?: number;
   readonly mode?: number;
 }
 

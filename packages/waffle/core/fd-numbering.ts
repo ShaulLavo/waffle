@@ -1,3 +1,6 @@
+import { EINVAL } from "./control/errno.js";
+import { FilesystemError } from "./filesystem.js";
+
 /**
  * The runtime band: descriptors the in-realm runtime holds for itself (its cached root and preopen
  * directories), numbered from `RUNTIME_FD_BASE` up, past every guest-reachable fd, so a guest's
@@ -22,18 +25,23 @@ export interface SlotTargetBinding {
 
 /**
  * The fd each cloned kernel description lands at in a new process: the first binding that names
- * it, so its kernel slot number is already its descriptor number. A description no binding names
- * lands above every binding.
+ * it, so its kernel slot number is already its descriptor number. Every clone must be named: a
+ * description no binding names would sit at a number the child could adopt, list in `/proc` and
+ * pass to its own children, so it fails `EINVAL`.
  */
 export function slotTargets(
   bindings: readonly SlotTargetBinding[],
   references: readonly number[],
 ): number[] {
   const firstFd = new Map<number, number>();
-  let above = 0;
   for (const binding of bindings) {
     if (!firstFd.has(binding.reference)) firstFd.set(binding.reference, binding.fd);
-    above = Math.max(above, binding.fd + 1);
   }
-  return references.map((reference) => firstFd.get(reference) ?? above++);
+  return references.map((reference) => {
+    const fd = firstFd.get(reference);
+    if (fd === undefined) {
+      throw new FilesystemError(EINVAL, `kernel description ${reference} has no binding`);
+    }
+    return fd;
+  });
 }

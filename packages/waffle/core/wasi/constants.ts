@@ -15,7 +15,6 @@ import {
   type ProbeKind,
   type TtyDeviceIdentity,
 } from "../filesystem.js";
-import type { EndpointRegistry } from "../descriptor-adopt.js";
 import { type GuestWatchTable } from "../guest-watch.js";
 import { type MemoryViews } from "../memory-views.js";
 import type { SignalDispatcherHandle } from "../control/signal-restart.js";
@@ -112,11 +111,6 @@ export interface WasiOptions {
    * it out of its allocator for the process's lifetime.
    */
   hostCallFd?: number;
-  /**
-   * Endpoint streams the other lanes of this process in this realm bound, so a descriptor one of
-   * them created is adopted with its stream.
-   */
-  endpoints?: EndpointRegistry;
   /** Preopened directories: guest name -> absolute path in `fs`. */
   preopens: Record<string, string>;
   /** Child descriptor targets reserved before preopens are placed. */

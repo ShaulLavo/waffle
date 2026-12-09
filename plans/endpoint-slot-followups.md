@@ -7,8 +7,9 @@ now holds a kernel slot with its exact grant. A process makes one lane request p
 or closes. `INSTALL_PIPE` installs both ends of a pipe in one request, and `CLOSE_MANY` closes a
 batch (exit, the exec sweep), so the remaining per-descriptor cost falls on single `dup`, `dup2`
 and `close` calls and on device opens. Guest descriptor numbers are the kernel's slot numbers, and a
-lane adopts a slot another lane of its process created on first use. The items below are follow-ups,
-not known bugs.
+lane adopts a slot another lane of its process created on first use. Items 1 to 3 are follow-ups.
+The known bug section below is not: it must be fixed before a process runs two kernel-attached
+descriptor tables.
 
 ## 1. A move flag for `DUP2`
 
@@ -39,24 +40,29 @@ WebKit Workers. Keep either only if it pays without costing idle CPU.
 
 ## 3. Endpoints another realm holds
 
-A lane that misses a pipe end, terminal or host stream adopts the stream from its realm's endpoint
-registry, keyed by kernel description id. One numbering did not need the broker-registered pipe ids
-this item first proposed: within a realm the description id already names the stream, and the
-kernel never has to resolve a pipe id. An endpoint whose stream lives in another realm adopts as an
-unmappable stream: fdstat, dup and close work against its slot, and I/O fails `ENOTSUP`.
+A lane that misses a pipe end, terminal or host stream adopts it as an unmappable stream: fdstat,
+dup and close work against its slot, and I/O fails `ENOTSUP`. Every lane of a process runs in its
+own Worker, and the stream lives in the Worker that created it, so no lane can map another's.
+Sockets and files adopt fully: a socket serves I/O through the adopting lane's socket client, and a
+file through its own kernel handle.
 
 Reaching such an endpoint needs a relay from the realm that holds it, which also replaces the
 legacy spawn route that still exports stream objects. `MACHINE_ID` and `HOST_STREAM` device slots
-take the same path: they adopt only from the registry.
+take the same path.
 
 Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
 another Worker holds, with a test that drives I/O both ways.
 
-## 4. Process-wide views of a lane's table
+## Known bug: a lane's exec or spawn drops descriptors only a sibling lane used
 
 `snapshotAll` and `inheritable` list the bindings a table holds, not every slot its process holds.
-A lane that never touched a sibling's descriptor leaves it out of an exec or spawn it starts. The
-fix lists the kernel's slots (`listEntries`, which already hides the runtime band) and adopts what
-the table misses before exporting.
+A lane that never touched a sibling's descriptor leaves it out of an exec or spawn it starts: exact
+exec drops it, which POSIX does not allow, and exact spawn does not export it. No process runs two
+kernel-attached tables yet (the legacy threads route keeps one table in its service Worker), so
+nothing reaches this today. Threads on their own lanes do, so the thread launch must fix it.
 
-Done when a spawn from lane B inherits a descriptor only lane A ever used, with a test.
+The fix lists the kernel's slots (`listEntries`, which already hides the runtime band) and adopts
+what the table misses before exporting.
+
+Fixed when a test passes in which lane A opens a descriptor lane B never touches, lane B then execs
+and spawns, and the exec image and the spawned child both hold the descriptor at its number.

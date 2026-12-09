@@ -95,6 +95,10 @@ export interface VfsDescriptorControlHost {
   releaseOpenHandle(handle: FileHandle): void;
   releaseOpenHandles(handles: readonly FileHandle[]): void;
   discardOpenHandle(handle: FileHandle): void;
+  /** Mark where a Phase 1 fork child's records start. */
+  enterForkChild(): void;
+  /** Forget every record since the innermost fork child's mark, without closing its slot. */
+  exitForkChild(): void;
   /** A fresh record for kernel fd `fd`, which `description` describes when given. */
   adoptDuplicatedFd(
     fd: number,
@@ -262,6 +266,8 @@ export function createVfsDescriptorControl(
       return bindingFor(handle, kernelFd);
     },
     discardHandle: (handle) => host.discardOpenHandle(handle),
+    enterForkChild: () => host.enterForkChild(),
+    exitForkChild: () => host.exitForkChild(),
     slotGeneration: (kernelFd) => client.slotGeneration(kernelFd),
     canBlock: () => laneCanBlock(client.view.ctrl),
     readSlot: (handle) => {

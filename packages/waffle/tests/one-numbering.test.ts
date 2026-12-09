@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { EndpointRegistry } from "../core/descriptor-adopt.js";
+import { EINVAL } from "../core/control/errno.js";
+import { bindingTargets } from "../browser/worker/process-bindings.js";
 import { describeResource, descriptorKernelFd } from "../core/descriptors.js";
-import { F_SETLK, F_WRLCK } from "../core/filesystem.js";
-import { RUNTIME_FD_BASE } from "../core/fd-numbering.js";
+import { FilesystemError, F_SETLK, F_WRLCK } from "../core/filesystem.js";
+import { RUNTIME_FD_BASE, slotTargets } from "../core/fd-numbering.js";
 import {
   RIGHTS_ALL,
   RIGHT_FD_READ,
@@ -88,13 +89,11 @@ function withSiblingLanes(
   options: { readonly b?: KernelLaneOptions } = {},
 ): void {
   const identity = createTestVfsIdentity();
-  const endpoints = new EndpointRegistry();
-  const a = createLane(connectTestVfsIdentity(identity), { endpoints });
+  const a = createLane(connectTestVfsIdentity(identity));
   let b: KernelLane | undefined;
   try {
     b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), {
       sibling: true,
-      endpoints,
       ...options.b,
     });
     a.fs.writeFile("/file", utf8.encode("two lanes"));
@@ -218,18 +217,27 @@ test("a descriptor's number is its kernel slot for open, dup, F_DUPFD, dup2, ren
   });
 });
 
-test("the runtime's own directories hold runtime-band slots that no guest call reaches", () => {
+test("the runtime shares the guest's root preopen until the guest closes it, then reopens in the band", () => {
   withLane((lane) => {
-    // The adapter's cached root takes no guest number: the first guest open follows stdio and `/`.
+    // One slot serves both: the guest's preopen is the runtime's cached root.
+    expect(lane.fs.kernelFd(lane.fs.preopen("/"))).toBe(3);
     expect(pathOpen(lane, 3, "file")).toBe(4);
+
+    // The guest's close frees the number; the runtime's next use of `/` takes a band slot.
+    expect(lane.call("fd_close", 3)).toBe(0);
+    expect(lane.fs.client.readSlot(3)).toBeUndefined();
+    const root = lane.fs.preopen("/");
+    expect(lane.fs.kernelFd(root)).toBe(RUNTIME_FD_BASE);
+    expect(lane.fs.isRootDirectory!(root)).toBe(true);
     const getfd = () => lane.fs.client.fcntlFdSync(RUNTIME_FD_BASE, FcntlFdCmd.F_GETFD);
     expect(getfd()).toBe(BigInt(FD_FLAG_CLOEXEC));
 
+    // No guest call reaches the band, and the guest's next open takes the freed number.
     expect(lane.wasi.descriptors.get(RUNTIME_FD_BASE)).toBeUndefined();
     expect(lane.call("fd_close", RUNTIME_FD_BASE)).toBe(WASI_EBADF);
     expect(lane.call("fd_renumber", 4, RUNTIME_FD_BASE)).toBe(WASI_EBADF);
     expect(getfd()).toBe(BigInt(FD_FLAG_CLOEXEC));
-    expect(pathOpen(lane, 3, "file")).toBe(5);
+    expect(lane.fs.client.openSync(encodePathBytes("/file"), { access: "read" })).toBe(3);
   });
 });
 
@@ -266,40 +274,24 @@ test("the kernel never allocates the host-call number, to any lane of the proces
   );
 });
 
-test("T-I1: B adopts a pipe A created, never having seen it, and does I/O on both ends", () => {
+test("T-I1: B adopts a pipe A created at the same numbers; until the endpoint relay its I/O fails ENOTSUP, and dup and close work", () => {
   withSiblingLanes((a, b) => {
     const [read, write] = createPipe(a);
     expect(b.wasi.descriptors.peek(read)).toBeUndefined();
-    expect(b.wasi.descriptors.peek(write)).toBeUndefined();
-
-    expect(writeText(b, write, "from b")).toBe(0);
-    expect(readText(a, read, 6)).toEqual({ errno: 0, text: "from b" });
-    expect(writeText(a, write, "from a")).toBe(0);
-    expect(readText(b, read, 6)).toEqual({ errno: 0, text: "from a" });
+    expect(readText(b, read, 1).errno).toBe(WASI_ENOTSUP);
     expect(descriptorKernelFd(b.wasi.descriptors.peek(read)!)).toBe(read);
-    expect(descriptorKernelFd(b.wasi.descriptors.peek(write)!)).toBe(write);
+    expect(writeText(b, write, "x")).toBe(WASI_ENOTSUP);
+    expect(b.call("fd_fdstat_get", read, FDSTAT_OUT)).toBe(0);
+
+    const dup = b.wasi.descriptors.dup(read);
+    expectOwnSlot(b, dup);
+    expect(b.call("fd_close", dup)).toBe(0);
+    expect(a.fs.client.readSlot(dup)).toBeUndefined();
+
+    // A's ends are untouched.
+    expect(writeText(a, write, "ok")).toBe(0);
+    expect(readText(a, read, 2)).toEqual({ errno: 0, text: "ok" });
   });
-});
-
-test("an endpoint no table in this realm bound adopts as unmappable: I/O fails ENOTSUP, dup and close work", () => {
-  withSiblingLanes(
-    (a, b) => {
-      const [read, write] = createPipe(a);
-      expect(readText(b, read, 1).errno).toBe(WASI_ENOTSUP);
-      expect(writeText(b, write, "x")).toBe(WASI_ENOTSUP);
-      expect(b.call("fd_fdstat_get", read, FDSTAT_OUT)).toBe(0);
-
-      const dup = b.wasi.descriptors.dup(read);
-      expectOwnSlot(b, dup);
-      expect(b.call("fd_close", dup)).toBe(0);
-      expect(a.fs.client.readSlot(dup)).toBeUndefined();
-
-      // A's ends are untouched.
-      expect(writeText(a, write, "ok")).toBe(0);
-      expect(readText(a, read, 2)).toEqual({ errno: 0, text: "ok" });
-    },
-    { b: { endpoints: new EndpointRegistry() } },
-  );
 });
 
 test("T-I1: an eviction in B never closes A's slot, and a new incarnation rebinds B once", () => {
@@ -361,4 +353,36 @@ test("the kernel refuses chdir when A drops the root's path_filestat_get just be
     },
     { profile },
   );
+});
+
+test("no binding of any kind may target the executor's host-call number", () => {
+  const hostCallFd = 5;
+  const file = { bindings: [{ fd: 3 }, { fd: hostCallFd }] };
+  const socket = { sockets: [{ fd: hostCallFd }] } as Parameters<typeof bindingTargets>[1];
+  expect(() => bindingTargets(file, undefined, hostCallFd)).toThrow(
+    "descriptor collides with executor.hostCallFd",
+  );
+  expect(() => bindingTargets(undefined, socket, hostCallFd)).toThrow(
+    "socket descriptor collides with executor.hostCallFd",
+  );
+  expect(bindingTargets({ bindings: [{ fd: 3 }, { fd: 4 }] }, undefined, hostCallFd)).toEqual([
+    3, 4,
+  ]);
+});
+
+test("a spawn clones each kernel description to the first binding that names it, and refuses one no binding names", () => {
+  const bindings = [
+    { fd: 9, reference: 0 },
+    { fd: 2, reference: 1 },
+    { fd: 7, reference: 0 },
+  ];
+  expect(slotTargets(bindings, [0, 1])).toEqual([9, 2]);
+  let failure: unknown;
+  try {
+    slotTargets(bindings, [0, 2]);
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(FilesystemError);
+  expect((failure as FilesystemError).errno).toBe(EINVAL);
 });

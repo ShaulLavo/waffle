@@ -64,7 +64,17 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
   const allocator = new ProcessIdentityAllocator();
   const codec = createFilesystemDescriptorCodec(undefined);
   const staging = new ExecStaging(h.fs, new WorkerPipeBroker(), { discard: () => codec });
-  const successor = createWorkerProcessTransport({ identity: allocator.buffer, capacity: 8 });
+  // The successor's bindings name each staged socket, so each clone lands at its child number.
+  const bindings = [UDP_FD, TCP_FD].map((fd, reference) => ({
+    fd,
+    reference,
+    rightsBase: RIGHTS_ALL,
+    rightsInheriting: 0n,
+  }));
+  const successor = {
+    ...createWorkerProcessTransport({ identity: allocator.buffer, capacity: 8 }),
+    bindings,
+  };
   let staged = false;
   try {
     // The parent creates both sockets after it launched, through the socket router.
@@ -111,16 +121,7 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
       // A publish holds the UDP slot through the import, so its type comes from the kernel.
       whilePublishing(slotTable, udpKernelFd!, () =>
         installWorkerBindings(
-          {
-            ...successor,
-            bindings: [UDP_FD, TCP_FD].map((fd, reference) => ({
-              fd,
-              reference,
-              rightsBase: RIGHTS_ALL,
-              rightsInheriting: 0n,
-            })),
-            resources,
-          },
+          { ...successor, resources },
           wasi.descriptors,
           createFilesystemDescriptorCodec(fs),
         ),
@@ -155,7 +156,7 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
       const udpStream = wasi.descriptors.get(UDP_FD)!.resource;
       if (udpStream.kind !== "socket" || udpStream.kernelHandle === undefined)
         throw new Error("the UDP descriptor is not a kernel socket");
-      // Installing moved the staged slot to the child's number.
+      // Staging cloned the socket at the child's number.
       const liveUdpFd = descriptorKernelFd(wasi.descriptors.get(UDP_FD)!)!;
       expect(liveUdpFd).toBe(UDP_FD);
       const before = fs.client.slotGeneration(liveUdpFd);

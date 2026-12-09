@@ -862,10 +862,19 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
         ...rootTransport,
         data: { filesystem: parentIdentity },
       };
-      const successorTransport = createWorkerProcessTransport({
-        identity: allocator.buffer,
-        capacity: 8,
-      });
+      const successorBindings = [
+        {
+          fd: 5,
+          reference: 0,
+          rightsBase:
+            RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE | RIGHT_FD_FDSTAT_SET_FLAGS,
+          rightsInheriting: 0n,
+        },
+      ];
+      const successorTransport = {
+        ...createWorkerProcessTransport({ identity: allocator.buffer, capacity: 8 }),
+        bindings: successorBindings,
+      };
       const exported = codec.export(parentWasi.descriptors.get(keepFd)!, 1);
       expect(isSocketKernelFdToken(exported)).toBe(true);
       const stagedExec = await staging.stage(
@@ -888,18 +897,6 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
         installWorkerBindings(
           {
             ...successorTransport,
-            bindings: [
-              {
-                fd: 5,
-                reference: 0,
-                rightsBase:
-                  RIGHT_FD_READ |
-                  RIGHT_FD_WRITE |
-                  RIGHT_POLL_FD_READWRITE |
-                  RIGHT_FD_FDSTAT_SET_FLAGS,
-                rightsInheriting: 0n,
-              },
-            ],
             resources: stagedTokens,
           },
           childTable,
@@ -1753,6 +1750,7 @@ test("exact posix_spawn and exact exec preserve canonical socket inheritance, du
       const staging = new ExecStaging(sharedFs, new WorkerPipeBroker(), { discard: () => codec });
       const okExecTransport = {
         ...createWorkerProcessTransport({ identity: allocator.buffer, capacity: 8 }),
+        bindings: execBindings,
         exactDescriptors: true,
       };
       const stagedOk = await staging.stage(
@@ -1785,6 +1783,7 @@ test("exact posix_spawn and exact exec preserve canonical socket inheritance, du
       expect(await publishAndAwait(exactPlan2.request)).toBe(-ProcessErrno.BADF);
       const badExecTransport = {
         ...createWorkerProcessTransport({ identity: allocator.buffer, capacity: 8 }),
+        bindings: execBindings,
         exactDescriptors: true,
       };
       await expect(

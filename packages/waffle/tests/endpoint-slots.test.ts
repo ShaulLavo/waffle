@@ -21,7 +21,6 @@ import {
   type KernelLane,
   type KernelLaneOptions,
 } from "./fixtures/kernel-lane.js";
-import { EndpointRegistry } from "../core/descriptor-adopt.js";
 import { guestModule } from "./fixtures/publication-wasm.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 
@@ -48,14 +47,10 @@ function createLane(
 
 function withSiblingLanes(run: (a: Lane, b: Lane) => void): void {
   const identity = createTestVfsIdentity();
-  const endpoints = new EndpointRegistry();
-  const a = createLane(connectTestVfsIdentity(identity), { endpoints });
+  const a = createLane(connectTestVfsIdentity(identity));
   let b: Lane | undefined;
   try {
-    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), {
-      sibling: true,
-      endpoints,
-    });
+    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), { sibling: true });
     run(a, b);
   } finally {
     try {

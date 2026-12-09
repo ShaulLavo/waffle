@@ -52,7 +52,6 @@ import {
   type KernelLane,
   type KernelLaneOptions,
 } from "./fixtures/kernel-lane.js";
-import { EndpointRegistry } from "../core/descriptor-adopt.js";
 import { guestModule } from "./fixtures/publication-wasm.js";
 import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js";
 import type { CallerContext } from "../vfs/types.js";
@@ -144,14 +143,10 @@ function createLane(
 /** Lane A and its sibling lane B over one fs context, with `/file` present. */
 function withSiblingLanes(run: (a: Lane, b: Lane) => void): void {
   const identity = createTestVfsIdentity();
-  const endpoints = new EndpointRegistry();
-  const a = createLane(connectTestVfsIdentity(identity), { endpoints });
+  const a = createLane(connectTestVfsIdentity(identity));
   let b: Lane | undefined;
   try {
-    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), {
-      sibling: true,
-      endpoints,
-    });
+    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), { sibling: true });
     a.fs.writeFile("/file", utf8.encode("two lanes"));
     run(a, b);
   } finally {

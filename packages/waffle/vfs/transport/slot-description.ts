@@ -5,7 +5,15 @@ import type { SlotGrant } from "../kernel/grant.js";
 import type { GenerationStep, SlotDescription } from "../kernel/ofd.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "./guest-client.js";
-import { encodeDupFlags, encodeDupSource, type GuestDupOptions } from "./guest-client-encoding.js";
+import { encodeBytePath } from "../bytes.js";
+import type { BytePath } from "../types.js";
+import {
+  encodeDupFlags,
+  encodeDupSource,
+  encodeOpenFlags,
+  type GuestDupOptions,
+  type GuestOpenOptions,
+} from "./guest-client-encoding.js";
 import {
   Dup2Flag,
   EndpointInstallFlag,
@@ -254,6 +262,34 @@ export function dupSlot(
   return decodeSlotReply(Number(reply.res), reply);
 }
 
+/** A slot the runtime opened in its band, and the incarnation its close must name. */
+export interface RuntimeSlot {
+  readonly fd: number;
+  readonly slotIncarnation: number;
+}
+
+/**
+ * Open `path` into the runtime band (`OpenFlagBit.RUNTIME`). A band slot has no shared slot-table
+ * cell, so the reply's description is where the runtime learns the incarnation that keeps its
+ * later close from reaching another slot at the same number.
+ */
+export function openRuntimeSlot(
+  client: VfsGuestClient,
+  path: BytePath,
+  options: GuestOpenOptions,
+): RuntimeSlot {
+  const reply = client.invokeSync(
+    VfsOpcode.OPENAT,
+    encodeOpenFlags({ ...options, runtime: true }) | OpenFlagBit.ROOTED,
+    -1n,
+    BigInt((options.mode ?? 0o666) & 0o7777),
+    0n,
+    encodeBytePath(path),
+  );
+  const fd = Number(reply.res);
+  return { fd, slotIncarnation: decodeSlotReply(fd, reply).slotIncarnation };
+}
+
 /** How `DUP2` places a duplicate. */
 export interface Dup2SlotOptions {
   readonly cloexec?: boolean;
@@ -432,7 +468,10 @@ export function decodeSlotReply(
   reply: { readonly errno: number; readonly res: bigint; readonly payload: Uint8Array },
 ): SlotDescription {
   if (reply.errno !== 0) {
-    throw new VfsErrnoError(reply.errno as ErrnoCode, `Slot ${fd} grant request failed`);
+    throw new VfsErrnoError(
+      reply.errno as ErrnoCode,
+      `Slot ${fd} grant request failed (${reply.errno})`,
+    );
   }
   return decodeSlotDescription(fd, reply.payload);
 }

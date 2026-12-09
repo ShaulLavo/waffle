@@ -213,24 +213,29 @@ export function adoptStdio(descriptors: Wasi["descriptors"], discarded: Stream[]
   }
 }
 
-/** Child descriptor numbers the process's bindings reserve before preopens are placed. */
+/**
+ * Child descriptor numbers the process's bindings reserve before preopens are placed. The kernel
+ * reserves the executor's `hostCallFd` for the process's lifetime, so no binding may target it.
+ */
 export function bindingTargets(
-  transport: WorkerProcessTransport | undefined,
-  network?: Preview1NetworkConnection,
+  transport: { readonly bindings: readonly { readonly fd: number }[] } | undefined,
+  network?: Pick<Preview1NetworkConnection, "sockets">,
   hostCallFd?: number,
 ): number[] {
   const fds: number[] = [];
   if (transport)
     for (let index = 0; index < transport.bindings.length; index++)
-      arrayAppend(fds, transport.bindings[index]!.fd);
+      arrayAppend(fds, notHostCallFd(transport.bindings[index]!.fd, hostCallFd, "descriptor"));
   if (!network) return fds;
-  for (let index = 0; index < network.sockets.length; index++) {
-    const fd = network.sockets[index]!.fd;
-    if (fd === hostCallFd)
-      throw new ExecutableFormatError("socket descriptor collides with executor.hostCallFd");
-    arrayAppend(fds, fd);
-  }
+  for (let index = 0; index < network.sockets.length; index++)
+    arrayAppend(fds, notHostCallFd(network.sockets[index]!.fd, hostCallFd, "socket descriptor"));
   return fds;
+}
+
+function notHostCallFd(fd: number, hostCallFd: number | undefined, what: string): number {
+  if (fd === hostCallFd)
+    throw new ExecutableFormatError(`${what} collides with executor.hostCallFd`);
+  return fd;
 }
 
 export function createWorkerTtyDeviceOpener(

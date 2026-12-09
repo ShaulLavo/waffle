@@ -782,6 +782,7 @@ export class KernelProcessTable {
     const childFds = parent.fds.cloneForFork(childPid, {
       lockOwnerPid: childTaskPid,
       keepReservations: true,
+      keepRuntimeBand: true,
     });
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     let child: KernelProcessState;

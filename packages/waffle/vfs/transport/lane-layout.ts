@@ -191,6 +191,10 @@ export const VfsOpcode = {
   // 33-41 (SOCK_*) were retired in favor of browser/net/ (N1).
   // 42 (PTY_IOCTL) was retired in favor of proc/tty/.
   // Phase 3 capability-relative directory preopen syscalls (§11.3)
+  /**
+   * Open `payload` relative to directory slot `arg0` (`-1`: the cwd) with mode `arg1`, at the
+   * lowest free fd at or above `arg2`. A `RUNTIME` open ignores `arg2` and takes a band slot.
+   */
   OPENAT: 43,
   READDIR_FD: 44,
   // Phase 5 WASI & directory-relative fast-path syscalls (§14 Phase 5)

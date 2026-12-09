@@ -1,4 +1,3 @@
-import type { EndpointRegistry } from "../../core/descriptor-adopt.js";
 import { Wasi } from "../../core/wasi.js";
 import { installLibcProfile } from "../../core/wasi/libc-profile.js";
 import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
@@ -22,8 +21,6 @@ export interface KernelLaneOptions {
    * adopts the process's descriptors on first use.
    */
   readonly sibling?: boolean;
-  /** Endpoint streams shared with the process's other lanes in this realm. */
-  readonly endpoints?: EndpointRegistry;
   /** A second module over the same memory, linked against the libc profile's `runtime_fs`. */
   readonly profile?: WebAssembly.Module;
   /** The descriptor number the guest's host calls use, reserved in the kernel. */
@@ -47,7 +44,6 @@ export function createKernelLane(
     fs,
     preopens: options.sibling ? {} : { "/": "/" },
     ...(options.sibling ? { stdio: { 0: null, 1: null, 2: null } } : {}),
-    ...(options.endpoints ? { endpoints: options.endpoints } : {}),
     ...(options.hostCallFd === undefined ? {} : { hostCallFd: options.hostCallFd }),
     namespaces: { env: { memory } },
     stdout() {},

@@ -1317,11 +1317,16 @@ export class ProcessFdTable {
     options?: ProcessFdTableOptions & {
       /** A fork child runs the same image, so it keeps the host-call reservation. */
       readonly keepReservations?: boolean;
+      /**
+       * A Phase 1 fork child runs in the parent's realm, whose runtime keeps using the band slots
+       * it opened, so the child keeps them at the same numbers and incarnations.
+       */
+      readonly keepRuntimeBand?: boolean;
     },
   ): ProcessFdTable {
     const child = this.retainInto(
       childPid,
-      this.listEntries(),
+      options?.keepRuntimeBand ? Array.from(this.heldEntries()) : this.listEntries(),
       undefined,
       {
         lockOwnerPid: options?.lockOwnerPid ?? childPid,
@@ -1401,11 +1406,6 @@ export class ProcessFdTable {
   }
 
   /**
-   * Exact staging: a fresh table holding ONLY the listed VFS and canonical socket descriptors at
-   * their original kernel fd numbers, keeping each entry's own cloexec flag and rights. Every entry
-   * is checked before any OFD is retained.
-   */
-  /**
    * Clone each of `fds` the parent holds, at its own number and of any kind, keeping close-on-exec
    * (a spawn's file actions apply next); an fd the parent does not hold is skipped.
    */
@@ -1426,6 +1426,11 @@ export class ProcessFdTable {
     });
   }
 
+  /**
+   * Exact staging: a fresh table holding ONLY the listed VFS and canonical socket descriptors at
+   * their original kernel fd numbers, keeping each entry's own cloexec flag and rights. Every entry
+   * is checked before any OFD is retained.
+   */
   cloneSelectedExact(
     childPid: number,
     fds: readonly number[],
@@ -1467,7 +1472,7 @@ export class ProcessFdTable {
     const child = new ProcessFdTable(childPid, this.locks, options);
     for (let index = 0; index < entries.length; index++) {
       const fd = targets ? targets[index]! : entries[index]!.fd;
-      if (fd >= child.maxFds) {
+      if (fd >= child.maxFds && !isRuntimeFd(fd)) {
         throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
       }
     }

@@ -345,7 +345,7 @@ export class VfsGuestClient {
       encodeOpenFlags(options) | OpenFlagBit.ROOTED,
       -1n,
       BigInt((options.mode ?? 0o666) & 0o7777),
-      0n,
+      BigInt(options.minFd ?? 0),
       encodeBytePath(path),
     );
     return Number(this.unwrapSimple(res).res);
