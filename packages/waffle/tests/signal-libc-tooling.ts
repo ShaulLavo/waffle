@@ -11,6 +11,7 @@ export interface SignalFixtureBuildContext {
   readonly s1bSignalFixture: string;
   readonly s2aSignalFixture: string;
   readonly s2bSignalFixture: string;
+  readonly s3TimersFixture: string;
   readonly run: (command: string[], env?: NodeJS.ProcessEnv) => Promise<void>;
   readonly capture: (command: string[], cwd?: string, timeoutMs?: number) => Promise<OwnedResult>;
   readonly assertCompleted: (result: OwnedResult) => void;
@@ -114,4 +115,37 @@ export async function buildSignalFixtures(
     "-o",
     join(root, `${ctx.s2bSignalFixture}-native`),
   ]);
+  const s3Source = join(repo, `tests/fixtures/${ctx.s3TimersFixture}.c`);
+  await run(
+    clang.concat(
+      ["-Wall", "-Werror", "-ffunction-sections", "-Wl,--gc-sections"],
+      [s3Source, commandCwdObject, processObject],
+      ["-o", join(root, `${ctx.s3TimersFixture}.wasm`)],
+    ),
+  );
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    s3Source,
+    "-lrt",
+    "-o",
+    join(root, `${ctx.s3TimersFixture}-native`),
+  ]);
+  const sleepOnlySource = join(repo, "tests/fixtures/s3-sleep-only.c");
+  await run(
+    clang.concat(
+      ["-Wall", "-Werror", "-ffunction-sections", "-Wl,--gc-sections"],
+      [sleepOnlySource, processObject],
+      ["-o", join(root, "s3-sleep-waffle.wasm")],
+    ),
+  );
+  await run(
+    clang.concat(
+      ["-Wall", "-Werror", "-ffunction-sections", "-Wl,--gc-sections"],
+      [sleepOnlySource],
+      ["-o", join(root, "s3-sleep-stock.wasm")],
+    ),
+  );
 }

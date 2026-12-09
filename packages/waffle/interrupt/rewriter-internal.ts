@@ -6,7 +6,7 @@ import {
 import { decodeWasmLimits } from "../memory/limits.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 22;
+export const INTERRUPT_REWRITER_REVISION = 23;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,

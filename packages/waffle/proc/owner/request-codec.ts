@@ -1,27 +1,16 @@
 import {
   arrayAppend,
   arrayIsArray,
-  DataViewConstructor,
-  dataViewGetBigUint64,
-  dataViewGetFloat64,
-  dataViewGetUint32,
-  dataViewSetBigUint64,
-  dataViewSetFloat64,
   dataViewSetUint32,
-  decodeUtf8Strict,
-  encodeUtf8Prefix,
   objectDefineProperty,
   objectFreeze,
   objectHasOwn,
   objectKeys,
   reflectGet,
-  stringIsWellFormed,
   typedArrayByteLength,
-  typedArrayByteOffset,
-  typedArraySet,
-  typedArrayBuffer,
-  Uint8ArrayConstructor,
 } from "../intrinsics.ts";
+import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
+import { isInteger, Reader, Writer } from "./wire-io.js";
 import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js";
 import type { OpenOptions } from "../../vfs/types.js";
 import { ProcessErrno, ProcessError, type JobLifetime, type ProcessKind } from "../types.js";
@@ -32,7 +21,12 @@ import {
   type WireResource,
 } from "./attachment.ts";
 import { TtyOwnerRequestKind } from "../tty/endpoint.ts";
-import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
+import {
+  decodeTimerOwnerRequestFrame,
+  isTimerOwnerRequestKind,
+  TimerOwnerRequestKind,
+  type DecodedTimerOwnerRequest,
+} from "./timer-codec.ts";
 
 /**
  * The flat binary form of a spawn request in an image's body region. One module owns both
@@ -120,6 +114,14 @@ export const OwnerRequestKind = objectFreeze({
   DEFAULT_STOP: 22,
   START_STATUS: 23,
   RELEASE_START_STATUS: 24,
+  ITIMER_GET: TimerOwnerRequestKind.ITIMER_GET,
+  ITIMER_SET: TimerOwnerRequestKind.ITIMER_SET,
+  TIMER_CREATE: TimerOwnerRequestKind.TIMER_CREATE,
+  TIMER_SETTIME: TimerOwnerRequestKind.TIMER_SETTIME,
+  TIMER_GETTIME: TimerOwnerRequestKind.TIMER_GETTIME,
+  TIMER_GETOVERRUN: TimerOwnerRequestKind.TIMER_GETOVERRUN,
+  TIMER_DELETE: TimerOwnerRequestKind.TIMER_DELETE,
+  CLAIM_TIMER_SIGNAL: TimerOwnerRequestKind.CLAIM_TIMER_SIGNAL,
 } as const);
 
 /** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
@@ -233,7 +235,8 @@ export type DecodedOwnerRequest =
     }
   | { readonly kind: typeof OwnerRequestKind.DEFAULT_STOP; readonly signal: number }
   | { readonly kind: typeof OwnerRequestKind.START_STATUS; readonly pid: number }
-  | { readonly kind: typeof OwnerRequestKind.RELEASE_START_STATUS; readonly pid: number };
+  | { readonly kind: typeof OwnerRequestKind.RELEASE_START_STATUS; readonly pid: number }
+  | DecodedTimerOwnerRequest;
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
 export const KNOWN_RIGHTS = 0x3_3fff_ffffn;
@@ -334,143 +337,6 @@ const tooBig = () => new ProcessError(ProcessErrno.TOOBIG, "spawn request is too
 const malformed = () => new ProcessError(ProcessErrno.INVAL, "malformed spawn request");
 const unsupported = () =>
   new ProcessError(ProcessErrno.INVAL, "spawn worker data must be plain data");
-
-/** Operators only: `Number.isInteger` is a mutable builtin in the guest realm. */
-function isInteger(value: unknown): value is number {
-  return typeof value === "number" && value % 1 === 0;
-}
-
-class Writer {
-  private bytes = new Uint8ArrayConstructor(1024);
-  private view = new DataViewConstructor(typedArrayBuffer(this.bytes));
-  private length = 0;
-  private reserve(count: number): number {
-    const at = this.length;
-    const needed = at + count;
-    if (needed > OWNER_BODY_MAX_BYTES) throw tooBig();
-    let capacity = typedArrayByteLength(this.bytes);
-    if (needed <= capacity) {
-      this.length = needed;
-      return at;
-    }
-    while (capacity < needed) capacity *= 2;
-    const grown = new Uint8ArrayConstructor(capacity);
-    typedArraySet(grown, new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), 0, at));
-    this.bytes = grown;
-    this.view = new DataViewConstructor(typedArrayBuffer(grown));
-    this.length = needed;
-    return at;
-  }
-  u8(value: number): void {
-    const at = this.reserve(1);
-    this.bytes[at] = value;
-  }
-  /** A value that does not fit is malformed, never wrapped. */
-  u32(value: number): void {
-    if (!isInteger(value) || value < 0 || value > 0xffffffff) throw malformed();
-    const at = this.reserve(4);
-    dataViewSetUint32(this.view, at, value, true);
-  }
-  i32(value: number): void {
-    if (!isInteger(value) || value < -0x80000000 || value > 0x7fffffff) throw malformed();
-    const at = this.reserve(4);
-    dataViewSetUint32(this.view, at, value >>> 0, true);
-  }
-  u64(value: bigint): void {
-    const at = this.reserve(8);
-    dataViewSetBigUint64(this.view, at, value, true);
-  }
-  f64(value: number): void {
-    const at = this.reserve(8);
-    dataViewSetFloat64(this.view, at, value, true);
-  }
-  string(value: string): void {
-    if (typeof value !== "string" || !stringIsWellFormed(value)) throw malformed();
-    // At most three bytes per UTF-16 unit; one byte past the limit proves it oversized.
-    const room = OWNER_BODY_MAX_BYTES - this.length + 1;
-    const encoded = encodeUtf8Prefix(value, value.length * 3 < room ? value.length * 3 : room);
-    const count = typedArrayByteLength(encoded);
-    this.u32(count);
-    const at = this.reserve(count);
-    typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), at, count), encoded);
-  }
-  rawBytes(value: Uint8Array): void {
-    const count = typedArrayByteLength(value);
-    this.u32(count);
-    const at = this.reserve(count);
-    typedArraySet(new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), at, count), value);
-  }
-  finish(): Uint8Array {
-    return new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), 0, this.length);
-  }
-}
-
-class Reader {
-  private readonly view: DataView;
-  private readonly byteOffset: number;
-  private readonly byteLength: number;
-  private at = 0;
-  constructor(
-    private readonly bytes: Uint8Array,
-    length = typedArrayByteLength(bytes),
-  ) {
-    this.byteOffset = typedArrayByteOffset(bytes);
-    if (!isInteger(length) || length < 0 || length > typedArrayByteLength(bytes)) throw malformed();
-    this.byteLength = length;
-    this.view = new DataViewConstructor(typedArrayBuffer(bytes), this.byteOffset, this.byteLength);
-  }
-  private take(count: number): number {
-    const at = this.at;
-    if (count < 0 || at + count > this.byteLength) throw malformed();
-    this.at = at + count;
-    return at;
-  }
-  u8(): number {
-    return this.bytes[this.take(1)]!;
-  }
-  u32(): number {
-    return dataViewGetUint32(this.view, this.take(4), true);
-  }
-  i32(): number {
-    return dataViewGetUint32(this.view, this.take(4), true) | 0;
-  }
-  u64(): bigint {
-    return dataViewGetBigUint64(this.view, this.take(8), true);
-  }
-  f64(): number {
-    return dataViewGetFloat64(this.view, this.take(8), true);
-  }
-  /** A count of items each at least `minimum` bytes long: bounded by the bytes that remain. */
-  count(minimum: number): number {
-    const count = this.u32();
-    if (count * minimum > this.byteLength - this.at) throw malformed();
-    return count;
-  }
-  string(): string {
-    const count = this.u32();
-    const at = this.take(count);
-    try {
-      return decodeUtf8Strict(
-        new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), this.byteOffset + at, count),
-      );
-    } catch {
-      throw malformed();
-    }
-  }
-  rawBytes(): Uint8Array {
-    const count = this.u32();
-    const at = this.take(count);
-    const out = new Uint8ArrayConstructor(count);
-    typedArraySet(
-      out,
-      new Uint8ArrayConstructor(typedArrayBuffer(this.bytes), this.byteOffset + at, count),
-    );
-    return out;
-  }
-  end(): void {
-    if (this.at !== this.byteLength) throw malformed();
-  }
-}
 
 /** Define, never assign: an own `__proto__` key is a valid name. */
 function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -1384,6 +1250,9 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       return { kind: OwnerRequestKind.RELEASE_START_STATUS, pid };
     }
     default:
+      if (isTimerOwnerRequestKind(kind)) {
+        return decodeTimerOwnerRequestFrame(kind, bytes, frameLength);
+      }
       throw malformed();
   }
 }

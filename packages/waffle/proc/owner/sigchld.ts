@@ -8,6 +8,7 @@ import {
 import {
   collectDirectoryProcess,
   confirmDirectoryProcessWithPolicy,
+  directoryLogicalMembers,
   directoryState,
   findDirectoryProcess,
   isCollectedProcess,
@@ -232,6 +233,24 @@ export interface ChildConfirmOutcome {
   readonly job: number;
 }
 
+function hasOtherLiveLogicalMember(
+  directory: SharedArrayBuffer,
+  logicalPid: number,
+  exitingPid: number,
+): boolean {
+  const members = directoryLogicalMembers(directory, logicalPid);
+  for (let i = 0; i < members.length; i++) {
+    const member = members[i]!;
+    if (member.pid === exitingPid) continue;
+    try {
+      if (readOutcome(member.signals.outcome) === null) return true;
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+  }
+  return false;
+}
+
 /**
  * Single serialized ProcessOwner transaction for safe child exit confirmation (S-DESIGN §4.3.2):
  * atomically checks parent's live `SIGCHLD` disposition + `PROCESS_SIGCHLD_FLAGS`, performs
@@ -257,8 +276,15 @@ export function serveChildConfirmed(
   const outcome = readOutcome(state.signals.outcome);
   if (!outcome) return { confirmed: false, autoReaped: false, pid, job: state.job };
 
-  // Exiting process no longer owns pending spawn start receipts for its own children.
+  // Exiting process no longer owns pending spawn start receipts; cancel logical timers only when
+  // no surviving sibling row remains live under the same logical PID.
   clearParentStartReceipts(root, state.pid);
+  if (
+    root.timers &&
+    !hasOtherLiveLogicalMember(root.directory, state.processIdentity.pid, state.pid)
+  ) {
+    root.timers.cancelProcessTimers(state.processIdentity.pid);
+  }
 
   const parentRow = state.parentPid > 0 ? liveDirectoryRow(root, state.parentPid) : undefined;
   let autoReap = false;

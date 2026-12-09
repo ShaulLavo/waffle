@@ -511,6 +511,7 @@ export function reconcileDeadLogicalProcesses(
   for (const logicalPid of Array.from(store.logicalMembers.keys())) {
     if (!liveLogicalPids.has(logicalPid)) store.logicalMembers.delete(logicalPid);
   }
+  root.timers?.reconcileDeadProcesses(liveLogicalPids);
 }
 
 /** Cancel an incomplete catchable stop (e.g. when a group becomes orphaned mid-stop) without `WCONTINUED`. */
@@ -541,6 +542,59 @@ function publishContinueFallback(root: OwnerRoot, members: readonly DirectoryPro
   return false;
 }
 
+const EMPTY_IMAGE_KEYS: ReadonlySet<number> = new Set();
+
+/**
+ * Unconditionally resume a logically stopped process (`SIGCONT` generation side effect):
+ * clears pending stop signals (standard and timer), clears stop state, publishes `CONTINUED`
+ * and parent `CLD_CONTINUED` if previously stopped, wakes directory/parks, and re-drives TTY
+ * waiters — without publishing a plain `SIGNAL_PENDING` `SIGCONT`.
+ */
+function discardLogicalPending(
+  root: OwnerRoot,
+  logicalPid: number,
+  signals: readonly number[],
+  liveRows: readonly DirectoryProcess[],
+): void {
+  if (root.timers) {
+    root.timers.discardPendingSignals(logicalPid, signals, liveRows);
+    return;
+  }
+  for (let i = 0; i < liveRows.length; i++) {
+    for (let s = 0; s < signals.length; s++) safeClearPending(liveRows[i]!, signals[s]!);
+  }
+}
+
+export function resumeLogicalStop(
+  root: OwnerRoot,
+  logicalPid: number,
+  members?: readonly DirectoryProcess[],
+  interruptedImageKeys: ReadonlySet<number> = EMPTY_IMAGE_KEYS,
+): boolean {
+  const liveRows =
+    members && members.length > 0 ? members : directoryLogicalMembers(root.directory, logicalPid);
+  discardLogicalPending(root, logicalPid, STOP_SIGNALS, liveRows);
+  const store = root.jobControl;
+  const existing = store.logicalStops.get(logicalPid);
+  if (existing) {
+    const wasCompleted = existing.state === "stopped";
+    store.logicalStops.delete(logicalPid);
+    store.pendingStops.delete(logicalPid);
+    for (let i = 0; i < liveRows.length; i++) safeWriteJobStop(root, liveRows[i]!, 0);
+    const anchor = findRetainedAnchor(root.directory, logicalPid);
+    safeUpdateAnchorOutcome(anchor, (outcome) => {
+      if (wasCompleted) publishWaitContEvent(outcome);
+      else clearWaitStopEvent(outcome);
+    });
+    if (wasCompleted) {
+      notifyParentChildState(root, anchor, SigchldCode.CLD_CONTINUED, Signal.SIGCONT);
+    }
+  }
+  wakeDirectory(root.directory);
+  root.ttys.onProcessContinued(logicalPid, interruptedImageKeys);
+  return existing !== undefined;
+}
+
 /** Deliver SIGCONT to `logicalPid`: clear pending stops, publish per-row caught SIGCONT BEFORE clearing `jobStop`, then wake & re-drive TTY waiters. */
 function deliverLogicalContinue(
   root: OwnerRoot,
@@ -551,9 +605,7 @@ function deliverLogicalContinue(
   if (!members.some((m) => rowUnexited(m))) {
     return { delivered: false, stopped: false, handled: false, pids };
   }
-  for (let i = 0; i < members.length; i++) {
-    for (let s = 0; s < STOP_SIGNALS.length; s++) safeClearPending(members[i]!, STOP_SIGNALS[s]!);
-  }
+  discardLogicalPending(root, logicalPid, STOP_SIGNALS, members);
   const waiterKeys = new Set<number>(root.ttys.parkedImageKeysForLogical(logicalPid));
   for (const key of root.ttys.takeStoppedTtyWaiters(logicalPid)) waiterKeys.add(key);
 
@@ -573,24 +625,7 @@ function deliverLogicalContinue(
   }
   if (!publishedToWaiter && publishContinueFallback(root, members)) handled = true;
 
-  const store = root.jobControl;
-  const existing = store.logicalStops.get(logicalPid);
-  if (existing) {
-    const wasCompleted = existing.state === "stopped";
-    store.logicalStops.delete(logicalPid);
-    store.pendingStops.delete(logicalPid);
-    for (let i = 0; i < members.length; i++) safeWriteJobStop(root, members[i]!, 0);
-    const anchor = findRetainedAnchor(root.directory, logicalPid);
-    safeUpdateAnchorOutcome(anchor, (outcome) => {
-      if (wasCompleted) publishWaitContEvent(outcome);
-      else clearWaitStopEvent(outcome);
-    });
-    if (wasCompleted) {
-      notifyParentChildState(root, anchor, SigchldCode.CLD_CONTINUED, Signal.SIGCONT);
-    }
-  }
-  wakeDirectory(root.directory);
-  root.ttys.onProcessContinued(logicalPid, interruptedImageKeys);
+  resumeLogicalStop(root, logicalPid, members, interruptedImageKeys);
   return { delivered: true, stopped: false, handled, pids };
 }
 
@@ -609,7 +644,8 @@ export function deliverLogicalJobControlSignal(
   if (signal === Signal.SIGCONT) return deliverLogicalContinue(root, logicalPid, liveRows);
 
   const pids = liveRows.map((m) => m.pid);
-  for (let i = 0; i < liveRows.length; i++) safeClearPending(liveRows[i]!, Signal.SIGCONT);
+  if (root.timers) root.timers.discardPendingSignals(logicalPid, [Signal.SIGCONT], liveRows);
+  else for (let i = 0; i < liveRows.length; i++) safeClearPending(liveRows[i]!, Signal.SIGCONT);
   if (signal === Signal.SIGSTOP) {
     const stopped = requestLogicalStop(root, logicalPid, Signal.SIGSTOP, liveRows);
     return { delivered: stopped, stopped, handled: false, pids };
@@ -706,13 +742,23 @@ export function serveGuestSignalDisposition(
     }
   }
   if (triggeredFatal) {
+    image.root.timers?.onDispositionChanged(logicalPid, sig, baseMode, "fatal");
     const fatalPids = Array.from(
       new Set(preSwept.concat(claimFatalForLogical(image.root, selfRow, allRows, sig))),
     );
     wakeDirectory(image.root.directory);
     return { result: 0, fatalPids, fatalSignal: sig };
   }
+  image.root.timers?.onDispositionChanged(
+    logicalPid,
+    sig,
+    baseMode,
+    triggeredStop ? "stop" : "none",
+  );
   if (triggeredStop) {
+    if (image.root.timers) {
+      image.root.timers.discardPendingSignals(logicalPid, [Signal.SIGCONT], allRows);
+    }
     const sid = controlLoad(selfRow.membership, 1);
     const pgid = controlLoad(selfRow.membership, 0);
     if (sig === Signal.SIGSTOP || !isOrphanedProcessGroupLive(image.root.directory, sid, pgid)) {
@@ -754,7 +800,11 @@ export function serveGuestDefaultStop(
     throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
   const logicalPid = selfRow.processIdentity.pid;
   const allRows = directoryLogicalMembers(image.root.directory, logicalPid);
-  for (let i = 0; i < allRows.length; i++) safeClearPending(allRows[i]!, Signal.SIGCONT);
+  if (image.root.timers) {
+    image.root.timers.discardPendingSignals(logicalPid, [Signal.SIGCONT], allRows);
+  } else {
+    for (let i = 0; i < allRows.length; i++) safeClearPending(allRows[i]!, Signal.SIGCONT);
+  }
   const sid = controlLoad(selfRow.membership, 1);
   const pgid = controlLoad(selfRow.membership, 0);
   if (sig === Signal.SIGSTOP || !isOrphanedProcessGroupLive(image.root.directory, sid, pgid)) {
@@ -799,6 +849,7 @@ export function serveGuestSignalMask(
   }
   const change = changeSignalMask(selfRow.signals.signalState, how, set, selfRow.signals.interrupt);
   const logicalPid = selfRow.processIdentity.pid;
+  image.root.timers?.onMaskChanged(logicalPid, change);
   if (change.fatal) {
     const allRows = directoryLogicalMembers(image.root.directory, logicalPid);
     const fatalPids = Array.from(
@@ -808,13 +859,17 @@ export function serveGuestSignalMask(
     return { result: 0, previous: change.previous, fatalPids, fatalSignal: change.fatal };
   }
   if (change.stop) {
+    const allRows = directoryLogicalMembers(image.root.directory, logicalPid);
+    if (image.root.timers) {
+      image.root.timers.discardPendingSignals(logicalPid, [Signal.SIGCONT], allRows);
+    }
     const sid = controlLoad(selfRow.membership, 1);
     const pgid = controlLoad(selfRow.membership, 0);
     if (
       change.stop === Signal.SIGSTOP ||
       !isOrphanedProcessGroupLive(image.root.directory, sid, pgid)
     ) {
-      requestLogicalStop(image.root, logicalPid, change.stop);
+      requestLogicalStop(image.root, logicalPid, change.stop, allRows);
     }
   }
   return {
@@ -841,7 +896,7 @@ function claimSiblingFatal(
   }
 }
 
-function claimFatalForLogical(
+export function claimFatalForLogical(
   root: OwnerRoot,
   selfRow: DirectoryProcess,
   allRows: readonly DirectoryProcess[],

@@ -168,6 +168,14 @@ export const RUNTIME_PROC_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature>
   ["signal_pending", fn([I32])],
   ["claim_signal", fn([I32])],
   ["sigsuspend", fn([I32, I32])],
+  ["itimer_get", fn([I32, I32])],
+  ["itimer_set", fn([I32, I32, I32])],
+  ["timer_create", fn([I32, I32, I32, I32, I32, I32])],
+  ["timer_settime", fn([I32, I32, I32, I32])],
+  ["timer_gettime", fn([I32, I32])],
+  ["timer_getoverrun", fn([I32])],
+  ["timer_delete", fn([I32])],
+  ["clock_nanosleep", fn([I32, I32, I32, I32])],
 ]);
 
 /** Kernel socket imports supplied by `browser/worker/socket-abi.ts` via `process-bindings.ts`. */

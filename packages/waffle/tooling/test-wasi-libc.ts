@@ -305,6 +305,7 @@ const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`;
 const s1bSignalFixture = "s1b-signal-dispatch";
 const s2aSignalFixture = "s2a-sigchld-waitid";
 const s2bSignalFixture = "s2b-sigpipe";
+const s3TimersFixture = "s3-timers-sleep";
 
 const preopenVariants = [
   ["patched", false],
@@ -502,6 +503,7 @@ async function buildFixtures(): Promise<void> {
           s1bSignalFixture,
           s2aSignalFixture,
           s2bSignalFixture,
+          s3TimersFixture,
           run,
           capture,
           assertCompleted,
@@ -1119,6 +1121,7 @@ async function runNativeComparedOracles(): Promise<void> {
     s1bSignalFixture,
     s2aSignalFixture,
     s2bSignalFixture,
+    s3TimersFixture,
   ]);
   for (const name of compared) {
     const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8");
@@ -1136,6 +1139,7 @@ async function runLibcFixtureBrowserRunner(): Promise<void> {
     s1bSignalFixture,
     s2aSignalFixture,
     s2bSignalFixture,
+    s3TimersFixture,
   ]);
   await run(
     ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
@@ -1438,6 +1442,10 @@ async function runSetupPhase(): Promise<void> {
         wasmPath: join(fixtures, `${s2bSignalFixture}.wasm`),
       },
       {
+        routeId: "waffle-s3-timers-sleep",
+        wasmPath: join(fixtures, `${s3TimersFixture}.wasm`),
+      },
+      {
         routeId: "waffle-libc-sockets-stock-control",
         wasmPath: join(fixtures, "libc-sockets-stock.wasm"),
       },
@@ -1509,9 +1517,9 @@ async function runMain(): Promise<void> {
     sjljLegacyArtifact,
   ].concat(
     forkCachedArtifacts,
-    [`${s2bSignalFixture}-native`],
+    [`${s2bSignalFixture}-native`, "s3-sleep-waffle.wasm", "s3-sleep-stock.wasm"],
     (nativeComparedFixtures as readonly string[])
-      .concat([sjljFixture, s1bSignalFixture, s2aSignalFixture])
+      .concat([sjljFixture, s1bSignalFixture, s2aSignalFixture, s3TimersFixture])
       .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
   );
   try {

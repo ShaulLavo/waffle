@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `shutdown`
@@ -1041,7 +1041,10 @@ kill).
 `val_lo`, `val_hi`, `overrun`) before consuming any signal, checks job-stop and fatal outcomes,
 claims the lowest deliverable handled signal (returning `0` if none is deliverable or a Phase 1
 fork landing is pending), writes the coherent metadata record, and returns the claimed signal
-number.
+number. Standard deliveries write `code = SI_USER` (`0`) or `CLD_*` (`SIGCHLD` child metadata).
+POSIX timer notifications write `code = SI_TIMER` (`-2`), `pid = timer_id`, `status = 0`,
+`val_lo`/`val_hi` from `sigev_value` (or `timer_id` when created with `WAFFLE_TIMER_DEFAULT_SIVAL`),
+and `overrun` (clamped at `DELAYTIMER_MAX`, or `0` for an orphaned pre-rearm delivery).
 
 `runtime_proc.sigsuspend(mask_ptr: u32, mask_len: u32) -> i32` implements `pause()` when
 `mask_len === 0` and `sigsuspend()` when `mask_len === 8` (rejecting other lengths with
@@ -1103,6 +1106,55 @@ transition below is one compare-and-swap of one cell:
   itself.
 
 A spawned child inherits its parent's mask, with default dispositions and nothing pending.
+
+### Process timers and interruptible sleep
+
+Process timers are serialized on ProcessOwner per logical process, using JS timeout handles
+bounded to `0x7fffffff` ms per leg (chunking longer deadlines without 32-bit overflow) and
+guarded by `armGen`/`execGen` tokens. On `exec`, all POSIX timers created by `timer_create` are
+deleted and their pending timer bits cleared before signal reset; an armed `ITIMER_REAL`
+survives `exec` with its absolute deadline and interval intact (delivering `SIGALRM` immediately
+after signal reset if overdue). Process exit, fatal signal termination, root release, and owner
+stop cancel every active timer handle.
+
+- `runtime_proc.itimer_get(which: i32, out_ptr: u32) -> i32` and
+  `runtime_proc.itimer_set(which: i32, new_ptr: u32, old_ptr: u32) -> i32`: read or arm/disarm
+  `ITIMER_REAL` (`0`), writing/reading a 32-byte little-endian `waffle_raw_itimerval`
+  (`interval_sec: i64`, `interval_usec: i64`, `value_sec: i64`, `value_usec: i64`). `ITIMER_VIRTUAL`
+  (`1`) and `ITIMER_PROF` (`2`) return `-ENOTSUP`; other values return `-EINVAL`. `ITIMER_REAL`
+  expiry delivers ordinary `SIGALRM`. In Phase 1 fork child mode, `itimer_get` and disarming
+  `itimer_set` report zero without touching parent timers; arming returns `-ENOSYS`.
+- `runtime_proc.timer_create(clockid: i32, notify: i32, signo: i32, sival_lo: u32, sival_hi: u32, out_id_ptr: u32) -> i32`:
+  creates a per-process POSIX timer (up to 64 active per logical process; `-EAGAIN` when full) on
+  `CLOCK_REALTIME` (`0`) or `CLOCK_MONOTONIC` (`1`), writing a positive `i32` timer ID to
+  `out_id_ptr`. `notify` accepts `SIGEV_SIGNAL` (`0`) and `SIGEV_NONE` (`1`) optionally ORed with
+  `WAFFLE_TIMER_DEFAULT_SIVAL` (`0x100`, setting `sival = timer_id` when `sigevent == NULL`);
+  `SIGEV_THREAD` (`2`) and `SIGEV_THREAD_ID` (`4`) return `-ENOTSUP`; other modes return `-EINVAL`.
+  In Phase 1 fork child mode, returns `-ENOSYS`.
+- `runtime_proc.timer_settime(timer_id: i32, flags: i32, new_ptr: u32, old_ptr: u32) -> i32` and
+  `runtime_proc.timer_gettime(timer_id: i32, out_ptr: u32) -> i32`: arm, disarm, or query a
+  POSIX timer using a 32-byte `waffle_raw_itimerspec` (`interval_sec: i64`, `interval_nsec: i32`,
+  4-byte pad, `value_sec: i64`, `value_nsec: i32`, 4-byte pad). Only `TIMER_ABSTIME` (`1`) is
+  valid in `flags`. Relative arming uses ProcessOwner's clock; `TIMER_ABSTIME` on `CLOCK_MONOTONIC`
+  aligns the guest Worker's monotonic origin against ProcessOwner. Each timer queues at most one
+  pending `SI_TIMER` notification; additional expirations before claim accumulate in the overrun
+  counter (clamped to `DELAYTIMER_MAX`), while ignored or default-ignore dispositions reject
+  notification without altering `overrunLast`. Timer-generated `SIGCONT` always resumes a stopped
+  process immediately at expiration even when `SIGCONT` is blocked, ignored, or default. Rearming
+  or disarming marks an already-queued notification orphaned (delivered with `overrun == 0`);
+  `runtime_proc.timer_delete(timer_id: i32) -> i32` cancels the timer and removes any queued
+  notification. `runtime_proc.timer_getoverrun(timer_id: i32) -> i32` returns the overrun count
+  committed by the most recent delivered `SI_TIMER` for that timer. All four return `-EINVAL` in
+  Phase 1 fork child mode or for unknown timer IDs.
+- `runtime_proc.clock_nanosleep(clockid: i32, flags: i32, req_ptr: u32, rem_ptr: u32) -> i32`:
+  interruptible POSIX sleep (`RestartClass.RESTARTBLOCK`, never auto-restarted by `SA_RESTART`)
+  taking a 16-byte `waffle_raw_timespec` (`sec: i64`, `nsec: i32`, 4-byte pad). Supports
+  `CLOCK_REALTIME` (`0`) and `CLOCK_MONOTONIC` (`1`), returning `-ENOTSUP` for CPU-time clocks
+  (`2`, `3`) and `-EINVAL` for invalid clocks, flags other than `TIMER_ABSTIME` (`1`), or
+  out-of-range timespecs. Relative sleeps hold one `CLOCK_MONOTONIC` deadline across spurious
+  wakes and `SIGSTOP`/`SIGCONT` stops. When interrupted by a signal, relative sleeps snapshot the
+  remaining time strictly before dispatching user handlers and write it to `rem_ptr` (if non-null)
+  before returning `-EINTR`; `TIMER_ABSTIME` ignores `rem_ptr`.
 Its cells are initialized once, when it is published; adoption by the supervisor takes them
 as they are, so a signal sent to the child after publication stays pending.
 

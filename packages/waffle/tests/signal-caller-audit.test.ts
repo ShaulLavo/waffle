@@ -60,6 +60,18 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     category: "owner-worker",
   },
   {
+    file: "proc/owner/timers.ts",
+    callee: "publishSignal",
+    enclosure: "deliverStandardAlrm",
+    category: "owner-worker",
+  },
+  {
+    file: "proc/owner/timers.ts",
+    callee: "publishSignal",
+    enclosure: "rebindRealTimerOnExec",
+    category: "owner-worker",
+  },
+  {
     file: "proc/directory.ts",
     callee: "requestSignal",
     enclosure: "signalDirectoryMember",

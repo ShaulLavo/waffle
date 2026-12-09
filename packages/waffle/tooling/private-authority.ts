@@ -68,8 +68,12 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker spawn request validation helpers; guests never import it.",
   "proc/owner/host-tty.ts":
     "Process-owner Worker host-held PTY master bridge; guests never import it.",
+  "proc/owner/guest-tty.ts":
+    "Process-owner Worker guest TTY dispatch helpers; guests never import it.",
   "proc/owner/sigchld.ts":
     "Process-owner Worker SIGCHLD, zero-window auto-reap, and startup receipt owner; guests never import it.",
+  "proc/owner/timers.ts":
+    "Process-owner Worker ITIMER_REAL and POSIX timer store; guests never import it.",
   "proc/owner/exact-stage.ts":
     "Process-owner Worker exact-table spawn staging; guests never import it.",
   "proc/owner/fork.ts":
@@ -216,6 +220,8 @@ export const enforcedModules = [
   "proc/abi/poll.ts",
   "proc/abi/signal-dispatcher.ts",
   "proc/abi/signal-handlers.ts",
+  "proc/abi/timers.ts",
+  "proc/abi/tty.ts",
   "proc/abi/waitid.ts",
   "proc/owner/spawn-action-parse.ts",
   "proc/supervisor/access.ts",
@@ -247,6 +253,9 @@ export const enforcedModules = [
   "proc/client-fork.ts",
   "proc/owner/client-lane.ts",
   "proc/owner/request-codec.ts",
+  "proc/owner/timer-codec.ts",
+  "proc/owner/wire-io.ts",
+  "proc/owner/worker-transport.ts",
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",
   "proc/owner/exact-bindings.ts",

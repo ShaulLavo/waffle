@@ -287,6 +287,14 @@ describe("owner request codec", () => {
       "DEFAULT_STOP",
       "START_STATUS",
       "RELEASE_START_STATUS",
+      "ITIMER_GET",
+      "ITIMER_SET",
+      "TIMER_CREATE",
+      "TIMER_SETTIME",
+      "TIMER_GETTIME",
+      "TIMER_GETOVERRUN",
+      "TIMER_DELETE",
+      "CLAIM_TIMER_SIGNAL",
     ]);
 
     const spawnBytes = encodeOwnerRequest(body());

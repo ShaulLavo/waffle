@@ -24,6 +24,7 @@ import {
   blockedPendingSignals,
   changeSignalMask,
   checkedSignalNumber,
+  clearTimerPendingBit,
   defaultSignalTerminates,
   isJobControlSignal,
   isLocalSignalScopeFor,
@@ -35,11 +36,11 @@ import {
   SignalMaskHow,
   signalPending,
   stopsByDefault,
-  takeSignal,
   takeSignalWithInfo,
   type SignalTransport,
   type SignalView,
 } from "../signals.js";
+import { SI_TIMER, type ClaimedTimerSignal } from "../owner/timer-codec.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 
 export { RuntimeSignalMode };
@@ -166,6 +167,7 @@ interface ManagedSignalService {
   defaultSignal(pid: number, signal: number): void;
   signalDisposition?(pid: number, signal: number, mode: number): void;
   signalMask?(pid: number, how: number, set?: bigint): bigint;
+  claimTimerSignal?(pid: number, signo: number): ClaimedTimerSignal | null;
 }
 
 export interface ManagedSignalBackendOptions {
@@ -205,9 +207,17 @@ function applyManagedMaskSet(
     !host.inChildMode() &&
     set !== undefined &&
     host.service.signalMask &&
-    (baseHow === SignalMaskHow.SETMASK || (set & JOB_CONTROL_SIGNALS_MASK) !== 0n)
+    (baseHow === SignalMaskHow.SETMASK ||
+      baseHow === SignalMaskHow.UNBLOCK ||
+      (set & JOB_CONTROL_SIGNALS_MASK) !== 0n)
   ) {
-    const previous = host.service.signalMask(host.pid, baseHow, set);
+    let previous: bigint;
+    try {
+      previous = host.service.signalMask(host.pid, baseHow, set);
+    } catch (error) {
+      host.checkFatal();
+      throw error;
+    }
     if (oldPtr !== 0) dataViewSetBigUint64(host.view(oldPtr, SIGSET_BYTES), 0, previous, true);
     host.afterJobControlAction();
     return { result: 0, previous };
@@ -277,7 +287,12 @@ export function createManagedSignalBackend(
       return 0;
     }
     if (host.service.signalDisposition) {
-      host.service.signalDisposition(host.pid, signal, baseMode);
+      try {
+        host.service.signalDisposition(host.pid, signal, baseMode);
+      } catch (error) {
+        host.checkFatal();
+        throw error;
+      }
       host.afterJobControlAction();
       return 0;
     }
@@ -296,15 +311,55 @@ export function createManagedSignalBackend(
     return 0;
   };
 
+  const claimNextSignal = ():
+    | {
+        readonly signal: number;
+        readonly source: "standard";
+        readonly sigchldInfoWord: bigint;
+      }
+    | {
+        readonly signal: number;
+        readonly source: "timer";
+        readonly timer: ClaimedTimerSignal;
+      }
+    | null => {
+    for (let attempts = 0; attempts < 64; attempts++) {
+      const claimed = takeSignalWithInfo(
+        host.signalView.signals.signalState,
+        host.signalView.signals.interrupt,
+        host.signalView.signals.sigchldInfo,
+      );
+      host.checkFatal();
+      if (claimed.signal === 0) return null;
+      if (claimed.source === "standard") {
+        return {
+          signal: claimed.signal,
+          source: "standard",
+          sigchldInfoWord: claimed.sigchldInfoWord,
+        };
+      }
+      const timer = host.inChildMode()
+        ? null
+        : (host.service.claimTimerSignal?.(host.pid, claimed.signal) ?? null);
+      host.checkFatal();
+      if (timer) return { signal: claimed.signal, source: "timer", timer };
+      if (!host.service.claimTimerSignal || host.inChildMode()) {
+        clearTimerPendingBit(
+          host.signalView.signals.signalState,
+          claimed.signal,
+          host.signalView.signals.interrupt,
+        );
+      }
+    }
+    return null;
+  };
+
   const interrupted = (): number => {
     host.parkIfStopped?.();
     host.checkFatal();
-    const signal = takeSignal(
-      host.signalView.signals.signalState,
-      host.signalView.signals.interrupt,
-    );
+    const claimed = claimNextSignal();
     host.checkFatal();
-    return signal;
+    return claimed ? claimed.signal : 0;
   };
 
   const signal = (sig: number, mode: number): number =>
@@ -343,7 +398,12 @@ export function createManagedSignalBackend(
         return 0;
       }
       if (!host.inChildMode() && host.service.signalDisposition) {
-        host.service.signalDisposition(host.pid, sig, parsed.baseMode | parsed.chldFlags);
+        try {
+          host.service.signalDisposition(host.pid, sig, parsed.baseMode | parsed.chldFlags);
+        } catch (error) {
+          host.checkFatal();
+          throw error;
+        }
         host.afterJobControlAction();
         return 0;
       }
@@ -393,13 +453,20 @@ export function createManagedSignalBackend(
       host.parkIfStopped?.();
       host.checkFatal();
       if (host.hasPendingLanding()) return 0;
-      const claimed = takeSignalWithInfo(
-        host.signalView.signals.signalState,
-        host.signalView.signals.interrupt,
-        host.signalView.signals.sigchldInfo,
-      );
-      host.checkFatal();
-      if (claimed.signal === 0) return 0;
+      const claimed = claimNextSignal();
+      if (!claimed) return 0;
+      if (claimed.source === "timer") {
+        writeRawSiginfo(
+          host.view(infoPtr, RAW_SIGINFO_BYTES),
+          SI_TIMER,
+          claimed.timer.timerId,
+          0,
+          claimed.timer.sivalLo,
+          claimed.timer.sivalHi,
+          claimed.timer.overrun,
+        );
+        return claimed.signal;
+      }
       if (claimed.signal === Signal.SIGCHLD) {
         const info = unpackSigchldInfo(claimed.sigchldInfoWord);
         writeRawSiginfo(host.view(infoPtr, RAW_SIGINFO_BYTES), info.code, info.pid, info.status);

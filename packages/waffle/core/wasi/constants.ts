@@ -77,8 +77,8 @@ export type TtyDeviceOpener = (device: TtyDeviceIdentity, flags: number) => Stre
 // wasi-libc's isatty(): character device without seek/tell rights.
 export const RIGHTS_TTY = RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL);
 
-const CLOCK_REALTIME = 0;
-const CLOCK_MONOTONIC = 1;
+export const CLOCK_REALTIME = 0;
+export const CLOCK_MONOTONIC = 1;
 export type SupportedClock = typeof CLOCK_REALTIME | typeof CLOCK_MONOTONIC;
 export function isSupportedClock(id: number): id is SupportedClock {
   return id === CLOCK_REALTIME || id === CLOCK_MONOTONIC;
@@ -211,6 +211,11 @@ export function nowNs(clock: SupportedClock): bigint {
     return BigInt(Math.floor(ms)) * 1_000_000n + BigInt(Math.round((ms % 1) * 1e6));
   }
   return BigInt(Math.round(perfNow() * 1e6));
+}
+
+/** Nanosecond epoch of this realm's `CLOCK_MONOTONIC` zero point (`performance.timeOrigin`). */
+export function monotonicOriginNs(): bigint {
+  return BigInt(Math.floor(timeOrigin)) * 1_000_000n + BigInt(Math.round((timeOrigin % 1) * 1e6));
 }
 
 function resolveRequestedTime(

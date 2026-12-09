@@ -1,0 +1,5 @@
+itimer: a0=0 armed=1 a1_pos=1 a2=0 periodic_ge2=1
+posix: default_ok=1 none_armed=1 none_disarmed=1 abstime_ok=1
+coexist: user=1 timer_a_ge1=1 timer_b=1 a_overrun_ge1=1 b_overrun=0
+sleep: ns_eintr=1 rem_pre=1 abs_eintr=1 abs_rem_kept=1 sleep_rem=1 usleep_ok=1
+exec: itimer_survived=1 sigalrm_fired=1 posix_wiped=1

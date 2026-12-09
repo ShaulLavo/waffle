@@ -235,6 +235,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Compiled C S2b pipe and AF_UNIX socket SIGPIPE parity fixture linked with waffle-command-cwd.o, waffle-process.o, waffle-fork.o, and waffle-sockets.o.",
   },
   {
+    id: "waffle-s3-timers-sleep",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["s3-timers-sleep"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/s3-timers-sleep.c"],
+    note: "Compiled C S3 ITIMER_REAL, POSIX timer_*, SI_TIMER coexistence/overruns, interruptible clock_nanosleep/nanosleep/sleep/usleep, and execv timer semantics parity fixture linked with waffle-command-cwd.o and waffle-process.o.",
+  },
+  {
     id: "tar-libarchive-c",
     packageName: "tar",
     producer: "c-command",
