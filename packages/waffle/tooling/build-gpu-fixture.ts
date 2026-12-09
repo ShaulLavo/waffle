@@ -37,7 +37,8 @@ const flags = [
   "-Wl,--export-memory",
   "-Wl,--strip-debug",
 ];
-const inputs = [
+/** Every file the fixture build reads or imports; a stale compiled fixture must fail on any of them. */
+export const GPU_FIXTURE_INPUTS = [
   "tooling/build-gpu-fixture.ts",
   "scripts/owned-command.ts",
   "tests/fixtures/gpu/triangle.c",
@@ -59,6 +60,7 @@ const inputs = [
   "tooling/gpu-stream.ts",
   "tooling/gpu-stream-layout.ts",
   "tooling/gpu-stream-model.ts",
+  "browser/gpu/wire-names.ts",
 ];
 const digest = (bytes: Uint8Array | string): string =>
   createHash("sha256").update(bytes).digest("hex");
@@ -69,7 +71,10 @@ function contract(root: string) {
     target,
     sdkVersion: "34.0",
     flags,
-    inputs: inputs.map((path) => ({ path, sha256: digest(readFileSync(join(root, path))) })),
+    inputs: GPU_FIXTURE_INPUTS.map((path) => ({
+      path,
+      sha256: digest(readFileSync(join(root, path))),
+    })),
   };
 }
 

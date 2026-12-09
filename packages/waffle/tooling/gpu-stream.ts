@@ -537,7 +537,6 @@ export function compileSchema(yaml: unknown, input: unknown): WireTables {
   if (JSON.stringify(selected.root) !== JSON.stringify(tables.root))
     throw new Error("Changed reserved instance root");
   const structs = named(source.structs);
-  structs.set("write_range", { members: [field("offset", "uint64"), field("data", "bytes")] });
   structs.set("surface_source_waffle", {
     name: "surface_source_waffle",
     members: [field("surface_id", GpuWireType.uint32)],

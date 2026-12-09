@@ -27,8 +27,6 @@ export type Result =
 type LoweringKind = typeof GpuLoweringKind;
 
 export type Lowering =
-  | { kind: "async"; member: "mapAsync" | "getCompilationInfo" | "onSubmittedWorkDone" }
-  | { kind: "descriptor-method"; member: string; descriptor: string }
   | { kind: LoweringKind["label"]; target: GpuLabelTarget }
   | { kind: LoweringKind["method"]; member: string }
   | { kind: LoweringKind["query"]; adapter: GpuQueryAdapter }
