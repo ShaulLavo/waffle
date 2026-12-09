@@ -294,6 +294,24 @@ export function openAccessFlags(access: OpenOptions["access"]): number {
   return OpenFlagBit.READ;
 }
 
+/** The bits of an open request that name its access and creation behavior, from named fields only. */
+export function openOptionFlags(
+  options: Pick<
+    OpenOptions,
+    "access" | "create" | "exclusive" | "truncate" | "append" | "noFollow" | "sync" | "directory"
+  >,
+): number {
+  let flags = openAccessFlags(options.access);
+  if (options.create) flags |= OpenFlagBit.CREATE;
+  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE;
+  if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
+  if (options.append) flags |= OpenFlagBit.APPEND;
+  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
+  if (options.sync) flags |= OpenFlagBit.SYNC;
+  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
+  return flags;
+}
+
 export const FcntlFdCmd = {
   F_DUPFD: 0,
   F_GETFD: 1,

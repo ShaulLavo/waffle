@@ -9,12 +9,12 @@ import type {
 } from "../kernel/process-table.js";
 import type { OpenOptions } from "../types.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
-import { encodeOpenFlags } from "./guest-client-encoding.js";
 import {
   AuthorityOpcode,
   LANE_PAYLOAD_BYTES,
   MAX_SPAWN_FDS,
   OpenFlagBit,
+  openOptionFlags,
   SpawnFdsFlagBit,
   StageContextFlagBit,
 } from "./lane-layout.js";
@@ -111,6 +111,13 @@ export interface AuthorityFrameResult {
   readonly res: bigint;
   /** Number of reply bytes written into the lane payload buffer. */
   readonly replyBytes: number;
+}
+
+function encodeOpenFlags(options: OpenOptions, cloexec: boolean, nonBlock: boolean): number {
+  let flags = openOptionFlags(options);
+  if (cloexec) flags |= OpenFlagBit.CLOEXEC;
+  if (nonBlock) flags |= OpenFlagBit.NONBLOCK;
+  return flags;
 }
 
 function decodeOpenFlags(
@@ -305,9 +312,7 @@ function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
     case "open": {
       cursor.writeU8(StageActionTag.OPEN);
       cursor.writeI32(action.targetFd);
-      cursor.writeU32(
-        encodeOpenFlags({ ...action.options, cloexec: action.cloexec, nonBlock: action.nonBlock }),
-      );
+      cursor.writeU32(encodeOpenFlags(action.options, action.cloexec, action.nonBlock));
       cursor.writeU32(action.options.mode ?? 0o666);
       const hasRights = action.rights !== undefined;
       cursor.writeU8(hasRights ? 1 : 0);

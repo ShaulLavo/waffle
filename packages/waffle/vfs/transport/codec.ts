@@ -1,5 +1,6 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { DirectoryEntry, EntryVersion, NodeKind, PathStat } from "../types.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export interface GuestWatchEvent {
   readonly type: "change" | "rename";
@@ -27,12 +28,12 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
 const NODE_KINDS: readonly NodeKind[] = [
-  "file",
-  "directory",
-  "symlink",
-  "device",
-  "fifo",
-  "socket",
+  NodeKinds.FILE,
+  NodeKinds.DIRECTORY,
+  NodeKinds.SYMLINK,
+  NodeKinds.DEVICE,
+  NodeKinds.FIFO,
+  NodeKinds.SOCKET,
 ];
 
 function encodeKind(kind: NodeKind): number {
@@ -41,7 +42,7 @@ function encodeKind(kind: NodeKind): number {
 }
 
 function decodeKind(code: number): NodeKind {
-  return NODE_KINDS[code] ?? "file";
+  return NODE_KINDS[code] ?? NodeKinds.FILE;
 }
 
 function writeString(dst: Uint8Array, view: DataView, offset: number, str: string): number {

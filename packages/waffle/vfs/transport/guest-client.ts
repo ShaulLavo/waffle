@@ -73,6 +73,7 @@ import {
   LaneState,
   MAX_FUSED_READ_BYTES,
   OpenFlagBit,
+  openAccessFlags,
   RenameFlagBit,
   StatFlagBit,
   VfsOpcode,
@@ -774,20 +775,27 @@ export class VfsGuestClient {
   async openAt(
     dirFd: number,
     relPath: BytePath,
-    options: Pick<
-      GuestOpenOptions,
-      | "access"
-      | "create"
-      | "truncate"
-      | "append"
-      | "noFollow"
-      | "directory"
-      | "cloexec"
-      | "nonBlock"
-      | "mode"
-    >,
+    options: {
+      readonly access: "read" | "write" | "readwrite";
+      readonly create?: boolean;
+      readonly truncate?: boolean;
+      readonly append?: boolean;
+      readonly noFollow?: boolean;
+      readonly directory?: boolean;
+      readonly cloexec?: boolean;
+      readonly nonBlock?: boolean;
+      /** Mode for a created file, before the process umask. */
+      readonly mode?: number;
+    },
   ): Promise<number> {
-    const flags = encodeOpenFlags(options);
+    let flags = openAccessFlags(options.access);
+    if (options.create) flags |= OpenFlagBit.CREATE;
+    if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
+    if (options.append) flags |= OpenFlagBit.APPEND;
+    if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
+    if (options.directory) flags |= OpenFlagBit.DIRECTORY;
+    if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
+    if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
     const res = this.unwrapSimple(
       await this.runSimpleAsync(
         VfsOpcode.OPENAT,

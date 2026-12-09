@@ -1,13 +1,13 @@
 import { atomicsLoad, Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js";
-import type { CallerContext, OpenOptions, PathStat } from "../types.js";
+import type { CallerContext, PathStat } from "../types.js";
 import { decodePathStat } from "./codec.js";
 import {
   FcntlLockCmd,
   NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
-  openAccessFlags,
+  openOptionFlags,
   ReplyFlagBit,
   WORD_NAMESPACE_EPOCH,
 } from "./lane-layout.js";
@@ -63,7 +63,7 @@ export function encodeDupFlags(options?: GuestDupOptions): number {
 }
 
 export interface GuestOpenOptions {
-  readonly access: OpenOptions["access"];
+  readonly access: "read" | "write" | "readwrite";
   readonly create?: boolean;
   readonly exclusive?: boolean;
   readonly truncate?: boolean;
@@ -95,14 +95,7 @@ export interface FcntlGetLockOptions {
 }
 
 export function encodeOpenFlags(options: GuestOpenOptions): number {
-  let flags = openAccessFlags(options.access);
-  if (options.create) flags |= OpenFlagBit.CREATE;
-  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE;
-  if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
-  if (options.append) flags |= OpenFlagBit.APPEND;
-  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
-  if (options.sync) flags |= OpenFlagBit.SYNC;
-  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
+  let flags = openOptionFlags(options);
   if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
   if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
   if (options.noctty) flags |= OpenFlagBit.NOCTTY;
