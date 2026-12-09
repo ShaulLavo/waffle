@@ -144,7 +144,8 @@ with_r2_key() (
   id="$(secret-tool lookup service cloudflare-r2-waffle-packages key access-key-id)" || exit
   secret="$(secret-tool lookup service cloudflare-r2-waffle-packages key secret-access-key)" || exit
   test -n "$id" && test -n "$secret" || exit 1
-  account="$(env -u CLOUDFLARE_API_TOKEN cf accounts list -q | python3 -I -c 'import json, sys; t = sys.stdin.read(); a = json.loads(t[t.index("["):]); assert len(a) == 1; print(a[0]["id"])')" || exit
+  accounts="$(env -u CLOUDFLARE_API_TOKEN cf accounts list -q)" || exit
+  account="$(printf '%s' "$accounts" | python3 -I -c 'import json, sys; t = sys.stdin.read(); a = json.loads(t[t.index("["):]); assert len(a) == 1; print(a[0]["id"])')" || exit
   R2_ACCOUNT_ID="$account" R2_ACCESS_KEY_ID="$id" R2_SECRET_ACCESS_KEY="$secret" "$@"
 )
 
