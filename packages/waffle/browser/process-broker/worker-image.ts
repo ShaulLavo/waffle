@@ -393,8 +393,9 @@ export class WorkerImage {
   /** Calls the Worker's terminate() once; every caller awaits that one result. */
   private endWorker(worker: Worker): Promise<void> {
     return (this.#ended ??= new Promise<void>((resolve) => {
-      this.#stopped = worker.terminate();
-      resolve(this.#stopped as Promise<void> | undefined);
+      const stopped = worker.terminate();
+      this.#stopped = stopped;
+      resolve(stopped);
     }));
   }
 
