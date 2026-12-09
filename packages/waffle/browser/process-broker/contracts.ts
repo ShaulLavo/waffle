@@ -23,7 +23,7 @@ import type { WorkerSource } from "../worker/source.js";
 import type { SignalDelegation } from "../../programs/index.js";
 import type { ThreadLaunchOptions } from "../../thread/runtime-protocol.js";
 import type { GraphicsGrant } from "../display/protocol.js";
-import type { NetConnect } from "../net/outbound.js";
+import type { NetworkEgress } from "../net/outbound.js";
 import type { KernelSocketRouter } from "../net/socket-router.js";
 import type { OperationBinding } from "../operations/protocol.js";
 import type { Preview1Network } from "../preview1-network-types.js";
@@ -258,8 +258,12 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
   threaded?: ThreadLaunchOptions;
   /** Ownership moves to the broker, including all failed launch and termination paths. */
   network?: Preview1Network;
-  /** Optional Page-only outbound TCP connector policy (never serialized to guest Workers). */
-  networkConnect?: NetConnect;
+  /**
+   * Outbound authority for this process from this launch on. Waffle copies it on the page and
+   * never sends it to a Worker. Omitted, an exec keeps the process's record and a spawned or
+   * forked child inherits its parent's.
+   */
+  networkEgress?: NetworkEgress;
   graphics?: GraphicsGrant;
   request: Omit<
     T,

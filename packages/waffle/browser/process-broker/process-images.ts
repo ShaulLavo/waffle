@@ -17,6 +17,7 @@ import {
   type ProcessGuestPlan,
   type ProcessPlan,
 } from "../../memory/reservations.js";
+import { ProcessEgress } from "./network-egress.js";
 import { SocketLaneManager } from "./socket-lanes.js";
 import {
   allocateImageControlBuffers,
@@ -142,6 +143,7 @@ export class ProcessImages {
 
   readonly socketLanes: SocketLaneManager;
   readonly threadParks: ThreadParkManager;
+  readonly egress: ProcessEgress;
 
   constructor(
     private readonly options: Pick<
@@ -173,6 +175,7 @@ export class ProcessImages {
     const isPrivate = () => options.processesPrivate?.() ?? true;
     this.#lifetimes = new HeldLifetimes(options.reservations, isPrivate);
     this.threadParks = new ThreadParkManager(options.reservations, isPrivate);
+    this.egress = new ProcessEgress(options.table);
     this.socketLanes = new SocketLaneManager({
       reservations: options.reservations,
       activateSocketRouter: options.activateSocketRouter,
@@ -674,6 +677,7 @@ export class ProcessImages {
     };
     try {
       checkGuestImage(this.options.table, context.pid, context.generation);
+      this.egress.bind(context.pid, options.networkEgress);
       if (options.memoryGroup)
         requireGroupPlan(
           options.request.module,
@@ -972,7 +976,7 @@ export class ProcessImages {
       child.failed,
       filesystem,
       child.ownerImage,
-      options.networkConnect,
+      this.egress.of(context.pid),
       threadPark,
     );
     return { terminate: () => this.stopWorker(child) };

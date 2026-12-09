@@ -2206,8 +2206,8 @@ return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLO
 
 ## Kernel POSIX sockets (`runtime_net`)
 
-Guests that import `runtime_net`, receive launch network connectors, or inherit a kernel socket
-descriptor receive a per-worker 68 KiB shared lane (`NET_LANE_BYTES`) routed to the Page-owned
+Guests that import `runtime_net` or inherit a kernel socket descriptor receive a per-worker 68 KiB
+shared lane (`NET_LANE_BYTES`) routed to the Page-owned
 `KernelSocketRouter`. All 15 imports return a positive WASI errno (`0` = `SUCCESS`), validate guest
 memory spans before side effects (`EFAULT`, `21`), reacquire guest `Memory` after blocking calls,
 and check process liveness before returning:
@@ -2295,6 +2295,22 @@ non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. Non
 or socket writes through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and
 `runtime_net.send` without `MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are
 discarded on non-main threads and host diagnostic writes).
+
+### Outbound egress
+
+Each process holds one page-owned `NetworkEgress` record (`{ connect?, datagram?, resolve? }`).
+A worker launch that passes `WorkerLaunchOptions.networkEgress` sets it for that process from that
+launch on; Waffle copies the record once and never sends it to a Worker. A launch without one keeps
+the process's record across `exec`, and a spawned or `fork()`ed child takes the record of its
+nearest launched ancestor, whether or not that ancestor has a socket lane; if that ancestor was
+reaped before the child's launch, the process root's record stands in. A `fork()` child in child
+mode connects with its parent's record. The record does not decide whether a process gets a lane.
+
+A non-loopback TCP `connect` calls the caller's `connect` and keeps that connection for its
+lifetime: a connected descriptor inherited by another process, or kept after its parent exits,
+still reaches the same peer. An unconnected socket carries no authority; its `connect` uses the
+calling process's record and returns `ENETUNREACH` when that record has no `connect`. Waffle does
+not read `datagram` or `resolve` yet.
 
 ## Fork (Phase 1)
 

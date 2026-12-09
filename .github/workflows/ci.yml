@@ -771,6 +771,7 @@ jobs:
               - "packages/waffle/tests/fork-libc-tooling.ts"
               - "packages/waffle/tests/fork-libc-browser-runner.ts"
               - "packages/waffle/tests/sockets-libc.test.ts"
+              - "packages/waffle/tests/network-egress-libc.test.ts"
               - "packages/waffle/tests/isolated-page-runner.ts"
               - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"

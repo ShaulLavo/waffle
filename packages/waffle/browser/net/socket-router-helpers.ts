@@ -25,7 +25,7 @@ import {
   type KernelSocketEndpoint,
   type KernelSocketTable,
 } from "./endpoints.js";
-import type { NetConnect } from "./outbound.js";
+import type { NetworkEgress } from "./outbound.js";
 import {
   NET_LANE_PAYLOAD_BYTES,
   NET_RECV_CONTINUE_BLOCK,
@@ -131,7 +131,8 @@ export interface AttachSocketLaneOptions {
   /** Per-Worker 4-byte park word SAB (defaults to `NET_WORD_PARK` inside `lane` when omitted). */
   readonly park?: SharedArrayBuffer;
   readonly imageKey?: number;
-  readonly connect?: NetConnect;
+  /** The attaching process's outbound authority; fork resume keeps it for the child. */
+  readonly egress?: NetworkEgress;
 }
 
 export interface AttachedSocketLaneHandle {
