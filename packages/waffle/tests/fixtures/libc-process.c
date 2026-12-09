@@ -733,8 +733,8 @@ int main(int argc, char **argv) {
   self_path = argv[0];
 #else
   self_path = "/proc/self/exe";
-  signal(SIGPIPE, SIG_IGN);
 #endif
+  signal(SIGPIPE, SIG_IGN);
   if (argc > 1)
     return role_main(argc, argv);
   case_pipe_eof();

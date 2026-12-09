@@ -170,7 +170,7 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
   {
     file: "browser/worker/process-bindings.ts",
     callee: "requestSignal",
-    enclosure: "prepareKernelSockets",
+    enclosure: "createRaiseSigpipe",
     category: "self-delivery-or-fallback",
   },
 ];

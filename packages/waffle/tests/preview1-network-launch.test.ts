@@ -37,8 +37,19 @@ function launchReservations(bounded: boolean) {
 }
 
 const startError = { post: "EIO", link: "EIO", "host-call": "ENOEXEC", budget: "ENOMEM" };
+type LaunchCase = false | "post" | "link" | "host-call" | "budget" | "shutdown-epipe";
 
-for (const failure of [false, "post", "link", "host-call", "budget"] as const)
+function launchModuleName(caseName: LaunchCase): string {
+  if (caseName === "link") return "preview1-socket-unknown.wat";
+  if (caseName === "shutdown-epipe") return "preview1-socket-epipe.wat";
+  return "preview1-socket.wat";
+}
+
+function isStartupFailure(caseName: LaunchCase): caseName is keyof typeof startError {
+  return caseName !== false && caseName !== "shutdown-epipe";
+}
+
+for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "budget"] as const)
   test(`broker-owned generic launch transfers only cloneable socket data, startup failure=${failure}`, async () => {
     const workers: NodeWorker[] = [];
     const lanes: ReturnType<typeof connectTestVfsIdentity>[] = [];
@@ -72,9 +83,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
     const identities = new ProcessIdentityAllocator();
     const table = new ProcessTable(identities);
     const registry = new ExecutableRegistry();
-    const module = await socketModule(
-      failure === "link" ? "preview1-socket-unknown.wat" : "preview1-socket.wat",
-    );
+    const module = await socketModule(launchModuleName(failure));
     registry.register("socket", { module, adapter: "preview1" });
     class EmbeddingWorker {
       onmessage: ((event: { data: RuntimeWorkerMessage }) => void) | null = null;
@@ -198,10 +207,9 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       await broker.admitted(pid);
       await service.start(pid);
       const result = await service.waitForExit(root.pid, pid);
+      const failed = isStartupFailure(failure);
       expect(result).toMatchObject(
-        failure
-          ? { kind: "start-failed", error: startError[failure] }
-          : { kind: "exited", code: 0 },
+        failed ? { kind: "start-failed", error: startError[failure] } : { kind: "exited", code: 0 },
       );
       if (failure === "budget") {
         expect(requests).toEqual([]);
@@ -212,8 +220,9 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       }
       expect(releases).toBe(1);
       if (failure === "host-call") expect(connects).toBe(0);
-      if (!failure) expect(Buffer.concat(output).toString()).toBe("waffle echo\n");
-      if (!failure) expect(diagnostics).toEqual([]);
+      if (failure === false) expect(Buffer.concat(output).toString()).toBe("waffle echo\n");
+      if (failure === "shutdown-epipe") expect(Buffer.concat(output).toString()).toBe("epipe-ok\n");
+      if (!failed) expect(diagnostics).toEqual([]);
     } finally {
       await broker.dispose();
       await Promise.all(workers.map((worker) => worker.terminate()));

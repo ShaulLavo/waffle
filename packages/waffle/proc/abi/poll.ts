@@ -1,5 +1,7 @@
 import {
   arrayAppend,
+  dataViewGetBigUint64,
+  dataViewGetUint32,
   isSharedArrayBuffer,
   SetConstructor,
   setAdd,
@@ -8,8 +10,16 @@ import {
   typedArrayByteOffset,
   typedArrayLength,
 } from "../intrinsics.ts";
-import { type Descriptor, type DescriptorTable, type Stream } from "../../core/descriptors.js";
+import {
+  type Descriptor,
+  type DescriptorTable,
+  type Readiness,
+  type Stream,
+} from "../../core/descriptors.js";
+import { EFAULT, ENOSYS } from "../../core/control/errno.js";
+import { RestartClass, type RestartClassValue } from "../../core/control/signal-restart.js";
 import type { FileSystem } from "../../core/filesystem.js";
+import { ProcessErrno } from "../types.js";
 import type { ProcessService } from "../abi.js";
 
 export const PollKind = {
@@ -37,6 +47,137 @@ function isDirectoryPollKind(kind: number): boolean {
 }
 
 export type PollSubscription = { readonly kind: number; readonly id: number };
+export type Subscription = { kind: number; id: number; userdata: bigint };
+export type PollWatch = { readonly seen: Set<Stream>; readonly unregister: (() => void)[] };
+
+export const READ_READY: Readiness = { readable: true, writable: false, hangup: false };
+export const RW_READY: Readiness = { readable: true, writable: true, hangup: false };
+export const NOT_READY: Readiness = { readable: false, writable: false, hangup: false };
+
+export interface PollCapabilities {
+  readonly futexReady: boolean;
+  readonly childStopped: boolean;
+  readonly childContinued: boolean;
+}
+
+export function validPollKind(kind: number, capabilities: PollCapabilities): boolean {
+  if (
+    !Number.isInteger(kind) ||
+    kind < PollKind.FD_READ ||
+    kind > PollKind.CHILD_CONTINUE ||
+    kind === PollKind.RETIRED_EXEC_ACCESS
+  )
+    return false;
+  if (kind === PollKind.FUTEX) return capabilities.futexReady;
+  if (kind === PollKind.CHILD_STOP) return capabilities.childStopped;
+  if (kind === PollKind.CHILD_CONTINUE) return capabilities.childContinued;
+  return true;
+}
+
+function childModePollRejection(kind: number): number | undefined {
+  if (
+    kind === PollKind.CHILD_EXIT ||
+    kind === PollKind.JOB_EMPTY ||
+    kind === PollKind.CHILD_START ||
+    kind === PollKind.CHILD_STOP ||
+    kind === PollKind.CHILD_CONTINUE
+  )
+    return -ProcessErrno.CHILD;
+  if (kind === PollKind.FS_COMPLETION || kind === PollKind.FUTEX) return -ENOSYS;
+  return undefined;
+}
+
+export function parsePollSubscriptions(
+  memoryByteLength: number,
+  view: (ptr: number, length: number) => DataView,
+  ptr: number,
+  count: number,
+  childMode: boolean,
+  capabilities: PollCapabilities,
+): Subscription[] | number {
+  if (count > Math.floor(memoryByteLength / 16)) return -EFAULT;
+  const input = view(ptr, count * 16);
+  const subscriptions: Subscription[] = [];
+  for (let index = 0; index < count; index++) {
+    const at = index * 16;
+    const sub: Subscription = {
+      kind: dataViewGetUint32(input, at, true),
+      id: dataViewGetUint32(input, at + 4, true),
+      userdata: dataViewGetBigUint64(input, at + 8, true),
+    };
+    if (childMode) {
+      const rejected = childModePollRejection(sub.kind);
+      if (rejected !== undefined) return rejected;
+    }
+    if (!validPollKind(sub.kind, capabilities)) return -ProcessErrno.INVAL;
+    subscriptions.push(sub);
+  }
+  return subscriptions;
+}
+
+/** Blocking child-wait polls (`waitpid`) use `SYS` (`SA_RESTART`), whereas generic poll is `NOHAND`. */
+export function pollRestartClass(
+  subscriptions: readonly Subscription[],
+  timeout: number,
+): RestartClassValue {
+  if (timeout !== -1 || subscriptions.length === 0) return RestartClass.NOHAND;
+  for (let i = 0; i < subscriptions.length; i++) {
+    const kind = subscriptions[i]!.kind;
+    if (
+      kind !== PollKind.CHILD_EXIT &&
+      kind !== PollKind.CHILD_STOP &&
+      kind !== PollKind.CHILD_CONTINUE
+    ) {
+      return RestartClass.NOHAND;
+    }
+  }
+  return RestartClass.SYS;
+}
+
+export interface PollScanCallbacks {
+  checkFatal(): void;
+  readiness(sub: Subscription, timeout: number): Readiness | null;
+  pollFilesystemWait(sub: Subscription): "pending" | "file" | "none";
+}
+
+export function scanPollSubscriptions(
+  subscriptions: readonly Subscription[],
+  timeout: number,
+  hasFsSignal: boolean,
+  callbacks: PollScanCallbacks,
+): {
+  ready: { sub: Subscription; flags: number }[];
+  waitOnFs: boolean;
+  sawFile: boolean;
+  allFs: boolean;
+} {
+  const ready: { sub: Subscription; flags: number }[] = [];
+  let waitOnFs = false;
+  let sawFile = false;
+  let allFs = subscriptions.length > 0;
+  for (const sub of subscriptions) {
+    callbacks.checkFatal();
+    const state = callbacks.readiness(sub, timeout);
+    callbacks.checkFatal();
+    if (
+      state &&
+      ((sub.kind === PollKind.FD_WRITE ? state.writable : state.readable) ||
+        state.hangup ||
+        state.error)
+    ) {
+      ready.push({ sub, flags: state.hangup ? 1 : 0 });
+      continue;
+    }
+    if (!hasFsSignal) continue;
+    const fsWait = callbacks.pollFilesystemWait(sub);
+    if (fsWait === "none") allFs = false;
+    else if (fsWait === "pending") {
+      waitOnFs = true;
+      sawFile = true;
+    } else sawFile = true;
+  }
+  return { ready, waitOnFs, sawFile, allFs };
+}
 
 export interface PollWakeRegistration {
   readonly wake: Int32Array | undefined;

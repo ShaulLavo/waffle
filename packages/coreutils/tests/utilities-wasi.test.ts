@@ -116,11 +116,16 @@ function expectFail(result: Execution, code: number, label: string) {
 }
 
 function expectBrokenPipe(result: Execution, label: string) {
-  assert.equal(result.exit.kind, "exited", `${label}: ${JSON.stringify(result.exit)}`);
+  assert.equal(result.exit.kind, "signaled", `${label}: ${JSON.stringify(result.exit)}`);
   assert.equal(
     result.exit.code,
+    13,
+    `${label}: expected SIGPIPE (13), got ${result.exit.code} stderr=${JSON.stringify(decoder.decode(result.stderr))}`,
+  );
+  assert.equal(
+    result.exit.status,
     141,
-    `${label}: expected 141, got ${result.exit.code} stderr=${JSON.stringify(decoder.decode(result.stderr))}`,
+    `${label}: expected status 141, got ${result.exit.status} stderr=${JSON.stringify(decoder.decode(result.stderr))}`,
   );
   assert.equal(
     result.stderr.length,
@@ -935,7 +940,13 @@ async function testBrokenStdoutPipe(session: FamilyAcceptanceSession) {
     const missingThenPresent = await execUtility(session, ["cat", "/does-not-exist", "/cat-b"], {
       stdout: brokenOut,
     });
-    expectFail(missingThenPresent, 141, "cat /does-not-exist /cat-b EPIPE 141");
+    assert.equal(
+      missingThenPresent.exit.kind,
+      "signaled",
+      `cat /does-not-exist /cat-b EPIPE 141: ${JSON.stringify(missingThenPresent.exit)}`,
+    );
+    assert.equal(missingThenPresent.exit.code, 13);
+    assert.equal(missingThenPresent.exit.status, 141);
     assert.equal(missingThenPresent.stdout.length, 0);
     const missingThenPresentErr = decoder.decode(missingThenPresent.stderr);
     assert.match(missingThenPresentErr, /cat: \/does-not-exist:/);

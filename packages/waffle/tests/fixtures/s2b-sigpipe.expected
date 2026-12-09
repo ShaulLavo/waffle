@@ -1,0 +1,17 @@
+fork-pipe-write: signaled=1 term=13
+fork-pipe-writev: signaled=1 term=13
+fork-sock-write: signaled=1 term=13
+fork-sock-writev: signaled=1 term=13
+fork-sock-send: signaled=1 term=13
+fork-sock-stack-sendmsg: signaled=1 term=13
+fork-sock-heap-sendmsg: signaled=1 term=13
+spawn-pipe-write: signaled=1 term=13
+pipe-ign: ok
+pipe-handled: ok
+pipe-blocked: ok
+pipe-partial: ok
+sock-nosignal-dfl: ok
+sock-ign: ok
+sock-handled: ok
+sock-blocked: ok
+done usr1=0

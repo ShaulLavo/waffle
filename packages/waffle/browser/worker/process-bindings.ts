@@ -258,6 +258,45 @@ export function installProcessImports(
     };
   }
 }
+export interface RaiseSigpipeOptions {
+  readonly isThreadMember: boolean;
+  readonly isDiagnosticWrite?: () => boolean;
+  readonly signalView: SignalView | undefined;
+  readonly defaultSignal: (signal: number) => void;
+  readonly checkFatal: () => void;
+  readonly signalDispatcher?: SignalDispatcher;
+}
+
+/**
+ * Canonical `SIGPIPE` publisher shared by `Wasi.fd_write`/`sock_send`, `ProcessABI.write`, and
+ * `KernelSocketClient.send`. Discards on non-main threads and host diagnostic writes, latches
+ * Phase 1 fork child landing without host handler dispatch, unwinds on default fatal action, and
+ * dispatches synchronously when handled and unblocked.
+ */
+export function createRaiseSigpipe(options: RaiseSigpipeOptions): () => void {
+  return () => {
+    if (options.isThreadMember || options.isDiagnosticWrite?.()) return;
+    const view = options.signalView;
+    if (!view) {
+      options.defaultSignal(Signal.SIGPIPE);
+      return;
+    }
+    const localChild = view.onTerminalSignal !== undefined;
+    const result = requestSignal(view.signals, Signal.SIGPIPE, localChild);
+    if (localChild && result.action === "default") {
+      view.onTerminalSignal!(Signal.SIGPIPE);
+      return;
+    }
+    if (result.action === "default" || result.action === "settled") {
+      options.checkFatal();
+      return;
+    }
+    if (result.action === "handled") {
+      options.signalDispatcher?.dispatchPendingSignals();
+    }
+  };
+}
+
 export async function prepareKernelSockets(options: {
   readonly socketLane: SocketLaneConnection | undefined;
   readonly netImports: Record<string, (...args: number[]) => number>;
@@ -272,9 +311,7 @@ export async function prepareKernelSockets(options: {
   readonly park?: Int32Array;
   readonly guardImport?: () => void;
   readonly interruptPending: (() => boolean) | undefined;
-  readonly isThreadMember: boolean;
-  readonly signalView: SignalView | undefined;
-  readonly defaultSignal: (signal: number) => void;
+  readonly raiseSigpipe: () => void;
   readonly signalDispatcher?: SignalDispatcher;
 }) {
   if (!options.socketLane) return undefined;
@@ -300,19 +337,7 @@ export async function prepareKernelSockets(options: {
     ...(options.guardImport ? { guardImport: options.guardImport } : {}),
     ...(options.signalDispatcher ? { signalDispatcher: options.signalDispatcher } : {}),
     interruptPending: options.interruptPending ?? (() => false),
-    raiseSigpipe: () => {
-      if (options.isThreadMember) return;
-      const view = options.signalView;
-      if (!view) {
-        options.defaultSignal(Signal.SIGPIPE);
-        return;
-      }
-      const localChild = view.onTerminalSignal !== undefined;
-      const result = requestSignal(view.signals, Signal.SIGPIPE, localChild);
-      if (localChild && result.action === "default") {
-        view.onTerminalSignal!(Signal.SIGPIPE);
-      }
-    },
+    raiseSigpipe: options.raiseSigpipe,
   });
 }
 
@@ -470,6 +495,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
   readonly netImports: Record<string, (...args: number[]) => number>;
   readonly processImports: Record<string, (...args: number[]) => number | void>;
   readonly signalDispatcher?: SignalDispatcher;
+  readonly raiseSigpipe?: () => void;
 }): Wasi {
   const { req, checkActive } = options;
   return new Wasi({
@@ -501,6 +527,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     interrupt: options.interrupt,
     interruptPending: workerSignalProbe(options.signalView, options.executor),
     ...(options.signalDispatcher ? { signalDispatcher: options.signalDispatcher } : {}),
+    ...(options.raiseSigpipe ? { raiseSigpipe: options.raiseSigpipe } : {}),
     wait: (word, expected, ms) => {
       checkActive();
       controlWait(word, 0, expected, ms);

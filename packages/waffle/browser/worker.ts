@@ -14,7 +14,6 @@ import {
 } from "../proc/observation.js";
 import type { GraphicsConnection } from "./display/protocol.js";
 import {
-  allocateHostProgramMemory,
   allocateSharedControl,
   createSharedControlAllocator,
   installSharedControlAllocator,
@@ -27,6 +26,7 @@ import {
   bindingTargets,
   captureNetworkPort,
   captureOperations,
+  createRaiseSigpipe,
   createWorkerTtyDeviceOpener,
   createWorkerWasi,
   detachTerminalListeners,
@@ -61,11 +61,7 @@ import {
   type RuntimeHostIdentity,
   type RuntimeProcessIdentity,
 } from "./process-context.js";
-import {
-  EIO as WASI_EIO,
-  ENOENT as WASI_ENOENT,
-  ENOTCAPABLE as WASI_ENOTCAPABLE,
-} from "../core/control/errno.js";
+import { hostProgramContext, type HostProgramContext } from "./worker/host-program.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced } from "../proc/exec.js";
 import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js";
@@ -171,13 +167,6 @@ import {
   typedArrayLength,
   reflectApply,
   SetConstructor,
-  DataViewConstructor,
-  Uint8ArrayConstructor,
-  dataViewGetUint32,
-  dataViewSetUint32,
-  typedArraySet,
-  typedArraySubarray,
-  wasmMemoryBuffer,
   isInstance,
 } from "../proc/intrinsics.ts";
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
@@ -408,26 +397,6 @@ export interface WorkerExecutor<R extends RuntimeWorkerRequest = RuntimeWorkerRe
   run(context: WorkerExecutionContext<R>, exited: number | null): number | Promise<number>;
 }
 
-/** A Waffle-authored program that runs in the process worker in place of request.module: the
- * same admission, pid, descriptors, filesystem identity, signals and exit path, with no guest
- * instance. Its I/O goes through preview1 fd_write on a private two-page memory. */
-interface HostProgramContext<
-  R extends RuntimeWorkerRequest = RuntimeWorkerRequest,
-> extends WorkerBindingsContext<R> {
-  /** The process's working directory at admission. */
-  readonly cwd: string;
-  /** Writes every byte with preview1 fd semantics, blocking on pipe backpressure. Returns
-   * bytes.length or a negative WASI errno; EPIPE is the caller's to turn into SIGPIPE. */
-  write(fd: number, bytes: Uint8Array): number;
-  /** Resolves a path against cwd and the root preopen, following symlinks, and retains the
-   * node. The caller releases handle through fs.release. Returns a negative WASI errno. */
-  open(path: string): HostOpenFile | number;
-}
-interface HostOpenFile {
-  readonly handle: number;
-  readonly kind: "file" | "directory";
-  readonly size: number;
-}
 type GuestOnlyHooks = Exclude<keyof WorkerExecutor, "kind" | "setup" | "run">;
 export type HostProgramExecutor<R extends RuntimeWorkerRequest = RuntimeWorkerRequest> = {
   readonly kind: "host";
@@ -1348,6 +1317,14 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const hostCallFd = executor.hostCallFd;
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd);
     const netImports: Record<string, (...args: number[]) => number> = {};
+    const raiseSigpipe = createRaiseSigpipe({
+      isThreadMember,
+      isDiagnosticWrite: () => diagnosticWrite,
+      signalView,
+      defaultSignal,
+      checkFatal,
+      signalDispatcher,
+    });
     wasi = createWorkerWasi({
       req,
       env,
@@ -1376,6 +1353,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       netImports,
       processImports,
       signalDispatcher,
+      raiseSigpipe,
     });
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
@@ -1391,9 +1369,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       park: threadPark,
       guardImport: () => forkController?.assertNotLanding(),
       interruptPending: workerInterrupted,
-      isThreadMember,
-      signalView,
-      defaultSignal,
+      raiseSigpipe,
       signalDispatcher,
     });
     const bindMemory = (memory: WebAssembly.Memory) => {
@@ -1486,6 +1462,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         parkIfStopped: parkWhileJobStopped,
         threadMember: isThreadMember,
         signalDispatcher,
+        raiseSigpipe,
         checkActive,
         createPipe: () => runtimeProcess!.createPipe(),
         wait,
@@ -1543,62 +1520,4 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       detachTerminalListeners(removeListener, host, onError, onRejection);
     }
   }
-}
-
-// Iovec and nwritten in the first page, payload in the second.
-const HOST_PAYLOAD = 65536;
-
-/** Binds the private memory and commits process entry; the caller runs the program next. */
-function hostProgramContext<R extends RuntimeWorkerRequest>(
-  context: WorkerBindingsContext<R>,
-  bindMemory: (memory: WebAssembly.Memory) => void,
-  enter: () => void,
-): HostProgramContext<R> {
-  const { wasi, fs, checkActive } = context;
-  const cwd = context.request.runtimeProcess?.cwd ?? "/";
-  const memory = allocateHostProgramMemory(context.request.controlGrant);
-  bindMemory(memory);
-  enter();
-  const buffer = wasmMemoryBuffer(memory);
-  const view = new DataViewConstructor(buffer);
-  const payload = new Uint8ArrayConstructor(buffer, HOST_PAYLOAD, HOST_PAYLOAD);
-  const write = (fd: number, bytes: Uint8Array): number => {
-    const length = typedArrayLength(bytes);
-    for (let offset = 0; offset < length;) {
-      checkActive();
-      const count = Math.min(HOST_PAYLOAD, length - offset);
-      typedArraySet(payload, typedArraySubarray(bytes, offset, offset + count));
-      dataViewSetUint32(view, 0, HOST_PAYLOAD, true);
-      dataViewSetUint32(view, 4, count, true);
-      const errno = wasi.fdWrite(fd, 0, 1, 8);
-      if (errno !== 0) return -errno;
-      const written = dataViewGetUint32(view, 8, true);
-      if (written === 0) return -WASI_EIO;
-      offset += written;
-    }
-    return length;
-  };
-  const open = (path: string): HostOpenFile | number => {
-    checkActive();
-    const root = wasi.descriptors.rootPreopen();
-    if (root?.resource.kind !== "directory") return -WASI_ENOTCAPABLE;
-    const absolute = path.startsWith("/") ? path : `${cwd}/${path}`;
-    const relative = absolute.replace(/^\/+/, "") || ".";
-    const resolved = fs.resolve(root.resource.handle, relative, true);
-    if (typeof resolved === "number") return -resolved;
-    if (resolved.node === undefined) return -WASI_ENOENT;
-    const handle = resolved.node;
-    fs.retain(handle);
-    try {
-      const stat = fs.stat(handle);
-      if (stat.kind === "file" || stat.kind === "directory")
-        return { handle, kind: stat.kind, size: stat.size };
-    } catch (error) {
-      fs.release(handle);
-      throw error;
-    }
-    fs.release(handle);
-    return -WASI_ENOTCAPABLE;
-  };
-  return { ...context, cwd, write, open };
 }

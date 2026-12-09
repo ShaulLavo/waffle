@@ -482,9 +482,10 @@ Original Waffle adapters in this crate and family are `crates/utilities/src/stdi
 `scripts/build-utilities.ts`, `scripts/utilities-source.test.ts`, and `tests/utilities-wasi.test.ts`.
 `stdio.rs` records initial `fd_fdstat_get(0)` and `fd_fdstat_get(1)` before file opens, exports
 `waffle_fd_is_dir` via `fd_fdstat_get`, and wraps `__wasi_fd_write` so nonempty writes to an
-initially closed fd 1 fail with `EBADF` without touching a reused descriptor while nonempty writes
-to a broken stdout pipe (`EPIPE`) exit silently with status `141`. Working directory setup comes
-from Waffle's shared `waffle-command-cwd.o` startup object, with no local cwd hook. Each binary
+initially closed fd 1 fail with `EBADF` without touching a reused descriptor. Broken stdout pipes
+are handled by Waffle's kernel `SIGPIPE` delivery rather than a local `stdio.rs` shim. Working
+directory setup comes from Waffle's shared `waffle-command-cwd.o` startup object, with no local cwd
+hook. Each binary
 embeds only its own English catalog and the two common `uucore` catalogs through
 `tools/program-locales`.
 

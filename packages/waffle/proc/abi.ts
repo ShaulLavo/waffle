@@ -8,7 +8,6 @@ import {
   isSharedArrayBuffer,
   DataViewConstructor,
   Uint8ArrayConstructor,
-  dataViewGetBigUint64,
   dataViewGetUint32,
   dataViewSetBigUint64,
   dataViewSetInt32,
@@ -26,19 +25,29 @@ import {
   setAdd,
 } from "./intrinsics.ts";
 import {
+  NOT_READY,
+  parsePollSubscriptions,
   PollKind,
+  pollRestartClass,
+  READ_READY,
   registerPollWakes,
   releasePollWakes,
+  RW_READY,
   sameWord,
+  scanPollSubscriptions,
   selectPollWake,
   sharedPollSource,
+  validPollKind,
   validWakeWord,
+  type PollCapabilities,
   type PollSubscription,
   type PollWakeContext,
   type PollWakeRegistration,
+  type PollWatch,
+  type Subscription,
 } from "./abi/poll.js";
 export type { PollSubscription, PollWakeRegistration };
-import { EINTR } from "../core/control/errno.js";
+import { EINTR, EPIPE } from "../core/control/errno.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js";
 import { type ControlCells, controlLoad, controlWait } from "./control.js";
@@ -80,7 +89,6 @@ import {
   RestartClass,
   RestartError,
   runInterruptibleImport,
-  type RestartClassValue,
 } from "../core/control/signal-restart.js";
 import { signalPending, type SignalTransport, type SignalView } from "./signals.js";
 import {
@@ -244,6 +252,8 @@ export interface ProcessABIOptions {
   threadMember?: boolean;
   /** Per-image signal dispatcher for interruptible blocking imports and synchronous dispatch. */
   signalDispatcher?: SignalDispatcher;
+  /** Canonical `SIGPIPE` publisher invoked on broken pipe/socket writes returning `-EPIPE`. */
+  raiseSigpipe?(): void;
   /** Optional worker liveness check wrapped around canonical signal handlers. */
   checkActive?(): void;
 }
@@ -274,7 +284,6 @@ const FAULT = 21,
 // A leading BOM is a filename character, not a byte-order marker to strip.
 const pathDecode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const clock = performance.now.bind(performance);
-type Subscription = { kind: number; id: number; userdata: bigint };
 
 /** Guest adapter for the runtime_proc WASM namespace. Only poll, blocking wait_job, and
  * bounded regular-file RPCs on direct-disabled backends wait. FileSystem supplies immediate
@@ -1101,7 +1110,17 @@ export class ProcessABI {
     if (typedArrayLength(bytes) === 0) return 0;
     if (resource.kind === "file") return this.fileIO(write, resource, bytes);
     const stream: NonblockingStream = resource;
-    if (write && stream.tryWrite) return stream.tryWrite([bytes]);
+    if (write && stream.tryWrite) {
+      const result = stream.tryWrite([bytes]);
+      if (
+        result === -EPIPE &&
+        !stream.suppressSigpipe &&
+        (stream.kind === "pipe" || stream.kind === "socket")
+      ) {
+        this.options.raiseSigpipe?.();
+      }
+      return result;
+    }
     if (!write && stream.tryRead) return stream.tryRead([bytes]);
     // readiness describes availability, not whether read/write may enter a blocking callback.
     // A terminal backed only by preview1 stdin must opt into the immediate I/O contract.
@@ -1278,18 +1297,15 @@ export class ProcessABI {
   private pending(): boolean {
     return signalPending(this.signalView.signals);
   }
+  private pollCapabilities(): PollCapabilities {
+    return {
+      futexReady: Boolean(this.options.futexReady),
+      childStopped: Boolean(this.options.service.childStopped),
+      childContinued: Boolean(this.options.service.childContinued),
+    };
+  }
   private validPollKind(kind: number): boolean {
-    if (
-      !Number.isInteger(kind) ||
-      kind < PollKind.FD_READ ||
-      kind > PollKind.CHILD_CONTINUE ||
-      kind === PollKind.RETIRED_EXEC_ACCESS
-    )
-      return false;
-    if (kind === PollKind.FUTEX) return Boolean(this.options.futexReady);
-    if (kind === PollKind.CHILD_STOP) return Boolean(this.options.service.childStopped);
-    if (kind === PollKind.CHILD_CONTINUE) return Boolean(this.options.service.childContinued);
-    return true;
+    return validPollKind(kind, this.pollCapabilities());
   }
   private pollWakeContext(): PollWakeContext {
     return {
@@ -1416,74 +1432,17 @@ export class ProcessABI {
     const fs: NonblockingFileSystem = this.options.fs;
     return fs.ioPending?.(resource.handle, sub.kind === PollKind.FD_WRITE) ? "pending" : "file";
   }
-  private scanPollSubscriptions(
-    subscriptions: readonly Subscription[],
-    timeout: number,
-    hasFsSignal: boolean,
-  ): {
-    ready: { sub: Subscription; flags: number }[];
-    waitOnFs: boolean;
-    sawFile: boolean;
-    allFs: boolean;
-  } {
-    const ready: { sub: Subscription; flags: number }[] = [];
-    let waitOnFs = false;
-    let sawFile = false;
-    let allFs = subscriptions.length > 0;
-    for (const sub of subscriptions) {
-      this.checkFatal();
-      const state = this.readiness(sub, timeout);
-      this.checkFatal();
-      if (
-        state &&
-        ((sub.kind === PollKind.FD_WRITE ? state.writable : state.readable) ||
-          state.hangup ||
-          state.error)
-      ) {
-        ready.push({ sub, flags: state.hangup ? 1 : 0 });
-        continue;
-      }
-      if (!hasFsSignal) continue;
-      const fsWait = this.pollFilesystemWait(sub);
-      if (fsWait === "none") allFs = false;
-      else if (fsWait === "pending") {
-        waitOnFs = true;
-        sawFile = true;
-      } else sawFile = true;
-    }
-    return { ready, waitOnFs, sawFile, allFs };
-  }
-  private parsePollSubscriptions(ptr: number, count: number): Subscription[] | number {
-    if (count > Math.floor(this.memory().buffer.byteLength / 16)) return -FAULT;
-    const input = this.view(ptr, count * 16);
-    const subscriptions: Subscription[] = [];
-    for (let index = 0; index < count; index++) {
-      const at = index * 16;
-      const sub = {
-        kind: dataViewGetUint32(input, at, true),
-        id: dataViewGetUint32(input, at + 4, true),
-        userdata: dataViewGetBigUint64(input, at + 8, true),
-      };
-      if (this.childMode) {
-        if (
-          sub.kind === PollKind.CHILD_EXIT ||
-          sub.kind === PollKind.JOB_EMPTY ||
-          sub.kind === PollKind.CHILD_START ||
-          sub.kind === PollKind.CHILD_STOP ||
-          sub.kind === PollKind.CHILD_CONTINUE
-        )
-          return -ProcessErrno.CHILD;
-        if (sub.kind === PollKind.FS_COMPLETION || sub.kind === PollKind.FUTEX) return -NOSYS;
-      }
-      if (!this.validPollKind(sub.kind)) return -ProcessErrno.INVAL;
-      subscriptions.push(sub);
-    }
-    return subscriptions;
-  }
   private poll(ptr: number, count: number, timeout: number, out: number): number {
     count >>>= 0;
     if (!Number.isInteger(timeout) || timeout < -1) return -ProcessErrno.INVAL;
-    const parsed = this.parsePollSubscriptions(ptr, count);
+    const parsed = parsePollSubscriptions(
+      this.memory().buffer.byteLength,
+      (offset, length) => this.view(offset, length),
+      ptr,
+      count,
+      this.childMode !== undefined,
+      this.pollCapabilities(),
+    );
     if (typeof parsed === "number") return parsed;
     this.span(out, count * 16);
     const subscriptions = parsed;
@@ -1512,6 +1471,11 @@ export class ProcessABI {
     const ctx = this.pollWakeContext();
     const wake = selectPollWake(ctx, subscriptions);
     const fsWord = validWakeWord((this.options.fs as NonblockingFileSystem).signal);
+    const scanCallbacks = {
+      checkFatal: () => this.checkFatal(),
+      readiness: (sub: Subscription, waitMs: number) => this.readiness(sub, waitMs),
+      pollFilesystemWait: (sub: Subscription) => this.pollFilesystemWait(sub),
+    };
     try {
       const fullyNotified = registerPollWakes(ctx, subscriptions, wake, unregister, armWatchKicks);
       for (;;) {
@@ -1524,10 +1488,11 @@ export class ProcessABI {
         this.options.parkIfStopped?.();
         this.checkFatal();
         if (this.pending()) throw new RestartError(restartClass);
-        const { ready, waitOnFs, sawFile, allFs } = this.scanPollSubscriptions(
+        const { ready, waitOnFs, sawFile, allFs } = scanPollSubscriptions(
           subscriptions,
           timeout,
           fsWord !== undefined,
+          scanCallbacks,
         );
         if (ready.length) {
           this.checkFatal();
@@ -1561,27 +1526,3 @@ export class ProcessABI {
     }
   }
 }
-
-/** Blocking child-wait polls (`waitpid`) use `SYS` (`SA_RESTART`), whereas generic poll is `NOHAND`. */
-function pollRestartClass(
-  subscriptions: readonly Subscription[],
-  timeout: number,
-): RestartClassValue {
-  if (timeout !== -1 || subscriptions.length === 0) return RestartClass.NOHAND;
-  for (let i = 0; i < subscriptions.length; i++) {
-    const kind = subscriptions[i]!.kind;
-    if (
-      kind !== PollKind.CHILD_EXIT &&
-      kind !== PollKind.CHILD_STOP &&
-      kind !== PollKind.CHILD_CONTINUE
-    ) {
-      return RestartClass.NOHAND;
-    }
-  }
-  return RestartClass.SYS;
-}
-
-type PollWatch = { readonly seen: Set<Stream>; readonly unregister: (() => void)[] };
-const READ_READY: Readiness = { readable: true, writable: false, hangup: false };
-const RW_READY: Readiness = { readable: true, writable: true, hangup: false };
-const NOT_READY: Readiness = { readable: false, writable: false, hangup: false };

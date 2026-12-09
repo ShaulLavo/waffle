@@ -224,6 +224,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Compiled C S2a SIGCHLD, zero-window auto-reap, startup receipt, and canonical waitid parity fixture linked with waffle-command-cwd.o and waffle-process.o.",
   },
   {
+    id: "waffle-s2b-sigpipe",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["s2b-sigpipe"],
+    buildRoute: "packages/waffle/tests/fork-libc-tooling.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/s2b-sigpipe.c"],
+    note: "Compiled C S2b pipe and AF_UNIX socket SIGPIPE parity fixture linked with waffle-command-cwd.o, waffle-process.o, waffle-fork.o, and waffle-sockets.o.",
+  },
+  {
     id: "tar-libarchive-c",
     packageName: "tar",
     producer: "c-command",

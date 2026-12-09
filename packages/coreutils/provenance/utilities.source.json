@@ -62,7 +62,7 @@
   },
   "localChanges": [
     "uu_seq and uucore are unmodified upstream code.",
-    "Each local bin probes initial fd 0 and fd 1 state before opening any file, exports waffle_fd_is_dir via zero-right fd_fdstat_get, and wraps WASI fd_write so nonempty writes to closed stdout fail with EBADF and nonempty writes to a broken stdout pipe (EPIPE) exit silently with status 141 while zero-output calls and closed-stdin named-file calls succeed.",
+    "Each local bin probes initial fd 0 and fd 1 state before opening any file, exports waffle_fd_is_dir via zero-right fd_fdstat_get, and wraps WASI fd_write so nonempty writes to closed stdout fail with EBADF while zero-output calls and closed-stdin named-file calls succeed (the runtime owns SIGPIPE on broken stdout pipes).",
     "All five binaries link Waffle's shared wasi-libc command-cwd object (waffle-command-cwd.o) at final link with no per-program cwd startup hook.",
     "Each guest embeds only its own English utility catalog and the two common uucore catalogs, bound to the sealed source receipt."
   ],

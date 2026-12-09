@@ -26,8 +26,13 @@ async function runForkFixture(
   fileName: string,
   args: readonly string[] = [],
   extraPrograms: Readonly<Record<string, Uint8Array>> = {},
+  options: { readonly rewriteInterval?: number } = {},
 ) {
-  const source = new Uint8Array(readFileSync(join(fixtures!, fileName)));
+  const raw = new Uint8Array(readFileSync(join(fixtures!, fileName)));
+  const rewrittenModule =
+    options.rewriteInterval !== undefined
+      ? new WebAssembly.Module(rewriteInterrupts(raw, { interval: options.rewriteInterval }))
+      : undefined;
   const runtime = createRuntime({
     filesystem: { storage: "memory" },
     workers: {
@@ -42,7 +47,7 @@ async function runForkFixture(
       service.launchWorker(context, {
         worker: preview1,
         request: {
-          module: context.module,
+          module: rewrittenModule ?? context.module,
           args: context.request.argv,
           env: context.request.env,
           interruptible: context.interruptible,
@@ -50,8 +55,8 @@ async function runForkFixture(
       }),
     );
     const path = `/${fileName}`;
-    await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
-    runtime.registerProgram(path, { adapter: "fork-libc", source });
+    await runtime.filesystem.writeFile(path, raw, { mode: 0o755 });
+    runtime.registerProgram(path, { adapter: "fork-libc", source: raw });
     for (const [extraPath, extraBytes] of Object.entries(extraPrograms)) {
       await runtime.filesystem.writeFile(extraPath, extraBytes, { mode: 0o755 });
       runtime.registerProgram(extraPath, { adapter: "fork-libc", source: extraBytes });
@@ -127,6 +132,19 @@ describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_comman
       "stack-sendmsg: signaled=1 term=13\nheap-sendmsg: signaled=1 term=13\nparent-alive usr1=0\n",
     );
     expect(result.exit).toMatchObject({ kind: "exited", code: 0 });
+  }, 60_000);
+
+  test("S2b pipe and socket SIGPIPE fixture matches Linux oracle at default and interval-1 rewrite", async () => {
+    const expected = readFileSync(join(import.meta.dir, "fixtures/s2b-sigpipe.expected"), "utf8");
+    const normal = await runForkFixture("s2b-sigpipe.wasm");
+    expect(normal.stderr).toBe("");
+    expect(normal.stdout).toBe(expected);
+    expect(normal.exit).toMatchObject({ kind: "exited", code: 0 });
+
+    const intervalOne = await runForkFixture("s2b-sigpipe.wasm", [], {}, { rewriteInterval: 1 });
+    expect(intervalOne.stderr).toBe("");
+    expect(intervalOne.stdout).toBe(expected);
+    expect(intervalOne.exit).toMatchObject({ kind: "exited", code: 0 });
   }, 60_000);
 
   test("non-fork libc builds import zero runtime_proc.fork_* symbols", () => {

@@ -136,6 +136,7 @@ test("blocking recv waits across fragments, fd I/O shares the socket, and read s
     expect(uint(await guest.read(32, 4))).toBe(0);
     expect(await guest.call("sock_shutdown", 3, 2)).toBe(0);
     expect(await guest.call("fd_write", 3, 0, 1, 32)).toBe(64);
+    expect(await guest.call("sock_send", 3, 0, 1, 0, 32)).toBe(64);
     expect(await guest.call("sock_shutdown", 3, 3)).toBe(0);
     expect(await guest.call("fd_close", 3)).toBe(0);
     expect(await guest.call("fd_kind", 3)).toBe(-8);
