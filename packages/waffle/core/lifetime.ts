@@ -160,7 +160,10 @@ function identifyHolder(
  * - An agent that queued after the snapshot must not run: the caller closes the incarnation before
  *   it waits, and the agent reads that only after the lock manager has its requests.
  * - The exit lock's grant triggers a check, and a backstop re-reads the proof every `RECHECK_MS`,
- *   so a thief that keeps the exit lock delays the report, never prevents it. Nothing accumulates
+ *   so a thief that keeps the exit lock delays the report, never prevents it. A host whose
+ *   `terminate()` reports the thread's end, as Node's `worker_threads` does, also triggers one
+ *   check: Node drops a terminated thread's locks without granting them to waiters in other
+ *   threads, and the unref'd backstop alone lets Node exit first. Nothing accumulates
  *   per forged hint: one timer and at most one check per grant. A rejected `query()` is retried by
  *   the next check; `QUERY_ATTEMPTS` rejections in a row end the wait as unprovable. A wait on an
  *   agent expected to live on can defer the backstop until `expectExit()`, so a long-lived Worker's
@@ -239,10 +242,17 @@ export class LifetimeAnchors {
     if (backstop || this.expected) this.startBackstop();
   }
 
-  /** The agent was asked to stop: re-read the proof every `RECHECK_MS` whether or not a grant comes. */
-  expectExit(): void {
+  /**
+   * The agent was asked to stop: re-read the proof every `RECHECK_MS` whether or not a grant comes.
+   * `stopped` is what the host's `terminate()` returned. A promise there settles once the thread
+   * ended, so its settlement prompts a check, as a grant does; it never counts as proof itself.
+   */
+  expectExit(stopped?: unknown): void {
     this.expected = true;
     if (this.exit) this.startBackstop();
+    if (!(stopped instanceof Promise)) return;
+    const check = () => void this.check();
+    stopped.then(check, check);
   }
 
   private holdAnchor(name: string): void {
