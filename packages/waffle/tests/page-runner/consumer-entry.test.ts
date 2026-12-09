@@ -25,6 +25,7 @@ import {
 import { Collector, type CollectorPolicy } from "../../testing/page-runner/collector.js";
 import { FakeDriver } from "./fake-driver.js";
 import {
+  processSuiteHost,
   runPageSuiteWith,
   serveCollector,
   type SuiteResult,
@@ -407,9 +408,10 @@ for (const settles of [true, false]) {
 /**
  * The 220 ms run budget is a mocked-clock instant, never a race against the run's own work:
  * teardown jumps the clock far past it and ticks every live poller. A watchdog that outlived the
- * completed run is still registered at that point. The real-time cap only bounds a hang: it
- * aborts the run and halts the fake, and the test timeout sits above it so the run is always
- * joined and the clock restored before Bun times the test out.
+ * completed run is still registered at that point. Only the watchdog is stepped; document polls
+ * keep their real-time pause, so a stalled document yields to the cap instead of spinning. The
+ * real-time cap only bounds a hang: it aborts the run and halts the fake, and the test timeout
+ * sits above it so the run is always joined and the clock restored before Bun times the test out.
  */
 const watchdogCapMs = 20_000;
 test(
@@ -418,7 +420,8 @@ test(
     fixture(async (root) => {
       const clock = { now: 1_000_000 };
       const now = spyOn(performance, "now").mockImplementation(() => clock.now);
-      const host = new SteppedHost(),
+      const stepped = new SteppedHost(),
+        host = { ...processSuiteHost, every: stepped.every },
         d = driver(),
         a = adapter(),
         cancel = new AbortController();
@@ -426,9 +429,9 @@ test(
       const original = d.stop.bind(d);
       let pollersAtStop = -1;
       d.stop = async () => {
-        pollersAtStop = host.ticks.length;
+        pollersAtStop = stepped.ticks.length;
         clock.now += 60_000;
-        host.tick();
+        stepped.tick();
         return original();
       };
       let capped = false;
@@ -436,7 +439,6 @@ test(
         capped = true;
         cancel.abort(new Error("Watchdog run hang cap"));
         d.halt();
-        host.release();
       }, watchdogCapMs);
       try {
         const result = await runPageSuiteWith(
