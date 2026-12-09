@@ -20,6 +20,15 @@ import {
   type ProcessKind,
 } from "./types.js";
 
+/** Lifecycle of a process image: live, being replaced, retired, or failed to start. */
+export const ImagePhase = objectFreeze({
+  CURRENT: "current",
+  RETIRING: "retiring",
+  RETIRED: "retired",
+  FAILED: "failed",
+});
+export type ImagePhase = (typeof ImagePhase)[keyof typeof ImagePhase];
+
 export interface ProcessImage {
   /** Exact resolved registration for this image. Never supplied by a spawn request. */
   execution?: import("./registry.js").AdapterExecution;
@@ -41,7 +50,7 @@ export interface ProcessImage {
   starting?: Promise<void>;
   acquiring?: Promise<void>;
   stopping?: Promise<void>;
-  phase: "current" | "retiring" | "retired" | "failed";
+  phase: ImagePhase;
   readonly revocations: Set<() => void>;
 }
 
@@ -75,7 +84,7 @@ export function createProcessImage(
     descriptors,
     request,
     revocations,
-    phase: "current",
+    phase: ImagePhase.CURRENT,
     nativeAcquisition: { kind: "not-invoked" },
   };
 }

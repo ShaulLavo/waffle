@@ -14,6 +14,7 @@ import {
   settleDirectoryJobLifetimes,
   stampDirectoryAdmission,
   type DirectoryStampUnit,
+  RowPublishKind,
 } from "../directory.js";
 import { initializeForkExecSignals, type ForkExecSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
@@ -426,7 +427,7 @@ export async function serveForkExit(
       image.handle,
       reservation.slot,
       reservation.pid,
-      { kind: "preset-outcome", outcome },
+      { kind: RowPublishKind.PRESET_OUTCOME, outcome },
       {
         armWitness: false,
         checkParent: (liveParent) => checkLiveParent(image, liveParent, false, false),
@@ -646,7 +647,7 @@ function commitForkExec(
     slot,
     pid,
     {
-      kind: "exec",
+      kind: RowPublishKind.EXEC,
       initializeSignals: (signalCells) => initializeForkExecSignals(signalCells, signals),
     },
     {

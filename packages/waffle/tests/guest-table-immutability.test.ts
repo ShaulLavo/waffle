@@ -13,6 +13,8 @@ import { NetRequestType } from "../browser/net/protocol.js";
 import { GuestCommand, ThreadResultKind } from "../thread/protocol.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
 import { GuestWatchReadKind } from "../core/guest-watch.js";
+import { PosixTeardownKind } from "../browser/worker/stdio.js";
+import { RowPublishKind } from "../proc/directory.js";
 import { RingBindKind } from "../proc/pipe/ring.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
@@ -122,6 +124,8 @@ const TABLES: Readonly<Record<string, object>> = {
   GuestCommand,
   ThreadResultKind,
   GuestWatchReadKind,
+  PosixTeardownKind,
+  RowPublishKind,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {

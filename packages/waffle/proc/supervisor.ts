@@ -60,6 +60,7 @@ import {
   type SupervisorOptions,
 } from "./supervisor/helpers.js";
 import {
+  ImagePhase,
   JobLifetimeState,
   ProcessTable,
   type ProcessJob,
@@ -658,7 +659,7 @@ export class ProcessSupervisor {
     if (
       this.table.get(parent!.pid) !== parent ||
       parent!.image !== image ||
-      image!.phase !== "current" ||
+      image!.phase !== ImagePhase.CURRENT ||
       parent!.revoked ||
       readOutcome(parent!.outcome)
     )
@@ -666,7 +667,7 @@ export class ProcessSupervisor {
     this.checkThreadImage(parent!, image!);
   }
   private checkThreadImage(parent: ProcessRecord, image: ProcessImage): void {
-    if (image.phase !== "current")
+    if (image.phase !== ImagePhase.CURRENT)
       throw new ProcessError(ProcessErrno.SRCH, "spawning image is retiring");
     if (parent.observation.kind !== NodeKinds.DIRECTORY) return;
     if (controlLoad(directoryState(parent.observation).imageAdmission) !== image.generation)
@@ -818,9 +819,11 @@ export class ProcessSupervisor {
       outcome: record.outcome,
       observation: record.observation,
       started: () =>
-        image.phase === "current" && this.imageActive(record, image) && this.started(record.pid),
+        image.phase === ImagePhase.CURRENT &&
+        this.imageActive(record, image) &&
+        this.started(record.pid),
       exit: (code) => {
-        if (image.phase === "current" && this.imageActive(record, image))
+        if (image.phase === ImagePhase.CURRENT && this.imageActive(record, image))
           this.exit(record.pid, code);
       },
       fail: (error) => this.failImage(record, image, error),
@@ -834,7 +837,8 @@ export class ProcessSupervisor {
     };
   }
   private imageFailure(record: ProcessRecord, image: ProcessImage, error: unknown): void {
-    if (image.generation === 1 && image.phase === "current") this.failStart(record.pid, error);
+    if (image.generation === 1 && image.phase === ImagePhase.CURRENT)
+      this.failStart(record.pid, error);
     else this.failImage(record, image, error);
   }
   private failImage(record: ProcessRecord, image: ProcessImage, error: unknown): void {
@@ -844,7 +848,7 @@ export class ProcessSupervisor {
       this.retirement.finish(record.pid, selected);
       return;
     }
-    if (image.generation > 1 || image.phase === "retiring")
+    if (image.generation > 1 || image.phase === ImagePhase.RETIRING)
       this.options.replacementFailed?.(record.pid, error);
     this.retirement.finish(
       record.pid,
@@ -884,7 +888,7 @@ export class ProcessSupervisor {
     const record = this.accessOwner(pid);
     if (record.processKind === "thread" || this.retirement.hasProcessSibling(pid))
       throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
-    if (!this.options.stopImage || record.image.phase !== "current" || record.replacement)
+    if (!this.options.stopImage || record.image.phase !== ImagePhase.CURRENT || record.replacement)
       throw new ProcessError(ProcessErrno.NOTSUP, "process image cannot be replaced");
     // Only the exec that reserved this exact image hands its staged holds to a replacement.
     if (record.staging !== record.image)
@@ -1002,7 +1006,7 @@ export class ProcessSupervisor {
       const signal = await this.commitExecSignals(record, replacement.image.generation);
       if (signal) this.defaultSignal(record.pid, signal);
       active();
-      replacement.image.phase = "retiring";
+      replacement.image.phase = ImagePhase.RETIRING;
       replacement.state = { phase: "committed", resolved };
       replacement.complete(0);
     } catch (error) {
@@ -1056,7 +1060,7 @@ export class ProcessSupervisor {
         this.adoptReplacementOutcome(record);
         return;
       }
-      image.phase = "retired";
+      image.phase = ImagePhase.RETIRED;
       replacement.state = { phase: "done" };
       record.replacement = undefined;
       successor.starting = this.launchResolved(record, successor, resolved);
@@ -1084,7 +1088,7 @@ export class ProcessSupervisor {
       image.handle = undefined;
     };
     image.stopping = (image.acquiring ? image.acquiring.then(stop) : stop()).catch((error) => {
-      image.phase = "failed";
+      image.phase = ImagePhase.FAILED;
       throw error;
     });
     return image.stopping;
@@ -1093,7 +1097,7 @@ export class ProcessSupervisor {
     const active =
       this.table.get(record.pid) === record &&
       record.image === image &&
-      (image.phase === "current" || image.phase === "retiring");
+      (image.phase === ImagePhase.CURRENT || image.phase === ImagePhase.RETIRING);
     if (!active) this.options.staleImage?.(record.pid, image.generation);
     return active;
   }

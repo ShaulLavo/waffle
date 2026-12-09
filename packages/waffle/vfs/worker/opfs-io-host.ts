@@ -1,4 +1,5 @@
 import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import {
   bunWorkers,
   WorkerLifetimeType,
@@ -6,6 +7,14 @@ import {
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
+
+/** Whether the host worker's exit was observed, could not be proven, or is still undecided. */
+const ExitOutcome = objectFreeze({
+  PENDING: "pending",
+  EXITED: "exited",
+  UNPROVABLE: "unprovable",
+});
+type ExitOutcome = (typeof ExitOutcome)[keyof typeof ExitOutcome];
 
 /** The page's OPFS I/O Worker and the channels handed to the kernel. */
 export interface PageOpfsIo {
@@ -42,7 +51,7 @@ class PageOpfsWorker implements PageOpfsIo {
   private stopRequested = false;
   private retiredSent = false;
   private watchingClose = false;
-  private exitOutcome: "pending" | "exited" | "unprovable" = "pending";
+  private exitOutcome: ExitOutcome = ExitOutcome.PENDING;
   private exitWait: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   private exitWatch: { readonly lifetime: LifetimeAnchors; ready: boolean } | undefined;
 
@@ -67,11 +76,11 @@ class PageOpfsWorker implements PageOpfsIo {
     }
     const retiring = this.worker;
     if (retiring) this.requestStop(retiring);
-    if (this.exitOutcome === "exited") return;
+    if (this.exitOutcome === ExitOutcome.EXITED) return;
     if (!this.exitWait) {
       this.exitWait = Promise.withResolvers<void>();
       void this.exitWait.promise.catch(() => {});
-      if (this.exitOutcome === "unprovable")
+      if (this.exitOutcome === ExitOutcome.UNPROVABLE)
         this.exitWait.reject(new Error("OPFS I/O Worker exit is unproven"));
     }
     return this.exitWait.promise;
@@ -98,7 +107,7 @@ class PageOpfsWorker implements PageOpfsIo {
       this.retireUnattached();
       return;
     }
-    if (this.exitOutcome === "exited") {
+    if (this.exitOutcome === ExitOutcome.EXITED) {
       this.confirmRetired();
       return;
     }
@@ -214,7 +223,7 @@ class PageOpfsWorker implements PageOpfsIo {
       },
       false,
     );
-    if (!this.worker || this.lifetimeLost || this.exitOutcome !== "pending") return;
+    if (!this.worker || this.lifetimeLost || this.exitOutcome !== ExitOutcome.PENDING) return;
     try {
       this.attachPort(this.worker);
     } catch {
@@ -242,7 +251,7 @@ class PageOpfsWorker implements PageOpfsIo {
 
   private retireUnattached(): void {
     this.releaseWatch();
-    this.exitOutcome = "exited";
+    this.exitOutcome = ExitOutcome.EXITED;
     this.confirmRetired();
     this.exitWait?.resolve();
   }
@@ -253,16 +262,16 @@ class PageOpfsWorker implements PageOpfsIo {
   }
 
   private markExited(): void {
-    if (this.exitOutcome !== "pending") return;
-    this.exitOutcome = "exited";
+    if (this.exitOutcome !== ExitOutcome.PENDING) return;
+    this.exitOutcome = ExitOutcome.EXITED;
     this.releaseWatch();
     if (this.stopRequested) this.confirmRetired();
     this.exitWait?.resolve();
   }
 
   private markUnprovable(): void {
-    if (this.exitOutcome !== "pending") return;
-    this.exitOutcome = "unprovable";
+    if (this.exitOutcome !== ExitOutcome.PENDING) return;
+    this.exitOutcome = ExitOutcome.UNPROVABLE;
     this.releaseWatch();
     this.exitWait?.reject(new Error("OPFS I/O Worker exit is unproven"));
   }
