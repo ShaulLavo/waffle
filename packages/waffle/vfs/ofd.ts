@@ -23,6 +23,7 @@ import {
   type PathStat,
   type PreparedMutation,
   type SyncResult,
+  LockStyle,
 } from "./types.js";
 import type { MutationWatchEvent } from "./watch.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -420,7 +421,7 @@ export function createOpenFileHandle(
     lock: async (request, holder) => {
       ensureOpen();
       validateLockAccess(shared.access, request);
-      if (request.style === "flock") {
+      if (request.style === LockStyle.FLOCK) {
         await host.locks.lock(lockTarget(), resolveLockHolder(holder), request);
         return;
       }
@@ -437,7 +438,7 @@ export function createOpenFileHandle(
     },
     getLock: async (request, holder) => {
       ensureOpen();
-      if (request.style === "flock" || request.type === "unlock") {
+      if (request.style === LockStyle.FLOCK || request.type === "unlock") {
         throw new VfsErrnoError(
           Errno.EINVAL,
           "getRecordLock requires posix or ofd read/write lock",
@@ -475,7 +476,7 @@ export function createOpenFileHandle(
 }
 
 function validateLockAccess(access: OpenOptions["access"], request: LockRequest): void {
-  if (request.style === "flock") return;
+  if (request.style === LockStyle.FLOCK) return;
   if (request.type === "shared" && access === "write") {
     throw new VfsErrnoError(Errno.EBADF, "Read lock requires readable descriptor");
   }
