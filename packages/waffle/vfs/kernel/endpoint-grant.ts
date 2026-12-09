@@ -24,7 +24,7 @@ import {
   RIGHT_SOCK_ACCEPT,
   RIGHTS_ALL,
 } from "../../core/rights.js";
-import { DeviceEndpoint } from "../../core/slot-kind.js";
+import { DeviceEndpoint, PipeDirection, type PipeDirectionValue } from "../../core/slot-kind.js";
 import type { SlotGrant } from "./grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
 
@@ -62,13 +62,13 @@ const DEVICE_CEILING = RIGHTS_ALL & ~PATH_RIGHTS;
 
 /** What an endpoint slot's grant is bounded by. */
 export type EndpointCeilingTarget =
-  | { readonly kind: typeof OfdResourceKind.PIPE_END; readonly direction: "read" | "write" }
+  | { readonly kind: typeof OfdResourceKind.PIPE_END; readonly direction: PipeDirectionValue }
   | { readonly kind: typeof OfdResourceKind.TTY }
   | { readonly kind: typeof OfdResourceKind.DEVICE; readonly deviceKind: number };
 
 function endpointCeiling(target: EndpointCeilingTarget): bigint {
   if (target.kind === OfdResourceKind.PIPE_END) {
-    return target.direction === "read" ? PIPE_READ_CEILING : PIPE_WRITE_CEILING;
+    return target.direction === PipeDirection.READ ? PIPE_READ_CEILING : PIPE_WRITE_CEILING;
   }
   if (target.kind === OfdResourceKind.TTY) return STREAM_CEILING;
   return target.deviceKind === DeviceEndpoint.HOST_STREAM ? HOST_STREAM_CEILING : DEVICE_CEILING;

@@ -36,7 +36,7 @@ import {
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js";
-import { DeviceEndpoint } from "../../core/slot-kind.js";
+import { DeviceEndpoint, PipeDirection, type PipeDirectionValue } from "../../core/slot-kind.js";
 import { boundEndpointGrant } from "./endpoint-grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
 export {
@@ -98,7 +98,11 @@ export { OfdResourceKind };
 
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
-  | { readonly kind: "pipe-end"; readonly endpointId: number; readonly direction: "read" | "write" }
+  | {
+      readonly kind: "pipe-end";
+      readonly endpointId: number;
+      readonly direction: PipeDirectionValue;
+    }
   | { readonly kind: "socket-end"; readonly endpointId: number }
   | { readonly kind: "tty"; readonly endpointId: number; readonly role: "master" | "slave" }
   | { readonly kind: "device"; readonly deviceKind: number };
@@ -167,8 +171,8 @@ function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
   };
 }
 
-function accessMaskForDirection(direction: "read" | "write"): number {
-  if (direction === "read") return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
+function accessMaskForDirection(direction: PipeDirectionValue): number {
+  if (direction === PipeDirection.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
   return SLOT_ACCESS_ALL & ~SlotAccess.READ;
 }
 
@@ -495,8 +499,8 @@ function allocatePipeId(): number {
 }
 
 /** The endpoint id of pipe `pipeId`'s end in `direction`. */
-export function pipeEndpointId(pipeId: number, direction: "read" | "write"): number {
-  return pipeId * 2 + (direction === "write" ? 1 : 0);
+export function pipeEndpointId(pipeId: number, direction: PipeDirectionValue): number {
+  return pipeId * 2 + (direction === PipeDirection.WRITE ? 1 : 0);
 }
 
 function requireEndpointId(endpointId: number): number {
@@ -517,7 +521,7 @@ function requireDeviceKind(deviceKind: number): number {
   return deviceKind;
 }
 
-function pipeEndResource(pipeId: number, direction: "read" | "write"): CanonicalOfdResource {
+function pipeEndResource(pipeId: number, direction: PipeDirectionValue): CanonicalOfdResource {
   return {
     kind: OfdResourceKind.PIPE_END,
     endpointId: pipeEndpointId(pipeId, direction),
@@ -531,7 +535,10 @@ function endpointResource(request: EndpointSlotRequest): CanonicalOfdResource {
       if (request.endpointId !== 0) {
         throw new VfsErrnoError(Errno.EINVAL, "The kernel allocates pipe endpoints");
       }
-      return pipeEndResource(allocatePipeId(), request.secondary ? "write" : "read");
+      return pipeEndResource(
+        allocatePipeId(),
+        request.secondary ? PipeDirection.WRITE : PipeDirection.READ,
+      );
     case SlotKind.TTY:
       return {
         kind: OfdResourceKind.TTY,
@@ -568,7 +575,7 @@ export interface FdSlotReservation {
 function accessStatusBits(ofd: CanonicalOfd): number {
   const res = ofd.resource;
   if (res.kind === OfdResourceKind.PIPE_END) {
-    return res.direction === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
+    return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
   }
   if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR;
   if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY;
@@ -907,8 +914,8 @@ export class ProcessFdTable {
       write.release();
       throw error;
     }
-    const readEnd = pipeEndResource(pipeId, "read");
-    const writeEnd = pipeEndResource(pipeId, "write");
+    const readEnd = pipeEndResource(pipeId, PipeDirection.READ);
+    const writeEnd = pipeEndResource(pipeId, PipeDirection.WRITE);
     const grant = (base: bigint) => ({ base, inheriting: 0n });
     let readFd: number;
     try {

@@ -23,7 +23,7 @@ import {
 } from "./intrinsics.ts";
 import type { Readiness, Stream } from "../core/descriptors.js";
 import type { KernelEndpoint } from "../core/filesystem.js";
-import { SlotKind } from "../core/slot-kind.js";
+import { PipeDirection, SlotKind, type PipeDirectionValue } from "../core/slot-kind.js";
 import { ProcessError } from "./types.js";
 import {
   clearPipeReservation,
@@ -84,7 +84,7 @@ export {
   type PoolLayout,
 } from "./pipe/ring.js";
 
-export type PipeMode = "read" | "write";
+export type PipeMode = PipeDirectionValue;
 export interface PipeOptions extends BootstrapClaimed {
   /** Each process owns one bounded ring. Capacity must be a power of two. */
   capacity?: number;
@@ -860,7 +860,11 @@ export class PipeEndpoint implements Stream {
     fdflags: SharedArrayBuffer,
   ) {
     this.notification = state.wake;
-    this.kernelEndpoint = { slotKind: SlotKind.PIPE, endpointId: 0, secondary: mode === "write" };
+    this.kernelEndpoint = {
+      slotKind: SlotKind.PIPE,
+      endpointId: 0,
+      secondary: mode === PipeDirection.WRITE,
+    };
     this.lifetime = new Int32ArrayConstructor(lifetime);
     this.flags = new Int32ArrayConstructor(fdflags, 0, 1);
   }

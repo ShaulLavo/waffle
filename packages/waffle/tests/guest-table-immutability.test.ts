@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { DeviceEndpoint } from "../core/descriptors.js";
+import { PipeDirection } from "../core/slot-kind.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
@@ -116,6 +117,7 @@ const TABLES: Readonly<Record<string, object>> = {
   VfsSlotKind: SlotKind,
   DeviceEndpoint,
   EndpointInstallFlag,
+  PipeDirection,
   NetRequestType,
   GraphicsMessage,
   GuestCommand,

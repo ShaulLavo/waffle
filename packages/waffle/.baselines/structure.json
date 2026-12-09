@@ -22,7 +22,7 @@
     },
     {
       "key": "scattered-string-domain .::read",
-      "allowance": 32,
+      "allowance": 30,
       "reason": "raw \"read\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
