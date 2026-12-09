@@ -24,7 +24,7 @@ import {
   type PipeEndpointHandle,
   type PipeReservation,
 } from "../../proc/pipes.js";
-import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
+import { SpawnFinalizerState, type SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
 import type { ResolvedExecutable } from "../../proc/registry.js";
 import { describeStartError } from "../../proc/start-diagnostic.js";
 import { startFailure } from "../../proc/start-failure.js";
@@ -400,7 +400,7 @@ export class SpawnReceipts {
   private fenceRemaining(entry: Received, abandon: boolean): Promise<void> {
     if (entry.kind === "preset-outcome") return this.dropPreset(entry);
     if (entry.finalizer) {
-      if (abandon && entry.finalizer.state === "live") this.untrack(entry);
+      if (abandon && entry.finalizer.state === SpawnFinalizerState.LIVE) this.untrack(entry);
       return Promise.resolve();
     }
     if (entry.failedFallback) return this.retryFailedFallback(entry, abandon);

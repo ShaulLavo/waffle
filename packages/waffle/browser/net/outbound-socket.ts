@@ -1,7 +1,7 @@
 import { Kind, AGAIN, MAX_RECORD, type NetError, type PeerAddr } from "./protocol.js";
 import { TCP_PIPE, TCP_RESET } from "./tcp-status.js";
 import { isPeerAddr } from "./address.js";
-import { IpFamily, SocketState } from "./net-constants.js";
+import { IpFamily, OutboundState, SocketState } from "./net-constants.js";
 import type { NetConnect, NetOutboundStream, NetOutboundTarget } from "./outbound.js";
 import type { RingWriter } from "./ring.js";
 
@@ -17,9 +17,12 @@ type OpenStream = {
 };
 type State =
   | { kind: typeof SocketState.Connecting }
-  | { kind: "opening" | "open" | "closing"; io: OpenStream }
-  | { kind: "failed" }
-  | { kind: "closed" };
+  | {
+      kind: typeof OutboundState.Opening | typeof OutboundState.Open | typeof OutboundState.Closing;
+      io: OpenStream;
+    }
+  | { kind: typeof OutboundState.Failed }
+  | { kind: typeof SocketState.Closed };
 
 /** Sink receiving lifecycle and byte events from a Page-owned `OutboundSocket`. */
 export interface OutboundSink {
@@ -87,26 +90,26 @@ export class OutboundSocket {
       throw error;
     }
     const io: OpenStream = { reader, writer };
-    this.state = { kind: "opening", io };
+    this.state = { kind: OutboundState.Opening, io };
     const local: PeerAddr = {
       address: peer.family === IpFamily.V6 ? "::" : "0.0.0.0",
       family: peer.family,
       port: 0,
     };
     await this.sink.open(local, peer);
-    if (this.state.kind !== "opening") return;
-    this.state = { kind: "open", io };
+    if (this.state.kind !== OutboundState.Opening) return;
+    this.state = { kind: OutboundState.Open, io };
     if (this.writeEnded) void this.finishWrite(io).catch((error) => this.fail(error));
     this.sink.ready?.();
     void this.read(io).catch((error) => this.fail(error));
   }
 
   private async read(io: OpenStream): Promise<void> {
-    while (this.state.kind === "open") {
+    while (this.state.kind === OutboundState.Open) {
       await this.credit();
-      if (this.state.kind !== "open") return;
+      if (this.state.kind !== OutboundState.Open) return;
       const { done, value } = await io.reader.read();
-      if (this.state.kind !== "open") return;
+      if (this.state.kind !== OutboundState.Open) return;
       if (done) {
         await this.sink.end();
         return;
@@ -118,7 +121,7 @@ export class OutboundSocket {
   private async deliver(bytes: Uint8Array): Promise<void> {
     for (let at = 0; at < bytes.length;) {
       await this.credit();
-      if (this.state.kind !== "open") return;
+      if (this.state.kind !== OutboundState.Open) return;
       const count = Math.min(MAX_RECORD, WINDOW - this.inbound, bytes.length - at);
       this.inbound += count;
       await this.sink.data(bytes.subarray(at, at + count));
@@ -127,7 +130,7 @@ export class OutboundSocket {
   }
 
   private async credit(): Promise<void> {
-    while (this.state.kind === "open" && this.inbound >= WINDOW)
+    while (this.state.kind === OutboundState.Open && this.inbound >= WINDOW)
       await new Promise<void>((resolve) => (this.wake = resolve));
   }
 
@@ -138,14 +141,14 @@ export class OutboundSocket {
   }
 
   writableNow(): boolean {
-    return this.state.kind === "open" && !this.writeEnded && this.queued < WINDOW;
+    return this.state.kind === OutboundState.Open && !this.writeEnded && this.queued < WINDOW;
   }
 
   write(bytes: Uint8Array): number {
     const state = this.state;
-    if (state.kind === SocketState.Connecting || state.kind === "opening") return AGAIN;
-    if (state.kind === "failed") return TCP_RESET;
-    if (state.kind !== "open" || this.writeEnded) return TCP_PIPE;
+    if (state.kind === SocketState.Connecting || state.kind === OutboundState.Opening) return AGAIN;
+    if (state.kind === OutboundState.Failed) return TCP_RESET;
+    if (state.kind !== OutboundState.Open || this.writeEnded) return TCP_PIPE;
     const count = Math.min(bytes.length, WINDOW - this.queued);
     if (count === 0 && bytes.length > 0) {
       this.blocked = true;
@@ -165,7 +168,7 @@ export class OutboundSocket {
 
   private settled(bytes: number): void {
     this.queued -= bytes;
-    if (this.state.kind !== "open" || !this.blocked || this.writeEnded) return;
+    if (this.state.kind !== OutboundState.Open || !this.blocked || this.writeEnded) return;
     this.blocked = false;
     void this.sink.writable();
   }
@@ -173,7 +176,7 @@ export class OutboundSocket {
   shutdown(): void {
     if (this.writeEnded) return;
     this.writeEnded = true;
-    if (this.state.kind === "open")
+    if (this.state.kind === OutboundState.Open)
       void this.finishWrite(this.state.io).catch((error) => this.fail(error));
   }
 
@@ -185,14 +188,14 @@ export class OutboundSocket {
   /** Guest close drains accepted writes without aborting an established connector. */
   close(): void {
     const state = this.state;
-    if (state.kind === "closed" || state.kind === "closing") return;
+    if (state.kind === SocketState.Closed || state.kind === OutboundState.Closing) return;
     if (
       state.kind === SocketState.Connecting ||
-      state.kind === "opening" ||
-      state.kind === "failed"
+      state.kind === OutboundState.Opening ||
+      state.kind === OutboundState.Failed
     )
       return this.reset();
-    this.state = { kind: "closing", io: state.io };
+    this.state = { kind: OutboundState.Closing, io: state.io };
     this.writeEnded = true;
     this.wakeReader();
     void this.drainClose(state.io);
@@ -200,25 +203,30 @@ export class OutboundSocket {
 
   private async drainClose(io: OpenStream): Promise<void> {
     await Promise.allSettled([this.finishWrite(io), io.reader.cancel()]);
-    if (this.state.kind !== "closing") return;
-    this.state = { kind: "closed" };
+    if (this.state.kind !== OutboundState.Closing) return;
+    this.state = { kind: SocketState.Closed };
     releaseLocks(io);
     this.release();
   }
 
   /** Worker exit resets immediately, including a guest close still draining. */
   reset(): void {
-    if (this.state.kind === "closed") return;
+    if (this.state.kind === SocketState.Closed) return;
     this.stopIO();
     this.release();
   }
 
   private stopIO(): void {
     const state = this.state;
-    this.state = { kind: "closed" };
+    this.state = { kind: SocketState.Closed };
     this.wakeReader();
     this.controller.abort();
-    if (state.kind !== "open" && state.kind !== "opening" && state.kind !== "closing") return;
+    if (
+      state.kind !== OutboundState.Open &&
+      state.kind !== OutboundState.Opening &&
+      state.kind !== OutboundState.Closing
+    )
+      return;
     const { reader, writer } = state.io;
     void Promise.allSettled([writer.abort(), reader.cancel()]).then(() => releaseLocks(state.io));
   }
@@ -231,16 +239,16 @@ export class OutboundSocket {
 
   private fail(error: unknown): void {
     if (
-      this.state.kind === "closed" ||
-      this.state.kind === "closing" ||
-      this.state.kind === "failed"
+      this.state.kind === SocketState.Closed ||
+      this.state.kind === OutboundState.Closing ||
+      this.state.kind === OutboundState.Failed
     )
       return;
-    const opened = this.state.kind === "open";
+    const opened = this.state.kind === OutboundState.Open;
     const failure = connectError(error, this.target, opened);
     this.stopIO();
     // Retain a terminal handle until guest close so synchronous writes cannot lose the error.
-    this.state = { kind: "failed" };
+    this.state = { kind: OutboundState.Failed };
     void this.sink.error(failure);
   }
 }

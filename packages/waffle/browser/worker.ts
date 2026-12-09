@@ -189,6 +189,7 @@ import {
 } from "../core/worker-exit-lock.js";
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import { NodeKinds } from "../core/node-kinds.js";
+import { WorkerMessageType } from "./worker/message-types.js";
 
 export interface RuntimeWorkerRequest {
   readonly controlGrant: SharedControlGrant;
@@ -230,15 +231,21 @@ type SleepMode = "atomics" | "busy-wait";
 export type RuntimeWorkerMessage =
   | WorkerProcessMessage
   | WorkerLifetimeReply
-  | { type: "replaced"; cleanupErrors?: string[] }
-  | { type: "shared-control-allocation"; buffer: SharedArrayBuffer }
-  | { type: "phase"; name: string; duration: number }
-  | { type: "stdout" | "stderr"; data: Uint8Array }
+  | { type: typeof WorkerMessageType.REPLACED; cleanupErrors?: string[] }
+  | { type: typeof WorkerMessageType.SHARED_CONTROL_ALLOCATION; buffer: SharedArrayBuffer }
+  | { type: typeof WorkerMessageType.PHASE; name: string; duration: number }
+  | { type: OutputStream; data: Uint8Array }
   /** The page drained terminalOutput and waits for this before reading it again. */
-  | { type: "terminal-output" }
-  | { type: "exit"; code: number; signal?: number; sleep?: SleepMode; cleanupErrors?: string[] }
+  | { type: typeof WorkerMessageType.TERMINAL_OUTPUT }
   | {
-      type: "error";
+      type: typeof WorkerMessageType.EXIT;
+      code: number;
+      signal?: number;
+      sleep?: SleepMode;
+      cleanupErrors?: string[];
+    }
+  | {
+      type: typeof WorkerMessageType.ERROR;
       code: number;
       errno?: StartFailure;
       message: string;
@@ -248,15 +255,15 @@ export type RuntimeWorkerMessage =
     }
   /** Owned-resource release failed: diagnostic only, never a quiescence acknowledgement. */
   | {
-      type: "cleanup-error";
+      type: typeof WorkerMessageType.CLEANUP_ERROR;
       code: number;
       signal?: number;
       message: string;
       cleanupErrors: string[];
       sleep?: SleepMode;
     }
-  | { type: "observation-error"; message: string; cleanupErrors: string[] }
-  | { type: "default-signal"; signal: number };
+  | { type: typeof WorkerMessageType.OBSERVATION_ERROR; message: string; cleanupErrors: string[] }
+  | { type: typeof WorkerMessageType.DEFAULT_SIGNAL; signal: number };
 
 export interface RuntimeWorkerHost {
   readonly crossOriginIsolated: boolean;
@@ -317,7 +324,7 @@ function workerCompletionMessage(
       (state.runtime && state.startupFailure && completed.kind === ProcessExitKind.START_FAILED))
   ) {
     return {
-      type: "error",
+      type: WorkerMessageType.ERROR,
       code,
       errno: completed.kind === ProcessExitKind.START_FAILED ? completed.error : undefined,
       message: describeStartError(result.error, false),
@@ -326,7 +333,7 @@ function workerCompletionMessage(
       ...diagnostics,
     };
   }
-  return { type: "exit", code, signal, sleep: state.sleep, ...diagnostics };
+  return { type: WorkerMessageType.EXIT, code, signal, sleep: state.sleep, ...diagnostics };
 }
 export type RuntimeWorkerState = ReturnType<typeof workerProcessState>;
 function logicalProcessIdentity(state: RuntimeWorkerState | null) {
@@ -346,7 +353,7 @@ export interface WorkerSetupContext<R extends RuntimeWorkerRequest = RuntimeWork
   readonly processIdentity: import("../proc/types.js").LogicalProcessIdentity | null;
   checkActive(): void;
   defaultSignal(signal: number): void;
-  post(type: "stdout" | "stderr", data: Uint8Array): boolean;
+  post(type: OutputStream, data: Uint8Array): boolean;
   finish(result: WorkerResult): void;
 }
 export interface WorkerBindingsContext<
@@ -601,7 +608,7 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
   const hooks = captureWorkerHost(host);
   if (!req.controlGrant) throw new TypeError("Worker bootstrap requires a shared control grant");
   const allocateShared = createSharedControlAllocator(req.controlGrant, (buffer) =>
-    hooks.postToHost({ type: "shared-control-allocation", buffer }),
+    hooks.postToHost({ type: WorkerMessageType.SHARED_CONTROL_ALLOCATION, buffer }),
   );
   const restoreAllocator = installSharedControlAllocator(allocateShared);
   try {
@@ -618,7 +625,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   allocateShared: (length: number) => SharedArrayBuffer,
   operations?: GuestOperationBinding,
 ): Promise<void> {
-  postToHost({ type: "phase", name: "worker-start", duration: 0 });
+  postToHost({ type: WorkerMessageType.PHASE, name: "worker-start", duration: 0 });
   const lifetimeReady = startWorkerLifetime(req.lifetime, postToHost);
   let started = false;
   const recording = operations ? await captureOperations(operations) : undefined;
@@ -727,7 +734,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     revokeFilesystem(fs.connection);
     // Logical death is not an acknowledgement that filesystem references were released.
     if (!outcome && winner.kind === ProcessExitKind.SIGNALED)
-      postToHost({ type: "default-signal", signal: winner.code });
+      postToHost({ type: WorkerMessageType.DEFAULT_SIGNAL, signal: winner.code });
     if (executor.signalError) return executor.signalError(winner.code);
     throw new RuntimeWorkerSignal(winner.code);
   };
@@ -890,7 +897,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     let { winner } = decision;
     if (observationFailure) {
       postToHost({
-        type: "observation-error",
+        type: WorkerMessageType.OBSERVATION_ERROR,
         message: describeWorkerError(observationFailure),
         cleanupErrors,
       });
@@ -906,7 +913,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       // the page must fence this process before termination or releasing inherited refs.
       if (!replacing) winner ??= claim(ownResult);
       postToHost({
-        type: "cleanup-error",
+        type: WorkerMessageType.CLEANUP_ERROR,
         code: winner ? waitStatus(winner) : 126,
         signal: winner?.kind === ProcessExitKind.SIGNALED ? winner.code : undefined,
         message: cleanupErrors.join("\n"),
@@ -916,7 +923,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       return;
     }
     if (replacing) {
-      postToHost({ type: "replaced", ...(cleanupErrors.length ? { cleanupErrors } : {}) });
+      postToHost({
+        type: WorkerMessageType.REPLACED,
+        ...(cleanupErrors.length ? { cleanupErrors } : {}),
+      });
       return;
     }
     if (executor.complete)
@@ -1145,7 +1155,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     if (typeof instance.exports._start !== "function")
       throw new ExecutableFormatError("guest has no _start entry point");
     signalDispatcher?.bind(instance.exports.__waffle_signal_dispatch);
-    postToHost({ type: "phase", name: "instantiate", duration: perfNow() - instantiating });
+    postToHost({
+      type: WorkerMessageType.PHASE,
+      name: "instantiate",
+      duration: perfNow() - instantiating,
+    });
     return { ...context, wasi: wasi!, instance, process };
   };
   const launchGuest = (
@@ -1182,7 +1196,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     hostOutput = hostOutputWriter(req.terminalOutput, {
       checkActive: checkIoActive,
       interrupted: workerInterrupted ?? (() => false),
-      doorbell: () => postToHost({ type: "terminal-output" }),
+      doorbell: () => postToHost({ type: WorkerMessageType.TERMINAL_OUTPUT }),
     });
     const initial = initialStdio(
       runtimeState,
@@ -1195,7 +1209,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     discardedStdio = initial.discarded;
     // Default terminal descriptions must post directly: routing their callbacks back through
     // the live fd would recurse, or send an inherited terminal into a redirected file.
-    const output = (type: "stdout" | "stderr", data: Uint8Array, immediate = false): number => {
+    const output = (type: OutputStream, data: Uint8Array, immediate = false): number => {
       checkIoActive();
       const target = type === OutputStream.STDERR ? 2 : 1;
       if (hostOutput)
@@ -1203,7 +1217,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       postToHost({ type, data }, [data.buffer as ArrayBuffer]);
       return typedArrayLength(data);
     };
-    const write = (type: "stdout" | "stderr", data: Uint8Array, immediate = false): number => {
+    const write = (type: OutputStream, data: Uint8Array, immediate = false): number => {
       if (immediate) checkIoActive();
       else checkActive();
       const fd = type === OutputStream.STDERR ? 2 : 1;
@@ -1230,7 +1244,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         diagnosticWrite = false;
       }
     };
-    const post = (type: "stdout" | "stderr", data: Uint8Array) => write(type, data) === data.length;
+    const post = (type: OutputStream, data: Uint8Array) => write(type, data) === data.length;
     const identity = createProcessIdentity(runtimeState, req.hostIdentity);
     const context: WorkerSetupContext<R> = {
       identity,

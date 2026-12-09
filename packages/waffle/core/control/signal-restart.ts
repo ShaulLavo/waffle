@@ -72,12 +72,12 @@ export const DispatchFlags = freeze({
 /** Maximum nested host signal dispatch frames before deferring further recursion. */
 export const MAX_SIGNAL_NESTING = 64;
 
-export const SignalDispatchKind = {
+export const SignalDispatchKind = freeze({
   noDispatcher: "no-dispatcher",
   deferred: "deferred",
   capped: "capped",
   dispatched: "dispatched",
-} as const;
+} as const);
 type DispatchKind = typeof SignalDispatchKind;
 
 export type SignalDispatchResult =
