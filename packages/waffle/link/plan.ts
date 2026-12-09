@@ -22,7 +22,6 @@ import {
   sameSignature,
   type FunctionExport,
   type GlobalImport,
-  type GlobalType,
   type ModuleProfile,
 } from "./metadata.js";
 import { instantiateGroup, type LinkedGroup } from "./group.js";
@@ -124,9 +123,12 @@ export class PreparedLinkPlan {
         )
           invalid(member.id, "a memory group image cannot export the shared memory");
       });
+    const coreExports = new Set(
+      Array.from(WebAssembly.Module.exports(core.module), (entry) => entry.name),
+    );
     const libraries: MemberImage[] = [];
     for (const member of compiled.slice(1))
-      libraries.push({ ...member, self: await selectProviders(core, member) });
+      libraries.push({ ...member, self: await selectProviders(core, coreExports, member) });
     const importedAddresses = new Set(
       compiled
         .slice(1)
@@ -193,16 +195,14 @@ function sameSideFunction(
   return local;
 }
 
-/** A PIE core imports its stack pointer; a side shares that same imported global. */
-function coreGlobal(core: ModuleProfile, entry: GlobalImport): GlobalType | undefined {
-  const exported = core.globalExports.get(entry.name);
-  if (exported || !core.pie || entry.module !== "env") return exported;
-  return core.globalImports.find((global) => global.module === "env" && global.name === entry.name);
-}
-
 function requireCoreGlobal(core: ModuleProfile, member: string, entry: GlobalImport): void {
   const mutable = entry.module !== "GOT.mem" && entry.mutable;
-  const provider = coreGlobal(core, entry);
+  // A PIE core imports its stack pointer; a side shares that same imported global.
+  const provider =
+    core.globalExports.get(entry.name) ??
+    (core.pie && entry.module === "env"
+      ? core.globalImports.find((global) => global.module === "env" && global.name === entry.name)
+      : undefined);
   if (provider?.value === entry.value && provider.mutable === mutable) return;
   invalid(
     member,
@@ -211,10 +211,11 @@ function requireCoreGlobal(core: ModuleProfile, member: string, entry: GlobalImp
 }
 
 /** Core preempts; otherwise only a defined same-member export of the exact type binds. */
-async function selectProviders(core: ProfiledMember, member: ProfiledMember): Promise<SelfImage> {
-  const coreExports = new Set(
-    Array.from(WebAssembly.Module.exports(core.module), (entry) => entry.name),
-  );
+async function selectProviders(
+  core: ProfiledMember,
+  coreExports: ReadonlySet<string>,
+  member: ProfiledMember,
+): Promise<SelfImage> {
   const selfBound: string[] = [];
   for (const entry of member.profile.functionImports) {
     if (entry.module !== "env") continue;
