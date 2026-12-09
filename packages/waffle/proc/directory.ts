@@ -248,6 +248,24 @@ export function findDirectoryJob(
   }
   return undefined;
 }
+/** Recover an uncollected owned job by its leader PID even after the leader process row auto-reaped. */
+export function findOwnedDirectoryJobByLeader(
+  directory: SharedArrayBuffer,
+  ownerPid: number,
+  leaderPid: number,
+): number | undefined {
+  const table = slotTable(directory, true);
+  for (let slot = 0; slot < table.used; slot++) {
+    const group = readDirectoryGroup(directory, table, slot);
+    if (!group || group.leaderPid !== leaderPid || group.ownerPid !== ownerPid) continue;
+    try {
+      if (controlLoad(group.pending) >= 0) return group.id;
+    } catch (error) {
+      rethrowUnlessCollected(error);
+    }
+  }
+  return undefined;
+}
 function readDirectoryGroup(
   directory: SharedArrayBuffer,
   table: SlotTable,

@@ -50,6 +50,7 @@ import {
   isMissingRecordError,
   prepareReservedControls,
   recordSupervisorSignal,
+  resolveJobOf,
   resolveSpawnCommandPrograms,
   snapshot,
   spawnIdentity,
@@ -161,7 +162,7 @@ export class ProcessSupervisor {
     return this.table.job(id);
   }
   jobOf(pid: number): number {
-    return this.table.require(pid).job;
+    return resolveJobOf(this.table, pid);
   }
   registerOwnedJobCleanup(
     cleanup: (pid: number, result: ProcessExit) => void | Promise<void>,

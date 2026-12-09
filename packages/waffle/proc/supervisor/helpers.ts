@@ -489,6 +489,16 @@ async function waitRecordRetirement(record: ProcessRecord): Promise<void> {
   await record.stopping?.complete;
 }
 
+/** Resolve a process's job, falling back to an uncollected job led by `pid` after auto-reap. */
+export function resolveJobOf(table: ProcessTable, pid: number): number {
+  const record = table.get(pid);
+  if (record) return record.job;
+  for (const job of table.jobValues()) {
+    if (job.leaderPid === pid && !table.jobClaimed(job.id)) return job.id;
+  }
+  throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+}
+
 /** Kill and retire every record and job in `table` on supervisor teardown. */
 export function disposeSupervisorTable(
   table: ProcessTable,

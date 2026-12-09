@@ -20,8 +20,6 @@ mod imports {
     unsafe extern "C" {
         pub(super) fn spawn(ptr: *const u8, length: usize) -> i32;
         pub(super) fn job_of(pid: u32) -> i32;
-        pub(super) fn start_status(pid: u32) -> i32;
-        pub(super) fn waitid(idtype: i32, id: u32, options: i32, output: *mut u8) -> i32;
         pub(super) fn wait_job(job: u32, flags: u32, output: *mut u8) -> i32;
         pub(super) fn kill(pid: u32, signal: i32) -> i32;
         pub(super) fn kill_job(job: u32, signal: i32) -> i32;
@@ -99,23 +97,19 @@ impl Child {
         self.pid
     }
     /// Nonblocking. A cached outcome is returned only after the entire job is safe.
+    /// Reads the owned job's typed outcome directly so auto-reaped children (`SIG_IGN`/`SA_NOCLDWAIT`)
+    /// never fail with `ECHILD` or strand their job.
     pub fn try_wait(&mut self) -> Result<Option<Outcome>, Error> {
         if self.complete {
             return Ok(self.outcome);
         }
-        if self.outcome.is_none() {
-            self.outcome = wait_child(self.pid)?;
-        }
-        let Some(outcome) = self.outcome else {
+        let job = self.job.ok_or(Error::InvalidRecord)?;
+        let Some(outcome) =
+            wait_record("wait_job", |out| unsafe { imports::wait_job(job, 1, out) })?
+        else {
             return Ok(None);
         };
-        let Some(job) = self.job else {
-            self.complete = true;
-            return Ok(Some(outcome));
-        };
-        if wait_record("wait_job", |out| unsafe { imports::wait_job(job, 1, out) })?.is_none() {
-            return Ok(None);
-        }
+        self.outcome = Some(outcome);
         self.complete = true;
         Ok(Some(outcome))
     }
@@ -125,18 +119,15 @@ impl Child {
         if self.complete {
             return self.outcome.ok_or(Error::InvalidRecord);
         }
+        let job = self.job.ok_or(Error::InvalidRecord)?;
         loop {
             if let Some(signal) = take_signal()? {
                 self.cancel()?;
                 return Err(Error::Interrupted(signal));
             }
-            if self.outcome.is_none() {
-                self.outcome = wait_child(self.pid)?;
-            }
-            if self.outcome.is_some() {
+            if park(4, job)? {
                 return self.collect_job();
             }
-            self.park()?;
         }
     }
     /// SIGKILL the owned job, then wait for descriptor, filesystem and worker cleanup.
@@ -160,12 +151,6 @@ impl Child {
         self.complete = true;
         self.outcome.ok_or(Error::InvalidRecord)
     }
-    fn park(&self) -> Result<bool, Error> {
-        match (self.outcome, self.job) {
-            (Some(_), Some(job)) => park(4, job),
-            _ => park(2, self.pid),
-        }
-    }
 }
 impl Drop for Child {
     fn drop(&mut self) {
@@ -180,76 +165,6 @@ impl Drop for Child {
             );
         }
     }
-}
-
-const WAITID_P_PID: i32 = 1;
-const WAITID_WNOHANG: i32 = 1;
-const WAITID_WEXITED: i32 = 4;
-const WAITID_WNOWAIT: i32 = 0x0100_0000;
-const CLD_EXITED: i32 = 1;
-const CLD_KILLED: i32 = 2;
-const CLD_DUMPED: i32 = 3;
-
-fn decode_waitid_outcome(
-    bytes: [u8; 20],
-    start_errno: Option<u16>,
-) -> Result<Option<Outcome>, Error> {
-    let si_pid = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    if si_pid == 0 {
-        return Ok(None);
-    }
-    if let Some(errno) = start_errno {
-        return Ok(Some(Outcome::StartFailed(errno)));
-    }
-    let si_code = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let si_status = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    match si_code {
-        CLD_EXITED => Ok(Some(Outcome::Exited(si_status))),
-        CLD_KILLED | CLD_DUMPED
-            if (1..=64).contains(&si_status) && si_status != 32 && si_status != 33 =>
-        {
-            Ok(Some(Outcome::Signaled(si_status as u8)))
-        }
-        _ => Err(Error::InvalidRecord),
-    }
-}
-
-fn wait_child(pid: u32) -> Result<Option<Outcome>, Error> {
-    let mut peek = [0u8; 20];
-    let peek_rc = decode_host_result("waitid", unsafe {
-        imports::waitid(
-            WAITID_P_PID,
-            pid,
-            WAITID_WEXITED | WAITID_WNOHANG | WAITID_WNOWAIT,
-            peek.as_mut_ptr(),
-        )
-    })?;
-    if peek_rc != 0 {
-        return Err(Error::InvalidRecord);
-    }
-    let peek_pid = i32::from_le_bytes([peek[0], peek[1], peek[2], peek[3]]);
-    if peek_pid == 0 {
-        return Ok(None);
-    }
-    let start = unsafe { imports::start_status(pid) };
-    let start_errno = if start > 0 {
-        u16::try_from(start).ok()
-    } else {
-        None
-    };
-    let mut bytes = [0u8; 20];
-    let rc = decode_host_result("waitid", unsafe {
-        imports::waitid(
-            WAITID_P_PID,
-            pid,
-            WAITID_WEXITED | WAITID_WNOHANG,
-            bytes.as_mut_ptr(),
-        )
-    })?;
-    if rc != 0 {
-        return Err(Error::InvalidRecord);
-    }
-    decode_waitid_outcome(bytes, start_errno)
 }
 
 fn wait_record(

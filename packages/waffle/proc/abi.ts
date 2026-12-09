@@ -87,6 +87,7 @@ import {
   ExitCompletionError,
   ProcessErrno,
   ProcessError,
+  WaitIdOptions,
   checkedKillSignal,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
@@ -1124,10 +1125,15 @@ export class ProcessABI {
   private waitId(idtype: number, id: number, options: number, outPtr: number): number {
     const wake = this.options.wake ?? this.options.park;
     const word = wake ?? this.signalView.physicalInterrupt;
+    const watchesStateChange =
+      (options & (WaitIdOptions.WSTOPPED | WaitIdOptions.WCONTINUED)) !== 0;
     const hasRegisteredWake =
       wake !== undefined && this.options.service.registerWaitWake !== undefined;
+    const sharesServiceWake = wake !== undefined && sameWord(this.options.service.wake, wake);
+    // `registerWaitWake` only signals child exit; keep bounded rescans when host waits also
+    // watch stop/continue transitions without sharing the service wake word.
     const waitTimeout =
-      hasRegisteredWake || (wake !== undefined && sameWord(this.options.service.wake, wake))
+      sharesServiceWake || (hasRegisteredWake && !watchesStateChange)
         ? Infinity
         : UNREGISTERED_JOB_WAIT_MS;
     return runWaitIdImport(

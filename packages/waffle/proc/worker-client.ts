@@ -99,6 +99,7 @@ import {
   directorySlots,
   directoryJob,
   findDirectoryJob,
+  findOwnedDirectoryJobByLeader,
   probeDirectoryJob,
   probeDirectoryLogicalPid,
   directoryControls,
@@ -1006,7 +1007,14 @@ export class WorkerProcessClient {
     return result;
   }
   jobOf(pid: number): number {
-    return this.find(pid).job;
+    try {
+      return this.find(pid).job;
+    } catch (error) {
+      if (!(error instanceof ProcessError) || error.errno !== ProcessErrno.SRCH) throw error;
+    }
+    const owned = findOwnedDirectoryJobByLeader(this.options.transport.directory, this.pid, pid);
+    if (owned !== undefined) return owned;
+    throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
   }
   canSignal(callerPid: number, pid: number): boolean {
     if (callerPid !== this.pid) return false;

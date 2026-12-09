@@ -230,11 +230,13 @@ export function waitIdSupervisor(
 ): WaitIdResult | null {
   checkedWaitIdSelector(idtype, id);
   const checked = checkedWaitIdOptions(options);
-  const targetPgid = resolveTargetPgid(
-    idtype,
-    id,
-    () => recordPgid(host.parentRecord) ?? host.parentRecord.rootPid ?? host.parentRecord.pid,
-  );
+  const targetPgid = resolveTargetPgid(idtype, id, () => {
+    const pgid = recordPgid(host.parentRecord);
+    if (pgid === undefined) {
+      throw new ProcessError(ProcessErrno.SRCH, "caller process was collected");
+    }
+    return pgid;
+  });
   let matchedAny = false;
   for (let i = 0; i < host.records.length; i++) {
     const record = host.records[i]!;

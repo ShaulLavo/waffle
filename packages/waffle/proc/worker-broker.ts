@@ -1079,6 +1079,8 @@ export class WorkerProcessBroker {
       supervisor.reconcileCollectedJob(job.id);
     }
     for (const [pid, binding] of this.bindings) {
+      // Preset-outcome rows are published exclusively by `admitPresetOutcome` after owner confirmation.
+      if (binding.kind === "preset") continue;
       const record = supervisor.get(pid);
       try {
         const state = directoryState(bindingHandle(binding));

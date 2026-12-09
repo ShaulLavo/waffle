@@ -980,8 +980,12 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     });
     cleanups.push(() => broker.dispose());
 
-    // 1. Preset outcome under SIG_IGN: invisible to host waitid(WNOWAIT) during confirmation,
-    // and removed cleanly before any host waiter can see it once auto-reaped.
+    // 1. Preset outcome under SIG_IGN: invisible to host waitid(WNOWAIT) during confirmation
+    // even when broker.pump() runs, and emits exactly one exit event once confirmation settles.
+    const childExits: number[] = [];
+    supervisor.onChildExit((event) => {
+      if (event.pid === child.pid) childExits.push(event.pid);
+    });
     const child = spawnChildRow(env, { observeStart: true });
     markStarted(child.state.signals.outcome);
     claimOutcome(child.state.signals.outcome, { kind: "exited", code: 7 });
@@ -994,6 +998,10 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     );
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(confirmCalls).toEqual([child.pid]);
+    // Pumping while owner confirmation is in flight must not retire or expose the preset child.
+    broker.pump();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(childExits).toEqual([]);
     expect(
       supervisor.waitid(
         env.root.pid,
@@ -1009,12 +1017,139 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     confirmGate.resolve({ pid: confirmed.pid, job: confirmed.job, autoReaped: true });
     await pendingPreset;
 
+    expect(childExits).toEqual([child.pid]);
     expect(supervisor.get(child.pid)).toBeUndefined();
     expect(() =>
       supervisor.waitid(env.root.pid, WaitIdType.P_ALL, 0, WaitIdOptions.WEXITED),
     ).toThrow(expect.objectContaining({ errno: ProcessErrno.CHILD }));
     expect(readSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(0);
     expect(releaseSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(0);
+  });
+
+  test("blocking host waitid uses bounded recheck for WSTOPPED/WCONTINUED and Infinity for WEXITED-only", () => {
+    const env = makeS2a2OwnerEnv({ capacity: 8 });
+    const { supervisor, rootState } = makeSupervisorWithRoot(env);
+    const child = spawnChildRow(env);
+    markStarted(child.state.signals.outcome);
+    supervisor.admitPresetRecord(child.handle);
+
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const wake = new Int32Array(new SharedArrayBuffer(4));
+    const timeouts: number[] = [];
+    let onWait: (() => void) | undefined;
+    const abi = new ProcessABI({
+      processIdentity: rootState.processIdentity,
+      memory,
+      descriptors: new DescriptorTable(),
+      fs: new TestVfs(),
+      pid: env.root.pid,
+      signals: rootState.signals,
+      service: supervisor,
+      wake,
+      wait(ms) {
+        timeouts.push(ms);
+        onWait?.();
+      },
+    });
+
+    // WSTOPPED uses bounded timeout (not Infinity) so stop published after parking is observed.
+    onWait = () => {
+      onWait = undefined;
+      publishWaitStopEvent(child.state.signals.outcome, Signal.SIGSTOP);
+    };
+    expect(abi.imports.waitid!(WaitIdType.P_PID, child.pid, WaitIdOptions.WSTOPPED, 64)).toBe(0);
+    expect(timeouts).toEqual([10]);
+    expect(readWaitIdStruct(memory, 64)).toMatchObject({
+      siPid: child.pid,
+      siCode: SigchldCode.CLD_STOPPED,
+      siStatus: Signal.SIGSTOP,
+    });
+
+    // WCONTINUED also uses bounded timeout.
+    timeouts.length = 0;
+    onWait = () => {
+      onWait = undefined;
+      publishWaitContEvent(child.state.signals.outcome);
+    };
+    expect(abi.imports.waitid!(WaitIdType.P_PID, child.pid, WaitIdOptions.WCONTINUED, 64)).toBe(0);
+    expect(timeouts).toEqual([10]);
+    expect(readWaitIdStruct(memory, 64)).toMatchObject({
+      siPid: child.pid,
+      siCode: SigchldCode.CLD_CONTINUED,
+      siStatus: Signal.SIGCONT,
+    });
+
+    // WEXITED-only keeps Infinity when registerWaitWake covers child exits.
+    timeouts.length = 0;
+    onWait = () => {
+      onWait = undefined;
+      claimOutcome(child.state.signals.outcome, { kind: "exited", code: 21 });
+      serveChildConfirmed(env.image.root, child.handle.slot, child.pid);
+      supervisor.finalizePresetRecord(
+        supervisor.get(child.pid)!,
+        { kind: "exited", code: 21, status: 21 },
+        false,
+      );
+    };
+    expect(abi.imports.waitid!(WaitIdType.P_PID, child.pid, WaitIdOptions.WEXITED, 64)).toBe(0);
+    expect(timeouts).toEqual([Infinity]);
+    expect(readWaitIdStruct(memory, 64)).toMatchObject({
+      siPid: child.pid,
+      siCode: SigchldCode.CLD_EXITED,
+      siStatus: 21,
+    });
+  });
+
+  test("jobOf recovers an auto-reaped child's owned job until waitJob collects its typed outcome", () => {
+    const env = makeS2a2OwnerEnv({ capacity: 16 });
+    expect(
+      serveGuestSignalDisposition(env.image, Signal.SIGCHLD, RuntimeSignalMode.IGNORE).result,
+    ).toBe(0);
+    const { supervisor } = makeSupervisorWithRoot(env);
+    const client = new WorkerProcessClient({
+      transport: env.root,
+      descriptors: new DescriptorTable(),
+      codec: {
+        export() {
+          throw new Error("unused");
+        },
+        import() {
+          throw new Error("unused");
+        },
+        discard() {},
+      },
+      postMessage() {},
+    });
+
+    const child = spawnChildRow(env, { newJob: true });
+    const expectedJob = child.state.job;
+    const admitted = supervisor.admitPresetRecord(child.handle);
+    markStarted(child.state.signals.outcome);
+    claimOutcome(child.state.signals.outcome, { kind: "exited", code: 37 });
+    returnDirectoryProcess(child.handle);
+    const confirmed = serveChildConfirmed(env.image.root, child.handle.slot, child.pid);
+    expect(confirmed.autoReaped).toBe(true);
+    supervisor.finalizePresetRecord(
+      admitted.record,
+      { kind: "exited", code: 37, status: 37 },
+      true,
+    );
+
+    // Process row is already gone, yet jobOf still resolves the uncollected owned job.
+    expect(findDirectoryProcess(env.root, child.pid)).toBeUndefined();
+    expect(supervisor.get(child.pid)).toBeUndefined();
+    expect(client.jobOf(child.pid)).toBe(expectedJob);
+    expect(supervisor.jobOf(child.pid)).toBe(expectedJob);
+
+    // waitJob collects the job and returns the leader's exact typed outcome; afterwards jobOf -> SRCH.
+    expect(client.waitJob(env.root.pid, expectedJob)).toEqual({
+      kind: "exited",
+      code: 37,
+      status: 37,
+    });
+    expect(() => client.jobOf(child.pid)).toThrow(
+      expect.objectContaining({ errno: ProcessErrno.SRCH }),
+    );
   });
 
   test("rejected-spawn finalizer routes confirmation through ProcessOwner so observeStart receipt records terminal errno", async () => {
