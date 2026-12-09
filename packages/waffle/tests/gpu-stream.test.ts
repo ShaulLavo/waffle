@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -84,6 +92,32 @@ describe("pinned C schema and generator", () => {
     expect(gpuStreamStep?.command).toEqual(["bun", "run", "check:gpu-stream"]);
     expect(manifest.scripts["check:gpu-stream"]).toBe("bun tooling/gpu-stream.ts --check");
   }, 75_000);
+
+  test("a stalled config sync or formatter stops at the caller's signal", async () => {
+    const shims = scratch();
+    // `standards sync` runs under node; the formatter runs under bun.
+    const stages = [
+      { tool: "node", error: "standards sync stopped" },
+      { tool: "bun", error: "oxfmt stopped" },
+    ];
+    try {
+      for (const { tool, error } of stages) {
+        const bin = join(shims, tool);
+        const started = join(shims, `${tool}.started`);
+        mkdirSync(bin);
+        writeFileSync(join(bin, tool), `#!/bin/sh\ntouch '${started}'\nexec sleep 60\n`, {
+          mode: 0o755,
+        });
+        const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+        await expect(
+          generate(root, true, { signal: AbortSignal.timeout(1_000), env }),
+        ).rejects.toThrow(error);
+        expect(existsSync(started), `${tool} shim ran`).toBe(true);
+      }
+    } finally {
+      rmSync(shims, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   test("rejects stale TS, C, adapter and independent fixture inputs without rewriting", async () => {
     const path = scratch();
