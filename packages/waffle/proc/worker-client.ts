@@ -196,6 +196,7 @@ import {
   type WorkerProcessTransport,
   type WorkerSpawnDescription,
 } from "./owner/worker-transport.js";
+import { ProcOperation } from "./owner/proc-operation.js";
 export {
   confirmWorkerProcessJob,
   createWorkerProcessTransport,
@@ -353,7 +354,7 @@ export class WorkerProcessClient {
       published = true;
       this.options.postMessage({
         type: "runtime-proc",
-        operation: "exec",
+        operation: ProcOperation.EXEC,
         transport: staged,
         request: {
           executable: snapshot.executable,
@@ -426,7 +427,7 @@ export class WorkerProcessClient {
     try {
       this.options.postMessage({
         type: "runtime-proc",
-        operation: "exec-access",
+        operation: ProcOperation.EXEC_ACCESS,
         transport: this.options.transport,
         path,
         cwd,
@@ -774,7 +775,7 @@ export class WorkerProcessClient {
       () => {
         this.options.postMessage({
           type: "runtime-proc",
-          operation: "reap-process",
+          operation: ProcOperation.REAP_PROCESS,
           transport: this.options.transport,
         });
       },
@@ -793,7 +794,7 @@ export class WorkerProcessClient {
       });
       this.options.postMessage({
         type: "runtime-proc",
-        operation: "reap-process",
+        operation: ProcOperation.REAP_PROCESS,
         transport: this.options.transport,
       });
       return result;
@@ -853,7 +854,7 @@ export class WorkerProcessClient {
     const result = collectDirectoryJob(this.options.transport.directory, group.slot, job);
     this.options.postMessage({
       type: "runtime-proc",
-      operation: "reap-job",
+      operation: ProcOperation.REAP_JOB,
       transport: this.options.transport,
       job,
     });
@@ -1165,7 +1166,7 @@ export class WorkerProcessClient {
     wakeWorkerProcess(this.options.transport);
     this.options.postMessage({
       type: "runtime-proc",
-      operation: "signal",
+      operation: ProcOperation.SIGNAL,
       transport: this.options.transport,
       targets: [target.pid],
     });
@@ -1361,7 +1362,7 @@ export class WorkerProcessClient {
     const { pid, transport, notify } = this.completion;
     wakeWorkerProcess(transport);
     settleDirectoryJobLifetimes(transport.directory);
-    notify({ type: "runtime-proc", operation: "exit", transport, targets: [pid] });
+    notify({ type: "runtime-proc", operation: ProcOperation.EXIT, transport, targets: [pid] });
   }
   /**
    * Select this process's ordinary terminal outcome, an exit status or a terminating signal, and

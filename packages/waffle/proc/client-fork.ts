@@ -63,6 +63,7 @@ import {
   writeOwnerForkReserveFixed,
 } from "./owner/request-codec.js";
 import { NodeKinds } from "../core/node-kinds.js";
+import { ProcOperation } from "./owner/proc-operation.js";
 
 export interface ForkLaneContext {
   readonly transport: WorkerProcessTransport;
@@ -247,7 +248,7 @@ function precommitForkExec(
   try {
     ctx.postMessage({
       type: "runtime-proc",
-      operation: "fork-exec-resolve",
+      operation: ProcOperation.FORK_EXEC_RESOLVE,
       transport: ctx.transport,
       requestId,
       reservationPid,
