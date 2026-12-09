@@ -1744,6 +1744,9 @@ describe("content-addressed corresponding source archive", () => {
       ["tools/a.ts", 'import { b } from "./b.ts";\nimport x from "node:fs";\n'],
       ["tools/b.ts", 'export { c } from "./c.ts";\nimport "../packages/waffle/p.ts";\n'],
       ["tools/c.ts", "export const c = 1;\n"],
+      ["tools/lazy.ts", 'const { e } = await import("./e.ts");\nawait import("node:fs");\n'],
+      ["tools/e.ts", "export const e = 1;\n"],
+      ["tools/computed.ts", "await import(`./${name}.ts`);\n"],
       ["tools/unrelated.ts", 'import "./d.ts";\n'],
     ]);
     const read = (path: string) => {
@@ -1755,6 +1758,8 @@ describe("content-addressed corresponding source archive", () => {
       "tools/c.ts",
     ]);
     expect(importedToolPaths(["tools/c.ts"], read)).toEqual([]);
+    expect(importedToolPaths(["tools/lazy.ts"], read)).toEqual(["tools/e.ts"]);
+    expect(() => importedToolPaths(["tools/computed.ts"], read)).toThrow(/non-literal dynamic import/);
   });
 
   test("a tracked link among the build tools is archived as the bytes of its target and the tools load from the extracted archive", async () => {

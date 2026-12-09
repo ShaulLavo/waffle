@@ -86,7 +86,10 @@ export const REQUIRED_WASM_BUILD_TOOLS = [
   "packages/waffle/package.json",
 ].concat(Array.from(wasiLibcBuildInputs, (path) => `packages/waffle/${path}`));
 
-const TOOL_SIBLING_IMPORT = /\b(?:from|import)\s+["']\.\/([\w.-]+\.ts)["']/g;
+/** `from "./x.ts"`, `import "./x.ts"` and the literal dynamic form `import("./x.ts")`. */
+const TOOL_SIBLING_IMPORT = /\b(?:from|import)\s*\(?\s*["']\.\/([\w.-]+\.ts)["']/g;
+/** A dynamic import whose specifier is not a string literal cannot be followed statically. */
+const NON_LITERAL_DYNAMIC_IMPORT = /\bimport\s*\(\s*(?!["'])/;
 
 /**
  * The sibling tools that `paths` import, transitively. An archive must carry exactly what its own
@@ -104,6 +107,10 @@ export function importedToolPaths(
     const bytes = path.startsWith("tools/") ? read(path) : undefined;
     if (!bytes) continue;
     const source = Buffer.from(bytes).toString("utf8");
+    assert.ok(
+      !NON_LITERAL_DYNAMIC_IMPORT.test(source),
+      `${path}: non-literal dynamic import; the archive's required tools cannot be derived`,
+    );
     for (const match of source.matchAll(TOOL_SIBLING_IMPORT)) {
       const sibling = `tools/${match[1]}`;
       if (seen.has(sibling)) continue;
