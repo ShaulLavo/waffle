@@ -1099,4 +1099,43 @@ describe("owner doorbell", () => {
       tick.stop();
     }
   });
+
+  test("a scan that keeps throwing surfaces its fault and restarts on a later task, not recursively", async () => {
+    const { doorbell, guest, owner } = area();
+    const tick = new WakeTick(HANG_MS * 10);
+    const fault = new Error("scan fault");
+    let faulty = true;
+    let scans = 0;
+    const served: number[] = [];
+    const servedOne = deferred();
+    const faults: unknown[] = [];
+    const scanner = new OwnerDoorbell(
+      doorbell,
+      (_key, request) => {
+        served.push(request.id);
+        servedOne.resolve();
+      },
+      tick,
+      undefined,
+      () => {
+        scans++;
+        if (faulty) throw fault;
+      },
+      (error) => faults.push(error),
+    );
+    try {
+      scanner.add(1, owner);
+      // A synchronous restart would rescan, throw again and recurse until the stack overflows.
+      expect(scans).toBe(1);
+      expect(faults).toEqual([fault]);
+      // Nothing scans until the deferred restart, which serves the request published meanwhile.
+      faulty = false;
+      const id = guest.publish(new Uint8Array(1));
+      await Promise.race([servedOne.promise, Bun.sleep(HANG_MS)]);
+      expect(served).toEqual([id]);
+    } finally {
+      scanner.stop();
+      tick.stop();
+    }
+  });
 });
