@@ -67,7 +67,7 @@ test("render immediates preserve offset, replace only pointer/size, and reject m
     (entry) => entry.name === "render_pass_encoder.set_immediates",
   );
   if (!selected) throw new Error("Missing immediate call");
-  Reflect.set(selected.lowering, "span", { pointer: "data", size: "data_size" });
+  record(selected.lowering).span = { pointer: "data", size: "data_size" };
   expect(() => compileSchema(yaml, broken)).toThrow("lowering");
   const bytes = encodeGpuCommand(gpuStream, "render_pass_encoder.set_immediates", {
     offset: 4,

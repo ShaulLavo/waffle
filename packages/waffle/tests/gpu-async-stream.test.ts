@@ -73,7 +73,7 @@ test("G2 generator checks mutable outputs, exact returns, callbacks and reserved
     expect(() => compileSchema(yaml, input)).toThrow();
   };
   alter((s) => {
-    Reflect.deleteProperty(record(s.cOutput), "adapter.get_features");
+    delete record(s.cOutput)["adapter.get_features"];
   });
   alter((s) => {
     record(list(s.calls)[106]).cReturn = "void";

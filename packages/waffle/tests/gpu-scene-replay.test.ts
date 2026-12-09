@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { decodeCall } from "../browser/gpu/codec.ts";
 import { DescriptorLowering } from "../browser/gpu/lowering.ts";
 import { GpuProtocolError, GPU_TERMINAL } from "../browser/gpu/protocol.ts";
@@ -23,6 +23,8 @@ import {
   samplerDescriptor,
   textureDescriptor,
 } from "./fixtures/gpu/scene-fixture.ts";
+
+afterEach(() => mock.restore());
 
 function sceneTarget() {
   const target = new RecordingTarget();
@@ -398,7 +400,7 @@ test("native invalid creations remain usable native identities, JS exceptions be
     expect(last(calls, "createBuffer").args).toEqual([
       { label: "", usage: 0, size: 0, mappedAtCreation: false },
     ]);
-    Reflect.set(target.device, "createTexture", () => {
+    spyOn(target.device, "createTexture").mockImplementation(() => {
       throw new TypeError("native descriptor conversion");
     });
     create(connection, "texture", 5, textureDescriptor());
