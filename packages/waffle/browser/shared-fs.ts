@@ -20,9 +20,15 @@ import {
   SiblingLaneMap,
 } from "../vfs/worker/park-registry.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
-import { contextCharge, type ChargedLane, type ChargedLanes } from "./shared-fs-lanes.js";
-import { allocateSharedControl } from "../memory/control.js";
-import { bytes, type BufferCharge, type RuntimeReservations } from "../memory/reservations.js";
+import {
+  FilesystemBuffers,
+  chargeContext,
+  ledgerBackings,
+  ownCells,
+  type ChargedLane,
+  type ChargedLanes,
+} from "./shared-fs-lanes.js";
+import { bytes, type RuntimeReservations } from "../memory/reservations.js";
 import { REVOCATION_WORD, RevocationState } from "../core/shared-fs-cells.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { LastRefDrop } from "../vfs/kernel/ofd.js";
@@ -37,7 +43,6 @@ import type {
 } from "../vfs/public/types.js";
 import {
   VFS_LANE_BYTES,
-  VFS_SLOT_TABLE_BYTES,
   allocateVfsIdentity,
   beginLaneAttach,
   createIdentityAllocator,
@@ -61,7 +66,6 @@ import {
   type ReadFileOptions,
   RuntimeStartupStage,
   type RuntimeStartupObserver,
-  type SharedBufferAllocator,
   type VfsConnection,
   type VfsDescriptor,
   type VfsIdentity,
@@ -255,6 +259,8 @@ export class SharedFilesystem {
   private readonly allocator: SharedArrayBuffer;
   private readonly ownerStates: SharedArrayBuffer;
   private readonly rootRevocation: SharedArrayBuffer;
+  /** Their ledger charges. Every Worker given an identity maps all three. */
+  private readonly filesystemBuffers: FilesystemBuffers;
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
   private readonly publicReady: Promise<void>;
@@ -387,30 +393,33 @@ export class SharedFilesystem {
     this.releaseAuthorityLane = reservations
       ? (sab) => reservations.release("control", sab)
       : undefined;
-    // Without a ledger, the realm's installed allocator, if any, charges them.
-    const ledger =
-      (label: "control" | "owner-states"): SharedBufferAllocator =>
-      (length) =>
-        reservations
-          ? reservations.buffer(label, { kind: "fixed-buffer", length: bytes(length) })
-          : allocateSharedControl(length);
-    this.allocator = createIdentityAllocator(ledger("control"));
-    this.ownerStates = createOwnerStatesBuffer(ledger("owner-states"));
-    this.rootRevocation = ledger("control")(VFS_CELL_BYTES);
     this.machineId = machineIdFor(options.machineId, storage);
     this.embedderKernel = embedderKernel;
     this.onStateChange = options.onStateChange;
     this.descriptor = getVfsDescriptor(storage);
     const workspace = options.name ?? "waffle-workspace";
-    // Allocate the root lane before any Worker exists, so a failed allocation owns no Worker.
-    this.rootIdentity = this.mintIdentity();
-    // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
-    const opfsIo =
-      storage === StorageBackend.OPFS && !options.mounts
-        ? deriveOpfsWorker(options.worker)
-        : undefined;
+    // Allocate every backing before any Worker exists, so a failed allocation owns no Worker,
+    // and return what was charged: nothing received it.
+    let opfsIo: PageOpfsIo | undefined;
+    let mounts: ReturnType<typeof kernelMounts>;
+    const buffers = new FilesystemBuffers(reservations);
+    this.filesystemBuffers = buffers;
+    try {
+      this.allocator = createIdentityAllocator(buffers.allocator("control"));
+      this.ownerStates = createOwnerStatesBuffer(buffers.allocator("owner-states"));
+      this.rootRevocation = buffers.allocator("control")(VFS_CELL_BYTES);
+      this.rootIdentity = this.mintIdentity();
+      // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
+      opfsIo =
+        storage === StorageBackend.OPFS && !options.mounts
+          ? deriveOpfsWorker(options.worker)
+          : undefined;
+      mounts = kernelMounts(options.mounts, storage, workspace, opfsIo?.mount);
+    } catch (error) {
+      buffers.releaseUnpublished();
+      throw error;
+    }
     this.opfsIo = opfsIo;
-    const mounts = kernelMounts(options.mounts, storage, workspace, opfsIo?.mount);
     let worker: Worker;
     try {
       worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
@@ -419,6 +428,7 @@ export class SharedFilesystem {
       opfsIo?.mount.opfsPort.close();
       opfsIo?.mount.opfsControl.close();
       stopAfterFailure(error, () => opfsIo?.stop(false));
+      buffers.releaseUnpublished();
       throw error;
     }
     this.kernelWorker = worker;
@@ -612,48 +622,19 @@ export class SharedFilesystem {
     const identity = this.mintIdentity();
     this.reservations?.expose(identity.sab);
     this.reservations?.expose(identity.slotTable);
-    for (const cell of this.ownCells(identity)) this.reservations?.expose(cell);
+    for (const cell of ownCells(identity)) this.reservations?.expose(cell);
     return identity;
   }
 
   /** Every new identity backing comes from this runtime's ledger; a standalone facade has none. */
   private mintBackings(): VfsIdentityBackings | undefined {
-    const reservations = this.reservations;
-    if (!reservations) return undefined;
-    let lane: { readonly sab: SharedArrayBuffer; readonly spare: boolean } | undefined;
-    return {
-      allocateLane: () => {
-        const spare = this.spareLanes.pop();
-        const sab =
-          spare ??
-          reservations.buffer("filesystem-root", {
-            kind: "fixed-buffer",
-            length: bytes(VFS_LANE_BYTES),
-          });
-        lane = { sab, spare: spare !== undefined };
-        return sab;
-      },
-      allocateSlotTable: () =>
-        this.spareSlotTables.pop() ??
-        reservations.buffer("filesystem-slot-table", {
-          kind: "fixed-buffer",
-          length: bytes(VFS_SLOT_TABLE_BYTES),
-        }),
-      allocateCell: () =>
-        reservations.buffer("filesystem-cell", {
-          kind: "fixed-buffer",
-          length: bytes(VFS_CELL_BYTES),
-        }),
-      rollback: (sab) => {
-        if (sab !== lane?.sab) return reservations.release("filesystem-cell", sab);
-        if (lane.spare && !this.disposed && this.spareLanes.length < SPARE_LANES) {
-          new Uint8Array(sab).fill(0);
-          this.spareLanes.push(sab);
-          return;
-        }
-        reservations.release("filesystem-root", sab);
-      },
-    };
+    if (!this.reservations) return undefined;
+    return ledgerBackings(
+      this.reservations,
+      this.spareLanes,
+      this.spareSlotTables,
+      () => !this.disposed && this.spareLanes.length < SPARE_LANES,
+    );
   }
 
   private mintIdentity(): VfsIdentity {
@@ -680,12 +661,17 @@ export class SharedFilesystem {
   /** Record a ledger lane (and optional context slot table) under the process holding it. */
   private chargeLane(identity: VfsIdentity, chargeSlotTable = true): VfsIdentity {
     const charge = this.reservations?.charge("filesystem-root", identity.sab);
-    const slotTableCharge = chargeSlotTable ? this.chargeContext(identity) : undefined;
+    const context =
+      chargeSlotTable && this.reservations ? chargeContext(this.reservations, identity) : undefined;
+    const slotTableCharge = context?.charge;
     if (!charge && !slotTableCharge) return identity;
     const charged: ChargedLanes = this.chargedLanes.get(identity.pid) ?? { lanes: new Map() };
     this.pruneDetachedLanes(charged);
     if (charge) charged.lanes.set(identity.laneId, { charge });
-    if (slotTableCharge && !charged.slotTable) charged.slotTable = { charge: slotTableCharge };
+    if (context && !charged.slotTable) {
+      charged.slotTable = { charge: context.charge };
+      charged.cells = context.cells;
+    }
     this.chargedLanes.set(identity.pid, charged);
     if (this.lanesHandedOut || this.exposedPids.has(identity.pid) || charged.exposed) {
       charged.exposed = true;
@@ -693,22 +679,6 @@ export class SharedFilesystem {
       slotTableCharge?.expose();
     }
     return identity;
-  }
-
-  /** The slot table with the identity's own cells; the runtime-wide revocation is not one. */
-  private chargeContext(identity: VfsIdentity): BufferCharge | undefined {
-    const reservations = this.reservations;
-    if (!reservations) return undefined;
-    const slotTable = reservations.charge("filesystem-slot-table", identity.slotTable);
-    if (!slotTable) return undefined;
-    const cells = this.ownCells(identity).flatMap(
-      (cell) => reservations.charge("filesystem-cell", cell) ?? [],
-    );
-    return contextCharge([slotTable].concat(cells));
-  }
-
-  private ownCells(identity: VfsIdentity): SharedArrayBuffer[] {
-    return [identity.sections].concat(identity.revocations.slice(1));
   }
 
   private laneCanRefund(pid: number): boolean {
@@ -853,9 +823,11 @@ export class SharedFilesystem {
     const exposed = this.exposedPids.delete(identity.pid);
     const posted = this.postedPids.delete(identity.pid);
     if (!unmapped) {
-      // Unproven exit: keep lanes and slot table in debt across disposal and wrapper collection.
+      // Unproven exit: keep lanes and slot table in debt across disposal and wrapper collection,
+      // and the filesystem-wide buffers too, which that Worker also maps.
       for (const lane of charged?.lanes.values() ?? []) lane.charge.unproven();
       charged?.slotTable?.charge.unproven();
+      this.filesystemBuffers.unproven();
       return;
     }
     if (!charged) return;
@@ -865,6 +837,9 @@ export class SharedFilesystem {
       // kernel-retirement reaction.
       for (const lane of charged.lanes.values()) lane.charge.undefer();
       charged.slotTable?.charge.undefer();
+      // An embedder kernel received the lane and slot table, never the cells: unless the
+      // identity itself was handed out, which exposed them, they return now.
+      for (const cell of charged.cells ?? []) cell.release();
       return;
     }
     this.releaseChargeOnKernel(charged, () => {
@@ -1198,7 +1173,7 @@ export class SharedFilesystem {
     }
     // A spare belongs to the next identity that takes it; this pid had no other lane. Its cells
     // are never reused, and no image received them.
-    for (const cell of this.ownCells(identity)) this.reservations?.release("filesystem-cell", cell);
+    for (const cell of ownCells(identity)) this.reservations?.release("filesystem-cell", cell);
     const charged = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
     const lanePosted = Boolean(charged?.lanes.get(identity.laneId)?.pinned);

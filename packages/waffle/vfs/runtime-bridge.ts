@@ -178,6 +178,14 @@ export type LaneAllocator = () => SharedArrayBuffer;
 /** Returns one fresh fixed shared buffer of `length` bytes. */
 export type SharedBufferAllocator = (length: number) => SharedArrayBuffer;
 
+/** Which of an identity's backings a rollback returns. */
+export const VfsBacking = {
+  Cell: "cell",
+  Lane: "lane",
+  SlotTable: "slot-table",
+} as const;
+export type VfsBacking = (typeof VfsBacking)[keyof typeof VfsBacking];
+
 /**
  * Where one identity's shared backings come from: the page runtime supplies its shared-memory
  * ledger. Without one, a standalone embedding constructs them natively.
@@ -188,8 +196,8 @@ export interface VfsIdentityBackings {
   readonly allocateSlotTable: () => SharedArrayBuffer;
   /** Returns one fresh `VFS_CELL_BYTES` section or revocation cell. */
   readonly allocateCell: () => SharedArrayBuffer;
-  /** Returns a cell or lane this mint allocated when a later backing is refused. */
-  readonly rollback: (backing: SharedArrayBuffer) => void;
+  /** Returns a backing this mint allocated when it or a later one is refused or malformed. */
+  readonly rollback: (backing: SharedArrayBuffer, kind: VfsBacking) => void;
 }
 
 const standaloneBuffer: SharedBufferAllocator = (length) =>
@@ -203,9 +211,11 @@ const standaloneBackings: VfsIdentityBackings = {
 
 /** One idle lane serving `ownerEpoch`, from `allocateLane` or, without a ledger, fresh. */
 export function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
-  const sab = (allocateLane ?? standaloneBackings.allocateLane)();
-  if (sharedArrayBufferByteLength(sab) !== LANE_TOTAL_BYTES)
-    throw new RangeError("VFS lane has the wrong size");
+  return resetLane((allocateLane ?? standaloneBackings.allocateLane)(), ownerEpoch);
+}
+
+function resetLane(sab: SharedArrayBuffer, ownerEpoch: number): SharedArrayBuffer {
+  sized(sab, LANE_TOTAL_BYTES, "VFS lane");
   const ctrl = new Int32ArrayConstructor(sab, 0, 64);
   atomicsStore(ctrl, WORD_STATE, LaneState.IDLE);
   atomicsStore(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
@@ -238,19 +248,23 @@ function allocateIdentityBuffers(
   backings: VfsIdentityBackings,
   ownerEpoch: number,
 ): IdentityBuffers {
-  const allocated: SharedArrayBuffer[] = [];
-  const keep = (sab: SharedArrayBuffer) => {
-    allocated.push(sab);
+  // Each backing is recorded before it is checked, so a malformed one is returned too.
+  const allocated: { readonly sab: SharedArrayBuffer; readonly kind: VfsBacking }[] = [];
+  const keep = (sab: SharedArrayBuffer, kind: VfsBacking) => {
+    allocated.push({ sab, kind });
     return sab;
   };
   try {
-    const sections = sized(keep(backings.allocateCell()), VFS_CELL_BYTES, "VFS cell");
-    const ownRevocation = sized(keep(backings.allocateCell()), VFS_CELL_BYTES, "VFS cell");
-    const sab = keep(initializeLane(backings.allocateLane, ownerEpoch));
-    const slotTable = sized(backings.allocateSlotTable(), VFS_SLOT_TABLE_BYTES, "VFS slot table");
+    const sections = keep(backings.allocateCell(), VfsBacking.Cell);
+    const ownRevocation = keep(backings.allocateCell(), VfsBacking.Cell);
+    sized(sections, VFS_CELL_BYTES, "VFS cell");
+    sized(ownRevocation, VFS_CELL_BYTES, "VFS cell");
+    const sab = resetLane(keep(backings.allocateLane(), VfsBacking.Lane), ownerEpoch);
+    const slotTable = keep(backings.allocateSlotTable(), VfsBacking.SlotTable);
+    sized(slotTable, VFS_SLOT_TABLE_BYTES, "VFS slot table");
     return { sections, ownRevocation, sab, slotTable };
   } catch (error) {
-    for (const backing of allocated.reverse()) backings.rollback(backing);
+    for (const { sab, kind } of allocated.reverse()) backings.rollback(sab, kind);
     throw error;
   }
 }
