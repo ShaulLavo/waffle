@@ -1,5 +1,10 @@
 import { createContext, runInContext } from "node:vm";
 import { NOTIFICATION_STATE_BYTES, notificationParker } from "./notification-park.js";
+import {
+  NotificationCell,
+  NotificationFence,
+  NotificationPark,
+} from "../../browser/notification-layout.js";
 import type { NotificationRelayRequest } from "../../browser/notification-relay.js";
 
 // Control native settlement order while executing the actual relay source, without adding a
@@ -18,6 +23,8 @@ export async function controlledNotificationRelay() {
   const context = createContext({
     Atomics,
     Array,
+    NotificationCell,
+    NotificationPark,
     connection: { id: 1, port, state },
     waits,
     postMessage: (value: unknown) => notices.push(value),
@@ -38,6 +45,7 @@ export async function controlledNotificationRelay() {
   if (source.split(binding).length !== 2) throw new Error("expected one relay wait binding");
   const script = source
     .replace(/import \{[^}]+\} from "\.\/notification-blocking-wait\.js";\n/, "")
+    .replace(/import \{[^}]+\} from "\.\/notification-layout\.js";\n/, "")
     .replace(binding, "globalThis.controlledWaiters()");
   runInContext(new Bun.Transpiler({ loader: "ts" }).transformSync(script), context);
   runInContext(
@@ -51,9 +59,9 @@ export async function controlledNotificationRelay() {
   );
   const park = () => void parker.park();
   const dispose = () => {
-    Atomics.store(state, 1, 1);
-    Atomics.add(state, 0, 1);
-    Atomics.notify(state, 0);
+    Atomics.store(state, NotificationCell.Fence, NotificationFence.Closed);
+    Atomics.add(state, NotificationCell.Sequence, 1);
+    Atomics.notify(state, NotificationCell.Sequence);
     send({ type: "dispose" });
   };
   return {

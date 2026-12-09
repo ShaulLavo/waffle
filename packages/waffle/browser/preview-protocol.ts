@@ -1,4 +1,6 @@
 // Preview transport between the service worker and pages hosting a server.
+import { HttpMethod } from "./net/net-constants.js";
+
 const PREVIEW_FRAMING_HEADERS = new Set([
   "connection",
   "keep-alive",
@@ -12,7 +14,7 @@ export function isPreviewFramingHeader(name: string): boolean {
 }
 
 export function isBodylessPreviewResponse(method: string, status: number): boolean {
-  return method === "HEAD" || BODYLESS_PREVIEW_STATUSES.has(status);
+  return method === HttpMethod.Head || BODYLESS_PREVIEW_STATUSES.has(status);
 }
 
 export interface PreviewAsk {

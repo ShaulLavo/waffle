@@ -1,4 +1,12 @@
-import { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET } from "./tcp-status.js";
+import {
+  NetModuleError,
+  TCP_IN_USE,
+  TCP_REFUSED,
+  TCP_PIPE,
+  TCP_INVALID,
+  TCP_RESET,
+} from "./tcp-status.js";
+import { IpFamily, TcpReplyCell, TcpReplyDone } from "./net-constants.js";
 import { AGAIN, ERROR, UNSUPPORTED, type PeerAddr } from "./protocol.js";
 import {
   loadBufferNetworkModule,
@@ -106,31 +114,31 @@ const PATH_BACKLOG = 64;
 const bindingKey = (key: SocketKey) => `${key.rootIno}:${key.mountKey}:${key.ino}`;
 function status(value: number): number {
   switch (value) {
-    case -1:
+    case NetModuleError.WouldBlock:
       return AGAIN;
-    case -2:
+    case NetModuleError.InvalidInput:
       return TCP_INVALID;
-    case -3:
+    case NetModuleError.AddrInUse:
       return TCP_IN_USE;
-    case -5:
+    case NetModuleError.ConnectionRefused:
       return TCP_REFUSED;
-    case -6:
+    case NetModuleError.BrokenPipe:
       return TCP_PIPE;
-    case -10:
+    case NetModuleError.Unsupported:
       return UNSUPPORTED;
     default:
       return value < 0 ? ERROR : value;
   }
 }
 function kind(local: Omit<PeerAddr, "port">): number {
-  if (local.family === "IPv4") return local.address === "0.0.0.0" ? 40 : 4;
+  if (local.family === IpFamily.V4) return local.address === "0.0.0.0" ? 40 : 4;
   return local.address === "::" ? 60 : 6;
 }
 function target(host: string | undefined, local: PeerAddr): number {
-  if (host === undefined) return local.family === "IPv4" ? 4 : 6;
+  if (host === undefined) return local.family === IpFamily.V4 ? 4 : 6;
   const address = tcpAddress(host);
   if (!address) return 0;
-  return address.family === "IPv4" ? 4 : 6;
+  return address.family === IpFamily.V4 ? 4 : 6;
 }
 function address(bytes: Uint8Array): PeerAddr {
   const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -139,7 +147,7 @@ function address(bytes: Uint8Array): PeerAddr {
   const loopback = mapped ? "::ffff:127.0.0.1" : "::1";
   return {
     address: v4 ? "127.0.0.1" : loopback,
-    family: v4 ? "IPv4" : "IPv6",
+    family: v4 ? IpFamily.V4 : IpFamily.V6,
     port: data.getUint32(4, true),
   };
 }
@@ -541,8 +549,8 @@ export class NetNamespace {
     if (targetKind !== 4 && targetKind !== 6) return TCP_REFUSED;
     const targetAddr =
       targetKind === 4
-        ? ({ address: "127.0.0.1", family: "IPv4" } as const)
-        : ({ address: "::1", family: "IPv6" } as const);
+        ? ({ address: "127.0.0.1", family: IpFamily.V4 } as const)
+        : ({ address: "::1", family: IpFamily.V6 } as const);
     const acceptedIp = acceptedAddress(listener.local, targetAddr);
     if (!acceptedIp) return TCP_REFUSED;
     const ids = this.guard(() => this.open(() => this.module.call("net_pair")), TCP_REFUSED);
@@ -613,8 +621,8 @@ export class NetNamespace {
 /** Reply cells are private to one synchronous host call, never guest memory. */
 export function tcpReply(reply: SharedArrayBuffer, status: number, value = 0): void {
   const cells = new Int32Array(reply);
-  Atomics.store(cells, 1, status);
-  Atomics.store(cells, 2, value);
-  Atomics.store(cells, 0, 1);
-  Atomics.notify(cells, 0);
+  Atomics.store(cells, TcpReplyCell.Status, status);
+  Atomics.store(cells, TcpReplyCell.Value, value);
+  Atomics.store(cells, TcpReplyCell.Done, TcpReplyDone.Ready);
+  Atomics.notify(cells, TcpReplyCell.Done);
 }

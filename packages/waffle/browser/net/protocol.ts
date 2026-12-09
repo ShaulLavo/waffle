@@ -9,6 +9,7 @@
 // on the ring with Atomics.wait. Sending works fine from a blocked thread, so requests use postMessage.
 
 import type { RuntimeNetworkLookupOptions } from "./address.js";
+import type { IpFamily } from "./net-constants.js";
 
 /** Results of the bun_wasm host functions (docs/host-abi.md). */
 export const OK = 0;
@@ -18,6 +19,9 @@ export const ERROR = -1;
 export const AGAIN = -2;
 export const BADF = -3;
 export const UNSUPPORTED = -4;
+
+/** Request type of a fetch, also the kind of its host-side handle. */
+export const FETCH = "fetch";
 
 /** Event kinds in the ring. */
 export const Kind = {
@@ -69,7 +73,7 @@ export interface NetError {
 export interface PeerAddr {
   address: string;
   port: number;
-  family: "IPv4" | "IPv6";
+  family: IpFamily;
 }
 
 /** Pathname socket address. `null` is an unnamed endpoint (the client side of a connection). */
@@ -107,7 +111,7 @@ export type NetRequest =
   | { type: "tcp-accept"; id: number; listener: number }
   | { type: "shutdown"; id: number }
   | {
-      type: "fetch";
+      type: typeof FETCH;
       id: number;
       method: string;
       url: string;
