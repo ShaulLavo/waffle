@@ -113,6 +113,8 @@ function returnType(method: Record<string, unknown>): string {
 
 type LoweringParser<L extends Lowering> = (entry: Record<string, unknown>) => L | undefined;
 type SpanLowering = Extract<Lowering, { span: unknown }>;
+/** The lowering whose kind is exactly `K`, narrowing variants that share several kinds. */
+type LoweringOf<K extends Lowering["kind"]> = Lowering & { kind: K };
 
 const labelTargets = Object.values(GpuLabelTarget);
 const queryAdapters = Object.values(GpuQueryAdapter);
@@ -120,11 +122,11 @@ const asyncMembers = Object.values(GpuAsyncMember);
 const errorScopeMembers = Object.values(GpuErrorScopeMember);
 
 /** An upload lowering replaces the pinned C `data` pointer and its size argument with one span. */
-function uploadLowering(
-  kind: SpanLowering["kind"],
+function uploadLowering<K extends SpanLowering["kind"]>(
+  kind: K,
   member: string,
   size: SpanLowering["span"]["size"],
-): LoweringParser<SpanLowering> {
+): LoweringParser<LoweringOf<K>> {
   return (entry) => {
     const span = record(entry.span);
     if (span.pointer !== "data" || span.size !== size || entry.member !== member) return undefined;
@@ -133,7 +135,7 @@ function uploadLowering(
 }
 
 /** One parser per named lowering; each returns a fresh value or undefined when the entry is invalid. */
-const loweringParsers: { [L in Lowering as L["kind"]]: LoweringParser<L> } = {
+const loweringParsers: { [K in Lowering["kind"]]: LoweringParser<LoweringOf<K>> } = {
   [GpuLoweringKind.method]: (entry) => ({
     kind: GpuLoweringKind.method,
     member: text(entry.member),
