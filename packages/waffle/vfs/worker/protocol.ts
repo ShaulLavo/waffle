@@ -85,6 +85,12 @@ export interface RemoteObjectRef {
   readonly iterator: boolean;
 }
 
+/** Members of a kernel object whose results the page and the kernel Worker treat specially. */
+export const RemoteMethod = {
+  WATCH: "watch",
+  READDIR: "readdir",
+} as const;
+
 /** One value crossing the kernel boundary: plain data, a kernel object, or read bytes. */
 export type RemoteValue =
   | { readonly kind: "value"; readonly value: unknown }
@@ -161,17 +167,96 @@ export interface ProcessContextRef {
   readonly contextIncarnation: bigint;
 }
 
+/** The `type` of every request the page sends the kernel Worker. */
+export const KernelRequestType = {
+  INIT: "init",
+  ADMIT_LANE: "admitLane",
+  ATTACH_LANE: "attachLane",
+  INIT_PROCESS_CWD: "initProcessCwd",
+  COMMIT_PROCESS_CWD: "commitProcessCwd",
+  ROLLBACK_PROCESS_CWD: "rollbackProcessCwd",
+  DETACH_LANE: "detachLane",
+  SET_TTY_TABLE: "setTtyTable",
+  EXIT_PROCESS: "exitProcess",
+  SPAWN_FDS: "spawnFds",
+  ATTACH_SPAWNED_LANE: "attachSpawnedLane",
+  PUBLISH_PROCESS: "publishProcess",
+  ATTACH_AUTHORITY_LANE: "attachAuthorityLane",
+  FENCE_SPAWN_LANE: "fenceSpawnLane",
+  STAT: "stat",
+  READ_FILE: "readFile",
+  WRITE_FILE: "writeFile",
+  CHMOD: "chmod",
+  MKDIR: "mkdir",
+  UNLINK: "unlink",
+  RMDIR: "rmdir",
+  REMOVE: "remove",
+  RENAME: "rename",
+  LOOKUP: "lookup",
+  LIST_FILES: "listFiles",
+  READLINK: "readlink",
+  RESOLVE_PATH: "resolvePath",
+  ACQUIRE_EXECUTABLE_LEASE: "acquireExecutableLease",
+  READ_EXECUTABLE_LEASE: "readExecutableLease",
+  RELEASE_EXECUTABLE_LEASE: "releaseExecutableLease",
+  PROBE_EXECUTABLE: "probeExecutable",
+  STAT_FILE_IDENTITY: "statFileIdentity",
+  MATCH_FILE_CONTENT: "matchFileContent",
+  SYMLINK: "symlink",
+  WATCH_OPEN: "watchOpen",
+  WATCH_CLOSE: "watchClose",
+  BIND_SOCKET_PATH: "bindSocketPath",
+  CONNECT_SOCKET_PATH: "connectSocketPath",
+  UNBIND_SOCKET_PATH: "unbindSocketPath",
+  OPEN_DIR_HANDLE: "openDirHandle",
+  CLOSE_DIR_HANDLE: "closeDirHandle",
+  OPEN_SOCKET_SCOPE: "openSocketScope",
+  SCOPE_BIND_SOCKET: "scopeBindSocket",
+  SCOPE_CONNECT_SOCKET: "scopeConnectSocket",
+  SCOPE_UNBIND_SOCKET: "scopeUnbindSocket",
+  CLOSE_SOCKET_SCOPE: "closeSocketScope",
+  GET_PROCESS_CONTEXT: "getProcessContext",
+  INSTALL_SOCKET_FDS: "installSocketFds",
+  RESERVE_SOCKET_SLOT: "reserveSocketSlot",
+  COMMIT_SOCKET_SLOT: "commitSocketSlot",
+  CANCEL_SOCKET_SLOT: "cancelSocketSlot",
+  CANCEL_WORKER_SOCKET_RESERVATIONS: "cancelWorkerSocketReservations",
+  BIND_PROCESS_SOCKET_PATH: "bindProcessSocketPath",
+  COMMIT_SOCKET_PATH: "commitSocketPath",
+  ROLLBACK_SOCKET_PATH: "rollbackSocketPath",
+  CONNECT_PROCESS_SOCKET_PATH: "connectProcessSocketPath",
+  REGISTER_PIN_TABLE: "registerPinTable",
+  UNREGISTER_PIN_TABLE: "unregisterPinTable",
+  SYNC: "sync",
+  DRAIN: "drain",
+  ROOT_OPEN: "rootOpen",
+  OBJECT_CALL: "objectCall",
+  OBJECT_RELEASE: "objectRelease",
+  MOUNT_LIST: "mountList",
+  RECONCILE: "reconcile",
+  MOUNT_ADD: "mountAdd",
+  MOUNT_BIND: "mountBind",
+  MOUNT_REMOVE: "mountRemove",
+  VIEW_PORT: "viewPort",
+  END_PARKED_WAITS: "endParkedWaits",
+  DISPOSE: "dispose",
+} as const;
+
 export type KernelWorkerRequest =
-  | { readonly id: number; readonly type: "init"; readonly config: KernelWorkerInitConfig }
   | {
       readonly id: number;
-      readonly type: "admitLane";
+      readonly type: typeof KernelRequestType.INIT;
+      readonly config: KernelWorkerInitConfig;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.ADMIT_LANE;
       readonly pid: number;
       readonly caller?: CallerContext;
     }
   | {
       readonly id: number;
-      readonly type: "attachLane";
+      readonly type: typeof KernelRequestType.ATTACH_LANE;
       readonly laneId: number;
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
@@ -184,43 +269,43 @@ export type KernelWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly type: "initProcessCwd";
+      readonly type: typeof KernelRequestType.INIT_PROCESS_CWD;
       readonly pid: number;
       readonly caller?: CallerContext;
       readonly cwd: string;
     }
   | {
       readonly id: number;
-      readonly type: "commitProcessCwd";
+      readonly type: typeof KernelRequestType.COMMIT_PROCESS_CWD;
       readonly txId: number;
     }
   | {
       readonly id: number;
-      readonly type: "rollbackProcessCwd";
+      readonly type: typeof KernelRequestType.ROLLBACK_PROCESS_CWD;
       readonly txId: number;
     }
   | {
       readonly id: number;
-      readonly type: "detachLane";
+      readonly type: typeof KernelRequestType.DETACH_LANE;
       readonly laneId: number;
       readonly releasePin?: boolean;
     }
   | {
       readonly id: number;
-      readonly type: "setTtyTable";
+      readonly type: typeof KernelRequestType.SET_TTY_TABLE;
       readonly pid: number;
       readonly buffer: SharedArrayBuffer | null;
     }
   | {
       readonly id: number;
-      readonly type: "exitProcess";
+      readonly type: typeof KernelRequestType.EXIT_PROCESS;
       readonly pid: number;
       readonly retiresChildContextKey?: bigint;
     }
   /** Clone `fds` of live `parentPid` into a new staged record pending under the sending port. */
   | {
       readonly id: number;
-      readonly type: "spawnFds";
+      readonly type: typeof KernelRequestType.SPAWN_FDS;
       readonly parentPid: number;
       readonly childPid: number;
       readonly fds: readonly number[];
@@ -229,7 +314,7 @@ export type KernelWorkerRequest =
   /** Attach a spawned lane: `adopt` a pending record, or `create` one for a pid never used. */
   | {
       readonly id: number;
-      readonly type: "attachSpawnedLane";
+      readonly type: typeof KernelRequestType.ATTACH_SPAWNED_LANE;
       readonly laneId: number;
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
@@ -243,27 +328,40 @@ export type KernelWorkerRequest =
       readonly retiresChildContextKey?: bigint;
       readonly cwd?: string;
     }
-  | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.PUBLISH_PROCESS;
+      readonly pid: number;
+    }
   /** Admit the process owner's authority lane; its id tags the records it clones. */
   | {
       readonly id: number;
-      readonly type: "attachAuthorityLane";
+      readonly type: typeof KernelRequestType.ATTACH_AUTHORITY_LANE;
       readonly laneId: number;
       readonly sab: SharedArrayBuffer;
       readonly doorbellPort?: MessagePort;
     }
   /** Seal an authority lane, join its in-flight request, then reap its pending records. */
-  | { readonly id: number; readonly type: "fenceSpawnLane"; readonly laneId: number }
-  | { readonly id: number; readonly type: "stat"; readonly path: string; readonly follow?: boolean }
   | {
       readonly id: number;
-      readonly type: "readFile";
+      readonly type: typeof KernelRequestType.FENCE_SPAWN_LANE;
+      readonly laneId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.STAT;
+      readonly path: string;
+      readonly follow?: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.READ_FILE;
       readonly path: string;
       readonly maxBytes?: number;
     }
   | {
       readonly id: number;
-      readonly type: "writeFile";
+      readonly type: typeof KernelRequestType.WRITE_FILE;
       readonly path: string;
       readonly bytes: Uint8Array;
       readonly durable?: boolean;
@@ -273,61 +371,79 @@ export type KernelWorkerRequest =
       readonly ifIdentity?: FileIdentity;
       readonly ifContentVersion?: ContentVersion;
     }
-  | { readonly id: number; readonly type: "chmod"; readonly path: string; readonly mode: number }
   | {
       readonly id: number;
-      readonly type: "mkdir";
+      readonly type: typeof KernelRequestType.CHMOD;
+      readonly path: string;
+      readonly mode: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.MKDIR;
       readonly path: string;
       readonly recursive?: boolean;
       readonly mode?: number;
     }
-  | { readonly id: number; readonly type: "unlink"; readonly path: string }
-  | { readonly id: number; readonly type: "rmdir"; readonly path: string }
+  | { readonly id: number; readonly type: typeof KernelRequestType.UNLINK; readonly path: string }
+  | { readonly id: number; readonly type: typeof KernelRequestType.RMDIR; readonly path: string }
   | {
       readonly id: number;
-      readonly type: "remove";
+      readonly type: typeof KernelRequestType.REMOVE;
       readonly path: string;
       readonly recursive?: boolean;
       readonly ifContent?: Uint8Array;
       readonly ifIdentity?: FileIdentity;
       readonly ifContentVersion?: ContentVersion;
     }
-  | { readonly id: number; readonly type: "rename"; readonly from: string; readonly to: string }
-  | { readonly id: number; readonly type: "lookup"; readonly path: string }
-  | { readonly id: number; readonly type: "listFiles"; readonly path: string }
-  | { readonly id: number; readonly type: "readlink"; readonly path: string }
-  | { readonly id: number; readonly type: "resolvePath"; readonly path: string }
   | {
       readonly id: number;
-      readonly type: "acquireExecutableLease";
+      readonly type: typeof KernelRequestType.RENAME;
+      readonly from: string;
+      readonly to: string;
+    }
+  | { readonly id: number; readonly type: typeof KernelRequestType.LOOKUP; readonly path: string }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.LIST_FILES;
+      readonly path: string;
+    }
+  | { readonly id: number; readonly type: typeof KernelRequestType.READLINK; readonly path: string }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.RESOLVE_PATH;
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.ACQUIRE_EXECUTABLE_LEASE;
       readonly path: string;
       readonly cwd?: ExecutableCwdContext;
     }
   | {
       readonly id: number;
-      readonly type: "readExecutableLease";
+      readonly type: typeof KernelRequestType.READ_EXECUTABLE_LEASE;
       readonly leaseId: number;
       readonly maxBytes: number;
     }
   | {
       readonly id: number;
-      readonly type: "releaseExecutableLease";
+      readonly type: typeof KernelRequestType.RELEASE_EXECUTABLE_LEASE;
       readonly leaseId: number;
     }
   | {
       readonly id: number;
-      readonly type: "probeExecutable";
+      readonly type: typeof KernelRequestType.PROBE_EXECUTABLE;
       readonly path: string;
       readonly cwd?: ExecutableCwdContext;
     }
   | {
       readonly id: number;
-      readonly type: "statFileIdentity";
+      readonly type: typeof KernelRequestType.STAT_FILE_IDENTITY;
       readonly path: string;
     }
   | {
       readonly id: number;
-      readonly type: "matchFileContent";
+      readonly type: typeof KernelRequestType.MATCH_FILE_CONTENT;
       readonly path: string;
       readonly expected: Uint8Array;
       readonly ifRevisions?: readonly {
@@ -337,58 +453,86 @@ export type KernelWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly type: "symlink";
+      readonly type: typeof KernelRequestType.SYMLINK;
       readonly target: string;
       readonly path: string;
     }
   | {
       readonly id: number;
-      readonly type: "watchOpen";
+      readonly type: typeof KernelRequestType.WATCH_OPEN;
       readonly path: string;
       readonly recursive?: boolean;
     }
-  | { readonly id: number; readonly type: "watchClose"; readonly watchId: number }
-  | { readonly id: number; readonly type: "bindSocketPath"; readonly path: string }
-  | { readonly id: number; readonly type: "connectSocketPath"; readonly path: string }
   | {
       readonly id: number;
-      readonly type: "unbindSocketPath";
+      readonly type: typeof KernelRequestType.WATCH_CLOSE;
+      readonly watchId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.BIND_SOCKET_PATH;
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.CONNECT_SOCKET_PATH;
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.UNBIND_SOCKET_PATH;
       readonly path: string;
       readonly expectedIno?: number;
     }
-  | { readonly id: number; readonly type: "openDirHandle"; readonly path: string }
-  | { readonly id: number; readonly type: "closeDirHandle"; readonly handle: number }
   | {
       readonly id: number;
-      readonly type: "openSocketScope";
+      readonly type: typeof KernelRequestType.OPEN_DIR_HANDLE;
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.CLOSE_DIR_HANDLE;
+      readonly handle: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.OPEN_SOCKET_SCOPE;
       readonly pid: number;
       readonly dirHandle: number;
       readonly caller: CallerContext;
     }
   | {
       readonly id: number;
-      readonly type: "scopeBindSocket";
+      readonly type: typeof KernelRequestType.SCOPE_BIND_SOCKET;
       readonly scopeId: number;
       readonly path: string;
     }
   | {
       readonly id: number;
-      readonly type: "scopeConnectSocket";
+      readonly type: typeof KernelRequestType.SCOPE_CONNECT_SOCKET;
       readonly scopeId: number;
       readonly path: string;
     }
   | {
       readonly id: number;
-      readonly type: "scopeUnbindSocket";
+      readonly type: typeof KernelRequestType.SCOPE_UNBIND_SOCKET;
       readonly scopeId: number;
       readonly bindingId: number;
       readonly unlink: boolean;
     }
-  | { readonly id: number; readonly type: "closeSocketScope"; readonly scopeId: number }
-  | { readonly id: number; readonly type: "getProcessContext"; readonly pid: number }
   | {
       readonly id: number;
-      readonly type: "installSocketFds";
+      readonly type: typeof KernelRequestType.CLOSE_SOCKET_SCOPE;
+      readonly scopeId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.GET_PROCESS_CONTEXT;
+      readonly pid: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.INSTALL_SOCKET_FDS;
       readonly contextKey: bigint;
       readonly contextIncarnation: bigint;
       readonly ownerToken: number;
@@ -396,14 +540,14 @@ export type KernelWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly type: "reserveSocketSlot";
+      readonly type: typeof KernelRequestType.RESERVE_SOCKET_SLOT;
       readonly contextKey: bigint;
       readonly contextIncarnation: bigint;
       readonly ownerToken: number;
     }
   | {
       readonly id: number;
-      readonly type: "commitSocketSlot";
+      readonly type: typeof KernelRequestType.COMMIT_SOCKET_SLOT;
       readonly reservationId: number;
       readonly endpointId: number;
       readonly cloexec: boolean;
@@ -411,75 +555,99 @@ export type KernelWorkerRequest =
       readonly rights: bigint;
       readonly label?: string;
     }
-  | { readonly id: number; readonly type: "cancelSocketSlot"; readonly reservationId: number }
   | {
       readonly id: number;
-      readonly type: "cancelWorkerSocketReservations";
+      readonly type: typeof KernelRequestType.CANCEL_SOCKET_SLOT;
+      readonly reservationId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.CANCEL_WORKER_SOCKET_RESERVATIONS;
       readonly ownerToken: number;
     }
   | {
       readonly id: number;
-      readonly type: "bindProcessSocketPath";
-      readonly contextKey: bigint;
-      readonly contextIncarnation: bigint;
-      readonly path: string;
-    }
-  | { readonly id: number; readonly type: "commitSocketPath"; readonly rollbackId: number }
-  | { readonly id: number; readonly type: "rollbackSocketPath"; readonly rollbackId: number }
-  | {
-      readonly id: number;
-      readonly type: "connectProcessSocketPath";
+      readonly type: typeof KernelRequestType.BIND_PROCESS_SOCKET_PATH;
       readonly contextKey: bigint;
       readonly contextIncarnation: bigint;
       readonly path: string;
     }
   | {
       readonly id: number;
-      readonly type: "registerPinTable";
+      readonly type: typeof KernelRequestType.COMMIT_SOCKET_PATH;
+      readonly rollbackId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.ROLLBACK_SOCKET_PATH;
+      readonly rollbackId: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.CONNECT_PROCESS_SOCKET_PATH;
+      readonly contextKey: bigint;
+      readonly contextIncarnation: bigint;
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.REGISTER_PIN_TABLE;
       readonly tableId: number;
       readonly sab: SharedArrayBuffer;
     }
-  | { readonly id: number; readonly type: "unregisterPinTable"; readonly tableId: number }
-  | { readonly id: number; readonly type: "sync" }
-  | { readonly id: number; readonly type: "drain" }
   | {
       readonly id: number;
-      readonly type: "rootOpen";
+      readonly type: typeof KernelRequestType.UNREGISTER_PIN_TABLE;
+      readonly tableId: number;
+    }
+  | { readonly id: number; readonly type: typeof KernelRequestType.SYNC }
+  | { readonly id: number; readonly type: typeof KernelRequestType.DRAIN }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.ROOT_OPEN;
       readonly path: BytePath;
       readonly options?: RootOptions;
     }
   | {
       readonly id: number;
-      readonly type: "objectCall";
+      readonly type: typeof KernelRequestType.OBJECT_CALL;
       readonly handle: number;
       readonly method: string;
       readonly args: readonly unknown[];
     }
-  | { readonly id: number; readonly type: "objectRelease"; readonly handle: number }
-  | { readonly id: number; readonly type: "mountList" }
   | {
       readonly id: number;
-      readonly type: "reconcile";
+      readonly type: typeof KernelRequestType.OBJECT_RELEASE;
+      readonly handle: number;
+    }
+  | { readonly id: number; readonly type: typeof KernelRequestType.MOUNT_LIST }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.RECONCILE;
       readonly volume: string;
       readonly operation: string;
     }
-  | { readonly id: number; readonly type: "mountAdd"; readonly spec: MountSpec }
   | {
       readonly id: number;
-      readonly type: "mountBind";
+      readonly type: typeof KernelRequestType.MOUNT_ADD;
+      readonly spec: MountSpec;
+    }
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.MOUNT_BIND;
       readonly source: number;
       readonly at: BytePath;
       readonly readOnly: boolean;
     }
   | {
       readonly id: number;
-      readonly type: "mountRemove";
+      readonly type: typeof KernelRequestType.MOUNT_REMOVE;
       readonly mountId: string;
       readonly detach?: boolean;
     }
   | {
       readonly id: number;
-      readonly type: "viewPort";
+      readonly type: typeof KernelRequestType.VIEW_PORT;
       readonly port: MessagePort;
       readonly root?: number;
       readonly writable: boolean;
@@ -490,8 +658,8 @@ export type KernelWorkerRequest =
    * Never joined: ends every wait that only another owner or a change could end, workspace lock
    * waits and parked watch reads, then answers. Disposal sends it first.
    */
-  | { readonly id: number; readonly type: "endParkedWaits" }
-  | { readonly id: number; readonly type: "dispose" };
+  | { readonly id: number; readonly type: typeof KernelRequestType.END_PARKED_WAITS }
+  | { readonly id: number; readonly type: typeof KernelRequestType.DISPOSE };
 
 /**
  * `init`'s answer. `rootBackend`: where the diskfs root at `/` is stored, which the catalog may

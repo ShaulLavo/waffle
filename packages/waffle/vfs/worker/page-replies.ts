@@ -1,13 +1,14 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { CorruptDiskError } from "../diskfs/format.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
-import type { MountInfo, SyncResult, WatchBatch } from "../types.js";
+import { WatchChangeKind, type MountInfo, type SyncResult, type WatchBatch } from "../types.js";
 import {
   REPLY_SEND_FAILED,
   UnsupportedFormatError,
   type Entry,
   type EntryMetadata,
   type HostWatchNotification,
+  KernelRequestType,
   type KernelWorkerInitResult,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
@@ -37,7 +38,11 @@ export function toHostWatchEvents(
   if (matched.length === 0) return undefined;
   return matched.map((ch) => ({
     type:
-      ch.kind === "create" || ch.kind === "remove" || ch.kind === "rename" ? "rename" : "change",
+      ch.kind === WatchChangeKind.CREATE ||
+      ch.kind === WatchChangeKind.REMOVE ||
+      ch.kind === WatchChangeKind.RENAME
+        ? "rename"
+        : "change",
     name: ch.path && ch.path.byteLength > 0 ? decodePathBytes(ch.path) : null,
   }));
 }
@@ -134,7 +139,7 @@ function postReply(
     post(reply, transfer);
     return;
   }
-  if (request.type === "listFiles") {
+  if (request.type === KernelRequestType.LIST_FILES) {
     const paths = reply.result as readonly string[];
     postPages(
       post,
@@ -145,7 +150,7 @@ function postReply(
     );
     return;
   }
-  if (request.type === "lookup") {
+  if (request.type === KernelRequestType.LOOKUP) {
     const entry = reply.result as Entry | undefined;
     if (entry?.kind === "dir") {
       postPages(post, reply.id, entry.children, childBytes, (page) => ({
@@ -155,21 +160,21 @@ function postReply(
       return;
     }
   }
-  if (request.type === "init") {
+  if (request.type === KernelRequestType.INIT) {
     const { value, mounts } = reply.result as KernelWorkerInitResult;
     postPages(post, reply.id, mounts, mountBytes, (page) => ({ value, mounts: page }));
     return;
   }
   if (
-    request.type === "mountList" ||
-    request.type === "mountAdd" ||
-    request.type === "mountBind" ||
-    request.type === "mountRemove"
+    request.type === KernelRequestType.MOUNT_LIST ||
+    request.type === KernelRequestType.MOUNT_ADD ||
+    request.type === KernelRequestType.MOUNT_BIND ||
+    request.type === KernelRequestType.MOUNT_REMOVE
   ) {
     postPages(post, reply.id, reply.result as readonly MountInfo[], mountBytes, (page) => page);
     return;
   }
-  if (request.type === "sync") {
+  if (request.type === KernelRequestType.SYNC) {
     postPages(post, reply.id, reply.result as readonly SyncResult[], syncBytes, (page) => page);
     return;
   }

@@ -8,12 +8,13 @@ import {
 } from "../kernel/ofd.js";
 import type { PinWordRegistry } from "../kernel/slot-table.js";
 import type { HandledRequest } from "./page-replies.js";
-import type {
-  InstalledSocketFd,
-  KernelWorkerRequest,
-  ProcessContextRef,
-  ReservedSocketSlot,
-  SocketInstallSpec,
+import {
+  KernelRequestType,
+  type InstalledSocketFd,
+  type KernelWorkerRequest,
+  type ProcessContextRef,
+  type ReservedSocketSlot,
+  type SocketInstallSpec,
 } from "./protocol.js";
 
 export interface SocketProcessContext {
@@ -211,9 +212,9 @@ export class SocketReservationTracker {
 
   dispatch(req: KernelWorkerRequest): HandledRequest | undefined {
     switch (req.type) {
-      case "getProcessContext":
+      case KernelRequestType.GET_PROCESS_CONTEXT:
         return { response: { id: req.id, ok: true, result: this.getProcessContext(req.pid) } };
-      case "installSocketFds":
+      case KernelRequestType.INSTALL_SOCKET_FDS:
         return {
           response: {
             id: req.id,
@@ -226,7 +227,7 @@ export class SocketReservationTracker {
             ),
           },
         };
-      case "reserveSocketSlot": {
+      case KernelRequestType.RESERVE_SOCKET_SLOT: {
         const reserved = this.reserveSocketSlot(
           req.contextKey,
           req.contextIncarnation,
@@ -239,7 +240,7 @@ export class SocketReservationTracker {
           },
         };
       }
-      case "commitSocketSlot":
+      case KernelRequestType.COMMIT_SOCKET_SLOT:
         return {
           response: {
             id: req.id,
@@ -253,13 +254,13 @@ export class SocketReservationTracker {
             }),
           },
         };
-      case "cancelSocketSlot":
+      case KernelRequestType.CANCEL_SOCKET_SLOT:
         this.cancelSocketSlot(req.reservationId);
         return { response: { id: req.id, ok: true } };
-      case "cancelWorkerSocketReservations":
+      case KernelRequestType.CANCEL_WORKER_SOCKET_RESERVATIONS:
         this.cancelWorkerSocketReservations(req.ownerToken);
         return { response: { id: req.id, ok: true } };
-      case "registerPinTable":
+      case KernelRequestType.REGISTER_PIN_TABLE:
         this.registerPinTable(req.tableId, req.sab);
         return {
           response: { id: req.id, ok: true },
@@ -267,7 +268,7 @@ export class SocketReservationTracker {
             if (!delivered) this.unregisterPinTable(req.tableId);
           },
         };
-      case "unregisterPinTable":
+      case KernelRequestType.UNREGISTER_PIN_TABLE:
         this.unregisterPinTable(req.tableId);
         return { response: { id: req.id, ok: true } };
       default:

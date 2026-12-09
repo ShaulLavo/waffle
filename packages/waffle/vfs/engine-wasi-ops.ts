@@ -20,6 +20,8 @@ import {
 } from "./permissions.js";
 import { ProbeStatus } from "./transport/lane-layout.js";
 import {
+  WatchChangeKind,
+  MutationKind,
   ROOT_CALLER,
   SYMLOOP_MAX,
   type CallerContext,
@@ -276,7 +278,7 @@ export async function fchmodOpenFile(
     assertOwnerOrRoot(caller, rec);
     const normalized = normalizeChmodMode(caller, rec, mode);
     const applied = await mount.driver.apply(caller, {
-      kind: "chmod",
+      kind: MutationKind.CHMOD,
       inode: file.inode,
       mode: normalized,
     });
@@ -284,7 +286,7 @@ export async function fchmodOpenFile(
       mountId: mount.id,
       driver: mount.driver,
       mutation: applied.mutationSeq,
-      kind: "metadata",
+      kind: WatchChangeKind.METADATA,
       entryKind: rec.kind,
       file: rec.fileIdentity,
       inode: file.inode,
@@ -306,7 +308,7 @@ export async function fsetTimesOpenFile(
     const rec = await mount.driver.getattr(caller, file.inode);
     assertOwnerOrRoot(caller, rec);
     const applied = await mount.driver.apply(caller, {
-      kind: "setTimes",
+      kind: MutationKind.SET_TIMES,
       inode: file.inode,
       ...(times.atimeNs !== undefined ? { atimeNs: times.atimeNs } : {}),
       ...(times.mtimeNs !== undefined ? { mtimeNs: times.mtimeNs } : {}),
@@ -315,7 +317,7 @@ export async function fsetTimesOpenFile(
       mountId: mount.id,
       driver: mount.driver,
       mutation: applied.mutationSeq,
-      kind: "metadata",
+      kind: WatchChangeKind.METADATA,
       entryKind: rec.kind,
       file: rec.fileIdentity,
       inode: file.inode,
@@ -345,7 +347,7 @@ async function mutateDirAt(
       mountId: target.mount.id,
       driver: target.mount.driver,
       mutation: applied.mutationSeq,
-      kind: "metadata",
+      kind: WatchChangeKind.METADATA,
       entryKind: target.inode.kind,
       file: target.inode.fileIdentity,
       inode: target.inode.ino,
@@ -364,7 +366,7 @@ export function chmodDirAt(
 ): Promise<void> {
   return mutateDirAt(engine, rawPath, caller, cwd, rooted, (target) =>
     target.mount.driver.apply(caller, {
-      kind: "chmod",
+      kind: MutationKind.CHMOD,
       inode: target.inode.ino,
       mode: normalizeChmodMode(caller, target.inode, mode),
     }),
@@ -382,7 +384,7 @@ export function setTimesDirAt(
 ): Promise<void> {
   return mutateDirAt(engine, rawPath, caller, cwd, rooted, (target) =>
     target.mount.driver.apply(caller, {
-      kind: "setTimes",
+      kind: MutationKind.SET_TIMES,
       inode: target.inode.ino,
       ...(times.atimeNs !== undefined ? { atimeNs: times.atimeNs } : {}),
       ...(times.mtimeNs !== undefined ? { mtimeNs: times.mtimeNs } : {}),

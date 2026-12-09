@@ -26,6 +26,8 @@ import {
   normalizeChmodMode,
 } from "./permissions.js";
 import {
+  WatchChangeKind,
+  MutationKind,
   DEFAULT_READ_FILE_MAX_BYTES,
   MAX_DIR_PAGE_ENTRIES,
   MAX_READ_FILE_MAX_BYTES,
@@ -47,6 +49,7 @@ import {
   type RootOptions,
   type RootSymlinkPolicy,
   type RootedCommonOperations,
+  type WatchChange,
 } from "./types.js";
 import { retryVanishedInode, useWalkedInode } from "./walk-retry.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
@@ -111,7 +114,7 @@ export interface RootedPublishContext {
   readonly trailingSlash: boolean;
   readonly linkChainTag: string;
   emitMutation(
-    kind: "create" | "modify" | "remove",
+    kind: WatchChange["kind"],
     entryKind: InodeRecord["kind"],
     inode: InodeId,
     fileIdentity: string,
@@ -413,7 +416,7 @@ export function createRootedHandle(
         }
         checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
         const applied = await mount.driver.apply(caller, {
-          kind: "link",
+          kind: MutationKind.LINK,
           parent: parent.ino,
           name: leaf,
           targetIno: srcStat.ino,
@@ -423,7 +426,7 @@ export function createRootedHandle(
           mountId: mount.id,
           driver: mount.driver,
           mutation: applied.mutationSeq,
-          kind: "create",
+          kind: WatchChangeKind.CREATE,
           entryKind: applied.inode!.kind,
           file: applied.inode!.fileIdentity,
           inode: applied.inode!.ino,
@@ -459,7 +462,7 @@ export function createRootedHandle(
         const target = await resolvePath(path, options?.follow ?? true);
         assertOwnerOrRoot(caller, target.inode);
         const applied = await mount.driver.apply(caller, {
-          kind: "setTimes",
+          kind: MutationKind.SET_TIMES,
           inode: target.inode.ino,
           atimeNs: times.atimeNs,
           mtimeNs: times.mtimeNs,
@@ -468,7 +471,7 @@ export function createRootedHandle(
           mountId: mount.id,
           driver: mount.driver,
           mutation: applied.mutationSeq,
-          kind: "metadata",
+          kind: WatchChangeKind.METADATA,
           entryKind: applied.inode!.kind,
           file: applied.inode!.fileIdentity,
           inode: applied.inode!.ino,
@@ -793,7 +796,7 @@ async function applyMkdir(
   checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
   const attrs = computeCreationAttributes(caller, parent, mode, "directory");
   const applied = await mount.driver.apply(caller, {
-    kind: "create",
+    kind: MutationKind.CREATE,
     parent: parent.ino,
     name: leaf,
     nodeKind: "directory",
@@ -807,7 +810,7 @@ async function applyMkdir(
     mountId: mount.id,
     driver: mount.driver,
     mutation: applied.mutationSeq,
-    kind: "create",
+    kind: WatchChangeKind.CREATE,
     entryKind: "directory",
     file: applied.inode!.fileIdentity,
     inode: applied.inode!.ino,
@@ -831,7 +834,7 @@ async function applySymlink(
   checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
   const attrs = computeCreationAttributes(caller, parent, 0o777, "symlink");
   const applied = await mount.driver.apply(caller, {
-    kind: "symlink",
+    kind: MutationKind.SYMLINK,
     parent: parent.ino,
     name: leaf,
     target: targetBytes,
@@ -843,7 +846,7 @@ async function applySymlink(
     mountId: mount.id,
     driver: mount.driver,
     mutation: applied.mutationSeq,
-    kind: "create",
+    kind: WatchChangeKind.CREATE,
     entryKind: "symlink",
     file: applied.inode!.fileIdentity,
     inode: applied.inode!.ino,
@@ -866,7 +869,7 @@ async function applyChmod(
   assertVersionMatches(toPathStat(target.inode, target.entryVersion).version, ifVersion);
   const normalizedMode = normalizeChmodMode(caller, target.inode, mode);
   const applied = await mount.driver.apply(caller, {
-    kind: "chmod",
+    kind: MutationKind.CHMOD,
     inode: target.inode.ino,
     mode: normalizedMode,
     expectMetadata: ifVersion?.metadata,
@@ -877,7 +880,7 @@ async function applyChmod(
     mountId: mount.id,
     driver: mount.driver,
     mutation: applied.mutationSeq,
-    kind: "metadata",
+    kind: WatchChangeKind.METADATA,
     entryKind: updated.kind,
     file: updated.fileIdentity,
     inode: updated.ino,
@@ -911,7 +914,7 @@ async function applyReplaceSymlink(
     : undefined;
   const attrs = computeCreationAttributes(caller, parent, 0o777, "symlink");
   const applied = await mount.driver.apply(caller, {
-    kind: "replaceSymlink",
+    kind: MutationKind.REPLACE_SYMLINK,
     parent: parent.ino,
     name: leaf,
     target: targetBytes,
@@ -926,7 +929,7 @@ async function applyReplaceSymlink(
     mountId: mount.id,
     driver: mount.driver,
     mutation: applied.mutationSeq,
-    kind: applied.replacedInode ? "modify" : "create",
+    kind: applied.replacedInode ? WatchChangeKind.MODIFY : WatchChangeKind.CREATE,
     entryKind: "symlink",
     file: created.fileIdentity,
     inode: created.ino,
@@ -972,7 +975,7 @@ async function applyRename(
   );
 
   const applied = await mount.driver.apply(caller, {
-    kind: "rename",
+    kind: MutationKind.RENAME,
     fromParent: src.parent.ino,
     fromName: src.leaf,
     toParent: dst.parent.ino,
@@ -988,7 +991,7 @@ async function applyRename(
     mountId: mount.id,
     driver: mount.driver,
     mutation: applied.mutationSeq,
-    kind: "rename",
+    kind: WatchChangeKind.RENAME,
     entryKind: moved.kind,
     file: moved.fileIdentity,
     inode: moved.ino,
@@ -1061,7 +1064,7 @@ async function applyUnlink(
     ifVersion,
   );
   const applied = await mount.driver.apply(caller, {
-    kind: "unlink",
+    kind: MutationKind.UNLINK,
     parent: parent.ino,
     name: leaf,
     expectEntry: driverCondition,
@@ -1072,7 +1075,7 @@ async function applyUnlink(
     mountId: mount.id,
     driver: mount.driver,
     mutation: applied.mutationSeq,
-    kind: "remove",
+    kind: WatchChangeKind.REMOVE,
     entryKind: applied.inode.kind,
     file: applied.inode.fileIdentity,
     inode: applied.inode.ino,
@@ -1098,7 +1101,7 @@ async function applyRmdir(
     throw new VfsErrnoError(Errno.EBUSY, "Cannot remove active mountpoint");
   }
   const applied = await mount.driver.apply(caller, {
-    kind: "rmdir",
+    kind: MutationKind.RMDIR,
     parent: parent.ino,
     name: leaf,
     expectTargetIno: existing.inode.ino,
@@ -1107,7 +1110,7 @@ async function applyRmdir(
     mountId: mount.id,
     driver: mount.driver,
     mutation: applied.mutationSeq,
-    kind: "remove",
+    kind: WatchChangeKind.REMOVE,
     entryKind: "directory",
     file: applied.inode!.fileIdentity,
     inode: applied.inode!.ino,
@@ -1164,7 +1167,7 @@ async function removeTreeEntry(
   const isDirectory = inode.kind === "directory";
   if (isDirectory) await removeTreeChildren(host, mount, inode, caller);
   const applied = await mount.driver.apply(caller, {
-    kind: isDirectory ? "rmdir" : "unlink",
+    kind: isDirectory ? MutationKind.RMDIR : MutationKind.UNLINK,
     parent: parent.ino,
     name,
     expectTargetIno: inode.ino,
@@ -1173,7 +1176,7 @@ async function removeTreeEntry(
     mountId: mount.id,
     driver: mount.driver,
     mutation: applied.mutationSeq,
-    kind: "remove",
+    kind: WatchChangeKind.REMOVE,
     entryKind: inode.kind,
     file: inode.fileIdentity,
     inode: inode.ino,

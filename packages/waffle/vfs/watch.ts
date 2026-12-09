@@ -1,14 +1,15 @@
 import { joinPathComponents } from "./bytes.js";
-import type {
-  CommitReceipt,
-  FileIdentity,
-  FilesystemDriver,
-  InodeId,
-  MountId,
-  NodeKind,
-  ParentLink,
-  WatchBatch,
-  WatchChange,
+import {
+  WatchChangeKind,
+  type CommitReceipt,
+  type FileIdentity,
+  type FilesystemDriver,
+  type InodeId,
+  type MountId,
+  type NodeKind,
+  type ParentLink,
+  type WatchBatch,
+  type WatchChange,
 } from "./types.js";
 
 const DEFAULT_MAX_QUEUED_BATCHES = 256;
@@ -336,7 +337,10 @@ export class VfsWatchManager {
     readonly parentLinks: readonly ParentLink[] | undefined;
     readonly truncated: boolean;
   }> {
-    if (event.kind === "rename" || (event.parentInode !== undefined && event.name !== undefined)) {
+    if (
+      event.kind === WatchChangeKind.RENAME ||
+      (event.parentInode !== undefined && event.name !== undefined)
+    ) {
       return { parentLinks: undefined, truncated: false };
     }
     const res = await event.driver.getParentLinks(event.inode, MAX_FANOUT_LINKS);
@@ -352,7 +356,7 @@ export class VfsWatchManager {
     if (event.inode !== sub.rootInode && sub.isCoveredInView?.(event.inode)) {
       return [];
     }
-    if (event.kind === "rename") {
+    if (event.kind === WatchChangeKind.RENAME) {
       return this.projectRename(sub, event);
     }
     if (event.parentInode !== undefined && event.name !== undefined) {
@@ -428,7 +432,7 @@ function projectInode(inode: InodeId, event: MutationWatchEvent): WatchChange[] 
   const exchanged = event.exchanged;
   if (exchanged?.inode === inode) {
     out.push({
-      kind: "rename",
+      kind: WatchChangeKind.RENAME,
       entryKind: exchanged.entryKind,
       path: EMPTY_PATH,
       file: exchanged.file,
@@ -445,14 +449,14 @@ function pushRenameTransition(
   file: FileIdentity,
 ): void {
   if (fromPath && toPath) {
-    out.push({ kind: "rename", entryKind, path: toPath, from: fromPath, file });
+    out.push({ kind: WatchChangeKind.RENAME, entryKind, path: toPath, from: fromPath, file });
     return;
   }
   if (fromPath) {
-    out.push({ kind: "remove", entryKind, path: fromPath, file });
+    out.push({ kind: WatchChangeKind.REMOVE, entryKind, path: fromPath, file });
     return;
   }
   if (toPath) {
-    out.push({ kind: "create", entryKind, path: toPath, file });
+    out.push({ kind: WatchChangeKind.CREATE, entryKind, path: toPath, file });
   }
 }

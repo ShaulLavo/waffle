@@ -1,10 +1,12 @@
 import { Errno, VfsErrnoError } from "../errno.js";
-import type {
-  KernelWorkerRequest,
-  RemoteHandleArg,
-  RemoteObjectRef,
-  RemoteReadArg,
-  RemoteValue,
+import {
+  KernelRequestType,
+  RemoteMethod,
+  type KernelWorkerRequest,
+  type RemoteHandleArg,
+  type RemoteObjectRef,
+  type RemoteReadArg,
+  type RemoteValue,
 } from "./protocol.js";
 
 /** Public Spec §12 members the page may invoke on a kernel object; nothing TS-private. */
@@ -111,7 +113,11 @@ export class RemoteObjectTable {
 
   /** True for a `next` parked on a watch iterator. */
   parks(req: KernelWorkerRequest): boolean {
-    return req.type === "objectCall" && req.method === "next" && this.watches.has(req.handle);
+    return (
+      req.type === KernelRequestType.OBJECT_CALL &&
+      req.method === "next" &&
+      this.watches.has(req.handle)
+    );
   }
 
   /** End every watch iterator for good: one opened later ends at once too. */
@@ -160,7 +166,7 @@ export class RemoteObjectTable {
     if (RELEASING_METHODS.has(method) || isFinishedStep(method, result)) this.release(handle);
     if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
     const encoded = this.encode(result);
-    if (method === "watch" && encoded.kind === "remote") {
+    if (method === RemoteMethod.WATCH && encoded.kind === "remote") {
       if (this.watchesEnded) return this.endedWatch(encoded.ref.handle, result as object);
       this.watches.add(encoded.ref.handle);
     }

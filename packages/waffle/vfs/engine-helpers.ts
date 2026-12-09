@@ -17,6 +17,8 @@ import {
   type VfsRootedFilesystem,
 } from "./rooted.js";
 import {
+  WatchChangeKind,
+  MutationKind,
   SYMLOOP_MAX,
   type CallerContext,
   type FilesystemDriver,
@@ -298,7 +300,7 @@ export async function createSocketInodeInParent(
   const attrs = computeCreationAttributes(caller, parent, requestedMode, "socket");
   try {
     const applied = await mount.driver.apply(caller, {
-      kind: "create",
+      kind: MutationKind.CREATE,
       parent: parent.ino,
       name: leaf,
       nodeKind: "socket",
@@ -313,7 +315,7 @@ export async function createSocketInodeInParent(
       mountId: mount.id,
       driver: mount.driver,
       mutation: applied.mutationSeq,
-      kind: "create",
+      kind: WatchChangeKind.CREATE,
       entryKind: "socket",
       file: inode.fileIdentity,
       inode: inode.ino,
@@ -392,7 +394,7 @@ async function createFileInMissingParent(params: {
     "file",
   );
   const applied = await params.driver.apply(params.caller, {
-    kind: "create",
+    kind: MutationKind.CREATE,
     parent: params.parent.ino,
     name: params.leaf,
     nodeKind: "file",
@@ -407,7 +409,7 @@ async function createFileInMissingParent(params: {
     mountId: params.mountId,
     driver: params.driver,
     mutation: applied.mutationSeq,
-    kind: "create",
+    kind: WatchChangeKind.CREATE,
     entryKind: created.kind,
     file: created.fileIdentity,
     inode: created.ino,
@@ -449,7 +451,7 @@ export async function createIntermediateDirectory(params: {
   assertDirectoryCreatable(params.caller, params.parent, params.name, params.flags);
   const attrs = computeCreationAttributes(params.caller, params.parent, params.mode, "directory");
   const applied = await params.driver.apply(params.caller, {
-    kind: "create",
+    kind: MutationKind.CREATE,
     parent: params.parent.ino,
     name: params.name,
     nodeKind: "directory",
@@ -464,7 +466,7 @@ export async function createIntermediateDirectory(params: {
     mountId: params.mountId,
     driver: params.driver,
     mutation: applied.mutationSeq,
-    kind: "create",
+    kind: WatchChangeKind.CREATE,
     entryKind: "directory",
     file: created.fileIdentity,
     inode: created.ino,

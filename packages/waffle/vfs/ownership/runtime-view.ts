@@ -21,40 +21,49 @@ export interface RuntimeViewScope {
   readonly absoluteSymlinks?: "in-root" | "reject";
 }
 
+const ViewRequestKind = {
+  STAT: "stat",
+  READ_FILE: "readFile",
+  READDIR: "readdir",
+  MKDIR: "mkdir",
+  UNLINK: "unlink",
+  WRITE_FILE: "writeFile",
+} as const;
+
 type ViewRequest =
   | {
       readonly id: number;
-      readonly kind: "stat";
+      readonly kind: typeof ViewRequestKind.STAT;
       readonly path: Uint8Array;
       readonly follow: boolean;
     }
   | {
       readonly id: number;
-      readonly kind: "readFile";
+      readonly kind: typeof ViewRequestKind.READ_FILE;
       readonly path: Uint8Array;
       readonly maxBytes?: number;
     }
   | {
       readonly id: number;
-      readonly kind: "readdir";
+      readonly kind: typeof ViewRequestKind.READDIR;
       readonly path: Uint8Array;
       readonly limit?: number;
     }
   | {
       readonly id: number;
-      readonly kind: "mkdir";
+      readonly kind: typeof ViewRequestKind.MKDIR;
       readonly path: Uint8Array;
       readonly mode?: number;
     }
   | {
       readonly id: number;
-      readonly kind: "unlink";
+      readonly kind: typeof ViewRequestKind.UNLINK;
       readonly path: Uint8Array;
       readonly options?: UnlinkOptions;
     }
   | {
       readonly id: number;
-      readonly kind: "writeFile";
+      readonly kind: typeof ViewRequestKind.WRITE_FILE;
       readonly path: Uint8Array;
       readonly bytes: Uint8Array;
     };
@@ -281,23 +290,23 @@ export class RuntimeViewHost {
     req: ViewRequest,
   ): Promise<unknown> {
     switch (req.kind) {
-      case "stat":
+      case ViewRequestKind.STAT:
         return rooted.stat(req.path, { follow: req.follow });
-      case "readFile":
+      case ViewRequestKind.READ_FILE:
         return rooted.readFile(
           req.path,
           req.maxBytes !== undefined ? { maxBytes: req.maxBytes } : {},
         );
-      case "readdir":
+      case ViewRequestKind.READDIR:
         return collectLimitedEntries(rooted, req.path, req.limit ?? 256);
-      case "mkdir":
+      case ViewRequestKind.MKDIR:
         if (scope.readOnly) throw new VfsErrnoError(Errno.EROFS, "RuntimeView is read-only");
         await rooted.mkdir(req.path, req.mode !== undefined ? { mode: req.mode } : {});
         return true;
-      case "unlink":
+      case ViewRequestKind.UNLINK:
         if (scope.readOnly) throw new VfsErrnoError(Errno.EROFS, "RuntimeView is read-only");
         return rooted.unlink(req.path, req.options);
-      case "writeFile": {
+      case ViewRequestKind.WRITE_FILE: {
         if (scope.readOnly) throw new VfsErrnoError(Errno.EROFS, "RuntimeView is read-only");
         const fd = await rooted.open(req.path, { access: "write", create: true, truncate: true });
         try {
@@ -365,7 +374,7 @@ export class RuntimeViewClient {
   stat(path: BytePath, follow = true): Promise<PathStat> {
     return this.call({
       id: 0,
-      kind: "stat",
+      kind: ViewRequestKind.STAT,
       path: encodeBytePath(path),
       follow,
     }) as Promise<PathStat>;
@@ -377,7 +386,7 @@ export class RuntimeViewClient {
   ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
     return this.call({
       id: 0,
-      kind: "readFile",
+      kind: ViewRequestKind.READ_FILE,
       path: encodeBytePath(path),
       ...(maxBytes !== undefined ? { maxBytes } : {}),
     }) as Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }>;
@@ -386,7 +395,7 @@ export class RuntimeViewClient {
   readdir(path: BytePath, limit?: number): Promise<readonly DirectoryEntry[]> {
     return this.call({
       id: 0,
-      kind: "readdir",
+      kind: ViewRequestKind.READDIR,
       path: encodeBytePath(path),
       ...(limit !== undefined ? { limit } : {}),
     }) as Promise<readonly DirectoryEntry[]>;
@@ -395,7 +404,7 @@ export class RuntimeViewClient {
   mkdir(path: BytePath, mode?: number): Promise<boolean> {
     return this.call({
       id: 0,
-      kind: "mkdir",
+      kind: ViewRequestKind.MKDIR,
       path: encodeBytePath(path),
       ...(mode !== undefined ? { mode } : {}),
     }) as Promise<boolean>;
@@ -404,7 +413,7 @@ export class RuntimeViewClient {
   unlink(path: BytePath, options?: UnlinkOptions): Promise<boolean> {
     return this.call({
       id: 0,
-      kind: "unlink",
+      kind: ViewRequestKind.UNLINK,
       path: encodeBytePath(path),
       ...(options !== undefined ? { options } : {}),
     }) as Promise<boolean>;
@@ -413,7 +422,7 @@ export class RuntimeViewClient {
   writeFile(path: BytePath, bytes: Uint8Array): Promise<boolean> {
     return this.call({
       id: 0,
-      kind: "writeFile",
+      kind: ViewRequestKind.WRITE_FILE,
       path: encodeBytePath(path),
       bytes: new Uint8Array(bytes),
     }) as Promise<boolean>;

@@ -2,6 +2,7 @@ import type { ArchiveMetadata } from "../archive/format.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { TmpfsDriver } from "../tmpfs.js";
 import {
+  MutationKind,
   BLOCK_SIZE,
   type AppliedMutation,
   type CallerContext,
@@ -510,7 +511,7 @@ export class DiskfsDriver implements FilesystemDriver {
       this.assertWritable();
       return this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
     };
-    const prior = tx.kind === "write" ? tx.afterWrite : undefined;
+    const prior = tx.kind === MutationKind.WRITE ? tx.afterWrite : undefined;
     if (prior && prior !== this.working.outcome && prior !== this.barrier?.epoch.outcome) {
       return prior.then(apply);
     }

@@ -102,9 +102,14 @@ type HandleRecord =
       readonly forRead?: true;
     };
 
+const CachedStatKind = {
+  STAT: "stat",
+  ENOENT: "enoent",
+} as const;
+
 type CachedStatAt =
-  | { readonly kind: "stat"; readonly stat: PathStat }
-  | { readonly kind: "enoent"; readonly parentExists: boolean };
+  | { readonly kind: typeof CachedStatKind.STAT; readonly stat: PathStat }
+  | { readonly kind: typeof CachedStatKind.ENOENT; readonly parentExists: boolean };
 
 export interface VfsWasiFileSystemOptions {
   readonly machineId?: string;
@@ -445,7 +450,7 @@ export class VfsWasiFileSystem implements FileSystem {
     // anything else answers a followed lookup in the same single round trip.
     const res = this.statAtCached(dirFd, path, false, rooted);
     if (typeof res === "number") return res;
-    if (followFinal && res.kind === "stat" && res.stat.kind === "symlink") {
+    if (followFinal && res.kind === CachedStatKind.STAT && res.stat.kind === "symlink") {
       return this.resolveFinalLink(dirFd, path, rooted);
     }
     return this.resolvedAt(dirFd, path, followFinal, rooted, res, directory);
@@ -472,7 +477,7 @@ export class VfsWasiFileSystem implements FileSystem {
     openDir?: FileHandle,
   ): ResolvedPath | number {
     const { parent, leaf, trailingSlash, terminalDot } = splitParentAndLeaf(path);
-    if (res.kind === "enoent" && !res.parentExists) return 44;
+    if (res.kind === CachedStatKind.ENOENT && !res.parentExists) return 44;
     const reuseOpenDir =
       parent === "" && openDir !== undefined && this.handles.get(openDir)?.kind === "open";
     const parentHandle = reuseOpenDir
@@ -483,7 +488,7 @@ export class VfsWasiFileSystem implements FileSystem {
           relPath: parent,
           rooted,
         });
-    if (res.kind === "enoent") {
+    if (res.kind === CachedStatKind.ENOENT) {
       return { parent: parentHandle, name: leaf, node: undefined, trailingSlash, terminalDot };
     }
     const nodeHandle = this.registerTransient({
@@ -613,7 +618,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (handle === CWD_HANDLE) {
       const res = this.statAtCached(CWD_HANDLE, ".", true, true);
       if (typeof res === "number") throw new FilesystemError(res);
-      if (res.kind === "enoent") throw new FilesystemError(44);
+      if (res.kind === CachedStatKind.ENOENT) throw new FilesystemError(44);
       return pathStatToFileStat(res.stat);
     }
     const rec = this.handles.get(handle);
@@ -622,7 +627,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (rec.kind === "parent") {
       const res = this.statAtCached(rec.dirFd, rec.relPath || ".", true, rec.rooted);
       if (typeof res === "number") throw new FilesystemError(res);
-      if (res.kind === "enoent") throw new FilesystemError(44);
+      if (res.kind === CachedStatKind.ENOENT) throw new FilesystemError(44);
       return pathStatToFileStat(res.stat);
     }
     const epoch = this.client.currentNamespaceEpoch;
@@ -643,7 +648,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (epoch !== NAMESPACE_EPOCH_DISABLED && rec.epoch === epoch) return rec.stat;
     const res = this.statAtCached(rec.dirFd, rec.relPath, rec.follow, rec.rooted);
     if (typeof res === "number") throw new FilesystemError(res);
-    if (res.kind === "enoent") throw new FilesystemError(44);
+    if (res.kind === CachedStatKind.ENOENT) throw new FilesystemError(44);
     rec.stat = res.stat;
     rec.epoch = this.client.currentNamespaceEpoch;
     return res.stat;
@@ -973,7 +978,7 @@ export class VfsWasiFileSystem implements FileSystem {
   /** `..` is the real parent; `/` is its own parent. */
   private parentIno(fd: number, selfIno: bigint): bigint {
     const res = this.statAtCached(fd, "..", false, true);
-    if (typeof res === "number" || res.kind !== "stat") return selfIno;
+    if (typeof res === "number" || res.kind !== CachedStatKind.STAT) return selfIno;
     return res.stat.ino;
   }
 
@@ -1137,7 +1142,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (dirFd === null) return 8;
     const current = this.statAtCached(dirFd, name, false, false);
     if (typeof current === "number") return current;
-    if (current.kind === "enoent") return 0;
+    if (current.kind === CachedStatKind.ENOENT) return 0;
     if (current.stat.kind !== "socket" || Number(current.stat.ino) !== binding.ino) return 0;
     const reply = this.client.invokeSync(
       VfsOpcode.UNLINK_AT,
@@ -1196,7 +1201,7 @@ export class VfsWasiFileSystem implements FileSystem {
     for (let depth = 0; depth <= 40; depth++) {
       const lstat = this.statAtCached(dirFd, current, false, rooted);
       if (typeof lstat === "number") return lstat;
-      if (lstat.kind === "enoent" || lstat.stat.kind !== "symlink") return current;
+      if (lstat.kind === CachedStatKind.ENOENT || lstat.stat.kind !== "symlink") return current;
       const target = this.readlinkAt(dirFd, current, rooted);
       if (typeof target === "number") return target;
       if (target.startsWith("/") && !rooted) return 63;
@@ -1528,7 +1533,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.client.currentNamespaceEpoch === reply.replyEpoch;
     if (reply.errno === Errno.ENOENT) {
       const entry: CachedStatAt = {
-        kind: "enoent",
+        kind: CachedStatKind.ENOENT,
         parentExists: (reply.replyFlags & ReplyFlagBit.PARENT_EXISTS) !== 0,
       };
       if (cacheable) this.putStatCache(scope, key, entry, reply.replyEpoch);
@@ -1536,7 +1541,7 @@ export class VfsWasiFileSystem implements FileSystem {
     }
     if (reply.errno !== 0) return posixToWasiErrno(reply.errno);
     const stat = decodePathStat(reply.payload);
-    const entry: CachedStatAt = { kind: "stat", stat };
+    const entry: CachedStatAt = { kind: CachedStatKind.STAT, stat };
     if (cacheable) this.putStatCache(scope, key, entry, reply.replyEpoch);
     return entry;
   }

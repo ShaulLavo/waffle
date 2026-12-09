@@ -1,4 +1,4 @@
-import { ROOT_CALLER, type FilesystemDriver, type InodeId } from "../types.js";
+import { MutationKind, ROOT_CALLER, type FilesystemDriver, type InodeId } from "../types.js";
 import type { ArchiveMetadata } from "./format.js";
 
 const PAGE_BYTES = 4096;
@@ -85,7 +85,7 @@ export class DriverFileSpillBacking implements PageSpillBacking {
     const ino = await this.ensureTempInode();
     this.evictions++;
     await this.driver.apply(ROOT_CALLER, {
-      kind: "write",
+      kind: MutationKind.WRITE,
       inode: ino,
       offset: BigInt(pageIndex) * BigInt(PAGE_BYTES),
       bytes: page,
@@ -120,7 +120,7 @@ export class DriverFileSpillBacking implements PageSpillBacking {
     if (this.tempIno !== undefined) return this.tempIno;
     const name = spillEnc.encode(`.waffle-archive-spill-${nextSpillSeq++}-${Date.now()}`);
     const created = await this.driver.apply(ROOT_CALLER, {
-      kind: "create",
+      kind: MutationKind.CREATE,
       parent: this.driver.rootInode,
       name,
       nodeKind: "file",
@@ -134,7 +134,7 @@ export class DriverFileSpillBacking implements PageSpillBacking {
     // Immediately unlink while open-retained so the spill file is invisible in the namespace
     // and automatically reclaimed on `clear()` (`releaseOpen`) or crash recovery!
     await this.driver.apply(ROOT_CALLER, {
-      kind: "unlink",
+      kind: MutationKind.UNLINK,
       parent: this.driver.rootInode,
       name,
       expectTargetIno: ino,

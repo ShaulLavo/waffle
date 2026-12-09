@@ -2,6 +2,8 @@ import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import type { VfsLockManager } from "./locks.js";
 import { assertUnsealedForContent, assertWritableMount } from "./permissions.js";
 import {
+  WatchChangeKind,
+  MutationKind,
   BLOCK_SIZE,
   MAX_FILE_SIZE,
   type AppliedMutation,
@@ -530,7 +532,7 @@ async function truncateOfd(
   await host.runSerializedMutation(async () => {
     if (growOnly && (await isAlreadyAtLeastSize(shared, caller, size))) return;
     const applied = await shared.mount.driver.apply(caller, {
-      kind: "truncate",
+      kind: MutationKind.TRUNCATE,
       inode: shared.inode,
       size,
     });
@@ -539,7 +541,7 @@ async function truncateOfd(
       mountId: shared.mount.id,
       driver: shared.mount.driver,
       mutation: applied.mutationSeq,
-      kind: "modify",
+      kind: WatchChangeKind.MODIFY,
       entryKind: applied.inode.kind,
       file: applied.inode.fileIdentity,
       inode: shared.inode,
@@ -707,7 +709,7 @@ async function streamWriteToOfd(
       chunk = await pullFrame();
       if (!chunk || chunk.byteLength === 0) break;
       applied = await applyWriteFrame(host, shared, caller, {
-        kind: "write",
+        kind: MutationKind.WRITE,
         inode: shared.inode,
         offset: baseOffset + BigInt(totalAccepted),
         bytes: chunk,
@@ -767,7 +769,7 @@ async function applyWriteFrame(
   host: OfdHost,
   shared: SharedOfdState,
   caller: CallerContext,
-  operation: Extract<PreparedMutation, { kind: "write" }>,
+  operation: Extract<PreparedMutation, { kind: typeof MutationKind.WRITE }>,
 ): Promise<AppliedMutation> {
   return host.runSerializedMutation(async () => {
     const applied = await shared.mount.driver.apply(caller, operation);
@@ -890,7 +892,7 @@ async function emitWriteMutation(
     mountId: shared.mount.id,
     driver: shared.mount.driver,
     mutation: applied.mutationSeq,
-    kind: "modify",
+    kind: WatchChangeKind.MODIFY,
     entryKind: applied.inode.kind,
     file: applied.inode.fileIdentity,
     inode: shared.inode,
@@ -917,7 +919,7 @@ async function writeToOfd(
 
   const applied = await host.runSerializedMutation(async () => {
     const applied = await shared.mount.driver.apply(caller, {
-      kind: "write",
+      kind: MutationKind.WRITE,
       inode: shared.inode,
       offset,
       bytes,
