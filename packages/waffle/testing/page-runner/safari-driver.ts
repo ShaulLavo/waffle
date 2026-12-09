@@ -6,12 +6,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { isNativeError } from "node:util/types";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import type {
-  AttachedConnection,
-  CommandFailure,
-  SafariRequested,
-  SafariReturned,
-} from "./framework-types.js";
+import type { AttachedConnection, CommandFailure } from "./framework-types.js";
 import { parseCapabilities } from "./framework-validation.js";
 import { openSync, closeSync, fchmodSync } from "node:fs";
 import { join } from "node:path";
@@ -28,6 +23,7 @@ import {
   type CleanupStep,
   type ObservationOwner,
 } from "./driver.js";
+import { SerializableAggregateError, serializeError } from "../error-serialization.js";
 import { record, type HostKey } from "./protocol.js";
 import { commandMethod, commandPath } from "./framework-queue.js";
 function nativeKey(key: HostKey): string {
@@ -294,21 +290,13 @@ const processHost: SafariHost = {
   now: () => performance.now(),
   fetch: (input, init) => fetch(input, init),
 };
-/** A WebDriver session that already exists at a loopback endpoint. */
-type SafariSession = {
-  readonly endpoint: string;
-  readonly id: string;
-  /** The session's validated capabilities; without them the session cannot be observed or attached. */
-  readonly capabilities?: SafariReturned;
-};
 export type SafariDriverOptions = Partial<SafariHost> & {
   readonly inspectorReceipt?: string;
   readonly driverLogPath?: string;
-  /** Drive this session instead of creating one; `stop` still deletes it. */
-  readonly session?: SafariSession;
   /**
-   * Starts a WebDriver listener for `start` and returns its loopback endpoint. Without it, `start`
-   * launches `/usr/bin/safaridriver` and confirms its listener association.
+   * Starts a WebDriver listener for `start` and returns its loopback endpoint; `start` then creates
+   * its session there under the usual bounds. Without it, `start` launches `/usr/bin/safaridriver`
+   * and confirms the listener belongs to that launch.
    */
   readonly launcher?: (signal: AbortSignal) => Promise<string>;
   /** Observations this driver owns from the start and retires when it stops. */
@@ -329,6 +317,12 @@ function loopbackEndpoint(endpoint: string): URL {
   )
     throw new Error("Control endpoint must be an explicit loopback HTTP port");
   return url;
+}
+/** One failure reads as before; several keep every reason, in observation order. */
+function observationFailureDetail(failures: readonly unknown[]): string {
+  if (failures.length === 1) return String(failures[0]);
+  const error = new SerializableAggregateError(failures, "Inspector observation cleanup failed");
+  return JSON.stringify(serializeError(error));
 }
 export class SafariDriver implements Driver {
   readonly startupTimeoutMs = launcherStartupTimeoutMs + sessionCreationTimeoutMs + 5000;
@@ -363,11 +357,6 @@ export class SafariDriver implements Driver {
     this.driverLogPath = options.driverLogPath;
     this.launcher = options.launcher;
     this.observations = new Map(options.observations);
-    if (!options.session) return;
-    const { endpoint, id, capabilities } = options.session;
-    this.useEndpoint(endpoint);
-    this.session = id;
-    if (capabilities) this.describe(id, capabilities);
   }
   private readonly observedWindows = new Map<string, string>();
   private readonly observations: Map<string, ObservationOwner>;
@@ -506,12 +495,18 @@ export class SafariDriver implements Driver {
   }
   private async createSession(signal: AbortSignal): Promise<void> {
     this.uncertain = true;
+    const requested = {
+      browserName: "Safari",
+      platformName: "iOS",
+      "safari:useSimulator": true,
+      "safari:deviceUDID": this.udid,
+    } as const;
     const value = await this.request(
       "POST",
       "/session",
       {
         capabilities: {
-          alwaysMatch: this.requestedCapabilities(),
+          alwaysMatch: requested,
         },
       },
       signal,
@@ -525,28 +520,17 @@ export class SafariDriver implements Driver {
       record(value) ? value.capabilities : undefined,
       this.udid,
     );
-    this.describe(this.session, capabilities);
+    this.descriptor = {
+      sessionId: this.session,
+      capabilities,
+      requestedCapabilities: requested,
+    };
     await this.command(
       "POST",
       "/timeouts",
       { implicit: 0, pageLoad: navigationTimeoutMs, script: 3000 },
       signal,
     );
-  }
-  private requestedCapabilities(): SafariRequested {
-    return {
-      browserName: "Safari",
-      platformName: "iOS",
-      "safari:useSimulator": true,
-      "safari:deviceUDID": this.udid,
-    };
-  }
-  private describe(sessionId: string, capabilities: SafariReturned): void {
-    this.descriptor = {
-      sessionId,
-      capabilities,
-      requestedCapabilities: this.requestedCapabilities(),
-    };
   }
   private async observeListener(): Promise<Association | null> {
     const child = this.child;
@@ -773,16 +757,13 @@ export class SafariDriver implements Driver {
     return (this.stopping ??= this.stopOnce());
   }
   private async stopOnce(): Promise<DriverCleanup> {
-    let observerFailure: { reason: unknown } | undefined;
-    try {
-      const results = await Promise.allSettled(
-        Array.from(this.observations.values(), (owner) => owner.stop()),
-      );
-      const failed = results.find((result) => result.status === "rejected");
-      if (failed?.status === "rejected") throw failed.reason;
-    } catch (error) {
-      observerFailure = { reason: error };
-    }
+    // An async wrapper turns a synchronous stop failure into a rejection, so every owner stops.
+    const results = await Promise.allSettled(
+      Array.from(this.observations.values(), async (owner) => owner.stop()),
+    );
+    const observerFailures = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
     let session: CleanupStep = { status: "not-created", detail: "No session created" };
     if (this.session) {
       try {
@@ -803,10 +784,10 @@ export class SafariDriver implements Driver {
         status: "unconfirmed",
         detail: "Session creation may have completed without an answer",
       };
-    if (observerFailure)
+    if (observerFailures.length)
       session = {
         status: "unconfirmed",
-        detail: `Inspector observation cleanup unconfirmed: ${String(observerFailure.reason)}; ${session.detail}`,
+        detail: `Inspector observation cleanup unconfirmed: ${observationFailureDetail(observerFailures)}; ${session.detail}`,
       };
     const launcher = await this.stopLauncher();
     const serviceDisposition =

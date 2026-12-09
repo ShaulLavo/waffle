@@ -4,10 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { writeResult } from "@waffle-os/runtime/testing/page-runner";
-import {
-  PlaywrightDriver,
-  type PlaywrightLifecycle,
-} from "@waffle-os/runtime/testing/page-runner/playwright";
+import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
+import { firefox, type BrowserContext } from "playwright";
 
 for (const [specifier, suffix] of [
   ["@waffle-os/runtime/testing/page-runner", "/testing/page-runner/consumer.ts"],
@@ -25,32 +23,29 @@ for (const [specifier, suffix] of [
   assert(entry.endsWith(suffix), entry);
 }
 
-function unlaunched(): never {
-  throw new Error("This driver never starts a browser");
-}
-/** A browser owner whose context and browser both fail to close, in that order. */
-function failingLifecycle(
-  scratch: string,
-  failures: readonly (readonly [string, Error])[],
-  closed: string[],
-): PlaywrightLifecycle {
-  return {
-    scratch,
-    init: unlaunched,
-    launch: unlaunched,
-    directory: unlaunched,
-    persistent: unlaunched,
-    close: async () => {
-      for (const [label] of failures) closed.push(label);
-      throw new AggregateError(
-        failures.map(([, reason]) => reason),
-        "Browser runner cleanup failed",
-      );
-    },
+function failingClose(reason: unknown, label: string, closed: string[]) {
+  return async () => {
+    closed.push(label);
+    throw reason;
   };
 }
+/**
+ * Stands in for the persistent Firefox launch the driver's own lifecycle makes. The page only
+ * takes listeners; the context and its browser fail to close.
+ */
+function failingContext(context: Error, browser: Error, closed: string[]): BrowserContext {
+  const page = { on: () => page };
+  const fake = {
+    pages: () => [page],
+    browser: () => ({ close: failingClose(browser, "browser", closed) }),
+    close: failingClose(context, "context", closed),
+  };
+  return fake as unknown as BrowserContext;
+}
 
-const scratch = await mkdtemp(join(tmpdir(), "waffle-installed-errors-"));
+// Keep the lifecycle's directories short and inside the removed scratch.
+const scratch = await mkdtemp(join(tmpdir(), "wie-"));
+const launchPersistentContext = firefox.launchPersistentContext.bind(firefox);
 let driver: PlaywrightDriver | undefined;
 try {
   const closed: string[] = [];
@@ -86,15 +81,9 @@ try {
     "browser close",
     { cause: new Error("browser cause") },
   );
-  const lifecycle = failingLifecycle(
-    scratch,
-    [
-      ["context", context],
-      ["browser", browser],
-    ],
-    closed,
-  );
-  driver = new PlaywrightDriver("firefox", scratch, undefined, { observations, lifecycle });
+  firefox.launchPersistentContext = async () => failingContext(context, browser, closed);
+  driver = new PlaywrightDriver("firefox", join(scratch, "host"), undefined, { observations });
+  await driver.start(new AbortController().signal);
   const stopping = driver.stop();
   assert.equal(driver.stop(), stopping);
   const cleanup = await stopping;
@@ -139,6 +128,7 @@ try {
   assert(cleanup.session.detail.includes('"stack":'));
   console.log("installed page-runner cleanup errors: pass");
 } finally {
+  firefox.launchPersistentContext = launchPersistentContext;
   try {
     await driver?.stop();
   } finally {

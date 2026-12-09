@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { FrameworkQueue } from "../../testing/page-runner/framework-queue.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
-import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
+import { startedSafari } from "./started-safari.js";
 import type { CommandFailure } from "../../testing/page-runner/framework-types.js";
 
 function observedThenable(read: () => unknown): object {
@@ -150,10 +150,13 @@ test("direct failures identify headers versus body and preserve the exact caller
   try {
     for (const stage of ["headers", "body"] as const) {
       const bodyReading = Promise.withResolvers<void>();
-      const driver = new SafariDriver("not-native", "no-resources", (fact) => failures.push(fact), {
-        ...(stage === "body" ? { fetch: observeSecondBodyRead(bodyReading) } : {}),
-        session: { endpoint: `http://127.0.0.1:${server.port}`, id: "private-session" },
-      });
+      const driver = await startedSafari(
+        { endpoint: `http://127.0.0.1:${server.port}`, id: "private-session" },
+        "not-native",
+        "no-resources",
+        (fact) => failures.push(fact),
+        stage === "body" ? { fetch: observeSecondBodyRead(bodyReading) } : {},
+      );
       const controller = new AbortController();
       const rejection = new Error("private-caller-reason");
       const pending =
@@ -185,9 +188,11 @@ test("direct failures identify headers versus body and preserve the exact caller
 });
 
 test("a disabled direct observer adds no reads or changes to native failures", async () => {
-  const driver = new SafariDriver("not-native", "no-resources", undefined, {
-    session: { endpoint: "http://127.0.0.1:1", id: "owned" },
-  });
+  const driver = await startedSafari(
+    { endpoint: "http://127.0.0.1:1", id: "owned" },
+    "not-native",
+    "no-resources",
+  );
   const rejection = new Error("exact reason");
   const controller = new AbortController();
   controller.abort(rejection);
@@ -225,13 +230,13 @@ test("falsy and accessor rejections pass through the queue without replacement",
 });
 
 test("a throwing direct observer cannot replace an exact rejection", async () => {
-  const driver = new SafariDriver(
+  const driver = await startedSafari(
+    { endpoint: "http://127.0.0.1:1", id: "owned" },
     "not-native",
     "no-resources",
     () => {
       throw new Error("observer");
     },
-    { session: { endpoint: "http://127.0.0.1:1", id: "owned" } },
   );
   const reason = Object.freeze({
     get message() {
@@ -287,9 +292,12 @@ test("the unchanged direct deadline records a header-stage timeout", async () =>
       return Response.json({ value: null });
     },
   });
-  const driver = new SafariDriver("not-native", "no-resources", (fact) => failures.push(fact), {
-    session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" },
-  });
+  const driver = await startedSafari(
+    { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" },
+    "not-native",
+    "no-resources",
+    (fact) => failures.push(fact),
+  );
   try {
     await expect(driver.handle(new AbortController().signal)).rejects.toThrow();
     expect(failures[0]).toMatchObject({
@@ -370,13 +378,13 @@ test("direct observation preserves complete falsy and structured operation value
     port: 0,
     fetch: () => Response.json({ value }),
   });
-  const driver = new SafariDriver(
+  const driver = await startedSafari(
+    { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" },
     "not-native",
     "no-resources",
     () => {
       observations++;
     },
-    { session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" } },
   );
   try {
     for (const next of [null, false, 0, "", { interior: [1, 2, 99, 4] }]) {

@@ -4,6 +4,7 @@ import { BrowserObservation, requestEvent } from "../../testing/page-runner/brow
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
+import { startedSafari } from "./started-safari.js";
 
 async function failedObservation(reason: unknown): Promise<BrowserObservation> {
   const ledger = new BrowserObservation("page", new HostConsumers(), async () => {});
@@ -47,13 +48,13 @@ for (const reason of [undefined, null, false, 0, ""]) {
   test(`Safari cleanup retains falsy callback rejection ${String(reason)} and deletes its session`, async () => {
     const ledger = await failedObservation(reason);
     const commands: string[] = [];
-    const driver = new SafariDriver(
+    const driver = await startedSafari(
+      { endpoint: "http://127.0.0.1:1", id: "cpu-owned-session" },
       "10128D70-92A7-4626-9CE5-1537CF27BE84",
       "/unused/no-native",
       undefined,
       {
         observations: new Map([["owned", ledger]]),
-        session: { endpoint: "http://127.0.0.1:1", id: "cpu-owned-session" },
         async fetch(input, init) {
           commands.push(`${init?.method} ${new URL(String(input)).pathname}`);
           return Response.json({ value: null });
@@ -68,3 +69,119 @@ for (const reason of [undefined, null, false, 0, ""]) {
     expect(driver.stop()).toBe(driver.stop());
   });
 }
+
+/** The first observation throws before it returns a promise; the second records its stop. */
+function syncFailingObservations(stopped: string[]) {
+  return new Map([
+    [
+      "first",
+      {
+        stop(): Promise<void> {
+          stopped.push("first");
+          throw new Error("first stop threw");
+        },
+      },
+    ],
+    [
+      "second",
+      {
+        async stop() {
+          stopped.push("second");
+          throw new Error("second stop rejected");
+        },
+      },
+    ],
+  ]);
+}
+
+test("a synchronous observation stop failure still stops every later Playwright observation", async () => {
+  const stopped: string[] = [];
+  const close = spyOn(BrowserRunnerLifecycle.prototype, "close").mockResolvedValue();
+  try {
+    const driver = new PlaywrightDriver("chromium", "/unused/no-browser", undefined, {
+      observations: syncFailingObservations(stopped),
+    });
+    const result = await driver.stop();
+    expect(stopped).toEqual(["first", "second"]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(result.session.status).toBe("unconfirmed");
+    const tree: unknown = JSON.parse(result.session.detail.split("; browser root ")[0]!);
+    expect(tree).toMatchObject({
+      name: "AggregateError",
+      errors: [{ message: "first stop threw" }, { message: "second stop rejected" }],
+    });
+  } finally {
+    close.mockRestore();
+  }
+});
+
+test("a synchronous observation stop failure still stops every later Safari observation", async () => {
+  const stopped: string[] = [];
+  const commands: string[] = [];
+  const driver = await startedSafari(
+    { endpoint: "http://127.0.0.1:1", id: "cpu-owned-session" },
+    "10128D70-92A7-4626-9CE5-1537CF27BE84",
+    "/unused/no-native",
+    undefined,
+    {
+      observations: syncFailingObservations(stopped),
+      async fetch(input, init) {
+        commands.push(`${init?.method} ${new URL(String(input)).pathname}`);
+        return Response.json({ value: null });
+      },
+    },
+  );
+  const result = await driver.stop();
+  expect(stopped).toEqual(["first", "second"]);
+  expect(commands).toEqual(["DELETE /session/cpu-owned-session"]);
+  expect(result.session.status).toBe("unconfirmed");
+  const detail = result.session.detail;
+  expect(detail).toContain("first stop threw");
+  expect(detail.indexOf("first stop threw")).toBeLessThan(detail.indexOf("second stop rejected"));
+});
+
+test("Safari start validates the launched session like any created session", async () => {
+  const driver = new SafariDriver(
+    "10128D70-92A7-4626-9CE5-1537CF27BE84",
+    "/unused/no-native",
+    undefined,
+    {
+      launcher: async () => "http://127.0.0.1:1",
+      fetch: async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (init?.method === "POST" && path === "/session")
+          return Response.json({
+            value: {
+              sessionId: "foreign-device-session",
+              capabilities: {
+                browserName: "Safari",
+                browserVersion: "26.5",
+                platformName: "iOS",
+                "safari:useSimulator": true,
+                "safari:deviceUDID": "another-device",
+              },
+            },
+          });
+        return Response.json({ value: null });
+      },
+    },
+  );
+  await expect(driver.start(AbortSignal.timeout(5000))).rejects.toThrow();
+  expect(() => driver.connection()).toThrow("No validated attached session");
+  expect((await driver.stop()).session.status).toBe("confirmed");
+});
+
+test("Safari start refuses a launcher endpoint that is not explicit loopback HTTP", async () => {
+  const driver = new SafariDriver(
+    "10128D70-92A7-4626-9CE5-1537CF27BE84",
+    "/unused/no-native",
+    undefined,
+    {
+      launcher: async () => "http://example.test:4444",
+      fetch: () => Promise.reject(new Error("no request may leave")),
+    },
+  );
+  await expect(driver.start(AbortSignal.timeout(5000))).rejects.toThrow(
+    "Control endpoint must be an explicit loopback HTTP port",
+  );
+});

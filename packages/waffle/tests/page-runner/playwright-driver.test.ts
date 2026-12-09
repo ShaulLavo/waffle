@@ -567,3 +567,53 @@ test.each([
   await expect(driver.script(source, new AbortController().signal)).rejects.toThrow(message);
   expect(driver.uncertain).toBe(true);
 });
+
+test("a supplied page is the started root window: stop without start closes exactly that page", async () => {
+  let closes = 0;
+  const driver = new PlaywrightDriver("chromium", "/unused/supplied", undefined, {
+    page: fakePlaywrightPage({
+      isClosed: () => closes > 0,
+      close: async () => {
+        closes++;
+      },
+    }),
+  });
+  expect(await driver.handles(new AbortController().signal)).toEqual(["root"]);
+  const cleanup = await driver.stop();
+  expect(closes).toBe(1);
+  expect(cleanup.session).toEqual({ status: "confirmed", detail: "Supplied page closed" });
+  expect(driver.stop()).toBe(driver.stop());
+});
+
+test("a supplied page that fails to close leaves cleanup unconfirmed", async () => {
+  const driver = new PlaywrightDriver("chromium", "/unused/supplied", undefined, {
+    page: fakePlaywrightPage({
+      close: () => Promise.reject(new Error("supplied page close lost")),
+    }),
+  });
+  const cleanup = await driver.stop();
+  expect(cleanup.session.status).toBe("unconfirmed");
+  expect(cleanup.session.detail).toContain("supplied page close lost");
+});
+
+test("start refuses after a supplied page and launches nothing", async () => {
+  const init = spyOn(BrowserRunnerLifecycle.prototype, "init");
+  let closes = 0;
+  const driver = new PlaywrightDriver("chromium", "/unused/supplied", undefined, {
+    page: fakePlaywrightPage({
+      close: async () => {
+        closes++;
+      },
+    }),
+  });
+  try {
+    await expect(driver.start(new AbortController().signal)).rejects.toThrow(
+      "PlaywrightDriver already owns a supplied page",
+    );
+    expect(init).not.toHaveBeenCalled();
+    expect((await driver.stop()).session.status).toBe("confirmed");
+    expect(closes).toBe(1);
+  } finally {
+    init.mockRestore();
+  }
+});

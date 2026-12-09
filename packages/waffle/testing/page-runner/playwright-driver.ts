@@ -20,22 +20,21 @@ import {
 } from "./driver.js";
 /** Reply bound for a script without an owning operation deadline, such as a liveness probe. */
 export const scriptProbeLimitMs = 3000;
-/** The browser allocations a PlaywrightDriver makes and releases. */
-export type PlaywrightLifecycle = Pick<
-  BrowserRunnerLifecycle,
-  "init" | "launch" | "directory" | "persistent" | "close" | "scratch"
->;
+/** Bound on closing a supplied page when the driver stops. */
+const suppliedPageCloseMs = 10_000;
 export type PlaywrightDriverOptions = {
-  /** Drive this open page as the root window instead of opening one in `start`. */
+  /**
+   * An open page the driver owns as its root window. The driver counts as started: `start` refuses,
+   * and `stop` closes this page instead of a browser it launched.
+   */
   readonly page?: Page;
   /** Observations this driver owns from the start and retires when it stops. */
   readonly observations?: ReadonlyMap<string, ObservationOwner>;
-  /** Owns the browser and profile; defaults to a lifecycle whose caller handles interrupts. */
-  readonly lifecycle?: PlaywrightLifecycle;
 };
 /** Local runner regressions only. Not an iOS adapter or a replacement storage body. */
 export class PlaywrightDriver implements Driver {
-  private readonly lifecycle: PlaywrightLifecycle;
+  private readonly lifecycle = new BrowserRunnerLifecycle(600_000, undefined, undefined, "caller");
+  private readonly suppliedPage: Page | undefined;
   private context: BrowserContext | undefined;
   private page: Page | undefined;
   private readonly pages = new Map<string, Page>();
@@ -49,14 +48,14 @@ export class PlaywrightDriver implements Driver {
     private readonly launchArgs?: readonly string[],
     options: PlaywrightDriverOptions = {},
   ) {
-    this.lifecycle =
-      options.lifecycle ?? new BrowserRunnerLifecycle(600_000, undefined, undefined, "caller");
     this.observations = new Map(options.observations);
+    this.suppliedPage = options.page;
     if (!options.page) return;
     this.page = options.page;
     this.pages.set("root", options.page);
   }
   async start(signal: AbortSignal): Promise<void> {
+    if (this.suppliedPage) throw new Error("PlaywrightDriver already owns a supplied page");
     signal.throwIfAborted();
     // The host already added its own scratch directory below the supervised root.
     // Give the browser a sibling, not another nested layer in its socket-path budget.
@@ -236,12 +235,16 @@ export class PlaywrightDriver implements Driver {
     return (this.stopping ??= this.stopOnce());
   }
   private async stopOnce(): Promise<DriverCleanup> {
-    let failures: unknown[] = [];
+    // An async wrapper turns a synchronous stop failure into a rejection, so every owner stops.
+    const results = await Promise.allSettled(
+      Array.from(this.observations.values(), async (owner) => owner.stop()),
+    );
+    const failures = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
     try {
-      const results = await Promise.allSettled(
-        Array.from(this.observations.values(), (owner) => owner.stop()),
-      );
-      failures = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+      if (this.suppliedPage)
+        await bounded(this.suppliedPage.close(), suppliedPageCloseMs, "supplied page close");
     } catch (error) {
       failures.push(error);
     }
@@ -253,7 +256,10 @@ export class PlaywrightDriver implements Driver {
     }
     if (!failures.length)
       return {
-        session: { status: "confirmed", detail: "Local browser context stopped" },
+        session: {
+          status: "confirmed",
+          detail: this.suppliedPage ? "Supplied page closed" : "Local browser context stopped",
+        },
         launcher: { status: "confirmed", detail: "Local browser joined" },
         serviceDisposition: "No native service",
       };
