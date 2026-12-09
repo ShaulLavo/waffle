@@ -37,8 +37,9 @@ WebKit Workers. Keep either only if it pays without costing idle CPU.
 ## 3. Pipe ids the broker registers
 
 The kernel gives each pipe an id, with the read end at endpoint `2 * id` and the write end at
-`2 * id + 1`. Only `INSTALL_PIPE` assigns ids. An end another process inherits gets a fresh pipe id
-in that process, because the kernel cannot check a pipe id the guest names. Adopt-on-miss for pipe
+`2 * id + 1`. `INSTALL_PIPE` assigns one id to both ends; an end installed alone with
+`INSTALL_ENDPOINT`, such as one another process inherits, gets a fresh id, because the kernel
+cannot check a pipe id the guest names. Adopt-on-miss for pipe
 slots and kernel-driven pipe-end retirement both need to map a slot back to its pipe ring.
 
 Register `pipe id -> pipe capability` with `WorkerPipeBroker` when `INSTALL_PIPE` runs, and let
