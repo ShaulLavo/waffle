@@ -71,7 +71,7 @@ test("bundle immediates replace precisely the pinned pointer and paired size, no
     (call) => call.name === "render_bundle_encoder.set_immediates",
   );
   if (!selected) throw new Error("Bundle immediate selection missing");
-  Reflect.set(selected.lowering, "span", { pointer: "data", size: "data_size" });
+  record(selected.lowering).span = { pointer: "data", size: "data_size" };
   expect(() => compileSchema(yaml, broken)).toThrow("lowering");
   const bytes = encoded("render_bundle_encoder.set_immediates", {
     offset: 8,

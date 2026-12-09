@@ -152,7 +152,7 @@
         ],
         "project": [
           "*.ts",
-          "{browser,core,vfs,group,thread,proc,interrupt,scripts,tooling,tests,testing}/**/*.{ts,js}",
+          "{browser,core,vfs,group,thread,proc,interrupt,runtime,scripts,tooling,tests,testing}/**/*.{ts,js}",
         ],
       },
     },

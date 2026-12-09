@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { decodeCall } from "../browser/gpu/codec.ts";
 import { DescriptorLowering } from "../browser/gpu/lowering.ts";
 import { GPU_TERMINAL } from "../browser/gpu/protocol.ts";
@@ -15,6 +15,8 @@ import {
   send,
   words,
 } from "./fixtures/gpu/core-fixture.ts";
+
+afterEach(() => mock.restore());
 
 function computeTarget() {
   const target = new RecordingTarget();
@@ -274,7 +276,7 @@ test("native invalid pipeline identities and WebIDL exceptions remain different 
     bind(connection, 4, "shader_module", target.shader);
     createPipeline(connection);
     expect(connection.replay.handles.native(handle(5), "compute_pipeline")).toBe(native.pipeline);
-    Reflect.set(target.device, "createComputePipeline", () => {
+    spyOn(target.device, "createComputePipeline").mockImplementation(() => {
       throw new TypeError("native WebIDL conversion");
     });
     send(

@@ -339,6 +339,7 @@ export async function buildNodeModules(
     "thread",
     "programs",
     "preview",
+    "runtime",
   ])
     await visit(directory);
   for (const file of ["index.ts", "runtime.ts", "workspaces.ts", "vite.ts", "support.ts"])
