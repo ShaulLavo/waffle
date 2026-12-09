@@ -14,7 +14,6 @@ import { allocateSharedControl } from "../../memory/control.js";
 import {
   bytes,
   GroupPlan,
-  type Ticket,
   type ProcessGuestPlan,
   type ProcessPlan,
 } from "../../memory/reservations.js";
