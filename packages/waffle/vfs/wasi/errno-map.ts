@@ -57,6 +57,7 @@ import {
 } from "../../core/control/errno.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
 import type { DirectoryEntry as VfsDirectoryEntry, NodeKind, PathStat } from "../types.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 const POSIX_TO_WASI: Readonly<Record<number, number>> = {
   [Errno.EPERM]: EPERM,
@@ -122,14 +123,15 @@ export function wasiErrnoFromError(error: unknown): number {
 }
 
 function vfsKindToWasiKind(kind: NodeKind): FileStat["kind"] {
-  if (kind === "directory") return "directory";
-  if (kind === "symlink") return "symlink";
-  if (kind === "socket") return "socket";
+  if (kind === NodeKinds.DIRECTORY) return "directory";
+  if (kind === NodeKinds.SYMLINK) return "symlink";
+  if (kind === NodeKinds.SOCKET) return "socket";
   return "file";
 }
 
 function parseTtyDeviceIdentity(stat: PathStat): TtyDeviceIdentity | undefined {
-  if (stat.kind !== "device" || !stat.version.content.startsWith("dev:c:")) return undefined;
+  if (stat.kind !== NodeKinds.DEVICE || !stat.version.content.startsWith("dev:c:"))
+    return undefined;
   const tag = stat.version.entry;
   if (tag === "dev:ptmx") return { kind: "ptmx" };
   if (tag === "dev:tty") return { kind: "tty" };
@@ -155,9 +157,12 @@ function parseTtyDeviceIdentity(stat: PathStat): TtyDeviceIdentity | undefined {
 /** `dev` rides beside the mount-local `ino` so identity checks compare both. */
 export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: number } {
   const procSelf =
-    stat.kind === "symlink" && stat.ino === 2n && stat.version.content.startsWith("proc:c:");
+    stat.kind === NodeKinds.SYMLINK &&
+    stat.ino === 2n &&
+    stat.version.content.startsWith("proc:c:");
   const ttyDevice = parseTtyDeviceIdentity(stat);
-  const blocks = stat.kind === "file" && stat.size > 0n ? ((stat.size + 4095n) / 4096n) * 8n : 0n;
+  const blocks =
+    stat.kind === NodeKinds.FILE && stat.size > 0n ? ((stat.size + 4095n) / 4096n) * 8n : 0n;
   return {
     kind: vfsKindToWasiKind(stat.kind),
     dev: Number(stat.dev),
@@ -178,9 +183,9 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
 }
 
 function wasiFileTypeByte(kind: FileStat["kind"]): number {
-  if (kind === "directory") return 3;
-  if (kind === "symlink") return 7;
-  if (kind === "socket") return 6;
+  if (kind === NodeKinds.DIRECTORY) return 3;
+  if (kind === NodeKinds.SYMLINK) return 7;
+  if (kind === NodeKinds.SOCKET) return 6;
   return 4;
 }
 

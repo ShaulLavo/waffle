@@ -29,6 +29,7 @@ import {
   type ProcessExit,
   type ProcessWaitStateEvent,
   type WaitIdResult,
+  ObservationSourceKind,
 } from "../types.js";
 import type { SignalDispatcher } from "./signal-dispatcher.js";
 
@@ -186,7 +187,8 @@ export interface SupervisorWaitIdHost {
 }
 
 function recordPgid(record: ProcessRecord): number | undefined {
-  if (record.observation.kind === "standalone") return record.rootPid ?? record.pid;
+  if (record.observation.kind === ObservationSourceKind.STANDALONE)
+    return record.rootPid ?? record.pid;
   try {
     return controlLoad(directoryState(record.observation).membership, 0);
   } catch (error) {

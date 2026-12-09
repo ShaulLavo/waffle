@@ -117,6 +117,7 @@ import {
   PIN_DESC_NONE,
   GUEST_FRAME_SEQ_START,
 } from "./lane-layout.js";
+import { OpenAccess } from "../../core/open-access.js";
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
@@ -740,7 +741,7 @@ export class VfsGuestClient {
 
   async readdir(path: BytePath, limit = 128): Promise<readonly DirectoryEntry[]> {
     const maxEntries = Math.max(1, Math.min(256, limit || 128));
-    const fd = await this.open(path, { access: "read", directory: true });
+    const fd = await this.open(path, { access: OpenAccess.READ, directory: true });
     try {
       const all: DirectoryEntry[] = [];
       let after: Uint8Array = EMPTY;
@@ -773,29 +774,20 @@ export class VfsGuestClient {
   async openAt(
     dirFd: number,
     relPath: BytePath,
-    options: {
-      readonly access: "read" | "write" | "readwrite";
-      readonly create?: boolean;
-      readonly truncate?: boolean;
-      readonly append?: boolean;
-      readonly noFollow?: boolean;
-      readonly directory?: boolean;
-      readonly cloexec?: boolean;
-      readonly nonBlock?: boolean;
-      /** Mode for a created file, before the process umask. */
-      readonly mode?: number;
-    },
+    options: Pick<
+      GuestOpenOptions,
+      | "access"
+      | "create"
+      | "truncate"
+      | "append"
+      | "noFollow"
+      | "directory"
+      | "cloexec"
+      | "nonBlock"
+      | "mode"
+    >,
   ): Promise<number> {
-    let flags = 0;
-    if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
-    if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
-    if (options.create) flags |= OpenFlagBit.CREATE;
-    if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
-    if (options.append) flags |= OpenFlagBit.APPEND;
-    if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
-    if (options.directory) flags |= OpenFlagBit.DIRECTORY;
-    if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
-    if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
+    const flags = encodeOpenFlags(options);
     const res = this.unwrapSimple(
       await this.runSimpleAsync(
         VfsOpcode.OPENAT,

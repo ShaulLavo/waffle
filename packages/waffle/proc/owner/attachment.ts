@@ -19,6 +19,8 @@ import {
 import type { PipeEndpointHandle, PipeMode, PipeReservation } from "../pipes.js";
 import type { TtyRole } from "../tty/table.js";
 import { ProcessErrno, ProcessError } from "../types.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { SyntheticKind } from "../../core/synthetic-names.js";
 
 /**
  * A spawn's descriptors split in two. The request names each one as plain data, so it holds no
@@ -36,7 +38,11 @@ export interface WirePipe {
 }
 
 /** Why an exact-spawn descriptor slot cannot be transferred to the child if it survives. */
-export type UntransferableReason = "socket" | "dropped";
+export const UntransferableReason = {
+  SOCKET: "socket",
+  DROPPED: "dropped",
+} as const;
+export type UntransferableReason = (typeof UntransferableReason)[keyof typeof UntransferableReason];
 
 export type WireResource =
   | {
@@ -145,7 +151,7 @@ export function requestNeedsAttachment(request: {
     const resource = request.resources[index] as { readonly kind?: unknown } | null;
     if (
       resource?.kind !== "plain" &&
-      resource?.kind !== "socket" &&
+      resource?.kind !== NodeKinds.SOCKET &&
       resource?.kind !== "untransferable"
     )
       return true;
@@ -242,7 +248,7 @@ function isBuiltInPlainToken(value: unknown): boolean {
     const pipe = ownDataProperty(value, "pipe");
     return pipe.ok && pipe.value === true;
   }
-  if (kind.value !== "null-device" || keys.length !== 2) return false;
+  if (kind.value !== SyntheticKind.NULL_DEVICE || keys.length !== 2) return false;
   const fdflags = ownDataProperty(value, "fdflags");
   return fdflags.ok && typeof fdflags.value === "number";
 }
@@ -250,10 +256,10 @@ function isBuiltInPlainToken(value: unknown): boolean {
 function isSharedBuiltInKind(kind: unknown): boolean {
   return (
     kind === "filesystem" ||
-    kind === "socket" ||
-    kind === "pipe" ||
+    kind === NodeKinds.SOCKET ||
+    kind === NodeKinds.PIPE ||
     kind === "tty" ||
-    kind === "machine-id-file"
+    kind === SyntheticKind.MACHINE_ID_FILE
   );
 }
 
@@ -338,22 +344,22 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       },
     };
   }
-  if (kind === "socket") {
+  if (kind === NodeKinds.SOCKET) {
     const sock = token as { kernelFd: number; slotIncarnation?: number };
     return {
       resource: {
-        kind: "socket",
+        kind: NodeKinds.SOCKET,
         kernelFd: sock.kernelFd,
         ...(sock.slotIncarnation !== undefined ? { slotIncarnation: sock.slotIncarnation } : {}),
       },
       entry: null,
     };
   }
-  if (kind === "pipe") {
+  if (kind === NodeKinds.PIPE) {
     const endpoint = (token as { endpoint: DescribedPipe }).endpoint;
     return {
-      resource: { kind: "pipe", ...wirePipe(endpoint) },
-      entry: { kind: "pipe", fdflags: endpoint.fdflags },
+      resource: { kind: NodeKinds.PIPE, ...wirePipe(endpoint) },
+      entry: { kind: NodeKinds.PIPE, fdflags: endpoint.fdflags },
     };
   }
   if (kind === "tty") {
@@ -379,11 +385,15 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       entry: { kind: "tty", fdflags: tty.fdflags },
     };
   }
-  if (kind === "machine-id-file") {
+  if (kind === SyntheticKind.MACHINE_ID_FILE) {
     const file = token as { machineId: string; fdflags: number; offset: SharedArrayBuffer };
     return {
-      resource: { kind: "machine-id-file", machineId: file.machineId, fdflags: file.fdflags },
-      entry: { kind: "machine-id-file", offset: file.offset },
+      resource: {
+        kind: SyntheticKind.MACHINE_ID_FILE,
+        machineId: file.machineId,
+        fdflags: file.fdflags,
+      },
+      entry: { kind: SyntheticKind.MACHINE_ID_FILE, offset: file.offset },
     };
   }
   if (isLosslessInlineToken(token, allowInlineObject))
@@ -464,19 +474,19 @@ function appendSynthesizedResource(tokens: unknown[], resource: CommittedResourc
   if (resource.kind === "vfs-staged") {
     arrayAppend(
       tokens,
-      resource.resource === "socket"
-        ? { kind: "socket", kernelFd: resource.kernelFd }
+      resource.resource === NodeKinds.SOCKET
+        ? { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd }
         : { kind: "filesystem", resource: resource.resource, kernelFd: resource.kernelFd },
     );
     return true;
   }
   if (resource.kind === "null-device-staged") {
-    arrayAppend(tokens, { kind: "null-device", fdflags: resource.fdflags });
+    arrayAppend(tokens, { kind: SyntheticKind.NULL_DEVICE, fdflags: resource.fdflags });
     return true;
   }
   if (resource.kind === "machine-id-staged") {
     arrayAppend(tokens, {
-      kind: "machine-id-file",
+      kind: SyntheticKind.MACHINE_ID_FILE,
       machineId: resource.machineId,
       fdflags: resource.fdflags,
       offset: allocateSharedControl(8),
@@ -570,9 +580,9 @@ function joinResource(
   if (resource.kind === "untransferable") {
     throw malformed("malformed launch attachment: unexpected untransferable resource");
   }
-  if (resource.kind === "socket") {
+  if (resource.kind === NodeKinds.SOCKET) {
     if (entry !== null) throw malformed("malformed launch attachment: unexpected entry");
-    return { kind: "socket", kernelFd: resource.kernelFd };
+    return { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd };
   }
   if (resource.kind === "vfs") {
     const vfs = requireEntry(entry, "vfs");
@@ -586,19 +596,19 @@ function joinResource(
       ...(ofd ? { ofd } : {}),
     };
   }
-  if (resource.kind === "machine-id-file") {
-    const file = requireEntry(entry, "machine-id-file");
+  if (resource.kind === SyntheticKind.MACHINE_ID_FILE) {
+    const file = requireEntry(entry, SyntheticKind.MACHINE_ID_FILE);
     return {
-      kind: "machine-id-file",
+      kind: SyntheticKind.MACHINE_ID_FILE,
       machineId: resource.machineId,
       fdflags: resource.fdflags,
       offset: checkedCell(file.offset, 8, "machine-id offset"),
     };
   }
-  if (resource.kind === "pipe") {
+  if (resource.kind === NodeKinds.PIPE) {
     const pipe = requireEntry(entry, "pipe");
     const fdflags = checkedCell(pipe.fdflags, 4, "pipe flags");
-    return { kind: "pipe", endpoint: bind(resource.reservation, fdflags) };
+    return { kind: NodeKinds.PIPE, endpoint: bind(resource.reservation, fdflags) };
   }
   const tty = requireEntry(entry, "tty");
   const fdflags = checkedCell(tty.fdflags, 4, "tty flags");
@@ -618,7 +628,7 @@ function joinResource(
 export function committedReservations(committed: readonly CommittedResource[]): PipeReservation[] {
   const reservations: PipeReservation[] = [];
   for (const resource of committed) {
-    if (resource.kind === "pipe") reservations.push(resource.reservation);
+    if (resource.kind === NodeKinds.PIPE) reservations.push(resource.reservation);
   }
   return reservations;
 }

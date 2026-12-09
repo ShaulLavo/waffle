@@ -9,6 +9,7 @@ import type {
 } from "../kernel/process-table.js";
 import type { OpenOptions } from "../types.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
+import { encodeOpenFlags } from "./guest-client-encoding.js";
 import {
   AuthorityOpcode,
   LANE_PAYLOAD_BYTES,
@@ -17,6 +18,8 @@ import {
   SpawnFdsFlagBit,
   StageContextFlagBit,
 } from "./lane-layout.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { SyntheticKind } from "../../core/synthetic-names.js";
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
@@ -108,24 +111,6 @@ export interface AuthorityFrameResult {
   readonly res: bigint;
   /** Number of reply bytes written into the lane payload buffer. */
   readonly replyBytes: number;
-}
-
-function encodeOpenFlags(options: OpenOptions, cloexec: boolean, nonBlock: boolean): number {
-  let flags = 0;
-  if (options.access === "search") flags |= OpenFlagBit.SEARCH;
-  else if (options.access === "readwrite") flags |= OpenFlagBit.READ | OpenFlagBit.WRITE;
-  else if (options.access === "write") flags |= OpenFlagBit.WRITE;
-  else flags |= OpenFlagBit.READ;
-  if (options.create) flags |= OpenFlagBit.CREATE;
-  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE;
-  if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
-  if (options.append) flags |= OpenFlagBit.APPEND;
-  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
-  if (options.sync) flags |= OpenFlagBit.SYNC;
-  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
-  if (cloexec) flags |= OpenFlagBit.CLOEXEC;
-  if (nonBlock) flags |= OpenFlagBit.NONBLOCK;
-  return flags;
 }
 
 function decodeOpenFlags(
@@ -320,7 +305,9 @@ function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
     case "open": {
       cursor.writeU8(StageActionTag.OPEN);
       cursor.writeI32(action.targetFd);
-      cursor.writeU32(encodeOpenFlags(action.options, action.cloexec, action.nonBlock));
+      cursor.writeU32(
+        encodeOpenFlags({ ...action.options, cloexec: action.cloexec, nonBlock: action.nonBlock }),
+      );
       cursor.writeU32(action.options.mode ?? 0o666);
       const hasRights = action.rights !== undefined;
       cursor.writeU8(hasRights ? 1 : 0);
@@ -575,29 +562,29 @@ function readOptionalWasiRights(cursor: BinaryCursor): {
 function writeStageVfsEntry(cursor: BinaryCursor, entry: StageVfsEntry): void {
   cursor.writeI32(entry.fd);
   switch (entry.resource) {
-    case "file":
+    case NodeKinds.FILE:
       cursor.writeU8(StageReplyResourceTag.FILE);
       cursor.writeU64(entry.rights);
       writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
-    case "directory":
+    case NodeKinds.DIRECTORY:
       cursor.writeU8(StageReplyResourceTag.DIRECTORY);
       cursor.writeU64(entry.rights);
       writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
-    case "socket":
+    case NodeKinds.SOCKET:
       cursor.writeU8(StageReplyResourceTag.SOCKET);
       cursor.writeU64(entry.rights);
       writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
-    case "null-device":
+    case SyntheticKind.NULL_DEVICE:
       cursor.writeU8(StageReplyResourceTag.NULL_DEVICE);
       cursor.writeU64(entry.rights);
       cursor.writeU32(entry.fdflags);
       cursor.writeU32(entry.virtualGroup);
       writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
-    case "machine-id":
+    case SyntheticKind.MACHINE_ID:
       cursor.writeU8(StageReplyResourceTag.MACHINE_ID);
       cursor.writeU64(entry.rights);
       cursor.writeU32(entry.fdflags);
@@ -620,17 +607,17 @@ function readStageVfsEntry(cursor: BinaryCursor): StageVfsEntry {
   const rights = cursor.readU64();
   switch (tag) {
     case StageReplyResourceTag.FILE:
-      return { fd, resource: "file", rights, ...readOptionalWasiRights(cursor) };
+      return { fd, resource: NodeKinds.FILE, rights, ...readOptionalWasiRights(cursor) };
     case StageReplyResourceTag.DIRECTORY:
-      return { fd, resource: "directory", rights, ...readOptionalWasiRights(cursor) };
+      return { fd, resource: NodeKinds.DIRECTORY, rights, ...readOptionalWasiRights(cursor) };
     case StageReplyResourceTag.SOCKET:
-      return { fd, resource: "socket", rights, ...readOptionalWasiRights(cursor) };
+      return { fd, resource: NodeKinds.SOCKET, rights, ...readOptionalWasiRights(cursor) };
     case StageReplyResourceTag.NULL_DEVICE: {
       const fdflags = cursor.readU32();
       const virtualGroup = cursor.readU32();
       return {
         fd,
-        resource: "null-device",
+        resource: SyntheticKind.NULL_DEVICE,
         rights,
         fdflags,
         virtualGroup,
@@ -642,7 +629,7 @@ function readStageVfsEntry(cursor: BinaryCursor): StageVfsEntry {
       const virtualGroup = cursor.readU32();
       return {
         fd,
-        resource: "machine-id",
+        resource: SyntheticKind.MACHINE_ID,
         rights,
         fdflags,
         virtualGroup,

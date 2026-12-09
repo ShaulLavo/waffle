@@ -167,6 +167,7 @@ import {
   mapForEach,
   typedArrayLength,
 } from "./intrinsics.ts";
+import { NodeKinds } from "../core/node-kinds.js";
 
 function helpProcessCollection(directory: SharedArrayBuffer, slot: number, token: bigint): void {
   if ((token & 0xffffffffn) === RowPhase.RETIRING)
@@ -463,7 +464,7 @@ export function reserveDirectoryProcess(
       processKind,
     );
     return {
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       directory: reserved.directory,
       slot: reserved.slot,
       pid: reserved.pid,
@@ -686,7 +687,7 @@ function reserveDirectoryProcessIntent(
     else if (existing)
       signalPublishedIfClosing(handle.directory, reserved.slot, pid, existing.lifetime);
     return {
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       directory: handle.directory,
       slot: reserved.slot,
       pid,
@@ -773,7 +774,7 @@ export function publishReservedDirectoryRow(
     if (mode.kind === "exec")
       signalPublishedIfClosing(parent.directory, slot, pid, existing.lifetime);
     return {
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       directory: parent.directory,
       slot,
       pid,

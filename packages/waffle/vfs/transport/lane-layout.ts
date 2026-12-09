@@ -4,6 +4,8 @@ import {
   atomicsNotify,
   atomicsStore,
 } from "../../proc/intrinsics/core.js";
+import { OpenAccess } from "../../core/open-access.js";
+import type { OpenOptions } from "../types.js";
 import { postCoalescedPortKick } from "../../proc/intrinsics/host.js";
 
 /**
@@ -283,6 +285,14 @@ export const OpenFlagBit = {
   /** Reopen `arg0`'s open inode as a fresh independent OFD (`payload` must be empty). */
   EMPTY_PATH: 1 << 14,
 } as const;
+
+/** The access bits an open request carries; a search open carries neither read nor write. */
+export function openAccessFlags(access: OpenOptions["access"]): number {
+  if (access === OpenAccess.SEARCH) return OpenFlagBit.SEARCH;
+  if (access === OpenAccess.WRITE) return OpenFlagBit.WRITE;
+  if (access === OpenAccess.READWRITE) return OpenFlagBit.READ | OpenFlagBit.WRITE;
+  return OpenFlagBit.READ;
+}
 
 export const FcntlFdCmd = {
   F_DUPFD: 0,

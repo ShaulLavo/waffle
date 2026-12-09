@@ -6,6 +6,7 @@ import type { PhysicalRef } from "./format.js";
 import type { ReadEpochs } from "./gc-pacer.js";
 import type { DiskInodeCache } from "./inode-cache.js";
 import { cloneRoots, type DiskfsRoots } from "./root-record.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 /**
  * What diskfs reads see. Ops change the working roots as they go. While one is in flight, reads
@@ -95,7 +96,8 @@ export class DiskReadView {
 
   async directory(ino: InodeId, root: PhysicalRef): Promise<DiskInode> {
     const node = await this.inode(ino, root);
-    if (node.kind !== "directory") throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+    if (node.kind !== NodeKinds.DIRECTORY)
+      throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
     return node;
   }
 }

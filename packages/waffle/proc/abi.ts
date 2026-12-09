@@ -112,6 +112,7 @@ import {
   type WaitIdResult,
 } from "./types.js";
 import { runWaitIdImport } from "./abi/waitid.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 /** One outstanding owner spawn. */
 export interface OwnerSpawnTicket {
@@ -1078,17 +1079,17 @@ export class ProcessABI {
   private io(write: boolean, fd: number, ptr: number, length: number): number {
     const entry = this.descriptor(fd, write ? WRITE : READ),
       resource = entry.resource;
-    if (resource.kind === "directory") return -ISDIR;
+    if (resource.kind === NodeKinds.DIRECTORY) return -ISDIR;
     const bytes = this.span(ptr, length);
     if (typedArrayLength(bytes) === 0) return 0;
-    if (resource.kind === "file") return this.fileIO(write, resource, bytes);
+    if (resource.kind === NodeKinds.FILE) return this.fileIO(write, resource, bytes);
     const stream: NonblockingStream = resource;
     if (write && stream.tryWrite) {
       const result = stream.tryWrite([bytes]);
       if (
         result === -EPIPE &&
         !stream.suppressSigpipe &&
-        (stream.kind === "pipe" || stream.kind === "socket")
+        (stream.kind === NodeKinds.PIPE || stream.kind === NodeKinds.SOCKET)
       ) {
         this.options.raiseSigpipe?.();
       }
@@ -1097,7 +1098,7 @@ export class ProcessABI {
     if (!write && stream.tryRead) return stream.tryRead([bytes]);
     // readiness describes availability, not whether read/write may enter a blocking callback.
     // A terminal backed only by preview1 stdin must opt into the immediate I/O contract.
-    return stream.kind === "terminal" ? -ProcessErrno.AGAIN : -NOSYS;
+    return stream.kind === NodeKinds.TERMINAL ? -ProcessErrno.AGAIN : -NOSYS;
   }
   private fileIO(write: boolean, resource: FileResource, bytes: Uint8Array): number {
     const fs: NonblockingFileSystem = this.options.fs;
@@ -1375,18 +1376,18 @@ export class ProcessABI {
   private descriptorReadiness(sub: Subscription, timeout: number): Readiness {
     const fs: NonblockingFileSystem = this.options.fs;
     const resource = this.descriptor(sub.id, POLL).resource;
-    if (resource.kind === "file") {
+    if (resource.kind === NodeKinds.FILE) {
       // Zero-time read observation reports regular-file readiness, not whether
       // a previous asynchronous I/O has completed.
       // Waiting polls still follow those completions before retrying the I/O.
       if (sub.kind === PollKind.FD_READ && timeout === 0) return READ_READY;
       return fs.ioReadiness?.(resource.handle, sub.kind === PollKind.FD_WRITE) ?? RW_READY;
     }
-    if (resource.kind === "directory") return RW_READY;
+    if (resource.kind === NodeKinds.DIRECTORY) return RW_READY;
     // Preview1 terminal callbacks may block. Availability there is not immediate ABI I/O:
     // an unsupported direction must not report ready (including hangup) forever after EAGAIN.
     if (
-      resource.kind === "terminal" &&
+      resource.kind === NodeKinds.TERMINAL &&
       !(sub.kind === PollKind.FD_WRITE ? resource.tryWrite : resource.tryRead)
     ) {
       return NOT_READY;
@@ -1402,7 +1403,7 @@ export class ProcessABI {
       return this.options.service.filesystemReady ? "none" : "pending";
     if (sub.kind !== PollKind.FD_READ && sub.kind !== PollKind.FD_WRITE) return "none";
     const resource = this.descriptor(sub.id, POLL).resource;
-    if (resource.kind !== "file") return "none";
+    if (resource.kind !== NodeKinds.FILE) return "none";
     const fs: NonblockingFileSystem = this.options.fs;
     return fs.ioPending?.(resource.handle, sub.kind === PollKind.FD_WRITE) ? "pending" : "file";
   }

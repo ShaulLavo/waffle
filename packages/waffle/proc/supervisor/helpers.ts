@@ -52,6 +52,7 @@ import {
   type SpawnRequest,
   type SpawnReservation,
 } from "../types.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export interface SupervisorOptions extends ProcessRetirementOptions {
   registry: ExecutableRegistry;
@@ -123,7 +124,7 @@ export function checkAdmittedIdentity(
 ): LogicalProcessIdentity {
   const pair = snapshotLogicalProcessIdentity(reservation.processIdentity!);
   const observation = reservation.observation;
-  if (observation?.kind !== "directory")
+  if (observation?.kind !== NodeKinds.DIRECTORY)
     throw new ProcessError(ProcessErrno.INVAL, "admitted spawn requires a published directory row");
   const state = directoryState(observation);
   if (
@@ -186,7 +187,7 @@ export function snapshot(
 export function checkInheritedDescriptor(table: DescriptorTable, fd: number): void {
   const source = table.get(fd);
   if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
-  if (source.resource.kind === "socket" && descriptorKernelFd(source) === undefined)
+  if (source.resource.kind === NodeKinds.SOCKET && descriptorKernelFd(source) === undefined)
     throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
 }
 
@@ -236,7 +237,10 @@ function descriptorForProcess(
   revocations: Set<() => void>,
 ): Descriptor {
   const resource = source.resource;
-  if ((resource.kind !== "pipe" && resource.kind !== "terminal") || !resource.forProcess)
+  if (
+    (resource.kind !== NodeKinds.PIPE && resource.kind !== NodeKinds.TERMINAL) ||
+    !resource.forProcess
+  )
     return source;
   const owned = resource.forProcess(pid);
   const target =
@@ -263,8 +267,8 @@ export function inheritSpawnDescriptors(
   for (const binding of bindings) {
     const source = parentDescriptors.get(binding.parent)!;
     if (
-      source.resource.kind !== "pipe" &&
-      source.resource.kind !== "terminal" &&
+      source.resource.kind !== NodeKinds.PIPE &&
+      source.resource.kind !== NodeKinds.TERMINAL &&
       descriptorKernelFd(source) !== undefined
     ) {
       descriptors.inherit(binding.child, source);

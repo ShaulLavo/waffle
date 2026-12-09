@@ -1,5 +1,6 @@
 import { Errno, VfsErrnoError } from "./errno.js";
 import type { CallerContext, InodeRecord, MountFlags } from "./types.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 export const ACCESS_READ = 4;
 export const ACCESS_WRITE = 2;
@@ -26,16 +27,16 @@ export function checkInodeAccess(
   if ((requested & ACCESS_WRITE) !== 0 && mountFlags.readOnly) {
     throw new VfsErrnoError(Errno.EROFS, "Read-only filesystem");
   }
-  if ((requested & ACCESS_EXEC) !== 0 && inode.kind !== "directory" && mountFlags.noexec) {
+  if ((requested & ACCESS_EXEC) !== 0 && inode.kind !== NodeKinds.DIRECTORY && mountFlags.noexec) {
     throw new VfsErrnoError(Errno.EACCES, "Filesystem mounted noexec");
   }
-  if (inode.kind === "device" && mountFlags.nodev) {
+  if (inode.kind === NodeKinds.DEVICE && mountFlags.nodev) {
     throw new VfsErrnoError(Errno.EACCES, "Filesystem mounted nodev");
   }
   if (caller.uid === 0) {
     if (
       (requested & ACCESS_EXEC) !== 0 &&
-      inode.kind !== "directory" &&
+      inode.kind !== NodeKinds.DIRECTORY &&
       (inode.mode & 0o111) === 0
     ) {
       throw new VfsErrnoError(Errno.EACCES, "Permission denied (not executable)");
@@ -76,12 +77,12 @@ export function computeCreationAttributes(
 ): { readonly mode: number; readonly uid: number; readonly gid: number } {
   const inheritGid = (parentDir.mode & S_ISGID) !== 0;
   const gid = inheritGid ? parentDir.gid : caller.gid;
-  if (nodeKind === "symlink") {
+  if (nodeKind === NodeKinds.SYMLINK) {
     return { mode: 0o777, uid: caller.uid, gid };
   }
   const effectivePerm = requestedMode & ~caller.umask & 0o777;
-  const stickyBit = nodeKind === "directory" ? requestedMode & S_ISVTX : 0;
-  const setgidBit = nodeKind === "directory" && inheritGid ? S_ISGID : 0;
+  const stickyBit = nodeKind === NodeKinds.DIRECTORY ? requestedMode & S_ISVTX : 0;
+  const setgidBit = nodeKind === NodeKinds.DIRECTORY && inheritGid ? S_ISGID : 0;
   return {
     mode: (effectivePerm | stickyBit | setgidBit) & MODE_MASK,
     uid: caller.uid,
@@ -130,4 +131,41 @@ export function assertWritableMount(mountFlags: MountFlags): void {
 export function assertOwnerOrRoot(caller: CallerContext, inode: InodeRecord): void {
   if (caller.uid === 0 || caller.uid === inode.uid) return;
   throw new VfsErrnoError(Errno.EPERM, "Operation requires inode owner or root");
+}
+
+/** Write owner-authorized archive metadata and seals onto an inode; a tree seal is directory-only. */
+export function restoreInodeMetadata(
+  node: {
+    readonly kind: InodeRecord["kind"];
+    mode: number;
+    uid: number;
+    gid: number;
+    atimeNs: bigint;
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    inodeSealed: boolean;
+    treeSealed: boolean;
+  },
+  meta: {
+    readonly mode: number;
+    readonly uid: number;
+    readonly gid: number;
+    readonly atimeNs: bigint;
+    readonly mtimeNs: bigint;
+    readonly ctimeNs: bigint;
+    readonly inodeSeal: boolean;
+    readonly treeSeal: boolean;
+  },
+): void {
+  if (meta.treeSeal && node.kind !== NodeKinds.DIRECTORY) {
+    throw new VfsErrnoError(Errno.EINVAL, "treeSeal is only valid on directories");
+  }
+  node.mode = meta.mode & MODE_MASK;
+  node.uid = meta.uid >>> 0;
+  node.gid = meta.gid >>> 0;
+  node.atimeNs = meta.atimeNs;
+  node.mtimeNs = meta.mtimeNs;
+  node.ctimeNs = meta.ctimeNs;
+  node.inodeSealed = meta.inodeSeal;
+  node.treeSealed = meta.treeSeal;
 }

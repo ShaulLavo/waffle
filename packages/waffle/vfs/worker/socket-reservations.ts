@@ -5,6 +5,7 @@ import {
   type FdSlotReservation,
   type LastRefDrop,
   type ProcessFdTable,
+  OfdResourceKind,
 } from "../kernel/ofd.js";
 import type { PinWordRegistry } from "../kernel/slot-table.js";
 import type { HandledRequest } from "./page-replies.js";
@@ -313,7 +314,7 @@ export class SocketReservationTracker {
 
   private createSocketOfd(endpointId: number, nonBlock: boolean, label?: string): CanonicalOfd {
     return new CanonicalOfd(
-      { kind: "socket-end", endpointId },
+      { kind: OfdResourceKind.SOCKET_END, endpointId },
       {
         label: label ?? `socket:${endpointId}`,
         nonBlock,

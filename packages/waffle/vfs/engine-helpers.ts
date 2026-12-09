@@ -31,6 +31,8 @@ import {
   type RootSymlinkPolicy,
 } from "./types.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { OpenAccess } from "../core/open-access.js";
 
 /** Minimal structural mount view used by pure mount-tree walk helpers. */
 export interface WalkableMountNode {
@@ -265,7 +267,7 @@ export function validateResolvedSocketTarget(
   caller: CallerContext,
   accessMask: number,
 ): SocketNodeIdentity {
-  if (target.inode.kind !== "socket") {
+  if (target.inode.kind !== NodeKinds.SOCKET) {
     throw new VfsErrnoError(Errno.ECONNREFUSED, "Target path is not a Unix domain socket");
   }
   checkInodeAccess(caller, target.inode, accessMask, target.mount.flags);
@@ -303,7 +305,7 @@ export async function createSocketInodeInParent(
       kind: MutationKind.CREATE,
       parent: parent.ino,
       name: leaf,
-      nodeKind: "socket",
+      nodeKind: NodeKinds.SOCKET,
       mode: attrs.mode,
       uid: attrs.uid,
       gid: attrs.gid,
@@ -383,7 +385,7 @@ async function createFileInMissingParent(params: {
   if (params.trailingSlash) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot create file with trailing slash");
   }
-  if (params.options.directory || params.options.access === "search") {
+  if (params.options.directory || params.options.access === OpenAccess.SEARCH) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Cannot create regular file with O_DIRECTORY");
   }
   checkInodeAccess(params.caller, params.parent, ACCESS_WRITE | ACCESS_EXEC, params.flags);
@@ -397,7 +399,7 @@ async function createFileInMissingParent(params: {
     kind: MutationKind.CREATE,
     parent: params.parent.ino,
     name: params.leaf,
-    nodeKind: "file",
+    nodeKind: NodeKinds.FILE,
     mode: attrs.mode,
     uid: attrs.uid,
     gid: attrs.gid,
@@ -454,7 +456,7 @@ export async function createIntermediateDirectory(params: {
     kind: MutationKind.CREATE,
     parent: params.parent.ino,
     name: params.name,
-    nodeKind: "directory",
+    nodeKind: NodeKinds.DIRECTORY,
     mode: attrs.mode,
     uid: attrs.uid,
     gid: attrs.gid,
@@ -639,7 +641,7 @@ export async function resolveParentAndLeafTarget<
     parent = parentTarget.inode;
     linkChainTag = parentTarget.linkChainTag;
   }
-  if (parent.kind !== "directory") {
+  if (parent.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Parent path is not a directory");
   }
   checkInodeAccess(params.caller, parent, ACCESS_EXEC, mount.flags);
@@ -653,9 +655,9 @@ export async function resolveParentAndLeafTarget<
 }
 
 function accessMaskFor(access: OpenOptions["access"]): number {
-  if (access === "search") return ACCESS_EXEC;
-  if (access === "read") return ACCESS_READ;
-  if (access === "write") return ACCESS_WRITE;
+  if (access === OpenAccess.SEARCH) return ACCESS_EXEC;
+  if (access === OpenAccess.READ) return ACCESS_READ;
+  if (access === OpenAccess.WRITE) return ACCESS_WRITE;
   return ACCESS_READ | ACCESS_WRITE;
 }
 
@@ -681,32 +683,35 @@ export function validateOpenTarget(params: {
   readonly options: OpenOptions;
   readonly caller: CallerContext;
 }): void {
-  const wantsWrite = params.options.access === "write" || params.options.access === "readwrite";
-  if (params.inode.kind === "symlink") {
+  const wantsWrite =
+    params.options.access === OpenAccess.WRITE || params.options.access === OpenAccess.READWRITE;
+  if (params.inode.kind === NodeKinds.SYMLINK) {
     throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
   }
   if (
-    (params.options.directory || params.options.access === "search") &&
-    params.inode.kind !== "directory"
+    (params.options.directory || params.options.access === OpenAccess.SEARCH) &&
+    params.inode.kind !== NodeKinds.DIRECTORY
   ) {
     throw new VfsErrnoError(Errno.ENOTDIR, "O_DIRECTORY requires a directory target");
   }
   if (
-    params.inode.kind === "directory" &&
+    params.inode.kind === NodeKinds.DIRECTORY &&
     (wantsWrite || params.options.truncate || params.options.create)
   ) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory with write, truncate, or create");
   }
   if (params.createdNow) return;
   const effectiveFlags =
-    params.inode.kind === "device" ? { ...params.mountFlags, readOnly: false } : params.mountFlags;
+    params.inode.kind === NodeKinds.DEVICE
+      ? { ...params.mountFlags, readOnly: false }
+      : params.mountFlags;
   checkInodeAccess(
     params.caller,
     params.inode,
     accessMaskFor(params.options.access),
     effectiveFlags,
   );
-  if (params.inode.kind === "device" && isTtyDeviceId(params.inode.deviceId)) {
+  if (params.inode.kind === NodeKinds.DEVICE && isTtyDeviceId(params.inode.deviceId)) {
     throw new VfsErrnoError(Errno.ENOTSUP, "Character device requires TTY transport");
   }
 }
@@ -737,7 +742,7 @@ export async function retainAndVerifyRootDirectory<
     }
     inodeRetained = true;
     const live = await params.mount.driver.getattr(params.caller, params.inode);
-    if (live.kind !== "directory") {
+    if (live.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory");
     }
     if (params.binding !== "entry") return undefined;
@@ -847,13 +852,13 @@ export async function validateRenameTrailingSlash(
 ): Promise<void> {
   if (!from.trailingSlash && !to.trailingSlash) return;
   const fromStat = await from.parentRoot.stat(from.leaf, { follow: false });
-  if (fromStat.kind !== "directory") {
+  if (fromStat.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
   }
   if (!to.trailingSlash) return;
   try {
     const toStat = await to.parentRoot.stat(to.leaf, { follow: false });
-    if (toStat.kind !== "directory") {
+    if (toStat.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
     }
   } catch (err) {

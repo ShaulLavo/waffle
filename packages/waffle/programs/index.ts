@@ -21,6 +21,7 @@ import {
 import { ExecutableBindingConflictError, type ExecutableBindingToken } from "../proc/bindings.js";
 import { programLauncher } from "./preview1.js";
 import { reflectApply } from "../proc/intrinsics/core.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
 export interface ProgramPackage {
@@ -541,7 +542,8 @@ async function provision(
     if (existing) {
       // A matching marker survives from an earlier page on persistent storage. Reuse it,
       // but it never becomes this installation's to remove.
-      const adopted = existing.kind === "file" ? await adoptMarker(fsOwner, entry) : undefined;
+      const adopted =
+        existing.kind === NodeKinds.FILE ? await adoptMarker(fsOwner, entry) : undefined;
       if (adopted) {
         entry.revision = adopted;
         continue;

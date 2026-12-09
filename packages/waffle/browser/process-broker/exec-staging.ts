@@ -8,6 +8,7 @@ import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
 import type { ThreadParkManager } from "./thread-park.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export interface StagedExecResult {
   readonly resources: unknown[];
@@ -132,7 +133,7 @@ export class ExecStaging {
       };
     }
     if (isSocketKernelFdToken(token)) {
-      return { kind: "socket", kernelFd: clones.next().value };
+      return { kind: NodeKinds.SOCKET, kernelFd: clones.next().value };
     }
     if (isWorkerTtyDescriptorToken(token)) {
       if (!this.tty)
@@ -186,5 +187,7 @@ function claimsFilesystem(token: unknown): boolean {
 
 /** Any description naming a socket must be a well-formed socket kernel fd description. */
 function claimsSocket(token: unknown): boolean {
-  return typeof token === "object" && token !== null && Reflect.get(token, "kind") === "socket";
+  return (
+    typeof token === "object" && token !== null && Reflect.get(token, "kind") === NodeKinds.SOCKET
+  );
 }

@@ -19,6 +19,7 @@ import {
   type InodeId,
 } from "../types.js";
 import { KernelRequestType, type KernelWorkerRequest } from "./protocol.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 /** Rights are judged in `replacesExisting` or `matchReplaceCandidate`, against the entry found. */
 export const HOST_PUBLISH = { followFinalSymlink: false, requireParentWrite: false } as const;
@@ -45,7 +46,7 @@ export async function removeWholeFileIfContentMatches(
   try {
     if (parent.trailingSlash) return false;
     const st = await parent.parentRoot.stat(parent.leaf, { follow: false });
-    if (st.kind !== "file") return false;
+    if (st.kind !== NodeKinds.FILE) return false;
     const current = await parent.parentRoot.readFile(parent.leaf, {
       maxBytes: Math.max(1, expected.byteLength),
     });
@@ -94,7 +95,7 @@ export async function replacesExisting(
     return false;
   }
   if (publish.exclusive) throw new VfsErrnoError(Errno.EEXIST, "File exists");
-  if (found.inode.kind === "directory") {
+  if (found.inode.kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace a directory");
   }
   checkInodeAccess(caller, found.inode, ACCESS_WRITE, PUBLISH_MOUNT_FLAGS);
@@ -418,7 +419,7 @@ async function matchReplaceCandidate(
   ifContentVersion: ContentVersion | undefined,
 ): Promise<EntryVersion> {
   const found = await ctx.driver.lookup(ROOT_CALLER, ctx.parent.ino, ctx.leaf);
-  if (!found || found.inode.kind !== "file") {
+  if (!found || found.inode.kind !== NodeKinds.FILE) {
     throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target does not match");
   }
   if (ifIdentity !== undefined && found.inode.fileIdentity !== ifIdentity) {
