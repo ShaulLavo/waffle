@@ -97,7 +97,7 @@ export const GrantRequirementWord = {
 export const GRANT_REQUIREMENT_SLOTS = 2;
 /** The rights word of an unused requirement. */
 export const GRANT_RIGHT_NONE = 0n;
-/** Rights-word flag: any one of the named rights authorizes the request (WASI rights use bits 0-28). */
+/** Rights-word flag: any one of the named rights authorizes the request (rights use bits 0-33). */
 export const GRANT_RIGHT_ANY_OF = 1n << 63n;
 
 export const LaneState = {
