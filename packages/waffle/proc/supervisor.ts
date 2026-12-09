@@ -517,12 +517,12 @@ export class ProcessSupervisor {
     );
   }
   /** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker. */
-  admitPresetRecord(handle: DirectoryHandle, result: ProcessExit) {
+  admitPresetRecord(handle: DirectoryHandle) {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
-    return admitPresetRecordInto(this.table, handle, result);
+    return admitPresetRecordInto(this.table, handle);
   }
-  finalizePresetRecord(record: ProcessRecord): void {
-    this.retirement.publishPresetExit(record);
+  finalizePresetRecord(record: ProcessRecord, result: ProcessExit, autoReaped = false): void {
+    this.retirement.publishPresetExit(record, result, autoReaped);
   }
   completeDisposedNoWorkerRetirement(pid: number): void {
     this.retirement.completeDisposedNoWorkerRetirement(pid);
@@ -1398,7 +1398,7 @@ export class ProcessSupervisor {
     return waitIdSupervisor(
       {
         records: Array.from(this.table.values()),
-        parentPgid: parent.rootPid ?? parent.pid,
+        parentRecord: parent,
         checkChildAccess: (pid) => {
           try {
             this.checkChildAccess(pid, false);

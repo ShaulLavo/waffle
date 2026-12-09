@@ -231,6 +231,18 @@ static void test_sigchld_siginfo_and_nocldstop(void) {
   do { r = waitpid(c1, &st, 0); } while (r < 0 && errno == EINTR);
   CHECK(r == c1 && WIFEXITED(st) && WEXITSTATUS(st) == 53);
 
+  // Self-SIGCHLD after consuming CLD_EXITED must overwrite stale child info (never reuse c1/53).
+  chld_count = 0;
+  CHECK(kill(getpid(), SIGCHLD) == 0);
+  wait_for_chld_count(1);
+  CHECK(last_chld_signo == SIGCHLD && last_chld_pid == getpid() &&
+        last_chld_code == SI_USER && last_chld_status == 0);
+  chld_count = 0;
+  CHECK(raise(SIGCHLD) == 0);
+  wait_for_chld_count(1);
+  CHECK(last_chld_signo == SIGCHLD && last_chld_pid == getpid() &&
+        last_chld_code <= 0 && last_chld_status == 0);
+
   // CLD_KILLED
   int p_ready[2], p_go[2];
   CHECK(pipe(p_ready) == 0);

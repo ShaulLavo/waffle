@@ -9,6 +9,7 @@ import { SigchldCode } from "../directory/admission.js";
 import {
   collectDirectoryProcess,
   directoryProcesses,
+  directoryState,
   isCollectedProcess,
   peekConfirmedDirectoryProcess,
 } from "../directory.js";
@@ -179,9 +180,19 @@ export function waitIdDirectory(
 
 export interface SupervisorWaitIdHost {
   readonly records: readonly ProcessRecord[];
-  readonly parentPgid: number;
+  readonly parentRecord: ProcessRecord;
   checkChildAccess(pid: number): boolean;
   reap(pid: number): ProcessExit;
+}
+
+function recordPgid(record: ProcessRecord): number | undefined {
+  if (record.observation.kind === "standalone") return record.rootPid ?? record.pid;
+  try {
+    return controlLoad(directoryState(record.observation).membership, 0);
+  } catch (error) {
+    if (isCollectedProcess(error)) return undefined;
+    throw error;
+  }
 }
 
 function tryConsumeSupervisorChild(
@@ -219,13 +230,17 @@ export function waitIdSupervisor(
 ): WaitIdResult | null {
   checkedWaitIdSelector(idtype, id);
   const checked = checkedWaitIdOptions(options);
-  const targetPgid = resolveTargetPgid(idtype, id, () => host.parentPgid);
+  const targetPgid = resolveTargetPgid(
+    idtype,
+    id,
+    () => recordPgid(host.parentRecord) ?? host.parentRecord.rootPid ?? host.parentRecord.pid,
+  );
   let matchedAny = false;
   for (let i = 0; i < host.records.length; i++) {
     const record = host.records[i]!;
     if (record.parentPid !== parentPid || record.processKind === "thread") continue;
     if (idtype === WaitIdType.P_PID && record.pid !== id) continue;
-    if (idtype === WaitIdType.P_PGID && (record.rootPid ?? record.pid) !== targetPgid) continue;
+    if (idtype === WaitIdType.P_PGID && recordPgid(record) !== targetPgid) continue;
     if (!host.checkChildAccess(record.pid)) continue;
     const result = tryConsumeSupervisorChild(host, record, checked);
     if (result) return result;

@@ -7,7 +7,7 @@ import { ProcessABI } from "../proc/abi.js";
 import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { RuntimeSignalMode } from "../proc/abi/signal-handlers.js";
 import { waitIdDirectory } from "../proc/abi/waitid.js";
-import { controlLoad, controlStore } from "../proc/control.js";
+import { controlLoad, controlStore, packedControl } from "../proc/control.js";
 import {
   SigchldCode,
   SigchldFlags,
@@ -15,11 +15,21 @@ import {
   unpackSigchldInfo,
 } from "../proc/directory/admission.js";
 import {
+  collectDirectoryJob,
   directoryState,
   findDirectoryProcess,
   reserveDirectorySpawn,
   returnDirectoryProcess,
 } from "../proc/directory.js";
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerLaneView,
+} from "../proc/owner/lane.js";
+import { decodeOwnerRequestFrame, OwnerRequestKind } from "../proc/owner/request-codec.js";
+import { ExecutableRegistry } from "../proc/registry.js";
+import { ProcessSupervisor } from "../proc/supervisor.js";
+import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   claimOutcome,
   markStarted,
@@ -61,17 +71,22 @@ afterEach(async () => {
 
 function spawnChildRow(
   env: ReturnType<typeof makeS2a2OwnerEnv>,
-  options: { readonly observeStart?: boolean; readonly pgid?: number } = {},
+  options: {
+    readonly observeStart?: boolean;
+    readonly pgid?: number;
+    readonly newJob?: boolean;
+  } = {},
 ) {
   const pid = env.identities.pid();
   const rootState = directoryState(env.image.handle);
+  const job = options.newJob ? env.identities.job() : rootState.job;
   const handle = reserveDirectorySpawn(
     env.image.handle,
     pid,
-    rootState.job,
+    job,
     env.root.pid,
-    rootState.jobSlot,
-    false,
+    options.newJob ? undefined : rootState.jobSlot,
+    Boolean(options.newJob),
     "independent",
     "process",
   );
@@ -720,5 +735,375 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     for (const c of cases) {
       expect(unpackSigchldInfo(packSigchldInfo(c))).toEqual(c);
     }
+  });
+
+  test("owner-backed self-SIGCHLD routes through ProcessOwner in killAsync and overwrites stale CLD_EXITED info", async () => {
+    const env = makeS2a2OwnerEnv({ capacity: 8 });
+    expect(
+      serveGuestSignalDisposition(env.image, Signal.SIGCHLD, RuntimeSignalMode.HANDLE).result,
+    ).toBe(0);
+    const parentState = directoryState(env.image.handle);
+    // Simulate a previous CLD_EXITED delivery that was already consumed, leaving stale info word.
+    const child = spawnChildRow(env);
+    markStarted(child.state.signals.outcome);
+    claimOutcome(child.state.signals.outcome, { kind: "exited", code: 53 });
+    serveChildConfirmed(env.image.root, child.handle.slot, child.pid);
+    const first = takeSignalWithInfo(
+      parentState.signals.signalState,
+      parentState.signals.interrupt,
+      parentState.signals.sigchldInfo,
+    );
+    expect(first.signal).toBe(Signal.SIGCHLD);
+    expect(unpackSigchldInfo(first.sigchldInfoWord)).toEqual({
+      pid: child.pid,
+      code: SigchldCode.CLD_EXITED,
+      status: 53,
+    });
+
+    const area = allocateOwnerRequestArea();
+    const lane = new OwnerLaneView(area);
+    const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
+    const fault = new SharedArrayBuffer(4);
+    const client = new WorkerProcessClient({
+      transport: env.root,
+      descriptors: new DescriptorTable(),
+      codec: {
+        export() {
+          throw new Error("unused");
+        },
+        import() {
+          throw new Error("unused");
+        },
+        discard() {},
+      },
+      postMessage() {},
+      processOwner: {
+        lane: area.lane,
+        body: area.body,
+        doorbell,
+        fault,
+        attachments: { postMessage() {} },
+      },
+    });
+
+    // Self-SIGCHLD via killAsync must publish a KILL_PID frame on the owner lane instead of direct delivery.
+    const killDone = client.killAsync(env.root.pid, Signal.SIGCHLD);
+    while (lane.pending() === undefined) await new Promise((resolve) => setTimeout(resolve, 1));
+    const claimed = lane.claim();
+    expect(claimed).toBeDefined();
+    if (!claimed || "errno" in claimed) throw new Error("expected owner request body");
+    const bytes =
+      claimed.length !== undefined ? claimed.body.subarray(0, claimed.length) : claimed.body;
+    const frame = decodeOwnerRequestFrame(bytes);
+    expect(frame).toEqual({
+      kind: OwnerRequestKind.KILL_PID,
+      pid: env.root.pid,
+      signal: Signal.SIGCHLD,
+    });
+    if (frame.kind !== OwnerRequestKind.KILL_PID) throw new Error("expected KILL_PID frame");
+    serveGuestKillPid(env.image, frame.pid, frame.signal);
+    lane.complete(claimed.id, 0);
+    await killDone;
+
+    const second = takeSignalWithInfo(
+      parentState.signals.signalState,
+      parentState.signals.interrupt,
+      parentState.signals.sigchldInfo,
+    );
+    expect(second.signal).toBe(Signal.SIGCHLD);
+    expect(unpackSigchldInfo(second.sigchldInfoWord)).toEqual({
+      pid: env.root.pid,
+      code: SI_USER,
+      status: 0,
+    });
+  });
+
+  test("job confirmation preserves SIGCHLD even when wait_job collects the row before confirmed=1", () => {
+    const env = makeS2a2OwnerEnv({ capacity: 8 });
+    expect(
+      serveGuestSignalDisposition(env.image, Signal.SIGCHLD, RuntimeSignalMode.HANDLE).result,
+    ).toBe(0);
+    const child = spawnChildRow(env, { newJob: true });
+    markStarted(child.state.signals.outcome);
+    claimOutcome(child.state.signals.outcome, { kind: "exited", code: 29 });
+
+    // Simulate a racing wait_job that sees jobConfirmed=0 -> 1 and collects the row before confirmed CAS.
+    controlStore(child.state.confirmed, 0, 1);
+    const confirmed = serveChildConfirmed(env.image.root, child.handle.slot, child.pid);
+    expect(confirmed.confirmed).toBe(true);
+    expect(confirmed.autoReaped).toBe(false);
+
+    const parentState = directoryState(env.image.handle);
+    const taken = takeSignalWithInfo(
+      parentState.signals.signalState,
+      parentState.signals.interrupt,
+      parentState.signals.sigchldInfo,
+    );
+    expect(taken.signal).toBe(Signal.SIGCHLD);
+    expect(unpackSigchldInfo(taken.sigchldInfoWord)).toEqual({
+      pid: child.pid,
+      code: SigchldCode.CLD_EXITED,
+      status: 29,
+    });
+
+    // A second confirmation attempt must not emit a duplicate SIGCHLD.
+    expect(serveChildConfirmed(env.image.root, child.handle.slot, child.pid).confirmed).toBe(false);
+    expect(
+      (controlLoad(parentState.signals.signalState, Signal.SIGCHLD) & SIGNAL_PENDING) !== 0,
+    ).toBe(false);
+    // Clean up child's own job slot as well (reaping the child row and confirming idempotency).
+    returnDirectoryProcess(child.handle);
+    collectDirectoryJob(env.root.directory, child.state.jobSlot, child.state.job);
+    expect(findDirectoryProcess(env.root, child.pid)).toBeUndefined();
+  });
+
+  function makeSupervisorWithRoot(env: ReturnType<typeof makeS2a2OwnerEnv>) {
+    const supervisor = new ProcessSupervisor({
+      registry: new ExecutableRegistry(),
+      launch() {
+        throw new Error("unused");
+      },
+    });
+    cleanups.push(() => supervisor.dispose());
+    const rootState = directoryState(env.root);
+    supervisor.createRoot({
+      pid: env.root.pid,
+      observation: env.root,
+      job: rootState.job,
+      ...rootState.signals,
+    });
+    return { supervisor, rootState };
+  }
+
+  test("host supervisor waitid(P_PGID) reads authoritative directory membership for caller and children", async () => {
+    const env = makeS2a2OwnerEnv({ capacity: 16 });
+    const { supervisor, rootState } = makeSupervisorWithRoot(env);
+
+    const c1 = spawnChildRow(env);
+    const c2 = spawnChildRow(env);
+    markStarted(c1.state.signals.outcome);
+    markStarted(c2.state.signals.outcome);
+    claimOutcome(c2.state.signals.outcome, { kind: "exited", code: 44 });
+    // Move c2 into its own process group in the shared directory (c1 stays in parent's group).
+    controlStore(c2.state.membership, 0, c2.pid);
+
+    const rec1 = supervisor.admitPresetRecord(c1.handle);
+    const rec2 = supervisor.admitPresetRecord(c2.handle);
+    serveChildConfirmed(env.image.root, c2.handle.slot, c2.pid);
+    supervisor.finalizePresetRecord(rec2.record, { kind: "exited", code: 44, status: 44 }, false);
+
+    // Caller's group (id = 0) only matches c1 (still running), NOT c2!
+    expect(
+      supervisor.waitid(
+        env.root.pid,
+        WaitIdType.P_PGID,
+        0,
+        WaitIdOptions.WEXITED | WaitIdOptions.WNOHANG,
+      ),
+    ).toEqual({ pid: 0, code: 0, status: 0, uid: 0, signo: 0 });
+
+    // Explicit c2's group reaps c2.
+    expect(
+      supervisor.waitid(
+        env.root.pid,
+        WaitIdType.P_PGID,
+        c2.pid,
+        WaitIdOptions.WEXITED | WaitIdOptions.WNOHANG,
+      ),
+    ).toEqual({
+      pid: c2.pid,
+      code: SigchldCode.CLD_EXITED,
+      status: 44,
+      uid: 0,
+      signo: Signal.SIGCHLD,
+    });
+
+    // Moving parent's own PGID makes P_PGID(0) stop matching c1 (still in old PGID) -> ECHILD.
+    controlStore(rootState.membership, 0, 777);
+    expect(() =>
+      supervisor.waitid(
+        env.root.pid,
+        WaitIdType.P_PGID,
+        0,
+        WaitIdOptions.WEXITED | WaitIdOptions.WNOHANG,
+      ),
+    ).toThrow(expect.objectContaining({ errno: ProcessErrno.CHILD }));
+    // Move c1 to parent's new PGID 777 and settle it -> P_PGID(0) matches c1.
+    controlStore(c1.state.membership, 0, 777);
+    claimOutcome(c1.state.signals.outcome, { kind: "exited", code: 12 });
+    serveChildConfirmed(env.image.root, c1.handle.slot, c1.pid);
+    supervisor.finalizePresetRecord(rec1.record, { kind: "exited", code: 12, status: 12 }, false);
+    expect(
+      supervisor.waitid(
+        env.root.pid,
+        WaitIdType.P_PGID,
+        0,
+        WaitIdOptions.WEXITED | WaitIdOptions.WNOHANG,
+      ),
+    ).toEqual({
+      pid: c1.pid,
+      code: SigchldCode.CLD_EXITED,
+      status: 12,
+      uid: 0,
+      signo: Signal.SIGCHLD,
+    });
+  });
+
+  test("preset-outcome admission hides auto-reap candidate during owner confirmation and never exposes it when auto-reaped", async () => {
+    const env = makeS2a2OwnerEnv({ capacity: 16 });
+    expect(
+      serveGuestSignalDisposition(env.image, Signal.SIGCHLD, RuntimeSignalMode.IGNORE).result,
+    ).toBe(0);
+    const { supervisor } = makeSupervisorWithRoot(env);
+
+    const confirmGate = Promise.withResolvers<{
+      readonly pid: number;
+      readonly job: number;
+      readonly autoReaped: boolean;
+    }>();
+    const confirmCalls: number[] = [];
+    const broker = new WorkerProcessBroker({
+      supervisor: async () => supervisor,
+      codec: {
+        export() {
+          throw new Error("unused");
+        },
+        import() {
+          throw new Error("unused");
+        },
+        discard() {},
+      },
+      confirmProcess(handle) {
+        confirmCalls.push(handle.pid);
+        return confirmGate.promise;
+      },
+    });
+    cleanups.push(() => broker.dispose());
+
+    // 1. Preset outcome under SIG_IGN: invisible to host waitid(WNOWAIT) during confirmation,
+    // and removed cleanly before any host waiter can see it once auto-reaped.
+    const child = spawnChildRow(env, { observeStart: true });
+    markStarted(child.state.signals.outcome);
+    claimOutcome(child.state.signals.outcome, { kind: "exited", code: 7 });
+    const pendingPreset = broker.admitPresetOutcome(
+      child.handle,
+      { kind: "exited", code: 7, status: 7 },
+      child.handle.stamp,
+      () => {},
+      () => true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(confirmCalls).toEqual([child.pid]);
+    expect(
+      supervisor.waitid(
+        env.root.pid,
+        WaitIdType.P_ALL,
+        0,
+        WaitIdOptions.WEXITED | WaitIdOptions.WNOWAIT,
+      ),
+    ).toBeNull();
+    expect(supervisor.childExited(env.root.pid, child.pid)).toBe(false);
+
+    const confirmed = serveChildConfirmed(env.image.root, child.handle.slot, child.pid);
+    expect(confirmed.autoReaped).toBe(true);
+    confirmGate.resolve({ pid: confirmed.pid, job: confirmed.job, autoReaped: true });
+    await pendingPreset;
+
+    expect(supervisor.get(child.pid)).toBeUndefined();
+    expect(() =>
+      supervisor.waitid(env.root.pid, WaitIdType.P_ALL, 0, WaitIdOptions.WEXITED),
+    ).toThrow(expect.objectContaining({ errno: ProcessErrno.CHILD }));
+    expect(readSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(0);
+    expect(releaseSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(0);
+  });
+
+  test("rejected-spawn finalizer routes confirmation through ProcessOwner so observeStart receipt records terminal errno", async () => {
+    const env = makeS2a2OwnerEnv({ capacity: 16 });
+    const { supervisor } = makeSupervisorWithRoot(env);
+
+    const confirmedPids: number[] = [];
+    const broker = new WorkerProcessBroker({
+      supervisor: async () => supervisor,
+      codec: {
+        export() {
+          throw new Error("unused");
+        },
+        import() {
+          throw new Error("unused");
+        },
+        discard() {},
+      },
+      confirmProcess(handle, retire) {
+        confirmedPids.push(handle.pid);
+        const res = serveChildConfirmed(env.image.root, handle.slot, handle.pid, retire);
+        return Promise.resolve({ pid: res.pid, job: res.job, autoReaped: res.autoReaped });
+      },
+    });
+    cleanups.push(() => broker.dispose());
+    broker.adoptRoot(env.root);
+
+    const child = spawnChildRow(env, { observeStart: true });
+    const lifetime = new SharedArrayBuffer(16);
+    const lifetimeWords = new BigInt64Array(lifetime);
+    lifetimeWords[0] = new BigInt64Array(env.root.lifetime)[0]!;
+    lifetimeWords[1] = packedControl(child.pid, 1);
+    const childTransport = {
+      ...child.handle,
+      generation: 1,
+      identity: env.root.identity,
+      lifetime,
+      cwd: "/",
+      args: ["/bin/missing"],
+      env: [],
+      bindings: [],
+      resources: [],
+    };
+    let rolledBack = false;
+    await expect(
+      broker.admitSpawned(
+        childTransport,
+        {
+          executable: "/bin/missing",
+          argv: ["/bin/missing"],
+          env: {},
+          cwd: "/",
+          job: 0,
+          fds: [],
+          observeStart: true,
+        },
+        {
+          attached: Promise.reject(new Error("attach lane failed")),
+          open: () => true,
+          registered() {},
+          rollback: async () => {
+            rolledBack = true;
+          },
+        },
+      ),
+    ).rejects.toThrow("attach lane failed");
+    while (confirmedPids.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(rolledBack).toBe(true);
+    expect(confirmedPids).toEqual([child.pid]);
+    // Even if the parent immediately reaps the failed child row, the owner receipt holds -EIO.
+    expect(
+      waitIdDirectory(
+        env.root.directory,
+        env.root.pid,
+        WaitIdType.P_PID,
+        child.pid,
+        WaitIdOptions.WEXITED | WaitIdOptions.WNOHANG,
+        () => env.root.pid,
+        () => {},
+      ),
+    ).toEqual({
+      pid: child.pid,
+      code: SigchldCode.CLD_EXITED,
+      status: 126,
+      uid: 0,
+      signo: Signal.SIGCHLD,
+    });
+    expect(findDirectoryProcess(env.root, child.pid)).toBeUndefined();
+    expect(readSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(failures.EIO.wasi);
+    expect(releaseSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(0);
   });
 });

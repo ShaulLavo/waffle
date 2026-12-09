@@ -319,11 +319,12 @@ export function adoptSharedJob(
   return { job, createdJob: true };
 }
 
-/** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker. */
+/** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker.
+ * Keeps `result` private (`null`) until ProcessOwner confirmation settles so an auto-reap
+ * candidate is never exposed to host waits. */
 export function admitPresetRecordInto(
   table: ProcessTable,
   handle: DirectoryHandle,
-  result: ProcessExit,
 ): { readonly record: ProcessRecord; readonly state: ReturnType<typeof directoryState> } {
   const state = directoryState(handle);
   const observation = createPresetDirectoryObservation(handle);
@@ -365,10 +366,10 @@ export function admitPresetRecordInto(
     outcome: state.signals.outcome,
     observation,
     nativeReturn: captureNativeReturn(observation),
-    state: "exited",
-    result,
+    state: "running",
+    result: null,
     jobSafe: false,
-    signal: result.kind === "signaled" ? result.code : 0,
+    signal: 0,
     revoked: true,
     retirement: { kind: "complete" },
     revocations: new Set(),

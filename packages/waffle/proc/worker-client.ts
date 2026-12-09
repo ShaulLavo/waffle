@@ -1052,35 +1052,29 @@ export class WorkerProcessClient {
       this.options.transport.slot,
     );
   }
-  kill(pid: number, signal: number): void {
+  private tryDirectKill(pid: number, signal: number): number | undefined {
     const sig = checkedKillSignal(signal);
     if (!this.canSignal(this.pid, pid))
       throw new ProcessError(ProcessErrno.PERM, "process is outside the caller's ancestry");
-    if (sig === 0) return;
+    if (sig === 0) return undefined;
     const target = this.find(pid);
+    const requiresOwner = isJobControlSignal(sig) || sig === Signal.SIGCHLD;
     if (
       sig === Signal.SIGKILL ||
-      (this.isSameImage(target) && (!isJobControlSignal(sig) || !this.options.processOwner))
+      (this.isSameImage(target) && (!requiresOwner || !this.options.processOwner))
     ) {
       this.deliverDirect(target, sig);
-      return;
+      return undefined;
     }
-    this.runOwnerBlocking(encodeOwnerKillPid(pid, sig), "signal refused");
+    return sig;
+  }
+  kill(pid: number, signal: number): void {
+    const sig = this.tryDirectKill(pid, signal);
+    if (sig !== undefined) this.runOwnerBlocking(encodeOwnerKillPid(pid, sig), "signal refused");
   }
   async killAsync(pid: number, signal: number): Promise<void> {
-    const sig = checkedKillSignal(signal);
-    if (!this.canSignal(this.pid, pid))
-      throw new ProcessError(ProcessErrno.PERM, "process is outside the caller's ancestry");
-    if (sig === 0) return;
-    const target = this.find(pid);
-    if (
-      sig === Signal.SIGKILL ||
-      (this.isSameImage(target) && (!isJobControlSignal(sig) || !this.options.processOwner))
-    ) {
-      this.deliverDirect(target, sig);
-      return;
-    }
-    await this.runOwnerAsync(encodeOwnerKillPid(pid, sig), "signal refused");
+    const sig = this.tryDirectKill(pid, signal);
+    if (sig !== undefined) await this.runOwnerAsync(encodeOwnerKillPid(pid, sig), "signal refused");
   }
   signalDisposition(pid: number, signal: number, mode: number): void {
     this.admit();

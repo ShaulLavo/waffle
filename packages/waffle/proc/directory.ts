@@ -794,8 +794,11 @@ export function confirmDirectoryProcessWithPolicy(
   }
   // Decrement job pending before `confirmed` makes the row individually collectible,
   // so a spinning waiter cannot collect it and skip `releaseJobPending` with SRCH.
-  if (controlCasCommitted(state.jobConfirmed, 0, 0, 1)) releaseJobPending(state);
-  const newlyConfirmed = publishProcessConfirmed(state);
+  // Keep `jobNewlyConfirmed` in `newlyConfirmed` so a racing `wait_job` collecting the row
+  // between `releaseJobPending` and `publishProcessConfirmed` never drops `SIGCHLD`.
+  const jobNewlyConfirmed = controlCasCommitted(state.jobConfirmed, 0, 0, 1);
+  if (jobNewlyConfirmed) releaseJobPending(state);
+  const newlyConfirmed = publishProcessConfirmed(state) || jobNewlyConfirmed;
   retireOrphans(handle);
   wakeDirectory(handle.directory);
   return { newlyConfirmed, autoReaped: false, outcome };

@@ -604,9 +604,12 @@ export class ProcessRetirement {
     this.releaseRetiredConsumer(record);
     this.notifyRetirement(record.job);
   }
-  /** Step 6 of preset-outcome / no-lifetime fallback: record outcome, notify waiters/listeners, drop orphan. */
-  publishPresetExit(record: ProcessRecord): void {
-    const winner = record.result!;
+  /** Step 6 of preset-outcome / no-lifetime fallback: publish outcome (removing before any
+   * host-visible wait/listener when auto-reaped), notify waiters/listeners, and drop orphans. */
+  publishPresetExit(record: ProcessRecord, winner: ProcessExit, autoReaped = false): void {
+    record.state = "exited";
+    record.result = winner;
+    record.signal = winner.kind === "signaled" ? winner.code : 0;
     const event = Object.freeze({
       pid: record.pid,
       parentPid: record.parentPid,
@@ -615,6 +618,9 @@ export class ProcessRetirement {
     });
     this.table.recordOutcome(record);
     this.table.markJobSafe(record);
+    if (autoReaped) this.table.remove(record.pid);
+    for (const resolve of Array.from(record.waiters)) resolve(winner);
+    record.waiters.clear();
     this.notifyRetirement(record.job);
     for (const listener of Array.from(this.listeners)) this.host.safely(() => listener(event));
     const job = this.table.job(record.job);
@@ -623,6 +629,7 @@ export class ProcessRetirement {
       if (listeners) for (const listener of Array.from(listeners)) this.host.safely(listener);
     }
     if (
+      !autoReaped &&
       record.parentPid !== 0 &&
       (!this.table.get(record.parentPid) || this.table.get(record.parentPid)?.result)
     )

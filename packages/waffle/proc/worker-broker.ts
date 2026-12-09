@@ -471,7 +471,7 @@ export class WorkerProcessBroker {
     }
     let admitted: ReturnType<ProcessSupervisor["admitPresetRecord"]>;
     try {
-      admitted = supervisor.admitPresetRecord(handle, outcome);
+      admitted = supervisor.admitPresetRecord(handle);
     } catch (error) {
       releaseDirectoryStampUnit(stamp);
       untrack();
@@ -489,7 +489,7 @@ export class WorkerProcessBroker {
       if (!isCollectedProcess(error)) throw error;
     }
     if (autoReaped) this.autoReapedPids.add(state.pid);
-    supervisor.finalizePresetRecord(record);
+    supervisor.finalizePresetRecord(record, outcome, autoReaped);
     if (this.autoReapedPids.delete(state.pid)) {
       this.reconcileAutoReaped(state.pid, state.job);
       this.options.onAutoReaped?.();
@@ -1290,7 +1290,7 @@ export class WorkerProcessBroker {
       if (this.disposed) cleanup.finalizer.fail(cleanupError);
       return;
     }
-    this.finishRejectedProcess(transport, state.pid, state.job, cleanup);
+    await this.finishRejectedProcess(transport, state.pid, state.job, cleanup);
   }
   private finishAbandonedRejected(pid: number, finalizer: SpawnFinalizer, error: unknown): void {
     this.dropBinding(pid);
@@ -1348,17 +1348,30 @@ export class WorkerProcessBroker {
     pid: number,
     job: number,
     cleanup: RejectedCleanup,
-  ): void {
-    const confirm = () => confirmRejectedDirectory(transport);
+  ): Promise<void> | void {
+    const confirm = (): void | Promise<void> => {
+      if (cleanup.finalizer.state === "disposal") {
+        confirmRejectedDirectory(transport);
+        return;
+      }
+      const pending = this.confirmDirectory(transport, false);
+      if (!pending) return;
+      return pending.then((autoReaped) => {
+        if (autoReaped) this.options.onAutoReaped?.();
+      });
+    };
     const afterTurn = () => {
       this.dropBinding(pid);
       this.failedCleanup.delete(pid);
       this.rejectedCleanup.delete(pid);
       this.publishRetirement(job);
     };
-    if (cleanup.finalizer.state === "disposal")
+    if (cleanup.finalizer.state === "disposal") {
       cleanup.finalizer.finishDisposal(confirm, afterTurn);
-    else cleanup.finalizer.finishNormal(confirm, afterTurn);
+      return;
+    }
+    cleanup.finalizer.finishNormal(confirm, afterTurn);
+    return cleanup.finalizer.done;
   }
   /** The receipt's attach rollback, with its failure as a cleanup error. */
   private async rollbackAttach(receipt: SpawnReceipt): Promise<unknown[]> {
