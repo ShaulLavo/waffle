@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <spawn.h>
@@ -360,6 +361,78 @@ static void test_spawn_inheritance(const char *self) {
   CHECK(close(parent) == 0);
 }
 
+/** Every vector below points here; the pattern lets the stream check catch reordering. */
+static unsigned char gather_source[1 << 16];
+
+static void read_exactly(int fd, unsigned char *out, size_t len) {
+  size_t got = 0;
+  while (got < len) {
+    ssize_t n = recv(fd, out + got, len - got, 0);
+    CHECK(n > 0);
+    got += (size_t)n;
+  }
+}
+
+// A datagram larger than any UDP payload fails before sendmsg() gathers it, so
+// it allocates nothing. A stream moves the same vectors whole and ignores a
+// destination it cannot parse, as TCP does; the checks every socket makes on
+// the address still apply.
+static void test_oversized_and_stream_destinations(void) {
+  for (size_t i = 0; i < sizeof(gather_source); i++)
+    gather_source[i] = (unsigned char)(i * 7);
+  static struct iovec many[IOV_MAX];
+  for (int i = 0; i < IOV_MAX; i++) {
+    many[i].iov_base = gather_source;
+    many[i].iov_len = sizeof(gather_source);
+  }
+  int udp = udp4_bound(0);
+  struct sockaddr_in to = loopback4(port_of(udp));
+  struct msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_name = &to;
+  msg.msg_namelen = sizeof(to);
+  msg.msg_iov = many;
+  msg.msg_iovlen = IOV_MAX;
+  size_t pages = __builtin_wasm_memory_size(0);
+  CHECK(sendmsg(udp, &msg, 0) == -1 && errno == EMSGSIZE);
+  msg.msg_iovlen = 2;
+  CHECK(sendmsg(udp, &msg, 0) == -1 && errno == EMSGSIZE);
+  CHECK(__builtin_wasm_memory_size(0) == pages);
+  CHECK(close(udp) == 0);
+
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(listener >= 0);
+  struct sockaddr_in any = loopback4(0);
+  CHECK(bind(listener, (struct sockaddr *)&any, sizeof(any)) == 0);
+  CHECK(listen(listener, 1) == 0);
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(client >= 0);
+  struct sockaddr_in at = loopback4(port_of(listener));
+  CHECK(connect(client, (struct sockaddr *)&at, sizeof(at)) == 0);
+  int server = accept(listener, NULL, NULL);
+  CHECK(server >= 0);
+  struct sockaddr unspec;
+  memset(&unspec, 0, sizeof(unspec));
+  unspec.sa_family = AF_UNSPEC;
+  msg.msg_name = &unspec;
+  msg.msg_namelen = sizeof(unspec);
+  const size_t total = 2 * sizeof(gather_source);
+  CHECK(sendmsg(client, &msg, 0) == (ssize_t)total);
+  static unsigned char back[2 * sizeof(gather_source)];
+  read_exactly(server, back, total);
+  CHECK(memcmp(back, gather_source, sizeof(gather_source)) == 0);
+  CHECK(memcmp(back + sizeof(gather_source), gather_source, sizeof(gather_source)) == 0);
+  CHECK(sendto(client, "x", 1, 0, &unspec, sizeof(unspec)) == 1);
+  CHECK(recv(server, back, 1, 0) == 1 && back[0] == 'x');
+  struct sockaddr_storage oversized;
+  memset(&oversized, 0, sizeof(oversized));
+  CHECK(sendto(client, "x", 1, 0, (struct sockaddr *)&oversized, sizeof(oversized) + 1) == -1 &&
+        errno == EINVAL);
+  CHECK(close(server) == 0);
+  CHECK(close(client) == 0);
+  CHECK(close(listener) == 0);
+}
+
 static int run_child(int fd, unsigned port) {
   char buf[32];
   CHECK(recv(fd, buf, sizeof(buf), 0) == 12 && memcmp(buf, "before spawn", 12) == 0);
@@ -377,6 +450,7 @@ int main(int argc, char **argv) {
   test_dual_stack_and_conflicts();
   test_limits();
   test_stream_regressions();
+  test_oversized_and_stream_destinations();
   test_spawn_inheritance(argv[0]);
   puts("libc-udp: ok");
   return 0;

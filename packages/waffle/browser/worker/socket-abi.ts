@@ -4,6 +4,7 @@ import {
   EFAULT,
   EINVAL,
   EMFILE,
+  EMSGSIZE,
   ENOTSOCK,
   SUCCESS,
 } from "../../core/control/errno.js";
@@ -39,8 +40,11 @@ const RangeErrorConstructor = RangeError;
 import type { SignalDispatcherHandle } from "../../core/control/signal-restart.js";
 import {
   NET_ADDR_BYTES,
+  NET_DATAGRAM_MAX,
   NET_MSG_TRUNC,
   NET_SOCK_CLOEXEC,
+  NET_TYPE_MASK,
+  NET_TYPE_STREAM,
   NetOp,
   type SocketLaneConnection,
 } from "../net/socket-lane-layout.js";
@@ -52,6 +56,7 @@ import {
   type SocketRecvResult,
 } from "./socket-client.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { FT_SOCKET_DGRAM } from "../../core/wasi/constants.js";
 import { SLOT_CLOSED } from "../../core/slot-closed.js";
 
 /** Full WASI rights mask granted to newly created kernel sockets (`socket`, `socketpair`). */
@@ -92,6 +97,12 @@ interface RecvCall {
   readonly addrLenPtr: number;
   readonly outLenPtr: number;
   readonly outFlagsPtr?: number;
+}
+
+/** Whether a resolved socket descriptor names a datagram socket. */
+function isDatagram(entry: Descriptor): boolean {
+  const resource = entry.resource;
+  return resource.kind === NodeKinds.SOCKET && resource.filetype?.() === FT_SOCKET_DGRAM;
 }
 
 function copyGuestBytes(memory: Uint8Array, ptr: number, len: number): Uint8Array {
@@ -191,6 +202,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     expectedSlotIncarnation: number,
     rightsBase: bigint,
     cloexec: boolean,
+    type: number,
   ): number => {
     let handle: number;
     try {
@@ -208,7 +220,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       descId: binding.snapshot.descId,
       slotIncarnation: binding.snapshot.slotIncarnation,
     };
-    const stream = new KernelSocketStream(client, host, handle, expectedGrant);
+    const stream = new KernelSocketStream(client, host, handle, expectedGrant, type);
     const desc = new OpenDescription(stream, () => {
       host.release(handle);
     });
@@ -299,6 +311,8 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     if (aLen > NET_ADDR_BYTES) return EINVAL;
     const resolved = resolveFd(fd, RIGHT_FD_WRITE);
     if (typeof resolved === "number") return resolved;
+    // An oversized datagram fails before any of it is copied.
+    if (bLen > NET_DATAGRAM_MAX && isDatagram(resolved.entry)) return EMSGSIZE;
     const data = copyGuestBytes(initial.bytes, bPtr, bLen);
     const to = aLen > 0 ? copyGuestBytes(initial.bytes, aPtr, aLen) : undefined;
     const res = client.send(resolved.grant, data, flags >>> 0, false, to);
@@ -334,7 +348,9 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     const resolved = resolveFd(fd, RIGHT_FD_READ);
     if (typeof resolved === "number") return resolved;
     const flags = call.flags >>> 0;
-    const scratch = new Uint8ArrayConstructor(bLen);
+    // One record never exceeds the datagram maximum, however large the buffer.
+    const staged = bLen > NET_DATAGRAM_MAX && isDatagram(resolved.entry) ? NET_DATAGRAM_MAX : bLen;
+    const scratch = new Uint8ArrayConstructor(staged);
     const op = fPtr === undefined ? NetOp.RECV : NetOp.RECVFROM;
     const res = client.recv(resolved.grant, scratch, flags, false, op);
     checkActive();
@@ -391,6 +407,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
         res.slotIncarnation,
         INITIAL_WASI_SOCKET_RIGHTS,
         res.cloexec,
+        (type >>> 0) & NET_TYPE_MASK,
       );
       if (guestFd < 0) return -guestFd;
       const after = memViews();
@@ -411,12 +428,14 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       const res = client.socketpair(domain >>> 0, type >>> 0, protocol >>> 0);
       checkActive();
       if (res.errno !== 0) return res.errno;
-      const fd0 = installSocketDescriptor(res.fd0, res.inc0, INITIAL_WASI_SOCKET_RIGHTS, cloexec);
+      const rights = INITIAL_WASI_SOCKET_RIGHTS;
+      const base = (type >>> 0) & NET_TYPE_MASK;
+      const fd0 = installSocketDescriptor(res.fd0, res.inc0, rights, cloexec, base);
       if (fd0 < 0) {
         releaseUnadoptedKernelSocket(res.fd1, res.inc1);
         return -fd0;
       }
-      const fd1 = installSocketDescriptor(res.fd1, res.inc1, INITIAL_WASI_SOCKET_RIGHTS, cloexec);
+      const fd1 = installSocketDescriptor(res.fd1, res.inc1, rights, cloexec, base);
       if (fd1 < 0) {
         descriptors.close(fd0);
         return -fd1;
@@ -482,6 +501,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
         res.slotIncarnation,
         acceptedRights,
         res.cloexec,
+        NET_TYPE_STREAM,
       );
       if (guestFd < 0) return -guestFd;
       const after = memViews();

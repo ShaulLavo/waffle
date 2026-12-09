@@ -120,7 +120,11 @@ impl VirtualNet {
         };
         let id = self.next_id()?;
         if address.port() == 0 {
-            self.next_udp_port = if port == u16::MAX { FIRST_PORT } else { port + 1 };
+            self.next_udp_port = if port == u16::MAX {
+                FIRST_PORT
+            } else {
+                port + 1
+            };
         }
         self.udp_ports.insert(position, (port, id));
         // Ids only rise, so the new record sorts last.
@@ -133,6 +137,14 @@ impl VirtualNet {
             limit: DEFAULT_RECEIVE,
         });
         Ok(id)
+    }
+    /// The record bound to `port`, the destination of loopback traffic to that port.
+    /// ConnectionRefused when no socket holds it, the case ICMP reports as port unreachable.
+    pub fn udp_receiver(&self, port: u16) -> io::Result<u32> {
+        let position = self
+            .udp_port(port)
+            .map_err(|_| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+        Ok(self.udp_ports[position].1)
     }
     pub fn udp_local(&self, id: u32) -> io::Result<SocketAddr> {
         Ok(self.datagrams[self.datagram(id)?].local)
@@ -155,7 +167,10 @@ impl VirtualNet {
         if target.records == RECORDS || target.charged + cost > target.limit {
             return Ok(Delivery::Dropped);
         }
-        if !target.received.reserve(&mut self.pool, HEADER + bytes.len()) {
+        if !target
+            .received
+            .reserve(&mut self.pool, HEADER + bytes.len())
+        {
             return Ok(Delivery::Dropped);
         }
         target

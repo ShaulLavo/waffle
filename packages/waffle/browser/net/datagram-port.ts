@@ -29,8 +29,6 @@ export interface DatagramReceiver {
   sourceFor(family: IpFamily, port: number): PeerAddr | undefined;
   /** The first record arrived in an empty queue. */
   readable(): void;
-  /** The network module failed; queued records are lost. Called at most once. */
-  reset(): void;
 }
 
 /** A queued record's payload length and the source its receiver sees. */
@@ -100,11 +98,9 @@ export class DatagramPort {
     return typeof bytes === "number" ? new Uint8Array(0) : bytes;
   }
 
-  /** Terminal module failure: report a reset once and never call the module again. */
-  fail(): DatagramReceiver | undefined {
-    if (!this.live) return undefined;
+  /** Terminal module failure: queued records are lost and the module is never called again. */
+  fail(): void {
     this.failed = true;
-    return this.receiver;
   }
 
   close(): void {

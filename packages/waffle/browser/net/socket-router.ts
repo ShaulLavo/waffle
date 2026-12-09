@@ -105,6 +105,7 @@ import {
 } from "./socket-router-helpers.js";
 import { claimLaneSocket, type ClaimedSocket } from "./socket-claim.js";
 import {
+  connectDatagram,
   readRequestAddress,
   receiveDatagram,
   sendDatagram,
@@ -773,12 +774,14 @@ export class KernelSocketRouter {
   ): Promise<ReplySpec> {
     return this.withClaimAsync(lane, SlotAccess.CONNECT, async (claimed) => {
       const datagram = claimed.endpoint.datagram;
+      if (datagram) {
+        return connectDatagram(datagram, payload, () => isOpCancelled(lane, control));
+      }
       if (payload.byteLength === 1 && payload[0] === NET_DOMAIN_UNSPEC) {
-        return doneReply(datagram ? datagram.disconnect() : EAFNOSUPPORT);
+        return doneReply(EAFNOSUPPORT);
       }
       const addr = decodeWireSockAddr(payload);
       if (!addr) return doneReply(EINVAL);
-      if (datagram) return doneReply(datagram.connect(addr));
       if (addr.domain !== claimed.endpoint.domain) return doneReply(EINVAL);
       const nonBlock = claimed.snapshot.nonBlock;
       if (addr.domain === NET_DOMAIN_INET4 || addr.domain === NET_DOMAIN_INET6) {
@@ -1120,7 +1123,10 @@ export class KernelSocketRouter {
     return this.withClaimAsync(lane, SlotAccess.WRITE, async (claimed) => {
       const ep = claimed.endpoint;
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
-      if (ep.datagram) return sendDatagram(ep, ep.datagram, payload, total, to, nonBlock);
+      if (ep.datagram) {
+        if (isOpCancelled(lane, control)) return restartReply(false);
+        return sendDatagram(ep, ep.datagram, payload, total, to, nonBlock);
+      }
       // TCP ignores a destination; a Unix stream socket refuses one.
       if (to && ep.domain === NET_DOMAIN_UNIX)
         return doneReply(ep.state === SocketState.Connected ? EISCONN : ENOTSUP);

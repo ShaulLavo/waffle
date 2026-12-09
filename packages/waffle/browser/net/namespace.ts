@@ -284,11 +284,22 @@ export class NetNamespace {
     this.bindings.clear();
     this.abstract.clear();
     const sinks = Array.from(this.sockets, (socket) => socket.fail());
-    const receivers = Array.from(this.datagrams.values(), (port) => port.fail());
+    for (const port of this.datagrams.values()) port.fail();
     this.datagrams.clear();
     for (const sink of sinks) if (sink) this.reset(sink);
-    for (const receiver of receivers) if (receiver) this.reset(receiver);
+    for (const watcher of Array.from(this.retireWatchers)) this.reset(watcher);
+    this.retireWatchers.clear();
   }
+  /**
+   * Tell `watcher` once when the namespace retires, bound or not, so state that does not live in
+   * the module (a parked receive, readiness) turns terminal. Returns the unsubscribe.
+   */
+  watchRetire(watcher: { reset(): void }): () => void {
+    if (this.failure) return () => {};
+    this.retireWatchers.add(watcher);
+    return () => this.retireWatchers.delete(watcher);
+  }
+  private retireWatchers = new Set<{ reset(): void }>();
   private readonly reset = (sink: { reset?(): void }): void => {
     try {
       sink.reset?.();
@@ -303,7 +314,7 @@ export class NetNamespace {
   private listenerEvents: EventTarget | undefined;
   private listenerUpdateQueued = false;
   private sockets = new Set<LoopbackSocket>();
-  /** Bound UDP ports. The UDP port space is separate from TCP's, as on every IP stack. */
+  /** Bound UDP records by module id. The module owns the port table. */
   private datagrams = new Map<number, DatagramPort>();
   private bindings = new Map<string, PathListener>();
   /** Abstract names, keyed by the exact string with its leading NUL. */
@@ -635,14 +646,16 @@ export class NetNamespace {
       Object.freeze({ ...local, port: bound.port }),
       receiver,
       this.guard,
-      () => this.datagrams.delete(bound.port),
+      () => this.datagrams.delete(id),
     );
-    this.datagrams.set(bound.port, datagram);
+    this.datagrams.set(id, datagram);
     return datagram;
   }
-  /** The live UDP binding of `port`, if any. */
-  datagramAt(port: number): DatagramPort | undefined {
-    return this.datagrams.get(port);
+  /** The UDP binding that loopback traffic to `port` reaches, if any. */
+  datagramTo(port: number): DatagramPort | undefined {
+    const id = this.guard(() => this.module.call("net_udp_receiver", port), ERROR);
+    if (id < 0) return undefined;
+    return this.datagrams.get(id);
   }
   dispose(): void {
     try {

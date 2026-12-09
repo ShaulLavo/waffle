@@ -98,6 +98,8 @@ export const NET_DOMAIN_UNIX = 3;
 export const NET_TYPE_MASK = 0xff;
 export const NET_TYPE_STREAM = 1;
 export const NET_TYPE_DGRAM = 2;
+/** Largest datagram payload: 65,535 less the 8-byte UDP header, the IPv6 payload limit. */
+export const NET_DATAGRAM_MAX = 65_527;
 export const NET_SOCK_CLOEXEC = 0x2000;
 export const NET_SOCK_NONBLOCK = 0x4000;
 export const NET_SOCK_FLAGS_MASK = NET_SOCK_CLOEXEC | NET_SOCK_NONBLOCK;

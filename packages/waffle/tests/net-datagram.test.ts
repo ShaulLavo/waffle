@@ -6,6 +6,7 @@ import {
   ECONNREFUSED,
   EDESTADDRREQ,
   EMSGSIZE,
+  ENETDOWN,
   ENETUNREACH,
   ENOBUFS,
   ENOTCONN,
@@ -21,7 +22,9 @@ import {
   type KernelSocketAddr,
   type KernelSocketEndpoint,
 } from "../browser/net/endpoints.js";
+import { NetworkOwnerFailure } from "../browser/net/buffer-module.js";
 import { NetNamespace } from "../browser/net/namespace.js";
+import { receiveDatagram } from "../browser/net/socket-router-datagram.js";
 import { SocketState } from "../browser/net/net-constants.js";
 import {
   NET_SOL_SOCKET,
@@ -236,6 +239,68 @@ test("connect filters by exact peer, reports refusals and AF_UNSPEC dissolves it
     expect(client.datagram!.connect(v6("::1", 1))).toBe(EAFNOSUPPORT);
     expect(client.datagram!.connect(v4("192.0.2.1", 9))).toBe(ENETUNREACH);
   });
+});
+
+test("an explicit sendto reports refusal only for the connected peer", async () => {
+  await withTable((table) => {
+    const server = bound(table, v4("127.0.0.1", 0));
+    const closed = bound(table, v4("127.0.0.1", 0));
+    const client = udp(table);
+    expect(client.datagram!.connect(v4("127.0.0.1", port(server)))).toBe(0);
+    const closedPort = port(closed);
+    table.onLastRef(closed.id);
+    expect(client.datagram!.send(enc.encode("elsewhere"), v4("127.0.0.1", closedPort))).toBe(0);
+    expect(client.readiness().error).toBe(false);
+    expect(optionInt(client, NET_SO_ERROR)).toBe(0);
+
+    const serverPort = port(server);
+    table.onLastRef(server.id);
+    // A different address spelling of the same peer is the same destination.
+    expect(client.datagram!.send(enc.encode("peer"), v4("127.0.0.1", serverPort))).toBe(0);
+    expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED);
+    expect(client.datagram!.send(enc.encode("peer"), v4("127.0.0.9", serverPort))).toBe(0);
+    expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED);
+  });
+});
+
+/** Fail the namespace's module the way a trapped module call does. */
+function retire(table: KernelSocketTable): void {
+  const ns = table.namespace as unknown as { retire(failure: NetworkOwnerFailure): void };
+  ns.retire(new NetworkOwnerFailure(Error("injected module failure")));
+}
+
+const parked = {
+  nonBlock: false,
+  timedOut: () => false,
+  interrupted: () => undefined,
+  wait: () => Promise.reject(Error("a receive on a retired namespace parked")),
+};
+
+test("namespace retirement makes bound and unbound receivers terminal", async () => {
+  const ns = await NetNamespace.create();
+  const table = new KernelSocketTable(ns);
+  try {
+    const bound4 = bound(table, v4("127.0.0.1", 0));
+    const unbound = udp(table);
+    let wakes = 0;
+    unbound.onStateChange(() => wakes++);
+    retire(table);
+    expect(wakes).toBeGreaterThan(0);
+    expect(optionInt(bound4, NET_SO_ERROR)).toBe(ENETDOWN);
+    expect(optionInt(unbound, NET_SO_ERROR)).toBe(ENETDOWN);
+    for (const ep of [bound4, unbound]) {
+      // SO_ERROR is consumed; the socket stays readable and receives fail instead of parking.
+      expect(ep.readiness().readable).toBe(true);
+      const reply = await receiveDatagram(ep, ep.datagram!, 16, 0, parked);
+      expect(reply.errno).toBe(ENETDOWN);
+    }
+    const late = udp(table);
+    expect(late.readiness().readable).toBe(true);
+    expect((await receiveDatagram(late, late.datagram!, 16, 0, parked)).errno).toBe(ENETDOWN);
+  } finally {
+    table.dispose();
+    ns.dispose();
+  }
 });
 
 test("payload limits, receive budget and whole-record drops", async () => {

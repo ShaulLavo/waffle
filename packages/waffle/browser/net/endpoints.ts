@@ -25,6 +25,9 @@ import { isIpv4MappedAddress, tcpAddress } from "./address.js";
 import { DATAGRAM_BUFFER, DatagramSocket } from "./datagram.js";
 import {
   NET_IPV6_V6ONLY,
+  NET_PROTO_DEFAULT,
+  NET_PROTO_TCP,
+  NET_PROTO_UDP,
   NET_SOL_IPV6,
   NET_SOL_SOCKET,
   NET_SOL_TCP,
@@ -42,6 +45,8 @@ import {
   NET_SO_SNDTIMEO,
   NET_SO_TYPE,
   NET_TCP_NODELAY,
+  NET_TYPE_DGRAM,
+  NET_TYPE_STREAM,
 } from "./socket-lane-layout.js";
 import {
   BACKLOG_FULL,
@@ -86,15 +91,15 @@ export type NetDomainValue = (typeof NetDomain)[keyof typeof NetDomain];
 
 /** Wire socket type values for `runtime_net`. */
 export const NetType = {
-  STREAM: 1,
-  DGRAM: 2,
+  STREAM: NET_TYPE_STREAM,
+  DGRAM: NET_TYPE_DGRAM,
 } as const;
 
 /** Wire protocol values for `runtime_net`. */
 export const NetProtocol = {
-  DEFAULT: 0,
-  TCP: 6,
-  UDP: 17,
+  DEFAULT: NET_PROTO_DEFAULT,
+  TCP: NET_PROTO_TCP,
+  UDP: NET_PROTO_UDP,
 } as const;
 
 /** Wire shutdown modes for `runtime_net.shutdown`. */

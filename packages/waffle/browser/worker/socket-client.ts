@@ -1,4 +1,5 @@
-import { EBADF, EINTR, EINVAL, EIO, EPIPE } from "../../core/control/errno.js";
+import { EBADF, EINTR, EINVAL, EIO, EMSGSIZE, EPIPE } from "../../core/control/errno.js";
+import { FT_SOCKET, FT_SOCKET_DGRAM } from "../../core/wasi/constants.js";
 import type { Readiness, Stream } from "../../core/descriptors.js";
 import { Riflags, type StreamReceive } from "../../core/sock-flags.js";
 import type { DescriptorControl, FileHandle } from "../../core/filesystem.js";
@@ -7,6 +8,8 @@ import {
   atomicsStore,
   atomicsWait,
   closePort,
+  DataViewConstructor,
+  dataViewGetInt32,
   Int32ArrayConstructor,
   isSharedArrayBuffer,
   postPortMessage,
@@ -27,6 +30,7 @@ import {
 import {
   NET_ADDR_BYTES,
   NET_ADDR_BYTE_OFFSET,
+  NET_DATAGRAM_MAX,
   NET_LANE_HEADER_BYTES,
   NET_LANE_PAYLOAD_BYTES,
   NET_RECV_CONTINUE_NONBLOCK,
@@ -44,7 +48,11 @@ import {
   NET_REPLY_RESTART,
   NET_SEND_FLAG_NONBLOCK,
   NET_SOCK_NONBLOCK,
+  NET_SOL_SOCKET,
+  NET_SO_TYPE,
   NET_STATE_DONE,
+  NET_TYPE_DGRAM,
+  NET_TYPE_STREAM,
   NET_STATE_IDLE,
   NET_STATE_PENDING,
   NET_WORD_ADDR_LEN,
@@ -214,6 +222,15 @@ interface SendFrame {
 
 function interruptedRecv(): SocketRecvResult {
   return { errno: EINTR, count: 0, length: 0, flags: 0, address: NO_ADDRESS };
+}
+
+const INT_BYTES = 4;
+
+/** A little-endian `int` socket option value. */
+function readInt32(bytes: Uint8Array): number {
+  const buffer = typedArrayBuffer(bytes);
+  const view = new DataViewConstructor(buffer, typedArrayByteOffset(bytes), INT_BYTES);
+  return dataViewGetInt32(view, 0, true);
 }
 
 function totalChunkLength(chunks: readonly Uint8Array[]): number {
@@ -436,14 +453,33 @@ export class KernelSocketClient {
     op: RecvOp = NetOp.RECV,
   ): SocketRecvResult {
     const requested = typedArrayLength(out);
-    if (requested === 0) {
-      const reply = this.request(op, grant, 0, flags, 0, 0, undefined, false);
-      return this.recvResult(reply, 0);
-    }
+    if (requested === 0) return this.recvEmpty(grant, flags, propagateRestart, op);
     if ((flags & NET_MSG_PEEK) !== 0) {
       return this.recvPeek(grant, out, flags, propagateRestart, op);
     }
     return this.recvConsume(grant, out, flags, propagateRestart, op);
+  }
+
+  /**
+   * Zero capacity. A stream answers at once; a datagram socket parks until a record arrives and
+   * takes it, so the request is interruptible like any other receive.
+   */
+  private recvEmpty(
+    grant: SocketDescriptorGrant,
+    flags: number,
+    propagateRestart: boolean,
+    op: RecvOp,
+  ): SocketRecvResult {
+    const callId = this.allocateCallId();
+    return this.runSocketAttempt(
+      propagateRestart,
+      () => {
+        const reply = this.request(op, grant, 0, flags, callId, 0, undefined, true);
+        if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
+        return this.recvResult(reply, 0);
+      },
+      () => interruptedRecv(),
+    );
   }
 
   /** Result of the reply that ended a receive with `count` bytes copied. */
@@ -940,16 +976,38 @@ export class KernelSocketStream implements Stream {
   readonly kernelHandle: FileHandle;
   readonly notification: Int32Array;
   private readonly boundGrant: SocketDescriptorGrant | undefined;
+  /** The wire socket type, once known. It never changes for the life of the socket. */
+  private type: number | undefined;
 
   constructor(
     private readonly client: KernelSocketClient,
     private readonly host: KernelSocketStreamHost,
     kernelHandle: FileHandle,
     expectedGrant?: SocketDescriptorGrant,
+    type?: number,
   ) {
     this.kernelHandle = kernelHandle;
     this.notification = client.pollNotify;
     this.boundGrant = expectedGrant ?? resolveSocketGrant(host, kernelHandle);
+    this.type = type;
+  }
+
+  /** Whether this is a datagram socket. An inherited socket asks its owner once. */
+  isDatagram(): boolean {
+    this.type ??= this.queryType();
+    return this.type === NET_TYPE_DGRAM;
+  }
+
+  filetype(): number {
+    return this.isDatagram() ? FT_SOCKET_DGRAM : FT_SOCKET;
+  }
+
+  private queryType(): number | undefined {
+    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
+    if (!grant) return undefined;
+    const res = this.client.getsockopt(grant, NET_SOL_SOCKET, NET_SO_TYPE);
+    if (res.errno !== 0 || typedArrayLength(res.bytes) < INT_BYTES) return undefined;
+    return readInt32(res.bytes);
   }
 
   get fdflags(): number {
@@ -961,7 +1019,7 @@ export class KernelSocketStream implements Stream {
   }
 
   withHandle(handle: FileHandle): Stream {
-    return new KernelSocketStream(this.client, this.host, handle);
+    return new KernelSocketStream(this.client, this.host, handle, undefined, this.type);
   }
 
   read(chunks: readonly Uint8Array[]): number {
@@ -1013,7 +1071,7 @@ export class KernelSocketStream implements Stream {
       this.host.release(handle);
       return -EBADF;
     }
-    return new KernelSocketStream(this.client, this.host, handle, acceptedGrant);
+    return new KernelSocketStream(this.client, this.host, handle, acceptedGrant, NET_TYPE_STREAM);
   }
 
   readiness(): Readiness {
@@ -1055,7 +1113,9 @@ export class KernelSocketStream implements Stream {
     if (!grant) return { ...interruptedRecv(), errno: EBADF };
     if (chunks.length === 1) return this.client.recv(grant, chunks[0]!, flags, true);
     const total = totalChunkLength(chunks);
-    const scratch = new Uint8ArrayConstructor(total);
+    // One record never exceeds the datagram maximum, however large the vectors.
+    const staged = total > NET_DATAGRAM_MAX && this.isDatagram() ? NET_DATAGRAM_MAX : total;
+    const scratch = new Uint8ArrayConstructor(staged);
     const res = this.client.recv(grant, scratch, flags, true);
     if (res.errno !== 0) return res;
     return { ...res, count: scatterBytes(scratch, res.count, chunks) };
@@ -1064,6 +1124,7 @@ export class KernelSocketStream implements Stream {
   private writeWithFlags(chunks: readonly Uint8Array[], flags: number): number {
     const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
     if (!grant) return -EBADF;
+    if (totalChunkLength(chunks) > NET_DATAGRAM_MAX && this.isDatagram()) return -EMSGSIZE;
     const gathered = gatherChunks(chunks);
     const res = this.client.send(grant, gathered, flags, true);
     if (res.errno !== 0) return -res.errno;

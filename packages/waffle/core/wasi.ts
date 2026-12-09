@@ -799,7 +799,7 @@ export class Wasi {
     }
     let streamType = FT_CHAR;
     if (resource.kind === NodeKinds.PIPE) streamType = 0;
-    else if (resource.kind === NodeKinds.SOCKET) streamType = FT_SOCKET;
+    else if (resource.kind === NodeKinds.SOCKET) streamType = resource.filetype?.() ?? FT_SOCKET;
     let node: FileStat | null = null;
     if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) {
       node = this.opts.fs.stat(resource.handle);
@@ -1016,7 +1016,7 @@ export class Wasi {
         else if (resource.kind === NodeKinds.DEVICE)
           filetype = resource.virtualFile ? FT_FILE : FT_CHAR;
         else if (resource.kind === NodeKinds.DIRECTORY) filetype = FT_DIR;
-        else if (resource.kind === NodeKinds.SOCKET) filetype = FT_SOCKET;
+        else if (resource.kind === NodeKinds.SOCKET) filetype = resource.filetype?.() ?? FT_SOCKET;
         else if (resource.kind === NodeKinds.PIPE) filetype = 0;
         let fdflags = 0;
         if (resource.kind === NodeKinds.FILE) {

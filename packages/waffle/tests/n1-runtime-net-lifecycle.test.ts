@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { KernelSocketTable } from "../browser/net/endpoints.js";
+import { KernelSocketTable, NetProtocol, NetType } from "../browser/net/endpoints.js";
+import { SocketState } from "../browser/net/net-constants.js";
 import { NetNamespace } from "../browser/net/namespace.js";
 import {
   encodeWireSockAddr,
   NET_DOMAIN_INET4,
   NET_DOMAIN_UNIX,
+  NET_DOMAIN_UNSPEC,
   NET_LANE_BYTES,
   NET_LANE_HEADER_BYTES,
   NET_PROTO_TCP,
@@ -1239,6 +1241,66 @@ test("I10 pre-published NET_WORD_CANCEL prevents side effects across send, conne
     const realAccept = await rawReq({ op: NetOp.ACCEPT4, fd: srv.val0 });
     expect(realAccept.kind).toBe(NET_REPLY_DONE);
     expect(realAccept.errno).toBe(SUCCESS);
+
+    // 5. UDP: pre-cancelled CONNECT, AF_UNSPEC CONNECT, SEND and zero-capacity RECV change nothing.
+    const udpSocket = async () => {
+      const created = await rawReq({
+        op: NetOp.SOCKET,
+        arg0: NET_DOMAIN_INET4,
+        arg1: NetType.DGRAM,
+        arg2: NetProtocol.UDP,
+      });
+      expect(created.errno).toBe(SUCCESS);
+      return {
+        fd: created.val0,
+        ep: h.sockets.get(readSharedSlot(slotWords, created.val0)!.endpointId)!,
+      };
+    };
+    const rx = await udpSocket();
+    const loopback = encodeWireSockAddr({ domain: 1, address: "127.0.0.1", port: 0 });
+    expect((await rawReq({ op: NetOp.BIND, fd: rx.fd, bytes: loopback })).errno).toBe(SUCCESS);
+    const rxPort = (rx.ep.localAddr as { domain: 1; port: number }).port;
+    const toRx = encodeWireSockAddr({ domain: 1, address: "127.0.0.1", port: rxPort });
+    const tx = await udpSocket();
+    const cancelUdpConnect = await rawReq({
+      op: NetOp.CONNECT,
+      fd: tx.fd,
+      bytes: toRx,
+      preCancel: true,
+    });
+    expect(cancelUdpConnect.kind).toBe(NET_REPLY_RESTART_NOHAND);
+    expect(tx.ep.state).toBe(SocketState.Unbound);
+    expect((await rawReq({ op: NetOp.CONNECT, fd: tx.fd, bytes: toRx })).errno).toBe(SUCCESS);
+    expect(tx.ep.state).toBe(SocketState.Connected);
+    const lost = enc.encode("lost");
+    const cancelUdpSend = await rawReq({
+      op: NetOp.SEND,
+      fd: tx.fd,
+      arg2: lost.byteLength,
+      bytes: lost,
+      preCancel: true,
+    });
+    expect(cancelUdpSend.kind).toBe(NET_REPLY_RESTART);
+    expect(rx.ep.readiness().readable).toBe(false);
+    const cancelDisconnect = await rawReq({
+      op: NetOp.CONNECT,
+      fd: tx.fd,
+      bytes: new Uint8Array([NET_DOMAIN_UNSPEC]),
+      preCancel: true,
+    });
+    expect(cancelDisconnect.kind).toBe(NET_REPLY_RESTART_NOHAND);
+    expect(tx.ep.state).toBe(SocketState.Connected);
+    const kept = enc.encode("kept");
+    const udpSend = await rawReq({ op: NetOp.SEND, fd: tx.fd, arg2: kept.byteLength, bytes: kept });
+    expect(udpSend.errno).toBe(SUCCESS);
+    expect(rx.ep.readiness().readable).toBe(true);
+    const cancelEmptyRecv = await rawReq({ op: NetOp.RECV, fd: rx.fd, arg0: 0, preCancel: true });
+    expect(cancelEmptyRecv.kind).toBe(NET_REPLY_RESTART);
+    expect(rx.ep.readiness().readable).toBe(true);
+    const emptyRecv = await rawReq({ op: NetOp.RECV, fd: rx.fd, arg0: 0 });
+    expect(emptyRecv).toMatchObject({ kind: NET_REPLY_DONE, errno: SUCCESS });
+    // A zero-length receive takes the whole record.
+    expect(rx.ep.readiness().readable).toBe(false);
   } finally {
     ch.port2.close();
     await attached.detach();

@@ -1716,7 +1716,8 @@ preopen placement, and installs them before instantiation. The root preopen move
 the lowest free number. Socket targets 0, 1 and 2 replace default stdio. `inherited_fd` includes these sockets; `fd_prestat_get` excludes them.
 
 A socket is a `Stream` with `kind: "socket"`. `fd_kind` returns 5. Both `fd_fdstat_get` and
-`fd_filestat_get` report `SOCKET_STREAM`, filetype 6. Its rights allow read, write, setting fd
+`fd_filestat_get` report `SOCKET_STREAM`, filetype 6, or `SOCKET_DGRAM`, filetype 5, for a
+`runtime_net` datagram socket. An inherited descriptor asks the socket owner for its type once. Its rights allow read, write, setting fd
 flags, filestat, polling and shutdown. Listeners additionally carry `SOCK_ACCEPT`, right bit 29.
 Accepted descriptors receive the listener's current rights without `SOCK_ACCEPT`, with zero inheriting
 rights. Duplicate fds share flags, the handle and its final-close
@@ -2239,23 +2240,29 @@ Datagram sockets (`DGRAM`) move one whole datagram per call:
 
 - `sendto` sends to the wire address at `addr_ptr`, or to the connected peer when `addr_len` is
   `0`; `send` is `sendto` with no address. A datagram larger than 65,507 bytes of IPv4 traffic or
-  65,527 of IPv6 traffic returns `EMSGSIZE` before anything is sent, and a socket with no peer and
-  no address returns `EDESTADDRREQ`. A zero-length datagram is a record.
+  65,527 of IPv6 traffic returns `EMSGSIZE` before anything is sent; a span over 65,527 bytes is
+  refused before any of it is copied out of guest memory. A socket with no peer and no address
+  returns `EDESTADDRREQ`. A zero-length datagram is a record.
 - `recvfrom` takes the oldest record. `*out_len_ptr` is the bytes copied, or the record's full
   length when the input flags include `MSG_TRUNC`; `*out_flags_ptr` is `MSG_TRUNC` (`0x20`) when the
   record did not fit, whatever the input flags. The source address is written like an output
   address below. `MSG_PEEK` copies without taking the record. Every output span is checked before
-  the record is taken. On a stream socket `recvfrom` is `recv` with no source (length `0`), and
+  the record is taken. Receive staging never exceeds 65,527 bytes, however large the buffer or
+  vectors. On a stream socket `recvfrom` is `recv` with no source (length `0`), and
   `sendto` ignores the address (TCP) or returns `EISCONN`/`EOPNOTSUPP` (`AF_UNIX`).
-- `recv` takes one record too and honors input `MSG_TRUNC` the same way.
+- `recv` takes one record too and honors input `MSG_TRUNC` the same way. A zero-capacity receive
+  waits for a record and takes it; like every blocking receive it is interruptible, so a handled
+  signal returns `EINTR`. A cancel observed before `connect`, `AF_UNSPEC`, a send or a receive
+  takes effect leaves the socket unchanged.
 - The first `sendto` or `connect` of an unbound socket binds the wildcard to an ephemeral port.
   Ports are exclusive across loopback aliases, wildcards, families and `IPV6_V6ONLY`
   (`SO_REUSEADDR` is accepted and shares nothing); the UDP port space is separate from TCP's.
 - `connect` needs no listener. It sets the default destination and accepts only datagrams from
   that exact address and port; `getsockname` then reports the loopback address in the socket's
   family. `connect` with the one-byte wire family `0` (`AF_UNSPEC`) dissolves the association and
-  keeps the port; on a stream socket it returns `EAFNOSUPPORT`. A connected send that no socket
-  receives leaves `ECONNREFUSED` pending for the next call and `SO_ERROR`.
+  keeps the port; on a stream socket it returns `EAFNOSUPPORT`. A send to the connected peer, with
+  no address or with any address naming that peer, that no socket receives leaves `ECONNREFUSED`
+  pending for the next call and `SO_ERROR`. Sends to other destinations leave nothing pending.
 - A receiver sees the loopback source in its own family: `127.0.0.1`, `::1`, or
   `::ffff:127.0.0.1` for IPv4 traffic to a dual-stack IPv6 socket. Destinations outside the
   loopback return `ENETUNREACH`; an `IPV6_V6ONLY` socket neither sends to nor hears IPv4.
@@ -2263,7 +2270,9 @@ Datagram sockets (`DGRAM`) move one whole datagram per call:
   its payload plus a 24-byte header and at least 64 bytes. A datagram that does not fit is
   dropped whole; the sender is not told.
 - Readiness: readable while a record (even empty) or a pending error is queued, writable while
-  open, and the error bit for a pending error without clearing `SO_ERROR`. `listen` and `accept4`
+  open, and the error bit for a pending error without clearing `SO_ERROR`.
+- If the namespace's network module fails, every datagram socket, bound or not, gets `ENETDOWN`
+  in `SO_ERROR` once and stays readable; its receives return `ENETDOWN` instead of waiting. `listen` and `accept4`
   return `EOPNOTSUPP`; `shutdown` of an unconnected socket returns `ENOTCONN`.
 - WASI `fd_read`, `fd_write`, `sock_recv` and `sock_send` on a datagram socket move one record per
   call. `sock_recv` accepts `RECV_PEEK` and `RECV_WAITALL` and reports `RECV_DATA_TRUNCATED` (`1`)

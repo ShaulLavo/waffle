@@ -1,12 +1,13 @@
 // Datagram halves of the SEND/SENDTO and RECV/RECVFROM lane ops: one whole datagram per call,
 // with the peer address in the lane header's reserved address region.
-import { EAGAIN, EINVAL, EMSGSIZE } from "../../core/control/errno.js";
+import { EAGAIN, EINVAL, EMSGSIZE, ENETDOWN } from "../../core/control/errno.js";
 import type { KernelSocketEndpoint } from "./endpoints.js";
 import type { DatagramSocket } from "./datagram.js";
 import { EndpointWake } from "./net-constants.js";
 import {
   NET_ADDR_BYTES,
   NET_ADDR_BYTE_OFFSET,
+  NET_DOMAIN_UNSPEC,
   NET_LANE_PAYLOAD_BYTES,
   NET_MSG_PEEK,
   NET_MSG_TRUNC,
@@ -16,7 +17,7 @@ import {
   decodeWireSockAddr,
   encodeWireSockAddr,
 } from "./socket-lane-layout.js";
-import { doneReply, type ReplySpec } from "./socket-router-helpers.js";
+import { doneReply, restartReply, type ReplySpec } from "./socket-router-helpers.js";
 
 /** A lane reply that may also carry a wire socket address in the reserved address region. */
 export interface LaneReply extends ReplySpec {
@@ -43,6 +44,22 @@ export function writeReplyAddress(words: Int32Array, reply: LaneReply): void {
   if (address) addressRegion(words).set(address.subarray(0, NET_ADDR_BYTES));
   const length = address ? Math.min(address.byteLength, NET_ADDR_BYTES) : NO_ADDRESS_LEN;
   Atomics.store(words, NET_WORD_ADDR_LEN, length);
+}
+
+/**
+ * `connect` of a datagram socket: set the association, or dissolve it for `AF_UNSPEC`. Both are
+ * synchronous, so a cancel observed just before them leaves the socket as it was.
+ */
+export function connectDatagram(
+  datagram: DatagramSocket,
+  payload: Uint8Array,
+  cancelled: () => boolean,
+): ReplySpec {
+  const unspec = payload.byteLength === 1 && payload[0] === NET_DOMAIN_UNSPEC;
+  const addr = unspec ? undefined : decodeWireSockAddr(payload);
+  if (!unspec && !addr) return doneReply(EINVAL);
+  if (cancelled()) return restartReply(true);
+  return doneReply(addr ? datagram.connect(addr) : datagram.disconnect());
 }
 
 /**
@@ -79,7 +96,8 @@ export interface DatagramWait {
 /**
  * Receive one whole datagram. Reply words: copied bytes, `NET_RECV_STOP`, the datagram's full
  * length and `NET_MSG_TRUNC` when it did not fit; the source address rides in the address region.
- * A pending error comes before queued records, as on Linux.
+ * A pending error comes before queued records, as on Linux. A retired namespace fails the
+ * receive with `ENETDOWN` instead of parking it.
  */
 export async function receiveDatagram(
   ep: KernelSocketEndpoint,
@@ -103,6 +121,7 @@ export async function receiveDatagram(
       return { ...reply, payload: record.bytes, address: encodeWireSockAddr(record.source) };
     }
     if (ep.shutRd) return doneReply(0, 0, NET_RECV_STOP);
+    if (datagram.down) return doneReply(ENETDOWN);
     if (control.nonBlock) return doneReply(EAGAIN);
     const woke = await control.wait();
     if (woke !== EndpointWake.Changed) return woke;

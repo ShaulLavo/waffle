@@ -204,17 +204,35 @@ mod udp {
     }
 
     #[test]
+    fn the_port_table_resolves_destinations() {
+        let mut net = VirtualNet::default();
+        assert_eq!(
+            net.udp_receiver(5353).unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+        let wild = net.udp_bind(addr("[::]:5353")).unwrap();
+        let other = net.udp_bind(addr("127.0.0.1:0")).unwrap();
+        assert_eq!(net.udp_receiver(5353).unwrap(), wild);
+        assert_eq!(net.udp_receiver(49152).unwrap(), other);
+        net.udp_close(wild);
+        assert_eq!(
+            net.udp_receiver(5353).unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+    }
+
+    #[test]
     fn records_keep_boundaries_sources_and_zero_length_payloads() {
         let mut net = VirtualNet::default();
         let to = net.udp_bind(addr("127.0.0.1:0")).unwrap();
         let source = addr("[::ffff:127.0.0.1]:40000");
-        assert_eq!(
-            net.udp_head(to).unwrap_err().kind(),
-            ErrorKind::WouldBlock
-        );
+        assert_eq!(net.udp_head(to).unwrap_err().kind(), ErrorKind::WouldBlock);
         assert_eq!(net.udp_send(to, source, b"hello").unwrap(), Delivery::First);
         assert_eq!(net.udp_send(to, source, b"").unwrap(), Delivery::Queued);
-        assert_eq!(net.udp_send(to, addr("[::1]:7"), b"xy").unwrap(), Delivery::Queued);
+        assert_eq!(
+            net.udp_send(to, addr("[::1]:7"), b"xy").unwrap(),
+            Delivery::Queued
+        );
         let head = net.udp_head(to).unwrap();
         assert_eq!((head.length, head.source), (5, source));
         let mut out = [0; 3];
@@ -227,10 +245,7 @@ mod udp {
         let head = net.udp_head(to).unwrap();
         assert_eq!((head.length, head.source), (2, addr("[::1]:7")));
         assert_eq!(net.udp_take(to, &mut out, true).unwrap(), 2);
-        assert_eq!(
-            net.udp_head(to).unwrap_err().kind(),
-            ErrorKind::WouldBlock
-        );
+        assert_eq!(net.udp_head(to).unwrap_err().kind(), ErrorKind::WouldBlock);
         assert_eq!(net.usage().chunks_issued, net.usage().chunks_free);
         let oversized = vec![0; PAYLOAD_MAX + 1];
         assert_eq!(

@@ -297,6 +297,14 @@ pub extern "C" fn net_address(id: u32, peer: u32) -> i32 {
 pub extern "C" fn net_udp_bind(kind: u32, port: u32) -> i32 {
     run(|module| module.net.udp_bind(virtual_addr(kind, port)?))
 }
+/// The record id bound to UDP `port`.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_udp_receiver(port: u32) -> i32 {
+    run(|module| {
+        let port = u16::try_from(port).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        module.net.udp_receiver(port)
+    })
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn net_udp_local(id: u32) -> i32 {
     run(|module| {

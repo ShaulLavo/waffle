@@ -5,11 +5,13 @@ import {
   ECONNREFUSED,
   EDESTADDRREQ,
   EFAULT,
+  EINTR,
   EMSGSIZE,
   ENOTSUP,
   SUCCESS,
 } from "../core/control/errno.js";
 import { Riflags, Roflags } from "../core/sock-flags.js";
+import { FT_SOCKET, FT_SOCKET_DGRAM } from "../core/wasi/constants.js";
 import {
   NET_DOMAIN_INET4,
   NET_DOMAIN_INET6,
@@ -17,16 +19,17 @@ import {
   NET_MSG_DONTWAIT,
   NET_MSG_PEEK,
   NET_MSG_TRUNC,
-  NET_PROTO_UDP,
   NET_SOCK_NONBLOCK,
   NET_SOL_SOCKET,
   NET_SO_ERROR,
-  NET_TYPE_DGRAM,
   NET_TYPE_STREAM,
   decodeWireSockAddr,
   encodeWireSockAddr,
   type WireSockAddr,
 } from "../browser/net/socket-lane-layout.js";
+import { NetProtocol, NetType } from "../browser/net/endpoints.js";
+import { requestSignal, setSignalDisposition, SignalDisposition } from "../proc/signals.js";
+import { Signal } from "../proc/types.js";
 import { defineProgramPackage, installPrograms } from "../programs/index.js";
 import { createRuntime } from "../runtime.js";
 import { createNetHarness } from "./fixtures/n1-socket-harness.js";
@@ -59,8 +62,8 @@ async function udpSocket(rig: Rig, domain = NET_DOMAIN_INET4, flags = 0): Promis
   const res = await rig.call<{ errno: number; fd: number }>({
     op: "socket",
     domain,
-    type: NET_TYPE_DGRAM | flags,
-    protocol: NET_PROTO_UDP,
+    type: NetType.DGRAM | flags,
+    protocol: NetProtocol.UDP,
   });
   expect(res.errno).toBe(SUCCESS);
   return res.fd;
@@ -282,6 +285,31 @@ test("Preview 1 sock_recv, sock_send, fd_read, fd_write and poll on a datagram s
   }
 });
 
+test("a handled signal interrupts a parked zero-capacity datagram receive with EINTR", async () => {
+  const h = await createNetHarness();
+  try {
+    const rig = await h.spawnWorker({ withSignals: true });
+    const signals = rig.signals!.transport;
+    setSignalDisposition(signals.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE);
+    const fd = await udpSocket(rig);
+    const port = await boundPort(rig, fd, v4(0));
+    const parked = rig.call<{ errno: number }>({ op: "recv", fd, len: 0, flags: 0 });
+    await Bun.sleep(25);
+    requestSignal(signals, Signal.SIGUSR1);
+    const hung = Symbol("hung");
+    const outcome = await Promise.race([parked, Bun.sleep(10_000).then(() => hung)]);
+    if (outcome === hung) {
+      // Release the parked call so teardown does not wait on it, then fail.
+      const sender = await h.spawnWorker();
+      await sendto(sender, await udpSocket(sender), "wake", v4(port));
+      await parked;
+    }
+    expect(outcome).toMatchObject({ errno: EINTR });
+  } finally {
+    await h.dispose();
+  }
+}, 30_000);
+
 test("a datagram socket adopted by another worker shares its port and queue", async () => {
   const h = await createNetHarness();
   try {
@@ -298,6 +326,25 @@ test("a datagram socket adopted by another worker shares its port and queue", as
       kernelFd: kernel.kernelFd,
       slotIncarnation: kernel.slotIncarnation,
     });
+    // WASI reports SOCKET_DGRAM from the socket itself, on the owner's and the inherited fd.
+    for (const [rig, fd] of [
+      [parent, srv],
+      [child, adopted.fd],
+    ] as const) {
+      const stat = await rig.call<{ errno: number; filetype: number }>({ op: "wasiFdstatGet", fd });
+      expect(stat).toMatchObject({ errno: SUCCESS, filetype: FT_SOCKET_DGRAM });
+    }
+    const stream = await parent.call<{ fd: number }>({
+      op: "socket",
+      domain: NET_DOMAIN_INET4,
+      type: NET_TYPE_STREAM,
+      protocol: NetProtocol.TCP,
+    });
+    const streamStat = await parent.call<{ filetype: number }>({
+      op: "wasiFdstatGet",
+      fd: stream.fd,
+    });
+    expect(streamStat.filetype).toBe(FT_SOCKET);
     const sender = await udpSocket(child);
     expect(await sendto(child, sender, "inherited", v4(port))).toBe(9);
     expect(dec.decode((await recvfrom(child, adopted.fd, 64)).data)).toBe("inherited");

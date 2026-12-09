@@ -22,12 +22,19 @@ import type {
 import type { NetNamespace } from "./namespace.js";
 import { IpFamily, SocketState } from "./net-constants.js";
 import type { PeerAddr } from "./protocol.js";
-import { NET_DOMAIN_INET4, NET_DOMAIN_INET6, NET_DOMAIN_UNIX } from "./socket-lane-layout.js";
+import {
+  NET_DATAGRAM_MAX,
+  NET_DOMAIN_INET4,
+  NET_DOMAIN_INET6,
+  NET_DOMAIN_UNIX,
+} from "./socket-lane-layout.js";
 
-/** Largest UDP payload per traffic family: 65,535 less the IP and UDP headers. */
+/** IPv4's 65,535-byte limit counts its own 20-byte header; IPv6's payload limit does not. */
+const IPV4_HEADER = 20;
+/** Largest UDP payload per traffic family. */
 const PAYLOAD_MAX = {
-  [IpFamily.V4]: 65_507,
-  [IpFamily.V6]: 65_527,
+  [IpFamily.V4]: NET_DATAGRAM_MAX - IPV4_HEADER,
+  [IpFamily.V6]: NET_DATAGRAM_MAX,
 } as const;
 /** Default `SO_RCVBUF` and `SO_SNDBUF` of a datagram socket (Linux `net.core.rmem_default`). */
 export const DATAGRAM_BUFFER = 212_992;
@@ -92,20 +99,29 @@ export interface DatagramHost {
 export class DatagramSocket implements DatagramReceiver {
   private binding: DatagramPort | undefined;
   private association: Route | undefined;
+  private readonly unwatch: () => void;
 
   constructor(
     private readonly endpoint: DatagramHost,
     private readonly namespace: NetNamespace,
-  ) {}
+  ) {
+    this.unwatch = namespace.watchRetire(this);
+  }
 
   readable(): void {
     this.endpoint.notifyChange();
   }
 
+  /** The namespace retired: queued records are gone and `down` holds from now on. */
   reset(): void {
     this.binding = undefined;
     this.endpoint.setSoError(ENETDOWN);
     this.endpoint.notifyChange();
+  }
+
+  /** The namespace's module failed. Terminal, and independent of the one-shot `SO_ERROR`. */
+  get down(): boolean {
+    return this.namespace.failed() !== undefined;
   }
 
   /** The source this socket sees for traffic of `family` from `port`, or undefined to refuse it. */
@@ -207,13 +223,21 @@ export class DatagramSocket implements DatagramReceiver {
     if (bytes.byteLength > PAYLOAD_MAX[route.traffic]) return EMSGSIZE;
     const bound = this.autobind();
     if (bound !== 0) return bound;
-    const target = this.namespace.datagramAt(route.port);
+    const target = this.namespace.datagramTo(route.port);
     const delivered = target?.deliver(route.traffic, this.binding!.local.port, bytes);
-    if (delivered === undefined && route === this.association) {
+    if (delivered === undefined && this.isAssociation(route)) {
       this.endpoint.setSoError(ECONNREFUSED);
       this.endpoint.notifyChange();
     }
     return 0;
+  }
+
+  /** Whether `route` reaches the connected peer, however the destination was spelled. */
+  private isAssociation(route: Route): boolean {
+    const peer = this.association?.peer;
+    if (!peer) return false;
+    const to = route.peer;
+    return peer.family === to.family && peer.address === to.address && peer.port === to.port;
   }
 
   /** Copy up to `cap` bytes of the oldest record; take it unless `peek`. */
@@ -232,7 +256,7 @@ export class DatagramSocket implements DatagramReceiver {
     const error = this.endpoint.peekSoError() !== 0;
     const queued = this.binding?.head() !== undefined;
     return {
-      readable: queued || error || this.endpoint.shutRd,
+      readable: queued || error || this.endpoint.shutRd || this.down,
       writable: true,
       hangup: this.endpoint.shutRd && this.endpoint.shutWr,
       error,
@@ -243,6 +267,7 @@ export class DatagramSocket implements DatagramReceiver {
     const binding = this.binding;
     this.binding = undefined;
     this.association = undefined;
+    this.unwatch();
     binding?.close();
   }
 }
