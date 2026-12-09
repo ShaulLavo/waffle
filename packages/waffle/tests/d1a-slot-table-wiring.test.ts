@@ -30,7 +30,7 @@ import {
   slotTableByteLength,
   type LastRefDrop,
 } from "../vfs/kernel/index.js";
-import { VFS_LANE_BYTES, VFS_SLOT_TABLE_BYTES } from "../vfs/runtime-bridge.js";
+import { VFS_CELL_BYTES, VFS_LANE_BYTES, VFS_SLOT_TABLE_BYTES } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { createSlotTableCells } from "../vfs/transport/guest-client-encoding.js";
 import {
@@ -48,6 +48,9 @@ import {
 } from "../vfs/transport/lane-layout.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+
+/** An unproven stop leaves the process's lane, slot table and its own two cells as debt. */
+const UNPROVEN_CONTEXT_BYTES = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES + 2 * VFS_CELL_BYTES;
 
 const cleanups: (() => void | Promise<void>)[] = [];
 
@@ -817,7 +820,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     await fs.dispose();
     reservations.dispose();
     const afterDispose = reservations.snapshot();
-    expect(afterDispose.debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+    expect(afterDispose.debtBytes).toBe(UNPROVEN_CONTEXT_BYTES);
     expect(afterDispose.holders.filter((h) => h.label === "filesystem-root")).toMatchObject([
       { state: "awaiting-collection" },
       { state: "debt" },
@@ -837,7 +840,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(afterProof.holders.filter((h) => h.label === "filesystem-slot-table")).toMatchObject([
       { state: "debt" },
     ]);
-    expect(afterProof.debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+    expect(afterProof.debtBytes).toBe(UNPROVEN_CONTEXT_BYTES);
   });
 
   test("exposed staged successors, refused attaches, and post-disposal late proofs preserve exit-proof accounting", async () => {
@@ -886,7 +889,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       fs.releaseLanes(provenSucc.identity, true);
       expect(holderCount(reservations, "filesystem-root")).toBe(1);
       expect(holderCount(reservations, "filesystem-slot-table")).toBe(1);
-      expect(reservations.snapshot().debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+      expect(reservations.snapshot().debtBytes).toBe(UNPROVEN_CONTEXT_BYTES);
     }
 
     // 2. Embedder-kernel posted lane clears on late post-disposal positive proof without registering kernelRetirement reactions.
@@ -950,7 +953,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       fs.releaseLanes(id, false);
       await fs.dispose();
       reservations.dispose();
-      expect(reservations.snapshot().debtBytes).toBe(VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES);
+      expect(reservations.snapshot().debtBytes).toBe(UNPROVEN_CONTEXT_BYTES);
     }
   });
 });

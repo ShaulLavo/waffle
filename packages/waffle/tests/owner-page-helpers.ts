@@ -117,14 +117,13 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
   return Object.assign(filesystem, {
     connect(
       identity: VfsIdentity,
-      headroom?: unknown,
       operations?: unknown,
       park?: { readonly sab: SharedArrayBuffer; release(): void },
     ) {
       const staged = stagedParks.get(identity.laneId);
       const effective = park ?? staged;
       if (park && staged && park !== staged) releasePark(identity.laneId);
-      return origConnect(identity, headroom as never, operations as never, effective as never);
+      return origConnect(identity, operations as never, effective as never);
     },
     reap(identity: VfsIdentity) {
       releasePark(identity.laneId);

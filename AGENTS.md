@@ -53,6 +53,11 @@ primitives programs need.
   shared Wasm memory's maximum up front. Do not create growable backing ahead of the data it
   will hold, and count its full declared maximum against the iPhone reservation budget, never
   its `byteLength` or initial pages. See `docs/shared-memory.md`.
+- All shared memory the runtime creates is charged to the page ledger
+  (`packages/waffle/memory/reservations.ts`): fixed buffers in an installed realm come from
+  `allocateSharedControl(bytes)`, and cross-Worker or growable backing from the page's
+  `RuntimeReservations.buffer` attached to the Workers that map it. Never pack new state into an
+  existing buffer's layout to avoid allocating.
 - Every new or changed copied or adapted upstream implementation needs a classified
   overview row and section in `docs/bun-patches.md`, including upstream path and
   revision, local changes and reasons. Distinguish original adapters.

@@ -697,13 +697,12 @@ export class ProcessImages {
   }
   private connectWorkerFilesystem(
     filesystem: FilesystemIdentity,
-    arena: Headroom | null,
     binding: GuestOperationBinding | undefined,
     park: ParkKernelHold | undefined,
   ): FilesystemConnection {
-    if (!binding) return this.options.filesystem.connect(filesystem, arena, undefined, park);
+    if (!binding) return this.options.filesystem.connect(filesystem, undefined, park);
     const { buffer, slot, captureId } = binding;
-    return this.options.filesystem.connect(filesystem, arena, { buffer, slot, captureId }, park);
+    return this.options.filesystem.connect(filesystem, { buffer, slot, captureId }, park);
   }
   /** Includes pending/failed physical cleanup. Each result is a fresh, authority-free snapshot. */
   workerMemory(): readonly WorkerMemoryObservation[] {
@@ -904,9 +903,9 @@ export class ProcessImages {
         declaration,
         urls,
         reservations: this.options.reservations,
-        connect: (headroom) => this.options.filesystem.connect(filesystem, headroom),
+        connect: () => this.options.filesystem.connect(filesystem),
         connectSibling: this.options.filesystem.connectSibling
-          ? (headroom) => this.options.filesystem.connectSibling!(filesystem, headroom)
+          ? () => this.options.filesystem.connectSibling!(filesystem)
           : undefined,
         detachSibling: this.options.filesystem.detachSibling
           ? (sibling) => this.options.filesystem.detachSibling!(sibling)
@@ -1036,7 +1035,6 @@ export class ProcessImages {
         );
       connection = this.connectWorkerFilesystem(
         filesystem,
-        ticket.arena,
         operations,
         preAttachedVfs ? undefined : threadPark.vfsHold(),
       );

@@ -45,7 +45,12 @@ import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
-import { VFS_LANE_BYTES, VFS_SLOT_TABLE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
+import {
+  VFS_CELL_BYTES,
+  VFS_LANE_BYTES,
+  VFS_SLOT_TABLE_BYTES,
+  type VfsIdentity,
+} from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
@@ -169,9 +174,8 @@ async function fixture(
       return owner;
     },
     filesystem: {
-      connect: (identity, headroom, operations, park) =>
-        fs.connect(identity, headroom, operations, park),
-      connectSibling: (identity, headroom, park) => fs.connectSibling(identity, headroom, park),
+      connect: (identity, operations, park) => fs.connect(identity, operations, park),
+      connectSibling: (identity, park) => fs.connectSibling(identity, park),
       detachSibling: (sibling) => fs.detachSibling(sibling),
       revoke: (identity) => fs.revoke(identity),
       reap: (identity) => fs.reap(identity),
@@ -673,9 +677,9 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
-  // Exactly one more successor lane + slot table + 4-byte park word fits the budget.
+  // Exactly one more successor lane + slot table + its two cells + 4-byte park word fits.
   const available = reservations.snapshot().availableBytes!;
-  const successorBytes = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES + 4;
+  const successorBytes = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES + 2 * VFS_CELL_BYTES + 4;
   const filler = reservations.buffer("control", {
     kind: "fixed-buffer",
     length: bytes(available - successorBytes),
@@ -1420,8 +1424,10 @@ test("a root's lane, registry and grant handed to its embedder keep their charge
   );
   expect(Array.from(kept).toSorted()).toEqual([
     "control",
+    "filesystem-cell",
     "filesystem-root",
     "filesystem-slot-table",
+    "owner-states",
     "pipe-registry",
   ]);
 });

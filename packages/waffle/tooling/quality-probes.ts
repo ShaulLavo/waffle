@@ -1,4 +1,8 @@
-import { sharedReservationFindings, unaccountedSharedConstruction } from "./shared-reservations.js";
+import {
+  sharedReservationFindings,
+  unaccountedSharedConstruction,
+  unaccountedSharedMessage,
+} from "./shared-reservations.js";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
 import type { FileSystem } from "../core/filesystem.ts";
@@ -15,8 +19,7 @@ import {
 const root = join(import.meta.dir, "..");
 const repository = join(root, "../..");
 const sharedFindings = sharedReservationFindings(root);
-if (sharedFindings.length)
-  throw new Error(`Unaccounted shared constructors: ${sharedFindings.join(", ")}`);
+if (sharedFindings.length) throw new Error(unaccountedSharedMessage(sharedFindings));
 if (
   !unaccountedSharedConstruction(
     "browser/quality-seed.ts",

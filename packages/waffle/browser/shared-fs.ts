@@ -20,9 +20,9 @@ import {
   SiblingLaneMap,
 } from "../vfs/worker/park-registry.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
-import type { ChargedLane, ChargedLanes } from "./shared-fs-lanes.js";
+import { contextCharge, type ChargedLane, type ChargedLanes } from "./shared-fs-lanes.js";
 import { allocateSharedControl } from "../memory/control.js";
-import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
+import { bytes, type BufferCharge, type RuntimeReservations } from "../memory/reservations.js";
 import { REVOCATION_WORD, RevocationState } from "../core/shared-fs-cells.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { LastRefDrop } from "../vfs/kernel/ofd.js";
@@ -61,11 +61,13 @@ import {
   type ReadFileOptions,
   RuntimeStartupStage,
   type RuntimeStartupObserver,
-  type SlotTableAllocator,
+  type SharedBufferAllocator,
   type VfsConnection,
   type VfsDescriptor,
   type VfsIdentity,
+  type VfsIdentityBackings,
   type WriteFileOptions,
+  VFS_CELL_BYTES,
 } from "../vfs/runtime-bridge.js";
 import {
   type BytePath,
@@ -249,9 +251,10 @@ export class SharedFilesystem {
   onOwnershipLost?: () => void;
   onStateChange?: SharedFilesystemStateObserver;
 
-  private readonly allocator = createIdentityAllocator();
-  private readonly ownerStates = createOwnerStatesBuffer();
-  private readonly rootRevocation = allocateSharedControl(4);
+  /** The identity counter, owner-state table and runtime revocation, charged like the lanes. */
+  private readonly allocator: SharedArrayBuffer;
+  private readonly ownerStates: SharedArrayBuffer;
+  private readonly rootRevocation: SharedArrayBuffer;
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
   private readonly publicReady: Promise<void>;
@@ -384,6 +387,16 @@ export class SharedFilesystem {
     this.releaseAuthorityLane = reservations
       ? (sab) => reservations.release("control", sab)
       : undefined;
+    // Without a ledger, the realm's installed allocator, if any, charges them.
+    const ledger =
+      (label: "control" | "owner-states"): SharedBufferAllocator =>
+      (length) =>
+        reservations
+          ? reservations.buffer(label, { kind: "fixed-buffer", length: bytes(length) })
+          : allocateSharedControl(length);
+    this.allocator = createIdentityAllocator(ledger("control"));
+    this.ownerStates = createOwnerStatesBuffer(ledger("owner-states"));
+    this.rootRevocation = ledger("control")(VFS_CELL_BYTES);
     this.machineId = machineIdFor(options.machineId, storage);
     this.embedderKernel = embedderKernel;
     this.onStateChange = options.onStateChange;
@@ -599,31 +612,26 @@ export class SharedFilesystem {
     const identity = this.mintIdentity();
     this.reservations?.expose(identity.sab);
     this.reservations?.expose(identity.slotTable);
+    for (const cell of this.ownCells(identity)) this.reservations?.expose(cell);
     return identity;
   }
 
-  private mintBackings():
-    | {
-        readonly allocateLane: LaneAllocator;
-        readonly allocateSlotTable: SlotTableAllocator;
-        readonly releaseLaneOnRollback: (sab: SharedArrayBuffer) => void;
-      }
-    | undefined {
+  /** Every new identity backing comes from this runtime's ledger; a standalone facade has none. */
+  private mintBackings(): VfsIdentityBackings | undefined {
     const reservations = this.reservations;
     if (!reservations) return undefined;
-    let laneFromSpare = false;
+    let lane: { readonly sab: SharedArrayBuffer; readonly spare: boolean } | undefined;
     return {
       allocateLane: () => {
         const spare = this.spareLanes.pop();
-        if (spare) {
-          laneFromSpare = true;
-          return spare;
-        }
-        laneFromSpare = false;
-        return reservations.buffer("filesystem-root", {
-          kind: "fixed-buffer",
-          length: bytes(VFS_LANE_BYTES),
-        });
+        const sab =
+          spare ??
+          reservations.buffer("filesystem-root", {
+            kind: "fixed-buffer",
+            length: bytes(VFS_LANE_BYTES),
+          });
+        lane = { sab, spare: spare !== undefined };
+        return sab;
       },
       allocateSlotTable: () =>
         this.spareSlotTables.pop() ??
@@ -631,8 +639,14 @@ export class SharedFilesystem {
           kind: "fixed-buffer",
           length: bytes(VFS_SLOT_TABLE_BYTES),
         }),
-      releaseLaneOnRollback: (sab) => {
-        if (laneFromSpare && !this.disposed && this.spareLanes.length < SPARE_LANES) {
+      allocateCell: () =>
+        reservations.buffer("filesystem-cell", {
+          kind: "fixed-buffer",
+          length: bytes(VFS_CELL_BYTES),
+        }),
+      rollback: (sab) => {
+        if (sab !== lane?.sab) return reservations.release("filesystem-cell", sab);
+        if (lane.spare && !this.disposed && this.spareLanes.length < SPARE_LANES) {
           new Uint8Array(sab).fill(0);
           this.spareLanes.push(sab);
           return;
@@ -650,7 +664,7 @@ export class SharedFilesystem {
       rootRevocation: this.rootRevocation,
       ownerStates: this.ownerStates,
       caller: { uid: 1000, gid: 1000, umask: 0o022 },
-      ...backings,
+      ...(backings ? { backings } : {}),
       ...(this.machineId !== undefined ? { machineId: this.machineId } : {}),
     });
   }
@@ -666,9 +680,7 @@ export class SharedFilesystem {
   /** Record a ledger lane (and optional context slot table) under the process holding it. */
   private chargeLane(identity: VfsIdentity, chargeSlotTable = true): VfsIdentity {
     const charge = this.reservations?.charge("filesystem-root", identity.sab);
-    const slotTableCharge = chargeSlotTable
-      ? this.reservations?.charge("filesystem-slot-table", identity.slotTable)
-      : undefined;
+    const slotTableCharge = chargeSlotTable ? this.chargeContext(identity) : undefined;
     if (!charge && !slotTableCharge) return identity;
     const charged: ChargedLanes = this.chargedLanes.get(identity.pid) ?? { lanes: new Map() };
     this.pruneDetachedLanes(charged);
@@ -681,6 +693,22 @@ export class SharedFilesystem {
       slotTableCharge?.expose();
     }
     return identity;
+  }
+
+  /** The slot table with the identity's own cells; the runtime-wide revocation is not one. */
+  private chargeContext(identity: VfsIdentity): BufferCharge | undefined {
+    const reservations = this.reservations;
+    if (!reservations) return undefined;
+    const slotTable = reservations.charge("filesystem-slot-table", identity.slotTable);
+    if (!slotTable) return undefined;
+    const cells = this.ownCells(identity).flatMap(
+      (cell) => reservations.charge("filesystem-cell", cell) ?? [],
+    );
+    return contextCharge([slotTable].concat(cells));
+  }
+
+  private ownCells(identity: VfsIdentity): SharedArrayBuffer[] {
+    return [identity.sections].concat(identity.revocations.slice(1));
   }
 
   private laneCanRefund(pid: number): boolean {
@@ -854,7 +882,6 @@ export class SharedFilesystem {
    */
   connect(
     identity: VfsIdentity,
-    _headroom: Headroom | null = null,
     _operations?: OperationBinding,
     park?: ParkKernelHold,
   ): VfsConnection {
@@ -946,14 +973,7 @@ export class SharedFilesystem {
     const backings = this.mintBackings();
     let identity: VfsIdentity;
     try {
-      identity = this.chargeLane(
-        createProcessVfsIdentity(
-          source,
-          backings?.allocateLane,
-          backings?.allocateSlotTable,
-          backings?.releaseLaneOnRollback,
-        ),
-      );
+      identity = this.chargeLane(createProcessVfsIdentity(source, backings));
     } catch (error) {
       park?.release();
       throw error;
@@ -1042,14 +1062,7 @@ export class SharedFilesystem {
         throw new FilesystemError(11, "Filesystem is revoked or disposed");
       const backings = this.mintBackings();
       identity = this.chargeLane(
-        createSpawnedVfsIdentity(
-          template,
-          child.pid,
-          child.parentCaller,
-          backings?.allocateLane,
-          backings?.allocateSlotTable,
-          backings?.releaseLaneOnRollback,
-        ),
+        createSpawnedVfsIdentity(template, child.pid, child.parentCaller, backings),
       );
     } catch (error) {
       park?.release();
@@ -1183,7 +1196,9 @@ export class SharedFilesystem {
       this.releaseLanes(identity);
       return;
     }
-    // A spare belongs to the next identity that takes it; this pid had no other lane.
+    // A spare belongs to the next identity that takes it; this pid had no other lane. Its cells
+    // are never reused, and no image received them.
+    for (const cell of this.ownCells(identity)) this.reservations?.release("filesystem-cell", cell);
     const charged = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
     const lanePosted = Boolean(charged?.lanes.get(identity.laneId)?.pinned);
@@ -1209,18 +1224,13 @@ export class SharedFilesystem {
 
   connectObserved(
     identity: VfsIdentity,
-    headroom: Headroom | null = null,
     operations?: OperationBinding,
     park?: ParkKernelHold,
   ): VfsConnection {
-    return this.connect(identity, headroom, operations, park);
+    return this.connect(identity, operations, park);
   }
 
-  connectSibling(
-    identity: VfsIdentity,
-    _headroom: Headroom | null = null,
-    park?: ParkKernelHold,
-  ): VfsConnection {
+  connectSibling(identity: VfsIdentity, park?: ParkKernelHold): VfsConnection {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       park?.release();
       throw new FilesystemError(11, "Filesystem is revoked or disposed");

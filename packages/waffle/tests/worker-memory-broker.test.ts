@@ -10,6 +10,7 @@ import {
   declareSharedMemoryPlatform,
   bytes,
   pages,
+  type ProcessPlan,
   type RuntimeReservations,
 } from "../memory/reservations.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
@@ -164,7 +165,7 @@ async function fixture(
       return owner;
     },
     filesystem: spawnableFilesystem({
-      connect(identity, _headroom, _operations, park) {
+      connect(identity, _operations, park) {
         const connection = connectTestVfsIdentity(identity, "tmpfs", undefined, park?.sab);
         connections.push(connection);
         return connection.client;
@@ -539,7 +540,8 @@ test("bounded declarations run the real guest and keep its reservation until phy
   }
 });
 
-test("actual supervisor returns ENOMEM before allocating a child arena, group, or Worker", async () => {
+test("actual supervisor returns ENOMEM before allocating a child group or Worker", async () => {
+  // The adopted root's 64 MiB control quota fits; the child's does not.
   const platform = declareSharedMemoryPlatform({
     kind: "bounded",
     budgetBytes: bytes(96 * 1024 ** 2),
@@ -556,10 +558,47 @@ test("actual supervisor returns ENOMEM before allocating a child arena, group, o
     expect(
       f.errors.some((error) => error instanceof SharedMemoryAdmissionError && error.errno === 48),
     ).toBe(true);
-    expect(
-      reservations.snapshot().holders.filter((holder) => holder.label === "request-arena"),
-    ).toHaveLength(0);
   } finally {
+    await f.dispose();
+  }
+});
+
+test("a filesystem-connected launch under a tight bounded budget reserves no request headroom", async () => {
+  // The root's and the child's 64 MiB control quotas and the small guest fit; another 64 MiB of
+  // request-arena headroom on top, which nothing ever built, would not.
+  const budgetBytes = 160 * 1024 ** 2;
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(budgetBytes),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const page = new SharedMemoryLedger(platform).openRuntime(platform);
+  const admitted: ProcessPlan[] = [];
+  const headroom: string[][] = [];
+  const reservations: RuntimeReservations = {
+    ...page,
+    admit(plan) {
+      const ticket = page.admit(plan);
+      admitted.push(plan);
+      headroom.push(
+        page
+          .snapshot()
+          .holders.filter((holder) => holder.label === "headroom")
+          .map((holder) => holder.shape.kind),
+      );
+      return ticket;
+    },
+  };
+  const f = await fixture(false, Promise.resolve(), undefined, reservations);
+  try {
+    await until(() => f.workers.some((worker) => worker.request !== undefined));
+    expect(f.errors).toEqual([]);
+    // The adopted root's admission has no connection; the child's does.
+    expect(admitted.filter((plan) => plan.connection).map((plan) => plan.pid)).toEqual([f.pid]);
+    expect(headroom.flat()).toEqual([]);
+    expect(page.snapshot().reservedBytes + 64 * 1024 ** 2).toBeGreaterThan(budgetBytes);
+  } finally {
+    await f.broker.kill(f.pid, 9);
     await f.dispose();
   }
 });
@@ -597,7 +636,7 @@ async function groupAdapterFixture(maximumPages: number, variant = "issued") {
   return { f, reservations };
 }
 
-test("group adapter memory is refused before group, arena or Worker allocation", async () => {
+test("group adapter memory is refused before group or Worker allocation", async () => {
   const { f, reservations } = await groupAdapterFixture(65_536);
   try {
     expect(f.workers).toHaveLength(0);
@@ -607,7 +646,7 @@ test("group adapter memory is refused before group, arena or Worker allocation",
     });
     expect(f.broker.memoryGroups()).toHaveLength(0);
     expect(
-      reservations.snapshot().holders.filter((holder) => holder.label === "request-arena"),
+      reservations.snapshot().holders.filter((holder) => holder.label === "memory-group"),
     ).toHaveLength(0);
   } finally {
     await f.dispose();
@@ -635,7 +674,7 @@ test("a small group adapter memory is charged without charging the shared import
 });
 
 for (const variant of ["missing", "forged", "cloned", "adopted", "mismatched"]) {
-  test(`child ${variant} group plan is rejected before group, arena or Worker acquisition`, async () => {
+  test(`child ${variant} group plan is rejected before group or Worker acquisition`, async () => {
     const { f, reservations } = await groupAdapterFixture(8, variant);
     try {
       expect(await f.supervisor.waitForExit(f.root.pid, f.pid)).toMatchObject({
@@ -645,9 +684,7 @@ for (const variant of ["missing", "forged", "cloned", "adopted", "mismatched"]) 
       expect(f.workers).toHaveLength(0);
       expect(f.broker.memoryGroups()).toEqual([]);
       expect(
-        reservations
-          .snapshot()
-          .holders.filter((entry) => ["request-arena", "memory-group"].includes(entry.label)),
+        reservations.snapshot().holders.filter((entry) => entry.label === "memory-group"),
       ).toEqual([]);
     } finally {
       await f.dispose();
