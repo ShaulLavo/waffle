@@ -66,9 +66,9 @@ const NS_PER_SEC = 1_000_000_000n;
 const US_PER_SEC = 1_000_000n;
 const DISPOSITION_MASK = 3;
 /**
- * What a timer reads once its deadline has passed but the owner's host timeout has not yet
- * published its signal. Linux does the same (`itimer_get_remtime`, `common_timer_get`), so a
- * caller never sees an expired timer whose signal is not yet pending.
+ * What a timer reads once its deadline has passed but the owner has not yet processed the
+ * expiration. Linux does the same (`itimer_get_remtime`, `common_timer_get`): a deliverable signal
+ * is pending before the timer reads 0, while an ignored one is discarded.
  */
 const UNPUBLISHED_EXPIRY_NS = 1n;
 const EMPTY_TIMER_REPLY = new Uint8Array(0);

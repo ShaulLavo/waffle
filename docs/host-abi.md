@@ -1136,8 +1136,9 @@ stop cancel every active timer handle.
   (`interval_sec: i64`, `interval_usec: i64`, `value_sec: i64`, `value_usec: i64`). `ITIMER_VIRTUAL`
   (`1`) and `ITIMER_PROF` (`2`) return `-ENOTSUP`; other values return `-EINVAL`. `ITIMER_REAL`
   expiry delivers ordinary `SIGALRM`. Once the deadline passes, an armed timer reads 1 µs until
-  ProcessOwner has published its `SIGALRM`, as on Linux, so a caller never sees an expired timer
-  without the pending signal. In Phase 1 fork child mode, `itimer_get` and disarming
+  ProcessOwner processes the expiration, as on Linux. Processing makes a blocked or handled
+  `SIGALRM` pending before the timer reads 0; an ignored `SIGALRM` is discarded, so the timer then
+  reads 0 with nothing pending. In Phase 1 fork child mode, `itimer_get` and disarming
   `itimer_set` report zero without touching parent timers; arming returns `-ENOSYS`.
 - `runtime_proc.timer_create(clockid: i32, notify: i32, signo: i32, sival_lo: u32, sival_hi: u32, out_id_ptr: u32) -> i32`:
   creates a per-process POSIX timer (up to 64 active per logical process; `-EAGAIN` when full) on
@@ -1152,7 +1153,7 @@ stop cancel every active timer handle.
   4-byte pad, `value_sec: i64`, `value_nsec: i32`, 4-byte pad). Only `TIMER_ABSTIME` (`1`) is
   valid in `flags`. Relative arming uses ProcessOwner's clock; `TIMER_ABSTIME` on `CLOCK_MONOTONIC`
   aligns the guest Worker's monotonic origin against ProcessOwner. Past its deadline, a
-  `SIGEV_SIGNAL` timer reads 1 ns until ProcessOwner has published its notification, and a periodic
+  `SIGEV_SIGNAL` timer reads 1 ns until ProcessOwner processes the expiration, and a periodic
   `SIGEV_NONE` timer reads the time to its next period. Each timer queues at most one
   pending `SI_TIMER` notification; additional expirations before claim accumulate in the overrun
   counter (clamped to `DELAYTIMER_MAX`), while ignored or default-ignore dispositions reject
