@@ -188,6 +188,23 @@ The shared filesystem supports memory, IndexedDB and OPFS backends behind the sa
 protocol. The network helper receives an injected `fetch` implementation and sends framed responses
 through shared rings. Preview URL routing and service-worker scope remain consumer choices.
 
+### Buffer network module growth
+
+Idea. The `network.buffer.js` fallback is Binaryen's wasm2js translation of `network.wasm`. Its
+`memory.grow` allocates a new `ArrayBuffer` of the full new size and copies the old contents, so
+the old buffer becomes garbage on every growth. The allocator regression's 136 growths up to
+545 MiB allocate about 37 GB in total and peak at 3.8 GiB RSS in Bun, against 591 MiB for the
+Wasm form (`tests/network-growth-control.ts` now collects after each growth to bound the test).
+
+Candidate fix: post-process the generated module so it grows one resizable `ArrayBuffer` in place
+with `resize()` and rebuilds the heap views over the same buffer. Before starting, check:
+
+- A `docs/bun-patches.md` row and section for the post-processed Binaryen output.
+- Before/after peak RSS and growth time for both forms on the same trace.
+- `docs/shared-memory.md`: Safari on iOS reserves a resizable buffer's whole `maxByteLength` up
+  front, so the declared maximum (the 16384-page envelope, 1 GiB) counts against the iPhone
+  reservation budget, not its current length. If that is too much, keep copy growth.
+
 ## npm package contents
 
 Done. The exported `./testing/*` helpers and exactly the files they import now live in
