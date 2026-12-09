@@ -21,13 +21,15 @@ runs:
         # already has. So keep installed packages as they are (apt still upgrades one when a new
         # package depends on the newer build), install the missing packages from whichever indexes
         # loaded, and let Playwright's own check fail the step if anything it needs is absent.
-        no_upgrade=/etc/apt/apt.conf.d/90playwright-no-upgrade
-        echo 'APT::Get::Upgrade "false";' | sudo tee "$no_upgrade" > /dev/null
-        trap 'sudo rm -f "$no_upgrade"' EXIT
+        # Playwright's dry run simulates `apt-get install -s` and exits non-zero while packages are
+        # missing; APT_CONFIG gives that simulation the same no-upgrade rule as the real install.
+        probe_config=$(mktemp "$RUNNER_TEMP/playwright-apt.XXXXXX")
+        trap 'rm -f "$probe_config"' EXIT
+        echo 'APT::Get::Upgrade "false";' > "$probe_config"
         sudo apt-get update || echo "::warning::apt-get update left some indexes stale; installing from the ones it loaded"
-        # The dry run lists what `apt-get install -s` would install, one indented name per line.
-        mapfile -t missing < <(bunx playwright install-deps --dry-run "${browsers[@]}" | sed -n 's/^  \([^ ]\+\)$/\1/p')
+        # The dry run lists what the simulation would install, one indented name per line.
+        mapfile -t missing < <(APT_CONFIG="$probe_config" bunx playwright install-deps --dry-run "${browsers[@]}" | sed -n 's/^  \([^ ]\+\)$/\1/p')
         if ((${#missing[@]})); then
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-install-recommends "${missing[@]}"
         fi
-        bunx playwright install-deps --dry-run "${browsers[@]}"
+        APT_CONFIG="$probe_config" bunx playwright install-deps --dry-run "${browsers[@]}"

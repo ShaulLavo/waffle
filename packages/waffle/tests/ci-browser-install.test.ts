@@ -175,10 +175,21 @@ test("the Playwright browsers action keeps installed packages and gates on Playw
   expect(archive?.uses).toBe(archiveAction);
   const command = install?.run;
   if (typeof command !== "string") throw new Error("expected an install command");
-  expect(command).toContain('APT::Get::Upgrade "false"');
-  expect(command).toContain("trap 'sudo rm -f \"$no_upgrade\"' EXIT");
+  expect(command).not.toContain("/etc/apt");
+  expect(command).toContain('echo \'APT::Get::Upgrade "false";\' > "$probe_config"');
+  const lines = command.split("\n").map((line) => line.trim());
+  const installs = lines.filter(
+    (line) => line.startsWith("sudo") && line.includes("apt-get install"),
+  );
+  expect(installs).toHaveLength(1);
+  expect(installs[0]).toContain("apt-get install -y --no-upgrade --no-install-recommends");
+  const probes = lines.filter(
+    (line) => !line.startsWith("#") && line.includes("install-deps --dry-run"),
+  );
+  expect(probes).toHaveLength(2);
+  for (const probe of probes) expect(probe).toContain('APT_CONFIG="$probe_config" bunx playwright');
   expect(command.trimEnd().split("\n").at(-1)).toBe(
-    'bunx playwright install-deps --dry-run "${browsers[@]}"',
+    'APT_CONFIG="$probe_config" bunx playwright install-deps --dry-run "${browsers[@]}"',
   );
 });
 
