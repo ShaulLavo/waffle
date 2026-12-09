@@ -7,7 +7,7 @@ import {
 } from "../../proc/admission.js";
 import { isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
-import { ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
+import { ProcessExitKind, ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
 import {
   createRegistryExecAccessBroker,
   rejectExecAccess,
@@ -30,7 +30,7 @@ export function senderRevoked(
   result: ReturnType<typeof readOutcome>,
   filesystemRevoked: boolean,
 ): boolean {
-  return result?.kind === "signaled" || (!result && filesystemRevoked);
+  return result?.kind === ProcessExitKind.SIGNALED || (!result && filesystemRevoked);
 }
 
 export interface ChildExecAccessState {

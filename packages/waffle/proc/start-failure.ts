@@ -3,7 +3,7 @@ import { objectHasOwn, objectKeys, RangeErrorConstructor } from "./intrinsics.ts
 import { isGuestWasmThrow } from "../core/control/signal-restart.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { FilesystemError } from "../core/filesystem.js";
-import { ProcessError, type ProcessExit } from "./types.ts";
+import { ProcessExitKind, ProcessError, type ProcessExit } from "./types.ts";
 
 import { failures, type StartFailure } from "./start-errno.ts";
 import { startErrorMessage, errorInstance } from "./start-diagnostic.ts";
@@ -22,7 +22,9 @@ function failureByWasi(wasi: number | undefined): StartFailure | undefined {
 }
 
 /** Only explicit executable defects mean ENOEXEC, never arbitrary loader/host errors. */
-export function startFailure(error: unknown): Extract<ProcessExit, { kind: "start-failed" }> {
+export function startFailure(
+  error: unknown,
+): Extract<ProcessExit, { kind: typeof ProcessExitKind.START_FAILED }> {
   let name: unknown;
   try {
     name = (error as { code?: unknown } | null)?.code;
@@ -40,7 +42,12 @@ export function startFailure(error: unknown): Extract<ProcessExit, { kind: "star
   else if (failure === undefined && typeof name === "string" && objectHasOwn(failures, name))
     failure = name as StartFailure;
   failure ??= "EIO";
-  return { kind: "start-failed", code: failures[failure].code, error: failure, status: null };
+  return {
+    kind: ProcessExitKind.START_FAILED,
+    code: failures[failure].code,
+    error: failure,
+    status: null,
+  };
 }
 
 /** Reservation failures remain spawn syscall errors, not collectable child outcomes. */

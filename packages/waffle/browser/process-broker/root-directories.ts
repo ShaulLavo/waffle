@@ -20,6 +20,7 @@ import { createSignalState, type SignalTransport } from "../../proc/signals.js";
 import { TTY_TABLE_BYTES } from "../../proc/tty/table.js";
 import type { ProcessSupervisor, RootProcessOptions } from "../../proc/supervisor.js";
 import {
+  ProcessExitKind,
   checkedProcessCwd,
   snapshotLogicalProcessIdentity,
   ProcessErrno,
@@ -499,7 +500,7 @@ export class RootDirectories {
       this.host.descriptorCodec(transport),
     );
     const result = readOutcome(state.signals.outcome);
-    if (result?.kind === "signaled") supervisor.defaultSignal(state.pid, result.code);
+    if (result?.kind === ProcessExitKind.SIGNALED) supervisor.defaultSignal(state.pid, result.code);
     else if (result) supervisor.exit(state.pid, result.code);
   }
   /** Trusted external-root bootstrap field, never guest environment configuration. */
