@@ -1123,12 +1123,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         processesPrivate: () => !processesHandedOut,
         hostIdentity,
         filesystem: {
-          connect: (identity, headroom, operations, park) =>
+          connect: (identity, operations, park) =>
             operations
-              ? filesystem.connectObserved(identity, headroom, operations, park)
-              : filesystem.connect(identity, headroom, undefined, park),
-          connectSibling: (identity, headroom, park) =>
-            filesystem.connectSibling(identity, headroom, park),
+              ? filesystem.connectObserved(identity, operations, park)
+              : filesystem.connect(identity, undefined, park),
+          connectSibling: (identity, park) => filesystem.connectSibling(identity, park),
           detachSibling: (sibling) => filesystem.detachSibling(sibling),
           revoke: (identity) => filesystem.revoke(identity),
           reap: (identity) => filesystem.reapProcess(identity),

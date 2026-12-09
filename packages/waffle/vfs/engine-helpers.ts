@@ -29,6 +29,7 @@ import {
   type MountType,
   type OpenOptions,
   type RootSymlinkPolicy,
+  RootBinding,
 } from "./types.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -752,7 +753,7 @@ export async function retainAndVerifyRootDirectory<
     if (live.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory");
     }
-    if (params.binding !== "entry") return undefined;
+    if (params.binding !== RootBinding.ENTRY) return undefined;
     return await captureMountAncestorAnchors(params.mount, params.inode, params.caller);
   } catch (err) {
     if (inodeRetained) params.mount.driver.releaseOpen(params.inode);

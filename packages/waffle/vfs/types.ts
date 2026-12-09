@@ -179,6 +179,9 @@ export interface LockConflict {
   readonly length: bigint;
 }
 
+/** What a root capability binds to: the directory entry it was named by, or the inode itself. */
+export const RootBinding = objectFreeze({ ENTRY: "entry", INODE: "inode" } as const);
+
 export interface RootOptions {
   readonly binding?: "entry" | "inode";
   readonly absoluteSymlinks?: "in-root" | "reject";

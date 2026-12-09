@@ -6,7 +6,7 @@ import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { KernelProcessState, KernelProcessTable } from "../kernel/process-table.js";
 import { ACCESS_WRITE } from "../permissions.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
-import { PATH_MAX, type CallerContext, type InodeId, type MountId } from "../types.js";
+import { PATH_MAX, RootBinding, type CallerContext, type InodeId, type MountId } from "../types.js";
 import {
   EBADF as WASI_EBADF,
   EIO as WASI_EIO,
@@ -173,7 +173,7 @@ export class SocketScopeRegistry {
   }
 
   async openDirHandle(path: string): Promise<{ readonly handle: number; readonly ino: number }> {
-    const root = await this.engine.openRoot(encodeBytePath(path), { binding: "inode" });
+    const root = await this.engine.openRoot(encodeBytePath(path), { binding: RootBinding.INODE });
     const handle = this.nextDirHandleId++;
     this.dirHandles.set(handle, { root, mountId: root.mountId, ino: root.rootInode, refs: 1 });
     return { handle, ino: Number(root.rootInode) };

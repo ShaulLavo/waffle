@@ -8,13 +8,12 @@ import { HeldLifetimes } from "./held-lifetimes.js";
 import { MappedDirectories } from "./mapped-directories.js";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
-import { bindGraphicsLaunch } from "../display/launch-retention.js";
+import { rememberOriginalGraphicsGrant, retainGraphicsControls } from "./graphics-launch.js";
 import type { GraphicsGrant } from "../display/protocol.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import {
   bytes,
-  type Headroom,
-  type Ticket,
+  GroupPlan,
   type ProcessGuestPlan,
   type ProcessPlan,
 } from "../../memory/reservations.js";
@@ -121,22 +120,6 @@ const MAIN_THREAD = Object.freeze({ tid: MAIN_THREAD_ID });
 
 /** Caps how long cooperative exec waits for the outgoing Worker's exit proof. */
 const EXEC_EXIT_PROOF_WAIT_MS = RECHECK_MS;
-
-/** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
-const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
-
-/** Bind the graphics launch to the ticket's retained controls; a failure aborts the ticket. */
-function retainGraphicsControls(ticket: Ticket, graphics: GraphicsGrant): void {
-  try {
-    const retention = ticket.retainControlsForGraphics();
-    bindGraphicsLaunch(graphics, retention);
-    const original = originalGraphicsGrants.get(graphics);
-    if (original) bindGraphicsLaunch(original, retention);
-  } catch (error) {
-    ticket.abort();
-    throw error;
-  }
-}
 
 function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
   const memories = moduleMemoryDeclarations(options.request.module);
@@ -589,13 +572,12 @@ export class ProcessImages {
   }
   private connectWorkerFilesystem(
     filesystem: FilesystemIdentity,
-    arena: Headroom | null,
     binding: GuestOperationBinding | undefined,
     park: ParkKernelHold | undefined,
   ): FilesystemConnection {
-    if (!binding) return this.options.filesystem.connect(filesystem, arena, undefined, park);
+    if (!binding) return this.options.filesystem.connect(filesystem, undefined, park);
     const { buffer, slot, captureId } = binding;
-    return this.options.filesystem.connect(filesystem, arena, { buffer, slot, captureId }, park);
+    return this.options.filesystem.connect(filesystem, { buffer, slot, captureId }, park);
   }
   /** Includes pending/failed physical cleanup. Each result is a fresh, authority-free snapshot. */
   workerMemory(): readonly WorkerMemoryObservation[] {
@@ -627,7 +609,7 @@ export class ProcessImages {
     };
   }
   private workerGroupPlan(options: WorkerLaunchOptions): ProcessPlan["group"] {
-    if (options.memoryGroup !== "new") return options.memoryGroup ? "join" : "none";
+    if (options.memoryGroup !== "new") return options.memoryGroup ? GroupPlan.JOIN : GroupPlan.NONE;
     return {
       create: this.options.reservations.sizing.groupShape(this.options.memoryGroups?.maximumPages),
     };
@@ -676,7 +658,7 @@ export class ProcessImages {
       },
       retired: () => graphicsOwner.retired(),
     };
-    if (graphics && graphicsOwner) originalGraphicsGrants.set(graphics, graphicsOwner);
+    if (graphics && graphicsOwner) rememberOriginalGraphicsGrant(graphics, graphicsOwner);
     const owner = options.network;
     let released = false;
     const network = owner && {
@@ -796,9 +778,9 @@ export class ProcessImages {
         declaration,
         urls,
         reservations: this.options.reservations,
-        connect: (headroom) => this.options.filesystem.connect(filesystem, headroom),
+        connect: () => this.options.filesystem.connect(filesystem),
         connectSibling: this.options.filesystem.connectSibling
-          ? (headroom) => this.options.filesystem.connectSibling!(filesystem, headroom)
+          ? () => this.options.filesystem.connectSibling!(filesystem)
           : undefined,
         detachSibling: this.options.filesystem.detachSibling
           ? (sibling) => this.options.filesystem.detachSibling!(sibling)
@@ -925,7 +907,6 @@ export class ProcessImages {
       if (readOutcome(context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker construction");
       const attachments = this.mainImageAttachments(child, options, {
-        arena: ticket.arena,
         operations,
         preAttachedVfs,
       });
@@ -1014,7 +995,6 @@ export class ProcessImages {
     child: RuntimeChild,
     options: WorkerLaunchOptions,
     launch: {
-      readonly arena: Headroom | null;
       readonly operations: GuestOperationBinding | undefined;
       readonly preAttachedVfs: boolean;
     },
@@ -1036,7 +1016,6 @@ export class ProcessImages {
             connect: () => {
               const connection = this.connectWorkerFilesystem(
                 filesystem,
-                launch.arena,
                 launch.operations,
                 launch.preAttachedVfs ? undefined : park.vfsHold(),
               );

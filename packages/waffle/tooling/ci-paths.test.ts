@@ -766,9 +766,7 @@ for (const name of ["browser", "libc"]) {
       "site/package.json",
       "site/bun.lock",
       "tooling/ci-paths.test.ts",
-      "knip.jsonc",
-      ".oxlintrc.json",
-      ".standards.json",
+      "standards.json",
     ])
       expect(selected(name, path), path).toBe(false);
   });
@@ -1581,6 +1579,8 @@ test("leaf filters stay isolated from unrelated packages", () => {
   for (const name of ["programs", "coreutils", "findutils", "network", "browser", "libc"])
     expect(selected(name, "packages/gh/src/program.ts"), name).toBe(false);
   expect(selected("procps", "packages/procps/src/index.ts")).toBe(true);
+  // procps lint and formatting read the root standards.json.
+  expect(selected("procps", "standards.json")).toBe(true);
   for (const name of [
     "programs",
     "coreutils",

@@ -5,6 +5,9 @@ import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
+import { GroupPlan } from "../memory/reservations.js";
+import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js";
+import { FilesystemWait } from "../proc/abi/poll.js";
 import { GraphicsMessage } from "../browser/display/protocol.js";
 import { NetRequestType } from "../browser/net/protocol.js";
 import { GuestCommand } from "../thread/protocol.js";
@@ -49,6 +52,7 @@ import {
   DriverKind,
   LockStyle,
   MutationKind,
+  RootBinding,
   StorageBackend,
   WatchChangeKind,
 } from "../vfs/types.js";
@@ -80,6 +84,10 @@ const TABLES: Readonly<Record<string, object>> = {
   LockStyle,
   StorageBackend,
   TtyDeviceKind,
+  SharedMemoryRefusalKind,
+  GroupPlan,
+  FilesystemWait,
+  RootBinding,
   RingBindKind,
   AuthorityOpcode,
   DoorbellState,
