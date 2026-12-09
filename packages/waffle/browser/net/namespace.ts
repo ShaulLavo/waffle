@@ -6,7 +6,13 @@ import {
   TCP_INVALID,
   TCP_RESET,
 } from "./tcp-status.js";
-import { IpFamily, TcpReplyCell, TcpReplyDone } from "./net-constants.js";
+import {
+  BacklogOutcome,
+  IpFamily,
+  TcpReplyCell,
+  TcpReplyDone,
+  type BacklogWake,
+} from "./net-constants.js";
 import { AGAIN, ERROR, UNSUPPORTED, type PeerAddr } from "./protocol.js";
 import {
   loadBufferNetworkModule,
@@ -54,7 +60,7 @@ export interface SocketKey {
 /** FIFO waiter queue shared by `KernelSocketEndpoint` and `NetHelper` Unix listeners. */
 export class BacklogWaitQueue {
   private readonly waiters: Array<{
-    readonly wake: (outcome: "space" | "closed") => void;
+    readonly wake: (outcome: BacklogWake) => void;
     settled: boolean;
   }> = [];
 
@@ -62,7 +68,7 @@ export class BacklogWaitQueue {
     return this.waiters.length;
   }
 
-  wait(wake: (outcome: "space" | "closed") => void): () => void {
+  wait(wake: (outcome: BacklogWake) => void): () => void {
     const entry = { wake, settled: false };
     this.waiters.push(entry);
     return () => {
@@ -74,14 +80,14 @@ export class BacklogWaitQueue {
   }
 
   wake(count: number): void {
-    this.drain("space", count);
+    this.drain(BacklogOutcome.Space, count);
   }
 
   close(): void {
-    this.drain("closed", Number.POSITIVE_INFINITY);
+    this.drain(BacklogOutcome.Closed, Number.POSITIVE_INFINITY);
   }
 
-  private drain(outcome: "space" | "closed", limit: number): void {
+  private drain(outcome: BacklogWake, limit: number): void {
     let woken = 0;
     while (woken < limit && this.waiters.length > 0) {
       const entry = this.waiters.shift()!;
@@ -104,7 +110,7 @@ export interface PathListener {
   pending(): number;
   accept(socket: LoopbackSocket): void;
   /** Subscribe to backlog space or listener close notifications (returns unsubscribe callback). */
-  waitForBacklogSpace?(wake: (outcome: "space" | "closed") => void): () => void;
+  waitForBacklogSpace?(wake: (outcome: BacklogWake) => void): () => void;
 }
 /** Runtime-wide caps shared by pathname and abstract sockets. Unaccepted connections count as
  * pairs. */

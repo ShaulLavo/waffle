@@ -33,13 +33,19 @@ import {
   KernelSocketEndpoint,
   KernelSocketTable,
   SOCKET_RECEIVE_WINDOW,
-  type BacklogWaitOutcome,
   type ConnectAttempt,
   type ConnectResult,
   type KernelSocketAddr,
 } from "./endpoints.js";
 import type { NetConnect } from "./outbound.js";
-import { SocketState } from "./net-constants.js";
+import {
+  BacklogOutcome,
+  ConnectOutcome,
+  EndpointWake,
+  OpInterrupt,
+  SocketState,
+  type BacklogWait,
+} from "./net-constants.js";
 import {
   NET_DOMAIN_INET4,
   NET_DOMAIN_INET6,
@@ -829,7 +835,7 @@ export class KernelSocketRouter {
     const result = this.sockets.connectTcp(endpoint, addr, lane.connect, shouldAbort);
     if (result.kind === SocketState.Connected) return doneReply(0);
     if (result.kind === "error") return doneReply(result.errno);
-    if (result.kind !== "pending") return doneReply(EAGAIN);
+    if (result.kind !== ConnectOutcome.Pending) return doneReply(EAGAIN);
     if (nonBlock) return doneReply(EINPROGRESS);
     return this.waitConnectComplete(lane, control, endpoint, result.attempt);
   }
@@ -840,7 +846,7 @@ export class KernelSocketRouter {
     endpoint: KernelSocketEndpoint,
     attempt: ConnectAttempt,
   ): Promise<ReplySpec> {
-    while (attempt.outcome.kind === "pending") {
+    while (attempt.outcome.kind === ConnectOutcome.Pending) {
       if (endpoint.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) {
         endpoint.abortPendingConnect();
@@ -851,8 +857,8 @@ export class KernelSocketRouter {
         break;
       }
       const reason = await this.waitEndpointChange(lane, control, endpoint, 0);
-      if (attempt.outcome.kind !== "pending") break;
-      if (reason === "detached" || reason === "cancelled") {
+      if (attempt.outcome.kind !== ConnectOutcome.Pending) break;
+      if (reason === OpInterrupt.Detached || reason === OpInterrupt.Cancelled) {
         endpoint.abortPendingConnect();
         break;
       }
@@ -860,13 +866,13 @@ export class KernelSocketRouter {
     switch (attempt.outcome.kind) {
       case SocketState.Connected:
         return doneReply(0);
-      case "failed":
+      case ConnectOutcome.Failed:
         endpoint.takeSoError();
         return doneReply(attempt.outcome.errno);
-      case "retired":
+      case ConnectOutcome.Retired:
         return doneReply(EBADF);
-      case "cancelled":
-      case "pending":
+      case ConnectOutcome.Cancelled:
+      case ConnectOutcome.Pending:
         if (this.disposed || lane.detached) return doneReply(ECANCELED);
         return restartReply(true);
     }
@@ -926,10 +932,10 @@ export class KernelSocketRouter {
       if (res.kind !== "backlog-full") return doneReply(EAGAIN);
       if (nonBlock) return doneReply(EAGAIN);
       const waitOutcome = await this.waitBacklogSlot(lane, control, endpoint, res.listener);
-      if (waitOutcome === "ebadf") return doneReply(EBADF);
-      if (waitOutcome === "closed") return doneReply(ECONNREFUSED);
-      if (waitOutcome === "cancelled") return restartReply(true);
-      if (waitOutcome === "detached") return doneReply(ECANCELED);
+      if (waitOutcome === BacklogOutcome.Ebadf) return doneReply(EBADF);
+      if (waitOutcome === BacklogOutcome.Closed) return doneReply(ECONNREFUSED);
+      if (waitOutcome === OpInterrupt.Cancelled) return restartReply(true);
+      if (waitOutcome === OpInterrupt.Detached) return doneReply(ECANCELED);
     }
   }
 
@@ -938,13 +944,13 @@ export class KernelSocketRouter {
     control: ActiveOpControl,
     endpoint: KernelSocketEndpoint,
     listener: Extract<ConnectResult, { readonly kind: "backlog-full" }>["listener"],
-  ): Promise<BacklogWaitOutcome | "cancelled" | "detached"> {
-    if (endpoint.fdsClosed) return Promise.resolve("ebadf");
-    if (this.disposed || lane.detached) return Promise.resolve("detached");
-    if (isOpCancelled(lane, control)) return Promise.resolve("cancelled");
-    const deferred = Promise.withResolvers<BacklogWaitOutcome | "cancelled" | "detached">();
+  ): Promise<BacklogWait> {
+    if (endpoint.fdsClosed) return Promise.resolve(BacklogOutcome.Ebadf);
+    if (this.disposed || lane.detached) return Promise.resolve(OpInterrupt.Detached);
+    if (isOpCancelled(lane, control)) return Promise.resolve(OpInterrupt.Cancelled);
+    const deferred = Promise.withResolvers<BacklogWait>();
     let settled = false;
-    const finish = (outcome: BacklogWaitOutcome | "cancelled" | "detached") => {
+    const finish = (outcome: BacklogWait) => {
       if (settled) return;
       settled = true;
       control.onCancel = undefined;
@@ -953,10 +959,10 @@ export class KernelSocketRouter {
     };
     const unpark = endpoint.parkOnBacklogListener(listener, (outcome) => finish(outcome));
     control.onCancel = () => {
-      finish(lane.detached || this.disposed ? "detached" : "cancelled");
+      finish(lane.detached || this.disposed ? OpInterrupt.Detached : OpInterrupt.Cancelled);
     };
     if (isOpCancelled(lane, control)) {
-      finish(lane.detached || this.disposed ? "detached" : "cancelled");
+      finish(lane.detached || this.disposed ? OpInterrupt.Detached : OpInterrupt.Cancelled);
     }
     return deferred.promise;
   }
@@ -1189,7 +1195,7 @@ export class KernelSocketRouter {
       if (ep.state === SocketState.Connecting) {
         if (nonBlock) return doneReply(EAGAIN);
         const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
-        if (waitRes !== "changed") return waitRes;
+        if (waitRes !== EndpointWake.Changed) return waitRes;
         continue;
       }
       if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN);
@@ -1201,7 +1207,7 @@ export class KernelSocketRouter {
       if (res.kind === "error") return doneReply(res.errno);
       if (nonBlock) return doneReply(EAGAIN);
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
-      if (waitRes !== "changed") return waitRes;
+      if (waitRes !== EndpointWake.Changed) return waitRes;
     }
   }
 
@@ -1270,7 +1276,7 @@ export class KernelSocketRouter {
       if (isOpCancelled(lane, control)) return restartReply(timed);
       if (nonBlock) return doneReply(EAGAIN);
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
-      if (waitRes !== "changed") return waitRes;
+      if (waitRes !== EndpointWake.Changed) return waitRes;
     }
     if (ep.fdsClosed) return doneReply(EBADF);
     if (this.disposed || lane.detached) return doneReply(ECANCELED);
@@ -1440,7 +1446,7 @@ export class KernelSocketRouter {
       if (nonBlock) return doneReply(EAGAIN);
       tracker.record();
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
-      if (waitRes === "changed") continue;
+      if (waitRes === EndpointWake.Changed) continue;
       const closed = this.recvWaitClosedReply(lane, ep);
       if (closed) return closed;
       const eligible = tracker.eligible();
@@ -1520,7 +1526,7 @@ export class KernelSocketRouter {
     ep: KernelSocketEndpoint,
     timed: boolean,
     deadline: number,
-  ): Promise<"changed" | ReplySpec> {
+  ): Promise<typeof EndpointWake.Changed | ReplySpec> {
     if (isOpCancelled(lane, control)) return restartReply(timed);
     let remaining = 0;
     if (timed) {
@@ -1534,10 +1540,10 @@ export class KernelSocketRouter {
       remaining,
       timed ? deadline : 0,
     );
-    if (reason === "timeout") return doneReply(EAGAIN);
-    if (reason === "cancelled") return restartReply(timed);
-    if (reason === "detached") return doneReply(ECANCELED);
-    return "changed";
+    if (reason === EndpointWake.Timeout) return doneReply(EAGAIN);
+    if (reason === EndpointWake.Cancelled) return restartReply(timed);
+    if (reason === EndpointWake.Detached) return doneReply(ECANCELED);
+    return EndpointWake.Changed;
   }
 
   private waitEndpointChange(
@@ -1546,13 +1552,13 @@ export class KernelSocketRouter {
     ep: KernelSocketEndpoint,
     timeoutMs: number,
     deadline = 0,
-  ): Promise<"changed" | "timeout" | "cancelled" | "detached"> {
-    if (this.disposed || lane.detached) return Promise.resolve("detached");
-    if (isOpCancelled(lane, control)) return Promise.resolve("cancelled");
-    const deferred = Promise.withResolvers<"changed" | "timeout" | "cancelled" | "detached">();
+  ): Promise<EndpointWake> {
+    if (this.disposed || lane.detached) return Promise.resolve(OpInterrupt.Detached);
+    if (isOpCancelled(lane, control)) return Promise.resolve(OpInterrupt.Cancelled);
+    const deferred = Promise.withResolvers<EndpointWake>();
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (reason: "changed" | "timeout" | "cancelled" | "detached") => {
+    const finish = (reason: EndpointWake) => {
       if (settled) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
@@ -1561,15 +1567,16 @@ export class KernelSocketRouter {
       deferred.resolve(reason);
     };
     const unsub = ep.onStateChange(() => {
-      if (this.disposed || lane.detached) return finish("detached");
-      if (isOpCancelled(lane, control)) return finish("cancelled");
-      if (deadline > 0 && performance.now() >= deadline) return finish("timeout");
-      finish("changed");
+      if (this.disposed || lane.detached) return finish(OpInterrupt.Detached);
+      if (isOpCancelled(lane, control)) return finish(OpInterrupt.Cancelled);
+      if (deadline > 0 && performance.now() >= deadline) return finish(EndpointWake.Timeout);
+      finish(EndpointWake.Changed);
     });
-    control.onCancel = () => finish(lane.detached || this.disposed ? "detached" : "cancelled");
-    if (timeoutMs > 0) timer = setTimeout(() => finish("timeout"), timeoutMs);
+    control.onCancel = () =>
+      finish(lane.detached || this.disposed ? OpInterrupt.Detached : OpInterrupt.Cancelled);
+    if (timeoutMs > 0) timer = setTimeout(() => finish(EndpointWake.Timeout), timeoutMs);
     if (isOpCancelled(lane, control)) {
-      finish(lane.detached || this.disposed ? "detached" : "cancelled");
+      finish(lane.detached || this.disposed ? OpInterrupt.Detached : OpInterrupt.Cancelled);
     }
     return deferred.promise;
   }

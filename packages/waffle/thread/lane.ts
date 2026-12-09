@@ -32,6 +32,16 @@ import {
   type ThreadResult,
 } from "./protocol.ts";
 
+/** Lifecycle of one dispatcher serving a thread's lane. */
+const ServicePhase = { open: "open", retired: "retired" } as const;
+type ServicePhase = (typeof ServicePhase)[keyof typeof ServicePhase];
+/** The guest-side lane: at most one call in flight until closed. */
+const LanePhase = { idle: "idle", calling: "calling", closed: "closed" } as const;
+type LanePhase = (typeof LanePhase)[keyof typeof LanePhase];
+/** A wait owner draining its parked registration to idle, or failing. */
+const WaitPhase = { open: "open", draining: "draining", idle: "idle", failed: "failed" } as const;
+type WaitPhase = (typeof WaitPhase)[keyof typeof WaitPhase];
+
 const post = MessagePort.prototype.postMessage;
 const closePort = MessagePort.prototype.close;
 const listen = EventTarget.prototype.addEventListener;
@@ -107,12 +117,12 @@ export function createThreadLaneOwner(
   const words = cells(reply);
   const view = new DataViewConstructor(reply);
   let sequence = 0;
-  let phase: "open" | "retired" = "open";
+  let phase: ServicePhase = ServicePhase.open;
   let pending: Promise<void> | undefined;
 
   function retire(): Promise<void> {
-    if (phase === "retired") return pending ?? Promise.resolve();
-    phase = "retired";
+    if (phase === ServicePhase.retired) return pending ?? Promise.resolve();
+    phase = ServicePhase.retired;
     atomicsStore(words, LaneWord.Retired, LaneRetired.Retired);
     atomicsStore(words, LaneWord.Sequence, RETIRED_SEQUENCE);
     atomicsNotify(words, LaneWord.Sequence);
@@ -130,7 +140,7 @@ export function createThreadLaneOwner(
         { thread: options.thread, sequence: message.sequence },
         message.request,
       );
-      if (phase !== "open") return;
+      if (phase !== ServicePhase.open) return;
       if (options.terminal()) {
         void retire();
         return;
@@ -143,7 +153,7 @@ export function createThreadLaneOwner(
     }
   }
   function receive(event: MessageEvent<unknown>): void {
-    if (phase !== "open") return;
+    if (phase !== ServicePhase.open) return;
     if (options.terminal()) {
       void retire();
       return;
@@ -316,7 +326,7 @@ export class ThreadLane {
   private readonly words: Int32Array;
   private readonly view: DataView;
   private sequence = 0;
-  private phase: "idle" | "calling" | "closed" = "idle";
+  private phase: LanePhase = LanePhase.idle;
   constructor(
     private readonly lane: ThreadLaneTransfer,
     private readonly checkTerminal: () => void,
@@ -326,26 +336,29 @@ export class ThreadLane {
   }
   check(): void {
     this.checkTerminal();
-    if (this.phase === "closed" || atomicsLoad(this.words, LaneWord.Retired) !== LaneRetired.Live)
+    if (
+      this.phase === LanePhase.closed ||
+      atomicsLoad(this.words, LaneWord.Retired) !== LaneRetired.Live
+    )
       throw new Error("thread service lane is retired");
   }
   call(request: ThreadRequest): ThreadResult {
     this.check();
-    if (this.phase !== "idle" || this.sequence === MAX_SEQUENCE)
+    if (this.phase !== LanePhase.idle || this.sequence === MAX_SEQUENCE)
       throw new Error("thread lane is busy or exhausted");
     const sequence = ++this.sequence;
-    this.phase = "calling";
+    this.phase = LanePhase.calling;
     try {
       reflectApply(post, this.lane.port, [{ sequence, request } satisfies LaneMessage]);
       this.wait(sequence);
       return decodeResult(this.words, this.view);
     } finally {
-      if (this.phase === "calling") this.phase = "idle";
+      if (this.phase === LanePhase.calling) this.phase = LanePhase.idle;
     }
   }
   close(): void {
-    if (this.phase === "closed") return;
-    this.phase = "closed";
+    if (this.phase === LanePhase.closed) return;
+    this.phase = LanePhase.closed;
     reflectApply(closePort, this.lane.port, []);
   }
   private wait(sequence: number): void {
@@ -368,7 +381,7 @@ type OwnedWait =
 
 /** Bound to one private guest control route. Retention hooks belong to its aggregate lease. */
 export class ThreadWaitOwner {
-  private phase: "open" | "draining" | "idle" | "failed" = "open";
+  private phase: WaitPhase = WaitPhase.open;
   private generation = 0;
   private active: OwnedWait | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -392,7 +405,7 @@ export class ThreadWaitOwner {
       this.idle();
       return true;
     }
-    if (this.phase === "idle") return false;
+    if (this.phase === WaitPhase.idle) return false;
     if (value.kind === "wait-cleared") {
       if (!("generation" in value) || !waitGeneration(value.generation)) return false;
       this.clear(value.generation);
@@ -417,10 +430,10 @@ export class ThreadWaitOwner {
   }
 
   beginTerminal(): void {
-    if (this.phase === "idle" || !this.options.terminal()) return;
+    if (this.phase === WaitPhase.idle || !this.options.terminal()) return;
     this.wake();
-    if (this.phase !== "open") return;
-    this.phase = "draining";
+    if (this.phase !== WaitPhase.open) return;
+    this.phase = WaitPhase.draining;
     this.timer = scheduleInterval(() => this.wake(), 10);
     this.deadline = scheduleTimeout(() => {
       this.fail(new Error("guest wait did not reach host-idle before teardown deadline"));
@@ -429,13 +442,13 @@ export class ThreadWaitOwner {
 
   fail(cause: unknown): void {
     this.stopTimers();
-    if (this.phase === "idle" || this.phase === "failed") return;
-    this.phase = "failed";
+    if (this.phase === WaitPhase.idle || this.phase === WaitPhase.failed) return;
+    this.phase = WaitPhase.failed;
     this.options.failed(cause);
   }
 
   wake(): void {
-    if (this.phase === "idle" || !this.options.terminal()) return;
+    if (this.phase === WaitPhase.idle || !this.options.terminal()) return;
     const current = readWaitRegistration(this.options.waits);
     if (!current) return;
     const buffer = wasmMemoryBuffer(this.options.memory);
@@ -471,10 +484,10 @@ export class ThreadWaitOwner {
   }
 
   private idle(): void {
-    if (this.phase === "idle") return;
+    if (this.phase === WaitPhase.idle) return;
     this.stopTimers();
     this.releaseActive();
-    if (!this.active) this.phase = "idle";
+    if (!this.active) this.phase = WaitPhase.idle;
   }
 
   private releaseActive(): void {

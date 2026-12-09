@@ -59,7 +59,13 @@ import type { NetConnect } from "./outbound.js";
 import { OutboundSocket, type OutboundSink } from "./outbound-socket.js";
 import { AGAIN, type NetError, type PeerAddr } from "./protocol.js";
 import { abstractNameError } from "./unix-paths.js";
-import { IpFamily, SocketState } from "./net-constants.js";
+import {
+  BacklogOutcome,
+  ConnectOutcome,
+  IpFamily,
+  SocketState,
+  type BacklogWake,
+} from "./net-constants.js";
 
 function abstractInputError(name: string, pathBytes?: Uint8Array): number {
   if (!pathBytes) return abstractNameError(name);
@@ -124,18 +130,16 @@ export interface PendingAcceptEntry {
   claimedBy?: number;
 }
 
-export type BacklogWaitOutcome = "space" | "closed" | "ebadf";
-
 interface WaitingOnListener {
-  cancel(notifyOutcome: BacklogWaitOutcome | undefined): void;
+  cancel(notifyOutcome: BacklogOutcome | undefined): void;
 }
 
 type ConnectAttemptOutcome =
-  | { readonly kind: "pending" }
+  | { readonly kind: typeof ConnectOutcome.Pending }
   | { readonly kind: typeof SocketState.Connected }
-  | { readonly kind: "failed"; readonly errno: number }
-  | { readonly kind: "cancelled" }
-  | { readonly kind: "retired" };
+  | { readonly kind: typeof ConnectOutcome.Failed; readonly errno: number }
+  | { readonly kind: typeof ConnectOutcome.Cancelled }
+  | { readonly kind: typeof ConnectOutcome.Retired };
 
 export interface ConnectAttempt {
   outcome: ConnectAttemptOutcome;
@@ -143,7 +147,7 @@ export interface ConnectAttempt {
 
 export type ConnectResult =
   | { readonly kind: typeof SocketState.Connected }
-  | { readonly kind: "pending"; readonly attempt: ConnectAttempt }
+  | { readonly kind: typeof ConnectOutcome.Pending; readonly attempt: ConnectAttempt }
   | { readonly kind: "backlog-full"; readonly listener: PathListener }
   | { readonly kind: "error"; readonly errno: number };
 
@@ -635,7 +639,7 @@ export class KernelSocketEndpoint {
     readonly attempt: ConnectAttempt;
   } {
     const attemptGen = ++this.outboundAttemptGen;
-    const attempt: ConnectAttempt = { outcome: { kind: "pending" } };
+    const attempt: ConnectAttempt = { outcome: { kind: ConnectOutcome.Pending } };
     this.activeConnectAttempt = attempt;
     let pendingLocal: PeerAddr | undefined;
     let pendingPeer: PeerAddr | undefined;
@@ -663,7 +667,7 @@ export class KernelSocketEndpoint {
           this.peerAddr = peerAddrToKernel(this.domain, pendingPeer);
         }
         this.state = SocketState.Connected;
-        if (attempt.outcome.kind === "pending") {
+        if (attempt.outcome.kind === ConnectOutcome.Pending) {
           attempt.outcome = { kind: SocketState.Connected };
         }
         this.notifyChange();
@@ -693,8 +697,8 @@ export class KernelSocketEndpoint {
         if (this.state === SocketState.Connecting) {
           this.state = this.registration ? SocketState.Bound : SocketState.Unbound;
           this.transport = undefined;
-          if (attempt.outcome.kind === "pending") {
-            attempt.outcome = { kind: "failed", errno };
+          if (attempt.outcome.kind === ConnectOutcome.Pending) {
+            attempt.outcome = { kind: ConnectOutcome.Failed, errno };
           }
         } else {
           this.peerReset = true;
@@ -709,8 +713,8 @@ export class KernelSocketEndpoint {
   abortPendingConnect(): void {
     if (this.state !== SocketState.Connecting) return;
     this.outboundAttemptGen++;
-    if (this.activeConnectAttempt?.outcome.kind === "pending") {
-      this.activeConnectAttempt.outcome = { kind: "cancelled" };
+    if (this.activeConnectAttempt?.outcome.kind === ConnectOutcome.Pending) {
+      this.activeConnectAttempt.outcome = { kind: ConnectOutcome.Cancelled };
     }
     this.activeConnectAttempt = undefined;
     const active = this.transport;
@@ -800,7 +804,7 @@ export class KernelSocketEndpoint {
   }
 
   /** Subscribe to backlog space or listener close notifications on this listener endpoint. */
-  waitForBacklogSpace(wake: (outcome: "space" | "closed") => void): () => void {
+  waitForBacklogSpace(wake: (outcome: BacklogWake) => void): () => void {
     return this.backlogQueue.wait(wake);
   }
 
@@ -812,7 +816,7 @@ export class KernelSocketEndpoint {
   /** Park this connecting `AF_UNIX` endpoint on any `PathListener` (POSIX or `NetHelper`). */
   parkOnBacklogListener(
     listener: PathListener,
-    wake: (reason: BacklogWaitOutcome) => void,
+    wake: (reason: BacklogOutcome) => void,
   ): () => void {
     let settled = false;
     const unsubscribe = listener.waitForBacklogSpace?.((outcome) => {
@@ -822,7 +826,7 @@ export class KernelSocketEndpoint {
       wake(outcome);
     });
     const handle: WaitingOnListener = {
-      cancel: (notifyOutcome: BacklogWaitOutcome | undefined) => {
+      cancel: (notifyOutcome: BacklogOutcome | undefined) => {
         if (settled) return;
         settled = true;
         this.waitingOnListeners.delete(handle);
@@ -842,14 +846,14 @@ export class KernelSocketEndpoint {
   }
 
   cancelWaitingOnListener(notifyEbadf = false): void {
-    this.settleWaitingOnListeners(notifyEbadf ? "ebadf" : undefined);
+    this.settleWaitingOnListeners(notifyEbadf ? BacklogOutcome.Ebadf : undefined);
   }
 
   wakeWaitingOnListeners(): void {
-    this.settleWaitingOnListeners("space");
+    this.settleWaitingOnListeners(BacklogOutcome.Space);
   }
 
-  private settleWaitingOnListeners(notifyOutcome: BacklogWaitOutcome | undefined): void {
+  private settleWaitingOnListeners(notifyOutcome: BacklogOutcome | undefined): void {
     if (this.waitingOnListeners.size === 0) return;
     const waiters = Array.from(this.waitingOnListeners);
     this.waitingOnListeners.clear();
@@ -920,8 +924,8 @@ export class KernelSocketEndpoint {
     if (this.fdsClosed) return;
     this.fdsClosed = true;
     this.state = SocketState.Closed;
-    if (this.activeConnectAttempt?.outcome.kind === "pending") {
-      this.activeConnectAttempt.outcome = { kind: "retired" };
+    if (this.activeConnectAttempt?.outcome.kind === ConnectOutcome.Pending) {
+      this.activeConnectAttempt.outcome = { kind: ConnectOutcome.Retired };
     }
     this.activeConnectAttempt = undefined;
     this.cancelWaitingOnListener(true);
@@ -1237,7 +1241,7 @@ export class KernelSocketTable {
     endpoint.setTransport({ kind: "outbound", socket: outbound });
     endpoint.state = SocketState.Connecting;
     outbound.start(outboundConnect);
-    return { kind: "pending", attempt };
+    return { kind: ConnectOutcome.Pending, attempt };
   }
 
   /** Connect an `AF_UNIX` endpoint to a resolved pathname `SocketKey`. */

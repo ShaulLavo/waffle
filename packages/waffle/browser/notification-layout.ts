@@ -18,3 +18,9 @@ export const NotificationFence = {
 export const NotificationPark = {
   None: 0,
 } as const;
+
+/** What a notification wait returns once its scope is disposed, ahead of any platform result.
+ * Lives in this import-free module so the network helper can compare it without loading the
+ * scope. */
+export const NOTIFICATION_WAIT_CLOSED = "closed";
+export type NotificationWaitClosed = typeof NOTIFICATION_WAIT_CLOSED;
