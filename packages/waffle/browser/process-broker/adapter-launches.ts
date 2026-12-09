@@ -1,7 +1,13 @@
+import { ProcessAdmissionStage } from "../../proc/admission.js";
 import type { ProcessObservationSource } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { ExecutionKind } from "../../proc/registry.js";
-import type { CommandProcessContext, ProcessContext, ProcessHandle } from "../../proc/types.js";
+import {
+  FIRST_IMAGE_GENERATION,
+  type CommandProcessContext,
+  type ProcessContext,
+  type ProcessHandle,
+} from "../../proc/types.js";
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import { processStartRecord, startSnapshot, type ProcessStartState } from "../process-start.js";
 import { getOrCreateLaunchState, wrapExternalLaunchHandle } from "./broker-helpers.js";
@@ -34,7 +40,7 @@ interface AdapterLaunchHooks {
  * settles. Worker images record their own launches in ProcessImages.
  */
 export class AdapterLaunches {
-  readonly pending = new Map<number, PendingLaunch>();
+  private readonly pending = new Map<number, PendingLaunch>();
   private readonly active = new Set<number>();
   private readonly states = new WeakMap<object, RuntimeLaunch>();
   private readonly neverConstructed = new WeakMap<object, number>();
@@ -52,6 +58,11 @@ export class AdapterLaunches {
     },
     private readonly hooks: AdapterLaunchHooks,
   ) {}
+
+  /** Launches still acquiring or settling their handle, read in insertion order. */
+  get pendingLaunches(): ReadonlyMap<number, PendingLaunch> {
+    return this.pending;
+  }
 
   isActive(pid: number): boolean {
     return this.active.has(pid);
@@ -95,7 +106,7 @@ export class AdapterLaunches {
     if (this.hooks.suspended()) throw new Error("Process broker is disposed");
     const transport = transports.get(context.pid);
     const command = transport && commands.contains(transport);
-    admission.traceProcess(context, "launching");
+    admission.traceProcess(context, ProcessAdmissionStage.LAUNCHING);
     // The observer may have disposed the broker. Refuse before taking launch authority,
     // since disposal waits on every launch registered after its suspension.
     if (this.hooks.suspended()) throw new Error("Process broker is disposed");
@@ -111,7 +122,7 @@ export class AdapterLaunches {
         error !== null &&
         this.neverConstructed.get(error) === context.pid
       ) {
-        if (context.generation === 1) nativeReturned?.();
+        if (context.generation === FIRST_IMAGE_GENERATION) nativeReturned?.();
       } else if (controllerReturn && nativeReturned) controllerReturn.follow(nativeReturned);
       else {
         images.forgetStop(context.pid);
@@ -176,7 +187,7 @@ export class AdapterLaunches {
       membership.acquired(context.observation);
       // Worker acquisition already clears the previous image's stop. A late handle
       // must retain the stop started while its adapter acquisition was pending.
-      admission.traceProcess(context, "launched");
+      admission.traceProcess(context, ProcessAdmissionStage.LAUNCHED);
       if (images.has(context.pid) || !controllers.get(context.pid)) {
         const adapter = images.acceptAdapter(context.pid, context.generation, handle);
         launch.active = false;
@@ -217,13 +228,8 @@ export class AdapterLaunches {
           controllers.retireChild(context.pid);
         },
         onSettled: settled,
-        trackStopping: (stopping) => {
-          controllers.stopping.set(context.pid, {
-            pending: stopping,
-            controllerStop: false,
-          });
-        },
-        deleteStopping: () => controllers.stopping.delete(context.pid),
+        trackStopping: (stopping) => controllers.trackExternalStop(context.pid, stopping),
+        deleteStopping: () => controllers.clearStop(context.pid),
       });
     };
     if (!("then" in launched)) return track(launched);

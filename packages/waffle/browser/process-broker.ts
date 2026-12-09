@@ -8,7 +8,6 @@ import {
   collectDisposalStopTasks,
   collectPendingFences,
   completeBrokerRootExit,
-  deletePidFromMaps,
   disposeBrokerProcesses,
   finalizeStoppedBrokerProcess,
   findRuntimeProcessLifetime,
@@ -307,8 +306,8 @@ export class BrowserProcessBroker {
       ownerProvenClosed: () => this.owners.provenClosed,
       controllerNativeStopFor: (pid) => this.controllers.nativeStop(pid),
       rootStopped: (pid) => this.rootStopped(pid),
-      pendingLaunches: () => this.launches.pending.values(),
-      hasPendingLaunch: (pid) => this.launches.pending.has(pid),
+      pendingLaunches: () => this.launches.pendingLaunches.values(),
+      hasPendingLaunch: (pid) => this.launches.pendingLaunches.has(pid),
       groupAcquisition: (pid, key) => this.images.groupAcquisition(pid, key),
       groupIntent: (pid) => this.images.groupIntent(pid),
       acquiredProcess: (pid) => this.acquiredProcesses.get(pid),
@@ -382,6 +381,7 @@ export class BrowserProcessBroker {
         captureConsumerStop: (pid, stop, onReturned) =>
           this.captureConsumerStop(pid, stop, onReturned),
         launching: (pid) => this.launches.isActive(pid),
+        rootStopped: (pid) => this.rootStopped(pid),
         forgetLaunch: (pid) => this.launches.forget(pid),
         report: (error) => this.report(error),
       },
@@ -478,7 +478,7 @@ export class BrowserProcessBroker {
               const stopping = this.images.stopFor(event.pid);
               if (stopping) await stopping;
               else {
-                await this.launches.pending.get(event.pid)?.settled;
+                await this.launches.pendingLaunches.get(event.pid)?.settled;
                 if (!this.launches.isActive(event.pid)) await this.controllers.stop(event.pid);
               }
               this.observationOwners.get(event.pid)?.close();
@@ -785,7 +785,8 @@ export class BrowserProcessBroker {
     this.acquiredProcesses.set(pid, lifetime);
   }
   private releaseObservationOwner(pid: number): void {
-    deletePidFromMaps(pid, [this.observationOwners, this.nativeLaunchReturns]);
+    this.observationOwners.delete(pid);
+    this.nativeLaunchReturns.delete(pid);
     this.controllers.releaseObservation(pid);
   }
   private releaseAcquiredProcess(pid: number): void {
@@ -796,7 +797,7 @@ export class BrowserProcessBroker {
       Boolean(this.controllers.get(pid)) ||
       this.images.has(pid) ||
       this.launches.isActive(pid) ||
-      this.launches.pending.has(pid) ||
+      this.launches.pendingLaunches.has(pid) ||
       this.fences.has(pid);
     if (active) return;
     this.acquiredProcesses.delete(pid);
@@ -915,7 +916,7 @@ export class BrowserProcessBroker {
   }
   /** A successful external native return acknowledges only this root's controller consumer. */
   rootStopped(pid: number): void {
-    this.controllers.rootStopped(pid);
+    this.controllers.acknowledgeRootStop(pid);
   }
   rootControlAllocated(pid: number, buffer: SharedArrayBuffer): void {
     this.rootDirectories.rootControlAllocated(pid, buffer);
@@ -1040,7 +1041,7 @@ export class BrowserProcessBroker {
     });
   }
   private async retireProcess(pid: number, rejectedTransferFenced = false): Promise<void> {
-    await (this.images.launchPending(pid) ?? this.launches.pending.get(pid))?.acquired;
+    await (this.images.launchPending(pid) ?? this.launches.pendingLaunches.get(pid))?.acquired;
     this.observationOwners.get(pid)?.close();
     // A rejected transfer never entered a guest adapter. Its own fence is already
     // complete, and shutdown waits for that rejection before it opens the global stop gate.
@@ -1177,21 +1178,24 @@ export class BrowserProcessBroker {
       fenceAndSweep: () => this.owners.fenceAndSweep(),
       fenceReceipts: () => this.owners.receipts.fence(false),
       quiesce: () => this.quiesce(),
-      pendingLaunches: this.launches.pending,
+      pendingLaunches: this.launches.pendingLaunches,
       imageLaunches: () => this.images.launches(),
       retireFencedProcesses: () => this.supervisor?.retireFencedProcesses(),
-      collectStops: (physicalHandles, failedControllers) =>
-        collectDisposalStopTasks({
-          imageStops: this.images.stopAll(),
-          controllers: this.controllers.registered,
-          retainedRootStops: this.controllers.retainedRootStops,
-          controllerStops: this.controllers.stopping,
-          pendingLaunches: this.launches.pending,
+      collectStops: (physicalHandles, failedControllers) => {
+        const imageStops = this.images.stopAll();
+        const records = this.controllers.disposalRecords();
+        return collectDisposalStopTasks({
+          imageStops,
+          controllers: records.controllers,
+          retainedRootStops: records.retainedRootStops,
+          controllerStops: records.stopping,
+          pendingLaunches: this.launches.pendingLaunches,
           imageLaunches: this.images.launches(),
           physicalHandles,
           stopController: (pid, controller) =>
             this.controllers.stopForDisposal(pid, controller, failedControllers),
-        }),
+        });
+      },
       disposePipes: () => this.pipes.dispose(),
       imageStops: () => this.images.stops(),
       finalizeProcess: (pid) => this.finalizeProcess(pid),

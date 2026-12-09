@@ -191,9 +191,10 @@ test("an earlier directory stamp defers root cancellation and settlement retries
 async function rootFixture(
   controller: ProcessController = {},
   memory: RuntimeRootOptions["memory"] = [],
+  Broker: typeof BrowserProcessBroker = BrowserProcessBroker,
 ) {
   const identities = new ProcessIdentityAllocator();
-  const broker = new BrowserProcessBroker({
+  const broker = new Broker({
     reservations: testReservations(),
     identities,
     table: new ProcessTable(identities),
@@ -221,6 +222,35 @@ async function rootFixture(
     throw error;
   }
 }
+
+test("native controller disposal notifies a host broker's rootStopped override", async () => {
+  const events: string[] = [];
+  let stoppedPid: number | undefined;
+  class HostBroker extends BrowserProcessBroker {
+    override rootStopped(pid: number): void {
+      events.push("rootStopped");
+      stoppedPid = pid;
+      super.rootStopped(pid);
+    }
+  }
+  const f = await rootFixture(
+    {
+      stop() {
+        events.push("stop");
+      },
+    },
+    [],
+    HostBroker,
+  );
+  try {
+    await f.broker.rootExit(f.transport.pid, 0);
+    await f.broker.dispose();
+    expect(events).toEqual(["stop", "rootStopped", "rootStopped"]);
+    expect(stoppedPid).toBe(f.transport.pid);
+  } finally {
+    await f.broker.dispose();
+  }
+});
 
 test("a captured external root stop survives map retirement and is idempotent", async () => {
   const { broker, transport, observer } = await rootFixture();

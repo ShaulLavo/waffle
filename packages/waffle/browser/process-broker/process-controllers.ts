@@ -9,6 +9,7 @@ import {
   stopManagedController,
   takeControllerBindings,
 } from "./broker-helpers.js";
+import { FIRST_IMAGE_GENERATION } from "../../proc/types.js";
 import type { BrowserProcessBrokerOptions, ProcessController } from "./contracts.js";
 import type { GroupMembership } from "./group-membership.js";
 import type { ImageControllerBindings } from "./image-records.js";
@@ -35,6 +36,8 @@ interface ProcessControllerHooks {
     onReturned?: () => void,
   ) => NativeStopHandle;
   readonly launching: (pid: number) => boolean;
+  /** The broker's public notification, which a host-supplied broker may override. */
+  readonly rootStopped: (pid: number) => void;
   readonly forgetLaunch: (pid: number) => void;
   readonly report: (error: unknown) => void;
 }
@@ -45,9 +48,9 @@ interface ProcessControllerHooks {
  * owner keeps the controller, its captured stop and revocation, and its native consumer.
  */
 export class ProcessControllers {
-  readonly registered = new Map<number, ProcessController>();
-  readonly retainedRootStops = new Map<number, ProcessController>();
-  readonly stopping = new Map<number, ControllerStopping>();
+  private readonly registered = new Map<number, ProcessController>();
+  private readonly retainedRootStops = new Map<number, ProcessController>();
+  private readonly stopping = new Map<number, ControllerStopping>();
   private readonly revokedControllers = new Set<number>();
   private readonly quiescedControllers = new Set<number>();
   private readonly capturedControllerRevocations = new Map<number, () => void>();
@@ -85,7 +88,8 @@ export class ProcessControllers {
   captureStop(pid: number): void {
     const stop = this.capturedStop(pid);
     if (
-      (this.options.table.get(pid)?.image.generation ?? 1) > 1 &&
+      (this.options.table.get(pid)?.image.generation ?? FIRST_IMAGE_GENERATION) >
+        FIRST_IMAGE_GENERATION &&
       this.hooks.nativeLaunchReturned(pid)
     )
       return;
@@ -100,7 +104,7 @@ export class ProcessControllers {
       }
       this.retainedRootStops.delete(pid);
       returned.returned();
-      this.rootStopped(pid);
+      this.hooks.rootStopped(pid);
     });
     if (image) this.owners.images.bindControllerStop(pid, returned, captured);
     else {
@@ -111,7 +115,7 @@ export class ProcessControllers {
   }
 
   /** A successful external native return acknowledges only this root's controller consumer. */
-  rootStopped(pid: number): void {
+  acknowledgeRootStop(pid: number): void {
     const stop = this.nativeStop(pid);
     if (stop) {
       stop.acknowledgeReturn();
@@ -134,6 +138,28 @@ export class ProcessControllers {
 
   nativeReturn(pid: number): NativeReturnFollowers | undefined {
     return this.owners.images.controllerNativeReturn(pid) ?? this.controllerNativeReturns.get(pid);
+  }
+
+  /** The records disposal stops and retires, read in insertion order. */
+  disposalRecords(): {
+    readonly controllers: ReadonlyMap<number, ProcessController>;
+    readonly retainedRootStops: ReadonlyMap<number, ProcessController>;
+    readonly stopping: ReadonlyMap<number, ControllerStopping>;
+  } {
+    return {
+      controllers: this.registered,
+      retainedRootStops: this.retainedRootStops,
+      stopping: this.stopping,
+    };
+  }
+
+  /** An external launcher's physical handle is stopping; disposal joins it, not the controller. */
+  trackExternalStop(pid: number, stopping: Promise<void>): void {
+    this.stopping.set(pid, { pending: stopping, controllerStop: false });
+  }
+
+  clearStop(pid: number): void {
+    this.stopping.delete(pid);
   }
 
   pids(): IterableIterator<number> {
@@ -280,7 +306,7 @@ export class ProcessControllers {
       capturedStop,
       ownsConsumer,
       settleRoot: (group) => this.owners.membership.settleRoot(pid, group),
-      rootStopped: () => this.rootStopped(pid),
+      rootStopped: () => this.hooks.rootStopped(pid),
       allocationFailed: (error) => this.owners.rootDirectories.allocationFailed(pid, error),
     });
   }
