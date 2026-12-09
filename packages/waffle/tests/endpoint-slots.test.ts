@@ -4,6 +4,7 @@ import {
   DeviceEndpoint,
   describeResource,
   descriptorKernelFd,
+  realmCanBlock,
   type Stream,
 } from "../core/descriptors.js";
 import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../core/rights.js";
@@ -236,4 +237,14 @@ test("socket drop subscribers never see pipe, terminal or device slot drops", as
   } finally {
     await sharedFs.dispose();
   }
+});
+
+test("only a realm that can block in Atomics.wait may hold a kernel-attached descriptor table", () => {
+  // Bun's main thread blocks; a browser page's main thread throws, as this stub does.
+  expect(realmCanBlock()).toBe(true);
+  const pageWait = (): never => {
+    throw new TypeError("Atomics.wait cannot be called in this context");
+  };
+  expect(realmCanBlock(pageWait)).toBe(false);
+  expect(realmCanBlock()).toBe(true);
 });
