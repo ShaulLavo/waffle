@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { GpuService } from "../browser/gpu/service.js";
 import { GpuScheduler, type GpuConnection } from "../browser/gpu/scheduler.js";
-import { RecordRing } from "../browser/gpu/ring.js";
+import { RecordRing, RingResultKind } from "../browser/gpu/ring.js";
 import type { GraphicsOpen } from "../browser/display/protocol.js";
 import type { GpuServiceReply } from "../browser/display/service-protocol.js";
 import {
@@ -16,6 +16,7 @@ import {
 import { gpuObjectKinds } from "../browser/gpu/generated/tables.js";
 import type { ServiceAccess } from "../browser/display/service-readers.js";
 import { serviceAccess, serviceReaderOwner } from "./fixtures/gpu/service-access.js";
+import { ringSnapshot } from "./fixtures/gpu/ring-snapshot.js";
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
@@ -23,12 +24,27 @@ afterEach(async () => {
 });
 function write(open: GraphicsOpen, name: string, fields: unknown) {
   const writer = new RecordRing(open.commands, 8).tryAcquireWriter();
-  if (writer.kind !== "acquired") throw new Error("writer missing");
+  if (writer.kind !== RingResultKind.acquired)
+    throw new Error(`writer missing for ${name}: ${JSON.stringify(writer)}`);
   try {
     expect(writer.writer.tryWrite(command(name, fields)).kind).toBe("written");
   } finally {
     writer.writer.release();
   }
+}
+/** Consumes one completion record; a guest uses a requested handle only after its completion. */
+function completion(open: GraphicsOpen): () => boolean {
+  const replies = new RecordRing(open.replies, 16);
+  const reply = new Uint8Array(replies.capacity);
+  return () => replies.readInto(reply).kind === RingResultKind.record;
+}
+async function turnUntil(rig: ReturnType<typeof taskService>, done: () => boolean) {
+  for (let index = 0; index < 100; index++) {
+    if (done()) return;
+    await rig.turn();
+    await Bun.sleep(0);
+  }
+  throw new Error("GPU service did not reach the expected outcome");
 }
 function taskService(root: object, access: ServiceAccess = serviceAccess()) {
   const tasks: (() => void)[] = [];
@@ -79,14 +95,27 @@ function splitGpuSlices(): void {
   cleanups.push(() => clock.mockRestore());
 }
 
-const mapFillCases = [false, true].flatMap((cleanupFails) => [
-  { cleanupFails, slow: false },
-  { cleanupFails, slow: true },
-]);
-for (const { cleanupFails, slow } of mapFillCases)
-  test(`map-fill revoke joins the actual outer stack and separate ack task (${cleanupFails})${slow ? " on a slow runner" : ""}`, async () => {
+function expireFirstSlice(): void {
+  // The first slice accepts request_adapter, then its 4 ms budget expires before replay runs it.
+  // Later slices run consecutive steps, so the adapter request and the next command share one.
+  const real = performance.now.bind(performance);
+  let reads = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => (++reads < 3 ? 0 : 10 + real()));
+  cleanups.push(() => clock.mockRestore());
+}
+
+const sliceClocks = [
+  { title: "", install: () => {} },
+  { title: " on a slow runner", install: splitGpuSlices },
+  { title: " after a late first slice", install: expireFirstSlice },
+];
+const mapFillCases = [false, true].flatMap((cleanupFails) =>
+  sliceClocks.map((clock) => ({ cleanupFails, clock })),
+);
+for (const { cleanupFails, clock } of mapFillCases)
+  test(`map-fill revoke joins the actual outer stack and separate ack task (${cleanupFails})${clock.title}`, async () => {
     const mapped = deferred<void>();
-    if (slow) splitGpuSlices();
+    clock.install();
     const holder: { rig?: ReturnType<typeof taskService> } = {};
     const currentRig = () => {
       if (!holder.rig) throw new Error("service not created");
@@ -144,20 +173,24 @@ for (const { cleanupFails, slow } of mapFillCases)
       peer = open(2);
     currentRig().service.receive({ type: "open", grant: 1, open: original, surfaces: [] });
     currentRig().service.receive({ type: "open", grant: 2, open: peer, surfaces: [] });
+    // An expired 4 ms slice can split a request's replay and settlement across turns.
+    const completed = completion(original);
     write(original, "instance.request_adapter", {
       receiver: ROOT,
       result: handle(2),
       token: 1,
       options: null,
     });
-    await rig.turn();
+    await turnUntil(rig, completed);
+    expect(rig.connections[0]?.replay.handles.native(handle(2), "adapter")).toBeDefined();
     write(original, "adapter.request_device", {
       receiver: handle(2),
       result: handle(3),
       token: 2,
       descriptor: null,
     });
-    await rig.turn();
+    await turnUntil(rig, completed);
+    expect(rig.connections[0]?.replay.handles.native(handle(3), "device")).toBe(device);
     write(original, "device.create_buffer", {
       receiver: handle(3),
       result: handle(4),
@@ -177,11 +210,12 @@ for (const { cleanupFails, slow } of mapFillCases)
       options: null,
     });
     await rig.turn();
-    // Each connection's slice has a 4 ms budget, so a slow runner can reach map_async in a later
-    // turn. The cap only catches a hang.
-    for (let n = 0; n < 100 && !mapStarted; n++) await rig.turn();
+    // Each connection's slice has a 4 ms budget, so a slow runner can reach map_async, or the
+    // peer's first read, in a later turn. The cap only catches a hang.
+    const peerTail = () => ringSnapshot(peer.commands).tail;
+    for (let n = 0; n < 100 && !(mapStarted && peerTail() > 0); n++) await rig.turn();
     expect(mapStarted).toBe(true);
-    expect(Atomics.load(new Int32Array(peer.commands), 2)).toBeGreaterThan(0);
+    expect(peerTail()).toBeGreaterThan(0);
     mapped.resolve();
     await settle();
     expect(ranges).toBe(1);
@@ -258,14 +292,6 @@ function writeBytes(open: GraphicsOpen, bytes: Uint8Array): void {
 }
 async function turns(rig: ReturnType<typeof taskService>, count = 6): Promise<void> {
   for (let index = 0; index < count; index++) await rig.turn();
-}
-async function turnUntil(rig: ReturnType<typeof taskService>, done: () => boolean) {
-  for (let index = 0; index < 100; index++) {
-    if (done()) return;
-    await rig.turn();
-    await Bun.sleep(0);
-  }
-  throw new Error("GPU service did not reach the expected outcome");
 }
 function failures(error: unknown): unknown[] {
   return error instanceof AggregateError ? error.errors.flatMap(failures) : [error];
@@ -348,9 +374,7 @@ for (const mode of ["release", "retirement"] as const) {
         reader.access,
       );
       const original = open();
-      const replies = new RecordRing(original.replies, 16);
-      const reply = new Uint8Array(replies.capacity);
-      const completed = () => replies.readInto(reply).kind === "record";
+      const completed = completion(original);
       rig.service.receive({ type: "open", grant: 1, open: original, surfaces: [] });
       write(original, "instance.request_adapter", {
         receiver: ROOT,
