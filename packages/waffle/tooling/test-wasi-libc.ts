@@ -36,6 +36,9 @@ import { buildSignalFixtures } from "../tests/signal-libc-tooling.ts";
 import {
   buildRustSysrootFixtures,
   RUST_CWD_COMMAND_WASM,
+  rustSysrootFixtureFiles,
+  verifiedRustSysrootFixtures,
+  type RustSysrootOptions,
 } from "../scripts/build-rust-sysroot-fixtures.ts";
 import {
   buildForkFixtures,
@@ -145,6 +148,7 @@ export async function publishFixtureCacheStaged(options: {
   try {
     for (const name of options.files) {
       options.signal.throwIfAborted();
+      await mkdir(dirname(join(staging, name)), { recursive: true });
       await copyFn(join(options.sourceDir, name), join(staging, name));
     }
     // Yield once so a queued SIGTERM/SIGINT delivered during the last copy is observed before rename.
@@ -318,6 +322,30 @@ const preopenVariants = [
   ["stock", true],
 ] as const;
 
+/** The receipted Rust bundle's directory inside the fixture set, cached and verified whole. */
+const rustSysrootBundle = "rust-sysroot-fixtures";
+
+/** A development sysroot is linked by the Rust fixtures too, recorded as a local input. */
+function rustSysrootOptions(): RustSysrootOptions {
+  const devSysroot = process.env.WAFFLE_DEV_SYSROOT;
+  return devSysroot ? { local: { "wasm32-wasip1": resolve(devSysroot) } } : {};
+}
+
+/** Checks the whole Rust bundle and that the staged command is the bundle's own bytes. */
+function verifyRustSysrootBundle(directory: string): void {
+  const verified = verifiedRustSysrootFixtures(
+    join(directory, rustSysrootBundle),
+    rustSysrootOptions(),
+  );
+  const command = verified.get(RUST_CWD_COMMAND_WASM);
+  assert.ok(command, "the Rust sysroot bundle lacks the command-cwd proof");
+  assert.deepEqual(
+    new Uint8Array(readFileSync(join(directory, "command-cwd-rust.wasm"))),
+    command,
+    "command-cwd-rust.wasm differs from the receipted Rust bundle",
+  );
+}
+
 async function resolveSysroot(): Promise<string> {
   const devSysroot = process.env.WAFFLE_DEV_SYSROOT;
   if (devSysroot) {
@@ -412,9 +440,9 @@ async function buildFixtures(): Promise<void> {
       });
     },
     async () => {
-      // The pinned Rust producer links the same sysroot and startup object as the C twin.
-      const rust = join(root, "rust-sysroot-fixtures");
-      await buildRustSysrootFixtures(rust, controller.signal);
+      // The Rust producer links the same sysroot and startup object as the C twin.
+      const rust = join(root, rustSysrootBundle);
+      await buildRustSysrootFixtures(rust, { ...rustSysrootOptions(), signal: controller.signal });
       await copyFile(join(rust, RUST_CWD_COMMAND_WASM), join(root, "command-cwd-rust.wasm"));
       await runOwnedToolOp({
         kind: "optimize-command-cwd",
@@ -1384,6 +1412,7 @@ async function runSetupPhase(): Promise<void> {
   verifyWasiCommandStartupInventory(monorepoRoot);
   if (fixtures === root) await buildFixtures();
   else console.log(`Using cached wasi-libc fixtures: ${fixtures}`);
+  verifyRustSysrootBundle(fixtures);
   await runOwnedToolOp({
     kind: "verify-inventory",
     artifacts: [
@@ -1511,6 +1540,7 @@ async function runMain(): Promise<void> {
     "kill-only-cwd.wasm",
     sjljLegacyArtifact,
   ].concat(
+    rustSysrootFixtureFiles().map((name) => join(rustSysrootBundle, name)),
     forkCachedArtifacts,
     [`${s2bSignalFixture}-native`, "s3-sleep-waffle.wasm", "s3-sleep-stock.wasm"],
     (nativeComparedFixtures as readonly string[])

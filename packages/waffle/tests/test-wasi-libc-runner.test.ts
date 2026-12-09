@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -93,20 +93,23 @@ test("publishFixtureCacheStaged observes real SIGTERM during staged copies and l
   }
 });
 
-test("publishFixtureCacheStaged commits atomically on clean completion", async () => {
+test("publishFixtureCacheStaged commits atomically on clean completion, nested bundles included", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "waffle-libc-publish-ok-"));
   const cacheDir = join(scratch, "cache");
   try {
     writeFileSync(join(scratch, "fixture.wasm"), "payload");
+    mkdirSync(join(scratch, "bundle"));
+    writeFileSync(join(scratch, "bundle/receipt.json"), "{}");
     const controller = new AbortController();
     await publishFixtureCacheStaged({
       sourceDir: scratch,
       cacheDir,
-      files: ["fixture.wasm"],
+      files: ["fixture.wasm", "bundle/receipt.json"],
       signal: controller.signal,
       copyEntry: copyFile,
     });
     expect(existsSync(join(cacheDir, "fixture.wasm"))).toBe(true);
+    expect(existsSync(join(cacheDir, "bundle/receipt.json"))).toBe(true);
     expect(readdirSync(scratch).some((name) => name.includes(".staging."))).toBe(false);
   } finally {
     await rm(scratch, { recursive: true, force: true });

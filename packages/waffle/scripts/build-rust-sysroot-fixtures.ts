@@ -15,6 +15,8 @@ import type { WasiTarget } from "../../../tools/wasi-libc-install.ts";
 import {
   assertExactImports,
   digest,
+  localFixtureSysroot,
+  localSysrootIdentity,
   pinnedFixtureSysroot,
   pinnedSysrootIdentity,
   rootInventory,
@@ -35,9 +37,10 @@ const builderPath = "packages/waffle/scripts/build-rust-sysroot-fixtures.ts";
 const toolchain = "1.98.1";
 const remapPrefix = "/waffle-rust-sysroot-fixtures";
 const sysrootPlaceholder = "$SYSROOT";
-const RUST_SYSROOT_FIXTURE_RECEIPT = "rust-sysroot-fixtures.receipt.json";
+export const RUST_SYSROOT_RECEIPT_SCHEMA = 1 as const;
+export const RUST_SYSROOT_FIXTURE_RECEIPT = "rust-sysroot-fixtures.receipt.json";
 export const RUST_CWD_COMMAND_WASM = "command-cwd-rust.wasm";
-const RUST_THREADS_WASM = "threads-waffle.wasm";
+export const RUST_THREADS_WASM = "threads-waffle.wasm";
 
 type FixtureName = typeof RUST_CWD_COMMAND_WASM | typeof RUST_THREADS_WASM;
 
@@ -83,15 +86,12 @@ const cwdCommand: FixtureSpec = {
     "wasi_snapshot_preview1.args_get:function",
     "wasi_snapshot_preview1.environ_get:function",
     "wasi_snapshot_preview1.environ_sizes_get:function",
-    "wasi_snapshot_preview1.clock_time_get:function",
     "wasi_snapshot_preview1.fd_close:function",
     "wasi_snapshot_preview1.fd_fdstat_get:function",
-    "wasi_snapshot_preview1.fd_fdstat_set_flags:function",
     "wasi_snapshot_preview1.fd_filestat_get:function",
     "wasi_snapshot_preview1.fd_prestat_get:function",
     "wasi_snapshot_preview1.fd_prestat_dir_name:function",
     "wasi_snapshot_preview1.fd_read:function",
-    "wasi_snapshot_preview1.fd_seek:function",
     "wasi_snapshot_preview1.fd_write:function",
     "wasi_snapshot_preview1.path_open:function",
     "wasi_snapshot_preview1.path_rename:function",
@@ -141,8 +141,17 @@ const toolchainInputs = [
 
 type ArtifactContract = FixtureSpec & Readonly<{ sysroot: SysrootIdentity }>;
 
+/** Local development sysroots by target. A build given any links only those targets' fixtures. */
+type LocalSysroots = Readonly<Partial<Record<WasiTarget, string>>>;
+
+export type RustSysrootOptions = Readonly<{
+  local?: LocalSysroots;
+  /** The checkout whose sources and pin form the contract; tests point it at a copy. */
+  sourceRoot?: string;
+}>;
+
 type Receipt = Readonly<{
-  schema: 1;
+  schema: typeof RUST_SYSROOT_RECEIPT_SCHEMA;
   contract: Readonly<{
     toolchain: string;
     remap: string;
@@ -183,22 +192,58 @@ async function owned(command: readonly string[], signal: AbortSignal | undefined
   return child.stdout.trim();
 }
 
-function contract(): Receipt["contract"] {
+/** Every fixture for the pinned sysroots; only the locally supplied targets' fixtures otherwise. */
+function selectedFixtures(local: LocalSysroots | undefined): readonly FixtureSpec[] {
+  if (!local) return fixtures;
+  const selected = fixtures.filter((fixture) => local[fixture.target] !== undefined);
+  if (selected.length === 0) throw new Error("no Rust sysroot fixture targets a local sysroot");
+  return selected;
+}
+
+function sysrootIdentity(
+  fixture: FixtureSpec,
+  local: LocalSysroots | undefined,
+  sourceRoot: string,
+): SysrootIdentity {
+  const path = local?.[fixture.target];
+  if (path !== undefined) return localSysrootIdentity(fixture.target, path);
+  return pinnedSysrootIdentity(fixture.target, join(sourceRoot, "packages/waffle"));
+}
+
+/** What a receipt must match: sources, toolchain pins, flags, imports and each sysroot. */
+export function rustSysrootFixtureContract(options: RustSysrootOptions = {}): Receipt["contract"] {
+  const sourceRoot = options.sourceRoot ?? root;
   for (const name of toolchainInputs.filter((path) => path.endsWith("rust-toolchain.toml"))) {
-    const pin = record(Bun.TOML.parse(readFileSync(join(root, name), "utf8")), name);
+    const pin = record(Bun.TOML.parse(readFileSync(join(sourceRoot, name), "utf8")), name);
     if (record(pin.toolchain, name).channel !== toolchain)
       throw new Error(`${name} must pin ${toolchain}`);
   }
-  const paths = Array.from(fixtures, (fixture) => fixture.source).concat(toolchainInputs);
+  const selected = selectedFixtures(options.local);
+  const paths = Array.from(selected, (fixture) => fixture.source).concat(toolchainInputs);
+  const inputDigest = (path: string) => digest(readFileSync(join(sourceRoot, path)));
   return {
     toolchain,
     remap: `$WORKTREE=${remapPrefix}`,
-    inputs: Array.from(paths, (path) => ({ path, sha256: digest(readFileSync(join(root, path))) })),
-    artifacts: Array.from(fixtures, (fixture) => ({
+    inputs: Array.from(paths, (path) => ({ path, sha256: inputDigest(path) })),
+    artifacts: Array.from(selected, (fixture) => ({
       ...fixture,
-      sysroot: pinnedSysrootIdentity(fixture.target),
+      sysroot: sysrootIdentity(fixture, options.local, sourceRoot),
     })),
   };
+}
+
+/** The bundle's file names: each selected artifact and the receipt. */
+export function rustSysrootFixtureFiles(options: RustSysrootOptions = {}): string[] {
+  const artifacts: string[] = Array.from(
+    selectedFixtures(options.local),
+    (fixture) => fixture.path,
+  );
+  return artifacts.concat(RUST_SYSROOT_FIXTURE_RECEIPT);
+}
+
+/** Seals a receipt payload with the digest of its canonical JSON. */
+export function sealRustSysrootReceipt(payload: Omit<Receipt, "sha256">): Receipt {
+  return { ...payload, sha256: digest(json(payload)) };
 }
 
 function files(directory: string): string[] {
@@ -208,14 +253,17 @@ function files(directory: string): string[] {
   });
 }
 
-async function compilerInventory(signal: AbortSignal | undefined) {
+async function compilerInventory(
+  selected: readonly FixtureSpec[],
+  signal: AbortSignal | undefined,
+) {
   const rustc = await owned(["rustup", "which", "--toolchain", toolchain, "rustc"], signal);
   const version = await owned([rustc, "-Vv"], signal);
   if (!version.startsWith(`rustc ${toolchain} `)) throw new Error("unexpected rustc version");
   const sysroot = await owned([rustc, "--print", "sysroot"], signal);
   const host = version.match(/^host: (.+)$/m)?.[1];
   if (!host) throw new Error("rustc did not identify its host");
-  const targets = Array.from(new Set(Array.from(fixtures, (fixture) => fixture.target)));
+  const targets = Array.from(new Set(Array.from(selected, (fixture) => fixture.target)));
   const libdirs = await Promise.all(
     targets.map((target) => owned([rustc, "--print", "target-libdir", "--target", target], signal)),
   );
@@ -283,20 +331,40 @@ async function link(
   return rootInventory(sysroot.path, sysrootLinkInputs(linkArguments(printed), sysroot.path));
 }
 
-async function build(directory: string, signal: AbortSignal | undefined): Promise<Receipt> {
-  const configuration = contract();
-  const { rustc, compiler } = await compilerInventory(signal);
+async function fixtureSysroot(
+  fixture: FixtureSpec,
+  local: LocalSysroots | undefined,
+  signal: AbortSignal | undefined,
+): Promise<FixtureSysroot> {
+  const path = local?.[fixture.target];
+  if (path !== undefined) return localFixtureSysroot(fixture.target, path);
+  return pinnedFixtureSysroot(fixture.target, signal);
+}
+
+async function build(
+  directory: string,
+  options: RustSysrootOptions,
+  signal: AbortSignal | undefined,
+): Promise<Receipt> {
+  const configuration = rustSysrootFixtureContract(options);
+  const selected = selectedFixtures(options.local);
+  const { rustc, compiler } = await compilerInventory(selected, signal);
   const sysroots: Partial<Record<WasiTarget, readonly FileDigest[]>> = {};
   const artifacts: Receipt["artifacts"][number][] = [];
-  for (const fixture of fixtures) {
-    const sysroot = await pinnedFixtureSysroot(fixture.target, signal);
+  for (const fixture of selected) {
+    const sysroot = await fixtureSysroot(fixture, options.local, signal);
     const output = join(directory, fixture.path);
     sysroots[fixture.target] = await link(rustc, fixture, sysroot, output, signal);
     const wasm = readFileSync(output);
     artifacts.push({ path: fixture.path, size: wasm.length, sha256: digest(wasm) });
   }
-  const payload = { schema: 1 as const, contract: configuration, compiler, sysroots, artifacts };
-  const receipt: Receipt = { ...payload, sha256: digest(json(payload)) };
+  const receipt = sealRustSysrootReceipt({
+    schema: RUST_SYSROOT_RECEIPT_SCHEMA,
+    contract: configuration,
+    compiler,
+    sysroots,
+    artifacts,
+  });
   writeFileSync(join(directory, RUST_SYSROOT_FIXTURE_RECEIPT), json(receipt));
   return receipt;
 }
@@ -337,14 +405,14 @@ async function staged<T>(
   }
 }
 
-/** Builds both fixtures and their receipt into a new directory outside Git. */
+/** Builds the fixtures and their receipt into a new directory outside Git. */
 export async function buildRustSysrootFixtures(
   directory: string,
-  signal?: AbortSignal,
+  options: RustSysrootOptions & Readonly<{ signal?: AbortSignal }> = {},
 ): Promise<Receipt> {
-  const output = await newExternalOutput(directory, signal);
+  const output = await newExternalOutput(directory, options.signal);
   const built = await staged(output, ".rust-sysroot-fixtures-", (scratch) =>
-    build(scratch, signal),
+    build(scratch, options, options.signal),
   );
   renameSync(built.directory, output);
   return built.value;
@@ -356,34 +424,53 @@ function readReceipt(directory: string): Receipt {
     "Rust sysroot fixture receipt",
   );
   const { sha256, ...payload } = value;
-  if (value.schema !== 1 || typeof sha256 !== "string" || sha256 !== digest(json(payload)))
+  if (
+    value.schema !== RUST_SYSROOT_RECEIPT_SCHEMA ||
+    typeof sha256 !== "string" ||
+    sha256 !== digest(json(payload))
+  )
     throw new Error("Rust sysroot fixture receipt digest does not match");
   return value as Receipt;
 }
 
-/** The verified bytes of one fixture: receipt, inputs, digest and exact imports all match. */
-function verifiedRustSysrootFixture(directory: string, name: FixtureName): Uint8Array<ArrayBuffer> {
+/**
+ * The verified bytes of every fixture in a bundle: the receipt is sealed, its contract matches
+ * the current sources, pins and sysroots, it lists exactly the selected artifacts, and each
+ * artifact's digest and exact imports match.
+ */
+export function verifiedRustSysrootFixtures(
+  directory: string,
+  options: RustSysrootOptions = {},
+): Map<FixtureName, Uint8Array<ArrayBuffer>> {
   if (!isAbsolute(directory) || !statSync(directory).isDirectory())
     throw new Error("the Rust fixture directory must name an existing artifact directory");
   const receipt = readReceipt(directory);
-  if (json(receipt.contract) !== json(contract()))
+  if (json(receipt.contract) !== json(rustSysrootFixtureContract(options)))
     throw new Error("Rust sysroot fixture inputs changed; rebuild explicitly");
-  const fixture = fixtures.find((entry) => entry.path === name);
-  const artifact = receipt.artifacts.find((entry) => entry.path === name);
-  if (!fixture || !artifact) throw new Error(`unknown Rust sysroot fixture: ${name}`);
-  const wasm = new Uint8Array(readFileSync(join(directory, name)));
-  if (artifact.size !== wasm.length || artifact.sha256 !== digest(wasm))
-    throw new Error(`Rust sysroot fixture ${name} changed or is missing`);
-  assertExactImports(name, wasm, fixture.imports);
-  return wasm;
+  const selected = selectedFixtures(options.local);
+  const listed = Array.from(receipt.artifacts, (artifact) => artifact.path);
+  if (json(listed) !== json(Array.from(selected, (fixture) => fixture.path)))
+    throw new Error("Rust sysroot fixture receipt lists the wrong artifacts");
+  const verified = new Map<FixtureName, Uint8Array<ArrayBuffer>>();
+  for (const [index, fixture] of selected.entries()) {
+    const artifact = receipt.artifacts[index]!;
+    const path = join(directory, fixture.path);
+    if (!existsSync(path)) throw new Error(`Rust sysroot fixture ${fixture.path} is missing`);
+    const wasm = new Uint8Array(readFileSync(path));
+    if (artifact.size !== wasm.length || artifact.sha256 !== digest(wasm))
+      throw new Error(`Rust sysroot fixture ${fixture.path} changed`);
+    assertExactImports(fixture.path, wasm, fixture.imports);
+    verified.set(fixture.path, wasm);
+  }
+  return verified;
 }
 
 /** Rebuilds beside the artifact and requires a byte-identical receipt: toolchain, sysroots, bytes. */
 async function verifyRustSysrootToolchain(directory: string, signal?: AbortSignal): Promise<void> {
-  for (const fixture of fixtures) verifiedRustSysrootFixture(directory, fixture.path);
+  verifiedRustSysrootFixtures(directory);
   const expected = readFileSync(join(directory, RUST_SYSROOT_FIXTURE_RECEIPT), "utf8");
   const rebuilt = await staged(resolve(directory), ".rust-sysroot-verify-", (scratch) =>
-    build(scratch, signal),
+    build(scratch, {}, signal),
   );
   const actual = readFileSync(join(rebuilt.directory, RUST_SYSROOT_FIXTURE_RECEIPT), "utf8");
   rmSync(rebuilt.directory, { recursive: true, force: true });
@@ -397,10 +484,8 @@ if (import.meta.main) {
   if (!directory || extra !== undefined) throw new Error(usage);
   if (flag === undefined) console.log(json(await buildRustSysrootFixtures(directory)));
   else if (flag === "--verify") {
-    const sizes = Array.from(fixtures, (fixture) => ({
-      path: fixture.path,
-      size: verifiedRustSysrootFixture(directory, fixture.path).length,
-    }));
+    const verified = verifiedRustSysrootFixtures(directory);
+    const sizes = Array.from(verified, ([path, wasm]) => ({ path, size: wasm.length }));
     console.log(json({ verified: true, artifacts: sizes }));
   } else if (flag === "--verify-toolchain") {
     await verifyRustSysrootToolchain(directory);

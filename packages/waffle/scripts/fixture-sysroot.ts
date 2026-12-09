@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { wasiBuildConfiguration, wasiSysrootCommand } from "../../../tools/program-build-tools.ts";
-import { readWasiLibcPin, type WasiTarget } from "../../../tools/wasi-libc-install.ts";
+import {
+  hasSysrootOutputs,
+  readWasiLibcPin,
+  type WasiTarget,
+} from "../../../tools/wasi-libc-install.ts";
 import { startOwned } from "./owned-command.ts";
 
 const root = resolve(import.meta.dir, "../../..");
@@ -10,8 +14,12 @@ const packageRoot = resolve(import.meta.dir, "..");
 
 export type FileDigest = Readonly<{ path: string; sha256: string }>;
 
+/** Where a fixture's sysroot came from: the pinned release asset or a local development tree. */
+export const SYSROOT_SOURCE = { release: "release", local: "local" } as const;
+
 /** The release asset a fixture links, as the pin names it. */
-export type SysrootIdentity = Readonly<{
+export type ReleaseSysrootIdentity = Readonly<{
+  source: typeof SYSROOT_SOURCE.release;
   repository: string;
   tag: string;
   commit: string;
@@ -20,15 +28,40 @@ export type SysrootIdentity = Readonly<{
   sha256: string;
 }>;
 
+/** A local development sysroot: never cached or published, recorded by its resolved path. */
+export type LocalSysrootIdentity = Readonly<{
+  source: typeof SYSROOT_SOURCE.local;
+  target: WasiTarget;
+  path: string;
+}>;
+
+export type SysrootIdentity = ReleaseSysrootIdentity | LocalSysrootIdentity;
+
 export type FixtureSysroot = Readonly<{ path: string; identity: SysrootIdentity }>;
 
 export const digest = (bytes: Uint8Array | string): string =>
   createHash("sha256").update(bytes).digest("hex");
 
-export function pinnedSysrootIdentity(target: WasiTarget): SysrootIdentity {
-  const pin = readWasiLibcPin(packageRoot);
+export function pinnedSysrootIdentity(
+  target: WasiTarget,
+  waffleRoot: string = packageRoot,
+): ReleaseSysrootIdentity {
+  const pin = readWasiLibcPin(waffleRoot);
   const { asset, sha256 } = pin.sysroots[target];
-  return { repository: pin.repository, tag: pin.tag, commit: pin.commit, target, asset, sha256 };
+  const { repository, tag, commit } = pin;
+  return { source: SYSROOT_SOURCE.release, repository, tag, commit, target, asset, sha256 };
+}
+
+export function localSysrootIdentity(target: WasiTarget, path: string): LocalSysrootIdentity {
+  return { source: SYSROOT_SOURCE.local, target, path: realpathSync(path) };
+}
+
+/** A local development sysroot for `target`, checked against the target's required outputs. */
+export function localFixtureSysroot(target: WasiTarget, path: string): FixtureSysroot {
+  const identity = localSysrootIdentity(target, path);
+  if (!hasSysrootOutputs(identity.path, target))
+    throw new Error(`local sysroot ${path} is missing required ${target} outputs`);
+  return { path: identity.path, identity };
 }
 
 /**
