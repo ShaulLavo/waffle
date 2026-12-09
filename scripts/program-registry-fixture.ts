@@ -1,12 +1,14 @@
 /**
  * Live delivery fixture for a published registry release (registry-hosting-ops section 5).
  *
- * Reads the public custom domain the way a browser consumer does: CORS-mode GETs with an
- * `Origin`, cold then warm, checking status, exact bytes and digests, media type, immutable
- * caching, one public CORS/CORP header set, no transparent archive decoding, readable 404s and
- * 304s that are never stored, and cache bypass outside the release prefix. `--probe-publish`
- * also proves a missing key becomes readable right after publication (needs R2 credentials).
- * `--browser ENGINE` fetches the catalog from a cross-origin-isolated page in Playwright.
+ * Reads the public custom domain the way a browser consumer does, with an `Origin`. Every
+ * immutable object is read cold, warm (until an edge HIT) and with HEAD, and each read must have
+ * the exact status, bytes, media type, immutable policy and one CORS/CORP header set. Archives
+ * must arrive without a Content-Encoding; JSON and text may be compressed on the wire and are
+ * hashed after decoding. 304s and 404s carry the public headers, 404s are never stored, and
+ * paths outside the release prefix bypass the cache. `--probe-publish` proves a key that was a
+ * 404 becomes readable right after publication and that a second, different upload is refused.
+ * `--consumer ENGINE` runs the installed-closure qualification in a cross-origin-isolated page.
  *
  * Prints a JSON report of every observation. Exits non-zero on the first failed requirement.
  */
@@ -14,8 +16,13 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 
-import { formatSourceSums } from "../tools/program-source-archive.ts";
-import type { ReleaseManifest } from "./program-release.ts";
+import { releaseSums, type ReleaseManifest } from "./program-release.ts";
+import {
+  browserEngines,
+  qualifyConsumer,
+  type BrowserEngine,
+} from "./program-registry-consumer.ts";
+import { CloudflareApi, zoneId } from "./program-registry-hosting.ts";
 import {
   errorCacheControl,
   immutableCacheControl,
@@ -41,12 +48,15 @@ const cacheableBytes = 512 * 1024 * 1024;
 
 export const cacheStatus = { hit: "HIT" } as const;
 const httpStatus = { ok: 200, notModified: 304, notFound: 404 } as const;
+const readKind = { cold: "cold", warm: "warm", head: "head" } as const;
 
 export interface Observation {
   readonly url: string;
+  readonly method: string;
+  readonly read?: string;
   readonly status: number;
-  readonly sha256?: string;
-  readonly bytes?: number;
+  readonly sha256: string;
+  readonly bytes: number;
   readonly headers: Record<string, string | null>;
 }
 
@@ -62,13 +72,19 @@ const reportedHeaders = [
   "age",
 ] as const;
 
-function sha256(bytes: Uint8Array): string {
+function sha256(bytes: string | Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-async function observe(url: string, extra: Record<string, string> = {}) {
+/** Fetch decodes any Content-Encoding, so `sha256` is always over the bytes a consumer sees. */
+async function observe(
+  url: string,
+  init: { method?: string; headers?: Record<string, string> } = {},
+) {
+  const method = init.method ?? "GET";
   const response = await fetch(url, {
-    headers: { origin: fixtureOrigin, "accept-encoding": "gzip, br", ...extra },
+    method,
+    headers: { origin: fixtureOrigin, "accept-encoding": "gzip, br", ...init.headers },
     redirect: "manual",
     signal: AbortSignal.timeout(requestTimeoutMs),
   });
@@ -76,8 +92,9 @@ async function observe(url: string, extra: Record<string, string> = {}) {
   const headers = Object.fromEntries(
     reportedHeaders.map((name) => [name, response.headers.get(name)]),
   );
-  const observation: Observation = {
+  const observation = {
     url,
+    method,
     status: response.status,
     sha256: sha256(body),
     bytes: body.byteLength,
@@ -99,107 +116,92 @@ interface Expected {
   readonly contentType: string;
 }
 
-/** Cold then warm GET; the warm read must be an edge hit unless the object exceeds the limit. */
+function assertImmutable(seen: Observation, expected: Expected): void {
+  const label = `${expected.url} (${seen.read})`;
+  assert.equal(seen.status, httpStatus.ok, `${label}: status`);
+  assert.equal(seen.headers["content-type"], expected.contentType, `${label}: type`);
+  assert.equal(seen.headers["cache-control"], immutableCacheControl, `${label}: cache`);
+  assertPublicHeaders(seen);
+  if (expected.contentType === mediaType.archive) {
+    assert.equal(seen.headers["content-encoding"], null, `${label}: archive content-encoding`);
+  }
+  if (seen.method === "HEAD") return;
+  assert.equal(seen.sha256, expected.sha256, `${label}: digest`);
+  if (expected.bytes !== undefined) assert.equal(seen.bytes, expected.bytes, `${label}: size`);
+}
+
+/** Cold, warm until an edge HIT (unless over the cache ceiling), and HEAD, all fully checked. */
 async function immutable(expected: Expected, report: Observation[]): Promise<Uint8Array> {
   const cold = await observe(expected.url);
-  report.push(cold.observation);
-  const seen = cold.observation;
-  assert.equal(seen.status, httpStatus.ok, `${expected.url}: status`);
-  assert.equal(seen.sha256, expected.sha256, `${expected.url}: digest`);
-  if (expected.bytes !== undefined)
-    assert.equal(seen.bytes, expected.bytes, `${expected.url}: size`);
-  assert.equal(seen.headers["content-type"], expected.contentType, `${expected.url}: type`);
-  assert.equal(seen.headers["content-encoding"], null, `${expected.url}: content-encoding`);
-  assert.equal(seen.headers["cache-control"], immutableCacheControl, `${expected.url}: cache`);
-  assertPublicHeaders(seen);
-  if ((seen.bytes ?? 0) > cacheableBytes) return cold.body;
+  const coldSeen = { ...cold.observation, read: readKind.cold };
+  report.push(coldSeen);
+  assertImmutable(coldSeen, expected);
+  const head = await observe(expected.url, { method: "HEAD" });
+  const headSeen = { ...head.observation, read: readKind.head };
+  report.push(headSeen);
+  assertImmutable(headSeen, expected);
+  if (coldSeen.bytes > cacheableBytes) return cold.body;
   for (let attempt = 1; attempt <= warmAttempts; attempt += 1) {
     const warm = await observe(expected.url);
-    report.push(warm.observation);
-    assert.equal(warm.observation.sha256, expected.sha256, `${expected.url}: warm digest`);
-    if (warm.observation.headers["cf-cache-status"] === cacheStatus.hit) return cold.body;
+    const warmSeen = { ...warm.observation, read: readKind.warm };
+    report.push(warmSeen);
+    assertImmutable(warmSeen, expected);
+    if (warmSeen.headers["cf-cache-status"] === cacheStatus.hit) return cold.body;
   }
   throw new Error(`${expected.url}: never served from the edge cache`);
 }
 
 async function notModified(url: string, etag: string | null, report: Observation[]) {
   assert.ok(etag, `${url}: no ETag`);
-  const { observation } = await observe(url, { "if-none-match": etag });
+  const { observation } = await observe(url, { headers: { "if-none-match": etag } });
   report.push(observation);
   assert.equal(observation.status, httpStatus.notModified, `${url}: conditional status`);
   assertPublicHeaders(observation);
   assert.equal(observation.headers["cache-control"], immutableCacheControl, `${url}: 304 cache`);
 }
 
-/** A miss stays a readable, unstored 404 on repeated reads. */
+/** A miss stays a readable, unstored 404 with a diagnostic body on repeated reads. */
 async function missing(url: string, report: Observation[]): Promise<void> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const { observation } = await observe(url);
     report.push(observation);
     assert.equal(observation.status, httpStatus.notFound, `${url}: missing status`);
+    assert.ok(observation.bytes > 0, `${url}: 404 has no diagnostic body`);
     assert.equal(observation.headers["cache-control"], errorCacheControl, `${url}: error cache`);
     assert.notEqual(observation.headers["cf-cache-status"], cacheStatus.hit, `${url}: cached 404`);
     assertPublicHeaders(observation);
   }
 }
 
-/** Publishes a probe at a fresh immutable key after reading its 404, then removes it. */
+/**
+ * 404 → create-only PUT → 200 at one fresh immutable key, then a different-body PUT must be
+ * refused and the origin must keep the first bytes. Cleanup deletes the probe and purges it.
+ */
 async function probePublication(report: Observation[]): Promise<void> {
+  const token = process.env.CLOUDFLARE_API_TOKEN;
+  assert.ok(token, "--probe-publish purges its probe; set CLOUDFLARE_API_TOKEN");
   const releaseId = `qualification-${randomUUID()}`;
-  const key = releaseKey(releaseId, "probe.json");
+  const filename = "probe.json";
+  const key = releaseKey(releaseId, filename);
   const url = `${registryOrigin}/${key}`;
   await missing(url, report);
-  const bytes = new TextEncoder().encode(`${JSON.stringify({ probe: releaseId })}\n`);
   const origin = new RegistryOrigin(originApiFromEnv());
-  const contentType = mediaType.json;
-  const object = { key, filename: "probe.json", bytes, sha256: sha256(bytes), contentType };
+  const probe = (text: string) => {
+    const bytes = new TextEncoder().encode(text);
+    return { key, filename, bytes, sha256: sha256(bytes), contentType: mediaType.json };
+  };
+  const first = probe(`${JSON.stringify({ probe: releaseId })}\n`);
   try {
-    assert.equal(await uploadOnce(origin, object), uploadOutcome.created, `${key}: probe existed`);
-    await immutable({ url, sha256: object.sha256, contentType: mediaType.json }, report);
+    assert.equal(await uploadOnce(origin, first), uploadOutcome.created, `${key}: probe existed`);
+    await immutable({ url, sha256: first.sha256, contentType: mediaType.json }, report);
+    const second = probe(`${JSON.stringify({ probe: releaseId, different: true })}\n`);
+    await assert.rejects(uploadOnce(origin, second), /already exists with different bytes/);
+    const kept = await origin.get(key);
+    assert.equal(sha256(kept.bytes), first.sha256, `${key}: origin lost the first bytes`);
   } finally {
     await origin.delete(key);
-  }
-}
-
-async function browserCatalog(engine: string, catalogUrl: string, expectedSha: string) {
-  const playwright = await import("playwright");
-  const launcher = playwright[engine as "chromium" | "firefox" | "webkit"];
-  assert.ok(launcher, `Unknown browser engine: ${engine}`);
-  const server = Bun.serve({
-    port: 0,
-    hostname: "127.0.0.1",
-    fetch: () =>
-      new Response("<!doctype html><title>registry fixture</title>", {
-        headers: {
-          "content-type": "text/html",
-          "cross-origin-opener-policy": "same-origin",
-          "cross-origin-embedder-policy": "require-corp",
-        },
-      }),
-  });
-  const browser = await launcher.launch();
-  try {
-    const page = await browser.newPage();
-    await page.goto(`http://localhost:${server.port}/`);
-    const result = await page.evaluate(async (url) => {
-      const response = await fetch(url, { mode: "cors", credentials: "omit" });
-      const digest = await crypto.subtle.digest("SHA-256", await response.arrayBuffer());
-      const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0"));
-      return {
-        isolated: (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated,
-        sharedMemory: typeof SharedArrayBuffer === "function",
-        status: response.status,
-        sha256: hex.join(""),
-      };
-    }, catalogUrl);
-    assert.equal(result.isolated, true, "Fixture page is not cross-origin isolated");
-    assert.equal(result.sharedMemory, true, "SharedArrayBuffer is unavailable");
-    assert.equal(result.status, httpStatus.ok, "Browser catalog status");
-    assert.equal(result.sha256, expectedSha, "Browser catalog digest");
-    return { engine, version: browser.version(), ...result };
-  } finally {
-    await browser.close();
-    server.stop(true);
+    const api = new CloudflareApi(token);
+    await api.call("POST", `/zones/${await zoneId(api)}/purge_cache`, { files: [url] });
   }
 }
 
@@ -208,7 +210,7 @@ export interface FixtureOptions {
   /** The trusted pin from the publisher receipt; the fixture never derives it from the network. */
   readonly catalogSha256: string;
   readonly probePublish?: boolean;
-  readonly browser?: string;
+  readonly consumer?: BrowserEngine;
 }
 
 export async function runFixture(options: FixtureOptions) {
@@ -217,33 +219,25 @@ export async function runFixture(options: FixtureOptions) {
   const catalogUrl = `${base}/${releaseFiles.catalog}`;
   const catalogSha = options.catalogSha256;
   assert.match(catalogSha, /^[a-f0-9]{64}$/, "Pin the catalog with --catalog-sha256");
-  const catalogJson = { url: catalogUrl, sha256: catalogSha, contentType: mediaType.json };
-  const catalog = await immutable(catalogJson, report);
-  const manifestUrl = `${base}/${releaseFiles.manifest}`;
-  await immutable({ url: manifestUrl, sha256: catalogSha, contentType: mediaType.json }, report);
+  const json = (url: string) => ({ url, sha256: catalogSha, contentType: mediaType.json });
+  const catalog = await immutable(json(catalogUrl), report);
+  await immutable(json(`${base}/${releaseFiles.manifest}`), report);
   const manifest = JSON.parse(new TextDecoder().decode(catalog)) as ReleaseManifest;
   assert.equal(manifest.schema, "waffle-program-release/3", "Catalog schema");
   assert.equal(manifest.assetBase, base, "Catalog asset base");
+  const contentType = mediaType.archive;
   for (const pkg of manifest.packages) {
-    const contentType = mediaType.archive;
     await immutable({ url: pkg.url, sha256: pkg.sha256, bytes: pkg.bytes, contentType }, report);
     const source = pkg.correspondingSource;
-    await immutable(
-      { url: source.url, sha256: source.sha256, contentType: mediaType.archive },
-      report,
-    );
+    await immutable({ url: source.url, sha256: source.sha256, contentType }, report);
   }
-  const sums = new Map<string, string>([
-    [releaseFiles.sums, formatSourceSums(manifest.packages)],
-    [
-      releaseFiles.sourceSums,
-      formatSourceSums(manifest.packages.map((pkg) => pkg.correspondingSource)),
-    ],
-  ]);
-  for (const [name, text] of sums) {
-    const expected = sha256(new TextEncoder().encode(text));
+  const { sums, sourceSums } = releaseSums(manifest);
+  for (const [name, text] of [
+    [releaseFiles.sums, sums],
+    [releaseFiles.sourceSums, sourceSums],
+  ] as const) {
     await immutable(
-      { url: `${base}/${name}`, sha256: expected, contentType: mediaTypeFor(name) },
+      { url: `${base}/${name}`, sha256: sha256(text), contentType: mediaTypeFor(name) },
       report,
     );
   }
@@ -252,11 +246,14 @@ export async function runFixture(options: FixtureOptions) {
   await missing(`${base}/missing-${randomUUID()}.tgz`, report);
   await missing(`${registryOrigin}/v1/missing-${randomUUID()}`, report);
   if (options.probePublish) await probePublication(report);
-  const browser = options.browser
-    ? await browserCatalog(options.browser, catalogUrl, catalogSha)
+  const consumer = options.consumer
+    ? await qualifyConsumer(manifest, catalogUrl, catalogSha, options.consumer)
     : undefined;
-  return { base, catalogSha256: catalogSha, browser, observations: report };
+  return { base, catalogSha256: catalogSha, consumer, observations: report };
 }
+
+const usage = `Usage: bun scripts/program-registry-fixture.ts RELEASE_ID --catalog-sha256 HEX \\
+  [--probe-publish] [--consumer ${browserEngines.join("|")}]`;
 
 async function main(argv: string[]) {
   const { values, positionals } = parseArgs({
@@ -265,20 +262,19 @@ async function main(argv: string[]) {
     options: {
       "catalog-sha256": { type: "string" },
       "probe-publish": { type: "boolean", default: false },
-      browser: { type: "string" },
+      consumer: { type: "string" },
     },
   });
   const releaseId = positionals[0];
   const catalogSha256 = values["catalog-sha256"];
-  assert.ok(
-    releaseId && catalogSha256 && positionals.length === 1,
-    "Usage: bun scripts/program-registry-fixture.ts RELEASE_ID --catalog-sha256 HEX [--probe-publish] [--browser chromium|firefox|webkit]",
-  );
+  assert.ok(releaseId && catalogSha256 && positionals.length === 1, usage);
+  const consumer = values.consumer as BrowserEngine | undefined;
+  assert.ok(consumer === undefined || browserEngines.includes(consumer), usage);
   const result = await runFixture({
     releaseId,
     catalogSha256,
     probePublish: values["probe-publish"],
-    browser: values.browser,
+    consumer,
   });
   console.log(JSON.stringify(result, null, 2));
 }

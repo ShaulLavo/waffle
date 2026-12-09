@@ -4,10 +4,11 @@
  * `apply` creates the R2 Standard bucket when absent, attaches the custom domain, sets bucket
  * CORS, reserves the hostname from wildcard Worker routes with a script-less route, and
  * reconciles only the zone rules whose `ref` starts with `waffle_registry_` (other rules in the
- * same phase are kept as they are). `check` reads the same state and fails on any difference.
+ * same phase are never rewritten), then purges the hostname when anything changed so cached
+ * responses pick up new headers. `check` reads the same state and fails on any difference.
  *
  * `CLOUDFLARE_API_TOKEN` needs R2, Workers routes, Cache Rules (`cache-settings`) and Response
- * Header Transform Rules (`zone-transform-rules`) access. `CLOUDFLARE_ACCOUNT_ID` is optional
+ * Header Transform Rules (`zone-transform-rules`) and cache purge access. `CLOUDFLARE_ACCOUNT_ID` is optional
  * when the token sees exactly one account.
  */
 import assert from "node:assert/strict";
@@ -82,36 +83,37 @@ export function zoneName(host: string): string {
   return host.split(".").slice(-2).join(".");
 }
 
-/** Keeps other owners' rules in place and replaces ours with the declared set, appended last. */
-export function mergeRules(stored: readonly StoredRule[], declared: readonly ZoneRule[]) {
-  const foreign = stored
-    .filter((rule) => !rule.ref?.startsWith(ruleRefPrefix))
-    .map(({ version: _version, last_updated: _updated, ...rule }) => rule);
-  return foreign.concat(declared.map((rule) => ({ ...rule })));
+function ownedRule(rule: StoredRule) {
+  return {
+    ref: rule.ref,
+    description: rule.description,
+    expression: rule.expression,
+    action: rule.action,
+    action_parameters: rule.action_parameters,
+    enabled: rule.enabled,
+  };
 }
 
-function ownedRules(stored: readonly StoredRule[]) {
-  return stored
-    .filter((rule) => rule.ref?.startsWith(ruleRefPrefix))
-    .map((rule) => ({
-      ref: rule.ref,
-      description: rule.description,
-      expression: rule.expression,
-      action: rule.action,
-      action_parameters: rule.action_parameters,
-      enabled: rule.enabled,
-    }));
-}
-
+/**
+ * Registry rules must equal the declared set, in order, and be the phase's last rules: later
+ * rules override earlier ones, so a foreign rule after ours could undo registry caching.
+ */
 export function rulesMatch(stored: readonly StoredRule[], declared: readonly ZoneRule[]): boolean {
-  return isDeepStrictEqual(
-    ownedRules(stored),
-    declared.map((rule) => ({ ...rule })),
+  const tail = stored.slice(stored.length - declared.length);
+  const owned = stored.filter((rule) => rule.ref?.startsWith(ruleRefPrefix));
+  return (
+    owned.length === declared.length &&
+    stored.length >= declared.length &&
+    isDeepStrictEqual(
+      tail.map(ownedRule),
+      declared.map((rule) => ({ ...rule })),
+    )
   );
 }
 
 class Hosting {
   readonly drift: string[] = [];
+  changed = false;
 
   constructor(
     private readonly api: CloudflareApi,
@@ -159,6 +161,7 @@ class Hosting {
     const wanted = bucketCors.map((rule) => structuredClone(rule));
     if (isDeepStrictEqual(current?.rules ?? [], wanted)) return;
     if (!this.differs("bucket CORS differs")) return;
+    this.changed = true;
     await this.api.call("PUT", path, { rules: wanted });
   }
 
@@ -176,14 +179,33 @@ class Hosting {
     await this.api.call("POST", path, { pattern });
   }
 
+  /**
+   * Edits only registry-owned rules through the per-rule API, so a concurrent change to another
+   * site's rule in the same phase is never overwritten by a stale whole-phase snapshot.
+   */
   async rules(phase: RulePhase): Promise<void> {
     const path = `/zones/${this.zone}/rulesets/phases/${phase}/entrypoint`;
-    const entry = await this.api.call<{ rules?: StoredRule[] }>("GET", path);
+    const entry = await this.api.call<{ id: string; rules?: StoredRule[] }>("GET", path);
     const stored = entry?.rules ?? [];
     const declared = zoneRules[phase];
     if (rulesMatch(stored, declared)) return;
-    if (!this.differs(`${phase} rules differ`)) return;
-    await this.api.call("PUT", path, { rules: mergeRules(stored, declared) });
+    if (!this.differs(`${phase} rules differ or are not last`)) return;
+    this.changed = true;
+    if (!entry) {
+      await this.api.call("PUT", path, { rules: declared });
+      return;
+    }
+    const rules = `/zones/${this.zone}/rulesets/${entry.id}/rules`;
+    for (const rule of stored.filter((item) => item.ref?.startsWith(ruleRefPrefix))) {
+      await this.api.call("DELETE", `${rules}/${rule.id}`);
+    }
+    for (const rule of declared) await this.api.call("POST", rules, rule);
+  }
+
+  /** Cached responses keep their old headers until purged, so any applied change purges. */
+  async purge(): Promise<void> {
+    if (!this.changed) return;
+    await this.api.call("POST", `/zones/${this.zone}/purge_cache`, { hosts: [registry.host] });
   }
 }
 
@@ -195,7 +217,7 @@ async function accountId(api: CloudflareApi): Promise<string> {
   return accounts[0]?.id ?? "";
 }
 
-async function zoneId(api: CloudflareApi): Promise<string> {
+export async function zoneId(api: CloudflareApi): Promise<string> {
   const name = zoneName(registry.host);
   const zones = await api.call<{ id: string }[]>("GET", `/zones?name=${name}`);
   const id = zones?.[0]?.id;
@@ -210,6 +232,7 @@ export async function reconcile(api: CloudflareApi, mode: HostingMode): Promise<
   await hosting.cors();
   await hosting.route();
   for (const phase of Object.keys(zoneRules) as RulePhase[]) await hosting.rules(phase);
+  await hosting.purge();
   return hosting.drift;
 }
 

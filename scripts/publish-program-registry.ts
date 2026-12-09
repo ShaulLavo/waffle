@@ -14,8 +14,9 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { AwsClient } from "aws4fetch";
 
-import type { ReleaseManifest } from "./program-release.ts";
+import { releaseSums, runtimeReleaseUrl, type ReleaseManifest } from "./program-release.ts";
 import {
+  catalogByteLimit,
   immutableCacheControl,
   mediaTypeFor,
   programReleaseOrigin,
@@ -52,12 +53,11 @@ export interface PublishReceipt {
   readonly objects: { key: string; sha256: string; bytes: number; outcome: UploadOutcome }[];
 }
 
-function sha256(bytes: Uint8Array): string {
+function sha256(bytes: string | Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function readObject(assets: string, releaseId: string, filename: string): RegistryObject {
-  const bytes = new Uint8Array(readFileSync(resolve(assets, filename)));
+function registryObject(releaseId: string, filename: string, bytes: Uint8Array): RegistryObject {
   return {
     key: releaseKey(releaseId, filename),
     filename,
@@ -65,6 +65,14 @@ function readObject(assets: string, releaseId: string, filename: string): Regist
     sha256: sha256(bytes),
     contentType: mediaTypeFor(filename),
   };
+}
+
+function readObject(assets: string, releaseId: string, filename: string): RegistryObject {
+  return registryObject(
+    releaseId,
+    filename,
+    new Uint8Array(readFileSync(resolve(assets, filename))),
+  );
 }
 
 function assertDeclared(object: RegistryObject, sha: string, bytes?: number): void {
@@ -83,12 +91,22 @@ export interface ReleasePlan {
 
 export function planRelease(assets: string): ReleasePlan {
   const manifestBytes = new Uint8Array(readFileSync(resolve(assets, releaseFiles.manifest)));
+  assert.ok(
+    manifestBytes.byteLength <= catalogByteLimit,
+    "Catalog exceeds the consumer read bound",
+  );
   const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as ReleaseManifest;
   assert.equal(manifest.schema, "waffle-program-release/3", "Unsupported release manifest schema");
   assert.equal(manifest.operation, "release", "Only qualified releases are published");
   assert.equal(manifest.dirty, false, "Refusing a dirty release");
   assert.equal(manifest.tagState, "tagged", "Refusing an untagged candidate release");
   assert.equal(manifest.licenseGate?.verified, true, "Refusing a release without its license gate");
+  assert.equal(
+    manifest.runtime.input?.kind,
+    "published-release",
+    "Runtime is not a published release",
+  );
+  assert.equal(manifest.runtime.url, runtimeReleaseUrl(manifest.runtime.version), "Runtime URL");
   const releaseId = manifest.tag;
   const base = `${programReleaseOrigin}/${releaseId}`;
   assert.equal(manifest.assetBase, base, `Release was not packed for ${base}`);
@@ -103,11 +121,14 @@ export function planRelease(assets: string): ReleasePlan {
     assertDeclared(sourceArchive, source.sha256);
     objects.push(archive, sourceArchive);
   }
-  objects.push(readObject(assets, releaseId, releaseFiles.sums));
-  objects.push(readObject(assets, releaseId, releaseFiles.sourceSums));
-  const release = readObject(assets, releaseId, releaseFiles.manifest);
-  const catalogKey = releaseKey(releaseId, releaseFiles.catalog);
-  objects.push(release, { ...release, key: catalogKey, filename: releaseFiles.catalog });
+  const expected = releaseSums(manifest);
+  const sums = readObject(assets, releaseId, releaseFiles.sums);
+  assertDeclared(sums, sha256(expected.sums));
+  const sourceSums = readObject(assets, releaseId, releaseFiles.sourceSums);
+  assertDeclared(sourceSums, sha256(expected.sourceSums));
+  objects.push(sums, sourceSums);
+  objects.push(registryObject(releaseId, releaseFiles.manifest, manifestBytes));
+  objects.push(registryObject(releaseId, releaseFiles.catalog, manifestBytes));
   assert.equal(new Set(objects.map((object) => object.key)).size, objects.length, "Duplicate key");
   return { releaseId, objects };
 }
@@ -157,7 +178,8 @@ export async function uploadOnce(
     },
   });
   if (response.status === httpStatus.ok) return uploadOutcome.created;
-  const detail = (await response.text()).slice(0, 300);
+  const code = /<Code>([A-Za-z]+)<\/Code>/.exec(await response.text())?.[1] ?? "unknown";
+  const detail = `${code}, request ${response.headers.get("x-amz-request-id") ?? "unknown"}`;
   assert.equal(
     response.status,
     httpStatus.preconditionFailed,

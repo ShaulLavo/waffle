@@ -20,6 +20,9 @@ export const registry = {
 export const registryOrigin = `https://${registry.host}`;
 export const programReleaseOrigin = `${registryOrigin}${registry.releasePrefix.replace(/\/$/, "")}`;
 
+/** Consumers read the catalog with this bound before parsing; publication refuses larger ones. */
+export const catalogByteLimit = 16 * 1024 * 1024;
+
 export const immutableCacheControl = "public, max-age=31536000, immutable";
 export const errorCacheControl = "no-store";
 

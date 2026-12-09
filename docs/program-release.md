@@ -107,30 +107,47 @@ CLOUDFLARE_API_TOKEN=... bun scripts/program-registry-hosting.ts check   # or ap
 bun scripts/publish-program-registry.ts "$OUTPUT/assets" --dry-run
 R2_ACCOUNT_ID=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... \
   bun scripts/publish-program-registry.ts "$OUTPUT/assets"
-bun scripts/program-registry-fixture.ts "$PROGRAM_TAG" --catalog-sha256 "$CATALOG_SHA256" \
-  --probe-publish --browser chromium
+CLOUDFLARE_API_TOKEN=... R2_ACCOUNT_ID=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... \
+  bun scripts/program-registry-fixture.ts "$PROGRAM_TAG" --catalog-sha256 "$CATALOG_SHA256" \
+  --probe-publish --consumer chromium
 ```
 
-`apply` reconciles only the zone rules whose `ref` starts with `waffle_registry_` and appends them
-after the zone's other rules. It also adds a script-less Worker route for the hostname, so a
-wildcard Worker route on the zone cannot answer for the bucket. Release paths are cache-eligible
-whatever their extension and keep the stored `public, max-age=31536000, immutable`. Errors are
-never stored at the edge and carry `Cache-Control: no-store`. Every `/v1/` response gets exactly
-one `Access-Control-Allow-Origin: *` and `Cross-Origin-Resource-Policy: cross-origin`.
+`apply` edits only the zone rules whose `ref` starts with `waffle_registry_`, using the per-rule
+API, so other sites' rules in the same phase are never rewritten. `check` also requires the
+registry rules to be the last rules of each phase, because a later matching rule would override
+them. `apply` adds a script-less Worker route for the hostname, so a wildcard Worker route on the
+zone cannot answer for the bucket. After any CORS or rule change it purges the hostname, since
+cached responses keep their old headers until purged. Release paths are cache-eligible whatever
+their extension and keep the stored `public, max-age=31536000, immutable`. Errors are never stored
+at the edge and carry `Cache-Control: no-store`. Every `/v1/` response gets exactly one
+`Access-Control-Allow-Origin: *` and `Cross-Origin-Resource-Policy: cross-origin`.
 
-The publisher refuses a release not packed for this origin, an untagged or dirty release, and any
-file whose bytes differ from the manifest. It uploads through R2's S3 API with
-`If-None-Match: *`. Re-sending identical bytes counts as a retry, and different bytes at an
-existing key stop publication. Archives, sources and sums go first, then `program-release.json`,
-then `catalog.json` as its exact byte copy. Each object is read back from the origin API. The
-printed receipt's `catalogSha256` is the digest an application pins.
+The publisher refuses:
 
-The fixture reads the public domain with an `Origin` header, the way a browser does. It checks cold
-and warm reads (warm must be an edge `HIT`), digests and sizes against the catalog, media types,
-the absence of `Content-Encoding` on archives, 304 and 404 headers, and cache bypass outside the
-release prefix. `--probe-publish` publishes and then removes a probe under a fresh
-`qualification-*` release id, which proves a read miss does not hide a later publication.
-`--browser` fetches the catalog from a cross-origin-isolated page.
+- a release not packed for this origin
+- an untagged or dirty release
+- a runtime that is not a published npm release
+- a catalog over 16 MiB
+- any archive, source or checksum file that differs from the manifest
+
+It uploads through R2's S3 API with `If-None-Match: *`. Re-sending identical bytes counts as a
+retry, and different bytes at an existing key stop publication. Archives, sources and sums go
+first, then `program-release.json`, then `catalog.json` as its exact byte copy. Each object is read
+back from the origin API. The printed receipt's `catalogSha256` is the digest an application pins.
+
+The fixture reads every object the way a browser does, with an `Origin` header: cold, with HEAD,
+and warm until an edge `HIT`. Each read must have the exact bytes, media type, immutable policy and
+one CORS/CORP header set. Archives must arrive without a `Content-Encoding`. JSON and text may be
+compressed on the wire and are hashed after decoding. It also checks 304 and 404 headers (404s are
+never stored) and cache bypass outside the release prefix.
+
+`--probe-publish` publishes a probe under a fresh `qualification-*` release id after reading its
+404. It checks that the key is readable at once and that a different second upload is refused,
+then deletes the probe and purges its URL. `--consumer ENGINE` installs every catalog family from
+the registry with `bun install`. It requires each family and the runtime to resolve to their exact
+catalog URLs, with no GitHub release asset. It then runs `probeRuntimeSupport()` and a CORS-mode
+catalog read from a cross-origin-isolated page built from the installed runtime. Record the zone
+plan, the `check` result, the browser version and the fixture report with the release.
 
 ### Retain and verify the npm archives
 

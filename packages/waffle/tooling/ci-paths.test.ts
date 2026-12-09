@@ -1314,6 +1314,7 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     "scripts/program-release.test.ts",
     "scripts/program-rebind.test.ts",
     "scripts/program-registry.ts",
+    "scripts/program-registry-consumer.ts",
     "scripts/program-registry.test.ts",
     "scripts/publish-program-registry.ts",
     "scripts/tsconfig.json",

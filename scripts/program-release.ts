@@ -1319,11 +1319,18 @@ function prepareOutput(out: string) {
   return mkdtempSync(resolve(out, ".work-"));
 }
 
+/** The exact `SHA256SUMS` and `SOURCE-SHA256SUMS` text a release manifest implies. */
+export function releaseSums(manifest: Pick<ReleaseManifest, "packages">) {
+  return {
+    sums: formatSourceSums(manifest.packages),
+    sourceSums: formatSourceSums(manifest.packages.map((item) => item.correspondingSource)),
+  };
+}
+
 function writeManifest(assets: string, manifest: ReleaseManifest) {
   writeFileSync(resolve(assets, "program-release.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-  const sums = manifest.packages.map((item) => `${item.sha256}  ${item.filename}\n`).join("");
+  const { sums, sourceSums } = releaseSums(manifest);
   writeFileSync(resolve(assets, "SHA256SUMS"), sums);
-  const sourceSums = formatSourceSums(manifest.packages.map((item) => item.correspondingSource));
   writeFileSync(resolve(assets, "SOURCE-SHA256SUMS"), sourceSums);
 }
 

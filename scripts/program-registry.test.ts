@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { mergeRules, rulesMatch } from "./program-registry-hosting.ts";
+import { rulesMatch } from "./program-registry-hosting.ts";
+import { releaseSums, runtimeReleaseUrl } from "./program-release.ts";
 import {
   immutableCacheControl,
   mediaType,
@@ -83,6 +84,11 @@ function writeRelease(directory: string, assetBase = base) {
     tagState: "tagged",
     assetBase,
     licenseGate: { verified: true },
+    runtime: {
+      version: "0.0.176",
+      url: runtimeReleaseUrl("0.0.176"),
+      input: { kind: "published-release" },
+    },
     packages: [
       {
         name: "@waffle-os/sed",
@@ -99,8 +105,10 @@ function writeRelease(directory: string, assetBase = base) {
     ],
   };
   writeFileSync(join(directory, "program-release.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-  writeFileSync(join(directory, "SHA256SUMS"), `${sha256(archive)}  ${archiveName}\n`);
-  writeFileSync(join(directory, "SOURCE-SHA256SUMS"), `${sourceSha}  ${sourceName}\n`);
+  const sums = releaseSums(manifest as never);
+  writeFileSync(join(directory, "SHA256SUMS"), sums.sums);
+  writeFileSync(join(directory, "SOURCE-SHA256SUMS"), sums.sourceSums);
+  return manifest;
 }
 
 describe("registry publication", () => {
@@ -160,6 +168,22 @@ describe("registry publication", () => {
     writeRelease(changed);
     writeFileSync(join(changed, "waffle-os-sed-0.0.92.tgz"), "tampered");
     expect(() => planRelease(changed)).toThrow(/bytes differ from the release manifest/);
+
+    const staleSums = join(scratch, "stale-sums");
+    mkdirSync(staleSums);
+    writeRelease(staleSums);
+    writeFileSync(join(staleSums, "SOURCE-SHA256SUMS"), "0  other.tar.gz\n");
+    expect(() => planRelease(staleSums)).toThrow(/SOURCE-SHA256SUMS: bytes differ/);
+
+    const candidate = join(scratch, "candidate");
+    mkdirSync(candidate);
+    const manifest = writeRelease(candidate);
+    const local = {
+      ...manifest,
+      runtime: { ...manifest.runtime, input: { kind: "local-candidate" } },
+    };
+    writeFileSync(join(candidate, "program-release.json"), JSON.stringify(local));
+    expect(() => planRelease(candidate)).toThrow(/not a published release/);
   });
 });
 
@@ -175,26 +199,21 @@ describe("registry contract", () => {
     expect(() => releaseKey(tag, "a/b.json")).toThrow(/object name/);
   });
 
-  test("rule reconciliation keeps foreign rules and replaces only registry rules", () => {
+  test("registry rules must equal the declared set and be the phase's last rules", () => {
     const declared = zoneRules[rulePhase.cache];
+    const stored = (rule: (typeof declared)[number]) => ({ ...rule, id: rule.ref, version: "2" });
     const foreign = {
       id: "1",
       ref: "site_assets",
       expression: "true",
       action: "set_cache_settings",
-      version: "3",
     };
-    const stale = { ...declared[0]!, id: "2", ref: `${ruleRefPrefix}old`, version: "1" };
-    const merged = mergeRules([foreign, stale], declared);
-    expect(merged[0]).toEqual({
-      id: "1",
-      ref: "site_assets",
-      expression: "true",
-      action: "set_cache_settings",
-    });
-    expect(merged.slice(1)).toEqual(declared.map((rule) => ({ ...rule })));
-    expect(rulesMatch([foreign, stale], declared)).toBe(false);
-    const applied = merged.map((rule) => ({ ...rule, id: "x", version: "9" }));
-    expect(rulesMatch(applied, declared)).toBe(true);
+    expect(rulesMatch([foreign].concat(declared.map(stored) as never[]), declared)).toBe(true);
+    expect(rulesMatch(declared.map(stored).concat([foreign] as never[]), declared)).toBe(false);
+    expect(rulesMatch(declared.slice(0, 1).map(stored), declared)).toBe(false);
+    const stale = { ...stored(declared[0]!), ref: `${ruleRefPrefix}old` };
+    expect(rulesMatch([stale].concat(declared.map(stored)), declared)).toBe(false);
+    const changed = declared.map(stored).map((rule) => ({ ...rule, expression: "true" }));
+    expect(rulesMatch(changed, declared)).toBe(false);
   });
 });
