@@ -1,8 +1,11 @@
 /**
  * Canonical built-in Preview 1 default-launcher Wasm ABI inventory and static binary validator.
- * Zero runtime/worker/linker imports so both `interrupt/` and `proc/registry.ts` can verify raw
- * VFS `\0asm` modules before irreversible exec/fork commits without breaking pay-for-use loading.
+ * Imports only the pure wasm-format constants (no runtime/worker/linker code) so both `interrupt/`
+ * and `proc/registry.ts` can verify raw VFS `\0asm` modules before irreversible exec/fork commits
+ * without breaking pay-for-use loading.
  */
+
+import { WASM_MEMORY_NAME, WasmForkImport, WasmImportModule } from "../memory/wasm-format.ts";
 
 const I32 = 0x7f;
 const I64 = 0x7e;
@@ -130,9 +133,9 @@ export const RUNTIME_PROC_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature>
   ["exec_access", fn([I32, I32, I32, I32])],
   ["spawn", fn([I32, I32])],
   ["exec", fn([I32, I32])],
-  ["fork_begin", fn([])],
-  ["fork_exit", fn([I32])],
-  ["fork_restore", fn([])],
+  [WasmForkImport.Begin, fn([])],
+  [WasmForkImport.Exit, fn([I32])],
+  [WasmForkImport.Restore, fn([])],
   ["spawn_error", fn([I32, I32, I32])],
   ["job_of", fn([I32])],
   ["pipe", fn([I32])],
@@ -197,10 +200,10 @@ export const RUNTIME_NET_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> 
 
 const DEFAULT_NAMESPACES: ReadonlyMap<string, ReadonlyMap<string, WasmFunctionSignature>> = new Map(
   [
-    ["wasi_snapshot_preview1", WASI_PREVIEW1_SIGNATURES],
-    ["runtime_fs", RUNTIME_FS_SIGNATURES],
-    ["runtime_proc", RUNTIME_PROC_SIGNATURES],
-    ["runtime_net", RUNTIME_NET_SIGNATURES],
+    [WasmImportModule.WasiPreview1, WASI_PREVIEW1_SIGNATURES],
+    [WasmImportModule.RuntimeFs, RUNTIME_FS_SIGNATURES],
+    [WasmImportModule.RuntimeProc, RUNTIME_PROC_SIGNATURES],
+    [WasmImportModule.RuntimeNet, RUNTIME_NET_SIGNATURES],
   ],
 );
 
@@ -419,7 +422,7 @@ function resolveExpectedImport(
   name: string,
   allowInjectedFatal: boolean,
 ): WasmFunctionSignature | undefined {
-  if (mod === "runtime_proc" && name === WASM_FATAL_IMPORT) {
+  if (mod === WasmImportModule.RuntimeProc && name === WASM_FATAL_IMPORT) {
     return allowInjectedFatal ? FATAL_SIGNATURE : undefined;
   }
   return DEFAULT_NAMESPACES.get(mod)?.get(name);
@@ -450,7 +453,7 @@ function validateExportSection(
         };
       }
       hasStart = true;
-    } else if (name === "memory" && kind === WASM_EXPORT_KIND.Memory) {
+    } else if (name === WASM_MEMORY_NAME && kind === WASM_EXPORT_KIND.Memory) {
       hasMemory = true;
     }
   }

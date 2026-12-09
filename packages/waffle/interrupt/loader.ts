@@ -1,4 +1,4 @@
-import type { InterruptRewriteProfile } from "./rewriter-internal.js";
+import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js";
 import {
   admittedModuleDiagnostics,
   compileInterruptible as compileInterruptibleInternal,
@@ -11,7 +11,7 @@ export { admittedModuleDiagnostics, InterruptModuleCache, type InterruptCompileO
 /** Called through the existing lazy loader import, not on the synchronous spawn path. */
 export function compileInterruptible(
   bytes: Uint8Array,
-  profile: InterruptRewriteProfile = "ordinary",
+  profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
   options?: InterruptCompileOptions,
 ): Promise<WebAssembly.Module> {
   return compileInterruptibleInternal(bytes, profile, options);

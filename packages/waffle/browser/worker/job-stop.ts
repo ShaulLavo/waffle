@@ -1,3 +1,4 @@
+import { WASM_MEMORY_NAME, WasmJsKind } from "../../memory/wasm-format.js";
 import type { GroupMember, GroupMemberHooks } from "../../group/member.js";
 import {
   controlLoad,
@@ -178,7 +179,9 @@ function validateDirectModuleExports(
   importedMemory: WebAssembly.Memory | undefined,
 ): void {
   const exports = WebAssembly.Module.exports(module);
-  const hasMemory = exports.some((entry) => entry.name === "memory" && entry.kind === "memory");
+  const hasMemory = exports.some(
+    (entry) => entry.name === WASM_MEMORY_NAME && entry.kind === WasmJsKind.Memory,
+  );
   if (!hasMemory && !importedMemory) throw new ExecutableFormatError("guest has no memory");
   const hasStart = exports.some((entry) => entry.name === "_start" && entry.kind === "function");
   if (!hasStart) throw new ExecutableFormatError("guest has no _start entry point");

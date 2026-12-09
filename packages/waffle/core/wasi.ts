@@ -1,3 +1,4 @@
+import { WasmForkImport, WasmImportModule, WasmJsKind } from "../memory/wasm-format.js";
 import {
   RIGHTS_ALL,
   RIGHT_FD_DATASYNC,
@@ -435,7 +436,7 @@ export class Wasi {
     const extension = this.extension;
     return WebAssembly.Module.imports(module).some(
       (imp) =>
-        imp.module === "runtime_fs" &&
+        imp.module === WasmImportModule.RuntimeFs &&
         !Object.hasOwn(this.filesystem, imp.name) &&
         !(extension && Object.hasOwn(extension, imp.name)),
     );
@@ -466,13 +467,13 @@ export class Wasi {
     };
     const extension = this.extension;
     const resolveImport = (imp: WebAssembly.ModuleImportDescriptor) => {
-      if (imp.module === "runtime_fs" && imp.kind === "function") {
+      if (imp.module === WasmImportModule.RuntimeFs && imp.kind === "function") {
         if (Object.hasOwn(filesystem, imp.name)) return this.wrap(imp.name, filesystem[imp.name]!);
         return extension && Object.hasOwn(extension, imp.name)
           ? this.wrap(imp.name, extension[imp.name]!)
           : undefined;
       }
-      if (imp.module === "wasi_snapshot_preview1" && imp.kind === "function") {
+      if (imp.module === WasmImportModule.WasiPreview1 && imp.kind === "function") {
         return Object.hasOwn(impl, imp.name) ? this.wrap(imp.name, impl[imp.name]!) : undefined;
       }
       const supplied = resolveSuppliedNamespace(imp.module);
@@ -487,7 +488,7 @@ export class Wasi {
       const value = resolveImport(imp);
       if (value === undefined)
         throw new TypeError(`unsupported import ${imp.module}.${imp.name} (${imp.kind})`);
-      if (imp.kind === "memory") {
+      if (imp.kind === WasmJsKind.Memory) {
         if (!(value instanceof WebAssembly.Memory))
           throw new TypeError(`import ${imp.module}.${imp.name} must be WebAssembly.Memory`);
         if (this.importedMemory && this.importedMemory !== value)
@@ -512,8 +513,10 @@ export class Wasi {
     const guard = this.opts.guardImport;
     if (!guard || imp.kind !== "function" || typeof resolved !== "function") return resolved;
     if (
-      imp.module === "runtime_proc" &&
-      (imp.name === "fork_restore" || imp.name === "__waffle_fatal" || imp.name === "signal")
+      imp.module === WasmImportModule.RuntimeProc &&
+      (imp.name === WasmForkImport.Restore ||
+        imp.name === "__waffle_fatal" ||
+        imp.name === "signal")
     ) {
       return resolved;
     }

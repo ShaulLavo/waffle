@@ -1,3 +1,4 @@
+import { WasmImportModule } from "../memory/wasm-format.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { copyFile, mkdir, rename, rm } from "node:fs/promises";
@@ -220,7 +221,12 @@ function runToolOp(op: ToolOp): void {
     const renamed = join(op.root, "posix-modes-renamed-import.wasm");
     writeFileSync(
       renamed,
-      renameImport(readFileSync(join(op.root, "posix-modes.wasm")), "runtime_fs", "umask", "umasq"),
+      renameImport(
+        readFileSync(join(op.root, "posix-modes.wasm")),
+        WasmImportModule.RuntimeFs,
+        "umask",
+        "umasq",
+      ),
     );
     try {
       assert.throws(
@@ -932,7 +938,9 @@ async function runProcessFixtures(): Promise<void> {
   const stock = new WebAssembly.Module(readFileSync(join(fixtures, "libc-cloexec-stock.wasm")));
   assert.deepEqual(
     WebAssembly.Module.imports(stock).filter(
-      (entry) => entry.module === "runtime_proc" || entry.module === "runtime_fs",
+      (entry) =>
+        entry.module === WasmImportModule.RuntimeProc ||
+        entry.module === WasmImportModule.RuntimeFs,
     ),
     [],
   );
@@ -941,7 +949,9 @@ async function runProcessFixtures(): Promise<void> {
   );
   assert.deepEqual(
     WebAssembly.Module.imports(buildersStock).filter(
-      (entry) => entry.module === "runtime_proc" || entry.module === "runtime_fs",
+      (entry) =>
+        entry.module === WasmImportModule.RuntimeProc ||
+        entry.module === WasmImportModule.RuntimeFs,
     ),
     [],
   );
@@ -985,11 +995,15 @@ async function runProcessFixtures(): Promise<void> {
       const imported = WebAssembly.Module.imports(compiled);
       const exported = WebAssembly.Module.exports(compiled);
       assert.ok(
-        imported.some((entry) => entry.module === "runtime_proc" && entry.name === "kill"),
+        imported.some(
+          (entry) => entry.module === WasmImportModule.RuntimeProc && entry.name === "kill",
+        ),
         `${name}: kill-only guest must import runtime_proc.kill`,
       );
       assert.ok(
-        !imported.some((entry) => entry.module === "runtime_proc" && entry.name === "claim_signal"),
+        !imported.some(
+          (entry) => entry.module === WasmImportModule.RuntimeProc && entry.name === "claim_signal",
+        ),
         `${name}: kill-only guest must not pull signal handler dispatch imports`,
       );
       assert.ok(
