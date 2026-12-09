@@ -4,9 +4,10 @@ import { type BufferExports, instantiate } from "../browser/net/network.buffer.j
 
 /**
  * The translated module grows by copying its whole memory into a new ArrayBuffer. The trace runs
- * synchronously, so Bun never collects between ticks and the dead copies pile up: about 3.7 GiB
- * of them beside 554 MiB of live memory at the last slab. Collect each copy as soon as the
- * module replaces it, so the control holds only the memory the trace proves.
+ * synchronously, so the replaced copies pile up faster than Bun reclaims them, and the control's
+ * total peak RSS reached about 3.8 GiB for a module that ends at 8,730 pages (546 MiB). Collect
+ * each copy as soon as the module replaces it, so the control holds only the memory the trace
+ * proves.
  */
 function collectingReplacedBuffers(memory: BufferExports["memory"]) {
   let current = memory.buffer;
