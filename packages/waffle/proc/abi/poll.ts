@@ -3,7 +3,6 @@ import {
   dataViewGetBigUint64,
   dataViewGetUint32,
   isSharedArrayBuffer,
-  objectFreeze,
   SetConstructor,
   setAdd,
   setHas,
@@ -17,16 +16,13 @@ import {
   type Readiness,
   type Stream,
 } from "../../core/descriptors.js";
+import { objectFreeze } from "../intrinsics/core.js";
 import { EFAULT, ENOSYS } from "../../core/control/errno.js";
 import { RestartClass, type RestartClassValue } from "../../core/control/signal-restart.js";
 import type { FileSystem } from "../../core/filesystem.js";
 import { ProcessErrno } from "../types.js";
 import type { ProcessService } from "../abi.js";
 import { NodeKinds } from "../../core/node-kinds.js";
-
-/** What a poll subscription waits on in the filesystem: a pending I/O, a ready file, or nothing. */
-export const PollFilesystemWait = objectFreeze({ PENDING: "pending", FILE: "file", NONE: "none" });
-export type PollFilesystemWait = (typeof PollFilesystemWait)[keyof typeof PollFilesystemWait];
 
 export const PollKind = {
   FD_READ: 0,
@@ -140,10 +136,18 @@ export function pollRestartClass(
   return RestartClass.SYS;
 }
 
+/** What a filesystem-backed subscription is waiting on: nothing, an in-flight read or write, or a file. */
+export const FilesystemWait = objectFreeze({
+  PENDING: "pending",
+  FILE: "file",
+  NONE: "none",
+} as const);
+export type FilesystemWait = (typeof FilesystemWait)[keyof typeof FilesystemWait];
+
 export interface PollScanCallbacks {
   checkFatal(): void;
   readiness(sub: Subscription, timeout: number): Readiness | null;
-  pollFilesystemWait(sub: Subscription): PollFilesystemWait;
+  pollFilesystemWait(sub: Subscription): FilesystemWait;
 }
 
 export function scanPollSubscriptions(
@@ -176,8 +180,8 @@ export function scanPollSubscriptions(
     }
     if (!hasFsSignal) continue;
     const fsWait = callbacks.pollFilesystemWait(sub);
-    if (fsWait === PollFilesystemWait.NONE) allFs = false;
-    else if (fsWait === PollFilesystemWait.PENDING) {
+    if (fsWait === FilesystemWait.NONE) allFs = false;
+    else if (fsWait === FilesystemWait.PENDING) {
       waitOnFs = true;
       sawFile = true;
     } else sawFile = true;

@@ -7,7 +7,7 @@ import type {
 } from "../../group/state.js";
 import { issuedGroupState, requireGroupPlan } from "../../link/issuance.js";
 import type { SharedLinkPlan } from "../../link/image.js";
-import type { Headroom } from "../../memory/reservations.js";
+import { GroupPlan, type Headroom } from "../../memory/reservations.js";
 import { controlLoad } from "../../proc/control.js";
 import { directoryProcesses } from "../../proc/directory.js";
 import type { ProcessObservationSource } from "../../proc/observation.js";
@@ -138,7 +138,7 @@ export class GroupMembership {
                 this.options.memoryGroups?.maximumPages,
               ),
             }
-          : "join",
+          : GroupPlan.JOIN,
       connection: false,
       controls: false,
     });

@@ -8,6 +8,7 @@ import {
   type SharedGuestBacking,
   type BackingContinuation,
   type LaunchedTicket,
+  GroupPlan,
 } from "../memory/reservations.js";
 import type { ThreadModuleDeclaration } from "../memory/declarations.js";
 import { serializeOutcome } from "../proc/outcome.js";
@@ -249,7 +250,7 @@ export class RuntimeThreadOwner {
           generation: this.options.context.generation,
         },
       },
-      group: "none",
+      group: GroupPlan.NONE,
       connection,
       controls: true,
     });

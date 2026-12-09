@@ -1,16 +1,6 @@
 {
   "entries": [
     {
-      "key": "scattered-string-domain .::call",
-      "allowance": 2,
-      "reason": "raw \"call\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::entry",
-      "allowance": 3,
-      "reason": "raw \"entry\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::error",
       "allowance": 20,
       "reason": "raw \"error\" literals predate scattered-string-domain; move them into a named const domain"
