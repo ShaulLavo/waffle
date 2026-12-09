@@ -97,6 +97,10 @@ function assert(value: unknown, message: string): asserts value {
 }
 type ChildExit = { pid: number; parentPid: number; result: ProcessExit };
 
+function refusedWithENOMEM(exit: ChildExit | undefined): boolean {
+  return exit?.result.kind === "start-failed" && exit.result.error === "ENOMEM";
+}
+
 /**
  * Child exits in the order the supervisor reports them. A refused child's report is delivered on
  * its own schedule and can trail its parent's exit, so readers wait for the event they need.
@@ -367,10 +371,8 @@ export async function runExecIntegration(options: {
       : undefined;
     if (control) {
       assert(
-        failed?.result.kind === "start-failed" && failed.result.error === "ENOMEM",
-        `spawn-and-wait control did not receive ENOMEM: ${
-          failed ? JSON.stringify(failed.result) : "no start-failed event"
-        }; caller ${JSON.stringify(result)}; exits ${JSON.stringify(exits)}; workers ${workers.length}; events ${JSON.stringify(events)}; errors ${errors.map(String).join("; ")}`,
+        refusedWithENOMEM(failed),
+        `spawn-and-wait control did not receive ENOMEM: ${JSON.stringify(failed)}; caller ${JSON.stringify(result)}; workers ${workers.length}; events ${JSON.stringify(events)}; errors ${errors.map(String).join("; ")}`,
       );
       assert(workers.length === 1, "refused spawn constructed a target Worker");
     } else {
