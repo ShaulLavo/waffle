@@ -29,7 +29,7 @@ function questionName(message: Buffer): string {
   return labels.join(".").toLowerCase();
 }
 
-function ipv6Bytes(address: string): Buffer {
+export function ipv6Bytes(address: string): Buffer {
   const [head = "", tail = ""] = address.split("::");
   const parts = (text: string) => (text ? text.split(":") : []);
   const last = parts(address.includes("::") ? tail : head).at(-1) ?? "";

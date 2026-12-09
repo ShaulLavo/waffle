@@ -381,7 +381,7 @@
         "NodeRelayOptions"
       ],
       "slice": "S7",
-      "reason": "Obsolete: ./node keeps only createNodeWebSocket"
+      "reason": "Obsolete: ./node keeps only the client adapters createNodeWebSocket and createNodeFetch"
     },
     {
       "path": "packages/waffle-relay/tests/relay.test.ts",

@@ -23,9 +23,15 @@ Save the operator configuration as JSON and point `waffle-relay serve --config` 
 Use an owner-owned regular file with mode 0600 for the signing secret. A protected
 `WAFFLE_RELAY_TOKEN_SECRET` environment binding can supply it instead. Mint short-lived tokens in
 the authenticated app, scoped to the user's allowed destinations. To enable the server's optional
-issuer, configure `tcp.issuer` with `credentialFile`, `ttlSeconds` and an exact destination list.
+issuer, configure `tcp.issuer` with `credentialFile`, `ttlSeconds`, an exact destination list and,
+for UDP, an exact `udp` list.
 Use a separate credential, supplied by the file or by `WAFFLE_RELAY_ISSUER_CREDENTIAL`, and put
 `/v1/tcp/token` behind the app's authenticated boundary.
+
+Mark a destination `"udp": true` to grant UDP to it as well as TCP. Guests resolve names through
+`POST /v1/dns`, which by default answers only the destinations' hostnames. Add
+`"dns": { "public": true }` at the top level to answer any public name; tokens can still narrow it.
+The route asks the system resolver, or the `tcp.resolver.nameservers` list when it is set.
 
 Put the HTTP listener behind an HTTPS proxy that preserves Origin and WebSocket upgrades. To
 enable WebTransport, configure `tcp.webtransport` and publish its UDP listener separately.

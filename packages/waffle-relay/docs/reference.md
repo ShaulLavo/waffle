@@ -1,21 +1,31 @@
 # Relay reference
 
 - `@waffle-os/relay` exports `createRelayConnect`, `RelayConnectError`, `RelayConnectOptions`,
-  `TcpTarget`, `TcpRemote` and `TcpStream`.
-- `@waffle-os/relay/node` exports `createNodeWebSocket` for Node and Bun clients.
+  `RelayFetch`, `TcpTarget`, `TcpRemote` and `TcpStream`.
+- `@waffle-os/relay/node` exports `createNodeWebSocket` and `createNodeFetch` for Node and Bun
+  clients.
 - `@waffle-os/relay/token` exports `mintRelayToken` for trusted token issuers.
 
 ## TCP client
 
-`createRelayConnect({ endpoint, getToken, carriers?, webSocket?, windowBytes?, connectTimeoutMs? })` returns `{ connect, carrier, revoke, close }`. It imports no Waffle outbound connector module. Its stream shape is structurally compatible with a page-owned connector.
+`createRelayConnect({ endpoint, getToken, carriers?, webSocket?, fetch?, windowBytes?, connectTimeoutMs? })` returns `{ connect, resolve, carrier, revoke, close }`. It imports no Waffle outbound connector module. Its stream shape is structurally compatible with a page-owned connector.
 
 `endpoint` is an HTTPS root URL without credentials, query or fragment. HTTP is accepted only for `localhost`, `127.0.0.1` and `[::1]`. `getToken` runs for every connect. Tokens never enter the URL or guest state. Both carrier implementations load dynamically on the first connection. The default order is `["webtransport", "websocket"]`. WebTransport selection includes authenticated discovery, a ready session and creation of a bidirectional stream. That carrier setup has a three-second deadline. An unavailable API, invalid hash, discovery failure, session failure, stream-creation failure or setup timeout can select one WebSocket attempt before the open header is submitted. If setup fails on a reused WebTransport session, that connect falls back without starting cooldown. The client takes the old session out of selection and lets its streams drain while the next connect opens a fresh session. One retired session can drain at a time. While that slot is occupied, another session with a failed allocation stays selectable. Only a failed probe on a session created for that connect can start the five-minute WebSocket preference. Submitting the open header hands the target dial to the relay. From then on only the client deadline below applies, so a target that takes longer than three seconds to accept still opens over WebTransport, and a target timeout reports `ETIMEDOUT`. A failure after header submission is final, even if no reply arrived: the client never sends a second header and never falls back to WebSocket for that connect. A later independent connect can establish a fresh session. No established byte stream is replayed.
 
-Browsers supply Origin. Node and Bun pass `webSocket: createNodeWebSocket(origin)`, imported from `@waffle-os/relay/node`. This adapter sets the exact page origin, disables compression and redirects, and caps messages at 64 KiB plus one type byte. A custom `webSocket` factory is a trusted host adapter, not guest input.
+Browsers supply Origin. Node and Bun pass `webSocket: createNodeWebSocket(origin)`, imported from `@waffle-os/relay/node`. This adapter sets the exact page origin, disables compression and redirects, and caps messages at 64 KiB plus one type byte. For the HTTP routes (`resolve` and WebTransport discovery) they pass `fetch: createNodeFetch(origin)`, which sends the same origin. Custom `webSocket` and `fetch` functions are trusted host adapters, not guest input.
 
 `connect({ host, port }, signal)` resolves after the successful open reply. The result contains `readable`, `writable`, `remote` and diagnostic `counters`. Reader EOF is the target's FIN. Writer close sends FIN without ending reads. Abort, carrier loss and revocation reset the connection. Reader cancellation normally resets too. After writer FIN, reader cancellation instead discards replies while preserving already-sent uploads until both FINs or the drain deadline. Established connections never reconnect. `revoke()` fences admission synchronously. `close()` also joins allocated carrier cleanup. A caller-aborted connection retains the caller's abort reason. Other failures use redacted `RelayConnectError.code` values.
 
 The 15 second client deadline includes token retrieval, lazy loading, carrier setup and open. The signal remains attached after open. The client does not retain a failed carrier for a later attempt. A late token result cannot create a carrier after revocation. Native adapters request force termination within the cleanup budget. Browsers expose no force-terminate API. Unsettled cleanup rejects `close()` and remains tracked rather than claiming release. The caller owns queued `WritableStream` writes and must await each write rather than enqueue an unbounded series.
+
+## DNS client
+
+`resolve(query, signal)` sends one DNS message (12 bytes to 4 KiB) to `POST /v1/dns` and resolves
+with the relay's reply bytes. It takes a fresh token from `getToken`, sends it only in the
+`Authorization` header, and shares the connect deadline, `revoke()` and `close()`. A refused
+request rejects with `RelayConnectError`: `EACCES` for auth or Origin, `ECONNREFUSED` for a limit,
+`ETIMEDOUT` at the deadline, `ENETUNREACH` when the relay is unreachable or shutting down, and
+`ECONNRESET` for a malformed query or reply. DNS outcomes such as `NXDOMAIN` arrive as replies.
 
 ## Native server
 
@@ -23,7 +33,9 @@ The 15 second client deadline includes token retrieval, lazy loading, carrier se
 numeric `listen` address and an exact `allowedOrigins` list. `tcp.tokenSecretFile` names the
 owner-owned mode-0600 signing key, with at least 32 bytes. A protected
 `WAFFLE_RELAY_TOKEN_SECRET` environment binding takes precedence. `tcp.destinations` defaults to
-an empty list. Each entry has `{ host, port, connect?, allowMail? }`. An optional numeric loopback
+an empty list. Each entry has `{ host, port, connect?, allowMail?, udp? }`. Every entry grants TCP;
+`udp: true` also grants UDP to the same key. `dns.public: true` lets `/v1/dns` answer any public
+name, not only the entries' names. An optional numeric loopback
 `diagnostics` listener serves machine-readable counters. Enable WebTransport with `tcp.webtransport`.
 See [hosting](hosting.md) for a complete config.
 
@@ -37,11 +49,36 @@ TCP requests require one canonical non-null Origin matching `allowedOrigins` exa
 
 ## TCP tokens and issuer
 
-`@waffle-os/relay/token` exports `mintRelayToken(secret, claims)`. Claims contain integer Unix-second `exp`, optional printable opaque `sub` of at most 128 characters, and optional `dst` with at most 128 structured destination keys. Scope can narrow the server allowlist, never widen it. Omitted scope still requires the server allowlist.
+`@waffle-os/relay/token` exports `mintRelayToken(secret, claims)`. Claims contain integer Unix-second `exp`, optional printable opaque `sub` of at most 128 characters, and optional `dst` (TCP) and `udp` (UDP) scopes, each with at most 128 structured destination keys. Scope can narrow the server allowlist, never widen it. An omitted `dst` keeps the whole TCP allowlist; an omitted `udp` grants no UDP; an empty list grants nothing for its transport. A TCP-only token never authorizes UDP, and the relay checks the token, then the allowlist, for the transport in use.
 
 The format is `v1.<base64url(JSON claims)>.<base64url(HMAC-SHA256)>`. The MAC input is `waffle-relay-tcp-v1.` followed by the encoded payload. The server verifies the MAC with HMAC-SHA256. `now >= exp` rejects without grace. Expiry beyond 24 hours also fails. Invalid tokens return only `relay-auth`.
 
-The optional issuer is `{ credentialFile, ttlSeconds, destinations }`. Its credential differs from the TCP secret and is at least 32 bytes. Its explicit destination scope must be a subset of the relay allowlist. `POST /v1/tcp/token` requires that separate bearer credential and an allowed Origin. The JSON body is `{ sub, dst }`. Requested scope must be within the issuer scope. The issuer never authorizes a request merely because it arrived over a private network. It is absent in development mode.
+The optional issuer is `{ credentialFile, ttlSeconds, destinations, udp? }`. Its credential differs from the TCP secret and is at least 32 bytes. Its `destinations` scope must be a subset of the relay allowlist, and its `udp` scope a subset of the entries with `udp: true`. `POST /v1/tcp/token` requires that separate bearer credential and an allowed Origin. The JSON body is `{ sub, dst, udp? }`. Each requested scope must be within the issuer's scope for that transport. The issued token always carries both claims, so a UDP-only token has `dst: []`. The issuer never authorizes a request merely because it arrived over a private network. It is absent in development mode.
+
+## DNS route
+
+`POST /v1/dns` shares the issuer's Origin, CORS and preflight handling. It requires a bearer relay
+token and `Content-Type: application/dns-message`. The body is one query of at most 4 KiB, with
+exactly one class-IN question and no records other than OPT. A missing or invalid token is 401,
+another content type 415, a larger body 413 and any other malformed request 400, each with
+`{ code }`. Every request counts as one attempt against the subject's `attemptsPerMinute` and holds
+one of its `maxConnectionsPerSubject` slots until the reply; over either limit is 429 `limit`.
+
+A name resolves only inside operator DNS scope ∩ token DNS scope. Operator scope is the entries'
+hostnames, or every public name with `dns.public`. Public names exclude `localhost`, `local`,
+`internal`, `home.arpa`, `invalid`, `onion`, `alt` and reverse names of non-global addresses. Token
+scope is the operator scope when both claims are absent. Otherwise it is the hostnames of each
+present claim, plus the entries' hostnames when `dst` is absent. A name outside scope gets
+`NXDOMAIN` with Extended DNS Error 18 (Prohibited), and the relay sends no upstream query.
+
+Question types A, AAAA, CNAME, TXT, MX, SRV, PTR and CAA go to the relay's resolver within
+`connectTimeoutMs`; other types get `NOTIMP`. A resolver failure or timeout is `SERVFAIL`. The
+relay rebuilds every reply: the request's ID and question, the upstream response code, and only the
+CNAME chain from the question name plus the supported records of the chain's last name. Authority
+and Additional are dropped. OPT appears only when the request had one, advertising 1232 bytes. For
+a name without a `connect` override, any non-global A or AAAA answer turns the reply into
+`NXDOMAIN` with Extended DNS Error 15 (Blocked). An override name answers with the resolver's view.
+A DNS answer grants no TCP or UDP destination.
 
 ## TCP protocol v1
 

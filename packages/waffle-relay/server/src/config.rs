@@ -1,8 +1,9 @@
 //! `serve --config` loading and strict validation. The result is one immutable snapshot, fully
 //! validated before any listener binds.
 //!
-//! The file extends the TypeScript relay config with native resolver, diagnostics and
-//! WebTransport session-idle settings. Unknown fields fail, and an explicit `null` is a type error.
+//! The file extends the TypeScript relay config with native resolver, diagnostics, WebTransport
+//! session-idle, UDP grant and DNS scope settings. Unknown fields fail, and an explicit `null` is a
+//! type error.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -59,6 +60,15 @@ struct RawConfig {
     tcp: RawTcp,
     #[serde(default, deserialize_with = "present")]
     diagnostics: Option<RawAddress>,
+    #[serde(default, deserialize_with = "present")]
+    dns: Option<RawDns>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDns {
+    #[serde(default, deserialize_with = "present")]
+    public: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +104,8 @@ struct RawDestination {
     connect: Option<RawAddress>,
     #[serde(default, deserialize_with = "present")]
     allow_mail: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    udp: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +116,8 @@ struct RawIssuer {
     ttl_seconds: Number,
     #[serde(default, deserialize_with = "present")]
     destinations: Option<Vec<RawDestination>>,
+    #[serde(default, deserialize_with = "present")]
+    udp: Option<Vec<RawDestination>>,
 }
 
 #[derive(Deserialize)]
@@ -185,7 +199,9 @@ pub fn load(path: &Path, env: &dyn Environment) -> Result<ServeConfig, String> {
         .map(nameservers)
         .transpose()?
         .unwrap_or_default();
-    let policy = Policy::new(secret.as_bytes(), destinations, issuer, limits, origins)?;
+    let dns_public = raw.dns.and_then(|dns| dns.public) == Some(true);
+    let policy = Policy::new(secret.as_bytes(), destinations, issuer, limits, origins)?
+        .with_public_dns(dns_public);
     Ok(ServeConfig {
         listen,
         diagnostics,
@@ -281,6 +297,7 @@ fn destination(raw: &RawDestination, field: &str) -> Result<DestinationEntry, St
         target: granted,
         connect,
         allow_mail: raw.allow_mail == Some(true),
+        udp: raw.udp == Some(true),
     })
 }
 
@@ -319,10 +336,13 @@ fn issuer_from(raw: &RawIssuer, env: &dyn Environment) -> Result<Issuer, String>
         .and_then(|value| u32::try_from(value).ok())
         .ok_or("tcp.issuer.ttlSeconds must be an integer from 1 through 86400")?;
     let scope = destinations(raw.destinations.as_deref(), "tcp.issuer.destinations")?;
+    let udp = destinations(raw.udp.as_deref(), "tcp.issuer.udp")?;
+    let targets = |entries: Vec<DestinationEntry>| entries.into_iter().map(|entry| entry.target);
     Ok(Issuer {
         credential,
         ttl_seconds,
-        destinations: scope.into_iter().map(|entry| entry.target).collect(),
+        destinations: targets(scope).collect(),
+        udp: targets(udp).collect(),
     })
 }
 

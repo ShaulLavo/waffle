@@ -8,6 +8,7 @@ pub mod admission;
 pub mod cli;
 pub mod config;
 pub mod destination;
+pub mod dns;
 pub mod error;
 pub mod flows;
 pub mod head;

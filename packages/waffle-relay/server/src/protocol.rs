@@ -15,6 +15,7 @@ use crate::js;
 pub const TCP_PATH: &str = "/v1/tcp";
 pub const TOKEN_PATH: &str = "/v1/tcp/token";
 pub const SESSION_PATH: &str = "/v1/tcp/session";
+pub const DNS_PATH: &str = "/v1/dns";
 /// The protocol maximum for an open header; `tcp.limits.maxOpenBytes` may only lower it.
 pub const MAX_OPEN_BYTES: usize = 8192;
 pub const MAX_DATA_BYTES: usize = 65_536;

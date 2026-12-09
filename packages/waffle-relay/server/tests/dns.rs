@@ -16,7 +16,7 @@ use waffle_relay_server::admission::Admissions;
 use waffle_relay_server::destination::Target;
 use waffle_relay_server::error::TcpErrorCode;
 use waffle_relay_server::policy::{DestinationEntry, Limits, OpenRequest, Policy};
-use waffle_relay_server::resolver::{Retry, SystemResolver};
+use waffle_relay_server::resolver::{Exchange, Retry, SystemResolver};
 use waffle_relay_server::token::{self, TokenKey};
 
 const SECRET: [u8; 32] = [9; 32];
@@ -177,6 +177,7 @@ fn relay_on(resolver: SystemResolver, names: &[&str], connect_timeout_ms: u32) -
             },
             connect: None,
             allow_mail: false,
+            udp: false,
         })
         .collect();
     let limits = Limits {
@@ -764,4 +765,94 @@ async fn a_truncated_reply_and_its_tcp_retry_share_one_query_budget() {
     assert_eq!(open(&relay, host).await, Ok("8.8.4.4:5432".into()));
     assert!(retried.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(count(&standby), 1);
+}
+
+fn question(name: &str, record_type: RecordType) -> hickory_proto::op::Query {
+    hickory_proto::op::Query::query(Name::from_ascii(name).unwrap(), record_type)
+}
+
+/// The raw exchange returns the first decisive reply's code and its whole Answer section; the
+/// route filters it. It asks the question once per nameserver, without chasing aliases.
+#[tokio::test]
+async fn the_raw_exchange_returns_the_upstream_answer_section() {
+    use hickory_proto::rr::rdata::TXT;
+    let name = Name::from_ascii("www.relay.test.").unwrap();
+    let records = vec![
+        Record::from_rdata(
+            name.clone(),
+            60,
+            RData::CNAME(CNAME(Name::from_ascii("edge.relay.test.").unwrap())),
+        ),
+        Record::from_rdata(
+            name.clone(),
+            60,
+            RData::TXT(TXT::try_new([b"v".to_vec()].into_iter()).unwrap()),
+        ),
+    ];
+    let mut entries = Zone::new();
+    entries.insert(
+        ("www.relay.test.".into(), RecordType::TXT),
+        Reply::Records(records.clone()),
+    );
+    entries.insert(
+        ("broken.relay.test.".into(), RecordType::A),
+        Reply::Code(ResponseCode::FormErr),
+    );
+    let upstream = fixture(entries).await;
+    let resolver = resolver(&[&upstream], 1);
+    assert_eq!(
+        resolver
+            .exchange(&question("www.relay.test.", RecordType::TXT))
+            .await,
+        Exchange::Answered {
+            code: ResponseCode::NoError,
+            answers: records,
+        }
+    );
+    assert_eq!(
+        resolver
+            .exchange(&question("missing.relay.test.", RecordType::A))
+            .await,
+        Exchange::Answered {
+            code: ResponseCode::NXDomain,
+            answers: Vec::new(),
+        }
+    );
+    assert_eq!(
+        resolver
+            .exchange(&question("broken.relay.test.", RecordType::A))
+            .await,
+        Exchange::Failed
+    );
+    assert_eq!(count(&upstream), 3);
+}
+
+#[tokio::test]
+async fn a_failed_raw_exchange_moves_to_the_next_nameserver() {
+    let (first, second) = pair(
+        "db.relay.test",
+        Reply::Code(ResponseCode::ServFail),
+        ips(&["8.8.8.8"]),
+    )
+    .await;
+    let failover = resolver(&[&first, &second], 1);
+    let exchange = failover
+        .exchange(&question("db.relay.test.", RecordType::A))
+        .await;
+    let Exchange::Answered { code, answers } = exchange else {
+        panic!("{exchange:?}");
+    };
+    assert_eq!(code, ResponseCode::NoError);
+    assert_eq!(answers[0].data.ip_addr(), Some("8.8.8.8".parse().unwrap()));
+    assert_eq!((count(&first), count(&second)), (1, 1));
+
+    let silent = fixture(zone(&[("db.relay.test", Reply::Silent, Reply::Silent)])).await;
+    let resolver = resolver(&[&silent], 2);
+    assert_eq!(
+        resolver
+            .exchange(&question("db.relay.test.", RecordType::A))
+            .await,
+        Exchange::Failed
+    );
+    assert_eq!(count(&silent), 2);
 }

@@ -152,7 +152,7 @@ pub struct SystemResolver {
 }
 
 /// The limit on CNAME hops within one reply and on follow-up questions per family.
-const MAX_CHAIN: usize = 8;
+pub(crate) const MAX_CHAIN: usize = 8;
 
 impl SystemResolver {
     /// `nameservers` replaces the system list and its options when non-empty.
@@ -732,6 +732,82 @@ mod linux_udp {
     }
 }
 
+/// What a raw message exchange learned: the first decisive reply's code and Answer section, or
+/// that every nameserver failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exchange {
+    /// A NOERROR or NXDOMAIN reply (or a hosts-file answer). The Answer section is the upstream's,
+    /// unfiltered; the caller rebuilds the reply it returns.
+    Answered {
+        code: ResponseCode,
+        answers: Vec<Record>,
+    },
+    /// No nameserver answered decisively within its budget.
+    Failed,
+}
+
+impl SystemResolver {
+    /// Asks one question as given, with the same hosts file, nameserver order, attempts and
+    /// per-query budget as [`Resolve::lookup`], and returns the upstream Answer section. It does not
+    /// chase CNAME chains: the upstream recursive resolver answers with the chain it found. The
+    /// caller bounds the whole exchange with its own deadline.
+    pub async fn exchange(&self, query: &Query) -> Exchange {
+        if let Some(lookup) = self.hosts.lookup_static_host(query) {
+            return Exchange::Answered {
+                code: ResponseCode::NoError,
+                answers: lookup.answers().to_vec(),
+            };
+        }
+        for _ in 0..self.attempts {
+            for server in &self.servers {
+                if let Some(exchange) = self.exchange_once(server, query).await {
+                    return exchange;
+                }
+            }
+        }
+        Exchange::Failed
+    }
+
+    /// One query to one nameserver within `timeout`, as [`SystemResolver::query`] bounds it. `None`
+    /// sends the question to the next nameserver.
+    async fn exchange_once(
+        &self,
+        server: &NameServerPool<OneQuery>,
+        query: &Query,
+    ) -> Option<Exchange> {
+        let deadline = Instant::now() + self.timeout;
+        let mut replies = server.lookup(query.clone(), self.request);
+        let reply = tokio::time::timeout_at(deadline, replies.next()).await;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match reply {
+            Ok(Some(Ok(response))) => {
+                exchanged(response.metadata.response_code, response.answers.clone())
+            }
+            Ok(Some(Err(NetError::Dns(DnsError::NoRecordsFound(records))))) => {
+                exchanged(records.response_code, Vec::new())
+            }
+            Ok(Some(Err(NetError::Dns(DnsError::ResponseCode(code))))) => {
+                exchanged(code, Vec::new())
+            }
+            Ok(Some(Err(_)) | None) | Err(_) => None,
+        }
+    }
+}
+
+/// The same split as [`coded`]: a server failure tries the next nameserver, NOERROR and NXDOMAIN
+/// answer, and any other code fails the exchange.
+fn exchanged(code: ResponseCode, answers: Vec<Record>) -> Option<Exchange> {
+    match code {
+        ResponseCode::NoError | ResponseCode::NXDomain => {
+            Some(Exchange::Answered { code, answers })
+        }
+        ResponseCode::ServFail | ResponseCode::NotImp | ResponseCode::Refused => None,
+        _ => Some(Exchange::Failed),
+    }
+}
+
 /// What one query to one nameserver decided.
 enum Step {
     Done(Answer),
@@ -891,6 +967,7 @@ mod tests {
                 port: 5432,
             },
             connect: None,
+            udp: false,
         }
     }
 
@@ -1025,6 +1102,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 15432,
             }),
+            udp: false,
         };
         assert_eq!(
             run(&overridden, &unused).await,

@@ -28,6 +28,8 @@ export class RelayConnectError extends Error {
     this.name = "RelayConnectError";
   }
 }
+/** The relay client's HTTP transport: `fetch`, or a trusted host adapter that sets Origin. */
+export type RelayFetch = (url: string, init: RequestInit) => Promise<Response>;
 export class TcpFailure extends Error {
   constructor(readonly code: TcpErrorCode) {
     super(code);
