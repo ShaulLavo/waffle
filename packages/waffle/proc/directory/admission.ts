@@ -99,7 +99,9 @@ export const PROCESS_SIGCHLD_FLAGS = PROCESS_ID + 10;
 export const PROCESS_SIGCHLD_INFO = PROCESS_ID + 11;
 /** SIGCHLD info word of a row that has reported no child state change. */
 export const NO_SIGCHLD_INFO = 0n;
-export const PROCESS_WORDS = PROCESS_ID + 12;
+/** The process arbiter (`proc/directory/arbiter.ts`): `RUNNING`, `EXECING(tid)` or `EXITING`. Zeroed on row reuse. */
+export const PROCESS_ARBITER = PROCESS_ID + 12;
+export const PROCESS_WORDS = PROCESS_ID + 13;
 export const JOB_WORDS = 10;
 
 export const SigchldFlags = objectFreeze({

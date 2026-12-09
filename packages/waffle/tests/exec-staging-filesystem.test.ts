@@ -12,6 +12,7 @@ import {
   declareSharedMemoryPlatform,
   type RuntimeReservations,
 } from "../memory/reservations.js";
+import { PARK_LANE_BYTES } from "../core/control/park-lane.js";
 import { runCommand } from "../proc/command-runner.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import type { HostCommand } from "../proc/command.js";
@@ -677,9 +678,10 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
-  // Exactly one more successor lane + slot table + its two cells + 4-byte park word fits.
+  // Exactly one more successor lane + slot table + its two cells + park lane fits the budget.
   const available = reservations.snapshot().availableBytes!;
-  const successorBytes = VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES + 2 * VFS_CELL_BYTES + 4;
+  const successorBytes =
+    VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES + 2 * VFS_CELL_BYTES + PARK_LANE_BYTES;
   const filler = reservations.buffer("control", {
     kind: "fixed-buffer",
     length: bytes(available - successorBytes),

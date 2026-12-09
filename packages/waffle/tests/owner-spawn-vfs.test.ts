@@ -199,9 +199,11 @@ test("a sibling listing /proc during the SPAWN_FDS window does not see the stage
   expect(f.diagnostics).toEqual([]);
 });
 
-test("a child whose parent stops before page receipt takes its lane from the page reservation", async () => {
+test("a child whose parent is killed before page receipt takes its lane from the page reservation", async () => {
   const f = await fixture();
   await f.fs.writeFile("/data", "abc");
+  // The page's charges before the parent's grant exists, and after it is gone.
+  const settled = f.charges();
   const parent = await f.source();
   await f.inherit(parent, 5, "/data");
   f.owner.hold();
@@ -209,12 +211,15 @@ test("a child whose parent stops before page receipt takes its lane from the pag
     parent.pid,
     guestRequest({ fds: [{ parent: 5, child: 3 }] }),
   );
-  // The parent stops and is reaped while the launch payload is still in flight.
-  expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
-  await f.fs.drain();
-  await collectGarbage();
-  const settled = f.charges();
+  // The parent is killed and its image retired while the launch payload is still in flight.
+  // The owner's acknowledgement follows the payload on its FIFO channel, so the parent's
+  // physical stop completes only after the page received it.
+  const retiring = f.retire(parent);
+  await until(() => f.owner.holds("image-settled"), "the owner's retirement");
   await f.owner.deliver();
+  expect(await retiring).toMatchObject({ kind: "signaled", code: 9 });
+  await f.fs.drain();
+  await collectGarbage(() => f.charges() <= settled + 1);
   const lane = await useOrphan(f, childPid, parent, settled);
   // The child retired: the page released its lane, and the ledger charge returns with it.
   await until(() => !f.pageLanes().includes(lane), "the page's lane release");
