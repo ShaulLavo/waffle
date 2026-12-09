@@ -116,12 +116,15 @@ export class DurableWriteError extends Error {
   }
 }
 
-export type RuntimeStartupStage =
-  | "opening"
-  | "lock-acquired"
-  | "storage-ready"
-  | "ready"
-  | "failed";
+/** Where a filesystem startup is, as reported to a `RuntimeStartupObserver`. */
+export const RuntimeStartupStage = {
+  Opening: "opening",
+  LockAcquired: "lock-acquired",
+  StorageReady: "storage-ready",
+  Ready: "ready",
+  Failed: "failed",
+} as const;
+export type RuntimeStartupStage = (typeof RuntimeStartupStage)[keyof typeof RuntimeStartupStage];
 
 export type RuntimeStartupObserver = (stage: RuntimeStartupStage, detail?: unknown) => void;
 
