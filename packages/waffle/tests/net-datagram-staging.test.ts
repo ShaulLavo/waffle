@@ -1,11 +1,6 @@
 import { expect, test } from "bun:test";
 import { NetProtocol, NetType } from "../browser/net/endpoints.js";
-import {
-  NET_DATAGRAM_MAX,
-  NET_DOMAIN_INET4,
-  NET_SOL_SOCKET,
-  NET_SO_TYPE,
-} from "../browser/net/socket-lane-layout.js";
+import { NET_DATAGRAM_MAX, NET_DOMAIN_INET4 } from "../browser/net/socket-lane-layout.js";
 import { createRuntimeNetImports } from "../browser/worker/socket-abi.js";
 import {
   KernelSocketStream,
@@ -28,14 +23,13 @@ const HALF = Math.ceil(SPAN / 2);
 interface Spy {
   readonly sent: number[];
   readonly staged: number[];
-  typeQueries: number;
   /** The kernel socket the next `socket()` call returns. */
   next: { fd: number; slotIncarnation: number } | undefined;
 }
 
 /** A client that records the bytes handed to `send` and the receive staging it is given. */
 function spyClient(): { readonly spy: Spy; readonly client: KernelSocketClient } {
-  const spy: Spy = { sent: [], staged: [], typeQueries: 0, next: undefined };
+  const spy: Spy = { sent: [], staged: [], next: undefined };
   const client = {
     pollNotify: new Int32Array(new SharedArrayBuffer(4)),
     socket: () => ({
@@ -52,13 +46,6 @@ function spyClient(): { readonly spy: Spy; readonly client: KernelSocketClient }
     recv: (_grant: unknown, out: Uint8Array) => {
       spy.staged.push(out.byteLength);
       return { errno: SUCCESS, count: 0, length: 0, flags: 0, address: new Uint8Array(0) };
-    },
-    getsockopt: (_grant: unknown, level: number, optname: number) => {
-      expect([level, optname]).toEqual([NET_SOL_SOCKET, NET_SO_TYPE]);
-      spy.typeQueries++;
-      const bytes = new Uint8Array(4);
-      new DataView(bytes.buffer).setInt32(0, NetType.DGRAM, true);
-      return { errno: SUCCESS, bytes };
     },
   };
   return { spy, client: client as unknown as KernelSocketClient };
@@ -78,7 +65,15 @@ test("datagram staging is bounded before any copy, while streams move whole span
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
         ownerToken: 1,
-        endpoints: [{ endpointId: ep.id, cloexec: false, nonBlock: false, rights: 0xffffn }],
+        endpoints: [
+          {
+            endpointId: ep.id,
+            datagram: ep.datagram !== undefined,
+            cloexec: false,
+            nonBlock: false,
+            rights: 0xffffn,
+          },
+        ],
       });
       return slot!;
     };
@@ -116,10 +111,9 @@ test("datagram staging is bounded before any copy, while streams move whole span
     expect(net.recv!(tcp, BUF, SPAN, 0, OUT)).toBe(SUCCESS);
     expect(spy.sent.at(-1)).toBe(SPAN);
     expect(spy.staged.at(-1)).toBe(SPAN);
-    // Sockets the guest created never ask the owner for their type.
-    expect(spy.typeQueries).toBe(0);
 
-    // An inherited datagram socket learns its type from the owner once, then bounds its vectors.
+    // An inherited datagram socket reads its type from its kernel slot, then bounds its vectors.
+    // The spy client has no getsockopt, so a type query to the owner would throw.
     const inherited = await kernelSocket(NetType.DGRAM, NetProtocol.UDP);
     const handle = vfs.adoptKernelFd(inherited.fd, "socket", inherited.slotIncarnation);
     const stream = new KernelSocketStream(client, host, handle);
@@ -129,7 +123,6 @@ test("datagram staging is bounded before any copy, while streams move whole span
     expect(stream.read(vectors())).toBe(0);
     expect(spy.staged.at(-1)).toBe(NET_DATAGRAM_MAX);
     expect(stream.filetype()).toBe(FT_SOCKET_DGRAM);
-    expect(spy.typeQueries).toBe(1);
     vfs.release(handle);
   } finally {
     vfs.dispose();

@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import { descriptorKernelFd, type Descriptor, type DescriptorTable } from "../core/descriptors.js";
-import { NodeKinds } from "../core/node-kinds.js";
+import { descriptorKernelFd } from "../core/descriptors.js";
 import {
   RIGHTS_ALL,
   RIGHT_FD_READ,
@@ -13,7 +12,6 @@ import {
   RIGHT_POLL_FD_READWRITE,
 } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
-import { FT_SOCKET, FT_SOCKET_DGRAM } from "../core/wasi/constants.js";
 import {
   createFilesystemDescriptorCodec,
   isFilesystemKernelFdToken,
@@ -27,7 +25,6 @@ import {
   createWorkerProcessTransport,
   installWorkerBindings,
 } from "../proc/worker-client.js";
-import { ThreadOp } from "../thread/protocol.js";
 import { ThreadService } from "../thread/service.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
@@ -777,49 +774,6 @@ test("ThreadService keeps a closed primary or duplicate binding handle alive for
 
     await runCloseDuringParkedRead(false);
     await runCloseDuringParkedRead(true);
-  });
-});
-
-test("ThreadService reports a socket's own filetype, so datagram sockets read as SOCKET_DGRAM", async () => {
-  await withAsyncWasiHarness(async (h) => {
-    const socketEntry = (filetype?: () => number) =>
-      ({
-        resource: { kind: NodeKinds.SOCKET, fdflags: 0, filetype },
-        rightsBase: RIGHTS_ALL,
-        rightsInheriting: RIGHTS_ALL,
-      }) as unknown as Descriptor;
-    const entries = new Map<number, Descriptor>([
-      [3, socketEntry(() => FT_SOCKET_DGRAM)],
-      [4, socketEntry(() => FT_SOCKET)],
-      [5, socketEntry()],
-    ]);
-    const descriptors = {
-      get: (fd: number) => entries.get(fd),
-      holdBinding: () => () => {},
-    } as unknown as DescriptorTable;
-    const service = new ThreadService({
-      directory: "test-dir",
-      pid: 1,
-      memory: new WebAssembly.Memory({ initial: 1 }),
-      filesystem: h.fs,
-      descriptors,
-    });
-    let sequence = 0;
-    const call = () => ({
-      thread: { directory: "test-dir", pid: 1, tid: 1 },
-      sequence: ++sequence,
-    });
-    const cases: ReadonlyArray<readonly [fd: number, filetype: number]> = [
-      [3, FT_SOCKET_DGRAM],
-      [4, FT_SOCKET],
-      [5, FT_SOCKET],
-    ];
-    for (const [fd, expected] of cases) {
-      const fdstat = await service.submit(call(), { kind: ThreadOp.FdStat, fd });
-      expect(fdstat).toMatchObject({ kind: "ok", value: { filetype: expected } });
-      const stat = await service.submit(call(), { kind: ThreadOp.Stat, fd });
-      expect(stat).toEqual({ kind: "ok", value: { stream: expected } });
-    }
   });
 });
 

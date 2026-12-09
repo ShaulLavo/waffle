@@ -103,7 +103,7 @@ export type CanonicalOfdResource =
       readonly endpointId: number;
       readonly direction: PipeDirection;
     }
-  | { readonly kind: "socket-end"; readonly endpointId: number }
+  | { readonly kind: "socket-end"; readonly endpointId: number; readonly datagram: boolean }
   | { readonly kind: "tty"; readonly endpointId: number; readonly role: "master" | "slave" }
   | { readonly kind: "device"; readonly deviceKind: number };
 
@@ -186,6 +186,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
   readonly kind: SlotKindValue;
   readonly endpointId: number;
   readonly append: boolean;
+  readonly datagram: boolean;
   readonly accessMask: number;
   readonly relay: boolean;
 } {
@@ -195,6 +196,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         kind: SlotKind.VFS,
         endpointId: 0,
         append: resource.file.append,
+        datagram: false,
         accessMask: accessMaskForVfs(resource.file.access),
         relay: false,
       };
@@ -203,6 +205,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         kind: SlotKind.PIPE,
         endpointId: resource.endpointId,
         append: false,
+        datagram: false,
         accessMask: accessMaskForDirection(resource.direction),
         relay: false,
       };
@@ -211,6 +214,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         kind: SlotKind.SOCKET,
         endpointId: resource.endpointId,
         append: false,
+        datagram: resource.datagram,
         accessMask: SLOT_ACCESS_ALL,
         relay: false,
       };
@@ -219,6 +223,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         kind: SlotKind.TTY,
         endpointId: resource.endpointId,
         append: false,
+        datagram: false,
         accessMask: SLOT_ACCESS_ALL,
         relay: false,
       };
@@ -227,6 +232,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         kind: SlotKind.DEVICE,
         endpointId: resource.deviceKind,
         append: false,
+        datagram: false,
         accessMask: SLOT_ACCESS_ALL,
         // A host stream's callbacks live in the realm that made it. Nothing reads this bit until
         // a lane that misses such a slot reaches it through a relay instead of adopting it.
@@ -1488,6 +1494,7 @@ export class ProcessFdTable {
       cloexec: entry.cloexec,
       nonBlock: entry.ofd.nonBlock,
       append: meta.append,
+      datagram: meta.datagram,
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
       endpointId: meta.endpointId,
       slotIncarnation: entry.slotIncarnation,

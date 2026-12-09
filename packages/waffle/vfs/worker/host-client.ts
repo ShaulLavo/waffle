@@ -977,6 +977,7 @@ export class VfsWorkerHostClient {
   commitSocketSlot(params: {
     readonly reservationId: number;
     readonly endpointId: number;
+    readonly datagram: boolean;
     readonly cloexec: boolean;
     readonly nonBlock: boolean;
     readonly rights: bigint;
@@ -986,6 +987,7 @@ export class VfsWorkerHostClient {
       type: KernelRequestType.COMMIT_SOCKET_SLOT,
       reservationId: params.reservationId,
       endpointId: params.endpointId,
+      datagram: params.datagram,
       cloexec: params.cloexec,
       nonBlock: params.nonBlock,
       rights: params.rights,

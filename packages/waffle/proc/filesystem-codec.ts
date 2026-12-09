@@ -27,6 +27,8 @@ import {
 import { ProcessErrno, ProcessError } from "./types.js";
 import type { WorkerDescriptorCodec, WorkerProcessTransport } from "./worker-client.js";
 import { NodeKinds } from "../core/node-kinds.js";
+import { readSlotDatagram } from "../core/filesystem.js";
+import { FT_SOCKET, FT_SOCKET_DGRAM } from "../core/wasi/constants.js";
 
 /**
  * A source's own kernel fd. Spawn's owner and exec's page clone it into the child's table and
@@ -89,14 +91,25 @@ export interface FilesystemDescriptorCodecOptions {
   readonly importSocket?: (kernelFd: number, handle: number) => Stream;
 }
 
-function passiveKernelSocketStream(handle: number): Stream {
-  return {
+/**
+ * A socket a realm holds without a socket lane: the thread service and page-side hosts. With a
+ * client it reports the filetype the kernel published in the socket's slot, as a lane-backed
+ * socket does.
+ */
+function passiveKernelSocketStream(handle: number, client?: VfsRuntimeClient): Stream {
+  const stream: Stream = {
     kind: NodeKinds.SOCKET,
     kernelHandle: handle,
     read: () => -58,
     write: () => -58,
     readiness: () => ({ readable: false, writable: false, hangup: false }),
-    withHandle: (nextHandle) => passiveKernelSocketStream(nextHandle),
+    withHandle: (nextHandle) => passiveKernelSocketStream(nextHandle, client),
+  };
+  if (!client) return stream;
+  return {
+    ...stream,
+    filetype: () =>
+      readSlotDatagram(client.descriptorControl, handle) ? FT_SOCKET_DGRAM : FT_SOCKET,
   };
 }
 
@@ -165,7 +178,8 @@ export function createFilesystemDescriptorCodec(
         }
         const handle = client.adoptKernelFd(token.kernelFd, "socket");
         const stream =
-          options?.importSocket?.(token.kernelFd, handle) ?? passiveKernelSocketStream(handle);
+          options?.importSocket?.(token.kernelFd, handle) ??
+          passiveKernelSocketStream(handle, client);
         return new OpenDescription(stream, () => {
           client.release(handle);
         });

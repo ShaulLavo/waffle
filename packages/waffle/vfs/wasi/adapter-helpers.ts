@@ -372,6 +372,7 @@ function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
     endpointId: snapshot.endpointId,
     cloexec: snapshot.cloexec,
     nonBlock: snapshot.nonBlock,
+    datagram: snapshot.datagram,
     access: snapshot.access,
   };
 }

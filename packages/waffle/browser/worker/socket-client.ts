@@ -2,14 +2,16 @@ import { EBADF, EINTR, EINVAL, EIO, EMSGSIZE, EPIPE } from "../../core/control/e
 import { FT_SOCKET, FT_SOCKET_DGRAM } from "../../core/wasi/constants.js";
 import type { Readiness, Stream } from "../../core/descriptors.js";
 import { Riflags, type StreamReceive } from "../../core/sock-flags.js";
-import type { DescriptorControl, FileHandle } from "../../core/filesystem.js";
+import {
+  readSlotDatagram,
+  type DescriptorControl,
+  type FileHandle,
+} from "../../core/filesystem.js";
 import {
   atomicsLoad,
   atomicsStore,
   atomicsWait,
   closePort,
-  DataViewConstructor,
-  dataViewGetInt32,
   Int32ArrayConstructor,
   isSharedArrayBuffer,
   postPortMessage,
@@ -48,11 +50,7 @@ import {
   NET_REPLY_RESTART,
   NET_SEND_FLAG_NONBLOCK,
   NET_SOCK_NONBLOCK,
-  NET_SOL_SOCKET,
-  NET_SO_TYPE,
   NET_STATE_DONE,
-  NET_TYPE_DGRAM,
-  NET_TYPE_STREAM,
   NET_STATE_IDLE,
   NET_STATE_PENDING,
   NET_WORD_ADDR_LEN,
@@ -222,15 +220,6 @@ interface SendFrame {
 
 function interruptedRecv(): SocketRecvResult {
   return { errno: EINTR, count: 0, length: 0, flags: 0, address: NO_ADDRESS };
-}
-
-const INT_BYTES = 4;
-
-/** A little-endian `int` socket option value. */
-function readInt32(bytes: Uint8Array): number {
-  const buffer = typedArrayBuffer(bytes);
-  const view = new DataViewConstructor(buffer, typedArrayByteOffset(bytes), INT_BYTES);
-  return dataViewGetInt32(view, 0, true);
 }
 
 function totalChunkLength(chunks: readonly Uint8Array[]): number {
@@ -976,38 +965,30 @@ export class KernelSocketStream implements Stream {
   readonly kernelHandle: FileHandle;
   readonly notification: Int32Array;
   private readonly boundGrant: SocketDescriptorGrant | undefined;
-  /** The wire socket type, once known. It never changes for the life of the socket. */
-  private type: number | undefined;
+  /** Whether the socket is a datagram socket, once read. It never changes for its life. */
+  private datagram: boolean | undefined;
 
   constructor(
     private readonly client: KernelSocketClient,
     private readonly host: KernelSocketStreamHost,
     kernelHandle: FileHandle,
     expectedGrant?: SocketDescriptorGrant,
-    type?: number,
+    datagram?: boolean,
   ) {
     this.kernelHandle = kernelHandle;
     this.notification = client.pollNotify;
     this.boundGrant = expectedGrant ?? resolveSocketGrant(host, kernelHandle);
-    this.type = type;
+    this.datagram = datagram;
   }
 
-  /** Whether this is a datagram socket. An inherited socket asks its owner once. */
+  /** Whether this is a datagram socket, as the kernel published it in the socket's slot. */
   isDatagram(): boolean {
-    this.type ??= this.queryType();
-    return this.type === NET_TYPE_DGRAM;
+    this.datagram ??= readSlotDatagram(this.host.descriptorControl, this.kernelHandle);
+    return this.datagram === true;
   }
 
   filetype(): number {
     return this.isDatagram() ? FT_SOCKET_DGRAM : FT_SOCKET;
-  }
-
-  private queryType(): number | undefined {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
-    if (!grant) return undefined;
-    const res = this.client.getsockopt(grant, NET_SOL_SOCKET, NET_SO_TYPE);
-    if (res.errno !== 0 || typedArrayLength(res.bytes) < INT_BYTES) return undefined;
-    return readInt32(res.bytes);
   }
 
   get fdflags(): number {
@@ -1019,7 +1000,7 @@ export class KernelSocketStream implements Stream {
   }
 
   withHandle(handle: FileHandle): Stream {
-    return new KernelSocketStream(this.client, this.host, handle, undefined, this.type);
+    return new KernelSocketStream(this.client, this.host, handle, undefined, this.datagram);
   }
 
   read(chunks: readonly Uint8Array[]): number {
@@ -1071,7 +1052,7 @@ export class KernelSocketStream implements Stream {
       this.host.release(handle);
       return -EBADF;
     }
-    return new KernelSocketStream(this.client, this.host, handle, acceptedGrant, NET_TYPE_STREAM);
+    return new KernelSocketStream(this.client, this.host, handle, acceptedGrant);
   }
 
   readiness(): Readiness {

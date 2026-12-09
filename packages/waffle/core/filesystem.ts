@@ -2,7 +2,7 @@ import { objectFreeze } from "../proc/intrinsics/core.js";
 import { NodeKinds } from "./node-kinds.js";
 import type { SeekWhence } from "./seek-whence.js";
 import { SyntheticName } from "./synthetic-names.js";
-import type { SlotClosed } from "./slot-closed.js";
+import { SLOT_CLOSED, type SlotClosed } from "./slot-closed.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -358,6 +358,8 @@ export interface SlotCacheSnapshot {
   readonly endpointId?: number;
   readonly cloexec: boolean;
   readonly nonBlock?: boolean;
+  /** The kernel published the slot's socket endpoint as a datagram socket. */
+  readonly datagram?: boolean;
   readonly access: number;
 }
 
@@ -496,6 +498,19 @@ export interface DescriptorControl {
     inheriting: bigint,
     options?: { readonly preopen?: string; readonly kernelRights?: boolean },
   ): SlotGrantView | number;
+}
+
+/**
+ * Whether `handle`'s kernel socket slot holds a datagram socket, as the kernel published it. A
+ * lock-free slot read that never waits on a lane; `undefined` when the slot cannot be read.
+ */
+export function readSlotDatagram(
+  control: DescriptorControl,
+  handle: FileHandle,
+): boolean | undefined {
+  const slot = control.readSlot(handle);
+  if (slot === undefined || slot === SLOT_CLOSED) return undefined;
+  return slot.datagram;
 }
 
 /** Advisory whole-file lock operations matching sys/file.h (flock(2)). */
