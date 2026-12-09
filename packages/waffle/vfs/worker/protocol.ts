@@ -13,6 +13,7 @@ import type {
 } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { type WatchBatchKind } from "../../core/watch-batch-kind.js";
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
 
@@ -674,7 +675,7 @@ export interface KernelWorkerInitResult {
 export interface HostWatchNotification {
   readonly type: "watch-event";
   readonly watchId: number;
-  readonly kind: "events" | "overflow" | "closed";
+  readonly kind: WatchBatchKind;
   readonly events: readonly {
     readonly type: "change" | "rename";
     readonly name: string | null;

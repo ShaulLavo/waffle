@@ -11,13 +11,12 @@ export interface AdmittedModuleDiagnostics {
   readonly nonce: string;
 }
 
-let moduleDiagnostics: WeakMap<WebAssembly.Module, AdmittedModuleDiagnostics> | undefined;
+const moduleDiagnostics = new WeakMap<WebAssembly.Module, AdmittedModuleDiagnostics>();
 
 export function recordAdmittedModuleDiagnostics(
   module: WebAssembly.Module,
   diagnostics: AdmittedModuleDiagnostics,
 ): void {
-  moduleDiagnostics ??= new WeakMap<WebAssembly.Module, AdmittedModuleDiagnostics>();
   moduleDiagnostics.set(module, Object.freeze({ ...diagnostics }));
 }
 
@@ -25,5 +24,5 @@ export function recordAdmittedModuleDiagnostics(
 export function admittedModuleDiagnostics(
   module: WebAssembly.Module,
 ): AdmittedModuleDiagnostics | undefined {
-  return moduleDiagnostics?.get(module);
+  return moduleDiagnostics.get(module);
 }

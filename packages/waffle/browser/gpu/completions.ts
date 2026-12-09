@@ -1,4 +1,4 @@
-import type { ServiceAccess } from "../display/service-readers.js";
+import { ServiceRun, type ServiceAccess } from "../display/service-readers.js";
 import { accessed } from "./access.js";
 import { PayloadDirectory } from "./payload.js";
 import { gpuPayloadLayout } from "../display/generated/graphics-layout.js";
@@ -189,7 +189,7 @@ export class CompletionOwner {
     }
     watchPromise(promise, pending, token);
   }
-  run(work: () => undefined): "ran" | "closed" {
+  run(work: () => undefined): ServiceRun {
     return this.#lifetime.access.run(work);
   }
   settled(token: number): boolean {
@@ -396,7 +396,7 @@ function complete<T>(pending: Pending<T>, token: number, value: T): void {
     }
     return undefined;
   });
-  if (ran === "closed") pending.abandon(value);
+  if (ran === ServiceRun.closed) pending.abandon(value);
 }
 function fail<T>(pending: Pending<T>, token: number, error: unknown): void {
   const owner = pending.owner,

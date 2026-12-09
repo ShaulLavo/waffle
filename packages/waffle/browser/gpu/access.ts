@@ -1,4 +1,4 @@
-import type { ServiceAccess } from "../display/service-readers.js";
+import { ServiceRun, type ServiceAccess } from "../display/service-readers.js";
 
 /** Service-local lease. Sealing cannot erase an older frame's destination or locals. */
 export class ConnectionAccess implements ServiceAccess {
@@ -11,10 +11,10 @@ export class ConnectionAccess implements ServiceAccess {
     private readonly wake: () => void,
     private readonly retirement: ServiceAccess = service,
   ) {
-    this.cleanup = { run: (work) => (this.#settling ? retirement.run(work) : "closed") };
+    this.cleanup = { run: (work) => (this.#settling ? retirement.run(work) : ServiceRun.closed) };
   }
-  settle(work: () => undefined): "ran" | "closed" {
-    if (this.#live || this.#active || this.#settling) return "closed";
+  settle(work: () => undefined): ServiceRun {
+    if (this.#live || this.#active || this.#settling) return ServiceRun.closed;
     return this.retirement.run(() => {
       this.#settling = true;
       try {
@@ -34,8 +34,8 @@ export class ConnectionAccess implements ServiceAccess {
   seal(): void {
     this.#live = false;
   }
-  run(work: () => undefined): "ran" | "closed" {
-    if (!this.#live) return "closed";
+  run(work: () => undefined): ServiceRun {
+    if (!this.#live) return ServiceRun.closed;
     let ran = false;
     this.service.run(() => {
       if (!this.#live) return undefined;
@@ -49,7 +49,7 @@ export class ConnectionAccess implements ServiceAccess {
       }
       return undefined;
     });
-    return ran ? "ran" : "closed";
+    return ran ? ServiceRun.ran : ServiceRun.closed;
   }
 }
 export function accessed<T>(access: ServiceAccess, fallback: T, work: () => T): T {

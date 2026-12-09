@@ -360,6 +360,7 @@ export class InProcessOwnerWorker {
   removeEventListener(): void {}
 
   hold(): void {
+    // Absent means not holding; `hold()` switches holding on, `deliver()` switches it off.
     this.held ??= [];
   }
 

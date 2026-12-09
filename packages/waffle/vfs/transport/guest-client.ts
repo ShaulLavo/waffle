@@ -127,6 +127,7 @@ import {
   GUEST_FRAME_SEQ_START,
 } from "./lane-layout.js";
 import { OpenAccess } from "../../core/open-access.js";
+import { SLOT_CLOSED, type SlotClosed } from "../../core/slot-closed.js";
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
@@ -213,11 +214,11 @@ export class VfsGuestClient {
   /** Lock-free snapshot of descriptor `fd` from the context shared slot table, if attached. */
   readSlot(fd: number): SharedSlotSnapshot | undefined {
     const status = this.readSlotStatus(fd);
-    return status === "closed" ? undefined : status;
+    return status === SLOT_CLOSED ? undefined : status;
   }
 
   /** Lock-free slot read distinguishing closed slots (`"closed"`) from unattached/revoked lanes (`undefined`). */
-  readSlotStatus(fd: number): SharedSlotSnapshot | "closed" | undefined {
+  readSlotStatus(fd: number): SharedSlotSnapshot | SlotClosed | undefined {
     if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
     const status = readSharedSlotStatus(this.slotTableCells, fd, () => this.isLaneAdmitted());
     if (status === undefined || !this.isLaneAdmitted()) return undefined;

@@ -25,6 +25,7 @@ import type {
 } from "./filesystem.js";
 import { EBADF, ESTALE } from "./control/errno.js";
 import { NodeKinds } from "./node-kinds.js";
+import { SLOT_CLOSED } from "./slot-closed.js";
 
 export interface Readiness {
   readable: boolean;
@@ -585,7 +586,7 @@ export class DescriptorTable {
     const status = this.#control.readSlot(handle);
     if (status === undefined) return entry;
     if (
-      status === "closed" ||
+      status === SLOT_CLOSED ||
       this.#isStaleSnapshot(entry, status) ||
       !this.#applySlotSnapshot(entry, status)
     ) {
@@ -635,7 +636,7 @@ export class DescriptorTable {
     if (
       binding.resource.kind === NodeKinds.SOCKET &&
       !existing.snapshot &&
-      control.readSlot(handle) === "closed"
+      control.readSlot(handle) === SLOT_CLOSED
     ) {
       return -8;
     }

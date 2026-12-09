@@ -57,6 +57,8 @@ import {
   type WasiDirent,
 } from "./errno-map.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { SLOT_CLOSED } from "../../core/slot-closed.js";
+import { WatchBatchKind } from "../../core/watch-batch-kind.js";
 export { wasiErrnoFromError as mapErrno };
 
 /**
@@ -415,7 +417,7 @@ function liveSnapshot(
   expectedIncarnation?: number,
 ): SlotCacheSnapshot | undefined {
   const status = client.readSlotStatus(fd);
-  if (status === undefined || status === "closed") return undefined;
+  if (status === undefined || status === SLOT_CLOSED) return undefined;
   if (
     expectedIncarnation !== undefined &&
     expectedIncarnation !== 0 &&
@@ -511,15 +513,15 @@ export function createVfsDescriptorControl(
     },
     readSlot: (handle) => {
       const info = host.inspectOpenHandle(handle);
-      if (!info) return "closed";
+      if (!info) return SLOT_CLOSED;
       const status = client.readSlotStatus(info.fd);
-      if (status === undefined || status === "closed") return status;
+      if (status === undefined || status === SLOT_CLOSED) return status;
       if (
         info.slotIncarnation !== undefined &&
         info.slotIncarnation !== 0 &&
         status.slotIncarnation !== info.slotIncarnation
       ) {
-        return "closed";
+        return SLOT_CLOSED;
       }
       return toSlotCacheSnapshot(status);
     },
@@ -577,10 +579,10 @@ export function createVfsDescriptorControl(
 }
 
 function decodeWatchBatch(raw: SerializedGuestWatchBatch): WatchBatch {
-  if (raw.kind === "overflow") return { kind: "overflow", events: [] };
-  if (raw.kind === "closed") return { kind: "closed", events: [] };
+  if (raw.kind === WatchBatchKind.overflow) return { kind: WatchBatchKind.overflow, events: [] };
+  if (raw.kind === WatchBatchKind.closed) return { kind: WatchBatchKind.closed, events: [] };
   return {
-    kind: "events",
+    kind: WatchBatchKind.events,
     events: raw.events.map((event) => ({
       type: event.type,
       id: BigInt(event.id),

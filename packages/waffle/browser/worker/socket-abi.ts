@@ -37,6 +37,7 @@ import {
   type SocketDescriptorGrant,
 } from "./socket-client.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { SLOT_CLOSED } from "../../core/slot-closed.js";
 
 /** Full WASI rights mask granted to newly created kernel sockets (`socket`, `socketpair`). */
 export const INITIAL_WASI_SOCKET_RIGHTS =
@@ -143,7 +144,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       kernelFd === undefined ||
       slotIncarnation === undefined ||
       !slot ||
-      slot === "closed" ||
+      slot === SLOT_CLOSED ||
       slot.slotIncarnation !== slotIncarnation
     ) {
       return EBADF;
