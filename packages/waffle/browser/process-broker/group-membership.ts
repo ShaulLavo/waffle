@@ -47,7 +47,7 @@ interface GroupHost {
 /** Owns group joins and the exact root lease until its native consumer has stopped. */
 export class GroupMembership {
   private groups?: MemoryGroups;
-  private rootGroups?: Map<number, MemberLease>;
+  private readonly rootGroups = new Map<number, MemberLease>();
   readonly #settledAcquisitions = new Set<string>();
   readonly #admission = new GroupAdmission(
     (directory) => this.groupIntentsSettled(directory),
@@ -96,7 +96,7 @@ export class GroupMembership {
 
   /** Only the native root consumer is bound. Independent captureRootStop helpers are excluded. */
   bindRoot(pid: number, handle: NativeStopHandle): NativeStopHandle {
-    const group = this.rootGroups?.get(pid);
+    const group = this.rootGroups.get(pid);
     if (group) handle.bindGroup(group);
     return handle;
   }
@@ -120,7 +120,7 @@ export class GroupMembership {
     if (this.host.suspended()) throw new Error("Process broker is disposed");
     const transport = this.rootDirectories.transportFor(pid);
     if (!transport) throw new Error(`Unknown runtime root ${pid}`);
-    if (this.rootGroups?.has(pid)) throw new Error(`Root ${pid} already has a memory group`);
+    if (this.rootGroups.has(pid)) throw new Error(`Root ${pid} already has a memory group`);
     const ticket = this.options.reservations.admit({
       pid,
       executable: "root memory group",
@@ -145,7 +145,7 @@ export class GroupMembership {
       const { request, transfer } = (bootstrap = admitted.launch());
       ticket.launched();
       this.host.controllerNativeStopFor(pid)?.bindGroup(admitted);
-      (this.rootGroups ??= new Map()).set(pid, admitted);
+      this.rootGroups.set(pid, admitted);
       return Object.freeze({
         group: admitted.group,
         request,
@@ -164,9 +164,9 @@ export class GroupMembership {
   /** A settled root lease must not keep its group's backing reachable; debt stays tracked. */
   settleRoot(pid: number, lease: MemberLease): void {
     lease.stopped();
-    if (!lease.settled() || this.rootGroups?.get(pid) !== lease) return;
+    if (!lease.settled() || this.rootGroups.get(pid) !== lease) return;
     this.host.rootStopped(pid);
-    if (this.rootGroups?.get(pid) === lease) this.rootGroups.delete(pid);
+    if (this.rootGroups.get(pid) === lease) this.rootGroups.delete(pid);
   }
   admitMember(
     pid: number,

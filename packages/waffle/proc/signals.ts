@@ -379,6 +379,7 @@ export function changeSignalMask(
     });
     if (previous & SIGNAL_BLOCKED) previousMask |= bit;
     if ((previous & SIGNAL_TIMER_PENDING) !== 0 && (next & SIGNAL_TIMER_PENDING) === 0) {
+      // Lazy: every sigprocmask runs this, and almost none clear a timer bit, so skip the array.
       clearedTimerSignals ??= [];
       clearedTimerSignals.push(signal);
     }
