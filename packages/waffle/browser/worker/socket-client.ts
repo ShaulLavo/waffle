@@ -937,8 +937,10 @@ export interface SlotIdentity {
  * The identity of `handle`'s live slot at `kernelFd`. A stable lock-free read answers. While a
  * publish holds the slot, such as a status-only republish for `F_SETFL`, the read cannot settle,
  * so the kernel's description answers: the kernel answers from its descriptor table, which the
- * slot only mirrors, and fails a closed or replaced slot. A read that fails for any other reason,
- * such as a revoked lane or no slot table, stays failed. `undefined` when the slot is not live.
+ * slot only mirrors, and fails a closed or replaced slot. A read that fails while the slot is at
+ * rest, as on a revoked lane or without a slot table, stays failed. A revoked lane that meets a
+ * slot mid-publish reaches the kernel instead, which refuses it by throwing `VfsOwnerLostError`.
+ * `undefined` when the slot is not live.
  */
 export function liveSlotIdentity(
   control: DescriptorControl,
@@ -947,15 +949,21 @@ export function liveSlotIdentity(
 ): SlotIdentity | undefined {
   const slot = control.readSlot(handle);
   if (slot !== undefined) return slot === SLOT_CLOSED ? undefined : slot;
-  const generation = control.slotGeneration(kernelFd);
-  if (generation === undefined) return undefined;
-  if (!slotGenerationPublishing(generation)) {
+  if (!slotPublishing(control, kernelFd)) {
     // The publish landed after the read gave up, so a fresh read settles it.
     const settled = control.readSlot(handle);
-    return settled === SLOT_CLOSED ? undefined : settled;
+    if (settled !== undefined) return settled === SLOT_CLOSED ? undefined : settled;
+    // Unless the next publish opened while it read.
+    if (!slotPublishing(control, kernelFd)) return undefined;
   }
   const described = control.describeGrant(handle);
   return typeof described === "number" ? undefined : described;
+}
+
+/** Whether a publish holds slot `kernelFd` now; false without a slot table. */
+function slotPublishing(control: DescriptorControl, kernelFd: number): boolean {
+  const generation = control.slotGeneration(kernelFd);
+  return generation !== undefined && slotGenerationPublishing(generation);
 }
 
 /**

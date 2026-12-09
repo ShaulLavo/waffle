@@ -222,13 +222,14 @@ test("only a slot mid-publish asks the kernel; other failed reads stay failed", 
   const described = { ...live, datagram: false, rightsBase: 0n, rightsInheriting: 0n };
   const control = (
     reads: readonly (SlotCacheSnapshot | typeof SLOT_CLOSED | undefined)[],
-    generation: number | undefined,
+    generations: readonly (number | undefined)[],
   ) => {
     let read = 0;
+    let sampled = 0;
     const calls = { describes: 0 };
     const fake = {
       readSlot: () => reads[Math.min(read++, reads.length - 1)],
-      slotGeneration: () => generation,
+      slotGeneration: () => generations[Math.min(sampled++, generations.length - 1)],
       describeGrant: () => {
         calls.describes++;
         return described;
@@ -237,27 +238,32 @@ test("only a slot mid-publish asks the kernel; other failed reads stay failed", 
     return { fake, calls };
   };
   // A stable read never leaves the lane.
-  const stable = control([live], 2);
+  const stable = control([live], [2]);
   expect(liveSlotIdentity(stable.fake, 0, 0)).toBe(live);
   expect(stable.calls.describes).toBe(0);
   // A closed slot fails without a kernel request.
-  const closed = control([SLOT_CLOSED], 2);
+  const closed = control([SLOT_CLOSED], [2]);
   expect(liveSlotIdentity(closed.fake, 0, 0)).toBeUndefined();
   expect(closed.calls.describes).toBe(0);
   // No slot table: the read stays failed.
-  const unattached = control([undefined], undefined);
+  const unattached = control([undefined], [undefined]);
   expect(liveSlotIdentity(unattached.fake, 0, 0)).toBeUndefined();
   expect(unattached.calls.describes).toBe(0);
   // A read that failed with the slot at rest (a revoked lane) stays failed after one re-read.
-  const revoked = control([undefined], 2);
+  // Mid-publish, such a lane reaches the kernel, which throws `VfsOwnerLostError`.
+  const revoked = control([undefined], [2]);
   expect(liveSlotIdentity(revoked.fake, 0, 0)).toBeUndefined();
   expect(revoked.calls.describes).toBe(0);
   // A publish that landed just after the read gave up: the re-read settles it.
-  const landed = control([undefined, live], 2);
+  const landed = control([undefined, live], [2]);
   expect(liveSlotIdentity(landed.fake, 0, 0)).toBe(live);
   expect(landed.calls.describes).toBe(0);
+  // The first publish landed, but the next opened while the re-read ran: the kernel answers.
+  const republished = control([undefined, undefined], [2, 3]);
+  expect(liveSlotIdentity(republished.fake, 0, 0)).toBe(described);
+  expect(republished.calls.describes).toBe(1);
   // Mid-publish: the kernel's description answers.
-  const publishing = control([undefined], 3);
+  const publishing = control([undefined], [3]);
   expect(liveSlotIdentity(publishing.fake, 0, 0)).toBe(described);
   expect(publishing.calls.describes).toBe(1);
 });
