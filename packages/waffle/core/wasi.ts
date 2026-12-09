@@ -628,6 +628,7 @@ export class Wasi {
   ): number {
     if (
       result === -EPIPE &&
+      !resource.suppressSigpipe &&
       (resource.kind === "pipe" || resource.kind === "socket") &&
       hasNonEmptyChunks(chunks)
     ) {

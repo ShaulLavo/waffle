@@ -56,15 +56,16 @@ static void run_fork_pipe_case(const char *label, int use_writev) {
   open_broken_pipe(&wr);
   pid_t child = fork();
   if (child == 0) {
+    ssize_t written;
     if (use_writev) {
       char a[] = "a";
       char b[] = "b";
       struct iovec iov[2] = {{a, 1}, {b, 1}};
-      (void)writev(wr, iov, 2);
+      written = writev(wr, iov, 2);
     } else {
-      (void)write(wr, "x", 1);
+      written = write(wr, "x", 1);
     }
-    _exit(99);
+    _exit(written >= 0 ? 98 : 99);
   }
   CHECK(child > 0);
   int st = 0;
@@ -85,22 +86,23 @@ static void run_fork_socket_case(const char *label, int kind) {
   memset(b, 'B', chunk_len);
   pid_t child = fork();
   if (child == 0) {
+    ssize_t written;
     if (kind == 0) {
-      (void)write(s, "x", 1);
+      written = write(s, "x", 1);
     } else if (kind == 1) {
       struct iovec iov[2] = {{a, 4}, {b, 4}};
-      (void)writev(s, iov, 2);
+      written = writev(s, iov, 2);
     } else if (kind == 2) {
-      (void)send(s, "x", 1, 0);
+      written = send(s, "x", 1, 0);
     } else {
       struct iovec iov[2] = {{a, chunk_len}, {b, chunk_len}};
       struct msghdr msg;
       memset(&msg, 0, sizeof msg);
       msg.msg_iov = iov;
       msg.msg_iovlen = 2;
-      (void)sendmsg(s, &msg, 0);
+      written = sendmsg(s, &msg, 0);
     }
-    _exit(99);
+    _exit(written >= 0 ? 98 : 99);
   }
   CHECK(child > 0);
   int st = 0;
@@ -184,25 +186,35 @@ static void test_pipe_dispositions(void) {
   CHECK(pipe_hits == 1);
   printf("pipe-blocked: ok\n");
 
-  // 4. Partial nonblocking write on open pipe -> returns > 0, never raises SIGPIPE.
+  // 4. Partial nonblocking write on open pipe -> returns strictly short count, never raises SIGPIPE.
   int open_p[2];
   CHECK(pipe(open_p) == 0);
   int fl = fcntl(open_p[1], F_GETFL, 0);
   CHECK(fl >= 0 && fcntl(open_p[1], F_SETFL, fl | O_NONBLOCK) == 0);
   static char fill[4096];
+  static char drain[4096];
+  static char big[8192];
   memset(fill, 'z', sizeof fill);
-  ssize_t last = 0;
+  memset(big, 'q', sizeof big);
+  int hit_eagain = 0;
   pipe_hits = 0;
   for (int i = 0; i < 256; i++) {
     ssize_t n = write(open_p[1], fill, sizeof fill);
-    if (n > 0) {
-      last = n;
-      continue;
-    }
+    if (n > 0) continue;
     CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+    hit_eagain = 1;
     break;
   }
-  CHECK(last > 0);
+  CHECK(hit_eagain == 1);
+  // Drain one 4 KiB page so > PIPE_BUF write fits only partially on both Linux and Waffle.
+  size_t drained = 0;
+  while (drained < sizeof drain) {
+    ssize_t r = read(open_p[0], drain + drained, sizeof drain - drained);
+    CHECK(r > 0);
+    drained += (size_t)r;
+  }
+  ssize_t short_n = write(open_p[1], big, sizeof big);
+  CHECK(short_n > 0 && short_n < (ssize_t)sizeof big);
   CHECK(pipe_hits == 0);
   CHECK(close(open_p[0]) == 0);
   CHECK(close(open_p[1]) == 0);
@@ -304,8 +316,8 @@ static void test_socket_dispositions(void) {
 
 int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--write-stdout") == 0) {
-    (void)write(STDOUT_FILENO, "hello\n", 6);
-    return 99;
+    ssize_t written = write(STDOUT_FILENO, "hello\n", 6);
+    return written >= 0 ? 98 : 99;
   }
 
   // Install a SIGUSR1 handler so __waffle_signal_dispatch is linked and exported.

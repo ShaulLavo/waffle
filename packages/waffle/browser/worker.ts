@@ -1353,7 +1353,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       netImports,
       processImports,
       signalDispatcher,
-      ...(signalView || req.socketLane ? { raiseSigpipe } : {}),
+      raiseSigpipe,
     });
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,

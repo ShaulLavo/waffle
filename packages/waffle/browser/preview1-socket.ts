@@ -34,6 +34,7 @@ function errorCode(value: unknown): string | undefined {
 /** One descriptor description. Duplicated fds share this handle, flags and close lifetime. */
 class SocketStream implements Stream {
   readonly kind = "socket";
+  readonly suppressSigpipe = true;
   fdflags = 0;
   protected closed = false;
   private writeEnded = false;

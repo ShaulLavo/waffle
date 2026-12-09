@@ -29,6 +29,7 @@
     "No upstream parser, stream loop, output writer or error-mode changes.",
     "Original WASI entry initializes cwd from PWD through the existing family helper.",
     "When stdout is initially closed, the original WASI entry holds a real read-only cwd descriptor in fd1 so output-file opens cannot reuse stdout. The normal filesystem rejects writes to this descriptor. No synthetic write result, mode or ownership is installed.",
+    "When -p or --output-error is passed on WASI, the original WASI entry installs SIG_IGN for SIGPIPE via libc signal() to match upstream Unix disable_pipe_errors() while keeping default tee under kernel SIGPIPE.",
     "Upstream WASI reads at most 32 KiB per iteration and writes that slice to each output before another read.",
     "GNU tee is an independently verified test oracle only, never a runtime fallback."
   ],
