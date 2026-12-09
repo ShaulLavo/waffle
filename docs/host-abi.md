@@ -2300,11 +2300,14 @@ discarded on non-main threads and host diagnostic writes).
 
 Each process holds one page-owned `NetworkEgress` record (`{ connect?, datagram?, resolve? }`).
 A worker launch that passes `WorkerLaunchOptions.networkEgress` sets it for that process from that
-launch on; Waffle copies the record once and never sends it to a Worker. A launch without one keeps
-the process's record across `exec`, and a spawned or `fork()`ed child takes the record of its
-nearest launched ancestor, whether or not that ancestor has a socket lane; if that ancestor was
-reaped before the child's launch, the process root's record stands in. A `fork()` child in child
-mode connects with its parent's record. The record does not decide whether a process gets a lane.
+launch on, once the page accepts the launch; a refused launch changes nothing. Waffle copies the
+record once and never sends it to a Worker. A launch without one keeps the process's record across
+`exec`. A spawned or `fork()`ed child takes the record of the image that issued it, whether or not
+that image has a socket lane. The page captures it when it receives the spawn, so a parent that
+later execs with another record or is reaped before the child launches does not change it. A spawn
+from an image the page did not launch, such as a host command, gives the child no record. A
+`fork()` child in child mode connects with its parent's record. The record does not decide whether
+a process gets a lane.
 
 A non-loopback TCP `connect` calls the caller's `connect` and keeps that connection for its
 lifetime: a connected descriptor inherited by another process, or kept after its parent exits,

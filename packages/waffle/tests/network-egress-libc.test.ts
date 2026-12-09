@@ -6,7 +6,8 @@ import type {
   NetOutboundTarget,
   NetworkEgress,
 } from "../browser/net/outbound.js";
-import { createRuntime } from "../runtime.js";
+import type { ProcessHandle } from "../proc/types.js";
+import { createRuntime, type ProcessService, type RuntimeProcessContext } from "../runtime.js";
 
 // Real C programs reach the outbound connector through the egress record their process holds.
 // tooling/test-wasi-libc.ts builds the fixtures.
@@ -15,6 +16,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const EGRESS = "/bin/libc-egress";
 const SPAWNER = "/bin/libc-egress-spawner";
+const DELAYED = "/bin/libc-egress-delayed";
 
 /** Answers each connect with `tag`, then echoes what the guest writes. */
 function taggedEgress(tag: string, calls: NetOutboundTarget[]): NetworkEgress {
@@ -52,6 +54,49 @@ interface Launcher {
   readonly path: string;
   readonly fixture: string;
   readonly egress?: NetworkEgress;
+  /** The launch waits for this, so a test can change the parent first. */
+  readonly gate?: Promise<void>;
+  /** A second launch of the same process with this record, which the page must refuse. */
+  readonly duplicate?: NetworkEgress;
+}
+
+function launchRequest(context: RuntimeProcessContext) {
+  return {
+    module: context.module,
+    args: context.request.argv,
+    env: context.request.env,
+    interruptible: context.interruptible,
+  };
+}
+
+async function launch(
+  launcher: Launcher,
+  worker: string,
+  context: RuntimeProcessContext,
+  service: ProcessService,
+): Promise<ProcessHandle> {
+  await launcher.gate;
+  const request = launchRequest(context);
+  const handle = await service.launchWorker(context, {
+    worker,
+    ...(launcher.egress ? { networkEgress: launcher.egress } : {}),
+    request,
+  });
+  if (!launcher.duplicate) return handle;
+  const refused = Promise.resolve()
+    .then(() =>
+      service.launchWorker(context, {
+        worker,
+        networkEgress: launcher.duplicate,
+        request,
+      }),
+    )
+    .then(
+      () => false,
+      () => true,
+    );
+  expect(await refused).toBe(true);
+  return handle;
 }
 
 async function withRuntime(
@@ -72,19 +117,12 @@ async function withRuntime(
       const source = new Uint8Array(readFileSync(join(fixtures!, launcher.fixture)));
       const adapter = `egress:${launcher.path}`;
       runtime.registerAdapter(adapter, (context, service) =>
-        service.launchWorker(context, {
-          worker,
-          ...(launcher.egress ? { networkEgress: launcher.egress } : {}),
-          request: {
-            module: context.module,
-            args: context.request.argv,
-            env: context.request.env,
-            interruptible: context.interruptible,
-          },
-        }),
+        launch(launcher, worker, context, service),
       );
       runtime.registerProgram(launcher.path, { adapter, source });
-      await runtime.filesystem.writeFile(launcher.path, source, { mode: 0o755 });
+      await runtime.filesystem.writeFile(launcher.path, source, {
+        mode: 0o755,
+      });
     }
     await run(runtime);
   } finally {
@@ -96,15 +134,28 @@ async function runOk(
   runtime: ReturnType<typeof createRuntime>,
   path: string,
   args: readonly string[],
+  onStdout?: (text: string) => void,
 ): Promise<string> {
+  let seen = "";
+  const onChunk = (bytes: Uint8Array): undefined => {
+    seen += decoder.decode(bytes);
+    onStdout?.(seen);
+  };
   const { exit, stdout, stderr } = await runtime.run(path, Array.from(args), {
-    stdout: { limitBytes: 4096 },
+    stdout: { limitBytes: 4096, onChunk },
     stderr: { limitBytes: 4096 },
     deadlineMs: 60_000,
   });
   expect(decoder.decode(stderr.bytes)).toBe("");
   expect(exit).toMatchObject({ kind: "exited", code: 0 });
   return decoder.decode(stdout.bytes);
+}
+
+/** A stdout watcher that opens `gate` once the output contains `text`. */
+function releaseWhen(text: string, gate: { resolve(): void }): (seen: string) => void {
+  return (seen) => {
+    if (seen.includes(text)) gate.resolve();
+  };
 }
 
 const plain: Launcher = { path: EGRESS, fixture: "libc-egress.wasm" };
@@ -120,7 +171,11 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
     const calls: NetOutboundTarget[] = [];
     const launchers = [
       plain,
-      { path: SPAWNER, fixture: "libc-egress-spawner.wasm", egress: taggedEgress("A", calls) },
+      {
+        path: SPAWNER,
+        fixture: "libc-egress-spawner.wasm",
+        egress: taggedEgress("A", calls),
+      },
     ];
     await withRuntime(launchers, async (runtime) => {
       expect(await runOk(runtime, SPAWNER, [EGRESS, "connect"])).toBe("connect: A\n");
@@ -132,7 +187,11 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
     const calls: NetOutboundTarget[] = [];
     const launchers = [
       plain,
-      { path: "/bin/egress-a", fixture: "libc-egress.wasm", egress: taggedEgress("A", calls) },
+      {
+        path: "/bin/egress-a",
+        fixture: "libc-egress.wasm",
+        egress: taggedEgress("A", calls),
+      },
     ];
     await withRuntime(launchers, async (runtime) => {
       const out = await runOk(runtime, "/bin/egress-a", ["exec", EGRESS, "connect"]);
@@ -145,7 +204,11 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
     const calls: NetOutboundTarget[] = [];
     const launchers = [
       plain,
-      { path: "/bin/egress-a", fixture: "libc-egress.wasm", egress: taggedEgress("A", calls) },
+      {
+        path: "/bin/egress-a",
+        fixture: "libc-egress.wasm",
+        egress: taggedEgress("A", calls),
+      },
     ];
     await withRuntime(launchers, async (runtime) => {
       const out = await runOk(runtime, "/bin/egress-a", ["fork", EGRESS]);
@@ -159,7 +222,11 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
     const launchers = [
       // The child's own record is empty: its connect fails, the inherited connection works.
       { path: EGRESS, fixture: "libc-egress.wasm", egress: {} },
-      { path: "/bin/egress-a", fixture: "libc-egress.wasm", egress: taggedEgress("A", calls) },
+      {
+        path: "/bin/egress-a",
+        fixture: "libc-egress.wasm",
+        egress: taggedEgress("A", calls),
+      },
     ];
     await withRuntime(launchers, async (runtime) => {
       const out = await runOk(runtime, "/bin/egress-a", ["hold", EGRESS]);
@@ -168,14 +235,88 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
     expect(calls).toHaveLength(1);
   }, 60_000);
 
+  test("a child keeps the record captured at its spawn after its parent is reaped", async () => {
+    const calls: NetOutboundTarget[] = [];
+    const delayed = Promise.withResolvers<void>();
+    const launchers = [
+      plain,
+      { path: DELAYED, fixture: "libc-egress.wasm", gate: delayed.promise },
+      {
+        path: "/bin/egress-a",
+        fixture: "libc-egress.wasm",
+        egress: taggedEgress("A", calls),
+      },
+    ];
+    await withRuntime(launchers, async (runtime) => {
+      // The middle process forks a child that execs the delayed program, then exits; the root
+      // reaps it, and only then does the child's new image launch.
+      const args = ["reap", EGRESS, "fork-exec", DELAYED];
+      const out = await runOk(runtime, "/bin/egress-a", args, releaseWhen("reaped", delayed));
+      expect(out).toBe("reaped\nconnect: A\n");
+    });
+    expect(calls).toHaveLength(1);
+  }, 60_000);
+
+  test("a child keeps the record captured at its spawn after its parent execs with another", async () => {
+    const callsA: NetOutboundTarget[] = [];
+    const callsB: NetOutboundTarget[] = [];
+    const delayed = Promise.withResolvers<void>();
+    const launchers = [
+      { path: DELAYED, fixture: "libc-egress.wasm", gate: delayed.promise },
+      {
+        path: "/bin/egress-a",
+        fixture: "libc-egress.wasm",
+        egress: taggedEgress("A", callsA),
+      },
+      {
+        path: "/bin/egress-b",
+        fixture: "libc-egress.wasm",
+        egress: taggedEgress("B", callsB),
+      },
+    ];
+    await withRuntime(launchers, async (runtime) => {
+      const args = ["fork-exec", DELAYED, "/bin/egress-b"];
+      const out = await runOk(runtime, "/bin/egress-a", args, releaseWhen("connect: B", delayed));
+      expect(out).toBe("connect: B\nconnect: A\n");
+    });
+    expect([callsA.length, callsB.length]).toEqual([1, 1]);
+  }, 60_000);
+
+  test("a refused second launch leaves the process's record unchanged", async () => {
+    const callsA: NetOutboundTarget[] = [];
+    const callsB: NetOutboundTarget[] = [];
+    const launchers = [
+      plain,
+      {
+        path: "/bin/egress-a",
+        fixture: "libc-egress.wasm",
+        egress: taggedEgress("A", callsA),
+        duplicate: taggedEgress("B", callsB),
+      },
+    ];
+    await withRuntime(launchers, async (runtime) => {
+      const out = await runOk(runtime, "/bin/egress-a", ["exec", EGRESS, "connect"]);
+      expect(out).toBe("connect: A\n");
+    });
+    expect([callsA.length, callsB.length]).toEqual([1, 0]);
+  }, 60_000);
+
   test("two process roots with different records each connect through their own", async () => {
     const callsA: NetOutboundTarget[] = [];
     const callsB: NetOutboundTarget[] = [];
     const spawner = "libc-egress-spawner.wasm";
     const launchers = [
       plain,
-      { path: "/bin/spawner-a", fixture: spawner, egress: taggedEgress("A", callsA) },
-      { path: "/bin/spawner-b", fixture: spawner, egress: taggedEgress("B", callsB) },
+      {
+        path: "/bin/spawner-a",
+        fixture: spawner,
+        egress: taggedEgress("A", callsA),
+      },
+      {
+        path: "/bin/spawner-b",
+        fixture: spawner,
+        egress: taggedEgress("B", callsB),
+      },
     ];
     await withRuntime(launchers, async (runtime) => {
       const [a, b] = await Promise.all([

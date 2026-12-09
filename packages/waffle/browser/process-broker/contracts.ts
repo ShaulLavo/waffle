@@ -259,9 +259,9 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
   /** Ownership moves to the broker, including all failed launch and termination paths. */
   network?: Preview1Network;
   /**
-   * Outbound authority for this process from this launch on. Waffle copies it on the page and
-   * never sends it to a Worker. Omitted, an exec keeps the process's record and a spawned or
-   * forked child inherits its parent's.
+   * Outbound authority for this process from this accepted launch on. Waffle copies it on the
+   * page and never sends it to a Worker. Omitted, an exec keeps the process's record and a spawned
+   * or forked child keeps the one its issuing image had when the page received the spawn.
    */
   networkEgress?: NetworkEgress;
   graphics?: GraphicsGrant;

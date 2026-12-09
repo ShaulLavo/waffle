@@ -8,6 +8,7 @@ import {
   type DirectoryStampUnit,
 } from "../../proc/directory.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
+import type { NetworkEgress } from "../net/outbound.js";
 import type { SocketLaneManager } from "./socket-lanes.js";
 import type { ForkPrecommitCache } from "./fork-precommit.js";
 import type { TtyTransferRecord } from "../../proc/tty/controller.js";
@@ -58,6 +59,10 @@ export interface OwnerRootsHost {
   suspended(): boolean;
   /** True once the page registered `pid`. */
   registered(pid: number): boolean;
+  /** The outbound record of the accepted image `sourceImage`; none when the page has no such image. */
+  sourceEgress(sourceImage: number): NetworkEgress | undefined;
+  /** A registered child takes the record its spawn captured. */
+  holdEgress(pid: number, record: NetworkEgress | undefined): void;
   executableName(parentPid: number, executable: string): string;
   /** The page's canonical pipe attach point, under the root `rootPid`. */
   attachPipe(handle: PipeEndpointHandle, rootPid: number): { readonly closed: boolean };
@@ -178,6 +183,8 @@ export class OwnerRoots {
         broker.admitPresetOutcome(handle, outcome, stamp, untrack, open),
       kernelLost: (error) => this.host.terminate(error),
       admit: (transport, request, receipt) => broker.admit(transport, request, receipt),
+      sourceEgress: (sourceImage) => broker.sourceEgress(sourceImage),
+      holdEgress: (pid, record) => broker.holdEgress(pid, record),
       executableName: (parentPid, executable) => broker.executableName(parentPid, executable),
       remembers: (parentPid) => this.roots.has(parentPid),
       registered: (pid) => broker.registered(pid),

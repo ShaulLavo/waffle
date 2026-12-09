@@ -76,6 +76,12 @@ static int run_connect(const char *label) {
   return 0;
 }
 
+static pid_t spawn(char **argv) {
+  pid_t child = -1;
+  CHECK(posix_spawn(&child, argv[0], NULL, NULL, argv, environ) == 0);
+  return child;
+}
+
 /* Phase 1 child connects with its parent's record, then execs a program that connects again. */
 static int run_fork(const char *target) {
   pid_t child = fork();
@@ -110,10 +116,40 @@ static int run_hold(const char *target) {
   snprintf(unconnected_arg, sizeof unconnected_arg, "%d", unconnected);
   snprintf(gate_arg, sizeof gate_arg, "%d", gate[0]);
   char *argv[] = {(char *)target, (char *)"use", connected_arg, unconnected_arg, gate_arg, NULL};
-  pid_t child = -1;
-  CHECK(posix_spawn(&child, target, NULL, NULL, argv, environ) == 0);
+  spawn(argv);
   report("hold", tag);
   return 0;
+}
+
+/* Spawn `argv` and wait for it, then report that it was reaped. */
+static int run_reap(char **argv) {
+  pid_t child = spawn(argv);
+  int status = 0;
+  CHECK(waitpid(child, &status, 0) == child);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  puts("reaped");
+  fflush(stdout);
+  return 0;
+}
+
+/*
+ * Fork a child that execs `child connect`, without waiting for it. Then exit, or replace this
+ * image with `target connect` when a target is given.
+ */
+static int run_fork_exec(const char *child, const char *target) {
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    char *next[] = {(char *)child, (char *)"connect", NULL};
+    execv(child, next);
+    _exit(3);
+  }
+  if (target == NULL)
+    return 0;
+  char *next[] = {(char *)target, (char *)"connect", NULL};
+  execv(target, next);
+  fail("execv", __LINE__);
+  return 2;
 }
 
 static int run_use(int connected, int unconnected, int gate) {
@@ -140,8 +176,14 @@ int main(int argc, char **argv) {
     return run_fork(argv[2]);
   if (argc == 3 && strcmp(argv[1], "hold") == 0)
     return run_hold(argv[2]);
+  if (argc >= 3 && strcmp(argv[1], "reap") == 0)
+    return run_reap(argv + 2);
+  if ((argc == 3 || argc == 4) && strcmp(argv[1], "fork-exec") == 0)
+    return run_fork_exec(argv[2], argc == 4 ? argv[3] : NULL);
   if (argc == 5 && strcmp(argv[1], "use") == 0)
     return run_use(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
-  fprintf(stderr, "usage: %s connect|exec PATH ARGS...|fork PATH|hold PATH\n", argv[0]);
+  fprintf(stderr,
+          "usage: %s connect|exec|reap PATH ARGS...|fork|hold PATH|fork-exec CHILD [PATH]\n",
+          argv[0]);
   return 64;
 }

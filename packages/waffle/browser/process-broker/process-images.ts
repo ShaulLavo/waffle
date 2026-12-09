@@ -17,6 +17,7 @@ import {
   type ProcessGuestPlan,
   type ProcessPlan,
 } from "../../memory/reservations.js";
+import type { NetworkEgress } from "../net/outbound.js";
 import { ProcessEgress } from "./network-egress.js";
 import { SocketLaneManager } from "./socket-lanes.js";
 import {
@@ -677,7 +678,7 @@ export class ProcessImages {
     };
     try {
       checkGuestImage(this.options.table, context.pid, context.generation);
-      this.egress.bind(context.pid, options.networkEgress);
+      const egress = this.egress.prepare(context.pid, options.networkEgress);
       if (options.memoryGroup)
         requireGroupPlan(
           options.request.module,
@@ -687,7 +688,7 @@ export class ProcessImages {
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker admission");
       const threaded = threadModuleDeclaration(options.request.module);
       if (threaded && graphics) throw new Error("Threaded guests do not accept graphics grants");
-      if (threaded) return this.launchThreadWorker(context, options, threaded);
+      if (threaded) return this.launchThreadWorker(context, options, threaded, egress);
       if (
         WebAssembly.Module.imports(options.request.module).some(
           (entry) => entry.module === "wasi" && entry.name === "thread-spawn",
@@ -698,6 +699,7 @@ export class ProcessImages {
         context,
         { ...options, network, graphics },
         options[preview1Launch] === true ? this.#operations : undefined,
+        egress,
       );
     } catch (error) {
       if (
@@ -725,6 +727,7 @@ export class ProcessImages {
     context: ProcessContext,
     options: WorkerLaunchOptions,
     declaration: NonNullable<ReturnType<typeof threadModuleDeclaration>>,
+    egress: NetworkEgress | undefined,
   ): ProcessHandle {
     const { threaded: urls, cleanup } = options;
     if (
@@ -769,6 +772,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.egress.hold(context.pid, egress);
     this.#workerLanes.add(filesystem.pid);
     this.#directories.mapped(child.identity.directory, child.directoryToken);
     this.#lifetimes.workerMapped(transport.lifetime);
@@ -817,6 +821,7 @@ export class ProcessImages {
     context: ProcessContext,
     options: WorkerLaunchOptions<T>,
     diagnostics: OperationOwner | undefined,
+    egress: NetworkEgress | undefined,
   ): ProcessHandle {
     if (this.host.suspended()) {
       options.network?.dispose();
@@ -880,6 +885,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.egress.hold(context.pid, egress);
     this.#directories.mapped(child.identity.directory, child.directoryToken);
     this.#lifetimes.workerMapped(transport.lifetime);
     const operations = this.captureOperations(child, options, diagnostics);
@@ -1066,6 +1072,7 @@ export class ProcessImages {
     );
     if (!owner) return undefined;
     child.ownerImage = owner.key;
+    this.egress.acceptImage(owner.key, child.identity.pid);
     return owner;
   }
   private childMessage<T extends RuntimeWorkerRequest>(

@@ -12,44 +12,56 @@ function snapshotEgress(egress: NetworkEgress): NetworkEgress {
 }
 
 /**
- * The page-owned outbound authority of every launched process, like a Linux network namespace
- * reference: a trusted launch sets it, exec keeps it, and spawned and forked children inherit
- * their parent's. Records stay on the page; the router reads the caller's at each connect.
+ * The page-owned outbound authority of every process, like a Linux network namespace reference.
+ * An accepted launch with an explicit record sets it, exec keeps it, and a spawned or forked child
+ * takes the record of the image that issued it, captured when the page receives the spawn.
+ * Records stay on the page; the router reads the caller's at each connect.
  */
 export class ProcessEgress {
-  /** Absent: never launched. Undefined value: launched without egress. */
-  readonly #records = new Map<number, NetworkEgress | undefined>();
+  /** The record each process runs with. Undefined value: it runs without egress. */
+  readonly #processes = new Map<number, NetworkEgress | undefined>();
+  /** Each accepted owner image's record, kept until its process row goes. */
+  readonly #images = new Map<number, NetworkEgress | undefined>();
+  readonly #imageKeys = new Map<number, number[]>();
 
-  constructor(private readonly table: Pick<ProcessTable, "get" | "onRemove">) {
-    table.onRemove((record) => this.#records.delete(record.pid));
-  }
-
-  /** Bind the record `pid` runs with from this launch on and return it. */
-  bind(pid: number, launched: NetworkEgress | undefined): NetworkEgress | undefined {
-    const record = launched === undefined ? this.inherited(pid) : snapshotEgress(launched);
-    this.#records.set(pid, record);
-    return record;
-  }
-
-  of(pid: number): NetworkEgress | undefined {
-    return this.#records.get(pid);
+  constructor(table: Pick<ProcessTable, "onRemove">) {
+    table.onRemove((row) => this.forget(row.pid));
   }
 
   /**
-   * An exec keeps the process's own record. A first launch takes the nearest launched ancestor's:
-   * processes that never ran a Worker (host commands, command roots) cannot change it. When an
-   * ancestor was reaped before this launch, the process root's record stands in.
+   * The record a launch of `pid` would run with: its own explicit record, else the one the
+   * process already holds (exec, or a child's inherited record). Nothing is published.
    */
-  private inherited(pid: number): NetworkEgress | undefined {
-    if (this.#records.has(pid)) return this.#records.get(pid);
-    const own = this.table.get(pid);
-    let current = own;
-    while (current && current.parentPid !== 0) {
-      const parentPid = current.parentPid;
-      if (this.#records.has(parentPid)) return this.#records.get(parentPid);
-      current = this.table.get(parentPid);
-    }
-    if (current || own?.rootPid === undefined) return undefined;
-    return this.#records.get(own.rootPid);
+  prepare(pid: number, launched: NetworkEgress | undefined): NetworkEgress | undefined {
+    return launched === undefined ? this.#processes.get(pid) : snapshotEgress(launched);
+  }
+
+  /** Publish the record `pid` holds: an accepted launch's, or the one its spawn captured. */
+  hold(pid: number, record: NetworkEgress | undefined): void {
+    this.#processes.set(pid, record);
+  }
+
+  /** Name the accepted image `imageKey` of `pid` as a spawn source with the process's record. */
+  acceptImage(imageKey: number, pid: number): void {
+    this.#images.set(imageKey, this.#processes.get(pid));
+    const keys = this.#imageKeys.get(pid);
+    if (keys) keys.push(imageKey);
+    else this.#imageKeys.set(pid, [imageKey]);
+  }
+
+  /** Spawn admission: the source image's record, or none when the page did not accept it. */
+  ofImage(imageKey: number): NetworkEgress | undefined {
+    return this.#images.get(imageKey);
+  }
+
+  of(pid: number): NetworkEgress | undefined {
+    return this.#processes.get(pid);
+  }
+
+  private forget(pid: number): void {
+    this.#processes.delete(pid);
+    const keys = this.#imageKeys.get(pid) ?? [];
+    for (let i = 0; i < keys.length; i++) this.#images.delete(keys[i]!);
+    this.#imageKeys.delete(pid);
   }
 }
