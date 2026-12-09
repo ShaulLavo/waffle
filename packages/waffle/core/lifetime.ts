@@ -12,6 +12,29 @@ export function lifetimeLocks(): LockManager | undefined {
 
 const ignoreFailedStop = (): void => {};
 
+interface HostGlobals {
+  readonly Bun?: unknown;
+  readonly process?: { readonly versions?: { readonly node?: unknown } };
+}
+
+/**
+ * Node's lock manager answers `query()` with the calling thread's locks only (`LockManager::Query`
+ * in `src/node_locks.cc` keeps the caller's environment), where browsers report the whole origin.
+ * Bun reports a Node version too but has no Web Locks.
+ */
+const nodeLocks = (() => {
+  const host = globalThis as HostGlobals;
+  return typeof host.process?.versions?.node === "string" && host.Bun === undefined;
+})();
+
+/**
+ * Whether `query()` on `locks` leaves out other threads' requests, so a snapshot without the
+ * agent's requests proves nothing about its thread.
+ */
+function queryIsThreadScoped(locks: LockManager): boolean {
+  return nodeLocks && locks === lifetimeLocks();
+}
+
 /** What the owner sends one member incarnation: the exit lock to hold and the anchors to queue on. */
 export interface LifetimeArm {
   readonly exit: string;
@@ -173,6 +196,10 @@ function identifyHolder(
  *   silent exit is still noticed through the grant without re-reading the proof for its whole life.
  * - A stolen anchor stops counting. Once every anchor is lost no proof can come, and the exit is
  *   reported as unprovable, never as an exit, even if the thread had already exited.
+ * - Node's `query()` lists only the calling thread's locks, so the agent's queued requests never
+ *   show there and the anchors alone would prove the exit of a thread still running. On such a
+ *   host the proof also needs the host's report that the thread ended: a fulfilled
+ *   `terminate()` passed to `expectExit()`. Without one, no check reports an exit.
  */
 export class LifetimeAnchors {
   readonly arm: LifetimeArm;
@@ -193,6 +220,8 @@ export class LifetimeAnchors {
   private rechecking = false;
   /** The host reported the stopped thread ended, so a wait armed later checks at once. */
   private ended = false;
+  /** `query()` cannot see the agent's thread, so only `ended` lets the anchors prove its exit. */
+  private readonly threadScoped: boolean;
 
   /** `prefix` names this incarnation alone. */
   constructor(
@@ -204,6 +233,7 @@ export class LifetimeAnchors {
       () => `${prefix}-anchor-${crypto.randomUUID()}`,
     );
     this.arm = { exit: `${prefix}-exit-${crypto.randomUUID()}`, anchors };
+    this.threadScoped = queryIsThreadScoped(locks);
     this.live = new Set(anchors);
     for (const anchor of anchors) this.holdAnchor(anchor);
   }
@@ -294,6 +324,8 @@ export class LifetimeAnchors {
 
   private async check(): Promise<void> {
     if (this.over) return;
+    // A snapshot that cannot show the agent's requests counts only once the thread ended.
+    if (this.threadScoped && !this.ended) return;
     const agent = this.agent;
     const before = Array.from(this.held);
     const snapshot = await this.locks.query().catch(() => undefined);

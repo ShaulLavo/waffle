@@ -150,7 +150,7 @@ export class GroupMembership {
         group: admitted.group,
         request,
         transfer: Object.freeze(transfer),
-        terminating: () => admitted.stopRequested(),
+        terminating: (terminated?: unknown) => admitted.stopRequested(terminated),
         stopped: () => this.settleRoot(pid, admitted),
       });
     } catch (error) {

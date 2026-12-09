@@ -266,8 +266,12 @@ export interface MemberLease {
   stopped(onExited?: () => void): void;
   /** Physical stop failed: keep capacity, memory, holds and pins charged as debt. */
   failed(): void;
-  /** Native termination was attempted, including throw/rejection. This is not a stop receipt. */
-  stopRequested(): void;
+  /**
+   * Native termination was attempted, including throw/rejection. This is not a stop receipt.
+   * `terminated` is what the agent Worker's `terminate()` returned: a host such as Node reports the
+   * thread's end with it, which the exit proof needs there (`LifetimeAnchors.expectExit`).
+   */
+  stopRequested(terminated?: unknown): void;
   /**
    * Stop-time only: closes this incarnation's wait record without a wake (as release() will
    * anyway), then reports whether its agent has a futex wait published. True means it is
@@ -495,9 +499,10 @@ export class MemoryGroupOwner {
         if (this.backing) this.source?.failed(this.backing);
         this.settleStopping();
       },
-      stopRequested: () => {
+      stopRequested: (terminated?: unknown) => {
         if (this.members[member.index] !== member || !member.reply) return;
         member.stopRequested = true;
+        member.lifetime?.expectExit(terminated);
         this.settleStopping();
       },
       closeParked: () => {
