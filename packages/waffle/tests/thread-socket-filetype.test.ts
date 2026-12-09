@@ -5,6 +5,7 @@ import {
   NET_TYPE_DGRAM,
   NET_TYPE_STREAM,
 } from "../browser/net/socket-lane-layout.js";
+import { descriptorKernelFd } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { RIGHTS_ALL } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
@@ -154,12 +155,15 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
       const udpStream = wasi.descriptors.get(UDP_FD)!.resource;
       if (udpStream.kind !== "socket" || udpStream.kernelHandle === undefined)
         throw new Error("the UDP descriptor is not a kernel socket");
-      const before = fs.client.slotGeneration(udpKernelFd!);
+      // Installing moved the staged slot to the child's number.
+      const liveUdpFd = descriptorKernelFd(wasi.descriptors.get(UDP_FD)!)!;
+      expect(liveUdpFd).toBe(UDP_FD);
+      const before = fs.client.slotGeneration(liveUdpFd);
       expect(fs.setFileFlags(udpStream.kernelHandle, FDFLAG_NONBLOCK)).toBe(0);
-      expect(fs.client.slotGeneration(udpKernelFd!)).not.toBe(before);
+      expect(fs.client.slotGeneration(liveUdpFd)).not.toBe(before);
       const dgram = { kind: "ok", value: { filetype: FT_SOCKET_DGRAM } };
       expect(await ask(ThreadOp.FdStat, UDP_FD)).toMatchObject(dgram);
-      const held = whilePublishing(slotTable, udpKernelFd!, () => [
+      const held = whilePublishing(slotTable, liveUdpFd, () => [
         ask(ThreadOp.FdStat, UDP_FD),
         ask(ThreadOp.Stat, UDP_FD),
       ]);
