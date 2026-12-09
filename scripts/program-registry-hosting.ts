@@ -64,6 +64,16 @@ export class CloudflareApi {
     this.#fetch = fetchImpl;
   }
 
+  /** Like `call`, but reports a refused write as `false` instead of throwing. */
+  async attempt(method: string, path: string, body: unknown): Promise<boolean> {
+    try {
+      await this.call(method, path, body);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async call<T>(method: string, path: string, body?: unknown): Promise<T | undefined> {
     const response = await this.#fetch(`${apiBase}${path}`, {
       method,
@@ -183,7 +193,7 @@ class Hosting {
    * Edits only registry-owned rules through the per-rule API, so a concurrent change to another
    * site's rule in the same phase is never overwritten by a stale whole-phase snapshot.
    */
-  async rules(phase: RulePhase): Promise<void> {
+  async rules(phase: RulePhase, created = false): Promise<void> {
     const path = `/zones/${this.zone}/rulesets/phases/${phase}/entrypoint`;
     const entry = await this.api.call<{ id: string; rules?: StoredRule[] }>("GET", path);
     const stored = entry?.rules ?? [];
@@ -192,7 +202,11 @@ class Hosting {
     if (!this.differs(`${phase} rules differ or are not last`)) return;
     this.changed = true;
     if (!entry) {
-      await this.api.call("PUT", path, { rules: declared });
+      assert.ok(!created, `${phase} entrypoint is still missing after creation`);
+      const ruleset = { name: `zone ${phase}`, kind: "zone", phase, rules: declared };
+      const made = await this.api.attempt("POST", `/zones/${this.zone}/rulesets`, ruleset);
+      // Someone else created the phase first: re-read and edit only our rules.
+      if (!made) await this.rules(phase, true);
       return;
     }
     const rules = `/zones/${this.zone}/rulesets/${entry.id}/rules`;

@@ -7,6 +7,11 @@
  * asset) and the runtime only from its exact npm tarball, then serves a cross-origin-isolated
  * page built from the installed runtime. The page must pass `probeRuntimeSupport()` and read the
  * catalog with a CORS-mode Fetch whose bytes match the pinned digest.
+ *
+ * Only `runFixture` calls this, after it has read every catalog archive URL with
+ * `redirect: "manual"` and required a direct 200 from the registry. Together with the exact
+ * lockfile resolutions, that shows the install fetched program archives only from the release
+ * prefix, with no redirect to another host.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -46,6 +51,8 @@ function install(project: string, manifest: ReleaseManifest): void {
   writeFileSync(join(project, "package.json"), `${JSON.stringify(consumer, null, 2)}\n`);
   execFileSync("bun", ["install", "--linker=hoisted", "--ignore-scripts", "--save-text-lockfile"], {
     cwd: project,
+    // A fresh cache, so every archive is fetched from the URL the lockfile records.
+    env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(project, ".bun-cache") },
     stdio: "pipe",
     timeout: installTimeoutMs,
   });

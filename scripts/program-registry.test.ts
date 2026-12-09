@@ -4,9 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { rulesMatch } from "./program-registry-hosting.ts";
+import { CloudflareApi, hostingMode, reconcile, rulesMatch } from "./program-registry-hosting.ts";
 import { releaseSums, runtimeReleaseUrl } from "./program-release.ts";
 import {
+  bucketCors as bucketCorsRules,
   immutableCacheControl,
   mediaType,
   mediaTypeFor,
@@ -21,6 +22,8 @@ import { planRelease, publishRelease, uploadOutcome } from "./publish-program-re
 const tag = "programs-v0.0.92";
 const base = `${programReleaseOrigin}/${tag}`;
 const credentials = { accessKeyId: "fixture", secretAccessKey: "fixture" };
+const runtimeBytes = "published runtime tarball";
+const npmRuntime = (async () => new Response(runtimeBytes)) as unknown as typeof fetch;
 
 function sha256(bytes: string | Uint8Array) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -87,6 +90,8 @@ function writeRelease(directory: string, assetBase = base) {
     runtime: {
       version: "0.0.176",
       url: runtimeReleaseUrl("0.0.176"),
+      bytes: runtimeBytes.length,
+      sha256: sha256(runtimeBytes),
       input: { kind: "published-release" },
     },
     packages: [
@@ -130,7 +135,11 @@ describe("registry publication", () => {
     rmSync(assets, { recursive: true, force: true });
     mkdirSync(assets);
     writeRelease(assets);
-    const receipt = await publishRelease(assets, { endpoint: bucket.endpoint, ...credentials });
+    const receipt = await publishRelease(
+      assets,
+      { endpoint: bucket.endpoint, ...credentials },
+      npmRuntime,
+    );
     expect(receipt.baseUrl).toBe(base);
     expect(receipt.objects.every((item) => item.outcome === uploadOutcome.created)).toBe(true);
     expect(bucket.puts.slice(-2)).toEqual([
@@ -146,14 +155,24 @@ describe("registry publication", () => {
     }
     expect(bucket.objects.get(releaseKey(tag, "SHA256SUMS"))?.contentType).toBe(mediaType.text);
 
-    const retry = await publishRelease(assets, { endpoint: bucket.endpoint, ...credentials });
+    const retry = await publishRelease(
+      assets,
+      { endpoint: bucket.endpoint, ...credentials },
+      npmRuntime,
+    );
     expect(retry.objects.every((item) => item.outcome === uploadOutcome.identical)).toBe(true);
+
+    const otherRuntime = (async () => new Response("other bytes")) as unknown as typeof fetch;
+    const unpublished = (async () => new Response("", { status: 404 })) as unknown as typeof fetch;
+    const api = { endpoint: bucket.endpoint, ...credentials };
+    await expect(publishRelease(assets, api, otherRuntime)).rejects.toThrow(/runtime size differs/);
+    await expect(publishRelease(assets, api, unpublished)).rejects.toThrow(/not published/);
 
     const key = releaseKey(tag, "SHA256SUMS");
     const original = bucket.objects.get(key);
     bucket.objects.set(key, { ...original!, bytes: new TextEncoder().encode("other\n") });
     await expect(
-      publishRelease(assets, { endpoint: bucket.endpoint, ...credentials }),
+      publishRelease(assets, { endpoint: bucket.endpoint, ...credentials }, npmRuntime),
     ).rejects.toThrow(/already exists with different bytes/);
   });
 
@@ -215,5 +234,53 @@ describe("registry contract", () => {
     expect(rulesMatch([stale].concat(declared.map(stored)), declared)).toBe(false);
     const changed = declared.map(stored).map((rule) => ({ ...rule, expression: "true" }));
     expect(rulesMatch(changed, declared)).toBe(false);
+  });
+
+  test("a phase created concurrently is edited per rule, never replaced", async () => {
+    const declared = zoneRules[rulePhase.cache];
+    const foreign = {
+      id: "f1",
+      ref: "site_assets",
+      expression: "true",
+      action: "set_cache_settings",
+    };
+    const calls: string[] = [];
+    let phaseExists = false;
+    const ok = (result: unknown) => Response.json({ success: true, result });
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      calls.push(`${method} ${url.pathname}`);
+      const path = url.pathname.replace("/client/v4", "");
+      if (path === "/accounts") return ok([{ id: "acct" }]);
+      if (path === "/zones") return ok([{ id: "zone" }]);
+      if (path.includes("/r2/buckets/") && path.endsWith("/domains/custom")) {
+        return ok({ domains: [{ domain: "packages.waffleos.dev", enabled: true, minTLS: "1.2" }] });
+      }
+      if (path.endsWith("/cors")) return ok({ rules: JSON.parse(JSON.stringify(bucketCorsRules)) });
+      if (path.includes("/r2/buckets/")) return ok({ storage_class: "Standard" });
+      if (path.endsWith("/workers/routes"))
+        return ok([{ id: "r", pattern: "packages.waffleos.dev/*" }]);
+      if (path === `/zones/zone/rulesets/phases/${rulePhase.cache}/entrypoint`) {
+        if (!phaseExists) return new Response("{}", { status: 404 });
+        return ok({ id: "rs", rules: [foreign] });
+      }
+      if (path === "/zones/zone/rulesets" && method === "POST") {
+        phaseExists = true;
+        return Response.json({ success: false, errors: [{ code: 20217, message: "exists" }] });
+      }
+      if (path.startsWith("/zones/zone/rulesets/rs/rules")) return ok({});
+      if (path.includes("/rulesets/phases/"))
+        return ok({ id: "other", rules: zoneRules[rulePhase.responseHeaders] });
+      if (path.endsWith("/purge_cache")) return ok({});
+      throw new Error(`unexpected ${method} ${path}`);
+    }) as unknown as typeof fetch;
+    await reconcile(new CloudflareApi("token", fakeFetch), hostingMode.apply);
+    expect(calls.some((call) => call.startsWith("PUT ") && call.includes("/rulesets"))).toBe(false);
+    expect(
+      calls.filter((call) => call === "POST /client/v4/zones/zone/rulesets/rs/rules"),
+    ).toHaveLength(declared.length);
+    expect(calls.some((call) => call.startsWith("DELETE"))).toBe(false);
+    expect(calls).toContain("POST /client/v4/zones/zone/purge_cache");
   });
 });

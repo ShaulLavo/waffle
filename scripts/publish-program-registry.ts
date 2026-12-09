@@ -86,6 +86,7 @@ function assertDeclared(object: RegistryObject, sha: string, bytes?: number): vo
  */
 export interface ReleasePlan {
   readonly releaseId: string;
+  readonly runtime: ReleaseManifest["runtime"];
   readonly objects: readonly RegistryObject[];
 }
 
@@ -130,7 +131,7 @@ export function planRelease(assets: string): ReleasePlan {
   objects.push(registryObject(releaseId, releaseFiles.manifest, manifestBytes));
   objects.push(registryObject(releaseId, releaseFiles.catalog, manifestBytes));
   assert.equal(new Set(objects.map((object) => object.key)).size, objects.length, "Duplicate key");
-  return { releaseId, objects };
+  return { releaseId, runtime: manifest.runtime, objects };
 }
 
 /** Signed access to the bucket through R2's S3 API. */
@@ -212,8 +213,22 @@ async function readBack(origin: RegistryOrigin, object: RegistryObject): Promise
   assert.equal(response.headers.get("content-encoding"), null, `${object.key}: content-encoding`);
 }
 
-export async function publishRelease(assets: string, api: OriginApi): Promise<PublishReceipt> {
-  const { releaseId, objects } = planRelease(assets);
+/** The catalog's runtime must already be public on npm with exactly the recorded bytes. */
+async function assertPublishedRuntime(runtime: ReleasePlan["runtime"], fetchImpl: typeof fetch) {
+  const response = await fetchImpl(runtime.url, { signal: AbortSignal.timeout(requestTimeoutMs) });
+  assert.equal(response.status, httpStatus.ok, `Runtime is not published at ${runtime.url}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  assert.equal(bytes.byteLength, runtime.bytes, "Published runtime size differs from the catalog");
+  assert.equal(sha256(bytes), runtime.sha256, "Published runtime bytes differ from the catalog");
+}
+
+export async function publishRelease(
+  assets: string,
+  api: OriginApi,
+  fetchImpl: typeof fetch = fetch,
+): Promise<PublishReceipt> {
+  const { releaseId, runtime, objects } = planRelease(assets);
+  await assertPublishedRuntime(runtime, fetchImpl);
   const origin = new RegistryOrigin(api);
   const published: PublishReceipt["objects"] = [];
   for (const object of objects) {

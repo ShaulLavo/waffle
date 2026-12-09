@@ -141,6 +141,8 @@ one CORS/CORP header set. Archives must arrive without a `Content-Encoding`. JSO
 compressed on the wire and are hashed after decoding. It also checks 304 and 404 headers (404s are
 never stored) and cache bypass outside the release prefix.
 
+The publisher also downloads the catalog's runtime from its npm URL and requires the recorded size and digest before the first upload. The consumer install uses a fresh Bun cache, and it runs only after the HTTP checks have read every archive URL directly (no redirect).
+
 `--probe-publish` publishes a probe under a fresh `qualification-*` release id after reading its
 404. It checks that the key is readable at once and that a different second upload is refused,
 then deletes the probe and purges its URL. `--consumer ENGINE` installs every catalog family from

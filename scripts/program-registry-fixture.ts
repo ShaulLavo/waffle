@@ -48,7 +48,8 @@ const cacheableBytes = 512 * 1024 * 1024;
 
 export const cacheStatus = { hit: "HIT" } as const;
 const httpStatus = { ok: 200, notModified: 304, notFound: 404 } as const;
-const readKind = { cold: "cold", warm: "warm", head: "head" } as const;
+/** `first` reports its own cf-cache-status: a MISS there is the observed cold read. */
+const readKind = { first: "first", warm: "warm", head: "head" } as const;
 
 export interface Observation {
   readonly url: string;
@@ -133,7 +134,7 @@ function assertImmutable(seen: Observation, expected: Expected): void {
 /** Cold, warm until an edge HIT (unless over the cache ceiling), and HEAD, all fully checked. */
 async function immutable(expected: Expected, report: Observation[]): Promise<Uint8Array> {
   const cold = await observe(expected.url);
-  const coldSeen = { ...cold.observation, read: readKind.cold };
+  const coldSeen = { ...cold.observation, read: readKind.first };
   report.push(coldSeen);
   assertImmutable(coldSeen, expected);
   const head = await observe(expected.url, { method: "HEAD" });
