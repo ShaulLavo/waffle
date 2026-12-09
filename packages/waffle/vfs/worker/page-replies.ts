@@ -1,4 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
+import { WatchBatchKind } from "../../core/watch-batch-kind.js";
 import { CorruptDiskError } from "../diskfs/format.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
 import { WatchChangeKind, type MountInfo, type SyncResult, type WatchBatch } from "../types.js";
@@ -29,7 +30,7 @@ export interface HandledRequest {
   readonly settle?: (delivered: boolean) => void | Promise<void>;
 }
 
-export function toHostWatchEvents(
+function toHostWatchEvents(
   batch: WatchBatch,
   filterFile: string | undefined,
 ): HostWatchNotification["events"] | undefined {
@@ -46,6 +47,22 @@ export function toHostWatchEvents(
         : "change",
     name: ch.path && ch.path.byteLength > 0 ? decodePathBytes(ch.path) : null,
   }));
+}
+
+/** The page notification for one engine batch: changes that pass the filter, or the gap overflow. */
+export function toHostWatchNotification(
+  watchId: number,
+  batch: WatchBatch,
+  filterFile: string | undefined,
+): HostWatchNotification | undefined {
+  if (batch.kind === "gap")
+    return { type: "watch-event", watchId, kind: WatchBatchKind.overflow, events: [] };
+  const events = toHostWatchEvents(batch, filterFile);
+  return events && { type: "watch-event", watchId, kind: WatchBatchKind.events, events };
+}
+
+export function closedHostWatchNotification(watchId: number): HostWatchNotification {
+  return { type: "watch-event", watchId, kind: WatchBatchKind.closed, events: [] };
 }
 
 export function okResponse(
