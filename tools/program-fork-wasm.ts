@@ -1,5 +1,22 @@
 // Layer 3 fail-closed Wasm binary verifier for Waffle's opt-in C fork-to-exec profile.
 import assert from "node:assert/strict";
+import {
+  WASM_FUNC_TYPE,
+  WasmAtomic,
+  WasmCatch,
+  WasmImportKind,
+  WasmMisc,
+  WasmOp,
+  WasmSection,
+  WasmSignedType,
+  WasmSimd,
+  WasmValType,
+  WasmForkImport,
+  WasmImportModule,
+  WasmDataSegment,
+  WasmElemSegment,
+  WasmMutability,
+} from "./wasm-format.ts";
 
 export interface FunctionSignature {
   readonly params: readonly number[];
@@ -7,11 +24,21 @@ export interface FunctionSignature {
 }
 
 export const forkImportSignatures: ReadonlyMap<string, FunctionSignature> = new Map([
-  ["fork_begin", { params: [], results: [0x7f] }],
-  ["fork_exit", { params: [0x7f], results: [0x7f] }],
-  ["fork_restore", { params: [], results: [0x7f] }],
+  [WasmForkImport.Begin, { params: [], results: [WasmValType.I32] }],
+  [WasmForkImport.Exit, { params: [WasmValType.I32], results: [WasmValType.I32] }],
+  [WasmForkImport.Restore, { params: [], results: [WasmValType.I32] }],
 ]);
-export const forkProfileImports = ["fork_begin", "fork_restore", "fork_exit"] as const;
+export const forkProfileImports = [
+  WasmForkImport.Begin,
+  WasmForkImport.Restore,
+  WasmForkImport.Exit,
+] as const;
+const TAG_ATTRIBUTE_EXCEPTION = 0;
+const ELEM_KIND_FUNCREF = 0;
+const ELEM_MODE_MASK = 3;
+const ELEM_MODE_PASSIVE = 1;
+
+const NameSubsection = { Function: 1, Global: 7 } as const;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 class BinaryReader {
@@ -98,20 +125,20 @@ const simdNoImmediateRanges: readonly (readonly [number, number])[] = [
 ];
 const legacyEhOpcodes = new Set([0x06, 0x07, 0x09, 0x18, 0x19]);
 
+const VALUE_TYPES: ReadonlySet<number> = new Set([
+  WasmValType.I32,
+  WasmValType.I64,
+  WasmValType.F32,
+  WasmValType.F64,
+  WasmValType.V128,
+  WasmValType.ExnRef,
+  WasmValType.FuncRef,
+  WasmValType.ExternRef,
+]);
+
 function readValueType(reader: BinaryReader, path: string): number {
   const value = reader.byte();
-  if (
-    value === 0x7f ||
-    value === 0x7e ||
-    value === 0x7d ||
-    value === 0x7c ||
-    value === 0x7b ||
-    value === 0x69 ||
-    value === 0x70 ||
-    value === 0x6f
-  ) {
-    return value;
-  }
+  if (VALUE_TYPES.has(value)) return value;
   throw new Error(`${path}: unsupported Wasm value type 0x${value.toString(16)}`);
 }
 
@@ -120,14 +147,25 @@ export interface BlockArity {
   readonly results: number;
 }
 
+const VALUE_BLOCK_TYPES: ReadonlySet<number> = new Set([
+  WasmSignedType.I32,
+  WasmSignedType.I64,
+  WasmSignedType.F32,
+  WasmSignedType.F64,
+  WasmSignedType.V128,
+  WasmSignedType.FuncRef,
+  WasmSignedType.ExternRef,
+  WasmSignedType.ExnRef,
+]);
+
 function readBlockArity(
   reader: BinaryReader,
   path: string,
   types: readonly FunctionSignature[],
 ): BlockArity {
   const type = reader.signed(5);
-  if (type === -64) return { params: 0, results: 0 };
-  if ([-1, -2, -3, -4, -5, -16, -17, -23].includes(type)) return { params: 0, results: 1 };
+  if (type === WasmSignedType.Void) return { params: 0, results: 0 };
+  if (VALUE_BLOCK_TYPES.has(type)) return { params: 0, results: 1 };
   if (type >= 0) {
     const sig = types[type];
     assert.ok(sig !== undefined, `${path}: invalid block type index ${type}`);
@@ -153,44 +191,48 @@ function skipLimits(reader: BinaryReader, path: string, sharedAllowed: boolean):
 function skipConstExpr(reader: BinaryReader, path: string, addressTaken: Set<number>): void {
   for (;;) {
     const opcode = reader.byte();
-    if (opcode === 0x0b) return;
-    if (opcode === 0x41 || opcode === 0xd0) {
+    if (opcode === WasmOp.End) return;
+    if (opcode === WasmOp.I32Const || opcode === WasmOp.RefNull) {
       reader.signed(5);
       continue;
     }
-    if (opcode === 0x42) {
+    if (opcode === WasmOp.I64Const) {
       reader.signed(10);
       continue;
     }
-    if (opcode === 0x43) {
+    if (opcode === WasmOp.F32Const) {
       reader.slice(4);
       continue;
     }
-    if (opcode === 0x44) {
+    if (opcode === WasmOp.F64Const) {
       reader.slice(8);
       continue;
     }
-    if (opcode === 0x23) {
+    if (opcode === WasmOp.GlobalGet) {
       reader.integer();
       continue;
     }
-    if (opcode === 0xd2) {
+    if (opcode === WasmOp.RefFunc) {
       addressTaken.add(reader.integer());
       continue;
     }
-    if (opcode === 0xfd) {
+    if (opcode === WasmOp.PrefixSimd) {
       const sub = reader.integer();
-      assert.equal(sub, 0x0c, `${path}: unsupported SIMD constant-expression opcode 0xfd:${sub}`);
+      assert.equal(
+        sub,
+        WasmSimd.V128Const,
+        `${path}: unsupported SIMD constant-expression opcode 0xfd:${sub}`,
+      );
       reader.slice(16);
       continue;
     }
     if (
-      opcode === 0x6a ||
-      opcode === 0x6b ||
-      opcode === 0x6c ||
-      opcode === 0x7c ||
-      opcode === 0x7d ||
-      opcode === 0x7e
+      opcode === WasmOp.I32Add ||
+      opcode === WasmOp.I32Sub ||
+      opcode === WasmOp.I32Mul ||
+      opcode === WasmOp.I64Add ||
+      opcode === WasmOp.I64Sub ||
+      opcode === WasmOp.I64Mul
     ) {
       continue;
     }
@@ -218,7 +260,7 @@ function inspectTypeSection(path: string, section: BinaryReader): FunctionSignat
   const count = section.integer();
   const types: FunctionSignature[] = [];
   for (let index = 0; index < count; index++) {
-    assert.equal(section.byte(), 0x60, `${path}: unsupported non-function type entry`);
+    assert.equal(section.byte(), WASM_FUNC_TYPE, `${path}: unsupported non-function type entry`);
     const paramCount = section.integer();
     const params: number[] = [];
     for (let param = 0; param < paramCount; param++) params.push(readValueType(section, path));
@@ -253,33 +295,40 @@ function inspectImportSection(
     const mod = section.name();
     const name = section.name();
     const kind = section.byte();
-    const expectedFork = mod === "runtime_proc" ? forkImportSignatures.get(name) : undefined;
+    const expectedFork =
+      mod === WasmImportModule.RuntimeProc ? forkImportSignatures.get(name) : undefined;
     if (expectedFork) {
-      assert.equal(kind, 0, `${path}: runtime_proc.${name} must be a function import`);
+      assert.equal(
+        kind,
+        WasmImportKind.Function,
+        `${path}: runtime_proc.${name} must be a function import`,
+      );
       assert.ok(!seenFork.has(name), `${path}: duplicate runtime_proc.${name} import`);
       const typeIndex = section.integer();
       assert.ok(
         signatureMatches(types[typeIndex], expectedFork),
         `${path}: invalid runtime_proc.${name} signature`,
       );
-      if (name === "fork_begin") forkBeginIndex = funcTypes.length;
-      if (name === "fork_restore") forkRestoreIndex = funcTypes.length;
+      if (name === WasmForkImport.Begin) forkBeginIndex = funcTypes.length;
+      if (name === WasmForkImport.Restore) forkRestoreIndex = funcTypes.length;
       funcTypes.push(typeIndex);
       seenFork.add(name);
       continue;
     }
-    if (kind === 0) {
+    if (kind === WasmImportKind.Function) {
       funcTypes.push(section.integer());
       continue;
     }
-    if (kind === 1) throw new Error(`${path}: fork profile forbids imported table ${mod}.${name}`);
-    if (kind === 2) {
+    if (kind === WasmImportKind.Table)
+      throw new Error(`${path}: fork profile forbids imported table ${mod}.${name}`);
+    if (kind === WasmImportKind.Memory) {
       skipLimits(section, path, true);
       continue;
     }
-    if (kind === 3) throw new Error(`${path}: fork profile forbids imported global ${mod}.${name}`);
-    if (kind === 4) {
-      assert.equal(section.byte(), 0, `${path}: unsupported tag attribute`);
+    if (kind === WasmImportKind.Global)
+      throw new Error(`${path}: fork profile forbids imported global ${mod}.${name}`);
+    if (kind === WasmImportKind.Tag) {
+      assert.equal(section.byte(), TAG_ATTRIBUTE_EXCEPTION, `${path}: unsupported tag attribute`);
       tagTypes.push(section.integer());
       continue;
     }
@@ -314,9 +363,12 @@ function inspectGlobalSection(
   for (let index = 0; index < count; index++) {
     const valueType = readValueType(section, path);
     const mutable = section.byte();
-    assert.ok(mutable === 0 || mutable === 1, `${path}: invalid global mutability ${mutable}`);
+    assert.ok(
+      mutable === WasmMutability.Const || mutable === WasmMutability.Var,
+      `${path}: invalid global mutability ${mutable}`,
+    );
     skipConstExpr(section, path, addressTaken);
-    if (mutable === 0) continue;
+    if (mutable === WasmMutability.Const) continue;
     assert.equal(
       mutableIndex,
       -1,
@@ -324,7 +376,7 @@ function inspectGlobalSection(
     );
     assert.equal(
       valueType,
-      0x7f,
+      WasmValType.I32,
       `${path}: fork profile mutable global ${index} must be i32 __stack_pointer`,
     );
     mutableIndex = index;
@@ -350,31 +402,38 @@ function inspectElementSection(
   const count = section.integer();
   for (let index = 0; index < count; index++) {
     const flags = section.integer();
-    assert.ok(flags <= 7, `${path}: unsupported element segment flags ${flags}`);
-    assert.notEqual(flags & 3, 1, `${path}: fork profile forbids passive element segments`);
-    if (flags === 0) {
+    assert.ok(
+      flags <= WasmElemSegment.DeclarativeExprs,
+      `${path}: unsupported element segment flags ${flags}`,
+    );
+    assert.notEqual(
+      flags & ELEM_MODE_MASK,
+      ELEM_MODE_PASSIVE,
+      `${path}: fork profile forbids passive element segments`,
+    );
+    if (flags === WasmElemSegment.ActiveFuncs) {
       skipConstExpr(section, path, addressTaken);
       skipFuncIdxVec(section, addressTaken);
       continue;
     }
-    if (flags === 2) {
+    if (flags === WasmElemSegment.ActiveTableFuncs) {
       section.integer();
       skipConstExpr(section, path, addressTaken);
-      assert.equal(section.byte(), 0, `${path}: unsupported element kind`);
+      assert.equal(section.byte(), ELEM_KIND_FUNCREF, `${path}: unsupported element kind`);
       skipFuncIdxVec(section, addressTaken);
       continue;
     }
-    if (flags === 3) {
-      assert.equal(section.byte(), 0, `${path}: unsupported element kind`);
+    if (flags === WasmElemSegment.DeclarativeFuncs) {
+      assert.equal(section.byte(), ELEM_KIND_FUNCREF, `${path}: unsupported element kind`);
       skipFuncIdxVec(section, addressTaken);
       continue;
     }
-    if (flags === 4) {
+    if (flags === WasmElemSegment.ActiveExprs) {
       skipConstExpr(section, path, addressTaken);
       skipConstExprVec(path, section, addressTaken);
       continue;
     }
-    if (flags === 6) {
+    if (flags === WasmElemSegment.ActiveTableExprs) {
       section.integer();
       skipConstExpr(section, path, addressTaken);
       readValueType(section, path);
@@ -394,9 +453,16 @@ function inspectDataSection(
   const count = section.integer();
   for (let index = 0; index < count; index++) {
     const flags = section.integer();
-    assert.notEqual(flags, 1, `${path}: fork profile forbids passive data segments`);
-    assert.ok(flags === 0 || flags === 2, `${path}: unsupported data segment flags ${flags}`);
-    if (flags === 2) section.integer();
+    assert.notEqual(
+      flags,
+      WasmDataSegment.Passive,
+      `${path}: fork profile forbids passive data segments`,
+    );
+    assert.ok(
+      flags === WasmDataSegment.Active || flags === WasmDataSegment.ActiveMemory,
+      `${path}: unsupported data segment flags ${flags}`,
+    );
+    if (flags === WasmDataSegment.ActiveMemory) section.integer();
     skipConstExpr(section, path, addressTaken);
     section.slice(section.integer());
   }
@@ -412,8 +478,8 @@ function inspectExportSection(
     const name = section.name();
     const kind = section.byte();
     const target = section.integer();
-    if (kind === 0) exportedFuncs.add(target);
-    else if (kind === 3) exportedGlobals.push({ index: target, name });
+    if (kind === WasmImportKind.Function) exportedFuncs.add(target);
+    else if (kind === WasmImportKind.Global) exportedGlobals.push({ index: target, name });
   }
 }
 
@@ -434,8 +500,8 @@ function inspectCustomSection(
   while (section.offset < section.bytes.length) {
     const kind = section.integer();
     const payload = new BinaryReader(section.slice(section.integer()));
-    if (kind === 1) inspectNameSubsection(payload, funcNames);
-    else if (kind === 7) inspectNameSubsection(payload, globalNames);
+    if (kind === NameSubsection.Function) inspectNameSubsection(payload, funcNames);
+    else if (kind === NameSubsection.Global) inspectNameSubsection(payload, globalNames);
   }
 }
 
@@ -484,38 +550,46 @@ export interface TryTableClause {
   readonly label: number;
 }
 
-export type DecodedInstrKind =
-  | "block"
-  | "loop"
-  | "if"
-  | "else"
-  | "end"
-  | "try_table"
-  | "br"
-  | "br_if"
-  | "br_table"
-  | "return"
-  | "unreachable"
-  | "throw"
-  | "throw_ref"
-  | "call"
-  | "return_call"
-  | "call_indirect"
-  | "return_call_indirect"
-  | "local_get"
-  | "local_set"
-  | "local_tee"
-  | "global_get"
-  | "global_set"
-  | "i32_const"
-  | "i32_add"
-  | "i32_sub"
-  | "select"
-  | "drop"
-  | "mem_load"
-  | "mem_store"
-  | "mem_copy"
-  | "other";
+/** Decoded instruction classes; the control ones keep their Wasm mnemonic. */
+export const InstrKind = {
+  Block: "block",
+  Loop: "loop",
+  If: "if",
+  Else: "else",
+  End: "end",
+  TryTable: "try_table",
+  Br: "br",
+  BrIf: "br_if",
+  BrTable: "br_table",
+  Return: "return",
+  Unreachable: "unreachable",
+  Throw: "throw",
+  ThrowRef: "throw_ref",
+  Call: "call",
+  ReturnCall: "return_call",
+  CallIndirect: "call_indirect",
+  ReturnCallIndirect: "return_call_indirect",
+  LocalGet: "local_get",
+  LocalSet: "local_set",
+  LocalTee: "local_tee",
+  GlobalGet: "global_get",
+  GlobalSet: "global_set",
+  I32Const: "i32_const",
+  I32Add: "i32_add",
+  I32Sub: "i32_sub",
+  Select: "select",
+  Drop: "drop",
+  MemLoad: "mem_load",
+  MemStore: "mem_store",
+  MemCopy: "mem_copy",
+  Other: "other",
+} as const;
+export type DecodedInstrKind = (typeof InstrKind)[keyof typeof InstrKind];
+export type ControlKind =
+  | typeof InstrKind.Block
+  | typeof InstrKind.Loop
+  | typeof InstrKind.If
+  | typeof InstrKind.TryTable;
 
 export interface DecodedInstr {
   readonly kind: DecodedInstrKind;
@@ -530,25 +604,30 @@ export interface DecodedInstr {
 
 function decodePrefixedFc(path: string, reader: BinaryReader): DecodedInstr {
   const sub = reader.integer();
-  if (sub <= 7) return { kind: "other", pops: 1, pushes: 1 };
-  if (sub === 8 || sub === 9 || sub === 13) {
+  if (sub <= WasmMisc.TruncSatLast) return { kind: InstrKind.Other, pops: 1, pushes: 1 };
+  if (sub === WasmMisc.MemoryInit || sub === WasmMisc.DataDrop || sub === WasmMisc.ElemDrop) {
     throw new Error(`${path}: fork profile forbids passive segment instruction 0xfc:${sub}`);
   }
-  if (sub === 10) {
+  if (sub === WasmMisc.MemoryCopy) {
     assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
     assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
-    return { kind: "mem_copy", pops: 3, pushes: 0 };
+    return { kind: InstrKind.MemCopy, pops: 3, pushes: 0 };
   }
-  if (sub === 11) {
+  if (sub === WasmMisc.MemoryFill) {
     assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
-    return { kind: "mem_store", pops: 3, pushes: 0 };
+    return { kind: InstrKind.MemStore, pops: 3, pushes: 0 };
   }
-  if (sub === 12 || sub === 14 || sub === 15 || sub === 17) {
+  if (
+    sub === WasmMisc.TableInit ||
+    sub === WasmMisc.TableCopy ||
+    sub === WasmMisc.TableGrow ||
+    sub === WasmMisc.TableFill
+  ) {
     throw new Error(`${path}: fork profile forbids mutable table instructions`);
   }
-  if (sub === 16) {
+  if (sub === WasmMisc.TableSize) {
     reader.integer();
-    return { kind: "other", pops: 0, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 1 };
   }
   throw new Error(`${path}: unsupported Wasm opcode 0xfc:${sub}`);
 }
@@ -557,55 +636,56 @@ function decodeSimd(path: string, reader: BinaryReader): DecodedInstr {
   const sub = reader.integer();
   if (simdMemoryOpcodes.has(sub)) {
     skipMemoryArg(reader, path);
-    const hasLane = sub >= 0x54 && sub <= 0x5b;
+    const hasLane = sub >= WasmSimd.LoadLaneFirst && sub <= WasmSimd.LoadLaneLast;
     if (hasLane) reader.byte();
-    if (simdLoadOpcodes.has(sub)) return { kind: "mem_load", pops: hasLane ? 2 : 1, pushes: 1 };
-    return { kind: "mem_store", pops: 2, pushes: 0 };
+    if (simdLoadOpcodes.has(sub))
+      return { kind: InstrKind.MemLoad, pops: hasLane ? 2 : 1, pushes: 1 };
+    return { kind: InstrKind.MemStore, pops: 2, pushes: 0 };
   }
-  if (sub === 0x0c) {
+  if (sub === WasmSimd.V128Const) {
     reader.slice(16);
-    return { kind: "other", pops: 0, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 1 };
   }
-  if (sub === 0x0d) {
+  if (sub === WasmSimd.Shuffle) {
     reader.slice(16);
-    return { kind: "other", pops: 2, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 2, pushes: 1 };
   }
   if (simdLaneOpcodes.has(sub)) {
     reader.byte();
-    return { kind: "other", pops: sub <= 0x1a ? 1 : 2, pushes: 1 };
+    return { kind: InstrKind.Other, pops: sub <= WasmSimd.ExtractLaneLast ? 1 : 2, pushes: 1 };
   }
   if (simdNoImmediateRanges.some(([start, end]) => sub >= start && sub <= end)) {
-    if (sub === 0x52) return { kind: "other", pops: 3, pushes: 1 };
-    return { kind: "other", pops: simdUnaryOpcodes.has(sub) ? 1 : 2, pushes: 1 };
+    if (sub === WasmSimd.Bitselect) return { kind: InstrKind.Other, pops: 3, pushes: 1 };
+    return { kind: InstrKind.Other, pops: simdUnaryOpcodes.has(sub) ? 1 : 2, pushes: 1 };
   }
   throw new Error(`${path}: unsupported SIMD opcode 0xfd:${sub}`);
 }
 
 function decodeAtomic(path: string, reader: BinaryReader): DecodedInstr {
   const sub = reader.integer();
-  if (sub === 3) {
+  if (sub === WasmAtomic.Fence) {
     assert.equal(reader.byte(), 0, `${path}: invalid atomic.fence flags`);
-    return { kind: "other", pops: 0, pushes: 0 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 0 };
   }
-  if (sub === 0) {
+  if (sub === WasmAtomic.Notify) {
     skipMemoryArg(reader, path);
-    return { kind: "other", pops: 2, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 2, pushes: 1 };
   }
-  if (sub === 1 || sub === 2) {
+  if (sub === WasmAtomic.Wait32 || sub === WasmAtomic.Wait64) {
     skipMemoryArg(reader, path);
-    return { kind: "mem_load", pops: 3, pushes: 1 };
+    return { kind: InstrKind.MemLoad, pops: 3, pushes: 1 };
   }
-  if (sub >= 0x10 && sub <= 0x16) {
+  if (sub >= WasmAtomic.LoadFirst && sub <= WasmAtomic.LoadLast) {
     skipMemoryArg(reader, path);
-    return { kind: "mem_load", pops: 1, pushes: 1 };
+    return { kind: InstrKind.MemLoad, pops: 1, pushes: 1 };
   }
-  if (sub >= 0x17 && sub <= 0x1d) {
+  if (sub >= WasmAtomic.StoreFirst && sub <= WasmAtomic.StoreLast) {
     skipMemoryArg(reader, path);
-    return { kind: "mem_store", pops: 2, pushes: 0 };
+    return { kind: InstrKind.MemStore, pops: 2, pushes: 0 };
   }
-  if (sub >= 0x1e && sub <= 0x4e) {
+  if (sub >= WasmAtomic.RmwFirst && sub <= WasmAtomic.RmwLast) {
     skipMemoryArg(reader, path);
-    return { kind: "mem_load", pops: sub >= 0x48 ? 3 : 2, pushes: 1 };
+    return { kind: InstrKind.MemLoad, pops: sub >= WasmAtomic.CmpxchgFirst ? 3 : 2, pushes: 1 };
   }
   throw new Error(`${path}: unsupported atomic opcode 0xfe:${sub}`);
 }
@@ -620,38 +700,44 @@ function decodeTryTable(
   const clauses: TryTableClause[] = [];
   for (let index = 0; index < count; index++) {
     const clause = reader.byte();
-    if (clause === 0 || clause === 1) {
+    if (clause === WasmCatch.Catch || clause === WasmCatch.CatchRef) {
       const tag = reader.integer();
       const label = reader.integer();
-      clauses.push({ kind: clause === 0 ? "catch" : "catch_ref", tag, label });
+      clauses.push({ kind: clause === WasmCatch.Catch ? "catch" : "catch_ref", tag, label });
       continue;
     }
-    if (clause === 2 || clause === 3) {
-      clauses.push({ kind: clause === 2 ? "catch_all" : "catch_all_ref", label: reader.integer() });
+    if (clause === WasmCatch.CatchAll || clause === WasmCatch.CatchAllRef) {
+      clauses.push({
+        kind: clause === WasmCatch.CatchAll ? "catch_all" : "catch_all_ref",
+        label: reader.integer(),
+      });
       continue;
     }
     throw new Error(`${path}: unsupported try_table catch clause ${clause}`);
   }
-  return { kind: "try_table", blockArity, clauses };
+  return { kind: InstrKind.TryTable, blockArity, clauses };
 }
 
 function decodeBrTable(reader: BinaryReader): DecodedInstr {
   const count = reader.integer();
   const labels: number[] = [];
   for (let index = 0; index <= count; index++) labels.push(reader.integer());
-  return { kind: "br_table", labels };
+  return { kind: InstrKind.BrTable, labels };
 }
 
+/** Single-operand numeric opcodes: eqz tests, clz/ctz/popcnt, float unary ops and conversions. */
+const UNARY_NUMERIC_RANGES: readonly (readonly [number, number])[] = [
+  [WasmOp.I32Eqz, WasmOp.I32Eqz],
+  [0x50, 0x50],
+  [0x67, 0x69],
+  [0x79, 0x7b],
+  [0x8b, 0x91],
+  [0x99, 0x9f],
+  [0xa7, WasmOp.NumericLast],
+];
+
 function isUnaryNumericOpcode(opcode: number): boolean {
-  return (
-    opcode === 0x45 ||
-    opcode === 0x50 ||
-    (opcode >= 0x67 && opcode <= 0x69) ||
-    (opcode >= 0x79 && opcode <= 0x7b) ||
-    (opcode >= 0x8b && opcode <= 0x91) ||
-    (opcode >= 0x99 && opcode <= 0x9f) ||
-    (opcode >= 0xa7 && opcode <= 0xc4)
-  );
+  return UNARY_NUMERIC_RANGES.some(([start, end]) => opcode >= start && opcode <= end);
 }
 
 function decodeControlOpcode(
@@ -660,32 +746,35 @@ function decodeControlOpcode(
   opcode: number,
   types: readonly FunctionSignature[],
 ): DecodedInstr | undefined {
-  if (opcode === 0x00) return { kind: "unreachable" };
-  if (opcode === 0x01) return { kind: "other", pops: 0, pushes: 0 };
-  if (opcode === 0x02) return { kind: "block", blockArity: readBlockArity(reader, path, types) };
-  if (opcode === 0x03) return { kind: "loop", blockArity: readBlockArity(reader, path, types) };
-  if (opcode === 0x04) return { kind: "if", blockArity: readBlockArity(reader, path, types) };
-  if (opcode === 0x05) return { kind: "else" };
-  if (opcode === 0x08) return { kind: "throw", index: reader.integer() };
-  if (opcode === 0x0a) return { kind: "throw_ref" };
-  if (opcode === 0x0b) return { kind: "end" };
-  if (opcode === 0x0c) return { kind: "br", index: reader.integer() };
-  if (opcode === 0x0d) return { kind: "br_if", index: reader.integer() };
-  if (opcode === 0x0e) return decodeBrTable(reader);
-  if (opcode === 0x0f) return { kind: "return" };
-  if (opcode === 0x10) return { kind: "call", index: reader.integer() };
-  if (opcode === 0x11) {
+  if (opcode === WasmOp.Unreachable) return { kind: InstrKind.Unreachable };
+  if (opcode === WasmOp.Nop) return { kind: InstrKind.Other, pops: 0, pushes: 0 };
+  if (opcode === WasmOp.Block)
+    return { kind: InstrKind.Block, blockArity: readBlockArity(reader, path, types) };
+  if (opcode === WasmOp.Loop)
+    return { kind: InstrKind.Loop, blockArity: readBlockArity(reader, path, types) };
+  if (opcode === WasmOp.If)
+    return { kind: InstrKind.If, blockArity: readBlockArity(reader, path, types) };
+  if (opcode === WasmOp.Else) return { kind: InstrKind.Else };
+  if (opcode === WasmOp.Throw) return { kind: InstrKind.Throw, index: reader.integer() };
+  if (opcode === WasmOp.ThrowRef) return { kind: InstrKind.ThrowRef };
+  if (opcode === WasmOp.End) return { kind: InstrKind.End };
+  if (opcode === WasmOp.Br) return { kind: InstrKind.Br, index: reader.integer() };
+  if (opcode === WasmOp.BrIf) return { kind: InstrKind.BrIf, index: reader.integer() };
+  if (opcode === WasmOp.BrTable) return decodeBrTable(reader);
+  if (opcode === WasmOp.Return) return { kind: InstrKind.Return };
+  if (opcode === WasmOp.Call) return { kind: InstrKind.Call, index: reader.integer() };
+  if (opcode === WasmOp.CallIndirect) {
     const typeIndex = reader.integer();
     reader.integer();
-    return { kind: "call_indirect", index: typeIndex };
+    return { kind: InstrKind.CallIndirect, index: typeIndex };
   }
-  if (opcode === 0x12) return { kind: "return_call", index: reader.integer() };
-  if (opcode === 0x13) {
+  if (opcode === WasmOp.ReturnCall) return { kind: InstrKind.ReturnCall, index: reader.integer() };
+  if (opcode === WasmOp.ReturnCallIndirect) {
     const typeIndex = reader.integer();
     reader.integer();
-    return { kind: "return_call_indirect", index: typeIndex };
+    return { kind: InstrKind.ReturnCallIndirect, index: typeIndex };
   }
-  if (opcode === 0x1f) return decodeTryTable(path, reader, types);
+  if (opcode === WasmOp.TryTable) return decodeTryTable(path, reader, types);
   return undefined;
 }
 
@@ -695,69 +784,70 @@ function decodeValueOpcode(
   opcode: number,
   addressTaken: Set<number>,
 ): DecodedInstr {
-  if (opcode === 0x1a) return { kind: "drop" };
-  if (opcode === 0x1b) return { kind: "select" };
-  if (opcode === 0x1c) {
+  if (opcode === WasmOp.Drop) return { kind: InstrKind.Drop };
+  if (opcode === WasmOp.Select) return { kind: InstrKind.Select };
+  if (opcode === WasmOp.SelectTyped) {
     const count = reader.integer();
     for (let index = 0; index < count; index++) readValueType(reader, path);
-    return { kind: "select" };
+    return { kind: InstrKind.Select };
   }
-  if (opcode === 0x20) return { kind: "local_get", index: reader.integer() };
-  if (opcode === 0x21) return { kind: "local_set", index: reader.integer() };
-  if (opcode === 0x22) return { kind: "local_tee", index: reader.integer() };
-  if (opcode === 0x23) return { kind: "global_get", index: reader.integer() };
-  if (opcode === 0x24) return { kind: "global_set", index: reader.integer() };
-  if (opcode === 0x25) {
+  if (opcode === WasmOp.LocalGet) return { kind: InstrKind.LocalGet, index: reader.integer() };
+  if (opcode === WasmOp.LocalSet) return { kind: InstrKind.LocalSet, index: reader.integer() };
+  if (opcode === WasmOp.LocalTee) return { kind: InstrKind.LocalTee, index: reader.integer() };
+  if (opcode === WasmOp.GlobalGet) return { kind: InstrKind.GlobalGet, index: reader.integer() };
+  if (opcode === WasmOp.GlobalSet) return { kind: InstrKind.GlobalSet, index: reader.integer() };
+  if (opcode === WasmOp.TableGet) {
     reader.integer();
-    return { kind: "other", pops: 1, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 1, pushes: 1 };
   }
-  if (opcode === 0x26) throw new Error(`${path}: fork profile forbids mutable table instructions`);
-  if (opcode >= 0x28 && opcode <= 0x35) {
+  if (opcode === WasmOp.TableSet)
+    throw new Error(`${path}: fork profile forbids mutable table instructions`);
+  if (opcode >= WasmOp.LoadFirst && opcode <= WasmOp.LoadLast) {
     skipMemoryArg(reader, path);
-    return { kind: "mem_load", pops: 1, pushes: 1 };
+    return { kind: InstrKind.MemLoad, pops: 1, pushes: 1 };
   }
-  if (opcode >= 0x36 && opcode <= 0x3e) {
+  if (opcode >= WasmOp.StoreFirst && opcode <= WasmOp.StoreLast) {
     skipMemoryArg(reader, path);
-    return { kind: "mem_store", pops: 2, pushes: 0 };
+    return { kind: InstrKind.MemStore, pops: 2, pushes: 0 };
   }
-  if (opcode === 0x3f) {
+  if (opcode === WasmOp.MemorySize) {
     assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
-    return { kind: "other", pops: 0, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 1 };
   }
-  if (opcode === 0x40) {
+  if (opcode === WasmOp.MemoryGrow) {
     assert.equal(reader.integer(), 0, `${path}: multi-memory is unsupported`);
-    return { kind: "other", pops: 1, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 1, pushes: 1 };
   }
-  if (opcode === 0x41) return { kind: "i32_const", constValue: reader.signed(5) };
-  if (opcode === 0x42) {
+  if (opcode === WasmOp.I32Const) return { kind: InstrKind.I32Const, constValue: reader.signed(5) };
+  if (opcode === WasmOp.I64Const) {
     reader.signed(10);
-    return { kind: "other", pops: 0, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 1 };
   }
-  if (opcode === 0x43) {
+  if (opcode === WasmOp.F32Const) {
     reader.slice(4);
-    return { kind: "other", pops: 0, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 1 };
   }
-  if (opcode === 0x44) {
+  if (opcode === WasmOp.F64Const) {
     reader.slice(8);
-    return { kind: "other", pops: 0, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 1 };
   }
-  if (opcode === 0x6a) return { kind: "i32_add" };
-  if (opcode === 0x6b) return { kind: "i32_sub" };
-  if (opcode >= 0x45 && opcode <= 0xc4) {
-    return { kind: "other", pops: isUnaryNumericOpcode(opcode) ? 1 : 2, pushes: 1 };
+  if (opcode === WasmOp.I32Add) return { kind: InstrKind.I32Add };
+  if (opcode === WasmOp.I32Sub) return { kind: InstrKind.I32Sub };
+  if (opcode >= WasmOp.NumericFirst && opcode <= WasmOp.NumericLast) {
+    return { kind: InstrKind.Other, pops: isUnaryNumericOpcode(opcode) ? 1 : 2, pushes: 1 };
   }
-  if (opcode === 0xd0) {
+  if (opcode === WasmOp.RefNull) {
     reader.signed(5);
-    return { kind: "other", pops: 0, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 1 };
   }
-  if (opcode === 0xd1) return { kind: "other", pops: 1, pushes: 1 };
-  if (opcode === 0xd2) {
+  if (opcode === WasmOp.RefIsNull) return { kind: InstrKind.Other, pops: 1, pushes: 1 };
+  if (opcode === WasmOp.RefFunc) {
     addressTaken.add(reader.integer());
-    return { kind: "other", pops: 0, pushes: 1 };
+    return { kind: InstrKind.Other, pops: 0, pushes: 1 };
   }
-  if (opcode === 0xfc) return decodePrefixedFc(path, reader);
-  if (opcode === 0xfd) return decodeSimd(path, reader);
-  if (opcode === 0xfe) return decodeAtomic(path, reader);
+  if (opcode === WasmOp.PrefixMisc) return decodePrefixedFc(path, reader);
+  if (opcode === WasmOp.PrefixSimd) return decodeSimd(path, reader);
+  if (opcode === WasmOp.PrefixAtomic) return decodeAtomic(path, reader);
   throw new Error(`${path}: unsupported Wasm opcode 0x${opcode.toString(16)}`);
 }
 
@@ -810,15 +900,15 @@ function decodeFunctionBody(
     const instr = decodeOpcode(path, reader, reader.byte(), types, addressTaken);
     instrs.push(instr);
     if (
-      instr.kind === "block" ||
-      instr.kind === "loop" ||
-      instr.kind === "if" ||
-      instr.kind === "try_table"
+      instr.kind === InstrKind.Block ||
+      instr.kind === InstrKind.Loop ||
+      instr.kind === InstrKind.If ||
+      instr.kind === InstrKind.TryTable
     ) {
       depth++;
       continue;
     }
-    if (instr.kind !== "end") continue;
+    if (instr.kind !== InstrKind.End) continue;
     if (depth === 0) break;
     depth--;
   }
@@ -869,23 +959,25 @@ export function parseForkModule(path: string, bytes: Uint8Array): ParsedForkModu
     const kind = reader.integer();
     const payload = reader.slice(reader.integer());
     const section = new BinaryReader(payload);
-    if (kind === 0) inspectCustomSection(section, funcNames, globalNames);
-    else if (kind === 1) types = inspectTypeSection(path, section);
-    else if (kind === 2) {
+    if (kind === WasmSection.Custom) inspectCustomSection(section, funcNames, globalNames);
+    else if (kind === WasmSection.Type) types = inspectTypeSection(path, section);
+    else if (kind === WasmSection.Import) {
       const parsed = inspectImportSection(path, section, types);
       funcTypes = parsed.funcTypes;
       tagTypes = parsed.tagTypes;
       importedFunctionCount = funcTypes.length;
       forkBeginIndex = parsed.forkBeginIndex;
       forkRestoreIndex = parsed.forkRestoreIndex;
-    } else if (kind === 3) inspectFunctionSection(section, funcTypes);
-    else if (kind === 6) stackPointerGlobal = inspectGlobalSection(path, section, addressTaken);
-    else if (kind === 7) inspectExportSection(section, exportedFuncs, exportedGlobals);
-    else if (kind === 8) startFunc = section.integer();
-    else if (kind === 9) inspectElementSection(path, section, addressTaken);
-    else if (kind === 10) codeSectionBytes = payload;
-    else if (kind === 11) inspectDataSection(path, section, addressTaken);
-    else if (kind === 13) inspectTagSection(path, section, tagTypes);
+    } else if (kind === WasmSection.Function) inspectFunctionSection(section, funcTypes);
+    else if (kind === WasmSection.Global)
+      stackPointerGlobal = inspectGlobalSection(path, section, addressTaken);
+    else if (kind === WasmSection.Export)
+      inspectExportSection(section, exportedFuncs, exportedGlobals);
+    else if (kind === WasmSection.Start) startFunc = section.integer();
+    else if (kind === WasmSection.Element) inspectElementSection(path, section, addressTaken);
+    else if (kind === WasmSection.Code) codeSectionBytes = payload;
+    else if (kind === WasmSection.Data) inspectDataSection(path, section, addressTaken);
+    else if (kind === WasmSection.Tag) inspectTagSection(path, section, tagTypes);
   }
 
   assert.ok(forkRestoreIndex >= 0, `${path}: fork guest is missing runtime_proc.fork_restore`);
@@ -938,15 +1030,15 @@ function scanFunctionThrows(fn: DecodedFunction, mayThrow: Set<number>): Set<num
   const callees = new Set<number>();
   for (const instr of fn.instrs) {
     if (
-      instr.kind === "throw" ||
-      instr.kind === "throw_ref" ||
-      instr.kind === "call_indirect" ||
-      instr.kind === "return_call_indirect"
+      instr.kind === InstrKind.Throw ||
+      instr.kind === InstrKind.ThrowRef ||
+      instr.kind === InstrKind.CallIndirect ||
+      instr.kind === InstrKind.ReturnCallIndirect
     ) {
       mayThrow.add(fn.funcIndex);
       continue;
     }
-    if (instr.kind === "call" || instr.kind === "return_call") {
+    if (instr.kind === InstrKind.Call || instr.kind === InstrKind.ReturnCall) {
       callees.add(instr.index!);
     }
   }
@@ -972,7 +1064,7 @@ export function computeMayThrow(functions: readonly DecodedFunction[]): Set<numb
 }
 
 export interface ControlFrame {
-  readonly kind: "func" | "block" | "loop" | "if" | "try_table";
+  readonly kind: "func" | ControlKind;
   readonly startIdx: number;
   readonly paramCount: number;
   readonly resultCount: number;
@@ -1028,7 +1120,7 @@ function resolveControlLabel(
 }
 
 function frameBranchTarget(frame: ControlFrame, endIdx: number): number {
-  if (frame.kind === "loop") return frame.startIdx + 1;
+  if (frame.kind === InstrKind.Loop) return frame.startIdx + 1;
   if (frame.kind === "func") return endIdx;
   return endIdx + 1;
 }
@@ -1048,10 +1140,14 @@ function clausePushedCount(
 }
 
 function canInstrThrow(instr: DecodedInstr, mayThrow: ReadonlySet<number>): boolean {
-  if (instr.kind === "throw" || instr.kind === "throw_ref" || instr.kind === "call_indirect") {
+  if (
+    instr.kind === InstrKind.Throw ||
+    instr.kind === InstrKind.ThrowRef ||
+    instr.kind === InstrKind.CallIndirect
+  ) {
     return true;
   }
-  return instr.kind === "call" && mayThrow.has(instr.index!);
+  return instr.kind === InstrKind.Call && mayThrow.has(instr.index!);
 }
 
 function recordExceptionEdge(
@@ -1106,7 +1202,7 @@ function emitExceptionEdgesForInstr(
   excEdgesFrom: ExceptionEdge[][],
   addAllEdge: (from: number, to: number) => void,
 ): void {
-  const knownTag = instr.kind === "throw" ? instr.index : undefined;
+  const knownTag = instr.kind === InstrKind.Throw ? instr.index : undefined;
   const interceptedTags = new Set<number>();
   for (let depth = activeTryScopes.length - 1; depth >= 0; depth--) {
     const interceptedAll = emitScopeExceptionClauses(
@@ -1132,35 +1228,35 @@ function connectNormalInstruction(
   addNormal: (from: number, to: number) => void,
 ): void {
   if (
-    instr.kind === "unreachable" ||
-    instr.kind === "return" ||
-    instr.kind === "return_call" ||
-    instr.kind === "return_call_indirect" ||
-    instr.kind === "throw" ||
-    instr.kind === "throw_ref"
+    instr.kind === InstrKind.Unreachable ||
+    instr.kind === InstrKind.Return ||
+    instr.kind === InstrKind.ReturnCall ||
+    instr.kind === InstrKind.ReturnCallIndirect ||
+    instr.kind === InstrKind.Throw ||
+    instr.kind === InstrKind.ThrowRef
   ) {
     return;
   }
-  if (instr.kind === "br" || instr.kind === "br_table") {
+  if (instr.kind === InstrKind.Br || instr.kind === InstrKind.BrTable) {
     for (const frame of branchTargets.get(index)!) addNormal(index, frame.branchTarget);
     return;
   }
-  if (instr.kind === "br_if") {
+  if (instr.kind === InstrKind.BrIf) {
     addNormal(index, index + 1);
     addNormal(index, branchTargets.get(index)![0]!.branchTarget);
     return;
   }
-  if (instr.kind === "if") {
+  if (instr.kind === InstrKind.If) {
     const frame = blockFrames.get(index)!;
     addNormal(index, index + 1);
     addNormal(index, frame.elseIdx !== undefined ? frame.elseIdx + 1 : frame.endIdx + 1);
     return;
   }
-  if (instr.kind === "else") {
+  if (instr.kind === InstrKind.Else) {
     addNormal(index, elseFrames.get(index)!.endIdx + 1);
     return;
   }
-  if (instr.kind === "end") {
+  if (instr.kind === InstrKind.End) {
     if (index < last) addNormal(index, index + 1);
     return;
   }
@@ -1177,18 +1273,18 @@ function openControlFrame(
   tryStack: TryTableScope[],
   blockFrames: Map<number, ControlFrame>,
 ): void {
-  const kind = instr.kind as "block" | "loop" | "if" | "try_table";
+  const kind = instr.kind as ControlKind;
   const arity = instr.blockArity!;
   const frame: ControlFrame = {
     kind,
     startIdx: index,
     paramCount: arity.params,
     resultCount: arity.results,
-    branchArity: kind === "loop" ? arity.params : arity.results,
+    branchArity: kind === InstrKind.Loop ? arity.params : arity.results,
     endIdx: -1,
     branchTarget: -1,
   };
-  if (kind === "try_table" && instr.clauses) {
+  if (kind === InstrKind.TryTable && instr.clauses) {
     const clauses = instr.clauses.map((clause) => ({
       kind: clause.kind,
       tag: clause.tag,
@@ -1225,35 +1321,35 @@ export function buildFunctionCfg(path: string, fn: DecodedFunction, model: Modul
     const instr = instrs[index]!;
     activeTriesPerInstr[index] = tryStack.slice();
     if (
-      instr.kind === "block" ||
-      instr.kind === "loop" ||
-      instr.kind === "if" ||
-      instr.kind === "try_table"
+      instr.kind === InstrKind.Block ||
+      instr.kind === InstrKind.Loop ||
+      instr.kind === InstrKind.If ||
+      instr.kind === InstrKind.TryTable
     ) {
       openControlFrame(path, name, index, instr, model, stack, tryStack, blockFrames);
       continue;
     }
-    if (instr.kind === "else") {
+    if (instr.kind === InstrKind.Else) {
       const top = stack[stack.length - 1];
-      assert.ok(top && top.kind === "if", `${path}: unmatched else in ${name}`);
+      assert.ok(top && top.kind === InstrKind.If, `${path}: unmatched else in ${name}`);
       top.elseIdx = index;
       elseFrames.set(index, top);
       continue;
     }
-    if (instr.kind === "end") {
+    if (instr.kind === InstrKind.End) {
       const frame = stack.pop();
       assert.ok(frame !== undefined, `${path}: unmatched end in ${name}`);
       frame.endIdx = index;
       frame.branchTarget = frameBranchTarget(frame, index);
       endFrames.set(index, frame);
-      if (frame.kind === "try_table") tryStack.pop();
+      if (frame.kind === InstrKind.TryTable) tryStack.pop();
       continue;
     }
-    if (instr.kind === "br" || instr.kind === "br_if") {
+    if (instr.kind === InstrKind.Br || instr.kind === InstrKind.BrIf) {
       branchTargets.set(index, [resolveControlLabel(path, name, stack, instr.index!)]);
       continue;
     }
-    if (instr.kind === "br_table" && instr.labels) {
+    if (instr.kind === InstrKind.BrTable && instr.labels) {
       branchTargets.set(
         index,
         instr.labels.map((label) => resolveControlLabel(path, name, stack, label)),

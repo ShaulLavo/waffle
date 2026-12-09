@@ -18,6 +18,7 @@ export const programToolSources = [
   "program-build-tools.ts",
   "program-fork-verifier.ts",
   "program-fork-wasm.ts",
+  "wasm-format.ts",
   "program-optimize.ts",
   "program-derivation.ts",
   "program-symbols.ts",
