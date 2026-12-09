@@ -35,7 +35,7 @@ export interface ChargedLanes {
  * One charge over a context's slot table and its own section and revocation cells. Whatever can
  * reach the slot table can reach the cells, so they share every exposure, hold and release.
  */
-export function contextCharge(charges: readonly BufferCharge[]): BufferCharge {
+function contextCharge(charges: readonly BufferCharge[]): BufferCharge {
   const each = (act: (charge: BufferCharge) => void) => () => {
     for (const charge of charges) act(charge);
   };
