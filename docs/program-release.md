@@ -18,7 +18,12 @@ bun scripts/program-release.ts --tag "$PROGRAM_TAG" --out "$OUTPUT" \
 
 The script derives program family asset URLs under
 `https://github.com/<repository>/releases/download/<tag>/`. The default repository is
-`ShaulLavo/waffle`. For a published runtime, `--runtime-url` must be the canonical npm tarball URL
+`ShaulLavo/waffle`. `--asset-origin URL` instead places them under `<URL>/<tag>/`, for example
+`https://packages.waffleos.dev/v1/program-releases`. The origin must be a plain HTTPS prefix. The
+release then packs every family-to-family edge and corresponding-source URL against that origin.
+The npm and GitHub release publisher accepts only GitHub-origin releases, so the workflow's
+`asset_origin` input skips npm packing and cannot be combined with `publish`. The release tag must
+name a commit whose `scripts/program-release.ts` supports `--asset-origin`. For a published runtime, `--runtime-url` must be the canonical npm tarball URL
 for an exact `major.minor.patch` version. The script fetches that tarball or reads
 `--runtime-tarball`, checks the archive bytes against `--runtime-sha256`, and verifies the package
 name, version, and host-interface metadata.
