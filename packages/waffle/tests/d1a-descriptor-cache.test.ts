@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { descriptorKernelFd } from "../core/descriptors.js";
 import {
   RIGHTS_ALL,
-  RIGHT_FD_DATASYNC,
   RIGHT_FD_READ,
   RIGHT_FD_READDIR,
   RIGHT_FD_SEEK,
@@ -43,7 +42,10 @@ import {
 } from "../vfs/kernel/ofd.js";
 import { SlotAccess } from "../vfs/kernel/slot-table.js";
 import { VfsRuntimeClient, revokeVfsIdentity } from "../vfs/runtime-bridge.js";
-import { FcntlFdCmd, WORD_PIN_DESC_ID } from "../vfs/transport/lane-layout.js";
+import { WORD_PIN_DESC_ID } from "../vfs/transport/lane-layout.js";
+import type { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
+import { describeSlot, narrowSlotGrant } from "../vfs/transport/slot-description.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import {
   connectTestVfsIdentity,
@@ -55,6 +57,13 @@ const EBADF = 8;
 const ENOTCAPABLE = 76;
 const utf8Encode = new TextEncoder();
 const utf8Decode = new TextDecoder();
+
+/** Narrow slot `kfd` through the kernel so only `keep` kernel rights remain. */
+function narrowKernelRights(client: VfsGuestClient, kfd: number, keep: bigint): void {
+  narrowSlotGrant(client, kfd, wasiBaseWithin(keep, false), WASI_GRANT_ALL, 0, {
+    kernelRights: true,
+  });
+}
 
 const ALL_KERNEL_RIGHTS =
   FD_RIGHT_READ |
@@ -295,7 +304,7 @@ test("I2: per-binding handles keep surviving duplicates working after primary cl
     expect(snapC.cloexec).toBe(true);
 
     // Direct kernel attenuation on primary fdA breaks fdA writes, while sibling fdC still writes through its own kernel fd.
-    h.fs.client.fcntlFdSync(kfdA, FcntlFdCmd.ATTENUATE_RIGHTS, ALL_KERNEL_RIGHTS & ~FD_RIGHT_WRITE);
+    narrowKernelRights(h.fs.client, kfdA, ALL_KERNEL_RIGHTS & ~FD_RIGHT_WRITE);
     expect(h.writeBytes(fdA, "!").errno).toBe(ENOTCAPABLE);
     expect(h.writeBytes(fdC, "XY")).toEqual({ errno: 0, written: 2 });
 
@@ -344,7 +353,7 @@ test("I2: rights projection reconciles SYNC, POLL, STAT, SEEK, directory READ/wa
 
     // Clearing ONLY kernel FD_RIGHT_SYNC bumps SLOT_GEN, clears SlotAccess.SYNC, and blocks fd_sync/fd_datasync.
     const gen0 = h.fs.client.readSlot(kfd)!.generation;
-    h.fs.client.fcntlFdSync(kfd, FcntlFdCmd.ATTENUATE_RIGHTS, ALL_KERNEL_RIGHTS & ~FD_RIGHT_SYNC);
+    narrowKernelRights(h.fs.client, kfd, ALL_KERNEL_RIGHTS & ~FD_RIGHT_SYNC);
     const snapNoSync = h.fs.client.readSlot(kfd)!;
     expect(snapNoSync.generation).toBeGreaterThan(gen0);
     expect((snapNoSync.access & SlotAccess.SYNC) === 0).toBe(true);
@@ -355,31 +364,19 @@ test("I2: rights projection reconciles SYNC, POLL, STAT, SEEK, directory READ/wa
     // Clearing ONLY kernel FD_RIGHT_POLL makes poll_oneoff return ENOTCAPABLE.
     const fdPoll = h.openFile("/poll-only.txt", "abcdef");
     const kfdPoll = descriptorKernelFd(h.wasi.descriptors.get(fdPoll)!)!;
-    h.fs.client.fcntlFdSync(
-      kfdPoll,
-      FcntlFdCmd.ATTENUATE_RIGHTS,
-      ALL_KERNEL_RIGHTS & ~FD_RIGHT_POLL,
-    );
+    narrowKernelRights(h.fs.client, kfdPoll, ALL_KERNEL_RIGHTS & ~FD_RIGHT_POLL);
     expect((h.fs.client.readSlot(kfdPoll)!.access & SlotAccess.POLL) === 0).toBe(true);
     expect(h.pollFdRead(fdPoll).errno).toBe(ENOTCAPABLE);
 
     // Clearing kernel FD_RIGHT_STAT or FD_RIGHT_SEEK also removes RIGHT_POLL_FD_READWRITE (since fileReadableBytes uses both).
     const fdNoStat = h.openFile("/poll-nostat.txt", "abcdef");
     const kfdNoStat = descriptorKernelFd(h.wasi.descriptors.get(fdNoStat)!)!;
-    h.fs.client.fcntlFdSync(
-      kfdNoStat,
-      FcntlFdCmd.ATTENUATE_RIGHTS,
-      ALL_KERNEL_RIGHTS & ~FD_RIGHT_STAT,
-    );
+    narrowKernelRights(h.fs.client, kfdNoStat, ALL_KERNEL_RIGHTS & ~FD_RIGHT_STAT);
     expect(h.pollFdRead(fdNoStat).errno).toBe(ENOTCAPABLE);
 
     const fdNoSeek = h.openFile("/poll-noseek.txt", "abcdef");
     const kfdNoSeek = descriptorKernelFd(h.wasi.descriptors.get(fdNoSeek)!)!;
-    h.fs.client.fcntlFdSync(
-      kfdNoSeek,
-      FcntlFdCmd.ATTENUATE_RIGHTS,
-      ALL_KERNEL_RIGHTS & ~FD_RIGHT_SEEK,
-    );
+    narrowKernelRights(h.fs.client, kfdNoSeek, ALL_KERNEL_RIGHTS & ~FD_RIGHT_SEEK);
     expect(h.pollFdRead(fdNoSeek).errno).toBe(ENOTCAPABLE);
 
     // Retaining RIGHT_POLL_FD_READWRITE via fd_fdstat_set_rights while dropping RIGHT_FD_SEEK & RIGHT_FD_FILESTAT_GET
@@ -400,11 +397,7 @@ test("I2: rights projection reconciles SYNC, POLL, STAT, SEEK, directory READ/wa
       h.wasi.imports(watchOpenModule),
     );
     const watchOpen = guestFunction(watchInstance, "watch_open");
-    h.fs.client.fcntlFdSync(
-      dirKfd,
-      FcntlFdCmd.ATTENUATE_RIGHTS,
-      ALL_KERNEL_RIGHTS & ~FD_RIGHT_READ,
-    );
+    narrowKernelRights(h.fs.client, dirKfd, ALL_KERNEL_RIGHTS & ~FD_RIGHT_READ);
     expect(h.call("fd_readdir", dirDup, 512, 256, 0n, 128)).toBe(ENOTCAPABLE);
     expect(watchOpen(dirDup, 0, 128)).toBe(ENOTCAPABLE);
     const nameBytes = utf8Encode.encode("proj.txt");
@@ -415,13 +408,11 @@ test("I2: rights projection reconciles SYNC, POLL, STAT, SEEK, directory READ/wa
     );
     expect(h.wasi.descriptors.get(dirDup)!.rightsBase & RIGHT_FD_READDIR).toBe(0n);
 
-    // Initial snapshot reconciliation: binding a pre-attenuated kernel fd immediately strips missing rights.
-    const rawKfd = h.fs.client.openSync("/proj.txt", { access: "readwrite" });
-    h.fs.client.fcntlFdSync(
-      rawKfd,
-      FcntlFdCmd.ATTENUATE_RIGHTS,
-      ALL_KERNEL_RIGHTS & ~(FD_RIGHT_WRITE | FD_RIGHT_SYNC | FD_RIGHT_POLL),
-    );
+    // Initial snapshot reconciliation: a raw read-only kernel fd's kernel rights lack WRITE while
+    // nothing narrowed its grant. Its grant is bounded at install, so binding it with RIGHTS_ALL
+    // strips the write right at once.
+    const rawKfd = h.fs.client.openSync("/proj.txt", { access: "read" });
+    expect(describeSlot(h.fs.client, rawKfd, 0).grant.base & RIGHT_FD_WRITE).toBe(0n);
     const preAttenuatedHandle = h.fs.adoptKernelFd(rawKfd, "file");
     const preAttenuatedFd = h.wasi.descriptors.open(
       { kind: "file", handle: preAttenuatedHandle, append: false },
@@ -431,13 +422,9 @@ test("I2: rights projection reconciles SYNC, POLL, STAT, SEEK, directory READ/wa
     );
     const initialRights = h.wasi.descriptors.get(preAttenuatedFd)!.rightsBase;
     expect(initialRights & RIGHT_FD_WRITE).toBe(0n);
-    expect(initialRights & RIGHT_FD_SYNC).toBe(0n);
-    expect(initialRights & RIGHT_FD_DATASYNC).toBe(0n);
-    expect(initialRights & RIGHT_POLL_FD_READWRITE).toBe(0n);
     expect(initialRights & RIGHT_FD_READ).toBe(RIGHT_FD_READ);
+    expect(initialRights & RIGHT_FD_SYNC).toBe(RIGHT_FD_SYNC);
     expect(h.writeBytes(preAttenuatedFd, "x").errno).toBe(ENOTCAPABLE);
-    expect(h.call("fd_sync", preAttenuatedFd)).toBe(ENOTCAPABLE);
-    expect(h.pollFdRead(preAttenuatedFd).errno).toBe(ENOTCAPABLE);
     expect(h.readBytes(preAttenuatedFd, 4)).toEqual({ errno: 0, text: "0123" });
   });
 });
@@ -790,17 +777,13 @@ test("ThreadService keeps a closed primary or duplicate binding handle alive for
   });
 });
 
-test("exportBindings preserves FD_RIGHT_LOCK differences in both sibling orderings", async () => {
+test("exportBindings preserves per-slot kernel rights differences in both sibling orderings", async () => {
   await withAsyncWasiHarness(async (parent) => {
-    const fdLockable = parent.openFile("/lock-transfer.txt", "01234567");
-    const fdNoLock = parent.wasi.descriptors.dup(fdLockable);
-    const noLockKfd = descriptorKernelFd(parent.wasi.descriptors.get(fdNoLock)!)!;
-    parent.fs.client.fcntlFdSync(
-      noLockKfd,
-      FcntlFdCmd.ATTENUATE_RIGHTS,
-      ALL_KERNEL_RIGHTS & ~FD_RIGHT_LOCK,
-    );
-    expect((parent.fs.client.readSlot(noLockKfd)!.access & SlotAccess.LOCK) === 0).toBe(true);
+    const fdWritable = parent.openFile("/rights-transfer.txt", "01234567");
+    const fdReadOnly = parent.wasi.descriptors.dup(fdWritable);
+    const readOnlyKfd = descriptorKernelFd(parent.wasi.descriptors.get(fdReadOnly)!)!;
+    narrowKernelRights(parent.fs.client, readOnlyKfd, ALL_KERNEL_RIGHTS & ~FD_RIGHT_WRITE);
+    expect((parent.fs.client.readSlot(readOnlyKfd)!.access & SlotAccess.WRITE) === 0).toBe(true);
 
     const parentClient = new WorkerProcessClient({
       transport: createWorkerProcessTransport({ pid: 1, job: 1, cwd: "/" }),
@@ -812,7 +795,7 @@ test("exportBindings preserves FD_RIGHT_LOCK differences in both sibling orderin
     const verifyOrder = async (
       firstParentFd: number,
       secondParentFd: number,
-      lockFirst: boolean,
+      writableFirst: boolean,
     ) => {
       const plan = parentClient.ownerRequest(1, {
         executable: "/bin/child",
@@ -846,7 +829,7 @@ test("exportBindings preserves FD_RIGHT_LOCK differences in both sibling orderin
       });
       try {
         const transport = {
-          ...createWorkerProcessTransport({ pid: lockFirst ? 2 : 3, job: 1, cwd: "/" }),
+          ...createWorkerProcessTransport({ pid: writableFirst ? 2 : 3, job: 1, cwd: "/" }),
           bindings: plan.request.bindings,
           resources: wireResources.map((wire, idx) =>
             structuredClone({
@@ -861,26 +844,24 @@ test("exportBindings preserves FD_RIGHT_LOCK differences in both sibling orderin
           child.wasi.descriptors,
           createFilesystemDescriptorCodec(childFs),
         );
-        const childLockKfd = descriptorKernelFd(child.wasi.descriptors.get(lockFirst ? 10 : 11)!)!;
-        const childNoLockKfd = descriptorKernelFd(
-          child.wasi.descriptors.get(lockFirst ? 11 : 10)!,
+        const childWritableKfd = descriptorKernelFd(
+          child.wasi.descriptors.get(writableFirst ? 10 : 11)!,
         )!;
-        expect(childLockKfd).not.toBe(childNoLockKfd);
-        expect(childFs.client.readSlot(childLockKfd)!.descId).toBe(
-          childFs.client.readSlot(childNoLockKfd)!.descId,
+        const childReadOnlyKfd = descriptorKernelFd(
+          child.wasi.descriptors.get(writableFirst ? 11 : 10)!,
+        )!;
+        expect(childWritableKfd).not.toBe(childReadOnlyKfd);
+        expect(childFs.client.readSlot(childWritableKfd)!.descId).toBe(
+          childFs.client.readSlot(childReadOnlyKfd)!.descId,
         );
 
-        // Unrestricted child slot acquires and releases a real kernel lock.
-        childFs.client.flockSync(childLockKfd, "exclusive", true);
-        childFs.client.flockSync(childLockKfd, "unlock", false);
-
-        // Lock-restricted child slot is denied with EACCES.
-        expect(() => childFs.client.flockSync(childNoLockKfd, "exclusive", true)).toThrow(
-          VfsErrnoError,
-        );
+        // The unrestricted child slot writes; the write-restricted one is denied with EACCES.
+        expect(childFs.client.writevSync(childWritableKfd, [utf8Encode.encode("w")])).toBe(1);
         try {
-          childFs.client.flockSync(childNoLockKfd, "exclusive", true);
+          childFs.client.writevSync(childReadOnlyKfd, [utf8Encode.encode("w")]);
+          throw new Error("expected EACCES");
         } catch (err) {
+          expect(err).toBeInstanceOf(VfsErrnoError);
           expect((err as VfsErrnoError).errno).toBe(Errno.EACCES);
         }
       } finally {
@@ -888,7 +869,7 @@ test("exportBindings preserves FD_RIGHT_LOCK differences in both sibling orderin
       }
     };
 
-    await verifyOrder(fdLockable, fdNoLock, true);
-    await verifyOrder(fdNoLock, fdLockable, false);
+    await verifyOrder(fdWritable, fdReadOnly, true);
+    await verifyOrder(fdReadOnly, fdWritable, false);
   });
 });

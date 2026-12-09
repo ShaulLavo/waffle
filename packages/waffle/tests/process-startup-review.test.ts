@@ -250,7 +250,7 @@ async function runWorker(request: RuntimeWorkerRequest, executor: Partial<Worker
       ...executor,
       setup(context) {
         context.fs.preopen = () => 1;
-        context.fs.retain = () => {};
+        context.fs.retain = (handle) => handle;
         context.fs.release = () => {};
         executor.setup?.(context);
       },

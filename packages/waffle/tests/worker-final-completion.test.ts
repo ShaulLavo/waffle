@@ -352,7 +352,7 @@ async function bootstrapCollection(
   const executor: WorkerExecutor = {
     setup({ fs }) {
       fs.preopen = () => 1;
-      fs.retain = () => {};
+      fs.retain = (handle) => handle;
       fs.release = () => {
         releases++;
       };

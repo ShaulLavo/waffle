@@ -207,6 +207,7 @@ function setupDirectOwner() {
 
   cleanup.push(() => {
     service.handle({ type: "release-root", key: 1 });
+    service.stop();
     for (const p of ports) p.close();
   });
 

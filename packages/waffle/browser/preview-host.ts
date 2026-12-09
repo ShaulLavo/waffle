@@ -7,7 +7,11 @@ import {
 } from "./net/http1.js";
 import type { PreviewServer } from "./preview.js";
 import { HttpMethod } from "./net/net-constants.js";
-import { isBodylessPreviewResponse, isPreviewFramingHeader } from "./preview-protocol.js";
+import {
+  isBodylessPreviewResponse,
+  isPreviewFramingHeader,
+  PreviewFrame,
+} from "./preview-protocol.js";
 import { NodeKinds } from "../core/node-kinds.js";
 
 export interface PreviewHostOptions {
@@ -59,16 +63,21 @@ export type PreviewHostOpen =
 
 /** One pull acknowledges one HTTP body chunk. Socket data carries trailing upgrade bytes and later TCP bytes. */
 export type PreviewHostInput =
-  | { type: "pull" }
-  | { type: "data"; chunk: Uint8Array<ArrayBuffer> }
-  | { type: "end" };
+  | { type: typeof PreviewFrame.Pull }
+  | { type: typeof PreviewFrame.Data; chunk: Uint8Array<ArrayBuffer> }
+  | { type: typeof PreviewFrame.End };
 
 export type PreviewHostOutput =
-  | { type: "accepted" }
-  | { type: "head"; status: number; statusText: string; headers: [string, string][] }
-  | { type: "data"; chunk: Uint8Array<ArrayBuffer> }
-  | { type: "end" }
-  | { type: "error"; message: string };
+  | { type: typeof PreviewFrame.Accepted }
+  | {
+      type: typeof PreviewFrame.Head;
+      status: number;
+      statusText: string;
+      headers: [string, string][];
+    }
+  | { type: typeof PreviewFrame.Data; chunk: Uint8Array<ArrayBuffer> }
+  | { type: typeof PreviewFrame.End }
+  | { type: typeof PreviewFrame.Error; message: string };
 
 /** The producer's authenticated native transport adapts each exchange to its own framing. */
 export interface PreviewHostExchange {
@@ -453,7 +462,7 @@ async function dispatchPreviewHost(
     }
   } catch (error) {
     exchange.postMessage({
-      type: "error",
+      type: PreviewFrame.Error,
       message: error instanceof Error ? error.message : String(error),
     });
   } finally {
@@ -477,8 +486,8 @@ async function dispatchHTTP(
   };
   lifetime.addEventListener("abort", abort, { once: true });
   exchange.onmessage = (message) => {
-    if (message.type === "end") abort();
-    else if (message.type === "pull") acknowledge();
+    if (message.type === PreviewFrame.End) abort();
+    else if (message.type === PreviewFrame.Pull) acknowledge();
     else abort();
   };
   try {
@@ -492,16 +501,16 @@ async function dispatchHTTP(
       signal: cancelled.signal,
     });
     cancelled.signal.throwIfAborted();
-    exchange.postMessage({ type: "accepted" });
+    exchange.postMessage({ type: PreviewFrame.Accepted });
     exchange.postMessage({
-      type: "head",
+      type: PreviewFrame.Head,
       ...result.head,
     });
     reader = result.body?.getReader();
     await sendBody(reader, exchange, cancelled.signal, (ready) => {
       acknowledge = ready;
     });
-    exchange.postMessage({ type: "end" });
+    exchange.postMessage({ type: PreviewFrame.End });
   } finally {
     lifetime.removeEventListener("abort", abort);
     await reader?.cancel();
@@ -523,7 +532,7 @@ async function sendBody(
     const pulled = new Promise<void>((resolve) => {
       ready(resolve);
     });
-    exchange.postMessage({ type: "data", chunk: chunk.value }, [chunk.value.buffer]);
+    exchange.postMessage({ type: PreviewFrame.Data, chunk: chunk.value }, [chunk.value.buffer]);
     await pulled;
   }
 }
@@ -551,7 +560,10 @@ function dispatchSocket(
         return;
       }
       try {
-        exchange.postMessage(message, message.type === "data" ? [message.chunk.buffer] : []);
+        exchange.postMessage(
+          message,
+          message.type === PreviewFrame.Data ? [message.chunk.buffer] : [],
+        );
       } catch (error) {
         fail(error);
       }
@@ -564,27 +576,30 @@ function dispatchSocket(
       connection?.close();
       if (ready) resolve();
     };
-    const abort = () => finish({ type: "error", message: "Preview host relay closed" });
+    const abort = () => finish({ type: PreviewFrame.Error, message: "Preview host relay closed" });
     exchange.onmessage = (message) => {
       if (ended) return;
-      if (message.type === "end") finish({ type: "end" });
-      else if (message.type === "data" && message.chunk instanceof Uint8Array)
+      if (message.type === PreviewFrame.End) finish({ type: PreviewFrame.End });
+      else if (message.type === PreviewFrame.Data && message.chunk instanceof Uint8Array)
         connection?.write(message.chunk);
-      else finish({ type: "error", message: "Invalid preview socket input" });
+      else finish({ type: PreviewFrame.Error, message: "Invalid preview socket input" });
     };
     lifetime.addEventListener("abort", abort, { once: true });
     try {
       connection = relay.connect(open.authorization, open, {
         data: (bytes) => {
-          if (!ended) send({ type: "data", chunk: bytes.slice() });
+          if (!ended) send({ type: PreviewFrame.Data, chunk: bytes.slice() });
         },
-        end: () => finish({ type: "end" }),
-        error: (message) => finish({ type: "error", message }),
+        end: () => finish({ type: PreviewFrame.End }),
+        error: (message) => finish({ type: PreviewFrame.Error, message }),
       });
       if (!connection) throw new Error("No preview server is listening");
-      exchange.postMessage({ type: "accepted" });
+      exchange.postMessage({ type: PreviewFrame.Accepted });
       for (const message of pending)
-        exchange.postMessage(message, message.type === "data" ? [message.chunk.buffer] : []);
+        exchange.postMessage(
+          message,
+          message.type === PreviewFrame.Data ? [message.chunk.buffer] : [],
+        );
       pending.length = 0;
       ready = true;
       if (ended) connection.close();

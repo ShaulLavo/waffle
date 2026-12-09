@@ -1,0 +1,92 @@
+import { expect, test } from "bun:test";
+import { NodeKinds } from "../core/node-kinds.js";
+import { OpenAccess } from "../core/open-access.js";
+import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
+import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
+import { OutputStream } from "../browser/worker/process-bindings.js";
+import { UntransferableReason } from "../proc/owner/attachment.js";
+import { ObservationSourceKind } from "../proc/types.js";
+import { OfdResourceKind } from "../vfs/kernel/ofd.js";
+import { restoreInodeMetadata } from "../vfs/permissions.js";
+import {
+  FrameEof,
+  IdentityCounter,
+  LaneCancel,
+  openAccessFlags,
+  OpenFlagBit,
+} from "../vfs/transport/lane-layout.js";
+import { MutationKind, WatchChangeKind } from "../vfs/types.js";
+import { CachedStatKind } from "../vfs/wasi/handle-records.js";
+import { KernelRequestType, RemoteMethod } from "../vfs/worker/protocol.js";
+
+// Guest JavaScript shares the Worker realm and can import any module the runtime loads, so a table
+// that runtime code branches on must refuse writes, new keys and deletes.
+const TABLES: Readonly<Record<string, object>> = {
+  NodeKinds,
+  OpenAccess,
+  SyntheticName,
+  SyntheticKind,
+  OutputStream,
+  UntransferableReason,
+  ObservationSourceKind,
+  OfdResourceKind,
+  MutationKind,
+  WatchChangeKind,
+  CachedStatKind,
+  RemoteMethod,
+  KernelRequestType,
+  OwnerState,
+  RevocationState,
+  IdentityCounter,
+  LaneCancel,
+  FrameEof,
+};
+
+for (const [name, table] of Object.entries(TABLES)) {
+  test(`${name} refuses guest writes`, () => {
+    expect(Object.isFrozen(table)).toBe(true);
+    const guest = table as Record<string, unknown>;
+    const [key] = Object.keys(guest);
+    expect(key).toBeDefined();
+    expect(() => {
+      guest[key!] = "hijacked";
+    }).toThrow(TypeError);
+    expect(() => {
+      guest.INJECTED = 1;
+    }).toThrow(TypeError);
+    expect(() => {
+      delete guest[key!];
+    }).toThrow(TypeError);
+  });
+}
+
+test("a rejected write leaves the runtime's decisions unchanged", () => {
+  for (const table of [OpenAccess, NodeKinds] as Record<string, unknown>[]) {
+    for (const key of Object.keys(table)) {
+      try {
+        table[key] = "hijacked";
+      } catch {
+        // Frozen: the write throws, which is the expected outcome.
+      }
+    }
+  }
+  expect(openAccessFlags(OpenAccess.READ)).toBe(OpenFlagBit.READ);
+  expect(openAccessFlags(OpenAccess.WRITE)).toBe(OpenFlagBit.WRITE);
+  expect(openAccessFlags(OpenAccess.READWRITE)).toBe(OpenFlagBit.READ | OpenFlagBit.WRITE);
+  expect(openAccessFlags(OpenAccess.SEARCH)).toBe(OpenFlagBit.SEARCH);
+  const meta = {
+    mode: 0o644,
+    uid: 0,
+    gid: 0,
+    atimeNs: 0n,
+    mtimeNs: 0n,
+    ctimeNs: 0n,
+    inodeSeal: false,
+    treeSeal: true,
+  };
+  const node = { ...meta, kind: NodeKinds.FILE, inodeSealed: false, treeSealed: false };
+  expect(() => restoreInodeMetadata(node, meta)).toThrow("treeSeal is only valid on directories");
+  const directory = { ...node, kind: NodeKinds.DIRECTORY };
+  restoreInodeMetadata(directory, meta);
+  expect(directory.treeSealed).toBe(true);
+});

@@ -1389,22 +1389,29 @@ describe("VFS Phase 1 Transport & Ownership", () => {
 
       const sup = new LaneSupervisor({ ownerEpoch: 13 });
       const disp = new VfsKernelDispatcher(engine, sup);
-      const { guest: g1 } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 77 });
+      const { laneId: lane1, guest: g1 } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 77 });
       expect((await g1.stat("/priv2/secret.txt")).size).toBe(6n);
       expect(g1.cacheStats.size).toBe(1);
 
-      const epochBefore = sup.currentNamespaceEpoch;
-      const { guest: g2 } = attachGuest(sup, disp, {
-        pid: 77,
-        uid: 1000,
-        gid: 1000,
-        groups: [],
-        umask: 0o022,
-      });
-      expect(sup.currentNamespaceEpoch).toBeGreaterThan(epochBefore);
-      await expectErrno(g1.stat("/priv2/secret.txt"), Errno.EACCES);
+      // A live sibling lane must carry the context's caller; credentials change process-wide.
+      const user = { pid: 77, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
+      try {
+        attachGuest(sup, disp, user);
+        throw new Error("expected EPERM");
+      } catch (err) {
+        expect(err).toBeInstanceOf(VfsErrnoError);
+        expect((err as VfsErrnoError).errno).toBe(Errno.EPERM);
+      }
+      expect((await g1.stat("/priv2/secret.txt")).size).toBe(6n);
 
+      // Once the only lane is gone, the next attach may carry new credentials and bumps the epoch.
+      disp.detachLane(lane1);
       g1.close();
+      const epochBefore = sup.currentNamespaceEpoch;
+      const { guest: g2 } = attachGuest(sup, disp, user);
+      expect(sup.currentNamespaceEpoch).toBeGreaterThan(epochBefore);
+      await expectErrno(g2.stat("/priv2/secret.txt"), Errno.EACCES);
+
       g2.close();
       await disp.close();
     }

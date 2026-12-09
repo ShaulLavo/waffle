@@ -1,18 +1,19 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 /** Names of the synthetic nodes the filesystem layers serve without storing them. */
-export const SyntheticName = {
+export const SyntheticName = objectFreeze({
   NULL: "null",
   MACHINE_ID: "machine-id",
   STDIN: "stdin",
   STDOUT: "stdout",
   STDERR: "stderr",
-} as const;
+} as const);
 
 /** The synthetic resource kinds staged opens, transfers and terminals tag a node with. */
-export const SyntheticKind = {
+export const SyntheticKind = objectFreeze({
   NULL_DEVICE: "null-device",
   MACHINE_ID: "machine-id",
   MACHINE_ID_FILE: "machine-id-file",
-} as const;
+} as const);
 
 /** The descriptor a `/dev/stdin`, `/dev/stdout` or `/dev/stderr` alias names. */
 export function stdioFdForName(name: string): number | undefined {

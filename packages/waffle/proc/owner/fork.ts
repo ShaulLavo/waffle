@@ -52,10 +52,13 @@ import {
   type PreparedSpawn,
   type PreparedStage,
 } from "./spawn.js";
+import { ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
 import { IdentityCounter } from "../../vfs/transport/lane-layout.js";
+import { OwnerControlType, OwnerPageType } from "./message-types.js";
 import { requestNeedsAttachment } from "./attachment.js";
 import type { TtyEndpointDescriptor } from "../tty/controller.js";
 import { TtyRoleWord } from "../tty/endpoint.js";
+import { TtyRole } from "../tty/table.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, requestLogicalStop } from "./stop.js";
 
 /** Encode a 16-byte TTY endpoint descriptor reply payload. */
@@ -66,7 +69,7 @@ export function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Arra
   view.setUint32(4, info.generation >>> 0, true);
   view.setUint32(8, info.endpointId >>> 0, true);
   let roleWord: number = TtyRoleWord.SLAVE;
-  if (info.role === "master") roleWord = TtyRoleWord.MASTER;
+  if (info.role === TtyRole.MASTER) roleWord = TtyRoleWord.MASTER;
   else if (info.viaCtty) roleWord = TtyRoleWord.CONTROLLING;
   view.setUint32(12, roleWord, true);
   return out;
@@ -90,13 +93,13 @@ export type ForkResumeTarget =
 /** Control messages from Page acknowledging fork socket-lane fence/resume. */
 export type ForkFenceControlMessage =
   | {
-      readonly type: "fork-context-fenced";
+      readonly type: typeof OwnerControlType.FORK_CONTEXT_FENCED;
       readonly id: number;
       readonly ok: boolean;
       readonly errno?: number;
     }
   | {
-      readonly type: "fork-context-resumed";
+      readonly type: typeof OwnerControlType.FORK_CONTEXT_RESUMED;
       readonly id: number;
       readonly ok: boolean;
       readonly errno?: number;
@@ -104,9 +107,13 @@ export type ForkFenceControlMessage =
 
 /** Page-bound messages requesting pre-rewrite fork fence / post-rewrite fork resume. */
 export type ForkFencePageMessage =
-  | { readonly type: "fence-fork-context"; readonly id: number; readonly imageKey: number }
   | {
-      readonly type: "resume-fork-context";
+      readonly type: typeof OwnerPageType.FENCE_FORK_CONTEXT;
+      readonly id: number;
+      readonly imageKey: number;
+    }
+  | {
+      readonly type: typeof OwnerPageType.RESUME_FORK_CONTEXT;
       readonly id: number;
       readonly imageKey: number;
       readonly target: ForkResumeTarget;
@@ -149,11 +156,16 @@ export class ForkContextFence {
   }
 
   fence(root: number, imageKey: number): Promise<void> {
-    return this.request(root, (id) => ({ type: "fence-fork-context", id, imageKey }));
+    return this.request(root, (id) => ({ type: OwnerPageType.FENCE_FORK_CONTEXT, id, imageKey }));
   }
 
   resume(root: number, imageKey: number, target: ForkResumeTarget): Promise<void> {
-    return this.request(root, (id) => ({ type: "resume-fork-context", id, imageKey, target }));
+    return this.request(root, (id) => ({
+      type: OwnerPageType.RESUME_FORK_CONTEXT,
+      id,
+      imageKey,
+      target,
+    }));
   }
 
   private request(root: number, build: (id: number) => ForkFencePageMessage): Promise<void> {
@@ -195,7 +207,7 @@ async function retireAbortedForkChild(
 ): Promise<void> {
   if (!host.kernel) return;
   try {
-    await host.kernel.forkExitChild(image.vfsLaneId!, childContextKey, "exit");
+    await host.kernel.forkExitChild(image.vfsLaneId!, childContextKey, ForkExitMode.EXIT);
   } catch (error) {
     if (error instanceof KernelLaneLost) {
       await host.kernel.stopped();
@@ -332,7 +344,11 @@ async function exitForkChildForTerminalCommit(
   if (active && host.kernel) {
     try {
       await host.fenceForkContext?.(image);
-      await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, "exit");
+      await host.kernel.forkExitChild(
+        active.parentLaneId,
+        active.childContextKey,
+        ForkExitMode.EXIT,
+      );
       image.activeChildContext = undefined;
       if (!image.retired) await host.resumeForkContext?.(image, { kind: "parent" });
     } catch (error) {
@@ -593,7 +609,11 @@ export async function serveForkExec(
   if (active && host.kernel) {
     try {
       await host.fenceForkContext?.(image);
-      await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, "exec-commit");
+      await host.kernel.forkExitChild(
+        active.parentLaneId,
+        active.childContextKey,
+        ForkExitMode.EXEC_COMMIT,
+      );
       if (!image.retired) await host.resumeForkContext?.(image, { kind: "parent" });
     } catch (error) {
       host.fault(error);
@@ -661,7 +681,7 @@ async function exitForkChildOnRetire(
 ): Promise<boolean> {
   if (!host.kernel) return true;
   try {
-    await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, "exit");
+    await host.kernel.forkExitChild(active.parentLaneId, active.childContextKey, ForkExitMode.EXIT);
     return true;
   } catch (error) {
     if (error instanceof KernelLaneLost) {

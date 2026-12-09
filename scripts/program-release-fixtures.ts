@@ -38,6 +38,7 @@ const sharedRepoFiles = [
   "tools/program-build-tools.ts",
   "tools/program-fork-verifier.ts",
   "tools/program-fork-wasm.ts",
+  "tools/wasm-format.ts",
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
@@ -151,7 +152,10 @@ function buildPreparedTemplate(templateRoot: string, families: readonly string[]
     });
   }
   for (const rel of sharedRepoFiles) {
-    cpSync(resolve(repository, rel), resolve(templateRoot, rel), { recursive: true });
+    cpSync(resolve(repository, rel), resolve(templateRoot, rel), {
+      recursive: true,
+      dereference: true,
+    });
   }
   writeFileSync(
     resolve(templateRoot, ".gitignore"),
@@ -263,7 +267,7 @@ export async function prepareRuntimeFixture(scratch: string, version = String(ru
   const tools = resolve(root, "tooling/program");
   mkdirSync(tools, { recursive: true });
   for (const file of programToolSources)
-    cpSync(resolve(repository, "tools", file), resolve(tools, file));
+    cpSync(resolve(repository, "tools", file), resolve(tools, file), { dereference: true });
   writeFileSync(
     resolve(tools, "program-transformer.json"),
     JSON.stringify(transformationProvenance()) + "\n",

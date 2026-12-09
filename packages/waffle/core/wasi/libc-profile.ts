@@ -30,7 +30,7 @@ import {
   type WasiState,
 } from "./constants.js";
 import { encodeFilestat, type FilestatRecord, type FilestatWriter } from "./filestat.js";
-import { pathOpen, resolvePathDir, resolveVirtualMachineId } from "./paths.js";
+import { pathOpen, resolveVirtualMachineId, withPathDir, type PathDir } from "./paths.js";
 import { NodeKinds } from "../node-kinds.js";
 import { SyntheticName } from "../synthetic-names.js";
 
@@ -95,12 +95,21 @@ function pathAccess(
   amode: number,
   flags: number,
 ): number {
-  const target = resolvePathDir(state, fd);
-  if (typeof target === "number") return target;
-  const { entry, handle } = target;
-  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
   amode >>>= 0;
   flags >>>= 0;
+  return withPathDir(state, fd, RIGHT_PATH_FILESTAT_GET, (target) =>
+    accessIn(state, target, ptr, len, amode, flags),
+  );
+}
+
+function accessIn(
+  state: WasiState,
+  { entry, handle }: PathDir,
+  ptr: number,
+  len: number,
+  amode: number,
+  flags: number,
+): number {
   if ((amode & ~7) !== 0 || (flags & ~1) !== 0) return EINVAL;
   const access = state.opts.fs.access;
   if (!access) return ENOSYS;

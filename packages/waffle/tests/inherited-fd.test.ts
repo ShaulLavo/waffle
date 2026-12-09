@@ -44,7 +44,7 @@ test("runtime_proc.inherited_fd snapshots root stdio and excludes the preopen", 
       {
         setup({ fs }) {
           fs.preopen = () => 1;
-          fs.retain = () => {};
+          fs.retain = (handle) => handle;
           fs.release = () => {};
         },
         instantiated({ wasi }) {

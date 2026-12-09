@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { assertSeparateSource, optimizeProgram } from "./program-optimize.ts";
+import { WasmImportModule, WasmJsKind } from "./wasm-format.ts";
 import {
   programBytesIdentity,
   transformationProvenance,
@@ -75,11 +76,15 @@ export interface WasiBuildOptions {
   readonly sockets?: boolean;
 }
 
-export type CommandCwdVerification = "shared" | "none";
+export const VerificationMode = { Shared: "shared", None: "none", Signals: "signals" } as const;
 
-export type RuntimeProcVerification = "none" | "signals";
+export type CommandCwdVerification = typeof VerificationMode.Shared | typeof VerificationMode.None;
 
-export type RuntimeNetVerification = "none";
+export type RuntimeProcVerification =
+  | typeof VerificationMode.None
+  | typeof VerificationMode.Signals;
+
+export type RuntimeNetVerification = typeof VerificationMode.None;
 
 export interface WasiGuestVerification {
   readonly sdk?: string;
@@ -575,7 +580,7 @@ export function stageProgram(
         source,
         destination: candidate,
         producerReceipt,
-        ...(verification.commandCwd === "shared" ? { verifyInput: verify } : {}),
+        ...(verification.commandCwd === VerificationMode.Shared ? { verifyInput: verify } : {}),
         verify,
       },
       { executable: options.optimizerExecutable },
@@ -735,7 +740,7 @@ function verifyMissingScanner(
   for (let index = 0; index < functions.length; index++) {
     const entry = functions[index];
     assert.ok(entry !== undefined, "truncated Wasm import index");
-    if (entry.module !== "wasi_snapshot_preview1" || !/^(fd_prestat_|path_)/.test(entry.name))
+    if (entry.module !== WasmImportModule.WasiPreview1 || !/^(fd_prestat_|path_)/.test(entry.name))
       continue;
     const symbol = filesystemAdapter ? `${filesystemAdapter}::${entry.name}` : undefined;
     assert.equal(
@@ -777,8 +782,8 @@ function firstCallOffset(disassembly: string, functionIndex: number): number {
 }
 
 function commandCwdSummary(mode?: CommandCwdVerification): string {
-  if (mode === "shared") return ", shared command-cwd startup";
-  if (mode === "none") return ", no runtime_proc.cwd or libc profile import";
+  if (mode === VerificationMode.Shared) return ", shared command-cwd startup";
+  if (mode === VerificationMode.None) return ", no runtime_proc.cwd or libc profile import";
   return "";
 }
 
@@ -874,7 +879,7 @@ function findRuntimeProcCwdImport(module: WebAssembly.Module): number {
     (entry) => entry.kind === "function",
   );
   return functionImports.findIndex(
-    (entry) => entry.module === "runtime_proc" && entry.name === "cwd",
+    (entry) => entry.module === WasmImportModule.RuntimeProc && entry.name === "cwd",
   );
 }
 
@@ -904,7 +909,7 @@ const retiredRuntimeFsImports: ReadonlySet<string> = new Set([
 export function assertNoRetiredRuntimeFsImports(path: string, module: WebAssembly.Module) {
   for (const entry of WebAssembly.Module.imports(module)) {
     assert.ok(
-      entry.module !== "runtime_fs" || !retiredRuntimeFsImports.has(entry.name),
+      entry.module !== WasmImportModule.RuntimeFs || !retiredRuntimeFsImports.has(entry.name),
       `${path}: guest imports retired runtime_fs.${entry.name}; rebuild against the 88-byte length-checked filestat ABI`,
     );
   }
@@ -913,7 +918,7 @@ export function assertNoRetiredRuntimeFsImports(path: string, module: WebAssembl
 function verifyNoLibcProfileImports(path: string, module: WebAssembly.Module) {
   for (const entry of WebAssembly.Module.imports(module)) {
     assert.ok(
-      entry.module !== "runtime_fs" || !waffleLibcProfileImports.has(entry.name),
+      entry.module !== WasmImportModule.RuntimeFs || !waffleLibcProfileImports.has(entry.name),
       `${path}: standalone stock-WASI or reactor guest must not import runtime_fs.${entry.name}; only waffle-command-cwd.o links Waffle's libc profile`,
     );
   }
@@ -927,7 +932,7 @@ function verifyRuntimeNet(
   if (mode === undefined) return;
   for (const entry of WebAssembly.Module.imports(module)) {
     assert.ok(
-      entry.module !== "runtime_net",
+      entry.module !== WasmImportModule.RuntimeNet,
       `${path}: stock guest must not import runtime_net.${entry.name}; only waffle-sockets.o links Waffle's socket surface`,
     );
   }
@@ -956,7 +961,7 @@ function verifyCommandCwd(
 ) {
   if (mode === undefined) return;
   const cwdImportIndex = findRuntimeProcCwdImport(module);
-  if (mode === "none") {
+  if (mode === VerificationMode.None) {
     assert.equal(
       cwdImportIndex,
       -1,
@@ -976,7 +981,7 @@ const signalImports = ["signal", "signal_mask"];
 
 function runtimeProcImports(module: WebAssembly.Module): string[] {
   return WebAssembly.Module.imports(module)
-    .filter((entry) => entry.module === "runtime_proc")
+    .filter((entry) => entry.module === WasmImportModule.RuntimeProc)
     .map((entry) => entry.name);
 }
 
@@ -988,7 +993,7 @@ function verifyRuntimeProc(
 ) {
   if (mode === undefined) return;
   const imported = runtimeProcImports(module);
-  if (mode === "none") {
+  if (mode === VerificationMode.None) {
     assert.deepEqual(imported, [], `${path}: stock guest must not import runtime_proc`);
     assert.ok(
       !names.has("__waffle_abort"),
@@ -1026,7 +1031,7 @@ export function verifyStandaloneWasiModule(path: string, options: StandaloneWasi
     `${path}: standalone stock-WASI artifact must not link shared __wasilibc_set_initial_cwd`,
   );
   verifyNoLibcProfileImports(path, module);
-  verifyRuntimeNet(path, module, "none");
+  verifyRuntimeNet(path, module, VerificationMode.None);
   if (options.allowDirectAbiProbe) {
     assert.notEqual(
       cwdImportIndex,
@@ -1040,7 +1045,7 @@ export function verifyStandaloneWasiModule(path: string, options: StandaloneWasi
     -1,
     `${path}: standalone stock-WASI artifact must not import runtime_proc.cwd`,
   );
-  verifyRuntimeProc(path, module, names, "none");
+  verifyRuntimeProc(path, module, names, VerificationMode.None);
 }
 
 export function verifyWasiGuest(path: string, options: WasiGuestVerification = {}) {
@@ -1052,7 +1057,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   // Guests own their only memory. The defined-memory section below cannot
   // account for additional host-provided memories, even when it is capped.
   assert.ok(
-    !imports.some((entry) => entry.kind === "memory"),
+    !imports.some((entry) => entry.kind === WasmJsKind.Memory),
     `${path}: guest memory must not be imported`,
   );
   const names = functionNames(module);
@@ -1061,15 +1066,15 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const hasScanner =
     names.has("__wasilibc_populate_preopens") &&
     imports.some(
-      (entry) => entry.module === "wasi_snapshot_preview1" && entry.name === "fd_prestat_get",
+      (entry) => entry.module === WasmImportModule.WasiPreview1 && entry.name === "fd_prestat_get",
     );
   if (hasScanner) verifyPatchedScanner(path, sdk, names);
   else verifyMissingScanner(path, module, names, options.filesystemAdapter);
   verifyCommandCwd(path, sdk, module, names, options.commandCwd);
   verifyRequiredImports(path, imports, options.requiredImports);
   // A Waffle command link resolves abort's SIGABRT hook whenever abort is linked.
-  const commandAbort = options.commandCwd === "shared" && names.has("abort");
-  const runtimeProc = options.runtimeProc ?? (commandAbort ? "signals" : undefined);
+  const commandAbort = options.commandCwd === VerificationMode.Shared && names.has("abort");
+  const runtimeProc = options.runtimeProc ?? (commandAbort ? VerificationMode.Signals : undefined);
   verifyRuntimeProc(path, module, names, runtimeProc);
   verifyRuntimeNet(path, module, options.runtimeNet);
   verifyForkProfile(path, bytes, module, options.forkProfile);

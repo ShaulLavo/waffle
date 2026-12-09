@@ -1,6 +1,6 @@
 /** Rewrite profiles: ordinary guests, or supervised threads whose native waits become host waits. */
-export const InterruptProfile = {
+export const InterruptProfile = Object.freeze({
   Ordinary: "ordinary",
   Supervised: "supervised-thread",
-} as const;
+} as const);
 export type InterruptRewriteProfile = (typeof InterruptProfile)[keyof typeof InterruptProfile];

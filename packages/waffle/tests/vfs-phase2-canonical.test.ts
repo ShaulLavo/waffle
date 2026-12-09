@@ -8,6 +8,7 @@ import {
   FD_FLAG_CLOEXEC,
   FD_RIGHT_READ,
   FD_RIGHT_STAT,
+  FD_RIGHT_WRITE,
   KernelProcessTable,
   PollEvent,
   STATUS_FLAG_APPEND,
@@ -23,6 +24,7 @@ import {
   VfsKernelDispatcher,
 } from "../vfs/transport/index.js";
 import type { CallerContext } from "../vfs/types.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -168,15 +170,20 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
 
       // Monotonic rights attenuation: dropping WRITE prevents write and cannot be escalated back!
       const fdRo = await parent.dup(fdKeep);
-      const afterAtten = await parent.fcntlFd(
-        fdRo,
-        FcntlFdCmd.ATTENUATE_RIGHTS,
-        FD_RIGHT_READ | FD_RIGHT_STAT,
-      );
-      expect(afterAtten).toBe(FD_RIGHT_READ | FD_RIGHT_STAT);
+      const parentFds = h.processTable.requireProcess(parentCaller.pid).fds;
+      const readOnlyBase = wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT, false);
+      const narrowed = parentFds.narrowGrant(fdRo, readOnlyBase, WASI_GRANT_ALL, {
+        kernelRights: true,
+      });
+      expect(narrowed.grant.base).toBe(readOnlyBase);
+      const readOnlyRights = parentFds.require(fdRo).rights;
+      expect(readOnlyRights & FD_RIGHT_WRITE).toBe(0n);
       await expectErrno(parent.write(fdRo, enc.encode("nope")), Errno.EACCES);
-      const afterEscalate = await parent.fcntlFd(fdRo, FcntlFdCmd.ATTENUATE_RIGHTS, 0xffffn);
-      expect(afterEscalate).toBe(FD_RIGHT_READ | FD_RIGHT_STAT);
+      const escalated = parentFds.narrowGrant(fdRo, WASI_GRANT_ALL, WASI_GRANT_ALL, {
+        kernelRights: true,
+      });
+      expect(escalated.grant.base).toBe(readOnlyBase);
+      expect(parentFds.require(fdRo).rights).toBe(readOnlyRights);
       await parent.closeFd(fdRo);
 
       // Parent acquires BOTH a POSIX lock on [0, 5) and an OFD lock on [5, 10)
