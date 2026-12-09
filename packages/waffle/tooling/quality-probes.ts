@@ -916,6 +916,12 @@ async function messageProbes(): Promise<void> {
     ["computed member of a table", frozenLabels, "Labels[key as 'B']", ""],
     ["optional-chained table member", frozenLabels, "Labels?.B", ""],
     ["reassignable table", frozenLabels.replace("const", "let"), "Labels.B", ""],
+    [
+      "table whose literal is overwritten by a spread",
+      'export const Other = { B: "x" };\nexport const Labels = Object.freeze({ A: "a", B: "b", C: "c", ...Other });\n',
+      "Labels.B",
+      "",
+    ],
     ["unfrozen table", 'export const Labels = { A: "a", B: "b", C: "c" };\n', "Labels.B", ""],
   ];
   for (const [name, declarations, label, extraImports] of unresolved) {

@@ -535,6 +535,13 @@ function isConstAssertion(node: ts.AsExpression): boolean {
   return ts.isTypeReferenceNode(node.type) && node.type.typeName.getText() === "const";
 }
 
+/** A spread or computed key can overwrite or hide a named member, so such a table resolves nothing. */
+function hasOnlyNamedMembers(table: ts.ObjectLiteralExpression): boolean {
+  return table.properties.every(
+    (member) => ts.isPropertyAssignment(member) && propertyKey(member.name) !== undefined,
+  );
+}
+
 /** The object literal of a frozen or `as const` table initializer, or undefined for any other shape. */
 function fixedTableLiteral(init: ts.Expression): ts.ObjectLiteralExpression | undefined {
   let fixed = false;
@@ -553,7 +560,9 @@ function fixedTableLiteral(init: ts.Expression): ts.ObjectLiteralExpression | un
       fixed = true;
       current = current.arguments[0]!;
     } else {
-      return fixed && ts.isObjectLiteralExpression(current) ? current : undefined;
+      return fixed && ts.isObjectLiteralExpression(current) && hasOnlyNamedMembers(current)
+        ? current
+        : undefined;
     }
   }
 }
