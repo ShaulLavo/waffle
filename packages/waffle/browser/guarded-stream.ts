@@ -9,19 +9,32 @@ import {
   mapHas,
   mapGet,
   mapSet,
+  objectFreeze,
 } from "../proc/intrinsics.ts";
 import type { Stream } from "../core/descriptors.js";
 
+/** The stream methods that must pass the admission check before they run. */
+const GuardedStreamMethod = objectFreeze({
+  READ: "read",
+  WRITE: "write",
+  TRY_READ: "tryRead",
+  TRY_WRITE: "tryWrite",
+  READINESS: "readiness",
+  RECV: "recv",
+  SHUTDOWN: "shutdown",
+  ACCEPT: "accept",
+} as const);
+
 function guardsAdmission(key: PropertyKey): boolean {
   return (
-    key === "read" ||
-    key === "write" ||
-    key === "tryRead" ||
-    key === "tryWrite" ||
-    key === "readiness" ||
-    key === "recv" ||
-    key === "shutdown" ||
-    key === "accept"
+    key === GuardedStreamMethod.READ ||
+    key === GuardedStreamMethod.WRITE ||
+    key === GuardedStreamMethod.TRY_READ ||
+    key === GuardedStreamMethod.TRY_WRITE ||
+    key === GuardedStreamMethod.READINESS ||
+    key === GuardedStreamMethod.RECV ||
+    key === GuardedStreamMethod.SHUTDOWN ||
+    key === GuardedStreamMethod.ACCEPT
   );
 }
 

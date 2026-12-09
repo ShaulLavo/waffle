@@ -65,8 +65,8 @@ import { type ExecAccessBroker } from "../proc/exec-access.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js";
-import type { CommandPrograms } from "../proc/registry.js";
 import {
+  CommandPrograms,
   ProcessExitKind,
   type ProcessContext,
   type CommandProcessContext,
@@ -127,6 +127,7 @@ export type {
   WorkerMemoryObservation,
 } from "./process-broker/contracts.js";
 import { ProcOperation } from "../proc/owner/proc-operation.js";
+import { ExecutionKind } from "../proc/registry.js";
 
 export class BrowserProcessBroker {
   private readonly hostIdentity: RuntimeHostIdentity | null;
@@ -514,7 +515,8 @@ export class BrowserProcessBroker {
     };
     const invokeLauncher = (): ProcessHandle | Promise<ProcessHandle> => {
       if ("command" in context) return this.commandLaunch.launch(context);
-      if (command || context.execution?.kind === "host") return this.options.launch(context);
+      if (command || context.execution?.kind === ExecutionKind.HOST)
+        return this.options.launch(context);
       const controller = this.controllerFor(context.pid);
       if (!controller?.launch) return this.options.launch(context);
       controllerReturn = this.controllerNativeReturnFor(context.pid);

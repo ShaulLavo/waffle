@@ -295,7 +295,7 @@ export function parkAttachment(
     name: AttachmentName.PARK,
     attach: () => {
       hold.bindSignalWake(bindSignalWake(hold.view));
-      hold.retain("guest");
+      hold.retainGuest();
       return hold.sab;
     },
     revoke: () => hold.wake(),

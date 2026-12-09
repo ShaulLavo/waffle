@@ -73,7 +73,6 @@ import {
   isVfsIdentityRevoked as isRevoked,
 } from "../../vfs/runtime-bridge.js";
 
-import type { ResolvedExecutable } from "../../proc/registry.js";
 import {
   type ProcessContext,
   type ProcessExit,
@@ -115,6 +114,7 @@ import type {
 } from "./contracts.js";
 import { START_PROGRESS_INITIAL } from "../worker/memory.js";
 import { WorkerMessageType } from "../worker/message-types.js";
+import { ExecutionKind, type ResolvedExecutable } from "../../proc/registry.js";
 
 /** The initial thread of a process image, the only thread attached in a non-threaded image. */
 const MAIN_THREAD = Object.freeze({ tid: MAIN_THREAD_ID });
@@ -713,8 +713,8 @@ export class ProcessImages {
     } catch (error) {
       if (
         !this.children.has(context.pid) &&
-        context.execution?.kind !== "host" &&
-        this.options.table.get(context.pid)?.image.execution?.kind !== "host" &&
+        context.execution?.kind !== ExecutionKind.HOST &&
+        this.options.table.get(context.pid)?.image.execution?.kind !== ExecutionKind.HOST &&
         typeof error === "object" &&
         error !== null
       )
@@ -1421,7 +1421,7 @@ export class ProcessImages {
     resolved: ResolvedExecutable,
   ): { rollback(): void } | undefined {
     if (!child.group) return;
-    if (resolved.kind !== "module" || resolved.execution?.kind !== "host")
+    if (resolved.kind !== "module" || resolved.execution?.kind !== ExecutionKind.HOST)
       throw new ProcessError(
         ProcessErrno.NOTSUP,
         "shared caller requires a bound host-only target",

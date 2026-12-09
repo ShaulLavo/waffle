@@ -37,6 +37,7 @@ import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.j
 import type { ThreadParkHold } from "./thread-park.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import {
+  ImageHolder,
   ProcessOwnerHost,
   type OwnerSignalNotice,
   type OwnerSignalResult,
@@ -526,7 +527,7 @@ export class OwnerRoots {
     const area = this.takeArea(transport.pid);
     this.images.set(
       transport.pid,
-      this.host.registerImage(root.key, transport, root.template, "command", area),
+      this.host.registerImage(root.key, transport, root.template, ImageHolder.COMMAND, area),
     );
   }
 
@@ -541,7 +542,7 @@ export class OwnerRoots {
       root.key,
       transport,
       root.template,
-      "embedder",
+      ImageHolder.EMBEDDER,
       this.takeArea(pid),
     );
     this.images.set(pid, image);
@@ -656,7 +657,7 @@ export class OwnerRoots {
       root.key,
       transport,
       filesystem,
-      "guest",
+      ImageHolder.GUEST,
       undefined,
       extra,
     );

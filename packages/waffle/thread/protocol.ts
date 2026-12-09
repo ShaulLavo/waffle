@@ -1,5 +1,10 @@
 import type { FileStat } from "../core/filesystem.ts";
 
+import { objectFreeze } from "../proc/intrinsics/core.ts";
+
+/** The `kind` of each command the owner posts to a thread guest Worker. */
+export const GuestCommand = objectFreeze({ ENTER: "enter", CLOSE: "close" } as const);
+
 export const THREAD_TERMINAL_SIGNAL_BYTES = Int32Array.BYTES_PER_ELEMENT;
 
 export type ThreadKey = Readonly<{ directory: string; pid: number; tid: number }>;

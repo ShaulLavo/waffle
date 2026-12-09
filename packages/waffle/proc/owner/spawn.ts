@@ -33,6 +33,7 @@ import type {
 import { copyThreadSignalDispositions, type SpawnSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
+  CommandPrograms,
   checkedCgroup,
   checkedJobLifetime,
   checkedProcessCwd,
@@ -146,7 +147,7 @@ export interface OwnerImage {
   readonly vfsLaneId?: number;
   readonly caller: CallerContext;
   readonly cgroup?: string;
-  readonly hostPrograms?: "byte-backed" | "guest";
+  readonly hostPrograms?: CommandPrograms;
   readonly commandTransfer?: SharedArrayBuffer;
   readonly hostCommand?: boolean;
   readonly lane: OwnerLaneView;
@@ -240,7 +241,7 @@ export interface PreparedSpawn {
   readonly jobLifetime: JobLifetime;
   readonly cwd: string;
   readonly cgroup: string | undefined;
-  readonly hostPrograms: "byte-backed" | "guest" | undefined;
+  readonly hostPrograms: CommandPrograms | undefined;
   readonly vfsPid: number;
   readonly bindings: OwnerWireBinding[];
   readonly resources: readonly ExactStageResource[];
@@ -775,7 +776,7 @@ function retainResource(
 function resolveHostPrograms(
   image: OwnerImage,
   request: OwnerSpawnRequest,
-): "byte-backed" | "guest" | undefined {
+): CommandPrograms | undefined {
   if (request.hostPrograms !== undefined) {
     if (!image.hostCommand) {
       throw fail(ProcessErrno.PERM, "only host command spawns may set command programs");
@@ -1352,7 +1353,7 @@ function snapshotRequest(
   processKind: ProcessKind,
   cwd: string,
   cgroup: string | undefined,
-  hostPrograms: "byte-backed" | "guest" | undefined,
+  hostPrograms: CommandPrograms | undefined,
 ): SpawnRequest {
   return {
     executable: request.executable,

@@ -7,13 +7,19 @@ import {
 } from "../../proc/admission.js";
 import { isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
-import { ProcessExitKind, ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
+import {
+  CommandPrograms,
+  ProcessExitKind,
+  ProcessError,
+  ProcessErrno,
+  type ProcessExit,
+} from "../../proc/types.js";
 import {
   createRegistryExecAccessBroker,
   rejectExecAccess,
   type ExecAccessBroker,
 } from "../../proc/exec-access.js";
-import type { CommandPrograms, ExecutableRegistry } from "../../proc/registry.js";
+import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { ProcessTable } from "../../proc/table.js";
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {

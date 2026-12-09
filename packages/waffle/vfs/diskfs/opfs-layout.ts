@@ -1,5 +1,25 @@
 import { MAX_EXTENT_ID } from "./format.js";
 
+/**
+ * The `kind` of each request the page posts to the OPFS I/O Worker. The page graph imports this
+ * module, so it freezes with the global `Object.freeze` instead of the captured runtime intrinsic;
+ * no guest code reaches it.
+ */
+export const OpfsIoKind = Object.freeze({
+  OPEN: "open",
+  PROVISION: "provision",
+  READ: "read",
+  READ_BATCH: "read-batch",
+  READ_AHEAD: "read-ahead",
+  WRITE_RUNS: "write-runs",
+  WRITE_BATCH: "write-batch",
+  READ_META: "read-meta",
+  PUBLISH_ROOT: "publish-root",
+  TRUNCATE_EXTENT: "truncate-extent",
+  RECLAIM_EXTENT: "reclaim-extent",
+  CLOSE: "close",
+} as const);
+
 /** Directory holding diskfs volumes in OPFS (`<root>/<workspace>`). */
 export const DISKFS_OPFS_ROOT = "waffle-disks";
 
