@@ -34,11 +34,10 @@ import {
   type LastRefDrop,
   type SharedSlotSnapshot,
 } from "../vfs/kernel/index.js";
-import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
-import { wasiBaseWithin } from "./grant-helpers.js";
 
 const dec = new TextDecoder();
 

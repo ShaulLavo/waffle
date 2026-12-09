@@ -2,7 +2,10 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import type { LockIdentity, VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
 import {
+  GrantTarget,
   UNRESTRICTED_GRANT,
+  grantWithinKernelRights,
+  type GrantTargetValue,
   narrowGrant,
   wasiRightsToKernelMask,
   type SlotGrant,
@@ -396,7 +399,7 @@ export interface SlotInstallOptions {
   readonly cloexec?: boolean;
   readonly rights?: bigint;
   readonly retain?: boolean;
-  /** The WASI grant the creating operation sets; unrestricted within `rights` when absent. */
+  /** The WASI grant the creating operation sets (unrestricted when absent), bounded by `rights`. */
   readonly grant?: SlotGrant;
 }
 
@@ -419,6 +422,16 @@ function isSocketResource(ofd: CanonicalOfd): boolean {
 }
 
 /** The grant a new slot holds: the requested one (or unrestricted), within its kernel rights. */
+function installGrant(ofd: CanonicalOfd, rights: bigint, requested?: SlotGrant): SlotGrant {
+  return grantWithinKernelRights(requested ?? UNRESTRICTED_GRANT, rights, grantTargetOf(ofd));
+}
+
+function grantTargetOf(ofd: CanonicalOfd): GrantTargetValue {
+  const res = ofd.resource;
+  if (res.kind === "socket-end") return GrantTarget.SOCKET;
+  if (res.kind === "vfs" && res.file.directory) return GrantTarget.DIRECTORY;
+  return GrantTarget.FILE;
+}
 
 /** Pre-reserved FD slot that commits atomically without stranding accepted resources on EMFILE. */
 export interface FdSlotReservation {
@@ -695,7 +708,7 @@ export class ProcessFdTable {
           ofd,
           cloexec: Boolean(options?.cloexec),
           rights,
-          grant: options?.grant ?? UNRESTRICTED_GRANT,
+          grant: installGrant(ofd, rights, options?.grant),
         };
         this.entries.set(fd, entry);
         ofd.bindSlotTable(this);
@@ -744,7 +757,7 @@ export class ProcessFdTable {
       ofd,
       cloexec: Boolean(options?.cloexec),
       rights,
-      grant: options?.grant ?? UNRESTRICTED_GRANT,
+      grant: installGrant(ofd, rights, options?.grant),
     };
     this.entries.set(targetFd, next);
     if (prev) prev.ofd.unbindSlotTable(this);

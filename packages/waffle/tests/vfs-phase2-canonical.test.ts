@@ -24,8 +24,7 @@ import {
   VfsKernelDispatcher,
 } from "../vfs/transport/index.js";
 import type { CallerContext } from "../vfs/types.js";
-import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
-import { wasiBaseWithin } from "./grant-helpers.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -172,7 +171,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       // Monotonic rights attenuation: dropping WRITE prevents write and cannot be escalated back!
       const fdRo = await parent.dup(fdKeep);
       const parentFds = h.processTable.requireProcess(parentCaller.pid).fds;
-      const readOnlyBase = wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT);
+      const readOnlyBase = wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT, false);
       const narrowed = parentFds.narrowGrant(fdRo, readOnlyBase, WASI_GRANT_ALL, {
         kernelRights: true,
       });

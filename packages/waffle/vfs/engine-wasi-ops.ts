@@ -51,7 +51,7 @@ export async function reopenOpenFile(
   validateOpenTarget({ inode, mountFlags: mount.flags, createdNow: false, options, caller });
   host.retainMountRef(mount.id);
   await retainReopenResources(mount, inode, () => host.releaseMountRef(mount.id));
-  const file = host.createOfd(mount, inode.ino, options, caller);
+  const file = host.createOfd(mount, inode, options, caller);
   const wantsWrite = options.access === "write" || options.access === "readwrite";
   if (!options.truncate || !wantsWrite || inode.kind !== "file") return file;
   try {

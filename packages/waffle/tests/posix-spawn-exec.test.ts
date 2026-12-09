@@ -113,8 +113,7 @@ import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
 import { FilesystemError } from "../core/filesystem.js";
-import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
-import { wasiBaseWithin } from "./grant-helpers.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

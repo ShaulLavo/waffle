@@ -80,10 +80,10 @@ import {
   unpinSharedSlot,
   type LastRefDrop,
 } from "../vfs/kernel/index.js";
+import { wasiBaseWithin } from "../vfs/kernel/grant.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { FcntlFdCmd } from "../vfs/transport/lane-layout.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
-import { wasiBaseWithin } from "./grant-helpers.js";
 
 const ESTALE = 72;
 const ENOTCAPABLE = 76;

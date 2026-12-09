@@ -10,8 +10,7 @@ import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { FD_RIGHT_READ, FD_RIGHT_STAT } from "../vfs/kernel/ofd.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { FcntlLockCmd, OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
-import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
-import { wasiBaseWithin } from "./grant-helpers.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
 import { narrowSlotGrant } from "../vfs/transport/slot-description.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import {
@@ -454,7 +453,7 @@ test("kernel OPENAT EMPTY_PATH bounds reopen access and rights to the source des
   narrowSlotGrant(
     pair.parentFs.client,
     roFd,
-    wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT),
+    wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT, false),
     WASI_GRANT_ALL,
     0,
     {

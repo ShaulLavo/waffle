@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { descriptorKernelFd } from "../core/descriptors.js";
 import {
   RIGHTS_ALL,
-  RIGHT_FD_DATASYNC,
   RIGHT_FD_READ,
   RIGHT_FD_READDIR,
   RIGHT_FD_SEEK,
@@ -45,9 +44,8 @@ import { SlotAccess } from "../vfs/kernel/slot-table.js";
 import { VfsRuntimeClient, revokeVfsIdentity } from "../vfs/runtime-bridge.js";
 import { WORD_PIN_DESC_ID } from "../vfs/transport/lane-layout.js";
 import type { VfsGuestClient } from "../vfs/transport/guest-client.js";
-import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
-import { wasiBaseWithin } from "./grant-helpers.js";
-import { narrowSlotGrant } from "../vfs/transport/slot-description.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
+import { describeSlot, narrowSlotGrant } from "../vfs/transport/slot-description.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import {
   connectTestVfsIdentity,
@@ -62,7 +60,9 @@ const utf8Decode = new TextDecoder();
 
 /** Narrow slot `kfd` through the kernel so only `keep` kernel rights remain. */
 function narrowKernelRights(client: VfsGuestClient, kfd: number, keep: bigint): void {
-  narrowSlotGrant(client, kfd, wasiBaseWithin(keep), WASI_GRANT_ALL, 0, { kernelRights: true });
+  narrowSlotGrant(client, kfd, wasiBaseWithin(keep, false), WASI_GRANT_ALL, 0, {
+    kernelRights: true,
+  });
 }
 
 const ALL_KERNEL_RIGHTS =
@@ -408,13 +408,11 @@ test("I2: rights projection reconciles SYNC, POLL, STAT, SEEK, directory READ/wa
     );
     expect(h.wasi.descriptors.get(dirDup)!.rightsBase & RIGHT_FD_READDIR).toBe(0n);
 
-    // Initial snapshot reconciliation: binding a pre-attenuated kernel fd immediately strips missing rights.
-    const rawKfd = h.fs.client.openSync("/proj.txt", { access: "readwrite" });
-    narrowKernelRights(
-      h.fs.client,
-      rawKfd,
-      ALL_KERNEL_RIGHTS & ~(FD_RIGHT_WRITE | FD_RIGHT_SYNC | FD_RIGHT_POLL),
-    );
+    // Initial snapshot reconciliation: a raw read-only kernel fd's kernel rights lack WRITE while
+    // nothing narrowed its grant. Its grant is bounded at install, so binding it with RIGHTS_ALL
+    // strips the write right at once.
+    const rawKfd = h.fs.client.openSync("/proj.txt", { access: "read" });
+    expect(describeSlot(h.fs.client, rawKfd, 0).grant.base & RIGHT_FD_WRITE).toBe(0n);
     const preAttenuatedHandle = h.fs.adoptKernelFd(rawKfd, "file");
     const preAttenuatedFd = h.wasi.descriptors.open(
       { kind: "file", handle: preAttenuatedHandle, append: false },
@@ -424,13 +422,9 @@ test("I2: rights projection reconciles SYNC, POLL, STAT, SEEK, directory READ/wa
     );
     const initialRights = h.wasi.descriptors.get(preAttenuatedFd)!.rightsBase;
     expect(initialRights & RIGHT_FD_WRITE).toBe(0n);
-    expect(initialRights & RIGHT_FD_SYNC).toBe(0n);
-    expect(initialRights & RIGHT_FD_DATASYNC).toBe(0n);
-    expect(initialRights & RIGHT_POLL_FD_READWRITE).toBe(0n);
     expect(initialRights & RIGHT_FD_READ).toBe(RIGHT_FD_READ);
+    expect(initialRights & RIGHT_FD_SYNC).toBe(RIGHT_FD_SYNC);
     expect(h.writeBytes(preAttenuatedFd, "x").errno).toBe(ENOTCAPABLE);
-    expect(h.call("fd_sync", preAttenuatedFd)).toBe(ENOTCAPABLE);
-    expect(h.pollFdRead(preAttenuatedFd).errno).toBe(ENOTCAPABLE);
     expect(h.readBytes(preAttenuatedFd, 4)).toEqual({ errno: 0, text: "0123" });
   });
 });

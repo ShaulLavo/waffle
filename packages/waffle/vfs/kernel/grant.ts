@@ -109,6 +109,74 @@ export function wasiRightsToKernelMask(wasiBase: bigint, socket: boolean): bigin
   return mask;
 }
 
+/** For each kernel `FD_RIGHT_*` bit, the WASI rights whose projection needs it (lazily built). */
+const kernelRightDependents = new Map<boolean, ReadonlyMap<bigint, bigint>>();
+
+function dependentsFor(socket: boolean): ReadonlyMap<bigint, bigint> {
+  const cached = kernelRightDependents.get(socket);
+  if (cached) return cached;
+  const always = wasiRightsToKernelMask(0n, socket);
+  const dependents = new Map<bigint, bigint>();
+  for (let bit = 1n; bit <= WASI_GRANT_ALL; bit <<= 1n) {
+    if ((WASI_GRANT_ALL & bit) === 0n) continue;
+    addDependent(dependents, bit, wasiRightsToKernelMask(bit, socket) & ~always);
+  }
+  kernelRightDependents.set(socket, dependents);
+  return dependents;
+}
+
+function addDependent(dependents: Map<bigint, bigint>, wasiBit: bigint, required: bigint): void {
+  for (let right = 1n; right <= required; right <<= 1n) {
+    if ((required & right) === 0n) continue;
+    dependents.set(right, (dependents.get(right) ?? 0n) | wasiBit);
+  }
+}
+
+/**
+ * The widest WASI rights base whose kernel projection stays within `kernelRights`: the inverse of
+ * `wasiRightsToKernelMask`. A slot's grant never claims a right its kernel rights cannot serve.
+ */
+export function wasiBaseWithin(kernelRights: bigint, socket: boolean): bigint {
+  let base = WASI_GRANT_ALL;
+  for (const [right, wasi] of dependentsFor(socket)) {
+    if ((kernelRights & right) === 0n) base &= ~wasi;
+  }
+  return base;
+}
+
+/** What a slot's kernel rights describe when they bound its grant. */
+export const GrantTarget = { FILE: "file", DIRECTORY: "directory", SOCKET: "socket" } as const;
+export type GrantTargetValue = (typeof GrantTarget)[keyof typeof GrantTarget];
+
+/**
+ * Rights the kernel refuses through the description's access mode with a POSIX errno (as
+ * `ftruncate` on a read-only description does), so a grant keeps them whatever the access mode.
+ */
+const ACCESS_MODE_RIGHTS = RIGHT_FD_FILESTAT_SET_SIZE | RIGHT_FD_ALLOCATE;
+/** A directory refuses data writes by its kind, so its grant keeps the write rights it passes on. */
+const DIRECTORY_WRITE_RIGHTS = RIGHT_FD_WRITE | ACCESS_MODE_RIGHTS;
+
+function kernelBoundBase(kernelRights: bigint, target: GrantTargetValue): bigint {
+  if (target === GrantTarget.SOCKET) return wasiBaseWithin(kernelRights, true);
+  const within = wasiBaseWithin(kernelRights, false);
+  if (target === GrantTarget.DIRECTORY) return within | DIRECTORY_WRITE_RIGHTS;
+  return within | ACCESS_MODE_RIGHTS;
+}
+
+/**
+ * `grant` with its base bounded by what `kernelRights` can serve for `target`; inheriting is
+ * unchanged. Every slot's grant passes through this when the slot is created.
+ */
+export function grantWithinKernelRights(
+  grant: SlotGrant,
+  kernelRights: bigint,
+  target: GrantTargetValue,
+): SlotGrant {
+  const base = grant.base & kernelBoundBase(kernelRights, target);
+  if (base === grant.base) return grant;
+  return { ...grant, base };
+}
+
 /** `grant` with base and inheriting intersected with the requested masks; never widens. */
 export function narrowGrant(grant: SlotGrant, base: bigint, inheriting: bigint): SlotGrant {
   return {

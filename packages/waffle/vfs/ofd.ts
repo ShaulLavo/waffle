@@ -48,6 +48,8 @@ export interface VfsOpenFile {
   readonly fsId: string;
   readonly inode: InodeId;
   readonly access: OpenOptions["access"];
+  /** Whether the description names a directory (fixed for the inode's lifetime). */
+  readonly directory: boolean;
   readonly append: boolean;
   readonly syncOnWrite: boolean;
   setAppend(value: boolean): void;
@@ -135,6 +137,7 @@ export interface SharedOfdState {
   readonly mount: OfdMountView;
   readonly inode: InodeId;
   readonly access: OpenOptions["access"];
+  readonly directory: boolean;
   append: boolean;
   readonly syncOnWrite: boolean;
   offset: bigint;
@@ -263,6 +266,7 @@ export function createOpenFileHandle(
     fsId: shared.mount.fsId,
     inode: shared.inode,
     access: shared.access,
+    directory: shared.directory,
     get append(): boolean {
       return shared.append;
     },
