@@ -365,6 +365,29 @@ test("a worker row stays until the exit proof releases the reservation it holds"
   }
 });
 
+test("a worker whose exit proof never arrives leaves no observation after disposal", async () => {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(6 * 1024 ** 3),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+  const never = Promise.withResolvers<void>();
+  const f = await fixture(true, Promise.resolve(), undefined, reservations, {}, never.promise);
+  try {
+    await until(() => f.broker.workerMemory()[0]?.bytes === 196608);
+    await f.broker.kill(f.pid, 9);
+    await f.supervisor.waitForExit(f.root.pid, f.pid);
+    await Promise.all(f.workers.map((worker) => worker.stopped));
+    await Bun.sleep(20);
+    expect(f.broker.workerMemory().some((sample) => sample.pid === f.pid)).toBe(true);
+    await f.broker.dispose();
+    expect(f.broker.workerMemory()).toEqual([]);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("a collected directory slot cannot attribute a late old sample to its replacement", async () => {
   const stop = Promise.withResolvers<void>();
   const f = await fixture(false, stop.promise);
