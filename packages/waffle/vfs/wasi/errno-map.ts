@@ -1,5 +1,6 @@
 import {
   FilesystemError,
+  TtyDeviceKind,
   type DirectoryEntry as WasiDirectoryEntry,
   type FileStat,
   type TtyDeviceIdentity,
@@ -133,8 +134,8 @@ function parseTtyDeviceIdentity(stat: PathStat): TtyDeviceIdentity | undefined {
   if (stat.kind !== NodeKinds.DEVICE || !stat.version.content.startsWith("dev:c:"))
     return undefined;
   const tag = stat.version.entry;
-  if (tag === "dev:ptmx") return { kind: "ptmx" };
-  if (tag === "dev:tty") return { kind: "tty" };
+  if (tag === "dev:ptmx") return { kind: TtyDeviceKind.PTMX };
+  if (tag === "dev:tty") return { kind: TtyDeviceKind.TTY };
   if (!tag.startsWith("dev:pts:")) return undefined;
   const rest = tag.slice("dev:pts:".length);
   const sep = rest.indexOf(":");
@@ -151,7 +152,7 @@ function parseTtyDeviceIdentity(stat: PathStat): TtyDeviceIdentity | undefined {
   ) {
     return undefined;
   }
-  return { kind: "pts", slot, generation };
+  return { kind: TtyDeviceKind.PTS, slot, generation };
 }
 
 /** `dev` rides beside the mount-local `ino` so identity checks compare both. */
