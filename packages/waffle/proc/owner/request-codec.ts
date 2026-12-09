@@ -450,7 +450,7 @@ function writeOptionalIncarnation(writer: Writer, value: number | undefined): vo
 }
 
 function writeResource(writer: Writer, resource: WireResource): void {
-  if (resource.kind === "vfs") {
+  if (resource.kind === ResourceKind.VFS) {
     if (resource.resource !== NodeKinds.FILE && resource.resource !== NodeKinds.DIRECTORY)
       throw malformed();
     writer.u8(RESOURCE_VFS);
@@ -469,12 +469,12 @@ function writeResource(writer: Writer, resource: WireResource): void {
     writer.string(resource.machineId);
     return writer.u32(resource.fdflags);
   }
-  if (resource.kind === "plain") {
+  if (resource.kind === ResourceKind.PLAIN) {
     writer.u8(RESOURCE_PLAIN);
     return writeValue(writer, resource.token, 0);
   }
-  if (resource.kind === "plain-attached") return writer.u8(RESOURCE_PLAIN_ATTACHED);
-  if (resource.kind === "untransferable") {
+  if (resource.kind === ResourceKind.PLAIN_ATTACHED) return writer.u8(RESOURCE_PLAIN_ATTACHED);
+  if (resource.kind === ResourceKind.UNTRANSFERABLE) {
     if (
       resource.reason !== UntransferableReason.DROPPED &&
       resource.reason !== UntransferableReason.SOCKET
@@ -488,7 +488,7 @@ function writeResource(writer: Writer, resource: WireResource): void {
     return writePipe(writer, resource);
   }
   if (
-    resource.kind !== "tty" ||
+    resource.kind !== ResourceKind.TTY ||
     (resource.role !== TtyRole.MASTER && resource.role !== TtyRole.SLAVE)
   )
     throw malformed();
@@ -510,7 +510,7 @@ function readResource(reader: Reader): WireResource {
     const kernelFd = readIndex(reader);
     const slotIncarnation = reader.u32();
     return {
-      kind: "vfs",
+      kind: ResourceKind.VFS,
       resource,
       kernelFd,
       ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
@@ -531,11 +531,11 @@ function readResource(reader: Reader): WireResource {
       machineId: reader.string(),
       fdflags: reader.u32(),
     };
-  if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
-  if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: "plain-attached" };
+  if (kind === RESOURCE_PLAIN) return { kind: ResourceKind.PLAIN, token: readValue(reader, 0) };
+  if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: ResourceKind.PLAIN_ATTACHED };
   if (kind === RESOURCE_UNTRANSFERABLE)
     return {
-      kind: "untransferable",
+      kind: ResourceKind.UNTRANSFERABLE,
       reason: readEnum(reader, UntransferableReason.DROPPED, UntransferableReason.SOCKET),
     };
   if (kind === RESOURCE_PIPE) return { kind: NodeKinds.PIPE, ...readPipe(reader) };
@@ -549,7 +549,7 @@ function readResource(reader: Reader): WireResource {
   )
     throw malformed();
   return {
-    kind: "tty",
+    kind: ResourceKind.TTY,
     role: role === TtyRoleWord.MASTER ? TtyRole.MASTER : TtyRole.SLAVE,
     ...(role === TtyRoleWord.CONTROLLING ? { viaCtty: true } : {}),
     ...(role === TtyRoleWord.HOST_TERMINAL_SLAVE ? { hostTerminalSlave: true } : {}),
@@ -1099,6 +1099,7 @@ export {
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
 } from "../tty/endpoint.ts";
+import { ResourceKind } from "./resource-kind.js";
 
 /** Decode any versioned request frame from the owner's private copy. */
 export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): DecodedOwnerRequest {

@@ -62,6 +62,7 @@ import type { TtyEndpointDescriptor } from "../tty/controller.js";
 import { TtyRoleWord } from "../tty/endpoint.js";
 import { TtyRole } from "../tty/table.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, requestLogicalStop } from "./stop.js";
+import { ResourceKind } from "./resource-kind.js";
 
 /** Encode a 16-byte TTY endpoint descriptor reply payload. */
 export function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Array {
@@ -468,7 +469,9 @@ function prepareForkExec(image: OwnerImage, reservationPid: number, raw: unknown
   }
   const hasHostTerminal =
     request.hostTerminalMaster !== undefined ||
-    request.resources.some((resource) => resource.kind === "tty" && resource.hostTerminalSlave);
+    request.resources.some(
+      (resource) => resource.kind === ResourceKind.TTY && resource.hostTerminalSlave,
+    );
   if (hasHostTerminal) {
     throw fail(
       image.hostCommand ? ProcessErrno.INVAL : ProcessErrno.PERM,
