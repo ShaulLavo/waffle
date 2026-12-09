@@ -148,7 +148,7 @@ function stubFilesystemIdentity() {
 
 function stubSetup<R extends RuntimeWorkerRequest>({ fs }: WorkerSetupContext<R>): void {
   fs.preopen = () => 1;
-  fs.retain = () => {};
+  fs.retain = (handle) => handle;
   fs.release = () => {};
   fs.dispose = () => {};
 }

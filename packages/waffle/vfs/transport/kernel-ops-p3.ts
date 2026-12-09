@@ -13,7 +13,11 @@ import { encodeDirectoryEntries } from "./codec.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
-import { encodeSlotDescription, takeGrantOpenPayload } from "./slot-description.js";
+import {
+  encodeSlotDescription,
+  takeGrantOpenPayload,
+  type GrantAuthority,
+} from "./slot-description.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
@@ -52,9 +56,17 @@ function requiredEmptyPathRights(options: OpenOptions): bigint {
   return required;
 }
 
+type ProcessState = ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>;
+
+/** A rights request and the slot whose grant authorizes it. */
+interface AuthorizedOpenRequest {
+  readonly request: OpenGrantRequest;
+  readonly authority: GrantAuthority;
+}
+
 function takeGrantRequest(req: Phase2OpRequest): {
   readonly req: Phase2OpRequest;
-  readonly grant?: OpenGrantRequest;
+  readonly grant?: AuthorizedOpenRequest;
 } {
   if ((req.flags & OpenFlagBit.WASI_GRANT) === 0) return { req };
   const { grant, path } = takeGrantOpenPayload(req.payload);
@@ -62,12 +74,33 @@ function takeGrantRequest(req: Phase2OpRequest): {
   return {
     req: { ...req, payload: path },
     grant: {
-      base: grant.base,
-      inheriting: grant.inheriting,
-      create: options.create === true,
-      truncate: options.truncate === true,
+      request: {
+        base: grant.base,
+        inheriting: grant.inheriting,
+        create: options.create === true,
+        truncate: options.truncate === true,
+      },
+      authority: grant.authority,
     },
   };
+}
+
+/**
+ * Authorize `grant` against its authority slot now and return the check the commit repeats: the
+ * commit is the open's linearization point, and the slot must still be the one checked here.
+ */
+function openAuthorizer(proc: ProcessState, grant: AuthorizedOpenRequest): () => SlotGrant {
+  const { authority, request } = grant;
+  if (authority.fd < 0) {
+    throw new VfsErrnoError(Errno.ENOTCAPABLE, "No directory grant authorizes this open");
+  }
+  const entry = proc.fds.get(authority.fd);
+  if (!entry || (authority.incarnation !== 0 && entry.slotIncarnation !== authority.incarnation)) {
+    throw new VfsErrnoError(Errno.EBADF, `Directory descriptor ${authority.fd} is not open`);
+  }
+  authorizeOpenGrant(entry.grant, request);
+  const incarnation = entry.slotIncarnation;
+  return () => authorizeOpenGrant(directoryGrantAtCommit(proc, authority.fd, incarnation), request);
 }
 
 async function handleOpenAt(
@@ -83,7 +116,8 @@ async function handleOpenAt(
     if (emptyPath) {
       throw new VfsErrnoError(Errno.EBADF, "O_EMPTY_PATH requires an open descriptor");
     }
-    await handleOpenAtCwd(host, pid, proc, req, grant);
+    const authorize = grant ? openAuthorizer(proc, grant) : undefined;
+    await handleOpenAtCwd(host, pid, proc, req, authorize);
     return;
   }
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
@@ -93,25 +127,18 @@ async function handleOpenAt(
       `Descriptor ${dirFd} is not a VFS handle`,
     );
   }
-  if (grant) authorizeOpenGrant(dirEntry.grant, grant);
-  const authorize = grant
-    ? () => authorizeOpenGrant(directoryGrantAtCommit(proc, dirFd, dirEntry.slotIncarnation), grant)
-    : undefined;
+  const authorize = grant ? openAuthorizer(proc, grant) : undefined;
   await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath, authorize);
 }
 
 /** Reply with the opened slot's exact grant, so the guest binds it without a second call. */
-function describeOpened(
-  host: Phase2DispatchHost,
-  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
-  fd: number,
-): number {
+function describeOpened(host: Phase2DispatchHost, proc: ProcessState, fd: number): number {
   return encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView());
 }
 
-/** The directory slot's grant when the open commits; the slot must still be the one opened at. */
+/** The authority slot's grant when the open commits; the slot must still be the one checked. */
 function directoryGrantAtCommit(
-  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
+  proc: ProcessState,
   dirFd: number,
   slotIncarnation: number,
 ): SlotGrant {
@@ -125,9 +152,9 @@ function directoryGrantAtCommit(
 async function handleOpenAtCwd(
   host: Phase2DispatchHost,
   pid: number,
-  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
+  proc: ProcessState,
   req: Phase2OpRequest,
-  grant: OpenGrantRequest | undefined,
+  authorize: (() => SlotGrant) | undefined,
 ): Promise<void> {
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
@@ -152,10 +179,11 @@ async function handleOpenAtCwd(
     if (!host.canAdmit() || !proc.alive) {
       throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
     }
+    const grant = authorize?.();
     const fd = slot.commit(openedOfd, {
       cloexec,
       rights: openRightsFor(options.access),
-      ...(grant ? { grant: { base: grant.base, inheriting: grant.inheriting } } : {}),
+      ...(grant ? { grant } : {}),
     });
     committed = true;
     host.finishOk(BigInt(fd), grant ? describeOpened(host, proc, fd) : 0);
@@ -192,7 +220,7 @@ async function openAtTargetFile(
 
 async function handleOpenAtVfsDir(
   host: Phase2DispatchHost,
-  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
+  proc: ProcessState,
   dirOfd: CanonicalOfd,
   dirRights: bigint,
   req: Phase2OpRequest,

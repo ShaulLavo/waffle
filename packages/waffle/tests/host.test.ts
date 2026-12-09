@@ -213,7 +213,10 @@ test("filesystem handles live once per open description, not once per duplicate"
   fs.writeFile("/file", "data");
   let retains = 0,
     releases = 0;
-  fs.retain = () => retains++;
+  fs.retain = (handle) => {
+    retains++;
+    return handle;
+  };
   fs.release = () => releases++;
   const h = host(fs);
   const fd = h.open("file");

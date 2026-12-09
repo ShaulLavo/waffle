@@ -32,7 +32,6 @@ import type { VfsGuestClient } from "../transport/guest-client.js";
 import {
   describeSlot,
   dupSlot,
-  grantOpenFlag,
   narrowSlotGrant,
 } from "../transport/slot-description.js";
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js";
@@ -255,6 +254,8 @@ export interface RelativeOpenOptions {
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
+  /** Reopen the directory descriptor's own inode (`O_EMPTY_PATH`); the path is empty. */
+  readonly emptyPath?: boolean;
   readonly grant?: WasiGrantRequest | undefined;
 }
 
@@ -272,7 +273,8 @@ export function encodeRelativeOpenFlags(options: RelativeOpenOptions): number {
   if (options.directory) flags |= OpenFlagBit.DIRECTORY;
   if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
   if (options.rooted) flags |= OpenFlagBit.ROOTED;
-  return flags | grantOpenFlag(options.grant);
+  if (options.emptyPath) flags |= OpenFlagBit.EMPTY_PATH;
+  return flags;
 }
 
 export function createVfsLockAdapter(

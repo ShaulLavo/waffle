@@ -1,4 +1,3 @@
-import type { WasiGrantRequest } from "../../core/filesystem.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { SlotGrant } from "../kernel/grant.js";
@@ -93,17 +92,35 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
 const GrantRequestLayout = {
   BASE: 0,
   INHERITING: 8,
-  BYTES: 16,
+  AUTHORITY_FD: 16,
+  AUTHORITY_INCARNATION: 20,
+  BYTES: 24,
 } as const;
 
+/**
+ * The kernel slot whose grant authorizes a `path_open`: the WASI directory descriptor the path is
+ * relative to (the root preopen for `AT_FDCWD`), with its incarnation (`0`: whichever is current).
+ */
+export interface GrantAuthority {
+  readonly fd: number;
+  readonly incarnation: number;
+}
+
+/** A rights request as `OPENAT` carries it. */
+export interface OpenGrantRequestWire {
+  readonly base: bigint;
+  readonly inheriting: bigint;
+  readonly authority: GrantAuthority;
+}
+
 /** `OPENAT` flag bits for `grant`: `WASI_GRANT` when a rights request is carried. */
-export function grantOpenFlag(grant: WasiGrantRequest | undefined): number {
+export function grantOpenFlag(grant: OpenGrantRequestWire | undefined): number {
   return grant === undefined ? 0 : OpenFlagBit.WASI_GRANT;
 }
 
 /** The `OPENAT` payload for `path`, prefixed with `grant` when one is carried. */
 export function grantOpenPayload(
-  grant: WasiGrantRequest | undefined,
+  grant: OpenGrantRequestWire | undefined,
   path: Uint8Array,
 ): Uint8Array {
   if (grant === undefined) return path;
@@ -111,13 +128,15 @@ export function grantOpenPayload(
   const view = new DataView(out.buffer);
   view.setBigUint64(GrantRequestLayout.BASE, BigInt.asUintN(64, grant.base), true);
   view.setBigUint64(GrantRequestLayout.INHERITING, BigInt.asUintN(64, grant.inheriting), true);
+  view.setInt32(GrantRequestLayout.AUTHORITY_FD, grant.authority.fd, true);
+  view.setUint32(GrantRequestLayout.AUTHORITY_INCARNATION, grant.authority.incarnation, true);
   out.set(path, GrantRequestLayout.BYTES);
   return out;
 }
 
 /** Split a `WASI_GRANT` `OPENAT` payload into its rights request and the path bytes. */
 export function takeGrantOpenPayload(payload: Uint8Array): {
-  readonly grant: WasiGrantRequest;
+  readonly grant: OpenGrantRequestWire;
   readonly path: Uint8Array;
 } {
   if (payload.byteLength < GrantRequestLayout.BYTES) {
@@ -128,6 +147,10 @@ export function takeGrantOpenPayload(payload: Uint8Array): {
     grant: {
       base: view.getBigUint64(GrantRequestLayout.BASE, true),
       inheriting: view.getBigUint64(GrantRequestLayout.INHERITING, true),
+      authority: {
+        fd: view.getInt32(GrantRequestLayout.AUTHORITY_FD, true),
+        incarnation: view.getUint32(GrantRequestLayout.AUTHORITY_INCARNATION, true),
+      },
     },
     path: payload.subarray(GrantRequestLayout.BYTES),
   };

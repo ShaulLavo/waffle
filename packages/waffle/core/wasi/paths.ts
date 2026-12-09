@@ -15,6 +15,7 @@ import {
   type FileStat,
   type ResolvedPath,
   type TtyDeviceIdentity,
+  type WasiGrantRequest,
 } from "../filesystem.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
@@ -514,14 +515,14 @@ export function pathOpen(
     wasiMachineId(state) !== undefined,
     handle,
   );
+  const authority = dir.resource.kind === "directory" ? dir.resource.handle : undefined;
   return openResolvedPath(
     state,
     handle,
     name,
     follow,
     baseOflags,
-    rightsBase,
-    rightsInheriting,
+    { base: rightsBase, inheriting: rightsInheriting, authority },
     fdflags,
     fdOut,
     alias,
@@ -574,8 +575,7 @@ function openCooperativePath(
       name,
       follow,
       oflags,
-      rightsBase,
-      rightsInheriting,
+      { base: rightsBase, inheriting: rightsInheriting, authority: handle },
       fdflags,
       out + 4,
       resolved,
@@ -595,8 +595,7 @@ function openResolvedPath(
   name: string,
   follow: boolean,
   oflags: number,
-  rightsBase: bigint,
-  rightsInheriting: bigint,
+  grant: WasiGrantRequest,
   fdflags: number,
   fdOut: number,
   alias: DescriptorPath | number | undefined,
@@ -604,6 +603,7 @@ function openResolvedPath(
   noctty = false,
 ): number {
   if (typeof alias === "number") return alias;
+  const { base: rightsBase, inheriting: rightsInheriting } = grant;
   if (alias !== undefined && !("resolved" in alias)) {
     if ("ttyDevice" in alias) {
       return openTtyDevice(
@@ -667,17 +667,7 @@ function openResolvedPath(
   fdOut >>>= 0;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
   if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && (stat === undefined || stat.kind === "file")) {
-    return openCreatedFile(
-      state,
-      path,
-      oflags,
-      rightsBase,
-      rightsInheriting,
-      fdflags,
-      follow,
-      mode,
-      fdOut,
-    );
+    return openCreatedFile(state, path, oflags, grant, fdflags, follow, mode, fdOut);
   }
   return wasiWriteResult(
     state,
@@ -688,8 +678,7 @@ function openResolvedPath(
       stat!.kind === "directory" ? "directory" : "file",
       oflags,
       fdflags,
-      rightsBase,
-      rightsInheriting,
+      grant,
       stat,
     ),
     fdOut,
@@ -712,23 +701,13 @@ function openCreatedFile(
   state: WasiState,
   path: ResolvedPath,
   oflags: number,
-  rightsBase: bigint,
-  rightsInheriting: bigint,
+  grant: WasiGrantRequest,
   fdflags: number,
   follow: boolean,
   mode: number | undefined,
   fdOut: number,
 ): number {
-  const result = createFile(
-    state,
-    path,
-    oflags,
-    rightsBase,
-    rightsInheriting,
-    fdflags,
-    follow,
-    mode,
-  );
+  const result = createFile(state, path, oflags, grant, fdflags, follow, mode);
   if (typeof result !== "number") return result.error;
   const createdStat = state.opts.fs.stat(result);
   if (createdStat.kind === "directory") {
@@ -742,8 +721,7 @@ function openCreatedFile(
     "file",
     oflags & ~O_TRUNC,
     fdflags,
-    rightsBase,
-    rightsInheriting,
+    grant,
     createdStat,
     true,
   );
@@ -755,20 +733,19 @@ function createFile(
   state: WasiState,
   path: ResolvedPath,
   oflags: number,
-  rightsBase: bigint,
-  rightsInheriting: bigint,
+  grant: WasiGrantRequest,
   fdflags: number,
   follow: boolean,
   mode: number | undefined,
 ): FileHandle | { error: number } {
   const truncate = (oflags & O_TRUNC) !== 0;
-  const retained = retainIntent(rightsBase, fdflags, truncate);
+  const retained = retainIntent(grant.base, fdflags, truncate);
   const intent = {
     ...retained,
     access: retained?.access ?? ("readwrite" as const),
     truncate,
     follow,
-    grant: { base: rightsBase, inheriting: rightsInheriting },
+    grant,
   };
   return state.opts.fs.create(path, "file", (oflags & O_EXCL) !== 0, intent, mode);
 }

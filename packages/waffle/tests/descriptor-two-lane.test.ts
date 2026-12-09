@@ -204,7 +204,8 @@ test("B's cached preopen follows A's narrowing: fdstat, guest path_open and kern
 
     // The kernel itself refuses a request outside the grant, whatever the guest cached.
     const kernelDir = descriptorKernelFd(b.wasi.descriptors.get(dirB)!)!;
-    const request = { base: RIGHT_FD_WRITE, inheriting: 0n };
+    const authority = { fd: kernelDir, incarnation: 0 };
+    const request = { base: RIGHT_FD_WRITE, inheriting: 0n, authority };
     const refused = b.fs.client.invokeSync(
       VfsOpcode.OPENAT,
       OpenFlagBit.READ | grantOpenFlag(request),
@@ -216,7 +217,7 @@ test("B's cached preopen follows A's narrowing: fdstat, guest path_open and kern
     expect(refused.errno).toBe(Errno.ENOTCAPABLE);
     const noPathOpen = initial.base & ~RIGHT_PATH_OPEN;
     expect(a.call("fd_fdstat_set_rights", dirA.fd, noPathOpen, narrowed)).toBe(0);
-    const readOnly = { base: RIGHT_FD_READ, inheriting: 0n };
+    const readOnly = { base: RIGHT_FD_READ, inheriting: 0n, authority };
     const refusedOpen = b.fs.client.invokeSync(
       VfsOpcode.OPENAT,
       OpenFlagBit.READ | grantOpenFlag(readOnly),
@@ -227,6 +228,60 @@ test("B's cached preopen follows A's narrowing: fdstat, guest path_open and kern
     );
     expect(refusedOpen.errno).toBe(Errno.ENOTCAPABLE);
     expect(b.pathOpen(dirB, "file", RIGHT_FD_READ, 0n)).toBe(WASI_ENOTCAPABLE);
+  });
+});
+
+test("the kernel authorizes cwd, parent-handle and reused-handle opens against the authority's grant", () => {
+  withSiblingLanes((a, b) => {
+    const root = b.wasi.descriptors.get(3)!;
+    if (root.resource.kind !== "directory") throw new Error("fd 3 is not the root preopen");
+    const rootHandle = root.resource.handle;
+    const rootKfd = descriptorKernelFd(root)!;
+    const request = { base: RIGHT_FD_READ, inheriting: 0n };
+    const cwdOpen = (authorityFd: number) =>
+      b.fs.client.invokeSync(
+        VfsOpcode.OPENAT,
+        OpenFlagBit.READ | OpenFlagBit.WASI_GRANT,
+        -1n,
+        0n,
+        0n,
+        grantOpenPayload(
+          { ...request, authority: { fd: authorityFd, incarnation: 0 } },
+          encodePathBytes("file"),
+        ),
+      );
+    const opened = cwdOpen(rootKfd);
+    expect(opened.errno).toBe(0);
+    b.fs.client.closeFdSync(Number(opened.res));
+    expect(cwdOpen(-1).errno).toBe(Errno.ENOTCAPABLE);
+
+    // A reused handle opens its own description, authorized for this grant.
+    const grant = { ...request, authority: rootHandle };
+    const reused = b.fs.retain(rootHandle, { access: "read", grant });
+    expect(reused).not.toBe(rootHandle);
+    const reusedKfd = b.fs.descriptorControl.inspectHandle(reused)!.kernelFd;
+    expect(describeSlot(b.fs.client, reusedKfd).grant).toEqual(request);
+    b.fs.release(reused);
+
+    const missing = b.fs.resolve(rootHandle, "sub");
+    if (typeof missing === "number") throw new Error(`resolve failed: ${missing}`);
+    const sub = b.fs.create(missing, "directory", true);
+    if (typeof sub !== "number") throw new Error(`mkdir failed: ${sub.error}`);
+
+    // A drops path_open from B's root preopen slot in the kernel; B's guest cache never sees it.
+    narrowSlotGrant(
+      a.fs.client,
+      rootKfd,
+      root.rightsBase & ~RIGHT_PATH_OPEN,
+      root.rightsInheriting,
+    );
+    expect(cwdOpen(rootKfd).errno).toBe(Errno.ENOTCAPABLE);
+    expect(() => b.fs.retain(sub, { access: "read", grant })).toThrow(
+      expect.objectContaining({ errno: WASI_ENOTCAPABLE }),
+    );
+    expect(() => b.fs.retain(rootHandle, { access: "read", grant })).toThrow(
+      expect.objectContaining({ errno: WASI_ENOTCAPABLE }),
+    );
   });
 });
 

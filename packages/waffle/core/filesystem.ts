@@ -89,14 +89,17 @@ export interface RetainIntent {
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
-  /** WASI `path_open` rights; a kernel-backed filesystem authorizes them against the directory
-   * descriptor the path was resolved from and sets them as the new descriptor's grant. */
+  /** WASI `path_open` rights; a kernel-backed filesystem authorizes them against the authority
+   * directory's grant and sets them as the new descriptor's grant. */
   readonly grant?: WasiGrantRequest;
 }
 /** The rights a WASI `path_open` asks for. */
 export interface WasiGrantRequest {
   readonly base: bigint;
   readonly inheriting: bigint;
+  /** The WASI directory descriptor's handle whose grant authorizes the open (the root preopen's
+   * for `AT_FDCWD`); the directory the path was resolved from when absent. */
+  readonly authority?: FileHandle;
 }
 /**
  * How `create` opens a file. `truncate` empties a file that already existed; a new one is empty.
@@ -224,8 +227,9 @@ export interface FileSystem {
   preopen(path: string): FileHandle;
   /** True iff `handle` opens the active filesystem root (`/`), without opening a new kernel fd. */
   isRootDirectory?(handle: FileHandle): boolean;
-  /** One retain/release pair per open description; duplicates share that lifetime. */
-  retain(handle: FileHandle, intent?: RetainIntent): void;
+  /** One retain/release pair per open description; duplicates share that lifetime. Returns the
+   * handle the new reference owns: `handle`, or a new one when the open needs its own description. */
+  retain(handle: FileHandle, intent?: RetainIntent): FileHandle;
   /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */
   reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle;
   release(handle: FileHandle): void;

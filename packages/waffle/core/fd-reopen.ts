@@ -14,6 +14,7 @@ import type {
   ResolvedPath,
   RetainIntent,
   TtyDeviceIdentity,
+  WasiGrantRequest,
 } from "./filesystem.js";
 import { releaseOriginOfd } from "./open-file.js";
 import { normalize } from "./path.js";
@@ -132,7 +133,9 @@ export function reopenDescriptor(
   base = modeRights.base;
   inheriting = modeRights.inheriting;
   if (oflags & 8 && !(root.rightsBase & PATH_RESIZE)) return -76;
-  return reopenInode(table, fs, source.resource.handle, oflags, fdflags, base, inheriting);
+  const authority = root.resource.kind === "directory" ? root.resource.handle : undefined;
+  const grant = { base, inheriting, authority };
+  return reopenInode(table, fs, source.resource.handle, oflags, fdflags, grant);
 }
 
 /** Reopen an existing file handle as a fresh independent open file description. */
@@ -142,17 +145,18 @@ function reopenInode(
   sourceHandle: number,
   oflags: number,
   fdflags: number,
-  base: bigint,
-  inheriting: bigint,
+  grant: WasiGrantRequest,
 ): number {
-  if (!fs.reopen) {
-    return openInode(table, fs, sourceHandle, "file", oflags, fdflags, base, inheriting);
-  }
+  if (!fs.reopen) return openInode(table, fs, sourceHandle, "file", oflags, fdflags, grant);
+  const { base, inheriting } = grant;
   const stat = fs.stat(sourceHandle);
   if (stat.kind === "socket") return -60;
   if (deniesAccess(fs, sourceHandle, base)) return -2;
   if (oflags & 2) return -54;
-  const handle = fs.reopen(sourceHandle, retainIntent(base, fdflags, (oflags & 8) !== 0));
+  const handle = fs.reopen(sourceHandle, {
+    ...retainIntent(base, fdflags, (oflags & 8) !== 0),
+    grant,
+  });
   let owned = false;
   try {
     if (oflags & 8) {
@@ -181,11 +185,11 @@ export function openInode(
   kind: "file" | "directory",
   oflags: number,
   fdflags: number,
-  base: bigint,
-  inheriting: bigint,
+  grant: WasiGrantRequest,
   stat: FileStat = fs.stat(handle),
   opened = false,
 ): number {
+  const { base, inheriting } = grant;
   if (stat.kind === "socket") return -60;
   // A filesystem create already decided access, including the creator's right to any new mode.
   if (!opened && deniesAccess(fs, handle, base)) return -2;
@@ -195,12 +199,12 @@ export function openInode(
     const error = fs.resize(handle, 0, true);
     if (error) return -error;
   }
-  // A kernel-backed filesystem authorizes these rights against the directory's exact grant.
-  fs.retain(handle, { ...retainIntent(base, fdflags), grant: { base, inheriting } });
+  // A kernel-backed filesystem authorizes these rights against the authority directory's grant.
+  const owned = fs.retain(handle, { ...retainIntent(base, fdflags), grant });
   const resource =
     kind === "directory"
-      ? ({ kind, handle } as const)
-      : { kind, handle, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
+      ? ({ kind, handle: owned } as const)
+      : { kind, handle: owned, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
 }
 

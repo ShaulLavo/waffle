@@ -167,9 +167,11 @@ test("openInode respects adapter effective permissions even when stat.mode diffe
   statMode = undefined;
   const table = new DescriptorTable();
   try {
-    expect(openInode(table, fs, fileHandle, "file", 0, 0, RIGHT_FD_WRITE, 0n)).toBe(-2);
     expect(
-      openInode(table, fs, fileHandle, "file", 0, 0, RIGHT_FD_READ, 0n),
+      openInode(table, fs, fileHandle, "file", 0, 0, { base: RIGHT_FD_WRITE, inheriting: 0n }),
+    ).toBe(-2);
+    expect(
+      openInode(table, fs, fileHandle, "file", 0, 0, { base: RIGHT_FD_READ, inheriting: 0n }),
     ).toBeGreaterThanOrEqual(0);
   } finally {
     table.dispose();

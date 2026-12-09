@@ -78,8 +78,9 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
         const origRetain = fs.retain.bind(fs);
         const origRelease = fs.release.bind(fs);
         fs.retain = (handle, intent) => {
-          origRetain(handle, intent);
+          const owned = origRetain(handle, intent);
           retained++;
+          return owned;
         };
         fs.release = (handle) => {
           origRelease(handle);
@@ -257,8 +258,9 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
             const origRetain = fs.retain.bind(fs);
             const origRelease = fs.release.bind(fs);
             client.retain = (handle, intent) => {
-              origRetain(handle, intent);
+              const owned = origRetain(handle, intent);
               retained++;
+              return owned;
             };
             client.release = (handle) => {
               origRelease(handle);

@@ -118,7 +118,7 @@ async function launch(
         ...hooks,
         setup(context) {
           context.fs.preopen = () => 1;
-          context.fs.retain = () => {};
+          context.fs.retain = (handle) => handle;
           context.fs.release = () => {};
           hooks.setup?.(context);
         },
