@@ -385,8 +385,8 @@ export function checkedKillSignal(signal: number): number {
 }
 
 /** Which shape of observation a process outcome is read through. */
-export const ObservationSourceKind = {
+export const ObservationSourceKind = objectFreeze({
   DIRECTORY: "directory",
   DIRECTORY_PRESET: "directory-preset",
   STANDALONE: "standalone",
-} as const;
+} as const);

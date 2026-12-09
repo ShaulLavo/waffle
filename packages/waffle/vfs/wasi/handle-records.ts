@@ -1,5 +1,6 @@
 import type { FileStat } from "../../core/filesystem.js";
 import type { PathStat } from "../types.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 
 /** What a guest-visible handle stands for: an open OFD, a lazily resolved path, or a parent directory. */
 export type HandleRecord =
@@ -29,10 +30,10 @@ export type HandleRecord =
       readonly forRead?: true;
     };
 
-export const CachedStatKind = {
+export const CachedStatKind = objectFreeze({
   STAT: "stat",
   ENOENT: "enoent",
-} as const;
+} as const);
 
 export type CachedStatAt =
   | { readonly kind: typeof CachedStatKind.STAT; readonly stat: PathStat }

@@ -1,3 +1,4 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 export type BytePath = string | Uint8Array;
 export type InodeId = bigint;
 export type MountId = string;
@@ -193,13 +194,13 @@ export interface WatchChange {
 }
 
 /** What happened to one watched entry. */
-export const WatchChangeKind = {
+export const WatchChangeKind = objectFreeze({
   CREATE: "create",
   REMOVE: "remove",
   MODIFY: "modify",
   METADATA: "metadata",
   RENAME: "rename",
-} as const satisfies Record<string, WatchChange["kind"]>;
+} as const satisfies Record<string, WatchChange["kind"]>);
 
 export type WatchBatch =
   | {
@@ -412,7 +413,7 @@ export type PreparedMutation =
     };
 
 /** The `kind` of every `PreparedMutation` a filesystem driver applies. */
-export const MutationKind = {
+export const MutationKind = objectFreeze({
   CREATE: "create",
   SYMLINK: "symlink",
   LINK: "link",
@@ -424,7 +425,7 @@ export const MutationKind = {
   CHMOD: "chmod",
   SET_TIMES: "setTimes",
   REPLACE_SYMLINK: "replaceSymlink",
-} as const satisfies Record<string, PreparedMutation["kind"]>;
+} as const satisfies Record<string, PreparedMutation["kind"]>);
 
 export interface AppliedMutation {
   readonly mutationSeq: bigint;
