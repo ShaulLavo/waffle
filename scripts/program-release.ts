@@ -76,6 +76,11 @@ export interface ReleaseOptions {
   readonly version: string;
   /** GitHub `owner/name` whose per-tag releases hold the program and runtime assets. */
   readonly repository?: string;
+  /**
+   * Static HTTPS prefix whose `<tag>/` directory holds the program assets instead of the
+   * GitHub release, such as `https://packages.waffleos.dev/v1/program-releases`.
+   */
+  readonly assetOrigin?: string;
   readonly runtime: RuntimeAsset;
   /** Top-level packages by directory name; their workspace closure is released. */
   readonly families: readonly string[];
@@ -280,6 +285,26 @@ function git(root: string, args: string[]): string {
 export function releaseAssetBase(repository: string, tag: string): string {
   assert.ok(/^[\w.-]+\/[\w.-]+$/.test(repository), `Not a GitHub owner/name: ${repository}`);
   return `https://github.com/${repository}/releases/download/${tag}`;
+}
+
+/** `<origin>/<tag>` for a static HTTPS asset origin with no query, fragment or credentials. */
+export function staticAssetBase(origin: string, tag: string): string {
+  const url = new URL(origin);
+  assert.equal(url.protocol, "https:", `Asset origin must use HTTPS: ${origin}`);
+  assert.ok(
+    !url.search && !url.hash && !url.username && !url.password,
+    `Asset origin must be a plain URL prefix: ${origin}`,
+  );
+  assert.ok(/^[\w.-]+$/.test(tag), `Not a release tag: ${tag}`);
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}/${tag}`;
+}
+
+function assetBaseFor(options: ReleaseOptions) {
+  if (options.assetOrigin === undefined) {
+    return releaseAssetBase(options.repository ?? defaultRepository, options.tag);
+  }
+  assert.ok(options.repository === undefined, "Choose --repository or --asset-origin");
+  return staticAssetBase(options.assetOrigin, options.tag);
 }
 
 export function runtimeReleaseUrl(version: string): string {
@@ -1398,8 +1423,7 @@ async function verifyClosure(
 export async function buildRelease(options: ReleaseOptions): Promise<ReleaseManifest> {
   assert.equal(versionFromTag(options.tag), options.version, "Tag and release version differ");
   const root = resolve(options.root);
-  const repository = options.repository ?? defaultRepository;
-  const assetBase = releaseAssetBase(repository, options.tag);
+  const assetBase = assetBaseFor(options);
   const workspace = loadWorkspace(root);
   const order = releaseOrder(workspace, options.families);
   const baseClosure = baseClosureNames(workspace);
@@ -1548,7 +1572,8 @@ function cliOptions(argv: string[]): ReleaseOptions {
     options: {
       root: { type: "string", default: resolve(import.meta.dirname, "..") },
       tag: { type: "string" },
-      repository: { type: "string", default: defaultRepository },
+      repository: { type: "string" },
+      "asset-origin": { type: "string" },
       "runtime-url": { type: "string" },
       "runtime-sha256": { type: "string" },
       "runtime-tarball": { type: "string" },
@@ -1576,6 +1601,7 @@ function cliOptions(argv: string[]): ReleaseOptions {
     tag,
     version: versionFromTag(tag),
     repository: values.repository,
+    assetOrigin: values["asset-origin"],
     runtime: {
       url: runtimeUrl,
       sha256: runtimeSha256,
@@ -1603,7 +1629,7 @@ function cliOptions(argv: string[]): ReleaseOptions {
 const usage = `Usage: bun scripts/program-release.ts --list [--families F]
        bun scripts/program-release.ts --tag programs-vX.Y.Z --out DIR \\
   --runtime-url URL --runtime-sha256 HEX [--runtime-tarball FILE] \\
-  [--families base,python,git] [--allow-copyleft FAMILIES] [--repository OWNER/NAME] [--registry URL] \\
+  [--families base,python,git] [--allow-copyleft FAMILIES] [--repository OWNER/NAME | --asset-origin URL] [--registry URL] \\
   [--acceptance FILE | --workload-browser chromium|firefox|webkit]
   [--require-tag] [--named-programs-dir DIR] [--timeout-ms MS] [--allow-dirty]`;
 
