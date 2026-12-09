@@ -80,6 +80,7 @@ import {
   type HandledRequest,
 } from "./page-replies.js";
 import {
+  KernelRequestType,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelEventSink,
@@ -124,9 +125,9 @@ export interface OpenedDisk {
 
 /** Requests a drain never joins: the barriers themselves and the end of parked waits. */
 const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
-  "drain",
-  "dispose",
-  "endParkedWaits",
+  KernelRequestType.DRAIN,
+  KernelRequestType.DISPOSE,
+  KernelRequestType.END_PARKED_WAITS,
 ]);
 
 function bytePathText(path: BytePath): string {
@@ -272,18 +273,18 @@ export class VfsKernelWorkerHost {
     const task = response.then(async (handled) => {
       // The page stops this Worker on a failed init: a takeover that cancelled startup commits,
       // closes and replies first.
-      const failedInit = req.type === "init" && !handled.response.ok;
+      const failedInit = req.type === KernelRequestType.INIT && !handled.response.ok;
       if (failedInit) await this.takeover?.settled();
       // This reply lets the owner stop this Worker: let the main thread finish delivering every
       // storage reply already observed first.
-      if (failedInit || req.type === "dispose") await mainThreadGrace();
+      if (failedInit || req.type === KernelRequestType.DISPOSE) await mainThreadGrace();
       await deliverHandledRequest(handled, deliver);
       return handled;
     });
     if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {
       // A takeover's quiesce joins init's dispatch. Its reply stays unjoined: a failed init's reply
       // waits for that takeover.
-      const settled = (req.type === "init" ? response : task).then(
+      const settled = (req.type === KernelRequestType.INIT ? response : task).then(
         () => {},
         () => {},
       );
@@ -320,7 +321,7 @@ export class VfsKernelWorkerHost {
   }
 
   private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
-    if (req.type === "init") {
+    if (req.type === KernelRequestType.INIT) {
       this.initPromise = this.init(req.config);
       await this.initPromise;
       const result: KernelWorkerInitResult = {
@@ -329,11 +330,11 @@ export class VfsKernelWorkerHost {
       };
       return { response: { id: req.id, ok: true, result } };
     }
-    if (req.type === "dispose") {
+    if (req.type === KernelRequestType.DISPOSE) {
       await this.dispose();
       return { response: { id: req.id, ok: true } };
     }
-    if (req.type === "endParkedWaits") {
+    if (req.type === KernelRequestType.END_PARKED_WAITS) {
       await this.endParkedWaits();
       return ok(req.id);
     }
@@ -344,9 +345,9 @@ export class VfsKernelWorkerHost {
       throw new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is not active");
     }
     // A failed, already-committed unmount can reconcile while takeover drains.
-    if (req.type === "mountList") return ok(req.id, this.engine.listMounts());
+    if (req.type === KernelRequestType.MOUNT_LIST) return ok(req.id, this.engine.listMounts());
     if (this.takeover?.takenOver) throw new VfsErrnoError(Errno.EIO, "Workspace was taken over");
-    if (req.type === "drain") {
+    if (req.type === KernelRequestType.DRAIN) {
       await this.joinAdmitted();
       return { response: { id: req.id, ok: true } };
     }
@@ -358,25 +359,25 @@ export class VfsKernelWorkerHost {
   /** Spec §12 runtime surface: roots and their objects, mounts, reconcile, view ports. */
   private async dispatchSpecRequest(req: KernelWorkerRequest): Promise<HandledRequest | undefined> {
     switch (req.type) {
-      case "rootOpen":
+      case KernelRequestType.ROOT_OPEN:
         return this.remoteReply(
           req.id,
           this.remote.encode(await this.openPublicRoot(req.path, req.options)),
         );
-      case "objectCall":
+      case KernelRequestType.OBJECT_CALL:
         return this.remoteReply(req.id, await this.remote.call(req.handle, req.method, req.args));
-      case "objectRelease":
+      case KernelRequestType.OBJECT_RELEASE:
         this.remote.release(req.handle);
         return ok(req.id);
-      case "reconcile":
+      case KernelRequestType.RECONCILE:
         return ok(req.id, await this.reconcile(req.volume, req.operation));
-      case "mountAdd":
+      case KernelRequestType.MOUNT_ADD:
         return ok(req.id, this.withMounts(await this.mountSpec(req.spec)));
-      case "mountBind":
+      case KernelRequestType.MOUNT_BIND:
         return ok(req.id, this.withMounts(await this.bindRoot(req.source, req.at, req.readOnly)));
-      case "mountRemove":
+      case KernelRequestType.MOUNT_REMOVE:
         return this.unmountReply(req);
-      case "viewPort":
+      case KernelRequestType.VIEW_PORT:
         await this.openViewPort(req);
         return ok(req.id);
       default:
@@ -391,9 +392,9 @@ export class VfsKernelWorkerHost {
 
   private async dispatchHostRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     switch (req.type) {
-      case "admitLane":
+      case KernelRequestType.ADMIT_LANE:
         return this.admitLane(req.id, req.pid, req.caller);
-      case "attachLane": {
+      case KernelRequestType.ATTACH_LANE: {
         let registered = false;
         try {
           const { view } = this.supervisor.registerExternalLane(req.laneId, req.sab);
@@ -414,69 +415,72 @@ export class VfsKernelWorkerHost {
           throw err;
         }
       }
-      case "detachLane":
+      case KernelRequestType.DETACH_LANE:
         await this.dispatcher.detachLaneSettled(req.laneId, { releasePin: req.releasePin });
         return { response: { id: req.id, ok: true } };
-      case "initProcessCwd": {
+      case KernelRequestType.INIT_PROCESS_CWD: {
         const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
         return ok(req.id, await this.spawns.handle({ ...req, caller }, 0));
       }
-      case "commitProcessCwd":
-      case "rollbackProcessCwd":
+      case KernelRequestType.COMMIT_PROCESS_CWD:
+      case KernelRequestType.ROLLBACK_PROCESS_CWD:
         return ok(req.id, await this.spawns.handle(req, 0));
-      case "spawnFds": {
+      case KernelRequestType.SPAWN_FDS: {
         const result = await this.spawns.handle(req, 0);
         return ok(req.id, result, () => this.processTable.exitProcess(req.childPid));
       }
-      case "attachSpawnedLane":
-      case "publishProcess":
-      case "fenceSpawnLane":
+      case KernelRequestType.ATTACH_SPAWNED_LANE:
+      case KernelRequestType.PUBLISH_PROCESS:
+      case KernelRequestType.FENCE_SPAWN_LANE:
         return ok(req.id, await this.spawns.handle(req, 0));
-      case "setTtyTable":
+      case KernelRequestType.SET_TTY_TABLE:
         if (req.buffer && !this.processTable.isRetired(req.pid)) {
           this.ttyTables.set(req.pid, ensureTtyTableBootTime(req.buffer, this.devfsBootTimeNs));
         } else {
           this.ttyTables.delete(req.pid);
         }
         return { response: { id: req.id, ok: true } };
-      case "exitProcess":
+      case KernelRequestType.EXIT_PROCESS:
         await this.spawns.handle(req, 0);
         // The acknowledgement proves no request of the process can still write its lanes.
         await this.dispatcher.processExitSettled(req.pid);
         return { response: { id: req.id, ok: true } };
-      case "attachAuthorityLane":
+      case KernelRequestType.ATTACH_AUTHORITY_LANE:
         await this.spawns.handle(req, 0);
         return ok(req.id, undefined, async () => {
-          await this.spawns.handle({ type: "fenceSpawnLane", id: req.id, laneId: req.laneId }, 0);
+          await this.spawns.handle(
+            { type: KernelRequestType.FENCE_SPAWN_LANE, id: req.id, laneId: req.laneId },
+            0,
+          );
         });
-      case "stat": {
+      case KernelRequestType.STAT: {
         const st = await this.engine.statPath(encodeBytePath(req.path), {
           follow: req.follow ?? true,
         });
         return { response: { id: req.id, ok: true, result: st } };
       }
-      case "readFile": {
+      case KernelRequestType.READ_FILE: {
         const bytes = await this.readWholeFile(req.path, req.maxBytes);
         return { response: { id: req.id, ok: true, result: bytes } };
       }
-      case "writeFile":
+      case KernelRequestType.WRITE_FILE:
         return ok(req.id, await this.handleWriteFileRequest(req));
-      case "chmod":
+      case KernelRequestType.CHMOD:
         await this.engine.chmodPath(req.path, req.mode, ROOT_CALLER);
         return ok(req.id);
-      case "mkdir": {
+      case KernelRequestType.MKDIR: {
         await this.mkdirPath(req.path, req.recursive ?? false, req.mode ?? 0o755);
         return { response: { id: req.id, ok: true } };
       }
-      case "unlink": {
+      case KernelRequestType.UNLINK: {
         await this.unlinkPath(req.path);
         return { response: { id: req.id, ok: true } };
       }
-      case "rmdir": {
+      case KernelRequestType.RMDIR: {
         await this.rmdirPath(req.path);
         return { response: { id: req.id, ok: true } };
       }
-      case "remove": {
+      case KernelRequestType.REMOVE: {
         await this.removePath(
           req.path,
           req.recursive ?? false,
@@ -486,64 +490,64 @@ export class VfsKernelWorkerHost {
         );
         return { response: { id: req.id, ok: true } };
       }
-      case "rename": {
+      case KernelRequestType.RENAME: {
         await this.renamePath(req.from, req.to);
         return { response: { id: req.id, ok: true } };
       }
-      case "lookup":
+      case KernelRequestType.LOOKUP:
         return ok(req.id, await lookupPath(this.engine, req.path));
-      case "listFiles": {
+      case KernelRequestType.LIST_FILES: {
         const files = await this.listFilesRecursive(req.path);
         return { response: { id: req.id, ok: true, result: files } };
       }
-      case "readlink": {
+      case KernelRequestType.READLINK: {
         const target = await readlinkPath(this.engine, req.path);
         return { response: { id: req.id, ok: true, result: target } };
       }
-      case "resolvePath": {
+      case KernelRequestType.RESOLVE_PATH: {
         const resolved = await resolvePath(this.engine, req.path);
         return { response: { id: req.id, ok: true, result: resolved } };
       }
-      case "acquireExecutableLease":
+      case KernelRequestType.ACQUIRE_EXECUTABLE_LEASE:
         return this.executableLeases.acquire(req.id, req.path, req.cwd);
-      case "readExecutableLease":
+      case KernelRequestType.READ_EXECUTABLE_LEASE:
         return this.executableLeases.read(req.id, req.leaseId, req.maxBytes);
-      case "releaseExecutableLease":
+      case KernelRequestType.RELEASE_EXECUTABLE_LEASE:
         await this.executableLeases.release(req.leaseId);
         return ok(req.id);
-      case "probeExecutable":
+      case KernelRequestType.PROBE_EXECUTABLE:
         return ok(req.id, await this.executableLeases.probe(req.path, req.cwd));
-      case "statFileIdentity":
+      case KernelRequestType.STAT_FILE_IDENTITY:
         return ok(req.id, await this.engine.statFileIdentity(req.path));
-      case "matchFileContent":
+      case KernelRequestType.MATCH_FILE_CONTENT:
         validateMatchFileRequest(req);
         return ok(
           req.id,
           await this.engine.matchFileContent(req.path, req.expected, req.ifRevisions),
         );
-      case "symlink": {
+      case KernelRequestType.SYMLINK: {
         await this.symlinkPath(req.target, req.path);
         return { response: { id: req.id, ok: true } };
       }
-      case "watchOpen": {
+      case KernelRequestType.WATCH_OPEN: {
         const watchId = await this.openHostWatch(req.path, req.recursive ?? true);
         return ok(req.id, watchId, () => this.closeHostWatch(watchId));
       }
-      case "watchClose": {
+      case KernelRequestType.WATCH_CLOSE: {
         await this.closeHostWatch(req.watchId);
         return { response: { id: req.id, ok: true } };
       }
-      case "bindSocketPath":
+      case KernelRequestType.BIND_SOCKET_PATH:
         return this.bindSocketPath(req.id, req.path);
-      case "connectSocketPath": {
+      case KernelRequestType.CONNECT_SOCKET_PATH: {
         const resolved = await this.engine.resolveSocketNode(encodeBytePath(req.path), ROOT_CALLER);
         return { response: { id: req.id, ok: true, result: Number(resolved.ino) } };
       }
-      case "unbindSocketPath": {
+      case KernelRequestType.UNBIND_SOCKET_PATH: {
         await this.unbindSocketPath(req.path, req.expectedIno);
         return { response: { id: req.id, ok: true } };
       }
-      case "sync":
+      case KernelRequestType.SYNC:
         return ok(req.id, await this.engine.syncAll());
     }
     const scopeHandled = await this.socketScopes.dispatch(req);
@@ -618,7 +622,7 @@ export class VfsKernelWorkerHost {
   }
 
   private async unmountReply(
-    req: Extract<KernelWorkerRequest, { type: "mountRemove" }>,
+    req: Extract<KernelWorkerRequest, { type: typeof KernelRequestType.MOUNT_REMOVE }>,
   ): Promise<HandledRequest> {
     const existed = this.engine.getDriverForMount(req.mountId) !== undefined;
     try {
@@ -685,7 +689,7 @@ export class VfsKernelWorkerHost {
 
   /** Answer on `req.port`: a view bound directly to the granted root, or the refusal. */
   private async openViewPort(
-    req: Extract<KernelWorkerRequest, { readonly type: "viewPort" }>,
+    req: Extract<KernelWorkerRequest, { readonly type: typeof KernelRequestType.VIEW_PORT }>,
   ): Promise<void> {
     const init = { kind: "view-init", terminals: req.terminals, surfaces: req.surfaces };
     if (req.root === undefined) {
@@ -1142,7 +1146,7 @@ export class VfsKernelWorkerHost {
   }
 
   private async handleWriteFileRequest(
-    req: Extract<KernelWorkerRequest, { readonly type: "writeFile" }>,
+    req: Extract<KernelWorkerRequest, { readonly type: typeof KernelRequestType.WRITE_FILE }>,
   ): Promise<{
     readonly durable: boolean;
     readonly file?: FileIdentity;

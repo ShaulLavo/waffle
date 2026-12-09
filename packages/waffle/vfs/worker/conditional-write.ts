@@ -7,6 +7,7 @@ import { ACCESS_EXEC, ACCESS_WRITE, checkInodeAccess } from "../permissions.js";
 import type { RootedPublishContext, VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsDriver } from "../tmpfs.js";
 import {
+  WatchChangeKind,
   DEFAULT_GUEST_GID,
   DEFAULT_GUEST_UID,
   ROOT_CALLER,
@@ -17,7 +18,7 @@ import {
   type FileIdentity,
   type InodeId,
 } from "../types.js";
-import type { KernelWorkerRequest } from "./protocol.js";
+import { KernelRequestType, type KernelWorkerRequest } from "./protocol.js";
 
 /** Rights are judged in `replacesExisting` or `matchReplaceCandidate`, against the entry found. */
 export const HOST_PUBLISH = { followFinalSymlink: false, requireParentWrite: false } as const;
@@ -107,7 +108,7 @@ export function emitHostPublish(
   published: { readonly mutationSeq: bigint; readonly entryVersion: EntryVersion },
 ): Promise<void> {
   return ctx.emitMutation(
-    replace ? "modify" : "create",
+    replace ? WatchChangeKind.MODIFY : WatchChangeKind.CREATE,
     "file",
     ino,
     published.entryVersion.file,
@@ -131,7 +132,7 @@ function hasErrno(err: unknown, errno: number): boolean {
 }
 
 export function validateWriteFileRequest(
-  req: Extract<KernelWorkerRequest, { readonly type: "writeFile" }>,
+  req: Extract<KernelWorkerRequest, { readonly type: typeof KernelRequestType.WRITE_FILE }>,
 ): void {
   if (req.ifContent !== undefined && !(req.ifContent instanceof Uint8Array)) {
     throw new VfsErrnoError(Errno.EINVAL, "writeFile ifContent must be a Uint8Array");
@@ -169,7 +170,7 @@ export function validateWriteFileRequest(
 }
 
 export function validateMatchFileRequest(
-  req: Extract<KernelWorkerRequest, { readonly type: "matchFileContent" }>,
+  req: Extract<KernelWorkerRequest, { readonly type: typeof KernelRequestType.MATCH_FILE_CONTENT }>,
 ): void {
   if (!(req.expected instanceof Uint8Array)) {
     throw new VfsErrnoError(Errno.EINVAL, "matchFileContent expected must be a Uint8Array");

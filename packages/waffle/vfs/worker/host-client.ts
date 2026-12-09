@@ -47,11 +47,13 @@ import {
   type KernelWorkerNotification,
   KERNEL_EXITED,
   type KernelExitLockMessage,
+  KernelRequestType,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
   type PosixBoundSocketPath,
   type PosixSocketKey,
   type ProcessContextRef,
+  RemoteMethod,
   type RemoteObjectRef,
   type RemoteValue,
   type ReservedSocketSlot,
@@ -59,7 +61,10 @@ import {
 } from "./protocol.js";
 
 type MountMutation = DistributiveOmit<
-  Extract<KernelWorkerRequest, { type: "mountAdd" | "mountBind" | "mountRemove" }>,
+  Extract<
+    KernelWorkerRequest,
+    { type: typeof KernelRequestType.MOUNT_ADD | "mountBind" | "mountRemove" }
+  >,
   "id"
 >;
 
@@ -460,7 +465,7 @@ export class VfsWorkerHostClient {
       if (!client.accepting || client.stopping) throw client.fatal ?? disposedError();
       client.initSent = true;
       return client.callPaged<KernelWorkerInitResult & { mounts: MountInfo[] }>(
-        { type: "init", config },
+        { type: KernelRequestType.INIT, config },
         (init, page) => appendPage(init.mounts, page.mounts),
         transfer,
       );
@@ -499,7 +504,7 @@ export class VfsWorkerHostClient {
 
   admitGuestLane(pid: number, caller?: CallerContext): Promise<AdmittedGuestLane> {
     return this.call({
-      type: "admitLane",
+      type: KernelRequestType.ADMIT_LANE,
       pid,
       ...(caller ? { caller } : {}),
     }) as Promise<AdmittedGuestLane>;
@@ -517,7 +522,7 @@ export class VfsWorkerHostClient {
   ): Promise<void> {
     return this.call(
       {
-        type: "attachLane",
+        type: KernelRequestType.ATTACH_LANE,
         laneId,
         pid,
         sab,
@@ -533,7 +538,7 @@ export class VfsWorkerHostClient {
 
   detachGuestLane(laneId: number, options?: { readonly releasePin?: boolean }): Promise<void> {
     return this.call({
-      type: "detachLane",
+      type: KernelRequestType.DETACH_LANE,
       laneId,
       ...(options?.releasePin !== undefined ? { releasePin: options.releasePin } : {}),
     }) as Promise<void>;
@@ -541,7 +546,7 @@ export class VfsWorkerHostClient {
 
   setTtyTable(pid: number, buffer: SharedArrayBuffer | null): Promise<void> {
     return this.call({
-      type: "setTtyTable",
+      type: KernelRequestType.SET_TTY_TABLE,
       pid,
       buffer,
     }) as Promise<void>;
@@ -549,7 +554,7 @@ export class VfsWorkerHostClient {
 
   initProcessCwd(pid: number, cwd: string, caller?: CallerContext): Promise<number> {
     return this.call({
-      type: "initProcessCwd",
+      type: KernelRequestType.INIT_PROCESS_CWD,
       pid,
       cwd,
       ...(caller ? { caller } : {}),
@@ -557,16 +562,16 @@ export class VfsWorkerHostClient {
   }
 
   commitProcessCwd(txId: number): Promise<void> {
-    return this.call({ type: "commitProcessCwd", txId }) as Promise<void>;
+    return this.call({ type: KernelRequestType.COMMIT_PROCESS_CWD, txId }) as Promise<void>;
   }
 
   rollbackProcessCwd(txId: number): Promise<void> {
-    return this.call({ type: "rollbackProcessCwd", txId }) as Promise<void>;
+    return this.call({ type: KernelRequestType.ROLLBACK_PROCESS_CWD, txId }) as Promise<void>;
   }
 
   exitProcess(pid: number, retiresChildContextKey?: bigint): Promise<void> {
     return this.call({
-      type: "exitProcess",
+      type: KernelRequestType.EXIT_PROCESS,
       pid,
       ...(retiresChildContextKey !== undefined ? { retiresChildContextKey } : {}),
     }) as Promise<void>;
@@ -580,7 +585,7 @@ export class VfsWorkerHostClient {
     expectedIncarnations?: readonly number[],
   ): Promise<number[]> {
     return this.call({
-      type: "spawnFds",
+      type: KernelRequestType.SPAWN_FDS,
       parentPid,
       childPid,
       fds,
@@ -604,7 +609,7 @@ export class VfsWorkerHostClient {
   ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     return this.call(
       {
-        type: "attachSpawnedLane",
+        type: KernelRequestType.ATTACH_SPAWNED_LANE,
         laneId,
         pid,
         sab,
@@ -623,7 +628,7 @@ export class VfsWorkerHostClient {
   }
 
   publishProcess(pid: number): Promise<void> {
-    return this.call({ type: "publishProcess", pid }) as Promise<void>;
+    return this.call({ type: KernelRequestType.PUBLISH_PROCESS, pid }) as Promise<void>;
   }
 
   /** Admit the process owner's authority lane; its id tags the records it clones. */
@@ -634,7 +639,7 @@ export class VfsWorkerHostClient {
   ): Promise<LaneAdmission> {
     const outcome = Promise.withResolvers<LaneAdmission>();
     const request = {
-      type: "attachAuthorityLane" as const,
+      type: KernelRequestType.ATTACH_AUTHORITY_LANE,
       laneId,
       sab,
       ...(doorbellPort ? { doorbellPort } : {}),
@@ -661,16 +666,16 @@ export class VfsWorkerHostClient {
 
   /** Seal the authority lane, join its in-flight request and reap its pending records. */
   fenceSpawnLane(laneId: number): Promise<void> {
-    return this.call({ type: "fenceSpawnLane", laneId }) as Promise<void>;
+    return this.call({ type: KernelRequestType.FENCE_SPAWN_LANE, laneId }) as Promise<void>;
   }
 
   stat(path: string, follow = true): Promise<PathStat> {
-    return this.call({ type: "stat", path, follow }) as Promise<PathStat>;
+    return this.call({ type: KernelRequestType.STAT, path, follow }) as Promise<PathStat>;
   }
 
   readFile(path: string, maxBytes?: number): Promise<Uint8Array> {
     return this.call({
-      type: "readFile",
+      type: KernelRequestType.READ_FILE,
       path,
       ...(maxBytes !== undefined ? { maxBytes } : {}),
     }) as Promise<Uint8Array>;
@@ -689,7 +694,7 @@ export class VfsWorkerHostClient {
     } = {},
   ): Promise<HostWriteFileResult> {
     return this.call({
-      type: "writeFile",
+      type: KernelRequestType.WRITE_FILE,
       path,
       bytes,
       ...definedOptions(options),
@@ -697,7 +702,7 @@ export class VfsWorkerHostClient {
   }
 
   chmod(path: string, mode: number): Promise<void> {
-    return this.call({ type: "chmod", path, mode }) as Promise<void>;
+    return this.call({ type: KernelRequestType.CHMOD, path, mode }) as Promise<void>;
   }
 
   mkdir(
@@ -705,18 +710,18 @@ export class VfsWorkerHostClient {
     options: { readonly recursive?: boolean; readonly mode?: number } = {},
   ): Promise<void> {
     return this.call({
-      type: "mkdir",
+      type: KernelRequestType.MKDIR,
       path,
       ...definedOptions(options),
     }) as Promise<void>;
   }
 
   unlink(path: string): Promise<void> {
-    return this.call({ type: "unlink", path }) as Promise<void>;
+    return this.call({ type: KernelRequestType.UNLINK, path }) as Promise<void>;
   }
 
   rmdir(path: string): Promise<void> {
-    return this.call({ type: "rmdir", path }) as Promise<void>;
+    return this.call({ type: KernelRequestType.RMDIR, path }) as Promise<void>;
   }
 
   remove(
@@ -729,33 +734,38 @@ export class VfsWorkerHostClient {
     } = {},
   ): Promise<void> {
     return this.call({
-      type: "remove",
+      type: KernelRequestType.REMOVE,
       path,
       ...definedOptions(options),
     }) as Promise<void>;
   }
 
   rename(from: string, to: string): Promise<void> {
-    return this.call({ type: "rename", from, to }) as Promise<void>;
+    return this.call({ type: KernelRequestType.RENAME, from, to }) as Promise<void>;
   }
 
   lookup(path: string): Promise<Entry | undefined> {
-    return this.callPaged<Entry | undefined>({ type: "lookup", path }, (entry, page) => {
-      if (entry?.kind !== "dir" || page?.kind !== "dir") return;
-      for (const [name, child] of page.children) entry.children.set(name, child);
-    });
+    return this.callPaged<Entry | undefined>(
+      { type: KernelRequestType.LOOKUP, path },
+      (entry, page) => {
+        if (entry?.kind !== "dir" || page?.kind !== "dir") return;
+        for (const [name, child] of page.children) entry.children.set(name, child);
+      },
+    );
   }
 
   listFiles(path: string): Promise<readonly string[]> {
-    return this.callPaged<string[]>({ type: "listFiles", path }, appendPage);
+    return this.callPaged<string[]>({ type: KernelRequestType.LIST_FILES, path }, appendPage);
   }
 
   readlink(path: string): Promise<string> {
-    return this.call({ type: "readlink", path }) as Promise<string>;
+    return this.call({ type: KernelRequestType.READLINK, path }) as Promise<string>;
   }
 
   resolvePath(path: string): Promise<HostResolvedPath | undefined> {
-    return this.call({ type: "resolvePath", path }) as Promise<HostResolvedPath | undefined>;
+    return this.call({ type: KernelRequestType.RESOLVE_PATH, path }) as Promise<
+      HostResolvedPath | undefined
+    >;
   }
 
   acquireExecutableLease(
@@ -763,7 +773,7 @@ export class VfsWorkerHostClient {
     cwd?: ExecutableCwdContext,
   ): Promise<HostAcquiredExecutableLease | undefined> {
     return this.call({
-      type: "acquireExecutableLease",
+      type: KernelRequestType.ACQUIRE_EXECUTABLE_LEASE,
       path,
       ...(cwd !== undefined ? { cwd } : {}),
     }) as Promise<HostAcquiredExecutableLease | undefined>;
@@ -771,14 +781,17 @@ export class VfsWorkerHostClient {
 
   readExecutableLease(leaseId: number, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
     return this.call({
-      type: "readExecutableLease",
+      type: KernelRequestType.READ_EXECUTABLE_LEASE,
       leaseId,
       maxBytes,
     }) as Promise<Uint8Array<ArrayBuffer>>;
   }
 
   releaseExecutableLease(leaseId: number): Promise<void> {
-    return this.call({ type: "releaseExecutableLease", leaseId }) as Promise<void>;
+    return this.call({
+      type: KernelRequestType.RELEASE_EXECUTABLE_LEASE,
+      leaseId,
+    }) as Promise<void>;
   }
 
   probeExecutable(
@@ -786,14 +799,14 @@ export class VfsWorkerHostClient {
     cwd?: ExecutableCwdContext,
   ): Promise<HostExecutableProbe | undefined> {
     return this.call({
-      type: "probeExecutable",
+      type: KernelRequestType.PROBE_EXECUTABLE,
       path,
       ...(cwd !== undefined ? { cwd } : {}),
     }) as Promise<HostExecutableProbe | undefined>;
   }
 
   statFileIdentity(path: string): Promise<HostFileIdentityRevision | undefined> {
-    return this.call({ type: "statFileIdentity", path }) as Promise<
+    return this.call({ type: KernelRequestType.STAT_FILE_IDENTITY, path }) as Promise<
       HostFileIdentityRevision | undefined
     >;
   }
@@ -807,7 +820,7 @@ export class VfsWorkerHostClient {
     }[],
   ): Promise<FileMatchResult> {
     return this.call({
-      type: "matchFileContent",
+      type: KernelRequestType.MATCH_FILE_CONTENT,
       path,
       expected,
       ...(ifRevisions !== undefined ? { ifRevisions } : {}),
@@ -815,7 +828,7 @@ export class VfsWorkerHostClient {
   }
 
   symlink(target: string, path: string): Promise<void> {
-    return this.call({ type: "symlink", target, path }) as Promise<void>;
+    return this.call({ type: KernelRequestType.SYMLINK, target, path }) as Promise<void>;
   }
 
   async watch(
@@ -823,42 +836,46 @@ export class VfsWorkerHostClient {
     recursive: boolean,
     listener: (event: HostWatchNotification) => void,
   ): Promise<{ readonly watchId: number; close(): Promise<void> }> {
-    const watchId = (await this.call({ type: "watchOpen", path, recursive })) as number;
+    const watchId = (await this.call({
+      type: KernelRequestType.WATCH_OPEN,
+      path,
+      recursive,
+    })) as number;
     this.watchListeners.set(watchId, listener);
     return {
       watchId,
       close: async () => {
         this.watchListeners.delete(watchId);
-        await this.call({ type: "watchClose", watchId });
+        await this.call({ type: KernelRequestType.WATCH_CLOSE, watchId });
       },
     };
   }
 
   bindSocketPath(path: string): Promise<number> {
-    return this.call({ type: "bindSocketPath", path }) as Promise<number>;
+    return this.call({ type: KernelRequestType.BIND_SOCKET_PATH, path }) as Promise<number>;
   }
 
   connectSocketPath(path: string): Promise<number> {
-    return this.call({ type: "connectSocketPath", path }) as Promise<number>;
+    return this.call({ type: KernelRequestType.CONNECT_SOCKET_PATH, path }) as Promise<number>;
   }
 
   unbindSocketPath(path: string, expectedIno?: number): Promise<void> {
     return this.call({
-      type: "unbindSocketPath",
+      type: KernelRequestType.UNBIND_SOCKET_PATH,
       path,
       ...(expectedIno !== undefined ? { expectedIno } : {}),
     }) as Promise<void>;
   }
 
   openDirHandle(path: string): Promise<{ readonly handle: number; readonly ino: number }> {
-    return this.call({ type: "openDirHandle", path }) as Promise<{
+    return this.call({ type: KernelRequestType.OPEN_DIR_HANDLE, path }) as Promise<{
       readonly handle: number;
       readonly ino: number;
     }>;
   }
 
   closeDirHandle(handle: number): Promise<void> {
-    return this.call({ type: "closeDirHandle", handle }) as Promise<void>;
+    return this.call({ type: KernelRequestType.CLOSE_DIR_HANDLE, handle }) as Promise<void>;
   }
 
   openSocketScope(
@@ -866,26 +883,36 @@ export class VfsWorkerHostClient {
     dirHandle: number,
     caller: CallerContext,
   ): Promise<{ readonly scopeId: number; readonly rootIno: number }> {
-    return this.call({ type: "openSocketScope", pid, dirHandle, caller }) as Promise<{
+    return this.call({
+      type: KernelRequestType.OPEN_SOCKET_SCOPE,
+      pid,
+      dirHandle,
+      caller,
+    }) as Promise<{
       readonly scopeId: number;
       readonly rootIno: number;
     }>;
   }
 
   scopeBindSocket(scopeId: number, path: string): Promise<unknown> {
-    return this.call({ type: "scopeBindSocket", scopeId, path });
+    return this.call({ type: KernelRequestType.SCOPE_BIND_SOCKET, scopeId, path });
   }
 
   scopeConnectSocket(scopeId: number, path: string): Promise<unknown> {
-    return this.call({ type: "scopeConnectSocket", scopeId, path });
+    return this.call({ type: KernelRequestType.SCOPE_CONNECT_SOCKET, scopeId, path });
   }
 
   scopeUnbindSocket(scopeId: number, bindingId: number, unlink: boolean): Promise<number> {
-    return this.call({ type: "scopeUnbindSocket", scopeId, bindingId, unlink }) as Promise<number>;
+    return this.call({
+      type: KernelRequestType.SCOPE_UNBIND_SOCKET,
+      scopeId,
+      bindingId,
+      unlink,
+    }) as Promise<number>;
   }
 
   closeSocketScope(scopeId: number): Promise<void> {
-    return this.call({ type: "closeSocketScope", scopeId }) as Promise<void>;
+    return this.call({ type: KernelRequestType.CLOSE_SOCKET_SCOPE, scopeId }) as Promise<void>;
   }
 
   onLastFdClosed(listener: (drop: LastRefDrop) => void): () => void {
@@ -903,7 +930,10 @@ export class VfsWorkerHostClient {
   }
 
   getProcessContext(pid: number): Promise<ProcessContextRef> {
-    return this.call({ type: "getProcessContext", pid }) as Promise<ProcessContextRef>;
+    return this.call({
+      type: KernelRequestType.GET_PROCESS_CONTEXT,
+      pid,
+    }) as Promise<ProcessContextRef>;
   }
 
   installSocketFds(params: {
@@ -913,7 +943,7 @@ export class VfsWorkerHostClient {
     readonly endpoints: readonly SocketInstallSpec[];
   }): Promise<readonly InstalledSocketFd[]> {
     return this.call({
-      type: "installSocketFds",
+      type: KernelRequestType.INSTALL_SOCKET_FDS,
       contextKey: params.contextKey,
       contextIncarnation: params.contextIncarnation,
       ownerToken: params.ownerToken,
@@ -926,7 +956,10 @@ export class VfsWorkerHostClient {
     readonly contextIncarnation: bigint;
     readonly ownerToken: number;
   }): Promise<ReservedSocketSlot> {
-    return this.call({ type: "reserveSocketSlot", ...params }) as Promise<ReservedSocketSlot>;
+    return this.call({
+      type: KernelRequestType.RESERVE_SOCKET_SLOT,
+      ...params,
+    }) as Promise<ReservedSocketSlot>;
   }
 
   commitSocketSlot(params: {
@@ -938,7 +971,7 @@ export class VfsWorkerHostClient {
     readonly label?: string;
   }): Promise<InstalledSocketFd> {
     return this.call({
-      type: "commitSocketSlot",
+      type: KernelRequestType.COMMIT_SOCKET_SLOT,
       reservationId: params.reservationId,
       endpointId: params.endpointId,
       cloexec: params.cloexec,
@@ -949,11 +982,17 @@ export class VfsWorkerHostClient {
   }
 
   cancelSocketSlot(reservationId: number): Promise<void> {
-    return this.call({ type: "cancelSocketSlot", reservationId }) as Promise<void>;
+    return this.call({
+      type: KernelRequestType.CANCEL_SOCKET_SLOT,
+      reservationId,
+    }) as Promise<void>;
   }
 
   cancelWorkerSocketReservations(ownerToken: number): Promise<void> {
-    return this.call({ type: "cancelWorkerSocketReservations", ownerToken }) as Promise<void>;
+    return this.call({
+      type: KernelRequestType.CANCEL_WORKER_SOCKET_RESERVATIONS,
+      ownerToken,
+    }) as Promise<void>;
   }
 
   bindProcessSocketPath(params: {
@@ -962,17 +1001,17 @@ export class VfsWorkerHostClient {
     readonly path: string;
   }): Promise<PosixBoundSocketPath> {
     return this.call({
-      type: "bindProcessSocketPath",
+      type: KernelRequestType.BIND_PROCESS_SOCKET_PATH,
       ...params,
     }) as Promise<PosixBoundSocketPath>;
   }
 
   commitSocketPath(rollbackId: number): Promise<void> {
-    return this.call({ type: "commitSocketPath", rollbackId }) as Promise<void>;
+    return this.call({ type: KernelRequestType.COMMIT_SOCKET_PATH, rollbackId }) as Promise<void>;
   }
 
   rollbackSocketPath(rollbackId: number): Promise<void> {
-    return this.call({ type: "rollbackSocketPath", rollbackId }) as Promise<void>;
+    return this.call({ type: KernelRequestType.ROLLBACK_SOCKET_PATH, rollbackId }) as Promise<void>;
   }
 
   connectProcessSocketPath(params: {
@@ -980,19 +1019,22 @@ export class VfsWorkerHostClient {
     readonly contextIncarnation: bigint;
     readonly path: string;
   }): Promise<PosixSocketKey> {
-    return this.call({ type: "connectProcessSocketPath", ...params }) as Promise<PosixSocketKey>;
+    return this.call({
+      type: KernelRequestType.CONNECT_PROCESS_SOCKET_PATH,
+      ...params,
+    }) as Promise<PosixSocketKey>;
   }
 
   registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void> {
-    return this.call({ type: "registerPinTable", tableId, sab }) as Promise<void>;
+    return this.call({ type: KernelRequestType.REGISTER_PIN_TABLE, tableId, sab }) as Promise<void>;
   }
 
   unregisterPinTable(tableId: number): Promise<void> {
-    return this.call({ type: "unregisterPinTable", tableId }) as Promise<void>;
+    return this.call({ type: KernelRequestType.UNREGISTER_PIN_TABLE, tableId }) as Promise<void>;
   }
 
   sync(): Promise<readonly SyncResult[]> {
-    return this.callPaged<SyncResult[]>({ type: "sync" }, appendPage);
+    return this.callPaged<SyncResult[]>({ type: KernelRequestType.SYNC }, appendPage);
   }
 
   /**
@@ -1006,7 +1048,7 @@ export class VfsWorkerHostClient {
     for (const answer of this.releaseAnswers) answer.abort();
     this.releaseAnswers.clear();
     try {
-      return this.send({ type: "endParkedWaits" }) as Promise<void>;
+      return this.send({ type: KernelRequestType.END_PARKED_WAITS }) as Promise<void>;
     } catch {
       const lost = new VfsOwnerLostError(
         "VFS Kernel Worker could not be asked to end its parked waits, so the page stops it; " +
@@ -1019,12 +1061,12 @@ export class VfsWorkerHostClient {
 
   /** Kernel barrier: resolves once every admitted host and guest request has settled. */
   drain(): Promise<void> {
-    return this.call({ type: "drain" }) as Promise<void>;
+    return this.call({ type: KernelRequestType.DRAIN }) as Promise<void>;
   }
 
   async root(path: BytePath, options?: RootOptions): Promise<RootedFilesystem> {
     const value = (await this.call({
-      type: "rootOpen",
+      type: KernelRequestType.ROOT_OPEN,
       path,
       ...(options ? { options } : {}),
     })) as RemoteValue;
@@ -1032,7 +1074,11 @@ export class VfsWorkerHostClient {
   }
 
   reconcile(volume: VolumeId, operation: OperationId): Promise<ReconcileResult> {
-    return this.call({ type: "reconcile", volume, operation }) as Promise<ReconcileResult>;
+    return this.call({
+      type: KernelRequestType.RECONCILE,
+      volume,
+      operation,
+    }) as Promise<ReconcileResult>;
   }
 
   /** Page access to the current kernel owner's mount table. */
@@ -1041,17 +1087,17 @@ export class VfsWorkerHostClient {
       if (this.fatal) throw this.fatal;
       return this.mountTable;
     },
-    mount: (spec: MountSpec) => this.mountCall({ type: "mountAdd", spec }),
+    mount: (spec: MountSpec) => this.mountCall({ type: KernelRequestType.MOUNT_ADD, spec }),
     bind: (source, at, options) =>
       this.mountCall({
-        type: "mountBind",
+        type: KernelRequestType.MOUNT_BIND,
         source: this.handleOf(source),
         at,
         readOnly: options.readOnly,
       }),
     unmount: async (mountId, options) => {
       await this.mountCall({
-        type: "mountRemove",
+        type: KernelRequestType.MOUNT_REMOVE,
         mountId,
         ...(options?.detach !== undefined ? { detach: options.detach } : {}),
       });
@@ -1082,7 +1128,7 @@ export class VfsWorkerHostClient {
     };
     void this.call(
       {
-        type: "viewPort",
+        type: KernelRequestType.VIEW_PORT,
         port: kernel.port1,
         writable: grants.filesystem?.writable ?? false,
         terminals: Array.from(grants.terminals ?? [], (t) => ({ id: t.id })),
@@ -1106,7 +1152,7 @@ export class VfsWorkerHostClient {
    */
   async dispose(): Promise<void> {
     if (this.disposed) return;
-    const disposing = this.initSent ? this.call({ type: "dispose" }) : undefined;
+    const disposing = this.initSent ? this.call({ type: KernelRequestType.DISPOSE }) : undefined;
     this.disposed = true;
     try {
       await disposing;
@@ -1116,8 +1162,12 @@ export class VfsWorkerHostClient {
     }
   }
 
-  private mountCall(body: Exclude<MountMutation, { type: "mountRemove" }>): Promise<MountInfo>;
-  private mountCall(body: Extract<MountMutation, { type: "mountRemove" }>): Promise<void>;
+  private mountCall(
+    body: Exclude<MountMutation, { type: typeof KernelRequestType.MOUNT_REMOVE }>,
+  ): Promise<MountInfo>;
+  private mountCall(
+    body: Extract<MountMutation, { type: typeof KernelRequestType.MOUNT_REMOVE }>,
+  ): Promise<void>;
   private async mountCall(body: MountMutation): Promise<MountInfo | void> {
     const mounts = await this.callPaged<MountInfo[]>(body, appendPage).catch(
       async (error: unknown) => {
@@ -1127,7 +1177,7 @@ export class VfsWorkerHostClient {
         throw error instanceof MountTableChangedError ? error.original : error;
       },
     );
-    const value = body.type === "mountRemove" ? undefined : mounts.shift();
+    const value = body.type === KernelRequestType.MOUNT_REMOVE ? undefined : mounts.shift();
     this.publishMountTable(mounts);
     return value;
   }
@@ -1139,7 +1189,10 @@ export class VfsWorkerHostClient {
 
   private async refreshMountTable(): Promise<void> {
     try {
-      const mounts = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
+      const mounts = await this.callPaged<MountInfo[]>(
+        { type: KernelRequestType.MOUNT_LIST },
+        appendPage,
+      );
       this.publishMountTable(mounts);
     } catch {
       if (this.fatal || this.disposed) return;
@@ -1187,7 +1240,7 @@ export class VfsWorkerHostClient {
   }
 
   private remoteMethod(handle: number, name: string): (...args: unknown[]) => unknown {
-    if (name === "watch" || name === "readdir") {
+    if (name === RemoteMethod.WATCH || name === RemoteMethod.READDIR) {
       return (...args: unknown[]) => this.remoteIterable(handle, name, args);
     }
     if (name === "read") {
@@ -1208,9 +1261,11 @@ export class VfsWorkerHostClient {
   /** `readdir`/`watch` return synchronously; the kernel iterator opens on the first `next`. */
   private remoteIterable(handle: number, name: string, args: readonly unknown[]): object {
     const options = (args[args.length - 1] ?? {}) as { readonly signal?: AbortSignal };
-    const signal = name === "watch" ? options.signal : undefined;
+    const signal = name === RemoteMethod.WATCH ? options.signal : undefined;
     const sent =
-      name === "watch" ? [{ ...options, signal: undefined }].map(definedOptions) : Array.from(args);
+      name === RemoteMethod.WATCH
+        ? [{ ...options, signal: undefined }].map(definedOptions)
+        : Array.from(args);
     // A kernel that ended its watches answers a later watch with no iterator: it ends at once.
     let opened: Promise<number | undefined> | undefined;
     let closing: Promise<{ readonly done: true; readonly value: undefined }> | undefined;
@@ -1265,7 +1320,7 @@ export class VfsWorkerHostClient {
       return remote === undefined ? arg : { remoteHandle: remote };
     });
     const value = (await this.call({
-      type: "objectCall",
+      type: KernelRequestType.OBJECT_CALL,
       handle,
       method,
       args: wire,
@@ -1312,7 +1367,8 @@ export class VfsWorkerHostClient {
     onPart?: PendingRequest["onPart"],
     abandon?: PendingRequest["abandon"],
   ): Promise<unknown> {
-    if (this.fatal && !(this.fenced && body.type === "dispose")) return Promise.reject(this.fatal);
+    if (this.fatal && !(this.fenced && body.type === KernelRequestType.DISPOSE))
+      return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     // The init reaction was registered first. Send it before calls that arrive during the handshake.
     if (this.admission)

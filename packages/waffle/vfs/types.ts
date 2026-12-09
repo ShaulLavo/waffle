@@ -192,6 +192,15 @@ export interface WatchChange {
   readonly file: FileIdentity;
 }
 
+/** What happened to one watched entry. */
+export const WatchChangeKind = {
+  CREATE: "create",
+  REMOVE: "remove",
+  MODIFY: "modify",
+  METADATA: "metadata",
+  RENAME: "rename",
+} as const satisfies Record<string, WatchChange["kind"]>;
+
 export type WatchBatch =
   | {
       readonly kind: "changes";
@@ -401,6 +410,21 @@ export type PreparedMutation =
       readonly expectEntry?: EntryVersion;
       readonly expectTargetIno?: InodeId | null;
     };
+
+/** The `kind` of every `PreparedMutation` a filesystem driver applies. */
+export const MutationKind = {
+  CREATE: "create",
+  SYMLINK: "symlink",
+  LINK: "link",
+  UNLINK: "unlink",
+  RMDIR: "rmdir",
+  RENAME: "rename",
+  WRITE: "write",
+  TRUNCATE: "truncate",
+  CHMOD: "chmod",
+  SET_TIMES: "setTimes",
+  REPLACE_SYMLINK: "replaceSymlink",
+} as const satisfies Record<string, PreparedMutation["kind"]>;
 
 export interface AppliedMutation {
   readonly mutationSeq: bigint;

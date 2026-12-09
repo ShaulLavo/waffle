@@ -8,6 +8,8 @@ import type { VfsOpenFile, VfsRevisionReader } from "../ofd.js";
 import { readBoundedBytes, validateReadFileMaxBytes, type VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import {
+  WatchChangeKind,
+  MutationKind,
   BLOCK_SIZE,
   ROOT_CALLER,
   type BytePath,
@@ -695,7 +697,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           const version = committed.entryVersion;
           if (!committed.replayed) {
             await ctx.emitMutation(
-              "create",
+              WatchChangeKind.CREATE,
               "file",
               committed.targetIno,
               version.file,
@@ -730,7 +732,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         stageState.chunks.length = 0;
         const version = wrapEntryVersion(published.entryVersion, ctx.linkChainTag);
         await ctx.emitMutation(
-          "create",
+          WatchChangeKind.CREATE,
           "file",
           published.inode.ino,
           version.file,
@@ -820,7 +822,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           const version = updated.entryVersion;
           if (!updated.replayed) {
             await ctx.emitMutation(
-              "modify",
+              WatchChangeKind.MODIFY,
               "file",
               updated.targetIno,
               version.file,
@@ -857,7 +859,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         stageState.chunks.length = 0;
         const version = wrapEntryVersion(updated.entryVersion, ctx.linkChainTag);
         await ctx.emitMutation(
-          "modify",
+          WatchChangeKind.MODIFY,
           "file",
           updated.inode.ino,
           version.file,
@@ -926,7 +928,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           const version = updated.entryVersion;
           if (!updated.replayed) {
             await ctx.emitMutation(
-              "create",
+              WatchChangeKind.CREATE,
               "symlink",
               updated.targetIno,
               version.file,
@@ -948,7 +950,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           );
         }
         const applied = await ctx.driver.apply(ROOT_CALLER, {
-          kind: "replaceSymlink",
+          kind: MutationKind.REPLACE_SYMLINK,
           parent: ctx.parent.ino,
           name: ctx.leaf,
           target: targetBytes,
@@ -968,7 +970,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           ctx.linkChainTag,
         );
         await ctx.emitMutation(
-          "create",
+          WatchChangeKind.CREATE,
           "symlink",
           inode.ino,
           version.file,
@@ -1064,7 +1066,7 @@ export class PublicRootedHandle implements RootedFilesystem {
       });
       sealed.state = "consumed";
       await ctx.emitMutation(
-        "create",
+        WatchChangeKind.CREATE,
         "directory",
         pub.targetIno,
         pub.entryVersion.file,
@@ -1095,7 +1097,7 @@ export class PublicRootedHandle implements RootedFilesystem {
     sealed.state = "consumed";
     const version = wrapEntryVersion(pub.entryVersion, ctx.linkChainTag);
     await ctx.emitMutation(
-      "create",
+      WatchChangeKind.CREATE,
       "directory",
       pub.inode.ino,
       version.file,
@@ -1154,7 +1156,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         });
         durableCommit = retired.receipt;
         await ctx.emitMutation(
-          "remove",
+          WatchChangeKind.REMOVE,
           "directory",
           retired.targetIno,
           options.ifVersion.file,

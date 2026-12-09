@@ -12,6 +12,7 @@ import {
   type CowPage,
 } from "./tmpfs-budget.js";
 import {
+  MutationKind,
   BLOCK_SIZE,
   MAX_FILE_SIZE,
   type AppliedMutation,
@@ -298,27 +299,27 @@ export class TmpfsDriver implements FilesystemDriver {
   async apply(_context: CallerContext, tx: PreparedMutation): Promise<AppliedMutation> {
     if (this.released) throw new VfsErrnoError(Errno.EIO, "Filesystem released");
     switch (tx.kind) {
-      case "create":
+      case MutationKind.CREATE:
         return this.applyCreate(tx);
-      case "symlink":
+      case MutationKind.SYMLINK:
         return this.applySymlink(tx);
-      case "link":
+      case MutationKind.LINK:
         return this.applyLink(tx);
-      case "unlink":
+      case MutationKind.UNLINK:
         return this.applyUnlink(tx);
-      case "rmdir":
+      case MutationKind.RMDIR:
         return this.applyRmdir(tx);
-      case "rename":
+      case MutationKind.RENAME:
         return this.applyRename(tx);
-      case "write":
+      case MutationKind.WRITE:
         return this.applyWrite(tx);
-      case "truncate":
+      case MutationKind.TRUNCATE:
         return this.applyTruncate(tx);
-      case "chmod":
+      case MutationKind.CHMOD:
         return this.applyChmod(tx);
-      case "setTimes":
+      case MutationKind.SET_TIMES:
         return this.applySetTimes(tx);
-      case "replaceSymlink":
+      case MutationKind.REPLACE_SYMLINK:
         return this.applyReplaceSymlink(tx);
     }
   }
@@ -874,7 +875,9 @@ export class TmpfsDriver implements FilesystemDriver {
     }
   }
 
-  private applyCreate(tx: Extract<PreparedMutation, { kind: "create" }>): AppliedMutation {
+  private applyCreate(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.CREATE }>,
+  ): AppliedMutation {
     validateEntryName(tx.name);
     const parent = this.requireDirectory(tx.parent);
     this.assertLinkedDirectory(parent);
@@ -906,7 +909,9 @@ export class TmpfsDriver implements FilesystemDriver {
     };
   }
 
-  private applySymlink(tx: Extract<PreparedMutation, { kind: "symlink" }>): AppliedMutation {
+  private applySymlink(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.SYMLINK }>,
+  ): AppliedMutation {
     validateEntryName(tx.name);
     const parent = this.requireDirectory(tx.parent);
     this.assertLinkedDirectory(parent);
@@ -934,7 +939,7 @@ export class TmpfsDriver implements FilesystemDriver {
   }
 
   private applyReplaceSymlink(
-    tx: Extract<PreparedMutation, { kind: "replaceSymlink" }>,
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.REPLACE_SYMLINK }>,
   ): AppliedMutation {
     validateEntryName(tx.name);
     const parent = this.requireDirectory(tx.parent);
@@ -973,7 +978,9 @@ export class TmpfsDriver implements FilesystemDriver {
     };
   }
 
-  private applyLink(tx: Extract<PreparedMutation, { kind: "link" }>): AppliedMutation {
+  private applyLink(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.LINK }>,
+  ): AppliedMutation {
     validateEntryName(tx.name);
     const parent = this.requireDirectory(tx.parent);
     this.assertLinkedDirectory(parent);
@@ -1022,7 +1029,9 @@ export class TmpfsDriver implements FilesystemDriver {
     return { mutationSeq: this.mutationSeq, inode: this.toRecord(target), removed: true };
   }
 
-  private applyUnlink(tx: Extract<PreparedMutation, { kind: "unlink" }>): AppliedMutation {
+  private applyUnlink(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.UNLINK }>,
+  ): AppliedMutation {
     return this.removeDirectoryEntry(
       tx.parent,
       tx.name,
@@ -1042,7 +1051,9 @@ export class TmpfsDriver implements FilesystemDriver {
     );
   }
 
-  private applyRmdir(tx: Extract<PreparedMutation, { kind: "rmdir" }>): AppliedMutation {
+  private applyRmdir(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.RMDIR }>,
+  ): AppliedMutation {
     return this.removeDirectoryEntry(
       tx.parent,
       tx.name,
@@ -1060,7 +1071,9 @@ export class TmpfsDriver implements FilesystemDriver {
     );
   }
 
-  private applyRename(tx: Extract<PreparedMutation, { kind: "rename" }>): AppliedMutation {
+  private applyRename(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.RENAME }>,
+  ): AppliedMutation {
     validateEntryName(tx.fromName);
     validateEntryName(tx.toName);
     const fromParent = this.requireDirectory(tx.fromParent);
@@ -1273,7 +1286,9 @@ export class TmpfsDriver implements FilesystemDriver {
     node.metadataSeq++;
   }
 
-  private applyWrite(tx: Extract<PreparedMutation, { kind: "write" }>): AppliedMutation {
+  private applyWrite(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.WRITE }>,
+  ): AppliedMutation {
     const node = this.requireInode(tx.inode);
     if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
     assertUnsealedForContent(this.toRecord(node));
@@ -1314,7 +1329,9 @@ export class TmpfsDriver implements FilesystemDriver {
     };
   }
 
-  private applyTruncate(tx: Extract<PreparedMutation, { kind: "truncate" }>): AppliedMutation {
+  private applyTruncate(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.TRUNCATE }>,
+  ): AppliedMutation {
     const node = this.requireInode(tx.inode);
     if (node.kind !== "file") throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
     assertUnsealedForContent(this.toRecord(node));
@@ -1331,7 +1348,9 @@ export class TmpfsDriver implements FilesystemDriver {
     return { mutationSeq: this.mutationSeq, inode: this.toRecord(node) };
   }
 
-  private applyChmod(tx: Extract<PreparedMutation, { kind: "chmod" }>): AppliedMutation {
+  private applyChmod(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.CHMOD }>,
+  ): AppliedMutation {
     const node = this.requireInode(tx.inode);
     assertUnsealedForContent(this.toRecord(node));
     if (tx.expectMetadata && this.formatMetadataVersion(node.metadataSeq) !== tx.expectMetadata) {
@@ -1347,7 +1366,9 @@ export class TmpfsDriver implements FilesystemDriver {
     return { mutationSeq: this.mutationSeq, inode: this.toRecord(node) };
   }
 
-  private applySetTimes(tx: Extract<PreparedMutation, { kind: "setTimes" }>): AppliedMutation {
+  private applySetTimes(
+    tx: Extract<PreparedMutation, { kind: typeof MutationKind.SET_TIMES }>,
+  ): AppliedMutation {
     const node = this.requireInode(tx.inode);
     assertUnsealedForContent(this.toRecord(node));
     if (tx.atimeNs !== undefined) node.atimeNs = tx.atimeNs;
