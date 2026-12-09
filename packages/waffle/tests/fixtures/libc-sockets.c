@@ -649,6 +649,9 @@ static unsigned char signal_until_reply(pid_t pid, int reply_fd) {
     if (poll(&pfd, 1, 5000) == 1)
       return sent;
   }
+  /* Stop the wedged child first: it holds the output streams open, so the test would
+   * otherwise wait for its own timeout instead of seeing this failure. */
+  kill(pid, SIGKILL);
   CHECK(0 && "child never answered the signal");
   return 0;
 }
