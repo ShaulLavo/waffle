@@ -86,4 +86,24 @@ describe("ProcessEgress", () => {
     expect(egress.ofImage(10)).toBeUndefined();
     expect(egress.of(3)).toBe(parent);
   });
+
+  test("a settled image leaves no entry; a child admitted before keeps its record", () => {
+    const table = fakeTable();
+    const egress = new ProcessEgress(table);
+    const first = launch(egress, 2, { connect: connector() });
+    egress.acceptImage(10, 2);
+    egress.hold(3, egress.ofImage(10));
+    for (let imageKey = 11; imageKey < 20; imageKey++) {
+      launch(egress, 2, undefined);
+      egress.acceptImage(imageKey, 2);
+      egress.releaseImage(imageKey - 1);
+      expect(egress.imageCount).toBe(1);
+    }
+    expect(egress.ofImage(10)).toBeUndefined();
+    expect(egress.of(3)).toBe(first);
+    egress.releaseImage(19);
+    expect(egress.imageCount).toBe(0);
+    table.remove(2);
+    expect(egress.of(3)).toBe(first);
+  });
 });

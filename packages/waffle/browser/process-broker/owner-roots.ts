@@ -63,6 +63,8 @@ export interface OwnerRootsHost {
   sourceEgress(sourceImage: number): NetworkEgress | undefined;
   /** A registered child takes the record its spawn captured. */
   holdEgress(pid: number, record: NetworkEgress | undefined): void;
+  /** The owner settled the image `imageKey`; its spawn-source record goes. */
+  releaseEgress(imageKey: number): void;
   executableName(parentPid: number, executable: string): string;
   /** The page's canonical pipe attach point, under the root `rootPid`. */
   attachPipe(handle: PipeEndpointHandle, rootPid: number): { readonly closed: boolean };
@@ -265,7 +267,10 @@ export class OwnerRoots {
       settlePorts: (key) => broker.settlePorts(key),
       onRefused: (key, id) => broker.forkPrecommit?.evictOnRequest(key, id),
       onForkDisposed: (key, pid) => broker.forkPrecommit?.evictReservation(key, pid),
-      onImageSettled: (key) => broker.forkPrecommit?.evictImage(key),
+      onImageSettled: (key) => {
+        broker.forkPrecommit?.evictImage(key);
+        broker.releaseEgress(key);
+      },
       report: (error) => broker.report(error),
       fault: (error) => this.enterFault(error),
     });

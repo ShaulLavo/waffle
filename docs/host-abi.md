@@ -2305,7 +2305,8 @@ record once and never sends it to a Worker. A launch without one keeps the proce
 `exec`. A spawned or `fork()`ed child takes the record of the image that issued it, whether or not
 that image has a socket lane. The page captures it when it receives the spawn, so a parent that
 later execs with another record or is reaped before the child launches does not change it. A spawn
-from an image the page did not launch, such as a host command, gives the child no record. A
+from an image the page did not launch, such as a host command, gives the child no record. The page
+drops an image's record once the owner settles that image after `exec` or exit. A
 `fork()` child in child mode connects with its parent's record. The record does not decide whether
 a process gets a lane.
 

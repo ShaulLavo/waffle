@@ -216,6 +216,7 @@ export class BrowserProcessBroker {
       registered: (pid) => this.transport.hasBinding(pid),
       sourceEgress: (sourceImage) => this.images.egress.ofImage(sourceImage),
       holdEgress: (pid, record) => this.images.egress.hold(pid, record),
+      releaseEgress: (imageKey) => this.images.egress.releaseImage(imageKey),
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
       attachPipe: (handle, rootPid) => this.pipes.attach(handle, rootPid),
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),

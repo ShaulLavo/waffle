@@ -20,9 +20,12 @@ function snapshotEgress(egress: NetworkEgress): NetworkEgress {
 export class ProcessEgress {
   /** The record each process runs with. Undefined value: it runs without egress. */
   readonly #processes = new Map<number, NetworkEgress | undefined>();
-  /** Each accepted owner image's record, kept until its process row goes. */
-  readonly #images = new Map<number, NetworkEgress | undefined>();
-  readonly #imageKeys = new Map<number, number[]>();
+  /** Each live owner image's record, until the image settles or its process row goes. */
+  readonly #images = new Map<
+    number,
+    { readonly pid: number; readonly record: NetworkEgress | undefined }
+  >();
+  readonly #imageKeys = new Map<number, Set<number>>();
 
   constructor(table: Pick<ProcessTable, "onRemove">) {
     table.onRemove((row) => this.forget(row.pid));
@@ -43,15 +46,33 @@ export class ProcessEgress {
 
   /** Name the accepted image `imageKey` of `pid` as a spawn source with the process's record. */
   acceptImage(imageKey: number, pid: number): void {
-    this.#images.set(imageKey, this.#processes.get(pid));
+    this.#images.set(imageKey, { pid, record: this.#processes.get(pid) });
     const keys = this.#imageKeys.get(pid);
-    if (keys) keys.push(imageKey);
-    else this.#imageKeys.set(pid, [imageKey]);
+    if (keys) keys.add(imageKey);
+    else this.#imageKeys.set(pid, new Set([imageKey]));
   }
 
-  /** Spawn admission: the source image's record, or none when the page did not accept it. */
+  /** Spawn admission: the source image's record, or none when the page has no such live image. */
   ofImage(imageKey: number): NetworkEgress | undefined {
-    return this.#images.get(imageKey);
+    return this.#images.get(imageKey)?.record;
+  }
+
+  /**
+   * The owner settled `imageKey` after exec or exit. Its spawns already arrived on the same
+   * channel and captured their records, so later admissions cannot name it.
+   */
+  releaseImage(imageKey: number): void {
+    const image = this.#images.get(imageKey);
+    if (!image) return;
+    this.#images.delete(imageKey);
+    const keys = this.#imageKeys.get(image.pid);
+    keys?.delete(imageKey);
+    if (keys?.size === 0) this.#imageKeys.delete(image.pid);
+  }
+
+  /** Live image entries, for leak checks. */
+  get imageCount(): number {
+    return this.#images.size;
   }
 
   of(pid: number): NetworkEgress | undefined {
@@ -60,8 +81,7 @@ export class ProcessEgress {
 
   private forget(pid: number): void {
     this.#processes.delete(pid);
-    const keys = this.#imageKeys.get(pid) ?? [];
-    for (let i = 0; i < keys.length; i++) this.#images.delete(keys[i]!);
+    for (const imageKey of this.#imageKeys.get(pid) ?? []) this.#images.delete(imageKey);
     this.#imageKeys.delete(pid);
   }
 }

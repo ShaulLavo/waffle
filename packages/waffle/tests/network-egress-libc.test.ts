@@ -6,6 +6,8 @@ import type {
   NetOutboundTarget,
   NetworkEgress,
 } from "../browser/net/outbound.js";
+import { BrowserProcessBroker } from "../browser/process-broker.js";
+import type { ProcessEgress } from "../browser/process-broker/network-egress.js";
 import type { ProcessHandle } from "../proc/types.js";
 import { createRuntime, type ProcessService, type RuntimeProcessContext } from "../runtime.js";
 
@@ -55,7 +57,7 @@ interface Launcher {
   readonly fixture: string;
   readonly egress?: NetworkEgress;
   /** The launch waits for this, so a test can change the parent first. */
-  readonly gate?: Promise<void>;
+  readonly before?: () => Promise<void>;
   /** A second launch of the same process with this record, which the page must refuse. */
   readonly duplicate?: NetworkEgress;
 }
@@ -75,7 +77,7 @@ async function launch(
   context: RuntimeProcessContext,
   service: ProcessService,
 ): Promise<ProcessHandle> {
-  await launcher.gate;
+  await launcher.before?.();
   const request = launchRequest(context);
   const handle = await service.launchWorker(context, {
     worker,
@@ -104,6 +106,11 @@ async function withRuntime(
   run: (runtime: ReturnType<typeof createRuntime>) => Promise<void>,
 ): Promise<void> {
   const runtime = createRuntime({
+    processHost: (options) => {
+      const created = new BrowserProcessBroker(options);
+      pageBroker = created as unknown as EgressBroker;
+      return created;
+    },
     workers: {
       fs: new URL("../browser/fs-worker.ts", import.meta.url),
       notification: new URL("../browser/notification-worker.ts", import.meta.url),
@@ -149,6 +156,23 @@ async function runOk(
   expect(decoder.decode(stderr.bytes)).toBe("");
   expect(exit).toMatchObject({ kind: "exited", code: 0 });
   return decoder.decode(stdout.bytes);
+}
+
+/** The page-side record owner the broker keeps private. */
+interface EgressBroker {
+  readonly images: { readonly egress: ProcessEgress };
+}
+
+/** The broker of the runtime `withRuntime` is running. */
+let pageBroker: EgressBroker | undefined;
+
+/** Resolves once the page holds at most `count` spawn-source image records. */
+async function imagesSettleTo(count: number): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  while (pageBroker!.images.egress.imageCount > count) {
+    if (Date.now() > deadline) throw new Error(`image records did not settle to ${count}`);
+    await Bun.sleep(5);
+  }
 }
 
 /** A stdout watcher that opens `gate` once the output contains `text`. */
@@ -240,7 +264,7 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
     const delayed = Promise.withResolvers<void>();
     const launchers = [
       plain,
-      { path: DELAYED, fixture: "libc-egress.wasm", gate: delayed.promise },
+      { path: DELAYED, fixture: "libc-egress.wasm", before: () => delayed.promise },
       {
         path: "/bin/egress-a",
         fixture: "libc-egress.wasm",
@@ -262,7 +286,15 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
     const callsB: NetOutboundTarget[] = [];
     const delayed = Promise.withResolvers<void>();
     const launchers = [
-      { path: DELAYED, fixture: "libc-egress.wasm", gate: delayed.promise },
+      {
+        path: DELAYED,
+        fixture: "libc-egress.wasm",
+        // Launch only after the parent's exec'd image has settled and lost its record.
+        before: async () => {
+          await delayed.promise;
+          await imagesSettleTo(1);
+        },
+      },
       {
         path: "/bin/egress-a",
         fixture: "libc-egress.wasm",
@@ -280,6 +312,23 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
       expect(out).toBe("connect: B\nconnect: A\n");
     });
     expect([callsA.length, callsB.length]).toEqual([1, 1]);
+  }, 60_000);
+
+  test("repeated execs keep one image record per live process", async () => {
+    const calls: NetOutboundTarget[] = [];
+    const launchers = [
+      // The probe's launch waits until every exec'd image of its parent has settled.
+      { path: DELAYED, fixture: "libc-egress.wasm", before: () => imagesSettleTo(1) },
+      plain,
+      { path: "/bin/egress-a", fixture: "libc-egress.wasm", egress: taggedEgress("A", calls) },
+    ];
+    await withRuntime(launchers, async (runtime) => {
+      const execs = ["exec", EGRESS, "exec", EGRESS, "exec", EGRESS, "exec", EGRESS];
+      const args = execs.concat(["reap", DELAYED, "connect"]);
+      const out = await runOk(runtime, "/bin/egress-a", args);
+      expect(out).toBe("connect: A\nreaped\n");
+    });
+    expect(calls).toHaveLength(1);
   }, 60_000);
 
   test("a refused second launch leaves the process's record unchanged", async () => {
