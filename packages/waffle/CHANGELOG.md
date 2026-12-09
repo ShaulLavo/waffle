@@ -1,5 +1,14 @@
 # @waffle-os/runtime
 
+## 0.0.176
+
+### Patch Changes
+
+- 82727bf: `waffleHostInterface` is now 6. Guests check executable access with the synchronous `runtime_proc.exec_access(path_ptr, path_len, cwd_ptr, cwd_len) -> i32` import, which replaces `access_start`, `access_take`, `access_cancel` and poll kind 5. Program families and guests built for an earlier interface must be rebuilt for this runtime.
+- 7f7477f: A startup that `workspaceOwnership.signal` abandons now always fails `filesystem.ready()` with the signal's reason. A memory filesystem's `ready()` could resolve instead, because its kernel answered before the abandoned startup settled.
+- 056c706: Disposing a runtime no longer waits forever on a filesystem kernel that stops answering. Disposal first ends the kernel's workspace lock waits, a startup's included, its file lock waits, its watch reads and an undecided takeover consent, then any guest still waiting on a pipe, terminal or socket; from then on a kernel that answers nothing for `filesystem.shutdownTimeoutMs` (default 10,000 ms) while a request waits on it, including requests already in flight, is stopped, and so is one that cannot be sent that first request. Waits on guest code never count. The page is freed once the kernel Worker stopped, and `dispose()` rejects with a `VfsOwnerLostError` saying writes the kernel had not synced may be lost. A kernel that cannot be stopped is reported with that loss, and the page stays reserved. The same deadline retries the stop of a runtime construction that failed after its filesystem started. `shutdownTimeoutMs` and `releaseTimeoutMs` now reject `null` and delays above 2,147,483,647 ms with `EINVAL`.
+- f6d95b6: Spawning is fast again in Safari and other WebKit browsers. A guest now writes its spawn request into its own shared request area and rings the process owner's doorbell, instead of sending a message. On iPhone 17 Pro simulator Safari, a spawn without inherited descriptors takes about 0.8 ms, against 0.7 ms before the process-owner Worker. On Linux x86-64 WebKit, the message-based request had added about 2.4 ms to each spawn.
+
 ## 0.0.175
 
 ### Patch Changes
