@@ -709,7 +709,7 @@ export class ProcessOwnerHost {
     const identity = this.imageIdentities.get(key);
     if (!identity) return;
     this.imageIdentities.delete(key);
-    this.postQuietly({ type: "image-stopped", ...identity });
+    this.postQuietly({ type: "image-stopped", ...identity, key });
   }
 
   /** Notify the owner that an unlaunched or rolled-back `(pid, generation)` will never run. */

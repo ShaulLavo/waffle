@@ -556,6 +556,24 @@ export function createManagedSignalBackend(
 }
 
 /**
+ * `runtime_proc.signal(SIGABRT, ABORT)`: the process ends by `SIGABRT` through its arbiter, as
+ * `abort()` must, whatever handler, mask or disposition is installed. Returns only on refusal.
+ */
+function abortProcess(backend: SignalHandlerBackend, signal: number): number {
+  if (signal !== Signal.SIGABRT) return -ProcessErrno.INVAL;
+  let result: number;
+  try {
+    result = backend.defaultSignal(Signal.SIGABRT);
+  } catch (error) {
+    if (isInstance(error, ProcessError)) return -error.errno;
+    throw error;
+  }
+  // The published outcome unwinds the guest here; it never resumes after `abort()`.
+  backend.checkActive();
+  return result;
+}
+
+/**
  * Canonical `runtime_proc` signal import factory shared by standalone Workers (`standalone-proc-imports.ts`)
  * and `ProcessABI` (`proc/abi.ts`).
  */
@@ -619,6 +637,7 @@ export function createSignalHandlers(
       if (sig === 0) return handleSignalZero(backend, rawMode);
       backend.assertNotLanding();
       backend.checkActive();
+      if (rawMode === RuntimeSignalMode.ABORT) return abortProcess(backend, sig);
       const result = backend.signal(sig, rawMode);
       backend.checkActive();
       return result;

@@ -75,6 +75,7 @@ import {
   type SpawnStartReceiptStore,
 } from "./sigchld.js";
 import type { OwnerTimerStore } from "./timers.js";
+import type { OwnerThreads } from "./threads.js";
 import { checkedRequest } from "./spawn-validate.js";
 export { checkedRequest };
 
@@ -108,6 +109,8 @@ export interface OwnerRoot {
   readonly spawnStartReceipts: SpawnStartReceiptStore;
   /** Owner-serialized `ITIMER_REAL` and POSIX `timer_create` state for this root. */
   readonly timers?: OwnerTimerStore;
+  /** Thread membership, start permits and the main image of each process (`threads.ts`). */
+  readonly threads?: OwnerThreads;
 }
 
 /** Active Phase 1 fork child context bound to an image while child mode executes (I7). */

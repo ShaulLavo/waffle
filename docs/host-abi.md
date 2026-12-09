@@ -1036,6 +1036,14 @@ resets, while host-side child-stop suppression and `SA_NOCLDWAIT` auto-reap enfo
 fork landing is pending and returns `+1` in that state (still unwinding immediately on physical
 kill).
 
+`runtime_proc.signal(SIGABRT, 9)` (`ABORT`, libc `RP_SIGNAL_ABORT`) terminates the whole process
+by `SIGABRT` without reading the signal's handler, disposition or mask: an installed handler, an
+ignored disposition or a blocked `SIGABRT` does not stop it. It claims the process exit before
+any descriptor, lock or watch is released, so a concurrent `exec` or thread start in the same
+process loses, and it does not return. Any other signal with mode `9` returns `-28` (`EINVAL`).
+libc's `abort()` calls it after its own handler pass, matching POSIX: a handler that returns
+does not keep the process alive.
+
 `runtime_proc.claim_signal(info_ptr: u32) -> i32` rejects typed-thread members with `-52`
 (`ENOSYS`), validates a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,
 `val_lo`, `val_hi`, `overrun`) before consuming any signal, checks job-stop and fatal outcomes,

@@ -805,6 +805,8 @@ export interface SignalTransport {
   readonly jobStopAck?: ControlCells;
   /** Optional 1-word tear-free `PROCESS_SIGCHLD_INFO` view (directory-backed processes). */
   readonly sigchldInfo?: BigInt64Array;
+  /** The row's process arbiter (`proc/arbiter.ts`); directory-backed processes only. */
+  readonly arbiter?: ControlCells;
 }
 
 /** Advance and wake a per-lane Int32 park word (no-op if undefined). */

@@ -29,6 +29,8 @@ export const RuntimeSignalMode = freeze({
   CRITICAL_ENTER: 6,
   CRITICAL_EXIT: 7,
   CRITICAL_EXIT_DISPATCH: 8,
+  /** Terminates the whole process by `SIGABRT`; reads no handler, mask or disposition. */
+  ABORT: 9,
 } as const);
 
 /** `SIGCHLD` flag bits accepted in bits 8..9 of `runtime_proc.signal(SIGCHLD, mode)`. */

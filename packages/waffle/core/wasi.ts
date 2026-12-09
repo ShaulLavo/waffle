@@ -1309,6 +1309,7 @@ export class Wasi {
         pollOneoff(this.state, inPtr >>> 0, outPtr >>> 0, nsubs >>> 0, neventsPtr >>> 0),
 
       proc_exit: (code: number) => {
+        this.opts.exiting?.();
         this.dropWatches();
         this.releasePosixLocks();
         this.descriptors.dispose();

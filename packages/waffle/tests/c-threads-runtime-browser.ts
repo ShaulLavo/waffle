@@ -5,7 +5,7 @@ import { defineProgramPackage, installPrograms } from "../programs/index.js";
 import { adoptPipeRuntimeRoot, createThreadRuntime } from "./threads-runtime-host.js";
 import type { SharedMemorySnapshot } from "../memory/reservations.js";
 import { PipeController } from "../proc/pipes.js";
-import { WAIT_REGISTRATION_WORDS } from "../interrupt/wait.js";
+import { WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.js";
 import { THREAD_LANE_BYTES } from "../thread/lane.js";
 import { THREAD_TERMINAL_SIGNAL_BYTES } from "../thread/protocol.js";
 import { announcePipe } from "./owner-page-helpers.js";

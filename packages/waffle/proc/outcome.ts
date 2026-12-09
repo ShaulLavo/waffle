@@ -22,6 +22,7 @@ import {
   reviveTaggedCells,
   type TaggedCellsTransfer,
 } from "./control.ts";
+import { claimArbiterExiting } from "./directory/arbiter.ts";
 import { START_DIAGNOSTIC_WORDS, diagnosticBytes, diagnosticText } from "./start-diagnostic.ts";
 import {
   atomicsCompareExchange,
@@ -51,6 +52,7 @@ export interface OutcomeCellTransfer extends BootstrapClaimed {
   running: bigint;
   validity: CellValidity;
   diagnostic?: TaggedCellsTransfer;
+  arbiter?: TaggedCellsTransfer;
 }
 export interface OutcomeWordTransfer extends BootstrapClaimed {
   type: "outcome-word";
@@ -78,12 +80,21 @@ export class OutcomeCell {
   readonly pid: number;
   readonly validity: CellValidity;
   readonly diagnostic?: TaggedCells;
+  /** The row's process arbiter: a terminal claim moves it to `EXITING` before its own CAS. */
+  readonly arbiter?: TaggedCells;
   private readonly identity: BigInt64Array;
-  constructor(cells: BigInt64Array, pid: number, validity: CellValidity, diagnostic?: TaggedCells) {
+  constructor(
+    cells: BigInt64Array,
+    pid: number,
+    validity: CellValidity,
+    diagnostic?: TaggedCells,
+    arbiter?: TaggedCells,
+  ) {
     this.cells = cells;
     this.pid = pid;
     this.validity = validity;
     this.diagnostic = diagnostic;
+    this.arbiter = arbiter;
     this.running = BigIntConstructor(pid) << 3n;
     this.identity = new BigInt64ArrayConstructor(validity.buffer, validity.byteOffset, 1);
   }
@@ -190,6 +201,7 @@ export function serializeOutcome(source: OutcomeWord): OutcomeCellTransfer | Out
       running: source.running,
       validity: source.validity,
       diagnostic: source.diagnostic ? serializeTaggedCells(source.diagnostic) : undefined,
+      arbiter: source.arbiter ? serializeTaggedCells(source.arbiter) : undefined,
     };
   outcomeWord(source);
   const word = source;
@@ -216,6 +228,7 @@ export function reviveOutcome(source: OutcomeTransfer): OutcomeWord {
       source.pid,
       source.validity,
       source.diagnostic ? reviveTaggedCells(source.diagnostic) : undefined,
+      source.arbiter ? reviveTaggedCells(source.arbiter) : undefined,
     );
   }
   throw new TypeError("invalid outcome transfer");
@@ -312,6 +325,8 @@ export function claimOutcome(
     if (result.kind === "start-failed" && previous & STARTED)
       throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
     const encoded = value | (previous & STARTED);
+    // Exit, trap and fatal signal all end here: the arbiter turns EXITING before the outcome.
+    if (isInstance(word, OutcomeCell) && word.arbiter) claimArbiterExiting(word.arbiter);
     const observed = atomicsCompareExchange(cells(word), 0, previous, encoded);
     if (isInstance(word, OutcomeCell)) word.check();
     if (observed !== previous) continue;

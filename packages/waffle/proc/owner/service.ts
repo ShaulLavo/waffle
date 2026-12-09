@@ -4,7 +4,7 @@ import {
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js";
 import type { CallerContext } from "../../vfs/types.js";
-import { controlLoad } from "../control.js";
+import { controlLoad, type ControlCells } from "../control.js";
 import { directoryState, wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
 import { readOutcome } from "../outcome.js";
@@ -100,6 +100,7 @@ import {
   serveChildConfirmed,
 } from "./sigchld.js";
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js";
+import { OwnerThreads, refuseStartPermit } from "./threads.js";
 
 /** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
 const OWNER_RECHECK_MS = 250;
@@ -202,6 +203,8 @@ export type OwnerControlMessage =
       readonly logicalPid: number;
       readonly pid: number;
       readonly generation: number;
+      /** The stopped image; absent when the member never launched one. */
+      readonly key?: number;
     }
   | {
       readonly type: "tty-retain-transfer";
@@ -489,6 +492,12 @@ export class ProcessOwnerService {
           ttyTable,
           ttys,
           jobControl: createLogicalStopStore((imageKey) => this.resolveLiveImageRow(imageKey)),
+          threads: new OwnerThreads({
+            jobStopped: (logicalPid) => {
+              const owner = this.roots.get(message.key);
+              return owner ? isLogicalProcessStopped(owner, logicalPid) : false;
+            },
+          }),
           vfsAllocator: message.vfsAllocator,
           imageParks: new Map(),
           spawnStartReceipts: createSpawnStartReceiptStore(),
@@ -536,6 +545,8 @@ export class ProcessOwnerService {
       case "image-stopped": {
         const root = this.roots.get(message.root);
         if (!root) return;
+        if (message.key === undefined) root.threads?.epochStopped(message.pid, message.generation);
+        else root.threads?.imageStopped(message.key);
         removeLogicalMember(root, message.logicalPid, message.pid, message.generation);
         this.reconcileRootLifecycles(root);
         return;
@@ -627,6 +638,7 @@ export class ProcessOwnerService {
   private register(message: Extract<OwnerControlMessage, { type: "image" }>): void {
     const root = this.roots.get(message.root);
     if (!root || !this.doorbell) {
+      refuseStartPermit(message.parkLane);
       message.kickPort?.close();
       return;
     }
@@ -653,13 +665,16 @@ export class ProcessOwnerService {
     };
     if (park) addImagePark(root, message.pid, park);
     if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
+      refuseStartPermit(message.parkLane);
       message.kickPort?.close();
       return;
     }
     this.images.set(message.key, image);
     this.received.set(message.key, 0);
+    let ack: ControlCells | undefined;
     try {
       const row = directoryState(image.handle);
+      ack = row.signals.jobStopAck;
       if (row.parentPid !== 0) {
         addLogicalMember(
           root,
@@ -673,6 +688,14 @@ export class ProcessOwnerService {
     } catch {
       /* Row already collected before registration arrived. */
     }
+    // The permit is decided in this turn, after the member joined any job stop in progress.
+    root.threads?.registerMain({
+      key: message.key,
+      handle: image.handle,
+      generation: message.generation,
+      ...(message.parkLane ? { parkLane: message.parkLane } : {}),
+      ...(ack ? { ack } : {}),
+    });
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane, message.kickPort);
   }
@@ -920,6 +943,7 @@ export class ProcessOwnerService {
     if (image?.retired) return;
     if (image) {
       image.retired = true;
+      image.root.threads?.retire(key);
       clearImagePark(image, true);
     }
     this.doorbell?.delete(key);

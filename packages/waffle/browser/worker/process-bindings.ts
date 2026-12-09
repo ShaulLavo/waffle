@@ -15,6 +15,8 @@ import {
 } from "../../proc/intrinsics.ts";
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import { controlWait, type ControlCells } from "../../proc/control.js";
+import { claimArbiterExiting } from "../../proc/directory/arbiter.js";
+import { isCollectedProcess } from "../../proc/directory.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js";
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
@@ -467,6 +469,17 @@ export function detachTerminalListeners(
   reflectApply(removeListener, host, ["unhandledrejection", onRejection]);
 }
 
+/** `proc_exit` claims the row's arbiter first; a collected row has nothing left to order. */
+function claimRowExiting(state: RuntimeWorkerState): () => void {
+  return () => {
+    try {
+      claimArbiterExiting(state.signals.arbiter);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+  };
+}
+
 export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
   readonly req: R;
   readonly env: Record<string, string>;
@@ -517,6 +530,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
       options.post("stderr", data);
     },
     sleep: (ms) => parkWorkerSleep(ms, options.sleepCell, options.perfNow, checkActive),
+    ...(options.runtimeState ? { exiting: claimRowExiting(options.runtimeState) } : {}),
     checkActive,
     checkFatal: options.checkFatal,
     isJobStopped: options.isJobStopped,

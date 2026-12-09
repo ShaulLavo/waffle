@@ -65,6 +65,8 @@ import { hostProgramContext, type HostProgramContext } from "./worker/host-progr
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced } from "../proc/exec.js";
 import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js";
+import { isArbiterExiting } from "../proc/directory/arbiter.js";
+import { awaitStartPermit } from "../core/control/park-lane.js";
 import {
   attachGroupMember,
   createJobStopController,
@@ -319,6 +321,26 @@ function workerCompletionMessage(
   return { type: "exit", code, signal, sleep: state.sleep, ...diagnostics };
 }
 export type RuntimeWorkerState = ReturnType<typeof workerProcessState>;
+
+/**
+ * An image registered with a process owner runs no guest code before the owner grants its start
+ * permit. A refusal while the process exits leaves the outcome to the exit's claimant.
+ */
+function startPermitted(
+  req: RuntimeWorkerRequest,
+  runtimeState: RuntimeWorkerState | null,
+  checkFatal: () => void,
+): boolean {
+  if (!req.parkLane || !req.processOwner) return true;
+  const stopped = () => {
+    checkFatal();
+    return false;
+  };
+  if (awaitStartPermit(req.parkLane, stopped)) return true;
+  checkFatal();
+  if (runtimeState && isArbiterExiting(runtimeState.signals.arbiter)) return false;
+  throw new Error("the process owner refused this image's start");
+}
 function logicalProcessIdentity(state: RuntimeWorkerState | null) {
   return state?.processIdentity ?? null;
 }
@@ -1480,6 +1502,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       if (done) return;
     }
     socketNetwork = await attachWorkerSockets(req.network, wasi, checkActive, checkIoActive);
+    if (!startPermitted(req, runtimeState, checkFatal)) return;
     if (executor.kind === "host") {
       // No realm error listeners: finish() reaps the identity, which only run() may allow
       // after it has stopped its helpers. Errors outside run() stay worker failures.

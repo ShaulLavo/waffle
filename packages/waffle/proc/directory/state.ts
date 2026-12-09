@@ -16,6 +16,7 @@ import {
   PROCESS_EXEC_COMMITTED,
   STAMP_WITNESS,
   PROCESS_JOB_STOP,
+  PROCESS_ARBITER,
   PROCESS_JOB_STOP_ACK,
   PROCESS_SIGCHLD_FLAGS,
   PROCESS_SIGCHLD_INFO,
@@ -283,6 +284,7 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     pid: logicalPid,
     parentPid: logicalParent,
   });
+  const arbiter = liveCells(raw, pid, PROCESS_ARBITER);
   const state = {
     slot,
     pid,
@@ -332,7 +334,9 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
         pid,
         validity(raw, pid),
         liveCells(raw, pid, ProcessRow.DIAGNOSTIC, START_DIAGNOSTIC_WORDS),
+        arbiter,
       ),
+      arbiter,
       signalState: liveCells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
       jobStop: liveCells(raw, pid, PROCESS_JOB_STOP),
       jobStopAck: liveCells(raw, pid, PROCESS_JOB_STOP_ACK),

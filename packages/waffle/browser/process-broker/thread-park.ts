@@ -2,17 +2,15 @@ import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.js"
 import { reportWithCauses } from "../../core/control/error-causes.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import { bytes, type BufferCharge, type RuntimeReservations } from "../../memory/reservations.js";
+import { PARK_LANE_BYTES, ParkLaneWord } from "../../core/control/park-lane.js";
 import { wakeWorkerProcess, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { ParkKernelHold, ProcessFilesystem } from "./contracts.js";
 import { START_PROGRESS_INITIAL } from "../worker/memory.js";
 
-/** Fixed size (4 bytes = 1 Int32 wake counter) of one per-Worker thread park SAB (I13). */
-const THREAD_PARK_BYTES = 4;
-
 export type ThreadParkRecipient = "guest" | "owner" | "vfs" | "socket";
 
 /**
- * Tracks one per-Worker 4-byte park word SAB and its three-way I13 classification:
+ * Tracks one per-Worker park lane SAB (`proc/park-lane.ts`: park word, start permit, wait registration) and its three-way I13 classification:
  * - Managed private: direct `charge.release()` once every recipient hold settles and guest exit
  *   is proven (`unmapped === true`).
  * - Externally exposed: upgraded via `charge.expose()` (at creation or late handout); waits for
@@ -40,9 +38,9 @@ export class ThreadParkHold {
   ) {
     this.sab = reservations.buffer("control", {
       kind: "fixed-buffer",
-      length: bytes(THREAD_PARK_BYTES),
+      length: bytes(PARK_LANE_BYTES),
     });
-    this.view = new Int32Array(this.sab, 0, 1);
+    this.view = new Int32Array(this.sab, ParkLaneWord.PARK * 4, 1);
     this.charge = reservations.charge("control", this.sab);
     this.pinnedSab = this.sab;
     if (initiallyExposed) this.expose();
@@ -161,7 +159,7 @@ export class ThreadParkManager {
     private readonly processesPrivate: () => boolean,
   ) {}
 
-  /** Allocate a fresh 4-byte `ThreadParkHold` (before VFS attach or Worker construction). */
+  /** Allocate a fresh `ThreadParkHold` (before VFS attach or Worker construction). */
   allocate(pid: number): ThreadParkHold {
     const exposed = this.allExposed || !this.processesPrivate() || this.exposedPids.has(pid);
     const hold = new ThreadParkHold(this.reservations, pid, exposed, (retired) => {
@@ -280,7 +278,6 @@ export function registerOwnerWithThreadPark<T>(
     readonly onAccepted: () => void;
     readonly onSettled: (proven: boolean) => void;
   }) => T | undefined,
-  onError: () => void,
 ): T | undefined {
   threadPark?.retain("owner");
   let accepted = false;
@@ -299,7 +296,6 @@ export function registerOwnerWithThreadPark<T>(
     return owner;
   } catch (error) {
     if (!accepted) threadPark?.settle("owner", true);
-    onError();
     throw error;
   }
 }
