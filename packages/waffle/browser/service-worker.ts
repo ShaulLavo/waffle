@@ -5,6 +5,7 @@ import {
   type PreviewMessage,
   type PreviewReply,
 } from "./preview-protocol.js";
+import { HttpMethod } from "./net/net-constants.js";
 
 /** Structural bindings keep this module usable without service-worker globals. */
 export interface PreviewClient {
@@ -157,7 +158,9 @@ export function createPreviewServiceWorker(options: PreviewServiceWorkerOptions)
       target,
       headers: Array.from(request.headers.entries()),
       body:
-        request.method !== "GET" && request.method !== "HEAD" ? await request.arrayBuffer() : null,
+        request.method !== HttpMethod.Get && request.method !== HttpMethod.Head
+          ? await request.arrayBuffer()
+          : null,
     };
     const windows = await options.clients.matchAll({ type: "window", includeUncontrolled: true });
     for (const client of windows) {

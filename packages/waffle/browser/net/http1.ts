@@ -1,6 +1,8 @@
 // Just enough HTTP/1.1 for preview connections: serialize a browser request into the bytes a guest
 // server reads, and parse the bytes it writes back into a response head plus a body stream.
 
+import { HttpMethod } from "./net-constants.js";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -29,7 +31,7 @@ export function serializeRequest(req: PreviewRequest, host: string): Uint8Array 
     if (!HOP_BY_HOP.has(name.toLowerCase())) lines.push(`${name}: ${value}`);
   }
   const body = req.body ?? new Uint8Array();
-  if (body.length > 0 || (req.method !== "GET" && req.method !== "HEAD"))
+  if (body.length > 0 || (req.method !== HttpMethod.Get && req.method !== HttpMethod.Head))
     lines.push(`content-length: ${body.length}`);
   lines.push("connection: close", "", "");
   const head = encoder.encode(lines.join("\r\n"));

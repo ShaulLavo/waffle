@@ -6,6 +6,7 @@ import {
   type ResponseHead,
 } from "./net/http1.js";
 import type { PreviewServer } from "./preview.js";
+import { HttpMethod } from "./net/net-constants.js";
 import { isBodylessPreviewResponse, isPreviewFramingHeader } from "./preview-protocol.js";
 
 export interface PreviewHostOptions {
@@ -310,7 +311,8 @@ export function createPreviewHostRelay(
     request.signal.throwIfAborted();
     if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(request.method))
       throw new TypeError("Invalid preview HTTP method");
-    if (["GET", "HEAD"].includes(request.method.toUpperCase()) && request.body !== null)
+    const method = request.method.toUpperCase();
+    if ((method === HttpMethod.Get || method === HttpMethod.Head) && request.body !== null)
       throw new TypeError("Preview GET/HEAD requests cannot have a body");
     const headers = headerPairs(request.headers);
     return new Promise((resolve, reject) => {
@@ -366,7 +368,7 @@ export function createPreviewHostRelay(
           },
           error: (message) => fail(new Error(message)),
         },
-        request.method === "HEAD",
+        request.method === HttpMethod.Head,
       );
       request.signal.addEventListener("abort", abort, { once: true });
       try {

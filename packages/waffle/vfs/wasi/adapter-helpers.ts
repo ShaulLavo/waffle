@@ -86,6 +86,7 @@ import {
   WORD_STATE,
   WORD_WATCH_CELLS_BASE,
   WORD_WATCH_KICK_ARMED,
+  KickFlag,
 } from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
 import {
@@ -699,9 +700,9 @@ export function createVfsWatchAdapter(
       return { more: reply.res === 1n, entries: entries.map(drainEntry) };
     },
     armWatchKick: () => {
-      atomicsStore(ctrl, WORD_WATCH_KICK_ARMED, 1);
+      atomicsStore(ctrl, WORD_WATCH_KICK_ARMED, KickFlag.ARMED);
       return () => {
-        atomicsStore(ctrl, WORD_WATCH_KICK_ARMED, 0);
+        atomicsStore(ctrl, WORD_WATCH_KICK_ARMED, KickFlag.DISARMED);
       };
     },
     close: (id) => {

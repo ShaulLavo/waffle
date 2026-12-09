@@ -1,3 +1,4 @@
+import { IpFamily, LookupFamily } from "./net-constants.js";
 import type { PeerAddr } from "./protocol.js";
 
 type TcpAddress = Omit<PeerAddr, "port">;
@@ -30,10 +31,10 @@ export class RuntimeNetworkLookupError extends Error {
 }
 
 const IPV4_LOOPBACK_RESULTS = [
-  { address: "127.0.0.1", family: 4 },
+  { address: "127.0.0.1", family: LookupFamily.V4 },
 ] as const satisfies readonly RuntimeNetworkLookupResult[];
 const IPV6_LOOPBACK_RESULTS = [
-  { address: "::1", family: 6 },
+  { address: "::1", family: LookupFamily.V6 },
 ] as const satisfies readonly RuntimeNetworkLookupResult[];
 
 function addressesForHostname(hostname: string): readonly RuntimeNetworkLookupResult[] | undefined {
@@ -61,7 +62,7 @@ function missing(hostname: string, family: RuntimeNetworkLookupFamily): RuntimeN
   return new RuntimeNetworkLookupError(
     "ENOTFOUND",
     hostname,
-    `No ${family === 4 ? "IPv4" : "IPv6"} address found for ${hostname}`,
+    `No ${family === LookupFamily.V4 ? IpFamily.V4 : IpFamily.V6} address found for ${hostname}`,
   );
 }
 
@@ -71,15 +72,15 @@ export function lookupAddress(
 ): RuntimeNetworkLookupResult[] {
   if (typeof hostname !== "string" || hostname.length === 0)
     throw new TypeError("Lookup hostname must be a nonempty string");
-  const family = options.family ?? 0;
-  if (family !== 0 && family !== 4 && family !== 6)
+  const family = options.family ?? LookupFamily.Any;
+  if (family !== LookupFamily.Any && family !== LookupFamily.V4 && family !== LookupFamily.V6)
     throw new TypeError("Lookup family must be 0, 4, or 6");
   const hints = options.hints ?? 0;
   if (hints !== 0) throw unsupported(hostname, "Lookup hints are not supported");
 
   const addresses = addressesForHostname(hostname);
   if (!addresses) throw unsupported(hostname, `Lookup is not supported for ${hostname}`);
-  if (family === 0) return copyResults(addresses);
+  if (family === LookupFamily.Any) return copyResults(addresses);
   const filtered = addresses.filter((result) => result.family === family);
   if (filtered.length === 0) throw missing(hostname, family);
   return copyResults(filtered);
@@ -95,7 +96,7 @@ export function isPeerAddr(value: unknown, allowZeroPort = false): value is Peer
     Number.isInteger(port) &&
     port >= (allowZeroPort ? 0 : 1) &&
     port <= 65535 &&
-    (value.family === "IPv4" || value.family === "IPv6")
+    (value.family === IpFamily.V4 || value.family === IpFamily.V6)
   );
 }
 
@@ -132,18 +133,18 @@ export function isIpv4MappedAddress(host: string): boolean {
 export function tcpAddress(host: string): TcpAddress | undefined {
   const normalized = host.toLowerCase();
   if (normalized === "localhost" || normalized === "localhost.")
-    return { address: "127.0.0.1", family: "IPv4" };
+    return { address: "127.0.0.1", family: IpFamily.V4 };
   const literal =
     normalized.startsWith("[") && normalized.endsWith("]") ? normalized.slice(1, -1) : normalized;
   if (!/^[\da-fx:.]+$/.test(literal)) return undefined;
   try {
     const ipv6 = literal.includes(":");
     const address = new URL(`http://${ipv6 ? `[${literal}]` : literal}/`).hostname;
-    if (address === "0.0.0.0") return { address, family: "IPv4" };
-    if (IPV4_LOOPBACK.test(address)) return { address: "127.0.0.1", family: "IPv4" };
+    if (address === "0.0.0.0") return { address, family: IpFamily.V4 };
+    if (IPV4_LOOPBACK.test(address)) return { address: "127.0.0.1", family: IpFamily.V4 };
     if (address === "[::]" || address === "[::1]")
-      return { address: address.slice(1, -1), family: "IPv6" };
-    if (IPV4_MAPPED_LOOPBACK.test(address)) return { address: "127.0.0.1", family: "IPv4" };
+      return { address: address.slice(1, -1), family: IpFamily.V6 };
+    if (IPV4_MAPPED_LOOPBACK.test(address)) return { address: "127.0.0.1", family: IpFamily.V4 };
   } catch {
     return undefined;
   }
@@ -151,11 +152,11 @@ export function tcpAddress(host: string): TcpAddress | undefined {
 }
 
 export function loopbackAddress(address: TcpAddress): TcpAddress {
-  return { address: address.family === "IPv6" ? "::1" : "127.0.0.1", family: address.family };
+  return { address: address.family === IpFamily.V6 ? "::1" : "127.0.0.1", family: address.family };
 }
 
 export function acceptedAddress(bind: TcpAddress, target: TcpAddress): TcpAddress | undefined {
   if (bind.family === target.family) return loopbackAddress(target);
-  if (bind.address === "::") return { address: "::ffff:127.0.0.1", family: "IPv6" };
+  if (bind.address === "::") return { address: "::ffff:127.0.0.1", family: IpFamily.V6 };
   return undefined;
 }

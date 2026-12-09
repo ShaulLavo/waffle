@@ -30,6 +30,8 @@ export interface PipePublicationRegistryHandle extends BootstrapClaimed {
 }
 
 const OWNER_REVOKED = 1n << 31n;
+/** Owner-table word of a slot no process occupies. */
+const NO_OWNER = 0n;
 function registryPid(value: bigint): number {
   return Number(value >> 32n);
 }
@@ -156,7 +158,7 @@ export class PipePublicationRegistry {
     }
     for (let probe = 0; probe < typedArrayLength(this.owners); probe++) {
       const slot = (pid + probe) % typedArrayLength(this.owners);
-      const previous = atomicsCompareExchange(this.owners, slot, 0n, registryOwner(pid));
+      const previous = atomicsCompareExchange(this.owners, slot, NO_OWNER, registryOwner(pid));
       if (!previous) return;
       if (registryPid(previous) === pid) {
         if (previous & OWNER_REVOKED) throw new Error("pipe process is revoked");
@@ -346,7 +348,7 @@ export class PipePublicationRegistry {
     try {
       if (owner) this.freezeCells(pid);
     } finally {
-      if (owner) atomicsCompareExchange(this.owners, owner.slot, owner.value, 0n);
+      if (owner) atomicsCompareExchange(this.owners, owner.slot, owner.value, NO_OWNER);
       notify(this.wake);
     }
   }

@@ -29,6 +29,9 @@ import {
   loadI64,
   loadU64,
   type LaneView,
+  LaneCancel,
+  KickFlag,
+  PIN_DESC_NONE,
 } from "./lane-layout.js";
 
 const EMPTY_PAYLOAD = new Uint8Array(0);
@@ -231,12 +234,12 @@ export function resetLaneControlForAttach(ctrl: Int32Array): void {
     if (cur === LaneState.IDLE || cur === LaneState.OWNER_LOST) break;
     if (Atomics.compareExchange(ctrl, WORD_STATE, cur, LaneState.IDLE) === cur) break;
   }
-  Atomics.store(ctrl, WORD_CANCEL, 0);
+  Atomics.store(ctrl, WORD_CANCEL, LaneCancel.NONE);
   Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
-  Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+  Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.DISARMED);
   // Preserve WORD_REPLY_KICK_ARMED: a guest awaiting attach may already have armed it.
-  Atomics.store(ctrl, WORD_WATCH_KICK_ARMED, 0);
-  Atomics.store(ctrl, WORD_PIN_DESC_ID, 0);
+  Atomics.store(ctrl, WORD_WATCH_KICK_ARMED, KickFlag.DISARMED);
+  Atomics.store(ctrl, WORD_PIN_DESC_ID, PIN_DESC_NONE);
   // Preserve monotonic WORD_DOORBELL_SEQ across re-attaches so a waiting reader never sees wrap/rewind.
   Atomics.add(ctrl, WORD_DOORBELL_SEQ, 1);
 }

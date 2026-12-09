@@ -1,6 +1,7 @@
 import { Kind, AGAIN, MAX_RECORD, type NetError, type PeerAddr } from "./protocol.js";
 import { TCP_PIPE, TCP_RESET } from "./tcp-status.js";
 import { isPeerAddr } from "./address.js";
+import { IpFamily, SocketState } from "./net-constants.js";
 import type { NetConnect, NetOutboundStream, NetOutboundTarget } from "./outbound.js";
 import type { RingWriter } from "./ring.js";
 
@@ -15,7 +16,7 @@ type OpenStream = {
   finishWrite?: Promise<void>;
 };
 type State =
-  | { kind: "connecting" }
+  | { kind: typeof SocketState.Connecting }
   | { kind: "opening" | "open" | "closing"; io: OpenStream }
   | { kind: "failed" }
   | { kind: "closed" };
@@ -44,7 +45,7 @@ export function ringOutboundSink(id: number, ring: RingWriter): OutboundSink {
 
 /** Page-owned Web Streams adapter. Credit counts bytes until the consumer reads or the sink settles. */
 export class OutboundSocket {
-  private state: State = { kind: "connecting" };
+  private state: State = { kind: SocketState.Connecting };
   private readonly controller = new AbortController();
   private inbound = 0;
   private wake: (() => void) | undefined;
@@ -65,9 +66,9 @@ export class OutboundSocket {
   private async open(connect: NetConnect): Promise<void> {
     // Publish the synchronous pending reply before invoking page code.
     await Promise.resolve();
-    if (this.state.kind !== "connecting") return;
+    if (this.state.kind !== SocketState.Connecting) return;
     const stream = await connect(Object.freeze({ ...this.target }), this.controller.signal);
-    if (this.state.kind !== "connecting") {
+    if (this.state.kind !== SocketState.Connecting) {
       resetStream(stream);
       return;
     }
@@ -88,7 +89,7 @@ export class OutboundSocket {
     const io: OpenStream = { reader, writer };
     this.state = { kind: "opening", io };
     const local: PeerAddr = {
-      address: peer.family === "IPv6" ? "::" : "0.0.0.0",
+      address: peer.family === IpFamily.V6 ? "::" : "0.0.0.0",
       family: peer.family,
       port: 0,
     };
@@ -142,7 +143,7 @@ export class OutboundSocket {
 
   write(bytes: Uint8Array): number {
     const state = this.state;
-    if (state.kind === "connecting" || state.kind === "opening") return AGAIN;
+    if (state.kind === SocketState.Connecting || state.kind === "opening") return AGAIN;
     if (state.kind === "failed") return TCP_RESET;
     if (state.kind !== "open" || this.writeEnded) return TCP_PIPE;
     const count = Math.min(bytes.length, WINDOW - this.queued);
@@ -185,7 +186,11 @@ export class OutboundSocket {
   close(): void {
     const state = this.state;
     if (state.kind === "closed" || state.kind === "closing") return;
-    if (state.kind === "connecting" || state.kind === "opening" || state.kind === "failed")
+    if (
+      state.kind === SocketState.Connecting ||
+      state.kind === "opening" ||
+      state.kind === "failed"
+    )
       return this.reset();
     this.state = { kind: "closing", io: state.io };
     this.writeEnded = true;

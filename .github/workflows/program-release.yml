@@ -30,6 +30,10 @@ on:
         description: npm registry for declared third-party pins (Git needs one)
         default: https://registry.npmjs.org
         type: string
+      asset_origin:
+        description: Static HTTPS origin for program assets instead of the GitHub release (packages.waffleos.dev publication; cannot be combined with publish)
+        default: ""
+        type: string
       publish:
         description: Publish corresponding-source assets first, verify readback, then publish packages to npm
         default: false
@@ -76,6 +80,11 @@ jobs:
           git fetch origin main
           git merge-base --is-ancestor HEAD origin/main
           printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+      - name: Refuse npm publication of a static-origin release
+        if: inputs.publish && inputs.asset_origin != ''
+        run: |
+          echo 'The npm and GitHub release publisher needs GitHub asset URLs; a static-origin release is published to its own origin.' >&2
+          exit 1
       - name: Verify the tag uses the workflow publisher
         if: inputs.publish
         run: |
@@ -196,6 +205,7 @@ jobs:
           RUNTIME_URL: ${{ inputs.runtime_url }}
           RUNTIME_SHA256: ${{ inputs.runtime_sha256 }}
           REGISTRY: ${{ inputs.registry }}
+          ASSET_ORIGIN: ${{ inputs.asset_origin }}
         run: |
           set -euo pipefail
           named_programs="$RUNNER_TEMP/waffle-named-programs"
@@ -203,13 +213,16 @@ jobs:
             ${ALLOW_COPYLEFT:+--allow-copyleft "$ALLOW_COPYLEFT"} \
             --runtime-url "$RUNTIME_URL" --runtime-sha256 "$RUNTIME_SHA256" \
             --named-programs-dir "$named_programs" \
-            ${REGISTRY:+--registry "$REGISTRY"} --out .build/program-release
-          assets=.build/program-release/assets
-          npm_dir=.build/program-release/npm
-          bun scripts/publish-programs-npm.ts "$assets" --pack-dir "$npm_dir"
-          bun scripts/publish-programs-npm.ts "$assets" --verify-dir "$npm_dir"
-          npm_digest=$(sha256sum "$npm_dir/program-release-manifest.json")
-          printf 'npm_receipt_sha256=%s\n' "${npm_digest%% *}" >> "$GITHUB_OUTPUT"
+            ${REGISTRY:+--registry "$REGISTRY"} ${ASSET_ORIGIN:+--asset-origin "$ASSET_ORIGIN"} \
+            --out .build/program-release
+          if [ -z "$ASSET_ORIGIN" ]; then
+            assets=.build/program-release/assets
+            npm_dir=.build/program-release/npm
+            bun scripts/publish-programs-npm.ts "$assets" --pack-dir "$npm_dir"
+            bun scripts/publish-programs-npm.ts "$assets" --verify-dir "$npm_dir"
+            npm_digest=$(sha256sum "$npm_dir/program-release-manifest.json")
+            printf 'npm_receipt_sha256=%s\n' "${npm_digest%% *}" >> "$GITHUB_OUTPUT"
+          fi
           if compgen -G "$named_programs/*-named.wasm" >/dev/null; then
             printf 'named=true\n' >> "$GITHUB_OUTPUT"
           fi
@@ -221,6 +234,7 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         id: npm
+        if: inputs.asset_origin == ''
         with:
           name: program-npm-${{ inputs.tag }}-${{ github.run_attempt }}
           path: .build/program-release/npm

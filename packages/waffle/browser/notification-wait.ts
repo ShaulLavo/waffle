@@ -1,6 +1,8 @@
 import type { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import type { ProcessABI, PollSubscription } from "../proc/abi.js";
 import type { NetHost } from "./net/host.js";
+import { WATCH_CELL_SEQ } from "../vfs/transport/lane-layout.js";
+import { NotificationCell, NotificationFence, NotificationPark } from "./notification-layout.js";
 import type {
   NotificationConnection,
   NotificationRelayReply,
@@ -59,7 +61,7 @@ function generation(source: NotificationWord | undefined): number | undefined {
 }
 
 function filesystemWord(fs: VfsRuntimeClient): NotificationWord {
-  return word(fs.watches.cells, 3);
+  return word(fs.watches.cells, WATCH_CELL_SEQ);
 }
 
 function sequenceView(state: Int32Array): Int32Array {
@@ -95,9 +97,9 @@ export class NotificationWaitScope {
 
   private async observeLifetime(): Promise<void> {
     while (this.status !== "closed") {
-      const seen = atomicsLoad(this.wake, 0);
-      if (atomicsLoad(this.connection.state, 1)) break;
-      const waiting = atomicsWaitAsync(this.wake, 0, seen);
+      const seen = atomicsLoad(this.wake, NotificationCell.Sequence);
+      if (atomicsLoad(this.connection.state, NotificationCell.Fence)) break;
+      const waiting = atomicsWaitAsync(this.wake, NotificationCell.Sequence, seen);
       if (waiting.async) await waiting.value;
     }
     try {
@@ -120,7 +122,7 @@ export class NotificationWaitScope {
       if (process) words.push(process);
       this.detachNetwork = sources.network?.registerNotificationSink(this.wake);
       await this.armRelay(words);
-      if (atomicsLoad(this.connection.state, 1))
+      if (atomicsLoad(this.connection.state, NotificationCell.Fence))
         throw new Error("notification scope closed during arming");
       this.status = "armed";
       return this.waitSet(
@@ -170,13 +172,15 @@ export class NotificationWaitScope {
       const values = parkValues(observed, network !== undefined, process !== undefined);
       const id = nextPark;
       nextPark = nextPark === 0x7fffffff ? 1 : nextPark + 1;
-      atomicsStore(active, 2, id);
+      atomicsStore(active, NotificationCell.ActivePark, id);
       this.send({ type: "park", id, values });
     };
-    const retire = () => atomicsStore(active, 2, 0);
-    const disposed = () => this.status === "closed" || atomicsLoad(this.connection.state, 1) !== 0;
+    const retire = () => atomicsStore(active, NotificationCell.ActivePark, NotificationPark.None);
+    const disposed = () =>
+      this.status === "closed" ||
+      atomicsLoad(this.connection.state, NotificationCell.Fence) !== NotificationFence.Open;
     const sample = (): NotificationSample => ({
-      sequence: atomicsLoad(this.wake, 0),
+      sequence: atomicsLoad(this.wake, NotificationCell.Sequence),
       filesystem: atomicsLoad(filesystem.cells, filesystem.index),
       network: generation(network),
       process: generation(process),
@@ -214,7 +218,7 @@ export class NotificationWaitScope {
         }
         const result = atomicsWait(
           this.wake,
-          0,
+          NotificationCell.Sequence,
           observed.sequence,
           covered ? remaining : minimum(remaining, 10),
         );
@@ -241,13 +245,13 @@ export class NotificationWaitScope {
     this.detachNetwork = undefined;
     this.rejectArm = undefined;
     const steps = [
-      () => atomicsStore(this.connection.state, 1, 1),
+      () => atomicsStore(this.connection.state, NotificationCell.Fence, NotificationFence.Closed),
       () => detach?.(),
       () => reject?.(new Error("notification scope closed during arming")),
       () => this.send({ type: "dispose" }),
       () => reflectApply(close, this.connection.port, []),
-      () => atomicsAdd(this.wake, 0, 1),
-      () => atomicsNotify(this.wake, 0),
+      () => atomicsAdd(this.wake, NotificationCell.Sequence, 1),
+      () => atomicsNotify(this.wake, NotificationCell.Sequence),
       () => this.resolveClosed(),
     ];
     for (const step of steps) this.cleanupStep(step);

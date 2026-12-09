@@ -14,6 +14,7 @@ import {
   CONN_BASE,
   AGAIN,
   BADF,
+  FETCH,
   FETCH_WINDOW,
   type FetchHead,
   Kind,
@@ -29,6 +30,7 @@ import {
   type SocketAddr,
   type TcpRequest,
 } from "./protocol.js";
+import { HttpMethod } from "./net-constants.js";
 import {
   abstractNameError,
   errnoOf,
@@ -70,7 +72,7 @@ const SOCKET_RESET: NetError = {
   syscall: "read",
 };
 
-type FetchRequest = NetRequest & { type: "fetch" };
+type FetchRequest = NetRequest & { type: typeof FETCH };
 type UnixRequest = TcpRequest & { type: "unix-listen" | "unix-connect" | "unix-close" };
 type UnixOpen = UnixRequest & { type: "unix-listen" | "unix-connect" };
 interface PathBinding {
@@ -186,7 +188,7 @@ export class NetHelper {
       case "lookup":
         void this.lookup(req);
         return;
-      case "fetch":
+      case FETCH:
         void this.fetch(req);
         return;
       case "ack":
@@ -347,7 +349,7 @@ export class NetHelper {
   ): CancellableConnection | null {
     const captured = snapshotPreviewRequest(req);
     const request = serializeRequest(captured, `localhost:${port}`);
-    const isHead = captured.method === "HEAD";
+    const isHead = captured.method === HttpMethod.Head;
     const sinkHead = sink.head.bind(sink),
       data = sink.data.bind(sink);
     const end = sink.end.bind(sink),
@@ -1092,7 +1094,7 @@ export class NetHelper {
             head: { ...head, url: req.url, redirected: false },
             body: stream.readable,
             encodings:
-              req.method === "HEAD" || head.status === 204 || head.status === 304
+              req.method === HttpMethod.Head || head.status === 204 || head.status === 304
                 ? []
                 : head.headers
                     .filter(([name]) => name === "content-encoding")
@@ -1249,7 +1251,7 @@ function snapshotRequest(req: NetRequest): NetRequest {
       return { type, id, reply: req.reply };
     case "listen":
       return { type, id, port: req.port, host: req.host };
-    case "fetch":
+    case FETCH:
       return {
         type,
         id,
@@ -1337,7 +1339,7 @@ function redirectRequest(
   }
   const discardBody =
     ((head.status === 301 || head.status === 302) && req.method === "POST") ||
-    (head.status === 303 && req.method !== "GET" && req.method !== "HEAD");
+    (head.status === 303 && req.method !== HttpMethod.Get && req.method !== HttpMethod.Head);
   if (!discardBody) return { ...req, url: url.href, headers: Array.from(headers) };
   for (const name of [
     "content-encoding",
@@ -1347,7 +1349,13 @@ function redirectRequest(
     "content-length",
   ])
     headers.delete(name);
-  return { ...req, url: url.href, method: "GET", body: null, headers: Array.from(headers) };
+  return {
+    ...req,
+    url: url.href,
+    method: HttpMethod.Get,
+    body: null,
+    headers: Array.from(headers),
+  };
 }
 
 function decodedBody(response: FetchResponse): ReadableStream<Uint8Array<ArrayBuffer>> | null {

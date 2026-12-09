@@ -39,6 +39,7 @@ import {
   type KernelSocketAddr,
 } from "./endpoints.js";
 import type { NetConnect } from "./outbound.js";
+import { SocketState } from "./net-constants.js";
 import {
   NET_DOMAIN_INET4,
   NET_DOMAIN_INET6,
@@ -62,6 +63,7 @@ import {
   NET_WORD_ARG0,
   NET_WORD_ARG1,
   NET_WORD_ARG2,
+  NET_CANCEL_CLEAR,
   NET_WORD_CANCEL,
   NET_WORD_DESC_ID,
   NET_WORD_FD,
@@ -167,7 +169,7 @@ interface ClaimedSocket {
 
 function isOpCancelled(lane: AttachedLane, control: ActiveOpControl): boolean {
   if (control.cancelled || lane.detached) return true;
-  if (Atomics.load(lane.words, NET_WORD_CANCEL) !== 0) {
+  if (Atomics.load(lane.words, NET_WORD_CANCEL) !== NET_CANCEL_CLEAR) {
     control.cancelled = true;
     return true;
   }
@@ -752,7 +754,7 @@ export class KernelSocketRouter {
       return doneReply(this.sockets.bindUnixAbstract(endpoint, path, addr.pathBytes));
     }
     if (addr.rawNonUtf8) return doneReply(EINVAL);
-    if (endpoint.state !== "unbound") return doneReply(EINVAL);
+    if (endpoint.state !== SocketState.Unbound) return doneReply(EINVAL);
     if (!this.sockets.namespace.reservePathListener()) return doneReply(ENOBUFS);
     const ctx = lane.activeContext;
     let bound: PosixBoundSocketPath;
@@ -824,7 +826,7 @@ export class KernelSocketRouter {
       ? undefined
       : () => this.disposed || lane.detached || isOpCancelled(lane, control);
     const result = this.sockets.connectTcp(endpoint, addr, lane.connect, shouldAbort);
-    if (result.kind === "connected") return doneReply(0);
+    if (result.kind === SocketState.Connected) return doneReply(0);
     if (result.kind === "error") return doneReply(result.errno);
     if (result.kind !== "pending") return doneReply(EAGAIN);
     if (nonBlock) return doneReply(EINPROGRESS);
@@ -855,7 +857,7 @@ export class KernelSocketRouter {
       }
     }
     switch (attempt.outcome.kind) {
-      case "connected":
+      case SocketState.Connected:
         return doneReply(0);
       case "failed":
         endpoint.takeSoError();
@@ -885,7 +887,7 @@ export class KernelSocketRouter {
     if (!isAbstract && addr.rawNonUtf8) return doneReply(EINVAL);
     let resolvedKey: PosixSocketKey | undefined;
     if (!isAbstract) {
-      if (endpoint.state !== "unbound" && endpoint.state !== "bound") {
+      if (endpoint.state !== SocketState.Unbound && endpoint.state !== SocketState.Bound) {
         const probe = this.sockets.connectUnixAbstract(endpoint, "\0x");
         return doneReply(probe.kind === "error" ? probe.errno : EINVAL);
       }
@@ -918,7 +920,7 @@ export class KernelSocketRouter {
       const res: ConnectResult = resolvedKey
         ? this.sockets.connectUnixPath(endpoint, resolvedKey, addr.path)
         : this.sockets.connectUnixAbstract(endpoint, addr.path, addr.pathBytes);
-      if (res.kind === "connected") return doneReply(0);
+      if (res.kind === SocketState.Connected) return doneReply(0);
       if (res.kind === "error") return doneReply(res.errno);
       if (res.kind !== "backlog-full") return doneReply(EAGAIN);
       if (nonBlock) return doneReply(EAGAIN);
@@ -1106,7 +1108,7 @@ export class KernelSocketRouter {
     try {
       const ep = claimed.endpoint;
       if (peer) {
-        if (ep.state !== "connected" || !ep.peerAddr) return doneReply(ENOTCONN);
+        if (ep.state !== SocketState.Connected || !ep.peerAddr) return doneReply(ENOTCONN);
         return doneReply(0, 0, 0, 0, 0, encodeWireSockAddr(ep.peerAddr));
       }
       const addr = ep.localAddr ?? defaultUnboundAddr(ep.domain);
@@ -1183,13 +1185,13 @@ export class KernelSocketRouter {
       if (timed && performance.now() >= deadline) return doneReply(EAGAIN);
       const pendingErr = ep.takeSoError();
       if (pendingErr !== 0) return doneReply(pendingErr);
-      if (ep.state === "connecting") {
+      if (ep.state === SocketState.Connecting) {
         if (nonBlock) return doneReply(EAGAIN);
         const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
         if (waitRes !== "changed") return waitRes;
         continue;
       }
-      if (ep.state !== "connected") return doneReply(ENOTCONN);
+      if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN);
       if (payload.byteLength === 0) return doneReply(ep.shutWr ? EPIPE : 0, 0);
       const res = ep.writeBytes(payload);
       if (res.kind === "sent") {
@@ -1258,10 +1260,10 @@ export class KernelSocketRouter {
       if (this.disposed || lane.detached) return doneReply(ECANCELED);
       const pendingErr = ep.takeSoError();
       if (pendingErr !== 0) return doneReply(pendingErr);
-      if (ep.state !== "connected") return doneReply(ENOTCONN);
+      if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN);
       return doneReply(0, 0, NET_RECV_STOP);
     }
-    while (ep.state === "connecting") {
+    while (ep.state === SocketState.Connecting) {
       if (ep.fdsClosed) return doneReply(EBADF);
       if (this.disposed || lane.detached) return doneReply(ECANCELED);
       if (isOpCancelled(lane, control)) return restartReply(timed);
@@ -1272,7 +1274,7 @@ export class KernelSocketRouter {
     if (ep.fdsClosed) return doneReply(EBADF);
     if (this.disposed || lane.detached) return doneReply(ECANCELED);
     if (isOpCancelled(lane, control)) return restartReply(timed);
-    if (ep.state !== "connected") {
+    if (ep.state !== SocketState.Connected) {
       const pendingErr = ep.takeSoError();
       return doneReply(pendingErr !== 0 ? pendingErr : ENOTCONN);
     }

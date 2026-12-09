@@ -8,6 +8,12 @@ import {
 } from "../proc/intrinsics/core.ts";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import { claimBootstrap } from "./control/bootstrap-claim.ts";
+import {
+  OwnerState,
+  RevocationState,
+  REVOCATION_WORD,
+  SECTION_COUNT_WORD,
+} from "./shared-fs-cells.ts";
 
 // Must match vfs/transport/lane-layout.ts. Core imports only vfs types, never vfs runtime code.
 const LANE_WORD_STATE = 0;
@@ -23,10 +29,14 @@ export function isRevoked(connection: VfsIdentity): boolean {
     return true;
   }
   const states = new Int32ArrayConstructor(connection.ownerStates);
-  if (connection.owner < typedArrayLength(states) && atomicsLoad(states, connection.owner) === 2)
+  if (
+    connection.owner < typedArrayLength(states) &&
+    atomicsLoad(states, connection.owner) === OwnerState.REVOKED
+  )
     return true;
   for (let i = 0; i < connection.revocations.length; i++) {
-    if (atomicsLoad(new Int32ArrayConstructor(connection.revocations[i]!), 0) !== 0) return true;
+    const revocation = new Int32ArrayConstructor(connection.revocations[i]!);
+    if (atomicsLoad(revocation, REVOCATION_WORD) !== RevocationState.LIVE) return true;
   }
   return false;
 }
@@ -47,12 +57,13 @@ export class FilesystemSection {
     this.cells = new Int32ArrayConstructor(connection.sections);
   }
   enter(): void {
-    atomicsAdd(this.cells, 0, 1);
+    atomicsAdd(this.cells, SECTION_COUNT_WORD, 1);
     if (!this.revoked()) return;
     this.exit();
     throw new FilesystemError(11);
   }
   exit(): void {
-    if (atomicsAdd(this.cells, 0, -1) === 1) atomicsNotify(this.cells, 0);
+    if (atomicsAdd(this.cells, SECTION_COUNT_WORD, -1) === 1)
+      atomicsNotify(this.cells, SECTION_COUNT_WORD);
   }
 }

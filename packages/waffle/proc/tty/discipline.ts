@@ -19,6 +19,12 @@ import {
 } from "./table.js";
 
 const EMPTY_BYTES = new Uint8Array(0);
+/** ASCII control bytes the line discipline treats specially. */
+const Ascii = {
+  TAB: 0x09,
+  LF: 0x0a,
+  CR: 0x0d,
+} as const;
 
 /** Fixed-capacity ring buffer for bounded TTY ingress and output queues. */
 class ByteRing {
@@ -388,9 +394,9 @@ export class TtyDiscipline {
   } {
     const iflag = this.termios.iflag;
     let b = (iflag & TermiosIFlag.ISTRIP) !== 0 ? raw & 0x7f : raw;
-    if (b === 0x0d && (iflag & TermiosIFlag.IGNCR) !== 0) return { committed: true, signal: 0 };
-    if (b === 0x0d && (iflag & TermiosIFlag.ICRNL) !== 0) b = 0x0a;
-    else if (b === 0x0a && (iflag & TermiosIFlag.INLCR) !== 0) b = 0x0d;
+    if (b === Ascii.CR && (iflag & TermiosIFlag.IGNCR) !== 0) return { committed: true, signal: 0 };
+    if (b === Ascii.CR && (iflag & TermiosIFlag.ICRNL) !== 0) b = Ascii.LF;
+    else if (b === Ascii.LF && (iflag & TermiosIFlag.INLCR) !== 0) b = Ascii.CR;
 
     if ((this.termios.lflag & TermiosLFlag.ISIG) !== 0) {
       const sig = this.matchSignalByte(b);
@@ -442,8 +448,8 @@ export class TtyDiscipline {
     if (veof !== POSIX_VDISABLE && b === veof) {
       return this.tryCanonEof();
     }
-    if (b === 0x0a || (veol !== POSIX_VDISABLE && b === veol)) {
-      const echoNl = echo || (b === 0x0a && (lflag & TermiosLFlag.ECHONL) !== 0);
+    if (b === Ascii.LF || (veol !== POSIX_VDISABLE && b === veol)) {
+      const echoNl = echo || (b === Ascii.LF && (lflag & TermiosLFlag.ECHONL) !== 0);
       return this.tryCanonTerminator(b, echoNl);
     }
     return this.tryCanonOrdinary(b, echo);
@@ -464,8 +470,8 @@ export class TtyDiscipline {
   private tryCanonKill(echo: boolean, echok: boolean): boolean {
     if (this.canonLine.length === 0) return true;
     if (echo && echok) {
-      if (this.outputExpandedLength(0x0a) > this.outputQueue.space) return false;
-      this.emitOutputByteUnchecked(0x0a);
+      if (this.outputExpandedLength(Ascii.LF) > this.outputQueue.space) return false;
+      this.emitOutputByteUnchecked(Ascii.LF);
     }
     this.canonLine.length = 0;
     return true;
@@ -590,18 +596,18 @@ export class TtyDiscipline {
 
   private echoSequenceForControl(b: number): Uint8Array {
     if ((this.termios.lflag & TermiosLFlag.ECHOCTL) !== 0 && b < 0x20) {
-      return new Uint8Array([0x5e, b + 0x40, 0x0a]);
+      return new Uint8Array([0x5e, b + 0x40, Ascii.LF]);
     }
-    return new Uint8Array([b, 0x0a]);
+    return new Uint8Array([b, Ascii.LF]);
   }
 
   private echoSequenceForData(b: number): Uint8Array {
     if (
       (this.termios.lflag & TermiosLFlag.ECHOCTL) !== 0 &&
       b < 0x20 &&
-      b !== 0x09 &&
-      b !== 0x0a &&
-      b !== 0x0d
+      b !== Ascii.TAB &&
+      b !== Ascii.LF &&
+      b !== Ascii.CR
     ) {
       return new Uint8Array([0x5e, b + 0x40]);
     }
@@ -633,11 +639,11 @@ export class TtyDiscipline {
   ): { readonly len: number; readonly nextCol: number } {
     const oflag = this.termios.oflag;
     if ((oflag & TermiosOFlag.OPOST) === 0) return { len: 1, nextCol: col };
-    if (b === 0x0a) {
+    if (b === Ascii.LF) {
       if ((oflag & TermiosOFlag.ONLCR) !== 0) return { len: 2, nextCol: 0 };
       return { len: 1, nextCol: (oflag & TermiosOFlag.ONLRET) !== 0 ? 0 : col };
     }
-    if (b === 0x0d) {
+    if (b === Ascii.CR) {
       if ((oflag & TermiosOFlag.ONOCR) !== 0 && col === 0) return { len: 0, nextCol: 0 };
       if ((oflag & TermiosOFlag.OCRNL) !== 0) {
         return { len: 1, nextCol: (oflag & TermiosOFlag.ONLRET) !== 0 ? 0 : col };
@@ -655,25 +661,25 @@ export class TtyDiscipline {
       this.outputQueue.pushByte(b);
       return;
     }
-    if (b === 0x0a) {
+    if (b === Ascii.LF) {
       if ((oflag & TermiosOFlag.ONLCR) !== 0) {
-        this.outputQueue.pushByte(0x0d);
-        this.outputQueue.pushByte(0x0a);
+        this.outputQueue.pushByte(Ascii.CR);
+        this.outputQueue.pushByte(Ascii.LF);
         this.outputCol = 0;
         return;
       }
-      this.outputQueue.pushByte(0x0a);
+      this.outputQueue.pushByte(Ascii.LF);
       if ((oflag & TermiosOFlag.ONLRET) !== 0) this.outputCol = 0;
       return;
     }
-    if (b === 0x0d) {
+    if (b === Ascii.CR) {
       if ((oflag & TermiosOFlag.ONOCR) !== 0 && this.outputCol === 0) return;
       if ((oflag & TermiosOFlag.OCRNL) !== 0) {
-        this.outputQueue.pushByte(0x0a);
+        this.outputQueue.pushByte(Ascii.LF);
         if ((oflag & TermiosOFlag.ONLRET) !== 0) this.outputCol = 0;
         return;
       }
-      this.outputQueue.pushByte(0x0d);
+      this.outputQueue.pushByte(Ascii.CR);
       this.outputCol = 0;
       return;
     }

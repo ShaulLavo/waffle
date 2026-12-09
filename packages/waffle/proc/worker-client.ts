@@ -43,7 +43,6 @@ import {
 import { spawnError } from "./start-failure.js";
 import type { ExecAccessTicket, OwnerSpawnTicket } from "./abi.js";
 import {
-  isOwnerFaulted,
   ownerLaneTurns,
   publishOwnerSpawnTicket,
   runOwnerReplyBlocking,
@@ -98,7 +97,7 @@ import {
 } from "./client-fork.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
 import { OwnerAttachmentPort, splitSpawnResources } from "./owner/attachment.js";
-import { type ControlCells, controlCas, controlLoad } from "./control.js";
+import { type ControlCells, controlCas, controlLoad, isOwnerFaulted } from "./control.js";
 import {
   findDirectoryProcess,
   directoryJob,

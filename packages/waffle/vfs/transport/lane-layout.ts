@@ -64,7 +64,9 @@ export const WORD_ATTACH_GENERATION = 26;
 export const WORD_TARGET_GENERATION = 27;
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28;
-const WORD_WATCH_SEQ = 31;
+/** Offset of the committed-watch-record counter inside the watch-cell slice. */
+export const WATCH_CELL_SEQ = 3;
+const WORD_WATCH_SEQ = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ;
 /** Guest-published hazard-pointer pin word holding the active direct-plane `slotDescId` (`0` = unpinned). */
 export const WORD_PIN_DESC_ID = 32;
 /** Monotonic guest/authority publish sequence bumped on every request, cancel, and frame. */
@@ -85,6 +87,36 @@ export const LaneState = {
   DONE: 5,
   OWNER_LOST: 6,
 } as const;
+
+/** Cancel-request word: set by the guest, cleared when a request is published or a lane attaches. */
+export const LaneCancel = {
+  NONE: 0,
+  REQUESTED: 1,
+} as const;
+
+/** The kick-armed words (`WORD_KICK_ARMED`, `WORD_REPLY_KICK_ARMED`, `WORD_WATCH_KICK_ARMED`). */
+export const KickFlag = {
+  DISARMED: 0,
+  ARMED: 1,
+} as const;
+
+/** `WORD_FRAME_EOF`: whether the published frame is the last of its reply. */
+export const FrameEof = {
+  MORE: 0,
+  END: 1,
+} as const;
+/** `WORD_ERRNO` of a successful reply. */
+export const ERRNO_NONE = 0;
+/** `WORD_FRAME_LEN` of a reply or continuation request that carries no payload. */
+export const FRAME_LEN_NONE = 0;
+/** `WORD_PIN_DESC_ID` when no direct-plane descriptor is pinned. */
+export const PIN_DESC_NONE = 0;
+/** `WORD_ATTACH_GENERATION` / `WORD_TARGET_GENERATION` before any attach. */
+export const ATTACH_GENERATION_UNSET = 0;
+/** `WORD_OWNER_EPOCH` once the lane is owner-lost. */
+export const OWNER_EPOCH_NONE = 0;
+/** `WORD_GUEST_FRAME_SEQ` at the start of a request. */
+export const GUEST_FRAME_SEQ_START = 0;
 
 export const DoorbellState = {
   IDLE: 0,
