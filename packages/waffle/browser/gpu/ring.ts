@@ -24,6 +24,7 @@ import {
 } from "../../proc/intrinsics.js";
 
 import { descriptor } from "../../proc/intrinsics/core.js";
+import { RING_WAKE_CELL } from "../display/protocol.js";
 
 export const RECORD_RING_HEADER_BYTES = 64;
 
@@ -32,7 +33,9 @@ export const RECORD_RING_HEADER_BYTES = 64;
 // publication arbitrate through the same i64 CAS without taking the writer lock.
 const TAIL = 2;
 const WRITER = 3;
-const WAKE = 4;
+const WAKE = RING_WAKE_CELL;
+const WRITER_FREE = 0;
+const WRITER_HELD = 1;
 const COMMON_HEADER_BYTES = 8;
 const WAIT_SLICE_MS = 10;
 const integer = Number.isInteger;
@@ -44,15 +47,30 @@ const growableGetter = SharedArrayBufferConstructor
   ? descriptor(SharedArrayBufferConstructor.prototype, "growable")?.get
   : undefined;
 
+/** Discriminators of ring write, acquire and read results, and of the logical reads built on them. */
+export const RingResultKind = {
+  written: "written",
+  full: "full",
+  acquired: "acquired",
+  busy: "busy",
+  record: "record",
+  short: "short",
+  empty: "empty",
+  terminal: "terminal",
+  readerClosed: "reader-closed",
+  progress: "progress",
+} as const;
+type RingKind = typeof RingResultKind;
+
 export interface RingTerminal {
-  readonly kind: "terminal";
+  readonly kind: RingKind["terminal"];
   /** Opaque, nonzero u32 selected once by the connection owner. */
   readonly reason: number;
 }
 
 export type RingWriteResult =
-  | { readonly kind: "written" }
-  | { readonly kind: "full" }
+  | { readonly kind: RingKind["written"] }
+  | { readonly kind: RingKind["full"] }
   | RingTerminal;
 
 export interface RingWriter {
@@ -63,14 +81,14 @@ export interface RingWriter {
 }
 
 export type RingAcquireResult =
-  | { readonly kind: "acquired"; readonly writer: RingWriter }
-  | { readonly kind: "busy" }
+  | { readonly kind: RingKind["acquired"]; readonly writer: RingWriter }
+  | { readonly kind: RingKind["busy"] }
   | RingTerminal;
 
 export type RingReadResult =
-  | { readonly kind: "record"; readonly bytes: number }
-  | { readonly kind: "short"; readonly required: number }
-  | { readonly kind: "empty" }
+  | { readonly kind: RingKind["record"]; readonly bytes: number }
+  | { readonly kind: RingKind["short"]; readonly required: number }
+  | { readonly kind: RingKind["empty"] }
   | RingTerminal;
 
 export type RingWaitResult = "ok" | "not-equal" | "timed-out" | "terminal";
@@ -133,13 +151,13 @@ export class RecordRing {
       const existing = NumberConstructor((observed >> 32n) & 0xffffffffn);
       if (existing !== 0) {
         this.#wake();
-        return { kind: "terminal", reason: existing };
+        return { kind: RingResultKind.terminal, reason: existing };
       }
       const terminal = (BigIntConstructor(reason | 0) << 32n) | (observed & 0xffffffffn);
       const previous = atomicsCompareExchange(this.#publication, 0, observed, terminal);
       if (previous === observed) {
         this.#wake();
-        return { kind: "terminal", reason };
+        return { kind: RingResultKind.terminal, reason };
       }
       observed = previous;
     }
@@ -148,9 +166,9 @@ export class RecordRing {
   tryAcquireWriter(): RingAcquireResult {
     const terminal = this.terminal();
     if (terminal) return terminal;
-    const lock = atomicsCompareExchange(this.#cells, WRITER, 0, 1);
-    if (lock === 1) return { kind: "busy" };
-    if (lock !== 0) throw new ErrorConstructor("corrupt record ring writer lock");
+    const lock = atomicsCompareExchange(this.#cells, WRITER, WRITER_FREE, WRITER_HELD);
+    if (lock === WRITER_HELD) return { kind: RingResultKind.busy };
+    if (lock !== WRITER_FREE) throw new ErrorConstructor("corrupt record ring writer lock");
     let released = false;
     const writer: RingWriter = objectFreeze({
       tryWrite: (record: Uint8Array) => {
@@ -160,11 +178,11 @@ export class RecordRing {
       release: () => {
         if (released) return;
         released = true;
-        atomicsStore(this.#cells, WRITER, 0);
+        atomicsStore(this.#cells, WRITER, WRITER_FREE);
         this.#wake();
       },
     });
-    return { kind: "acquired", writer };
+    return { kind: RingResultKind.acquired, writer };
   }
 
   /**
@@ -178,7 +196,7 @@ export class RecordRing {
     const publication = atomicsLoad(this.#publication, 0);
     const head = NumberConstructor(publication & 0xffffffffn);
     let used = this.#distance(head, tail);
-    if (used === 0) return terminalFrom(publication) ?? { kind: "empty" };
+    if (used === 0) return terminalFrom(publication) ?? { kind: RingResultKind.empty };
     let offset = tail & (this.capacity - 1);
     let length = this.#recordLength(offset, used);
     const prefix = dataViewGetUint32(this.#view, offset, true);
@@ -188,14 +206,14 @@ export class RecordRing {
       tail = (tail + length) >>> 0;
       this.#consume(tail);
       used -= length;
-      if (used === 0) return terminalFrom(publication) ?? { kind: "empty" };
+      if (used === 0) return terminalFrom(publication) ?? { kind: RingResultKind.empty };
       offset = 0;
       length = this.#recordLength(offset, used);
     }
     if ((dataViewGetUint32(this.#view, offset, true) & 0xffff) === 0)
       throw new ErrorConstructor("consecutive record ring padding");
     if (length < this.recordHeaderBytes) throw new ErrorConstructor("truncated record ring header");
-    if (typedArrayLength(output) < length) return { kind: "short", required: length };
+    if (typedArrayLength(output) < length) return { kind: RingResultKind.short, required: length };
     const source = new Uint8ArrayConstructor(
       typedArrayBuffer(this.#data),
       RECORD_RING_HEADER_BYTES + offset,
@@ -203,7 +221,7 @@ export class RecordRing {
     );
     typedArraySet(output, source);
     this.#consume((tail + length) >>> 0);
-    return { kind: "record", bytes: length };
+    return { kind: RingResultKind.record, bytes: length };
   }
 
   /**
@@ -250,13 +268,13 @@ export class RecordRing {
     const offset = head & (this.capacity - 1);
     const remainder = this.capacity - offset;
     const padding = length > remainder ? remainder : 0;
-    if (free < padding || (padding === 0 && free < length)) return { kind: "full" };
+    if (free < padding || (padding === 0 && free < length)) return { kind: RingResultKind.full };
     if (padding > 0) {
       dataViewSetUint32(this.#view, offset, 0, true);
       dataViewSetUint32(this.#view, offset + 4, padding, true);
       if (free < padding + length) {
         const stopped = this.#publish(head, padding);
-        return stopped ?? { kind: "full" };
+        return stopped ?? { kind: RingResultKind.full };
       }
     }
     const at = padding > 0 ? 0 : offset;
@@ -268,7 +286,7 @@ export class RecordRing {
       dataViewGetUint32(this.#view, at + 4, true) !== length
     )
       throw new RangeErrorConstructor("record ring source header changed during copying");
-    return this.#publish(head, padding + length) ?? { kind: "written" };
+    return this.#publish(head, padding + length) ?? { kind: RingResultKind.written };
   }
 
   #publish(head: number, bytes: number): RingTerminal | undefined {
@@ -325,7 +343,7 @@ export class RecordRing {
 
 function terminalFrom(publication: bigint): RingTerminal | undefined {
   const reason = NumberConstructor((publication >> 32n) & 0xffffffffn);
-  return reason === 0 ? undefined : { kind: "terminal", reason };
+  return reason === 0 ? undefined : { kind: RingResultKind.terminal, reason };
 }
 
 function waitSlice(seen: number, timeoutMs: number): number {

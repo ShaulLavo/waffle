@@ -1,12 +1,12 @@
 import { validGraphicsOpen } from "../display/open.js";
-import type { GraphicsOpen } from "../display/protocol.js";
+import { OpenControl, OpenStatus, type GraphicsOpen } from "../display/protocol.js";
 import type { GpuServiceRequest, GpuServiceReply } from "../display/service-protocol.js";
 import type { ServiceAccess } from "../display/service-readers.js";
 import { ConnectionAccess, accessed } from "./access.js";
 import { GpuConnection, GpuScheduler } from "./scheduler.js";
 import { RecordRing } from "./ring.js";
 import { gpuPayloadLayout } from "../display/generated/graphics-layout.js";
-import { GPU_TERMINAL, ServiceCredit } from "./protocol.js";
+import { GPU_ERRNO, GPU_TERMINAL, ServiceCredit } from "./protocol.js";
 import { GpuSurfaces, type SurfaceConnection } from "./surfaces.js";
 import type { SurfaceTarget } from "./replay.js";
 
@@ -147,12 +147,12 @@ export class GpuService {
     if (!grant.access.live || !this.#acceptingSurfaces()) return;
     if (!valid) return;
     if (!attached) {
-      failOpen(open, -64, GPU_TERMINAL.service);
+      failOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.service);
       return;
     }
     const control = new Int32Array(open.control);
-    if (Atomics.load(control, 0) !== 0) {
-      failOpen(open, -64, GPU_TERMINAL.revoked);
+    if (Atomics.load(control, OpenControl.status) !== OpenStatus.pending) {
+      failOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.revoked);
       return;
     }
     if (!this.#root) {
@@ -160,7 +160,7 @@ export class GpuService {
       return;
     }
     if (this.#connections.size >= 8 || this.#connections.has(key(message.grant, open.id))) {
-      failOpen(open, -48, GPU_TERMINAL.resource);
+      failOpen(open, GPU_ERRNO.resource, GPU_TERMINAL.resource);
       return;
     }
     let connection: GpuConnection | undefined;
@@ -197,11 +197,18 @@ export class GpuService {
       grant.opening.delete(open);
       this.#scheduler.add(connection);
       if (!grant.access.live) return;
-      if (Atomics.compareExchange(control, 0, 0, 1) !== 0) {
+      if (
+        Atomics.compareExchange(
+          control,
+          OpenControl.status,
+          OpenStatus.pending,
+          OpenStatus.open,
+        ) !== OpenStatus.pending
+      ) {
         this.#seal(owner, GPU_TERMINAL.revoked);
         return;
       }
-      Atomics.notify(control, 0);
+      Atomics.notify(control, OpenControl.status);
       this.#schedule();
     } catch {
       access.seal();
@@ -209,7 +216,7 @@ export class GpuService {
         connection?.completions.finishRetirement(GPU_TERMINAL.service);
         return undefined;
       });
-      failOpen(open, -64, GPU_TERMINAL.service);
+      failOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.service);
     }
   }
   #acceptingSurfaces(): boolean {
@@ -344,7 +351,7 @@ export class GpuService {
   }
   #readyGrant(id: number, grant: GrantOwner): void {
     if (grant.phase !== "sealed" || grant.access.active) return;
-    for (const open of grant.opening) failOpen(open, -64, GPU_TERMINAL.revoked);
+    for (const open of grant.opening) failOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.revoked);
     grant.opening.clear();
     const owned = Array.from(this.#connections.values()).filter((owner) => owner.grant === id);
     if (owned.some((owner) => owner.phase === "retained")) {
@@ -361,16 +368,16 @@ export class GpuService {
     try {
       this.#cleanupConnection(owner, reason);
       const selected = new RecordRing(owner.open.commands, 8).terminal()?.reason ?? reason;
-      Atomics.store(owner.control, 1, selected);
-      const previous = Atomics.load(owner.control, 0);
+      Atomics.store(owner.control, OpenControl.reason, selected);
+      const previous = Atomics.load(owner.control, OpenControl.status);
       if (previous >= 0)
         Atomics.compareExchange(
           owner.control,
-          0,
+          OpenControl.status,
           previous,
-          selected === GPU_TERMINAL.resource ? -48 : -64,
+          selected === GPU_TERMINAL.resource ? GPU_ERRNO.resource : GPU_ERRNO.terminal,
         );
-      Atomics.notify(owner.control, 0);
+      Atomics.notify(owner.control, OpenControl.status);
       owner.phase = "retired";
       this.#connections.delete(key(owner.grant, owner.id));
       this.send({ type: "closed", grant: owner.grant, id: owner.id });
@@ -466,11 +473,12 @@ function failOpen(open: GraphicsOpen, errno: number, reason: number): void {
   new RecordRing(open.replies, 16).terminate(selected);
   Atomics.store(new Int32Array(open.arena, gpuPayloadLayout.terminalOffset, 1), 0, selected);
   const control = new Int32Array(open.control);
-  Atomics.store(control, 1, selected);
+  Atomics.store(control, OpenControl.reason, selected);
   let openErrno = errno;
-  if (selected !== reason) openErrno = selected === GPU_TERMINAL.resource ? -48 : -64;
-  Atomics.compareExchange(control, 0, 0, openErrno);
-  Atomics.notify(control, 0);
+  if (selected !== reason)
+    openErrno = selected === GPU_TERMINAL.resource ? GPU_ERRNO.resource : GPU_ERRNO.terminal;
+  Atomics.compareExchange(control, OpenControl.status, OpenStatus.pending, openErrno);
+  Atomics.notify(control, OpenControl.status);
 }
 
 function nativeRoot(): object | undefined {

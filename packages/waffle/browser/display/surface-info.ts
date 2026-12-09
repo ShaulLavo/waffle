@@ -1,14 +1,15 @@
 import { atomicsLoad, dataViewSetUint32 } from "../../proc/intrinsics.js";
+import { SurfaceInfoCell } from "./protocol.js";
 
 export function readSurfaceInfo(info: Int32Array, output: DataView): number {
   for (let attempt = 0; attempt < 16; attempt++) {
-    const version = atomicsLoad(info, 0);
+    const version = atomicsLoad(info, SurfaceInfoCell.version);
     if (version & 1) continue;
-    const width = atomicsLoad(info, 1),
-      height = atomicsLoad(info, 2);
-    const scale = atomicsLoad(info, 3),
-      flags = atomicsLoad(info, 4);
-    if (version !== atomicsLoad(info, 0)) continue;
+    const width = atomicsLoad(info, SurfaceInfoCell.width),
+      height = atomicsLoad(info, SurfaceInfoCell.height);
+    const scale = atomicsLoad(info, SurfaceInfoCell.scale),
+      flags = atomicsLoad(info, SurfaceInfoCell.flags);
+    if (version !== atomicsLoad(info, SurfaceInfoCell.version)) continue;
     dataViewSetUint32(output, 0, width, true);
     dataViewSetUint32(output, 4, height, true);
     dataViewSetUint32(output, 8, scale, true);
