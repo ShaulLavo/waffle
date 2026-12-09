@@ -1,8 +1,8 @@
 import { LifetimeAnchors, lifetimeLocks, type LifetimeArm } from "../../core/lifetime.js";
 import {
   bunWorkers,
+  WorkerLifetimeType,
   type WorkerLifetimeReply,
-  WorkerLifetimeMessage,
 } from "../../core/worker-exit-lock.js";
 import type { MemberLease } from "../../group/state.js";
 import type { LaunchedTicket } from "../../memory/reservations.js";
@@ -438,7 +438,7 @@ export interface StopDrain {
 function isWorkerLifetimeReply(
   data: RuntimeWorkerMessage | undefined,
 ): data is WorkerLifetimeReply {
-  return typeof data === "object" && data !== null && data.type === WorkerLifetimeMessage.REPLY;
+  return typeof data === "object" && data !== null && data.type === WorkerLifetimeType.REPORT;
 }
 
 /** Messages posted once the guest can no longer run. */

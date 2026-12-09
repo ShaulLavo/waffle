@@ -142,7 +142,7 @@ function stubTestFs(
   ttySlave?: { readonly slot: number; readonly generation: number },
 ): void {
   fs.preopen = () => 1;
-  fs.retain = () => {};
+  fs.retain = (handle: number) => handle;
   fs.release = () => {};
   if (!ttySlave) return;
   fs.resolve = () => ({ parent: 1, name: "pts", node: 2 });

@@ -80,6 +80,26 @@ export const WORD_KICK_ARMED = 34;
 export const WORD_REPLY_KICK_ARMED = 35;
 /** Mixed-poll VFS watch kick flag (`1` = guest wants a coalesced Page `watch-wake` -> `directory.wake`). */
 export const WORD_WATCH_KICK_ARMED = 36;
+/**
+ * The WASI rights a request runs under: up to `GRANT_REQUIREMENT_SLOTS` requirements from
+ * `WORD_GRANT_REQUIREMENTS`, `GrantRequirementWord.STRIDE` words each. A requirement names a
+ * descriptor slot, its incarnation (`0`: any) and the rights the slot's exact grant must hold
+ * (`GRANT_RIGHT_NONE`: unused). The kernel checks every requirement when it starts serving the
+ * request. With `GRANT_RIGHT_ANY_OF` set, any one of the named rights suffices.
+ */
+export const WORD_GRANT_REQUIREMENTS = 37;
+export const GrantRequirementWord = {
+  FD: 0,
+  INCARNATION: 1,
+  RIGHT_LO: 2,
+  RIGHT_HI: 3,
+  STRIDE: 4,
+} as const;
+export const GRANT_REQUIREMENT_SLOTS = 2;
+/** The rights word of an unused requirement. */
+export const GRANT_RIGHT_NONE = 0n;
+/** Rights-word flag: any one of the named rights authorizes the request (rights use bits 0-33). */
+export const GRANT_RIGHT_ANY_OF = 1n << 63n;
 
 export const LaneState = {
   IDLE: 0,
@@ -133,6 +153,10 @@ export const VfsOpcode = {
   // 1 (STAT) and 3 (OPEN) were retired in favor of STAT_AT and OPENAT with dirFd = -1.
   FSTAT: 2,
   CLOSE: 4,
+  /**
+   * Duplicate slot `arg0` (`flags`: `encodeDupFlags` bits). `res` is the new fd and the payload
+   * the new slot's `encodeSlotDescription`.
+   */
   DUP: 5,
   READ: 6,
   PREAD: 7,
@@ -147,6 +171,11 @@ export const VfsOpcode = {
   READ_FILE_FUSED: 26,
   // Phase 2 canonical semantics (K5-K9)
   DUP2: 27,
+  /**
+   * `fcntl` on slot `arg0`; `flags` is the `FcntlFdCmd`, `arg1` its argument and `arg2` the
+   * expected slot incarnation (`0` for any). `F_SETFD` and `F_SETFL` reply with the slot's
+   * generation step in `res` (`packGenerationStep`: before in the low 32 bits, after in the high).
+   */
   FCNTL_FD: 28,
   CHDIR: 29,
   GETCWD: 30,
@@ -204,6 +233,18 @@ export const VfsOpcode = {
    * descriptor `arg0`.
    */
   FCHDIR: 72,
+  /**
+   * Describe slot `arg0` of the calling process (`arg1`: expected slot incarnation, `0` for any):
+   * `res` is the fd; the payload is `encodeSlotDescription`, including the slot generation the
+   * description is exact for.
+   */
+  DESCRIBE_SLOT: 73,
+  /**
+   * Narrow the WASI grant of slot `arg0 & 0xffffffff` (expected slot incarnation `arg0 >> 32`,
+   * `0` for any) to base `arg1` and inheriting `arg2`; `flags` are `NarrowGrantFlag` bits. A
+   * non-empty payload names the slot's preopen, once. Replies as `DESCRIBE_SLOT` afterwards.
+   */
+  NARROW_GRANT: 74,
 } as const;
 
 /**
@@ -285,6 +326,19 @@ export const OpenFlagBit = {
   SEARCH: 1 << 13,
   /** Reopen `arg0`'s open inode as a fresh independent OFD (`payload` must be empty). */
   EMPTY_PATH: 1 << 14,
+  /**
+   * WASI `path_open`: the payload starts with the `GrantRequestLayout` rights request (24 bytes:
+   * rights base and inheriting as little-endian u64, then the authority slot's fd as i32 and its
+   * incarnation as u32, `0` for any). The kernel authorizes the rights against the authority
+   * slot's grant (not `arg0`'s), when the open starts and again at its commit, and sets them as
+   * the new slot's grant. `res` is the new fd and the payload its `encodeSlotDescription`.
+   */
+  WASI_GRANT: 1 << 15,
+} as const;
+
+export const NarrowGrantFlag = {
+  /** Also narrow the slot's kernel rights to the projection of the new base (`fd_fdstat_set_rights`). */
+  KERNEL_RIGHTS: 1,
 } as const;
 
 /** The access bits an open request carries; a search open carries neither read nor write. */
@@ -320,7 +374,6 @@ export const FcntlFdCmd = {
   F_GETFL: 3,
   F_SETFL: 4,
   F_DUPFD_CLOEXEC: 5,
-  ATTENUATE_RIGHTS: 6,
 } as const;
 
 export const FcntlLockCmd = {

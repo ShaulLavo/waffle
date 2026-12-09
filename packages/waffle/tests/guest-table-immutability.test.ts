@@ -4,7 +4,6 @@ import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
-import { WorkerLifetimeMessage } from "../core/worker-exit-lock.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
@@ -48,7 +47,6 @@ const TABLES: Readonly<Record<string, object>> = {
   IdentityCounter,
   LaneCancel,
   FrameEof,
-  WorkerLifetimeMessage,
   DriverKind,
   LockStyle,
   StorageBackend,

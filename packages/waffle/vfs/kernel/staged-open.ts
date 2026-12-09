@@ -1000,7 +1000,7 @@ export async function collectStagedVfsEntries(
     });
   }
   for (let i = 0; i < virtualFdsToClose.length; i++) {
-    await fds.close(virtualFdsToClose[i]!);
+    fds.close(virtualFdsToClose[i]!);
   }
   vfsEntries.sort((a, b) => a.fd - b.fd);
   return vfsEntries;

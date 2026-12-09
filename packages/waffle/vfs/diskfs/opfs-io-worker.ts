@@ -1,7 +1,7 @@
 import {
   reportWorkerLifetime,
+  WorkerLifetimeType,
   type HoldWorkerLifetime,
-  WorkerLifetimeMessage,
 } from "../../core/worker-exit-lock.js";
 import { BLOCK_SIZE } from "../types.js";
 import { BLOCKS_PER_EXTENT, decodeSuperblockSlot } from "./format.js";
@@ -643,7 +643,7 @@ export function installOpfsIoWorker(scope: {
       | HoldWorkerLifetime
       | { readonly type?: string; readonly port?: MessagePort }
       | null;
-    if (msg?.type === WorkerLifetimeMessage.HOLD && "arm" in msg) {
+    if (msg?.type === WorkerLifetimeType.HOLD && "arm" in msg) {
       reportWorkerLifetime(msg, (reply) => scope.postMessage?.(reply));
       return;
     }

@@ -27,7 +27,7 @@ function run(module: WebAssembly.Module, executor: WorkerExecutor, observe = tru
       ...executor,
       setup(context) {
         context.fs.preopen = () => 1;
-        context.fs.retain = () => {};
+        context.fs.retain = (handle) => handle;
         context.fs.release = () => {};
         executor.setup?.(context);
       },

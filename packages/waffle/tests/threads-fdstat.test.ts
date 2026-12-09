@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Resource, Stream } from "../core/descriptors.ts";
+import { RIGHTS_ALL } from "../core/rights.ts";
 import { compileThreadGuest } from "../thread/guest-module.ts";
 import { markStarted, readOutcome, claimOutcome, processOutcome } from "../proc/outcome.ts";
 import { guestFixture } from "./threads-guest-fixture.ts";
@@ -7,6 +8,8 @@ import { guestModule, i32, call, store } from "./threads-guest-module.ts";
 
 const rightsBase = 0xfedcba9876543210n;
 const rightsInheriting = 0x8123456789abcdefn;
+const fileRightsBase = RIGHTS_ALL & 0x1a5a5a5an;
+const fileRightsInheriting = RIGHTS_ALL & 0x05a5a5a5n;
 const fdstatImport = { name: "fd_fdstat_get", params: [0x7f, 0x7f] };
 const query = (fd: number, out: number, index = 0) => i32(fd).concat(i32(out), call(index));
 type Fixture = Awaited<ReturnType<typeof guestFixture>>;
@@ -81,12 +84,12 @@ for (const kind of ["file", "directory", "pipe", "terminal", "device", "socket"]
   });
 }
 
-test("real guest/lane/service fdstat preserves unsigned 64-bit rights and current APPEND flags", async () => {
+test("real guest/lane/service fdstat reports the kernel-held rights and current APPEND flags", async () => {
   const fixture = await guestFixture();
   try {
     const entry = fixture.descriptors.get(fixture.fd)!;
-    entry.rightsBase = rightsBase;
-    entry.rightsInheriting = rightsInheriting;
+    // A kernel-backed descriptor's rights are the slot's grant, which only the kernel narrows.
+    expect(fixture.descriptors.setRights(fixture.fd, fileRightsBase, fileRightsInheriting)).toBe(0);
     fixture.client.seek(fixture.resource.handle, 19n, "set");
     expect(fixture.client.setFileFlags(fixture.resource.handle, 5)).toBe(0);
     Object.assign(fixture.resource, { append: true, fdflags: 30 });
@@ -106,14 +109,14 @@ test("real guest/lane/service fdstat preserves unsigned 64-bit rights and curren
     expect(record(fixture.memory, 256)).toEqual({
       filetype: 4,
       flags: 31,
-      rightsBase,
-      rightsInheriting,
+      rightsBase: fileRightsBase,
+      rightsInheriting: fileRightsInheriting,
     });
     expect(record(fixture.memory, 280)).toEqual({
       filetype: 4,
       flags: 30,
-      rightsBase,
-      rightsInheriting,
+      rightsBase: fileRightsBase,
+      rightsInheriting: fileRightsInheriting,
     });
     expect(new Uint8Array(fixture.memory.buffer)[255]).toBe(77);
     expect(new Uint8Array(fixture.memory.buffer)[304]).toBe(77);

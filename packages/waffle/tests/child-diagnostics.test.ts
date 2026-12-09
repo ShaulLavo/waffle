@@ -46,7 +46,7 @@ test("generic child error writes the complete diagnostic before closing inherite
       {
         setup({ fs }) {
           fs.preopen = () => 1;
-          fs.retain = () => {};
+          fs.retain = (handle) => handle;
           fs.release = () => {};
         },
         stdio: {

@@ -48,7 +48,7 @@ self.onmessage = ({ data }: MessageEvent<RuntimeWorkerRequest & { gate: SharedAr
     {
       setup({ fs }) {
         fs.preopen = () => 1;
-        fs.retain = () => {};
+        fs.retain = (handle) => handle;
         fs.release = () => {};
       },
       namespaces(context) {

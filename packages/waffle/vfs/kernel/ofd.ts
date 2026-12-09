@@ -2,6 +2,15 @@ import { OpenAccess } from "../../core/open-access.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { LockIdentity, VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
+import {
+  GrantTarget,
+  UNRESTRICTED_GRANT,
+  grantWithinKernelRights,
+  type GrantTargetValue,
+  narrowGrant,
+  wasiRightsToKernelMask,
+  type SlotGrant,
+} from "./grant.js";
 import { PollEvent } from "./readiness.js";
 import {
   FD_RIGHT_IOCTL,
@@ -390,20 +399,65 @@ export interface ProcessFdEntry {
   readonly slotIncarnation: number;
   readonly ofd: CanonicalOfd;
   cloexec: boolean;
+  /** Kernel `FD_RIGHT_*` mask that fs-lane operations check; the projection of `grant`. */
   rights: bigint;
+  /** The slot's exact WASI grant (see `SlotGrant`). */
+  grant: SlotGrant;
+}
+
+/** Options for an operation that installs a slot. */
+export interface SlotInstallOptions {
+  readonly cloexec?: boolean;
+  readonly rights?: bigint;
+  readonly retain?: boolean;
+  /** The WASI grant the creating operation sets (unrestricted when absent), bounded by `rights`. */
+  readonly grant?: SlotGrant;
+}
+
+/** Everything a lane needs to materialize slot `fd` (one describe lane operation). */
+export interface SlotDescription {
+  readonly fd: number;
+  /** The slot generation this description is exact for (`0` without a shared slot table). */
+  readonly generation: number;
+  readonly slotIncarnation: number;
+  readonly kind: SlotKindValue;
+  readonly endpointId: number;
+  readonly cloexec: boolean;
+  /** The slot's published direct-plane access bits (`SlotAccess`) at `generation`. */
+  readonly access: number;
+  readonly grant: SlotGrant;
+}
+
+/**
+ * The slot generations just before and just after one flag change (`F_SETFD`/`F_SETFL`), read in
+ * the same kernel turn: a lane whose cached grant is exact for `before` stays exact for `after`,
+ * because the change touched no grant.
+ */
+export interface GenerationStep {
+  readonly before: number;
+  readonly after: number;
+}
+
+function isSocketResource(ofd: CanonicalOfd): boolean {
+  return ofd.resource.kind === OfdResourceKind.SOCKET_END;
+}
+
+/** The grant a new slot holds: the requested one (or unrestricted), within its kernel rights. */
+function installGrant(ofd: CanonicalOfd, rights: bigint, requested?: SlotGrant): SlotGrant {
+  return grantWithinKernelRights(requested ?? UNRESTRICTED_GRANT, rights, grantTargetOf(ofd));
+}
+
+function grantTargetOf(ofd: CanonicalOfd): GrantTargetValue {
+  const res = ofd.resource;
+  if (res.kind === OfdResourceKind.SOCKET_END) return GrantTarget.SOCKET;
+  if (res.kind === OfdResourceKind.VFS && res.file.directory) return GrantTarget.DIRECTORY;
+  return GrantTarget.FILE;
 }
 
 /** Pre-reserved FD slot that commits atomically without stranding accepted resources on EMFILE. */
 export interface FdSlotReservation {
   readonly fd: number;
-  commit(
-    ofd: CanonicalOfd,
-    options?: {
-      readonly cloexec?: boolean;
-      readonly rights?: bigint;
-      readonly retain?: boolean;
-    },
-  ): number;
+  commit(ofd: CanonicalOfd, options?: SlotInstallOptions): number;
   release(): void;
 }
 
@@ -416,6 +470,12 @@ function accessStatusBits(ofd: CanonicalOfd): number {
   if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY;
   if (res.file.access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY;
   return STATUS_FLAG_RDWR;
+}
+
+/** A duplicate is never itself a preopen: preopen discovery belongs to the announced slot. */
+function withoutPreopen(grant: SlotGrant): SlotGrant {
+  if (grant.preopen === undefined) return grant;
+  return { base: grant.base, inheriting: grant.inheriting };
 }
 
 /** Non-zero 32-bit slot incarnation derived from a monotonic 64-bit `ProcessFdEntry.slotId`. */
@@ -454,6 +514,8 @@ export class ProcessFdTable {
   /** Deferred POSIX lock release targets recorded while `staged === true` and flushed on commit. */
   private readonly deferredLockReleases = new Map<string, LockIdentity>();
   private exited = false;
+  private readonly reclaiming = new Set<Promise<void>>();
+  private reclaimFailures: unknown[] = [];
 
   constructor(pid: number, locks?: VfsLockManager, options?: ProcessFdTableOptions) {
     this.lockOwnerPid = options?.lockOwnerPid ?? pid;
@@ -615,6 +677,22 @@ export class ProcessFdTable {
     return entry;
   }
 
+  /**
+   * Refuse a request that runs under WASI `right` unless slot `fd` (still at `incarnation`, `0`:
+   * any) holds it in its exact grant (every bit, or with `anyOf` at least one): the request is
+   * authorized when it starts, not by the coarse `FD_RIGHT_*` bits its operation checks.
+   */
+  requireWasiRight(fd: number, incarnation: number, right: bigint, anyOf = false): void {
+    const entry = this.require(fd);
+    if (incarnation !== 0 && entry.slotIncarnation !== incarnation) {
+      throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} was replaced`);
+    }
+    const held = entry.grant.base & right;
+    if (anyOf ? held === 0n : held !== right) {
+      throw new VfsErrnoError(Errno.ENOTCAPABLE, `Descriptor ${fd} grant lacks the right`);
+    }
+  }
+
   private requireGrant(
     fd: number,
     requiredRight?: bigint,
@@ -659,13 +737,15 @@ export class ProcessFdTable {
         if (options?.retain) ofd.retain();
         ofd.attachDropHooks(this.pinRegistry, this.onLastRef, this.onLastFdClosed);
         const slotId = allocateFdSlotId();
+        const rights = options?.rights ?? FD_RIGHTS_ALL;
         const entry: ProcessFdEntry = {
           fd,
           slotId,
           slotIncarnation: slotIncarnationOf(slotId),
           ofd,
           cloexec: Boolean(options?.cloexec),
-          rights: options?.rights ?? FD_RIGHTS_ALL,
+          rights,
+          grant: installGrant(ofd, rights, options?.grant),
         };
         this.entries.set(fd, entry);
         ofd.bindSlotTable(this);
@@ -681,15 +761,7 @@ export class ProcessFdTable {
   }
 
   /** Install a newly created (already refcount=1) or retained OFD at the lowest free fd >= minFd. */
-  install(
-    ofd: CanonicalOfd,
-    options?: {
-      readonly minFd?: number;
-      readonly cloexec?: boolean;
-      readonly rights?: bigint;
-      readonly retain?: boolean;
-    },
-  ): number {
+  install(ofd: CanonicalOfd, options?: SlotInstallOptions & { readonly minFd?: number }): number {
     const slot = this.reserveSlot(options?.minFd ?? 0);
     try {
       return slot.commit(ofd, options);
@@ -699,16 +771,11 @@ export class ProcessFdTable {
     }
   }
 
-  /** Install at an exact fd number (used for stdio 0/1/2 or dup2/dup3). */
-  async installAt(
-    targetFd: number,
-    ofd: CanonicalOfd,
-    options?: {
-      readonly cloexec?: boolean;
-      readonly rights?: bigint;
-      readonly retain?: boolean;
-    },
-  ): Promise<number> {
+  /**
+   * Install at an exact fd number (used for stdio 0/1/2 or dup2/dup3). The replacement commits
+   * synchronously; the replaced entry's last-reference reclamation runs afterwards (`reclaimed`).
+   */
+  installAt(targetFd: number, ofd: CanonicalOfd, options?: SlotInstallOptions): number {
     if (!Number.isInteger(targetFd) || targetFd < 0 || targetFd >= this.maxFds) {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${targetFd}`);
     }
@@ -719,47 +786,56 @@ export class ProcessFdTable {
     ofd.attachDropHooks(this.pinRegistry, this.onLastRef, this.onLastFdClosed);
     const prev = this.entries.get(targetFd);
     const slotId = allocateFdSlotId();
+    const rights = options?.rights ?? FD_RIGHTS_ALL;
     const next: ProcessFdEntry = {
       fd: targetFd,
       slotId,
       slotIncarnation: slotIncarnationOf(slotId),
       ofd,
       cloexec: Boolean(options?.cloexec),
-      rights: options?.rights ?? FD_RIGHTS_ALL,
+      rights,
+      grant: installGrant(ofd, rights, options?.grant),
     };
     this.entries.set(targetFd, next);
     if (prev) prev.ofd.unbindSlotTable(this);
     ofd.bindSlotTable(this);
     this.syncSlot(next);
-    if (prev) {
-      await this.releaseEntry(prev);
-    }
+    if (prev) this.reclaimEntry(prev);
     return targetFd;
   }
 
-  /** `dup` / `F_DUPFD` / `F_DUPFD_CLOEXEC`: share OFD with optional source-incarnation check and atomic rights attenuation. */
+  /**
+   * `dup` / `F_DUPFD` / `F_DUPFD_CLOEXEC`: share the OFD and copy the grant, with an optional
+   * source-incarnation check and an atomic narrowing of the new slot's WASI rights base.
+   */
   dup(
     oldFd: number,
     options?: {
       readonly minFd?: number;
       readonly cloexec?: boolean;
       readonly expectedSrcIncarnation?: number;
-      readonly attenuateRights?: bigint;
+      readonly attenuateWasiBase?: bigint;
     },
   ): number {
     const src = this.requireGrant(oldFd, undefined, options?.expectedSrcIncarnation);
+    const attenuate = options?.attenuateWasiBase;
     const rights =
-      options?.attenuateRights !== undefined ? src.rights & options.attenuateRights : src.rights;
+      attenuate === undefined
+        ? src.rights
+        : src.rights & wasiRightsToKernelMask(attenuate, isSocketResource(src.ofd));
+    const grant =
+      attenuate === undefined ? src.grant : narrowGrant(src.grant, attenuate, src.grant.inheriting);
     return this.install(src.ofd, {
       minFd: options?.minFd ?? 0,
       cloexec: options?.cloexec ?? false,
       rights,
+      grant: withoutPreopen(grant),
       retain: true,
     });
   }
 
   /** `dup2` / `dup3`: atomically replace `newFd` sharing `oldFd`'s OFD, verifying source and optional dest incarnations. */
-  async dup2(
+  dup2(
     oldFd: number,
     newFd: number,
     options?: {
@@ -768,7 +844,7 @@ export class ProcessFdTable {
       readonly expectedSrcIncarnation?: number;
       readonly expectedDestIncarnation?: number;
     },
-  ): Promise<number> {
+  ): number {
     const src = this.require(oldFd);
     const expectedSrc = options?.expectedSrcIncarnation;
     if (expectedSrc !== undefined && expectedSrc !== 0 && src.slotIncarnation !== expectedSrc) {
@@ -793,38 +869,88 @@ export class ProcessFdTable {
     return this.installAt(newFd, src.ofd, {
       cloexec: options?.cloexec ?? false,
       rights: src.rights,
+      grant: withoutPreopen(src.grant),
       retain: true,
     });
   }
 
   /** POSIX `posix_spawn_file_actions_adddup2`: clears `FD_CLOEXEC` even when `oldFd === newFd`. */
-  async dup2ForSpawn(oldFd: number, newFd: number): Promise<ProcessFdEntry> {
+  dup2ForSpawn(oldFd: number, newFd: number): ProcessFdEntry {
     const src = this.require(oldFd);
     if (oldFd === newFd) {
       src.cloexec = false;
       this.syncSlot(src);
       return src;
     }
-    await this.dup2(oldFd, newFd, { cloexec: false });
+    this.dup2(oldFd, newFd, { cloexec: false });
     return this.require(newFd);
   }
 
-  /** Monotonically attenuate descriptor rights (Zircon/WASI rule: never escalate). */
-  attenuateRights(fd: number, keepMask: bigint, expectedIncarnation?: number): bigint {
-    const entry = this.requireGrant(fd, undefined, expectedIncarnation);
-    entry.rights = entry.rights & keepMask;
+  /**
+   * Narrow slot `fd`'s WASI grant to `base`/`inheriting` (never widens), and with `kernelRights`
+   * its kernel rights to the projection of the new base; name the slot's preopen once when
+   * `preopen` is given. Every
+   * call republishes the slot, bumping its generation, so a lane caching the grant refetches it.
+   */
+  narrowGrant(
+    fd: number,
+    base: bigint,
+    inheriting: bigint,
+    options?: {
+      readonly preopen?: string;
+      readonly expectedIncarnation?: number;
+      /** Narrow the kernel rights to the new base's projection as well. */
+      readonly kernelRights?: boolean;
+    },
+  ): SlotDescription {
+    const entry = this.requireGrant(fd, undefined, options?.expectedIncarnation);
+    const preopen = options?.preopen;
+    if (
+      preopen !== undefined &&
+      entry.grant.preopen !== undefined &&
+      entry.grant.preopen !== preopen
+    ) {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        `Descriptor ${fd} is already preopen ${entry.grant.preopen}`,
+      );
+    }
+    const narrowed = narrowGrant(entry.grant, base, inheriting);
+    entry.grant = preopen === undefined ? narrowed : { ...narrowed, preopen };
+    if (options?.kernelRights) {
+      entry.rights &= wasiRightsToKernelMask(entry.grant.base, isSocketResource(entry.ofd));
+    }
     this.syncSlot(entry);
-    return entry.rights;
+    return this.describe(fd);
+  }
+
+  /** The current grant and identity of slot `fd`, as one lane reply describes it. */
+  describe(fd: number, expectedIncarnation?: number): SlotDescription {
+    const entry = this.requireGrant(fd, undefined, expectedIncarnation);
+    const meta = slotMetaForResource(entry.ofd.resource);
+    return {
+      fd,
+      generation: this.slotGeneration(fd),
+      slotIncarnation: entry.slotIncarnation,
+      kind: meta.kind,
+      endpointId: meta.endpointId,
+      cloexec: entry.cloexec,
+      access: rightsToSlotAccess(entry.rights) & meta.accessMask,
+      grant: entry.grant,
+    };
   }
 
   getFdFlags(fd: number): number {
     return this.require(fd).cloexec ? FD_FLAG_CLOEXEC : 0;
   }
 
-  setFdFlags(fd: number, flags: number, expectedIncarnation?: number): void {
+  /** Set slot `fd`'s close-on-exec flag; returns the generation step the change made. */
+  setFdFlags(fd: number, flags: number, expectedIncarnation?: number): GenerationStep {
     const entry = this.requireGrant(fd, undefined, expectedIncarnation);
+    const before = this.slotGeneration(fd);
     entry.cloexec = (flags & FD_FLAG_CLOEXEC) !== 0;
     this.syncSlot(entry);
+    return { before, after: this.slotGeneration(fd) };
   }
 
   getStatusFlags(fd: number): number {
@@ -838,13 +964,24 @@ export class ProcessFdTable {
     return flags;
   }
 
-  setStatusFlags(fd: number, flags: number, expectedIncarnation?: number): void {
+  /**
+   * Set slot `fd`'s open file description status flags; returns the generation step the change
+   * made to slot `fd` (every slot bound to the description republishes).
+   */
+  setStatusFlags(fd: number, flags: number, expectedIncarnation?: number): GenerationStep {
     const ofd = this.requireGrant(fd, FD_RIGHT_SET_FLAGS, expectedIncarnation).ofd;
+    const before = this.slotGeneration(fd);
     ofd.nonBlock = (flags & STATUS_FLAG_NONBLOCK) !== 0;
     if (ofd.resource.kind === OfdResourceKind.VFS) {
       ofd.resource.file.setAppend((flags & STATUS_FLAG_APPEND) !== 0);
     }
     ofd.syncBoundSlotTables();
+    return { before, after: this.slotGeneration(fd) };
+  }
+
+  /** Slot `fd`'s seqlock generation (`0` without a shared slot table). */
+  private slotGeneration(fd: number): number {
+    return this._slotTable?.generation(fd) ?? 0;
   }
 
   /**
@@ -983,6 +1120,7 @@ export class ProcessFdTable {
         ofd: entry.ofd,
         cloexec: !renumber && entry.cloexec,
         rights: entry.rights,
+        grant: entry.grant,
       };
       child.entries.set(fd, cloned);
       entry.ofd.bindSlotTable(child);
@@ -1004,7 +1142,7 @@ export class ProcessFdTable {
   }
 
   /** Close every open descriptor >= `lowFd` (`posix_spawn_file_actions_addclosefrom_np`). */
-  async closeFrom(lowFd: number): Promise<void> {
+  closeFrom(lowFd: number): void {
     if (!Number.isInteger(lowFd) || lowFd < 0) {
       throw new VfsErrnoError(Errno.EBADF, `Invalid closefrom descriptor ${lowFd}`);
     }
@@ -1016,7 +1154,8 @@ export class ProcessFdTable {
       this.dirtySlots?.add(entry.fd);
       this.slotTable?.clearSlot(entry.fd);
     }
-    await this.releaseDetachedEntries(detached);
+    for (const entry of detached) this.cancelWaitersForEntry(entry);
+    for (const entry of detached) this.reclaimEntry(entry);
   }
 
   /** Release entries detached by `detachCloexec()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
@@ -1034,8 +1173,12 @@ export class ProcessFdTable {
     }
   }
 
-  /** Close a single descriptor, enforcing POSIX close-any record lock release for this task. */
-  async close(fd: number, expectedIncarnation?: number): Promise<void> {
+  /**
+   * Close a single descriptor, enforcing POSIX close-any record lock release for this task. The
+   * slot is removed synchronously (the commit point a request replies at); last-reference
+   * reclamation (I1 pin wait, EOF, holder release) runs afterwards and is observed by `reclaimed`.
+   */
+  close(fd: number, expectedIncarnation?: number): void {
     const entry = this.entries.get(fd);
     if (!entry) throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
     if (
@@ -1049,7 +1192,22 @@ export class ProcessFdTable {
     entry.ofd.unbindSlotTable(this);
     this.dirtySlots?.add(fd);
     this.slotTable?.clearSlot(fd);
-    await this.releaseEntry(entry);
+    this.reclaimEntry(entry);
+  }
+
+  /**
+   * Resolves once every last-reference reclamation started by `close`, `closeFrom` or a replacing
+   * install so far has finished; rejects with the reclamation failures, each reported once.
+   */
+  async reclaimed(): Promise<void> {
+    while (this.reclaiming.size > 0) {
+      await Promise.all(Array.from(this.reclaiming));
+    }
+    const failures = this.reclaimFailures;
+    if (failures.length === 0) return;
+    this.reclaimFailures = [];
+    if (failures.length === 1) throw failures[0];
+    throw new AggregateError(failures, "descriptor reclamation failed");
   }
 
   /** Synchronously detach all descriptors and release task-scoped POSIX locks when exiting the last live context. */
@@ -1106,6 +1264,7 @@ export class ProcessFdTable {
     for (const entry of all) {
       await entry.ofd.drop();
     }
+    await this.reclaimed();
   }
 
   /** Close all descriptors on process exit and release all POSIX record locks held by this task. */
@@ -1114,6 +1273,7 @@ export class ProcessFdTable {
     for (const entry of all) {
       await entry.ofd.drop();
     }
+    await this.reclaimed();
   }
 
   /** Republish every slot in this table that references `ofd` after shared status flags change. */
@@ -1182,8 +1342,18 @@ export class ProcessFdTable {
     );
   }
 
-  private async releaseEntry(entry: ProcessFdEntry): Promise<void> {
+  /** Release task POSIX locks now and drop the slot's description reference outside the request. */
+  private reclaimEntry(entry: ProcessFdEntry): void {
     this.releasePosixLocksForEntry(entry);
-    await entry.ofd.drop();
+    const reclaim = entry.ofd.drop().then(
+      () => {
+        this.reclaiming.delete(reclaim);
+      },
+      (error: unknown) => {
+        this.reclaiming.delete(reclaim);
+        this.reclaimFailures.push(error);
+      },
+    );
+    this.reclaiming.add(reclaim);
   }
 }

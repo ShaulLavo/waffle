@@ -1,9 +1,9 @@
 import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import {
   bunWorkers,
+  WorkerLifetimeType,
   type HoldWorkerLifetime,
   type WorkerLifetimeReply,
-  WorkerLifetimeMessage,
 } from "../../core/worker-exit-lock.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 
@@ -128,7 +128,7 @@ class PageOpfsWorker implements PageOpfsIo {
     worker.addEventListener("message", this.onLifetimeReply);
     try {
       worker.postMessage({
-        type: WorkerLifetimeMessage.HOLD,
+        type: WorkerLifetimeType.HOLD,
         arm: lifetime.arm,
       } satisfies HoldWorkerLifetime);
     } catch (error) {
@@ -187,7 +187,7 @@ class PageOpfsWorker implements PageOpfsIo {
     const watch = this.exitWatch;
     if (
       !data ||
-      data.type !== WorkerLifetimeMessage.REPLY ||
+      data.type !== WorkerLifetimeType.REPORT ||
       !watch ||
       watch.lifetime.arm.exit !== data.name
     )

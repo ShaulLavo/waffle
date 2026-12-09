@@ -132,6 +132,8 @@ import {
   reopenFd,
   resolvePathDir,
   resolveVirtualMachineId,
+  withPathDir,
+  type PathDir,
 } from "./wasi/paths.js";
 import { NodeKinds } from "./node-kinds.js";
 import { SyntheticName } from "./synthetic-names.js";
@@ -148,6 +150,15 @@ function hasNonEmptyChunks(chunks: readonly Uint8Array[]): boolean {
 const SEEK_WHENCE = ["set", "current", "end"] as const;
 
 type FdWrite = (fd: number, iovs: number, count: number, nwritten: number) => number;
+
+/** One path an operation names: guest bytes beneath directory `fd`, which must hold `right`. */
+interface PathOperand {
+  readonly fd: number;
+  readonly ptr: number;
+  readonly len: number;
+  readonly right: bigint;
+  readonly final: FinalLookup;
+}
 
 export class WasiExit extends ExecutionUnwind {
   constructor(public code: number) {
@@ -700,21 +711,61 @@ export class Wasi {
     );
   }
 
-  private resolve(
+  /**
+   * Resolve the guest path `ptr`/`len` beneath directory `dirfd`, which must hold WASI `right`,
+   * and run `op` on it; the kernel checks `right` against the directory's slot for every request
+   * the lookup and `op` make.
+   */
+  private pathCall(
     dirfd: number,
     ptr: number,
     len: number,
     right: bigint,
-    final: FinalLookup = "strict",
-  ): ResolvedPath | number {
-    const target = resolvePathDir(this.state, dirfd);
+    final: FinalLookup,
+    op: (path: ResolvedPath) => number,
+  ): number {
+    return withPathDir(this.state, dirfd, right, (target) => {
+      const path = this.resolveIn(target, { ptr, len, final });
+      return typeof path === "number" ? path : op(path);
+    });
+  }
+
+  /**
+   * `pathCall` for an operation naming two paths, each beneath its own directory with its own
+   * right; the kernel checks both rights for every request the lookups and `op` make.
+   */
+  private pathPairCall(
+    from: PathOperand,
+    to: PathOperand,
+    op: (from: ResolvedPath, to: ResolvedPath) => number,
+  ): number {
+    const source = resolvePathDir(this.state, from.fd);
+    if (typeof source === "number") return source;
+    if ((source.entry.rightsBase & from.right) !== from.right) return ENOTCAPABLE;
+    const target = resolvePathDir(this.state, to.fd);
     if (typeof target === "number") return target;
-    if ((target.entry.rightsBase & right) !== right) return ENOTCAPABLE;
-    const path = wasiReadPathname(this.state, ptr, len);
+    if ((target.entry.rightsBase & to.right) !== to.right) return ENOTCAPABLE;
+    const checks = [
+      { entry: source.entry, right: from.right },
+      { entry: target.entry, right: to.right },
+    ];
+    return this.descriptors.withGrantRights(checks, () => {
+      const fromPath = this.resolveIn(source, from);
+      if (typeof fromPath === "number") return fromPath;
+      const toPath = this.resolveIn(target, to);
+      return typeof toPath === "number" ? toPath : op(fromPath, toPath);
+    });
+  }
+
+  private resolveIn(
+    target: PathDir,
+    operand: { readonly ptr: number; readonly len: number; readonly final: FinalLookup },
+  ): ResolvedPath | number {
+    const path = wasiReadPathname(this.state, operand.ptr, operand.len);
     return this.opts.fs.resolve(
       target.handle,
       path,
-      followsFinal(final, path),
+      followsFinal(operand.final, path),
       wasiRooted(this.state),
     );
   }
@@ -765,11 +816,19 @@ export class Wasi {
     buf: number,
     record: FilestatRecord,
   ): number {
-    const target = resolvePathDir(this.state, fd);
-    if (typeof target === "number") return target;
-    const { entry, handle } = target;
-    if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
-    buf >>>= 0;
+    return withPathDir(this.state, fd, RIGHT_PATH_FILESTAT_GET, (target) =>
+      this.pathFilestatIn(target, flags, ptr, len, buf >>> 0, record),
+    );
+  }
+
+  private pathFilestatIn(
+    { entry, handle }: PathDir,
+    flags: number,
+    ptr: number,
+    len: number,
+    buf: number,
+    record: FilestatRecord,
+  ): number {
     if (buf + record.bytes > this.bytes().length) return EFAULT;
     const encode = record.encode;
     const name = wasiReadPathname(this.state, ptr, len);
@@ -789,11 +848,27 @@ export class Wasi {
 
   /** Create a directory asking `mode`, or Preview 1's default without one. */
   createDirectory(fd: number, ptr: number, len: number, mode?: number): number {
-    const path = this.resolve(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY);
-    if (typeof path === "number") return path;
-    if (path.node !== undefined) return EEXIST;
-    const result = this.opts.fs.create(path, "directory", false, undefined, mode);
-    return typeof result === "number" ? SUCCESS : result.error;
+    return this.pathCall(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY, "strict", (path) => {
+      if (path.node !== undefined) return EEXIST;
+      const result = this.opts.fs.create(path, "directory", false, undefined, mode);
+      return typeof result === "number" ? SUCCESS : result.error;
+    });
+  }
+
+  /** Write the target of symlink `node` to guest `buf` (at most `capacity` bytes), its length to `used`. */
+  private readlinkInto(node: FileHandle, buf: number, capacity: number, used: number): number {
+    let target: string;
+    try {
+      target = this.opts.fs.readlink(node);
+    } catch (error) {
+      if (!(error instanceof FilesystemError)) throw error;
+      return error.errno;
+    }
+    const output = this.state.memory.range(buf, capacity);
+    const result = this.state.memory.range(used, 4);
+    const count = writePathBytes(target, output);
+    new DataView(result.buffer, result.byteOffset, 4).setUint32(0, count, true);
+    return SUCCESS;
   }
 
   private setTimes(handle: FileHandle, atim: bigint, mtim: bigint, flags: number): number {
@@ -846,7 +921,9 @@ export class Wasi {
       const entry = this.descriptors.get(fd);
       if (!entry) return EBADF;
       if ((entry.rightsBase & right) !== right) return ENOTCAPABLE;
-      return operation(entry.resource, ...args);
+      return this.descriptors.withGrantRight(entry, right, () =>
+        operation(entry.resource, ...args),
+      );
     };
   }
 
@@ -1122,6 +1199,7 @@ export class Wasi {
       fd_seek: (fd: number, offset: bigint, whence: number, newOffsetPtr: number) => {
         const entry = this.descriptors.get(fd);
         if (!entry) return EBADF;
+        // Seeking by 0 from the cursor only reads it: `fd_tell` authorizes it as well as `fd_seek`.
         const right = offset === 0n && whence === 1 ? RIGHT_FD_TELL | RIGHT_FD_SEEK : RIGHT_FD_SEEK;
         if (!(entry.rightsBase & right)) return ENOTCAPABLE;
         if (entry.resource.kind === NodeKinds.DIRECTORY) return EISDIR;
@@ -1134,7 +1212,10 @@ export class Wasi {
         if (entry.resource.kind !== NodeKinds.FILE) return ESPIPE;
         const mode = SEEK_WHENCE[whence];
         if (!mode) return EINVAL;
-        const pos = this.opts.fs.seek(entry.resource.handle, offset, mode);
+        const handle = entry.resource.handle;
+        const pos = this.descriptors.withGrantRights([{ entry, right, anyOf: true }], () =>
+          this.opts.fs.seek(handle, offset, mode),
+        );
         this.view().setBigUint64(newOffsetPtr, pos, true);
         return SUCCESS;
       },
@@ -1195,11 +1276,14 @@ export class Wasi {
         mtim: bigint,
         fst: number,
       ) => {
-        const path = this.resolve(fd, ptr, len, RIGHT_PATH_FILESTAT_SET_TIMES, lookupFlags(flags));
-        if (typeof path === "number") return path;
-        const node = path.node;
-        if (node === undefined) return ENOENT;
-        return this.setTimes(node, atim, mtim, fst);
+        return this.pathCall(
+          fd,
+          ptr,
+          len,
+          RIGHT_PATH_FILESTAT_SET_TIMES,
+          lookupFlags(flags),
+          ({ node }) => (node === undefined ? ENOENT : this.setTimes(node, atim, mtim, fst)),
+        );
       },
       path_link: (
         oldFd: number,
@@ -1210,17 +1294,17 @@ export class Wasi {
         newPtr: number,
         newLen: number,
       ) => {
-        const from = this.resolve(
-          oldFd,
-          oldPtr,
-          oldLen,
-          RIGHT_PATH_LINK_SOURCE,
-          lookupFlags(flags),
+        return this.pathPairCall(
+          {
+            fd: oldFd,
+            ptr: oldPtr,
+            len: oldLen,
+            right: RIGHT_PATH_LINK_SOURCE,
+            final: lookupFlags(flags),
+          },
+          { fd: newFd, ptr: newPtr, len: newLen, right: RIGHT_PATH_LINK_TARGET, final: "strict" },
+          (from, to) => this.opts.fs.link(from, to),
         );
-        if (typeof from === "number") return from;
-        const to = this.resolve(newFd, newPtr, newLen, RIGHT_PATH_LINK_TARGET);
-        if (typeof to === "number") return to;
-        return this.opts.fs.link(from, to);
       },
       path_open: (
         fd: number,
@@ -1261,26 +1345,14 @@ export class Wasi {
         const size = this.bytes().length;
         if (ptr + len > size || buf + capacity > size || used + 4 > size) return 21;
         // `link/` names what the link points to, so readlink of it fails EINVAL, as on Linux.
-        const path = this.resolve(fd, ptr, len, RIGHT_PATH_READLINK, "nofollow");
-        if (typeof path === "number") return path;
-        if (path.node === undefined) return ENOENT;
-        let target: string;
-        try {
-          target = this.opts.fs.readlink(path.node);
-        } catch (error) {
-          if (!(error instanceof FilesystemError)) throw error;
-          return error.errno;
-        }
-        const output = this.state.memory.range(buf, capacity);
-        const result = this.state.memory.range(used, 4);
-        const count = writePathBytes(target, output);
-        new DataView(result.buffer, result.byteOffset, 4).setUint32(0, count, true);
-        return SUCCESS;
+        return this.pathCall(fd, ptr, len, RIGHT_PATH_READLINK, "nofollow", ({ node }) =>
+          node === undefined ? ENOENT : this.readlinkInto(node, buf, capacity, used),
+        );
       },
       path_remove_directory: (fd: number, ptr: number, len: number) => {
-        const path = this.resolve(fd, ptr, len, RIGHT_PATH_REMOVE_DIRECTORY);
-        if (typeof path === "number") return path;
-        return this.opts.fs.removePath(path, true);
+        return this.pathCall(fd, ptr, len, RIGHT_PATH_REMOVE_DIRECTORY, "strict", (path) =>
+          this.opts.fs.removePath(path, true),
+        );
       },
       path_rename: (
         oldFd: number,
@@ -1290,11 +1362,11 @@ export class Wasi {
         newPtr: number,
         newLen: number,
       ) => {
-        const from = this.resolve(oldFd, oldPtr, oldLen, RIGHT_PATH_RENAME_SOURCE);
-        if (typeof from === "number") return from;
-        const to = this.resolve(newFd, newPtr, newLen, RIGHT_PATH_RENAME_TARGET);
-        if (typeof to === "number") return to;
-        return this.opts.fs.rename(from, to);
+        return this.pathPairCall(
+          { fd: oldFd, ptr: oldPtr, len: oldLen, right: RIGHT_PATH_RENAME_SOURCE, final: "strict" },
+          { fd: newFd, ptr: newPtr, len: newLen, right: RIGHT_PATH_RENAME_TARGET, final: "strict" },
+          (from, to) => this.opts.fs.rename(from, to),
+        );
       },
       path_symlink: (
         targetPtr: number,
@@ -1303,14 +1375,15 @@ export class Wasi {
         ptr: number,
         len: number,
       ) => {
-        const path = this.resolve(fd, ptr, len, RIGHT_PATH_SYMLINK);
-        if (typeof path === "number") return path;
-        return this.opts.fs.symlink(path, wasiReadPathname(this.state, targetPtr, targetLen));
+        const target = wasiReadPathname(this.state, targetPtr, targetLen);
+        return this.pathCall(fd, ptr, len, RIGHT_PATH_SYMLINK, "strict", (path) =>
+          this.opts.fs.symlink(path, target),
+        );
       },
       path_unlink_file: (fd: number, ptr: number, len: number) => {
-        const path = this.resolve(fd, ptr, len, RIGHT_PATH_UNLINK_FILE);
-        if (typeof path === "number") return path;
-        return this.opts.fs.removePath(path, false);
+        return this.pathCall(fd, ptr, len, RIGHT_PATH_UNLINK_FILE, "strict", (path) =>
+          this.opts.fs.removePath(path, false),
+        );
       },
 
       poll_oneoff: (inPtr: number, outPtr: number, nsubs: number, neventsPtr: number) =>

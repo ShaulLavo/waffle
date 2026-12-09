@@ -132,7 +132,7 @@ export interface WasiEngineHost {
   releaseMountRef(mountId: MountId): Promise<void>;
   createOfd(
     mount: MountNode,
-    inode: InodeId,
+    inode: InodeRecord,
     options: OpenOptions,
     caller: CallerContext,
   ): VfsOpenFile;
@@ -347,6 +347,7 @@ export function buildSharedOfdState(params: {
   readonly driver: FilesystemDriver;
   readonly flags: MountFlags;
   readonly inode: InodeId;
+  readonly directory: boolean;
   readonly options: OpenOptions;
 }): SharedOfdState {
   return {
@@ -359,6 +360,7 @@ export function buildSharedOfdState(params: {
     },
     inode: params.inode,
     access: params.options.access,
+    directory: params.directory,
     append: Boolean(params.options.append),
     syncOnWrite: Boolean(params.options.sync),
     offset: 0n,

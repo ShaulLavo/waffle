@@ -36,6 +36,7 @@ import {
   ENOMEM,
   ENOSPC,
   ENOSYS,
+  ENOTCAPABLE,
   ENOTCONN,
   ENOTDIR,
   ENOTEMPTY,
@@ -107,6 +108,7 @@ const POSIX_TO_WASI: Readonly<Record<number, number>> = {
   [Errno.EALREADY]: EALREADY,
   [Errno.ESTALE]: ESTALE,
   [Errno.ECANCELED]: ECANCELED,
+  [Errno.ENOTCAPABLE]: ENOTCAPABLE,
 };
 
 /** Convert a Linux POSIX errno from `VfsEngine`/`VfsGuestClient` to its WASI Preview1 errno. */
