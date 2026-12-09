@@ -22,7 +22,13 @@ import {
   type SignalTransport,
   type SignalView,
 } from "../../proc/signals.js";
-import { ProcessErrno, ProcessError, type ExecRequest } from "../../proc/types.js";
+import {
+  ProcessExitKind,
+  type ProcessCompletionKind,
+  ProcessErrno,
+  ProcessError,
+  type ExecRequest,
+} from "../../proc/types.js";
 import type { WorkerProcessClient } from "../../proc/worker-client.js";
 
 const WASI_EAGAIN = ProcessErrno.AGAIN;
@@ -166,7 +172,7 @@ export class WorkerForkController {
     this.assertNotLanding();
     this.options.checkActive();
     if (!this.active) return -WASI_ENOSYS;
-    return this.commitForkExit("exited", code & 0xff);
+    return this.commitForkExit(ProcessExitKind.EXITED, code & 0xff);
   }
 
   forkRestore(): number {
@@ -287,7 +293,7 @@ export class WorkerForkController {
       enteredDescriptors = true;
       signalView.signals = childSignals;
       signalView.spawnDiagnostic = "";
-      signalView.onTerminalSignal = (sig) => this.commitForkExit("signaled", sig);
+      signalView.onTerminalSignal = (sig) => this.commitForkExit(ProcessExitKind.SIGNALED, sig);
       swappedSignals = true;
       process.enterChildMode({
         childPid,
@@ -329,7 +335,7 @@ export class WorkerForkController {
     }
   }
 
-  private commitForkExit(kind: "exited" | "signaled", code: number): number {
+  private commitForkExit(kind: ProcessCompletionKind, code: number): number {
     const active = this.active;
     const runtimeProcess = this.options.runtimeProcess();
     const process = this.options.process();

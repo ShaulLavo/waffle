@@ -30,7 +30,7 @@ import {
   SignalAction,
   SignalDispositionOutcome,
 } from "../signals.js";
-import { ProcessErrno, ProcessError, Signal } from "../types.js";
+import { ProcessExitKind, ProcessErrno, ProcessError, Signal } from "../types.js";
 import {
   DELAYTIMER_MAX,
   encodeClaimTimerSignalReply,
@@ -844,13 +844,13 @@ export class OwnerTimerStore {
       const action = publishSignal(targetRow.signals.signalState, Signal.SIGALRM);
       if (action === SignalAction.DEFAULT) {
         const winner = claimOutcome(targetRow.signals.outcome, {
-          kind: "signaled",
+          kind: ProcessExitKind.SIGNALED,
           code: Signal.SIGALRM,
         });
         controlStore(targetRow.signals.interrupt, 0, Signal.SIGALRM);
         controlNotify(targetRow.signals.interrupt, 0);
         this.cancelProcessTimers(logicalPid);
-        return winner.kind === "signaled" ? winner.code : 0;
+        return winner.kind === ProcessExitKind.SIGNALED ? winner.code : 0;
       }
       return 0;
     }

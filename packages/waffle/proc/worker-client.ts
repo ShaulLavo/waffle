@@ -152,6 +152,8 @@ import {
   SignalDispositionOutcome,
 } from "./signals.js";
 import {
+  ProcessExitKind,
+  type ProcessCompletionKind,
   ExitCompletionError,
   ProcessErrno,
   ProcessError,
@@ -1158,7 +1160,7 @@ export class WorkerProcessClient {
       );
     requestSignal(target.signals, signal, localSignal);
     settleDirectoryJobLifetimes(this.options.transport.directory);
-    if (readOutcome(target.signals.outcome)?.kind === "signaled")
+    if (readOutcome(target.signals.outcome)?.kind === ProcessExitKind.SIGNALED)
       this.options.revokeProcess?.(target.pid, this.options.transport);
     wakeWorkerProcess(this.options.transport);
     this.options.postMessage({
@@ -1187,7 +1189,7 @@ export class WorkerProcessClient {
   /** Commit a child-mode exit or fatal signal via fixed frame, skipping `commandTransferFailed`. */
   forkExit(
     reservationPid: number,
-    outcomeKind: "exited" | "signaled",
+    outcomeKind: ProcessCompletionKind,
     outcomeCode: number,
   ): number {
     return runForkExit(this.forkLaneContext(true), reservationPid, outcomeKind, outcomeCode);
@@ -1300,7 +1302,7 @@ export class WorkerProcessClient {
     return claimOutcome(
       outcome,
       {
-        kind: "signaled",
+        kind: ProcessExitKind.SIGNALED,
         code: controlLoad(requestedSignal, 0) === 9 ? 9 : signal,
       },
       undefined,
@@ -1332,12 +1334,12 @@ export class WorkerProcessClient {
       return false;
     }
     const siblings =
-      winner.kind === "signaled"
+      winner.kind === ProcessExitKind.SIGNALED
         ? terminateDirectorySiblings(transport, logicalPid, processKind, winner.code)
         : [];
     settleDirectoryJobLifetimes(transport.directory);
     this.retireExecAccess();
-    if (winner.kind !== "signaled" || !revokeProcess) {
+    if (winner.kind !== ProcessExitKind.SIGNALED || !revokeProcess) {
       this.announceExit();
       return true;
     }
@@ -1375,7 +1377,7 @@ export class WorkerProcessClient {
     return this.complete(() => {
       const { outcome, transport, logicalPid, pid, processKind } = this.completion;
       const localSignal =
-        result.kind === "signaled" &&
+        result.kind === ProcessExitKind.SIGNALED &&
         processKind === "thread" &&
         hasLiveDirectoryLeader(transport.directory, logicalPid, pid);
       return claimOutcome(outcome, result, undefined, undefined, localSignal);

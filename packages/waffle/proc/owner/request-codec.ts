@@ -13,7 +13,14 @@ import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
 import { isInteger, Reader, Writer } from "./wire-io.js";
 import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js";
 import type { OpenOptions } from "../../vfs/types.js";
-import { ProcessErrno, ProcessError, type JobLifetime, type ProcessKind } from "../types.js";
+import {
+  ProcessExitKind,
+  type ProcessCompletionKind,
+  ProcessErrno,
+  ProcessError,
+  type JobLifetime,
+  type ProcessKind,
+} from "../types.js";
 import {
   isPlainObject,
   MAX_INLINE_VALUE_DEPTH,
@@ -220,7 +227,7 @@ export type DecodedOwnerRequest =
   | {
       readonly kind: typeof OwnerRequestKind.FORK_EXIT;
       readonly reservationPid: number;
-      readonly outcomeKind: "exited" | "signaled";
+      readonly outcomeKind: ProcessCompletionKind;
       readonly outcomeCode: number;
     }
   | {
@@ -956,7 +963,7 @@ export function writeOwnerForkExitFixed(
   scratch: Uint8Array,
   view: DataView,
   reservationPid: number,
-  outcomeKind: "exited" | "signaled",
+  outcomeKind: ProcessCompletionKind,
   outcomeCode: number,
 ): number {
   if (!isInteger(reservationPid) || reservationPid <= 0 || reservationPid > 0x7fffffff)
@@ -968,7 +975,9 @@ export function writeOwnerForkExitFixed(
   dataViewSetUint32(
     view,
     6,
-    outcomeKind === "signaled" ? ForkExitOutcomeKind.SIGNALED : ForkExitOutcomeKind.EXITED,
+    outcomeKind === ProcessExitKind.SIGNALED
+      ? ForkExitOutcomeKind.SIGNALED
+      : ForkExitOutcomeKind.EXITED,
     true,
   );
   dataViewSetUint32(view, 10, outcomeCode >>> 0, true);
@@ -1227,7 +1236,10 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       return {
         kind: OwnerRequestKind.FORK_EXIT,
         reservationPid,
-        outcomeKind: outcomeKindWord === ForkExitOutcomeKind.SIGNALED ? "signaled" : "exited",
+        outcomeKind:
+          outcomeKindWord === ForkExitOutcomeKind.SIGNALED
+            ? ProcessExitKind.SIGNALED
+            : ProcessExitKind.EXITED,
         outcomeCode,
       };
     }

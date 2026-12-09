@@ -27,7 +27,7 @@ import {
   type SignalRequestResult,
   SignalAction,
 } from "../signals.js";
-import { ProcessErrno, ProcessError, Signal, type ProcessExit } from "../types.js";
+import { ProcessExitKind, ProcessErrno, ProcessError, Signal, type ProcessExit } from "../types.js";
 import type { OwnerRoot } from "./spawn.js";
 
 type DirectoryProcess = ReturnType<typeof directoryState>;
@@ -218,10 +218,10 @@ export function notifyParentChildState(
 }
 
 function exitSigchldInfo(logicalPid: number, outcome: ProcessExit): SigchldInfo | undefined {
-  if (outcome.kind === "exited") {
+  if (outcome.kind === ProcessExitKind.EXITED) {
     return { pid: logicalPid, code: SigchldCode.CLD_EXITED, status: outcome.code & 0xff };
   }
-  if (outcome.kind === "signaled") {
+  if (outcome.kind === ProcessExitKind.SIGNALED) {
     return { pid: logicalPid, code: SigchldCode.CLD_KILLED, status: outcome.code & 0x7f };
   }
   return undefined;
@@ -290,7 +290,11 @@ export function serveChildConfirmed(
   const parentRow = state.parentPid > 0 ? liveDirectoryRow(root, state.parentPid) : undefined;
   let autoReap = false;
   let suppressChildSigchld = false;
-  if (parentRow && outcome.kind !== "start-failed" && state.processKind !== "thread") {
+  if (
+    parentRow &&
+    outcome.kind !== ProcessExitKind.START_FAILED &&
+    state.processKind !== "thread"
+  ) {
     const chldDisp = signalDisposition(parentRow.signals.signalState, Signal.SIGCHLD);
     const chldFlags = controlLoad(parentRow.sigchldFlags, 0);
     suppressChildSigchld = chldDisp === SignalDisposition.IGNORE;
