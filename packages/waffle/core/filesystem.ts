@@ -1,4 +1,6 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import { NodeKinds } from "./node-kinds.js";
+import type { SeekWhence } from "./seek-whence.js";
 import { SyntheticName } from "./synthetic-names.js";
 import type { SlotClosed } from "./slot-closed.js";
 export class FilesystemError extends Error {
@@ -58,11 +60,14 @@ function msFileTime(ms: number): FileTime {
 export function fileTimeNow(): FileTime {
   return msFileTime(Date.now());
 }
+/** The `kind` of each devfs character device the unified TTY open boundary routes. */
+export const TtyDeviceKind = objectFreeze({ PTMX: "ptmx", TTY: "tty", PTS: "pts" });
+
 /** Checked devfs character-device identity routed through the unified TTY open boundary. */
 export type TtyDeviceIdentity =
-  | { readonly kind: "ptmx" }
-  | { readonly kind: "tty" }
-  | { readonly kind: "pts"; readonly slot: number; readonly generation: number };
+  | { readonly kind: typeof TtyDeviceKind.PTMX }
+  | { readonly kind: typeof TtyDeviceKind.TTY }
+  | { readonly kind: typeof TtyDeviceKind.PTS; readonly slot: number; readonly generation: number };
 
 export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink";
@@ -152,9 +157,9 @@ export interface CooperativePathLease {
 function isTtyDeviceIdentity(value: unknown): value is TtyDeviceIdentity {
   if (typeof value !== "object" || value === null) return false;
   const device = value as Record<string, unknown>;
-  if (device.kind === "ptmx" || device.kind === "tty") return true;
+  if (device.kind === TtyDeviceKind.PTMX || device.kind === TtyDeviceKind.TTY) return true;
   return (
-    device.kind === "pts" &&
+    device.kind === TtyDeviceKind.PTS &&
     typeof device.slot === "number" &&
     Number.isInteger(device.slot) &&
     device.slot >= 0 &&
@@ -291,7 +296,7 @@ export interface FileSystem {
   /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */
   write(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
   /** Move or query the open file cursor. Throws FilesystemError on failure. */
-  seek(handle: FileHandle, offset: bigint, whence: "set" | "current" | "end"): bigint;
+  seek(handle: FileHandle, offset: bigint, whence: SeekWhence): bigint;
   /** Read live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`), or `undefined` if unmanaged. */
   getFileFlags?(handle: FileHandle): number | undefined;
   /** Update live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`). Zero on success, positive WASI errno on failure. */
@@ -478,7 +483,7 @@ export const F_UNLCK = 2;
 
 interface FileLockRange {
   readonly type: 0 | 1 | 2;
-  readonly whence?: "set" | "current" | "end";
+  readonly whence?: SeekWhence;
   readonly start: number | bigint;
   /** Length in bytes; 0 means to EOF (infinity). */
   readonly len: number | bigint;

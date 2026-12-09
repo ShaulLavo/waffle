@@ -12,6 +12,7 @@ import { isCollectedProcess } from "./directory.js";
 import { readOutcome } from "./outcome.js";
 import { defaultSignalTerminates } from "./signals.js";
 import {
+  ProcessExitKind,
   snapshotLogicalProcessIdentity,
   type CommandProcessContext,
   type ProcessHandle,
@@ -140,8 +141,8 @@ async function watchSignals(context: CommandProcessContext, abort: AbortSignal):
         : atomicsWaitAsync(word, 0, Atomics.load(word, 0));
     const outcome = readOutcome(context.outcome);
     const signal = controlLoad(context.interrupt, 0);
-    if (outcome?.kind === "signaled" || signal)
-      context.defaultSignal(outcome?.kind === "signaled" ? outcome.code : signal);
+    if (outcome?.kind === ProcessExitKind.SIGNALED || signal)
+      context.defaultSignal(outcome?.kind === ProcessExitKind.SIGNALED ? outcome.code : signal);
     if (abort.aborted) return;
     await waiting.value;
   }

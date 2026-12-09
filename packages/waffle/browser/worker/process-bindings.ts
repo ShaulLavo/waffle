@@ -60,6 +60,7 @@ export const OutputStream = objectFreeze({
   STDOUT: "stdout",
   STDERR: "stderr",
 } as const);
+export type OutputStream = (typeof OutputStream)[keyof typeof OutputStream];
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>;
@@ -71,7 +72,7 @@ interface ProcessBindingOptions {
   wasi: Wasi;
   executor: Pick<WorkerExecutor, "spawnData">;
   hostOutput: TerminalOutputWriter | undefined;
-  output(type: "stdout" | "stderr", data: Uint8Array): number;
+  output(type: OutputStream, data: Uint8Array): number;
   cancellation: AbortController;
   allocateShared(length: number): SharedArrayBuffer;
   postMessage(message: WorkerProcessMessage): void;
@@ -495,8 +496,8 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
   readonly env: Record<string, string>;
   readonly fs: FilesystemClient;
   readonly stdio: Partial<Record<0 | 1 | 2, Stream | null>> | undefined;
-  readonly output: (type: "stdout" | "stderr", data: Uint8Array) => number;
-  readonly post: (type: "stdout" | "stderr", data: Uint8Array) => boolean;
+  readonly output: (type: OutputStream, data: Uint8Array) => number;
+  readonly post: (type: OutputStream, data: Uint8Array) => boolean;
   readonly sleepCell: Int32Array | null;
   readonly perfNow: () => number;
   readonly checkActive: () => void;

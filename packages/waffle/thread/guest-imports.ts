@@ -4,6 +4,7 @@ import {
   WasmImportModule,
   WasmJsKind,
 } from "../memory/wasm-format.ts";
+import { SeekWhence } from "../core/seek-whence.ts";
 import {
   arrayAppend,
   typedArrayLength,
@@ -185,10 +186,10 @@ function io(
     4,
   );
 }
-function seekWhence(value: number): "set" | "current" | "end" | undefined {
-  if (value === 0) return "set";
-  if (value === 1) return "current";
-  if (value === 2) return "end";
+function seekWhence(value: number): SeekWhence | undefined {
+  if (value === 0) return SeekWhence.Set;
+  if (value === 1) return SeekWhence.Current;
+  if (value === 2) return SeekWhence.End;
   return undefined;
 }
 function seek(

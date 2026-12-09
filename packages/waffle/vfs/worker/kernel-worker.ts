@@ -41,6 +41,8 @@ import {
   type RootOptions,
   type VolumeId,
   type WatchBatch,
+  DriverKind,
+  StorageBackend,
 } from "../types.js";
 import { ExecutableLeaseTable } from "./executable-leases.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
@@ -596,11 +598,11 @@ export class VfsKernelWorkerHost {
       at: bytePathText(spec.at),
       ...(spec.createMountPoint !== undefined ? { createMountPoint: spec.createMountPoint } : {}),
     };
-    if (spec.type !== "diskfs") return this.mountOne({ ...spec, ...base }, this.config);
+    if (spec.type !== DriverKind.DISKFS) return this.mountOne({ ...spec, ...base }, this.config);
     return this.mountDiskfs(
       {
         ...base,
-        type: "diskfs",
+        type: DriverKind.DISKFS,
         workspace: spec.workspace,
         catalog: true,
         ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
@@ -752,7 +754,7 @@ export class VfsKernelWorkerHost {
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts;
     for (const spec of mounts) {
-      if (spec.type === "diskfs") diskWorkspaceId(spec);
+      if (spec.type === DriverKind.DISKFS) diskWorkspaceId(spec);
     }
     try {
       for (const spec of mounts) {
@@ -775,7 +777,7 @@ export class VfsKernelWorkerHost {
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
-    if (spec.type === "tmpfs") {
+    if (spec.type === DriverKind.TMPFS) {
       const driver = new TmpfsDriver({
         volumeId: `tmpfs:${spec.at}`,
         budget: this.tmpfsBudget,
@@ -787,14 +789,14 @@ export class VfsKernelWorkerHost {
       return this.engine.mount({
         at: spec.at,
         driver,
-        type: "tmpfs",
+        type: DriverKind.TMPFS,
         noexec: spec.noexec ?? false,
         createMountPoint: spec.createMountPoint ?? spec.at !== "/",
       });
     }
-    if (spec.type === "procfs" || spec.type === "devfs") {
+    if (spec.type === DriverKind.PROCFS || spec.type === DriverKind.DEVFS) {
       const driver =
-        spec.type === "procfs"
+        spec.type === DriverKind.PROCFS
           ? new ProcfsDriver(this.processTable.createProcfsHooks())
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,
@@ -831,12 +833,12 @@ export class VfsKernelWorkerHost {
     try {
       if (createMountPoint) await this.engine.createMountPoint(spec.at, parsed);
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
-      if (target.backend !== "opfs") {
+      if (target.backend !== StorageBackend.OPFS) {
         spec.opfsPort?.close();
         spec.opfsControl?.close();
       }
       opened =
-        target.backend === "indexeddb"
+        target.backend === StorageBackend.INDEXEDDB
           ? await this.openIndexedDbDisk(workspace, target.create, spec, openSignal, releaseLock)
           : await this.openOpfsDisk(workspace, target.create, spec, openSignal, releaseLock);
       const disk = opened.disk;
@@ -1075,7 +1077,7 @@ export class VfsKernelWorkerHost {
       {
         at: spec.at,
         driver,
-        type: "diskfs",
+        type: DriverKind.DISKFS,
         readOnly: spec.readOnly ?? false,
         noexec: spec.noexec ?? false,
         nodev: spec.nodev ?? false,

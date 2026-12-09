@@ -47,15 +47,34 @@ export const Signal = objectFreeze({
 });
 export type ProcessSignal = number;
 export type Signal = ProcessSignal;
+/** How a process ended: it exited, a signal ended it, or it never started. */
+export const ProcessExitKind = objectFreeze({
+  EXITED: "exited",
+  SIGNALED: "signaled",
+  START_FAILED: "start-failed",
+});
+/** The job-control events `waitid` reports besides an exit. */
+export const ProcessWaitStateKind = objectFreeze({ STOPPED: "stopped", CONTINUED: "continued" });
+/** The exit kinds that carry a status code the process itself produced. */
+export type ProcessCompletionKind = typeof ProcessExitKind.EXITED | typeof ProcessExitKind.SIGNALED;
 export type ProcessExit = Readonly<
-  | { kind: "exited" | "signaled"; code: number; status: number }
-  | { kind: "start-failed"; code: number; error: StartFailure; status: null }
+  | {
+      kind: ProcessCompletionKind;
+      code: number;
+      status: number;
+    }
+  | { kind: typeof ProcessExitKind.START_FAILED; code: number; error: StartFailure; status: null }
 >;
 export interface DescriptorBinding {
   child: number;
   parent: number;
 }
-export type JobLifetime = "independent" | "caller-fatal";
+/** Whether a job outlives its caller's death or is retired with it. */
+export const JobLifetime = objectFreeze({
+  INDEPENDENT: "independent",
+  CALLER_FATAL: "caller-fatal",
+});
+export type JobLifetime = (typeof JobLifetime)[keyof typeof JobLifetime];
 export type ProcessKind = "process" | "thread";
 export interface LogicalProcessIdentity {
   readonly pid: number;
@@ -112,10 +131,10 @@ export function inheritedCgroup(
   throw new ProcessError(ProcessErrno.PERM, "cgroup differs from the spawning process's cgroup");
 }
 export function checkedJobLifetime(job: number, value: unknown): JobLifetime {
-  if (value === undefined) return "independent";
+  if (value === undefined) return JobLifetime.INDEPENDENT;
   if (job !== 0 && job !== -1)
     throw new ProcessError(ProcessErrno.INVAL, "job lifetime requires a new job");
-  if (value === "independent" || value === "caller-fatal") return value;
+  if (value === JobLifetime.INDEPENDENT || value === JobLifetime.CALLER_FATAL) return value;
   throw new ProcessError(ProcessErrno.INVAL, "invalid job lifetime");
 }
 /** Request metadata is UTF-8, absolute, NUL-free and preserved without normalization. */
@@ -299,7 +318,7 @@ export interface ChildExitEvent {
   readonly result: ProcessExit;
 }
 export interface ProcessWaitStateEvent {
-  readonly kind: "stopped" | "continued";
+  readonly kind: typeof ProcessWaitStateKind.STOPPED | typeof ProcessWaitStateKind.CONTINUED;
   readonly code: number;
 }
 export type ProcessWaitResult = ProcessExit | ProcessWaitStateEvent;

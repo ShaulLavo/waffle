@@ -1032,10 +1032,10 @@ export class ProcessOwnerHost {
     }
     if (this.ownerBackings.size) stoppingBackings.add(this.ownerBackings);
     try {
-      worker.terminate();
+      const stopped: unknown = worker.terminate();
       this.stopRequested = true;
       this.terminationFailure = undefined;
-      this.exitWatch?.lifetime.expectExit();
+      this.exitWatch?.lifetime.expectExit(stopped);
       if (this.worker && !this.hasExitProofSource) {
         const error = new ProcessOwnerFault("process owner exit is unproven");
         this.ownerExitLost ??= { error };

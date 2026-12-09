@@ -53,6 +53,7 @@ jobs:
       tar: ${{ steps.select.outputs.tar }}
       git_wasi: ${{ steps.select.outputs.git_wasi }}
       procps: ${{ steps.select.outputs.procps }}
+      python_link: ${{ steps.select.outputs.python_link }}
       any_program: ${{ steps.select.outputs.any_program }}
       need_wasi_sdk: ${{ steps.select.outputs.need_wasi_sdk }}
       need_optimizer: ${{ steps.select.outputs.need_optimizer }}
@@ -692,6 +693,30 @@ jobs:
               - "packages/waffle-relay/package.json"
               - "packages/waffle/tests/**"
               - "packages/waffle/testing/**"
+            # CPython is the one sysroot family no other check builds. Its configure decides from
+            # the sysroot which libc functions it calls, so only a real configure and link shows
+            # that a sysroot pin or recipe change still links.
+            python_link:
+              - ".github/workflows/ci.yml"
+              - "package.json"
+              - "packages/python/package.json"
+              - "bun.lock"
+              - ".github/actions/release-downloads/**"
+              - ".github/actions/save-release-downloads/**"
+              - ".github/actions/setup-tools/**"
+              - "tools/ci-*.ts"
+              - "tools/program-build-tools.ts"
+              - "tools/program-optimize.ts"
+              - "tools/tar-gz.ts"
+              - "tools/wasi-libc-install.ts"
+              - "tools/wasi-command-startup-inventory.ts"
+              - "tools/program-wasi-command.ts"
+              - "packages/waffle/scripts/wasi-libc.json"
+              - "packages/waffle/scripts/build-wasi-libc.sh"
+              - "packages/python/scripts/build-python.ts"
+              - "packages/python/scripts/link-python.ts"
+              - "packages/python/scripts/python-source.ts"
+              - "packages/python/third-party/cpython/**"
             libc:
               - ".github/actions/setup-wasmtime/**"
               - ".github/actions/program-optimizer/action.yml"
@@ -782,6 +807,7 @@ jobs:
           P_TAR: ${{ steps.paths.outputs.tar }}
           P_GIT_WASI: ${{ steps.paths.outputs.git_wasi }}
           P_PROCPS: ${{ steps.paths.outputs.procps }}
+          P_PYTHON_LINK: ${{ steps.paths.outputs.python_link }}
         run: |
           set -euo pipefail
           fallback=false
@@ -813,12 +839,13 @@ jobs:
           tar=$(pick "$P_TAR")
           git_wasi=$(pick "$P_GIT_WASI")
           procps=$(pick "$P_PROCPS")
+          python_link=$(pick "$P_PYTHON_LINK")
           xargs_or_echo=$(any "$findutils" "$coreutils")
-          any_program=$(any "$programs" "$coreutils" "$checksums" "$sed" "$findutils" "$search" "$diffutils" "$gh" "$jq" "$curl" "$awk" "$tar" "$git_wasi" "$procps")
-          need_wasi_sdk=$(any "$programs" "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums")
+          any_program=$(any "$programs" "$coreutils" "$checksums" "$sed" "$findutils" "$search" "$diffutils" "$gh" "$jq" "$curl" "$awk" "$tar" "$git_wasi" "$procps" "$python_link")
+          need_wasi_sdk=$(any "$programs" "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums" "$python_link")
           need_optimizer=$(any "$programs" "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums")
           need_rust_wasip1=$(any "$programs" "$search" "$sed" "$xargs_or_echo" "$checksums")
-          need_wasi_libc=$(any "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums")
+          need_wasi_libc=$(any "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums" "$python_link")
           {
             echo "selection_valid=true"
             echo "relay=$relay"
@@ -845,6 +872,7 @@ jobs:
             echo "tar=$tar"
             echo "git_wasi=$git_wasi"
             echo "procps=$procps"
+            echo "python_link=$python_link"
             echo "any_program=$any_program"
             echo "need_wasi_sdk=$need_wasi_sdk"
             echo "need_optimizer=$need_optimizer"
@@ -2204,6 +2232,26 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
         run: node packages/coreutils/scripts/staged-cache.ts populate "$RUNNER_TEMP/coreutils-staged"
 
+      - name: Link CPython against the pinned sysroot
+        if: needs.artifacts.outputs.python_link == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          # CPython's build driver needs Python 3.13 or later (-X cpu_count); the runner has 3.12.
+          python="$RUNNER_TEMP/python-3.14"
+          archive="$RUNNER_TEMP/python-3.14.tar.gz"
+          node tools/ci-release-download.ts \
+            https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.14.10%2B20261110-x86_64-unknown-linux-gnu-install_only.tar.gz \
+            "$archive"
+          printf '%s  %s\n' 3fe0d7c0538eb5d190c34582992d26230532551355cbd789fabc6591621cfc07 "$archive" |
+            sha256sum --check --status
+          mkdir "$python"
+          tar -xzf "$archive" --strip-components=1 -C "$python"
+          rm "$archive"
+          PATH="$python/bin:$PATH" node packages/python/scripts/link-python.ts "$RUNNER_TEMP/python-link"
+
       # Caches are saved last, once every gate above has passed.
       - name: Save validated ripgrep staged snapshot after the job passes
         if: success() && needs.artifacts.outputs.search == 'true' && steps.ripgrep-staged.outputs.cache-hit != 'true'
@@ -2830,6 +2878,7 @@ jobs:
           TAR: ${{ needs.artifacts.outputs.tar }}
           GIT_WASI: ${{ needs.artifacts.outputs.git_wasi }}
           PROCPS: ${{ needs.artifacts.outputs.procps }}
+          PYTHON_LINK: ${{ needs.artifacts.outputs.python_link }}
           ANY_PROGRAM: ${{ needs.artifacts.outputs.any_program }}
           NEED_WASI_SDK: ${{ needs.artifacts.outputs.need_wasi_sdk }}
           NEED_OPTIMIZER: ${{ needs.artifacts.outputs.need_optimizer }}
@@ -2868,7 +2917,7 @@ jobs:
           for flag in \
             NETWORK_BUILT RELAY RELAY_SERVER_SELECTED NETWORK BROWSER_SELECTED LIBC GIT_BROWSER \
             LIBC_OR_BROWSER BROWSER_OR_GIT NEED_BROWSER_WASI_SDK PROGRAMS_SELECTED COREUTILS \
-            CHECKSUMS SED FINDUTILS SEARCH XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR GIT_WASI PROCPS \
+            CHECKSUMS SED FINDUTILS SEARCH XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR GIT_WASI PROCPS PYTHON_LINK \
             ANY_PROGRAM NEED_WASI_SDK NEED_OPTIMIZER NEED_RUST_WASIP1 NEED_WASI_LIBC; do
             require_bool "$flag"
           done
@@ -2884,11 +2933,11 @@ jobs:
           require_derived browser_or_git "$BROWSER_OR_GIT" "$(any "$BROWSER_SELECTED" "$GIT_BROWSER")"
           require_derived need_browser_wasi_sdk "$NEED_BROWSER_WASI_SDK" "$LIBC_OR_BROWSER"
           require_derived xargs_or_echo "$XARGS_OR_ECHO" "$(any "$FINDUTILS" "$COREUTILS")"
-          require_derived any_program "$ANY_PROGRAM" "$(any "$PROGRAMS_SELECTED" "$COREUTILS" "$CHECKSUMS" "$SED" "$FINDUTILS" "$SEARCH" "$DIFFUTILS" "$GH" "$JQ" "$CURL" "$AWK" "$TAR" "$GIT_WASI" "$PROCPS")"
-          require_derived need_wasi_sdk "$NEED_WASI_SDK" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived any_program "$ANY_PROGRAM" "$(any "$PROGRAMS_SELECTED" "$COREUTILS" "$CHECKSUMS" "$SED" "$FINDUTILS" "$SEARCH" "$DIFFUTILS" "$GH" "$JQ" "$CURL" "$AWK" "$TAR" "$GIT_WASI" "$PROCPS" "$PYTHON_LINK")"
+          require_derived need_wasi_sdk "$NEED_WASI_SDK" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS" "$PYTHON_LINK")"
           require_derived need_optimizer "$NEED_OPTIMIZER" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"
           require_derived need_rust_wasip1 "$NEED_RUST_WASIP1" "$(any "$PROGRAMS_SELECTED" "$SEARCH" "$SED" "$XARGS_OR_ECHO" "$CHECKSUMS")"
-          require_derived need_wasi_libc "$NEED_WASI_LIBC" "$(any "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"
+          require_derived need_wasi_libc "$NEED_WASI_LIBC" "$(any "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS" "$PYTHON_LINK")"
           check_conditional() {
             local name="$1" result="$2" selected="$3"
             case "$selected" in

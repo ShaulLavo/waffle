@@ -11,6 +11,7 @@ import {
   reflectApply,
   typedArrayBuffer,
   typedArrayByteOffset,
+  objectFreeze,
   typedArrayLength,
 } from "../../proc/intrinsics/core.js";
 import { SLOT_CLOSED, type SlotClosed } from "../../core/slot-closed.js";
@@ -60,14 +61,14 @@ const SLOT_KIND_MASK = 0xf;
 const SLOT_ACCESS_MASK = 0x00ffff00;
 
 /** Descriptor kind encoded in `SLOT_FLAGS` bits `0..3`. */
-export const SlotKind = {
+export const SlotKind = objectFreeze({
   EMPTY: 0,
   VFS: 1,
   PIPE: 2,
   SOCKET: 3,
   TTY: 4,
   DEVICE: 5,
-} as const;
+} as const);
 
 export type SlotKindValue = (typeof SlotKind)[keyof typeof SlotKind];
 
@@ -80,7 +81,7 @@ export const STATUS_FLAG_NONBLOCK = 0x800;
 export const STATUS_FLAG_SYNC = 0x101000;
 
 /** Normalized direct-plane access bits encoded in `SLOT_FLAGS` bits `8..23`. */
-export const SlotAccess = {
+export const SlotAccess = objectFreeze({
   READ: 1 << 8,
   WRITE: 1 << 9,
   SEEK: 1 << 10,
@@ -93,7 +94,7 @@ export const SlotAccess = {
   LOCK: 1 << 17,
   SHUTDOWN: 1 << 18,
   SET_FLAGS: 1 << 19,
-} as const;
+} as const);
 
 /** Canonical kernel descriptor rights bitmask (Fuchsia/WASI-style attenuation). */
 export const FD_RIGHT_READ = 1n << 0n;
@@ -306,7 +307,7 @@ export function readSharedSlot(
   shouldContinue?: () => boolean,
 ): SharedSlotSnapshot | undefined {
   const status = readSharedSlotStatus(cells, fd, shouldContinue);
-  return status === "closed" ? undefined : status;
+  return status === SLOT_CLOSED ? undefined : status;
 }
 
 /**

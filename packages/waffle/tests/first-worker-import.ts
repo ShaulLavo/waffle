@@ -32,6 +32,8 @@ import {
 } from "../proc/outcome.js";
 import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js";
 import { ExecutableFormatError, startFailure } from "../proc/start-failure.js";
+import { ProcessExitKind } from "../proc/types.js";
+import { WorkerMessageType } from "../browser/worker/message-types.js";
 import { describeStartError } from "../proc/start-diagnostic.ts";
 import type {
   RuntimeWorkerRequest,
@@ -110,6 +112,8 @@ export async function failFirstWorkerImport(
     waitStatus,
     ExecutableFormatError,
     startFailure,
+    ProcessExitKind,
+    WorkerMessageType,
     describeStartError,
     startWorkerLifetime,
     awaitWorkerLifetime,

@@ -33,6 +33,7 @@ import {
 } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
+  ProcessExitKind,
   ProcessErrno,
   ProcessError,
   Signal,
@@ -43,7 +44,7 @@ import {
   snapshotSpawnWorker,
   type CommandProcessContext,
   type DescriptorBinding,
-  type JobLifetime,
+  JobLifetime,
   type LogicalProcessIdentity,
   type ProcessContext,
   type ProcessExit,
@@ -456,7 +457,10 @@ export function recordSupervisorSignal(
   const delivery = requestSignal(record, signal, localSignal);
   if (delivery.action === SignalAction.DEFAULT || delivery.action === SignalAction.HANDLED)
     record.signal = controlLoad(record.requestedSignal, 0);
-  if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
+  if (
+    delivery.outcome?.kind === ProcessExitKind.SIGNALED &&
+    delivery.outcome.code === Signal.SIGKILL
+  )
     record.signal = Signal.SIGKILL;
 }
 
@@ -479,7 +483,7 @@ export function claimSupervisorDefaultSignal(
   return claimOutcome(
     record.outcome,
     {
-      kind: "signaled",
+      kind: ProcessExitKind.SIGNALED,
       code: killed ? Signal.SIGKILL : sig,
     },
     undefined,
@@ -512,7 +516,9 @@ export function disposeSupervisorTable(
   report: (error: unknown) => void,
 ): void {
   const records = Array.from(table.values());
-  const retained = Array.from(table.jobValues()).some((job) => job.jobLifetime === "caller-fatal");
+  const retained = Array.from(table.jobValues()).some(
+    (job) => job.jobLifetime === JobLifetime.CALLER_FATAL,
+  );
   const drained = retained ? records.map((record) => waitRecordRetirement(record)) : [];
   for (const record of records) {
     if (!record.revoked) recordKill(record);

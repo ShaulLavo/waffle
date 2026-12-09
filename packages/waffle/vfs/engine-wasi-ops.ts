@@ -30,6 +30,7 @@ import {
   type InodeRecord,
   type OpenOptions,
   type PathStat,
+  DriverKind,
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { OpenAccess } from "../core/open-access.js";
@@ -84,7 +85,7 @@ export async function statAtWithCacheability(
   const caller = options.caller ?? ROOT_CALLER;
   let cacheable = true;
   const onMountVisit = (kind: FilesystemDriver["kind"]): void => {
-    if (kind !== "tmpfs" && kind !== "diskfs") cacheable = false;
+    if (kind !== DriverKind.TMPFS && kind !== DriverKind.DISKFS) cacheable = false;
   };
   const policy = {
     ...host.policyFor(caller, options.follow ?? true, options.cwd, options.rooted ?? true),

@@ -16,6 +16,7 @@ import {
 import type { ProcessExit } from "../proc/types.ts";
 import { atomicsAdd, atomicsNotify } from "../proc/intrinsics.ts";
 import type { ThreadKey } from "./protocol.ts";
+import { ProcessExitKind } from "../proc/types.js";
 
 export type GuestEntry = { kind: "initial" } | { kind: "secondary"; tid: number; startArg: number };
 export type GuestReport =
@@ -85,7 +86,9 @@ export class GuestTerminal {
 }
 
 export function guestProcExit(code: number, terminal: GuestTerminal): never {
-  const winner = terminal.claim(processOutcome({ kind: "exited", code: code & 0xff }));
+  const winner = terminal.claim(
+    processOutcome({ kind: ProcessExitKind.EXITED, code: code & 0xff }),
+  );
   try {
     terminal.report(winner);
   } catch {
@@ -112,7 +115,7 @@ export async function enterGuest(
     if (entry.kind === "secondary") start(entry.tid, entry.startArg);
     else start();
     if (entry.kind === "secondary") terminal.returned();
-    else terminal.report(terminal.claim(processOutcome({ kind: "exited", code: 0 })));
+    else terminal.report(terminal.claim(processOutcome({ kind: ProcessExitKind.EXITED, code: 0 })));
   } catch (error) {
     if (terminal.ownsTermination(error)) return;
     const winner =
@@ -129,12 +132,13 @@ function entryFailure(
   entered: boolean,
   started: boolean,
 ): ProcessExit {
-  if (error instanceof WasiExit) return processOutcome({ kind: "exited", code: error.code & 0xff });
+  if (error instanceof WasiExit)
+    return processOutcome({ kind: ProcessExitKind.EXITED, code: error.code & 0xff });
   if (error instanceof ExecutionUnwind && "signal" in error && typeof error.signal === "number")
-    return processOutcome({ kind: "signaled", code: error.signal });
+    return processOutcome({ kind: ProcessExitKind.SIGNALED, code: error.signal });
   return processOutcome(
     entry.kind === "initial" && !entered && !started
-      ? { kind: "start-failed", code: 5 }
-      : { kind: "exited", code: 1 },
+      ? { kind: ProcessExitKind.START_FAILED, code: 5 }
+      : { kind: ProcessExitKind.EXITED, code: 1 },
   );
 }

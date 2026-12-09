@@ -66,6 +66,7 @@ type RuntimeNetworkOwner = Awaited<
 import {
   FilesystemStartupStopError,
   SharedFilesystem,
+  SharedFilesystemStatus,
   type SharedFilesystemOptions,
 } from "./browser/shared-fs.js";
 import type {
@@ -1479,7 +1480,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       };
       const pendingStartup =
         filesystem.vfs.persistent &&
-        (filesystem.state.status === "opening" || filesystem.state.status === "waiting");
+        (filesystem.state.status === SharedFilesystemStatus.Opening ||
+          filesystem.state.status === SharedFilesystemStatus.Waiting);
       disposalPreparation = Promise.resolve().then(async () => {
         const attempt = async (operation: () => unknown, errors = failures) => {
           try {

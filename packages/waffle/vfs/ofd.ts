@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { SeekWhence } from "../core/seek-whence.js";
 import type { VfsLockManager } from "./locks.js";
 import { assertUnsealedForContent, assertWritableMount } from "./permissions.js";
 import {
@@ -22,6 +23,7 @@ import {
   type PathStat,
   type PreparedMutation,
   type SyncResult,
+  LockStyle,
 } from "./types.js";
 import type { MutationWatchEvent } from "./watch.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -390,9 +392,9 @@ export function createOpenFileHandle(
       withInFlight(() =>
         runOnCursorQueue(shared, async () => {
           let next = offset;
-          if (whence === "current") {
+          if (whence === SeekWhence.Current) {
             next = shared.offset + offset;
-          } else if (whence === "end") {
+          } else if (whence === SeekWhence.End) {
             const { size } = await shared.mount.driver.getattr(caller, shared.inode);
             next = size + offset;
           }
@@ -419,7 +421,7 @@ export function createOpenFileHandle(
     lock: async (request, holder) => {
       ensureOpen();
       validateLockAccess(shared.access, request);
-      if (request.style === "flock") {
+      if (request.style === LockStyle.FLOCK) {
         await host.locks.lock(lockTarget(), resolveLockHolder(holder), request);
         return;
       }
@@ -429,14 +431,14 @@ export function createOpenFileHandle(
       ensureOpen();
       await host.locks.lock(lockTarget(), resolveLockHolder(holder), {
         ...request,
-        whence: "set",
+        whence: SeekWhence.Set,
         start,
         length,
       });
     },
     getLock: async (request, holder) => {
       ensureOpen();
-      if (request.style === "flock" || request.type === "unlock") {
+      if (request.style === LockStyle.FLOCK || request.type === "unlock") {
         throw new VfsErrnoError(
           Errno.EINVAL,
           "getRecordLock requires posix or ofd read/write lock",
@@ -474,7 +476,7 @@ export function createOpenFileHandle(
 }
 
 function validateLockAccess(access: OpenOptions["access"], request: LockRequest): void {
-  if (request.style === "flock") return;
+  if (request.style === LockStyle.FLOCK) return;
   if (request.type === "shared" && access === "write") {
     throw new VfsErrnoError(Errno.EBADF, "Read lock requires readable descriptor");
   }
@@ -486,13 +488,13 @@ function validateLockAccess(access: OpenOptions["access"], request: LockRequest)
 async function resolveLockBase(
   shared: SharedOfdState,
   caller: CallerContext,
-  whence: "set" | "current" | "end",
+  whence: SeekWhence,
 ): Promise<bigint> {
-  if (whence === "set") return 0n;
-  if (whence === "current") {
+  if (whence === SeekWhence.Set) return 0n;
+  if (whence === SeekWhence.Current) {
     return runOnCursorQueue(shared, async () => shared.offset);
   }
-  if (whence === "end") {
+  if (whence === SeekWhence.End) {
     return (await shared.mount.driver.getattr(caller, shared.inode)).size;
   }
   throw new VfsErrnoError(Errno.EINVAL, "Invalid lock whence");
@@ -503,7 +505,7 @@ async function resolveLockRequestRange(
   caller: CallerContext,
   request: Pick<LockRequest, "whence" | "start" | "length">,
 ): Promise<{ readonly start: bigint; readonly length: bigint }> {
-  const base = await resolveLockBase(shared, caller, request.whence ?? "set");
+  const base = await resolveLockBase(shared, caller, request.whence ?? SeekWhence.Set);
   const start = request.start ?? 0n;
   const len = request.length ?? 0n;
   const pos = base + start;

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { NodeKinds } from "../core/node-kinds.js";
+import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
@@ -8,14 +9,43 @@ import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
 import { OfdResourceKind } from "../vfs/kernel/ofd.js";
 import { restoreInodeMetadata } from "../vfs/permissions.js";
+import { SignalDispatchKind } from "../core/control/signal-restart.js";
+import { WatchBatchKind } from "../core/watch-batch-kind.js";
+import { Errno } from "../vfs/errno.js";
+import { GrantTarget } from "../vfs/kernel/grant.js";
+import { PollEvent } from "../vfs/kernel/readiness.js";
+import { SlotAccess, SlotKind } from "../vfs/kernel/slot-table.js";
+import { StageGuestFdFlag } from "../vfs/kernel/staged-open.js";
 import {
+  AuthorityOpcode,
+  DoorbellState,
+  FcntlFdCmd,
+  FcntlLockCmd,
   FrameEof,
+  FtruncateFlagBit,
+  GrantRequirementWord,
   IdentityCounter,
   LaneCancel,
+  LaneState,
+  NarrowGrantFlag,
   openAccessFlags,
   OpenFlagBit,
+  ProbeStatus,
+  RenameFlagBit,
+  ReplyFlagBit,
+  SpawnFdsFlagBit,
+  StageContextFlagBit,
+  StatFlagBit,
+  VfsOpcode,
 } from "../vfs/transport/lane-layout.js";
-import { MutationKind, WatchChangeKind } from "../vfs/types.js";
+import { LaneAdmission } from "../vfs/worker/host-client.js";
+import {
+  DriverKind,
+  LockStyle,
+  MutationKind,
+  StorageBackend,
+  WatchChangeKind,
+} from "../vfs/types.js";
 import { CachedStatKind } from "../vfs/wasi/handle-records.js";
 import { KernelRequestType, RemoteMethod } from "../vfs/worker/protocol.js";
 
@@ -40,6 +70,35 @@ const TABLES: Readonly<Record<string, object>> = {
   IdentityCounter,
   LaneCancel,
   FrameEof,
+  DriverKind,
+  LockStyle,
+  StorageBackend,
+  TtyDeviceKind,
+  AuthorityOpcode,
+  DoorbellState,
+  FcntlFdCmd,
+  FcntlLockCmd,
+  FtruncateFlagBit,
+  GrantRequirementWord,
+  LaneState,
+  NarrowGrantFlag,
+  OpenFlagBit,
+  ProbeStatus,
+  RenameFlagBit,
+  ReplyFlagBit,
+  SpawnFdsFlagBit,
+  StageContextFlagBit,
+  StatFlagBit,
+  VfsOpcode,
+  Errno,
+  GrantTarget,
+  PollEvent,
+  SlotAccess,
+  StageGuestFdFlag,
+  LaneAdmission,
+  WatchBatchKind,
+  SignalDispatchKind,
+  VfsSlotKind: SlotKind,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {

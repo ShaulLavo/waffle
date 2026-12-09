@@ -26,7 +26,7 @@ import { ProcessError, Signal } from "../packages/waffle/proc/types.ts";
 const EFAULT = 21;
 const EINTR = 27;
 const EINVAL = 28;
-const ENOSYS = 52;
+export const ENOSYS = 52;
 const ENOTTY = 59;
 const unsupported = () => ENOSYS;
 
@@ -224,7 +224,26 @@ export function commandSignalImports(
   };
 }
 
-/** The `runtime_proc` namespace a Waffle command needs outside Waffle: its cwd, signals, and TTY stubs. */
+const noSystem = () => -ENOSYS;
+
+/**
+ * The interval and POSIX timer imports libc.a's `alarm`, `setitimer` and `timer_*` link. Outside
+ * Waffle no timer can deliver a signal, so each reports `ENOSYS`.
+ */
+const unsupportedTimers = {
+  itimer_get: noSystem,
+  itimer_set: noSystem,
+  timer_create: noSystem,
+  timer_settime: noSystem,
+  timer_gettime: noSystem,
+  timer_getoverrun: noSystem,
+  timer_delete: noSystem,
+};
+
+/**
+ * The `runtime_proc` namespace a Waffle command needs outside Waffle: its cwd, signals, and TTY
+ * and timer stubs.
+ */
 export function commandProcessImports(
   memory: () => WebAssembly.Memory,
   cwd: string,
@@ -233,8 +252,9 @@ export function commandProcessImports(
   return {
     cwd: commandCwdImport(memory, cwd),
     ...commandSignalImports(memory, getDispatch),
-    tty_openpt: () => -ENOSYS,
-    tty_open_peer: () => -ENOSYS,
+    ...unsupportedTimers,
+    tty_openpt: noSystem,
+    tty_open_peer: noSystem,
     tty_ioctl: () => -ENOTTY,
   };
 }

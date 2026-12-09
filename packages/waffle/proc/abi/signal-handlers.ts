@@ -44,7 +44,7 @@ import {
   SignalDispositionOutcome,
 } from "../signals.js";
 import { SI_TIMER, type ClaimedTimerSignal } from "../owner/timer-codec.js";
-import { ProcessErrno, ProcessError, Signal } from "../types.js";
+import { ProcessExitKind, ProcessErrno, ProcessError, Signal } from "../types.js";
 
 export { RuntimeSignalMode };
 
@@ -267,13 +267,13 @@ export function createManagedSignalBackend(
       }
       return 0;
     }
-    if (!winner || winner.kind === "signaled") {
+    if (!winner || winner.kind === ProcessExitKind.SIGNALED) {
       host.service.defaultSignal(host.pid, winner?.code ?? (killed ? Signal.SIGKILL : signal));
       winner = readOutcome(host.signalView.signals.outcome);
     }
     if (!winner)
       throw new ErrorConstructor("default signal action did not publish a terminal outcome");
-    if (winner.kind !== "signaled") host.exitWasi(waitStatus(winner));
+    if (winner.kind !== ProcessExitKind.SIGNALED) host.exitWasi(waitStatus(winner));
     host.exitSignal(winner.code);
   };
 
@@ -394,7 +394,10 @@ export function createManagedSignalBackend(
           host.signalView.onTerminalSignal === undefined &&
           isLocalSignalScopeFor(host.service, host.pid);
         const result = requestSignal(host.signalView.signals, sig, localScope);
-        if (result.action === SignalAction.DEFAULT && result.outcome?.kind === "signaled") {
+        if (
+          result.action === SignalAction.DEFAULT &&
+          result.outcome?.kind === ProcessExitKind.SIGNALED
+        ) {
           return defaultSignal(result.outcome.code);
         }
         dispatchIfDeliverable();

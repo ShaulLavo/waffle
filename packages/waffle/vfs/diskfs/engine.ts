@@ -19,6 +19,7 @@ import {
   type PreparedMutation,
   type ReadlinkResult,
   type VolumeId,
+  DriverKind,
 } from "../types.js";
 import { DiskfsAllocator, type AllocatorSnapshot } from "./allocator.js";
 import { CowBTree, type BTreeStorage } from "./btree.js";
@@ -180,7 +181,7 @@ type SyncStep =
  * O(1) cold 4 KiB block paging, streamed FileStage, orphan recovery, and operation receipts.
  */
 export class DiskfsDriver implements FilesystemDriver {
-  readonly kind = "diskfs" as const;
+  readonly kind = DriverKind.DISKFS;
   readonly volumeId: VolumeId;
   readonly devId: bigint;
   readonly rootInode: InodeId = 1n;

@@ -17,7 +17,7 @@ import {
 } from "../kernel/index.js";
 import { SharedSlotTableWriter, type PinWordRegistry } from "../kernel/slot-table.js";
 import type { VfsOpenFile } from "../ofd.js";
-import { ROOT_CALLER, type CallerContext, type PathStat } from "../types.js";
+import { ROOT_CALLER, type CallerContext, type PathStat, LockStyle } from "../types.js";
 import { encodeEntryVersion, encodePathStat } from "./codec.js";
 import {
   ScratchByteBudget,
@@ -1309,7 +1309,7 @@ export class VfsKernelDispatcher {
     try {
       await entry.ofd.resource.file.lock(
         {
-          style: "flock",
+          style: LockStyle.FLOCK,
           type,
           wait: (req.flags & 1) === 0,
           signal,

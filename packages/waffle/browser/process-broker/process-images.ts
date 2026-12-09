@@ -114,6 +114,7 @@ import type {
   WorkerMemoryObservation,
 } from "./contracts.js";
 import { START_PROGRESS_INITIAL } from "../worker/memory.js";
+import { WorkerMessageType } from "../worker/message-types.js";
 
 /** The initial thread of a process image, the only thread attached in a non-threaded image. */
 const MAIN_THREAD = Object.freeze({ tid: MAIN_THREAD_ID });
@@ -1092,19 +1093,19 @@ export class ProcessImages {
       this.owners.admission.traceProcess(child.identity, "dropped", "stale-image");
       return;
     }
-    if (data.type === "replaced") {
+    if (data.type === WorkerMessageType.REPLACED) {
       this.acknowledgeImage(child, data);
       return;
     }
-    if (data.type === "shared-control-allocation") {
+    if (data.type === WorkerMessageType.SHARED_CONTROL_ALLOCATION) {
       if (!options.graphics) child.workerImage?.controlAllocated(data.buffer);
       return;
     }
-    if (data.type === "observation-error") {
+    if (data.type === WorkerMessageType.OBSERVATION_ERROR) {
       this.host.report(new Error(data.message));
       return;
     }
-    if (data.type === "terminal-output") {
+    if (data.type === WorkerMessageType.TERMINAL_OUTPUT) {
       // Bytes the guest was told it wrote are delivered even after a signal won.
       this.owners.terminalOutputs.service(child.identity.rootPid);
       return;
@@ -1114,7 +1115,7 @@ export class ProcessImages {
       entered = false;
     try {
       selected = readOutcome(context.outcome);
-      if (data.type === "error") entered = startStatus(context.outcome) === 0;
+      if (data.type === WorkerMessageType.ERROR) entered = startStatus(context.outcome) === 0;
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
       if (data.type !== "runtime-proc") return;
@@ -1124,7 +1125,7 @@ export class ProcessImages {
       this.childProcessMessage(child, data, options, selected, filesystemRevoked);
       return;
     }
-    if (data.type === "cleanup-error") {
+    if (data.type === WorkerMessageType.CLEANUP_ERROR) {
       if (this.options.table.get(context.pid)?.image.phase === "retiring") {
         child.failed = true;
         context.fail(new Error(`Worker replacement cleanup: ${data.message}`));
@@ -1137,11 +1138,7 @@ export class ProcessImages {
       this.stopSafely(child);
       return;
     }
-    if (selected?.kind === "signaled" && data.type !== "exit" && data.type !== "error") {
-      options.onMessage?.(data, context);
-      return;
-    }
-    if (data.type !== "exit" && data.type !== "error") {
+    if (data.type !== WorkerMessageType.EXIT && data.type !== WorkerMessageType.ERROR) {
       options.onMessage?.(data, context);
       return;
     }
@@ -1167,14 +1164,17 @@ export class ProcessImages {
   }
   private finishWorkerMessage(
     child: RuntimeChild,
-    data: Extract<RuntimeWorkerMessage, { type: "exit" | "error" }>,
+    data: Extract<
+      RuntimeWorkerMessage,
+      { type: typeof WorkerMessageType.EXIT | typeof WorkerMessageType.ERROR }
+    >,
     entered: boolean,
   ): void {
     const { context, filesystem } = child;
     child.acknowledged = true;
     // The terminal claim comes first; resources retire after it.
-    if (data.type === "exit" && data.signal) context.defaultSignal(data.signal);
-    else if (data.type === "exit") context.exit(data.code);
+    if (data.type === WorkerMessageType.EXIT && data.signal) context.defaultSignal(data.signal);
+    else if (data.type === WorkerMessageType.EXIT) context.exit(data.code);
     else if (!entered)
       context.startFailed(new WorkerStartError(data.message, data.errno, data.diagnostic));
     else context.fail(new Error(data.message));
@@ -1187,7 +1187,7 @@ export class ProcessImages {
   }
   private acknowledgeImage(
     child: RuntimeChild,
-    message: Extract<RuntimeWorkerMessage, { type: "replaced" }>,
+    message: Extract<RuntimeWorkerMessage, { type: typeof WorkerMessageType.REPLACED }>,
   ): void {
     if (message.cleanupErrors?.length) {
       child.failed = true;

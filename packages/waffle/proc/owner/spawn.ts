@@ -67,6 +67,7 @@ import {
 import type { OwnerPipeDirectory } from "./pipe-directory.js";
 import type { OwnerRequestBody, OwnerWireBinding } from "./request-codec.js";
 import type { TtyController } from "../tty/controller.js";
+import { TtyRole } from "../tty/table.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, type LogicalStopStore } from "./stop.js";
 import {
   MAX_UNRELEASED_START_RECEIPTS,
@@ -79,6 +80,7 @@ import type { OwnerThreads } from "./threads.js";
 import { checkedRequest } from "./spawn-validate.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
+import { ResourceKind } from "./resource-kind.js";
 export { checkedRequest };
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
@@ -734,7 +736,7 @@ function retainResource(
   into: Retained,
   request: OwnerSpawnRequest,
 ): void {
-  if (resource.kind === "vfs" || resource.kind === NodeKinds.SOCKET) {
+  if (resource.kind === ResourceKind.VFS || resource.kind === NodeKinds.SOCKET) {
     // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
     if (resource.kernelFd > MAX_WIRE_FD)
       throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
@@ -747,7 +749,7 @@ function retainResource(
     into.resources.push(
       resource.kind === NodeKinds.SOCKET
         ? { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd }
-        : { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd },
+        : { kind: ResourceKind.VFS, resource: resource.resource, kernelFd: resource.kernelFd },
     );
     return;
   }
@@ -763,7 +765,7 @@ function retainResource(
     });
     return;
   }
-  if (resource.kind === "tty") {
+  if (resource.kind === ResourceKind.TTY) {
     retainTtyResource(image, resource, deferExact, into, request);
     return;
   }
@@ -807,7 +809,7 @@ function retainResources(
 
 function retainTtyResource(
   image: OwnerImage,
-  resource: Extract<WireResource, { readonly kind: "tty" }>,
+  resource: Extract<WireResource, { readonly kind: typeof ResourceKind.TTY }>,
   deferExact: boolean,
   into: Retained,
   request: OwnerSpawnRequest,
@@ -833,7 +835,7 @@ function retainTtyResource(
     }
     const transfer = image.root.ttys.retainHostSlaveTransfer(resource.endpointId);
     into.ttyTransfers.push(transfer.transferId);
-    into.resources.push({ kind: "tty", ...transfer });
+    into.resources.push({ kind: ResourceKind.TTY, ...transfer });
     return;
   }
   if (deferExact) {
@@ -841,16 +843,16 @@ function retainTtyResource(
     into.resources.push({
       kind: "deferred-tty",
       endpointId: resource.endpointId,
-      ...(resource.viaCtty && resource.role === "slave" ? { viaCtty: true } : {}),
+      ...(resource.viaCtty && resource.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
     });
     return;
   }
   const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
   into.ttyTransfers.push(transfer.transferId);
   into.resources.push({
-    kind: "tty",
+    kind: ResourceKind.TTY,
     ...transfer,
-    ...(resource.viaCtty && transfer.role === "slave" ? { viaCtty: true } : {}),
+    ...(resource.viaCtty && transfer.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
   });
 }
 
@@ -910,9 +912,9 @@ function commitExactResources(
       const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
       prepared.ttyTransfers.push(transfer.transferId);
       committed.push({
-        kind: "tty",
+        kind: ResourceKind.TTY,
         ...transfer,
-        ...(resource.viaCtty && transfer.role === "slave" ? { viaCtty: true } : {}),
+        ...(resource.viaCtty && transfer.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
       });
       continue;
     }
@@ -1007,7 +1009,7 @@ function seedStagedBindingTable(
   for (let index = 0; index < prepared.bindings.length; index++) {
     const binding = prepared.bindings[index]!;
     const resource = originalResources[binding.reference];
-    if (resource?.kind === "vfs" || resource?.kind === NodeKinds.SOCKET) {
+    if (resource?.kind === ResourceKind.VFS || resource?.kind === NodeKinds.SOCKET) {
       const prev = kernelVfsRights.get(resource.kernelFd);
       const rights: InheritedWasiRights = prev
         ? {
@@ -1059,7 +1061,7 @@ function finalizeBindingEntry(
     };
   }
   const reference = resources.length;
-  resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
+  resources.push({ kind: ResourceKind.VFS_STAGED, resource: live.resource, kernelFd: live.fd });
   const baseCap = state.inheritedRights ? state.inheritedRights.base : mask;
   const inheritCap = state.inheritedRights ? state.inheritedRights.inheriting : mask;
   return {
@@ -1114,7 +1116,7 @@ function buildStagedBindingsAndResources(
     if (guestFd > MAX_WIRE_FD) throw fail(ProcessErrno.TOOBIG, "descriptor table is full");
     const reference = resources.length;
     const mask = kernelRightsToWasiMask(live.rights, live.resource);
-    resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
+    resources.push({ kind: ResourceKind.VFS_STAGED, resource: live.resource, kernelFd: live.fd });
     finalByFd.set(guestFd, {
       fd: guestFd,
       reference,
@@ -1197,7 +1199,10 @@ export function materializeStagedBindings(
   if (cloned) {
     for (let index = 0; index < prepared.kernelResources.length; index++) {
       const at = prepared.kernelResources[index]!;
-      const file = prepared.resources[at] as Extract<CommittedResource, { kind: "vfs" | "socket" }>;
+      const file = prepared.resources[at] as Extract<
+        CommittedResource,
+        { kind: typeof ResourceKind.VFS | typeof ResourceKind.SOCKET }
+      >;
       resources[at] = { ...file, kernelFd: cloned[index]! };
     }
   }

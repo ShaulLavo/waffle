@@ -1,3 +1,4 @@
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK, FDFLAG_SYNC } from "../../core/fd-flags.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import {
@@ -24,6 +25,7 @@ import {
   type InodeId,
   type InodeRecord,
   type OpenOptions,
+  DriverKind,
 } from "../types.js";
 import { CanonicalOfd, type LastRefDrop, type ProcessFdTable, OfdResourceKind } from "./ofd.js";
 import type { PinWordRegistry } from "./slot-table.js";
@@ -33,11 +35,11 @@ import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
 
 /** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
-export const StageGuestFdFlag = {
+export const StageGuestFdFlag = objectFreeze({
   IS_VFS: 1 << 0,
   IS_MACHINE_ID: 1 << 1,
   IS_UNTRANSFERABLE: 1 << 2,
-} as const;
+} as const);
 
 /** Snapshot of one guest descriptor tracked during `STAGE_CONTEXT` for `/dev/fd/N` resolution. */
 export interface StageGuestFdSpec {
@@ -430,7 +432,7 @@ class StagedNamespaceWalker {
     mount: MountNode,
     inode: InodeRecord,
   ): Promise<WalkOutcome | undefined> {
-    if (nextPrefix === "/proc/self" && mount.driver.kind === "procfs" && !this.isFinal()) {
+    if (nextPrefix === "/proc/self" && mount.driver.kind === DriverKind.PROCFS && !this.isFinal()) {
       const stepped = await this.stepProcSelf(mount, inode.ino);
       if (stepped) return undefined;
     }

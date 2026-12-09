@@ -1,5 +1,5 @@
 import type { Readiness, Stream } from "../../core/descriptors.js";
-import type { FileStat } from "../../core/filesystem.js";
+import { TtyDeviceKind, type FileStat } from "../../core/filesystem.js";
 import { FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { E2BIG, EBADF, EINVAL, EIO } from "../../core/control/errno.ts";
 import { ProcessError } from "../../core/control/errors.ts";
@@ -22,7 +22,7 @@ import {
   typedArraySubarray,
   Uint8ArrayConstructor,
 } from "../intrinsics.ts";
-import { TtyIoctl, TtyOpenFlag, TtyTableView, type TtyRole } from "./table.js";
+import { TtyIoctl, TtyOpenFlag, TtyRole, TtyTableView } from "./table.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 
 const TTY_FRAME_VERSION = 1;
@@ -303,7 +303,7 @@ export class TtyEndpoint implements Stream {
 
   stat(): FileStat {
     const timeNs = this.transport.table.bootTimeNs;
-    if (this.role === "master") {
+    if (this.role === TtyRole.MASTER) {
       return {
         kind: NodeKinds.FILE,
         ino: DEVFS_PTMX_INO,
@@ -316,7 +316,7 @@ export class TtyEndpoint implements Stream {
         mode: 0o666,
         uid: 0,
         gid: 0,
-        ttyDevice: { kind: "ptmx" },
+        ttyDevice: { kind: TtyDeviceKind.PTMX },
       };
     }
     if (this.viaCtty) {
@@ -332,7 +332,7 @@ export class TtyEndpoint implements Stream {
         mode: 0o666,
         uid: 0,
         gid: 0,
-        ttyDevice: { kind: "tty" },
+        ttyDevice: { kind: TtyDeviceKind.TTY },
       };
     }
     const snap = this.transport.table.readSlot(this.slot);
@@ -350,12 +350,12 @@ export class TtyEndpoint implements Stream {
       mode: matched ? snap.mode : 0o620,
       uid: matched ? snap.uid : 0,
       gid: matched ? snap.gid : 0,
-      ttyDevice: { kind: "pts", slot: this.slot, generation: this.generation },
+      ttyDevice: { kind: TtyDeviceKind.PTS, slot: this.slot, generation: this.generation },
     };
   }
 
   acquireControllingTty(): void {
-    if (this.role !== "slave" || this.closed) return;
+    if (this.role !== TtyRole.SLAVE || this.closed) return;
     this.ioctl(TtyIoctl.TIOCSCTTY, 0);
   }
 
@@ -478,7 +478,7 @@ export function decodeTtyEndpointReply(payload: Uint8Array): DecodedTtyEndpoint 
     slot,
     generation,
     endpointId,
-    role: roleWord === TtyRoleWord.MASTER ? "master" : "slave",
+    role: roleWord === TtyRoleWord.MASTER ? TtyRole.MASTER : TtyRole.SLAVE,
     ...(roleWord === TtyRoleWord.CONTROLLING ? { viaCtty: true } : {}),
   };
 }
