@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
@@ -20,7 +19,6 @@ const {
 } = parseArgs({
   allowPositionals: true,
   options: {
-    baseline: { type: "string" },
     samples: { type: "string", default: "7" },
     controls: { type: "boolean", default: true, allowNegative: true },
     audit: { type: "boolean" },
@@ -84,10 +82,7 @@ async function bundle(root: string, audit = false) {
       join(root, "browser/preview1-worker.ts"),
       join(root, "browser/process-owner-worker.ts"),
       join(root, "browser/notification-worker.ts"),
-    ]
-      .concat(audit ? [join(root, "tests/fixtures/operation-observer-worker.ts")] : [])
-      // A --baseline tree from before the process owner has no owner Worker to bundle.
-      .filter((entry) => existsSync(entry)),
+    ].concat(audit ? [join(root, "tests/fixtures/operation-observer-worker.ts")] : []),
     format: "esm",
     target: "browser",
     splitting: true,
@@ -136,7 +131,7 @@ async function trackWorkers(page: Page) {
 async function run(
   browser: Browser,
   outputs: Awaited<ReturnType<typeof bundle>>,
-  mode: "on" | "off" | "baseline",
+  mode: "on" | "off",
   controls = false,
   audit = false,
 ) {
@@ -205,8 +200,6 @@ try {
   assert.ok(diagnostics.length >= 2, "expected independently loaded diagnostic code");
   assert.ok(diagnostics.every((name) => on.requested.includes(name)));
   assert.ok(diagnostics.every((name) => !off.requested.includes(name)));
-  const baseline = values.baseline ? await bundle(resolve(values.baseline)) : undefined;
-  const base = baseline ? await run(browser, baseline, "baseline") : undefined;
   const auditOutputs = values.audit ? await bundle(source, true) : undefined;
   const audit = auditOutputs ? await run(browser, auditOutputs, "on", true, true) : undefined;
   const auditDisabled = auditOutputs
@@ -218,9 +211,7 @@ try {
       version: browser.version(),
       on,
       off,
-      base,
       candidate,
-      baseline: baseline && (await inventory(baseline)),
       audit,
       auditDisabled,
     }),
