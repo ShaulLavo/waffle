@@ -101,7 +101,6 @@ const cwdCommand: FixtureSpec = {
     "runtime_fs.fd_filestat_ext:function",
     "runtime_fs.getcwd:function",
     "runtime_proc.signal:function",
-    "runtime_proc.signal_mask:function",
   ],
 };
 
@@ -128,7 +127,6 @@ const threadsFixture: FixtureSpec = {
     "runtime_proc.cwd:function",
     "runtime_fs.getcwd:function",
     "runtime_proc.signal:function",
-    "runtime_proc.signal_mask:function",
   ],
 };
 
