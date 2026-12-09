@@ -145,7 +145,8 @@ export type {
   ProgramsOptions,
 } from "./programs/collection.js";
 
-export type { CommandLeaderExit, CommandOutputOptions } from "./proc/start-command.js";
+export type { CommandOutputOptions } from "./proc/start-command.js";
+export type { CommandLeaderExit } from "./proc/types.js";
 export { CommandStdioError } from "./proc/command.js";
 export type {
   HostCommand,

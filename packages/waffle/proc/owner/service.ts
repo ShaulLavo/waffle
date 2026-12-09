@@ -19,7 +19,7 @@ import { spawnError } from "../start-failure.js";
 import { HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js";
 import { TtyController, type TtyParkContext, type TtyTransferRecord } from "../tty/controller.js";
 import { allocateTtyTable } from "../tty/table.js";
-import { ProcessErrno, ProcessError, Signal } from "../types.js";
+import { CommandPrograms, ProcessErrno, ProcessError, Signal } from "../types.js";
 import {
   deliverTtyGroupSignal,
   deliverTtySessionLeaderSignal,
@@ -191,7 +191,7 @@ export type OwnerControlMessage =
       readonly vfsLaneId?: number;
       readonly caller: CallerContext;
       readonly cgroup?: string;
-      readonly hostPrograms?: "byte-backed" | "guest";
+      readonly hostPrograms?: CommandPrograms;
       readonly commandTransfer?: SharedArrayBuffer;
       readonly hostCommand?: boolean;
       readonly lane: SharedArrayBuffer;

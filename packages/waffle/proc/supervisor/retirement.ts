@@ -13,10 +13,9 @@ import {
   startStatus,
   type OutcomeWord,
 } from "../outcome.js";
-import type { CommandPrograms } from "../registry.js";
 import { requestSignal, terminateSignal } from "../signals.js";
 import { describeStartError } from "../start-diagnostic.ts";
-import { appendDistinctErrors } from "./spawn-finalizer.js";
+import { SpawnFinalizerState, appendDistinctErrors } from "./spawn-finalizer.js";
 import {
   JobLifetimeState,
   retainReplacementCleanup,
@@ -25,6 +24,7 @@ import {
   type ProcessTable,
 } from "../table.js";
 import {
+  CommandPrograms,
   ProcessExitKind,
   ProcessErrno,
   ProcessError,
@@ -524,7 +524,7 @@ export class ProcessRetirement {
       });
       const finalizer = record.finalizer!;
       const directConfirm = () => record.confirmDirect?.();
-      if (finalizer.state === "pending") {
+      if (finalizer.state === SpawnFinalizerState.PENDING) {
         // Single turn: publishNativeReturn -> settleStamp -> directConfirm -> untrack,
         // then retirement bookkeeping + remaining listeners once after confirmation settles.
         finalizer.finishNormal(directConfirm, () => {
@@ -541,7 +541,7 @@ export class ProcessRetirement {
       }
       // Disposal, abandoned, failed, or done: skip all 3 publication writes, still resolve
       // record state and waiters so confirmDisposedProcess or retirement callers wake cleanly.
-      if (finalizer.state === "abandoned") {
+      if (finalizer.state === SpawnFinalizerState.ABANDONED) {
         record.retirement = { kind: "complete" };
         this.releaseRetiredConsumer(record);
         finalizer.settleAbandoned();

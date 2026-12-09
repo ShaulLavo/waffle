@@ -26,6 +26,7 @@ import type {
 import { GroupAdmission } from "./group-admission.js";
 import { observationKey, type NativeStopHandle } from "./native-consumers.js";
 import type { RootDirectories } from "./root-directories.js";
+import { ExecutionKind } from "../../proc/registry.js";
 
 interface GroupHost {
   suspended(): boolean;
@@ -150,13 +151,13 @@ export class GroupMembership {
         group: admitted.group,
         request,
         transfer: Object.freeze(transfer),
-        terminating: () => admitted.stopRequested(),
+        terminating: (terminated?: unknown) => admitted.stopRequested(terminated),
         stopped: () => this.settleRoot(pid, admitted),
       });
     } catch (error) {
       // No bootstrap request escaped, so no external agent can hold this incarnation.
       bootstrap?.request.port.close();
-      lease?.stopped();
+      lease?.unpublished();
       ticket.abort();
       throw error;
     }
@@ -240,7 +241,7 @@ export class GroupMembership {
     if (!record || observationKey(record.observation) !== key) return false;
     // A selected outcome prevents the not-yet-invoked adapter from ever acquiring a member.
     return (
-      record.image.execution?.kind === "host" ||
+      record.image.execution?.kind === ExecutionKind.HOST ||
       (record.image.nativeAcquisition.kind === "not-invoked" && !!readOutcome(record.outcome))
     );
   }
@@ -262,7 +263,7 @@ export class GroupMembership {
         );
       if (intent === "current") continue;
       const image = this.options.table.get(state.pid)?.image;
-      if (image?.execution?.kind === "host") continue;
+      if (image?.execution?.kind === ExecutionKind.HOST) continue;
       if (controlLoad(state.confirmed) && this.host.acquiredProcess(state.pid) === undefined)
         continue;
       throw new ProcessError(ProcessErrno.NOTSUP, "same-directory group intent is unresolved");

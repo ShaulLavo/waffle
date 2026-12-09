@@ -1,11 +1,14 @@
-export type SpawnFinalizerState =
-  | "pending"
-  | "live"
-  | "normal"
-  | "disposal"
-  | "abandoned"
-  | "failed"
-  | "done";
+import { objectFreeze } from "../intrinsics/core.ts";
+export const SpawnFinalizerState = objectFreeze({
+  PENDING: "pending",
+  LIVE: "live",
+  NORMAL: "normal",
+  DISPOSAL: "disposal",
+  ABANDONED: "abandoned",
+  FAILED: "failed",
+  DONE: "done",
+});
+export type SpawnFinalizerState = (typeof SpawnFinalizerState)[keyof typeof SpawnFinalizerState];
 
 export interface SpawnFinalizerHooks {
   publishNativeReturn: () => void;
@@ -32,7 +35,7 @@ export function appendDistinctErrors(target: unknown[], error: unknown): void {
  * (nativeReturn -> STAMP_WITNESS settlement -> confirmation) with zero interleaved callbacks.
  */
 export class SpawnFinalizer {
-  #state: SpawnFinalizerState = "pending";
+  #state: SpawnFinalizerState = SpawnFinalizerState.PENDING;
   #settled = false;
   readonly #abandonedErrors: unknown[] = [];
   readonly #done = Promise.withResolvers<void>();
@@ -47,7 +50,7 @@ export class SpawnFinalizer {
   }
 
   get abandoned(): boolean {
-    return this.#state === "abandoned";
+    return this.#state === SpawnFinalizerState.ABANDONED;
   }
 
   get done(): Promise<void> {
@@ -68,8 +71,8 @@ export class SpawnFinalizer {
    * no-Worker disposal join set while keeping the receipt tracked through live confirmation.
    */
   markLive(): boolean {
-    if (this.#state !== "pending") return false;
-    this.#state = "live";
+    if (this.#state !== SpawnFinalizerState.PENDING) return false;
+    this.#state = SpawnFinalizerState.LIVE;
     this.#settled = true;
     this.hooks.clearDeferred?.();
     this.hooks.settleStamp();
@@ -83,16 +86,16 @@ export class SpawnFinalizer {
    * Returns true iff this caller claimed and executed the turn.
    */
   finishNormal(confirm: () => void | Promise<void>, afterTurn?: () => void): boolean {
-    if (this.#state !== "pending") return false;
-    this.#state = "normal";
+    if (this.#state !== SpawnFinalizerState.PENDING) return false;
+    this.#state = SpawnFinalizerState.NORMAL;
     this.runTurn(confirm, afterTurn);
     return true;
   }
 
   /** Disposal takeover: claims ONLY `pending -> disposal`. */
   claimDisposal(): boolean {
-    if (this.#state !== "pending") return false;
-    this.#state = "disposal";
+    if (this.#state !== SpawnFinalizerState.PENDING) return false;
+    this.#state = SpawnFinalizerState.DISPOSAL;
     return true;
   }
 
@@ -101,7 +104,7 @@ export class SpawnFinalizer {
    * Returns true iff this caller executed the turn.
    */
   finishDisposal(confirm: () => void | Promise<void>, afterTurn?: () => void): boolean {
-    if (this.#state !== "disposal") return false;
+    if (this.#state !== SpawnFinalizerState.DISPOSAL) return false;
     this.runTurn(confirm, afterTurn);
     return true;
   }
@@ -111,8 +114,9 @@ export class SpawnFinalizer {
    * `done` with the actual error without touching words 78, 71, or 72.
    */
   fail(error: unknown): void {
-    if (this.#state !== "pending" && this.#state !== "disposal") return;
-    this.#state = "failed";
+    if (this.#state !== SpawnFinalizerState.PENDING && this.#state !== SpawnFinalizerState.DISPOSAL)
+      return;
+    this.#state = SpawnFinalizerState.FAILED;
     this.#settled = true;
     this.hooks.untrack();
     this.#done.reject(error);
@@ -125,21 +129,23 @@ export class SpawnFinalizer {
    * `settleAbandoned`.
    */
   abandon(): boolean {
-    if (this.#state !== "pending" && this.#state !== "disposal") return false;
-    this.#state = "abandoned";
+    if (this.#state !== SpawnFinalizerState.PENDING && this.#state !== SpawnFinalizerState.DISPOSAL)
+      return false;
+    this.#state = SpawnFinalizerState.ABANDONED;
     this.hooks.settleStamp();
     return true;
   }
 
   /** Record a cleanup error while another owner still holds abandonment settlement. */
   recordAbandonedError(error: unknown): void {
-    if (this.#state !== "abandoned" || this.#settled || error === undefined) return;
+    if (this.#state !== SpawnFinalizerState.ABANDONED || this.#settled || error === undefined)
+      return;
     appendDistinctErrors(this.#abandonedErrors, error);
   }
 
   /** Settle `done` once an abandoned continuation finishes discarding resources and abandoning observation. */
   settleAbandoned(error?: unknown): void {
-    if (this.#state !== "abandoned" || this.#settled) return;
+    if (this.#state !== SpawnFinalizerState.ABANDONED || this.#settled) return;
     this.#settled = true;
     this.hooks.abandonObservation?.();
     this.hooks.untrack();
@@ -163,7 +169,7 @@ export class SpawnFinalizer {
 
   /** Untrack the receipt after live exit confirmation (only when `state === "live"`). */
   untrackLive(): void {
-    if (this.#state !== "live") return;
+    if (this.#state !== SpawnFinalizerState.LIVE) return;
     this.hooks.untrack();
   }
 
@@ -174,13 +180,13 @@ export class SpawnFinalizer {
       this.hooks.settleStamp();
       pending = confirm();
     } catch (error) {
-      this.#state = "failed";
+      this.#state = SpawnFinalizerState.FAILED;
       this.#settled = true;
       this.#done.reject(error);
       throw error;
     }
     const finish = () => {
-      this.#state = "done";
+      this.#state = SpawnFinalizerState.DONE;
       this.#settled = true;
       this.hooks.untrack();
       try {
@@ -195,7 +201,7 @@ export class SpawnFinalizer {
       return;
     }
     void pending.then(finish, (error) => {
-      this.#state = "failed";
+      this.#state = SpawnFinalizerState.FAILED;
       this.#settled = true;
       this.hooks.untrack();
       this.#done.reject(error);

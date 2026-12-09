@@ -7,13 +7,19 @@ import {
 } from "../../proc/admission.js";
 import { isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
-import { ProcessExitKind, ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
+import {
+  CommandPrograms,
+  ProcessExitKind,
+  ProcessError,
+  ProcessErrno,
+  type ProcessExit,
+} from "../../proc/types.js";
 import {
   createRegistryExecAccessBroker,
   rejectExecAccess,
   type ExecAccessBroker,
 } from "../../proc/exec-access.js";
-import type { CommandPrograms, ExecutableRegistry } from "../../proc/registry.js";
+import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { ProcessTable } from "../../proc/table.js";
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {
@@ -25,6 +31,7 @@ import {
 } from "../../proc/worker-client.js";
 import type { CommandScopes } from "./command-scopes.js";
 import { rejectForkExecResolve } from "./fork-precommit.js";
+import { ProcOperation } from "../../proc/owner/proc-operation.js";
 
 export function senderRevoked(
   result: ReturnType<typeof readOutcome>,
@@ -96,7 +103,8 @@ export class SenderAdmission {
   ): { transport: WorkerProcessTransport | undefined; result: ProcessExit | null } | undefined {
     const sender = this.transport.getIdentity(senderPid);
     const consumingReceipt =
-      message.operation === "reap-job" || message.operation === "reap-process";
+      message.operation === ProcOperation.REAP_JOB ||
+      message.operation === ProcOperation.REAP_PROCESS;
     let filesystemRevoked = false;
     if (sender && !consumingReceipt) {
       try {
@@ -128,13 +136,21 @@ export class SenderAdmission {
   private retainedSenderNotice(message: WorkerProcessMessage, senderPid: number): boolean {
     // A notice can outlive its sender's row. The adopted directory and captured PID
     // authenticate the notice even if another process now occupies the sender's old slot.
-    if (message.operation !== "reap-job" && message.operation !== "reap-process") return false;
+    if (
+      message.operation !== ProcOperation.REAP_JOB &&
+      message.operation !== ProcOperation.REAP_PROCESS
+    )
+      return false;
     const directory = workerProcessDirectoryId(message.transport);
     if (!this.host.keepsDirectory(directory)) return false;
     return message.transport.pid === senderPid;
   }
   private commandMessageStopped(message: WorkerProcessMessage): boolean {
-    if (message.operation !== "exec" && message.operation !== "fork-exec-resolve") return false;
+    if (
+      message.operation !== ProcOperation.EXEC &&
+      message.operation !== ProcOperation.FORK_EXEC_RESOLVE
+    )
+      return false;
     try {
       return this.commands.admissionClosed(message.transport);
     } catch (error) {
@@ -143,7 +159,7 @@ export class SenderAdmission {
     }
   }
   async accessMessage(
-    message: Extract<WorkerProcessMessage, { operation: "exec-access" }>,
+    message: Extract<WorkerProcessMessage, { operation: typeof ProcOperation.EXEC_ACCESS }>,
     senderPid: number,
     sender: WorkerProcessTransport | undefined,
     result: ProcessExit | null,
@@ -179,21 +195,21 @@ export class SenderAdmission {
     );
   }
   private rejectMessage(message: WorkerProcessMessage, senderPid: number | undefined): void {
-    if (message.operation === "exec") {
+    if (message.operation === ProcOperation.EXEC) {
       void this.transport
         .rejectExec(message, new ProcessError(ProcessErrno.SRCH, "exec sender is unavailable"))
         .catch((error) => this.host.report(error));
       return;
     }
-    if (message.operation === "exec-access") {
+    if (message.operation === ProcOperation.EXEC_ACCESS) {
       rejectExecAccess(message);
       return;
     }
-    if (message.operation === "fork-exec-resolve") {
+    if (message.operation === ProcOperation.FORK_EXEC_RESOLVE) {
       rejectForkExecResolve(message);
       return;
     }
-    if (message.operation === "reap-job") {
+    if (message.operation === ProcOperation.REAP_JOB) {
       if (!this.host.suspended() && senderPid !== undefined)
         void this.transport.handle(message, senderPid).catch((error) => this.host.report(error));
       return;

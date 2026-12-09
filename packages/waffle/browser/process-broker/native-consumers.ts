@@ -178,12 +178,14 @@ export function nativeStopHandle(
   let group: MemberLease | undefined;
   let groupBound = false;
   let attempted = false;
+  /** What the native `terminate` returned; a bound root's group reads it as the thread's end. */
+  let terminated: void | Promise<void>;
   const invoke = (): void | Promise<void> => {
     try {
-      return Reflect.apply(terminate, handle, []) as void | Promise<void>;
+      return (terminated = Reflect.apply(terminate, handle, []) as void | Promise<void>);
     } finally {
       attempted = true;
-      group?.stopRequested();
+      group?.stopRequested(terminated);
     }
   };
   return {
@@ -192,7 +194,7 @@ export function nativeStopHandle(
       if (groupBound) throw new Error("native consumer already has a memory group binding");
       groupBound = true;
       group = lease;
-      if (attempted) group.stopRequested();
+      if (attempted) group.stopRequested(terminated);
     },
     imageReturned() {
       if (state) return;

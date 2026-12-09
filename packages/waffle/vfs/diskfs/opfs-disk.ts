@@ -4,6 +4,7 @@ import { BLOCK_SIZE } from "../types.js";
 import type { ExtentDisk, ExtentWriteBatchItem, SelectVolumeRoot, VolumeHead } from "./disk.js";
 import { CorruptDiskError, type BlockAddress } from "./format.js";
 import type { OpfsIoRequest, OpfsIoResponse } from "./opfs-io-worker.js";
+import { OpfsIoKind } from "./opfs-layout.js";
 import { readVolumeHeadInOrder } from "./volume-head.js";
 
 /**
@@ -220,7 +221,7 @@ export class OpfsExtentDisk implements ExtentDisk {
       await disk.send({
         id: 0,
         incarnation: options.incarnation,
-        kind: "open",
+        kind: OpfsIoKind.OPEN,
         dirName: options.dirName,
         create,
         readOnly,
@@ -238,7 +239,7 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   async provisionExtent(extent: number): Promise<void> {
     this.assertWritable();
-    await this.send({ id: 0, incarnation: this.incarnation, kind: "provision", extent });
+    await this.send({ id: 0, incarnation: this.incarnation, kind: OpfsIoKind.PROVISION, extent });
   }
 
   async read(address: BlockAddress, into: Uint8Array): Promise<void> {
@@ -249,7 +250,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     const res = await this.send({
       id: 0,
       incarnation: this.incarnation,
-      kind: "read",
+      kind: OpfsIoKind.READ,
       extent: address.extent,
       block: address.block,
     });
@@ -265,7 +266,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     const res = await this.send({
       id: 0,
       incarnation: this.incarnation,
-      kind: "read-batch",
+      kind: OpfsIoKind.READ_BATCH,
       addresses: addresses.map((a) => ({ extent: a.extent, block: a.block })),
     });
     const expectedBytes = addresses.length * BLOCK_SIZE;
@@ -288,7 +289,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     const res = await this.send({
       id: 0,
       incarnation: this.incarnation,
-      kind: "read-ahead",
+      kind: OpfsIoKind.READ_AHEAD,
       extent: address.extent,
       startBlock: address.block,
       maxBlocks: Math.max(1, maxBlocks),
@@ -324,7 +325,10 @@ export class OpfsExtentDisk implements ExtentDisk {
     );
     const runs = coalesceWriteRuns(sorted);
     const transfer = runs.map((r) => r.bytes);
-    await this.send({ id: 0, incarnation: this.incarnation, kind: "write-runs", runs }, transfer);
+    await this.send(
+      { id: 0, incarnation: this.incarnation, kind: OpfsIoKind.WRITE_RUNS, runs },
+      transfer,
+    );
   }
 
   /**
@@ -342,7 +346,12 @@ export class OpfsExtentDisk implements ExtentDisk {
     if (into.byteLength !== BLOCK_SIZE) {
       throw new VfsErrnoError(Errno.EINVAL, "Meta buffer must be 4 KiB");
     }
-    const res = await this.send({ id: 0, incarnation: this.incarnation, kind: "read-meta", slot });
+    const res = await this.send({
+      id: 0,
+      incarnation: this.incarnation,
+      kind: OpfsIoKind.READ_META,
+      slot,
+    });
     if (!res.bytes || res.bytes.byteLength !== BLOCK_SIZE) {
       throw new CorruptDiskError("CORRUPT_DISK", "Short OPFS meta read");
     }
@@ -366,7 +375,7 @@ export class OpfsExtentDisk implements ExtentDisk {
       {
         id: 0,
         incarnation: this.incarnation,
-        kind: "publish-root",
+        kind: OpfsIoKind.PUBLISH_ROOT,
         expectedSequence: expectedSequence.toString(),
         slot,
         bytes: slotCopy.buffer,
@@ -381,7 +390,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     await this.send({
       id: 0,
       incarnation: this.incarnation,
-      kind: "truncate-extent",
+      kind: OpfsIoKind.TRUNCATE_EXTENT,
       extent,
       blockCount,
     });
@@ -389,7 +398,12 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   async reclaimExtent(extent: number): Promise<void> {
     this.assertWritable();
-    await this.send({ id: 0, incarnation: this.incarnation, kind: "reclaim-extent", extent });
+    await this.send({
+      id: 0,
+      incarnation: this.incarnation,
+      kind: OpfsIoKind.RECLAIM_EXTENT,
+      extent,
+    });
   }
 
   /**
@@ -404,7 +418,7 @@ export class OpfsExtentDisk implements ExtentDisk {
       DEFAULT_TAKEOVER_GRACE_MS,
     );
     try {
-      await this.send({ id: 0, incarnation: this.incarnation, kind: "close" });
+      await this.send({ id: 0, incarnation: this.incarnation, kind: OpfsIoKind.CLOSE });
       this._handlesClosed = true;
       this.releaseHandles();
     } finally {

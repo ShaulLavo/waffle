@@ -8,6 +8,7 @@
 // while it runs: everything flowing towards it goes through the ring (see ring.ts), and `poll` sleeps
 // on the ring with Atomics.wait. Sending works fine from a blocked thread, so requests use postMessage.
 
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import type { RuntimeNetworkLookupOptions } from "./address.js";
 import type { IpFamily } from "./net-constants.js";
 
@@ -22,6 +23,25 @@ export const UNSUPPORTED = -4;
 
 /** Request type of a fetch, also the kind of its host-side handle. */
 export const FETCH = "fetch";
+
+/** The `type` of every request the bun worker posts to the helper (fetch is `FETCH`). */
+export const NetRequestType = objectFreeze({
+  LOOKUP: "lookup",
+  TCP_READ: "tcp-read",
+  TCP_ACCEPT: "tcp-accept",
+  SHUTDOWN: "shutdown",
+  ACK: "ack",
+  CLOSE: "close",
+  LISTEN: "listen",
+  WRITE: "write",
+  TCP_LISTEN: "tcp-listen",
+  TCP_CONNECT: "tcp-connect",
+  TCP_WRITE: "tcp-write",
+  TCP_READY: "tcp-ready",
+  UNIX_LISTEN: "unix-listen",
+  UNIX_CONNECT: "unix-connect",
+  UNIX_CLOSE: "unix-close",
+} as const);
 
 /** Event kinds in the ring. */
 export const Kind = {
@@ -92,24 +112,29 @@ export interface NewConn {
 
 /** unix-* replies use status OK or ERROR; on ERROR the value is a WASI errno. */
 export type TcpCommand =
-  | { type: "tcp-listen"; id: number; port: number; host: string }
-  | { type: "tcp-connect"; id: number; port: number; host: string }
-  | { type: "tcp-write"; id: number; data: Uint8Array }
+  | { type: typeof NetRequestType.TCP_LISTEN; id: number; port: number; host: string }
+  | { type: typeof NetRequestType.TCP_CONNECT; id: number; port: number; host: string }
+  | { type: typeof NetRequestType.TCP_WRITE; id: number; data: Uint8Array }
   /** Descriptor-only readiness query; reply status is 1 when writable, 0 while blocked. */
-  | { type: "tcp-ready"; id: number }
-  | { type: "unix-listen"; id: number; path: string; unlinkOnClose: boolean }
-  | { type: "unix-connect"; id: number; path: string }
+  | { type: typeof NetRequestType.TCP_READY; id: number }
+  | { type: typeof NetRequestType.UNIX_LISTEN; id: number; path: string; unlinkOnClose: boolean }
+  | { type: typeof NetRequestType.UNIX_CONNECT; id: number; path: string }
   /** Acknowledged path-listener close: replies after the requested unlink settles. */
-  | { type: "unix-close"; id: number };
+  | { type: typeof NetRequestType.UNIX_CLOSE; id: number };
 
 export type TcpRequest = TcpCommand & { reply: SharedArrayBuffer };
 
 export type NetRequest =
   | TcpRequest
-  | { type: "lookup"; id: number; hostname: string; options: RuntimeNetworkLookupOptions }
-  | { type: "tcp-read"; id: number; bytes: number }
-  | { type: "tcp-accept"; id: number; listener: number }
-  | { type: "shutdown"; id: number }
+  | {
+      type: typeof NetRequestType.LOOKUP;
+      id: number;
+      hostname: string;
+      options: RuntimeNetworkLookupOptions;
+    }
+  | { type: typeof NetRequestType.TCP_READ; id: number; bytes: number }
+  | { type: typeof NetRequestType.TCP_ACCEPT; id: number; listener: number }
+  | { type: typeof NetRequestType.SHUTDOWN; id: number }
   | {
       type: typeof FETCH;
       id: number;
@@ -120,12 +145,12 @@ export type NetRequest =
       redirect: RequestRedirect;
     }
   /** The guest consumed `bytes` of a fetch body: the helper may send that much more. */
-  | { type: "ack"; id: number; bytes: number }
+  | { type: typeof NetRequestType.ACK; id: number; bytes: number }
   /** Cancel a lookup/fetch, stop a listener, or finish a connection. */
-  | { type: "close"; id: number }
-  | { type: "listen"; id: number; port: number; host: string }
+  | { type: typeof NetRequestType.CLOSE; id: number }
+  | { type: typeof NetRequestType.LISTEN; id: number; port: number; host: string }
   /** Response bytes the guest wrote on a virtual connection. */
-  | { type: "write"; id: number; data: Uint8Array };
+  | { type: typeof NetRequestType.WRITE; id: number; data: Uint8Array };
 
 /**
  * Handles are unique per process. The guest side allocates fetch and listener handles from 1 up;

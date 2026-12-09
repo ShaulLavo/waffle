@@ -5,7 +5,11 @@ import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
+import { GraphicsMessage } from "../browser/display/protocol.js";
+import { NetRequestType } from "../browser/net/protocol.js";
+import { GuestCommand } from "../thread/protocol.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
+import { RingBindKind } from "../proc/pipe/ring.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
 import { OfdResourceKind } from "../vfs/kernel/ofd.js";
@@ -76,6 +80,7 @@ const TABLES: Readonly<Record<string, object>> = {
   LockStyle,
   StorageBackend,
   TtyDeviceKind,
+  RingBindKind,
   AuthorityOpcode,
   DoorbellState,
   FcntlFdCmd,
@@ -103,6 +108,9 @@ const TABLES: Readonly<Record<string, object>> = {
   VfsSlotKind: SlotKind,
   DeviceEndpoint,
   EndpointInstallFlag,
+  NetRequestType,
+  GraphicsMessage,
+  GuestCommand,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {
