@@ -17,7 +17,7 @@ import type {
   SocketForkResumeTarget,
 } from "../net/socket-router.js";
 import type { WorkerLaunchOptions } from "./contracts.js";
-import type { ThreadParkHold } from "./thread-park.js";
+import { ThreadParkRecipient, type ThreadParkHold } from "./thread-park.js";
 
 /** Tracks a 68 KiB socket lane SAB and its guest + router I13 release witnesses. */
 export interface SocketLaneHold {
@@ -114,7 +114,7 @@ function attachSocketLane(
     hold.threadPark?.wake();
     hold.pagePort.close();
     hold.routerSettled = true;
-    hold.threadPark?.settle("socket");
+    hold.threadPark?.settle(ThreadParkRecipient.SOCKET);
     tryReleaseSocketLane(host, hold);
     return;
   }
@@ -168,7 +168,7 @@ function detachSocketLane(
   if (!pending) {
     hold.pagePort.close();
     hold.routerSettled = true;
-    hold.threadPark?.settle("socket");
+    hold.threadPark?.settle(ThreadParkRecipient.SOCKET);
     onSettled?.(hold);
     tryReleaseSocketLane(host, hold);
     hold.detachPromise = Promise.resolve();
@@ -180,7 +180,7 @@ function detachSocketLane(
     .finally(() => {
       hold.pagePort.close();
       hold.routerSettled = true;
-      hold.threadPark?.settle("socket");
+      hold.threadPark?.settle(ThreadParkRecipient.SOCKET);
       onSettled?.(hold);
       tryReleaseSocketLane(host, hold);
     });
@@ -291,7 +291,7 @@ function publishSocketLane(
   hold.postedToGuest = true;
   if (threadPark) {
     hold.threadPark = threadPark;
-    threadPark.retain("socket");
+    threadPark.retain(ThreadParkRecipient.SOCKET);
   }
   attachSocketLane(host, hold, filesystem, imageKey, connect);
 }

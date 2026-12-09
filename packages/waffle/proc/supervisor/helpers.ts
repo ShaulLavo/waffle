@@ -18,7 +18,7 @@ import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js";
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js";
 import { claimOutcome, outcomeWord, publishWaitStopEvent, readOutcome } from "../outcome.js";
 import type { ProcessRetirementOptions } from "./retirement.js";
-import type { CommandPrograms, ExecutableRegistry, ResolvedExecutable } from "../registry.js";
+import type { ExecutableRegistry, ResolvedExecutable } from "../registry.js";
 import {
   checkedSignalNumber,
   createSignalState,
@@ -33,6 +33,7 @@ import {
 } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
+  CommandPrograms,
   ProcessExitKind,
   ProcessErrno,
   ProcessError,

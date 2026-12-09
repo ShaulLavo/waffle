@@ -39,6 +39,7 @@ import type { SpawnLane } from "./contracts.js";
 import type { StopDrain } from "./worker-image.js";
 import { ATTACHMENT_DRAIN_MS, AttachmentJoins } from "./spawn-attachments.js";
 import { markOwnerFaulted } from "../../proc/control.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 
 /** What a guest image's bootstrap carries to reach the process owner. */
 export interface ProcessOwnerChannel {
@@ -176,7 +177,12 @@ function ownerPipeKey(root: number, id: string): string {
  * an embedder's root channel is handed out and never reports one; a command root's area is the
  * page's own, returned once the owner settles the image.
  */
-export type ImageHolder = "guest" | "embedder" | "command";
+export const ImageHolder = objectFreeze({
+  GUEST: "guest",
+  EMBEDDER: "embedder",
+  COMMAND: "command",
+});
+export type ImageHolder = (typeof ImageHolder)[keyof typeof ImageHolder];
 
 /** The process owner faulted; the runtime's process layer is gone. */
 class ProcessOwnerFault extends Error {
@@ -609,7 +615,7 @@ export class ProcessOwnerHost {
     root: number,
     transport: WorkerProcessTransport,
     filesystem: VfsIdentity,
-    holder: ImageHolder = "embedder",
+    holder: ImageHolder = ImageHolder.EMBEDDER,
     area: OwnerRequestArea = this.allocateArea(),
     extra?: {
       readonly parkLane?: SharedArrayBuffer;
@@ -620,7 +626,7 @@ export class ProcessOwnerHost {
     const key = this.nextKey++;
     const attachments = new MessageChannelConstructor();
     const kickChannel = new MessageChannelConstructor();
-    if (holder === "guest") {
+    if (holder === ImageHolder.GUEST) {
       const state = workerProcessState(transport);
       this.guestLanes.set(key, { area, guest: "running" });
       this.imageIdentities.set(key, {
@@ -630,7 +636,7 @@ export class ProcessOwnerHost {
         generation: transport.generation,
       });
     }
-    if (holder === "command") this.commandAreas.set(key, area);
+    if (holder === ImageHolder.COMMAND) this.commandAreas.set(key, area);
     this.lanes.set(key, new OwnerLaneView(area));
     // The page end belongs to the join, not the image: image shutdown never touches it.
     this.joins.open(key, workerProcessState(transport).rootPid, attachments.port1);
@@ -641,7 +647,7 @@ export class ProcessOwnerHost {
       this.post(
         {
           ...this.image(key, root, transport, filesystem),
-          ...(holder === "command" ? { hostCommand: true } : {}),
+          ...(holder === ImageHolder.COMMAND ? { hostCommand: true } : {}),
           lane: area.lane,
           body: area.body,
           ...(extra?.parkLane ? { parkLane: extra.parkLane } : {}),
@@ -651,12 +657,12 @@ export class ProcessOwnerHost {
         this.launchBackings.get(transport),
       );
       // A command image starts the owner with its first host spawn.
-      if (holder !== "command") this.start();
+      if (holder !== ImageHolder.COMMAND) this.start();
     } catch (error) {
       attachments.port2.close();
       kickChannel.port2.close();
       this.commandAreas.delete(key);
-      if (holder !== "guest") this.guestLanes.set(key, { area, guest: "unmapped" });
+      if (holder !== ImageHolder.GUEST) this.guestLanes.set(key, { area, guest: "unmapped" });
       this.imageStopped(key, true);
       // Nothing was published: the owner never settles an image it never registered.
       this.joins.ownerSettled(key);
@@ -675,14 +681,14 @@ export class ProcessOwnerHost {
     }
     // Only page-held images (`embedder` and `command`) keep their attachment & kick ports on the page;
     // a launched guest transfers both ports to its Worker and is never patched here.
-    if (holder !== "guest" && this.joins.has(key)) {
+    if (holder !== ImageHolder.GUEST && this.joins.has(key)) {
       this.trackPageAttachmentPort(key, attachments.port2);
       this.pageKickPorts.set(key, kickChannel.port2);
-    } else if (holder !== "guest") {
+    } else if (holder !== ImageHolder.GUEST) {
       attachments.port2.close();
       kickChannel.port2.close();
     }
-    if (holder === "command") this.liveCommands.add(key);
+    if (holder === ImageHolder.COMMAND) this.liveCommands.add(key);
     return {
       key,
       channel: {
