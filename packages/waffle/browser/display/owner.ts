@@ -8,7 +8,20 @@ import {
 import type { GpuServiceRequest, GpuServiceReply, ServiceSurface } from "./service-protocol.js";
 import { validGraphicsOpen } from "./open.js";
 import { allocateSharedControl } from "../../memory/control.js";
-import type { GraphicsConnection, GraphicsGrant, GraphicsOpen } from "./protocol.js";
+import {
+  GPU_ERRNO,
+  GPU_TERMINAL,
+  GrantRevocation,
+  OpenControl,
+  RING_PUBLICATION_WORD,
+  RING_WAKE_CELL,
+  SURFACE_INFO_VERSION_STEP,
+  SurfaceFlag,
+  SurfaceInfoCell,
+  type GraphicsConnection,
+  type GraphicsGrant,
+  type GraphicsOpen,
+} from "./protocol.js";
 import { createModuleWorker, type WorkerSource } from "../worker/source.js";
 
 export interface DisplaySurface {
@@ -96,8 +109,8 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
   const finish = (grant: GrantOwner) => {
     if (grant.state === "retired") return;
     grant.state = "retired";
-    Atomics.store(grant.revocation, 0, 1);
-    Atomics.notify(grant.revocation, 0);
+    Atomics.store(grant.revocation, GrantRevocation.flag, GrantRevocation.revoked);
+    Atomics.notify(grant.revocation, GrantRevocation.flag);
     for (const surface of grant.surfaces)
       if (surface.holder === grant.id) surface.holder = undefined;
     grant.port.close();
@@ -252,7 +265,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
       });
       post({ type: "open", grant: grant.id, open, surfaces: attached }, transfer);
     } catch {
-      settleOpen(open, -64, 5);
+      settleOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.service);
       if (service) failService(service);
       if (!grant.binding) finish(grant);
     }
@@ -260,9 +273,10 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
   const revoke = (grant: GrantOwner) => {
     if (grant.state !== "live") return;
     grant.state = "revoking";
-    Atomics.store(grant.revocation, 0, 1);
-    Atomics.notify(grant.revocation, 0);
-    for (const open of grant.opens.values()) settleOpen(open, -64, 4);
+    Atomics.store(grant.revocation, GrantRevocation.flag, GrantRevocation.revoked);
+    Atomics.notify(grant.revocation, GrantRevocation.flag);
+    for (const open of grant.opens.values())
+      settleOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.revoked);
     for (const surface of grant.surfaces)
       if (surface.holder === grant.id) surface.holder = undefined;
     if (!grant.binding) {
@@ -279,16 +293,21 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
   const refresh = (surface: SurfaceOwner) => {
     if (surface.state === "disposed") return;
     const cells = new Int32Array(surface.info);
-    Atomics.add(cells, 0, 1);
-    Atomics.store(cells, 1, surface.element.width);
-    Atomics.store(cells, 2, surface.element.height);
-    Atomics.store(cells, 3, Math.round(globalThis.devicePixelRatio * 1000) || 1000);
+    Atomics.add(cells, SurfaceInfoCell.version, SURFACE_INFO_VERSION_STEP);
+    Atomics.store(cells, SurfaceInfoCell.width, surface.element.width);
+    Atomics.store(cells, SurfaceInfoCell.height, surface.element.height);
     Atomics.store(
       cells,
-      4,
-      (document.visibilityState === "visible" ? 1 : 0) | (document.hasFocus() ? 2 : 0),
+      SurfaceInfoCell.scale,
+      Math.round(globalThis.devicePixelRatio * 1000) || 1000,
     );
-    Atomics.add(cells, 0, 1);
+    Atomics.store(
+      cells,
+      SurfaceInfoCell.flags,
+      (document.visibilityState === "visible" ? SurfaceFlag.visible : 0) |
+        (document.hasFocus() ? SurfaceFlag.focused : 0),
+    );
+    Atomics.add(cells, SurfaceInfoCell.version, SURFACE_INFO_VERSION_STEP);
   };
   const observer =
     typeof ResizeObserver === "function"
@@ -384,13 +403,13 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
         if (grant.state !== "live") return;
         if (validGraphicsOpen(data, commandBytes, completionBytes)) {
           if (!gpu || grant.opens.has(data.id) || grant.opens.size >= 8) {
-            settleOpen(data, -28, 2);
+            settleOpen(data, GPU_ERRNO.invalid, GPU_TERMINAL.protocol);
             return;
           }
           try {
             graphicsLaunchRetention(publicGrant);
           } catch {
-            settleOpen(data, -64, 5);
+            settleOpen(data, GPU_ERRNO.terminal, GPU_TERMINAL.service);
             revoke(grant);
             return;
           }
@@ -472,9 +491,9 @@ function revokeExposed(grant: GrantOwner, opens: ReadonlySet<GraphicsOpen>): voi
   if (grant.state === "retired") return;
   grant.state = "revoking";
   // Select service failure before revocation lets a guest select its generic reason.
-  for (const open of opens) settleOpen(open, -64, 5);
-  Atomics.store(grant.revocation, 0, 1);
-  Atomics.notify(grant.revocation, 0);
+  for (const open of opens) settleOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.service);
+  Atomics.store(grant.revocation, GrantRevocation.flag, GrantRevocation.revoked);
+  Atomics.notify(grant.revocation, GrantRevocation.flag);
 }
 async function joinServiceReaders(
   owner: ServiceOwner,
@@ -485,7 +504,7 @@ async function joinServiceReaders(
   if (!closed.accepts(proof)) throw new Error("Wrong GPU service reader proof");
   for (const [grant, opens] of owner.exposed) {
     if (grant.state === "retired") continue;
-    for (const open of opens) settleOpen(open, -64, 5);
+    for (const open of opens) settleOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.service);
     finish(grant);
   }
   owner.phase = "joined";
@@ -498,13 +517,17 @@ function ringSize(bytes: number): number {
 }
 function settledOpen(open: GraphicsOpen): boolean {
   const control = new Int32Array(open.control);
-  const reason = Atomics.load(control, 1);
-  if (reason <= 0 || Atomics.load(control, 0) >= 0) return false;
+  const reason = Atomics.load(control, OpenControl.reason);
+  if (reason <= 0 || Atomics.load(control, OpenControl.status) >= 0) return false;
   return (
-    Number((Atomics.load(new BigInt64Array(open.commands, 0, 1), 0) >> 32n) & 0xffffffffn) ===
-      reason &&
-    Number((Atomics.load(new BigInt64Array(open.replies, 0, 1), 0) >> 32n) & 0xffffffffn) ===
-      reason &&
+    Number(
+      (Atomics.load(new BigInt64Array(open.commands, 0, 1), RING_PUBLICATION_WORD) >> 32n) &
+        0xffffffffn,
+    ) === reason &&
+    Number(
+      (Atomics.load(new BigInt64Array(open.replies, 0, 1), RING_PUBLICATION_WORD) >> 32n) &
+        0xffffffffn,
+    ) === reason &&
     Atomics.load(new Int32Array(open.arena), 0) === reason
   );
 }
@@ -514,21 +537,22 @@ function settleOpen(open: GraphicsOpen, errno: number, reason: number): void {
   terminateRing(open.replies, selected);
   Atomics.store(new Int32Array(open.arena), 0, selected);
   const cells = new Int32Array(open.control);
-  Atomics.store(cells, 1, selected);
-  const previous = Atomics.load(cells, 0);
+  Atomics.store(cells, OpenControl.reason, selected);
+  const previous = Atomics.load(cells, OpenControl.status);
   if (previous >= 0) {
     let openErrno = errno;
-    if (selected !== reason) openErrno = selected === 3 ? -48 : -64;
-    Atomics.compareExchange(cells, 0, previous, openErrno);
+    if (selected !== reason)
+      openErrno = selected === GPU_TERMINAL.resource ? GPU_ERRNO.resource : GPU_ERRNO.terminal;
+    Atomics.compareExchange(cells, OpenControl.status, previous, openErrno);
   }
-  Atomics.notify(cells, 0);
+  Atomics.notify(cells, OpenControl.status);
 }
 function terminateRing(buffer: SharedArrayBuffer, reason: number): number {
   const publication = new BigInt64Array(buffer, 0, 1);
-  let seen = Atomics.load(publication, 0);
+  let seen = Atomics.load(publication, RING_PUBLICATION_WORD);
   while (((seen >> 32n) & 0xffffffffn) === 0n) {
     const next = (BigInt(reason | 0) << 32n) | (seen & 0xffffffffn);
-    const previous = Atomics.compareExchange(publication, 0, seen, next);
+    const previous = Atomics.compareExchange(publication, RING_PUBLICATION_WORD, seen, next);
     if (previous === seen) {
       seen = next;
       break;
@@ -536,8 +560,8 @@ function terminateRing(buffer: SharedArrayBuffer, reason: number): number {
     seen = previous;
   }
   const cells = new Int32Array(buffer, 0, 16);
-  Atomics.add(cells, 4, 1);
-  Atomics.notify(cells, 4);
+  Atomics.add(cells, RING_WAKE_CELL, 1);
+  Atomics.notify(cells, RING_WAKE_CELL);
   return Number((seen >> 32n) & 0xffffffffn);
 }
 

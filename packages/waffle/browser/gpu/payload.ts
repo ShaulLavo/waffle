@@ -16,7 +16,7 @@ import {
   Uint8ArrayConstructor,
 } from "../../proc/intrinsics.js";
 import { gpuPayloadLayout as layout } from "../display/generated/graphics-layout.js";
-import { GPU_TERMINAL, type Handle } from "./protocol.js";
+import { GPU_ERRNO, GPU_TERMINAL, type Handle } from "./protocol.js";
 
 const integer = Number.isInteger;
 
@@ -110,7 +110,7 @@ export class PayloadDirectory {
   }
 }
 export function terminalErrno(reason: number): number {
-  return reason === GPU_TERMINAL.resource ? -48 : -64;
+  return reason === GPU_TERMINAL.resource ? GPU_ERRNO.resource : GPU_ERRNO.terminal;
 }
 function pair(generation: number, state: number): bigint {
   return (BigIntConstructor(generation | 0) << 32n) | BigIntConstructor(state);

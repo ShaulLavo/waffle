@@ -1,5 +1,11 @@
 import { allocateSharedControl } from "../../memory/control.js";
-import type { GraphicsConnection, GraphicsOpen } from "../display/protocol.js";
+import {
+  GrantRevocation,
+  OpenControl,
+  OpenStatus,
+  type GraphicsConnection,
+  type GraphicsOpen,
+} from "../display/protocol.js";
 import { createDisplayImports, guestOutput, guestSpan } from "../display/guest.js";
 import {
   atomicsLoad,
@@ -26,10 +32,10 @@ import {
 } from "../../proc/intrinsics.js";
 import { gpuPayloadLayout } from "../display/generated/graphics-layout.js";
 import { PayloadDirectory, terminalErrno } from "./payload.js";
-import { RecordRing, type RingReadResult } from "./ring.js";
+import { RecordRing, RingResultKind, type RingReadResult } from "./ring.js";
 import { LogicalAppend } from "./transport.js";
 import { ProcessError } from "../../core/control/errors.js";
-import { GPU_TERMINAL, GpuResourceError } from "./protocol.js";
+import { GPU_ERRNO, GPU_TERMINAL, GpuResourceError } from "./protocol.js";
 
 interface GuestGpuConnection {
   readonly control: Int32Array;
@@ -54,9 +60,10 @@ export function createGraphicsGuest(
   const connections = new MapConstructor<number, GuestGpuConnection>();
   let next = 1;
   const terminal = (entry: GuestGpuConnection) => entry.commands.terminal()?.reason;
-  const errno = (reason: number | undefined) => (reason === GPU_TERMINAL.resource ? -48 : -64);
+  const errno = (reason: number | undefined) =>
+    reason === GPU_TERMINAL.resource ? GPU_ERRNO.resource : GPU_ERRNO.terminal;
   const synchronize = (entry: GuestGpuConnection): void => {
-    if (!atomicsLoad(revocation, 0)) return;
+    if (!atomicsLoad(revocation, GrantRevocation.flag)) return;
     const reason = entry.commands.terminate(GPU_TERMINAL.revoked).reason;
     entry.replies.terminate(reason);
     entry.payload.mirror(reason);
@@ -83,7 +90,7 @@ export function createGraphicsGuest(
   const open = (flags: number, ptr: number): number => {
     const output = guestOutput(memory, ptr, 4);
     if (flags !== 0) return -28;
-    if (atomicsLoad(revocation, 0)) return -64;
+    if (atomicsLoad(revocation, GrantRevocation.flag)) return GPU_ERRNO.terminal;
     if (mapSize(connections) >= 8 || next > 0xffffffff) return -33;
     // Admission happens before each fixed backing is constructed. Failed partial opens
     // deliberately consume the incarnation's monotonic control grant.
@@ -110,15 +117,15 @@ export function createGraphicsGuest(
       entry.payload.mirror(reason);
       publishTerminal(entry, reason);
       mapDelete(connections, id);
-      return atomicsLoad(entry.control, 0);
+      return atomicsLoad(entry.control, OpenControl.status);
     }
-    while (atomicsLoad(entry.control, 0) === 0) {
+    while (atomicsLoad(entry.control, OpenControl.status) === OpenStatus.pending) {
       live();
       synchronize(entry);
-      atomicsWait(entry.control, 0, 0, 10);
+      atomicsWait(entry.control, OpenControl.status, OpenStatus.pending, 10);
     }
     live();
-    const status = atomicsLoad(entry.control, 0);
+    const status = atomicsLoad(entry.control, OpenControl.status);
     if (status < 0) {
       mapDelete(connections, id);
       return status;
@@ -175,7 +182,7 @@ export function createGraphicsGuest(
       return operation();
     } catch (error) {
       live();
-      if (error instanceof GpuResourceError) return -48;
+      if (error instanceof GpuResourceError) return GPU_ERRNO.resource;
       return error instanceof ProcessError ? -error.errno : -28;
     }
   };
@@ -210,9 +217,9 @@ export function createGraphicsGuest(
               const reason = entry.commands.terminate(candidate).reason;
               entry.replies.terminate(reason);
               entry.payload.mirror(reason);
-              atomicsStore(entry.control, 1, reason);
-              atomicsStore(entry.control, 0, terminalErrno(reason));
-              atomicsNotify(entry.control, 0);
+              atomicsStore(entry.control, OpenControl.reason, reason);
+              atomicsStore(entry.control, OpenControl.status, terminalErrno(reason));
+              atomicsNotify(entry.control, OpenControl.status);
               return reason;
             },
           );
@@ -254,19 +261,22 @@ function drainReplies(entry: GuestGpuConnection, destination: Uint8Array): numbe
       typedArrayLength(destination) - written,
     );
     const result = entry.replies.readInto(output);
-    if (result.kind !== "record") return written || emptyDrain(result);
+    if (result.kind !== RingResultKind.record) return written || emptyDrain(result);
     written += result.bytes;
   }
   return written || -42;
 }
-function emptyDrain(result: Exclude<RingReadResult, { kind: "record" }>): number {
-  if (result.kind === "short") return -42;
-  return result.kind === "terminal" ? terminalErrno(result.reason) : 0;
+function emptyDrain(
+  result: Exclude<RingReadResult, { kind: typeof RingResultKind.record }>,
+): number {
+  if (result.kind === RingResultKind.short) return -42;
+  return result.kind === RingResultKind.terminal ? terminalErrno(result.reason) : 0;
 }
 
 function publishTerminal(entry: GuestGpuConnection, reason: number): void {
-  atomicsStore(entry.control, 1, reason);
-  const previous = atomicsLoad(entry.control, 0);
-  if (previous >= 0) atomicsCompareExchange(entry.control, 0, previous, terminalErrno(reason));
-  atomicsNotify(entry.control, 0);
+  atomicsStore(entry.control, OpenControl.reason, reason);
+  const previous = atomicsLoad(entry.control, OpenControl.status);
+  if (previous >= 0)
+    atomicsCompareExchange(entry.control, OpenControl.status, previous, terminalErrno(reason));
+  atomicsNotify(entry.control, OpenControl.status);
 }

@@ -8,7 +8,7 @@ import {
   typedArraySet,
   Uint8ArrayConstructor,
 } from "../../proc/intrinsics.js";
-import type { RecordRing, RingWriter, RingReadResult } from "./ring.js";
+import { RingResultKind, type RecordRing, type RingWriter, type RingReadResult } from "./ring.js";
 import {
   GPU_LIMITS,
   GPU_TERMINAL,
@@ -110,8 +110,8 @@ export class LogicalAppend {
   #acquire(): "busy" | "terminal" | undefined {
     if (this.#writer) return;
     const acquired = this.ring.tryAcquireWriter();
-    if (acquired.kind === "busy") return "busy";
-    if (acquired.kind === "terminal") return this.#finish("terminal");
+    if (acquired.kind === RingResultKind.busy) return "busy";
+    if (acquired.kind === RingResultKind.terminal) return this.#finish("terminal");
     this.#writer = acquired.writer;
   }
   #finish<T extends "terminal" | "done">(result: T): T {
@@ -128,8 +128,8 @@ export class LogicalAppend {
     const length = header(source, this.#at);
     const record = this.#record(source, length);
     const result = this.#writer.tryWrite(record);
-    if (result.kind === "full") return "full";
-    if (result.kind === "terminal") return this.#finish("terminal");
+    if (result.kind === RingResultKind.full) return "full";
+    if (result.kind === RingResultKind.terminal) return this.#finish("terminal");
     const copied = typedArrayLength(record);
     this.#offset += this.#chunk ? this.#chunkPayload : length;
     this.#chunk = undefined;
@@ -165,7 +165,9 @@ export interface LogicalRecord {
   readonly bytes: Uint8Array;
   release(): void;
 }
-export type CommandReadResult = RingReadResult | { readonly kind: "reader-closed" };
+export type CommandReadResult =
+  | RingReadResult
+  | { readonly kind: typeof RingResultKind.readerClosed };
 export interface CommandReadSource extends Pick<
   RecordRing,
   "capacity" | "recordHeaderBytes" | "terminal" | "terminate"
@@ -174,11 +176,11 @@ export interface CommandReadSource extends Pick<
 }
 
 export type LogicalRead =
-  | { readonly kind: "reader-closed" }
-  | { kind: "record"; record: LogicalRecord }
-  | { kind: "progress" }
-  | { kind: "empty" }
-  | { kind: "terminal"; reason: number };
+  | { readonly kind: typeof RingResultKind.readerClosed }
+  | { kind: typeof RingResultKind.record; record: LogicalRecord }
+  | { kind: typeof RingResultKind.progress }
+  | { kind: typeof RingResultKind.empty }
+  | { kind: typeof RingResultKind.terminal; reason: number };
 
 /** Service-side bounded reassembly. One scratch and at most one charged logical record. */
 export class LogicalReader {
@@ -215,7 +217,7 @@ export class LogicalReader {
     this.lastReadBytes = 0;
     if (!this.#scratch)
       return {
-        kind: "terminal",
+        kind: RingResultKind.terminal,
         reason: this.#terminalReason ?? this.ring.terminal()?.reason ?? GPU_TERMINAL.closed,
       };
     try {
@@ -226,7 +228,7 @@ export class LogicalReader {
       this.ring.terminate(reason);
       this.#terminalReason = this.ring.terminal()?.reason ?? reason;
       this.dispose();
-      return { kind: "terminal", reason: this.#terminalReason };
+      return { kind: RingResultKind.terminal, reason: this.#terminalReason };
     }
   }
   dispose(reason?: number): void {
@@ -240,9 +242,11 @@ export class LogicalReader {
     const scratch = this.#scratch;
     if (!scratch) throw new GpuProtocolError("Reader retired");
     const result = this.ring.readInto(scratch);
-    if (result.kind === "short") throw new GpuResourceError("Physical record exceeds copy budget");
-    if (result.kind === "empty" || result.kind === "reader-closed") return result;
-    if (result.kind === "terminal") {
+    if (result.kind === RingResultKind.short)
+      throw new GpuResourceError("Physical record exceeds copy budget");
+    if (result.kind === RingResultKind.empty || result.kind === RingResultKind.readerClosed)
+      return result;
+    if (result.kind === RingResultKind.terminal) {
       this.#terminalReason = result.reason;
       this.dispose();
       return result;
@@ -262,7 +266,7 @@ export class LogicalReader {
     try {
       const copy = new Uint8ArrayConstructor(length);
       typedArraySet(copy, bytes);
-      return { kind: "record", record: { bytes: copy, release } };
+      return { kind: RingResultKind.record, record: { bytes: copy, release } };
     } catch (error) {
       release();
       throw error;
@@ -291,12 +295,15 @@ export class LogicalReader {
     const assembly = this.#getAssembly(total, offset);
     typedArraySet(assembly.bytes, slice(bytes, 24, length), offset);
     assembly.offset += length;
-    if (flags === 1) return { kind: "progress" };
+    if (flags === 1) return { kind: RingResultKind.progress };
     header(assembly.bytes, 0);
     if (dataViewGetUint32(view(assembly.bytes), 4, true) !== total)
       throw new GpuProtocolError("Logical header length mismatch");
     this.#assembly = undefined;
-    return { kind: "record", record: { bytes: assembly.bytes, release: assembly.release } };
+    return {
+      kind: RingResultKind.record,
+      record: { bytes: assembly.bytes, release: assembly.release },
+    };
   }
   #getAssembly(total: number, offset: number): Assembly {
     if (this.#assembly) {

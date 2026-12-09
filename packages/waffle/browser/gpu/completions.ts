@@ -3,7 +3,7 @@ import { accessed } from "./access.js";
 import { PayloadDirectory } from "./payload.js";
 import { gpuPayloadLayout } from "../display/generated/graphics-layout.js";
 import { completionBytes, type WireObject } from "./codec.js";
-import type { RecordRing, RingWriter } from "./ring.js";
+import { RingResultKind, type RecordRing, type RingWriter } from "./ring.js";
 import {
   GPU_LIMITS,
   GPU_TERMINAL,
@@ -317,19 +317,21 @@ export class CompletionOwner {
   }
   #publish(state: Ready, bytes: Uint8Array): boolean {
     const acquired = state.replies.tryAcquireWriter();
-    if (acquired.kind === "terminal") {
+    if (acquired.kind === RingResultKind.terminal) {
       this.terminate(acquired.reason);
       return false;
     }
-    if (acquired.kind === "busy") {
+    if (acquired.kind === RingResultKind.busy) {
       this.terminate(GPU_TERMINAL.resource);
       return false;
     }
     try {
       const result = acquired.writer.tryWrite(bytes);
-      if (result.kind === "written") return true;
+      if (result.kind === RingResultKind.written) return true;
       acquired.writer.release();
-      this.terminate(result.kind === "terminal" ? result.reason : GPU_TERMINAL.resource);
+      this.terminate(
+        result.kind === RingResultKind.terminal ? result.reason : GPU_TERMINAL.resource,
+      );
       return false;
     } finally {
       acquired.writer.release();
@@ -425,7 +427,7 @@ function publishClosed(ring: RecordRing, reason: number): void {
   let writer: RingWriter | undefined;
   try {
     const acquired = ring.tryAcquireWriter();
-    if (acquired.kind !== "acquired") return;
+    if (acquired.kind !== RingResultKind.acquired) return;
     writer = acquired.writer;
     if (ring.capacity >= 24)
       writer.tryWrite(completionBytes("closed", 0, 0, { reason }, ring.capacity));
