@@ -14,12 +14,15 @@ import {
   RIGHT_POLL_FD_READWRITE,
 } from "../core/rights.js";
 import { ENFILE } from "../core/control/errno.js";
+import { RIGHTS_ALL } from "../core/rights.js";
 import { SlotKind } from "../core/slot-kind.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { exportExactSpawnBindings } from "../proc/owner/exact-bindings.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { PipeController, PipeErrno } from "../proc/pipes.js";
 import { inheritSpawnDescriptors } from "../proc/supervisor/helpers.js";
+import { TtyEndpoint, type TtyEndpointTransport } from "../proc/tty/endpoint.js";
+import { allocateTtyTable, TtyRole, TtyTableView } from "../proc/tty/table.js";
 import type { WorkerDescriptorCodec } from "../proc/worker-client.js";
 import { describeSlot } from "../vfs/transport/slot-description.js";
 import { createKernelLane, type KernelLane } from "./fixtures/kernel-lane.js";
@@ -27,8 +30,8 @@ import { guestModule } from "./fixtures/publication-wasm.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 
 // Pipe EOF and EPIPE must follow the last close of an end, whichever table and whichever close
-// path (close, dup2, closefrom, spawn inheritance, exit) drops it, even when the end is backed by
-// a kernel slot.
+// path (close, dup2, the exec sweep, spawn inheritance, exit) drops it, even when the end is
+// backed by a kernel slot. The kernel's closefrom over pipe slots is in endpoint-grants.test.ts.
 
 const PARENT = 10;
 const CHILD = 11;
@@ -334,5 +337,33 @@ test("pipe() on a kernel out of pipe ids fails with ENFILE and installs neither 
     expect(failure).toBeInstanceOf(FilesystemError);
     expect((failure as FilesystemError).errno).toBe(ENFILE);
     expect(table.snapshotAll()).toHaveLength(before);
+  });
+});
+
+test("a terminal endpoint binds a TTY slot bounded by the stream ceiling, released on close", () => {
+  withLane((lane) => {
+    const transport: TtyEndpointTransport = {
+      table: new TtyTableView(allocateTtyTable()),
+      read: () => ({ result: 0, payload: new Uint8Array(0) }),
+      write: () => 0,
+      ioctl: () => ({ result: 0, payload: new Uint8Array(0) }),
+      close: () => {},
+      wrapEndpoint: () => {
+        throw new Error("no terminal is reopened");
+      },
+    };
+    const terminal = new TtyEndpoint(0, 1, 7, TtyRole.SLAVE, transport);
+    const fd = lane.wasi.descriptors.add(describeResource(terminal), {
+      rightsBase: RIGHTS_ALL,
+      rightsInheriting: RIGHTS_ALL,
+    });
+    const slot = kernelFdOf(lane, fd);
+    const described = describeSlot(lane.fs.client, slot);
+    expect(described.kind).toBe(SlotKind.TTY);
+    expect(described.endpointId).toBe(7);
+    // Every right but path, seek and tell; terminals pass on no rights.
+    expect(described.grant).toEqual({ base: 0x18e0_41dbn, inheriting: 0n });
+    lane.wasi.descriptors.close(fd);
+    expect(lane.fs.client.readSlot(slot)).toBeUndefined();
   });
 });

@@ -176,6 +176,19 @@ test("a single pipe end refused for EMFILE spends no pipe id", () => {
   );
 });
 
+test("closefrom clears both slots of a pipe and keeps the descriptors below it", async () => {
+  const fds = new ProcessFdTable(1);
+  const kept = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
+  const ends = fds.installPipe({
+    cloexec: false,
+    readBase: RIGHT_FD_READ,
+    writeBase: RIGHT_FD_WRITE,
+  });
+  fds.closeFrom(ends[0]);
+  await fds.reclaimed();
+  expect(fds.listEntries().map((entry) => entry.fd)).toEqual([kept.fd]);
+});
+
 test("CLOSE_MANY's kernel step skips slots already closed or reused", () => {
   const fds = new ProcessFdTable(1);
   const first = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
