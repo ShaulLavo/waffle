@@ -1,4 +1,9 @@
-import { nowNs, CLOCK_MONOTONIC, CLOCK_REALTIME } from "../../core/wasi/constants.js";
+import {
+  CLOCK_MONOTONIC,
+  CLOCK_REALTIME,
+  monotonicOriginNs,
+  nowNs,
+} from "../../core/wasi/constants.js";
 import { controlCas, controlLoad, controlNotify, controlStore } from "../control.js";
 import {
   directoryLogicalMembers,
@@ -18,6 +23,7 @@ import {
   SIGNAL_BLOCKED,
   SIGNAL_SEALED,
   SignalDisposition,
+  STOP_SIGNALS,
   stopsByDefault,
   wakeParkWord,
   type SignalMaskChange,
@@ -57,11 +63,13 @@ const NS_PER_MS = 1_000_000n;
 const NS_PER_SEC = 1_000_000_000n;
 const US_PER_SEC = 1_000_000n;
 const DISPOSITION_MASK = 3;
+const EMPTY_TIMER_REPLY = new Uint8Array(0);
 
 export type TimerHandle = ReturnType<typeof setTimeout>;
 
 export interface TimerClockHooks {
   readonly nowNs: (clockId: number) => bigint;
+  readonly monotonicOriginNs: () => bigint;
   readonly setTimer: (cb: () => void, ms: number) => TimerHandle;
   readonly clearTimer: (handle: TimerHandle) => void;
 }
@@ -72,6 +80,7 @@ export interface TimerDeliveryCallbacks {
 
 const defaultClockHooks: TimerClockHooks = {
   nowNs: (clockId) => nowNs(clockId === TimerClock.REALTIME ? CLOCK_REALTIME : CLOCK_MONOTONIC),
+  monotonicOriginNs,
   setTimer: (cb, ms) => setTimeout(cb, ms),
   clearTimer: (handle) => clearTimeout(handle),
 };
@@ -349,10 +358,10 @@ export class OwnerTimerStore {
     const armGen = entry.armGen;
     const execGen = proc.execGen;
     entry.handle = this.clock.setTimer(() => {
-      entry.handle = null;
       if (this.disposed) return;
       if (this.processes.get(logicalPid) !== proc) return;
       if (proc.realTimer !== entry || entry.armGen !== armGen || proc.execGen !== execGen) return;
+      entry.handle = null;
       const firedNow = this.clock.nowNs(TimerClock.MONOTONIC);
       if (firedNow < entry.deadlineNs) {
         this.scheduleRealTimer(logicalPid, proc, entry);
@@ -502,7 +511,7 @@ export class OwnerTimerStore {
     timerId: number,
     flags: number,
     next: RawItimerspec,
-    callerMonoNowNs: bigint,
+    callerMonoOriginNs: bigint,
   ): RawItimerspec {
     if ((flags & ~TIMER_ABSTIME) !== 0) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid timer_settime flags");
@@ -523,13 +532,14 @@ export class OwnerTimerStore {
       entry.intervalNs = 0n;
       return previous;
     }
-    const now = this.clock.nowNs(entry.clockId);
     let deadlineNs: bigint;
     if ((flags & TIMER_ABSTIME) !== 0) {
       deadlineNs =
-        entry.clockId === TimerClock.MONOTONIC ? now + (valueNs - callerMonoNowNs) : valueNs;
+        entry.clockId === TimerClock.MONOTONIC
+          ? valueNs + (callerMonoOriginNs - this.clock.monotonicOriginNs())
+          : valueNs;
     } else {
-      deadlineNs = now + valueNs;
+      deadlineNs = this.clock.nowNs(entry.clockId) + valueNs;
     }
     entry.armed = true;
     entry.deadlineNs = deadlineNs;
@@ -577,11 +587,11 @@ export class OwnerTimerStore {
     const armGen = entry.armGen;
     const execGen = proc.execGen;
     entry.handle = this.clock.setTimer(() => {
-      entry.handle = null;
       if (this.disposed) return;
       if (this.processes.get(logicalPid) !== proc) return;
       if (proc.posixTimers.get(entry.id) !== entry) return;
       if (!entry.armed || entry.armGen !== armGen || proc.execGen !== execGen) return;
+      entry.handle = null;
       const firedNow = this.clock.nowNs(entry.clockId);
       if (firedNow < entry.deadlineNs) {
         this.schedulePosixTimer(logicalPid, proc, entry);
@@ -618,6 +628,12 @@ export class OwnerTimerStore {
       entry.deadlineNs = 0n;
     }
     if (entry.notify === TimerNotify.NONE) return;
+    // Generation-time opposite job-control discard runs before publication regardless of mask/disposition.
+    if (entry.signo === Signal.SIGCONT) {
+      this.discardPendingSignals(logicalPid, STOP_SIGNALS, liveRows);
+    } else if (stopsByDefault(entry.signo)) {
+      this.discardPendingSignals(logicalPid, [Signal.SIGCONT], liveRows);
+    }
     if (entry.sigPending) {
       entry.overrunCur = saturateAdd(entry.overrunCur, 1 + missed);
       if (entry.signo === Signal.SIGCONT) resumeLogicalStop(root, logicalPid, liveRows);
@@ -647,7 +663,6 @@ export class OwnerTimerStore {
       return;
     }
     if (action === "stop") {
-      this.discardPendingSignals(logicalPid, [Signal.SIGCONT], liveRows);
       const sid = controlLoad(target.membership, 1);
       const pgid = controlLoad(target.membership, 0);
       if (
@@ -932,7 +947,7 @@ export function serveTimerOwnerRequest(
             frame.timerId,
             frame.flags,
             frame.value,
-            frame.callerMonoNowNs,
+            frame.callerMonoOriginNs,
           ),
         ),
       };
@@ -950,7 +965,7 @@ export function serveTimerOwnerRequest(
       const claimed = timers.claimTimerSignal(logicalPid, selfRow, frame.signo);
       return claimed
         ? { result: 1, replyPayload: encodeClaimTimerSignalReply(claimed) }
-        : { result: 0 };
+        : { result: 0, replyPayload: EMPTY_TIMER_REPLY };
     }
   }
 }

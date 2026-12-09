@@ -99,7 +99,7 @@ export type DecodedTimerOwnerRequest =
       readonly timerId: number;
       readonly flags: number;
       readonly value: RawItimerspec;
-      readonly callerMonoNowNs: bigint;
+      readonly callerMonoOriginNs: bigint;
     }
   | { readonly kind: typeof TimerOwnerRequestKind.TIMER_GETTIME; readonly timerId: number }
   | { readonly kind: typeof TimerOwnerRequestKind.TIMER_GETOVERRUN; readonly timerId: number }
@@ -157,7 +157,7 @@ export function encodeOwnerTimerSettime(
   timerId: number,
   flags: number,
   value: RawItimerspec,
-  callerMonoNowNs: bigint,
+  callerMonoOriginNs: bigint,
 ): Uint8Array {
   const { bytes, view } = frameView(42, TimerOwnerRequestKind.TIMER_SETTIME);
   dataViewSetInt32(view, 2, timerId | 0, true);
@@ -166,7 +166,7 @@ export function encodeOwnerTimerSettime(
   dataViewSetInt32(view, 18, value.intervalNsec | 0, true);
   dataViewSetBigInt64(view, 22, value.valueSec, true);
   dataViewSetInt32(view, 30, value.valueNsec | 0, true);
-  dataViewSetBigInt64(view, 34, callerMonoNowNs, true);
+  dataViewSetBigInt64(view, 34, callerMonoOriginNs, true);
   return bytes;
 }
 
@@ -248,7 +248,7 @@ export function decodeTimerOwnerRequestFrame(
           valueSec: dataViewGetBigInt64(view, 22, true),
           valueNsec: dataViewGetInt32(view, 30, true),
         },
-        callerMonoNowNs: dataViewGetBigInt64(view, 34, true),
+        callerMonoOriginNs: dataViewGetBigInt64(view, 34, true),
       };
     case TimerOwnerRequestKind.TIMER_GETTIME:
     case TimerOwnerRequestKind.TIMER_GETOVERRUN:

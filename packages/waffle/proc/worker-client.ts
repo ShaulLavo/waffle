@@ -1012,12 +1012,12 @@ export class WorkerProcessClient {
     timerId: number,
     flags: number,
     value: RawItimerspec,
-    callerMonoNowNs: bigint,
+    callerMonoOriginNs: bigint,
   ): RawItimerspec {
     this.requireOwnerTimer(pid);
     return decodeItimerspecReply(
       this.runOwnerReplyBlocking(
-        encodeOwnerTimerSettime(timerId, flags, value, callerMonoNowNs),
+        encodeOwnerTimerSettime(timerId, flags, value, callerMonoOriginNs),
         "timer_settime refused",
       ),
     );

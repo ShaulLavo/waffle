@@ -76,6 +76,7 @@ import {
 import type { ClaimedTimerSignal } from "./owner/timer-codec.js";
 import { readOutcome } from "./outcome.js";
 import { WasiExit } from "../core/wasi.js";
+import type { SupportedClock } from "../core/wasi/constants.js";
 
 const UNREGISTERED_JOB_WAIT_MS = 10;
 import { spawnError, startFailureErrno } from "./start-failure.js";
@@ -245,6 +246,10 @@ export interface ProcessABIOptions {
   /** Fatal-only wait hook (never parks on job stop); used while waiting for committed exec replacement or owner spawn. */
   waitFatal?(milliseconds: number, word: ControlCells, expected: number): void;
   now?(): number;
+  /** Optional deterministic nanosecond clock override for `clock_nanosleep` unit tests. */
+  nowNs?(clockId: SupportedClock): bigint;
+  /** Optional deterministic monotonic origin override for `timer_settime(TIMER_ABSTIME)` unit tests. */
+  monotonicOriginNs?(): bigint;
   /** Poll kind 7: a memory group FUTEX watch by id. Undefined for an unknown watch. */
   futexReady?(id: number): boolean | undefined;
   /** Returns true when this image is job-stopped; used to cancel unclaimed spawns before parking. */
@@ -997,6 +1002,8 @@ export class ProcessABI {
       checkFatal: () => this.checkFatal(),
       parkIfStopped: this.options.parkIfStopped,
       view: (ptr, length) => this.view(ptr, length),
+      nowNs: this.options.nowNs,
+      monotonicOriginNs: this.options.monotonicOriginNs,
     };
   }
   private ttyOpenpt(flags: number, outPtr: number): number {

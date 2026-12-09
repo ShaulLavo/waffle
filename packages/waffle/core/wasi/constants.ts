@@ -213,6 +213,11 @@ export function nowNs(clock: SupportedClock): bigint {
   return BigInt(Math.round(perfNow() * 1e6));
 }
 
+/** Nanosecond epoch of this realm's `CLOCK_MONOTONIC` zero point (`performance.timeOrigin`). */
+export function monotonicOriginNs(): bigint {
+  return BigInt(Math.floor(timeOrigin)) * 1_000_000n + BigInt(Math.round((timeOrigin % 1) * 1e6));
+}
+
 function resolveRequestedTime(
   value: bigint,
   flags: number,

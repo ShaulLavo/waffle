@@ -306,6 +306,7 @@ function deliverOwnerTargets(
     return deliverJobControlTargets(root, targets, signal, preSwept);
   }
   const pids: number[] = [];
+  const localTargets = new Set<number>();
   let delivered = false;
   for (const target of targets) {
     pids.push(target.pid);
@@ -313,6 +314,7 @@ function deliverOwnerTargets(
       !collective &&
       target.processKind === "thread" &&
       hasLiveDirectoryLeader(root.directory, target.processIdentity.pid, target.pid);
+    if (localSignal) localTargets.add(target.pid);
     const result = deliverOne(root, target, signal, collective, localSignal, senderLogicalPid);
     if (result && result.action !== "settled") delivered = true;
   }
@@ -321,7 +323,9 @@ function deliverOwnerTargets(
   for (const target of targets) {
     if (!isFatalTarget(target, collective)) continue;
     fatalSet.add(target.pid);
-    root.timers?.cancelProcessTimers(target.processIdentity.pid);
+    if (!localTargets.has(target.pid)) {
+      root.timers?.cancelProcessTimers(target.processIdentity.pid);
+    }
   }
   for (const pid of postSwept) fatalSet.add(pid);
   const fatalPids = Array.from(fatalSet);

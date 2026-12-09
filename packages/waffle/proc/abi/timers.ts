@@ -1,5 +1,16 @@
 import { EINTR, ENOSYS } from "../../core/control/errno.js";
-import { CLOCK_MONOTONIC, CLOCK_REALTIME, nowNs } from "../../core/wasi/constants.js";
+import {
+  RestartClass,
+  RestartError,
+  runInterruptibleImport,
+} from "../../core/control/signal-restart.js";
+import {
+  CLOCK_MONOTONIC,
+  CLOCK_REALTIME,
+  monotonicOriginNs,
+  nowNs,
+  type SupportedClock,
+} from "../../core/wasi/constants.js";
 import { type ControlCells, controlLoad, controlWait } from "../control.js";
 import {
   dataViewGetBigInt64,
@@ -42,7 +53,7 @@ export interface TimerService {
     timerId: number,
     flags: number,
     value: RawItimerspec,
-    callerMonoNowNs: bigint,
+    callerMonoOriginNs: bigint,
   ): RawItimerspec;
   timerGettime?(pid: number, timerId: number): RawItimerspec;
   timerGetoverrun?(pid: number, timerId: number): number;
@@ -62,6 +73,8 @@ export interface TimerAbiHost {
   readonly checkFatal: () => void;
   readonly parkIfStopped?: () => void;
   readonly view: (ptr: number, length: number) => DataView;
+  readonly nowNs?: (clockId: SupportedClock) => bigint;
+  readonly monotonicOriginNs?: () => bigint;
 }
 
 function readRawItimerval(view: DataView): RawItimerval {
@@ -197,8 +210,9 @@ export function runTimerSettime(
   if (oldPtr !== 0) host.view(oldPtr, RAW_ITIMERSPEC_BYTES);
   if (host.inChildMode()) return -ProcessErrno.INVAL;
   if (!host.service.timerSettime) return -ENOSYS;
-  const callerMonoNowNs = (flags & TIMER_ABSTIME) !== 0 ? nowNs(CLOCK_MONOTONIC) : 0n;
-  const previous = host.service.timerSettime(host.pid, timerId, flags, next, callerMonoNowNs);
+  const callerMonoOriginNs =
+    (flags & TIMER_ABSTIME) !== 0 ? (host.monotonicOriginNs ?? monotonicOriginNs)() : 0n;
+  const previous = host.service.timerSettime(host.pid, timerId, flags, next, callerMonoOriginNs);
   if (oldPtr !== 0) writeRawItimerspec(host.view(oldPtr, RAW_ITIMERSPEC_BYTES), previous);
   return 0;
 }
@@ -225,34 +239,12 @@ export function runTimerDelete(host: TimerAbiHost, timerId: number): number {
   return 0;
 }
 
-function dispatchSleepSignal(
-  host: TimerAbiHost,
-  isAbstime: boolean,
-  deadlineNs: bigint,
-  remPtr: number,
-): number | undefined {
-  // Snapshot remaining time strictly before invoking user handlers (`S-DESIGN.md §4.5.2`).
-  const remNs = !isAbstime ? deadlineNs - nowNs(CLOCK_MONOTONIC) : 0n;
-  const dispatcher = host.dispatcher;
-  if (!dispatcher) {
-    if (!isAbstime && remPtr !== 0) writeRawTimespec(host.view(remPtr, RAW_TIMESPEC_BYTES), remNs);
-    return -EINTR;
-  }
-  const outcome = dispatcher.dispatchPendingSignals();
-  host.checkFatal();
-  if (host.hasPendingLanding()) return -EINTR;
-  if (outcome.kind !== "dispatched" || outcome.handlersRun > 0) {
-    if (!isAbstime && remPtr !== 0) writeRawTimespec(host.view(remPtr, RAW_TIMESPEC_BYTES), remNs);
-    return -EINTR;
-  }
-  return undefined;
-}
-
 /**
  * Interruptible POSIX `clock_nanosleep` (`RestartClass.RESTARTBLOCK`):
  * - Relative sleeps use one `CLOCK_MONOTONIC` deadline across spurious wakes and `SIGSTOP`/`SIGCONT`.
  * - `TIMER_ABSTIME` uses the requested clock directly and ignores `remPtr`.
- * - Snapshots remaining time before dispatching user handlers and never auto-restarts on `SA_RESTART`.
+ * - Snapshots remaining time strictly before signal handler dispatch and uses canonical
+ *   `runInterruptibleImport` (`RestartClass.RESTARTBLOCK`) so `SA_RESTART` never restarts it.
  */
 export function runClockNanosleep(
   host: TimerAbiHost,
@@ -276,26 +268,40 @@ export function runClockNanosleep(
   const isAbstime = (flags & TIMER_ABSTIME) !== 0;
   if (!isAbstime && remPtr !== 0) host.view(remPtr, RAW_TIMESPEC_BYTES);
 
-  const clock = isAbstime ? clockId : CLOCK_MONOTONIC;
+  const readNow = host.nowNs ?? nowNs;
+  const clock: SupportedClock = isAbstime ? clockId : CLOCK_MONOTONIC;
   const requestedNs = sec * NS_PER_SEC + BigInt(nsec);
-  const deadlineNs = isAbstime ? requestedNs : nowNs(CLOCK_MONOTONIC) + requestedNs;
+  const deadlineNs = isAbstime ? requestedNs : readNow(CLOCK_MONOTONIC) + requestedNs;
   const waitWord = host.park ?? host.wake ?? host.signalView.physicalInterrupt;
+  let snappedRemNs = 0n;
 
-  for (;;) {
-    const sequence = controlLoad(waitWord, 0);
-    host.checkFatal();
-    host.parkIfStopped?.();
-    host.checkFatal();
-    if (host.hasPendingLanding()) return -EINTR;
-    if (signalPending(host.signalView.signals)) {
-      const interrupted = dispatchSleepSignal(host, isAbstime, deadlineNs, remPtr);
-      if (interrupted !== undefined) return interrupted;
-      continue;
-    }
-    const remainingNs = deadlineNs - nowNs(clock);
-    if (remainingNs <= 0n) return 0;
-    const waitMs = nsToWaitMs(remainingNs);
-    if (host.wait) host.wait(waitMs, waitWord, sequence);
-    else controlWait(waitWord, 0, sequence, waitMs);
-  }
+  return runInterruptibleImport(
+    host.dispatcher,
+    () => {
+      for (;;) {
+        const sequence = controlLoad(waitWord, 0);
+        host.checkFatal();
+        host.parkIfStopped?.();
+        host.checkFatal();
+        if (host.hasPendingLanding()) return -EINTR;
+        if (signalPending(host.signalView.signals)) {
+          // Snapshot remaining time strictly before invoking user handlers (`S-DESIGN.md §4.5.2`).
+          snappedRemNs = !isAbstime ? deadlineNs - readNow(CLOCK_MONOTONIC) : 0n;
+          throw new RestartError(RestartClass.RESTARTBLOCK);
+        }
+        const remainingNs = deadlineNs - readNow(clock);
+        if (remainingNs <= 0n) return 0;
+        const waitMs = nsToWaitMs(remainingNs);
+        if (host.wait) host.wait(waitMs, waitWord, sequence);
+        else controlWait(waitWord, 0, sequence, waitMs);
+      }
+    },
+    () => {
+      host.checkFatal();
+      if (!isAbstime && remPtr !== 0 && !host.hasPendingLanding()) {
+        writeRawTimespec(host.view(remPtr, RAW_TIMESPEC_BYTES), snappedRemNs);
+      }
+      return -EINTR;
+    },
+  );
 }

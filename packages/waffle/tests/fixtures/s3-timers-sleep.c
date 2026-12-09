@@ -62,10 +62,14 @@ static void on_sigusr1(int sig, siginfo_t *info, void *uctx) {
     int val = info->si_value.sival_int;
     if (val == 101) {
       usr1_timer_a_count++;
-      usr1_timer_a_overrun = timer_getoverrun(g_timer_a);
+      if (usr1_timer_a_count == 1) {
+        usr1_timer_a_overrun = timer_getoverrun(g_timer_a);
+      }
     } else if (val == 202) {
       usr1_timer_b_count++;
-      usr1_timer_b_overrun = timer_getoverrun(g_timer_b);
+      if (usr1_timer_b_count == 1) {
+        usr1_timer_b_overrun = timer_getoverrun(g_timer_b);
+      }
     } else if (val == 7777) {
       usr1_timer_abstime_count++;
     }
@@ -81,11 +85,39 @@ static void install_handler(int sig, void (*fn)(int, siginfo_t *, void *), int f
   if (sigaction(sig, &sa, NULL) != 0) _exit(92);
 }
 
+static void block_signal(int sig, sigset_t *oldmask) {
+  sigset_t blk;
+  sigemptyset(&blk);
+  sigaddset(&blk, sig);
+  if (sigprocmask(SIG_BLOCK, &blk, oldmask) != 0) _exit(93);
+}
+
+static void wait_blocked_until(
+    int sig,
+    const sigset_t *oldmask,
+    volatile sig_atomic_t *counter,
+    int target) {
+  sigset_t waitmask = *oldmask;
+  sigdelset(&waitmask, sig);
+  while (*counter < target) {
+    sigsuspend(&waitmask);
+  }
+  if (sigprocmask(SIG_SETMASK, oldmask, NULL) != 0) _exit(94);
+}
+
 static int run_after_exec(const char *old_tid_str) {
+  /* SIGALRM was blocked before arming ITIMER_REAL prior to execv so it can never be lost or
+   * kill this process before our handler is installed. */
   struct itimerval cur;
   memset(&cur, 0, sizeof(cur));
   if (getitimer(ITIMER_REAL, &cur) != 0) _exit(81);
-  int survived = (cur.it_value.tv_sec > 0 || cur.it_value.tv_usec > 0) ? 1 : 0;
+  sigset_t pend;
+  sigemptyset(&pend);
+  if (sigpending(&pend) != 0) _exit(82);
+  int survived =
+      (cur.it_value.tv_sec > 0 || cur.it_value.tv_usec > 0 || sigismember(&pend, SIGALRM) == 1)
+          ? 1
+          : 0;
 
   /* Verify old POSIX timer ID was deleted across exec. */
   long old_id = strtol(old_tid_str, NULL, 10);
@@ -93,20 +125,18 @@ static int run_after_exec(const char *old_tid_str) {
   struct itimerspec ts;
   int old_posix_err = (timer_gettime(old_tid, &ts) == -1 && errno == EINVAL) ? 1 : 0;
 
-  /* Catch SIGALRM and shrink surviving ITIMER_REAL to 25ms so the test finishes fast. */
+  /* Install handler and atomically unmask to catch the ORIGINAL surviving ITIMER_REAL. */
   install_handler(SIGALRM, on_sigalrm, 0);
   alrm_count = 0;
-  struct itimerval fast = {{0, 0}, {0, 25000}};
-  struct itimerval old;
-  if (setitimer(ITIMER_REAL, &fast, &old) != 0) _exit(82);
-  int old_armed = (old.it_value.tv_sec > 0 || old.it_value.tv_usec > 0) ? 1 : 0;
+  sigset_t empty;
+  sigemptyset(&empty);
   while (alrm_count == 0) {
-    pause();
+    sigsuspend(&empty);
   }
+  if (sigprocmask(SIG_SETMASK, &empty, NULL) != 0) _exit(83);
   printf(
-      "exec: itimer_survived=%d old_armed=%d sigalrm_fired=%d posix_wiped=%d\n",
+      "exec: itimer_survived=%d sigalrm_fired=%d posix_wiped=%d\n",
       survived,
-      old_armed,
       alrm_count > 0 ? 1 : 0,
       old_posix_err);
   fflush(stdout);
@@ -129,12 +159,12 @@ int main(int argc, char **argv) {
   unsigned int a1 = alarm(0);
   unsigned int a2 = alarm(0);
 
+  sigset_t oldmask;
+  block_signal(SIGALRM, &oldmask);
   alrm_count = 0;
   struct itimerval periodic = {{0, 25000}, {0, 25000}};
   if (setitimer(ITIMER_REAL, &periodic, NULL) != 0) _exit(11);
-  while (alrm_count < 2) {
-    pause();
-  }
+  wait_blocked_until(SIGALRM, &oldmask, &alrm_count, 2);
   struct itimerval zero_it = {{0, 0}, {0, 0}};
   if (setitimer(ITIMER_REAL, &zero_it, NULL) != 0) _exit(12);
   printf(
@@ -146,6 +176,7 @@ int main(int argc, char **argv) {
       alrm_count >= 2 ? 1 : 0);
 
   /* 2. POSIX timer_create (NULL sigevent -> SIGALRM, SIGEV_NONE, TIMER_ABSTIME) */
+  block_signal(SIGALRM, &oldmask);
   alrm_count = 0;
   alrm_last_code = 0;
   alrm_last_sival = -1;
@@ -153,9 +184,7 @@ int main(int argc, char **argv) {
   if (timer_create(CLOCK_MONOTONIC, NULL, &t_def) != 0) _exit(20);
   struct itimerspec spec_def = {{0, 0}, {0, 20000000}};
   if (timer_settime(t_def, 0, &spec_def, NULL) != 0) _exit(21);
-  while (alrm_count == 0) {
-    pause();
-  }
+  wait_blocked_until(SIGALRM, &oldmask, &alrm_count, 1);
   int def_ok = (alrm_last_code == SI_TIMER && alrm_last_sival == (int)(intptr_t)t_def) ? 1 : 0;
   if (timer_delete(t_def) != 0) _exit(22);
 
@@ -178,6 +207,8 @@ int main(int argc, char **argv) {
   if (timer_delete(t_none) != 0) _exit(27);
 
   /* TIMER_ABSTIME on CLOCK_MONOTONIC */
+  block_signal(SIGUSR1, &oldmask);
+  usr1_timer_abstime_count = 0;
   struct sigevent sev_abs;
   memset(&sev_abs, 0, sizeof(sev_abs));
   sev_abs.sigev_notify = SIGEV_SIGNAL;
@@ -193,9 +224,7 @@ int main(int argc, char **argv) {
     abs_spec.it_value.tv_nsec -= 1000000000;
   }
   if (timer_settime(t_abs, TIMER_ABSTIME, &abs_spec, NULL) != 0) _exit(30);
-  while (usr1_timer_abstime_count == 0) {
-    pause();
-  }
+  wait_blocked_until(SIGUSR1, &oldmask, &usr1_timer_abstime_count, 1);
   if (timer_delete(t_abs) != 0) _exit(31);
   printf(
       "posix: default_ok=%d none_armed=%d none_disarmed=%d abstime_ok=%d\n",
@@ -205,10 +234,7 @@ int main(int argc, char **argv) {
       usr1_timer_abstime_count == 1 ? 1 : 0);
 
   /* 3. Two POSIX timers + kill(self, SIGUSR1) while blocked: SI_USER + 2 SI_TIMER + overrun */
-  sigset_t blk, oldmask;
-  sigemptyset(&blk);
-  sigaddset(&blk, SIGUSR1);
-  if (sigprocmask(SIG_BLOCK, &blk, &oldmask) != 0) _exit(40);
+  block_signal(SIGUSR1, &oldmask);
 
   struct sigevent sev_a;
   memset(&sev_a, 0, sizeof(sev_a));
@@ -230,11 +256,9 @@ int main(int argc, char **argv) {
   if (timer_settime(g_timer_a, 0, &spec_a, NULL) != 0) _exit(44);
   if (timer_settime(g_timer_b, 0, &spec_b, NULL) != 0) _exit(45);
 
-  struct timespec wait_ov = {0, 120000000};
+  struct timespec wait_ov = {0, 140000000};
   while (clock_nanosleep(CLOCK_MONOTONIC, 0, &wait_ov, &wait_ov) == EINTR) {
   }
-  /* Stop periodic timer A after accumulating overruns, keeping its pending signal alive?
-   * Wait: rearming/disarming orphans overruns per POSIX, so unblock FIRST, then disarm! */
   if (sigprocmask(SIG_SETMASK, &oldmask, NULL) != 0) _exit(46);
   struct itimerspec dis = {{0, 0}, {0, 0}};
   if (timer_settime(g_timer_a, 0, &dis, NULL) != 0) _exit(47);
@@ -259,7 +283,6 @@ int main(int argc, char **argv) {
   int ns_rc = nanosleep(&req_ns, &rem_ns);
   int ns_err = errno;
   int64_t rem_ms = (int64_t)rem_ns.tv_sec * 1000 + rem_ns.tv_nsec / 1000000;
-  /* Pre-dispatch snapshot captured ~325ms before 120ms slow handler ran; post-handler would be <=205ms. */
   int rem_pre_dispatch = (rem_ms >= 240) ? 1 : 0;
 
   /* TIMER_ABSTIME leaves rem sentinel untouched on EINTR */
@@ -292,7 +315,7 @@ int main(int argc, char **argv) {
       usleep_rc == 0 ? 1 : 0);
   fflush(stdout);
 
-  /* 5. execv: ITIMER_REAL survives, POSIX timer deleted */
+  /* 5. execv: ITIMER_REAL survives and fires its original alarm; POSIX timer deleted */
   timer_t t_exec;
   struct sigevent sev_exec;
   memset(&sev_exec, 0, sizeof(sev_exec));
@@ -302,7 +325,8 @@ int main(int argc, char **argv) {
   struct itimerspec spec_exec = {{0, 0}, {5, 0}};
   if (timer_settime(t_exec, 0, &spec_exec, NULL) != 0) _exit(61);
 
-  struct itimerval surv = {{0, 0}, {0, 800000}};
+  block_signal(SIGALRM, &oldmask);
+  struct itimerval surv = {{0, 0}, {0, 200000}};
   if (setitimer(ITIMER_REAL, &surv, NULL) != 0) _exit(62);
 
   char tid_buf[32];

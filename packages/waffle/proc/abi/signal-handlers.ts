@@ -207,9 +207,17 @@ function applyManagedMaskSet(
     !host.inChildMode() &&
     set !== undefined &&
     host.service.signalMask &&
-    (baseHow === SignalMaskHow.SETMASK || (set & JOB_CONTROL_SIGNALS_MASK) !== 0n)
+    (baseHow === SignalMaskHow.SETMASK ||
+      baseHow === SignalMaskHow.UNBLOCK ||
+      (set & JOB_CONTROL_SIGNALS_MASK) !== 0n)
   ) {
-    const previous = host.service.signalMask(host.pid, baseHow, set);
+    let previous: bigint;
+    try {
+      previous = host.service.signalMask(host.pid, baseHow, set);
+    } catch (error) {
+      host.checkFatal();
+      throw error;
+    }
     if (oldPtr !== 0) dataViewSetBigUint64(host.view(oldPtr, SIGSET_BYTES), 0, previous, true);
     host.afterJobControlAction();
     return { result: 0, previous };
@@ -279,7 +287,12 @@ export function createManagedSignalBackend(
       return 0;
     }
     if (host.service.signalDisposition) {
-      host.service.signalDisposition(host.pid, signal, baseMode);
+      try {
+        host.service.signalDisposition(host.pid, signal, baseMode);
+      } catch (error) {
+        host.checkFatal();
+        throw error;
+      }
       host.afterJobControlAction();
       return 0;
     }
@@ -385,7 +398,12 @@ export function createManagedSignalBackend(
         return 0;
       }
       if (!host.inChildMode() && host.service.signalDisposition) {
-        host.service.signalDisposition(host.pid, sig, parsed.baseMode | parsed.chldFlags);
+        try {
+          host.service.signalDisposition(host.pid, sig, parsed.baseMode | parsed.chldFlags);
+        } catch (error) {
+          host.checkFatal();
+          throw error;
+        }
         host.afterJobControlAction();
         return 0;
       }

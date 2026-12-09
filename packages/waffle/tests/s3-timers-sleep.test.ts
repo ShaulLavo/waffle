@@ -3,22 +3,24 @@ import { DescriptorTable } from "../core/descriptors.js";
 import { EINTR, ENOSYS } from "../core/control/errno.js";
 import { DispatchFlags } from "../core/control/signal-restart.js";
 import { CLOCK_MONOTONIC, CLOCK_REALTIME, nowNs } from "../core/wasi/constants.js";
-import { ProcessABI } from "../proc/abi.js";
+import { ProcessABI, ProcessSignalExit } from "../proc/abi.js";
 import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { RuntimeSignalMode } from "../proc/abi/signal-handlers.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import { directoryState, reserveDirectorySpawn } from "../proc/directory.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
-import { serveExecCommit } from "../proc/owner/signals.js";
+import { serveExecCommit, serveGuestKillPid } from "../proc/owner/signals.js";
 import { serveChildConfirmed } from "../proc/owner/sigchld.js";
 import {
   addLogicalMember,
+  deliverLogicalJobControlSignal,
   requestLogicalStop,
   serveGuestSignalDisposition,
   serveGuestSignalMask,
 } from "../proc/owner/stop.js";
 import {
   DELAYTIMER_MAX,
+  encodeOwnerClaimTimerSignal,
   ItimerWhich,
   MAX_POSIX_TIMERS,
   SI_TIMER,
@@ -45,7 +47,7 @@ import {
   takeSignalWithInfo,
 } from "../proc/signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
-import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts";
+import { makeS2a2OwnerEnv, mountS2a2OwnerService } from "./fixtures/s2a2-harness.ts";
 import { TestVfs } from "./vfs-test-fs.js";
 
 const NS_PER_MS = 1_000_000n;
@@ -64,6 +66,7 @@ interface FakeScheduledTimer {
 class FakeTimerClock {
   realtimeNs = 1_700_000_000n * NS_PER_SEC;
   monotonicNs = 10_000n * NS_PER_MS;
+  monoOriginNs = 1_700_000_000n * NS_PER_SEC - 10_000n * NS_PER_MS;
   private nowMs = 10_000;
   private nextId = 1;
   readonly scheduled: FakeScheduledTimer[] = [];
@@ -79,6 +82,7 @@ class FakeTimerClock {
 
   readonly hooks: TimerClockHooks = {
     nowNs: (clockId) => (clockId === TimerClock.REALTIME ? this.realtimeNs : this.monotonicNs),
+    monotonicOriginNs: () => this.monoOriginNs,
     setTimer: (cb, ms) => {
       const id = this.nextId++;
       this.scheduledDelaysMs.push(ms);
@@ -828,8 +832,11 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
   function makeAbiFixture(options?: {
     readonly onDispatch?: () => number;
     readonly claimTimerSignal?: (pid: number, signo: number) => ClaimedTimerSignal | null;
+    readonly signalMask?: (pid: number, how: number, set?: bigint) => bigint;
     readonly wait?: (ms: number, word: Int32Array, expected: number) => void;
     readonly parkIfStopped?: () => void;
+    readonly nowNs?: (clockId: 0 | 1) => bigint;
+    readonly monotonicOriginNs?: () => bigint;
   }) {
     const env = makeS2a2OwnerEnv();
     const row = directoryState(env.image.handle);
@@ -858,6 +865,8 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
       signalDispatcher: dispatcher,
       wait: options?.wait as ((ms: number, word: unknown, expected: number) => void) | undefined,
       parkIfStopped: options?.parkIfStopped,
+      nowNs: options?.nowNs,
+      monotonicOriginNs: options?.monotonicOriginNs,
       service: {
         cwd: () => "/",
         spawn: () => 0,
@@ -872,10 +881,11 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
         jobOf: () => row.job,
         defaultSignal: () => {},
         claimTimerSignal: options?.claimTimerSignal,
+        signalMask: options?.signalMask,
       },
     });
     activeAbi.current = abi;
-    return { abi, memory, row, park };
+    return { abi, memory, row, park, dispatcher, env };
   }
 
   test("clock_nanosleep: CPU clock ENOTSUP, invalid args EINVAL, pre-dispatch rmtp snapshot, SA_RESTART non-restart, TIMER_ABSTIME rem untouched, SIGSTOP/SIGCONT deadline", () => {
@@ -1044,5 +1054,375 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
     expect(abi.imports.timer_gettime!(1, ptr)).toBe(-ProcessErrno.INVAL);
     expect(abi.imports.timer_getoverrun!(1)).toBe(-ProcessErrno.INVAL);
     expect(abi.imports.timer_delete!(1)).toBe(-ProcessErrno.INVAL);
+  });
+
+  test("R1 P1 #1: CLAIM_TIMER_SIGNAL miss on real owner lane writes 0-byte reply payload (never echoes 6-byte request)", async () => {
+    const env = makeS2a2OwnerEnv();
+    const { service } = mountS2a2OwnerService(env);
+    cleanups.push(() => service.stop());
+
+    const req = encodeOwnerClaimTimerSignal(Signal.SIGUSR1);
+    expect(req.byteLength).toBe(6);
+    const id = env.guestLane.publish(req);
+    const deadline = performance.now() + 5_000;
+    let res = env.guestLane.result(id);
+    while (res === undefined && performance.now() < deadline) {
+      await Bun.sleep(5);
+      res = env.guestLane.result(id);
+    }
+    expect(res).toBe(0);
+    expect(env.guestLane.reply(id).byteLength).toBe(0);
+  });
+
+  test("R1 P1 #2: TIMER_ABSTIME on CLOCK_MONOTONIC translates Worker origins without adding owner queue latency", () => {
+    const { clock, env, timers, row, logicalPid } = createTimerTestEnv();
+    serveGuestSignalDisposition(env.image, Signal.SIGUSR1, SignalDisposition.HANDLE, []);
+    // Owner origin = 1_000ms epoch; Guest origin = 1_500ms epoch (+500ms later).
+    clock.monoOriginNs = 1_000n * NS_PER_MS;
+    const guestOriginNs = 1_500n * NS_PER_MS;
+    // Current real epoch = 1_600ms -> guest mono = 100ms, owner mono = 600ms.
+    // Guest submits TIMER_ABSTIME for guest mono 120ms (real epoch 1_620ms = +20ms from submit).
+    const tid = timers.timerCreate(
+      logicalPid,
+      TimerClock.MONOTONIC,
+      TimerNotify.SIGNAL,
+      Signal.SIGUSR1,
+      909,
+      0,
+    );
+    // Simulate 50ms owner queue delay: owner services request at real epoch 1_650ms (owner mono = 650ms).
+    clock.monotonicNs = 650n * NS_PER_MS;
+    timers.timerSettime(
+      logicalPid,
+      tid,
+      TIMER_ABSTIME,
+      { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 120_000_000 },
+      guestOriginNs,
+    );
+    // Translated deadline is 120ms + (1500ms - 1000ms) = 620ms, which is 30ms overdue at owner 650ms -> delayMs = 0!
+    expect(clock.scheduledDelaysMs.at(-1)).toBe(0);
+    clock.advanceMs(0);
+    expect(timers.claimTimerSignal(logicalPid, row, Signal.SIGUSR1)).toEqual({
+      timerId: tid,
+      sivalLo: 909,
+      sivalHi: 0,
+      overrun: 0,
+    });
+
+    // Future deadline: guest arms guest mono 200ms (real epoch 1_700ms) serviced at owner 650ms -> exact 50ms delay!
+    timers.timerSettime(
+      logicalPid,
+      tid,
+      TIMER_ABSTIME,
+      { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 200_000_000 },
+      guestOriginNs,
+    );
+    expect(clock.scheduledDelaysMs.at(-1)).toBe(50);
+  });
+
+  test("R1 P1 #3: blocked/handled/ignored timer SIGTSTP discards queued SIGCONT, and ordinary SIGCONT discards pending timer stop before publish", () => {
+    for (const mode of ["blocked", "handled", "ignored"] as const) {
+      const { clock, env, timers, row, logicalPid } = createTimerTestEnv();
+      serveGuestSignalDisposition(env.image, Signal.SIGCONT, SignalDisposition.HANDLE, []);
+      serveGuestSignalMask(env.image, SignalMaskHow.BLOCK, 1n << BigInt(Signal.SIGCONT - 1), []);
+      // Queue both standard and timer SIGCONT while blocked.
+      publishSignal(row.signals.signalState, Signal.SIGCONT);
+      const tCont = timers.timerCreate(
+        logicalPid,
+        TimerClock.MONOTONIC,
+        TimerNotify.SIGNAL,
+        Signal.SIGCONT,
+        11,
+        0,
+      );
+      timers.timerSettime(
+        logicalPid,
+        tCont,
+        0,
+        { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 5_000_000 },
+        0n,
+      );
+      clock.advanceMs(5);
+      expect(
+        (controlLoad(row.signals.signalState, Signal.SIGCONT) &
+          (SIGNAL_PENDING | SIGNAL_TIMER_PENDING)) ===
+          (SIGNAL_PENDING | SIGNAL_TIMER_PENDING),
+      ).toBe(true);
+
+      if (mode === "blocked") {
+        serveGuestSignalMask(env.image, SignalMaskHow.BLOCK, 1n << BigInt(Signal.SIGTSTP - 1), []);
+      } else if (mode === "handled") {
+        serveGuestSignalDisposition(env.image, Signal.SIGTSTP, SignalDisposition.HANDLE, []);
+      } else {
+        serveGuestSignalDisposition(env.image, Signal.SIGTSTP, SignalDisposition.IGNORE, []);
+      }
+      const tStop = timers.timerCreate(
+        logicalPid,
+        TimerClock.MONOTONIC,
+        TimerNotify.SIGNAL,
+        Signal.SIGTSTP,
+        22,
+        0,
+      );
+      timers.timerSettime(
+        logicalPid,
+        tStop,
+        0,
+        { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 10_000_000 },
+        0n,
+      );
+      clock.advanceMs(10);
+      // Both standard and timer SIGCONT must have been discarded at stop-signal generation time!
+      expect(
+        (controlLoad(row.signals.signalState, Signal.SIGCONT) &
+          (SIGNAL_PENDING | SIGNAL_TIMER_PENDING)) ===
+          0,
+      ).toBe(true);
+      expect(timers.claimTimerSignal(logicalPid, row, Signal.SIGCONT)).toBeNull();
+    }
+
+    // Reverse path: ordinary SIGCONT discards a blocked timer-generated SIGTSTP.
+    {
+      const { clock, env, timers, row, logicalPid } = createTimerTestEnv();
+      serveGuestSignalMask(env.image, SignalMaskHow.BLOCK, 1n << BigInt(Signal.SIGTSTP - 1), []);
+      const tStop = timers.timerCreate(
+        logicalPid,
+        TimerClock.MONOTONIC,
+        TimerNotify.SIGNAL,
+        Signal.SIGTSTP,
+        33,
+        0,
+      );
+      timers.timerSettime(
+        logicalPid,
+        tStop,
+        0,
+        { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 5_000_000 },
+        0n,
+      );
+      clock.advanceMs(5);
+      expect(
+        (controlLoad(row.signals.signalState, Signal.SIGTSTP) & SIGNAL_TIMER_PENDING) !== 0,
+      ).toBe(true);
+      deliverLogicalJobControlSignal(env.image.root, logicalPid, [row], Signal.SIGCONT);
+      expect(
+        (controlLoad(row.signals.signalState, Signal.SIGTSTP) & SIGNAL_TIMER_PENDING) === 0,
+      ).toBe(true);
+      expect(timers.claimTimerSignal(logicalPid, row, Signal.SIGTSTP)).toBeNull();
+    }
+  });
+
+  test("R1 P1 #4: leader exit with surviving sibling and row-local thread death keep armed SIGEV_NONE POSIX timer alive", () => {
+    const spawnSiblingWithTimer = () => {
+      const ctx = createTimerTestEnv();
+      const threadPid = ctx.env.identities.pid();
+      const threadHandle = reserveDirectorySpawn(
+        ctx.env.image.handle,
+        threadPid,
+        ctx.row.job,
+        ctx.row.parentPid,
+        ctx.row.jobSlot,
+        false,
+        "independent",
+        "thread",
+      );
+      const threadRow = directoryState(threadHandle);
+      const tid = ctx.timers.timerCreate(
+        ctx.logicalPid,
+        TimerClock.MONOTONIC,
+        TimerNotify.NONE,
+        0,
+        0,
+        0,
+      );
+      ctx.timers.timerSettime(
+        ctx.logicalPid,
+        tid,
+        0,
+        { intervalSec: 0n, intervalNsec: 0, valueSec: 5n, valueNsec: 0 },
+        0n,
+      );
+      return { ...ctx, threadPid, threadHandle, threadRow, tid };
+    };
+
+    // Case A: normal leader exit confirmed while a sibling thread survives.
+    {
+      const { env, timers, row, logicalPid, threadPid, threadHandle, threadRow, tid } =
+        spawnSiblingWithTimer();
+      claimOutcome(row.signals.outcome, { kind: "exited", code: 0 });
+      serveChildConfirmed(env.image.root, env.root.slot, env.root.pid, false);
+      expect(timers.timerGettime(logicalPid, tid).valueSec).toBe(5n);
+
+      // Once the last surviving sibling exits and confirms, timers cancel cleanly.
+      claimOutcome(threadRow.signals.outcome, { kind: "exited", code: 0 });
+      serveChildConfirmed(env.image.root, threadHandle.slot, threadPid, false);
+      expect(timers.activeProcessCount).toBe(0);
+    }
+
+    // Case B: row-local fatal signal on thread while leader survives keeps timer alive.
+    {
+      const { env, timers, row, logicalPid, threadPid, threadRow, tid } = spawnSiblingWithTimer();
+      serveGuestKillPid(env.image, threadPid, Signal.SIGKILL);
+      expect(readOutcome(threadRow.signals.outcome)?.kind).toBe("signaled");
+      expect(readOutcome(row.signals.outcome)).toBeNull();
+      expect(timers.timerGettime(logicalPid, tid).valueSec).toBe(5n);
+    }
+  });
+
+  test("R1 P2 #6: stale superseded callback invoked after rearm or exec never erases replacement timeout handle", () => {
+    const { clock, env, timers, row, logicalPid } = createTimerTestEnv();
+    const tid = timers.timerCreate(
+      logicalPid,
+      TimerClock.MONOTONIC,
+      TimerNotify.SIGNAL,
+      Signal.SIGUSR1,
+      1,
+      0,
+    );
+    timers.timerSettime(
+      logicalPid,
+      tid,
+      0,
+      { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 50_000_000 },
+      0n,
+    );
+    const stalePosixCb = clock.scheduled[0]!.cb;
+
+    // Rearm timer: schedules handle #2 and clears handle #1.
+    timers.timerSettime(
+      logicalPid,
+      tid,
+      0,
+      { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 100_000_000 },
+      0n,
+    );
+    expect(clock.activeCount).toBe(1);
+    // Explicitly invoke superseded callback #1; must NOT erase handle #2!
+    stalePosixCb();
+    timers.timerDelete(logicalPid, tid);
+    expect(clock.activeCount).toBe(0);
+
+    // Same check for ITIMER_REAL across exec!
+    timers.itimerSet(logicalPid, ItimerWhich.REAL, {
+      intervalSec: 0n,
+      intervalUsec: 0n,
+      valueSec: 0n,
+      valueUsec: 100_000n,
+    });
+    const staleRealCb = clock.scheduled.at(-1)!.cb;
+    controlStore(row.imageAdmission, 0, -env.image.generation);
+    expect(
+      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation),
+    ).toEqual({ ok: true, fatal: 0 });
+    expect(clock.activeCount).toBe(1);
+    staleRealCb();
+    timers.dispose();
+    expect(clock.activeCount).toBe(0);
+  });
+
+  test("R1 P2 #7: controlled-clock clock_nanosleep preserves single monotonic deadline across SIGSTOP/SIGCONT and records RESTARTBLOCK when deferred", () => {
+    let fakeMonoNs = 1_000n * NS_PER_MS;
+    const waitArgsMs: number[] = [];
+    let stopsRemaining = 1;
+    const { abi, memory, row, dispatcher } = makeAbiFixture({
+      nowNs: () => fakeMonoNs,
+      parkIfStopped: () => {
+        if (stopsRemaining > 0) {
+          stopsRemaining--;
+          fakeMonoNs += 25n * NS_PER_MS;
+        }
+      },
+      wait: (ms) => {
+        waitArgsMs.push(ms);
+        fakeMonoNs += BigInt(ms) * NS_PER_MS;
+      },
+    });
+    const view = new DataView(memory.buffer);
+    const reqPtr = 256;
+    const remPtr = 320;
+    view.setBigInt64(reqPtr, 0n, true);
+    view.setInt32(reqPtr + 8, 100_000_000, true); // 100ms
+    view.setBigInt64(remPtr, 999n, true);
+    view.setInt32(remPtr + 8, 111, true);
+
+    expect(abi.imports.clock_nanosleep!(CLOCK_MONOTONIC, 0, reqPtr, remPtr)).toBe(0);
+    // After 25ms SIGSTOP/SIGCONT pause, wait MUST receive only the remaining 75ms (never 100ms)!
+    expect(waitArgsMs).toEqual([75]);
+    expect(view.getBigInt64(remPtr, true)).toBe(999n);
+
+    // Deferred critical section records RestartClass.RESTARTBLOCK via runInterruptibleImport.
+    expect(abi.imports.signal!(Signal.SIGUSR1, RuntimeSignalMode.HANDLE)).toBe(0);
+    publishSignal(row.signals.signalState, Signal.SIGUSR1);
+    dispatcher.enterCritical();
+    expect(abi.imports.clock_nanosleep!(CLOCK_MONOTONIC, 0, reqPtr, remPtr)).toBe(-EINTR);
+    dispatcher.exitCritical();
+  });
+
+  test("R1 P2 #8: guest-initiated sigprocmask(SIG_UNBLOCK) routes through owner to purge timer queue and cancel timers on fatal unblock", () => {
+    const { clock, env, timers, row, logicalPid } = createTimerTestEnv();
+    const maskCalls: number[] = [];
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+    const abi = new ProcessABI({
+      processIdentity: row.processIdentity,
+      memory,
+      descriptors: new DescriptorTable(),
+      fs: new TestVfs(),
+      pid: env.root.pid,
+      signals: row.signals,
+      service: {
+        cwd: () => "/",
+        spawn: () => 0,
+        waitid: () => null,
+        childExited: () => false,
+        startStatus: () => 0,
+        waitJob: () => null,
+        jobEmpty: () => true,
+        jobCleanupReady: () => true,
+        kill: () => {},
+        killJob: () => {},
+        jobOf: () => row.job,
+        defaultSignal: () => {},
+        signalMask: (_pid, how, set) => {
+          maskCalls.push(how);
+          return serveGuestSignalMask(env.image, how, set, []).previous;
+        },
+      },
+    });
+    const view = new DataView(memory.buffer);
+    const setPtr = 256;
+    view.setBigUint64(setPtr, 1n << BigInt(Signal.SIGUSR1 - 1), true);
+    expect(abi.imports.signal_mask!(SignalMaskHow.BLOCK, setPtr, 0)).toBe(0);
+
+    const tid = timers.timerCreate(
+      logicalPid,
+      TimerClock.MONOTONIC,
+      TimerNotify.SIGNAL,
+      Signal.SIGUSR1,
+      5,
+      0,
+    );
+    timers.timerSettime(
+      logicalPid,
+      tid,
+      0,
+      { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 10_000_000 },
+      0n,
+    );
+    clock.advanceMs(10);
+    expect(timers.activeProcessCount).toBe(1);
+
+    // Guest-initiated SIG_UNBLOCK routes through owner `signalMask`, claiming fatal SIGUSR1,
+    // cancelling timers, and unwinding the guest with ProcessSignalExit(SIGUSR1).
+    expect(() => abi.imports.signal_mask!(SignalMaskHow.UNBLOCK, setPtr, 0)).toThrow(
+      ProcessSignalExit,
+    );
+    expect(maskCalls).toEqual([SignalMaskHow.UNBLOCK]);
+    expect(readOutcome(row.signals.outcome)).toEqual({
+      kind: "signaled",
+      code: Signal.SIGUSR1,
+      status: 128 + Signal.SIGUSR1,
+    });
+    expect(timers.activeProcessCount).toBe(0);
+    expect(clock.activeCount).toBe(0);
   });
 });

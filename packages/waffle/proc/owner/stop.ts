@@ -550,6 +550,21 @@ const EMPTY_IMAGE_KEYS: ReadonlySet<number> = new Set();
  * and parent `CLD_CONTINUED` if previously stopped, wakes directory/parks, and re-drives TTY
  * waiters — without publishing a plain `SIGNAL_PENDING` `SIGCONT`.
  */
+function discardLogicalPending(
+  root: OwnerRoot,
+  logicalPid: number,
+  signals: readonly number[],
+  liveRows: readonly DirectoryProcess[],
+): void {
+  if (root.timers) {
+    root.timers.discardPendingSignals(logicalPid, signals, liveRows);
+    return;
+  }
+  for (let i = 0; i < liveRows.length; i++) {
+    for (let s = 0; s < signals.length; s++) safeClearPending(liveRows[i]!, signals[s]!);
+  }
+}
+
 export function resumeLogicalStop(
   root: OwnerRoot,
   logicalPid: number,
@@ -558,14 +573,7 @@ export function resumeLogicalStop(
 ): boolean {
   const liveRows =
     members && members.length > 0 ? members : directoryLogicalMembers(root.directory, logicalPid);
-  if (root.timers) {
-    root.timers.discardPendingSignals(logicalPid, STOP_SIGNALS, liveRows);
-  } else {
-    for (let i = 0; i < liveRows.length; i++) {
-      for (let s = 0; s < STOP_SIGNALS.length; s++)
-        safeClearPending(liveRows[i]!, STOP_SIGNALS[s]!);
-    }
-  }
+  discardLogicalPending(root, logicalPid, STOP_SIGNALS, liveRows);
   const store = root.jobControl;
   const existing = store.logicalStops.get(logicalPid);
   if (existing) {
@@ -597,6 +605,7 @@ function deliverLogicalContinue(
   if (!members.some((m) => rowUnexited(m))) {
     return { delivered: false, stopped: false, handled: false, pids };
   }
+  discardLogicalPending(root, logicalPid, STOP_SIGNALS, members);
   const waiterKeys = new Set<number>(root.ttys.parkedImageKeysForLogical(logicalPid));
   for (const key of root.ttys.takeStoppedTtyWaiters(logicalPid)) waiterKeys.add(key);
 
