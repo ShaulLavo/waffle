@@ -1,5 +1,6 @@
 import {
   bunWorkers,
+  WorkerLifetimeType,
   type HoldWorkerLifetime,
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js";
@@ -254,7 +255,7 @@ export class VfsWorkerHostClient {
   }
 
   private notify(data: KernelWorkerNotification): void {
-    if (data.type === "worker-lifetime") {
+    if (data.type === WorkerLifetimeType.REPORT) {
       this.identifyLifetime(data);
       return;
     }
@@ -329,7 +330,7 @@ export class VfsWorkerHostClient {
     this.lifetimeWatch = { anchors, ready, exited };
     try {
       this.worker.postMessage({
-        type: "holdLifetime",
+        type: WorkerLifetimeType.HOLD,
         arm: anchors.arm,
       } satisfies HoldWorkerLifetime);
     } catch (error) {

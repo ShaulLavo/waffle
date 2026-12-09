@@ -11,7 +11,8 @@
 //   sender class from reachable files, inspecting only the opcode parameter slot derived backwards
 //   from the named leaf encoder method;
 // - a message union (`type M = { type: "name" } | ...`): handlers are non-empty `case "name":`
-//   clauses of `switch (<param>.type)` inside the resolved entry dispatch method; senders are
+//   clauses (literal or a named constant of that literal type) of `switch (<param>.type)` inside
+//   the resolved entry dispatch method; senders are
 //   arguments whose resolved type flows into one of the resolved outbound method declarations
 //   typed as `M` in a reachable sender file;
 // - a guest import module documented in a Markdown index: handlers are the actual keys linked at
@@ -528,9 +529,12 @@ function declaredMessageMembers(
   return { members: messageVariantTypes(type, checker, decl), symbol };
 }
 
-function stringLiteralText(expr: ts.Expression): string | undefined {
+/** The text of a string literal, or of a named constant whose type is that single literal. */
+function stringLiteralText(expr: ts.Expression, checker: ts.TypeChecker): string | undefined {
   const node = unwrapExpr(expr);
-  return ts.isStringLiteralLike(node) ? node.text : undefined;
+  if (ts.isStringLiteralLike(node)) return node.text;
+  const type = checker.getTypeAtLocation(node);
+  return type.isStringLiteral() ? type.value : undefined;
 }
 
 function isVoidReturnExpr(expr: ts.Expression | undefined): boolean {
@@ -595,13 +599,14 @@ function collectSwitchMessageCases(
   file: ts.SourceFile,
   sw: ts.SwitchStatement,
   declared: ReadonlySet<string>,
+  checker: ts.TypeChecker,
   sites: Site[],
 ): void {
   const clauses = sw.caseBlock.clauses;
   for (let i = 0; i < clauses.length; i++) {
     const clause = clauses[i]!;
     if (!ts.isCaseClause(clause)) continue;
-    const text = stringLiteralText(clause.expression);
+    const text = stringLiteralText(clause.expression, checker);
     if (text && declared.has(text) && caseHasAction(clauses, i))
       sites.push({ name: text, at: locationOf(file, clause.expression) });
   }
@@ -624,7 +629,7 @@ function messageHandlers(
     if (!paramSymbol) continue;
     walkTs(decl.body, (node) => {
       if (ts.isSwitchStatement(node) && isParamTypeAccess(node.expression, paramSymbol, checker))
-        collectSwitchMessageCases(file, node, declared, sites);
+        collectSwitchMessageCases(file, node, declared, checker, sites);
     });
   }
   return { sites, missingHandlers: missing };

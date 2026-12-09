@@ -47,6 +47,7 @@ import {
   WORD_STATE,
   WORD_WAIT_SEQ,
 } from "../../vfs/transport/lane-layout.js";
+import { ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
 import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import {
   atomicsAdd,
@@ -303,17 +304,13 @@ export class LaneKernel {
   }
 
   /** Idempotently exit Phase 1 fork child mode by `childContextKey` and restore the parent context (I7). */
-  forkExitChild(
-    parentLaneId: number,
-    childContextKey: bigint,
-    mode: "exit" | "exec-commit",
-  ): Promise<void> {
+  forkExitChild(parentLaneId: number, childContextKey: bigint, mode: ForkExitMode): Promise<void> {
     return this.turn(async () => {
       const reply = await this.call(AuthorityOpcode.FORK_EXIT_CHILD, {
         flags: 0,
         arg0: BigInt(parentLaneId),
         arg1: childContextKey,
-        arg2: mode === "exec-commit" ? 1n : 0n,
+        arg2: mode === ForkExitMode.EXEC_COMMIT ? 1n : 0n,
         readReply: "none",
       });
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);

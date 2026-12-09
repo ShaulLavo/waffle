@@ -38,6 +38,7 @@ import {
   type StagedVirtualOfdMeta,
 } from "./staged-open.js";
 import { OpenAccess } from "../../core/open-access.js";
+import { ForkExitMode } from "./fork-exit-mode.js";
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
 
 const utf8Encoder = new TextEncoder();
@@ -832,7 +833,7 @@ export class KernelProcessTable {
    */
   exitForkChild(
     childContextKey: bigint,
-    mode: "exit" | "exec-commit",
+    mode: ForkExitMode,
     beforeRetire?: (parentContextKey: bigint) => void,
   ): Promise<void> {
     const record = this.forkChildren.get(childContextKey);
@@ -856,7 +857,7 @@ export class KernelProcessTable {
       this.onContextRetired?.(record.childPid);
       return this.retiringByKey.get(childContextKey) ?? Promise.resolve();
     }
-    if (mode === "exec-commit") {
+    if (mode === ForkExitMode.EXEC_COMMIT) {
       this.retired.add(child.pid);
       this.retiredContexts.add(child.pid);
       return this.startRelease(child, "retire", { releaseCloexecLocks: true });
@@ -1432,7 +1433,7 @@ export class KernelProcessTable {
     }
     const orphanForkChildren = this.listForkChildrenByParent(proc.contextKey);
     for (let i = 0; i < orphanForkChildren.length; i++) {
-      await this.exitForkChild(orphanForkChildren[i]!, "exit").catch(() => {});
+      await this.exitForkChild(orphanForkChildren[i]!, ForkExitMode.EXIT).catch(() => {});
     }
   }
 
