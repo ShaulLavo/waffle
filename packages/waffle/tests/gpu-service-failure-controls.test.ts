@@ -771,7 +771,8 @@ invalid.push(
   [
     "missing old audit during recovery",
     (x) => {
-      Reflect.deleteProperty(x.recovery.state, "audit");
+      const state: Record<string, unknown> = x.recovery.state;
+      delete state.audit;
     },
     "terminated service audit missing through recovery",
   ],

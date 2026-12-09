@@ -647,6 +647,7 @@ export class KernelSocketRouter {
         endpoints: [
           {
             endpointId: created.id,
+            datagram: created.datagram !== undefined,
             cloexec,
             nonBlock,
             rights: INITIAL_SOCKET_RIGHTS,
@@ -691,8 +692,20 @@ export class KernelSocketRouter {
         contextIncarnation: ctx.contextIncarnation,
         ownerToken: lane.ownerToken,
         endpoints: [
-          { endpointId: epA.id, cloexec, nonBlock, rights: INITIAL_SOCKET_RIGHTS },
-          { endpointId: epB.id, cloexec, nonBlock, rights: INITIAL_SOCKET_RIGHTS },
+          {
+            endpointId: epA.id,
+            datagram: epA.datagram !== undefined,
+            cloexec,
+            nonBlock,
+            rights: INITIAL_SOCKET_RIGHTS,
+          },
+          {
+            endpointId: epB.id,
+            datagram: epB.datagram !== undefined,
+            cloexec,
+            nonBlock,
+            rights: INITIAL_SOCKET_RIGHTS,
+          },
         ],
       });
       if (installed.length !== 2) {
@@ -1060,6 +1073,7 @@ export class KernelSocketRouter {
       const installed = await this.fs.commitSocketSlot({
         reservationId,
         endpointId: peer.id,
+        datagram: peer.datagram !== undefined,
         cloexec,
         nonBlock,
         rights,

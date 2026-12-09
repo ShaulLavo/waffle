@@ -730,7 +730,87 @@ test("GOT.func without a function provider and true Wasm start fail before any i
       },
     }),
   ).rejects.toThrow("true Wasm start");
+  await expect(
+    prepareLinkPlan({
+      ...input,
+      libraries: [{ ...input.libraries[0]!, source: side("absent", "GOT.func") }],
+    }),
+  ).rejects.toThrow("GOT.func.absent requires a core or same-side function export");
 });
+
+const sideMemory = imp("env", "memory", [2, 1, 1].concat(u32(128)));
+const sideTable = imp("env", "__indirect_function_table", [1, 0x70, 1, 0, 32]);
+const sideStack = imp("env", "__stack_pointer", [3, 0x7f, 1]);
+const sideLinking = section(0, text("dylink.0").concat([1, 4, 16, 4, 1, 0]));
+const layoutCases: readonly (readonly [string, number[][], boolean, string])[] = [
+  [
+    "renamed table import",
+    [sideLinking, section(2, vector([sideMemory, imp("env", "table", [1, 0x70, 1, 0, 32])]))],
+    true,
+    "side table must import env.__indirect_function_table",
+  ],
+  [
+    "renamed memory import",
+    [sideLinking, section(2, vector([imp("env", "mem", [2, 1, 1].concat(u32(128))), sideTable]))],
+    true,
+    "side memory must import env.memory",
+  ],
+  [
+    "second memory import",
+    [sideLinking, section(2, vector([sideMemory, sideMemory, sideTable]))],
+    true,
+    "multiple memories/tables are unsupported",
+  ],
+  [
+    "missing table import",
+    [sideLinking, section(2, vector([sideMemory, sideStack]))],
+    true,
+    "side requires one imported memory and table",
+  ],
+  ["missing import section", [sideLinking], true, "side requires imports"],
+  [
+    "missing stack pointer",
+    [sideLinking, section(2, vector([sideMemory, sideTable]))],
+    true,
+    "side must import the core stack pointer",
+  ],
+  [
+    "defined table",
+    [
+      sideLinking,
+      section(2, vector([sideMemory, sideTable, sideStack])),
+      section(4, [1, 0x70, 0, 1]),
+    ],
+    true,
+    "side cannot define tables or memory",
+  ],
+  ["duplicate known section", [section(1, [0]), section(1, [0])], false, "duplicate section 1"],
+  ["second dylink.0", [sideLinking, sideLinking], true, "unsupported custom section dylink.0"],
+  [
+    "linking custom section",
+    [section(0, text("linking"))],
+    false,
+    "unsupported custom section linking",
+  ],
+  ["exception tag section", [section(13, [0])], false, "exception tags are unsupported"],
+  ["side without dylink.0", [], true, "side requires dylink.0"],
+  [
+    "plain core importing memory",
+    [section(2, vector([sideMemory]))],
+    false,
+    "core must define its own memory and table",
+  ],
+  [
+    "tag import",
+    [section(2, vector([imp("env", "tag", [4, 0, 0])]))],
+    false,
+    "tags and unknown import kinds are unsupported",
+  ],
+];
+for (const [label, sections, isSide, message] of layoutCases)
+  test(`module layout rejects ${label}`, () => {
+    expect(() => inspectProfile(binary(...sections), "engine", isSide)).toThrow(message);
+  });
 
 for (const member of ["core", "engine"]) {
   test(`duplicate ${member} initializers reject during preparation`, async () => {

@@ -7,7 +7,6 @@ import {
   runtimeInterpreterLaunchers,
   type CommandOwner,
 } from "./browser/command-owner.js";
-import { InterruptProfile } from "./core/interrupt-profile.js";
 import { programFsOwners } from "./programs/fs-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
 import {
@@ -59,10 +58,6 @@ export {
   type RuntimeNetworkLookupResult,
 } from "./browser/net/address.js";
 
-type RuntimeNetworkOwner = Awaited<
-  ReturnType<(typeof import("./browser/net/runtime.js"))["createRuntimeNetwork"]>
->;
-
 import {
   FilesystemStartupStopError,
   SharedFilesystem,
@@ -103,17 +98,13 @@ import {
 } from "./browser/process-context.js";
 export type { RuntimeHostIdentity, RuntimeProcessIdentity } from "./browser/process-context.js";
 import { ProcessIdentityAllocator } from "./proc/identity.js";
-import type { HostCommand } from "./proc/command.js";
 import type {
-  RegisteredCommand,
   RegisteredExecutable,
   ExecutableRegistry,
-  Executable,
   ScriptExecutable,
   AdapterExecution,
 } from "./proc/registry.js";
-import type { ProcessSupervisor } from "./proc/supervisor.js";
-import { ProgramLoadKind, type ProcessContext, type ProcessHandle } from "./proc/types.js";
+import type { ProcessContext, ProcessHandle } from "./proc/types.js";
 import type {
   RuntimeStartupObserver,
   RuntimeStartupStage,
@@ -134,6 +125,27 @@ export type {
   PathStat,
 } from "./browser/shared-fs.js";
 import type { ProcessAdmissionEvent, ProcessAdmissionObserver } from "./proc/admission.js";
+import {
+  borrowFilesystem,
+  borrowHostService,
+  borrowProcessService,
+  type HostProcessService,
+  type ProcessService,
+  type RuntimeFilesystem,
+} from "./runtime/capabilities.js";
+export type {
+  HostProcessService,
+  ProcessService,
+  RuntimeFilesystem,
+  RuntimeSupervisor,
+} from "./runtime/capabilities.js";
+import { createNetworkSlot } from "./runtime/network.js";
+import {
+  compileLeasedWasm,
+  createProgramDefinitions,
+  type ProgramDefinition,
+} from "./runtime/program-definition.js";
+export type { ProgramDefinition, ProgramLoadState } from "./runtime/program-definition.js";
 export type { ProcessAdmissionEvent, ProcessAdmissionObserver };
 
 /** Adapter-only ownership of a synchronously accepted consumer before lazy process admission. */
@@ -145,107 +157,6 @@ export interface RuntimeConsumer {
   stop(): void | Promise<void>;
 }
 
-/** Filesystem authority is borrowed. Only the page runtime can close its service. */
-export type RuntimeFilesystem = Omit<
-  SharedFilesystem,
-  | "host"
-  | "rootIdentity"
-  | "dispose"
-  | "attachSocketScope"
-  | "socketKernelBridge"
-  | "onWatchWake"
-  | "onOwnerLost"
-  | "pidForLane"
-  | "connectObserved"
-  | "connectSibling"
-  | "stageSuccessor"
-  | "initProcessCwd"
-  | "setTtyTable"
-  | "stopped"
-  | "kernelStopFailure"
-  | "attachSpawned"
-  | "exitSpawned"
-  | "openSpawnLane"
-  | "fenceSpawnLane"
-  | "releaseSpawnLane"
-  | "releaseLanes"
-  | "reapProcess"
-  | "createPrivateIdentity"
-  | "exposeProcess"
-  | "abandon"
-  | "handOutLanes"
-  | "detachSibling"
-  | "beginShutdown"
-  | "beginRuntimeDispose"
-  | "cancelUnsentStartup"
-  | "retire"
-  | "boundedByKernelExit"
-  | "drainForDisposal"
-  | "stopWatches"
-  | "mounts"
-  | "createViewPort"
-  | "activeExecutableLeaseCount"
-  | "setHostWriteObserver"
-  | "inFlightHostWrite"
-  | "acquireExecutableLease"
-  | "readExecutableLease"
-  | "releaseExecutableLease"
-  | "probeExecutable"
-  | "statFileIdentity"
-  | "writeFileExclusiveReceipt"
-  | "matchFileContent"
-  | "replaceFileIfMatches"
-  | "removeFileIfMatches"
->;
-export type RuntimeSupervisor = Omit<
-  ProcessSupervisor,
-  | "dispose"
-  | "registerOwnedJobCleanup"
-  | "registerProcessQuiescence"
-  | "onJobRetirement"
-  | "jobRetired"
-  | "retireFencedProcesses"
-  | "rootConsumersRetired"
-  | "stageReplacement"
-  | "beginReplacement"
-  | "acknowledgeReplacement"
-  | "admitPresetRecord"
-  | "finalizePresetRecord"
-  | "completeDisposedNoWorkerRetirement"
-  | "hasPendingRetirement"
->;
-export type ProcessService = Omit<
-  BrowserProcessBroker,
-  | "dispose"
-  | "suspend"
-  | "ownerStopFailure"
-  | "quiesce"
-  | "ready"
-  | "retainRootGraphics"
-  | "operationDiagnostics"
-  | "prepareOperationDiagnostics"
-  | "adoptCommandRoot"
-  | "commandSpawn"
-  | "retireCommandRoot"
-  | "commandRootFailed"
-  | "exposeCommandRoots"
-  | "commandPipeHost"
-  | "checkCommandCleanup"
-  | "checkCommandJobCleanup"
-  | "stopCommandRoot"
-  | "stopCommandJob"
-  | "hostTtyOpen"
-  | "hostTtyWrite"
-  | "hostTtyRead"
-  | "hostTtyReadCancel"
-  | "hostTtyResize"
-  | "hostTtyClose"
-  | "processFault"
-  | "processFaultSettled"
-  | "unendedMemoryGroups"
-> & {
-  ready(): Promise<RuntimeSupervisor>;
-};
 export type RuntimeProcessContext = ProcessContext & {
   readonly identity: RuntimeProcessIdentity;
 };
@@ -253,59 +164,10 @@ export type GuestLauncher = (
   context: RuntimeProcessContext,
   service: ProcessService,
 ) => ProcessHandle | Promise<ProcessHandle>;
-/** A trusted owner promises this image runs only host work. Ordinary children are allowed.
- * Global host JavaScript remains trusted; this is not a sandbox for the registering owner. */
-export type HostProcessService = Omit<ProcessService, "takeWorker">;
 export type HostLauncher = (
   context: RuntimeProcessContext,
   service: HostProcessService,
 ) => ProcessHandle | Promise<ProcessHandle>;
-export type ProgramLoadState =
-  | {
-      readonly kind:
-        | typeof ProgramLoadKind.REGISTERED
-        | typeof ProgramLoadKind.PREPARING
-        | typeof ProgramLoadKind.LOADED;
-    }
-  | { readonly kind: typeof ProgramLoadKind.ERROR; readonly error: unknown };
-export type ProgramDefinition = {
-  readonly onLoad?: (state: ProgramLoadState) => void;
-} & (
-  | {
-      readonly adapter: string;
-      readonly command?: never;
-      readonly source: Uint8Array | (() => Uint8Array | Promise<Uint8Array>);
-      readonly module?: never;
-      readonly cooperative?: never;
-      readonly script?: never;
-    }
-  | {
-      readonly adapter: string;
-      readonly command?: never;
-      readonly module:
-        | WebAssembly.Module
-        | (() => WebAssembly.Module | Promise<WebAssembly.Module>);
-      readonly cooperative: true;
-      readonly source?: never;
-      readonly script?: never;
-    }
-  | {
-      readonly adapter: string;
-      readonly command?: never;
-      readonly script: { readonly interpreter: string; readonly prepare: () => Promise<void> };
-      readonly source?: never;
-      readonly module?: never;
-      readonly cooperative?: never;
-    }
-  | {
-      readonly command: RegisteredCommand;
-      readonly adapter?: never;
-      readonly source?: never;
-      readonly module?: never;
-      readonly cooperative?: never;
-      readonly script?: never;
-    }
-);
 /**
  * Spec §12 `mounts`, `filesystemBudget` and `workspaceOwnership` configure the filesystem
  * directly and take precedence over the same `filesystem` options.
@@ -394,195 +256,6 @@ export interface Runtime {
 
 const ownerKey = Symbol.for("waffle.runtime.owner");
 const owners = globalThis as typeof globalThis & { [ownerKey]?: object };
-const CapabilityKind = {
-  method: "method",
-  async: "async",
-  readonly: "readonly",
-  callback: "callback",
-} as const;
-type CapabilityKind = (typeof CapabilityKind)[keyof typeof CapabilityKind];
-// Positive, exhaustive projections: a new public owner member requires an explicit capability
-// decision here. TypeScript-private owner fields and future implementation details never leak.
-const filesystemCapabilities = {
-  directoryHandle: CapabilityKind.async,
-  createIdentity: CapabilityKind.method,
-  fork: CapabilityKind.method,
-  connect: CapabilityKind.method,
-  revoke: CapabilityKind.method,
-  reap: CapabilityKind.method,
-  quiesce: CapabilityKind.async,
-  drain: CapabilityKind.async,
-  flush: CapabilityKind.async,
-  resolvePath: CapabilityKind.async,
-  stat: CapabilityKind.async,
-  watch: CapabilityKind.method,
-  lookup: CapabilityKind.async,
-  readFile: CapabilityKind.async,
-  readText: CapabilityKind.async,
-  ready: CapabilityKind.async,
-  listFiles: CapabilityKind.async,
-  mkdirp: CapabilityKind.async,
-  writeFile: CapabilityKind.async,
-  writeFileDurable: CapabilityKind.async,
-  chmod: CapabilityKind.async,
-  remove: CapabilityKind.async,
-  move: CapabilityKind.async,
-  root: CapabilityKind.async,
-  sync: CapabilityKind.async,
-  reconcile: CapabilityKind.async,
-  state: CapabilityKind.readonly,
-  machineId: CapabilityKind.readonly,
-  vfs: CapabilityKind.readonly,
-  ownershipLost: CapabilityKind.readonly,
-  onOwnershipLost: CapabilityKind.callback,
-  onStateChange: CapabilityKind.callback,
-} satisfies Record<keyof RuntimeFilesystem, CapabilityKind>;
-const processCapabilities = {
-  ready: CapabilityKind.async,
-  registerController: CapabilityKind.method,
-  reserveRoot: CapabilityKind.method,
-  retainRoot: CapabilityKind.method,
-  adoptRoot: CapabilityKind.async,
-  adoptRuntimeRoot: CapabilityKind.async,
-  processOwner: CapabilityKind.method,
-  admitted: CapabilityKind.async,
-  revokeRuntimeProcess: CapabilityKind.method,
-  runtimeMessage: CapabilityKind.async,
-  rejectRuntimeMessage: CapabilityKind.method,
-  transportFor: CapabilityKind.method,
-  releaseLegacyJob: CapabilityKind.method,
-  launchWorker: CapabilityKind.method,
-  networkPathScope: CapabilityKind.method,
-  outputDrained: CapabilityKind.method,
-  workerMemory: CapabilityKind.method,
-  startStates: CapabilityKind.method,
-  memoryGroupOf: CapabilityKind.method,
-  memoryGroups: CapabilityKind.method,
-  admitRootMemoryGroup: CapabilityKind.method,
-  takeWorker: CapabilityKind.method,
-  rootControlGrant: CapabilityKind.method,
-  rootControlAllocated: CapabilityKind.method,
-  rootStopped: CapabilityKind.method,
-  rootObservation: CapabilityKind.method,
-  captureRootStop: CapabilityKind.method,
-  isIdleWorker: CapabilityKind.method,
-  kill: CapabilityKind.async,
-  killJob: CapabilityKind.async,
-  rootExit: CapabilityKind.async,
-} satisfies Record<keyof ProcessService, CapabilityKind>;
-const { takeWorker: workerCapability, ...hostProcessCapabilities } = processCapabilities;
-void workerCapability;
-const supervisorCapabilities = {
-  table: CapabilityKind.readonly,
-  get: CapabilityKind.method,
-  job: CapabilityKind.method,
-  jobOf: CapabilityKind.method,
-  cwd: CapabilityKind.method,
-  canSignal: CapabilityKind.method,
-  canProbe: CapabilityKind.method,
-  canSignalJob: CapabilityKind.method,
-  canProbeJob: CapabilityKind.method,
-  canSignalProcess: CapabilityKind.method,
-  canWaitJob: CapabilityKind.method,
-  execAccess: CapabilityKind.async,
-  execAccessSync: CapabilityKind.method,
-  registerJobReadiness: CapabilityKind.method,
-  jobCleanupReady: CapabilityKind.method,
-  registerJobReapClaim: CapabilityKind.method,
-  registerChildAccess: CapabilityKind.method,
-  onJobReap: CapabilityKind.method,
-  jobEmpty: CapabilityKind.method,
-  registerJobWake: CapabilityKind.method,
-  registerJobCleanupWake: CapabilityKind.method,
-  createRoot: CapabilityKind.method,
-  reserveSpawn: CapabilityKind.method,
-  reserveAdmittedSpawn: CapabilityKind.method,
-  spawn: CapabilityKind.method,
-  start: CapabilityKind.async,
-  started: CapabilityKind.method,
-  startStatus: CapabilityKind.method,
-  spawnDiagnostic: CapabilityKind.method,
-  registerChildStartWake: CapabilityKind.method,
-  failStart: CapabilityKind.method,
-  exit: CapabilityKind.method,
-  kill: CapabilityKind.method,
-  observeSignal: CapabilityKind.method,
-  defaultSignal: CapabilityKind.method,
-  killJob: CapabilityKind.method,
-  wait: CapabilityKind.method,
-  waitid: CapabilityKind.method,
-  releaseStartStatus: CapabilityKind.method,
-  registerWaitWake: CapabilityKind.method,
-  childExited: CapabilityKind.method,
-  childStopped: CapabilityKind.method,
-  childContinued: CapabilityKind.method,
-  waitJob: CapabilityKind.method,
-  reapJob: CapabilityKind.method,
-  reconcileCollectedJob: CapabilityKind.method,
-  waitForExit: CapabilityKind.async,
-  reap: CapabilityKind.method,
-  onChildExit: CapabilityKind.method,
-  onProcessQuiescent: CapabilityKind.method,
-  registerRevocation: CapabilityKind.method,
-  registerCurrentImageRevocation: CapabilityKind.method,
-} satisfies Record<keyof RuntimeSupervisor, CapabilityKind>;
-
-/** Fresh capabilities, never an owner-backed Proxy. Even descriptors and prototype inspection
- * expose only wrappers/getters; the owner is reachable solely through their private closures.
- */
-function borrow<T extends object>(
-  owner: T,
-  capabilities: Record<keyof T, CapabilityKind>,
-  assertLive: () => void,
-  overrides = new Map<PropertyKey, unknown>(),
-): T {
-  const projection = Object.create(null) as T;
-  for (const [key, kind] of Object.entries(capabilities)) {
-    if (kind === CapabilityKind.readonly) {
-      Object.defineProperty(projection, key, {
-        enumerable: true,
-        get: () => Reflect.get(owner, key, owner),
-      });
-      continue;
-    }
-    if (kind === CapabilityKind.callback) {
-      let callback: unknown = Reflect.get(owner, key, owner);
-      // Owner-side method invocation must not give a consumer callback the private owner as `this`.
-      const bridge = (value: unknown) =>
-        typeof value === "function"
-          ? (...args: unknown[]) => Reflect.apply(value, projection, args)
-          : value;
-      Reflect.set(owner, key, bridge(callback), owner);
-      Object.defineProperty(projection, key, {
-        enumerable: true,
-        get: () => callback,
-        set: (value: unknown) => {
-          assertLive();
-          Reflect.set(owner, key, bridge(value), owner);
-          callback = value;
-        },
-      });
-      continue;
-    }
-    const invoke = (args: unknown[]) => {
-      assertLive();
-      const method: unknown = overrides.has(key)
-        ? overrides.get(key)
-        : Reflect.get(owner, key, owner);
-      if (typeof method !== "function") throw new TypeError(`Missing runtime capability: ${key}`);
-      return Reflect.apply(method, owner, args);
-    };
-    Object.defineProperty(projection, key, {
-      enumerable: true,
-      value:
-        kind === CapabilityKind.async
-          ? async (...args: unknown[]) => invoke(args)
-          : (...args: unknown[]) => invoke(args),
-    });
-  }
-  return Object.freeze(projection);
-}
-
 type PhysicalStop = () => void | Promise<void>;
 
 function joinStop({
@@ -626,14 +299,6 @@ function launcherThreads(
   if (trusted) return "refuse";
   if (interpreterLaunchers.has(launch)) return "interpreter";
   return undefined;
-}
-
-function sourceTime(): number | undefined {
-  try {
-    return performance.now();
-  } catch {
-    return undefined;
-  }
 }
 
 export function createRuntime(options: RuntimeOptions = {}): Runtime {
@@ -768,50 +433,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             );
           },
           probe: (path, cwdContext) => filesystem.probeExecutable(path, cwdContext),
-          compileRawWasm: async (lease) => {
-            assertLive();
-            lease.retain();
-            let readHeld = true;
-            let readStarted = false;
-            const releaseReadHold = () => {
-              if (!readHeld) return;
-              readHeld = false;
-              lease.release();
-            };
-            try {
-              const [
-                { compileInterruptibleRevision, MAX_ACTIVE_REWRITE_BYTES },
-                { inspectThreadSource, declareThreadModule },
-              ] = await Promise.all([
-                import("./interrupt/loader-internal.js"),
-                import("./memory/declarations.js"),
-              ]);
-              let threadDecl: ReturnType<typeof inspectThreadSource> | undefined;
-              const revisionKey = `${lease.fileIdentity}\0${lease.contentVersion}`;
-              const compiled = await compileInterruptibleRevision(
-                revisionKey,
-                lease.size,
-                async () => {
-                  readStarted = true;
-                  try {
-                    assertLive();
-                    return await lease.readAll(MAX_ACTIVE_REWRITE_BYTES);
-                  } finally {
-                    releaseReadHold();
-                  }
-                },
-                (bytes) => {
-                  threadDecl = inspectThreadSource(bytes);
-                  return threadDecl ? InterruptProfile.Supervised : InterruptProfile.Ordinary;
-                },
-              );
-              if (threadDecl) declareThreadModule(compiled, threadDecl);
-              assertLive();
-              return compiled;
-            } finally {
-              if (!readStarted) releaseReadHold();
-            }
-          },
+          compileRawWasm: (lease) => compileLeasedWasm(lease, assertLive),
         });
         return registry;
       },
@@ -830,9 +452,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let displayOwner: RuntimeDisplayOwner | undefined;
   let ownedDisplay: Promise<RuntimeDisplayOwner | undefined> | undefined;
   let displayActivation: Promise<RuntimeDisplay> | undefined;
-  let ownedNetwork: Promise<RuntimeNetworkOwner | undefined> | undefined;
-  let networkOwner: RuntimeNetworkOwner | undefined;
-  let networkActivation: Promise<RuntimeNetwork> | undefined;
   let disposal: Promise<void> | undefined;
   let disposalPreparation: Promise<() => Promise<void>> | undefined;
   let terminationFence: Promise<void> | undefined;
@@ -864,161 +483,17 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     if (disposed) return Promise.reject(new Error("Runtime is disposed"));
     return operation();
   };
-  // One loader per source function, so a program registered at several paths compiles once.
-  const sourceModules = new WeakMap<object, Executable["module"]>();
-  const sourceModule = (
-    source: Uint8Array | (() => Uint8Array | Promise<Uint8Array>),
-    onLoad: ProgramDefinition["onLoad"],
-  ) => {
-    const shared = typeof source === "function" ? sourceModules.get(source) : undefined;
-    if (shared) return shared;
-    let sourceOrModule:
-      | Uint8Array<ArrayBuffer>
-      | (() => Uint8Array | Promise<Uint8Array>)
-      | WebAssembly.Module = source instanceof Uint8Array ? new Uint8Array(source) : source;
-    const module = async () => {
-      assertLive();
-      const ownedSource = sourceOrModule;
-      if (ownedSource instanceof WebAssembly.Module) return ownedSource;
-      onLoad?.({ kind: ProgramLoadKind.PREPARING });
-      try {
-        assertLive();
-        // Load compiler helpers before invoking the source loader so function-loader output
-        // reserves active budget and takes its private snapshot with no intervening await.
-        const [
-          { compileInterruptibleOwned, programStage },
-          { inspectThreadSource, declareThreadModule },
-        ] = await Promise.all([
-          import("./interrupt/loader-internal.js"),
-          import("./memory/declarations.js"),
-        ]);
-        assertLive();
-        const sourceStart = sourceTime();
-        const bytes = typeof ownedSource === "function" ? await ownedSource() : ownedSource;
-        const sourceEnd = sourceTime();
-        if (!(bytes instanceof Uint8Array))
-          throw new TypeError("Program source loader must return Wasm bytes");
-        if (sourceStart !== undefined && sourceEnd !== undefined)
-          programStage("source", sourceStart, { bytes: bytes.byteLength }, sourceEnd);
-        let threaded: ReturnType<typeof inspectThreadSource> | undefined;
-        const compiled = await compileInterruptibleOwned(
-          bytes,
-          (snapshot) => {
-            threaded = inspectThreadSource(snapshot);
-            return threaded ? InterruptProfile.Supervised : InterruptProfile.Ordinary;
-          },
-          { alreadyOwned: typeof ownedSource !== "function" },
-        );
-        if (threaded) declareThreadModule(compiled, threaded);
-        assertLive();
-        onLoad?.({ kind: "loaded" });
-        sourceOrModule = compiled;
-        return compiled;
-      } catch (error) {
-        onLoad?.({ kind: "error", error });
-        throw error;
-      }
-    };
-    if (typeof source === "function") sourceModules.set(source, module);
-    return module;
-  };
-  const buildProgramDefinition = (
-    name: string,
-    program: ProgramDefinition,
-  ): RegisteredExecutable | ScriptExecutable => {
-    assertLive();
-    if (!name || !program || (!program.command && !program.adapter))
-      throw new TypeError("Program and adapter names are required");
-    if (
-      !name.startsWith("/") ||
-      name === "/" ||
-      name
-        .slice(1)
-        .split("/")
-        .some((part) => !part || part === "." || part === "..")
-    ) {
-      throw new TypeError(
-        "Program name must be an absolute canonical file path, for example /bin/bun; create its file with runtime.filesystem.writeFile before spawning",
-      );
-    }
-    if (bindings.hasPath(name)) throw new Error(`Program already registered: ${name}`);
-    if (program.adapter && !adapters.has(program.adapter))
-      throw new Error(`Unknown adapter: ${program.adapter}`);
-    const execution = program.adapter ? adapters.get(program.adapter) : undefined;
-    const source = program.source;
-    const module = program.module;
-    if (source !== undefined && module !== undefined)
-      throw new TypeError("A program must choose either source bytes or a cooperative module");
-    if (program.command) {
-      const command = checkedCommand(program);
-      return Object.freeze({
-        command: Object.freeze({
-          ...command,
-          ...(command.marker ? { marker: new Uint8Array(command.marker) } : {}),
-          load: commandLoader(command.load, program.onLoad),
-        }),
-      });
-    }
-    if (program.script) {
-      if (source !== undefined || module !== undefined || program.cooperative !== undefined)
-        throw new TypeError("A script must declare only its interpreter and preparation");
-      if (
-        !program.script.interpreter.startsWith("/") ||
-        typeof program.script.prepare !== "function"
-      )
-        throw new TypeError(
-          "Scripts require an absolute interpreter path and preparation function",
-        );
-      return Object.freeze({
-        adapter: program.adapter,
-        execution,
-        script: {
-          interpreter: program.script.interpreter,
-          prepare: sharedPreparation(program.script.prepare, program.onLoad, assertLive),
-        },
-        onLoad: program.onLoad,
-      });
-    }
-    if (source !== undefined) {
-      if (program.cooperative !== undefined)
-        throw new TypeError("Source bytes use interrupt admission, not cooperative module trust");
-      if (!(source instanceof Uint8Array) && typeof source !== "function")
-        throw new TypeError("Program source must provide Wasm bytes");
-      return Object.freeze({
-        adapter: program.adapter,
-        execution,
-        interruptible: true,
-        module: sourceModule(source, program.onLoad),
-      });
-    }
-    // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- Validates untyped runtime input: only the literal `true` passes, not any truthy value.
-    if (program.cooperative !== true)
-      throw new TypeError("Compiled modules require cooperative: true");
-    if (!(module instanceof WebAssembly.Module) && typeof module !== "function")
-      throw new TypeError("Program module must provide a compiled WebAssembly.Module");
-    return Object.freeze({ adapter: program.adapter, execution, interruptible: false, module });
-  };
-  const commandLoads = new WeakMap<RegisteredCommand["load"], RegisteredCommand["load"]>();
-  const commandLoader = (load: RegisteredCommand["load"], onLoad: ProgramDefinition["onLoad"]) => {
-    const existing = commandLoads.get(load);
-    if (existing) return existing;
-    const shared = async (): Promise<HostCommand> => {
-      assertLive();
-      onLoad?.({ kind: ProgramLoadKind.PREPARING });
-      try {
-        const run = await load();
-        if (typeof run !== "function") throw new TypeError("Command loader must return a function");
-        assertLive();
-        onLoad?.({ kind: "loaded" });
-        return run;
-      } catch (error) {
-        onLoad?.({ kind: "error", error });
-        throw error;
-      }
-    };
-    commandLoads.set(load, shared);
-    return shared;
-  };
+  const networkSlot = createNetworkSlot({
+    filesystem,
+    reservations,
+    isDisposed: () => disposed,
+    assertLive,
+  });
+  const buildProgramDefinition = createProgramDefinitions({
+    assertLive,
+    adapters,
+    hasPath: (path) => bindings.hasPath(path),
+  });
   const ownLaunch = (
     launch: () => ProcessHandle | Promise<ProcessHandle>,
   ): Promise<ProcessHandle> => {
@@ -1052,9 +527,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     );
     return pending;
   };
-  const borrowedFilesystem = constructing(() =>
-    borrow<RuntimeFilesystem>(filesystem, filesystemCapabilities, assertLive),
-  );
+  const borrowedFilesystem = constructing(() => borrowFilesystem(filesystem, assertLive));
   const registerAdapter = (
     name: string,
     kind: AdapterExecution["kind"],
@@ -1166,9 +639,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         activateSocketRouter: async () => {
           if (disposed) return undefined;
           await runtime.network();
-          return networkOwner?.ensureSocketRouter();
+          return networkSlot.current?.ensureSocketRouter();
         },
-        currentSocketRouter: () => networkOwner?.currentSocketRouter(),
+        currentSocketRouter: () => networkSlot.current?.currentSocketRouter(),
         launchCommand: (context, capabilities) =>
           ownLaunch(async () => {
             const { runCommand } = await import("./proc/command-runner.js");
@@ -1202,26 +675,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     const pendingActivation = pendingHost.then(
       (owner) => {
         assertLive();
-        const supervisors = new WeakMap<ProcessSupervisor, RuntimeSupervisor>();
-        const ready = async () => {
-          assertLive();
-          const supervisor = await owner.ready();
-          assertLive();
-          let borrowed = supervisors.get(supervisor);
-          if (!borrowed) {
-            borrowed = borrow<RuntimeSupervisor>(supervisor, supervisorCapabilities, assertLive);
-            supervisors.set(supervisor, borrowed);
-          }
-          return borrowed;
-        };
         // Every caller but the runtime's own Preview 1 launcher holds a handed-out service, and the
         // hand-out latch already keeps every lane its transports and launches carry charged.
-        service = borrow<ProcessService>(
-          owner,
-          processCapabilities,
-          assertLive,
-          new Map<PropertyKey, unknown>([["ready", ready]]),
-        );
+        service = borrowProcessService(owner, assertLive);
         commandOwner = {
           broker: owner,
           identity: () => filesystem.createPrivateIdentity(),
@@ -1344,7 +800,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       handOutProcesses();
       if (typeof launch !== "function") throw new TypeError("Host launcher is required");
       return registerAdapter(name, "host", (context) => {
-        hostService ??= borrow<HostProcessService>(service!, hostProcessCapabilities, assertLive);
+        hostService ??= borrowHostService(service!, assertLive);
         return launch(context, hostService);
       });
     },
@@ -1394,64 +850,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return displayActivation;
     },
     network() {
-      if (disposed) return Promise.reject(new Error("Runtime is disposed"));
-      if (networkActivation) return networkActivation;
-      const canceled = new Error("Runtime is disposed");
-      const checkNetworkOwner = () => {
-        if (disposed) throw canceled;
-      };
-      const socketBridge = filesystem.socketKernelBridge();
-      const pending = import("./browser/net/runtime.js")
-        .then(({ createRuntimeNetwork }) =>
-          disposed
-            ? undefined
-            : createRuntimeNetwork(
-                checkNetworkOwner,
-                (guest, directory) => filesystem.attachSocketScope(guest, directory),
-                {
-                  fs: socketBridge,
-                  allocatePinTable: (length) =>
-                    reservations.buffer("control", {
-                      kind: "fixed-buffer",
-                      length: bytes(length),
-                    }),
-                  releasePinTable: (buffer) => reservations.release("control", buffer),
-                },
-              ),
-        )
-        .then((owner) => {
-          if (!owner) return undefined;
-          if (disposed) {
-            void owner.dispose().catch(() => {});
-            return undefined;
-          }
-          const unsubClosed = socketBridge.onSocketLastFdClosed((endpointId) => {
-            if (!disposed) owner.sockets.onLastFdClosed(endpointId);
-          });
-          const unsubRef = socketBridge.onSocketLastRefDrop((endpointId) => {
-            if (!disposed) owner.sockets.onLastRef(endpointId);
-          });
-          return {
-            ...owner,
-            async dispose(): Promise<void> {
-              unsubClosed();
-              unsubRef();
-              await owner.dispose();
-            },
-          };
-        })
-        .catch((error: unknown) => {
-          if (error !== canceled) throw error;
-          return undefined;
-        });
-      ownedNetwork = pending;
-      networkActivation = pending.then((owner) => {
-        assertLive();
-        if (!owner) throw new Error("Runtime is disposed");
-        networkOwner = owner;
-        return owner.network;
-      });
-      return networkActivation;
+      return networkSlot.activate();
     },
     processes() {
       // The service, and every record it reaches, leaves the runtime here.
@@ -1467,7 +866,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       filesystem.cancelUnsentStartup();
       // Every wait on the kernel from here on, requests already in flight included, is timed.
       filesystem.beginShutdown();
-      networkOwner?.fenceListeners();
+      networkSlot.current?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();
       void programRemoval.catch(() => {});
@@ -1544,11 +943,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         if (displayOwner?.retained() && failures.length === beforeDisplay)
           failures.push(new Error("Display retirement is retained"));
         if (failures.length !== beforeDisplay) throwFailures();
-        let network: RuntimeNetworkOwner | undefined;
-        if (ownedNetwork) await attempt(async () => (network = await ownedNetwork));
-        if (network) await attempt(() => network?.dispose());
         // Unsettled socket cleanup needs the filesystem: retain it like a failed physical stop.
-        const networkFailed = network?.retained() ?? false;
+        const networkFailed = await networkSlot.retire(attempt);
         let finalized = false;
         return async () => {
           const stopErrors: unknown[] = [];
@@ -1701,40 +1097,4 @@ async function disposeFailedBroker(created: BrowserProcessBroker, error: unknown
   } catch (cleanupError) {
     throw new AggregateError([error, cleanupError], "Process activation cleanup failed");
   }
-}
-
-function sharedPreparation(
-  prepare: () => Promise<void>,
-  onLoad: ProgramDefinition["onLoad"],
-  assertLive: () => void,
-): () => Promise<void> {
-  let pending: Promise<void> | undefined;
-  return () => {
-    if (pending) return pending;
-    assertLive();
-    onLoad?.({ kind: ProgramLoadKind.PREPARING });
-    const attempt = Promise.resolve().then(prepare).then(assertLive);
-    pending = attempt;
-    void attempt.catch((error: unknown) => {
-      if (pending === attempt) pending = undefined;
-      onLoad?.({ kind: "error", error });
-    });
-    return attempt;
-  };
-}
-
-function checkedCommand(program: ProgramDefinition): RegisteredCommand {
-  if (
-    program.adapter !== undefined ||
-    program.source !== undefined ||
-    program.module !== undefined ||
-    program.script !== undefined ||
-    program.cooperative !== undefined
-  )
-    throw new TypeError("A command must declare only its command definition");
-  if (program.command?.signals !== undefined && program.command.signals !== "delegated")
-    throw new TypeError("Unknown command signal policy");
-  if (!program.command || typeof program.command.load !== "function")
-    throw new TypeError("Command loader is required");
-  return program.command;
 }

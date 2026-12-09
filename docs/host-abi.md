@@ -1717,7 +1717,8 @@ the lowest free number. Socket targets 0, 1 and 2 replace default stdio. `inheri
 
 A socket is a `Stream` with `kind: "socket"`. `fd_kind` returns 5. Both `fd_fdstat_get` and
 `fd_filestat_get` report `SOCKET_STREAM`, filetype 6, or `SOCKET_DGRAM`, filetype 5, for a
-`runtime_net` datagram socket. An inherited descriptor asks the socket owner for its type once. Its rights allow read, write, setting fd
+`runtime_net` datagram socket, in every thread of the process. The kernel publishes the socket type in the
+descriptor's slot, so an inherited descriptor reads it without a request. Its rights allow read, write, setting fd
 flags, filestat, polling and shutdown. Listeners additionally carry `SOCK_ACCEPT`, right bit 29.
 Accepted descriptors receive the listener's current rights without `SOCK_ACCEPT`, with zero inheriting
 rights. Duplicate fds share flags, the handle and its final-close

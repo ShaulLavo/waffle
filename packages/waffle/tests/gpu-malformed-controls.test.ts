@@ -252,7 +252,8 @@ test("frame counters must match the peer observation without hiding a retained v
       value.phases[i]!.before.frameTexturesLive++;
     }, cohort);
     rejects((value) => {
-      Reflect.deleteProperty(value.phases[i]!.service.owners[0]!, "frame");
+      const owner: Record<string, unknown> = value.phases[i]!.service.owners[0]!;
+      delete owner.frame;
     }, /missing peer frame observation/);
   }
 });

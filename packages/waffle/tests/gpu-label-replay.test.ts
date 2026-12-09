@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { gpuObjectKinds } from "../browser/gpu/generated/tables.ts";
 import { objectKind } from "../browser/gpu/handles.ts";
 import { GPU_TERMINAL } from "../browser/gpu/protocol.ts";
@@ -14,6 +14,8 @@ import {
   words,
 } from "./fixtures/gpu/core-fixture.ts";
 import expected from "./fixtures/gpu/label-expected.json";
+
+afterEach(() => mock.restore());
 
 type Connection = ReturnType<typeof rig>["connection"];
 function bind(connection: Connection, kind: string, value: object, id = 7) {
@@ -66,19 +68,34 @@ function labelObject(kind: string, label: string) {
   return { label };
 }
 
+interface LabelAssignment {
+  receiver: object;
+  value: unknown;
+}
+/** Members each kind needs besides its label: devices are destroyed, passes are ended. */
+const observedMembers: Partial<Record<string, object>> = {
+  device: { destroy() {} },
+  render_pass_encoder: { end() {} },
+};
+/** A native object whose label setter records every assignment and its receiver in order. */
+function observedLabelObject(kind: string, seen: LabelAssignment[]): object {
+  const native = {
+    set label(value: unknown) {
+      seen.push({ receiver: this, value });
+    },
+  };
+  return Object.assign(native, observedMembers[kind]);
+}
+
 for (const vector of expected.vectors) {
   test(`ordered label assignment preserves identity: ${vector.command}`, () => {
     const target = new RecordingTarget();
     const { connection, replies, credit } = rig(target, 4096);
     const kind = vector.command.split(".")[0]!;
-    const seen: { receiver: object; value: unknown }[] = [];
-    const native = kind === "render_pass_encoder" ? target.pass : labelObject(kind, "");
-    Object.defineProperty(native, "label", {
-      configurable: true,
-      set(this: object, value: unknown) {
-        seen.push({ receiver: this, value });
-      },
-    });
+    const seen: LabelAssignment[] = [];
+    const native = observedLabelObject(kind, seen);
+    if (kind === "render_pass_encoder")
+      spyOn(target.encoder, "beginRenderPass").mockImplementation(() => native);
     try {
       if (kind === "render_pass_encoder") bind(connection, "command_encoder", target.encoder, 6);
       else bind(connection, kind, native);

@@ -512,7 +512,8 @@ function rejectFirstTerminalStart(kind: string) {
   rejects((value) => {
     for (const service of auditServices(value)) {
       service.fairness.queue.push({ connection: 3, start: 115, settlement: { kind, at: 116 } });
-      Reflect.set(service.fairness.native, "3:submit", { count: 1, totalMs: 0, maxMs: 0 });
+      const native: Record<string, unknown> = service.fairness.native;
+      native["3:submit"] = { count: 1, totalMs: 0, maxMs: 0 };
     }
   }, "native work started after owner retirement");
 }
@@ -536,8 +537,10 @@ test("the positive audit cannot hide new work from the already retired control",
       [value.phases[1]!.before, value.phases[1]!.service],
       auditServices(value),
     );
-    for (const service of services)
-      Reflect.set(service.fairness.native, "1:draw", { count: 1, totalMs: 0, maxMs: 0 });
+    for (const service of services) {
+      const native: Record<string, unknown> = service.fairness.native;
+      native["1:draw"] = { count: 1, totalMs: 0, maxMs: 0 };
+    }
   }, "late retired replay or native work");
 });
 
@@ -586,12 +589,19 @@ test("physical runtime kill does not require the held import to execute another 
   expect(validateDisposalResult(value).hardwareQualified).toBe(false);
 });
 
+/** A held import event either returns a result or throws with the runtime's unwind. */
+interface HeldImportEvent {
+  phase: string;
+  result?: number;
+  unwind?: { kind: string; code: number };
+}
+
 function killedImport(kind: string, code: number) {
   const value = fixture();
-  const event = value.disposal.exits[2]!.events.at(-1)!;
+  const event: HeldImportEvent = value.disposal.exits[2]!.events.at(-1)!;
   event.phase = "throw";
-  Reflect.deleteProperty(event, "result");
-  Reflect.set(event, "unwind", { kind, code });
+  delete event.result;
+  event.unwind = { kind, code };
   return value;
 }
 

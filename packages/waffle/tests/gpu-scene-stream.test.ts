@@ -38,6 +38,7 @@ for (const vector of expected.structs) {
 
 test("upload layouts replace only their pinned C pointer/size pair", async () => {
   const { compileSchema } = await import("../tooling/gpu-stream.ts");
+  const { record } = await import("../tooling/gpu-stream-model.ts");
   const selection = (await import("../browser/gpu/stream.json")).default;
   const yaml: unknown = Bun.YAML.parse(
     await Bun.file(new URL("../browser/gpu/upstream/webgpu.yml", import.meta.url)).text(),
@@ -51,12 +52,12 @@ test("upload layouts replace only their pinned C pointer/size pair", async () =>
   const badSpan = structuredClone(selection);
   const upload = badSpan.calls.find((entry) => entry.name === "queue.write_buffer");
   if (!upload) throw new Error("Missing upload selection");
-  Reflect.set(upload.lowering, "span", { pointer: "data", size: "data_size" });
+  record(upload.lowering).span = { pointer: "data", size: "data_size" };
   expect(() => compileSchema(yaml, badSpan)).toThrow("lowering");
   const badDescriptor = structuredClone(selection);
   const create = badDescriptor.calls.find((entry) => entry.name === "device.create_buffer");
   if (!create) throw new Error("Missing creation selection");
-  Reflect.set(create.lowering, "descriptor", "texture_descriptor");
+  record(create.lowering).descriptor = "texture_descriptor";
   expect(() => compileSchema(yaml, badDescriptor)).toThrow("pinned C argument");
 });
 

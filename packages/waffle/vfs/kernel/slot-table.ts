@@ -66,6 +66,8 @@ export { SlotKind, type SlotKindValue } from "../../core/slot-kind.js";
 export const SLOT_FLAG_CLOEXEC = 1 << 4;
 export const SLOT_FLAG_NONBLOCK = 1 << 5;
 export const SLOT_FLAG_APPEND = 1 << 6;
+/** A socket slot whose endpoint is a datagram socket (`SOCK_DGRAM`). */
+const SLOT_FLAG_DATAGRAM = 1 << 7;
 
 export const STATUS_FLAG_APPEND = 0x400;
 export const STATUS_FLAG_NONBLOCK = 0x800;
@@ -109,6 +111,8 @@ export interface SharedSlotEntry {
   readonly cloexec: boolean;
   readonly nonBlock: boolean;
   readonly append: boolean;
+  /** The slot's socket endpoint is a datagram socket; false for every other kind. */
+  readonly datagram: boolean;
   readonly access: number;
   readonly endpointId: number;
   /** Non-zero monotonic grant incarnation for this descriptor slot. */
@@ -151,6 +155,7 @@ function packSlotFlags(entry: SharedSlotEntry): number {
   if (entry.cloexec) flags |= SLOT_FLAG_CLOEXEC;
   if (entry.nonBlock) flags |= SLOT_FLAG_NONBLOCK;
   if (entry.append) flags |= SLOT_FLAG_APPEND;
+  if (entry.datagram) flags |= SLOT_FLAG_DATAGRAM;
   flags |= entry.access & SLOT_ACCESS_MASK;
   return flags;
 }
@@ -170,6 +175,7 @@ function unpackSlotSnapshot(
     cloexec: (flags & SLOT_FLAG_CLOEXEC) !== 0,
     nonBlock: (flags & SLOT_FLAG_NONBLOCK) !== 0,
     append: (flags & SLOT_FLAG_APPEND) !== 0,
+    datagram: (flags & SLOT_FLAG_DATAGRAM) !== 0,
     access: flags & SLOT_ACCESS_MASK,
     endpointId,
     slotIncarnation,
