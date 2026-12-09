@@ -4010,11 +4010,19 @@ test("a kernel stop the page asked for keeps the kernel's lifetime watch for its
   void ready.catch(() => {});
   cleanup.push(() => client.stopExitWatch());
   await until(() => locks.entries(PAGE_CLIENT) > 0, "the lifetime anchors");
-  const anchors = locks.entries(PAGE_CLIENT);
+  // FakeLocks releases a hold in a promise continuation: count from its snapshot after a task
+  // turn, once it has processed any release.
+  const held = async () => {
+    await Bun.sleep(0);
+    const snapshot = await locks.query();
+    return snapshot.held?.filter((lock) => lock.clientId === PAGE_CLIENT).length ?? 0;
+  };
+  const anchors = await held();
+  expect(anchors).toBeGreaterThan(0);
   const watch = Reflect.get(client, "lifetimeWatch") as object | undefined;
   expect(watch).toBeDefined();
   client.stopped(new Error("stopped"));
-  expect(locks.entries(PAGE_CLIENT)).toBe(anchors);
+  expect(await held()).toBe(anchors);
   expect(Reflect.get(client, "lifetimeWatch")).toBe(watch);
 });
 
