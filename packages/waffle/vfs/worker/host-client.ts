@@ -1,3 +1,4 @@
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import {
   bunWorkers,
   WorkerLifetimeType,
@@ -83,11 +84,11 @@ interface PendingRequest {
  * got the request, so it holds nothing under the lane. `lost`: no answer can come, whatever the
  * kernel did with it.
  */
-export const LaneAdmission = {
+export const LaneAdmission = objectFreeze({
   admitted: "admitted",
   refused: "refused",
   lost: "lost",
-} as const;
+} as const);
 export type LaneAdmission = (typeof LaneAdmission)[keyof typeof LaneAdmission];
 
 interface KernelExitWatch {

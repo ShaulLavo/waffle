@@ -88,20 +88,20 @@ export const WORD_WATCH_KICK_ARMED = 36;
  * request. With `GRANT_RIGHT_ANY_OF` set, any one of the named rights suffices.
  */
 export const WORD_GRANT_REQUIREMENTS = 37;
-export const GrantRequirementWord = {
+export const GrantRequirementWord = objectFreeze({
   FD: 0,
   INCARNATION: 1,
   RIGHT_LO: 2,
   RIGHT_HI: 3,
   STRIDE: 4,
-} as const;
+} as const);
 export const GRANT_REQUIREMENT_SLOTS = 2;
 /** The rights word of an unused requirement. */
 export const GRANT_RIGHT_NONE = 0n;
 /** Rights-word flag: any one of the named rights authorizes the request (rights use bits 0-33). */
 export const GRANT_RIGHT_ANY_OF = 1n << 63n;
 
-export const LaneState = {
+export const LaneState = objectFreeze({
   IDLE: 0,
   REQUEST_READY: 1,
   IN_PROGRESS: 2,
@@ -109,7 +109,7 @@ export const LaneState = {
   FRAME_FROM_GUEST: 4,
   DONE: 5,
   OWNER_LOST: 6,
-} as const;
+} as const);
 
 /** Cancel-request word: set by the guest, cleared when a request is published or a lane attaches. */
 export const LaneCancel = objectFreeze({
@@ -143,13 +143,13 @@ export const AUX_LEN_NONE = 0;
 /** `WORD_GUEST_FRAME_SEQ` at the start of a request. */
 export const GUEST_FRAME_SEQ_START = 0;
 
-export const DoorbellState = {
+export const DoorbellState = objectFreeze({
   IDLE: 0,
   SCHEDULED: 1,
   DRAINING: 2,
-} as const;
+} as const);
 
-export const VfsOpcode = {
+export const VfsOpcode = objectFreeze({
   // 1 (STAT) and 3 (OPEN) were retired in favor of STAT_AT and OPENAT with dirFd = -1.
   FSTAT: 2,
   CLOSE: 4,
@@ -245,13 +245,13 @@ export const VfsOpcode = {
    * non-empty payload names the slot's preopen, once. Replies as `DESCRIBE_SLOT` afterwards.
    */
   NARROW_GRANT: 74,
-} as const;
+} as const);
 
 /**
  * Authority-lane opcodes (disjoint from guest `VfsOpcode`, reserved at 0x100+ so new guest
  * opcodes cannot alias them). A guest lane sending any authority opcode is refused with EBADF.
  */
-export const AuthorityOpcode = {
+export const AuthorityOpcode = objectFreeze({
   /**
    * Authority lanes only. Clone the fds of live process `arg0` that the payload lists as int32
    * values into new record `arg1`, staged under the lane's id. The reply payload holds the
@@ -284,9 +284,9 @@ export const AuthorityOpcode = {
    * `slotTableSab` and rebinding `parentLaneId` iff still bound to `childContextKey`.
    */
   FORK_EXIT_CHILD: 0x105,
-} as const;
+} as const);
 
-export const StageContextFlagBit = {
+export const StageContextFlagBit = objectFreeze({
   SAME_TASK: 1 << 0,
   DROP_CLOEXEC: 1 << 1,
   BY_CONTEXT_KEY: 1 << 2,
@@ -295,11 +295,11 @@ export const StageContextFlagBit = {
   HAS_MACHINE_ID: 1 << 5,
   HAS_GUEST_FDS: 1 << 6,
   INCLUDE_CWD: 1 << 7,
-} as const;
+} as const);
 
-export const SpawnFdsFlagBit = {
+export const SpawnFdsFlagBit = objectFreeze({
   WITH_INCARNATIONS: 1 << 0,
-} as const;
+} as const);
 
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */
 export const AUTHORITY_INCARNATION_MAX = 0x7fff_ffff;
@@ -307,7 +307,7 @@ export const AUTHORITY_INCARNATION_MAX = 0x7fff_ffff;
 /** Most VFS descriptions one SPAWN_FDS may clone: 4 KiB each way inside the 64 KiB payload. */
 export const MAX_SPAWN_FDS = 1024;
 
-export const OpenFlagBit = {
+export const OpenFlagBit = objectFreeze({
   READ: 1 << 0,
   WRITE: 1 << 1,
   CREATE: 1 << 2,
@@ -334,12 +334,12 @@ export const OpenFlagBit = {
    * the new slot's grant. `res` is the new fd and the payload its `encodeSlotDescription`.
    */
   WASI_GRANT: 1 << 15,
-} as const;
+} as const);
 
-export const NarrowGrantFlag = {
+export const NarrowGrantFlag = objectFreeze({
   /** Also narrow the slot's kernel rights to the projection of the new base (`fd_fdstat_set_rights`). */
   KERNEL_RIGHTS: 1,
-} as const;
+} as const);
 
 /** The access bits an open request carries; a search open carries neither read nor write. */
 export function openAccessFlags(access: OpenOptions["access"]): number {
@@ -367,57 +367,57 @@ export function openOptionFlags(
   return flags;
 }
 
-export const FcntlFdCmd = {
+export const FcntlFdCmd = objectFreeze({
   F_DUPFD: 0,
   F_GETFD: 1,
   F_SETFD: 2,
   F_GETFL: 3,
   F_SETFL: 4,
   F_DUPFD_CLOEXEC: 5,
-} as const;
+} as const);
 
-export const FcntlLockCmd = {
+export const FcntlLockCmd = objectFreeze({
   POSIX_SETLK: 0,
   POSIX_SETLKW: 1,
   POSIX_GETLK: 2,
   OFD_SETLK: 3,
   OFD_SETLKW: 4,
   OFD_GETLK: 5,
-} as const;
+} as const);
 
-export const StatFlagBit = {
+export const StatFlagBit = objectFreeze({
   FOLLOW: 1 << 0,
   /** Resolve relative to directory FD with POSIX root-namespace semantics (crosses mounts, `..` to `/`). */
   ROOTED: 1 << 1,
-} as const;
+} as const);
 
-export const RenameFlagBit = {
+export const RenameFlagBit = objectFreeze({
   NOREPLACE: 1 << 0,
   EXCHANGE: 1 << 1,
   /** Resolve relative to directory FDs with POSIX root-namespace semantics. */
   ROOTED: 1 << 2,
-} as const;
+} as const);
 
-export const FtruncateFlagBit = {
+export const FtruncateFlagBit = objectFreeze({
   /** Only grow the file to the requested size; never shrink it. */
   GROW_ONLY: 1 << 0,
   /** Resolve relative to directory FD with POSIX root-namespace semantics (`TRUNCATE_AT`). */
   ROOTED: 1 << 1,
-} as const;
+} as const);
 
-export const ReplyFlagBit = {
+export const ReplyFlagBit = objectFreeze({
   CACHEABLE: 1 << 0,
   /** Returned on ENOENT from STAT_AT when the immediate parent directory exists and is searchable. */
   PARENT_EXISTS: 1 << 1,
-} as const;
+} as const);
 
-export const ProbeStatus = {
+export const ProbeStatus = objectFreeze({
   ENOENT: 0,
   FILE: 1,
   DIRECTORY: 2,
   OTHER: 3,
   ERROR: 4,
-} as const;
+} as const);
 
 export const ERRNO_OWNER_LOST = -1;
 
