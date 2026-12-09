@@ -658,8 +658,10 @@ function processRunning(pid: number): boolean {
   let stat: string;
   try {
     stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-  } catch {
-    return false;
+  } catch (error) {
+    // Only a missing entry proves the process is gone; any other read failure is surfaced.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
   // The state follows the parenthesized command name, which may itself contain ") ".
   return !EXITED_STATES.has(stat.charAt(stat.lastIndexOf(")") + 2));
@@ -669,8 +671,9 @@ function signalReaches(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // Only ESRCH means no such process; EPERM and anything else count as still running.
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
