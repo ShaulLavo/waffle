@@ -1,21 +1,22 @@
 import { RetainedDirCursorTable, bytesEqual, compareBytes, parseDecimalUint } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
-import type {
-  AppliedMutation,
-  CallerContext,
-  ContentRoot,
-  DirectoryCursor,
-  DirectoryEntry,
-  DirectoryPage,
-  FilesystemDriver,
-  InodeId,
-  InodeRecord,
-  LookupResult,
-  ParentLink,
-  PreparedMutation,
-  ReadlinkResult,
-  SyncResult,
-  VolumeId,
+import {
+  type AppliedMutation,
+  type CallerContext,
+  type ContentRoot,
+  type DirectoryCursor,
+  type DirectoryEntry,
+  type DirectoryPage,
+  type FilesystemDriver,
+  type InodeId,
+  type InodeRecord,
+  type LookupResult,
+  type ParentLink,
+  type PreparedMutation,
+  type ReadlinkResult,
+  type SyncResult,
+  type VolumeId,
+  DriverKind,
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
 
@@ -100,7 +101,7 @@ let nextProcfsId = 1;
 
 /** Read-only virtual /proc filesystem with generation-bound process identity (Spec Section 4.3). */
 export class ProcfsDriver implements FilesystemDriver {
-  readonly kind = "procfs" as const;
+  readonly kind = DriverKind.PROCFS;
   readonly volumeId: VolumeId;
   readonly devId: bigint;
   readonly rootInode: InodeId = INO_ROOT;

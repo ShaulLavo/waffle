@@ -36,6 +36,7 @@ import {
   type ReadlinkResult,
   type SyncResult,
   type VolumeId,
+  DriverKind,
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
 
@@ -120,7 +121,7 @@ export interface TmpfsDriverOptions {
  * for O(log N) key-based paging, and strict aggregate RAM accounting.
  */
 export class TmpfsDriver implements FilesystemDriver {
-  readonly kind = "tmpfs" as const;
+  readonly kind = DriverKind.TMPFS;
   readonly volumeId: VolumeId;
   readonly devId: bigint;
   readonly rootInode: InodeId = 1n;

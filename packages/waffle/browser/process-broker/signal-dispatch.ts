@@ -14,7 +14,13 @@ import {
 } from "../../proc/signals.js";
 import type { ProcessSupervisor } from "../../proc/supervisor.js";
 import type { ProcessJob, ProcessRecord, ProcessTable } from "../../proc/table.js";
-import { checkedKillSignal, ProcessErrno, ProcessError, Signal } from "../../proc/types.js";
+import {
+  ProcessExitKind,
+  checkedKillSignal,
+  ProcessErrno,
+  ProcessError,
+  Signal,
+} from "../../proc/types.js";
 import { workerProcessDirectoryId } from "../../proc/worker-client.js";
 import type { OwnerRoots } from "./owner-roots.js";
 import type { OwnerSignalResult } from "./process-owner.js";
@@ -148,7 +154,7 @@ export class SignalDispatch {
     if (
       !record.revocationFailure ||
       record.rootPid === undefined ||
-      record.result?.kind !== "signaled" ||
+      record.result?.kind !== ProcessExitKind.SIGNALED ||
       !(record.outcome instanceof OutcomeCell) ||
       this.owners.rootKey(record.rootPid) === undefined
     )

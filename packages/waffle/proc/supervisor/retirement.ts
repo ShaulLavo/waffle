@@ -24,6 +24,7 @@ import {
   type ProcessTable,
 } from "../table.js";
 import {
+  ProcessExitKind,
   ProcessErrno,
   ProcessError,
   Signal,
@@ -332,7 +333,8 @@ export class ProcessRetirement {
     this.finishing.set(pid, record);
     // A synchronous guest-side kill publishes its word before the asynchronous broker message.
     if (controlLoad(record.requestedSignal, 0) === Signal.SIGKILL) this.host.recordKill(record);
-    if (record.signal === Signal.SIGKILL) result = { kind: "signaled", code: Signal.SIGKILL };
+    if (record.signal === Signal.SIGKILL)
+      result = { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL };
     // Parent kill, worker completion and page failure all choose the same immutable outcome.
     // A signal published after our last read still competes at this atomic decision, rather
     // than overriding one observer's already-final result after the fact.
@@ -341,20 +343,21 @@ export class ProcessRetirement {
     const ownClaim = () => {
       claimed = true;
     };
-    const localSignal = result.kind === "signaled" ? this.isLocalSignalScope(record) : false;
+    const localSignal =
+      result.kind === ProcessExitKind.SIGNALED ? this.isLocalSignalScope(record) : false;
     try {
       winner = claimOutcome(
         record.outcome,
         result,
         ownClaim,
-        result.kind === "start-failed" ? describeStartError(startError) : undefined,
+        result.kind === ProcessExitKind.START_FAILED ? describeStartError(startError) : undefined,
         localSignal,
       );
     } catch (error) {
       // Entry and a host-side setup error can race. Entry's CAS changes this into an
       // execution failure, never START_FAILED after observers saw successful entry.
       if (
-        result.kind !== "start-failed" ||
+        result.kind !== ProcessExitKind.START_FAILED ||
         !(error instanceof ProcessError) ||
         error.errno !== ProcessErrno.INVAL ||
         startStatus(record.outcome) !== 0
@@ -362,14 +365,18 @@ export class ProcessRetirement {
         this.finishing.delete(pid);
         throw error;
       }
-      winner = claimOutcome(record.outcome, { kind: "exited", code: 126 }, ownClaim);
+      winner = claimOutcome(record.outcome, { kind: ProcessExitKind.EXITED, code: 126 }, ownClaim);
       failedExecutor = claimed;
     }
     this.wakeClaimedDirectory(record, claimed);
     this.notifyStart(pid);
     // Only a host-owned terminal claim can abandon an executor that cannot acknowledge.
     // If a worker exit wins instead, its queued output must still drain first.
-    if (winner.kind !== "signaled" && !(failedExecutor && claimed) && !this.host.disposed()) {
+    if (
+      winner.kind !== ProcessExitKind.SIGNALED &&
+      !(failedExecutor && claimed) &&
+      !this.host.disposed()
+    ) {
       let canConfirm: boolean;
       try {
         canConfirm = this.options.canConfirmExit?.(pid) !== false;
@@ -382,7 +389,7 @@ export class ProcessRetirement {
         return;
       }
     }
-    if (winner.kind === "start-failed" && !this.startFailures.has(record)) {
+    if (winner.kind === ProcessExitKind.START_FAILED && !this.startFailures.has(record)) {
       // Any producer can win the terminal CAS. Ordered acknowledgement supplies the error;
       // this supervisor alone owns its diagnostic, before revocation or descriptor release.
       this.startFailures.add(record);
@@ -437,9 +444,12 @@ export class ProcessRetirement {
 
   private complete(record: ProcessRecord, winner: ProcessExit): void {
     const pid = record.pid;
-    if (winner.kind === "signaled" && winner.code === Signal.SIGKILL) this.publishKill(record);
+    if (winner.kind === ProcessExitKind.SIGNALED && winner.code === Signal.SIGKILL)
+      this.publishKill(record);
     const siblings =
-      winner.kind === "signaled" ? this.terminateLogicalSiblings(record, winner.code) : [];
+      winner.kind === ProcessExitKind.SIGNALED
+        ? this.terminateLogicalSiblings(record, winner.code)
+        : [];
     record.revoked = true;
     if (record.replacement) {
       const cancelled = record.replacement.cancel();
@@ -610,7 +620,7 @@ export class ProcessRetirement {
   publishPresetExit(record: ProcessRecord, winner: ProcessExit, autoReaped = false): void {
     record.state = "exited";
     record.result = winner;
-    record.signal = winner.kind === "signaled" ? winner.code : 0;
+    record.signal = winner.kind === ProcessExitKind.SIGNALED ? winner.code : 0;
     const event = Object.freeze({
       pid: record.pid,
       parentPid: record.parentPid,
@@ -898,12 +908,12 @@ export class ProcessRetirement {
         job.lifetimeState === "disarmed"
       )
         continue;
-      job.lifetimeState = result.kind === "signaled" ? "closing" : "disarmed";
+      job.lifetimeState = result.kind === ProcessExitKind.SIGNALED ? "closing" : "disarmed";
       if (job.lifetimeState === "closing") pending.push(this.ownedClosure(owner.pid, job));
     }
     for (const job of this.collectedOwned.values()) {
       if (job.ownerPid !== owner.pid) continue;
-      if (result.kind !== "signaled") {
+      if (result.kind !== ProcessExitKind.SIGNALED) {
         this.collectedOwned.delete(job.id);
         continue;
       }
@@ -930,7 +940,7 @@ export class ProcessRetirement {
     if (!owner) throw new ProcessError(ProcessErrno.SRCH, "owned job lost its owner");
     const result = readOutcome(owner.outcome);
     if (!result) return false;
-    job.lifetimeState = result.kind === "signaled" ? "closing" : "disarmed";
+    job.lifetimeState = result.kind === ProcessExitKind.SIGNALED ? "closing" : "disarmed";
     if (job.lifetimeState !== "closing") return true;
     for (const pid of job.members) this.host.recordKill(this.table.require(pid));
     return true;

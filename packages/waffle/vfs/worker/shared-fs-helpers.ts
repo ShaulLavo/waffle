@@ -14,7 +14,12 @@ import {
   type ReadFileOptions,
   type VfsIdentity,
 } from "../runtime-bridge.js";
-import type { ExecutableCwdContext, PathStat as VfsPathStat } from "../types.js";
+import {
+  type ExecutableCwdContext,
+  type PathStat as VfsPathStat,
+  DriverKind,
+  StorageBackend,
+} from "../types.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
 import type { PageOpfsIo } from "./opfs-io-host.js";
 import type {
@@ -47,21 +52,21 @@ export type StorageKind = "opfs" | "indexeddb" | "memory" | "auto";
 /** Volatile, world-writable sticky `/tmp`: never persisted, even on a persistent root. */
 const TMP_MOUNT: KernelWorkerMountConfig = {
   at: "/tmp",
-  type: "tmpfs",
+  type: DriverKind.TMPFS,
   rootMode: 0o1777,
   createMountPoint: true,
 };
 
 const DEFAULT_SUPPORT_MOUNTS: readonly KernelWorkerMountConfig[] = [
   TMP_MOUNT,
-  { at: "/run", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
-  { at: "/proc", type: "procfs", createMountPoint: true },
-  { at: "/dev", type: "devfs", createMountPoint: true },
+  { at: "/run", type: DriverKind.TMPFS, rootMode: 0o755, createMountPoint: true },
+  { at: "/proc", type: DriverKind.PROCFS, createMountPoint: true },
+  { at: "/dev", type: DriverKind.DEVFS, createMountPoint: true },
 ];
 
 function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
   const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at);
-  return { ...spec, at, ...(spec.type === "diskfs" ? { catalog: true } : {}) };
+  return { ...spec, at, ...(spec.type === DriverKind.DISKFS ? { catalog: true } : {}) };
 }
 
 /**
@@ -76,9 +81,9 @@ export function kernelMounts(
 ): readonly KernelWorkerMountConfig[] {
   if (mounts) return mounts.map(kernelMount);
   const root: KernelWorkerMountConfig =
-    storage === "memory"
-      ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
-      : { at: "/", type: "diskfs", workspace, backend: storage, ...opfsIo };
+    storage === StorageBackend.MEMORY
+      ? { at: "/", type: DriverKind.TMPFS, rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
+      : { at: "/", type: DriverKind.DISKFS, workspace, backend: storage, ...opfsIo };
   return [root].concat(DEFAULT_SUPPORT_MOUNTS);
 }
 
@@ -86,20 +91,24 @@ export function resolveStorageKind(
   requested: StorageKind | undefined,
   mounts: readonly { readonly type: string }[] | undefined,
 ): "opfs" | "indexeddb" | "memory" {
-  if (requested === "opfs" || requested === "indexeddb" || requested === "memory") {
+  if (
+    requested === StorageBackend.OPFS ||
+    requested === StorageBackend.INDEXEDDB ||
+    requested === StorageBackend.MEMORY
+  ) {
     return requested;
   }
   // An explicit workspace mount is persistent: IndexedDB, as `workspaces` issues it.
-  if (requested === undefined && mounts?.some((spec) => spec.type === "diskfs")) {
-    return "indexeddb";
+  if (requested === undefined && mounts?.some((spec) => spec.type === DriverKind.DISKFS)) {
+    return StorageBackend.INDEXEDDB;
   }
   if (requested === "auto") {
     if (typeof navigator !== "undefined" && typeof navigator.storage?.getDirectory === "function") {
-      return "opfs";
+      return StorageBackend.OPFS;
     }
-    if (typeof indexedDB !== "undefined") return "indexeddb";
+    if (typeof indexedDB !== "undefined") return StorageBackend.INDEXEDDB;
   }
-  return "memory";
+  return StorageBackend.MEMORY;
 }
 
 /** A memory root has no workspace identity to derive from: it gets one random id for its
@@ -109,7 +118,7 @@ export function machineIdFor(
   storage: "opfs" | "indexeddb" | "memory",
 ): string | undefined {
   if (explicit !== undefined) return validateMachineId(explicit);
-  if (storage !== "memory") return undefined;
+  if (storage !== StorageBackend.MEMORY) return undefined;
   return crypto.randomUUID().replaceAll("-", "");
 }
 

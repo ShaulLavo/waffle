@@ -36,7 +36,14 @@ import {
   readOutcome,
 } from "./outcome.ts";
 
-import { ProcessErrno, ProcessError, Signal, checkedSignal, type ProcessExit } from "./types.ts";
+import {
+  ProcessExitKind,
+  ProcessErrno,
+  ProcessError,
+  Signal,
+  checkedSignal,
+  type ProcessExit,
+} from "./types.ts";
 
 /** Shared ABI: cell zero is reserved; signal numbers 1..64 index their own cell. Each cell holds
  * the signal's disposition, its one pending delivery, and whether the process's signal mask
@@ -497,8 +504,8 @@ export function resetImageSignalsWithStop(
 function claimExecResetOutcome(transport: SignalTransport, signal: number): void {
   const killed = controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL;
   const code = killed ? Signal.SIGKILL : signal;
-  const winner = claimOutcome(transport.outcome, { kind: "signaled", code });
-  if (winner.kind === "signaled") publishWake(transport, winner.code);
+  const winner = claimOutcome(transport.outcome, { kind: ProcessExitKind.SIGNALED, code });
+  if (winner.kind === ProcessExitKind.SIGNALED) publishWake(transport, winner.code);
 }
 /**
  * Forcefully claim a fatal signaled outcome on an unexited sibling execution row when its
@@ -509,14 +516,14 @@ export function terminateSignal(transport: SignalTransport, signal: number): boo
   checkedSignalNumber(signal);
   const settled = readOutcome(transport.outcome);
   if (settled) {
-    if (settled.kind === "signaled" && settled.code === Signal.SIGKILL)
+    if (settled.kind === ProcessExitKind.SIGNALED && settled.code === Signal.SIGKILL)
       publishWake(transport, Signal.SIGKILL);
     return false;
   }
   const killed = controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL;
   const code = killed ? Signal.SIGKILL : signal;
-  const winner = claimOutcome(transport.outcome, { kind: "signaled", code });
-  if (winner.kind !== "signaled") return false;
+  const winner = claimOutcome(transport.outcome, { kind: ProcessExitKind.SIGNALED, code });
+  if (winner.kind !== ProcessExitKind.SIGNALED) return false;
   publishWake(transport, winner.code);
   return true;
 }
@@ -864,7 +871,7 @@ function publishWake(transport: SignalTransport, signal: number, localSignal = f
   if (delivered === Signal.SIGKILL) {
     claimOutcome(
       transport.outcome,
-      { kind: "signaled", code: Signal.SIGKILL },
+      { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL },
       undefined,
       undefined,
       localSignal,
@@ -948,7 +955,7 @@ function reconcileHandledWake(transport: SignalTransport, signal: number): void 
   controlCas(transport.interrupt, 0, signal, 0);
   rearmPendingSignal(transport.signalState, transport.interrupt);
   const winner = readOutcome(transport.outcome);
-  if (winner?.kind === "signaled") publishWake(transport, winner.code);
+  if (winner?.kind === ProcessExitKind.SIGNALED) publishWake(transport, winner.code);
 }
 /** One authoritative delivery, usable before supervisor activation. No callbacks or teardown.
  * Publish all job members before observing outcomes to avoid reentrant sibling exits/spawns.
@@ -961,7 +968,7 @@ export function requestSignal(
   checkedSignalNumber(signal);
   const settled = readOutcome(transport.outcome);
   if (settled) {
-    if (settled.kind === "signaled" && settled.code === Signal.SIGKILL)
+    if (settled.kind === ProcessExitKind.SIGNALED && settled.code === Signal.SIGKILL)
       publishWake(transport, Signal.SIGKILL, localSignal);
     return { action: SignalAction.SETTLED, outcome: settled };
   }
@@ -977,12 +984,12 @@ export function requestSignal(
   if (action === SignalAction.DEFAULT) {
     const outcome = claimOutcome(
       transport.outcome,
-      { kind: "signaled", code: signal },
+      { kind: ProcessExitKind.SIGNALED, code: signal },
       undefined,
       undefined,
       localSignal,
     );
-    if (outcome.kind !== "signaled" || outcome.code !== signal)
+    if (outcome.kind !== ProcessExitKind.SIGNALED || outcome.code !== signal)
       return { action: SignalAction.SETTLED, outcome };
   }
   publishWake(transport, signal, localSignal);
@@ -994,7 +1001,7 @@ export function requestSignal(
 export function signalPending(transport: SignalTransport): boolean {
   if (
     controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL ||
-    readOutcome(transport.outcome)?.kind === "signaled"
+    readOutcome(transport.outcome)?.kind === ProcessExitKind.SIGNALED
   )
     return true;
   for (let signal = 1; signal <= 64; signal++)

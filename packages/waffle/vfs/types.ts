@@ -101,6 +101,28 @@ export interface MountFlags {
 
 export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "bind";
 
+/** The filesystem drivers a mount can name and a driver reports as its `kind`. */
+export const DriverKind = objectFreeze({
+  TMPFS: "tmpfs",
+  DISKFS: "diskfs",
+  PROCFS: "procfs",
+  DEVFS: "devfs",
+} as const);
+
+/** The lock families a request names: BSD `flock`, POSIX record locks and open-file-description locks. */
+export const LockStyle = objectFreeze({
+  FLOCK: "flock",
+  POSIX: "posix",
+  OFD: "ofd",
+} as const);
+
+/** Where the root filesystem keeps its data. */
+export const StorageBackend = objectFreeze({
+  OPFS: "opfs",
+  INDEXEDDB: "indexeddb",
+  MEMORY: "memory",
+} as const);
+
 export interface MountInfo {
   readonly id: MountId;
   readonly at: Uint8Array;

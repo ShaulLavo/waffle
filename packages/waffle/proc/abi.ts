@@ -99,6 +99,8 @@ import {
 } from "../core/control/signal-restart.js";
 import { signalPending, type SignalTransport, type SignalView } from "./signals.js";
 import {
+  ProcessExitKind,
+  ProcessWaitStateKind,
   ExitCompletionError,
   ProcessErrno,
   ProcessError,
@@ -1156,10 +1158,11 @@ export class ProcessABI {
     const output = this.view(ptr, 8);
     let kind = 4;
     let value = 0;
-    if (result.kind === "exited") [kind, value] = [0, result.code];
-    else if (result.kind === "signaled") [kind, value] = [1, result.code];
-    else if (result.kind === "start-failed") [kind, value] = [2, startFailureErrno(result.error)];
-    else if (result.kind === "stopped") [kind, value] = [3, result.code];
+    if (result.kind === ProcessExitKind.EXITED) [kind, value] = [0, result.code];
+    else if (result.kind === ProcessExitKind.SIGNALED) [kind, value] = [1, result.code];
+    else if (result.kind === ProcessExitKind.START_FAILED)
+      [kind, value] = [2, startFailureErrno(result.error)];
+    else if (result.kind === ProcessWaitStateKind.STOPPED) [kind, value] = [3, result.code];
     dataViewSetUint32(output, 0, kind, true);
     dataViewSetInt32(output, 4, value, true);
   }
@@ -1268,7 +1271,7 @@ export class ProcessABI {
   }
   private checkFatal(): void {
     const outcome = readOutcome(this.signalView.physicalOutcome);
-    if (outcome?.kind === "signaled") throw new ProcessSignalExit(outcome.code);
+    if (outcome?.kind === ProcessExitKind.SIGNALED) throw new ProcessSignalExit(outcome.code);
   }
   private pending(): boolean {
     return signalPending(this.signalView.signals);
