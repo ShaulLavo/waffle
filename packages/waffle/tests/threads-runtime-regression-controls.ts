@@ -1,4 +1,4 @@
-import { readWaitRegistration } from "../interrupt/wait.js";
+import { readWaitRegistration } from "../core/control/park-lane.js";
 import type { GuestWorkerEvent, GuestWorkerRequest } from "../thread/guest-worker.js";
 import type { RuntimeThreadOwner } from "../thread/runtime-owner.js";
 import type { GrowthObservation } from "./threads-runtime-growth-worker.js";

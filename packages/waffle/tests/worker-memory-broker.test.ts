@@ -1,4 +1,6 @@
 import { OWNER_BODY_MAX_BYTES, OWNER_LANE_BYTES } from "../proc/owner/lane.js";
+import { OwnerPageType } from "../proc/owner/message-types.ts";
+import { PARK_LANE_BYTES } from "../core/control/park-lane.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 import { reapVfsIdentity, revokeVfsIdentity, waitForVfsQuiescence } from "../vfs/runtime-bridge.js";
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
@@ -32,7 +34,7 @@ import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../browser/work
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { markStarted, outcomeWord } from "../proc/outcome.js";
+import { claimOutcome, markStarted, outcomeWord } from "../proc/outcome.js";
 import { WorkerImage } from "../browser/process-broker/worker-image.js";
 import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
 import { initializeBootstrapClaim } from "../core/control/bootstrap-claim.ts";
@@ -62,6 +64,27 @@ async function until(predicate: () => boolean) {
   }
 }
 
+/**
+ * Route the owner Worker's messages through `filter` before the page's handler. The page sets
+ * `onmessage`; this keeps that handler on the instance and delivers through a listener.
+ */
+function interceptOwnerMessages(
+  owner: Worker,
+  filter: (data: { readonly type: string }, deliver: () => void) => void,
+): void {
+  let handler: ((event: MessageEvent) => void) | null = null;
+  Object.defineProperty(owner, "onmessage", {
+    configurable: true,
+    get: () => handler,
+    set: (next: ((event: MessageEvent) => void) | null) => {
+      handler = next;
+    },
+  });
+  owner.addEventListener("message", (event) =>
+    filter(event.data as { readonly type: string }, () => handler?.(event)),
+  );
+}
+
 async function terminateNativeWorkers(workers: readonly { native?: NodeWorker }[]): Promise<void> {
   await Promise.all(workers.map((worker) => worker.native?.terminate()));
 }
@@ -77,6 +100,14 @@ async function fixture(
     inheritGroup?: boolean;
     /** Holds an asynchronous launcher before it reaches launchWorker, like an embedder's. */
     launchGate?: () => Promise<void> | undefined;
+    /** Fails the next Worker's construction or its start request's post. */
+    failWorker?: () => "construct" | "publish" | undefined;
+    /** Sees every owner-to-page message before the page; `deliver` hands it on. */
+    ownerMessages?: (data: { readonly type: string }, deliver: () => void) => void;
+    /** Records the page's release of each process's filesystem lanes. */
+    releaseLanes?: (identity: { readonly pid: number }, unmapped: boolean) => void;
+    /** Runs just before the broker launches `context`'s Worker. */
+    beforeLaunch?: (context: ProcessContext) => void;
   } = {},
   /** Delays the trusted close event after terminate() resolves, like a lock-based exit proof. */
   closeGate?: Promise<void>,
@@ -86,6 +117,8 @@ async function fixture(
   const connections: ReturnType<typeof connectTestVfsIdentity>[] = [];
 
   const errors: unknown[] = [];
+  const { launchGate, failWorker, ownerMessages, releaseLanes, beforeLaunch, ...workerOptions } =
+    launchOptions;
   class EmbeddingWorker {
     onmessage: ((event: { data: RuntimeWorkerMessage }) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
@@ -94,6 +127,7 @@ async function fixture(
     stopped?: Promise<void>;
     private readonly closeListeners = new Set<(event: Event) => void>();
     constructor() {
+      if (failWorker?.() === "construct") throw new Error("Worker construction failed");
       workers.push(this);
     }
     addEventListener(type: string, listener: (event: Event) => void) {
@@ -103,6 +137,7 @@ async function fixture(
       if (type === "close") this.closeListeners.delete(listener);
     }
     postMessage(request: RuntimeWorkerRequest, transfer: Transferable[]) {
+      if (failWorker?.() === "publish") throw new Error("start request post failed");
       this.request = request;
       if (!real) return;
       const defaultEntry = new URL("./fixtures/generic-memory-node-worker.ts", import.meta.url);
@@ -130,9 +165,9 @@ async function fixture(
     registry = new ExecutableRegistry();
   const module = launchOptions.module ?? memoryObservationGuest();
   registry.register("fixture", { module, adapter: "preview1" });
-  const { launchGate, ...workerOptions } = launchOptions;
-  const launch = (context: ProcessContext) =>
-    broker.launchWorker<
+  const launch = (context: ProcessContext) => {
+    beforeLaunch?.(context);
+    return broker.launchWorker<
       RuntimeWorkerRequest & {
         readonly linkPlan?: SharedLinkPlan;
         readonly worker?: Readonly<Record<string, unknown>>;
@@ -151,6 +186,7 @@ async function fixture(
         worker: context.request.worker,
       },
     });
+  };
   const broker = new BrowserProcessBroker({
     reservations,
     memoryGroups: { maximumPages: 64, stackBytes: 65_536 },
@@ -161,6 +197,7 @@ async function fixture(
     processOwnerWorker: () => {
       const owner = ownerWorker(realGlobalWorker)();
       owners.push(owner);
+      if (ownerMessages) interceptOwnerMessages(owner, ownerMessages);
       return owner;
     },
     filesystem: spawnableFilesystem({
@@ -172,6 +209,7 @@ async function fixture(
       revoke: revokeVfsIdentity,
       reap: reapVfsIdentity,
       quiesce: waitForVfsQuiescence,
+      ...(releaseLanes ? { releaseLanes, exposeProcess() {} } : {}),
     }),
     launch: (context) => {
       const gate = launchGate?.();
@@ -519,7 +557,7 @@ test("bounded declarations run the real guest and keep its reservation until phy
     await until(
       () => f.broker.workerMemory().length === 0 && onlyAdoptedRootLane(f.broker, f.root.pid),
     );
-    // The physical stop also returns the process's control grant state, 4-byte park word, and its
+    // The physical stop also returns the process's control grant state, park lane, and its
     // request area (the lane and the body region charged at its maximum), which went only to its
     // stopped Workers.
     expect(reservations.snapshot().reservedBytes).toBe(
@@ -527,7 +565,7 @@ test("bounded declarations run the real guest and keep its reservation until phy
         8 * 65_536 -
         64 * 1024 * 1024 -
         CONTROL_GRANT_STATE_BYTES -
-        4 -
+        PARK_LANE_BYTES -
         OWNER_LANE_BYTES -
         OWNER_BODY_MAX_BYTES +
         reservations.snapshot().debtBytes,
@@ -877,3 +915,82 @@ test("a pending guest exit proof does not retain WorkerImage or its launch buffe
     pool.dispose();
   }
 }, 20_000);
+
+/** Live park-lane charges: one per image whose park the page, owner or kernel still maps. */
+function parkLanes(reservations: ReturnType<typeof testReservations>): number {
+  return reservations
+    .snapshot()
+    .holders.filter((holder) => holder.declaredBytes === PARK_LANE_BYTES).length;
+}
+
+for (const failure of ["exit before construction", "construct", "publish"] as const)
+  test(`a launch failing at ${failure} returns its park lane and filesystem lane`, async () => {
+    const reservations = testReservations();
+    let fail: "construct" | "publish" | undefined;
+    let exitBeforeLaunch = false;
+    const released: { readonly pid: number; readonly unmapped: boolean }[] = [];
+    const f = await fixture(false, Promise.resolve(), undefined, reservations, {
+      failWorker: () => fail,
+      releaseLanes: (identity, unmapped) => released.push({ pid: identity.pid, unmapped }),
+      // A kill selected while the launch runs: the broker allocates the park lane, then its
+      // pre-construction outcome check refuses before any attachment exists.
+      beforeLaunch: (context) => {
+        if (exitBeforeLaunch) claimOutcome(context.outcome, { kind: "signaled", code: 9 });
+      },
+    });
+    try {
+      // End the fixture's first child so the baseline is the adopted root alone.
+      await f.broker.kill(f.pid, 9);
+      await f.supervisor.waitForExit(f.root.pid, f.pid);
+      await until(
+        () => f.broker.workerMemory().length === 0 && onlyAdoptedRootLane(f.broker, f.root.pid),
+      );
+      const baseline = parkLanes(reservations);
+      if (failure === "exit before construction") exitBeforeLaunch = true;
+      else fail = failure;
+      const pid = await f.spawn();
+      fail = undefined;
+      exitBeforeLaunch = false;
+      await f.supervisor.waitForExit(f.root.pid, pid);
+      await until(() => parkLanes(reservations) === baseline);
+      expect(f.workers.filter((worker) => worker.request)).toHaveLength(1);
+    } finally {
+      await f.dispose();
+    }
+    // Lanes return once no transport names them (here, at disposal). The failed launch's lane
+    // was recorded as stopped and unmapped: no Worker ever received it. The root, the first
+    // child and the failed launch each return one.
+    expect(released.every((lane) => lane.unmapped)).toBe(true);
+    expect(new Set(released.map((lane) => lane.pid)).size).toBe(3);
+  });
+
+test("a stopping image is terminated only after the owner acknowledged its retirement", async () => {
+  const held: (() => void)[] = [];
+  let holding = false;
+  // A started guest: an unstarted bootstrap is terminated at revocation, before any settlement.
+  const f = await fixture(true, Promise.resolve(), undefined, testReservations(), {
+    ownerMessages: (data, deliver) => {
+      if (holding && data.type === OwnerPageType.IMAGE_SETTLED) held.push(deliver);
+      else deliver();
+    },
+  });
+  try {
+    await until(() => f.broker.workerMemory()[0]?.bytes === 196608);
+    const worker = f.workers.find((each) => each.request)!;
+    holding = true;
+    await f.broker.kill(f.pid, 9);
+    await until(() => held.length > 0);
+    // The owner settled its side but the page has not seen it: the Worker keeps running.
+    await Bun.sleep(20);
+    expect(worker.stopped).toBeUndefined();
+    holding = false;
+    for (const deliver of held.splice(0)) deliver();
+    await f.supervisor.waitForExit(f.root.pid, f.pid);
+    await until(() => worker.stopped !== undefined);
+    expect(f.errors).toEqual([]);
+  } finally {
+    holding = false;
+    for (const deliver of held.splice(0)) deliver();
+    await f.dispose();
+  }
+});

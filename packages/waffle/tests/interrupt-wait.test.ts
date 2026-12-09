@@ -1,11 +1,8 @@
 import { expect, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { rewriteInterrupts } from "../interrupt/rewriter.js";
-import {
-  createSupervisedWaitImports,
-  readWaitRegistration,
-  WAIT_REGISTRATION_WORDS,
-} from "../interrupt/wait.js";
+import { createSupervisedWaitImports } from "../interrupt/wait.js";
+import { readWaitRegistration, WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.js";
 import { claimOutcome, outcomeWord } from "../proc/outcome.js";
 import { interruptWaitFixture } from "./fixtures/interrupt-wait-wasm.js";
 import type { WaitWorkerInput } from "./fixtures/interrupt-wait-worker.js";

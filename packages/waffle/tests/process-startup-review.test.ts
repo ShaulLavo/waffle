@@ -28,6 +28,7 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { readOutcome } from "../proc/outcome.js";
+import { ParkLaneWord, PermitState } from "../core/control/park-lane.js";
 import { failFirstWorkerImport } from "./first-worker-import.js";
 import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 import {
@@ -240,8 +241,23 @@ async function fixture(
   }
 }
 
+/**
+ * This harness runs the Worker bootstrap on the owner's thread, where parking on the start
+ * permit would block the turn that grants it: wait for the owner's decision first.
+ */
+async function ownerDecided(request: RuntimeWorkerRequest): Promise<void> {
+  if (!request.parkLane || !request.processOwner) return;
+  const permit = new Int32Array(request.parkLane, ParkLaneWord.PERMIT * 4, 1);
+  const deadline = performance.now() + 10_000;
+  while (Atomics.load(permit, 0) === PermitState.PENDING) {
+    if (performance.now() > deadline) throw new Error("the owner never decided the start permit");
+    await Bun.sleep(1);
+  }
+}
+
 async function runWorker(request: RuntimeWorkerRequest, executor: Partial<WorkerExecutor> = {}) {
   const messages: RuntimeWorkerMessage[] = [];
+  await ownerDecided(request);
   await bootstrap(
     request,
     {

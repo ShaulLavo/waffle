@@ -1,5 +1,4 @@
 import {
-  atomicsLoad,
   atomicsStore,
   atomicsWait,
   BigInt64ArrayConstructor,
@@ -12,41 +11,21 @@ import {
   wasmMemoryBuffer,
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
+import {
+  NO_WAIT_GENERATION,
+  WAIT_REGISTRATION_WORDS,
+  WaitCell,
+  type WaitRegistration,
+} from "../core/control/park-lane.ts";
 
 const number = Number;
 const TRAP = -1;
-export const WAIT_REGISTRATION_WORDS = 3;
-/** Cells of one wait registration; the generation cell is published last and is 0 when idle. */
-const WaitCell = {
-  Generation: 0,
-  Address: 1,
-  Width: 2,
-} as const;
-const NO_WAIT_GENERATION = 0;
-
-export interface WaitRegistration {
-  readonly generation: number;
-  readonly address: number;
-  readonly width: 4 | 8;
-}
-
 export interface CapturedWaitRegistration extends WaitRegistration {
   readonly buffer: SharedArrayBuffer;
 }
 export interface WaitLifecycle {
   registered(registration: CapturedWaitRegistration): void;
   cleared(generation: number): void;
-}
-
-/** A single guest writer publishes generation last. The page never waits on a guest lock. */
-export function readWaitRegistration(cells: Int32Array): WaitRegistration | null {
-  const generation = atomicsLoad(cells, WaitCell.Generation);
-  if (generation === NO_WAIT_GENERATION) return null;
-  const address = atomicsLoad(cells, WaitCell.Address) >>> 0;
-  const width = atomicsLoad(cells, WaitCell.Width);
-  if (atomicsLoad(cells, WaitCell.Generation) !== generation || (width !== 4 && width !== 8))
-    return null;
-  return { generation, address, width };
 }
 
 /** Internal imports. Bind once per guest, before instantiation, including its start section. */

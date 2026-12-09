@@ -97,6 +97,7 @@ import {
   serveChildConfirmed,
 } from "./sigchld.js";
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js";
+import { OwnerThreads, refuseStartPermit } from "./threads.js";
 
 /** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
 const OWNER_RECHECK_MS = 250;
@@ -207,6 +208,8 @@ export type OwnerControlMessage =
       readonly logicalPid: number;
       readonly pid: number;
       readonly generation: number;
+      /** The stopped image; absent when the member never launched one. */
+      readonly key?: number;
     }
   | {
       readonly type: typeof OwnerControlType.TTY_RETAIN_TRANSFER;
@@ -518,6 +521,12 @@ export class ProcessOwnerService {
           ttyTable,
           ttys,
           jobControl: createLogicalStopStore((imageKey) => this.resolveLiveImageRow(imageKey)),
+          threads: new OwnerThreads({
+            jobStopped: (logicalPid) => {
+              const owner = this.roots.get(message.key);
+              return owner ? isLogicalProcessStopped(owner, logicalPid) : false;
+            },
+          }),
           vfsAllocator: message.vfsAllocator,
           imageParks: new Map(),
           spawnStartReceipts: createSpawnStartReceiptStore(),
@@ -565,7 +574,11 @@ export class ProcessOwnerService {
       case OwnerControlType.IMAGE_STOPPED: {
         const root = this.roots.get(message.root);
         if (!root) return;
-        removeLogicalMember(root, message.logicalPid, message.pid, message.generation);
+        if (message.key === undefined) root.threads?.epochStopped(message.pid, message.generation);
+        else root.threads?.imageStopped(message.key);
+        // The member leaves only once no image of its epoch still owes a stop witness.
+        if (!root.threads?.epochLive(message.pid, message.generation))
+          removeLogicalMember(root, message.logicalPid, message.pid, message.generation);
         this.reconcileRootLifecycles(root);
         return;
       }
@@ -662,6 +675,7 @@ export class ProcessOwnerService {
   ): void {
     const root = this.roots.get(message.root);
     if (!root || !this.doorbell) {
+      refuseStartPermit(message.parkLane);
       message.kickPort?.close();
       return;
     }
@@ -688,13 +702,15 @@ export class ProcessOwnerService {
     };
     if (park) addImagePark(root, message.pid, park);
     if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
+      refuseStartPermit(message.parkLane);
       message.kickPort?.close();
       return;
     }
     this.images.set(message.key, image);
     this.received.set(message.key, 0);
+    let row: ReturnType<typeof directoryState> | undefined;
     try {
-      const row = directoryState(image.handle);
+      row = directoryState(image.handle);
       if (row.parentPid !== 0) {
         addLogicalMember(
           root,
@@ -708,6 +724,16 @@ export class ProcessOwnerService {
     } catch {
       /* Row already collected before registration arrived. */
     }
+    // A launched CPU image (it has a park lane; page-held command and embedder channels do not)
+    // has its permit decided in this turn, after the member joined any job stop in progress.
+    if (message.parkLane)
+      root.threads?.registerMain({
+        key: message.key,
+        handle: image.handle,
+        generation: message.generation,
+        parkLane: message.parkLane,
+        ...(row ? { row, ack: row.signals.jobStopAck } : {}),
+      });
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane, message.kickPort);
   }
@@ -957,6 +983,7 @@ export class ProcessOwnerService {
     if (image?.retired) return;
     if (image) {
       image.retired = true;
+      image.root.threads?.retire(key);
       clearImagePark(image, true);
     }
     this.doorbell?.delete(key);
