@@ -12,6 +12,13 @@ import {
   ENXIO,
   EPERM,
 } from "../../core/control/errno.ts";
+import {
+  TtyWaiterKind,
+  type DrainWaiter,
+  type ReadWaiter,
+  type TtyWaiter,
+  type WriteWaiter,
+} from "./waiters.js";
 import { ProcessError, Signal } from "../types.js";
 import { TtyDiscipline } from "./discipline.js";
 import {
@@ -99,49 +106,6 @@ export interface TtyParkContext {
 export type TtyOpResult =
   | { readonly kind: "done"; readonly result: number; readonly payload?: Uint8Array }
   | { readonly kind: "parked" };
-
-interface ReadWaiter {
-  readonly kind: "read";
-  readonly imageKey: number;
-  readonly caller: TtyCaller;
-  readonly role: TtyRole;
-  readonly maxBytes: number;
-  readonly keepOpenOnSlaveHup: boolean;
-  readonly park: TtyParkContext;
-  timer?: ReturnType<typeof setTimeout>;
-  timerStarted: boolean;
-  timerExpired: boolean;
-  lastInputEpoch: number;
-  lastInputResetEpoch: number;
-  lastTermiosEpoch: number;
-  interrupted: boolean;
-  settled: boolean;
-}
-
-interface WriteWaiter {
-  readonly kind: "write";
-  readonly imageKey: number;
-  readonly caller: TtyCaller;
-  readonly role: TtyRole;
-  readonly bytes: Uint8Array;
-  readonly park: TtyParkContext;
-  interrupted: boolean;
-  settled: boolean;
-}
-
-interface DrainWaiter {
-  readonly kind: "drain";
-  readonly imageKey: number;
-  readonly caller: TtyCaller;
-  readonly role: TtyRole;
-  readonly termios?: Termios;
-  readonly flushInput: boolean;
-  readonly park: TtyParkContext;
-  interrupted: boolean;
-  settled: boolean;
-}
-
-type TtyWaiter = ReadWaiter | WriteWaiter | DrainWaiter;
 
 const MAX_TTY_ENDPOINT_ID = 0xffff_ffff;
 
@@ -745,7 +709,7 @@ export class TtyController {
 
     park.onPark();
     const waiter: ReadWaiter = {
-      kind: "read",
+      kind: TtyWaiterKind.READ,
       imageKey: caller.imageKey,
       caller,
       role: entry.role,
@@ -790,7 +754,7 @@ export class TtyController {
 
     park.onPark();
     entry.pair.waiters.push({
-      kind: "write",
+      kind: TtyWaiterKind.WRITE,
       imageKey: caller.imageKey,
       caller,
       role: entry.role,
@@ -971,7 +935,7 @@ export class TtyController {
       if (!park) return { kind: "done", result: -EAGAIN };
       park.onPark();
       pair.waiters.push({
-        kind: "drain",
+        kind: TtyWaiterKind.DRAIN,
         imageKey: caller.imageKey,
         caller,
         role: entry.role,
@@ -1037,7 +1001,7 @@ export class TtyController {
       if (!park) return { kind: "done", result: -EAGAIN };
       park.onPark();
       pair.waiters.push({
-        kind: "drain",
+        kind: TtyWaiterKind.DRAIN,
         imageKey: caller.imageKey,
         caller,
         role: entry.role,
@@ -1326,8 +1290,8 @@ export class TtyController {
       waiter.settled = true;
       return "removed";
     }
-    if (waiter.kind === "drain") return this.tryAdvanceDrain(pair, waiter);
-    if (waiter.kind === "write") return this.tryAdvanceWrite(pair, waiter);
+    if (waiter.kind === TtyWaiterKind.DRAIN) return this.tryAdvanceDrain(pair, waiter);
+    if (waiter.kind === TtyWaiterKind.WRITE) return this.tryAdvanceWrite(pair, waiter);
     return this.tryAdvanceRead(pair, waiter);
   }
 
@@ -1517,7 +1481,7 @@ export class TtyController {
   }
 
   private clearWaiterTimer(waiter: TtyWaiter): void {
-    if (waiter.kind !== "read" || waiter.timer === undefined) return;
+    if (waiter.kind !== TtyWaiterKind.READ || waiter.timer === undefined) return;
     const clearTimer =
       this.host.clearTimeout ??
       ((handle: ReturnType<typeof setTimeout>) => {
@@ -1601,7 +1565,9 @@ export class TtyController {
       this.clearWaiterTimer(waiter);
       if (!waiter.settled && waiter.park.tryClaim()) {
         waiter.settled = true;
-        waiter.park.complete(waiter.kind === "read" && waiter.keepOpenOnSlaveHup ? 0 : -EIO);
+        waiter.park.complete(
+          waiter.kind === TtyWaiterKind.READ && waiter.keepOpenOnSlaveHup ? 0 : -EIO,
+        );
       }
     }
     pair.waiters.length = 0;

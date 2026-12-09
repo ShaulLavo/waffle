@@ -54,7 +54,7 @@ import {
 } from "../../vfs/kernel/slot-table.js";
 import { socketKernelRightsToWasiMask } from "../../vfs/kernel/socket-rights.js";
 import type { OpenOptions } from "../../vfs/types.js";
-import type { PipeMode } from "../pipes.js";
+import { PipeMode } from "../pipe/control.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import type { WorkerDescriptorBinding } from "../worker-client.js";
 import { UntransferableReason, type CommittedResource, type WirePipe } from "./attachment.js";
@@ -394,7 +394,7 @@ function buildInitialGuestFds(
     }
     const pipeMode = pipeModeOf(resource);
     if (pipeMode !== undefined) {
-      rightsBase &= pipeMode === "read" ? ~RIGHT_FD_WRITE : ~RIGHT_FD_READ;
+      rightsBase &= pipeMode === PipeMode.READ ? ~RIGHT_FD_WRITE : ~RIGHT_FD_READ;
     } else if (resource?.kind === SyntheticKind.MACHINE_ID_FILE) {
       flags |= StageGuestFdFlag.IS_MACHINE_ID;
     } else if (resource?.kind === ResourceKind.UNTRANSFERABLE) {

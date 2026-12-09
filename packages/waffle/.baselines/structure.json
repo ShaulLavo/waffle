@@ -21,19 +21,9 @@
       "reason": "raw \"pending\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
-      "key": "scattered-string-domain .::read",
-      "allowance": 30,
-      "reason": "raw \"read\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::retiring",
       "allowance": 5,
       "reason": "raw \"retiring\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::write",
-      "allowance": 20,
-      "reason": "raw \"write\" literals predate scattered-string-domain; move them into a named const domain"
     }
   ]
 }

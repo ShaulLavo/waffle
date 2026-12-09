@@ -44,4 +44,4 @@ with its own build and lifecycle machinery. Later guest UDP needs the same serve
   suite and the browser tests.
 - The Safari runner builds the same script for the Mac's own target. That binary serves loopback tests
   only and never ships.
-- Guest UDP through the relay needs its own ADR before any UDP code lands.
+- Guest UDP and DNS through the relay are decided in [ADR 008](008-guest-udp-and-dns-through-the-relay.md).

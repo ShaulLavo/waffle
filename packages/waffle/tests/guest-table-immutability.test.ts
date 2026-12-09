@@ -6,6 +6,7 @@ import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
+import { PipeMode } from "../proc/pipe/control.js";
 import { GroupPlan } from "../memory/reservations.js";
 import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js";
 import { FilesystemWait } from "../proc/abi/poll.js";
@@ -19,7 +20,7 @@ import { ObservationSourceKind } from "../proc/types.js";
 import { OfdResourceKind } from "../vfs/kernel/ofd.js";
 import { restoreInodeMetadata } from "../vfs/permissions.js";
 import { SignalDispatchKind } from "../core/control/signal-restart.js";
-import { WatchBatchKind } from "../core/watch-batch-kind.js";
+import { WatchBatchKind, WatchDrainKind } from "../core/watch-batch-kind.js";
 import { Errno } from "../vfs/errno.js";
 import { GrantTarget } from "../vfs/kernel/grant.js";
 import { PollEvent } from "../vfs/kernel/readiness.js";
@@ -58,7 +59,7 @@ import {
   WatchChangeKind,
 } from "../vfs/types.js";
 import { CachedStatKind } from "../vfs/wasi/handle-records.js";
-import { KernelRequestType, RemoteMethod } from "../vfs/worker/protocol.js";
+import { KernelRequestType, RemoteMethod, RemoteValueKind } from "../vfs/worker/protocol.js";
 
 // Guest JavaScript shares the Worker realm and can import any module the runtime loads, so a table
 // that runtime code branches on must refuse writes, new keys and deletes.
@@ -118,6 +119,9 @@ const TABLES: Readonly<Record<string, object>> = {
   DeviceEndpoint,
   EndpointInstallFlag,
   PipeDirection,
+  PipeMode,
+  WatchDrainKind,
+  RemoteValueKind,
   NetRequestType,
   GraphicsMessage,
   GuestCommand,
