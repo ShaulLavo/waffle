@@ -22,6 +22,7 @@ import type {
   SlotCacheSnapshot,
   SlotGrantView,
 } from "./filesystem.js";
+import { EBADF, ESTALE } from "./control/errno.js";
 
 export interface Readiness {
   readable: boolean;
@@ -1111,7 +1112,7 @@ export class DescriptorTable {
       this.#applyGrant(entry, grant);
       return 0;
     }
-    if (grant === -8 || grant === -72) this.#evictStale(fd, entry);
+    if (grant === -EBADF || grant === -ESTALE) this.#evictStale(fd, entry);
     return -grant;
   }
   /** Retain before replacing, including when both bindings already share the description. */

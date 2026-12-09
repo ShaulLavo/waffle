@@ -8,7 +8,11 @@ import type { VfsGuestClient } from "./guest-client.js";
 import { encodeDupFlags, type GuestDupOptions } from "./guest-client-encoding.js";
 import { NarrowGrantFlag, OpenFlagBit, VfsOpcode } from "./lane-layout.js";
 
-/** Fixed head of a `DESCRIBE_SLOT` / `NARROW_GRANT` reply payload; the preopen name follows. */
+/**
+ * Fixed head of a slot description, the payload of `DESCRIBE_SLOT`, `NARROW_GRANT`, `DUP` and
+ * grant-carrying `OPENAT` replies; the preopen name follows. The slot generation the grant was read
+ * at travels here, never in `res`, which some of those replies use for the new fd.
+ */
 const DescriptionLayout = {
   BASE: 0,
   INHERITING: 8,
@@ -17,7 +21,8 @@ const DescriptionLayout = {
   KIND: 24,
   FLAGS: 28,
   ACCESS: 32,
-  BYTES: 36,
+  GENERATION: 36,
+  BYTES: 40,
 } as const;
 
 const DescriptionFlag = {
@@ -25,14 +30,23 @@ const DescriptionFlag = {
   PREOPEN: 2,
 } as const;
 
-/** Encode `description` into `dst` and return the payload length; `res` carries the generation. */
-export function encodeSlotDescription(description: SlotDescription, dst: Uint8Array): number {
-  const preopen = description.grant.preopen;
-  const name = preopen === undefined ? undefined : encodePathBytes(preopen);
-  const length = DescriptionLayout.BYTES + (name?.byteLength ?? 0);
-  if (length > dst.byteLength) {
+/**
+ * Throw `ENAMETOOLONG` unless a description naming `preopen` fits `capacity` payload bytes. A
+ * handler that changes a slot checks this before committing, so the reply cannot fail afterwards.
+ */
+export function assertDescriptionFits(preopen: string | undefined, capacity: number): void {
+  const nameBytes = preopen === undefined ? 0 : encodePathBytes(preopen).byteLength;
+  if (DescriptionLayout.BYTES + nameBytes > capacity) {
     throw new VfsErrnoError(Errno.ENAMETOOLONG, "Preopen name exceeds the reply payload");
   }
+}
+
+/** Encode `description` into `dst` and return the payload length. */
+export function encodeSlotDescription(description: SlotDescription, dst: Uint8Array): number {
+  const preopen = description.grant.preopen;
+  assertDescriptionFits(preopen, dst.byteLength);
+  const name = preopen === undefined ? undefined : encodePathBytes(preopen);
+  const length = DescriptionLayout.BYTES + (name?.byteLength ?? 0);
   const view = new DataView(dst.buffer, dst.byteOffset, DescriptionLayout.BYTES);
   view.setBigUint64(DescriptionLayout.BASE, description.grant.base, true);
   view.setBigUint64(DescriptionLayout.INHERITING, description.grant.inheriting, true);
@@ -44,16 +58,13 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (name) flags |= DescriptionFlag.PREOPEN;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
+  view.setInt32(DescriptionLayout.GENERATION, description.generation, true);
   if (name) dst.set(name, DescriptionLayout.BYTES);
   return length;
 }
 
 /** Decode a `DESCRIBE_SLOT` / `NARROW_GRANT` reply for slot `fd`. */
-function decodeSlotDescription(
-  fd: number,
-  generation: bigint,
-  payload: Uint8Array,
-): SlotDescription {
+function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription {
   if (payload.byteLength < DescriptionLayout.BYTES) {
     throw new VfsErrnoError(Errno.EIO, "Truncated slot description");
   }
@@ -68,7 +79,7 @@ function decodeSlotDescription(
   };
   return {
     fd,
-    generation: Number(BigInt.asIntN(32, generation)),
+    generation: view.getInt32(DescriptionLayout.GENERATION, true),
     slotIncarnation: view.getUint32(DescriptionLayout.INCARNATION, true),
     kind: view.getUint32(DescriptionLayout.KIND, true) as SlotKindValue,
     endpointId: view.getUint32(DescriptionLayout.ENDPOINT, true),
@@ -189,5 +200,5 @@ export function decodeSlotReply(
   if (reply.errno !== 0) {
     throw new VfsErrnoError(reply.errno as ErrnoCode, `Slot ${fd} grant request failed`);
   }
-  return decodeSlotDescription(fd, reply.res, reply.payload);
+  return decodeSlotDescription(fd, reply.payload);
 }

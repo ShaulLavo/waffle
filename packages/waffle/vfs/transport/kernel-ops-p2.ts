@@ -19,7 +19,7 @@ import {
   VfsOpcode,
   type LaneView,
 } from "./lane-layout.js";
-import { encodeSlotDescription } from "./slot-description.js";
+import { assertDescriptionFits, encodeSlotDescription } from "./slot-description.js";
 import { decodePathBytes } from "../../core/path-bytes.js";
 
 export interface Phase2OpRequest {
@@ -116,19 +116,21 @@ function handleDescribeSlot(host: Phase2DispatchHost, pid: number, req: Phase2Op
   const proc = host.processTable.requireProcess(pid);
   const description = proc.fds.describe(Number(req.arg0), expectedSlotIncarnation(req.arg1));
   const length = encodeSlotDescription(description, host.getPayloadView());
-  host.finishOk(BigInt(description.generation), length);
+  host.finishOk(BigInt(description.fd), length);
 }
 
 function handleNarrowGrant(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
   const proc = host.processTable.requireProcess(pid);
   const preopen = req.payload.byteLength > 0 ? decodePathBytes(req.payload) : undefined;
+  const payload = host.getPayloadView();
+  assertDescriptionFits(preopen, payload.byteLength);
   const description = proc.fds.narrowGrant(Number(req.arg0 & 0xffff_ffffn), req.arg1, req.arg2, {
     ...(preopen === undefined ? {} : { preopen }),
     expectedIncarnation: expectedSlotIncarnation(req.arg0 >> 32n),
     kernelRights: (req.flags & NarrowGrantFlag.KERNEL_RIGHTS) !== 0,
   });
-  const length = encodeSlotDescription(description, host.getPayloadView());
-  host.finishOk(BigInt(description.generation), length);
+  const length = encodeSlotDescription(description, payload);
+  host.finishOk(BigInt(description.fd), length);
 }
 
 function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {

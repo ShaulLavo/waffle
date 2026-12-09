@@ -35,6 +35,7 @@ import {
   describeSlot,
   grantOpenFlag,
   grantOpenPayload,
+  narrowSlotGrant,
 } from "../vfs/transport/slot-description.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import type { CallerContext } from "../vfs/types.js";
@@ -246,6 +247,56 @@ test("B's cached file grant loses fd_filestat_get when A keeps only read and pol
     expect(describeSlot(b.fs.client, kernelFd).grant.base & RIGHT_FD_FILESTAT_GET).toBe(0n);
     expect(b.call("fd_filestat_get", fileB, FILESTAT_OUT)).toBe(WASI_ENOTCAPABLE);
     expect(b.fdstat(fileB)).toEqual({ errno: 0, base: kept, inheriting: 0n });
+  });
+});
+
+/** Count the `DESCRIBE_SLOT` calls lane `lane` makes from now on. */
+function countDescribes(lane: Lane): { readonly count: number } {
+  const client = lane.fs.client;
+  const invoke = client.invokeSync.bind(client);
+  const counter = { count: 0 };
+  client.invokeSync = (opcode, ...rest) => {
+    if (opcode === VfsOpcode.DESCRIBE_SLOT) counter.count++;
+    return invoke(opcode, ...rest);
+  };
+  return counter;
+}
+
+test("B binds a dup and a path_open at the slot's real generation, with no describe call", () => {
+  withSiblingLanes((_a, b) => {
+    const describes = countDescribes(b);
+    const opened = b.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET, 0n);
+    if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
+    expect(b.fdstat(opened.fd).errno).toBe(0);
+    expect(b.call("fd_filestat_get", opened.fd, FILESTAT_OUT)).toBe(0);
+    const duplicate = b.wasi.descriptors.dup(opened.fd);
+    expect(b.fdstat(duplicate).errno).toBe(0);
+    expect(b.call("fd_filestat_get", duplicate, FILESTAT_OUT)).toBe(0);
+    expect(describes.count).toBe(0);
+  });
+});
+
+test("a narrowing that lands the slot generation on B's dup fd number still reaches B", () => {
+  withSiblingLanes((a, b) => {
+    const opened = b.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET, 0n);
+    if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
+    // Dup until the new slot's number is even and ahead of its generation: generations move in
+    // steps of two, so A's narrowing can then land the generation exactly on the fd number.
+    let duplicate = b.wasi.descriptors.dup(opened.fd);
+    let kernelFd = descriptorKernelFd(b.wasi.descriptors.get(duplicate)!)!;
+    while (kernelFd % 2 !== 0 || b.fs.client.readSlot(kernelFd)!.generation >= kernelFd) {
+      duplicate = b.wasi.descriptors.dup(opened.fd);
+      kernelFd = descriptorKernelFd(b.wasi.descriptors.get(duplicate)!)!;
+    }
+    expect(b.fdstat(duplicate).base).toBe(RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET);
+    const full = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET;
+    while (b.fs.client.readSlot(kernelFd)!.generation < kernelFd - 2) {
+      narrowSlotGrant(a.fs.client, kernelFd, full, 0n);
+    }
+    const narrowed = narrowSlotGrant(a.fs.client, kernelFd, RIGHT_FD_READ, 0n);
+    expect(narrowed.generation).toBe(kernelFd);
+    expect(b.fdstat(duplicate)).toEqual({ errno: 0, base: RIGHT_FD_READ, inheriting: 0n });
+    expect(b.call("fd_filestat_get", duplicate, FILESTAT_OUT)).toBe(WASI_ENOTCAPABLE);
   });
 });
 

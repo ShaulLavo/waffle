@@ -25,6 +25,7 @@ import { atomicsLoad, atomicsStore } from "../../proc/intrinsics/core.js";
 import { isCanonicalPath } from "../../core/path-bytes.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { EBADF } from "../../core/control/errno.js";
 import { FD_FLAG_CLOEXEC, type SlotDescription } from "../kernel/ofd.js";
 import type { SharedSlotSnapshot } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
@@ -542,12 +543,12 @@ export function createVfsDescriptorControl(
     },
     describeGrant: (handle) => {
       const info = host.inspectOpenHandle(handle);
-      if (!info) return -8;
+      if (!info) return -EBADF;
       return grantCall(() => describeSlot(client, info.fd, info.slotIncarnation ?? 0));
     },
     narrowGrant: (handle, base, inheriting, options) => {
       const info = host.inspectOpenHandle(handle);
-      if (!info) return -8;
+      if (!info) return -EBADF;
       return grantCall(() =>
         narrowSlotGrant(client, info.fd, base, inheriting, info.slotIncarnation ?? 0, options),
       );
