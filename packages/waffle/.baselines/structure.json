@@ -1,19 +1,9 @@
 {
   "entries": [
     {
-      "key": "scattered-string-domain .::byte-backed",
-      "allowance": 7,
-      "reason": "raw \"byte-backed\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::call",
       "allowance": 2,
       "reason": "raw \"call\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::close",
-      "allowance": 5,
-      "reason": "raw \"close\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
       "key": "scattered-string-domain .::current",
@@ -36,29 +26,9 @@
       "reason": "raw \"exec\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
-      "key": "scattered-string-domain .::guest",
-      "allowance": 13,
-      "reason": "raw \"guest\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::join",
-      "allowance": 2,
-      "reason": "raw \"join\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::lookup",
-      "allowance": 4,
-      "reason": "raw \"lookup\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::none",
       "allowance": 4,
       "reason": "raw \"none\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::open",
-      "allowance": 30,
-      "reason": "raw \"open\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
       "key": "scattered-string-domain .::pending",
@@ -72,7 +42,7 @@
     },
     {
       "key": "scattered-string-domain .::read",
-      "allowance": 34,
+      "allowance": 32,
       "reason": "raw \"read\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
@@ -81,18 +51,8 @@
       "reason": "raw \"retiring\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
-      "key": "scattered-string-domain .::shutdown",
-      "allowance": 3,
-      "reason": "raw \"shutdown\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::stop",
-      "allowance": 2,
-      "reason": "raw \"stop\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::write",
-      "allowance": 23,
+      "allowance": 20,
       "reason": "raw \"write\" literals predate scattered-string-domain; move them into a named const domain"
     }
   ]
