@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import {
   buildFunctionCfg,
+  InstrKind,
   computeMayThrow,
   forkProfileImports,
   parseForkModule,
@@ -13,15 +14,17 @@ import {
   type FunctionCfg,
   type ModuleModel,
 } from "./program-fork-wasm.ts";
+import { WasmImportModule } from "./wasm-format.ts";
 
-export type ForkProfileVerification = "required" | "none";
+export const ForkProfileMode = { Required: "required", None: "none" } as const;
+export type ForkProfileVerification = (typeof ForkProfileMode)[keyof typeof ForkProfileMode];
 
 function isCallInstr(instr: DecodedInstr): boolean {
   return (
-    instr.kind === "call" ||
-    instr.kind === "return_call" ||
-    instr.kind === "call_indirect" ||
-    instr.kind === "return_call_indirect"
+    instr.kind === InstrKind.Call ||
+    instr.kind === InstrKind.ReturnCall ||
+    instr.kind === InstrKind.CallIndirect ||
+    instr.kind === InstrKind.ReturnCallIndirect
   );
 }
 
@@ -30,7 +33,7 @@ function landingCallSites(fn: DecodedFunction, landingTargets: ReadonlySet<numbe
   for (let index = 0; index < fn.instrs.length; index++) {
     const instr = fn.instrs[index]!;
     if (
-      (instr.kind === "call" || instr.kind === "return_call") &&
+      (instr.kind === InstrKind.Call || instr.kind === InstrKind.ReturnCall) &&
       landingTargets.has(instr.index!)
     ) {
       sites.push(index);
@@ -54,14 +57,14 @@ function verifyFrameFreeLandingHelper(
   );
   if (stackPointerGlobal >= 0) {
     const hasSpMutation = fn.instrs.some(
-      (instr) => instr.kind === "global_set" && instr.index === stackPointerGlobal,
+      (instr) => instr.kind === InstrKind.GlobalSet && instr.index === stackPointerGlobal,
     );
     assert.ok(
       !hasSpMutation,
       `${path}: fork landing helper ${fn.name} allocates a post-snapshot stack frame`,
     );
     const readsSp = fn.instrs.some(
-      (instr) => instr.kind === "global_get" && instr.index === stackPointerGlobal,
+      (instr) => instr.kind === InstrKind.GlobalGet && instr.index === stackPointerGlobal,
     );
     assert.ok(
       !readsSp,
@@ -87,7 +90,7 @@ function verifyFrameFreeLandingHelper(
   for (const node of postNodes) {
     const instr = fn.instrs[node]!;
     assert.ok(
-      instr.kind !== "mem_load" && instr.kind !== "mem_copy",
+      instr.kind !== InstrKind.MemLoad && instr.kind !== InstrKind.MemCopy,
       `${path}: fork landing helper ${fn.name} reads linear memory after fork_restore`,
     );
     assert.ok(
@@ -228,7 +231,13 @@ function mergeIntoState(
   }
 }
 
-type AnalysisMode = "pre" | "child" | "catch" | "restored";
+const AnalysisMode = {
+  Pre: "pre",
+  Child: "child",
+  Catch: "catch",
+  Restored: "restored",
+} as const;
+type AnalysisMode = (typeof AnalysisMode)[keyof typeof AnalysisMode];
 
 interface AnalysisContext {
   readonly path: string;
@@ -267,15 +276,15 @@ function pushSafeMany(state: AbstractState, count: number): void {
 }
 
 function checkNoPostStack(ctx: AnalysisContext, values: readonly number[], reason: string): void {
-  if (ctx.mode !== "catch" && ctx.mode !== "restored") return;
-  const phaseLabel = ctx.mode === "catch" ? "path" : "continuation";
+  if (ctx.mode !== AnalysisMode.Catch && ctx.mode !== AnalysisMode.Restored) return;
+  const phaseLabel = ctx.mode === AnalysisMode.Catch ? "path" : "continuation";
   for (const value of values) {
     assert.notEqual(
       value,
       PROV_POST_STACK,
       `${ctx.path}: fork landing ${phaseLabel} in ${ctx.fn.name} ${reason}`,
     );
-    if (ctx.mode === "catch") {
+    if (ctx.mode === AnalysisMode.Catch) {
       const belowSnapshot = isOffsetProv(value) && offsetFromProv(value) < ctx.snapOffset;
       assert.ok(
         value !== PROV_DYN_PRE && !belowSnapshot,
@@ -323,17 +332,17 @@ function exceptionStateForEdge(
   }
   const calleeMayClobberSp =
     ctx.stackPointerGlobal >= 0 &&
-    (srcInstr.kind === "call" || srcInstr.kind === "call_indirect");
+    (srcInstr.kind === InstrKind.Call || srcInstr.kind === InstrKind.CallIndirect);
   let nextSp = state.sp;
   let restoreTargetOffset = state.restoreTargetOffset;
   if (calleeMayClobberSp) {
-    nextSp = ctx.mode === "pre" ? PROV_DYN_PRE : PROV_POST_STACK;
-    if (ctx.mode === "restored") {
+    nextSp = ctx.mode === AnalysisMode.Pre ? PROV_DYN_PRE : PROV_POST_STACK;
+    if (ctx.mode === AnalysisMode.Restored) {
       const slot = ctx.tryIndexByStart.get(edge.tryStartIdx);
       const entrySp = slot === undefined ? PROV_BOTTOM : state.tryEntrySp[slot]!;
       restoreTargetOffset = isOffsetProv(entrySp) ? offsetFromProv(entrySp) : undefined;
     }
-  } else if (ctx.mode === "restored" && isOffsetProv(state.sp)) {
+  } else if (ctx.mode === AnalysisMode.Restored && isOffsetProv(state.sp)) {
     restoreTargetOffset = offsetFromProv(state.sp);
   }
   return {
@@ -354,7 +363,10 @@ function evalOffsetArithmetic(
   constOperand: number,
 ): number {
   const next = isSub ? baseOffset - constOperand : baseOffset + constOperand;
-  if ((ctx.mode === "child" || ctx.mode === "catch") && next < ctx.snapOffset) {
+  if (
+    (ctx.mode === AnalysisMode.Child || ctx.mode === AnalysisMode.Catch) &&
+    next < ctx.snapOffset
+  ) {
     return PROV_POST_STACK;
   }
   return provFromOffset(next);
@@ -374,7 +386,9 @@ function evalStackArithmetic(
     return evalOffsetArithmetic(ctx, false, offsetFromProv(rhs.prov), lhs.constVal);
   }
   if (isStackBase(lhs.prov) || (!isSub && isStackBase(rhs.prov))) {
-    return ctx.mode === "child" || ctx.mode === "catch" ? PROV_POST_STACK : PROV_DYN_PRE;
+    return ctx.mode === AnalysisMode.Child || ctx.mode === AnalysisMode.Catch
+      ? PROV_POST_STACK
+      : PROV_DYN_PRE;
   }
   return PROV_SAFE;
 }
@@ -393,12 +407,12 @@ function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractSta
   const { prov } = popValue(state);
   const instr = ctx.fn.instrs[index]!;
   if (instr.index !== ctx.stackPointerGlobal) return;
-  if (ctx.mode === "pre") {
+  if (ctx.mode === AnalysisMode.Pre) {
     if (isOffsetProv(prov)) ctx.preFrameOffsets.add(offsetFromProv(prov));
     state.sp = prov;
     return;
   }
-  if (ctx.mode === "catch") {
+  if (ctx.mode === AnalysisMode.Catch) {
     assert.ok(
       isValidPreFrameWrite(prov, ctx.snapOffset, ctx.preFrameOffsets),
       `${ctx.path}: fork landing path in ${ctx.fn.name} writes non-pre-snapshot value to __stack_pointer before fork_restore`,
@@ -406,14 +420,14 @@ function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractSta
     state.sp = prov;
     return;
   }
-  if (ctx.mode === "child") {
+  if (ctx.mode === AnalysisMode.Child) {
     if (isOffsetProv(prov) && offsetFromProv(prov) >= ctx.snapOffset) {
       state.sp = prov;
       return;
     }
     state.sp = PROV_POST_STACK;
     const prev = index > 0 ? ctx.fn.instrs[index - 1] : undefined;
-    if (prev && (prev.kind === "local_get" || prev.kind === "local_tee")) {
+    if (prev && (prev.kind === InstrKind.LocalGet || prev.kind === InstrKind.LocalTee)) {
       state.locals[prev.index!] = PROV_POST_STACK;
       state.localConsts[prev.index!] = undefined;
     }
@@ -439,7 +453,7 @@ function handleGlobalSet(ctx: AnalysisContext, index: number, state: AbstractSta
 }
 
 function checkSpNormalized(ctx: AnalysisContext, state: AbstractState, reason: string): void {
-  if (ctx.mode !== "restored" || ctx.stackPointerGlobal < 0) return;
+  if (ctx.mode !== AnalysisMode.Restored || ctx.stackPointerGlobal < 0) return;
   assert.ok(
     isOffsetProv(state.sp),
     `${ctx.path}: fork landing continuation in ${ctx.fn.name} ${reason}`,
@@ -447,7 +461,7 @@ function checkSpNormalized(ctx: AnalysisContext, state: AbstractState, reason: s
 }
 
 function checkSpAtExit(ctx: AnalysisContext, state: AbstractState, reason: string): void {
-  if (ctx.mode !== "restored" || ctx.stackPointerGlobal < 0) return;
+  if (ctx.mode !== AnalysisMode.Restored || ctx.stackPointerGlobal < 0) return;
   assert.equal(
     state.sp,
     PROV_OFFSET_ZERO,
@@ -457,44 +471,44 @@ function checkSpAtExit(ctx: AnalysisContext, state: AbstractState, reason: strin
 
 function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractState): boolean {
   const instr = ctx.fn.instrs[index]!;
-  if (instr.kind === "call" || instr.kind === "return_call") {
+  if (instr.kind === InstrKind.Call || instr.kind === InstrKind.ReturnCall) {
     const sig = ctx.model.types[ctx.model.funcTypes[instr.index!]!]!;
     const args = popMany(state, sig.params.length);
     checkNoPostStack(ctx, args, "passes a post-snapshot stack address to a callee");
-    if (instr.kind === "return_call") {
+    if (instr.kind === InstrKind.ReturnCall) {
       checkSpAtExit(ctx, state, "calls a function with an unnormalized __stack_pointer");
     } else if (index !== ctx.site) {
       checkSpNormalized(ctx, state, "calls a function with an unnormalized __stack_pointer");
     }
-    if (instr.kind === "call") pushSafeMany(state, sig.results.length);
+    if (instr.kind === InstrKind.Call) pushSafeMany(state, sig.results.length);
     return true;
   }
-  if (instr.kind === "call_indirect" || instr.kind === "return_call_indirect") {
+  if (instr.kind === InstrKind.CallIndirect || instr.kind === InstrKind.ReturnCallIndirect) {
     const sig = ctx.model.types[instr.index!]!;
     const args = popMany(state, sig.params.length + 1);
     checkNoPostStack(ctx, args, "passes a post-snapshot stack address to an indirect callee");
-    if (instr.kind === "return_call_indirect") {
+    if (instr.kind === InstrKind.ReturnCallIndirect) {
       checkSpAtExit(ctx, state, "calls an indirect function with an unnormalized __stack_pointer");
     } else {
       checkSpNormalized(ctx, state, "calls an indirect function with an unnormalized __stack_pointer");
     }
-    if (instr.kind === "call_indirect") pushSafeMany(state, sig.results.length);
+    if (instr.kind === InstrKind.CallIndirect) pushSafeMany(state, sig.results.length);
     return true;
   }
-  if (instr.kind === "mem_load") {
+  if (instr.kind === InstrKind.MemLoad) {
     const args = popMany(state, instr.pops ?? 1);
     checkNoPostStack(ctx, args, "reads linear memory through a post-snapshot stack address");
     pushSafeMany(state, instr.pushes ?? 1);
     return true;
   }
-  if (instr.kind === "mem_store") {
+  if (instr.kind === InstrKind.MemStore) {
     const args = popMany(state, instr.pops ?? 2);
-    if (ctx.mode === "restored") {
+    if (ctx.mode === AnalysisMode.Restored) {
       checkNoPostStack(ctx, args, "writes linear memory using a post-snapshot stack address");
     }
     return true;
   }
-  if (instr.kind === "mem_copy") {
+  if (instr.kind === InstrKind.MemCopy) {
     const args = popMany(state, instr.pops ?? 3);
     checkNoPostStack(ctx, args, "copies linear memory using a post-snapshot stack address");
     return true;
@@ -505,7 +519,7 @@ function handleCallOrMem(ctx: AnalysisContext, index: number, state: AbstractSta
 function applyNonControlEffect(ctx: AnalysisContext, index: number, state: AbstractState): void {
   const instr = ctx.fn.instrs[index]!;
   if (handleCallOrMem(ctx, index, state)) return;
-  if (instr.kind === "local_get") {
+  if (instr.kind === InstrKind.LocalGet) {
     pushValue(
       state,
       state.locals[instr.index!] ?? PROV_SAFE,
@@ -513,20 +527,20 @@ function applyNonControlEffect(ctx: AnalysisContext, index: number, state: Abstr
     );
     return;
   }
-  if (instr.kind === "local_set") {
+  if (instr.kind === InstrKind.LocalSet) {
     const value = popValue(state);
     state.locals[instr.index!] = value.prov;
     state.localConsts[instr.index!] = value.constVal;
     return;
   }
-  if (instr.kind === "local_tee") {
+  if (instr.kind === InstrKind.LocalTee) {
     const value = popValue(state);
     state.locals[instr.index!] = value.prov;
     state.localConsts[instr.index!] = value.constVal;
     pushValue(state, value.prov, value.constVal);
     return;
   }
-  if (instr.kind === "global_get") {
+  if (instr.kind === InstrKind.GlobalGet) {
     if (instr.index === ctx.stackPointerGlobal) {
       checkSpNormalized(ctx, state, "reads an unnormalized __stack_pointer");
       pushValue(state, state.sp);
@@ -535,32 +549,32 @@ function applyNonControlEffect(ctx: AnalysisContext, index: number, state: Abstr
     pushValue(state, PROV_SAFE);
     return;
   }
-  if (instr.kind === "global_set") {
+  if (instr.kind === InstrKind.GlobalSet) {
     handleGlobalSet(ctx, index, state);
     return;
   }
-  if (instr.kind === "i32_const") {
+  if (instr.kind === InstrKind.I32Const) {
     pushValue(state, PROV_SAFE, instr.constValue);
     return;
   }
-  if (instr.kind === "i32_add" || instr.kind === "i32_sub") {
+  if (instr.kind === InstrKind.I32Add || instr.kind === InstrKind.I32Sub) {
     const rhs = popValue(state);
     const lhs = popValue(state);
-    pushValue(state, evalStackArithmetic(ctx, instr.kind === "i32_sub", lhs, rhs));
+    pushValue(state, evalStackArithmetic(ctx, instr.kind === InstrKind.I32Sub, lhs, rhs));
     return;
   }
-  if (instr.kind === "select") {
+  if (instr.kind === InstrKind.Select) {
     popValue(state);
     const val2 = popValue(state).prov;
     const val1 = popValue(state).prov;
     pushValue(state, joinProv(val1, val2));
     return;
   }
-  if (instr.kind === "drop") {
+  if (instr.kind === InstrKind.Drop) {
     popValue(state);
     return;
   }
-  if (instr.kind === "other") {
+  if (instr.kind === InstrKind.Other) {
     const operands = popMany(state, instr.pops ?? 0);
     const tainted = operands.includes(PROV_POST_STACK);
     for (let idx = 0; idx < (instr.pushes ?? 0); idx++) {
@@ -598,21 +612,21 @@ function propagateControlSuccessors(
 ): void {
   const instr = ctx.fn.instrs[index]!;
   if (
-    instr.kind === "block" ||
-    instr.kind === "loop" ||
-    instr.kind === "if" ||
-    instr.kind === "try_table"
+    instr.kind === InstrKind.Block ||
+    instr.kind === InstrKind.Loop ||
+    instr.kind === InstrKind.If ||
+    instr.kind === InstrKind.TryTable
   ) {
     const frame = ctx.cfg.blockFrames.get(index)!;
-    if (instr.kind === "if") popValue(state);
-    if (instr.kind === "try_table") recordTryEntryInState(ctx, index, state);
+    if (instr.kind === InstrKind.If) popValue(state);
+    if (instr.kind === InstrKind.TryTable) recordTryEntryInState(ctx, index, state);
     ctx.frameEntryHeight.set(frame, Math.max(0, state.stack.length - frame.paramCount));
     for (const next of ctx.cfg.normalSucc[index]!) {
       mergeFiltered(states, next, state, queue, inQueue, allowed);
     }
     return;
   }
-  if (instr.kind === "else") {
+  if (instr.kind === InstrKind.Else) {
     const frame = ctx.cfg.elseFrames.get(index)!;
     const nextState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
     const exitTarget = frame.endIdx + 1;
@@ -621,15 +635,15 @@ function propagateControlSuccessors(
     }
     return;
   }
-  if (instr.kind === "br" || instr.kind === "br_table") {
-    if (instr.kind === "br_table") popValue(state);
+  if (instr.kind === InstrKind.Br || instr.kind === InstrKind.BrTable) {
+    if (instr.kind === InstrKind.BrTable) popValue(state);
     for (const frame of ctx.cfg.branchTargets.get(index)!) {
       const targetState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
       mergeFiltered(states, frame.branchTarget, targetState, queue, inQueue, allowed);
     }
     return;
   }
-  if (instr.kind === "br_if") {
+  if (instr.kind === InstrKind.BrIf) {
     popValue(state);
     const frame = ctx.cfg.branchTargets.get(index)![0]!;
     const targetState = branchStateForFrame(state, frame, ctx.frameEntryHeight);
@@ -637,8 +651,8 @@ function propagateControlSuccessors(
     mergeFiltered(states, index + 1, state, queue, inQueue, allowed);
     return;
   }
-  if (instr.kind === "throw" || instr.kind === "throw_ref") {
-    if (instr.kind === "throw") {
+  if (instr.kind === InstrKind.Throw || instr.kind === InstrKind.ThrowRef) {
+    if (instr.kind === InstrKind.Throw) {
       const sig = ctx.model.types[ctx.model.tagTypes[instr.index!]!]!;
       popMany(state, sig.params.length);
     } else {
@@ -646,12 +660,12 @@ function propagateControlSuccessors(
     }
     return;
   }
-  if (instr.kind === "return") {
+  if (instr.kind === InstrKind.Return) {
     checkSpAtExit(ctx, state, "returns with an unnormalized __stack_pointer");
     return;
   }
-  if (instr.kind === "unreachable") return;
-  if (instr.kind === "end" && index === ctx.fn.instrs.length - 1) {
+  if (instr.kind === InstrKind.Unreachable) return;
+  if (instr.kind === InstrKind.End && index === ctx.fn.instrs.length - 1) {
     checkSpAtExit(ctx, state, "returns with an unnormalized __stack_pointer");
     return;
   }
@@ -707,7 +721,7 @@ function didPopSnapshotFrame(
   postState: AbstractState,
 ): boolean {
   const instr = ctx.fn.instrs[index]!;
-  if (instr.kind !== "global_set" || instr.index !== ctx.stackPointerGlobal) return false;
+  if (instr.kind !== InstrKind.GlobalSet || instr.index !== ctx.stackPointerGlobal) return false;
   return isOffsetProv(postState.sp) && offsetFromProv(postState.sp) > ctx.snapOffset;
 }
 
@@ -866,7 +880,7 @@ interface PreSnapshotResult {
 function buildTryIndexMap(fn: DecodedFunction): Map<number, number> {
   const map = new Map<number, number>();
   for (let index = 0; index < fn.instrs.length; index++) {
-    if (fn.instrs[index]!.kind === "try_table") map.set(index, map.size);
+    if (fn.instrs[index]!.kind === InstrKind.TryTable) map.set(index, map.size);
   }
   return map;
 }
@@ -898,7 +912,7 @@ function computePreSnapshot(
     model,
     stackPointerGlobal,
     site: beginSite,
-    mode: "pre",
+    mode: AnalysisMode.Pre,
     snapOffset: 0,
     expectedOffset: 0,
     preFrameOffsets,
@@ -945,7 +959,7 @@ function verifyBeginToRestorePair(
     model,
     stackPointerGlobal,
     site,
-    mode: "child",
+    mode: AnalysisMode.Child,
     snapOffset,
     expectedOffset: snapOffset,
     preFrameOffsets,
@@ -954,7 +968,7 @@ function verifyBeginToRestorePair(
   };
   const ctxCatch: AnalysisContext = {
     ...ctxChild,
-    mode: "catch",
+    mode: AnalysisMode.Catch,
   };
   const stopOnFramePop = beginSite !== site && beginIsSite && siteOwnOffset !== undefined;
   const landingState = runChildAndCatchWorklist(
@@ -973,7 +987,7 @@ function verifyBeginToRestorePair(
     expectedOffset >= snapOffset,
     `${path}: fork landing site in ${fn.name} expects a deeper frame than snapshot`,
   );
-  const isTailLanding = fn.instrs[site]!.kind === "return_call";
+  const isTailLanding = fn.instrs[site]!.kind === InstrKind.ReturnCall;
   const landingTargetOffset = isTailLanding ? 0 : expectedOffset;
   const restoredSeed = cloneState(landingState);
   restoredSeed.restoreTargetOffset = undefined;
@@ -987,7 +1001,7 @@ function verifyBeginToRestorePair(
   }
   const ctxRestored: AnalysisContext = {
     ...ctxCatch,
-    mode: "restored",
+    mode: AnalysisMode.Restored,
     expectedOffset,
   };
   runAbstractWorklist(ctxRestored, site, restoredSeed);
@@ -998,7 +1012,7 @@ function beginCallSites(fn: DecodedFunction, mayCallForkBegin: ReadonlySet<numbe
   const sites: number[] = [];
   for (let index = 0; index < fn.instrs.length; index++) {
     const instr = fn.instrs[index]!;
-    if (instr.kind === "call" && mayCallForkBegin.has(instr.index!)) {
+    if (instr.kind === InstrKind.Call && mayCallForkBegin.has(instr.index!)) {
       sites.push(index);
     }
   }
@@ -1086,7 +1100,10 @@ function verifyEhLandingFunction(
 
 function callsTargetSet(fn: DecodedFunction, targets: ReadonlySet<number>): boolean {
   for (const instr of fn.instrs) {
-    if ((instr.kind === "call" || instr.kind === "return_call") && targets.has(instr.index!)) {
+    if (
+      (instr.kind === InstrKind.Call || instr.kind === InstrKind.ReturnCall) &&
+      targets.has(instr.index!)
+    ) {
       return true;
     }
   }
@@ -1282,9 +1299,9 @@ export function verifyForkProfile(
   mode?: ForkProfileVerification,
 ): void {
   if (mode === undefined) return;
-  if (mode === "none") {
+  if (mode === ForkProfileMode.None) {
     const imported = WebAssembly.Module.imports(module)
-      .filter((entry) => entry.module === "runtime_proc")
+      .filter((entry) => entry.module === WasmImportModule.RuntimeProc)
       .map((entry) => entry.name);
     for (const name of forkProfileImports) {
       assert.ok(

@@ -16,6 +16,7 @@ import {
   type SpawnRequest,
 } from "../types.js";
 import { OpenAccess } from "../../core/open-access.js";
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 
 const POSIX_O_APPEND = 0x0001;
 const POSIX_O_DSYNC = 0x0002;
@@ -98,7 +99,7 @@ function parseOpenFileAction(raw: Record<string, unknown>): StageFileAction {
     ...(mode === undefined ? {} : { mode }),
   };
   return {
-    kind: "open",
+    kind: StageActionKind.OPEN,
     targetFd: fd,
     path,
     options,
@@ -112,35 +113,35 @@ function parseFileAction(raw: unknown): StageFileAction {
     throw new ProcessError(ProcessErrno.INVAL, "invalid file action");
   const action = raw as Record<string, unknown>;
   const kind = objectHasOwn(action, "kind") ? action.kind : undefined;
-  if (kind === "open") return parseOpenFileAction(action);
-  if (kind === "close") {
+  if (kind === StageActionKind.OPEN) return parseOpenFileAction(action);
+  if (kind === StageActionKind.CLOSE) {
     const fd = objectHasOwn(action, "fd") ? action.fd : undefined;
     if (!isValidFd(fd)) throw new ProcessError(ProcessErrno.INVAL, "invalid close file action");
-    return { kind: "close", fd };
+    return { kind: StageActionKind.CLOSE, fd };
   }
-  if (kind === "dup2") {
+  if (kind === StageActionKind.DUP2) {
     const oldFd = objectHasOwn(action, "oldFd") ? action.oldFd : undefined;
     const newFd = objectHasOwn(action, "newFd") ? action.newFd : undefined;
     if (!isValidFd(oldFd) || !isValidFd(newFd))
       throw new ProcessError(ProcessErrno.INVAL, "invalid dup2 file action");
-    return { kind: "dup2", oldFd, newFd };
+    return { kind: StageActionKind.DUP2, oldFd, newFd };
   }
-  if (kind === "chdir") {
+  if (kind === StageActionKind.CHDIR) {
     const path = objectHasOwn(action, "path") ? action.path : undefined;
     if (!isValidActionPath(path))
       throw new ProcessError(ProcessErrno.INVAL, "invalid chdir file action");
-    return { kind: "chdir", path };
+    return { kind: StageActionKind.CHDIR, path };
   }
-  if (kind === "fchdir") {
+  if (kind === StageActionKind.FCHDIR) {
     const fd = objectHasOwn(action, "fd") ? action.fd : undefined;
     if (!isValidFd(fd)) throw new ProcessError(ProcessErrno.INVAL, "invalid fchdir file action");
-    return { kind: "fchdir", fd };
+    return { kind: StageActionKind.FCHDIR, fd };
   }
-  if (kind === "closefrom") {
+  if (kind === StageActionKind.CLOSEFROM) {
     const lowFd = objectHasOwn(action, "lowFd") ? action.lowFd : undefined;
     if (!isValidFd(lowFd))
       throw new ProcessError(ProcessErrno.INVAL, "invalid closefrom file action");
-    return { kind: "closefrom", lowFd };
+    return { kind: StageActionKind.CLOSEFROM, lowFd };
   }
   throw new ProcessError(ProcessErrno.INVAL, "unknown file action kind");
 }

@@ -2,6 +2,7 @@ import {
   DispatchFlags,
   MAX_SIGNAL_NESTING,
   shouldRestartInterrupt,
+  SignalDispatchKind,
   type RestartClassValue,
   type SignalDispatcherHandle,
   type SignalDispatchResult,
@@ -110,17 +111,17 @@ export class SignalDispatcher implements SignalDispatcherHandle {
 
   /**
    * Iteratively invoke `__waffle_signal_dispatch()` while deliverable handled signals remain.
-   * Distinguishes `{ kind: "no-dispatcher" }` (raw Wasm guests or no bound `SignalView`),
-   * `{ kind: "deferred" }` (libc critical section active), `{ kind: "capped" }` (nesting cap,
+   * Distinguishes `{ kind: SignalDispatchKind.noDispatcher }` (raw Wasm guests or no bound `SignalView`),
+   * `{ kind: SignalDispatchKind.deferred }` (libc critical section active), `{ kind: SignalDispatchKind.capped }` (nesting cap,
    * pending fork landing, or unclaimable pending signal), and `{ kind: "dispatched", ... }`.
    */
   dispatchPendingSignals(): SignalDispatchResult {
     this.options.checkFatal();
-    if (this.options.hasPendingLanding?.()) return { kind: "capped" };
+    if (this.options.hasPendingLanding?.()) return { kind: SignalDispatchKind.capped };
     const dispatch = this.guestDispatch;
-    if (!dispatch || !this.options.signalView()) return { kind: "no-dispatcher" };
-    if (this.criticalDepth > 0) return { kind: "deferred" };
-    if (this.hostDispatchDepth >= MAX_SIGNAL_NESTING) return { kind: "capped" };
+    if (!dispatch || !this.options.signalView()) return { kind: SignalDispatchKind.noDispatcher };
+    if (this.criticalDepth > 0) return { kind: SignalDispatchKind.deferred };
+    if (this.hostDispatchDepth >= MAX_SIGNAL_NESTING) return { kind: SignalDispatchKind.capped };
     let handlersRun = 0;
     let allRestart = true;
     let emptyIterations = 0;
@@ -130,18 +131,18 @@ export class SignalDispatcher implements SignalDispatcherHandle {
       this.options.checkFatal();
       if (this.options.hasPendingLanding?.()) {
         return handlersRun > 0
-          ? { kind: "dispatched", handlersRun, allRestart }
-          : { kind: "capped" };
+          ? { kind: SignalDispatchKind.dispatched, handlersRun, allRestart }
+          : { kind: SignalDispatchKind.capped };
       }
       if (this.criticalDepth > 0) {
         return handlersRun > 0
-          ? { kind: "dispatched", handlersRun, allRestart }
-          : { kind: "deferred" };
+          ? { kind: SignalDispatchKind.dispatched, handlersRun, allRestart }
+          : { kind: SignalDispatchKind.deferred };
       }
       if (this.hostDispatchDepth >= MAX_SIGNAL_NESTING) {
         return handlersRun > 0
-          ? { kind: "dispatched", handlersRun, allRestart }
-          : { kind: "capped" };
+          ? { kind: SignalDispatchKind.dispatched, handlersRun, allRestart }
+          : { kind: SignalDispatchKind.capped };
       }
       const view = this.options.signalView();
       if (!view || !signalPending(view.signals)) break;
@@ -155,11 +156,11 @@ export class SignalDispatcher implements SignalDispatcherHandle {
       emptyIterations++;
       if (emptyIterations >= MAX_EMPTY_DISPATCH_ITERATIONS) {
         return handlersRun > 0
-          ? { kind: "dispatched", handlersRun, allRestart }
-          : { kind: "capped" };
+          ? { kind: SignalDispatchKind.dispatched, handlersRun, allRestart }
+          : { kind: SignalDispatchKind.capped };
       }
     }
-    return { kind: "dispatched", handlersRun, allRestart };
+    return { kind: SignalDispatchKind.dispatched, handlersRun, allRestart };
   }
 
   private invokeOnce(dispatch: () => number): number {

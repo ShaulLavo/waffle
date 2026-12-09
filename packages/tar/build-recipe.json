@@ -37,7 +37,7 @@
   },
   "patch": {
     "path": "patches/wasi.patch",
-    "sha256": "405c8378e377c33eaf7e783f94b209ddf52e9a92b8fe9ac9227392a877889a54"
+    "sha256": "1b18b6e71f10e44b2af91677e7d6e1bfc9f7950c1fac7976922e83e13ffdc942"
   },
   "nativeOracle": "The native executable is compiled from the same pinned libarchive 3.8.11 and zlib 1.4 sources and patch with WASI guards inactive.",
   "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest, strips names, and stages derivation and compression receipts.",

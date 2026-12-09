@@ -1,8 +1,9 @@
 // Binary-format values of core WebAssembly (plus the proposals the admission and fork tooling
-// accept). No imports, so runtime admission, linking and build tooling share one table.
+// accept). No imports, so runtime admission, linking and build tooling share one table. Tables are
+// frozen at evaluation: the module is served to guest-reachable Workers.
 
 /** Value and reference type bytes. `Ref` and `RefNull` introduce a heap type and are GC-only. */
-export const WasmValType = {
+export const WasmValType = Object.freeze({
   I32: 0x7f,
   I64: 0x7e,
   F32: 0x7d,
@@ -13,22 +14,22 @@ export const WasmValType = {
   ExternRef: 0x6f,
   RefNull: 0x63,
   Ref: 0x64,
-} as const;
+} as const);
 
 /** Leading byte of a function type entry. */
 export const WASM_FUNC_TYPE = 0x60;
 /** Block type byte of a block that produces no value. */
 export const WASM_BLOCK_VOID = 0x40;
 
-export const WasmImportKind = {
+export const WasmImportKind = Object.freeze({
   Function: 0,
   Table: 1,
   Memory: 2,
   Global: 3,
   Tag: 4,
-} as const;
+} as const);
 
-export const WasmSection = {
+export const WasmSection = Object.freeze({
   Custom: 0,
   Type: 1,
   Import: 2,
@@ -43,10 +44,10 @@ export const WasmSection = {
   Data: 11,
   DataCount: 12,
   Tag: 13,
-} as const;
+} as const);
 
 /** Single-byte opcodes. `*First` and `*Last` bound contiguous families. */
-export const WasmOp = {
+export const WasmOp = Object.freeze({
   Unreachable: 0x00,
   Nop: 0x01,
   Block: 0x02,
@@ -91,6 +92,16 @@ export const WasmOp = {
   I32Eqz: 0x45,
   I32LtS: 0x48,
   I64Eqz: 0x50,
+  /** Unary numeric runs: clz..popcnt, abs..sqrt and the conversions up to `NumericLast`. */
+  I32Clz: 0x67,
+  I32Popcnt: 0x69,
+  I64Clz: 0x79,
+  I64Popcnt: 0x7b,
+  F32Abs: 0x8b,
+  F32Sqrt: 0x91,
+  F64Abs: 0x99,
+  F64Sqrt: 0x9f,
+  I32WrapI64: 0xa7,
   I32Add: 0x6a,
   I32Sub: 0x6b,
   I32Mul: 0x6c,
@@ -105,13 +116,13 @@ export const WasmOp = {
   PrefixMisc: 0xfc,
   PrefixSimd: 0xfd,
   PrefixAtomic: 0xfe,
-} as const;
+} as const);
 
 /** Global mutability byte. */
-export const WasmMutability = { Const: 0, Var: 1 } as const;
+export const WasmMutability = Object.freeze({ Const: 0, Var: 1 } as const);
 
 /** Element segment flag values (binary format, bulk-memory and reference-types encodings). */
-export const WasmElemSegment = {
+export const WasmElemSegment = Object.freeze({
   ActiveFuncs: 0,
   PassiveFuncs: 1,
   ActiveTableFuncs: 2,
@@ -120,21 +131,21 @@ export const WasmElemSegment = {
   PassiveExprs: 5,
   ActiveTableExprs: 6,
   DeclarativeExprs: 7,
-} as const;
+} as const);
 
 /** Data segment flag values. */
-export const WasmDataSegment = { Active: 0, Passive: 1, ActiveMemory: 2 } as const;
+export const WasmDataSegment = Object.freeze({ Active: 0, Passive: 1, ActiveMemory: 2 } as const);
 
 /** `try_table` catch clause kinds. */
-export const WasmCatch = {
+export const WasmCatch = Object.freeze({
   Catch: 0,
   CatchRef: 1,
   CatchAll: 2,
   CatchAllRef: 3,
-} as const;
+} as const);
 
 /** Block and heap types as signed LEB33 values: a negative value is a one-byte type. */
-export const WasmSignedType = {
+export const WasmSignedType = Object.freeze({
   Void: -64,
   I32: -1,
   I64: -2,
@@ -144,10 +155,10 @@ export const WasmSignedType = {
   FuncRef: -16,
   ExternRef: -17,
   ExnRef: -23,
-} as const;
+} as const);
 
 /** Sub-opcodes after `WasmOp.PrefixMisc` that the admission and fork tooling distinguish. */
-export const WasmMisc = {
+export const WasmMisc = Object.freeze({
   TruncSatLast: 7,
   MemoryInit: 8,
   DataDrop: 9,
@@ -159,10 +170,10 @@ export const WasmMisc = {
   TableGrow: 15,
   TableSize: 16,
   TableFill: 17,
-} as const;
+} as const);
 
 /** Sub-opcodes after `WasmOp.PrefixSimd`. */
-export const WasmSimd = {
+export const WasmSimd = Object.freeze({
   MemoryLast: 0x0b,
   V128Const: 0x0c,
   Shuffle: 0x0d,
@@ -176,10 +187,10 @@ export const WasmSimd = {
   LoadZero64: 0x5d,
   /** Highest SIMD sub-opcode of the relaxed-SIMD space. */
   Last: 0x113,
-} as const;
+} as const);
 
 /** Sub-opcodes after `WasmOp.PrefixAtomic`. */
-export const WasmAtomic = {
+export const WasmAtomic = Object.freeze({
   Notify: 0,
   Wait32: 1,
   Wait64: 2,
@@ -191,39 +202,39 @@ export const WasmAtomic = {
   RmwFirst: 0x1e,
   CmpxchgFirst: 0x48,
   RmwLast: 0x4e,
-} as const;
+} as const);
 
 /** Import module namespaces a guest links against. */
-export const WasmImportModule = {
+export const WasmImportModule = Object.freeze({
   Env: "env",
   RuntimeFs: "runtime_fs",
   RuntimeNet: "runtime_net",
   RuntimeProc: "runtime_proc",
   WasiPreview1: "wasi_snapshot_preview1",
-} as const;
+} as const);
 
 /** `WebAssembly.Module.imports/exports` kind strings, as the JavaScript API reports them. */
-export const WasmJsKind = {
+export const WasmJsKind = Object.freeze({
   Function: "function",
   Table: "table",
   Memory: "memory",
   Global: "global",
   Tag: "tag",
-} as const satisfies Record<string, WebAssembly.ImportExportKind>;
+} as const satisfies Record<string, ReturnType<typeof WebAssembly.Module.imports>[number]["kind"]>);
 
 /** The name under which a guest exports, or imports from `env`, its linear memory. */
 export const WASM_MEMORY_NAME = "memory";
 
 /** Custom section names that mark relocatable or dynamically linked modules. */
-export const WasmCustomSection = {
+export const WasmCustomSection = Object.freeze({
   Linking: "linking",
   Dylink: "dylink",
   Dylink0: "dylink.0",
-} as const;
+} as const);
 
 /** Fork-profile function imports of `WasmImportModule.RuntimeProc`. */
-export const WasmForkImport = {
+export const WasmForkImport = Object.freeze({
   Begin: "fork_begin",
   Exit: "fork_exit",
   Restore: "fork_restore",
-} as const;
+} as const);
