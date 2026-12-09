@@ -95,6 +95,31 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
 }
+type ChildExit = { pid: number; parentPid: number; result: ProcessExit };
+
+/**
+ * Child exits in the order the supervisor reports them. A refused child's report is delivered on
+ * its own schedule and can trail its parent's exit, so readers wait for the event they need.
+ */
+function childExitLog() {
+  const exits: ChildExit[] = [];
+  let arrived = Promise.withResolvers<void>();
+  return {
+    record(event: ChildExit) {
+      exits.push(event);
+      arrived.resolve();
+      arrived = Promise.withResolvers<void>();
+    },
+    async find(match: (event: ChildExit) => boolean): Promise<ChildExit> {
+      for (;;) {
+        const found = exits.find(match);
+        if (found) return found;
+        await arrived.promise;
+      }
+    },
+  };
+}
+
 async function bounded<T>(promise: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -138,7 +163,7 @@ export async function runExecIntegration(options: {
   const events: string[] = [];
   const ports: MessagePort[] = [];
   const errors: unknown[] = [];
-  const exits: { pid: number; parentPid: number; result: ProcessExit }[] = [];
+  const exits = childExitLog();
   const notices: WorkerProcessMessage[] = [];
   let launching = "";
   const labels = new WeakMap<Worker, string>();
@@ -311,7 +336,7 @@ export async function runExecIntegration(options: {
       },
     });
     const supervisor = await broker.ready();
-    supervisor.onChildExit((event) => exits.push(event));
+    supervisor.onChildExit((event) => exits.record(event));
     attachOwner(broker, parent);
     pid = await parent.spawnAsync(root.pid, {
       executable: "caller",
@@ -335,9 +360,11 @@ export async function runExecIntegration(options: {
       result.kind === "exited" && result.code === (expectedFailure ? 126 : 0),
       `caller failed: ${JSON.stringify(result)}; ${errors.map(String).join("; ")}; ${output}`,
     );
-    const failed = exits.find(
-      (event) => event.parentPid === pid && event.result.kind === "start-failed",
-    );
+    const failed = control
+      ? await bounded(
+          exits.find((event) => event.parentPid === pid && event.result.kind === "start-failed"),
+        )
+      : undefined;
     if (control) {
       assert(
         failed?.result.kind === "start-failed" && failed.result.error === "ENOMEM",

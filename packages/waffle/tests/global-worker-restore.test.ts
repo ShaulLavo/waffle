@@ -23,6 +23,11 @@ class FakeWorkerA {}
 class FakeWorkerB {}
 class FakeWorkerC {}
 
+/**
+ * Runs one Bun test file in a child. Bun prints `(pass)` lines only outside agent shells
+ * (`CLAUDECODE`, `AI_AGENT` and similar hide them), so callers identify the passing test by
+ * the pass/fail counts and the absence of its `(fail)` line, never by a `(pass)` line.
+ */
 async function runTempBunTest(source: string): Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -124,7 +129,8 @@ test("recovers real Worker and ignores stale restore", () => {
   const combined = `${result.stdout}\n${result.stderr}`;
   expect(result.exitCode).toBe(1);
   expect(combined).toContain("timed out after 50ms");
-  expect(combined).toContain("recovers real Worker and ignores stale restore");
+  expect(combined).toContain("(fail) times out without running finally");
+  expect(combined).not.toContain("(fail) recovers real Worker and ignores stale restore");
   expect(combined).toContain("1 pass");
   expect(combined).toContain("1 fail");
 });
@@ -311,7 +317,10 @@ test("next test observes oldest cleanup and restored real Worker", () => {
   const combined = `${result.stdout}\n${result.stderr}`;
   expect(result.exitCode).toBe(1);
   expect(combined).toContain("abandoned test cleanup timed out");
-  expect(combined).toContain("next test observes oldest cleanup and restored real Worker");
+  expect(combined).toContain("(fail) registers oldest cleanup beneath four hung callbacks");
+  expect(combined).not.toContain(
+    "(fail) next test observes oldest cleanup and restored real Worker",
+  );
   expect(combined).toContain("1 pass");
   expect(combined).toContain("1 fail");
   expect(combined).not.toContain("timed out after 5000ms");

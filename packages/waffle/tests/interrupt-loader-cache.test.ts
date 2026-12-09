@@ -63,6 +63,31 @@ function observeCache() {
   };
 }
 
+/**
+ * Two loads of `bytes` where the second provably joins the first: the producer is held inside
+ * compilation until the join is observed. Unheld, the second caller's digest can resolve after
+ * the producer settles and the load becomes a hit instead.
+ */
+async function heldJoin(
+  cache: InterruptModuleCache,
+  observer: ReturnType<typeof observeCache>,
+  bytes: Uint8Array,
+): Promise<WebAssembly.Module[]> {
+  const compiler = heldCompiler();
+  const loads = [cache.compile(bytes)];
+  try {
+    await compiler.entered(0);
+    const joined = observer.next("join");
+    loads.push(cache.compile(bytes));
+    await joined;
+    await compiler.close(loads);
+    return await Promise.all(loads);
+  } finally {
+    await compiler.close(loads);
+    compiler.spy.mockRestore();
+  }
+}
+
 test("held loads beyond completed capacity rejoin the oldest producer", async () => {
   const cache = new InterruptModuleCache();
   const compiler = heldCompiler();
@@ -389,7 +414,7 @@ test("the admitted empty, tick and loop workload reports producers, joins, hits 
   const sources = [emptyWasm(), tickWasm(), interruptLoopFixture()];
   try {
     for (const bytes of sources) {
-      const pair = await Promise.all([cache.compile(bytes), cache.compile(bytes)]);
+      const pair = await heldJoin(cache, observer, bytes);
       expect(pair[0]).toBe(pair[1]);
       expect(await cache.compile(bytes)).toBe(pair[0]);
     }
