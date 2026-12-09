@@ -1,9 +1,14 @@
-import { NOTIFICATION_WAIT_CLOSED, type NotificationWaitClosed } from "./notification-result.js";
 import type { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import type { ProcessABI, PollSubscription } from "../proc/abi.js";
 import type { NetHost } from "./net/host.js";
 import { WATCH_CELL_SEQ } from "../vfs/transport/lane-layout.js";
-import { NotificationCell, NotificationFence, NotificationPark } from "./notification-layout.js";
+import {
+  NOTIFICATION_WAIT_CLOSED,
+  NotificationCell,
+  NotificationFence,
+  NotificationPark,
+  type NotificationWaitClosed,
+} from "./notification-layout.js";
 import type {
   NotificationConnection,
   NotificationRelayReply,
