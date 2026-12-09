@@ -18,7 +18,7 @@ import { controlWait, type ControlCells } from "../../proc/control.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js";
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
-import { requestSignal, signalPending, type SignalView } from "../../proc/signals.js";
+import { requestSignal, signalPending, type SignalView, SignalAction } from "../../proc/signals.js";
 import { ProcessError, Signal } from "../../proc/types.js";
 import type {
   WorkerProcessClient,
@@ -283,15 +283,15 @@ export function createRaiseSigpipe(options: RaiseSigpipeOptions): () => void {
     }
     const localChild = view.onTerminalSignal !== undefined;
     const result = requestSignal(view.signals, Signal.SIGPIPE, localChild);
-    if (localChild && result.action === "default") {
+    if (localChild && result.action === SignalAction.DEFAULT) {
       view.onTerminalSignal!(Signal.SIGPIPE);
       return;
     }
-    if (result.action === "default" || result.action === "settled") {
+    if (result.action === SignalAction.DEFAULT || result.action === SignalAction.SETTLED) {
       options.checkFatal();
       return;
     }
-    if (result.action === "handled") {
+    if (result.action === SignalAction.HANDLED) {
       options.signalDispatcher?.dispatchPendingSignals();
     }
   };

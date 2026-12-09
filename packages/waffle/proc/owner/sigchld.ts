@@ -25,6 +25,7 @@ import {
   signalDisposition,
   wakeParkWord,
   type SignalRequestResult,
+  SignalAction,
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal, type ProcessExit } from "../types.js";
 import type { OwnerRoot } from "./spawn.js";
@@ -154,7 +155,7 @@ export function publishSigchld(
     if (isCollectedProcess(error)) return undefined;
     throw error;
   }
-  if ((cell & SIGNAL_SEALED) !== 0) return { action: "settled", outcome: null };
+  if ((cell & SIGNAL_SEALED) !== 0) return { action: SignalAction.SETTLED, outcome: null };
   const blocked = (cell & SIGNAL_BLOCKED) !== 0;
   const disposition = cell & DISPOSITION_MASK;
   if ((cell & SIGNAL_PENDING) !== 0) {
@@ -163,18 +164,18 @@ export function publishSigchld(
       controlCas(target.signals.interrupt, 0, 0, Signal.SIGCHLD);
       wakeDirectory(root.directory);
       wakeOwnerProcessParks(root, target.pid);
-      return { action: "handled", outcome: null };
+      return { action: SignalAction.HANDLED, outcome: null };
     }
-    return { action: blocked ? "blocked" : "ignore", outcome: null };
+    return { action: blocked ? SignalAction.BLOCKED : SignalAction.IGNORE, outcome: null };
   }
   if (!blocked && disposition !== SignalDisposition.HANDLE) {
-    return { action: "ignore", outcome: null };
+    return { action: SignalAction.IGNORE, outcome: null };
   }
   // Write tear-free PROCESS_SIGCHLD_INFO strictly before setting SIGNAL_PENDING = 1.
   atomicsStore(target.sigchldInfo, 0, packSigchldInfo(info));
   try {
     const result = requestSignal(target.signals, Signal.SIGCHLD);
-    if (result.action === "handled") {
+    if (result.action === SignalAction.HANDLED) {
       wakeDirectory(root.directory);
       wakeOwnerProcessParks(root, target.pid);
     }

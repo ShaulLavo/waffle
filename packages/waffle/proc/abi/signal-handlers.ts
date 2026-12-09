@@ -39,6 +39,8 @@ import {
   takeSignalWithInfo,
   type SignalTransport,
   type SignalView,
+  SignalAction,
+  SignalDispositionOutcome,
 } from "../signals.js";
 import { SI_TIMER, type ClaimedTimerSignal } from "../owner/timer-codec.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
@@ -302,8 +304,8 @@ export function createManagedSignalBackend(
       baseMode,
       host.signals.interrupt,
     );
-    if (outcome === "fatal") return defaultSignal(signal);
-    if (outcome === "stop") {
+    if (outcome === SignalDispositionOutcome.FATAL) return defaultSignal(signal);
+    if (outcome === SignalDispositionOutcome.STOP) {
       requestSignal(host.signals, signal, false);
       host.notifyLocalWake();
       host.afterJobControlAction();
@@ -391,7 +393,7 @@ export function createManagedSignalBackend(
           host.signalView.onTerminalSignal === undefined &&
           isLocalSignalScopeFor(host.service, host.pid);
         const result = requestSignal(host.signalView.signals, sig, localScope);
-        if (result.action === "default" && result.outcome?.kind === "signaled") {
+        if (result.action === SignalAction.DEFAULT && result.outcome?.kind === "signaled") {
           return defaultSignal(result.outcome.code);
         }
         dispatchIfDeliverable();
