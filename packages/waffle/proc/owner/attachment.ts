@@ -38,10 +38,10 @@ export interface WirePipe {
 }
 
 /** Why an exact-spawn descriptor slot cannot be transferred to the child if it survives. */
-export const UntransferableReason = {
+export const UntransferableReason = objectFreeze({
   SOCKET: "socket",
   DROPPED: "dropped",
-} as const;
+} as const);
 export type UntransferableReason = (typeof UntransferableReason)[keyof typeof UntransferableReason];
 
 export type WireResource =

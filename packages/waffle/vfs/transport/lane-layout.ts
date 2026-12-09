@@ -3,6 +3,7 @@ import {
   atomicsLoad,
   atomicsNotify,
   atomicsStore,
+  objectFreeze,
 } from "../../proc/intrinsics/core.js";
 import { OpenAccess } from "../../core/open-access.js";
 import type { OpenOptions } from "../types.js";
@@ -91,22 +92,22 @@ export const LaneState = {
 } as const;
 
 /** Cancel-request word: set by the guest, cleared when a request is published or a lane attaches. */
-export const LaneCancel = {
+export const LaneCancel = objectFreeze({
   NONE: 0,
   REQUESTED: 1,
-} as const;
+} as const);
 
 /** Words of the identity allocator SAB shared by one `SharedFilesystem`. */
-export const IdentityCounter = {
+export const IdentityCounter = objectFreeze({
   NEXT_LANE_ID: 0,
   NEXT_PID: 1,
-} as const;
+} as const);
 
 /** `WORD_FRAME_EOF`: whether the published frame is the last of its reply. */
-export const FrameEof = {
+export const FrameEof = objectFreeze({
   MORE: 0,
   END: 1,
-} as const;
+} as const);
 /** `WORD_ERRNO` of a successful reply. */
 export const ERRNO_NONE = 0;
 /** `WORD_FRAME_LEN` of a reply or continuation request that carries no payload. */

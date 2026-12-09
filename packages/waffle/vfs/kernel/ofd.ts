@@ -27,6 +27,7 @@ import {
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 export {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -83,13 +84,13 @@ const STATUS_FLAG_WRONLY = 0x1;
 const STATUS_FLAG_RDWR = 0x2;
 
 /** Which kind of backing an open file description holds. */
-export const OfdResourceKind = {
+export const OfdResourceKind = objectFreeze({
   VFS: "vfs",
   PIPE_END: "pipe-end",
   SOCKET_END: "socket-end",
   TTY: "tty",
   DEVICE: "device",
-} as const;
+} as const);
 
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
