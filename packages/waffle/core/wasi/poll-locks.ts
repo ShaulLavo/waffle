@@ -76,6 +76,7 @@ import {
   type WasiOptions,
   type WasiState,
 } from "./constants.js";
+import { NodeKinds } from "../node-kinds.js";
 
 export function watchTable(state: WasiState): GuestWatchTable | undefined {
   const source = state.opts.fs.watches;
@@ -91,8 +92,8 @@ export function watchOpen(state: WasiState, fd: number, flags: number, out: numb
   const entry = state.descriptors.get(fd >>> 0);
   if (!entry) return EBADF;
   const resource = entry.resource;
-  if (resource.kind !== "file" && resource.kind !== "directory") return EINVAL;
-  const required = resource.kind === "directory" ? RIGHT_FD_READDIR : RIGHT_FD_READ;
+  if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) return EINVAL;
+  const required = resource.kind === NodeKinds.DIRECTORY ? RIGHT_FD_READDIR : RIGHT_FD_READ;
   if ((entry.rightsBase & required) !== required) return ENOTCAPABLE;
   const table = watchTable(state);
   if (!table) return ENOTSUP;
@@ -193,8 +194,8 @@ function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
 const LOCK_WHENCE = ["set", "current", "end"] as const;
 
 export function releasePosixHandle(state: WasiState, resource: Resource): void {
-  if (resource.kind !== "file" && resource.kind !== "directory") return;
-  const tracked = state.posixLockedHandles?.delete(resource.handle) === true;
+  if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) return;
+  const tracked = state.posixLockedHandles.delete(resource.handle);
   const locks = state.opts.fs.locks;
   if (!locks || !tracked) return;
   locks.releasePosix(resource.handle, state.opts.pid ?? 1);
@@ -210,14 +211,15 @@ export function releaseUninheritedPosixLocks(state: WasiState, keptFds: Readonly
   for (let i = 0; i < closedResources.length; i++) {
     releasePosixHandle(state, closedResources[i]!);
   }
-  state.posixLockedHandles?.clear();
+  state.posixLockedHandles.clear();
 }
 
 /** runtime_fs.fd_flock: advisory whole-file lock (flock(2)), OFD-scoped. */
 export function fdFlock(state: WasiState, fd: number, operation: number): number {
   const entry = state.descriptors.get(fd >>> 0);
   if (!entry) return EBADF;
-  if (entry.resource.kind !== "file" && entry.resource.kind !== "directory") return EINVAL;
+  if (entry.resource.kind !== NodeKinds.FILE && entry.resource.kind !== NodeKinds.DIRECTORY)
+    return EINVAL;
   if ((operation & ~(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN)) !== 0) return EINVAL;
   const base = operation & ~LOCK_NB;
   if (base !== LOCK_SH && base !== LOCK_EX && base !== LOCK_UN) return EINVAL;
@@ -274,7 +276,8 @@ function validateLockDescriptor(
 ): Extract<Resource, { kind: "file" | "directory" }> | number {
   const entry = descriptors.get(fd >>> 0);
   if (!entry) return EBADF;
-  if (entry.resource.kind !== "file" && entry.resource.kind !== "directory") return EINVAL;
+  if (entry.resource.kind !== NodeKinds.FILE && entry.resource.kind !== NodeKinds.DIRECTORY)
+    return EINVAL;
   if (!isGet && type === F_RDLCK && !(entry.rightsBase & RIGHT_FD_READ)) return EBADF;
   if (!isGet && type === F_WRLCK && !(entry.rightsBase & RIGHT_FD_WRITE)) return EBADF;
   return entry.resource;
@@ -319,7 +322,7 @@ export function fdLock(
       markResourceOfdLocked(resource, owner);
       return err;
     }
-    (state.posixLockedHandles ??= new Set()).add(resource.handle);
+    state.posixLockedHandles.add(resource.handle);
     return err;
   };
   if (!blocking) {
@@ -362,13 +365,13 @@ function pollFdEvent(
     return { ...sub, error: ENOTCAPABLE, nbytes: 0n, flags: 0 };
   const resource = entry.resource;
   let readiness: Readiness;
-  if (resource.kind === "file" || resource.kind === "directory") {
+  if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) {
     readiness = {
       readable: true,
       writable: true,
       hangup: false,
       nbytes:
-        resource.kind === "file" && sub.type === EVENTTYPE_FD_READ
+        resource.kind === NodeKinds.FILE && sub.type === EVENTTYPE_FD_READ
           ? fileReadableBytes(state, resource.handle)
           : 0,
     };
@@ -421,8 +424,8 @@ function selectUnifiedPollWord(
       const resource = state.descriptors.get(subscriptions[i]!.fd)?.resource;
       if (
         resource &&
-        resource.kind !== "file" &&
-        resource.kind !== "directory" &&
+        resource.kind !== NodeKinds.FILE &&
+        resource.kind !== NodeKinds.DIRECTORY &&
         sameSharedWord(resource.notification, dirWake)
       ) {
         return dirWake;
@@ -442,7 +445,8 @@ function registerUnifiedPollWakes(
   let hasUnregisteredAdapter = false;
   for (let i = 0; i < subscriptions.length; i++) {
     const resource = state.descriptors.get(subscriptions[i]!.fd)?.resource;
-    if (!resource || resource.kind === "file" || resource.kind === "directory") continue;
+    if (!resource || resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY)
+      continue;
     if (mapHas(seen, resource)) continue;
     const shared = sameSharedWord(resource.notification, chosenWord);
     const release = resource.registerWake?.(chosenWord);
@@ -482,7 +486,7 @@ function observePollNotifications(
   for (let i = 0; i < subscriptions.length; i++) {
     const resource = state.descriptors.get(subscriptions[i]!.fd)?.resource;
     observe(
-      resource && resource.kind !== "file" && resource.kind !== "directory"
+      resource && resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY
         ? resource.notification
         : undefined,
     );

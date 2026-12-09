@@ -72,6 +72,7 @@ import {
   type ProcessHandle,
   ProcessErrno,
   ProcessError,
+  ObservationSourceKind,
 } from "../proc/types.js";
 import { type SignalTransport } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
@@ -141,9 +142,12 @@ export class BrowserProcessBroker {
   private readonly controllers = new Map<number, ProcessController>();
   private revokedControllers = new Set<number>();
   private quiescedControllers = new Set<number>();
-  private controllerStops?: Map<number, { pending: Promise<void>; controllerStop: boolean }>;
-  private launches?: Set<number>;
-  private pendingLaunches?: Map<number, PendingLaunch>;
+  private readonly controllerStops = new Map<
+    number,
+    { pending: Promise<void>; controllerStop: boolean }
+  >();
+  private readonly launches = new Set<number>();
+  private readonly pendingLaunches = new Map<number, PendingLaunch>();
   private readonly terminalOutputs: TerminalOutputs;
   private readonly images: ProcessImages;
   private readonly launchStates = new WeakMap<object, RuntimeLaunch>();
@@ -329,8 +333,8 @@ export class BrowserProcessBroker {
       ownerProvenClosed: () => this.owners.provenClosed,
       controllerNativeStopFor: (pid) => this.controllerNativeStopFor(pid),
       rootStopped: (pid) => this.rootStopped(pid),
-      pendingLaunches: () => this.pendingLaunches?.values() ?? [],
-      hasPendingLaunch: (pid) => this.pendingLaunches?.has(pid) ?? false,
+      pendingLaunches: () => this.pendingLaunches.values(),
+      hasPendingLaunch: (pid) => this.pendingLaunches.has(pid),
       groupAcquisition: (pid, key) => this.images.groupAcquisition(pid, key),
       groupIntent: (pid) => this.images.groupIntent(pid),
       acquiredProcess: (pid) => this.acquiredProcesses.get(pid),
@@ -457,8 +461,8 @@ export class BrowserProcessBroker {
               const stopping = this.images.stopFor(event.pid);
               if (stopping) await stopping;
               else {
-                await this.pendingLaunches?.get(event.pid)?.settled;
-                if (!this.launches?.has(event.pid)) await this.stopController(event.pid);
+                await this.pendingLaunches.get(event.pid)?.settled;
+                if (!this.launches.has(event.pid)) await this.stopController(event.pid);
               }
               this.observationOwners.get(event.pid)?.close();
               this.retireRoots();
@@ -483,10 +487,11 @@ export class BrowserProcessBroker {
     if (this.suspended) throw new Error("Process broker is disposed");
     const transport = this.transport.get(context.pid);
     const command = transport && this.commands.contains(transport);
-    if (command) {
-      this.admission.traceProcess(context, "launching");
-      this.commands.checkAdmission(transport);
-    }
+    this.admission.traceProcess(context, "launching");
+    // The observer may have disposed the broker. Refuse before taking launch authority,
+    // since disposal waits on every launch registered after its suspension.
+    if (this.suspended) throw new Error("Process broker is disposed");
+    if (command) this.commands.checkAdmission(transport);
     this.acquireObservation(context.observation, true);
     const observation = this.observationOwners.get(context.pid);
     const nativeReturned = this.nativeLaunchReturns.get(context.pid) ?? observation?.acquire();
@@ -517,10 +522,9 @@ export class BrowserProcessBroker {
       return this.options.launch(context);
     };
     if (nativeReturned) this.nativeLaunchReturns.set(context.pid, nativeReturned);
-    if (!command) this.admission.traceProcess(context, "launching");
     const launch = this.launchState(context);
     launch.active = true;
-    (this.launches ??= new Set()).add(context.pid);
+    this.launches.add(context.pid);
     let acquireLaunch!: () => void, settleLaunch!: () => void;
     // A launcher may select an outcome synchronously before returning its handle.
     // Retain its cleanup authority before invoking any adapter code.
@@ -537,12 +541,12 @@ export class BrowserProcessBroker {
     };
     launch.pending = pendingLaunch;
     this.membership.pendingAcquisition(context.observation);
-    (this.pendingLaunches ??= new Map()).set(context.pid, pendingLaunch);
+    this.pendingLaunches.set(context.pid, pendingLaunch);
     const settled = () => {
       pendingLaunch.acquiring = false;
       this.membership.acquired(context.observation);
       launch.pending = undefined;
-      if (this.pendingLaunches?.get(context.pid) === pendingLaunch)
+      if (this.pendingLaunches.get(context.pid) === pendingLaunch)
         this.pendingLaunches.delete(context.pid);
       this.releaseAcquiredProcess(context.pid);
       acquireLaunch();
@@ -568,7 +572,7 @@ export class BrowserProcessBroker {
       if (this.images.has(context.pid) || !this.controllerFor(context.pid)) {
         const adapter = this.images.acceptAdapter(context.pid, context.generation, handle);
         launch.active = false;
-        this.launches?.delete(context.pid);
+        this.launches.delete(context.pid);
         settled();
         return this.images.has(context.pid)
           ? (adapter ?? handle)
@@ -601,17 +605,17 @@ export class BrowserProcessBroker {
         controllerStop: () => this.controllerNativeStopFor(context.pid),
         onComplete: () => {
           launch.active = false;
-          this.launches?.delete(context.pid);
+          this.launches.delete(context.pid);
           this.retireChildController(context.pid);
         },
         onSettled: settled,
         trackStopping: (stopping) => {
-          (this.controllerStops ??= new Map()).set(context.pid, {
+          this.controllerStops.set(context.pid, {
             pending: stopping,
             controllerStop: false,
           });
         },
-        deleteStopping: () => this.controllerStops?.delete(context.pid),
+        deleteStopping: () => this.controllerStops.delete(context.pid),
       });
     };
     if (!("then" in launched)) return track(launched);
@@ -620,7 +624,7 @@ export class BrowserProcessBroker {
     return Promise.resolve(launched).then(track, (error) => {
       failedLaunch(error);
       launch.active = false;
-      this.launches?.delete(context.pid);
+      this.launches.delete(context.pid);
       settled();
       // A terminal outcome can win while this external launcher is still pending.
       if (readOutcome(context.outcome))
@@ -937,7 +941,7 @@ export class BrowserProcessBroker {
   rootObservation(pid: number): ProcessObservationTransfer {
     const observation =
       this.rootDirectories.reserved(pid)?.observation ?? this.options.table.get(pid)?.observation;
-    if (!observation || observation.kind === "directory-preset")
+    if (!observation || observation.kind === ObservationSourceKind.DIRECTORY_PRESET)
       throw new ProcessError(ProcessErrno.SRCH, "Process is not admitted");
     return observation;
   }
@@ -976,8 +980,8 @@ export class BrowserProcessBroker {
       Boolean(this.images.pendingStop(pid)) ||
       Boolean(this.controllerFor(pid)) ||
       this.images.has(pid) ||
-      Boolean(this.launches?.has(pid)) ||
-      Boolean(this.pendingLaunches?.has(pid)) ||
+      this.launches.has(pid) ||
+      this.pendingLaunches.has(pid) ||
       this.fences.has(pid);
     if (active) return;
     this.acquiredProcesses.delete(pid);
@@ -1123,7 +1127,7 @@ export class BrowserProcessBroker {
   /** Snapshots for live launches, including adapters still acquiring their worker image. */
   startStates(): readonly ProcessStartState[] {
     const states = this.images.startStates();
-    for (const launch of this.pendingLaunches?.values() ?? []) {
+    for (const launch of this.pendingLaunches.values()) {
       if (!this.images.observedStart(launch.start)) states.push(startSnapshot(launch.start));
     }
     return states;
@@ -1305,7 +1309,7 @@ export class BrowserProcessBroker {
   }
   private stopController(pid: number, force = false): Promise<void> | undefined {
     if ((!force && this.suspended) || this.rootDirectories.reserved(pid)) return;
-    const pending = this.controllerStops?.get(pid);
+    const pending = this.controllerStops.get(pid);
     if (pending) return pending.pending;
     const controller = this.controllerFor(pid);
     if (!controller) return;
@@ -1316,14 +1320,14 @@ export class BrowserProcessBroker {
       capturedStop: this.capturedControllerStopFor(pid),
       quiesce: () => this.quiesceProcess(pid),
       settleRoot: (group) => this.membership.settleRoot(pid, group),
-      deleteStopping: () => this.controllerStops?.delete(pid),
+      deleteStopping: () => this.controllerStops.delete(pid),
       retireChild: () => this.retireChildController(pid),
     });
-    (this.controllerStops ??= new Map()).set(pid, { pending: stopping, controllerStop: true });
+    this.controllerStops.set(pid, { pending: stopping, controllerStop: true });
     return stopping;
   }
   private async retireProcess(pid: number, rejectedTransferFenced = false): Promise<void> {
-    await (this.images.launchPending(pid) ?? this.pendingLaunches?.get(pid))?.acquired;
+    await (this.images.launchPending(pid) ?? this.pendingLaunches.get(pid))?.acquired;
     this.observationOwners.get(pid)?.close();
     // A rejected transfer never entered a guest adapter. Its own fence is already
     // complete, and shutdown waits for that rejection before it opens the global stop gate.
@@ -1453,11 +1457,11 @@ export class BrowserProcessBroker {
     this.observationOwners.get(pid)?.close();
     const nativeStop = this.controllerNativeStopFor(pid);
     const capturedStop = nativeStop?.terminate ?? this.capturedControllerStopFor(pid);
-    const ownsConsumer = Boolean(capturedStop && !this.launches?.has(pid) && !this.images.has(pid));
+    const ownsConsumer = Boolean(capturedStop && !this.launches.has(pid) && !this.images.has(pid));
     return stopDisposalControllerRecord({
       controller,
       failed,
-      stopping: this.controllerStops?.get(pid),
+      stopping: this.controllerStops.get(pid),
       nativeStop,
       capturedStop,
       ownsConsumer,
@@ -1474,10 +1478,7 @@ export class BrowserProcessBroker {
       this.controllers,
       failed,
       new Set(this.images.rootPids()),
-      (pid) =>
-        this.images.has(pid) ||
-        Boolean(this.launches?.has(pid)) ||
-        Boolean(this.controllerStops?.has(pid)),
+      (pid) => this.images.has(pid) || this.launches.has(pid) || this.controllerStops.has(pid),
       errors,
     );
   }

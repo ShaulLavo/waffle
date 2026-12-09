@@ -105,8 +105,10 @@ import {
   type SpawnReservation,
   type SharedJobIdentity,
   type WaitIdResult,
+  ObservationSourceKind,
 } from "./types.js";
 import { waitIdSupervisor } from "./abi/waitid.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 export type { RootProcessOptions, SupervisorOptions };
 
@@ -661,7 +663,7 @@ export class ProcessSupervisor {
   private checkThreadImage(parent: ProcessRecord, image: ProcessImage): void {
     if (image.phase !== "current")
       throw new ProcessError(ProcessErrno.SRCH, "spawning image is retiring");
-    if (parent.observation.kind !== "directory") return;
+    if (parent.observation.kind !== NodeKinds.DIRECTORY) return;
     if (controlLoad(directoryState(parent.observation).imageAdmission) !== image.generation)
       throw new ProcessError(ProcessErrno.SRCH, "spawning image admission is closed");
   }
@@ -791,7 +793,7 @@ export class ProcessSupervisor {
     image: ProcessImage,
     executable: ResolvedExecutable,
   ): ProcessLifecycle {
-    if (record.observation.kind === "directory-preset")
+    if (record.observation.kind === ObservationSourceKind.DIRECTORY_PRESET)
       throw new TypeError("preset-outcome record cannot launch an image");
     return {
       generation: image.generation,
@@ -1141,7 +1143,8 @@ export class ProcessSupervisor {
     const record = this.table.require(pid);
     if (record.revoked || !markStarted(record.outcome)) return false;
     record.state = "running";
-    if (record.observation.kind === "directory") wakeDirectory(record.observation.directory);
+    if (record.observation.kind === NodeKinds.DIRECTORY)
+      wakeDirectory(record.observation.directory);
     this.retirement.notifyStart(pid);
     return true;
   }

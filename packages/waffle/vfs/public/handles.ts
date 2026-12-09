@@ -45,6 +45,8 @@ import type {
   TreePublishOptions,
   TreeStage,
 } from "./types.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { OpenAccess } from "../../core/open-access.js";
 
 export interface PublicRootedInternals {
   readonly ownerId: symbol;
@@ -365,7 +367,7 @@ export class PublicRootedHandle implements RootedFilesystem {
     destination: BytePath,
   ): Promise<void> {
     const stat = await srcInternals.inner.stat(existing, { follow: false });
-    if (stat.kind !== "file") {
+    if (stat.kind !== NodeKinds.FILE) {
       throw new VfsErrnoError(Errno.EPERM, "TreeStage linkFrom requires a sealed regular file");
     }
     if (!stat.inodeSealed) {
@@ -380,7 +382,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         throw new VfsErrnoError(Errno.ESTALE, "Sealed store inode changed during linkFrom");
       }
       const placeholder = await this.internals.inner.open(destination, {
-        access: "write",
+        access: OpenAccess.WRITE,
         create: true,
         exclusive: true,
         mode: stat.mode & 0o7777,

@@ -54,6 +54,12 @@ import type { WorkerForkController } from "./fork-controller.js";
 import { parkWorkerSleep, type GroupAttachment } from "./job-stop.js";
 import { initialPreopens } from "./stdio.js";
 
+/** The two output streams a guest process writes to the host. */
+export const OutputStream = {
+  STDOUT: "stdout",
+  STDERR: "stderr",
+} as const;
+
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>;
 }
@@ -164,7 +170,7 @@ export function processBindingOptions(
       output:
         options.hostOutput ??
         deliveredTerminalOutput((target, data) =>
-          options.output(target === 2 ? "stderr" : "stdout", data),
+          options.output(target === 2 ? OutputStream.STDERR : OutputStream.STDOUT, data),
         ),
       checkActive: checkIoActive,
     }),
@@ -521,13 +527,13 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     reservedFds: options.reservedFds,
     stdio: options.stdio,
     stdout: (data) => {
-      options.output("stdout", data);
+      options.output(OutputStream.STDOUT, data);
     },
     stderr: (data) => {
-      options.output("stderr", data);
+      options.output(OutputStream.STDERR, data);
     },
     diagnostic: (data) => {
-      options.post("stderr", data);
+      options.post(OutputStream.STDERR, data);
     },
     sleep: (ms) => parkWorkerSleep(ms, options.sleepCell, options.perfNow, checkActive),
     ...(options.runtimeState ? { exiting: claimRowExiting(options.runtimeState) } : {}),

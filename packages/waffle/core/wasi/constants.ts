@@ -22,6 +22,7 @@ import { decodePathBytes, snapshotPathBytes } from "../path-bytes.js";
 import { RIGHT_FD_SEEK, RIGHT_FD_TELL, RIGHTS_ALL } from "../rights.js";
 
 import { EFAULT, EINVAL, SUCCESS } from "../control/errno.js";
+import { NodeKinds } from "../node-kinds.js";
 export {
   EACCES,
   EBADF,
@@ -89,7 +90,7 @@ export const EVENTTYPE_FD_READ = 1;
 export const EVENTRWFLAGS_HANGUP = 1;
 
 export function pollHangup(kind: Resource["kind"], type: number, state: Readiness): boolean {
-  return state.hangup && (kind !== "socket" || type === EVENTTYPE_FD_READ);
+  return state.hangup && (kind !== NodeKinds.SOCKET || type === EVENTTYPE_FD_READ);
 }
 
 export interface WasiOptions {
@@ -252,7 +253,7 @@ export interface WasiState {
   readonly descriptors: DescriptorTable;
   memory: MemoryViews;
   watches?: GuestWatchTable;
-  posixLockedHandles?: Set<FileHandle>;
+  readonly posixLockedHandles: Set<FileHandle>;
   rootedSnapshot?: boolean;
   literalRoot?: number;
   openTtyDevice?: TtyDeviceOpener;
@@ -265,7 +266,7 @@ export function wasiMachineId(state: WasiState): string | undefined {
 
 export function wasiRootNamespace(state: WasiState): boolean {
   const root = state.descriptors.rootPreopen();
-  if (root?.resource.kind !== "directory") return false;
+  if (root?.resource.kind !== NodeKinds.DIRECTORY) return false;
   const handle = root.resource.handle;
   if (handle === state.literalRoot) return true;
   // Query kernel identity without opening a second root descriptor when supported.

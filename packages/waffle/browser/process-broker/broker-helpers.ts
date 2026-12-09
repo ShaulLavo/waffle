@@ -205,9 +205,9 @@ export function takeControllerBindings(
       import("./native-consumers.js").NativeReturnFollowers
     >;
     readonly fences: ReadonlyMap<number, Promise<void>>;
-    readonly controllerStops?: Map<number, { pending: Promise<void>; controllerStop: boolean }>;
-    readonly launches?: Set<number>;
-    readonly pendingLaunches?: Map<number, unknown>;
+    readonly controllerStops: Map<number, { pending: Promise<void>; controllerStop: boolean }>;
+    readonly launches: Set<number>;
+    readonly pendingLaunches: Map<number, unknown>;
   },
 ) {
   const controller = maps.controllers.get(pid);
@@ -224,11 +224,11 @@ export function takeControllerBindings(
     controllerNativeStop: maps.controllerNativeStops.get(pid),
     controllerNativeReturn: maps.controllerNativeReturns.get(pid),
     fence: maps.fences.get(pid),
-    controllerStopping: maps.controllerStops?.get(pid),
+    controllerStopping: maps.controllerStops.get(pid),
   };
-  maps.controllerStops?.delete(pid);
-  maps.launches?.delete(pid);
-  maps.pendingLaunches?.delete(pid);
+  maps.controllerStops.delete(pid);
+  maps.launches.delete(pid);
+  maps.pendingLaunches.delete(pid);
   return bindings;
 }
 
@@ -236,8 +236,8 @@ export function collectDisposalStopTasks(options: {
   readonly imageStops: readonly Promise<void>[];
   readonly controllers: ReadonlyMap<number, ProcessController>;
   readonly retainedRootStops: ReadonlyMap<number, ProcessController>;
-  readonly controllerStops: ReadonlyMap<number, { readonly pending: Promise<void> }> | undefined;
-  readonly pendingLaunches: ReadonlyMap<number, { readonly settled: Promise<void> }> | undefined;
+  readonly controllerStops: ReadonlyMap<number, { readonly pending: Promise<void> }>;
+  readonly pendingLaunches: ReadonlyMap<number, { readonly settled: Promise<void> }>;
   readonly imageLaunches: readonly { readonly pending?: { readonly settled: Promise<void> } }[];
   readonly physicalHandles: Promise<void> | undefined;
   readonly stopController: (pid: number, controller: ProcessController) => Promise<void>;
@@ -247,8 +247,8 @@ export function collectDisposalStopTasks(options: {
     Array.from(options.retainedRootStops, ([pid, controller]) =>
       options.stopController(pid, controller),
     ),
-    Array.from(options.controllerStops?.values() ?? [], (stopping) => stopping.pending),
-    Array.from(options.pendingLaunches?.values() ?? [], (launch) => launch.settled).concat(
+    Array.from(options.controllerStops.values(), (stopping) => stopping.pending),
+    Array.from(options.pendingLaunches.values(), (launch) => launch.settled).concat(
       options.imageLaunches.map((launch) => launch.pending?.settled ?? Promise.resolve()),
     ),
   );
@@ -374,7 +374,7 @@ export function captureBrokerConsumerStop(
 }
 
 export function clearDisposedBrokerState(
-  maps: readonly ({ clear(): void } | undefined)[],
+  maps: readonly { clear(): void }[],
   cleanup: {
     readonly disposeForkPrecommit: () => void;
     readonly closeWatches: () => void;
@@ -460,8 +460,8 @@ export async function completeBrokerRootExit(
   hooks.retireRoots();
 }
 
-function clearDisposedMaps(maps: readonly ({ clear(): void } | undefined)[]): void {
-  for (const map of maps) map?.clear();
+function clearDisposedMaps(maps: readonly { clear(): void }[]): void {
+  for (const map of maps) map.clear();
 }
 
 function closeDisposedObservationOwners(owners: Iterable<NativeObservationOwner>): void {
@@ -556,7 +556,7 @@ export interface BrokerDisposalContext {
   readonly fenceAndSweep: () => Promise<void>;
   readonly fenceReceipts: () => Promise<void>;
   readonly quiesce: () => Promise<void>;
-  readonly pendingLaunches?: ReadonlyMap<number, { readonly acquired: Promise<unknown> }>;
+  readonly pendingLaunches: ReadonlyMap<number, { readonly acquired: Promise<unknown> }>;
   readonly imageLaunches: () => readonly {
     readonly pending?: { readonly acquired: Promise<unknown> };
   }[];
@@ -605,7 +605,7 @@ export async function disposeBrokerProcesses(ctx: BrokerDisposalContext): Promis
   // A controller stop may release a physical handle, but cannot consume authority
   // before a pending launcher acquires it. Then settle both stops before retirement.
   await Promise.all(
-    Array.from(ctx.pendingLaunches?.values() ?? [], (launch) => launch.acquired).concat(
+    Array.from(ctx.pendingLaunches.values(), (launch) => launch.acquired).concat(
       ctx.imageLaunches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
     ),
   );

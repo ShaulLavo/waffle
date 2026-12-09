@@ -1,3 +1,4 @@
+import { ErrnoName } from "../core/control/errno-name.ts";
 import { defaultLauncherAbiSummary } from "../core/preview1-abi.js";
 import { threadModuleDeclaration } from "../memory/declarations.js";
 import type { ContentVersion, ExecutableCwdContext, FileIdentity } from "../vfs/types.js";
@@ -204,7 +205,7 @@ export interface ResolvedCommand {
 export type ResolvedExecutable = ResolvedModule | ResolvedCommand;
 
 export class ExecutableNotFound extends Error {
-  readonly code = "ENOENT";
+  readonly code = ErrnoName.ENOENT;
   constructor(name: string) {
     super(`executable not found: ${name}`);
     this.name = "ExecutableNotFound";
@@ -216,18 +217,21 @@ function notRunnableMessage(
   directory: boolean,
   code: ExecutableNotRunnable["code"],
 ): string {
-  if (code === "ENOTDIR") return `not a directory in executable path: ${name}`;
-  if (code === "ELOOP") return `too many interpreter levels: ${name}`;
+  if (code === ErrnoName.ENOTDIR) return `not a directory in executable path: ${name}`;
+  if (code === ErrnoName.ELOOP) return `too many interpreter levels: ${name}`;
   return directory
     ? `cannot execute directory: ${name}`
     : `file is not a runnable executable: ${name}`;
 }
 
+/** Why an executable exists but cannot run. */
+type NotRunnableCode = typeof ErrnoName.EACCES | typeof ErrnoName.ENOTDIR | typeof ErrnoName.ELOOP;
+
 export class ExecutableNotRunnable extends Error {
   constructor(
     name: string,
     directory: boolean,
-    readonly code: "EACCES" | "ENOTDIR" | "ELOOP" = "EACCES",
+    readonly code: NotRunnableCode = ErrnoName.EACCES,
   ) {
     super(notRunnableMessage(name, directory, code));
     this.name = "ExecutableNotRunnable";
@@ -352,7 +356,7 @@ export class ExecutableRegistry {
       if (!entry) throw new ExecutableNotFound(target);
       if ("script" in entry) {
         if (seen.has(target) || depth >= MAX_SHEBANG_DEPTH) {
-          throw new ExecutableNotRunnable(target, false, "ELOOP");
+          throw new ExecutableNotRunnable(target, false, ErrnoName.ELOOP);
         }
         seen.add(target);
         target = entry.script.interpreter;
@@ -768,10 +772,10 @@ export class ExecutableRegistry {
     } catch (error) {
       ctx.assertActive();
       if (error instanceof ExecutableNotFound) return { kind: "missing" };
-      if (error instanceof ExecutableNotRunnable && error.code === "ENOTDIR") {
+      if (error instanceof ExecutableNotRunnable && error.code === ErrnoName.ENOTDIR) {
         return { kind: "missing" };
       }
-      if (error instanceof ExecutableNotRunnable && error.code === "EACCES") {
+      if (error instanceof ExecutableNotRunnable && error.code === ErrnoName.EACCES) {
         return { kind: "denied", error };
       }
       throw error;
@@ -961,12 +965,13 @@ export class ExecutableRegistry {
         error !== null && typeof error === "object" && "errno" in error ? error.errno : undefined;
       if (errno === VFS_ERRNO.ENOENT) throw new ExecutableNotFound(lookupPath);
       if (errno === VFS_ERRNO.ENOTDIR)
-        throw new ExecutableNotRunnable(lookupPath, false, "ENOTDIR");
+        throw new ExecutableNotRunnable(lookupPath, false, ErrnoName.ENOTDIR);
       if (errno === VFS_ERRNO.EACCES) {
         const message = error instanceof Error ? error.message : "";
-        throw new ExecutableNotRunnable(lookupPath, /directory/i.test(message), "EACCES");
+        throw new ExecutableNotRunnable(lookupPath, /directory/i.test(message), ErrnoName.EACCES);
       }
-      if (errno === VFS_ERRNO.ELOOP) throw new ExecutableNotRunnable(lookupPath, false, "ELOOP");
+      if (errno === VFS_ERRNO.ELOOP)
+        throw new ExecutableNotRunnable(lookupPath, false, ErrnoName.ELOOP);
       throw error;
     }
   }
@@ -993,11 +998,11 @@ export class ExecutableRegistry {
       };
     }
     if (ctx.policy === "byte-backed" || ctx.policy === "guest") {
-      throw new ExecutableNotRunnable(probe.path, false, "EACCES");
+      throw new ExecutableNotRunnable(probe.path, false, ErrnoName.EACCES);
     }
     if (isShebangPrefix(probe.prefix)) {
       if (seen.has(probe.fileIdentity) || depth >= MAX_SHEBANG_DEPTH) {
-        throw new ExecutableNotRunnable(probe.path, false, "ELOOP");
+        throw new ExecutableNotRunnable(probe.path, false, ErrnoName.ELOOP);
       }
       seen.add(probe.fileIdentity);
       const shebang = parseShebang(probe.prefix);
@@ -1077,7 +1082,7 @@ export class ExecutableRegistry {
       (programs === "byte-backed" && !entry.interruptible) ||
       entry.execution?.kind !== "guest"
     ) {
-      throw new ExecutableNotRunnable(path, false, "EACCES");
+      throw new ExecutableNotRunnable(path, false, ErrnoName.EACCES);
     }
     const lease = holder?.take();
     return {
@@ -1099,7 +1104,7 @@ export class ExecutableRegistry {
     ctx: AdmitContext,
   ): Promise<AdmittedTarget> {
     if (seen.has(cycleKey) || depth >= MAX_SHEBANG_DEPTH) {
-      throw new ExecutableNotRunnable(path, false, "ELOOP");
+      throw new ExecutableNotRunnable(path, false, ErrnoName.ELOOP);
     }
     seen.add(cycleKey);
     const interpreter = executable.script.interpreter;

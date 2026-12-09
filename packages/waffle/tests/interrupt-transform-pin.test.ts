@@ -5,6 +5,8 @@ const PINNED_SOURCES = [
   "interrupt/rewriter-internal.ts",
   "memory/limits.ts",
   "core/preview1-abi.ts",
+  "memory/wasm-format.ts",
+  "core/interrupt-profile.ts",
 ] as const;
 
 async function sha256(relativePath: string): Promise<string> {
@@ -20,12 +22,15 @@ test("the persistent interrupt revision pins the exact admission implementation"
     { revision: INTERRUPT_REWRITER_REVISION, hashes },
     "Bump INTERRUPT_REWRITER_REVISION and update its pinned hashes after any rewriter or limits-decoder edit",
   ).toEqual({
-    revision: 23,
+    revision: 24,
     hashes: {
       "interrupt/rewriter-internal.ts":
-        "f062bd056d551f87f563f1dbf06cd4b9951d130c72c3bb53df0a6707ea83cd6f",
+        "6ed98bf443eeddd063dbb07cb6fa8d2a2750ee4ff3716e64f7c28be1ac1c509d",
       "memory/limits.ts": "28f46d96ba47f59c141d447620ca36a75a6c925ad81a8f277e3a6e7adf24daad",
-      "core/preview1-abi.ts": "2f7a7fc800b9d8221ad2966583a67d6f72da2c1bf71052fc47efb94e21c12a53",
+      "core/preview1-abi.ts": "026e195f96130095e25b223c2fc0e76352e1cccf222bd337c24f0e6137804d2c",
+      "core/interrupt-profile.ts":
+        "b4a845cd93b9643dcb755fb6786cd3e76badad0375e617dffe02ab4569d1eff8",
+      "memory/wasm-format.ts": "caf5992f0d2d3f06aec3de6e121cd4930b4a34918ce736125a111882ad402217",
     },
   });
 });

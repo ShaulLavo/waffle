@@ -18,7 +18,7 @@ import {
 } from "./outcome.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import type { BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
-import { ProcessError, ProcessErrno, type ProcessExit } from "./types.js";
+import { ProcessError, ProcessErrno, type ProcessExit, ObservationSourceKind } from "./types.js";
 import {
   BigInt64ArrayConstructor,
   BigIntConstructor,
@@ -74,7 +74,7 @@ export function createPresetDirectoryObservation(
     throw new TypeError("invalid process observation pid");
   directoryObservationLocation(handle);
   return objectFreeze({
-    kind: "directory-preset",
+    kind: ObservationSourceKind.DIRECTORY_PRESET,
     pid,
     directory: handle.directory,
     slot: handle.slot,
@@ -85,7 +85,9 @@ export function createPresetDirectoryObservation(
 function isValidPresetObservation(
   transfer: ProcessObservationSource,
 ): transfer is DirectoryPresetObservation {
-  return transfer.kind === "directory-preset" && transfer.pageOnly === presetPageOnly;
+  return (
+    transfer.kind === ObservationSourceKind.DIRECTORY_PRESET && transfer.pageOnly === presetPageOnly
+  );
 }
 /** Capture once before publishing a standalone record, or reuse its admitted association. */
 export function admitProcessObservation(
@@ -106,7 +108,7 @@ export function admitProcessObservation(
   if (existing) {
     if (existing.pid !== pid) throw new TypeError("Process observation pid differs from admission");
     validateObservationOutcome(existing, outcome);
-    if (existing.kind === "directory-preset") {
+    if (existing.kind === ObservationSourceKind.DIRECTORY_PRESET) {
       if (!isValidPresetObservation(existing))
         throw new TypeError("directory-preset observation is page-only");
       return existing;
@@ -124,7 +126,7 @@ export function admitProcessObservation(
   const token = new BigInt64ArrayConstructor(lifetime);
   atomicsStore(token, ObservationWord.STATE, packedControl(pid, ObservationState.ACTIVE));
   return {
-    kind: "standalone",
+    kind: ObservationSourceKind.STANDALONE,
     pid,
     lifetime,
     domain: atomicsLoad(token, ObservationWord.DOMAIN),
@@ -137,11 +139,18 @@ export function admitProcessObservation(
  * standalone observation is already only that, so it stays the one admitted object.
  */
 function observationOf(transfer: ProcessObservationTransfer): ProcessObservationTransfer {
-  if (transfer.kind === "standalone") return transfer;
+  if (transfer.kind === ObservationSourceKind.STANDALONE) return transfer;
   const { pid, lifetime, directory, slot } = transfer;
   const claim = (transfer as BootstrapClaimed).bootstrapClaim;
   const claimed = claim === undefined ? {} : { bootstrapClaim: claim };
-  return objectFreeze({ kind: "directory", pid, lifetime, directory, slot, ...claimed });
+  return objectFreeze({
+    kind: ObservationSourceKind.DIRECTORY,
+    pid,
+    lifetime,
+    directory,
+    slot,
+    ...claimed,
+  });
 }
 export interface ProcessObserver {
   read(): ProcessObservation;
@@ -158,14 +167,14 @@ type CapturedSource =
     }
   | { readonly kind: "standalone"; readonly word: BigInt64Array; readonly domain: bigint };
 function captureSource(transfer: ProcessObservationTransfer): CapturedSource {
-  if (transfer.kind === "directory") {
+  if (transfer.kind === ObservationSourceKind.DIRECTORY) {
     const location = directoryObservationLocation(transfer);
-    return { kind: "directory", location, domain: location.domain };
+    return { kind: ObservationSourceKind.DIRECTORY, location, domain: location.domain };
   }
   const word = reviveOutcome(transfer.source);
   if (isInstance(word, OutcomeCell))
     throw new TypeError("Standalone observation cannot use a recycled row");
-  return { kind: "standalone", word, domain: transfer.domain };
+  return { kind: ObservationSourceKind.STANDALONE, word, domain: transfer.domain };
 }
 function readDirectorySource(
   source: Extract<CapturedSource, { kind: "directory" }>,
@@ -200,7 +209,7 @@ function readDirectorySource(
 }
 /** Read authority outlives logical collection, but never native termination return. */
 export function captureProcessObserver(transfer: ProcessObservationTransfer): ProcessObserver {
-  if ((transfer as ProcessObservationSource).kind === "directory-preset")
+  if ((transfer as ProcessObservationSource).kind === ObservationSourceKind.DIRECTORY_PRESET)
     throw new TypeError("directory-preset observation cannot create a cross-worker observer");
   const pid = transfer.pid;
   if (!numberIsSafeInteger(pid) || pid < 1 || pid > 0x7fffffff)
@@ -223,7 +232,8 @@ export function captureProcessObserver(transfer: ProcessObservationTransfer): Pr
   }
   function read(): ProcessObservation {
     if (expired()) return { kind: "terminated" };
-    if (source.kind === "directory") return readDirectorySource(source, pid, expired);
+    if (source.kind === ObservationSourceKind.DIRECTORY)
+      return readDirectorySource(source, pid, expired);
     const selected = readOutcome(source.word);
     if (expired()) return { kind: "terminated" };
     return selected ? { kind: "selected", result: selected } : { kind: "pending" };
@@ -234,7 +244,7 @@ export function captureProcessObserver(transfer: ProcessObservationTransfer): Pr
 
 /** Capture before calling an embedding hook. Completion is idempotent and has no await. */
 export function captureNativeReturn(transfer: ProcessObservationSource): () => void {
-  if (transfer.kind === "directory-preset") {
+  if (transfer.kind === ObservationSourceKind.DIRECTORY_PRESET) {
     if (!isValidPresetObservation(transfer))
       throw new TypeError("directory-preset observation is page-only");
     directoryObservationLocation(transfer);
@@ -247,7 +257,7 @@ export function captureNativeReturn(transfer: ProcessObservationSource): () => v
     };
   }
   const process =
-    transfer.kind === "directory"
+    transfer.kind === ObservationSourceKind.DIRECTORY
       ? { directory: transfer.directory, slot: transfer.slot, pid: transfer.pid }
       : undefined;
   const pid = transfer.pid;
@@ -329,7 +339,7 @@ export function validateObservationOutcome(
       throw new TypeError("Recyclable outcomes require process observation");
     return;
   }
-  if (transfer.kind === "standalone") {
+  if (transfer.kind === ObservationSourceKind.STANDALONE) {
     const source = reviveOutcome(transfer.source);
     if (isInstance(source, OutcomeCell) || isInstance(outcome, OutcomeCell))
       throw new TypeError("Standalone observation cannot use a recycled row");
@@ -363,7 +373,7 @@ export function validateObservationDirectory(
   process: DirectoryHandle,
 ): void {
   if (
-    transfer.kind !== "directory" ||
+    transfer.kind !== ObservationSourceKind.DIRECTORY ||
     transfer.pid !== process.pid ||
     transfer.slot !== process.slot
   )

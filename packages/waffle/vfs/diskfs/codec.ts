@@ -8,6 +8,7 @@ import {
   type PhysicalRef,
   type ReadonlyBytes,
 } from "./format.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export const INLINE_DATA_MAX_BYTES = 256;
 
@@ -21,12 +22,12 @@ const KIND_TO_CODE: Record<NodeKind, number> = {
 };
 
 const CODE_TO_KIND: Record<number, NodeKind> = {
-  1: "file",
-  2: "directory",
-  3: "symlink",
-  4: "fifo",
-  5: "socket",
-  6: "device",
+  1: NodeKinds.FILE,
+  2: NodeKinds.DIRECTORY,
+  3: NodeKinds.SYMLINK,
+  4: NodeKinds.FIFO,
+  5: NodeKinds.SOCKET,
+  6: NodeKinds.DEVICE,
 };
 
 const FLAG_INLINE = 1 << 0;

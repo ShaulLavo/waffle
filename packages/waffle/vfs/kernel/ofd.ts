@@ -1,3 +1,4 @@
+import { OpenAccess } from "../../core/open-access.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { LockIdentity, VfsLockManager } from "../locks.js";
 import { allocateFdSlotId, type VfsOpenFile } from "../ofd.js";
@@ -70,9 +71,9 @@ export function openRightsForAccess(
     FD_RIGHT_LOCK |
     FD_RIGHT_SYNC |
     FD_RIGHT_POLL;
-  if (includeIoctl && access !== "search") rights |= FD_RIGHT_IOCTL;
-  if (access === "read" || access === "readwrite") rights |= FD_RIGHT_READ;
-  if (access === "write" || access === "readwrite") rights |= FD_RIGHT_WRITE;
+  if (includeIoctl && access !== OpenAccess.SEARCH) rights |= FD_RIGHT_IOCTL;
+  if (access === OpenAccess.READ || access === OpenAccess.READWRITE) rights |= FD_RIGHT_READ;
+  if (access === OpenAccess.WRITE || access === OpenAccess.READWRITE) rights |= FD_RIGHT_WRITE;
   return rights;
 }
 
@@ -80,6 +81,15 @@ export const FD_FLAG_CLOEXEC = 1;
 const STATUS_FLAG_RDONLY = 0x0;
 const STATUS_FLAG_WRONLY = 0x1;
 const STATUS_FLAG_RDWR = 0x2;
+
+/** Which kind of backing an open file description holds. */
+export const OfdResourceKind = {
+  VFS: "vfs",
+  PIPE_END: "pipe-end",
+  SOCKET_END: "socket-end",
+  TTY: "tty",
+  DEVICE: "device",
+} as const;
 
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
@@ -137,17 +147,17 @@ function isDirectPlaneResource(
   resource: CanonicalOfdResource,
 ): resource is Extract<CanonicalOfdResource, { readonly kind: DirectPlaneResourceKind }> {
   return (
-    resource.kind === "pipe-end" ||
-    resource.kind === "socket-end" ||
-    resource.kind === "tty" ||
-    resource.kind === "device"
+    resource.kind === OfdResourceKind.PIPE_END ||
+    resource.kind === OfdResourceKind.SOCKET_END ||
+    resource.kind === OfdResourceKind.TTY ||
+    resource.kind === OfdResourceKind.DEVICE
   );
 }
 
 function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
   const res = ofd.resource;
   if (!isDirectPlaneResource(res)) return undefined;
-  const endpointId = res.kind === "device" ? res.deviceKind : res.endpointId;
+  const endpointId = res.kind === OfdResourceKind.DEVICE ? res.deviceKind : res.endpointId;
   return {
     kind: res.kind,
     endpointId,
@@ -162,8 +172,8 @@ function accessMaskForDirection(direction: "read" | "write"): number {
 }
 
 function accessMaskForVfs(access: VfsOpenFile["access"]): number {
-  if (access === "read") return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
-  if (access === "write") return SLOT_ACCESS_ALL & ~SlotAccess.READ;
+  if (access === OpenAccess.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
+  if (access === OpenAccess.WRITE) return SLOT_ACCESS_ALL & ~SlotAccess.READ;
   return SLOT_ACCESS_ALL;
 }
 
@@ -174,35 +184,35 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
   readonly accessMask: number;
 } {
   switch (resource.kind) {
-    case "vfs":
+    case OfdResourceKind.VFS:
       return {
         kind: SlotKind.VFS,
         endpointId: 0,
         append: resource.file.append,
         accessMask: accessMaskForVfs(resource.file.access),
       };
-    case "pipe-end":
+    case OfdResourceKind.PIPE_END:
       return {
         kind: SlotKind.PIPE,
         endpointId: resource.endpointId,
         append: false,
         accessMask: accessMaskForDirection(resource.direction),
       };
-    case "socket-end":
+    case OfdResourceKind.SOCKET_END:
       return {
         kind: SlotKind.SOCKET,
         endpointId: resource.endpointId,
         append: false,
         accessMask: SLOT_ACCESS_ALL,
       };
-    case "tty":
+    case OfdResourceKind.TTY:
       return {
         kind: SlotKind.TTY,
         endpointId: resource.endpointId,
         append: false,
         accessMask: SLOT_ACCESS_ALL,
       };
-    case "device":
+    case OfdResourceKind.DEVICE:
       return {
         kind: SlotKind.DEVICE,
         endpointId: resource.deviceKind,
@@ -318,7 +328,7 @@ export class CanonicalOfd {
     this.refs--;
     if (this.refs > 0) return;
     this.dropped = true;
-    if (this.resource.kind === "vfs") {
+    if (this.resource.kind === OfdResourceKind.VFS) {
       if (this.ioPins === 0) {
         await this.closeResource();
       }
@@ -358,14 +368,14 @@ export class CanonicalOfd {
   private async closeResource(): Promise<void> {
     if (this.resourceClosed) return;
     this.resourceClosed = true;
-    if (this.resource.kind === "vfs") {
+    if (this.resource.kind === OfdResourceKind.VFS) {
       await this.resource.file.close({ skipPosixRelease: true }).catch(() => {});
     }
   }
 
   readiness(): number {
     if (this.dropped) return PollEvent.POLLNVAL;
-    if (this.resource.kind === "vfs") return PollEvent.POLLIN | PollEvent.POLLOUT;
+    if (this.resource.kind === OfdResourceKind.VFS) return PollEvent.POLLIN | PollEvent.POLLOUT;
     return PollEvent.POLLIN;
   }
 }
@@ -398,12 +408,12 @@ export interface FdSlotReservation {
 
 function accessStatusBits(ofd: CanonicalOfd): number {
   const res = ofd.resource;
-  if (res.kind === "pipe-end") {
+  if (res.kind === OfdResourceKind.PIPE_END) {
     return res.direction === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
   }
-  if (res.kind !== "vfs") return STATUS_FLAG_RDWR;
-  if (res.file.access === "read") return STATUS_FLAG_RDONLY;
-  if (res.file.access === "write") return STATUS_FLAG_WRONLY;
+  if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR;
+  if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY;
+  if (res.file.access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY;
   return STATUS_FLAG_RDWR;
 }
 
@@ -820,7 +830,7 @@ export class ProcessFdTable {
     const ofd = this.require(fd).ofd;
     let flags = accessStatusBits(ofd);
     if (ofd.nonBlock) flags |= STATUS_FLAG_NONBLOCK;
-    if (ofd.resource.kind === "vfs") {
+    if (ofd.resource.kind === OfdResourceKind.VFS) {
       if (ofd.resource.file.append) flags |= STATUS_FLAG_APPEND;
       if (ofd.resource.file.syncOnWrite) flags |= STATUS_FLAG_SYNC;
     }
@@ -830,7 +840,7 @@ export class ProcessFdTable {
   setStatusFlags(fd: number, flags: number, expectedIncarnation?: number): void {
     const ofd = this.requireGrant(fd, FD_RIGHT_SET_FLAGS, expectedIncarnation).ofd;
     ofd.nonBlock = (flags & STATUS_FLAG_NONBLOCK) !== 0;
-    if (ofd.resource.kind === "vfs") {
+    if (ofd.resource.kind === OfdResourceKind.VFS) {
       ofd.resource.file.setAppend((flags & STATUS_FLAG_APPEND) !== 0);
     }
     ofd.syncBoundSlotTables();
@@ -898,7 +908,7 @@ export class ProcessFdTable {
         throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`);
       }
       const kind = entry.ofd.resource.kind;
-      if (kind !== "vfs" && kind !== "socket-end") {
+      if (kind !== OfdResourceKind.VFS && kind !== OfdResourceKind.SOCKET_END) {
         throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
       }
       return entry;
@@ -930,7 +940,7 @@ export class ProcessFdTable {
       seen.add(fd);
       const entry = this.require(fd);
       const kind = entry.ofd.resource.kind;
-      if (kind !== "vfs" && kind !== "socket-end") {
+      if (kind !== OfdResourceKind.VFS && kind !== OfdResourceKind.SOCKET_END) {
         throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
       }
       entries.push(entry);
@@ -1147,7 +1157,7 @@ export class ProcessFdTable {
   }
 
   private cancelWaitersForEntry(entry: ProcessFdEntry): void {
-    if (this.locks && entry.ofd.resource.kind === "vfs") {
+    if (this.locks && entry.ofd.resource.kind === OfdResourceKind.VFS) {
       const f = entry.ofd.resource.file;
       this.locks.cancelWaitersForFdSlot(
         { fsId: f.fsId, ino: f.inode },
@@ -1157,7 +1167,7 @@ export class ProcessFdTable {
   }
 
   private releasePosixLocksForEntry(entry: ProcessFdEntry): void {
-    if (!this.locks || entry.ofd.resource.kind !== "vfs") return;
+    if (!this.locks || entry.ofd.resource.kind !== OfdResourceKind.VFS) return;
     const f = entry.ofd.resource.file;
     if (this.staged) {
       this.deferredLockReleases.set(`${f.fsId}:${f.inode}`, { fsId: f.fsId, ino: f.inode });

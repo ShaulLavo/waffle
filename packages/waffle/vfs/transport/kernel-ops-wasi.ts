@@ -24,6 +24,8 @@ import {
   StatFlagBit,
   VfsOpcode,
 } from "./lane-layout.js";
+import { OpenAccess } from "../../core/open-access.js";
+import { OfdResourceKind } from "../kernel/ofd.js";
 
 const MAX_PROBE_PATHS = 64;
 
@@ -192,7 +194,7 @@ function withParentPair<T>(
 }
 
 function extractDirRef(ofd: CanonicalOfd): RetainedDirRef {
-  if (ofd.resource.kind === "vfs") {
+  if (ofd.resource.kind === OfdResourceKind.VFS) {
     return { mountId: ofd.resource.file.mountId, dirIno: ofd.resource.file.inode };
   }
   throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
@@ -272,7 +274,7 @@ async function handleFchmod(
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
   const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT);
-  if (entry.ofd.resource.kind !== "vfs") {
+  if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "fchmod requires a VFS file descriptor");
   }
   entry.ofd.pinIo();
@@ -296,7 +298,7 @@ async function handleFutimens(
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
   const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT);
-  if (entry.ofd.resource.kind !== "vfs") {
+  if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "futimens requires a VFS file descriptor");
   }
   const hasAtime = (req.flags & 1) !== 0;
@@ -523,7 +525,7 @@ async function handleTruncateAt(
       .wasiOpsHost()
       .openUnder(
         req.payload,
-        { access: "write" },
+        { access: OpenAccess.WRITE },
         host.engine.wasiOpsHost().policyFor(req.caller, true, cwd, rooted),
       ),
   );

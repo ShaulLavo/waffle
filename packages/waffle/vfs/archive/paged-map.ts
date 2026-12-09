@@ -1,5 +1,6 @@
 import { MutationKind, ROOT_CALLER, type FilesystemDriver, type InodeId } from "../types.js";
 import type { ArchiveMetadata } from "./format.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 const PAGE_BYTES = 4096;
 const INODE_RECORD_BYTES = 16; // targetIno(8) + flags(1) + pad(1) + depth(2) + pathLen(4)
@@ -123,7 +124,7 @@ export class DriverFileSpillBacking implements PageSpillBacking {
       kind: MutationKind.CREATE,
       parent: this.driver.rootInode,
       name,
-      nodeKind: "file",
+      nodeKind: NodeKinds.FILE,
       mode: 0o600,
       uid: 0,
       gid: 0,

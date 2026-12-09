@@ -24,6 +24,7 @@ import {
   type SyncResult,
 } from "./types.js";
 import type { MutationWatchEvent } from "./watch.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 const MAX_REVISION_BATCH_PAGES = 64;
@@ -555,7 +556,7 @@ async function isAlreadyAtLeastSize(
   size: bigint,
 ): Promise<boolean> {
   const current = await shared.mount.driver.getattr(caller, shared.inode);
-  if (current.kind !== "file") {
+  if (current.kind !== NodeKinds.FILE) {
     throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
   }
   assertUnsealedForContent(current);
@@ -678,7 +679,7 @@ async function streamWriteToOfd(
 ): Promise<number> {
   if (shared.mount.driver.writeDevice) {
     const rec = await shared.mount.driver.getattr(caller, shared.inode);
-    if (rec.kind === "device") {
+    if (rec.kind === NodeKinds.DEVICE) {
       return writeDeviceFramed(shared.mount.driver, caller, shared.inode, pullFrame);
     }
   }
@@ -909,7 +910,7 @@ async function writeToOfd(
 ): Promise<number> {
   if (shared.mount.driver.writeDevice) {
     const rec = await shared.mount.driver.getattr(caller, shared.inode);
-    if (rec.kind === "device") {
+    if (rec.kind === NodeKinds.DEVICE) {
       return shared.mount.driver.writeDevice(caller, shared.inode, bytes);
     }
   }

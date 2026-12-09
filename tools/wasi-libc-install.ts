@@ -15,6 +15,29 @@ import { pathToFileURL } from "node:url";
 import { releaseDownload } from "./ci-release-download.ts";
 import { readDeterministicTarGzEntries } from "./tar-gz.ts";
 
+/** The sysroot targets one Waffle wasi-libc tag publishes, built from the same tree. */
+export const WASI_TARGETS = ["wasm32-wasip1", "wasm32-wasip1-threads"] as const;
+export type WasiTarget = (typeof WASI_TARGETS)[number];
+export const DEFAULT_WASI_TARGET: WasiTarget = "wasm32-wasip1";
+
+export function isWasiTarget(value: string): value is WasiTarget {
+  return (WASI_TARGETS as readonly string[]).includes(value);
+}
+
+export function parseWasiTarget(value: string): WasiTarget {
+  if (!isWasiTarget(value))
+    throw new Error(`Unsupported WASI sysroot target: ${value} (expected ${WASI_TARGETS.join(", ")})`);
+  return value;
+}
+
+/** One published sysroot archive of the pinned tag. */
+export interface WasiSysrootAsset {
+  readonly target: WasiTarget;
+  readonly asset: string;
+  readonly sha256: string;
+  readonly url: string;
+}
+
 export interface WasiLibcPin {
   readonly repository: string;
   readonly upstreamRevision: string;
@@ -22,37 +45,36 @@ export interface WasiLibcPin {
   readonly wasiSdkLibcRevision: string;
   readonly tag: string;
   readonly commit: string;
-  readonly target: string;
-  readonly sysrootAsset: string;
-  readonly sysrootSha256: string;
+  readonly sysroots: Readonly<Record<WasiTarget, WasiSysrootAsset>>;
   readonly sourceAsset: string;
   readonly sourceSha256: string;
-  readonly sysrootUrl: string;
   readonly sourceUrl: string;
 }
 
 /**
- * Single authoritative required sysroot output list shared across producer verification
- * (`sysroot/share/wasm32-wasip1/sysroot-outputs.txt`), cold install, warm receipt validation,
- * and Python prerequisites.
+ * Single authoritative required sysroot output list for one target, shared across producer
+ * verification (`sysroot/share/<target>/sysroot-outputs.txt`), cold install, warm receipt
+ * validation, and Python prerequisites. Both targets publish the same files under their triple.
  */
-export const wasiSysrootOutputs = [
-  "include/wasm32-wasip1/stdio.h",
-  "lib/wasm32-wasip1/crt1-command.o",
-  "lib/wasm32-wasip1/crt1-reactor.o",
-  "lib/wasm32-wasip1/crt1.o",
-  "lib/wasm32-wasip1/libc.a",
-  "lib/wasm32-wasip1/libsetjmp.a",
-  "lib/wasm32-wasip1/libwasi-emulated-getpid.a",
-  "lib/wasm32-wasip1/libwasi-emulated-mman.a",
-  "lib/wasm32-wasip1/libwasi-emulated-process-clocks.a",
-  "lib/wasm32-wasip1/libwasi-emulated-signal.a",
-  "lib/wasm32-wasip1/waffle-command-cwd.o",
-  "lib/wasm32-wasip1/waffle-fork.o",
-  "lib/wasm32-wasip1/waffle-locks.o",
-  "lib/wasm32-wasip1/waffle-process.o",
-  "lib/wasm32-wasip1/waffle-sockets.o",
-] as const;
+export function wasiSysrootOutputs(target: WasiTarget = DEFAULT_WASI_TARGET): readonly string[] {
+  return [
+    `include/${target}/stdio.h`,
+    `lib/${target}/crt1-command.o`,
+    `lib/${target}/crt1-reactor.o`,
+    `lib/${target}/crt1.o`,
+    `lib/${target}/libc.a`,
+    `lib/${target}/libsetjmp.a`,
+    `lib/${target}/libwasi-emulated-getpid.a`,
+    `lib/${target}/libwasi-emulated-mman.a`,
+    `lib/${target}/libwasi-emulated-process-clocks.a`,
+    `lib/${target}/libwasi-emulated-signal.a`,
+    `lib/${target}/waffle-command-cwd.o`,
+    `lib/${target}/waffle-fork.o`,
+    `lib/${target}/waffle-locks.o`,
+    `lib/${target}/waffle-process.o`,
+    `lib/${target}/waffle-sockets.o`,
+  ];
+}
 
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 const COMMIT_HEX = /^[a-f0-9]{40}$/;
@@ -76,6 +98,31 @@ function requiredString(
   return value as string;
 }
 
+function parseSysrootAssets(
+  value: unknown,
+  base: string,
+  label: string,
+): Readonly<Record<WasiTarget, WasiSysrootAsset>> {
+  assert.ok(isRecord(value), `${label}: sysroots must be an object`);
+  assert.deepEqual(
+    Object.keys(value).toSorted(),
+    Array.from(WASI_TARGETS).toSorted(),
+    `${label}: sysroots must name exactly ${WASI_TARGETS.join(", ")}`,
+  );
+  const entry = (target: WasiTarget): WasiSysrootAsset => {
+    const raw = value[target];
+    const where = `${label}: sysroots.${target}`;
+    assert.ok(isRecord(raw), `${where} must be an object`);
+    const asset = requiredString(raw, "asset", SIMPLE_TOKEN, where);
+    const sha256 = requiredString(raw, "sha256", SHA256_HEX, where);
+    return { target, asset, sha256, url: `${base}/${asset}` };
+  };
+  return {
+    "wasm32-wasip1": entry("wasm32-wasip1"),
+    "wasm32-wasip1-threads": entry("wasm32-wasip1-threads"),
+  };
+}
+
 export function parseWasiLibcPin(
   raw: Uint8Array | string,
   label = "scripts/wasi-libc.json",
@@ -89,9 +136,6 @@ export function parseWasiLibcPin(
   const wasiSdkLibcRevision = requiredString(parsed, "wasiSdkLibcRevision", SHORT_HEX, label);
   const tag = requiredString(parsed, "tag", SIMPLE_TOKEN, label);
   const commit = requiredString(parsed, "commit", COMMIT_HEX, label);
-  const target = requiredString(parsed, "target", SIMPLE_TOKEN, label);
-  const sysrootAsset = requiredString(parsed, "sysrootAsset", SIMPLE_TOKEN, label);
-  const sysrootSha256 = requiredString(parsed, "sysrootSha256", SHA256_HEX, label);
   const sourceAsset = requiredString(parsed, "sourceAsset", SIMPLE_TOKEN, label);
   const sourceSha256 = requiredString(parsed, "sourceSha256", SHA256_HEX, label);
   assert.ok(
@@ -106,12 +150,9 @@ export function parseWasiLibcPin(
     wasiSdkLibcRevision,
     tag,
     commit,
-    target,
-    sysrootAsset,
-    sysrootSha256,
+    sysroots: parseSysrootAssets(parsed.sysroots, base, label),
     sourceAsset,
     sourceSha256,
-    sysrootUrl: `${base}/${sysrootAsset}`,
     sourceUrl: `${base}/${sourceAsset}`,
   };
 }
@@ -121,7 +162,6 @@ export function readWasiLibcPin(waffleRoot: string): WasiLibcPin {
   return parseWasiLibcPin(readFileSync(pinPath), pinPath);
 }
 
-export const DEFAULT_WASI_TARGET = "wasm32-wasip1";
 const SYSROOT_PREFIX = "sysroot/";
 const SYSROOT_ROOT = "sysroot";
 const ENV_STAGE_DIR = "WAFFLE_WASI_LIBC_STAGE_DIR";
@@ -155,7 +195,7 @@ function lstatOrNull(path: string): ReturnType<typeof lstatSync> | undefined {
   }
 }
 
-function readProducerOutputContract(sysroot: string, target = DEFAULT_WASI_TARGET): string[] | undefined {
+function readProducerOutputContract(sysroot: string, target: WasiTarget): string[] | undefined {
   const contractPath = resolve(sysroot, `share/${target}/sysroot-outputs.txt`);
   const stat = lstatOrNull(contractPath);
   if (!stat || !stat.isFile()) return undefined;
@@ -164,16 +204,20 @@ function readProducerOutputContract(sysroot: string, target = DEFAULT_WASI_TARGE
 
 export function hasProducerOutputContract(
   sysroot: string,
-  target = DEFAULT_WASI_TARGET,
+  target: WasiTarget = DEFAULT_WASI_TARGET,
 ): boolean {
   const producerOutputs = readProducerOutputContract(sysroot, target);
-  if (!producerOutputs || producerOutputs.length !== wasiSysrootOutputs.length) return false;
-  return producerOutputs.every((item, index) => item === wasiSysrootOutputs[index]);
+  const expected = wasiSysrootOutputs(target);
+  if (!producerOutputs || producerOutputs.length !== expected.length) return false;
+  return producerOutputs.every((item, index) => item === expected[index]);
 }
 
-export function hasSysrootOutputs(sysroot: string, target = DEFAULT_WASI_TARGET): boolean {
+export function hasSysrootOutputs(
+  sysroot: string,
+  target: WasiTarget = DEFAULT_WASI_TARGET,
+): boolean {
   if (!hasProducerOutputContract(sysroot, target)) return false;
-  return wasiSysrootOutputs.every((rel) => {
+  return wasiSysrootOutputs(target).every((rel) => {
     const stat = lstatOrNull(resolve(sysroot, rel));
     return Boolean(stat && stat.isFile());
   });
@@ -198,25 +242,27 @@ function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function assertProducerOutputContract(staging: string, pin: WasiLibcPin): void {
-  const producerOutputs = readProducerOutputContract(staging, pin.target);
+function assertProducerOutputContract(staging: string, target: WasiTarget): void {
+  const producerOutputs = readProducerOutputContract(staging, target);
   assert.ok(
     producerOutputs !== undefined,
-    `Missing producer output contract: share/${pin.target}/sysroot-outputs.txt`,
+    `Missing producer output contract: share/${target}/sysroot-outputs.txt`,
   );
   assert.deepEqual(
     producerOutputs,
-    Array.from(wasiSysrootOutputs),
+    wasiSysrootOutputs(target),
     "Producer sysroot-outputs.txt differs from Waffle's wasiSysrootOutputs contract",
   );
 }
 
 export interface InstallWasiLibcOptions {
   readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>;
+  /** The sysroot to install; defaults to `wasm32-wasip1`. */
+  readonly target?: WasiTarget;
 }
 
 async function loadVerifiedTarballBytes(
-  pin: WasiLibcPin,
+  sysroot: WasiSysrootAsset,
   env: NodeJS.ProcessEnv,
   options?: InstallWasiLibcOptions,
 ): Promise<Uint8Array> {
@@ -225,22 +271,22 @@ async function loadVerifiedTarballBytes(
   if (archiveOverride) {
     bytes = readFileSync(resolve(archiveOverride));
   } else {
-    const response = await releaseDownload(pin.sysrootUrl, {
-      expectedSha256: pin.sysrootSha256,
+    const response = await releaseDownload(sysroot.url, {
+      expectedSha256: sysroot.sha256,
       env,
       fetch: options?.fetch,
     });
     assert.ok(
       response.ok,
-      `Failed to download Waffle sysroot (${response.status}): ${pin.sysrootUrl}`,
+      `Failed to download Waffle sysroot (${response.status}): ${sysroot.url}`,
     );
     bytes = new Uint8Array(await response.arrayBuffer());
   }
   const actual = sha256(bytes);
   assert.equal(
     actual,
-    pin.sysrootSha256,
-    `Waffle sysroot SHA-256 mismatch for ${pin.sysrootAsset}: expected ${pin.sysrootSha256}, got ${actual}`,
+    sysroot.sha256,
+    `Waffle sysroot SHA-256 mismatch for ${sysroot.asset}: expected ${sysroot.sha256}, got ${actual}`,
   );
   return bytes;
 }
@@ -302,7 +348,7 @@ function publishDirectoryNoReplace(
 }
 
 /**
- * Installs the pinned Waffle sysroot into a new destination directory.
+ * Installs the pinned Waffle sysroot for `target` into a new destination directory.
  * Always verifies SHA-256, strictly parses the tar.gz archive, stages into an exclusive sibling
  * directory on the destination filesystem, validates the complete output contract, and publishes
  * with no-replace semantics.
@@ -313,19 +359,21 @@ export async function installWasiLibcSysroot(
   env: NodeJS.ProcessEnv = process.env,
   options?: InstallWasiLibcOptions,
 ): Promise<void> {
+  const target = options?.target ?? DEFAULT_WASI_TARGET;
   const output = resolve(destination);
   assert.ok(!lstatOrNull(output), `Sysroot output path already exists: ${output}`);
   const pin = readWasiLibcPin(waffleRoot);
   const sdk = resolve(env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux");
   assertWasiSdkMatchesPin(sdk, pin);
 
-  const tarballBytes = await loadVerifiedTarballBytes(pin, env, options);
-  const { files, directories } = readDeterministicTarGzEntries(tarballBytes, pin.sysrootAsset, false);
-  assert.ok(files.size > 0, `${pin.sysrootAsset}: archive contains no files`);
+  const sysroot = pin.sysroots[target];
+  const tarballBytes = await loadVerifiedTarballBytes(sysroot, env, options);
+  const { files, directories } = readDeterministicTarGzEntries(tarballBytes, sysroot.asset, false);
+  assert.ok(files.size > 0, `${sysroot.asset}: archive contains no files`);
   for (const dirPath of directories) {
     assert.ok(
       dirPath === SYSROOT_ROOT || dirPath.startsWith(SYSROOT_PREFIX),
-      `${pin.sysrootAsset}: unexpected directory outside ${SYSROOT_PREFIX}: ${dirPath}`,
+      `${sysroot.asset}: unexpected directory outside ${SYSROOT_PREFIX}: ${dirPath}`,
     );
   }
 
@@ -336,22 +384,22 @@ export async function installWasiLibcSysroot(
     for (const [entryPath, payload] of files) {
       assert.ok(
         entryPath.startsWith(SYSROOT_PREFIX),
-        `${pin.sysrootAsset}: unexpected entry outside ${SYSROOT_PREFIX}: ${entryPath}`,
+        `${sysroot.asset}: unexpected entry outside ${SYSROOT_PREFIX}: ${entryPath}`,
       );
       const rel = entryPath.slice(SYSROOT_PREFIX.length);
-      assert.ok(rel.length > 0, `${pin.sysrootAsset}: empty relative path under ${SYSROOT_PREFIX}`);
+      assert.ok(rel.length > 0, `${sysroot.asset}: empty relative path under ${SYSROOT_PREFIX}`);
       const targetPath = resolve(staging, rel);
       assert.ok(
         targetPath.startsWith(`${staging}/`),
-        `${pin.sysrootAsset}: extracted path escapes staging: ${entryPath}`,
+        `${sysroot.asset}: extracted path escapes staging: ${entryPath}`,
       );
       mkdirSync(dirname(targetPath), { recursive: true });
       writeFileSync(targetPath, payload, { mode: 0o644 });
     }
-    assertProducerOutputContract(staging, pin);
+    assertProducerOutputContract(staging, target);
     assert.ok(
-      hasSysrootOutputs(staging, pin.target),
-      `${pin.sysrootAsset}: extracted sysroot is missing required outputs`,
+      hasSysrootOutputs(staging, target),
+      `${sysroot.asset}: extracted sysroot is missing required outputs`,
     );
     publishDirectoryNoReplace(staging, output, env);
   } finally {
@@ -360,10 +408,12 @@ export async function installWasiLibcSysroot(
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [waffleRoot, destination] = process.argv.slice(2);
-  if (!waffleRoot || !destination || process.argv.length !== 4) {
-    throw new Error("Usage: wasi-libc-install.ts WAFFLE_ROOT NEW_OUTPUT_DIRECTORY");
-  }
-  await installWasiLibcSysroot(waffleRoot, destination, process.env);
+  const usage = "Usage: wasi-libc-install.ts [--target TRIPLE] WAFFLE_ROOT NEW_OUTPUT_DIRECTORY";
+  const args = process.argv.slice(2);
+  const targeted = args[0] === "--target";
+  const target = targeted ? parseWasiTarget(args[1] ?? "") : DEFAULT_WASI_TARGET;
+  const [waffleRoot, destination, extra] = targeted ? args.slice(2) : args;
+  if (!waffleRoot || !destination || extra !== undefined) throw new Error(usage);
+  await installWasiLibcSysroot(waffleRoot, destination, process.env, { target });
   process.stdout.write(`Installed pinned Waffle sysroot: ${resolve(destination)}\n`);
 }

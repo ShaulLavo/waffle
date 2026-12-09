@@ -17,6 +17,7 @@ import { ProcessErrno, ProcessError, type JobLifetime, type ProcessKind } from "
 import {
   isPlainObject,
   MAX_INLINE_VALUE_DEPTH,
+  UntransferableReason,
   type WirePipe,
   type WireResource,
 } from "./attachment.ts";
@@ -27,6 +28,9 @@ import {
   TimerOwnerRequestKind,
   type DecodedTimerOwnerRequest,
 } from "./timer-codec.ts";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { OpenAccess } from "../../core/open-access.js";
+import { SyntheticKind } from "../../core/synthetic-names.js";
 
 /**
  * The flat binary form of a spawn request in an image's body region. One module owns both
@@ -438,19 +442,20 @@ function writeOptionalIncarnation(writer: Writer, value: number | undefined): vo
 
 function writeResource(writer: Writer, resource: WireResource): void {
   if (resource.kind === "vfs") {
-    if (resource.resource !== "file" && resource.resource !== "directory") throw malformed();
+    if (resource.resource !== NodeKinds.FILE && resource.resource !== NodeKinds.DIRECTORY)
+      throw malformed();
     writer.u8(RESOURCE_VFS);
-    writer.u8(resource.resource === "file" ? 0 : 1);
+    writer.u8(resource.resource === NodeKinds.FILE ? 0 : 1);
     // Any non-negative integer: the owner, not the codec, refuses one SPAWN_FDS cannot carry.
     writeIndex(writer, resource.kernelFd);
     return writeOptionalIncarnation(writer, resource.slotIncarnation);
   }
-  if (resource.kind === "socket") {
+  if (resource.kind === NodeKinds.SOCKET) {
     writer.u8(RESOURCE_SOCKET);
     writeIndex(writer, resource.kernelFd);
     return writeOptionalIncarnation(writer, resource.slotIncarnation);
   }
-  if (resource.kind === "machine-id-file") {
+  if (resource.kind === SyntheticKind.MACHINE_ID_FILE) {
     writer.u8(RESOURCE_MACHINE_ID_FILE);
     writer.string(resource.machineId);
     return writer.u32(resource.fdflags);
@@ -461,11 +466,15 @@ function writeResource(writer: Writer, resource: WireResource): void {
   }
   if (resource.kind === "plain-attached") return writer.u8(RESOURCE_PLAIN_ATTACHED);
   if (resource.kind === "untransferable") {
-    if (resource.reason !== "dropped" && resource.reason !== "socket") throw malformed();
+    if (
+      resource.reason !== UntransferableReason.DROPPED &&
+      resource.reason !== UntransferableReason.SOCKET
+    )
+      throw malformed();
     writer.u8(RESOURCE_UNTRANSFERABLE);
-    return writer.u8(resource.reason === "socket" ? 1 : 0);
+    return writer.u8(resource.reason === UntransferableReason.SOCKET ? 1 : 0);
   }
-  if (resource.kind === "pipe") {
+  if (resource.kind === NodeKinds.PIPE) {
     writer.u8(RESOURCE_PIPE);
     return writePipe(writer, resource);
   }
@@ -499,18 +508,25 @@ function readResource(reader: Reader): WireResource {
     const kernelFd = readIndex(reader);
     const slotIncarnation = reader.u32();
     return {
-      kind: "socket",
+      kind: NodeKinds.SOCKET,
       kernelFd,
       ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
     };
   }
   if (kind === RESOURCE_MACHINE_ID_FILE)
-    return { kind: "machine-id-file", machineId: reader.string(), fdflags: reader.u32() };
+    return {
+      kind: SyntheticKind.MACHINE_ID_FILE,
+      machineId: reader.string(),
+      fdflags: reader.u32(),
+    };
   if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
   if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: "plain-attached" };
   if (kind === RESOURCE_UNTRANSFERABLE)
-    return { kind: "untransferable", reason: readEnum(reader, "dropped", "socket") };
-  if (kind === RESOURCE_PIPE) return { kind: "pipe", ...readPipe(reader) };
+    return {
+      kind: "untransferable",
+      reason: readEnum(reader, UntransferableReason.DROPPED, UntransferableReason.SOCKET),
+    };
+  if (kind === RESOURCE_PIPE) return { kind: NodeKinds.PIPE, ...readPipe(reader) };
   if (kind !== RESOURCE_TTY) throw malformed();
   const role = reader.u8();
   if (
@@ -579,19 +595,19 @@ function writeStageRights(writer: Writer, value: unknown): void {
 }
 
 function writeAccess(writer: Writer, value: unknown): void {
-  if (value === "read") return writer.u8(0);
-  if (value === "write") return writer.u8(1);
-  if (value === "readwrite") return writer.u8(2);
-  if (value === "search") return writer.u8(3);
+  if (value === OpenAccess.READ) return writer.u8(0);
+  if (value === OpenAccess.WRITE) return writer.u8(1);
+  if (value === OpenAccess.READWRITE) return writer.u8(2);
+  if (value === OpenAccess.SEARCH) return writer.u8(3);
   throw malformed();
 }
 
 function readAccess(reader: Reader): OpenOptions["access"] {
   const tag = reader.u8();
-  if (tag === 0) return "read";
-  if (tag === 1) return "write";
-  if (tag === 2) return "readwrite";
-  if (tag === 3) return "search";
+  if (tag === 0) return OpenAccess.READ;
+  if (tag === 1) return OpenAccess.WRITE;
+  if (tag === 2) return OpenAccess.READWRITE;
+  if (tag === 3) return OpenAccess.SEARCH;
   throw malformed();
 }
 

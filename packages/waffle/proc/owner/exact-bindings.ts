@@ -34,8 +34,9 @@ import type {
   WorkerDescriptorCodec,
   WorkerProcessTransport,
 } from "../worker-client.js";
-import { createUntransferableToken } from "./attachment.js";
+import { UntransferableReason, createUntransferableToken } from "./attachment.js";
 import type { OwnerWireBinding } from "./request-codec.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export function snapshotSpawnRequest(
   request: SpawnRequest,
@@ -161,8 +162,9 @@ function exportableNonVfsSources(
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
     const kind = entry.descriptor.resource.kind;
-    const isVfs = kind === "file" || kind === "directory";
-    const isKernelSocket = kind === "socket" && descriptorKernelFd(entry.descriptor) !== undefined;
+    const isVfs = kind === NodeKinds.FILE || kind === NodeKinds.DIRECTORY;
+    const isKernelSocket =
+      kind === NodeKinds.SOCKET && descriptorKernelFd(entry.descriptor) !== undefined;
     mapSet(table, entry.fd, {
       sourceIndex: index,
       isVfs,
@@ -264,23 +266,24 @@ export function exportExactSpawnBindings(
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
     const kind = entry.descriptor.resource.kind;
-    const isKernelSocket = kind === "socket" && descriptorKernelFd(entry.descriptor) !== undefined;
+    const isKernelSocket =
+      kind === NodeKinds.SOCKET && descriptorKernelFd(entry.descriptor) !== undefined;
     let reference: number;
-    if (kind === "socket" && !isKernelSocket) {
+    if (kind === NodeKinds.SOCKET && !isKernelSocket) {
       if (socketRef === undefined) {
         socketRef = resources.length;
-        arrayAppend(resources, createUntransferableToken("socket"));
+        arrayAppend(resources, createUntransferableToken(UntransferableReason.SOCKET));
       }
       reference = socketRef;
     } else if (
-      kind !== "file" &&
-      kind !== "directory" &&
+      kind !== NodeKinds.FILE &&
+      kind !== NodeKinds.DIRECTORY &&
       !isKernelSocket &&
       !setHas(neededNonVfs, index)
     ) {
       if (droppedRef === undefined) {
         droppedRef = resources.length;
-        arrayAppend(resources, createUntransferableToken("dropped"));
+        arrayAppend(resources, createUntransferableToken(UntransferableReason.DROPPED));
       }
       reference = droppedRef;
     } else {
@@ -311,7 +314,7 @@ export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
     const entry = snapshot[index]!;
     if (entry.cloexec) continue;
     if (
-      entry.descriptor.resource.kind === "socket" &&
+      entry.descriptor.resource.kind === NodeKinds.SOCKET &&
       descriptorKernelFd(entry.descriptor) === undefined
     ) {
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");

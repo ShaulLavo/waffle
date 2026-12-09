@@ -5,6 +5,7 @@ import { ProcessErrno, ProcessError } from "../types.js";
 import type { OwnerLaneView } from "./lane.js";
 import type { OwnerPipeDirectory } from "./pipe-directory.js";
 import type { OwnerImage } from "./spawn.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 /** The owner faulted while a request waited: the turn ends with no disposition at all. */
 export class OwnerFaulted extends Error {
@@ -24,7 +25,7 @@ export function namedPipeIds(request: unknown): string[] {
       kind?: unknown;
       pipeId?: unknown;
     } | null;
-    if (resource?.kind === "pipe") pushId(ids, resource.pipeId);
+    if (resource?.kind === NodeKinds.PIPE) pushId(ids, resource.pipeId);
   }
   return ids;
 }

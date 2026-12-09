@@ -1,3 +1,4 @@
+import { ErrnoName } from "../../core/control/errno-name.ts";
 import { EINTR } from "../../core/control/errno.js";
 import {
   RestartClass,
@@ -29,6 +30,7 @@ import {
   type ProcessExit,
   type ProcessWaitStateEvent,
   type WaitIdResult,
+  ObservationSourceKind,
 } from "../types.js";
 import type { SignalDispatcher } from "./signal-dispatcher.js";
 
@@ -62,7 +64,7 @@ function waitIdResultFromExit(logicalPid: number, exit: ProcessExit): WaitIdResu
   return objectFreeze({
     pid: logicalPid,
     code: SigchldCode.CLD_EXITED,
-    status: exit.kind === "start-failed" && exit.error === "ENOENT" ? 127 : 126,
+    status: exit.kind === "start-failed" && exit.error === ErrnoName.ENOENT ? 127 : 126,
     uid: 0,
     signo: Signal.SIGCHLD,
   });
@@ -186,7 +188,8 @@ export interface SupervisorWaitIdHost {
 }
 
 function recordPgid(record: ProcessRecord): number | undefined {
-  if (record.observation.kind === "standalone") return record.rootPid ?? record.pid;
+  if (record.observation.kind === ObservationSourceKind.STANDALONE)
+    return record.rootPid ?? record.pid;
   try {
     return controlLoad(directoryState(record.observation).membership, 0);
   } catch (error) {

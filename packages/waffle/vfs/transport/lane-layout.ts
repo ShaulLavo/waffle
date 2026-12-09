@@ -4,6 +4,8 @@ import {
   atomicsNotify,
   atomicsStore,
 } from "../../proc/intrinsics/core.js";
+import { OpenAccess } from "../../core/open-access.js";
+import type { OpenOptions } from "../types.js";
 import { postCoalescedPortKick } from "../../proc/intrinsics/host.js";
 
 /**
@@ -283,6 +285,32 @@ export const OpenFlagBit = {
   /** Reopen `arg0`'s open inode as a fresh independent OFD (`payload` must be empty). */
   EMPTY_PATH: 1 << 14,
 } as const;
+
+/** The access bits an open request carries; a search open carries neither read nor write. */
+export function openAccessFlags(access: OpenOptions["access"]): number {
+  if (access === OpenAccess.SEARCH) return OpenFlagBit.SEARCH;
+  if (access === OpenAccess.WRITE) return OpenFlagBit.WRITE;
+  if (access === OpenAccess.READWRITE) return OpenFlagBit.READ | OpenFlagBit.WRITE;
+  return OpenFlagBit.READ;
+}
+
+/** The bits of an open request that name its access and creation behavior, from named fields only. */
+export function openOptionFlags(
+  options: Pick<
+    OpenOptions,
+    "access" | "create" | "exclusive" | "truncate" | "append" | "noFollow" | "sync" | "directory"
+  >,
+): number {
+  let flags = openAccessFlags(options.access);
+  if (options.create) flags |= OpenFlagBit.CREATE;
+  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE;
+  if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
+  if (options.append) flags |= OpenFlagBit.APPEND;
+  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
+  if (options.sync) flags |= OpenFlagBit.SYNC;
+  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
+  return flags;
+}
 
 export const FcntlFdCmd = {
   F_DUPFD: 0,

@@ -1,3 +1,4 @@
+import { WasmJsKind } from "../memory/wasm-format.js";
 import {
   recordModuleMemory,
   parseModuleMemory,
@@ -112,7 +113,11 @@ export class PreparedLinkPlan {
     const core = compiled[0]!;
     if (core.profile.pie)
       compiled.forEach((member) => {
-        if (WebAssembly.Module.exports(member.module).some((entry) => entry.kind === "memory"))
+        if (
+          WebAssembly.Module.exports(member.module).some(
+            (entry) => entry.kind === WasmJsKind.Memory,
+          )
+        )
           invalid(member.id, "a memory group image cannot export the shared memory");
       });
     const libraries: MemberImage[] = [];
