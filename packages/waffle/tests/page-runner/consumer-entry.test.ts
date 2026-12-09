@@ -405,44 +405,62 @@ for (const settles of [true, false]) {
     }));
 }
 /**
- * The run budget is a mocked-clock instant, never a real-time race against the run's own work:
- * teardown jumps the clock far past the budget and ticks every live poller. A watchdog that
- * outlived the completed run would record `run-timeout` there.
+ * The 220 ms run budget is a mocked-clock instant, never a race against the run's own work:
+ * teardown jumps the clock far past it and ticks every live poller. A watchdog that outlived the
+ * completed run is still registered at that point. The real-time cap only bounds a hang: it
+ * aborts the run and halts the fake, and the test timeout sits above it so the run is always
+ * joined and the clock restored before Bun times the test out.
  */
-test("a completed run stops its execution watchdog before slow bounded teardown", () =>
-  fixture(async (root) => {
-    const clock = { now: 1_000_000 };
-    const now = spyOn(performance, "now").mockImplementation(() => clock.now);
-    const host = new SteppedHost(),
-      d = driver(),
-      a = adapter();
-    a.policy = { ...policy, allocation: undefined };
-    const original = d.stop.bind(d);
-    let pollersAtStop = -1;
-    d.stop = async () => {
-      pollersAtStop = host.ticks.length;
-      clock.now += 60_000;
-      host.tick();
-      return original();
-    };
-    try {
-      const result = await runPageSuiteWith(
-        a,
-        () => d,
-        options(root, {
-          cleanupTimeoutMs: 1000,
-          budgets: { hello: 2000, heartbeat: 2000, case: 2000, group: 2000, run: 220 },
-        }),
-        host,
-      );
-      expect(result.failures).toEqual([]);
-      expect(result.exit).toBe(0);
-      expect(d.stopCalls).toBe(1);
-      expect(pollersAtStop).toBe(0);
-    } finally {
-      now.mockRestore();
-    }
-  }));
+const watchdogCapMs = 20_000;
+test(
+  "a completed run stops its execution watchdog before slow bounded teardown",
+  () =>
+    fixture(async (root) => {
+      const clock = { now: 1_000_000 };
+      const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+      const host = new SteppedHost(),
+        d = driver(),
+        a = adapter(),
+        cancel = new AbortController();
+      a.policy = { ...policy, allocation: undefined };
+      const original = d.stop.bind(d);
+      let pollersAtStop = -1;
+      d.stop = async () => {
+        pollersAtStop = host.ticks.length;
+        clock.now += 60_000;
+        host.tick();
+        return original();
+      };
+      let capped = false;
+      const cap = setTimeout(() => {
+        capped = true;
+        cancel.abort(new Error("Watchdog run hang cap"));
+        d.halt();
+        host.release();
+      }, watchdogCapMs);
+      try {
+        const result = await runPageSuiteWith(
+          a,
+          () => d,
+          options(root, {
+            cleanupTimeoutMs: 1000,
+            budgets: { hello: 2000, heartbeat: 2000, case: 2000, group: 2000, run: 220 },
+            signal: cancel.signal,
+          }),
+          host,
+        );
+        if (capped) throw new Error("Watchdog run hang cap fired");
+        expect(result.failures).toEqual([]);
+        expect(result.exit).toBe(0);
+        expect(d.stopCalls).toBe(1);
+        expect(pollersAtStop).toBe(0);
+      } finally {
+        clearTimeout(cap);
+        now.mockRestore();
+      }
+    }),
+  watchdogCapMs + 15_000 + 1000 + 10_000,
+);
 /** The late report the host refused, by kind. */
 type LateRejection = { kind: string; error: string };
 /** Hooks a test uses to place a clock page's steps against the host's pollers. */
