@@ -163,13 +163,11 @@ function exportableNonVfsSources(
   const table = new MapConstructor<number, SimulatedSlot>();
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
-    const kind = entry.descriptor.resource.kind;
-    const isVfs = kind === NodeKinds.FILE || kind === NodeKinds.DIRECTORY;
-    const kernelSocket = isKernelSocket(entry.descriptor);
+    const isVfs = isVfsDescriptor(entry.descriptor);
     mapSet(table, entry.fd, {
       sourceIndex: index,
       isVfs,
-      isKernelBacked: isVfs || kernelSocket,
+      isKernelBacked: isKernelBacked(entry.descriptor),
       cloexec: entry.cloexec,
     });
   }
@@ -184,6 +182,20 @@ function exportableNonVfsSources(
   return needed;
 }
 
+function isVfsDescriptor(source: Descriptor): boolean {
+  const kind = source.resource.kind;
+  return kind === NodeKinds.FILE || kind === NodeKinds.DIRECTORY;
+}
+
+/** Files, directories and kernel sockets travel as kernel slots; streams travel as resources. */
+function isKernelBacked(source: Descriptor): boolean {
+  return isVfsDescriptor(source) || isKernelSocket(source);
+}
+
+/**
+ * A kernel-backed descriptor exports one resource per kernel slot. A stream's endpoint slot is
+ * per fd, so a dup'd stream keys by its description alone and the child gets one description.
+ */
 function exportDescriptorRef(
   source: Descriptor,
   pid: number,
@@ -191,7 +203,7 @@ function exportDescriptorRef(
   resources: unknown[],
   codec: WorkerDescriptorCodec,
 ): number {
-  const kfd = descriptorKernelFd(source);
+  const kfd = isKernelBacked(source) ? descriptorKernelFd(source) : undefined;
   let byKfd = mapGet(references, source.description);
   if (!byKfd) {
     byKfd = new MapConstructor();
@@ -218,7 +230,7 @@ export function exportLegacyBindings(
     const source = sources[index]!;
     // Deduplicate by (OpenDescription, kernel slot access) so siblings with distinct kernel
     // rights export their own kernel slot while siblings with identical rights share one clone.
-    const kfd = descriptorKernelFd(source);
+    const kfd = isKernelBacked(source) ? descriptorKernelFd(source) : undefined;
     const variant = kfd !== undefined ? (descriptorSlotAccess(source) ?? kfd) : undefined;
     let byVariant = mapGet(references, source.description);
     if (!byVariant) {
@@ -275,12 +287,7 @@ export function exportExactSpawnBindings(
         arrayAppend(resources, createUntransferableToken(UntransferableReason.SOCKET));
       }
       reference = socketRef;
-    } else if (
-      kind !== NodeKinds.FILE &&
-      kind !== NodeKinds.DIRECTORY &&
-      !kernelSocket &&
-      !setHas(neededNonVfs, index)
-    ) {
+    } else if (!isKernelBacked(entry.descriptor) && !setHas(neededNonVfs, index)) {
       if (droppedRef === undefined) {
         droppedRef = resources.length;
         arrayAppend(resources, createUntransferableToken(UntransferableReason.DROPPED));
