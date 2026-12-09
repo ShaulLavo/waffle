@@ -6669,10 +6669,10 @@ export const gpuStreamSources = {
   "browser/gpu/upstream/webgpu.h":
     "0314dc40d4641dfe9638ae82071926c0a4136a4bf525c54098b58be345e9b4ed",
   "browser/gpu/stream.json": "39ac0a803dfd25a09ce33506f9b80336f81e9ea83b5418a054bb15b946950795",
-  "tooling/gpu-stream.ts": "13e4d4ede19ea64ccd5d7695371819ea5a03678c919cd3429a3904ae677fe7ec",
+  "tooling/gpu-stream.ts": "5db7f679137d5eef309fa0fb6d35c7ea7d505c35623a695b919bb46173e34aa9",
   "tooling/gpu-stream-model.ts": "7112f59413079ec980d61e80f2715fc260f13de57e12140cac7730abd7d5e334",
   "tooling/gpu-stream-layout.ts":
-    "4e062d5e028af4cfdb61ec8648c6278c47842e56c7626f5945e1d90c2195059a",
+    "c9c4c336f6872954ae320b6c1e65201f6de81d3eb4ba9378065d4f3db09dd1e8",
   "browser/gpu/metadata.ts": "499e9d5707b8ce730b7989ebafe36a70d3a031e8a049501e62fe032ce528ebc3",
   "browser/gpu/codec.ts": "6bcb7da3fc612d39ea9c79ce434fb2b9b4cb3c83ee987e2c083e12a4b4017bac",
   "browser/gpu/wire-names.ts": "a9d936156aacaaf41df99c790981ed6090c4d63ee054905271aa67152d84ddcb",

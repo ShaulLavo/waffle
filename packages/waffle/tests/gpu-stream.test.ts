@@ -251,6 +251,44 @@ test("named lowering covers callbacks, surface statuses, auto layout and event o
   ).toEqual(["texture", "status"]);
 });
 
+test("each compile returns independent upload lowerings", () => {
+  const first = compileSchema(yaml, selected());
+  const before = JSON.stringify(first);
+  const uploads = first.calls.flatMap((call) => ("span" in call.lowering ? [call.lowering] : []));
+  const [mutated, ...others] = uploads;
+  expect(others.length).toBeGreaterThan(0);
+  if (!mutated) throw new Error("Expected an upload lowering");
+  const untouched = JSON.stringify(others);
+  mutated.span.size = mutated.span.size === "size" ? "data_size" : "size";
+  expect(JSON.stringify(others)).toBe(untouched);
+  expect(JSON.stringify(compileSchema(yaml, selected()))).toBe(before);
+});
+
+test("enum and bitflag types encode numerically even when their names contain string", () => {
+  const tables = {
+    ...gpuStream,
+    enums: { ...gpuStream.enums, "enum.string_probe": { a: 1 } },
+    structs: {
+      ...gpuStream.structs,
+      probe: {
+        fields: [
+          { name: "e", type: "enum.string_probe", optional: false },
+          { name: "f", type: "bitflag.string_probe", optional: false },
+        ],
+      },
+    },
+  };
+  expect(Array.from(encodeGpuStruct(tables, "probe", { e: 1, f: 3 }))).toEqual([
+    1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+  ]);
+  expect(() => encodeGpuStruct(tables, "probe", { e: "A", f: 0 })).toThrow(
+    "Integer outside wire bounds",
+  );
+  expect(() => encodeGpuStruct(tables, "probe", { e: 1, f: "A" })).toThrow(
+    "Expected exact integer",
+  );
+});
+
 test("u64/flags are eight-byte aligned and retain all bits until checked lowering", () => {
   const bytes = encodeGpuStruct(gpuStream, "vertex_attribute", {
     next_in_chain: [],

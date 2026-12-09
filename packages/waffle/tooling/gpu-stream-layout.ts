@@ -121,8 +121,11 @@ function writeEnum(writer: Writer, tables: WireTables, type: string, value: unkn
   writer.integer(number, 4);
 }
 
-/** Alignment and encoder of each unprefixed wire type; `handle` is written by `writeHandle`. */
-const scalarLayouts: Partial<Record<GpuWireType, ScalarLayout>> = {
+/** Wire types without a scalar encoder: `writeType` writes handles, raw bytes never reach a record. */
+type ScalarWireType = Exclude<GpuWireType, typeof GpuWireType.handle | typeof GpuWireType.rawBytes>;
+
+/** Alignment and encoder of each unprefixed wire type. */
+const scalarLayouts: Record<ScalarWireType, ScalarLayout> = {
   [GpuWireType.uint16]: { align: 2, write: (writer, value) => writer.integer(value, 2) },
   [GpuWireType.uint32]: { align: 4, write: (writer, value) => writer.integer(value, 4) },
   [GpuWireType.int32]: { align: 4, write: (writer, value) => writer.integer(value, 4, true) },
@@ -145,8 +148,12 @@ const scalarLayouts: Partial<Record<GpuWireType, ScalarLayout>> = {
   [GpuWireType.bytes]: { align: 4, write: (writer, value) => writer.span(value) },
 };
 
+function isScalarWireType(type: string): type is ScalarWireType {
+  return Object.hasOwn(scalarLayouts, type);
+}
+
 function scalarLayout(type: string): ScalarLayout | undefined {
-  return Object.hasOwn(scalarLayouts, type) ? scalarLayouts[type as GpuWireType] : undefined;
+  return isScalarWireType(type) ? scalarLayouts[type] : undefined;
 }
 
 function alignment(type: string): number {
