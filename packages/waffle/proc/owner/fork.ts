@@ -58,6 +58,7 @@ import { OwnerControlType, OwnerPageType } from "./message-types.js";
 import { requestNeedsAttachment } from "./attachment.js";
 import type { TtyEndpointDescriptor } from "../tty/controller.js";
 import { TtyRoleWord } from "../tty/endpoint.js";
+import { TtyRole } from "../tty/table.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, requestLogicalStop } from "./stop.js";
 import { ResourceKind } from "./resource-kind.js";
 
@@ -69,7 +70,7 @@ export function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Arra
   view.setUint32(4, info.generation >>> 0, true);
   view.setUint32(8, info.endpointId >>> 0, true);
   let roleWord: number = TtyRoleWord.SLAVE;
-  if (info.role === "master") roleWord = TtyRoleWord.MASTER;
+  if (info.role === TtyRole.MASTER) roleWord = TtyRoleWord.MASTER;
   else if (info.viaCtty) roleWord = TtyRoleWord.CONTROLLING;
   view.setUint32(12, roleWord, true);
   return out;

@@ -16,6 +16,7 @@ import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
+import { TtyRole } from "../tty/table.js";
 import { ResourceKind } from "./resource-kind.js";
 
 const MAX_WIRE_FD = 0x7fff_ffff;
@@ -79,12 +80,12 @@ function checkedTtyResource(
   resource: Extract<WireResource, { readonly kind: typeof ResourceKind.TTY }>,
 ): Extract<WireResource, { readonly kind: typeof ResourceKind.TTY }> {
   if (
-    (resource.role !== "master" && resource.role !== "slave") ||
+    (resource.role !== TtyRole.MASTER && resource.role !== TtyRole.SLAVE) ||
     (resource.viaCtty !== undefined &&
-      (typeof resource.viaCtty !== "boolean" || resource.role !== "slave")) ||
+      (typeof resource.viaCtty !== "boolean" || resource.role !== TtyRole.SLAVE)) ||
     (resource.hostTerminalSlave !== undefined &&
       (typeof resource.hostTerminalSlave !== "boolean" ||
-        resource.role !== "slave" ||
+        resource.role !== TtyRole.SLAVE ||
         resource.viaCtty === true)) ||
     !Number.isInteger(resource.slot) ||
     resource.slot < 0 ||

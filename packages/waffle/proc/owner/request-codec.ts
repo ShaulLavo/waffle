@@ -22,6 +22,7 @@ import {
   type WireResource,
 } from "./attachment.ts";
 import { TtyOwnerRequestKind, TtyRoleWord } from "../tty/endpoint.ts";
+import { TtyRole } from "../tty/table.ts";
 import {
   decodeTimerOwnerRequestFrame,
   isTimerOwnerRequestKind,
@@ -481,12 +482,12 @@ function writeResource(writer: Writer, resource: WireResource): void {
   }
   if (
     resource.kind !== ResourceKind.TTY ||
-    (resource.role !== "master" && resource.role !== "slave")
+    (resource.role !== TtyRole.MASTER && resource.role !== TtyRole.SLAVE)
   )
     throw malformed();
   writer.u8(RESOURCE_TTY);
   let roleByte: number = TtyRoleWord.SLAVE;
-  if (resource.role === "master") roleByte = TtyRoleWord.MASTER;
+  if (resource.role === TtyRole.MASTER) roleByte = TtyRoleWord.MASTER;
   else if (resource.viaCtty) roleByte = TtyRoleWord.CONTROLLING;
   else if (resource.hostTerminalSlave) roleByte = TtyRoleWord.HOST_TERMINAL_SLAVE;
   writer.u8(roleByte);
@@ -542,7 +543,7 @@ function readResource(reader: Reader): WireResource {
     throw malformed();
   return {
     kind: ResourceKind.TTY,
-    role: role === TtyRoleWord.MASTER ? "master" : "slave",
+    role: role === TtyRoleWord.MASTER ? TtyRole.MASTER : TtyRole.SLAVE,
     ...(role === TtyRoleWord.CONTROLLING ? { viaCtty: true } : {}),
     ...(role === TtyRoleWord.HOST_TERMINAL_SLAVE ? { hostTerminalSlave: true } : {}),
     slot: reader.u32(),
