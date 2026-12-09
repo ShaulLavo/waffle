@@ -21,7 +21,63 @@ export const MEMBERSHIP_SEQ_OFFSET = 0;
 /** Header word whose low and high halves are one past the highest process and job slot ever
  * claimed. Both halves only grow. */
 export const SLOTS_USED = 3;
-export const PROCESS_ID = 79 + START_DIAGNOSTIC_WORDS;
+/** Int32 cells of one process's signal state, stored in `ProcessRow.SIGNAL_STATE`. */
+export const SIGNAL_STATE_WORDS = 65;
+
+/** Word indexes of a process row. Word 0 is the row token; every other word is a tagged cell. */
+export const ProcessRow = objectFreeze({
+  PARENT: 1,
+  JOB: 2,
+  INTERRUPT: 3,
+  REQUESTED_SIGNAL: 4,
+  OUTCOME: 5,
+  SIGNAL_STATE: 6,
+  CONFIRMED: 71,
+  JOB_CONFIRMED: 72,
+  CONTROL_PARENT: 73,
+  ROOT: 74,
+  JOB_SLOT: 75,
+  TERMINAL_ADMISSION: 76,
+  TERMINAL_STOPPED: 77,
+  NATIVE_RETURN: 78,
+  DIAGNOSTIC: 79,
+} as const);
+/** Word indexes of a job row. Word 0 is the row token. */
+export const JobRow = objectFreeze({
+  OWNER: 1,
+  LEADER: 2,
+  OUTCOME: 3,
+  PENDING: 4,
+  FOREGROUND: 5,
+  CONTROL_PARENT: 6,
+  ROOT: 7,
+  LIFETIME: 8,
+  RETIREMENT: 9,
+} as const);
+/** Low half of a row token: where the row is in its life. */
+export const RowPhase = objectFreeze({
+  LIVE: 1n,
+  RESERVED: 2n,
+  RETIRING: 3n,
+  COLLECTED: 4n,
+} as const);
+/** Row token of an unclaimed row. */
+export const ROW_FREE = 0n;
+/** Row token of `id` in `phase`: the id in the high half, packed with captured intrinsics only. */
+export function phaseToken(id: number, phase: bigint): bigint {
+  return (BigIntConstructor(id) << 32n) | phase;
+}
+/** Values of a job row's lifetime word. */
+export const JobLifetimeWord = objectFreeze({
+  INDEPENDENT: 0,
+  CALLER_FATAL: 1,
+  SETTLED: 2,
+  CLOSING: 3,
+} as const);
+/** Words of a process observation lifetime cell: the directory domain, then the observation state. */
+export const ObservationWord = objectFreeze({ DOMAIN: 0, STATE: 1 } as const);
+export const ObservationState = objectFreeze({ ACTIVE: 1, TERMINATED: 2 } as const);
+export const PROCESS_ID = ProcessRow.DIAGNOSTIC + START_DIAGNOSTIC_WORDS;
 export const PROCESS_PARENT = PROCESS_ID + 1;
 export const PROCESS_KIND = PROCESS_ID + 2;
 export const IMAGE_ADMISSION = PROCESS_ID + 3;
@@ -41,6 +97,8 @@ export const PROCESS_JOB_STOP_ACK = PROCESS_ID + 9;
 export const PROCESS_SIGCHLD_FLAGS = PROCESS_ID + 10;
 /** ProcessOwner-owned tear-free 64-bit SIGCHLD info word: `(si_pid << 20) | (si_code << 16) | si_status`. */
 export const PROCESS_SIGCHLD_INFO = PROCESS_ID + 11;
+/** SIGCHLD info word of a row that has reported no child state change. */
+export const NO_SIGCHLD_INFO = 0n;
 export const PROCESS_WORDS = PROCESS_ID + 12;
 export const JOB_WORDS = 10;
 

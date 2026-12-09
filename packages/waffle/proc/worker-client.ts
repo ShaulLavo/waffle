@@ -6,6 +6,7 @@ import {
 import { captureProcessObserver, type ProcessObservation } from "./observation.js";
 import {
   EXEC_ACCESS_CELL,
+  EXEC_ACCESS_NO_RESULT,
   EXEC_ACCESS_COMPLETION_BYTES,
   EXEC_COMPLETION_BYTES,
   ExecAccessState,
@@ -414,7 +415,7 @@ export class WorkerProcessClient {
       (this.execAccessCells = new Int32ArrayConstructor(
         allocateSharedControl(EXEC_ACCESS_COMPLETION_BYTES),
       ));
-    atomicsStore(cells, EXEC_ACCESS_CELL.RESULT, 0);
+    atomicsStore(cells, EXEC_ACCESS_CELL.RESULT, EXEC_ACCESS_NO_RESULT);
     atomicsStore(cells, EXEC_ACCESS_CELL.STATE, ExecAccessState.PENDING);
     const detach = (): void => {
       if (this.execAccessCells === cells) this.execAccessCells = undefined;

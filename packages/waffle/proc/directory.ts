@@ -21,6 +21,14 @@ import {
   PROCESS_SID,
   STAMP_WITNESS,
   PROCESS_SIGCHLD_INFO,
+  ProcessRow,
+  JobRow,
+  RowPhase,
+  ROW_FREE,
+  NO_SIGCHLD_INFO,
+  JobLifetimeWord,
+  SIGNAL_STATE_WORDS,
+  phaseToken,
   DIRECTORY_MAX_ACTIVE,
   DIRECTORY_MAX_RESERVED,
   DIRECTORY_MAX_INTENT,
@@ -161,7 +169,8 @@ import {
 } from "./intrinsics.ts";
 
 function helpProcessCollection(directory: SharedArrayBuffer, slot: number, token: bigint): void {
-  if ((token & 0xffffffffn) === 3n) finishCollection(directory, slot, Number(token >> 32n));
+  if ((token & 0xffffffffn) === RowPhase.RETIRING)
+    finishCollection(directory, slot, Number(token >> 32n));
 }
 function allocate(
   directory: SharedArrayBuffer,
@@ -175,17 +184,17 @@ function allocate(
     const claimed = atomicsCompareExchange(
       table.words,
       table.base + slot * table.stride,
-      0n,
-      packedControl(id, 2),
+      ROW_FREE,
+      phaseToken(id, RowPhase.RESERVED),
     );
-    if (claimed !== 0n) continue;
+    if (claimed !== ROW_FREE) continue;
     const claimedRow = row(directory, slot, job);
     if (job) {
-      atomicsStore(claimedRow, 1, packedControl(id, 0));
-      atomicsStore(claimedRow, 6, packedControl(id, 0));
-      atomicsStore(claimedRow, 8, packedControl(id, 0));
+      atomicsStore(claimedRow, JobRow.OWNER, packedControl(id, 0));
+      atomicsStore(claimedRow, JobRow.CONTROL_PARENT, packedControl(id, 0));
+      atomicsStore(claimedRow, JobRow.LIFETIME, packedControl(id, 0));
     } else {
-      atomicsStore(claimedRow, 73, packedControl(id, 0));
+      atomicsStore(claimedRow, ProcessRow.CONTROL_PARENT, packedControl(id, 0));
       atomicsStore(claimedRow, STAMP_WITNESS, packedControl(id, 0));
     }
     markSlotUsed(table, job, slot);
@@ -213,14 +222,14 @@ export function releaseReservedDirectoryRow(
   releaseUncommittedProcessRow(row(directory, slot), pid);
 }
 function releaseUncommittedProcessRow(raw: BigInt64Array, pid: number): void {
-  atomicsStore(raw, 73, packedControl(pid, 0));
-  atomicsCompareExchange(raw, 0, packedControl(pid, 2), 0n);
+  atomicsStore(raw, ProcessRow.CONTROL_PARENT, packedControl(pid, 0));
+  atomicsCompareExchange(raw, 0, phaseToken(pid, RowPhase.RESERVED), ROW_FREE);
 }
 function releaseUncommittedJobRow(raw: BigInt64Array, job: number): void {
-  atomicsStore(raw, 8, packedControl(job, 0));
-  atomicsStore(raw, 6, packedControl(job, 0));
-  atomicsStore(raw, 1, packedControl(job, 0));
-  atomicsCompareExchange(raw, 0, packedControl(job, 2), 0n);
+  atomicsStore(raw, JobRow.LIFETIME, packedControl(job, 0));
+  atomicsStore(raw, JobRow.CONTROL_PARENT, packedControl(job, 0));
+  atomicsStore(raw, JobRow.OWNER, packedControl(job, 0));
+  atomicsCompareExchange(raw, 0, phaseToken(job, RowPhase.RESERVED), ROW_FREE);
 }
 export function* directoryGroups(
   directory: SharedArrayBuffer,
@@ -278,7 +287,7 @@ function readDirectoryGroup(
   const phase = token & 0xffffffffn;
   try {
     if (helpSealedJob(directory, slot, id, phase)) return undefined;
-    if (phase === 1n && (expected === undefined || id === expected.id))
+    if (phase === RowPhase.LIVE && (expected === undefined || id === expected.id))
       return directoryJob(directory, slot, id);
   } catch (error) {
     rethrowUnlessCollected(error);
@@ -295,14 +304,21 @@ function initializeDirectoryJob(
   jobLifetime: JobLifetime,
 ): void {
   for (let i = 1; i < typedArrayLength(raw); i++) atomicsStore(raw, i, packedControl(job, 0));
-  atomicsStore(raw, 1, packedControl(job, ownerPid));
-  atomicsStore(raw, 2, packedControl(job, leaderPid));
-  atomicsStore(raw, 3, BigInt(leaderPid) << 3n);
-  atomicsStore(raw, 4, packedControl(job, 1));
-  atomicsStore(raw, 5, packedControl(job, Number(foreground)));
-  atomicsStore(raw, 6, packedControl(job, ownerPid));
-  atomicsStore(raw, 7, packedControl(job, rootPid));
-  atomicsStore(raw, 8, packedControl(job, jobLifetime === "caller-fatal" ? 1 : 0));
+  atomicsStore(raw, JobRow.OWNER, packedControl(job, ownerPid));
+  atomicsStore(raw, JobRow.LEADER, packedControl(job, leaderPid));
+  atomicsStore(raw, JobRow.OUTCOME, BigInt(leaderPid) << 3n);
+  atomicsStore(raw, JobRow.PENDING, packedControl(job, 1));
+  atomicsStore(raw, JobRow.FOREGROUND, packedControl(job, Number(foreground)));
+  atomicsStore(raw, JobRow.CONTROL_PARENT, packedControl(job, ownerPid));
+  atomicsStore(raw, JobRow.ROOT, packedControl(job, rootPid));
+  atomicsStore(
+    raw,
+    JobRow.LIFETIME,
+    packedControl(
+      job,
+      jobLifetime === "caller-fatal" ? JobLifetimeWord.CALLER_FATAL : JobLifetimeWord.INDEPENDENT,
+    ),
+  );
 }
 function refuseCompletedDirectoryJob(count: number): void {
   if (count <= 0) throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
@@ -510,7 +526,7 @@ function signalPublishedIfClosing(
   lifetime: TaggedCells,
 ): void {
   try {
-    if (controlLoad(lifetime) !== 3) return;
+    if (controlLoad(lifetime) !== JobLifetimeWord.CLOSING) return;
     requestSignal(directoryState({ directory, slot, pid }).signals, 9);
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
@@ -528,10 +544,10 @@ function populateProcessRow(
   kind: ProcessKind,
   membership: DirectoryMembership,
 ): void {
-  atomicsStore(raw, 1, packedControl(pid, parentPid));
-  atomicsStore(raw, 2, packedControl(pid, job));
-  atomicsStore(raw, 74, packedControl(pid, rootPid));
-  atomicsStore(raw, 75, packedControl(pid, jobSlot));
+  atomicsStore(raw, ProcessRow.PARENT, packedControl(pid, parentPid));
+  atomicsStore(raw, ProcessRow.JOB, packedControl(pid, job));
+  atomicsStore(raw, ProcessRow.ROOT, packedControl(pid, rootPid));
+  atomicsStore(raw, ProcessRow.JOB_SLOT, packedControl(pid, jobSlot));
   atomicsStore(raw, PROCESS_ID, packedControl(pid, processIdentity.pid));
   atomicsStore(raw, PROCESS_PARENT, packedControl(pid, processIdentity.parentPid));
   atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0));
@@ -545,7 +561,7 @@ function clearRowWords(raw: BigInt64Array, pid: number, preserveWitness: boolean
   const length = typedArrayLength(raw);
   for (let i = 1; i < length; i++) {
     if (preserveWitness && i === STAMP_WITNESS) continue;
-    atomicsStore(raw, i, i === PROCESS_SIGCHLD_INFO ? 0n : zero);
+    atomicsStore(raw, i, i === PROCESS_SIGCHLD_INFO ? NO_SIGCHLD_INFO : zero);
   }
 }
 
@@ -621,7 +637,7 @@ function reserveDirectoryProcessIntent(
     const raw = reserved.raw;
     clearRowWords(raw, pid, false);
     // Write raw[73] strictly before the authoritative parent phase-1 check; never overwrite it.
-    atomicsStore(raw, 73, packedControl(pid, parentPid));
+    atomicsStore(raw, ProcessRow.CONTROL_PARENT, packedControl(pid, parentPid));
     const armed = armRowWitness(handle.directory, reserved.slot, raw, pid, options);
     armedStamp = armed.stamp;
     deferredRowRelease = armed.deferred;
@@ -644,11 +660,11 @@ function reserveDirectoryProcessIntent(
       kind,
       groupMembership,
     );
-    atomicsStore(raw, 5, BigInt(pid) << 3n);
+    atomicsStore(raw, ProcessRow.OUTCOME, BigInt(pid) << 3n);
     // The child's cells are initialized here, once: it inherits the mask before anyone can
     // signal it, and adoption takes the published cells unchanged.
     initializeSpawnSignals(
-      cells(raw, pid, 6, 65),
+      cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
       liveParent ? signalMask(liveParent.signals.signalState) : 0n,
       options?.signalInit,
       liveParent?.signals.signalState,
@@ -658,10 +674,15 @@ function reserveDirectoryProcessIntent(
     options?.beforePublish?.();
     // A new job stays private until its leader owns an initialized process row.
     // No fallible allocation remains once other workers can join the published job.
-    if (created) atomicsStore(created.raw, 0, packedControl(job, 1));
-    atomicsStore(raw, 0, packedControl(pid, 1));
+    if (created) atomicsStore(created.raw, 0, phaseToken(job, RowPhase.LIVE));
+    atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE));
     if (created && jobLifetime === "caller-fatal")
-      signalPublishedIfClosing(handle.directory, reserved.slot, pid, cells(created.raw, job, 8));
+      signalPublishedIfClosing(
+        handle.directory,
+        reserved.slot,
+        pid,
+        cells(created.raw, job, JobRow.LIFETIME),
+      );
     else if (existing)
       signalPublishedIfClosing(handle.directory, reserved.slot, pid, existing.lifetime);
     return {
@@ -702,12 +723,12 @@ export function publishReservedDirectoryRow(
   readonly pendingStop: number;
 } {
   const raw = row(parent.directory, slot);
-  if (atomicsLoad(raw, 0) !== packedControl(pid, 2))
+  if (atomicsLoad(raw, 0) !== phaseToken(pid, RowPhase.RESERVED))
     throw new ProcessError(ProcessErrno.SRCH, "reserved process row is missing");
   clearRowWords(raw, pid, true);
   if (options?.armWitness) atomicsStore(raw, STAMP_WITNESS, packedControl(pid, 1));
   // Write raw[73] strictly before the authoritative parent phase-1 check; never overwrite it.
-  atomicsStore(raw, 73, packedControl(pid, parent.pid));
+  atomicsStore(raw, ProcessRow.CONTROL_PARENT, packedControl(pid, parent.pid));
   try {
     const parentState = directoryState(parent);
     settleDirectoryJobLifetimes(parent.directory);
@@ -733,16 +754,22 @@ export function publishReservedDirectoryRow(
     );
     let pendingStop = 0;
     if (mode.kind === "preset-outcome") {
-      atomicsStore(raw, 5, encodePresetOutcome(mode.outcome));
+      atomicsStore(raw, ProcessRow.OUTCOME, encodePresetOutcome(mode.outcome));
     } else {
-      const initialized = mode.initializeSignals(cells(raw, pid, 6, 65));
+      const initialized = mode.initializeSignals(
+        cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
+      );
       const fatal = initialized.fatal;
       pendingStop = fatal !== 0 ? 0 : initialized.stop;
-      atomicsStore(raw, 5, fatal !== 0 ? (BigInt(fatal) << 3n) | 2n : BigInt(pid) << 3n);
+      atomicsStore(
+        raw,
+        ProcessRow.OUTCOME,
+        fatal !== 0 ? (BigInt(fatal) << 3n) | 2n : BigInt(pid) << 3n,
+      );
     }
     joinDirectoryJob(parent.directory, existing, parentState);
     options?.beforePublish?.();
-    atomicsStore(raw, 0, packedControl(pid, 1));
+    atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE));
     if (mode.kind === "exec")
       signalPublishedIfClosing(parent.directory, slot, pid, existing.lifetime);
     return {
@@ -755,7 +782,7 @@ export function publishReservedDirectoryRow(
     };
   } catch (error) {
     if (options?.armWitness) releaseDirectoryStampUnit({ directory: parent.directory, slot, pid });
-    atomicsStore(raw, 73, packedControl(pid, 0));
+    atomicsStore(raw, ProcessRow.CONTROL_PARENT, packedControl(pid, 0));
     throw error;
   }
 }
@@ -803,8 +830,9 @@ export function confirmDirectoryProcessWithPolicy(
   if (options?.autoReap && outcome.kind !== "start-failed" && controlLoad(state.confirmed) === 0) {
     const jobNewlyConfirmed = controlCasCommitted(state.jobConfirmed, 0, 0, 1);
     if (jobNewlyConfirmed) releaseJobPending(state);
-    const live = packedControl(handle.pid, 1);
-    const retiredHere = atomicsCompareExchange(raw, 0, live, packedControl(handle.pid, 3)) === live;
+    const live = phaseToken(handle.pid, RowPhase.LIVE);
+    const retiredHere =
+      atomicsCompareExchange(raw, 0, live, phaseToken(handle.pid, RowPhase.RETIRING)) === live;
     if (retiredHere) finishCollection(handle.directory, handle.slot, handle.pid);
     retireOrphans(handle);
     wakeDirectory(handle.directory);
@@ -855,7 +883,7 @@ function find(directory: SharedArrayBuffer, pid: number): DirectoryHandle | unde
 }
 function jobHeaderLiveOrStaging(raw: BigInt64Array, job: number): boolean {
   const token = atomicsLoad(raw, 0);
-  return token === packedControl(job, 2) || token === packedControl(job, 1);
+  return token === phaseToken(job, RowPhase.RESERVED) || token === phaseToken(job, RowPhase.LIVE);
 }
 /**
  * Private tagged terminal-outcome reader matching both live (phase 1) and frozen-retiring
@@ -866,15 +894,15 @@ function readTaggedProcessOutcome(
   pid: number,
 ): { readonly found: true; readonly outcome: ProcessExit | null } | { readonly found: false } {
   const table = slotTable(directory, false);
-  const live = packedControl(pid, 1);
-  const retiring = packedControl(pid, 3);
+  const live = phaseToken(pid, RowPhase.LIVE);
+  const retiring = phaseToken(pid, RowPhase.RETIRING);
   for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot);
     if (token !== live && token !== retiring) continue;
     const ownerRaw = row(directory, slot);
     const before = atomicsLoad(ownerRaw, 0);
     if (before !== live && before !== retiring) continue;
-    const encoded = atomicsLoad(ownerRaw, 5);
+    const encoded = atomicsLoad(ownerRaw, ProcessRow.OUTCOME);
     const after = atomicsLoad(ownerRaw, 0);
     if (after !== live && after !== retiring) continue;
     if ((encoded & 3n) !== 0n) return { found: true, outcome: decodeOutcome(encoded) };
@@ -891,9 +919,9 @@ function missingOwnerDecision(
   const token = atomicsLoad(raw, 0);
   // A still-staging (phase-2) row whose caller was already reaped is provisional:
   // the pending spawn's authoritative parent check will refuse with SRCH and unwind it.
-  if (token !== packedControl(job, 1)) return "ignore";
+  if (token !== phaseToken(job, RowPhase.LIVE)) return "ignore";
   if (controlLoad(lifetimeCells) !== 1) return "retry";
-  if (controlLoad(cells(raw, job, 1)) === 0) return "ignore";
+  if (controlLoad(cells(raw, job, JobRow.OWNER)) === 0) return "ignore";
   return "corrupt";
 }
 function settleJobLifetime(
@@ -905,13 +933,13 @@ function settleJobLifetime(
   try {
     const raw = row(directory, slot, true);
     if (!jobHeaderLiveOrStaging(raw, job)) return false;
-    const lifetimeCells = cells(raw, job, 8);
+    const lifetimeCells = cells(raw, job, JobRow.LIFETIME);
     const lifetime = controlLoad(lifetimeCells);
     if (!jobHeaderLiveOrStaging(raw, job)) return false;
     // Another sweep may have closed this job and not yet signalled its members: finish it.
-    if (lifetime === 3) return signalDirectoryJob(directory, job, signaled);
-    if (lifetime !== 1) return false;
-    const ownerPid = controlLoad(cells(raw, job, 1));
+    if (lifetime === JobLifetimeWord.CLOSING) return signalDirectoryJob(directory, job, signaled);
+    if (lifetime !== JobLifetimeWord.CALLER_FATAL) return false;
+    const ownerPid = controlLoad(cells(raw, job, JobRow.OWNER));
     if (!jobHeaderLiveOrStaging(raw, job) || ownerPid === 0) return false;
     const owner = readTaggedProcessOutcome(directory, ownerPid);
     if (!owner.found) {
@@ -921,9 +949,14 @@ function settleJobLifetime(
       throw new Error("owned job lost its owner identity");
     }
     if (!owner.outcome) return false;
-    const next = owner.outcome.kind === "signaled" ? 3 : 2;
-    if (controlCas(lifetimeCells, 0, 1, next) !== 1) return false;
-    if (next === 3) signalDirectoryJob(directory, job, signaled);
+    const next =
+      owner.outcome.kind === "signaled" ? JobLifetimeWord.CLOSING : JobLifetimeWord.SETTLED;
+    if (
+      controlCas(lifetimeCells, 0, JobLifetimeWord.CALLER_FATAL, next) !==
+      JobLifetimeWord.CALLER_FATAL
+    )
+      return false;
+    if (next === JobLifetimeWord.CLOSING) signalDirectoryJob(directory, job, signaled);
     wakeDirectory(directory);
     return true;
   } catch (error) {
@@ -941,7 +974,7 @@ function signalDirectoryJob(
   let changed = false;
   for (let slot = 0; slot < table.used; slot++) {
     const pid = identityOf(slotToken(table, slot));
-    if (!pid || slotWord(table, slot, 2, pid) !== job) continue;
+    if (!pid || slotWord(table, slot, ProcessRow.JOB, pid) !== job) continue;
     changed = signalDirectoryMember(directory, slot, pid, job, signaled) || changed;
   }
   return changed;
@@ -989,10 +1022,10 @@ function settlingLifetimeId(table: SlotTable, slot: number): number {
   const token = slotToken(table, slot);
   const id = Number(token >> 32n);
   const phase = token & 0xffffffffn;
-  if (!id || (phase !== 1n && phase !== 2n)) return 0;
-  const lifetime = slotWord(table, slot, 8, id);
-  if (lifetime === 1) return id;
-  if (lifetime === 3 && phase === 1n) return id;
+  if (!id || (phase !== RowPhase.LIVE && phase !== RowPhase.RESERVED)) return 0;
+  const lifetime = slotWord(table, slot, JobRow.LIFETIME, id);
+  if (lifetime === JobLifetimeWord.CALLER_FATAL) return id;
+  if (lifetime === JobLifetimeWord.CLOSING && phase === RowPhase.LIVE) return id;
   return 0;
 }
 export function checkDirectoryJobAdmission(
@@ -1003,7 +1036,7 @@ export function checkDirectoryJobAdmission(
   refuseClosingDirectoryJob(group);
 }
 function refuseClosingDirectoryJob(group: ReturnType<typeof directoryJob>): void {
-  if (controlLoad(group.lifetime) === 3)
+  if (controlLoad(group.lifetime) === JobLifetimeWord.CLOSING)
     throw new ProcessError(ProcessErrno.CHILD, "owned job is closing");
 }
 /** A collector freezes its forwarding edge before moving descendants. A frozen edge is
@@ -1026,9 +1059,9 @@ function finishCollectionStep(
   pid: number,
 ): { slot: number; pid: number } | undefined {
   const raw = row(directory, slot),
-    retiring = packedControl(pid, 3);
+    retiring = phaseToken(pid, RowPhase.RETIRING);
   if (atomicsLoad(raw, 0) !== retiring) return;
-  const forwarding = cells(raw, pid, 73);
+  const forwarding = cells(raw, pid, ProcessRow.CONTROL_PARENT);
   const parent = collectionParent(raw, pid, forwarding);
   if (parent === undefined) return;
   for (;;) {
@@ -1040,7 +1073,7 @@ function finishCollectionStep(
     // Settle any phase-2 or phase-1 caller-fatal jobs owned by this frozen caller before freeing.
     settleDirectoryJobLifetimes(directory);
     // No positive link or frozen forwarding dependency can now introduce a new link to pid.
-    atomicsCompareExchange(raw, 0, retiring, packedControl(pid, 4));
+    atomicsCompareExchange(raw, 0, retiring, phaseToken(pid, RowPhase.COLLECTED));
     freeReturnedProcess(raw, pid);
     wakeDirectory(directory);
     return;
@@ -1052,7 +1085,7 @@ function freezeCollectionParent(
   pid: number,
   forwarding: TaggedCells,
 ): number | undefined {
-  const retiring = packedControl(pid, 3);
+  const retiring = phaseToken(pid, RowPhase.RETIRING);
   for (;;) {
     if (atomicsLoad(raw, 0) !== retiring) return undefined;
     const previous = controlLoad(forwarding);
@@ -1101,15 +1134,19 @@ function forwardProcessChild(
   const token = slotToken(table, slot);
   const child = Number(token >> 32n);
   const phase = token & 0xffffffffn;
-  if (!child || (phase !== 1n && phase !== 2n && phase !== 3n)) return false;
-  const current = slotWord(table, slot, 73, child);
+  if (
+    !child ||
+    (phase !== RowPhase.LIVE && phase !== RowPhase.RESERVED && phase !== RowPhase.RETIRING)
+  )
+    return false;
+  const current = slotWord(table, slot, ProcessRow.CONTROL_PARENT, child);
   // Help the descendant whose frozen forwarding edge pins this process row.
   // Check the current header token so a 2 -> 1 -> 3 transition never hides a frozen edge.
-  if (current === -(pid + 1) && slotToken(table, slot) === packedControl(child, 3))
+  if (current === -(pid + 1) && slotToken(table, slot) === phaseToken(child, RowPhase.RETIRING))
     return { slot, pid: child };
   if (current !== pid) return false;
   try {
-    controlCas(cells(row(directory, slot), child, 73), 0, pid, parent);
+    controlCas(cells(row(directory, slot), child, ProcessRow.CONTROL_PARENT), 0, pid, parent);
     return true;
   } catch (error) {
     rethrowUnlessMissingProcess(error);
@@ -1122,10 +1159,14 @@ function forwardProcessJobs(directory: SharedArrayBuffer, pid: number, parent: n
     const token = slotToken(table, slot);
     const id = Number(token >> 32n);
     const phase = token & 0xffffffffn;
-    if (!id || (phase !== 1n && phase !== 2n && phase !== 3n)) continue;
-    if (slotWord(table, slot, 6, id) !== pid) continue;
+    if (
+      !id ||
+      (phase !== RowPhase.LIVE && phase !== RowPhase.RESERVED && phase !== RowPhase.RETIRING)
+    )
+      continue;
+    if (slotWord(table, slot, JobRow.CONTROL_PARENT, id) !== pid) continue;
     try {
-      controlCas(cells(row(directory, slot, true), id, 6), 0, pid, parent);
+      controlCas(cells(row(directory, slot, true), id, JobRow.CONTROL_PARENT), 0, pid, parent);
     } catch (error) {
       rethrowUnlessMissingProcess(error);
     }
@@ -1138,11 +1179,18 @@ export function peekConfirmedDirectoryProcess(handle: DirectoryHandle): ProcessE
   const raw = row(handle.directory, handle.slot);
   if (!valid(raw, handle.pid))
     throw new ProcessError(ProcessErrno.CHILD, "child was already collected");
-  if (!controlLoad(cells(raw, handle.pid, 71)) || !controlLoad(cells(raw, handle.pid, 72))) {
+  if (
+    !controlLoad(cells(raw, handle.pid, ProcessRow.CONFIRMED)) ||
+    !controlLoad(cells(raw, handle.pid, ProcessRow.JOB_CONFIRMED))
+  ) {
     return null;
   }
   const result = readOutcome(
-    new OutcomeCell(typedArraySubarray(raw, 5, 6), handle.pid, validity(raw, handle.pid)),
+    new OutcomeCell(
+      typedArraySubarray(raw, ProcessRow.OUTCOME, ProcessRow.OUTCOME + 1),
+      handle.pid,
+      validity(raw, handle.pid),
+    ),
   );
   if (!valid(raw, handle.pid))
     throw new ProcessError(ProcessErrno.CHILD, "child was already collected");
@@ -1156,14 +1204,25 @@ export function collectDirectoryProcess(handle: DirectoryHandle): ProcessExit {
   const raw = row(handle.directory, handle.slot);
   if (!valid(raw, handle.pid))
     throw new ProcessError(ProcessErrno.CHILD, "child was already collected");
-  if (!controlLoad(cells(raw, handle.pid, 71)) || !controlLoad(cells(raw, handle.pid, 72)))
+  if (
+    !controlLoad(cells(raw, handle.pid, ProcessRow.CONFIRMED)) ||
+    !controlLoad(cells(raw, handle.pid, ProcessRow.JOB_CONFIRMED))
+  )
     throw new ProcessError(ProcessErrno.AGAIN, "child has not exited safely");
   const result = readOutcome(
-    new OutcomeCell(typedArraySubarray(raw, 5, 6), handle.pid, validity(raw, handle.pid)),
+    new OutcomeCell(
+      typedArraySubarray(raw, ProcessRow.OUTCOME, ProcessRow.OUTCOME + 1),
+      handle.pid,
+      validity(raw, handle.pid),
+    ),
   )!;
   if (
-    atomicsCompareExchange(raw, 0, packedControl(handle.pid, 1), packedControl(handle.pid, 3)) !==
-    packedControl(handle.pid, 1)
+    atomicsCompareExchange(
+      raw,
+      0,
+      phaseToken(handle.pid, RowPhase.LIVE),
+      phaseToken(handle.pid, RowPhase.RETIRING),
+    ) !== phaseToken(handle.pid, RowPhase.LIVE)
   )
     throw new ProcessError(ProcessErrno.CHILD, "child was already collected");
   finishCollection(handle.directory, handle.slot, handle.pid);
@@ -1175,7 +1234,7 @@ export function helpDirectoryJobs(directory: SharedArrayBuffer): void {
   for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot),
       phase = token & 0xffffffffn;
-    if (!token || (phase !== 1n && phase !== 3n)) continue;
+    if (!token || (phase !== RowPhase.LIVE && phase !== RowPhase.RETIRING)) continue;
     const id = Number(token >> 32n);
     try {
       helpSealedJob(directory, slot, id, phase);
@@ -1190,7 +1249,11 @@ function helpSealedJob(
   id: number,
   phase: bigint,
 ): boolean {
-  if (phase !== 3n && (phase !== 1n || controlLoad(cells(row(directory, slot, true), id, 4)) >= 0))
+  if (
+    phase !== RowPhase.RETIRING &&
+    (phase !== RowPhase.LIVE ||
+      controlLoad(cells(row(directory, slot, true), id, JobRow.PENDING)) >= 0)
+  )
     return false;
   finishDirectoryJob(directory, slot, id);
   return true;
@@ -1199,12 +1262,12 @@ function helpSealedJob(
  * helpable without the original worker or its final notification to the host. */
 function finishDirectoryJob(directory: SharedArrayBuffer, slot: number, job: number): void {
   const group = row(directory, slot, true),
-    ready = packedControl(job, 1),
-    retiring = packedControl(job, 3);
+    ready = phaseToken(job, RowPhase.LIVE),
+    retiring = phaseToken(job, RowPhase.RETIRING);
   let token = atomicsLoad(group, 0);
   if (token === ready) {
     // A helper may have retired and reused the header after our lifecycle read.
-    if (atomicsLoad(group, 4) !== packedControl(job, -1)) return;
+    if (atomicsLoad(group, JobRow.PENDING) !== packedControl(job, -1)) return;
     atomicsCompareExchange(group, 0, ready, retiring);
     token = atomicsLoad(group, 0);
   }
@@ -1231,10 +1294,15 @@ function finishDirectoryJob(directory: SharedArrayBuffer, slot: number, job: num
   settleDirectoryJobLifetimes(directory);
   mapForEach(members, (member, pid) => {
     const raw = row(directory, member.slot);
-    atomicsCompareExchange(raw, 0, packedControl(pid, 3), packedControl(pid, 4));
+    atomicsCompareExchange(
+      raw,
+      0,
+      phaseToken(pid, RowPhase.RETIRING),
+      phaseToken(pid, RowPhase.COLLECTED),
+    );
     freeReturnedProcess(raw, pid);
   });
-  atomicsCompareExchange(group, 0, retiring, 0n);
+  atomicsCompareExchange(group, 0, retiring, ROW_FREE);
   wakeDirectory(directory);
 }
 type RetiringJobMember = { slot: number; parent: number };
@@ -1249,13 +1317,16 @@ function freezeRetiringJobMember(
   const token = slotToken(table, slot);
   const pid = Number(token >> 32n);
   const phase = token & 0xffffffffn;
-  if (!pid || (phase !== 1n && phase !== 3n)) return;
-  if (slotWord(table, slot, 2, pid) !== job) return;
+  if (!pid || (phase !== RowPhase.LIVE && phase !== RowPhase.RETIRING)) return;
+  if (slotWord(table, slot, ProcessRow.JOB, pid) !== job) return;
   const raw = row(directory, slot);
   try {
-    if (phase === 1n && atomicsCompareExchange(raw, 0, token, packedControl(pid, 3)) !== token)
+    if (
+      phase === RowPhase.LIVE &&
+      atomicsCompareExchange(raw, 0, token, phaseToken(pid, RowPhase.RETIRING)) !== token
+    )
       return;
-    const parent = freezeCollectionParent(raw, pid, cells(raw, pid, 73));
+    const parent = freezeCollectionParent(raw, pid, cells(raw, pid, ProcessRow.CONTROL_PARENT));
     if (parent !== undefined) mapSet(members, pid, { slot, parent });
   } catch (error) {
     rethrowUnlessCollected(error);
@@ -1299,18 +1370,28 @@ function forwardOutsideProcess(
   const token = slotToken(table, slot);
   const pid = Number(token >> 32n);
   const phase = token & 0xffffffffn;
-  if (!pid || mapHas(members, pid) || (phase !== 1n && phase !== 2n && phase !== 3n)) return false;
-  const parent = slotWord(table, slot, 73, pid);
+  if (
+    !pid ||
+    mapHas(members, pid) ||
+    (phase !== RowPhase.LIVE && phase !== RowPhase.RESERVED && phase !== RowPhase.RETIRING)
+  )
+    return false;
+  const parent = slotWord(table, slot, ProcessRow.CONTROL_PARENT, pid);
   if (parent === undefined) return false;
   try {
     if (mapHas(members, parent)) {
-      controlCas(cells(row(directory, slot), pid, 73), 0, parent, destination(parent));
+      controlCas(
+        cells(row(directory, slot), pid, ProcessRow.CONTROL_PARENT),
+        0,
+        parent,
+        destination(parent),
+      );
       return true;
     }
     if (
       parent < 0 &&
       mapHas(members, -parent - 1) &&
-      slotToken(table, slot) === packedControl(pid, 3)
+      slotToken(table, slot) === phaseToken(pid, RowPhase.RETIRING)
     ) {
       finishCollection(directory, slot, pid);
       return true;
@@ -1330,11 +1411,20 @@ function forwardOutsideJob(
   const token = slotToken(table, slot);
   const id = Number(token >> 32n);
   const phase = token & 0xffffffffn;
-  if (!id || (phase !== 1n && phase !== 2n && phase !== 3n)) return false;
-  const parent = slotWord(table, slot, 6, id);
+  if (
+    !id ||
+    (phase !== RowPhase.LIVE && phase !== RowPhase.RESERVED && phase !== RowPhase.RETIRING)
+  )
+    return false;
+  const parent = slotWord(table, slot, JobRow.CONTROL_PARENT, id);
   if (parent === undefined || !mapHas(members, parent)) return false;
   try {
-    controlCas(cells(row(directory, slot, true), id, 6), 0, parent, destination(parent));
+    controlCas(
+      cells(row(directory, slot, true), id, JobRow.CONTROL_PARENT),
+      0,
+      parent,
+      destination(parent),
+    );
     return true;
   } catch (error) {
     rethrowUnlessCollected(error);
@@ -1349,7 +1439,12 @@ function collapseJobMemberEdge(
 ): void {
   if (parent === member.parent) return;
   try {
-    controlCas(cells(row(directory, member.slot), pid, 73), 0, -(member.parent + 1), -(parent + 1));
+    controlCas(
+      cells(row(directory, member.slot), pid, ProcessRow.CONTROL_PARENT),
+      0,
+      -(member.parent + 1),
+      -(parent + 1),
+    );
   } catch (error) {
     rethrowUnlessCollected(error);
   }
@@ -1377,7 +1472,11 @@ export function collectDirectoryJob(
   // helper may immediately free/reuse the header, so a post-CAS live-row check
   // would discard our successful claim. The complete expected word rejects a
   // competing collector and every replacement incarnation without touching it.
-  const pending = typedArraySubarray(row(directory, slot, true), 4, 5);
+  const pending = typedArraySubarray(
+    row(directory, slot, true),
+    JobRow.PENDING,
+    JobRow.PENDING + 1,
+  );
   if (
     atomicsCompareExchange(pending, 0, packedControl(job, 0), packedControl(job, -1)) !==
     packedControl(job, 0)
@@ -1393,7 +1492,12 @@ function retireOrphans(handle: DirectoryHandle): void {
   for (let slot = 0; slot < table.used; slot++) {
     const pid = identityOf(slotToken(table, slot));
     // Only a confirmed exit can be retired; skip running rows before building their state.
-    if (!pid || !slotWord(table, slot, 71, pid) || !slotWord(table, slot, 72, pid)) continue;
+    if (
+      !pid ||
+      !slotWord(table, slot, ProcessRow.CONFIRMED, pid) ||
+      !slotWord(table, slot, ProcessRow.JOB_CONFIRMED, pid)
+    )
+      continue;
     retireOrphan({ directory: handle.directory, slot, pid });
   }
 }

@@ -132,4 +132,5 @@ export {
   setDelete,
   setForEach,
   isSharedArrayBuffer,
+  KickFlag,
 } from "./intrinsics/host.ts";

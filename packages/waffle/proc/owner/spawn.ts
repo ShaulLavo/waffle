@@ -47,7 +47,7 @@ import {
   type SpawnRequest,
 } from "../types.js";
 import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js";
-import { MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
+import { IdentityCounter, MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
 import { resolveSpawnMembership } from "./groups.js";
 import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js";
 import type { OwnerLaneView } from "./lane.js";
@@ -658,7 +658,7 @@ export function prepareSpawnResources(
     root.pipes.collectProcess(pid);
     throw error;
   }
-  const vfsPid = Atomics.add(new Int32Array(root.vfsAllocator), 1, 1);
+  const vfsPid = Atomics.add(new Int32Array(root.vfsAllocator), IdentityCounter.NEXT_PID, 1);
   return {
     pipes: root.pipes,
     ttys: root.ttys,

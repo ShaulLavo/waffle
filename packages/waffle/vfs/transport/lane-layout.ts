@@ -94,10 +94,10 @@ export const LaneCancel = {
   REQUESTED: 1,
 } as const;
 
-/** The kick-armed words (`WORD_KICK_ARMED`, `WORD_REPLY_KICK_ARMED`, `WORD_WATCH_KICK_ARMED`). */
-export const KickFlag = {
-  DISARMED: 0,
-  ARMED: 1,
+/** Words of the identity allocator SAB shared by one `SharedFilesystem`. */
+export const IdentityCounter = {
+  NEXT_LANE_ID: 0,
+  NEXT_PID: 1,
 } as const;
 
 /** `WORD_FRAME_EOF`: whether the published frame is the last of its reply. */
@@ -115,6 +115,8 @@ export const PIN_DESC_NONE = 0;
 export const ATTACH_GENERATION_UNSET = 0;
 /** `WORD_OWNER_EPOCH` once the lane is owner-lost. */
 export const OWNER_EPOCH_NONE = 0;
+/** `WORD_AUX_LEN` of a request that carries no auxiliary payload. */
+export const AUX_LEN_NONE = 0;
 /** `WORD_GUEST_FRAME_SEQ` at the start of a request. */
 export const GUEST_FRAME_SEQ_START = 0;
 

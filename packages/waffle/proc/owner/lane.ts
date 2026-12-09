@@ -43,6 +43,8 @@ const RESULT = 2;
 const ATTACHED = 3;
 const ANNOUNCED = 4;
 const LENGTH = 5;
+/** Result word of a request no owner has answered yet. */
+const NO_RESULT = 0;
 export const OWNER_MAX_REQUEST_ID = 0x7fffffff;
 /** Maximum byte length of a fixed-frame owner request copied without per-frame allocation. */
 export const OWNER_FIXED_FRAME_BYTES = 24;
@@ -166,7 +168,7 @@ export class OwnerRequestLane {
       attach(id);
       this.markAttached(id);
     }
-    atomicsStore(this.words, RESULT, 0);
+    atomicsStore(this.words, RESULT, NO_RESULT);
     atomicsStore(this.state, 0, packed(id, OwnerLanePhase.PENDING));
     ringOwnerDoorbell(this.doorbell, this.kickPort);
     return id;
@@ -184,7 +186,7 @@ export class OwnerRequestLane {
     }
     atomicsStore(this.words, LENGTH, length);
     const id = this.nextId;
-    atomicsStore(this.words, RESULT, 0);
+    atomicsStore(this.words, RESULT, NO_RESULT);
     atomicsStore(this.state, 0, packed(id, OwnerLanePhase.PENDING));
     ringOwnerDoorbell(this.doorbell, this.kickPort);
     return id;

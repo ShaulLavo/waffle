@@ -29,6 +29,7 @@ import { createModuleWorker, type WorkerSource } from "../worker/source.js";
 import type { SpawnLane } from "./contracts.js";
 import type { StopDrain } from "./worker-image.js";
 import { ATTACHMENT_DRAIN_MS, AttachmentJoins } from "./spawn-attachments.js";
+import { markOwnerFaulted } from "../../proc/control.js";
 
 /** What a guest image's bootstrap carries to reach the process owner. */
 export interface ProcessOwnerChannel {
@@ -1592,7 +1593,7 @@ export class ProcessOwnerHost {
     this.tryStopWorker();
     // Step 1 of the receipt fence: no join may hold a receipt, a port or a SAB past the fault.
     this.releaseJoins(error);
-    Atomics.store(new Int32Array(this.fault), 0, 1);
+    markOwnerFaulted(this.fault);
     // Every guest waiting on a lane or per-Worker park word rechecks the fault word now.
     for (const directory of directories) wakeDirectory(directory);
     for (const park of parks) {

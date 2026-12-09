@@ -1,11 +1,14 @@
 import { allocateSharedControl } from "../memory/control.ts";
 import {
   Int32ArrayConstructor,
+  objectFreeze,
   atomicsCompareExchange,
   atomicsLoad,
   sharedArrayBufferByteLength,
 } from "./intrinsics.ts";
 import { ProcessError, ProcessErrno } from "./types.ts";
+/** Word indexes of the two counters. */
+const ProcessIdentityCounter = objectFreeze({ PID: 0, JOB: 1 } as const);
 /** Two independent, monotonic namespaces shared by synchronous guest spawn stubs.
  * This module has no supervisor/worker imports, so a guest can reserve before proc loads.
  */
@@ -19,19 +22,21 @@ export class ProcessIdentityAllocator {
     this.counters = new Int32ArrayConstructor(buffer);
   }
   pid(): number {
-    return this.allocate(0);
+    return this.allocate(ProcessIdentityCounter.PID);
   }
   job(): number {
-    return this.allocate(1);
+    return this.allocate(ProcessIdentityCounter.JOB);
   }
   hasJob(id: number): boolean {
-    return Number.isInteger(id) && id > 0 && id <= atomicsLoad(this.counters, 1);
+    return (
+      Number.isInteger(id) && id > 0 && id <= atomicsLoad(this.counters, ProcessIdentityCounter.JOB)
+    );
   }
   observePid(id: number): void {
-    this.observe(0, id);
+    this.observe(ProcessIdentityCounter.PID, id);
   }
   observeJob(id: number): void {
-    this.observe(1, id);
+    this.observe(ProcessIdentityCounter.JOB, id);
   }
   private allocate(index: number): number {
     for (;;) {

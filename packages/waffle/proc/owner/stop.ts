@@ -7,7 +7,7 @@ import {
   controlNotify,
   controlStore,
 } from "../control.js";
-import { SigchldCode, SigchldFlags } from "../directory/admission.js";
+import { NO_SIGCHLD_INFO, SigchldCode, SigchldFlags } from "../directory/admission.js";
 import {
   directoryGroupMembers,
   directoryLogicalMembers,
@@ -683,7 +683,7 @@ function applySigchldRowPolicy(
 ): void {
   if (sig !== Signal.SIGCHLD) return;
   controlStore(row.sigchldFlags, 0, chldFlags);
-  if (baseMode !== SignalDisposition.HANDLE) atomicsStore(row.sigchldInfo, 0, 0n);
+  if (baseMode !== SignalDisposition.HANDLE) atomicsStore(row.sigchldInfo, 0, NO_SIGCHLD_INFO);
 }
 
 /** Guest `SIGNAL_DISPOSITION` serialized on the owner: mirrors 2-bit disposition across all live rows

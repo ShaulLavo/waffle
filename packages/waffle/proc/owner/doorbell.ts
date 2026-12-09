@@ -4,6 +4,7 @@ import {
   cancelTimeout,
   closePort,
   Int32ArrayConstructor,
+  KickFlag,
   PromiseConstructor,
   scheduleTimeout,
 } from "../intrinsics.ts";
@@ -99,7 +100,7 @@ export class OwnerDoorbell {
    */
   rescan(): void {
     if (this.stopped || this.lanes.size === 0) return;
-    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, 0);
+    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
     this.wake.disarm();
     this.wakeWaiter?.("wake");
     this.start();
@@ -107,7 +108,7 @@ export class OwnerDoorbell {
 
   stop(): void {
     this.stopped = true;
-    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, 0);
+    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
     for (const port of this.kickPorts.values()) {
       port.onmessage = null;
       closePort(port);
@@ -119,13 +120,13 @@ export class OwnerDoorbell {
 
   private onKick(): void {
     if (this.stopped || this.lanes.size === 0) return;
-    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, 0);
+    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
     this.wake.disarm();
     this.wakeWaiter?.("wake");
   }
 
   private park(): void {
-    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, 0);
+    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
     this.wake.disarm();
     this.wakeWaiter?.("park");
   }
@@ -168,14 +169,14 @@ export class OwnerDoorbell {
   }
 
   private waitForSequence(observed: number): Promise<WaitOutcome> | undefined {
-    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, 1);
+    atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.ARMED);
     if (atomicsLoad(this.seq, OWNER_DOORBELL_SEQ) !== observed) {
-      atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, 0);
+      atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
       return undefined;
     }
     const unwatch = this.wake.watch(observed, () => finish("wake"));
     if (!unwatch) {
-      atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, 0);
+      atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
       return undefined;
     }
     const waiter = PromiseConstructor.withResolvers<WaitOutcome>();
@@ -184,7 +185,7 @@ export class OwnerDoorbell {
     const finish = (outcome: WaitOutcome) => {
       if (settled) return;
       settled = true;
-      atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, 0);
+      atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
       if (this.wakeWaiter === finish) this.wakeWaiter = undefined;
       unwatch();
       untick?.();

@@ -5,6 +5,7 @@ import {
   objectGetOwnPropertyDescriptor,
   objectGetPrototypeOf,
   objectHasOwn,
+  objectFreeze,
   objectKeys,
   SetConstructor,
   setAdd,
@@ -193,6 +194,10 @@ const objectPrototype = objectGetPrototypeOf({});
 const inlinePlainTokens = new WeakMapConstructor<object, true>();
 const untransferableTokens = new WeakMapConstructor<object, UntransferableReason>();
 
+/** The standard descriptor a host terminal token delivers to. */
+export const HostTerminalTarget = objectFreeze({ STDIN: 0, STDOUT: 1, STDERR: 2 } as const);
+export type HostTerminalTarget = (typeof HostTerminalTarget)[keyof typeof HostTerminalTarget];
+
 /** Mark a built-in scalar-only descriptor token emitted by the runtime terminal codec. */
 export function markInlinePlainToken<T extends object>(token: T): T {
   weakMapSet(inlinePlainTokens, token, true);
@@ -226,7 +231,12 @@ function isBuiltInPlainToken(value: unknown): boolean {
   if (kind.value === "web-terminal") {
     if (keys.length !== 2 && keys.length !== 3) return false;
     const target = ownDataProperty(value, "target");
-    if (!target.ok || (target.value !== 0 && target.value !== 1 && target.value !== 2))
+    if (
+      !target.ok ||
+      (target.value !== HostTerminalTarget.STDIN &&
+        target.value !== HostTerminalTarget.STDOUT &&
+        target.value !== HostTerminalTarget.STDERR)
+    )
       return false;
     if (keys.length === 2) return true;
     const pipe = ownDataProperty(value, "pipe");

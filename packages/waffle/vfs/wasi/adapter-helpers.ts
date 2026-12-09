@@ -86,8 +86,8 @@ import {
   WORD_STATE,
   WORD_WATCH_CELLS_BASE,
   WORD_WATCH_KICK_ARMED,
-  KickFlag,
 } from "../transport/lane-layout.js";
+import { KickFlag } from "../../proc/intrinsics/host.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
 import {
   posixToWasiErrno,

@@ -32,8 +32,14 @@ export const TTY_WRITE_MAX_BYTES = TTY_FRAME_MAX_BYTES - TTY_WRITE_HEADER_BYTES;
 const DEVFS_PTMX_INO = 5;
 const DEVFS_TTY_INO = 7;
 
-/** Role word of an owner-lane TTY endpoint reply; `CONTROLLING` is a slave opened via `/dev/tty`. */
-export const TtyRoleWord = objectFreeze({ MASTER: 0, SLAVE: 1, CONTROLLING: 3 } as const);
+/** Role word of an owner-lane TTY endpoint: `CONTROLLING` is a slave opened via `/dev/tty`. Only
+ * the spawn codec carries `HOST_TERMINAL_SLAVE`; an endpoint reply never does. */
+export const TtyRoleWord = objectFreeze({
+  MASTER: 0,
+  SLAVE: 1,
+  CONTROLLING: 3,
+  HOST_TERMINAL_SLAVE: 5,
+} as const);
 
 export const TtyOwnerRequestKind = objectFreeze({
   TTY_OPENPT: 7,

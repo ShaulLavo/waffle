@@ -7,6 +7,7 @@ import {
   atomicsStore,
   encodeUtf8Prefix,
   decodeUtf8,
+  objectFreeze,
   typedArraySet,
   typedArrayLength,
 } from "./intrinsics.js";
@@ -48,8 +49,17 @@ export function initializeCommandExec(source: TransferSource): void {
   if (handoff) atomicsStore(handoff.cells, 0, packedControl(source.pid, 0));
 }
 
-/** The only failure a command transfer records: an exec handoff that could not be released. */
-const EXEC_FAILURE = 2;
+/** Int32 word indexes of the command transfer header. */
+const TransferWord = objectFreeze({
+  OPERATION: 0,
+  PID: 1,
+  GENERATION: 2,
+  TARGET: 3,
+  LENGTH: 4,
+} as const);
+/** Values of `TransferWord.OPERATION`: `EXEC` is the only failure a command transfer records,
+ * an exec handoff that could not be released. */
+const TransferOperation = objectFreeze({ NONE: 0, CLAIMING: -1, EXEC: 2 } as const);
 
 /** Publication stays inside the producer's filesystem fence, even if no message was sent. */
 export function recordCommandTransferFailure(
@@ -60,32 +70,44 @@ export function recordCommandTransferFailure(
   const buffer = source.commandTransfer;
   if (!buffer) return;
   const words = new Int32ArrayConstructor(buffer, 0, HEADER_BYTES / 4);
-  if (atomicsCompareExchange(words, 0, 0, -1) !== 0) return;
-  atomicsStore(words, 1, source.pid);
-  atomicsStore(words, 2, source.generation);
-  atomicsStore(words, 3, target);
+  if (
+    atomicsCompareExchange(
+      words,
+      TransferWord.OPERATION,
+      TransferOperation.NONE,
+      TransferOperation.CLAIMING,
+    ) !== TransferOperation.NONE
+  )
+    return;
+  atomicsStore(words, TransferWord.PID, source.pid);
+  atomicsStore(words, TransferWord.GENERATION, source.generation);
+  atomicsStore(words, TransferWord.TARGET, target);
   try {
     const bytes = encodeUtf8Prefix(describeStartError(error), DIAGNOSTIC_BYTES);
     typedArraySet(new Uint8ArrayConstructor(buffer, HEADER_BYTES), bytes);
-    atomicsStore(words, 4, typedArrayLength(bytes));
+    atomicsStore(words, TransferWord.LENGTH, typedArrayLength(bytes));
   } finally {
-    atomicsStore(words, 0, EXEC_FAILURE);
+    atomicsStore(words, TransferWord.OPERATION, TransferOperation.EXEC);
     wakeDirectory(source.directory);
   }
 }
 
 export function commandTransferFailed(buffer: SharedArrayBuffer | undefined): boolean {
-  return buffer !== undefined && atomicsLoad(new Int32ArrayConstructor(buffer, 0, 1), 0) !== 0;
+  return (
+    buffer !== undefined &&
+    atomicsLoad(new Int32ArrayConstructor(buffer, 0, 1), TransferWord.OPERATION) !==
+      TransferOperation.NONE
+  );
 }
 
 export function readCommandTransferFailure(buffer: SharedArrayBuffer) {
   const words = new Int32ArrayConstructor(buffer, 0, HEADER_BYTES / 4);
-  const operation = atomicsLoad(words, 0);
-  if (operation <= 0) return;
-  const pid = atomicsLoad(words, 1);
-  const generation = atomicsLoad(words, 2);
-  const target = atomicsLoad(words, 3);
-  const length = atomicsLoad(words, 4);
+  const operation = atomicsLoad(words, TransferWord.OPERATION);
+  if (operation <= TransferOperation.NONE) return;
+  const pid = atomicsLoad(words, TransferWord.PID);
+  const generation = atomicsLoad(words, TransferWord.GENERATION);
+  const target = atomicsLoad(words, TransferWord.TARGET);
+  const length = atomicsLoad(words, TransferWord.LENGTH);
   const cause = decodeUtf8(new Uint8ArrayConstructor(buffer, HEADER_BYTES, length));
   const error = new Error(
     `Exec transfer for process ${pid} image ${target} could not be released`,
