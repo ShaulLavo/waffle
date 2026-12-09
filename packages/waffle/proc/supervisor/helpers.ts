@@ -45,7 +45,7 @@ import {
   snapshotSpawnWorker,
   type CommandProcessContext,
   type DescriptorBinding,
-  type JobLifetime,
+  JobLifetime,
   type LogicalProcessIdentity,
   type ProcessContext,
   type ProcessExit,
@@ -517,7 +517,9 @@ export function disposeSupervisorTable(
   report: (error: unknown) => void,
 ): void {
   const records = Array.from(table.values());
-  const retained = Array.from(table.jobValues()).some((job) => job.jobLifetime === "caller-fatal");
+  const retained = Array.from(table.jobValues()).some(
+    (job) => job.jobLifetime === JobLifetime.CALLER_FATAL,
+  );
   const drained = retained ? records.map((record) => waitRecordRetirement(record)) : [];
   for (const record of records) {
     if (!record.revoked) recordKill(record);

@@ -1,5 +1,6 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 /** POSIX errno values used across Waffle's VFS and WASI boundaries. */
-export const Errno = {
+export const Errno = objectFreeze({
   EPERM: 1,
   ENOENT: 2,
   ESRCH: 3,
@@ -50,7 +51,7 @@ export const Errno = {
   /** A descriptor's WASI grant lacks a right the operation needs (WASI `ENOTCAPABLE`). Linux has
    * no such errno, so the value sits above its errno range. */
   ENOTCAPABLE: 134,
-} as const;
+} as const);
 
 export type ErrnoCode = (typeof Errno)[keyof typeof Errno];
 

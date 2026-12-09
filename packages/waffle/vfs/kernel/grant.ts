@@ -1,3 +1,4 @@
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import {
   RIGHTS_ALL,
   RIGHTS_SET_MODE,
@@ -146,11 +147,11 @@ export function wasiBaseWithin(kernelRights: bigint, socket: boolean): bigint {
 }
 
 /** What a slot's kernel rights describe when they bound its grant. */
-export const GrantTarget = {
+export const GrantTarget = objectFreeze({
   FILE: NodeKinds.FILE,
   DIRECTORY: NodeKinds.DIRECTORY,
   SOCKET: NodeKinds.SOCKET,
-} as const;
+} as const);
 export type GrantTargetValue = (typeof GrantTarget)[keyof typeof GrantTarget];
 
 /**

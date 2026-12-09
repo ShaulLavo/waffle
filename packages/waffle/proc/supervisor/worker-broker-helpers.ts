@@ -17,6 +17,7 @@ import {
   workerProcessDirectoryId,
   type WorkerProcessTransport,
 } from "../worker-client.js";
+import { JobLifetimeState } from "../table.js";
 
 export interface SpawnRefusal {
   readonly error: unknown;
@@ -139,13 +140,11 @@ export function collectUnlessCollected(
   }
 }
 
-export function sharedLifetimeState(
-  value: number,
-): "independent" | "attached" | "disarmed" | "closing" {
-  if (value === 0) return "independent";
-  if (value === 1) return "attached";
-  if (value === 2) return "disarmed";
-  if (value === 3) return "closing";
+export function sharedLifetimeState(value: number): JobLifetimeState {
+  if (value === 0) return JobLifetimeState.INDEPENDENT;
+  if (value === 1) return JobLifetimeState.ATTACHED;
+  if (value === 2) return JobLifetimeState.DISARMED;
+  if (value === 3) return JobLifetimeState.CLOSING;
   throw new ProcessError(ProcessErrno.INVAL, "invalid shared job lifetime state");
 }
 

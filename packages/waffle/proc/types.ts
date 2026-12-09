@@ -69,7 +69,12 @@ export interface DescriptorBinding {
   child: number;
   parent: number;
 }
-export type JobLifetime = "independent" | "caller-fatal";
+/** Whether a job outlives its caller's death or is retired with it. */
+export const JobLifetime = objectFreeze({
+  INDEPENDENT: "independent",
+  CALLER_FATAL: "caller-fatal",
+});
+export type JobLifetime = (typeof JobLifetime)[keyof typeof JobLifetime];
 export type ProcessKind = "process" | "thread";
 export interface LogicalProcessIdentity {
   readonly pid: number;
@@ -126,10 +131,10 @@ export function inheritedCgroup(
   throw new ProcessError(ProcessErrno.PERM, "cgroup differs from the spawning process's cgroup");
 }
 export function checkedJobLifetime(job: number, value: unknown): JobLifetime {
-  if (value === undefined) return "independent";
+  if (value === undefined) return JobLifetime.INDEPENDENT;
   if (job !== 0 && job !== -1)
     throw new ProcessError(ProcessErrno.INVAL, "job lifetime requires a new job");
-  if (value === "independent" || value === "caller-fatal") return value;
+  if (value === JobLifetime.INDEPENDENT || value === JobLifetime.CALLER_FATAL) return value;
   throw new ProcessError(ProcessErrno.INVAL, "invalid job lifetime");
 }
 /** Request metadata is UTF-8, absolute, NUL-free and preserved without normalization. */

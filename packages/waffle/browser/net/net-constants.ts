@@ -45,3 +45,45 @@ export const TcpReplyDone = {
   Pending: 0,
   Ready: 1,
 } as const;
+
+/** Why a parked socket operation resumed without its endpoint changing state. */
+export const OpInterrupt = {
+  Cancelled: "cancelled",
+  Detached: "detached",
+} as const;
+export type OpInterrupt = (typeof OpInterrupt)[keyof typeof OpInterrupt];
+
+/** What woke a connect or accept parked on a listener's backlog. */
+export const BacklogOutcome = {
+  Space: "space",
+  Closed: "closed",
+  Ebadf: "ebadf",
+} as const;
+export type BacklogOutcome = (typeof BacklogOutcome)[keyof typeof BacklogOutcome];
+/** The outcomes a backlog queue itself produces; the endpoint adds `Ebadf` on descriptor close. */
+export type BacklogWake = typeof BacklogOutcome.Space | typeof BacklogOutcome.Closed;
+export type BacklogWait = BacklogOutcome | OpInterrupt;
+
+/** What woke an operation parked on an endpoint's state. */
+export const EndpointWake = {
+  Changed: "changed",
+  Timeout: "timeout",
+  ...OpInterrupt,
+} as const;
+export type EndpointWake = (typeof EndpointWake)[keyof typeof EndpointWake];
+
+/** How a nonblocking connect attempt ended; success is `SocketState.Connected`. */
+export const ConnectOutcome = {
+  Pending: "pending",
+  Failed: "failed",
+  Cancelled: "cancelled",
+  Retired: "retired",
+} as const;
+
+/** Transport states of a page-owned outbound TCP socket past `SocketState.Connecting`. */
+export const OutboundState = {
+  Opening: "opening",
+  Open: "open",
+  Closing: "closing",
+  Failed: "failed",
+} as const;

@@ -18,6 +18,7 @@ import { requestSignal, terminateSignal } from "../signals.js";
 import { describeStartError } from "../start-diagnostic.ts";
 import { appendDistinctErrors } from "./spawn-finalizer.js";
 import {
+  JobLifetimeState,
   retainReplacementCleanup,
   type ProcessJob,
   type ProcessRecord,
@@ -307,7 +308,7 @@ export class ProcessRetirement {
   collectJob(jobId: number, job: ProcessJob | undefined): void {
     this.jobListeners.delete(jobId);
     if (this.retirementSettled(jobId)) this.consumers.delete(jobId);
-    else if (job?.lifetimeState === "attached") this.collectedOwned.set(jobId, job);
+    else if (job?.lifetimeState === JobLifetimeState.ATTACHED) this.collectedOwned.set(jobId, job);
   }
   isLocalSignalScope(record: ProcessRecord): boolean {
     if (record.processKind !== "thread") return false;
@@ -904,12 +905,16 @@ export class ProcessRetirement {
       if (
         job.ownerPid !== owner.pid ||
         job.shared ||
-        job.lifetimeState === "independent" ||
-        job.lifetimeState === "disarmed"
+        job.lifetimeState === JobLifetimeState.INDEPENDENT ||
+        job.lifetimeState === JobLifetimeState.DISARMED
       )
         continue;
-      job.lifetimeState = result.kind === ProcessExitKind.SIGNALED ? "closing" : "disarmed";
-      if (job.lifetimeState === "closing") pending.push(this.ownedClosure(owner.pid, job));
+      job.lifetimeState =
+        result.kind === ProcessExitKind.SIGNALED
+          ? JobLifetimeState.CLOSING
+          : JobLifetimeState.DISARMED;
+      if (job.lifetimeState === JobLifetimeState.CLOSING)
+        pending.push(this.ownedClosure(owner.pid, job));
     }
     for (const job of this.collectedOwned.values()) {
       if (job.ownerPid !== owner.pid) continue;
@@ -917,7 +922,7 @@ export class ProcessRetirement {
         this.collectedOwned.delete(job.id);
         continue;
       }
-      job.lifetimeState = "closing";
+      job.lifetimeState = JobLifetimeState.CLOSING;
       pending.push(this.ownedClosure(owner.pid, job));
     }
     for (const cleanup of this.ownedCleanup) {
@@ -935,13 +940,16 @@ export class ProcessRetirement {
     } while (changed);
   }
   private settleOwnedJob(job: ProcessJob): boolean {
-    if (job.shared || job.lifetimeState !== "attached") return false;
+    if (job.shared || job.lifetimeState !== JobLifetimeState.ATTACHED) return false;
     const owner = this.table.get(job.ownerPid) ?? this.finishing.get(job.ownerPid);
     if (!owner) throw new ProcessError(ProcessErrno.SRCH, "owned job lost its owner");
     const result = readOutcome(owner.outcome);
     if (!result) return false;
-    job.lifetimeState = result.kind === ProcessExitKind.SIGNALED ? "closing" : "disarmed";
-    if (job.lifetimeState !== "closing") return true;
+    job.lifetimeState =
+      result.kind === ProcessExitKind.SIGNALED
+        ? JobLifetimeState.CLOSING
+        : JobLifetimeState.DISARMED;
+    if (job.lifetimeState !== JobLifetimeState.CLOSING) return true;
     for (const pid of job.members) this.host.recordKill(this.table.require(pid));
     return true;
   }

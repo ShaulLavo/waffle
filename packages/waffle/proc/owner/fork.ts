@@ -18,6 +18,7 @@ import {
 import { initializeForkExecSignals, type ForkExecSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
+  JobLifetime,
   ProcessExitKind,
   type ProcessCompletionKind,
   checkedCgroup,
@@ -486,7 +487,7 @@ function prepareForkExec(image: OwnerImage, reservationPid: number, raw: unknown
     image,
     reservationPid,
     parent.job,
-    "independent",
+    JobLifetime.INDEPENDENT,
     "process",
     cwd,
     cgroup,

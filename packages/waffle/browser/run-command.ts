@@ -18,6 +18,7 @@ import { readOutcome } from "../proc/outcome.js";
 import type { CommandOptions, CommandOutput, CommandOutputOptions } from "../proc/start-command.js";
 import { allocateTtyFdflags } from "../proc/tty/endpoint.js";
 import {
+  JobLifetime,
   checkedSignal,
   ProcessErrno,
   ProcessError,
@@ -410,7 +411,7 @@ class Command {
         env: { ...this.options.env },
         cwd: this.options.cwd ?? "/",
         job: -1,
-        jobLifetime: "caller-fatal" as const,
+        jobLifetime: JobLifetime.CALLER_FATAL,
         ...(terminalLease
           ? {
               setsid: true,

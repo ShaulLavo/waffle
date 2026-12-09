@@ -10,6 +10,8 @@ export function lifetimeLocks(): LockManager | undefined {
   return (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
 }
 
+const ignoreFailedStop = (): void => {};
+
 /** What the owner sends one member incarnation: the exit lock to hold and the anchors to queue on. */
 export interface LifetimeArm {
   readonly exit: string;
@@ -160,7 +162,11 @@ function identifyHolder(
  * - An agent that queued after the snapshot must not run: the caller closes the incarnation before
  *   it waits, and the agent reads that only after the lock manager has its requests.
  * - The exit lock's grant triggers a check, and a backstop re-reads the proof every `RECHECK_MS`,
- *   so a thief that keeps the exit lock delays the report, never prevents it. Nothing accumulates
+ *   so a thief that keeps the exit lock delays the report, never prevents it. A host whose
+ *   `terminate()` returns a promise that fulfills once the thread ended, as Node's
+ *   `worker_threads` does, also triggers one check then: Node removes a terminated thread's locks
+ *   without waking waiters in other threads, and the unref'd backstop alone lets Node exit first.
+ *   A rejected stop triggers nothing. Nothing accumulates
  *   per forged hint: one timer and at most one check per grant. A rejected `query()` is retried by
  *   the next check; `QUERY_ATTEMPTS` rejections in a row end the wait as unprovable. A wait on an
  *   agent expected to live on can defer the backstop until `expectExit()`, so a long-lived Worker's
@@ -185,6 +191,8 @@ export class LifetimeAnchors {
   /** The agent was asked to stop, so the backstop runs once the wait begins. */
   private expected = false;
   private rechecking = false;
+  /** The host reported the stopped thread ended, so a wait armed later checks at once. */
+  private ended = false;
 
   /** `prefix` names this incarnation alone. */
   constructor(
@@ -237,12 +245,26 @@ export class LifetimeAnchors {
         if (!granted) this.lose();
       });
     if (backstop || this.expected) this.startBackstop();
+    if (this.ended) void this.check();
   }
 
-  /** The agent was asked to stop: re-read the proof every `RECHECK_MS` whether or not a grant comes. */
-  expectExit(): void {
+  /**
+   * The agent was asked to stop: re-read the proof every `RECHECK_MS` whether or not a grant comes.
+   * `stopped` is what the host's `terminate()` returned. A promise there fulfills once the thread
+   * ended, so its fulfilment prompts a check, as a grant does; it never counts as proof itself. A
+   * rejection means the stop failed and prompts nothing.
+   */
+  expectExit(stopped?: unknown): void {
     this.expected = true;
     if (this.exit) this.startBackstop();
+    if (!(stopped instanceof Promise)) return;
+    // A failed stop leaves the thread's end unreported: no check.
+    stopped.then(() => this.threadEnded(), ignoreFailedStop);
+  }
+
+  private threadEnded(): void {
+    this.ended = true;
+    void this.check();
   }
 
   private holdAnchor(name: string): void {

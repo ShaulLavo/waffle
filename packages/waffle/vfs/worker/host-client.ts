@@ -1,3 +1,4 @@
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import {
   bunWorkers,
   WorkerLifetimeType,
@@ -83,11 +84,11 @@ interface PendingRequest {
  * got the request, so it holds nothing under the lane. `lost`: no answer can come, whatever the
  * kernel did with it.
  */
-export const LaneAdmission = {
+export const LaneAdmission = objectFreeze({
   admitted: "admitted",
   refused: "refused",
   lost: "lost",
-} as const;
+} as const);
 export type LaneAdmission = (typeof LaneAdmission)[keyof typeof LaneAdmission];
 
 interface KernelExitWatch {
@@ -397,8 +398,9 @@ export class VfsWorkerHostClient {
    */
   stopOwnedWorker(): void | Promise<void> {
     this.stopping = true;
+    let stopped: unknown;
     try {
-      this.worker.terminate();
+      stopped = this.worker.terminate();
     } catch (error) {
       this.stopping = false;
       throw error;
@@ -410,7 +412,7 @@ export class VfsWorkerHostClient {
     const watch = this.lifetimeWatch;
     if (!watch) return Promise.reject(new Error("Kernel Worker exit is unproven"));
     // Settles only on proof or once no proof can come; a caller bounds its own wait on it.
-    watch.anchors.expectExit();
+    watch.anchors.expectExit(stopped);
     return watch.exited.promise;
   }
 

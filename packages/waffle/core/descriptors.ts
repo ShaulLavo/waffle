@@ -14,6 +14,7 @@ import {
   mapDelete,
   mapSize,
   mapForEach,
+  objectFreeze,
   Int32ArrayConstructor,
   SharedArrayBufferConstructor,
 } from "../proc/intrinsics/core.ts";
@@ -93,12 +94,12 @@ export interface Stream {
 }
 
 /** Device kinds of `SlotKind.DEVICE` endpoint slots. */
-export const DeviceEndpoint = {
+export const DeviceEndpoint = objectFreeze({
   NULL: 1,
   MACHINE_ID: 2,
   /** A stream the host serves (stdio callbacks, launch sockets, page outputs). */
   HOST_STREAM: 3,
-} as const;
+} as const);
 
 /** The endpoint slot of a device kind. */
 export function deviceEndpoint(
