@@ -33,6 +33,7 @@ import {
 } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
+  ProcessExitKind,
   ProcessErrno,
   ProcessError,
   Signal,
@@ -456,7 +457,10 @@ export function recordSupervisorSignal(
   const delivery = requestSignal(record, signal, localSignal);
   if (delivery.action === SignalAction.DEFAULT || delivery.action === SignalAction.HANDLED)
     record.signal = controlLoad(record.requestedSignal, 0);
-  if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
+  if (
+    delivery.outcome?.kind === ProcessExitKind.SIGNALED &&
+    delivery.outcome.code === Signal.SIGKILL
+  )
     record.signal = Signal.SIGKILL;
 }
 
@@ -479,7 +483,7 @@ export function claimSupervisorDefaultSignal(
   return claimOutcome(
     record.outcome,
     {
-      kind: "signaled",
+      kind: ProcessExitKind.SIGNALED,
       code: killed ? Signal.SIGKILL : sig,
     },
     undefined,

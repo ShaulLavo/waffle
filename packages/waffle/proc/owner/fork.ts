@@ -19,6 +19,8 @@ import { initializeForkExecSignals, type ForkExecSignalInit } from "../signals.j
 import { spawnError } from "../start-failure.js";
 import {
   JobLifetime,
+  ProcessExitKind,
+  type ProcessCompletionKind,
   checkedCgroup,
   checkedProcessCwd,
   checkedProcessKind,
@@ -381,15 +383,15 @@ export async function serveForkCancel(
 }
 
 function checkedForkExitOutcome(
-  kind: "exited" | "signaled",
+  kind: ProcessCompletionKind,
   code: number,
-): Extract<ProcessExit, { kind: "exited" | "signaled" }> {
-  if (kind === "exited") {
+): Extract<ProcessExit, { kind: ProcessCompletionKind }> {
+  if (kind === ProcessExitKind.EXITED) {
     const normalized = code & 0xff;
-    return { kind: "exited", code: normalized, status: normalized };
+    return { kind: ProcessExitKind.EXITED, code: normalized, status: normalized };
   }
   const signal = checkedSignal(code);
-  return { kind: "signaled", code: signal, status: 128 + signal };
+  return { kind: ProcessExitKind.SIGNALED, code: signal, status: 128 + signal };
 }
 
 /**
@@ -400,12 +402,12 @@ function checkedForkExitOutcome(
 export async function serveForkExit(
   image: OwnerImage,
   reservationPid: number,
-  outcomeKind: "exited" | "signaled",
+  outcomeKind: ProcessCompletionKind,
   outcomeCode: number,
   host: OwnerForkHost,
   source: OwnerRequestSource,
 ): Promise<number> {
-  let outcome: Extract<ProcessExit, { kind: "exited" | "signaled" }>;
+  let outcome: Extract<ProcessExit, { kind: ProcessCompletionKind }>;
   try {
     outcome = checkedForkExitOutcome(outcomeKind, outcomeCode);
   } catch (error) {

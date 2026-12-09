@@ -47,9 +47,23 @@ export const Signal = objectFreeze({
 });
 export type ProcessSignal = number;
 export type Signal = ProcessSignal;
+/** How a process ended: it exited, a signal ended it, or it never started. */
+export const ProcessExitKind = objectFreeze({
+  EXITED: "exited",
+  SIGNALED: "signaled",
+  START_FAILED: "start-failed",
+});
+/** The job-control events `waitid` reports besides an exit. */
+export const ProcessWaitStateKind = objectFreeze({ STOPPED: "stopped", CONTINUED: "continued" });
+/** The exit kinds that carry a status code the process itself produced. */
+export type ProcessCompletionKind = typeof ProcessExitKind.EXITED | typeof ProcessExitKind.SIGNALED;
 export type ProcessExit = Readonly<
-  | { kind: "exited" | "signaled"; code: number; status: number }
-  | { kind: "start-failed"; code: number; error: StartFailure; status: null }
+  | {
+      kind: ProcessCompletionKind;
+      code: number;
+      status: number;
+    }
+  | { kind: typeof ProcessExitKind.START_FAILED; code: number; error: StartFailure; status: null }
 >;
 export interface DescriptorBinding {
   child: number;
@@ -304,7 +318,7 @@ export interface ChildExitEvent {
   readonly result: ProcessExit;
 }
 export interface ProcessWaitStateEvent {
-  readonly kind: "stopped" | "continued";
+  readonly kind: typeof ProcessWaitStateKind.STOPPED | typeof ProcessWaitStateKind.CONTINUED;
   readonly code: number;
 }
 export type ProcessWaitResult = ProcessExit | ProcessWaitStateEvent;

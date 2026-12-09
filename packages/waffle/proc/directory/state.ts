@@ -39,6 +39,7 @@ import { OutcomeCell, readOutcome } from "../outcome.js";
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts";
 import {
   JobLifetime,
+  ProcessExitKind,
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type ProcessKind,
@@ -475,7 +476,7 @@ export function directoryGroupMembers(
  */
 export function directoryMembershipEligible(row: ReturnType<typeof directoryState>): boolean {
   try {
-    return readOutcome(row.signals.outcome)?.kind !== "start-failed";
+    return readOutcome(row.signals.outcome)?.kind !== ProcessExitKind.START_FAILED;
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
     return false;

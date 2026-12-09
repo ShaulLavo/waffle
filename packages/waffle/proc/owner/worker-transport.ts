@@ -26,7 +26,7 @@ import {
 import type { OwnerSpawnRequest } from "./spawn.js";
 import type { PipePublicationRegistryHandle } from "../pipes.js";
 import type { SignalView } from "../signals.js";
-import type { ExecRequest, ProcessKind } from "../types.js";
+import type { ExecRequest, ProcessCompletionKind, ProcessKind } from "../types.js";
 
 export interface WorkerDescriptorBinding {
   fd: number;
@@ -223,7 +223,7 @@ export interface WorkerProcessClientOptions {
 
 /** An ordinary terminal outcome: an exit status, or the signal that ended the process. */
 export interface WorkerExitRequest {
-  readonly kind: "exited" | "signaled";
+  readonly kind: ProcessCompletionKind;
   readonly code: number;
 }
 

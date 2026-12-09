@@ -66,6 +66,7 @@ import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js";
 import type { CommandPrograms } from "../proc/registry.js";
 import {
+  ProcessExitKind,
   type ProcessContext,
   type CommandProcessContext,
   type ProcessHandle,
@@ -1371,7 +1372,8 @@ export class BrowserProcessBroker {
       activation: this.activation,
       supervisor: () => this.supervisor,
       reserved: () => this.rootDirectories.reserved(pid),
-      claim: (outcome, exitCode) => claimOutcome(outcome, { kind: "exited", code: exitCode }),
+      claim: (outcome, exitCode) =>
+        claimOutcome(outcome, { kind: ProcessExitKind.EXITED, code: exitCode }),
       quiesce: () => this.quiesceProcess(pid),
       confirm: () => this.rootDirectories.confirm(pid),
       complete: () => this.rootDirectories.complete(pid),
