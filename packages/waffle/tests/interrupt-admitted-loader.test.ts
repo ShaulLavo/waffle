@@ -15,6 +15,7 @@ import { rewriteInterrupts } from "../interrupt/rewriter.js";
 import { MemoryAdmittedStore, emptyWasm, tickWasm } from "./interrupt-admitted-fixture.js";
 import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js";
 import { MemoryCacheStorage } from "./interrupt-cache-storage-fixture.js";
+import { hostileErrorField } from "./fixtures/hostile-error.js";
 
 const spies: { mockRestore(): void }[] = [];
 afterEach(() => {
@@ -235,7 +236,7 @@ test("failed diagnostic clocks preserve valid compilation, invalid source and st
 test("storage error metadata is never observed by diagnostics", async () => {
   let reads = 0;
   const failure = new Error("Optional storage failed");
-  Object.defineProperty(failure, "name", {
+  hostileErrorField(failure, "name", {
     get() {
       reads++;
       throw new Error("Error metadata must not affect admission");

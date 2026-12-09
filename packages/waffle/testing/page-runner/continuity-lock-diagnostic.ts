@@ -218,18 +218,8 @@ export function observeContinuityLocks(
   bestEffort(() => {
     const nativeRequest = manager.request;
     const nativeQuery = manager.query;
-    Object.defineProperties(manager, {
-      request: {
-        configurable: true,
-        writable: true,
-        value: new Proxy(nativeRequest, { apply: request }),
-      },
-      query: {
-        configurable: true,
-        writable: true,
-        value: new Proxy(nativeQuery, { apply: query }),
-      },
-    });
+    manager.request = new Proxy(nativeRequest, { apply: request });
+    manager.query = new Proxy(nativeQuery, { apply: query });
   });
   return {
     snapshot(): ContinuityLockDiagnostic {

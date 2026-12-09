@@ -5,6 +5,7 @@ import type { Resource, Stream } from "../core/descriptors.js";
 import type { WasiOptions } from "../core/wasi.js";
 import assert from "node:assert/strict";
 import { TestVfs } from "./vfs-test-fs.js";
+import { withoutResizableBuffer } from "./fixtures/memory-conversion.js";
 
 const filesystems: TestVfs[] = [];
 class MemFS extends TestVfs {
@@ -29,7 +30,7 @@ function host(fs: FileSystem = new MemFS(), options: Partial<WasiOptions> = {}, 
     ...options,
   });
   const memory = new WebAssembly.Memory({ initial: 1 });
-  if (fallback) Object.defineProperty(memory, "toResizableBuffer", { value: undefined });
+  if (fallback) withoutResizableBuffer(memory);
   wasi.start({ exports: { memory, _start() {} } });
   const view = new DataView(memory.buffer);
   const bytes = new Uint8Array(memory.buffer);

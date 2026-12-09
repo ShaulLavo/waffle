@@ -8,6 +8,7 @@ import { readOutcome } from "../proc/outcome.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import { createRuntime } from "../runtime.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
+import { countThenReactions } from "./fixtures/promise-reactions.js";
 
 // The public command path: `runtime.run` adopts a command root, spawns its leader through the
 // process owner, and retires the root once the command settles, whatever the outcome.
@@ -37,18 +38,9 @@ afterEach(async () => {
  * `Promise.race` from adopting it as a native promise, so they subscribe through `then` too.
  */
 function countReactions(promise: Promise<unknown>): () => number {
-  let reactions = 0;
-  const then = promise.then;
-  Reflect.set(promise, "then", function (this: Promise<unknown>, ...args: unknown[]) {
-    reactions++;
-    return Reflect.apply(then, this, args);
-  });
-  Reflect.set(promise, "constructor", Object);
-  instrumented.push(() => {
-    Reflect.deleteProperty(promise, "then");
-    Reflect.deleteProperty(promise, "constructor");
-  });
-  return () => reactions;
+  const counted = countThenReactions(promise, { foreignConstructor: true });
+  instrumented.push(counted.restore);
+  return counted.reactions;
 }
 
 /** Spins until its Worker is terminated: a leader that is still running when the owner dies. */

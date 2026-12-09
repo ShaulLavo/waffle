@@ -22,6 +22,7 @@ import {
   waitForVfsQuiescence,
 } from "../vfs/runtime-bridge.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { replaceNativeProperty } from "./fixtures/native-property.js";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -202,8 +203,7 @@ test("isolatedProcess forwards atomicsWaitAsyncBigInt through isolated.atomics.w
 
   let bigIntWaitCalls = 0;
   const nativeWaitAsync = Atomics.waitAsync;
-  Object.defineProperty(isolated.atomics, "waitAsync", {
-    configurable: true,
+  replaceNativeProperty(isolated.atomics, "waitAsync", {
     writable: true,
     value: (array: Int32Array | BigInt64Array, index: number, value: number | bigint) => {
       if (array instanceof BigInt64Array) {
