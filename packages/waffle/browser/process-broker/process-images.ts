@@ -59,7 +59,6 @@ import {
   isVfsIdentityRevoked as isRevoked,
 } from "../../vfs/runtime-bridge.js";
 
-import type { ResolvedExecutable } from "../../proc/registry.js";
 import {
   type ProcessContext,
   type ProcessExit,
@@ -103,6 +102,7 @@ import type {
 } from "./contracts.js";
 import { START_PROGRESS_INITIAL } from "../worker/memory.js";
 import { WorkerMessageType } from "../worker/message-types.js";
+import { ExecutionKind, type ResolvedExecutable } from "../../proc/registry.js";
 
 interface RuntimeChild {
   readonly generation: number;
@@ -821,8 +821,8 @@ export class ProcessImages {
     } catch (error) {
       if (
         !this.children.has(context.pid) &&
-        context.execution?.kind !== "host" &&
-        this.options.table.get(context.pid)?.image.execution?.kind !== "host" &&
+        context.execution?.kind !== ExecutionKind.HOST &&
+        this.options.table.get(context.pid)?.image.execution?.kind !== ExecutionKind.HOST &&
         typeof error === "object" &&
         error !== null
       )
@@ -1085,7 +1085,7 @@ export class ProcessImages {
     const group = child.group?.launch();
     if (group) Object.assign(request, { memoryGroup: group.request });
     this.host.watch();
-    threadPark.retain("guest");
+    threadPark.retainGuest();
     workerImage.publish(request, group, operations, {
       message: (data) => this.childMessage(child, options, data),
       error: (event) => this.childError(child, event),
@@ -1416,7 +1416,7 @@ export class ProcessImages {
     resolved: ResolvedExecutable,
   ): { rollback(): void } | undefined {
     if (!child.group) return;
-    if (resolved.kind !== "module" || resolved.execution?.kind !== "host")
+    if (resolved.kind !== "module" || resolved.execution?.kind !== ExecutionKind.HOST)
       throw new ProcessError(
         ProcessErrno.NOTSUP,
         "shared caller requires a bound host-only target",

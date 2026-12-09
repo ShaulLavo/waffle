@@ -5,11 +5,18 @@ import { bytes, type BufferCharge, type RuntimeReservations } from "../../memory
 import { wakeWorkerProcess, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { ParkKernelHold, ProcessFilesystem } from "./contracts.js";
 import { START_PROGRESS_INITIAL } from "../worker/memory.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 
 /** Fixed size (4 bytes = 1 Int32 wake counter) of one per-Worker thread park SAB (I13). */
 const THREAD_PARK_BYTES = 4;
 
-export type ThreadParkRecipient = "guest" | "owner" | "vfs" | "socket";
+export const ThreadParkRecipient = objectFreeze({
+  GUEST: "guest",
+  OWNER: "owner",
+  VFS: "vfs",
+  SOCKET: "socket",
+});
+export type ThreadParkRecipient = (typeof ThreadParkRecipient)[keyof typeof ThreadParkRecipient];
 
 /**
  * Tracks one per-Worker 4-byte park word SAB and its three-way I13 classification:
@@ -89,7 +96,7 @@ export class ThreadParkHold {
 
   /** Settle any managed recipient hold (`proven === false` records permanent unproven debt). */
   settle(recipient: ThreadParkRecipient, proven = true): void {
-    if (recipient === "guest") this.unbindSignalWake();
+    if (recipient === ThreadParkRecipient.GUEST) this.unbindSignalWake();
     this.holds.delete(recipient);
     if (!proven) {
       if (this.unprovenDebt || this.released) return;
@@ -103,19 +110,24 @@ export class ThreadParkHold {
     this.trySettle();
   }
 
+  /** Record the guest Worker hold before publishing `this.sab` to it. */
+  retainGuest(): void {
+    this.retain(ThreadParkRecipient.GUEST);
+  }
+
   /** Settle the guest Worker hold (`proven === false` records permanent unproven debt). */
   settleGuest(proven: boolean): void {
-    this.settle("guest", proven);
+    this.settle(ThreadParkRecipient.GUEST, proven);
   }
 
   /** Build a `ParkKernelHold` for `SharedFilesystem` that tracks VFS kernel mapping. */
   vfsHold(): ParkKernelHold {
-    this.retain("vfs");
+    this.retain(ThreadParkRecipient.VFS);
     let settled = false;
     const finish = (proven: boolean) => {
       if (settled) return;
       settled = true;
-      this.settle("vfs", proven);
+      this.settle(ThreadParkRecipient.VFS, proven);
     };
     return {
       sab: this.sab,
@@ -128,7 +140,7 @@ export class ThreadParkHold {
   /** Release any unposted guest hold when startup aborts before Worker construction/post. */
   abortUnposted(): void {
     this.unbindSignalWake();
-    this.holds.delete("guest");
+    this.holds.delete(ThreadParkRecipient.GUEST);
     this.trySettle();
   }
 
@@ -282,7 +294,7 @@ export function registerOwnerWithThreadPark<T>(
   }) => T | undefined,
   onError: () => void,
 ): T | undefined {
-  threadPark?.retain("owner");
+  threadPark?.retain(ThreadParkRecipient.OWNER);
   let accepted = false;
   try {
     const extra = threadPark
@@ -291,14 +303,14 @@ export function registerOwnerWithThreadPark<T>(
           onAccepted: () => {
             accepted = true;
           },
-          onSettled: (proven: boolean) => threadPark.settle("owner", proven),
+          onSettled: (proven: boolean) => threadPark.settle(ThreadParkRecipient.OWNER, proven),
         }
       : undefined;
     const owner = register(extra);
-    if (!owner && !accepted) threadPark?.settle("owner", true);
+    if (!owner && !accepted) threadPark?.settle(ThreadParkRecipient.OWNER, true);
     return owner;
   } catch (error) {
-    if (!accepted) threadPark?.settle("owner", true);
+    if (!accepted) threadPark?.settle(ThreadParkRecipient.OWNER, true);
     onError();
     throw error;
   }

@@ -5,6 +5,9 @@ import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
 import { PipeMode } from "../proc/pipe/control.js";
+import { GraphicsMessage } from "../browser/display/protocol.js";
+import { NetRequestType } from "../browser/net/protocol.js";
+import { GuestCommand } from "../thread/protocol.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
 import { RingBindKind } from "../proc/pipe/ring.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
@@ -105,6 +108,9 @@ const TABLES: Readonly<Record<string, object>> = {
   PipeMode,
   WatchDrainKind,
   RemoteValueKind,
+  NetRequestType,
+  GraphicsMessage,
+  GuestCommand,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {

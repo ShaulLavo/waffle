@@ -15,6 +15,7 @@ import { PipeMode } from "../pipe/control.js";
 import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js";
 import type { OpenOptions } from "../../vfs/types.js";
 import {
+  CommandPrograms,
   ProcessExitKind,
   type ProcessCompletionKind,
   ProcessErrno,
@@ -98,7 +99,7 @@ export interface OwnerRequestBody {
   /** Host-only: attach this host-held PTY master as the child session's controlling terminal. */
   readonly hostTerminalMaster?: number;
   /** Host-only: per-command program policy inherited by the child and its descendants. */
-  readonly hostPrograms?: "byte-backed" | "guest";
+  readonly hostPrograms?: CommandPrograms;
 }
 
 /** Wire frame version and request discriminator for an image's `OwnerRequestLane`. */
@@ -773,13 +774,13 @@ interface SpawnOptionalFields {
   readonly signalDefault: unknown;
   readonly searchPath: string | undefined;
   readonly hostTerminalMaster: number | undefined;
-  readonly hostPrograms: "byte-backed" | "guest" | undefined;
+  readonly hostPrograms: CommandPrograms | undefined;
   readonly flags: number;
 }
 
 function readHostOptionalFields(request: OwnerRequestBody): {
   readonly hostTerminalMaster: number | undefined;
-  readonly hostPrograms: "byte-backed" | "guest" | undefined;
+  readonly hostPrograms: CommandPrograms | undefined;
 } {
   const hostTerminalMaster = own(request, "hostTerminalMaster");
   const hostPrograms = own(request, "hostPrograms");
@@ -788,11 +789,15 @@ function readHostOptionalFields(request: OwnerRequestBody): {
     (!isInteger(hostTerminalMaster) || hostTerminalMaster <= 0 || hostTerminalMaster > 0xffffffff)
   )
     throw malformed();
-  if (hostPrograms !== undefined && hostPrograms !== "byte-backed" && hostPrograms !== "guest")
+  if (
+    hostPrograms !== undefined &&
+    hostPrograms !== CommandPrograms.BYTE_BACKED &&
+    hostPrograms !== CommandPrograms.GUEST
+  )
     throw malformed();
   return {
     hostTerminalMaster: hostTerminalMaster as number | undefined,
-    hostPrograms: hostPrograms as "byte-backed" | "guest" | undefined,
+    hostPrograms: hostPrograms as CommandPrograms | undefined,
   };
 }
 
@@ -900,7 +905,8 @@ function writeBindingsAndTail(
   if (optional.signalDefault !== undefined) writeStageRights(writer, optional.signalDefault);
   if (optional.searchPath !== undefined) writer.string(optional.searchPath);
   if (optional.hostTerminalMaster !== undefined) writer.u32(optional.hostTerminalMaster);
-  if (optional.hostPrograms !== undefined) writer.u8(optional.hostPrograms === "guest" ? 1 : 0);
+  if (optional.hostPrograms !== undefined)
+    writer.u8(optional.hostPrograms === CommandPrograms.GUEST ? 1 : 0);
 }
 
 function writeSpawnPayload(writer: Writer, request: OwnerRequestBody): void {
@@ -1352,7 +1358,9 @@ function readSpawnTail(
     if (hostTerminalMaster === 0) throw malformed();
   }
   const hostPrograms =
-    flags & FLAG_HOST_PROGRAMS ? readEnum(reader, "byte-backed", "guest") : undefined;
+    flags & FLAG_HOST_PROGRAMS
+      ? readEnum(reader, CommandPrograms.BYTE_BACKED, CommandPrograms.GUEST)
+      : undefined;
   return {
     ...(flags & FLAG_EXACT_DESCRIPTORS ? { exactDescriptors: true } : {}),
     ...(flags & FLAG_OBSERVE_START ? { observeStart: true } : {}),

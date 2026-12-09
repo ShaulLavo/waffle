@@ -26,8 +26,13 @@ import {
 import type { OwnerSpawnRequest } from "./spawn.js";
 import type { PipePublicationRegistryHandle } from "../pipes.js";
 import type { SignalView } from "../signals.js";
-import type { ExecRequest, ProcessCompletionKind, ProcessKind } from "../types.js";
 import { ProcOperation } from "./proc-operation.js";
+import {
+  CommandPrograms,
+  type ExecRequest,
+  type ProcessCompletionKind,
+  type ProcessKind,
+} from "../types.js";
 
 export interface WorkerDescriptorBinding {
   fd: number;
@@ -66,7 +71,7 @@ export interface WorkerProcessTransport {
   readonly exactDescriptors?: boolean;
   /** Resolved process-tree label, kept across exec and inherited by children. */
   readonly cgroup?: string;
-  readonly hostPrograms?: "byte-backed" | "guest";
+  readonly hostPrograms?: CommandPrograms;
   /** Host adapter context, such as an independently reserved filesystem identity. */
   data?: unknown;
 }
