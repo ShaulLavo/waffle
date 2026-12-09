@@ -6,7 +6,6 @@ import { readOutcome } from "../../proc/outcome.js";
 import { OWNER_MAX_REQUEST_ID } from "../../proc/owner/lane.js";
 import {
   ExecutableLeaseHolder,
-  type CommandPrograms,
   type ExecutableRegistry,
   type ResolvedExecutable,
 } from "../../proc/registry.js";
@@ -15,7 +14,7 @@ import {
   startFailure,
   startFailureErrno,
 } from "../../proc/start-failure.js";
-import { ProcessErrno, ProcessError, type ProcessExit } from "../../proc/types.js";
+import { CommandPrograms, ProcessErrno, ProcessError, type ProcessExit } from "../../proc/types.js";
 import {
   wakeWorkerProcess,
   workerProcessDirectoryId,

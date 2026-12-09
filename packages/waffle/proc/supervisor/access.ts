@@ -1,9 +1,9 @@
 import { ErrnoName } from "../../core/control/errno-name.ts";
 import { fsErrno as errno } from "../../vfs/runtime-bridge.js";
 import { isValidExecAccessInput } from "../exec.js";
-import type { CommandPrograms, ExecutableRegistry } from "../registry.js";
+import type { ExecutableRegistry } from "../registry.js";
 import type { ProcessImage, ProcessRecord, ProcessTable } from "../table.js";
-import { ProcessErrno, ProcessError } from "../types.js";
+import { CommandPrograms, ProcessErrno, ProcessError } from "../types.js";
 
 /** Both process adapters expose the same signed WASI result for admission errors. */
 export function executableAccessResult(error: unknown): number {

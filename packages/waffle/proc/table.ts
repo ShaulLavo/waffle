@@ -1,6 +1,6 @@
 import type { ProcessObservationSource } from "./observation.js";
 import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
-import type { CommandPrograms, ExecutableLeaseHandle, ResolvedExecutable } from "./registry.js";
+import type { ExecutableLeaseHandle, ResolvedExecutable } from "./registry.js";
 import type { ControlCells } from "./control.js";
 import { type OutcomeWord, OutcomeCell, outcomeWord, readOutcome } from "./outcome.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -8,6 +8,7 @@ import { objectFreeze } from "./intrinsics.ts";
 import { ProcessIdentityAllocator } from "./identity.js";
 
 import {
+  CommandPrograms,
   ProcessErrno,
   ProcessError,
   type ProcessExit,

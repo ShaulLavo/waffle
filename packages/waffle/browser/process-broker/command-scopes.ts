@@ -21,9 +21,8 @@ import { readOutcome } from "../../proc/outcome.js";
 import { PipePublicationRegistry, type PipeEndpointHandle } from "../../proc/pipes.js";
 import { TTY_TABLE_BYTES } from "../../proc/tty/table.js";
 import { WorkerPipeHost } from "../../proc/worker-pipes.js";
-import type { CommandPrograms } from "../../proc/registry.js";
 import type { ProcessSupervisor } from "../../proc/supervisor.js";
-import { ProcessErrno, ProcessError } from "../../proc/types.js";
+import { CommandPrograms, ProcessErrno, ProcessError } from "../../proc/types.js";
 import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
