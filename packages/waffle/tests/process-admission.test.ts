@@ -338,8 +338,8 @@ test("disposal from the launching observer launches nothing and does not wait on
   cleanups.push(() => launcher.resolve({ terminate() {} }));
   const child = await f.spawn();
   await until(() => disposal !== undefined);
-  await disposal;
   expect(f.launches).toBe(0);
+  await disposal;
   expect(f.errors).toEqual([]);
   await until(() => Number(child.released()) === 1);
 });

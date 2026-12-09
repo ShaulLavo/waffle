@@ -509,7 +509,8 @@ Observers must not reenter process control; thrown exceptions and rejected async
 
 `received` precedes the browser's sender guards, followed by `queued`, `reserved`, `bound`, and
 `starting` for an accepted transfer. A reservation or start request is **not** proof of launch:
-`launching` marks adapter entry and `launched` means that adapter returned its process handle.
+`launching` marks the launch attempt, which can still fail or be refused before the adapter runs,
+and `launched` means the adapter returned its process handle.
 `skipped` with `preselected-exit`, `preselected-signal` or `preselected-start-failed` identifies an outcome already selected
 when admission requests startup. A cancellation during module resolution may leave history at
 `starting`. These events describe admission, not process exit or teardown.
