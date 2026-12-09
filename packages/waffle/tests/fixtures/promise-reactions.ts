@@ -18,21 +18,33 @@ export function countThenReactions<T>(
 ): ThenReactions {
   let reactions = 0;
   const then = promise.then;
-  const restores = [
-    replaceNativeProperty(promise, "then", {
-      writable: true,
-      value: function (this: Promise<T>, ...args: unknown[]) {
-        reactions++;
-        return Reflect.apply(then, this, args);
-      },
-    }),
-  ];
-  if (options.foreignConstructor)
-    restores.push(replaceNativeProperty(promise, "constructor", { writable: true, value: Object }));
+  const restoreThen = replaceNativeProperty(promise, "then", {
+    writable: true,
+    value: function (this: Promise<T>, ...args: unknown[]) {
+      reactions++;
+      return Reflect.apply(then, this, args);
+    },
+  });
+  let restoreConstructor = () => {};
+  try {
+    if (options.foreignConstructor)
+      restoreConstructor = replaceNativeProperty(promise, "constructor", {
+        writable: true,
+        value: Object,
+      });
+  } catch (error) {
+    // Install fully or not at all: a caller that never received `restore` cannot undo `then`.
+    restoreThen();
+    throw error;
+  }
   return {
     reactions: () => reactions,
     restore: () => {
-      for (const restore of restores) restore();
+      try {
+        restoreConstructor();
+      } finally {
+        restoreThen();
+      }
     },
   };
 }

@@ -218,8 +218,20 @@ export function observeContinuityLocks(
   bestEffort(() => {
     const nativeRequest = manager.request;
     const nativeQuery = manager.query;
-    manager.request = new Proxy(nativeRequest, { apply: request });
-    manager.query = new Proxy(nativeQuery, { apply: query });
+    // Own data properties shadow the manager's methods even when the inherited members are
+    // read-only, which assignment cannot do. The native LockManager defines both on its prototype.
+    Object.defineProperties(manager, {
+      request: {
+        configurable: true,
+        writable: true,
+        value: new Proxy(nativeRequest, { apply: request }),
+      },
+      query: {
+        configurable: true,
+        writable: true,
+        value: new Proxy(nativeQuery, { apply: query }),
+      },
+    });
   });
   return {
     snapshot(): ContinuityLockDiagnostic {
