@@ -341,7 +341,9 @@ export async function runExecIntegration(options: {
     if (control) {
       assert(
         failed?.result.kind === "start-failed" && failed.result.error === "ENOMEM",
-        "spawn-and-wait control did not receive ENOMEM",
+        `spawn-and-wait control did not receive ENOMEM: ${
+          failed ? JSON.stringify(failed.result) : "no start-failed event"
+        }; caller ${JSON.stringify(result)}; exits ${JSON.stringify(exits)}; workers ${workers.length}; events ${JSON.stringify(events)}; errors ${errors.map(String).join("; ")}`,
       );
       assert(workers.length === 1, "refused spawn constructed a target Worker");
     } else {
