@@ -15,7 +15,8 @@ UDP leaves through a page-injected `datagram` function, beside the TCP connector
 That server today speaks TCP only, and its grants name `{ host, port }` with no transport.
 
 The guest is untrusted. The page owns egress policy and tokens; the relay operator owns the
-destination allowlist. A guest must not reach a UDP destination or DNS name that operator and token
+destination allowlist. Tokens and the injected `connect`, `datagram` and `resolve` functions never
+enter guest state, as ADR 006 already requires for the connector. A guest must not reach a UDP destination or DNS name that operator and token
 do not both grant, including private, loopback, link-local and metadata addresses on the relay's side.
 It must not turn the relay into an inbound UDP port or a reflector, or use DNS to rebind a name onto a
 private address.
@@ -41,19 +42,32 @@ does not defend against a malicious operator or DNS spoofing between relay and u
   request carries a bearer token and one `application/dns-message` of at most 4 KiB with one question of
   class IN.
   - Scope is decided per name, operator DNS scope ∩ token DNS scope. Operator DNS scope is the
-    hostnames of its TCP and UDP entries, or any public name with `dns.public: true`. Token DNS scope is
-    the hostnames of its `dst` and `udp` claims, or the operator scope when the token has neither. A
-    name out of scope gets `NXDOMAIN` with EDE 18 (Prohibited) and no upstream query.
-  - The relay rebuilds every reply: header, question, and an Answer section holding only the QNAME and
-    its CNAME chain, with types A, AAAA, CNAME, TXT, MX, SRV, PTR and CAA. Other types and the
-    Authority and Additional sections are dropped; OPT is regenerated.
-  - Any non-global A or AAAA answer turns the reply into `NXDOMAIN` with EDE 15 (Blocked). Override
-    names answer with their configured view.
+    hostnames of its TCP and UDP entries, or any public name with `dns.public: true`. Token DNS scope
+    applies the absent-vs-empty rule per transport first, then takes the hostnames of the resulting
+    grants:
+    - With both claims absent, it is the operator DNS scope.
+    - With `udp` present and `dst` absent, it is the operator's TCP hostnames plus the `udp` claim's
+      hostnames, because an absent `dst` means operator TCP scope.
+    - A present claim contributes its own hostnames; `dst: []` or `udp: []` contributes none. An
+      issued UDP-only token carries `dst: []`, so it can resolve only its `udp` hostnames.
+  - A name out of scope gets `NXDOMAIN` with EDE 18 (Prohibited) and no upstream query.
+  - The relay rebuilds every reply: header, question, and an Answer section holding only records for
+    the canonical QNAME and its validated CNAME chain, with types A, AAAA, CNAME, TXT, MX, SRV, PTR and
+    CAA. Other types and the Authority and Additional sections are dropped; OPT is regenerated.
+  - For a name without an operator override, any non-global A or AAAA answer turns the reply into
+    `NXDOMAIN` with EDE 15 (Blocked). An override name answers with its configured DNS view and passes
+    the same scope check as any other name.
   - DNS requests use the admission owner's per-subject rate and concurrency limits.
-- **Numeric opens are pinned.** A guest that connects to an address learned from DNS sends that
-  address as `host`, the only target field, plus up to two candidate names from the kernel's
-  per-process hint set. More than two names is a protocol error. One admission path serves TCP opens
-  and UDP sends under one deadline and a per-open budget of four lookups:
+- **Every numeric target is a pin.** After canonical normalization, a numeric `host` is the pin,
+  whether or not names come with it; the relay cannot tell a bare literal from an address learned
+  through DNS. The kernel sends up to two candidate names from the hint set of the captured egress
+  record. Names only authorize the pin; they are never targets. More than two names is a protocol
+  error.
+- **Hint set.** Each egress record keeps an LRU map of at most 4,096 addresses, each with at most two
+  names. The kernel DNS forwarder fills it from A and AAAA records on a validated CNAME chain. Each
+  name expires at the minimum TTL along its CNAME path, and a later use never renews it.
+- **Pinned admission.** One path serves TCP opens and UDP sends under one deadline and a per-open
+  budget of four lookups:
   1. The candidates are the literal, then each name. Each must pass the operator ∩ token grant for the
      transport and exact port. Operator policy alone never admits a literal.
   2. Override entries are excluded from pinned admission.
@@ -62,11 +76,12 @@ does not defend against a malicious operator or DNS spoofing between relay and u
   4. The relay admits when the pin equals the literal or appears in a name's classified answers, and
      dials exactly the pin with no further resolution. Otherwise it tries the next candidate and ends
      with `EACCES`. A failed pinned open never retries unpinned.
-- **Named opens stay as they are.** An open by name shares the grant checks and deadline, then keeps
-  today's resolver selection and operator override. Pin membership and override exclusion apply only
-  to the pinned path.
+- **Named TCP opens stay as they are.** A TCP open by name shares the grant checks and deadline, then
+  keeps today's resolver selection and operator override. Pin membership and override exclusion
+  apply only to the pinned path. UDP has no named open.
 - **`GET /v1/udp` over WebSocket.** Each guest UDP socket gets one WebSocket. The open is
-  `{ v: 1, token, family }` and the reply `{ v: 1, ok: true }`. Binary frames follow, big-endian:
+  `{ v: 1, token, family }` and the reply `{ v: 1, ok: true }`. Binary frames follow. Every
+  multi-byte integer is big-endian, as in TCP protocol v1, and every frame carries a numeric address:
   - Outbound: `type u8 = 0`, `port u16`, `family u8`, a 4- or 16-byte address, `nameCount u8` (at
     most 2), then per name a `len u8` and at most 253 bytes, then the payload. The header is at most
     529 bytes.
@@ -75,7 +90,7 @@ does not defend against a malicious operator or DNS spoofing between relay and u
   - The message cap is the largest UDP payload plus the largest outbound header, 65,527 + 529 = 66,056
     bytes. The server, the browser client and `createNodeWebSocket` all apply it on this route; the TCP
     route keeps its 65,537-byte cap.
-- **Peer leases.** Each new destination runs pinned or named admission with transport `udp`, and every
+- **Peer leases.** Each new destination runs pinned admission with transport `udp`, and every
   attempt, admitted or denied, counts against the subject's `attemptsPerMinute`. Only a successful
   send installs a lease on the exact address and port, and inbound datagrams are accepted only from a
   live lease. A lease lives for the shortest of token `exp`, the admitting answer's TTL (five minutes
@@ -83,8 +98,12 @@ does not defend against a malicious operator or DNS spoofing between relay and u
   mid-admission, is never used; the next send admits again with fresh resolution. At 64 live leases a
   new destination is dropped and counted.
 - **Limits reuse the admission owner.** Associations per subject, datagrams and bytes per second per
-  subject, and pre-authentication leases use the existing admission controls. Overflow drops
-  datagrams, as UDP does.
+  subject, and pre-authentication leases use the existing admission controls. Every queue is bounded
+  by bytes and by records, and an empty datagram counts as a record. Overflow drops whole datagrams,
+  as UDP does.
+- **Teardown follows existing fences.** A relay association and the kernel's pending DNS exchanges end
+  with the socket that owns them: on its last descriptor close, on process exit and on runtime
+  disposal, under the same fences as TCP streams.
 
 ## Consequences
 
