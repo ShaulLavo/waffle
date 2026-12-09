@@ -3,7 +3,9 @@ import { controlLoad, controlStore } from "../proc/control.js";
 import {
   collectDirectoryProcess,
   confirmDirectoryProcess,
+  directoryState,
   findDirectoryProcess,
+  reserveDirectoryProcess,
 } from "../proc/directory.js";
 import {
   claimOutcome,
@@ -55,8 +57,11 @@ import {
 } from "../proc/signals.js";
 import { allocateTtyTable, TTY_JOB_CONTROL_RETRY, TtyIoctl } from "../proc/tty/table.js";
 import { decodeTtyEndpointReply } from "../proc/tty/endpoint.js";
+import { ExecutableRegistry } from "../proc/registry.js";
+import { ProcessSupervisor } from "../proc/supervisor.js";
 import {
   checkedWaitFlags,
+  ProcessErrno,
   ProcessError,
   Signal,
   WaitFlag,
@@ -897,4 +902,115 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
     const res = await runtime.run("/bin/parent", [], { deadlineMs: 30_000 });
     expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 });
   }, 30_000);
+
+  test("late defaultSignal/observeSignal/kill after shared row collection during async quiescent confirmation do not throw", async () => {
+    const rootTransport = createWorkerProcessTransport({ capacity: 8, pid: 1, job: 1 });
+    const rootState = directoryState(rootTransport);
+    const registry = new ExecutableRegistry();
+
+    const supervisor = new ProcessSupervisor({
+      registry,
+      stopImage: async () => {},
+      launch: () => ({ terminate() {} }),
+    });
+    const rootPid = supervisor.createRoot({
+      pid: rootTransport.pid,
+      job: rootState.job,
+      observation: rootTransport,
+      interrupt: rootState.signals.interrupt,
+      requestedSignal: rootState.signals.requestedSignal,
+      signalState: rootState.signals.signalState,
+      jobStop: rootState.signals.jobStop,
+      jobStopAck: rootState.signals.jobStopAck,
+      outcome: rootState.signals.outcome,
+    });
+
+    const reserveChild = (pid: number) => {
+      const handle = reserveDirectoryProcess(
+        rootTransport,
+        pid,
+        rootPid,
+        rootState.job,
+        rootPid,
+        undefined,
+        false,
+        "independent",
+      );
+      const state = directoryState(handle);
+      const reserved = supervisor.reserveSpawn(
+        rootPid,
+        { executable: "/bin/child", argv: ["/bin/child"], env: {}, cwd: "/", job: -1, fds: [] },
+        {
+          pid,
+          job: state.job,
+          observation: handle,
+          interrupt: state.signals.interrupt,
+          requestedSignal: state.signals.requestedSignal,
+          signalState: state.signals.signalState,
+          jobStop: state.signals.jobStop,
+          jobStopAck: state.signals.jobStopAck,
+          outcome: state.signals.outcome,
+        },
+      );
+      return { pid: reserved, handle };
+    };
+
+    const collectedChild = reserveChild(2);
+    const uncollectedChild = reserveChild(3);
+    const releaseCollected = Promise.withResolvers<void>();
+    const releaseUncollected = Promise.withResolvers<void>();
+    const collectedReady = Promise.withResolvers<void>();
+    const uncollectedReady = Promise.withResolvers<void>();
+
+    supervisor.onProcessQuiescent((event) => {
+      if (event.pid === collectedChild.pid) {
+        confirmDirectoryProcess(collectedChild.handle);
+        collectDirectoryProcess(collectedChild.handle);
+        collectedReady.resolve();
+        return releaseCollected.promise;
+      }
+      if (event.pid === uncollectedChild.pid) {
+        uncollectedReady.resolve();
+        return releaseUncollected.promise;
+      }
+      return undefined;
+    });
+
+    supervisor.kill(collectedChild.pid, Signal.SIGKILL);
+    supervisor.kill(uncollectedChild.pid, Signal.SIGKILL);
+    await Promise.all([collectedReady.promise, uncollectedReady.promise]);
+
+    expect(supervisor.get(collectedChild.pid)?.revoked).toBe(true);
+    expect(supervisor.get(collectedChild.pid)?.result).toBeNull();
+    expect(supervisor.get(uncollectedChild.pid)?.revoked).toBe(true);
+    expect(supervisor.get(uncollectedChild.pid)?.result).toBeNull();
+
+    // Late worker default-signal exit and observeSignal during async confirmation must not throw on a collected row.
+    expect(() => supervisor.defaultSignal(collectedChild.pid, Signal.SIGKILL)).not.toThrow();
+    expect(() => supervisor.observeSignal(collectedChild.pid, Signal.SIGKILL)).not.toThrow();
+
+    // kill() on a revoked+collected row reports ESRCH; on a revoked+uncollected row succeeds without touching outcome.
+    let collectedKillErr: unknown;
+    try {
+      supervisor.kill(collectedChild.pid, Signal.SIGTERM);
+    } catch (error) {
+      collectedKillErr = error;
+    }
+    expect(collectedKillErr).toBeInstanceOf(ProcessError);
+    expect((collectedKillErr as ProcessError).errno).toBe(ProcessErrno.SRCH);
+    expect(() => supervisor.kill(uncollectedChild.pid, Signal.SIGTERM)).not.toThrow();
+
+    releaseCollected.resolve();
+    releaseUncollected.resolve();
+    expect(await supervisor.waitForExit(rootPid, collectedChild.pid)).toEqual({
+      kind: "signaled",
+      code: Signal.SIGKILL,
+      status: 137,
+    });
+    expect(await supervisor.waitForExit(rootPid, uncollectedChild.pid)).toEqual({
+      kind: "signaled",
+      code: Signal.SIGKILL,
+      status: 137,
+    });
+  });
 });
