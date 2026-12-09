@@ -39,6 +39,7 @@ import {
   runInterruptibleImport,
 } from "./control/signal-restart.js";
 import { descriptorFlagError, FDFLAG_APPEND, FDFLAG_NONBLOCK } from "./fd-flags.js";
+import { Riflags, Roflags } from "./sock-flags.js";
 import { ExecutionUnwind } from "./unwind.js";
 import { releaseOriginOfd } from "./open-file.js";
 // WASI preview1 adapter over filesystem handles and shared open descriptions.
@@ -697,6 +698,7 @@ export class Wasi {
     out: number,
     op: (chunks: readonly Uint8Array[]) => number,
     flagsOut?: number,
+    roflags: () => number = () => Roflags.NONE,
   ): number {
     return runInterruptibleImport(
       this.opts.signalDispatcher,
@@ -705,7 +707,7 @@ export class Wasi {
         if (typeof chunks === "number") return chunks;
         const result = op(chunks);
         if (result < 0) return -result;
-        if (flagsOut !== undefined) this.view().setUint16(flagsOut >>> 0, 0, true);
+        if (flagsOut !== undefined) this.view().setUint16(flagsOut >>> 0, roflags(), true);
         return wasiWriteResult(this.state, result, out >>> 0);
       },
       () => EINTR,
@@ -1421,14 +1423,15 @@ export class Wasi {
         ro: number,
       ) =>
         this.socketCall(fd, RIGHT_FD_READ, (socket) => {
-          if (flags & ~2) return ENOTSUP;
-          return this.runSocketIo(
-            data,
-            count,
-            out,
-            (chunks) => socket.recv!(chunks, (flags & 2) !== 0),
-            ro,
-          );
+          if (flags & ~(Riflags.RECV_PEEK | Riflags.RECV_WAITALL)) return ENOTSUP;
+          let roflags: number = Roflags.NONE;
+          const receive = (chunks: readonly Uint8Array[]): number => {
+            const received = socket.recv!(chunks, flags);
+            if (typeof received === "number") return received;
+            if (received.truncated) roflags = Roflags.RECV_DATA_TRUNCATED;
+            return received.count;
+          };
+          return this.runSocketIo(data, count, out, receive, ro, () => roflags);
         }),
       sock_send: (fd: number, siData: number, siLen: number, _flags: number, retPtr: number) => {
         if (fd !== this.opts.hostCallFd)

@@ -42,6 +42,14 @@ export const NET_WORD_POLL_NOTIFY = 24;
 export const NET_WORD_CLOSED = 25;
 /** `NET_WORD_CLOSED` value while the lane is live. */
 export const NET_CLOSED_LIVE = 0;
+/**
+ * Byte length of the wire socket address in the reserved address region: the destination of a
+ * `SENDTO` request, the source of a `RECVFROM` reply. 0 means no address.
+ */
+export const NET_WORD_ADDR_LEN = 32;
+/** Byte offset and size of the reserved address region, inside the lane header. */
+export const NET_ADDR_BYTE_OFFSET = 33 * 4;
+export const NET_ADDR_BYTES = 128;
 
 export const NET_STATE_IDLE = 0;
 export const NET_STATE_PENDING = 1;
@@ -73,22 +81,30 @@ export const NetOp = {
   SHUTDOWN: 13,
   PEEK_NEXT: 14,
   POLL_READINESS: 15,
+  /** One datagram (or stream frame) to the address in the reserved address region. */
+  SENDTO: 16,
+  /** RECV that also returns the source address in the reserved address region. */
+  RECVFROM: 17,
 } as const;
 
 export type NetOpCode = (typeof NetOp)[keyof typeof NetOp];
 
+/** One-byte wire address of `AF_UNSPEC`: `connect` with it dissolves a datagram association. */
+export const NET_DOMAIN_UNSPEC = 0;
 export const NET_DOMAIN_INET4 = 1;
 export const NET_DOMAIN_INET6 = 2;
 export const NET_DOMAIN_UNIX = 3;
 
 export const NET_TYPE_MASK = 0xff;
 export const NET_TYPE_STREAM = 1;
+export const NET_TYPE_DGRAM = 2;
 export const NET_SOCK_CLOEXEC = 0x2000;
 export const NET_SOCK_NONBLOCK = 0x4000;
 export const NET_SOCK_FLAGS_MASK = NET_SOCK_CLOEXEC | NET_SOCK_NONBLOCK;
 
 export const NET_PROTO_DEFAULT = 0;
 export const NET_PROTO_TCP = 6;
+export const NET_PROTO_UDP = 17;
 
 export const NET_SHUT_RD = 1;
 export const NET_SHUT_WR = 2;
@@ -98,8 +114,12 @@ export const NET_MSG_PEEK = 1;
 export const NET_MSG_WAITALL = 2;
 export const NET_MSG_DONTWAIT = 0x40;
 export const NET_MSG_NOSIGNAL = 0x4000;
+/** Input: report a datagram's full length. Output: the datagram did not fit. C `MSG_TRUNC`. */
+export const NET_MSG_TRUNC = 0x20;
 export const NET_MSG_KNOWN_MASK =
   NET_MSG_PEEK | NET_MSG_WAITALL | NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL;
+/** Datagram receives also accept `MSG_TRUNC`; stream sockets do not. */
+export const NET_MSG_DATAGRAM_MASK = NET_MSG_KNOWN_MASK | NET_MSG_TRUNC;
 
 export const NET_SOL_SOCKET = 1;
 export const NET_SOL_TCP = 6;
@@ -108,6 +128,7 @@ export const NET_SOL_IPV6 = 41;
 export const NET_SO_REUSEADDR = 2;
 export const NET_SO_TYPE = 3;
 export const NET_SO_ERROR = 4;
+export const NET_SO_BROADCAST = 6;
 export const NET_SO_SNDBUF = 7;
 export const NET_SO_RCVBUF = 8;
 export const NET_SO_KEEPALIVE = 9;

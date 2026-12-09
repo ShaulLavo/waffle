@@ -1,7 +1,7 @@
 const enc = new TextEncoder();
-const I32 = 0x7f;
+export const I32 = 0x7f;
 
-function uleb(value: number): number[] {
+export function uleb(value: number): number[] {
   const out: number[] = [];
   do {
     const byte = value & 0x7f;
@@ -22,7 +22,7 @@ function sleb(value: number): number[] {
   }
 }
 
-function wasmName(text: string): number[] {
+export function wasmName(text: string): number[] {
   const raw = Array.from(enc.encode(text));
   return uleb(raw.length).concat(raw);
 }
@@ -35,9 +35,9 @@ function wasmSection(id: number, payload: readonly number[]): number[] {
   return [id].concat(uleb(payload.length), payload);
 }
 
-const i32Const = (n: number) => [0x41].concat(sleb(n));
+export const i32Const = (n: number) => [0x41].concat(sleb(n));
 
-function assembleWasmModule(spec: {
+export function assembleWasmModule(spec: {
   readonly types: readonly (readonly number[])[];
   readonly imports: readonly (readonly number[])[];
   readonly startTypeIndex: number;

@@ -1,0 +1,110 @@
+// Datagram halves of the SEND/SENDTO and RECV/RECVFROM lane ops: one whole datagram per call,
+// with the peer address in the lane header's reserved address region.
+import { EAGAIN, EINVAL, EMSGSIZE } from "../../core/control/errno.js";
+import type { KernelSocketEndpoint } from "./endpoints.js";
+import type { DatagramSocket } from "./datagram.js";
+import { EndpointWake } from "./net-constants.js";
+import {
+  NET_ADDR_BYTES,
+  NET_ADDR_BYTE_OFFSET,
+  NET_LANE_PAYLOAD_BYTES,
+  NET_MSG_PEEK,
+  NET_MSG_TRUNC,
+  NET_RECV_STOP,
+  NET_SEND_FLAG_NONBLOCK,
+  NET_WORD_ADDR_LEN,
+  decodeWireSockAddr,
+  encodeWireSockAddr,
+} from "./socket-lane-layout.js";
+import { doneReply, type ReplySpec } from "./socket-router-helpers.js";
+
+/** A lane reply that may also carry a wire socket address in the reserved address region. */
+export interface LaneReply extends ReplySpec {
+  readonly address?: Uint8Array;
+}
+
+function addressRegion(words: Int32Array): Uint8Array {
+  return new Uint8Array(words.buffer, words.byteOffset + NET_ADDR_BYTE_OFFSET, NET_ADDR_BYTES);
+}
+
+/** The request's wire address bytes, or undefined when it carries none. */
+export function readRequestAddress(words: Int32Array): Uint8Array | undefined {
+  const length = Atomics.load(words, NET_WORD_ADDR_LEN);
+  if (length <= 0) return undefined;
+  return addressRegion(words).slice(0, Math.min(length, NET_ADDR_BYTES));
+}
+
+/** `NET_WORD_ADDR_LEN` of a reply that carries no address. */
+const NO_ADDRESS_LEN = 0;
+
+/** Publish the reply's address, or none, before the reply words that release it. */
+export function writeReplyAddress(words: Int32Array, reply: LaneReply): void {
+  const address = reply.address;
+  if (address) addressRegion(words).set(address.subarray(0, NET_ADDR_BYTES));
+  const length = address ? Math.min(address.byteLength, NET_ADDR_BYTES) : NO_ADDRESS_LEN;
+  Atomics.store(words, NET_WORD_ADDR_LEN, length);
+}
+
+/**
+ * One datagram: `total` is the caller's whole length, so a datagram too large for one lane frame
+ * fails with `EMSGSIZE` before anything is sent.
+ */
+export function sendDatagram(
+  ep: KernelSocketEndpoint,
+  datagram: DatagramSocket,
+  payload: Uint8Array,
+  total: number,
+  to: Uint8Array | undefined,
+  nonBlock: boolean,
+): ReplySpec {
+  if (total !== payload.byteLength) return doneReply(EMSGSIZE);
+  const pending = ep.takeSoError();
+  if (pending !== 0) return doneReply(pending);
+  const target = to ? decodeWireSockAddr(to) : undefined;
+  if (to && !target) return doneReply(EINVAL);
+  const errno = datagram.send(payload, target);
+  if (errno !== 0) return doneReply(errno);
+  return doneReply(0, payload.byteLength, nonBlock ? NET_SEND_FLAG_NONBLOCK : 0);
+}
+
+/** How a parked datagram receive checks for interruption and waits for its endpoint. */
+export interface DatagramWait {
+  readonly nonBlock: boolean;
+  readonly timedOut: () => boolean;
+  /** A terminal reply when the op must stop (closed, detached, cancelled). */
+  readonly interrupted: () => ReplySpec | undefined;
+  readonly wait: () => Promise<typeof EndpointWake.Changed | ReplySpec>;
+}
+
+/**
+ * Receive one whole datagram. Reply words: copied bytes, `NET_RECV_STOP`, the datagram's full
+ * length and `NET_MSG_TRUNC` when it did not fit; the source address rides in the address region.
+ * A pending error comes before queued records, as on Linux.
+ */
+export async function receiveDatagram(
+  ep: KernelSocketEndpoint,
+  datagram: DatagramSocket,
+  requested: number,
+  flags: number,
+  control: DatagramWait,
+): Promise<LaneReply> {
+  const cap = Math.min(requested, NET_LANE_PAYLOAD_BYTES);
+  const peek = (flags & NET_MSG_PEEK) !== 0;
+  for (;;) {
+    const stop = control.interrupted();
+    if (stop) return stop;
+    if (control.timedOut()) return doneReply(EAGAIN);
+    const pending = ep.takeSoError();
+    if (pending !== 0) return doneReply(pending);
+    const record = datagram.receive(cap, peek);
+    if (record) {
+      const truncated = record.bytes.byteLength < record.length ? NET_MSG_TRUNC : 0;
+      const reply = doneReply(0, record.bytes.byteLength, NET_RECV_STOP, record.length, truncated);
+      return { ...reply, payload: record.bytes, address: encodeWireSockAddr(record.source) };
+    }
+    if (ep.shutRd) return doneReply(0, 0, NET_RECV_STOP);
+    if (control.nonBlock) return doneReply(EAGAIN);
+    const woke = await control.wait();
+    if (woke !== EndpointWake.Changed) return woke;
+  }
+}

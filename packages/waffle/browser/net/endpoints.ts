@@ -22,12 +22,14 @@ import {
   ETIMEDOUT,
 } from "../../core/control/errno.js";
 import { isIpv4MappedAddress, tcpAddress } from "./address.js";
+import { DATAGRAM_BUFFER, DatagramSocket } from "./datagram.js";
 import {
   NET_IPV6_V6ONLY,
   NET_SOL_IPV6,
   NET_SOL_SOCKET,
   NET_SOL_TCP,
   NET_SO_ACCEPTCONN,
+  NET_SO_BROADCAST,
   NET_SO_DOMAIN,
   NET_SO_ERROR,
   NET_SO_KEEPALIVE,
@@ -85,12 +87,14 @@ export type NetDomainValue = (typeof NetDomain)[keyof typeof NetDomain];
 /** Wire socket type values for `runtime_net`. */
 export const NetType = {
   STREAM: 1,
+  DGRAM: 2,
 } as const;
 
 /** Wire protocol values for `runtime_net`. */
 export const NetProtocol = {
   DEFAULT: 0,
   TCP: 6,
+  UDP: 17,
 } as const;
 
 /** Wire shutdown modes for `runtime_net.shutdown`. */
@@ -325,6 +329,12 @@ function normalizeBindHost(
   return parsed;
 }
 
+/** The one protocol each supported domain and type carries. */
+function socketProtocol(domain: number, type: number): number {
+  if (domain === NetDomain.UNIX) return NetProtocol.DEFAULT;
+  return type === NetType.DGRAM ? NetProtocol.UDP : NetProtocol.TCP;
+}
+
 /**
  * Runtime-wide Page-owned POSIX socket endpoint.
  * Lives independently of individual Worker processes so inherited sockets outlive their creator
@@ -335,6 +345,8 @@ export class KernelSocketEndpoint {
   readonly domain: NetDomainValue;
   readonly type: number;
   readonly protocol: number;
+  /** UDP state of a DGRAM socket; undefined for stream sockets. */
+  readonly datagram: DatagramSocket | undefined;
 
   state: KernelSocketState = SocketState.Unbound;
   localAddr: KernelSocketAddr | undefined;
@@ -384,6 +396,21 @@ export class KernelSocketEndpoint {
     this.domain = domain;
     this.type = type;
     this.protocol = protocol;
+    if (type !== NetType.DGRAM) return;
+    this.datagram = new DatagramSocket(this, table.namespace);
+    this.sndBuf = DATAGRAM_BUFFER;
+    this.rcvBuf = DATAGRAM_BUFFER;
+  }
+
+  /** Record the state and the addresses `getsockname` and `getpeername` report. */
+  publishAddresses(
+    state: KernelSocketState,
+    local: KernelSocketAddr | undefined,
+    peer: KernelSocketAddr | undefined,
+  ): void {
+    this.state = state;
+    this.localAddr = local;
+    this.peerAddr = peer;
   }
 
   get queuedBytes(): number {
@@ -423,6 +450,7 @@ export class KernelSocketEndpoint {
     const clamped = clampSockBuf(size);
     if (which === "snd") this.sndBuf = clamped;
     else this.rcvBuf = clamped;
+    if (which === "rcv") this.datagram?.limit(clamped);
   }
 
   setV6Only(enabled: boolean): number {
@@ -435,7 +463,7 @@ export class KernelSocketEndpoint {
   /** Read a POSIX socket option payload for `runtime_net.getsockopt` (`undefined` = `ENOPROTOOPT`). */
   getOption(level: number, optname: number): Uint8Array | undefined {
     if (level === NET_SOL_SOCKET) return this.getSolSocketOption(optname);
-    if (level === NET_SOL_TCP && optname === NET_TCP_NODELAY && this.domain !== NetDomain.UNIX) {
+    if (level === NET_SOL_TCP && optname === NET_TCP_NODELAY && this.isTcp()) {
       return encodeOptionInt32(this.tcpNoDelay ? 1 : 0);
     }
     if (level === NET_SOL_IPV6 && optname === NET_IPV6_V6ONLY && this.domain === NetDomain.INET6) {
@@ -448,7 +476,7 @@ export class KernelSocketEndpoint {
   setOption(level: number, optname: number, payload: Uint8Array): number {
     if (level === NET_SOL_SOCKET) return this.setSolSocketOption(optname, payload);
     if (level === NET_SOL_TCP && optname === NET_TCP_NODELAY) {
-      if (this.domain === NetDomain.UNIX) return ENOPROTOOPT;
+      if (!this.isTcp()) return ENOPROTOOPT;
       if (payload.byteLength !== 4) return EINVAL;
       this.tcpNoDelay = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
       return 0;
@@ -462,8 +490,14 @@ export class KernelSocketEndpoint {
     return ENOPROTOOPT;
   }
 
+  private isTcp(): boolean {
+    return this.domain !== NetDomain.UNIX && this.type === NetType.STREAM;
+  }
+
   private getSolSocketOption(optname: number): Uint8Array | undefined {
     switch (optname) {
+      case NET_SO_BROADCAST:
+        return this.datagram ? encodeOptionInt32(0) : undefined;
       case NET_SO_TYPE:
         return encodeOptionInt32(this.type);
       case NET_SO_DOMAIN:
@@ -495,6 +529,8 @@ export class KernelSocketEndpoint {
 
   private setSolSocketOption(optname: number, payload: Uint8Array): number {
     switch (optname) {
+      case NET_SO_BROADCAST:
+        return this.setBroadcast(payload);
       case NET_SO_TYPE:
       case NET_SO_DOMAIN:
       case NET_SO_PROTOCOL:
@@ -541,6 +577,14 @@ export class KernelSocketEndpoint {
     }
   }
 
+  /** Loopback has no broadcast domain: turning `SO_BROADCAST` on is refused. */
+  private setBroadcast(payload: Uint8Array): number {
+    if (!this.datagram) return ENOPROTOOPT;
+    if (payload.byteLength !== 4) return EINVAL;
+    const enabled = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
+    return enabled ? ENOTSUP : 0;
+  }
+
   /** Subscribe to any readiness or lifecycle transition on this endpoint. */
   onStateChange(listener: () => void): () => void {
     this.observers.add(listener);
@@ -559,6 +603,7 @@ export class KernelSocketEndpoint {
     if (this.fdsClosed || this.state === SocketState.Closed) {
       return { readable: true, writable: true, hangup: true, error: this.soError !== 0 };
     }
+    if (this.datagram) return this.datagram.readiness();
     if (this.state === SocketState.Listening) {
       const hasUnclaimed = this.pendingAccepts.some((entry) => entry.claimedBy === undefined);
       return { readable: hasUnclaimed, writable: false, hangup: false, error: this.soError !== 0 };
@@ -935,6 +980,7 @@ export class KernelSocketEndpoint {
     const transport = this.transport;
     this.transport = undefined;
     transport?.socket.close();
+    this.datagram?.close();
     this.notifyChange();
   }
 
@@ -1011,13 +1057,12 @@ export class KernelSocketTable {
     if (domain !== NetDomain.INET4 && domain !== NetDomain.INET6 && domain !== NetDomain.UNIX) {
       return { error: EAFNOSUPPORT };
     }
-    if (type !== NetType.STREAM) return { error: ENOTSUP };
-    const validProto =
-      domain === NetDomain.UNIX
-        ? protocol === NetProtocol.DEFAULT
-        : protocol === NetProtocol.DEFAULT || protocol === NetProtocol.TCP;
-    if (!validProto) return { error: EPROTONOSUPPORT };
-    const effectiveProtocol = domain === NetDomain.UNIX ? NetProtocol.DEFAULT : NetProtocol.TCP;
+    if (type !== NetType.STREAM && type !== NetType.DGRAM) return { error: ENOTSUP };
+    if (type === NetType.DGRAM && domain === NetDomain.UNIX) return { error: ENOTSUP };
+    const effectiveProtocol = socketProtocol(domain, type);
+    if (protocol !== NetProtocol.DEFAULT && protocol !== effectiveProtocol) {
+      return { error: EPROTONOSUPPORT };
+    }
     const ep = new KernelSocketEndpoint(
       this,
       this.nextEndpointId++,
@@ -1148,6 +1193,7 @@ export class KernelSocketTable {
   /** Transition a bound socket to listening (`generation` committed on TCP; `accepting = true` on Unix). */
   listen(endpoint: KernelSocketEndpoint, backlog: number): number {
     if (this.disposed || endpoint.fdsClosed) return EBADF;
+    if (endpoint.datagram) return ENOTSUP;
     if (endpoint.state === SocketState.Connected || endpoint.state === SocketState.Connecting)
       return EINVAL;
     if (endpoint.state === SocketState.Unbound) {

@@ -186,6 +186,8 @@ pub extern "C" fn tcp_dispose() -> i32 {
     0
 }
 
+/// Address kinds of the virtual commands: loopback 4 and 6, wildcards 40 and 60, and 46 for the
+/// IPv4 loopback as an IPv4-mapped IPv6 source.
 fn virtual_addr(kind: u32, port: u32) -> io::Result<SocketAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr};
     let ip = match kind {
@@ -193,6 +195,7 @@ fn virtual_addr(kind: u32, port: u32) -> io::Result<SocketAddr> {
         6 => Ipv6Addr::LOCALHOST.into(),
         40 => Ipv4Addr::UNSPECIFIED.into(),
         60 => Ipv6Addr::UNSPECIFIED.into(),
+        46 => Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
         _ => return Err(io::ErrorKind::Unsupported.into()),
     };
     Ok(SocketAddr::new(
@@ -290,7 +293,67 @@ pub extern "C" fn net_address(id: u32, peer: u32) -> i32 {
         Ok(0)
     })
 }
-/// Live resource counts: 0 endpoints, 1 listeners, 2 chunks issued, 3 chunks free.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_udp_bind(kind: u32, port: u32) -> i32 {
+    run(|module| module.net.udp_bind(virtual_addr(kind, port)?))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn net_udp_local(id: u32) -> i32 {
+    run(|module| {
+        let address = module.net.udp_local(id)?;
+        module.buffer[..ADDRESS_SIZE].copy_from_slice(&encode_address(address));
+        Ok(0)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn net_udp_limit(id: u32, bytes: u32) -> i32 {
+    run(|module| module.net.udp_limit(id, bytes as usize).map(|()| 0))
+}
+/// Queue the first `length` buffer bytes on `to` from a loopback source. 0 dropped, 1 queued,
+/// 2 queued into an empty queue.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_udp_send(to: u32, source_kind: u32, source_port: u32, length: u32) -> i32 {
+    use crate::virtual_udp::Delivery;
+    run(|module| {
+        let source = virtual_addr(source_kind, source_port)?;
+        let bytes = module
+            .buffer
+            .get(..length as usize)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(match module.net.udp_send(to, source, bytes)? {
+            Delivery::Dropped => 0,
+            Delivery::Queued => 1,
+            Delivery::First => 2,
+        })
+    })
+}
+/// The oldest record's payload length; its encoded source address goes to the buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_udp_head(id: u32) -> i32 {
+    run(|module| {
+        let head = module.net.udp_head(id)?;
+        module.buffer[..ADDRESS_SIZE].copy_from_slice(&encode_address(head.source));
+        Ok(head.length as u32)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn net_udp_take(id: u32, length: u32, consume: u32) -> i32 {
+    run(|module| {
+        let out = module
+            .buffer
+            .get_mut(..length as usize)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        module.net.udp_take(id, out, consume != 0).map(|n| n as u32)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn net_udp_close(id: u32) -> i32 {
+    run(|module| {
+        module.net.udp_close(id);
+        Ok(0)
+    })
+}
+/// Live resource counts: 0 endpoint records, 1 listeners, 2 chunks issued, 3 chunks free.
 #[unsafe(no_mangle)]
 pub extern "C" fn net_usage(kind: u32) -> i32 {
     run(|module| {

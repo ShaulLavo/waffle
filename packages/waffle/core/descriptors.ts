@@ -1,3 +1,4 @@
+import type { StreamReceive } from "./sock-flags.js";
 import {
   arrayAppend,
   arraySort,
@@ -62,7 +63,8 @@ export interface Stream {
   readonly notification?: Int32Array;
   /** Optional shared wake registration for poll loops waiting on a different word (e.g. directory wake or thread park). */
   registerWake?(wake: Int32Array): (() => void) | void;
-  recv?(chunks: readonly Uint8Array[], waitall: boolean): number;
+  /** `sock_recv` with WASI riflags: the bytes copied and truncation, or a negative errno. */
+  recv?(chunks: readonly Uint8Array[], riflags: number): StreamReceive | number;
   shutdown?(how: number): number;
   /** Listener-only operation. Returns a new owned socket or negative WASI errno. */
   accept?(flags: number): Stream | number;

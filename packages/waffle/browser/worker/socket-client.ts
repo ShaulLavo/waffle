@@ -1,5 +1,6 @@
 import { EBADF, EINTR, EINVAL, EIO, EPIPE } from "../../core/control/errno.js";
 import type { Readiness, Stream } from "../../core/descriptors.js";
+import { Riflags, type StreamReceive } from "../../core/sock-flags.js";
 import type { DescriptorControl, FileHandle } from "../../core/filesystem.js";
 import {
   atomicsLoad,
@@ -24,6 +25,8 @@ import {
   type SignalDispatcherHandle,
 } from "../../core/control/signal-restart.js";
 import {
+  NET_ADDR_BYTES,
+  NET_ADDR_BYTE_OFFSET,
   NET_LANE_HEADER_BYTES,
   NET_LANE_PAYLOAD_BYTES,
   NET_RECV_CONTINUE_NONBLOCK,
@@ -31,6 +34,7 @@ import {
   NET_MSG_DONTWAIT,
   NET_MSG_NOSIGNAL,
   NET_MSG_PEEK,
+  NET_MSG_TRUNC,
   NET_MSG_WAITALL,
   NET_POLL_ERROR,
   NET_POLL_HANGUP,
@@ -43,6 +47,7 @@ import {
   NET_STATE_DONE,
   NET_STATE_IDLE,
   NET_STATE_PENDING,
+  NET_WORD_ADDR_LEN,
   NET_WORD_ARG0,
   NET_WORD_ARG1,
   NET_WORD_ARG2,
@@ -116,6 +121,8 @@ interface RawReply {
   readonly val2: number;
   readonly val3: number;
   readonly payloadLen: number;
+  /** Bytes of wire socket address the reply left in the reserved address region. */
+  readonly addressLen: number;
 }
 
 export interface SocketCreateResult {
@@ -147,6 +154,21 @@ export interface SocketCountResult {
   readonly errno: number;
   readonly count: number;
 }
+
+/** A receive: bytes copied, the whole datagram's length, output flags and its source address. */
+export interface SocketRecvResult extends SocketCountResult {
+  /** The full datagram length; equal to `count` for a stream. */
+  readonly length: number;
+  /** Output `MSG_*` flags (`MSG_TRUNC` when a datagram did not fit). */
+  readonly flags: number;
+  /** Wire source address of a datagram; empty for a stream. */
+  readonly address: Uint8Array;
+}
+
+/** The receive ops: RECVFROM also returns the datagram's source address. */
+type RecvOp = typeof NetOp.RECV | typeof NetOp.RECVFROM;
+
+const NO_ADDRESS = new Uint8ArrayConstructor(0);
 
 export interface SocketReadinessResult {
   readonly errno: number;
@@ -182,6 +204,18 @@ function scatterBytes(source: Uint8Array, length: number, chunks: readonly Uint8
   return offset;
 }
 
+/** One lane frame of a send: its flags, call, the whole send's length and destination. */
+interface SendFrame {
+  readonly flags: number;
+  readonly callId: number;
+  readonly total: number;
+  readonly to: Uint8Array | undefined;
+}
+
+function interruptedRecv(): SocketRecvResult {
+  return { errno: EINTR, count: 0, length: 0, flags: 0, address: NO_ADDRESS };
+}
+
 function totalChunkLength(chunks: readonly Uint8Array[]): number {
   let total = 0;
   for (let i = 0; i < chunks.length; i++) total += typedArrayLength(chunks[i]!);
@@ -199,6 +233,8 @@ export class KernelSocketClient {
   private readonly lanePark: Int32Array;
   private readonly words: Int32Array;
   private readonly payload: Uint8Array;
+  /** The reserved address region of the lane header. */
+  private readonly address: Uint8Array;
   private readonly port: MessagePort;
   private readonly checkActive: () => void;
   private readonly checkFatal: (() => void) | undefined;
@@ -220,6 +256,7 @@ export class KernelSocketClient {
     this.park = options.park ?? this.lanePark;
     this.pollNotify = new Int32ArrayConstructor(sab, NET_WORD_POLL_NOTIFY * 4, 1);
     this.payload = new Uint8ArrayConstructor(sab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
+    this.address = new Uint8ArrayConstructor(sab, NET_ADDR_BYTE_OFFSET, NET_ADDR_BYTES);
     this.port = options.connection.port;
     this.checkActive = options.checkActive;
     this.checkFatal = options.checkFatal;
@@ -358,15 +395,20 @@ export class KernelSocketClient {
     return this.request(NetOp.SETSOCKOPT, grant, level, optname, 0, 0, valueBytes, false).errno;
   }
 
+  /**
+   * Send `data`, to `to` (a wire socket address) when given. A stream splits it into lane
+   * frames; a datagram socket takes it whole from the first frame, which names the total.
+   */
   send(
     grant: SocketDescriptorGrant,
     data: Uint8Array,
     flags: number,
     propagateRestart = false,
+    to?: Uint8Array,
   ): SocketCountResult {
     const total = typedArrayLength(data);
     if (total === 0) {
-      return this.finishSendSingle(grant, data, flags, propagateRestart);
+      return this.finishSendSingle(grant, data, flags, propagateRestart, to);
     }
     const callId = this.allocateCallId();
     let frameFlags = flags;
@@ -375,7 +417,8 @@ export class KernelSocketClient {
       const end = Math.min(total, offset + NET_LANE_PAYLOAD_BYTES);
       const chunkLen = end - offset;
       const chunk = typedArraySubarray(data, offset, end);
-      const step = this.sendFrame(grant, frameFlags, callId, chunk, offset, propagateRestart);
+      const frame = { flags: frameFlags, callId, total, to };
+      const step = this.sendFrame(grant, frame, chunk, offset, propagateRestart);
       if (step.done) return step.result;
       offset += step.written;
       if (step.written < chunkLen) return { errno: 0, count: offset };
@@ -384,21 +427,38 @@ export class KernelSocketClient {
     return { errno: 0, count: offset };
   }
 
+  /** Receive into `out`. A datagram socket takes one whole record per call, even when empty. */
   recv(
     grant: SocketDescriptorGrant,
     out: Uint8Array,
     flags: number,
     propagateRestart = false,
-  ): SocketCountResult {
+    op: RecvOp = NetOp.RECV,
+  ): SocketRecvResult {
     const requested = typedArrayLength(out);
     if (requested === 0) {
-      const reply = this.request(NetOp.RECV, grant, 0, flags, 0, 0, undefined, false);
-      return { errno: reply.errno, count: 0 };
+      const reply = this.request(op, grant, 0, flags, 0, 0, undefined, false);
+      return this.recvResult(reply, 0);
     }
     if ((flags & NET_MSG_PEEK) !== 0) {
-      return this.recvPeek(grant, out, flags, propagateRestart);
+      return this.recvPeek(grant, out, flags, propagateRestart, op);
     }
-    return this.recvConsume(grant, out, flags, propagateRestart);
+    return this.recvConsume(grant, out, flags, propagateRestart, op);
+  }
+
+  /** Result of the reply that ended a receive with `count` bytes copied. */
+  private recvResult(reply: RawReply, count: number): SocketRecvResult {
+    if (reply.errno !== 0)
+      return { errno: reply.errno, count: 0, length: 0, flags: 0, address: NO_ADDRESS };
+    const addressLen = Math.min(reply.addressLen, NET_ADDR_BYTES);
+    const address = addressLen > 0 ? this.copyAddress(addressLen) : NO_ADDRESS;
+    return { errno: 0, count, length: Math.max(count, reply.val2), flags: reply.val3, address };
+  }
+
+  private copyAddress(length: number): Uint8Array {
+    const out = new Uint8ArrayConstructor(length);
+    typedArraySet(out, typedArraySubarray(this.address, 0, length), 0);
+    return out;
   }
 
   shutdown(grant: SocketDescriptorGrant, how: number): number {
@@ -464,18 +524,29 @@ export class KernelSocketClient {
 
   private sendFrame(
     grant: SocketDescriptorGrant,
-    frameFlags: number,
-    callId: number,
+    frame: SendFrame,
     chunk: Uint8Array,
     offset: number,
     propagateRestart: boolean,
   ):
     | { readonly done: true; readonly result: SocketCountResult }
     | { readonly done: false; readonly written: number; readonly nextNonblock: boolean } {
+    const frameFlags = frame.flags;
+    const op = frame.to ? NetOp.SENDTO : NetOp.SEND;
     return this.runSocketAttempt(
       propagateRestart,
       () => {
-        const reply = this.request(NetOp.SEND, grant, frameFlags, callId, 0, 0, chunk, true);
+        const reply = this.request(
+          op,
+          grant,
+          frameFlags,
+          frame.callId,
+          frame.total,
+          0,
+          chunk,
+          true,
+          frame.to,
+        );
         if (reply.kind !== NET_REPLY_DONE) {
           if (offset > 0) return { done: true, result: { errno: 0, count: offset } };
           throw new RestartError(replyRestartClass(reply.kind));
@@ -499,11 +570,13 @@ export class KernelSocketClient {
     data: Uint8Array,
     flags: number,
     propagateRestart: boolean,
+    to: Uint8Array | undefined,
   ): SocketCountResult {
+    const op = to ? NetOp.SENDTO : NetOp.SEND;
     return this.runSocketAttempt(
       propagateRestart,
       () => {
-        const reply = this.request(NetOp.SEND, grant, flags, 0, 0, 0, data, true);
+        const reply = this.request(op, grant, flags, 0, 0, 0, data, true, to);
         if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
         if (reply.errno !== 0) return this.handleSendErrno(reply.errno, flags);
         return { errno: 0, count: reply.val0 };
@@ -525,14 +598,17 @@ export class KernelSocketClient {
     out: Uint8Array,
     flags: number,
     propagateRestart: boolean,
-  ): SocketCountResult {
+    op: RecvOp,
+  ): SocketRecvResult {
     const requested = typedArrayLength(out);
     return this.runSocketAttempt(
       propagateRestart,
       () => {
-        const reply = this.request(NetOp.RECV, grant, requested, flags, 0, 0, undefined, true);
+        const reply = this.request(op, grant, requested, flags, 0, 0, undefined, true);
         if (reply.kind !== NET_REPLY_DONE) throw new RestartError(replyRestartClass(reply.kind));
-        if (reply.errno !== 0) return { errno: reply.errno, count: 0 };
+        if (reply.errno !== 0) return this.recvResult(reply, 0);
+        // The address is copied before PEEK_NEXT replies reuse the lane header.
+        const first = this.recvResult(reply, 0);
         const totalSnap = Math.min(reply.val0, requested);
         let copied = Math.min(reply.payloadLen, totalSnap);
         if (copied > 0) {
@@ -554,9 +630,9 @@ export class KernelSocketClient {
           typedArraySet(out, typedArraySubarray(this.payload, 0, take), copied);
           copied += take;
         }
-        return { errno: 0, count: copied };
+        return { ...first, count: copied, length: Math.max(copied, first.length) };
       },
-      () => ({ errno: EINTR, count: 0 }),
+      () => interruptedRecv(),
     );
   }
 
@@ -569,34 +645,34 @@ export class KernelSocketClient {
     copied: number,
     remaining: number,
     propagateRestart: boolean,
+    op: RecvOp,
   ):
-    | { readonly done: true; readonly result: SocketCountResult }
+    | { readonly done: true; readonly result: SocketRecvResult }
     | {
         readonly done: false;
         readonly taken: number;
         readonly stop: boolean;
         readonly nextNonblock: boolean;
+        readonly reply: SocketRecvResult;
       } {
+    const partial = (): SocketRecvResult => ({
+      errno: 0,
+      count: copied,
+      length: copied,
+      flags: 0,
+      address: NO_ADDRESS,
+    });
     return this.runSocketAttempt(
       propagateRestart,
       () => {
-        const reply = this.request(
-          NetOp.RECV,
-          grant,
-          frameCap,
-          frameFlags,
-          callId,
-          0,
-          undefined,
-          true,
-        );
+        const reply = this.request(op, grant, frameCap, frameFlags, callId, 0, undefined, true);
         if (reply.kind !== NET_REPLY_DONE) {
-          if (copied > 0) return { done: true, result: { errno: 0, count: copied } };
+          if (copied > 0) return { done: true, result: partial() };
           throw new RestartError(replyRestartClass(reply.kind));
         }
         if (reply.errno !== 0) {
-          if (copied > 0) return { done: true, result: { errno: 0, count: copied } };
-          return { done: true, result: { errno: reply.errno, count: 0 } };
+          if (copied > 0) return { done: true, result: partial() };
+          return { done: true, result: this.recvResult(reply, 0) };
         }
         const take = Math.min(reply.payloadLen, remaining);
         if (take > 0) {
@@ -607,9 +683,10 @@ export class KernelSocketClient {
           taken: take,
           stop: take === 0 || reply.val1 === NET_RECV_STOP,
           nextNonblock: reply.val1 === NET_RECV_CONTINUE_NONBLOCK,
+          reply: this.recvResult(reply, take),
         };
       },
-      () => ({ done: true, result: { errno: EINTR, count: 0 } }),
+      () => ({ done: true, result: interruptedRecv() }),
     );
   }
 
@@ -618,11 +695,13 @@ export class KernelSocketClient {
     out: Uint8Array,
     flags: number,
     propagateRestart: boolean,
-  ): SocketCountResult {
+    op: RecvOp,
+  ): SocketRecvResult {
     const requested = typedArrayLength(out);
     const callId = this.allocateCallId();
     let frameFlags = flags;
     let copied = 0;
+    let first: SocketRecvResult | undefined;
     while (copied < requested) {
       const remaining = requested - copied;
       const frameCap = Math.min(remaining, NET_LANE_PAYLOAD_BYTES);
@@ -635,13 +714,16 @@ export class KernelSocketClient {
         copied,
         remaining,
         propagateRestart,
+        op,
       );
       if (step.done) return step.result;
+      first ??= step.reply;
       copied += step.taken;
       if (step.stop) break;
       if (step.nextNonblock) frameFlags |= NET_MSG_DONTWAIT;
     }
-    return { errno: 0, count: copied };
+    const head = first ?? interruptedRecv();
+    return { ...head, errno: 0, count: copied, length: Math.max(copied, head.length) };
   }
 
   private copyReplyPayload(length: number): Uint8Array {
@@ -665,6 +747,7 @@ export class KernelSocketClient {
       val2: 0,
       val3: 0,
       payloadLen: 0,
+      addressLen: 0,
     };
   }
 
@@ -677,6 +760,7 @@ export class KernelSocketClient {
     arg3: number,
     payload: Uint8Array | undefined,
     interruptible: boolean,
+    address?: Uint8Array,
   ): RawReply {
     for (;;) {
       this.checkActive();
@@ -688,6 +772,10 @@ export class KernelSocketClient {
       if (payload && payloadLen > 0) {
         typedArraySet(this.payload, payload, 0);
       }
+      const addressLen = address ? Math.min(typedArrayLength(address), NET_ADDR_BYTES) : 0;
+      if (address && addressLen > 0)
+        typedArraySet(this.address, typedArraySubarray(address, 0, addressLen), 0);
+      atomicsStore(this.words, NET_WORD_ADDR_LEN, addressLen);
       atomicsStore(this.words, NET_WORD_CANCEL, NET_CANCEL_CLEAR);
       atomicsStore(this.words, NET_WORD_SEQ, seq);
       atomicsStore(this.words, NET_WORD_OP, op);
@@ -797,6 +885,7 @@ export class KernelSocketClient {
       val2: atomicsLoad(this.words, NET_WORD_REPLY_VAL2),
       val3: atomicsLoad(this.words, NET_WORD_REPLY_VAL3),
       payloadLen: atomicsLoad(this.words, NET_WORD_REPLY_LEN),
+      addressLen: atomicsLoad(this.words, NET_WORD_ADDR_LEN),
     };
     atomicsStore(this.words, NET_WORD_STATE, NET_STATE_IDLE);
     if (hasFatal) throw fatalError;
@@ -883,8 +972,13 @@ export class KernelSocketStream implements Stream {
     return this.readWithFlags(chunks, NET_MSG_DONTWAIT);
   }
 
-  recv(chunks: readonly Uint8Array[], waitall: boolean): number {
-    return this.readWithFlags(chunks, waitall ? NET_MSG_WAITALL : 0);
+  recv(chunks: readonly Uint8Array[], riflags: number): StreamReceive | number {
+    let flags = 0;
+    if (riflags & Riflags.RECV_PEEK) flags |= NET_MSG_PEEK;
+    if (riflags & Riflags.RECV_WAITALL) flags |= NET_MSG_WAITALL;
+    const res = this.receive(chunks, flags);
+    if (res.errno !== 0) return -res.errno;
+    return { count: res.count, truncated: (res.flags & NET_MSG_TRUNC) !== 0 };
   }
 
   write(chunks: readonly Uint8Array[]): number {
@@ -951,17 +1045,20 @@ export class KernelSocketStream implements Stream {
   }
 
   private readWithFlags(chunks: readonly Uint8Array[], flags: number): number {
+    const res = this.receive(chunks, flags);
+    return res.errno !== 0 ? -res.errno : res.count;
+  }
+
+  /** One receive into `chunks`; a datagram socket fills them from one record. */
+  private receive(chunks: readonly Uint8Array[], flags: number): SocketRecvResult {
     const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
-    if (!grant) return -EBADF;
-    if (chunks.length === 1) {
-      const res = this.client.recv(grant, chunks[0]!, flags, true);
-      return res.errno !== 0 ? -res.errno : res.count;
-    }
+    if (!grant) return { ...interruptedRecv(), errno: EBADF };
+    if (chunks.length === 1) return this.client.recv(grant, chunks[0]!, flags, true);
     const total = totalChunkLength(chunks);
     const scratch = new Uint8ArrayConstructor(total);
     const res = this.client.recv(grant, scratch, flags, true);
-    if (res.errno !== 0) return -res.errno;
-    return scatterBytes(scratch, res.count, chunks);
+    if (res.errno !== 0) return res;
+    return { ...res, count: scatterBytes(scratch, res.count, chunks) };
   }
 
   private writeWithFlags(chunks: readonly Uint8Array[], flags: number): number {

@@ -134,6 +134,13 @@ describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_comman
     expect(result.exit).toMatchObject({ kind: "exited", code: 0 });
   }, 60_000);
 
+  test("a fork() child inherits a bound UDP socket's queue and port", async () => {
+    const result = await runForkFixture("libc-fork-udp.wasm");
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe("fork-udp: ok\n");
+    expect(result.exit).toMatchObject({ kind: "exited", code: 0 });
+  }, 60_000);
+
   test("S2b pipe and socket SIGPIPE fixture matches Linux oracle at default and interval-1 rewrite", async () => {
     const expected = readFileSync(join(import.meta.dir, "fixtures/s2b-sigpipe.expected"), "utf8");
     const normal = await runForkFixture("s2b-sigpipe.wasm");

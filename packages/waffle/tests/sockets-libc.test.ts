@@ -22,6 +22,18 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
     expect(exit).toMatchObject({ kind: "exited", code: 0 });
   }, 60_000);
 
+  test("UDP datagrams over the virtual loopback: echo, flags, peers, ports, budgets and spawn inheritance", async () => {
+    const { exit, stdout, stderr } = await runLibcGuestFixture(
+      fixtures!,
+      "libc-udp.wasm",
+      "/bin/libc-udp",
+      8192,
+    );
+    expect(new TextDecoder().decode(stderr.bytes)).toBe("");
+    expect(new TextDecoder().decode(stdout.bytes)).toBe("libc-udp: ok\n");
+    expect(exit).toMatchObject({ kind: "exited", code: 0 });
+  }, 60_000);
+
   test("non-blocking outbound connect returns EINPROGRESS, wakes poll(POLLOUT), and clears sticky SO_ERROR", async () => {
     const source = new Uint8Array(
       await Bun.file(join(fixtures!, "libc-sockets.wasm")).arrayBuffer(),

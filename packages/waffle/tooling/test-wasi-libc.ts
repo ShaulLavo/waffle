@@ -745,6 +745,18 @@ async function buildSocketFixtures(
   );
   await run(
     wasm.concat([
+      "-Wextra",
+      "-Wl,--gc-sections",
+      join(repo, "tests/fixtures/libc-udp.c"),
+      commandCwdObject,
+      processObject,
+      socketsObject,
+      "-o",
+      join(root, "libc-udp.wasm"),
+    ]),
+  );
+  await run(
+    wasm.concat([
       join(repo, "tests/fixtures/libc-sockets-stock.c"),
       "-o",
       join(root, "libc-sockets-stock.wasm"),
@@ -1467,6 +1479,7 @@ async function runSetupPhase(): Promise<void> {
         wasmPath: join(fixtures, "libc-fork-start-command.wasm"),
       },
       { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-sockets.wasm") },
+      { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-udp.wasm") },
       {
         routeId: "waffle-s1b-signal-dispatch",
         wasmPath: join(fixtures, `${s1bSignalFixture}.wasm`),
@@ -1546,6 +1559,7 @@ async function runMain(): Promise<void> {
     "spawn-builders-stock.wasm",
     "libc-cloexec-stock.wasm",
     "libc-sockets.wasm",
+    "libc-udp.wasm",
     "libc-sockets-stock.wasm",
     "libc-sockets-gc-unused.wasm",
     "libc-sockets-pair-only.wasm",
