@@ -53,12 +53,13 @@ import type { RuntimeProcessIdentity } from "../process-context.js";
 import type { WorkerForkController } from "./fork-controller.js";
 import { parkWorkerSleep, type GroupAttachment } from "./job-stop.js";
 import { initialPreopens } from "./stdio.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 
 /** The two output streams a guest process writes to the host. */
-export const OutputStream = {
+export const OutputStream = objectFreeze({
   STDOUT: "stdout",
   STDERR: "stderr",
-} as const;
+} as const);
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>;

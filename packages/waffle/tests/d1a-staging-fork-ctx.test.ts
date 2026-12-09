@@ -369,6 +369,7 @@ async function createAdmittedGuestHarness() {
     spawnAndAdmit,
     async dispose() {
       owner.handle({ type: "kernel-stopped" });
+      owner.stop();
       await sharedFs.fenceSpawnLane(spawnLane.laneId).catch(() => {});
       for (const client of childClients) client.dispose();
       parentClient.dispose();
@@ -1188,6 +1189,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(errReply).toBe(-ProcessErrno.TOOBIG);
     } finally {
       owner.handle({ type: "kernel-stopped" });
+      owner.stop();
       await env.dispose();
     }
   });

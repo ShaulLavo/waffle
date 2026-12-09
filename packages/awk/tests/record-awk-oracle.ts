@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 import { awkCases, type AwkCase } from "./awk-cases.ts";
 import { runEvaluator } from "./evaluator-command.ts";
+import { scratchRoot } from "../scripts/build-config.ts";
 import { sourceLock } from "../scripts/source-lock.ts";
 
 export interface AwkObservation {
@@ -18,9 +19,7 @@ const native = resolve(import.meta.dirname, "../.build/native/awk");
 const fixtureSha256 = sha256(JSON.stringify(awkCases));
 
 export function executeNative(fixture: AwkCase, timeoutMs = 15_000): AwkObservation {
-  const root = mkdtempSync(
-    resolve(process.env.AWK_SCRATCH_ROOT ?? "/work/tmp", "waffle-awk-oracle-"),
-  );
+  const root = mkdtempSync(resolve(scratchRoot(), "waffle-awk-oracle-"));
   try {
     for (const [name, contents] of Object.entries(fixture.files ?? {})) {
       mkdirSync(dirname(resolve(root, name)), { recursive: true });

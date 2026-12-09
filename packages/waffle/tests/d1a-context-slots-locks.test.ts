@@ -34,6 +34,7 @@ import {
   type LastRefDrop,
   type SharedSlotSnapshot,
 } from "../vfs/kernel/index.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
@@ -129,12 +130,15 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(pinRegistry.isPinned(pipeOfd.slotDescId)).toBe(true);
 
     // Sibling closes P's slot, then Q closes the final reference.
-    await tableP.close(fdP);
+    tableP.close(fdP);
     expect(readSharedSlot(slotsP.cells, fdP)).toBeUndefined();
     expect(drops).toHaveLength(0);
 
     let lastCloseDone = false;
-    const lastClose = tableQ.close(fdQ).then(() => {
+    // The close commits at once; only the last-reference reclamation waits for the pin.
+    tableQ.close(fdQ);
+    expect(readSharedSlot(slotsQ.cells, fdQ)).toBeUndefined();
+    const lastClose = tableQ.reclaimed().then(() => {
       lastCloseDone = true;
     });
 
@@ -169,7 +173,8 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(killedPin?.descId).toBe(killedOfd.slotDescId);
     expect(Atomics.load(pinWords, 0)).toBe(killedOfd.slotDescId);
 
-    const killedClose = tableP.close(killedFd);
+    tableP.close(killedFd);
+    const killedClose = tableP.reclaimed();
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(drops).toHaveLength(1);
 
@@ -278,7 +283,14 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(writablePin?.generation).toBe(before.generation);
     unpinSharedSlot(pinWords, 0);
 
-    table.attenuateRights(rwFd, FD_RIGHT_READ | FD_RIGHT_SET_FLAGS);
+    table.narrowGrant(
+      rwFd,
+      wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_SET_FLAGS, true),
+      WASI_GRANT_ALL,
+      {
+        kernelRights: true,
+      },
+    );
     const after = readSharedSlot(slots.cells, rwFd)!;
     expect(after.generation).toBeGreaterThan(before.generation);
     expect(after.generation & 1).toBe(0);
@@ -775,6 +787,46 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(exitJoinedKeyDone).toBe(true);
       expect(drops).toHaveLength(2);
       expect(drops[1]?.endpointId).toBe(304);
+    } finally {
+      unregister();
+      await env.dispose();
+    }
+  });
+
+  test("exit and retire join a closed slot's pending last-reference reclamation", async () => {
+    const pinRegistry = new PinWordRegistry();
+    const events: string[] = [];
+    const env = await createKernelEnv({
+      pinRegistry,
+      onLastRef: (drop) => events.push(`drop ${drop.endpointId}`),
+    });
+    const pinWords = makePinBuffer(1);
+    const unregister = pinRegistry.register(80, pinWords, 0);
+    try {
+      for (const [pid, endpointId, mode] of [
+        [81, 401, "exit"],
+        [82, 402, "retire"],
+      ] as const) {
+        const slots = makeSlotTable(16);
+        const proc = env.processTable.createProcess({ pid, taskPid: pid * 10, slotTable: slots });
+        const pipe = new CanonicalOfd({ kind: "pipe-end", endpointId, direction: "write" });
+        const fd = proc.fds.install(pipe);
+        expect(
+          pinSharedSlot(slots.cells, fd, pinWords, 0, SlotKind.PIPE, SlotAccess.WRITE),
+        ).toBeDefined();
+        // The close commits at once; its last-reference reclamation waits for the sibling pin.
+        proc.fds.close(fd);
+        const released =
+          mode === "exit" ? env.processTable.exitProcess(pid) : env.processTable.retireContext(pid);
+        const done = released.then(() => events.push(`${mode} ${pid}`));
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        expect(events).toEqual([]);
+
+        unpinSharedSlot(pinWords, 0);
+        await done;
+        expect(events).toEqual([`drop ${endpointId}`, `${mode} ${pid}`]);
+        events.length = 0;
+      }
     } finally {
       unregister();
       await env.dispose();

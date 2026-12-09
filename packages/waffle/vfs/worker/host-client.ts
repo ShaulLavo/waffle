@@ -1,5 +1,6 @@
 import {
   bunWorkers,
+  WorkerLifetimeType,
   type HoldWorkerLifetime,
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js";
@@ -59,6 +60,7 @@ import {
   type ReservedSocketSlot,
   type SocketInstallSpec,
 } from "./protocol.js";
+import { WatchBatchKind } from "../../core/watch-batch-kind.js";
 
 type MountMutation = DistributiveOmit<
   Extract<
@@ -81,7 +83,12 @@ interface PendingRequest {
  * got the request, so it holds nothing under the lane. `lost`: no answer can come, whatever the
  * kernel did with it.
  */
-export type LaneAdmission = "admitted" | "refused" | "lost";
+export const LaneAdmission = {
+  admitted: "admitted",
+  refused: "refused",
+  lost: "lost",
+} as const;
+export type LaneAdmission = (typeof LaneAdmission)[keyof typeof LaneAdmission];
 
 interface KernelExitWatch {
   readonly name: string;
@@ -235,7 +242,9 @@ export class VfsWorkerHostClient {
     this.watchListeners.clear();
     // A throwing watch callback must not skip the remaining watches or the caller's loss report.
     for (const [watchId, listener] of listeners) {
-      isolate(() => listener({ type: "watch-event", watchId, kind: "closed", events: [] }));
+      isolate(() =>
+        listener({ type: "watch-event", watchId, kind: WatchBatchKind.closed, events: [] }),
+      );
     }
   }
 
@@ -251,7 +260,7 @@ export class VfsWorkerHostClient {
   }
 
   private notify(data: KernelWorkerNotification): void {
-    if (data.type === "worker-lifetime") {
+    if (data.type === WorkerLifetimeType.REPORT) {
       this.identifyLifetime(data);
       return;
     }
@@ -288,7 +297,7 @@ export class VfsWorkerHostClient {
       return;
     }
     const listener = this.watchListeners.get(data.watchId);
-    if (data.kind === "closed") this.watchListeners.delete(data.watchId);
+    if (data.kind === WatchBatchKind.closed) this.watchListeners.delete(data.watchId);
     if (listener) isolate(() => listener(data));
   }
 
@@ -326,7 +335,7 @@ export class VfsWorkerHostClient {
     this.lifetimeWatch = { anchors, ready, exited };
     try {
       this.worker.postMessage({
-        type: "holdLifetime",
+        type: WorkerLifetimeType.HOLD,
         arm: anchors.arm,
       } satisfies HoldWorkerLifetime);
     } catch (error) {
@@ -646,11 +655,11 @@ export class VfsWorkerHostClient {
     };
     const transfer = doorbellPort ? [doorbellPort] : [];
     const accepting = this.accepting;
-    this.call(request, transfer, undefined, () => outcome.resolve("lost")).then(
-      () => outcome.resolve("admitted"),
+    this.call(request, transfer, undefined, () => outcome.resolve(LaneAdmission.lost)).then(
+      () => outcome.resolve(LaneAdmission.admitted),
       () => {
         if (!accepting) doorbellPort?.close();
-        outcome.resolve("refused");
+        outcome.resolve(LaneAdmission.refused);
       },
     );
     return outcome.promise;

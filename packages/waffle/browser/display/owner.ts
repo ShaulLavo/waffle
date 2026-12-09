@@ -5,7 +5,12 @@ import {
   type ServiceReaderFence,
   type JoinedServiceReaders,
 } from "./service-readers.js";
-import type { GpuServiceRequest, GpuServiceReply, ServiceSurface } from "./service-protocol.js";
+import {
+  ServiceMessageType,
+  type GpuServiceRequest,
+  type GpuServiceReply,
+  type ServiceSurface,
+} from "./service-protocol.js";
 import { validGraphicsOpen } from "./open.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import {
@@ -38,12 +43,20 @@ export interface RuntimeDisplay {
 type GrantId = number & { readonly __brand: "GraphicsGrantId" };
 type ServiceIncarnation = number & { readonly __brand: "GpuServiceIncarnation" };
 
+const SurfaceState = {
+  local: "local",
+  transferring: "transferring",
+  transferred: "transferred",
+  lost: "lost",
+  disposed: "disposed",
+} as const;
+type SurfaceState = (typeof SurfaceState)[keyof typeof SurfaceState];
 interface SurfaceOwner {
   readonly surface: DisplaySurface;
   readonly element: HTMLCanvasElement;
   readonly info: SharedArrayBuffer;
   holder: GrantId | undefined;
-  state: "local" | "transferring" | "transferred" | "lost" | "disposed";
+  state: SurfaceState;
 }
 interface GrantOwner {
   binding: ServiceOwner | undefined;
@@ -147,8 +160,11 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
       if (frame !== undefined) cancelAnimationFrame(frame);
       frame = undefined;
       for (const surface of surfaces.values())
-        if (surface.state === "transferred" || surface.state === "transferring")
-          surface.state = "lost";
+        if (
+          surface.state === SurfaceState.transferred ||
+          surface.state === SurfaceState.transferring
+        )
+          surface.state = SurfaceState.lost;
       for (const [grant, opens] of owner.exposed) revokeExposed(grant, opens);
       begin();
     } catch (error) {
@@ -163,7 +179,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
     frame = undefined;
     if (!service || disposed) return;
     try {
-      post({ type: "tick" });
+      post({ type: ServiceMessageType.tick });
     } catch {
       failService(service);
       return;
@@ -215,14 +231,15 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
       if (service !== owner || owner.phase !== "live") return;
       const grant = grants.get(data.grant);
       if (!grant || grant.binding !== owner) return;
-      if (data.type === "retirement-failed") failService(owner);
-      else if (data.type === "retired" && grant.state === "revoking") finish(grant);
-      else if (data.type === "closed") grant.opens.delete(data.id);
+      if (data.type === ServiceMessageType.retirementFailed) failService(owner);
+      else if (data.type === ServiceMessageType.retired && grant.state === "revoking")
+        finish(grant);
+      else if (data.type === ServiceMessageType.closed) grant.opens.delete(data.id);
     };
     try {
       liveService();
       worker.postMessage({
-        type: "bootstrap",
+        type: ServiceMessageType.bootstrap,
         readers: readers.bootstrap,
         incarnation: owner.incarnation,
       });
@@ -250,20 +267,22 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
       exposure.add(open);
       const transfer: Transferable[] = [];
       const attached: ServiceSurface[] = grant.surfaces.map((surface) => {
-        if (surface.state === "lost" || surface.state === "disposed")
+        if (surface.state === SurfaceState.lost || surface.state === SurfaceState.disposed)
           throw new Error("Surface lost");
-        if (surface.state === "transferred") return { id: surface.surface.id };
-        if (surface.state !== "local") throw new Error("Surface transfer pending");
-        surface.state = "transferring";
-        post({ type: "surface-register", id: surface.surface.id });
-        if (surface.state !== "transferring") throw new Error("Surface lost during registration");
+        if (surface.state === SurfaceState.transferred) return { id: surface.surface.id };
+        if (surface.state !== SurfaceState.local) throw new Error("Surface transfer pending");
+        surface.state = SurfaceState.transferring;
+        post({ type: ServiceMessageType.surfaceRegister, id: surface.surface.id });
+        if (surface.state !== SurfaceState.transferring)
+          throw new Error("Surface lost during registration");
         const canvas = surface.element.transferControlToOffscreen();
-        if (surface.state !== "transferring") throw new Error("Surface lost during transfer");
-        surface.state = "transferred";
+        if (surface.state !== SurfaceState.transferring)
+          throw new Error("Surface lost during transfer");
+        surface.state = SurfaceState.transferred;
         transfer.push(canvas);
         return { id: surface.surface.id, canvas };
       });
-      post({ type: "open", grant: grant.id, open, surfaces: attached }, transfer);
+      post({ type: ServiceMessageType.open, grant: grant.id, open, surfaces: attached }, transfer);
     } catch {
       settleOpen(open, GPU_ERRNO.terminal, GPU_TERMINAL.service);
       if (service) failService(service);
@@ -285,13 +304,13 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
     }
     try {
       if (grant.binding.phase !== "live" || !boundService(grant.binding)) return;
-      grant.binding.worker.postMessage({ type: "revoke", grant: grant.id });
+      grant.binding.worker.postMessage({ type: ServiceMessageType.revoke, grant: grant.id });
     } catch {
       failService(grant.binding);
     }
   };
   const refresh = (surface: SurfaceOwner) => {
-    if (surface.state === "disposed") return;
+    if (surface.state === SurfaceState.disposed) return;
     const cells = new Int32Array(surface.info);
     Atomics.add(cells, SurfaceInfoCell.version, SURFACE_INFO_VERSION_STEP);
     Atomics.store(cells, SurfaceInfoCell.width, surface.element.width);
@@ -333,17 +352,17 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
       const surface: DisplaySurface = Object.freeze({
         id,
         dispose() {
-          if (owned.state === "disposed") return;
+          if (owned.state === SurfaceState.disposed) return;
           if (owned.holder !== undefined) {
             const grant = grants.get(owned.holder);
             if (grant) revoke(grant);
           }
-          owned.state = "disposed";
+          owned.state = SurfaceState.disposed;
           observer?.unobserve(element);
           surfaces.delete(id);
           if (service) {
             try {
-              post({ type: "surface-dispose", id });
+              post({ type: ServiceMessageType.surfaceDispose, id });
             } catch {
               failService(service);
             }
@@ -355,7 +374,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
         element,
         info: allocateSharedControl(64),
         holder: undefined,
-        state: "local",
+        state: SurfaceState.local,
       };
       surfaces.set(id, owned);
       refresh(owned);
@@ -371,7 +390,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
         if (
           !owner ||
           owner.surface !== surface ||
-          owner.state === "lost" ||
+          owner.state === SurfaceState.lost ||
           owner.holder !== undefined
         )
           throw new Error("Surface unavailable");
@@ -424,7 +443,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
           service
         ) {
           try {
-            post({ type: "close", grant: id, id: data.id });
+            post({ type: ServiceMessageType.close, grant: id, id: data.id });
           } catch {
             failService(service);
           }

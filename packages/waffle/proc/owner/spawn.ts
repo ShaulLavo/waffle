@@ -78,6 +78,7 @@ import type { OwnerTimerStore } from "./timers.js";
 import type { OwnerThreads } from "./threads.js";
 import { checkedRequest } from "./spawn-validate.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 export { checkedRequest };
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
@@ -273,7 +274,11 @@ interface ArmedRowRollback {
 }
 
 function hasStageActionCwd(actions: readonly StageFileAction[] | undefined): boolean {
-  return actions?.some((action) => action.kind === "chdir" || action.kind === "fchdir") ?? false;
+  return (
+    actions?.some(
+      (action) => action.kind === StageActionKind.CHDIR || action.kind === StageActionKind.FCHDIR,
+    ) ?? false
+  );
 }
 
 /** True when `STAGE_CONTEXT` owns the child's kernel working directory (`chdir`/`fchdir`/exact/fork). */
@@ -934,19 +939,19 @@ function applyStageActionToTable(
   kernelVfsRights: Map<number, InheritedWasiRights>,
   replacedKernelFds: Set<number>,
 ): void {
-  if (action.kind === "open") {
+  if (action.kind === StageActionKind.OPEN) {
     replacedKernelFds.add(action.targetFd);
     kernelVfsRights.delete(action.targetFd);
     table.set(action.targetFd, { kernelFd: action.targetFd, needsStagedResource: true });
     return;
   }
-  if (action.kind === "close") {
+  if (action.kind === StageActionKind.CLOSE) {
     replacedKernelFds.add(action.fd);
     kernelVfsRights.delete(action.fd);
     table.delete(action.fd);
     return;
   }
-  if (action.kind === "closefrom") {
+  if (action.kind === StageActionKind.CLOSEFROM) {
     for (const kernelFd of Array.from(kernelVfsRights.keys())) {
       if (kernelFd >= action.lowFd) kernelVfsRights.delete(kernelFd);
     }
@@ -958,7 +963,7 @@ function applyStageActionToTable(
     }
     return;
   }
-  if (action.kind !== "dup2") return;
+  if (action.kind !== StageActionKind.DUP2) return;
   if (action.oldFd === action.newFd) {
     if (!table.has(action.oldFd)) {
       const inheritedRights = kernelVfsRights.get(action.oldFd);

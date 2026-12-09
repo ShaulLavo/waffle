@@ -94,7 +94,7 @@ function createDummyFs() {
     read: () => 0,
     write: () => 0,
     release: () => {},
-    retain: () => {},
+    retain: (handle: number) => handle,
     dispose: () => {},
     locks: {
       releasePosix: () => {},

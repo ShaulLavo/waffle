@@ -262,6 +262,7 @@ export const enforcedModules = [
   "proc/owner/worker-transport.ts",
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",
+  "proc/owner/message-types.ts",
   "proc/owner/exact-bindings.ts",
   "proc/command-transfer.ts",
   "proc/worker-pipes.ts",

@@ -1,6 +1,7 @@
 import { spawnError } from "../start-failure.js";
 import { HOST_TTY_CALLER, type TtyParkContext } from "../tty/controller.js";
 import { ProcessErrno } from "../types.js";
+import { OwnerControlType, OwnerPageType } from "./message-types.js";
 import type { OwnerControlMessage, OwnerPage } from "./service.js";
 import type { OwnerRoot } from "./spawn.js";
 
@@ -33,11 +34,16 @@ export class OwnerHostTtyBridge {
 
   private postReadResult(id: number, result: number, payload?: Uint8Array): void {
     if (result < 0) {
-      this.page.postMessage({ type: "host-tty-read-reply", id, ok: false, errno: -result });
+      this.page.postMessage({
+        type: OwnerPageType.HOST_TTY_READ_REPLY,
+        id,
+        ok: false,
+        errno: -result,
+      });
       return;
     }
     this.page.postMessage({
-      type: "host-tty-read-reply",
+      type: OwnerPageType.HOST_TTY_READ_REPLY,
       id,
       ok: true,
       bytes: payload ?? EMPTY_TTY_REPLY,
@@ -69,11 +75,13 @@ export class OwnerHostTtyBridge {
     };
   }
 
-  open(message: Extract<OwnerControlMessage, { type: "host-tty-open" }>): void {
+  open(
+    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.HOST_TTY_OPEN }>,
+  ): void {
     const root = this.getRoot(message.root);
     if (!root) {
       this.page.postMessage({
-        type: "host-tty-opened",
+        type: OwnerPageType.HOST_TTY_OPENED,
         id: message.id,
         ok: false,
         errno: ProcessErrno.SRCH,
@@ -83,7 +91,7 @@ export class OwnerHostTtyBridge {
     try {
       const opened = root.ttys.openHostMaster(message.cols, message.rows);
       this.page.postMessage({
-        type: "host-tty-opened",
+        type: OwnerPageType.HOST_TTY_OPENED,
         id: message.id,
         ok: true,
         slot: opened.slot,
@@ -92,7 +100,7 @@ export class OwnerHostTtyBridge {
       });
     } catch (error) {
       this.page.postMessage({
-        type: "host-tty-opened",
+        type: OwnerPageType.HOST_TTY_OPENED,
         id: message.id,
         ok: false,
         errno: spawnError(error).errno,
@@ -100,11 +108,13 @@ export class OwnerHostTtyBridge {
     }
   }
 
-  write(message: Extract<OwnerControlMessage, { type: "host-tty-write" }>): void {
+  write(
+    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.HOST_TTY_WRITE }>,
+  ): void {
     const root = this.getRoot(message.root);
     if (!root) {
       this.page.postMessage({
-        type: "host-tty-written",
+        type: OwnerPageType.HOST_TTY_WRITTEN,
         id: message.id,
         ok: false,
         consumed: 0,
@@ -117,7 +127,7 @@ export class OwnerHostTtyBridge {
       const ok = op.kind === "done" && op.result >= 0;
       const consumed = ok ? op.result : 0;
       this.page.postMessage({
-        type: "host-tty-written",
+        type: OwnerPageType.HOST_TTY_WRITTEN,
         id: message.id,
         ok,
         consumed,
@@ -125,7 +135,7 @@ export class OwnerHostTtyBridge {
       });
     } catch (error) {
       this.page.postMessage({
-        type: "host-tty-written",
+        type: OwnerPageType.HOST_TTY_WRITTEN,
         id: message.id,
         ok: false,
         consumed: 0,
@@ -134,7 +144,9 @@ export class OwnerHostTtyBridge {
     }
   }
 
-  read(message: Extract<OwnerControlMessage, { type: "host-tty-read" }>): void {
+  read(
+    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.HOST_TTY_READ }>,
+  ): void {
     const root = this.getRoot(message.root);
     if (!root) {
       this.postReadResult(message.id, 0);
@@ -157,7 +169,9 @@ export class OwnerHostTtyBridge {
     }
   }
 
-  cancelRead(message: Extract<OwnerControlMessage, { type: "host-tty-read-cancel" }>): void {
+  cancelRead(
+    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.HOST_TTY_READ_CANCEL }>,
+  ): void {
     const pending = this.reads.get(message.id);
     if (!pending) return;
     this.reads.delete(message.id);
@@ -165,7 +179,9 @@ export class OwnerHostTtyBridge {
     this.getRoot(message.root)?.ttys.pruneCancelledWaiters();
   }
 
-  resize(message: Extract<OwnerControlMessage, { type: "host-tty-resize" }>): void {
+  resize(
+    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.HOST_TTY_RESIZE }>,
+  ): void {
     const root = this.getRoot(message.root);
     if (!root) return;
     try {

@@ -1,4 +1,5 @@
 import { OWNER_BODY_MAX_BYTES, OWNER_LANE_BYTES } from "../proc/owner/lane.js";
+import { OwnerPageType } from "../proc/owner/message-types.ts";
 import { PARK_LANE_BYTES } from "../core/control/park-lane.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 import { reapVfsIdentity, revokeVfsIdentity, waitForVfsQuiescence } from "../vfs/runtime-bridge.js";
@@ -108,6 +109,8 @@ async function fixture(
     /** Runs just before the broker launches `context`'s Worker. */
     beforeLaunch?: (context: ProcessContext) => void;
   } = {},
+  /** Delays the trusted close event after terminate() resolves, like a lock-based exit proof. */
+  closeGate?: Promise<void>,
 ) {
   const workers: EmbeddingWorker[] = [];
   const owners: Worker[] = [];
@@ -146,10 +149,14 @@ async function fixture(
     }
     terminate() {
       if (!this.request) return Promise.resolve();
-      return (this.stopped ??= stopping.then(async () => {
-        await this.native?.terminate();
+      const close = () => {
         for (const listener of Array.from(this.closeListeners))
           listener({ isTrusted: true } as Event);
+      };
+      return (this.stopped ??= stopping.then(async () => {
+        await this.native?.terminate();
+        if (closeGate) void closeGate.then(close);
+        else close();
       }));
     }
   }
@@ -355,6 +362,64 @@ test("unknown samples and failed physical stops retain the captured observation"
     expect(f.broker.workerMemory()[0]).toEqual({ ...before, bytes: 131072 });
   } finally {
     stop.resolve();
+    await f.dispose();
+  }
+});
+
+test("a worker row stays until the exit proof releases the reservation it holds", async () => {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(6 * 1024 ** 3),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+  const proof = Promise.withResolvers<void>();
+  const f = await fixture(true, Promise.resolve(), undefined, reservations, {}, proof.promise);
+  const guestControls = () =>
+    reservations
+      .snapshot()
+      .holders.filter((holder) => holder.label === "guest-control" && holder.state === "live");
+  try {
+    await until(() => f.broker.workerMemory()[0]?.bytes === 196608);
+    const live = guestControls().length;
+    expect(live).toBeGreaterThan(0);
+    await f.broker.kill(f.pid, 9);
+    await f.supervisor.waitForExit(f.root.pid, f.pid);
+    await Promise.all(f.workers.map((worker) => worker.stopped));
+    // terminate() has resolved, but the exit proof has not arrived: the row is still the only
+    // signal that the process's reservation is held.
+    await Bun.sleep(20);
+    expect(f.broker.workerMemory().some((sample) => sample.pid === f.pid)).toBe(true);
+    expect(guestControls()).toHaveLength(live);
+    proof.resolve();
+    await until(() => !f.broker.workerMemory().some((sample) => sample.pid === f.pid));
+    expect(guestControls()).toHaveLength(live - 1);
+    expect(f.errors).toEqual([]);
+  } finally {
+    proof.resolve();
+    await f.dispose();
+  }
+});
+
+test("a worker whose exit proof never arrives leaves no observation after disposal", async () => {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(6 * 1024 ** 3),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+  const never = Promise.withResolvers<void>();
+  const f = await fixture(true, Promise.resolve(), undefined, reservations, {}, never.promise);
+  try {
+    await until(() => f.broker.workerMemory()[0]?.bytes === 196608);
+    await f.broker.kill(f.pid, 9);
+    await f.supervisor.waitForExit(f.root.pid, f.pid);
+    await Promise.all(f.workers.map((worker) => worker.stopped));
+    await Bun.sleep(20);
+    expect(f.broker.workerMemory().some((sample) => sample.pid === f.pid)).toBe(true);
+    await f.broker.dispose();
+    expect(f.broker.workerMemory()).toEqual([]);
+  } finally {
     await f.dispose();
   }
 });
@@ -903,7 +968,7 @@ test("a stopping image is terminated only after the owner acknowledged its retir
   // A started guest: an unstarted bootstrap is terminated at revocation, before any settlement.
   const f = await fixture(true, Promise.resolve(), undefined, testReservations(), {
     ownerMessages: (data, deliver) => {
-      if (holding && data.type === "image-settled") held.push(deliver);
+      if (holding && data.type === OwnerPageType.IMAGE_SETTLED) held.push(deliver);
       else deliver();
     },
   });

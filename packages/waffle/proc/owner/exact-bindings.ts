@@ -37,6 +37,7 @@ import type {
 import { UntransferableReason, createUntransferableToken } from "./attachment.js";
 import type { OwnerWireBinding } from "./request-codec.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 
 export function snapshotSpawnRequest(
   request: SpawnRequest,
@@ -93,7 +94,7 @@ interface SimulatedSlot {
 }
 
 function applySimulatedAction(table: Map<number, SimulatedSlot>, action: StageFileAction): boolean {
-  if (action.kind === "open") {
+  if (action.kind === StageActionKind.OPEN) {
     mapSet(table, action.targetFd, {
       sourceIndex: undefined,
       isVfs: true,
@@ -102,12 +103,12 @@ function applySimulatedAction(table: Map<number, SimulatedSlot>, action: StageFi
     });
     return true;
   }
-  if (action.kind === "close") {
+  if (action.kind === StageActionKind.CLOSE) {
     if (!mapHas(table, action.fd)) return false;
     mapDelete(table, action.fd);
     return true;
   }
-  if (action.kind === "closefrom") {
+  if (action.kind === StageActionKind.CLOSEFROM) {
     const victims: number[] = [];
     mapForEach(table, (_slot, fd) => {
       if (fd >= action.lowFd) arrayAppend(victims, fd);
@@ -115,7 +116,7 @@ function applySimulatedAction(table: Map<number, SimulatedSlot>, action: StageFi
     for (let index = 0; index < victims.length; index++) mapDelete(table, victims[index]!);
     return true;
   }
-  if (action.kind === "dup2") {
+  if (action.kind === StageActionKind.DUP2) {
     const src = mapGet(table, action.oldFd);
     if (!src) return false;
     if (action.oldFd === action.newFd) {
@@ -130,7 +131,7 @@ function applySimulatedAction(table: Map<number, SimulatedSlot>, action: StageFi
     });
     return true;
   }
-  if (action.kind === "fchdir") {
+  if (action.kind === StageActionKind.FCHDIR) {
     const src = mapGet(table, action.fd);
     return src !== undefined && src.isVfs;
   }
@@ -176,7 +177,7 @@ function exportableNonVfsSources(
   const list = actions ?? [];
   for (let index = 0; index < list.length; index++) {
     const action = list[index]!;
-    if (action.kind === "open") recordNonKernelSources(table, needed, true);
+    if (action.kind === StageActionKind.OPEN) recordNonKernelSources(table, needed, true);
     if (!applySimulatedAction(table, action)) return needed;
   }
   recordNonKernelSources(table, needed, false);

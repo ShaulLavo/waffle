@@ -12,6 +12,7 @@ import type {
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { LANE_PAYLOAD_BYTES, StatFlagBit, VfsOpcode, wakeWatchWaiters } from "./lane-layout.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
+import { WatchBatchKind } from "../../core/watch-batch-kind.js";
 
 const utf8Encoder = new TextEncoder();
 /** Unread events one guest watch holds before it reports overflow (the guest then ends it). */
@@ -68,7 +69,7 @@ const NEEDS_READ = "read";
 
 const jsonBytes = (value: unknown) => utf8Encoder.encode(JSON.stringify(value)).byteLength;
 /** WATCH_READ replies with one bare batch: `{"kind":"events","events":[…]}`. */
-const READ_REPLY_FRAME_BYTES = jsonBytes({ kind: "events", events: [] });
+const READ_REPLY_FRAME_BYTES = jsonBytes({ kind: WatchBatchKind.events, events: [] });
 /** The `[` and `]` around a WATCH_DRAIN reply's entries. */
 const DRAIN_REPLY_FRAME_BYTES = 2;
 /** "overflow" is the longest batch kind: two bytes more than "events" or "closed". */
@@ -176,7 +177,7 @@ export class WasiExtRegistry {
     let left = alone;
     for (const sub of ready) {
       const separator = entries.length > 0 ? 1 : 0;
-      const frame = jsonBytes({ id: sub.id, kind: "events", events: [] });
+      const frame = jsonBytes({ id: sub.id, kind: WatchBatchKind.events, events: [] });
       const taken = takeWatchBatch(sub, frame, left - separator, alone);
       if (!taken) return { more: true, entries };
       if (taken === NEEDS_READ) {
@@ -329,15 +330,18 @@ function takeWatchBatch(
   if (frame + LONGEST_KIND_EXTRA_BYTES > budget) return undefined;
   if (sub.overflowed) return overflowWatch(sub, frame);
   if (sub.queue.length > 0) return takeWatchEvents(sub, frame, budget, alone);
-  if (!sub.closed) return { batch: { kind: "events", events: [] }, bytes: frame };
+  if (!sub.closed) return { batch: { kind: WatchBatchKind.events, events: [] }, bytes: frame };
   sub.endReported = true;
-  return { batch: { kind: "closed", events: [] }, bytes: frame };
+  return { batch: { kind: WatchBatchKind.closed, events: [] }, bytes: frame };
 }
 
 function overflowWatch(sub: GuestWatchSub, frame: number): TakenWatchBatch {
   sub.overflowed = false;
   sub.queue.length = 0;
-  return { batch: { kind: "overflow", events: [] }, bytes: frame + LONGEST_KIND_EXTRA_BYTES };
+  return {
+    batch: { kind: WatchBatchKind.overflow, events: [] },
+    bytes: frame + LONGEST_KIND_EXTRA_BYTES,
+  };
 }
 
 function takeWatchEvents(
@@ -359,7 +363,7 @@ function takeWatchEvents(
     used += size;
   }
   if (count === 0) return undefined;
-  return { batch: { kind: "events", events: queue.splice(0, count) }, bytes: used };
+  return { batch: { kind: WatchBatchKind.events, events: queue.splice(0, count) }, bytes: used };
 }
 
 /** Reply with `value` as JSON and `res`; callers keep it within the lane payload. */

@@ -1,3 +1,4 @@
+import { UnprovenWorkers } from "./worker-observation.js";
 import { RECHECK_MS } from "../../core/lifetime.js";
 import { commandRootReleased } from "../command-owner.js";
 import { checkGuestImage } from "./guest-admission.js";
@@ -146,6 +147,7 @@ function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
 /** Owns each incarnation from local acquisition through its exact physical stop. */
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>();
+  readonly unproven = new UnprovenWorkers();
   readonly #imageStops = new Map<number, Promise<void>>();
   readonly #execUnmappingWaits = new ExecUnmappingWaiters();
   #operations?: OperationOwner;
@@ -596,10 +598,7 @@ export class ProcessImages {
   }
   /** Includes pending/failed physical cleanup. Each result is a fresh, authority-free snapshot. */
   workerMemory(): readonly WorkerMemoryObservation[] {
-    return Array.from(this.children.values(), (child) => {
-      const bytes = Atomics.load(child.memory, 0);
-      return { ...child.identity, bytes: bytes < 0n ? null : Number(bytes) };
-    });
+    return this.unproven.observe(this.children.values());
   }
   /**
    * The start step each live launch reached, with page timestamps: a hung start names its
@@ -1494,6 +1493,7 @@ export class ProcessImages {
       if (ownerImage !== undefined) this.host.processOwnerImageStopSettled(ownerImage);
       const unmapped = this.settleUnmapping(child);
       if (replacing && unmapped) child.unmapping = unmapped;
+      if (unmapped) this.unproven.retain(child, unmapped);
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();

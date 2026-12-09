@@ -62,6 +62,7 @@ import type { OwnerWireBinding } from "./request-codec.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 
 const KERNEL_MUTATE_RIGHTS = FD_RIGHT_WRITE | FD_RIGHT_STAT;
 const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
@@ -356,7 +357,7 @@ function releaseKernelFdRef(state: ExactPlanState, kernelFd: number): void {
   state.kernelFdRefs.delete(kernelFd);
   state.usedKernelFds.delete(kernelFd);
   state.kernelCloexecCleared.delete(kernelFd);
-  state.kernelActions.push({ kind: "close", fd: kernelFd });
+  state.kernelActions.push({ kind: StageActionKind.CLOSE, fd: kernelFd });
 }
 
 function pipeModeOf(resource: ExactStageResource | undefined): PipeMode | undefined {
@@ -456,7 +457,7 @@ function applyExactClose(
   if (!existing) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${fd}`);
   state.table.delete(fd);
   if (existing.kind === "vfs") releaseKernelFdRef(state, existing.kernelFd);
-  if (trackGuestFds) state.kernelActions.push({ kind: "guestClose", fd });
+  if (trackGuestFds) state.kernelActions.push({ kind: StageActionKind.GUEST_CLOSE, fd });
   return undefined;
 }
 
@@ -466,7 +467,7 @@ function applyExactCloseFrom(lowFd: number, state: ExactPlanState, trackGuestFds
     state.table.delete(fd);
     if (slot.kind === "vfs") releaseKernelFdRef(state, slot.kernelFd);
   }
-  if (trackGuestFds) state.kernelActions.push({ kind: "guestCloseFrom", lowFd });
+  if (trackGuestFds) state.kernelActions.push({ kind: StageActionKind.GUEST_CLOSE_FROM, lowFd });
 }
 
 function applyExactDup2(
@@ -485,7 +486,11 @@ function applyExactDup2(
     }
     if (source.kind === "vfs" && !state.kernelCloexecCleared.has(source.kernelFd)) {
       state.kernelCloexecCleared.add(source.kernelFd);
-      state.kernelActions.push({ kind: "dup2", oldFd: source.kernelFd, newFd: source.kernelFd });
+      state.kernelActions.push({
+        kind: StageActionKind.DUP2,
+        oldFd: source.kernelFd,
+        newFd: source.kernelFd,
+      });
     }
     return undefined;
   }
@@ -498,7 +503,7 @@ function applyExactDup2(
       namedPreopen: source.preopen !== undefined,
       cloexec: false,
     });
-    if (trackGuestFds) state.kernelActions.push({ kind: "guestDup2", oldFd, newFd });
+    if (trackGuestFds) state.kernelActions.push({ kind: StageActionKind.GUEST_DUP2, oldFd, newFd });
     return undefined;
   }
   const reuseInPlace = canReuseTargetKernelFd(state, replaced);
@@ -507,7 +512,11 @@ function applyExactDup2(
     : allocateKernelFd(state);
   if (targetKernelFd instanceof ProcessError) return targetKernelFd;
   state.needsKernelStage = true;
-  state.kernelActions.push({ kind: "dup2", oldFd: source.kernelFd, newFd: targetKernelFd });
+  state.kernelActions.push({
+    kind: StageActionKind.DUP2,
+    oldFd: source.kernelFd,
+    newFd: targetKernelFd,
+  });
   if (!reuseInPlace && replaced?.kind === "vfs") releaseKernelFdRef(state, replaced.kernelFd);
   state.kernelFdRefs.set(targetKernelFd, 1);
   state.kernelCloexecCleared.add(targetKernelFd);
@@ -524,7 +533,12 @@ function applyExactDup2(
     cloexec: false,
   });
   if (trackGuestFds) {
-    state.kernelActions.push({ kind: "guestDup2", oldFd, newFd, kernelFd: targetKernelFd });
+    state.kernelActions.push({
+      kind: StageActionKind.GUEST_DUP2,
+      oldFd,
+      newFd,
+      kernelFd: targetKernelFd,
+    });
   }
   return undefined;
 }
@@ -536,7 +550,7 @@ function applyExactChdir(path: string, state: ExactPlanState): ProcessError | un
   state.needsKernelStage = true;
   state.hasFallibleKernelPrefix = true;
   state.cwdStaged = true;
-  state.kernelActions.push({ kind: "chdir", path, rootFd: root!.kernelFd });
+  state.kernelActions.push({ kind: StageActionKind.CHDIR, path, rootFd: root!.kernelFd });
   return undefined;
 }
 
@@ -556,7 +570,11 @@ function applyExactFchdir(fd: number, state: ExactPlanState): ProcessError | und
   state.needsKernelStage = true;
   state.hasFallibleKernelPrefix = true;
   state.cwdStaged = true;
-  state.kernelActions.push({ kind: "fchdir", fd: slot.kernelFd, rootFd: root!.kernelFd });
+  state.kernelActions.push({
+    kind: StageActionKind.FCHDIR,
+    fd: slot.kernelFd,
+    rootFd: root!.kernelFd,
+  });
   return undefined;
 }
 
@@ -566,22 +584,22 @@ function applyExactAction(
   trackGuestFds: boolean,
 ): ProcessError | undefined {
   switch (action.kind) {
-    case "open":
+    case StageActionKind.OPEN:
       return applyExactOpen(action, state, trackGuestFds);
-    case "close":
+    case StageActionKind.CLOSE:
       return applyExactClose(action.fd, state, trackGuestFds);
-    case "closefrom":
+    case StageActionKind.CLOSEFROM:
       applyExactCloseFrom(action.lowFd, state, trackGuestFds);
       return undefined;
-    case "dup2":
+    case StageActionKind.DUP2:
       return applyExactDup2(action.oldFd, action.newFd, state, trackGuestFds);
-    case "chdir":
+    case StageActionKind.CHDIR:
       return applyExactChdir(action.path, state);
-    case "fchdir":
+    case StageActionKind.FCHDIR:
       return applyExactFchdir(action.fd, state);
-    case "guestClose":
-    case "guestDup2":
-    case "guestCloseFrom":
+    case StageActionKind.GUEST_CLOSE:
+    case StageActionKind.GUEST_DUP2:
+    case StageActionKind.GUEST_CLOSE_FROM:
       return undefined;
   }
 }
@@ -601,7 +619,7 @@ function survivingUntransferableError(
 
 function lastOpenActionIndex(list: readonly StageFileAction[]): number {
   for (let index = list.length - 1; index >= 0; index--) {
-    if (list[index]!.kind === "open") return index;
+    if (list[index]!.kind === StageActionKind.OPEN) return index;
   }
   return -1;
 }
@@ -656,7 +674,11 @@ export function planExactStage(
     if (slot.kind !== "vfs") continue;
     if (state.kernelCloexecCleared.has(slot.kernelFd)) continue;
     state.kernelCloexecCleared.add(slot.kernelFd);
-    state.kernelActions.push({ kind: "dup2", oldFd: slot.kernelFd, newFd: slot.kernelFd });
+    state.kernelActions.push({
+      kind: StageActionKind.DUP2,
+      oldFd: slot.kernelFd,
+      newFd: slot.kernelFd,
+    });
   }
   return {
     kernelActions: state.kernelActions,

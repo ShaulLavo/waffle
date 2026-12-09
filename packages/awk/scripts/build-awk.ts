@@ -11,7 +11,7 @@ import {
   wasiSysrootCommand,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
-import { familyRecipe, packageRoot, releaseDirectory } from "./build-config.ts";
+import { familyRecipe, packageRoot, releaseDirectory, scratchRoot } from "./build-config.ts";
 import { generateNotices } from "./notices.ts";
 import { sourceLock } from "./source-lock.ts";
 
@@ -33,7 +33,7 @@ function run(command: string, args: readonly string[], cwd: string, input?: Uint
   return execFileSync("timeout", ["--kill-after=2s", "600s", command].concat(args), {
     cwd,
     input,
-    env: { ...process.env, TMPDIR: process.env.AWK_SCRATCH_ROOT ?? "/work/tmp" },
+    env: { ...process.env, TMPDIR: scratchRoot() },
     stdio: ["pipe", "pipe", "inherit"],
     maxBuffer: 16 * 1024 * 1024,
   });
@@ -158,7 +158,7 @@ function stage(guest: string): void {
 }
 
 export async function buildAwk(nativeOnly = false): Promise<void> {
-  const scratch = process.env.AWK_SCRATCH_ROOT ?? "/work/tmp";
+  const scratch = scratchRoot();
   const work = mkdtempSync(resolve(scratch, "waffle-awk-build-"));
   try {
     const source = await prepareSource(work);

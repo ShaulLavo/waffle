@@ -47,6 +47,7 @@ import {
   WORD_STATE,
   WORD_WAIT_SEQ,
 } from "../../vfs/transport/lane-layout.js";
+import { forkExitModeToWire, type ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
 import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import {
   atomicsAdd,
@@ -122,15 +123,17 @@ interface CallOptions {
   readonly readReply: ReplyReadMode;
 }
 
+const ReplyKind = { done: "done", lost: "lost" } as const;
+
 type Reply =
   | {
-      readonly kind: "done";
+      readonly kind: typeof ReplyKind.done;
       readonly errno: number;
       readonly res: bigint;
       readonly fds: number[];
       readonly bytes: Uint8Array;
     }
-  | { readonly kind: "lost"; readonly published: boolean };
+  | { readonly kind: typeof ReplyKind.lost; readonly published: boolean };
 
 /**
  * The process owner's authority lane on the filesystem kernel: the guest client's framing,
@@ -200,7 +203,7 @@ export class LaneKernel {
         fds: wireWords,
         readReply: "ints",
       });
-      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed");
       return reply.fds;
     });
@@ -251,7 +254,7 @@ export class LaneKernel {
         payload,
         readReply: "bytes",
       });
-      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "STAGE_CONTEXT failed");
       const decoded = decodeStageContextReply(reply.bytes);
       return {
@@ -278,7 +281,7 @@ export class LaneKernel {
         readReply: "none",
       }),
     );
-    if (reply.kind !== "lost") {
+    if (reply.kind !== ReplyKind.lost) {
       if (reply.errno !== 0) throw kernelError(reply.errno, "RETIRE_CONTEXT failed");
       return;
     }
@@ -296,27 +299,23 @@ export class LaneKernel {
         arg2: BigInt(childTaskPid),
         readReply: "none",
       });
-      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_ENTER_CHILD failed");
       return reply.res;
     });
   }
 
   /** Idempotently exit Phase 1 fork child mode by `childContextKey` and restore the parent context (I7). */
-  forkExitChild(
-    parentLaneId: number,
-    childContextKey: bigint,
-    mode: "exit" | "exec-commit",
-  ): Promise<void> {
+  forkExitChild(parentLaneId: number, childContextKey: bigint, mode: ForkExitMode): Promise<void> {
     return this.turn(async () => {
       const reply = await this.call(AuthorityOpcode.FORK_EXIT_CHILD, {
         flags: 0,
         arg0: BigInt(parentLaneId),
         arg1: childContextKey,
-        arg2: mode === "exec-commit" ? 1n : 0n,
+        arg2: BigInt(forkExitModeToWire(mode)),
         readReply: "none",
       });
-      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_EXIT_CHILD failed");
     });
   }
@@ -332,7 +331,7 @@ export class LaneKernel {
         readReply: "none",
       }),
     );
-    if (reply.kind !== "lost") {
+    if (reply.kind !== ReplyKind.lost) {
       if (reply.errno !== 0) throw kernelError(reply.errno, "EXIT_PROCESS failed");
       return;
     }
@@ -386,19 +385,19 @@ export class LaneKernel {
   private async call(opcode: number, request: CallOptions): Promise<Reply> {
     const ctrl = this.ctrl;
     const payloadBytes = this.payloadBytes;
-    if (!ctrl || !payloadBytes || this.isLost()) return { kind: "lost", published: false };
+    if (!ctrl || !payloadBytes || this.isLost()) return { kind: ReplyKind.lost, published: false };
     const inc = (this.incarnation = nextAuthorityIncarnation(this.incarnation));
     writeFrame(ctrl, payloadBytes, inc, opcode, request);
-    if (this.isLost()) return { kind: "lost", published: false };
+    if (this.isLost()) return { kind: ReplyKind.lost, published: false };
     const state = atomicsLoad(ctrl, WORD_STATE);
     if (state !== LaneState.IDLE && state !== LaneState.DONE)
-      return { kind: "lost", published: false };
+      return { kind: ReplyKind.lost, published: false };
     await this.barrier?.("publishing");
     // Never a plain store: a loss after the read above already wrote OWNER_LOST, and the CAS
     // cannot undo it.
     if (atomicsCompareExchange(ctrl, WORD_STATE, state, LaneState.REQUEST_READY) !== state)
-      return { kind: "lost", published: false };
-    if (this.isLost()) return { kind: "lost", published: true };
+      return { kind: ReplyKind.lost, published: false };
+    if (this.isLost()) return { kind: ReplyKind.lost, published: true };
     atomicsAdd(ctrl, WORD_DOORBELL_SEQ, 1);
     if (
       atomicsCompareExchange(
@@ -433,17 +432,19 @@ export class LaneKernel {
       if (state === LaneState.DONE && atomicsLoad(ctrl, WORD_REPLY_INCARNATION) === inc) {
         // A reply read under a cleared epoch belongs to a lost kernel.
         const errno = atomicsLoad(ctrl, WORD_ERRNO);
-        if (this.isLost() || errno === ERRNO_OWNER_LOST) return { kind: "lost", published: true };
-        if (errno !== 0) return { kind: "done", errno, res: 0n, fds: NO_FDS, bytes: NO_BYTES };
+        if (this.isLost() || errno === ERRNO_OWNER_LOST)
+          return { kind: ReplyKind.lost, published: true };
+        if (errno !== 0)
+          return { kind: ReplyKind.done, errno, res: 0n, fds: NO_FDS, bytes: NO_BYTES };
         const res = readU64(ctrl, WORD_RES_LO, WORD_RES_HI);
         if (readReply === "none") {
-          return { kind: "done", errno, res, fds: NO_FDS, bytes: NO_BYTES };
+          return { kind: ReplyKind.done, errno, res, fds: NO_FDS, bytes: NO_BYTES };
         }
         const frameLen = atomicsLoad(ctrl, WORD_FRAME_LEN);
         if (readReply === "bytes") {
           const len = frameLen > 0 && frameLen <= LANE_PAYLOAD_BYTES ? frameLen : 0;
           return {
-            kind: "done",
+            kind: ReplyKind.done,
             errno,
             res,
             fds: NO_FDS,
@@ -452,17 +453,18 @@ export class LaneKernel {
         }
         const count = frameLen >>> 2;
         return {
-          kind: "done",
+          kind: ReplyKind.done,
           errno,
           res,
           fds: count > 0 ? Array.from(ctrl.subarray(PAYLOAD_WORD, PAYLOAD_WORD + count)) : NO_FDS,
           bytes: NO_BYTES,
         };
       }
-      if (state === LaneState.OWNER_LOST || this.isLost()) return { kind: "lost", published: true };
+      if (state === LaneState.OWNER_LOST || this.isLost())
+        return { kind: ReplyKind.lost, published: true };
       await this.barrier?.("waiting");
       const sequence = this.sequence;
-      if (!sequence) return { kind: "lost", published: true };
+      if (!sequence) return { kind: ReplyKind.lost, published: true };
       await this.waitReply(ctrl, sequence, seq);
     }
   }

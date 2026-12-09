@@ -30,7 +30,7 @@ for (const mode of ["pending", "selected", "terminated"] as const) {
         {
           setup({ fs }) {
             fs.preopen = () => 1;
-            fs.retain = () => {};
+            fs.retain = (handle) => handle;
             fs.release = () => {};
           },
           namespaces() {

@@ -20,6 +20,13 @@ import {
   setPortMessageHandler,
 } from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
+import { dupSlot } from "./slot-description.js";
+import {
+  NO_GRANT_REQUIREMENTS,
+  carriesGrantRequirements,
+  storeGrantRequirements,
+  type GrantRequirement,
+} from "./grant-requirements.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import {
   pinSharedSlot,
@@ -65,6 +72,7 @@ import {
   type IovecCursor,
 } from "./codec.js";
 import {
+  GRANT_REQUIREMENT_SLOTS,
   DoorbellState,
   ERRNO_OWNER_LOST,
   FcntlFdCmd,
@@ -119,6 +127,7 @@ import {
   GUEST_FRAME_SEQ_START,
 } from "./lane-layout.js";
 import { OpenAccess } from "../../core/open-access.js";
+import { SLOT_CLOSED, type SlotClosed } from "../../core/slot-closed.js";
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
@@ -149,6 +158,8 @@ export class VfsGuestClient {
   private callerGeneration = 1;
   private nextIncarnation = 1;
   private activeIncarnation = 0;
+  /** The WASI rights requests run under inside a `withGrantRights` scope. */
+  private grantRequirements = NO_GRANT_REQUIREMENTS;
   private activePinDescId = 0;
   private inFlight = false;
   private readonly statCache: GuestStatCache;
@@ -203,11 +214,11 @@ export class VfsGuestClient {
   /** Lock-free snapshot of descriptor `fd` from the context shared slot table, if attached. */
   readSlot(fd: number): SharedSlotSnapshot | undefined {
     const status = this.readSlotStatus(fd);
-    return status === "closed" ? undefined : status;
+    return status === SLOT_CLOSED ? undefined : status;
   }
 
   /** Lock-free slot read distinguishing closed slots (`"closed"`) from unattached/revoked lanes (`undefined`). */
-  readSlotStatus(fd: number): SharedSlotSnapshot | "closed" | undefined {
+  readSlotStatus(fd: number): SharedSlotSnapshot | SlotClosed | undefined {
     if (!this.slotTableCells || !this.isLaneAdmitted()) return undefined;
     const status = readSharedSlotStatus(this.slotTableCells, fd, () => this.isLaneAdmitted());
     if (status === undefined || !this.isLaneAdmitted()) return undefined;
@@ -345,15 +356,7 @@ export class VfsGuestClient {
   }
 
   dupSync(fd: number, options?: GuestDupOptions): number {
-    const res = this.runSimpleSync(
-      VfsOpcode.DUP,
-      encodeDupFlags(options),
-      BigInt(fd),
-      BigInt(options?.expectedSrcIncarnation ?? 0),
-      options?.attenuateRights ?? 0n,
-      EMPTY,
-    );
-    return Number(this.unwrapSimple(res).res);
+    return dupSlot(this, fd, options ?? {}).fd;
   }
 
   dup2Sync(
@@ -542,7 +545,7 @@ export class VfsGuestClient {
       encodeDupFlags(options),
       BigInt(fd),
       BigInt(options?.expectedSrcIncarnation ?? 0),
-      options?.attenuateRights ?? 0n,
+      options?.attenuateWasiBase ?? 0n,
       EMPTY,
     );
     return Number(this.unwrapSimple(res).res);
@@ -1297,6 +1300,10 @@ export class VfsGuestClient {
     atomicsStore(ctrl, WORD_AUX_LEN, auxLen);
     atomicsStore(ctrl, WORD_CANCEL, LaneCancel.NONE);
     atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, GUEST_FRAME_SEQ_START);
+    storeGrantRequirements(
+      ctrl,
+      carriesGrantRequirements(opcode) ? this.grantRequirements : NO_GRANT_REQUIREMENTS,
+    );
     atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
     atomicsStore(ctrl, WORD_STATE, LaneState.REQUEST_READY);
     this.ringDoorbell();
@@ -1623,6 +1630,24 @@ export class VfsGuestClient {
   }
 
   /** Low-level synchronous SAB RPC hook for companion frontends (e.g. WASI FileSystem adapter). */
+  /**
+   * Run `run` with every request it makes authorized under `requirements` (at most
+   * `GRANT_REQUIREMENT_SLOTS`): the kernel refuses a request unless each named slot's exact grant
+   * holds its right. Slot bookkeeping requests are exempt (`carriesGrantRequirements`).
+   */
+  withGrantRights<T>(requirements: readonly GrantRequirement[], run: () => T): T {
+    if (requirements.length > GRANT_REQUIREMENT_SLOTS) {
+      throw new VfsErrnoError(Errno.EINVAL, "Too many grant requirements for one request");
+    }
+    const outer = this.grantRequirements;
+    this.grantRequirements = requirements;
+    try {
+      return run();
+    } finally {
+      this.grantRequirements = outer;
+    }
+  }
+
   invokeSync(
     opcode: number,
     flags: number,

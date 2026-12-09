@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts";
 import { Worker } from "node:worker_threads";
 import { controlCas, controlLoad } from "../core/control/cells.ts";
 import { RuntimeSignalMode } from "../core/control/signal-restart.ts";
@@ -858,7 +859,7 @@ describe("owner retirement at the service boundary", () => {
     const register = (key: number) => {
       const area = allocateOwnerRequestArea();
       service.handle({
-        type: "image",
+        type: OwnerControlType.IMAGE,
         key,
         root: 1,
         directory: child.directory,
@@ -874,7 +875,7 @@ describe("owner retirement at the service boundary", () => {
     };
     const stopped = (key: number) =>
       service.handle({
-        type: "image-stopped",
+        type: OwnerControlType.IMAGE_STOPPED,
         root: 1,
         logicalPid,
         pid: child.pid,
@@ -893,13 +894,13 @@ describe("owner retirement at the service boundary", () => {
     expect(o.member()).toBe(1);
     let viewsAtSettle: unknown;
     const recordViews = (message: OwnerPageMessage) => {
-      if (message.type !== "image-settled") return;
+      if (message.type !== OwnerPageType.IMAGE_SETTLED) return;
       const image = threads.image(10);
       viewsAtSettle = { permit: image?.permit, park: image?.park };
     };
     o.onPosted.push(recordViews);
-    o.service.handle({ type: "retire-image", key: 10 });
-    const settled = (message: OwnerPageMessage) => message.type === "image-settled";
+    o.service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: 10 });
+    const settled = (message: OwnerPageMessage) => message.type === OwnerPageType.IMAGE_SETTLED;
     await until(() => o.posted.some(settled), "image-settled");
     // The page may release the park on this message: the owner no longer maps it.
     expect(viewsAtSettle).toEqual({ permit: undefined, park: undefined });
@@ -935,7 +936,7 @@ describe("owner retirement at the service boundary", () => {
     const o = ownerService();
     const area = allocateOwnerRequestArea();
     o.service.handle({
-      type: "image",
+      type: OwnerControlType.IMAGE,
       key: 30,
       root: 1,
       directory: o.child.directory,

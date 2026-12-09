@@ -18,7 +18,7 @@ self.onmessage = ({ data }: MessageEvent<StartupDiagnosticRequest>) => {
         outcome = context.outcome;
         const { fs } = context;
         fs.preopen = () => 1;
-        fs.retain = () => {};
+        fs.retain = (handle) => handle;
         fs.release = () => {};
       },
       instantiated() {

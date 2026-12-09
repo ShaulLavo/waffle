@@ -1,6 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { CallerContext, OpenOptions } from "../types.js";
 import type { AuthorityServer } from "./authority-lane.js";
+import { loadGrantRequirements, type GrantRequirement } from "./grant-requirements.js";
 import {
   AUTHORITY_INCARNATION_MAX,
   DoorbellState,
@@ -48,6 +49,8 @@ export interface RequestSnapshot {
   readonly auxLen: number;
   readonly payload: Uint8Array;
   readonly caller: CallerContext;
+  /** The WASI rights the request runs under (`WORD_GRANT_REQUIREMENTS`). */
+  readonly grantRequirements: readonly GrantRequirement[];
 }
 
 export interface AttachedLaneState {
@@ -171,6 +174,7 @@ export function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnap
     // Write/pwrite synchronously snapshot frame 1 into their reserved scratch buffer before any await!
     payload: isWriteOp ? EMPTY_PAYLOAD : view.payload.slice(0, copyLen),
     caller,
+    grantRequirements: loadGrantRequirements(ctrl),
   };
 }
 
