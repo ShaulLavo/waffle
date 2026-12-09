@@ -21,6 +21,7 @@ import {
   RIGHT_PATH_SYMLINK,
   RIGHT_PATH_UNLINK_FILE,
   RIGHT_POLL_FD_READWRITE,
+  RIGHT_SOCK_ACCEPT,
   RIGHTS_ALL,
 } from "../../core/rights.js";
 import { DeviceEndpoint } from "../../core/slot-kind.js";
@@ -54,6 +55,8 @@ const PIPE_READ_CEILING = PIPE_END_RIGHTS | RIGHT_FD_READ;
 const PIPE_WRITE_CEILING = PIPE_END_RIGHTS | RIGHT_FD_WRITE;
 /** Terminals and host streams cannot seek; the other descriptor rights keep their POSIX errnos. */
 const STREAM_CEILING = RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL | PATH_RIGHTS);
+/** Host streams include the sockets the host relays (preview1 listeners and what they accept). */
+const HOST_STREAM_CEILING = STREAM_CEILING | RIGHT_SOCK_ACCEPT;
 /** Devices may serve a seekable virtual file. */
 const DEVICE_CEILING = RIGHTS_ALL & ~PATH_RIGHTS;
 
@@ -67,10 +70,8 @@ function endpointCeiling(target: EndpointCeilingTarget): bigint {
   if (target.kind === OfdResourceKind.PIPE_END) {
     return target.direction === "read" ? PIPE_READ_CEILING : PIPE_WRITE_CEILING;
   }
-  if (target.kind === OfdResourceKind.DEVICE && target.deviceKind !== DeviceEndpoint.HOST_STREAM) {
-    return DEVICE_CEILING;
-  }
-  return STREAM_CEILING;
+  if (target.kind === OfdResourceKind.TTY) return STREAM_CEILING;
+  return target.deviceKind === DeviceEndpoint.HOST_STREAM ? HOST_STREAM_CEILING : DEVICE_CEILING;
 }
 
 /**

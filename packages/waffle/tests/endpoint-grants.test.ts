@@ -9,6 +9,7 @@ import {
   RIGHT_PATH_OPEN,
   RIGHT_PATH_UNLINK_FILE,
   RIGHT_POLL_FD_READWRITE,
+  RIGHT_SOCK_ACCEPT,
 } from "../core/rights.js";
 import { DeviceEndpoint, SlotKind } from "../core/slot-kind.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
@@ -54,20 +55,33 @@ test("a pipe end's grant keeps only its own direction's rights", () => {
 
 test("terminals and host streams lose path, seek and inheriting rights; devices keep seek", () => {
   const fds = new ProcessFdTable(1);
-  for (const slot of [
-    install(fds, SlotKind.TTY, 7),
-    install(fds, SlotKind.DEVICE, DeviceEndpoint.HOST_STREAM),
-  ]) {
-    expect(slot.grant).toEqual({
-      base: RIGHT_FD_READ | RIGHT_FD_WRITE | PIPE_END_RIGHTS,
-      inheriting: 0n,
-    });
-  }
+  const streamGrant = { base: RIGHT_FD_READ | RIGHT_FD_WRITE | PIPE_END_RIGHTS, inheriting: 0n };
+  expect(install(fds, SlotKind.TTY, 7).grant).toEqual(streamGrant);
+  expect(install(fds, SlotKind.DEVICE, DeviceEndpoint.HOST_STREAM).grant).toEqual(streamGrant);
   const devNull = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
   expect(devNull.grant).toEqual({
     base: OVERREACH & ~(RIGHT_PATH_OPEN | RIGHT_PATH_UNLINK_FILE),
     inheriting: 0n,
   });
+});
+
+test("a host stream keeps sock_accept, since host-relayed sockets are host streams", () => {
+  const fds = new ProcessFdTable(1);
+  const request = (kind: number, endpointId: number) =>
+    fds.describe(
+      fds.installEndpoint({
+        kind: kind as never,
+        endpointId,
+        secondary: false,
+        cloexec: false,
+        grant: { base: RIGHT_FD_READ | RIGHT_SOCK_ACCEPT, inheriting: 0n },
+      }),
+    ).grant.base;
+  expect(request(SlotKind.DEVICE, DeviceEndpoint.HOST_STREAM)).toBe(
+    RIGHT_FD_READ | RIGHT_SOCK_ACCEPT,
+  );
+  expect(request(SlotKind.TTY, 7)).toBe(RIGHT_FD_READ);
+  expect(request(SlotKind.DEVICE, DeviceEndpoint.NULL)).toBe(RIGHT_FD_READ);
 });
 
 test("INSTALL_PIPE installs both ends of one pipe at the two lowest free fds", () => {
