@@ -300,7 +300,7 @@ export function readSharedSlot(
   shouldContinue?: () => boolean,
 ): SharedSlotSnapshot | undefined {
   const status = readSharedSlotStatus(cells, fd, shouldContinue);
-  return status === "closed" ? undefined : status;
+  return status === SLOT_CLOSED ? undefined : status;
 }
 
 /**

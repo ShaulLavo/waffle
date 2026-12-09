@@ -1,3 +1,4 @@
+import { NOTIFICATION_WAIT_CLOSED, type NotificationWaitClosed } from "./notification-result.js";
 import type { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import type { ProcessABI, PollSubscription } from "../proc/abi.js";
 import type { NetHost } from "./net/host.js";
@@ -28,6 +29,15 @@ const minimum = Math.min;
 const post = MessagePort.prototype.postMessage;
 const close = MessagePort.prototype.close;
 
+/** Lifecycle of a notification scope: arming and armed are the two steps of attaching its bridge. */
+const NotificationStatus = {
+  open: "open",
+  arming: "arming",
+  armed: "armed",
+  closed: "closed",
+} as const;
+type NotificationStatus = (typeof NotificationStatus)[keyof typeof NotificationStatus];
+
 interface NotificationSample {
   readonly sequence: number;
   readonly filesystem: number;
@@ -35,7 +45,7 @@ interface NotificationSample {
   readonly process: number | undefined;
 }
 
-type NotificationWaitResult = "ok" | "not-equal" | "timed-out" | "closed";
+type NotificationWaitResult = "ok" | "not-equal" | "timed-out" | NotificationWaitClosed;
 
 export interface NotificationWaitSet {
   readonly covered: boolean;
@@ -70,7 +80,7 @@ function sequenceView(state: Int32Array): Int32Array {
 
 /** One bridge and one wait set per guest. The broker owns its external lifetime. */
 export class NotificationWaitScope {
-  private status: "open" | "arming" | "armed" | "closed" = "open";
+  private status: NotificationStatus = NotificationStatus.open;
   private detachNetwork: (() => void) | undefined;
   private readonly wake: Int32Array;
   private readonly closedPromise: Promise<void>;
@@ -96,7 +106,7 @@ export class NotificationWaitScope {
   }
 
   private async observeLifetime(): Promise<void> {
-    while (this.status !== "closed") {
+    while (this.status !== NotificationStatus.closed) {
       const seen = atomicsLoad(this.wake, NotificationCell.Sequence);
       if (atomicsLoad(this.connection.state, NotificationCell.Fence)) break;
       const waiting = atomicsWaitAsync(this.wake, NotificationCell.Sequence, seen);
@@ -110,8 +120,8 @@ export class NotificationWaitScope {
   }
 
   async arm(sources: NotificationSources = {}): Promise<NotificationWaitSet> {
-    if (this.status !== "open") throw new Error("notification scope is not open");
-    this.status = "arming";
+    if (this.status !== NotificationStatus.open) throw new Error("notification scope is not open");
+    this.status = NotificationStatus.arming;
     try {
       const filesystem = filesystemWord(this.fs);
       const network = sources.network ? word(sources.network.notification) : undefined;
@@ -124,7 +134,7 @@ export class NotificationWaitScope {
       await this.armRelay(words);
       if (atomicsLoad(this.connection.state, NotificationCell.Fence))
         throw new Error("notification scope closed during arming");
-      this.status = "armed";
+      this.status = NotificationStatus.armed;
       return this.waitSet(
         filesystem,
         network,
@@ -177,7 +187,7 @@ export class NotificationWaitScope {
     };
     const retire = () => atomicsStore(active, NotificationCell.ActivePark, NotificationPark.None);
     const disposed = () =>
-      this.status === "closed" ||
+      this.status === NotificationStatus.closed ||
       atomicsLoad(this.connection.state, NotificationCell.Fence) !== NotificationFence.Open;
     const sample = (): NotificationSample => ({
       sequence: atomicsLoad(this.wake, NotificationCell.Sequence),
@@ -197,8 +207,8 @@ export class NotificationWaitScope {
         // Disposal stores the fence before it moves the sequence, so any sequence change it
         // caused is seen together with the fence: every return reports "closed" first.
         const settled = (result: NotificationWaitResult): NotificationWaitResult =>
-          disposed() ? "closed" : result;
-        if (disposed()) return "closed";
+          disposed() ? NOTIFICATION_WAIT_CLOSED : result;
+        if (disposed()) return NOTIFICATION_WAIT_CLOSED;
         if (changed(observed, sample())) return settled("not-equal");
         const remaining = deadline === Infinity ? Infinity : maximum(0, deadline - now());
         if (remaining === 0) return settled("timed-out");
@@ -208,7 +218,7 @@ export class NotificationWaitScope {
           // An unreachable relay cannot wake this guest: close the set instead of sleeping.
           retire();
           this.cleanupStep(() => this.dispose());
-          return "closed";
+          return NOTIFICATION_WAIT_CLOSED;
         }
         // Recheck after activating the park: a change the relay saw while it was inactive is
         // visible here, so the relay dropping that park loses nothing.
@@ -235,11 +245,11 @@ export class NotificationWaitScope {
   }
 
   dispose(): void {
-    if (this.status === "closed") {
+    if (this.status === NotificationStatus.closed) {
       if (this.cleanupError) throw this.cleanupError.error;
       return;
     }
-    this.status = "closed";
+    this.status = NotificationStatus.closed;
     const detach = this.detachNetwork;
     const reject = this.rejectArm;
     this.detachNetwork = undefined;

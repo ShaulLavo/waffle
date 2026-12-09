@@ -36,6 +36,7 @@ import { WATCH_CELL_SEQ } from "../../vfs/transport/lane-layout.js";
 import { ENOTSUP, unixCode } from "./unix-status.js";
 import { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET } from "./tcp-status.js";
 import { RingReader } from "./ring.js";
+import { NOTIFICATION_WAIT_CLOSED } from "../notification-result.js";
 import type { NotificationWaitSet } from "../notification-wait.js";
 import type { GuestWatchReadiness } from "../../core/guest-watch.js";
 import {
@@ -258,7 +259,7 @@ export class NetHost {
       if (this.ready() || notifications.watches()?.pending()) return 1;
       if (timeoutMs === 0 || now() >= deadline) return 0;
       const result = notifications.set.wait(sample, deadline);
-      if (result === "closed") return 0;
+      if (result === NOTIFICATION_WAIT_CLOSED) return 0;
     }
   }
 
