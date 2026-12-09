@@ -11,7 +11,7 @@ import {
   RIGHT_POLL_FD_READWRITE,
   RIGHT_SOCK_ACCEPT,
 } from "../core/rights.js";
-import { DeviceEndpoint, SlotKind } from "../core/slot-kind.js";
+import { DeviceEndpoint, PipeDirection, SlotKind } from "../core/slot-kind.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { ProcessFdTable } from "../vfs/kernel/index.js";
 import { pipeEndpointId } from "../vfs/kernel/ofd.js";
@@ -128,6 +128,27 @@ test("INSTALL_PIPE installs neither end, and spends no pipe id, when only one fd
   fds.close(1);
   expect(pipeIdOf(fds.installPipe({ cloexec: false, readBase: 0n, writeBase: 0n }))).toBe(
     firstId + 1,
+  );
+});
+
+test("a single pipe end refused for EMFILE spends no pipe id", () => {
+  const fds = new ProcessFdTable(1);
+  const first = install(fds, SlotKind.PIPE, 0);
+  const firstId = first.endpointId / 2;
+  for (let fd = 1; fd < MAX_OPEN_FDS_PER_PROCESS; fd++) {
+    install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
+  }
+  let errno: number | undefined;
+  try {
+    install(fds, SlotKind.PIPE, 0);
+  } catch (error) {
+    expect(error).toBeInstanceOf(VfsErrnoError);
+    errno = (error as VfsErrnoError).errno;
+  }
+  expect(errno).toBe(Errno.EMFILE);
+  fds.close(first.fd);
+  expect(install(fds, SlotKind.PIPE, 0, true).endpointId).toBe(
+    pipeEndpointId(firstId + 1, PipeDirection.WRITE),
   );
 });
 

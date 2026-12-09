@@ -887,9 +887,16 @@ export class ProcessFdTable {
    * requested one within what its kind can serve, and its kernel rights are that grant's projection.
    */
   installEndpoint(request: EndpointSlotRequest): number {
-    const resource = endpointResource(request);
-    const options = endpointInstallOptions(resource, request.grant, request.cloexec);
-    return this.install(new CanonicalOfd(resource), options);
+    // Reserved before the resource is built, so a pipe end refused for EMFILE spends no id.
+    const slot = this.reserveSlot();
+    try {
+      const resource = endpointResource(request);
+      const options = endpointInstallOptions(resource, request.grant, request.cloexec);
+      return slot.commit(new CanonicalOfd(resource), options);
+    } catch (error) {
+      slot.release();
+      throw error;
+    }
   }
 
   /**
