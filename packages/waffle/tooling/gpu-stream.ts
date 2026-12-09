@@ -83,18 +83,21 @@ function unique(values: number[], retired: readonly number[], max: number): void
   }
 }
 
+function oneOf<T extends string>(values: readonly T[], value: unknown): value is T {
+  return values.includes(value as T);
+}
+
+function ownKey<T extends object>(table: T, key: unknown): key is keyof T {
+  return typeof key === "string" && Object.hasOwn(table, key);
+}
+
 function result(value: unknown): Result {
   const entry = record(value);
   if (entry.kind === "void") return { kind: "void" };
   if (entry.kind === "scalar") return { kind: "scalar", type: text(entry.type) };
   if (entry.kind !== "handle") throw new Error("Missing result kind");
   const source = entry.source;
-  if (
-    source !== GpuResultSource.return &&
-    source !== GpuResultSource.callback &&
-    source !== GpuResultSource.output
-  )
-    throw new Error("Bad handle source");
+  if (!oneOf(Object.values(GpuResultSource), source)) throw new Error("Bad handle source");
   return { kind: "handle", object: text(entry.object), source };
 }
 
@@ -108,96 +111,73 @@ function returnType(method: Record<string, unknown>): string {
   return method.returns ? text(record(method.returns).type) : "void";
 }
 
-function spanMember(entry: Record<string, unknown>) {
-  if (entry.kind === GpuLoweringKind.setImmediates) return "setImmediates";
-  return entry.kind === GpuLoweringKind.writeBuffer ? "writeBuffer" : "writeTexture";
-}
+type SpanLowering = Extract<Lowering, { span: unknown }>;
+type ChoiceLowering = Exclude<
+  Lowering,
+  SpanLowering | { kind: typeof GpuLoweringKind.method | typeof GpuLoweringKind.descriptorMethod }
+>;
+type LoweringChoice<L> = {
+  [K in Exclude<keyof L, "kind">]: { key: K; values: readonly L[K][] };
+}[Exclude<keyof L, "kind">];
+
+/** Lowerings whose only payload is one member chosen from a closed set. */
+const choiceLowerings: { [L in ChoiceLowering as L["kind"]]: LoweringChoice<L> } = {
+  [GpuLoweringKind.label]: { key: "target", values: Object.values(GpuLabelTarget) },
+  [GpuLoweringKind.query]: { key: "adapter", values: Object.values(GpuQueryAdapter) },
+  [GpuLoweringKind.async]: { key: "member", values: Object.values(GpuAsyncMember) },
+  [GpuLoweringKind.property]: { key: "member", values: ["queue"] },
+  [GpuLoweringKind.requestAdapter]: { key: "descriptor", values: ["adapter-options"] },
+  [GpuLoweringKind.requestDevice]: { key: "descriptor", values: ["device-descriptor"] },
+  [GpuLoweringKind.surfaceCreate]: { key: "descriptor", values: ["waffle-surface"] },
+  [GpuLoweringKind.surfaceConfigure]: { key: "descriptor", values: ["stable-frame"] },
+  [GpuLoweringKind.surfaceAcquire]: { key: "output", values: ["surface_texture"] },
+  [GpuLoweringKind.surfacePresent]: { key: "result", values: ["enum.status"] },
+  [GpuLoweringKind.shaderModule]: { key: "descriptor", values: ["wgsl-chain"] },
+  [GpuLoweringKind.renderPipeline]: { key: "descriptor", values: ["auto-layout"] },
+  [GpuLoweringKind.errorScope]: { key: "member", values: Object.values(GpuErrorScopeMember) },
+};
+
+/** Upload lowerings replace the pinned C `data` pointer and its size argument with one span. */
+const spanLowerings: { [L in SpanLowering as L["kind"]]: Omit<L, "kind"> } = {
+  [GpuLoweringKind.writeBuffer]: { member: "writeBuffer", span: { pointer: "data", size: "size" } },
+  [GpuLoweringKind.writeTexture]: {
+    member: "writeTexture",
+    span: { pointer: "data", size: "data_size" },
+  },
+  [GpuLoweringKind.setImmediates]: {
+    member: "setImmediates",
+    span: { pointer: "data", size: "size" },
+  },
+};
 
 function lowering(value: unknown): Lowering {
   const entry = record(value);
-  switch (entry.kind) {
-    case GpuLoweringKind.label:
-      if (
-        entry.target === GpuLabelTarget.native ||
-        entry.target === GpuLabelTarget.surfaceReference
-      )
-        return { kind: entry.kind, target: entry.target };
-      break;
-    case GpuLoweringKind.query:
-      if (
-        entry.adapter === GpuQueryAdapter.info ||
-        entry.adapter === GpuQueryAdapter.features ||
-        entry.adapter === GpuQueryAdapter.limits ||
-        entry.adapter === GpuQueryAdapter.hasFeature ||
-        entry.adapter === GpuQueryAdapter.wgslFeatures ||
-        entry.adapter === GpuQueryAdapter.hasWgslFeature
-      )
-        return { kind: GpuLoweringKind.query, adapter: entry.adapter };
-      break;
-    case GpuLoweringKind.async:
-      if (
-        entry.member === GpuAsyncMember.mapAsync ||
-        entry.member === GpuAsyncMember.getCompilationInfo ||
-        entry.member === GpuAsyncMember.onSubmittedWorkDone
-      )
-        return { kind: GpuLoweringKind.async, member: entry.member };
-      break;
-    case GpuLoweringKind.method:
-      return { kind: entry.kind, member: text(entry.member) };
-    case GpuLoweringKind.descriptorMethod:
-      return {
-        kind: entry.kind,
-        member: text(entry.member),
-        descriptor: text(entry.descriptor),
-      };
-    case GpuLoweringKind.writeBuffer:
-    case GpuLoweringKind.writeTexture:
-    case GpuLoweringKind.setImmediates: {
-      const span = record(entry.span);
-      const size = entry.kind === GpuLoweringKind.writeTexture ? "data_size" : "size";
-      const member = spanMember(entry);
-      if (span.pointer !== "data" || span.size !== size || entry.member !== member) break;
-      return { kind: entry.kind, member, span: { pointer: "data", size } };
-    }
-    case GpuLoweringKind.property:
-      if (entry.member === "queue") return { kind: entry.kind, member: entry.member };
-      break;
-    case GpuLoweringKind.requestAdapter:
-      if (entry.descriptor === "adapter-options")
-        return { kind: entry.kind, descriptor: entry.descriptor };
-      break;
-    case GpuLoweringKind.requestDevice:
-      if (entry.descriptor === "device-descriptor")
-        return { kind: entry.kind, descriptor: entry.descriptor };
-      break;
-    case GpuLoweringKind.surfaceCreate:
-      if (entry.descriptor === "waffle-surface")
-        return { kind: entry.kind, descriptor: entry.descriptor };
-      break;
-    case GpuLoweringKind.surfaceConfigure:
-      if (entry.descriptor === "stable-frame")
-        return { kind: entry.kind, descriptor: entry.descriptor };
-      break;
-    case GpuLoweringKind.surfaceAcquire:
-      if (entry.output === "surface_texture") return { kind: entry.kind, output: entry.output };
-      break;
-    case GpuLoweringKind.surfacePresent:
-      if (entry.result === "enum.status") return { kind: entry.kind, result: entry.result };
-      break;
-    case GpuLoweringKind.shaderModule:
-      if (entry.descriptor === "wgsl-chain")
-        return { kind: entry.kind, descriptor: entry.descriptor };
-      break;
-    case GpuLoweringKind.renderPipeline:
-      if (entry.descriptor === "auto-layout")
-        return { kind: entry.kind, descriptor: entry.descriptor };
-      break;
-    case GpuLoweringKind.errorScope:
-      if (entry.member === GpuErrorScopeMember.push || entry.member === GpuErrorScopeMember.pop)
-        return { kind: entry.kind, member: entry.member };
-      break;
-  }
+  const kind = entry.kind;
+  if (kind === GpuLoweringKind.method) return { kind, member: text(entry.member) };
+  if (kind === GpuLoweringKind.descriptorMethod)
+    return { kind, member: text(entry.member), descriptor: text(entry.descriptor) };
+  if (ownKey(spanLowerings, kind)) return spanLowering(kind, entry);
+  if (ownKey(choiceLowerings, kind)) return choiceLowering(kind, entry);
   throw new Error("Missing or unknown named lowering");
+}
+
+function spanLowering(kind: SpanLowering["kind"], entry: Record<string, unknown>): Lowering {
+  const expected = spanLowerings[kind];
+  const span = record(entry.span);
+  if (
+    span.pointer !== expected.span.pointer ||
+    span.size !== expected.span.size ||
+    entry.member !== expected.member
+  )
+    throw new Error("Missing or unknown named lowering");
+  return { kind, ...expected } as SpanLowering;
+}
+
+function choiceLowering(kind: ChoiceLowering["kind"], entry: Record<string, unknown>): Lowering {
+  const { key, values } = choiceLowerings[kind];
+  const chosen = entry[key];
+  if (!oneOf(values, chosen)) throw new Error("Missing or unknown named lowering");
+  return { kind, [key]: chosen } as ChoiceLowering;
 }
 
 function field(name: string, type: string): Field {
@@ -215,19 +195,8 @@ function checkResult(
       throw new Error("Missing surface output");
     return;
   }
-  if (typeof method.callback === "string") {
-    const callback = callbacks.get(method.callback.replace("callback.", ""));
-    if (!callback) throw new Error("Unknown callback");
-    const object = fields(callback.args).find((arg) => arg.type.startsWith("object."));
-    if (!object && chosen.kind === "void") return;
-    if (
-      chosen.kind === "handle" &&
-      chosen.source === GpuResultSource.callback &&
-      object?.type === `object.${chosen.object}`
-    )
-      return;
-    throw new Error("Callback result mismatch");
-  }
+  if (typeof method.callback === "string")
+    return checkCallbackResult(chosen, method.callback, callbacks);
   if (!method.returns && chosen.kind === "void") return;
   const returned = record(method.returns);
   if (
@@ -238,6 +207,25 @@ function checkResult(
     return;
   if (chosen.kind === "scalar" && returned.type === chosen.type) return;
   throw new Error("Undeclared C return");
+}
+
+/** A callback-delivered result must be the handle the pinned callback passes, or nothing. */
+function checkCallbackResult(
+  chosen: Result,
+  name: string,
+  callbacks: Map<string, Record<string, unknown>>,
+): void {
+  const callback = callbacks.get(name.replace("callback.", ""));
+  if (!callback) throw new Error("Unknown callback");
+  const object = fields(callback.args).find((arg) => arg.type.startsWith("object."));
+  if (!object && chosen.kind === "void") return;
+  if (
+    chosen.kind === "handle" &&
+    chosen.source === GpuResultSource.callback &&
+    object?.type === `object.${chosen.object}`
+  )
+    return;
+  throw new Error("Callback result mismatch");
 }
 
 function compileCall(
@@ -268,13 +256,7 @@ function compileCall(
   if (method.callback && !omitted.includes("callback_info"))
     throw new Error("Callback pointers must be omitted");
   const context = entry.context;
-  if (
-    context !== GpuCallContext.top &&
-    context !== GpuCallContext.encoder &&
-    context !== GpuCallContext.pass &&
-    context !== GpuCallContext.bundle
-  )
-    throw new Error("Bad call context");
+  if (!oneOf(Object.values(GpuCallContext), context)) throw new Error("Bad call context");
   let prefix: Field[] =
     chosen.kind === "handle" ? [field("result", `object.${chosen.object}`)] : [];
   if (token) prefix = prefix.concat([field("token", GpuWireType.token)]);
@@ -369,12 +351,7 @@ function validateLabel(
 }
 
 function spanArguments(args: Field[], adapter: Lowering): Field[] {
-  if (
-    adapter.kind !== GpuLoweringKind.writeBuffer &&
-    adapter.kind !== GpuLoweringKind.writeTexture &&
-    adapter.kind !== GpuLoweringKind.setImmediates
-  )
-    return args;
+  if (!("span" in adapter)) return args;
   const index = args.findIndex((arg) => arg.name === adapter.span.pointer);
   const pointer = args[index];
   const size = args[index + 1];
