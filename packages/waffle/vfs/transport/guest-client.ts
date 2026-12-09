@@ -97,6 +97,11 @@ import {
   WORD_KICK_ARMED,
   WORD_NAMESPACE_EPOCH,
   WORD_OPCODE,
+  WORD_GRANT_RIGHT_FD,
+  WORD_GRANT_RIGHT_HI,
+  WORD_GRANT_RIGHT_INCARNATION,
+  WORD_GRANT_RIGHT_LO,
+  GRANT_RIGHT_NONE,
   WORD_OWNER_EPOCH,
   WORD_PIN_DESC_ID,
   WORD_REPLY_EPOCH,
@@ -148,6 +153,10 @@ export class VfsGuestClient {
   private callerGeneration = 1;
   private nextIncarnation = 1;
   private activeIncarnation = 0;
+  /** The WASI right requests run under inside a `withGrantRight` scope (see `WORD_GRANT_RIGHT_*`). */
+  private grantRightFd = 0;
+  private grantRightIncarnation = 0;
+  private grantRight = GRANT_RIGHT_NONE;
   private activePinDescId = 0;
   private inFlight = false;
   private readonly statCache: GuestStatCache;
@@ -1290,6 +1299,9 @@ export class VfsGuestClient {
     atomicsStore(ctrl, WORD_AUX_LEN, auxLen);
     atomicsStore(ctrl, WORD_CANCEL, LaneCancel.NONE);
     atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, GUEST_FRAME_SEQ_START);
+    atomicsStore(ctrl, WORD_GRANT_RIGHT_FD, this.grantRightFd);
+    atomicsStore(ctrl, WORD_GRANT_RIGHT_INCARNATION, this.grantRightIncarnation);
+    storeI64(ctrl, WORD_GRANT_RIGHT_LO, WORD_GRANT_RIGHT_HI, this.grantRight);
     atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
     atomicsStore(ctrl, WORD_STATE, LaneState.REQUEST_READY);
     this.ringDoorbell();
@@ -1616,6 +1628,26 @@ export class VfsGuestClient {
   }
 
   /** Low-level synchronous SAB RPC hook for companion frontends (e.g. WASI FileSystem adapter). */
+  /**
+   * Run `run` with every request it makes authorized under WASI `right` on slot `fd` (at
+   * `incarnation`, `0`: any): the kernel refuses them unless the slot's exact grant holds it.
+   */
+  withGrantRight<T>(fd: number, incarnation: number, right: bigint, run: () => T): T {
+    const outerFd = this.grantRightFd;
+    const outerIncarnation = this.grantRightIncarnation;
+    const outerRight = this.grantRight;
+    this.grantRightFd = fd;
+    this.grantRightIncarnation = incarnation;
+    this.grantRight = right;
+    try {
+      return run();
+    } finally {
+      this.grantRightFd = outerFd;
+      this.grantRightIncarnation = outerIncarnation;
+      this.grantRight = outerRight;
+    }
+  }
+
   invokeSync(
     opcode: number,
     flags: number,

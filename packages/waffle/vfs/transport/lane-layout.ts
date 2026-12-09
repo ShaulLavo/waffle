@@ -77,6 +77,16 @@ export const WORD_KICK_ARMED = 34;
 export const WORD_REPLY_KICK_ARMED = 35;
 /** Mixed-poll VFS watch kick flag (`1` = guest wants a coalesced Page `watch-wake` -> `directory.wake`). */
 export const WORD_WATCH_KICK_ARMED = 36;
+/**
+ * The WASI right a request runs under, and the descriptor slot that must hold it in its exact grant
+ * (`GRANT_RIGHT_NONE` when the request names none). The kernel checks it when the request starts.
+ */
+export const WORD_GRANT_RIGHT_FD = 37;
+export const WORD_GRANT_RIGHT_INCARNATION = 38;
+export const WORD_GRANT_RIGHT_LO = 39;
+export const WORD_GRANT_RIGHT_HI = 40;
+/** `WORD_GRANT_RIGHT_*` of a request that names no WASI right. */
+export const GRANT_RIGHT_NONE = 0n;
 
 export const LaneState = {
   IDLE: 0,

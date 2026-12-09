@@ -882,6 +882,11 @@ export class VfsKernelDispatcher {
     if (req.opcode >= AuthorityOpcode.SPAWN_FDS) {
       throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may run authority opcodes");
     }
+    const grantRight = req.grantRight;
+    if (grantRight) {
+      const { fd, incarnation, right } = grantRight;
+      this.processTable.requireProcess(state.pid).fds.requireWasiRight(fd, incarnation, right);
+    }
     switch (req.opcode) {
       case VfsOpcode.FSTAT:
         return this.handleFstat(state, req);

@@ -839,7 +839,9 @@ export class Wasi {
       const entry = this.descriptors.get(fd);
       if (!entry) return EBADF;
       if ((entry.rightsBase & right) !== right) return ENOTCAPABLE;
-      return operation(entry.resource, ...args);
+      return this.descriptors.withGrantRight(entry, right, () =>
+        operation(entry.resource, ...args),
+      );
     };
   }
 

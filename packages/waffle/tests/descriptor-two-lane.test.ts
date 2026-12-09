@@ -305,6 +305,30 @@ test("B's cached file grant loses fd_filestat_get when A keeps only read and pol
   });
 });
 
+test("the kernel refuses a request whose right A drops between B's check and B's request", () => {
+  withSiblingLanes((a, b) => {
+    const fileA = a.pathOpen(3, "file", RIGHTS_ALL, 0n);
+    if (typeof fileA === "number") throw new Error(`open failed: ${fileA}`);
+    const fileB = warmInB(a, b, fileA.fd, "file");
+    const kernelFd = descriptorKernelFd(b.wasi.descriptors.get(fileB)!)!;
+
+    // B has validated its cached grant; A narrows the slot just before B's FSTAT reaches the kernel.
+    const client = b.fs.client;
+    const invoke = client.invokeSync.bind(client);
+    let narrowed = false;
+    client.invokeSync = (opcode, flags, arg0, ...rest) => {
+      if (opcode === VfsOpcode.FSTAT && arg0 === BigInt(kernelFd) && !narrowed) {
+        narrowed = true;
+        const kept = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE;
+        expect(a.call("fd_fdstat_set_rights", fileA.fd, kept, 0n)).toBe(0);
+      }
+      return invoke(opcode, flags, arg0, ...rest);
+    };
+    expect(b.call("fd_filestat_get", fileB, FILESTAT_OUT)).toBe(WASI_ENOTCAPABLE);
+    expect(narrowed).toBe(true);
+  });
+});
+
 /** Count the `DESCRIBE_SLOT` calls lane `lane` makes from now on. */
 function countDescribes(lane: Lane): { readonly count: number } {
   const client = lane.fs.client;

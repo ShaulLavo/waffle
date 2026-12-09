@@ -668,6 +668,16 @@ export class DescriptorTable {
     });
     return found;
   }
+  /**
+   * Run `run` (an operation `entry` was checked for under WASI `right`) so the kernel checks the
+   * right again against its slot's exact grant when each request starts.
+   */
+  withGrantRight<T>(entry: Descriptor, right: bigint, run: () => T): T {
+    const handle = resourceHandle(entry.resource);
+    const control = this.#control;
+    if (!control || handle === undefined || descriptorKernelFd(entry) === undefined) return run();
+    return control.withGrantRight(handle, right, run);
+  }
   /** The caller's live root capability, including any guest rights reductions. */
   rootPreopen(): Descriptor | undefined {
     const candidates: number[] = [];

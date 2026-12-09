@@ -382,6 +382,9 @@ export interface KernelBinding {
 export interface DescriptorControl {
   /** Inspect an open `FileHandle`, or `undefined` if unmanaged. */
   inspectHandle(handle: FileHandle): KernelBinding | undefined;
+  /** Run `run` with the kernel requests it makes authorized under WASI `right` by the exact grant
+   * of `handle`'s slot, which the kernel checks when each request starts. */
+  withGrantRight<T>(handle: FileHandle, right: bigint, run: () => T): T;
   /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
   retainHandle(handle: FileHandle): void;
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */

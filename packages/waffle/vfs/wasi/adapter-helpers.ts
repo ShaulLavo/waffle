@@ -29,11 +29,7 @@ import { EBADF } from "../../core/control/errno.js";
 import { FD_FLAG_CLOEXEC, type SlotDescription } from "../kernel/ofd.js";
 import type { SharedSlotSnapshot } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import {
-  describeSlot,
-  dupSlot,
-  narrowSlotGrant,
-} from "../transport/slot-description.js";
+import { describeSlot, dupSlot, narrowSlotGrant } from "../transport/slot-description.js";
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js";
 import {
   FcntlFdCmd,
@@ -444,6 +440,11 @@ export function createVfsDescriptorControl(
     inspectHandle: (handle) => {
       const info = host.inspectOpenHandle(handle);
       return info ? bindingFor(handle, info.fd, info.slotIncarnation, info.description) : undefined;
+    },
+    withGrantRight: (handle, right, run) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return run();
+      return client.withGrantRight(info.fd, info.slotIncarnation ?? 0, right, run);
     },
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
