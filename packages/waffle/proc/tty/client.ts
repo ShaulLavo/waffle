@@ -2,7 +2,7 @@ import {
   requireBootstrapClaim,
   type BootstrapClaimed,
 } from "../../core/control/bootstrap-claim.ts";
-import { type TtyDeviceIdentity, TtyDeviceKind } from "../../core/filesystem.js";
+import { TtyDeviceKind, type TtyDeviceIdentity } from "../../core/filesystem.js";
 import { EINTR } from "../../core/control/errno.ts";
 import { ProcessErrno, ProcessError } from "../../core/control/errors.ts";
 import { type ControlCells, controlLoad, isOwnerFaulted } from "../control.js";

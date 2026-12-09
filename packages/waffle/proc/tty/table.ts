@@ -37,7 +37,9 @@ export const TERMIOS_BYTES = 60;
 /** POSIX `struct winsize` wire size (4×u16: rows, cols, xpixel, ypixel). */
 export const WINSIZE_BYTES = 8;
 
-export type TtyRole = "master" | "slave";
+/** The two ends of a pseudo-terminal pair. */
+export const TtyRole = objectFreeze({ MASTER: "master", SLAVE: "slave" });
+export type TtyRole = (typeof TtyRole)[keyof typeof TtyRole];
 
 /** Canonical flags accepted by `tty_openpt`, `tty_open_peer`, and `TIOCGPTPEER`. */
 export const TtyOpenFlag = objectFreeze({
@@ -492,7 +494,7 @@ export class TtyTableView {
   }
   notificationCell(slot: number, role: TtyRole): Int32Array {
     const base = checkedSlot(slot) * SLOT_WORDS;
-    const word = base + (role === "master" ? W_MASTER_NOTIFY : W_SLAVE_NOTIFY);
+    const word = base + (role === TtyRole.MASTER ? W_MASTER_NOTIFY : W_SLAVE_NOTIFY);
     return typedArraySubarray(this.words, word, word + 1);
   }
   readSlot(slot: number): TtySlotSnapshot {
@@ -530,7 +532,7 @@ export class TtyTableView {
   readiness(slot: number, expectedGeneration: number, role: TtyRole): Readiness {
     const snap = this.readSlot(slot);
     if (!snap.live || snap.generation !== expectedGeneration >>> 0) return DEAD_READINESS;
-    return role === "master" ? snap.master : snap.slave;
+    return role === TtyRole.MASTER ? snap.master : snap.slave;
   }
 }
 

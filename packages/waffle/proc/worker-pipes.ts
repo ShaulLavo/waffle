@@ -24,7 +24,7 @@ import {
   type PipeSharedHandle,
 } from "./pipes.js";
 import { TtyEndpoint, type TtyEndpointTransport } from "./tty/endpoint.js";
-import type { TtyRole } from "./tty/table.js";
+import { TtyRole } from "./tty/table.js";
 import {
   workerProcessState,
   type WorkerDescriptorCodec,
@@ -116,7 +116,7 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
       if (isWorkerTtyDescriptorToken(token)) {
         requireBootstrapClaim(token);
         if (
-          (token.role !== "master" && token.role !== "slave") ||
+          (token.role !== TtyRole.MASTER && token.role !== TtyRole.SLAVE) ||
           !isSharedArrayBuffer(token.fdflags) ||
           sharedArrayBufferByteLength(token.fdflags) !== 4
         ) {

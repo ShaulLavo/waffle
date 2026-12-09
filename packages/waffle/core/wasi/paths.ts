@@ -11,6 +11,7 @@ import {
 import {
   isCooperativePath,
   permissionsFor,
+  TtyDeviceKind,
   type FileHandle,
   type FileStat,
   type ResolvedPath,
@@ -200,7 +201,7 @@ function openTtyDevice(
       return EFAULT;
     }
     state.memory.view().setUint32(out, fd, true);
-    if (device.kind === "pts" && !noctty) opened.acquireControllingTty?.();
+    if (device.kind === TtyDeviceKind.PTS && !noctty) opened.acquireControllingTty?.();
     return SUCCESS;
   } catch (error) {
     if (fd !== undefined && fd >= 0) state.descriptors.close(fd);
