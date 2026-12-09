@@ -447,7 +447,7 @@ export function recordSupervisorSignal(
   signal: number,
   localSignal: boolean,
 ): void {
-  if (record.result) return;
+  if (record.result || record.revoked) return;
   const delivery = requestSignal(record, signal, localSignal);
   if (delivery.action === "default" || delivery.action === "handled")
     record.signal = controlLoad(record.requestedSignal, 0);
@@ -509,7 +509,9 @@ export function disposeSupervisorTable(
   const records = Array.from(table.values());
   const retained = Array.from(table.jobValues()).some((job) => job.jobLifetime === "caller-fatal");
   const drained = retained ? records.map((record) => waitRecordRetirement(record)) : [];
-  for (const record of records) recordKill(record);
+  for (const record of records) {
+    if (!record.revoked) recordKill(record);
+  }
   for (const record of records) {
     if (table.get(record.pid) !== record) continue;
     finishSignaled(record.pid);
