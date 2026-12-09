@@ -2,6 +2,7 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import {
   KernelRequestType,
   RemoteMethod,
+  RemoteValueKind,
   type KernelWorkerRequest,
   type RemoteHandleArg,
   type RemoteObjectRef,
@@ -75,7 +76,7 @@ export class RemoteObjectTable {
   private nextHandle = 1;
 
   encode(value: unknown): RemoteValue {
-    if (!isRemotable(value)) return { kind: "value", value };
+    if (!isRemotable(value)) return { kind: RemoteValueKind.VALUE, value };
     const iterable = (value as Partial<AsyncIterable<unknown>>)[Symbol.asyncIterator];
     const target = iterable ? iterable.call(value) : value;
     const handle = this.nextHandle++;
@@ -87,7 +88,7 @@ export class RemoteObjectTable {
       props[name] = this.encode(record[name]);
     }
     const ref: RemoteObjectRef = { handle, props, iterator: iterable !== undefined };
-    return { kind: "remote", ref };
+    return { kind: RemoteValueKind.REMOTE, ref };
   }
 
   get(handle: number): object {
@@ -144,7 +145,7 @@ export class RemoteObjectTable {
     }
     // An ended watch finishes as an exhausted iterator does, consuming its handle.
     if (this.endedWatches.delete(handle) && (method === "next" || method === "return")) {
-      return { kind: "value", value: { done: true, value: undefined } };
+      return { kind: RemoteValueKind.VALUE, value: { done: true, value: undefined } };
     }
     const target = this.get(handle) as Record<string, unknown>;
     const fn = target[method];
@@ -164,9 +165,10 @@ export class RemoteObjectTable {
       throw error;
     }
     if (RELEASING_METHODS.has(method) || isFinishedStep(method, result)) this.release(handle);
-    if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
+    if (readInto)
+      return { kind: RemoteValueKind.READ, bytes: readInto.subarray(0, Number(result)) };
     const encoded = this.encode(result);
-    if (method === RemoteMethod.WATCH && encoded.kind === "remote") {
+    if (method === RemoteMethod.WATCH && encoded.kind === RemoteValueKind.REMOTE) {
       if (this.watchesEnded) return this.endedWatch(encoded.ref.handle, result as object);
       this.watches.add(encoded.ref.handle);
     }
@@ -177,7 +179,7 @@ export class RemoteObjectTable {
   private async endedWatch(handle: number, watch: object): Promise<RemoteValue> {
     this.release(handle);
     await closeRemote(watch).catch(() => {});
-    return { kind: "value", value: undefined };
+    return { kind: RemoteValueKind.VALUE, value: undefined };
   }
 
   private resolveArg(arg: unknown): unknown {

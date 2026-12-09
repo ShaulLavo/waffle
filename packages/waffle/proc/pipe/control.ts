@@ -8,6 +8,10 @@ import {
   objectFreeze,
 } from "../intrinsics.ts";
 
+/** The end of a pipe an endpoint holds: the reading end or the writing end. */
+export const PipeMode = objectFreeze({ READ: "read", WRITE: "write" } as const);
+export type PipeMode = (typeof PipeMode)[keyof typeof PipeMode];
+
 export const PipeErrno = objectFreeze({
   AGAIN: EAGAIN,
   BADF: EBADF,

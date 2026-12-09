@@ -1,10 +1,13 @@
 import { safeGpuNumber, wireArray, wireBytes, wireObject, type WireObject } from "./codec.js";
-import { objectFreeze } from "../../proc/intrinsics/core.js";
 import { gpuWholeMapSize, gpuStream } from "./generated/tables.js";
 import { nativeCall } from "./lowering.js";
 import type { CompletionOwner } from "./completions.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import { GpuCallError, GpuProtocolError, GpuResourceError } from "./protocol.js";
 
+/** Whether a mapped GPU buffer range was mapped for reading or for writing. */
+const MapMode = objectFreeze({ READ: "read", WRITE: "write" } as const);
+type Mode = (typeof MapMode)[keyof typeof MapMode];
 const MapStateKind = objectFreeze({
   UNMAPPED: "unmapped",
   DESTROYED: "destroyed",
@@ -12,8 +15,6 @@ const MapStateKind = objectFreeze({
   PENDING: "pending",
   MAPPED: "mapped",
 });
-
-type Mode = "read" | "write";
 type MapState =
   | {
       kind:
@@ -66,7 +67,7 @@ export class BufferMaps {
           ? {
               kind: MapStateKind.MAPPED,
               epoch: 0,
-              mode: "write",
+              mode: MapMode.WRITE,
               offset: 0,
               length: size,
               view: undefined,
@@ -124,7 +125,7 @@ export class BufferMaps {
       return { offset: integer(fields.offset), data: wireBytes(fields.data) };
     });
     const state = record.state;
-    if (ranges.length && (state.kind !== MapStateKind.MAPPED || state.mode !== "write"))
+    if (ranges.length && (state.kind !== MapStateKind.MAPPED || state.mode !== MapMode.WRITE))
       throw new GpuProtocolError("Writes require an active native write mapping");
     if (state.kind !== MapStateKind.MAPPED) {
       this.unmap(native);
@@ -236,7 +237,7 @@ function mapSuccess(owner: CompletionOwner, op: MapOperation): void {
   const state: Extract<MapState, { kind: typeof MapStateKind.MAPPED }> = {
     kind: MapStateKind.MAPPED,
     epoch: op.epoch ?? invalidMap(),
-    mode: mode === 1 ? "read" : "write",
+    mode: mode === 1 ? MapMode.READ : MapMode.WRITE,
     offset,
     length,
     view: undefined,

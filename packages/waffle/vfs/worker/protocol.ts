@@ -91,13 +91,21 @@ export interface RemoteObjectRef {
 export const RemoteMethod = objectFreeze({
   WATCH: "watch",
   READDIR: "readdir",
+  READ: "read",
+} as const);
+
+/** The `kind` of a value crossing the kernel boundary. */
+export const RemoteValueKind = objectFreeze({
+  VALUE: "value",
+  REMOTE: "remote",
+  READ: "read",
 } as const);
 
 /** One value crossing the kernel boundary: plain data, a kernel object, or read bytes. */
 export type RemoteValue =
-  | { readonly kind: "value"; readonly value: unknown }
-  | { readonly kind: "remote"; readonly ref: RemoteObjectRef }
-  | { readonly kind: "read"; readonly bytes: Uint8Array };
+  | { readonly kind: typeof RemoteValueKind.VALUE; readonly value: unknown }
+  | { readonly kind: typeof RemoteValueKind.REMOTE; readonly ref: RemoteObjectRef }
+  | { readonly kind: typeof RemoteValueKind.READ; readonly bytes: Uint8Array };
 
 /** Marks an argument that names a page-held proxy, resolved back to its kernel object. */
 export interface RemoteHandleArg {

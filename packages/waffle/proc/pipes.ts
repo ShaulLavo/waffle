@@ -43,6 +43,7 @@ import {
   waitChanged,
   notify,
   allocatePipeBuffer,
+  PipeMode,
   validLimit,
 } from "./pipe/control.js";
 import { RECORD_MASK, high, low, pack, recordCounter, ticketOrder } from "./pipe/cursor-word.js";
@@ -67,7 +68,7 @@ import {
   stampPipeLayout,
 } from "./pipe/ring.js";
 
-export { PipeErrno } from "./pipe/control.js";
+export { PipeErrno, PipeMode } from "./pipe/control.js";
 export {
   PipePublicationRegistry,
   attachPipePublicationRegistry,
@@ -82,7 +83,6 @@ export {
   type PoolLayout,
 } from "./pipe/ring.js";
 
-export type PipeMode = "read" | "write";
 export interface PipeOptions extends BootstrapClaimed {
   /** Each process owns one bounded ring. Capacity must be a power of two. */
   capacity?: number;
@@ -584,7 +584,7 @@ class PipeState {
    * end, not any one open description of it.
    */
   holds(pid: number, mode: PipeMode, slot: number, incarnation: number): boolean {
-    const ring = (mode === "write" ? this.writers : this.readers)[slot];
+    const ring = (mode === PipeMode.WRITE ? this.writers : this.readers)[slot];
     return (
       ring !== undefined &&
       !this.disposed &&
@@ -595,10 +595,10 @@ class PipeState {
     );
   }
   private checkedReservation(reservation: PipeReservation): PipeReservation {
-    const rings = reservation.mode === "write" ? this.writers : this.readers;
+    const rings = reservation.mode === PipeMode.WRITE ? this.writers : this.readers;
     if (
       reservation.pipeId !== this.id ||
-      (reservation.mode !== "read" && reservation.mode !== "write") ||
+      (reservation.mode !== PipeMode.READ && reservation.mode !== PipeMode.WRITE) ||
       !Number.isInteger(reservation.slot) ||
       reservation.slot < 0 ||
       reservation.slot >= rings.length
@@ -608,7 +608,7 @@ class PipeState {
   }
   /** Release one reference on a ring, freezing the ring when it was the last. */
   releaseSlot(mode: PipeMode, slot: number, incarnation: number): void {
-    const ring = (mode === "write" ? this.writers : this.readers)[slot]!;
+    const ring = (mode === PipeMode.WRITE ? this.writers : this.readers)[slot]!;
     if (ring.enter(incarnation)) {
       try {
         this.dropReference(ring, mode);
@@ -630,12 +630,12 @@ class PipeState {
   }
   private freezeRing(ring: Ring, mode: PipeMode): void {
     ring.freezeWriter();
-    if (mode !== "read") return;
+    if (mode !== PipeMode.READ) return;
     ring.freezeReader();
     if (!this.relay) ringForEach(this.writers, (source) => source.freezeReader());
   }
   private reserveSlot(pid: number, mode: PipeMode): PipeReservation {
-    const rings = mode === "write" ? this.writers : this.readers;
+    const rings = mode === PipeMode.WRITE ? this.writers : this.readers;
     // Deterministic probing makes simultaneous reservation of the SAME pid contend on the
     // same slot. Negative owner is an unpublished reservation, never a live writer/reader.
     let selected = -1;
@@ -668,17 +668,17 @@ class PipeState {
     if (selected < 0)
       throw new ProcessError(
         PipeErrno.NFILE,
-        `pipe ${mode} process limit reached: ${rings.length} slots are ${mode === "read" ? "live, unread, busy" : "live, busy"} or incarnation-exhausted`,
+        `pipe ${mode} process limit reached: ${rings.length} slots are ${mode === PipeMode.READ ? "live, unread, busy" : "live, busy"} or incarnation-exhausted`,
       );
     try {
       // Both sides publish identity before checking the other side. Concurrent first reader
       // and writer reservations cannot both miss registering the direct consumer's lease.
       // No producer can publish bytes until its reservation has returned the endpoint.
-      if (mode === "write" && !this.relay) {
+      if (mode === PipeMode.WRITE && !this.relay) {
         const reader = ringFind(this.readers, (candidate) => this.readerAlive(candidate));
         if (reader) rings[selected]!.bind(reader.owner, RingBindKind.CONSUMED);
       }
-      if (mode === "read") this.bindReader(pid);
+      if (mode === PipeMode.READ) this.bindReader(pid);
       this.signal();
       return { pipeId: this.id, pid, mode, slot: selected, incarnation };
     } catch (error) {
@@ -734,7 +734,7 @@ class PipeState {
     // Writers append after old committed records. The consumer keeps its cursor and pin;
     // counted sections exclude old producers even when committed bytes remain.
     if (
-      mode === "read" &&
+      mode === PipeMode.READ &&
       (ring.available !== 0 || recordCounter(ring.load(1)) !== recordCounter(ring.load(0)))
     )
       return undefined;
@@ -767,9 +767,9 @@ class PipeState {
       atomicsStore(ring.refs, 0, RingRefs.NONE);
       atomicsStore(ring.demand, 0, NO_DEMAND);
       ring.reopen(pid, RingBindKind.PUBLISHED);
-      if (mode === "read") ring.reopen(pid, RingBindKind.CONSUMED);
+      if (mode === PipeMode.READ) ring.reopen(pid, RingBindKind.CONSUMED);
       atomicsStore(ring.pid, 0, -pid);
-      if (mode === "read") this.switchToRelay();
+      if (mode === PipeMode.READ) this.switchToRelay();
       this.occupy(ring, pid, mode);
       return incarnation + 1;
     } catch (error) {
@@ -780,7 +780,7 @@ class PipeState {
   private occupy(ring: Ring, pid: number, mode: PipeMode): void {
     this.admit();
     ring.bind(pid, RingBindKind.PUBLISHED);
-    if (mode === "read") ring.bind(pid, RingBindKind.CONSUMED);
+    if (mode === PipeMode.READ) ring.bind(pid, RingBindKind.CONSUMED);
     else if (!this.relay) {
       const reader = ringFind(this.readers, (candidate) => this.readerAlive(candidate));
       if (reader) ring.bind(reader.owner, RingBindKind.CONSUMED);
@@ -792,7 +792,7 @@ class PipeState {
   }
   private abandon(ring: Ring, pid: number, mode: PipeMode): void {
     ring.freezeWriter();
-    if (mode === "read") ring.freezeReader();
+    if (mode === PipeMode.READ) ring.freezeReader();
     atomicsStore(ring.refs, 0, RingRefs.FROZEN);
     atomicsStore(ring.pid, 0, pid);
     this.signal();
@@ -815,8 +815,8 @@ class PipeState {
     const revokeRings = (rings: readonly Ring[], readers: boolean): void => {
       ringForEach(rings, (ring) => this.revokeRing(ring, pid, readers));
     };
-    if (mode === "read") revokeRings(this.readers, true);
-    else if (mode === "write") revokeRings(this.writers, false);
+    if (mode === PipeMode.READ) revokeRings(this.readers, true);
+    else if (mode === PipeMode.WRITE) revokeRings(this.writers, false);
     else {
       revokeRings(this.writers, false);
       revokeRings(this.readers, true);
@@ -860,7 +860,7 @@ export class PipeEndpoint implements Stream {
     this.flags = new Int32ArrayConstructor(fdflags, 0, 1);
   }
   private get ring(): Ring {
-    return (this.mode === "write" ? this.state.writers : this.state.readers)[this.slot]!;
+    return (this.mode === PipeMode.WRITE ? this.state.writers : this.state.readers)[this.slot]!;
   }
   get live(): boolean {
     return (
@@ -921,7 +921,7 @@ export class PipeEndpoint implements Stream {
     this.state.releaseSlot(this.mode, this.slot, this.incarnation);
   }
   tryWrite(chunks: readonly Uint8Array[]): number {
-    if (this.mode !== "write" || !this.live) return -PipeErrno.BADF;
+    if (this.mode !== PipeMode.WRITE || !this.live) return -PipeErrno.BADF;
     if (!length(chunks)) return 0;
     if (!this.state.hasReaders())
       return this.state.readerHangup() ? -PipeErrno.PIPE : -PipeErrno.AGAIN;
@@ -935,7 +935,7 @@ export class PipeEndpoint implements Stream {
     return result;
   }
   tryRead(chunks: readonly Uint8Array[]): number {
-    if (this.mode !== "read" || !this.live) return -PipeErrno.BADF;
+    if (this.mode !== PipeMode.READ || !this.live) return -PipeErrno.BADF;
     if (!length(chunks)) return 0;
     if (this.state.relay) return this.readDelivery(chunks);
     const source = this.state.source(false);
@@ -983,7 +983,7 @@ export class PipeEndpoint implements Stream {
   }
   readiness(): Readiness {
     if (!this.live) return this.closedReadiness();
-    if (this.mode === "write") {
+    if (this.mode === PipeMode.WRITE) {
       const writable = this.state.hasReaders() && this.ring.writable;
       return {
         readable: false,
@@ -998,7 +998,7 @@ export class PipeEndpoint implements Stream {
     return { readable: nbytes > 0 || hangup, writable: false, hangup, nbytes };
   }
   private closedReadiness(): Readiness {
-    return { readable: this.mode === "read", writable: false, hangup: true, nbytes: 0 };
+    return { readable: this.mode === PipeMode.READ, writable: false, hangup: true, nbytes: 0 };
   }
   async waitReaderHangup(): Promise<void> {
     for (;;) {
@@ -1023,7 +1023,7 @@ export class PipeEndpoint implements Stream {
         // must not starve the supervisor's bounded relay task.
         if (
           key === "readable" &&
-          this.mode === "read" &&
+          this.mode === PipeMode.READ &&
           this.state.relay &&
           !this.ring.available &&
           atomicsLoad(this.ring.demand, 0) > NO_DEMAND &&
@@ -1434,7 +1434,7 @@ export class SharedPipe {
     return this.state.closed;
   }
   ringCount(mode: PipeMode): number {
-    return mode === "write" ? this.state.maxWriters : this.state.maxReaders;
+    return mode === PipeMode.WRITE ? this.state.maxWriters : this.state.maxReaders;
   }
   reserve(pid: number, mode: PipeMode): PipeReservation {
     return this.state.reserve(pid, mode);
@@ -1481,7 +1481,7 @@ export function attachPipeEndpoint(
     options.sharedDirectoryWake === true,
     options.interrupted,
   );
-  const limit = handle.mode === "write" ? state.maxWriters : state.maxReaders;
+  const limit = handle.mode === PipeMode.WRITE ? state.maxWriters : state.maxReaders;
   if (!Number.isInteger(handle.slot) || handle.slot < 0 || handle.slot >= limit)
     throw new RangeError("invalid pipe slot");
   if (

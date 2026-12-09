@@ -1,7 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { DirectoryEntry, EntryVersion, NodeKind, PathStat } from "../types.js";
 import { NodeKinds } from "../../core/node-kinds.js";
-import { WatchBatchKind } from "../../core/watch-batch-kind.js";
+import { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js";
 
 export interface GuestWatchEvent {
   readonly type: "change" | "rename";
@@ -22,7 +22,7 @@ export type SerializedGuestWatchBatch =
  */
 export type SerializedGuestWatchEntry = { readonly id: number } & (
   | SerializedGuestWatchBatch
-  | { readonly kind: "read"; readonly events: readonly [] }
+  | { readonly kind: typeof WatchDrainKind.READ; readonly events: readonly [] }
 );
 
 const utf8Encoder = new TextEncoder();

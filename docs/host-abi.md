@@ -1044,8 +1044,10 @@ process loses, and it does not return. The one exception is a Phase 1 fork child
 commits the simulated child's exit by `SIGABRT` and returns `+1`, the pending-landing indicator,
 so the parent's `fork_restore()` runs as after any other child-mode terminal trigger. Any other
 signal with mode `9` returns `-28` (`EINVAL`).
-libc's `abort()` calls it after its own handler pass, matching POSIX: a handler that returns
-does not keep the process alive.
+libc's `abort()` is `runtime_proc.signal(SIGABRT, 3)` (`RAISE`), which runs an installed handler
+only when `SIGABRT` is deliverable (not blocked or ignored), then `ABORT`, which ends the process
+whenever the raise returns. It blocks nothing and writes no `sigaction` state, and neither a
+handler that returns nor a blocked `SIGABRT` keeps the process alive, matching POSIX and Linux.
 
 `runtime_proc.claim_signal(info_ptr: u32) -> i32` rejects typed-thread members with `-52`
 (`ENOSYS`), validates a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,

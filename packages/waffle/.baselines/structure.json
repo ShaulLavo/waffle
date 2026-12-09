@@ -9,16 +9,6 @@
       "key": "scattered-string-domain .::exec",
       "allowance": 5,
       "reason": "raw \"exec\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::read",
-      "allowance": 32,
-      "reason": "raw \"read\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::write",
-      "allowance": 20,
-      "reason": "raw \"write\" literals predate scattered-string-domain; move them into a named const domain"
     }
   ]
 }

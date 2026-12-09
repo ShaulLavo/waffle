@@ -56,6 +56,7 @@ import {
   type PosixSocketKey,
   type ProcessContextRef,
   RemoteMethod,
+  RemoteValueKind,
   type RemoteObjectRef,
   type RemoteValue,
   type ReservedSocketSlot,
@@ -1223,8 +1224,8 @@ export class VfsWorkerHostClient {
   }
 
   private revive(value: RemoteValue): unknown {
-    if (value.kind === "value") return value.value;
-    if (value.kind === "read") return value.bytes;
+    if (value.kind === RemoteValueKind.VALUE) return value.value;
+    if (value.kind === RemoteValueKind.READ) return value.bytes;
     return this.remoteObject(value.ref);
   }
 
@@ -1254,7 +1255,7 @@ export class VfsWorkerHostClient {
     if (name === RemoteMethod.WATCH || name === RemoteMethod.READDIR) {
       return (...args: unknown[]) => this.remoteIterable(handle, name, args);
     }
-    if (name === "read") {
+    if (name === RemoteMethod.READ) {
       return async (into: unknown, ...rest: unknown[]) => {
         const target = into as Uint8Array;
         const bytes = (await this.callRemote(

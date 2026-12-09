@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { OpenAccess } from "../core/open-access.js";
 import { SeekWhence } from "../core/seek-whence.js";
 import type { VfsLockManager } from "./locks.js";
 import { assertUnsealedForContent, assertWritableMount } from "./permissions.js";
@@ -287,7 +288,7 @@ export function createOpenFileHandle(
       }),
     read: (into, opts) => {
       ensureOpen();
-      if (shared.access === "write") {
+      if (shared.access === OpenAccess.WRITE) {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
       }
       if (opts?.offset !== undefined) {
@@ -303,7 +304,7 @@ export function createOpenFileHandle(
     },
     readFramed: (maxBytes, chunkSize, onChunk, opts) => {
       ensureOpen();
-      if (shared.access === "write") {
+      if (shared.access === OpenAccess.WRITE) {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for reading"));
       }
       if (maxBytes <= 0 || chunkSize <= 0) return Promise.resolve(0);
@@ -338,7 +339,7 @@ export function createOpenFileHandle(
     },
     write: (bytes, opts) => {
       ensureOpen();
-      if (shared.access === "read") {
+      if (shared.access === OpenAccess.READ) {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
       }
       if (opts?.offset !== undefined) {
@@ -358,7 +359,7 @@ export function createOpenFileHandle(
     },
     writeFramed: (pullFrame, opts) => {
       ensureOpen();
-      if (shared.access === "read") {
+      if (shared.access === OpenAccess.READ) {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"));
       }
       const stageBuf = opts?.stageBuffer;
@@ -477,10 +478,10 @@ export function createOpenFileHandle(
 
 function validateLockAccess(access: OpenOptions["access"], request: LockRequest): void {
   if (request.style === LockStyle.FLOCK) return;
-  if (request.type === "shared" && access === "write") {
+  if (request.type === "shared" && access === OpenAccess.WRITE) {
     throw new VfsErrnoError(Errno.EBADF, "Read lock requires readable descriptor");
   }
-  if (request.type === "exclusive" && access === "read") {
+  if (request.type === "exclusive" && access === OpenAccess.READ) {
     throw new VfsErrnoError(Errno.EBADF, "Write lock requires writable descriptor");
   }
 }
@@ -532,7 +533,7 @@ async function truncateOfd(
   size: bigint,
   growOnly: boolean,
 ): Promise<void> {
-  if (shared.access === "read") {
+  if (shared.access === OpenAccess.READ) {
     throw new VfsErrnoError(Errno.EINVAL, "Not open for writing");
   }
   assertWritableMount(shared.mount.flags);
