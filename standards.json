@@ -133,7 +133,7 @@
           // Launched in a separate process: Bun, Node --expose-gc, or Node with a real kernel Worker.
           "tests/child-diagnostic-worker.ts",
           "tests/fixtures/{descriptor-lookups,root-return-gc,stable-memory-reader}.ts",
-          "tests/fixtures/{exec,kernel-exit}-node-control.ts",
+          "tests/fixtures/{exec,kernel-dispose,kernel-exit}-node-control.ts",
           "tests/fixtures/{browser-cell-clone,private-authority-cases}.ts",
           "tests/fixtures/wait-async-{waiter,notifier}.ts",
           "tests/fixtures/size-flows/entry.ts",

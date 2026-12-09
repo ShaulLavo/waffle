@@ -81,8 +81,9 @@ class PageOpfsWorker implements PageOpfsIo {
     // Marked before `terminate()` so a synchronous `close` handler does not report a spurious loss
     // or re-enter `stop()`. Reverted if `terminate()` throws so disposal can retry.
     this.stopRequested = true;
+    let stopped: unknown;
     try {
-      retiring.terminate();
+      stopped = retiring.terminate();
     } catch (error) {
       this.stopRequested = false;
       throw error;
@@ -103,7 +104,7 @@ class PageOpfsWorker implements PageOpfsIo {
     }
     if (this.watchingClose) return;
     if (this.exitWatch?.ready) {
-      this.exitWatch.lifetime.expectExit();
+      this.exitWatch.lifetime.expectExit(stopped);
       return;
     }
     this.markUnprovable();
