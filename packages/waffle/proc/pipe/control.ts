@@ -17,6 +17,26 @@ export const PipeErrno = objectFreeze({
   PIPE: EPIPE,
 });
 
+/** Word indexes of a pipe's control array (`PipeState.control`). */
+export const PipeControl = objectFreeze({
+  RELAY: 0,
+  SUPERVISOR: 2,
+  DISPOSED: 3,
+  STAGED: 4,
+  GENERATION: 5,
+});
+/** Values of the flag words: the control flags and an endpoint's lifetime cell. */
+export const PipeFlag = objectFreeze({ CLEAR: 0, SET: 1 });
+/** Admission generation that no endpoint can enter any more. */
+export const PIPE_CLOSED_GENERATION = -1;
+/** Values of a ring's reference-count word (`Ring.refs`). */
+export const RingRefs = objectFreeze({ NONE: 0, FIRST: 1, FROZEN: -1 });
+/** A ring's owner word while no process holds the slot. */
+export const RING_UNOWNED = 0;
+/** A reader's demand word while it wants no bytes, and the relay's staged-byte word when empty. */
+export const NO_DEMAND = 0;
+export const NO_STAGED = 0;
+
 let defaultWake: Int32Array | undefined;
 export function defaultPipeWake(): Int32Array {
   return (defaultWake ??= new Int32ArrayConstructor(new SharedArrayBufferConstructor(4)));

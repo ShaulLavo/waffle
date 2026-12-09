@@ -6,7 +6,7 @@ import {
   type Descriptor,
 } from "../core/descriptors.js";
 import { allocateSharedControl } from "../memory/control.ts";
-import { type ControlCells, controlLoad } from "./control.js";
+import { type ControlCells, controlLoad, isOwnerFaulted } from "./control.js";
 import {
   createDirectory,
   directoryState,
@@ -75,10 +75,6 @@ export interface ForkLaneContext {
   readonly postMessage: (message: WorkerProcessMessage) => void;
   readonly allocateShared?: (length: number) => SharedArrayBuffer;
   readonly registerRevocation?: (hook: () => void) => () => void;
-}
-
-function isOwnerFaulted(fault: SharedArrayBuffer): boolean {
-  return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
 }
 
 export function hasLiveDirectorySibling(

@@ -14,7 +14,7 @@ import {
   typedArrayLength,
 } from "../intrinsics.ts";
 import type { PipeEndpointHandle, PipeOptions } from "../pipes.js";
-import { PipeErrno } from "./control.js";
+import { NO_DEMAND, PipeErrno, RingRefs } from "./control.js";
 import {
   ALLOCATED,
   HIGH,
@@ -463,7 +463,7 @@ class PageMap {
     return this.reserved >= 0 && (!this.reservedBusy(0) || !this.reservedBusy(1));
   }
   private clear(page: number, entry: bigint): boolean {
-    if (atomicsCompareExchange(this.entries, page, entry, 0n) !== entry) return false;
+    if (atomicsCompareExchange(this.entries, page, entry, NO_ENTRY) !== entry) return false;
     const id = low(entry) - 1;
     if (id < this.pool.shared) this.pool.give(id);
     return true;
@@ -512,6 +512,13 @@ function distance(written: bigint, read: bigint): number {
 
 /** Ring mapping word after its pipe retired: the ring's local cursors hold the frozen copy. */
 const RETIRED = -1;
+/** Ring mapping word before any pipe cell is mapped for the cursor. */
+const UNMAPPED = 0;
+/** Page-table entry and process-reservation words while nothing occupies them. */
+const NO_ENTRY = 0n;
+const NO_RESERVATION = 0n;
+/** Index of the consumed cursor in the mapping words. */
+const CONSUMED_CURSOR = 1;
 export interface PipeRecord {
   ticket: bigint;
   end: number;
@@ -637,12 +644,12 @@ export class Ring {
   }
   beginReservation(owner: number, pid: number): bigint | undefined {
     const reservation = pack(pid, owner || HOST_RESERVATION);
-    const previous = atomicsCompareExchange(this.reservation, 0, 0n, reservation);
-    if (previous === 0n) return reservation;
+    const previous = atomicsCompareExchange(this.reservation, 0, NO_RESERVATION, reservation);
+    if (previous === NO_RESERVATION) return reservation;
     if (low(previous) === pid) throw new Error("pipe process reservation is in progress");
   }
   releaseReservation(reservation: bigint): void {
-    atomicsCompareExchange(this.reservation, 0, reservation, 0n);
+    atomicsCompareExchange(this.reservation, 0, reservation, NO_RESERVATION);
   }
   get abandoned(): boolean {
     return atomicsLoad(this.reservation, 0) === ABANDONED_RESERVATION;
@@ -663,7 +670,7 @@ export class Ring {
     // Keep any committed bytes and mappings. An interrupted reopen may still hold an old pin.
     this.freezeWriter();
     if (reader) this.freezeReader();
-    atomicsStore(this.refs, 0, -1);
+    atomicsStore(this.refs, 0, RingRefs.FROZEN);
     atomicsStore(this.pid, 0, RECLAIMING);
     return true;
   }
@@ -756,7 +763,7 @@ export class Ring {
     // drop the mapping's hold as soon as the mapping names this cell.
     this.registry.enter(ref);
     atomicsOr(cell, 0, atomicsLoad(local, 0));
-    if (atomicsCompareExchange(this.mapping, at, 0, ref + 1) === 0)
+    if (atomicsCompareExchange(this.mapping, at, UNMAPPED, ref + 1) === UNMAPPED)
       atomicsOr(cell, 0, atomicsLoad(local, 0));
     else this.registry.leave(ref);
     this.registry.leave(ref);
@@ -769,7 +776,7 @@ export class Ring {
   }
   /** Whether retirement reached this ring's consumed cursor, the last one it retires. */
   get retired(): boolean {
-    return atomicsLoad(this.mapping, 1) === RETIRED;
+    return atomicsLoad(this.mapping, CONSUMED_CURSOR) === RETIRED;
   }
   private retireCursor(at: 0 | 1): void {
     const local = at ? this.localConsumed : this.localPublished;
@@ -820,7 +827,10 @@ export class Ring {
     this.freeze(1);
   }
   request(count: number): boolean {
-    return atomicsCompareExchange(this.demand, 0, 0, Math.min(count, this.capacity)) === 0;
+    return (
+      atomicsCompareExchange(this.demand, 0, NO_DEMAND, Math.min(count, this.capacity)) ===
+      NO_DEMAND
+    );
   }
   head(): PipeRecord | undefined {
     const words = splitWord(this.load(1));

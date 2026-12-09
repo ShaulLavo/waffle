@@ -5,11 +5,10 @@ import {
 import type { TtyDeviceIdentity } from "../../core/filesystem.js";
 import { EINTR } from "../../core/control/errno.ts";
 import { ProcessErrno, ProcessError } from "../../core/control/errors.ts";
-import { type ControlCells, controlLoad } from "../control.js";
+import { type ControlCells, controlLoad, isOwnerFaulted } from "../control.js";
 import {
   atomicsLoad,
   atomicsWait,
-  Int32ArrayConstructor,
   isSharedArrayBuffer,
   sharedArrayBufferByteLength,
   typedArrayBuffer,
@@ -79,10 +78,6 @@ export interface OwnerTtyLaneContext {
   parkIfStopped?(): void;
 }
 
-function ownerFaulted(fault: SharedArrayBuffer): boolean {
-  return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
-}
-
 function tryCancelRequest(
   lane: TtyRequestLane,
   id: number,
@@ -95,7 +90,7 @@ function tryCancelRequest(
 }
 
 function checkOwnerLaneBounds(ctx: OwnerTtyLaneContext): void {
-  if (ownerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
+  if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
   if (controlLoad(ctx.admission) !== ctx.generation)
     throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
 }
