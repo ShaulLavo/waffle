@@ -199,7 +199,7 @@ describe("registry publication", () => {
     bucket.objects.set(key, original!);
 
     // A pre-existing archive stored gzipped with a Content-Encoding decodes to the declared bytes,
-    // but clients would decode the archive's own gzip, so it is refused.
+    // but the registry contract forbids a Content-Encoding on archives, so it is refused.
     const archiveKey = releaseKey(tag, "waffle-os-sed-0.0.92.tgz");
     const archive = bucket.objects.get(archiveKey)!;
     bucket.objects.set(archiveKey, {

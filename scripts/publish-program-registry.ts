@@ -204,7 +204,7 @@ export async function uploadOnce(
 /** Reads an object back as a consumer does. R2 compresses text and JSON on the wire when the
  * client accepts gzip, and fetch decodes it, so `sha256` covers the bytes consumers see. R2 never
  * compresses archives on the wire, so an archive's Content-Encoding can only be stored metadata,
- * which would make clients decode the archive's own gzip bytes. */
+ * which the registry contract forbids: archives are served as their own bytes. */
 async function readBack(origin: RegistryOrigin, object: RegistryObject): Promise<void> {
   const { response, bytes } = await origin.get(object.key);
   assert.equal(response.status, httpStatus.ok, `${object.key}: readback HTTP ${response.status}`);
