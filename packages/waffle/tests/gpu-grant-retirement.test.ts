@@ -30,6 +30,20 @@ function write(open: GraphicsOpen, name: string, fields: unknown) {
     writer.writer.release();
   }
 }
+/** Consumes one completion record; a guest uses a requested handle only after its completion. */
+function completion(open: GraphicsOpen): () => boolean {
+  const replies = new RecordRing(open.replies, 16);
+  const reply = new Uint8Array(replies.capacity);
+  return () => replies.readInto(reply).kind === "record";
+}
+async function turnUntil(rig: ReturnType<typeof taskService>, done: () => boolean) {
+  for (let index = 0; index < 100; index++) {
+    if (done()) return;
+    await rig.turn();
+    await Bun.sleep(0);
+  }
+  throw new Error("GPU service did not reach the expected outcome");
+}
 function taskService(root: object, access: ServiceAccess = serviceAccess()) {
   const tasks: (() => void)[] = [];
   const replies: GpuServiceReply[] = [];
@@ -144,20 +158,23 @@ for (const { cleanupFails, slow } of mapFillCases)
       peer = open(2);
     currentRig().service.receive({ type: "open", grant: 1, open: original, surfaces: [] });
     currentRig().service.receive({ type: "open", grant: 2, open: peer, surfaces: [] });
+    // An expired 4 ms slice can split a request's replay and settlement across turns.
+    const completed = completion(original);
     write(original, "instance.request_adapter", {
       receiver: ROOT,
       result: handle(2),
       token: 1,
       options: null,
     });
-    await rig.turn();
+    await turnUntil(rig, completed);
     write(original, "adapter.request_device", {
       receiver: handle(2),
       result: handle(3),
       token: 2,
       descriptor: null,
     });
-    await rig.turn();
+    await turnUntil(rig, completed);
+    expect(rig.connections[0]?.replay.handles.native(handle(3), "device")).toBe(device);
     write(original, "device.create_buffer", {
       receiver: handle(3),
       result: handle(4),
@@ -177,11 +194,12 @@ for (const { cleanupFails, slow } of mapFillCases)
       options: null,
     });
     await rig.turn();
-    // Each connection's slice has a 4 ms budget, so a slow runner can reach map_async in a later
-    // turn. The cap only catches a hang.
-    for (let n = 0; n < 100 && !mapStarted; n++) await rig.turn();
+    // Each connection's slice has a 4 ms budget, so a slow runner can reach map_async, or the
+    // peer's first read, in a later turn. The cap only catches a hang.
+    const peerTail = () => Atomics.load(new Int32Array(peer.commands), 2);
+    for (let n = 0; n < 100 && !(mapStarted && peerTail() > 0); n++) await rig.turn();
     expect(mapStarted).toBe(true);
-    expect(Atomics.load(new Int32Array(peer.commands), 2)).toBeGreaterThan(0);
+    expect(peerTail()).toBeGreaterThan(0);
     mapped.resolve();
     await settle();
     expect(ranges).toBe(1);
@@ -258,14 +276,6 @@ function writeBytes(open: GraphicsOpen, bytes: Uint8Array): void {
 }
 async function turns(rig: ReturnType<typeof taskService>, count = 6): Promise<void> {
   for (let index = 0; index < count; index++) await rig.turn();
-}
-async function turnUntil(rig: ReturnType<typeof taskService>, done: () => boolean) {
-  for (let index = 0; index < 100; index++) {
-    if (done()) return;
-    await rig.turn();
-    await Bun.sleep(0);
-  }
-  throw new Error("GPU service did not reach the expected outcome");
 }
 function failures(error: unknown): unknown[] {
   return error instanceof AggregateError ? error.errors.flatMap(failures) : [error];
@@ -348,9 +358,7 @@ for (const mode of ["release", "retirement"] as const) {
         reader.access,
       );
       const original = open();
-      const replies = new RecordRing(original.replies, 16);
-      const reply = new Uint8Array(replies.capacity);
-      const completed = () => replies.readInto(reply).kind === "record";
+      const completed = completion(original);
       rig.service.receive({ type: "open", grant: 1, open: original, surfaces: [] });
       write(original, "instance.request_adapter", {
         receiver: ROOT,
