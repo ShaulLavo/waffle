@@ -194,7 +194,7 @@ const LOCK_WHENCE = ["set", "current", "end"] as const;
 
 export function releasePosixHandle(state: WasiState, resource: Resource): void {
   if (resource.kind !== "file" && resource.kind !== "directory") return;
-  const tracked = state.posixLockedHandles?.delete(resource.handle) === true;
+  const tracked = state.posixLockedHandles.delete(resource.handle);
   const locks = state.opts.fs.locks;
   if (!locks || !tracked) return;
   locks.releasePosix(resource.handle, state.opts.pid ?? 1);
@@ -210,7 +210,7 @@ export function releaseUninheritedPosixLocks(state: WasiState, keptFds: Readonly
   for (let i = 0; i < closedResources.length; i++) {
     releasePosixHandle(state, closedResources[i]!);
   }
-  state.posixLockedHandles?.clear();
+  state.posixLockedHandles.clear();
 }
 
 /** runtime_fs.fd_flock: advisory whole-file lock (flock(2)), OFD-scoped. */
@@ -319,7 +319,7 @@ export function fdLock(
       markResourceOfdLocked(resource, owner);
       return err;
     }
-    (state.posixLockedHandles ??= new Set()).add(resource.handle);
+    state.posixLockedHandles.add(resource.handle);
     return err;
   };
   if (!blocking) {

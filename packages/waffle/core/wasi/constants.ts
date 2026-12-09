@@ -250,7 +250,7 @@ export interface WasiState {
   readonly descriptors: DescriptorTable;
   memory: MemoryViews;
   watches?: GuestWatchTable;
-  posixLockedHandles?: Set<FileHandle>;
+  readonly posixLockedHandles: Set<FileHandle>;
   rootedSnapshot?: boolean;
   literalRoot?: number;
   openTtyDevice?: TtyDeviceOpener;
