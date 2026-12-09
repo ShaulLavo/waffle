@@ -3,7 +3,7 @@ import type { Wasi } from "../../core/index.js";
 import { waitStatus } from "../../proc/outcome.js";
 import { describeStartError } from "../../proc/start-diagnostic.ts";
 import { startFailure } from "../../proc/start-failure.js";
-import { ProcessExitKind, type ProcessExit } from "../../proc/types.js";
+import { FIRST_IMAGE_GENERATION, ProcessExitKind, type ProcessExit } from "../../proc/types.js";
 import type { VfsRuntimeClient as FilesystemClient } from "../../vfs/runtime-bridge.js";
 import type { RuntimeWorkerMessage, SleepMode, WorkerResult } from "./contracts.js";
 import { WorkerMessageType } from "./message-types.js";
@@ -11,8 +11,6 @@ import { WorkerMessageType } from "./message-types.js";
 // How a finished runtime Worker reports: its exit or start-failure message to the page, and the
 // error text it writes as a diagnostic.
 
-/** The generation of a process's first image; exec replacements count up from it. */
-const FIRST_IMAGE_GENERATION = 1;
 /** The exit status of a first image that failed after entering its program. */
 const EXIT_STATUS_FAILURE = 1;
 /** The exit status of a failure before entry, or of a replacement image that failed. */
