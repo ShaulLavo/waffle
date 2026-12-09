@@ -1,19 +1,9 @@
 {
   "entries": [
     {
-      "key": "scattered-string-domain .::call",
-      "allowance": 2,
-      "reason": "raw \"call\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::current",
       "allowance": 14,
       "reason": "raw \"current\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::entry",
-      "allowance": 3,
-      "reason": "raw \"entry\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
       "key": "scattered-string-domain .::error",
@@ -26,13 +16,8 @@
       "reason": "raw \"exec\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
-      "key": "scattered-string-domain .::none",
-      "allowance": 4,
-      "reason": "raw \"none\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::pending",
-      "allowance": 9,
+      "allowance": 8,
       "reason": "raw \"pending\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {

@@ -26,7 +26,7 @@ import { decodeWasmLimits } from "../memory/limits.ts";
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 26;
+export const INTERRUPT_REWRITER_REVISION = 27;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -43,10 +43,12 @@ export const INTERRUPT_REWRITER_REVISION = 26;
  * turned from an object/shared library into an executable module.
  */
 export type { InterruptRewriteProfile };
-type InterruptCheckpointPolicy = "countdown" | "entry";
+/** When the injected host check runs: on a countdown of backward branches, or on function entry. */
+const CheckpointPolicy = { COUNTDOWN: "countdown", ENTRY: "entry" } as const;
+type InterruptCheckpointPolicy = (typeof CheckpointPolicy)[keyof typeof CheckpointPolicy];
 
 export const INTERRUPT_INTERVAL = 4096;
-export const INTERRUPT_POLICY = "countdown" as const satisfies InterruptCheckpointPolicy;
+export const INTERRUPT_POLICY = CheckpointPolicy.COUNTDOWN;
 
 export interface InterruptRewriteOptions {
   /** Only supervised threads replace native Wasm waits with tracked host waits. */
@@ -708,7 +710,8 @@ function rewriteSettings(options: InterruptRewriteOptions) {
   const policy = options.policy ?? INTERRUPT_POLICY;
   if (!Number.isInteger(interval) || interval < 1 || interval > 0x7fffffff)
     fail("interval must be a positive i32");
-  if (policy !== "countdown" && policy !== "entry") fail("unknown checkpoint policy");
+  if (policy !== CheckpointPolicy.COUNTDOWN && policy !== CheckpointPolicy.ENTRY)
+    fail("unknown checkpoint policy");
   return { interval, policy, supervised, addedImports };
 }
 
@@ -997,7 +1000,8 @@ function rewriteCodeSection(
   if (bodies !== functionCount) fail("function/code count mismatch");
   const addedBodies = (supervised ? 2 : 0) + (importedStartIndex === undefined ? 0 : 1);
   codeWriter.u32(bodies + addedBodies);
-  const entry = policy === "entry" ? hostCheck(importedFunctions) : context.checkpoint;
+  const entry =
+    policy === CheckpointPolicy.ENTRY ? hostCheck(importedFunctions) : context.checkpoint;
   const startGate = hostCheck(importedFunctions);
   for (let i = 0; i < bodies; i++) {
     const body = new Reader(codeReader.take(codeReader.u32()));

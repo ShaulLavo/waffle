@@ -16,6 +16,7 @@ import {
   type Readiness,
   type Stream,
 } from "../../core/descriptors.js";
+import { objectFreeze } from "../intrinsics/core.js";
 import { EFAULT, ENOSYS } from "../../core/control/errno.js";
 import { RestartClass, type RestartClassValue } from "../../core/control/signal-restart.js";
 import type { FileSystem } from "../../core/filesystem.js";
@@ -135,10 +136,18 @@ export function pollRestartClass(
   return RestartClass.SYS;
 }
 
+/** What a filesystem-backed subscription is waiting on: nothing, an in-flight read or write, or a file. */
+export const FilesystemWait = objectFreeze({
+  PENDING: "pending",
+  FILE: "file",
+  NONE: "none",
+} as const);
+export type FilesystemWait = (typeof FilesystemWait)[keyof typeof FilesystemWait];
+
 export interface PollScanCallbacks {
   checkFatal(): void;
   readiness(sub: Subscription, timeout: number): Readiness | null;
-  pollFilesystemWait(sub: Subscription): "pending" | "file" | "none";
+  pollFilesystemWait(sub: Subscription): FilesystemWait;
 }
 
 export function scanPollSubscriptions(
@@ -171,8 +180,8 @@ export function scanPollSubscriptions(
     }
     if (!hasFsSignal) continue;
     const fsWait = callbacks.pollFilesystemWait(sub);
-    if (fsWait === "none") allFs = false;
-    else if (fsWait === "pending") {
+    if (fsWait === FilesystemWait.NONE) allFs = false;
+    else if (fsWait === FilesystemWait.PENDING) {
       waitOnFs = true;
       sawFile = true;
     } else sawFile = true;

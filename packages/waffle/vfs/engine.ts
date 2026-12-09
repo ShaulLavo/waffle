@@ -104,6 +104,7 @@ import {
   type VfsExecutableProbe,
   type VolumeId,
   DriverKind,
+  RootBinding,
 } from "./types.js";
 import { VfsWatchManager } from "./watch.js";
 import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js";
@@ -452,7 +453,7 @@ export class VfsEngine {
     );
     const { inode, mount } = target;
     if (inode.kind === NodeKinds.DIRECTORY) {
-      const root = await this.bindRoot(target, { binding: "inode" }, caller);
+      const root = await this.bindRoot(target, { binding: RootBinding.INODE }, caller);
       return { kind: NodeKinds.DIRECTORY, inode, mount, root } as const;
     }
     if (inode.kind === NodeKinds.SYMLINK) {
