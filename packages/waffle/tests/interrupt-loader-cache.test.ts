@@ -76,16 +76,18 @@ async function heldJoin(
   cache: InterruptModuleCache,
   observer: ReturnType<typeof observeCache>,
   bytes: Uint8Array,
-): Promise<WebAssembly.Module[]> {
+): Promise<readonly [WebAssembly.Module, WebAssembly.Module]> {
   const compiler = heldCompiler();
-  const loads = [cache.compile(bytes)];
+  const producer = cache.compile(bytes);
+  const loads = [producer];
   try {
     await compiler.entered(0);
     const joined = observer.next("join");
-    loads.push(cache.compile(bytes));
+    const joiner = cache.compile(bytes);
+    loads.push(joiner);
     await joined;
     await compiler.close(loads);
-    return await Promise.all(loads);
+    return await Promise.all([producer, joiner]);
   } finally {
     await compiler.close(loads);
     compiler.spy.mockRestore();
