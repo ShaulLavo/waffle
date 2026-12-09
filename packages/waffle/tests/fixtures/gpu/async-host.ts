@@ -2,6 +2,7 @@ import { FixtureProtocolHost } from "../../gpu-fixture-host.js";
 import { decodeCall, wireHandle, wireNumber } from "../../../browser/gpu/codec.js";
 import { gpuStream } from "../../../browser/gpu/generated/tables.js";
 import { encodeGpuStruct } from "../../../tooling/gpu-stream-layout.js";
+import { record } from "../../../tooling/gpu-stream-model.js";
 
 export type AsyncReplyFault =
   | "none"
@@ -138,7 +139,7 @@ export class AsyncProtocolHost extends FixtureProtocolHost {
     // A bad chain is injected as bytes so the encoder cannot reject it before C sees it.
     if (this.asyncFault === "output-chain" && (opcode === 107 || opcode === 114)) {
       const output = opcode === 107 ? value.info : value.adapter_info;
-      if (typeof output === "object" && output !== null) Reflect.set(output, "next_in_chain", []);
+      if (typeof output === "object" && output !== null) record(output).next_in_chain = [];
     }
     let bytes = encodeGpuStruct(gpuStream, `query_${opcode}`, value);
     if (this.asyncFault === "output-chain" && opcode === 107)

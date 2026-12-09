@@ -548,7 +548,9 @@ async function withSharedSiblings(run: (ctx: SiblingContext) => Promise<void>): 
         contextKey: context.contextKey,
         contextIncarnation: context.contextIncarnation,
         ownerToken: 1,
-        endpoints: [{ endpointId, cloexec: false, nonBlock: false, rights: SOCKET_RIGHTS }],
+        endpoints: [
+          { endpointId, datagram: false, cloexec: false, nonBlock: false, rights: SOCKET_RIGHTS },
+        ],
       });
       return { fd: installed!.fd, incarnation: installed!.slotIncarnation };
     };

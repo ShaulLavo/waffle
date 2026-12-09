@@ -2,7 +2,7 @@ import { objectFreeze } from "../proc/intrinsics/core.js";
 import { NodeKinds } from "./node-kinds.js";
 import type { SeekWhence } from "./seek-whence.js";
 import { SyntheticName } from "./synthetic-names.js";
-import type { SlotClosed } from "./slot-closed.js";
+import { SLOT_CLOSED, type SlotClosed } from "./slot-closed.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -358,6 +358,8 @@ export interface SlotCacheSnapshot {
   readonly endpointId?: number;
   readonly cloexec: boolean;
   readonly nonBlock?: boolean;
+  /** The kernel published the slot's socket endpoint as a datagram socket. */
+  readonly datagram?: boolean;
   readonly access: number;
 }
 
@@ -380,6 +382,8 @@ export interface SlotGrantView {
   readonly generation: number;
   readonly slotIncarnation: number;
   readonly cloexec: boolean;
+  /** The slot's socket endpoint is a datagram socket; false for every other kind. */
+  readonly datagram: boolean;
   /** The slot's direct-plane access bits at `generation`. */
   readonly access: number;
   readonly rightsBase: bigint;
@@ -540,6 +544,24 @@ export interface DescriptorControl {
     inheriting: bigint,
     options?: { readonly preopen?: string; readonly kernelRights?: boolean },
   ): SlotGrantView | number;
+}
+
+/**
+ * Whether `handle`'s kernel socket is a datagram socket, as the kernel published it. A stable slot
+ * read answers without a request. When a concurrent publish keeps the slot from reading stably, it
+ * asks the kernel for the slot's description, which blocks on the lane. The type never changes for
+ * the life of the description, so callers resolve it once, where blocking is allowed, and keep it.
+ * `undefined` only when the slot is closed, replaced or unreachable.
+ */
+export function resolveSocketDatagram(
+  control: DescriptorControl,
+  handle: FileHandle,
+): boolean | undefined {
+  const slot = control.readSlot(handle);
+  if (slot === SLOT_CLOSED) return undefined;
+  if (slot?.datagram !== undefined) return slot.datagram;
+  const described = control.describeGrant(handle);
+  return typeof described === "number" ? undefined : described.datagram;
 }
 
 /** Advisory whole-file lock operations matching sys/file.h (flock(2)). */

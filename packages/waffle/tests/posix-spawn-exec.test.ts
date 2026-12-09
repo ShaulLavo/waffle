@@ -3788,7 +3788,10 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         FD_RIGHT_SET_FLAGS |
         FD_RIGHT_POLL |
         FD_RIGHT_SOCK_SHUTDOWN;
-      const sockOfd = new CanonicalOfd({ kind: "socket-end", endpointId: 990 }, { label: "sock" });
+      const sockOfd = new CanonicalOfd(
+        { kind: "socket-end", endpointId: 990, datagram: false },
+        { label: "sock" },
+      );
       const sockKfd = h.processTable.requireProcess(100).fds.install(sockOfd, {
         cloexec: false,
         rights: fullKernelSocketRights,

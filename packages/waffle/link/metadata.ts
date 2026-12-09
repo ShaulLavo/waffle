@@ -1,5 +1,6 @@
 import {
   WASM_MEMORY_NAME,
+  WasmCustomSection,
   WasmImportKind,
   WasmImportModule,
   WasmSection,
@@ -178,18 +179,17 @@ function importMemory(
 
 /** A plain core defines its memory and table; a relocatable image imports exactly one of each. */
 function requireImportedLayout(
-  reader: Reader,
+  member: string,
   relocatable: boolean,
   core: boolean,
   memories: number,
   tables: number,
 ): void {
   if (!relocatable && (memories || tables))
-    invalid(reader.member, "core must define its own memory and table");
-  if (memories > 1 || tables > 1)
-    invalid(reader.member, "multiple memories/tables are unsupported");
+    invalid(member, "core must define its own memory and table");
+  if (memories > 1 || tables > 1) invalid(member, "multiple memories/tables are unsupported");
   if (relocatable && (memories !== 1 || tables !== 1))
-    invalid(reader.member, `${core ? "core" : "side"} requires one imported memory and table`);
+    invalid(member, `${core ? "core" : "side"} requires one imported memory and table`);
 }
 
 function imports(
@@ -235,7 +235,7 @@ function imports(
         invalid(reader.member, "tags and unknown import kinds are unsupported");
     }
   }
-  requireImportedLayout(reader, relocatable, core, memories, tables);
+  requireImportedLayout(reader.member, relocatable, core, memories, tables);
   reader.done();
   return { globals, functions };
 }
@@ -575,7 +575,7 @@ function readSections(bytes: Uint8Array, member: string) {
       continue;
     }
     const name = section.name();
-    if (name === "dylink.0" && !linking) linking = dylink(section);
+    if (name === WasmCustomSection.Dylink0 && !linking) linking = dylink(section);
     else if (LINKING_SECTION.test(name)) invalid(member, `unsupported custom section ${name}`);
   }
   if (sections.has(WasmSection.Start)) invalid(member, "true Wasm start sections are unsupported");

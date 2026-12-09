@@ -1,10 +1,12 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { GPU_TERMINAL } from "../browser/gpu/protocol.ts";
 import { LogicalAppend } from "../browser/gpu/transport.ts";
 import { DescriptorLowering } from "../browser/gpu/lowering.ts";
 import { blob, encoded, h, release } from "./fixtures/gpu/bundle-query-fixture.ts";
 import { drain, rig, send, RecordingTarget } from "./fixtures/gpu/core-fixture.ts";
 import expected from "./fixtures/gpu/copy-draw-expected.json";
+
+afterEach(() => mock.restore());
 
 function recording() {
   const target = new RecordingTarget();
@@ -211,7 +213,7 @@ for (const name of ["source_offset", "destination_offset", "size"]) {
 test("invalid objects stay native and real exceptions remain call exceptions without releasing aliases", () => {
   const { connection, target, calls, replies, texture } = recording();
   try {
-    Reflect.set(target.encoder, "copyTextureToTexture", () => {
+    spyOn(target.encoder, "copyTextureToTexture").mockImplementation(() => {
       throw new TypeError("WebIDL conversion");
     });
     send(connection, blob(0x1001, 6, vectors(3, 4)));

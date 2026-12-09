@@ -206,7 +206,7 @@ test("SLOT_WORDS=5 publishes SLOT_INCARNATION and guards same-OFD dup2 replaceme
   const pinWords = new Int32Array(new SharedArrayBuffer(16));
   const table = new ProcessFdTable(100, undefined, { slotTable: slots });
 
-  const ofd = new CanonicalOfd({ kind: "socket-end", endpointId: 77 });
+  const ofd = new CanonicalOfd({ kind: "socket-end", endpointId: 77, datagram: false });
   const origFd = table.install(ofd, { rights: ALL_SOCKET_KERNEL_RIGHTS });
   const origEntry = table.require(origFd);
   const origInc = slotIncarnationOf(origEntry.slotId);
@@ -306,6 +306,7 @@ test("I1: lastFdClosed fires immediately while pagePinWords holds pin; onLastRef
         endpoints: [
           {
             endpointId: 501,
+            datagram: false,
             cloexec: false,
             nonBlock: false,
             rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -355,6 +356,7 @@ test("I1: lastFdClosed fires immediately while pagePinWords holds pin; onLastRef
         endpoints: [
           {
             endpointId: 502,
+            datagram: false,
             cloexec: false,
             nonBlock: false,
             rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -417,6 +419,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
       const committed = await sharedFs.host.commitSocketSlot({
         reservationId: reserved.reservationId,
         endpointId: 601,
+        datagram: false,
         cloexec: true,
         nonBlock: true,
         rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -442,6 +445,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
         sharedFs.host.commitSocketSlot({
           reservationId: r2.reservationId,
           endpointId: 602,
+          datagram: false,
           cloexec: false,
           nonBlock: false,
           rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -465,6 +469,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
         sharedFs.host.commitSocketSlot({
           reservationId: rOwnerA.reservationId,
           endpointId: 603,
+          datagram: false,
           cloexec: false,
           nonBlock: false,
           rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -488,6 +493,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
           endpoints: [
             {
               endpointId: 6031,
+              datagram: false,
               cloexec: false,
               nonBlock: false,
               rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -499,6 +505,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
       const committedB = await sharedFs.host.commitSocketSlot({
         reservationId: rOwnerB.reservationId,
         endpointId: 604,
+        datagram: false,
         cloexec: false,
         nonBlock: false,
         rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -514,6 +521,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
           endpoints: [
             {
               endpointId: 605,
+              datagram: false,
               cloexec: false,
               nonBlock: false,
               rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -526,6 +534,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
       // Atomic EMFILE check: fill up to MAX_OPEN_FDS_PER_PROCESS - 1 in one batch, then installSocketFds(2) leaves 0 partial slots.
       const fillerEndpoints = Array.from({ length: MAX_OPEN_FDS_PER_PROCESS - 3 }, (_, i) => ({
         endpointId: 10_000 + i,
+        datagram: false,
         cloexec: false,
         nonBlock: false,
         rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -544,12 +553,14 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
           endpoints: [
             {
               endpointId: 610,
+              datagram: false,
               cloexec: false,
               nonBlock: false,
               rights: ALL_SOCKET_KERNEL_RIGHTS,
             },
             {
               endpointId: 611,
+              datagram: false,
               cloexec: false,
               nonBlock: false,
               rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -593,6 +604,7 @@ test("I2: per-binding socket aliases, independent rights attenuation, live fdfla
         endpoints: [
           {
             endpointId: 701,
+            datagram: false,
             cloexec: false,
             nonBlock: false,
             rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -780,12 +792,14 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
         endpoints: [
           {
             endpointId: 801,
+            datagram: false,
             cloexec: false,
             nonBlock: false,
             rights: FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_POLL | FD_RIGHT_SET_FLAGS,
           },
           {
             endpointId: 802,
+            datagram: false,
             cloexec: true,
             nonBlock: false,
             rights: ALL_SOCKET_KERNEL_RIGHTS,
@@ -992,11 +1006,41 @@ test("I7: fork rebinding atomically rejects different-OFD and same-OFD dup2 repl
         contextIncarnation: ctx.contextIncarnation,
         ownerToken: 1,
         endpoints: [
-          { endpointId: 901, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
-          { endpointId: 902, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
-          { endpointId: 903, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
-          { endpointId: 904, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
-          { endpointId: 905, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          {
+            endpointId: 901,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+          {
+            endpointId: 902,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+          {
+            endpointId: 903,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+          {
+            endpointId: 904,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+          {
+            endpointId: 905,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
         ],
       });
 
@@ -1115,10 +1159,34 @@ test("I2: dup2 atomically verifies expectedSrcIncarnation on same-OFD and differ
         contextIncarnation: ctx.contextIncarnation,
         ownerToken: 1,
         endpoints: [
-          { endpointId: 960, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
-          { endpointId: 961, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
-          { endpointId: 962, cloexec: false, nonBlock: false, rights: FD_RIGHT_READ },
-          { endpointId: 963, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          {
+            endpointId: 960,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+          {
+            endpointId: 961,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+          {
+            endpointId: 962,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: FD_RIGHT_READ,
+          },
+          {
+            endpointId: 963,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
         ],
       });
 
@@ -1187,9 +1255,27 @@ test("I2: dup2 atomically verifies expectedSrcIncarnation on same-OFD and differ
         contextIncarnation: ctx.contextIncarnation,
         ownerToken: 1,
         endpoints: [
-          { endpointId: 964, cloexec: false, nonBlock: false, rights: FD_RIGHT_READ },
-          { endpointId: 965, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
-          { endpointId: 966, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          {
+            endpointId: 964,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: FD_RIGHT_READ,
+          },
+          {
+            endpointId: 965,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+          {
+            endpointId: 966,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
         ],
       });
       raceTable.attachKernelControl({
@@ -1333,9 +1419,27 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
         contextIncarnation: ctx.contextIncarnation,
         ownerToken: 1,
         endpoints: [
-          { endpointId: 970, cloexec: false, nonBlock: false, rights: FD_RIGHT_READ },
-          { endpointId: 971, cloexec: false, nonBlock: false, rights: FD_RIGHT_READ },
-          { endpointId: 972, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          {
+            endpointId: 970,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: FD_RIGHT_READ,
+          },
+          {
+            endpointId: 971,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: FD_RIGHT_READ,
+          },
+          {
+            endpointId: 972,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
         ],
       });
       const h1 = parentFs.adoptKernelFd(s1!.fd, "socket");
@@ -1530,13 +1634,32 @@ test("exact posix_spawn and exact exec preserve canonical socket inheritance, du
         endpoints: [
           {
             endpointId: 980,
+            datagram: false,
             cloexec: false,
             nonBlock: false,
             rights: FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_POLL,
           },
-          { endpointId: 981, cloexec: false, nonBlock: false, rights: FD_RIGHT_READ },
-          { endpointId: 982, cloexec: true, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
-          { endpointId: 983, cloexec: false, nonBlock: false, rights: ALL_SOCKET_KERNEL_RIGHTS },
+          {
+            endpointId: 981,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: FD_RIGHT_READ,
+          },
+          {
+            endpointId: 982,
+            datagram: false,
+            cloexec: true,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
+          {
+            endpointId: 983,
+            datagram: false,
+            cloexec: false,
+            nonBlock: false,
+            rights: ALL_SOCKET_KERNEL_RIGHTS,
+          },
         ],
       });
       const h1 = parentFs.adoptKernelFd(s1!.fd, "socket");

@@ -78,8 +78,8 @@ test("generator rejects altered label target, receiver context and optional C ar
     const changed = structuredClone(selection);
     const call = changed.calls.find((call) => call.name === "buffer.set_label");
     if (!call) throw new Error("Missing label selection");
-    if ("context" in change) Reflect.set(call, "context", change.context);
-    else Reflect.set(call.lowering, "target", change.target);
+    if ("context" in change) record(call).context = change.context;
+    else record(call.lowering).target = change.target;
     expect(() => compileSchema(yaml, changed)).toThrow("Label lowering");
   }
   const changed = structuredClone(yaml);
@@ -91,7 +91,7 @@ test("generator rejects altered label target, receiver context and optional C ar
     .map(record)
     .find((method) => method.name === "set_label");
   if (!label) throw new Error("Missing pinned label");
-  Reflect.set(record(list(label.args)[0]), "optional", true);
+  record(list(label.args)[0]).optional = true;
   expect(() => compileSchema(changed, selection)).toThrow("required YAML label");
 });
 

@@ -134,6 +134,32 @@ writeFileSync(guest, Uint8Array.from(header.concat([0, featurePayload.length], f
 assert.throws(() => optimizer.optimizeProgram({ source: guest, destination: resolve(root, "out.wasm"), verify() {} }), /Unsupported program target feature/);
 `;
 
+const prepareRemedy = "run `bun run prepare:package` after the final commit";
+
+/** The pack copies the gitignored tools `prepare` staged; fail with the remedy when they are stale. */
+function assertPreparedForHead(): string {
+  const staged = join(packageRoot, "tooling/program");
+  const receiptPath = join(staged, "program-transformer.json");
+  assert.ok(existsSync(receiptPath), `Missing ${receiptPath}; ${prepareRemedy}.`);
+  const head = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: repository,
+    encoding: "utf8",
+  }).trim();
+  const { commit } = JSON.parse(readFileSync(receiptPath, "utf8")) as { commit: string };
+  assert.equal(
+    commit,
+    head,
+    `Packaged program tools were prepared from ${commit}, but HEAD is ${head}; ${prepareRemedy}.`,
+  );
+  for (const file of programToolSources)
+    assert.deepEqual(
+      readFileSync(join(staged, file)),
+      readFileSync(join(repository, "tools", file)),
+      `Packaged tooling/program/${file} differs from tools/${file}; ${prepareRemedy}.`,
+    );
+  return head;
+}
+
 function checkWorkspacePrepare(scratch: string, installed: string): void {
   const workspace = join(scratch, "packages/waffle");
   cpSync(installed, workspace, { recursive: true });
@@ -159,6 +185,7 @@ function checkWorkspacePrepare(scratch: string, installed: string): void {
 test(
   "packed build tools work without the repository in Node, Bun and a typed consumer",
   () => {
+    const head = assertPreparedForHead();
     const scratch = mkdtempSync(join(tmpdir(), "waffle-build-tools-"));
     try {
       const installed = join(scratch, "node_modules/@waffle-os/runtime");
@@ -189,10 +216,7 @@ test(
       const provenance = JSON.parse(
         readFileSync(join(installed, "tooling/program/program-transformer.json"), "utf8"),
       );
-      assert.equal(
-        provenance.commit,
-        execFileSync("git", ["rev-parse", "HEAD"], { cwd: repository, encoding: "utf8" }).trim(),
-      );
+      assert.equal(provenance.commit, head);
       // A consumer repository must not become the transformer's provenance.
       execFileSync("git", ["init", "--quiet"], { cwd: scratch });
       execFileSync(
