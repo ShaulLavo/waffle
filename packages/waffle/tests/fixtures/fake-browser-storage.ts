@@ -100,6 +100,8 @@ class FakeTransaction {
   onabort: (() => void) | null = null;
   private readonly ops: (() => void)[] = [];
   private aborted = false;
+  /** The abort records no `error`, as a browser may report one. */
+  private errorless = false;
   private finished = false;
 
   constructor(private readonly db: FakeDatabase) {
@@ -120,6 +122,11 @@ class FakeTransaction {
     if (this.finished) throw new DOMException("Transaction finished", "InvalidStateError");
     this.aborted = true;
   }
+  /** `abort()`, leaving `error` null through `onabort`. */
+  abortWithoutError(): void {
+    this.abort();
+    this.errorless = true;
+  }
   private async run(): Promise<void> {
     const snapshot = new Map(Array.from(this.db.stores, ([name, data]) => [name, new Map(data)]));
     while (this.ops.length > 0 && !this.aborted) {
@@ -132,7 +139,7 @@ class FakeTransaction {
       return;
     }
     for (const [name, data] of snapshot) this.db.stores.set(name, data);
-    this.error ??= new DOMException("Transaction aborted", "AbortError");
+    if (!this.errorless) this.error ??= new DOMException("Transaction aborted", "AbortError");
     this.onabort?.();
   }
   private runOp(op: () => void): void {

@@ -1,4 +1,7 @@
-import { VfsKernelWorkerHost } from "../../vfs/worker/kernel-worker.js";
+import {
+  VfsKernelWorkerHost,
+  type KernelWorkerHostOptions,
+} from "../../vfs/worker/kernel-worker.js";
 import type { AuthorityRequest } from "../../vfs/transport/authority-lane.js";
 import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js";
 import type { SpawnHost } from "../../vfs/worker/spawn-host.js";
@@ -19,12 +22,16 @@ export interface KernelWorkerFakeOptions {
    * owner and leaves the kernel running.
    */
   readonly onStop?: () => void;
+  /** Strategies for the kernel host each Worker runs. */
+  readonly host?: KernelWorkerHostOptions;
 }
 
 export interface KernelWorkerFake {
   /** The real kernel host. Tests use it for owner-only setup the page API does not offer. */
   readonly kernel: VfsKernelWorkerHost;
   request(body: KernelWorkerBody): Promise<unknown>;
+  /** Posts one kernel message to the page. Tests replace it to drop or follow replies. */
+  deliver(data: unknown): void;
 }
 
 /**
@@ -51,12 +58,21 @@ export function useKernelWorkerLocation(): () => void {
 export function kernelWorkerClass(options: KernelWorkerFakeOptions = {}) {
   let nextSetupId = -1;
   return class KernelWorker implements KernelWorkerFake {
-    onmessage: ((event: MessageEvent) => void) | null = null;
+    #onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
-    readonly kernel = new VfsKernelWorkerHost((event) => this.deliver(event));
+    readonly kernel = new VfsKernelWorkerHost((event) => this.deliver(event), options.host);
 
     constructor() {
       options.onStart?.();
+    }
+
+    /** The page's message handler. An accessor, so a subclass can wrap what the page assigns. */
+    get onmessage(): ((event: MessageEvent) => void) | null {
+      return this.#onmessage;
+    }
+
+    set onmessage(handler: ((event: MessageEvent) => void) | null) {
+      this.#onmessage = handler;
     }
 
     addEventListener(): void {}
@@ -90,7 +106,7 @@ export function kernelWorkerClass(options: KernelWorkerFakeOptions = {}) {
         await this.request({ type: "writeFile", path, bytes: new Uint8Array(), mode: 0o755 });
     }
 
-    private deliver(data: unknown): void {
+    deliver(data: unknown): void {
       queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data })));
     }
   };

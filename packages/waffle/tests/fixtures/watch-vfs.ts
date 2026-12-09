@@ -82,7 +82,8 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
       real.close(id);
     },
   };
-  Object.defineProperty(fs, "watches", { value: source, configurable: true });
+  const adapter: { watches?: WatchFileSystem } = fs;
+  adapter.watches = source;
   const module = watchGuestModule();
   /** One WASI instance over `fs`; several share its session as two programs over one client do. */
   const process = () => {

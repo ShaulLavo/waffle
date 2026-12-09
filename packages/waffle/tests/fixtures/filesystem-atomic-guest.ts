@@ -1,4 +1,6 @@
 import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
+import { VfsGuestClient } from "../../vfs/transport/guest-client.js";
+import { VfsWasiFileSystem } from "../../vfs/wasi/adapter.js";
 import { atomicHost } from "./wasi-atomic-host";
 
 interface GuestRequest {
@@ -56,28 +58,36 @@ function inodeOf(host: ReturnType<typeof atomicHost>, fs: VfsRuntimeClient, fd: 
  * through. Counting `Atomics.wait` calls would not work: the guest skips a wait whenever the
  * kernel has already answered, so under load the write could finish without parking.
  */
-function parkInsideWrite(fs: VfsRuntimeClient, size: number, gate: Int32Array): void {
+function parkInsideWrite(connection: VfsConnection, size: number, gate: Int32Array): void {
+  // Frame 1 travels with the request; the first continuation is frame 2.
+  const beforeWriteFrame = (frameSeq: number) => {
+    if (frameSeq !== 3) return;
+    self.postMessage({ writing: true });
+    Atomics.wait(gate, 0, 0);
+  };
+  const fs = new VfsWasiFileSystem(
+    new VfsGuestClient({
+      laneId: connection.laneId,
+      sab: connection.sab,
+      doorbellPort: connection.port,
+      ownerEpoch: connection.ownerEpoch,
+      caller: connection.caller,
+      attachGeneration: connection.attachGeneration,
+      slotTable: connection.slotTable,
+      beforeWriteFrame,
+    }),
+    connection.machineId !== undefined ? { machineId: connection.machineId } : {},
+  );
   const host = atomicHost(fs);
   const opened = host.open("shared");
   if (opened.error) throw new Error(`open failed: ${opened.error}`);
   host.iovecs([new Uint8Array(size).fill(90)]);
-  const client = Reflect.get(fs, "client") as object;
-  const origSend = Reflect.get(client, "sendNextWriteFrame") as (...args: unknown[]) => boolean;
-  let handoffs = 0;
-  Reflect.set(client, "sendNextWriteFrame", (...args: unknown[]) => {
-    if (++handoffs === 2) {
-      Reflect.set(client, "sendNextWriteFrame", origSend);
-      self.postMessage({ writing: true });
-      Atomics.wait(gate, 0, 0);
-    }
-    return origSend.apply(client, args);
-  });
   try {
     const error = host.calls.fd_write!(opened.fd, 0, 1, 1024);
     self.postMessage({ error, written: host.view().getUint32(1024, true), errors: host.errors });
   } finally {
-    Reflect.set(client, "sendNextWriteFrame", origSend);
     host.wasi.descriptors.dispose();
+    fs.close();
   }
 }
 
@@ -124,8 +134,12 @@ self.onmessage = (event: MessageEvent<GuestRequest | "write">) => {
     return;
   }
   const request = event.data;
-  const fs = new VfsRuntimeClient(request.connection);
   const sizes = request.sizes ?? [];
+  if (request.scenario === "parkwrite") {
+    parkInsideWrite(request.connection, sizes[0]!, new Int32Array(request.gate!));
+    return;
+  }
+  const fs = new VfsRuntimeClient(request.connection);
   switch (request.scenario) {
     case "create": {
       const racer = new VfsRuntimeClient(request.racer!);
@@ -139,10 +153,6 @@ self.onmessage = (event: MessageEvent<GuestRequest | "write">) => {
     }
     case "enospc":
       writeUntilFull(fs, sizes[0]!);
-      fs.dispose();
-      return;
-    case "parkwrite":
-      parkInsideWrite(fs, sizes[0]!, new Int32Array(request.gate!));
       fs.dispose();
       return;
     default:
