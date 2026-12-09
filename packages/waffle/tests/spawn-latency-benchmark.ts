@@ -17,7 +17,9 @@ import {
 // `SpawnLatencyWorkload`). Bun runs the default Workers in-process; browser engines use one
 // cross-origin-isolated page each. The last run of each workload also samples memory.
 //   bun tests/spawn-latency-benchmark.ts [--runs N] [--spawns N] [--workload none|file|exec|pipe-cold|pipe-steady|raw-file|pipeline]
-//     [--serve PORT] [bun] [chromium] [firefox] [webkit]
+//     [--entry] [--serve PORT] [bun] [chromium] [firefox] [webkit]
+// --entry (bun only) has each child log its entry time, adding spawn-to-entry medians; the
+// logging changes the child, so compare spawn-to-exit only between runs with the same mode.
 // --serve hosts a page that runs on load and reports back, for Safari on an iPhone simulator.
 const args = process.argv.slice(2);
 function take(name: string): string | undefined {
@@ -33,6 +35,9 @@ function count(name: string, fallback: number): number {
   return value;
 }
 const servePort = take("--serve");
+const entryIndex = args.indexOf("--entry");
+const entry = entryIndex >= 0;
+if (entry) args.splice(entryIndex, 1);
 const runs = count("--runs", 5);
 const spawns = count("--spawns", 200);
 const selected = take("--workload");
@@ -41,9 +46,11 @@ const workloads = selected
   : SPAWN_LATENCY_WORKLOADS;
 if (!workloads.length) throw new Error(`unknown workload ${selected}`);
 const targets = args.length || servePort !== undefined ? args : ["bun"];
+if (entry && targets.some((target) => target !== "bun"))
+  throw new Error("--entry measures the bun target only");
 const guests = new Map<SpawnLatencyWorkload, SpawnLatencyGuests>();
 for (const workload of workloads)
-  guests.set(workload, await compileSpawnLatencyGuests(spawns, workload));
+  guests.set(workload, await compileSpawnLatencyGuests(spawns, workload, entry));
 
 function median(values: readonly number[]): number {
   return values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)]!;
@@ -63,6 +70,12 @@ function summarize(
       spawns,
       spawnMedianUs: median(reports.map((report) => report.spawnMedianUs)),
       exitMedianUs: median(reports.map((report) => report.exitMedianUs)),
+      ...(entry
+        ? {
+            entryFirstMedianUs: median(reports.map((report) => report.entryFirstMedianUs ?? 0)),
+            entryLastMedianUs: median(reports.map((report) => report.entryLastMedianUs ?? 0)),
+          }
+        : {}),
       ...(memory.length ? { memoryBytes: memory.at(-1) } : {}),
       reports,
     }),
@@ -80,6 +93,7 @@ if (targets.includes("bun")) {
           fsWorker: new URL("../browser/fs-worker.ts", import.meta.url),
           preview1Worker: new URL("../browser/preview1-worker.ts", import.meta.url).href,
           ...(workload === "raw-file" ? { rawChild: true } : {}),
+          ...(entry ? { entry } : {}),
           ...(run === runs - 1 ? { memory: async () => process.memoryUsage().rss } : {}),
         }),
       );

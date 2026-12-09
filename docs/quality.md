@@ -213,11 +213,12 @@ base revision and, for a clean tree, the current revision; `breakdowns` contains
 both measured populations. Without `--base`, JSON is the full cccc report directly.
 
 The analyzer is [cccc v1.10.2](https://github.com/moznion/cccc/tree/v1.10.2).
-`cccc.toml` selects TypeScript/JavaScript, Rust and Go. The current repository has
-TypeScript and Rust source; Go is ready for future owned packages. Production code,
-tests, fixtures, tooling and site scripts are included. Vendored implementations,
-provenance snapshots, upstream copies, generated source, dependencies and build
-artifacts are excluded by the configuration. The generators and owned adapters
+It scores TypeScript/JavaScript, Rust and Go, the `standards codequality` default.
+The current repository has TypeScript and Rust source; Go is ready for future owned
+packages. Production code, tests, fixtures, tooling and site scripts are included.
+Vendored implementations, provenance snapshots, upstream copies, generated source,
+dependencies and build artifacts are excluded by the `codequality`-scoped `exclude`
+entries in the root `standards.json`. The generators and owned adapters
 remain in scope. Keep these exclusions tied to source ownership, not score size.
 
 The breakdowns retain production code, tests and tooling, then separate languages

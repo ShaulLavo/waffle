@@ -4,6 +4,12 @@ import wabt from "wabt";
 export const SPAWN_LATENCY_CHILD = "/bin/spawn-latency-true";
 export const SPAWN_LATENCY_CHAIN = "/bin/spawn-latency-exec";
 export const SPAWN_LATENCY_PARENT = "/bin/spawn-latency";
+/** With `entry`, every child appends its wall-clock entry time (u64 ns) here. */
+export const SPAWN_LATENCY_ENTRY_LOG = "/spawn-latency-entry.log";
+/** Bytes per spawn the parent writes: spawn return, reaped exit and, with `entry`, wall start. */
+export function spawnLatencySlot(entry: boolean): number {
+  return entry ? 24 : 16;
+}
 
 /**
  * - `none`: the child inherits no descriptors.
@@ -107,28 +113,34 @@ function childStdout(workload: SpawnLatencyWorkload, piped: boolean) {
   return [];
 }
 
+/** With `entry`, the child also keeps the `/` preopen to log its entry time. */
+function entryFds(entry: boolean) {
+  return entry ? [{ parent: 3, child: 3 }] : [];
+}
+
 /**
  * The parent spawns the child `count` times through `runtime_proc.spawn` and waits for each
  * child's job. For every spawn it records two u64 nanosecond spans, spawn return and spawn to
  * reaped exit, then writes the `count * 16` bytes to stdout.
  */
-function parentWat(count: number, workload: SpawnLatencyWorkload): string {
+function parentWat(count: number, workload: SpawnLatencyWorkload, entry: boolean): string {
   const piped = workload === "pipe-cold" || workload === "pipe-steady";
   const isPipeline = workload === "pipeline";
-  const fds = childStdout(workload, piped);
+  const slot = spawnLatencySlot(entry);
+  const fds = childStdout(workload, piped).concat(entryFds(entry));
   const child = request(SPAWN_LATENCY_CHILD, [SPAWN_LATENCY_CHILD], fds);
   // The chain keeps the `/` preopen so it can log each exec.
   const chain = request(SPAWN_LATENCY_CHAIN, [SPAWN_LATENCY_CHAIN], [{ parent: 3, child: 3 }]);
   const stage2 = request(
     SPAWN_LATENCY_CHILD,
     [SPAWN_LATENCY_CHILD],
-    [{ parent: PIPE_READ_FD, child: 0 }],
+    [{ parent: PIPE_READ_FD, child: 0 }].concat(entryFds(entry)),
   );
   const chainAt = 64 + child.length;
   const pathAt = chainAt + chain.length;
   const logAt = pathAt + FILE_PATH.length;
   const stage2At = logAt + CHAIN_LOG.length;
-  const pages = Math.ceil((RESULTS + count * 16) / 65536) + 1;
+  const pages = Math.ceil((RESULTS + count * slot) / 65536) + 1;
   const open =
     workload !== "file"
       ? ""
@@ -194,12 +206,13 @@ function parentWat(count: number, workload: SpawnLatencyWorkload): string {
     (loop $spawns
       ${beforeSpawn}
       ${stamp}
+      ${entry ? "(i64.store offset=16 (i32.add (i32.const " + RESULTS + ") (i32.mul (local.get $index) (i32.const " + slot + "))) (call $wall))" : ""}
       (local.set $start (call $now))
       (local.set $pid (call $spawn (i32.const 64) (i32.const ${child.length})))
       (if (i32.le_s (local.get $pid) (i32.const 0)) ${fail(14)})
       ${spawnStage2}
       ${afterSpawn}
-      (local.set $slot (i32.add (i32.const ${RESULTS}) (i32.mul (local.get $index) (i32.const 16))))
+      (local.set $slot (i32.add (i32.const ${RESULTS}) (i32.mul (local.get $index) (i32.const ${slot}))))
       (i64.store (local.get $slot) (i64.sub (call $now) (local.get $start)))
       ${waitFor("(local.get $pid)")}
       ${waitStage2}
@@ -208,7 +221,7 @@ function parentWat(count: number, workload: SpawnLatencyWorkload): string {
       (br_if $spawns (i32.lt_u (local.get $index) (i32.const ${count}))))
     ${joinChain}
     (local.set $ptr (i32.const ${RESULTS}))
-    (local.set $left (i32.const ${count * 16}))
+    (local.set $left (i32.const ${count * slot}))
     (loop $emit
       (i32.store (i32.const 32) (local.get $ptr))
       (i32.store (i32.const 36) (local.get $left))
@@ -282,6 +295,28 @@ function chainWat(count: number): string {
 
 const childWat = `(module (memory (export "memory") 1 1) (func (export "_start")))`;
 
+/** Appends its wall-clock entry time to the entry log through the `/` preopen, then returns. */
+const entryLog = SPAWN_LATENCY_ENTRY_LOG.slice(1);
+const entryChildWat = `(module
+  (import "wasi_snapshot_preview1" "clock_time_get"
+    (func $clock (param i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open"
+    (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (memory (export "memory") 1 1)
+  (data (i32.const 64) "${data(entryLog)}")
+  (func (export "_start")
+    (if (call $clock (i32.const 0) (i64.const 1) (i32.const 24)) (then unreachable))
+    (if (call $path_open (i32.const 3) (i32.const 0) (i32.const 64)
+      (i32.const ${entryLog.length}) (i32.const 1) (i64.const 0x1fffffff) (i64.const 0x1fffffff)
+      (i32.const 1) (i32.const 16)) (then unreachable))
+    (i32.store (i32.const 32) (i32.const 24))
+    (i32.store (i32.const 36) (i32.const 8))
+    (if (call $write (i32.load (i32.const 16)) (i32.const 32) (i32.const 1) (i32.const 40))
+      (then unreachable))
+    (drop (call $close (i32.load (i32.const 16))))))`;
+
 export interface SpawnLatencyGuests {
   readonly parent: Uint8Array<ArrayBuffer>;
   readonly child: Uint8Array<ArrayBuffer>;
@@ -291,6 +326,7 @@ export interface SpawnLatencyGuests {
 export async function compileSpawnLatencyGuests(
   count: number,
   workload: SpawnLatencyWorkload,
+  entry = false,
 ): Promise<SpawnLatencyGuests> {
   const compiler = await wabt();
   const binary = (name: string, wat: string) => {
@@ -302,8 +338,8 @@ export async function compileSpawnLatencyGuests(
     }
   };
   return {
-    parent: binary("parent", parentWat(count, workload)),
-    child: binary("child", childWat),
+    parent: binary("parent", parentWat(count, workload, entry)),
+    child: binary("child", entry ? entryChildWat : childWat),
     chain: binary("chain", chainWat(count)),
   };
 }

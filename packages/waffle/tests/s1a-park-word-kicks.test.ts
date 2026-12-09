@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { PARK_LANE_BYTES } from "../core/control/park-lane.ts";
 import { Wasi } from "../core/wasi.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import { RIGHTS_ALL } from "../core/rights.js";
@@ -1322,21 +1323,21 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     expect(filler.byteLength).toBe(14);
   });
 
-  test("managed private 3-way holds refund exact 4 bytes only after vfs, owner, and proven guest all settle", () => {
+  test("managed private 3-way holds refund the exact park lane only after vfs, owner, and proven guest all settle", () => {
     const reservations = makeBoundedReservations(1024);
     const manager = new ThreadParkManager(reservations, () => true);
     const baseline = reservations.snapshot().reservedBytes;
 
     const hold = manager.allocate(20);
-    expect(reservations.snapshot().reservedBytes).toBe(baseline + 4);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline + PARK_LANE_BYTES);
     const vfs = hold.vfsHold();
     hold.retain("owner");
     hold.retain("guest");
 
     hold.settle("owner");
-    expect(reservations.snapshot().reservedBytes).toBe(baseline + 4);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline + PARK_LANE_BYTES);
     hold.settleGuest(true);
-    expect(reservations.snapshot().reservedBytes).toBe(baseline + 4);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline + PARK_LANE_BYTES);
     vfs.release();
     expect(hold.isReleased).toBe(true);
     expect(reservations.snapshot().reservedBytes).toBe(baseline);
@@ -1359,19 +1360,19 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     const incoming = manager.allocate(31);
     outgoing.retain("guest");
     incoming.retain("guest");
-    expect(reservations.snapshot().reservedBytes).toBe(baseline + 8);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline + 2 * PARK_LANE_BYTES);
 
     outgoing.settleGuest(true);
     expect(outgoing.isReleased).toBe(true);
     expect(incoming.isReleased).toBe(false);
-    expect(reservations.snapshot().reservedBytes).toBe(baseline + 4);
+    expect(reservations.snapshot().reservedBytes).toBe(baseline + PARK_LANE_BYTES);
 
     incoming.settleGuest(true);
     expect(incoming.isReleased).toBe(true);
     expect(reservations.snapshot().reservedBytes).toBe(baseline);
   });
 
-  test("failed stop (unmapped=false) permanently retains 4 bytes as debt", () => {
+  test("failed stop (unmapped=false) permanently retains the park lane as debt", () => {
     const reservations = makeBoundedReservations(1024);
     const manager = new ThreadParkManager(reservations, () => true);
 
@@ -1384,8 +1385,8 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     vfs.release();
     hold.settle("owner");
     expect(hold.isReleased).toBe(false);
-    expect(reservations.snapshot().debtBytes).toBe(4);
-    expect(reservations.snapshot().reservedBytes).toBe(4);
+    expect(reservations.snapshot().debtBytes).toBe(PARK_LANE_BYTES);
+    expect(reservations.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
   });
 
   test("embedder exposure at creation and late runtime.processes()/transportFor handout never prematurely release live holds and wait for finalization", () => {
@@ -1402,7 +1403,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     hold1.settleGuest(true);
     vfs1.release();
     expect(hold1.isReleased).toBe(true);
-    expect(reservations.snapshot().reservedBytes).toBe(4);
+    expect(reservations.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
 
     const privateManager = new ThreadParkManager(reservations, () => true);
     const hold2 = privateManager.allocate(51);
@@ -1415,7 +1416,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     hold3.settleGuest(true);
     expect(hold2.isReleased).toBe(true);
     expect(hold3.isReleased).toBe(true);
-    expect(reservations.snapshot().reservedBytes).toBe(12);
+    expect(reservations.snapshot().reservedBytes).toBe(3 * PARK_LANE_BYTES);
   });
 
   test("dropped queued image in ProcessOwnerHost settles ThreadParkHold owner witness before Worker starts", () => {
@@ -1452,11 +1453,11 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     hold.settleGuest(true);
     reservations.dispose();
     fireReceipts();
-    expect(ledger.snapshot().reservedBytes).toBe(4);
+    expect(ledger.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
 
     // Still deferred while vfs holds it after owner settles.
     hold.settle("owner", true);
-    expect(ledger.snapshot().reservedBytes).toBe(4);
+    expect(ledger.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
 
     // Once all managed recipients settle, undefer lets finalization retire the exposed charge.
     vfs.release();
@@ -1486,12 +1487,12 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
       onSettled: (proven) => hold.settle("owner", proven),
     });
 
-    // Stopping fakeWorker with no exit-proof source fails owner exit proof -> permanent 4-byte debt.
+    // Stopping fakeWorker with no exit-proof source fails owner exit proof -> permanent park-lane debt.
     host.dispose();
     reservations.dispose();
     fireReceipts();
     expect(hold.isReleased).toBe(false);
-    expect(ledger.snapshot().debtBytes).toBeGreaterThanOrEqual(4);
+    expect(ledger.snapshot().debtBytes).toBeGreaterThanOrEqual(PARK_LANE_BYTES);
   });
 
   test("SharedFilesystem unproven kernel exit proof transitions ThreadParkHold to permanent debt across disposal and finalization", async () => {
@@ -1523,7 +1524,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     reservations.dispose();
     fireReceipts();
     expect(hold.isReleased).toBe(false);
-    expect(ledger.snapshot().debtBytes).toBe(4);
+    expect(ledger.snapshot().debtBytes).toBe(PARK_LANE_BYTES);
   });
 
   test("both link profiles (standard Preview 1 and dynamic link-plan) spawn and exit cleanly with per-Worker park words", async () => {
@@ -1669,7 +1670,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     const conn = fs.connect(identity, null, undefined, hold.vfsHold());
     cleanups.push(() => conn.port.close());
     await Bun.sleep(20);
-    expect(ledger.snapshot().reservedBytes).toBe(4);
+    expect(ledger.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
     const settleAfterDispose = async () => {
       await fs.dispose();
       reservations.dispose();
@@ -1707,7 +1708,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     // Refused replacement released hold2 while keeping hold1 retained until proven kernel exit.
     expect(hold2.isReleased).toBe(true);
     expect(hold1.isReleased).toBe(false);
-    expect(ledger.snapshot().reservedBytes).toBe(4);
+    expect(ledger.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
     await settleAfterDispose();
   });
 
@@ -1747,7 +1748,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     expect(hold2.isReleased).toBe(true);
     expect(hold3.isReleased).toBe(true);
     expect(hold1.isReleased).toBe(false);
-    expect(ledger.snapshot().reservedBytes).toBe(4);
+    expect(ledger.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
     await settleAfterDispose();
   });
 
@@ -1775,7 +1776,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
 
     // Ambiguous send may have been mapped by the kernel, so the hold must stay retained.
     expect(hold.isReleased).toBe(false);
-    expect(ledger.snapshot().reservedBytes).toBe(4);
+    expect(ledger.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
 
     await fs.dispose();
     reservations.dispose();
@@ -1807,19 +1808,14 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
         () => fakeWorker,
       );
       const hold = new ThreadParkHold(reservations, transport.pid, false);
-      let errorCalled = false;
       const registerFailing = (extra?: {
         readonly parkLane: SharedArrayBuffer;
         readonly onAccepted: () => void;
         readonly onSettled: (proven: boolean) => void;
       }) =>
         host.registerImage(rootKey, transport, fakeIdentity, "guest", host.allocateArea(), extra);
-      const markError = () => {
-        errorCalled = true;
-      };
-      const attempt = () => registerOwnerWithThreadPark(hold, registerFailing, markError);
+      const attempt = () => registerOwnerWithThreadPark(hold, registerFailing);
       expect(attempt).toThrow();
-      expect(errorCalled).toBe(true);
       await expect(host.ownerExitProof).rejects.toThrow(/unproven/i);
 
       host.dispose();
@@ -1838,7 +1834,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     const imageCase = await runStartupFailure("image");
     expect(imageCase.sentTypes).toEqual(["doorbell", "root", "image"]);
     expect(imageCase.released).toBe(false);
-    expect(imageCase.debtBytes).toBeGreaterThanOrEqual(4);
+    expect(imageCase.debtBytes).toBeGreaterThanOrEqual(PARK_LANE_BYTES);
   });
 
   test("wait_job blocks with Infinity when wake is registered/shared, and uses bounded rescan for unregistered callers", () => {

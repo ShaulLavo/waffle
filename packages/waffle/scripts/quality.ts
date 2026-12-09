@@ -70,7 +70,7 @@ export const defaultSteps: readonly QualityStep[] = [
   { gate: "oxlint", command: ["bun", "run", "lint"], standardsNative: true },
   { gate: "check:owners", command: ["bun", "run", "check:owners"], standardsNative: false },
   { gate: "structure", command: ["bun", "run", "lint:structure"], standardsNative: true },
-  { gate: "format:check", command: ["bun", "run", "format:check"], standardsNative: false },
+  { gate: "oxfmt", command: ["bun", "run", "format:check"], standardsNative: true },
   { gate: "check", command: ["bun", "run", "check"], standardsNative: false },
   { gate: "check:nodenext", command: ["bun", "run", "check:nodenext"], standardsNative: false },
   {

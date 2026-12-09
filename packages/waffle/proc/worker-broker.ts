@@ -25,6 +25,7 @@ import { controlLoad, controlStore, controlCas } from "./control.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
 import type { ExecutableCwdContext } from "../vfs/types.js";
 import { claimOutcome, readOutcome } from "./outcome.js";
+import { MAIN_THREAD_ID, releaseArbiterExecing } from "./directory/arbiter.js";
 import {
   reportProcessAdmission,
   type ProcessAdmissionEvent,
@@ -776,12 +777,10 @@ export class WorkerProcessBroker {
         descriptors,
         complete: (result, error) => this.completeExec(message, result, error),
         install: () => {
-          controlCas(
-            workerProcessState(transport).imageAdmission,
-            0,
-            -(transport.generation - 1),
-            transport.generation,
-          );
+          const state = workerProcessState(transport);
+          controlCas(state.imageAdmission, 0, -(transport.generation - 1), transport.generation);
+          // The successor generation is installed: the arbiter is RUNNING for the new epoch.
+          releaseArbiterExecing(state.signals.arbiter!, MAIN_THREAD_ID);
           this.accesses.revoke(
             transport.pid,
             workerProcessDirectoryId(transport),
