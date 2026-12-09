@@ -30,7 +30,7 @@ function sha256(bytes: string | Uint8Array) {
 }
 
 interface Stored {
-  readonly bytes: Uint8Array;
+  readonly bytes: Uint8Array<ArrayBuffer>;
   readonly contentType: string | null;
   readonly cacheControl: string | null;
   readonly contentEncoding?: string;
