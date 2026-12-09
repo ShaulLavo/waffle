@@ -172,7 +172,7 @@ test("core uses only the filesystem contract and accepts a zero-valued opaque ha
     removePath: unexpected,
     rename: unexpected,
     preopen: () => 99,
-    retain() {},
+    retain: (handle) => handle,
     release() {},
     resolve: () => ({
       parent: 99,

@@ -58,7 +58,7 @@ export interface RequestSnapshot {
 }
 
 /** A WASI right that slot `fd` (at `incarnation`, `0`: any) must hold for a request to run. */
-export interface GrantRightRequirement {
+interface GrantRightRequirement {
   readonly fd: number;
   readonly incarnation: number;
   readonly right: bigint;

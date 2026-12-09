@@ -356,7 +356,7 @@ export interface SlotCacheSnapshot {
 }
 
 /** Slot generations around one flag change; the change touched no grant. */
-export interface SlotGenerationStep {
+interface SlotGenerationStep {
   readonly before: number;
   readonly after: number;
 }
