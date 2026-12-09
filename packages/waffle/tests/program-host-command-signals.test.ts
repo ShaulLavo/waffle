@@ -251,7 +251,8 @@ test("process snapshots are root-local copies without environment or control aut
   expect(rows.map((row) => row.pid)).toEqual([local.pid]);
   expect(Object.keys(rows[0]!).sort()).toEqual(["argv", "executable", "parentPid", "pid", "state"]);
   Reflect.set(rows[0]!.argv, 0, "forged");
-  Reflect.set(rows[0]!, "parentPid", foreign.root);
+  const forged: { parentPid: number } = rows[0]!;
+  forged.parentPid = foreign.root;
   expect(context.processes.snapshot()).toMatchObject([
     { parentPid: shell.root, argv: ["query", "original"] },
   ]);

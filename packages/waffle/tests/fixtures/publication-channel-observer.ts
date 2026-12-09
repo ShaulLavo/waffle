@@ -1,6 +1,25 @@
+/** What the observer counts, and its barriers. `hold` names the next delivery to hold. */
+export interface WorkspaceChannelCounts {
+  opened: number;
+  closed: number;
+  pending: number;
+  held: number;
+  closedPending: number;
+  cancelled: number;
+  reconciled: number;
+  cleanupStarted: number;
+  connectHeld: number;
+  connectReceived: number;
+  connectDelivered: number;
+  connectOpened: number;
+  releaseConnect: () => void;
+  hold: "" | "workspace" | "workspaceAdopt" | "connect";
+  release: () => void;
+}
+
 /** Test-only native channel delivery barriers, installed before the page imports production. */
 export function installWorkspaceChannelObserver(): void {
-  const state = {
+  const state: WorkspaceChannelCounts = {
     opened: 0,
     closed: 0,
     pending: 0,
@@ -87,30 +106,15 @@ export function installWorkspaceChannelObserver(): void {
     }
   };
   const heldConnections: { port: MessagePort; event: MessageEvent<unknown> }[] = [];
-  const heldAdmissions: (() => void)[] = [];
-  const deliverAdmission = (admit: () => void) => {
-    const opened = state.opened;
-    admit();
-    state.connectDelivered++;
-    queueMicrotask(() => {
-      state.connectOpened += state.opened - opened;
-    });
-  };
-  Reflect.set(state, "admitConnect", (admit: () => void) => {
-    state.connectReceived++;
-    if (state.hold !== "connect") {
-      deliverAdmission(admit);
-      return;
-    }
-    state.hold = "";
-    heldAdmissions.push(admit);
-    state.connectHeld++;
-  });
+  /** Held connects `releaseConnect` delivers again; they were received once already. */
+  const released = new WeakSet<MessageEvent<unknown>>();
   state.releaseConnect = () => {
     state.connectHeld = 0;
-    for (const { port, event } of heldConnections.splice(0))
-      port.dispatchEvent(new MessageEvent("message", { data: event.data }));
-    for (const admit of heldAdmissions.splice(0)) deliverAdmission(admit);
+    for (const { port, event } of heldConnections.splice(0)) {
+      const replay = new MessageEvent("message", { data: event.data });
+      released.add(replay);
+      port.dispatchEvent(replay);
+    }
   };
   const NativePorts = MessageChannel;
   class ObservedPorts extends NativePorts {
@@ -121,6 +125,7 @@ export function installWorkspaceChannelObserver(): void {
     }
   }
   function observeCleanup(this: MessagePort, event: MessageEvent<unknown>): void {
+    if (released.has(event)) return connectDelivered();
     const data = message(event.data);
     if (data?.stopWorkspace === true) state.cleanupStarted++;
     if (!data || !("connect" in data)) return;
@@ -132,6 +137,10 @@ export function installWorkspaceChannelObserver(): void {
       state.connectHeld++;
       return;
     }
+    connectDelivered();
+  }
+  /** Count a connect the port's own listeners receive, and the resident channels it opens. */
+  function connectDelivered(): void {
     const opened = state.opened;
     state.connectDelivered++;
     queueMicrotask(() => {

@@ -50,7 +50,14 @@ interface Guest {
   phase: "starting" | "running" | "idle" | "stopped" | "retained";
   stopped?: Promise<void>;
 }
+/** The latest thread id an owner handed out; its next thread takes the id after it. */
+export interface ThreadIdCursor {
+  last: number;
+}
+
 interface OwnerOptions {
+  /** Where thread ids continue from. A new owner starts after the main thread's id. */
+  readonly tids?: ThreadIdCursor;
   readonly context: ProcessContext;
   readonly transport: WorkerProcessTransport;
   readonly reservations: RuntimeReservations;
@@ -98,7 +105,7 @@ export class RuntimeThreadOwner {
   private readonly serviceReady = Promise.withResolvers<void>();
   private readonly capacity: { processes: number; guests: number };
   private sequence = 0;
-  private tid = 0;
+  private readonly tids: ThreadIdCursor;
   private phase: OwnerPhase = OwnerPhase.Open;
   private fencing?: Promise<void>;
   private stopping?: Promise<void>;
@@ -120,6 +127,7 @@ export class RuntimeThreadOwner {
 
   private constructor(private readonly options: OwnerOptions) {
     const { reservations, context, transport } = options;
+    this.tids = options.tids ?? { last: 0 };
     this.observer = captureProcessObserver(context.observation);
     this.directory = workerProcessDirectoryId(transport);
     this.capacity = capacities.get(reservations) ?? { processes: 0, guests: 0 };
@@ -296,7 +304,7 @@ export class RuntimeThreadOwner {
     });
     try {
       if (request.kind === ThreadOp.Spawn) {
-        const tid = this.tid + 1;
+        const tid = this.tids.last + 1;
         const guest = this.launch({ kind: "secondary", tid, startArg: request.startArg });
         if (!guest) return { kind: ThreadResultKind.ERROR, errno: 6 };
         const ready = await deadline(guest.ready.promise, "thread ready");
@@ -320,14 +328,14 @@ export class RuntimeThreadOwner {
     if (
       this.guests.size + this.starting.size >= 4 ||
       this.capacity.guests >= 8 ||
-      this.tid >= 0x1fffffff
+      this.tids.last >= 0x1fffffff
     )
       return;
     const thread = {
       directory: this.directory,
       pid: this.options.context.pid,
       generation: this.options.context.generation,
-      tid: ++this.tid,
+      tid: ++this.tids.last,
     };
     const alias = this.backing.alias({ kind: "guest", thread });
     let ticket: ReturnType<RuntimeThreadOwner["ticket"]>;

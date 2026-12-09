@@ -264,7 +264,10 @@ test("worker and nested-worker admission copies the caller pair before delivery"
   expect(f.supervisor.get(grandchild.pid)!.parentPid).toBe(thread.pid);
   expect(f.supervisor.get(thread.pid)!.processIdentity).toEqual(thread.client.processIdentity);
   expect(Object.isFrozen(thread.client.processIdentity)).toBe(true);
-  expect(Reflect.set(thread.client.processIdentity, "pid", 700)).toBe(false);
+  const identity: { pid: number } = thread.client.processIdentity;
+  expect(() => {
+    identity.pid = 700;
+  }).toThrow(TypeError);
   const oldPair = thread.client.processIdentity;
   f.supervisor.exit(child.pid, 0);
   f.supervisor.wait(f.root.pid, child.pid);

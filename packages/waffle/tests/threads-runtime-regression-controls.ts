@@ -1,6 +1,6 @@
 import { readWaitRegistration } from "../core/control/park-lane.js";
 import type { GuestWorkerEvent, GuestWorkerRequest } from "../thread/guest-worker.js";
-import type { RuntimeThreadOwner } from "../thread/runtime-owner.js";
+import type { ThreadIdCursor } from "../thread/runtime-owner.js";
 import type { GrowthObservation } from "./threads-runtime-growth-worker.js";
 import {
   admissionLayout,
@@ -305,15 +305,15 @@ function replayRetiredEvents(control: Observations): void {
 export async function observeThreadOwner() {
   const { RuntimeThreadOwner } = await import("../thread/runtime-owner.js");
   const create = RuntimeThreadOwner.create;
-  let owner: RuntimeThreadOwner | undefined;
-  RuntimeThreadOwner.create = async (options) => (owner = await create(options));
+  let tids: ThreadIdCursor | undefined;
+  RuntimeThreadOwner.create = (options) => {
+    tids = { last: 0 };
+    return create({ ...options, tids });
+  };
   return {
     seed(expected: number, next: number) {
-      check(
-        owner && Reflect.get(owner, "tid") === expected,
-        `expected allocator cursor ${expected}`,
-      );
-      check(Reflect.set(owner, "tid", next), "could not seed the allocator cursor");
+      check(tids?.last === expected, `expected allocator cursor ${expected}`);
+      tids!.last = next;
     },
     restore() {
       RuntimeThreadOwner.create = create;

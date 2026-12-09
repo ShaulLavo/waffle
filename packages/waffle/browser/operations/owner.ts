@@ -116,18 +116,30 @@ function copy(summary: OperationSummary | undefined): OperationSummary | undefin
   };
 }
 
+/** Where an owner's counters start. A new owner starts both at zero. */
+export interface OperationOwnerStart {
+  /** The capture tag the latest enrollment took; the next enrollment takes the one after it. */
+  readonly captureId?: number;
+  /** Images already refused for want of a slot. */
+  readonly skippedImages?: number;
+}
+
 export class OperationOwner {
   private buffer?: SharedArrayBuffer;
   private unavailable = false;
   private readonly slots = Array.from<Capture | undefined>({ length: OPERATION_SLOTS });
   private readonly history: OperationImage[] = [];
   private nextHistory = 0;
-  private captureId = 0;
-  private skippedImages = 0;
+  private captureId: number;
+  private skippedImages: number;
   constructor(
     private readonly allocate: (length: number) => SharedArrayBuffer,
     private readonly owned: (image: Image) => boolean,
-  ) {}
+    start: OperationOwnerStart = {},
+  ) {
+    this.captureId = start.captureId ?? 0;
+    this.skippedImages = start.skippedImages ?? 0;
+  }
 
   enroll(pid: number, generation: number): GuestOperationBinding | undefined {
     if (this.unavailable || this.captureId === MAX_VALUE) return;

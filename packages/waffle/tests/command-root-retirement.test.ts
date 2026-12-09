@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import wabt from "wabt";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
@@ -253,7 +253,7 @@ test(
     launch.resolve();
     let parked = false;
     const settledTeardown = f.owners().faultSettled.bind(f.owners());
-    Reflect.set(f.owners(), "faultSettled", () => {
+    const faultSettled = spyOn(f.owners(), "faultSettled").mockImplementation(() => {
       parked = true;
       return settledTeardown();
     });
@@ -261,6 +261,7 @@ test(
     fence.resolve();
     expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
     await expectRetired(f);
+    faultSettled.mockRestore();
   },
   TIMEOUT,
 );

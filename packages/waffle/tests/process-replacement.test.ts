@@ -110,6 +110,7 @@ import type { OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerLaunchPayload, OwnerSpawnLaunchPayload } from "../proc/owner/spawn.js";
 import { ProcessABI, ProcessSignalExit, type OwnerSpawnTicket } from "../proc/abi.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import type { RuntimeChild } from "../browser/process-broker/image-records.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
@@ -1722,7 +1723,7 @@ test("a failed captured image stop remains charged and is never retried by final
 test("an unclassified shared target is rejected after full module resolution", async () => {
   const f = await fixture();
   const images: object = Reflect.get(f.broker, "images");
-  const child = (Reflect.get(images, "children") as Map<number, object>).get(f.pid)!;
+  const child = (Reflect.get(images, "children") as Map<number, RuntimeChild>).get(f.pid)!;
   let loaded = false;
   f.registry.register("unresolved", {
     adapter: "fixture",
@@ -1732,14 +1733,15 @@ test("an unclassified shared target is rejected after full module resolution", a
     },
   });
   try {
-    Reflect.set(child, "group", {});
+    // Not a member of any group the broker classified.
+    child.group = {} as NonNullable<RuntimeChild["group"]>;
     expect((await f.stage(request({ executable: "unresolved" }))).result).toBe(
       -ProcessErrno.NOTSUP,
     );
     expect(loaded).toBe(true);
     expect(f.table.require(f.pid).image.generation).toBe(1);
   } finally {
-    Reflect.deleteProperty(child, "group");
+    delete child.group;
     await f.close();
   }
 });
