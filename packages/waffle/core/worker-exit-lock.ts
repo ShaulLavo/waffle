@@ -1,14 +1,21 @@
+import { objectFreeze } from "../proc/intrinsics/core.ts";
 import { holdLifetimeArm, lifetimeLocks, type LifetimeArm } from "./lifetime.js";
 
 export const bunWorkers = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
+/** The `type` of the page-to-worker hold request and of the worker's reply naming its incarnation. */
+export const WorkerLifetimeType = objectFreeze({
+  HOLD: "holdLifetime",
+  REPORT: "worker-lifetime",
+});
+
 export interface HoldWorkerLifetime {
-  readonly type: "holdLifetime";
+  readonly type: typeof WorkerLifetimeType.HOLD;
   readonly arm: LifetimeArm;
 }
 
 export interface WorkerLifetimeReply {
-  readonly type: "worker-lifetime";
+  readonly type: typeof WorkerLifetimeType.REPORT;
   readonly name: string;
   readonly client?: string;
 }
@@ -19,7 +26,7 @@ export function reportWorkerLifetime(
   send: (reply: WorkerLifetimeReply) => void,
 ): Promise<void> {
   const answer = (client?: string) =>
-    send({ type: "worker-lifetime", name: arm.exit, ...(client ? { client } : {}) });
+    send({ type: WorkerLifetimeType.REPORT, name: arm.exit, ...(client ? { client } : {}) });
   return holdLifetimeArm(arm, () => false).then(answer, () => answer());
 }
 
@@ -29,7 +36,7 @@ export function startWorkerLifetime(
   send: (reply: WorkerLifetimeReply) => void,
 ): Promise<void> | undefined {
   if (!arm) return undefined;
-  const ready = reportWorkerLifetime({ type: "holdLifetime", arm }, send);
+  const ready = reportWorkerLifetime({ type: WorkerLifetimeType.HOLD, arm }, send);
   ready.catch(() => {});
   return ready;
 }
