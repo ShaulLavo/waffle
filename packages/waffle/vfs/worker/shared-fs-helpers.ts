@@ -25,6 +25,7 @@ import type {
   HostWatchNotification,
   KernelWorkerMountConfig,
 } from "./protocol.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "symlink";
@@ -112,9 +113,9 @@ export function machineIdFor(
 }
 
 function mapKind(kind: VfsPathStat["kind"]): PathStat["kind"] {
-  if (kind === "directory") return "dir";
-  if (kind === "symlink") return "symlink";
-  if (kind === "socket") return "socket";
+  if (kind === NodeKinds.DIRECTORY) return "dir";
+  if (kind === NodeKinds.SYMLINK) return "symlink";
+  if (kind === NodeKinds.SOCKET) return "socket";
   return "file";
 }
 

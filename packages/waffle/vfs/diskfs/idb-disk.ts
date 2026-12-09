@@ -15,7 +15,7 @@ import {
   type BlockAddress,
 } from "./format.js";
 import { acquireWorkspaceLock } from "./workspace-lock.js";
-import { workspaceDatabaseName } from "./workspace-database.js";
+import { IdbTxMode, workspaceDatabaseName } from "./workspace-database.js";
 
 const STORE_NAME = "disk";
 const ADAPTER_SCHEMA_V1 = 1;
@@ -390,7 +390,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     // The head is read only while opening, so the open's cancellation stops it.
     return runTx<VolumeHead>(
       this.db,
-      "readonly",
+      IdbTxMode.READONLY,
       undefined,
       (store, setResult, abortWith) => {
         readControlRecord(store, this.create, abortWith, (stored, slots) => {
@@ -413,7 +413,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     }
     const val = await runTx<Uint8Array | ArrayBuffer | undefined>(
       this.db,
-      "readonly",
+      IdbTxMode.READONLY,
       undefined,
       (store, setResult) => {
         const req = store.get(["block", address.extent, address.block]);
@@ -436,36 +436,41 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   async readBatch(addresses: readonly BlockAddress[]): Promise<readonly Uint8Array[]> {
     this.assertOpen();
     if (addresses.length === 0) return [];
-    return runTx<Uint8Array[]>(this.db, "readonly", undefined, (store, setResult, abortWith) => {
-      const out: Uint8Array[] = [];
-      out.length = addresses.length;
-      let remaining = addresses.length;
-      for (let i = 0; i < addresses.length; i++) {
-        const addr = addresses[i]!;
-        const req = store.get(["block", addr.extent, addr.block]);
-        req.onsuccess = () => {
-          const val = req.result as Uint8Array | ArrayBuffer | undefined;
-          if (!val) {
-            abortWith(
-              new CorruptDiskError(
-                "CORRUPT_DISK",
-                `Missing IDB block e${addr.extent}:${addr.block}`,
-              ),
-            );
-            return;
-          }
-          const bytes = val instanceof Uint8Array ? val : new Uint8Array(val);
-          if (bytes.byteLength !== BLOCK_SIZE) {
-            abortWith(
-              new CorruptDiskError("CORRUPT_DISK", `Short IDB block (${bytes.byteLength} B)`),
-            );
-            return;
-          }
-          out[i] = bytes;
-          if (--remaining === 0) setResult(out);
-        };
-      }
-    });
+    return runTx<Uint8Array[]>(
+      this.db,
+      IdbTxMode.READONLY,
+      undefined,
+      (store, setResult, abortWith) => {
+        const out: Uint8Array[] = [];
+        out.length = addresses.length;
+        let remaining = addresses.length;
+        for (let i = 0; i < addresses.length; i++) {
+          const addr = addresses[i]!;
+          const req = store.get(["block", addr.extent, addr.block]);
+          req.onsuccess = () => {
+            const val = req.result as Uint8Array | ArrayBuffer | undefined;
+            if (!val) {
+              abortWith(
+                new CorruptDiskError(
+                  "CORRUPT_DISK",
+                  `Missing IDB block e${addr.extent}:${addr.block}`,
+                ),
+              );
+              return;
+            }
+            const bytes = val instanceof Uint8Array ? val : new Uint8Array(val);
+            if (bytes.byteLength !== BLOCK_SIZE) {
+              abortWith(
+                new CorruptDiskError("CORRUPT_DISK", `Short IDB block (${bytes.byteLength} B)`),
+              );
+              return;
+            }
+            out[i] = bytes;
+            if (--remaining === 0) setResult(out);
+          };
+        }
+      },
+    );
   }
 
   async readAhead(
@@ -476,7 +481,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     const endBlock = Math.min(BLOCKS_PER_EXTENT - 1, address.block + Math.max(1, maxBlocks) - 1);
     return runTx<{ readonly block: number; readonly bytes: Uint8Array }[]>(
       this.db,
-      "readonly",
+      IdbTxMode.READONLY,
       undefined,
       (store, setResult, abortWith) => {
         const range = IDBKeyRange.bound(
@@ -562,7 +567,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     }
     const record = await runTx<StoredRecord | undefined>(
       this.db,
-      "readonly",
+      IdbTxMode.READONLY,
       undefined,
       (store, setResult, abortWith) => {
         readMetaRecords(store, abortWith, (records) => setResult(records[slot]));
@@ -592,7 +597,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
         bytes: new Uint8Array(item.bytes),
       };
     });
-    await runTx<void>(this.db, "readwrite", "strict", (store, _setResult, abortWith) => {
+    await runTx<void>(this.db, IdbTxMode.READWRITE, "strict", (store, _setResult, abortWith) => {
       const epochReq = store.get(["ctrl", "epoch"]);
       epochReq.onsuccess = () => {
         const ctrl = epochReq.result as EpochControlRecord | undefined;
@@ -650,7 +655,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   }
 
   private runFencedWrite(fn: (store: IDBObjectStore) => void): Promise<void> {
-    return runTx<void>(this.db, "readwrite", "strict", (store, _setResult, abortWith) => {
+    return runTx<void>(this.db, IdbTxMode.READWRITE, "strict", (store, _setResult, abortWith) => {
       const epochReq = store.get(["ctrl", "epoch"]);
       epochReq.onsuccess = () => {
         const ctrl = epochReq.result as EpochControlRecord | undefined;
@@ -704,7 +709,7 @@ function readControlRecord(
 function checkOwnerControl(db: IDBDatabase, create: boolean, signal?: AbortSignal): Promise<void> {
   return runTx<void>(
     db,
-    "readonly",
+    IdbTxMode.READONLY,
     undefined,
     (store, _setResult, abortWith) => {
       readControlRecord(store, create, abortWith, (stored) => {
@@ -730,7 +735,7 @@ function claimedEpoch(stored: StoredRecord | undefined): number {
 function claimOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal): Promise<number> {
   return runTx<number>(
     db,
-    "readwrite",
+    IdbTxMode.READWRITE,
     "strict",
     (store, setResult, abortWith) => {
       readControlRecord(store, create, abortWith, (stored) => {
@@ -765,7 +770,7 @@ export async function refuseNewerSchemaRemoval(dbName: string): Promise<void> {
     if (!db.objectStoreNames.contains(STORE_NAME)) return;
     const stored = await runTx<StoredRecord | undefined>(
       db,
-      "readonly",
+      IdbTxMode.READONLY,
       undefined,
       (store, setResult) => {
         const req = requestControlRow(store);

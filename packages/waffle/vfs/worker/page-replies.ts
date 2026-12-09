@@ -13,6 +13,7 @@ import {
   type KernelWorkerRequest,
   type KernelWorkerResponse,
 } from "./protocol.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 // Charge two bytes per UTF-16 code unit plus room for each entry's metadata and framing.
 // An individual name, symlink target, or listed path fits by construction (NAME_MAX/PATH_MAX).
@@ -182,7 +183,7 @@ function postReply(
 }
 
 function childBytes([name, entry]: [string, EntryMetadata]): number {
-  return 2 * (name.length + (entry.kind === "symlink" ? entry.target.length : 0));
+  return 2 * (name.length + (entry.kind === NodeKinds.SYMLINK ? entry.target.length : 0));
 }
 
 function mountBytes(mount: MountInfo): number {

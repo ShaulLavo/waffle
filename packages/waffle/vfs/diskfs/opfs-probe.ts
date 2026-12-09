@@ -1,5 +1,6 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import { DISKFS_OPFS_META, DISKFS_OPFS_ROOT, isDiskfsOpfsExtentName } from "./opfs-layout.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 /** The kind of an OPFS directory entry, as `FileSystemHandle.kind` reports it. */
 export interface ProbeEntry {
@@ -96,7 +97,7 @@ async function hasFile(
 
 /** Whether an entry is an extent file the diskfs OPFS I/O worker writes (`e<id>`). */
 function isExtentFile([name, entry]: readonly [string, ProbeEntry]): boolean {
-  return entry.kind === "file" && isDiskfsOpfsExtentName(name);
+  return entry.kind === NodeKinds.FILE && isDiskfsOpfsExtentName(name);
 }
 
 async function scanForExtentFile(

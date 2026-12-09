@@ -21,6 +21,7 @@ import { RestartClass, type RestartClassValue } from "../../core/control/signal-
 import type { FileSystem } from "../../core/filesystem.js";
 import { ProcessErrno } from "../types.js";
 import type { ProcessService } from "../abi.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export const PollKind = {
   FD_READ: 0,
@@ -258,8 +259,8 @@ export function selectPollWake(
     const resource = ctx.descriptors.get(sub.id >>> 0)?.resource;
     if (
       resource &&
-      resource.kind !== "file" &&
-      resource.kind !== "directory" &&
+      resource.kind !== NodeKinds.FILE &&
+      resource.kind !== NodeKinds.DIRECTORY &&
       sameWord(resource.notification, dirWake)
     )
       return dirWake;
@@ -275,7 +276,7 @@ export function sharedPollSource(
   if (!wake || sub.kind === PollKind.FS_COMPLETION) return false;
   if (isDirectoryPollKind(sub.kind)) return sameWord(ctx.service.wake, wake);
   const stream = ctx.descriptor(sub.id, ctx.pollRight).resource;
-  if (stream.kind === "file" || stream.kind === "directory") return false;
+  if (stream.kind === NodeKinds.FILE || stream.kind === NodeKinds.DIRECTORY) return false;
   return sameWord(stream.notification, wake);
 }
 
@@ -332,7 +333,7 @@ function registerOnePollWake(
     return true;
   }
   const resource = ctx.descriptor(sub.id, ctx.pollRight).resource;
-  if (resource.kind === "file" || resource.kind === "directory") return false;
+  if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) return false;
   if (setHas(notified, resource)) return true;
   if (setHas(resources, resource)) return false;
   setAdd(resources, resource);

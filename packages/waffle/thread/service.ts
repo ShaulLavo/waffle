@@ -25,6 +25,7 @@ import {
   type ThreadOperation,
   type ThreadResult,
 } from "./protocol.ts";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const filetypes: Readonly<Record<Resource["kind"], number>> = {
   file: 4,
@@ -41,9 +42,9 @@ function cursorValue(pos: bigint): number | bigint {
   return pos <= MAX_SAFE_OFFSET ? Number(pos) : pos;
 }
 function descriptorFlags(resource: Resource, filesystem: FilesystemClient): number {
-  if (resource.kind === "directory") return 0;
+  if (resource.kind === NodeKinds.DIRECTORY) return 0;
   const flags = resource.fdflags ?? 0;
-  if (resource.kind !== "file") return flags;
+  if (resource.kind !== NodeKinds.FILE) return flags;
   let live: number | undefined;
   try {
     live = filesystem.getFileFlags(resource.handle);
@@ -287,7 +288,7 @@ export class ThreadService {
       this.live();
       this.rights(operation);
       if (operation.request.kind === ThreadOp.Stat) return await this.stat(operation);
-      if (operation.pin.resource.kind !== "file") return await this.stream(operation);
+      if (operation.pin.resource.kind !== NodeKinds.FILE) return await this.stream(operation);
       const resource = operation.pin.resource;
       if (
         operation.request.kind === ThreadOp.Write &&
@@ -419,7 +420,7 @@ export class ThreadService {
   /** An inode's stat, or the Preview 1 filetype of a stream with none, as the main writer reports. */
   private async stat(operation: Operation): Promise<ThreadResult> {
     const resource = operation.pin.resource;
-    if (resource.kind !== "file" && resource.kind !== "directory")
+    if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY)
       return { kind: "ok", value: { stream: filetypes[resource.kind] } };
     const value = await this.request(operation, "stat", [resource.handle]);
     this.live();
@@ -429,7 +430,8 @@ export class ThreadService {
   private async stream(operation: Operation): Promise<ThreadResult> {
     const resource = operation.pin.resource;
     const request = operation.request;
-    if (resource.kind === "file" || resource.kind === "directory") throw new FilesystemError(58);
+    if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY)
+      throw new FilesystemError(58);
     if (request.kind !== ThreadOp.Read && request.kind !== ThreadOp.Write)
       throw new FilesystemError(58);
     if (request.position !== undefined) throw new FilesystemError(70);

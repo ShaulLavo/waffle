@@ -36,6 +36,7 @@ import {
 } from "./keys.js";
 import type { DiskDirEntryOps } from "./read-helpers.js";
 import type { DiskfsRoots } from "./root-record.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 const STAGE_FLUSH_THRESHOLD_BLOCKS = 64;
@@ -180,7 +181,7 @@ export async function createFileStage(
   const node: DiskInode = {
     ino,
     generation: host.allocIncarnation(),
-    kind: "file",
+    kind: NodeKinds.FILE,
     mode: (options.mode ?? 0o644) & 0o7777,
     uid: options.uid ?? 0,
     gid: options.gid ?? 0,
@@ -355,7 +356,7 @@ async function applyStageCommitMutations(
   if (options.expectEntry) {
     await host.assertFullEntryVersion(parentIno, existingRaw, options.expectEntry);
   }
-  if (existingRaw && decodeDirEntry(existingRaw).kind === "directory") {
+  if (existingRaw && decodeDirEntry(existingRaw).kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with staged file");
   }
   if (options.ifSize !== undefined || options.ifSingleLink) {

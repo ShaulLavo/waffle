@@ -30,6 +30,7 @@ import {
   type ChildExitEvent,
   type ProcessExit,
 } from "../types.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export interface ProcessRetirementOptions {
   /** Defined for a page-owned command root: the programs its tree may run. Such a root also
@@ -233,7 +234,7 @@ export class ProcessRetirement {
   hasProcessSibling(pid: number): boolean {
     const source = this.table.require(pid);
     if (
-      source.observation.kind === "directory" &&
+      source.observation.kind === NodeKinds.DIRECTORY &&
       directoryHasProcessSibling(source.observation, source.processIdentity.pid)
     )
       return true;
@@ -310,7 +311,7 @@ export class ProcessRetirement {
   isLocalSignalScope(record: ProcessRecord): boolean {
     if (record.processKind !== "thread") return false;
     const directory =
-      record.observation.kind === "directory" ? record.observation.directory : undefined;
+      record.observation.kind === NodeKinds.DIRECTORY ? record.observation.directory : undefined;
     const directoryMembers = directory
       ? directoryLogicalMembers(directory, record.processIdentity.pid)
       : [];
@@ -429,7 +430,7 @@ export class ProcessRetirement {
     this.complete(record, winner);
   }
   private wakeClaimedDirectory(record: ProcessRecord, claimed: boolean): void {
-    if (claimed && record.observation.kind === "directory") {
+    if (claimed && record.observation.kind === NodeKinds.DIRECTORY) {
       wakeDirectory(record.observation.directory);
     }
   }
@@ -699,7 +700,7 @@ export class ProcessRetirement {
   private terminateLogicalSiblings(record: ProcessRecord, signal: number): ProcessRecord[] {
     if (record.processKind === "thread" && readRecordLocalSignal(record)) return [];
     const directory =
-      record.observation.kind === "directory" ? record.observation.directory : undefined;
+      record.observation.kind === NodeKinds.DIRECTORY ? record.observation.directory : undefined;
     const directoryMembers = directory
       ? directoryLogicalMembers(directory, record.processIdentity.pid)
       : [];
@@ -805,7 +806,7 @@ export class ProcessRetirement {
         !deferredNoWorker &&
         (consumer ||
           (record.image.nativeAcquisition.kind === "not-invoked" &&
-            record.observation.kind === "directory"))
+            record.observation.kind === NodeKinds.DIRECTORY))
       )
         record.nativeReturn?.();
       completion.complete();

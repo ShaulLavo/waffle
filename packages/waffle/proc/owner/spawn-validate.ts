@@ -9,9 +9,12 @@ import {
   snapshotSpawnWorker,
   type DescriptorBinding,
 } from "../types.js";
-import type { WirePipe, WireResource } from "./attachment.js";
+import { UntransferableReason, type WirePipe, type WireResource } from "./attachment.js";
 import type { OwnerWireBinding } from "./request-codec.js";
 import type { OwnerSpawnRequest } from "./spawn.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { OpenAccess } from "../../core/open-access.js";
+import { SyntheticKind } from "../../core/synthetic-names.js";
 
 const MAX_WIRE_FD = 0x7fff_ffff;
 const MAX_STAGE_RIGHTS = 0xffff_ffff_ffff_ffffn;
@@ -106,7 +109,7 @@ function checkedResource(value: unknown): WireResource {
   switch (resource.kind) {
     case "vfs": {
       if (
-        (resource.resource !== "file" && resource.resource !== "directory") ||
+        (resource.resource !== NodeKinds.FILE && resource.resource !== NodeKinds.DIRECTORY) ||
         !Number.isSafeInteger(resource.kernelFd) ||
         resource.kernelFd < 0
       )
@@ -119,29 +122,37 @@ function checkedResource(value: unknown): WireResource {
         ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
       };
     }
-    case "socket": {
+    case NodeKinds.SOCKET: {
       if (!Number.isSafeInteger(resource.kernelFd) || resource.kernelFd < 0) throw malformed();
       const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation);
       return {
-        kind: "socket",
+        kind: NodeKinds.SOCKET,
         kernelFd: resource.kernelFd,
         ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
       };
     }
-    case "pipe":
-      return { kind: "pipe", ...checkedPipe(resource) };
+    case NodeKinds.PIPE:
+      return { kind: NodeKinds.PIPE, ...checkedPipe(resource) };
     case "tty":
       return checkedTtyResource(resource);
-    case "machine-id-file":
+    case SyntheticKind.MACHINE_ID_FILE:
       if (typeof resource.machineId !== "string" || !Number.isInteger(resource.fdflags))
         throw malformed();
-      return { kind: "machine-id-file", machineId: resource.machineId, fdflags: resource.fdflags };
+      return {
+        kind: SyntheticKind.MACHINE_ID_FILE,
+        machineId: resource.machineId,
+        fdflags: resource.fdflags,
+      };
     case "plain":
       return { kind: "plain", token: resource.token };
     case "plain-attached":
       return { kind: "plain-attached" };
     case "untransferable":
-      if (resource.reason !== "dropped" && resource.reason !== "socket") throw malformed();
+      if (
+        resource.reason !== UntransferableReason.DROPPED &&
+        resource.reason !== UntransferableReason.SOCKET
+      )
+        throw malformed();
       return { kind: "untransferable", reason: resource.reason };
     default:
       throw malformed();
@@ -209,10 +220,10 @@ function checkedOpenOptions(value: unknown): OpenOptions {
   if (!value || typeof value !== "object") throw malformed();
   const raw = value as OpenOptions;
   if (
-    raw.access !== "read" &&
-    raw.access !== "write" &&
-    raw.access !== "readwrite" &&
-    raw.access !== "search"
+    raw.access !== OpenAccess.READ &&
+    raw.access !== OpenAccess.WRITE &&
+    raw.access !== OpenAccess.READWRITE &&
+    raw.access !== OpenAccess.SEARCH
   )
     throw malformed();
   const mode = raw.mode;

@@ -12,6 +12,7 @@ import type {
   PathStat,
   UnlinkOptions,
 } from "../types.js";
+import { OpenAccess } from "../../core/open-access.js";
 
 export interface RuntimeViewScope {
   readonly viewId: string;
@@ -308,7 +309,11 @@ export class RuntimeViewHost {
         return rooted.unlink(req.path, req.options);
       case ViewRequestKind.WRITE_FILE: {
         if (scope.readOnly) throw new VfsErrnoError(Errno.EROFS, "RuntimeView is read-only");
-        const fd = await rooted.open(req.path, { access: "write", create: true, truncate: true });
+        const fd = await rooted.open(req.path, {
+          access: OpenAccess.WRITE,
+          create: true,
+          truncate: true,
+        });
         try {
           await fd.write(req.bytes);
         } finally {

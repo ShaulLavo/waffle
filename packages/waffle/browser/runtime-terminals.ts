@@ -21,6 +21,8 @@ import {
   weakMapSet,
 } from "../proc/intrinsics.ts";
 import { hostTerminalStream, type RuntimeTerminalOutput } from "./terminal-output.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { SyntheticName, SyntheticKind } from "../core/synthetic-names.js";
 
 type TerminalTarget = HostTerminalTarget;
 interface TerminalToken {
@@ -49,7 +51,7 @@ const NOSYS = 52;
 
 /** A pipe-kind stream at fd `target` that a codec exports as that host destination. */
 export function hostPipeDestination(target: TerminalTarget, stream: Stream): Stream {
-  if (stream.kind !== "pipe") throw new TypeError("host pipe destination must be a pipe");
+  if (stream.kind !== NodeKinds.PIPE) throw new TypeError("host pipe destination must be a pipe");
   weakMapSet(targets, stream, target);
   weakMapSet(pipeDestinations, stream, true);
   return stream;
@@ -67,7 +69,7 @@ function hasTokenKind(value: unknown, kind: string): value is Record<string, unk
 }
 
 export function isMachineIdFileTokenRecord(value: unknown): value is Record<string, unknown> {
-  return hasTokenKind(value, "machine-id-file");
+  return hasTokenKind(value, SyntheticKind.MACHINE_ID_FILE);
 }
 
 function validateFdflags(value: Record<string, unknown>, label: string): number {
@@ -78,7 +80,7 @@ function validateFdflags(value: Record<string, unknown>, label: string): number 
 }
 
 function nullDeviceToken(value: unknown): NullDeviceToken | undefined {
-  if (!hasTokenKind(value, "null-device")) return;
+  if (!hasTokenKind(value, SyntheticKind.NULL_DEVICE)) return;
   validateFdflags(value, "null device");
   return value as unknown as NullDeviceToken;
 }
@@ -107,28 +109,35 @@ export function createRuntimeTerminalCodec(
 ): WorkerDescriptorCodec {
   for (const fd of [0, 1, 2] as const) {
     const resource = options.descriptors?.get(fd)?.resource;
-    if (resource?.kind === "terminal" && !weakMapHas(targets, resource))
+    if (resource?.kind === NodeKinds.TERMINAL && !weakMapHas(targets, resource))
       weakMapSet(targets, resource, fd);
   }
   return {
     export(descriptor, pid) {
       const resource = descriptor.resource;
-      if (resource.kind === "device" && resource.device === "null")
+      if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL)
         return markInlinePlainToken({
-          kind: "null-device",
+          kind: SyntheticKind.NULL_DEVICE,
           fdflags: resource.fdflags ?? 0,
         } satisfies NullDeviceToken);
-      if (resource.kind === "device" && resource.device === "machine-id" && resource.virtualFile)
+      if (
+        resource.kind === NodeKinds.DEVICE &&
+        resource.device === SyntheticName.MACHINE_ID &&
+        resource.virtualFile
+      )
         return {
-          kind: "machine-id-file",
+          kind: SyntheticKind.MACHINE_ID_FILE,
           machineId: resource.virtualFile.machineId,
           offset: shareMachineIdOffset(resource.virtualFile),
           fdflags: resource.fdflags ?? 0,
         } satisfies MachineIdFileToken;
-      if (resource.kind !== "terminal" && resource.kind !== "pipe")
+      if (resource.kind !== NodeKinds.TERMINAL && resource.kind !== NodeKinds.PIPE)
         return options.fallback.export(descriptor, pid);
       const target = weakMapGet(targets, resource);
-      if (target === undefined && (resource.kind === "pipe" || isInstance(resource, TtyEndpoint)))
+      if (
+        target === undefined &&
+        (resource.kind === NodeKinds.PIPE || isInstance(resource, TtyEndpoint))
+      )
         return options.fallback.export(descriptor, pid);
       // Arbitrary callback terminals cannot be cloned: only known destination provenance
       // transfers. A receiving executor may resolve that destination to an interactive stream.

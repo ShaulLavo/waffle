@@ -36,6 +36,7 @@ import {
   type VfsExecutableLease,
   type VfsExecutableProbe,
 } from "./types.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const MAX_ROLLBACK_RETRIES = 8;
 
@@ -182,7 +183,7 @@ export function statFileIdentityOp(
         throw err;
       }
       if (bridge.rollbackEpoch() !== epochBefore) continue;
-      if (target.inode.kind !== "file") return undefined;
+      if (target.inode.kind !== NodeKinds.FILE) return undefined;
       return {
         fileIdentity: target.inode.fileIdentity,
         contentVersion: target.inode.contentVersion,
@@ -242,7 +243,7 @@ async function attemptPinExecutable(
     throw err;
   }
   if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
-  if (target.inode.kind !== "file") {
+  if (target.inode.kind !== NodeKinds.FILE) {
     throw new VfsErrnoError(Errno.EACCES, "Executable target is not a regular file");
   }
   try {
@@ -381,7 +382,7 @@ export async function chmodPathOp(
     );
     assertWritableMount(target.mount.flags);
     assertOwnerOrRoot(caller, target.inode);
-    if ((mode & 0o1000) !== 0 && target.inode.kind !== "directory") {
+    if ((mode & 0o1000) !== 0 && target.inode.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTSUP, "Sticky bit is only supported on directories");
     }
     const normalized = normalizeChmodMode(caller, target.inode, mode);
@@ -457,7 +458,7 @@ async function attemptPinNoFollowFile(
     throw err;
   }
   if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" };
-  if (!target || target.inode.kind !== "file") return { kind: "done", target: undefined };
+  if (!target || target.inode.kind !== NodeKinds.FILE) return { kind: "done", target: undefined };
   const driver = target.mount.driver;
   bridge.retainMountRef(target.mount.id);
   let rev: ContentRoot;

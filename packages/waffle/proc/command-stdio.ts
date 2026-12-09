@@ -4,6 +4,7 @@ import { FilesystemSection } from "../core/filesystem-section.js";
 import { fsErrno, type VfsConnection } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { CommandStdioError, type CommandInput, type CommandOutput } from "./command.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const READ = 1n << 1n;
 const WRITE = 1n << 6n;
@@ -84,7 +85,7 @@ export class CommandStdio {
     this.check();
     const descriptor = this.descriptors.get(fd);
     if (!descriptor || !(descriptor.rightsBase & right)) throw new CommandStdioError("EBADF");
-    if (descriptor.resource.kind === "directory") throw new CommandStdioError("EBADF");
+    if (descriptor.resource.kind === NodeKinds.DIRECTORY) throw new CommandStdioError("EBADF");
     return descriptor.resource;
   }
 
@@ -107,7 +108,7 @@ export class CommandStdio {
   private async transfer(fd: number, bytes: Uint8Array, writing: boolean): Promise<number> {
     for (;;) {
       const resource = this.resource(fd, writing ? WRITE : READ);
-      if (resource.kind === "file") {
+      if (resource.kind === NodeKinds.FILE) {
         return await this.transferAsyncFile(resource, bytes, writing);
       }
       const words = resource.notification ? [resource.notification] : [];

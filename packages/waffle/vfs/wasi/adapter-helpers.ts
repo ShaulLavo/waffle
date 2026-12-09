@@ -81,6 +81,7 @@ import {
   FcntlFdCmd,
   LaneState,
   OpenFlagBit,
+  openAccessFlags,
   VfsOpcode,
   WORD_OWNER_EPOCH,
   WORD_STATE,
@@ -95,6 +96,7 @@ import {
   wasiErrnoFromError,
   type WasiDirent,
 } from "./errno-map.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 export { wasiErrnoFromError as mapErrno };
 
 /**
@@ -208,7 +210,7 @@ export function pushDirent(
   ino: bigint,
   name: Uint8Array,
 ): number {
-  records.push({ cookie, ino, kind: "directory", nameBytes: name });
+  records.push({ cookie, ino, kind: NodeKinds.DIRECTORY, nameBytes: name });
   return 24 + name.byteLength;
 }
 
@@ -278,9 +280,7 @@ export function encodeIntentOpenFlags(
   access: "read" | "write" | "readwrite",
   intent?: Pick<RetainIntent, "append" | "sync" | "nonblock">,
 ): number {
-  let flags = 0;
-  if (access !== "write") flags |= OpenFlagBit.READ;
-  if (access !== "read") flags |= OpenFlagBit.WRITE;
+  let flags = openAccessFlags(access);
   if (intent?.append) flags |= OpenFlagBit.APPEND;
   if (intent?.sync) flags |= OpenFlagBit.SYNC;
   if (intent?.nonblock) flags |= OpenFlagBit.NONBLOCK;
@@ -396,7 +396,7 @@ const WASI_ALL_RIGHTS = RIGHTS_ALL | RIGHTS_SET_MODE | RIGHT_SOCK_ACCEPT;
 const WASI_POLL_REQUIRED_ACCESS = SlotAccess.POLL | SlotAccess.STAT | SlotAccess.SEEK;
 
 function wasiRightsToKernelMask(wasiBase: bigint, nodeKind: FileStat["kind"]): bigint {
-  if (nodeKind === "socket") return socketWasiRightsToKernelMask(wasiBase);
+  if (nodeKind === NodeKinds.SOCKET) return socketWasiRightsToKernelMask(wasiBase);
   let mask = FD_RIGHT_LOCK | FD_RIGHT_IOCTL | FD_RIGHT_SOCK | FD_RIGHT_SOCK_SHUTDOWN;
   if ((wasiBase & WASI_READ_RIGHTS) !== 0n) mask |= FD_RIGHT_READ;
   if ((wasiBase & WASI_WRITE_RIGHTS) !== 0n) mask |= FD_RIGHT_WRITE;
@@ -427,9 +427,9 @@ function slotAccessToWasiMask(
   includeSizeWrite: boolean,
   nodeKind: FileStat["kind"],
 ): bigint {
-  if (nodeKind === "socket") return socketSlotAccessToWasiMask(access);
+  if (nodeKind === NodeKinds.SOCKET) return socketSlotAccessToWasiMask(access);
   let mask = WASI_ALL_RIGHTS;
-  const isDirectory = nodeKind === "directory";
+  const isDirectory = nodeKind === NodeKinds.DIRECTORY;
   if ((access & SlotAccess.READ) === 0) mask &= ~WASI_READ_RIGHTS;
   if (!isDirectory && (access & SlotAccess.WRITE) === 0) {
     mask &= ~(includeSizeWrite ? WASI_WRITE_RIGHTS : WASI_WRITE_DATA_RIGHTS);
