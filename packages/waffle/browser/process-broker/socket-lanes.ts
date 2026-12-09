@@ -4,7 +4,7 @@ import { isSocketKernelFdToken } from "../../proc/filesystem-codec.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
-import type { NetConnect } from "../net/outbound.js";
+import type { NetworkEgress } from "../net/outbound.js";
 import {
   closeSocketLane,
   NET_LANE_BYTES,
@@ -66,7 +66,6 @@ function moduleImportsRuntimeNet(module: WebAssembly.Module): boolean {
 }
 
 function needsSocketLane(options: WorkerLaunchOptions, transport: WorkerProcessTransport): boolean {
-  if (options.networkConnect !== undefined) return true;
   if (moduleImportsRuntimeNet(options.request.module)) return true;
   for (let i = 0; i < transport.resources.length; i++) {
     if (isSocketKernelFdToken(transport.resources[i])) return true;
@@ -106,7 +105,7 @@ function attachSocketLane(
   hold: SocketLaneHold,
   filesystem: FilesystemIdentity,
   imageKey: number | undefined,
-  connect: NetConnect | undefined,
+  egress: NetworkEgress | undefined,
 ): void {
   const activate = host.activateSocketRouter;
   if (!activate || !filesystem.slotTable || hold.detached) {
@@ -134,7 +133,7 @@ function attachSocketLane(
         port: hold.pagePort,
         ...(hold.threadPark ? { park: hold.threadPark.sab } : {}),
         ...(imageKey !== undefined ? { imageKey } : {}),
-        ...(connect ? { connect } : {}),
+        ...(egress ? { egress } : {}),
       });
       if (hold.detached) {
         closeSocketLane(hold.lane, "canceled");
@@ -214,7 +213,7 @@ export class SocketLaneManager {
     failed: boolean,
     filesystem: FilesystemIdentity,
     imageKey: number | undefined,
-    connect: NetConnect | undefined,
+    egress: NetworkEgress | undefined,
     threadPark?: ThreadParkHold,
   ): void {
     if (hold && !failed && imageKey !== undefined) {
@@ -226,7 +225,7 @@ export class SocketLaneManager {
       }
       set.add(hold);
     }
-    publishSocketLane(this.host, hold, failed, filesystem, imageKey, connect, threadPark);
+    publishSocketLane(this.host, hold, failed, filesystem, imageKey, egress, threadPark);
   }
 
   detach(hold: SocketLaneHold | undefined): Promise<void> {
@@ -284,7 +283,7 @@ function publishSocketLane(
   failed: boolean,
   filesystem: FilesystemIdentity,
   imageKey: number | undefined,
-  connect: NetConnect | undefined,
+  egress: NetworkEgress | undefined,
   threadPark?: ThreadParkHold,
 ): void {
   if (!hold || failed) return;
@@ -293,7 +292,7 @@ function publishSocketLane(
     hold.threadPark = threadPark;
     threadPark.retain(ThreadParkRecipient.SOCKET);
   }
-  attachSocketLane(host, hold, filesystem, imageKey, connect);
+  attachSocketLane(host, hold, filesystem, imageKey, egress);
 }
 
 function settleSocketLaneGuest(

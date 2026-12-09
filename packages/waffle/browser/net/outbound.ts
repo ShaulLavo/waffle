@@ -22,6 +22,46 @@ export type NetConnect = (
   signal: AbortSignal,
 ) => Promise<NetOutboundStream>;
 
+/** Page-owned DNS exchange: one DNS wire query in, one DNS wire response out. */
+type NetResolve = (query: Uint8Array, signal: AbortSignal) => Promise<Uint8Array>;
+
+/** Numeric destination of one outbound datagram. */
+interface NetDatagramTarget {
+  readonly host: string;
+  readonly port: number;
+}
+
+/** One outbound UDP association: datagrams to many peers, replies only from those peers. */
+interface NetDatagramAssociation {
+  /** False when the carrier is over its buffered threshold; wait for `writable()`. */
+  trySend(target: NetDatagramTarget, bytes: Uint8Array): boolean;
+  /** Settles when send capacity returns or the association closes. */
+  writable(): Promise<void>;
+  /** Hands each received datagram over synchronously. */
+  onDatagram(handler: (from: PeerAddr, bytes: Uint8Array) => void): void;
+  /** Settles with the failure that closed the association, or undefined on a clean close. */
+  readonly closed: Promise<NetConnectError | undefined>;
+  close(): void;
+}
+
+/** Page-owned UDP egress capability. */
+interface NetDatagramEgress {
+  open(family: 4 | 6, signal: AbortSignal): Promise<NetDatagramAssociation>;
+}
+
+/**
+ * A process's outbound authority. The page supplies it at launch; Waffle copies it once, keeps it
+ * on the page, and never passes it to a guest Worker.
+ */
+export interface NetworkEgress {
+  /** Outbound TCP connector for non-loopback `connect`. */
+  readonly connect?: NetConnect;
+  /** Outbound UDP egress. Waffle does not read it yet. */
+  readonly datagram?: NetDatagramEgress;
+  /** DNS exchange. Waffle does not read it yet. */
+  readonly resolve?: NetResolve;
+}
+
 export type NetConnectErrorCode =
   | "EACCES"
   | "ECONNREFUSED"

@@ -42,4 +42,4 @@ export {
   RingReader,
   type RingRecord,
 } from "../browser/net/ring.js";
-export { NetConnectError } from "../browser/net/outbound.js";
+export { NetConnectError, type NetworkEgress } from "../browser/net/outbound.js";
