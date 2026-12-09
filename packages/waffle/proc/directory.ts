@@ -152,6 +152,7 @@ import {
   SIGNAL_SEALED,
   signalMask,
   type SpawnSignalInit,
+  SignalAction,
 } from "./signals.js";
 import {
   arrayAppend,
@@ -989,7 +990,7 @@ function signalDirectoryMember(
   try {
     const state = directoryState({ directory, slot, pid });
     if (state.job !== job) return false;
-    const chosen = requestSignal(state.signals, 9).action !== "settled";
+    const chosen = requestSignal(state.signals, 9).action !== SignalAction.SETTLED;
     if (chosen && signaled) arrayAppend(signaled, pid);
     return chosen;
   } catch (error) {

@@ -149,6 +149,7 @@ import {
   signalMask,
   stopsByDefault,
   type SignalTransport,
+  SignalDispositionOutcome,
 } from "./signals.js";
 import {
   ExitCompletionError,
@@ -950,8 +951,8 @@ export class WorkerProcessClient {
       mode,
       this.signals.interrupt,
     );
-    if (outcome === "fatal") this.defaultSignal(pid, signal);
-    else if (outcome === "stop") this.deliverDirect(this.find(pid), signal);
+    if (outcome === SignalDispositionOutcome.FATAL) this.defaultSignal(pid, signal);
+    else if (outcome === SignalDispositionOutcome.STOP) this.deliverDirect(this.find(pid), signal);
   }
   signalMask(pid: number, how: number, set?: bigint): bigint {
     this.admit();

@@ -29,6 +29,7 @@ import {
   resetImageSignalsWithStop,
   signalMask,
   stopsByDefault,
+  SignalAction,
 } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
@@ -449,7 +450,7 @@ export function recordSupervisorSignal(
 ): void {
   if (record.result || record.revoked) return;
   const delivery = requestSignal(record, signal, localSignal);
-  if (delivery.action === "default" || delivery.action === "handled")
+  if (delivery.action === SignalAction.DEFAULT || delivery.action === SignalAction.HANDLED)
     record.signal = controlLoad(record.requestedSignal, 0);
   if (delivery.outcome?.kind === "signaled" && delivery.outcome.code === Signal.SIGKILL)
     record.signal = Signal.SIGKILL;
