@@ -1,4 +1,8 @@
-import { sharedReservationFindings, unaccountedSharedConstruction } from "./shared-reservations.js";
+import {
+  sharedReservationFindings,
+  unaccountedSharedConstruction,
+  unaccountedSharedMessage,
+} from "./shared-reservations.js";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
 import type { FileSystem } from "../core/filesystem.ts";
@@ -15,8 +19,7 @@ import {
 const root = join(import.meta.dir, "..");
 const repository = join(root, "../..");
 const sharedFindings = sharedReservationFindings(root);
-if (sharedFindings.length)
-  throw new Error(`Unaccounted shared constructors: ${sharedFindings.join(", ")}`);
+if (sharedFindings.length) throw new Error(unaccountedSharedMessage(sharedFindings));
 if (
   !unaccountedSharedConstruction(
     "browser/quality-seed.ts",
@@ -134,6 +137,7 @@ const probe = join(directory, "probe.ts");
 const entry = join(root, "tests", `${basename(directory)}.test.ts`);
 const javascript = entry.replace(/\.ts$/, ".js");
 const site = join(repository, "site", "scripts", `${basename(directory)}.ts`);
+const orphanWorker = join(root, "tests", "fixtures", `${basename(directory)}-worker.ts`);
 // Ownership probes need production paths: a filesystem-kernel file and a nested browser directory.
 const kernelSeed = join(root, "vfs", "worker", `${basename(directory)}.ts`);
 // A nested directory whose `runtime.ts` must not escape checks meant for the root `runtime.ts`.
@@ -168,6 +172,9 @@ try {
   await writeFile(probe, "export const qualityProbe = 1;\n");
   await mustFail("unused file", ["unused"], relative(root, probe));
   await rm(probe);
+  await writeFile(orphanWorker, "export {};\n");
+  await mustFail("orphaned worker fixture", ["unused"], relative(root, orphanWorker));
+  await rm(orphanWorker);
   await writeFile(entry, "export const unusedEntryExport = 1;\n");
   await mustFail("unused export in a real test entry", ["unused"], "unusedEntryExport");
   await rm(entry);
@@ -194,6 +201,7 @@ try {
   await rm(entry, { force: true });
   await rm(javascript, { force: true });
   await rm(site, { force: true });
+  await rm(orphanWorker, { force: true });
   process.removeListener("SIGINT", stop);
   process.removeListener("SIGTERM", stop);
 }

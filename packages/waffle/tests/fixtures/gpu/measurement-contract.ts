@@ -131,12 +131,10 @@ export function measurementRequest(value: unknown): MeasurementRequest {
     return { kind: entry.kind, options, corrupt: entry.corrupt };
   if (entry.kind !== "image" || typeof entry.suppress !== "boolean")
     throw new Error("Unknown measurement command");
-  if (
-    !(
-      (entry.width === 1920 && entry.height === 1080) ||
-      (entry.width === 3840 && entry.height === 2160)
-    )
-  )
+  if (!(
+    (entry.width === 1920 && entry.height === 1080) ||
+    (entry.width === 3840 && entry.height === 2160)
+  ))
     throw new Error("Only bounded 1080p and 4K image measurements are accepted");
   return {
     kind: entry.kind,

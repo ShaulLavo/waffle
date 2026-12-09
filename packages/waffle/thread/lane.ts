@@ -1,8 +1,5 @@
-import {
-  readWaitRegistration,
-  WAIT_REGISTRATION_WORDS,
-  type CapturedWaitRegistration,
-} from "../interrupt/wait.ts";
+import type { CapturedWaitRegistration } from "../interrupt/wait.ts";
+import { readWaitRegistration, WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.ts";
 import { SeekWhence } from "../core/seek-whence.ts";
 import type { FileStat } from "../core/filesystem.ts";
 import {

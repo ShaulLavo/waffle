@@ -80,7 +80,6 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
   return {
     connect(
       identity: VfsIdentity,
-      _headroom?: unknown,
       _operations?: unknown,
       park?: { readonly sab: SharedArrayBuffer; release(): void },
     ): VfsConnection {

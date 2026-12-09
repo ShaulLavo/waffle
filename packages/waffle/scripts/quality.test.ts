@@ -1,3 +1,4 @@
+import { Glob } from "bun";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
@@ -429,34 +430,28 @@ test("isolateReportDir hides STANDARDS_REPORT_DIR from isolated probes", async (
   }
 });
 
-test("knip.jsonc ignoreIssues matches all 26 manifest type targets in package.json", () => {
+test("standards.json knip ignoreIssues covers exactly the 26 manifest type targets", () => {
   const manifestTargets = Array.from(
     new Set(Object.values(manifest.exports).map((entry) => entry.types.replace(/^\.\//, ""))),
   ).toSorted();
   expect(manifestTargets).toHaveLength(26);
 
-  const knipRaw = readFileSync(join(packageRoot, "knip.jsonc"), "utf8");
-  const knip = Bun.JSONC.parse(knipRaw) as {
-    readonly ignoreIssues?: Readonly<Record<string, readonly string[]>>;
+  const repoRoot = join(packageRoot, "..", "..");
+  const standards = Bun.JSONC.parse(readFileSync(join(repoRoot, "standards.json"), "utf8")) as {
+    readonly knip?: { readonly ignoreIssues?: Readonly<Record<string, readonly string[]>> };
   };
-  const ignoreIssues = knip.ignoreIssues ?? {};
-  const nonManifestIgnores = new Set([
-    "browser/net/network.buffer.d.ts",
-    "core/index.ts",
-    "tests/network-browser-service-worker.ts",
-    "tests/fixtures/gpu/async-native.ts",
-    "tests/fixtures/size-flows/entry.ts",
-    "tests/gpu-async-browser-runner.ts",
-    "tests/fixtures/spawn-latency.ts",
-  ]);
-
-  const knipManifestKeys = Object.keys(ignoreIssues)
-    .filter((key) => !nonManifestIgnores.has(key))
-    .toSorted();
-  expect(knipManifestKeys).toEqual(manifestTargets);
-  for (const target of manifestTargets) {
-    expect(ignoreIssues[target], target).toEqual(["exports", "types"]);
-  }
+  // Public API keys ignore unused exports and types; fixtures reached by path ignore exports only.
+  const apiPatterns = Object.entries(standards.knip?.ignoreIssues ?? {})
+    .filter(([, issues]) => issues.join() === "exports,types")
+    .map(([pattern]) => pattern);
+  const covered = new Set(
+    apiPatterns.flatMap((pattern) => Array.from(new Glob(pattern).scanSync(repoRoot))),
+  );
+  const nonManifestApi = ["browser/net/network.buffer.d.ts", "core/index.ts"];
+  const expected = manifestTargets
+    .concat(nonManifestApi)
+    .map((target) => `packages/waffle/${target}`);
+  expect(Array.from(covered).toSorted()).toEqual(expected.toSorted());
 });
 
 async function waitForFile(path: string, timeoutMs: number): Promise<string> {

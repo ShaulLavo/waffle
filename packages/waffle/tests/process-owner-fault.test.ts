@@ -472,7 +472,7 @@ test("a launch payload that races the fault notice never launches its child", as
   }
 });
 
-const PROCESS_WORDS = 91 + START_DIAGNOSTIC_WORDS;
+const PROCESS_WORDS = 92 + START_DIAGNOSTIC_WORDS;
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
 
 function processRow(directory: SharedArrayBuffer, slot: number): BigInt64Array {

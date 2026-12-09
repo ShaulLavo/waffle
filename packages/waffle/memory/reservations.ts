@@ -5,8 +5,9 @@ import {
   consumedControlBytes,
   type SharedControlGrant,
 } from "./control.js";
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import { AliasAdmission, AliasPhase, ContinuationPhase } from "./shared-guest-phases.js";
-import { SharedMemoryAdmissionError } from "./shared-memory-refusal.js";
+import { SharedMemoryAdmissionError, SharedMemoryRefusalKind } from "./shared-memory-refusal.js";
 export { SharedMemoryAdmissionError, type SharedMemoryRefusal } from "./shared-memory-refusal.js";
 import type { ProcessExit } from "../proc/types.js";
 import type { MemoryDeclaration } from "./declarations.js";
@@ -64,8 +65,6 @@ export type {
   SharedMemoryDeclaration,
 } from "./platform.js";
 export const PAGE_BYTES = 65_536;
-export const UNBOUNDED_ARENA_BYTES = 134_316_032;
-export const BOUNDED_ARENA_BYTES = 67_108_864;
 export const UNBOUNDED_GROUP_MAXIMUM_PAGES = 65_536;
 export const BOUNDED_GROUP_MAXIMUM_PAGES = 16_384;
 export type BufferShape =
@@ -90,6 +89,7 @@ export type ReservationShape =
 export type RuntimeBufferLabel =
   | "filesystem-root"
   | "filesystem-slot-table"
+  | "filesystem-cell"
   | "owner-states"
   | "workspace-publication"
   | "pipe-registry"
@@ -97,7 +97,6 @@ export type RuntimeBufferLabel =
 type HolderLabel =
   | RuntimeBufferLabel
   | "filesystem-segment"
-  | "request-arena"
   | "memory-group"
   | "guest-memory"
   | "headroom"
@@ -183,10 +182,6 @@ interface SharedMemoryContradiction {
 export interface Headroom {
   readonly bytes: ReservedBytes;
 }
-export interface ArenaSource {
-  create(headroom: Headroom | null): SharedArrayBuffer;
-  strand(arena: SharedArrayBuffer): void;
-}
 export type GroupBacking =
   | {
       readonly kind: "growable";
@@ -213,7 +208,6 @@ export interface GroupMemorySource {
   failed(backing: GroupBacking): void;
 }
 export interface ReservationSizing {
-  readonly arena: { readonly bytes: ReservedBytes; readonly fallback: ReservedBytes | null };
   groupShape(maximumPages?: number): GroupMemoryShape;
 }
 export type ProcessGuestPlan =
@@ -225,19 +219,23 @@ export type ProcessGuestPlan =
       readonly alias: SharedGuestAlias;
       readonly owner: BackingOwner;
     };
+/** How a process relates to the memory group: outside it, or joining the group a parent created. */
+export const GroupPlan = objectFreeze({ NONE: "none", JOIN: "join" } as const);
+export type GroupPlan = (typeof GroupPlan)[keyof typeof GroupPlan];
+
 export interface ProcessPlan {
   readonly pid: number;
   readonly executable: string;
   readonly guest: ProcessGuestPlan;
-  readonly group: "none" | "join" | { readonly create: GroupMemoryShape };
-  /** Adopted roots already own their filesystem connection. */
+  readonly group: GroupPlan | { readonly create: GroupMemoryShape };
+  /** The process gets a filesystem connection; adopted roots already own theirs. Among a
+   * shared guest's Workers, only the service has one. */
   readonly connection: boolean;
   readonly controls: boolean;
 }
 export interface Ticket {
   retainControlsForGraphics(): GraphicsControlRetention;
   readonly control: SharedControlGrant;
-  readonly arena: Headroom | null;
   readonly group: Headroom | null;
   abort(): void;
   launched(): LaunchedTicket;
@@ -263,7 +261,6 @@ export interface BufferCharge {
 }
 export interface RuntimeReservations {
   readonly sizing: ReservationSizing;
-  readonly arenas: ArenaSource;
   readonly groups: GroupMemorySource;
   readonly sharedGuests: SharedGuestSource;
   buffer(label: RuntimeBufferLabel, shape: BufferShape): SharedArrayBuffer;
@@ -362,19 +359,22 @@ function shapeKey(shape: GroupMemoryShape): string {
  * Whether disposal can return a charge at once, which needs proof that nothing maps or reaches
  * its backing. Admission headroom and the filesystem's capacity promise have no backing. A
  * group qualifies once retired (idle or awaiting collection) with every member exit proven.
- * A lane the runtime minted itself and a request arena go only to the runtime's own Workers,
- * all stopped, unless a group exit is still unproven. Any other buffer, control buffers from
+ * A lane the runtime minted itself, with its slot table and cells, goes only to the runtime's
+ * own Workers, all stopped, unless a group exit is still unproven. Any other buffer, control buffers from
  * the shared allocator included, may be reachable from a public bootstrap object, so it waits
  * for its receipt.
  */
-function refundable(holder: Holder, unprovenGroup: boolean, unprovenWorker: boolean): boolean {
+function refundable(holder: Holder, unprovenGroup: boolean): boolean {
   if (!holder.value && !holder.memory) return true;
   if (holder.exposed || holder.deferred || holder.unproven) return false;
   if (holder.label === "memory-group")
     return holder.state === ChargeState.Idle || holder.state === ChargeState.AwaitingCollection;
-  if (holder.label === "filesystem-root" || holder.label === "filesystem-slot-table")
+  if (
+    holder.label === "filesystem-root" ||
+    holder.label === "filesystem-slot-table" ||
+    holder.label === "filesystem-cell"
+  )
     return !unprovenGroup;
-  if (holder.label === "request-arena") return !unprovenGroup && !unprovenWorker;
   return false;
 }
 
@@ -433,10 +433,6 @@ export class SharedMemoryLedger {
     this.runtimes.add(runtime);
     const idle = new Map<string, GroupBacking[]>();
     const sizing: ReservationSizing = {
-      arena:
-        platform.kind === "bounded"
-          ? { bytes: bytes(BOUNDED_ARENA_BYTES), fallback: null }
-          : { bytes: bytes(UNBOUNDED_ARENA_BYTES), fallback: bytes(BOUNDED_ARENA_BYTES) },
       groupShape: (maximum) =>
         platform.kind === "bounded"
           ? { kind: "fixed", pages: pages(maximum ?? BOUNDED_GROUP_MAXIMUM_PAGES) }
@@ -444,10 +440,6 @@ export class SharedMemoryLedger {
     };
     return {
       sizing,
-      arenas: {
-        create: (headroom) => this.arena(runtime, sizing, headroom),
-        strand: (value) => this.debt(value),
-      },
       groups: {
         control: (length) =>
           this.construct(
@@ -490,12 +482,12 @@ export class SharedMemoryLedger {
         this.registerReceipt(holder, alias);
         return true;
       },
-      admit: (plan) => this.admit(runtime, sizing, plan),
+      admit: (plan) => this.admit(runtime, plan),
       snapshot: () => this.snapshot(),
       check: (plan) => {
         try {
           this.validateSharedAlias(runtime, plan);
-          this.validatePlan(sizing, plan);
+          this.validatePlan(plan);
           return { kind: "admitted" };
         } catch (error) {
           if (!(error instanceof SharedMemoryAdmissionError)) throw error;
@@ -551,7 +543,7 @@ export class SharedMemoryLedger {
     const available = Math.max(0, budget - this.total());
     if (requested <= available) return;
     throw new SharedMemoryAdmissionError({
-      kind: "budget",
+      kind: SharedMemoryRefusalKind.BUDGET,
       requested: bytes(requested),
       available: bytes(available),
       budget: bytes(budget),
@@ -624,7 +616,7 @@ export class SharedMemoryLedger {
       if (this.holders.get(holder.id) === holder) this.holders.delete(holder.id);
     };
   }
-  private headroom(runtime: symbol, shape: BufferShape | GroupMemoryShape): Headroom {
+  private headroom(runtime: symbol, shape: GroupMemoryShape): Headroom {
     const charged = chargeBytes(this.platform, shape);
     const value = Object.freeze({ bytes: bytes(charged) });
     this.headrooms.set(
@@ -656,7 +648,7 @@ export class SharedMemoryLedger {
       shape,
       shapeBytes(shape),
       charged,
-      label === "request-arena" || label === "memory-group" ? "pooled" : "runtime",
+      label === "memory-group" ? "pooled" : "runtime",
     );
     let constructed = false;
     try {
@@ -685,40 +677,17 @@ export class SharedMemoryLedger {
       if (!(error instanceof RangeError)) throw error;
       if (charged === 0)
         throw new SharedMemoryAdmissionError({
-          kind: "uncounted-platform",
+          kind: SharedMemoryRefusalKind.UNCOUNTED_PLATFORM,
           label,
           requestedBytes: bytes(shapeBytes(shape)),
           cause: error,
         });
       this.contradiction(label, shapeBytes(shape));
-      throw new SharedMemoryAdmissionError({ kind: "platform", label, cause: error });
-    }
-  }
-  private arena(
-    runtime: symbol,
-    sizing: ReservationSizing,
-    headroom: Headroom | null,
-  ): SharedArrayBuffer {
-    const shape: BufferShape = { kind: "growable-buffer", initial: 0, maximum: sizing.arena.bytes };
-    try {
-      return this.construct(runtime, "request-arena", shape, headroom, () =>
-        this.allocations.buffer(shape),
-      );
-    } catch (error) {
-      if (
-        !sizing.arena.fallback ||
-        !(error instanceof SharedMemoryAdmissionError) ||
-        error.refusal.kind !== "platform"
-      )
-        throw error;
-      const fallback: BufferShape = {
-        kind: "growable-buffer",
-        initial: 0,
-        maximum: sizing.arena.fallback,
-      };
-      return this.construct(runtime, "request-arena", fallback, null, () =>
-        this.allocations.buffer(fallback),
-      );
+      throw new SharedMemoryAdmissionError({
+        kind: SharedMemoryRefusalKind.PLATFORM,
+        label,
+        cause: error,
+      });
     }
   }
   private group(
@@ -775,25 +744,23 @@ export class SharedMemoryLedger {
     const holder = this.values.get(value);
     if (holder) holder.state = ChargeState.Debt;
   }
-  private validatePlan(sizing: ReservationSizing, plan: ProcessPlan): void {
+  private validatePlan(plan: ProcessPlan): void {
     if (plan.guest.kind === "undeclared" && this.effectiveBudget() !== null)
       throw new SharedMemoryAdmissionError({
-        kind: "configuration",
+        kind: SharedMemoryRefusalKind.CONFIGURATION,
         configuration: "undeclared-module-memory",
       });
-    const arena: BufferShape = { kind: "growable-buffer", initial: 0, maximum: sizing.arena.bytes };
     const group =
       typeof plan.group === "object" ? chargeBytes(this.platform, plan.group.create) : 0;
     this.capacity(
       guestBytes(this.platform, plan.guest) +
-        (plan.connection ? chargeBytes(this.platform, arena) : 0) +
         group +
         (plan.controls ? this.controlCharge(CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES) : 0),
     );
   }
-  private admit(runtime: symbol, sizing: ReservationSizing, plan: ProcessPlan): Ticket {
+  private admit(runtime: symbol, plan: ProcessPlan): Ticket {
     const alias = this.validateSharedAlias(runtime, plan);
-    this.validatePlan(sizing, plan);
+    this.validatePlan(plan);
     const amount = guestBytes(this.platform, plan.guest);
     const guest =
       plan.guest.kind === "declared"
@@ -806,26 +773,19 @@ export class SharedMemoryLedger {
             "worker",
           )
         : undefined;
-    const arena = plan.connection
-      ? this.headroom(runtime, { kind: "growable-buffer", initial: 0, maximum: sizing.arena.bytes })
-      : null;
     const group = typeof plan.group === "object" ? this.headroom(runtime, plan.group.create) : null;
-    const stopUnmaps = plan.group === "none";
+    const stopUnmaps = plan.group === GroupPlan.NONE;
     let control: ReturnType<SharedMemoryLedger["controlGrant"]>;
     try {
       control = this.controlGrant(runtime, plan.controls, stopUnmaps);
     } catch (error) {
-      this.release(arena);
       this.release(group);
       if (guest) this.holders.delete(guest.id);
       throw error;
     }
     let phase: Exclude<AliasAdmission, typeof AliasAdmission.Unclaimed> = AliasAdmission.Admitted;
     let graphics: GraphicsControlRetention | undefined;
-    const release = () => {
-      this.release(arena);
-      this.release(group);
-    };
+    const release = () => this.release(group);
     const launched: LaunchedTicket = {
       controlAllocated: (buffer) => control.receipt(buffer),
       stopped: (unmapped = true) => {
@@ -861,7 +821,6 @@ export class SharedMemoryLedger {
         return (graphics = control.retain());
       },
       control: control.grant,
-      arena,
       group,
       abort: () => {
         if (phase !== AliasAdmission.Admitted) return;
@@ -1157,7 +1116,7 @@ export class SharedMemoryLedger {
       throw new Error("Shared guest alias already admitted");
     if (
       !plan.controls ||
-      plan.group !== "none" ||
+      plan.group !== GroupPlan.NONE ||
       plan.connection !== (alias.role.kind === "service")
     )
       throw new TypeError(
@@ -1480,14 +1439,10 @@ export class SharedMemoryLedger {
         holder.label === "memory-group" &&
         (holder.state === ChargeState.Live || holder.state === ChargeState.Debt || holder.unproven),
     );
-    const unprovenWorker = owned.some(
-      (holder) =>
-        holder.scope === "worker" && (holder.state === ChargeState.Live || holder.unproven),
-    );
     for (const holder of owned) {
       if (holder.state === ChargeState.Debt) continue;
       if (holder.scope === "worker") holder.state = ChargeState.Debt;
-      else if (refundable(holder, unprovenGroup, unprovenWorker)) this.releaseOwned(holder);
+      else if (refundable(holder, unprovenGroup)) this.releaseOwned(holder);
       else holder.state = ChargeState.AwaitingCollection;
     }
   }
@@ -1548,7 +1503,8 @@ export class SharedMemoryLedger {
   }
   private contradiction(label: HolderLabel, requestedBytes: number): void {
     const budget = this.effectiveBudget();
-    // Preserve the unbounded arena ladder until a bounded contradiction set a page cap.
+    // An uncapped unbounded page records nothing: one refused oversized request, such as a
+    // 4 GiB growable group, must not cap every later allocation.
     if (budget === null) return;
     // Backing the engine has not reclaimed yet still occupies it, so it counts toward the cap:
     // once collected, its bytes return below the cap instead of being lost to it.

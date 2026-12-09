@@ -1036,6 +1036,17 @@ resets, while host-side child-stop suppression and `SA_NOCLDWAIT` auto-reap enfo
 fork landing is pending and returns `+1` in that state (still unwinding immediately on physical
 kill).
 
+`runtime_proc.signal(SIGABRT, 9)` (`ABORT`, libc `RP_SIGNAL_ABORT`) terminates the whole process
+by `SIGABRT` without reading the signal's handler, disposition or mask: an installed handler, an
+ignored disposition or a blocked `SIGABRT` does not stop it. It claims the process exit before
+any descriptor, lock or watch is released, so a concurrent `exec` or thread start in the same
+process loses, and it does not return. The one exception is a Phase 1 fork child: there `ABORT`
+commits the simulated child's exit by `SIGABRT` and returns `+1`, the pending-landing indicator,
+so the parent's `fork_restore()` runs as after any other child-mode terminal trigger. Any other
+signal with mode `9` returns `-28` (`EINVAL`).
+libc's `abort()` calls it after its own handler pass, matching POSIX: a handler that returns
+does not keep the process alive.
+
 `runtime_proc.claim_signal(info_ptr: u32) -> i32` rejects typed-thread members with `-52`
 (`ENOSYS`), validates a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,
 `val_lo`, `val_hi`, `overrun`) before consuming any signal, checks job-stop and fatal outcomes,
@@ -2250,7 +2261,7 @@ Phase 1 fork supports single-threaded, statically linked images with private lin
   - `getpid` and `process_id` return the child PID; `parent_process_id` returns the parent's logical PID.
   - `exec` runs precommit target validation on the page (checking static `_start` and `memory` exports and refusing hosted targets with `ENOEXEC` after admission policy) before committing a staged child successor through the owner. Negative errnos keep child mode active for retry or `_exit`.
   - `fork_exit(code)` commits a preset-outcome exit without launching a Worker.
-  - Child-mode terminal triggers (`fork_exit`, successful `exec`, or a child-local terminating signal via `signal`, `signal_mask`, or `default_signal`) return `+1` to signal a pending parent landing. Until `fork_restore()` runs, every other host import traps, except `runtime_proc.signal(0, 4)` (`CHECK_FATAL`, which returns `+1` so libc `EPIPE` write/send wrappers can jump to `fork_restore`) and up to 16 internal `runtime_proc.__waffle_fatal` checkpoints inserted by `rewriteInterrupts` on landing function prologues (each still polls the physical outcome so a physical kill unwinds immediately; the 17th checkpoint traps).
+  - Child-mode terminal triggers (`fork_exit`, successful `exec`, or a child-local terminating signal via `signal` (including mode `9`, `ABORT`), `signal_mask`, or `default_signal`) return `+1` to signal a pending parent landing. Until `fork_restore()` runs, every other host import traps, except `runtime_proc.signal(0, 4)` (`CHECK_FATAL`, which returns `+1` so libc `EPIPE` write/send wrappers can jump to `fork_restore`) and up to 16 internal `runtime_proc.__waffle_fatal` checkpoints inserted by `rewriteInterrupts` on landing function prologues (each still polls the physical outcome so a physical kill unwinds immediately; the 17th checkpoint traps).
   - Refusals in child mode: `spawn`, `inherited_fd`, `access_*`, `setpgid`, `setsid`, `poll` kinds 3/5/7, `path_open_cooperative`, and `runtime_fs.watch_*` return `-ENOSYS` (`ENOSYS` for WASI/fs calls); `waitid`, `wait_job`, `start_status`, `release_start_status`, `probe_process`, `job_of`, `spawn_error(pid != 0)`, and `poll` kinds 2/4/6 return `-ECHILD`; non-self `kill`, `kill_job`, `kill_group`, `getpgid`, and `getsid` return `-EPERM`; POSIX `runtime_fs.fd_lock` returns `ENOLCK` (OFD locks remain allowed); `wasi_snapshot_preview1.proc_exit` traps.
 - `fork_restore()` restores the snapshotted linear memory (zeroing any grown extent and refreshing host views), drops the snapshot charge, exits the child descriptor layer and signal view, and returns the child PID (`> 0`). Calling `fork_restore()` with no pending landing traps.
 ## Internal network module

@@ -267,7 +267,7 @@ export async function runCommandCwdIntegration(
     processOwnerWorker: owner,
     filesystem: spawnableFilesystem(
       {
-        connect(identity, _headroom, _operations, park) {
+        connect(identity, _operations, park) {
           const cwd = spawnedCwds.get(identity.pid);
           spawnedCwds.delete(identity.pid);
           const stagedConn = staged.get(identity.laneId);

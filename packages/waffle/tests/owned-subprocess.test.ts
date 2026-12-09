@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CommandCleanupError, OWNED_CLEANUP_MS, startOwned } from "../scripts/owned-command.ts";
-import { generate } from "../tooling/gpu-stream.ts";
+import { generate, pinnedOxfmt } from "../tooling/gpu-stream.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 
 // Scaled-down probes for each way a subprocess used to outlive its test. Each uses its own
@@ -273,7 +273,7 @@ test.skipIf(!linux)(
       const sdk = ${JSON.stringify(sdk && existsSync(join(sdk, "bin/clang")) ? sdk : "")};
       const launches = [
         [["cc", "-O2", scratch + "/big.c", "-o", scratch + "/big"]],
-        [["bun", "x", "--no-install", "oxfmt", "--stdin-filepath", ${JSON.stringify(join(packageRoot, "tooling/audit.ts"))}], "const a  =  1\\n"],
+        [["bun", ${JSON.stringify(pinnedOxfmt())}, "--stdin-filepath", ${JSON.stringify(join(packageRoot, "tooling/audit.ts"))}], "const a  =  1\\n"],
         [["python3", "-c", "import xml.etree.ElementTree"]],
         [[process.execPath, "-e", "await Bun.spawn(['true']).exited"]],
       ];

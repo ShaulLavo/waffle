@@ -6,7 +6,8 @@ import {
   WasmValType,
 } from "./wasm-format.ts";
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts";
-import { pages, SharedMemoryAdmissionError, type WasmPages } from "./reservations.js";
+import { pages, type WasmPages } from "./reservations.js";
+import { SharedMemoryAdmissionError, SharedMemoryRefusalKind } from "./shared-memory-refusal.js";
 
 export { decodeWasmLimits, type WasmLimits };
 export type MemoryDeclaration =
@@ -56,7 +57,7 @@ function limits(reader: Reader, memory: boolean): WasmLimits {
     (flags) => {
       if (flags & 4)
         throw new SharedMemoryAdmissionError({
-          kind: "configuration",
+          kind: SharedMemoryRefusalKind.CONFIGURATION,
           configuration: "memory64-module",
         });
       if (flags & ~3) throw new WebAssembly.CompileError("Unknown memory limits");

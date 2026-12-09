@@ -166,7 +166,9 @@ export async function runExecIntegration(options: {
     capacity
       ? {
           kind: "bounded",
-          budgetBytes: bytes(384 * 1024 ** 2),
+          // Exec's replacement image peaks near 203 MB; a second concurrent image, which the
+          // control spawns, would need near 337 MB.
+          budgetBytes: bytes(256 * 1024 ** 2),
           counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
         }
       : { kind: "unbounded" },

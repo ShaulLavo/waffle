@@ -107,6 +107,7 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
   const exited = hooks.exited;
   const origConnect = filesystem.connect.bind(filesystem);
   const origReap = filesystem.reap.bind(filesystem);
+  const origQuiesce = filesystem.quiesce.bind(filesystem);
   const stagedParks = new Map<number, { readonly sab: SharedArrayBuffer; release(): void }>();
   const releasePark = (laneId: number) => {
     const hold = stagedParks.get(laneId);
@@ -117,18 +118,22 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
   return Object.assign(filesystem, {
     connect(
       identity: VfsIdentity,
-      headroom?: unknown,
       operations?: unknown,
       park?: { readonly sab: SharedArrayBuffer; release(): void },
     ) {
       const staged = stagedParks.get(identity.laneId);
       const effective = park ?? staged;
       if (park && staged && park !== staged) releasePark(identity.laneId);
-      return origConnect(identity, headroom as never, operations as never, effective as never);
+      return origConnect(identity, operations as never, effective as never);
     },
     reap(identity: VfsIdentity) {
       releasePark(identity.laneId);
       return origReap(identity);
+    },
+    // As the shared filesystem's quiesce, the lane's kernel release unpins its park.
+    async quiesce(identity: VfsIdentity) {
+      await origQuiesce(identity);
+      releasePark(identity.laneId);
     },
     async attachSpawned(
       template: VfsIdentity,
@@ -364,6 +369,11 @@ export class InProcessOwnerWorker {
     this.held ??= [];
   }
 
+  /** Whether a held message of `type` waits for `deliver`. */
+  holds(type: OwnerPageMessage["type"]): boolean {
+    return this.held?.some((message) => message.type === type) ?? false;
+  }
+
   /** Resolves once the page has received every held payload. */
   deliver(): Promise<void> {
     const held = this.held ?? [];
@@ -421,6 +431,9 @@ export function inProcessOwner(options: InProcessOwnerOptions = {}) {
     hold() {
       holding = true;
       workers.at(-1)?.hold();
+    },
+    holds(type: OwnerPageMessage["type"]): boolean {
+      return workers.at(-1)?.holds(type) ?? false;
     },
     deliver(): Promise<void> {
       holding = false;
