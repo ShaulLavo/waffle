@@ -8,11 +8,12 @@ import { HeldLifetimes } from "./held-lifetimes.js";
 import { MappedDirectories } from "./mapped-directories.js";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
-import { bindGraphicsLaunch } from "../display/launch-retention.js";
+import { rememberOriginalGraphicsGrant, retainGraphicsControls } from "./graphics-launch.js";
 import type { GraphicsGrant } from "../display/protocol.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import {
   bytes,
+  GroupPlan,
   type Headroom,
   type Ticket,
   type ProcessGuestPlan,
@@ -163,22 +164,6 @@ interface RuntimeChild {
 
 /** Caps how long cooperative exec waits for the outgoing Worker's exit proof. */
 const EXEC_EXIT_PROOF_WAIT_MS = RECHECK_MS;
-
-/** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
-const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
-
-/** Bind the graphics launch to the ticket's retained controls; a failure aborts the ticket. */
-function retainGraphicsControls(ticket: Ticket, graphics: GraphicsGrant): void {
-  try {
-    const retention = ticket.retainControlsForGraphics();
-    bindGraphicsLaunch(graphics, retention);
-    const original = originalGraphicsGrants.get(graphics);
-    if (original) bindGraphicsLaunch(original, retention);
-  } catch (error) {
-    ticket.abort();
-    throw error;
-  }
-}
 
 function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
   const memories = moduleMemoryDeclarations(options.request.module);
@@ -735,7 +720,7 @@ export class ProcessImages {
     };
   }
   private workerGroupPlan(options: WorkerLaunchOptions): ProcessPlan["group"] {
-    if (options.memoryGroup !== "new") return options.memoryGroup ? "join" : "none";
+    if (options.memoryGroup !== "new") return options.memoryGroup ? GroupPlan.JOIN : GroupPlan.NONE;
     return {
       create: this.options.reservations.sizing.groupShape(this.options.memoryGroups?.maximumPages),
     };
@@ -784,7 +769,7 @@ export class ProcessImages {
       },
       retired: () => graphicsOwner.retired(),
     };
-    if (graphics && graphicsOwner) originalGraphicsGrants.set(graphics, graphicsOwner);
+    if (graphics && graphicsOwner) rememberOriginalGraphicsGrant(graphics, graphicsOwner);
     const owner = options.network;
     let released = false;
     const network = owner && {

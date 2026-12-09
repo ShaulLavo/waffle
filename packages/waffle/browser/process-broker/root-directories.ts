@@ -3,7 +3,7 @@ import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge
 import { allocateSharedControl, type SharedControlGrant } from "../../memory/control.js";
 import { isInt32Array } from "../../proc/intrinsics/host.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
-import { bytes, type LaunchedTicket, type Ticket } from "../../memory/reservations.js";
+import { bytes, GroupPlan, type LaunchedTicket, type Ticket } from "../../memory/reservations.js";
 import { controlLoad, TaggedCells, type ControlCells } from "../../proc/control.js";
 import { directoryGroups, directoryProcesses, isCollectedProcess } from "../../proc/directory.js";
 import {
@@ -299,7 +299,7 @@ export class RootDirectories {
       pid: root.pid ?? 0,
       executable: "external root",
       guest: { kind: "declared", memories: root.memory },
-      group: "none",
+      group: GroupPlan.NONE,
       connection: false,
       controls: true,
     });
@@ -396,7 +396,7 @@ export class RootDirectories {
         options.memory === "group"
           ? { kind: "group" }
           : { kind: "declared", memories: options.memory },
-      group: "none",
+      group: GroupPlan.NONE,
       connection: false,
       controls: guestControls,
     });

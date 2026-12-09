@@ -1,5 +1,14 @@
 import { ProcessError, ProcessErrno } from "../core/control/errors.js";
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import type { ReservedBytes } from "./platform.js";
+
+/** The `kind` of each shared-memory admission refusal; the public union spells the same words. */
+export const SharedMemoryRefusalKind = objectFreeze({
+  BUDGET: "budget",
+  CONFIGURATION: "configuration",
+  PLATFORM: "platform",
+  UNCOUNTED_PLATFORM: "uncounted-platform",
+} as const);
 
 export type SharedMemoryRefusal =
   | {
@@ -28,9 +37,12 @@ export class SharedMemoryAdmissionError extends ProcessError {
   }
 }
 function describeRefusal(refusal: SharedMemoryRefusal): string {
-  if (refusal.kind === "configuration")
+  if (refusal.kind === SharedMemoryRefusalKind.CONFIGURATION)
     return `Shared memory admission requires ${refusal.configuration}`;
-  if (refusal.kind === "platform" || refusal.kind === "uncounted-platform")
+  if (
+    refusal.kind === SharedMemoryRefusalKind.PLATFORM ||
+    refusal.kind === SharedMemoryRefusalKind.UNCOUNTED_PLATFORM
+  )
     return `Shared memory platform refused ${refusal.label}: ${refusal.cause.message}`;
   return `Shared memory budget refused ${refusal.requested} bytes: ${refusal.available} available of ${refusal.budget}; ${refusal.awaitingRelease} awaiting release`;
 }

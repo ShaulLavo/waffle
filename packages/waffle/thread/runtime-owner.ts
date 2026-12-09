@@ -9,6 +9,7 @@ import {
   type BackingContinuation,
   type LaunchedTicket,
   type Headroom,
+  GroupPlan,
 } from "../memory/reservations.js";
 import type { ThreadModuleDeclaration } from "../memory/declarations.js";
 import { serializeOutcome } from "../proc/outcome.js";
@@ -244,7 +245,7 @@ export class RuntimeThreadOwner {
           generation: this.options.context.generation,
         },
       },
-      group: "none",
+      group: GroupPlan.NONE,
       connection,
       controls: true,
     });

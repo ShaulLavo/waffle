@@ -58,6 +58,7 @@ import {
   closePort,
   Int32ArrayConstructor,
   KickFlag,
+  objectFreeze,
   postPortMessage,
   PromiseConstructor,
   Uint8ArrayConstructor,
@@ -111,7 +112,9 @@ export interface LaneStageContextOptions {
   readonly expectedGrants?: readonly StageExpectedGrant[];
 }
 
-type ReplyReadMode = "none" | "ints" | "bytes";
+/** How a lane call reads its reply: not at all, as integers, or as a byte frame. */
+const ReplyRead = objectFreeze({ NONE: "none", INTS: "ints", BYTES: "bytes" } as const);
+type ReplyReadMode = (typeof ReplyRead)[keyof typeof ReplyRead];
 
 interface CallOptions {
   readonly flags: number;
@@ -201,7 +204,7 @@ export class LaneKernel {
         arg1: BigInt(childPid),
         arg2: 0n,
         fds: wireWords,
-        readReply: "ints",
+        readReply: ReplyRead.INTS,
       });
       if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed");
@@ -252,7 +255,7 @@ export class LaneKernel {
         arg1,
         arg2: 0n,
         payload,
-        readReply: "bytes",
+        readReply: ReplyRead.BYTES,
       });
       if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "STAGE_CONTEXT failed");
@@ -278,7 +281,7 @@ export class LaneKernel {
         arg0,
         arg1,
         arg2: 0n,
-        readReply: "none",
+        readReply: ReplyRead.NONE,
       }),
     );
     if (reply.kind !== ReplyKind.lost) {
@@ -297,7 +300,7 @@ export class LaneKernel {
         arg0: BigInt(parentLaneId),
         arg1: BigInt(childPid),
         arg2: BigInt(childTaskPid),
-        readReply: "none",
+        readReply: ReplyRead.NONE,
       });
       if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_ENTER_CHILD failed");
@@ -313,7 +316,7 @@ export class LaneKernel {
         arg0: BigInt(parentLaneId),
         arg1: childContextKey,
         arg2: BigInt(forkExitModeToWire(mode)),
-        readReply: "none",
+        readReply: ReplyRead.NONE,
       });
       if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_EXIT_CHILD failed");
@@ -328,7 +331,7 @@ export class LaneKernel {
         arg0: BigInt(pid),
         arg1: 0n,
         arg2: 0n,
-        readReply: "none",
+        readReply: ReplyRead.NONE,
       }),
     );
     if (reply.kind !== ReplyKind.lost) {
@@ -437,11 +440,11 @@ export class LaneKernel {
         if (errno !== 0)
           return { kind: ReplyKind.done, errno, res: 0n, fds: NO_FDS, bytes: NO_BYTES };
         const res = readU64(ctrl, WORD_RES_LO, WORD_RES_HI);
-        if (readReply === "none") {
+        if (readReply === ReplyRead.NONE) {
           return { kind: ReplyKind.done, errno, res, fds: NO_FDS, bytes: NO_BYTES };
         }
         const frameLen = atomicsLoad(ctrl, WORD_FRAME_LEN);
-        if (readReply === "bytes") {
+        if (readReply === ReplyRead.BYTES) {
           const len = frameLen > 0 && frameLen <= LANE_PAYLOAD_BYTES ? frameLen : 0;
           return {
             kind: ReplyKind.done,

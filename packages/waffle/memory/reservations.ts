@@ -5,8 +5,9 @@ import {
   consumedControlBytes,
   type SharedControlGrant,
 } from "./control.js";
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import { AliasAdmission, AliasPhase, ContinuationPhase } from "./shared-guest-phases.js";
-import { SharedMemoryAdmissionError } from "./shared-memory-refusal.js";
+import { SharedMemoryAdmissionError, SharedMemoryRefusalKind } from "./shared-memory-refusal.js";
 export { SharedMemoryAdmissionError, type SharedMemoryRefusal } from "./shared-memory-refusal.js";
 import type { ProcessExit } from "../proc/types.js";
 import type { MemoryDeclaration } from "./declarations.js";
@@ -225,11 +226,15 @@ export type ProcessGuestPlan =
       readonly alias: SharedGuestAlias;
       readonly owner: BackingOwner;
     };
+/** How a process relates to the memory group: outside it, or joining the group a parent created. */
+export const GroupPlan = objectFreeze({ NONE: "none", JOIN: "join" } as const);
+export type GroupPlan = (typeof GroupPlan)[keyof typeof GroupPlan];
+
 export interface ProcessPlan {
   readonly pid: number;
   readonly executable: string;
   readonly guest: ProcessGuestPlan;
-  readonly group: "none" | "join" | { readonly create: GroupMemoryShape };
+  readonly group: GroupPlan | { readonly create: GroupMemoryShape };
   /** Adopted roots already own their filesystem connection. */
   readonly connection: boolean;
   readonly controls: boolean;
@@ -551,7 +556,7 @@ export class SharedMemoryLedger {
     const available = Math.max(0, budget - this.total());
     if (requested <= available) return;
     throw new SharedMemoryAdmissionError({
-      kind: "budget",
+      kind: SharedMemoryRefusalKind.BUDGET,
       requested: bytes(requested),
       available: bytes(available),
       budget: bytes(budget),
@@ -685,13 +690,17 @@ export class SharedMemoryLedger {
       if (!(error instanceof RangeError)) throw error;
       if (charged === 0)
         throw new SharedMemoryAdmissionError({
-          kind: "uncounted-platform",
+          kind: SharedMemoryRefusalKind.UNCOUNTED_PLATFORM,
           label,
           requestedBytes: bytes(shapeBytes(shape)),
           cause: error,
         });
       this.contradiction(label, shapeBytes(shape));
-      throw new SharedMemoryAdmissionError({ kind: "platform", label, cause: error });
+      throw new SharedMemoryAdmissionError({
+        kind: SharedMemoryRefusalKind.PLATFORM,
+        label,
+        cause: error,
+      });
     }
   }
   private arena(
@@ -708,7 +717,7 @@ export class SharedMemoryLedger {
       if (
         !sizing.arena.fallback ||
         !(error instanceof SharedMemoryAdmissionError) ||
-        error.refusal.kind !== "platform"
+        error.refusal.kind !== SharedMemoryRefusalKind.PLATFORM
       )
         throw error;
       const fallback: BufferShape = {
@@ -778,7 +787,7 @@ export class SharedMemoryLedger {
   private validatePlan(sizing: ReservationSizing, plan: ProcessPlan): void {
     if (plan.guest.kind === "undeclared" && this.effectiveBudget() !== null)
       throw new SharedMemoryAdmissionError({
-        kind: "configuration",
+        kind: SharedMemoryRefusalKind.CONFIGURATION,
         configuration: "undeclared-module-memory",
       });
     const arena: BufferShape = { kind: "growable-buffer", initial: 0, maximum: sizing.arena.bytes };
@@ -810,7 +819,7 @@ export class SharedMemoryLedger {
       ? this.headroom(runtime, { kind: "growable-buffer", initial: 0, maximum: sizing.arena.bytes })
       : null;
     const group = typeof plan.group === "object" ? this.headroom(runtime, plan.group.create) : null;
-    const stopUnmaps = plan.group === "none";
+    const stopUnmaps = plan.group === GroupPlan.NONE;
     let control: ReturnType<SharedMemoryLedger["controlGrant"]>;
     try {
       control = this.controlGrant(runtime, plan.controls, stopUnmaps);
@@ -1157,7 +1166,7 @@ export class SharedMemoryLedger {
       throw new Error("Shared guest alias already admitted");
     if (
       !plan.controls ||
-      plan.group !== "none" ||
+      plan.group !== GroupPlan.NONE ||
       plan.connection !== (alias.role.kind === "service")
     )
       throw new TypeError(
