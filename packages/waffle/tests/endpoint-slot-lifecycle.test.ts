@@ -12,9 +12,9 @@ import {
   RIGHT_FD_READ,
   RIGHT_FD_WRITE,
   RIGHT_POLL_FD_READWRITE,
+  RIGHTS_ALL,
 } from "../core/rights.js";
 import { ENFILE } from "../core/control/errno.js";
-import { RIGHTS_ALL } from "../core/rights.js";
 import { SlotKind } from "../core/slot-kind.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { exportExactSpawnBindings } from "../proc/owner/exact-bindings.js";

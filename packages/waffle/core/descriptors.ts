@@ -15,16 +15,16 @@ import {
   mapForEach,
 } from "../proc/intrinsics/core.ts";
 import { DeviceEndpoint, type DeviceEndpointValue, SlotKind } from "./slot-kind.js";
-import { FilesystemError } from "./filesystem.js";
-import type {
-  DescriptorControl,
-  FileHandle,
-  FileStat,
-  GrantRightCheck,
-  KernelBinding,
-  KernelEndpoint,
-  SlotCacheSnapshot,
-  SlotGrantView,
+import {
+  FilesystemError,
+  type DescriptorControl,
+  type FileHandle,
+  type FileStat,
+  type GrantRightCheck,
+  type KernelBinding,
+  type KernelEndpoint,
+  type SlotCacheSnapshot,
+  type SlotGrantView,
 } from "./filesystem.js";
 import { EBADF, EMFILE, ENFILE, ESTALE } from "./control/errno.js";
 import { NodeKinds } from "./node-kinds.js";
