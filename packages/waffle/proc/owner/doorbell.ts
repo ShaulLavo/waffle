@@ -62,6 +62,7 @@ export class OwnerDoorbell {
   private running = false;
   private stopped = false;
   private wakeWaiter: ((outcome: WaitOutcome) => void) | undefined;
+  private restartTimer: ReturnType<typeof scheduleTimeout> | undefined;
 
   constructor(
     doorbell: SharedArrayBuffer,
@@ -69,6 +70,8 @@ export class OwnerDoorbell {
     private readonly tick: WakeTick | null = new WakeTick(DOORBELL_RECHECK_MS),
     private readonly barrier?: (step: DoorbellStep) => Promise<void> | void,
     private readonly onScan?: () => void,
+    /** Receives a scan or wait fault; without one the fault rejects the scanner loop. */
+    private readonly onFault?: (error: unknown) => void,
   ) {
     if (doorbell.byteLength !== OWNER_DOORBELL_BYTES) throw new TypeError("invalid owner doorbell");
     this.seq = new Int32ArrayConstructor(doorbell);
@@ -121,6 +124,8 @@ export class OwnerDoorbell {
       closePort(port);
     }
     this.kickPorts.clear();
+    if (this.restartTimer !== undefined) cancelTimeout(this.restartTimer);
+    this.restartTimer = undefined;
     this.wake.disarm();
     this.wakeWaiter?.(WaitOutcome.stop);
   }
@@ -140,6 +145,8 @@ export class OwnerDoorbell {
 
   private start(): void {
     if (this.running || this.stopped || this.lanes.size === 0) return;
+    // A pending fault restart owns the next loop: registration and retirement wait for it too.
+    if (this.restartTimer !== undefined) return;
     this.running = true;
     void this.loop();
   }
@@ -160,10 +167,27 @@ export class OwnerDoorbell {
         backstop = outcome === WaitOutcome.tick;
         immediate = outcome === WaitOutcome.immediate ? immediate + 1 : 0;
       }
+    } catch (error) {
+      this.restartAfterFault();
+      if (!this.onFault) throw error;
+      this.onFault(error);
     } finally {
       this.running = false;
-      if (!this.stopped && this.lanes.size > 0) this.start();
     }
+  }
+
+  /**
+   * A throw from a scan or wait (a `serve` fault, a host failure) goes to `onFault`, or
+   * rejects the loop. The scanner restarts on a later host task, never synchronously: a fault that
+   * repeats on every scan would otherwise recurse through start and loop until the stack
+   * overflows, and the backstop delay keeps a persistent fault from spinning the owner.
+   */
+  private restartAfterFault(): void {
+    if (this.stopped || this.restartTimer !== undefined) return;
+    this.restartTimer = scheduleTimeout(() => {
+      this.restartTimer = undefined;
+      this.start();
+    }, DOORBELL_RECHECK_MS);
   }
 
   private nextWait(observed: number, immediate: number): Promise<WaitOutcome> {
