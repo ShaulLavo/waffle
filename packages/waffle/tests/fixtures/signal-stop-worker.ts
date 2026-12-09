@@ -1,3 +1,4 @@
+import type { DescriptorControl } from "../../core/filesystem.js";
 import { detachKernelDescriptors } from "./kernel-less-filesystem.js";
 import {
   bootstrap,
@@ -133,6 +134,7 @@ function runGroupRpcAndFutex(
 
 function stubTestFs(
   fs: {
+    descriptorControl?: DescriptorControl;
     preopen: unknown;
     retain: unknown;
     release: unknown;
