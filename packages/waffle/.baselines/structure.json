@@ -21,11 +21,6 @@
       "reason": "raw \"exec\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
-      "key": "scattered-string-domain .::platform",
-      "allowance": 2,
-      "reason": "raw \"platform\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::read",
       "allowance": 32,
       "reason": "raw \"read\" literals predate scattered-string-domain; move them into a named const domain"
