@@ -1,6 +1,10 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import {
+  type DirectoryHandleLease,
+  type RemoveCondition,
+  type ResolvedEntry,
   SharedFilesystemStatus,
+  type StatOptions,
   type SharedFilesystemState,
   type SharedFilesystemStateObserver,
 } from "./shared-fs-state.js";
@@ -130,17 +134,12 @@ import { chmodOnHost } from "../vfs/worker/write-file-options.js";
 
 export type { PathStat, StorageKind } from "../vfs/worker/shared-fs-helpers.js";
 
-export interface StatOptions {
-  readonly follow?: boolean;
-}
-
-export interface DirectoryHandleLease {
-  readonly handle: FileHandle;
-  release(): void;
-}
-
 export {
+  type DirectoryHandleLease,
+  type RemoveCondition,
+  type ResolvedEntry,
   SharedFilesystemStatus,
+  type StatOptions,
   type SharedFilesystemState,
   type SharedFilesystemStateObserver,
 } from "./shared-fs-state.js";
@@ -180,16 +179,7 @@ export interface SharedFilesystemOptions {
   readonly shutdownTimeoutMs?: number;
 }
 
-export type ResolvedEntry = { readonly path: string } & (
-  | { readonly kind: "file" | "dir" | "socket" }
-  | { readonly kind: "symlink"; readonly target: string }
-);
-
 export type { Entry, EntryMetadata } from "../vfs/worker/protocol.js";
-
-export interface RemoveCondition {
-  readonly ifContent: Uint8Array;
-}
 
 /** Rolled-back lanes kept for reuse; more would hold reservations nothing may ask for again. */
 const SPARE_LANES = 4;
