@@ -17,6 +17,19 @@ export function isBodylessPreviewResponse(method: string, status: number): boole
   return method === HttpMethod.Head || BODYLESS_PREVIEW_STATUSES.has(status);
 }
 
+/** The `type` of each frame on a preview exchange, shared by the page, the service worker and the host relay. */
+export const PreviewFrame = {
+  Pull: "pull",
+  Accepted: "accepted",
+  None: "none",
+  Head: "head",
+  Data: "data",
+  End: "end",
+  Error: "error",
+  Ping: "ping",
+  Pong: "pong",
+} as const;
+
 export interface PreviewAsk {
   type: "preview-request";
   port: number;
@@ -27,14 +40,19 @@ export interface PreviewAsk {
 }
 
 export type PreviewReply =
-  | { type: "none" }
-  | { type: "accepted" }
-  | { type: "head"; status: number; statusText: string; headers: [string, string][] }
-  | { type: "data"; chunk: Uint8Array }
-  | { type: "ping" }
-  | { type: "pong" }
-  | { type: "end" }
-  | { type: "error"; message: string };
+  | { type: typeof PreviewFrame.None }
+  | { type: typeof PreviewFrame.Accepted }
+  | {
+      type: typeof PreviewFrame.Head;
+      status: number;
+      statusText: string;
+      headers: [string, string][];
+    }
+  | { type: typeof PreviewFrame.Data; chunk: Uint8Array }
+  | { type: typeof PreviewFrame.Ping }
+  | { type: typeof PreviewFrame.Pong }
+  | { type: typeof PreviewFrame.End }
+  | { type: typeof PreviewFrame.Error; message: string };
 
 type PreviewSocketAsk = { type: "preview-socket-probe" | "preview-socket"; port: number };
 export type PreviewMessage = PreviewAsk | PreviewSocketAsk;
