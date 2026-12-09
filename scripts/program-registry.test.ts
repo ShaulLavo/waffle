@@ -35,6 +35,11 @@ interface Stored {
   readonly cacheControl: string | null;
 }
 
+function compressesOnWire(object: Stored, request: Request): boolean {
+  const accepts = request.headers.get("accept-encoding") ?? "";
+  return /\bgzip\b/.test(accepts) && !(object.contentType === mediaType.archive);
+}
+
 /** An in-memory bucket with R2's create-only PutObject semantics. */
 function fakeBucket() {
   const objects = new Map<string, Stored>();
@@ -64,7 +69,10 @@ function fakeBucket() {
       const headers: Record<string, string> = {};
       if (object.contentType) headers["content-type"] = object.contentType;
       if (object.cacheControl) headers["cache-control"] = object.cacheControl;
-      return new Response(object.bytes, { headers });
+      // Like R2, compress text on the wire whenever the client accepts gzip.
+      if (!compressesOnWire(object, request)) return new Response(object.bytes, { headers });
+      headers["content-encoding"] = "gzip";
+      return new Response(Bun.gzipSync(object.bytes), { headers });
     },
   });
   return { server, objects, puts, endpoint: `http://127.0.0.1:${server.port}/bucket` };

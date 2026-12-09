@@ -200,8 +200,14 @@ export async function uploadOnce(
   return uploadOutcome.identical;
 }
 
+/** Reads the stored object: R2 compresses text on the wire when the client accepts gzip, and
+ * that transfer encoding is not the object's metadata. */
 async function readBack(origin: RegistryOrigin, object: RegistryObject): Promise<void> {
-  const { response, bytes } = await origin.get(object.key);
+  const response = await origin.request(object.key, {
+    method: "GET",
+    headers: { "accept-encoding": "identity" },
+  });
+  const bytes = new Uint8Array(await response.arrayBuffer());
   assert.equal(response.status, httpStatus.ok, `${object.key}: readback HTTP ${response.status}`);
   assert.equal(sha256(bytes), object.sha256, `${object.key}: readback bytes differ`);
   assert.equal(response.headers.get("content-type"), object.contentType, `${object.key}: type`);
