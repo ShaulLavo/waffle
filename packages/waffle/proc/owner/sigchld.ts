@@ -257,8 +257,11 @@ export function serveChildConfirmed(
   const outcome = readOutcome(state.signals.outcome);
   if (!outcome) return { confirmed: false, autoReaped: false, pid, job: state.job };
 
-  // Exiting process no longer owns pending spawn start receipts for its own children.
+  // Exiting process no longer owns pending spawn start receipts or timers.
   clearParentStartReceipts(root, state.pid);
+  if (state.processKind !== "thread") {
+    root.timers?.cancelProcessTimers(state.processIdentity.pid);
+  }
 
   const parentRow = state.parentPid > 0 ? liveDirectoryRow(root, state.parentPid) : undefined;
   let autoReap = false;

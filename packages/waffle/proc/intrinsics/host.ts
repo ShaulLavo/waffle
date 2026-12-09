@@ -232,9 +232,12 @@ export function sharedArrayBufferGrow(buffer: SharedArrayBuffer, length: number)
 
 const getUint32 = DataView.prototype.getUint32;
 const setUint32 = DataView.prototype.setUint32;
+const getInt32 = DataView.prototype.getInt32;
 const setInt32 = DataView.prototype.setInt32;
 const getBigUint64 = DataView.prototype.getBigUint64;
 const setBigUint64 = DataView.prototype.setBigUint64;
+const getBigInt64 = DataView.prototype.getBigInt64;
+const setBigInt64 = DataView.prototype.setBigInt64;
 export function dataViewGetUint32(view: DataView, offset: number, littleEndian = false): number {
   return apply(getUint32, view, [offset, littleEndian]);
 }
@@ -246,6 +249,9 @@ export function dataViewSetUint32(
 ): void {
   apply(setUint32, view, [offset, value, littleEndian]);
 }
+export function dataViewGetInt32(view: DataView, offset: number, littleEndian = false): number {
+  return apply(getInt32, view, [offset, littleEndian]);
+}
 export function dataViewSetInt32(
   view: DataView,
   offset: number,
@@ -253,6 +259,17 @@ export function dataViewSetInt32(
   littleEndian = false,
 ): void {
   apply(setInt32, view, [offset, value, littleEndian]);
+}
+export function dataViewGetBigInt64(view: DataView, offset: number, littleEndian = false): bigint {
+  return apply(getBigInt64, view, [offset, littleEndian]);
+}
+export function dataViewSetBigInt64(
+  view: DataView,
+  offset: number,
+  value: bigint,
+  littleEndian = false,
+): void {
+  apply(setBigInt64, view, [offset, value, littleEndian]);
 }
 const getFloat64 = DataView.prototype.getFloat64;
 const setFloat64 = DataView.prototype.setFloat64;

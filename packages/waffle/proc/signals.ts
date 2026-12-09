@@ -49,6 +49,9 @@ export const SIGNAL_PENDING = 4;
 export const SIGNAL_BLOCKED = 8;
 /** Set by `confirmDirectoryProcess` before `confirmed = 1` so no publication CAS can match after exit confirmation or collection. */
 export const SIGNAL_SEALED = 16;
+/** Pending POSIX `timer_create` notification on this signal cell (distinct from `SIGNAL_PENDING`). */
+export const SIGNAL_TIMER_PENDING = 32;
+export const SIGNAL_ANY_PENDING = SIGNAL_PENDING | SIGNAL_TIMER_PENDING;
 const DISPOSITION_MASK = 3;
 /** Sentinel in `jobStopAck` while a memory-group member is parked inside native `Atomics.wait`. */
 export const JOB_STOP_ACK_FUTEX = -1;
@@ -169,7 +172,8 @@ function claimsDefaultAction(signal: number, cell: number): boolean {
   return (
     (cell & SIGNAL_SEALED) === 0 &&
     (cell & DISPOSITION_MASK) === SignalDisposition.DEFAULT &&
-    (cell & (SIGNAL_PENDING | SIGNAL_BLOCKED)) === SIGNAL_PENDING &&
+    (cell & SIGNAL_BLOCKED) === 0 &&
+    (cell & SIGNAL_ANY_PENDING) !== 0 &&
     terminatesByDefault(signal)
   );
 }
@@ -178,7 +182,8 @@ function claimsStopAction(signal: number, cell: number): boolean {
   return (
     (cell & SIGNAL_SEALED) === 0 &&
     (cell & DISPOSITION_MASK) === SignalDisposition.DEFAULT &&
-    (cell & (SIGNAL_PENDING | SIGNAL_BLOCKED)) === SIGNAL_PENDING &&
+    (cell & SIGNAL_BLOCKED) === 0 &&
+    (cell & SIGNAL_ANY_PENDING) !== 0 &&
     stopsByDefault(signal)
   );
 }
@@ -205,7 +210,7 @@ function updateCell(
     const updated = update(previous);
     const fatal = claimsDefaultAction(signal, updated);
     const stop = !fatal && claimsStopAction(signal, updated);
-    const next = fatal || stop ? updated & ~SIGNAL_PENDING : updated;
+    const next = fatal || stop ? updated & ~SIGNAL_ANY_PENDING : updated;
     if (
       (next === previous && !fatal && !stop) ||
       controlCasCommitted(state, signal, previous, next)
@@ -222,6 +227,23 @@ export function clearSignalPendingBit(
   updateCell(state, signal, (cell) => cell & ~SIGNAL_PENDING);
   if (interrupt) releaseHint(state, signal, interrupt);
 }
+/** Clear only `SIGNAL_TIMER_PENDING` on one signal cell (when its POSIX timer queue empties). */
+export function clearTimerPendingBit(
+  state: ControlCells,
+  signal: number,
+  interrupt?: ControlCells,
+): void {
+  updateCell(state, signal, (cell) => cell & ~SIGNAL_TIMER_PENDING);
+  if (interrupt) releaseHint(state, signal, interrupt);
+}
+/** Clear `SIGNAL_TIMER_PENDING` across all signal cells (POSIX timers are deleted across `exec`). */
+export function clearAllTimerPendingBits(state: ControlCells, interrupt?: ControlCells): void {
+  for (let signal = 1; signal <= 64; signal++) {
+    if (!signalCell(signal)) continue;
+    if ((controlLoad(state, signal) & SIGNAL_TIMER_PENDING) === 0) continue;
+    clearTimerPendingBit(state, signal, interrupt);
+  }
+}
 /** Mirror a process-wide 2-bit disposition onto a sibling thread row, preserving its mask/pending. */
 export function mirrorSignalDisposition(
   state: ControlCells,
@@ -231,7 +253,9 @@ export function mirrorSignalDisposition(
 ): SignalDispositionOutcome {
   checkedSignalNumber(signal);
   if (signal === Signal.SIGKILL || signal === Signal.SIGSTOP) return "none";
-  const kept = keepsPending(signal, disposition) ? SIGNAL_PENDING | SIGNAL_BLOCKED : SIGNAL_BLOCKED;
+  const kept = keepsPending(signal, disposition)
+    ? SIGNAL_ANY_PENDING | SIGNAL_BLOCKED
+    : SIGNAL_BLOCKED;
   const { fatal, stop } = updateCell(state, signal, (previous) => disposition | (previous & kept));
   if (interrupt && disposition !== SignalDisposition.HANDLE) releaseHint(state, signal, interrupt);
   else if (interrupt) rearmPendingSignal(state, interrupt);
@@ -272,7 +296,9 @@ export function applySignalDisposition(
   ) {
     throw new ProcessError(ProcessErrno.INVAL, "invalid signal disposition");
   }
-  const kept = keepsPending(signal, disposition) ? SIGNAL_PENDING | SIGNAL_BLOCKED : SIGNAL_BLOCKED;
+  const kept = keepsPending(signal, disposition)
+    ? SIGNAL_ANY_PENDING | SIGNAL_BLOCKED
+    : SIGNAL_BLOCKED;
   const { fatal, stop } = updateCell(state, signal, (previous) => disposition | (previous & kept));
   if (interrupt && disposition !== SignalDisposition.HANDLE) releaseHint(state, signal, interrupt);
   else if (interrupt) rearmPendingSignal(state, interrupt);
@@ -297,13 +323,16 @@ export function signalMask(state: ControlCells): bigint {
       mask |= signalBit(signal);
   return mask;
 }
-/** Signals that are both blocked and pending, as sigpending reports them. */
+/** Signals that are both blocked and pending (standard or timer), as sigpending reports them. */
 export function blockedPendingSignals(state: ControlCells): bigint {
   let pending = 0n;
-  const both = SIGNAL_PENDING | SIGNAL_BLOCKED;
-  for (let signal = 1; signal <= 64; signal++)
-    if (signalCell(signal) && (controlLoad(state, signal) & both) === both)
+  for (let signal = 1; signal <= 64; signal++) {
+    if (!signalCell(signal)) continue;
+    const cell = controlLoad(state, signal);
+    if ((cell & SIGNAL_BLOCKED) !== 0 && (cell & SIGNAL_ANY_PENDING) !== 0) {
       pending |= signalBit(signal);
+    }
+  }
   return pending;
 }
 export interface SignalMaskChange {
@@ -313,6 +342,8 @@ export interface SignalMaskChange {
   readonly fatal: number;
   /** Present when an unblocked default stop signal was consumed (and no fatal signal won). */
   readonly stop?: number;
+  /** Signals whose `SIGNAL_TIMER_PENDING` bit was cleared during this mask change. */
+  readonly clearedTimerSignals?: readonly number[];
 }
 /**
  * Change the mask as sigprocmask's `how` asks and return the previous one. The CAS that
@@ -331,6 +362,7 @@ export function changeSignalMask(
   let previousMask = 0n,
     fatal = 0,
     stop = 0;
+  let clearedTimerSignals: number[] | undefined;
   for (let signal = 1; signal <= 64; signal++) {
     if (!signalCell(signal)) continue;
     const bit = signalBit(signal);
@@ -346,12 +378,21 @@ export function changeSignalMask(
       return blocked ? cell | SIGNAL_BLOCKED : unblockedCell(signal, cell);
     });
     if (previous & SIGNAL_BLOCKED) previousMask |= bit;
+    if ((previous & SIGNAL_TIMER_PENDING) !== 0 && (next & SIGNAL_TIMER_PENDING) === 0) {
+      clearedTimerSignals ??= [];
+      clearedTimerSignals.push(signal);
+    }
     if (!(previous & SIGNAL_BLOCKED) || next & SIGNAL_BLOCKED) continue;
-    if ((next & PENDING_BITS) === HANDLED_PENDING && interrupt) controlCas(interrupt, 0, 0, signal);
+    if (isDeliverableCell(next) && interrupt) controlCas(interrupt, 0, 0, signal);
     if (claimsFatal) fatal ||= signal;
     if (claimsStop) stop ||= signal;
   }
-  return stop ? { previous: previousMask, fatal, stop } : { previous: previousMask, fatal };
+  return {
+    previous: previousMask,
+    fatal,
+    ...(stop ? { stop } : {}),
+    ...(clearedTimerSignals ? { clearedTimerSignals } : {}),
+  };
 }
 /** The signal's new blocked state, or undefined when this change leaves it alone. */
 function blockedAfter(how: number, named: boolean): boolean | undefined {
@@ -361,7 +402,7 @@ function blockedAfter(how: number, named: boolean): boolean | undefined {
 }
 function unblockedCell(signal: number, cell: number): number {
   const next = cell & ~SIGNAL_BLOCKED;
-  return keepsPending(signal, next & DISPOSITION_MASK) ? next : next & ~SIGNAL_PENDING;
+  return keepsPending(signal, next & DISPOSITION_MASK) ? next : next & ~SIGNAL_ANY_PENDING;
 }
 /** Optional POSIX spawn signal attributes applied before child publication. */
 export interface SpawnSignalInit {
@@ -382,7 +423,7 @@ export function initializeSpawnSignals(
   parentState?: ControlCells,
 ): void {
   for (let signal = 1; signal <= 64; signal++) {
-    if (signalCell(signal) && controlLoad(child, signal) & SIGNAL_PENDING)
+    if (signalCell(signal) && controlLoad(child, signal) & SIGNAL_ANY_PENDING)
       throw new ProcessError(ProcessErrno.INVAL, "spawn signal state has pending deliveries");
   }
   if (init?.inheritIgnored && parentState) {
@@ -583,6 +624,34 @@ export function publishSignal(
   if (previous & SIGNAL_BLOCKED) return "blocked";
   return (previous & DISPOSITION_MASK) === SignalDisposition.HANDLE ? "handled" : "ignore";
 }
+/**
+ * Publish one POSIX timer notification (`SIGNAL_TIMER_PENDING`) through `updateCell`.
+ * Ignored and default-ignore dispositions take the rejection transition even when blocked
+ * (`keepsPending` is false), matching POSIX/Linux `posix-timers.c`.
+ */
+export function publishTimerPendingBit(
+  state: ControlCells,
+  signal: number,
+  interrupt?: ControlCells,
+): "default" | "stop" | "ignore" | "handled" | "blocked" | "sealed" {
+  checkedSignalNumber(signal);
+  if (signal === Signal.SIGKILL) return "default";
+  if (signal === Signal.SIGSTOP) return "stop";
+  const { previous, next, fatal, stop } = updateCell(state, signal, (cell) => {
+    const disposition = cell & DISPOSITION_MASK;
+    if (disposition > SignalDisposition.HANDLE)
+      throw new ProcessError(ProcessErrno.INVAL, "invalid shared signal disposition");
+    if (!keepsPending(signal, disposition)) return cell;
+    return cell | SIGNAL_TIMER_PENDING;
+  });
+  if (previous & SIGNAL_SEALED) return "sealed";
+  if (fatal) return "default";
+  if (stop) return "stop";
+  if (!keepsPending(signal, previous & DISPOSITION_MASK)) return "ignore";
+  if (previous & SIGNAL_BLOCKED) return "blocked";
+  if (isDeliverableCell(next) && interrupt) controlCas(interrupt, 0, 0, signal);
+  return "handled";
+}
 /** Clear before dispatch: removing a once handler must not reinterpret its delivered pending bit.
  * Keep the wake hint armed while another authoritative pending bit remains, including for WASI
  * waits that observe the interrupt word rather than the entire signal-state table. */
@@ -591,12 +660,15 @@ export function takeSignal(state: ControlCells, interrupt?: ControlCells): numbe
 }
 export interface ClaimedSignal {
   readonly signal: number;
+  readonly source: "standard" | "timer";
   readonly sigchldInfoWord: bigint;
 }
 /**
  * Atomically dequeue the lowest deliverable handled signal and, for `SIGCHLD`, capture
  * `PROCESS_SIGCHLD_INFO` strictly after observing `SIGNAL_PENDING == 1` and strictly before
  * clearing `SIGNAL_PENDING` (guaranteeing tear-free immutability under ProcessOwner single-writer).
+ * When only `SIGNAL_TIMER_PENDING` is set for `signal`, returns `source: "timer"` without clearing
+ * the bit so ProcessOwner's serialized `CLAIM_TIMER_SIGNAL` can revalidate and dequeue it.
  */
 export function takeSignalWithInfo(
   state: ControlCells,
@@ -606,7 +678,7 @@ export function takeSignalWithInfo(
   // Guests poll this between work steps. With no hint to clear and nothing pending, the full
   // path below changes nothing, so answer it with one unchecked pass over the cells.
   if ((!interrupt || controlLoad(interrupt, 0) === 0) && !mayHoldPendingSignal(state)) {
-    return { signal: 0, sigchldInfoWord: 0n };
+    return { signal: 0, source: "standard", sigchldInfoWord: 0n };
   }
   // A racing publisher must retain either its wake hint or its pending bit.
   if (interrupt) controlExchange(interrupt, 0, 0);
@@ -614,29 +686,41 @@ export function takeSignalWithInfo(
   if (interrupt) rearmPendingSignal(state, interrupt);
   return taken;
 }
-/** A handled delivery the image dequeues: pending and not blocked. */
-const PENDING_BITS = DISPOSITION_MASK | SIGNAL_PENDING | SIGNAL_BLOCKED | SIGNAL_SEALED;
-const HANDLED_PENDING = SignalDisposition.HANDLE | SIGNAL_PENDING;
-const TAGGED_PENDING_BITS = BigInt(PENDING_BITS);
-const TAGGED_HANDLED_PENDING = BigInt(HANDLED_PENDING);
+/** A handled delivery the image dequeues: pending (standard or timer) and not blocked. */
+const DELIVERABLE_STATE_MASK = DISPOSITION_MASK | SIGNAL_BLOCKED | SIGNAL_SEALED;
+const TAGGED_DELIVERABLE_STATE_MASK = BigInt(DELIVERABLE_STATE_MASK);
+const TAGGED_HANDLE = BigInt(SignalDisposition.HANDLE);
+const TAGGED_ANY_PENDING = BigInt(SIGNAL_ANY_PENDING);
+function isDeliverableCell(cell: number): boolean {
+  return (
+    (cell & DELIVERABLE_STATE_MASK) === SignalDisposition.HANDLE &&
+    (cell & SIGNAL_ANY_PENDING) !== 0
+  );
+}
 /** The checked scans' predicate, without per-cell validity and identity decoding. Loads are
  * full-width atomics like every writer's CAS. Validity is checked again after the pass, so a
  * collection during it fails as the checked read would instead of reading as "none". */
 function mayHoldPendingSignal(state: ControlCells): boolean {
   if (isInstance(state, TaggedCells)) return mayHoldTaggedPendingSignal(state);
   for (let signal = 1; signal <= 64; signal++)
-    if ((atomicsLoad(state, signal) & PENDING_BITS) === HANDLED_PENDING) return true;
+    if (isDeliverableCell(atomicsLoad(state, signal))) return true;
   return false;
 }
 function mayHoldTaggedPendingSignal(state: TaggedCells): boolean {
   state.check();
-  for (let signal = 1; signal <= 64; signal++)
-    if ((state.peek(signal) & TAGGED_PENDING_BITS) === TAGGED_HANDLED_PENDING) return true;
+  for (let signal = 1; signal <= 64; signal++) {
+    const word = state.peek(signal);
+    if (
+      (word & TAGGED_DELIVERABLE_STATE_MASK) === TAGGED_HANDLE &&
+      (word & TAGGED_ANY_PENDING) !== 0n
+    )
+      return true;
+  }
   state.check();
   return false;
 }
 function deliverable(state: ControlCells, signal: number): boolean {
-  return (controlLoad(state, signal) & PENDING_BITS) === HANDLED_PENDING;
+  return isDeliverableCell(controlLoad(state, signal));
 }
 function rearmPendingSignal(state: ControlCells, interrupt: ControlCells): void {
   for (let signal = 1; signal <= 64; signal++) {
@@ -650,29 +734,35 @@ function takePendingSignalWithInfo(
   sigchldInfo?: BigInt64Array,
 ): ClaimedSignal {
   for (let signal = 1; signal <= 64; signal++) {
-    if (signal === Signal.SIGKILL) continue;
+    if (signal === Signal.SIGKILL || !signalCell(signal)) continue;
     const claimed = clearPendingSignalWithInfo(
       state,
       signal,
       signal === Signal.SIGCHLD ? sigchldInfo : undefined,
     );
-    if (claimed !== undefined) return { signal, sigchldInfoWord: claimed };
+    if (claimed !== undefined) return { signal, ...claimed };
   }
-  return { signal: 0, sigchldInfoWord: 0n };
+  return { signal: 0, source: "standard", sigchldInfoWord: 0n };
 }
 function clearPendingSignalWithInfo(
   state: ControlCells,
   signal: number,
   sigchldInfo?: BigInt64Array,
-): bigint | undefined {
+): { readonly source: "standard" | "timer"; readonly sigchldInfoWord: bigint } | undefined {
   for (;;) {
     const previous = controlLoad(state, signal);
-    if ((previous & PENDING_BITS) !== HANDLED_PENDING) return undefined;
-    // Acquire of `previous` above observed SIGNAL_PENDING == 1; PROCESS_SIGCHLD_INFO is immutable
-    // until our CAS clears SIGNAL_PENDING below.
-    const infoWord = sigchldInfo ? atomicsLoad(sigchldInfo, 0) : 0n;
-    if (controlCas(state, signal, previous, previous & ~SIGNAL_PENDING) === previous) {
-      return infoWord;
+    if (!isDeliverableCell(previous)) return undefined;
+    if ((previous & SIGNAL_PENDING) !== 0) {
+      // Acquire of `previous` above observed SIGNAL_PENDING == 1; PROCESS_SIGCHLD_INFO is immutable
+      // until our CAS clears SIGNAL_PENDING below.
+      const infoWord = sigchldInfo ? atomicsLoad(sigchldInfo, 0) : 0n;
+      if (controlCas(state, signal, previous, previous & ~SIGNAL_PENDING) === previous) {
+        return { source: "standard", sigchldInfoWord: infoWord };
+      }
+      continue;
+    }
+    if ((previous & SIGNAL_TIMER_PENDING) !== 0) {
+      return { source: "timer", sigchldInfoWord: 0n };
     }
   }
 }

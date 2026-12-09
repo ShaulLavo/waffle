@@ -4,11 +4,9 @@ import {
   atomicsAdd,
   atomicsNotify,
   ErrorConstructor,
-  isInstance,
   isSharedArrayBuffer,
   DataViewConstructor,
   Uint8ArrayConstructor,
-  dataViewGetUint32,
   dataViewSetBigUint64,
   dataViewSetInt32,
   dataViewSetUint32,
@@ -18,7 +16,6 @@ import {
   typedArrayByteOffset,
   typedArrayLength,
   typedArraySet,
-  typedArraySubarray,
   reflectApply,
   SetConstructor,
   setHas,
@@ -62,15 +59,21 @@ import {
 import { parseSpawnRequestJson } from "./owner/spawn-action-parse.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
-import { decodeTtyEndpointReply, TtyEndpoint } from "./tty/endpoint.js";
+import type { TtyEndpoint } from "./tty/endpoint.js";
+import { runTtyIoctl, runTtyOpenPeer, runTtyOpenpt, type TtyAbiHost } from "./abi/tty.js";
 import {
-  isTtyIntArgIoctl,
-  TTY_OPEN_FLAGS_MASK,
-  TtyIoctl,
-  ttyIoctlInputLength,
-  ttyIoctlOutputLength,
-  TtyOpenFlag,
-} from "./tty/table.js";
+  runClockNanosleep,
+  runItimerGet,
+  runItimerSet,
+  runTimerCreate,
+  runTimerDelete,
+  runTimerGetoverrun,
+  runTimerGettime,
+  runTimerSettime,
+  type TimerAbiHost,
+  type TimerService,
+} from "./abi/timers.js";
+import type { ClaimedTimerSignal } from "./owner/timer-codec.js";
 import { readOutcome } from "./outcome.js";
 import { WasiExit } from "../core/wasi.js";
 
@@ -127,7 +130,7 @@ export interface ExecAccessTicket {
   cancel(): number | undefined;
 }
 
-export interface ProcessService {
+export interface ProcessService extends TimerService {
   /** Directory services notify signals and cleanup-confirmed child/job readiness here. */
   readonly wake?: Int32Array;
   cwd(pid: number): string;
@@ -153,6 +156,8 @@ export interface ProcessService {
   /** Owner-serialized signal disposition and mask mutations for job-control signals. */
   signalDisposition?(pid: number, signal: number, mode: number): void;
   signalMask?(pid: number, how: number, set?: bigint): bigint;
+  /** Owner-serialized `SI_TIMER` claim for a pending POSIX timer signal. */
+  claimTimerSignal?(pid: number, signo: number): ClaimedTimerSignal | null;
   startStatus(parentPid: number, pid: number): number;
   spawnDiagnostic?(parentPid: number, pid: number): string | null;
   registerChildStartWake?(parentPid: number, pid: number, wake: Int32Array): () => void;
@@ -273,7 +278,6 @@ const READ = 1n << 1n,
   WRITE = 1n << 6n,
   FILESTAT_GET = 1n << 21n,
   POLL = 1n << 27n;
-const PTY_RIGHTS = READ | WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS;
 /** runtime_proc descriptor flag bits: close-on-exec (pipe2, fd_dup) and exact target (fd_dup). */
 const DESCRIPTOR_CLOEXEC = 1,
   DUP_EXACT = 2;
@@ -471,6 +475,31 @@ export class ProcessABI {
         ),
       poll: (ptr, count, timeout, out) =>
         this.result(() => this.poll(ptr!, count!, timeout!, out!)),
+      itimer_get: (which, outPtr) =>
+        this.result(() => runItimerGet(this.timerHost(), which!, outPtr!)),
+      itimer_set: (which, newPtr, oldPtr) =>
+        this.result(() => runItimerSet(this.timerHost(), which!, newPtr!, oldPtr!)),
+      timer_create: (clockId, notify, signo, sivalLo, sivalHi, outIdPtr) =>
+        this.result(() =>
+          runTimerCreate(
+            this.timerHost(),
+            clockId!,
+            notify!,
+            signo!,
+            sivalLo!,
+            sivalHi!,
+            outIdPtr!,
+          ),
+        ),
+      timer_settime: (timerId, flags, newPtr, oldPtr) =>
+        this.result(() => runTimerSettime(this.timerHost(), timerId!, flags!, newPtr!, oldPtr!)),
+      timer_gettime: (timerId, outPtr) =>
+        this.result(() => runTimerGettime(this.timerHost(), timerId!, outPtr!)),
+      timer_getoverrun: (timerId) =>
+        this.result(() => runTimerGetoverrun(this.timerHost(), timerId!)),
+      timer_delete: (timerId) => this.result(() => runTimerDelete(this.timerHost(), timerId!)),
+      clock_nanosleep: (clockId, flags, reqPtr, remPtr) =>
+        this.result(() => runClockNanosleep(this.timerHost(), clockId!, flags!, reqPtr!, remPtr!)),
       ...signalImports,
     });
   }
@@ -940,109 +969,44 @@ export class ProcessABI {
     const err = descriptors.setCloexec(fd >>> 0, mode === 1);
     return err === 0 ? 0 : -err;
   }
-  private installTtyDescriptor(endpoint: TtyEndpoint, flags: number): number {
-    let rightsBase = PTY_RIGHTS;
-    const rdonly = (flags & TtyOpenFlag.RDONLY) !== 0;
-    const wronly = (flags & TtyOpenFlag.WRONLY) !== 0;
-    if (rdonly && !wronly) rightsBase &= ~WRITE;
-    else if (wronly && !rdonly) rightsBase &= ~READ;
-    try {
-      return this.options.descriptors.add(describeResource(endpoint), {
-        rightsBase,
-        rightsInheriting: 0n,
-        cloexec: (flags & TtyOpenFlag.CLOEXEC) !== 0,
-      });
-    } catch (error) {
-      endpoint.close();
-      throw error;
-    }
+  private ttyHost(): TtyAbiHost {
+    return {
+      pid: this.options.pid,
+      descriptors: this.options.descriptors,
+      openpt: (flags) =>
+        this.options.ttyOpenpt?.(flags) ??
+        this.options.service.ttyOpenpt?.(this.options.pid, flags),
+      openPeer: (master, flags) =>
+        this.options.ttyOpenPeer?.(master, flags) ??
+        this.options.service.ttyOpenPeer?.(this.options.pid, master.endpointId, flags),
+      span: (ptr, length) => this.span(ptr, length),
+      view: (ptr, length) => this.view(ptr, length),
+    };
+  }
+  private timerHost(): TimerAbiHost {
+    return {
+      pid: this.options.pid,
+      service: this.options.service,
+      signalView: this.signalView,
+      dispatcher: this.options.signalDispatcher,
+      park: this.options.park,
+      wake: this.options.wake,
+      wait: this.options.wait,
+      inChildMode: () => this.childMode !== undefined,
+      hasPendingLanding: () => this.landingPending,
+      checkFatal: () => this.checkFatal(),
+      parkIfStopped: this.options.parkIfStopped,
+      view: (ptr, length) => this.view(ptr, length),
+    };
   }
   private ttyOpenpt(flags: number, outPtr: number): number {
-    if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
-    this.span(outPtr, 4);
-    const endpoint =
-      this.options.ttyOpenpt?.(flags) ?? this.options.service.ttyOpenpt?.(this.options.pid, flags);
-    if (!endpoint) return -NOSYS;
-    let fd: number | undefined;
-    try {
-      fd = this.installTtyDescriptor(endpoint, flags);
-      dataViewSetUint32(this.view(outPtr, 4), 0, fd, true);
-      return 0;
-    } catch (error) {
-      if (fd !== undefined) this.options.descriptors.close(fd);
-      throw error;
-    }
+    return runTtyOpenpt(this.ttyHost(), flags, outPtr);
   }
   private ttyOpenPeer(masterFd: number, flags: number, outPtr: number): number {
-    if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
-    this.span(outPtr, 4);
-    const master = this.ttyEndpoint(masterFd);
-    // Defer controlling-terminal acquisition until descriptor installation succeeds.
-    const openFlags = flags | TtyOpenFlag.NOCTTY;
-    const peer =
-      this.options.ttyOpenPeer?.(master, openFlags) ??
-      this.options.service.ttyOpenPeer?.(this.options.pid, master.endpointId, openFlags);
-    if (!peer) return -NOSYS;
-    let fd: number | undefined;
-    try {
-      fd = this.installTtyDescriptor(peer, flags);
-      dataViewSetUint32(this.view(outPtr, 4), 0, fd, true);
-      if ((flags & TtyOpenFlag.NOCTTY) === 0) peer.ioctl(TtyIoctl.TIOCSCTTY, 0);
-      return 0;
-    } catch (error) {
-      if (fd !== undefined) this.options.descriptors.close(fd);
-      throw error;
-    }
-  }
-  private ttyEndpoint(fd: number): TtyEndpoint {
-    const entry = this.options.descriptors.get(fd >>> 0);
-    if (!entry) throw new ProcessError(ProcessErrno.BADF, `missing descriptor ${fd}`);
-    if (!isInstance(entry.resource, TtyEndpoint))
-      throw new ProcessError(ProcessErrno.NOTTY, `descriptor ${fd} is not a tty`);
-    return entry.resource;
+    return runTtyOpenPeer(this.ttyHost(), masterFd, flags, outPtr);
   }
   private ttyIoctl(fd: number, request: number, argPtr: number): number {
-    const endpoint = this.ttyEndpoint(fd);
-    const req = request >>> 0;
-    const outLen = ttyIoctlOutputLength(req);
-    if (outLen !== 0) {
-      this.span(argPtr, outLen);
-      const reply = endpoint.ioctl(req, 0);
-      if (reply.result < 0) return reply.result;
-      if (typedArrayByteLength(reply.payload) < outLen) return -29;
-      typedArraySet(this.span(argPtr, outLen), typedArraySubarray(reply.payload, 0, outLen));
-      return 0;
-    }
-    const inLen = ttyIoctlInputLength(req);
-    if (inLen !== 0) {
-      const payload = new Uint8ArrayConstructor(this.span(argPtr, inLen));
-      return endpoint.ioctl(req, 0, payload).result;
-    }
-    if (req === TtyIoctl.TIOCSPGRP || req === TtyIoctl.TIOCSPTLCK) {
-      const value = dataViewGetUint32(this.view(argPtr, 4), 0, true) | 0;
-      return endpoint.ioctl(req, value).result;
-    }
-    if (req === TtyIoctl.TIOCGPTPEER) {
-      const flags = argPtr | 0;
-      if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) return -ProcessErrno.INVAL;
-      const cell = endpoint.allocatePeerFdflags(flags);
-      // Defer controlling-terminal acquisition until descriptor installation succeeds.
-      const reply = endpoint.ioctl(req, flags | TtyOpenFlag.NOCTTY);
-      if (reply.result < 0) return reply.result;
-      const info = decodeTtyEndpointReply(reply.payload);
-      let peer: TtyEndpoint;
-      try {
-        peer = endpoint.wrapPeer(info, flags, cell);
-      } catch (error) {
-        endpoint.closePeer(info.endpointId);
-        throw error;
-      }
-      const fd = this.installTtyDescriptor(peer, flags);
-      if ((flags & TtyOpenFlag.NOCTTY) === 0) peer.ioctl(TtyIoctl.TIOCSCTTY, 0);
-      return fd;
-    }
-    if (isTtyIntArgIoctl(req)) return endpoint.ioctl(req, argPtr | 0).result;
-    return -ProcessErrno.NOTTY;
+    return runTtyIoctl(this.ttyHost(), fd, request, argPtr);
   }
   private localPipeEndpoints(): readonly [PipeEndpoint, PipeEndpoint] {
     const controller = new PipeController({

@@ -48,73 +48,49 @@ test.skipIf(!fixtures)(
   120_000,
 );
 
+async function runSignalFixtureOracle(fixtureName: string, packageName: string): Promise<void> {
+  const bytes = new Uint8Array(readFileSync(join(fixtures!, `${fixtureName}.wasm`)));
+  const expected = readFileSync(join(import.meta.dir, `fixtures/${fixtureName}.expected`), "utf8");
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: {
+      fs: new URL("../browser/fs-worker.ts", import.meta.url),
+      processOwner: new URL("../browser/process-owner-worker.ts", import.meta.url),
+      preview1: new URL("../browser/preview1-worker.ts", import.meta.url),
+      notification: new URL("../browser/notification-worker.ts", import.meta.url),
+    },
+  });
+  try {
+    await installPrograms(runtime, [
+      defineProgramPackage({
+        name: packageName,
+        programs: [{ path: `/bin/${fixtureName}`, source: async () => bytes }],
+      }),
+    ]);
+    const result = await runtime.run(`/bin/${fixtureName}`, [], { deadlineMs: 30_000 });
+    expect(new TextDecoder().decode(result.stderr.bytes)).toBe("");
+    expect(result.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+    expect(new TextDecoder().decode(result.stdout.bytes)).toBe(expected);
+  } finally {
+    await runtime.dispose();
+  }
+}
+
 test.skipIf(!fixtures)(
   "s1b-signal-dispatch fixture matches Linux oracle on real runtime Workers",
-  async () => {
-    const bytes = new Uint8Array(readFileSync(join(fixtures!, "s1b-signal-dispatch.wasm")));
-    const expected = readFileSync(
-      join(import.meta.dir, "fixtures/s1b-signal-dispatch.expected"),
-      "utf8",
-    );
-    const runtime = createRuntime({
-      filesystem: { storage: "memory" },
-      workers: {
-        fs: new URL("../browser/fs-worker.ts", import.meta.url),
-        processOwner: new URL("../browser/process-owner-worker.ts", import.meta.url),
-        preview1: new URL("../browser/preview1-worker.ts", import.meta.url),
-        notification: new URL("../browser/notification-worker.ts", import.meta.url),
-      },
-    });
-    try {
-      await installPrograms(runtime, [
-        defineProgramPackage({
-          name: "s1b-fixture",
-          programs: [{ path: "/bin/s1b-signal-dispatch", source: async () => bytes }],
-        }),
-      ]);
-      const result = await runtime.run("/bin/s1b-signal-dispatch", [], { deadlineMs: 30_000 });
-      expect(new TextDecoder().decode(result.stderr.bytes)).toBe("");
-      expect(result.exit).toEqual({ kind: "exited", code: 0, status: 0 });
-      expect(new TextDecoder().decode(result.stdout.bytes)).toBe(expected);
-    } finally {
-      await runtime.dispose();
-    }
-  },
+  () => runSignalFixtureOracle("s1b-signal-dispatch", "s1b-fixture"),
   120_000,
 );
 
 test.skipIf(!fixtures)(
   "s2a-sigchld-waitid fixture matches Linux oracle on real runtime Workers",
-  async () => {
-    const bytes = new Uint8Array(readFileSync(join(fixtures!, "s2a-sigchld-waitid.wasm")));
-    const expected = readFileSync(
-      join(import.meta.dir, "fixtures/s2a-sigchld-waitid.expected"),
-      "utf8",
-    );
-    const runtime = createRuntime({
-      filesystem: { storage: "memory" },
-      workers: {
-        fs: new URL("../browser/fs-worker.ts", import.meta.url),
-        processOwner: new URL("../browser/process-owner-worker.ts", import.meta.url),
-        preview1: new URL("../browser/preview1-worker.ts", import.meta.url),
-        notification: new URL("../browser/notification-worker.ts", import.meta.url),
-      },
-    });
-    try {
-      await installPrograms(runtime, [
-        defineProgramPackage({
-          name: "s2a-fixture",
-          programs: [{ path: "/bin/s2a-sigchld-waitid", source: async () => bytes }],
-        }),
-      ]);
-      const result = await runtime.run("/bin/s2a-sigchld-waitid", [], { deadlineMs: 30_000 });
-      expect(new TextDecoder().decode(result.stderr.bytes)).toBe("");
-      expect(result.exit).toEqual({ kind: "exited", code: 0, status: 0 });
-      expect(new TextDecoder().decode(result.stdout.bytes)).toBe(expected);
-    } finally {
-      await runtime.dispose();
-    }
-  },
+  () => runSignalFixtureOracle("s2a-sigchld-waitid", "s2a-fixture"),
+  120_000,
+);
+
+test.skipIf(!fixtures)(
+  "s3-timers-sleep fixture matches Linux oracle on real runtime Workers",
+  () => runSignalFixtureOracle("s3-timers-sleep", "s3-fixture"),
   120_000,
 );
 
@@ -319,6 +295,59 @@ test.skipIf(!fixtures)(
       expect(info.imports.has("runtime_proc.claim_signal")).toBe(false);
       expect(info.imports.has("runtime_proc.sigsuspend")).toBe(false);
     }
+
+    const s3Info = inspect("s3-timers-sleep.wasm");
+    expect(s3Info.imports.get("runtime_proc.itimer_get")).toEqual({
+      params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(s3Info.imports.get("runtime_proc.itimer_set")).toEqual({
+      params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(s3Info.imports.get("runtime_proc.timer_create")).toEqual({
+      params: [
+        WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32,
+        WASM_VALTYPE_I32,
+      ],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(s3Info.imports.get("runtime_proc.timer_settime")).toEqual({
+      params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(s3Info.imports.get("runtime_proc.timer_gettime")).toEqual({
+      params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(s3Info.imports.get("runtime_proc.timer_getoverrun")).toEqual({
+      params: [WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(s3Info.imports.get("runtime_proc.timer_delete")).toEqual({
+      params: [WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(s3Info.imports.get("runtime_proc.clock_nanosleep")).toEqual({
+      params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+
+    const sleepWaffleImports = Array.from(inspect("s3-sleep-waffle.wasm").imports.keys()).filter(
+      (key) => key.startsWith("runtime_proc."),
+    );
+    expect(sleepWaffleImports).toEqual(["runtime_proc.clock_nanosleep"]);
+
+    const sleepStockInfo = inspect("s3-sleep-stock.wasm");
+    const sleepStockRuntimeProc = Array.from(sleepStockInfo.imports.keys()).filter((key) =>
+      key.startsWith("runtime_proc."),
+    );
+    expect(sleepStockRuntimeProc).toEqual([]);
+    expect(sleepStockInfo.imports.has("wasi_snapshot_preview1.poll_oneoff")).toBe(true);
   },
 );
 

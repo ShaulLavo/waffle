@@ -22,13 +22,12 @@ import {
   type TtyParkContext,
   type TtyTransferRecord,
 } from "../tty/controller.js";
-import { allocateTtyTable, TtyIoctl, TtyOpenFlag } from "../tty/table.js";
+import { allocateTtyTable } from "../tty/table.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import {
   deliverTtyGroupSignal,
   deliverTtySessionLeaderSignal,
   hasLiveSessionGroup,
-  readOwnerCallerMembership,
   reconcileOwnerGroupLifecycles,
   serveGuestKillGroup,
   serveGuestSetpgid,
@@ -59,7 +58,6 @@ import {
 } from "./signals.js";
 import {
   bodyNeedsAttachment,
-  encodeTtyDescriptorReply,
   ForkContextFence,
   retireForkReservation,
   serveForkCancel,
@@ -72,6 +70,7 @@ import {
   type OwnerForkHost,
 } from "./fork.js";
 export type { ForkResumeTarget };
+import { buildOwnerTtyCaller, serveGuestTtyRequest } from "./guest-tty.js";
 import {
   serveSpawn,
   type OwnerImage,
@@ -100,6 +99,7 @@ import {
   releaseSpawnStartReceipt,
   serveChildConfirmed,
 } from "./sigchld.js";
+import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js";
 
 /** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
 const OWNER_RECHECK_MS = 250;
@@ -109,18 +109,14 @@ const EMPTY_TTY_REPLY = new Uint8Array(0);
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
   | HoldWorkerLifetime
-  /** The owner's doorbell: every image bumps it after publishing on its lane. Sent first. */
   | { readonly type: "doorbell"; readonly doorbell: SharedArrayBuffer }
-  /** The owner's authority lane on the VFS kernel, its epoch, and its coalesced kick port. */
   | {
       readonly type: "kernel";
       readonly lane: SharedArrayBuffer;
       readonly epoch: number;
       readonly port?: MessagePort;
     }
-  /** The page observed VFS owner loss: wake any parked authority reply without waiting for backstop. */
   | { readonly type: "vfs-owner-lost" }
-  /** The kernel Worker is stopped: no record the lane cloned is live any more. */
   | { readonly type: "kernel-stopped" }
   | {
       readonly type: "root";
@@ -129,17 +125,12 @@ export type OwnerControlMessage =
       readonly identity: SharedArrayBuffer;
       readonly pipeRegistry: PipePublicationRegistryHandle;
       readonly vfsAllocator: SharedArrayBuffer;
-      /** Virtual `/etc/machine-id` configured on this root's filesystem, if any. */
       readonly machineId?: string;
-      /** Shared TTY readiness/generation table for this root (allocated if omitted). */
       readonly ttyTable?: SharedArrayBuffer;
-      /** Whether fatal guest signals await a page `signal-ack` before completing the lane. */
       readonly acknowledgeSignals?: boolean;
-      /** Whether Phase 1 fork transitions fence the page socket lane before rewriting the slot table. */
       readonly fenceForkContexts?: boolean;
     }
   | { readonly type: "release-root"; readonly key: number }
-  /** Irrevocable exec-commit for a fenced generation: runs the mask-aware signal reset. */
   | {
       readonly type: "exec-commit";
       readonly id: number;
@@ -148,7 +139,6 @@ export type OwnerControlMessage =
       readonly pid: number;
       readonly generation: number;
     }
-  /** Page PID signal delivery serialized on the owner. */
   | {
       readonly type: "signal-pid";
       readonly id: number;
@@ -156,7 +146,6 @@ export type OwnerControlMessage =
       readonly pid: number;
       readonly signal: number;
     }
-  /** Page job-wide signal delivery (including SIGKILL) serialized on the owner. */
   | {
       readonly type: "signal-job";
       readonly id: number;
@@ -164,7 +153,6 @@ export type OwnerControlMessage =
       readonly job: number;
       readonly signal: number;
     }
-  /** Page captured-target signal fanout (e.g. terminal SIGWINCH) serialized on the owner. */
   | {
       readonly type: "signal-targets";
       readonly id: number;
@@ -172,21 +160,14 @@ export type OwnerControlMessage =
       readonly targets: readonly OwnerSignalTarget[];
       readonly signal: number;
     }
-  /** Page finished host reconciliation for a guest `signal-notice` carrying `ack`. */
   | {
       readonly type: "signal-ack";
       readonly id: number;
       readonly ok: boolean;
       readonly errno?: number;
     }
-  /** The page's canonical attach point created a controller for this pipe under `root`. */
   | { readonly type: "pipe-register"; readonly root: number; readonly pipe: PipeSharedHandle }
-  /** The page's canonical attach point retired this pipe. */
   | { readonly type: "pipe-retire"; readonly root: number; readonly id: string }
-  /**
-   * The page dispatched the image's `seq`th pipe notice and gave it a terminal disposition.
-   * Any register or retire it caused precedes it on this channel.
-   */
   | {
       readonly type: "pipe-notice";
       readonly image: number;
@@ -202,26 +183,19 @@ export type OwnerControlMessage =
       readonly pid: number;
       readonly generation: number;
       readonly vfsPid: number;
-      /** Parent's authenticated VFS guest lane id, required for `FORK_RESERVE`. */
       readonly vfsLaneId?: number;
       readonly caller: CallerContext;
       readonly cgroup?: string;
       readonly hostPrograms?: "byte-backed" | "guest";
       readonly commandTransfer?: SharedArrayBuffer;
-      /** True only for a page-owned command root image (never a guest worker). */
       readonly hostCommand?: boolean;
-      /** The image's request lane and body region, charged when the page admitted it. */
       readonly lane: SharedArrayBuffer;
       readonly body: SharedArrayBuffer;
-      /** TTY transfer holds inherited by this image; adopted atomically at registration. */
       readonly ttyTransfers?: readonly number[];
-      /** Per-Worker 4-byte park word woken on signals, completions, TTY updates, and retirement. */
       readonly parkLane?: SharedArrayBuffer;
-      /** Per-image coalesced doorbell kick port (`OWNER_DOORBELL_KICK_ARMED`). */
       readonly kickPort?: MessagePort;
     }
   | { readonly type: "retire-image"; readonly key: number }
-  /** Positive physical-stop proof for a guest image (or irrevocable pre-launch rollback). */
   | {
       readonly type: "image-stopped";
       readonly root: number;
@@ -229,7 +203,6 @@ export type OwnerControlMessage =
       readonly pid: number;
       readonly generation: number;
     }
-  /** Page retains a TTY transfer hold for an exec successor from `imageKey`. */
   | {
       readonly type: "tty-retain-transfer";
       readonly id: number;
@@ -237,14 +210,10 @@ export type OwnerControlMessage =
       readonly imageKey: number;
       readonly endpointId: number;
     }
-  /** Page releases an unadopted TTY transfer hold after failed spawn/exec/admission. */
   | { readonly type: "tty-release-transfer"; readonly root: number; readonly transferId: number }
-  /** Page reports a session leader exit so the owner detaches any controlling terminal. */
   | { readonly type: "tty-session-leader-exit"; readonly root: number; readonly sessionId: number }
-  /** Page reports a logical process exit to clear its per-process controlling terminal entry. */
   | { readonly type: "tty-process-exit"; readonly root: number; readonly logicalPid: number }
   | ForkFenceControlMessage
-  /** Page opens a host-held PTY master on `root` (`runtime.openTerminal`). */
   | {
       readonly type: "host-tty-open";
       readonly id: number;
@@ -252,7 +221,6 @@ export type OwnerControlMessage =
       readonly cols: number;
       readonly rows: number;
     }
-  /** Page writes ingress bytes to a host-held PTY master. */
   | {
       readonly type: "host-tty-write";
       readonly id: number;
@@ -260,7 +228,6 @@ export type OwnerControlMessage =
       readonly endpointId: number;
       readonly bytes: Uint8Array;
     }
-  /** Page pulls output bytes from a host-held PTY master (parks until output or master close). */
   | {
       readonly type: "host-tty-read";
       readonly id: number;
@@ -268,9 +235,7 @@ export type OwnerControlMessage =
       readonly endpointId: number;
       readonly maxBytes: number;
     }
-  /** Page cancels a parked `host-tty-read`. */
   | { readonly type: "host-tty-read-cancel"; readonly id: number; readonly root: number }
-  /** Page resizes a host-held PTY master (`TIOCSWINSZ` + `SIGWINCH`). */
   | {
       readonly type: "host-tty-resize";
       readonly root: number;
@@ -278,9 +243,7 @@ export type OwnerControlMessage =
       readonly cols: number;
       readonly rows: number;
     }
-  /** Page closes a host-held PTY master (`SIGHUP`/`SIGCONT` + EOF). */
   | { readonly type: "host-tty-close"; readonly root: number; readonly endpointId: number }
-  /** Page confirms a child's safe exit serialized on ProcessOwner (`SIGCHLD` + zero-window auto-reap). */
   | {
       readonly type: "confirm-process";
       readonly id: number;
@@ -297,26 +260,13 @@ export type PipeNoticeDisposition = "accepted" | "closed" | "rejected";
 export type OwnerPageMessage =
   | WorkerLifetimeReply
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
-  /** The image's request `id` was claimed and refused: it commits no launch payload. */
   | { readonly type: "refused"; readonly key: number; readonly id: number }
-  /** A fork reservation `(key, pid)` was disposed without a launch or preset receipt. */
   | { readonly type: "fork-disposed"; readonly key: number; readonly pid: number }
-  /**
-   * The owner dropped a retired image and finished every accepted turn using it. Every
-   * disposition (launch payload or refusal) for that image precedes it.
-   */
   | { readonly type: "image-settled"; readonly key: number }
-  /**
-   * The owner dropped a released root, and no work it accepted for any of that root's images
-   * can still touch the root's buffers.
-   */
   | { readonly type: "root-retired"; readonly key: number }
-  /** The owner dropped its view of a retired pipe; the page's hold on its buffers may end. */
   | { readonly type: "pipe-retired"; readonly root: number; readonly id: string }
   | { readonly type: "fault"; readonly message: string }
-  /** After `kernel-stopped`: the owner holds no view of its lane, so the page may free it. */
   | { readonly type: "kernel-released" }
-  /** Reply to `exec-commit`. */
   | {
       readonly type: "exec-committed";
       readonly id: number;
@@ -324,7 +274,6 @@ export type OwnerPageMessage =
       readonly fatal: number;
       readonly errno?: number;
     }
-  /** Reply to `signal-pid`, `signal-job`, or `signal-targets`. */
   | {
       readonly type: "signal-result";
       readonly id: number;
@@ -335,7 +284,6 @@ export type OwnerPageMessage =
       readonly fatalPids: readonly number[];
       readonly errno?: number;
     }
-  /** Observation and host-revocation notice for a guest lane signal request. */
   | {
       readonly type: "signal-notice";
       readonly root: number;
@@ -344,7 +292,6 @@ export type OwnerPageMessage =
       readonly signal: number;
       readonly ack?: number;
     }
-  /** Reply to `tty-retain-transfer`. */
   | {
       readonly type: "tty-transfer-retained";
       readonly id: number;
@@ -353,7 +300,6 @@ export type OwnerPageMessage =
       readonly errno?: number;
     }
   | ForkFencePageMessage
-  /** Reply to `confirm-process`; reports whether parent `SIG_IGN`/`SA_NOCLDWAIT` auto-reaped the child. */
   | {
       readonly type: "process-confirmed";
       readonly id: number;
@@ -362,7 +308,6 @@ export type OwnerPageMessage =
       readonly job: number;
       readonly autoReaped: boolean;
     }
-  /** Reply to `host-tty-open`. */
   | {
       readonly type: "host-tty-opened";
       readonly id: number;
@@ -372,7 +317,6 @@ export type OwnerPageMessage =
       readonly endpointId?: number;
       readonly errno?: number;
     }
-  /** Reply to `host-tty-write`. */
   | {
       readonly type: "host-tty-written";
       readonly id: number;
@@ -380,7 +324,6 @@ export type OwnerPageMessage =
       readonly consumed: number;
       readonly errno?: number;
     }
-  /** Reply to `host-tty-read`. */
   | {
       readonly type: "host-tty-read-reply";
       readonly id: number;
@@ -460,6 +403,7 @@ export class ProcessOwnerService {
     this.tick?.stop();
     this.releaseAllSignalAcks();
     this.forkFence.releaseAll();
+    for (const root of this.roots.values()) root.timers?.dispose();
   }
 
   handle(message: OwnerControlMessage): void {
@@ -548,6 +492,10 @@ export class ProcessOwnerService {
           vfsAllocator: message.vfsAllocator,
           imageParks: new Map(),
           spawnStartReceipts: createSpawnStartReceiptStore(),
+          timers: createOwnerTimerStore(() => this.roots.get(message.key), {
+            onFatal: (ownerRoot, fatalPids, signal) =>
+              this.handleTimerFatal(ownerRoot, fatalPids, signal),
+          }),
           ...(message.machineId === undefined ? {} : { machineId: message.machineId }),
           ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
           ...(message.fenceForkContexts ? { fenceForkContexts: true } : {}),
@@ -826,12 +774,25 @@ export class ProcessOwnerService {
     const root = this.roots.get(key);
     root?.pipeDirectory.clear();
     root?.ttys.dispose();
+    root?.timers?.dispose();
     this.roots.delete(key);
     this.releasedRoots.add(key);
     this.releaseRootSignalAcks(key);
     this.forkFence.releaseRoot(key);
     this.hostTty.cancelRoot(key);
     this.rootUnreferenced(key);
+  }
+
+  private handleTimerFatal(root: OwnerRoot, fatalPids: readonly number[], signal: number): void {
+    if (this.faulted || !this.live(root)) return;
+    this.reconcileRootLifecycles(root);
+    this.postPageMessage({
+      type: "signal-notice",
+      root: root.key,
+      pids: fatalPids,
+      fatalPids,
+      signal,
+    });
   }
 
   private acknowledgeSignal(id: number, ok: boolean, errno?: number): void {
@@ -1072,116 +1033,36 @@ export class ProcessOwnerService {
           checkSignalCaller(image);
           result = releaseSpawnStartReceipt(image.root, image.handle.pid, frame.pid);
           break;
-        case OwnerRequestKind.TTY_OPENPT: {
+        case OwnerRequestKind.ITIMER_GET:
+        case OwnerRequestKind.ITIMER_SET:
+        case OwnerRequestKind.TIMER_CREATE:
+        case OwnerRequestKind.TIMER_SETTIME:
+        case OwnerRequestKind.TIMER_GETTIME:
+        case OwnerRequestKind.TIMER_GETOVERRUN:
+        case OwnerRequestKind.TIMER_DELETE:
+        case OwnerRequestKind.CLAIM_TIMER_SIGNAL:
           emitRefused = false;
-          isTtyOp = true;
-          const desc = image.root.ttys.openPtmx(this.ttyCallerOf(image), frame.flags);
-          this.trackChildTtyOpen(image, desc.endpointId);
-          result = 0;
-          replyPayload = encodeTtyDescriptorReply(desc);
+          checkSignalCaller(image);
+          ({ result, replyPayload } = serveTimerOwnerRequest(image, frame));
           break;
-        }
-        case OwnerRequestKind.TTY_OPEN_PEER: {
+        case OwnerRequestKind.TTY_OPENPT:
+        case OwnerRequestKind.TTY_OPEN_PEER:
+        case OwnerRequestKind.TTY_OPEN_SLAVE:
+        case OwnerRequestKind.TTY_OPEN_CTTY:
+        case OwnerRequestKind.TTY_READ:
+        case OwnerRequestKind.TTY_WRITE:
+        case OwnerRequestKind.TTY_IOCTL:
+        case OwnerRequestKind.TTY_CLOSE: {
           emitRefused = false;
           isTtyOp = true;
-          const flags = image.forkReservation ? frame.flags | TtyOpenFlag.NOCTTY : frame.flags;
-          const desc = image.root.ttys.openPeerByMaster(
-            this.ttyCallerOf(image),
-            frame.masterEndpointId,
-            flags,
-          );
-          this.trackChildTtyOpen(image, desc.endpointId);
-          result = 0;
-          replyPayload = encodeTtyDescriptorReply(desc);
-          break;
-        }
-        case OwnerRequestKind.TTY_OPEN_SLAVE: {
-          emitRefused = false;
-          isTtyOp = true;
-          const flags = image.forkReservation ? frame.flags | TtyOpenFlag.NOCTTY : frame.flags;
-          const desc = image.root.ttys.openSlaveBySlot(
-            this.ttyCallerOf(image),
-            frame.slot,
-            frame.generation,
-            flags,
-          );
-          this.trackChildTtyOpen(image, desc.endpointId);
-          result = 0;
-          replyPayload = encodeTtyDescriptorReply(desc);
-          break;
-        }
-        case OwnerRequestKind.TTY_OPEN_CTTY: {
-          emitRefused = false;
-          isTtyOp = true;
-          const desc = image.root.ttys.openControllingTty(this.ttyCallerOf(image), frame.flags);
-          this.trackChildTtyOpen(image, desc.endpointId);
-          result = 0;
-          replyPayload = encodeTtyDescriptorReply(desc);
-          break;
-        }
-        case OwnerRequestKind.TTY_READ: {
-          emitRefused = false;
-          isTtyOp = true;
-          const op = image.root.ttys.read(
-            this.ttyCallerOf(image, {
-              sigttinSuppressed: frame.sigttinSuppressed,
-              sigttinHandled: frame.sigttinHandled,
-            }),
-            frame.endpointId,
-            frame.maxBytes,
-            frame.nonBlock,
+          const ttyReply = serveGuestTtyRequest(image, frame, this.isImageCurrent(image), () =>
             this.ttyParkContext(image, lane, id),
           );
-          if (op.kind === "parked") return;
-          result = op.result;
-          replyPayload = op.payload;
+          if (ttyReply.parked) return;
+          result = ttyReply.result;
+          replyPayload = ttyReply.replyPayload;
           break;
         }
-        case OwnerRequestKind.TTY_WRITE: {
-          emitRefused = false;
-          isTtyOp = true;
-          const op = image.root.ttys.write(
-            this.ttyCallerOf(image, {
-              sigttouSuppressed: frame.sigttouSuppressed,
-              sigttouHandled: frame.sigttouHandled,
-            }),
-            frame.endpointId,
-            frame.bytes,
-            frame.nonBlock,
-            this.ttyParkContext(image, lane, id),
-          );
-          if (op.kind === "parked") return;
-          result = op.result;
-          break;
-        }
-        case OwnerRequestKind.TTY_IOCTL: {
-          emitRefused = false;
-          isTtyOp = true;
-          const op = image.root.ttys.ioctl(
-            this.ttyCallerOf(image, {
-              sigttouSuppressed: frame.sigttouSuppressed,
-              sigttouHandled: frame.sigttouHandled,
-            }),
-            frame.endpointId,
-            frame.request,
-            frame.argInt,
-            frame.payload,
-            this.ttyParkContext(image, lane, id),
-          );
-          if (op.kind === "parked") return;
-          result = op.result;
-          replyPayload = op.payload;
-          this.trackChildPeerIoctl(image, frame.request, result, replyPayload);
-          break;
-        }
-        case OwnerRequestKind.TTY_CLOSE:
-          emitRefused = false;
-          isTtyOp = true;
-          this.ttyCallerOf(image);
-          image.root.ttys.closeHold(image.key, frame.endpointId);
-          this.trackChildTtyClose(image, frame.endpointId);
-          result = 0;
-          break;
         case OwnerRequestKind.FORK_RESERVE:
           emitRefused = false;
           result = await serveForkReserve(image, this.forkHost());
@@ -1246,72 +1127,10 @@ export class ProcessOwnerService {
     const image = this.images.get(imageKey);
     if (!image || !this.isImageCurrent(image)) return undefined;
     try {
-      return this.ttyCallerOf(image);
+      return buildOwnerTtyCaller(image, true);
     } catch {
       return undefined;
     }
-  }
-
-  private trackChildTtyOpen(image: OwnerImage, endpointId: number): void {
-    const holds = image.forkReservation?.childTtyHolds;
-    if (!holds) return;
-    holds.set(endpointId, (holds.get(endpointId) ?? 0) + 1);
-  }
-
-  private trackChildPeerIoctl(
-    image: OwnerImage,
-    request: number,
-    result: number,
-    payload: Uint8Array | undefined,
-  ): void {
-    if (request !== TtyIoctl.TIOCGPTPEER || result !== 0 || !payload || payload.byteLength < 12)
-      return;
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    this.trackChildTtyOpen(image, view.getUint32(8, true));
-  }
-
-  private trackChildTtyClose(image: OwnerImage, endpointId: number): void {
-    const holds = image.forkReservation?.childTtyHolds;
-    const count = holds?.get(endpointId);
-    if (!holds || !count) return;
-    if (count > 1) holds.set(endpointId, count - 1);
-    else holds.delete(endpointId);
-  }
-
-  private ttyCallerOf(
-    image: OwnerImage,
-    childSignals?: {
-      readonly sigttinSuppressed?: boolean;
-      readonly sigttinHandled?: boolean;
-      readonly sigttouSuppressed?: boolean;
-      readonly sigttouHandled?: boolean;
-    },
-  ): TtyCaller {
-    if (!this.isImageCurrent(image))
-      throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
-    const member = readOwnerCallerMembership(image.handle);
-    if (readOutcome(member.row.signals.outcome))
-      throw new ProcessError(ProcessErrno.SRCH, "process has exited");
-    const forkChild = image.forkReservation !== undefined || image.activeChildContext !== undefined;
-    return {
-      imageKey: image.key,
-      pid: image.handle.pid,
-      logicalPid: member.logicalPid,
-      pgid: member.pgid,
-      sid: member.sid,
-      uid: image.caller.uid,
-      gid: image.caller.gid,
-      groups: image.caller.groups,
-      ...(forkChild
-        ? {
-            forkChild: true as const,
-            forkChildSigttinSuppressed: childSignals?.sigttinSuppressed === true,
-            forkChildSigttinHandled: childSignals?.sigttinHandled === true,
-            forkChildSigttouSuppressed: childSignals?.sigttouSuppressed === true,
-            forkChildSigttouHandled: childSignals?.sigttouHandled === true,
-          }
-        : {}),
-    };
   }
 
   private ttyParkContext(image: OwnerImage, lane: OwnerLaneView, id: number): TtyParkContext {
@@ -1508,7 +1327,10 @@ export class ProcessOwnerService {
     this.forkFence.releaseAll();
     for (const image of this.images.values()) clearImagePark(image, true);
     this.hostTty.clear();
-    for (const root of this.roots.values()) root.ttys.dispose();
+    for (const root of this.roots.values()) {
+      root.ttys.dispose();
+      root.timers?.dispose();
+    }
     this.reportFault(error);
   }
 

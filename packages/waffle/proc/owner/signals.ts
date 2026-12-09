@@ -318,7 +318,11 @@ function deliverOwnerTargets(
   }
   const postSwept = sweepRoot(root);
   const fatalSet = new Set<number>(preSwept);
-  for (const target of targets) if (isFatalTarget(target, collective)) fatalSet.add(target.pid);
+  for (const target of targets) {
+    if (!isFatalTarget(target, collective)) continue;
+    fatalSet.add(target.pid);
+    root.timers?.cancelProcessTimers(target.processIdentity.pid);
+  }
   for (const pid of postSwept) fatalSet.add(pid);
   const fatalPids = Array.from(fatalSet);
   for (const pid of fatalPids) root.pipes.revoke(pid);
@@ -344,6 +348,7 @@ function deliverLogicalTarget(
     pids.push(candidate.pid);
     if (result.action === "default" && result.outcome?.kind === "signaled") {
       fatalSet.add(candidate.pid);
+      root.timers?.cancelProcessTimers(target.primary.processIdentity.pid);
       terminateLogicalSiblings(
         root,
         target.members,
@@ -596,6 +601,8 @@ export function serveExecCommit(
     if (preSwept.length) wakeDirectory(root.directory);
     return { ok: false, fatal: 0, errno: ProcessErrno.SRCH };
   }
+  const logicalPid = state.processIdentity.pid;
+  root.timers?.clearPosixTimersOnExec(logicalPid, state);
   const { transport, primary } = transportWithPark(root, state);
   const { fatal, stop } = resetImageSignalsWithStop(
     state.signals.signalState,
@@ -609,14 +616,15 @@ export function serveExecCommit(
   clearParentStartReceipts(root, state.pid);
   controlStore(state.execCommitted, 0, 1);
   if (state.signals.jobStopAck) controlStore(state.signals.jobStopAck, 0, 0);
-  if (fatal) {
+  const execFatal = fatal || (root.timers?.rebindRealTimerOnExec(logicalPid, state) ?? 0);
+  if (execFatal) {
+    root.timers?.cancelProcessTimers(logicalPid);
     wakeRootParks(root, pid, primary);
     root.pipes.revoke(pid);
     sweepRoot(root);
     wakeDirectory(root.directory);
-    return { ok: true, fatal };
+    return { ok: true, fatal: execFatal };
   }
-  const logicalPid = state.processIdentity.pid;
   addLogicalMember(root, logicalPid, slot, pid, generation + 1, state);
   if (stop) {
     const sid = controlLoad(state.membership, 1);
@@ -626,7 +634,7 @@ export function serveExecCommit(
     }
   }
   wakeDirectory(root.directory);
-  return { ok: true, fatal };
+  return { ok: true, fatal: 0 };
 }
 
 /** Adopt pending TTY transfer ids for an admitted image, failing its outcome on refusal. */
