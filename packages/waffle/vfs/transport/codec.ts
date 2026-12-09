@@ -1,6 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { DirectoryEntry, EntryVersion, NodeKind, PathStat } from "../types.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { WatchBatchKind } from "../../core/watch-batch-kind.js";
 
 export interface GuestWatchEvent {
   readonly type: "change" | "rename";
@@ -10,9 +11,9 @@ export interface GuestWatchEvent {
 
 /** One watch's batch: a WATCH_READ reply, and the body of a WATCH_DRAIN entry. */
 export type SerializedGuestWatchBatch =
-  | { readonly kind: "events"; readonly events: readonly GuestWatchEvent[] }
-  | { readonly kind: "overflow"; readonly events: readonly [] }
-  | { readonly kind: "closed"; readonly events: readonly [] };
+  | { readonly kind: typeof WatchBatchKind.events; readonly events: readonly GuestWatchEvent[] }
+  | { readonly kind: typeof WatchBatchKind.overflow; readonly events: readonly [] }
+  | { readonly kind: typeof WatchBatchKind.closed; readonly events: readonly [] };
 
 /**
  * One watch's batch in a WATCH_DRAIN reply, a JSON array of entries. Kind "read" carries no

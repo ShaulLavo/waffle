@@ -18,6 +18,7 @@ import {
   mapSet,
   mapSize,
 } from "../proc/intrinsics/core.js";
+import { WatchBatchKind } from "./watch-batch-kind.js";
 
 // Guest watch ids and their records: the runtime_fs watch_* contract in docs/host-abi.md.
 const CHANGE = 1;
@@ -332,7 +333,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
 
   /** `generation` is undefined when the service may still hold records for this watch. */
   #applyBatch(watch: Watch, batch: WatchBatch, generation: number | undefined): boolean {
-    if (batch.kind === "closed") {
+    if (batch.kind === WatchBatchKind.closed) {
       this.#markEnded(watch);
       return true;
     }
@@ -419,8 +420,10 @@ export class GuestWatchTable implements GuestWatchReadiness {
   }
 }
 
-function encodeBatch(batch: Exclude<WatchBatch, { kind: "closed" }>): Uint8Array[] {
-  if (batch.kind === "overflow") return [encodeRecord(OVERFLOW, null)];
+function encodeBatch(
+  batch: Exclude<WatchBatch, { kind: typeof WatchBatchKind.closed }>,
+): Uint8Array[] {
+  if (batch.kind === WatchBatchKind.overflow) return [encodeRecord(OVERFLOW, null)];
   const records: Uint8Array[] = [];
   for (let index = 0; index < batch.events.length; index++) {
     const event = batch.events[index]!;

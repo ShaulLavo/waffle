@@ -76,7 +76,8 @@ import {
   okResponse as ok,
   postPageReply,
   reportPageReplyFailure,
-  toHostWatchEvents,
+  closedHostWatchNotification,
+  toHostWatchNotification,
   type HandledRequest,
 } from "./page-replies.js";
 import {
@@ -1592,17 +1593,13 @@ export class VfsKernelWorkerHost {
     } finally {
       await root.close().catch(() => {});
       this.hostWatches.delete(watchId);
-      this.emitEvent?.({ type: "watch-event", watchId, kind: "closed", events: [] });
+      this.emitEvent?.(closedHostWatchNotification(watchId));
     }
   }
 
   private emitWatchBatch(watchId: number, batch: WatchBatch, filterFile: string | undefined): void {
-    if (batch.kind === "gap") {
-      this.emitEvent?.({ type: "watch-event", watchId, kind: "overflow", events: [] });
-      return;
-    }
-    const events = toHostWatchEvents(batch, filterFile);
-    if (events) this.emitEvent?.({ type: "watch-event", watchId, kind: "events", events });
+    const notification = toHostWatchNotification(watchId, batch, filterFile);
+    if (notification) this.emitEvent?.(notification);
   }
 
   private async closeHostWatch(watchId: number): Promise<void> {

@@ -37,6 +37,7 @@ import {
   type Handle,
 } from "./protocol.js";
 import type { LogicalRecord } from "./transport.js";
+import { ServiceRun } from "../display/service-readers.js";
 
 export interface SurfaceTarget {
   /** The trusted display implementation must reject ids outside this connection's grant. */
@@ -135,7 +136,7 @@ export class GpuReplay {
       this.completions.run(() => {
         this.#accept(record);
         return undefined;
-      }) === "closed"
+      }) === ServiceRun.closed
     )
       record.release();
   }

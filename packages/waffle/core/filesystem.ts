@@ -1,5 +1,6 @@
 import { NodeKinds } from "./node-kinds.js";
 import { SyntheticName } from "./synthetic-names.js";
+import type { SlotClosed } from "./slot-closed.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -385,7 +386,7 @@ export interface DescriptorControl {
     cloexec: boolean,
   ): KernelBinding | "stale-dst" | "held-dst" | number;
   /** Lock-free slot read: snapshot when open, `"closed"` when cleared on an active lane, `undefined` when unattached/revoked. */
-  readSlot(handle: FileHandle): SlotCacheSnapshot | "closed" | undefined;
+  readSlot(handle: FileHandle): SlotCacheSnapshot | SlotClosed | undefined;
   /** Publish a direct-plane hazard-pointer pin for `handle`'s kernel fd on the active lane. */
   pinSlot?(handle: FileHandle, requiredAccess?: number): SlotCacheSnapshot | undefined;
   /** Release this lane's active hazard-pointer pin. */

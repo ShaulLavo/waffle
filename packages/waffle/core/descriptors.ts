@@ -22,6 +22,7 @@ import type {
   SlotCacheSnapshot,
 } from "./filesystem.js";
 import { NodeKinds } from "./node-kinds.js";
+import { SLOT_CLOSED } from "./slot-closed.js";
 
 export interface Readiness {
   readable: boolean;
@@ -450,7 +451,7 @@ export class DescriptorTable {
   #readLiveSlot(handle: FileHandle): SlotCacheSnapshot | undefined {
     if (!this.#control) return undefined;
     const status = this.#control.readSlot(handle);
-    return status === "closed" ? undefined : status;
+    return status === SLOT_CLOSED ? undefined : status;
   }
   #syncSnapshot(
     binding: Binding,
@@ -530,7 +531,7 @@ export class DescriptorTable {
     if (handle === undefined) return entry;
     const status = this.#control.readSlot(handle);
     if (status === undefined) return entry;
-    if (status === "closed" || this.#isStaleSnapshot(entry, status)) {
+    if (status === SLOT_CLOSED || this.#isStaleSnapshot(entry, status)) {
       this.#evictStale(fd, entry);
       return undefined;
     }
@@ -580,7 +581,7 @@ export class DescriptorTable {
     if (
       binding.resource.kind === NodeKinds.SOCKET &&
       !existing.snapshot &&
-      control.readSlot(handle) === "closed"
+      control.readSlot(handle) === SLOT_CLOSED
     ) {
       return -8;
     }
