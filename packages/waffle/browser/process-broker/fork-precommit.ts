@@ -26,10 +26,11 @@ import {
 import { isVfsIdentityRevoked as isRevoked } from "../../vfs/runtime-bridge.js";
 import type { ExecutableCwdContext } from "../../vfs/types.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
+import { ProcOperation } from "../../proc/owner/proc-operation.js";
 
 export type ForkExecResolveMessage = Extract<
   WorkerProcessMessage,
-  { operation: "fork-exec-resolve" }
+  { operation: typeof ProcOperation.FORK_EXEC_RESOLVE }
 >;
 
 interface PreparedForkTarget {

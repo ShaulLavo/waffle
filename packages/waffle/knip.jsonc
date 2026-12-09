@@ -76,6 +76,7 @@
         "tests/fixtures/exec-{browser-worker,node-control}.ts",
         // Bundled and launched in a separate Node process with a real kernel Worker.
         "tests/fixtures/kernel-{dispose-node-control,exit-node-control,node-worker}.ts",
+        "tests/fixtures/{lifetime-live-node-control,group-member-node-control,lifetime-node-worker}.ts",
         // Pre-import native getter control and the separate shared-memory growing Worker.
         "tests/fixtures/stable-memory-{reader,grow-worker}.ts",
         // The spawn-latency gate's CLI; it bundles its page fixture by path.

@@ -20,7 +20,7 @@ import {
   type DirectoryHandle,
   type DirectoryStampUnit,
 } from "./directory.js";
-import { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
+import { SpawnFinalizerState, SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
 import { controlLoad, controlStore, controlCas } from "./control.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
 import type { ExecutableCwdContext } from "../vfs/types.js";
@@ -70,6 +70,7 @@ import {
   type SpawnRefusal,
 } from "./supervisor/worker-broker-helpers.js";
 import { NodeKinds } from "../core/node-kinds.js";
+import { ProcOperation } from "./owner/proc-operation.js";
 
 export { attemptEach, throwFailures };
 
@@ -426,9 +427,9 @@ export class WorkerProcessBroker {
     if (!binding || binding.kind !== "worker" || this.failedCleanup.has(pid)) return;
     const { transport, finalizer } = binding;
     const removed = !supervisor.get(pid);
-    if (finalizer && finalizer.state !== "live") {
+    if (finalizer && finalizer.state !== SpawnFinalizerState.LIVE) {
       // No-Worker finalizer already confirmed in ProcessRetirement.publish() (or abandoned/failed).
-      if (finalizer.state !== "done") return;
+      if (finalizer.state !== SpawnFinalizerState.DONE) return;
     } else {
       const ownerPending = this.confirmDirectory(transport, removed);
       if (ownerPending) {
@@ -534,12 +535,12 @@ export class WorkerProcessBroker {
     return pending;
   }
   handle(message: WorkerProcessMessage, senderPid?: number): Promise<void> {
-    if (message.operation === "exec") {
+    if (message.operation === ProcOperation.EXEC) {
       const pending = this.admission.then(() => this.exec(message, senderPid));
       this.admission = pending.catch((error) => this.report(error));
       return pending;
     }
-    if (message.operation === "fork-exec-resolve") {
+    if (message.operation === ProcOperation.FORK_EXEC_RESOLVE) {
       if (
         isSharedArrayBuffer(message.completion) &&
         message.completion.byteLength === EXEC_COMPLETION_BYTES
@@ -553,7 +554,7 @@ export class WorkerProcessBroker {
       wakeWorkerProcess(message.transport);
       return Promise.resolve();
     }
-    if (message.operation === "exec-access") {
+    if (message.operation === ProcOperation.EXEC_ACCESS) {
       const sender = this.get(senderPid ?? message.transport.pid);
       let authenticated = false;
       try {
@@ -580,7 +581,10 @@ export class WorkerProcessBroker {
     try {
       state = workerProcessState(message.transport);
     } catch {
-      if (message.operation !== "reap-job" && message.operation !== "reap-process")
+      if (
+        message.operation !== ProcOperation.REAP_JOB &&
+        message.operation !== ProcOperation.REAP_PROCESS
+      )
         return Promise.resolve();
       if (!this.directories.has(workerProcessDirectoryId(message.transport)))
         return Promise.resolve();
@@ -596,7 +600,7 @@ export class WorkerProcessBroker {
       if (this.disposed) return;
       const supervisor = await this.ready();
       this.pump();
-      if (message.operation === "reap-job") {
+      if (message.operation === ProcOperation.REAP_JOB) {
         const previous = this.acknowledgingJob;
         this.acknowledgingJob = message.job;
         try {
@@ -619,7 +623,7 @@ export class WorkerProcessBroker {
     });
   }
   rejectExec(
-    message: Extract<WorkerProcessMessage, { operation: "exec" }>,
+    message: Extract<WorkerProcessMessage, { operation: typeof ProcOperation.EXEC }>,
     error: unknown,
   ): Promise<void> {
     // The guest's descriptions hold no references; only staged successor holds are released.
@@ -629,7 +633,7 @@ export class WorkerProcessBroker {
     return pending;
   }
   private completeExec(
-    message: Extract<WorkerProcessMessage, { operation: "exec" }>,
+    message: Extract<WorkerProcessMessage, { operation: typeof ProcOperation.EXEC }>,
     result: number,
     error?: unknown,
   ): void {
@@ -644,7 +648,7 @@ export class WorkerProcessBroker {
     wakeWorkerProcess(message.transport);
   }
   private async discardExec(
-    message: Extract<WorkerProcessMessage, { operation: "exec" }>,
+    message: Extract<WorkerProcessMessage, { operation: typeof ProcOperation.EXEC }>,
     error: unknown,
     descriptors?: DescriptorTable,
   ): Promise<void> {
@@ -709,7 +713,7 @@ export class WorkerProcessBroker {
     if (errors.length) throw new AggregateError(errors, message);
   }
   private async exec(
-    message: Extract<WorkerProcessMessage, { operation: "exec" }>,
+    message: Extract<WorkerProcessMessage, { operation: typeof ProcOperation.EXEC }>,
     senderPid?: number,
   ): Promise<void> {
     const transport = message.transport;
@@ -1256,7 +1260,7 @@ export class WorkerProcessBroker {
       ready.reject(cleanupError);
     }
     this.supervisor!.failStart(state.pid, error);
-    if (finalizer.state === "abandoned") {
+    if (finalizer.state === SpawnFinalizerState.ABANDONED) {
       if (this.supervisor?.hasPendingRetirement(state.pid)) {
         for (const err of errors) finalizer.recordAbandonedError(err);
         return;
@@ -1362,7 +1366,7 @@ export class WorkerProcessBroker {
     cleanup: RejectedCleanup,
   ): Promise<void> | void {
     const confirm = (): void | Promise<void> => {
-      if (cleanup.finalizer.state === "disposal") {
+      if (cleanup.finalizer.state === SpawnFinalizerState.DISPOSAL) {
         confirmRejectedDirectory(transport);
         return;
       }
@@ -1378,7 +1382,7 @@ export class WorkerProcessBroker {
       this.rejectedCleanup.delete(pid);
       this.publishRetirement(job);
     };
-    if (cleanup.finalizer.state === "disposal") {
+    if (cleanup.finalizer.state === SpawnFinalizerState.DISPOSAL) {
       cleanup.finalizer.finishDisposal(confirm, afterTurn);
       return;
     }
@@ -1458,7 +1462,7 @@ export class WorkerProcessBroker {
       return;
     }
     const claimedDisposal = finalizer?.claimDisposal() ?? false;
-    if (finalizer && !claimedDisposal && finalizer.state !== "live") return;
+    if (finalizer && !claimedDisposal && finalizer.state !== SpawnFinalizerState.LIVE) return;
     const gate = {
       complete: !this.failedCleanup.has(pid),
       finalizer: claimedDisposal ? finalizer : undefined,

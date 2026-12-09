@@ -24,11 +24,15 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "./worker-client.js";
+import { ProcOperation } from "./owner/proc-operation.js";
 
 /** Maximum total in-flight VFS `exec-access` queries per process (including settling cancellations). */
 export const MAX_ACTIVE_EXEC_ACCESS = 8;
 
-export type ExecAccessMessage = Extract<WorkerProcessMessage, { operation: "exec-access" }>;
+export type ExecAccessMessage = Extract<
+  WorkerProcessMessage,
+  { operation: typeof ProcOperation.EXEC_ACCESS }
+>;
 
 interface ActiveExecAccessQuery {
   readonly cells: Int32Array;

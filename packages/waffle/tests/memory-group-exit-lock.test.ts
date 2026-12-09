@@ -1253,3 +1253,22 @@ test("the production RECHECK_MS backstop timer proves an exit without a grant", 
   await until(() => outcome.exited !== undefined, "the real backstop timer proves the exit");
   expect(outcome.exited).toBe(true);
 });
+
+// A root admission that fails after launch() never posts the request, so no agent can ever hold
+// its locks. Its rollback must not wait for an exit proof: on Node no thread would report one.
+test("a launched request that never left the page is reclaimed without an exit wait", () => {
+  const groups = new MemoryGroups({ stackBytes: 64 * 1024, maximumPages: 16 });
+  const stoppedLease = groups.admit(1, "d", "new");
+  stoppedLease.launch().request.port.close();
+  stoppedLease.stopped();
+  expect(groups.snapshot()).toMatchObject([{ ended: true, exiting: 1 }]);
+
+  const lease = groups.admit(2, "d", "new");
+  const { request } = lease.launch();
+  request.port.close();
+  const queries = locks.queries;
+  lease.unpublished();
+  expect(locks.queries).toBe(queries);
+  expect(groups.snapshot().filter((snapshot) => snapshot.id === lease.group.id)).toEqual([]);
+  expect(groups.unended()).toBe(0);
+});

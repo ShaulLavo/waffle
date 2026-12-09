@@ -362,7 +362,7 @@ export class WorkerImage {
       if (draining) await draining;
       ended = this.endWorker(worker);
     } finally {
-      group?.stopRequested();
+      group?.stopRequested(this.#stopped);
     }
     await ended;
     attachments?.terminated();
