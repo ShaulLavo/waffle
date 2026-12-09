@@ -29,6 +29,7 @@ import {
   type ThreadKey,
   type CallKey,
   type ThreadResult,
+  ThreadResultKind,
 } from "./protocol.js";
 import type {
   ThreadLaunchOptions,
@@ -288,7 +289,7 @@ export class RuntimeThreadOwner {
     await deadline(result.promise, `thread service ${kind}`);
   }
   private async dispatch(call: CallKey, request: ThreadRequest): Promise<ThreadResult> {
-    if (this.phase !== OwnerPhase.Open) return { kind: "error", errno: 11 };
+    if (this.phase !== OwnerPhase.Open) return { kind: ThreadResultKind.ERROR, errno: 11 };
     const continuation = this.backing.continuation({
       thread: { ...call.thread, generation: this.options.context.generation },
       sequence: call.sequence,
@@ -297,12 +298,13 @@ export class RuntimeThreadOwner {
       if (request.kind === ThreadOp.Spawn) {
         const tid = this.tid + 1;
         const guest = this.launch({ kind: "secondary", tid, startArg: request.startArg });
-        if (!guest) return { kind: "error", errno: 6 };
+        if (!guest) return { kind: ThreadResultKind.ERROR, errno: 6 };
         const ready = await deadline(guest.ready.promise, "thread ready");
-        if (ready !== "ready") return { kind: "error", errno: 11 };
-        if (this.phase !== OwnerPhase.Open || this.winner()) return { kind: "error", errno: 11 };
+        if (ready !== "ready") return { kind: ThreadResultKind.ERROR, errno: 11 };
+        if (this.phase !== OwnerPhase.Open || this.winner())
+          return { kind: ThreadResultKind.ERROR, errno: 11 };
         this.enter(guest);
-        return { kind: "ok", value: tid };
+        return { kind: ThreadResultKind.OK, value: tid };
       }
       const id = ++this.sequence;
       const result = Promise.withResolvers<ThreadResult>();

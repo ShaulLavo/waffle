@@ -17,6 +17,7 @@ import {
   mapGet,
   mapSet,
   mapSize,
+  objectFreeze,
 } from "../proc/intrinsics/core.js";
 import { WatchBatchKind } from "./watch-batch-kind.js";
 
@@ -39,21 +40,38 @@ export interface GuestWatchReadiness {
   pending(): boolean;
 }
 
+/** What one guest watch read returns: records, a buffer too short for the next record, one
+ * watch's own error, or a failure of the read itself. */
+export const GuestWatchReadKind = objectFreeze({
+  RECORDS: "records",
+  SHORT: "short",
+  WATCH_ERROR: "watch_error",
+  ERROR: "error",
+} as const);
+
 export type GuestWatchRead =
-  | { readonly kind: "records"; readonly records: readonly Uint8Array[]; readonly length: number }
-  | { readonly kind: "short"; readonly needed: number }
-  | { readonly kind: "error"; readonly errno: number };
+  | {
+      readonly kind: typeof GuestWatchReadKind.RECORDS;
+      readonly records: readonly Uint8Array[];
+      readonly length: number;
+    }
+  | { readonly kind: typeof GuestWatchReadKind.SHORT; readonly needed: number }
+  | { readonly kind: typeof GuestWatchReadKind.ERROR; readonly errno: number };
 
 export type GuestWatchNext =
   | {
-      readonly kind: "records";
+      readonly kind: typeof GuestWatchReadKind.RECORDS;
       readonly id: number;
       readonly records: readonly Uint8Array[];
       readonly length: number;
     }
-  | { readonly kind: "short"; readonly id: number; readonly needed: number }
-  | { readonly kind: "watch_error"; readonly id: number; readonly errno: number }
-  | { readonly kind: "error"; readonly errno: number };
+  | { readonly kind: typeof GuestWatchReadKind.SHORT; readonly id: number; readonly needed: number }
+  | {
+      readonly kind: typeof GuestWatchReadKind.WATCH_ERROR;
+      readonly id: number;
+      readonly errno: number;
+    }
+  | { readonly kind: typeof GuestWatchReadKind.ERROR; readonly errno: number };
 
 interface Watch {
   readonly id: number;
@@ -65,18 +83,23 @@ interface Watch {
   errno: number;
 }
 
-const END: GuestWatchRead = { kind: "records", records: [], length: 0 };
+const END: GuestWatchRead = { kind: GuestWatchReadKind.RECORDS, records: [], length: 0 };
 
-function failure(errno: number): { readonly kind: "error"; readonly errno: number } {
-  return { kind: "error", errno };
+function failure(errno: number): {
+  readonly kind: typeof GuestWatchReadKind.ERROR;
+  readonly errno: number;
+} {
+  return { kind: GuestWatchReadKind.ERROR, errno };
 }
 
 function watchError(id: number, errno: number): GuestWatchNext {
-  return { kind: "watch_error", id, errno };
+  return { kind: GuestWatchReadKind.WATCH_ERROR, id, errno };
 }
 
 function nextOf(id: number, result: GuestWatchRead): GuestWatchNext {
-  return result.kind === "error" ? watchError(id, result.errno) : { ...result, id };
+  return result.kind === GuestWatchReadKind.ERROR
+    ? watchError(id, result.errno)
+    : { ...result, id };
 }
 
 function rotate(map: Map<number, Watch>, watch: Watch): void {
@@ -269,7 +292,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
       if (result) return;
       try {
         const read = this.read(watch.id, capacity);
-        if (read.kind !== "error" || read.errno !== EAGAIN) {
+        if (read.kind !== GuestWatchReadKind.ERROR || read.errno !== EAGAIN) {
           result = nextOf(watch.id, read);
           reported = watch;
         }
@@ -410,13 +433,13 @@ export class GuestWatchTable implements GuestWatchReadiness {
       length += record.length;
       watch.head++;
     }
-    if (!length) return { kind: "short", needed: watch.queue[watch.head]!.length };
+    if (!length) return { kind: GuestWatchReadKind.SHORT, needed: watch.queue[watch.head]!.length };
     if (watch.head === watch.queue.length) {
       watch.queue = [];
       watch.head = 0;
       mapDelete(this.#buffered, watch.id);
     }
-    return { kind: "records", records, length };
+    return { kind: GuestWatchReadKind.RECORDS, records, length };
   }
 }
 

@@ -10,8 +10,9 @@ import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js";
 import { FilesystemWait } from "../proc/abi/poll.js";
 import { GraphicsMessage } from "../browser/display/protocol.js";
 import { NetRequestType } from "../browser/net/protocol.js";
-import { GuestCommand } from "../thread/protocol.js";
+import { GuestCommand, ThreadResultKind } from "../thread/protocol.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
+import { GuestWatchReadKind } from "../core/guest-watch.js";
 import { RingBindKind } from "../proc/pipe/ring.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
@@ -119,6 +120,8 @@ const TABLES: Readonly<Record<string, object>> = {
   NetRequestType,
   GraphicsMessage,
   GuestCommand,
+  ThreadResultKind,
+  GuestWatchReadKind,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {

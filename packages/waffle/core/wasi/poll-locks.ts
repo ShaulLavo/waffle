@@ -46,7 +46,7 @@ import {
   LOCK_UN,
   type LockWaitControl,
 } from "../filesystem.js";
-import { GuestWatchTable } from "../guest-watch.js";
+import { GuestWatchReadKind, GuestWatchTable } from "../guest-watch.js";
 import { markResourceOfdLocked, resourceOfdId } from "../open-file.js";
 import {
   RIGHT_FD_READ,
@@ -146,14 +146,14 @@ function writeWatch(
   if (outId >= 0) state.memory.view().setUint32(outId, 0, true);
   const result = id >= 0 ? state.watches?.read(id, len) : state.watches?.readNext(len);
   if (!result) return id >= 0 ? EBADF : 6;
-  if (result.kind === "error") return result.errno;
+  if (result.kind === GuestWatchReadKind.ERROR) return result.errno;
   const view = state.memory.view();
   if (outId >= 0) view.setUint32(outId, "id" in result ? result.id : 0, true);
-  if (result.kind === "watch_error") {
+  if (result.kind === GuestWatchReadKind.WATCH_ERROR) {
     view.setUint32(out, 0, true);
     return result.errno;
   }
-  if (result.kind === "short") {
+  if (result.kind === GuestWatchReadKind.SHORT) {
     view.setUint32(out, result.needed, true);
     return ENOBUFS;
   }
