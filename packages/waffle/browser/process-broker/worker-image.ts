@@ -109,7 +109,8 @@ class WorkerExitObserver {
     );
   }
 
-  expectExit(posted: boolean, grouped: boolean): void {
+  /** `stopped` is what the Worker's `terminate()` returned; see `LifetimeAnchors.expectExit`. */
+  expectExit(posted: boolean, grouped: boolean, stopped?: unknown): void {
     if (this.outcome !== undefined) return;
     if (!posted) {
       this.releaseWatch();
@@ -127,7 +128,7 @@ class WorkerExitObserver {
     }
     const watch = this.watch;
     if (watch?.ready) {
-      watch.lifetime.expectExit();
+      watch.lifetime.expectExit(stopped);
       return;
     }
     this.releaseWatch();
@@ -191,6 +192,8 @@ export class WorkerImage {
   readonly #reservationOwner: number;
   /** The one native terminate() of this Worker, started early or by the stop path. */
   #ended?: Promise<void>;
+  /** What that terminate() returned: a host such as Node reports the thread's end with it. */
+  #stopped?: unknown;
   #endGuest?: () => void;
 
   constructor(
@@ -366,7 +369,7 @@ export class WorkerImage {
     worker.onmessage = null;
     worker.onerror = null;
     this.#worker = undefined;
-    this.#exit.expectExit(this.#posted, this.#grouped);
+    this.#exit.expectExit(this.#posted, this.#grouped, this.#stopped);
     this.clearLiveState();
   }
 
@@ -387,12 +390,17 @@ export class WorkerImage {
     this.#outcome = undefined;
     this.#pipes = undefined;
     this.#ended = undefined;
+    this.#stopped = undefined;
     this.#endGuest = undefined;
   }
 
   /** Calls the Worker's terminate() once; every caller awaits that one result. */
   private endWorker(worker: Worker): Promise<void> {
-    return (this.#ended ??= new Promise<void>((resolve) => resolve(worker.terminate())));
+    return (this.#ended ??= new Promise<void>((resolve) => {
+      const stopped = worker.terminate();
+      this.#stopped = stopped;
+      resolve(stopped);
+    }));
   }
 
   private endGuest(): void {
