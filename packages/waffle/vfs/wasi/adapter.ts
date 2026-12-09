@@ -17,7 +17,6 @@ import {
   type CreateIntent,
   type RetainIntent,
   type SocketBinding,
-  type WasiGrantRequest,
   type WatchFileSystem,
 } from "../../core/filesystem.js";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
@@ -49,6 +48,7 @@ import {
   createVfsLockAdapter,
   createVfsWatchAdapter,
   encodeIntentOpenFlags,
+  encodeRelativeOpenFlags,
   joinRel,
   mapErrno,
   preopenPath,
@@ -57,6 +57,8 @@ import {
   splitParentAndLeaf,
   takeDirents,
   type DirCursor,
+  type OpenedFd,
+  type RelativeOpenOptions,
 } from "./adapter-helpers.js";
 import { resolveCooperativePath } from "./cooperative.js";
 import {
@@ -133,11 +135,6 @@ export interface VfsWasiFileSystemOptions {
  */
 const PREVIEW1_FILE_MODE = 0o600;
 
-/** A kernel fd an `OPENAT` produced, with the slot description its reply carried, if any. */
-interface OpenedFd {
-  readonly fd: number;
-  readonly description?: SlotDescription;
-}
 const PREVIEW1_DIRECTORY_MODE = 0o700;
 
 export class VfsWasiFileSystem implements FileSystem {
@@ -1447,33 +1444,10 @@ export class VfsWasiFileSystem implements FileSystem {
     }
   }
 
-  private openRelativeFd(
-    dirFd: number,
-    relPath: string,
-    options: {
-      readonly access: "read" | "write" | "readwrite" | "search";
-      readonly directory?: boolean;
-      readonly noFollow?: boolean;
-      readonly rooted?: boolean;
-      readonly append?: boolean;
-      readonly sync?: boolean;
-      readonly nonblock?: boolean;
-      readonly grant?: WasiGrantRequest | undefined;
-    },
-  ): OpenedFd {
-    let flags = 0;
-    if (options.access === "search") flags |= OpenFlagBit.SEARCH;
-    if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
-    if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
-    if (options.directory) flags |= OpenFlagBit.DIRECTORY;
-    if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
-    if (options.rooted) flags |= OpenFlagBit.ROOTED;
-    if (options.append) flags |= OpenFlagBit.APPEND;
-    if (options.sync) flags |= OpenFlagBit.SYNC;
-    if (options.nonblock) flags |= OpenFlagBit.NONBLOCK;
+  private openRelativeFd(dirFd: number, relPath: string, options: RelativeOpenOptions): OpenedFd {
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
-      flags | grantOpenFlag(options.grant),
+      encodeRelativeOpenFlags(options),
       BigInt(dirFd),
       BigInt(0o600),
       0n,

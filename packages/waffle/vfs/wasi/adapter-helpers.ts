@@ -19,6 +19,7 @@ import {
   type WatchBatch,
   type WatchDrainResult,
   type WatchFileSystem,
+  type WasiGrantRequest,
 } from "../../core/filesystem.js";
 import { atomicsLoad, atomicsStore } from "../../proc/intrinsics/core.js";
 import { isCanonicalPath } from "../../core/path-bytes.js";
@@ -27,7 +28,12 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import { FD_FLAG_CLOEXEC, type SlotDescription } from "../kernel/ofd.js";
 import type { SharedSlotSnapshot } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import { describeSlot, dupSlot, narrowSlotGrant } from "../transport/slot-description.js";
+import {
+  describeSlot,
+  dupSlot,
+  grantOpenFlag,
+  narrowSlotGrant,
+} from "../transport/slot-description.js";
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js";
 import {
   FcntlFdCmd,
@@ -237,6 +243,35 @@ export function encodeIntentOpenFlags(
   if (intent?.sync) flags |= OpenFlagBit.SYNC;
   if (intent?.nonblock) flags |= OpenFlagBit.NONBLOCK;
   return flags;
+}
+
+/** An `OPENAT` relative to a directory descriptor, as the adapter's lazy opens issue it. */
+export interface RelativeOpenOptions {
+  readonly access: "read" | "write" | "readwrite" | "search";
+  readonly directory?: boolean;
+  readonly noFollow?: boolean;
+  readonly rooted?: boolean;
+  readonly append?: boolean;
+  readonly sync?: boolean;
+  readonly nonblock?: boolean;
+  readonly grant?: WasiGrantRequest | undefined;
+}
+
+/** A kernel fd an `OPENAT` produced, with the slot description its reply carried, if any. */
+export interface OpenedFd {
+  readonly fd: number;
+  readonly description?: SlotDescription;
+}
+
+export function encodeRelativeOpenFlags(options: RelativeOpenOptions): number {
+  let flags =
+    options.access === "search"
+      ? OpenFlagBit.SEARCH
+      : encodeIntentOpenFlags(options.access, options);
+  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
+  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
+  if (options.rooted) flags |= OpenFlagBit.ROOTED;
+  return flags | grantOpenFlag(options.grant);
 }
 
 export function createVfsLockAdapter(
