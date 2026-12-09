@@ -2,7 +2,9 @@ import { createRuntime } from "../../runtime.js";
 import {
   SPAWN_LATENCY_CHAIN,
   SPAWN_LATENCY_CHILD,
+  SPAWN_LATENCY_ENTRY_LOG,
   SPAWN_LATENCY_PARENT,
+  spawnLatencySlot,
   type SpawnLatencyGuests,
 } from "./spawn-latency-guests.js";
 
@@ -13,6 +15,12 @@ export interface SpawnLatencyReport {
   readonly spawnP90Us: number;
   /** Median of spawn to reaped child exit, in microseconds. */
   readonly exitMedianUs: number;
+  /**
+   * With `entry`: medians from the parent's wall clock just before `runtime_proc.spawn` to the
+   * first and the last child entering `_start` in that iteration (wall clocks across realms).
+   */
+  readonly entryFirstMedianUs?: number;
+  readonly entryLastMedianUs?: number;
   /** Memory in use with the runtime still live, when the engine reports it. */
   readonly memoryBytes?: number;
 }
@@ -29,23 +37,55 @@ export interface SpawnLatencyOptions extends SpawnLatencyGuests {
   readonly rawChild?: boolean;
   /** Sample memory once the run finished, before disposal. */
   readonly memory?: () => Promise<number | undefined>;
+  /** The guests were compiled with `entry`: report spawn-to-entry as well. */
+  readonly entry?: boolean;
 }
 
 function percentile(sorted: readonly number[], fraction: number): number {
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))]!;
 }
 
-function spans(bytes: Uint8Array, spawns: number) {
+function spans(bytes: Uint8Array, spawns: number, entry: boolean) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const slot = spawnLatencySlot(entry);
   const spawn: number[] = [];
   const exited: number[] = [];
+  const started: bigint[] = [];
   for (let index = 0; index < spawns; index++) {
-    spawn.push(Number(view.getBigUint64(index * 16, true)) / 1000);
-    exited.push(Number(view.getBigUint64(index * 16 + 8, true)) / 1000);
+    spawn.push(Number(view.getBigUint64(index * slot, true)) / 1000);
+    exited.push(Number(view.getBigUint64(index * slot + 8, true)) / 1000);
+    if (entry) started.push(view.getBigUint64(index * slot + 16, true));
   }
   spawn.sort((a, b) => a - b);
   exited.sort((a, b) => a - b);
-  return { spawn, exited };
+  return { spawn, exited, started };
+}
+
+/**
+ * Pair each iteration's wall start with the child entries logged before the next iteration
+ * started: the first and the last of them (a pipeline starts two children).
+ */
+function entrySpans(started: readonly bigint[], log: Uint8Array) {
+  const view = new DataView(log.buffer, log.byteOffset, log.byteLength);
+  const entries = Array.from({ length: log.byteLength / 8 }, (_, index) =>
+    view.getBigUint64(index * 8, true),
+  ).sort((a, b) => (a < b ? -1 : Number(a > b)));
+  const first: number[] = [];
+  const last: number[] = [];
+  let at = 0;
+  for (let index = 0; index < started.length; index++) {
+    const start = started[index]!;
+    const end = started[index + 1];
+    while (at < entries.length && entries[at]! < start) at++;
+    const from = at;
+    while (at < entries.length && (end === undefined || entries[at]! < end)) at++;
+    if (at === from) continue;
+    first.push(Number(entries[from]! - start) / 1000);
+    last.push(Number(entries[at - 1]! - start) / 1000);
+  }
+  first.sort((a, b) => a - b);
+  last.sort((a, b) => a - b);
+  return { first, last };
 }
 
 /** Runs the parent guest once through the real runtime, broker and Workers. */
@@ -90,20 +130,31 @@ export async function measureSpawnLatency(
         throw new Error(`spawn-latency raw-file warmup ended with ${JSON.stringify(warm.exit)}`);
       }
     }
+    const entry = options.entry === true;
+    const bytes = options.spawns * spawnLatencySlot(entry);
     const { exit, stdout } = await runtime.run(SPAWN_LATENCY_PARENT, [], {
-      stdout: { limitBytes: options.spawns * 16 },
+      stdout: { limitBytes: bytes },
     });
     if (exit?.kind !== "exited" || exit.code !== 0)
       throw new Error(`spawn-latency parent ended with ${JSON.stringify(exit)}`);
-    if (stdout.bytes.byteLength !== options.spawns * 16)
+    if (stdout.bytes.byteLength !== bytes)
       throw new Error(`spawn-latency wrote ${stdout.bytes.byteLength} bytes`);
-    const { spawn, exited } = spans(stdout.bytes, options.spawns);
+    const { spawn, exited, started } = spans(stdout.bytes, options.spawns, entry);
     const memoryBytes = await options.memory?.();
+    const entered = entry
+      ? entrySpans(started, await runtime.filesystem.readFile(SPAWN_LATENCY_ENTRY_LOG))
+      : undefined;
     return {
       spawns: options.spawns,
       spawnMedianUs: Math.round(percentile(spawn, 0.5)),
       spawnP90Us: Math.round(percentile(spawn, 0.9)),
       exitMedianUs: Math.round(percentile(exited, 0.5)),
+      ...(entered
+        ? {
+            entryFirstMedianUs: Math.round(percentile(entered.first, 0.5)),
+            entryLastMedianUs: Math.round(percentile(entered.last, 0.5)),
+          }
+        : {}),
       ...(memoryBytes === undefined ? {} : { memoryBytes }),
     };
   } finally {
