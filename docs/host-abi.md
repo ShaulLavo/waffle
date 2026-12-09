@@ -1136,10 +1136,11 @@ stop cancel every active timer handle.
   (`interval_sec: i64`, `interval_usec: i64`, `value_sec: i64`, `value_usec: i64`). `ITIMER_VIRTUAL`
   (`1`) and `ITIMER_PROF` (`2`) return `-ENOTSUP`; other values return `-EINVAL`. `ITIMER_REAL`
   expiry delivers ordinary `SIGALRM`. Once the deadline passes, an armed timer reads 1 µs until
-  ProcessOwner processes the expiration, as on Linux. Processing makes a blocked or handled
-  `SIGALRM` pending before the timer reads 0; an ignored `SIGALRM` is discarded, so the timer then
-  reads 0 with nothing pending. In Phase 1 fork child mode, `itimer_get` and disarming
-  `itimer_set` report zero without touching parent timers; arming returns `-ENOSYS`.
+  ProcessOwner processes the expiration, as on Linux. After that, a one-shot timer reads 0 and a
+  periodic one reads the time to its next deadline. Expiry follows ordinary signal rules: a blocked
+  `SIGALRM` stays pending even when ignored, and an unblocked ignored one is discarded. In Phase 1
+  fork child mode, `itimer_get` and disarming `itimer_set` report zero without touching parent
+  timers; arming returns `-ENOSYS`.
 - `runtime_proc.timer_create(clockid: i32, notify: i32, signo: i32, sival_lo: u32, sival_hi: u32, out_id_ptr: u32) -> i32`:
   creates a per-process POSIX timer (up to 64 active per logical process; `-EAGAIN` when full) on
   `CLOCK_REALTIME` (`0`) or `CLOCK_MONOTONIC` (`1`), writing a positive `i32` timer ID to
