@@ -46,7 +46,17 @@ function failingContext(context: Error, browser: Error, closed: string[]): Brows
 // Keep the lifecycle's directories short and inside the removed scratch.
 const scratch = await mkdtemp(join(tmpdir(), "wie-"));
 const launchPersistentContext = firefox.launchPersistentContext.bind(firefox);
-let driver: PlaywrightDriver | undefined;
+// The published constructor seeds nothing, so the observations go through the installed
+// implementation module that PlaywrightDriver extends, beside its public entry.
+const implementation: typeof import("../../testing/page-runner/local-browser-driver.js") =
+  await import(
+    new URL(
+      "local-browser-driver.ts",
+      import.meta.resolve("@waffle-os/runtime/testing/page-runner/playwright"),
+    ).href
+  );
+assert(PlaywrightDriver.prototype instanceof implementation.LocalBrowserDriver);
+let driver: InstanceType<typeof implementation.LocalBrowserDriver> | undefined;
 try {
   const closed: string[] = [];
   const leaf = Object.assign(new Error("transport leaf"), { code: "TRANSPORT_CLOSED" });
@@ -82,7 +92,9 @@ try {
     { cause: new Error("browser cause") },
   );
   firefox.launchPersistentContext = async () => failingContext(context, browser, closed);
-  driver = new PlaywrightDriver("firefox", join(scratch, "host"), undefined, { observations });
+  driver = new implementation.LocalBrowserDriver("firefox", join(scratch, "host"), undefined, {
+    observations,
+  });
   await driver.start(new AbortController().signal);
   const stopping = driver.stop();
   assert.equal(driver.stop(), stopping);

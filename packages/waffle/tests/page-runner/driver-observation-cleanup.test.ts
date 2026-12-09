@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { BrowserRunnerLifecycle } from "../../testing/browser-runner-lifecycle.js";
 import { BrowserObservation, requestEvent } from "../../testing/page-runner/browser-observation.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
-import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
+import { LocalBrowserDriver } from "../../testing/page-runner/local-browser-driver.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import { startedSafari } from "./started-safari.js";
 
@@ -29,7 +29,7 @@ async function failedObservation(reason: unknown): Promise<BrowserObservation> {
 for (const reason of [undefined, null, false, 0, ""]) {
   test(`local cleanup retains falsy callback rejection ${String(reason)} and contains the browser`, async () => {
     const ledger = await failedObservation(reason);
-    const driver = new PlaywrightDriver("chromium", "/unused/no-browser", undefined, {
+    const driver = new LocalBrowserDriver("chromium", "/unused/no-browser", undefined, {
       observations: new Map([["owned", ledger]]),
     });
     const close = spyOn(BrowserRunnerLifecycle.prototype, "close").mockResolvedValue();
@@ -98,7 +98,7 @@ test("a synchronous observation stop failure still stops every later Playwright 
   const stopped: string[] = [];
   const close = spyOn(BrowserRunnerLifecycle.prototype, "close").mockResolvedValue();
   try {
-    const driver = new PlaywrightDriver("chromium", "/unused/no-browser", undefined, {
+    const driver = new LocalBrowserDriver("chromium", "/unused/no-browser", undefined, {
       observations: syncFailingObservations(stopped),
     });
     const result = await driver.stop();
@@ -184,4 +184,38 @@ test("Safari start refuses a launcher endpoint that is not explicit loopback HTT
   await expect(driver.start(AbortSignal.timeout(5000))).rejects.toThrow(
     "Control endpoint must be an explicit loopback HTTP port",
   );
+});
+
+test("an observation failure that cannot be serialized still leaves Safari cleanup complete", async () => {
+  const commands: string[] = [];
+  // Serializing copies enumerable fields, so this reason's getter throws there; its text reads.
+  const hostile = {
+    toString: () => "hostile observation failure",
+    get detail(): never {
+      throw new Error("detail read");
+    },
+  };
+  const observations = new Map([
+    ["first", { stop: () => Promise.reject(hostile) }],
+    ["second", { stop: () => Promise.reject(new Error("second observation failure")) }],
+  ]);
+  const driver = await startedSafari(
+    { endpoint: "http://127.0.0.1:1", id: "cpu-owned-session" },
+    "10128D70-92A7-4626-9CE5-1537CF27BE84",
+    "/unused/no-native",
+    undefined,
+    {
+      observations,
+      async fetch(input, init) {
+        commands.push(`${init?.method} ${new URL(String(input)).pathname}`);
+        return Response.json({ value: null });
+      },
+    },
+  );
+  const result = await driver.stop();
+  expect(commands).toEqual(["DELETE /session/cpu-owned-session"]);
+  expect(result.session.status).toBe("unconfirmed");
+  expect(result.session.detail).toContain("hostile observation failure");
+  expect(result.session.detail).toContain("second observation failure");
+  expect(result.launcher.status).toBe("not-created");
 });

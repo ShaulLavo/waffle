@@ -318,11 +318,26 @@ function loopbackEndpoint(endpoint: string): URL {
     throw new Error("Control endpoint must be an explicit loopback HTTP port");
   return url;
 }
-/** One failure reads as before; several keep every reason, in observation order. */
+/** A reason's text, or a marker when reading it throws. Never throws. */
+function reasonText(reason: unknown): string {
+  try {
+    return String(reason);
+  } catch {
+    return "[unreadable observation failure]";
+  }
+}
+/**
+ * One failure reads as before; several keep every reason, in observation order. Never throws, so
+ * describing a failure cannot skip the session delete or the launcher join that follow.
+ */
 function observationFailureDetail(failures: readonly unknown[]): string {
-  if (failures.length === 1) return String(failures[0]);
-  const error = new SerializableAggregateError(failures, "Inspector observation cleanup failed");
-  return JSON.stringify(serializeError(error));
+  if (failures.length === 1) return reasonText(failures[0]);
+  try {
+    const error = new SerializableAggregateError(failures, "Inspector observation cleanup failed");
+    return JSON.stringify(serializeError(error));
+  } catch {
+    return failures.map(reasonText).join(" | ");
+  }
 }
 export class SafariDriver implements Driver {
   readonly startupTimeoutMs = launcherStartupTimeoutMs + sessionCreationTimeoutMs + 5000;
@@ -784,12 +799,12 @@ export class SafariDriver implements Driver {
         status: "unconfirmed",
         detail: "Session creation may have completed without an answer",
       };
+    const launcher = await this.stopLauncher();
     if (observerFailures.length)
       session = {
         status: "unconfirmed",
         detail: `Inspector observation cleanup unconfirmed: ${observationFailureDetail(observerFailures)}; ${session.detail}`,
       };
-    const launcher = await this.stopLauncher();
     const serviceDisposition =
       this.association?.kind === "launchd-service"
         ? `Launchd HTTPService ${this.association.pid} associated for requests only; system-managed service not signalled or claimed cleaned`

@@ -6,6 +6,7 @@ import { swiftShaderArgs } from "../gpu-browser-qualification.js";
 import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test";
 import { BrowserRunnerLifecycle, engines } from "../../testing/browser-runner-lifecycle.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
+import { LocalBrowserDriver } from "../../testing/page-runner/local-browser-driver.js";
 import { fakePlaywrightPage } from "./fake-playwright-page.js";
 import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
 
@@ -317,7 +318,7 @@ for (const outcome of ["fulfill", "reject"] as const) {
   test(`raw evaluation survives its bounded timeout and context close until late ${outcome}`, async () => {
     const raw = Promise.withResolvers<unknown>();
     let evaluations = 0;
-    const driver = new PlaywrightDriver("chromium", "/unused/key-control", undefined, {
+    const driver = new LocalBrowserDriver("chromium", "/unused/key-control", undefined, {
       page: fakePlaywrightPage({
         evaluate() {
           evaluations++;
@@ -354,7 +355,7 @@ for (const outcome of ["fulfill", "reject"] as const) {
 }
 
 test("observer failure does not skip the existing browser owner's containment", async () => {
-  const driver = new PlaywrightDriver("chromium", "/unused/observer-control", undefined, {
+  const driver = new LocalBrowserDriver("chromium", "/unused/observer-control", undefined, {
     observations: new Map([["owned", { stop: () => Promise.reject(new Error("observer lost")) }]]),
   });
   const closed = spyOn(BrowserRunnerLifecycle.prototype, "close").mockResolvedValue();
@@ -460,7 +461,7 @@ test.each(["confirmed", "failed"])(
         },
       ],
     ]);
-    const driver = new PlaywrightDriver("firefox", root, undefined, { observations });
+    const driver = new LocalBrowserDriver("firefox", root, undefined, { observations });
     try {
       const stopping = driver.stop();
       expect(driver.stop()).toBe(stopping);
@@ -498,7 +499,7 @@ test.each(["confirmed", "failed"])(
 for (const late of [false, true]) {
   test(`a short owner deadline ${late ? "still times out after" : "does not race"} the probe bound`, async () => {
     const raw = Promise.withResolvers<unknown>();
-    const driver = new PlaywrightDriver("chromium", "/unused/owner-deadline", undefined, {
+    const driver = new LocalBrowserDriver("chromium", "/unused/owner-deadline", undefined, {
       page: fakePlaywrightPage({ evaluate: () => raw.promise }),
     });
     try {
@@ -538,7 +539,7 @@ function localPage(answers: unknown[]) {
 
 test("script answers cross Playwright as one JSON string with WebDriver value semantics", async () => {
   const answers: unknown[] = [];
-  const driver = new PlaywrightDriver("chromium", "/unused/script-transport", undefined, {
+  const driver = new LocalBrowserDriver("chromium", "/unused/script-transport", undefined, {
     page: localPage(answers),
   });
   const signal = new AbortController().signal;
@@ -561,7 +562,7 @@ test.each([
   ["oversized", "return 'x'.repeat(4 * 1024 * 1024);", /exceeds 4 MiB/],
   ["cyclic", "const value = {}; value.self = value; return value;", /cyclic|circular/i],
 ])("a %s script answer fails and marks the driver uncertain", async (_, source, message) => {
-  const driver = new PlaywrightDriver("chromium", "/unused/script-transport", undefined, {
+  const driver = new LocalBrowserDriver("chromium", "/unused/script-transport", undefined, {
     page: localPage([]),
   });
   await expect(driver.script(source, new AbortController().signal)).rejects.toThrow(message);
@@ -570,7 +571,7 @@ test.each([
 
 test("a supplied page is the started root window: stop without start closes exactly that page", async () => {
   let closes = 0;
-  const driver = new PlaywrightDriver("chromium", "/unused/supplied", undefined, {
+  const driver = new LocalBrowserDriver("chromium", "/unused/supplied", undefined, {
     page: fakePlaywrightPage({
       isClosed: () => closes > 0,
       close: async () => {
@@ -586,7 +587,7 @@ test("a supplied page is the started root window: stop without start closes exac
 });
 
 test("a supplied page that fails to close leaves cleanup unconfirmed", async () => {
-  const driver = new PlaywrightDriver("chromium", "/unused/supplied", undefined, {
+  const driver = new LocalBrowserDriver("chromium", "/unused/supplied", undefined, {
     page: fakePlaywrightPage({
       close: () => Promise.reject(new Error("supplied page close lost")),
     }),
@@ -599,7 +600,7 @@ test("a supplied page that fails to close leaves cleanup unconfirmed", async () 
 test("start refuses after a supplied page and launches nothing", async () => {
   const init = spyOn(BrowserRunnerLifecycle.prototype, "init");
   let closes = 0;
-  const driver = new PlaywrightDriver("chromium", "/unused/supplied", undefined, {
+  const driver = new LocalBrowserDriver("chromium", "/unused/supplied", undefined, {
     page: fakePlaywrightPage({
       close: async () => {
         closes++;
@@ -608,7 +609,7 @@ test("start refuses after a supplied page and launches nothing", async () => {
   });
   try {
     await expect(driver.start(new AbortController().signal)).rejects.toThrow(
-      "PlaywrightDriver already owns a supplied page",
+      "The driver already owns a supplied page",
     );
     expect(init).not.toHaveBeenCalled();
     expect((await driver.stop()).session.status).toBe("confirmed");
@@ -617,3 +618,23 @@ test("start refuses after a supplied page and launches nothing", async () => {
     init.mockRestore();
   }
 });
+
+test("a supplied page that fails to close after a script probe timeout reports cleanup without draining its evaluation", async () => {
+  const raw = Promise.withResolvers<unknown>();
+  const driver = new LocalBrowserDriver("chromium", "/unused/supplied", undefined, {
+    page: fakePlaywrightPage({
+      evaluate: () => raw.promise,
+      close: () => Promise.reject(new Error("supplied page close lost")),
+    }),
+  });
+  try {
+    await expect(driver.script("return true;", new AbortController().signal)).rejects.toMatchObject(
+      { name: "WebDriverError", code: "script timeout" },
+    );
+    const cleanup = await driver.stop();
+    expect(cleanup.session.status).toBe("unconfirmed");
+    expect(cleanup.session.detail).toContain("supplied page close lost");
+  } finally {
+    raw.resolve(null);
+  }
+}, 10_000);

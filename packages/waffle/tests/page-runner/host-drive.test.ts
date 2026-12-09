@@ -1,7 +1,7 @@
 import { BrowserObservation, requestEvent } from "../../testing/page-runner/browser-observation.js";
 import { loadBootstrap } from "./bootstrap-control.js";
 import type { DriverObservationBinding } from "../../testing/page-runner/driver.js";
-import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
+import { LocalBrowserDriver } from "../../testing/page-runner/local-browser-driver.js";
 import { fakePlaywrightPage } from "./fake-playwright-page.js";
 import { BrowserRunnerLifecycle } from "../../testing/browser-runner-lifecycle.js";
 import { expect, test, spyOn } from "bun:test";
@@ -2010,10 +2010,10 @@ test("hosted probeDocument keeps the short driver probe bound and classifies pen
   collector.receive({ run: "r", doc: "doc", seq: 1, kind: "case-ready", caseId: "host" });
   const barePage = pendingPlaywrightPage(state.expectedURL, barePending.promise);
   const hostedPage = pendingPlaywrightPage(state.expectedURL, hostedPending.promise);
-  const bare = new PlaywrightDriver("chromium", "/unused/probe-bare", undefined, {
+  const bare = new LocalBrowserDriver("chromium", "/unused/probe-bare", undefined, {
     page: barePage,
   });
-  const wrapped = new PlaywrightDriver("chromium", "/unused/probe-hosted", undefined, {
+  const wrapped = new LocalBrowserDriver("chromium", "/unused/probe-hosted", undefined, {
     page: hostedPage,
   });
   const consumers = new HostConsumers();
@@ -2349,7 +2349,7 @@ for (const end of ["fulfill", "reject"] as const) {
       fixture(async (root) => {
         const raw = Promise.withResolvers<unknown>();
         let evaluations = 0;
-        const local = new PlaywrightDriver("chromium", "/unused/raw-preflight", undefined, {
+        const local = new LocalBrowserDriver("chromium", "/unused/raw-preflight", undefined, {
           page: fakePlaywrightPage({
             evaluate() {
               evaluations++;
