@@ -63,7 +63,7 @@ function createFixtureClosure(root: string, files: string[], extraPackage = fals
   for (const rel of requiredWasmTools) {
     const dest = join(repo, rel);
     mkdirSync(dirname(dest), { recursive: true });
-    cpSync(join(repository, rel), dest);
+    cpSync(join(repository, rel), dest, { dereference: true });
   }
   git(repo, ["init", "-q"]);
   git(repo, ["add", "-A"]);

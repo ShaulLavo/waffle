@@ -726,18 +726,16 @@ function decodeBrTable(reader: BinaryReader): DecodedInstr {
 }
 
 /** Single-operand numeric opcodes: eqz tests, clz/ctz/popcnt, float unary ops and conversions. */
-const UNARY_NUMERIC_RANGES: readonly (readonly [number, number])[] = [
-  [WasmOp.I32Eqz, WasmOp.I32Eqz],
-  [0x50, 0x50],
-  [0x67, 0x69],
-  [0x79, 0x7b],
-  [0x8b, 0x91],
-  [0x99, 0x9f],
-  [0xa7, WasmOp.NumericLast],
-];
-
 function isUnaryNumericOpcode(opcode: number): boolean {
-  return UNARY_NUMERIC_RANGES.some(([start, end]) => opcode >= start && opcode <= end);
+  return (
+    opcode === WasmOp.I32Eqz ||
+    opcode === WasmOp.I64Eqz ||
+    (opcode >= WasmOp.I32Clz && opcode <= WasmOp.I32Popcnt) ||
+    (opcode >= WasmOp.I64Clz && opcode <= WasmOp.I64Popcnt) ||
+    (opcode >= WasmOp.F32Abs && opcode <= WasmOp.F32Sqrt) ||
+    (opcode >= WasmOp.F64Abs && opcode <= WasmOp.F64Sqrt) ||
+    (opcode >= WasmOp.I32WrapI64 && opcode <= WasmOp.NumericLast)
+  );
 }
 
 function decodeControlOpcode(

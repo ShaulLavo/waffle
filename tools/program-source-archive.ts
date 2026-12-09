@@ -80,6 +80,7 @@ export const REQUIRED_WASM_BUILD_TOOLS = [
   "tools/program-build-tools.ts",
   "tools/program-fork-verifier.ts",
   "tools/program-fork-wasm.ts",
+  "tools/wasm-format.ts",
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
@@ -279,6 +280,16 @@ function gitShowBytes(root: string, spec: string): Buffer {
   });
 }
 
+const GIT_SYMLINK_MODE = "120000";
+
+/** Bytes of a tracked file; a tracked link resolves to its target, so archives hold regular files. */
+function trackedFileBytes(root: string, commit: string, path: string): Buffer {
+  const bytes = gitShowBytes(root, `${commit}:${path}`);
+  const mode = gitText(root, ["ls-tree", commit, "--", path]).split(" ", 1)[0];
+  if (mode !== GIT_SYMLINK_MODE) return bytes;
+  return trackedFileBytes(root, commit, posix.join(posix.dirname(path), bytes.toString("utf8")));
+}
+
 function gitShowBytesIfExists(root: string, commit: string, path: string): Buffer | undefined {
   const listed = gitText(root, ["ls-tree", commit, "--", path]);
   if (!listed) return undefined;
@@ -399,6 +410,7 @@ export function sharedBuildPaths(hasCargo: boolean): string[] {
     "tools/program-build-tools.ts",
     "tools/program-fork-verifier.ts",
     "tools/program-fork-wasm.ts",
+    "tools/wasm-format.ts",
     "tools/program-optimize.ts",
     "tools/program-derivation.ts",
     "tools/program-symbols.ts",
@@ -1555,7 +1567,7 @@ export function buildCorrespondingSourceArchive(
 
   for (const path of Array.from(allTracked.keys()).sort(lexCompare)) {
     const mode = allTracked.get(path)!;
-    const bytes = gitShowBytes(options.repoRoot, `${options.sourceCommit}:${path}`);
+    const bytes = trackedFileBytes(options.repoRoot, options.sourceCommit, path);
     fileBytes.set(path, bytes);
     const digest = sha256(bytes);
     const record: FileDigestRecord = { path, bytes: bytes.length, sha256: digest };
@@ -2737,7 +2749,7 @@ function assertGitTreeCompleteness(
       recorded,
       `${packageName}: corresponding source omits tracked file ${tracked.path} at ${receipt.sourceCommit}`,
     );
-    const expectedBytes = gitShowBytes(repoRoot, `${receipt.sourceCommit}:${tracked.path}`);
+    const expectedBytes = trackedFileBytes(repoRoot, receipt.sourceCommit, tracked.path);
     assert.equal(
       recorded.bytes,
       expectedBytes.length,

@@ -207,7 +207,7 @@ function createFixture(
   for (const rel of requiredWasmTools) {
     const dest = resolve(root, rel);
     mkdirSync(dirname(dest), { recursive: true });
-    cpSync(resolve(repository, rel), dest);
+    cpSync(resolve(repository, rel), dest, { dereference: true });
   }
   const acceptanceRoot = mkdtempSync(resolve(scratch, "acceptance-"));
   mkdirSync(resolve(acceptanceRoot, "tools"));

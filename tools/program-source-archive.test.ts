@@ -1737,6 +1737,77 @@ describe("content-addressed corresponding source archive", () => {
     expect(parsed.symlinks.get(longUtf8Symlink)).toBe(longUtf8Target);
   });
 
+  test("a tracked link among the build tools is archived as the bytes of its target and the tools load from the extracted archive", async () => {
+    const repo = resolve(scratch, "linked-tool-repo");
+    mkdirSync(resolve(repo, "packages/sample"), { recursive: true });
+    mkdirSync(resolve(repo, "packages/waffle/memory"), { recursive: true });
+    mkdirSync(resolve(repo, "tools"), { recursive: true });
+    const manifest = { name: "@waffle-os/sample", version: "0.0.0", license: "MIT" };
+    writeFileSync(
+      resolve(repo, "packages/sample/package.json"),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+    );
+    writeFileSync(resolve(repo, "packages/sample/LICENSE"), "MIT\n");
+    const canonical = "export const SharedValue = 42;\n";
+    writeFileSync(resolve(repo, "packages/waffle/memory/wasm-format.ts"), canonical);
+    symlinkSync("../packages/waffle/memory/wasm-format.ts", resolve(repo, "tools/wasm-format.ts"));
+    writeFileSync(
+      resolve(repo, "tools/program-optimize.ts"),
+      'import { SharedValue } from "./wasm-format.ts";\nexport const optimized = SharedValue;\n',
+    );
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Waffle Test"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@waffle.invalid"], { cwd: repo });
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "linked tool"], { cwd: repo });
+    const commit = git(repo, ["rev-parse", "HEAD"]);
+    const tree = git(repo, ["rev-parse", "HEAD:packages/sample"]);
+
+    const packed = resolve(scratch, "linked-tool-packed");
+    mkdirSync(packed, { recursive: true });
+    writeFileSync(resolve(packed, "LICENSE"), "MIT\n");
+    const spdx = collectPackageSpdxClosure({
+      repoRoot: repo,
+      packageName: "@waffle-os/sample",
+      packageDirectory: "sample",
+      sourceRoot: resolve(repo, "packages/sample"),
+      packedRoot: packed,
+      manifest,
+      artifacts: [],
+      inBaseClosure: false,
+      allowCopyleftFamilies: new Set(),
+    });
+    const outDir = resolve(scratch, "linked-tool-out");
+    const receipt = buildCorrespondingSourceArchive({
+      repoRoot: repo,
+      packageName: "@waffle-os/sample",
+      sourceDirectory: "packages/sample",
+      sourceCommit: commit,
+      sourceTree: tree,
+      packedRoot: packed,
+      manifest,
+      spdx,
+      artifacts: [],
+      destinationDir: outDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+    });
+    const archive = resolve(outDir, receipt.filename);
+    verifyCorrespondingSourceArchive(archive, "@waffle-os/sample", receipt, [], spdx, {
+      repoRoot: repo,
+      sourceDirectory: "packages/sample",
+    });
+    const parsed = readDeterministicTarGzEntries(readFileSync(archive), "linked-tool-archive");
+    expect(parsed.files.get("repo/tools/wasm-format.ts")?.toString("utf8")).toBe(canonical);
+    const extracted = resolve(scratch, "linked-tool-extracted");
+    for (const [path, bytes] of parsed.files) {
+      if (!path.startsWith("repo/tools/")) continue;
+      mkdirSync(resolve(extracted, path, ".."), { recursive: true });
+      writeFileSync(resolve(extracted, path), bytes);
+    }
+    const loaded = await import(resolve(extracted, "repo/tools/program-optimize.ts"));
+    expect(loaded.optimized).toBe(42);
+  });
+
   test("archiving a historical commit hashes transformer files from sourceCommit, not working tree", () => {
     const repo = resolve(scratch, "historical-transformer-repo");
     mkdirSync(resolve(repo, "packages/sample"), { recursive: true });
@@ -2298,7 +2369,7 @@ describe("content-addressed corresponding source archive", () => {
     mkdirSync(resolve(pkgDir, "dist"), { recursive: true });
     for (const rel of REQUIRED_WASM_BUILD_TOOLS.concat(["packages/waffle/LICENSE"])) {
       mkdirSync(resolve(repo, rel, ".."), { recursive: true });
-      cpSync(resolve(repository, rel), resolve(repo, rel));
+      cpSync(resolve(repository, rel), resolve(repo, rel), { dereference: true });
     }
     cpSync(resolve(repository, "packages/coreutils/LICENSE"), resolve(pkgDir, "LICENSE"));
     writeFileSync(resolve(pkgDir, "src/guest.c"), guestSource);

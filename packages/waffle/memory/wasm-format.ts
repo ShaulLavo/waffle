@@ -92,6 +92,16 @@ export const WasmOp = Object.freeze({
   I32Eqz: 0x45,
   I32LtS: 0x48,
   I64Eqz: 0x50,
+  /** Unary numeric runs: clz..popcnt, abs..sqrt and the conversions up to `NumericLast`. */
+  I32Clz: 0x67,
+  I32Popcnt: 0x69,
+  I64Clz: 0x79,
+  I64Popcnt: 0x7b,
+  F32Abs: 0x8b,
+  F32Sqrt: 0x91,
+  F64Abs: 0x99,
+  F64Sqrt: 0x9f,
+  I32WrapI64: 0xa7,
   I32Add: 0x6a,
   I32Sub: 0x6b,
   I32Mul: 0x6c,
@@ -210,7 +220,7 @@ export const WasmJsKind = Object.freeze({
   Memory: "memory",
   Global: "global",
   Tag: "tag",
-} as const satisfies Record<string, WebAssembly.ImportExportKind>);
+} as const satisfies Record<string, ReturnType<typeof WebAssembly.Module.imports>[number]["kind"]>);
 
 /** The name under which a guest exports, or imports from `env`, its linear memory. */
 export const WASM_MEMORY_NAME = "memory";
