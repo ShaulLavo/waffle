@@ -1128,6 +1128,12 @@ describe("owner doorbell", () => {
       // A synchronous restart would rescan, throw again and recurse until the stack overflows.
       expect(scans).toBe(1);
       expect(faults).toEqual([fault]);
+      // Registration and retirement during the backoff wait for the deferred restart too.
+      const second = area();
+      scanner.add(2, second.owner);
+      scanner.rescan();
+      expect(scans).toBe(1);
+      expect(faults).toEqual([fault]);
       // Nothing scans until the deferred restart, which serves the request published meanwhile.
       faulty = false;
       const id = guest.publish(new Uint8Array(1));

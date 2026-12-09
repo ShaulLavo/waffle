@@ -138,6 +138,8 @@ export class OwnerDoorbell {
 
   private start(): void {
     if (this.running || this.stopped || this.lanes.size === 0) return;
+    // A pending fault restart owns the next loop: registration and retirement wait for it too.
+    if (this.restartTimer !== undefined) return;
     this.running = true;
     void this.loop();
   }
