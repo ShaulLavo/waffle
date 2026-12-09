@@ -1,3 +1,4 @@
+import { ErrnoName } from "../core/control/errno-name.ts";
 import { allocateSharedControl } from "../memory/control.ts";
 import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import { startFailureName, startFailureErrno } from "./start-errno.ts";
@@ -422,5 +423,5 @@ export function claimWaitEvent(word: OutcomeWord, flags: number): ProcessWaitSta
 /** The POSIX wait status of a settled process: a start failure is 127 (not found) or 126. */
 export function waitStatus(result: ProcessExit): number {
   if (result.kind !== "start-failed") return result.status;
-  return result.error === "ENOENT" ? 127 : 126;
+  return result.error === ErrnoName.ENOENT ? 127 : 126;
 }

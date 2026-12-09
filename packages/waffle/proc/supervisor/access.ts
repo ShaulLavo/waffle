@@ -1,3 +1,4 @@
+import { ErrnoName } from "../../core/control/errno-name.ts";
 import { fsErrno as errno } from "../../vfs/runtime-bridge.js";
 import { isValidExecAccessInput } from "../exec.js";
 import type { CommandPrograms, ExecutableRegistry } from "../registry.js";
@@ -8,15 +9,15 @@ import { ProcessErrno, ProcessError } from "../types.js";
 export function executableAccessResult(error: unknown): number {
   const code = (error as { code?: string } | null)?.code;
   switch (code) {
-    case "ENOENT":
+    case ErrnoName.ENOENT:
       return -44;
-    case "EACCES":
+    case ErrnoName.EACCES:
       return -2;
-    case "ENOTDIR":
+    case ErrnoName.ENOTDIR:
       return -54;
-    case "ELOOP":
+    case ErrnoName.ELOOP:
       return -32;
-    case "ENOEXEC":
+    case ErrnoName.ENOEXEC:
       return -45;
     default:
       return -(error instanceof ProcessError ? error.errno : errno(error));
