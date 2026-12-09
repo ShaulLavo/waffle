@@ -287,16 +287,17 @@ export function releaseAssetBase(repository: string, tag: string): string {
   return `https://github.com/${repository}/releases/download/${tag}`;
 }
 
-/** `<origin>/<tag>` for a static HTTPS asset origin with no query, fragment or credentials. */
+/**
+ * `<origin>/<tag>` for a static HTTPS asset origin. The raw prefix may hold only a host and plain
+ * path segments, so URL parsing cannot normalize away a query, fragment, escape or dot segment.
+ */
 export function staticAssetBase(origin: string, tag: string): string {
-  const url = new URL(origin);
-  assert.equal(url.protocol, "https:", `Asset origin must use HTTPS: ${origin}`);
   assert.ok(
-    !url.search && !url.hash && !url.username && !url.password,
-    `Asset origin must be a plain URL prefix: ${origin}`,
+    /^https:\/\/[a-z0-9.-]+(\/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*\/*$/.test(origin),
+    `Asset origin must be a plain HTTPS URL prefix: ${origin}`,
   );
-  assert.ok(/^[\w.-]+$/.test(tag), `Not a release tag: ${tag}`);
-  return `${url.origin}${url.pathname.replace(/\/+$/, "")}/${tag}`;
+  versionFromTag(tag);
+  return `${origin.replace(/\/+$/, "")}/${tag}`;
 }
 
 function assetBaseFor(options: ReleaseOptions) {
@@ -1354,7 +1355,7 @@ function writeManifest(assets: string, manifest: ReleaseManifest) {
 
 export function replaceUrls(text: string, from: Map<string, string>, to: Map<string, string>) {
   return Array.from(from).reduce(
-    (value, [name, url]) => value.replaceAll(url, to.get(name)!),
+    (value, [name, url]) => value.replaceAll(url, () => to.get(name)!),
     text,
   );
 }

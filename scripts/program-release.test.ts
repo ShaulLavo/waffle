@@ -502,10 +502,19 @@ describe("base closure", () => {
       const packed = JSON.stringify(packedManifest(resolve(assets, item.filename)));
       expect(packed).not.toContain("/releases/download/");
     }
-    const base = receipt.packages.find((item) => item.name === "@waffle-os/base");
-    const packedBase = packedManifest(resolve(assets, base?.filename ?? ""));
-    const coreutils = receipt.packages.find((item) => item.name === "@waffle-os/coreutils");
-    expect(packedBase.dependencies["@waffle-os/coreutils"]).toBe(coreutils?.url);
+    const urls = new Map(receipt.packages.map((item) => [item.name, item.url]));
+    const written = JSON.parse(readFileSync(resolve(assets, "program-release.json"), "utf8"));
+    expect(written).toEqual(JSON.parse(JSON.stringify(receipt)));
+    let edges = 0;
+    for (const item of receipt.packages) {
+      const packed = packedManifest(resolve(assets, item.filename));
+      for (const [name, url] of Object.entries(item.closureDependencies)) {
+        expect(url).toBe(urls.get(name));
+        expect(packed.dependencies[name]).toBe(url);
+        edges += 1;
+      }
+    }
+    expect(edges).toBe(5);
   }, 60_000);
 
   test("never mutates the source checkout", () => {
@@ -818,12 +827,17 @@ describe("review r621 refusals", () => {
     for (const origin of [
       "http://packages.waffleos.dev/v1/program-releases",
       `${staticOrigin}?v=1`,
-      `${staticOrigin}#x`,
+      `${staticOrigin}?`,
+      `${staticOrigin}#`,
+      `${staticOrigin}/%2e%2e`,
+      `${staticOrigin}/..`,
+      `${staticOrigin}/$&`,
       "https://user:pass@packages.waffleos.dev/v1",
+      "https://packages.waffleos.dev:8443/v1",
     ]) {
-      expect(() => staticAssetBase(origin, tag)).toThrow(/HTTPS|plain URL prefix/);
+      expect(() => staticAssetBase(origin, tag)).toThrow(/plain HTTPS URL prefix/);
     }
-    expect(() => staticAssetBase(staticOrigin, "../x")).toThrow(/Not a release tag/);
+    expect(() => staticAssetBase(staticOrigin, "../x")).toThrow(/programs-v/);
     const root = preparedFixture("urls");
     const options = await fixtureOptions(root, "urls");
     const withRuntime = (url: string) => ({ ...options, runtime: { ...options.runtime, url } });
