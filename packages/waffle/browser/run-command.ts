@@ -18,6 +18,8 @@ import { readOutcome } from "../proc/outcome.js";
 import type { CommandOptions, CommandOutput, CommandOutputOptions } from "../proc/start-command.js";
 import { allocateTtyFdflags } from "../proc/tty/endpoint.js";
 import {
+  CommandLeaderExit,
+  CommandPrograms,
   JobLifetime,
   checkedSignal,
   ProcessErrno,
@@ -329,7 +331,7 @@ class Command {
           tryOutput: (fd, bytes) => this.deliver(fd, bytes),
           stop: () => this.input?.stop(),
         },
-        this.options.programs ?? "byte-backed",
+        this.options.programs ?? CommandPrograms.BYTE_BACKED,
       );
       adopted = true;
       if (this.runtime.disposed) return this.disposed();
@@ -416,7 +418,7 @@ class Command {
           ? {
               setsid: true,
               hostTerminalMaster: terminalLease.masterEndpointId,
-              hostPrograms: this.options.programs ?? ("byte-backed" as const),
+              hostPrograms: this.options.programs ?? CommandPrograms.BYTE_BACKED,
             }
           : {}),
         fds: this.descriptors.inheritable().map((fd) => ({ parent: fd, child: fd })),
@@ -515,7 +517,7 @@ class Command {
   /** Reads the leader's outcome once it has one, stopping the rest of its tree when asked to. */
   private leaderExit(leader: Leader): ProcessExit | null {
     const exit = readOutcome(leader.state.outcome);
-    if (exit && this.options.onLeaderExit === "stop") this.stop();
+    if (exit && this.options.onLeaderExit === CommandLeaderExit.STOP) this.stop();
     return exit;
   }
 

@@ -1,5 +1,6 @@
 import { isRuntimeTerminal } from "../core/terminal-handle.js";
 import type { CommandOptions, CommandOutputOptions } from "./start-command.js";
+import { CommandLeaderExit, CommandPrograms } from "./types.js";
 
 function text(value: unknown): value is string {
   return (
@@ -24,10 +25,13 @@ function output(value: CommandOutputOptions | "closed" | undefined) {
   return { limitBytes, onChunk };
 }
 
-function policies({ programs = "byte-backed", onLeaderExit = "join" }: CommandOptions) {
-  if (programs !== "byte-backed" && programs !== "guest")
+function policies({
+  programs = CommandPrograms.BYTE_BACKED,
+  onLeaderExit = CommandLeaderExit.JOIN,
+}: CommandOptions) {
+  if (programs !== CommandPrograms.BYTE_BACKED && programs !== CommandPrograms.GUEST)
     throw new TypeError('Command programs must be "byte-backed" or "guest"');
-  if (onLeaderExit !== "join" && onLeaderExit !== "stop")
+  if (onLeaderExit !== CommandLeaderExit.JOIN && onLeaderExit !== CommandLeaderExit.STOP)
     throw new TypeError('Command onLeaderExit must be "join" or "stop"');
   return { programs, onLeaderExit };
 }

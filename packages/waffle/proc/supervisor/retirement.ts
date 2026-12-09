@@ -13,7 +13,6 @@ import {
   startStatus,
   type OutcomeWord,
 } from "../outcome.js";
-import type { CommandPrograms } from "../registry.js";
 import { requestSignal, terminateSignal } from "../signals.js";
 import { describeStartError } from "../start-diagnostic.ts";
 import { SpawnFinalizerState, appendDistinctErrors } from "./spawn-finalizer.js";
@@ -25,6 +24,7 @@ import {
   type ProcessTable,
 } from "../table.js";
 import {
+  CommandPrograms,
   ProcessExitKind,
   ProcessErrno,
   ProcessError,

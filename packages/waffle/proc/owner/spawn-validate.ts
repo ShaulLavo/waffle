@@ -2,6 +2,7 @@ import type { OpenOptions } from "../../vfs/types.js";
 import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js";
 import type { PipeMode } from "../pipes.js";
 import {
+  CommandPrograms,
   checkedSearchPath,
   checkedSpawnAttributes,
   ProcessErrno,
@@ -307,8 +308,8 @@ function checkedHostTerminalMaster(value: unknown): number {
   return value;
 }
 
-function checkedHostPrograms(value: unknown): "byte-backed" | "guest" {
-  if (value !== "byte-backed" && value !== "guest") throw malformed();
+function checkedHostPrograms(value: unknown): CommandPrograms {
+  if (value !== CommandPrograms.BYTE_BACKED && value !== CommandPrograms.GUEST) throw malformed();
   return value;
 }
 

@@ -15,6 +15,7 @@ import {
   type CommandOwner,
 } from "./command-owner.js";
 import type { BrowserProcessBroker } from "./process-broker.js";
+import { CommandPrograms } from "../proc/types.js";
 
 const HOST_TTY_READ_CHUNK = 16_384;
 
@@ -156,7 +157,7 @@ class HostTerminalBackend implements RuntimeTerminalBackend {
     let openedEndpointId: number | undefined;
     let rootRetired = false;
     try {
-      await broker.adoptCommandRoot(root, { filesystem, memory: [] }, "byte-backed");
+      await broker.adoptCommandRoot(root, { filesystem, memory: [] }, CommandPrograms.BYTE_BACKED);
       adopted = true;
       if (this.isClosedOrDisposed()) {
         this.closed = true;

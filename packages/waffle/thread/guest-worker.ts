@@ -24,7 +24,7 @@ import {
   type ThreadLaneTransfer,
   type ThreadWaitEvent,
 } from "./lane.ts";
-import type { ThreadKey } from "./protocol.ts";
+import { GuestCommand, type ThreadKey } from "./protocol.ts";
 import { NodeKinds } from "../core/node-kinds.js";
 
 const Instance = WebAssembly.Instance;
@@ -62,8 +62,8 @@ export async function bootstrapGuestWorker(
   function command(event: MessageEvent<unknown>): void {
     const value = event.data;
     if (!value || typeof value !== "object" || !("kind" in value)) return;
-    if (value.kind === "enter" || value.kind === "close")
-      permission.resolve(value.kind === "enter");
+    if (value.kind === GuestCommand.ENTER || value.kind === GuestCommand.CLOSE)
+      permission.resolve(value.kind === GuestCommand.ENTER);
   }
   function cleanup(): void {
     if (lane) lane.close();
