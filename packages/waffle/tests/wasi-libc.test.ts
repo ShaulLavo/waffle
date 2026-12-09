@@ -104,6 +104,12 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           if (typeof binding !== "number") created++;
           return binding;
         };
+        // Bulk closes (dispose, the exec sweep) release their handles in one batch.
+        const releaseHandles = control.releaseHandles.bind(control);
+        control.releaseHandles = (handles) => {
+          releaseHandles(handles);
+          released += handles.length;
+        };
         const memory = new WebAssembly.Memory({ initial: 4, maximum: 256 });
         const wasi = new Wasi({
           args: ["fixture"],
