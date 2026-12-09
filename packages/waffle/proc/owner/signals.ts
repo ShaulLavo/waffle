@@ -16,6 +16,7 @@ import {
 import { atomicsStore } from "../intrinsics.ts";
 import { hasLiveDirectoryLeader } from "./directory-siblings.js";
 import { claimOutcome, readOutcome } from "../outcome.js";
+import { isArbiterExiting } from "../directory/arbiter.js";
 import { failures } from "../start-errno.js";
 import {
   checkedSignalNumber,
@@ -97,7 +98,10 @@ export interface ExecCommitOutcome {
 
 const fail = (errno: number, message: string) => new ProcessError(errno, message);
 
+/** The park of the process's main image, whose front-end takes the process's signals. */
 function primaryPark(root: OwnerRoot, pid: number): Int32Array | undefined {
+  const main = root.threads?.mainImage(pid)?.park;
+  if (main) return main;
   const parks = root.imageParks?.get(pid);
   if (!parks || parks.size === 0) return undefined;
   return parks.values().next().value;
@@ -605,7 +609,11 @@ export function serveExecCommit(
     if (preSwept.length) wakeDirectory(root.directory);
     return { ok: false, fatal: 0, errno: ProcessErrno.SRCH };
   }
-  if (controlLoad(state.imageAdmission) !== -generation || readOutcome(state.signals.outcome)) {
+  if (
+    controlLoad(state.imageAdmission) !== -generation ||
+    isArbiterExiting(state.signals.arbiter) ||
+    readOutcome(state.signals.outcome)
+  ) {
     if (preSwept.length) wakeDirectory(root.directory);
     return { ok: false, fatal: 0, errno: ProcessErrno.SRCH };
   }

@@ -12,11 +12,8 @@ import { compileThreadGuest } from "../thread/guest-module.ts";
 import type { GuestEntry } from "../thread/entry.ts";
 import type { GuestWorkerEvent, GuestWorkerRequest } from "../thread/guest-worker.ts";
 import { THREAD_LANE_BYTES, ThreadWaitOwner } from "../thread/lane.ts";
-import {
-  readWaitRegistration,
-  WAIT_REGISTRATION_WORDS,
-  type CapturedWaitRegistration,
-} from "../interrupt/wait.ts";
+import { type CapturedWaitRegistration } from "../interrupt/wait.ts";
+import { readWaitRegistration, WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.ts";
 import { guestModule, i32, store, wait32, wait64, call } from "./threads-guest-module.ts";
 import {
   check,

@@ -119,6 +119,11 @@ export interface WasiOptions {
   diagnostic?(data: Uint8Array): void;
   /** Blocks the calling thread for `ms` milliseconds when no shared notification exists. */
   sleep(ms: number): void;
+  /**
+   * Selects the process's exit `status` before `proc_exit` drops watches, releases locks and
+   * closes descriptors. A terminal result selected earlier keeps winning.
+   */
+  exiting?(status: number): void;
   /** Checked before blocking waits so fatal signals unwind instead of returning EINTR. */
   checkActive?(): void;
   /** Fatal-only check (never parks on job stop); used while a service request is live. */

@@ -67,6 +67,8 @@ import { hostProgramContext, type HostProgramContext } from "./worker/host-progr
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced } from "../proc/exec.js";
 import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js";
+import { isArbiterExiting } from "../proc/directory/arbiter.js";
+import { awaitImageStart } from "./worker/start-permit.js";
 import {
   attachGroupMember,
   createJobStopController,
@@ -336,6 +338,31 @@ function workerCompletionMessage(
   return { type: WorkerMessageType.EXIT, code, signal, sleep: state.sleep, ...diagnostics };
 }
 export type RuntimeWorkerState = ReturnType<typeof workerProcessState>;
+
+/**
+ * An image registered with a process owner runs no guest code before the owner grants its start
+ * permit and the image's own read of its epoch confirms the grant. A refusal while the process
+ * exits leaves the outcome to the exit's claimant.
+ */
+function startPermitted(
+  req: RuntimeWorkerRequest,
+  runtimeState: RuntimeWorkerState | null,
+  checkFatal: () => void,
+): boolean {
+  if (!req.parkLane || !req.processOwner) return true;
+  const stopped = () => {
+    checkFatal();
+    return false;
+  };
+  const epoch =
+    runtimeState && req.runtimeProcess
+      ? { row: runtimeState, generation: req.runtimeProcess.generation }
+      : undefined;
+  if (awaitImageStart(req.parkLane, epoch, stopped)) return true;
+  checkFatal();
+  if (runtimeState && isArbiterExiting(runtimeState.signals.arbiter)) return false;
+  throw new Error("the process owner refused this image's start");
+}
 function logicalProcessIdentity(state: RuntimeWorkerState | null) {
   return state?.processIdentity ?? null;
 }
@@ -1510,6 +1537,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     socketNetwork = await attachWorkerSockets(req.network, wasi, checkActive, checkIoActive);
     if (executor.kind === "host") {
+      if (!startPermitted(req, runtimeState, checkFatal)) return;
       // No realm error listeners: finish() reaps the identity, which only run() may allow
       // after it has stopped its helpers. Errors outside run() stay worker failures.
       finish({ code: await executor.run(hostProgramContext(bindingsContext, bindMemory, enter)) });
@@ -1517,6 +1545,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     await installWorkerLibcProfile(wasi, req.module, checkActive);
     inherited = wasi.descriptors.inheritable();
+    // The last step before guest code: bootstrap above overlaps the owner's permit decision.
+    if (!startPermitted(req, runtimeState, checkFatal)) return;
     const instantiating = perfNow();
     const instanceImports = prepareGuestImports(executor, bindingsContext, bindMemory);
     if (instanceImports === undefined) return;

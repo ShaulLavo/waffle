@@ -375,6 +375,7 @@ export function removeLogicalMember(
     store.logicalMembers.delete(logicalPid);
     store.logicalStops.delete(logicalPid);
     store.pendingStops.delete(logicalPid);
+    root.threads?.settleLogical(logicalPid);
     return;
   }
   reconcilePendingLogicalStops(root);
@@ -391,11 +392,13 @@ export function hasCompletedLogicalStop(root: OwnerRoot, logicalPid: number): bo
 }
 
 function isMemberQuiescent(
-  directory: SharedArrayBuffer,
+  root: OwnerRoot,
   member: LogicalMemberEntry,
   stopToken: number,
 ): boolean {
-  const row = tryLoadRow(directory, member.slot, member.pid);
+  const quorum = root.threads?.quorumAcked(member.pid, member.generation, stopToken);
+  if (quorum !== undefined) return quorum;
+  const row = tryLoadRow(root.directory, member.slot, member.pid);
   if (!row || !row.signals.jobStopAck) return false;
   try {
     if (controlLoad(row.imageAdmission, 0) !== member.generation) return false;
@@ -427,7 +430,7 @@ function tryCompleteOneLogicalStop(root: OwnerRoot, logicalPid: number): boolean
     return false;
   }
   for (const member of members.values()) {
-    if (!isMemberQuiescent(root.directory, member, record.stopToken)) return false;
+    if (!isMemberQuiescent(root, member, record.stopToken)) return false;
   }
   record.state = "stopped";
   store.pendingStops.delete(logicalPid);
@@ -510,6 +513,7 @@ export function reconcileDeadLogicalProcesses(
     if (liveLogicalPids.has(logicalPid)) continue;
     store.logicalStops.delete(logicalPid);
     store.pendingStops.delete(logicalPid);
+    root.threads?.settleLogical(logicalPid);
   }
   for (const logicalPid of Array.from(store.logicalMembers.keys())) {
     if (!liveLogicalPids.has(logicalPid)) store.logicalMembers.delete(logicalPid);
@@ -528,6 +532,7 @@ export function cancelIncompleteCatchableStop(root: OwnerRoot, logicalPid: numbe
   for (let i = 0; i < rows.length; i++) safeWriteJobStop(root, rows[i]!, 0);
   const anchor = findRetainedAnchor(root.directory, logicalPid);
   safeUpdateAnchorOutcome(anchor, (outcome) => clearWaitStopEvent(outcome));
+  root.threads?.settleLogical(logicalPid);
   wakeDirectory(root.directory);
   root.ttys.onProcessContinued(logicalPid, new Set());
 }
@@ -592,6 +597,8 @@ export function resumeLogicalStop(
     if (wasCompleted) {
       notifyParentChildState(root, anchor, SigchldCode.CLD_CONTINUED, Signal.SIGCONT);
     }
+    // Permits deferred by the stop are decided now that it is over.
+    root.threads?.settleLogical(logicalPid);
   }
   wakeDirectory(root.directory);
   root.ttys.onProcessContinued(logicalPid, interruptedImageKeys);
@@ -924,6 +931,7 @@ export function claimFatalForLogical(
     const sibling = allRows[i]!;
     if (sibling.pid !== selfRow.pid) claimSiblingFatal(root, sibling, winner.code, fatalPids);
   }
+  for (const pid of fatalPids) root.threads?.settlePermits(pid);
   return fatalPids;
 }
 

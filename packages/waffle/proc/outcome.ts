@@ -25,6 +25,7 @@ import {
   reviveTaggedCells,
   type TaggedCellsTransfer,
 } from "./control.ts";
+import { arbiterSelection, SELECTION_LIMIT, selectArbiterExit } from "./directory/arbiter.ts";
 import { START_DIAGNOSTIC_WORDS, diagnosticBytes, diagnosticText } from "./start-diagnostic.ts";
 import {
   atomicsCompareExchange,
@@ -54,6 +55,7 @@ export interface OutcomeCellTransfer extends BootstrapClaimed {
   running: bigint;
   validity: CellValidity;
   diagnostic?: TaggedCellsTransfer;
+  arbiter?: TaggedCellsTransfer;
 }
 export interface OutcomeWordTransfer extends BootstrapClaimed {
   type: "outcome-word";
@@ -81,12 +83,21 @@ export class OutcomeCell {
   readonly pid: number;
   readonly validity: CellValidity;
   readonly diagnostic?: TaggedCells;
+  /** The row's process arbiter: a terminal claim moves it to `EXITING` before its own CAS. */
+  readonly arbiter?: TaggedCells;
   private readonly identity: BigInt64Array;
-  constructor(cells: BigInt64Array, pid: number, validity: CellValidity, diagnostic?: TaggedCells) {
+  constructor(
+    cells: BigInt64Array,
+    pid: number,
+    validity: CellValidity,
+    diagnostic?: TaggedCells,
+    arbiter?: TaggedCells,
+  ) {
     this.cells = cells;
     this.pid = pid;
     this.validity = validity;
     this.diagnostic = diagnostic;
+    this.arbiter = arbiter;
     this.running = BigIntConstructor(pid) << 3n;
     this.identity = new BigInt64ArrayConstructor(validity.buffer, validity.byteOffset, 1);
   }
@@ -193,6 +204,7 @@ export function serializeOutcome(source: OutcomeWord): OutcomeCellTransfer | Out
       running: source.running,
       validity: source.validity,
       diagnostic: source.diagnostic ? serializeTaggedCells(source.diagnostic) : undefined,
+      arbiter: source.arbiter ? serializeTaggedCells(source.arbiter) : undefined,
     };
   outcomeWord(source);
   const word = source;
@@ -219,6 +231,7 @@ export function reviveOutcome(source: OutcomeTransfer): OutcomeWord {
       source.pid,
       source.validity,
       source.diagnostic ? reviveTaggedCells(source.diagnostic) : undefined,
+      source.arbiter ? reviveTaggedCells(source.arbiter) : undefined,
     );
   }
   throw new TypeError("invalid outcome transfer");
@@ -289,25 +302,48 @@ export function markStarted(word: OutcomeWord): boolean {
     const previous = load(word);
     if ((previous & 3n) !== 0n) return false;
     if (previous & STARTED) return true;
+    // A result selected before entry wins: it is published now, so the caller's check sees it.
+    if (publishSelected(word)) return false;
     const observed = atomicsCompareExchange(cells(word), 0, previous, previous | STARTED);
     if (isInstance(word, OutcomeCell)) word.check();
-    if (observed === previous) return true;
+    if (observed !== previous) continue;
+    if (!hasSelection(word)) return true;
+    // A result selected before this entry committed wins and the image never enters: withdraw
+    // STARTED, so the result publishes as one selected before entry. A failed withdrawal means
+    // a claimant already published it.
+    atomicsCompareExchange(cells(word), 0, previous | STARTED, previous);
+    if (isInstance(word, OutcomeCell)) word.check();
+    publishSelected(word);
+    return false;
   }
 }
 function outcomeTag(kind: ProcessExit["kind"]): bigint {
   if (kind === ProcessExitKind.EXITED) return 1n;
   return kind === ProcessExitKind.SIGNALED ? 2n : 3n;
 }
-/** A stale producer can only CAS its captured running sentinel, not a new occupant's.
- * STARTED is sticky, but never itself a terminal result. onClaim only runs for this
- * caller's successful terminal CAS, so host failures need not await a failed executor. */
-export function claimOutcome(
-  word: OutcomeWord,
-  result: Pick<ProcessExit, "kind" | "code">,
-  onClaim?: () => void,
-  diagnostic?: string,
-  localSignal = false,
-): ProcessExit {
+/**
+ * The selection of a result too wide for the arbiter's payload (a negative or `2^26`+ exit
+ * code): the claimant that made it publishes its own value, and a later claimant waits for that
+ * publication. Every other selection is below it.
+ */
+const OVERSIZED_SELECTION = SELECTION_LIMIT - 1;
+const START_FAILED_TAG = 3n;
+/** `exited 126`: a startup failure that lost the race with executable entry. */
+const ENTERED_FAILURE_OUTCOME = terminalValue({ kind: ProcessExitKind.EXITED, code: 126 }, false);
+/**
+ * How long a claimant waits for an oversized selection's own claimant to publish it. A bound for
+ * a claimant whose realm ended between its selection and its publication, not a timing
+ * expectation: the publication follows the selection in the same synchronous sequence.
+ */
+const OVERSIZED_PUBLICATION_WAIT_MS = 1000;
+/** Published when that bound passes: the selecting realm ended as a killed one does. */
+const ABANDONED_SELECTION_OUTCOME = terminalValue(
+  { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL },
+  false,
+);
+const clock = performance.now.bind(performance);
+
+function terminalValue(result: Pick<ProcessExit, "kind" | "code">, localSignal: boolean): bigint {
   if (!numberIsSafeInteger(result.code))
     throw new RangeError("process outcome code must be a safe integer");
   if (result.kind === ProcessExitKind.START_FAILED) startFailureName(result.code);
@@ -315,20 +351,120 @@ export function claimOutcome(
     throw new RangeError("process signal outcome code must be between 0 and 255");
   const scopeBit =
     result.kind === ProcessExitKind.SIGNALED && localSignal ? SIGNAL_SCOPE_LOCAL : 0n;
-  const value = (BigIntConstructor(result.code) << 3n) | outcomeTag(result.kind) | scopeBit;
+  return (BigIntConstructor(result.code) << 3n) | outcomeTag(result.kind) | scopeBit;
+}
+/** The arbiter selection standing for terminal `value`. */
+function selectionOf(value: bigint): number {
+  return value > 0n && value < BigIntConstructor(OVERSIZED_SELECTION)
+    ? NumberConstructor(value)
+    : OVERSIZED_SELECTION;
+}
+/**
+ * The published outcome of an oversized selection another claimant made. It publishes in the
+ * same synchronous sequence as its selection and never blocks between them, so this waits out
+ * at most that sequence, or publishes `SIGKILL` for a claimant that never finished it.
+ */
+function awaitOversized(word: OutcomeWord): bigint {
+  const deadline = clock() + OVERSIZED_PUBLICATION_WAIT_MS;
+  for (;;) {
+    const current = load(word);
+    if ((current & 3n) !== 0n) return current;
+    if (clock() >= deadline) return publishTerminal(word, ABANDONED_SELECTION_OUTCOME).encoded;
+  }
+}
+function arbiterOf(word: OutcomeWord): ControlCells | undefined {
+  return isInstance(word, OutcomeCell) ? word.arbiter : undefined;
+}
+/**
+ * Publish a selected terminal `value` unless an outcome is already terminal. A start failure
+ * selected while executable entry committed publishes `exited 126`: the image entered first,
+ * so the failure is an ordinary execution failure, as the supervisor records one.
+ */
+function publishTerminal(
+  word: OutcomeWord,
+  value: bigint,
+): { readonly encoded: bigint; readonly published: boolean } {
   for (;;) {
     const previous = load(word);
-    if ((previous & 3n) !== 0n) return decodeOutcome(previous);
-    if (result.kind === ProcessExitKind.START_FAILED && previous & STARTED)
-      throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
-    const encoded = value | (previous & STARTED);
+    if ((previous & 3n) !== 0n) return { encoded: previous, published: false };
+    const started = previous & STARTED;
+    const entered = started !== 0n && (value & 3n) === START_FAILED_TAG;
+    const encoded = (entered ? ENTERED_FAILURE_OUTCOME : value) | started;
     const observed = atomicsCompareExchange(cells(word), 0, previous, encoded);
     if (isInstance(word, OutcomeCell)) word.check();
-    if (observed !== previous) continue;
-    if (result.kind === ProcessExitKind.START_FAILED) publishDiagnostic(word, diagnostic ?? "");
-    onClaim?.();
-    return decodeOutcome(encoded);
+    if (observed === previous) return { encoded, published: true };
   }
+}
+function hasSelection(word: OutcomeWord): boolean {
+  const arbiter = arbiterOf(word);
+  return arbiter !== undefined && arbiterSelection(arbiter) !== undefined;
+}
+/** Publish the row's selected result if the arbiter holds one. Returns whether it did or was. */
+function publishSelected(word: OutcomeWord): boolean {
+  const arbiter = arbiterOf(word);
+  const selection = arbiter ? arbiterSelection(arbiter) : undefined;
+  if (selection === undefined) return false;
+  // An oversized selection's own claimant publishes it.
+  if (selection !== OVERSIZED_SELECTION) publishTerminal(word, BigIntConstructor(selection));
+  return true;
+}
+/**
+ * Select `result` as the row's terminal result without publishing it, for a terminal writer
+ * that must finish cleanup and drain output before observers see the outcome (`proc_exit`).
+ * The first selection wins; returns the selected result, or null for a word without an arbiter.
+ * Its codes fit the selection (`proc_exit` keeps the low byte), so no claimant waits out the
+ * cleanup for an oversized one.
+ */
+export function selectOutcome(
+  word: OutcomeWord,
+  result: Pick<ProcessExit, "kind" | "code">,
+): ProcessExit | null {
+  const arbiter = arbiterOf(word);
+  if (!arbiter) return null;
+  const current = load(word);
+  if ((current & 3n) !== 0n) return decodeOutcome(current);
+  const value = terminalValue(result, false);
+  const { selection, own } = selectArbiterExit(arbiter, selectionOf(value));
+  if (own) return decodeOutcome(value);
+  return decodeOutcome(
+    selection === OVERSIZED_SELECTION ? awaitOversized(word) : BigIntConstructor(selection),
+  );
+}
+/**
+ * Claim the terminal outcome. On a row with an arbiter, the arbiter's selection decides: the
+ * first selection wins in one transition, and any claimant publishes it, so a caller that loses
+ * the selection still sees the winner's result and never replaces it. A stale producer can only
+ * CAS its captured running sentinel, not a new occupant's. STARTED is sticky, but never itself a
+ * terminal result. onClaim only runs for the claimant that made the selection (or, without an
+ * arbiter, published it), so host failures need not await a failed executor.
+ */
+export function claimOutcome(
+  word: OutcomeWord,
+  result: Pick<ProcessExit, "kind" | "code">,
+  onClaim?: () => void,
+  diagnostic?: string,
+  localSignal = false,
+): ProcessExit {
+  const value = terminalValue(result, localSignal);
+  const current = load(word);
+  if ((current & 3n) !== 0n) return decodeOutcome(current);
+  if (result.kind === ProcessExitKind.START_FAILED && current & STARTED)
+    throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
+  const arbiter = arbiterOf(word);
+  const selection = arbiter ? selectArbiterExit(arbiter, selectionOf(value)) : undefined;
+  if (selection && !selection.own && selection.selection === OVERSIZED_SELECTION)
+    return decodeOutcome(awaitOversized(word));
+  const { encoded, published } = publishTerminal(
+    word,
+    selection && !selection.own ? BigIntConstructor(selection.selection) : value,
+  );
+  if (!(selection ? selection.own : published)) return decodeOutcome(encoded);
+  // This claimant's own start failure lost to entry after all: refuse it as a late one.
+  if ((value & 3n) === START_FAILED_TAG && encoded !== value)
+    throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
+  if ((encoded & 3n) === START_FAILED_TAG) publishDiagnostic(word, diagnostic ?? "");
+  onClaim?.();
+  return decodeOutcome(encoded);
 }
 
 function updateLiveWaitEvent(word: OutcomeWord, transform: (previous: bigint) => bigint): boolean {

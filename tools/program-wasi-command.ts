@@ -144,6 +144,10 @@ export function commandSignalImports(
         return -EINVAL;
       }
       return signalResult(() => {
+        if (mode === RuntimeSignalMode.ABORT) {
+          if (signal !== Signal.SIGABRT) return -EINVAL;
+          throw new CommandSignalExit(Signal.SIGABRT);
+        }
         if (mode === RuntimeSignalMode.QUERY) return signalDisposition(state, signal);
         const chldFlags = mode & RuntimeSignalFlags.CHLD_MASK;
         const baseMode = mode & ~RuntimeSignalFlags.CHLD_MASK;
