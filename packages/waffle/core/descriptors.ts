@@ -188,6 +188,8 @@ interface Binding extends Descriptor {
   slotAccess: number | undefined;
   /** The handle of a stream's endpoint slot; files, directories and kernel sockets use their own. */
   slotHandle: FileHandle | undefined;
+  /** The stream `slotHandle` was bound for; a copy that swaps its stream loses the slot. */
+  slotStream: Resource | undefined;
 }
 /** `slotGen` value that forces the next use to refetch the slot's grant. */
 const GRANT_STALE = -1;
@@ -232,7 +234,9 @@ function descriptorHandle(entry: Descriptor): FileHandle | undefined {
   const own = resourceHandle(entry.resource);
   if (own !== undefined) return own;
   const slot = ownValue(entry, "slotHandle");
-  return typeof slot === "number" ? slot : undefined;
+  if (typeof slot !== "number") return undefined;
+  // A spread copy that swapped in another stream would otherwise carry this stream's slot.
+  return ownValue(entry, "slotStream") === entry.resource ? slot : undefined;
 }
 function bindingHandle(entry: Binding): FileHandle | undefined {
   return resourceHandle(entry.resource) ?? entry.slotHandle;
@@ -563,8 +567,10 @@ export class DescriptorTable {
    */
   #applyKernelBinding(binding: Binding, info: KernelBinding, ownsHandle: boolean): number {
     const currentHandle = resourceHandle(binding.resource);
-    if (currentHandle === undefined) binding.slotHandle = info.handle;
-    else if (currentHandle !== info.handle) {
+    if (currentHandle === undefined) {
+      binding.slotHandle = info.handle;
+      binding.slotStream = binding.resource;
+    } else if (currentHandle !== info.handle) {
       binding.resource = resourceWithHandle(binding.resource, info.handle);
     }
     binding.kernelFd = info.kernelFd;
@@ -952,6 +958,7 @@ export class DescriptorTable {
       endpointId: undefined,
       slotAccess: undefined,
       slotHandle: undefined,
+      slotStream: undefined,
     };
   }
   /** Publishes a binding whose description the caller just retained. Retaining or closing can run
@@ -1273,7 +1280,9 @@ export class DescriptorTable {
       (ownValue(source, "ownsHandle") === true || source.resource.kind === NodeKinds.SOCKET);
     const bound = this.#bindKernelSlot(binding, duplicate, false, srcHandle);
     if (bound < 0) throw bindFailure(bound);
-    if (duplicate && binding.ownsHandle) {
+    // A duplicated file or socket handle is this table's own; an endpoint slot stream keeps its
+    // description, which carries the stream's close.
+    if (duplicate && binding.ownsHandle && binding.slotHandle === undefined) {
       binding.description = new OpenDescription(binding.resource);
     }
     this.#replace(fd, binding);

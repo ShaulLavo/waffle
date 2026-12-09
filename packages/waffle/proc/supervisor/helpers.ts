@@ -246,13 +246,16 @@ function descriptorForProcess(
   )
     return source;
   const owned = resource.forProcess(pid);
-  const target =
+  // Only the description, resource and rights travel: the parent binding's slot handle and table
+  // ownership belong to the parent's endpoint, not this process's.
+  const target: Descriptor =
     owned === resource
       ? source
       : {
-          ...source,
-          resource: owned,
           description: new OpenDescription(owned, () => owned.close?.()),
+          resource: owned,
+          rightsBase: source.rightsBase,
+          rightsInheriting: source.rightsInheriting,
         };
   if (owned.revoke) revocations.add(() => owned.revoke!());
   return target;
@@ -283,7 +286,8 @@ export function inheritSpawnDescriptors(
       inherited.set(source.description, target);
     }
     descriptors.inherit(binding.child, {
-      ...target,
+      description: target.description,
+      resource: target.resource,
       rightsBase: source.rightsBase,
       rightsInheriting: source.rightsInheriting,
     });
