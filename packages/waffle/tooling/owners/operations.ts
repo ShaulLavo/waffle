@@ -531,49 +531,82 @@ function declaredMessageMembers(
 
 const freezeCallees: ReadonlySet<string> = new Set(["freeze", "objectFreeze"]);
 
-function isConstAssertion(node: ts.Node): boolean {
-  return (
-    ts.isAsExpression(node) &&
-    ts.isTypeReferenceNode(node.type) &&
-    node.type.typeName.getText() === "const"
-  );
+function isConstAssertion(node: ts.AsExpression): boolean {
+  return ts.isTypeReferenceNode(node.type) && node.type.typeName.getText() === "const";
 }
 
-/** Whether the table literal sits in a `const` declaration, frozen or asserted `as const`. */
-function isFixedConstTable(table: ts.ObjectLiteralExpression): boolean {
+/** The object literal of a frozen or `as const` table initializer, or undefined for any other shape. */
+function fixedTableLiteral(init: ts.Expression): ts.ObjectLiteralExpression | undefined {
   let fixed = false;
-  let node: ts.Node = table;
-  while (node.parent) {
-    const parent: ts.Node = node.parent;
-    if (ts.isVariableDeclaration(parent))
-      return fixed && (ts.getCombinedNodeFlags(parent) & ts.NodeFlags.Const) !== 0;
-    if (ts.isCallExpression(parent) && freezeCallees.has(calleeName(parent.expression) ?? ""))
+  let current = init;
+  for (;;) {
+    if (ts.isParenthesizedExpression(current) || ts.isSatisfiesExpression(current)) {
+      current = current.expression;
+    } else if (ts.isAsExpression(current)) {
+      fixed ||= isConstAssertion(current);
+      current = current.expression;
+    } else if (
+      ts.isCallExpression(current) &&
+      current.arguments.length === 1 &&
+      freezeCallees.has(calleeName(current.expression) ?? "")
+    ) {
       fixed = true;
-    else if (isConstAssertion(parent)) fixed = true;
-    else if (!ts.isParenthesizedExpression(parent) && !ts.isSatisfiesExpression(parent))
-      return false;
-    node = parent;
+      current = current.arguments[0]!;
+    } else {
+      return fixed && ts.isObjectLiteralExpression(current) ? current : undefined;
+    }
   }
-  return false;
+}
+
+/** The initializer of a top-level `const` that a plain identifier names, following one import. */
+function topLevelConstInitializer(
+  id: ts.Identifier,
+  checker: ts.TypeChecker,
+): ts.Expression | undefined {
+  let symbol = checker.getSymbolAtLocation(id);
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol?.valueDeclaration;
+  if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer) return undefined;
+  const statement = decl.parent.parent;
+  const topLevel = ts.isVariableStatement(statement) && ts.isSourceFile(statement.parent);
+  return topLevel && (decl.parent.flags & ts.NodeFlags.Const) !== 0 ? decl.initializer : undefined;
+}
+
+function propertyKey(name: ts.PropertyName): string | undefined {
+  return ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : undefined;
+}
+
+/** The table identifier and member name of `Table.NAME` or `Table["NAME"]`, with nothing computed. */
+function tableMember(node: ts.Expression): { table: ts.Identifier; key: string } | undefined {
+  if (ts.isPropertyAccessExpression(node) && !node.questionDotToken)
+    return ts.isIdentifier(node.expression)
+      ? { table: node.expression, key: node.name.text }
+      : undefined;
+  if (!ts.isElementAccessExpression(node) || node.questionDotToken) return undefined;
+  const key = node.argumentExpression;
+  if (!ts.isIdentifier(node.expression) || !ts.isStringLiteralLike(key)) return undefined;
+  return { table: node.expression, key: key.text };
 }
 
 /**
- * The text of a string literal, or of a member of a frozen `const` table written as
- * `Table.NAME` whose value is a string literal. Anything else, such as a computed key or a
- * record looked up by runtime state, is not a fixed label and resolves to nothing.
+ * The text of a string literal, or of a string member of a frozen or `as const` top-level
+ * `const` table named directly as `Table.NAME` or `Table["NAME"]`. Every other shape, including
+ * any computed access, optional chain, call or `this` access, is not a fixed label and
+ * resolves to nothing.
  */
 function stringLiteralText(expr: ts.Expression, checker: ts.TypeChecker): string | undefined {
   const node = unwrapExpr(expr);
   if (ts.isStringLiteralLike(node)) return node.text;
-  if (!ts.isPropertyAccessExpression(node)) return undefined;
-  const member = checker
-    .getSymbolAtLocation(node.name)
-    ?.declarations?.find(ts.isPropertyAssignment);
-  if (!member) return undefined;
-  const value = unwrapExpr(member.initializer);
-  if (!ts.isStringLiteralLike(value) || !ts.isObjectLiteralExpression(member.parent))
-    return undefined;
-  return isFixedConstTable(member.parent) ? value.text : undefined;
+  const member = tableMember(node);
+  const init = member && topLevelConstInitializer(member.table, checker);
+  const table = init && fixedTableLiteral(init);
+  const property = table?.properties.find(
+    (candidate) =>
+      ts.isPropertyAssignment(candidate) && propertyKey(candidate.name) === member?.key,
+  );
+  if (!property || !ts.isPropertyAssignment(property)) return undefined;
+  const value = unwrapExpr(property.initializer);
+  return ts.isStringLiteralLike(value) ? value.text : undefined;
 }
 
 function isVoidReturnExpr(expr: ts.Expression | undefined): boolean {

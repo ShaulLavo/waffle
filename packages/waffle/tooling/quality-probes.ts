@@ -869,19 +869,22 @@ async function messageProbes(): Promise<void> {
     "ProbeMessage.b is declared",
   );
   const labelsFile = join(transportSeed, "labels.ts");
-  const labelReceiver = (b: string, labels = 'import { Labels } from "./labels.ts";') =>
+  const frozenLabels = 'export const Labels = Object.freeze({ A: "a", B: "b", C: "c" });\n';
+  const labelReceiver = (b: string, extraImports = "") =>
     [
       'import type { ProbeMessage } from "./messages.ts";',
-      labels,
+      `import { Labels${extraImports} } from "./labels.ts";`,
       "export class Receiver {",
       "  private readonly known = new Set<number>([1]);",
+      "  private readonly table = Labels;",
       "  private state: 'running' | 'stopped' = 'running';",
-      "  handle(message: ProbeMessage): number {",
+      "  handle(message: ProbeMessage, key: 'x' = 'x'): number {",
+      "    const Table = { x: Labels };",
       "    switch (message.type) {",
       "      case Labels.A:",
       "        return 1;",
       `      case ${b}:`,
-      "        return this.known.size;",
+      "        return this.known.size + (key === 'x' && this.state === 'running' ? 0 : Table.x.A.length);",
       "      case Labels.C:",
       "        return 3;",
       "    }",
@@ -889,40 +892,40 @@ async function messageProbes(): Promise<void> {
       "}",
       "",
     ].join("\n");
-  await writeFile(labelsFile, 'export const Labels = Object.freeze({ A: "a", B: "b", C: "c" });\n');
-  await writeFile(receiveFile, labelReceiver("Labels.B"));
+  const labelCase = async (declarations: string, label: string, extraImports = "") => {
+    await writeFile(labelsFile, declarations);
+    await writeFile(receiveFile, labelReceiver(label, extraImports));
+  };
+  const stateTable =
+    'export const ByState = Object.freeze({ running: Object.freeze({ B: "b" }), stopped: Object.freeze({ B: "b" }) });\n';
+  await labelCase(frozenLabels, "Labels.B");
   await ownersMustPass("message cases named by a frozen constant table", messageOpts);
-  await writeFile(
-    labelsFile,
-    'export const Labels = { A: "a", B: "b", C: "c" } as const;\nexport const ByState = { running: "b" } as const;\n',
-  );
-  await writeFile(receiveFile, labelReceiver("Labels.B"));
+  await labelCase(frozenLabels, 'Labels["B"]');
+  await ownersMustPass("message cases named by a frozen table's string key", messageOpts);
+  await labelCase('export const Labels = { A: "a", B: "b", C: "c" } as const;\n', "Labels.B");
   await ownersMustPass("message cases named by an `as const` constant table", messageOpts);
-  await writeFile(
-    receiveFile,
-    labelReceiver(
-      "ByState[this.state as 'running']",
-      'import { Labels, ByState } from "./labels.ts";',
-    ),
-  );
-  await ownersMustFail(
-    "a message case chosen by runtime state instead of a fixed label",
-    messageOpts,
-    "ProbeMessage.b is declared",
-  );
-  await writeFile(labelsFile, 'export let Labels = Object.freeze({ A: "a", B: "b", C: "c" });\n');
-  await writeFile(receiveFile, labelReceiver("Labels.B"));
-  await ownersMustFail(
-    "message cases named by a reassignable table",
-    messageOpts,
-    "ProbeMessage.b is declared",
-  );
-  await writeFile(labelsFile, 'export const Labels = { A: "a", B: "b", C: "c" };\n');
-  await ownersMustFail(
-    "message cases named by an unfrozen table",
-    messageOpts,
-    "ProbeMessage.b is declared",
-  );
+  const unresolved: readonly (readonly [string, string, string, string])[] = [
+    [
+      "state-keyed nested table member",
+      frozenLabels + stateTable,
+      "ByState[this.state].B",
+      ", ByState",
+    ],
+    ["key-computed table member", frozenLabels, "Table[key].B", ""],
+    ["table reached through this", frozenLabels, "this.table.B", ""],
+    ["computed member of a table", frozenLabels, "Labels[key as 'B']", ""],
+    ["optional-chained table member", frozenLabels, "Labels?.B", ""],
+    ["reassignable table", frozenLabels.replace("const", "let"), "Labels.B", ""],
+    ["unfrozen table", 'export const Labels = { A: "a", B: "b", C: "c" };\n', "Labels.B", ""],
+  ];
+  for (const [name, declarations, label, extraImports] of unresolved) {
+    await labelCase(declarations, label, extraImports);
+    await ownersMustFail(
+      `a message case named by a ${name}`,
+      messageOpts,
+      "ProbeMessage.b is declared",
+    );
+  }
   await rm(labelsFile);
   await writeFile(receiveFile, fullReceiver);
   const badSenderMap = await minimalProbeMap(
