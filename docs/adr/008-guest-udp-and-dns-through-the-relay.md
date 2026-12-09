@@ -101,9 +101,12 @@ does not defend against a malicious operator or DNS spoofing between relay and u
   subject, and pre-authentication leases use the existing admission controls. Every queue is bounded
   by bytes and by records, and an empty datagram counts as a record. Overflow drops whole datagrams,
   as UDP does.
-- **Teardown follows existing fences.** A relay association and the kernel's pending DNS exchanges end
-  with the socket that owns them: on its last descriptor close, on process exit and on runtime
-  disposal, under the same fences as TCP streams.
+- **Teardown follows existing fences.** A relay association belongs to its socket's open file
+  description, not to a process. A descriptor inherited by another process keeps it alive, so it ends
+  only when the last descriptor referring to the socket closes or the runtime is disposed, under the
+  same fences as TCP streams. A pending DNS exchange is cancelled when the socket or connection that
+  asked closes, or the runtime is disposed. A cancelled exchange's late reply is discarded: it reaches
+  no guest and adds no hint.
 
 ## Consequences
 
