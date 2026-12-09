@@ -38,13 +38,19 @@ import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
   AuthorityOpcode,
   DoorbellState,
+  ERRNO_NONE,
   ERRNO_OWNER_LOST,
+  FRAME_LEN_NONE,
+  FrameEof,
   FtruncateFlagBit,
+  KickFlag,
   LANE_PAYLOAD_BYTES,
+  LaneCancel,
   LaneState,
   MAX_FRAMED_WRITE_BYTES,
   MAX_FUSED_READ_BYTES,
   NAMESPACE_EPOCH_DISABLED,
+  OWNER_EPOCH_NONE,
   VfsOpcode,
   WORD_ATTACH_GENERATION,
   WORD_CANCEL,
@@ -319,7 +325,7 @@ export class VfsKernelDispatcher {
         () => {
           if (!state.active || state.cancelController === undefined) return;
           if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
-          Atomics.store(ctrl, WORD_CANCEL, 1);
+          Atomics.store(ctrl, WORD_CANCEL, LaneCancel.REQUESTED);
           interruptRequest(state);
         },
       );
@@ -336,13 +342,13 @@ export class VfsKernelDispatcher {
     }
     let needsDrain = Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY;
     if (!needsDrain) {
-      if (state.port) Atomics.store(ctrl, WORD_KICK_ARMED, 1);
+      if (state.port) Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.ARMED);
       if (Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
-        Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+        Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.DISARMED);
         needsDrain = true;
       } else if (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) {
         // A retired waiter or concurrent ring left the doorbell non-IDLE; drain it once.
-        Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+        Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.DISARMED);
         needsDrain = true;
       }
     }
@@ -422,7 +428,7 @@ export class VfsKernelDispatcher {
       () => {
         if (!state.active || state.cancelController === undefined) return;
         if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
-        Atomics.store(ctrl, WORD_CANCEL, 1);
+        Atomics.store(ctrl, WORD_CANCEL, LaneCancel.REQUESTED);
         interruptRequest(state);
       },
     );
@@ -460,7 +466,7 @@ export class VfsKernelDispatcher {
           () => {
             if (!state.active || state.cancelController === undefined) return;
             if (Atomics.load(ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
-            Atomics.store(ctrl, WORD_CANCEL, 1);
+            Atomics.store(ctrl, WORD_CANCEL, LaneCancel.REQUESTED);
             interruptRequest(state);
           },
         );
@@ -475,10 +481,10 @@ export class VfsKernelDispatcher {
    */
   private startDoorbell(state: AttachedLaneState): void {
     const ctrl = state.view.ctrl;
-    if (state.port) Atomics.store(ctrl, WORD_KICK_ARMED, 1);
+    if (state.port) Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.ARMED);
     const published = Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY;
     if (published || (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state))) {
-      Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+      Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.DISARMED);
       queueMicrotask(() => this.onDoorbell(state));
     }
   }
@@ -504,7 +510,8 @@ export class VfsKernelDispatcher {
     if (
       matched &&
       this.onWatchWake &&
-      Atomics.compareExchange(ctrl, WORD_WATCH_KICK_ARMED, 1, 0) === 1
+      Atomics.compareExchange(ctrl, WORD_WATCH_KICK_ARMED, KickFlag.ARMED, KickFlag.DISARMED) ===
+        KickFlag.ARMED
     ) {
       this.onWatchWake(matched.view.laneId);
     }
@@ -666,7 +673,7 @@ export class VfsKernelDispatcher {
     state.unsubCancel = undefined;
     interruptRequest(state);
     const ctrl = state.view.ctrl;
-    Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+    Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.DISARMED);
     if (state.waitAsyncArmed) {
       Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.SCHEDULED);
       Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
@@ -674,12 +681,16 @@ export class VfsKernelDispatcher {
     if (state.port) state.port.onmessage = null;
     if (wakeGuest) {
       Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
-      Atomics.store(ctrl, WORD_OWNER_EPOCH, 0);
+      Atomics.store(ctrl, WORD_OWNER_EPOCH, OWNER_EPOCH_NONE);
       Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
       Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
       wakeLaneWaiters(ctrl, state.park, state.port);
       wakeWatchWaiters(ctrl, state.park);
-      if (this.onWatchWake && Atomics.compareExchange(ctrl, WORD_WATCH_KICK_ARMED, 1, 0) === 1) {
+      if (
+        this.onWatchWake &&
+        Atomics.compareExchange(ctrl, WORD_WATCH_KICK_ARMED, KickFlag.ARMED, KickFlag.DISARMED) ===
+          KickFlag.ARMED
+      ) {
         this.onWatchWake(state.view.laneId);
       }
     }
@@ -701,7 +712,7 @@ export class VfsKernelDispatcher {
     if (!this.canAdmit(state)) return;
     const ctrl = state.view.ctrl;
     while (true) {
-      Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+      Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.DISARMED);
       Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.DRAINING);
       const seqBefore = Atomics.load(ctrl, WORD_DOORBELL_SEQ);
       this.serviceLaneWake(state);
@@ -714,18 +725,18 @@ export class VfsKernelDispatcher {
       if (prev !== DoorbellState.DRAINING) continue;
       if (this.laneNeedsAnotherPass(state)) continue;
       if (state.port) {
-        Atomics.store(ctrl, WORD_KICK_ARMED, 1);
+        Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.ARMED);
         if (
           Atomics.load(ctrl, WORD_DOORBELL_SEQ) !== seqBefore ||
           Atomics.load(ctrl, WORD_DOORBELL_STATE) !== DoorbellState.IDLE ||
           this.laneNeedsAnotherPass(state)
         ) {
-          Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+          Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.DISARMED);
           continue;
         }
       }
       if (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) {
-        Atomics.store(ctrl, WORD_KICK_ARMED, 0);
+        Atomics.store(ctrl, WORD_KICK_ARMED, KickFlag.DISARMED);
         continue;
       }
       return;
@@ -761,7 +772,7 @@ export class VfsKernelDispatcher {
     if (!this.canAdmit(state)) return false;
     const ctrl = state.view.ctrl;
     const laneState = Atomics.load(ctrl, WORD_STATE);
-    const cancelPending = Atomics.load(ctrl, WORD_CANCEL) !== 0;
+    const cancelPending = Atomics.load(ctrl, WORD_CANCEL) !== LaneCancel.NONE;
     if (!state.active && !this.admissionSealed && laneState === LaneState.REQUEST_READY) {
       return true;
     }
@@ -782,7 +793,7 @@ export class VfsKernelDispatcher {
 
   private serviceLaneWake(state: AttachedLaneState): void {
     const ctrl = state.view.ctrl;
-    const cancelRequested = Atomics.load(ctrl, WORD_CANCEL) !== 0;
+    const cancelRequested = Atomics.load(ctrl, WORD_CANCEL) !== LaneCancel.NONE;
     if (cancelRequested && state.cancelController) {
       state.cancelController.abort();
     }
@@ -828,7 +839,7 @@ export class VfsKernelDispatcher {
       state.lastIncarnation = req.incarnation;
       const ac = new AbortController();
       state.cancelController = ac;
-      if (Atomics.load(ctrl, WORD_CANCEL) !== 0) ac.abort();
+      if (Atomics.load(ctrl, WORD_CANCEL) !== LaneCancel.NONE) ac.abort();
       await this.dispatchOp(state, req, ac.signal);
     } catch (err) {
       if (this.canAdmit(state)) {
@@ -1394,12 +1405,14 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_REPLY_INCARNATION, state.activeIncarnation);
     Atomics.store(ctrl, WORD_FRAME_SEQ, frameSeq);
     Atomics.store(ctrl, WORD_FRAME_LEN, frameLen);
-    Atomics.store(ctrl, WORD_FRAME_EOF, eof ? 1 : 0);
+    Atomics.store(ctrl, WORD_FRAME_EOF, eof ? FrameEof.END : FrameEof.MORE);
     Atomics.store(ctrl, WORD_STATE, LaneState.FRAME_TO_GUEST);
     wakeLaneWaiters(ctrl, state.park, state.port);
     await this.waitForLaneTransition(state, LaneState.IN_PROGRESS, signal);
-    if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === 0) return "retracted";
-    const cancelled = Boolean(signal?.aborted) || Atomics.load(ctrl, WORD_CANCEL) !== 0;
+    if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === OWNER_EPOCH_NONE)
+      return "retracted";
+    const cancelled =
+      Boolean(signal?.aborted) || Atomics.load(ctrl, WORD_CANCEL) !== LaneCancel.NONE;
     if (cancelled) {
       state.cancelController?.abort();
       // Mutually exclusive arbitration against guest's ackReadFrame CAS(FRAME_TO_GUEST -> IN_PROGRESS):
@@ -1429,13 +1442,14 @@ export class VfsKernelDispatcher {
     const ctrl = state.view.ctrl;
     Atomics.store(ctrl, WORD_REPLY_INCARNATION, state.activeIncarnation);
     Atomics.store(ctrl, WORD_FRAME_SEQ, frameSeq);
-    Atomics.store(ctrl, WORD_FRAME_LEN, 0);
+    Atomics.store(ctrl, WORD_FRAME_LEN, FRAME_LEN_NONE);
     Atomics.store(ctrl, WORD_STATE, LaneState.FRAME_TO_GUEST);
     wakeLaneWaiters(ctrl, state.park, state.port);
     await this.waitForLaneTransition(state, LaneState.FRAME_FROM_GUEST, signal);
-    if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === 0) return undefined;
+    if (!this.canAdmit(state) || Atomics.load(ctrl, WORD_OWNER_EPOCH) === OWNER_EPOCH_NONE)
+      return undefined;
     // Mutually exclusive cancellation arbitration against guest's CAS(FRAME_TO_GUEST -> FRAME_FROM_GUEST):
-    if (signal.aborted || Atomics.load(ctrl, WORD_CANCEL) !== 0) {
+    if (signal.aborted || Atomics.load(ctrl, WORD_CANCEL) !== LaneCancel.NONE) {
       state.cancelController?.abort();
       const prev = Atomics.compareExchange(
         ctrl,
@@ -1507,10 +1521,10 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
     storeI64(ctrl, WORD_RES_LO, WORD_RES_HI, resultVal);
     Atomics.store(ctrl, WORD_FRAME_LEN, frameLen);
-    Atomics.store(ctrl, WORD_FRAME_EOF, 1);
+    Atomics.store(ctrl, WORD_FRAME_EOF, FrameEof.END);
     Atomics.store(ctrl, WORD_REPLY_FLAGS, replyFlags);
     Atomics.store(ctrl, WORD_REPLY_EPOCH, replyEpoch);
-    Atomics.store(ctrl, WORD_ERRNO, 0);
+    Atomics.store(ctrl, WORD_ERRNO, ERRNO_NONE);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
     wakeLaneWaiters(ctrl, state.park, state.port);
   }
@@ -1527,8 +1541,8 @@ export class VfsKernelDispatcher {
     state.cancelController = undefined;
     state.frameWaiter = undefined;
     Atomics.store(ctrl, WORD_REPLY_INCARNATION, inc);
-    Atomics.store(ctrl, WORD_FRAME_LEN, 0);
-    Atomics.store(ctrl, WORD_FRAME_EOF, 1);
+    Atomics.store(ctrl, WORD_FRAME_LEN, FRAME_LEN_NONE);
+    Atomics.store(ctrl, WORD_FRAME_EOF, FrameEof.END);
     Atomics.store(ctrl, WORD_REPLY_FLAGS, replyFlags);
     Atomics.store(ctrl, WORD_REPLY_EPOCH, replyEpoch);
     Atomics.store(ctrl, WORD_ERRNO, errno === ERRNO_OWNER_LOST ? ERRNO_OWNER_LOST : errno);

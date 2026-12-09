@@ -1,6 +1,12 @@
 import { FilesystemError, type WatchBatch } from "../core/filesystem.js";
 import { ECANCELED } from "../core/control/errno.js";
 import { isRevoked } from "../core/filesystem-section.js";
+import {
+  OwnerState,
+  RevocationState,
+  REVOCATION_WORD,
+  SECTION_COUNT_WORD,
+} from "../core/shared-fs-cells.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import {
   Int32ArrayConstructor,
@@ -17,11 +23,14 @@ import {
 import { MAX_OPEN_FDS_PER_PROCESS, slotTableByteLength } from "./kernel/slot-table.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
+  ATTACH_GENERATION_UNSET,
   DoorbellState,
   ERRNO_OWNER_LOST,
   LANE_TOTAL_BYTES,
   LaneState,
   NAMESPACE_EPOCH_DISABLED,
+  OWNER_EPOCH_NONE,
+  PIN_DESC_NONE,
   WORD_ATTACH_GENERATION,
   WORD_DOORBELL_STATE,
   WORD_ERRNO,
@@ -169,9 +178,9 @@ export function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpo
   atomicsStore(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
   atomicsStore(ctrl, WORD_OWNER_EPOCH, ownerEpoch);
   atomicsStore(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
-  atomicsStore(ctrl, WORD_ATTACH_GENERATION, 0);
-  atomicsStore(ctrl, WORD_TARGET_GENERATION, 0);
-  atomicsStore(ctrl, WORD_PIN_DESC_ID, 0);
+  atomicsStore(ctrl, WORD_ATTACH_GENERATION, ATTACH_GENERATION_UNSET);
+  atomicsStore(ctrl, WORD_TARGET_GENERATION, ATTACH_GENERATION_UNSET);
+  atomicsStore(ctrl, WORD_PIN_DESC_ID, PIN_DESC_NONE);
   return sab;
 }
 
@@ -203,12 +212,21 @@ export function laneTargetGeneration(sab: SharedArrayBuffer): number {
   return atomicsLoad(new Int32ArrayConstructor(sab, 0, 64), WORD_TARGET_GENERATION);
 }
 
+/** Words of the identity allocator SAB. */
+const IdentityCounter = {
+  NEXT_LANE_ID: 0,
+  NEXT_PID: 1,
+} as const;
+const FIRST_LANE_ID = 1;
+/** Pid 1 is the host root. */
+const FIRST_GUEST_PID = 2;
+
 /** Allocate the 8-byte atomic counter SAB shared by one `SharedFilesystem` instance. */
 export function createIdentityAllocator(): SharedArrayBuffer {
   const sab = new SharedArrayBufferConstructor(8);
   const view = new Int32ArrayConstructor(sab);
-  atomicsStore(view, 0, 1); // next laneId
-  atomicsStore(view, 1, 2); // next pid (pid 1 = host root)
+  atomicsStore(view, IdentityCounter.NEXT_LANE_ID, FIRST_LANE_ID);
+  atomicsStore(view, IdentityCounter.NEXT_PID, FIRST_GUEST_PID);
   return sab;
 }
 
@@ -244,11 +262,11 @@ export function allocateVfsIdentity(options: {
     throw error;
   }
   const counter = new Int32ArrayConstructor(options.allocator);
-  const laneId = atomicsAdd(counter, 0, 1);
-  const pid = options.pid ?? atomicsAdd(counter, 1, 1);
+  const laneId = atomicsAdd(counter, IdentityCounter.NEXT_LANE_ID, 1);
+  const pid = options.pid ?? atomicsAdd(counter, IdentityCounter.NEXT_PID, 1);
   const owner = ((laneId - 1) % (VFS_OWNER_STATE_SLOTS - 1)) + 1;
   const ownerStates = options.ownerStates ?? createOwnerStatesBuffer();
-  atomicsStore(new Int32ArrayConstructor(ownerStates), owner, 1);
+  atomicsStore(new Int32ArrayConstructor(ownerStates), owner, OwnerState.LIVE);
   const sections = new SharedArrayBufferConstructor(4);
   const ownRevocation = new SharedArrayBufferConstructor(4);
   const caller: CallerContext = {
@@ -330,7 +348,7 @@ export function createSiblingVfsIdentity(
 ): VfsIdentity {
   const sab = initializeLane(allocateLane, parent.ownerEpoch);
   const counter = new Int32ArrayConstructor(parent.allocator);
-  const laneId = atomicsAdd(counter, 0, 1);
+  const laneId = atomicsAdd(counter, IdentityCounter.NEXT_LANE_ID, 1);
   return {
     owner: parent.owner,
     laneId,
@@ -353,7 +371,7 @@ export function createSiblingVfsIdentity(
 export function wakeVfsLaneLost(identity: Pick<VfsIdentity, "sab">, park?: Int32Array): void {
   const ctrl = new Int32Array(identity.sab, 0, 64);
   Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
-  Atomics.store(ctrl, WORD_OWNER_EPOCH, 0);
+  Atomics.store(ctrl, WORD_OWNER_EPOCH, OWNER_EPOCH_NONE);
   Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
   Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
   wakeLaneWaiters(ctrl, park);
@@ -372,17 +390,27 @@ export function isVfsIdentityRevoked(identity: VfsIdentity): boolean {
  */
 export function isVfsTemplateRevoked(template: VfsIdentity): boolean {
   const runtime = template.revocations[0];
-  return runtime !== undefined && Atomics.load(new Int32Array(runtime), 0) !== 0;
+  return (
+    runtime !== undefined &&
+    Atomics.load(new Int32Array(runtime), REVOCATION_WORD) !== RevocationState.LIVE
+  );
 }
 
 /** Synchronously fence and wake a `VfsIdentity` (safe from page or guest worker). */
 export function revokeVfsIdentity(identity: VfsIdentity): void {
   const ownRevocation = identity.revocations[identity.revocations.length - 1];
   // A later revoke must never undo a reap: quiescence would then join abandoned sections.
-  if (ownRevocation) Atomics.compareExchange(new Int32Array(ownRevocation), 0, 0, 1);
+  if (ownRevocation) {
+    Atomics.compareExchange(
+      new Int32Array(ownRevocation),
+      REVOCATION_WORD,
+      RevocationState.LIVE,
+      RevocationState.REVOKED,
+    );
+  }
   const states = new Int32Array(identity.ownerStates);
   if (identity.owner < states.length) {
-    Atomics.store(states, identity.owner, 2);
+    Atomics.store(states, identity.owner, OwnerState.REVOKED);
   }
   wakeVfsLaneLost(identity);
 }
@@ -391,8 +419,10 @@ export function revokeVfsIdentity(identity: VfsIdentity): void {
 export function reapVfsIdentity(identity: VfsIdentity): void {
   revokeVfsIdentity(identity);
   const ownRevocation = identity.revocations[identity.revocations.length - 1];
-  if (ownRevocation) Atomics.store(new Int32Array(ownRevocation), 0, 2);
-  Atomics.notify(new Int32Array(identity.sections), 0);
+  if (ownRevocation) {
+    Atomics.store(new Int32Array(ownRevocation), REVOCATION_WORD, RevocationState.REAPED);
+  }
+  Atomics.notify(new Int32Array(identity.sections), SECTION_COUNT_WORD);
 }
 
 /**
@@ -406,15 +436,17 @@ export async function waitForVfsQuiescence(identity: VfsIdentity): Promise<void>
   const cells = new Int32Array(identity.sections);
   const ownRevocation = identity.revocations[identity.revocations.length - 1];
   const revocation = ownRevocation ? new Int32Array(ownRevocation) : undefined;
-  const reaped = () => revocation !== undefined && Atomics.load(revocation, 0) === 2;
+  const reaped = () =>
+    revocation !== undefined &&
+    Atomics.load(revocation, REVOCATION_WORD) === RevocationState.REAPED;
   for (;;) {
-    const observed = Atomics.load(cells, 0);
+    const observed = Atomics.load(cells, SECTION_COUNT_WORD);
     if (!observed || reaped()) return;
-    const waiting = atomicsWaitAsync(cells, 0, observed);
+    const waiting = atomicsWaitAsync(cells, SECTION_COUNT_WORD, observed);
     // A reap may notify between the check and registration without changing an abandoned
     // count. Recheck after registration and release that waiter too.
     if (reaped()) {
-      Atomics.notify(cells, 0);
+      Atomics.notify(cells, SECTION_COUNT_WORD);
       return;
     }
     if (waiting.async) await waiting.value;

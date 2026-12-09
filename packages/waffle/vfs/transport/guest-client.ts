@@ -112,6 +112,10 @@ import {
   loadI64,
   storeI64,
   type LaneView,
+  LaneCancel,
+  KickFlag,
+  PIN_DESC_NONE,
+  GUEST_FRAME_SEQ_START,
 } from "./lane-layout.js";
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
@@ -190,7 +194,7 @@ export class VfsGuestClient {
       return;
     }
     if (!this.attachReady) return;
-    atomicsStore(this.view.ctrl, WORD_CANCEL, 1);
+    atomicsStore(this.view.ctrl, WORD_CANCEL, LaneCancel.REQUESTED);
     this.ringDoorbell();
   }
 
@@ -228,7 +232,7 @@ export class VfsGuestClient {
     );
     if (!snapshot) return undefined;
     if (!this.isLaneAdmitted()) {
-      atomicsCompareExchange(this.pinCtrl, WORD_PIN_DESC_ID, snapshot.descId, 0);
+      atomicsCompareExchange(this.pinCtrl, WORD_PIN_DESC_ID, snapshot.descId, PIN_DESC_NONE);
       return undefined;
     }
     this.activePinDescId = snapshot.descId;
@@ -240,7 +244,7 @@ export class VfsGuestClient {
     const active = this.activePinDescId;
     this.activePinDescId = 0;
     if (active !== 0) {
-      atomicsCompareExchange(this.pinCtrl, WORD_PIN_DESC_ID, active, 0);
+      atomicsCompareExchange(this.pinCtrl, WORD_PIN_DESC_ID, active, PIN_DESC_NONE);
       return;
     }
     if (this.isLaneAdmitted()) {
@@ -1291,8 +1295,8 @@ export class VfsGuestClient {
     storeI64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, arg2);
     atomicsStore(ctrl, WORD_FRAME_LEN, frameLen);
     atomicsStore(ctrl, WORD_AUX_LEN, auxLen);
-    atomicsStore(ctrl, WORD_CANCEL, 0);
-    atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, 0);
+    atomicsStore(ctrl, WORD_CANCEL, LaneCancel.NONE);
+    atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, GUEST_FRAME_SEQ_START);
     atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
     atomicsStore(ctrl, WORD_STATE, LaneState.REQUEST_READY);
     this.ringDoorbell();
@@ -1308,7 +1312,10 @@ export class VfsGuestClient {
       DoorbellState.SCHEDULED,
     );
     if (prev === DoorbellState.IDLE) atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
-    if (atomicsCompareExchange(ctrl, WORD_KICK_ARMED, 1, 0) === 1) {
+    if (
+      atomicsCompareExchange(ctrl, WORD_KICK_ARMED, KickFlag.ARMED, KickFlag.DISARMED) ===
+      KickFlag.ARMED
+    ) {
       postPortMessage(this.port, 0);
     }
   }
@@ -1374,12 +1381,12 @@ export class VfsGuestClient {
       }
       if (this.replyWake === finish) {
         this.replyWake = undefined;
-        atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, 0);
+        atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.DISARMED);
       }
       waiter.resolve();
     };
     this.replyWake = finish;
-    atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, 1);
+    atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.ARMED);
     if (this.ownerLost || atomicsLoad(ctrl, WORD_WAIT_SEQ) !== seq) {
       finish();
       return;
