@@ -205,6 +205,8 @@ export const enforcedModules = [
   "thread/lane.ts",
   "thread/protocol.ts",
   "browser/worker.ts",
+  "browser/worker/contracts.ts",
+  "browser/worker/completion.ts",
   "browser/worker/job-stop.ts",
   "browser/worker/process-bindings.ts",
   "browser/worker/preview1.ts",
