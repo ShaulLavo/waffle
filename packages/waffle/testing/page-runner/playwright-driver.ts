@@ -210,10 +210,10 @@ export class PlaywrightDriver implements Driver {
       throw error;
     }
   }
-  stop(): Promise<DriverCleanup> {
-    return (this.stopping ??= this.stopOnce());
+  stop(signal?: AbortSignal): Promise<DriverCleanup> {
+    return (this.stopping ??= this.stopOnce(signal));
   }
-  private async stopOnce(): Promise<DriverCleanup> {
+  private async stopOnce(signal: AbortSignal | undefined): Promise<DriverCleanup> {
     let failures: unknown[] = [];
     try {
       const results = await Promise.allSettled(
@@ -224,7 +224,7 @@ export class PlaywrightDriver implements Driver {
       failures.push(error);
     }
     try {
-      await this.lifecycle.close();
+      await this.lifecycle.close(signal);
       await Promise.allSettled(this.evaluations);
     } catch (error) {
       failures.push(error);
