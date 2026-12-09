@@ -450,7 +450,8 @@ export function createVfsDescriptorControl(
     },
     withGrantRights: (checks, run) => {
       let requirements: readonly GrantRequirement[] = [];
-      for (const { handle, right, anyOf } of checks) {
+      for (let i = 0; i < checks.length; i++) {
+        const { handle, right, anyOf } = checks[i]!;
         const info = host.inspectOpenHandle(handle);
         if (!info) continue;
         const incarnation = info.slotIncarnation ?? 0;

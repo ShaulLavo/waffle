@@ -704,7 +704,8 @@ export class DescriptorTable {
     const control = this.#control;
     if (!control) return run();
     let kernelChecks: readonly GrantRightCheck[] = [];
-    for (const { entry, right, anyOf } of checks) {
+    for (let i = 0; i < checks.length; i++) {
+      const { entry, right, anyOf } = checks[i]!;
       const handle = resourceHandle(entry.resource);
       if (handle === undefined || descriptorKernelFd(entry) === undefined) continue;
       kernelChecks = kernelChecks.concat({ handle, right, anyOf });
