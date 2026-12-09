@@ -312,7 +312,8 @@ const CLOSE_ENTRY_INCARNATION = 4;
 
 /**
  * Close `slots` in as few `CLOSE_MANY` requests as the lane payload allows; a slot already
- * closed or replaced is skipped. Every request is sent, then the first refusal is thrown.
+ * closed or replaced is skipped. A refused request does not stop the later ones; the first
+ * refusal is thrown once all are sent.
  */
 export function closeSlots(client: VfsGuestClient, slots: readonly SlotClose[], capacity: number) {
   const perRequest = Math.floor(capacity / CLOSE_ENTRY_BYTES);

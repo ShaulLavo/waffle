@@ -150,13 +150,13 @@ export interface DescriptorRightCheck {
   readonly right: bigint;
   readonly anyOf?: boolean;
 }
-/** Per-binding attributes a new descriptor starts with. */
 /** The rights `pipe()` grants its two ends; both ends share one close-on-exec flag. */
 export interface PipeRights {
   readonly readBase: bigint;
   readonly writeBase: bigint;
   readonly cloexec?: boolean;
 }
+/** Per-binding attributes a new descriptor starts with. */
 export interface DescriptorRights {
   rightsBase: bigint;
   rightsInheriting: bigint;

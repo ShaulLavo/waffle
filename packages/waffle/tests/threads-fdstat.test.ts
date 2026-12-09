@@ -9,8 +9,9 @@ import { guestModule, i32, call, store } from "./threads-guest-module.ts";
 const rightsBase = 0xfedcba9876543210n;
 const rightsInheriting = 0x8123456789abcdefn;
 // A pipe end or host stream holds a kernel slot whose grant keeps only what its kind can serve:
-// `rightsBase` less path, seek, tell and rights above the WASI set, less `fd_write` for a read
-// end and plus `sock_accept` for a host stream. Neither passes on inheriting rights.
+// `rightsBase` less path, seek, tell and rights above the WASI set, plus `sock_accept` for a
+// host stream. Neither passes on inheriting rights. `rightsBase` holds no `fd_write`, so the
+// direction cut is pinned in endpoint-grants.test.ts.
 const pipeReadGrant = { base: 0x1040_0010n, inheriting: 0n };
 const hostStreamGrant = { base: 0x3040_0010n, inheriting: 0n };
 const fileRightsBase = RIGHTS_ALL & 0x1a5a5a5an;
