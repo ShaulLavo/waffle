@@ -7,7 +7,6 @@ import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
 import { GraphicsMessage } from "../browser/display/protocol.js";
 import { NetRequestType } from "../browser/net/protocol.js";
 import { GuestCommand } from "../thread/protocol.js";
-import { OpfsIoKind } from "../vfs/diskfs/opfs-layout.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
@@ -104,7 +103,6 @@ const TABLES: Readonly<Record<string, object>> = {
   SignalDispatchKind,
   VfsSlotKind: SlotKind,
   NetRequestType,
-  OpfsIoKind,
   GraphicsMessage,
   GuestCommand,
 };

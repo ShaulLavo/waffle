@@ -1,8 +1,11 @@
-import { objectFreeze } from "../../proc/intrinsics/core.js";
 import { MAX_EXTENT_ID } from "./format.js";
 
-/** The `kind` of each request the page posts to the OPFS I/O Worker. */
-export const OpfsIoKind = objectFreeze({
+/**
+ * The `kind` of each request the page posts to the OPFS I/O Worker. The page graph imports this
+ * module, so it freezes with the global `Object.freeze` instead of the captured runtime intrinsic;
+ * no guest code reaches it.
+ */
+export const OpfsIoKind = Object.freeze({
   OPEN: "open",
   PROVISION: "provision",
   READ: "read",
