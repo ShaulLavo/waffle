@@ -34,6 +34,10 @@ import {
 } from "../scripts/owned-command.ts";
 import { buildSignalFixtures } from "../tests/signal-libc-tooling.ts";
 import {
+  buildRustSysrootFixtures,
+  RUST_CWD_COMMAND_WASM,
+} from "../scripts/build-rust-sysroot-fixtures.ts";
+import {
   buildForkFixtures,
   forkCachedArtifacts,
   optimizeForkArtifact,
@@ -408,29 +412,10 @@ async function buildFixtures(): Promise<void> {
       });
     },
     async () => {
-      await run([
-        process.env.RUSTC ?? "rustc",
-        "--edition=2024",
-        "--target=wasm32-wasip1",
-        "-O",
-        "-C",
-        "link-self-contained=no",
-        "-C",
-        "linker-flavor=gcc",
-        "-C",
-        `linker=${join(sdk, "bin/clang")}`,
-        "-C",
-        "link-arg=--target=wasm32-wasip1",
-        "-C",
-        `link-arg=--sysroot=${sysroot}`,
-        "-C",
-        "link-arg=-Wl,--max-memory=268435456",
-        "-C",
-        `link-arg=${commandCwdObject}`,
-        join(repo, "tests/fixtures/command-cwd-rust.rs"),
-        "-o",
-        join(root, "command-cwd-rust.wasm"),
-      ]);
+      // The pinned Rust producer links the same sysroot and startup object as the C twin.
+      const rust = join(root, "rust-sysroot-fixtures");
+      await buildRustSysrootFixtures(rust, controller.signal);
+      await copyFile(join(rust, RUST_CWD_COMMAND_WASM), join(root, "command-cwd-rust.wasm"));
       await runOwnedToolOp({
         kind: "optimize-command-cwd",
         source: join(root, "command-cwd-rust.wasm"),
@@ -1263,13 +1248,23 @@ async function runCommandHarnessProof(
   ];
   if (pwd !== undefined) args.push("--env", `PWD=${pwd}`);
   args.push("--", wasmPath);
+  const directory = join(preopenRoot, cwd);
+  for (const step of ["ctor", "main"]) {
+    rmSync(join(directory, `${step}-to.txt`), { force: true });
+    writeFileSync(join(directory, `${step}-from.txt`), step);
+  }
   const result = await capture(args);
   assertCompleted(result);
   const expectedPwd = pwd ?? "<unset>";
   assert.equal(
     result.stdout,
-    `ctor_cwd=${cwd}\nctor_rel=deep-node\nmain_cwd=${cwd}\nmain_rel=deep-node\npwd=${expectedPwd}\n`,
+    `ctor_cwd=${cwd}\nctor_rel=deep-node\nctor_rename=0\nmain_cwd=${cwd}\nmain_rel=deep-node\n` +
+      `main_rename=0\npwd=${expectedPwd}\n`,
   );
+  for (const step of ["ctor", "main"]) {
+    assert.equal(readFileSync(join(directory, `${step}-to.txt`), "utf8"), step);
+    assert.equal(existsSync(join(directory, `${step}-from.txt`)), false);
+  }
 }
 
 const commandCwdGuests = [

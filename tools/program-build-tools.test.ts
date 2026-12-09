@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -18,6 +18,7 @@ import {
   waffleLibcProfileImports,
   wasiBuildConfiguration,
   wasiBuildEnvironment,
+  wasiCargoEnvironment,
   wasiSysrootCommand,
   type WasiBuildRecipe,
 } from "./program-build-tools.ts";
@@ -29,18 +30,22 @@ const realPinJson = readFileSync(
   "utf8",
 );
 
+/** A fake installer: writes each target's output contract under the requested triple. */
 function fixtureBuilderScript(extra = ""): string {
-  const outputLines = wasiSysrootOutputs
+  const outputs = wasiSysrootOutputs("wasm32-wasip1").map((rel) =>
+    rel.replace("/wasm32-wasip1/", "/$target/"),
+  );
+  const outputLines = outputs
     .map((rel) => {
       const base = rel.split("/").at(-1)!;
-      const body = rel === "lib/wasm32-wasip1/libc.a" ? "fixture archive" : `fixture ${base}`;
+      const body = base === "libc.a" ? "fixture archive" : `fixture ${base}`;
       return `[[ "\${OMIT_OBJECT:-}" == ${JSON.stringify(base)} ]] || { mkdir -p "$(dirname "$1/${rel}")"; printf ${JSON.stringify(body)} > "$1/${rel}"; }`;
     })
     .concat(
-      `mkdir -p "$1/share/wasm32-wasip1" && printf ${JSON.stringify(`${wasiSysrootOutputs.join("\n")}\n`)} > "$1/share/wasm32-wasip1/sysroot-outputs.txt"`,
+      `mkdir -p "$1/share/$target" && printf '%s\\n' ${outputs.map((rel) => `"${rel}"`).join(" ")} > "$1/share/$target/sysroot-outputs.txt"`,
     )
     .join("\n");
-  return `#!/bin/bash\nset -eu\n[[ ! -e "$1" ]]\nprintf 'build\\n' >> "$PWD/builds"\n${extra}\n${outputLines}\n`;
+  return `#!/bin/bash\nset -eu\n[[ "$1" == --target ]]\ntarget=$2\nshift 2\n[[ ! -e "$1" ]]\nprintf 'build\\n' >> "$PWD/builds"\n${extra}\n${outputLines}\n`;
 }
 
 function fixture(run: (root: string, recipe: WasiBuildRecipe) => void) {
@@ -128,6 +133,30 @@ test("changing the pinned wasi-libc manifest builds a fresh output instead of ac
     assert.notEqual(previous.sysroot, changed.sysroot);
     wasiBuildEnvironment(recipe, ".build/guest");
     assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\n");
+  });
+});
+
+test("a threads recipe installs the pinned threads sysroot into its own cache entry", () => {
+  fixture((root, recipe) => {
+    const single = wasiBuildConfiguration(recipe);
+    const threadsRecipe: WasiBuildRecipe = { ...recipe, target: "wasm32-wasip1-threads" };
+    const threads = wasiBuildConfiguration(threadsRecipe, { commandCwd: true });
+    assert.notEqual(threads.identity, single.identity);
+    assert.equal(
+      threads.commandCwdObject,
+      resolve(threads.sysroot, "lib/wasm32-wasip1-threads/waffle-command-cwd.o"),
+    );
+    const [command, args] = wasiSysrootCommand(threadsRecipe);
+    execFileSync(command, args, { cwd: root, env: recipe.env, stdio: "pipe" });
+    assert.equal(
+      readFileSync(resolve(threads.sysroot, "lib/wasm32-wasip1-threads/libc.a"), "utf8"),
+      "fixture archive",
+    );
+    assert.ok(!existsSync(single.sysroot));
+    assert.throws(
+      () => wasiCargoEnvironment(threadsRecipe, ".build/guest"),
+      /Cargo program builds link the wasm32-wasip1 sysroot/,
+    );
   });
 });
 
@@ -431,14 +460,14 @@ test("explicit sysroot override verifies recipes, routes canonical overrides thr
     // Tampered adjacent recipe.sha256 fails closed.
     const canonicalDir = resolve(root, "canonical-copy");
     const canonicalSysroot = resolve(canonicalDir, "sysroot");
-    for (const rel of wasiSysrootOutputs) {
+    for (const rel of wasiSysrootOutputs()) {
       const full = resolve(canonicalSysroot, rel);
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, "ok");
     }
     const canonicalManifest = resolve(canonicalSysroot, "share/wasm32-wasip1/sysroot-outputs.txt");
     mkdirSync(dirname(canonicalManifest), { recursive: true });
-    writeFileSync(canonicalManifest, `${wasiSysrootOutputs.join("\n")}\n`);
+    writeFileSync(canonicalManifest, `${wasiSysrootOutputs().join("\n")}\n`);
     writeFileSync(resolve(canonicalDir, "recipe.sha256"), "mismatch");
     const [mismatchCmd, mismatchArgs] = wasiSysrootCommand({
       ...baseRecipe,

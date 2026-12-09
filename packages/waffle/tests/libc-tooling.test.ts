@@ -18,11 +18,22 @@ import { createDeterministicTarGz, readDeterministicTarGzEntries } from "../../.
 import {
   hasSysrootOutputs,
   installWasiLibcSysroot,
+  parseWasiLibcPin,
   wasiSysrootOutputs,
+  type WasiTarget,
 } from "../../../tools/wasi-libc-install.ts";
 import { runOwned } from "../scripts/owned-command.ts";
 
 const repo = resolve(import.meta.dir, "..");
+const pinText = readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8");
+const pin = parseWasiLibcPin(pinText);
+
+/** The real pin with one sysroot's SHA-256 replaced, for fixture archives. */
+function pinWithSysrootSha(sha256: string, target: WasiTarget = "wasm32-wasip1"): string {
+  const raw = JSON.parse(pinText) as { sysroots: Record<string, Record<string, string>> };
+  const sysroots = { ...raw.sysroots, [target]: { ...raw.sysroots[target], sha256 } };
+  return `${JSON.stringify({ ...raw, sysroots }, null, 2)}\n`;
+}
 // The SDK build script uses Linux setsid and GNU timeout.
 const toolingTest = process.platform === "linux" ? test : test.skip;
 function alive(pid: number): boolean {
@@ -83,7 +94,8 @@ elif [[ "\${FAIL_INSTALL:-0}" == 1 ]]; then
 else
   printf "%s" "\${TMPDIR:-/tmp}" > "$PROBE/tmpdir"
   touch "\${TMPDIR:-/tmp}/$MARKER"
-  output="$3"
+  [[ "$2 $3" == "--target wasm32-wasip1" ]]
+  output="$5"
   mkdir -p "$output/lib/wasm32-wasip1"
   printf 'stub' > "$output/lib/wasm32-wasip1/libc.a"
 fi`,
@@ -215,7 +227,7 @@ toolingTest(
     const crossScratch = mkdtempSync(join(altBase, "waffle-libc-cross-scratch-"));
     const crossOutput = join(f.root, "cross-sysroot");
     try {
-      const tarEntries = wasiSysrootOutputs
+      const tarEntries = wasiSysrootOutputs()
         .map((rel) => ({
           path: `sysroot/${rel}`,
           bytes: Buffer.from(`cross:${rel}\n`),
@@ -224,7 +236,7 @@ toolingTest(
         .concat([
           {
             path: "sysroot/share/wasm32-wasip1/sysroot-outputs.txt",
-            bytes: Buffer.from(`${wasiSysrootOutputs.join("\n")}\n`),
+            bytes: Buffer.from(`${wasiSysrootOutputs().join("\n")}\n`),
             mode: 0o644,
           },
         ]);
@@ -242,14 +254,7 @@ toolingTest(
         readFileSync(join(repo, "scripts/build-wasi-libc.sh")),
         { mode: 0o755 },
       );
-      const pin = JSON.parse(readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8")) as Record<
-        string,
-        unknown
-      >;
-      writeFileSync(
-        join(isolatedWaffle, "scripts/wasi-libc.json"),
-        `${JSON.stringify({ ...pin, sysrootSha256: archiveSha }, null, 2)}\n`,
-      );
+      writeFileSync(join(isolatedWaffle, "scripts/wasi-libc.json"), pinWithSysrootSha(archiveSha));
       for (const tool of ["tar-gz.ts", "ci-release-download.ts", "wasi-libc-install.ts"]) {
         writeFileSync(
           join(isolatedWaffle, "tooling/program", tool),
@@ -466,20 +471,93 @@ function makeRawTarHeader(
   return header;
 }
 
-function makeFakeSysrootTarGz(): Buffer {
-  const entries = wasiSysrootOutputs
+function makeFakeSysrootTarGz(target: WasiTarget = "wasm32-wasip1"): Buffer {
+  const entries = wasiSysrootOutputs(target)
     .map((rel) => ({
       path: `sysroot/${rel}`,
       bytes: Buffer.from(`fake-${rel}`),
       mode: 0o644,
     }))
     .concat({
-      path: "sysroot/share/wasm32-wasip1/sysroot-outputs.txt",
-      bytes: Buffer.from(`${wasiSysrootOutputs.join("\n")}\n`),
+      path: `sysroot/share/${target}/sysroot-outputs.txt`,
+      bytes: Buffer.from(`${wasiSysrootOutputs(target).join("\n")}\n`),
       mode: 0o644,
     });
   return createDeterministicTarGz(entries);
 }
+
+toolingTest(
+  "the installer installs the requested target's sysroot and checks its contract",
+  async () => {
+    const f = fixture();
+    try {
+      const waffleDir = join(f.root, "waffle-threads");
+      mkdirSync(join(waffleDir, "scripts"), { recursive: true });
+      const threads = makeFakeSysrootTarGz("wasm32-wasip1-threads");
+      const threadsSha = createHash("sha256").update(threads).digest("hex");
+      writeFileSync(
+        join(waffleDir, "scripts/wasi-libc.json"),
+        pinWithSysrootSha(threadsSha, "wasm32-wasip1-threads"),
+      );
+      const archivePath = join(f.root, "threads.tar.gz");
+      writeFileSync(archivePath, threads);
+      const env = {
+        ...process.env,
+        WASI_SDK_PATH: join(f.root, "sdk"),
+        WAFFLE_WASI_LIBC_ARCHIVE: archivePath,
+      };
+      const output = join(f.root, "threads-sysroot");
+      await installWasiLibcSysroot(waffleDir, output, env, { target: "wasm32-wasip1-threads" });
+      expect(hasSysrootOutputs(output, "wasm32-wasip1-threads")).toBe(true);
+      expect(hasSysrootOutputs(output)).toBe(false);
+
+      // The threads archive's SHA-256 does not authorize it as the default target's sysroot.
+      await expect(installWasiLibcSysroot(waffleDir, join(f.root, "wrong"), env)).rejects.toThrow(
+        "Waffle sysroot SHA-256 mismatch",
+      );
+      expect(existsSync(join(f.root, "wrong"))).toBe(false);
+
+      // A default-target archive pinned under the threads asset fails the threads output contract.
+      const single = makeFakeSysrootTarGz();
+      writeFileSync(
+        join(waffleDir, "scripts/wasi-libc.json"),
+        pinWithSysrootSha(
+          createHash("sha256").update(single).digest("hex"),
+          "wasm32-wasip1-threads",
+        ),
+      );
+      writeFileSync(archivePath, single);
+      await expect(
+        installWasiLibcSysroot(waffleDir, join(f.root, "mislabelled"), env, {
+          target: "wasm32-wasip1-threads",
+        }),
+      ).rejects.toThrow("Missing producer output contract: share/wasm32-wasip1-threads");
+      expect(existsSync(join(f.root, "mislabelled"))).toBe(false);
+    } finally {
+      f.cleanup();
+    }
+  },
+);
+
+test("the pin names both sysroots of one tag", () => {
+  expect(Object.keys(pin.sysroots).toSorted()).toEqual(["wasm32-wasip1", "wasm32-wasip1-threads"]);
+  for (const [target, sysroot] of Object.entries(pin.sysroots)) {
+    expect(sysroot.target as string).toBe(target);
+    expect(sysroot.asset).toBe(`waffle-sysroot-${pin.tag}-${target}.tar.gz`);
+    expect(sysroot.url).toBe(
+      `https://github.com/${pin.repository}/releases/download/${pin.tag}/${sysroot.asset}`,
+    );
+  }
+  const raw = JSON.parse(pinText) as Record<string, unknown>;
+  const sysroots = raw.sysroots as Record<string, unknown>;
+  const single = { "wasm32-wasip1": sysroots["wasm32-wasip1"] };
+  expect(() => parseWasiLibcPin(JSON.stringify({ ...raw, sysroots: single }))).toThrow(
+    "sysroots must name exactly wasm32-wasip1, wasm32-wasip1-threads",
+  );
+  const legacy = { ...raw, sysrootAsset: "a.tar.gz", sysrootSha256: "0".repeat(64) };
+  delete (legacy as Record<string, unknown>).sysroots;
+  expect(() => parseWasiLibcPin(JSON.stringify(legacy))).toThrow("sysroots must be an object");
+});
 
 toolingTest(
   "installWasiLibcSysroot does not replace an empty destination created during download",
@@ -490,13 +568,7 @@ toolingTest(
       mkdirSync(join(waffleDir, "scripts"), { recursive: true });
       const tarball = makeFakeSysrootTarGz();
       const sha = createHash("sha256").update(tarball).digest("hex");
-      const basePin = JSON.parse(
-        readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8"),
-      ) as Record<string, string>;
-      writeFileSync(
-        join(waffleDir, "scripts/wasi-libc.json"),
-        `${JSON.stringify({ ...basePin, sysrootSha256: sha }, null, 2)}\n`,
-      );
+      writeFileSync(join(waffleDir, "scripts/wasi-libc.json"), pinWithSysrootSha(sha));
       const assetApiUrl = "https://api.github.com/repos/ShaulLavo/wasi-libc/releases/assets/99";
       for (const mode of ["public", "ci"] as const) {
         const destination = join(f.root, `race-output-${mode}`);
@@ -515,7 +587,7 @@ toolingTest(
               fetch: async (input) => {
                 if (input.includes("/releases/tags/")) {
                   return Response.json({
-                    assets: [{ name: basePin.sysrootAsset, url: assetApiUrl }],
+                    assets: [{ name: pin.sysroots["wasm32-wasip1"].asset, url: assetApiUrl }],
                   });
                 }
                 // Simulate another actor creating an empty directory at destination during asset download.
@@ -704,12 +776,9 @@ test("strict tar reader enforces complete framing, octal sizes, PAX consumption,
     );
     const badArchivePath = join(f.root, "outside-dir.tar.gz");
     writeFileSync(badArchivePath, badTar);
-    const basePin = JSON.parse(
-      readFileSync(join(repo, "scripts/wasi-libc.json"), "utf8"),
-    ) as Record<string, string>;
     writeFileSync(
       join(waffleDir, "scripts/wasi-libc.json"),
-      `${JSON.stringify({ ...basePin, sysrootSha256: createHash("sha256").update(badTar).digest("hex") }, null, 2)}\n`,
+      pinWithSysrootSha(createHash("sha256").update(badTar).digest("hex")),
     );
     await expect(
       installWasiLibcSysroot(waffleDir, join(f.root, "out-bad-dir"), {

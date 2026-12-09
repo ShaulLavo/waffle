@@ -12,9 +12,9 @@ import { announcePipe } from "./owner-page-helpers.js";
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
 export const cThreadArtifactSha256 =
-  "3f8429eaf1e1e54fbefb843e9777eff9eb9b4a7653fc14745f96120c5197fee7";
+  "c51a51ddd350b32662ef771c09a10a9e95a3e251f8eda6d366b1e69725aa74c8";
 export const cThreadReceiptSha256 =
-  "eccb6d2787930071b79766bcec7f9c2f318c960f4f3755e171c399b8a50e3742";
+  "f9caaab3fe322365c79f45268988cedee457f05cc2168b7e9d1a79f11bb88343";
 export const threadGuestControlBytes =
   WAIT_REGISTRATION_WORDS * Int32Array.BYTES_PER_ELEMENT +
   THREAD_TERMINAL_SIGNAL_BYTES +

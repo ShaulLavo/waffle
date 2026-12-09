@@ -134,11 +134,22 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     packageName: "waffle",
     producer: "rust-command",
     commands: ["command-cwd-rust"],
-    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    buildRoute: "packages/waffle/scripts/build-rust-sysroot-fixtures.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: ["packages/waffle/tests/fixtures/command-cwd-rust.rs"],
-    note: "Final-link Rust command proof linked against patched sysroot + waffle-command-cwd.o.",
+    note: "Pinned Rust 1.98.1 command linked with -Clink-self-contained=no against the Waffle sysroot's CRT + waffle-command-cwd.o.",
+  },
+  {
+    id: "waffle-rust-thread-sysroot-fixture",
+    packageName: "waffle",
+    producer: "rust-fixture",
+    commands: ["threads-waffle"],
+    buildRoute: "packages/waffle/scripts/build-rust-sysroot-fixtures.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/threads.rs"],
+    note: "Pinned Rust 1.98.1 std::thread fixture linked against the Waffle threads sysroot's CRT + waffle-command-cwd.o, for the front-end thread route.",
   },
   {
     id: "waffle-proof-c-posix-modes",
@@ -396,7 +407,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     buildRoute: "packages/waffle/scripts/build-c-thread-fixture.ts",
     status: "standalone-stock-wasi",
     admissionProfile: "stock-wasi-no-runtime-proc",
-    reason: "wasm32-wasip1-threads fixture uses stock SDK thread sysroot.",
+    reason:
+      "wasm32-wasip1-threads fixture links the pinned Waffle threads sysroot without waffle-command-cwd.o; the current thread route serves only Preview 1 and thread-spawn.",
   },
   {
     id: "waffle-rust-thread-fixture",
@@ -406,7 +418,8 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     buildRoute: "packages/waffle/scripts/build-thread-fixture.ts",
     status: "standalone-stock-wasi",
     admissionProfile: "stock-wasi-no-runtime-proc",
-    reason: "wasm32-wasip1-threads Rust fixture uses stock thread runtime.",
+    reason:
+      "wasm32-wasip1-threads Rust fixture links Rust's bundled wasi-libc for the current thread route, which serves only Preview 1 and thread-spawn.",
   },
   {
     id: "waffle-network-wasm",

@@ -632,6 +632,8 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", ".github/actions/program-optimizer/action.yml")).toBe(true);
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tooling/test-wasi-libc.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/scripts/build-rust-sysroot-fixtures.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/scripts/fixture-sysroot.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tooling/vfs-guest.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/scripts/wasi-libc.json")).toBe(true);
   expect(selected("libc", "packages/waffle/scripts/build-wasi-libc.sh")).toBe(true);
@@ -959,6 +961,9 @@ test("browser selects runners, shared controls and guest fixtures", () => {
     "packages/waffle/tests/fixtures/threads.rs",
     "packages/waffle/scripts/build-thread-fixture.ts",
     "packages/waffle/scripts/build-c-thread-fixture.ts",
+    "packages/waffle/scripts/fixture-sysroot.ts",
+    "packages/waffle/scripts/wasi-libc.json",
+    "tools/wasi-libc-install.ts",
     "packages/waffle/scripts/threads-fixture-producer.test.ts",
     "packages/waffle/thread/runtime-owner.ts",
     "packages/waffle/memory/reservations.ts",

@@ -13,12 +13,14 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  C_THREAD_FIXTURE_IMPORTS,
   C_THREAD_FIXTURE_RECEIPT,
   cThreadCompilerEnvironment,
-  cThreadCompilerInventory,
+  cThreadInputInventory,
   cThreadDependencyPaths,
   verifiedCThreadFixture,
 } from "../scripts/build-c-thread-fixture.ts";
+import { assertExactImports } from "../scripts/fixture-sysroot.ts";
 import { inspectCThreadFixture } from "./c-threads-fixture-inspect.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 
@@ -51,6 +53,16 @@ test("receipt verification fails closed without a compiler or output", () => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("the exact import check names any difference from the expected list", () => {
+  expect(() =>
+    assertExactImports("probe", minimalSharedMemory, ["env.memory:memory"]),
+  ).not.toThrow();
+  expect(() => assertExactImports("probe", minimalSharedMemory, C_THREAD_FIXTURE_IMPORTS)).toThrow(
+    "probe imports differ from the expected list",
+  );
+  expect(() => assertExactImports("probe", minimalSharedMemory, [])).toThrow("actual: env.memory");
 });
 
 test("the inspector rejects truncated Wasm and accepts the shared-memory shape", () => {
@@ -103,22 +115,26 @@ test("dependency parsing preserves escaped paths and compiler continuations", ()
   ]);
 });
 
-test("compiler inventory rejects external, symlinked external and missing inputs", () => {
+test("input inventory splits the wasi-sdk from the sysroot and rejects inputs outside both", () => {
   const directory = mkdtempSync(join(scratchRoot, "c-threads-inputs-"));
   try {
     const sdk = join(directory, "sdk");
+    const sysroot = join(directory, "sysroot");
     mkdirSync(sdk);
+    mkdirSync(sysroot);
     const internal = join(sdk, "header.h");
+    const library = join(sysroot, "libc.a");
     const external = join(directory, "external.h");
     writeFileSync(internal, "stock");
+    writeFileSync(library, "waffle");
     writeFileSync(external, "external");
     symlinkSync(external, join(sdk, "symlink.h"));
-    expect(cThreadCompilerInventory(sdk, [internal, internal])).toHaveLength(1);
-    expect(() => cThreadCompilerInventory(sdk, [external])).toThrow("outside wasi-sdk");
-    expect(() => cThreadCompilerInventory(sdk, [join(sdk, "symlink.h")])).toThrow(
-      "outside wasi-sdk",
-    );
-    expect(() => cThreadCompilerInventory(sdk, [join(sdk, "missing.h")])).toThrow();
+    const split = cThreadInputInventory(sdk, sysroot, [internal, library, internal]);
+    expect(split.compiler.map((file) => file.path)).toEqual(["header.h"]);
+    expect(split.sysroot.map((file) => file.path)).toEqual(["libc.a"]);
+    expect(() => cThreadInputInventory(sdk, sysroot, [external])).toThrow("outside");
+    expect(() => cThreadInputInventory(sdk, sysroot, [join(sdk, "symlink.h")])).toThrow("outside");
+    expect(() => cThreadInputInventory(sdk, sysroot, [join(sdk, "missing.h")])).toThrow();
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
