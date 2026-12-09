@@ -30,7 +30,7 @@ import {
   type MemoryGroupMemberRequest,
   CellFlag,
   REPLY_RESULT_FIRST,
-  REPLY_SEQ,
+  ReplyCell,
   WATCH_FREE,
   WATCH_NONE,
   WATCH_OWNER_SHIFT,
@@ -592,8 +592,8 @@ export class MemoryGroupOwner {
     const reply = member.reply;
     for (let index = REPLY_RESULT_FIRST; index < REPLY_WORDS; index++)
       reply[index] = result[index - REPLY_RESULT_FIRST] ?? 0;
-    Atomics.store(reply, REPLY_SEQ, data.seq | 0);
-    Atomics.notify(reply, REPLY_SEQ);
+    Atomics.store(reply, ReplyCell.Seq, data.seq | 0);
+    Atomics.notify(reply, ReplyCell.Seq);
   }
 
   /** Returns [status, r0..r6]. Exposed for owner-side tests through `request`. */

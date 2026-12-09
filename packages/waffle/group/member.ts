@@ -41,15 +41,13 @@ import {
   type GroupLifetimeMessage,
   type MemoryGroupMemberRequest,
   CellFlag,
-  REPLY_RESULT_FIRST,
-  REPLY_SEQ,
+  ReplyCell,
   WATCH_FREE,
   WATCH_OWNER_SHIFT,
   WatchSlot,
   WATCH_LIVE,
   WATCH_NONE,
   WATCH_SEQUENCE,
-  REPLY_WORDS,
 } from "./protocol.js";
 import { ProcessError } from "../core/control/errors.js";
 import { holdLifetimeArm } from "../core/lifetime.js";
@@ -235,14 +233,21 @@ export function createGroupMember(
     const sent = (seq = (seq % 0x7fffffff) + 1);
     reflectApply(postPort, port, [{ seq: sent, op, args: [a >>> 0, b >>> 0, c >>> 0, d >>> 0] }]);
     for (;;) {
-      const current = atomicsLoad(reply, REPLY_SEQ);
+      const current = atomicsLoad(reply, ReplyCell.Seq);
       if (current === sent) break;
-      atomicsWait(reply, REPLY_SEQ, current, 50);
+      atomicsWait(reply, ReplyCell.Seq, current, 50);
       checkFatal();
     }
-    const out = Array.from({ length: REPLY_WORDS - REPLY_RESULT_FIRST }, (_, offset) =>
-      atomicsLoad(reply, REPLY_RESULT_FIRST + offset),
-    );
+    const out = [
+      atomicsLoad(reply, ReplyCell.Status),
+      atomicsLoad(reply, ReplyCell.R0),
+      atomicsLoad(reply, ReplyCell.R1),
+      atomicsLoad(reply, ReplyCell.R2),
+      atomicsLoad(reply, ReplyCell.R3),
+      atomicsLoad(reply, ReplyCell.R4),
+      atomicsLoad(reply, ReplyCell.R5),
+      atomicsLoad(reply, ReplyCell.R6),
+    ];
     hooks.checkActive();
     return out;
   };

@@ -54,10 +54,20 @@ export interface GroupLifetimeAck {
 
 /** Reply cells: [seq, status, r0..r6]. The owner stores results before publishing seq. */
 export const REPLY_WORDS = 9;
-/** Cell holding the sequence number of the last published reply. */
-export const REPLY_SEQ = 0;
+/** Cells of a reply: the sequence number of the last published reply, then status and r0..r6. */
+export const ReplyCell = {
+  Seq: 0,
+  Status: 1,
+  R0: 2,
+  R1: 3,
+  R2: 4,
+  R3: 5,
+  R4: 6,
+  R5: 7,
+  R6: 8,
+} as const;
 /** First result cell: the status, followed by r0..r6. */
-export const REPLY_RESULT_FIRST = 1;
+export const REPLY_RESULT_FIRST = ReplyCell.Status;
 
 /** Value of the closed and startup-revoked cells. */
 export const CellFlag = {
