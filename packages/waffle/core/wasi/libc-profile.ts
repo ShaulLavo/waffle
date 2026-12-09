@@ -1,6 +1,7 @@
 // The libc profile's `runtime_fs` imports (docs/host-abi.md#libc-profile-imports). Only a guest
 // linked with the profile imports them, so the bootstrap loads this module for that guest alone.
 import type { FileStat } from "../filesystem.js";
+import type { Descriptor } from "../descriptors.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
   RIGHT_FD_FILESTAT_GET,
@@ -129,19 +130,23 @@ function accessIn(
   return dirfdAccessRightsError(entry.rightsInheriting, amode, isDirectory);
 }
 
-function cwdRootAuthorityError(state: WasiState): number {
+/** The root preopen whose grant authorizes a working-directory change, or `ENOTCAPABLE`. */
+function cwdRootAuthority(state: WasiState): Descriptor | number {
   const root = state.descriptors.rootPreopen();
   if (!root || root.resource.kind !== NodeKinds.DIRECTORY || !wasiRooted(state)) return ENOTCAPABLE;
-  return (root.rightsBase & RIGHT_PATH_FILESTAT_GET) !== 0n ? SUCCESS : ENOTCAPABLE;
+  return (root.rightsBase & RIGHT_PATH_FILESTAT_GET) !== 0n ? root : ENOTCAPABLE;
 }
 
 function cwdChdir(state: WasiState, ptr: number, len: number): number {
   const chdir = state.opts.fs.chdir;
   if (!chdir) return ENOSYS;
-  const denied = cwdRootAuthorityError(state);
-  if (denied !== SUCCESS) return denied;
+  const root = cwdRootAuthority(state);
+  if (typeof root === "number") return root;
   const name = wasiReadPathname(state, ptr, len);
-  return chdir.call(state.opts.fs, name);
+  // The kernel checks the root's right again against its slot's current grant.
+  return state.descriptors.withGrantRight(root, RIGHT_PATH_FILESTAT_GET, () =>
+    chdir.call(state.opts.fs, name),
+  );
 }
 
 function cwdFchdir(state: WasiState, fd: number): number {
@@ -149,10 +154,13 @@ function cwdFchdir(state: WasiState, fd: number): number {
   if (!fchdir) return ENOSYS;
   const entry = state.descriptors.get(fd >>> 0);
   if (!entry) return EBADF;
-  if (entry.resource.kind !== NodeKinds.DIRECTORY) return ENOTDIR;
-  const denied = cwdRootAuthorityError(state);
-  if (denied !== SUCCESS) return denied;
-  return fchdir.call(state.opts.fs, entry.resource.handle);
+  const resource = entry.resource;
+  if (resource.kind !== NodeKinds.DIRECTORY) return ENOTDIR;
+  const root = cwdRootAuthority(state);
+  if (typeof root === "number") return root;
+  return state.descriptors.withGrantRight(root, RIGHT_PATH_FILESTAT_GET, () =>
+    fchdir.call(state.opts.fs, resource.handle),
+  );
 }
 
 function cwdGetcwd(state: WasiState, buf: number, capacity: number, used: number): number {

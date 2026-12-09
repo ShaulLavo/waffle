@@ -26,6 +26,7 @@ function isSharedBackingBuffer(buffer: ArrayBufferLike): boolean {
   }
 }
 import {
+  type Descriptor,
   type DescriptorTable,
   type Readiness,
   type Resource,
@@ -98,7 +99,10 @@ export function watchOpen(state: WasiState, fd: number, flags: number, out: numb
   if ((entry.rightsBase & required) !== required) return ENOTCAPABLE;
   const table = watchTable(state);
   if (!table) return ENOTSUP;
-  const id = table.open(resource.handle, (flags & 1) !== 0);
+  // The kernel checks the right again against the slot's current grant when the watch opens.
+  const id = state.descriptors.withGrantRight(entry, required, () =>
+    table.open(resource.handle, (flags & 1) !== 0),
+  );
   // Reacquire after the service round trip; another thread may have grown shared memory.
   state.memory.view().setUint32(out, id, true);
   return SUCCESS;
@@ -269,19 +273,34 @@ function writeLockConflict(
   return SUCCESS;
 }
 
+/** A lockable descriptor and the WASI right its lock request needs (`0n`: none). */
+interface LockDescriptor {
+  readonly entry: Descriptor;
+  readonly resource: Extract<Resource, { kind: "file" | "directory" }>;
+  readonly right: bigint;
+}
+
+/** The WASI right a byte-range lock request of `type` needs: a read lock reads, a write lock writes. */
+function lockRight(isGet: boolean, type: number): bigint {
+  if (isGet) return 0n;
+  if (type === F_RDLCK) return RIGHT_FD_READ;
+  if (type === F_WRLCK) return RIGHT_FD_WRITE;
+  return 0n;
+}
+
 function validateLockDescriptor(
   descriptors: DescriptorTable,
   fd: number,
   isGet: boolean,
   type: number,
-): Extract<Resource, { kind: "file" | "directory" }> | number {
+): LockDescriptor | number {
   const entry = descriptors.get(fd >>> 0);
   if (!entry) return EBADF;
-  if (entry.resource.kind !== NodeKinds.FILE && entry.resource.kind !== NodeKinds.DIRECTORY)
-    return EINVAL;
-  if (!isGet && type === F_RDLCK && !(entry.rightsBase & RIGHT_FD_READ)) return EBADF;
-  if (!isGet && type === F_WRLCK && !(entry.rightsBase & RIGHT_FD_WRITE)) return EBADF;
-  return entry.resource;
+  const resource = entry.resource;
+  if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) return EINVAL;
+  const right = lockRight(isGet, type);
+  if ((entry.rightsBase & right) !== right) return EBADF;
+  return { entry, resource, right };
 }
 
 /** runtime_fs.fd_lock: POSIX (F_GETLK/F_SETLK/F_SETLKW) and OFD byte-range advisory locks. */
@@ -302,8 +321,12 @@ export function fdLock(
   const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
   const out = outPtr >>> 0;
   if (isGet && out + 24 > state.memory.bytes().length) return EFAULT;
-  const resource = validateLockDescriptor(state.descriptors, fd, isGet, type);
-  if (typeof resource === "number") return resource;
+  const lockable = validateLockDescriptor(state.descriptors, fd, isGet, type);
+  if (typeof lockable === "number") return lockable;
+  const resource = lockable.resource;
+  // The kernel checks the right again against the slot's current grant when the request starts.
+  const granted = <T>(run: () => T): T =>
+    lockable.right === 0n ? run() : state.descriptors.withGrantRight(lockable.entry, lockable.right, run);
   const locks = state.opts.fs.locks;
   if (!locks) return ENOTSUP;
   const owner = locks.owner ?? 0;
@@ -327,13 +350,17 @@ export function fdLock(
     return err;
   };
   if (!blocking) {
-    return finishLock(locks.setRangeLock(resource.handle, ofdId, pid, range, false, undefined));
+    return finishLock(
+      granted(() => locks.setRangeLock(resource.handle, ofdId, pid, range, false, undefined)),
+    );
   }
   const control = lockWaitControl(state.opts);
   return runInterruptibleImport(
     state.opts.signalDispatcher,
     () => {
-      const err = locks.setRangeLock(resource.handle, ofdId, pid, range, true, control);
+      const err = granted(() =>
+        locks.setRangeLock(resource.handle, ofdId, pid, range, true, control),
+      );
       if (err === EINTR && isInterruptPending(state.opts)) {
         throw new RestartError(RestartClass.SYS);
       }
