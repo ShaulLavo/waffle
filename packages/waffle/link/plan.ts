@@ -17,8 +17,12 @@ import type { Wasi } from "../core/wasi.js";
 import {
   invalid,
   inspectProfile,
+  isImportedBase,
   requireSignature,
   sameSignature,
+  type FunctionExport,
+  type GlobalImport,
+  type GlobalType,
   type ModuleProfile,
 } from "./metadata.js";
 import { instantiateGroup, type LinkedGroup } from "./group.js";
@@ -167,74 +171,93 @@ function localData(image: PlanImage): PlanData {
   return { ...image, core: localMember(image.core), libraries: image.libraries.map(localMember) };
 }
 
-function selfTarget(member: ProfiledMember, name: string, kind: string): void {
+/**
+ * wasm-ld imports a shared library's visible definitions so they stay preemptible: the same
+ * member exports the definition under the import's name. A core export of that name that is not
+ * a function is a conflict, and a same-side export must be a definition, not a re-exported import.
+ */
+function sameSideFunction(
+  member: ProfiledMember,
+  coreExports: ReadonlySet<string>,
+  namespace: string,
+  name: string,
+): FunctionExport | undefined {
+  if (coreExports.has(name))
+    invalid(member.id, `core export ${namespace}.${name} must be a function`);
   const local = member.profile.functions.get(name);
   if (local && !local.defined)
-    invalid(member.id, `${kind}.${name} same-side export re-exports an import, not a definition`);
+    invalid(
+      member.id,
+      `${namespace}.${name} same-side export re-exports an import, not a definition`,
+    );
+  return local;
+}
+
+/** A PIE core imports its stack pointer; a side shares that same imported global. */
+function coreGlobal(core: ModuleProfile, entry: GlobalImport): GlobalType | undefined {
+  const exported = core.globalExports.get(entry.name);
+  if (exported || !core.pie || entry.module !== "env") return exported;
+  return core.globalImports.find((global) => global.module === "env" && global.name === entry.name);
+}
+
+function requireCoreGlobal(core: ModuleProfile, member: string, entry: GlobalImport): void {
+  const mutable = entry.module !== "GOT.mem" && entry.mutable;
+  const provider = coreGlobal(core, entry);
+  if (provider?.value === entry.value && provider.mutable === mutable) return;
+  invalid(
+    member,
+    `${entry.module}.${entry.name} requires a core ${mutable ? "mutable" : "immutable"} i32 global export`,
+  );
 }
 
 /** Core preempts; otherwise only a defined same-member export of the exact type binds. */
 async function selectProviders(core: ProfiledMember, member: ProfiledMember): Promise<SelfImage> {
-  const exports = WebAssembly.Module.exports(core.module);
-  const targets: string[] = [];
-  const targetSlots = new Map<string, number>();
-  const target = (name: string) => {
-    const identity = member.profile.functions.get(name)!.index;
-    const known = targets.findIndex(
-      (targetName) => member.profile.functions.get(targetName)!.index === identity,
-    );
-    const slot = known >= 0 ? known : targets.push(name) - 1;
-    targetSlots.set(name, slot);
-    return slot;
-  };
+  const coreExports = new Set(
+    Array.from(WebAssembly.Module.exports(core.module), (entry) => entry.name),
+  );
+  const selfBound: string[] = [];
   for (const entry of member.profile.functionImports) {
     if (entry.module !== "env") continue;
     const coreProvider = core.profile.functions.get(entry.name);
-    if (!coreProvider && exports.some((value) => value.name === entry.name))
-      invalid(member.id, `core export env.${entry.name} must be a function`);
-    // wasm-ld imports a shared library's visible definitions so they stay preemptible:
-    // the same member exports the definition under the import's name.
-    if (!coreProvider) selfTarget(member, entry.name, "env");
-    const provider = coreProvider ?? member.profile.functions.get(entry.name);
+    if (coreProvider && !sameSignature(coreProvider, entry))
+      invalid(member.id, `env.${entry.name} has an incompatible core function signature`);
+    if (coreProvider) continue;
+    const provider = sameSideFunction(member, coreExports, "env", entry.name);
     if (!provider)
       invalid(
         member.id,
         `unresolved ${entry.binding === "weak" ? "weak direct" : "required"} function env.${entry.name}`,
       );
     if (!sameSignature(provider, entry))
-      invalid(
-        member.id,
-        `env.${entry.name} has an incompatible ${coreProvider ? "core" : "same-side"} function signature`,
-      );
-    if (!coreProvider) target(entry.name);
+      invalid(member.id, `env.${entry.name} has an incompatible same-side function signature`);
+    selfBound.push(entry.name);
   }
   for (const entry of member.profile.globalImports) {
-    if (entry.module === "env" && ["__memory_base", "__table_base"].includes(entry.name)) continue;
-    if (entry.module === "GOT.func") continue;
-    // A PIE core imports its stack pointer; a side shares that same imported global.
-    const provider =
-      core.profile.globalExports.get(entry.name) ??
-      (core.profile.pie && entry.module === "env"
-        ? core.profile.globalImports.find((g) => g.module === "env" && g.name === entry.name)
-        : undefined);
-    const mutable = entry.module === "GOT.mem" ? false : entry.mutable;
-    if (!provider || provider.value !== entry.value || provider.mutable !== mutable)
-      invalid(
-        member.id,
-        `${entry.module}.${entry.name} requires a core ${mutable ? "mutable" : "immutable"} i32 global export`,
-      );
+    if (entry.module === "GOT.func" || isImportedBase(entry.module, entry.name)) continue;
+    requireCoreGlobal(core.profile, member.id, entry);
   }
   for (const entry of member.profile.globalImports) {
     if (entry.module !== "GOT.func" || core.profile.functions.has(entry.name)) continue;
-    if (exports.some((value) => value.name === entry.name))
-      invalid(member.id, `core export GOT.func.${entry.name} must be a function`);
-    selfTarget(member, entry.name, "GOT.func");
-    if (!member.profile.functions.has(entry.name))
+    if (!sameSideFunction(member, coreExports, "GOT.func", entry.name))
       invalid(member.id, `GOT.func.${entry.name} requires a core or same-side function export`);
-    target(entry.name);
+    selfBound.push(entry.name);
   }
-  if (!targets.length) return NO_SELF;
-  const signatures = targets.map((name) => member.profile.functions.get(name)!);
+  return selfImage(member.profile, selfBound);
+}
+
+/** One relay slot per same-side definition, shared by every name bound to it. */
+async function selfImage(profile: ModuleProfile, names: readonly string[]): Promise<SelfImage> {
+  if (!names.length) return NO_SELF;
+  const targets: string[] = [];
+  const slotByFunction = new Map<number, number>();
+  const targetSlots = new Map<string, number>();
+  for (const name of names) {
+    const index = profile.functions.get(name)!.index;
+    const slot = slotByFunction.get(index) ?? targets.push(name) - 1;
+    slotByFunction.set(index, slot);
+    targetSlots.set(name, slot);
+  }
+  const signatures = targets.map((name) => profile.functions.get(name)!);
   return {
     targets,
     targetSlots: Array.from(targetSlots, ([name, slot]) => ({ name, slot })),
