@@ -111,6 +111,13 @@ export type FixtureAdmission = Readonly<{
 }>;
 /** How a run ended: its terminal kind and the reason its work stops with. */
 export type Terminal = { readonly kind: string; readonly reason: unknown };
+/** A page report of one kind. */
+type Report<K extends Message["kind"]> = Message & { kind: K };
+type ReportRule<K extends Message["kind"]> = {
+  readonly peer: boolean;
+  apply(collector: Collector, state: DocumentState, body: Report<K>): void;
+};
+type ReportRules = { readonly [K in Message["kind"]]: ReportRule<K> };
 export class Collector {
   readonly diagnostics = new StallDiagnostics();
   private bootstrapArrivals = new WeakSet<DocumentState>();
@@ -123,12 +130,9 @@ export class Collector {
     const state = this.documents.find((item) => item.token === token);
     if (
       !state ||
-      !this.owns(state) ||
-      state.cutoff !== null ||
-      state.physical !== "live" ||
+      !this.liveDocument(state) ||
       state.doc !== null ||
-      this.bootstrapClosed.has(state) ||
-      this.reply(false, state).kind !== "live"
+      this.bootstrapClosed.has(state)
     )
       throw new ObservationClosed("Bootstrap arrival is not the exact live document");
     return state;
@@ -214,10 +218,20 @@ export class Collector {
     const context = first.context === "page" ? "page" : `dedicated worker ${first.context.url}`;
     return `Browser console error in ${context}: ${first.text}`;
   }
-  async workerCloseQuery(
-    value: unknown,
-    receipt: (ordinal: number) => void = () => {},
-  ): Promise<void> {
+  /**
+   * Whether `state` belongs to the current case, is not cut off, is physically live and may still
+   * report.
+   */
+  private liveDocument(state: DocumentState): boolean {
+    return (
+      this.owns(state) &&
+      state.cutoff === null &&
+      state.physical === "live" &&
+      this.reply(false, state).kind === "live"
+    );
+  }
+  /** The live observed document a page's Worker close query names, during host driving or teardown. */
+  private workerCloseDocument(value: unknown) {
     if (
       !record(value) ||
       value.run !== this.run ||
@@ -233,15 +247,19 @@ export class Collector {
       !state.doc ||
       state.doc !== value.doc ||
       state.expectedURL !== value.documentURL ||
-      !this.owns(state) ||
-      state.cutoff !== null ||
-      state.physical !== "live" ||
+      !this.liveDocument(state) ||
       state.complete ||
       state.retiring ||
-      !["driving", "teardown"].includes(this.active?.host?.kind ?? "") ||
-      this.reply(false, state).kind !== "live"
+      !["driving", "teardown"].includes(this.active?.host?.kind ?? "")
     )
       throw new ObservationClosed("Worker close query is not the exact live document");
+    return { query: value, workerURL: value.url, state, owner };
+  }
+  async workerCloseQuery(
+    value: unknown,
+    receipt: (ordinal: number) => void = () => {},
+  ): Promise<void> {
+    const { query, workerURL, state, owner } = this.workerCloseDocument(value);
     try {
       owner.observation.check();
     } catch (error) {
@@ -250,16 +268,15 @@ export class Collector {
     const ms = owner.deadline() - this.now();
     if (ms <= 0 || owner.pending >= 4096)
       throw new ObservationClosed("Worker close query admission expired or full");
-    const workerURL = value.url;
     owner.pending++;
     const trace = this.diagnostics.queries;
     const ordinal = trace.begin("query-admitted", {
-      ...evaluationCorrelation(value),
+      ...evaluationCorrelation(query),
       peer: this.documents.indexOf(state),
       generation: state.owner.kind === "peer" ? state.owner.generation : 0,
       worker: owner.observation.workerOrdinal?.(workerURL) ?? null,
       fixture: fixturePath(workerURL),
-      query: diagnosticOrdinal(value.query),
+      query: diagnosticOrdinal(query.query),
     });
     receipt(ordinal);
     try {
@@ -345,9 +362,7 @@ export class Collector {
       !owned ||
       state !== this.active ||
       state.doc !== doc ||
-      state.physical !== "live" ||
-      state.cutoff !== null ||
-      this.reply(false, state).kind !== "live" ||
+      !this.liveDocument(state) ||
       this.now() >= deadline
     )
       throw new ObservationClosed("Fixture response is not owned by the live exact case document");
@@ -616,12 +631,14 @@ export class Collector {
     this.fail("protocol", detail, state);
     throw new ReportRejected(detail);
   }
+  /** The document of this run whose page identity `value` names. */
+  private reportingDocument(value: unknown): DocumentState | undefined {
+    if (!record(value) || value.run !== this.run) return undefined;
+    return this.documents.find((item) => item.doc !== null && item.doc === value.doc);
+  }
   heartbeat(value: unknown): HostReply {
-    const state =
-      record(value) && value.run === this.run
-        ? this.documents.find((item) => item.doc !== null && item.doc === value.doc)
-        : undefined;
-    if (state?.cutoff !== null && state?.cutoff !== undefined) return { kind: "cancelled" };
+    const state = this.reportingDocument(value);
+    if (state !== undefined && state.cutoff !== null) return { kind: "cancelled" };
     if (
       !record(value) ||
       value.kind !== "heartbeat" ||
@@ -639,137 +656,178 @@ export class Collector {
     return this.reply(false, state);
   }
   receive(value: unknown): ReportAck {
-    const known =
-      record(value) && value.run === this.run
-        ? this.documents.find((state) => state.doc !== null && state.doc === value.doc)
-        : undefined;
-    if (known?.cutoff !== null && known?.cutoff !== undefined)
+    const known = this.reportingDocument(value);
+    if (known !== undefined && known.cutoff !== null)
       throw new ObservationClosed("Report after observation cutoff");
-    const pending =
-      record(value) && value.kind === "hello" && value.run === this.run
-        ? this.documents.find((item) => item.doc === null && item.token === value.token)
-        : undefined;
-    const state = known ?? pending;
     if (record(value) && value.kind === "report-chunk") {
       if (!known || !this.owns(known)) return this.violation("Unbound report chunks", known);
-      try {
-        return this.reports.receive(known, value, (body) => this.apply(known, parseMessage(body)));
-      } catch (error) {
-        if (error instanceof ReportRejected) throw error;
-        return this.violation(String(error), known);
+      return this.rejecting(known, () =>
+        this.reports.receive(known, value, (body) => this.apply(known, parseMessage(body))),
+      );
+    }
+    // A document without a page identity yet is found by the token its hello carries.
+    const state =
+      known ??
+      (record(value) && value.kind === "hello" && value.run === this.run
+        ? this.documents.find((item) => item.doc === null && item.token === value.token)
+        : undefined);
+    return this.rejecting(state, () => {
+      const message = parseMessage(value);
+      if (!state) {
+        // A consumed token identifies the rejected binding, never an admission.
+        const rejected =
+          message.run === this.run && message.kind === "hello"
+            ? this.documents.find((item) => item.token === message.token)
+            : undefined;
+        return this.violation("Wrong run or no expected document", rejected);
       }
-    }
-    let message: Message;
-    try {
-      message = parseMessage(value);
-    } catch (error) {
-      return this.violation(String(error), state);
-    }
-    if (!state || message.run !== this.run) {
-      // A consumed token identifies the rejected binding, never an admission.
-      const rejected =
-        message.run === this.run && message.kind === "hello"
-          ? this.documents.find((item) => item.token === message.token)
-          : undefined;
-      return this.violation("Wrong run or no expected document", rejected);
-    }
-    try {
       return this.reports.receive(state, message, () => {
-        if (!this.owns(state)) return this.violation("Report sequence conflict or gap", state);
-        if (!state.doc && message.kind !== "hello")
-          return this.violation("Report before hello", state);
-        if (state.doc && state.doc !== message.doc)
-          return this.violation("Unexpected new document", state);
+        if (!this.owns(state)) this.violation("Report sequence conflict or gap", state);
         this.apply(state, message);
       });
+    });
+  }
+  /** Runs one report's admission and records any error that is not already a violation as one. */
+  private rejecting(state: DocumentState | undefined, admit: () => ReportAck): ReportAck {
+    try {
+      return admit();
     } catch (error) {
       if (error instanceof ReportRejected) throw error;
       return this.violation(String(error), state);
     }
   }
   private apply(state: DocumentState, body: Message): void {
-    if (
-      state.owner.kind === "peer" &&
-      !["hello", "peer-ready", "transition-ready", "allocation", "task-end", "error"].includes(
-        body.kind,
-      )
-    )
+    const rule: ReportRule<Message["kind"]> = Collector.reportRules[body.kind];
+    if (state.owner.kind === "peer" && !rule.peer)
       this.violation("Peer has no coordinator verdict authority", state);
-    switch (body.kind) {
-      case "hello":
+    rule.apply(this, state, body);
+  }
+  /**
+   * What each validated page report does to its document. `peer` marks the reports a peer
+   * document may send; every other report needs the coordinator's verdict authority.
+   */
+  private static readonly reportRules: ReportRules = {
+    hello: {
+      peer: true,
+      apply(collector, state, body) {
         if (
           state.doc ||
           body.token !== state.token ||
           body.group !== state.group.id ||
           (state.owner.kind === "peer" && state.owner.admission.progress.kind !== "executing")
         )
-          this.violation("Unauthorized hello", state);
+          collector.violation("Unauthorized hello", state);
         state.doc = body.doc;
-        state.heartbeatAt = this.now();
-        return;
-      case "peer-ready":
+        state.heartbeatAt = collector.now();
+      },
+    },
+    "peer-ready": {
+      peer: true,
+      apply(collector, state) {
         if (state.owner.kind !== "peer" || state.ready)
-          this.violation("Unexpected peer readiness", state);
+          collector.violation("Unexpected peer readiness", state);
         state.ready = true;
-        return;
-      case "transition-ready":
-        this.transitionReady(state, body.transitionId, body.seq);
-        return;
-      case "list":
-        if (state.group.role !== "list" || state.listed) this.violation("Unexpected list", state);
-        exactInventory(this.required, this.policy.listIds(body.cases));
+      },
+    },
+    "transition-ready": {
+      peer: true,
+      apply(collector, state, body) {
+        collector.transitionReady(state, body.transitionId, body.seq);
+      },
+    },
+    list: {
+      peer: false,
+      apply(collector, state, body) {
+        if (state.group.role !== "list" || state.listed)
+          collector.violation("Unexpected list", state);
+        exactInventory(collector.required, collector.policy.listIds(body.cases));
         state.listed = true;
-        return;
-      case "allocation":
-        this.allocate(state, body.entry);
-        return;
-      case "worker-settled":
+      },
+    },
+    allocation: {
+      peer: true,
+      apply(collector, state, body) {
+        collector.allocate(state, body.entry);
+      },
+    },
+    "worker-settled": {
+      peer: false,
+      // The explicit `Collector` lets the `never` violation narrow `saved`.
+      apply(collector: Collector, state, body) {
+        const saved = collector.workerAttempt;
         if (
-          !this.workerAttempt ||
-          this.workerAttempt.state !== state ||
+          !saved ||
+          saved.state !== state ||
           state.complete ||
-          this.workerAttempt.attempt.state !== "admitted" ||
-          !sameWorkerEntry(this.workerAttempt.attempt.entry, body.entry)
+          saved.attempt.state !== "admitted" ||
+          !sameWorkerEntry(saved.attempt.entry, body.entry)
         )
-          this.violation("Unbound or duplicate worker settlement", state);
-        this.workerAttempt.attempt = { entry: body.entry, state: "settled", outcome: body.outcome };
-        return;
-      case "case-start":
-        if (state.host) this.violation("Page start for host-driven case", state);
-        this.startCase(state, body.caseId);
-        return;
-      case "case-ready":
-        this.hostTransition(state, body.caseId, "awaiting-ready");
+          collector.violation("Unbound or duplicate worker settlement", state);
+        saved.attempt = { entry: body.entry, state: "settled", outcome: body.outcome };
+      },
+    },
+    "case-start": {
+      peer: false,
+      apply(collector, state, body) {
+        if (state.host) collector.violation("Page start for host-driven case", state);
+        collector.startCase(state, body.caseId);
+      },
+    },
+    "case-ready": {
+      peer: false,
+      apply(collector, state, body) {
+        collector.hostTransition(state, body.caseId, "awaiting-ready");
         state.host = { kind: "ready" };
-        return;
-      case "case-teardown":
-        this.hostTransition(state, body.caseId, "driving");
-        state.host = { kind: "teardown", enteredAt: this.now() };
-        return;
-      case "task-end":
-        this.taskEnd(state, body);
-        return;
-      case "case-end":
-        this.endCase(state, body);
-        return;
-      case "error":
-        this.fail("page-error", body.message, state);
-        return;
-      case "doc-complete":
-        if (state.complete || !this.groupTerminal(state))
-          this.violation("Incomplete or duplicate document completion", state);
+      },
+    },
+    "case-teardown": {
+      peer: false,
+      apply(collector, state, body) {
+        collector.hostTransition(state, body.caseId, "driving");
+        state.host = { kind: "teardown", enteredAt: collector.now() };
+      },
+    },
+    "task-end": {
+      peer: true,
+      apply(collector, state, body) {
+        collector.taskEnd(state, body);
+      },
+    },
+    "case-end": {
+      peer: false,
+      apply(collector, state, body) {
+        collector.endCase(state, body);
+      },
+    },
+    error: {
+      peer: true,
+      apply(collector, state, body) {
+        collector.fail("page-error", body.message, state);
+      },
+    },
+    "doc-complete": {
+      peer: false,
+      apply(collector, state) {
+        if (state.complete || !collector.groupTerminal(state))
+          collector.violation("Incomplete or duplicate document completion", state);
         state.complete = true;
-        return;
-      case "retire-ready":
+      },
+    },
+    "retire-ready": {
+      peer: false,
+      apply(collector, state) {
         if (!state.complete || !state.retiring || state.ready)
-          this.violation("Unexpected retirement", state);
+          collector.violation("Unexpected retirement", state);
         state.ready = true;
-        return;
-      case "run-complete":
-        this.finish(state, body.remaining);
-        return;
-    }
-  }
+      },
+    },
+    "run-complete": {
+      peer: false,
+      apply(collector, state, body) {
+        collector.finish(state, body.remaining);
+      },
+    },
+  };
   private hostTransition(state: DocumentState, id: string, phase: HostPhase["kind"]): void {
     if (
       state !== this.active ||
