@@ -3,7 +3,9 @@ import {
   RIGHT_FD_FDSTAT_SET_FLAGS,
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
+  RIGHT_FD_FILESTAT_SET_TIMES,
   RIGHT_FD_SEEK,
+  RIGHT_FD_SYNC,
   RIGHT_FD_TELL,
   RIGHT_FD_WRITE,
   RIGHT_PATH_OPEN,
@@ -55,6 +57,24 @@ test("a pipe end's grant keeps only its own direction's rights", () => {
   expect(read.grant).toEqual({ base: RIGHT_FD_READ | PIPE_END_RIGHTS, inheriting: 0n });
   const write = install(fds, SlotKind.PIPE, 0, true);
   expect(write.grant).toEqual({ base: RIGHT_FD_WRITE | PIPE_END_RIGHTS, inheriting: 0n });
+});
+
+test("pipe ends and terminals follow one stream policy: fd_sync and set_times stay", () => {
+  const fds = new ProcessFdTable(1);
+  const asked = RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_SYNC | RIGHT_FD_FILESTAT_SET_TIMES;
+  const grantOf = (kind: number, endpointId: number, secondary: boolean) =>
+    fds.describe(
+      fds.installEndpoint({
+        kind: kind as never,
+        endpointId,
+        secondary,
+        cloexec: false,
+        grant: { base: asked | RIGHT_FD_SEEK | RIGHT_PATH_OPEN, inheriting: 0n },
+      }),
+    ).grant.base;
+  expect(grantOf(SlotKind.TTY, 7, false)).toBe(asked);
+  expect(grantOf(SlotKind.PIPE, 0, false)).toBe(asked & ~RIGHT_FD_WRITE);
+  expect(grantOf(SlotKind.PIPE, 0, true)).toBe(asked & ~RIGHT_FD_READ);
 });
 
 test("terminals and host streams lose path, seek and inheriting rights; devices keep seek", () => {

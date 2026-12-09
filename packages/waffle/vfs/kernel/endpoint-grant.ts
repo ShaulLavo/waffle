@@ -1,6 +1,4 @@
 import {
-  RIGHT_FD_FDSTAT_SET_FLAGS,
-  RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
   RIGHT_FD_SEEK,
   RIGHT_FD_TELL,
@@ -20,7 +18,6 @@ import {
   RIGHT_PATH_RENAME_TARGET,
   RIGHT_PATH_SYMLINK,
   RIGHT_PATH_UNLINK_FILE,
-  RIGHT_POLL_FD_READWRITE,
   RIGHT_SOCK_ACCEPT,
   RIGHTS_ALL,
 } from "../../core/rights.js";
@@ -49,12 +46,18 @@ const PATH_RIGHTS =
   RIGHT_PATH_REMOVE_DIRECTORY |
   RIGHT_PATH_UNLINK_FILE;
 
-/** What `pipe()` grants an end, less the opposite direction. */
-const PIPE_END_RIGHTS = RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE | RIGHT_FD_FDSTAT_SET_FLAGS;
-const PIPE_READ_CEILING = PIPE_END_RIGHTS | RIGHT_FD_READ;
-const PIPE_WRITE_CEILING = PIPE_END_RIGHTS | RIGHT_FD_WRITE;
-/** Terminals and host streams cannot seek; the other descriptor rights keep their POSIX errnos. */
+/**
+ * Every stream endpoint (pipe end, terminal, host stream) follows one policy: its ceiling removes
+ * only the rights its kind can never use. Path operations fail with ENOTDIR before any rights
+ * check, a stream cannot seek, and a pipe end moves data one way. A right whose call the kind
+ * answers itself (`fd_sync`, `fd_filestat_set_times` and the like) stays, so that call answers
+ * the same on a pipe end bound as stdio as on a terminal, and as it did before slots had grants.
+ * `pipe()` itself still asks only for its read or write, `fd_filestat_get`, `poll_fd_readwrite`
+ * and `fd_fdstat_set_flags`.
+ */
 const STREAM_CEILING = RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL | PATH_RIGHTS);
+const PIPE_READ_CEILING = STREAM_CEILING & ~RIGHT_FD_WRITE;
+const PIPE_WRITE_CEILING = STREAM_CEILING & ~RIGHT_FD_READ;
 /** Host streams include the sockets the host relays (preview1 listeners and what they accept). */
 const HOST_STREAM_CEILING = STREAM_CEILING | RIGHT_SOCK_ACCEPT;
 /** Devices may serve a seekable virtual file. */
