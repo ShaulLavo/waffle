@@ -10,6 +10,7 @@ import {
 import { EMSGSIZE, SUCCESS } from "../core/control/errno.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { FT_SOCKET_DGRAM } from "../core/wasi/constants.js";
+import { SLOT_GEN, SLOT_WORDS } from "../vfs/kernel/slot-table.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { createNetHarness } from "./fixtures/n1-socket-harness.js";
 
@@ -118,6 +119,16 @@ test("datagram staging is bounded before any copy, while streams move whole span
     const handle = vfs.adoptKernelFd(inherited.fd, "socket", inherited.slotIncarnation);
     const stream = new KernelSocketStream(client, host, handle);
     const vectors = () => [new Uint8Array(HALF), new Uint8Array(HALF)];
+    // The first type read lands while a publish holds the slot, so it asks the kernel instead.
+    const cells = new Int32Array(identity.slotTable!);
+    const generation = inherited.fd * SLOT_WORDS + SLOT_GEN;
+    const stable = Atomics.load(cells, generation);
+    Atomics.store(cells, generation, stable + 1);
+    try {
+      expect(stream.filetype()).toBe(FT_SOCKET_DGRAM);
+    } finally {
+      Atomics.store(cells, generation, stable);
+    }
     expect(stream.write(vectors())).toBe(-EMSGSIZE);
     expect(spy.sent.at(-1)).toBe(SPAN);
     expect(stream.read(vectors())).toBe(0);

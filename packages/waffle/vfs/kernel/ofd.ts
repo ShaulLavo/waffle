@@ -431,6 +431,8 @@ export interface SlotDescription {
   readonly slotIncarnation: number;
   readonly kind: SlotKindValue;
   readonly endpointId: number;
+  /** The slot's socket endpoint is a datagram socket; false for every other kind. */
+  readonly datagram: boolean;
   readonly cloexec: boolean;
   /** The slot's published direct-plane access bits (`SlotAccess`) at `generation`. */
   readonly access: number;
@@ -1117,6 +1119,7 @@ export class ProcessFdTable {
       slotIncarnation: entry.slotIncarnation,
       kind: meta.kind,
       endpointId: meta.endpointId,
+      datagram: meta.datagram,
       cloexec: entry.cloexec,
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
       grant: entry.grant,

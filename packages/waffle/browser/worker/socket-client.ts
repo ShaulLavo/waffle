@@ -3,7 +3,7 @@ import { FT_SOCKET, FT_SOCKET_DGRAM } from "../../core/wasi/constants.js";
 import type { Readiness, Stream } from "../../core/descriptors.js";
 import { Riflags, type StreamReceive } from "../../core/sock-flags.js";
 import {
-  readSlotDatagram,
+  resolveSocketDatagram,
   type DescriptorControl,
   type FileHandle,
 } from "../../core/filesystem.js";
@@ -981,9 +981,12 @@ export class KernelSocketStream implements Stream {
     this.datagram = datagram;
   }
 
-  /** Whether this is a datagram socket, as the kernel published it in the socket's slot. */
+  /**
+   * Whether this is a datagram socket, as the kernel published it for the socket's slot. Resolved
+   * once: a worker may block, so a contended slot read falls back to the kernel's description.
+   */
   isDatagram(): boolean {
-    this.datagram ??= readSlotDatagram(this.host.descriptorControl, this.kernelHandle);
+    this.datagram ??= resolveSocketDatagram(this.host.descriptorControl, this.kernelHandle);
     return this.datagram === true;
   }
 
