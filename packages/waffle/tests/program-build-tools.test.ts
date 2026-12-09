@@ -44,8 +44,8 @@ mkdirSync(sdk, { recursive: true });
 writeFileSync(resolve(sdk, "VERSION"), "34.0\\nwasi-libc: 2e6fb9d8ee0c\\n");
 const pinJson = readFileSync(resolve("node_modules/@waffle-os/runtime/scripts/wasi-libc.json"), "utf8");
 writeFileSync(resolve(waffle, "scripts/wasi-libc.json"), pinJson);
-const outputs = ${JSON.stringify(wasiSysrootOutputs)};
-const builderLines = ['set -eu'].concat(
+const outputs = ${JSON.stringify(wasiSysrootOutputs())};
+const builderLines = ['set -eu', '[ "$1" = --target ] && [ "$2" = wasm32-wasip1 ] && shift 2'].concat(
   outputs.map((rel) => 'mkdir -p "$(dirname "$1/' + rel + '")" && printf ' + (rel.endsWith('/libc.a') ? 'fixture' : 'ok') + ' > "$1/' + rel + '"'),
   ['mkdir -p "$1/share/wasm32-wasip1" && printf ' + JSON.stringify(outputs.join("\\n") + "\\n") + ' > "$1/share/wasm32-wasip1/sysroot-outputs.txt"'],
 );
@@ -60,6 +60,7 @@ assert.equal(config.identity, createHash("sha256").update(sdk)
   .update(readFileSync(resolve(sdk, "VERSION")))
   .update(readFileSync(config.builder))
   .update(readFileSync(resolve(waffle, "scripts/wasi-libc.json")))
+  .update(wasiTarget)
   .digest("hex"));
 assert.equal(existsSync(config.sysroot), false);
 assert.equal(wasiCargoEnvironment(recipe, "target").RUSTFLAGS, undefined);
@@ -260,7 +261,7 @@ test(
         execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", standalonePkg]);
         writeFileSync(join(standaloneSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
         writeFileSync(join(standaloneSdk, "bin/clang"), "#!/bin/sh\n", { mode: 0o755 });
-        const tarEntries = wasiSysrootOutputs
+        const tarEntries = wasiSysrootOutputs()
           .map((rel) => ({
             path: `sysroot/${rel}`,
             bytes: Buffer.from(`standalone:${rel}\n`),
@@ -269,7 +270,7 @@ test(
           .concat([
             {
               path: "sysroot/share/wasm32-wasip1/sysroot-outputs.txt",
-              bytes: Buffer.from(`${wasiSysrootOutputs.join("\n")}\n`),
+              bytes: Buffer.from(`${wasiSysrootOutputs().join("\n")}\n`),
               mode: 0o644,
             },
           ]);
@@ -279,16 +280,16 @@ test(
         const pin = JSON.parse(readFileSync(pinPath, "utf8")) as {
           repository: string;
           tag: string;
-          sysrootAsset: string;
-          sysrootSha256: string;
+          sysroots: Record<string, { asset: string; sha256: string }>;
         };
-        const patchedPin = { ...pin, sysrootSha256: sysrootSha };
+        const sysroot = { ...pin.sysroots["wasm32-wasip1"]!, sha256: sysrootSha };
+        const patchedPin = { ...pin, sysroots: { ...pin.sysroots, "wasm32-wasip1": sysroot } };
         writeFileSync(pinPath, `${JSON.stringify(patchedPin, null, 2)}\n`);
         const tarPath = join(standalone, "fixture-sysroot.tar.gz");
         writeFileSync(tarPath, sysrootTarGz);
         const fetchLog = join(standalone, "fetch-log.json");
         const preloadPath = join(standalone, "fetch-preload.mjs");
-        const assetName = patchedPin.sysrootAsset;
+        const assetName = sysroot.asset;
         const apiUrl = `https://api.github.com/repos/${patchedPin.repository}/releases/tags/${patchedPin.tag}`;
         const assetApiUrl = `https://api.github.com/repos/${patchedPin.repository}/releases/assets/99`;
         const signedUrl = "https://release-assets.githubusercontent.com/waffle-sysroot?sig=test";

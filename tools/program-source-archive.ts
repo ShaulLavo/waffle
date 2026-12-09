@@ -26,7 +26,7 @@ import {
   type ParsedTarArchive,
   type TarEntry,
 } from "./tar-gz.ts";
-import { parseWasiLibcPin } from "./wasi-libc-install.ts";
+import { DEFAULT_WASI_TARGET, parseWasiLibcPin } from "./wasi-libc-install.ts";
 export {
   createDeterministicTarGz,
   readDeterministicTarGz,
@@ -616,8 +616,8 @@ function wasiLibcUpstreamReferences(
       repository: pin.repository,
       revision: pin.commit,
       version: pin.tag,
-      archiveUrl: pin.sysrootUrl,
-      archiveSha256: pin.sysrootSha256,
+      archiveUrl: pin.sysroots[DEFAULT_WASI_TARGET].url,
+      archiveSha256: pin.sysroots[DEFAULT_WASI_TARGET].sha256,
       license: WASI_LIBC_LICENSE,
     },
   ];
@@ -899,8 +899,8 @@ function collectToolchainIdentity(
               repository: pin.repository,
               tag: pin.tag,
               commit: pin.commit,
-              sysrootAsset: pin.sysrootAsset,
-              sysrootSha256: pin.sysrootSha256,
+              sysrootAsset: pin.sysroots[DEFAULT_WASI_TARGET].asset,
+              sysrootSha256: pin.sysroots[DEFAULT_WASI_TARGET].sha256,
               sourceAsset: pin.sourceAsset,
               sourceSha256: pin.sourceSha256,
             },
@@ -2147,8 +2147,8 @@ function assertToolchainIdentityMatchesArchive(
         repository: pin.repository,
         tag: pin.tag,
         commit: pin.commit,
-        sysrootAsset: pin.sysrootAsset,
-        sysrootSha256: pin.sysrootSha256,
+        sysrootAsset: pin.sysroots[DEFAULT_WASI_TARGET].asset,
+        sysrootSha256: pin.sysroots[DEFAULT_WASI_TARGET].sha256,
         sourceAsset: pin.sourceAsset,
         sourceSha256: pin.sourceSha256,
       },
@@ -2161,8 +2161,8 @@ function assertToolchainIdentityMatchesArchive(
       `${packageName}: missing or mismatched archived wasi-libc fork source tarball`,
     );
     assert.equal(
-      payloadByPath.get(`upstream/${pin.sysrootAsset}`),
-      pin.sysrootSha256,
+      payloadByPath.get(`upstream/${pin.sysroots[DEFAULT_WASI_TARGET].asset}`),
+      pin.sysroots[DEFAULT_WASI_TARGET].sha256,
       `${packageName}: missing or mismatched archived wasi-libc sysroot tarball`,
     );
   }

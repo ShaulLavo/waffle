@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs Waffle's hash-pinned prebuilt wasm32-wasip1 sysroot from ShaulLavo/wasi-libc.
-# Pin source of truth: scripts/wasi-libc.json.
+# Installs one of Waffle's hash-pinned prebuilt sysroots (wasm32-wasip1 by default, or
+# wasm32-wasip1-threads) from ShaulLavo/wasi-libc. Pin source of truth: scripts/wasi-libc.json.
 readonly repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 readonly sdk=${WASI_SDK_PATH:-/work/cache/wasi-sdk-34.0-x86_64-linux}
 
@@ -14,10 +14,16 @@ else
   readonly scratch=${TMPDIR:-/tmp}
 fi
 
+target=wasm32-wasip1
+if [[ $# == 3 && "$1" == --target ]]; then
+  target=$2
+  shift 2
+fi
 if [[ $# != 1 || -e "$1" || -L "$1" ]]; then
-  echo 'Usage: build-wasi-libc.sh NEW_OUTPUT_DIRECTORY (must not exist)' >&2
+  echo 'Usage: build-wasi-libc.sh [--target TRIPLE] NEW_OUTPUT_DIRECTORY (must not exist)' >&2
   exit 1
 fi
+readonly target
 if [[ ! -f "$repo/scripts/wasi-libc.json" ]]; then
   echo "Missing wasi-libc pin manifest: $repo/scripts/wasi-libc.json" >&2
   exit 1
@@ -95,4 +101,4 @@ run() {
   return "$status"
 }
 
-run node "$installer" "$repo" "$output"
+run node "$installer" --target "$target" "$repo" "$output"
