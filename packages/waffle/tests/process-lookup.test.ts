@@ -142,15 +142,15 @@ for (const { capacity, live, position } of layouts)
   test(`lookup construction C=${capacity} P=${live} slot=${position}`, () => {
     const f = fixture(capacity, live, position);
     const expected = {
-      BigInt64ArrayConstructor: baseline ? capacity + 37 * (position + 1) : 38,
+      BigInt64ArrayConstructor: baseline ? capacity + 39 * (position + 1) : 40,
       Int32ArrayConstructor: baseline ? position + 1 : 1,
-      TaggedCells: baseline ? 17 * (position + 1) : 17,
+      TaggedCells: baseline ? 18 * (position + 1) : 18,
       OutcomeCell: baseline ? 2 * (position + 1) : 2,
     };
     expect(f.initialized.counts).toEqual({
-      BigInt64ArrayConstructor: 37,
+      BigInt64ArrayConstructor: 39,
       Int32ArrayConstructor: 2,
-      TaggedCells: 17,
+      TaggedCells: 18,
       OutcomeCell: 2,
     });
     for (let repeat = 0; repeat < 3; repeat++) {
@@ -205,7 +205,7 @@ for (const capacity of [8, 64, 1024])
     Object.assign(f.child, { slot: capacity - 1 });
     const result = f.measure(() => f.client.wait(1, f.child.pid));
     expect(result.value).toBeNull();
-    expect(result.counts.BigInt64ArrayConstructor).toBe(38);
+    expect(result.counts.BigInt64ArrayConstructor).toBe(40);
     const missing = f.measure(() => childError(() => f.client.wait(1, 999)));
     expect(missing.counts).toEqual({ BigInt64ArrayConstructor: 1 });
   });

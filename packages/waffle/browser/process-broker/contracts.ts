@@ -3,11 +3,7 @@ import type {
   VfsIdentity as FilesystemIdentity,
 } from "../../vfs/runtime-bridge.js";
 import type { MemoryGroupMemberRequest } from "../../group/protocol.js";
-import type {
-  MemberLease,
-  MemoryGroupHandle,
-  MemoryGroupPolicyOptions,
-} from "../../group/state.js";
+import type { MemoryGroupHandle, MemoryGroupPolicyOptions } from "../../group/state.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
 import type { Headroom, RuntimeReservations } from "../../memory/reservations.js";
 import type { CommandCapabilities } from "../../proc/command-runner.js";
@@ -34,10 +30,6 @@ import type { Preview1Network } from "../preview1-network-types.js";
 import type { RuntimeHostIdentity } from "../process-context.js";
 import type { ProcessStartRecord } from "../process-start.js";
 import type { RuntimeWorkerRequest } from "../worker.js";
-import type { StopDrain } from "./worker-image.js";
-import type { ProcessOwnerChannel } from "./process-owner.js";
-import type { WorkerProcessMessage, WorkerProcessTransport } from "../../proc/worker-client.js";
-import type { NativeReturnFollowers, NativeStopHandle } from "./native-consumers.js";
 
 /** An exec successor's filesystem, staged during exec admission before the commit. */
 export interface StagedSuccessor {
@@ -68,7 +60,7 @@ export interface SpawnedFilesystem {
   readonly cwd?: string;
 }
 /** Per-Worker 4-byte park word hold shared with the VFS kernel Worker for wakeups and I13 release. */
-interface OwnerImageExtra {
+export interface OwnerImageExtra {
   readonly parkLane?: SharedArrayBuffer;
   readonly onAccepted?: () => void;
   readonly onSettled?: (proven: boolean) => void;
@@ -322,70 +314,4 @@ export interface PendingLaunch {
 export interface RuntimeLaunch {
   active: boolean;
   pending?: PendingLaunch;
-}
-
-export interface ImageLaunch {
-  readonly pending?: {
-    readonly start: ProcessStartRecord;
-    readonly acquired: Promise<void>;
-    readonly settled: Promise<void>;
-    readonly acquiring: boolean;
-  };
-}
-
-export interface ImageControllerBindings {
-  readonly controller?: ProcessController;
-  readonly controllerQuiet: boolean;
-  readonly revokeController?: () => void;
-  readonly capturedControllerStop?: () => void | Promise<void>;
-  readonly controllerNativeStop?: NativeStopHandle;
-  readonly controllerNativeReturn?: NativeReturnFollowers;
-  readonly fence?: Promise<void>;
-  readonly controllerStopping?: {
-    readonly pending: Promise<void>;
-    readonly controllerStop: boolean;
-  };
-}
-
-export interface ImageHost {
-  suspended(): boolean;
-  /** Register this image with the process owner; undefined when its root has no owner. */
-  processOwnerImage(
-    transport: WorkerProcessTransport,
-    filesystem: FilesystemIdentity,
-    extra?: OwnerImageExtra,
-  ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
-  retireProcessOwnerImage(key: number): void;
-  /** The launched image's Worker stop settled (terminate returned); close its attachment join. */
-  processOwnerImageStopSettled(key: number): void;
-  /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
-  processOwnerImageStopped(key: number, unmapped: boolean): void;
-  processOwnerGroupMemberStopped(key: number): void;
-  /** What its Worker's terminate waits for on the image's attachment port. */
-  processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain;
-  launchState(context: ProcessContext): ImageLaunch;
-  nativeReturn(pid: number): (() => void) | undefined;
-  takeController(pid: number): ImageControllerBindings;
-  forgetController(pid: number): void;
-  neverConstructed(error: object, pid: number): void;
-  admitGroupMember(
-    pid: number,
-    transport: WorkerProcessTransport,
-    join: MemoryGroupLaunch,
-    ticket: Headroom | null,
-  ): MemberLease;
-  acknowledgeReplacement(pid: number, generation: number): Promise<void> | undefined;
-  checkGroupIntents(pid: number, directory: string, buffer: SharedArrayBuffer): void;
-  collect(pid: number): void;
-  closeObservation(pid: number): void;
-  failObservation(pid: number, error: unknown): void;
-  finalizeProcess(pid: number): Promise<void>;
-  retireController(pid: number, controller: ProcessController | undefined): void;
-  quiesceProcess(pid: number): void | Promise<void>;
-  signalStop(pid: number): void;
-  watch(): void;
-  report(error: unknown): void;
-  runtimeMessage(message: WorkerProcessMessage, pid: number): Promise<void>;
-  rejectRuntimeMessage(message: WorkerProcessMessage, pid: number): void;
-  revokeExecAccess(pid: number, directory: string, generation: number): void;
 }

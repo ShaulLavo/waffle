@@ -53,6 +53,7 @@ import { CommandScopes } from "./process-broker/command-scopes.js";
 import { ExecStaging } from "./process-broker/exec-staging.js";
 import { ForkPrecommitCache } from "./process-broker/fork-precommit.js";
 import { ProcessImages } from "./process-broker/process-images.js";
+import type { ImageControllerBindings } from "./process-broker/image-records.js";
 import { RootDirectories } from "./process-broker/root-directories.js";
 import { GroupMembership } from "./process-broker/group-membership.js";
 import { ReadyWorkerPool } from "./process-broker/worker-pool.js";
@@ -106,7 +107,6 @@ import {
 } from "./process-broker/native-consumers.js";
 import type {
   BrowserProcessBrokerOptions,
-  ImageControllerBindings,
   MemoryGroupLaunch,
   PendingLaunch,
   ProcessController,
@@ -361,7 +361,7 @@ export class BrowserProcessBroker {
         processOwnerImage: (t, fs, extra) => this.owners.image(t, fs, extra),
         retireProcessOwnerImage: (key) => {
           this.forkPrecommit.retirePending(key);
-          this.owners.host.retireImage(key);
+          return this.owners.host.retireImage(key);
         },
         processOwnerImageStopSettled: (key) => this.owners.host.imageStopSettled(key),
         processOwnerImageStopped: (key, unmapped) => this.owners.host.imageStopped(key, unmapped),

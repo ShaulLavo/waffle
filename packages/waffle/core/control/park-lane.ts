@@ -1,0 +1,87 @@
+import {
+  atomicsLoad,
+  atomicsWait,
+  Int32ArrayConstructor,
+  objectFreeze,
+} from "../../proc/intrinsics/core.ts";
+
+/**
+ * A supervised wait's registration (`interrupt/wait.ts` writes it): generation, effective guest
+ * address and width. Generation `0` means no wait is registered.
+ */
+export const WAIT_REGISTRATION_WORDS = 3;
+/** Cells of one wait registration; the generation cell is published last and is 0 when idle. */
+export const WaitCell = objectFreeze({
+  Generation: 0,
+  Address: 1,
+  Width: 2,
+} as const);
+export const NO_WAIT_GENERATION = 0;
+
+export interface WaitRegistration {
+  readonly generation: number;
+  readonly address: number;
+  readonly width: 4 | 8;
+}
+
+/** A single guest writer publishes generation last. The page never waits on a guest lock. */
+export function readWaitRegistration(cells: Int32Array): WaitRegistration | null {
+  const generation = atomicsLoad(cells, WaitCell.Generation);
+  if (generation === NO_WAIT_GENERATION) return null;
+  const address = atomicsLoad(cells, WaitCell.Address) >>> 0;
+  const width = atomicsLoad(cells, WaitCell.Width);
+  if (atomicsLoad(cells, WaitCell.Generation) !== generation || (width !== 4 && width !== 8))
+    return null;
+  return { generation, address, width };
+}
+
+/**
+ * Int32 layout of an image's private park lane. The page allocates it before the Worker is
+ * constructed; the guest's Wasm memory never maps it.
+ */
+export const ParkLaneWord = objectFreeze({
+  /** Wake counter every party bumps and notifies to unpark the image. */
+  PARK: 0,
+  /** Start permit (`PermitState`); written only in process-owner turns. */
+  PERMIT: 1,
+  /** First of the supervised-wait registration words (`interrupt/wait.ts`). */
+  WAIT: 2,
+} as const);
+
+const PARK_LANE_WORDS = ParkLaneWord.WAIT + WAIT_REGISTRATION_WORDS;
+export const PARK_LANE_BYTES = PARK_LANE_WORDS * 4;
+
+/** An image's start permit: `PENDING` until an owner turn grants or revokes it. */
+export const PermitState = objectFreeze({
+  PENDING: 0,
+  GRANTED: 1,
+  REVOKED: 2,
+} as const);
+
+/** The lane's supervised-wait registration cells, sized for `createSupervisedWaitImports`. */
+export function parkLaneWaitCells(lane: SharedArrayBuffer): Int32Array {
+  return new Int32ArrayConstructor(lane, ParkLaneWord.WAIT * 4, WAIT_REGISTRATION_WORDS);
+}
+
+/**
+ * Park the image's Worker until its permit leaves `PENDING`. Returns whether the image may start.
+ * `stopped` is polled on every wake and once more after a grant: a process already exiting needs
+ * no owner decision. A grant is then confirmed by `admits`, the image's own read of its epoch
+ * (`epochAdmits`). The owner checks the epoch and stores `GRANTED` in two steps, and an exit or
+ * exec seal from another realm can land between them; this read, after the grant was observed,
+ * is what orders the start against that seal.
+ */
+export function awaitStartPermit(
+  lane: SharedArrayBuffer,
+  stopped: () => boolean,
+  admits: () => boolean,
+): boolean {
+  const words = new Int32ArrayConstructor(lane, 0, ParkLaneWord.WAIT);
+  for (;;) {
+    const parked = atomicsLoad(words, ParkLaneWord.PARK);
+    const permit = atomicsLoad(words, ParkLaneWord.PERMIT);
+    if (permit === PermitState.REVOKED || stopped()) return false;
+    if (permit === PermitState.GRANTED) return admits();
+    atomicsWait(words, ParkLaneWord.PARK, parked);
+  }
+}

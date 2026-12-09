@@ -1391,11 +1391,13 @@ export class Wasi {
         pollOneoff(this.state, inPtr >>> 0, outPtr >>> 0, nsubs >>> 0, neventsPtr >>> 0),
 
       proc_exit: (code: number) => {
+        // Match native process exits; negative i32 values must not alias child-control errors.
+        const status = code & 0xff;
+        this.opts.exiting?.(status);
         this.dropWatches();
         this.releasePosixLocks();
         this.descriptors.dispose();
-        // Match native process exits; negative i32 values must not alias child-control errors.
-        throw new WasiExit(code & 0xff);
+        throw new WasiExit(status);
       },
       proc_raise: () => ENOSYS,
       random_get: (ptr: number, len: number) => {

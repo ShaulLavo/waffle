@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.ts";
+import { PARK_LANE_BYTES } from "../core/control/park-lane.ts";
 import {
   ALLOCATION_REFERENCE_COMMIT as reference,
   requireAllocationReference,
@@ -57,7 +58,7 @@ function withExecutionObservation(expected: string[]) {
   const oldDirectory = '"initial":720928,"maximum":720928,"growable":false';
   expect(expected.filter((event) => event.includes(oldDirectory))).toHaveLength(2);
   // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission, pgid/sid/execCommitted, STAMP_WITNESS, jobStop, jobStopAck, sigchldFlags, and sigchldInfo.
-  const directoryBytes = 32 + 1024 * (101 + START_DIAGNOSTIC_WORDS) * 8;
+  const directoryBytes = 32 + 1024 * (102 + START_DIAGNOSTIC_WORDS) * 8;
   const events = expected.map((event) =>
     event.replace(
       oldDirectory,
@@ -149,8 +150,8 @@ function withOwnerRequestAreas(expected: string[]) {
       made("connection", body),
       made("group", body),
       made("guest", body),
-      made("group", { initial: 4, maximum: 4, growable: false }),
-      made("guest", { initial: 4, maximum: 4, growable: false }),
+      made("group", { initial: PARK_LANE_BYTES, maximum: PARK_LANE_BYTES, growable: false }),
+      made("guest", { initial: PARK_LANE_BYTES, maximum: PARK_LANE_BYTES, growable: false }),
     )
     .sort();
 }
