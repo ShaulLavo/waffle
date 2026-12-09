@@ -35,7 +35,7 @@ import {
   ProcessError,
   checkedProcessCwd,
   checkedSignal,
-  type JobLifetime,
+  JobLifetime,
   type ProcessExit,
   type ProcessKind,
   type SpawnRequest,
@@ -381,7 +381,7 @@ export function createInitialWorkerProcessTransport(
     pid,
     undefined,
     options.foreground ?? true,
-    "independent",
+    JobLifetime.INDEPENDENT,
     cwd,
   );
 }
@@ -397,7 +397,7 @@ function reserveWorkerTransportRecord(
   jobOwner: number,
   jobSlot?: number,
   foreground = true,
-  jobLifetime: JobLifetime = "independent",
+  jobLifetime: JobLifetime = JobLifetime.INDEPENDENT,
   cwd = "/",
   processKind: ProcessKind = "process",
   cgroup?: string,
