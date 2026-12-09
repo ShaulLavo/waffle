@@ -31,10 +31,15 @@ const supervisedCap = (graceMs: number) => testCap(1, childCapMs + graceMs + sup
 /**
  * Every child's environment. The stall checkpoint and the supervisor's suite deadline are set
  * only by the tests that want them, never inherited from whoever runs the suite.
+ *
+ * Bun prints an error's source preview by reading and transpiling the file again at print time,
+ * and prints the error without it when that fails. The preview is off so that every assertion on
+ * an error reads the printer's own lines, never the fixture's source text.
  */
 function testEnv(extra: Record<string, string | undefined> = {}) {
   return {
     ...process.env,
+    BUN_DISABLE_SOURCE_CODE_PREVIEW: "1",
     BROWSER_CONTROLS_STALL_FIFO: undefined,
     BROWSER_CONTROLS_STALL_LINGER_MS: undefined,
     WAFFLE_BROWSER_TIMEOUT: undefined,
@@ -199,16 +204,16 @@ async function assertProcessOutcome(mode: string, expected: number): Promise<voi
     expect(code).toBe(expected);
     expect(summary.controls).toEqual([{ engine: "synthetic", control: mode, status: "pass" }]);
     if (mode === "top-level") {
-      expect(stderr).toContain("CONTROL_TOP_LEVEL");
-      expect(stderr).toContain("ORIGINAL_CAUSE");
+      expect(stderr).toMatch(/^error: CONTROL_TOP_LEVEL$/m);
+      expect(stderr).toMatch(/^error: ORIGINAL_CAUSE$/m);
     }
     if (mode === "cleanup") {
       expect(stderr).toContain("TypeError: CONTROL_PRIMARY");
       expect(stderr).toContain("RangeError: CONTROL_CLEANUP");
     }
     if (mode === "unhandled") {
-      expect(stderr).toContain("CONTROL_UNHANDLED");
-      expect(stderr).toContain("UNHANDLED_CAUSE");
+      expect(stderr).toMatch(/^error: CONTROL_UNHANDLED$/m);
+      expect(stderr).toMatch(/^error: UNHANDLED_CAUSE$/m);
       expect(stdout).toContain("CONTROL_EXIT_EVENT_");
     }
     if (mode === "signal") expect(summary.process.signalCode).toBe("SIGTERM");

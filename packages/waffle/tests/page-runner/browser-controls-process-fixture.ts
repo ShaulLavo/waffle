@@ -126,7 +126,8 @@ if (mode === "supervise") {
     controls.close();
   }
   if (mode === "verdict-failure") process.exitCode = 1;
-  if (mode === "top-level") throw new Error("CONTROL_TOP_LEVEL", { cause: "ORIGINAL_CAUSE" });
+  if (mode === "top-level")
+    throw new Error("CONTROL_TOP_LEVEL", { cause: new Error("ORIGINAL_CAUSE") });
   if (mode === "cleanup")
     await withStorageCleanup(
       async () => {
@@ -138,7 +139,7 @@ if (mode === "supervise") {
     );
   if (mode === "unhandled") {
     process.on("exit", (code) => console.log(`CONTROL_EXIT_EVENT_${code}`));
-    void Promise.reject(new Error("CONTROL_UNHANDLED", { cause: "UNHANDLED_CAUSE" }));
+    void Promise.reject(new Error("CONTROL_UNHANDLED", { cause: new Error("UNHANDLED_CAUSE") }));
     await Bun.sleep(20);
   }
   if (mode === "forwarded-signal") await forwardedSignal();
