@@ -34,12 +34,14 @@ const supervisedCap = (graceMs: number) => testCap(1, childCapMs + graceMs + sup
  *
  * Bun prints an error's source preview by reading and transpiling the file again at print time,
  * and prints the error without it when that fails. The preview is off so that every assertion on
- * an error reads the printer's own lines, never the fixture's source text.
+ * an error reads the printer's own lines, never the fixture's source text. Color is off because an
+ * inherited `FORCE_COLOR` wraps those lines in escapes even when stderr is a pipe.
  */
 function testEnv(extra: Record<string, string | undefined> = {}) {
   return {
     ...process.env,
     BUN_DISABLE_SOURCE_CODE_PREVIEW: "1",
+    FORCE_COLOR: "0",
     BROWSER_CONTROLS_STALL_FIFO: undefined,
     BROWSER_CONTROLS_STALL_LINGER_MS: undefined,
     WAFFLE_BROWSER_TIMEOUT: undefined,
