@@ -1,5 +1,6 @@
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { IndexedDbExtentDisk } from "../diskfs/idb-disk.js";
+import { WorkspaceBusy } from "../diskfs/workspace-lock.js";
 
 // Removal reads the control record from the same chunk an open loads.
 export { refuseNewerSchemaRemoval } from "../diskfs/idb-disk.js";
@@ -20,7 +21,7 @@ export async function openWorkspaceDisk(
     workspaceId: id,
     create: options.create,
     readOnly: options.readOnly,
-    onBusy: options.wait ? "wait" : "error",
+    onBusy: options.wait ? WorkspaceBusy.WAIT : WorkspaceBusy.ERROR,
     ...(options.signal ? { signal: options.signal } : {}),
   });
   try {

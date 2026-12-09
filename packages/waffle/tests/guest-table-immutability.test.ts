@@ -15,9 +15,10 @@ import { OutputStream } from "../browser/worker/process-bindings.js";
 import { GuestWatchReadKind } from "../core/guest-watch.js";
 import { PosixTeardownKind } from "../browser/worker/stdio.js";
 import { RowPublishKind } from "../proc/directory.js";
+import { WorkspaceBusy } from "../vfs/diskfs/workspace-lock.js";
 import { RingBindKind } from "../proc/pipe/ring.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
-import { ObservationSourceKind } from "../proc/types.js";
+import { ObservationSourceKind, ProgramLoadKind } from "../proc/types.js";
 import { OfdResourceKind } from "../vfs/kernel/ofd.js";
 import { restoreInodeMetadata } from "../vfs/permissions.js";
 import { SignalDispatchKind } from "../core/control/signal-restart.js";
@@ -126,6 +127,8 @@ const TABLES: Readonly<Record<string, object>> = {
   GuestWatchReadKind,
   PosixTeardownKind,
   RowPublishKind,
+  ProgramLoadKind,
+  WorkspaceBusy,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {

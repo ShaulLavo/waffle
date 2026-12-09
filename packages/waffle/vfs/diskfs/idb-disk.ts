@@ -14,7 +14,7 @@ import {
   isAllZeroBytes,
   type BlockAddress,
 } from "./format.js";
-import { acquireWorkspaceLock } from "./workspace-lock.js";
+import { acquireWorkspaceLock, WorkspaceBusy } from "./workspace-lock.js";
 import { IdbTxMode, workspaceDatabaseName } from "./workspace-database.js";
 
 const STORE_NAME = "disk";
@@ -279,7 +279,7 @@ export interface IdbDiskOpenOptions {
   readonly readOnly?: boolean;
   /** Test-only bypass for simulating split-brain epoch fencing; forbidden for normal opens. */
   readonly unsafeSkipWebLockForTest?: boolean;
-  readonly onBusy?: "error" | "wait";
+  readonly onBusy?: WorkspaceBusy;
   /** Cancels open stages (lock wait, IndexedDB open, epoch fence); open rejects with its reason. */
   readonly signal?: AbortSignal;
   /** Adopts a workspace Web Lock already acquired by the caller (released on error or close). */
@@ -350,7 +350,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     if (!releaseLock && !options.unsafeSkipWebLockForTest) {
       releaseLock = await acquireWorkspaceLock(
         options.workspaceId,
-        options.onBusy ?? "error",
+        options.onBusy ?? WorkspaceBusy.ERROR,
         options.signal,
       );
     }

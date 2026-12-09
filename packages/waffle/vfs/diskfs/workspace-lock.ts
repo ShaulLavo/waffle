@@ -1,4 +1,12 @@
 import { Errno, VfsErrnoError } from "../errno.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
+
+/** What opening a workspace does when another owner holds its lock. */
+export const WorkspaceBusy = objectFreeze({
+  ERROR: "error",
+  WAIT: "wait",
+} as const);
+export type WorkspaceBusy = (typeof WorkspaceBusy)[keyof typeof WorkspaceBusy];
 
 /**
  * The workspace's exclusive cross-tab Web Lock. Every owner of a workspace takes it, whatever
@@ -38,12 +46,12 @@ export async function heldWorkspaceLocks(): Promise<ReadonlySet<string>> {
 }
 
 /**
- * Hold `workspace`'s lock until the returned release runs. `onBusy: "error"` fails EBUSY at
- * once; `onBusy: "wait"` waits until `signal` aborts, then rejects with its reason.
+ * Hold `workspace`'s lock until the returned release runs. `WorkspaceBusy.ERROR` fails EBUSY at
+ * once; `WorkspaceBusy.WAIT` waits until `signal` aborts, then rejects with its reason.
  */
 export function acquireWorkspaceLock(
   workspace: string,
-  onBusy: "error" | "wait",
+  onBusy: WorkspaceBusy,
   signal: AbortSignal | undefined,
 ): Promise<() => void> {
   if (!hasWebLocks()) {
@@ -71,7 +79,7 @@ export function acquireWorkspaceLock(
 }
 
 /** Web Locks refuses `ifAvailable` with `signal`: only a waiting request is abortable. */
-function lockOptions(onBusy: "error" | "wait", signal: AbortSignal | undefined): LockOptions {
-  if (onBusy === "error") return { mode: "exclusive", ifAvailable: true };
+function lockOptions(onBusy: WorkspaceBusy, signal: AbortSignal | undefined): LockOptions {
+  if (onBusy === WorkspaceBusy.ERROR) return { mode: "exclusive", ifAvailable: true };
   return signal ? { mode: "exclusive", signal } : { mode: "exclusive" };
 }

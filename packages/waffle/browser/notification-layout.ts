@@ -24,3 +24,12 @@ export const NotificationPark = {
  * scope. */
 export const NOTIFICATION_WAIT_CLOSED = "closed";
 export type NotificationWaitClosed = typeof NOTIFICATION_WAIT_CLOSED;
+
+/** `type` of the messages on a guest's relay port: requests from the guest, then replies. */
+export const NotificationRelayType = {
+  Arm: "arm",
+  Park: "park",
+  Dispose: "dispose",
+  Armed: "armed",
+  Error: "error",
+} as const;

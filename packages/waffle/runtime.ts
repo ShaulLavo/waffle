@@ -113,7 +113,7 @@ import type {
   AdapterExecution,
 } from "./proc/registry.js";
 import type { ProcessSupervisor } from "./proc/supervisor.js";
-import type { ProcessContext, ProcessHandle } from "./proc/types.js";
+import { ProgramLoadKind, type ProcessContext, type ProcessHandle } from "./proc/types.js";
 import type {
   RuntimeStartupObserver,
   RuntimeStartupStage,
@@ -263,8 +263,13 @@ export type HostLauncher = (
   service: HostProcessService,
 ) => ProcessHandle | Promise<ProcessHandle>;
 export type ProgramLoadState =
-  | { readonly kind: "registered" | "preparing" | "loaded" }
-  | { readonly kind: "error"; readonly error: unknown };
+  | {
+      readonly kind:
+        | typeof ProgramLoadKind.REGISTERED
+        | typeof ProgramLoadKind.PREPARING
+        | typeof ProgramLoadKind.LOADED;
+    }
+  | { readonly kind: typeof ProgramLoadKind.ERROR; readonly error: unknown };
 export type ProgramDefinition = {
   readonly onLoad?: (state: ProgramLoadState) => void;
 } & (
@@ -877,7 +882,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       assertLive();
       const ownedSource = sourceOrModule;
       if (ownedSource instanceof WebAssembly.Module) return ownedSource;
-      onLoad?.({ kind: "preparing" });
+      onLoad?.({ kind: ProgramLoadKind.PREPARING });
       try {
         assertLive();
         // Load compiler helpers before invoking the source loader so function-loader output
@@ -1000,7 +1005,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     if (existing) return existing;
     const shared = async (): Promise<HostCommand> => {
       assertLive();
-      onLoad?.({ kind: "preparing" });
+      onLoad?.({ kind: ProgramLoadKind.PREPARING });
       try {
         const run = await load();
         if (typeof run !== "function") throw new TypeError("Command loader must return a function");
@@ -1707,7 +1712,7 @@ function sharedPreparation(
   return () => {
     if (pending) return pending;
     assertLive();
-    onLoad?.({ kind: "preparing" });
+    onLoad?.({ kind: ProgramLoadKind.PREPARING });
     const attempt = Promise.resolve().then(prepare).then(assertLive);
     pending = attempt;
     void attempt.catch((error: unknown) => {

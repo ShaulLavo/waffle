@@ -1,4 +1,8 @@
-import { NotificationCell, NotificationPark } from "./notification-layout.js";
+import {
+  NotificationCell,
+  NotificationPark,
+  NotificationRelayType,
+} from "./notification-layout.js";
 import {
   createNotificationWaiters,
   notificationBlockingWait,
@@ -61,14 +65,15 @@ class RelayConnection {
   private receive(data: NotificationRelayRequest): void {
     if (this.closed || this.failed) return;
     if (!data || typeof data !== "object") throw new TypeError("malformed notification request");
-    if (data.type === "dispose") return this.dispose(true);
+    if (data.type === NotificationRelayType.Dispose) return this.dispose(true);
     if (Atomics.load(this.state, NotificationCell.Fence)) return;
-    if (data.type === "park") return this.park(data);
-    if (data.type !== "arm" || this.words) throw new TypeError("unexpected notification request");
+    if (data.type === NotificationRelayType.Park) return this.park(data);
+    if (data.type !== NotificationRelayType.Arm || this.words)
+      throw new TypeError("unexpected notification request");
     try {
       this.arm(data.words);
     } catch (error) {
-      this.reply({ type: "error", message: String(error) });
+      this.reply({ type: NotificationRelayType.Error, message: String(error) });
     }
   }
 
@@ -76,7 +81,7 @@ class RelayConnection {
     if (words.length > MAX_WORDS) throw new RangeError("too many notification words");
     for (const word of words) Atomics.load(word.cells, word.index);
     this.words = words;
-    this.reply({ type: "armed" });
+    this.reply({ type: NotificationRelayType.Armed });
   }
 
   private park({ id, values }: { readonly id: unknown; readonly values: unknown }): void {
@@ -159,7 +164,7 @@ class RelayConnection {
     if (this.closed || this.failed) return;
     this.failed = true;
     this.parked = undefined;
-    this.reply({ type: "error", message: String(error) });
+    this.reply({ type: NotificationRelayType.Error, message: String(error) });
     notice(this.id, "failed");
   }
 

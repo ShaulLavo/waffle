@@ -43,6 +43,7 @@ import {
   ConnectOutcome,
   EndpointWake,
   OpInterrupt,
+  SocketCallResult,
   SocketState,
   type BacklogWait,
 } from "./net-constants.js";
@@ -834,7 +835,7 @@ export class KernelSocketRouter {
       : () => this.disposed || lane.detached || isOpCancelled(lane, control);
     const result = this.sockets.connectTcp(endpoint, addr, lane.connect, shouldAbort);
     if (result.kind === SocketState.Connected) return doneReply(0);
-    if (result.kind === "error") return doneReply(result.errno);
+    if (result.kind === SocketCallResult.Error) return doneReply(result.errno);
     if (result.kind !== ConnectOutcome.Pending) return doneReply(EAGAIN);
     if (nonBlock) return doneReply(EINPROGRESS);
     return this.waitConnectComplete(lane, control, endpoint, result.attempt);
@@ -896,7 +897,7 @@ export class KernelSocketRouter {
     if (!isAbstract) {
       if (endpoint.state !== SocketState.Unbound && endpoint.state !== SocketState.Bound) {
         const probe = this.sockets.connectUnixAbstract(endpoint, "\0x");
-        return doneReply(probe.kind === "error" ? probe.errno : EINVAL);
+        return doneReply(probe.kind === SocketCallResult.Error ? probe.errno : EINVAL);
       }
       const ctx = lane.activeContext;
       try {
@@ -928,8 +929,8 @@ export class KernelSocketRouter {
         ? this.sockets.connectUnixPath(endpoint, resolvedKey, addr.path)
         : this.sockets.connectUnixAbstract(endpoint, addr.path, addr.pathBytes);
       if (res.kind === SocketState.Connected) return doneReply(0);
-      if (res.kind === "error") return doneReply(res.errno);
-      if (res.kind !== "backlog-full") return doneReply(EAGAIN);
+      if (res.kind === SocketCallResult.Error) return doneReply(res.errno);
+      if (res.kind !== SocketCallResult.BacklogFull) return doneReply(EAGAIN);
       if (nonBlock) return doneReply(EAGAIN);
       const waitOutcome = await this.waitBacklogSlot(lane, control, endpoint, res.listener);
       if (waitOutcome === BacklogOutcome.Ebadf) return doneReply(EBADF);
@@ -943,7 +944,10 @@ export class KernelSocketRouter {
     lane: AttachedLane,
     control: ActiveOpControl,
     endpoint: KernelSocketEndpoint,
-    listener: Extract<ConnectResult, { readonly kind: "backlog-full" }>["listener"],
+    listener: Extract<
+      ConnectResult,
+      { readonly kind: typeof SocketCallResult.BacklogFull }
+    >["listener"],
   ): Promise<BacklogWait> {
     if (endpoint.fdsClosed) return Promise.resolve(BacklogOutcome.Ebadf);
     if (this.disposed || lane.detached) return Promise.resolve(OpInterrupt.Detached);
@@ -1201,10 +1205,10 @@ export class KernelSocketRouter {
       if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN);
       if (payload.byteLength === 0) return doneReply(ep.shutWr ? EPIPE : 0, 0);
       const res = ep.writeBytes(payload);
-      if (res.kind === "sent") {
+      if (res.kind === SocketCallResult.Sent) {
         return doneReply(0, res.count, nonBlock ? NET_SEND_FLAG_NONBLOCK : 0);
       }
-      if (res.kind === "error") return doneReply(res.errno);
+      if (res.kind === SocketCallResult.Error) return doneReply(res.errno);
       if (nonBlock) return doneReply(EAGAIN);
       const waitRes = await this.waitForProgress(lane, control, ep, timed, deadline);
       if (waitRes !== EndpointWake.Changed) return waitRes;

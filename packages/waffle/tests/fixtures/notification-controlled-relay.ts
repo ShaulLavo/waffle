@@ -4,6 +4,7 @@ import {
   NotificationCell,
   NotificationFence,
   NotificationPark,
+  NotificationRelayType,
 } from "../../browser/notification-layout.js";
 import type { NotificationRelayRequest } from "../../browser/notification-relay.js";
 
@@ -25,6 +26,7 @@ export async function controlledNotificationRelay() {
     Array,
     NotificationCell,
     NotificationPark,
+    NotificationRelayType,
     connection: { id: 1, port, state },
     waits,
     postMessage: (value: unknown) => notices.push(value),

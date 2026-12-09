@@ -7,6 +7,7 @@ import {
   NotificationCell,
   NotificationFence,
   NotificationPark,
+  NotificationRelayType,
   type NotificationWaitClosed,
 } from "./notification-layout.js";
 import type {
@@ -162,10 +163,10 @@ export class NotificationWaitScope {
       this.rejectArm = reject;
       this.connection.port.onmessage = ({ data }: MessageEvent<NotificationRelayReply>) => {
         this.rejectArm = undefined;
-        if (data.type === "error") reject(new Error(data.message));
+        if (data.type === NotificationRelayType.Error) reject(new Error(data.message));
         else resolve();
       };
-      this.send({ type: "arm", words });
+      this.send({ type: NotificationRelayType.Arm, words });
     });
   }
 
@@ -188,7 +189,7 @@ export class NotificationWaitScope {
       const id = nextPark;
       nextPark = nextPark === 0x7fffffff ? 1 : nextPark + 1;
       atomicsStore(active, NotificationCell.ActivePark, id);
-      this.send({ type: "park", id, values });
+      this.send({ type: NotificationRelayType.Park, id, values });
     };
     const retire = () => atomicsStore(active, NotificationCell.ActivePark, NotificationPark.None);
     const disposed = () =>
@@ -263,7 +264,7 @@ export class NotificationWaitScope {
       () => atomicsStore(this.connection.state, NotificationCell.Fence, NotificationFence.Closed),
       () => detach?.(),
       () => reject?.(new Error("notification scope closed during arming")),
-      () => this.send({ type: "dispose" }),
+      () => this.send({ type: NotificationRelayType.Dispose }),
       () => reflectApply(close, this.connection.port, []),
       () => atomicsAdd(this.wake, NotificationCell.Sequence, 1),
       () => atomicsNotify(this.wake, NotificationCell.Sequence),

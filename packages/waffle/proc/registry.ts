@@ -10,6 +10,7 @@ import {
   CommandPrograms,
   ProcessErrno,
   ProcessError,
+  ProgramLoadKind,
   type ProcessContext,
   type ProcessHandle,
 } from "./types.js";
@@ -151,7 +152,10 @@ export interface ScriptExecutable {
   readonly execution?: AdapterExecution;
   readonly script: { readonly interpreter: string; readonly prepare: () => Promise<void> };
   readonly onLoad?: (
-    state: { kind: "preparing" } | { kind: "loaded" } | { kind: "error"; error: unknown },
+    state:
+      | { kind: typeof ProgramLoadKind.PREPARING }
+      | { kind: typeof ProgramLoadKind.LOADED }
+      | { kind: typeof ProgramLoadKind.ERROR; error: unknown },
   ) => void;
 }
 
@@ -587,13 +591,13 @@ export class ExecutableRegistry {
     } catch (error) {
       if (signal?.aborted) throw error;
       if (this.modules.get(source) === pending) this.modules.delete(source);
-      onLoad?.({ kind: "error", error });
+      onLoad?.({ kind: ProgramLoadKind.ERROR, error });
       if (error instanceof WebAssembly.CompileError) {
         throw new ExecutableFormatError(error.message, { cause: error });
       }
       throw error;
     }
-    onLoad?.({ kind: "loaded" });
+    onLoad?.({ kind: ProgramLoadKind.LOADED });
     return module;
   }
 
@@ -1136,7 +1140,7 @@ export class ExecutableRegistry {
         };
       } catch (error) {
         if (ctx.signal?.aborted) throw error;
-        onLoad?.({ kind: "error", error });
+        onLoad?.({ kind: ProgramLoadKind.ERROR, error });
         throw error;
       }
     } finally {

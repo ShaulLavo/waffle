@@ -55,6 +55,16 @@ export const Signal = objectFreeze({
 export const CommandPrograms = objectFreeze({ BYTE_BACKED: "byte-backed", GUEST: "guest" });
 export type CommandPrograms = (typeof CommandPrograms)[keyof typeof CommandPrograms];
 
+/** `ProgramLoadState.kind`: how far a registered program's module load has come. A program
+ * collection adds `REMOVED` once its member is gone. */
+export const ProgramLoadKind = objectFreeze({
+  REGISTERED: "registered",
+  PREPARING: "preparing",
+  LOADED: "loaded",
+  ERROR: "error",
+  REMOVED: "removed",
+} as const);
+
 /** @public What happens to the rest of the tree when the command's first process ends. */
 export const CommandLeaderExit = objectFreeze({ JOIN: "join", STOP: "stop" });
 export type CommandLeaderExit = (typeof CommandLeaderExit)[keyof typeof CommandLeaderExit];

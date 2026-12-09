@@ -80,6 +80,14 @@ export const ConnectOutcome = {
   Retired: "retired",
 } as const;
 
+/** `ConnectResult` and `SendResult` kinds besides the socket states and connect outcomes. */
+export const SocketCallResult = {
+  BacklogFull: "backlog-full",
+  Sent: "sent",
+  Again: "again",
+  Error: "error",
+} as const;
+
 /** Transport states of a page-owned outbound TCP socket past `SocketState.Connecting`. */
 export const OutboundState = {
   Opening: "opening",
