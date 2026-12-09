@@ -589,12 +589,16 @@ export class VfsWorkerHostClient {
     }) as Promise<void>;
   }
 
-  /** Clone `fds` of `parentPid` into new staged record `childPid`; resolves to its fds. */
+  /**
+   * Clone `fds` of `parentPid` into new staged record `childPid`, each at its `targets` entry
+   * (`0..n-1` when absent); resolves to its fds.
+   */
   spawnFds(
     parentPid: number,
     childPid: number,
     fds: readonly number[],
     expectedIncarnations?: readonly number[],
+    targets?: readonly number[],
   ): Promise<number[]> {
     return this.call({
       type: KernelRequestType.SPAWN_FDS,
@@ -602,6 +606,7 @@ export class VfsWorkerHostClient {
       childPid,
       fds,
       ...(expectedIncarnations ? { expectedIncarnations } : {}),
+      ...(targets ? { targets } : {}),
     }) as Promise<number[]>;
   }
 

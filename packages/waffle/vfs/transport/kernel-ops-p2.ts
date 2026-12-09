@@ -12,6 +12,7 @@ import {
 import type { SlotKindValue } from "../kernel/slot-table.js";
 import { type CallerContext, LockStyle } from "../types.js";
 import {
+  Dup2Flag,
   EndpointInstallFlag,
   FcntlFdCmd,
   FcntlLockCmd,
@@ -81,6 +82,10 @@ export async function dispatchPhase2Op(
     case VfsOpcode.CLOSE_MANY:
       handleCloseMany(host, pid, req);
       return true;
+    case VfsOpcode.RESERVE_FD:
+      host.processTable.requireProcess(pid).fds.reserveFd(Number(req.arg0));
+      host.finishOk(0n, 0);
+      return true;
     case VfsOpcode.FCNTL_FD:
       handleFcntlFd(host, pid, req);
       return true;
@@ -111,17 +116,21 @@ function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest)
   const proc = host.processTable.requireProcess(pid);
   const oldFd = Number(req.arg0);
   const newFd = Number(req.arg1);
-  const isDup3 = (req.flags & 1) !== 0;
+  const isDup3 = (req.flags & Dup2Flag.DUP3) !== 0;
+  const move = (req.flags & Dup2Flag.MOVE) !== 0;
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const expectedDestIncarnation = Number(req.arg2 & 0xffff_ffffn) || undefined;
   const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
   const installed = proc.fds.dup2(oldFd, newFd, {
     cloexec,
     isDup3,
+    move,
     ...(expectedSrcIncarnation !== undefined ? { expectedSrcIncarnation } : {}),
     ...(expectedDestIncarnation !== undefined ? { expectedDestIncarnation } : {}),
   });
-  host.finishOk(BigInt(installed), 0);
+  // The reply carries the new slot's exact grant, so the guest binds it without a second call.
+  const length = encodeSlotDescription(proc.fds.describe(installed), host.getPayloadView());
+  host.finishOk(BigInt(installed), length);
 }
 
 /** A guest-supplied expected slot incarnation; `0` accepts any. */
@@ -153,13 +162,17 @@ function handleNarrowGrant(host: Phase2DispatchHost, pid: number, req: Phase2OpR
 
 function handleInstallEndpoint(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
   const proc = host.processTable.requireProcess(pid);
-  const fd = proc.fds.installEndpoint({
-    kind: (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue,
-    endpointId: Number(BigInt.asUintN(32, req.arg0)),
-    secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
-    cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
-    grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
-  });
+  const exact = (req.flags & EndpointInstallFlag.EXACT_FD) !== 0;
+  const fd = proc.fds.installEndpoint(
+    {
+      kind: (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue,
+      endpointId: Number(BigInt.asUintN(32, req.arg0)),
+      secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
+      cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
+      grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
+    },
+    exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined,
+  );
   host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()));
 }
 

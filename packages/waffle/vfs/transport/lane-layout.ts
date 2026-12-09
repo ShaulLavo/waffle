@@ -154,8 +154,9 @@ export const VfsOpcode = {
   FSTAT: 2,
   CLOSE: 4,
   /**
-   * Duplicate slot `arg0` (`flags`: `encodeDupFlags` bits). `res` is the new fd and the payload
-   * the new slot's `encodeSlotDescription`.
+   * Duplicate slot `arg0 & 0xffffffff` at the lowest free fd at or above `arg0 >> 32` (`flags`:
+   * `encodeDupFlags` bits). `res` is the new fd and the payload the new slot's
+   * `encodeSlotDescription`.
    */
   DUP: 5,
   READ: 6,
@@ -170,6 +171,12 @@ export const VfsOpcode = {
   FCNTL_LOCK: 24,
   READ_FILE_FUSED: 26,
   // Phase 2 canonical semantics (K5-K9)
+  /**
+   * Replace slot `arg1` with a duplicate of slot `arg0` (`flags`: `Dup2Flag` bits plus
+   * `OpenFlagBit.CLOEXEC`); `arg2` packs the expected source incarnation (high 32 bits) and the
+   * expected destination incarnation (low 32 bits), `0` for any. With `Dup2Flag.MOVE` the source
+   * slot closes in the same kernel turn.
+   */
   DUP2: 27,
   /**
    * `fcntl` on slot `arg0`; `flags` is the `FcntlFdCmd`, `arg1` its argument and `arg2` the
@@ -246,11 +253,12 @@ export const VfsOpcode = {
    */
   NARROW_GRANT: 74,
   /**
-   * Install a direct-plane endpoint slot at the calling process's lowest free fd: kind
-   * `flags & EndpointInstallFlag.KIND_MASK` (`SlotKind.PIPE`, `TTY` or `DEVICE`), endpoint `arg0`
-   * (`0` for a pipe end asks the kernel to allocate one), WASI grant base `arg1` and inheriting
-   * `arg2`, which the kernel bounds by what the kind can serve. `res` is the new fd; the payload
-   * is the slot's `encodeSlotDescription`.
+   * Install a direct-plane endpoint slot at the calling process's lowest free fd, or with
+   * `EndpointInstallFlag.EXACT_FD` at fd `arg0 >> 32`, replacing any slot there: kind
+   * `flags & EndpointInstallFlag.KIND_MASK` (`SlotKind.PIPE`, `TTY` or `DEVICE`), endpoint
+   * `arg0 & 0xffffffff` (`0` for a pipe end asks the kernel to allocate one), WASI grant base
+   * `arg1` and inheriting `arg2`, which the kernel bounds by what the kind can serve. `res` is the
+   * new fd; the payload is the slot's `encodeSlotDescription`.
    */
   INSTALL_ENDPOINT: 75,
   /**
@@ -267,6 +275,11 @@ export const VfsOpcode = {
    * first slot's failure is the reply errno once the rest are closed.
    */
   CLOSE_MANY: 77,
+  /**
+   * Reserve fd `arg0` in the calling process for as long as the process lives, so the kernel never
+   * allocates it (the guest's host-call descriptor). Refused with `EBUSY` while a slot holds it.
+   */
+  RESERVE_FD: 78,
 } as const;
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode);
@@ -325,6 +338,8 @@ export const StageContextFlagBit = objectFreeze({
 
 export const SpawnFdsFlagBit = objectFreeze({
   WITH_INCARNATIONS: 1 << 0,
+  /** Each entry also names the child fd the clone lands at (`(fd, incarnation, target)` words). */
+  WITH_TARGETS: 1 << 1,
 } as const);
 
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */
@@ -369,6 +384,16 @@ export const EndpointInstallFlag = objectFreeze({
   CLOEXEC: 0x10,
   /** A pipe's write end, or a terminal pair's slave; clear for a read end or a master. */
   SECONDARY: 0x20,
+  /** Install at the fd in `arg0`'s high 32 bits, replacing any slot there. */
+  EXACT_FD: 0x40,
+} as const);
+
+/** `DUP2` flag bits, beside `OpenFlagBit.CLOEXEC`. */
+export const Dup2Flag = objectFreeze({
+  /** `dup3`: refuse `oldFd === newFd`. */
+  DUP3: 1,
+  /** Close the source slot in the same kernel turn (`fd_renumber`, exact placement). */
+  MOVE: 2,
 } as const);
 
 export const NarrowGrantFlag = objectFreeze({

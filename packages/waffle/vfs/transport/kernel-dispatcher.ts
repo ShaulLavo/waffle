@@ -999,8 +999,8 @@ export class VfsKernelDispatcher {
     const hasAttenuate = (req.flags & 2) !== 0;
     const expectedSrcIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
     const attenuateWasiBase = hasAttenuate ? req.arg2 : undefined;
-    const newFd = proc.fds.dup(Number(req.arg0), {
-      minFd: 0,
+    const newFd = proc.fds.dup(Number(BigInt.asUintN(32, req.arg0)), {
+      minFd: Number(BigInt.asUintN(32, req.arg0 >> 32n)),
       cloexec,
       expectedSrcIncarnation,
       attenuateWasiBase,

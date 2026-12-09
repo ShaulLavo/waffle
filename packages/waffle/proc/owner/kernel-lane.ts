@@ -184,20 +184,10 @@ export class LaneKernel {
     childPid: number,
     fds: readonly number[],
     expectedIncarnations?: readonly number[],
+    targets?: readonly number[],
   ): Promise<number[]> {
     return this.turn(async () => {
-      const hasIncarnations =
-        expectedIncarnations !== undefined && expectedIncarnations.some((inc) => inc !== 0);
-      let wireWords: readonly number[] = fds;
-      let flags = 0;
-      if (hasIncarnations) {
-        flags = SpawnFdsFlagBit.WITH_INCARNATIONS;
-        const interleaved: number[] = [];
-        for (let i = 0; i < fds.length; i++) {
-          interleaved.push(fds[i]!, (expectedIncarnations[i] ?? 0) | 0);
-        }
-        wireWords = interleaved;
-      }
+      const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets);
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
         flags,
         arg0: BigInt(parentPid),
@@ -543,4 +533,25 @@ function writeFrame(
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
 function kernelError(errno: number, message: string): ProcessError {
   return new ProcessError(posixToWasiErrno(errno), message);
+}
+
+/** `SPAWN_FDS` words: each fd, then its expected incarnation and child target when carried. */
+function encodeSpawnFds(
+  fds: readonly number[],
+  expectedIncarnations: readonly number[] | undefined,
+  targets: readonly number[] | undefined,
+): { readonly flags: number; readonly wireWords: readonly number[] } {
+  const withIncarnations =
+    expectedIncarnations !== undefined && expectedIncarnations.some((inc) => inc !== 0);
+  if (!withIncarnations && targets === undefined) return { flags: 0, wireWords: fds };
+  let flags = 0;
+  if (withIncarnations) flags |= SpawnFdsFlagBit.WITH_INCARNATIONS;
+  if (targets !== undefined) flags |= SpawnFdsFlagBit.WITH_TARGETS;
+  const wireWords = fds.flatMap((fd, index) => {
+    const words = [fd];
+    if (withIncarnations) words.push((expectedIncarnations[index] ?? 0) | 0);
+    if (targets !== undefined) words.push(targets[index]!);
+    return words;
+  });
+  return { flags, wireWords };
 }

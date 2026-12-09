@@ -58,6 +58,13 @@ export interface GuestDupOptions {
   readonly expectedSrcIncarnation?: number;
   /** Narrow the new slot's WASI rights base to this mask in the same kernel turn. */
   readonly attenuateWasiBase?: bigint;
+  /** The lowest fd the new slot may take (`F_DUPFD`); `0` when absent. */
+  readonly minFd?: number;
+}
+
+/** A `DUP` request's `arg0`: the source fd, and the lowest fd the new slot may take. */
+export function encodeDupSource(fd: number, options?: GuestDupOptions): bigint {
+  return BigInt(fd >>> 0) | (BigInt((options?.minFd ?? 0) >>> 0) << 32n);
 }
 
 export function encodeDupFlags(options?: GuestDupOptions): number {

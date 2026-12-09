@@ -5,8 +5,14 @@ import type { SlotGrant } from "../kernel/grant.js";
 import type { GenerationStep, SlotDescription } from "../kernel/ofd.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "./guest-client.js";
-import { encodeDupFlags, type GuestDupOptions } from "./guest-client-encoding.js";
-import { EndpointInstallFlag, NarrowGrantFlag, OpenFlagBit, VfsOpcode } from "./lane-layout.js";
+import { encodeDupFlags, encodeDupSource, type GuestDupOptions } from "./guest-client-encoding.js";
+import {
+  Dup2Flag,
+  EndpointInstallFlag,
+  NarrowGrantFlag,
+  OpenFlagBit,
+  VfsOpcode,
+} from "./lane-layout.js";
 
 /**
  * Fixed head of a slot description, the payload of `DESCRIBE_SLOT`, `NARROW_GRANT`, `DUP` and
@@ -29,6 +35,8 @@ const DescriptionFlag = {
   CLOEXEC: 1,
   PREOPEN: 2,
   RELAY: 4,
+  DIRECTORY: 8,
+  APPEND: 16,
 } as const;
 
 /**
@@ -58,6 +66,8 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (description.cloexec) flags |= DescriptionFlag.CLOEXEC;
   if (name) flags |= DescriptionFlag.PREOPEN;
   if (description.relay) flags |= DescriptionFlag.RELAY;
+  if (description.directory) flags |= DescriptionFlag.DIRECTORY;
+  if (description.append) flags |= DescriptionFlag.APPEND;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true);
@@ -89,6 +99,8 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     access: view.getUint32(DescriptionLayout.ACCESS, true),
     grant,
     relay: (flags & DescriptionFlag.RELAY) !== 0,
+    directory: (flags & DescriptionFlag.DIRECTORY) !== 0,
+    append: (flags & DescriptionFlag.APPEND) !== 0,
   };
 }
 
@@ -232,11 +244,51 @@ export function dupSlot(
   const reply = client.invokeSync(
     VfsOpcode.DUP,
     encodeDupFlags(options),
-    BigInt(fd),
+    encodeDupSource(fd, options),
     BigInt(options.expectedSrcIncarnation ?? 0),
     options.attenuateWasiBase ?? 0n,
   );
   return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** How `DUP2` places a duplicate. */
+export interface Dup2SlotOptions {
+  readonly cloexec?: boolean;
+  /** Close the source slot in the same kernel turn. */
+  readonly move?: boolean;
+  readonly expectedSrcIncarnation?: number;
+  readonly expectedDestIncarnation?: number;
+}
+
+/**
+ * Replace slot `newFd` with a duplicate of slot `oldFd` (or move it there) and return the new
+ * slot's exact description, which the kernel's reply carries.
+ */
+export function dup2Slot(
+  client: VfsGuestClient,
+  oldFd: number,
+  newFd: number,
+  options: Dup2SlotOptions,
+): SlotDescription {
+  let flags = options.cloexec ? OpenFlagBit.CLOEXEC : 0;
+  if (options.move) flags |= Dup2Flag.MOVE;
+  const reply = client.invokeSync(
+    VfsOpcode.DUP2,
+    flags,
+    BigInt(oldFd),
+    BigInt(newFd),
+    (BigInt((options.expectedSrcIncarnation ?? 0) >>> 0) << 32n) |
+      BigInt((options.expectedDestIncarnation ?? 0) >>> 0),
+  );
+  return decodeSlotReply(newFd, reply);
+}
+
+/** Reserve fd `fd` in the lane's process for its lifetime, so the kernel never allocates it. */
+export function reserveSlot(client: VfsGuestClient, fd: number): void {
+  const reply = client.invokeSync(VfsOpcode.RESERVE_FD, 0, BigInt(fd), 0n, 0n);
+  if (reply.errno !== 0) {
+    throw new VfsErrnoError(reply.errno as ErrnoCode, `Reserving fd ${fd} failed`);
+  }
 }
 
 /** What a lane asks `INSTALL_ENDPOINT` to install. */
@@ -246,9 +298,11 @@ export interface EndpointInstallRequest {
   readonly secondary: boolean;
   readonly cloexec: boolean;
   readonly grant: WasiGrantRequest;
+  /** Install at this fd, replacing any slot there, instead of the lowest free one. */
+  readonly targetFd?: number;
 }
 
-/** Install a pipe-end, terminal or device slot at the lowest free fd and describe it. */
+/** Install a pipe-end, terminal or device slot and describe it. */
 export function installEndpointSlot(
   client: VfsGuestClient,
   request: EndpointInstallRequest,
@@ -256,10 +310,15 @@ export function installEndpointSlot(
   let flags = request.kind & EndpointInstallFlag.KIND_MASK;
   if (request.cloexec) flags |= EndpointInstallFlag.CLOEXEC;
   if (request.secondary) flags |= EndpointInstallFlag.SECONDARY;
+  let arg0 = BigInt(request.endpointId >>> 0);
+  if (request.targetFd !== undefined) {
+    flags |= EndpointInstallFlag.EXACT_FD;
+    arg0 |= BigInt(request.targetFd >>> 0) << 32n;
+  }
   const reply = client.invokeSync(
     VfsOpcode.INSTALL_ENDPOINT,
     flags,
-    BigInt(request.endpointId >>> 0),
+    arg0,
     BigInt.asUintN(64, request.grant.base),
     BigInt.asUintN(64, request.grant.inheriting),
   );

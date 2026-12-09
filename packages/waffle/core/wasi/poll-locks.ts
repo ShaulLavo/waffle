@@ -326,7 +326,9 @@ export function fdLock(
   const resource = lockable.resource;
   // The kernel checks the right again against the slot's current grant when the request starts.
   const granted = <T>(run: () => T): T =>
-    lockable.right === 0n ? run() : state.descriptors.withGrantRight(lockable.entry, lockable.right, run);
+    lockable.right === 0n
+      ? run()
+      : state.descriptors.withGrantRight(lockable.entry, lockable.right, run);
   const locks = state.opts.fs.locks;
   if (!locks) return ENOTSUP;
   const owner = locks.owner ?? 0;

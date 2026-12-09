@@ -74,6 +74,7 @@ export class SpawnHost {
           tag,
           undefined,
           req.expectedIncarnations,
+          req.targets,
         );
       case "stageContext":
         return table.stageContext({

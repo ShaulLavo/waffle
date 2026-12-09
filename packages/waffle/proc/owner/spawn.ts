@@ -479,7 +479,23 @@ function cloneKernelFds(
     prepared.vfsPid,
     prepared.kernelFds,
     prepared.kernelIncarnations,
+    spawnTargets(prepared),
   );
+}
+
+/**
+ * The child fd each cloned kernel description lands at: the first binding that names it, so the
+ * child's kernel slot number is already its descriptor number. A description no binding names
+ * lands above every binding.
+ */
+function spawnTargets(prepared: PreparedSpawn): number[] {
+  const firstFd = new Map<number, number>();
+  let above = 0;
+  for (const binding of prepared.bindings) {
+    if (!firstFd.has(binding.reference)) firstFd.set(binding.reference, binding.fd);
+    above = Math.max(above, binding.fd + 1);
+  }
+  return prepared.kernelResources.map((reference) => firstFd.get(reference) ?? above++);
 }
 
 /**
