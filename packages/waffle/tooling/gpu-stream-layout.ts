@@ -1,45 +1,84 @@
 import { GpuOptionalBool, GpuWireType } from "../browser/gpu/wire-names.ts";
 import { list, record, text, uint, type Field, type WireTables } from "./gpu-stream-model.ts";
 
+/** Byte width of each fixed-size wire field; every field is also aligned to its width. */
+const WireSize = { U16: 2, U32: 4, U64: 8 } as const;
+type WireSize = (typeof WireSize)[keyof typeof WireSize];
+
+/** `nullable_string` length word that encodes null. */
+const nullStringLength = 0xffffffff;
+/** Byte offset of the u32 record length in the command and completion header. */
+const recordLengthOffset = 4;
+
 /** Tooling encoder for independent layout checks. Not a guest import or browser replay. */
 class Writer {
   readonly bytes: number[] = [];
 
-  align(alignment: number): void {
+  align(alignment: WireSize): void {
     while (this.bytes.length % alignment) this.bytes.push(0);
+  }
+
+  u16(value: unknown): void {
+    this.integer(value, WireSize.U16, false);
+  }
+
+  u32(value: unknown): void {
+    this.integer(value, WireSize.U32, false);
+  }
+
+  i32(value: unknown): void {
+    this.integer(value, WireSize.U32, true);
+  }
+
+  u64(value: unknown): void {
+    this.integer(value, WireSize.U64, false);
+  }
+
+  f32(value: unknown): void {
+    this.float(value, WireSize.U32, (view, number) => view.setFloat32(0, number, true));
+  }
+
+  f64(value: unknown): void {
+    this.float(value, WireSize.U64, (view, number) => view.setFloat64(0, number, true));
   }
 
   span(value: unknown): void {
     const bytes = value instanceof Uint8Array ? value : list(value).map((byte) => uint(byte, 255));
-    this.integer(bytes.length, 4);
-    for (const byte of bytes) this.bytes.push(byte);
+    this.u32(bytes.length);
+    this.push(bytes);
   }
 
-  integer(value: unknown, size: 2 | 4 | 8, signed = false): void {
+  string(value: unknown, nullable: boolean): void {
+    if (nullable && value === null) {
+      this.u32(nullStringLength);
+      return;
+    }
+    const bytes = new TextEncoder().encode(text(value));
+    this.u32(bytes.length);
+    this.push(bytes);
+    this.align(WireSize.U32);
+  }
+
+  private integer(value: unknown, size: WireSize, signed: boolean): void {
     this.align(size);
     const bits = integerBits(value, size, signed);
     for (let i = 0; i < size; i++) this.bytes.push(Number((bits >> BigInt(i * 8)) & 255n));
   }
 
-  float(value: unknown, size: 4 | 8): void {
+  private float(
+    value: unknown,
+    size: WireSize,
+    set: (view: DataView, number: number) => void,
+  ): void {
     if (typeof value !== "number") throw new Error("Expected float");
     this.align(size);
     const bytes = new Uint8Array(size);
-    const view = new DataView(bytes.buffer);
-    if (size === 8) view.setFloat64(0, value, true);
-    if (size === 4) view.setFloat32(0, value, true);
-    for (const byte of bytes) this.bytes.push(byte);
+    set(new DataView(bytes.buffer), value);
+    this.push(bytes);
   }
 
-  string(value: unknown, nullable: boolean): void {
-    if (nullable && value === null) {
-      this.integer(0xffffffff, 4);
-      return;
-    }
-    const bytes = new TextEncoder().encode(text(value));
-    this.integer(bytes.length, 4);
+  private push(bytes: Iterable<number>): void {
     for (const byte of bytes) this.bytes.push(byte);
-    this.align(4);
   }
 }
 
@@ -88,13 +127,13 @@ export function gpuFlags(tables: WireTables, type: string, value: bigint): numbe
 }
 
 interface ScalarLayout {
-  align: 2 | 4 | 8;
+  align: WireSize;
   write(writer: Writer, value: unknown): void;
 }
 
 function writeBool(writer: Writer, value: unknown): void {
   if (value !== true && value !== false) throw new Error("Expected boolean");
-  writer.integer(value ? GpuOptionalBool.true : GpuOptionalBool.false, 4);
+  writer.u32(value ? GpuOptionalBool.true : GpuOptionalBool.false);
 }
 
 function writeOptionalBool(writer: Writer, value: unknown): void {
@@ -104,21 +143,21 @@ function writeOptionalBool(writer: Writer, value: unknown): void {
     value !== GpuOptionalBool.undefined
   )
     throw new Error("Invalid WGPUOptionalBool");
-  writer.integer(value, 4);
+  writer.u32(value);
 }
 
 function writeToken(writer: Writer, value: unknown): void {
   const token = uint(value);
   if (!token) throw new Error("Zero callback token");
-  writer.integer(token, 4);
-  writer.integer(0, 4);
+  writer.u32(token);
+  writer.u32(0);
 }
 
 function writeEnum(writer: Writer, tables: WireTables, type: string, value: unknown): void {
   const number = uint(value);
   if (!Object.values(tables.enums[type] ?? {}).includes(number))
     throw new Error("Unknown numeric C enum");
-  writer.integer(number, 4);
+  writer.u32(number);
 }
 
 /** Wire types without a scalar encoder: `writeType` writes handles, raw bytes never reach a record. */
@@ -126,26 +165,41 @@ type ScalarWireType = Exclude<GpuWireType, typeof GpuWireType.handle | typeof Gp
 
 /** Alignment and encoder of each unprefixed wire type. */
 const scalarLayouts: Record<ScalarWireType, ScalarLayout> = {
-  [GpuWireType.uint16]: { align: 2, write: (writer, value) => writer.integer(value, 2) },
-  [GpuWireType.uint32]: { align: 4, write: (writer, value) => writer.integer(value, 4) },
-  [GpuWireType.int32]: { align: 4, write: (writer, value) => writer.integer(value, 4, true) },
-  [GpuWireType.uint64]: { align: 8, write: (writer, value) => writer.integer(value, 8) },
-  [GpuWireType.usize]: { align: 8, write: (writer, value) => writer.integer(value, 8) },
-  [GpuWireType.float32]: { align: 4, write: (writer, value) => writer.float(value, 4) },
-  [GpuWireType.nullableFloat32]: { align: 4, write: (writer, value) => writer.float(value, 4) },
-  [GpuWireType.float64]: { align: 8, write: (writer, value) => writer.float(value, 8) },
-  [GpuWireType.float64Supertype]: { align: 8, write: (writer, value) => writer.float(value, 8) },
-  [GpuWireType.bool]: { align: 4, write: writeBool },
-  [GpuWireType.nullableBool]: { align: 4, write: writeOptionalBool },
-  [GpuWireType.string]: { align: 4, write: (writer, value) => writer.string(value, false) },
-  [GpuWireType.stringWithDefaultEmpty]: {
-    align: 4,
+  [GpuWireType.uint16]: { align: WireSize.U16, write: (writer, value) => writer.u16(value) },
+  [GpuWireType.uint32]: { align: WireSize.U32, write: (writer, value) => writer.u32(value) },
+  [GpuWireType.int32]: { align: WireSize.U32, write: (writer, value) => writer.i32(value) },
+  [GpuWireType.uint64]: { align: WireSize.U64, write: (writer, value) => writer.u64(value) },
+  [GpuWireType.usize]: { align: WireSize.U64, write: (writer, value) => writer.u64(value) },
+  [GpuWireType.float32]: { align: WireSize.U32, write: (writer, value) => writer.f32(value) },
+  [GpuWireType.nullableFloat32]: {
+    align: WireSize.U32,
+    write: (writer, value) => writer.f32(value),
+  },
+  [GpuWireType.float64]: { align: WireSize.U64, write: (writer, value) => writer.f64(value) },
+  [GpuWireType.float64Supertype]: {
+    align: WireSize.U64,
+    write: (writer, value) => writer.f64(value),
+  },
+  [GpuWireType.bool]: { align: WireSize.U32, write: writeBool },
+  [GpuWireType.nullableBool]: { align: WireSize.U32, write: writeOptionalBool },
+  [GpuWireType.string]: {
+    align: WireSize.U32,
     write: (writer, value) => writer.string(value, false),
   },
-  [GpuWireType.outString]: { align: 4, write: (writer, value) => writer.string(value, false) },
-  [GpuWireType.nullableString]: { align: 4, write: (writer, value) => writer.string(value, true) },
-  [GpuWireType.token]: { align: 8, write: writeToken },
-  [GpuWireType.bytes]: { align: 4, write: (writer, value) => writer.span(value) },
+  [GpuWireType.stringWithDefaultEmpty]: {
+    align: WireSize.U32,
+    write: (writer, value) => writer.string(value, false),
+  },
+  [GpuWireType.outString]: {
+    align: WireSize.U32,
+    write: (writer, value) => writer.string(value, false),
+  },
+  [GpuWireType.nullableString]: {
+    align: WireSize.U32,
+    write: (writer, value) => writer.string(value, true),
+  },
+  [GpuWireType.token]: { align: WireSize.U64, write: writeToken },
+  [GpuWireType.bytes]: { align: WireSize.U32, write: (writer, value) => writer.span(value) },
 };
 
 function isScalarWireType(type: string): type is ScalarWireType {
@@ -156,23 +210,23 @@ function scalarLayout(type: string): ScalarLayout | undefined {
   return isScalarWireType(type) ? scalarLayouts[type] : undefined;
 }
 
-function alignment(type: string): number {
-  if (type.startsWith("bitflag.")) return 8;
-  return scalarLayout(type)?.align ?? 4;
+function alignment(type: string): WireSize {
+  if (type.startsWith("bitflag.")) return WireSize.U64;
+  return scalarLayout(type)?.align ?? WireSize.U32;
 }
 
 function writeHandle(writer: Writer, value: unknown, optional: boolean): void {
   if (value === null && optional) {
-    writer.integer(0, 4);
-    writer.integer(0, 4);
+    writer.u32(0);
+    writer.u32(0);
     return;
   }
   const handle = record(value);
   const id = uint(handle.id);
   const generation = uint(handle.generation);
   if (!id || !generation) throw new Error("Null or zero-generation handle");
-  writer.integer(id, 4);
-  writer.integer(generation, 4);
+  writer.u32(id);
+  writer.u32(generation);
 }
 
 function writeFields(
@@ -192,13 +246,13 @@ function writeFields(
 function writeChain(writer: Writer, tables: WireTables, name: string, value: unknown): void {
   const extensions = list(value);
   if (extensions.length > 1) throw new Error("At most one allowlisted chain extension");
-  writer.integer(extensions.length, 4);
+  writer.u32(extensions.length);
   for (const extension of extensions) {
     const input = record(extension);
     const sType = uint(input.sType);
     const rule = tables.chains[name]?.find((entry) => entry.sType === sType);
     if (!rule) throw new Error("Unknown chain sType");
-    writer.integer(sType, 4);
+    writer.u32(sType);
     writeType(writer, tables, `struct.${rule.struct}`, input.value, false);
   }
 }
@@ -216,7 +270,7 @@ function writeType(
   if (type.startsWith("array<")) {
     const items = list(value);
     const element = type.slice(6, -1);
-    writer.integer(items.length, 4);
+    writer.u32(items.length);
     writer.align(alignment(element));
     for (const item of items) writeType(writer, tables, element, item, false);
     return;
@@ -231,7 +285,7 @@ function writeType(
 
 function writeScalar(writer: Writer, tables: WireTables, type: string, value: unknown): void {
   if (type.startsWith("enum.")) return writeEnum(writer, tables, type, value);
-  if (type.startsWith("bitflag.")) return writer.integer(value, 8);
+  if (type.startsWith("bitflag.")) return writer.u64(value);
   const layout = scalarLayout(type);
   if (!layout) throw new Error(`No layout encoder for ${type}`);
   layout.write(writer, value);
@@ -239,7 +293,7 @@ function writeScalar(writer: Writer, tables: WireTables, type: string, value: un
 
 function writeField(writer: Writer, tables: WireTables, member: Field, value: unknown): void {
   if (member.optional && member.type.startsWith("struct.")) {
-    writer.integer(value === null ? 0 : 1, 4);
+    writer.u32(value === null ? 0 : 1);
     if (value === null) return;
   }
   writer.align(alignment(member.type));
@@ -248,9 +302,9 @@ function writeField(writer: Writer, tables: WireTables, member: Field, value: un
 
 function beginRecord(code: number): Writer {
   const writer = new Writer();
-  writer.integer(code, 2);
-  writer.integer(0, 2);
-  writer.integer(0, 4);
+  writer.u16(code);
+  writer.u16(0);
+  writer.u32(0);
   return writer;
 }
 
@@ -261,9 +315,9 @@ function finishRecord(
   value: unknown,
 ): Uint8Array {
   writeFields(writer, tables, members, value);
-  writer.align(8);
+  writer.align(WireSize.U64);
   const bytes = Uint8Array.from(writer.bytes);
-  new DataView(bytes.buffer).setUint32(4, uint(bytes.length), true);
+  new DataView(bytes.buffer).setUint32(recordLengthOffset, uint(bytes.length), true);
   return bytes;
 }
 
@@ -289,8 +343,8 @@ export function encodeGpuCompletion(
   const completion = tables.completions.find((entry) => entry.name === name);
   if (!completion) throw new Error("Unknown completion");
   const writer = beginRecord(completion.kind);
-  writer.integer(token, 4);
-  writer.integer(status, 4, true);
+  writer.u32(token);
+  writer.i32(status);
   return finishRecord(writer, tables, completion.fields, value);
 }
 
