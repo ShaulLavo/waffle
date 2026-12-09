@@ -8,6 +8,7 @@ import {
   atomicsLoad,
   atomicsOr,
   atomicsStore,
+  objectFreeze,
   pipePause,
   sharedArrayBufferByteLength,
   typedArrayCopy,
@@ -529,6 +530,10 @@ export interface PipeRecord {
 /** Single producer and one leased consumer. In relay mode only the supervisor consumes source
  * rings; workers consume their own delivery ring. No guest owns a lock another guest needs.
  */
+/** Which endpoint of a ring a process binds: its publisher or its consumer. */
+export const RingBindKind = objectFreeze({ PUBLISHED: "published", CONSUMED: "consumed" } as const);
+export type RingBindKind = (typeof RingBindKind)[keyof typeof RingBindKind];
+
 export class Ring {
   readonly refs: Int32Array;
   readonly pid: Int32Array;
@@ -674,8 +679,8 @@ export class Ring {
     atomicsStore(this.pid, 0, RECLAIMING);
     return true;
   }
-  reopen(pid: number, kind: "published" | "consumed"): void {
-    const at = kind === "published" ? 0 : 1;
+  reopen(pid: number, kind: RingBindKind): void {
+    const at = kind === RingBindKind.PUBLISHED ? 0 : 1;
     if (this.registry && atomicsLoad(this.mapping, at) === RETIRED)
       throw new Error("pipe endpoint is closed");
     const local = at ? this.localConsumed : this.localPublished;
@@ -743,15 +748,15 @@ export class Ring {
   private drop(mapped: number): void {
     if (mapped > 0) this.registry!.leave(mapped - 1);
   }
-  bind(pid: number, kind: "published" | "consumed"): void {
+  bind(pid: number, kind: RingBindKind): void {
     if (!this.registry) return;
-    const at = kind === "published" ? 0 : 1;
+    const at = kind === RingBindKind.PUBLISHED ? 0 : 1;
     if (atomicsLoad(this.mapping, at)) return;
     let ref: number;
     try {
       ref = this.registry.allocate(pid);
     } catch (error) {
-      if (kind === "consumed" && this.registry.isRevoked(pid)) {
+      if (kind === RingBindKind.CONSUMED && this.registry.isRevoked(pid)) {
         this.freezeReader();
         return;
       }

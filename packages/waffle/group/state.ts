@@ -1,3 +1,4 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { allocateSharedControl } from "../memory/control.js";
 import type {
@@ -242,6 +243,10 @@ interface Publication {
 }
 
 /** Issues u32 identities that never wrap or repeat. Callers refuse on `exhausted` before charging. */
+/** Whether a memory group still admits members; a sealed group never reopens. */
+const GroupAdmission = objectFreeze({ OPEN: "open", SEALED: "sealed" } as const);
+type GroupAdmission = (typeof GroupAdmission)[keyof typeof GroupAdmission];
+
 class IdentityCounter {
   private next = 1;
   get exhausted(): boolean {
@@ -264,10 +269,19 @@ export interface MemberLease {
   abort(): void;
   /** The matching agent physically stopped: reclaim its memory, holds, pins and capacity. */
   stopped(onExited?: () => void): void;
+  /**
+   * The launched request never left the page, so no agent can hold this incarnation: reclaim
+   * everything at once, without waiting for an exit proof.
+   */
+  unpublished(): void;
   /** Physical stop failed: keep capacity, memory, holds and pins charged as debt. */
   failed(): void;
-  /** Native termination was attempted, including throw/rejection. This is not a stop receipt. */
-  stopRequested(): void;
+  /**
+   * Native termination was attempted, including throw/rejection. This is not a stop receipt.
+   * `terminated` is what the agent Worker's `terminate()` returned: a host such as Node reports the
+   * thread's end with it, which the exit proof needs there (`LifetimeAnchors.expectExit`).
+   */
+  stopRequested(terminated?: unknown): void;
   /**
    * Stop-time only: closes this incarnation's wait record without a wake (as release() will
    * anyway), then reports whether its agent has a futex wait published. True means it is
@@ -312,7 +326,7 @@ export class MemoryGroupOwner {
   private readonly handles = new IdentityCounter();
   private readonly pinIds = new IdentityCounter();
   private ended = false;
-  private admission: "open" | "sealed" | { readonly member: Member } = "open";
+  private admission: GroupAdmission | { readonly member: Member } = GroupAdmission.OPEN;
   /** Only private incarnation records survive reusable slot release. No guest memory aliases. */
   private readonly retiredWaits: Int32Array[] = [];
   /** Unproven exits. They outlive group end: the backing is retired once they drain. */
@@ -396,7 +410,7 @@ export class MemoryGroupOwner {
   /** W1: reserve a member slot before any Worker exists. */
   reserve(pid: number): MemberLease {
     if (this.ended) throw new ProcessError(ProcessErrno.SRCH, "memory group has ended");
-    if (this.admission !== "open")
+    if (this.admission !== GroupAdmission.OPEN)
       throw new ProcessError(ProcessErrno.NOTSUP, "memory group admission is closed");
     this.reconcile();
     if (this.bypassed)
@@ -483,6 +497,9 @@ export class MemoryGroupOwner {
       stopped: (onExited?: () => void) => {
         if (member.phase !== MemberPhase.Released) this.release(member, onExited);
       },
+      unpublished: () => {
+        if (member.phase !== MemberPhase.Released) this.release(member, undefined, false);
+      },
       failed: () => {
         if (member.phase === MemberPhase.Released) return;
         member.phase = MemberPhase.Retained;
@@ -495,9 +512,10 @@ export class MemoryGroupOwner {
         if (this.backing) this.source?.failed(this.backing);
         this.settleStopping();
       },
-      stopRequested: () => {
+      stopRequested: (terminated?: unknown) => {
         if (this.members[member.index] !== member || !member.reply) return;
         member.stopRequested = true;
+        member.lifetime?.expectExit(terminated);
         this.settleStopping();
       },
       closeParked: () => {
@@ -518,7 +536,7 @@ export class MemoryGroupOwner {
     if (
       this.ended ||
       this.bypassed ||
-      this.admission !== "open" ||
+      this.admission !== GroupAdmission.OPEN ||
       !this.receives(member) ||
       this.members.some((entry) => entry !== undefined && entry !== member)
     )
@@ -527,7 +545,8 @@ export class MemoryGroupOwner {
     this.admission = closing;
     return {
       rollback: () => {
-        if (this.admission === closing && this.receives(member)) this.admission = "open";
+        if (this.admission === closing && this.receives(member))
+          this.admission = GroupAdmission.OPEN;
       },
     };
   }
@@ -918,8 +937,13 @@ export class MemoryGroupOwner {
       )
         return;
     }
-    if (this.admission !== "sealed" && this.terminalAdmission && !this.terminalAdmission()) return;
-    this.admission = "sealed";
+    if (
+      this.admission !== GroupAdmission.SEALED &&
+      this.terminalAdmission &&
+      !this.terminalAdmission()
+    )
+      return;
+    this.admission = GroupAdmission.SEALED;
     for (let index = 0; index < this.members.length; index++)
       this.closeMemberWait(this.members[index]);
     for (let index = 0; index < this.retiredWaits.length; index++)
@@ -949,8 +973,11 @@ export class MemoryGroupOwner {
     }
   }
 
-  /** Physical stop or a launch that never constructed an agent. Runs once per incarnation. */
-  private release(member: Member, onExited?: () => void): void {
+  /**
+   * Physical stop or a launch that never constructed an agent. Runs once per incarnation.
+   * `published` false means no agent ever received the request, so nothing waits for its exit.
+   */
+  private release(member: Member, onExited?: () => void, published = true): void {
     if (this.members[member.index] !== member) return;
     member.stopRequested = true;
     member.phase = MemberPhase.Released;
@@ -968,9 +995,10 @@ export class MemoryGroupOwner {
     // incarnation could address stays off the free list until its lifetime locks prove the
     // thread exited (plans/group-futex-retirement.md, gap 1). A member parked in futex_wait needs
     // no proof: see parkedAndClosed.
-    const parkedClosed = member.reply ? this.parkedAndClosed(member.reply) : true;
+    // True when no agent can run guest code on what it held: never published, or parked and closed.
+    const settledNow = !published || !member.reply || this.parkedAndClosed(member.reply);
     let exit: Exit | undefined;
-    if (member.lifetime && !parkedClosed) {
+    if (member.lifetime && !settledNow) {
       exit = onExited ? { chunks: [], regions: [], onExited } : { chunks: [], regions: [] };
     }
     // Pins whose delivery this member owned have no remaining consumer.
@@ -996,9 +1024,9 @@ export class MemoryGroupOwner {
     if (exit) this.awaitExit(member.lifetime!, exit);
     else {
       member.lifetime?.release();
-      if (parkedClosed) onExited?.();
+      if (settledNow) onExited?.();
       // Only a launched member's Worker ever mapped the backing; an aborted reservation had none.
-      if (member.reply) this.unmapProven = false;
+      if (member.reply && published) this.unmapProven = false;
     }
     this.clearWatches(member.index);
     member.port?.close();

@@ -8,6 +8,7 @@ import { GroupPlan } from "../memory/reservations.js";
 import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js";
 import { FilesystemWait } from "../proc/abi/poll.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
+import { RingBindKind } from "../proc/pipe/ring.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
 import { OfdResourceKind } from "../vfs/kernel/ofd.js";
@@ -82,6 +83,7 @@ const TABLES: Readonly<Record<string, object>> = {
   GroupPlan,
   FilesystemWait,
   RootBinding,
+  RingBindKind,
   AuthorityOpcode,
   DoorbellState,
   FcntlFdCmd,

@@ -27,6 +27,7 @@ import type { OwnerSpawnRequest } from "./spawn.js";
 import type { PipePublicationRegistryHandle } from "../pipes.js";
 import type { SignalView } from "../signals.js";
 import type { ExecRequest, ProcessCompletionKind, ProcessKind } from "../types.js";
+import { ProcOperation } from "./proc-operation.js";
 
 export interface WorkerDescriptorBinding {
   fd: number;
@@ -103,22 +104,31 @@ export function workerProcessPipeRegistry(
 export type WorkerProcessMessage =
   | {
       type: "runtime-proc";
-      operation: "exec";
+      operation: typeof ProcOperation.EXEC;
       transport: WorkerProcessTransport;
       request: ExecRequest;
       completion: SharedArrayBuffer;
     }
   | {
       type: "runtime-proc";
-      operation: "signal" | "exit";
+      operation: typeof ProcOperation.SIGNAL | typeof ProcOperation.EXIT;
       transport: WorkerProcessTransport;
       targets: number[];
     }
-  | { type: "runtime-proc"; operation: "reap-job"; transport: WorkerProcessTransport; job: number }
-  | { type: "runtime-proc"; operation: "reap-process"; transport: WorkerProcessTransport }
   | {
       type: "runtime-proc";
-      operation: "exec-access";
+      operation: typeof ProcOperation.REAP_JOB;
+      transport: WorkerProcessTransport;
+      job: number;
+    }
+  | {
+      type: "runtime-proc";
+      operation: typeof ProcOperation.REAP_PROCESS;
+      transport: WorkerProcessTransport;
+    }
+  | {
+      type: "runtime-proc";
+      operation: typeof ProcOperation.EXEC_ACCESS;
       transport: WorkerProcessTransport;
       path: string;
       cwd: string;
@@ -126,7 +136,7 @@ export type WorkerProcessMessage =
     }
   | {
       type: "runtime-proc";
-      operation: "fork-exec-resolve";
+      operation: typeof ProcOperation.FORK_EXEC_RESOLVE;
       transport: WorkerProcessTransport;
       requestId: number;
       reservationPid: number;
