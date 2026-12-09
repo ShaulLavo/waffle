@@ -24,7 +24,7 @@ const boundaries: Readonly<Record<string, string>> = {
   "vfs/runtime-bridge.ts":
     "Standalone native fallback for identities minted without backings; the page runtime passes its ledger.",
 };
-const roots = ["memory", "core", "vfs", "proc", "browser", "group", "link", "interrupt"];
+const roots = ["memory", "core", "vfs", "proc", "browser", "group", "link", "interrupt", "runtime"];
 const nativeConstruction =
   /\bnew\s+(?:SharedArrayBuffer|SharedArrayBufferConstructor|NativeSharedArrayBuffer|WebAssembly\.Memory)\s*\(|\bcreateGrowableSharedArrayBuffer\s*\(|\bReflect\.construct\s*\(\s*SharedArrayBuffer/;
 /** The guard's failure, naming what to do instead. Shared with the quality probes. */
