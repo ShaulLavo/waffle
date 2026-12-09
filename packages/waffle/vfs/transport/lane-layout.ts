@@ -94,13 +94,13 @@ export const LaneCancel = {
   REQUESTED: 1,
 } as const;
 
-/** `WORD_FRAME_EOF`: whether the published frame is the last of its reply. */
 /** Words of the identity allocator SAB shared by one `SharedFilesystem`. */
 export const IdentityCounter = {
   NEXT_LANE_ID: 0,
   NEXT_PID: 1,
 } as const;
 
+/** `WORD_FRAME_EOF`: whether the published frame is the last of its reply. */
 export const FrameEof = {
   MORE: 0,
   END: 1,

@@ -26,7 +26,6 @@ export const SIGNAL_STATE_WORDS = 65;
 
 /** Word indexes of a process row. Word 0 is the row token; every other word is a tagged cell. */
 export const ProcessRow = objectFreeze({
-  TOKEN: 0,
   PARENT: 1,
   JOB: 2,
   INTERRUPT: 3,
@@ -45,7 +44,6 @@ export const ProcessRow = objectFreeze({
 } as const);
 /** Word indexes of a job row. Word 0 is the row token. */
 export const JobRow = objectFreeze({
-  TOKEN: 0,
   OWNER: 1,
   LEADER: 2,
   OUTCOME: 3,
@@ -65,8 +63,9 @@ export const RowPhase = objectFreeze({
 } as const);
 /** Row token of an unclaimed row. */
 export const ROW_FREE = 0n;
+/** Row token of `id` in `phase`: the id in the high half, packed with captured intrinsics only. */
 export function phaseToken(id: number, phase: bigint): bigint {
-  return packedControl(id, Number(phase));
+  return (BigIntConstructor(id) << 32n) | phase;
 }
 /** Values of a job row's lifetime word. */
 export const JobLifetimeWord = objectFreeze({

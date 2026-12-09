@@ -1,6 +1,7 @@
 import { commandExecTransfer } from "./command-transfer.js";
 import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
+import { JobLifetimeWord } from "./directory/admission.js";
 import { atomicsWaitAsync, isSharedArrayBuffer } from "./intrinsics/host.js";
 import { rejectExecAccess } from "./exec-access.js";
 import { startFailure, spawnError } from "./start-failure.js";
@@ -1154,7 +1155,11 @@ export class WorkerProcessBroker {
     pending: Promise<void>[],
   ): void {
     for (const group of directoryGroups(root.directory)) {
-      if (group.ownerPid !== owner || loadUnlessCollected(group.lifetime) !== 3) continue;
+      if (
+        group.ownerPid !== owner ||
+        loadUnlessCollected(group.lifetime) !== JobLifetimeWord.CLOSING
+      )
+        continue;
       pending.push(this.ownedJobWork(root, group));
     }
   }

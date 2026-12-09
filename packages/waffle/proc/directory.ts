@@ -526,7 +526,7 @@ function signalPublishedIfClosing(
   lifetime: TaggedCells,
 ): void {
   try {
-    if (controlLoad(lifetime) !== 3) return;
+    if (controlLoad(lifetime) !== JobLifetimeWord.CLOSING) return;
     requestSignal(directoryState({ directory, slot, pid }).signals, 9);
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
@@ -1036,7 +1036,7 @@ export function checkDirectoryJobAdmission(
   refuseClosingDirectoryJob(group);
 }
 function refuseClosingDirectoryJob(group: ReturnType<typeof directoryJob>): void {
-  if (controlLoad(group.lifetime) === 3)
+  if (controlLoad(group.lifetime) === JobLifetimeWord.CLOSING)
     throw new ProcessError(ProcessErrno.CHILD, "owned job is closing");
 }
 /** A collector freezes its forwarding edge before moving descendants. A frozen edge is

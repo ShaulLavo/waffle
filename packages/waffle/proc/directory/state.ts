@@ -88,7 +88,11 @@ export function initializeDirectoryLifetime(
   lifetime: SharedArrayBuffer,
 ): SharedArrayBuffer {
   const observation = new BigInt64ArrayConstructor(lifetime);
-  atomicsStore(observation, 0, atomicsLoad(new BigInt64ArrayConstructor(directory, 8, 1), 0));
+  atomicsStore(
+    observation,
+    ObservationWord.DOMAIN,
+    atomicsLoad(new BigInt64ArrayConstructor(directory, 8, 1), 0),
+  );
   atomicsStore(observation, ObservationWord.STATE, packedControl(pid, ObservationState.ACTIVE));
   return lifetime;
 }
@@ -415,8 +419,9 @@ export function peekDirectoryProcess(
   // Embedders can probe any number; one that is not an identity names no row.
   if (!Number.isInteger(pid)) return undefined;
   const table = slotTable(directory, false);
+  const live = phaseToken(pid, RowPhase.LIVE);
   for (let slot = 0; slot < table.used; slot++) {
-    if (slotToken(table, slot) !== phaseToken(pid, RowPhase.LIVE)) continue;
+    if (slotToken(table, slot) !== live) continue;
     const state = readUnsealedDirectoryProcess({ directory, slot, pid });
     if (state) return state;
   }
@@ -608,8 +613,9 @@ export function peekDirectoryJob(
 ): ReturnType<typeof directoryJob> | undefined {
   if (!Number.isInteger(id)) return undefined;
   const table = slotTable(directory, true);
+  const live = phaseToken(id, RowPhase.LIVE);
   for (let slot = 0; slot < table.used; slot++) {
-    if (slotToken(table, slot) !== phaseToken(id, RowPhase.LIVE)) continue;
+    if (slotToken(table, slot) !== live) continue;
     try {
       const sealed = controlLoad(cells(row(directory, slot, true), id, JobRow.PENDING)) < 0;
       return sealed ? undefined : directoryJob(directory, slot, id);

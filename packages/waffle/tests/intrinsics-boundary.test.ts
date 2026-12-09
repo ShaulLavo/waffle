@@ -70,6 +70,46 @@ async function isolatedIntrinsics(
   return context;
 }
 
+/** The worker client and descriptor table bundled for evaluation in a fresh guest-like realm. */
+async function bundleProcessClient(): Promise<{
+  context: Record<string, unknown>;
+  modules: Record<string, string>;
+}> {
+  const built = await Bun.build({
+    entrypoints: [resolve(root, "proc/worker-client.ts"), resolve(root, "core/descriptors.ts")],
+    target: "browser",
+    format: "cjs",
+  });
+  expect(built.success).toBe(true);
+  const context: Record<string, unknown> = {
+    crypto,
+    performance,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    MessageChannel,
+    MessagePort,
+    EventTarget,
+    Event,
+    AbortController,
+    AbortSignal,
+    TextEncoder,
+    TextDecoder,
+  };
+  const modules: Record<string, string> = {};
+  const names: Record<string, string> = {
+    "worker-client.js": "processAPI",
+    "descriptors.js": "descriptorAPI",
+  };
+  for (const output of built.outputs) {
+    const name = names[output.path.split("/").at(-1)!]!;
+    modules[name] =
+      `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`;
+  }
+  return { context, modules };
+}
+
 describe("private process authority builtin boundary", () => {
   test("reused empty arguments stay private across captured native calls", async () => {
     const context = await isolatedIntrinsics({
@@ -295,38 +335,7 @@ describe("private process authority builtin boundary", () => {
   });
 
   test("exact exec never exposes Descriptor or OpenDescription to a guest-replaced Array.prototype.sort", async () => {
-    const built = await Bun.build({
-      entrypoints: [resolve(root, "proc/worker-client.ts"), resolve(root, "core/descriptors.ts")],
-      target: "browser",
-      format: "cjs",
-    });
-    expect(built.success).toBe(true);
-    const context: Record<string, unknown> = {
-      crypto,
-      performance,
-      setTimeout,
-      clearTimeout,
-      setInterval,
-      clearInterval,
-      MessageChannel,
-      MessagePort,
-      EventTarget,
-      Event,
-      AbortController,
-      AbortSignal,
-      TextEncoder,
-      TextDecoder,
-    };
-    const modules: Record<string, string> = {};
-    const names: Record<string, string> = {
-      "worker-client.js": "processAPI",
-      "descriptors.js": "descriptorAPI",
-    };
-    for (const output of built.outputs) {
-      const name = names[output.path.split("/").at(-1)!]!;
-      modules[name] =
-        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`;
-    }
+    const { context, modules } = await bundleProcessClient();
     const result: unknown = runInNewContext(
       `
       const processAPI = ${modules.processAPI};
@@ -395,6 +404,51 @@ describe("private process authority builtin boundary", () => {
       sawPrivate: false,
       bindings: [0, 3, 4],
     });
+  });
+
+  test("a live process lookup after bootstrap ignores a guest-replaced Number", async () => {
+    const { context, modules } = await bundleProcessClient();
+    const result: unknown = runInNewContext(
+      `
+      const processAPI = ${modules.processAPI};
+      const descriptorAPI = ${modules.descriptorAPI};
+      const table = new descriptorAPI.DescriptorTable();
+      const transport = processAPI.createWorkerProcessTransport({ capacity: 4, cwd: "/work" });
+      const client = new processAPI.WorkerProcessClient({
+        transport,
+        descriptors: table,
+        codec: {
+          export() { return { kind: "plain", token: "x" }; },
+          import() { throw Error("unused"); },
+          discard() {},
+        },
+        postMessage() {},
+        registerRevocation() { return () => {}; },
+        prepareExec() { return {}; },
+      });
+      // Guest code runs after bootstrap and replaces Number with one that rejects BigInts and
+      // would report a different value for everything else.
+      const NativeNumber = Number;
+      let observed = 0;
+      globalThis.Number = function (value) {
+        observed++;
+        if (typeof value === "bigint") throw new TypeError("guest Number reached");
+        return 7;
+      };
+      for (const key of Object.getOwnPropertyNames(NativeNumber)) {
+        const own = Object.getOwnPropertyDescriptor(NativeNumber, key);
+        if (key !== "length" && key !== "name" && key !== "prototype")
+          Object.defineProperty(globalThis.Number, key, own);
+      }
+      globalThis.Number(1);
+      if (observed !== 1) throw Error("missing positive canary");
+      observed = 0;
+      const cwd = client.cwd(client.pid);
+      JSON.stringify({ cwd, observed });
+    `,
+      context,
+    );
+    expect(JSON.parse(result as string)).toEqual({ cwd: "/work", observed: 0 });
   });
 
   test("descriptor collision rollback and error aggregation ignore replaced Error, AggregateError, iterator, and Math.min", async () => {
