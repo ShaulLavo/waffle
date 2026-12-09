@@ -16,11 +16,6 @@
       "reason": "raw \"close\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
-      "key": "scattered-string-domain .::consumed",
-      "allowance": 6,
-      "reason": "raw \"consumed\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
       "key": "scattered-string-domain .::current",
       "allowance": 14,
       "reason": "raw \"current\" literals predate scattered-string-domain; move them into a named const domain"
@@ -62,7 +57,7 @@
     },
     {
       "key": "scattered-string-domain .::open",
-      "allowance": 35,
+      "allowance": 30,
       "reason": "raw \"open\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
@@ -84,11 +79,6 @@
       "key": "scattered-string-domain .::retiring",
       "allowance": 5,
       "reason": "raw \"retiring\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::sealed",
-      "allowance": 9,
-      "reason": "raw \"sealed\" literals predate scattered-string-domain; move them into a named const domain"
     },
     {
       "key": "scattered-string-domain .::shutdown",
