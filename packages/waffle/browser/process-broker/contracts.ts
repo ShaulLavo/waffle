@@ -227,8 +227,12 @@ export interface RootMemoryGroupMember {
   /** Broker-owned request field for the root worker; transfer `transfer` with it. */
   readonly request: MemoryGroupMemberRequest;
   readonly transfer: readonly Transferable[];
-  /** Call in finally after this root's native terminate attempt, before awaiting its end. */
-  terminating(): void;
+  /**
+   * Call in finally after this root's native terminate attempt, before awaiting its end, with
+   * what that `terminate()` returned. On Node its fulfilment is the only report that lets the
+   * group prove the root's thread exited and reuse its memory.
+   */
+  terminating(terminated?: unknown): void;
   /** The embedder proved its root worker physically stopped. Idempotent. */
   stopped(): void;
 }
