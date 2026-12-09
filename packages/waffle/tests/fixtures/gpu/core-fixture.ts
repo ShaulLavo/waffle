@@ -98,15 +98,18 @@ export function drain(replies: RecordRing): Uint8Array[] {
     if (result.kind === "record") records.push(scratch.slice(0, result.bytes));
   }
 }
+/** A fake WebGPU object: its members are methods tests may record, replace or spy on. */
+export type FakeMethods = Record<string, (...args: unknown[]) => unknown>;
+
 export class RecordingTarget {
   readonly calls: { receiver: string; member: string; args: readonly unknown[] }[] = [];
-  readonly root: object;
-  readonly adapter: object;
-  readonly device: object;
-  readonly queue: object;
-  readonly encoder: object;
-  readonly pass: object;
-  readonly texture: object;
+  readonly root: FakeMethods;
+  readonly adapter: FakeMethods;
+  readonly device: FakeMethods;
+  readonly queue: FakeMethods;
+  readonly encoder: FakeMethods;
+  readonly pass: FakeMethods;
+  readonly texture: FakeMethods;
   readonly pipeline = { tag: "pipeline" };
   readonly shader = { tag: "shader" };
   readonly buffer = { tag: "command-buffer" };
@@ -141,8 +144,8 @@ export class RecordingTarget {
     this.adapter = this.#object("adapter", { requestDevice: () => Promise.resolve(this.device) });
     this.root = this.#object("gpu", { requestAdapter: () => Promise.resolve(this.adapter) });
   }
-  #object(receiver: string, methods: Record<string, (...args: unknown[]) => unknown>): object {
-    const object: Record<string, unknown> = {};
+  #object(receiver: string, methods: FakeMethods): FakeMethods {
+    const object: FakeMethods = {};
     for (const [member, action] of Object.entries(methods)) {
       object[member] = (...args: unknown[]) => {
         this.calls.push({ receiver, member, args });

@@ -48,6 +48,6 @@ test("the complete pinned compute-pass inventory is selected and immediates repl
   const broken = structuredClone(selection);
   const changed = broken.calls.find((call) => call.name === "compute_pass_encoder.set_immediates");
   if (!changed) throw new Error("Missing immediate lowering");
-  Reflect.set(changed.lowering, "span", { pointer: "data", size: "data_size" });
+  record(changed.lowering).span = { pointer: "data", size: "data_size" };
   expect(() => compileSchema(yaml, broken)).toThrow("lowering");
 });

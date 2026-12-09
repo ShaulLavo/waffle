@@ -77,6 +77,10 @@ function compilationCount(serial: number): number {
   return serial >= 8 ? 64 : 0;
 }
 
+/** A compilation observed while still pending has no settlement time yet, so the field is nullable. */
+function settlementTime(index: number): number | null {
+  return index === 64 ? 205.001 : 145 + index / 100 + 0.001;
+}
 function payloadEvents(serial: number) {
   const count = compilationCount(serial);
   const subject = (order: number, at: number) => ({
@@ -91,7 +95,7 @@ function payloadEvents(serial: number) {
     ...subject(3 + index * 3, index === 64 ? 205 : 145 + index / 100),
     call: index + 1,
     settled: "fulfilled",
-    settledAt: index === 64 ? 205.001 : 145 + index / 100 + 0.001,
+    settledAt: settlementTime(index),
     pending: 1,
   }));
   const allocations = Array.from({ length: count }, (_, index) => ({
@@ -681,7 +685,8 @@ test("original open attempt identity cannot be rewritten", () => {
 for (const key of ["native", "records"] as const)
   test(`unowned ${key} aggregate is rejected`, () => {
     rejects((value) => {
-      Reflect.set(value.final.fairness[key], "0:draw", { count: 1, totalMs: 1, maxMs: 1 });
+      const aggregates: Record<string, unknown> = value.final.fairness[key];
+      aggregates["0:draw"] = { count: 1, totalMs: 1, maxMs: 1 };
     }, /unowned native observation/);
   });
 for (const key of ["queue", "slices", "presents", "blobs"] as const)
@@ -749,9 +754,12 @@ test("native settlement clocks must follow the original call", () => {
 
 test("an observed pending compilation may settle in its actual later interval", () => {
   const value = fixture();
-  const pending = { ...value.committed.payloadPressure.compilations[0]!, at: 139 };
-  Reflect.set(pending, "settled", "pending");
-  Reflect.set(pending, "settledAt", null);
+  const pending = {
+    ...value.committed.payloadPressure.compilations[0]!,
+    at: 139,
+    settled: "pending",
+    settledAt: null,
+  };
   value.firstReady.payloadPressure.compilations.push(pending);
   for (const service of services(value).filter((service) => service.serial > 7))
     service.payloadPressure.compilations[0]!.at = 139;
@@ -759,9 +767,12 @@ test("an observed pending compilation may settle in its actual later interval", 
 });
 test("a pending compilation cannot settle before the last pending observation", () => {
   rejects((value) => {
-    const pending = { ...value.committed.payloadPressure.compilations[0]!, at: 139 };
-    Reflect.set(pending, "settled", "pending");
-    Reflect.set(pending, "settledAt", null);
+    const pending = {
+      ...value.committed.payloadPressure.compilations[0]!,
+      at: 139,
+      settled: "pending",
+      settledAt: null,
+    };
     value.firstReady.payloadPressure.compilations.push(pending);
     for (const service of services(value).filter((service) => service.serial > 7)) {
       service.payloadPressure.compilations[0]!.at = 139;
@@ -812,8 +823,8 @@ test("a refusal already settled on arrival needs no second invented checkpoint",
   expect(validatePayloadPressureResult(value).hardwareQualified).toBe(false);
 });
 test("historical results cannot acquire a missing raw refusal by fallback", () => {
-  const value = fixture();
-  Reflect.deleteProperty(value, "refusal");
+  const value: Record<string, unknown> = fixture();
+  delete value.refusal;
   expect(() => validatePayloadPressureResult(value)).toThrow(/Expected qualification record/);
 });
 for (const [status, reason] of [
@@ -942,12 +953,12 @@ for (const [name, capture] of [
   for (const key of ["compilations", "allocations", "publications"] as const)
     test(`refusal ${name} cannot permit late payload ${key} during cleanup`, () => {
       const value = capture();
-      const entry = {
+      const entry: Record<string, unknown> = {
         ...value.terminal.payloadPressure[key].at(-1)!,
         order: 10000,
         at: value.terminal.at - 0.5,
       };
-      if (key === "compilations") Reflect.set(entry, "settledAt", value.terminal.at - 0.1);
+      if (key === "compilations") entry.settledAt = value.terminal.at - 0.1;
       Reflect.apply(value.terminal.payloadPressure[key].push, value.terminal.payloadPressure[key], [
         entry,
       ]);
