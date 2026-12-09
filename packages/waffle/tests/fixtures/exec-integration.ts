@@ -138,19 +138,30 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
   }
 }
 
+/** What one exec-integration mode exercises, derived once from its name. */
+function execModeShape(mode: ExecIntegrationMode) {
+  const capacity = mode.startsWith("capacity");
+  const preservePreopen = mode !== "omit-preopen";
+  return {
+    capacity,
+    control: mode === "capacity-control",
+    expectedFailure:
+      mode === "start-section-failure" ||
+      mode === "adapter-setup-failure" ||
+      mode === "runtime-trap",
+    preservePreopen,
+    openFile: !capacity && preservePreopen && mode !== "preopen-remap",
+    images: mode === "twice" ? 3 : 2,
+  };
+}
+
 export async function runExecIntegration(options: {
   workerUrl: string;
   mode: ExecIntegrationMode;
 }) {
-  const capacity = options.mode.startsWith("capacity");
-  const control = options.mode === "capacity-control";
-  const expectedFailure =
-    options.mode === "start-section-failure" ||
-    options.mode === "adapter-setup-failure" ||
-    options.mode === "runtime-trap";
-  const preservePreopen = options.mode !== "omit-preopen";
-  const openFile = !capacity && preservePreopen && options.mode !== "preopen-remap";
-  const images = options.mode === "twice" ? 3 : 2;
+  const { capacity, control, expectedFailure, preservePreopen, openFile, images } = execModeShape(
+    options.mode,
+  );
   const platform = declareSharedMemoryPlatform(
     capacity
       ? {
