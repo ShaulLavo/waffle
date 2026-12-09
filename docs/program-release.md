@@ -94,6 +94,44 @@ The command:
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 
+### Publish to packages.waffleos.dev
+
+The static registry serves releases packed with
+`--asset-origin https://packages.waffleos.dev/v1/program-releases` from one R2 Standard bucket
+behind that custom domain. `scripts/program-registry.ts` is the single deployment contract: bucket,
+hostname, object media types and Cache-Control, bucket CORS, and the zone Cache and Response Header
+Transform rules.
+
+```sh
+CLOUDFLARE_API_TOKEN=... bun scripts/program-registry-hosting.ts check   # or apply
+bun scripts/publish-program-registry.ts "$OUTPUT/assets" --dry-run
+R2_ACCOUNT_ID=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... \
+  bun scripts/publish-program-registry.ts "$OUTPUT/assets"
+bun scripts/program-registry-fixture.ts "$PROGRAM_TAG" --catalog-sha256 "$CATALOG_SHA256" \
+  --probe-publish --browser chromium
+```
+
+`apply` reconciles only the zone rules whose `ref` starts with `waffle_registry_` and appends them
+after the zone's other rules. It also adds a script-less Worker route for the hostname, so a
+wildcard Worker route on the zone cannot answer for the bucket. Release paths are cache-eligible
+whatever their extension and keep the stored `public, max-age=31536000, immutable`. Errors are
+never stored at the edge and carry `Cache-Control: no-store`. Every `/v1/` response gets exactly
+one `Access-Control-Allow-Origin: *` and `Cross-Origin-Resource-Policy: cross-origin`.
+
+The publisher refuses a release not packed for this origin, an untagged or dirty release, and any
+file whose bytes differ from the manifest. It uploads through R2's S3 API with
+`If-None-Match: *`. Re-sending identical bytes counts as a retry, and different bytes at an
+existing key stop publication. Archives, sources and sums go first, then `program-release.json`,
+then `catalog.json` as its exact byte copy. Each object is read back from the origin API. The
+printed receipt's `catalogSha256` is the digest an application pins.
+
+The fixture reads the public domain with an `Origin` header, the way a browser does. It checks cold
+and warm reads (warm must be an edge `HIT`), digests and sizes against the catalog, media types,
+the absence of `Content-Encoding` on archives, 304 and 404 headers, and cache bypass outside the
+release prefix. `--probe-publish` publishes and then removes a probe under a fresh
+`qualification-*` release id, which proves a read miss does not hide a later publication.
+`--browser` fetches the catalog from a cross-origin-isolated page.
+
 ### Retain and verify the npm archives
 
 After `scripts/program-release.ts` succeeds, pack the qualified assets into a new or empty directory.
