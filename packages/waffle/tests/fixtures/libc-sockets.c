@@ -637,12 +637,14 @@ static size_t drain_socket_nonblock(int fd) {
  * early, after which the call blocks with nothing left to interrupt it. So the parent
  * re-signals until the child answers, waiting long enough between sends that a retry
  * never races the child's reply. The child masks SIGUSR1 as soon as the call returns,
- * so a late retry stays pending instead of interrupting its handshake, and asserts the
- * dispatch properties on the run that interrupted the call (see mask_usr1_after_call).
+ * so a late retry stays pending instead of interrupting its handshake. It snapshots the
+ * handler state just before the call, so the dispatch checks see a run that happened
+ * after the snapshot, not one an early signal left behind. Six five-second tries stay
+ * inside the test's 60 s cap, so a wedged child reports here instead of timing out.
  * Returns how many signals were sent. */
 static unsigned char signal_until_reply(pid_t pid, int reply_fd) {
   struct pollfd pfd = {.fd = reply_fd, .events = POLLIN, .revents = 0};
-  for (unsigned char sent = 1; sent <= 12; sent++) {
+  for (unsigned char sent = 1; sent <= 6; sent++) {
     CHECK(kill(pid, SIGUSR1) == 0);
     if (poll(&pfd, 1, 5000) == 1)
       return sent;
@@ -651,17 +653,14 @@ static unsigned char signal_until_reply(pid_t pid, int reply_fd) {
   return 0;
 }
 
-/* Masks SIGUSR1 right after the interrupted call, before any handler can run for a
- * retry. Pass the state captured immediately after that call: if the interrupting
- * signal's handler had been deferred to the next syscall, it runs here and moves the
- * counter, which an earlier run's counts could otherwise hide. */
-static sigset_t mask_usr1_after_call(sig_atomic_t ran_at_return) {
+/* Masks SIGUSR1 right after the interrupted call, so a retry that lands later stays
+ * pending until settle_signal_runs instead of interrupting the handshake. Like Linux,
+ * Waffle applies the mask before it dispatches, so a pending retry does not run here. */
+static sigset_t mask_usr1_after_call(void) {
   sigset_t usr1, previous;
   sigemptyset(&usr1);
   sigaddset(&usr1, SIGUSR1);
   CHECK(sigprocmask(SIG_BLOCK, &usr1, &previous) == 0);
-  CHECK(ran_at_return >= 1);
-  CHECK(sigusr1_caught == ran_at_return);
   return previous;
 }
 
@@ -1013,12 +1012,14 @@ int main(int argc, char **argv) {
     // 1) Blocking recv() EINTR.
     CHECK(send(ctrl_fd, "G", 1, MSG_NOSIGNAL) == 1);
     char byte = 0;
+    sig_atomic_t ran_before_call = sigusr1_caught;
     errno = 0;
     ssize_t interrupted = recv(ctrl_fd, &byte, 1, 0);
     int interrupted_errno = errno;
     sig_atomic_t ran_at_return = sigusr1_caught;
-    sigset_t unmasked = mask_usr1_after_call(ran_at_return);
+    sigset_t unmasked = mask_usr1_after_call();
     CHECK(interrupted == -1 && interrupted_errno == EINTR);
+    CHECK(ran_at_return > ran_before_call);
     CHECK(send(ctrl_fd, "A", 1, MSG_NOSIGNAL) == 1);
     CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'K');
     settle_signal_runs(ctrl_fd, 0, &unmasked);
@@ -1037,15 +1038,17 @@ int main(int argc, char **argv) {
     rx_msg.msg_iovlen = 2;
     sig_atomic_t allocs_before = total_large_allocs;
     CHECK(live_large_allocs == 0);
-    sigusr1_live_large_allocs = -1;
     CHECK(send(ctrl_fd, "M", 1, MSG_NOSIGNAL) == 1);
+    ran_before_call = sigusr1_caught;
+    sigusr1_live_large_allocs = -1;
     errno = 0;
     interrupted = recvmsg(ctrl_fd, &rx_msg, 0);
     interrupted_errno = errno;
     ran_at_return = sigusr1_caught;
     sig_atomic_t live_at_handler = sigusr1_live_large_allocs;
-    unmasked = mask_usr1_after_call(ran_at_return);
+    unmasked = mask_usr1_after_call();
     CHECK(interrupted == -1 && interrupted_errno == EINTR);
+    CHECK(ran_at_return > ran_before_call);
     CHECK(total_large_allocs == allocs_before + 1);
     CHECK(live_at_handler == 0);
     CHECK(live_large_allocs == 0);
