@@ -11,7 +11,12 @@ export const familyRecipe = {
   waffle: resolve(workspaceRoot, "packages/waffle"),
 } satisfies WasiBuildRecipe;
 
-/** Scratch parent for builds and harnesses, like the other family build scripts. */
+/**
+ * Absolute scratch parent for builds, harnesses and the oracle, like the other family build
+ * scripts. Absolute, so child commands running in another directory see the same location.
+ */
 export function scratchRoot(): string {
-  return process.env.AWK_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? tmpdir();
+  return resolve(
+    process.env.AWK_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? tmpdir(),
+  );
 }
