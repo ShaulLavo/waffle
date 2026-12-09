@@ -1,4 +1,4 @@
-import type { GraphicsOpen } from "./protocol.js";
+import { GraphicsMessage, type GraphicsOpen } from "./protocol.js";
 import {
   sharedArrayBufferByteLength,
   SharedArrayBufferConstructor,
@@ -22,7 +22,8 @@ export function validGraphicsOpen(
   commandBytes: number,
   completionBytes: number,
 ): data is GraphicsOpen {
-  if (!data || typeof data !== "object" || !("type" in data) || data.type !== "open") return false;
+  if (!data || typeof data !== "object" || !("type" in data) || data.type !== GraphicsMessage.OPEN)
+    return false;
   return (
     "id" in data &&
     Number.isSafeInteger(data.id) &&

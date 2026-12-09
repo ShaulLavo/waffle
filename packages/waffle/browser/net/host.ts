@@ -21,6 +21,7 @@ import {
   ERROR,
   FETCH,
   Kind,
+  NetRequestType,
   type NetError,
   type NetRequest,
   type TcpCommand,
@@ -59,7 +60,7 @@ interface FetchHandle extends NetworkByteStream {
 }
 
 interface LookupHandle {
-  kind: "lookup";
+  kind: typeof NetRequestType.LOOKUP;
   chunks: Uint8Array[];
   head: Uint8Array | null;
   error: NetError | null;
@@ -330,9 +331,9 @@ export class NetHost {
     const captured = { family: options.family, hints: options.hints };
     if (this.disposed) return BADF;
     const id = this.nextHandle++;
-    this.handles.set(id, { kind: "lookup", chunks: [], head: null, error: null });
+    this.handles.set(id, { kind: NetRequestType.LOOKUP, chunks: [], head: null, error: null });
     try {
-      this.send({ type: "lookup", id, hostname, options: captured });
+      this.send({ type: NetRequestType.LOOKUP, id, hostname, options: captured });
     } catch (error) {
       this.handles.delete(id);
       throw error;
@@ -344,7 +345,7 @@ export class NetHost {
   lookupHead(handle: number): Uint8Array | number {
     this.drain();
     const h = this.handles.get(handle);
-    if (h?.kind !== "lookup") return BADF;
+    if (h?.kind !== NetRequestType.LOOKUP) return BADF;
     if (h.head) return h.head;
     return h.error ? ERROR : AGAIN;
   }
@@ -358,10 +359,11 @@ export class NetHost {
     if (h.kind === FETCH && !h.head) return h.error ? ERROR : AGAIN;
     if (h.chunks.length > 0) {
       const chunk = this.take(h, cap);
-      if (h.kind === FETCH) this.send({ type: "ack", id: handle, bytes: chunk.length });
+      if (h.kind === FETCH)
+        this.send({ type: NetRequestType.ACK, id: handle, bytes: chunk.length });
       else if (h.pipe !== null) this.news();
       else if (this.options.shared)
-        this.send({ type: "tcp-read", id: handle, bytes: chunk.length });
+        this.send({ type: NetRequestType.TCP_READ, id: handle, bytes: chunk.length });
       return chunk;
     }
     if (h.error) return this.fail(h.error);
@@ -381,7 +383,9 @@ export class NetHost {
     if (n === 0) return 0;
     const data = new Uint8Array(bytes.subarray(0, n));
     if (h.pipe === null && this.options.shared) {
-      const [written] = this.call({ type: "tcp-write", id: handle, data }, [data.buffer]);
+      const [written] = this.call({ type: NetRequestType.TCP_WRITE, id: handle, data }, [
+        data.buffer,
+      ]);
       if (written === AGAIN) return AGAIN;
       if (written < 0) {
         h.error = this.tcpError(written);
@@ -390,7 +394,7 @@ export class NetHost {
       return written;
     }
     if (h.pipe === null) {
-      this.send({ type: "write", id: handle, data }, [data.buffer]);
+      this.send({ type: NetRequestType.WRITE, id: handle, data }, [data.buffer]);
       return n;
     }
     const other = this.connection(h.pipe);
@@ -436,7 +440,7 @@ export class NetHost {
       return !peer || peer.chunks.reduce((size, chunk) => size + chunk.length, 0) < MAX_WRITE;
     }
     if (!this.options.shared) return true;
-    return this.call({ type: "tcp-ready", id: handle })[0] !== 0;
+    return this.call({ type: NetRequestType.TCP_READY, id: handle })[0] !== 0;
   }
 
   /** Local SHUT_RD discards present and future bytes while releasing helper receive credit. */
@@ -448,7 +452,8 @@ export class NetHost {
     h.readEnded = true;
     const bytes = h.chunks.reduce((size, chunk) => size + chunk.length, 0);
     h.chunks = [];
-    if (bytes && this.options.shared) this.send({ type: "tcp-read", id: handle, bytes });
+    if (bytes && this.options.shared)
+      this.send({ type: NetRequestType.TCP_READ, id: handle, bytes });
     this.news();
     return OK;
   }
@@ -459,7 +464,10 @@ export class NetHost {
     if (h.writeEnded) return OK;
     h.writeEnded = true;
     if (h.pipe === null)
-      this.send({ type: this.options.shared ? "shutdown" : "close", id: handle });
+      this.send({
+        type: this.options.shared ? NetRequestType.SHUTDOWN : NetRequestType.CLOSE,
+        id: handle,
+      });
     else {
       const peer = this.connection(h.pipe);
       if (peer) peer.ended = true;
@@ -492,7 +500,7 @@ export class NetHost {
       this.news();
       return OK;
     }
-    this.send({ type: "close", id: handle });
+    this.send({ type: NetRequestType.CLOSE, id: handle });
     return OK;
   }
 
@@ -502,7 +510,12 @@ export class NetHost {
     const unlinkOnClose = options?.unlinkOnClose ?? true;
     if (!this.options.shared) return this.unixUnsupported("listen", path);
     const id = this.nextHandle++;
-    const [status, errno] = this.call({ type: "unix-listen", id, path, unlinkOnClose });
+    const [status, errno] = this.call({
+      type: NetRequestType.UNIX_LISTEN,
+      id,
+      path,
+      unlinkOnClose,
+    });
     if (status < 0) return this.fail(this.unixError("listen", errno, path));
     this.handles.set(id, {
       kind: "listener",
@@ -517,7 +530,7 @@ export class NetHost {
     if (this.disposed) return BADF;
     if (!this.options.shared) return this.unixUnsupported("connect", path);
     const id = this.nextHandle++;
-    const [status, errno] = this.call({ type: "unix-connect", id, path });
+    const [status, errno] = this.call({ type: NetRequestType.UNIX_CONNECT, id, path });
     if (status < 0) return this.fail(this.unixError("connect", errno, path));
     this.handles.set(id, {
       kind: "conn",
@@ -534,7 +547,7 @@ export class NetHost {
 
   /** Blocks until the requested unlink settles. The handle is gone either way. */
   private closePath(handle: number, local: SocketAddr): number {
-    const [status, errno] = this.call({ type: "unix-close", id: handle });
+    const [status, errno] = this.call({ type: NetRequestType.UNIX_CLOSE, id: handle });
     if (status >= 0) return OK;
     const path = local.family === "Unix" ? (local.path ?? "") : "";
     return this.fail(this.unixError("close", errno, path));
@@ -590,7 +603,7 @@ export class NetHost {
     this.listenerPorts.add(port);
     while (this.listenerPorts.has(this.nextEphemeralPort)) this.nextEphemeralPort++;
     try {
-      this.send({ type: "listen", id, port, host });
+      this.send({ type: NetRequestType.LISTEN, id, port, host });
     } catch (error) {
       if (this.handles.delete(id)) this.releasePort(port);
       throw error;
@@ -675,7 +688,7 @@ export class NetHost {
     if (!Number.isInteger(port) || port < 1 || port > 65535)
       return this.fail({ name: "RangeError", message: `port out of range: ${port}` });
     const id = this.nextHandle++;
-    const [status] = this.call({ type: "tcp-connect", id, host, port });
+    const [status] = this.call({ type: NetRequestType.TCP_CONNECT, id, host, port });
     if (status < 0) {
       if (status === UNSUPPORTED) {
         this.lastError = {
@@ -757,7 +770,7 @@ export class NetHost {
 
   private listenShared(host: string, port: number, address: Omit<PeerAddr, "port">): number {
     const id = this.nextHandle++;
-    const [status, bound] = this.call({ type: "tcp-listen", id, host, port });
+    const [status, bound] = this.call({ type: NetRequestType.TCP_LISTEN, id, host, port });
     if (status < 0) return this.fail(this.tcpError(status));
     this.handles.set(id, {
       kind: "listener",
@@ -770,7 +783,12 @@ export class NetHost {
 
   private connectShared(target: Omit<PeerAddr, "port">, port: number): number {
     const id = this.nextHandle++;
-    const [status, local] = this.call({ type: "tcp-connect", id, host: target.address, port });
+    const [status, local] = this.call({
+      type: NetRequestType.TCP_CONNECT,
+      id,
+      host: target.address,
+      port,
+    });
     if (status < 0) return this.fail(this.tcpError(status));
     this.handles.set(id, {
       kind: "conn",
@@ -807,7 +825,7 @@ export class NetHost {
     if (!state) return AGAIN;
     this.unaccepted.delete(conn);
     this.handles.set(conn, state);
-    this.send({ type: "tcp-accept", id: conn, listener });
+    this.send({ type: NetRequestType.TCP_ACCEPT, id: conn, listener });
     return conn;
   }
 
@@ -867,7 +885,7 @@ export class NetHost {
     // Events for handles the guest already closed are dropped.
     const h = this.handles.get(handle) ?? this.unaccepted.get(handle);
     if (!h || h.kind === "listener") return;
-    if (h.kind === "lookup") {
+    if (h.kind === NetRequestType.LOOKUP) {
       if (kind === Kind.Data) h.chunks.push(payload);
       if (kind === Kind.LookupHead) h.head = this.lookupPayload(h, payload);
       if (kind === Kind.Error)
@@ -877,7 +895,7 @@ export class NetHost {
     if (kind === Kind.Head && h.kind === FETCH) h.head = payload;
     else if (kind === Kind.Data) {
       if (h.kind === "conn" && h.readEnded)
-        this.send({ type: "tcp-read", id: handle, bytes: payload.length });
+        this.send({ type: NetRequestType.TCP_READ, id: handle, bytes: payload.length });
       else h.chunks.push(payload);
     } else if (kind === Kind.End) h.ended = true;
     else if (kind === Kind.Error) {
@@ -934,7 +952,7 @@ export class NetHost {
     const h = this.handles.get(listener);
     if (h?.kind !== "listener") {
       // The listener closed before the connection arrived: refuse it.
-      this.send({ type: "close", id: conn });
+      this.send({ type: NetRequestType.CLOSE, id: conn });
       return;
     }
     this.unaccepted.set(conn, {
@@ -972,7 +990,7 @@ export class NetHost {
       this.news();
       return;
     }
-    this.send({ type: "close", id: conn });
+    this.send({ type: NetRequestType.CLOSE, id: conn });
   }
 
   /** Takes up to `cap` buffered bytes. */

@@ -5,7 +5,12 @@ import {
 } from "../../core/worker-exit-lock.js";
 import { BLOCK_SIZE } from "../types.js";
 import { BLOCKS_PER_EXTENT, decodeSuperblockSlot } from "./format.js";
-import { DISKFS_OPFS_META, DISKFS_OPFS_ROOT, opfsExtentFileName } from "./opfs-layout.js";
+import {
+  DISKFS_OPFS_META,
+  DISKFS_OPFS_ROOT,
+  OpfsIoKind,
+  opfsExtentFileName,
+} from "./opfs-layout.js";
 
 /**
  * Protocol messages between OpfsExtentDisk (Kernel Worker) and the sibling OPFS I/O Worker.
@@ -15,7 +20,7 @@ export type OpfsIoRequest =
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "open";
+      readonly kind: typeof OpfsIoKind.OPEN;
       readonly dirName: string;
       readonly create: boolean;
       readonly readOnly: boolean;
@@ -24,26 +29,26 @@ export type OpfsIoRequest =
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "provision";
+      readonly kind: typeof OpfsIoKind.PROVISION;
       readonly extent: number;
     }
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "read";
+      readonly kind: typeof OpfsIoKind.READ;
       readonly extent: number;
       readonly block: number;
     }
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "read-batch";
+      readonly kind: typeof OpfsIoKind.READ_BATCH;
       readonly addresses: readonly { readonly extent: number; readonly block: number }[];
     }
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "read-ahead";
+      readonly kind: typeof OpfsIoKind.READ_AHEAD;
       readonly extent: number;
       readonly startBlock: number;
       readonly maxBlocks: number;
@@ -51,7 +56,7 @@ export type OpfsIoRequest =
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "write-runs";
+      readonly kind: typeof OpfsIoKind.WRITE_RUNS;
       readonly runs: readonly {
         readonly extent: number;
         readonly startBlock: number;
@@ -61,7 +66,7 @@ export type OpfsIoRequest =
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "write-batch";
+      readonly kind: typeof OpfsIoKind.WRITE_BATCH;
       readonly items: readonly {
         readonly extent: number;
         readonly block: number;
@@ -71,13 +76,13 @@ export type OpfsIoRequest =
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "read-meta";
+      readonly kind: typeof OpfsIoKind.READ_META;
       readonly slot: 0 | 1;
     }
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "publish-root";
+      readonly kind: typeof OpfsIoKind.PUBLISH_ROOT;
       readonly expectedSequence: string; // decimal bigint
       readonly slot: 0 | 1;
       readonly bytes: ArrayBuffer;
@@ -90,20 +95,20 @@ export type OpfsIoRequest =
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "truncate-extent";
+      readonly kind: typeof OpfsIoKind.TRUNCATE_EXTENT;
       readonly extent: number;
       readonly blockCount: number;
     }
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "reclaim-extent";
+      readonly kind: typeof OpfsIoKind.RECLAIM_EXTENT;
       readonly extent: number;
     }
   | {
       readonly id: number;
       readonly incarnation: number;
-      readonly kind: "close";
+      readonly kind: typeof OpfsIoKind.CLOSE;
     };
 
 export type OpfsIoResponse =
@@ -212,7 +217,7 @@ export class OpfsIoWorkerEngine {
   async handle(
     req: OpfsIoRequest,
   ): Promise<{ readonly response: OpfsIoResponse; readonly transfer: Transferable[] }> {
-    if (req.kind !== "open" && req.incarnation !== this.incarnation) {
+    if (req.kind !== OpfsIoKind.OPEN && req.incarnation !== this.incarnation) {
       return {
         response: {
           id: req.id,
@@ -248,7 +253,7 @@ export class OpfsIoWorkerEngine {
     req: OpfsIoRequest,
   ): Promise<{ readonly response: OpfsIoResponse; readonly transfer: Transferable[] }> {
     switch (req.kind) {
-      case "open":
+      case OpfsIoKind.OPEN:
         await this.openVolume(
           req.dirName,
           req.create,
@@ -257,32 +262,32 @@ export class OpfsIoWorkerEngine {
           req.incarnation,
         );
         return { response: { id: req.id, ok: true }, transfer: [] };
-      case "provision":
+      case OpfsIoKind.PROVISION:
         await this.provisionExtent(req.extent);
         return { response: { id: req.id, ok: true }, transfer: [] };
-      case "read": {
+      case OpfsIoKind.READ: {
         const buf = await this.readBlock(req.extent, req.block);
         return { response: { id: req.id, ok: true, bytes: buf }, transfer: [buf] };
       }
-      case "read-batch": {
+      case OpfsIoKind.READ_BATCH: {
         const buf = await this.readBatch(req.addresses);
         return { response: { id: req.id, ok: true, bytes: buf }, transfer: [buf] };
       }
-      case "read-ahead": {
+      case OpfsIoKind.READ_AHEAD: {
         const buf = await this.readAhead(req.extent, req.startBlock, req.maxBlocks);
         return { response: { id: req.id, ok: true, bytes: buf }, transfer: [buf] };
       }
-      case "write-runs":
+      case OpfsIoKind.WRITE_RUNS:
         await this.writeRuns(req.runs);
         return { response: { id: req.id, ok: true }, transfer: [] };
-      case "write-batch":
+      case OpfsIoKind.WRITE_BATCH:
         await this.writeBatch(req.items);
         return { response: { id: req.id, ok: true }, transfer: [] };
-      case "read-meta": {
+      case OpfsIoKind.READ_META: {
         const buf = this.readMeta(req.slot);
         return { response: { id: req.id, ok: true, bytes: buf }, transfer: [buf] };
       }
-      case "publish-root":
+      case OpfsIoKind.PUBLISH_ROOT:
         await this.publishRoot(
           BigInt(req.expectedSequence),
           req.slot,
@@ -290,13 +295,13 @@ export class OpfsIoWorkerEngine {
           req.finalBatch,
         );
         return { response: { id: req.id, ok: true }, transfer: [] };
-      case "truncate-extent":
+      case OpfsIoKind.TRUNCATE_EXTENT:
         await this.truncateExtent(req.extent, req.blockCount);
         return { response: { id: req.id, ok: true }, transfer: [] };
-      case "reclaim-extent":
+      case OpfsIoKind.RECLAIM_EXTENT:
         await this.reclaimExtent(req.extent);
         return { response: { id: req.id, ok: true }, transfer: [] };
-      case "close":
+      case OpfsIoKind.CLOSE:
         this.closeAll();
         return { response: { id: req.id, ok: true }, transfer: [] };
     }
