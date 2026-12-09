@@ -1,5 +1,5 @@
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   BrowserProcessBroker,
   type ProcessController,
@@ -10,6 +10,7 @@ import { ProcessTable } from "../proc/table.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { createWorkerProcessTransport } from "../proc/worker-client.ts";
 import { captureProcessObserver } from "../proc/observation.ts";
+import type { NativeStopHandle } from "../browser/process-broker/native-consumers.ts";
 import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { testReservations } from "./fixtures/shared-memory-platform.ts";
 import { WAIT_ADDR, WAIT_WIDTH, WAIT_EPOCH, WAIT_CLOSED } from "../group/protocol.ts";
@@ -139,8 +140,7 @@ test("failed exact-consumer binding releases a bootstrap that never escaped", as
   if (!(captures instanceof Map)) throw new Error("missing native consumer captures");
   const handle: unknown = captures.get(f.transport.pid);
   if (!handle || typeof handle !== "object") throw new Error("missing native consumer");
-  const bind = Reflect.get(handle, "bindGroup");
-  Reflect.set(handle, "bindGroup", () => {
+  const bindGroup = spyOn(handle as NativeStopHandle, "bindGroup").mockImplementation(() => {
     throw new Error("binding refused");
   });
   try {
@@ -150,7 +150,7 @@ test("failed exact-consumer binding releases a bootstrap that never escaped", as
     );
     expect(f.broker.memoryGroups()).toEqual([]);
   } finally {
-    Reflect.set(handle, "bindGroup", bind);
+    bindGroup.mockRestore();
     await f.broker.dispose();
   }
 });

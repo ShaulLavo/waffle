@@ -22,21 +22,9 @@ import {
   waitForVfsQuiescence,
 } from "../vfs/runtime-bridge.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { replaceNativeProperty } from "./fixtures/native-property.js";
 
 const root = resolve(import.meta.dir, "..");
-
-function replaceGlobal(target: object, key: PropertyKey, value: unknown): () => void {
-  const descriptor = Object.getOwnPropertyDescriptor(target, key);
-  Object.defineProperty(target, key, {
-    configurable: true,
-    writable: true,
-    value,
-  });
-  return () => {
-    if (descriptor) Object.defineProperty(target, key, descriptor);
-    else Reflect.deleteProperty(target, key);
-  };
-}
 
 test("memory/control.ts re-exports the single realm allocator from memory/allocator.ts", () => {
   expect(allocateFromControl).toBe(allocateFromAllocator);
@@ -49,13 +37,12 @@ test("memory/allocator.ts standalone fallback uses the captured SharedArrayBuffe
   expect(initial.byteLength).toBe(16);
 
   let customCalls = 0;
-  const restoreGlobal = replaceGlobal(
-    globalThis,
-    "SharedArrayBuffer",
-    function ReplacedSharedArrayBuffer() {
+  const restoreGlobal = replaceNativeProperty(globalThis, "SharedArrayBuffer", {
+    writable: true,
+    value: function ReplacedSharedArrayBuffer() {
       throw new Error("live global SharedArrayBuffer reached");
     },
-  );
+  });
   try {
     const fallback = allocateFromAllocator(24);
     expect(isSharedArrayBuffer(fallback)).toBe(true);
@@ -87,8 +74,11 @@ test("proc/intrinsics/host.ts exposes captured hasAtomicsWaitAsync and tryAtomic
   const words = new Int32Array(new SharedArrayBuffer(4));
   expect(tryAtomicsWaitAsync(words, 0, 1)).toEqual({ async: false, value: "not-equal" });
 
-  const restoreGlobal = replaceGlobal(Atomics, "waitAsync", () => {
-    throw new Error("live Atomics.waitAsync reached");
+  const restoreGlobal = replaceNativeProperty(Atomics, "waitAsync", {
+    writable: true,
+    value: () => {
+      throw new Error("live Atomics.waitAsync reached");
+    },
   });
   try {
     const pending = tryAtomicsWaitAsync(words, 0, 0);
@@ -146,8 +136,11 @@ test("RingReader and RingWriter honor captured waitAsync and explicit null fallb
 
   expect(fallbackReader.waitAsync(fallbackReader.generation())).toBeNull();
 
-  const restoreGlobal = replaceGlobal(Atomics, "waitAsync", () => {
-    throw new Error("live Atomics.waitAsync reached by ring");
+  const restoreGlobal = replaceNativeProperty(Atomics, "waitAsync", {
+    writable: true,
+    value: () => {
+      throw new Error("live Atomics.waitAsync reached by ring");
+    },
   });
   try {
     const seen = reader.generation();
@@ -173,8 +166,11 @@ test("waitForVfsQuiescence uses captured atomicsWaitAsync instead of live Atomic
   const sectionCells = new Int32Array(identity.sections);
   Atomics.store(sectionCells, 0, 1);
 
-  const restoreGlobal = replaceGlobal(Atomics, "waitAsync", () => {
-    throw new Error("live Atomics.waitAsync reached by runtime-bridge");
+  const restoreGlobal = replaceNativeProperty(Atomics, "waitAsync", {
+    writable: true,
+    value: () => {
+      throw new Error("live Atomics.waitAsync reached by runtime-bridge");
+    },
   });
   try {
     const quiesced = waitForVfsQuiescence(identity);
@@ -202,17 +198,18 @@ test("isolatedProcess forwards atomicsWaitAsyncBigInt through isolated.atomics.w
 
   let bigIntWaitCalls = 0;
   const nativeWaitAsync = Atomics.waitAsync;
-  Object.defineProperty(isolated.atomics, "waitAsync", {
-    configurable: true,
-    writable: true,
-    value: (array: Int32Array | BigInt64Array, index: number, value: number | bigint) => {
-      if (array instanceof BigInt64Array) {
-        bigIntWaitCalls++;
-        return nativeWaitAsync(array, index, BigInt(value));
-      }
-      return nativeWaitAsync(array, index, Number(value));
-    },
-  });
+  // `isolated.atomics` is the fixture's own forwarding object over Atomics, not the native.
+  isolated.atomics.waitAsync = ((
+    array: Int32Array | BigInt64Array,
+    index: number,
+    value: number | bigint,
+  ) => {
+    if (array instanceof BigInt64Array) {
+      bigIntWaitCalls++;
+      return nativeWaitAsync(array, index, BigInt(value));
+    }
+    return nativeWaitAsync(array, index, Number(value));
+  }) as typeof Atomics.waitAsync;
 
   const descriptors = new DescriptorTable();
   const transport = createWorkerProcessTransport();

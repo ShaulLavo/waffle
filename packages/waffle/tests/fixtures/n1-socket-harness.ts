@@ -193,7 +193,7 @@ export async function createNetHarness(opts?: {
       lane: laneSab,
       port: ch.port1,
       ...(wOpts?.parkSab ? { park: wOpts.parkSab } : {}),
-      ...(wOpts?.connect ? { connect: wOpts.connect } : {}),
+      ...(wOpts?.connect ? { egress: { connect: wOpts.connect } } : {}),
       ...(wOpts?.imageKey !== undefined ? { imageKey: wOpts.imageKey } : {}),
     });
 

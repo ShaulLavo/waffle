@@ -2213,8 +2213,8 @@ return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLO
 
 ## Kernel POSIX sockets (`runtime_net`)
 
-Guests that import `runtime_net`, receive launch network connectors, or inherit a kernel socket
-descriptor receive a per-worker 68 KiB shared lane (`NET_LANE_BYTES`) routed to the Page-owned
+Guests that import `runtime_net` or inherit a kernel socket descriptor receive a per-worker 68 KiB
+shared lane (`NET_LANE_BYTES`) routed to the Page-owned
 `KernelSocketRouter`. All 15 imports return a positive WASI errno (`0` = `SUCCESS`), validate guest
 memory spans before side effects (`EFAULT`, `21`), reacquire guest `Memory` after blocking calls,
 and check process liveness before returning:
@@ -2302,6 +2302,26 @@ non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. Non
 or socket writes through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and
 `runtime_net.send` without `MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are
 discarded on non-main threads and host diagnostic writes).
+
+### Outbound egress
+
+Each process holds one page-owned `NetworkEgress` record (`{ connect?, datagram?, resolve? }`).
+A worker launch that passes `WorkerLaunchOptions.networkEgress` sets it for that process from that
+launch on, once the page accepts the launch; a refused launch changes nothing. Waffle copies the
+record once and never sends it to a Worker. A launch without one keeps the process's record across
+`exec`. A spawned or `fork()`ed child takes the record of the image that issued it, whether or not
+that image has a socket lane. The page captures it when it receives the spawn, so a parent that
+later execs with another record or is reaped before the child launches does not change it. A spawn
+from an image the page did not launch, such as a host command, gives the child no record. The page
+drops an image's record once the owner settles that image after `exec` or exit. A
+`fork()` child in child mode connects with its parent's record. The record does not decide whether
+a process gets a lane.
+
+A non-loopback TCP `connect` calls the caller's `connect` and keeps that connection for its
+lifetime: a connected descriptor inherited by another process, or kept after its parent exits,
+still reaches the same peer. An unconnected socket carries no authority; its `connect` uses the
+calling process's record and returns `ENETUNREACH` when that record has no `connect`. Waffle does
+not read `datagram` or `resolve` yet.
 
 ## Fork (Phase 1)
 

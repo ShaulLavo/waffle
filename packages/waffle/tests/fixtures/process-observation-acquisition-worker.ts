@@ -28,15 +28,17 @@ self.onmessage = ({
     Atomics.notify(gate, 0);
     if (Atomics.wait(gate, 2, 0, 10000) === "timed-out") throw new Error("guest gate timeout");
   };
-  Object.defineProperty(data, "runtimeProcess", {
-    get() {
+  // The request bootstrap sees counts each read of its process.
+  const request: RuntimeWorkerRequest = {
+    ...data,
+    get runtimeProcess() {
       reads++;
       if (reads === (data.boundary === "initial" ? 1 : 4)) pause();
       return process;
     },
-  });
+  };
   void bootstrap(
-    data,
+    request,
     {
       setup() {
         throw new Error("terminal acquisition must not invoke executor setup");

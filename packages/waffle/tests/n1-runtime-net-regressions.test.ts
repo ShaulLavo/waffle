@@ -87,6 +87,7 @@ import {
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.ts";
 import { createNetHarness, type NetTestHarness } from "./fixtures/n1-socket-harness.js";
 import { buildNetForkChildSigpipeWasm } from "./fixtures/n1-wasm-programs.ts";
+import { replaceNativeProperty } from "./fixtures/native-property.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -149,7 +150,7 @@ async function createRawLaneSession(connect?: NetConnect): Promise<RawLaneSessio
     slotTable: identity.slotTable!,
     lane: laneSab,
     port: ch.port1,
-    connect,
+    ...(connect ? { egress: { connect } } : {}),
   });
   let seqCounter = 1;
   let disposed = false;
@@ -1236,9 +1237,7 @@ test("R3 P1 #8: WASI poll_oneoff uses captured Set and TypedArray intrinsics und
   const origMapHas = Map.prototype.has;
   const origMapIter = Map.prototype[Symbol.iterator];
   const taProto = Object.getPrototypeOf(Int32Array.prototype) as object;
-  const origBufDesc = Object.getOwnPropertyDescriptor(taProto, "buffer")!;
-  const origLenDesc = Object.getOwnPropertyDescriptor(taProto, "length")!;
-  const origOffDesc = Object.getOwnPropertyDescriptor(taProto, "byteOffset")!;
+  const restoreViews: (() => void)[] = [];
   try {
     Set.prototype.add = function (...args) {
       tamperedHits++;
@@ -1260,27 +1259,16 @@ test("R3 P1 #8: WASI poll_oneoff uses captured Set and TypedArray intrinsics und
       tamperedHits++;
       return origMapIter.call(this);
     };
-    Object.defineProperty(taProto, "buffer", {
-      configurable: true,
-      get() {
-        tamperedHits++;
-        return origBufDesc.get!.call(this);
-      },
-    });
-    Object.defineProperty(taProto, "length", {
-      configurable: true,
-      get() {
-        tamperedHits++;
-        return origLenDesc.get!.call(this);
-      },
-    });
-    Object.defineProperty(taProto, "byteOffset", {
-      configurable: true,
-      get() {
-        tamperedHits++;
-        return origOffDesc.get!.call(this);
-      },
-    });
+    for (const key of ["buffer", "length", "byteOffset"]) {
+      const get = Object.getOwnPropertyDescriptor(taProto, key)!.get!;
+      const counted = {
+        get(this: unknown) {
+          tamperedHits++;
+          return get.call(this);
+        },
+      };
+      restoreViews.push(replaceNativeProperty(taProto, key, counted));
+    }
     expect(pollOneoff(0, 64, 1, 128)).toBe(SUCCESS);
   } finally {
     Set.prototype.add = origSetAdd;
@@ -1288,9 +1276,7 @@ test("R3 P1 #8: WASI poll_oneoff uses captured Set and TypedArray intrinsics und
     Map.prototype.set = origMapSet;
     Map.prototype.has = origMapHas;
     Map.prototype[Symbol.iterator] = origMapIter;
-    Object.defineProperty(taProto, "buffer", origBufDesc);
-    Object.defineProperty(taProto, "length", origLenDesc);
-    Object.defineProperty(taProto, "byteOffset", origOffDesc);
+    for (const restore of restoreViews) restore();
   }
   expect(tamperedHits).toBe(0);
   expect(unwatched).toBe(1);

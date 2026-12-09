@@ -807,7 +807,8 @@ test("guest watch imports validate before changing state and pass kernel errnos 
 
 test("a filesystem without watches reports ENOTSUP and offers no readiness", () => {
   const fs = track(new TestVfs());
-  Object.defineProperty(fs, "watches", { value: undefined, configurable: true });
+  const adapter: { watches?: WatchFileSystem } = fs;
+  delete adapter.watches;
   const wasi = new Wasi({
     args: [],
     env: {},

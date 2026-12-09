@@ -1,6 +1,7 @@
 import "../../browser/notification-worker.js";
 import type { NotificationRelayControl } from "../../browser/notification-relay.js";
 import type { NotificationBlockingRequest } from "../../browser/notification-blocking-wait.js";
+import { interceptEventHandler } from "./event-handler-property.js";
 
 // Keep the production handler, including its real blocking child Workers. Probes
 // share that realm so page progress cannot stand in for relay progress.
@@ -184,8 +185,7 @@ const portHandler = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onme
  * requests: the reply proves the production relay has handled every earlier message. */
 function answerSyncs(id: number, port: MessagePort): void {
   let handler: ((event: MessageEvent) => void) | null = null;
-  Object.defineProperty(port, "onmessage", {
-    configurable: true,
+  interceptEventHandler(port, "onmessage", {
     get: () => handler,
     set(value: ((event: MessageEvent) => void) | null) {
       handler = value;
