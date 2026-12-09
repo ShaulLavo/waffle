@@ -37,7 +37,7 @@ import {
   type ProcessObservationSource,
   type ProcessObservationTransfer,
 } from "../proc/observation.js";
-import type { SpawnFinalizer } from "../proc/supervisor/spawn-finalizer.js";
+import { SpawnFinalizerState, type SpawnFinalizer } from "../proc/supervisor/spawn-finalizer.js";
 import type { GraphicsGrant } from "./display/protocol.js";
 import { type SharedControlGrant } from "../memory/control.js";
 import { bytes } from "../memory/reservations.js";
@@ -126,6 +126,7 @@ export type {
   WorkerLaunchOptions,
   WorkerMemoryObservation,
 } from "./process-broker/contracts.js";
+import { ProcOperation } from "../proc/owner/proc-operation.js";
 
 export class BrowserProcessBroker {
   private readonly hostIdentity: RuntimeHostIdentity | null;
@@ -265,7 +266,7 @@ export class BrowserProcessBroker {
       trackNoWorkerFinalizer: (finalizer) => {
         this.noWorkerFinalizers.add(finalizer);
         return () => {
-          if (!this.suspended && finalizer.state !== "failed")
+          if (!this.suspended && finalizer.state !== SpawnFinalizerState.FAILED)
             this.noWorkerFinalizers.delete(finalizer);
         };
       },
@@ -1021,11 +1022,11 @@ export class BrowserProcessBroker {
   async runtimeMessage(message: WorkerProcessMessage, senderPid: number): Promise<void> {
     const sender = this.admission.authorize(message, senderPid);
     if (!sender) return;
-    if (message.operation === "exec-access") {
+    if (message.operation === ProcOperation.EXEC_ACCESS) {
       await this.admission.accessMessage(message, senderPid, sender.transport, sender.result);
       return;
     }
-    if (message.operation === "fork-exec-resolve") {
+    if (message.operation === ProcOperation.FORK_EXEC_RESOLVE) {
       await this.forkPrecommit.dispatchMessage(
         message,
         senderPid,
