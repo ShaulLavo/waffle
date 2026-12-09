@@ -11,10 +11,22 @@ import { WorkerMessageType } from "./message-types.js";
 // How a finished runtime Worker reports: its exit or start-failure message to the page, and the
 // error text it writes as a diagnostic.
 
-export function workerFinishResult(result: WorkerResult, started: boolean, generation = 1) {
-  const errorCode = started && generation === 1 ? 1 : 126;
+/** The generation of a process's first image; exec replacements count up from it. */
+const FIRST_IMAGE_GENERATION = 1;
+/** The exit status of a first image that failed after entering its program. */
+const EXIT_STATUS_FAILURE = 1;
+/** The exit status of a failure before entry, or of a replacement image that failed. */
+const EXIT_STATUS_CANNOT_EXECUTE = 126;
+
+export function workerFinishResult(
+  result: WorkerResult,
+  started: boolean,
+  generation = FIRST_IMAGE_GENERATION,
+) {
+  const firstImageEntered = started && generation === FIRST_IMAGE_GENERATION;
+  const errorCode = firstImageEntered ? EXIT_STATUS_FAILURE : EXIT_STATUS_CANNOT_EXECUTE;
   const ownCode = "code" in result ? result.code : errorCode;
-  const replacementFailure = generation > 1 && "error" in result;
+  const replacementFailure = generation > FIRST_IMAGE_GENERATION && "error" in result;
   const ownSignal = "signal" in result ? result.signal : undefined;
   const startupFailure = "error" in result && !started;
   const exit: Pick<ProcessExit, "kind" | "code"> =
