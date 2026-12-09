@@ -40,6 +40,16 @@ import {
   type GroupLifetimeAck,
   type GroupLifetimeMessage,
   type MemoryGroupMemberRequest,
+  CellFlag,
+  REPLY_RESULT_FIRST,
+  REPLY_SEQ,
+  WATCH_FREE,
+  WATCH_OWNER_SHIFT,
+  WatchSlot,
+  WATCH_LIVE,
+  WATCH_NONE,
+  WATCH_SEQUENCE,
+  REPLY_WORDS,
 } from "./protocol.js";
 import { ProcessError } from "../core/control/errors.js";
 import { holdLifetimeArm } from "../core/lifetime.js";
@@ -124,7 +134,8 @@ export async function holdMemberLifetime(
 ): Promise<void> {
   const reply = new Int32ArrayConstructor(request.reply);
   const revoked = () =>
-    atomicsLoad(reply, WAIT_CLOSED) !== 0 || atomicsLoad(reply, STARTUP_REVOKED) !== 0;
+    atomicsLoad(reply, WAIT_CLOSED) !== CellFlag.Clear ||
+    atomicsLoad(reply, STARTUP_REVOKED) !== CellFlag.Clear;
   const client = request.lifetime ? await holdLifetimeArm(request.lifetime, revoked) : undefined;
   if (client === undefined && (request.lifetime || revoked())) throw retiredMember();
   if (client === undefined) return;
@@ -224,21 +235,14 @@ export function createGroupMember(
     const sent = (seq = (seq % 0x7fffffff) + 1);
     reflectApply(postPort, port, [{ seq: sent, op, args: [a >>> 0, b >>> 0, c >>> 0, d >>> 0] }]);
     for (;;) {
-      const current = atomicsLoad(reply, 0);
+      const current = atomicsLoad(reply, REPLY_SEQ);
       if (current === sent) break;
-      atomicsWait(reply, 0, current, 50);
+      atomicsWait(reply, REPLY_SEQ, current, 50);
       checkFatal();
     }
-    const out = [
-      atomicsLoad(reply, 1),
-      atomicsLoad(reply, 2),
-      atomicsLoad(reply, 3),
-      atomicsLoad(reply, 4),
-      atomicsLoad(reply, 5),
-      atomicsLoad(reply, 6),
-      atomicsLoad(reply, 7),
-      atomicsLoad(reply, 8),
-    ];
+    const out = Array.from({ length: REPLY_WORDS - REPLY_RESULT_FIRST }, (_, offset) =>
+      atomicsLoad(reply, REPLY_RESULT_FIRST + offset),
+    );
     hooks.checkActive();
     return out;
   };
@@ -285,7 +289,7 @@ export function createGroupMember(
       atomicsStore(reply, WAIT_EPOCH, (epoch = (epoch + 1) | 0));
       let entered = true;
       try {
-        if (atomicsLoad(reply, WAIT_CLOSED) !== 0) stopped();
+        if (atomicsLoad(reply, WAIT_CLOSED) !== CellFlag.Clear) stopped();
         if (hooks.onWaitEnter?.() === false) entered = false;
         else result = nativeWait(addr, width, expected, ns);
       } finally {
@@ -294,7 +298,7 @@ export function createGroupMember(
       }
       if (entered) break;
     }
-    if (atomicsLoad(reply, WAIT_CLOSED) !== 0) stopped();
+    if (atomicsLoad(reply, WAIT_CLOSED) !== CellFlag.Clear) stopped();
     hooks.checkActive();
     if (result === "ok") return 0;
     return result === "not-equal" ? 1 : 2;
@@ -314,8 +318,12 @@ export function createGroupMember(
       lowest = Infinity;
     for (let slot = 0; slot < request.watches; slot++) {
       const at = WATCH_HEADER_WORDS + slot * WATCH_SLOT_WORDS;
-      if ((atomicsLoad(table, at) & 1) === 0 || atomicsLoad(table, at + 1) !== addr) continue;
-      const pending = atomicsLoad(table, at + 3);
+      if (
+        (atomicsLoad(table, at + WatchSlot.State) & WATCH_LIVE) === WATCH_FREE ||
+        atomicsLoad(table, at + WatchSlot.Addr) !== addr
+      )
+        continue;
+      const pending = atomicsLoad(table, at + WatchSlot.Pending);
       if (pending === 0 || pending >= lowest) continue;
       found = at;
       lowest = pending;
@@ -328,9 +336,13 @@ export function createGroupMember(
     while (woken < budget) {
       const at = nextWatch(addr);
       if (at < 0) break;
-      const pending = atomicsLoad(table, at + 3);
+      const pending = atomicsLoad(table, at + WatchSlot.Pending);
       // A concurrent waker or a re-registration changed the slot: select again.
-      if (pending !== 0 && atomicsCompareExchange(table, at + 3, pending, 0) === pending) woken++;
+      if (
+        pending !== 0 &&
+        atomicsCompareExchange(table, at + WatchSlot.Pending, pending, WATCH_NONE) === pending
+      )
+        woken++;
     }
     if (woken) hooks.wake?.();
     return woken;
@@ -402,16 +414,17 @@ export function createGroupMember(
       hooks.checkActive();
       addr >>>= 0;
       if (!inBounds(addr, 4) || !span(out, 1)) return -GroupErrno.INVAL;
-      const claim = (request.index + 1) << 1;
+      const claim = (request.index + 1) << WATCH_OWNER_SHIFT;
       for (let slot = 0; slot < request.watches; slot++) {
         const at = WATCH_HEADER_WORDS + slot * WATCH_SLOT_WORDS;
-        if (atomicsCompareExchange(table, at, 0, claim) !== 0) continue;
+        if (atomicsCompareExchange(table, at + WatchSlot.State, WATCH_FREE, claim) !== WATCH_FREE)
+          continue;
         // Nonzero, unique per registration: wakers claim a hit by swapping it to zero.
-        const tag = (atomicsAdd(table, 0, 1) + 1) & 0x7fffffff || 1;
-        atomicsStore(table, at + 1, addr);
-        atomicsStore(table, at + 2, tag);
-        atomicsStore(table, at + 3, tag);
-        atomicsStore(table, at, claim | 1);
+        const tag = (atomicsAdd(table, WATCH_SEQUENCE, 1) + 1) & 0x7fffffff || 1;
+        atomicsStore(table, at + WatchSlot.Addr, addr);
+        atomicsStore(table, at + WatchSlot.Tag, tag);
+        atomicsStore(table, at + WatchSlot.Pending, tag);
+        atomicsStore(table, at + WatchSlot.State, claim | WATCH_LIVE);
         const id = slot + 1;
         mapSet(watches, id, { slot, addr, expected: expected | 0, tag });
         write(out, [id], 0, 1);
@@ -425,8 +438,8 @@ export function createGroupMember(
       if (!watch) return -GroupErrno.BADF;
       mapDelete(watches, id >>> 0);
       const at = WATCH_HEADER_WORDS + watch.slot * WATCH_SLOT_WORDS;
-      atomicsStore(table, at + 1, 0);
-      atomicsStore(table, at, 0);
+      atomicsStore(table, at + WatchSlot.Addr, WATCH_NONE);
+      atomicsStore(table, at + WatchSlot.State, WATCH_FREE);
       return 0;
     },
     parallelism(): number {
@@ -498,7 +511,7 @@ export function createGroupMember(
     const watch = mapGet(watches, id);
     if (!watch) return undefined;
     const at = WATCH_HEADER_WORDS + watch.slot * WATCH_SLOT_WORDS;
-    if (atomicsLoad(table, at + 3) !== watch.tag) return true;
+    if (atomicsLoad(table, at + WatchSlot.Pending) !== watch.tag) return true;
     return atomicsLoad(words(), watch.addr / 4) !== watch.expected;
   }
 }

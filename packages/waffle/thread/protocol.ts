@@ -5,10 +5,38 @@ export const THREAD_TERMINAL_SIGNAL_BYTES = Int32Array.BYTES_PER_ELEMENT;
 export type ThreadKey = Readonly<{ directory: string; pid: number; tid: number }>;
 export type CallKey = Readonly<{ thread: ThreadKey; sequence: number }>;
 export type GuestSpan = Readonly<{ address: number; length: number }>;
+/** Request kinds a guest thread sends over its lane; `Spawn` is the only one without a descriptor. */
+export const ThreadOp = {
+  Read: "read",
+  Write: "write",
+  Seek: "seek",
+  Tell: "tell",
+  Stat: "stat",
+  FdStat: "fdstat",
+  Close: "close",
+  Spawn: "spawn",
+} as const;
 export type ThreadOperation =
-  | { kind: "read" | "write"; fd: number; spans: readonly GuestSpan[]; position?: number }
-  | { kind: "seek"; fd: number; offset: number | bigint; whence: "set" | "current" | "end" }
-  | { kind: "tell" | "stat" | "fdstat" | "close"; fd: number };
+  | {
+      kind: typeof ThreadOp.Read | typeof ThreadOp.Write;
+      fd: number;
+      spans: readonly GuestSpan[];
+      position?: number;
+    }
+  | {
+      kind: typeof ThreadOp.Seek;
+      fd: number;
+      offset: number | bigint;
+      whence: "set" | "current" | "end";
+    }
+  | {
+      kind:
+        | typeof ThreadOp.Tell
+        | typeof ThreadOp.Stat
+        | typeof ThreadOp.FdStat
+        | typeof ThreadOp.Close;
+      fd: number;
+    };
 export interface ThreadDescriptorStat {
   readonly filetype: number;
   readonly flags: number;

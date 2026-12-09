@@ -17,12 +17,13 @@ import {
 } from "../vfs/runtime-bridge.ts";
 import { VfsGuestClient } from "../vfs/transport/guest-client.ts";
 import { atomicsLoad, atomicsWaitAsyncFor } from "../proc/intrinsics.ts";
-import type {
-  CallKey,
-  GuestSpan,
-  ThreadDescriptorStat,
-  ThreadOperation,
-  ThreadResult,
+import {
+  ThreadOp,
+  type CallKey,
+  type GuestSpan,
+  type ThreadDescriptorStat,
+  type ThreadOperation,
+  type ThreadResult,
 } from "./protocol.ts";
 
 const filetypes: Readonly<Record<Resource["kind"], number>> = {
@@ -78,10 +79,10 @@ interface Operation {
 }
 
 function operationRight(kind: ThreadOperation["kind"]): bigint {
-  if (kind === "read") return RIGHT_FD_READ;
-  if (kind === "write") return RIGHT_FD_WRITE;
-  if (kind === "tell") return RIGHT_FD_TELL;
-  if (kind === "seek") return RIGHT_FD_SEEK;
+  if (kind === ThreadOp.Read) return RIGHT_FD_READ;
+  if (kind === ThreadOp.Write) return RIGHT_FD_WRITE;
+  if (kind === ThreadOp.Tell) return RIGHT_FD_TELL;
+  if (kind === ThreadOp.Seek) return RIGHT_FD_SEEK;
   return RIGHT_FD_FILESTAT_GET;
 }
 
@@ -123,9 +124,9 @@ export class ThreadService {
     const tid = call.thread.tid;
     const pin = this.options.descriptors.get(request.fd);
     if (!pin) return Promise.resolve({ kind: "error", errno: 8 });
-    if (request.kind === "fdstat")
+    if (request.kind === ThreadOp.FdStat)
       return Promise.resolve({ kind: "ok", value: descriptorStat(pin, this.options.filesystem) });
-    if (request.kind === "close") {
+    if (request.kind === ThreadOp.Close) {
       try {
         this.options.descriptors.close(request.fd);
       } catch (error) {
@@ -272,7 +273,7 @@ export class ThreadService {
   }
 
   private copyRequest(request: ThreadOperation): ThreadOperation {
-    if (request.kind !== "read" && request.kind !== "write") return { ...request };
+    if (request.kind !== ThreadOp.Read && request.kind !== ThreadOp.Write) return { ...request };
     const spans = request.spans.map(({ address, length }) => {
       this.span({ address, length });
       return { address, length };
@@ -285,11 +286,11 @@ export class ThreadService {
     try {
       this.live();
       this.rights(operation);
-      if (operation.request.kind === "stat") return await this.stat(operation);
+      if (operation.request.kind === ThreadOp.Stat) return await this.stat(operation);
       if (operation.pin.resource.kind !== "file") return await this.stream(operation);
       const resource = operation.pin.resource;
       if (
-        operation.request.kind === "write" &&
+        operation.request.kind === ThreadOp.Write &&
         operation.request.spans.every((span) => span.length === 0)
       )
         return { kind: "ok", value: 0 };
@@ -323,12 +324,12 @@ export class ThreadService {
   ): Promise<ThreadResult> {
     this.live();
     const request = operation.request;
-    if (request.kind === "tell") {
+    if (request.kind === ThreadOp.Tell) {
       const pos: bigint = await this.request(operation, "seek", [resource.handle, 0n, "current"]);
       this.live();
       return { kind: "ok", value: cursorValue(pos) };
     }
-    if (request.kind === "seek") {
+    if (request.kind === ThreadOp.Seek) {
       const next: bigint = await this.request(operation, "seek", [
         resource.handle,
         BigInt(request.offset),
@@ -337,12 +338,13 @@ export class ThreadService {
       this.live();
       return { kind: "ok", value: cursorValue(next) };
     }
-    if (request.kind !== "read" && request.kind !== "write") throw new FilesystemError(58);
+    if (request.kind !== ThreadOp.Read && request.kind !== ThreadOp.Write)
+      throw new FilesystemError(58);
     const count = Math.min(
       PAGE,
       request.spans.reduce((total, span) => total + span.length, 0),
     );
-    if (request.kind === "read") {
+    if (request.kind === ThreadOp.Read) {
       const bytes: Uint8Array = await this.request(operation, "read", [
         resource.handle,
         count,
@@ -428,9 +430,10 @@ export class ThreadService {
     const resource = operation.pin.resource;
     const request = operation.request;
     if (resource.kind === "file" || resource.kind === "directory") throw new FilesystemError(58);
-    if (request.kind !== "read" && request.kind !== "write") throw new FilesystemError(58);
+    if (request.kind !== ThreadOp.Read && request.kind !== ThreadOp.Write)
+      throw new FilesystemError(58);
     if (request.position !== undefined) throw new FilesystemError(70);
-    const attempt = request.kind === "read" ? resource.tryRead : resource.tryWrite;
+    const attempt = request.kind === ThreadOp.Read ? resource.tryRead : resource.tryWrite;
     if (!attempt) throw new FilesystemError(58);
     for (;;) {
       this.live();

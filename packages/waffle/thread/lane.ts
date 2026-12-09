@@ -24,6 +24,7 @@ import {
 } from "../proc/intrinsics.ts";
 import {
   THREAD_TERMINAL_SIGNAL_BYTES,
+  ThreadOp,
   type CallKey,
   type ThreadKey,
   type ThreadOperation,
@@ -39,6 +40,30 @@ const safeInteger = Number.isSafeInteger;
 const number = Number;
 const bigint = BigInt;
 const MAX_SEQUENCE = 0x7fffffff;
+/** Int32 cells of a lane's reply buffer; the 64-bit payload follows from byte 24. */
+const LaneWord = {
+  Sequence: 0,
+  Retired: 1,
+  Errno: 2,
+  Tag: 3,
+  First: 4,
+  Second: 5,
+} as const;
+const LaneRetired = { Live: 0, Retired: 1 } as const;
+/** Sequence cell value that wakes a parked caller once the lane is retired. */
+const RETIRED_SEQUENCE = -1;
+/** Reply payload kind stored in `LaneWord.Tag`. */
+const ReplyTag = {
+  Number: 0,
+  Stat: 1,
+  FdStat: 2,
+  Stream: 3,
+  Bigint: 4,
+} as const;
+/** `LaneWord.Errno` value of a successful reply. */
+const NO_ERRNO = 0;
+/** `mode` cell value of a stat without a mode. */
+const NO_MODE = -1;
 // A stat reply ends with three 64-bit times at bytes 48, 56 and 64.
 export const THREAD_LANE_BYTES = 72;
 export const THREAD_GUEST_CONTROL_LAYOUT = {
@@ -46,7 +71,7 @@ export const THREAD_GUEST_CONTROL_LAYOUT = {
   signal: THREAD_TERMINAL_SIGNAL_BYTES,
   reply: THREAD_LANE_BYTES,
 } as const;
-export type ThreadRequest = ThreadOperation | { kind: "spawn"; startArg: number };
+export type ThreadRequest = ThreadOperation | { kind: typeof ThreadOp.Spawn; startArg: number };
 export interface ThreadLaneTransfer {
   readonly port: MessagePort;
   readonly reply: SharedArrayBuffer;
@@ -87,9 +112,9 @@ export function createThreadLaneOwner(
   function retire(): Promise<void> {
     if (phase === "retired") return pending ?? Promise.resolve();
     phase = "retired";
-    atomicsStore(words, 1, 1);
-    atomicsStore(words, 0, -1);
-    atomicsNotify(words, 0);
+    atomicsStore(words, LaneWord.Retired, LaneRetired.Retired);
+    atomicsStore(words, LaneWord.Sequence, RETIRED_SEQUENCE);
+    atomicsNotify(words, LaneWord.Sequence);
     reflectApply(unlisten, port, ["message", receive]);
     reflectApply(closePort, port, []);
     return pending ?? Promise.resolve();
@@ -110,8 +135,8 @@ export function createThreadLaneOwner(
         return;
       }
       encodeResult(words, view, result);
-      atomicsStore(words, 0, message.sequence);
-      atomicsNotify(words, 0);
+      atomicsStore(words, LaneWord.Sequence, message.sequence);
+      atomicsNotify(words, LaneWord.Sequence);
     } catch (error) {
       fail(error);
     }
@@ -154,22 +179,22 @@ function unsigned(value: unknown): value is number {
 }
 function parseRequest(value: unknown): ThreadRequest | undefined {
   if (!value || typeof value !== "object" || !("kind" in value)) return;
-  if (value.kind === "spawn") {
+  if (value.kind === ThreadOp.Spawn) {
     if ("startArg" in value && unsigned(value.startArg))
-      return { kind: "spawn", startArg: value.startArg };
+      return { kind: ThreadOp.Spawn, startArg: value.startArg };
     return;
   }
   if (!("fd" in value) || !unsigned(value.fd)) return;
   const fd = value.fd;
   if (
-    value.kind === "tell" ||
-    value.kind === "stat" ||
-    value.kind === "fdstat" ||
-    value.kind === "close"
+    value.kind === ThreadOp.Tell ||
+    value.kind === ThreadOp.Stat ||
+    value.kind === ThreadOp.FdStat ||
+    value.kind === ThreadOp.Close
   )
     return { kind: value.kind, fd };
-  if (value.kind === "seek") return parseSeek(value, fd);
-  if (value.kind !== "read" && value.kind !== "write") return;
+  if (value.kind === ThreadOp.Seek) return parseSeek(value, fd);
+  if (value.kind !== ThreadOp.Read && value.kind !== ThreadOp.Write) return;
   if (!("spans" in value) || !Array.isArray(value.spans)) return;
   const spans: { address: number; length: number }[] = [];
   for (const span of value.spans) {
@@ -197,42 +222,42 @@ function parseSeek(value: object, fd: number): ThreadOperation | undefined {
     (value.whence !== "set" && value.whence !== "current" && value.whence !== "end")
   )
     return;
-  return { kind: "seek", fd, offset: value.offset, whence: value.whence };
+  return { kind: ThreadOp.Seek, fd, offset: value.offset, whence: value.whence };
 }
 
 const kinds: readonly FileStat["kind"][] = ["file", "directory", "socket", "symlink"];
 function encodeResult(words: Int32Array, view: DataView, result: ThreadResult): void {
-  atomicsStore(words, 2, result.kind === "error" ? result.errno : 0);
+  atomicsStore(words, LaneWord.Errno, result.kind === "error" ? result.errno : NO_ERRNO);
   if (result.kind === "error") return;
   if (typeof result.value === "number") {
-    atomicsStore(words, 3, 0);
+    atomicsStore(words, LaneWord.Tag, ReplyTag.Number);
     storeNumber(view, 24, result.value);
     return;
   }
   if (typeof result.value === "bigint") {
     if (result.value < 0n || result.value > 0xffff_ffff_ffff_ffffn)
       throw new RangeError("invalid thread service result");
-    atomicsStore(words, 3, 4);
+    atomicsStore(words, LaneWord.Tag, ReplyTag.Bigint);
     dataViewSetBigUint64(view, 24, result.value, true);
     return;
   }
   if ("filetype" in result.value) {
-    atomicsStore(words, 3, 2);
-    atomicsStore(words, 4, result.value.filetype);
-    atomicsStore(words, 5, result.value.flags);
+    atomicsStore(words, LaneWord.Tag, ReplyTag.FdStat);
+    atomicsStore(words, LaneWord.First, result.value.filetype);
+    atomicsStore(words, LaneWord.Second, result.value.flags);
     dataViewSetBigUint64(view, 24, result.value.rightsBase, true);
     dataViewSetBigUint64(view, 32, result.value.rightsInheriting, true);
     return;
   }
   if ("stream" in result.value) {
-    atomicsStore(words, 3, 3);
-    atomicsStore(words, 4, result.value.stream);
+    atomicsStore(words, LaneWord.Tag, ReplyTag.Stream);
+    atomicsStore(words, LaneWord.First, result.value.stream);
     return;
   }
   const stat = result.value;
-  atomicsStore(words, 3, 1);
-  atomicsStore(words, 4, kinds.indexOf(stat.kind));
-  atomicsStore(words, 5, stat.mode ?? -1);
+  atomicsStore(words, LaneWord.Tag, ReplyTag.Stat);
+  atomicsStore(words, LaneWord.First, kinds.indexOf(stat.kind));
+  atomicsStore(words, LaneWord.Second, stat.mode ?? NO_MODE);
   storeNumber(view, 24, stat.ino);
   storeNumber(view, 32, stat.nlink);
   storeNumber(view, 40, stat.size);
@@ -248,26 +273,27 @@ function readNumber(view: DataView, offset: number): number {
   return number(dataViewGetBigUint64(view, offset, true));
 }
 function decodeResult(words: Int32Array, view: DataView): ThreadResult {
-  const errno = atomicsLoad(words, 2);
+  const errno = atomicsLoad(words, LaneWord.Errno);
   if (errno) return { kind: "error", errno };
-  const tag = atomicsLoad(words, 3);
-  if (tag === 0) return { kind: "ok", value: readNumber(view, 24) };
-  if (tag === 4) return { kind: "ok", value: dataViewGetBigUint64(view, 24, true) };
-  if (tag === 2)
+  const tag = atomicsLoad(words, LaneWord.Tag);
+  if (tag === ReplyTag.Number) return { kind: "ok", value: readNumber(view, 24) };
+  if (tag === ReplyTag.Bigint) return { kind: "ok", value: dataViewGetBigUint64(view, 24, true) };
+  if (tag === ReplyTag.FdStat)
     return {
       kind: "ok",
       value: {
-        filetype: atomicsLoad(words, 4),
-        flags: atomicsLoad(words, 5),
+        filetype: atomicsLoad(words, LaneWord.First),
+        flags: atomicsLoad(words, LaneWord.Second),
         rightsBase: dataViewGetBigUint64(view, 24, true),
         rightsInheriting: dataViewGetBigUint64(view, 32, true),
       },
     };
-  if (tag === 3) return { kind: "ok", value: { stream: atomicsLoad(words, 4) } };
-  if (tag !== 1) throw new Error("invalid thread service reply tag");
-  const kind = kinds[atomicsLoad(words, 4)];
+  if (tag === ReplyTag.Stream)
+    return { kind: "ok", value: { stream: atomicsLoad(words, LaneWord.First) } };
+  if (tag !== ReplyTag.Stat) throw new Error("invalid thread service reply tag");
+  const kind = kinds[atomicsLoad(words, LaneWord.First)];
   if (!kind) throw new Error("invalid thread stat reply");
-  const mode = atomicsLoad(words, 5);
+  const mode = atomicsLoad(words, LaneWord.Second);
   return {
     kind: "ok",
     value: {
@@ -278,7 +304,7 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
       atime: dataViewGetBigUint64(view, 48, true),
       mtime: dataViewGetBigUint64(view, 56, true),
       ctime: dataViewGetBigUint64(view, 64, true),
-      ...(mode === -1 ? {} : { mode }),
+      ...(mode === NO_MODE ? {} : { mode }),
     },
   };
 }
@@ -297,7 +323,7 @@ export class ThreadLane {
   }
   check(): void {
     this.checkTerminal();
-    if (this.phase === "closed" || atomicsLoad(this.words, 1))
+    if (this.phase === "closed" || atomicsLoad(this.words, LaneWord.Retired) !== LaneRetired.Live)
       throw new Error("thread service lane is retired");
   }
   call(request: ThreadRequest): ThreadResult {
@@ -321,10 +347,10 @@ export class ThreadLane {
   }
   private wait(sequence: number): void {
     for (;;) {
-      const observed = atomicsLoad(this.words, 0);
+      const observed = atomicsLoad(this.words, LaneWord.Sequence);
       this.check();
       if (observed === sequence) return;
-      atomicsWait(this.words, 0, observed);
+      atomicsWait(this.words, LaneWord.Sequence, observed);
     }
   }
 }

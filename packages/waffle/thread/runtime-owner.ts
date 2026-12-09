@@ -1,6 +1,7 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { captureProcessObserver, type ProcessObserver } from "../proc/observation.js";
 import { createSharedControlAllocator } from "../memory/control.js";
+import { ChargeState } from "../memory/shared-guest.js";
 import {
   type RuntimeReservations,
   type SharedGuestAlias,
@@ -22,7 +23,7 @@ import {
 } from "./lane.js";
 import type { GuestEntry } from "./entry.js";
 import type { GuestWorkerEvent, GuestWorkerRequest } from "./guest-worker.js";
-import type { ThreadKey, CallKey, ThreadResult } from "./protocol.js";
+import { ThreadOp, type ThreadKey, type CallKey, type ThreadResult } from "./protocol.js";
 import type {
   ThreadLaunchOptions,
   ThreadServiceCommand,
@@ -83,7 +84,7 @@ export class RuntimeThreadOwner {
   private readonly capacity: { processes: number; guests: number };
   private sequence = 0;
   private tid = 0;
-  private phase: "open" | "draining" | "stopped" | "debt" = "open";
+  private phase: "open" | "draining" | "stopped" | typeof ChargeState.Debt = "open";
   private fencing?: Promise<void>;
   private stopping?: Promise<void>;
   private serviceFailure: unknown;
@@ -202,7 +203,7 @@ export class RuntimeThreadOwner {
       await this.backing.fence({ kind: "no-agent" });
       await this.options.filesystemFence();
       this.options.cleanup();
-      if (this.backing.retire().kind !== "awaiting-collection")
+      if (this.backing.retire().kind !== ChargeState.AwaitingCollection)
         throw new Error("unstarted thread backing did not retire");
     } catch (error) {
       this.backing.fail(error);
@@ -241,10 +242,10 @@ export class RuntimeThreadOwner {
     });
   }
   private fail(error: unknown): void {
-    if (this.phase === "debt" || this.phase === "stopped") return;
+    if (this.phase === ChargeState.Debt || this.phase === "stopped") return;
     this.serviceFailure = error;
     this.backing.fail(error);
-    this.phase = "debt";
+    this.phase = ChargeState.Debt;
     this.serviceReady.reject(error);
     for (const call of this.calls.values()) call.reject(error);
     for (const control of this.controls.values()) control.reject(error);
@@ -279,7 +280,7 @@ export class RuntimeThreadOwner {
       sequence: call.sequence,
     });
     try {
-      if (request.kind === "spawn") {
+      if (request.kind === ThreadOp.Spawn) {
         const tid = this.tid + 1;
         const guest = this.launch({ kind: "secondary", tid, startArg: request.startArg });
         if (!guest) return { kind: "error", errno: 6 };
@@ -623,7 +624,7 @@ export class RuntimeThreadOwner {
     }
     try {
       this.options.cleanup();
-      if (this.backing.retire().kind !== "awaiting-collection")
+      if (this.backing.retire().kind !== ChargeState.AwaitingCollection)
         throw new Error("thread backing did not retire");
     } catch (error) {
       this.backing.fail(error);

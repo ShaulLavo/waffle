@@ -54,6 +54,16 @@ export interface GroupLifetimeAck {
 
 /** Reply cells: [seq, status, r0..r6]. The owner stores results before publishing seq. */
 export const REPLY_WORDS = 9;
+/** Cell holding the sequence number of the last published reply. */
+export const REPLY_SEQ = 0;
+/** First result cell: the status, followed by r0..r6. */
+export const REPLY_RESULT_FIRST = 1;
+
+/** Value of the closed and startup-revoked cells. */
+export const CellFlag = {
+  Clear: 0,
+  Set: 1,
+} as const;
 
 /** Private to one incarnation: pending epoch, unsigned byte address, width, closed, startup revoked. */
 export const WAIT_EPOCH = 9;
@@ -74,6 +84,21 @@ export const MEMBER_CELL_WORDS = REPLY_WORDS + WAIT_RECORD_WORDS;
  */
 export const WATCH_HEADER_WORDS = 4;
 export const WATCH_SLOT_WORDS = 4;
+/** Header word holding the registration sequence. */
+export const WATCH_SEQUENCE = 0;
+/** Word offsets inside one watch slot. */
+export const WatchSlot = {
+  State: 0,
+  Addr: 1,
+  Tag: 2,
+  Pending: 3,
+} as const;
+/** `WatchSlot.State`: free, or `((member + 1) << WATCH_OWNER_SHIFT) | WATCH_LIVE` once claimed. */
+export const WATCH_FREE = 0;
+export const WATCH_LIVE = 1;
+/** `WatchSlot.Pending` and `WatchSlot.Addr` of a slot with no registration or no unclaimed hit. */
+export const WATCH_NONE = 0;
+export const WATCH_OWNER_SHIFT = 1;
 
 export function controlBytes(watches: number): number {
   return (WATCH_HEADER_WORDS + watches * WATCH_SLOT_WORDS) * 4;
