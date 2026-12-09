@@ -17,8 +17,6 @@ import {
   bytes,
   pages,
   declareSharedMemoryPlatform,
-  UNBOUNDED_ARENA_BYTES,
-  BOUNDED_ARENA_BYTES,
   PAGE_BYTES,
   type ReservationAllocator,
   type ProcessPlan,
@@ -74,18 +72,12 @@ const allocations: ReservationAllocator = {
   },
 };
 
-test("unbounded sizing and actual bounded arena reservations stay pinned", () => {
+test("unbounded and bounded default group shapes stay pinned", () => {
   const unbounded = new SharedMemoryLedger(unlimited).openRuntime(unlimited);
-  expect(unbounded.sizing.arena).toEqual({
-    bytes: bytes(UNBOUNDED_ARENA_BYTES),
-    fallback: bytes(BOUNDED_ARENA_BYTES),
-  });
   expect(unbounded.sizing.groupShape()).toEqual({ kind: "growable", maximumPages: pages(65_536) });
   const runtime = new SharedMemoryLedger(bounded()).openRuntime(bounded());
-  const arena = runtime.arenas.create(null);
-  expect(arena.maxByteLength).toBe(BOUNDED_ARENA_BYTES);
   expect(runtime.sizing.groupShape()).toEqual({ kind: "fixed", pages: pages(16_384) });
-  expect(runtime.snapshot().reservedBytes).toBe(BOUNDED_ARENA_BYTES);
+  expect(runtime.snapshot().reservedBytes).toBe(0);
 });
 
 test("guest declaration charge creates no page Memory and credits only successful physical stop", () => {
@@ -113,9 +105,9 @@ test("guest declaration charge creates no page Memory and credits only successfu
   expect(runtime.snapshot().debtBytes).toBe(3 * PAGE_BYTES);
 });
 
-test("atomic admission reserves guest plus real arena headroom without constructing either", () => {
+test("a connected admission reserves only its guest, with no request-arena headroom", () => {
   let calls = 0;
-  const platform = bounded(BOUNDED_ARENA_BYTES + PAGE_BYTES);
+  const platform = bounded(PAGE_BYTES);
   const runtime = new SharedMemoryLedger(platform, {
     ...allocations,
     buffer(shape) {
@@ -123,16 +115,17 @@ test("atomic admission reserves guest plus real arena headroom without construct
       return allocations.buffer(shape);
     },
   }).openRuntime(platform);
+  expect(runtime.check({ ...plan(), connection: true })).toEqual({ kind: "admitted" });
   const ticket = runtime.admit({ ...plan(), connection: true });
   expect(calls).toBe(0);
-  expect(runtime.snapshot().reservedBytes).toBe(BOUNDED_ARENA_BYTES + PAGE_BYTES);
+  expect(ticket).not.toHaveProperty("arena");
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  expect(runtime.snapshot().holders.map((holder) => holder.label)).toEqual(["guest-memory"]);
   expect(() => runtime.admit(plan())).toThrow(SharedMemoryAdmissionError);
   ticket.abort();
   ticket.abort();
   expect(runtime.snapshot().reservedBytes).toBe(0);
 });
-
-// Phase 5 removed the legacy filesystem request pool and its arena reuse contract.
 
 test("exact group shapes are distinct and all addressable dirty pages are scrubbed on reuse", () => {
   const runtime = new SharedMemoryLedger(bounded()).openRuntime(bounded());
@@ -208,21 +201,24 @@ function withheldFinalization(platform: ReturnType<typeof bounded>, source = all
 }
 
 test("disposal returns what only the runtime held, with no finalization callback", () => {
-  const platform = bounded(PAGE_BYTES * 4 + BOUNDED_ARENA_BYTES);
+  const platform = bounded(PAGE_BYTES * 5);
   const { ledger, collect } = withheldFinalization(platform);
   const first = ledger.openRuntime(platform);
   const lane = first.buffer("filesystem-root", {
     kind: "fixed-buffer",
     length: bytes(PAGE_BYTES * 3),
   });
-  const arena = first.arenas.create(null);
+  const slotTable = first.buffer("filesystem-slot-table", {
+    kind: "fixed-buffer",
+    length: bytes(PAGE_BYTES),
+  });
   const idle = first.groups.create({ kind: "fixed", pages: pages(1) }, null);
   first.groups.retire(idle, true);
   first.dispose();
   // The page still reaches every backing, and no receipt is ever delivered.
-  expect([lane.byteLength, arena.maxByteLength, idle.memory.buffer.byteLength]).toEqual([
+  expect([lane.byteLength, slotTable.byteLength, idle.memory.buffer.byteLength]).toEqual([
     PAGE_BYTES * 3,
-    BOUNDED_ARENA_BYTES,
+    PAGE_BYTES,
     PAGE_BYTES,
   ]);
   const second = ledger.openRuntime(platform);
@@ -231,12 +227,12 @@ test("disposal returns what only the runtime held, with no finalization callback
     second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES * 3) })
       .byteLength,
   ).toBe(PAGE_BYTES * 3);
-  second.arenas.create(null);
+  second.buffer("filesystem-slot-table", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
   second.admit(plan(1)).launched().stopped();
   // A receipt that arrives after the release changes nothing.
   const reserved = second.snapshot().reservedBytes;
   collect(lane);
-  collect(arena);
+  collect(slotTable);
   collect(idle.memory);
   expect(second.snapshot().reservedBytes).toBe(reserved);
 });
@@ -271,19 +267,22 @@ test("a buffer handed out beyond the runtime keeps its charge through disposal",
 });
 
 test("a group with an unproven member exit keeps its backing and every posted buffer charged", () => {
-  const platform = bounded(PAGE_BYTES * 8 + BOUNDED_ARENA_BYTES);
+  const platform = bounded(PAGE_BYTES * 8);
   const { ledger, collect } = withheldFinalization(platform);
   const first = ledger.openRuntime(platform);
   // Ended but draining: the group never retired, so a member Worker may still map anything.
   const draining = first.groups.create({ kind: "fixed", pages: pages(2) }, null);
   const lane = first.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
-  const arena = first.arenas.create(null);
+  const slotTable = first.buffer("filesystem-slot-table", {
+    kind: "fixed-buffer",
+    length: bytes(PAGE_BYTES),
+  });
   const promise = first.dataCapacity(lane, bytes(PAGE_BYTES));
   first.dispose();
   const second = ledger.openRuntime(platform);
   // Only the capacity promise, which has no backing, returned.
-  expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES * 3 + BOUNDED_ARENA_BYTES);
-  for (const target of [draining.memory, lane, arena]) collect(target);
+  expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES * 4);
+  for (const target of [draining.memory, lane, slotTable]) collect(target);
   expect(second.snapshot().reservedBytes).toBe(0);
   promise();
 });
@@ -456,7 +455,7 @@ test("failed physical stop retains even unused guest control headroom", () => {
   expect(runtime.snapshot().debtBytes).toBe(CONTROL_GRANT_BYTES);
 });
 
-test("a simulated 6 GiB pool admits concurrent guests, requests, and active fixed groups", () => {
+test("a simulated 6 GiB pool admits concurrent guests and active fixed groups", () => {
   const platform = bounded();
   let declared = 0;
   const simulated: ReservationAllocator = {
@@ -485,7 +484,6 @@ test("a simulated 6 GiB pool admits concurrent guests, requests, and active fixe
   const tickets = Array.from({ length: 4 }, (_, pid) =>
     runtime.admit({ ...plan(8192), pid, controls: true, connection: true }),
   );
-  const requests = tickets.map((ticket) => runtime.arenas.create(ticket.arena));
   const running = tickets.map((ticket) => ticket.launched());
   const groups = new MemoryGroups({ maximumPages: 256 }, runtime.groups, runtime.sizing);
   const first = groups.admit(20, "a", "new"),
@@ -500,7 +498,6 @@ test("a simulated 6 GiB pool admits concurrent guests, requests, and active fixe
   expect(
     runtime.snapshot().holders.filter((holder) => holder.label === "guest-memory"),
   ).toHaveLength(4);
-  expect(requests).toHaveLength(4);
   expect(
     runtime.snapshot().holders.filter((holder) => holder.label === "filesystem-segment"),
   ).toEqual([
@@ -605,17 +602,22 @@ test("a growable buffer or shared memory is charged at its declared maximum, not
     counts: { fixedBuffer: false, sharedMemory: true, privateMemory: false },
   });
   const runtime = new SharedMemoryLedger(platform).openRuntime(platform);
-  const arena = runtime.arenas.create(null);
-  expect(arena.byteLength).toBe(0);
-  expect(runtime.snapshot().reservedBytes).toBe(BOUNDED_ARENA_BYTES);
+  const growableBytes = 1024 * PAGE_BYTES;
+  const growable = runtime.buffer("control", {
+    kind: "growable-buffer",
+    initial: 0,
+    maximum: bytes(growableBytes),
+  });
+  expect(growable.byteLength).toBe(0);
+  expect(runtime.snapshot().reservedBytes).toBe(growableBytes);
   const group = runtime.groups.create({ kind: "growable", maximumPages: pages(4096) }, null);
   expect(group.memory.buffer.byteLength).toBe(PAGE_BYTES);
-  expect(runtime.snapshot().reservedBytes).toBe(BOUNDED_ARENA_BYTES + 4096 * PAGE_BYTES);
+  expect(runtime.snapshot().reservedBytes).toBe(growableBytes + 4096 * PAGE_BYTES);
   const charged = runtime
     .snapshot()
     .holders.map(({ label, declaredBytes, grownBytes }) => ({ label, declaredBytes, grownBytes }));
   expect(charged).toEqual([
-    { label: "request-arena", declaredBytes: BOUNDED_ARENA_BYTES, grownBytes: 0 },
+    { label: "control", declaredBytes: growableBytes, grownBytes: 0 },
     { label: "memory-group", declaredBytes: 4096 * PAGE_BYTES, grownBytes: PAGE_BYTES },
   ]);
 });
@@ -866,19 +868,19 @@ test("trusted declarations are chosen without probing and remain explicitly decl
   }
 });
 
-test("a native unbounded arena refusal preserves the historical fallback ladder without a cap", () => {
-  const attempts: number[] = [];
+test("a native refusal on an uncapped unbounded page records no cap", () => {
   const runtime = new SharedMemoryLedger(unlimited, {
     ...allocations,
-    buffer(shape) {
-      const maximum = shape.kind === "fixed-buffer" ? shape.length : shape.maximum;
-      attempts.push(maximum);
-      if (maximum === UNBOUNDED_ARENA_BYTES) throw new RangeError("per-object cap");
-      return allocations.buffer(shape);
+    memory(shape) {
+      if (shape.kind === "growable" && shape.maximumPages === 65_536)
+        throw new RangeError("per-object cap");
+      return allocations.memory(shape);
     },
   }).openRuntime(unlimited);
-  expect(runtime.arenas.create(null).maxByteLength).toBe(BOUNDED_ARENA_BYTES);
-  expect(attempts).toEqual([UNBOUNDED_ARENA_BYTES, BOUNDED_ARENA_BYTES]);
+  expect(() => runtime.groups.create(runtime.sizing.groupShape(), null)).toThrow(
+    SharedMemoryAdmissionError,
+  );
+  expect(runtime.groups.create(runtime.sizing.groupShape(16), null).memory).toBeDefined();
   expect(runtime.snapshot().effectiveBudgetBytes).toBeNull();
   expect(runtime.snapshot().contradictions).toEqual([]);
 });
@@ -1059,11 +1061,10 @@ for (const disposeFirst of [false, true])
     const guestPages = 32; // 2 MiB
     const guestMemoryBytes = guestPages * PAGE_BYTES;
     const platform = bounded(
-      guestMemoryBytes * 4 + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES + BOUNDED_ARENA_BYTES,
+      guestMemoryBytes * 4 + CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES,
     );
     const { ledger, collect } = withheldFinalization(platform);
     const runtime = ledger.openRuntime(platform);
-    const arena = runtime.arenas.create(null);
     const ticket = runtime.admit({ ...plan(guestPages), controls: true });
     const launched = ticket.launched();
     const allocate = createSharedControlAllocator(ticket.control, (buffer) =>
@@ -1080,7 +1081,7 @@ for (const disposeFirst of [false, true])
       launched.stopped(false);
       // Before disposal, neither declared guest memory nor unused control quota is refunded.
       expect(runtime.snapshot().debtBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
-      expect(runtime.snapshot().reservedBytes).toBe(expectedWorkerCharge + BOUNDED_ARENA_BYTES);
+      expect(runtime.snapshot().reservedBytes).toBe(expectedWorkerCharge);
       runtime.dispose();
     }
     const afterDispose = runtime.snapshot();
@@ -1094,11 +1095,7 @@ for (const disposeFirst of [false, true])
         .map((holder) => holder.declaredBytes),
     ).toEqual([CONTROL_GRANT_BYTES]);
     expect(afterDispose.holders.filter((holder) => holder.label === "control")).toHaveLength(1);
-    expect(afterDispose.holders.filter((holder) => holder.label === "request-arena")).toHaveLength(
-      1,
-    );
-    // Finalizing the arena and control state still leaves the unproven guest memory and quota debt.
-    collect(arena);
+    // Finalizing the control state still leaves the unproven guest memory and quota debt.
     if (ticket.control.kind === "bounded") collect(ticket.control.state);
     expect(runtime.snapshot().reservedBytes).toBe(guestMemoryBytes + CONTROL_GRANT_BYTES);
   });

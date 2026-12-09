@@ -8,7 +8,6 @@ import {
   type SharedGuestBacking,
   type BackingContinuation,
   type LaunchedTicket,
-  type Headroom,
   GroupPlan,
 } from "../memory/reservations.js";
 import type { ThreadModuleDeclaration } from "../memory/declarations.js";
@@ -56,8 +55,8 @@ interface OwnerOptions {
   readonly reservations: RuntimeReservations;
   readonly declaration: ThreadModuleDeclaration;
   readonly urls: ThreadLaunchOptions;
-  connect(headroom: Headroom | null): FilesystemConnection;
-  connectSibling?(headroom: Headroom | null): FilesystemConnection;
+  connect(): FilesystemConnection;
+  connectSibling?(): FilesystemConnection;
   detachSibling?(sibling: FilesystemConnection): void;
   filesystemFence(): Promise<void>;
   cleanup(): void;
@@ -134,7 +133,7 @@ export class RuntimeThreadOwner {
     let worker: Worker | undefined;
     let connection: FilesystemConnection | undefined;
     try {
-      connection = options.connect(ticket.arena);
+      connection = options.connect();
       worker = this.createNativeWorker(options.urls.serviceWorkerUrl);
       this.service = worker;
       this.serviceTicket = ticket.launched();
@@ -351,7 +350,7 @@ export class RuntimeThreadOwner {
       if (this.phase !== OwnerPhase.Open || this.winner())
         throw new Error("thread admission sealed during construction");
       if (this.options.connectSibling) {
-        siblingFs = this.options.connectSibling(ticket.arena);
+        siblingFs = this.options.connectSibling();
         this.service.postMessage(
           {
             kind: "thread-lane",

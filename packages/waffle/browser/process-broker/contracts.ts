@@ -5,7 +5,7 @@ import type {
 import type { MemoryGroupMemberRequest } from "../../group/protocol.js";
 import type { MemoryGroupHandle, MemoryGroupPolicyOptions } from "../../group/state.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
-import type { Headroom, RuntimeReservations } from "../../memory/reservations.js";
+import type { RuntimeReservations } from "../../memory/reservations.js";
 import type { CommandCapabilities } from "../../proc/command-runner.js";
 import type { ProcessIdentityAllocator } from "../../proc/identity.js";
 import type { ProcessAdmissionObserver } from "../../proc/admission.js";
@@ -146,15 +146,10 @@ export interface ProcessFilesystem {
   pidForLane?(laneId: number): number | undefined;
   connect(
     identity: FilesystemIdentity,
-    headroom?: Headroom | null,
     operations?: OperationBinding,
     park?: ParkKernelHold,
   ): FilesystemConnection;
-  connectSibling?(
-    identity: FilesystemIdentity,
-    headroom?: Headroom | null,
-    park?: ParkKernelHold,
-  ): FilesystemConnection;
+  connectSibling?(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection;
   detachSibling?(sibling: FilesystemIdentity): void;
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void | Promise<void>;
