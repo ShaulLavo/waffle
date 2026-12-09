@@ -1,3 +1,4 @@
+import { GpuOptionalBool, GpuWireType } from "../browser/gpu/wire-names.ts";
 import { list, record, text, uint, type Field, type WireTables } from "./gpu-stream-model.ts";
 
 /** Tooling encoder for independent layout checks. Not a guest import or browser replay. */
@@ -86,13 +87,17 @@ export function gpuFlags(tables: WireTables, type: string, value: bigint): numbe
   return number;
 }
 
+const eightByteTypes: readonly string[] = [
+  GpuWireType.uint64,
+  GpuWireType.float64,
+  GpuWireType.float64Supertype,
+  GpuWireType.usize,
+  GpuWireType.token,
+];
+
 function alignment(type: string): number {
-  if (type === "uint16") return 2;
-  if (
-    ["uint64", "float64", "float64_supertype", "usize", "token"].includes(type) ||
-    type.startsWith("bitflag.")
-  )
-    return 8;
+  if (type === GpuWireType.uint16) return 2;
+  if (eightByteTypes.includes(type) || type.startsWith("bitflag.")) return 8;
   return 4;
 }
 
@@ -145,7 +150,8 @@ function writeType(
   value: unknown,
   optional: boolean,
 ): void {
-  if (type.startsWith("object.") || type === "handle") return writeHandle(writer, value, optional);
+  if (type.startsWith("object.") || type === GpuWireType.handle)
+    return writeHandle(writer, value, optional);
   if (type.startsWith("chain.")) return writeChain(writer, tables, type.slice(6), value);
   if (type.startsWith("array<")) {
     const items = list(value);
@@ -164,19 +170,24 @@ function writeType(
 }
 
 function writeScalar(writer: Writer, tables: WireTables, type: string, value: unknown): void {
-  if (type === "bytes") return writer.span(value);
-  if (type === "bool") {
+  if (type === GpuWireType.bytes) return writer.span(value);
+  if (type === GpuWireType.bool) {
     if (value !== true && value !== false) throw new Error("Expected boolean");
-    writer.integer(value ? 1 : 0, 4);
+    writer.integer(value ? GpuOptionalBool.true : GpuOptionalBool.false, 4);
     return;
   }
-  if (type === "nullable_bool") {
-    if (value !== 0 && value !== 1 && value !== 2) throw new Error("Invalid WGPUOptionalBool");
+  if (type === GpuWireType.nullableBool) {
+    if (
+      value !== GpuOptionalBool.false &&
+      value !== GpuOptionalBool.true &&
+      value !== GpuOptionalBool.undefined
+    )
+      throw new Error("Invalid WGPUOptionalBool");
     writer.integer(value, 4);
     return;
   }
-  if (type.includes("string")) return writer.string(value, type === "nullable_string");
-  if (type === "token") {
+  if (type.includes("string")) return writer.string(value, type === GpuWireType.nullableString);
+  if (type === GpuWireType.token) {
     const token = uint(value);
     if (!token) throw new Error("Zero callback token");
     writer.integer(token, 4);
@@ -190,17 +201,21 @@ function writeScalar(writer: Writer, tables: WireTables, type: string, value: un
     writer.integer(number, 4);
     return;
   }
-  if (type.startsWith("bitflag.") || type === "uint64" || type === "usize")
+  if (type.startsWith("bitflag.") || type === GpuWireType.uint64 || type === GpuWireType.usize)
     return writer.integer(value, 8);
   if (
-    type === "float32" ||
-    type === "nullable_float32" ||
-    type === "float64" ||
-    type === "float64_supertype"
+    type === GpuWireType.float32 ||
+    type === GpuWireType.nullableFloat32 ||
+    type === GpuWireType.float64 ||
+    type === GpuWireType.float64Supertype
   )
-    return writer.float(value, type === "float64" || type === "float64_supertype" ? 8 : 4);
-  if (type === "uint32" || type === "int32") return writer.integer(value, 4, type === "int32");
-  if (type === "uint16") return writer.integer(value, 2);
+    return writer.float(
+      value,
+      type === GpuWireType.float64 || type === GpuWireType.float64Supertype ? 8 : 4,
+    );
+  if (type === GpuWireType.uint32 || type === GpuWireType.int32)
+    return writer.integer(value, 4, type === GpuWireType.int32);
+  if (type === GpuWireType.uint16) return writer.integer(value, 2);
   throw new Error(`No layout encoder for ${type}`);
 }
 

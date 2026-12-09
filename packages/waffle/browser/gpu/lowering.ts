@@ -11,6 +11,7 @@ import {
 } from "./codec.js";
 import { HandleTable, objectKind } from "./handles.js";
 import { GpuCallError, GpuProtocolError } from "./protocol.js";
+import { GpuStructName, GpuWireType } from "./wire-names.js";
 
 export type Dictionary = Record<string, unknown>;
 const dictionaries: Readonly<Record<string, Readonly<Record<string, string | null>>>> =
@@ -37,8 +38,13 @@ function browserFlags(type: string, value: bigint): number {
   return number;
 }
 function omitSentinel(struct: string, name: string, value: WireValue): boolean {
-  if (struct === "limits" && (value === 0xffffffff || value === 0xffffffffffffffffn)) return true;
-  if (struct === "pass_timestamp_writes" && name.endsWith("_index") && value === 0xffffffff)
+  if (struct === GpuStructName.limits && (value === 0xffffffff || value === 0xffffffffffffffffn))
+    return true;
+  if (
+    struct === GpuStructName.passTimestampWrites &&
+    name.endsWith("_index") &&
+    value === 0xffffffff
+  )
     return true;
   const rule = sentinels[`${struct}.${name}`];
   if (rule === "uint32_max-to-omit" && value === 0xffffffff) return true;
@@ -172,9 +178,9 @@ export class DescriptorLowering {
     if (arm !== "buffer") return { binding: input.binding, resource: native };
     const resource: Dictionary = Object.create(null);
     resource.buffer = native;
-    resource.offset = this.value("uint64", input.offset ?? null);
+    resource.offset = this.value(GpuWireType.uint64, input.offset ?? null);
     if (input.size !== 0xffffffffffffffffn)
-      resource.size = this.value("uint64", input.size ?? null);
+      resource.size = this.value(GpuWireType.uint64, input.size ?? null);
     return { binding: input.binding, resource };
   }
   #constants(value: WireValue): Dictionary {

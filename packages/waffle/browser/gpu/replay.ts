@@ -13,7 +13,14 @@ import {
 import { BufferMaps } from "./buffers.js";
 import { NativeMetadata, ShaderSources, cValue, errorMessage } from "./metadata.js";
 import { CompletionOwner } from "./completions.js";
-import { HandleTable, numericObjectKind, objectKind, type ObjectKind } from "./handles.js";
+import {
+  HandleTable,
+  SlotKind,
+  numericObjectKind,
+  objectKind,
+  type ObjectKind,
+} from "./handles.js";
+import { GpuCallContext, GpuLabelTarget, GpuLoweringKind, GpuWireType } from "./wire-names.js";
 import {
   DescriptorLowering,
   destroyNative,
@@ -204,7 +211,8 @@ export class GpuReplay {
       return { kind: "progress", bytes: header.length, presented: false };
     }
     const call = decodeCall(record);
-    if (call.layout.context !== "top") throw new GpuProtocolError("Nested command outside encode");
+    if (call.layout.context !== GpuCallContext.top)
+      throw new GpuProtocolError("Nested command outside encode");
     const waiting = this.#execute(call);
     if (!this.#live) return { kind: "terminal" };
     if (waiting) return { kind: "await" };
@@ -212,7 +220,7 @@ export class GpuReplay {
     return {
       kind: "progress",
       bytes: header.length,
-      presented: call.layout.lowering.kind === "surface-present",
+      presented: call.layout.lowering.kind === GpuLoweringKind.surfacePresent,
     };
   }
   #advance(cursor: Cursor, bytes: number): void {
@@ -301,9 +309,9 @@ export class GpuReplay {
     // Native async admission is done by start(), before invoking a browser promise producer.
     if (
       layout.token &&
-      layout.lowering.kind !== "request-adapter" &&
-      layout.lowering.kind !== "request-device" &&
-      layout.lowering.kind !== "async" &&
+      layout.lowering.kind !== GpuLoweringKind.requestAdapter &&
+      layout.lowering.kind !== GpuLoweringKind.requestDevice &&
+      layout.lowering.kind !== GpuLoweringKind.async &&
       layout.name !== "device.pop_error_scope"
     )
       this.completions.admit(wireNumber(fields.token));
@@ -331,10 +339,10 @@ export class GpuReplay {
     }
     if (result && call.layout.result.kind === "handle")
       this.handles.bind(result, objectKind(call.layout.result.object), {
-        kind: "exception",
+        kind: SlotKind.exception,
         message,
       });
-    if (call.layout.lowering.kind === "async") {
+    if (call.layout.lowering.kind === GpuLoweringKind.async) {
       const token = wireNumber(call.fields.token);
       this.completions.admit(token);
       const name = call.layout.token;
@@ -363,17 +371,18 @@ export class GpuReplay {
   #lowerCall(call: DecodedCall, receiver: object, result: Handle | undefined): boolean {
     const { fields, layout } = call;
     switch (layout.lowering.kind) {
-      case "query":
+      case GpuLoweringKind.query:
         this.#metadata.query(layout, receiver, fields, this.completions);
         return false;
-      case "async":
+      case GpuLoweringKind.async:
         this.#async(call, receiver);
         return false;
-      case "label":
-        if (layout.lowering.target === "surface-reference") surfaceLabel(receiver, fields.label);
+      case GpuLoweringKind.label:
+        if (layout.lowering.target === GpuLabelTarget.surfaceReference)
+          surfaceLabel(receiver, fields.label);
         else nativeLabel(receiver, fields.label);
         return false;
-      case "request-adapter":
+      case GpuLoweringKind.requestAdapter:
         this.#request(
           call,
           receiver,
@@ -382,7 +391,7 @@ export class GpuReplay {
           this.#lower.adapterOptions(fields.options),
         );
         return false;
-      case "request-device":
+      case GpuLoweringKind.requestDevice:
         this.#request(
           call,
           receiver,
@@ -391,7 +400,7 @@ export class GpuReplay {
           this.#lower.deviceDescriptor(fields.descriptor),
         );
         return false;
-      case "surface-create": {
+      case GpuLoweringKind.surfaceCreate: {
         const source = this.#lower.surfaceSource(fields.descriptor);
         if (!result) throw new GpuProtocolError("Missing surface result handle");
         const surface = this.#surfaces().create(source.id, source.label, result);
@@ -399,34 +408,34 @@ export class GpuReplay {
         this.#bind(call, result, surface);
         return false;
       }
-      case "surface-configure":
+      case GpuLoweringKind.surfaceConfigure:
         this.#surfaces().configure(receiver, this.#lower.frameConfiguration(fields.config));
         return false;
-      case "surface-acquire":
-      case "surface-present":
+      case GpuLoweringKind.surfaceAcquire:
+      case GpuLoweringKind.surfacePresent:
         this.#waiting = { call, receiver, result };
         return !this.#surfaceResult(this.#waiting);
-      case "property":
+      case GpuLoweringKind.property:
         this.#bind(call, result, Reflect.get(receiver, layout.lowering.member));
         return false;
-      case "shader-module":
+      case GpuLoweringKind.shaderModule:
         this.#bind(
           call,
           result,
           this.#sources.create(receiver, this.#lower.wgsl(fields.descriptor)),
         );
         return false;
-      case "render-pipeline":
+      case GpuLoweringKind.renderPipeline:
         this.#bind(
           call,
           result,
           nativeCall(receiver, "createRenderPipeline", [this.#lower.pipeline(fields.descriptor)]),
         );
         return false;
-      case "error-scope":
+      case GpuLoweringKind.errorScope:
         this.#errorScope(call, receiver);
         return false;
-      case "descriptor-method": {
+      case GpuLoweringKind.descriptorMethod: {
         const native = nativeCall(receiver, layout.lowering.member, [
           this.#lower.dictionary(layout.lowering.descriptor, fields.descriptor),
         ]);
@@ -435,17 +444,17 @@ export class GpuReplay {
           this.#buffers.register(nativeObject(native), receiver, wireObject(fields.descriptor));
         return false;
       }
-      case "set-immediates":
+      case GpuLoweringKind.setImmediates:
         nativeCall(receiver, layout.lowering.member, [fields.offset, wireBytes(fields.data)]);
         return false;
-      case "write-buffer":
+      case GpuLoweringKind.writeBuffer:
         nativeCall(receiver, layout.lowering.member, [
           this.#lower.value("object.buffer", fields.buffer ?? null),
-          this.#lower.value("uint64", fields.buffer_offset ?? null),
+          this.#lower.value(GpuWireType.uint64, fields.buffer_offset ?? null),
           wireBytes(fields.data),
         ]);
         return false;
-      case "write-texture":
+      case GpuLoweringKind.writeTexture:
         nativeCall(receiver, layout.lowering.member, [
           this.#lower.dictionary("texel_copy_texture_info", fields.destination),
           wireBytes(fields.data),
@@ -453,7 +462,7 @@ export class GpuReplay {
           this.#lower.dictionary("extent_3D", fields.write_size),
         ]);
         return false;
-      case "method":
+      case GpuLoweringKind.method:
         this.#method(call, receiver, result);
         return false;
       default: {
@@ -465,7 +474,7 @@ export class GpuReplay {
   #bind(call: DecodedCall, result: Handle | undefined, value: unknown): void {
     if (!result || call.layout.result.kind !== "handle") return;
     const kind = objectKind(call.layout.result.object);
-    this.handles.bind(result, kind, { kind: "native", value: nativeObject(value) });
+    this.handles.bind(result, kind, { kind: SlotKind.native, value: nativeObject(value) });
   }
   #method(call: DecodedCall, receiver: object, result: Handle | undefined): void {
     const fields = call.fields;
@@ -527,10 +536,10 @@ export class GpuReplay {
       case "command_encoder.copy_buffer_to_buffer":
         nativeCall(receiver, "copyBufferToBuffer", [
           this.#lower.value("object.buffer", fields.source ?? null),
-          this.#lower.value("uint64", fields.source_offset ?? null),
+          this.#lower.value(GpuWireType.uint64, fields.source_offset ?? null),
           this.#lower.value("object.buffer", fields.destination ?? null),
-          this.#lower.value("uint64", fields.destination_offset ?? null),
-          this.#lower.value("uint64", fields.size ?? null),
+          this.#lower.value(GpuWireType.uint64, fields.destination_offset ?? null),
+          this.#lower.value(GpuWireType.uint64, fields.size ?? null),
         ]);
         return;
       case "command_encoder.copy_buffer_to_texture":
@@ -541,10 +550,10 @@ export class GpuReplay {
       case "command_encoder.clear_buffer":
         nativeCall(receiver, "clearBuffer", [
           this.#lower.value("object.buffer", fields.buffer ?? null),
-          this.#lower.value("uint64", fields.offset ?? null),
+          this.#lower.value(GpuWireType.uint64, fields.offset ?? null),
           fields.size === 0xffffffffffffffffn
             ? undefined
-            : this.#lower.value("uint64", fields.size ?? null),
+            : this.#lower.value(GpuWireType.uint64, fields.size ?? null),
         ]);
         return;
       case "render_pass_encoder.set_stencil_reference":
@@ -572,7 +581,7 @@ export class GpuReplay {
           fields.first_query,
           fields.query_count,
           this.#lower.value("object.buffer", fields.destination ?? null),
-          this.#lower.value("uint64", fields.destination_offset ?? null),
+          this.#lower.value(GpuWireType.uint64, fields.destination_offset ?? null),
         ]);
         return;
       case "render_pass_encoder.begin_occlusion_query":
@@ -590,7 +599,7 @@ export class GpuReplay {
           call.layout.name.endsWith(".draw_indirect") ? "drawIndirect" : "drawIndexedIndirect",
           [
             this.#lower.value("object.buffer", fields.indirect_buffer ?? null),
-            this.#lower.value("uint64", fields.indirect_offset ?? null),
+            this.#lower.value(GpuWireType.uint64, fields.indirect_offset ?? null),
           ],
         );
         return;
@@ -609,7 +618,7 @@ export class GpuReplay {
       case "compute_pass_encoder.dispatch_workgroups_indirect":
         nativeCall(receiver, "dispatchWorkgroupsIndirect", [
           this.#lower.value("object.buffer", fields.indirect_buffer ?? null),
-          this.#lower.value("uint64", fields.indirect_offset ?? null),
+          this.#lower.value(GpuWireType.uint64, fields.indirect_offset ?? null),
         ]);
         return;
       case "command_encoder.push_debug_group":
@@ -717,7 +726,8 @@ export class GpuReplay {
   }
   #textureCopy(call: DecodedCall, receiver: object): void {
     const { fields, layout } = call;
-    if (layout.lowering.kind !== "method") throw new GpuProtocolError("Invalid copy lowering");
+    if (layout.lowering.kind !== GpuLoweringKind.method)
+      throw new GpuProtocolError("Invalid copy lowering");
     const source =
       layout.name === "command_encoder.copy_buffer_to_texture"
         ? "texel_copy_buffer_info"
@@ -736,11 +746,11 @@ export class GpuReplay {
     const fields = call.fields;
     const buffer =
       fields.buffer === null ? null : this.#lower.value("object.buffer", fields.buffer ?? null);
-    const offset = this.#lower.value("uint64", fields.offset ?? null);
+    const offset = this.#lower.value(GpuWireType.uint64, fields.offset ?? null);
     const size =
       fields.size === 0xffffffffffffffffn
         ? undefined
-        : this.#lower.value("uint64", fields.size ?? null);
+        : this.#lower.value(GpuWireType.uint64, fields.size ?? null);
     if (call.layout.name.endsWith(".set_vertex_buffer")) {
       nativeCall(receiver, "setVertexBuffer", [fields.slot, buffer, offset, size]);
       return;
@@ -797,7 +807,7 @@ export class GpuReplay {
       return;
     }
     const object = nativeObject(value);
-    if (!this.handles.bind(result, kind, { kind: "native", value: object })) {
+    if (!this.handles.bind(result, kind, { kind: SlotKind.native, value: object })) {
       if (kind === "device") destroyNative(object);
       this.#requestFailure(
         owner,
@@ -825,7 +835,7 @@ export class GpuReplay {
     unavailable = false,
   ): void {
     const message = errorMessage(error);
-    this.handles.bind(result, kind, { kind: "exception", message });
+    this.handles.bind(result, kind, { kind: SlotKind.exception, message });
     owner.publish(kind, token, -28, {
       status: cValue(
         `enum.request_${kind}_status`,
@@ -891,7 +901,7 @@ export class GpuReplay {
   #surfaceResult(waiting: WaitingSurface): boolean {
     const { call, receiver, result } = waiting;
     const token = wireNumber(call.fields.token);
-    if (call.layout.lowering.kind === "surface-acquire") {
+    if (call.layout.lowering.kind === GpuLoweringKind.surfaceAcquire) {
       const acquired = this.#surfaces().acquire(receiver);
       if (acquired.kind === "await") return false;
       this.#bindSurfaceTexture(call, result, acquired.texture);
@@ -915,7 +925,7 @@ export class GpuReplay {
     }
     if (result)
       this.handles.bind(result, "texture", {
-        kind: "exception",
+        kind: SlotKind.exception,
         message: "Surface acquire failed",
       });
   }
@@ -935,7 +945,7 @@ export class GpuReplay {
     return {
       kind: "progress",
       bytes: length,
-      presented: waiting.call.layout.lowering.kind === "surface-present",
+      presented: waiting.call.layout.lowering.kind === GpuLoweringKind.surfacePresent,
     };
   }
   #disposeObject(kind: ObjectKind, value: object): void {
@@ -969,8 +979,8 @@ export class GpuReplay {
 }
 
 function failedRequestKind(layout: DecodedCall["layout"]) {
-  if (layout.lowering.kind === "request-adapter") return "adapter";
-  if (layout.lowering.kind === "request-device") return "device";
+  if (layout.lowering.kind === GpuLoweringKind.requestAdapter) return "adapter";
+  if (layout.lowering.kind === GpuLoweringKind.requestDevice) return "device";
   return undefined;
 }
 

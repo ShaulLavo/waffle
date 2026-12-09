@@ -1,4 +1,14 @@
 /** Schema-only tooling model. These are wire fields, never native C memory layouts. */
+import type {
+  GpuAsyncMember,
+  GpuCallContext,
+  GpuErrorScopeMember,
+  GpuLabelTarget,
+  GpuLoweringKind,
+  GpuQueryAdapter,
+  GpuResultSource,
+} from "../browser/gpu/wire-names.ts";
+
 export interface Field {
   name: string;
   type: string;
@@ -11,45 +21,44 @@ interface StructLayout {
 
 export type Result =
   | { kind: "void" }
-  | { kind: "handle"; object: string; source: "return" | "callback" | "output" }
+  | { kind: "handle"; object: string; source: GpuResultSource }
   | { kind: "scalar"; type: string };
 
+type LoweringKind = typeof GpuLoweringKind;
+
 export type Lowering =
-  | { kind: "label"; target: "native" | "surface-reference" }
-  | { kind: "method"; member: string }
-  | {
-      kind: "query";
-      adapter:
-        | "info"
-        | "features"
-        | "limits"
-        | "has-feature"
-        | "wgsl-features"
-        | "has-wgsl-feature";
-    }
   | { kind: "async"; member: "mapAsync" | "getCompilationInfo" | "onSubmittedWorkDone" }
   | { kind: "descriptor-method"; member: string; descriptor: string }
+  | { kind: LoweringKind["label"]; target: GpuLabelTarget }
+  | { kind: LoweringKind["method"]; member: string }
+  | { kind: LoweringKind["query"]; adapter: GpuQueryAdapter }
+  | { kind: LoweringKind["async"]; member: GpuAsyncMember }
   | {
-      kind: "write-buffer" | "write-texture" | "set-immediates";
+      kind: LoweringKind["descriptorMethod"];
+      member: string;
+      descriptor: string;
+    }
+  | {
+      kind: LoweringKind["writeBuffer" | "writeTexture" | "setImmediates"];
       member: string;
       span: { pointer: "data"; size: "size" | "data_size" };
     }
-  | { kind: "property"; member: "queue" }
-  | { kind: "request-adapter"; descriptor: "adapter-options" }
-  | { kind: "request-device"; descriptor: "device-descriptor" }
-  | { kind: "surface-create"; descriptor: "waffle-surface" }
-  | { kind: "surface-configure"; descriptor: "stable-frame" }
-  | { kind: "surface-acquire"; output: "surface_texture" }
-  | { kind: "surface-present"; result: "enum.status" }
-  | { kind: "shader-module"; descriptor: "wgsl-chain" }
-  | { kind: "render-pipeline"; descriptor: "auto-layout" }
-  | { kind: "error-scope"; member: "pushErrorScope" | "popErrorScope" };
+  | { kind: LoweringKind["property"]; member: "queue" }
+  | { kind: LoweringKind["requestAdapter"]; descriptor: "adapter-options" }
+  | { kind: LoweringKind["requestDevice"]; descriptor: "device-descriptor" }
+  | { kind: LoweringKind["surfaceCreate"]; descriptor: "waffle-surface" }
+  | { kind: LoweringKind["surfaceConfigure"]; descriptor: "stable-frame" }
+  | { kind: LoweringKind["surfaceAcquire"]; output: "surface_texture" }
+  | { kind: LoweringKind["surfacePresent"]; result: "enum.status" }
+  | { kind: LoweringKind["shaderModule"]; descriptor: "wgsl-chain" }
+  | { kind: LoweringKind["renderPipeline"]; descriptor: "auto-layout" }
+  | { kind: LoweringKind["errorScope"]; member: GpuErrorScopeMember };
 
 export interface CallLayout {
   opcode: number;
   name: string;
   receiver: string;
-  context: "top" | "encoder" | "pass" | "bundle";
+  context: GpuCallContext;
   result: Result;
   cReturn: string;
   callback: null | {

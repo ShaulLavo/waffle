@@ -1,5 +1,6 @@
 import { gpuStream } from "./generated/tables.js";
 import type { CallLayout, Field, WireTables } from "../../tooling/gpu-stream-model.js";
+import { GpuOptionalBool, GpuWireType } from "./wire-names.js";
 import {
   checkedSpan,
   GPU_LIMITS,
@@ -104,10 +105,10 @@ export class WireReader {
     return value;
   }
   scalar(type: string): WireValue {
-    if (type.includes("string")) return this.#string(type === "nullable_string");
-    if (type === "bytes") return this.take(this.u32());
-    if (type === "token") return this.#token();
-    if (type === "bool" || type === "nullable_bool") return this.#boolean(type);
+    if (type.includes("string")) return this.#string(type === GpuWireType.nullableString);
+    if (type === GpuWireType.bytes) return this.take(this.u32());
+    if (type === GpuWireType.token) return this.#token();
+    if (type === GpuWireType.bool || type === GpuWireType.nullableBool) return this.#boolean(type);
     if (type.startsWith("enum.")) return this.#enum(type);
     return this.#numeric(type);
   }
@@ -124,7 +125,7 @@ export class WireReader {
     return this.type(field.type, field.optional);
   }
   type(type: string, optional = false): WireValue {
-    if (type.startsWith("object.") || type === "handle") return this.#handle(optional);
+    if (type.startsWith("object.") || type === GpuWireType.handle) return this.#handle(optional);
     if (type.startsWith("array<")) return this.#array(type.slice(6, -1));
     if (type.startsWith("chain.")) return this.#chain(type.slice(6));
     if (!type.startsWith("struct.")) return this.scalar(type);
@@ -185,8 +186,9 @@ export class WireReader {
   }
   #boolean(type: string): WireValue {
     const value = this.u32();
-    if (value > (type === "bool" ? 1 : 2)) throw new GpuProtocolError("Invalid boolean");
-    return type === "bool" ? value === 1 : value;
+    const max = type === GpuWireType.bool ? GpuOptionalBool.true : GpuOptionalBool.undefined;
+    if (value > max) throw new GpuProtocolError("Invalid boolean");
+    return type === GpuWireType.bool ? value === GpuOptionalBool.true : value;
   }
   #enum(type: string): number {
     const value = this.u32();
@@ -199,24 +201,30 @@ export class WireReader {
     checkedSpan(this.bytes.byteLength, this.#offset, size);
     const at = this.#offset;
     this.#offset += size;
-    if (type.startsWith("bitflag.") || type === "uint64" || type === "usize")
+    if (type.startsWith("bitflag.") || type === GpuWireType.uint64 || type === GpuWireType.usize)
       return this.#view.getBigUint64(at, true);
-    if (type === "float64" || type === "float64_supertype") return this.#view.getFloat64(at, true);
-    if (type === "float32" || type === "nullable_float32") return this.#view.getFloat32(at, true);
-    if (type === "int32") return this.#view.getInt32(at, true);
-    if (type === "uint16") return this.#view.getUint16(at, true);
-    if (type === "uint32") return this.#view.getUint32(at, true);
+    if (type === GpuWireType.float64 || type === GpuWireType.float64Supertype)
+      return this.#view.getFloat64(at, true);
+    if (type === GpuWireType.float32 || type === GpuWireType.nullableFloat32)
+      return this.#view.getFloat32(at, true);
+    if (type === GpuWireType.int32) return this.#view.getInt32(at, true);
+    if (type === GpuWireType.uint16) return this.#view.getUint16(at, true);
+    if (type === GpuWireType.uint32) return this.#view.getUint32(at, true);
     throw new GpuProtocolError(`Unsupported scalar ${type}`);
   }
 }
 
+const eightByteTypes: readonly string[] = [
+  GpuWireType.uint64,
+  GpuWireType.usize,
+  GpuWireType.float64,
+  GpuWireType.float64Supertype,
+  GpuWireType.token,
+];
+
 function wireAlignment(type: string): number {
-  if (type === "uint16") return 2;
-  if (
-    ["uint64", "usize", "float64", "float64_supertype", "token"].includes(type) ||
-    type.startsWith("bitflag.")
-  )
-    return 8;
+  if (type === GpuWireType.uint16) return 2;
+  if (eightByteTypes.includes(type) || type.startsWith("bitflag.")) return 8;
   return 4;
 }
 
@@ -266,9 +274,9 @@ function prepareCompletionField(
   value: WireValue | undefined,
   capacity: number,
 ): CompletionField {
-  if (field.type.startsWith("object.") || field.type === "handle")
+  if (field.type.startsWith("object.") || field.type === GpuWireType.handle)
     return field.optional && value === null ? { id: 0, generation: 0 } : wireHandle(value);
-  if (field.type !== "out_string") return wireNumber(value);
+  if (field.type !== GpuWireType.outString) return wireNumber(value);
   if (typeof value !== "string") throw new GpuProtocolError("Expected completion string");
   if (value.length > capacity - 4) throw new GpuResourceError("GPU message exceeds capacity");
   const bytes = new TextEncoder().encode(value);
@@ -358,12 +366,12 @@ class OutputWriter {
       return;
     }
     if (type.includes("string")) return this.#string(value);
-    if (type === "bool") {
+    if (type === GpuWireType.bool) {
       if (typeof value !== "boolean") throw new GpuCallError("Invalid C boolean output");
-      this.#u32(value ? 1 : 0);
+      this.#u32(value ? GpuOptionalBool.true : GpuOptionalBool.false);
       return;
     }
-    if (type === "uint64" || type === "usize") {
+    if (type === GpuWireType.uint64 || type === GpuWireType.usize) {
       if (typeof value !== "bigint" || value < 0n || value > 0xffffffffffffffffn)
         throw new GpuCallError("Invalid C u64 output");
       const at = this.#advance(8);
