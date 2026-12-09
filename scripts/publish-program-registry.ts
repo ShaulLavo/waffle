@@ -18,6 +18,7 @@ import { releaseSums, runtimeReleaseUrl, type ReleaseManifest } from "./program-
 import {
   catalogByteLimit,
   immutableCacheControl,
+  mediaType,
   mediaTypeFor,
   programReleaseOrigin,
   registry,
@@ -200,6 +201,10 @@ export async function uploadOnce(
   return uploadOutcome.identical;
 }
 
+/** Reads an object back as a consumer does. R2 compresses text and JSON on the wire when the
+ * client accepts gzip, and fetch decodes it, so `sha256` covers the bytes consumers see. R2 never
+ * compresses archives on the wire, so an archive's Content-Encoding can only be stored metadata,
+ * which the registry contract forbids: archives are served as their own bytes. */
 async function readBack(origin: RegistryOrigin, object: RegistryObject): Promise<void> {
   const { response, bytes } = await origin.get(object.key);
   assert.equal(response.status, httpStatus.ok, `${object.key}: readback HTTP ${response.status}`);
@@ -210,6 +215,7 @@ async function readBack(origin: RegistryOrigin, object: RegistryObject): Promise
     immutableCacheControl,
     `${object.key}: cache`,
   );
+  if (object.contentType !== mediaType.archive) return;
   assert.equal(response.headers.get("content-encoding"), null, `${object.key}: content-encoding`);
 }
 

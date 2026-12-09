@@ -1,7 +1,10 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
-/** Explicit trusted construction boundaries. Runtime paths must provide their allocation hooks. */
+/**
+ * Files allowed to construct shared memory natively, each with why. Only a genuine fixed or
+ * standalone native fallback belongs here: runtime paths allocate through the ledger.
+ */
 const boundaries: Readonly<Record<string, string>> = {
   "memory/reservations.ts": "Page-wide charge-before-construction authority.",
   "memory/allocator.ts":
@@ -17,15 +20,37 @@ const boundaries: Readonly<Record<string, string>> = {
   "group/state.ts":
     "Runtime groups use GroupMemorySource; standalone low-level tests retain the growable-memory constructor.",
   "vfs/transport/supervisor.ts":
-    "Fixed 68 KiB non-growable VFS SAB transport lane allocator bounded by maxLanes.",
+    "LaneSupervisor.admitLane's fixed 68 KiB lane, bounded by maxLanes; only transport tests call it.",
   "vfs/runtime-bridge.ts":
-    "Fixed non-growable 68 KiB per-process VFS lane, 64 KiB per-context slot table, shared 16 KiB ownerStates table, and 4 B revocation/section cells.",
+    "Standalone native fallback for identities minted without backings; the page runtime passes its ledger.",
 };
 const roots = ["memory", "core", "vfs", "proc", "browser", "group", "link", "interrupt"];
 const nativeConstruction =
   /\bnew\s+(?:SharedArrayBuffer|SharedArrayBufferConstructor|NativeSharedArrayBuffer|WebAssembly\.Memory)\s*\(|\bcreateGrowableSharedArrayBuffer\s*\(|\bReflect\.construct\s*\(\s*SharedArrayBuffer/;
+/** The guard's failure, naming what to do instead. Shared with the quality probes. */
+export function unaccountedSharedMessage(files: readonly string[]): string {
+  return [
+    `Shared memory constructed outside the page ledger in ${files.join(", ")}.`,
+    "Every SharedArrayBuffer and shared WebAssembly.Memory the runtime creates is charged to the",
+    "ledger in memory/reservations.ts. Allocate it through one of these instead:",
+    "- allocateSharedControl(bytes) from memory/allocator.ts, for a fixed buffer in a realm that",
+    "  installed an allocator: the page runtime, a guest Worker or the thread service.",
+    "- RuntimeReservations.buffer(label, shape) on the page, attached to the Workers that map it,",
+    "  for backing that crosses Workers or grows. release(label, buffer) returns it once nothing",
+    "  can reach it.",
+    "Do not pack new state into an existing buffer's layout to avoid allocating.",
+    "Add the file to the approved list in tooling/shared-reservations.ts only for a genuine fixed",
+    "or standalone native fallback, with a one-line reason.",
+  ].join("\n");
+}
 export function unaccountedSharedConstruction(path: string, source: string): boolean {
   return !boundaries[path] && nativeConstruction.test(source);
+}
+/** Approved files that no longer construct shared memory natively, so their entry can go. */
+export function staleSharedApprovals(root: string): string[] {
+  return Object.keys(boundaries).filter(
+    (path) => !nativeConstruction.test(readFileSync(join(root, path), "utf8")),
+  );
 }
 export function sharedReservationFindings(root: string): string[] {
   const findings: string[] = [];
@@ -46,8 +71,5 @@ export function sharedReservationFindings(root: string): string[] {
 }
 if (import.meta.main) {
   const findings = sharedReservationFindings(join(import.meta.dir, ".."));
-  if (findings.length)
-    throw new Error(
-      `Shared backing construction needs an allocation authority: ${findings.join(", ")}`,
-    );
+  if (findings.length) throw new Error(unaccountedSharedMessage(findings));
 }

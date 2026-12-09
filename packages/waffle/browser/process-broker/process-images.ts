@@ -13,7 +13,6 @@ import type { GraphicsGrant } from "../display/protocol.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import {
   bytes,
-  type Headroom,
   type Ticket,
   type ProcessGuestPlan,
   type ProcessPlan,
@@ -591,13 +590,12 @@ export class ProcessImages {
   }
   private connectWorkerFilesystem(
     filesystem: FilesystemIdentity,
-    arena: Headroom | null,
     binding: GuestOperationBinding | undefined,
     park: ParkKernelHold | undefined,
   ): FilesystemConnection {
-    if (!binding) return this.options.filesystem.connect(filesystem, arena, undefined, park);
+    if (!binding) return this.options.filesystem.connect(filesystem, undefined, park);
     const { buffer, slot, captureId } = binding;
-    return this.options.filesystem.connect(filesystem, arena, { buffer, slot, captureId }, park);
+    return this.options.filesystem.connect(filesystem, { buffer, slot, captureId }, park);
   }
   /** Includes pending/failed physical cleanup. Each result is a fresh, authority-free snapshot. */
   workerMemory(): readonly WorkerMemoryObservation[] {
@@ -798,9 +796,9 @@ export class ProcessImages {
         declaration,
         urls,
         reservations: this.options.reservations,
-        connect: (headroom) => this.options.filesystem.connect(filesystem, headroom),
+        connect: () => this.options.filesystem.connect(filesystem),
         connectSibling: this.options.filesystem.connectSibling
-          ? (headroom) => this.options.filesystem.connectSibling!(filesystem, headroom)
+          ? () => this.options.filesystem.connectSibling!(filesystem)
           : undefined,
         detachSibling: this.options.filesystem.detachSibling
           ? (sibling) => this.options.filesystem.detachSibling!(sibling)
@@ -927,7 +925,6 @@ export class ProcessImages {
       if (readOutcome(context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker construction");
       const attachments = this.mainImageAttachments(child, options, {
-        arena: ticket.arena,
         operations,
         preAttachedVfs,
       });
@@ -1016,7 +1013,6 @@ export class ProcessImages {
     child: RuntimeChild,
     options: WorkerLaunchOptions,
     launch: {
-      readonly arena: Headroom | null;
       readonly operations: GuestOperationBinding | undefined;
       readonly preAttachedVfs: boolean;
     },
@@ -1038,7 +1034,6 @@ export class ProcessImages {
             connect: () => {
               const connection = this.connectWorkerFilesystem(
                 filesystem,
-                launch.arena,
                 launch.operations,
                 launch.preAttachedVfs ? undefined : park.vfsHold(),
               );

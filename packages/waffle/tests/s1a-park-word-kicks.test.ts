@@ -578,7 +578,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     });
 
     const identity = fs.createIdentity();
-    const conn = fs.connect(identity, null, undefined, hold.vfsHold());
+    const conn = fs.connect(identity, undefined, hold.vfsHold());
     cleanups.push(() => conn.port.close());
 
     await waitUntil(() => hold.isReleased, "park hold released after attach refusal");
@@ -1503,7 +1503,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
 
     const hold = new ThreadParkHold(reservations, 77, false);
     const identity = fs.createIdentity();
-    const conn = fs.connect(identity, null, undefined, hold.vfsHold());
+    const conn = fs.connect(identity, undefined, hold.vfsHold());
     cleanups.push(() => conn.port.close());
 
     // Simulate permanent VFS kernel exit-proof failure (rejected proof promise from stopOwnedWorker).
@@ -1667,7 +1667,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     await fs.ready();
     const identity = fs.createIdentity();
     const hold = new ThreadParkHold(reservations, identity.pid, false);
-    const conn = fs.connect(identity, null, undefined, hold.vfsHold());
+    const conn = fs.connect(identity, undefined, hold.vfsHold());
     cleanups.push(() => conn.port.close());
     await Bun.sleep(20);
     expect(ledger.snapshot().reservedBytes).toBe(PARK_LANE_BYTES);
@@ -1700,7 +1700,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     host.attachGuestLane = () => Promise.reject(new Error("refused replacement attach"));
 
     const hold2 = new ThreadParkHold(reservations, identity.pid, false);
-    const conn2 = fs.connect(identity, null, undefined, hold2.vfsHold());
+    const conn2 = fs.connect(identity, undefined, hold2.vfsHold());
     cleanups.push(() => conn2.port.close());
     await Bun.sleep(20);
     host.attachGuestLane = origAttach;
@@ -1733,10 +1733,10 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
       });
 
     const hold2 = new ThreadParkHold(reservations, identity.pid, false);
-    const conn2 = fs.connect(identity, null, undefined, hold2.vfsHold());
+    const conn2 = fs.connect(identity, undefined, hold2.vfsHold());
     cleanups.push(() => conn2.port.close());
     const hold3 = new ThreadParkHold(reservations, identity.pid, false);
-    const conn3 = fs.connect(identity, null, undefined, hold3.vfsHold());
+    const conn3 = fs.connect(identity, undefined, hold3.vfsHold());
     cleanups.push(() => conn3.port.close());
     host.attachGuestLane = origAttach;
 
@@ -1769,7 +1769,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
 
     const identity = fs.createIdentity();
     const hold = new ThreadParkHold(reservations, identity.pid, false);
-    const conn = fs.connect(identity, null, undefined, hold.vfsHold());
+    const conn = fs.connect(identity, undefined, hold.vfsHold());
     cleanups.push(() => conn.port.close());
     await Bun.sleep(25);
     realWorker.postMessage = origPost;

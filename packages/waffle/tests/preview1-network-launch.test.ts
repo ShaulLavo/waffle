@@ -132,7 +132,7 @@ for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "bu
       // The owner stays out of the swapped Worker constructor's counts.
       processOwnerWorker: inProcessOwner().source,
       filesystem: spawnableFilesystem({
-        connect(identity, _headroom, _operations, park) {
+        connect(identity, _operations, park) {
           const lane = connectTestVfsIdentity(identity, "tmpfs", undefined, park?.sab);
           lanes.push(lane);
           return lane.client;
