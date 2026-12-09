@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./kernel-less-filesystem.js";
 import { isProcessExecutionTerminated } from "../../proc/observation.ts";
 import { bootstrap, RuntimeWorkerSignal, type RuntimeWorkerRequest } from "../../browser/worker.ts";
 import { FilesystemSection } from "../../core/filesystem-section.ts";
@@ -47,6 +48,7 @@ self.onmessage = ({ data }: MessageEvent<RuntimeWorkerRequest & { gate: SharedAr
     data,
     {
       setup({ fs }) {
+        detachKernelDescriptors(fs);
         fs.preopen = () => 1;
         fs.retain = (handle) => handle;
         fs.release = () => {};

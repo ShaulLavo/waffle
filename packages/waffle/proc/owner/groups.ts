@@ -11,7 +11,7 @@ import {
   type DirectoryMembership,
 } from "../directory.js";
 import { readOutcome } from "../outcome.js";
-import type { TtyCaller } from "../tty/controller.js";
+import type { TtyCaller } from "../tty/caller.js";
 import {
   checkedKillSignal,
   checkedSpawnAttributes,

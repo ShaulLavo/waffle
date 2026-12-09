@@ -293,8 +293,8 @@ test("I1: lastFdClosed fires immediately while pagePinWords holds pin; onLastRef
   await withSharedFs(async (sharedFs) => {
     const closedEvents: LastRefDrop[] = [];
     const dropEvents: LastRefDrop[] = [];
-    const unsubClosed = sharedFs.onLastFdClosed((drop) => closedEvents.push(drop));
-    const unsubDrop = sharedFs.onLastRefDrop((drop) => dropEvents.push(drop));
+    const unsubClosed = sharedFs.host.onLastFdClosed((drop) => closedEvents.push(drop));
+    const unsubDrop = sharedFs.host.onLastRefDrop((drop) => dropEvents.push(drop));
 
     const identity = sharedFs.createIdentity();
     const conn = sharedFs.connect(identity);
@@ -1114,7 +1114,9 @@ test("I2: ProcessSupervisor.spawn duplicates socket handles and attenuated right
     const { wasi: parentWasi } = createWasiOverClient(fs);
     const slotCells = new Int32Array(identity.slotTable);
     const lastFdClosed: number[] = [];
-    sharedFs.onLastFdClosed((drop) => lastFdClosed.push(drop.endpointId));
+    sharedFs
+      .socketKernelBridge()
+      .onSocketLastFdClosed((endpointId) => lastFdClosed.push(endpointId));
 
     const minimalModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
     const registry = new ExecutableRegistry();

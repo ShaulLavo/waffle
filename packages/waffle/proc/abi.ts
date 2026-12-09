@@ -59,7 +59,8 @@ import {
 } from "../core/descriptors.js";
 import { parseSpawnRequestJson } from "./owner/spawn-action-parse.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
-import { PipeController, PipeMode, type PipeEndpoint } from "./pipes.js";
+import { PipeDirection } from "../core/slot-kind.js";
+import { PipeController, type PipeEndpoint } from "./pipes.js";
 import type { TtyEndpoint } from "./tty/endpoint.js";
 import { runTtyIoctl, runTtyOpenPeer, runTtyOpenpt, type TtyAbiHost } from "./abi/tty.js";
 import {
@@ -931,27 +932,28 @@ export class ProcessABI {
     this.span(ptr, 8);
     const endpoints = this.options.createPipe?.() ?? this.localPipeEndpoints();
     const cloexec = (flags & DESCRIPTOR_CLOEXEC) !== 0;
-    let read: number | undefined, write: number | undefined;
+    const descriptors = this.options.descriptors;
+    let fds: readonly [number, number];
     try {
-      read = this.options.descriptors.add(describeResource(endpoints[0]), {
-        rightsBase: READ | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
-        rightsInheriting: 0n,
+      fds = descriptors.addPipe(describeResource(endpoints[0]), describeResource(endpoints[1]), {
+        readBase: READ | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
+        writeBase: WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
         cloexec,
       });
-      write = this.options.descriptors.add(describeResource(endpoints[1]), {
-        rightsBase: WRITE | FILESTAT_GET | POLL | FDSTAT_SET_FLAGS,
-        rightsInheriting: 0n,
-        cloexec,
-      });
+    } catch (error) {
+      // Neither end stayed in the table; closing an end its descriptor already closed is a no-op.
+      endpoints[0].close?.();
+      endpoints[1].close?.();
+      throw error;
+    }
+    try {
       const output = this.view(ptr, 8);
-      dataViewSetUint32(output, 0, read, true);
-      dataViewSetUint32(output, 4, write, true);
+      dataViewSetUint32(output, 0, fds[0], true);
+      dataViewSetUint32(output, 4, fds[1], true);
       return 0;
     } catch (error) {
-      if (read !== undefined) this.options.descriptors.close(read);
-      else endpoints[0].close?.();
-      if (write !== undefined) this.options.descriptors.close(write);
-      else endpoints[1].close?.();
+      descriptors.close(fds[0]);
+      descriptors.close(fds[1]);
       throw error;
     }
   }
@@ -1028,10 +1030,10 @@ export class ProcessABI {
       wake: this.options.wake,
       interrupted: () => this.pending(),
     });
-    const read = controller.retain(this.options.pid, PipeMode.READ);
+    const read = controller.retain(this.options.pid, PipeDirection.READ);
     let write: PipeEndpoint;
     try {
-      write = controller.retain(this.options.pid, PipeMode.WRITE);
+      write = controller.retain(this.options.pid, PipeDirection.WRITE);
     } catch (error) {
       read.close();
       throw error;

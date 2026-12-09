@@ -90,12 +90,8 @@ export {
   attachPipeEndpoint,
   attachPipePublicationRegistry,
 } from "./pipes.js";
-export type {
-  PipeMode,
-  PipeOptions,
-  PipeEndpointHandle,
-  PipePublicationRegistryHandle,
-} from "./pipes.js";
+export type { PipeDirection } from "../core/slot-kind.js";
+export type { PipeOptions, PipeEndpointHandle, PipePublicationRegistryHandle } from "./pipes.js";
 export {
   WorkerPipeHost,
   WorkerPipeBroker,
@@ -123,8 +119,8 @@ export type {
   OwnerTtyRunner,
 } from "./tty/endpoint.js";
 export { TtyController } from "./tty/controller.js";
+export type { TtyCaller } from "./tty/caller.js";
 export type {
-  TtyCaller,
   TtyControllerHost,
   TtyEndpointDescriptor,
   TtyOpResult,

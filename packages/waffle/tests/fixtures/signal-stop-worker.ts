@@ -1,3 +1,5 @@
+import type { DescriptorControl } from "../../core/filesystem.js";
+import { detachKernelDescriptors } from "./kernel-less-filesystem.js";
 import {
   bootstrap,
   preview1Executor,
@@ -132,6 +134,7 @@ function runGroupRpcAndFutex(
 
 function stubTestFs(
   fs: {
+    descriptorControl?: DescriptorControl;
     preopen: unknown;
     retain: unknown;
     release: unknown;
@@ -141,6 +144,7 @@ function stubTestFs(
   },
   ttySlave?: { readonly slot: number; readonly generation: number },
 ): void {
+  detachKernelDescriptors(fs);
   fs.preopen = () => 1;
   fs.retain = (handle: number) => handle;
   fs.release = () => {};

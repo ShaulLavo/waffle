@@ -30,6 +30,7 @@ import {
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import {
   pinSharedSlot,
+  readSharedSlotGeneration,
   readSharedSlotStatus,
   unpinSharedSlot,
   type SharedSlotSnapshot,
@@ -215,6 +216,12 @@ export class VfsGuestClient {
   readSlot(fd: number): SharedSlotSnapshot | undefined {
     const status = this.readSlotStatus(fd);
     return status === SLOT_CLOSED ? undefined : status;
+  }
+
+  /** Slot `fd`'s current seqlock generation, or `undefined` without a slot table. */
+  slotGeneration(fd: number): number | undefined {
+    if (!this.slotTableCells) return undefined;
+    return readSharedSlotGeneration(this.slotTableCells, fd);
   }
 
   /** Lock-free slot read distinguishing closed slots (`"closed"`) from unattached/revoked lanes (`undefined`). */

@@ -14,16 +14,19 @@ import {
   mapSize,
   mapForEach,
 } from "../proc/intrinsics/core.ts";
-import type {
-  DescriptorControl,
-  FileHandle,
-  FileStat,
-  GrantRightCheck,
-  KernelBinding,
-  SlotCacheSnapshot,
-  SlotGrantView,
+import { DeviceEndpoint, type DeviceEndpointValue, SlotKind } from "./slot-kind.js";
+import {
+  FilesystemError,
+  type DescriptorControl,
+  type FileHandle,
+  type FileStat,
+  type GrantRightCheck,
+  type KernelBinding,
+  type KernelEndpoint,
+  type SlotCacheSnapshot,
+  type SlotGrantView,
 } from "./filesystem.js";
-import { EBADF, ESTALE } from "./control/errno.js";
+import { EBADF, EMFILE, ENFILE, ESTALE } from "./control/errno.js";
 import { NodeKinds } from "./node-kinds.js";
 import { SLOT_CLOSED } from "./slot-closed.js";
 
@@ -83,7 +86,19 @@ export interface Stream {
   forProcess?(pid: number): Stream;
   /** Freeze shared I/O before releasing references or requesting physical termination. */
   revoke?(): void;
+  /** The kernel slot this stream is installed as; a host-backed device when absent. */
+  readonly kernelEndpoint?: KernelEndpoint;
 }
+
+export { DeviceEndpoint };
+
+/** The endpoint slot of a device kind. */
+export function deviceEndpoint(device: DeviceEndpointValue): KernelEndpoint {
+  return { slotKind: SlotKind.DEVICE, endpointId: device, secondary: false };
+}
+
+/** Host streams are callbacks in the realm that made them; the kernel marks their slots relay. */
+const HOST_STREAM_ENDPOINT = deviceEndpoint(DeviceEndpoint.HOST_STREAM);
 export type Resource =
   | { kind: "file"; handle: FileHandle; append: boolean; fdflags?: number }
   | { kind: "directory"; handle: FileHandle }
@@ -135,6 +150,12 @@ export interface DescriptorRightCheck {
   readonly right: bigint;
   readonly anyOf?: boolean;
 }
+/** The rights `pipe()` grants its two ends; both ends share one close-on-exec flag. */
+export interface PipeRights {
+  readonly readBase: bigint;
+  readonly writeBase: bigint;
+  readonly cloexec?: boolean;
+}
 /** Per-binding attributes a new descriptor starts with. */
 export interface DescriptorRights {
   rightsBase: bigint;
@@ -160,6 +181,10 @@ interface Binding extends Descriptor {
   slotKind: number | undefined;
   endpointId: number | undefined;
   slotAccess: number | undefined;
+  /** The handle of a stream's endpoint slot; files, directories and kernel sockets use their own. */
+  slotHandle: FileHandle | undefined;
+  /** The stream `slotHandle` was bound for; a copy that swaps its stream loses the slot. */
+  slotStream: Resource | undefined;
 }
 /** `slotGen` value that forces the next use to refetch the slot's grant. */
 const GRANT_STALE = -1;
@@ -174,6 +199,10 @@ function ownValue(object: object, key: string): unknown {
 export function descriptorKernelFd(entry: Descriptor): number | undefined {
   const fd = ownValue(entry, "kernelFd");
   return typeof fd === "number" ? fd : undefined;
+}
+/** Whether `entry` is a socket the network kernel serves, rather than a host-relayed stream. */
+export function isKernelSocket(entry: Descriptor): boolean {
+  return entry.resource.kind === "socket" && entry.resource.kernelHandle !== undefined;
 }
 /** Return the cached kernel slot access mask for `entry`, if any. */
 export function descriptorSlotAccess(entry: Descriptor): number | undefined {
@@ -195,6 +224,21 @@ function resourceHandle(resource: Resource): FileHandle | undefined {
     return resource.handle;
   return resource.kernelHandle;
 }
+/** The kernel handle behind `entry`: its resource's own, or its stream's endpoint slot. */
+function descriptorHandle(entry: Descriptor): FileHandle | undefined {
+  const own = resourceHandle(entry.resource);
+  if (own !== undefined) return own;
+  const slot = ownValue(entry, "slotHandle");
+  if (typeof slot !== "number") return undefined;
+  // A spread copy that swapped in another stream would otherwise carry this stream's slot.
+  return ownValue(entry, "slotStream") === entry.resource ? slot : undefined;
+}
+function bindingHandle(entry: Binding): FileHandle | undefined {
+  return resourceHandle(entry.resource) ?? entry.slotHandle;
+}
+function isStream(resource: Resource): resource is Stream {
+  return resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY;
+}
 function resourceNodeKind(resource: Resource): "file" | "directory" | "socket" {
   if (resource.kind === NodeKinds.DIRECTORY) return "directory";
   if (resource.kind === NodeKinds.SOCKET) return "socket";
@@ -215,16 +259,32 @@ interface ForkTableSnapshot {
   readonly next: number;
 }
 let nextTableId = 1;
+/** Whether `resource` is a pipe end the kernel installs in `INSTALL_PIPE`'s `secondary` role. */
+function isPipeEnd(resource: Resource, secondary: boolean): boolean {
+  if (!isStream(resource)) return false;
+  const endpoint = resource.kernelEndpoint;
+  return endpoint?.slotKind === SlotKind.PIPE && endpoint.secondary === secondary;
+}
+/**
+ * The error a refused kernel bind throws. A full kernel table reads as a full descriptor table,
+ * and a kernel out of pipe ids reaches the guest as ENFILE.
+ */
+function bindFailure(bound: number): Error {
+  if (bound === -EMFILE) return new RangeError("descriptor table is full");
+  if (bound === -ENFILE) return new FilesystemError(ENFILE, "kernel open file limit reached");
+  return new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
+}
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
 /**
- * Whether the grant the creating operation reported is already this binding's grant, so binding
- * needs no narrowing call. A stale report is safe: its generation no longer matches the slot.
+ * Whether the grant the creating operation reported needs no narrowing call: it grants nothing the
+ * binding asked to drop (narrowing would leave it as it is) and names the binding's preopen. A
+ * stale report is safe: its generation no longer matches the slot.
  */
-function grantMatches(binding: Binding, grant: SlotGrantView): boolean {
+function grantWithinBinding(binding: Binding, grant: SlotGrantView): boolean {
   return (
-    grant.rightsBase === binding.rightsBase &&
-    grant.rightsInheriting === binding.rightsInheriting &&
+    (grant.rightsBase & ~binding.rightsBase) === 0n &&
+    (grant.rightsInheriting & ~binding.rightsInheriting) === 0n &&
     (binding.preopen === undefined || grant.preopen === binding.preopen)
   );
 }
@@ -238,6 +298,8 @@ export class DescriptorTable {
   readonly #tableId = nextTableId++;
   readonly #forkStack: ForkTableSnapshot[] = [];
   #control?: DescriptorControl;
+  /** Handles a bulk close releases together, in one kernel call, once it finishes. */
+  #pendingReleases: FileHandle[] | undefined;
   #onClose?: (entry: Descriptor) => void;
   /** True while executing inside a Phase 1 fork child descriptor layer. */
   get inForkChild(): boolean {
@@ -245,14 +307,20 @@ export class DescriptorTable {
   }
   /** Attach the kernel descriptor-control bridge for slot-cache validation and fd control. */
   attachKernelControl(control: DescriptorControl | undefined): void {
+    // Kernel slot installs and closes are synchronous lane calls, so they need a realm that blocks.
+    if (control && !control.canBlock()) {
+      throw new ErrorConstructor(
+        "a kernel-attached descriptor table needs a realm that can block, such as a Worker; " +
+          "this realm cannot call Atomics.wait",
+      );
+    }
     this.#control = control;
     if (!control) return;
     mapForEach(this.entries, (entry) => {
       if (entry.kernelFd !== undefined) return;
-      if (resourceHandle(entry.resource) === undefined) return;
       const bound = this.#bindKernelSlot(entry, false, false);
-      if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
-      const handle = resourceHandle(entry.resource);
+      if (bound < 0) throw bindFailure(bound);
+      const handle = bindingHandle(entry);
       if (entry.kernelFd !== undefined && handle !== undefined) {
         this.#trackHandle(handle);
       }
@@ -357,7 +425,7 @@ export class DescriptorTable {
     const childEntries = this.entries;
     const control = this.#control;
     mapForEach(childEntries, (entry) => {
-      const handle = resourceHandle(entry.resource);
+      const handle = bindingHandle(entry);
       if (control?.discardHandle && entry.kernelFd !== undefined && handle !== undefined) {
         entry.handleReleased = true;
         entry.ownsHandle = false;
@@ -400,7 +468,7 @@ export class DescriptorTable {
     const description = entry.description;
     description.retain();
     const control = this.#control;
-    const handle = resourceHandle(entry.resource);
+    const handle = descriptorHandle(entry);
     const heldHandle =
       control &&
       ownValue(entry, "tableId") === this.#tableId &&
@@ -437,7 +505,7 @@ export class DescriptorTable {
   pinSlot(fd: number, requiredAccess = 0): SlotCacheSnapshot | undefined {
     const entry = this.#validate(fd);
     if (!entry || entry.kernelFd === undefined) return undefined;
-    const handle = resourceHandle(entry.resource);
+    const handle = bindingHandle(entry);
     if (handle === undefined) return undefined;
     return this.#control?.pinSlot?.(handle, requiredAccess);
   }
@@ -459,7 +527,7 @@ export class DescriptorTable {
     const descCount = mapGet(this.boundDescriptions, entry.description) ?? 0;
     if (descCount <= 1) mapDelete(this.boundDescriptions, entry.description);
     else mapSet(this.boundDescriptions, entry.description, descCount - 1);
-    const handle = resourceHandle(entry.resource);
+    const handle = bindingHandle(entry);
     if (entry.kernelFd === undefined || handle === undefined) return;
     const count = mapGet(this.boundHandles, handle) ?? 0;
     if (count <= 1) mapDelete(this.boundHandles, handle);
@@ -505,7 +573,10 @@ export class DescriptorTable {
    */
   #applyKernelBinding(binding: Binding, info: KernelBinding, ownsHandle: boolean): number {
     const currentHandle = resourceHandle(binding.resource);
-    if (currentHandle !== undefined && currentHandle !== info.handle) {
+    if (currentHandle === undefined) {
+      binding.slotHandle = info.handle;
+      binding.slotStream = binding.resource;
+    } else if (currentHandle !== info.handle) {
       binding.resource = resourceWithHandle(binding.resource, info.handle);
     }
     binding.kernelFd = info.kernelFd;
@@ -513,7 +584,7 @@ export class DescriptorTable {
     binding.handleReleased = false;
     this.#syncSnapshot(binding, info.snapshot);
     if (!this.#control || !info.snapshot) return 0;
-    if (info.grant && grantMatches(binding, info.grant)) {
+    if (info.grant && grantWithinBinding(binding, info.grant)) {
       this.#applyGrant(binding, info.grant);
       return 0;
     }
@@ -535,7 +606,7 @@ export class DescriptorTable {
    */
   #applySlotSnapshot(entry: Binding, status: SlotCacheSnapshot): boolean {
     if (status.generation === entry.slotGen) return true;
-    const handle = resourceHandle(entry.resource);
+    const handle = bindingHandle(entry);
     if (handle === undefined || !this.#control) return true;
     if (this.#adoptFlagStep(entry, handle) && status.generation === entry.slotGen) return true;
     const grant = this.#control.describeGrant(handle);
@@ -581,7 +652,17 @@ export class DescriptorTable {
   #validate(fd: number): Binding | undefined {
     const entry = mapGet(this.entries, fd);
     if (!entry || !this.#control || entry.kernelFd === undefined) return entry;
-    const handle = resourceHandle(entry.resource);
+    // An unchanged generation means an unchanged slot: the cached grant is still exact. Every slot
+    // write moves the generation by 2, so it repeats only after 2^31 writes to one slot between
+    // two uses. This path skips the lane-admission check `readSlot` makes; a revoked lane returns
+    // the entry on both paths, so a change that evicts on revocation must change this path too.
+    if (
+      entry.slotGen !== undefined &&
+      this.#control.slotGeneration(entry.kernelFd) === entry.slotGen
+    ) {
+      return entry;
+    }
+    const handle = bindingHandle(entry);
     if (handle === undefined) return entry;
     const status = this.#control.readSlot(handle);
     if (status === undefined) return entry;
@@ -610,7 +691,7 @@ export class DescriptorTable {
   #ownHandleOf(source: Descriptor): FileHandle | undefined {
     if (ownValue(source, "tableId") !== this.#tableId) return undefined;
     if (descriptorKernelFd(source) === undefined) return undefined;
-    return resourceHandle(source.resource);
+    return descriptorHandle(source);
   }
   #bindKernelSlot(
     binding: Binding,
@@ -623,35 +704,62 @@ export class DescriptorTable {
     },
   ): number {
     const control = this.#control;
-    const ownHandle = resourceHandle(binding.resource);
-    if (!control || ownHandle === undefined) return 0;
-    const handle = srcHandle ?? ownHandle;
-    const existing = control.inspectHandle(handle);
-    if (!existing) return 0;
-    if (duplicate || this.#hasBoundHandle(handle)) {
-      const duped = control.dupHandle(handle, binding.cloexec, dupOptions);
+    if (!control) return 0;
+    const handle = srcHandle ?? bindingHandle(binding) ?? this.#describedSlot(binding.description);
+    const existing = handle === undefined ? undefined : control.inspectHandle(handle);
+    if (!existing) return isStream(binding.resource) ? this.#installEndpoint(binding) : 0;
+    if (duplicate || this.#hasBoundHandle(existing.handle)) {
+      const duped = control.dupHandle(existing.handle, binding.cloexec, dupOptions);
       if (typeof duped === "number") return duped;
       return this.#bindOwned(binding, duped);
     }
+    return this.#bindExisting(binding, existing, retainExisting);
+  }
+  /** Bind the kernel slot `existing` names itself, without duplicating it. */
+  #bindExisting(binding: Binding, existing: KernelBinding, retainExisting: boolean): number {
+    const control = this.#control!;
+    const held = existing.handle;
     if (
       binding.resource.kind === NodeKinds.SOCKET &&
       !existing.snapshot &&
-      control.readSlot(handle) === SLOT_CLOSED
+      control.readSlot(held) === SLOT_CLOSED
     ) {
       return -8;
     }
-    if (retainExisting) control.retainHandle(handle);
+    if (retainExisting) control.retainHandle(held);
     if (binding.cloexec) {
-      const err = control.setCloexec(handle, true);
+      const err = control.setCloexec(held, true);
       if (err !== 0) {
-        if (retainExisting) control.releaseHandle(handle);
+        if (retainExisting) control.releaseHandle(held);
         return -err;
       }
     }
-    const latest = binding.cloexec ? (control.inspectHandle(handle) ?? existing) : existing;
-    const granted = this.#applyKernelBinding(binding, latest, retainExisting);
-    if (granted < 0 && retainExisting) control.releaseHandle(handle);
+    const latest = binding.cloexec ? (control.inspectHandle(held) ?? existing) : existing;
+    // A stream's endpoint slot handle has no other owner once its binding is gone.
+    const owns = retainExisting || resourceHandle(binding.resource) === undefined;
+    const granted = this.#applyKernelBinding(binding, latest, owns);
+    if (granted < 0 && retainExisting) control.releaseHandle(held);
     return granted;
+  }
+  /** Install a stream without a kernel slot as a new endpoint slot carrying its exact grant. */
+  #installEndpoint(binding: Binding): number {
+    const stream = binding.resource as Stream;
+    const info = this.#control!.installEndpoint(
+      stream.kernelEndpoint ?? HOST_STREAM_ENDPOINT,
+      { base: binding.rightsBase, inheriting: binding.rightsInheriting },
+      binding.cloexec,
+    );
+    if (typeof info === "number") return info;
+    return this.#bindOwned(binding, info);
+  }
+  /** An endpoint slot handle another binding of `description` in this table holds. */
+  #describedSlot(description: OpenDescription): FileHandle | undefined {
+    if (!this.#hasSiblingInTable(description)) return undefined;
+    let found: FileHandle | undefined;
+    mapForEach(this.entries, (entry) => {
+      if (found === undefined && entry.description === description) found = entry.slotHandle;
+    });
+    return found;
   }
   /** Bind a kernel handle this binding owns; a refused grant releases the handle. */
   #bindOwned(binding: Binding, info: KernelBinding): number {
@@ -664,7 +772,7 @@ export class DescriptorTable {
     return granted;
   }
   #releaseBindingHandle(entry: Binding, hasSibling: boolean): void {
-    const handle = resourceHandle(entry.resource);
+    const handle = bindingHandle(entry);
     if (
       entry.handleReleased ||
       !this.#control ||
@@ -676,7 +784,24 @@ export class DescriptorTable {
     if (!entry.ownsHandle && !hasSibling) return;
     entry.handleReleased = true;
     entry.ownsHandle = false;
-    this.#control.releaseHandle(handle);
+    if (this.#pendingReleases) arrayAppend(this.#pendingReleases, handle);
+    else this.#control.releaseHandle(handle);
+  }
+  /** Run a bulk close whose kernel slot releases go out as one batch when it finishes. */
+  #batchReleases(run: () => void): void {
+    const control = this.#control;
+    if (!control || this.#pendingReleases) {
+      run();
+      return;
+    }
+    const pending: FileHandle[] = [];
+    this.#pendingReleases = pending;
+    try {
+      run();
+    } finally {
+      this.#pendingReleases = undefined;
+      if (pending.length > 0) control.releaseHandles(pending);
+    }
   }
   /** Iterate raw table entries without slot eviction (for teardown/cleanup callers). */
   forEach(callback: (entry: Descriptor, fd: number) => void): void {
@@ -790,6 +915,12 @@ export class DescriptorTable {
     }
   }
   add(description: OpenDescription, rights: DescriptorRights, excluded?: number): number {
+    const fd = this.#lowestFree(excluded);
+    this.addAt(fd, description, rights);
+    this.#advance(fd);
+    return fd;
+  }
+  #lowestFree(excluded?: number): number {
     const reserved =
       excluded !== undefined &&
       excluded >= 0 &&
@@ -802,9 +933,93 @@ export class DescriptorTable {
       throw new RangeError("descriptor table is full");
     let fd = this.next;
     while (mapHas(this.entries, fd) || fd === excluded) fd = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
-    this.addAt(fd, description, rights);
-    this.#advance(fd);
     return fd;
+  }
+  /**
+   * Add both ends of a new pipe at the two lowest free descriptors, read end first, or neither. A
+   * kernel-attached table installs both slots in one kernel call.
+   */
+  addPipe(
+    read: OpenDescription,
+    write: OpenDescription,
+    rights: PipeRights,
+  ): readonly [number, number] {
+    const readRights = {
+      rightsBase: rights.readBase,
+      rightsInheriting: 0n,
+      cloexec: rights.cloexec,
+    };
+    const writeRights = {
+      rightsBase: rights.writeBase,
+      rightsInheriting: 0n,
+      cloexec: rights.cloexec,
+    };
+    const pair = this.#bindPipe(this.#binding(read, readRights), this.#binding(write, writeRights));
+    if (!pair) return this.#addEach(read, write, readRights, writeRights);
+    const readBinding = pair[0];
+    const writeBinding = pair[1];
+    let readFd: number, writeFd: number;
+    try {
+      readFd = this.#lowestFree();
+      writeFd = this.#lowestFree(readFd);
+      this.#retainAndCommit(readFd, readBinding);
+    } catch (error) {
+      this.#releaseBindingHandle(readBinding, false);
+      this.#releaseBindingHandle(writeBinding, false);
+      throw error;
+    }
+    try {
+      this.#retainAndCommit(writeFd, writeBinding);
+    } catch (error) {
+      this.close(readFd);
+      throw error;
+    }
+    this.#advance(readFd);
+    this.#advance(writeFd);
+    return [readFd, writeFd];
+  }
+  #addEach(
+    read: OpenDescription,
+    write: OpenDescription,
+    readRights: DescriptorRights,
+    writeRights: DescriptorRights,
+  ): readonly [number, number] {
+    const readFd = this.add(read, readRights);
+    try {
+      return [readFd, this.add(write, writeRights)];
+    } catch (error) {
+      this.close(readFd);
+      throw error;
+    }
+  }
+  /** Install and bind both pipe slots; `undefined` when the table has no kernel to install in. */
+  #bindPipe(read: Binding, write: Binding): readonly [Binding, Binding] | undefined {
+    const control = this.#control;
+    if (!control || !isPipeEnd(read.resource, false) || !isPipeEnd(write.resource, true)) {
+      return undefined;
+    }
+    const slots = control.installPipe(read.rightsBase, write.rightsBase, read.cloexec);
+    if (typeof slots === "number") throw bindFailure(slots);
+    const readBound = this.#bindOwned(read, slots[0]);
+    if (readBound < 0) {
+      control.releaseHandle(slots[1].handle);
+      throw bindFailure(readBound);
+    }
+    const writeBound = this.#bindOwned(write, slots[1]);
+    if (writeBound < 0) {
+      this.#releaseBindingHandle(read, false);
+      throw bindFailure(writeBound);
+    }
+    return [read, write];
+  }
+  #retainAndCommit(fd: number, binding: Binding): void {
+    try {
+      binding.description.retain();
+    } catch (error) {
+      this.#releaseBindingHandle(binding, false);
+      throw error;
+    }
+    this.#commit(fd, binding);
   }
   /** The cursor is a lower bound: every descriptor below it is open. Every path that frees a slot
    * lowers it, so after inserting `fd` it only walks forward over the prefix this insertion
@@ -826,14 +1041,8 @@ export class DescriptorTable {
     if (mapSize(this.entries) > MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
     const binding = this.#binding(description, rights);
     const bound = this.#bindKernelSlot(binding, false, false);
-    if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
-    try {
-      description.retain();
-    } catch (error) {
-      this.#releaseBindingHandle(binding, false);
-      throw error;
-    }
-    this.#commit(fd, binding);
+    if (bound < 0) throw bindFailure(bound);
+    this.#retainAndCommit(fd, binding);
     return fd;
   }
   /** The one place a binding is constructed, before its description is retained. Every field is
@@ -858,6 +1067,8 @@ export class DescriptorTable {
       slotKind: undefined,
       endpointId: undefined,
       slotAccess: undefined,
+      slotHandle: undefined,
+      slotStream: undefined,
     };
   }
   /** Publishes a binding whose description the caller just retained. Retaining or closing can run
@@ -883,7 +1094,7 @@ export class DescriptorTable {
   #publish(fd: number, binding: Binding): void {
     mapSet(this.entries, fd, binding);
     this.#trackDescription(binding.description);
-    const handle = resourceHandle(binding.resource);
+    const handle = bindingHandle(binding);
     if (binding.kernelFd !== undefined && handle !== undefined) {
       this.#trackHandle(handle);
     }
@@ -974,7 +1185,7 @@ export class DescriptorTable {
       cloexec,
     });
     binding.resource = entry.resource;
-    const srcHandle = resourceHandle(entry.resource);
+    const srcHandle = bindingHandle(entry);
     const bound = this.#bindKernelSlot(binding, true, false, srcHandle);
     if (bound < 0) {
       if (bound === -8 || bound === -72) {
@@ -1051,11 +1262,11 @@ export class DescriptorTable {
     cloexec: boolean,
   ): number {
     const control = this.#control;
-    const srcHandle = resourceHandle(source.resource);
+    const srcHandle = bindingHandle(source);
     if (!control || source.kernelFd === undefined || srcHandle === undefined) {
       return 0;
     }
-    const dstHandle = replaced ? resourceHandle(replaced.resource) : undefined;
+    const dstHandle = replaced ? bindingHandle(replaced) : undefined;
     const canTryDup2 =
       replaced !== undefined &&
       replaced.kernelFd !== undefined &&
@@ -1100,7 +1311,7 @@ export class DescriptorTable {
   closeOnExec(fd: number): boolean | undefined {
     const entry = this.#validate(fd);
     if (!entry) return undefined;
-    const handle = resourceHandle(entry.resource);
+    const handle = bindingHandle(entry);
     if (
       this.#control &&
       entry.kernelFd !== undefined &&
@@ -1120,7 +1331,7 @@ export class DescriptorTable {
   setCloexec(fd: number, cloexec: boolean): number {
     const entry = this.#validate(fd);
     if (!entry) return EBADF;
-    const handle = resourceHandle(entry.resource);
+    const handle = bindingHandle(entry);
     if (this.#control && entry.kernelFd !== undefined && handle !== undefined) {
       const err = this.#control.setCloexec(handle, cloexec);
       if (err === EBADF || err === ESTALE) {
@@ -1148,7 +1359,7 @@ export class DescriptorTable {
     ) {
       return 76;
     }
-    const handle = resourceHandle(entry.resource);
+    const handle = bindingHandle(entry);
     if (!this.#control || entry.kernelFd === undefined || handle === undefined) {
       entry.rightsBase = base;
       entry.rightsInheriting = inheriting;
@@ -1173,13 +1384,15 @@ export class DescriptorTable {
     binding.resource = source.resource;
     const sourceTableId = ownValue(source, "tableId");
     const isForeignTable = typeof sourceTableId === "number" && sourceTableId !== this.#tableId;
-    const srcHandle = this.#ownHandleOf(source) ?? resourceHandle(source.resource);
+    const srcHandle = this.#ownHandleOf(source) ?? descriptorHandle(source);
     const duplicate =
       isForeignTable &&
       (ownValue(source, "ownsHandle") === true || source.resource.kind === NodeKinds.SOCKET);
     const bound = this.#bindKernelSlot(binding, duplicate, false, srcHandle);
-    if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
-    if (duplicate && binding.ownsHandle) {
+    if (bound < 0) throw bindFailure(bound);
+    // A duplicated file or socket handle is this table's own; an endpoint slot stream keeps its
+    // description, which carries the stream's close.
+    if (duplicate && binding.ownsHandle && binding.slotHandle === undefined) {
       binding.description = new OpenDescription(binding.resource);
     }
     this.#replace(fd, binding);
@@ -1194,7 +1407,7 @@ export class DescriptorTable {
     const srcHandle = this.#ownHandleOf(source);
     const retainExisting = srcHandle !== undefined && ownValue(source, "handleReleased") === true;
     const bound = this.#bindKernelSlot(binding, false, retainExisting, srcHandle);
-    if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
+    if (bound < 0) throw bindFailure(bound);
     this.#replace(fd, binding);
   }
   #replace(fd: number, binding: Binding): void {
@@ -1272,28 +1485,28 @@ export class DescriptorTable {
   dispose(): void {
     const errors = this.cleanupFailures;
     this.cleanupFailures = [];
-    mapForEach(this.entries, (_entry, fd) => {
-      try {
-        this.close(fd);
-      } catch (error) {
-        arrayAppend(errors, error);
-      }
-      this.#drainCleanupFailures(errors);
-    });
+    this.#batchReleases(() =>
+      mapForEach(this.entries, (_entry, fd) => this.#closeCollecting(fd, errors, true)),
+    );
     if (errors.length) throw createAggregateError(errors, "descriptor release failed");
+  }
+  #closeCollecting(fd: number, errors: unknown[], drainCleanup: boolean): void {
+    try {
+      this.close(fd);
+    } catch (error) {
+      arrayAppend(errors, error);
+    }
+    if (drainCleanup) this.#drainCleanupFailures(errors);
   }
   closeUnlisted(fds: readonly number[]): void {
     const keep = new MapConstructor<number, true>();
     for (let index = 0; index < fds.length; index++) mapSet(keep, fds[index]!, true);
     const errors: unknown[] = [];
-    mapForEach(this.entries, (_entry, fd) => {
-      if (mapHas(keep, fd)) return;
-      try {
-        this.close(fd);
-      } catch (error) {
-        arrayAppend(errors, error);
-      }
-    });
+    this.#batchReleases(() =>
+      mapForEach(this.entries, (_entry, fd) => {
+        if (!mapHas(keep, fd)) this.#closeCollecting(fd, errors, false);
+      }),
+    );
     if (errors.length) throw createAggregateError(errors, "unlisted descriptor release failed");
   }
 }

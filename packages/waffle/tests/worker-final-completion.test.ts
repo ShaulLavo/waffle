@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import {
   bootstrap,
   describeWorkerError,
@@ -351,6 +352,7 @@ async function bootstrapCollection(
   };
   const executor: WorkerExecutor = {
     setup({ fs }) {
+      detachKernelDescriptors(fs);
       fs.preopen = () => 1;
       fs.retain = (handle) => handle;
       fs.release = () => {

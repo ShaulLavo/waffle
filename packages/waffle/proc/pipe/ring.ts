@@ -15,7 +15,8 @@ import {
   typedArrayLength,
 } from "../intrinsics.ts";
 import type { PipeEndpointHandle, PipeOptions } from "../pipes.js";
-import { NO_DEMAND, PipeErrno, PipeMode, RingRefs } from "./control.js";
+import { PipeDirection } from "../../core/slot-kind.js";
+import { NO_DEMAND, PipeErrno, RingRefs } from "./control.js";
 import {
   ALLOCATED,
   HIGH,
@@ -156,7 +157,7 @@ export function pipeRingOffset(
   const layout = pipeLayout(handle.capacity, handle.maxWriters, handle.maxReaders);
   return (
     HEADER +
-    (handle.slot + (handle.mode === PipeMode.READ ? handle.maxWriters : 0)) * layout.ringBytes
+    (handle.slot + (handle.mode === PipeDirection.READ ? handle.maxWriters : 0)) * layout.ringBytes
   );
 }
 

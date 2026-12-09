@@ -9,6 +9,7 @@ import { VfsEngine } from "../engine.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
+import { OfdResourceKind } from "../kernel/ofd-resource-kind.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { PinWordRegistry } from "../kernel/slot-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
@@ -207,12 +208,14 @@ export class VfsKernelWorkerHost {
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
     this.pinRegistry = new PinWordRegistry();
+    // Only the network layer reads drop events, and only for sockets: posting pipe, terminal and
+    // device drops would cost every close a message nobody reads.
     const onLastFdClosed = (drop: LastRefDrop) => {
-      if (this.disposed) return;
+      if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return;
       this.emitEvent?.({ type: "last-fd-closed", drop });
     };
     const onLastRef = (drop: LastRefDrop) => {
-      if (this.disposed) return;
+      if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return;
       this.emitEvent?.({ type: "last-ref-drop", drop });
     };
     this.processTable = new KernelProcessTable(this.engine, {

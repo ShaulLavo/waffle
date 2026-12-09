@@ -690,6 +690,8 @@ test("I13 pagePinWords (4 KiB) reservation: exact delta, pre-construction refusa
       registerPinTable: async () => {},
       unregisterPinTable: async () => {},
       onKernelStopped: () => () => false,
+      onSocketLastFdClosed: () => () => {},
+      onSocketLastRefDrop: () => () => {},
     };
     await expect(
       KernelSocketRouter.create({

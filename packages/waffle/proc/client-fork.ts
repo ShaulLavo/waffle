@@ -2,7 +2,7 @@ import { initializeCommandExec } from "./command-transfer.js";
 import {
   DescriptorTable,
   MAX_DESCRIPTOR,
-  descriptorKernelFd,
+  isKernelSocket,
   type Descriptor,
 } from "../core/descriptors.js";
 import { allocateSharedControl } from "../memory/control.ts";
@@ -341,7 +341,7 @@ export function resolveSpawnSources(
     setAdd(fds, binding.child);
     const source = descriptors.get(binding.parent);
     if (!source) throw new ProcessError(ProcessErrno.BADF, "missing inherited descriptor");
-    if (source.resource.kind === NodeKinds.SOCKET && descriptorKernelFd(source) === undefined)
+    if (source.resource.kind === NodeKinds.SOCKET && !isKernelSocket(source))
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
     arrayAppend(sources, source);
   }

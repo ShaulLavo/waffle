@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -74,6 +75,7 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
         const output: string[] = [],
           probes: number[] = [];
         let retained = 0,
+          created = 0,
           released = 0;
         const origRetain = fs.retain.bind(fs);
         const origRelease = fs.release.bind(fs);
@@ -85,6 +87,28 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
         fs.release = (handle) => {
           origRelease(handle);
           released++;
+        };
+        // Stdio and inherited streams get endpoint slots, installed fresh or duplicated from a
+        // sibling binding of the same description. Each owns a handle only its close releases,
+        // like a handle path_open creates.
+        const control = fs.descriptorControl!;
+        const installEndpoint = control.installEndpoint.bind(control);
+        const dupHandle = control.dupHandle.bind(control);
+        control.installEndpoint = (endpoint, grant, cloexec) => {
+          const binding = installEndpoint(endpoint, grant, cloexec);
+          if (typeof binding !== "number") created++;
+          return binding;
+        };
+        control.dupHandle = (handle, cloexec, options) => {
+          const binding = dupHandle(handle, cloexec, options);
+          if (typeof binding !== "number") created++;
+          return binding;
+        };
+        // Bulk closes (dispose, the exec sweep) release their handles in one batch.
+        const releaseHandles = control.releaseHandles.bind(control);
+        control.releaseHandles = (handles) => {
+          releaseHandles(handles);
+          released += handles.length;
         };
         const memory = new WebAssembly.Memory({ initial: 4, maximum: 256 });
         const wasi = new Wasi({
@@ -122,12 +146,14 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           expect(probes).not.toContain(1_000_000);
           expect(rootEntry.description.references).toBe(1);
           expect(wasi.descriptors.get(root)).toBe(rootEntry);
-          expect(retained - released).toBe(2); // Only the two preopens remain.
+          expect(created).toBe(3 + reserved.length); // Stdio, then each inherited stream.
+          // Only the two preopen retains remain; every stream handle is still open.
+          expect(retained - released).toBe(2);
         } finally {
           parents.dispose();
           wasi.descriptors.dispose();
         }
-        expect(retained).toBe(released);
+        expect(retained + created).toBe(released);
       });
 
   for (const start of [false, true])
@@ -253,6 +279,8 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
         },
         {
           setup({ fs: client }) {
+            // The grafted calls run on this MemFS; no kernel serves the connection's own lane.
+            detachKernelDescriptors(client);
             for (const name of ["preopen", "resolve", "stat", "read", "write", "resize"] as const)
               Object.assign(client, { [name]: fs[name].bind(fs) });
             const origRetain = fs.retain.bind(fs);

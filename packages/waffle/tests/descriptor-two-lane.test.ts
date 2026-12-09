@@ -21,7 +21,6 @@ import {
   RIGHT_PATH_UNLINK_FILE,
   RIGHT_POLL_FD_READWRITE,
 } from "../core/rights.js";
-import { Wasi } from "../core/wasi.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
@@ -32,7 +31,6 @@ import {
   KernelProcessTable,
   SlotAccess,
   SlotKind,
-  type LastRefDrop,
 } from "../vfs/kernel/index.js";
 import {
   VfsRuntimeClient,
@@ -48,7 +46,8 @@ import {
   grantOpenPayload,
   narrowSlotGrant,
 } from "../vfs/transport/slot-description.js";
-import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import { createKernelLane, type KernelLane } from "./fixtures/kernel-lane.js";
+import { guestModule } from "./fixtures/publication-wasm.js";
 import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js";
 import type { CallerContext } from "../vfs/types.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
@@ -89,42 +88,20 @@ const grantGuestModule = guestModule("wasi_snapshot_preview1", [
   { name: "path_link", parameters: ["i32", "i32", "i32", "i32", "i32", "i32", "i32"] },
 ]);
 
-interface Lane {
-  readonly fs: VfsRuntimeClient;
-  readonly wasi: Wasi;
-  readonly memory: WebAssembly.Memory;
-  call(name: string, ...args: (number | bigint)[]): number;
+interface Lane extends KernelLane {
   fdstat(fd: number): {
     readonly errno: number;
     readonly base: bigint;
     readonly inheriting: bigint;
   };
   pathOpen(dirFd: number, path: string, base: bigint, inheriting: bigint): number | { fd: number };
-  dispose(): void;
 }
 
 function createLane(connection: { readonly client: VfsConnection; dispose(): void }): Lane {
-  const fs = new VfsRuntimeClient(connection.client);
-  const memory = new WebAssembly.Memory({ initial: 4 });
-  const wasi = new Wasi({
-    args: [],
-    env: {},
-    fs,
-    preopens: { "/": "/" },
-    namespaces: { env: { memory } },
-    stdout() {},
-    stderr() {},
-    sleep() {},
-  });
-  const instance = new WebAssembly.Instance(grantGuestModule, wasi.imports(grantGuestModule));
-  wasi.start(instance);
-  const call = (name: string, ...args: (number | bigint)[]) =>
-    guestFunction(instance, name)(...args);
+  const lane = createKernelLane(connection, grantGuestModule);
+  const { memory, call } = lane;
   return {
-    fs,
-    wasi,
-    memory,
-    call,
+    ...lane,
     fdstat(fd) {
       const errno = call("fd_fdstat_get", fd, FDSTAT_OUT);
       const view = new DataView(memory.buffer);
@@ -151,14 +128,6 @@ function createLane(connection: { readonly client: VfsConnection; dispose(): voi
       );
       if (errno !== 0) return errno;
       return { fd: new DataView(memory.buffer).getUint32(FD_OUT, true) };
-    },
-    dispose() {
-      try {
-        wasi.descriptors.dispose();
-      } finally {
-        fs.dispose();
-        connection.dispose();
-      }
     },
   };
 }
@@ -537,17 +506,19 @@ const SOCKET_RIGHTS = FD_RIGHT_READ | FD_RIGHT_STAT | FD_RIGHT_POLL | FD_RIGHT_S
 interface SiblingContext {
   readonly a: VfsRuntimeClient;
   readonly b: VfsRuntimeClient;
-  readonly drops: LastRefDrop[];
+  readonly drops: number[];
   install(endpointId: number): Promise<{ readonly fd: number; readonly incarnation: number }>;
 }
 
 async function withSharedSiblings(run: (ctx: SiblingContext) => Promise<void>): Promise<void> {
   const sharedFs = new SharedFilesystem({ storage: "memory" });
-  const drops: LastRefDrop[] = [];
+  const drops: number[] = [];
   const clients: VfsRuntimeClient[] = [];
   try {
     await sharedFs.ready();
-    const unsubscribe = sharedFs.onLastRefDrop((drop) => drops.push(drop));
+    const unsubscribe = sharedFs
+      .socketKernelBridge()
+      .onSocketLastRefDrop((endpointId) => drops.push(endpointId));
     const identity = sharedFs.createIdentity();
     const a = new VfsRuntimeClient(sharedFs.connect(identity));
     clients.push(a);
@@ -576,9 +547,9 @@ async function withSharedSiblings(run: (ctx: SiblingContext) => Promise<void>): 
   }
 }
 
-async function waitForDrop(drops: readonly LastRefDrop[], endpointId: number): Promise<void> {
+async function waitForDrop(drops: readonly number[], endpointId: number): Promise<void> {
   const deadline = Date.now() + PIN_TIMEOUT_MS;
-  while (!drops.some((drop) => drop.endpointId === endpointId)) {
+  while (!drops.includes(endpointId)) {
     if (Date.now() >= deadline) throw new Error(`endpoint ${endpointId} was never reclaimed`);
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -604,7 +575,7 @@ test("T-I8: A's last-slot close and dup2 reply while B pins; reclamation waits f
     expect(ctx.a.client.readSlot(closing.fd)).toBeUndefined();
     expect(ctx.b.client.readSlot(closing.fd)).toBeUndefined();
     await drainEvents(ctx);
-    expect(ctx.drops.some((drop) => drop.endpointId === 801)).toBe(false);
+    expect(ctx.drops.includes(801)).toBe(false);
     ctx.b.client.unpinSlot();
     await waitForDrop(ctx.drops, 801);
 
@@ -617,10 +588,10 @@ test("T-I8: A's last-slot close and dup2 reply while B pins; reclamation waits f
     expect(await ctx.a.client.dup2(source.fd, target.fd)).toBe(target.fd);
     expect(ctx.b.client.readSlot(target.fd)?.endpointId).toBe(802);
     await drainEvents(ctx);
-    expect(ctx.drops.some((drop) => drop.endpointId === 803)).toBe(false);
+    expect(ctx.drops.includes(803)).toBe(false);
     ctx.b.client.unpinSlot();
     await waitForDrop(ctx.drops, 803);
-    expect(ctx.drops.some((drop) => drop.endpointId === 802)).toBe(false);
+    expect(ctx.drops.includes(802)).toBe(false);
   });
 });
 
@@ -644,7 +615,7 @@ test("I1: B's pins racing A's close and dup2 never outlive a reclaimed endpoint"
         pinnedRounds++;
         expect(pin.endpointId).toBe(900 + round * 2);
         await drainEvents(ctx);
-        expect(ctx.drops.some((drop) => drop.endpointId === 900 + round * 2)).toBe(false);
+        expect(ctx.drops.includes(900 + round * 2)).toBe(false);
         ctx.b.client.unpinSlot();
       }
       await waitForDrop(ctx.drops, 900 + round * 2);

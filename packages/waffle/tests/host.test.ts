@@ -213,11 +213,16 @@ test("filesystem handles live once per open description, not once per duplicate"
   fs.writeFile("/file", "data");
   let retains = 0,
     releases = 0;
+  // Stdio endpoint slot handles are released too; count only the handles this test retains.
+  const counted = new Set<unknown>();
   fs.retain = (handle) => {
     retains++;
+    counted.add(handle);
     return handle;
   };
-  fs.release = () => releases++;
+  fs.release = (handle) => {
+    if (counted.has(handle)) releases++;
+  };
   const h = host(fs);
   const fd = h.open("file");
   const dup = h.wasi.descriptors.dup(fd);

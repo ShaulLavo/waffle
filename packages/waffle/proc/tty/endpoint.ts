@@ -1,5 +1,6 @@
 import type { Readiness, Stream } from "../../core/descriptors.js";
-import { TtyDeviceKind, type FileStat } from "../../core/filesystem.js";
+import { TtyDeviceKind, type FileStat, type KernelEndpoint } from "../../core/filesystem.js";
+import { SlotKind } from "../../core/slot-kind.js";
 import { FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { E2BIG, EBADF, EINVAL, EIO } from "../../core/control/errno.ts";
 import { ProcessError } from "../../core/control/errors.ts";
@@ -264,6 +265,7 @@ export class TtyEndpoint implements Stream {
   readonly kind = "terminal" as const;
   readonly notification: Int32Array;
   readonly fdflagsBuffer: SharedArrayBuffer;
+  readonly kernelEndpoint: KernelEndpoint;
   private readonly fdflagsCell: Int32Array;
   private closed = false;
 
@@ -280,6 +282,7 @@ export class TtyEndpoint implements Stream {
     this.notification = transport.table.notificationCell(slot, role);
     this.fdflagsBuffer = fdflagsBuffer ?? allocateTtyFdflags(initialFdflags);
     this.fdflagsCell = checkedFdflagsBuffer(this.fdflagsBuffer);
+    this.kernelEndpoint = { slotKind: SlotKind.TTY, endpointId, secondary: role === TtyRole.SLAVE };
   }
 
   get fdflags(): number {

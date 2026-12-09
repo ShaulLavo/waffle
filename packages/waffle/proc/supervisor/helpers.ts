@@ -4,6 +4,7 @@ import {
   MAX_DESCRIPTOR,
   OpenDescription,
   descriptorKernelFd,
+  isKernelSocket,
   type Descriptor,
 } from "../../core/descriptors.js";
 import {
@@ -190,7 +191,7 @@ export function snapshot(
 export function checkInheritedDescriptor(table: DescriptorTable, fd: number): void {
   const source = table.get(fd);
   if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`);
-  if (source.resource.kind === NodeKinds.SOCKET && descriptorKernelFd(source) === undefined)
+  if (source.resource.kind === NodeKinds.SOCKET && !isKernelSocket(source))
     throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
 }
 
@@ -246,13 +247,16 @@ function descriptorForProcess(
   )
     return source;
   const owned = resource.forProcess(pid);
-  const target =
+  // Only the description, resource and rights travel: the parent binding's slot handle and table
+  // ownership belong to the parent's endpoint, not this process's.
+  const target: Descriptor =
     owned === resource
       ? source
       : {
-          ...source,
-          resource: owned,
           description: new OpenDescription(owned, () => owned.close?.()),
+          resource: owned,
+          rightsBase: source.rightsBase,
+          rightsInheriting: source.rightsInheriting,
         };
   if (owned.revoke) revocations.add(() => owned.revoke!());
   return target;
@@ -269,11 +273,11 @@ export function inheritSpawnDescriptors(
   const inherited = new Map<OpenDescription, Descriptor>();
   for (const binding of bindings) {
     const source = parentDescriptors.get(binding.parent)!;
-    if (
-      source.resource.kind !== NodeKinds.PIPE &&
-      source.resource.kind !== NodeKinds.TERMINAL &&
-      descriptorKernelFd(source) !== undefined
-    ) {
+    const kernelResource =
+      source.resource.kind === NodeKinds.FILE ||
+      source.resource.kind === NodeKinds.DIRECTORY ||
+      isKernelSocket(source);
+    if (kernelResource && descriptorKernelFd(source) !== undefined) {
       descriptors.inherit(binding.child, source);
       continue;
     }
@@ -283,7 +287,8 @@ export function inheritSpawnDescriptors(
       inherited.set(source.description, target);
     }
     descriptors.inherit(binding.child, {
-      ...target,
+      description: target.description,
+      resource: target.resource,
       rightsBase: source.rightsBase,
       rightsInheriting: source.rightsInheriting,
     });

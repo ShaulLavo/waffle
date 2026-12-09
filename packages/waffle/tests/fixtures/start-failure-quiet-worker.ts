@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./kernel-less-filesystem.js";
 import { bootstrap, type RuntimeWorkerRequest } from "../../browser/worker.js";
 
 export interface QuietFailureRequest extends RuntimeWorkerRequest {
@@ -12,6 +13,7 @@ declare const self: {
 self.onmessage = ({ data }) => {
   void bootstrap(data, {
     setup({ fs }) {
+      detachKernelDescriptors(fs);
       fs.preopen = () => 1;
       fs.retain = (handle) => handle;
       fs.release = () => {};
