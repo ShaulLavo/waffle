@@ -4,11 +4,6 @@
       "key": "scattered-string-domain .::error",
       "allowance": 20,
       "reason": "raw \"error\" literals predate scattered-string-domain; move them into a named const domain"
-    },
-    {
-      "key": "scattered-string-domain .::exec",
-      "allowance": 5,
-      "reason": "raw \"exec\" literals predate scattered-string-domain; move them into a named const domain"
     }
   ]
 }
