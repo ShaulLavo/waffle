@@ -78,6 +78,8 @@ export interface RuntimeChild {
   attachments?: ThreadAttachmentEpoch;
   /** The main thread's revocation settlement, once started; `revoked` once it settled. */
   revocation?: Promise<void>;
+  /** A provider's synchronous refusal of that revocation, rethrown to the registered revoker. */
+  revocationRefusal?: { readonly error: unknown };
   revoked?: boolean;
   graphics?: GraphicsGrant;
   cleanup?(): void;

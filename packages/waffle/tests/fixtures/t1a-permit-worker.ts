@@ -13,7 +13,7 @@ if (!port) throw new Error("missing owned parent port");
 const { lane, transport, guest, entered } = workerData as {
   readonly lane: SharedArrayBuffer;
   readonly transport?: WorkerProcessTransport;
-  readonly guest?: Uint8Array;
+  readonly guest?: Uint8Array<ArrayBuffer>;
   readonly entered?: Int32Array;
 };
 const row = transport ? workerProcessState(transport) : undefined;

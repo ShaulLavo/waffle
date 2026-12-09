@@ -931,8 +931,9 @@ export class ProcessImages {
       child.attachments = attachments;
       posted = attachments.attach(MAIN_THREAD);
       connection = posted[AttachmentName.FS] as FilesystemConnection;
-      // Starts the settlement; the image fence and the physical stop join it.
-      context.registerRevocation(() => void this.revokeAttachments(child));
+      // Starts the settlement, which the image fence and the physical stop join. A provider's
+      // synchronous refusal fails this required revocation.
+      context.registerRevocation(() => this.revokeAttachmentsNow(child));
       workerImage.construct(
         this.owners.workers,
         options.worker,
@@ -1273,12 +1274,35 @@ export class ProcessImages {
     );
   }
   private revokeAttachments(child: RuntimeChild): Promise<void> | undefined {
+    try {
+      this.revokeAttachmentsNow(child);
+    } catch {
+      // The settlement carries the refusal to the fence and the stop that join it.
+    }
+    return child.revocation;
+  }
+  /**
+   * Start the revocation, or join the one already started. A provider's synchronous refusal is
+   * rethrown to every caller, whichever started it, so the registered revocation fails.
+   */
+  private revokeAttachmentsNow(child: RuntimeChild): void {
     const attachments = child.attachments;
-    if (child.revocation || !attachments) return child.revocation;
-    const revocation = (child.revocation = attachments.revoke(MAIN_THREAD).then(() => {
+    if (!child.revocation && attachments)
+      child.revocation = this.startRevocation(child, attachments);
+    if (child.revocationRefusal) throw child.revocationRefusal.error;
+  }
+  private startRevocation(child: RuntimeChild, attachments: ThreadAttachmentEpoch): Promise<void> {
+    let settlement: Promise<void>;
+    try {
+      settlement = attachments.revoke(MAIN_THREAD);
+    } catch (error) {
+      child.revocationRefusal = { error };
+      settlement = attachments.revoke(MAIN_THREAD);
+    }
+    const revocation = settlement.then(() => {
       child.revoked = true;
-    }));
-    // A failed step fails the fence and the stop that join it; a revocation hook only starts it.
+    });
+    // A failed step fails the fence and the stop that join it.
     revocation.catch(() => {});
     return revocation;
   }

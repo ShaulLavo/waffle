@@ -133,12 +133,14 @@ export class ThreadAttachmentEpoch {
    * that needs the thread's own stop (pins drop on the stop witness, in `detach`). Every
    * provider is revoked even when one refuses; once all settled, the settlement rejects with
    * the refusals, synchronous or not, so a fence that joins it fails as the failed step would.
-   * A later call returns the same settlement.
+   * The first synchronous refusal is also rethrown at once, for a revoker whose own failure it
+   * is; a later call returns the same settlement.
    */
   revoke(thread: AttachedThread): Promise<void> {
     const settled = this.#settlements.get(thread.tid);
     if (settled) return settled;
     const byProvider = new Map<string, Promise<void>>();
+    const refusals: unknown[] = [];
     for (const state of this.#providers) {
       const entry = state.threads.get(thread.tid);
       if (entry?.step !== AttachmentStep.ATTACHED) continue;
@@ -147,6 +149,7 @@ export class ThreadAttachmentEpoch {
       try {
         settled = Promise.resolve(state.provider.revoke(thread));
       } catch (error) {
+        refusals.push(error);
         settled = Promise.reject(error);
       }
       // The whole settlement carries the failure; a joined provider settlement rethrows it.
@@ -156,6 +159,9 @@ export class ThreadAttachmentEpoch {
     const settlement = Promise.allSettled(byProvider.values()).then(rejectRevokeFailures);
     this.#settlements.set(thread.tid, settlement);
     this.#providerSettlements.set(thread.tid, byProvider);
+    if (refusals.length) settlement.catch(() => {});
+    if (refusals.length === 1) throw refusals[0];
+    if (refusals.length > 1) throw new AggregateError(refusals, "thread attachment revoke failed");
     return settlement;
   }
 

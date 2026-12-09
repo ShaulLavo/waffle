@@ -306,33 +306,49 @@ function outcomeTag(kind: ProcessExit["kind"]): bigint {
   if (kind === "exited") return 1n;
   return kind === "signaled" ? 2n : 3n;
 }
-/** The largest exit code a row's arbiter selection carries; larger ones keep their low byte. */
-const SELECTABLE_EXIT_CODE_LIMIT = SELECTION_LIMIT >> 3;
+/**
+ * The selection of a result too wide for the arbiter's payload (a negative or `2^26`+ exit
+ * code): the claimant that made it publishes its own value, and a later claimant waits for that
+ * publication. Every other selection is below it.
+ */
+const OVERSIZED_SELECTION = SELECTION_LIMIT - 1;
 const START_FAILED_TAG = 3n;
-const SIGKILL_OUTCOME = (BigIntConstructor(Signal.SIGKILL) << 3n) | 2n;
+/** `exited 126`: a startup failure that lost the race with executable entry. */
+const ENTERED_FAILURE_OUTCOME = (126n << 3n) | 1n;
 
-function terminalValue(
-  word: OutcomeWord,
-  result: Pick<ProcessExit, "kind" | "code">,
-  localSignal: boolean,
-): bigint {
+function terminalValue(result: Pick<ProcessExit, "kind" | "code">, localSignal: boolean): bigint {
   if (!numberIsSafeInteger(result.code))
     throw new RangeError("process outcome code must be a safe integer");
   if (result.kind === "start-failed") startFailureName(result.code);
   if (result.kind === "signaled" && (result.code < 0 || result.code > 255))
     throw new RangeError("process signal outcome code must be between 0 and 255");
-  let code = result.code;
-  // The status a parent sees keeps only the low byte of an exit code, as in POSIX `exit`.
-  if (arbiterOf(word) && (code < 0 || code >= SELECTABLE_EXIT_CODE_LIMIT)) code &= 0xff;
   const scopeBit = result.kind === "signaled" && localSignal ? SIGNAL_SCOPE_LOCAL : 0n;
-  return (BigIntConstructor(code) << 3n) | outcomeTag(result.kind) | scopeBit;
+  return (BigIntConstructor(result.code) << 3n) | outcomeTag(result.kind) | scopeBit;
+}
+/** The arbiter selection standing for terminal `value`. */
+function selectionOf(value: bigint): number {
+  return value > 0n && value < BigIntConstructor(OVERSIZED_SELECTION)
+    ? NumberConstructor(value)
+    : OVERSIZED_SELECTION;
+}
+/**
+ * The published outcome of an oversized selection another claimant made. It publishes in the
+ * same synchronous sequence as its selection and never blocks between them, so this waits out
+ * at most that sequence.
+ */
+function awaitOversized(word: OutcomeWord): bigint {
+  for (;;) {
+    const current = load(word);
+    if ((current & 3n) !== 0n) return current;
+  }
 }
 function arbiterOf(word: OutcomeWord): ControlCells | undefined {
   return isInstance(word, OutcomeCell) ? word.arbiter : undefined;
 }
 /**
  * Publish a selected terminal `value` unless an outcome is already terminal. A start failure
- * selected while executable entry committed publishes SIGKILL: the image entered first.
+ * selected while executable entry committed publishes `exited 126`: the image entered first,
+ * so the failure is an ordinary execution failure, as the supervisor records one.
  */
 function publishTerminal(
   word: OutcomeWord,
@@ -343,7 +359,7 @@ function publishTerminal(
     if ((previous & 3n) !== 0n) return { encoded: previous, published: false };
     const started = previous & STARTED;
     const entered = started !== 0n && (value & 3n) === START_FAILED_TAG;
-    const encoded = (entered ? SIGKILL_OUTCOME : value) | started;
+    const encoded = (entered ? ENTERED_FAILURE_OUTCOME : value) | started;
     const observed = atomicsCompareExchange(cells(word), 0, previous, encoded);
     if (isInstance(word, OutcomeCell)) word.check();
     if (observed === previous) return { encoded, published: true };
@@ -354,7 +370,8 @@ function publishSelected(word: OutcomeWord): boolean {
   const arbiter = arbiterOf(word);
   const selection = arbiter ? arbiterSelection(arbiter) : undefined;
   if (selection === undefined) return false;
-  publishTerminal(word, BigIntConstructor(selection));
+  // An oversized selection's own claimant publishes it.
+  if (selection !== OVERSIZED_SELECTION) publishTerminal(word, BigIntConstructor(selection));
   return true;
 }
 /**
@@ -370,9 +387,11 @@ export function selectOutcome(
   if (!arbiter) return null;
   const current = load(word);
   if ((current & 3n) !== 0n) return decodeOutcome(current);
-  const value = terminalValue(word, result, false);
+  const value = terminalValue(result, false);
+  const { selection, own } = selectArbiterExit(arbiter, selectionOf(value));
+  if (own) return decodeOutcome(value);
   return decodeOutcome(
-    BigIntConstructor(selectArbiterExit(arbiter, NumberConstructor(value)).selection),
+    selection === OVERSIZED_SELECTION ? awaitOversized(word) : BigIntConstructor(selection),
   );
 }
 /**
@@ -390,21 +409,25 @@ export function claimOutcome(
   diagnostic?: string,
   localSignal = false,
 ): ProcessExit {
-  const value = terminalValue(word, result, localSignal);
+  const value = terminalValue(result, localSignal);
   const current = load(word);
   if ((current & 3n) !== 0n) return decodeOutcome(current);
   if (result.kind === "start-failed" && current & STARTED)
     throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
   const arbiter = arbiterOf(word);
-  const selection = arbiter ? selectArbiterExit(arbiter, NumberConstructor(value)) : undefined;
+  const selection = arbiter ? selectArbiterExit(arbiter, selectionOf(value)) : undefined;
+  if (selection && !selection.own && selection.selection === OVERSIZED_SELECTION)
+    return decodeOutcome(awaitOversized(word));
   const { encoded, published } = publishTerminal(
     word,
-    selection ? BigIntConstructor(selection.selection) : value,
+    selection && !selection.own ? BigIntConstructor(selection.selection) : value,
   );
-  if (selection ? selection.own : published) {
-    if ((encoded & 3n) === START_FAILED_TAG) publishDiagnostic(word, diagnostic ?? "");
-    onClaim?.();
-  }
+  if (!(selection ? selection.own : published)) return decodeOutcome(encoded);
+  // This claimant's own start failure lost to entry after all: refuse it as a late one.
+  if ((value & 3n) === START_FAILED_TAG && encoded !== value)
+    throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
+  if ((encoded & 3n) === START_FAILED_TAG) publishDiagnostic(word, diagnostic ?? "");
+  onClaim?.();
   return decodeOutcome(encoded);
 }
 

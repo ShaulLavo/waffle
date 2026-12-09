@@ -3044,9 +3044,9 @@ for (const publication of ["published", "disabled"] as const)
     const timers = unwindTimers({ hold: true });
     try {
       const stopping = stop();
-      await until(() => timers.held() === 1);
       if (publication === "published") {
-        // The guest's report ends the wait; the held unwind timer never has to run out.
+        // The guest's report ends the stop, possibly before the unwind wait is armed; the held
+        // unwind timer never runs out.
         await until(() => worker.stops === 1);
         await stopping;
         expect(worker.stops).toBe(1);
@@ -3056,6 +3056,7 @@ for (const publication of ["published", "disabled"] as const)
         });
         return;
       }
+      await until(() => timers.held() === 1);
       await Bun.sleep(20);
       expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
       expect(worker.stops).toBe(0);

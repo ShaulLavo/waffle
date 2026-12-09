@@ -141,9 +141,9 @@ export async function measureSpawnLatency(
       throw new Error(`spawn-latency wrote ${stdout.bytes.byteLength} bytes`);
     const { spawn, exited, started } = spans(stdout.bytes, options.spawns, entry);
     const memoryBytes = await options.memory?.();
-    const entered = entry
-      ? entrySpans(started, await runtime.filesystem.readFile(SPAWN_LATENCY_ENTRY_LOG))
-      : undefined;
+    const log = entry ? await runtime.filesystem.readFile(SPAWN_LATENCY_ENTRY_LOG) : undefined;
+    if (entry && !log) throw new Error("spawn-latency children logged no entry");
+    const entered = log ? entrySpans(started, log) : undefined;
     return {
       spawns: options.spawns,
       spawnMedianUs: Math.round(percentile(spawn, 0.5)),

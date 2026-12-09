@@ -370,6 +370,11 @@ export class InProcessOwnerWorker {
     this.held ??= [];
   }
 
+  /** Whether a held message of `type` waits for `deliver`. */
+  holds(type: OwnerPageMessage["type"]): boolean {
+    return this.held?.some((message) => message.type === type) ?? false;
+  }
+
   /** Resolves once the page has received every held payload. */
   deliver(): Promise<void> {
     const held = this.held ?? [];
@@ -427,6 +432,9 @@ export function inProcessOwner(options: InProcessOwnerOptions = {}) {
     hold() {
       holding = true;
       workers.at(-1)?.hold();
+    },
+    holds(type: OwnerPageMessage["type"]): boolean {
+      return workers.at(-1)?.holds(type) ?? false;
     },
     deliver(): Promise<void> {
       holding = false;

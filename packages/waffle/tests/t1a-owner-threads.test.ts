@@ -191,17 +191,17 @@ describe("process arbiter", () => {
     expect(readOutcome(row.signals.outcome)).toMatchObject(KILLED);
   });
 
-  test("exit codes outside the selection keep their low byte, as a parent's status does", () => {
+  test("an exit code too wide for the selection keeps its value and its first-claim ownership", () => {
     const { row } = process();
-    expect(claimOutcome(row.signals.outcome, { kind: "exited", code: 2 ** 30 + 7 })).toMatchObject({
-      kind: "exited",
-      code: 7,
-    });
+    const wide = { kind: "exited", code: Number.MAX_SAFE_INTEGER } as const;
+    expect(claimOutcome(row.signals.outcome, wide)).toMatchObject(wide);
+    // A later claimant gets the oversized selection's published value, not its own.
+    expect(claimOutcome(row.signals.outcome, KILLED)).toMatchObject(wide);
+    expect(selectOutcome(row.signals.outcome, { kind: "exited", code: 3 })).toMatchObject(wide);
+    expect(markStarted(row.signals.outcome)).toBe(false);
     const other = process();
-    expect(claimOutcome(other.row.signals.outcome, { kind: "exited", code: -1 })).toMatchObject({
-      kind: "exited",
-      code: 255,
-    });
+    const negative = { kind: "exited", code: -1 } as const;
+    expect(claimOutcome(other.row.signals.outcome, negative)).toMatchObject(negative);
   });
 
   test("T-I9: proc_exit selects its code before cleanup, and a kill in that window keeps it", async () => {
@@ -689,7 +689,7 @@ describe("thread attachment lifecycle", () => {
           register: () => {
             throw new Error("owner refused");
           },
-          retire: () => false,
+          retire: () => undefined,
           stopped() {},
         }),
       ],
@@ -800,7 +800,7 @@ describe("thread attachment lifecycle", () => {
     expect(graphics.closes).toBe(1);
   });
 
-  test("a synchronous revoke refusal rejects the settlement after every provider was revoked", async () => {
+  test("a synchronous revoke refusal is rethrown and rejects the settlement after every provider was revoked", async () => {
     const revoked: string[] = [];
     const provider = (name: string, refuse: boolean): ThreadAttachmentProvider => ({
       name,
@@ -817,8 +817,9 @@ describe("thread attachment lifecycle", () => {
       () => {},
     );
     epoch.attach({ tid: 1 });
-    const settlement = epoch.revoke({ tid: 1 });
+    expect(() => epoch.revoke({ tid: 1 })).toThrow("fs revoke failed");
     expect(revoked).toEqual(["fs", "owner"]);
+    const settlement = epoch.revoke({ tid: 1 });
     expect(epoch.revoke({ tid: 1 })).toBe(settlement);
     await expect(settlement).rejects.toThrow("fs revoke failed");
   });
