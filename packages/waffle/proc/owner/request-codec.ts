@@ -11,6 +11,7 @@ import {
 } from "../intrinsics.ts";
 import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
 import { isInteger, Reader, Writer } from "./wire-io.js";
+import { PipeMode } from "../pipe/control.js";
 import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js";
 import type { OpenOptions } from "../../vfs/types.js";
 import {
@@ -422,8 +423,8 @@ function readValue(reader: Reader, depth: number): unknown {
 
 function writePipe(writer: Writer, pipe: WirePipe): void {
   writer.string(pipe.pipeId);
-  if (pipe.mode !== "read" && pipe.mode !== "write") throw malformed();
-  writer.u8(pipe.mode === "read" ? 0 : 1);
+  if (pipe.mode !== PipeMode.READ && pipe.mode !== PipeMode.WRITE) throw malformed();
+  writer.u8(pipe.mode === PipeMode.READ ? 0 : 1);
   writer.u32(pipe.slot);
   writer.u32(pipe.incarnation);
 }
@@ -434,7 +435,7 @@ function readPipe(reader: Reader): WirePipe {
   if (mode > 1) throw malformed();
   return {
     pipeId,
-    mode: mode === 0 ? "read" : "write",
+    mode: mode === 0 ? PipeMode.READ : PipeMode.WRITE,
     slot: reader.u32(),
     incarnation: reader.u32(),
   };

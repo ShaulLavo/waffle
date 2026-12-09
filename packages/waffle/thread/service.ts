@@ -16,7 +16,7 @@ import {
   type VfsConnection,
 } from "../vfs/runtime-bridge.ts";
 import { VfsGuestClient } from "../vfs/transport/guest-client.ts";
-import { atomicsLoad, atomicsWaitAsyncFor } from "../proc/intrinsics.ts";
+import { atomicsLoad, atomicsWaitAsyncFor, objectFreeze } from "../proc/intrinsics.ts";
 import {
   ThreadOp,
   type CallKey,
@@ -88,6 +88,15 @@ function operationRight(kind: ThreadOperation["kind"]): bigint {
 }
 
 /** Internal embedding only. Its owner must drain before the filesystem reap fence. */
+/** The remote filesystem calls a thread operation issues on its lane. */
+const FsCall = objectFreeze({
+  STAT: "stat",
+  SEEK: "seek",
+  READ: "read",
+  WRITE: "write",
+  APPEND: "append",
+} as const);
+
 export class ThreadService {
   private readonly active = new Set<Promise<ThreadResult>>();
   private readonly operations = new Set<Operation>();
@@ -326,12 +335,16 @@ export class ThreadService {
     this.live();
     const request = operation.request;
     if (request.kind === ThreadOp.Tell) {
-      const pos: bigint = await this.request(operation, "seek", [resource.handle, 0n, "current"]);
+      const pos: bigint = await this.request(operation, FsCall.SEEK, [
+        resource.handle,
+        0n,
+        "current",
+      ]);
       this.live();
       return { kind: "ok", value: cursorValue(pos) };
     }
     if (request.kind === ThreadOp.Seek) {
-      const next: bigint = await this.request(operation, "seek", [
+      const next: bigint = await this.request(operation, FsCall.SEEK, [
         resource.handle,
         BigInt(request.offset),
         request.whence,
@@ -346,7 +359,7 @@ export class ThreadService {
       request.spans.reduce((total, span) => total + span.length, 0),
     );
     if (request.kind === ThreadOp.Read) {
-      const bytes: Uint8Array = await this.request(operation, "read", [
+      const bytes: Uint8Array = await this.request(operation, FsCall.READ, [
         resource.handle,
         count,
         position,
@@ -358,7 +371,7 @@ export class ThreadService {
     const data = this.gather(request.spans, count);
     const written: number = await this.request(
       operation,
-      "write",
+      FsCall.WRITE,
       [resource.handle, position],
       data,
     );
@@ -396,24 +409,24 @@ export class ThreadService {
     const fs = this.options.filesystem;
     const client = this.threadClients.get(operation.tid)?.client;
     const bytes = data ?? new Uint8Array(0);
-    if (name === "stat") return fs.statAsync(args[0] as number, client);
-    if (name === "seek")
+    if (name === FsCall.STAT) return fs.statAsync(args[0] as number, client);
+    if (name === FsCall.SEEK)
       return fs.seekAsync(
         args[0] as number,
         args[1] as bigint,
         args[2] as "set" | "current" | "end",
         client,
       );
-    if (name === "read")
+    if (name === FsCall.READ)
       return fs.readAsync(
         args[0] as number,
         args[1] as number,
         args[2] as number | undefined,
         client,
       );
-    if (name === "write")
+    if (name === FsCall.WRITE)
       return fs.writeAsync(args[0] as number, bytes, args[1] as number | undefined, client);
-    if (name === "append") return fs.appendAsync(args[0] as number, bytes, client);
+    if (name === FsCall.APPEND) return fs.appendAsync(args[0] as number, bytes, client);
     return Promise.reject(new FilesystemError(58, `Unsupported thread op: ${name}`));
   }
 
@@ -422,7 +435,7 @@ export class ThreadService {
     const resource = operation.pin.resource;
     if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY)
       return { kind: "ok", value: { stream: filetypes[resource.kind] } };
-    const value = await this.request(operation, "stat", [resource.handle]);
+    const value = await this.request(operation, FsCall.STAT, [resource.handle]);
     this.live();
     return { kind: "ok", value };
   }

@@ -58,7 +58,7 @@ import {
 } from "./errno-map.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { SLOT_CLOSED } from "../../core/slot-closed.js";
-import { WatchBatchKind } from "../../core/watch-batch-kind.js";
+import { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js";
 export { wasiErrnoFromError as mapErrno };
 
 /**
@@ -606,7 +606,7 @@ export function createVfsWatchAdapter(
     return decodeWatchBatch(JSON.parse(decoder.decode(reply.payload)));
   };
   const drainEntry = (entry: SerializedGuestWatchEntry): WatchDrainResult["entries"][number] => {
-    if (entry.kind !== "read") return { id: entry.id, batch: decodeWatchBatch(entry) };
+    if (entry.kind !== WatchDrainKind.READ) return { id: entry.id, batch: decodeWatchBatch(entry) };
     try {
       return { id: entry.id, batch: read(entry.id) };
     } catch (error) {

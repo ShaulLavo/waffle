@@ -12,7 +12,7 @@ import type {
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { LANE_PAYLOAD_BYTES, StatFlagBit, VfsOpcode, wakeWatchWaiters } from "./lane-layout.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
-import { WatchBatchKind } from "../../core/watch-batch-kind.js";
+import { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js";
 
 const utf8Encoder = new TextEncoder();
 /** Unread events one guest watch holds before it reports overflow (the guest then ends it). */
@@ -65,7 +65,7 @@ interface TakenWatchBatch {
 }
 
 /** The next event fits only a WATCH_READ reply of its own. */
-const NEEDS_READ = "read";
+const NEEDS_READ = WatchDrainKind.READ;
 
 const jsonBytes = (value: unknown) => utf8Encoder.encode(JSON.stringify(value)).byteLength;
 /** WATCH_READ replies with one bare batch: `{"kind":"events","events":[…]}`. */
