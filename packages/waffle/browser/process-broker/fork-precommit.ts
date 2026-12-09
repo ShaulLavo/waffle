@@ -1,3 +1,4 @@
+import { WASM_MEMORY_NAME, WasmJsKind } from "../../memory/wasm-format.js";
 import { FilesystemError } from "../../core/filesystem.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "../../proc/exec.js";
 import { isSharedArrayBuffer } from "../../proc/intrinsics/host.js";
@@ -71,7 +72,7 @@ export function validateForkExecModule(module: WebAssembly.Module, name: string)
   let hasMemory = false;
   for (const entry of WebAssembly.Module.exports(module)) {
     if (entry.name === "_start" && entry.kind === "function") hasStart = true;
-    if (entry.name === "memory" && entry.kind === "memory") hasMemory = true;
+    if (entry.name === WASM_MEMORY_NAME && entry.kind === WasmJsKind.Memory) hasMemory = true;
   }
   if (!hasStart) throw new ExecutableFormatError(`${name} does not export a callable _start`);
   if (!hasMemory) throw new ExecutableFormatError(`${name} does not export a linear memory`);

@@ -1,3 +1,4 @@
+import { WasmJsKind } from "../memory/wasm-format.js";
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js";
 export { preview1Executor } from "./worker/preview1.js";
 
@@ -1108,7 +1109,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     // Snapshot before a hook can mutate in place; memory replacement cannot preserve those views.
     const memories = executor.imports
       ? WebAssembly.Module.imports(req.module)
-          .filter((entry) => entry.kind === "memory")
+          .filter((entry) => entry.kind === WasmJsKind.Memory)
           .map((entry) => ({ ...entry, memory: imports[entry.module]?.[entry.name] }))
       : undefined;
     // A custom executor may add imports for modules other than req.module. Observe the
