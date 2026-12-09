@@ -42,7 +42,7 @@ interface CommandRootState {
 
 /** Command directories own transfer joins and job collection until their root retires. */
 export class CommandScopes {
-  #roots?: Map<number, CommandRootState>;
+  readonly #roots = new Map<number, CommandRootState>();
 
   register(
     transport: WorkerProcessTransport,
@@ -73,7 +73,7 @@ export class CommandScopes {
       pipeRegistry: registry.handle(),
       ttyTable: { buffer: ttyTable },
     };
-    (this.#roots ??= new Map()).set(transport.pid, {
+    this.#roots.set(transport.pid, {
       root: transport,
       programs,
       pending: new Set(),
@@ -101,24 +101,24 @@ export class CommandScopes {
 
   /** Whether `pid` was a live command root. */
   delete(pid: number): boolean {
-    return this.#roots?.delete(pid) ?? false;
+    return this.#roots.delete(pid);
   }
 
   clear(): void {
-    this.#roots?.clear();
+    this.#roots.clear();
   }
 
   /** Every live command root's own transport. */
   roots(): WorkerProcessTransport[] {
-    return Array.from(this.#roots?.values() ?? [], (scope) => scope.root);
+    return Array.from(this.#roots.values(), (scope) => scope.root);
   }
 
   rootFor(pid: number): WorkerProcessTransport | undefined {
-    return this.#roots?.get(pid)?.root;
+    return this.#roots.get(pid)?.root;
   }
 
   programsFor(pid: number | undefined): CommandPrograms | undefined {
-    return pid === undefined ? undefined : this.#roots?.get(pid)?.programs;
+    return pid === undefined ? undefined : this.#roots.get(pid)?.programs;
   }
 
   contains(transport: WorkerProcessTransport): boolean {
@@ -131,7 +131,7 @@ export class CommandScopes {
   }
 
   *cleanupFences(): Iterable<{ pending: Promise<unknown>; failure(): Error | undefined }> {
-    for (const scope of this.#roots?.values() ?? []) {
+    for (const scope of this.#roots.values()) {
       yield {
         pending: Promise.all(scope.pending),
         failure: () => this.commandCleanupFailure(scope),
@@ -140,7 +140,7 @@ export class CommandScopes {
   }
 
   private commandScope(transport: WorkerProcessTransport): CommandRootState | undefined {
-    if (!this.#roots?.size) return;
+    if (!this.#roots.size) return;
     let rootPid: number;
     try {
       rootPid = workerProcessState(transport).rootPid;
@@ -213,7 +213,7 @@ export class CommandScopes {
   }
 
   stop(root: WorkerProcessTransport, revoke: (pid: number, directory: string) => void): void {
-    const scope = this.#roots?.get(root.pid);
+    const scope = this.#roots.get(root.pid);
     if (!scope || scope.stopped) return;
     scope.stopped = true;
     this.stopCommandMembers(root, revoke);
@@ -225,7 +225,7 @@ export class CommandScopes {
     jobId: number,
     revoke: (pid: number, directory: string) => void,
   ): void {
-    if (!this.#roots?.has(root.pid)) return;
+    if (!this.#roots.has(root.pid)) return;
     this.stopCommandMembers(root, revoke, jobId);
     wakeWorkerProcess(root);
   }
@@ -264,7 +264,7 @@ export class CommandScopes {
     pump: () => void,
     pendingOutput: () => number | undefined,
   ): boolean {
-    const scope = this.#roots?.get(root.pid);
+    const scope = this.#roots.get(root.pid);
     if (!scope || !supervisor) throw new Error("Command root is not admitted");
     const version = idleDirectoryAdmission(root.directory);
     if (scope.stopped) this.stopCommandMembers(root, revoke);
@@ -296,7 +296,7 @@ export class CommandScopes {
     revoke: (pid: number, directory: string) => void,
     pump: () => void,
   ): boolean {
-    const scope = this.#roots?.get(root.pid);
+    const scope = this.#roots.get(root.pid);
     if (!scope || !supervisor) throw new Error("Command root is not admitted");
     if (jobStopped) this.stopCommandMembers(root, revoke, jobId);
     pump();

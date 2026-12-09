@@ -256,6 +256,7 @@ export class Wasi {
       memory: undefined!,
       openTtyDevice: opts.openTtyDevice,
       explicitMachineId,
+      posixLockedHandles: new Set(),
     };
     // Preopens are contiguous from fd 3 in the absence of bindings, and fill only the
     // lowest gaps that incoming child targets do not reserve. This keeps libc discovery
@@ -355,7 +356,7 @@ export class Wasi {
   /** Release all POSIX process-scoped byte-range locks held by this guest. */
   releasePosixLocks(): void {
     const locked = this.state.posixLockedHandles;
-    if (!locked || locked.size === 0) return;
+    if (locked.size === 0) return;
     const handles = Array.from(locked);
     locked.clear();
     const pid = this.opts.pid ?? 1;
@@ -367,7 +368,7 @@ export class Wasi {
   /** Suppress per-descriptor POSIX lock release during thread-member teardown. */
   suppressPosixClose(): void {
     this.descriptors.setOnClose(undefined);
-    this.state.posixLockedHandles?.clear();
+    this.state.posixLockedHandles.clear();
   }
 
   /** runtime_proc uses positive errno and checks output memory before changing the inode. */
