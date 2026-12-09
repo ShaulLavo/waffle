@@ -6,7 +6,12 @@ import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { isNativeError } from "node:util/types";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import type { AttachedConnection, CommandFailure } from "./framework-types.js";
+import type {
+  AttachedConnection,
+  CommandFailure,
+  SafariRequested,
+  SafariReturned,
+} from "./framework-types.js";
 import { parseCapabilities } from "./framework-validation.js";
 import { openSync, closeSync, fchmodSync } from "node:fs";
 import { join } from "node:path";
@@ -21,6 +26,7 @@ import {
   type DriverObservation,
   type DriverObservationBinding,
   type CleanupStep,
+  type ObservationOwner,
 } from "./driver.js";
 import { record, type HostKey } from "./protocol.js";
 import { commandMethod, commandPath } from "./framework-queue.js";
@@ -288,10 +294,42 @@ const processHost: SafariHost = {
   now: () => performance.now(),
   fetch: (input, init) => fetch(input, init),
 };
+/** A WebDriver session that already exists at a loopback endpoint. */
+type SafariSession = {
+  readonly endpoint: string;
+  readonly id: string;
+  /** The session's validated capabilities; without them the session cannot be observed or attached. */
+  readonly capabilities?: SafariReturned;
+};
 export type SafariDriverOptions = Partial<SafariHost> & {
   readonly inspectorReceipt?: string;
   readonly driverLogPath?: string;
+  /** Drive this session instead of creating one; `stop` still deletes it. */
+  readonly session?: SafariSession;
+  /**
+   * Starts a WebDriver listener for `start` and returns its loopback endpoint. Without it, `start`
+   * launches `/usr/bin/safaridriver` and confirms its listener association.
+   */
+  readonly launcher?: (signal: AbortSignal) => Promise<string>;
+  /** Observations this driver owns from the start and retires when it stops. */
+  readonly observations?: ReadonlyMap<string, ObservationOwner>;
 };
+/** Parses an explicit loopback HTTP origin, the only WebDriver endpoint the driver accepts. */
+function loopbackEndpoint(endpoint: string): URL {
+  const url = new URL(endpoint);
+  if (
+    url.protocol !== "http:" ||
+    url.hostname !== "127.0.0.1" ||
+    !url.port ||
+    url.pathname !== "/" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  )
+    throw new Error("Control endpoint must be an explicit loopback HTTP port");
+  return url;
+}
 export class SafariDriver implements Driver {
   readonly startupTimeoutMs = launcherStartupTimeoutMs + sessionCreationTimeoutMs + 5000;
   private child: ChildProcess | undefined;
@@ -307,6 +345,7 @@ export class SafariDriver implements Driver {
   private readonly host: SafariHost;
   private readonly inspectorReceipt: string | undefined;
   private readonly driverLogPath: string | undefined;
+  private readonly launcher: ((signal: AbortSignal) => Promise<string>) | undefined;
   constructor(
     private readonly udid: string,
     private readonly scratch: string,
@@ -322,9 +361,16 @@ export class SafariDriver implements Driver {
     this.inspectorReceipt =
       options.inspectorReceipt ?? process.env.WAFFLE_SAFARI_INSPECTOR_ENDPOINT;
     this.driverLogPath = options.driverLogPath;
+    this.launcher = options.launcher;
+    this.observations = new Map(options.observations);
+    if (!options.session) return;
+    const { endpoint, id, capabilities } = options.session;
+    this.useEndpoint(endpoint);
+    this.session = id;
+    if (capabilities) this.describe(id, capabilities);
   }
   private readonly observedWindows = new Map<string, string>();
-  private readonly observations = new Map<string, DriverObservation>();
+  private readonly observations: Map<string, ObservationOwner>;
   async observe(binding: DriverObservationBinding): Promise<DriverObservation> {
     if (this.observations.has(binding.expectedURL) || this.observedWindows.has(binding.window))
       throw new Error("Document generation already observed");
@@ -406,11 +452,15 @@ export class SafariDriver implements Driver {
   }
   async start(signal: AbortSignal): Promise<void> {
     await bounded(
-      this.startLauncher(AbortSignal.any([signal, this.host.timeout(launcherStartupTimeoutMs)])),
+      this.openListener(AbortSignal.any([signal, this.host.timeout(launcherStartupTimeoutMs)])),
       launcherStartupTimeoutMs,
       "driver startup",
     );
     await this.createSession(signal);
+  }
+  private async openListener(signal: AbortSignal): Promise<void> {
+    if (!this.launcher) return this.startLauncher(signal);
+    this.useEndpoint(await this.launcher(signal));
   }
   private async startLauncher(signal: AbortSignal): Promise<void> {
     this.port = await availablePort();
@@ -429,21 +479,13 @@ export class SafariDriver implements Driver {
     await this.ready(signal);
   }
   async startControl(endpoint: string, signal: AbortSignal): Promise<void> {
-    const url = new URL(endpoint);
-    if (
-      url.protocol !== "http:" ||
-      url.hostname !== "127.0.0.1" ||
-      !url.port ||
-      url.pathname !== "/" ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash
-    )
-      throw new Error("Control endpoint must be an explicit loopback HTTP port");
+    this.useEndpoint(endpoint);
+    await this.createSession(signal);
+  }
+  private useEndpoint(endpoint: string): void {
+    const url = loopbackEndpoint(endpoint);
     this.port = Number(url.port);
     this.base = url.origin;
-    await this.createSession(signal);
   }
   connection(connectionRetryTimeout = 60_000): AttachedConnection {
     if (!this.descriptor) throw new Error("No validated attached session");
@@ -464,18 +506,12 @@ export class SafariDriver implements Driver {
   }
   private async createSession(signal: AbortSignal): Promise<void> {
     this.uncertain = true;
-    const requested = {
-      browserName: "Safari",
-      platformName: "iOS",
-      "safari:useSimulator": true,
-      "safari:deviceUDID": this.udid,
-    } as const;
     const value = await this.request(
       "POST",
       "/session",
       {
         capabilities: {
-          alwaysMatch: requested,
+          alwaysMatch: this.requestedCapabilities(),
         },
       },
       signal,
@@ -489,17 +525,28 @@ export class SafariDriver implements Driver {
       record(value) ? value.capabilities : undefined,
       this.udid,
     );
-    this.descriptor = {
-      sessionId: this.session,
-      capabilities,
-      requestedCapabilities: requested,
-    };
+    this.describe(this.session, capabilities);
     await this.command(
       "POST",
       "/timeouts",
       { implicit: 0, pageLoad: navigationTimeoutMs, script: 3000 },
       signal,
     );
+  }
+  private requestedCapabilities(): SafariRequested {
+    return {
+      browserName: "Safari",
+      platformName: "iOS",
+      "safari:useSimulator": true,
+      "safari:deviceUDID": this.udid,
+    };
+  }
+  private describe(sessionId: string, capabilities: SafariReturned): void {
+    this.descriptor = {
+      sessionId,
+      capabilities,
+      requestedCapabilities: this.requestedCapabilities(),
+    };
   }
   private async observeListener(): Promise<Association | null> {
     const child = this.child;

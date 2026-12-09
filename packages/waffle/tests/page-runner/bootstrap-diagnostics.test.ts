@@ -75,8 +75,18 @@ for (const { mismatch, message, expectedCalls } of [
     const calls: string[] = [];
     const driver = new SafariDriver("cpu-device", "unused", undefined, {
       inspectorReceipt: "unused-receipt",
+      session: {
+        endpoint: "http://127.0.0.1:1",
+        id: "cpu-session",
+        capabilities: {
+          browserName: "Safari",
+          browserVersion: "26.5",
+          platformName: "iOS",
+          "safari:useSimulator": true,
+          "safari:deviceUDID": "cpu-device",
+        },
+      },
     });
-    Reflect.set(driver, "descriptor", { capabilities: { "safari:deviceUDID": "cpu-device" } });
     driver.handle = async () => {
       calls.push("handle");
       return mismatch === "handle" ? "foreign-private-window" : binding.window;

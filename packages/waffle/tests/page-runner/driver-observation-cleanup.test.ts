@@ -28,9 +28,10 @@ async function failedObservation(reason: unknown): Promise<BrowserObservation> {
 for (const reason of [undefined, null, false, 0, ""]) {
   test(`local cleanup retains falsy callback rejection ${String(reason)} and contains the browser`, async () => {
     const ledger = await failedObservation(reason);
-    const driver = new PlaywrightDriver("chromium", "/unused/no-browser");
+    const driver = new PlaywrightDriver("chromium", "/unused/no-browser", undefined, {
+      observations: new Map([["owned", ledger]]),
+    });
     const close = spyOn(BrowserRunnerLifecycle.prototype, "close").mockResolvedValue();
-    Reflect.set(driver, "observations", new Map([["owned", ledger]]));
     try {
       const result = await driver.stop();
       expect(close).toHaveBeenCalledTimes(1);
@@ -45,14 +46,20 @@ for (const reason of [undefined, null, false, 0, ""]) {
 
   test(`Safari cleanup retains falsy callback rejection ${String(reason)} and deletes its session`, async () => {
     const ledger = await failedObservation(reason);
-    const driver = new SafariDriver("10128D70-92A7-4626-9CE5-1537CF27BE84", "/unused/no-native");
     const commands: string[] = [];
-    Reflect.set(driver, "observations", new Map([["owned", ledger]]));
-    Reflect.set(driver, "session", "cpu-owned-session");
-    Reflect.set(driver, "request", async (method: string, path: string) => {
-      commands.push(`${method} ${path}`);
-      return null;
-    });
+    const driver = new SafariDriver(
+      "10128D70-92A7-4626-9CE5-1537CF27BE84",
+      "/unused/no-native",
+      undefined,
+      {
+        observations: new Map([["owned", ledger]]),
+        session: { endpoint: "http://127.0.0.1:1", id: "cpu-owned-session" },
+        async fetch(input, init) {
+          commands.push(`${init?.method} ${new URL(String(input)).pathname}`);
+          return Response.json({ value: null });
+        },
+      },
+    );
     const result = await driver.stop();
     expect(commands).toEqual(["DELETE /session/cpu-owned-session"]);
     expect(result.session.status).toBe("unconfirmed");

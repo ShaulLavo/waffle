@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { writeResult } from "@waffle-os/runtime/testing/page-runner";
-import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
+import {
+  PlaywrightDriver,
+  type PlaywrightLifecycle,
+} from "@waffle-os/runtime/testing/page-runner/playwright";
 
 for (const [specifier, suffix] of [
   ["@waffle-os/runtime/testing/page-runner", "/testing/page-runner/consumer.ts"],
@@ -22,20 +25,33 @@ for (const [specifier, suffix] of [
   assert(entry.endsWith(suffix), entry);
 }
 
-function resource(reason: unknown, label: string, closed: string[]) {
+function unlaunched(): never {
+  throw new Error("This driver never starts a browser");
+}
+/** A browser owner whose context and browser both fail to close, in that order. */
+function failingLifecycle(
+  scratch: string,
+  failures: readonly (readonly [string, Error])[],
+  closed: string[],
+): PlaywrightLifecycle {
   return {
-    creation: Promise.resolve({
-      close: async () => {
-        closed.push(label);
-        throw reason;
-      },
-    }),
-    stopped: false,
+    scratch,
+    init: unlaunched,
+    launch: unlaunched,
+    directory: unlaunched,
+    persistent: unlaunched,
+    close: async () => {
+      for (const [label] of failures) closed.push(label);
+      throw new AggregateError(
+        failures.map(([, reason]) => reason),
+        "Browser runner cleanup failed",
+      );
+    },
   };
 }
 
 const scratch = await mkdtemp(join(tmpdir(), "waffle-installed-errors-"));
-const driver = new PlaywrightDriver("firefox", scratch);
+let driver: PlaywrightDriver | undefined;
 try {
   const closed: string[] = [];
   const leaf = Object.assign(new Error("transport leaf"), { code: "TRANSPORT_CLOSED" });
@@ -59,9 +75,6 @@ try {
         ] as const,
     ),
   );
-  Reflect.set(driver, "observations", observations);
-  const lifecycle: unknown = Reflect.get(driver, "lifecycle");
-  assert(lifecycle && typeof lifecycle === "object");
   const context = new Error("context close", {
     cause: new Error("context cause", { cause: leaf }),
   });
@@ -73,8 +86,15 @@ try {
     "browser close",
     { cause: new Error("browser cause") },
   );
-  Reflect.set(lifecycle, "contexts", new Set([resource(context, "context", closed)]));
-  Reflect.set(lifecycle, "browsers", new Set([resource(browser, "browser", closed)]));
+  const lifecycle = failingLifecycle(
+    scratch,
+    [
+      ["context", context],
+      ["browser", browser],
+    ],
+    closed,
+  );
+  driver = new PlaywrightDriver("firefox", scratch, undefined, { observations, lifecycle });
   const stopping = driver.stop();
   assert.equal(driver.stop(), stopping);
   const cleanup = await stopping;
@@ -120,7 +140,7 @@ try {
   console.log("installed page-runner cleanup errors: pass");
 } finally {
   try {
-    await driver.stop();
+    await driver?.stop();
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

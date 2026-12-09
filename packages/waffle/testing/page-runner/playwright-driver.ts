@@ -16,12 +16,26 @@ import {
   type DriverPressControl,
   type DriverObservationBinding,
   type DriverObservation,
+  type ObservationOwner,
 } from "./driver.js";
 /** Reply bound for a script without an owning operation deadline, such as a liveness probe. */
 export const scriptProbeLimitMs = 3000;
+/** The browser allocations a PlaywrightDriver makes and releases. */
+export type PlaywrightLifecycle = Pick<
+  BrowserRunnerLifecycle,
+  "init" | "launch" | "directory" | "persistent" | "close" | "scratch"
+>;
+export type PlaywrightDriverOptions = {
+  /** Drive this open page as the root window instead of opening one in `start`. */
+  readonly page?: Page;
+  /** Observations this driver owns from the start and retires when it stops. */
+  readonly observations?: ReadonlyMap<string, ObservationOwner>;
+  /** Owns the browser and profile; defaults to a lifecycle whose caller handles interrupts. */
+  readonly lifecycle?: PlaywrightLifecycle;
+};
 /** Local runner regressions only. Not an iOS adapter or a replacement storage body. */
 export class PlaywrightDriver implements Driver {
-  private lifecycle = new BrowserRunnerLifecycle(600_000, undefined, undefined, "caller");
+  private readonly lifecycle: PlaywrightLifecycle;
   private context: BrowserContext | undefined;
   private page: Page | undefined;
   private readonly pages = new Map<string, Page>();
@@ -33,7 +47,15 @@ export class PlaywrightDriver implements Driver {
     private readonly engine: keyof typeof engines,
     private readonly scratch: string,
     private readonly launchArgs?: readonly string[],
-  ) {}
+    options: PlaywrightDriverOptions = {},
+  ) {
+    this.lifecycle =
+      options.lifecycle ?? new BrowserRunnerLifecycle(600_000, undefined, undefined, "caller");
+    this.observations = new Map(options.observations);
+    if (!options.page) return;
+    this.page = options.page;
+    this.pages.set("root", options.page);
+  }
   async start(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     // The host already added its own scratch directory below the supervised root.
@@ -61,7 +83,7 @@ export class PlaywrightDriver implements Driver {
       : this.lifecycle.persistent(this.engine, profile, this.launchArgs);
   }
   private readonly observedWindows = new Map<string, string>();
-  private readonly observations = new Map<string, DriverObservation>();
+  private readonly observations: Map<string, ObservationOwner>;
   async observe(binding: DriverObservationBinding): Promise<DriverObservation> {
     if (this.observations.has(binding.expectedURL) || this.observedWindows.has(binding.window))
       throw new Error("Document generation already observed");

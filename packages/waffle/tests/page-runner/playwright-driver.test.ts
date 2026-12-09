@@ -6,6 +6,7 @@ import { swiftShaderArgs } from "../gpu-browser-qualification.js";
 import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test";
 import { BrowserRunnerLifecycle, engines } from "../../testing/browser-runner-lifecycle.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
+import { fakePlaywrightPage } from "./fake-playwright-page.js";
 import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
@@ -315,13 +316,14 @@ setInterval(() => {}, 1000);
 for (const outcome of ["fulfill", "reject"] as const) {
   test(`raw evaluation survives its bounded timeout and context close until late ${outcome}`, async () => {
     const raw = Promise.withResolvers<unknown>();
-    const driver = new PlaywrightDriver("chromium", "/unused/key-control");
     let evaluations = 0;
-    Reflect.set(driver, "page", {
-      evaluate() {
-        evaluations++;
-        return raw.promise;
-      },
+    const driver = new PlaywrightDriver("chromium", "/unused/key-control", undefined, {
+      page: fakePlaywrightPage({
+        evaluate() {
+          evaluations++;
+          return raw.promise;
+        },
+      }),
     });
     const close = spyOn(BrowserRunnerLifecycle.prototype, "close").mockResolvedValue();
     let stopped = false;
@@ -352,20 +354,10 @@ for (const outcome of ["fulfill", "reject"] as const) {
 }
 
 test("observer failure does not skip the existing browser owner's containment", async () => {
-  const driver = new PlaywrightDriver("chromium", "/unused/observer-control");
+  const driver = new PlaywrightDriver("chromium", "/unused/observer-control", undefined, {
+    observations: new Map([["owned", { stop: () => Promise.reject(new Error("observer lost")) }]]),
+  });
   const closed = spyOn(BrowserRunnerLifecycle.prototype, "close").mockResolvedValue();
-  Reflect.set(
-    driver,
-    "observations",
-    new Map([
-      [
-        "owned",
-        {
-          stop: () => Promise.reject(new Error("observer lost")),
-        },
-      ],
-    ]),
-  );
   try {
     const result = await driver.stop();
     expect(closed).toHaveBeenCalledTimes(1);
@@ -438,7 +430,6 @@ test.each(["confirmed", "failed"])(
     const close = spyOn(BrowserRunnerLifecycle.prototype, "close").mockImplementation(() =>
       outcome === "failed" ? Promise.reject(lifecycle) : Promise.resolve(),
     );
-    const driver = new PlaywrightDriver("firefox", root);
     const stopped: string[] = [];
     const observations = new Map<string, { stop(): Promise<void> }>([
       [
@@ -469,7 +460,7 @@ test.each(["confirmed", "failed"])(
         },
       ],
     ]);
-    Reflect.set(driver, "observations", observations);
+    const driver = new PlaywrightDriver("firefox", root, undefined, { observations });
     try {
       const stopping = driver.stop();
       expect(driver.stop()).toBe(stopping);
@@ -507,8 +498,9 @@ test.each(["confirmed", "failed"])(
 for (const late of [false, true]) {
   test(`a short owner deadline ${late ? "still times out after" : "does not race"} the probe bound`, async () => {
     const raw = Promise.withResolvers<unknown>();
-    const driver = new PlaywrightDriver("chromium", "/unused/owner-deadline");
-    Reflect.set(driver, "page", { evaluate: () => raw.promise });
+    const driver = new PlaywrightDriver("chromium", "/unused/owner-deadline", undefined, {
+      page: fakePlaywrightPage({ evaluate: () => raw.promise }),
+    });
     try {
       const pending = driver.script(
         "return true;",
@@ -535,19 +527,20 @@ for (const late of [false, true]) {
 
 /** Runs the driver's page function in this process, standing in for the page's main world. */
 function localPage(answers: unknown[]) {
-  return {
+  return fakePlaywrightPage({
     async evaluate(pageFunction: (script: string) => unknown, script: string) {
       const answer = await pageFunction(script);
       answers.push(answer);
       return answer;
     },
-  };
+  });
 }
 
 test("script answers cross Playwright as one JSON string with WebDriver value semantics", async () => {
-  const driver = new PlaywrightDriver("chromium", "/unused/script-transport");
   const answers: unknown[] = [];
-  Reflect.set(driver, "page", localPage(answers));
+  const driver = new PlaywrightDriver("chromium", "/unused/script-transport", undefined, {
+    page: localPage(answers),
+  });
   const signal = new AbortController().signal;
   expect(
     await driver.script(
@@ -568,8 +561,9 @@ test.each([
   ["oversized", "return 'x'.repeat(4 * 1024 * 1024);", /exceeds 4 MiB/],
   ["cyclic", "const value = {}; value.self = value; return value;", /cyclic|circular/i],
 ])("a %s script answer fails and marks the driver uncertain", async (_, source, message) => {
-  const driver = new PlaywrightDriver("chromium", "/unused/script-transport");
-  Reflect.set(driver, "page", localPage([]));
+  const driver = new PlaywrightDriver("chromium", "/unused/script-transport", undefined, {
+    page: localPage([]),
+  });
   await expect(driver.script(source, new AbortController().signal)).rejects.toThrow(message);
   expect(driver.uncertain).toBe(true);
 });

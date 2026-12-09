@@ -67,7 +67,7 @@ class HeldGuardDriver extends OriginalKeyDriver {
   private holdReplies(page: Page): void {
     this.wrapped.add(page);
     const evaluate = page.evaluate.bind(page);
-    Reflect.set(page, "evaluate", async (...args: Parameters<Page["evaluate"]>) => {
+    page.evaluate = (async (...args: Parameters<Page["evaluate"]>) => {
       const value: unknown = await Reflect.apply(evaluate, page, args);
       const gate = this.gate;
       this.gate = undefined;
@@ -75,7 +75,7 @@ class HeldGuardDriver extends OriginalKeyDriver {
       this.held++;
       await gate(page);
       return value;
-    });
+    }) as Page["evaluate"];
   }
 
   override async script(source: string, signal: AbortSignal, until?: number): Promise<unknown> {

@@ -86,9 +86,9 @@ test("structured script-timeout code survives HTTP transport and stops later dis
     },
   });
   try {
-    const driver = new SafariDriver(udid, "unused-no-native-start");
-    Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-    Reflect.set(driver, "session", "fixture-session");
+    const driver = new SafariDriver(udid, "unused-no-native-start", undefined, {
+      session: { endpoint: `http://127.0.0.1:${server.port}`, id: "fixture-session" },
+    });
     const collector = new Collector("run", [], [], storagePolicy);
     const state = collector.expect(
       { id: "list", role: "list", caseIds: [] },
@@ -179,9 +179,9 @@ test("peer WebDriver operations use the exact session paths and returned new-tab
     },
   });
   try {
-    const driver = new SafariDriver(udid, "no-native-resources");
-    Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-    Reflect.set(driver, "session", "exact/session");
+    const driver = new SafariDriver(udid, "no-native-resources", undefined, {
+      session: { endpoint: `http://127.0.0.1:${server.port}`, id: "exact/session" },
+    });
     const signal = AbortSignal.timeout(2000);
     expect(await driver.createWindow(signal)).toBe("actual-tab");
     await driver.selectWindow("actual-tab", signal);
@@ -215,9 +215,9 @@ for (const answer of [
       },
     });
     try {
-      const driver = new SafariDriver(udid, "no-native-resources");
-      Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-      Reflect.set(driver, "session", "session");
+      const driver = new SafariDriver(udid, "no-native-resources", undefined, {
+        session: { endpoint: `http://127.0.0.1:${server.port}`, id: "session" },
+      });
       await expect(driver.createWindow(AbortSignal.timeout(1000))).rejects.toThrow(
         "Invalid new window",
       );
@@ -242,9 +242,9 @@ for (const method of ["createWindow", "reloadWindow", "closeWindow"] as const) {
       },
     });
     try {
-      const driver = new SafariDriver(udid, "no-native-resources");
-      Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-      Reflect.set(driver, "session", "owned");
+      const driver = new SafariDriver(udid, "no-native-resources", undefined, {
+        session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" },
+      });
       await expect(driver[method](AbortSignal.timeout(15))).rejects.toThrow();
       expect(driver.uncertain).toBe(true);
       await expect(driver.reloadWindow(AbortSignal.timeout(1000))).rejects.toThrow("Uncertain");
@@ -262,9 +262,9 @@ test("malformed refresh acknowledgement is uncertainty, not confirmed reload", a
     fetch: () => Response.json({ value: { unexpected: true } }),
   });
   try {
-    const driver = new SafariDriver(udid, "no-native-resources");
-    Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-    Reflect.set(driver, "session", "owned");
+    const driver = new SafariDriver(udid, "no-native-resources", undefined, {
+      session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" },
+    });
     await expect(driver.reloadWindow(AbortSignal.timeout(1000))).rejects.toThrow("Invalid refresh");
     expect(driver.uncertain).toBe(true);
   } finally {
@@ -285,9 +285,9 @@ test("the captured successful Safari New Window reply accepts its actual window 
     },
   });
   try {
-    const driver = new SafariDriver(udid, "no-native-resources");
-    Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-    Reflect.set(driver, "session", "owned-control");
+    const driver = new SafariDriver(udid, "no-native-resources", undefined, {
+      session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned-control" },
+    });
     expect(await driver.createWindow(AbortSignal.timeout(1000))).toBe(
       "page-ED5306A0-6D48-4770-B204-6CB3C1A0A2D7",
     );
@@ -316,9 +316,9 @@ for (const [key, value] of [
         return Response.json({ value: null });
       },
     });
-    const driver = new SafariDriver(udid, "unused-no-native-start");
-    Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-    Reflect.set(driver, "session", "owned/session");
+    const driver = new SafariDriver(udid, "unused-no-native-start", undefined, {
+      session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned/session" },
+    });
     const cancelled = new AbortController();
     try {
       await driver.press(key, {
@@ -376,9 +376,9 @@ for (const answer of ["nonnull", "truncated", "utf8", "webdriver", "envelope", "
         );
       },
     });
-    const driver = new SafariDriver(udid, "unused-no-native-start");
-    Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-    Reflect.set(driver, "session", "owned");
+    const driver = new SafariDriver(udid, "unused-no-native-start", undefined, {
+      session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" },
+    });
     const control = {
       signal: new AbortController().signal,
       dispatch: <T>(send: () => Promise<T>) => send(),
@@ -416,9 +416,9 @@ test("Actions completion requires the complete null response, not headers or can
       );
     },
   });
-  const driver = new SafariDriver(udid, "unused-no-native-start");
-  Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-  Reflect.set(driver, "session", "owned");
+  const driver = new SafariDriver(udid, "unused-no-native-start", undefined, {
+    session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" },
+  });
   const waiter = new AbortController();
   let settled = false;
   const pressing = driver.press("Enter", { signal: waiter.signal, dispatch: (send) => send() });
@@ -456,9 +456,9 @@ test("Actions transport keeps its existing five-second cap and uncertainty after
       );
     },
   });
-  const driver = new SafariDriver(udid, "unused-no-native-start");
-  Reflect.set(driver, "base", `http://127.0.0.1:${server.port}`);
-  Reflect.set(driver, "session", "owned");
+  const driver = new SafariDriver(udid, "unused-no-native-start", undefined, {
+    session: { endpoint: `http://127.0.0.1:${server.port}`, id: "owned" },
+  });
   const started = performance.now();
   try {
     await expect(

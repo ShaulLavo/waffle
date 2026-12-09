@@ -2,6 +2,7 @@ import { BrowserObservation, requestEvent } from "../../testing/page-runner/brow
 import { loadBootstrap } from "./bootstrap-control.js";
 import type { DriverObservationBinding } from "../../testing/page-runner/driver.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
+import { fakePlaywrightPage } from "./fake-playwright-page.js";
 import { BrowserRunnerLifecycle } from "../../testing/browser-runner-lifecycle.js";
 import { expect, test, spyOn } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
@@ -1135,14 +1136,11 @@ test("a latched result deadline still probes a healthy hosted document as respon
     const now = spyOn(performance, "now").mockImplementation(() => clock.now);
     const host = new SteppedHost(),
       d = new HostDriver();
-    const send = Reflect.get(d, "send").bind(d) as (body: Body) => Promise<void>;
-    Reflect.set(d, "send", async (body: Body) => {
-      if (body.kind === "case-end") {
-        clock.now += 101;
-        host.tick();
-      }
-      return send(body);
-    });
+    d.beforeSend = (body) => {
+      if (body.kind !== "case-end") return;
+      clock.now += 101;
+      host.tick();
+    };
     const a = adapter(async () => true);
     a.resultWaitMs = 100;
     try {
@@ -1991,18 +1989,16 @@ for (const outcome of ["fulfill", "driver-error"] as const) {
 }
 
 function pendingPlaywrightPage(url: string, pending: Promise<unknown>) {
-  return {
+  return fakePlaywrightPage({
     isClosed: () => false,
     url: () => url,
     evaluate: () => pending,
-  };
+  });
 }
 
 test("hosted probeDocument keeps the short driver probe bound and classifies pending script as page-unresponsive", async () => {
   const barePending = Promise.withResolvers<unknown>();
   const hostedPending = Promise.withResolvers<unknown>();
-  const bare = new PlaywrightDriver("chromium", "/unused/probe-bare");
-  const wrapped = new PlaywrightDriver("chromium", "/unused/probe-hosted");
   const collector = new Collector("r", ["host"], ["host"], { listIds: () => ["host"], check() {} });
   const state = collector.expect(
     { id: "host", role: "case", caseIds: ["host"], execution: "host" },
@@ -2014,10 +2010,12 @@ test("hosted probeDocument keeps the short driver probe bound and classifies pen
   collector.receive({ run: "r", doc: "doc", seq: 1, kind: "case-ready", caseId: "host" });
   const barePage = pendingPlaywrightPage(state.expectedURL, barePending.promise);
   const hostedPage = pendingPlaywrightPage(state.expectedURL, hostedPending.promise);
-  Reflect.set(bare, "page", barePage);
-  Reflect.set(bare, "pages", new Map([["root", barePage]]));
-  Reflect.set(wrapped, "page", hostedPage);
-  Reflect.set(wrapped, "pages", new Map([["root", hostedPage]]));
+  const bare = new PlaywrightDriver("chromium", "/unused/probe-bare", undefined, {
+    page: barePage,
+  });
+  const wrapped = new PlaywrightDriver("chromium", "/unused/probe-hosted", undefined, {
+    page: hostedPage,
+  });
   const consumers = new HostConsumers();
   const host = new HostDrive(
     wrapped,
@@ -2350,13 +2348,14 @@ for (const end of ["fulfill", "reject"] as const) {
     () =>
       fixture(async (root) => {
         const raw = Promise.withResolvers<unknown>();
-        const local = new PlaywrightDriver("chromium", "/unused/raw-preflight");
         let evaluations = 0;
-        Reflect.set(local, "page", {
-          evaluate() {
-            evaluations++;
-            return raw.promise;
-          },
+        const local = new PlaywrightDriver("chromium", "/unused/raw-preflight", undefined, {
+          page: fakePlaywrightPage({
+            evaluate() {
+              evaluations++;
+              return raw.promise;
+            },
+          }),
         });
         const closed = spyOn(BrowserRunnerLifecycle.prototype, "close").mockResolvedValue();
         const driver = new HostDriver();
@@ -2365,7 +2364,7 @@ for (const end of ["fulfill", "reject"] as const) {
         let hold = false,
           inputs = 0,
           later = 0;
-        Object.defineProperty(driver, "uncertain", { get: () => local.uncertain });
+        driver.followUncertainty(local);
         driver.script = (source, signal?: AbortSignal) => {
           if (!hold || driver.phase !== "driving") return originalScript(source);
           hold = false;
