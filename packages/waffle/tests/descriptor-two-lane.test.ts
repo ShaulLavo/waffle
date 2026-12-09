@@ -38,6 +38,7 @@ import {
   narrowSlotGrant,
 } from "../vfs/transport/slot-description.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js";
 import type { CallerContext } from "../vfs/types.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 
@@ -53,6 +54,7 @@ const FILESTAT_OUT = 256;
 const PATH_PTR = 512;
 const FD_OUT = 1024;
 const PIN_TIMEOUT_MS = 10_000;
+const GATE_POLL_MS = 50;
 const utf8 = new TextEncoder();
 
 const grantGuestModule = guestModule("wasi_snapshot_preview1", [
@@ -379,20 +381,46 @@ test("a narrowing that lands the slot generation on B's dup fd number still reac
   });
 });
 
-test("simultaneous opens from two sibling lanes get distinct kernel slots", () => {
-  withSiblingLanes((a, b) => {
-    const kernelFds = new Set<number>();
-    for (let round = 0; round < 16; round++) {
-      const fromA = a.pathOpen(3, "file", RIGHT_FD_READ, 0n);
-      const fromB = b.pathOpen(3, "file", RIGHT_FD_READ, 0n);
-      if (typeof fromA === "number" || typeof fromB === "number") {
-        throw new Error(`open failed: ${String(fromA)} ${String(fromB)}`);
-      }
-      kernelFds.add(descriptorKernelFd(a.wasi.descriptors.get(fromA.fd)!)!);
-      kernelFds.add(descriptorKernelFd(b.wasi.descriptors.get(fromB.fd)!)!);
-    }
-    expect(kernelFds.size).toBe(32);
+test("opens racing from sibling lanes on two threads get distinct kernel slots", async () => {
+  const rounds = 32;
+  const identity = createTestVfsIdentity();
+  const a = createLane(connectTestVfsIdentity(identity));
+  const b = connectTestVfsIdentity(createSiblingVfsIdentity(identity));
+  const worker = new Worker(new URL("./fixtures/sibling-open-worker.ts", import.meta.url).href, {
+    type: "module",
   });
+  try {
+    a.fs.writeFile("/file", utf8.encode("two threads"));
+    const gate = new Int32Array(new SharedArrayBuffer(OpenGate.WORDS * 4));
+    const reply = new Promise<readonly number[]>((resolve, reject) => {
+      worker.onmessage = ({ data }) => {
+        if (data.error) reject(new Error(data.error));
+        else resolve(data.fds);
+      };
+      worker.onerror = (event) => reject(new Error(event.message));
+    });
+    worker.postMessage({ connection: b.client, gate: gate.buffer, rounds, path: "/file" }, [
+      b.client.port,
+    ]);
+    while (Atomics.load(gate, OpenGate.READY) !== GateState.OPEN) {
+      Atomics.wait(gate, OpenGate.READY, GateState.CLOSED, GATE_POLL_MS);
+    }
+    // Release B's thread and run A's opens at the same time, so both lanes' opens are in flight.
+    Atomics.store(gate, OpenGate.GO, GateState.OPEN);
+    Atomics.notify(gate, OpenGate.GO);
+    const path = encodePathBytes("/file");
+    const fromA = Array.from({ length: rounds }, () =>
+      a.fs.client.openSync(path, { access: "read" }),
+    );
+    const fromB = await reply;
+    const all = fromA.concat(fromB);
+    expect(new Set(all).size).toBe(2 * rounds);
+    for (const fd of all) a.fs.client.closeFdSync(fd);
+  } finally {
+    worker.terminate();
+    b.dispose();
+    a.dispose();
+  }
 });
 
 test("a sibling lane must attach with its context's caller", async () => {
