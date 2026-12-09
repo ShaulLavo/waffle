@@ -10,8 +10,9 @@ import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js";
 import { FilesystemWait } from "../proc/abi/poll.js";
 import { GraphicsMessage } from "../browser/display/protocol.js";
 import { NetRequestType } from "../browser/net/protocol.js";
-import { GuestCommand } from "../thread/protocol.js";
+import { GuestCommand, ThreadResultKind } from "../thread/protocol.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
+import { GuestWatchReadKind } from "../core/guest-watch.js";
 import { PosixTeardownKind } from "../browser/worker/stdio.js";
 import { RowPublishKind } from "../proc/directory.js";
 import { RingBindKind } from "../proc/pipe/ring.js";
@@ -121,6 +122,8 @@ const TABLES: Readonly<Record<string, object>> = {
   NetRequestType,
   GraphicsMessage,
   GuestCommand,
+  ThreadResultKind,
+  GuestWatchReadKind,
   PosixTeardownKind,
   RowPublishKind,
 };

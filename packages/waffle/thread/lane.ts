@@ -27,6 +27,7 @@ import {
   type ThreadKey,
   type ThreadOperation,
   type ThreadResult,
+  ThreadResultKind,
 } from "./protocol.ts";
 
 /** Lifecycle of one dispatcher serving a thread's lane. */
@@ -237,8 +238,12 @@ function parseSeek(value: object, fd: number): ThreadOperation | undefined {
 
 const kinds: readonly FileStat["kind"][] = ["file", "directory", "socket", "symlink"];
 function encodeResult(words: Int32Array, view: DataView, result: ThreadResult): void {
-  atomicsStore(words, LaneWord.Errno, result.kind === "error" ? result.errno : NO_ERRNO);
-  if (result.kind === "error") return;
+  atomicsStore(
+    words,
+    LaneWord.Errno,
+    result.kind === ThreadResultKind.ERROR ? result.errno : NO_ERRNO,
+  );
+  if (result.kind === ThreadResultKind.ERROR) return;
   if (typeof result.value === "number") {
     atomicsStore(words, LaneWord.Tag, ReplyTag.Number);
     storeNumber(view, 24, result.value);
@@ -284,13 +289,14 @@ function readNumber(view: DataView, offset: number): number {
 }
 function decodeResult(words: Int32Array, view: DataView): ThreadResult {
   const errno = atomicsLoad(words, LaneWord.Errno);
-  if (errno) return { kind: "error", errno };
+  if (errno) return { kind: ThreadResultKind.ERROR, errno };
   const tag = atomicsLoad(words, LaneWord.Tag);
-  if (tag === ReplyTag.Number) return { kind: "ok", value: readNumber(view, 24) };
-  if (tag === ReplyTag.Bigint) return { kind: "ok", value: dataViewGetBigUint64(view, 24, true) };
+  if (tag === ReplyTag.Number) return { kind: ThreadResultKind.OK, value: readNumber(view, 24) };
+  if (tag === ReplyTag.Bigint)
+    return { kind: ThreadResultKind.OK, value: dataViewGetBigUint64(view, 24, true) };
   if (tag === ReplyTag.FdStat)
     return {
-      kind: "ok",
+      kind: ThreadResultKind.OK,
       value: {
         filetype: atomicsLoad(words, LaneWord.First),
         flags: atomicsLoad(words, LaneWord.Second),
@@ -299,13 +305,13 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
       },
     };
   if (tag === ReplyTag.Stream)
-    return { kind: "ok", value: { stream: atomicsLoad(words, LaneWord.First) } };
+    return { kind: ThreadResultKind.OK, value: { stream: atomicsLoad(words, LaneWord.First) } };
   if (tag !== ReplyTag.Stat) throw new Error("invalid thread service reply tag");
   const kind = kinds[atomicsLoad(words, LaneWord.First)];
   if (!kind) throw new Error("invalid thread stat reply");
   const mode = atomicsLoad(words, LaneWord.Second);
   return {
-    kind: "ok",
+    kind: ThreadResultKind.OK,
     value: {
       kind,
       ino: readNumber(view, 24),

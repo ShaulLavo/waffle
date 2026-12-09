@@ -2,7 +2,7 @@
   "entries": [
     {
       "key": "scattered-string-domain .::error",
-      "allowance": 20,
+      "allowance": 10,
       "reason": "raw \"error\" literals predate scattered-string-domain; move them into a named const domain"
     }
   ]

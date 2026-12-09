@@ -27,7 +27,7 @@ import { encodeFilestat, FILESTAT_BYTES } from "../core/wasi/filestat.ts";
 import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts";
 import { guestProcExit, type GuestTerminal } from "./entry.ts";
 import type { ThreadLane } from "./lane.ts";
-import { ThreadOp, type GuestSpan, type ThreadOperation } from "./protocol.ts";
+import { ThreadOp, ThreadResultKind, type GuestSpan, type ThreadOperation } from "./protocol.ts";
 
 /** The `WasmImportModule.RuntimeProc` exec import, which the thread route refuses. */
 const RUNTIME_PROC_EXEC = "exec";
@@ -154,7 +154,7 @@ function numeric(
   memory.span(out, width);
   const result = options.lane.call(request);
   options.lane.check();
-  if (result.kind === "error") return result.errno;
+  if (result.kind === ThreadResultKind.ERROR) return result.errno;
   if (width === 8 && typeof result.value === "bigint") {
     memory.u64(out, result.value);
     return 0;
@@ -219,7 +219,7 @@ function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out:
   memory.span(out, FILESTAT_BYTES);
   const result = options.lane.call({ kind: ThreadOp.Stat, fd: fd >>> 0 });
   options.lane.check();
-  if (result.kind === "error") return result.errno;
+  if (result.kind === ThreadResultKind.ERROR) return result.errno;
   const value = result.value;
   if (typeof value !== "object" || value === null || "filetype" in value) return EIO;
   memory.span(out, FILESTAT_BYTES);
@@ -231,7 +231,7 @@ function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, ou
   memory.span(out, 24);
   const result = options.lane.call({ kind: ThreadOp.FdStat, fd: fd >>> 0 });
   options.lane.check();
-  if (result.kind === "error") return result.errno;
+  if (result.kind === ThreadResultKind.ERROR) return result.errno;
   if (typeof result.value !== "object" || result.value === null || !("filetype" in result.value))
     return EIO;
   const target = memory.span(out, 24);
@@ -294,7 +294,7 @@ function wasiImports(options: GuestImportOptions): Record<string, GuestFunction>
     fd_close: (fd: number) =>
       run(() => {
         const result = options.lane.call({ kind: ThreadOp.Close, fd: fd >>> 0 });
-        return result.kind === "error" ? result.errno : 0;
+        return result.kind === ThreadResultKind.ERROR ? result.errno : 0;
       }),
     proc_exit: (code: number) => guestProcExit(code, options.terminal),
   };
@@ -306,7 +306,7 @@ export function guestImports(
   const wasi = wasiImports(options);
   const spawn = (startArg: number): number => {
     const result = options.lane.call({ kind: ThreadOp.Spawn, startArg: startArg >>> 0 });
-    if (result.kind === "error") return -result.errno;
+    if (result.kind === ThreadResultKind.ERROR) return -result.errno;
     if (typeof result.value !== "number" || result.value <= 0 || result.value > 0x1fffffff)
       throw new Error("thread dispatcher did not create a valid TID");
     return result.value;
