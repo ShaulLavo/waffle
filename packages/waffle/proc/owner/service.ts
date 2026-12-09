@@ -16,13 +16,8 @@ import {
 } from "../pipes.js";
 import { SIGNAL_BLOCKED, SignalDisposition, signalPending, wakeParkWord } from "../signals.js";
 import { spawnError } from "../start-failure.js";
-import {
-  HOST_TTY_IMAGE_KEY,
-  TtyController,
-  type TtyCaller,
-  type TtyParkContext,
-  type TtyTransferRecord,
-} from "../tty/controller.js";
+import { HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js";
+import { TtyController, type TtyParkContext, type TtyTransferRecord } from "../tty/controller.js";
 import { allocateTtyTable } from "../tty/table.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import {

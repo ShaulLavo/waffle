@@ -890,7 +890,7 @@ describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, real WorkerForkCon
 
     const host = Reflect.get(root.ttys, "host") as {
       isOrphanedProcessGroup?: () => boolean;
-      isCallerInterrupted?: (caller: import("../proc/tty/controller.js").TtyCaller) => boolean;
+      isCallerInterrupted?: (caller: import("../proc/tty/caller.js").TtyCaller) => boolean;
     };
     host.isOrphanedProcessGroup = () => false;
 
@@ -1558,7 +1558,7 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
         sid: number,
         pgid: number,
         sig: number,
-        caller?: import("../proc/tty/controller.js").TtyCaller,
+        caller?: import("../proc/tty/caller.js").TtyCaller,
       ) => {
         if (sig === Signal.SIGHUP) hupCount++;
         if (sig === Signal.SIGCONT) contCount++;

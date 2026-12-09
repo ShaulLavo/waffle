@@ -38,9 +38,9 @@ import {
   SIGNAL_PENDING,
   SignalDisposition,
 } from "../proc/signals.js";
+import { holderOf, type TtyCaller } from "../proc/tty/caller.js";
 import {
   TtyController,
-  type TtyCaller,
   type TtyControllerHost,
   type TtyParkContext,
 } from "../proc/tty/controller.js";
@@ -300,6 +300,36 @@ function createDirectAbi(
 }
 
 describe("TtyController — table publication, slots, locks, and lifecycle", () => {
+  test("every image of a process uses and keeps the endpoints its process holds", () => {
+    const { table, controller } = makeController();
+    const main = makeCaller({ imageKey: 1 });
+    // A second image of the same process holds through the process's main image.
+    const sibling = makeCaller({ imageKey: 5, holder: main.imageKey });
+    const foreign = makeCaller({ imageKey: 3, pid: 200, logicalPid: 200, pgid: 200, sid: 200 });
+
+    const m = controller.openPtmx(sibling, 0);
+    expect(holderOf(sibling)).toBe(main.imageKey);
+    expect(
+      controller.ioctl(main, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0)),
+    ).toEqual({ kind: "done", result: 0 });
+    const s = controller.openPeerByMaster(main, m.endpointId, 0);
+    expect(() => controller.openPeerByMaster(foreign, m.endpointId, 0)).toThrow(ProcessError);
+
+    // Retiring the sibling image cancels its waiters but releases no process hold.
+    controller.retireImage(sibling.imageKey);
+    expect(table.readSlot(m.slot)).toMatchObject({ live: true, openable: true });
+    expect(controller.write(main, s.endpointId, enc.encode("x"), true)).toEqual({
+      kind: "done",
+      result: 1,
+    });
+
+    // Closing through the sibling releases the process's hold.
+    controller.closeHold(holderOf(sibling), m.endpointId);
+    controller.closeHold(holderOf(main), s.endpointId);
+    expect(table.readSlot(m.slot)).toMatchObject({ live: false, openable: false });
+    controller.dispose();
+  });
+
   test("TtyTable reports slot state before open, locked, unlocked, and after master close with monotonic generations", () => {
     const { table, controller } = makeController();
     const c = makeCaller();

@@ -123,8 +123,8 @@ export type {
   OwnerTtyRunner,
 } from "./tty/endpoint.js";
 export { TtyController } from "./tty/controller.js";
+export type { TtyCaller } from "./tty/caller.js";
 export type {
-  TtyCaller,
   TtyControllerHost,
   TtyEndpointDescriptor,
   TtyOpResult,

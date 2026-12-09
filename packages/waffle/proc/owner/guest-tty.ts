@@ -1,5 +1,6 @@
 import { readOutcome } from "../outcome.js";
-import type { TtyCaller, TtyParkContext } from "../tty/controller.js";
+import { holderOf, type TtyCaller } from "../tty/caller.js";
+import type { TtyParkContext } from "../tty/controller.js";
 import { TtyIoctl, TtyOpenFlag } from "../tty/table.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import { encodeTtyDescriptorReply } from "./fork.js";
@@ -179,8 +180,7 @@ export function serveGuestTtyRequest(
       return { parked: false, result: op.result, replyPayload: op.payload };
     }
     case OwnerRequestKind.TTY_CLOSE:
-      buildOwnerTtyCaller(image, isCurrent);
-      image.root.ttys.closeHold(image.key, frame.endpointId);
+      image.root.ttys.closeHold(holderOf(buildOwnerTtyCaller(image, isCurrent)), frame.endpointId);
       trackChildTtyClose(image, frame.endpointId);
       return { parked: false, result: 0 };
   }
