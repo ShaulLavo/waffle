@@ -665,27 +665,26 @@ export class Collector {
         this.reports.receive(known, value, (body) => this.apply(known, parseMessage(body))),
       );
     }
-    // A document without a page identity yet is found by the token its hello carries.
-    const state =
-      known ??
-      (record(value) && value.kind === "hello" && value.run === this.run
-        ? this.documents.find((item) => item.doc === null && item.token === value.token)
-        : undefined);
+    const state = known ?? this.awaitingHello(value);
     return this.rejecting(state, () => {
       const message = parseMessage(value);
-      if (!state) {
-        // A consumed token identifies the rejected binding, never an admission.
-        const rejected =
-          message.run === this.run && message.kind === "hello"
-            ? this.documents.find((item) => item.token === message.token)
-            : undefined;
-        return this.violation("Wrong run or no expected document", rejected);
-      }
+      if (!state)
+        return this.violation("Wrong run or no expected document", this.helloOwner(message));
       return this.reports.receive(state, message, () => {
         if (!this.owns(state)) this.violation("Report sequence conflict or gap", state);
         this.apply(state, message);
       });
     });
+  }
+  /** The document still waiting for this run's hello: it holds the hello's token but has no page identity yet. */
+  private awaitingHello(value: unknown): DocumentState | undefined {
+    if (!record(value) || value.kind !== "hello" || value.run !== this.run) return undefined;
+    return this.documents.find((item) => item.doc === null && item.token === value.token);
+  }
+  /** The document a rejected hello's token was issued to. A consumed token names the binding, never admits it. */
+  private helloOwner(message: Message): DocumentState | undefined {
+    if (message.kind !== "hello" || message.run !== this.run) return undefined;
+    return this.documents.find((item) => item.token === message.token);
   }
   /** Runs one report's admission and records any error that is not already a violation as one. */
   private rejecting(state: DocumentState | undefined, admit: () => ReportAck): ReportAck {
