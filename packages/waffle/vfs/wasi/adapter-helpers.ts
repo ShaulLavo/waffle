@@ -27,12 +27,15 @@ import { ExecutionUnwind } from "../../core/unwind.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { EBADF } from "../../core/control/errno.js";
 import { FD_FLAG_CLOEXEC, type GenerationStep, type SlotDescription } from "../kernel/ofd.js";
-import type { SharedSlotSnapshot } from "../kernel/slot-table.js";
+import type { SharedSlotSnapshot, SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
+import { laneCanBlock } from "../transport/guest-client-encoding.js";
 import type { GrantRequirement } from "../transport/grant-requirements.js";
 import {
   describeSlot,
   dupSlot,
+  installEndpointSlot,
+  installPipeSlots,
   narrowSlotGrant,
   unpackGenerationStep,
 } from "../transport/slot-description.js";
@@ -357,6 +360,9 @@ export function createVfsLockAdapter(
   };
 }
 
+/** Node kind of an endpoint slot's handle; its stream serves I/O and stat, never this adapter. */
+const ENDPOINT_NODE_KIND = NodeKinds.FILE;
+
 function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
   return {
     generation: snapshot.generation,
@@ -406,6 +412,7 @@ interface VfsDescriptorControlHost {
   noteFlagStep(handle: FileHandle, step: GenerationStep): void;
   retainOpenHandle(handle: FileHandle): void;
   releaseOpenHandle(handle: FileHandle): void;
+  releaseOpenHandles(handles: readonly FileHandle[]): void;
   discardOpenHandle(handle: FileHandle): void;
   adoptDuplicatedFd(fd: number, nodeKind: FileStat["kind"]): FileHandle;
   replaceAfterDup2(dstHandle: FileHandle, newFd: number, nodeKind: FileStat["kind"]): FileHandle;
@@ -466,6 +473,7 @@ export function createVfsDescriptorControl(
     },
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
+    releaseHandles: (handles) => host.releaseOpenHandles(handles),
     dupHandle: (srcHandle, cloexec, options) => {
       const src = host.inspectOpenHandle(srcHandle);
       if (!src) return -8;
@@ -479,6 +487,44 @@ export function createVfsDescriptorControl(
         });
         const handle = host.adoptDuplicatedFd(description.fd, src.nodeKind);
         return bindingFor(handle, description.fd, undefined, description);
+      } catch (err) {
+        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        throw err;
+      }
+    },
+    installEndpoint: (endpoint, grant, cloexec) => {
+      try {
+        const description = installEndpointSlot(client, {
+          kind: endpoint.slotKind as SlotKindValue,
+          endpointId: endpoint.endpointId,
+          secondary: endpoint.secondary,
+          cloexec,
+          grant,
+        });
+        const handle = host.adoptDuplicatedFd(description.fd, ENDPOINT_NODE_KIND);
+        return bindingFor(handle, description.fd, undefined, description);
+      } catch (err) {
+        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        throw err;
+      }
+    },
+    installPipe: (readBase, writeBase, cloexec) => {
+      try {
+        const ends = installPipeSlots(client, readBase, writeBase, cloexec);
+        return [
+          bindingFor(
+            host.adoptDuplicatedFd(ends[0].fd, ENDPOINT_NODE_KIND),
+            ends[0].fd,
+            undefined,
+            ends[0],
+          ),
+          bindingFor(
+            host.adoptDuplicatedFd(ends[1].fd, ENDPOINT_NODE_KIND),
+            ends[1].fd,
+            undefined,
+            ends[1],
+          ),
+        ] as const;
       } catch (err) {
         if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
         throw err;
@@ -512,6 +558,8 @@ export function createVfsDescriptorControl(
         throw err;
       }
     },
+    slotGeneration: (kernelFd) => client.slotGeneration(kernelFd),
+    canBlock: () => laneCanBlock(client.view.ctrl),
     readSlot: (handle) => {
       const info = host.inspectOpenHandle(handle);
       if (!info) return SLOT_CLOSED;

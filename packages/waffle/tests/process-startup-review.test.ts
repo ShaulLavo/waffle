@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -265,6 +266,7 @@ async function runWorker(request: RuntimeWorkerRequest, executor: Partial<Worker
       },
       ...executor,
       setup(context) {
+        detachKernelDescriptors(context.fs);
         context.fs.preopen = () => 1;
         context.fs.retain = (handle) => handle;
         context.fs.release = () => {};

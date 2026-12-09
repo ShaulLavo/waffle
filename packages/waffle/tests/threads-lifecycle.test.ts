@@ -243,8 +243,8 @@ test("canonical disposal failure is sticky and cannot replace the terminal winne
   const terminal = terminalFixture();
   try {
     const winner = terminal.terminal.claim(processOutcome({ kind: "exited", code: 0 }));
-    const receipt = await value.service.quiesce();
     let closes = 0;
+    // Open before quiescing: a revoked filesystem installs no new descriptor slots.
     const fd = value.descriptors.open(
       {
         kind: "device",
@@ -260,6 +260,7 @@ test("canonical disposal failure is sticky and cannot replace the terminal winne
         throw new Error("release failed");
       },
     );
+    const receipt = await value.service.quiesce();
     expect(() => value.service.disposeCanonical(receipt, value.wasi)).toThrow("canonical disposal");
     expect(() => value.service.disposeCanonical(receipt, value.wasi)).toThrow("canonical disposal");
     expect(value.descriptors.get(fd)).toBeUndefined();

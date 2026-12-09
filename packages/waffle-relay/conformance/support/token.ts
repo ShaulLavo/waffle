@@ -6,6 +6,7 @@ export interface Claims {
   readonly exp?: number;
   readonly sub?: string;
   readonly dst?: readonly { readonly host: string; readonly port: number }[];
+  readonly udp?: readonly { readonly host: string; readonly port: number }[];
 }
 
 export function mint(secret: string, claims: Claims = {}): string {

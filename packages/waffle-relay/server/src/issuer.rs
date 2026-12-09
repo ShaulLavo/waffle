@@ -1,13 +1,15 @@
 //! `POST /v1/tcp/token` (the issuer) and `POST /v1/tcp/session` (discovery), plus the exact-Origin
-//! check every TCP route shares.
+//! check every route shares and the Origin, CORS, preflight and bounded-body path of the HTTP
+//! routes ([`with_origin`], [`read_body`]), which `POST /v1/dns` also uses.
 //!
 //! The issuer mints a scoped relay token for a host that presents the separate issuer credential.
 //! Discovery returns `{ v: 1, webtransport }`: the WebTransport URL and, for a generated
 //! certificate, its one SHA-256 pin, or null without a served certificate.
 
+use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
@@ -24,6 +26,7 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CREDENTIAL: usize = 4096;
 const MAX_SCOPE: usize = 128;
 const ISSUER_MESSAGE: &[u8] = b"waffle-relay-issuer-v1";
+const UNAVAILABLE: &str = "unavailable";
 
 /// The request carries exactly one Origin header, and it is one of the allowed canonical origins.
 /// Returns the header value.
@@ -39,7 +42,7 @@ pub fn allowed_origin<'a>(headers: &'a HeaderMap, policy: &Policy) -> Option<&'a
 }
 
 /// A refusal on these routes: the HTTP status and its `code`.
-struct Refused(StatusCode, &'static str);
+pub struct Refused(pub StatusCode, pub &'static str);
 
 impl From<TcpErrorCode> for Refused {
     fn from(code: TcpErrorCode) -> Refused {
@@ -56,16 +59,68 @@ pub async fn respond(
     revoked: &(dyn Fn() -> bool + Sync),
     discovery: &(dyn Fn() -> Value + Sync),
 ) -> Response<Full<Bytes>> {
+    with_origin(policy, request, revoked, |request| {
+        route(policy, request, path, revoked, discovery)
+    })
+    .await
+}
+
+/// The shared HTTP route shell: an allowed Origin (else 403), shutdown (503), the CORS preflight,
+/// and POST only (405). A POST goes to `handle`; its refusal becomes `{ code }`. Every reply after
+/// the Origin check carries the CORS headers.
+pub async fn with_origin<F, R>(
+    policy: &Policy,
+    request: Request<Incoming>,
+    revoked: &(dyn Fn() -> bool + Sync),
+    handle: F,
+) -> Response<Full<Bytes>>
+where
+    F: FnOnce(Request<Incoming>) -> R,
+    R: Future<Output = Result<Response<Full<Bytes>>, Refused>>,
+{
     let Some(origin) = allowed_origin(request.headers(), policy).cloned() else {
-        return json(StatusCode::FORBIDDEN, &json!({ "code": "relay-origin" }));
+        return json(
+            StatusCode::FORBIDDEN,
+            &json!({ "code": TcpErrorCode::RelayOrigin.as_str() }),
+        );
     };
-    let mut response = route(policy, request, path, revoked, discovery)
-        .await
-        .unwrap_or_else(|Refused(status, code)| json(status, &json!({ "code": code })));
+    let mut response = match admit(&request, revoked) {
+        Admit::Preflight => preflight(),
+        Admit::Refused(refused) => refusal(refused),
+        Admit::Post => handle(request).await.unwrap_or_else(refusal),
+    };
     let headers = response.headers_mut();
     headers.insert("access-control-allow-origin", origin);
     headers.insert("vary", HeaderValue::from_static("Origin"));
     response
+}
+
+enum Admit {
+    Preflight,
+    Post,
+    Refused(Refused),
+}
+
+fn admit(request: &Request<Incoming>, revoked: &(dyn Fn() -> bool + Sync)) -> Admit {
+    if revoked() {
+        return Admit::Refused(Refused(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE));
+    }
+    if request.method() == Method::OPTIONS {
+        return Admit::Preflight;
+    }
+    if request.method() != Method::POST {
+        return Admit::Refused(Refused(StatusCode::METHOD_NOT_ALLOWED, "method"));
+    }
+    Admit::Post
+}
+
+fn refusal(Refused(status, code): Refused) -> Response<Full<Bytes>> {
+    json(status, &json!({ "code": code }))
+}
+
+/// The bearer token or credential of a POST, or `relay-auth`.
+pub fn require_bearer(request: &Request<Incoming>) -> Result<String, Refused> {
+    bearer(request.headers()).ok_or_else(|| TcpErrorCode::RelayAuth.into())
 }
 
 async fn route(
@@ -75,16 +130,7 @@ async fn route(
     revoked: &(dyn Fn() -> bool + Sync),
     discovery: &(dyn Fn() -> Value + Sync),
 ) -> Result<Response<Full<Bytes>>, Refused> {
-    if revoked() {
-        return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
-    }
-    if request.method() == Method::OPTIONS {
-        return Ok(preflight());
-    }
-    if request.method() != Method::POST {
-        return Err(Refused(StatusCode::METHOD_NOT_ALLOWED, "method"));
-    }
-    let bearer = bearer(request.headers()).ok_or(TcpErrorCode::RelayAuth)?;
+    let bearer = require_bearer(&request)?;
     if path == SESSION_PATH {
         token::verify(&policy.key, &bearer, unix_seconds()).map_err(|_| TcpErrorCode::RelayAuth)?;
         return Ok(json(
@@ -97,19 +143,31 @@ async fn route(
         .as_ref()
         .ok_or(Refused(StatusCode::NOT_FOUND, "not-found"))?;
     check_credential(&bearer, &issuer.credential)?;
-    let body = read_body(request.into_body(), policy.limits.max_open_bytes as usize).await?;
-    let (sub, dst) = issue_request(&body)?;
-    if dst.iter().any(|entry| !issuer.destinations.contains(entry)) {
+    let body = read_body(request.into_body(), policy.limits.max_open_bytes as usize)
+        .await
+        .map_err(|_| TcpErrorCode::RelayAuth)?;
+    let scope = issue_request(&body)?;
+    let within = |requested: &[Target], granted: &[Target]| {
+        requested.iter().all(|entry| granted.contains(entry))
+    };
+    if !within(&scope.dst, &issuer.destinations) || !within(&scope.udp, &issuer.udp) {
         return Err(TcpErrorCode::RelayAuth.into());
     }
     let now = unix_seconds();
-    let claims = json!({ "exp": now + i64::from(issuer.ttl_seconds), "sub": sub, "dst": dst });
+    // Both scope claims are always written: an empty `dst` grants no TCP, where an absent one
+    // would grant the operator's whole TCP scope.
+    let claims = json!({
+        "exp": now + i64::from(issuer.ttl_seconds),
+        "sub": scope.sub,
+        "dst": scope.dst,
+        "udp": scope.udp,
+    });
     let minted = token::mint(&policy.key, &claims, now).map_err(|_| TcpErrorCode::RelayAuth)?;
-    if !usable(&minted, &dst, policy.limits.max_open_bytes as usize) {
+    if !usable(&minted, &scope.dst, policy.limits.max_open_bytes as usize) {
         return Err(TcpErrorCode::Limit.into());
     }
     if revoked() {
-        return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
+        return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE));
     }
     Ok(json(StatusCode::OK, &json!({ "token": minted })))
 }
@@ -168,30 +226,62 @@ fn check_credential(presented: &str, credential: &str) -> Result<(), TcpErrorCod
         .map_err(|_| TcpErrorCode::RelayAuth)
 }
 
+/// Why a request body could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyError {
+    /// More than the route's maximum.
+    TooLarge,
+    /// Not complete within five seconds, or the connection failed.
+    Unreadable,
+}
+
 /// Reads at most `maximum` bytes within five seconds.
-async fn read_body(body: Incoming, maximum: usize) -> Result<Bytes, TcpErrorCode> {
+pub async fn read_body(body: Incoming, maximum: usize) -> Result<Bytes, BodyError> {
     let collect = Limited::new(body, maximum).collect();
     let collected = tokio::time::timeout(BODY_TIMEOUT, collect)
         .await
-        .map_err(|_| TcpErrorCode::RelayAuth)?
-        .map_err(|_| TcpErrorCode::RelayAuth)?;
-    Ok(collected.to_bytes())
+        .map_err(|_| BodyError::Unreadable)?;
+    match collected {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(error) if error.is::<LengthLimitError>() => Err(BodyError::TooLarge),
+        Err(_) => Err(BodyError::Unreadable),
+    }
 }
 
-/// `{ sub: string, dst: [{ host: string, port: number }] }` with at most 128 destinations, each
-/// canonicalized as an open would be.
-fn issue_request(body: &[u8]) -> Result<(String, Vec<Target>), TcpErrorCode> {
+/// An issuer request: the subject and the requested TCP and UDP scopes.
+#[derive(Debug, PartialEq, Eq)]
+struct IssueRequest {
+    sub: String,
+    dst: Vec<Target>,
+    udp: Vec<Target>,
+}
+
+/// `{ sub: string, dst: [{ host, port }], udp?: [{ host, port }] }` with at most 128 entries per
+/// scope, each canonicalized as an open would be. An absent `udp` requests no UDP.
+fn issue_request(body: &[u8]) -> Result<IssueRequest, TcpErrorCode> {
     let value: Value = serde_json::from_slice(body).map_err(|_| TcpErrorCode::RelayAuth)?;
     let sub = value.get("sub").and_then(Value::as_str);
-    let dst = value
-        .get("dst")
-        .and_then(Value::as_array)
-        .filter(|dst| dst.len() <= MAX_SCOPE);
-    let (Some(sub), Some(dst), true) = (sub, dst, value.is_object()) else {
+    let (Some(sub), true) = (sub, value.is_object()) else {
         return Err(TcpErrorCode::RelayAuth);
     };
-    let dst = dst.iter().map(scope_entry).collect::<Result<_, _>>()?;
-    Ok((sub.to_owned(), dst))
+    let dst = requested_scope(value.get("dst"))?;
+    let udp = match value.get("udp") {
+        None => Vec::new(),
+        present => requested_scope(present)?,
+    };
+    Ok(IssueRequest {
+        sub: sub.to_owned(),
+        dst,
+        udp,
+    })
+}
+
+fn requested_scope(scope: Option<&Value>) -> Result<Vec<Target>, TcpErrorCode> {
+    let entries = scope
+        .and_then(Value::as_array)
+        .filter(|entries| entries.len() <= MAX_SCOPE)
+        .ok_or(TcpErrorCode::RelayAuth)?;
+    entries.iter().map(scope_entry).collect()
 }
 
 fn scope_entry(entry: &Value) -> Result<Target, TcpErrorCode> {
@@ -203,7 +293,7 @@ fn scope_entry(entry: &Value) -> Result<Target, TcpErrorCode> {
     canonical_destination(host, js::safe_integer(port)).map_err(|_| TcpErrorCode::DestinationDenied)
 }
 
-fn unix_seconds() -> i64 {
+pub fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
@@ -258,12 +348,20 @@ mod tests {
 
     #[test]
     fn issue_requests_are_shaped() {
-        let (sub, dst) =
+        let request =
             issue_request(br#"{"sub":"s","dst":[{"host":"DB.example.","port":5432}]}"#).unwrap();
-        assert_eq!(sub, "s");
-        assert_eq!(dst[0].host, "db.example");
+        assert_eq!(request.sub, "s");
+        assert_eq!(request.dst[0].host, "db.example");
+        assert!(request.udp.is_empty());
+        let udp_only =
+            issue_request(br#"{"sub":"s","dst":[],"udp":[{"host":"DNS.example","port":53}]}"#)
+                .unwrap();
+        assert!(udp_only.dst.is_empty());
+        assert_eq!(udp_only.udp[0].host, "dns.example");
         for bad in [
-            &br#"{"dst":[]}"#[..],
+            &br#"{"sub":"s","dst":[],"udp":null}"#[..],
+            br#"{"sub":"s","dst":[],"udp":{}}"#,
+            br#"{"dst":[]}"#,
             br#"{"sub":"s"}"#,
             br#"{"sub":1,"dst":[]}"#,
             br#"[]"#,

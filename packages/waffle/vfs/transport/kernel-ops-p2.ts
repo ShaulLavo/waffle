@@ -9,8 +9,10 @@ import {
   type KernelProcessTable,
   type PollTarget,
 } from "../kernel/index.js";
+import type { SlotKindValue } from "../kernel/slot-table.js";
 import { type CallerContext, LockStyle } from "../types.js";
 import {
+  EndpointInstallFlag,
   FcntlFdCmd,
   FcntlLockCmd,
   LANE_PAYLOAD_BYTES,
@@ -21,6 +23,8 @@ import {
 } from "./lane-layout.js";
 import {
   assertDescriptionFits,
+  decodeSlotCloses,
+  encodePipeSlotDescriptions,
   encodeSlotDescription,
   packGenerationStep,
 } from "./slot-description.js";
@@ -67,6 +71,15 @@ export async function dispatchPhase2Op(
       return true;
     case VfsOpcode.NARROW_GRANT:
       handleNarrowGrant(host, pid, req);
+      return true;
+    case VfsOpcode.INSTALL_ENDPOINT:
+      handleInstallEndpoint(host, pid, req);
+      return true;
+    case VfsOpcode.INSTALL_PIPE:
+      handleInstallPipe(host, pid, req);
+      return true;
+    case VfsOpcode.CLOSE_MANY:
+      handleCloseMany(host, pid, req);
       return true;
     case VfsOpcode.FCNTL_FD:
       handleFcntlFd(host, pid, req);
@@ -136,6 +149,53 @@ function handleNarrowGrant(host: Phase2DispatchHost, pid: number, req: Phase2OpR
   });
   const length = encodeSlotDescription(description, payload);
   host.finishOk(BigInt(description.fd), length);
+}
+
+function handleInstallEndpoint(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(pid);
+  const fd = proc.fds.installEndpoint({
+    kind: (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue,
+    endpointId: Number(BigInt.asUintN(32, req.arg0)),
+    secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
+    cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
+    grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
+  });
+  host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()));
+}
+
+function handleInstallPipe(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(pid);
+  const [readFd, writeFd] = proc.fds.installPipe({
+    cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
+    readBase: BigInt.asUintN(64, req.arg0),
+    writeBase: BigInt.asUintN(64, req.arg1),
+  });
+  const length = encodePipeSlotDescriptions(
+    proc.fds.describe(readFd),
+    proc.fds.describe(writeFd),
+    host.getPayloadView(),
+  );
+  host.finishOk(BigInt(readFd) | (BigInt(writeFd) << 32n), length);
+}
+
+/** Close each listed slot that still holds its expected incarnation; skip the rest. */
+function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(pid);
+  const slots = decodeSlotCloses(req.payload, Number(BigInt.asUintN(32, req.arg0)));
+  let closed = 0;
+  let failure: unknown;
+  // Each slot closes on its own, as single closes do: one failure never strands the rest.
+  for (let index = 0; index < slots.length; index++) {
+    const slot = slots[index]!;
+    try {
+      if (proc.fds.closeIfCurrent(slot.fd, expectedSlotIncarnation(slot.incarnation))) closed++;
+    } catch (error) {
+      failure ??= error;
+    }
+  }
+  // The reply carries the first failure's errno.
+  if (failure !== undefined) throw failure;
+  host.finishOk(BigInt(closed), 0);
 }
 
 function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {

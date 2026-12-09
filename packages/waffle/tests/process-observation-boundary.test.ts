@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { expect, test } from "bun:test";
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.ts";
 import { admitProcessObservation, captureNativeReturn } from "../proc/observation.ts";
@@ -29,6 +30,7 @@ for (const mode of ["pending", "selected", "terminated"] as const) {
         },
         {
           setup({ fs }) {
+            detachKernelDescriptors(fs);
             fs.preopen = () => 1;
             fs.retain = (handle) => handle;
             fs.release = () => {};

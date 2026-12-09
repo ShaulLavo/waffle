@@ -28,6 +28,9 @@ Approved (2026-12-05): [Git stash follow-ups](git-stash.md), one fix PR each, co
 
 Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
 
+Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
+flag, a cheaper lane round trip and broker-registered pipe ids.
+
 Approved: [Thread fixture cutover](thread-fixture-cutover.md), deleting the legacy thread route's
 bundled-libc Rust fixture and C control when the thread route runs Waffle-sysroot threads.
 

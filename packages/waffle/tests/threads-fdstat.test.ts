@@ -8,6 +8,12 @@ import { guestModule, i32, call, store } from "./threads-guest-module.ts";
 
 const rightsBase = 0xfedcba9876543210n;
 const rightsInheriting = 0x8123456789abcdefn;
+// A pipe end or host stream holds a kernel slot whose grant keeps only what its kind can serve:
+// `rightsBase` less path, seek, tell and rights above the WASI set, plus `sock_accept` for a
+// host stream. Neither passes on inheriting rights. `rightsBase` holds no `fd_write`, so the
+// direction cut is pinned in endpoint-grants.test.ts.
+const pipeReadGrant = { base: 0x1040_0010n, inheriting: 0n };
+const hostStreamGrant = { base: 0x3040_0010n, inheriting: 0n };
 const fileRightsBase = RIGHTS_ALL & 0x1a5a5a5an;
 const fileRightsInheriting = RIGHTS_ALL & 0x05a5a5a5n;
 const fdstatImport = { name: "fd_fdstat_get", params: [0x7f, 0x7f] };
@@ -242,8 +248,8 @@ test("a real pipe's repeated fdstat is non-consuming and subsequent read keeps i
     expect(record(fixture.memory, 256)).toEqual({
       filetype: 0,
       flags: 0,
-      rightsBase,
-      rightsInheriting,
+      rightsBase: pipeReadGrant.base,
+      rightsInheriting: pipeReadGrant.inheriting,
     });
     expect(record(fixture.memory, 280)).toEqual(record(fixture.memory, 256));
     const bytes = new Uint8Array(2);
@@ -311,8 +317,8 @@ test("remapped standard descriptors report their resource, not their descriptor 
     expect(record(fixture.memory, 280)).toEqual({
       filetype: 2,
       flags: 4,
-      rightsBase,
-      rightsInheriting,
+      rightsBase: hostStreamGrant.base,
+      rightsInheriting: hostStreamGrant.inheriting,
     });
     expect(Array.from(new Int32Array(fixture.memory.buffer, 32, 2))).toEqual([0, 0]);
   } finally {

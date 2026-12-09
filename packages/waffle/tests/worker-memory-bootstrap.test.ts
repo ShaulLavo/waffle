@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { expect, test } from "bun:test";
 import { bootstrap, type WorkerExecutor, type WorkerBindingsContext } from "../browser/worker.js";
 import { readStartProgress } from "../browser/worker/memory.js";
@@ -26,6 +27,7 @@ function run(module: WebAssembly.Module, executor: WorkerExecutor, observe = tru
     {
       ...executor,
       setup(context) {
+        detachKernelDescriptors(context.fs);
         context.fs.preopen = () => 1;
         context.fs.retain = (handle) => handle;
         context.fs.release = () => {};

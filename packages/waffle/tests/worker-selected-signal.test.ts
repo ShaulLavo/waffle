@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { expect, spyOn, test } from "bun:test";
 import { bootstrap, RuntimeWorkerSignal } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -50,6 +51,7 @@ async function observeDefaultSignal(
       },
       {
         setup({ fs }) {
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {};

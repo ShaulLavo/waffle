@@ -115,5 +115,5 @@ export function readCommandTransferFailure(buffer: SharedArrayBuffer) {
       cause: new Error(cause),
     },
   );
-  return { kind: "exec" as const, pid, generation, target, error };
+  return { pid, generation, target, error };
 }

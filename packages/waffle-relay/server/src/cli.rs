@@ -182,6 +182,7 @@ fn dev_destination(value: &str) -> Result<DestinationEntry, String> {
         target,
         connect: Some(connect),
         allow_mail: false,
+        udp: false,
     })
 }
 

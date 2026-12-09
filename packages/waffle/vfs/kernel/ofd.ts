@@ -36,7 +36,9 @@ import {
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js";
-import { objectFreeze } from "../../proc/intrinsics/core.js";
+import { DeviceEndpoint, PipeDirection } from "../../core/slot-kind.js";
+import { boundEndpointGrant } from "./endpoint-grant.js";
+import { OfdResourceKind } from "./ofd-resource-kind.js";
 export {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -92,21 +94,14 @@ const STATUS_FLAG_RDONLY = 0x0;
 const STATUS_FLAG_WRONLY = 0x1;
 const STATUS_FLAG_RDWR = 0x2;
 
-/** Which kind of backing an open file description holds. */
-export const OfdResourceKind = objectFreeze({
-  VFS: "vfs",
-  PIPE_END: "pipe-end",
-  SOCKET_END: "socket-end",
-  TTY: "tty",
-  DEVICE: "device",
-} as const);
+export { OfdResourceKind };
 
 export type CanonicalOfdResource =
   | { readonly kind: "vfs"; readonly file: VfsOpenFile }
   | {
       readonly kind: "pipe-end";
       readonly endpointId: number;
-      readonly direction: "read" | "write";
+      readonly direction: PipeDirection;
     }
   | { readonly kind: "socket-end"; readonly endpointId: number }
   | { readonly kind: "tty"; readonly endpointId: number; readonly role: "master" | "slave" }
@@ -176,8 +171,8 @@ function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
   };
 }
 
-function accessMaskForDirection(direction: "read" | "write"): number {
-  if (direction === OpenAccess.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
+function accessMaskForDirection(direction: PipeDirection): number {
+  if (direction === PipeDirection.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
   return SLOT_ACCESS_ALL & ~SlotAccess.READ;
 }
 
@@ -192,6 +187,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
   readonly endpointId: number;
   readonly append: boolean;
   readonly accessMask: number;
+  readonly relay: boolean;
 } {
   switch (resource.kind) {
     case OfdResourceKind.VFS:
@@ -200,6 +196,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         endpointId: 0,
         append: resource.file.append,
         accessMask: accessMaskForVfs(resource.file.access),
+        relay: false,
       };
     case OfdResourceKind.PIPE_END:
       return {
@@ -207,6 +204,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         endpointId: resource.endpointId,
         append: false,
         accessMask: accessMaskForDirection(resource.direction),
+        relay: false,
       };
     case OfdResourceKind.SOCKET_END:
       return {
@@ -214,6 +212,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         endpointId: resource.endpointId,
         append: false,
         accessMask: SLOT_ACCESS_ALL,
+        relay: false,
       };
     case OfdResourceKind.TTY:
       return {
@@ -221,6 +220,7 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         endpointId: resource.endpointId,
         append: false,
         accessMask: SLOT_ACCESS_ALL,
+        relay: false,
       };
     case OfdResourceKind.DEVICE:
       return {
@@ -228,6 +228,9 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
         endpointId: resource.deviceKind,
         append: false,
         accessMask: SLOT_ACCESS_ALL,
+        // A host stream's callbacks live in the realm that made it. Nothing reads this bit until
+        // a lane that misses such a slot reaches it through a relay instead of adopting it.
+        relay: resource.deviceKind === DeviceEndpoint.HOST_STREAM,
       };
   }
 }
@@ -426,6 +429,11 @@ export interface SlotDescription {
   /** The slot's published direct-plane access bits (`SlotAccess`) at `generation`. */
   readonly access: number;
   readonly grant: SlotGrant;
+  /**
+   * The endpoint's state lives in the realm that made it and no other lane can map it: a lane
+   * that misses it reaches it through a relay instead of adopting it.
+   */
+  readonly relay: boolean;
 }
 
 /**
@@ -454,6 +462,109 @@ function grantTargetOf(ofd: CanonicalOfd): GrantTargetValue {
   return GrantTarget.FILE;
 }
 
+/**
+ * What an `INSTALL_ENDPOINT` names: a pipe end, a terminal endpoint or a device. A terminal
+ * endpoint id is not checked against the caller's terminal holds: the owner area keeps those, so
+ * a terminal slot is never proof of a hold and adopting one must check the hold there.
+ */
+export interface EndpointSlotRequest {
+  readonly kind: SlotKindValue;
+  /** The terminal endpoint or the device kind; `0` for a pipe end, a new pipe of one end. */
+  readonly endpointId: number;
+  /** A pipe's write end or a terminal pair's slave. */
+  readonly secondary: boolean;
+  readonly cloexec: boolean;
+  readonly grant: SlotGrant;
+}
+
+/** What an `INSTALL_PIPE` asks for: both ends of a new pipe. */
+export interface PipeSlotsRequest {
+  readonly cloexec: boolean;
+  readonly readBase: bigint;
+  readonly writeBase: bigint;
+}
+
+const MAX_ENDPOINT_ID = 0xffff_ffff;
+/** Pipe `id`'s read end is endpoint `2 * id` and its write end `2 * id + 1`, within 32 bits. */
+const MAX_PIPE_ID = 0x7fff_ffff;
+let nextPipeId = 1;
+
+/**
+ * A new pipe id. Ids never wrap onto a live pipe: once every id is spent, new pipes fail with
+ * ENFILE, as new terminals fail once terminal endpoint ids run out.
+ */
+function allocatePipeId(): number {
+  if (nextPipeId > MAX_PIPE_ID) throw new VfsErrnoError(Errno.ENFILE, "Pipe ids exhausted");
+  return nextPipeId++;
+}
+
+/** The endpoint id of pipe `pipeId`'s end in `direction`. */
+export function pipeEndpointId(pipeId: number, direction: PipeDirection): number {
+  return pipeId * 2 + (direction === PipeDirection.WRITE ? 1 : 0);
+}
+
+function requireEndpointId(endpointId: number): number {
+  if (!Number.isInteger(endpointId) || endpointId <= 0 || endpointId > MAX_ENDPOINT_ID) {
+    throw new VfsErrnoError(Errno.EINVAL, `Invalid endpoint ${endpointId}`);
+  }
+  return endpointId;
+}
+
+function requireDeviceKind(deviceKind: number): number {
+  if (
+    deviceKind !== DeviceEndpoint.NULL &&
+    deviceKind !== DeviceEndpoint.MACHINE_ID &&
+    deviceKind !== DeviceEndpoint.HOST_STREAM
+  ) {
+    throw new VfsErrnoError(Errno.EINVAL, `Unknown device ${deviceKind}`);
+  }
+  return deviceKind;
+}
+
+function pipeEndResource(pipeId: number, direction: PipeDirection): CanonicalOfdResource {
+  return {
+    kind: OfdResourceKind.PIPE_END,
+    endpointId: pipeEndpointId(pipeId, direction),
+    direction,
+  };
+}
+
+function endpointResource(request: EndpointSlotRequest): CanonicalOfdResource {
+  switch (request.kind) {
+    case SlotKind.PIPE:
+      if (request.endpointId !== 0) {
+        throw new VfsErrnoError(Errno.EINVAL, "The kernel allocates pipe endpoints");
+      }
+      return pipeEndResource(
+        allocatePipeId(),
+        request.secondary ? PipeDirection.WRITE : PipeDirection.READ,
+      );
+    case SlotKind.TTY:
+      return {
+        kind: OfdResourceKind.TTY,
+        endpointId: requireEndpointId(request.endpointId),
+        role: request.secondary ? "slave" : "master",
+      };
+    case SlotKind.DEVICE:
+      return { kind: OfdResourceKind.DEVICE, deviceKind: requireDeviceKind(request.endpointId) };
+    default:
+      throw new VfsErrnoError(Errno.EINVAL, `Slot kind ${request.kind} is not an endpoint`);
+  }
+}
+
+/** The install options of endpoint `resource`: its grant bounded by its kind, and their rights. */
+function endpointInstallOptions(
+  resource: CanonicalOfdResource,
+  requested: SlotGrant,
+  cloexec: boolean,
+): SlotInstallOptions {
+  if (resource.kind === OfdResourceKind.VFS || resource.kind === OfdResourceKind.SOCKET_END) {
+    throw new VfsErrnoError(Errno.EINVAL, `${resource.kind} is not an endpoint`);
+  }
+  const grant = boundEndpointGrant(requested, resource);
+  return { cloexec, rights: wasiRightsToKernelMask(grant.base, false), grant };
+}
+
 /** Pre-reserved FD slot that commits atomically without stranding accepted resources on EMFILE. */
 export interface FdSlotReservation {
   readonly fd: number;
@@ -464,7 +575,7 @@ export interface FdSlotReservation {
 function accessStatusBits(ofd: CanonicalOfd): number {
   const res = ofd.resource;
   if (res.kind === OfdResourceKind.PIPE_END) {
-    return res.direction === OpenAccess.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
+    return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
   }
   if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR;
   if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY;
@@ -772,6 +883,72 @@ export class ProcessFdTable {
   }
 
   /**
+   * Install a new pipe-end, terminal or device slot at the lowest free fd. Its exact grant is the
+   * requested one within what its kind can serve, and its kernel rights are that grant's projection.
+   */
+  installEndpoint(request: EndpointSlotRequest): number {
+    // Reserved before the resource is built, so a pipe end refused for EMFILE spends no id.
+    const slot = this.reserveSlot();
+    try {
+      const resource = endpointResource(request);
+      const options = endpointInstallOptions(resource, request.grant, request.cloexec);
+      return slot.commit(new CanonicalOfd(resource), options);
+    } catch (error) {
+      slot.release();
+      throw error;
+    }
+  }
+
+  /**
+   * Install both ends of a new pipe at the two lowest free fds, read end first, or neither: both
+   * slots are reserved before either commits.
+   */
+  installPipe(request: PipeSlotsRequest): readonly [number, number] {
+    const read = this.reserveSlot();
+    let write: FdSlotReservation;
+    let pipeId: number;
+    try {
+      write = this.reserveSlot();
+    } catch (error) {
+      read.release();
+      throw error;
+    }
+    try {
+      // Taken once both slots are reserved, so a pipe() refused for EMFILE spends no id.
+      pipeId = allocatePipeId();
+    } catch (error) {
+      read.release();
+      write.release();
+      throw error;
+    }
+    const readEnd = pipeEndResource(pipeId, PipeDirection.READ);
+    const writeEnd = pipeEndResource(pipeId, PipeDirection.WRITE);
+    const grant = (base: bigint) => ({ base, inheriting: 0n });
+    let readFd: number;
+    try {
+      readFd = read.commit(
+        new CanonicalOfd(readEnd),
+        endpointInstallOptions(readEnd, grant(request.readBase), request.cloexec),
+      );
+    } catch (error) {
+      read.release();
+      write.release();
+      throw error;
+    }
+    try {
+      const writeFd = write.commit(
+        new CanonicalOfd(writeEnd),
+        endpointInstallOptions(writeEnd, grant(request.writeBase), request.cloexec),
+      );
+      return [readFd, writeFd];
+    } catch (error) {
+      write.release();
+      this.close(readFd);
+      throw error;
+    }
+  }
+
+  /**
    * Install at an exact fd number (used for stdio 0/1/2 or dup2/dup3). The replacement commits
    * synchronously; the replaced entry's last-reference reclamation runs afterwards (`reclaimed`).
    */
@@ -937,6 +1114,7 @@ export class ProcessFdTable {
       cloexec: entry.cloexec,
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
       grant: entry.grant,
+      relay: meta.relay,
     };
   }
 
@@ -1188,6 +1366,22 @@ export class ProcessFdTable {
     ) {
       throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`);
     }
+    this.closeEntry(entry);
+  }
+
+  /** `close`, unless slot `fd` is empty or holds another incarnation; whether it closed. */
+  closeIfCurrent(fd: number, expectedIncarnation?: number): boolean {
+    const entry = this.entries.get(fd);
+    if (!entry) return false;
+    if (expectedIncarnation !== undefined && entry.slotIncarnation !== expectedIncarnation) {
+      return false;
+    }
+    this.closeEntry(entry);
+    return true;
+  }
+
+  private closeEntry(entry: ProcessFdEntry): void {
+    const fd = entry.fd;
     this.entries.delete(fd);
     entry.ofd.unbindSlotTable(this);
     this.dirtySlots?.add(fd);

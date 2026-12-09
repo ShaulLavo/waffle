@@ -26,5 +26,8 @@ export function createSocketKernelBridge(
     registerPinTable: (tableId, sab) => afterReady(() => host.registerPinTable(tableId, sab)),
     unregisterPinTable: (tableId) => afterReady(() => host.unregisterPinTable(tableId)),
     onKernelStopped,
+    // The kernel posts drop events for socket ends only.
+    onSocketLastFdClosed: (listener) => host.onLastFdClosed((drop) => listener(drop.endpointId)),
+    onSocketLastRefDrop: (listener) => host.onLastRefDrop((drop) => listener(drop.endpointId)),
   };
 }

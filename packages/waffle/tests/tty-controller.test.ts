@@ -38,9 +38,9 @@ import {
   SIGNAL_PENDING,
   SignalDisposition,
 } from "../proc/signals.js";
+import type { TtyCaller } from "../proc/tty/caller.js";
 import {
   TtyController,
-  type TtyCaller,
   type TtyControllerHost,
   type TtyParkContext,
 } from "../proc/tty/controller.js";

@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { bootstrap, type RuntimeWorkerRequest } from "../browser/worker.js";
 
 const host = globalThis as unknown as {
@@ -10,6 +11,7 @@ host.onmessage = ({ data }) => {
     data,
     {
       setup({ fs }) {
+        detachKernelDescriptors(fs);
         fs.preopen = () => 1;
         fs.retain = (handle) => handle;
         fs.release = () => {};

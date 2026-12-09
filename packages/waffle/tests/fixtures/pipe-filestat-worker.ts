@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./kernel-less-filesystem.js";
 import { bootstrap, type RuntimeWorkerRequest } from "../../browser/worker.js";
 import {
   assertPipeFilestat,
@@ -15,6 +16,7 @@ self.onmessage = ({ data }) => {
     data,
     {
       setup({ fs }) {
+        detachKernelDescriptors(fs);
         fs.preopen = () => 1;
         fs.retain = (handle) => handle;
         fs.release = () => {};

@@ -1,17 +1,21 @@
 import { expect, test } from "bun:test";
+import { DeviceEndpoint } from "../core/descriptors.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
-import { PipeMode } from "../proc/pipe/control.js";
+import { PipeDirection } from "../core/slot-kind.js";
 import { GroupPlan } from "../memory/reservations.js";
 import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js";
 import { FilesystemWait } from "../proc/abi/poll.js";
 import { GraphicsMessage } from "../browser/display/protocol.js";
 import { NetRequestType } from "../browser/net/protocol.js";
-import { GuestCommand } from "../thread/protocol.js";
+import { GuestCommand, ThreadResultKind } from "../thread/protocol.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
+import { GuestWatchReadKind } from "../core/guest-watch.js";
+import { PosixTeardownKind } from "../browser/worker/stdio.js";
+import { RowPublishKind } from "../proc/directory.js";
 import { RingBindKind } from "../proc/pipe/ring.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
@@ -27,6 +31,7 @@ import { StageGuestFdFlag } from "../vfs/kernel/staged-open.js";
 import {
   AuthorityOpcode,
   DoorbellState,
+  EndpointInstallFlag,
   FcntlFdCmd,
   FcntlLockCmd,
   FrameEof,
@@ -113,12 +118,18 @@ const TABLES: Readonly<Record<string, object>> = {
   WatchBatchKind,
   SignalDispatchKind,
   VfsSlotKind: SlotKind,
-  PipeMode,
+  DeviceEndpoint,
+  EndpointInstallFlag,
+  PipeDirection,
   WatchDrainKind,
   RemoteValueKind,
   NetRequestType,
   GraphicsMessage,
   GuestCommand,
+  ThreadResultKind,
+  GuestWatchReadKind,
+  PosixTeardownKind,
+  RowPublishKind,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {

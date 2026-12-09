@@ -53,6 +53,12 @@ interface ThreadStreamStat {
   /** Preview 1 filetype. */
   readonly stream: number;
 }
+/** Whether a thread filesystem call succeeded with a value or failed with an errno. */
+export const ThreadResultKind = objectFreeze({ OK: "ok", ERROR: "error" } as const);
+
 export type ThreadResult =
-  | { kind: "ok"; value: number | bigint | FileStat | ThreadDescriptorStat | ThreadStreamStat }
-  | { kind: "error"; errno: number };
+  | {
+      kind: typeof ThreadResultKind.OK;
+      value: number | bigint | FileStat | ThreadDescriptorStat | ThreadStreamStat;
+    }
+  | { kind: typeof ThreadResultKind.ERROR; errno: number };

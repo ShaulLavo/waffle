@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs, createTestVfsPair } from "./vfs-test-fs.js";
@@ -558,6 +559,7 @@ function linkedNodeWorkerScript(): string {
  const {bootstrap}=await import(${url("../browser/worker.ts")});
  const {linkedWorkerHooks}=await import(${url("../link/index.ts")});
  const {createTestVfsPair}=await import(${url("./vfs-test-fs.ts")});
+ const {detachKernelDescriptors}=await import(${url("./fixtures/kernel-less-filesystem.ts")});
  const connection=createTestVfsPair(), hooks=linkedWorkerHooks();
  const compile=WebAssembly.compile; let compiles=0;
  WebAssembly.compile=(...args)=>{compiles++;return compile(...args)};
@@ -567,7 +569,7 @@ function linkedNodeWorkerScript(): string {
  let initialized=false;
  try {
  await bootstrap({controlGrant:{kind:"unbounded"},...workerData,filesystem:connection.client,args:[],env:{}},{...hooks,
- setup({fs}){fs.preopen=()=>1;fs.retain=()=>{};fs.release=()=>{}},
+ setup({fs}){detachKernelDescriptors(fs);fs.preopen=()=>1;fs.retain=()=>{};fs.release=()=>{}},
  namespaces(){return {env:{check(){}},test:{check(){}}}},
  instantiated({instance}){if(instance.exports.initialized && instance.exports.initialized.value!==0)throw Error('eager initializer')},
  initialize(context){hooks.initialize(context);initialized=true},
@@ -820,6 +822,7 @@ test("finish reentered by the final relocation clears linked table slots", async
       {
         ...hooks,
         setup({ fs }) {
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {};

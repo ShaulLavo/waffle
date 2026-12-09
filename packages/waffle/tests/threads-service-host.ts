@@ -23,6 +23,12 @@ export interface HostStart {
   readonly sab: SharedArrayBuffer;
   readonly slotTable?: SharedArrayBuffer;
   readonly port: MessagePort;
+  /** A sibling lane of the same process, served like a thread's own lane. */
+  readonly sibling?: {
+    readonly laneId: number;
+    readonly sab: SharedArrayBuffer;
+    readonly port: MessagePort;
+  };
 }
 export type HostCommand = HostStart | { kind: "release" | "stop" };
 export type HostEvent = { kind: "ready" | "held" | "stopped" } | { kind: "error"; message: string };
@@ -103,6 +109,13 @@ async function start(message: HostStart) {
   });
   const admitted = supervisor.registerExternalLane(message.laneId, message.sab);
   dispatcher.attachLane(admitted.view, message.port, { caller, slotTable: message.slotTable });
+  if (message.sibling) {
+    const sibling = supervisor.registerExternalLane(message.sibling.laneId, message.sibling.sab);
+    dispatcher.attachLane(sibling.view, message.sibling.port, {
+      caller,
+      slotTable: message.slotTable,
+    });
+  }
   send({ kind: "ready" });
 }
 

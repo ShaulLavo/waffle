@@ -1,5 +1,6 @@
 import { readOutcome } from "../outcome.js";
-import type { TtyCaller, TtyParkContext } from "../tty/controller.js";
+import type { TtyCaller } from "../tty/caller.js";
+import type { TtyParkContext } from "../tty/controller.js";
 import { TtyIoctl, TtyOpenFlag } from "../tty/table.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import { encodeTtyDescriptorReply } from "./fork.js";

@@ -308,8 +308,9 @@ row(
     // The open header a client sends with this token, at the widest window.
     const header = (token: string, host: string) =>
       Buffer.byteLength(JSON.stringify({ v: 1, token, host, port: 9000, window: 262144 }));
+    // The issuer always writes both scope claims; this request asks for no UDP.
     const size = (sub: string, dst: typeof scope) =>
-      header(mint(server.secret, { exp, sub, dst }), dst[0]!.host);
+      header(mint(server.secret, { exp, sub, dst, udp: [] }), dst[0]!.host);
     // The widest scope that fits with a one-character subject, then the longest subject that fits.
     let count = 1;
     while (count < scope.length && size("s", scope.slice(0, count + 1)) <= limit) count++;

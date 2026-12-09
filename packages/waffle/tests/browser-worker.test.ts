@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { fileURLToPath } from "node:url";
 import { captureNativeReturn } from "../proc/observation.js";
 import { WasiExit } from "../core/wasi.js";
@@ -77,6 +78,7 @@ test("injected worker executor observes live descriptors, then acknowledgement f
         setup({ fs }) {
           // The fixture has no filesystem calls. Keep its preopen local so this unit test
           // never blocks waiting for a service on the same JavaScript thread.
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {};
@@ -147,6 +149,7 @@ test("bootstrap captures explicit host methods before executor setup replaces th
       },
       {
         setup({ fs }) {
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {};
@@ -226,6 +229,7 @@ async function fixture(
         ...executor,
         setup(context) {
           const { fs } = context;
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {
@@ -1256,6 +1260,7 @@ function armingExecutor(
 ): Pick<WorkerExecutor, "setup" | "namespaces"> {
   return {
     setup({ fs }) {
+      detachKernelDescriptors(fs);
       fs.preopen = () => 1;
       fs.retain = (handle) => handle;
       fs.release = release;

@@ -105,6 +105,13 @@ export interface SocketKernelBridge {
   registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void>;
   unregisterPinTable(tableId: number): Promise<void>;
   onKernelStopped(listener: () => void): () => boolean;
+  /**
+   * Immediate `refs: 1 -> 0` close notifications for socket descriptors. Pipe, terminal and
+   * device slots drop too, but their endpoint ids are not socket ids.
+   */
+  onSocketLastFdClosed(listener: (endpointId: number) => void): () => void;
+  /** Post-unpin `onLastRef` teardown notifications for socket descriptors. */
+  onSocketLastRefDrop(listener: (endpointId: number) => void): () => void;
 }
 
 export interface KernelSocketRouterOptions {

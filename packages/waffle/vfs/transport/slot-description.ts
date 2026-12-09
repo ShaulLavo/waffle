@@ -1,3 +1,4 @@
+import type { WasiGrantRequest } from "../../core/filesystem.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { SlotGrant } from "../kernel/grant.js";
@@ -5,7 +6,7 @@ import type { GenerationStep, SlotDescription } from "../kernel/ofd.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "./guest-client.js";
 import { encodeDupFlags, type GuestDupOptions } from "./guest-client-encoding.js";
-import { NarrowGrantFlag, OpenFlagBit, VfsOpcode } from "./lane-layout.js";
+import { EndpointInstallFlag, NarrowGrantFlag, OpenFlagBit, VfsOpcode } from "./lane-layout.js";
 
 /**
  * Fixed head of a slot description, the payload of `DESCRIBE_SLOT`, `NARROW_GRANT`, `DUP` and
@@ -27,6 +28,7 @@ const DescriptionLayout = {
 const DescriptionFlag = {
   CLOEXEC: 1,
   PREOPEN: 2,
+  RELAY: 4,
 } as const;
 
 /**
@@ -55,6 +57,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   let flags = 0;
   if (description.cloexec) flags |= DescriptionFlag.CLOEXEC;
   if (name) flags |= DescriptionFlag.PREOPEN;
+  if (description.relay) flags |= DescriptionFlag.RELAY;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true);
@@ -85,6 +88,7 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     cloexec: (flags & DescriptionFlag.CLOEXEC) !== 0,
     access: view.getUint32(DescriptionLayout.ACCESS, true),
     grant,
+    relay: (flags & DescriptionFlag.RELAY) !== 0,
   };
 }
 
@@ -233,6 +237,112 @@ export function dupSlot(
     options.attenuateWasiBase ?? 0n,
   );
   return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** What a lane asks `INSTALL_ENDPOINT` to install. */
+export interface EndpointInstallRequest {
+  readonly kind: SlotKindValue;
+  readonly endpointId: number;
+  readonly secondary: boolean;
+  readonly cloexec: boolean;
+  readonly grant: WasiGrantRequest;
+}
+
+/** Install a pipe-end, terminal or device slot at the lowest free fd and describe it. */
+export function installEndpointSlot(
+  client: VfsGuestClient,
+  request: EndpointInstallRequest,
+): SlotDescription {
+  let flags = request.kind & EndpointInstallFlag.KIND_MASK;
+  if (request.cloexec) flags |= EndpointInstallFlag.CLOEXEC;
+  if (request.secondary) flags |= EndpointInstallFlag.SECONDARY;
+  const reply = client.invokeSync(
+    VfsOpcode.INSTALL_ENDPOINT,
+    flags,
+    BigInt(request.endpointId >>> 0),
+    BigInt.asUintN(64, request.grant.base),
+    BigInt.asUintN(64, request.grant.inheriting),
+  );
+  return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** Install both ends of a new pipe (`INSTALL_PIPE`) and describe them, read end first. */
+export function installPipeSlots(
+  client: VfsGuestClient,
+  readBase: bigint,
+  writeBase: bigint,
+  cloexec: boolean,
+): readonly [SlotDescription, SlotDescription] {
+  const reply = client.invokeSync(
+    VfsOpcode.INSTALL_PIPE,
+    cloexec ? EndpointInstallFlag.CLOEXEC : 0,
+    BigInt.asUintN(64, readBase),
+    BigInt.asUintN(64, writeBase),
+    0n,
+  );
+  if (reply.errno !== 0) {
+    throw new VfsErrnoError(reply.errno as ErrnoCode, "Pipe slots install failed");
+  }
+  const fds = BigInt.asUintN(64, reply.res);
+  return [
+    decodeSlotDescription(Number(fds & 0xffff_ffffn), reply.payload),
+    decodeSlotDescription(Number(fds >> 32n), reply.payload.subarray(DescriptionLayout.BYTES)),
+  ];
+}
+
+/** Encode an `INSTALL_PIPE` reply's two descriptions into `dst`; returns the payload length. */
+export function encodePipeSlotDescriptions(
+  read: SlotDescription,
+  write: SlotDescription,
+  dst: Uint8Array,
+): number {
+  const length = encodeSlotDescription(read, dst);
+  return length + encodeSlotDescription(write, dst.subarray(length));
+}
+
+/** One `CLOSE_MANY` entry: a slot and the incarnation it must still hold (`0`: any). */
+export interface SlotClose {
+  readonly fd: number;
+  readonly incarnation: number;
+}
+
+/** A `CLOSE_MANY` entry: its fd, then at this offset its expected incarnation. */
+const CLOSE_ENTRY_BYTES = 8;
+const CLOSE_ENTRY_INCARNATION = 4;
+
+/**
+ * Close `slots` in as few `CLOSE_MANY` requests as the lane payload allows; a slot already
+ * closed or replaced is skipped. A refused request does not stop the later ones; the first
+ * refusal is thrown once all are sent.
+ */
+export function closeSlots(client: VfsGuestClient, slots: readonly SlotClose[], capacity: number) {
+  const perRequest = Math.floor(capacity / CLOSE_ENTRY_BYTES);
+  let errno = 0;
+  for (let start = 0; start < slots.length; start += perRequest) {
+    const count = Math.min(perRequest, slots.length - start);
+    const payload = new Uint8Array(count * CLOSE_ENTRY_BYTES);
+    const view = new DataView(payload.buffer);
+    for (let index = 0; index < count; index++) {
+      const slot = slots[start + index]!;
+      view.setUint32(index * CLOSE_ENTRY_BYTES, slot.fd, true);
+      view.setUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, slot.incarnation, true);
+    }
+    const reply = client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload);
+    if (errno === 0) errno = reply.errno;
+  }
+  if (errno !== 0) throw new VfsErrnoError(errno as ErrnoCode, "Slot close failed");
+}
+
+/** Decode a `CLOSE_MANY` payload of `count` entries. */
+export function decodeSlotCloses(payload: Uint8Array, count: number): readonly SlotClose[] {
+  if (count < 0 || count * CLOSE_ENTRY_BYTES > payload.byteLength) {
+    throw new VfsErrnoError(Errno.EINVAL, "Truncated close list");
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, count * CLOSE_ENTRY_BYTES);
+  return Array.from({ length: count }, (_, index) => ({
+    fd: view.getUint32(index * CLOSE_ENTRY_BYTES, true),
+    incarnation: view.getUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, true),
+  }));
 }
 
 /** The slot description an `OPENAT` reply carries when its request named WASI rights. */

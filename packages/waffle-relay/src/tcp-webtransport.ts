@@ -11,6 +11,7 @@ import {
   encodeOpenHeader,
   parseReply,
   record,
+  type RelayFetch,
   type TcpStream,
   type TcpTarget,
 } from "./tcp-protocol.js";
@@ -185,7 +186,7 @@ export class WebTransportCarrier {
   constructor(
     private readonly options: {
       readonly endpoint: string;
-      readonly fetch: typeof fetch;
+      readonly fetch: RelayFetch;
       readonly factory?: WebTransportFactory;
     },
   ) {}
@@ -356,7 +357,7 @@ export class WebTransportCarrier {
 async function discover(
   endpoint: string,
   token: string,
-  fetcher: typeof fetch,
+  fetcher: RelayFetch,
   signal: AbortSignal,
 ) {
   const response = await cancellable(

@@ -8,7 +8,8 @@ import {
   typedArrayBuffer,
   typedArrayByteOffset,
 } from "./intrinsics.ts";
-import { allocatePipeBuffer, PipeMode } from "./pipe/control.js";
+import { PipeDirection } from "../core/slot-kind.js";
+import { allocatePipeBuffer } from "./pipe/control.js";
 import {
   PipeController,
   PipeEndpoint,
@@ -280,8 +281,8 @@ export class WorkerPipeHost {
     });
     let reader: PipeEndpoint | undefined, writer: PipeEndpoint | undefined;
     try {
-      reader = controller.retain(this.pid, PipeMode.READ);
-      writer = controller.retain(this.pid, PipeMode.WRITE);
+      reader = controller.retain(this.pid, PipeDirection.READ);
+      writer = controller.retain(this.pid, PipeDirection.WRITE);
       // Publish before returning endpoints to guest code. No guest-created MessageChannel or
       // page reply lies on this synchronous path; the page alone starts the relay loop.
       this.options.notice?.(reader.handle());

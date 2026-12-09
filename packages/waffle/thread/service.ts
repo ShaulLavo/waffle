@@ -24,6 +24,7 @@ import {
   type ThreadDescriptorStat,
   type ThreadOperation,
   type ThreadResult,
+  ThreadResultKind,
 } from "./protocol.ts";
 import { NodeKinds } from "../core/node-kinds.js";
 
@@ -129,13 +130,16 @@ export class ThreadService {
 
   submit(call: CallKey, request: ThreadOperation): Promise<ThreadResult> {
     if (isRevoked(this.options.filesystem.connection)) this.cancelAll();
-    if (this.phase !== "open") return Promise.resolve({ kind: "error", errno: 11 });
+    if (this.phase !== "open") return Promise.resolve({ kind: ThreadResultKind.ERROR, errno: 11 });
     this.admit(call);
     const tid = call.thread.tid;
     const pin = this.options.descriptors.get(request.fd);
-    if (!pin) return Promise.resolve({ kind: "error", errno: 8 });
+    if (!pin) return Promise.resolve({ kind: ThreadResultKind.ERROR, errno: 8 });
     if (request.kind === ThreadOp.FdStat)
-      return Promise.resolve({ kind: "ok", value: descriptorStat(pin, this.options.filesystem) });
+      return Promise.resolve({
+        kind: ThreadResultKind.OK,
+        value: descriptorStat(pin, this.options.filesystem),
+      });
     if (request.kind === ThreadOp.Close) {
       try {
         this.options.descriptors.close(request.fd);
@@ -143,7 +147,7 @@ export class ThreadService {
         this.failures.push(error);
         throw error;
       }
-      return Promise.resolve({ kind: "ok", value: 0 });
+      return Promise.resolve({ kind: ThreadResultKind.OK, value: 0 });
     }
     let copied: ThreadOperation;
     try {
@@ -303,7 +307,7 @@ export class ThreadService {
         operation.request.kind === ThreadOp.Write &&
         operation.request.spans.every((span) => span.length === 0)
       )
-        return { kind: "ok", value: 0 };
+        return { kind: ThreadResultKind.OK, value: 0 };
       if ("position" in operation.request && operation.request.position !== undefined)
         return await this.file(operation, resource, operation.request.position);
       const previous = this.tails.get(resource);
@@ -341,7 +345,7 @@ export class ThreadService {
         "current",
       ]);
       this.live();
-      return { kind: "ok", value: cursorValue(pos) };
+      return { kind: ThreadResultKind.OK, value: cursorValue(pos) };
     }
     if (request.kind === ThreadOp.Seek) {
       const next: bigint = await this.request(operation, FsCall.SEEK, [
@@ -350,7 +354,7 @@ export class ThreadService {
         request.whence,
       ]);
       this.live();
-      return { kind: "ok", value: cursorValue(next) };
+      return { kind: ThreadResultKind.OK, value: cursorValue(next) };
     }
     if (request.kind !== ThreadOp.Read && request.kind !== ThreadOp.Write)
       throw new FilesystemError(58);
@@ -366,7 +370,7 @@ export class ThreadService {
       ]);
       this.live();
       this.scatter(request.spans, bytes);
-      return { kind: "ok", value: bytes.length };
+      return { kind: ThreadResultKind.OK, value: bytes.length };
     }
     const data = this.gather(request.spans, count);
     const written: number = await this.request(
@@ -376,7 +380,7 @@ export class ThreadService {
       data,
     );
     this.live();
-    return { kind: "ok", value: written };
+    return { kind: ThreadResultKind.OK, value: written };
   }
 
   private async request(operation: Operation, name: string, args: unknown[], data?: Uint8Array) {
@@ -434,10 +438,10 @@ export class ThreadService {
   private async stat(operation: Operation): Promise<ThreadResult> {
     const resource = operation.pin.resource;
     if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY)
-      return { kind: "ok", value: { stream: filetypes[resource.kind] } };
+      return { kind: ThreadResultKind.OK, value: { stream: filetypes[resource.kind] } };
     const value = await this.request(operation, FsCall.STAT, [resource.handle]);
     this.live();
-    return { kind: "ok", value };
+    return { kind: ThreadResultKind.OK, value };
   }
 
   private async stream(operation: Operation): Promise<ThreadResult> {
@@ -456,7 +460,9 @@ export class ThreadService {
       const chunks = request.spans.map((span) => this.span(span));
       const result = attempt.call(resource, chunks);
       if (result !== -6 || (operation.fdflags & 4) !== 0)
-        return result < 0 ? { kind: "error", errno: -result } : { kind: "ok", value: result };
+        return result < 0
+          ? { kind: ThreadResultKind.ERROR, errno: -result }
+          : { kind: ThreadResultKind.OK, value: result };
       if (!resource.notification) throw new FilesystemError(58);
       await this.wait(resource.notification, observed);
     }
@@ -534,7 +540,8 @@ export class ThreadService {
   }
 
   private ioError(error: unknown): ThreadResult {
-    if (error instanceof FilesystemError) return { kind: "error", errno: error.errno };
+    if (error instanceof FilesystemError)
+      return { kind: ThreadResultKind.ERROR, errno: error.errno };
     throw error;
   }
 }

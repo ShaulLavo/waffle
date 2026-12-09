@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import {
   assertDescriptorKinds,
@@ -42,10 +43,40 @@ function childMessage(
 }
 
 /** Same guest and real child Worker run on Bun and all three browser engines. */
+/**
+ * A kernel-attached descriptor table makes synchronous lane calls, so a realm that cannot block
+ * (a browser page's main thread) must refuse one up front, and a realm that can must accept it.
+ */
+function assertKernelTableMatchesRealm(fs: MemFS): void {
+  let refused = false;
+  try {
+    const probe = new Wasi({
+      args: [],
+      env: {},
+      fs,
+      preopens: {},
+      stdout() {},
+      stderr() {},
+      sleep() {},
+    });
+    probe.descriptors.dispose();
+  } catch (error) {
+    if (!String(error).includes("needs a realm that can block")) throw error;
+    refused = true;
+  }
+  if (refused === fs.descriptorControl!.canBlock()) {
+    throw new Error(`kernel-attached table ${refused ? "refused" : "accepted"} in this realm`);
+  }
+}
+
 export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"): Promise<void> {
   const fs = new MemFS(),
     transport = createWorkerProcessTransport(),
     codec = createWorkerPipeCodec();
+  assertKernelTableMatchesRealm(fs);
+  // This parent guest runs on the calling thread, which may be a page that cannot block, so its
+  // table stays guest-only. The child Worker below binds its inherited pipe ends to kernel slots.
+  detachKernelDescriptors(fs);
   const processImports: Record<string, (...args: number[]) => number> = {};
   const wasi = new Wasi({
     args: [],
@@ -167,6 +198,7 @@ export async function browserFdKindWithoutProcess(): Promise<void> {
       },
       {
         setup({ fs }) {
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {};

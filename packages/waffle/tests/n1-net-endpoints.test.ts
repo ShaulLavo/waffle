@@ -396,8 +396,12 @@ test("AF_UNIX backlog waiters: commit wake, re-listen increase/decrease, listene
 
 test("I1: SharedFilesystem lastFdClosed wakes listener immediately while pin defers onLastRef", async () => {
   await withSharedFsAndSockets(async (sharedFs, table, ns) => {
-    const unsubClosed = sharedFs.onLastFdClosed((drop) => table.onLastFdClosed(drop.endpointId));
-    const unsubRef = sharedFs.onLastRefDrop((drop) => table.onLastRef(drop.endpointId));
+    const unsubClosed = sharedFs
+      .socketKernelBridge()
+      .onSocketLastFdClosed((endpointId) => table.onLastFdClosed(endpointId));
+    const unsubRef = sharedFs
+      .socketKernelBridge()
+      .onSocketLastRefDrop((endpointId) => table.onLastRef(endpointId));
     const identity = sharedFs.createIdentity();
     const conn = sharedFs.connect(identity);
     const fs = new VfsRuntimeClient(conn);

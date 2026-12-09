@@ -7,6 +7,8 @@ export interface Destination {
   readonly port: number;
   readonly connect?: { readonly host: string; readonly port: number };
   readonly allowMail?: boolean;
+  /** The entry also grants UDP. */
+  readonly udp?: boolean;
 }
 
 export interface Limits {
@@ -33,7 +35,9 @@ export interface ServerConfig {
       readonly credentialFile: string;
       readonly ttlSeconds: number;
       readonly destinations: readonly { host: string; port: number }[];
+      readonly udp?: readonly { host: string; port: number }[];
     };
+    readonly resolver?: { readonly nameservers: readonly { host: string; port: number }[] };
     readonly webtransport?: {
       readonly bind: { readonly host: string; readonly port: number };
       readonly rotationMs?: number;
@@ -42,6 +46,8 @@ export interface ServerConfig {
   };
   /** Loopback-only diagnostics listener. The suite always enables it. */
   readonly diagnostics?: { readonly host: string; readonly port: number };
+  /** `public: true` opens the operator's DNS scope to every public name. */
+  readonly dns?: { readonly public?: boolean };
 }
 
 /**

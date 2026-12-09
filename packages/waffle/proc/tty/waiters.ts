@@ -1,5 +1,6 @@
 import { objectFreeze } from "../intrinsics/core.js";
-import type { TtyCaller, TtyParkContext } from "./controller.js";
+import type { TtyCaller } from "./caller.js";
+import type { TtyParkContext } from "./controller.js";
 import type { Termios, TtyRole } from "./table.js";
 
 /** Which blocked tty call a parked waiter is: a read, a write or a drain. */

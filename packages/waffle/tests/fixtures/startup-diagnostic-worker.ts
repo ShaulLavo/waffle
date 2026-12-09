@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./kernel-less-filesystem.js";
 import type { StartupDiagnosticRequest } from "./startup-diagnostic-request.js";
 import { claimOutcome, type OutcomeWord } from "../../proc/outcome.js";
 import { bootstrap } from "../../browser/worker.js";
@@ -17,6 +18,7 @@ self.onmessage = ({ data }: MessageEvent<StartupDiagnosticRequest>) => {
       setup(context) {
         outcome = context.outcome;
         const { fs } = context;
+        detachKernelDescriptors(fs);
         fs.preopen = () => 1;
         fs.retain = (handle) => handle;
         fs.release = () => {};

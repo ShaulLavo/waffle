@@ -59,6 +59,7 @@ async fn running_with_idle(limits: Limits, session_idle_timeout_ms: u32) -> Runn
         target: target("db.example".into(), 5432),
         connect: Some(target(connect.ip().to_string(), connect.port())),
         allow_mail: false,
+        udp: false,
     };
     let origins = vec![ORIGIN_ALLOWED.into()];
     let policy = Policy::new(&[9; 32], vec![entry], None, limits, origins).unwrap();

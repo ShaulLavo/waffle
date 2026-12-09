@@ -103,7 +103,8 @@ pub struct Budget {
     /// Admitted streams (opening, open or draining) and the bytes each may hold.
     pub streams: u64,
     pub stream_bytes: u64,
-    /// DNS lookups in flight (two per opening stream) and the bytes each may hold.
+    /// DNS lookups in flight (two per opening stream and one per relay lease serving `/v1/dns`)
+    /// and the bytes each may hold.
     pub dns_lookups: u64,
     pub dns_bytes: u64,
     /// Log queue capacity in events and the bytes each may hold.
