@@ -3,7 +3,7 @@ import { FD_RIGHT_READ, type CanonicalOfd } from "../kernel/index.js";
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import { openNodeWatch } from "../node-watch.js";
-import type { InodeId, MountId, WatchBatch } from "../types.js";
+import { WatchChangeKind, type InodeId, type MountId, type WatchBatch } from "../types.js";
 import type {
   GuestWatchEvent,
   SerializedGuestWatchBatch,
@@ -280,7 +280,10 @@ function enqueueWatchBatch(sub: GuestWatchSub, batch: WatchBatch, nextId: () => 
   if (sub.overflowed) return false;
   let changed = false;
   for (const ch of batch.changes) {
-    const type = ch.kind === "modify" || ch.kind === "metadata" ? "change" : "rename";
+    const type =
+      ch.kind === WatchChangeKind.MODIFY || ch.kind === WatchChangeKind.METADATA
+        ? "change"
+        : "rename";
     // An in-scope rename pair reports the vacated name, then the new one.
     if (ch.from && !queueWatchEvent(sub, type, ch.from, nextId)) return markOverflow(sub);
     if (!queueWatchEvent(sub, type, ch.path, nextId)) return markOverflow(sub);

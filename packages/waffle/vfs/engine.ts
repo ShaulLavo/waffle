@@ -81,6 +81,8 @@ import {
 } from "./rooted.js";
 import { TmpfsBudget } from "./tmpfs.js";
 import {
+  WatchChangeKind,
+  MutationKind,
   ROOT_CALLER,
   SYMLOOP_MAX,
   type BytePath,
@@ -1447,7 +1449,7 @@ export class VfsEngine {
         this.runSerializedMutation(async () => {
           if (assertLive) await assertLive();
           const applied = await mount.driver.apply(caller, {
-            kind: "truncate",
+            kind: MutationKind.TRUNCATE,
             inode: inode.ino,
             size: 0n,
           });
@@ -1455,7 +1457,7 @@ export class VfsEngine {
             mountId: mount.id,
             driver: mount.driver,
             mutation: applied.mutationSeq,
-            kind: "modify",
+            kind: WatchChangeKind.MODIFY,
             entryKind: "file",
             file: inode.fileIdentity,
             inode: inode.ino,

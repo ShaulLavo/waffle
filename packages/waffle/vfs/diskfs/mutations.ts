@@ -3,6 +3,7 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import { isDirectoryAncestor } from "../parent-chain.js";
 import { assertUnsealedDirectory, assertUnsealedForContent } from "../permissions.js";
 import {
+  MutationKind,
   BLOCK_SIZE,
   MAX_FILE_SIZE,
   type AppliedMutation,
@@ -84,34 +85,34 @@ export async function applyDiskfsMutation(
   tx: PreparedMutation,
 ): Promise<AppliedMutation> {
   switch (tx.kind) {
-    case "create":
+    case MutationKind.CREATE:
       return applyCreate(host, tx);
-    case "symlink":
+    case MutationKind.SYMLINK:
       return applySymlink(host, tx);
-    case "link":
+    case MutationKind.LINK:
       return applyLink(host, tx);
-    case "unlink":
+    case MutationKind.UNLINK:
       return applyUnlink(host, tx);
-    case "rmdir":
+    case MutationKind.RMDIR:
       return applyRmdir(host, tx);
-    case "rename":
+    case MutationKind.RENAME:
       return applyRename(host, tx);
-    case "write":
+    case MutationKind.WRITE:
       return applyWrite(host, tx);
-    case "truncate":
+    case MutationKind.TRUNCATE:
       return applyTruncate(host, tx);
-    case "chmod":
+    case MutationKind.CHMOD:
       return applyChmod(host, tx);
-    case "setTimes":
+    case MutationKind.SET_TIMES:
       return applySetTimes(host, tx);
-    case "replaceSymlink":
+    case MutationKind.REPLACE_SYMLINK:
       return applyReplaceSymlink(host, tx);
   }
 }
 
 async function applyCreate(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "create" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.CREATE }>,
 ): Promise<AppliedMutation> {
   validateEntryName(tx.name);
   const parent = await host.requireDirectory(tx.parent);
@@ -226,7 +227,7 @@ async function insertNewDirEntry(
 
 async function applySymlink(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "symlink" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.SYMLINK }>,
 ): Promise<AppliedMutation> {
   assertSymlinkTargetFits(tx.target);
   return insertNewDirEntry(host, tx.parent, tx.name, async () =>
@@ -236,7 +237,7 @@ async function applySymlink(
 
 async function applyReplaceSymlink(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "replaceSymlink" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.REPLACE_SYMLINK }>,
 ): Promise<AppliedMutation> {
   validateEntryName(tx.name);
   assertSymlinkTargetFits(tx.target);
@@ -270,7 +271,7 @@ async function applyReplaceSymlink(
 
 async function applyLink(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "link" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.LINK }>,
 ): Promise<AppliedMutation> {
   return insertNewDirEntry(host, tx.parent, tx.name, async () => {
     const target = await host.requireInode(tx.targetIno);
@@ -286,7 +287,7 @@ async function applyLink(
 
 async function applyUnlink(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "unlink" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.UNLINK }>,
 ): Promise<AppliedMutation> {
   validateEntryName(tx.name);
   const parent = await host.requireDirectory(tx.parent);
@@ -317,7 +318,7 @@ async function applyUnlink(
 
 async function applyRmdir(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "rmdir" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.RMDIR }>,
 ): Promise<AppliedMutation> {
   validateEntryName(tx.name);
   const parent = await host.requireDirectory(tx.parent);
@@ -349,7 +350,7 @@ async function applyRmdir(
 
 async function applyRename(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "rename" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.RENAME }>,
 ): Promise<AppliedMutation> {
   validateEntryName(tx.fromName);
   validateEntryName(tx.toName);
@@ -587,7 +588,7 @@ async function touchParentsAndNode(
 
 async function applyWrite(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "write" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.WRITE }>,
 ): Promise<AppliedMutation> {
   const node = await host.requireInode(tx.inode);
   if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
@@ -718,7 +719,7 @@ async function shrinkFileBlocks(
 
 async function applyTruncate(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "truncate" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.TRUNCATE }>,
 ): Promise<AppliedMutation> {
   const node = await host.requireInode(tx.inode);
   if (node.kind !== "file") throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
@@ -752,7 +753,7 @@ async function applyTruncate(
 
 async function applyChmod(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "chmod" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.CHMOD }>,
 ): Promise<AppliedMutation> {
   const node = await host.requireInode(tx.inode);
   assertUnsealedForContent(host.toRecord(node));
@@ -773,7 +774,7 @@ async function applyChmod(
 
 async function applySetTimes(
   host: DiskfsMutationHost,
-  tx: Extract<PreparedMutation, { kind: "setTimes" }>,
+  tx: Extract<PreparedMutation, { kind: typeof MutationKind.SET_TIMES }>,
 ): Promise<AppliedMutation> {
   const node = await host.requireInode(tx.inode);
   assertUnsealedForContent(host.toRecord(node));

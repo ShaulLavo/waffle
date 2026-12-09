@@ -17,6 +17,8 @@ import {
   normalizeChmodMode,
 } from "./permissions.js";
 import {
+  WatchChangeKind,
+  MutationKind,
   DEFAULT_GUEST_GID,
   DEFAULT_GUEST_UID,
   EXEC_LEASE_PREFIX_BYTES,
@@ -384,7 +386,7 @@ export async function chmodPathOp(
     }
     const normalized = normalizeChmodMode(caller, target.inode, mode);
     const applied = await target.mount.driver.apply(caller, {
-      kind: "chmod",
+      kind: MutationKind.CHMOD,
       inode: target.inode.ino,
       mode: normalized,
     });
@@ -393,7 +395,7 @@ export async function chmodPathOp(
       mountId: target.mount.id,
       driver: target.mount.driver,
       mutation: applied.mutationSeq,
-      kind: "metadata",
+      kind: WatchChangeKind.METADATA,
       entryKind: updated.kind,
       file: updated.fileIdentity,
       inode: updated.ino,

@@ -5,7 +5,7 @@ import type { AuthorityRequest } from "../transport/authority-lane.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../transport/supervisor.js";
 import { ROOT_CALLER, type CallerContext } from "../types.js";
-import type { KernelWorkerRequest } from "./protocol.js";
+import { KernelRequestType, type KernelWorkerRequest } from "./protocol.js";
 
 type SpawnRequest =
   | AuthorityRequest
@@ -13,13 +13,13 @@ type SpawnRequest =
       KernelWorkerRequest,
       {
         type:
-          | "attachSpawnedLane"
-          | "publishProcess"
-          | "attachAuthorityLane"
-          | "fenceSpawnLane"
-          | "initProcessCwd"
-          | "commitProcessCwd"
-          | "rollbackProcessCwd";
+          | typeof KernelRequestType.ATTACH_SPAWNED_LANE
+          | typeof KernelRequestType.PUBLISH_PROCESS
+          | typeof KernelRequestType.ATTACH_AUTHORITY_LANE
+          | typeof KernelRequestType.FENCE_SPAWN_LANE
+          | typeof KernelRequestType.INIT_PROCESS_CWD
+          | typeof KernelRequestType.COMMIT_PROCESS_CWD
+          | typeof KernelRequestType.ROLLBACK_PROCESS_CWD;
       }
     >;
 
@@ -54,8 +54,8 @@ export class SpawnHost {
   /** `tag` 0 is the page's host port; any other tag is the authority lane it came from. */
   async handle(req: SpawnRequest, tag: number): Promise<unknown> {
     if (
-      req.type === "spawnFds" ||
-      req.type === "exitProcess" ||
+      req.type === KernelRequestType.SPAWN_FDS ||
+      req.type === KernelRequestType.EXIT_PROCESS ||
       req.type === "stageContext" ||
       req.type === "retireContext" ||
       req.type === "forkEnterChild" ||
@@ -65,7 +65,7 @@ export class SpawnHost {
     }
     const table = this.kernel.processTable;
     switch (req.type) {
-      case "spawnFds":
+      case KernelRequestType.SPAWN_FDS:
         return table.spawnProcess(
           req.parentPid,
           req.childPid,
@@ -99,24 +99,24 @@ export class SpawnHost {
         return this.enterForkChild(req.parentLaneId, req.childPid, req.childTaskPid, tag);
       case "forkExitChild":
         return this.exitForkChild(req.childContextKey, req.mode);
-      case "exitProcess":
+      case KernelRequestType.EXIT_PROCESS:
         if (req.retiresChildContextKey !== undefined) {
           await this.exitForkChild(req.retiresChildContextKey, "exit");
         }
         return table.exitProcess(req.pid);
-      case "attachSpawnedLane":
+      case KernelRequestType.ATTACH_SPAWNED_LANE:
         return this.attach(req);
-      case "publishProcess":
+      case KernelRequestType.PUBLISH_PROCESS:
         return table.publishProcess(req.pid);
-      case "attachAuthorityLane":
+      case KernelRequestType.ATTACH_AUTHORITY_LANE:
         return this.attachAuthority(req.laneId, req.sab, req.doorbellPort);
-      case "fenceSpawnLane":
+      case KernelRequestType.FENCE_SPAWN_LANE:
         return this.fenceSpawnLane(req.laneId);
-      case "initProcessCwd":
+      case KernelRequestType.INIT_PROCESS_CWD:
         return this.initProcessCwd(req);
-      case "commitProcessCwd":
+      case KernelRequestType.COMMIT_PROCESS_CWD:
         return this.commitProcessCwd(req.txId);
-      case "rollbackProcessCwd":
+      case KernelRequestType.ROLLBACK_PROCESS_CWD:
         return this.rollbackProcessCwd(req.txId);
     }
   }
@@ -131,7 +131,7 @@ export class SpawnHost {
   }
 
   private async initProcessCwd(
-    req: Extract<SpawnRequest, { type: "initProcessCwd" }>,
+    req: Extract<SpawnRequest, { type: typeof KernelRequestType.INIT_PROCESS_CWD }>,
   ): Promise<number> {
     const { processTable, dispatcher } = this.kernel;
     const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: req.pid };
@@ -245,7 +245,7 @@ export class SpawnHost {
 
   /** On refusal the lane registration and its doorbell are released; nothing stays attached. */
   private async attach(
-    req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>,
+    req: Extract<SpawnRequest, { type: typeof KernelRequestType.ATTACH_SPAWNED_LANE }>,
   ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     const { supervisor, processTable, dispatcher } = this.kernel;
     // Retire any fork child context idempotently before hydrating or refusing the successor (I7).

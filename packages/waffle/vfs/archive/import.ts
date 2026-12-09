@@ -1,7 +1,13 @@
 import { Sha256Hasher } from "../diskfs/crc32.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
 import type { ArchiveLimits, CommitReceipt } from "../public/types.js";
-import { PATH_MAX, ROOT_CALLER, type FilesystemDriver, type InodeId } from "../types.js";
+import {
+  MutationKind,
+  PATH_MAX,
+  ROOT_CALLER,
+  type FilesystemDriver,
+  type InodeId,
+} from "../types.js";
 import {
   ARCHIVE_FRAME_HEADER_BYTES,
   ARCHIVE_MAGIC,
@@ -332,7 +338,7 @@ async function handleDirectoryFrame(ctx: ImportContext, payload: Uint8Array): Pr
   const parent = await resolveParent(ctx, dir.parentId, dir.name);
   assertCompatibleSeal(parent.treeSeal, true, dir.metadata);
   const applied = await applyCreateUnique(ctx.target.driver, {
-    kind: "create",
+    kind: MutationKind.CREATE,
     parent: parent.targetIno,
     name: dir.name,
     nodeKind: "directory",
@@ -364,7 +370,7 @@ async function handleFileFrame(ctx: ImportContext, payload: Uint8Array): Promise
   const parent = await resolveParent(ctx, file.parentId, file.name);
   assertCompatibleSeal(parent.treeSeal, false, file.metadata);
   const applied = await applyCreateUnique(ctx.target.driver, {
-    kind: "create",
+    kind: MutationKind.CREATE,
     parent: parent.targetIno,
     name: file.name,
     nodeKind: "file",
@@ -407,7 +413,7 @@ async function handleDataFrame(ctx: ImportContext, payload: Uint8Array): Promise
   }
   ctx.storedBytes += BigInt(frame.data.byteLength);
   await ctx.target.driver.apply(ROOT_CALLER, {
-    kind: "write",
+    kind: MutationKind.WRITE,
     inode: active.targetIno,
     offset: frame.offset,
     bytes: frame.data,
@@ -442,7 +448,7 @@ async function handleFileEndFrame(ctx: ImportContext, payload: Uint8Array): Prom
   }
   if (active.writtenEnd < active.expectedSize) {
     await ctx.target.driver.apply(ROOT_CALLER, {
-      kind: "truncate",
+      kind: MutationKind.TRUNCATE,
       inode: active.targetIno,
       size: active.expectedSize,
     });
@@ -457,7 +463,7 @@ async function handleSymlinkFrame(ctx: ImportContext, payload: Uint8Array): Prom
   const parent = await resolveParent(ctx, link.parentId, link.name);
   assertCompatibleSeal(parent.treeSeal, false, link.metadata);
   const applied = await applyCreateUnique(ctx.target.driver, {
-    kind: "symlink",
+    kind: MutationKind.SYMLINK,
     parent: parent.targetIno,
     name: link.name,
     target: link.target,
@@ -483,7 +489,7 @@ async function handleFifoFrame(ctx: ImportContext, payload: Uint8Array): Promise
   const parent = await resolveParent(ctx, fifo.parentId, fifo.name);
   assertCompatibleSeal(parent.treeSeal, false, fifo.metadata);
   const applied = await applyCreateUnique(ctx.target.driver, {
-    kind: "create",
+    kind: MutationKind.CREATE,
     parent: parent.targetIno,
     name: fifo.name,
     nodeKind: "fifo",
@@ -525,7 +531,7 @@ async function handleHardlinkFrame(ctx: ImportContext, payload: Uint8Array): Pro
     );
   }
   await applyCreateUnique(ctx.target.driver, {
-    kind: "link",
+    kind: MutationKind.LINK,
     parent: parent.targetIno,
     name: link.name,
     targetIno: target.targetIno,
@@ -575,12 +581,12 @@ async function applyRestoredMetadataReverse(ctx: ImportContext): Promise<void> {
       continue;
     }
     await ctx.target.driver.apply(ROOT_CALLER, {
-      kind: "chmod",
+      kind: MutationKind.CHMOD,
       inode: item.targetIno,
       mode: item.metadata.mode,
     });
     await ctx.target.driver.apply(ROOT_CALLER, {
-      kind: "setTimes",
+      kind: MutationKind.SET_TIMES,
       inode: item.targetIno,
       atimeNs: item.metadata.atimeNs,
       mtimeNs: item.metadata.mtimeNs,

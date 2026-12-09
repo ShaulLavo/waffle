@@ -15,7 +15,12 @@ import {
 } from "../../core/control/errno.js";
 import { posixToWasiErrno } from "../wasi/errno-map.js";
 import type { HandledRequest } from "./page-replies.js";
-import type { KernelWorkerRequest, PosixBoundSocketPath, PosixSocketKey } from "./protocol.js";
+import {
+  KernelRequestType,
+  type KernelWorkerRequest,
+  type PosixBoundSocketPath,
+  type PosixSocketKey,
+} from "./protocol.js";
 
 interface RetainedDirEntry {
   /** Bound to the directory inode, so renames never redirect it. */
@@ -441,7 +446,7 @@ export class SocketScopeRegistry {
   /** Dispatch socket-scope and POSIX socket-path control RPCs owned by this registry. */
   async dispatch(req: KernelWorkerRequest): Promise<HandledRequest | undefined> {
     switch (req.type) {
-      case "openDirHandle": {
+      case KernelRequestType.OPEN_DIR_HANDLE: {
         const result = await this.openDirHandle(req.path);
         return {
           response: { id: req.id, ok: true, result },
@@ -450,10 +455,10 @@ export class SocketScopeRegistry {
           },
         };
       }
-      case "closeDirHandle":
+      case KernelRequestType.CLOSE_DIR_HANDLE:
         await this.closeDirHandle(req.handle);
         return { response: { id: req.id, ok: true } };
-      case "openSocketScope": {
+      case KernelRequestType.OPEN_SOCKET_SCOPE: {
         const result = await this.openScope(req.pid, req.dirHandle, req.caller);
         return {
           response: { id: req.id, ok: true, result },
@@ -462,7 +467,7 @@ export class SocketScopeRegistry {
           },
         };
       }
-      case "scopeBindSocket": {
+      case KernelRequestType.SCOPE_BIND_SOCKET: {
         const result = await this.bind(req.scopeId, req.path);
         if ("error" in result) return { response: { id: req.id, ok: true, result } };
         return {
@@ -472,11 +477,11 @@ export class SocketScopeRegistry {
           },
         };
       }
-      case "scopeConnectSocket":
+      case KernelRequestType.SCOPE_CONNECT_SOCKET:
         return {
           response: { id: req.id, ok: true, result: await this.connect(req.scopeId, req.path) },
         };
-      case "scopeUnbindSocket":
+      case KernelRequestType.SCOPE_UNBIND_SOCKET:
         return {
           response: {
             id: req.id,
@@ -484,10 +489,10 @@ export class SocketScopeRegistry {
             result: await this.unbind(req.scopeId, req.bindingId, req.unlink),
           },
         };
-      case "closeSocketScope":
+      case KernelRequestType.CLOSE_SOCKET_SCOPE:
         await this.closeScope(req.scopeId);
         return { response: { id: req.id, ok: true } };
-      case "bindProcessSocketPath": {
+      case KernelRequestType.BIND_PROCESS_SOCKET_PATH: {
         const result = await this.bindProcessSocketPath(
           req.contextKey,
           req.contextIncarnation,
@@ -500,13 +505,13 @@ export class SocketScopeRegistry {
           },
         };
       }
-      case "commitSocketPath":
+      case KernelRequestType.COMMIT_SOCKET_PATH:
         await this.commitProcessSocketPath(req.rollbackId);
         return { response: { id: req.id, ok: true } };
-      case "rollbackSocketPath":
+      case KernelRequestType.ROLLBACK_SOCKET_PATH:
         await this.rollbackProcessSocketPath(req.rollbackId);
         return { response: { id: req.id, ok: true } };
-      case "connectProcessSocketPath":
+      case KernelRequestType.CONNECT_PROCESS_SOCKET_PATH:
         return {
           response: {
             id: req.id,

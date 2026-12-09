@@ -3,6 +3,16 @@ import { resolve } from "node:path";
 import { startOwned } from "../scripts/owned-command.ts";
 import selection from "../browser/gpu/stream.json" with { type: "json" };
 import {
+  GpuAsyncMember,
+  GpuCallContext,
+  GpuErrorScopeMember,
+  GpuLabelTarget,
+  GpuLoweringKind,
+  GpuQueryAdapter,
+  GpuResultSource,
+  GpuWireType,
+} from "../browser/gpu/wire-names.ts";
+import {
   fields,
   list,
   record,
@@ -15,6 +25,7 @@ import {
   type WireTables,
 } from "./gpu-stream-model.ts";
 
+const wireTypes: ReadonlySet<string> = new Set(Object.values(GpuWireType));
 const packageRoot = resolve(import.meta.dir, "..");
 const schemaPath = "browser/gpu/upstream/webgpu.yml";
 const licensePath = "browser/gpu/upstream/LICENSE";
@@ -33,6 +44,7 @@ const fixedInputs = [
   "tooling/gpu-stream-layout.ts",
   "browser/gpu/metadata.ts",
   "browser/gpu/codec.ts",
+  "browser/gpu/wire-names.ts",
   "tests/fixtures/gpu/expected.json",
   "tests/fixtures/gpu/enums.json",
   "tests/fixtures/gpu/scene-expected.json",
@@ -73,14 +85,18 @@ function result(value: unknown): Result {
   if (entry.kind === "scalar") return { kind: "scalar", type: text(entry.type) };
   if (entry.kind !== "handle") throw new Error("Missing result kind");
   const source = entry.source;
-  if (source !== "return" && source !== "callback" && source !== "output")
+  if (
+    source !== GpuResultSource.return &&
+    source !== GpuResultSource.callback &&
+    source !== GpuResultSource.output
+  )
     throw new Error("Bad handle source");
   return { kind: "handle", object: text(entry.object), source };
 }
 
 function labelContext(name: string) {
-  if (name === "command_encoder.set_label") return "encoder";
-  return name === "render_pass_encoder.set_label" ? "pass" : "top";
+  if (name === "command_encoder.set_label") return GpuCallContext.encoder;
+  return name === "render_pass_encoder.set_label" ? GpuCallContext.pass : GpuCallContext.top;
 }
 
 function returnType(method: Record<string, unknown>): string {
@@ -89,88 +105,91 @@ function returnType(method: Record<string, unknown>): string {
 }
 
 function spanMember(entry: Record<string, unknown>) {
-  if (entry.kind === "set-immediates") return "setImmediates";
-  return entry.kind === "write-buffer" ? "writeBuffer" : "writeTexture";
+  if (entry.kind === GpuLoweringKind.setImmediates) return "setImmediates";
+  return entry.kind === GpuLoweringKind.writeBuffer ? "writeBuffer" : "writeTexture";
 }
 
 function lowering(value: unknown): Lowering {
   const entry = record(value);
   switch (entry.kind) {
-    case "label":
-      if (entry.target === "native" || entry.target === "surface-reference")
+    case GpuLoweringKind.label:
+      if (
+        entry.target === GpuLabelTarget.native ||
+        entry.target === GpuLabelTarget.surfaceReference
+      )
         return { kind: entry.kind, target: entry.target };
       break;
-    case "query":
+    case GpuLoweringKind.query:
       if (
-        entry.adapter === "info" ||
-        entry.adapter === "features" ||
-        entry.adapter === "limits" ||
-        entry.adapter === "has-feature" ||
-        entry.adapter === "wgsl-features" ||
-        entry.adapter === "has-wgsl-feature"
+        entry.adapter === GpuQueryAdapter.info ||
+        entry.adapter === GpuQueryAdapter.features ||
+        entry.adapter === GpuQueryAdapter.limits ||
+        entry.adapter === GpuQueryAdapter.hasFeature ||
+        entry.adapter === GpuQueryAdapter.wgslFeatures ||
+        entry.adapter === GpuQueryAdapter.hasWgslFeature
       )
-        return { kind: "query", adapter: entry.adapter };
+        return { kind: GpuLoweringKind.query, adapter: entry.adapter };
       break;
-    case "async":
+    case GpuLoweringKind.async:
       if (
-        entry.member === "mapAsync" ||
-        entry.member === "getCompilationInfo" ||
-        entry.member === "onSubmittedWorkDone"
+        entry.member === GpuAsyncMember.mapAsync ||
+        entry.member === GpuAsyncMember.getCompilationInfo ||
+        entry.member === GpuAsyncMember.onSubmittedWorkDone
       )
-        return { kind: "async", member: entry.member };
+        return { kind: GpuLoweringKind.async, member: entry.member };
       break;
-    case "method":
+    case GpuLoweringKind.method:
       return { kind: entry.kind, member: text(entry.member) };
-    case "descriptor-method":
+    case GpuLoweringKind.descriptorMethod:
       return {
         kind: entry.kind,
         member: text(entry.member),
         descriptor: text(entry.descriptor),
       };
-    case "write-buffer":
-    case "write-texture":
-    case "set-immediates": {
+    case GpuLoweringKind.writeBuffer:
+    case GpuLoweringKind.writeTexture:
+    case GpuLoweringKind.setImmediates: {
       const span = record(entry.span);
-      const size = entry.kind === "write-texture" ? "data_size" : "size";
+      const size = entry.kind === GpuLoweringKind.writeTexture ? "data_size" : "size";
       const member = spanMember(entry);
       if (span.pointer !== "data" || span.size !== size || entry.member !== member) break;
       return { kind: entry.kind, member, span: { pointer: "data", size } };
     }
-    case "property":
+    case GpuLoweringKind.property:
       if (entry.member === "queue") return { kind: entry.kind, member: entry.member };
       break;
-    case "request-adapter":
+    case GpuLoweringKind.requestAdapter:
       if (entry.descriptor === "adapter-options")
         return { kind: entry.kind, descriptor: entry.descriptor };
       break;
-    case "request-device":
+    case GpuLoweringKind.requestDevice:
       if (entry.descriptor === "device-descriptor")
         return { kind: entry.kind, descriptor: entry.descriptor };
       break;
-    case "surface-create":
+    case GpuLoweringKind.surfaceCreate:
       if (entry.descriptor === "waffle-surface")
         return { kind: entry.kind, descriptor: entry.descriptor };
       break;
-    case "surface-configure":
+    case GpuLoweringKind.surfaceConfigure:
       if (entry.descriptor === "stable-frame")
         return { kind: entry.kind, descriptor: entry.descriptor };
       break;
-    case "surface-acquire":
+    case GpuLoweringKind.surfaceAcquire:
       if (entry.output === "surface_texture") return { kind: entry.kind, output: entry.output };
       break;
-    case "surface-present":
+    case GpuLoweringKind.surfacePresent:
       if (entry.result === "enum.status") return { kind: entry.kind, result: entry.result };
       break;
-    case "shader-module":
+    case GpuLoweringKind.shaderModule:
       if (entry.descriptor === "wgsl-chain")
         return { kind: entry.kind, descriptor: entry.descriptor };
       break;
-    case "render-pipeline":
+    case GpuLoweringKind.renderPipeline:
       if (entry.descriptor === "auto-layout")
         return { kind: entry.kind, descriptor: entry.descriptor };
       break;
-    case "error-scope":
-      if (entry.member === "pushErrorScope" || entry.member === "popErrorScope")
+    case GpuLoweringKind.errorScope:
+      if (entry.member === GpuErrorScopeMember.push || entry.member === GpuErrorScopeMember.pop)
         return { kind: entry.kind, member: entry.member };
       break;
   }
@@ -186,7 +205,7 @@ function checkResult(
   method: Record<string, unknown>,
   callbacks: Map<string, Record<string, unknown>>,
 ): void {
-  if (chosen.kind === "handle" && chosen.source === "output") {
+  if (chosen.kind === "handle" && chosen.source === GpuResultSource.output) {
     const args = fields(method.args);
     if (!args.some((arg) => arg.type === "struct.surface_texture"))
       throw new Error("Missing surface output");
@@ -199,7 +218,7 @@ function checkResult(
     if (!object && chosen.kind === "void") return;
     if (
       chosen.kind === "handle" &&
-      chosen.source === "callback" &&
+      chosen.source === GpuResultSource.callback &&
       object?.type === `object.${chosen.object}`
     )
       return;
@@ -209,7 +228,7 @@ function checkResult(
   const returned = record(method.returns);
   if (
     chosen.kind === "handle" &&
-    chosen.source === "return" &&
+    chosen.source === GpuResultSource.return &&
     returned.type === `object.${chosen.object}`
   )
     return;
@@ -237,7 +256,7 @@ function compileCall(
   if (
     (method.callback ||
       chosen.kind === "scalar" ||
-      (chosen.kind === "handle" && chosen.source === "output")) &&
+      (chosen.kind === "handle" && chosen.source === GpuResultSource.output)) &&
     !token
   )
     throw new Error(`Missing reply/token for ${name}`);
@@ -245,23 +264,29 @@ function compileCall(
   if (method.callback && !omitted.includes("callback_info"))
     throw new Error("Callback pointers must be omitted");
   const context = entry.context;
-  if (context !== "top" && context !== "encoder" && context !== "pass" && context !== "bundle")
+  if (
+    context !== GpuCallContext.top &&
+    context !== GpuCallContext.encoder &&
+    context !== GpuCallContext.pass &&
+    context !== GpuCallContext.bundle
+  )
     throw new Error("Bad call context");
   let prefix: Field[] =
     chosen.kind === "handle" ? [field("result", `object.${chosen.object}`)] : [];
-  if (token) prefix = prefix.concat([field("token", "token")]);
-  if (context === "top") prefix = prefix.concat([field("receiver", `object.${receiver}`)]);
+  if (token) prefix = prefix.concat([field("token", GpuWireType.token)]);
+  if (context === GpuCallContext.top)
+    prefix = prefix.concat([field("receiver", `object.${receiver}`)]);
   const args = method.args ? fields(method.args) : [];
   const adapter = lowering(entry.lowering);
   if (
-    adapter.kind === "descriptor-method" &&
+    adapter.kind === GpuLoweringKind.descriptorMethod &&
     !args.some((arg) => arg.name === "descriptor" && arg.type === `struct.${adapter.descriptor}`)
   )
     throw new Error("Descriptor lowering must match the pinned C argument");
-  if (adapter.kind === "label") validateLabel(name, context, adapter, args);
+  if (adapter.kind === GpuLoweringKind.label) validateLabel(name, context, adapter, args);
   const output = queryOutput(entry, method, adapter, outputs, callbacks);
   const input =
-    chosen.kind === "handle" && chosen.source === "output"
+    chosen.kind === "handle" && chosen.source === GpuResultSource.output
       ? []
       : spanArguments(args, adapter).filter(
           (arg) => !output?.fields.some((out) => out.name === arg.name),
@@ -292,7 +317,7 @@ function queryOutput(
   const mutable = (method.args ? list(method.args).map(record) : []).filter(
     (arg) => arg.pointer === "mutable",
   );
-  if (adapter.kind === "async") {
+  if (adapter.kind === GpuLoweringKind.async) {
     const callback = record(entry.callback);
     const source = callbacks.get(text(method.callback).slice(9));
     const signature = list(source?.args).map((arg) => {
@@ -302,8 +327,8 @@ function queryOutput(
     if (JSON.stringify(callback.args) !== JSON.stringify(signature))
       throw new Error("Callback signature drift");
   }
-  if (adapter.kind !== "query") {
-    if (mutable.length && adapter.kind !== "surface-acquire")
+  if (adapter.kind !== GpuLoweringKind.query) {
+    if (mutable.length && adapter.kind !== GpuLoweringKind.surfaceAcquire)
       throw new Error("Undeclared mutable output");
     return undefined;
   }
@@ -325,24 +350,25 @@ function queryOutput(
 function validateLabel(
   name: string,
   context: CallLayout["context"],
-  adapter: Extract<Lowering, { kind: "label" }>,
+  adapter: Extract<Lowering, { kind: typeof GpuLoweringKind.label }>,
   args: Field[],
 ): void {
   const expectedContext = labelContext(name);
   if (
     !name.endsWith(".set_label") ||
     context !== expectedContext ||
-    adapter.target !== (name === "surface.set_label" ? "surface-reference" : "native") ||
-    JSON.stringify(args) !== JSON.stringify([field("label", "string_with_default_empty")])
+    adapter.target !==
+      (name === "surface.set_label" ? GpuLabelTarget.surfaceReference : GpuLabelTarget.native) ||
+    JSON.stringify(args) !== JSON.stringify([field("label", GpuWireType.stringWithDefaultEmpty)])
   )
     throw new Error("Label lowering must preserve required YAML label and receiver context");
 }
 
 function spanArguments(args: Field[], adapter: Lowering): Field[] {
   if (
-    adapter.kind !== "write-buffer" &&
-    adapter.kind !== "write-texture" &&
-    adapter.kind !== "set-immediates"
+    adapter.kind !== GpuLoweringKind.writeBuffer &&
+    adapter.kind !== GpuLoweringKind.writeTexture &&
+    adapter.kind !== GpuLoweringKind.setImmediates
   )
     return args;
   const index = args.findIndex((arg) => arg.name === adapter.span.pointer);
@@ -351,10 +377,12 @@ function spanArguments(args: Field[], adapter: Lowering): Field[] {
   if (
     pointer?.type !== "c_void_data_ptr" ||
     size?.name !== adapter.span.size ||
-    size.type !== "usize"
+    size.type !== GpuWireType.usize
   )
     throw new Error("Upload span must replace the pinned C data pointer and size pair");
-  return args.slice(0, index).concat([field(pointer.name, "bytes")], args.slice(index + 2));
+  return args
+    .slice(0, index)
+    .concat([field(pointer.name, GpuWireType.bytes)], args.slice(index + 2));
 }
 
 function callbackLayout(value: unknown, expected: unknown): CallLayout["callback"] {
@@ -424,30 +452,7 @@ function collectType(
   }
   if (type.startsWith("object.")) return;
   if (!type.startsWith("struct.")) {
-    if (
-      ![
-        "uint16",
-        "uint32",
-        "int32",
-        "uint64",
-        "usize",
-        "float32",
-        "nullable_float32",
-        "float64",
-        "float64_supertype",
-        "bool",
-        "nullable_bool",
-        "nullable_string",
-        "string",
-        "string_with_default_empty",
-        "out_string",
-        "handle",
-        "token",
-        "bytes",
-        "raw-bytes",
-      ].includes(type)
-    )
-      throw new Error(`Unsupported wire type ${type}`);
+    if (!wireTypes.has(type)) throw new Error(`Unsupported wire type ${type}`);
     return;
   }
   collectStruct(type.slice(7), tables, upstream, enums, bitflags, omitted);
@@ -534,9 +539,11 @@ export function compileSchema(yaml: unknown, input: unknown): WireTables {
   const structs = named(source.structs);
   structs.set("surface_source_waffle", {
     name: "surface_source_waffle",
-    members: [field("surface_id", "uint32")],
+    members: [field("surface_id", GpuWireType.uint32)],
   });
-  structs.set("write_range", { members: [field("offset", "uint64"), field("data", "bytes")] });
+  structs.set("write_range", {
+    members: [field("offset", GpuWireType.uint64), field("data", GpuWireType.bytes)],
+  });
   for (const call of calls) {
     if (call.output) structs.set(call.output.payload, { members: call.output.fields });
   }
@@ -551,7 +558,7 @@ export function compileSchema(yaml: unknown, input: unknown): WireTables {
       calls.flatMap((entry) =>
         entry.output ? [field("payload", `struct.${entry.output.payload}`)] : [],
       ),
-      calls.some((call) => call.lowering.kind === "async")
+      calls.some((call) => call.lowering.kind === GpuLoweringKind.async)
         ? [field("compilation", "struct.compilation_info")]
         : [],
     );
@@ -713,25 +720,35 @@ function macro(name: string): string {
   return name.replace(/[^a-zA-Z0-9]/g, "_").toUpperCase();
 }
 
+const eightByteTypes: readonly string[] = [
+  GpuWireType.handle,
+  GpuWireType.token,
+  GpuWireType.uint64,
+  GpuWireType.usize,
+  GpuWireType.float64,
+  GpuWireType.float64Supertype,
+];
+const fourByteTypes: readonly string[] = [
+  GpuWireType.uint32,
+  GpuWireType.int32,
+  GpuWireType.bool,
+  GpuWireType.float32,
+  GpuWireType.nullableFloat32,
+];
+
 function fixedSize(type: string): number | null {
-  if (type === "uint16") return 2;
-  if (
-    type.startsWith("object.") ||
-    type.startsWith("bitflag.") ||
-    ["handle", "token", "uint64", "usize", "float64", "float64_supertype"].includes(type)
-  )
+  if (type === GpuWireType.uint16) return 2;
+  if (type.startsWith("object.") || type.startsWith("bitflag.") || eightByteTypes.includes(type))
     return 8;
-  if (
-    type.startsWith("enum.") ||
-    ["uint32", "int32", "bool", "float32", "nullable_float32"].includes(type)
-  )
-    return 4;
+  if (type.startsWith("enum.") || fourByteTypes.includes(type)) return 4;
   return null;
 }
 
 function fieldAlignment(size: number | null, member: Field): number {
   if (size === 2) return 2;
-  return size === 8 && !member.type.startsWith("object.") && member.type !== "handle" ? 8 : 4;
+  return size === 8 && !member.type.startsWith("object.") && member.type !== GpuWireType.handle
+    ? 8
+    : 4;
 }
 
 function cFields(name: string, members: readonly Field[], start = 0): string[] {

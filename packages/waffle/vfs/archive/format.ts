@@ -1,3 +1,4 @@
+import { Ascii, CONTROL_JSON_MAX_DEPTH, U32_MAX, Utf16Surrogate } from "./format-chars.js";
 import type { ArchiveLimits } from "../public/types.js";
 import { NAME_MAX, PATH_MAX } from "../types.js";
 
@@ -507,7 +508,12 @@ class StrictJsonParser {
   private skipWs(): void {
     while (this.pos < this.text.length) {
       const ch = this.text.charCodeAt(this.pos);
-      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      if (
+        ch === Ascii.SPACE ||
+        ch === Ascii.TAB ||
+        ch === Ascii.LINE_FEED ||
+        ch === Ascii.CARRIAGE_RETURN
+      ) {
         this.pos++;
         continue;
       }
@@ -516,13 +522,13 @@ class StrictJsonParser {
   }
 
   private parseObject(depth: number): Map<string, unknown> {
-    if (depth > 3 || this.text.charCodeAt(this.pos) !== 0x7b) {
+    if (depth > CONTROL_JSON_MAX_DEPTH || this.text.charCodeAt(this.pos) !== Ascii.OPEN_BRACE) {
       throw new ArchiveError("INVALID_CONTROL", "Expected JSON object");
     }
     this.pos++;
     this.skipWs();
     const map = new Map<string, unknown>();
-    if (this.text.charCodeAt(this.pos) === 0x7d) {
+    if (this.text.charCodeAt(this.pos) === Ascii.CLOSE_BRACE) {
       this.pos++;
       return map;
     }
@@ -533,7 +539,7 @@ class StrictJsonParser {
         throw new ArchiveError("INVALID_CONTROL", `Duplicate JSON key: ${key}`);
       }
       this.skipWs();
-      if (this.text.charCodeAt(this.pos) !== 0x3a) {
+      if (this.text.charCodeAt(this.pos) !== Ascii.COLON) {
         throw new ArchiveError("INVALID_CONTROL", "Expected ':' in JSON object");
       }
       this.pos++;
@@ -541,11 +547,11 @@ class StrictJsonParser {
       map.set(key, this.parseValue(depth + 1));
       this.skipWs();
       const sep = this.text.charCodeAt(this.pos);
-      if (sep === 0x7d) {
+      if (sep === Ascii.CLOSE_BRACE) {
         this.pos++;
         return map;
       }
-      if (sep !== 0x2c) {
+      if (sep !== Ascii.COMMA) {
         throw new ArchiveError("INVALID_CONTROL", "Expected ',' or '}' in JSON object");
       }
       this.pos++;
@@ -554,11 +560,12 @@ class StrictJsonParser {
 
   private parseValue(depth: number): unknown {
     const ch = this.text.charCodeAt(this.pos);
-    if (ch === 0x22) return this.parseString(false);
-    if (ch === 0x7b) return this.parseObject(depth);
-    if (ch === 0x74) return this.parseLiteral("true", true);
-    if (ch === 0x66) return this.parseLiteral("false", false);
-    if ((ch >= 0x30 && ch <= 0x39) || ch === 0x2d) return this.parseStrictU32();
+    if (ch === Ascii.QUOTE) return this.parseString(false);
+    if (ch === Ascii.OPEN_BRACE) return this.parseObject(depth);
+    if (ch === Ascii.LOWER_T) return this.parseLiteral("true", true);
+    if (ch === Ascii.LOWER_F) return this.parseLiteral("false", false);
+    if ((ch >= Ascii.DIGIT_ZERO && ch <= Ascii.DIGIT_NINE) || ch === Ascii.MINUS)
+      return this.parseStrictU32();
     throw new ArchiveError("INVALID_CONTROL", "Unsupported JSON value in control frame");
   }
 
@@ -571,37 +578,37 @@ class StrictJsonParser {
   }
 
   private parseString(isObjectKey: boolean): string {
-    if (this.text.charCodeAt(this.pos) !== 0x22) {
+    if (this.text.charCodeAt(this.pos) !== Ascii.QUOTE) {
       throw new ArchiveError("INVALID_CONTROL", "Expected JSON string");
     }
     this.pos++;
     let out = "";
     while (this.pos < this.text.length) {
       const ch = this.text.charCodeAt(this.pos);
-      if (ch === 0x22) {
+      if (ch === Ascii.QUOTE) {
         this.pos++;
         return out;
       }
-      if (ch === 0x5c) {
+      if (ch === Ascii.BACKSLASH) {
         if (isObjectKey) {
           throw new ArchiveError("INVALID_CONTROL", "Escapes are forbidden in control object keys");
         }
         out += this.parseEscape();
         continue;
       }
-      if (ch < 0x20) {
+      if (ch < Ascii.SPACE) {
         throw new ArchiveError("INVALID_CONTROL", "Invalid control char in JSON");
       }
-      if (ch >= 0xd800 && ch <= 0xdbff) {
+      if (ch >= Utf16Surrogate.HIGH_MIN && ch <= Utf16Surrogate.HIGH_MAX) {
         const next = this.pos + 1 < this.text.length ? this.text.charCodeAt(this.pos + 1) : 0;
-        if (next < 0xdc00 || next > 0xdfff) {
+        if (next < Utf16Surrogate.LOW_MIN || next > Utf16Surrogate.LOW_MAX) {
           throw new ArchiveError("INVALID_CONTROL", "Unpaired high surrogate in JSON");
         }
         out += this.text.slice(this.pos, this.pos + 2);
         this.pos += 2;
         continue;
       }
-      if (ch >= 0xdc00 && ch <= 0xdfff) {
+      if (ch >= Utf16Surrogate.LOW_MIN && ch <= Utf16Surrogate.LOW_MAX) {
         throw new ArchiveError("INVALID_CONTROL", "Unpaired low surrogate in JSON");
       }
       out += this.text[this.pos]!;
@@ -617,23 +624,23 @@ class StrictJsonParser {
     }
     const esc = this.text.charCodeAt(this.pos++);
     switch (esc) {
-      case 0x22:
+      case Ascii.QUOTE:
         return '"';
-      case 0x5c:
+      case Ascii.BACKSLASH:
         return "\\";
-      case 0x2f:
+      case Ascii.SLASH:
         return "/";
-      case 0x62:
+      case Ascii.LOWER_B:
         return "\b";
-      case 0x66:
+      case Ascii.LOWER_F:
         return "\f";
-      case 0x6e:
+      case Ascii.LOWER_N:
         return "\n";
-      case 0x72:
+      case Ascii.LOWER_R:
         return "\r";
-      case 0x74:
+      case Ascii.LOWER_T:
         return "\t";
-      case 0x75:
+      case Ascii.LOWER_U:
         return this.parseUnicodeEscape();
       default:
         throw new ArchiveError("INVALID_CONTROL", "Invalid JSON escape sequence");
@@ -642,20 +649,20 @@ class StrictJsonParser {
 
   private parseUnicodeEscape(): string {
     const code = this.readHex4();
-    if (code >= 0xdc00 && code <= 0xdfff) {
+    if (code >= Utf16Surrogate.LOW_MIN && code <= Utf16Surrogate.LOW_MAX) {
       throw new ArchiveError("INVALID_CONTROL", "Lone low surrogate in JSON string");
     }
-    if (code >= 0xd800 && code <= 0xdbff) {
+    if (code >= Utf16Surrogate.HIGH_MIN && code <= Utf16Surrogate.HIGH_MAX) {
       if (
         this.pos + 2 > this.text.length ||
-        this.text.charCodeAt(this.pos) !== 0x5c ||
-        this.text.charCodeAt(this.pos + 1) !== 0x75
+        this.text.charCodeAt(this.pos) !== Ascii.BACKSLASH ||
+        this.text.charCodeAt(this.pos + 1) !== Ascii.LOWER_U
       ) {
         throw new ArchiveError("INVALID_CONTROL", "Lone high surrogate in JSON string");
       }
       this.pos += 2;
       const low = this.readHex4();
-      if (low < 0xdc00 || low > 0xdfff) {
+      if (low < Utf16Surrogate.LOW_MIN || low > Utf16Surrogate.LOW_MAX) {
         throw new ArchiveError("INVALID_CONTROL", "Invalid surrogate pair in JSON string");
       }
       return String.fromCharCode(code, low);
@@ -680,12 +687,12 @@ class StrictJsonParser {
     while (this.pos < this.text.length) {
       const ch = this.text.charCodeAt(this.pos);
       if (
-        (ch >= 0x30 && ch <= 0x39) ||
-        ch === 0x2d ||
-        ch === 0x2b ||
-        ch === 0x2e ||
-        ch === 0x65 ||
-        ch === 0x45
+        (ch >= Ascii.DIGIT_ZERO && ch <= Ascii.DIGIT_NINE) ||
+        ch === Ascii.MINUS ||
+        ch === Ascii.PLUS ||
+        ch === Ascii.DOT ||
+        ch === Ascii.LOWER_E ||
+        ch === Ascii.UPPER_E
       ) {
         this.pos++;
         continue;
@@ -697,7 +704,7 @@ class StrictJsonParser {
       throw new ArchiveError("INVALID_CONTROL", `Non-canonical JSON integer: ${token}`);
     }
     const num = Number(token);
-    if (!Number.isSafeInteger(num) || num < 0 || num > 0xffff_ffff) {
+    if (!Number.isSafeInteger(num) || num < 0 || num > U32_MAX) {
       throw new ArchiveError("INVALID_CONTROL", `u32 out of range: ${token}`);
     }
     return num;
@@ -716,7 +723,7 @@ function assertExactKeys(map: Map<string, unknown>, keys: readonly string[], lab
 }
 
 function requireU32(raw: unknown, field: string): number {
-  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 0xffff_ffff) {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > U32_MAX) {
     throw new ArchiveError("INVALID_CONTROL", `${field} must be a u32 integer`);
   }
   return raw;
@@ -768,15 +775,15 @@ export function validateEntryNameBytes(name: Uint8Array): void {
   if (name.byteLength === 0 || name.byteLength > NAME_MAX) {
     throw new ArchiveError("INVALID_PATH", "Entry name must be 1..255 bytes");
   }
-  if (name.byteLength === 1 && name[0] === 0x2e) {
+  if (name.byteLength === 1 && name[0] === Ascii.DOT) {
     throw new ArchiveError("INVALID_PATH", "Entry name '.' is forbidden");
   }
-  if (name.byteLength === 2 && name[0] === 0x2e && name[1] === 0x2e) {
+  if (name.byteLength === 2 && name[0] === Ascii.DOT && name[1] === Ascii.DOT) {
     throw new ArchiveError("INVALID_PATH", "Entry name '..' is forbidden");
   }
   for (let i = 0; i < name.byteLength; i++) {
     const b = name[i]!;
-    if (b === 0x00 || b === 0x2f) {
+    if (b === Ascii.NUL || b === Ascii.SLASH) {
       throw new ArchiveError("INVALID_PATH", "Entry name contains NUL or '/'");
     }
   }
@@ -787,7 +794,7 @@ function validateSymlinkTargetBytes(target: Uint8Array): void {
     throw new ArchiveError("INVALID_PATH", "Symlink target must be 1..4096 bytes");
   }
   for (let i = 0; i < target.byteLength; i++) {
-    if (target[i] === 0x00) {
+    if (target[i] === Ascii.NUL) {
       throw new ArchiveError("INVALID_PATH", "Symlink target contains NUL");
     }
   }
