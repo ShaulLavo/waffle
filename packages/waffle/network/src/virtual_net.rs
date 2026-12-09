@@ -7,8 +7,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const LIMIT: usize = 1 << 20;
-const FIRST_PORT: u16 = 49152;
-const PORTS: usize = 16384;
+pub(crate) const FIRST_PORT: u16 = 49152;
+pub(crate) const PORTS: usize = 16384;
 /// Live endpoint records. A closed half stays charged until its peer closes too.
 pub const ENDPOINTS: usize = 512;
 /// Live TCP listeners.
@@ -30,7 +30,7 @@ const SLAB_GROWTH_PAGES: usize = SLAB_CHUNKS + 1;
 const _: () = assert!(CHUNKS.is_multiple_of(SLAB_CHUNKS) && CHUNKS <= u16::MAX as usize);
 
 /// Counted chunk storage. `issued` only rises; released chunks wait in `free` for reuse.
-struct Pool {
+pub(crate) struct Pool {
     slabs: Vec<Box<[u8]>>,
     free: Vec<u16>,
     issued: usize,
@@ -71,6 +71,13 @@ impl Pool {
         );
         &mut self.slabs[slab][start * CHUNK..(start + 1) * CHUNK]
     }
+    fn view(&self, chunk: u16) -> &[u8] {
+        let (slab, start) = (
+            usize::from(chunk) / SLAB_CHUNKS,
+            usize::from(chunk) % SLAB_CHUNKS,
+        );
+        &self.slabs[slab][start * CHUNK..(start + 1) * CHUNK]
+    }
 }
 #[cfg(target_arch = "wasm32")]
 fn envelope_has_room() -> bool {
@@ -83,7 +90,7 @@ fn envelope_has_room() -> bool {
 
 /// Bytes received and not yet taken, in whole chunks named inline. An empty queue holds none.
 #[derive(Default)]
-struct Queue {
+pub(crate) struct Queue {
     chunks: [u16; SPAN],
     first: usize,
     count: usize,
@@ -92,7 +99,7 @@ struct Queue {
 }
 impl Queue {
     /// Accepts a prefix: what fits below LIMIT and what the pool can back.
-    fn push(&mut self, pool: &mut Pool, bytes: &[u8]) -> usize {
+    pub(crate) fn push(&mut self, pool: &mut Pool, bytes: &[u8]) -> usize {
         let total = bytes.len().min(LIMIT - self.len);
         let mut done = 0;
         while done < total {
@@ -108,6 +115,57 @@ impl Queue {
             self.len += count;
         }
         done
+    }
+    /// Back `bytes` more queued bytes with chunks now, or take nothing. A push of at most that
+    /// many bytes then never needs the pool.
+    pub(crate) fn reserve(&mut self, pool: &mut Pool, bytes: usize) -> bool {
+        if bytes > LIMIT - self.len {
+            return false;
+        }
+        let needed = (self.head + self.len + bytes).div_ceil(CHUNK);
+        let held = self.count;
+        while self.count < needed {
+            if !self.extend(pool) {
+                self.shrink(pool, held);
+                return false;
+            }
+        }
+        true
+    }
+    /// Return chunks past the first `keep` that hold no queued byte.
+    fn shrink(&mut self, pool: &mut Pool, keep: usize) {
+        while self.count > keep {
+            self.count -= 1;
+            pool.give(self.chunks[(self.first + self.count) % SPAN]);
+        }
+    }
+    /// Copy queued bytes starting `offset` bytes past the head, without taking them.
+    pub(crate) fn peek(&self, pool: &Pool, offset: usize, out: &mut [u8]) {
+        let mut at = self.head + offset;
+        let mut done = 0;
+        while done < out.len() {
+            let chunk = pool.view(self.chunks[(self.first + at / CHUNK) % SPAN]);
+            let start = at % CHUNK;
+            let count = (CHUNK - start).min(out.len() - done);
+            out[done..done + count].copy_from_slice(&chunk[start..start + count]);
+            done += count;
+            at += count;
+        }
+    }
+    /// Drop `count` queued bytes from the head.
+    pub(crate) fn discard(&mut self, pool: &mut Pool, count: usize) {
+        let count = count.min(self.len);
+        self.len -= count;
+        self.head += count;
+        while self.head >= CHUNK {
+            self.head -= CHUNK;
+            pool.give(self.chunks[self.first]);
+            self.first = (self.first + 1) % SPAN;
+            self.count -= 1;
+        }
+        if self.len == 0 {
+            self.clear(pool);
+        }
     }
     fn extend(&mut self, pool: &mut Pool) -> bool {
         let Some(chunk) = pool.take() else {
@@ -142,7 +200,7 @@ impl Queue {
         self.count -= 1;
         self.head = 0;
     }
-    fn clear(&mut self, pool: &mut Pool) {
+    pub(crate) fn clear(&mut self, pool: &mut Pool) {
         while self.count > 0 {
             self.release_first(pool);
         }
@@ -172,11 +230,16 @@ pub struct Usage {
 pub struct VirtualNet {
     /// Sorted by port.
     listeners: Vec<(u16, SocketAddr)>,
+    /// Bound datagram sockets, sorted by id. Each one is an endpoint record of the same budget.
+    pub(crate) datagrams: Vec<crate::virtual_udp::Datagram>,
+    /// Datagram port table, sorted by port: (port, datagram id).
+    pub(crate) udp_ports: Vec<(u16, u32)>,
+    pub(crate) next_udp_port: u16,
     /// One bit per ephemeral port held by a dialing endpoint.
     clients: [u64; PORTS / 64],
     /// Sorted by id; ids only rise, so a new pair is appended.
     endpoints: Vec<Endpoint>,
-    pool: Pool,
+    pub(crate) pool: Pool,
     next: u32,
     next_port: u16,
 }
@@ -184,6 +247,9 @@ impl Default for VirtualNet {
     fn default() -> Self {
         Self {
             listeners: Vec::with_capacity(LISTENERS),
+            datagrams: Vec::with_capacity(ENDPOINTS),
+            udp_ports: Vec::with_capacity(ENDPOINTS),
+            next_udp_port: 0,
             clients: [0; PORTS / 64],
             endpoints: Vec::with_capacity(ENDPOINTS),
             pool: Pool {
@@ -196,17 +262,21 @@ impl Default for VirtualNet {
         }
     }
 }
-fn quota() -> io::Error {
+pub(crate) fn quota() -> io::Error {
     io::ErrorKind::QuotaExceeded.into()
 }
 impl VirtualNet {
     pub fn usage(&self) -> Usage {
         Usage {
-            endpoints: self.endpoints.len(),
+            endpoints: self.records(),
             listeners: self.listeners.len(),
             chunks_issued: self.pool.issued,
             chunks_free: self.pool.free.len(),
         }
+    }
+    /// Live endpoint records of both kinds, against the one ENDPOINTS budget.
+    pub(crate) fn records(&self) -> usize {
+        self.endpoints.len() + self.datagrams.len()
     }
     fn listener(&self, port: u16) -> Result<usize, usize> {
         self.listeners.binary_search_by_key(&port, |entry| entry.0)
@@ -252,6 +322,11 @@ impl VirtualNet {
             endpoint.received.clear(&mut self.pool);
         }
         self.endpoints.clear();
+        for datagram in &mut self.datagrams {
+            datagram.received.clear(&mut self.pool);
+        }
+        self.datagrams.clear();
+        self.udp_ports.clear();
     }
     pub fn unlisten(&mut self, port: u16) {
         if let Ok(position) = self.listener(port) {
@@ -299,9 +374,13 @@ impl VirtualNet {
     }
     /// Admission for a pair: two free records, before any id or port is taken.
     fn ids(&mut self) -> io::Result<u32> {
-        if self.endpoints.len() + 2 > ENDPOINTS {
+        if self.records() + 2 > ENDPOINTS {
             return Err(quota());
         }
+        self.next_id()
+    }
+    /// The next odd id; its even successor is reserved too, so pair ids keep their parity.
+    pub(crate) fn next_id(&mut self) -> io::Result<u32> {
         let client = self
             .next
             .checked_add(1)
@@ -440,7 +519,7 @@ fn endpoint(id: u32, peer: u32, addresses: Option<(SocketAddr, SocketAddr)>) -> 
         closed: false,
     }
 }
-fn virtual_address(ip: IpAddr) -> io::Result<()> {
+pub(crate) fn virtual_address(ip: IpAddr) -> io::Result<()> {
     if ip.is_unspecified()
         || ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
         || ip == IpAddr::V6(Ipv6Addr::LOCALHOST)

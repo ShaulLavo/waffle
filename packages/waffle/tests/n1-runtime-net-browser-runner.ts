@@ -34,6 +34,9 @@ await runIsolatedPages({
     if (report.inheritedExitCode !== 0 || report.inheritedStdout !== "browser-inherited-ok") {
       throw new Error(`${engine}: inherited socket failed: ${JSON.stringify(report)}`);
     }
+    if (report.udpExitCode !== 0 || report.udpStdout !== "browser-udp-ok") {
+      throw new Error(`${engine}: UDP loopback failed: ${JSON.stringify(report)}`);
+    }
     return { engine, ...report };
   },
 });

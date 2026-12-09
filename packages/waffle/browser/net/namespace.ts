@@ -19,8 +19,10 @@ import {
   NetworkOwnerFailure,
   type BufferNetworkModule as NetworkModule,
 } from "./buffer-module.js";
-import { acceptedAddress, tcpAddress } from "./address.js";
+import { acceptedAddress, moduleAddress as address, tcpAddress } from "./address.js";
 import { ECONNREFUSED, EADDRINUSE, ENOBUFS } from "./unix-status.js";
+import { EINVAL, ENETDOWN } from "../../core/control/errno.js";
+import { DatagramPort, type DatagramReceiver } from "./datagram-port.js";
 
 export { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET };
 /** Shared pre-allocation backlog exhaustion sentinel (distinct from TCP_REFUSED / ECONNREFUSED). */
@@ -145,17 +147,6 @@ function target(host: string | undefined, local: PeerAddr): number {
   const address = tcpAddress(host);
   if (!address) return 0;
   return address.family === IpFamily.V4 ? 4 : 6;
-}
-function address(bytes: Uint8Array): PeerAddr {
-  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const v4 = data.getUint32(0, true) === 4;
-  const mapped = !v4 && bytes[18] === 255 && bytes[19] === 255;
-  const loopback = mapped ? "::ffff:127.0.0.1" : "::1";
-  return {
-    address: v4 ? "127.0.0.1" : loopback,
-    family: v4 ? IpFamily.V4 : IpFamily.V6,
-    port: data.getUint32(4, true),
-  };
 }
 /** Event/ring edge only. Rust owns bytes, credit, half-close and token validity. */
 export class LoopbackSocket {
@@ -293,9 +284,23 @@ export class NetNamespace {
     this.bindings.clear();
     this.abstract.clear();
     const sinks = Array.from(this.sockets, (socket) => socket.fail());
+    for (const port of this.datagrams.values()) port.fail();
+    this.datagrams.clear();
     for (const sink of sinks) if (sink) this.reset(sink);
+    for (const watcher of Array.from(this.retireWatchers)) this.reset(watcher);
+    this.retireWatchers.clear();
   }
-  private readonly reset = (sink: SocketSink): void => {
+  /**
+   * Tell `watcher` once when the namespace retires, bound or not, so state that does not live in
+   * the module (a parked receive, readiness) turns terminal. Returns the unsubscribe.
+   */
+  watchRetire(watcher: { reset(): void }): () => void {
+    if (this.failure) return () => {};
+    this.retireWatchers.add(watcher);
+    return () => this.retireWatchers.delete(watcher);
+  }
+  private retireWatchers = new Set<{ reset(): void }>();
+  private readonly reset = (sink: { reset?(): void }): void => {
     try {
       sink.reset?.();
     } catch (error) {
@@ -309,6 +314,8 @@ export class NetNamespace {
   private listenerEvents: EventTarget | undefined;
   private listenerUpdateQueued = false;
   private sockets = new Set<LoopbackSocket>();
+  /** Bound UDP records by module id. The module owns the port table. */
+  private datagrams = new Map<number, DatagramPort>();
   private bindings = new Map<string, PathListener>();
   /** Abstract names, keyed by the exact string with its leading NUL. */
   private abstract = new Map<string, PathListener>();
@@ -610,11 +617,53 @@ export class NetNamespace {
     listener.accept(opened.remote, opened.accepted, server);
     return { socket: client, port: opened.local.port, local: opened.local, peer: opened.peer };
   }
+  /**
+   * Bind a UDP port, strict across loopback aliases, wildcards and families; port 0 picks an
+   * ephemeral port. Returns the port or a WASI errno.
+   */
+  bindDatagram(
+    local: Omit<PeerAddr, "port">,
+    port: number,
+    receiver: DatagramReceiver,
+  ): DatagramPort | number {
+    if (this.failure) return ENETDOWN;
+    if (!Number.isInteger(port) || port < 0 || port > 65535) return EINVAL;
+    const id = this.guard(() => this.module.call("net_udp_bind", kind(local), port), ERROR);
+    if (this.failure) return ENETDOWN;
+    if (id === NetModuleError.QuotaExceeded) return ENOBUFS;
+    // AddrNotAvailable is ephemeral exhaustion, which Linux reports as EADDRINUSE too.
+    if (id === NetModuleError.AddrInUse || id === NetModuleError.AddrNotAvailable)
+      return EADDRINUSE;
+    if (id < 0) return EINVAL;
+    const bound = this.guard(
+      () => address(this.module.addressOf("net_udp_local", id).bytes),
+      undefined,
+    );
+    if (!bound) return ENETDOWN;
+    const datagram = new DatagramPort(
+      this.module,
+      id,
+      Object.freeze({ ...local, port: bound.port }),
+      receiver,
+      this.guard,
+      () => this.datagrams.delete(id),
+    );
+    this.datagrams.set(id, datagram);
+    return datagram;
+  }
+  /** The UDP binding that loopback traffic to `port` reaches, if any. */
+  datagramTo(port: number): DatagramPort | undefined {
+    const id = this.guard(() => this.module.call("net_udp_receiver", port), ERROR);
+    if (id < 0) return undefined;
+    return this.datagrams.get(id);
+  }
   dispose(): void {
     try {
       for (const socket of this.sockets) socket.close();
+      for (const port of Array.from(this.datagrams.values())) port.close();
     } finally {
       this.sockets.clear();
+      this.datagrams.clear();
       this.clearListeners();
       this.listenerEvents = undefined;
       this.bindings.clear();

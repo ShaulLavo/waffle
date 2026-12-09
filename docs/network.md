@@ -102,6 +102,11 @@ last snapshot, since a closed page may exit before sending an update.
   Full close makes later peer writes fail. Bytes already written precede EOF.
 - Closing a listener rejects queued accepts but does not close accepted sockets.
   Closing an accepted socket does not stop its listener.
+- Guest UDP sockets (`SOCK_DGRAM`) carry whole datagrams between loopback addresses only.
+  Their ports are separate from TCP's and exclusive across aliases, wildcards and families.
+  A datagram that does not fit the receiver's `SO_RCVBUF` is dropped; a connected send that
+  nobody receives reports `ECONNREFUSED` on the next call. External destinations return
+  `ENETUNREACH`. See [Kernel POSIX sockets](host-abi.md#kernel-posix-sockets-runtime_net).
 
 Call `host.dispose()` for cooperative guest shutdown. Always call `helper.dispose()`
 when its worker exits, crashes, fails admission or is terminated, even when the
@@ -223,12 +228,12 @@ this transport fixture and are not claimed as verified by it.
 
 ## Portable socket implementation
 
-The existing lazy `runtime.network()` activation loads a separate Rust WASM module. Each runtime namespace owns one instance. Rust owns virtual ports, endpoint metadata, byte queues, credit, and half-close state. The TypeScript helper still owns rings, fetch, HTTP, preview callbacks, and cleanup ordering. The Rust module remains virtual-only in browsers; outbound streams bypass it through the page connector.
+The existing lazy `runtime.network()` activation loads a separate Rust WASM module. Each runtime namespace owns one instance. Rust owns virtual ports, endpoint metadata, byte queues, datagram records, credit, and half-close state. The TypeScript helper still owns rings, fetch, HTTP, preview callbacks, and cleanup ordering. The Rust module remains virtual-only in browsers; outbound streams bypass it through the page connector.
 
 Native embedders can load the same module explicitly and wire Waffle's native `socket2` adapter. IPv6-any listeners disable IPv6-only mode and fall back to IPv4 when IPv6 is unavailable. Bun retains its own JSON, handle table, JavaScript APIs, engine wiring, and policy. See [Network module ABI](network-module.md) and [ADR 005](adr/005-lazy-rust-wasm-network.md).
 
 ## Virtual network capacity
 
-Runtime virtual TCP, pathname and abstract sockets share at most 256 live pairs (512 endpoint records). Both halves remain charged until both close. TCP can exhaust the shared budget before any pathname connection exists; pathname/abstract sockets also retain their 128-pair cap. There are at most 1,024 virtual TCP listeners. Native OS sockets are unchanged. Each direction holds at most 1 MiB of unconsumed bytes.
+Runtime virtual TCP, pathname and abstract sockets share at most 256 live pairs (512 endpoint records). Both halves remain charged until both close. Each bound UDP socket takes one of the same 512 records, so stream pairs and datagram sockets exhaust one budget; the next bind returns `ENOBUFS`. A UDP receive queue holds at most 256 records. TCP can exhaust the shared budget before any pathname connection exists; pathname/abstract sockets also retain their 128-pair cap. There are at most 1,024 virtual TCP listeners. Native OS sockets are unchanged. Each direction holds at most 1 MiB of unconsumed bytes.
 
 Queues lazily acquire reusable 4 MiB slabs. The first byte costs one slab, around 5.3 MiB of linear memory with initialization in the current artifact. Slabs remain until owner release. Quota refusal leaves existing traffic healthy and closing resources restores admission. A catchable translated allocation failure resets all loopback sockets and refuses new loopback work for that runtime. Lookups and external traffic keep working. See the [allocation contract](network-memory.md) for the conditional 1 GiB envelope. These figures do not measure physical memory or qualify native/framework workloads.

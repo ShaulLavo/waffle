@@ -1,4 +1,13 @@
-import { EACCES, EBADF, EFAULT, EMFILE, ENOTSOCK, SUCCESS } from "../../core/control/errno.js";
+import {
+  EACCES,
+  EBADF,
+  EFAULT,
+  EINVAL,
+  EMFILE,
+  EMSGSIZE,
+  ENOTSOCK,
+  SUCCESS,
+} from "../../core/control/errno.js";
 import {
   OpenDescription,
   descriptorKernelFd,
@@ -29,14 +38,25 @@ import {
 
 const RangeErrorConstructor = RangeError;
 import type { SignalDispatcherHandle } from "../../core/control/signal-restart.js";
-import { NET_SOCK_CLOEXEC, type SocketLaneConnection } from "../net/socket-lane-layout.js";
+import {
+  NET_ADDR_BYTES,
+  NET_DATAGRAM_MAX,
+  NET_MSG_TRUNC,
+  NET_SOCK_CLOEXEC,
+  NET_TYPE_MASK,
+  NET_TYPE_STREAM,
+  NetOp,
+  type SocketLaneConnection,
+} from "../net/socket-lane-layout.js";
 import {
   KernelSocketClient,
   KernelSocketStream,
   type KernelSocketStreamHost,
   type SocketDescriptorGrant,
+  type SocketRecvResult,
 } from "./socket-client.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { FT_SOCKET_DGRAM } from "../../core/wasi/constants.js";
 import { SLOT_CLOSED } from "../../core/slot-closed.js";
 
 /** Full WASI rights mask granted to newly created kernel sockets (`socket`, `socketpair`). */
@@ -66,6 +86,28 @@ function checkSpan(memLen: number, ptr: number, len: number): boolean {
   const p = ptr >>> 0;
   const n = len >>> 0;
   return p <= memLen && n <= memLen - p;
+}
+
+/** Pointer arguments of one `recv`/`recvfrom` call; `recv` has no flags output. */
+interface RecvCall {
+  readonly bufPtr: number;
+  readonly bufLen: number;
+  readonly flags: number;
+  readonly addrPtr: number;
+  readonly addrLenPtr: number;
+  readonly outLenPtr: number;
+  readonly outFlagsPtr?: number;
+}
+
+/** Whether a resolved socket descriptor names a datagram socket. */
+function isDatagram(entry: Descriptor): boolean {
+  const resource = entry.resource;
+  return resource.kind === NodeKinds.SOCKET && resource.filetype?.() === FT_SOCKET_DGRAM;
+}
+
+function copyGuestBytes(memory: Uint8Array, ptr: number, len: number): Uint8Array {
+  if (len === 0) return new Uint8ArrayConstructor(0);
+  return new Uint8ArrayConstructor(typedArraySubarray(memory, ptr, ptr + len));
 }
 
 function checkOutputAddr(
@@ -106,7 +148,7 @@ function writeOutputSpan(
 }
 
 /**
- * Create the 13 `runtime_net` Wasm guest imports bound to this Worker's `KernelSocketClient`,
+ * Create the 15 `runtime_net` Wasm guest imports bound to this Worker's `KernelSocketClient`,
  * `DescriptorTable`, and `VfsRuntimeClient` host.
  */
 export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetImports {
@@ -160,6 +202,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     expectedSlotIncarnation: number,
     rightsBase: bigint,
     cloexec: boolean,
+    type: number,
   ): number => {
     let handle: number;
     try {
@@ -177,7 +220,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       descId: binding.snapshot.descId,
       slotIncarnation: binding.snapshot.slotIncarnation,
     };
-    const stream = new KernelSocketStream(client, host, handle, expectedGrant);
+    const stream = new KernelSocketStream(client, host, handle, expectedGrant, type);
     const desc = new OpenDescription(stream, () => {
       host.release(handle);
     });
@@ -245,6 +288,111 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     return errno;
   };
 
+  /** `send` and `sendto`: an empty address (`addrLen` 0) sends to the connected peer. */
+  const sendTo = (
+    fd: number,
+    bufPtr: number,
+    bufLen: number,
+    flags: number,
+    addrPtr: number,
+    addrLen: number,
+    outLenPtr: number,
+  ): number => {
+    enterImport();
+    const bPtr = bufPtr >>> 0;
+    const bLen = bufLen >>> 0;
+    const aPtr = addrPtr >>> 0;
+    const aLen = addrLen >>> 0;
+    const oPtr = outLenPtr >>> 0;
+    const initial = memViews();
+    if (!checkSpan(initial.len, oPtr, 4)) return EFAULT;
+    if (!checkSpan(initial.len, bPtr, bLen)) return EFAULT;
+    if (!checkSpan(initial.len, aPtr, aLen)) return EFAULT;
+    if (aLen > NET_ADDR_BYTES) return EINVAL;
+    const resolved = resolveFd(fd, RIGHT_FD_WRITE);
+    if (typeof resolved === "number") return resolved;
+    // An oversized datagram fails before any of it is copied.
+    if (bLen > NET_DATAGRAM_MAX && isDatagram(resolved.entry)) return EMSGSIZE;
+    const data = copyGuestBytes(initial.bytes, bPtr, bLen);
+    const to = aLen > 0 ? copyGuestBytes(initial.bytes, aPtr, aLen) : undefined;
+    const res = client.send(resolved.grant, data, flags >>> 0, false, to);
+    checkActive();
+    if (res.errno !== 0) {
+      signalDispatcher?.dispatchAfterEffect();
+      return res.errno;
+    }
+    const after = memViews();
+    if (!checkSpan(after.len, oPtr, 4)) return EFAULT;
+    dataViewSetUint32(after.view, oPtr, res.count, true);
+    signalDispatcher?.dispatchAfterEffect();
+    return SUCCESS;
+  };
+
+  /**
+   * `recv` and `recvfrom`. Every output is checked before a record is taken. `out_len` is the
+   * bytes copied, or the full datagram length with input `MSG_TRUNC`; `out_flags` reports
+   * `MSG_TRUNC` when the datagram did not fit.
+   */
+  const recvFrom = (fd: number, call: RecvCall): number => {
+    enterImport();
+    const bPtr = call.bufPtr >>> 0;
+    const bLen = call.bufLen >>> 0;
+    const oPtr = call.outLenPtr >>> 0;
+    const fPtr = call.outFlagsPtr === undefined ? undefined : call.outFlagsPtr >>> 0;
+    const initial = memViews();
+    if (!checkSpan(initial.len, oPtr, 4)) return EFAULT;
+    if (fPtr !== undefined && !checkSpan(initial.len, fPtr, 4)) return EFAULT;
+    if (!checkSpan(initial.len, bPtr, bLen)) return EFAULT;
+    const outSpec = checkOutputAddr(initial.view, initial.len, call.addrPtr, call.addrLenPtr);
+    if (!outSpec) return EFAULT;
+    const resolved = resolveFd(fd, RIGHT_FD_READ);
+    if (typeof resolved === "number") return resolved;
+    const flags = call.flags >>> 0;
+    // One record never exceeds the datagram maximum, however large the buffer.
+    const staged = bLen > NET_DATAGRAM_MAX && isDatagram(resolved.entry) ? NET_DATAGRAM_MAX : bLen;
+    const scratch = new Uint8ArrayConstructor(staged);
+    const op = fPtr === undefined ? NetOp.RECV : NetOp.RECVFROM;
+    const res = client.recv(resolved.grant, scratch, flags, false, op);
+    checkActive();
+    const errno = res.errno !== 0 ? res.errno : writeReceived(call, outSpec.maxLen, res, scratch);
+    signalDispatcher?.dispatchAfterEffect();
+    return errno;
+  };
+
+  const writeReceived = (
+    call: RecvCall,
+    addrMax: number,
+    res: SocketRecvResult,
+    scratch: Uint8Array,
+  ): number => {
+    const bPtr = call.bufPtr >>> 0;
+    const oPtr = call.outLenPtr >>> 0;
+    const fPtr = call.outFlagsPtr === undefined ? undefined : call.outFlagsPtr >>> 0;
+    const after = memViews();
+    if (!checkSpan(after.len, oPtr, 4)) return EFAULT;
+    if (fPtr !== undefined && !checkSpan(after.len, fPtr, 4)) return EFAULT;
+    if (res.count > 0) {
+      if (!checkSpan(after.len, bPtr, res.count)) return EFAULT;
+      typedArraySet(after.bytes, typedArraySubarray(scratch, 0, res.count), bPtr);
+    }
+    const { addrPtr, addrLenPtr } = call;
+    if ((addrPtr | addrLenPtr) !== 0) {
+      const written = writeOutputSpan(
+        after.bytes,
+        after.view,
+        addrPtr,
+        addrLenPtr,
+        addrMax,
+        res.address,
+      );
+      if (written !== SUCCESS) return written;
+    }
+    const reported = ((call.flags >>> 0) & NET_MSG_TRUNC) !== 0 ? res.length : res.count;
+    dataViewSetUint32(after.view, oPtr, reported, true);
+    if (fPtr !== undefined) dataViewSetUint32(after.view, fPtr, res.flags, true);
+    return SUCCESS;
+  };
+
   const imports: RuntimeNetImports = {
     socket(domain: number, type: number, protocol: number, outFdPtr: number): number {
       enterImport();
@@ -259,6 +407,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
         res.slotIncarnation,
         INITIAL_WASI_SOCKET_RIGHTS,
         res.cloexec,
+        (type >>> 0) & NET_TYPE_MASK,
       );
       if (guestFd < 0) return -guestFd;
       const after = memViews();
@@ -279,12 +428,14 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       const res = client.socketpair(domain >>> 0, type >>> 0, protocol >>> 0);
       checkActive();
       if (res.errno !== 0) return res.errno;
-      const fd0 = installSocketDescriptor(res.fd0, res.inc0, INITIAL_WASI_SOCKET_RIGHTS, cloexec);
+      const rights = INITIAL_WASI_SOCKET_RIGHTS;
+      const base = (type >>> 0) & NET_TYPE_MASK;
+      const fd0 = installSocketDescriptor(res.fd0, res.inc0, rights, cloexec, base);
       if (fd0 < 0) {
         releaseUnadoptedKernelSocket(res.fd1, res.inc1);
         return -fd0;
       }
-      const fd1 = installSocketDescriptor(res.fd1, res.inc1, INITIAL_WASI_SOCKET_RIGHTS, cloexec);
+      const fd1 = installSocketDescriptor(res.fd1, res.inc1, rights, cloexec, base);
       if (fd1 < 0) {
         descriptors.close(fd0);
         return -fd1;
@@ -350,6 +501,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
         res.slotIncarnation,
         acceptedRights,
         res.cloexec,
+        NET_TYPE_STREAM,
       );
       if (guestFd < 0) return -guestFd;
       const after = memViews();
@@ -419,58 +571,37 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     },
 
     send(fd: number, bufPtr: number, bufLen: number, flags: number, outLenPtr: number): number {
-      enterImport();
-      const bPtr = bufPtr >>> 0;
-      const bLen = bufLen >>> 0;
-      const oPtr = outLenPtr >>> 0;
-      const initial = memViews();
-      if (!checkSpan(initial.len, oPtr, 4)) return EFAULT;
-      if (!checkSpan(initial.len, bPtr, bLen)) return EFAULT;
-      const resolved = resolveFd(fd, RIGHT_FD_WRITE);
-      if (typeof resolved === "number") return resolved;
-      const data =
-        bLen > 0
-          ? new Uint8ArrayConstructor(typedArraySubarray(initial.bytes, bPtr, bPtr + bLen))
-          : new Uint8ArrayConstructor(0);
-      const res = client.send(resolved.grant, data, flags >>> 0);
-      checkActive();
-      if (res.errno !== 0) {
-        signalDispatcher?.dispatchAfterEffect();
-        return res.errno;
-      }
-      const after = memViews();
-      if (!checkSpan(after.len, oPtr, 4)) return EFAULT;
-      dataViewSetUint32(after.view, oPtr, res.count, true);
-      signalDispatcher?.dispatchAfterEffect();
-      return SUCCESS;
+      return sendTo(fd, bufPtr, bufLen, flags, 0, 0, outLenPtr);
+    },
+
+    sendto(
+      fd: number,
+      bufPtr: number,
+      bufLen: number,
+      flags: number,
+      addrPtr: number,
+      addrLen: number,
+      outLenPtr: number,
+    ): number {
+      return sendTo(fd, bufPtr, bufLen, flags, addrPtr, addrLen, outLenPtr);
     },
 
     recv(fd: number, bufPtr: number, bufLen: number, flags: number, outLenPtr: number): number {
-      enterImport();
-      const bPtr = bufPtr >>> 0;
-      const bLen = bufLen >>> 0;
-      const oPtr = outLenPtr >>> 0;
-      const initial = memViews();
-      if (!checkSpan(initial.len, oPtr, 4)) return EFAULT;
-      if (!checkSpan(initial.len, bPtr, bLen)) return EFAULT;
-      const resolved = resolveFd(fd, RIGHT_FD_READ);
-      if (typeof resolved === "number") return resolved;
-      const scratch = new Uint8ArrayConstructor(bLen);
-      const res = client.recv(resolved.grant, scratch, flags >>> 0);
-      checkActive();
-      if (res.errno !== 0) {
-        signalDispatcher?.dispatchAfterEffect();
-        return res.errno;
-      }
-      const after = memViews();
-      if (!checkSpan(after.len, oPtr, 4)) return EFAULT;
-      if (res.count > 0) {
-        if (!checkSpan(after.len, bPtr, res.count)) return EFAULT;
-        typedArraySet(after.bytes, typedArraySubarray(scratch, 0, res.count), bPtr);
-      }
-      dataViewSetUint32(after.view, oPtr, res.count, true);
-      signalDispatcher?.dispatchAfterEffect();
-      return SUCCESS;
+      return recvFrom(fd, { bufPtr, bufLen, flags, addrPtr: 0, addrLenPtr: 0, outLenPtr });
+    },
+
+    recvfrom(
+      fd: number,
+      bufPtr: number,
+      bufLen: number,
+      flags: number,
+      addrPtr: number,
+      addrLenPtr: number,
+      outLenPtr: number,
+      outFlagsPtr: number,
+    ): number {
+      const call = { bufPtr, bufLen, flags, addrPtr, addrLenPtr, outLenPtr, outFlagsPtr };
+      return recvFrom(fd, call);
     },
 
     shutdown(fd: number, how: number): number {

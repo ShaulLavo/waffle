@@ -456,12 +456,25 @@ test.skipIf(!fixtures)(
         procBase.signal(SIGUSR1, MODE_RAISE);
         return 0;
       },
-      recv(fd: number, bufPtr: number, len: number, _flags: number, outLenPtr: number): number {
+      recvfrom(
+        fd: number,
+        bufPtr: number,
+        len: number,
+        _flags: number,
+        _addrPtr: number,
+        addrLenPtr: number,
+        outLenPtr: number,
+        outFlagsPtr: number,
+      ): number {
         if (fd !== ACCEPTED_FD || connClosed) return EBADF;
         const payload = new TextEncoder().encode("DATA");
         const count = Math.min(len >>> 0, payload.length);
         new Uint8Array(bound.memory!.buffer, bufPtr >>> 0, count).set(payload.subarray(0, count));
-        new DataView(bound.memory!.buffer, outLenPtr >>> 0, 4).setUint32(0, count, true);
+        const view = new DataView(bound.memory!.buffer);
+        view.setUint32(outLenPtr >>> 0, count, true);
+        view.setUint32(outFlagsPtr >>> 0, 0, true);
+        // A stream socket reports no source; libc asks getpeername instead.
+        view.setUint32(addrLenPtr >>> 0, 0, true);
         // Queue SIGUSR1 while inside defer_enter; handler closes ACCEPTED_FD, so getpeername
         // MUST have completed before the handler runs.
         procBase.signal(SIGUSR1, MODE_RAISE);

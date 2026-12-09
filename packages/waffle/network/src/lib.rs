@@ -11,6 +11,7 @@ mod module;
 pub mod native;
 mod queue;
 pub mod virtual_net;
+pub mod virtual_udp;
 
 /// Opaque transport resource, distinct from a guest's handle table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
