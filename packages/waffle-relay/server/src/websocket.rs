@@ -509,6 +509,7 @@ mod tests {
                 port: target.port(),
             }),
             allow_mail: false,
+            udp: false,
         };
         // A long connect budget, so it never decides a test.
         let limits = Limits {

@@ -33,6 +33,10 @@ async function tokens() {
         { host: "a.example", port: 443 },
       ],
     },
+    // An issued UDP-only grant: an explicit empty TCP scope beside the UDP scope.
+    { exp: NOW + 600, sub: "u", dst: [], udp: [{ host: "DNS.Example.", port: 53 }] },
+    // A UDP scope with the TCP scope absent: the relay's TCP allowlist plus this UDP key.
+    { exp: NOW + 600, udp: [{ host: "8.8.8.8", port: 53 }] },
   ];
   const minted = [];
   for (const claims of valid) {
@@ -53,6 +57,8 @@ async function tokens() {
     { label: "non-integer-exp", token: sign({ exp: NOW + 0.5 }) },
     { label: "bad-sub", token: sign({ exp: NOW + 60, sub: "has space" }) },
     { label: "bad-dst", token: sign({ exp: NOW + 60, dst: [{ host: "a@b", port: 1 }] }) },
+    { label: "bad-udp", token: sign({ exp: NOW + 60, udp: [{ host: "a@b", port: 1 }] }) },
+    { label: "null-udp", token: sign({ exp: NOW + 60, udp: null }) },
   ];
   return {
     secret: SECRET,

@@ -4,7 +4,10 @@ import { record, TcpFailure, type TcpTarget } from "./tcp-protocol.js";
 export interface RelayTokenClaims {
   readonly exp: number;
   readonly sub?: string;
+  /** TCP scope. Absent, the token keeps the relay's whole TCP allowlist. */
   readonly dst?: readonly TcpTarget[];
+  /** UDP scope, with the same keys. Absent, the token grants no UDP. */
+  readonly udp?: readonly TcpTarget[];
 }
 const encoder = new TextEncoder();
 const prefix = "waffle-relay-tcp-v1.";
@@ -33,18 +36,24 @@ function claimsFrom(value: unknown, now: number): RelayTokenClaims {
     (typeof value.sub !== "string" || !/^[\x21-\x7e]{1,128}$/.test(value.sub))
   )
     throw new TcpFailure("relay-auth");
-  if (value.dst !== undefined && (!Array.isArray(value.dst) || value.dst.length > 128))
-    throw new TcpFailure("relay-auth");
-  const dst = value.dst?.map((entry: unknown) => {
-    if (!record(entry) || typeof entry.host !== "string" || typeof entry.port !== "number")
-      throw new TcpFailure("relay-auth");
-    return canonicalDestination({ host: entry.host, port: entry.port });
-  });
+  const dst = scopeFrom(value.dst);
+  const udp = scopeFrom(value.udp);
   return {
     exp: value.exp,
     ...(typeof value.sub === "string" ? { sub: value.sub } : {}),
     ...(dst ? { dst } : {}),
+    ...(udp ? { udp } : {}),
   };
+}
+const maxScope = 128;
+function scopeFrom(scope: unknown): TcpTarget[] | undefined {
+  if (scope === undefined) return undefined;
+  if (!Array.isArray(scope) || scope.length > maxScope) throw new TcpFailure("relay-auth");
+  return scope.map((entry: unknown) => {
+    if (!record(entry) || typeof entry.host !== "string" || typeof entry.port !== "number")
+      throw new TcpFailure("relay-auth");
+    return canonicalDestination({ host: entry.host, port: entry.port });
+  });
 }
 export async function mintRelayToken(
   secret: Uint8Array | string,

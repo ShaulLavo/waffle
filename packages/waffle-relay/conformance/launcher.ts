@@ -49,7 +49,12 @@ export interface ServerSpec {
   readonly issuer?: {
     readonly ttlSeconds: number;
     readonly destinations: readonly { host: string; port: number }[];
+    readonly udp?: readonly { host: string; port: number }[];
   };
+  /** Numeric nameservers in place of the system resolver (the DNS rows' loopback fixture). */
+  readonly nameservers?: readonly { host: string; port: number }[];
+  /** `dns.public`. */
+  readonly publicDns?: boolean;
   /** Enables the WebTransport listener, with optional overrides for browser rows. */
   readonly webtransport?: boolean | Omit<NonNullable<ServerConfig["tcp"]["webtransport"]>, "bind">;
   /** Overrides the generated secret (vectors and mismatch rows). */
@@ -146,6 +151,7 @@ export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<
       ...(spec.issuer && issuerCredential
         ? { issuer: { credentialFile: join(scratch, "issuer"), ...spec.issuer } }
         : {}),
+      ...(spec.nameservers ? { resolver: { nameservers: spec.nameservers } } : {}),
       ...(spec.webtransport
         ? {
             webtransport: {
@@ -156,6 +162,7 @@ export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<
         : {}),
     },
     diagnostics: { host: "127.0.0.1", port: 0 },
+    ...(spec.publicDns === undefined ? {} : { dns: { public: spec.publicDns } }),
   };
   const plan = launcher.plan(config, scratch);
   const child = spawn(plan.command, plan.args, {

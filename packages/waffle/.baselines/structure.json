@@ -1,3 +1,9 @@
 {
-  "entries": []
+  "entries": [
+    {
+      "key": "scattered-string-domain .::error",
+      "allowance": 10,
+      "reason": "raw \"error\" literals predate scattered-string-domain; move them into a named const domain"
+    }
+  ]
 }

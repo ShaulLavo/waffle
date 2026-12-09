@@ -100,6 +100,7 @@ fn decoder_charge() -> usize {
         },
         connect: None,
         allow_mail: false,
+        udp: false,
     };
     let policy = Policy::new(&[1; 32], vec![entry], None, Limits::default(), Vec::new()).unwrap();
     let pre_auth = server::budget(&policy, None).pre_auth_bytes as usize;

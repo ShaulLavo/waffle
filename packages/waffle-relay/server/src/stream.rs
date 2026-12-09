@@ -910,6 +910,7 @@ mod tests {
             target: target("db.example"),
             connect: Some(target("192.0.2.10")),
             allow_mail: false,
+            udp: false,
         };
         let limits = Limits {
             connect_timeout_ms: 1000,
