@@ -2982,8 +2982,8 @@ jobs:
         timeout-minutes: 2
         env:
           GITHUB_TOKEN: ""
-          STANDARDS_VERSION: "0.2.13"
-          STANDARDS_INTEGRITY: "sha512-KwiclujxVSx+GATPZ1oaxj05XI8jOKzPAuQI03/LDfHkbUk71jxQzXHVzUJR5LCz19OdPdec14tD932oE5Ck8g=="
+          STANDARDS_VERSION: "0.2.14"
+          STANDARDS_INTEGRITY: "sha512-EbQZcvNbIQK9PQnGPUh4KKfxzz/vk/+okZCQE+lTNf9jtjitkDWm5vSUEZNIynQqitT3xQMnAlm1/F4rWg/Cxg=="
         run: |
           set -euo pipefail
           cli_dir="$RUNNER_TEMP/standards-cli"
