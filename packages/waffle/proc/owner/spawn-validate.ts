@@ -1,6 +1,6 @@
 import type { OpenOptions } from "../../vfs/types.js";
 import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js";
-import type { PipeMode } from "../pipes.js";
+import { PipeMode } from "../pipe/control.js";
 import {
   CommandPrograms,
   checkedSearchPath,
@@ -44,7 +44,7 @@ function checkedString(value: unknown): string {
 }
 
 function checkedMode(value: unknown): PipeMode {
-  if (value !== "read" && value !== "write") throw malformed();
+  if (value !== PipeMode.READ && value !== PipeMode.WRITE) throw malformed();
   return value;
 }
 

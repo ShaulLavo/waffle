@@ -16,6 +16,7 @@ import {
 import { memoryViews } from "../core/memory-views.js";
 import { RIGHT_FD_FDSTAT_SET_FLAGS } from "../core/rights.js";
 import type { WorkerProcessClient } from "./worker-client.js";
+import { OpenAccess } from "../core/open-access.js";
 import { NodeKinds } from "../core/node-kinds.js";
 
 const READ = 1n << 1n;
@@ -169,14 +170,14 @@ export function installNodeWasiDescriptors(
         throw error;
       }
     });
-  for (const operation of ["read", "write"] as const) {
+  for (const operation of [OpenAccess.READ, OpenAccess.WRITE] as const) {
     const name = `fd_${operation}`;
     const call = wasi[name]!;
     wasi[name] = guard((fd, ptr, count, result) => {
       const entry = descriptors.get(fd! >>> 0);
       if (!entry) return 8;
       if (nodeWasiDescriptor(entry) !== undefined) return call(fd!, ptr!, count!, result!);
-      if ((entry.rightsBase & (operation === "read" ? READ : WRITE)) === 0n) return 76;
+      if ((entry.rightsBase & (operation === OpenAccess.READ ? READ : WRITE)) === 0n) return 76;
       const resource = entry.resource;
       if (resource.kind !== NodeKinds.PIPE && resource.kind !== NodeKinds.TERMINAL) return 8;
       const view = views().view();

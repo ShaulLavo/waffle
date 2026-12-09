@@ -177,7 +177,7 @@ function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
 }
 
 function accessMaskForDirection(direction: "read" | "write"): number {
-  if (direction === "read") return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
+  if (direction === OpenAccess.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
   return SLOT_ACCESS_ALL & ~SlotAccess.READ;
 }
 
@@ -464,7 +464,7 @@ export interface FdSlotReservation {
 function accessStatusBits(ofd: CanonicalOfd): number {
   const res = ofd.resource;
   if (res.kind === OfdResourceKind.PIPE_END) {
-    return res.direction === "read" ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
+    return res.direction === OpenAccess.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY;
   }
   if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR;
   if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY;
