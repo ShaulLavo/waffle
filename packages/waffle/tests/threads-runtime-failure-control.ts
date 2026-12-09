@@ -15,6 +15,7 @@ import { VfsRuntimeClient } from "../vfs/runtime-bridge.ts";
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.ts";
 import { RIGHTS_ALL } from "../core/rights.ts";
 import { bytes, declareSharedMemoryPlatform } from "../memory/index.ts";
+import { interceptEventHandler } from "./fixtures/event-handler-property.ts";
 
 const selected = process.argv[2];
 const NativeWorker = globalThis.Worker;
@@ -65,7 +66,7 @@ globalThis.Worker = class extends NativeWorker {
     workers.push(this);
     if (name.includes("late-read-service")) observeCanonical(this);
     if (selected === "service-handler" && name.includes("/thread/service-worker"))
-      Object.defineProperty(this, "onmessage", {
+      interceptEventHandler(this, "onmessage", {
         set() {
           throw new Error("service handler failed after native construction");
         },

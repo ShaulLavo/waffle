@@ -6,6 +6,7 @@ import {
   type RuntimeNetwork,
   type RuntimeNetworkHelper,
 } from "../browser/net/runtime.js";
+import { replaceNativeProperty } from "./fixtures/native-property.js";
 
 function observeReceiver() {
   const prototype = MessageChannel.prototype;
@@ -13,7 +14,7 @@ function observeReceiver() {
   if (!descriptor?.get) throw new Error("Missing native port getter");
   const get = descriptor.get;
   let receiver: MessagePort | undefined;
-  Object.defineProperty(prototype, "port1", {
+  const restore = replaceNativeProperty(prototype, "port1", {
     ...descriptor,
     get(this: MessageChannel) {
       const port: MessagePort = get.call(this);
@@ -25,7 +26,7 @@ function observeReceiver() {
     get port() {
       return receiver;
     },
-    restore: () => Object.defineProperty(prototype, "port1", descriptor),
+    restore,
   };
 }
 

@@ -12,6 +12,7 @@ import type { RuntimeDisplay, DisplaySurface } from "../../../browser/display/ow
 import type { GraphicsGrant, GraphicsOpen } from "../../../browser/display/protocol.js";
 import { pressureBurst } from "./qualification-contract.js";
 import { ownershipPeerInput } from "./peer-input.js";
+import { interceptEventHandler } from "../event-handler-property.js";
 
 interface Run {
   pid: number;
@@ -74,8 +75,7 @@ function observeFailureSelection(worker: Worker): void {
     throw new Error("Native Worker error-handler property missing");
   const get = property.get,
     set = property.set;
-  Object.defineProperty(worker, "onerror", {
-    configurable: true,
+  interceptEventHandler(worker, "onerror", {
     get: () => Reflect.apply(get, worker, []),
     set(handler: Worker["onerror"]) {
       const wrapped =

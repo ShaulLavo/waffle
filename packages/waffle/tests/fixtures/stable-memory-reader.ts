@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { forbidResizableBuffer } from "./memory-conversion.ts";
+import { replaceNativeProperty } from "./native-property.ts";
 
 const memoryPrototype = WebAssembly.Memory.prototype;
 const bufferDescriptor = Object.getOwnPropertyDescriptor(memoryPrototype, "buffer")!;
@@ -24,7 +26,11 @@ function countedGetter(descriptor: PropertyDescriptor, calls: Map<unknown, numbe
 }
 
 // Transparent controls are installed before the actual providers capture their natives.
-Object.defineProperty(memoryPrototype, "buffer", countedGetter(bufferDescriptor, getterCalls));
+const restoreMemoryBuffer = replaceNativeProperty(
+  memoryPrototype,
+  "buffer",
+  countedGetter(bufferDescriptor, getterCalls),
+);
 Object.defineProperty(
   SharedArrayBuffer.prototype,
   "byteLength",
@@ -114,11 +120,7 @@ async function otherAgentCase(worker: Worker, route: "getter" | "stable") {
 function fixedAndUnsharedCases() {
   for (const shared of [false, true]) {
     const memory = new WebAssembly.Memory({ initial: 1, maximum: 8, shared });
-    Object.defineProperty(memory, "toResizableBuffer", {
-      get() {
-        throw Error("conversion forbidden");
-      },
-    });
+    forbidResizableBuffer(memory, "conversion forbidden");
     const views = memoryViews(memory, "forbidden");
     const read = wasmMemoryByteLengthReader(memory);
     const original = views.bytes();
@@ -209,8 +211,8 @@ function tamperCases() {
   const replaced = () => {
     throw Error("guest getter reached");
   };
+  const restoreCounted = replaceNativeProperty(memoryPrototype, "buffer", { get: replaced });
   try {
-    Object.defineProperty(memoryPrototype, "buffer", { configurable: true, get: replaced });
     Object.defineProperty(SharedArrayBuffer.prototype, "byteLength", {
       configurable: true,
       get: replaced,
@@ -224,7 +226,7 @@ function tamperCases() {
     assert.equal(read(), 131072);
     assert.equal(wasmMemoryByteLengthReader(memory)(), 131072);
   } finally {
-    Object.defineProperty(memoryPrototype, "buffer", countedGetter(bufferDescriptor, getterCalls));
+    restoreCounted();
     Object.defineProperty(
       SharedArrayBuffer.prototype,
       "byteLength",
@@ -248,6 +250,6 @@ try {
   console.log(JSON.stringify(reports));
 } finally {
   await worker.terminate();
-  Object.defineProperty(memoryPrototype, "buffer", bufferDescriptor);
+  restoreMemoryBuffer();
   Object.defineProperty(SharedArrayBuffer.prototype, "byteLength", lengthDescriptor);
 }

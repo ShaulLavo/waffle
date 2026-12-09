@@ -35,6 +35,7 @@ import {
   type OwnerRequestBody,
 } from "../proc/owner/request-codec.ts";
 import { ProcessErrno } from "../proc/types.ts";
+import { replaceNativeProperty } from "./fixtures/native-property.ts";
 
 /** Outcome caps, not timings: a hang fails the test instead of the suite. */
 const HANG_MS = 10_000;
@@ -662,32 +663,21 @@ describe("owner request codec", () => {
   test("built-in plain token classification ignores inherited descriptor get and set fields", () => {
     const tty = markInlinePlainToken({ kind: "web-terminal", target: 1 });
     let canaryReads = 0;
-    const proto = Object.prototype as Record<string, unknown>;
-    const originalGet = Object.getOwnPropertyDescriptor(proto, "get");
-    const originalSet = Object.getOwnPropertyDescriptor(proto, "set");
-    Object.defineProperty(proto, "get", {
-      configurable: true,
+    const canary = {
       get() {
         canaryReads++;
         return undefined;
       },
-    });
-    Object.defineProperty(proto, "set", {
-      configurable: true,
-      get() {
-        canaryReads++;
-        return undefined;
-      },
-    });
+    };
+    const restoreGet = replaceNativeProperty(Object.prototype, "get", canary);
+    const restoreSet = replaceNativeProperty(Object.prototype, "set", canary);
     try {
       const split = splitSpawnResources([tty], undefined);
       expect(requestNeedsAttachment(split)).toBe(false);
       expect(canaryReads).toBe(0);
     } finally {
-      if (originalGet) Object.defineProperty(proto, "get", originalGet);
-      else delete proto.get;
-      if (originalSet) Object.defineProperty(proto, "set", originalSet);
-      else delete proto.set;
+      restoreGet();
+      restoreSet();
     }
   });
 

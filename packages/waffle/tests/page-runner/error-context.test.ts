@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { ProcessError } from "../../core/control/errors.js";
 import { spawnError } from "../../proc/start-failure.js";
 import { formatHostError } from "../../testing/page-runner/protocol.js";
+import { hostileErrorField } from "../fixtures/hostile-error.js";
 
 test("native cause class, message, stack and mapped numeric errno reach the page report", () => {
   const native = new RangeError("Out of memory");
@@ -76,7 +77,7 @@ test("aggregate cause accessors and indexed getters are not invoked", () => {
   const error = new AggregateError([], "safe aggregate");
   Object.defineProperty(error, "errors", { value: values });
   expect(() => formatHostError(error)).not.toThrow();
-  Object.defineProperty(error, "errors", {
+  hostileErrorField(error, "errors", {
     get: () => {
       reads++;
       throw new Error("private");

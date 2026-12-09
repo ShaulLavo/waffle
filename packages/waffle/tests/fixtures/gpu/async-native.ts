@@ -17,6 +17,7 @@ import {
 } from "../../../browser/gpu/codec.js";
 import { encodeGpuCommand, encodeGpuPrivate } from "../../../tooling/gpu-stream-layout.js";
 import { blob, h } from "./bundle-query-fixture.js";
+import { replaceNativeProperty } from "../native-property.js";
 
 interface Reply {
   kind: number;
@@ -381,7 +382,7 @@ async function scopesCompilationLoss(rig: AsyncNativeRig): Promise<void> {
   const getInfo: unknown = Reflect.get(module, "getCompilationInfo");
   if (typeof getInfo !== "function") throw new Error("Missing native compilation method");
   let observed: object | undefined;
-  Object.defineProperty(module, "getCompilationInfo", {
+  replaceNativeProperty(module, "getCompilationInfo", {
     value: () => {
       const promise: unknown = Reflect.apply(getInfo, module, []);
       if (!(promise instanceof Promise))
