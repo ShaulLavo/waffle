@@ -112,7 +112,7 @@ export class SocketReservationTracker {
     const installed: InstalledSocketFd[] = [];
     for (let i = 0; i < endpoints.length; i++) {
       const spec = endpoints[i]!;
-      const ofd = this.createSocketOfd(spec.endpointId, spec.nonBlock, spec.label);
+      const ofd = this.createSocketOfd(spec);
       const fd = slots[i]!.commit(ofd, {
         cloexec: spec.cloexec,
         rights: spec.rights,
@@ -163,7 +163,7 @@ export class SocketReservationTracker {
       record.reservation.release();
       throw new VfsErrnoError(Errno.ESRCH, `Context ${record.contextKey} is no longer active`);
     }
-    const ofd = this.createSocketOfd(spec.endpointId, spec.nonBlock, spec.label);
+    const ofd = this.createSocketOfd(spec);
     const fd = record.reservation.commit(ofd, {
       cloexec: spec.cloexec,
       rights: spec.rights,
@@ -248,6 +248,7 @@ export class SocketReservationTracker {
             ok: true,
             result: this.commitSocketSlot(req.reservationId, {
               endpointId: req.endpointId,
+              datagram: req.datagram,
               cloexec: req.cloexec,
               nonBlock: req.nonBlock,
               rights: req.rights,
@@ -312,12 +313,13 @@ export class SocketReservationTracker {
     }
   }
 
-  private createSocketOfd(endpointId: number, nonBlock: boolean, label?: string): CanonicalOfd {
+  private createSocketOfd(spec: SocketInstallSpec): CanonicalOfd {
+    const { endpointId, datagram } = spec;
     return new CanonicalOfd(
-      { kind: OfdResourceKind.SOCKET_END, endpointId },
+      { kind: OfdResourceKind.SOCKET_END, endpointId, datagram },
       {
-        label: label ?? `socket:${endpointId}`,
-        nonBlock,
+        label: spec.label ?? `socket:${endpointId}`,
+        nonBlock: spec.nonBlock,
         pinRegistry: this.pinRegistry,
         onLastFdClosed: this.onLastFdClosed,
         onLastRef: this.onLastRef,

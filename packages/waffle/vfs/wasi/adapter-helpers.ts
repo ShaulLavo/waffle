@@ -372,6 +372,7 @@ function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
     endpointId: snapshot.endpointId,
     cloexec: snapshot.cloexec,
     nonBlock: snapshot.nonBlock,
+    datagram: snapshot.datagram,
     access: snapshot.access,
   };
 }
@@ -381,6 +382,7 @@ function toGrantView(description: SlotDescription): SlotGrantView {
     generation: description.generation,
     slotIncarnation: description.slotIncarnation,
     cloexec: description.cloexec,
+    datagram: description.datagram,
     access: description.access,
     rightsBase: description.grant.base,
     rightsInheriting: description.grant.inheriting,
