@@ -6,7 +6,6 @@ import {
   captureProcessObserver,
   validateObservationOutcome,
   validateObservationDirectory,
-  type ProcessObservationTransfer,
   checkProcessObservation,
   acquireObservedProcess,
   isProcessExecutionTerminated,
@@ -18,7 +17,6 @@ import {
   allocateSharedControl,
   createSharedControlAllocator,
   installSharedControlAllocator,
-  type SharedControlGrant,
 } from "../memory/control.js";
 import {
   adoptStdio,
@@ -42,8 +40,6 @@ import {
   OutputStream,
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js";
-import type { Preview1NetworkConnection } from "./preview1-network-types.js";
-import type { SocketLaneConnection } from "./net/socket-lane-layout.js";
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js";
 import {
   WorkerForkController,
@@ -57,14 +53,8 @@ import {
 import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { NotificationWaitScope } from "./notification-wait.js";
 import type { NotificationConnection } from "./notification-relay.js";
-import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
-import {
-  createProcessIdentity,
-  type RuntimeHostIdentity,
-  type RuntimeProcessIdentity,
-} from "./process-context.js";
-import { hostProgramContext, type HostProgramContext } from "./worker/host-program.js";
-import { ExecutionUnwind } from "../core/unwind.js";
+import { createProcessIdentity } from "./process-context.js";
+import { hostProgramContext } from "./worker/host-program.js";
 import { ProcessReplaced } from "../proc/exec.js";
 import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js";
 import { isArbiterExiting } from "../proc/directory/arbiter.js";
@@ -82,7 +72,6 @@ import { fatalInterrupt } from "../interrupt/check.js";
 import { type ControlCells, controlLoad, controlWait } from "../proc/control.js";
 import {
   reviveOutcome,
-  type OutcomeTransfer,
   type OutcomeWord,
   claimOutcome,
   outcomeWord,
@@ -105,7 +94,6 @@ import {
   VfsRuntimeClient as FilesystemClient,
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
-  type VfsConnection as FilesystemConnection,
 } from "../vfs/runtime-bridge.js";
 import { Wasi, WasiExit, type Stream } from "../core/index.js";
 import type { TerminalOutputWriter } from "./terminal-output.js";
@@ -118,19 +106,11 @@ import {
   type PosixTeardownMode,
   PosixTeardownKind,
 } from "./worker/stdio.js";
-import { drainDiagnostic } from "./diagnostic.js";
 import type { ProcessABI } from "../proc/abi.js";
 
-import { ExecutableFormatError, startFailure, type StartFailure } from "../proc/start-failure.js";
-import { describeStartError } from "../proc/start-diagnostic.ts";
+import { ExecutableFormatError } from "../proc/start-failure.js";
 
-import type {
-  WorkerProcessClient,
-  WorkerProcessMessage,
-  WorkerProcessTransport,
-  workerProcessState,
-} from "../proc/worker-client.js";
-import type { PipeEndpointHandle } from "../proc/pipes.js";
+import type { WorkerProcessClient } from "../proc/worker-client.js";
 
 function pollWasmFatal(
   observer: ProcessObserver | undefined,
@@ -184,161 +164,44 @@ import {
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 
-import type { LifetimeArm } from "../core/lifetime.js";
-import {
-  awaitWorkerLifetime,
-  startWorkerLifetime,
-  type WorkerLifetimeReply,
-} from "../core/worker-exit-lock.js";
-import type { MemoryGroupMemberRequest } from "../group/protocol.js";
+import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { WorkerMessageType } from "./worker/message-types.js";
-
-export interface RuntimeWorkerRequest {
-  readonly controlGrant: SharedControlGrant;
-  /** Broker-owned latest actual memory sample, never a limit or a real-time guarantee. */
-  memoryObservation?: SharedArrayBuffer;
-  notifications?: NotificationConnection;
-  network?: Preview1NetworkConnection;
-  /** Kernel POSIX socket lane (68 KiB SAB + MessagePort); present only when sockets are used. */
-  socketLane?: SocketLaneConnection;
-  /** Per-thread 4-byte park word woken by signals, sockets, VFS, TTY, and owner loss. */
-  parkLane?: SharedArrayBuffer;
-  graphics?: GraphicsConnection;
-  /** Supplied by the owning page or broker, never read from guest env. */
-  hostIdentity?: RuntimeHostIdentity | null;
-  module: WebAssembly.Module;
-  args: string[];
-  env: Record<string, string>;
-  filesystem: FilesystemConnection;
-  runtimeProcess?: WorkerProcessTransport;
-  /** This image's process-owner port, lane and fault word; spawns go through it. */
-  processOwner?: ProcessOwnerChannel;
-  /** Broker-owned diagnostic lifetime. Close synchronously at entry, not on startup failure. */
-  startupStderr?: PipeEndpointHandle;
-  /** Authoritative terminal word available before loading process adapters. */
-  outcome?: OutcomeTransfer;
-  observation?: ProcessObservationTransfer;
-  /** Broker-owned bounded buffer for host terminal output. Without it, output is posted. */
-  terminalOutput?: SharedArrayBuffer;
-  /** Broker-owned memory group membership. Its PIE image links into the shared group memory. */
-  memoryGroup?: MemoryGroupMemberRequest;
-  /** Broker-owned exit-proof arm; held until this Worker thread exits. */
-  lifetime?: LifetimeArm;
-  /** Admitted code with fatal-only instrumentation, not an admission bypass. */
-  interruptible?: boolean;
-  trace?: boolean;
-}
-
-type SleepMode = "atomics" | "busy-wait";
-export type RuntimeWorkerMessage =
-  | WorkerProcessMessage
-  | WorkerLifetimeReply
-  | { type: typeof WorkerMessageType.REPLACED; cleanupErrors?: string[] }
-  | { type: typeof WorkerMessageType.SHARED_CONTROL_ALLOCATION; buffer: SharedArrayBuffer }
-  | { type: typeof WorkerMessageType.PHASE; name: string; duration: number }
-  | { type: OutputStream; data: Uint8Array }
-  /** The page drained terminalOutput and waits for this before reading it again. */
-  | { type: typeof WorkerMessageType.TERMINAL_OUTPUT }
-  | {
-      type: typeof WorkerMessageType.EXIT;
-      code: number;
-      signal?: number;
-      sleep?: SleepMode;
-      cleanupErrors?: string[];
-    }
-  | {
-      type: typeof WorkerMessageType.ERROR;
-      code: number;
-      errno?: StartFailure;
-      message: string;
-      diagnostic: string;
-      sleep?: SleepMode;
-      cleanupErrors?: string[];
-    }
-  /** Owned-resource release failed: diagnostic only, never a quiescence acknowledgement. */
-  | {
-      type: typeof WorkerMessageType.CLEANUP_ERROR;
-      code: number;
-      signal?: number;
-      message: string;
-      cleanupErrors: string[];
-      sleep?: SleepMode;
-    }
-  | { type: typeof WorkerMessageType.OBSERVATION_ERROR; message: string; cleanupErrors: string[] }
-  | { type: typeof WorkerMessageType.DEFAULT_SIGNAL; signal: number };
-
-export interface RuntimeWorkerHost {
-  readonly crossOriginIsolated: boolean;
-  postMessage(message: RuntimeWorkerMessage, transfer?: Transferable[]): void;
-  addEventListener?(
-    type: "error" | "unhandledrejection",
-    listener: (event: WorkerTerminalEvent) => void,
-  ): void;
-  removeEventListener?(
-    type: "error" | "unhandledrejection",
-    listener: (event: WorkerTerminalEvent) => void,
-  ): void;
-}
-interface WorkerTerminalEvent {
-  error?: unknown;
-  reason?: unknown;
-  preventDefault(): void;
-}
-export type WorkerResult =
-  | { code: number; signal?: number }
-  | { error: unknown }
-  | { replaced: true };
-function workerFinishResult(result: WorkerResult, started: boolean, generation = 1) {
-  const errorCode = started && generation === 1 ? 1 : 126;
-  const ownCode = "code" in result ? result.code : errorCode;
-  const replacementFailure = generation > 1 && "error" in result;
-  const ownSignal = "signal" in result ? result.signal : undefined;
-  const startupFailure = "error" in result && !started;
-  const exit: Pick<ProcessExit, "kind" | "code"> =
-    ownSignal === undefined
-      ? { kind: ProcessExitKind.EXITED, code: ownCode }
-      : { kind: ProcessExitKind.SIGNALED, code: ownSignal };
-  const ownResult = startupFailure && !replacementFailure ? startFailure(result.error) : exit;
-  const startupDiagnostic = startupFailure ? describeStartError(result.error) : undefined;
-  return { ownCode, ownSignal, startupFailure, ownResult, startupDiagnostic, replacementFailure };
-}
-function workerCompletionMessage(
-  result: WorkerResult,
-  completed: ProcessExit,
-  state: {
-    legacy: boolean;
-    settled: boolean;
-    runtime: boolean;
-    startupFailure: boolean;
-    replacementFailure: boolean;
-    startupDiagnostic?: string;
-    sleep: SleepMode;
-    cleanupErrors: string[];
-  },
-): RuntimeWorkerMessage {
-  const code = waitStatus(completed);
-  const signal = completed.kind === ProcessExitKind.SIGNALED ? completed.code : undefined;
-  const diagnostics = state.cleanupErrors.length ? { cleanupErrors: state.cleanupErrors } : {};
-  if (
-    "error" in result &&
-    (state.replacementFailure ||
-      (!state.legacy && !state.settled && completed.kind !== ProcessExitKind.SIGNALED) ||
-      (state.runtime && state.startupFailure && completed.kind === ProcessExitKind.START_FAILED))
-  ) {
-    return {
-      type: WorkerMessageType.ERROR,
-      code,
-      errno: completed.kind === ProcessExitKind.START_FAILED ? completed.error : undefined,
-      message: describeStartError(result.error, false),
-      diagnostic: state.startupDiagnostic ?? describeStartError(result.error),
-      sleep: state.sleep,
-      ...diagnostics,
-    };
-  }
-  return { type: WorkerMessageType.EXIT, code, signal, sleep: state.sleep, ...diagnostics };
-}
-export type RuntimeWorkerState = ReturnType<typeof workerProcessState>;
+import {
+  describeWorkerError,
+  workerCompletionMessage,
+  workerFinishResult,
+  writeRuntimeDiagnostic,
+} from "./worker/completion.js";
+import {
+  RuntimeWorkerSignal,
+  type HostProgramExecutor,
+  type RuntimeWorkerHost,
+  type RuntimeWorkerMessage,
+  type RuntimeWorkerRequest,
+  type RuntimeWorkerState,
+  type SleepMode,
+  type WorkerBindingsContext,
+  type WorkerExecutionContext,
+  type WorkerExecutor,
+  type WorkerResult,
+  type WorkerSetupContext,
+  type WorkerTerminalEvent,
+} from "./worker/contracts.js";
+export { describeWorkerError } from "./worker/completion.js";
+export {
+  RuntimeWorkerSignal,
+  type HostProgramExecutor,
+  type RuntimeWorkerHost,
+  type RuntimeWorkerMessage,
+  type RuntimeWorkerRequest,
+  type RuntimeWorkerState,
+  type WorkerBindingsContext,
+  type WorkerExecutionContext,
+  type WorkerExecutor,
+  type WorkerResult,
+  type WorkerSetupContext,
+} from "./worker/contracts.js";
 
 /**
  * An image registered with a process owner runs no guest code before the owner grants its start
@@ -368,93 +231,6 @@ function logicalProcessIdentity(state: RuntimeWorkerState | null) {
   return state?.processIdentity ?? null;
 }
 
-export interface WorkerSetupContext<R extends RuntimeWorkerRequest = RuntimeWorkerRequest> {
-  request: R;
-  readonly notifications?: NotificationWaitScope;
-  readonly signal: AbortSignal;
-  fs: FilesystemClient;
-  isolated: boolean;
-  outcome: OutcomeWord | null;
-  interrupt?: ControlCells;
-  runtimeState: RuntimeWorkerState | null;
-  identity: RuntimeProcessIdentity | null;
-  readonly processIdentity: import("../proc/types.js").LogicalProcessIdentity | null;
-  checkActive(): void;
-  defaultSignal(signal: number): void;
-  post(type: OutputStream, data: Uint8Array): boolean;
-  finish(result: WorkerResult): void;
-}
-export interface WorkerBindingsContext<
-  R extends RuntimeWorkerRequest = RuntimeWorkerRequest,
-> extends WorkerSetupContext<R> {
-  wasi: Wasi;
-}
-export interface WorkerExecutionContext<
-  R extends RuntimeWorkerRequest = RuntimeWorkerRequest,
-> extends WorkerBindingsContext<R> {
-  instance: WebAssembly.Instance;
-  process?: ProcessABI;
-}
-
-/** Guest policy stays with the executor, without making its engine bindings, transports or
- * module cache part of the bootstrap. Optional hooks run only in the spawned worker. */
-export interface WorkerExecutor<R extends RuntimeWorkerRequest = RuntimeWorkerRequest> {
-  readonly kind?: "wasm";
-  hostCallFd?: number;
-  env?(request: R): Record<string, string>;
-  outcome?: SharedArrayBuffer | OutcomeWord;
-  requestedSignal?: SharedArrayBuffer;
-  interrupt?: SharedArrayBuffer;
-  /** Nonconsuming handled/fatal readiness. Required for executor-owned signal transports
-   * (interrupt, requestedSignal or signal) when request.runtimeProcess is absent. */
-  interruptPending?(): boolean;
-  stdio?: Partial<Record<0 | 1 | 2, Stream>>;
-  setup?(context: WorkerSetupContext<R>): void;
-  /** Extra import namespaces. The runtime_proc namespace remains owned by Waffle. */
-  namespaces?(context: WorkerSetupContext<R>): WebAssembly.Imports;
-  /** Runs after default stdio/preopen creation, before inherited descriptor binding. */
-  beforeBindings?(context: WorkerBindingsContext<R>): void;
-  /** Mutate or replace the linked import object, after bindings and before instantiation. */
-  imports?(
-    imports: WebAssembly.Imports,
-    context: WorkerBindingsContext<R>,
-  ): WebAssembly.Imports | void;
-  /** Compose one process-local instance group using the complete imports-hook result, including
-   * auxiliary namespaces. Late work must call checkActive before publication. */
-  instantiate?(
-    imports: WebAssembly.Imports,
-    context: WorkerBindingsContext<R> & {
-      bindMemory(memory: WebAssembly.Memory): void;
-      enterGuest?: () => void;
-    },
-  ): WebAssembly.Instance | Promise<WebAssembly.Instance>;
-  initialize?(context: WorkerExecutionContext<R>): void;
-  /** Structured-cloneable child metadata; filesystem and pipeRegistry are reserved. */
-  spawnData?(): Record<string, unknown>;
-  signal?(signal: number, mode: number): number;
-  signalError?(signal: number): never;
-  terminalSignal?(error: unknown): number | undefined;
-  beforeFinish?(): void;
-  diagnostic?(message: string): void;
-  /** Runs after descriptors/filesystem have been released, before the exit acknowledgement. */
-  complete?(code: number, signal?: number): ProcessExit;
-  instantiated?(context: WorkerExecutionContext<R>): void | Promise<void>;
-  run(context: WorkerExecutionContext<R>, exited: number | null): number | Promise<number>;
-}
-
-type GuestOnlyHooks = Exclude<keyof WorkerExecutor, "kind" | "setup" | "run">;
-export type HostProgramExecutor<R extends RuntimeWorkerRequest = RuntimeWorkerRequest> = {
-  readonly kind: "host";
-  setup?(context: WorkerSetupContext<R>): void;
-  run(context: HostProgramContext<R>): number | Promise<number>;
-} & { readonly [K in GuestOnlyHooks]?: never };
-
-export class RuntimeWorkerSignal extends ExecutionUnwind {
-  constructor(readonly signal: number) {
-    super(`Process stopped by signal ${signal}`);
-  }
-}
-
 // Keep the native clock before an executor can install guest-side globals.
 const perfNow = performance.now.bind(performance);
 // The default Worker host is guest-visible. Capture its native hooks at module load;
@@ -462,46 +238,6 @@ const perfNow = performance.now.bind(performance);
 const defaultPostMessage = globalThis.postMessage;
 const defaultAddEventListener = globalThis.addEventListener;
 const defaultRemoveEventListener = globalThis.removeEventListener;
-
-/** `Name: message` plus the first stack frames. */
-export function describeWorkerError(err: unknown): string {
-  try {
-    return workerErrorText(err);
-  } catch {
-    return describeStartError(err);
-  }
-}
-function stripErrorHeader(stack: string, err: Error, head: string): string {
-  if (stack === head || (err.message === "" && stack === err.name)) return "";
-  if (stack.startsWith(`${head}\n`)) return stack.slice(head.length + 1);
-  if (stack.startsWith(`${head}\r\n`)) return stack.slice(head.length + 2);
-  if (err.message === "" && stack.startsWith(`${err.name}\n`))
-    return stack.slice(err.name.length + 1);
-  if (err.message === "" && stack.startsWith(`${err.name}\r\n`))
-    return stack.slice(err.name.length + 2);
-  return stack;
-}
-function workerErrorText(err: unknown): string {
-  if (!(err instanceof Error)) return String(err);
-  const head = `${err.name}: ${err.message}`;
-  const body = stripErrorHeader(err.stack ?? "", err, head);
-  const frames = body
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .slice(0, 15);
-  return frames.length ? `${head}\n${frames.map((frame) => `    ${frame}`).join("\n")}` : head;
-}
-
-function writeRuntimeDiagnostic(
-  error: unknown,
-  _wasi: Wasi | null,
-  _fs: FilesystemClient,
-  write: (data: Uint8Array) => number,
-): void | Promise<void> {
-  const bytes = new TextEncoder().encode(`${describeWorkerError(error)}\n`);
-  return drainDiagnostic(bytes, write);
-}
 
 function createSleepCell(host: RuntimeWorkerHost): Int32Array | null {
   if (!host.crossOriginIsolated || typeof SharedArrayBufferConstructor !== "function") return null;

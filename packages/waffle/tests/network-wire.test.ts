@@ -19,8 +19,8 @@ function peer(namespace: NetNamespace) {
   const host = new NetHost(
     ring,
     (request: NetRequest) => {
-      const { ...captured } = request;
-      if ("reply" in captured) Reflect.deleteProperty(captured, "reply");
+      const captured: { [field: string]: unknown; reply?: unknown } = { ...request };
+      delete captured.reply;
       requests.push(captured);
       helper.handle(request);
       if ("reply" in request) replies.push(Array.from(new Int32Array(request.reply)));
