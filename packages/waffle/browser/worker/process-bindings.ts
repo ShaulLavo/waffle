@@ -18,7 +18,7 @@ import { controlWait, type ControlCells } from "../../proc/control.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js";
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
-import { requestSignal, signalPending, type SignalView } from "../../proc/signals.js";
+import { requestSignal, signalPending, type SignalView, SignalAction } from "../../proc/signals.js";
 import { ProcessError, Signal } from "../../proc/types.js";
 import type {
   WorkerProcessClient,
@@ -51,6 +51,12 @@ import type { RuntimeProcessIdentity } from "../process-context.js";
 import type { WorkerForkController } from "./fork-controller.js";
 import { parkWorkerSleep, type GroupAttachment } from "./job-stop.js";
 import { initialPreopens } from "./stdio.js";
+
+/** The two output streams a guest process writes to the host. */
+export const OutputStream = {
+  STDOUT: "stdout",
+  STDERR: "stderr",
+} as const;
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>;
@@ -162,7 +168,7 @@ export function processBindingOptions(
       output:
         options.hostOutput ??
         deliveredTerminalOutput((target, data) =>
-          options.output(target === 2 ? "stderr" : "stdout", data),
+          options.output(target === 2 ? OutputStream.STDERR : OutputStream.STDOUT, data),
         ),
       checkActive: checkIoActive,
     }),
@@ -283,15 +289,15 @@ export function createRaiseSigpipe(options: RaiseSigpipeOptions): () => void {
     }
     const localChild = view.onTerminalSignal !== undefined;
     const result = requestSignal(view.signals, Signal.SIGPIPE, localChild);
-    if (localChild && result.action === "default") {
+    if (localChild && result.action === SignalAction.DEFAULT) {
       view.onTerminalSignal!(Signal.SIGPIPE);
       return;
     }
-    if (result.action === "default" || result.action === "settled") {
+    if (result.action === SignalAction.DEFAULT || result.action === SignalAction.SETTLED) {
       options.checkFatal();
       return;
     }
-    if (result.action === "handled") {
+    if (result.action === SignalAction.HANDLED) {
       options.signalDispatcher?.dispatchPendingSignals();
     }
   };
@@ -508,13 +514,13 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     reservedFds: options.reservedFds,
     stdio: options.stdio,
     stdout: (data) => {
-      options.output("stdout", data);
+      options.output(OutputStream.STDOUT, data);
     },
     stderr: (data) => {
-      options.output("stderr", data);
+      options.output(OutputStream.STDERR, data);
     },
     diagnostic: (data) => {
-      options.post("stderr", data);
+      options.post(OutputStream.STDERR, data);
     },
     sleep: (ms) => parkWorkerSleep(ms, options.sleepCell, options.perfNow, checkActive),
     checkActive,

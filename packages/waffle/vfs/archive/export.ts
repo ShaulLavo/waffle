@@ -28,6 +28,7 @@ import {
   resolveArchiveLimits,
   type ArchiveMetadata,
 } from "./format.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export interface ArchiveExportSource {
   readonly driver: FilesystemDriver;
@@ -136,7 +137,7 @@ async function* generateArchiveFrames(
   );
 
   const rootRec = await source.driver.getattr(ROOT_CALLER, source.driver.rootInode);
-  if (rootRec.kind !== "directory") {
+  if (rootRec.kind !== NodeKinds.DIRECTORY) {
     throw new ArchiveError("INVALID_ORDER", "Source root inode is not a directory");
   }
   const rootArchiveId = allocateInodeId(state);
@@ -210,7 +211,7 @@ async function* emitDirectoryChild(
   stack: DirFrameState[],
 ): AsyncGenerator<Uint8Array, void, void> {
   const rec = await state.driver.getattr(ROOT_CALLER, entry.ino);
-  if (rec.kind === "directory") {
+  if (rec.kind === NodeKinds.DIRECTORY) {
     const dirId = allocateInodeId(state);
     countEntry(state);
     yield hashFrame(
@@ -233,7 +234,11 @@ async function* emitDirectoryChild(
     return;
   }
 
-  if (rec.kind !== "file" && rec.kind !== "symlink" && rec.kind !== "fifo") {
+  if (
+    rec.kind !== NodeKinds.FILE &&
+    rec.kind !== NodeKinds.SYMLINK &&
+    rec.kind !== NodeKinds.FIFO
+  ) {
     throw new ArchiveError(
       "UNSUPPORTED_ENTRY",
       `Unsupported persistent entry type '${rec.kind}' in workspace export`,
@@ -258,7 +263,7 @@ async function* emitDirectoryChild(
   if (rec.nlink > 1n) state.seenMultiLink.set(rec.ino, archiveId);
   countEntry(state);
 
-  if (rec.kind === "symlink") {
+  if (rec.kind === NodeKinds.SYMLINK) {
     const link = await state.driver.readlink(ROOT_CALLER, rec.ino);
     yield hashFrame(
       state,
@@ -273,7 +278,7 @@ async function* emitDirectoryChild(
     return;
   }
 
-  if (rec.kind === "fifo") {
+  if (rec.kind === NodeKinds.FIFO) {
     yield hashFrame(
       state,
       encodeFifoFrame({

@@ -7,6 +7,8 @@ import {
   reflectApply,
 } from "../proc/intrinsics/core.ts";
 import type { Stream, VirtualFileState } from "./descriptors.js";
+import { NodeKinds } from "./node-kinds.js";
+import { SyntheticName } from "./synthetic-names.js";
 
 const BigIntConstructor = BigInt;
 const Uint8ArrayConstructor = Uint8Array;
@@ -90,8 +92,8 @@ export function readVirtualFileBytes(
 /** Process-local character devices do not create nodes or retain filesystem payloads. */
 export function createNullDevice(fdflags = 0): Stream {
   return {
-    kind: "device",
-    device: "null",
+    kind: NodeKinds.DEVICE,
+    device: SyntheticName.NULL,
     fdflags,
     read: () => 0,
     tryRead: () => 0,
@@ -232,8 +234,8 @@ export function createMachineIdFile(
     return readVirtualFileBytes(data, chunks, start);
   };
   return {
-    kind: "device",
-    device: "machine-id",
+    kind: NodeKinds.DEVICE,
+    device: SyntheticName.MACHINE_ID,
     virtualFile: state,
     fdflags,
     read,

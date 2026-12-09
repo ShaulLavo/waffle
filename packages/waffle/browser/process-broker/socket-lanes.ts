@@ -1,3 +1,4 @@
+import { WasmImportModule } from "../../memory/wasm-format.js";
 import { bytes, type RuntimeReservations } from "../../memory/reservations.js";
 import { isSocketKernelFdToken } from "../../proc/filesystem-codec.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
@@ -56,7 +57,7 @@ function moduleImportsRuntimeNet(module: WebAssembly.Module): boolean {
   try {
     const imports = WebAssembly.Module.imports(module);
     for (let i = 0; i < imports.length; i++) {
-      if (imports[i]!.module === "runtime_net") return true;
+      if (imports[i]!.module === WasmImportModule.RuntimeNet) return true;
     }
     return false;
   } catch {

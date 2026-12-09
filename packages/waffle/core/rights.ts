@@ -1,3 +1,4 @@
+import { OpenAccess } from "./open-access.js";
 export const RIGHTS_ALL = 0x1fff_ffffn;
 export const RIGHT_FD_DATASYNC = 0x1n;
 export const RIGHT_FD_READ = 0x2n;
@@ -55,8 +56,8 @@ export function openRequestedWasiRights(
   rootInheriting: bigint,
 ): AliasRightsPair {
   let max = (RIGHTS_ALL | RIGHTS_SET_MODE) & ~(OPEN_READ_RIGHTS | OPEN_WRITE_RIGHTS);
-  if (access === "read" || access === "readwrite") max |= OPEN_READ_RIGHTS;
-  if (access === "write" || access === "readwrite") max |= OPEN_WRITE_RIGHTS;
+  if (access === OpenAccess.READ || access === OpenAccess.READWRITE) max |= OPEN_READ_RIGHTS;
+  if (access === OpenAccess.WRITE || access === OpenAccess.READWRITE) max |= OPEN_WRITE_RIGHTS;
   return {
     base: max & rootInheriting,
     inheriting: rootInheriting,

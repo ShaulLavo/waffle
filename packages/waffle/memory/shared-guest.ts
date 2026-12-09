@@ -1,6 +1,23 @@
 import type { ProcessExit } from "../proc/types.js";
 import type { WasmPages } from "./platform.js";
 
+/** Where a charge stands: `AwaitingCollection` and `Debt` are the two states of a stopped holder. */
+export const ChargeState = {
+  Live: "live",
+  Draining: "draining",
+  Idle: "idle",
+  AwaitingCollection: "awaiting-collection",
+  Debt: "debt",
+} as const;
+export type ChargeState = (typeof ChargeState)[keyof typeof ChargeState];
+/** A backing's phase is its holder's charge state; a backing is never idle. */
+export type BackingPhase = Exclude<ChargeState, typeof ChargeState.Idle>;
+/** `retire()` result: still `pending`, or the charge state the stopped backing settled in. */
+export type BackingRetirement =
+  | "pending"
+  | typeof ChargeState.AwaitingCollection
+  | typeof ChargeState.Debt;
+
 export interface SharedGuestMemoryPlan {
   readonly initialPages: WasmPages;
   readonly actualMaximumPages: WasmPages;
@@ -18,7 +35,7 @@ export type SharedGuestAliasRole =
 export interface SharedGuestSnapshot extends SharedGuestMemoryPlan {
   readonly id: symbol;
   readonly owner: BackingOwner;
-  readonly phase: "live" | "draining" | "awaiting-collection" | "debt";
+  readonly phase: BackingPhase;
   readonly aliases: Readonly<{ reserved: number; transferred: number; retained: number }>;
   readonly continuations: Readonly<{ active: number; retained: number }>;
   readonly fence: "pending" | "passed" | "failed";
@@ -63,7 +80,7 @@ export interface SharedGuestBacking {
   seal(winner: ProcessExit): void;
   fence(input: SharedGuestFence): Promise<SharedGuestSafetyReceipt>;
   fail(cause: unknown): void;
-  retire(): Readonly<{ kind: "pending" | "awaiting-collection" | "debt" }>;
+  retire(): Readonly<{ kind: BackingRetirement }>;
 }
 
 export interface SharedGuestAlias {

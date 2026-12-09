@@ -17,7 +17,7 @@ import {
   WORKSPACE_CATALOG_NAME,
   WORKSPACE_CATALOG_STORE,
 } from "../vfs/diskfs/workspace-catalog.js";
-import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
+import { IdbTxMode, workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { RootedFilesystem } from "../vfs/public/types.js";
 import { VfsError } from "../vfs/runtime-bridge.js";
@@ -137,7 +137,7 @@ async function readRecord(store: IDBObjectStore, key: IDBValidKey) {
 async function readDiskRecords(workspace: string, keys: readonly IDBValidKey[]) {
   const db = await openDiskDatabase(workspace);
   try {
-    const store = db.transaction("disk", "readonly").objectStore("disk");
+    const store = db.transaction("disk", IdbTxMode.READONLY).objectStore("disk");
     return await Promise.all(keys.map((key) => readRecord(store, key)));
   } finally {
     db.close();
@@ -312,13 +312,15 @@ async function withDiskStore<T>(
 /** Replace the IndexedDB adapter's ownership-epoch control record of a formatted volume. */
 async function seedControlRecord(workspace: string, record: unknown): Promise<void> {
   await (await IndexedDbExtentDisk.open({ workspaceId: workspace })).close();
-  await withDiskStore(workspace, "readwrite", (store) =>
+  await withDiskStore(workspace, IdbTxMode.READWRITE, (store) =>
     idbRequest(store.put(record, ["ctrl", "epoch"])),
   );
 }
 
 function readControlRecord(workspace: string): Promise<unknown> {
-  return withDiskStore(workspace, "readonly", (store) => idbRequest(store.get(["ctrl", "epoch"])));
+  return withDiskStore(workspace, IdbTxMode.READONLY, (store) =>
+    idbRequest(store.get(["ctrl", "epoch"])),
+  );
 }
 
 /** Run `body` on a catalog connection, closing it after; the catalog store is made if missing. */
@@ -359,16 +361,16 @@ async function withRemovalTombstone(workspace: string, body: () => Promise<void>
     metadataVersion: 1,
   };
   const row = { info, state: "active", slots: ["deleting", "deleting"] };
-  await withCatalogStore("readwrite", (store) => idbRequest(store.put(row, workspace)));
+  await withCatalogStore(IdbTxMode.READWRITE, (store) => idbRequest(store.put(row, workspace)));
   try {
     await body();
   } finally {
-    await withCatalogStore("readwrite", (store) => idbRequest(store.delete(workspace)));
+    await withCatalogStore(IdbTxMode.READWRITE, (store) => idbRequest(store.delete(workspace)));
   }
 }
 
 function catalogSlots(workspace: string): Promise<unknown> {
-  return withCatalogStore("readonly", async (store) => {
+  return withCatalogStore(IdbTxMode.READONLY, async (store) => {
     const row = (await idbRequest(store.get(workspace))) as { slots?: unknown } | undefined;
     return row?.slots;
   });
@@ -431,7 +433,7 @@ async function physicalBytes(backend: Backend, workspace: string): Promise<numbe
     const open = indexedDB.open(workspaceDatabaseName(workspace));
     const db = await idbRequest(open);
     try {
-      const store = db.transaction("disk", "readonly").objectStore("disk");
+      const store = db.transaction("disk", IdbTxMode.READONLY).objectStore("disk");
       const blocks = await idbRequest(store.count(IDBKeyRange.bound(["block"], ["block", []])));
       return blocks * BLOCK_BYTES;
     } finally {
@@ -819,7 +821,7 @@ async function seedLoneStraySuperblock(workspace: string): Promise<void> {
   await seedStraySuperblock(workspace);
   const db = await openDiskDatabase(workspace);
   const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
-    const req = db.transaction("disk", "readonly").objectStore("disk").getAllKeys();
+    const req = db.transaction("disk", IdbTxMode.READONLY).objectStore("disk").getAllKeys();
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   }).finally(() => db.close());
@@ -1013,7 +1015,7 @@ const workspaceCases: readonly WorkspaceCase[] = [
       const disk = fixture(0);
       await seedSuperblock(disk, majorVersion(FUTURE_FORMAT));
       // Lengthen the newer slot's record by one byte: its first 4 KiB still checksum.
-      await withDiskStore(disk.workspace, "readwrite", async (store) => {
+      await withDiskStore(disk.workspace, IdbTxMode.READWRITE, async (store) => {
         for (const slot of [0, 1]) {
           const stored = (await idbRequest(store.get(["meta", slot]))) as Uint8Array;
           const view = new DataView(stored.buffer, stored.byteOffset, stored.byteLength);
@@ -1079,7 +1081,7 @@ const workspaceCases: readonly WorkspaceCase[] = [
         disk,
         expectCorrupt("IndexedDB adapter control record is malformed"),
       );
-      const present = await withDiskStore(disk.workspace, "readonly", (store) =>
+      const present = await withDiskStore(disk.workspace, IdbTxMode.READONLY, (store) =>
         idbRequest(store.count(["ctrl", "epoch"])),
       );
       const stored = await readControlRecord(disk.workspace);

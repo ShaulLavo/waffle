@@ -36,6 +36,11 @@ const STDERR = 0x80000000;
 const DEFAULT_CAPACITY = 65536;
 // Signals publish on the process interrupt word, not this buffer's sequence.
 const SIGNAL_RESCAN_MS = 10;
+/** Values of the `armed`, `want` and `closed` header words. */
+const Flag = { Clear: 0, Set: 1 } as const;
+/** Header value of a writer with no credit left. */
+const NO_CREDIT = 0;
+const WAKE_STEP = 1;
 const H = { write: 0, read: 1, wake: 2, armed: 3, closed: 4, credit: 5, want: 6 } as const;
 /** Buffer bytes, headers included, one root's writers may hold accepted and undelivered. */
 const TERMINAL_OUTPUT_BUDGET = 65536;
@@ -132,7 +137,7 @@ function remaining(chunks: readonly Uint8Array[], skip: number): Uint8Array[] {
 }
 
 function notify(state: Int32Array): void {
-  atomicsAdd(state, H.wake, 1);
+  atomicsAdd(state, H.wake, WAKE_STEP);
   atomicsNotify(state, H.wake);
 }
 
@@ -148,7 +153,7 @@ export function createTerminalOutput(capacity = DEFAULT_CAPACITY): TerminalOutpu
   )
     throw new RangeError("terminal output capacity must be a power of two above 4 bytes");
   const buffer = allocateSharedControl(HEADER_BYTES + capacity);
-  atomicsStore(words(buffer), H.armed, 1);
+  atomicsStore(words(buffer), H.armed, Flag.Set);
   return new TerminalOutputReader(buffer);
 }
 
@@ -185,13 +190,13 @@ export class TerminalOutputReader {
   wants(): boolean {
     return (
       !this.retired &&
-      atomicsLoad(this.state, H.want) !== 0 &&
+      atomicsLoad(this.state, H.want) !== Flag.Clear &&
       atomicsLoad(this.state, H.credit) <= RECORD_BYTES
     );
   }
   /** Gives the writer more credit and wakes it. */
   grant(units: number): void {
-    atomicsStore(this.state, H.want, 0);
+    atomicsStore(this.state, H.want, Flag.Clear);
     atomicsAdd(this.state, H.credit, units);
     this.granted += units;
     notify(this.state);
@@ -199,7 +204,7 @@ export class TerminalOutputReader {
   /** Takes back credit the writer has not used. It asks again when it needs more. */
   reclaim(): void {
     if (this.retired) return;
-    this.granted -= atomicsExchange(this.state, H.credit, 0);
+    this.granted -= atomicsExchange(this.state, H.credit, NO_CREDIT);
   }
   /**
    * Offers buffered records in order. A short delivery keeps the rest buffered and returns
@@ -219,10 +224,10 @@ export class TerminalOutputReader {
   /** Arms the doorbell. False when the writer has bytes or a credit request the page must see. */
   park(): boolean {
     if (this.retired) return true;
-    atomicsStore(this.state, H.armed, 1);
+    atomicsStore(this.state, H.armed, Flag.Set);
     if (!this.pending() && !this.wants()) return true;
     // If the writer already took the arm, its doorbell follows.
-    return atomicsExchange(this.state, H.armed, 0) === 0;
+    return atomicsExchange(this.state, H.armed, Flag.Clear) === Flag.Clear;
   }
   private deliverRecord(deliver: TerminalOutputDelivery): boolean {
     const read = atomicsLoad(this.state, H.read);
@@ -251,7 +256,7 @@ export class TerminalOutputReader {
   }
   /** Refuses later writes and wakes a blocked writer. Buffered bytes remain deliverable. */
   close(): void {
-    atomicsStore(this.state, H.closed, 1);
+    atomicsStore(this.state, H.closed, Flag.Set);
     notify(this.state);
   }
   /**
@@ -260,13 +265,13 @@ export class TerminalOutputReader {
    */
   retire(): void {
     if (this.retired) return;
-    atomicsExchange(this.state, H.credit, 0);
+    atomicsExchange(this.state, H.credit, NO_CREDIT);
     const pending = this.pending();
     const bytes = copyOut(this.ring, atomicsLoad(this.state, H.read), pending);
     this.shared = undefined;
     this.state = new Int32ArrayConstructor(HEADER_WORDS);
     atomicsStore(this.state, H.write, pending);
-    atomicsStore(this.state, H.closed, 1);
+    atomicsStore(this.state, H.closed, Flag.Set);
     this.ring = bytes;
     this.granted = pending;
   }
@@ -360,10 +365,10 @@ export function attachTerminalOutput(
     capacity = typedArrayLength(ring),
     notification = new Int32ArrayConstructor(buffer, H.wake * 4, 1);
   const free = () => capacity - ((atomicsLoad(state, H.write) - atomicsLoad(state, H.read)) >>> 0);
-  const closed = () => atomicsLoad(state, H.closed) !== 0;
+  const closed = () => atomicsLoad(state, H.closed) !== Flag.Clear;
   const requestCredit = () => {
-    atomicsStore(state, H.want, 1);
-    if (atomicsExchange(state, H.armed, 0) === 1) options.doorbell();
+    atomicsStore(state, H.want, Flag.Set);
+    if (atomicsExchange(state, H.armed, Flag.Clear) === Flag.Set) options.doorbell();
   };
   /** Takes credit for one record and returns its payload size, or 0 after asking for more. */
   const reserve = (total: number): number => {
@@ -400,7 +405,7 @@ export function attachTerminalOutput(
       left -= typedArrayLength(part);
     }
     atomicsStore(state, H.write, (start + RECORD_BYTES + count) | 0);
-    if (atomicsExchange(state, H.armed, 0) === 1) options.doorbell();
+    if (atomicsExchange(state, H.armed, Flag.Clear) === Flag.Set) options.doorbell();
     return count;
   };
   const write = (target: 1 | 2, chunks: readonly Uint8Array[]): number => {

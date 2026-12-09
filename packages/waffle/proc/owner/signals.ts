@@ -27,6 +27,7 @@ import {
   wakeParkWord,
   type SignalRequestResult,
   type SignalTransport,
+  SignalAction,
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
@@ -208,7 +209,7 @@ function deliverOne(
   const { transport, primary } = transportWithPark(root, target);
   try {
     const result = requestSignal(transport, signal, localSignal);
-    if (result.action === "default" || result.action === "handled") {
+    if (result.action === SignalAction.DEFAULT || result.action === SignalAction.HANDLED) {
       wakeRootParks(root, target.pid, primary);
     }
     return result;
@@ -316,7 +317,7 @@ function deliverOwnerTargets(
       hasLiveDirectoryLeader(root.directory, target.processIdentity.pid, target.pid);
     if (localSignal) localTargets.add(target.pid);
     const result = deliverOne(root, target, signal, collective, localSignal, senderLogicalPid);
-    if (result && result.action !== "settled") delivered = true;
+    if (result && result.action !== SignalAction.SETTLED) delivered = true;
   }
   const postSwept = sweepRoot(root);
   const fatalSet = new Set<number>(preSwept);
@@ -348,9 +349,9 @@ function deliverLogicalTarget(
   );
   for (const candidate of candidates) {
     const result = deliverOne(root, candidate, signal, true, false, senderLogicalPid);
-    if (!result || result.action === "settled") continue;
+    if (!result || result.action === SignalAction.SETTLED) continue;
     pids.push(candidate.pid);
-    if (result.action === "default" && result.outcome?.kind === "signaled") {
+    if (result.action === SignalAction.DEFAULT && result.outcome?.kind === "signaled") {
       fatalSet.add(candidate.pid);
       root.timers?.cancelProcessTimers(target.primary.processIdentity.pid);
       terminateLogicalSiblings(

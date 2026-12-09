@@ -1,3 +1,12 @@
+import {
+  WASM_BLOCK_VOID,
+  WasmAtomic,
+  WasmCatch,
+  WasmOp,
+  WasmSection,
+  WasmSimd,
+  WasmValType,
+} from "../memory/wasm-format.js";
 import { invalid } from "./metadata.js";
 
 /**
@@ -31,7 +40,18 @@ class Cursor {
   }
 }
 
-const SINGLE_BYTE_BLOCK_TYPES = new Set([0x40, 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x70, 0x6f]);
+const F32_BYTES = 4;
+const F64_BYTES = 8;
+const SINGLE_BYTE_BLOCK_TYPES = new Set<number>([
+  WASM_BLOCK_VOID,
+  WasmValType.I32,
+  WasmValType.I64,
+  WasmValType.F32,
+  WasmValType.F64,
+  WasmValType.V128,
+  WasmValType.FuncRef,
+  WasmValType.ExternRef,
+]);
 // 0xd1 ref.is_null, 0xd3 ref.eq, 0xd4 ref.as_non_null carry no immediate.
 const NO_IMMEDIATE = new Set([
   0x00, 0x01, 0x05, 0x0a, 0x0b, 0x0f, 0x19, 0x1a, 0x1b, 0xd1, 0xd3, 0xd4,
@@ -53,7 +73,7 @@ function memarg(cursor: Cursor): void {
 }
 function valueType(cursor: Cursor): void {
   const type = cursor.byte();
-  if (type === 0x63 || type === 0x64) cursor.leb();
+  if (type === WasmValType.RefNull || type === WasmValType.Ref) cursor.leb();
 }
 
 // 0xfc sub-opcode -> number of LEB immediates (memory.init carries data + memory index).
@@ -67,42 +87,51 @@ function bulk(cursor: Cursor): void {
 }
 function simd(cursor: Cursor): void {
   const sub = cursor.leb();
-  if (sub <= 11 || sub === 92 || sub === 93) memarg(cursor);
-  else if (sub === 12 || sub === 13) cursor.skip(16);
-  else if (sub >= 21 && sub <= 34) cursor.skip(1);
-  else if (sub >= 84 && sub <= 91) {
+  if (sub <= WasmSimd.MemoryLast || sub === WasmSimd.LoadZero32 || sub === WasmSimd.LoadZero64)
+    memarg(cursor);
+  else if (sub === WasmSimd.V128Const || sub === WasmSimd.Shuffle) cursor.skip(16);
+  else if (sub >= WasmSimd.LaneFirst && sub <= WasmSimd.LaneLast) cursor.skip(1);
+  else if (sub >= WasmSimd.LoadLaneFirst && sub <= WasmSimd.LoadLaneLast) {
     memarg(cursor);
     cursor.skip(1);
-  } else if (sub > 0x113) invalid(cursor.member, `unsupported opcode 0xfd:${sub}`);
+  } else if (sub > WasmSimd.Last) invalid(cursor.member, `unsupported opcode 0xfd:${sub}`);
 }
 function atomic(cursor: Cursor): void {
   const sub = cursor.leb();
-  if (sub === 3) cursor.skip(1);
-  else if (sub <= 2 || (sub >= 0x10 && sub <= 0x4e)) memarg(cursor);
+  if (sub === WasmAtomic.Fence) cursor.skip(1);
+  else if (sub <= WasmAtomic.Wait64 || (sub >= WasmAtomic.LoadFirst && sub <= WasmAtomic.RmwLast))
+    memarg(cursor);
   else invalid(cursor.member, `unsupported opcode 0xfe:${sub}`);
 }
 
 /** Returns false at the first memory.grow; throws on an undecodable instruction. */
 function instruction(cursor: Cursor): boolean {
   const opcode = cursor.byte();
-  if (opcode === 0x40) return false;
-  if (NO_IMMEDIATE.has(opcode) || (opcode >= 0x45 && opcode <= 0xc4)) return true;
+  if (opcode === WasmOp.MemoryGrow) return false;
+  if (NO_IMMEDIATE.has(opcode) || (opcode >= WasmOp.NumericFirst && opcode <= WasmOp.NumericLast))
+    return true;
   if (ONE_INDEX.has(opcode)) cursor.leb();
-  else if (opcode >= 0x02 && opcode <= 0x06) blockType(cursor);
-  else if (opcode >= 0x28 && opcode <= 0x3e) memarg(cursor);
-  else if (opcode === 0x3f || opcode === 0x11 || opcode === 0x13) {
+  else if (opcode >= WasmOp.Block && opcode <= WasmOp.LegacyTry) blockType(cursor);
+  else if (opcode >= WasmOp.LoadFirst && opcode <= WasmOp.StoreLast) memarg(cursor);
+  else if (
+    opcode === WasmOp.MemorySize ||
+    opcode === WasmOp.CallIndirect ||
+    opcode === WasmOp.ReturnCallIndirect
+  ) {
     cursor.leb();
-    if (opcode !== 0x3f) cursor.leb();
-  } else if (opcode === 0x0e) {
+    if (opcode !== WasmOp.MemorySize) cursor.leb();
+  } else if (opcode === WasmOp.BrTable) {
     for (let count = cursor.leb(); count >= 0; count--) cursor.leb();
-  } else if (opcode === 0x1c) {
+  } else if (opcode === WasmOp.SelectTyped) {
     for (let count = cursor.leb(); count > 0; count--) valueType(cursor);
-  } else if (opcode === 0x1f) tryTable(cursor);
-  else if (opcode === 0x41 || opcode === 0x42 || opcode === 0xd0) cursor.leb();
-  else if (opcode === 0x43 || opcode === 0x44) cursor.skip(opcode === 0x43 ? 4 : 8);
-  else if (opcode === 0xfc) bulk(cursor);
-  else if (opcode === 0xfd) simd(cursor);
-  else if (opcode === 0xfe) atomic(cursor);
+  } else if (opcode === WasmOp.TryTable) tryTable(cursor);
+  else if (opcode === WasmOp.I32Const || opcode === WasmOp.I64Const || opcode === WasmOp.RefNull)
+    cursor.leb();
+  else if (opcode === WasmOp.F32Const || opcode === WasmOp.F64Const)
+    cursor.skip(opcode === WasmOp.F32Const ? F32_BYTES : F64_BYTES);
+  else if (opcode === WasmOp.PrefixMisc) bulk(cursor);
+  else if (opcode === WasmOp.PrefixSimd) simd(cursor);
+  else if (opcode === WasmOp.PrefixAtomic) atomic(cursor);
   else invalid(cursor.member, `unsupported opcode 0x${opcode.toString(16)} in a group image`);
   return true;
 }
@@ -110,7 +139,7 @@ function tryTable(cursor: Cursor): void {
   blockType(cursor);
   for (let count = cursor.leb(); count > 0; count--) {
     const kind = cursor.byte();
-    if (kind < 2) cursor.leb();
+    if (kind <= WasmCatch.CatchRef) cursor.leb();
     cursor.leb();
   }
 }
@@ -133,7 +162,7 @@ export function growthFree(bytes: Uint8Array, member: string): boolean {
     const id = module.byte(),
       size = module.leb(),
       end = module.at + size;
-    if (id !== 10) {
+    if (id !== WasmSection.Code) {
       module.skip(size);
       continue;
     }

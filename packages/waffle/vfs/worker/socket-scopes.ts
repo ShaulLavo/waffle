@@ -21,6 +21,8 @@ import {
   type PosixBoundSocketPath,
   type PosixSocketKey,
 } from "./protocol.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { OfdResourceKind } from "../kernel/ofd.js";
 
 interface RetainedDirEntry {
   /** Bound to the directory inode, so renames never redirect it. */
@@ -69,7 +71,11 @@ function validatePosixSocketPath(rawPath: string): Uint8Array {
 function contextHoldsDirectory(proc: KernelProcessState, mountId: MountId, ino: InodeId): boolean {
   for (const entry of proc.fds.listEntries()) {
     const res = entry.ofd.resource;
-    if (res.kind === "vfs" && res.file.mountId === mountId && res.file.inode === ino) {
+    if (
+      res.kind === OfdResourceKind.VFS &&
+      res.file.mountId === mountId &&
+      res.file.inode === ino
+    ) {
       return true;
     }
   }
@@ -127,7 +133,7 @@ export async function unlinkSocketEntry(
 ): Promise<boolean> {
   try {
     const current = await parent.stat(leaf, { follow: false });
-    if (current.kind !== "socket" || current.ino !== ino) return false;
+    if (current.kind !== NodeKinds.SOCKET || current.ino !== ino) return false;
     return await parent.unlink(leaf, { ifVersion: current.version });
   } catch (err) {
     if (isReplacedEntryError(err)) return false;

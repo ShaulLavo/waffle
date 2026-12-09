@@ -8,6 +8,7 @@ import {
 import type { PreviewServer } from "./preview.js";
 import { HttpMethod } from "./net/net-constants.js";
 import { isBodylessPreviewResponse, isPreviewFramingHeader } from "./preview-protocol.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 export interface PreviewHostOptions {
   port: number;
@@ -439,7 +440,7 @@ async function dispatchPreviewHost(
   try {
     lifetime.throwIfAborted();
     switch (open.type) {
-      case "socket":
+      case NodeKinds.SOCKET:
         await dispatchSocket(relay, open, exchange, lifetime);
         break;
       case "http":

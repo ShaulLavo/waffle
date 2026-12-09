@@ -13,6 +13,11 @@ export interface RuntimeSupportOptions {
   readonly jspi?: boolean;
 }
 
+/** The probe worker adds one to the shared cell; the JSPI probe module does the same to its result. */
+const PROBE_SEED = 41;
+const PROBE_ANSWER = PROBE_SEED + 1;
+const PROBE_CELL = 0;
+
 const noWorker = { worker: false, sharedArrayBuffer: false };
 
 async function probeWorker(): Promise<Pick<RuntimeSupport, "worker" | "sharedArrayBuffer">> {
@@ -36,7 +41,10 @@ async function probeWorker(): Promise<Pick<RuntimeSupport, "worker" | "sharedArr
   try {
     const cells = postWorkerProbe(worker);
     const alive = await reply.promise;
-    return { worker: alive, sharedArrayBuffer: alive && !!cells && Atomics.load(cells, 0) === 42 };
+    return {
+      worker: alive,
+      sharedArrayBuffer: alive && !!cells && Atomics.load(cells, PROBE_CELL) === PROBE_ANSWER,
+    };
   } catch {
     return noWorker;
   } finally {
@@ -48,7 +56,7 @@ async function probeWorker(): Promise<Pick<RuntimeSupport, "worker" | "sharedArr
 function postWorkerProbe(worker: Worker): Int32Array | undefined {
   try {
     const cells = new Int32Array(new SharedArrayBuffer(4));
-    Atomics.store(cells, 0, 41);
+    Atomics.store(cells, PROBE_CELL, PROBE_SEED);
     worker.postMessage(cells);
     return cells;
   } catch {
@@ -114,8 +122,8 @@ async function probeJspi(): Promise<boolean> {
     if (typeof run !== "function") return false;
     const suspended = wasm.promising(run)();
     const enteredBeforeRelease = entered;
-    gate.resolve(41);
-    return (await suspended) === 42 && enteredBeforeRelease;
+    gate.resolve(PROBE_SEED);
+    return (await suspended) === PROBE_ANSWER && enteredBeforeRelease;
   } catch {
     return false;
   }

@@ -1,4 +1,5 @@
 import { sha256Hex } from "./admitted-store.js";
+import { InterruptProfile } from "../core/interrupt-profile.js";
 import { admittedModuleDiagnostics, type AdmittedModuleDiagnostics } from "./diagnostics.js";
 
 const DEFAULT_MAX_SIDECAR_BYTES = 4 * 1024 * 1024;
@@ -247,7 +248,7 @@ export function bindSymbolSidecar(
   diagnostics: AdmittedModuleDiagnostics,
   sidecar: WasmSymbolSidecar,
 ): SymbolTable | undefined {
-  const expectedAdded = diagnostics.profile === "supervised-thread" ? 3 : 1;
+  const expectedAdded = diagnostics.profile === InterruptProfile.Supervised ? 3 : 1;
   if (diagnostics.addedImports !== expectedAdded) return undefined;
   if (!SAFE_NONCE.test(diagnostics.nonce)) return undefined;
   if (sidecar.source.sha256 !== diagnostics.sourceSha256) return undefined;

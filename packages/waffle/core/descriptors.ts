@@ -21,6 +21,7 @@ import type {
   KernelBinding,
   SlotCacheSnapshot,
 } from "./filesystem.js";
+import { NodeKinds } from "./node-kinds.js";
 
 export interface Readiness {
   readable: boolean;
@@ -88,7 +89,7 @@ export function describeResource(resource: Resource, release?: () => void): Open
   return new OpenDescription(
     resource,
     release ??
-      (resource.kind !== "file" && resource.kind !== "directory"
+      (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY
         ? () => resource.close?.()
         : undefined),
   );
@@ -178,19 +179,20 @@ export function descriptorSlotDescId(entry: Descriptor): number | undefined {
   return typeof descId === "number" ? descId : undefined;
 }
 function resourceHandle(resource: Resource): FileHandle | undefined {
-  if (resource.kind === "file" || resource.kind === "directory") return resource.handle;
+  if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY)
+    return resource.handle;
   return resource.kernelHandle;
 }
 function resourceNodeKind(resource: Resource): "file" | "directory" | "socket" {
-  if (resource.kind === "directory") return "directory";
-  if (resource.kind === "socket") return "socket";
+  if (resource.kind === NodeKinds.DIRECTORY) return "directory";
+  if (resource.kind === NodeKinds.SOCKET) return "socket";
   return "file";
 }
 function resourceWithHandle(resource: Resource, handle: FileHandle): Resource {
-  if (resource.kind === "file") {
-    return { kind: "file", handle, append: resource.append, fdflags: resource.fdflags };
+  if (resource.kind === NodeKinds.FILE) {
+    return { kind: NodeKinds.FILE, handle, append: resource.append, fdflags: resource.fdflags };
   }
-  if (resource.kind === "directory") return { kind: "directory", handle };
+  if (resource.kind === NodeKinds.DIRECTORY) return { kind: NodeKinds.DIRECTORY, handle };
   if (resource.withHandle) return resource.withHandle(handle);
   return resource;
 }
@@ -339,8 +341,8 @@ export class DescriptorTable {
       }
       if (
         !mapHas(parentSnapshot.boundDescriptions, entry.description) &&
-        entry.resource.kind !== "file" &&
-        entry.resource.kind !== "directory" &&
+        entry.resource.kind !== NodeKinds.FILE &&
+        entry.resource.kind !== NodeKinds.DIRECTORY &&
         entry.resource.discardForkChild
       ) {
         entry.resource.discardForkChild();
@@ -576,7 +578,7 @@ export class DescriptorTable {
       return 0;
     }
     if (
-      binding.resource.kind === "socket" &&
+      binding.resource.kind === NodeKinds.SOCKET &&
       !existing.snapshot &&
       control.readSlot(handle) === "closed"
     ) {
@@ -624,12 +626,13 @@ export class DescriptorTable {
   rootPreopen(): Descriptor | undefined {
     const candidates: number[] = [];
     mapForEach(this.entries, (entry, fd) => {
-      if (entry.preopen === "/" && entry.resource.kind === "directory") arrayAppend(candidates, fd);
+      if (entry.preopen === "/" && entry.resource.kind === NodeKinds.DIRECTORY)
+        arrayAppend(candidates, fd);
     });
     let root: Descriptor | undefined;
     for (let index = 0; index < candidates.length; index++) {
       const live = this.#validate(candidates[index]!);
-      if (live && live.preopen === "/" && live.resource.kind === "directory") root = live;
+      if (live && live.preopen === "/" && live.resource.kind === NodeKinds.DIRECTORY) root = live;
     }
     return root;
   }
@@ -680,17 +683,17 @@ export class DescriptorTable {
     const entry = this.#validate(fd);
     if (!entry) return -8; // WASI EBADF
     switch (entry.resource.kind) {
-      case "pipe":
+      case NodeKinds.PIPE:
         return 1;
-      case "terminal":
+      case NodeKinds.TERMINAL:
         return 2;
-      case "device":
+      case NodeKinds.DEVICE:
         return entry.resource.virtualFile ? 3 : 0;
-      case "file":
+      case NodeKinds.FILE:
         return 3;
-      case "directory":
+      case NodeKinds.DIRECTORY:
         return 4;
-      case "socket":
+      case NodeKinds.SOCKET:
         return 5;
       default:
         return 0;
@@ -853,7 +856,9 @@ export class DescriptorTable {
     const expectedSrcIncarnation = descriptorSlotIncarnation(source);
     const bound = this.#bindKernelSlot(binding, true, false, srcHandle, {
       expectedSrcIncarnation,
-      ...(source.resource.kind === "socket" ? { attenuateWasiRights: rights.rightsBase } : {}),
+      ...(source.resource.kind === NodeKinds.SOCKET
+        ? { attenuateWasiRights: rights.rightsBase }
+        : {}),
     });
     if (bound < 0) return bound;
     try {
@@ -1081,7 +1086,7 @@ export class DescriptorTable {
     const srcHandle = this.#ownHandleOf(source) ?? resourceHandle(source.resource);
     const duplicate =
       isForeignTable &&
-      (ownValue(source, "ownsHandle") === true || source.resource.kind === "socket");
+      (ownValue(source, "ownsHandle") === true || source.resource.kind === NodeKinds.SOCKET);
     const bound = this.#bindKernelSlot(binding, duplicate, false, srcHandle);
     if (bound < 0) throw new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
     if (duplicate && binding.ownsHandle) {

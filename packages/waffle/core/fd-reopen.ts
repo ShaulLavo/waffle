@@ -25,6 +25,9 @@ import {
   FDFLAG_RSYNC,
   FDFLAG_SYNC,
 } from "./fd-flags.js";
+import { NodeKinds } from "./node-kinds.js";
+import { OpenAccess } from "./open-access.js";
+import { SyntheticName } from "./synthetic-names.js";
 
 export function retainIntent(
   base: bigint,
@@ -40,9 +43,9 @@ export function retainIntent(
     if (!append && !sync && !nonblock) return undefined;
     return { append, sync, nonblock };
   }
-  let access: NonNullable<RetainIntent["access"]> = "read";
-  if (read && write) access = "readwrite";
-  else if (write) access = "write";
+  let access: NonNullable<RetainIntent["access"]> = OpenAccess.READ;
+  if (read && write) access = OpenAccess.READWRITE;
+  else if (write) access = OpenAccess.WRITE;
   return { access, append, sync, nonblock };
 }
 
@@ -88,7 +91,7 @@ export function reopenDescriptor(
   if (invalidFlags) return -invalidFlags;
   base = BigInt.asUintN(64, base);
   inheriting = BigInt.asUintN(64, inheriting);
-  if (source.resource.kind === "device" && source.resource.virtualFile) {
+  if (source.resource.kind === NodeKinds.DEVICE && source.resource.virtualFile) {
     if (oflags & 2) return -54;
     if ((oflags & 8) !== 0 || (base & WRITE) !== 0n) return -2;
     const rights = resolveNonFileRights(
@@ -105,10 +108,10 @@ export function reopenDescriptor(
       rights.inheriting,
     );
   }
-  if (source.resource.kind !== "file") {
-    if (oflags & 2 && source.resource.kind !== "directory") return -54;
-    if (oflags & 8 && source.resource.kind === "directory") return -31;
-    const access = source.resource.kind === "directory" ? WRITE : READ | WRITE;
+  if (source.resource.kind !== NodeKinds.FILE) {
+    if (oflags & 2 && source.resource.kind !== NodeKinds.DIRECTORY) return -54;
+    if (oflags & 8 && source.resource.kind === NodeKinds.DIRECTORY) return -31;
+    const access = source.resource.kind === NodeKinds.DIRECTORY ? WRITE : READ | WRITE;
     const rights = resolveNonFileRights(source, base, inheriting, intersectCapabilities, access);
     if (typeof rights === "number") return rights;
     return table.addAlias(source, {
@@ -149,7 +152,7 @@ function reopenInode(
     return openInode(table, fs, sourceHandle, "file", oflags, fdflags, base, inheriting);
   }
   const stat = fs.stat(sourceHandle);
-  if (stat.kind === "socket") return -60;
+  if (stat.kind === NodeKinds.SOCKET) return -60;
   if (deniesAccess(fs, sourceHandle, base)) return -2;
   if (oflags & 2) return -54;
   const handle = fs.reopen(sourceHandle, retainIntent(base, fdflags, (oflags & 8) !== 0));
@@ -186,18 +189,18 @@ export function openInode(
   stat: FileStat = fs.stat(handle),
   opened = false,
 ): number {
-  if (stat.kind === "socket") return -60;
+  if (stat.kind === NodeKinds.SOCKET) return -60;
   // A filesystem create already decided access, including the creator's right to any new mode.
   if (!opened && deniesAccess(fs, handle, base)) return -2;
-  if (oflags & 2 && kind !== "directory") return -54;
+  if (oflags & 2 && kind !== NodeKinds.DIRECTORY) return -54;
   if (oflags & 8) {
-    if (kind === "directory") return -31;
+    if (kind === NodeKinds.DIRECTORY) return -31;
     const error = fs.resize(handle, 0, true);
     if (error) return -error;
   }
   fs.retain(handle, retainIntent(base, fdflags));
   const resource =
-    kind === "directory"
+    kind === NodeKinds.DIRECTORY
       ? ({ kind, handle } as const)
       : { kind, handle, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
@@ -221,7 +224,7 @@ function descriptorPath(path: string): number | undefined {
 }
 
 function devicePath(path: string): "null" | undefined {
-  return path === "/dev/null" ? "null" : undefined;
+  return path === "/dev/null" ? SyntheticName.NULL : undefined;
 }
 
 /** One step of the alias walk. `prefix` is the entry's guest path when the walk knows it, which
@@ -246,8 +249,11 @@ function virtualEntry(table: DescriptorTable, prefix: string): PathEntry | numbe
   return {
     prefix,
     source,
-    kind: resource.kind === "directory" ? "directory" : "file",
-    handle: resource.kind === "directory" || resource.kind === "file" ? resource.handle : undefined,
+    kind: resource.kind === NodeKinds.DIRECTORY ? "directory" : "file",
+    handle:
+      resource.kind === NodeKinds.DIRECTORY || resource.kind === NodeKinds.FILE
+        ? resource.handle
+        : undefined,
   };
 }
 
@@ -269,14 +275,15 @@ function lookupEntry(
   if (path?.node !== undefined)
     return { prefix, handle: path.node, kind: fs.stat(path.node).kind, resolved: path };
   if (hasMachineId && prefix === "/etc/machine-id") return { prefix, kind: "virtual-file" };
-  if (hasMachineId && prefix === "/etc") return { prefix, kind: "directory", syntheticEtc: true };
+  if (hasMachineId && prefix === "/etc")
+    return { prefix, kind: NodeKinds.DIRECTORY, syntheticEtc: true };
   if (prefix !== undefined && virtualDirectories.includes(prefix))
     return { prefix, kind: "directory" };
   return path ? { prefix, kind: "missing", resolved: path } : 44;
 }
 
 function searchEntry(fs: FileSystem, entry: PathEntry): number {
-  if (entry.kind !== "directory") return 54;
+  if (entry.kind !== NodeKinds.DIRECTORY) return 54;
   if (entry.handle === undefined) return 0;
   const result = fs.resolve(entry.handle, ".");
   return typeof result === "number" ? result : 0;
@@ -299,7 +306,13 @@ export function sameInode(fs: FileSystem, a: number, b: number): boolean {
 
 /** The directories whose entry `name` the virtual namespace replaces. */
 function shadowedParents(name: string): readonly string[] {
-  if (name === "null" || name === "stdin" || name === "stdout" || name === "stderr") return ["dev"];
+  if (
+    name === SyntheticName.NULL ||
+    name === SyntheticName.STDIN ||
+    name === SyntheticName.STDOUT ||
+    name === SyntheticName.STDERR
+  )
+    return ["dev"];
   return /^\d+$/.test(name) ? ["dev/fd", "proc/self/fd"] : [];
 }
 
@@ -325,13 +338,13 @@ function virtualMachineIdMatch(
   resolved: ResolvedPath,
   hasMachineId: boolean,
 ): { virtualFile: "machine-id" } | number | undefined {
-  if (!hasMachineId || resolved.node !== undefined || resolved.name !== "machine-id")
+  if (!hasMachineId || resolved.node !== undefined || resolved.name !== SyntheticName.MACHINE_ID)
     return undefined;
   if (resolved.parent === undefined) return undefined;
   const etc = fs.resolve(root, "etc", true, true);
   if (typeof etc === "number" || etc.node === undefined) return undefined;
   if (!sameInode(fs, etc.node, resolved.parent)) return undefined;
-  return resolved.trailingSlash ? 54 : { virtualFile: "machine-id" };
+  return resolved.trailingSlash ? 54 : { virtualFile: SyntheticName.MACHINE_ID };
 }
 
 type FinalLinkPolicy = "follow" | "nofollow" | "exclusive-create";
@@ -410,14 +423,14 @@ class AliasWalk {
     if (!part) return undefined;
     const error = searchEntry(this.fs, this.current);
     if (error) return error;
-    if (this.current.syntheticEtc && part !== "." && part !== "machine-id") return 44;
+    if (this.current.syntheticEtc && part !== "." && part !== SyntheticName.MACHINE_ID) return 44;
     this.dot = part === "." || part === "..";
     if (part === ".") return undefined;
     if (part === "..") return this.up();
     const next = lookupEntry(this.table, this.fs, this.current, part, this.hasMachineId);
     if (typeof next === "number") return next;
     if (next.kind === "missing") return this.missing(next);
-    if (next.kind === "symlink" && next.handle !== undefined) {
+    if (next.kind === NodeKinds.SYMLINK && next.handle !== undefined) {
       const procSelf = this.stepProcSelf(next);
       if (procSelf !== undefined) return procSelf === 0 ? undefined : procSelf;
       return this.expand(next.handle);
@@ -439,13 +452,13 @@ class AliasWalk {
     if (!/^\d+$/.test(target)) return undefined;
     const pidDir = this.fs.resolve(this.current.handle, target, false);
     if (typeof pidDir === "number" || pidDir.node === undefined) return undefined;
-    if (this.fs.stat(pidDir.node).kind !== "directory") return undefined;
+    if (this.fs.stat(pidDir.node).kind !== NodeKinds.DIRECTORY) return undefined;
     this.expansions++;
     this.parents.push(this.current);
     this.current = {
       prefix: "/proc/self",
       handle: pidDir.node,
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       resolved: pidDir,
     };
     return 0;
@@ -503,16 +516,20 @@ class AliasWalk {
     if (typeof parent === "number") return parent;
     if (parent.node === undefined) return 44;
     const atRoot = sameInode(this.fs, parent.node, this.root.handle);
-    const directory: PathEntry = { prefix: undefined, kind: "directory", handle: parent.node };
+    const directory: PathEntry = {
+      prefix: undefined,
+      kind: NodeKinds.DIRECTORY,
+      handle: parent.node,
+    };
     return this.restart(atRoot ? this.root : directory);
   }
   private result(): DescriptorPath | number | undefined {
     const current = this.current;
     const trailing = this.trailing();
-    if (trailing && current.kind !== "directory") return 54;
+    if (trailing && current.kind !== NodeKinds.DIRECTORY) return 54;
     if (current.source !== undefined) return { source: current.source };
-    if (current.kind === "device") return { device: "null" };
-    if (current.kind === "virtual-file") return { virtualFile: "machine-id" };
+    if (current.kind === NodeKinds.DEVICE) return { device: SyntheticName.NULL };
+    if (current.kind === "virtual-file") return { virtualFile: SyntheticName.MACHINE_ID };
     // A virtual directory with no physical one behind it: ordinary resolution answers.
     if (current.handle === undefined) return undefined;
     if (!this.dot && current.resolved)
@@ -525,10 +542,10 @@ class AliasWalk {
 /** The directory every `/` in a rooted lookup means: the root preopen, or the filesystem root
  * when the guest has closed it. */
 function rootHandle(table: DescriptorTable, fs: FileSystem, directory: Descriptor): number {
-  if (directory.preopen === "/" && directory.resource.kind === "directory")
+  if (directory.preopen === "/" && directory.resource.kind === NodeKinds.DIRECTORY)
     return directory.resource.handle;
   const root = table.rootPreopen()?.resource;
-  return root?.kind === "directory" ? root.handle : fs.preopen("/");
+  return root?.kind === NodeKinds.DIRECTORY ? root.handle : fs.preopen("/");
 }
 
 function isRootHandle(fs: FileSystem, handle: number): boolean {
@@ -551,10 +568,10 @@ export function resolveDescriptorPath(
   hasMachineId = fs.machineId !== undefined,
   startHandle?: number,
 ): DescriptorPath | number | undefined {
-  if (directory.resource.kind !== "directory") return undefined;
+  if (directory.resource.kind !== NodeKinds.DIRECTORY) return undefined;
   const handle = startHandle ?? directory.resource.handle;
   if (!rooted && directory.preopen !== "/" && !isRootHandle(fs, handle)) {
-    if (!hasMachineId || !path.includes("machine-id")) return undefined;
+    if (!hasMachineId || !path.includes(SyntheticName.MACHINE_ID)) return undefined;
     const resolved = fs.resolve(handle, path, finalLink === "follow", false);
     if (typeof resolved === "number") return undefined;
     return virtualMachineIdMatch(fs, fs.preopen("/"), resolved, true);
@@ -563,11 +580,11 @@ export function resolveDescriptorPath(
   const root = () => (rootCache ??= rooted ? rootHandle(table, fs, directory) : handle);
   const ordinary = resolveOrdinaryPath(fs, handle, root, path, finalLink, rooted, hasMachineId);
   if (ordinary !== undefined || !path) return ordinary;
-  const rootEntry = { prefix: "", kind: "directory", handle: root() } as const;
+  const rootEntry = { prefix: "", kind: NodeKinds.DIRECTORY, handle: root() } as const;
   if (!sameInode(fs, handle, rootEntry.handle)) {
     // Preview1 paths are relative to their directory; only the root binding spells `/dev/...`.
     if (path.startsWith("/")) return 63;
-    const start: PathEntry = { prefix: undefined, kind: "directory", handle };
+    const start: PathEntry = { prefix: undefined, kind: NodeKinds.DIRECTORY, handle };
     return new AliasWalk(table, fs, rootEntry, start, path, finalLink, rooted, hasMachineId).run();
   }
   return new AliasWalk(

@@ -6,9 +6,11 @@ import { ProcessErrno } from "../core/control/errors.js";
 import { FilesystemError } from "../core/filesystem.js";
 import * as WasiConstants from "../core/wasi/constants.js";
 import * as WasiErrno from "../core/control/errno.js";
+import { ErrnoName } from "../core/control/errno-name.js";
 import { wasiErrnoFromCode, wasiErrnoName } from "../core/control/errno-names.js";
 import { GroupErrno } from "../group/protocol.js";
 import { PipeErrno } from "../proc/pipe/control.js";
+import { failures, startFailureErrno } from "../proc/start-errno.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { fsErrno } from "../vfs/runtime-bridge.js";
 import { mapErrno } from "../vfs/wasi/adapter-helpers.js";
@@ -51,6 +53,25 @@ describe("canonical WASI errno table and POSIX-to-WASI translation", () => {
       wasiErrnoFromError(Object.assign(new Error("spoofed"), { name: "VfsErrnoError", errno: 2 })),
     ).toBe(WasiErrno.EIO);
     expect(wasiErrnoFromError(new Error("generic"))).toBe(WasiErrno.EIO);
+  });
+
+  test("the shared errno names key both the WASI lookup and the startup failure table", () => {
+    const wasi = {
+      EACCES: WasiErrno.EACCES,
+      ELOOP: WasiErrno.ELOOP,
+      ENOENT: WasiErrno.ENOENT,
+      ENOEXEC: WasiErrno.ENOEXEC,
+      ENOTDIR: WasiErrno.ENOTDIR,
+    };
+    const names = Object.keys(ErrnoName) as (keyof typeof ErrnoName)[];
+    expect<string[]>(names.toSorted()).toEqual(Object.keys(wasi).toSorted());
+    for (const name of names) {
+      expect(ErrnoName[name]).toBe(name);
+      expect(wasiErrnoName(wasi[name])).toBe(ErrnoName[name]);
+      expect(wasiErrnoFromCode(ErrnoName[name])).toBe(wasi[name]);
+      expect(Object.hasOwn(failures, ErrnoName[name])).toBe(true);
+      expect(startFailureErrno(ErrnoName[name])).toBe(wasi[name]);
+    }
   });
 
   test("name/code lookups round-trip canonical WASI errnos and reject prototype keys", () => {

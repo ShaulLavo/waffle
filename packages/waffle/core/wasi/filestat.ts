@@ -1,4 +1,5 @@
 import type { FileStat } from "../filesystem.ts";
+import { NodeKinds } from "../node-kinds.js";
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
 export const FILESTAT_BYTES = 64;
@@ -32,9 +33,9 @@ export class DataViewFilestatWriter implements FilestatWriter {
 }
 
 function filetype(node: FileStat): number {
-  if (node.kind === "directory") return 3;
-  if (node.kind === "symlink") return 7;
-  if (node.kind === "socket") return 6;
+  if (node.kind === NodeKinds.DIRECTORY) return 3;
+  if (node.kind === NodeKinds.SYMLINK) return 7;
+  if (node.kind === NodeKinds.SOCKET) return 6;
   if (node.ttyDevice !== undefined) return 2;
   return 4;
 }

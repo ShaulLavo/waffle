@@ -11,6 +11,7 @@ import {
   wasmMemoryBuffer,
 } from "../../proc/intrinsics.ts";
 import type { RuntimeWorkerRequest, WorkerBindingsContext } from "../worker.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 /** A Waffle-authored program that runs in the process worker in place of request.module: the
  * same admission, pid, descriptors, filesystem identity, signals and exit path, with no guest
@@ -70,7 +71,7 @@ export function hostProgramContext<R extends RuntimeWorkerRequest>(
   const open = (path: string): HostOpenFile | number => {
     checkActive();
     const root = wasi.descriptors.rootPreopen();
-    if (root?.resource.kind !== "directory") return -ENOTCAPABLE;
+    if (root?.resource.kind !== NodeKinds.DIRECTORY) return -ENOTCAPABLE;
     const absolute = path.startsWith("/") ? path : `${cwd}/${path}`;
     const relative = absolute.replace(/^\/+/, "") || ".";
     const resolved = fs.resolve(root.resource.handle, relative, true);
@@ -80,7 +81,7 @@ export function hostProgramContext<R extends RuntimeWorkerRequest>(
     fs.retain(handle);
     try {
       const stat = fs.stat(handle);
-      if (stat.kind === "file" || stat.kind === "directory")
+      if (stat.kind === NodeKinds.FILE || stat.kind === NodeKinds.DIRECTORY)
         return { handle, kind: stat.kind, size: stat.size };
     } catch (error) {
       fs.release(handle);

@@ -3,10 +3,30 @@ import {
   wasmSignatureMatches,
   type WasmFunctionSignature,
 } from "../core/preview1-abi.ts";
+import {
+  WASM_BLOCK_VOID,
+  WASM_FUNC_TYPE,
+  WASM_MEMORY_NAME,
+  WasmAtomic,
+  WasmCatch,
+  WasmCustomSection,
+  WasmDataSegment,
+  WasmElemSegment,
+  WasmImportKind,
+  WasmImportModule,
+  WasmMisc,
+  WasmMutability,
+  WasmOp,
+  WasmSection,
+  WasmSignedType,
+  WasmSimd,
+  WasmValType,
+} from "../memory/wasm-format.ts";
 import { decodeWasmLimits } from "../memory/limits.ts";
+import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 23;
+export const INTERRUPT_REWRITER_REVISION = 24;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -22,7 +42,7 @@ export const INTERRUPT_REWRITER_REVISION = 23;
  * Relocation/linking/dynamic-linking metadata is instead refused, not silently
  * turned from an object/shared library into an executable module.
  */
-export type InterruptRewriteProfile = "ordinary" | "supervised-thread";
+export type { InterruptRewriteProfile };
 type InterruptCheckpointPolicy = "countdown" | "entry";
 
 export const INTERRUPT_INTERVAL = 4096;
@@ -41,7 +61,48 @@ const encoder = new TextEncoder();
 // Wasm names are length-delimited: a leading U+FEFF is content, not a BOM.
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const HEADER = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
-const SECTION_ORDER = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11];
+const SECTION_ORDER: readonly number[] = [
+  WasmSection.Type,
+  WasmSection.Import,
+  WasmSection.Function,
+  WasmSection.Table,
+  WasmSection.Memory,
+  WasmSection.Tag,
+  WasmSection.Global,
+  WasmSection.Export,
+  WasmSection.Start,
+  WasmSection.Element,
+  WasmSection.DataCount,
+  WasmSection.Code,
+  WasmSection.Data,
+];
+/** Memory limits flags of a shared memory with a maximum. */
+const SHARED_LIMITS_FLAGS = 3;
+const TAG_ATTRIBUTE_EXCEPTION = 0;
+/** Parameters of the host wait imports; the wrapper stores the result in the next local. */
+const WAIT_PARAMETERS = 4;
+const WAIT32_ALIGNMENT = 2;
+const WAIT64_ALIGNMENT = 3;
+const F32_BYTES = 4;
+const F64_BYTES = 8;
+const V128_BYTES = 16;
+const CONSTANT_EXPRESSION_OPCODES: ReadonlySet<number> = new Set([
+  WasmOp.End,
+  WasmOp.GlobalGet,
+  WasmOp.I32Const,
+  WasmOp.I64Const,
+  WasmOp.F32Const,
+  WasmOp.F64Const,
+  WasmOp.RefNull,
+  WasmOp.RefFunc,
+  WasmOp.PrefixSimd,
+]);
+const BLOCK_TYPES: ReadonlySet<number> = new Set(Object.values(WasmSignedType));
+const REFERENCE_HEAP_TYPES: ReadonlySet<number> = new Set([
+  WasmSignedType.FuncRef,
+  WasmSignedType.ExternRef,
+  WasmSignedType.ExnRef,
+]);
 const FATAL_IMPORT_NAME = "__waffle_fatal";
 
 type FunctionSignature = WasmFunctionSignature;
@@ -157,14 +218,14 @@ class Writer {
 
 function valueType(reader: Reader): number {
   switch (reader.byte()) {
-    case 0x7f:
-    case 0x7e:
-    case 0x7d:
-    case 0x7c: // numeric
-    case 0x7b: // v128
-    case 0x69: // exnref
-    case 0x70:
-    case 0x6f: // untyped funcref/externref
+    case WasmValType.I32:
+    case WasmValType.I64:
+    case WasmValType.F32:
+    case WasmValType.F64: // numeric
+    case WasmValType.V128:
+    case WasmValType.ExnRef:
+    case WasmValType.FuncRef:
+    case WasmValType.ExternRef: // untyped funcref/externref
       return reader.bytes[reader.position - 1]!;
     default:
       fail("unsupported value type (GC or typed reference)");
@@ -180,7 +241,7 @@ interface ImportSummary {
 }
 function readSharedEnvMemory(reader: Reader, namespace: string, name: string): number {
   const flags = limits(reader, true);
-  return namespace === "env" && name === "memory" && flags === 3 ? 1 : 0;
+  return namespace === "env" && name === WASM_MEMORY_NAME && flags === SHARED_LIMITS_FLAGS ? 1 : 0;
 }
 function validateImports(
   reader: Reader,
@@ -196,8 +257,8 @@ function validateImports(
     const namespace = reader.name();
     const name = reader.name();
     const kind = reader.byte();
-    if (namespace === "runtime_proc") {
-      if (kind !== 0) fail(`runtime_proc.${name} must be a function import`);
+    if (namespace === WasmImportModule.RuntimeProc) {
+      if (kind !== WasmImportKind.Function) fail(`runtime_proc.${name} must be a function import`);
       const typeIndex = reader.u32();
       const expected = RUNTIME_PROC_SIGNATURES.get(name);
       if (name === FATAL_IMPORT_NAME || !expected) fail(`unsupported runtime_proc import ${name}`);
@@ -207,24 +268,24 @@ function validateImports(
       continue;
     }
     switch (kind) {
-      case 0:
+      case WasmImportKind.Function:
         reader.u32();
         importedFunctions++;
         break;
-      case 1:
+      case WasmImportKind.Table:
         referenceType(reader);
         limits(reader, false);
         break;
-      case 2:
+      case WasmImportKind.Memory:
         sharedEnvMemories += readSharedEnvMemory(reader, namespace, name);
         memories++;
         break;
-      case 3:
+      case WasmImportKind.Global:
         valueType(reader);
-        if (reader.byte() > 1) fail("unsupported global mutability");
+        if (reader.byte() > WasmMutability.Var) fail("unsupported global mutability");
         globals++;
         break;
-      case 4:
+      case WasmImportKind.Tag:
         tagType(reader, functionTypes);
         tags++;
         break;
@@ -235,7 +296,7 @@ function validateImports(
   return { importedFunctions, memories, sharedEnvMemories, globals, tags };
 }
 function tagType(reader: Reader, functionTypes: readonly FunctionSignature[]): void {
-  if (reader.byte() !== 0) fail("unsupported tag attribute");
+  if (reader.byte() !== TAG_ATTRIBUTE_EXCEPTION) fail("unsupported tag attribute");
   const signature = functionTypes[reader.u32()];
   if (!signature || signature.results.length !== 0) fail("invalid tag function type");
 }
@@ -255,8 +316,8 @@ function catchTable(reader: Reader, tags: number, depth: number): void {
   const count = reader.u32();
   for (let index = 0; index < count; index++) {
     const kind = reader.byte();
-    if (kind > 3) fail("unsupported try_table catch kind");
-    if (kind < 2) tagIndex(reader, tags);
+    if (kind > WasmCatch.CatchAllRef) fail("unsupported try_table catch kind");
+    if (kind <= WasmCatch.CatchRef) tagIndex(reader, tags);
     // Catch labels exclude the try_table body, but include the function label.
     if (reader.u32() > depth) fail("invalid try_table catch target");
   }
@@ -264,12 +325,12 @@ function catchTable(reader: Reader, tags: number, depth: number): void {
 
 function referenceType(reader: Reader): void {
   const type = reader.byte();
-  if (type !== 0x70 && type !== 0x6f && type !== 0x69)
+  if (type !== WasmValType.FuncRef && type !== WasmValType.ExternRef && type !== WasmValType.ExnRef)
     fail("unsupported typed reference or GC heap type");
 }
 function blockType(reader: Reader): void {
   const type = reader.signed(5);
-  if (type >= 0 || [-64, -1, -2, -3, -4, -5, -16, -17, -23].includes(type)) return;
+  if (type >= 0 || BLOCK_TYPES.has(type)) return;
   fail("unsupported block type (GC or typed reference)");
 }
 function limits(reader: Reader, memory: boolean): number {
@@ -333,18 +394,15 @@ function inRanges(value: number, ranges: readonly (readonly [number, number])[])
 }
 function simdInstruction(reader: Reader, constant: boolean): void {
   const opcode = reader.u32();
-  if (constant && opcode !== 0x0c) fail("unsupported constant-expression instruction");
+  if (constant && opcode !== WasmSimd.V128Const)
+    fail("unsupported constant-expression instruction");
   if (SIMD_MEMORY_OPCODES.has(opcode)) {
     memoryArgument(reader);
-    if (opcode >= 0x54 && opcode <= 0x5b) reader.byte();
+    if (opcode >= WasmSimd.LoadLaneFirst && opcode <= WasmSimd.LoadLaneLast) reader.byte();
     return;
   }
-  if (opcode === 0x0c) {
-    reader.take(16);
-    return;
-  }
-  if (opcode === 0x0d) {
-    reader.take(16);
+  if (opcode === WasmSimd.V128Const || opcode === WasmSimd.Shuffle) {
+    reader.take(V128_BYTES);
     return;
   }
   if (SIMD_LANE_OPCODES.has(opcode)) {
@@ -369,6 +427,40 @@ function shifted(
   return index < context.importedFunctions ? index : index + context.addedImports;
 }
 
+function miscInstruction(reader: Reader): void {
+  const sub = reader.u32();
+  switch (sub) {
+    case WasmMisc.MemoryInit:
+      reader.u32();
+      memoryIndex(reader);
+      break; // memory.init
+    case WasmMisc.DataDrop:
+    case WasmMisc.ElemDrop:
+      reader.u32();
+      break; // data.drop, elem.drop
+    case WasmMisc.MemoryCopy:
+      memoryIndex(reader);
+      memoryIndex(reader);
+      break;
+    case WasmMisc.MemoryFill:
+      memoryIndex(reader);
+      break;
+    case WasmMisc.TableInit:
+    case WasmMisc.TableCopy:
+      reader.u32();
+      reader.u32();
+      break; // table.init/copy
+    case WasmMisc.TableGrow:
+    case WasmMisc.TableSize:
+    case WasmMisc.TableFill:
+      reader.u32();
+      break; // table.grow/size/fill
+    default:
+      // trunc_sat occupies 0..TruncSatLast and carries no immediate.
+      if (sub > WasmMisc.TruncSatLast) fail(`unsupported bulk/numeric opcode 0xfc:${sub}`);
+  }
+}
+
 /** Parse one complete expression. Validation has already checked its typing. */
 function instructions(
   reader: Reader,
@@ -382,57 +474,57 @@ function instructions(
   for (;;) {
     const start = reader.position;
     const opcode = reader.byte();
-    if (constant && ![0x0b, 0x23, 0x41, 0x42, 0x43, 0x44, 0xd0, 0xd2, 0xfd].includes(opcode)) {
+    if (constant && !CONSTANT_EXPRESSION_OPCODES.has(opcode)) {
       fail("unsupported constant-expression instruction");
     }
     switch (opcode) {
-      case 0x1f:
+      case WasmOp.TryTable:
         blockType(reader);
         catchTable(reader, context.tags, depth);
         depth++;
         break;
-      case 0x08:
+      case WasmOp.Throw:
         tagIndex(reader, context.tags);
         break;
-      case 0x0a: // throw_ref has no immediate
+      case WasmOp.ThrowRef: // throw_ref has no immediate
         break;
-      case 0x02:
-      case 0x03:
-      case 0x04:
+      case WasmOp.Block:
+      case WasmOp.Loop:
+      case WasmOp.If:
         blockType(reader);
         depth++;
-        if (opcode === 0x03) {
+        if (opcode === WasmOp.Loop) {
           flush(reader.position);
           writer.bytes(context.checkpoint);
           copiedFrom = reader.position;
         }
         break;
-      case 0x0b:
+      case WasmOp.End:
         if (depth === 0) {
           flush(reader.position);
           return;
         }
         depth--;
         break;
-      case 0x0c:
-      case 0x0d: // branches
-      case 0x20:
-      case 0x21:
-      case 0x22: // locals
-      case 0x23:
-      case 0x24: // globals
-      case 0x25:
-      case 0x26: // tables
+      case WasmOp.Br:
+      case WasmOp.BrIf: // branches
+      case WasmOp.LocalGet:
+      case WasmOp.LocalSet:
+      case WasmOp.LocalTee: // locals
+      case WasmOp.GlobalGet:
+      case WasmOp.GlobalSet: // globals
+      case WasmOp.TableGet:
+      case WasmOp.TableSet: // tables
         reader.u32();
         break;
-      case 0x0e: {
+      case WasmOp.BrTable: {
         const count = reader.u32();
         for (let i = 0; i <= count; i++) reader.u32();
         break;
       }
-      case 0x10:
-      case 0x12:
-      case 0xd2: {
+      case WasmOp.Call:
+      case WasmOp.ReturnCall:
+      case WasmOp.RefFunc: {
         // call, return_call, ref.func
         const index = reader.u32();
         flush(start);
@@ -441,101 +533,62 @@ function instructions(
         copiedFrom = reader.position;
         break;
       }
-      case 0x11:
-      case 0x13: // indirect calls: type index, table index
+      case WasmOp.CallIndirect:
+      case WasmOp.ReturnCallIndirect: // indirect calls: type index, table index
         reader.u32();
         reader.u32();
         break;
-      case 0x1c: {
+      case WasmOp.SelectTyped: {
         const count = reader.u32();
         for (let i = 0; i < count; i++) valueType(reader);
         break;
       }
-      case 0x3f:
-      case 0x40:
+      case WasmOp.MemorySize:
+      case WasmOp.MemoryGrow:
         memoryIndex(reader);
         break;
-      case 0x41:
+      case WasmOp.I32Const:
         reader.signed(5);
         break;
-      case 0x42:
+      case WasmOp.I64Const:
         reader.signed(10);
         break; // value unused; no lossy re-encoding
-      case 0x43:
-        reader.take(4);
+      case WasmOp.F32Const:
+        reader.take(F32_BYTES);
         break;
-      case 0x44:
-        reader.take(8);
+      case WasmOp.F64Const:
+        reader.take(F64_BYTES);
         break;
-      case 0xfd:
+      case WasmOp.PrefixSimd:
         simdInstruction(reader, constant);
         break;
-      case 0xd0: {
+      case WasmOp.RefNull: {
         // Unlike a table's reftype byte, ref.null carries signed LEB33.
         // Accept its legal padded encodings, but never concrete/GC heap types.
         const heapType = reader.signed(5);
-        if (heapType !== -16 && heapType !== -17 && heapType !== -23)
+        if (!REFERENCE_HEAP_TYPES.has(heapType))
           fail("unsupported typed reference or GC heap type");
         break;
       }
-      case 0xfc: {
-        const sub = reader.u32();
-        switch (sub) {
-          case 0:
-          case 1:
-          case 2:
-          case 3:
-          case 4:
-          case 5:
-          case 6:
-          case 7:
-            break; // trunc_sat
-          case 8:
-            reader.u32();
-            memoryIndex(reader);
-            break; // memory.init
-          case 9:
-          case 13:
-            reader.u32();
-            break; // data.drop, elem.drop
-          case 10:
-            memoryIndex(reader);
-            memoryIndex(reader);
-            break;
-          case 11:
-            memoryIndex(reader);
-            break;
-          case 12:
-          case 14:
-            reader.u32();
-            reader.u32();
-            break; // table.init/copy
-          case 15:
-          case 16:
-          case 17:
-            reader.u32();
-            break; // table.grow/size/fill
-          default:
-            fail(`unsupported bulk/numeric opcode 0xfc:${sub}`);
-        }
+      case WasmOp.PrefixMisc:
+        miscInstruction(reader);
         break;
-      }
-      case 0xfe:
+      case WasmOp.PrefixAtomic:
         copiedFrom = atomicInstruction(reader, writer, context, start, copiedFrom);
         break;
       // Exact no-immediate core instructions. Numeric 0x45..0xc4 is the
       // contiguous MVP + sign-extension range; no proposal prefixes live here.
-      case 0x00:
-      case 0x01:
-      case 0x05:
-      case 0x0f:
-      case 0x1a:
-      case 0x1b:
-      case 0xd1:
+      case WasmOp.Unreachable:
+      case WasmOp.Nop:
+      case WasmOp.Else:
+      case WasmOp.Return:
+      case WasmOp.Drop:
+      case WasmOp.Select:
+      case WasmOp.RefIsNull:
         break;
       default:
-        if (opcode >= 0x28 && opcode <= 0x3e) memoryArgument(reader);
-        else if (opcode < 0x45 || opcode > 0xc4) {
+        if (opcode >= WasmOp.LoadFirst && opcode <= WasmOp.StoreLast) memoryArgument(reader);
+        else if (opcode < WasmOp.NumericFirst || opcode > WasmOp.NumericLast) {
           fail(
             `unsupported opcode 0x${opcode.toString(16)} (GC/legacy EH/typed calls or unknown proposal)`,
           );
@@ -552,20 +605,24 @@ function atomicInstruction(
   copiedFrom: number,
 ): number {
   const sub = reader.u32();
-  if (sub === 1 || sub === 2) {
+  if (sub === WasmAtomic.Wait32 || sub === WasmAtomic.Wait64) {
     if (!context.waits) fail("atomic.wait is unbounded and unsupported");
-    if (reader.u32() !== (sub === 1 ? 2 : 3)) fail("invalid atomic.wait alignment");
+    if (reader.u32() !== (sub === WasmAtomic.Wait32 ? WAIT32_ALIGNMENT : WAIT64_ALIGNMENT))
+      fail("invalid atomic.wait alignment");
     const offset = reader.u32();
     writer.bytes(reader.bytes.subarray(copiedFrom, start));
-    writer.byte(0x41);
+    writer.byte(WasmOp.I32Const);
     writer.i32(offset | 0);
-    writer.byte(0x10);
-    writer.u32(sub === 1 ? context.waits.wait32 : context.waits.wait64);
+    writer.byte(WasmOp.Call);
+    writer.u32(sub === WasmAtomic.Wait32 ? context.waits.wait32 : context.waits.wait64);
     return reader.position;
   }
-  if (sub === 3) {
+  if (sub === WasmAtomic.Fence) {
     if (reader.byte() !== 0) fail("unknown atomic.fence flags");
-  } else if (sub === 0 || (sub >= 0x10 && sub <= 0x4e)) {
+  } else if (
+    sub === WasmAtomic.Notify ||
+    (sub >= WasmAtomic.LoadFirst && sub <= WasmAtomic.RmwLast)
+  ) {
     memoryArgument(reader);
   } else fail(`unsupported atomic opcode 0xfe:${sub}`);
   return copiedFrom;
@@ -573,67 +630,67 @@ function atomicInstruction(
 
 function checkpoint(global: number, hostFunction: number, interval: number): Uint8Array {
   const writer = new Writer();
-  writer.byte(0x23);
+  writer.byte(WasmOp.GlobalGet);
   writer.u32(global); // global.get counter
-  writer.byte(0x41);
+  writer.byte(WasmOp.I32Const);
   writer.i32(1);
-  writer.byte(0x6b); // i32.sub
-  writer.byte(0x24);
+  writer.byte(WasmOp.I32Sub);
+  writer.byte(WasmOp.GlobalSet);
   writer.u32(global);
-  writer.byte(0x23);
+  writer.byte(WasmOp.GlobalGet);
   writer.u32(global);
-  writer.byte(0x45); // i32.eqz
-  writer.byte(0x04);
-  writer.byte(0x40); // if void
-  writer.byte(0x41);
+  writer.byte(WasmOp.I32Eqz);
+  writer.byte(WasmOp.If);
+  writer.byte(WASM_BLOCK_VOID); // if void
+  writer.byte(WasmOp.I32Const);
   writer.i32(interval);
-  writer.byte(0x24);
+  writer.byte(WasmOp.GlobalSet);
   writer.u32(global); // reset before reentrant host call
   writer.bytes(hostCheck(hostFunction));
-  writer.byte(0x0b);
+  writer.byte(WasmOp.End);
   return writer.finish();
 }
 function hostCheck(hostFunction: number): Uint8Array {
   const writer = new Writer();
-  writer.byte(0x10);
+  writer.byte(WasmOp.Call);
   writer.u32(hostFunction);
-  writer.byte(0x04);
-  writer.byte(0x40); // if returned signal != 0
-  writer.byte(0x00); // unreachable
-  writer.byte(0x0b);
+  writer.byte(WasmOp.If);
+  writer.byte(WASM_BLOCK_VOID); // if returned signal != 0
+  writer.byte(WasmOp.Unreachable);
+  writer.byte(WasmOp.End);
   return writer.finish();
 }
 
 function appendFunctionImport(writer: Writer, name: string, type: number): void {
-  writer.name("runtime_proc");
+  writer.name(WasmImportModule.RuntimeProc);
   writer.name(name);
-  writer.byte(0);
+  writer.byte(WasmImportKind.Function);
   writer.u32(type);
 }
 
 function appendWaitWrapper(code: Writer, hostFunction: number): void {
   const writer = new Writer();
-  writer.bytes(new Uint8Array([1, 1, 0x7f])); // one i32 result local
-  for (let index = 0; index < 4; index++) {
-    writer.byte(0x20);
+  writer.bytes(new Uint8Array([1, 1, WasmValType.I32])); // one i32 result local
+  for (let index = 0; index < WAIT_PARAMETERS; index++) {
+    writer.byte(WasmOp.LocalGet);
     writer.u32(index);
   }
-  writer.byte(0x10);
+  writer.byte(WasmOp.Call);
   writer.u32(hostFunction);
   writer.bytes(
     new Uint8Array([
-      0x22,
-      4,
-      0x41,
+      WasmOp.LocalTee,
+      WAIT_PARAMETERS,
+      WasmOp.I32Const,
       0,
-      0x48, // local.tee result; i32.const 0; i32.lt_s
-      0x04,
-      0x40,
-      0x00,
-      0x0b, // if void; unreachable; end
-      0x20,
-      4,
-      0x0b,
+      WasmOp.I32LtS, // local.tee result; i32.const 0; i32.lt_s
+      WasmOp.If,
+      WASM_BLOCK_VOID,
+      WasmOp.Unreachable,
+      WasmOp.End, // if void; unreachable; end
+      WasmOp.LocalGet,
+      WAIT_PARAMETERS,
+      WasmOp.End,
     ]),
   );
   const body = writer.finish();
@@ -642,9 +699,10 @@ function appendWaitWrapper(code: Writer, hostFunction: number): void {
 }
 
 function rewriteSettings(options: InterruptRewriteOptions) {
-  const profile = options.profile ?? "ordinary";
-  if (profile !== "ordinary" && profile !== "supervised-thread") fail("unknown rewrite profile");
-  const supervised = profile === "supervised-thread";
+  const profile = options.profile ?? InterruptProfile.Ordinary;
+  if (profile !== InterruptProfile.Ordinary && profile !== InterruptProfile.Supervised)
+    fail("unknown rewrite profile");
+  const supervised = profile === InterruptProfile.Supervised;
   const addedImports = supervised ? 3 : 1;
   const interval = options.interval ?? INTERRUPT_INTERVAL;
   const policy = options.policy ?? INTERRUPT_POLICY;
@@ -665,16 +723,16 @@ function appendStartWrapper(code: Writer, fatalImport: number, targetImport: num
   const writer = new Writer();
   writer.byte(0); // 0 locals
   writer.bytes(hostCheck(fatalImport));
-  writer.byte(0x10);
+  writer.byte(WasmOp.Call);
   writer.u32(targetImport);
-  writer.byte(0x0b);
+  writer.byte(WasmOp.End);
   const body = writer.finish();
   code.u32(body.length);
   code.bytes(body);
 }
 
 function readOriginalStart(sections: Sections): number | undefined {
-  const start = sections.get(8);
+  const start = sections.get(WasmSection.Start);
   if (!start) return undefined;
   const reader = new Reader(start);
   const index = reader.u32();
@@ -687,7 +745,7 @@ function rewriteTypeSection(reader: Reader, supervised: boolean, needVoidType: b
   const start = reader.position;
   const functionTypes: FunctionSignature[] = [];
   for (let index = 0; index < count; index++) {
-    if (reader.byte() !== 0x60) fail("unsupported GC recursive/subtype definition");
+    if (reader.byte() !== WASM_FUNC_TYPE) fail("unsupported GC recursive/subtype definition");
     functionTypes.push({ params: valueTypes(reader), results: valueTypes(reader) });
   }
   reader.done();
@@ -695,13 +753,14 @@ function rewriteTypeSection(reader: Reader, supervised: boolean, needVoidType: b
   const writer = new Writer();
   writer.u32(count + extra);
   writer.bytes(reader.bytes.subarray(start));
-  writer.bytes(new Uint8Array([0x60, 0, 1, 0x7f]));
+  writer.bytes(new Uint8Array([WASM_FUNC_TYPE, 0, 1, WasmValType.I32]));
   if (supervised) {
-    writer.bytes(new Uint8Array([0x60, 4, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f]));
-    writer.bytes(new Uint8Array([0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f]));
+    const { I32, I64 } = WasmValType;
+    writer.bytes(new Uint8Array([WASM_FUNC_TYPE, 4, I32, I32, I64, I32, 1, I32]));
+    writer.bytes(new Uint8Array([WASM_FUNC_TYPE, 4, I32, I64, I64, I32, 1, I32]));
   }
   const voidTypeIndex = count + (supervised ? 3 : 1);
-  if (needVoidType) writer.bytes(new Uint8Array([0x60, 0, 0]));
+  if (needVoidType) writer.bytes(new Uint8Array([WASM_FUNC_TYPE, 0, 0]));
   return { bytes: writer.finish(), functionTypes, voidTypeIndex };
 }
 
@@ -730,8 +789,8 @@ type Sections = Map<number, Uint8Array>;
 function checkCustomSection(data: Uint8Array): void {
   const name = new Reader(data).name();
   if (
-    name === "linking" ||
-    name === "dylink" ||
+    name === WasmCustomSection.Linking ||
+    name === WasmCustomSection.Dylink ||
     name.startsWith("dylink.") ||
     name.startsWith("reloc.")
   ) {
@@ -748,7 +807,7 @@ function readSections(bytes: Uint8Array): Sections {
   while (reader.position < bytes.length) {
     const id = reader.byte();
     const data = reader.take(reader.u32());
-    if (id === 0) {
+    if (id === WasmSection.Custom) {
       checkCustomSection(data);
       continue;
     }
@@ -771,7 +830,7 @@ function rewriteFunctionSection(
   typeCount: number,
   startWrapperType?: number,
 ): number {
-  const functionReader = sectionReader(sections, 3);
+  const functionReader = sectionReader(sections, WasmSection.Function);
   const functionCount = functionReader.u32();
   const functionStart = functionReader.position;
   for (let i = 0; i < functionCount; i++) functionReader.u32();
@@ -786,7 +845,7 @@ function rewriteFunctionSection(
       writer.u32(typeCount + 2);
     }
     if (startWrapperType !== undefined) writer.u32(startWrapperType);
-    sections.set(3, writer.finish());
+    sections.set(WasmSection.Function, writer.finish());
   }
   return functionCount;
 }
@@ -824,21 +883,21 @@ function rewriteGlobalSection(
   for (let i = 0; i < definedGlobals; i++) {
     const start = globalReader.position;
     valueType(globalReader);
-    if (globalReader.byte() > 1) fail("unsupported global mutability");
+    if (globalReader.byte() > WasmMutability.Var) fail("unsupported global mutability");
     globalWriter.bytes(globalReader.bytes.subarray(start, globalReader.position));
     instructions(globalReader, globalWriter, context, true);
   }
   globalReader.done();
-  globalWriter.byte(0x7f);
-  globalWriter.byte(1); // private mutable i32
-  globalWriter.byte(0x41);
+  globalWriter.byte(WasmValType.I32);
+  globalWriter.byte(WasmMutability.Var); // private mutable i32
+  globalWriter.byte(WasmOp.I32Const);
   globalWriter.i32(interval);
-  globalWriter.byte(0x0b);
+  globalWriter.byte(WasmOp.End);
   return globalWriter.finish();
 }
 
 function rewriteExportSection(sections: Sections, context: InstructionContext): void {
-  const exportReader = sectionReader(sections, 7);
+  const exportReader = sectionReader(sections, WasmSection.Export);
   const exportWriter = new Writer();
   const exportCount = exportReader.u32();
   exportWriter.u32(exportCount);
@@ -846,14 +905,14 @@ function rewriteExportSection(sections: Sections, context: InstructionContext): 
     const start = exportReader.position;
     exportReader.name();
     const kind = exportReader.byte();
-    if (kind > 4) fail("unsupported export kind");
+    if (kind > WasmImportKind.Tag) fail("unsupported export kind");
     exportWriter.bytes(exportReader.bytes.subarray(start, exportReader.position));
     const index = exportReader.u32();
-    if (kind === 4 && index >= context.tags) fail("invalid exported tag index");
-    exportWriter.u32(kind === 0 ? shifted(index, context) : index);
+    if (kind === WasmImportKind.Tag && index >= context.tags) fail("invalid exported tag index");
+    exportWriter.u32(kind === WasmImportKind.Function ? shifted(index, context) : index);
   }
   exportReader.done();
-  if (sections.has(7)) sections.set(7, exportWriter.finish());
+  if (sections.has(WasmSection.Export)) sections.set(WasmSection.Export, exportWriter.finish());
 }
 
 function rewriteStartSection(
@@ -861,14 +920,14 @@ function rewriteStartSection(
   context: InstructionContext,
   startWrapperIndex?: number,
 ): void {
-  const start = sections.get(8);
+  const start = sections.get(WasmSection.Start);
   if (!start) return;
   const reader = new Reader(start);
   const target = reader.u32();
   reader.done();
   const writer = new Writer();
   writer.u32(startWrapperIndex ?? shifted(target, context));
-  sections.set(8, writer.finish());
+  sections.set(WasmSection.Start, writer.finish());
 }
 
 function rewriteElementSegment(
@@ -877,16 +936,26 @@ function rewriteElementSegment(
   context: InstructionContext,
 ): void {
   const flags = elementReader.u32();
-  if (flags > 7) fail("unsupported element segment flags");
+  if (flags > WasmElemSegment.DeclarativeExprs) fail("unsupported element segment flags");
   elementWriter.u32(flags);
-  if (flags === 2 || flags === 6) elementWriter.u32(elementReader.u32());
-  if (flags === 0 || flags === 2 || flags === 4 || flags === 6)
+  if (flags === WasmElemSegment.ActiveTableFuncs || flags === WasmElemSegment.ActiveTableExprs)
+    elementWriter.u32(elementReader.u32());
+  if (
+    flags === WasmElemSegment.ActiveFuncs ||
+    flags === WasmElemSegment.ActiveTableFuncs ||
+    flags === WasmElemSegment.ActiveExprs ||
+    flags === WasmElemSegment.ActiveTableExprs
+  )
     instructions(elementReader, elementWriter, context, true);
-  if (flags === 1 || flags === 2 || flags === 3) {
+  if (
+    flags === WasmElemSegment.PassiveFuncs ||
+    flags === WasmElemSegment.ActiveTableFuncs ||
+    flags === WasmElemSegment.DeclarativeFuncs
+  ) {
     if (elementReader.byte() !== 0) fail("unsupported element kind");
     elementWriter.byte(0);
   }
-  if (flags === 5 || flags === 6 || flags === 7) {
+  if (flags >= WasmElemSegment.PassiveExprs) {
     const start = elementReader.position;
     referenceType(elementReader);
     elementWriter.bytes(elementReader.bytes.subarray(start, elementReader.position));
@@ -894,13 +963,14 @@ function rewriteElementSegment(
   const count = elementReader.u32();
   elementWriter.u32(count);
   for (let j = 0; j < count; j++) {
-    if (flags < 4) elementWriter.u32(shifted(elementReader.u32(), context));
+    if (flags < WasmElemSegment.ActiveExprs)
+      elementWriter.u32(shifted(elementReader.u32(), context));
     else instructions(elementReader, elementWriter, context, true);
   }
 }
 
 function rewriteElementSection(sections: Sections, context: InstructionContext): void {
-  const elementReader = sectionReader(sections, 9);
+  const elementReader = sectionReader(sections, WasmSection.Element);
   const elementWriter = new Writer();
   const elementCount = elementReader.u32();
   elementWriter.u32(elementCount);
@@ -908,7 +978,7 @@ function rewriteElementSection(sections: Sections, context: InstructionContext):
     rewriteElementSegment(elementReader, elementWriter, context);
   }
   elementReader.done();
-  if (sections.has(9)) sections.set(9, elementWriter.finish());
+  if (sections.has(WasmSection.Element)) sections.set(WasmSection.Element, elementWriter.finish());
 }
 
 function rewriteCodeSection(
@@ -921,8 +991,8 @@ function rewriteCodeSection(
 ): void {
   const { policy, supervised } = settings;
   const { importedFunctions } = context;
-  const codeReader = sectionReader(sections, 10);
-  const codeWriter = new Writer(sections.get(10)?.length);
+  const codeReader = sectionReader(sections, WasmSection.Code);
+  const codeWriter = new Writer(sections.get(WasmSection.Code)?.length);
   const bodies = codeReader.u32();
   if (bodies !== functionCount) fail("function/code count mismatch");
   const addedBodies = (supervised ? 2 : 0) + (importedStartIndex === undefined ? 0 : 1);
@@ -954,30 +1024,31 @@ function rewriteCodeSection(
   if (importedStartIndex !== undefined) {
     appendStartWrapper(codeWriter, importedFunctions, importedStartIndex);
   }
-  if (sections.has(10) || addedBodies > 0) sections.set(10, codeWriter.finish());
+  if (sections.has(WasmSection.Code) || addedBodies > 0)
+    sections.set(WasmSection.Code, codeWriter.finish());
 }
 
 function rewriteDataSection(sections: Sections, context: InstructionContext): void {
-  const dataReader = sectionReader(sections, 11);
+  const dataReader = sectionReader(sections, WasmSection.Data);
   const dataWriter = new Writer();
   const segments = dataReader.u32();
   dataWriter.u32(segments);
   for (let i = 0; i < segments; i++) {
     const flags = dataReader.u32();
-    if (flags > 2) fail("unsupported data segment flags");
+    if (flags > WasmDataSegment.ActiveMemory) fail("unsupported data segment flags");
     dataWriter.u32(flags);
-    if (flags === 2) {
+    if (flags === WasmDataSegment.ActiveMemory) {
       memoryIndex(dataReader);
       dataWriter.u32(0);
     }
-    if (flags !== 1) instructions(dataReader, dataWriter, context, true);
+    if (flags !== WasmDataSegment.Passive) instructions(dataReader, dataWriter, context, true);
     const length = dataReader.u32();
     dataWriter.u32(length);
     dataWriter.bytes(dataReader.take(length));
   }
   dataReader.done();
-  if (sections.has(11)) sections.set(11, dataWriter.finish());
-  const count = sections.get(12);
+  if (sections.has(WasmSection.Data)) sections.set(WasmSection.Data, dataWriter.finish());
+  const count = sections.get(WasmSection.DataCount);
   if (count) {
     const reader = new Reader(count);
     if (reader.u32() !== segments) fail("data count mismatch");
@@ -1011,9 +1082,13 @@ export function rewriteInterruptsOwned(
   const sections = readSections(bytes);
 
   const originalStart = readOriginalStart(sections);
-  const originalTypes = rewriteTypeSection(sectionReader(sections, 1), supervised, false);
+  const originalTypes = rewriteTypeSection(
+    sectionReader(sections, WasmSection.Type),
+    supervised,
+    false,
+  );
   const imports = rewriteImportSection(
-    sectionReader(sections, 2),
+    sectionReader(sections, WasmSection.Import),
     originalTypes.functionTypes,
     supervised,
   );
@@ -1031,9 +1106,9 @@ export function rewriteInterruptsOwned(
     voidTypeIndex,
   } = importedStartIndex === undefined
     ? originalTypes
-    : rewriteTypeSection(sectionReader(sections, 1), supervised, true);
-  sections.set(1, types);
-  sections.set(2, imports.bytes);
+    : rewriteTypeSection(sectionReader(sections, WasmSection.Type), supervised, true);
+  sections.set(WasmSection.Type, types);
+  sections.set(WasmSection.Import, imports.bytes);
 
   const functionCount = rewriteFunctionSection(
     sections,
@@ -1041,11 +1116,11 @@ export function rewriteInterruptsOwned(
     functionTypes.length,
     importedStartIndex === undefined ? undefined : voidTypeIndex,
   );
-  validateTables(sectionReader(sections, 4));
-  validateMemories(sectionReader(sections, 5), imports, supervised);
-  const tags = imports.tags + tagSection(sectionReader(sections, 13), functionTypes);
+  validateTables(sectionReader(sections, WasmSection.Table));
+  validateMemories(sectionReader(sections, WasmSection.Memory), imports, supervised);
+  const tags = imports.tags + tagSection(sectionReader(sections, WasmSection.Tag), functionTypes);
 
-  const globalReader = sectionReader(sections, 6);
+  const globalReader = sectionReader(sections, WasmSection.Global);
   const definedGlobals = globalReader.u32();
   const { importedFunctions } = imports;
   const firstWaitWrapper = importedFunctions + addedImports + functionCount;
@@ -1059,7 +1134,10 @@ export function rewriteInterruptsOwned(
     tags,
     checkpoint: checkpoint(imports.globals + definedGlobals, importedFunctions, interval),
   };
-  sections.set(6, rewriteGlobalSection(globalReader, definedGlobals, context, interval));
+  sections.set(
+    WasmSection.Global,
+    rewriteGlobalSection(globalReader, definedGlobals, context, interval),
+  );
   rewriteExportSection(sections, context);
   rewriteStartSection(sections, context, startWrapperIndex);
   rewriteElementSection(sections, context);

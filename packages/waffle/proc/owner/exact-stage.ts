@@ -57,8 +57,11 @@ import type { OpenOptions } from "../../vfs/types.js";
 import type { PipeMode } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import type { WorkerDescriptorBinding } from "../worker-client.js";
-import type { CommittedResource, UntransferableReason, WirePipe } from "./attachment.js";
+import { UntransferableReason, type CommittedResource, type WirePipe } from "./attachment.js";
 import type { OwnerWireBinding } from "./request-codec.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { OpenAccess } from "../../core/open-access.js";
+import { SyntheticKind } from "../../core/synthetic-names.js";
 
 const KERNEL_MUTATE_RIGHTS = FD_RIGHT_WRITE | FD_RIGHT_STAT;
 const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
@@ -77,7 +80,7 @@ export function kernelRightsToWasiMask(
   rights: bigint,
   resource: StageVfsEntry["resource"] = "file",
 ): bigint {
-  if (resource === "socket") return socketKernelRightsToWasiMask(rights);
+  if (resource === NodeKinds.SOCKET) return socketKernelRightsToWasiMask(rights);
   let mask = 0n;
   if ((rights & FD_RIGHT_READ) !== 0n) mask |= RIGHT_FD_READ | RIGHT_FD_READDIR;
   if ((rights & FD_RIGHT_WRITE) !== 0n) {
@@ -192,10 +195,10 @@ function seedExactState(
     const binding = bindings[index]!;
     const resource = resources[binding.reference];
     const hasPreopen = binding.preopen !== undefined;
-    if (resource?.kind === "vfs" || resource?.kind === "socket") {
+    if (resource?.kind === "vfs" || resource?.kind === NodeKinds.SOCKET) {
       table.set(binding.fd, {
         kind: "vfs",
-        resource: resource.kind === "socket" ? "socket" : resource.resource,
+        resource: resource.kind === NodeKinds.SOCKET ? "socket" : resource.resource,
         kernelFd: resource.kernelFd,
         originalIndex: binding.reference,
         originalKernelFd: resource.kernelFd,
@@ -263,7 +266,7 @@ function allocateKernelFd(state: ExactPlanState): number | ProcessError {
 function findLiveRootPreopen(state: ExactPlanState): ExactVfsSlot | undefined {
   let root: ExactVfsSlot | undefined;
   for (const slot of state.table.values()) {
-    if (slot.kind === "vfs" && slot.preopen === "/" && slot.resource === "directory") {
+    if (slot.kind === "vfs" && slot.preopen === "/" && slot.resource === NodeKinds.DIRECTORY) {
       root = slot;
     }
   }
@@ -293,18 +296,18 @@ function checkRootOpenAuthority(
 }
 
 function checkRootOpenAccess(inherit: bigint, options: OpenOptions): ProcessError | undefined {
-  if (options.access === "read") {
+  if (options.access === OpenAccess.READ) {
     const needed = options.directory ? RIGHT_FD_READDIR : RIGHT_FD_READ;
     if ((inherit & needed) === 0n) {
       return new ProcessError(ENOTCAPABLE, "root preopen lacks read inheriting right");
     }
     return undefined;
   }
-  if (options.access === "write" && (inherit & RIGHT_FD_WRITE) === 0n) {
+  if (options.access === OpenAccess.WRITE && (inherit & RIGHT_FD_WRITE) === 0n) {
     return new ProcessError(ENOTCAPABLE, "root preopen lacks write inheriting right");
   }
   if (
-    options.access === "readwrite" &&
+    options.access === OpenAccess.READWRITE &&
     (inherit & (RIGHT_FD_READ | RIGHT_FD_WRITE)) !== (RIGHT_FD_READ | RIGHT_FD_WRITE)
   ) {
     return new ProcessError(ENOTCAPABLE, "root preopen lacks read/write inheriting rights");
@@ -326,12 +329,15 @@ function openKernelRightsFor(access: OpenOptions["access"], rootInheriting: bigi
   if ((rootInheriting & RIGHT_POLL_FD_READWRITE) !== 0n) rights |= FD_RIGHT_POLL;
   if ((rootInheriting & RIGHT_FD_FDSTAT_SET_FLAGS) !== 0n) rights |= FD_RIGHT_SET_FLAGS;
   if (
-    (access === "read" || access === "readwrite") &&
+    (access === OpenAccess.READ || access === OpenAccess.READWRITE) &&
     (rootInheriting & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n
   ) {
     rights |= FD_RIGHT_READ;
   }
-  if ((access === "write" || access === "readwrite") && (rootInheriting & RIGHT_FD_WRITE) !== 0n) {
+  if (
+    (access === OpenAccess.WRITE || access === OpenAccess.READWRITE) &&
+    (rootInheriting & RIGHT_FD_WRITE) !== 0n
+  ) {
     rights |= FD_RIGHT_WRITE;
   }
   return rights;
@@ -354,7 +360,7 @@ function releaseKernelFdRef(state: ExactPlanState, kernelFd: number): void {
 }
 
 function pipeModeOf(resource: ExactStageResource | undefined): PipeMode | undefined {
-  if (resource?.kind === "pipe") return resource.reservation.mode;
+  if (resource?.kind === NodeKinds.PIPE) return resource.reservation.mode;
   if (resource?.kind === "deferred-pipe") return resource.end.mode;
   return undefined;
 }
@@ -370,7 +376,7 @@ function buildInitialGuestFds(
     let rightsBase = binding.rightsBase;
     const rightsInheriting = binding.rightsInheriting;
     let flags = 0;
-    if (resource?.kind === "vfs" || resource?.kind === "socket") {
+    if (resource?.kind === "vfs" || resource?.kind === NodeKinds.SOCKET) {
       specs.push({
         guestFd: binding.fd,
         flags: StageGuestFdFlag.IS_VFS,
@@ -383,7 +389,7 @@ function buildInitialGuestFds(
     const pipeMode = pipeModeOf(resource);
     if (pipeMode !== undefined) {
       rightsBase &= pipeMode === "read" ? ~RIGHT_FD_WRITE : ~RIGHT_FD_READ;
-    } else if (resource?.kind === "machine-id-file") {
+    } else if (resource?.kind === SyntheticKind.MACHINE_ID_FILE) {
       flags |= StageGuestFdFlag.IS_MACHINE_ID;
     } else if (resource?.kind === "untransferable") {
       flags |= StageGuestFdFlag.IS_UNTRANSFERABLE;
@@ -537,7 +543,11 @@ function applyExactChdir(path: string, state: ExactPlanState): ProcessError | un
 function applyExactFchdir(fd: number, state: ExactPlanState): ProcessError | undefined {
   const slot = state.table.get(fd);
   if (!slot) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${fd}`);
-  if (slot.kind !== "vfs" || slot.resource === "file" || slot.resource === "socket") {
+  if (
+    slot.kind !== "vfs" ||
+    slot.resource === NodeKinds.FILE ||
+    slot.resource === NodeKinds.SOCKET
+  ) {
     return new ProcessError(ENOTDIR, "not a directory");
   }
   const root = findLiveRootPreopen(state);
@@ -581,7 +591,7 @@ function survivingUntransferableError(
 ): ProcessError | undefined {
   for (const slot of table.values()) {
     if (slot.kind !== "untransferable") continue;
-    if (slot.reason === "socket") {
+    if (slot.reason === UntransferableReason.SOCKET) {
       return new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
     }
     return new ProcessError(ProcessErrno.INVAL, "untransferable descriptor survived staging");
@@ -721,7 +731,7 @@ function resolveVfsReference(
   live: StageVfsEntry,
   ctx: ExactBindingContext,
 ): number {
-  if (live.resource === "null-device") {
+  if (live.resource === SyntheticKind.NULL_DEVICE) {
     const existingRef = ctx.virtualRefByGroup.get(live.virtualGroup);
     if (existingRef !== undefined) return existingRef;
     const reference = ctx.resources.length;
@@ -729,7 +739,7 @@ function resolveVfsReference(
     ctx.virtualRefByGroup.set(live.virtualGroup, reference);
     return reference;
   }
-  if (live.resource === "machine-id") {
+  if (live.resource === SyntheticKind.MACHINE_ID) {
     if (ctx.rootMachineId === undefined) {
       throw new ProcessError(EIO, "virtual /etc/machine-id opened without root machineId");
     }
@@ -752,7 +762,7 @@ function resolveVfsReference(
         `staged reopened resource index ${live.sourceIndex} out of range`,
       );
     }
-    if (original.kind === "machine-id-file") {
+    if (original.kind === SyntheticKind.MACHINE_ID_FILE) {
       const existingRef = ctx.stagedRefByKfd.get(live.fd);
       if (existingRef !== undefined) return existingRef;
       const reference = ctx.resources.length;
@@ -787,34 +797,34 @@ function exactSlotRights(
 ): { readonly rightsBase: bigint; readonly rightsInheriting: bigint } {
   if (slot.rightsBase !== undefined) {
     const rightsBase =
-      live.resource === "socket"
+      live.resource === NodeKinds.SOCKET
         ? slot.rightsBase & kernelRightsToWasiMask(live.rights, "socket")
         : slot.rightsBase;
     return {
       rightsBase,
-      rightsInheriting: live.resource === "directory" ? (slot.rightsInheriting ?? 0n) : 0n,
+      rightsInheriting: live.resource === NodeKinds.DIRECTORY ? (slot.rightsInheriting ?? 0n) : 0n,
     };
   }
   if (live.wasiRightsBase !== undefined && live.wasiRightsInheriting !== undefined) {
     const rightsBase =
-      live.resource === "socket"
+      live.resource === NodeKinds.SOCKET
         ? live.wasiRightsBase & kernelRightsToWasiMask(live.rights, "socket")
         : live.wasiRightsBase;
     return {
       rightsBase,
-      rightsInheriting: live.resource === "directory" ? live.wasiRightsInheriting : 0n,
+      rightsInheriting: live.resource === NodeKinds.DIRECTORY ? live.wasiRightsInheriting : 0n,
     };
   }
   const kernelMask =
-    live.resource === "directory" && (live.rights & FD_RIGHT_STAT) !== 0n
+    live.resource === NodeKinds.DIRECTORY && (live.rights & FD_RIGHT_STAT) !== 0n
       ? RIGHTS_ALL | RIGHTS_SET_MODE
       : kernelRightsToWasiMask(live.rights, live.resource);
   const cap = slot.actionRootCap ?? 0n;
   let base = kernelMask & cap;
-  if (live.resource === "machine-id") base &= ~RIGHT_FD_WRITE;
+  if (live.resource === SyntheticKind.MACHINE_ID) base &= ~RIGHT_FD_WRITE;
   return {
     rightsBase: base,
-    rightsInheriting: live.resource === "directory" ? base : 0n,
+    rightsInheriting: live.resource === NodeKinds.DIRECTORY ? base : 0n,
   };
 }
 
@@ -825,8 +835,8 @@ function buildExactBinding(
 ): WorkerDescriptorBinding {
   if (slot.kind === "untransferable") {
     throw new ProcessError(
-      slot.reason === "socket" ? ProcessErrno.NOTSUP : ProcessErrno.INVAL,
-      slot.reason === "socket"
+      slot.reason === UntransferableReason.SOCKET ? ProcessErrno.NOTSUP : ProcessErrno.INVAL,
+      slot.reason === UntransferableReason.SOCKET
         ? "socket inheritance is unsupported"
         : "untransferable descriptor survived staging",
     );
@@ -869,13 +879,13 @@ function checkReopenedNonVfs(
   }
   if (original.kind === "untransferable") {
     throw new ProcessError(
-      original.reason === "socket" ? ProcessErrno.NOTSUP : ProcessErrno.INVAL,
-      original.reason === "socket"
+      original.reason === UntransferableReason.SOCKET ? ProcessErrno.NOTSUP : ProcessErrno.INVAL,
+      original.reason === UntransferableReason.SOCKET
         ? "socket inheritance is unsupported"
         : "untransferable descriptor survived staging",
     );
   }
-  if (original.kind !== "machine-id-file") {
+  if (original.kind !== SyntheticKind.MACHINE_ID_FILE) {
     usedOriginalIndices.add(live.sourceIndex);
   }
 }
@@ -921,7 +931,9 @@ export function finalizeExactStage(
       continue;
     }
     if (
-      (live.resource === "file" || live.resource === "directory" || live.resource === "socket") &&
+      (live.resource === NodeKinds.FILE ||
+        live.resource === NodeKinds.DIRECTORY ||
+        live.resource === NodeKinds.SOCKET) &&
       slot.originalIndex !== undefined &&
       slot.kernelFd === slot.originalKernelFd
     ) {

@@ -16,6 +16,7 @@ import {
 import { memoryViews } from "../core/memory-views.js";
 import { RIGHT_FD_FDSTAT_SET_FLAGS } from "../core/rights.js";
 import type { WorkerProcessClient } from "./worker-client.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const READ = 1n << 1n;
 const WRITE = 1n << 6n;
@@ -37,7 +38,7 @@ type NativeResource = Extract<Resource, { handle: number }> & {
 
 function isNativeResource(resource: Resource): resource is NativeResource {
   return (
-    (resource.kind === "file" || resource.kind === "directory") &&
+    (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) &&
     "nodeWasiFd" in resource &&
     Number.isInteger(resource.nodeWasiFd) &&
     "fdflags" in resource &&
@@ -108,9 +109,9 @@ export function installNodeWasiDescriptors(
   const views = () => memoryViews(memory());
   const native = (fd: number, directory: boolean, fdflags: number): NativeResource =>
     directory
-      ? { kind: "directory", handle: fd, nodeWasiFd: fd, fdflags }
+      ? { kind: NodeKinds.DIRECTORY, handle: fd, nodeWasiFd: fd, fdflags }
       : {
-          kind: "file",
+          kind: NodeKinds.FILE,
           handle: fd,
           nodeWasiFd: fd,
           append: (fdflags & FDFLAG_APPEND) !== 0,
@@ -177,7 +178,7 @@ export function installNodeWasiDescriptors(
       if (nodeWasiDescriptor(entry) !== undefined) return call(fd!, ptr!, count!, result!);
       if ((entry.rightsBase & (operation === "read" ? READ : WRITE)) === 0n) return 76;
       const resource = entry.resource;
-      if (resource.kind !== "pipe" && resource.kind !== "terminal") return 8;
+      if (resource.kind !== NodeKinds.PIPE && resource.kind !== NodeKinds.TERMINAL) return 8;
       const view = views().view();
       const chunks = Array.from({ length: count! }, (_, index) =>
         views().range(
@@ -218,7 +219,10 @@ export function installNodeWasiDescriptors(
         .fill(0);
       views()
         .view()
-        .setUint8(ptr! + (name === "fd_fdstat_get" ? 0 : 16), resource.kind === "pipe" ? 6 : 2);
+        .setUint8(
+          ptr! + (name === "fd_fdstat_get" ? 0 : 16),
+          resource.kind === NodeKinds.PIPE ? 6 : 2,
+        );
     }
     const view = views().view();
     if (name === "fd_fdstat_get") {
@@ -261,7 +265,7 @@ export function installNodeWasiDescriptors(
     const result = original.fd_fdstat_set_flags?.(resource.nodeWasiFd, flags!) ?? 8;
     if (result !== 0) return result;
     resource.fdflags = flags!;
-    if (resource.kind === "file") resource.append = (flags! & FDFLAG_APPEND) !== 0;
+    if (resource.kind === NodeKinds.FILE) resource.append = (flags! & FDFLAG_APPEND) !== 0;
     return 0;
   });
   for (const name of ["fd_seek", "fd_tell", "fd_pread", "fd_pwrite"] as const) {
@@ -363,7 +367,7 @@ function installPoll(
       event.hangup = (view.getUint16(at + 24, true) & 1) !== 0;
       return event;
     }
-    if (entry.resource.kind !== "pipe" && entry.resource.kind !== "terminal")
+    if (entry.resource.kind !== NodeKinds.PIPE && entry.resource.kind !== NodeKinds.TERMINAL)
       return { ...event, error: 8 };
     const state = entry.resource.readiness();
     return {

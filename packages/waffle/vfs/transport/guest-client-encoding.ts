@@ -7,6 +7,7 @@ import {
   FcntlLockCmd,
   NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
+  openOptionFlags,
   ReplyFlagBit,
   WORD_NAMESPACE_EPOCH,
 } from "./lane-layout.js";
@@ -94,16 +95,7 @@ export interface FcntlGetLockOptions {
 }
 
 export function encodeOpenFlags(options: GuestOpenOptions): number {
-  let flags = 0;
-  if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
-  if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
-  if (options.create) flags |= OpenFlagBit.CREATE;
-  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE;
-  if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
-  if (options.append) flags |= OpenFlagBit.APPEND;
-  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
-  if (options.sync) flags |= OpenFlagBit.SYNC;
-  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
+  let flags = openOptionFlags(options);
   if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
   if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
   if (options.noctty) flags |= OpenFlagBit.NOCTTY;

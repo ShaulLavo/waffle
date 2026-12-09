@@ -130,6 +130,7 @@ import {
   type FileStageHandle,
   type StageCommitOptions,
 } from "./stages.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export type { FileStageHandle } from "./stages.js";
 
@@ -448,7 +449,7 @@ export class DiskfsDriver implements FilesystemDriver {
   readlink(_context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
     return this.reads.run(async () => {
       const node = await this.view.inode(inode);
-      if (node.kind !== "symlink" || !node.inlineData) {
+      if (node.kind !== NodeKinds.SYMLINK || !node.inlineData) {
         throw new VfsErrnoError(Errno.EINVAL, "Not a symlink");
       }
       return { target: new Uint8Array(node.inlineData), magicLink: false };
@@ -648,7 +649,7 @@ export class DiskfsDriver implements FilesystemDriver {
   async captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
     return this.runSerializedCommit(async () => {
       const node = await this.requireInode(inode);
-      if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+      if (node.kind !== NodeKinds.FILE) throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
       const token = this.nextRevisionToken++;
       const fileIdentity = this.formatFileIdentity(node);
       const contentVersion = this.formatContentVersion(node.contentVersion);
@@ -1655,7 +1656,8 @@ export class DiskfsDriver implements FilesystemDriver {
 
   private async requireDirectory(ino: InodeId): Promise<DiskInode> {
     const node = await this.requireInode(ino);
-    if (node.kind !== "directory") throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+    if (node.kind !== NodeKinds.DIRECTORY)
+      throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
     return node;
   }
 
@@ -1692,7 +1694,7 @@ export class DiskfsDriver implements FilesystemDriver {
         this.scheduleOrphanReclaim(ino);
       },
       noteUnlinked: (child, parent) => {
-        if (child.kind === "directory" && this.openRefs.has(child.ino)) {
+        if (child.kind === NodeKinds.DIRECTORY && this.openRefs.has(child.ino)) {
           this.removedDirParents.set(child.ino, parent);
         }
       },

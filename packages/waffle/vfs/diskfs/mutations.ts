@@ -35,6 +35,7 @@ import {
 } from "./keys.js";
 import type { DiskDirEntryOps } from "./read-helpers.js";
 import type { DiskfsRoots } from "./root-record.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 
@@ -144,7 +145,7 @@ async function applyCreate(
     mode: tx.mode & 0o7777,
     uid: tx.uid,
     gid: tx.gid,
-    nlink: tx.nodeKind === "directory" ? 2n : 1n,
+    nlink: tx.nodeKind === NodeKinds.DIRECTORY ? 2n : 1n,
     size: 0n,
     blocks: 0n,
     atimeNs: now,
@@ -155,7 +156,7 @@ async function applyCreate(
     dirRevision: 1n,
     inodeSealed: false,
     treeSealed: false,
-    ...(tx.nodeKind === "file" ? { inlineData: new Uint8Array(0) } : {}),
+    ...(tx.nodeKind === NodeKinds.FILE ? { inlineData: new Uint8Array(0) } : {}),
   };
   await host.putInode(node);
   const entrySeq = await host.attachEntry(parent, tx.name, node);
@@ -179,7 +180,7 @@ function makeSymlinkInode(
   return {
     ino: host.allocIno(),
     generation: host.allocIncarnation(),
-    kind: "symlink",
+    kind: NodeKinds.SYMLINK,
     mode: 0o777,
     uid,
     gid,
@@ -251,7 +252,7 @@ async function applyReplaceSymlink(
   if (tx.exclusive && existingRaw) throw new VfsErrnoError(Errno.EEXIST, "Entry already exists");
   if (tx.expectEntry) await host.assertFullEntryVersion(tx.parent, existingRaw, tx.expectEntry);
   const existing = existingRaw ? decodeDirEntry(existingRaw) : undefined;
-  if (existing?.kind === "directory") {
+  if (existing?.kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
   }
   const node = makeSymlinkInode(host, tx.target, tx.uid, tx.gid);
@@ -275,7 +276,7 @@ async function applyLink(
 ): Promise<AppliedMutation> {
   return insertNewDirEntry(host, tx.parent, tx.name, async () => {
     const target = await host.requireInode(tx.targetIno);
-    if (target.kind === "directory") {
+    if (target.kind === NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.EPERM, "Directory hardlinks are forbidden");
     }
     target.nlink++;
@@ -306,7 +307,7 @@ async function applyUnlink(
   if (tx.expectTargetIno !== undefined && entry.targetIno !== tx.expectTargetIno) {
     throw new VfsErrnoError(Errno.ESTALE, "Target entry replaced concurrently");
   }
-  if (entry.kind === "directory") {
+  if (entry.kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot unlink a directory");
   }
   if (tx.expectEntry) await host.assertFullEntryVersion(tx.parent, existingRaw, tx.expectEntry);
@@ -332,7 +333,7 @@ async function applyRmdir(
   if (tx.expectTargetIno !== undefined && entry.targetIno !== tx.expectTargetIno) {
     throw new VfsErrnoError(Errno.ESTALE, "Target directory replaced concurrently");
   }
-  if (entry.kind !== "directory") throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+  if (entry.kind !== NodeKinds.DIRECTORY) throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
   const childEntries = await host.btree.scanPrefix(
     host.roots.dirEntries,
     encodeDirEntryPrefix(entry.targetIno),
@@ -399,7 +400,7 @@ async function applyRename(
   }
   const srcNode = await host.requireInode(srcEntry.targetIno);
   if (
-    srcNode.kind === "directory" &&
+    srcNode.kind === NodeKinds.DIRECTORY &&
     (await isDirectoryAncestor(host, srcNode.ino, toParent.ino))
   ) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into its own descendant");
@@ -438,11 +439,11 @@ async function applyRename(
     encodeReverseLinkKey(srcNode.ino, fromParent.ino, tx.fromName),
   );
 
-  if (srcNode.kind === "directory" && fromParent.ino !== toParent.ino) {
+  if (srcNode.kind === NodeKinds.DIRECTORY && fromParent.ino !== toParent.ino) {
     fromParent.nlink = fromParent.nlink > 0n ? fromParent.nlink - 1n : 0n;
     toParent.nlink++;
   }
-  if (dstEntry?.kind === "directory" && toParent.nlink > 0n) toParent.nlink--;
+  if (dstEntry?.kind === NodeKinds.DIRECTORY && toParent.nlink > 0n) toParent.nlink--;
   const replaced = dstEntry
     ? await host.releaseEntryTarget(toParent.ino, dstEntry.targetIno)
     : undefined;
@@ -461,13 +462,13 @@ async function assertRenameDestReplaceable(
   srcNode: DiskInode,
   dstEntry: { readonly targetIno: bigint; readonly kind: DiskInode["kind"] },
 ): Promise<void> {
-  if (srcNode.kind === "directory" && dstEntry.kind !== "directory") {
+  if (srcNode.kind === NodeKinds.DIRECTORY && dstEntry.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Cannot replace non-directory with directory");
   }
-  if (srcNode.kind !== "directory" && dstEntry.kind === "directory") {
+  if (srcNode.kind !== NodeKinds.DIRECTORY && dstEntry.kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with non-directory");
   }
-  if (dstEntry.kind !== "directory") return;
+  if (dstEntry.kind !== NodeKinds.DIRECTORY) return;
   const dstKids = await host.btree.scanPrefix(
     host.roots.dirEntries,
     encodeDirEntryPrefix(dstEntry.targetIno),
@@ -491,13 +492,13 @@ async function applyRenameExchange(
   const srcNode = await host.requireInode(srcIno);
   const dstNode = await host.requireInode(dstIno);
   if (
-    srcNode.kind === "directory" &&
+    srcNode.kind === NodeKinds.DIRECTORY &&
     (await isDirectoryAncestor(host, srcNode.ino, toParent.ino))
   ) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into itself");
   }
   if (
-    dstNode.kind === "directory" &&
+    dstNode.kind === NodeKinds.DIRECTORY &&
     (await isDirectoryAncestor(host, dstNode.ino, fromParent.ino))
   ) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into itself");
@@ -540,11 +541,11 @@ async function applyRenameExchange(
     new Uint8Array(0),
   );
   if (fromParent.ino !== toParent.ino) {
-    if (srcNode.kind === "directory") {
+    if (srcNode.kind === NodeKinds.DIRECTORY) {
       fromParent.nlink--;
       toParent.nlink++;
     }
-    if (dstNode.kind === "directory") {
+    if (dstNode.kind === NodeKinds.DIRECTORY) {
       toParent.nlink--;
       fromParent.nlink++;
     }
@@ -591,7 +592,7 @@ async function applyWrite(
   tx: Extract<PreparedMutation, { kind: typeof MutationKind.WRITE }>,
 ): Promise<AppliedMutation> {
   const node = await host.requireInode(tx.inode);
-  if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
+  if (node.kind === NodeKinds.DIRECTORY) throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
   assertUnsealedForContent(host.toRecord(node));
   const startOffset = tx.append ? node.size : tx.offset;
   const len = tx.bytes.byteLength;
@@ -722,7 +723,7 @@ async function applyTruncate(
   tx: Extract<PreparedMutation, { kind: typeof MutationKind.TRUNCATE }>,
 ): Promise<AppliedMutation> {
   const node = await host.requireInode(tx.inode);
-  if (node.kind !== "file") throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
+  if (node.kind !== NodeKinds.FILE) throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
   assertUnsealedForContent(host.toRecord(node));
   assertValidRange(tx.size, 0n);
 

@@ -632,6 +632,15 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", ".github/actions/program-optimizer/action.yml")).toBe(true);
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tooling/test-wasi-libc.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/scripts/build-rust-sysroot-fixtures.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/scripts/fixture-sysroot.ts")).toBe(true);
+  // The Rust bundle in the libc fixture cache is keyed on its thread source and toolchain pins.
+  for (const path of [
+    "packages/waffle/tests/fixtures/threads.rs",
+    "rust-toolchain.toml",
+    "packages/waffle/rust-toolchain.toml",
+  ])
+    expect(selected("libc", path), path).toBe(true);
   expect(selected("libc", "packages/waffle/tooling/vfs-guest.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/scripts/wasi-libc.json")).toBe(true);
   expect(selected("libc", "packages/waffle/scripts/build-wasi-libc.sh")).toBe(true);
@@ -699,9 +708,16 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
     "packages/waffle/tests/fork-libc-tooling.ts",
     "packages/waffle/tests/fixtures/libc-sockets.c",
     "packages/waffle/tests/fixtures/libc-sockets-stock.c",
+    "packages/waffle/scripts/build-rust-sysroot-fixtures.ts",
+    "packages/waffle/scripts/fixture-sysroot.ts",
+    "packages/waffle/tests/fixtures/command-cwd-rust.rs",
+    "packages/waffle/tests/fixtures/threads.rs",
+    "rust-toolchain.toml",
+    "packages/waffle/rust-toolchain.toml",
   ]) {
     expect(fixturesKey, input).toContain(input);
   }
+  expect(fixturesKey).toContain("-rust1.98.1-");
 });
 
 for (const name of ["browser", "libc"]) {
@@ -959,6 +975,11 @@ test("browser selects runners, shared controls and guest fixtures", () => {
     "packages/waffle/tests/fixtures/threads.rs",
     "packages/waffle/scripts/build-thread-fixture.ts",
     "packages/waffle/scripts/build-c-thread-fixture.ts",
+    "packages/waffle/scripts/fixture-sysroot.ts",
+    "packages/waffle/scripts/wasi-libc.json",
+    "tools/wasi-libc-install.ts",
+    "tools/tar-gz.ts",
+    "tools/ci-release-download.ts",
     "packages/waffle/scripts/threads-fixture-producer.test.ts",
     "packages/waffle/thread/runtime-owner.ts",
     "packages/waffle/memory/reservations.ts",

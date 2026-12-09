@@ -30,12 +30,15 @@ import {
 import { verifyForkProfile, type ForkProfileVerification } from "./program-fork-verifier.ts";
 import {
   assertWasiSdkMatchesPin,
+  DEFAULT_WASI_TARGET,
   hasSysrootOutputs,
+  parseWasiTarget,
   readWasiLibcPin,
   wasiSysrootOutputs,
   type WasiLibcPin,
+  type WasiTarget,
 } from "./wasi-libc-install.ts";
-export type { ForkProfileVerification, WasiLibcPin };
+export type { ForkProfileVerification, WasiLibcPin, WasiTarget };
 export { hasSysrootOutputs, readWasiLibcPin, wasiSysrootOutputs };
 import { fileURLToPath } from "node:url";
 import {
@@ -48,7 +51,8 @@ import {
 
 type Environment = NodeJS.ProcessEnv;
 const helper = fileURLToPath(import.meta.url);
-export const wasiTarget = "wasm32-wasip1";
+/** The target Waffle programs build for; fixtures may request the threads sysroot instead. */
+export const wasiTarget = DEFAULT_WASI_TARGET;
 
 export interface WasiBuildRecipe {
   /** Shared workspace root, used for the common sysroot cache and build subprocess. */
@@ -58,6 +62,8 @@ export interface WasiBuildRecipe {
   /** Optional explicit sysroot destination override (still verified and published atomically). */
   readonly sysroot?: string;
   readonly env?: Environment;
+  /** The pinned sysroot to use; defaults to {@link wasiTarget}. */
+  readonly target?: WasiTarget;
 }
 
 export interface WasiBuildOptions {
@@ -149,6 +155,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const root = resolve(recipe.root);
   const waffle = resolve(recipe.waffle);
   const env = recipeEnvironment(recipe);
+  const target = recipe.target ?? wasiTarget;
   const pin = readWasiLibcPin(waffle);
   const sdk = resolve(env.WASI_SDK_PATH ?? "/work/cache/wasi-sdk-34.0-x86_64-linux");
   const version = assertWasiSdkMatchesPin(sdk, pin);
@@ -159,16 +166,17 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     .update(version)
     .update(readFileSync(builder))
     .update(readFileSync(pinPath))
+    .update(target)
     .digest("hex");
   const sysroot = recipe.sysroot
     ? resolve(recipe.sysroot)
     : resolve(root, ".build/wasi-libc", identity, "sysroot");
   const directory = dirname(sysroot);
   const linker = resolve(sdk, "bin/clang");
-  const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
-  const processObject = resolve(sysroot, "lib", wasiTarget, "waffle-process.o");
-  const forkObject = resolve(sysroot, "lib", wasiTarget, "waffle-fork.o");
-  const socketsObject = resolve(sysroot, "lib", wasiTarget, "waffle-sockets.o");
+  const commandCwdObject = resolve(sysroot, "lib", target, "waffle-command-cwd.o");
+  const processObject = resolve(sysroot, "lib", target, "waffle-process.o");
+  const forkObject = resolve(sysroot, "lib", target, "waffle-fork.o");
+  const socketsObject = resolve(sysroot, "lib", target, "waffle-sockets.o");
   const cFlags: readonly string[] = options.forkProfile
     ? (wasiSjljCompileFlags as readonly string[]).concat("-D_WAFFLE_FORK_PROFILE")
     : wasiSjljCompileFlags;
@@ -184,7 +192,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     "-C",
     `linker=${linker}`,
     "-C",
-    `link-arg=--target=${wasiTarget}`,
+    `link-arg=--target=${target}`,
     "-C",
     `link-arg=--sysroot=${sysroot}`,
     "-C",
@@ -194,6 +202,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     .concat(options.sockets ? ["-C", `link-arg=${socketsObject}`] : [])
     .concat(wasiSjljLinkFlags.flatMap((flag) => ["-C", `link-arg=${flag}`]));
   return {
+    target,
     sdk,
     builder,
     directory,
@@ -267,7 +276,7 @@ function verifyAdjacentReceiptIfPresent(sysroot: string, identity: string): bool
   return true;
 }
 
-function verifyOverrideSysroot(sysroot: string, identity: string): void {
+function verifyOverrideSysroot(sysroot: string, identity: string, target: WasiTarget): void {
   const innerReceipt = resolve(sysroot, "recipe.sha256");
   const hasInner = existsSync(innerReceipt);
   const hasAdjacent = verifyAdjacentReceiptIfPresent(sysroot, identity);
@@ -277,7 +286,7 @@ function verifyOverrideSysroot(sysroot: string, identity: string): void {
   if (hasInner && readFileSync(innerReceipt, "utf8") !== identity) {
     throw new Error(`Incomplete patched libc cache: ${sysroot}`);
   }
-  if (!hasSysrootOutputs(sysroot)) {
+  if (!hasSysrootOutputs(sysroot, target)) {
     throw new Error(`Incomplete patched libc cache: ${sysroot}`);
   }
 }
@@ -288,6 +297,7 @@ function usesCanonicalLayout(recipe: WasiBuildRecipe): boolean {
     root: recipe.root,
     waffle: recipe.waffle,
     env: recipe.env,
+    target: recipe.target,
   }).sysroot;
   return resolvePhysicalPath(recipe.sysroot) === resolvePhysicalPath(canonical);
 }
@@ -295,18 +305,17 @@ function usesCanonicalLayout(recipe: WasiBuildRecipe): boolean {
 function buildIntoStaging(
   root: string,
   env: Environment,
-  sdk: string,
-  builder: string,
+  config: ReturnType<typeof wasiBuildConfiguration>,
   stagingLock: string,
   stagingSysroot: string,
   finalSysroot: string,
 ): void {
-  execFileSync("flock", [stagingLock, "bash", builder, stagingSysroot], {
-    cwd: root,
-    env: { ...env, WASI_SDK_PATH: sdk },
-    stdio: "inherit",
-  });
-  if (!hasSysrootOutputs(stagingSysroot)) {
+  execFileSync(
+    "flock",
+    [stagingLock, "bash", config.builder, "--target", config.target, stagingSysroot],
+    { cwd: root, env: { ...env, WASI_SDK_PATH: config.sdk }, stdio: "inherit" },
+  );
+  if (!hasSysrootOutputs(stagingSysroot, config.target)) {
     throw new Error(`Waffle did not produce patched WASI libc outputs: ${finalSysroot}`);
   }
 }
@@ -319,7 +328,7 @@ function prepareOverrideSysroot(
   const parentDir = dirname(config.sysroot);
   const prefix = `${basename(config.sysroot)}.staging.`;
   if (existsSync(config.sysroot)) {
-    verifyOverrideSysroot(config.sysroot, config.identity);
+    verifyOverrideSysroot(config.sysroot, config.identity, config.target);
     cleanStaleStaging(parentDir, prefix);
     return;
   }
@@ -330,15 +339,7 @@ function prepareOverrideSysroot(
   const stagingSysroot = resolve(parentDir, `${prefix}waffle-${process.pid}`);
   const stagingLock = `${stagingSysroot}.lock`;
   try {
-    buildIntoStaging(
-      root,
-      env,
-      config.sdk,
-      config.builder,
-      stagingLock,
-      stagingSysroot,
-      config.sysroot,
-    );
+    buildIntoStaging(root, env, config, stagingLock, stagingSysroot, config.sysroot);
     writeFileSync(resolve(stagingSysroot, "recipe.sha256"), config.identity);
     renameSync(stagingSysroot, config.sysroot);
   } finally {
@@ -352,7 +353,9 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
   const env = recipeEnvironment(recipe);
   const canonical = usesCanonicalLayout(recipe);
   const config = wasiBuildConfiguration(
-    canonical ? { root: recipe.root, waffle: recipe.waffle, env: recipe.env } : recipe,
+    canonical
+      ? { root: recipe.root, waffle: recipe.waffle, env: recipe.env, target: recipe.target }
+      : recipe,
   );
   if (!canonical) {
     prepareOverrideSysroot(root, env, config);
@@ -362,7 +365,10 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
   const stagingPrefix = `${config.identity}.staging.`;
   const receipt = resolve(config.directory, "recipe.sha256");
   if (existsSync(receipt)) {
-    if (readFileSync(receipt, "utf8") !== config.identity || !hasSysrootOutputs(config.sysroot)) {
+    if (
+      readFileSync(receipt, "utf8") !== config.identity ||
+      !hasSysrootOutputs(config.sysroot, config.target)
+    ) {
       throw new Error(`Incomplete patched libc cache: ${config.directory}`);
     }
     cleanStaleStaging(cacheDir, stagingPrefix);
@@ -379,15 +385,7 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
   const stagingSysroot = resolve(stagingDir, "sysroot");
   try {
     mkdirSync(stagingDir, { recursive: true });
-    buildIntoStaging(
-      root,
-      env,
-      config.sdk,
-      config.builder,
-      stagingLock,
-      stagingSysroot,
-      config.sysroot,
-    );
+    buildIntoStaging(root, env, config, stagingLock, stagingSysroot, config.sysroot);
     writeFileSync(resolve(stagingDir, "recipe.sha256"), config.identity);
     renameSync(stagingDir, config.directory);
   } finally {
@@ -398,6 +396,7 @@ function prepareSysroot(recipe: WasiBuildRecipe) {
 
 export function wasiSysrootCommand(recipe: WasiBuildRecipe): [string, string[]] {
   const root = resolve(recipe.root);
+  const target = ["--target", recipe.target ?? wasiTarget];
   if (!usesCanonicalLayout(recipe)) {
     const sysroot = resolve(recipe.sysroot!);
     const parent = dirname(sysroot);
@@ -409,10 +408,7 @@ export function wasiSysrootCommand(recipe: WasiBuildRecipe): [string, string[]] 
         process.execPath,
         helper,
         "--prepare",
-        root,
-        resolve(recipe.waffle),
-        sysroot,
-      ],
+      ].concat(target, [root, resolve(recipe.waffle), sysroot]),
     ];
   }
   const cache = resolve(root, ".build/wasi-libc");
@@ -426,9 +422,7 @@ export function wasiSysrootCommand(recipe: WasiBuildRecipe): [string, string[]] 
       process.execPath,
       helper,
       "--prepare",
-      root,
-      resolve(recipe.waffle),
-    ],
+    ].concat(target, [root, resolve(recipe.waffle)]),
   ];
 }
 
@@ -455,6 +449,7 @@ export function wasiCargoEnvironment(
 ): Environment {
   const env = recipeEnvironment(recipe);
   const config = wasiBuildConfiguration(recipe, options);
+  assert.equal(config.target, wasiTarget, `Cargo program builds link the ${wasiTarget} sysroot`);
   const result: Environment = {
     ...env,
     WASI_SDK_PATH: config.sdk,
@@ -1087,13 +1082,20 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
 
 function cli(args: string[]) {
   if (args[0] === "--prepare") {
-    const root = args[1];
-    const waffle = args[2];
-    const sysroot = args[3];
-    if ((args.length !== 3 && args.length !== 4) || root === undefined || waffle === undefined) {
+    const [, flag, triple, root, waffle, sysroot] = args;
+    if (
+      (args.length !== 5 && args.length !== 6) ||
+      flag !== "--target" ||
+      triple === undefined ||
+      root === undefined ||
+      waffle === undefined
+    ) {
       throw new Error("Internal sysroot builder arguments missing");
     }
-    prepareSysroot(sysroot === undefined ? { root, waffle } : { root, waffle, sysroot });
+    const target = parseWasiTarget(triple);
+    prepareSysroot(
+      sysroot === undefined ? { root, waffle, target } : { root, waffle, sysroot, target },
+    );
     return;
   }
   assert.ok(args.length > 0, "Pass final Wasm guest paths to inspect");

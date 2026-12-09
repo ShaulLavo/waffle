@@ -107,6 +107,12 @@ jobs:
               - "packages/waffle/scripts/build-thread-fixture.ts"
               - "packages/waffle/scripts/threads-fixture-producer.test.ts"
               - "packages/waffle/scripts/build-c-thread-fixture.ts"
+              - "packages/waffle/scripts/fixture-sysroot.ts"
+              - "tools/tar-gz.ts"
+              - "packages/waffle/scripts/wasi-libc.json"
+              - "packages/waffle/scripts/build-wasi-libc.sh"
+              - "tools/wasi-libc-install.ts"
+              - "tools/program-build-tools.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
               - "packages/waffle/tooling/build-gpu-fixture.ts"
               - "packages/waffle/scripts/test-browser.ts"
@@ -653,6 +659,12 @@ jobs:
               - "packages/waffle/scripts/build-thread-fixture.ts"
               - "packages/waffle/scripts/threads-fixture-producer.test.ts"
               - "packages/waffle/scripts/build-c-thread-fixture.ts"
+              - "packages/waffle/scripts/fixture-sysroot.ts"
+              - "tools/tar-gz.ts"
+              - "packages/waffle/scripts/wasi-libc.json"
+              - "packages/waffle/scripts/build-wasi-libc.sh"
+              - "tools/wasi-libc-install.ts"
+              - "tools/program-build-tools.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
               - "packages/waffle/tooling/build-gpu-fixture.ts"
               - "packages/waffle/scripts/test-browser.ts"
@@ -689,6 +701,11 @@ jobs:
               - "packages/waffle/scripts/wasi-libc.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/waffle/tooling/test-wasi-libc.ts"
+              - "packages/waffle/scripts/build-rust-sysroot-fixtures.ts"
+              - "packages/waffle/scripts/fixture-sysroot.ts"
+              - "packages/waffle/tests/fixtures/threads.rs"
+              - "rust-toolchain.toml"
+              - "packages/waffle/rust-toolchain.toml"
               - "packages/waffle/scripts/owned-command.ts"
               - "packages/waffle/tooling/vfs-guest.ts"
               - "packages/waffle/core/**"
@@ -2508,7 +2525,7 @@ jobs:
         if: needs.artifacts.outputs.libc == 'true'
         with:
           toolchain: "1.98.1"
-          targets: wasm32-wasip1
+          targets: wasm32-wasip1, wasm32-wasip1-threads
       - uses: ./.github/actions/program-optimizer
         if: needs.artifacts.outputs.libc == 'true'
       # Libc, memory-group, GPU and Rust threads fixtures (owned and cached by this producer job).
@@ -2529,7 +2546,7 @@ jobs:
         if: needs.artifacts.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/process-groups-guest.c', 'packages/waffle/tests/fixtures/posix-modes-guest.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/libc-posix-wiring.c', 'packages/waffle/tests/fixtures/libc-sjlj.c', 'packages/waffle/tests/fixtures/libc-fixture.h', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/fixtures/libc-fork-s2q.c', 'packages/waffle/tests/fixtures/libc-fork-wrapper.c', 'packages/waffle/tests/fixtures/libc-fork-start-command.c', 'packages/waffle/tests/fixtures/s1b-fork-sendmsg.c', 'packages/waffle/tests/fork-libc-tooling.ts', 'packages/waffle/tests/fixtures/libc-sockets.c', 'packages/waffle/tests/fixtures/libc-sockets-stock.c', 'packages/waffle/tests/fixtures/s1b-signal-dispatch.c', 'packages/waffle/tests/fixtures/s2a-sigchld-waitid.c') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-rust1.98.1-${{ hashFiles('rust-toolchain.toml', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/tests/fixtures/threads.rs', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/build-rust-sysroot-fixtures.ts', 'packages/waffle/scripts/fixture-sysroot.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/process-groups-guest.c', 'packages/waffle/tests/fixtures/posix-modes-guest.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/libc-posix-wiring.c', 'packages/waffle/tests/fixtures/libc-sjlj.c', 'packages/waffle/tests/fixtures/libc-fixture.h', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/fixtures/libc-fork-s2q.c', 'packages/waffle/tests/fixtures/libc-fork-wrapper.c', 'packages/waffle/tests/fixtures/libc-fork-start-command.c', 'packages/waffle/tests/fixtures/s1b-fork-sendmsg.c', 'packages/waffle/tests/fork-libc-tooling.ts', 'packages/waffle/tests/fixtures/libc-sockets.c', 'packages/waffle/tests/fixtures/libc-sockets-stock.c', 'packages/waffle/tests/fixtures/s1b-signal-dispatch.c', 'packages/waffle/tests/fixtures/s2a-sigchld-waitid.c') }}
       - uses: actions/cache@v4
         if: needs.artifacts.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:

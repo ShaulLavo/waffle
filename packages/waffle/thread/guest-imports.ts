@@ -1,4 +1,10 @@
 import {
+  WASM_MEMORY_NAME,
+  WasmForkImport,
+  WasmImportModule,
+  WasmJsKind,
+} from "../memory/wasm-format.ts";
+import {
   arrayAppend,
   typedArrayLength,
   Uint8ArrayConstructor,
@@ -20,7 +26,7 @@ import { encodeFilestat, FILESTAT_BYTES } from "../core/wasi/filestat.ts";
 import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts";
 import { guestProcExit, type GuestTerminal } from "./entry.ts";
 import type { ThreadLane } from "./lane.ts";
-import type { GuestSpan, ThreadOperation } from "./protocol.ts";
+import { ThreadOp, type GuestSpan, type ThreadOperation } from "./protocol.ts";
 
 const encoder = new TextEncoder();
 const encode = TextEncoder.prototype.encode;
@@ -157,7 +163,7 @@ function numeric(
 function io(
   options: GuestImportOptions,
   memory: GuestMemory,
-  kind: "read" | "write",
+  kind: typeof ThreadOp.Read | typeof ThreadOp.Write,
   fd: number,
   iovs: number,
   count: number,
@@ -200,14 +206,14 @@ function seek(
   return numeric(
     options,
     memory,
-    { kind: "seek", fd: fd >>> 0, offset: wireOffset, whence: selected },
+    { kind: ThreadOp.Seek, fd: fd >>> 0, offset: wireOffset, whence: selected },
     out,
     8,
   );
 }
 function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
   memory.span(out, FILESTAT_BYTES);
-  const result = options.lane.call({ kind: "stat", fd: fd >>> 0 });
+  const result = options.lane.call({ kind: ThreadOp.Stat, fd: fd >>> 0 });
   options.lane.check();
   if (result.kind === "error") return result.errno;
   const value = result.value;
@@ -219,7 +225,7 @@ function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out:
 }
 function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
   memory.span(out, 24);
-  const result = options.lane.call({ kind: "fdstat", fd: fd >>> 0 });
+  const result = options.lane.call({ kind: ThreadOp.FdStat, fd: fd >>> 0 });
   options.lane.check();
   if (result.kind === "error") return result.errno;
   if (typeof result.value !== "object" || result.value === null || !("filetype" in result.value))
@@ -268,22 +274,22 @@ function wasiImports(options: GuestImportOptions): Record<string, GuestFunction>
     random_get: (pointer: number, length: number) => run(() => random(memory, pointer, length)),
     sched_yield: () => run(() => 0),
     fd_read: (fd: number, iovs: number, count: number, out: number) =>
-      run(() => io(options, memory, "read", fd, iovs, count, out)),
+      run(() => io(options, memory, ThreadOp.Read, fd, iovs, count, out)),
     fd_write: (fd: number, iovs: number, count: number, out: number) =>
-      run(() => io(options, memory, "write", fd, iovs, count, out)),
+      run(() => io(options, memory, ThreadOp.Write, fd, iovs, count, out)),
     fd_pread: (fd: number, iovs: number, count: number, position: bigint, out: number) =>
-      run(() => io(options, memory, "read", fd, iovs, count, out, position)),
+      run(() => io(options, memory, ThreadOp.Read, fd, iovs, count, out, position)),
     fd_pwrite: (fd: number, iovs: number, count: number, position: bigint, out: number) =>
-      run(() => io(options, memory, "write", fd, iovs, count, out, position)),
+      run(() => io(options, memory, ThreadOp.Write, fd, iovs, count, out, position)),
     fd_seek: (fd: number, offset: bigint, whence: number, out: number) =>
       run(() => seek(options, memory, fd, offset, whence, out)),
     fd_tell: (fd: number, out: number) =>
-      run(() => numeric(options, memory, { kind: "tell", fd: fd >>> 0 }, out, 8)),
+      run(() => numeric(options, memory, { kind: ThreadOp.Tell, fd: fd >>> 0 }, out, 8)),
     fd_fdstat_get: (fd: number, out: number) => run(() => fdstat(options, memory, fd, out)),
     fd_filestat_get: (fd: number, out: number) => run(() => stat(options, memory, fd, out)),
     fd_close: (fd: number) =>
       run(() => {
-        const result = options.lane.call({ kind: "close", fd: fd >>> 0 });
+        const result = options.lane.call({ kind: ThreadOp.Close, fd: fd >>> 0 });
         return result.kind === "error" ? result.errno : 0;
       }),
     proc_exit: (code: number) => guestProcExit(code, options.terminal),
@@ -295,7 +301,7 @@ export function guestImports(
 ): WebAssembly.Imports {
   const wasi = wasiImports(options);
   const spawn = (startArg: number): number => {
-    const result = options.lane.call({ kind: "spawn", startArg: startArg >>> 0 });
+    const result = options.lane.call({ kind: ThreadOp.Spawn, startArg: startArg >>> 0 });
     if (result.kind === "error") return -result.errno;
     if (typeof result.value !== "number" || result.value <= 0 || result.value > 0x1fffffff)
       throw new Error("thread dispatcher did not create a valid TID");
@@ -316,24 +322,28 @@ function importValue(
   wasi: Record<string, GuestFunction>,
   spawn: (startArg: number) => number,
 ): WebAssembly.ImportValue {
-  if (entry.kind === "memory" && entry.module === "env" && entry.name === "memory")
+  if (
+    entry.kind === WasmJsKind.Memory &&
+    entry.module === WasmImportModule.Env &&
+    entry.name === WASM_MEMORY_NAME
+  )
     return options.memory;
   if (entry.kind !== "function")
     throw new TypeError(`unsupported thread import ${entry.module}.${entry.name}`);
-  if (entry.module === "wasi_snapshot_preview1" && objectHasOwn(wasi, entry.name))
+  if (entry.module === WasmImportModule.WasiPreview1 && objectHasOwn(wasi, entry.name))
     return wasi[entry.name]!;
   if (entry.module === "wasi" && entry.name === "thread-spawn") return spawn;
-  if (entry.module === "runtime_proc" && entry.name === "exec") return () => -58;
+  if (entry.module === WasmImportModule.RuntimeProc && entry.name === "exec") return () => -58;
   if (
-    entry.module === "runtime_proc" &&
-    (entry.name === "fork_begin" || entry.name === "fork_exit")
+    entry.module === WasmImportModule.RuntimeProc &&
+    (entry.name === WasmForkImport.Begin || entry.name === WasmForkImport.Exit)
   )
     return () => -52;
-  if (entry.module === "runtime_proc" && entry.name === "fork_restore")
+  if (entry.module === WasmImportModule.RuntimeProc && entry.name === WasmForkImport.Restore)
     return () => {
       throw new Error("fork_restore is unsupported on the thread route");
     };
-  if (entry.module === "runtime_proc" && objectHasOwn(options.interrupt, entry.name))
+  if (entry.module === WasmImportModule.RuntimeProc && objectHasOwn(options.interrupt, entry.name))
     return options.interrupt[entry.name]!;
   throw new TypeError(`unsupported thread import ${entry.module}.${entry.name}`);
 }

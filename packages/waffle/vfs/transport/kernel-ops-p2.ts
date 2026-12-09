@@ -18,6 +18,7 @@ import {
   VfsOpcode,
   type LaneView,
 } from "./lane-layout.js";
+import { OfdResourceKind } from "../kernel/ofd.js";
 
 export interface Phase2OpRequest {
   readonly opcode: number;
@@ -149,7 +150,7 @@ async function handleFcntlLock(
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
   const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_LOCK);
-  if (entry.ofd.resource.kind !== "vfs") {
+  if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "fcntl record locks require a VFS file descriptor");
   }
   const cmd = req.flags & 0xff;

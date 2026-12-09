@@ -7,6 +7,7 @@ import {
   runtimeInterpreterLaunchers,
   type CommandOwner,
 } from "./browser/command-owner.js";
+import { InterruptProfile } from "./core/interrupt-profile.js";
 import { programFsOwners } from "./programs/fs-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
 import {
@@ -797,7 +798,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
                 },
                 (bytes) => {
                   threadDecl = inspectThreadSource(bytes);
-                  return threadDecl ? "supervised-thread" : "ordinary";
+                  return threadDecl ? InterruptProfile.Supervised : InterruptProfile.Ordinary;
                 },
               );
               if (threadDecl) declareThreadModule(compiled, threadDecl);
@@ -900,7 +901,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           bytes,
           (snapshot) => {
             threaded = inspectThreadSource(snapshot);
-            return threaded ? "supervised-thread" : "ordinary";
+            return threaded ? InterruptProfile.Supervised : InterruptProfile.Ordinary;
           },
           { alreadyOwned: typeof ownedSource !== "function" },
         );

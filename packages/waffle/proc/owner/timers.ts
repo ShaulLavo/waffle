@@ -27,6 +27,8 @@ import {
   stopsByDefault,
   wakeParkWord,
   type SignalMaskChange,
+  SignalAction,
+  SignalDispositionOutcome,
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import {
@@ -404,11 +406,11 @@ export class OwnerTimerStore {
   ): number {
     const target = liveRows[0]!;
     const action = publishSignal(target.signals.signalState, Signal.SIGALRM);
-    if (action === "sealed") {
+    if (action === SignalAction.SEALED) {
       this.cancelProcessTimers(logicalPid);
       return 0;
     }
-    if (action === "default") {
+    if (action === SignalAction.DEFAULT) {
       const fatalPids = claimFatalForLogical(root, target, liveRows, Signal.SIGALRM);
       this.cancelProcessTimers(logicalPid);
       notifyFatalRows(root, liveRows, Signal.SIGALRM);
@@ -416,7 +418,7 @@ export class OwnerTimerStore {
       if (fatalPids.length > 0) this.callbacks.onFatal?.(root, fatalPids, Signal.SIGALRM);
       return Signal.SIGALRM;
     }
-    if (action === "handled") {
+    if (action === SignalAction.HANDLED) {
       notifyHandledRow(root, target, Signal.SIGALRM);
       wakeDirectory(root.directory);
     }
@@ -645,16 +647,16 @@ export class OwnerTimerStore {
       entry.signo,
       target.signals.interrupt,
     );
-    if (action === "sealed") {
+    if (action === SignalAction.SEALED) {
       this.cancelProcessTimers(logicalPid);
       return;
     }
-    if (action === "ignore") {
+    if (action === SignalAction.IGNORE) {
       // SIGCONT always resumes a stopped process at generation even when SIG_IGN or SIG_DFL.
       if (entry.signo === Signal.SIGCONT) resumeLogicalStop(root, logicalPid, liveRows);
       return;
     }
-    if (action === "default") {
+    if (action === SignalAction.DEFAULT) {
       const fatalPids = claimFatalForLogical(root, target, liveRows, entry.signo);
       this.cancelProcessTimers(logicalPid);
       notifyFatalRows(root, liveRows, entry.signo);
@@ -662,7 +664,7 @@ export class OwnerTimerStore {
       if (fatalPids.length > 0) this.callbacks.onFatal?.(root, fatalPids, entry.signo);
       return;
     }
-    if (action === "stop") {
+    if (action === SignalAction.STOP) {
       const sid = controlLoad(target.membership, 1);
       const pgid = controlLoad(target.membership, 0);
       if (
@@ -687,7 +689,7 @@ export class OwnerTimerStore {
     if (entry.signo === Signal.SIGCONT) {
       resumeLogicalStop(root, logicalPid, liveRows);
     }
-    if (action === "handled") {
+    if (action === SignalAction.HANDLED) {
       notifyHandledRow(root, target, entry.signo);
       wakeDirectory(root.directory);
     }
@@ -738,14 +740,14 @@ export class OwnerTimerStore {
     logicalPid: number,
     signo: number,
     disposition: number,
-    outcome: "none" | "fatal" | "stop",
+    outcome: SignalDispositionOutcome,
   ): void {
-    if (outcome === "fatal") {
+    if (outcome === SignalDispositionOutcome.FATAL) {
       this.cancelProcessTimers(logicalPid);
       return;
     }
     const discards =
-      outcome === "stop" ||
+      outcome === SignalDispositionOutcome.STOP ||
       disposition === SignalDisposition.IGNORE ||
       (disposition === SignalDisposition.DEFAULT &&
         !defaultSignalTerminates(signo) &&
@@ -840,7 +842,7 @@ export class OwnerTimerStore {
         this.pruneEmpty(logicalPid, proc);
       }
       const action = publishSignal(targetRow.signals.signalState, Signal.SIGALRM);
-      if (action === "default") {
+      if (action === SignalAction.DEFAULT) {
         const winner = claimOutcome(targetRow.signals.outcome, {
           kind: "signaled",
           code: Signal.SIGALRM,

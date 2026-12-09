@@ -1,3 +1,10 @@
+import {
+  WASM_MEMORY_NAME,
+  WasmCustomSection,
+  WasmImportKind,
+  WasmImportModule,
+  WasmValType,
+} from "./wasm-format.ts";
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts";
 import { pages, SharedMemoryAdmissionError, type WasmPages } from "./reservations.js";
 
@@ -74,21 +81,21 @@ function imported(reader: Reader, result: MemoryDeclaration[]): void {
   reader.name();
   reader.name();
   switch (reader.byte()) {
-    case 0:
+    case WasmImportKind.Function:
       reader.u32();
       return;
-    case 1:
+    case WasmImportKind.Table:
       reader.byte();
       limits(reader, false);
       return;
-    case 2:
+    case WasmImportKind.Memory:
       result.push(memory(reader, "imported"));
       return;
-    case 3:
+    case WasmImportKind.Global:
       reader.byte();
       reader.byte();
       return;
-    case 4:
+    case WasmImportKind.Tag:
       reader.byte();
       reader.u32();
       return;
@@ -215,7 +222,8 @@ function threadSections(data: Uint8Array): Map<number, Uint8Array> | undefined {
     if (id) sections.set(id, body);
     else {
       const custom = text(new Reader(body));
-      if (custom === "dylink.0" || custom === "dylink") return undefined;
+      if (custom === WasmCustomSection.Dylink0 || custom === WasmCustomSection.Dylink)
+        return undefined;
     }
   }
   return sections;
@@ -249,8 +257,8 @@ export class UnsupportedThreadImportError extends WebAssembly.CompileError {
   }
 }
 function threadImportParameters(value: ThreadFunctionImport): readonly number[] {
-  if (value.module === "wasi" && value.name === "thread-spawn") return [0x7f];
-  if (value.module === "wasi_snapshot_preview1" && Object.hasOwn(threadSignatures, value.name))
+  if (value.module === "wasi" && value.name === "thread-spawn") return [WasmValType.I32];
+  if (value.module === WasmImportModule.WasiPreview1 && Object.hasOwn(threadSignatures, value.name))
     return threadSignatures[value.name]!;
   throw new UnsupportedThreadImportError(value.module, value.name);
 }
@@ -270,8 +278,8 @@ export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration |
   if (
     memories.length !== 1 ||
     !importedMemory ||
-    importedMemory.module !== "env" ||
-    importedMemory.name !== "memory" ||
+    importedMemory.module !== WasmImportModule.Env ||
+    importedMemory.name !== WASM_MEMORY_NAME ||
     importedMemory.declaration.kind !== "shared"
   )
     fail();

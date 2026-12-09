@@ -383,3 +383,10 @@ export function checkedKillSignal(signal: number): number {
   if (signal === 0) return 0;
   return checkedSignal(signal);
 }
+
+/** Which shape of observation a process outcome is read through. */
+export const ObservationSourceKind = {
+  DIRECTORY: "directory",
+  DIRECTORY_PRESET: "directory-preset",
+  STANDALONE: "standalone",
+} as const;
