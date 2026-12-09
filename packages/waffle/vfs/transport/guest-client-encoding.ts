@@ -1,4 +1,4 @@
-import { atomicsLoad, Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
+import { atomicsLoad, atomicsWait, Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js";
 import { type CallerContext, type PathStat, LockStyle } from "../types.js";
@@ -10,6 +10,7 @@ import {
   openOptionFlags,
   ReplyFlagBit,
   WORD_NAMESPACE_EPOCH,
+  WORD_WAIT_SEQ,
 } from "./lane-layout.js";
 
 const NativeRangeError = RangeError;
@@ -112,6 +113,19 @@ export function createSlotTableCells(sab: SharedArrayBuffer | undefined): Int32A
     );
   }
   return new Int32ArrayConstructor(sab);
+}
+
+/**
+ * Whether this realm may block on lane `ctrl`. A browser page's main thread may not; Workers and
+ * server runtimes may. A zero-timeout wait on the lane's wait word answers without waiting.
+ */
+export function laneCanBlock(ctrl: Int32Array): boolean {
+  try {
+    atomicsWait(ctrl, WORD_WAIT_SEQ, atomicsLoad(ctrl, WORD_WAIT_SEQ), 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function pollActive(control: SyncWaitControl): { readonly error: unknown } | undefined {

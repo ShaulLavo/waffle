@@ -29,6 +29,7 @@ import { EBADF } from "../../core/control/errno.js";
 import { FD_FLAG_CLOEXEC, type GenerationStep, type SlotDescription } from "../kernel/ofd.js";
 import type { SharedSlotSnapshot, SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
+import { laneCanBlock } from "../transport/guest-client-encoding.js";
 import type { GrantRequirement } from "../transport/grant-requirements.js";
 import {
   describeSlot,
@@ -534,7 +535,7 @@ export function createVfsDescriptorControl(
       }
     },
     slotGeneration: (kernelFd) => client.slotGeneration(kernelFd),
-    canBlock: () => client.canBlock(),
+    canBlock: () => laneCanBlock(client.view.ctrl),
     readSlot: (handle) => {
       const info = host.inspectOpenHandle(handle);
       if (!info) return SLOT_CLOSED;
