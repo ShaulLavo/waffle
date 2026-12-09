@@ -11,7 +11,7 @@ import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
   formatSourceSums,
-  REQUIRED_WASM_BUILD_TOOLS,
+  wasmBuildToolsAt,
   sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
   type CorrespondingSourceManifest,
@@ -26,7 +26,7 @@ import {
 } from "./publish-programs-npm.ts";
 
 const repository = resolve(import.meta.dirname, "..");
-const requiredWasmTools = REQUIRED_WASM_BUILD_TOOLS;
+const requiredWasmTools = wasmBuildToolsAt(repository);
 
 function identity(bytes: Uint8Array) {
   return { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };

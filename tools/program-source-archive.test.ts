@@ -20,12 +20,14 @@ import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
   ensurePinnedUpstreamPayloads,
+  importedToolPaths,
   prepareExtractedOfflineBuild,
   readDeterministicTarGz,
   readDeterministicTarGzEntries,
   reconstructFromSourceArchive,
   REQUIRED_WASM_BUILD_TOOLS,
   sourceArchiveFilename,
+  wasmBuildToolsAt,
   verifyCorrespondingSourceArchive,
   verifyCorrespondingSourceBytes,
   type CorrespondingSourceManifest,
@@ -1737,6 +1739,24 @@ describe("content-addressed corresponding source archive", () => {
     expect(parsed.symlinks.get(longUtf8Symlink)).toBe(longUtf8Target);
   });
 
+  test("tool imports are derived transitively from the archived sources", () => {
+    const sources = new Map([
+      ["tools/a.ts", 'import { b } from "./b.ts";\nimport x from "node:fs";\n'],
+      ["tools/b.ts", 'export { c } from "./c.ts";\nimport "../packages/waffle/p.ts";\n'],
+      ["tools/c.ts", "export const c = 1;\n"],
+      ["tools/unrelated.ts", 'import "./d.ts";\n'],
+    ]);
+    const read = (path: string) => {
+      const text = sources.get(path);
+      return text === undefined ? undefined : Buffer.from(text);
+    };
+    expect(importedToolPaths(["tools/a.ts", "packages/waffle/package.json"], read)).toEqual([
+      "tools/b.ts",
+      "tools/c.ts",
+    ]);
+    expect(importedToolPaths(["tools/c.ts"], read)).toEqual([]);
+  });
+
   test("a tracked link among the build tools is archived as the bytes of its target and the tools load from the extracted archive", async () => {
     const repo = resolve(scratch, "linked-tool-repo");
     mkdirSync(resolve(repo, "packages/sample"), { recursive: true });
@@ -2367,7 +2387,7 @@ describe("content-addressed corresponding source archive", () => {
     const pkgDir = resolve(repo, "packages/c-guest");
     mkdirSync(resolve(pkgDir, "src"), { recursive: true });
     mkdirSync(resolve(pkgDir, "dist"), { recursive: true });
-    for (const rel of REQUIRED_WASM_BUILD_TOOLS.concat(["packages/waffle/LICENSE"])) {
+    for (const rel of wasmBuildToolsAt(repository).concat(["packages/waffle/LICENSE"])) {
       mkdirSync(resolve(repo, rel, ".."), { recursive: true });
       cpSync(resolve(repository, rel), resolve(repo, rel), { dereference: true });
     }

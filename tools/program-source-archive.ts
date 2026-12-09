@@ -80,12 +80,46 @@ export const REQUIRED_WASM_BUILD_TOOLS = [
   "tools/program-build-tools.ts",
   "tools/program-fork-verifier.ts",
   "tools/program-fork-wasm.ts",
-  "tools/wasm-format.ts",
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
   "packages/waffle/package.json",
 ].concat(Array.from(wasiLibcBuildInputs, (path) => `packages/waffle/${path}`));
+
+const TOOL_SIBLING_IMPORT = /\b(?:from|import)\s+["']\.\/([\w.-]+\.ts)["']/g;
+
+/**
+ * The sibling tools that `paths` import, transitively. An archive must carry exactly what its own
+ * tools load: a tool that predates a shared module never imported it, so a release archived before
+ * that module existed stays valid, while a newer archive that drops it is rejected.
+ */
+export function importedToolPaths(
+  paths: readonly string[],
+  read: (path: string) => Uint8Array | undefined,
+): string[] {
+  const seen = new Set<string>(paths);
+  const imported: string[] = [];
+  const pending = Array.from(paths);
+  for (let path = pending.pop(); path !== undefined; path = pending.pop()) {
+    const bytes = path.startsWith("tools/") ? read(path) : undefined;
+    if (!bytes) continue;
+    const source = Buffer.from(bytes).toString("utf8");
+    for (const match of source.matchAll(TOOL_SIBLING_IMPORT)) {
+      const sibling = `tools/${match[1]}`;
+      if (seen.has(sibling)) continue;
+      seen.add(sibling);
+      imported.push(sibling);
+      pending.push(sibling);
+    }
+  }
+  return imported;
+}
+
+/** The Wasm build tools of the checkout at `repoRoot`: the required list plus what those tools import. */
+export function wasmBuildToolsAt(repoRoot: string): string[] {
+  const read = (path: string) => readFileSync(resolve(repoRoot, path));
+  return REQUIRED_WASM_BUILD_TOOLS.concat(importedToolPaths(REQUIRED_WASM_BUILD_TOOLS, read));
+}
 
 export interface FileDigestRecord {
   readonly path: string;
@@ -2227,7 +2261,9 @@ function assertBuildInputCompleteness(
   );
   const hasWasm = hasWasmArtifacts(expectedArtifacts);
   if (hasWasm) {
-    for (const required of REQUIRED_WASM_BUILD_TOOLS) {
+    const archivedTool = (path: string) => entries.get(`repo/${path}`);
+    const imported = importedToolPaths(REQUIRED_WASM_BUILD_TOOLS, archivedTool);
+    for (const required of REQUIRED_WASM_BUILD_TOOLS.concat(imported)) {
       assert.ok(
         inputPaths.has(required),
         `${packageName}: corresponding source missing required Wasm build input ${required}`,
