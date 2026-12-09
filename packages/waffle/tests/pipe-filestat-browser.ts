@@ -5,7 +5,6 @@ import {
   assertStdioKinds,
   assertPipeStdio,
 } from "./fixtures/fd-kind-cases.js";
-import { realmCanBlock } from "../core/descriptors.js";
 import { Wasi } from "../core/wasi.js";
 import {
   createTestVfsPair as createFilesystemConnection,
@@ -65,7 +64,7 @@ function assertKernelTableMatchesRealm(fs: MemFS): void {
     if (!String(error).includes("needs a realm that can block")) throw error;
     refused = true;
   }
-  if (refused === realmCanBlock()) {
+  if (refused === fs.descriptorControl!.canBlock()) {
     throw new Error(`kernel-attached table ${refused ? "refused" : "accepted"} in this realm`);
   }
 }

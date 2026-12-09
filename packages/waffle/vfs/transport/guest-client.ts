@@ -218,6 +218,20 @@ export class VfsGuestClient {
     return status === SLOT_CLOSED ? undefined : status;
   }
 
+  /**
+   * Whether this realm may block on the lane. A browser page's main thread may not; Workers and
+   * server runtimes may. A zero-timeout wait on the lane's wait word answers without waiting.
+   */
+  canBlock(): boolean {
+    const ctrl = this.view.ctrl;
+    try {
+      atomicsWait(ctrl, WORD_WAIT_SEQ, atomicsLoad(ctrl, WORD_WAIT_SEQ), 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Slot `fd`'s current seqlock generation, or `undefined` without a slot table. */
   slotGeneration(fd: number): number | undefined {
     if (!this.slotTableCells) return undefined;

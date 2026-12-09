@@ -4,7 +4,7 @@ import {
   DeviceEndpoint,
   describeResource,
   descriptorKernelFd,
-  realmCanBlock,
+  DescriptorTable,
   type Stream,
 } from "../core/descriptors.js";
 import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../core/rights.js";
@@ -239,12 +239,17 @@ test("socket drop subscribers never see pipe, terminal or device slot drops", as
   }
 });
 
-test("only a realm that can block in Atomics.wait may hold a kernel-attached descriptor table", () => {
-  // Bun's main thread blocks; a browser page's main thread throws, as this stub does.
-  expect(realmCanBlock()).toBe(true);
-  const pageWait = (): never => {
-    throw new TypeError("Atomics.wait cannot be called in this context");
-  };
-  expect(realmCanBlock(pageWait)).toBe(false);
-  expect(realmCanBlock()).toBe(true);
+test("only a realm that can block on its lane may hold a kernel-attached descriptor table", () => {
+  withSiblingLanes((a) => {
+    const control = a.fs.descriptorControl!;
+    // Bun's main thread blocks; a browser page's main thread cannot.
+    expect(control.canBlock()).toBe(true);
+    const table = new DescriptorTable();
+    expect(() => table.attachKernelControl({ ...control, canBlock: () => false })).toThrow(
+      "needs a realm that can block",
+    );
+    expect(table.get(0)).toBeUndefined();
+    table.attachKernelControl(control);
+    table.dispose();
+  });
 });

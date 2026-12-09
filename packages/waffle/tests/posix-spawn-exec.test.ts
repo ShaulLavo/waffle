@@ -3830,6 +3830,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         describeGrant: () => -8,
         narrowGrant: () => -8,
         installEndpoint: () => -8,
+        canBlock: () => true,
       });
       parentTable.addAt(3, new OpenDescription({ kind: "directory", handle: rootKfd }), {
         rightsBase: RIGHTS_ALL,

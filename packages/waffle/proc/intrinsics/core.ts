@@ -17,7 +17,6 @@ export const NumberConstructor = Number;
 export const numberIsInteger = Number.isInteger;
 export const numberIsSafeInteger = Number.isSafeInteger;
 export const Int32ArrayConstructor = Int32Array;
-export const SharedArrayBufferConstructor = SharedArrayBuffer;
 export const objectFreeze = Object.freeze;
 export const objectGetPrototypeOf = Object.getPrototypeOf;
 export const reflectApply = Reflect.apply;

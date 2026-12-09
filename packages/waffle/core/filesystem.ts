@@ -457,6 +457,8 @@ export interface DescriptorControl {
   ): KernelBinding | "stale-dst" | "held-dst" | number;
   /** Kernel slot `kernelFd`'s seqlock generation, or `undefined` without a slot table. */
   slotGeneration(kernelFd: number): number | undefined;
+  /** Whether this realm can block on the control's lane, as every kernel slot call does. */
+  canBlock(): boolean;
   /** Lock-free slot read: snapshot when open, `"closed"` when cleared on an active lane, `undefined` when unattached/revoked. */
   readSlot(handle: FileHandle): SlotCacheSnapshot | SlotClosed | undefined;
   /** Publish a direct-plane hazard-pointer pin for `handle`'s kernel fd on the active lane. */

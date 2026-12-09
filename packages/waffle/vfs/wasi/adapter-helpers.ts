@@ -534,6 +534,7 @@ export function createVfsDescriptorControl(
       }
     },
     slotGeneration: (kernelFd) => client.slotGeneration(kernelFd),
+    canBlock: () => client.canBlock(),
     readSlot: (handle) => {
       const info = host.inspectOpenHandle(handle);
       if (!info) return SLOT_CLOSED;

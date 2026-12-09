@@ -1,7 +1,6 @@
 import {
   arrayAppend,
   arraySort,
-  atomicsWait,
   createAggregateError,
   descriptor,
   ErrorConstructor,
@@ -15,8 +14,6 @@ import {
   mapSize,
   mapForEach,
   objectFreeze,
-  Int32ArrayConstructor,
-  SharedArrayBufferConstructor,
 } from "../proc/intrinsics/core.ts";
 import { SlotKind } from "./slot-kind.js";
 import type {
@@ -266,25 +263,6 @@ let nextTableId = 1;
 /** WASI `EMFILE`: the kernel's descriptor table is full. */
 const WASI_EMFILE = 33;
 /** The error a refused kernel bind throws; a full kernel table reads as a full descriptor table. */
-let realmBlocks: boolean | undefined;
-/**
- * Whether this realm may block in `Atomics.wait`, probed once with a zero timeout. A browser
- * page's main thread may not; Workers and server runtimes may.
- */
-export function realmCanBlock(wait: typeof Atomics.wait = atomicsWait): boolean {
-  if (wait === atomicsWait && realmBlocks !== undefined) return realmBlocks;
-  const blocks = probeBlocking(wait);
-  if (wait === atomicsWait) realmBlocks = blocks;
-  return blocks;
-}
-function probeBlocking(wait: typeof Atomics.wait): boolean {
-  try {
-    wait(new Int32ArrayConstructor(new SharedArrayBufferConstructor(4)), 0, 1, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
 function bindFailure(bound: number): Error {
   if (bound === -WASI_EMFILE) return new RangeError("descriptor table is full");
   return new ErrorConstructor(`kernel descriptor bind failed (${bound})`);
@@ -320,7 +298,7 @@ export class DescriptorTable {
   /** Attach the kernel descriptor-control bridge for slot-cache validation and fd control. */
   attachKernelControl(control: DescriptorControl | undefined): void {
     // Kernel slot installs and closes are synchronous lane calls, so they need a realm that blocks.
-    if (control && !realmCanBlock()) {
+    if (control && !control.canBlock()) {
       throw new ErrorConstructor(
         "a kernel-attached descriptor table needs a realm that can block, such as a Worker; " +
           "this realm cannot call Atomics.wait",
