@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
-import { GroupIdentity, MemoryGroups } from "../group/state.js";
-import { MovableIdentities } from "./fixtures/group-identities.js";
+import { MemoryGroups } from "../group/state.js";
 
 function worker() {
   const worker = new Worker(new URL("./fixtures/memory-group-abi-worker.ts", import.meta.url).href);
@@ -13,13 +12,11 @@ function worker() {
 }
 
 test("full-width group pin crosses the real port, survives creator stop and settles an unpin race", async () => {
-  const identities = new MovableIdentities();
-  const groups = new MemoryGroups({ pins: 1 }, undefined, undefined, identities.probes);
+  const groups = new MemoryGroups({ pins: 1 }, undefined, undefined, { pinStart: 0xffffffff });
   const a = groups.admit(1, "d", "new");
   const b = groups.admit(2, "d", a.group);
   const c = groups.admit(3, "d", a.group);
   const owner = groups.owner(a.group)!;
-  identities.move(GroupIdentity.PIN, 0xffffffff);
   const sender = worker();
   const first = worker();
   const second = worker();
@@ -82,8 +79,10 @@ test("full-width group pin crosses the real port, survives creator stop and sett
 });
 
 test("handover commits before its reply, so creator stop in that window leaves a group pin", async () => {
-  const identities = new MovableIdentities();
-  const groups = new MemoryGroups(undefined, undefined, undefined, identities.probes);
+  let observe = (_op: number): void => {};
+  const groups = new MemoryGroups(undefined, undefined, undefined, {
+    dispatched: (op) => observe(op),
+  });
   const a = groups.admit(1, "d", "new");
   const b = groups.admit(2, "d", a.group);
   b.launch().request.port.close();
@@ -96,14 +95,14 @@ test("handover commits before its reply, so creator stop in that window leaves a
   const [, pin] = owner.request(a, GroupOp.PIN, handle!);
   new DataView(a.group.buffer()).setUint32(addr!, pin!, true);
   expect(owner.request(a, GroupOp.DETACH, handle!)).toEqual([0]);
-  identities.observeDispatch((op) => {
+  observe = (op) => {
     if (op !== GroupOp.ROUTE_GROUP) return;
     // answer() has not published this request's reply yet.
     expect(Atomics.load(new Int32Array(launched.request.reply), 0)).toBe(0);
     expect(owner.snapshot()).toMatchObject({ regions: 1, holds: 0, pins: 1 });
     a.stopped();
     committedBeforeReply = true;
-  });
+  };
   try {
     launched.request.port.postMessage({ seq: 1, op: GroupOp.ROUTE_GROUP, args: [pin!, 0, 0, 0] });
     // Wait for the owner commit, not an acknowledgment-dependent guest action.
@@ -116,7 +115,7 @@ test("handover commits before its reply, so creator stop in that window leaves a
     expect(owner.request(b, GroupOp.DETACH, handle!)).toEqual([0]);
     expect(owner.snapshot()).toMatchObject({ regions: 0, pins: 0, holds: 0 });
   } finally {
-    identities.observeDispatch(() => {});
+    observe = () => {};
     launched.request.port.close();
     a.stopped();
     b.stopped();

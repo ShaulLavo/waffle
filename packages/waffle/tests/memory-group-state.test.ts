@@ -1,18 +1,19 @@
 import { expect, test } from "bun:test";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
-import { GroupIdentity, MemoryGroups, type MemberLease } from "../group/state.js";
-import { MovableIdentities } from "./fixtures/group-identities.js";
+import { MemoryGroups, type MemberLease, type MemoryGroupProbes } from "../group/state.js";
 import { ProcessError } from "../core/control/errors.js";
 
 const MiB = 1024 * 1024;
 
-function setup(options: ConstructorParameters<typeof MemoryGroups>[0] = {}) {
-  const identities = new MovableIdentities();
+function setup(
+  options: ConstructorParameters<typeof MemoryGroups>[0] = {},
+  probes?: MemoryGroupProbes,
+) {
   const groups = new MemoryGroups(
     { stackBytes: 64 * 1024, ...options },
     undefined,
     undefined,
-    identities.probes,
+    probes,
   );
   const launched = new Set<MemberLease>();
   const join = (pid: number, to: MemberLease | "new" = "new") => {
@@ -24,7 +25,7 @@ function setup(options: ConstructorParameters<typeof MemoryGroups>[0] = {}) {
   const op = (lease: MemberLease, code: number, a = 0, b = 0, c = 0, d = 0) =>
     groups.owner(lease.group)!.request(lease, code, a, b, c, d);
   const snapshot = (lease: MemberLease) => groups.owner(lease.group)!.snapshot();
-  return { groups, identities, join, op, snapshot };
+  return { groups, join, op, snapshot };
 }
 
 const AGAIN = -6,
@@ -33,8 +34,12 @@ const AGAIN = -6,
 const MEMORY = 1,
   MODULE = 2;
 
-function publishing(options: ConstructorParameters<typeof MemoryGroups>[0] = {}) {
-  const fixture = setup(options);
+/** Starts identities near a boundary through `probes` without minting billions of ids. */
+function publishing(
+  options: ConstructorParameters<typeof MemoryGroups>[0] = {},
+  probes?: MemoryGroupProbes,
+) {
+  const fixture = setup(options, probes);
   const { op, snapshot } = fixture;
   // Freed chunks stay charged on the free list until the group ends, so compare live bytes.
   const counters = (lease: MemberLease) => {
@@ -257,10 +262,10 @@ test("repeated spawn/send/kill returns region, pin and backing counters to basel
 });
 
 test("handle exhaustion refuses before any byte or slot is charged, and never wraps", () => {
-  const { groups, identities, join, op, counters } = publishing();
+  const { groups, join, op, counters } = publishing({}, { handleStart: 0xfffffffe });
   const member = join(1);
   const [, first] = op(member, GroupOp.CREATE, 32, 16);
-  identities.move(GroupIdentity.HANDLE, 0xffffffff);
+  expect(first).toBe(0xfffffffe);
   expect(op(member, GroupOp.CREATE, 32, 16)[1]).toBe(0xffffffff);
   const before = counters(member);
   const charged = groups.budget.committed;
@@ -271,20 +276,18 @@ test("handle exhaustion refuses before any byte or slot is charged, and never wr
 });
 
 test("pin exhaustion refuses without a metadata slot", () => {
-  const { identities, join, op, counters } = publishing();
+  const { join, op, counters } = publishing({}, { pinStart: 0x100000000 });
   const member = join(1);
   const [, handle] = op(member, GroupOp.CREATE, 32, 16);
-  identities.move(GroupIdentity.PIN, 0x100000000);
   const before = counters(member);
   expect(op(member, GroupOp.PIN, handle!)[0]).toBe(AGAIN);
   expect(counters(member)).toEqual(before);
 });
 
 test("a publication token is a separate identity from its regions' handles", () => {
-  const { identities, join, op, publishMemory } = publishing();
+  const { join, op, publishMemory } = publishing({}, { tokenStart: 7000 });
   const a = join(1),
     b = join(2, a);
-  identities.move(GroupIdentity.TOKEN, 7000);
   const published = publishMemory(a);
   expect(published.token).toBe(7000);
   expect(op(b, GroupOp.OPEN, published.data, MEMORY)[0]).toBe(BADF);
@@ -314,16 +317,24 @@ test("a wrong kind takes no hold, and the owner decides kind before any byte is 
   expect(counters(a)).toEqual(before);
 });
 
-test("tokens above the signed boundary work, and exhaustion refuses before any reference", () => {
-  const { identities, join, op, counters, createMemory, publishMemory } = publishing();
-  const a = join(1),
-    b = join(2, a);
-  for (const value of [0x7fffffff, 0x80000000, 0xffffffff]) {
-    identities.move(GroupIdentity.TOKEN, value);
-    const published = publishMemory(a);
-    expect(published.token).toBe(value);
-    expect(op(b, GroupOp.OPEN, published.token, MEMORY)[0]).toBe(0);
+/** Publishes one memory per expected token from a fresh pair and opens each from the peer. */
+function publishesTokens(page: ReturnType<typeof publishing>, tokens: readonly number[]) {
+  const a = page.join(1),
+    b = page.join(2, a);
+  for (const token of tokens) {
+    const published = page.publishMemory(a);
+    expect(published.token).toBe(token);
+    expect(page.op(b, GroupOp.OPEN, published.token, MEMORY)[0]).toBe(0);
   }
+  return a;
+}
+
+test("tokens above the signed boundary work, and exhaustion refuses before any reference", () => {
+  // Tokens only count up, so the signed boundary and the last token each get their own page.
+  publishesTokens(publishing({}, { tokenStart: 0x7fffffff }), [0x7fffffff, 0x80000000]);
+  const last = publishing({}, { tokenStart: 0xffffffff });
+  const a = publishesTokens(last, [0xffffffff]);
+  const { op, counters, createMemory } = last;
   const memory = createMemory(a);
   const before = counters(a);
   expect(op(a, GroupOp.PUBLISH, MEMORY, memory.data, memory.cell, 1)[0]).toBe(AGAIN);
@@ -535,4 +546,17 @@ test("a failed stop keeps publications and budget charged until it settles", () 
   b.stopped();
   expect(owner.snapshot()).toMatchObject({ published: 0, regions: 0 });
   expect(groups.budget.committed).toBe(0);
+});
+
+test("identity start seeds accept 1 through 2^32 and reject anything else", () => {
+  for (const start of [1, 0xffffffff, 0x100000000])
+    for (const name of ["tokenStart", "handleStart", "pinStart"] as const)
+      expect(
+        () => new MemoryGroups(undefined, undefined, undefined, { [name]: start }),
+      ).not.toThrow();
+  for (const start of [Number.NaN, 1.5, 0, -1, 0x100000001, Number.POSITIVE_INFINITY])
+    for (const name of ["tokenStart", "handleStart", "pinStart"] as const)
+      expect(() => new MemoryGroups(undefined, undefined, undefined, { [name]: start })).toThrow(
+        RangeError,
+      );
 });

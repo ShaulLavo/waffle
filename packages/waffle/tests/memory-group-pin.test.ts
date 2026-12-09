@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
-import { GroupIdentity, MemoryGroups, type MemberLease } from "../group/state.js";
-import { MovableIdentities } from "./fixtures/group-identities.js";
+import { MemoryGroups, type MemberLease } from "../group/state.js";
 import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js";
 
 function fixture(
@@ -115,12 +114,13 @@ test("group-local numeric pin ids never select another group's state, including 
 });
 
 test("conversion consumes no id or quota and preserves exhaustion refusal", () => {
-  const identities = new MovableIdentities();
-  using f = fixture({}, new MemoryGroups({ pins: 1 }, undefined, undefined, identities.probes));
+  using f = fixture(
+    {},
+    new MemoryGroups({ pins: 1 }, undefined, undefined, { pinStart: 0xfffffffe }),
+  );
   const a = f.join(1);
   const b = f.join(2, a);
   const [, handle] = f.op(a, GroupOp.CREATE, 32, 16);
-  identities.move(GroupIdentity.PIN, 0xfffffffe);
   const [, pin] = f.op(a, GroupOp.PIN, handle!);
   expect(pin).toBe(0xfffffffe);
   const before = f.owner(a).snapshot();
