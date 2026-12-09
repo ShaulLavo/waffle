@@ -485,10 +485,11 @@ export class BrowserProcessBroker {
     if (this.suspended) throw new Error("Process broker is disposed");
     const transport = this.transport.get(context.pid);
     const command = transport && this.commands.contains(transport);
-    if (command) {
-      this.admission.traceProcess(context, "launching");
-      this.commands.checkAdmission(transport);
-    }
+    this.admission.traceProcess(context, "launching");
+    // The observer may have disposed the broker. Refuse before taking launch authority,
+    // since disposal waits on every launch registered after its suspension.
+    if (this.suspended) throw new Error("Process broker is disposed");
+    if (command) this.commands.checkAdmission(transport);
     this.acquireObservation(context.observation, true);
     const observation = this.observationOwners.get(context.pid);
     const nativeReturned = this.nativeLaunchReturns.get(context.pid) ?? observation?.acquire();
@@ -519,7 +520,6 @@ export class BrowserProcessBroker {
       return this.options.launch(context);
     };
     if (nativeReturned) this.nativeLaunchReturns.set(context.pid, nativeReturned);
-    if (!command) this.admission.traceProcess(context, "launching");
     const launch = this.launchState(context);
     launch.active = true;
     this.launches.add(context.pid);
