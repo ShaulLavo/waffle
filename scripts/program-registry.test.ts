@@ -33,11 +33,28 @@ interface Stored {
   readonly bytes: Uint8Array;
   readonly contentType: string | null;
   readonly cacheControl: string | null;
+  readonly contentEncoding?: string;
 }
 
-function compressesOnWire(object: Stored, request: Request): boolean {
-  const accepts = request.headers.get("accept-encoding") ?? "";
-  return /\bgzip\b/.test(accepts) && !(object.contentType === mediaType.archive);
+function acceptsGzip(request: Request): boolean {
+  return /\bgzip\b/.test(request.headers.get("accept-encoding") ?? "");
+}
+
+/** Like R2: a stored Content-Encoding is sent as-is to clients that accept it and decoded for the
+ * rest, and text and JSON without one are compressed on the wire for clients that accept gzip. */
+function encodedResponse(object: Stored, gzip: boolean, headers: Record<string, string>): Response {
+  if (object.contentEncoding && !gzip)
+    return new Response(Bun.gunzipSync(object.bytes), { headers });
+  if (object.contentEncoding) {
+    return new Response(object.bytes, {
+      headers: { ...headers, "content-encoding": object.contentEncoding },
+    });
+  }
+  if (!gzip || object.contentType === mediaType.archive)
+    return new Response(object.bytes, { headers });
+  return new Response(Bun.gzipSync(object.bytes), {
+    headers: { ...headers, "content-encoding": "gzip" },
+  });
 }
 
 /** An in-memory bucket with R2's create-only PutObject semantics. */
@@ -69,10 +86,7 @@ function fakeBucket() {
       const headers: Record<string, string> = {};
       if (object.contentType) headers["content-type"] = object.contentType;
       if (object.cacheControl) headers["cache-control"] = object.cacheControl;
-      // Like R2, compress text on the wire whenever the client accepts gzip.
-      if (!compressesOnWire(object, request)) return new Response(object.bytes, { headers });
-      headers["content-encoding"] = "gzip";
-      return new Response(Bun.gzipSync(object.bytes), { headers });
+      return encodedResponse(object, acceptsGzip(request), headers);
     },
   });
   return { server, objects, puts, endpoint: `http://127.0.0.1:${server.port}/bucket` };
@@ -182,6 +196,21 @@ describe("registry publication", () => {
     await expect(
       publishRelease(assets, { endpoint: bucket.endpoint, ...credentials }, npmRuntime),
     ).rejects.toThrow(/already exists with different bytes/);
+    bucket.objects.set(key, original!);
+
+    // A pre-existing archive stored gzipped with a Content-Encoding decodes to the declared bytes,
+    // but clients would decode the archive's own gzip, so it is refused.
+    const archiveKey = releaseKey(tag, "waffle-os-sed-0.0.92.tgz");
+    const archive = bucket.objects.get(archiveKey)!;
+    bucket.objects.set(archiveKey, {
+      ...archive,
+      bytes: Bun.gzipSync(archive.bytes),
+      contentEncoding: "gzip",
+    });
+    await expect(
+      publishRelease(assets, { endpoint: bucket.endpoint, ...credentials }, npmRuntime),
+    ).rejects.toThrow(/waffle-os-sed-0\.0\.92\.tgz: content-encoding/);
+    bucket.objects.set(archiveKey, archive);
   });
 
   test("refuses a release packed for another origin or with changed bytes", () => {

@@ -18,6 +18,7 @@ import { releaseSums, runtimeReleaseUrl, type ReleaseManifest } from "./program-
 import {
   catalogByteLimit,
   immutableCacheControl,
+  mediaType,
   mediaTypeFor,
   programReleaseOrigin,
   registry,
@@ -200,14 +201,12 @@ export async function uploadOnce(
   return uploadOutcome.identical;
 }
 
-/** Reads the stored object: R2 compresses text on the wire when the client accepts gzip, and
- * that transfer encoding is not the object's metadata. */
+/** Reads an object back as a consumer does. R2 compresses text and JSON on the wire when the
+ * client accepts gzip, and fetch decodes it, so `sha256` covers the bytes consumers see. R2 never
+ * compresses archives on the wire, so an archive's Content-Encoding can only be stored metadata,
+ * which would make clients decode the archive's own gzip bytes. */
 async function readBack(origin: RegistryOrigin, object: RegistryObject): Promise<void> {
-  const response = await origin.request(object.key, {
-    method: "GET",
-    headers: { "accept-encoding": "identity" },
-  });
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const { response, bytes } = await origin.get(object.key);
   assert.equal(response.status, httpStatus.ok, `${object.key}: readback HTTP ${response.status}`);
   assert.equal(sha256(bytes), object.sha256, `${object.key}: readback bytes differ`);
   assert.equal(response.headers.get("content-type"), object.contentType, `${object.key}: type`);
@@ -216,6 +215,7 @@ async function readBack(origin: RegistryOrigin, object: RegistryObject): Promise
     immutableCacheControl,
     `${object.key}: cache`,
   );
+  if (object.contentType !== mediaType.archive) return;
   assert.equal(response.headers.get("content-encoding"), null, `${object.key}: content-encoding`);
 }
 
