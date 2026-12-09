@@ -1,3 +1,4 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { allocateSharedControl } from "../memory/control.js";
 import type {
@@ -242,6 +243,10 @@ interface Publication {
 }
 
 /** Issues u32 identities that never wrap or repeat. Callers refuse on `exhausted` before charging. */
+/** Whether a memory group still admits members; a sealed group never reopens. */
+const GroupAdmission = objectFreeze({ OPEN: "open", SEALED: "sealed" } as const);
+type GroupAdmission = (typeof GroupAdmission)[keyof typeof GroupAdmission];
+
 class IdentityCounter {
   private next = 1;
   get exhausted(): boolean {
@@ -312,7 +317,7 @@ export class MemoryGroupOwner {
   private readonly handles = new IdentityCounter();
   private readonly pinIds = new IdentityCounter();
   private ended = false;
-  private admission: "open" | "sealed" | { readonly member: Member } = "open";
+  private admission: GroupAdmission | { readonly member: Member } = GroupAdmission.OPEN;
   /** Only private incarnation records survive reusable slot release. No guest memory aliases. */
   private readonly retiredWaits: Int32Array[] = [];
   /** Unproven exits. They outlive group end: the backing is retired once they drain. */
@@ -396,7 +401,7 @@ export class MemoryGroupOwner {
   /** W1: reserve a member slot before any Worker exists. */
   reserve(pid: number): MemberLease {
     if (this.ended) throw new ProcessError(ProcessErrno.SRCH, "memory group has ended");
-    if (this.admission !== "open")
+    if (this.admission !== GroupAdmission.OPEN)
       throw new ProcessError(ProcessErrno.NOTSUP, "memory group admission is closed");
     this.reconcile();
     if (this.bypassed)
@@ -518,7 +523,7 @@ export class MemoryGroupOwner {
     if (
       this.ended ||
       this.bypassed ||
-      this.admission !== "open" ||
+      this.admission !== GroupAdmission.OPEN ||
       !this.receives(member) ||
       this.members.some((entry) => entry !== undefined && entry !== member)
     )
@@ -527,7 +532,8 @@ export class MemoryGroupOwner {
     this.admission = closing;
     return {
       rollback: () => {
-        if (this.admission === closing && this.receives(member)) this.admission = "open";
+        if (this.admission === closing && this.receives(member))
+          this.admission = GroupAdmission.OPEN;
       },
     };
   }
@@ -918,8 +924,13 @@ export class MemoryGroupOwner {
       )
         return;
     }
-    if (this.admission !== "sealed" && this.terminalAdmission && !this.terminalAdmission()) return;
-    this.admission = "sealed";
+    if (
+      this.admission !== GroupAdmission.SEALED &&
+      this.terminalAdmission &&
+      !this.terminalAdmission()
+    )
+      return;
+    this.admission = GroupAdmission.SEALED;
     for (let index = 0; index < this.members.length; index++)
       this.closeMemberWait(this.members[index]);
     for (let index = 0; index < this.retiredWaits.length; index++)

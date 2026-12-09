@@ -1,3 +1,4 @@
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK, FDFLAG_SYNC } from "../../core/fd-flags.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import {
@@ -34,6 +35,9 @@ import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
 
 /** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
+/** Marks a walk step that consumed its path part itself, so no further outcome applies. */
+const WalkStep = objectFreeze({ CONSUMED: "consumed" } as const);
+
 export const StageGuestFdFlag = {
   IS_VFS: 1 << 0,
   IS_MACHINE_ID: 1 << 1,
@@ -285,12 +289,14 @@ class StagedNamespaceWalker {
       return undefined;
     }
     const virtualResult = await this.tryVirtualEntry(part);
-    if (virtualResult === "consumed") return undefined;
+    if (virtualResult === WalkStep.CONSUMED) return undefined;
     if (virtualResult !== undefined) return virtualResult;
     return this.stepPhysical(part);
   }
 
-  private async tryVirtualEntry(part: string): Promise<WalkOutcome | "consumed" | undefined> {
+  private async tryVirtualEntry(
+    part: string,
+  ): Promise<WalkOutcome | typeof WalkStep.CONSUMED | undefined> {
     if (await this.isDevDir()) {
       if (part === SyntheticName.NULL) {
         if (!this.isFinal()) throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
@@ -305,7 +311,7 @@ class StagedNamespaceWalker {
     return undefined;
   }
 
-  private async enterFdAlias(guestFd: number): Promise<WalkOutcome | "consumed"> {
+  private async enterFdAlias(guestFd: number): Promise<WalkOutcome | typeof WalkStep.CONSUMED> {
     const spec = this.ctx.guestFds.get(guestFd);
     if (!spec) throw new VfsErrnoError(Errno.ENOENT, `Descriptor ${guestFd} is not open`);
     if (this.isFinal()) {
@@ -339,7 +345,7 @@ class StagedNamespaceWalker {
       record,
       fromAlias: true,
     };
-    return "consumed";
+    return WalkStep.CONSUMED;
   }
 
   private async stepUp(): Promise<void> {
