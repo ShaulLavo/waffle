@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
@@ -100,6 +101,7 @@ class IdentityFixtureWorker {
             logical.push(processIdentity);
           }
           if (identity) entered.push(identity);
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {};

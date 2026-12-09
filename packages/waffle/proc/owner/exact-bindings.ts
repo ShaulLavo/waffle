@@ -2,6 +2,7 @@ import {
   DescriptorTable,
   OpenDescription,
   descriptorKernelFd,
+  isKernelSocket,
   descriptorSlotAccess,
   type Descriptor,
 } from "../../core/descriptors.js";
@@ -164,12 +165,11 @@ function exportableNonVfsSources(
     const entry = snapshot[index]!;
     const kind = entry.descriptor.resource.kind;
     const isVfs = kind === NodeKinds.FILE || kind === NodeKinds.DIRECTORY;
-    const isKernelSocket =
-      kind === NodeKinds.SOCKET && descriptorKernelFd(entry.descriptor) !== undefined;
+    const kernelSocket = isKernelSocket(entry.descriptor);
     mapSet(table, entry.fd, {
       sourceIndex: index,
       isVfs,
-      isKernelBacked: isVfs || isKernelSocket,
+      isKernelBacked: isVfs || kernelSocket,
       cloexec: entry.cloexec,
     });
   }
@@ -267,10 +267,9 @@ export function exportExactSpawnBindings(
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
     const kind = entry.descriptor.resource.kind;
-    const isKernelSocket =
-      kind === NodeKinds.SOCKET && descriptorKernelFd(entry.descriptor) !== undefined;
+    const kernelSocket = isKernelSocket(entry.descriptor);
     let reference: number;
-    if (kind === NodeKinds.SOCKET && !isKernelSocket) {
+    if (kind === NodeKinds.SOCKET && !kernelSocket) {
       if (socketRef === undefined) {
         socketRef = resources.length;
         arrayAppend(resources, createUntransferableToken(UntransferableReason.SOCKET));
@@ -279,7 +278,7 @@ export function exportExactSpawnBindings(
     } else if (
       kind !== NodeKinds.FILE &&
       kind !== NodeKinds.DIRECTORY &&
-      !isKernelSocket &&
+      !kernelSocket &&
       !setHas(neededNonVfs, index)
     ) {
       if (droppedRef === undefined) {
@@ -314,10 +313,7 @@ export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!;
     if (entry.cloexec) continue;
-    if (
-      entry.descriptor.resource.kind === NodeKinds.SOCKET &&
-      descriptorKernelFd(entry.descriptor) === undefined
-    ) {
+    if (entry.descriptor.resource.kind === NodeKinds.SOCKET && !isKernelSocket(entry.descriptor)) {
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
     }
     mapSet(table, entry.fd, entry.descriptor);

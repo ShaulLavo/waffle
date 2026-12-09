@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import {
   assertDescriptorKinds,
@@ -167,6 +168,7 @@ export async function browserFdKindWithoutProcess(): Promise<void> {
       },
       {
         setup({ fs }) {
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {};

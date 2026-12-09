@@ -1,0 +1,8 @@
+/**
+ * Mark `fs` as served by no fs kernel. Fixtures that stub filesystem calls over a lane nobody
+ * serves use this so their descriptor table keeps guest-only bindings instead of asking a kernel
+ * for descriptor slots.
+ */
+export function detachKernelDescriptors(fs: object): void {
+  Object.defineProperty(fs, "descriptorControl", { value: undefined });
+}

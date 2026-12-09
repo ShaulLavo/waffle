@@ -9,8 +9,10 @@ import {
   type KernelProcessTable,
   type PollTarget,
 } from "../kernel/index.js";
+import type { SlotKindValue } from "../kernel/slot-table.js";
 import { type CallerContext, LockStyle } from "../types.js";
 import {
+  EndpointInstallFlag,
   FcntlFdCmd,
   FcntlLockCmd,
   LANE_PAYLOAD_BYTES,
@@ -67,6 +69,9 @@ export async function dispatchPhase2Op(
       return true;
     case VfsOpcode.NARROW_GRANT:
       handleNarrowGrant(host, pid, req);
+      return true;
+    case VfsOpcode.INSTALL_ENDPOINT:
+      handleInstallEndpoint(host, pid, req);
       return true;
     case VfsOpcode.FCNTL_FD:
       handleFcntlFd(host, pid, req);
@@ -136,6 +141,19 @@ function handleNarrowGrant(host: Phase2DispatchHost, pid: number, req: Phase2OpR
   });
   const length = encodeSlotDescription(description, payload);
   host.finishOk(BigInt(description.fd), length);
+}
+
+function handleInstallEndpoint(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(pid);
+  const fd = proc.fds.installEndpoint({
+    kind: (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue,
+    endpointId: Number(BigInt.asUintN(32, req.arg0)),
+    secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
+    cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
+    relay: (req.flags & EndpointInstallFlag.RELAY) !== 0,
+    grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
+  });
+  host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()));
 }
 
 function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {

@@ -14,6 +14,7 @@ import {
   typedArrayLength,
 } from "../../proc/intrinsics/core.js";
 import { SLOT_CLOSED, type SlotClosed } from "../../core/slot-closed.js";
+import type { SlotKindValue } from "../../core/slot-kind.js";
 
 const NativeRangeError = RangeError;
 const NativeSharedArrayBuffer =
@@ -59,17 +60,7 @@ const PIN_WORD_EMPTY = 0;
 const SLOT_KIND_MASK = 0xf;
 const SLOT_ACCESS_MASK = 0x00ffff00;
 
-/** Descriptor kind encoded in `SLOT_FLAGS` bits `0..3`. */
-export const SlotKind = {
-  EMPTY: 0,
-  VFS: 1,
-  PIPE: 2,
-  SOCKET: 3,
-  TTY: 4,
-  DEVICE: 5,
-} as const;
-
-export type SlotKindValue = (typeof SlotKind)[keyof typeof SlotKind];
+export { SlotKind, type SlotKindValue } from "../../core/slot-kind.js";
 
 export const SLOT_FLAG_CLOEXEC = 1 << 4;
 export const SLOT_FLAG_NONBLOCK = 1 << 5;
@@ -275,6 +266,17 @@ export function sameSlotTableBacking(a: SharedSlotTableWriter, b: SharedSlotTabl
  * Lock-free seqlock snapshot reader that distinguishes an explicitly closed slot (`"closed"`)
  * from an out-of-bounds, cancelled, or retry-exhausted read (`undefined`).
  */
+/**
+ * Slot `fd`'s seqlock generation, or `undefined` outside the table. Every slot write and clear
+ * bumps it, so an even generation equal to a cached one means the slot has not changed since.
+ */
+export function readSharedSlotGeneration(cells: Int32Array, fd: number): number | undefined {
+  if (!numberIsInteger(fd) || fd < 0) return undefined;
+  const base = fd * SLOT_WORDS;
+  if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
+  return atomicsLoad(cells, base + SLOT_GEN);
+}
+
 export function readSharedSlotStatus(
   cells: Int32Array,
   fd: number,

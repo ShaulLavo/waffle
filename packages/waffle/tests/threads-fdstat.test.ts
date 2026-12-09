@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Resource, Stream } from "../core/descriptors.ts";
 import { RIGHTS_ALL } from "../core/rights.ts";
+import { WASI_GRANT_ALL } from "../vfs/kernel/grant.ts";
 import { compileThreadGuest } from "../thread/guest-module.ts";
 import { markStarted, readOutcome, claimOutcome, processOutcome } from "../proc/outcome.ts";
 import { guestFixture } from "./threads-guest-fixture.ts";
@@ -8,6 +9,8 @@ import { guestModule, i32, call, store } from "./threads-guest-module.ts";
 
 const rightsBase = 0xfedcba9876543210n;
 const rightsInheriting = 0x8123456789abcdefn;
+// A pipe end or terminal holds a kernel slot whose grant keeps only defined WASI rights.
+const kernelRightsBase = rightsBase & WASI_GRANT_ALL;
 const fileRightsBase = RIGHTS_ALL & 0x1a5a5a5an;
 const fileRightsInheriting = RIGHTS_ALL & 0x05a5a5a5n;
 const fdstatImport = { name: "fd_fdstat_get", params: [0x7f, 0x7f] };
@@ -242,7 +245,7 @@ test("a real pipe's repeated fdstat is non-consuming and subsequent read keeps i
     expect(record(fixture.memory, 256)).toEqual({
       filetype: 0,
       flags: 0,
-      rightsBase,
+      rightsBase: kernelRightsBase,
       rightsInheriting,
     });
     expect(record(fixture.memory, 280)).toEqual(record(fixture.memory, 256));
@@ -311,7 +314,7 @@ test("remapped standard descriptors report their resource, not their descriptor 
     expect(record(fixture.memory, 280)).toEqual({
       filetype: 2,
       flags: 4,
-      rightsBase,
+      rightsBase: kernelRightsBase,
       rightsInheriting,
     });
     expect(Array.from(new Int32Array(fixture.memory.buffer, 32, 2))).toEqual([0, 0]);

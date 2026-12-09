@@ -45,6 +45,7 @@ const baseService: ProcessService = {
 
 const socketHost: KernelSocketStreamHost = {
   descriptorControl: {
+    slotGeneration: () => undefined,
     readSlot: () => ({ slotIncarnation: 1, descId: 1 }),
     inspectHandle() {
       return {

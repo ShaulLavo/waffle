@@ -3821,6 +3821,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         releaseHandle: () => {},
         dupHandle: () => -8,
         dup2Handle: () => -8,
+        slotGeneration: () => undefined,
         readSlot: () => undefined,
         getCloexec: () => false,
         setCloexec: () => 0,
@@ -3828,6 +3829,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         withGrantRights: (_checks, run) => run(),
         describeGrant: () => -8,
         narrowGrant: () => -8,
+        installEndpoint: () => -8,
       });
       parentTable.addAt(3, new OpenDescription({ kind: "directory", handle: rootKfd }), {
         rightsBase: RIGHTS_ALL,

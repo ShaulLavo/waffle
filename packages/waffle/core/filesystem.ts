@@ -387,6 +387,20 @@ export interface SlotGrantView {
   readonly preopen?: string;
 }
 
+/**
+ * The kernel slot a stream without its own kernel handle is installed as: a pipe end, a terminal
+ * endpoint or a device (`slotKind` is the fs kernel's `SlotKind`).
+ */
+export interface KernelEndpoint {
+  readonly slotKind: number;
+  /** The terminal endpoint or device kind; `0` for a pipe end, whose id the kernel allocates. */
+  readonly endpointId: number;
+  /** A pipe's write end or a terminal pair's slave. */
+  readonly secondary: boolean;
+  /** The endpoint's state stays in this realm; another lane reaches it through a relay. */
+  readonly relay?: boolean;
+}
+
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
 export interface KernelBinding {
   readonly handle: FileHandle;
@@ -422,6 +436,15 @@ export interface DescriptorControl {
       readonly attenuateWasiRights?: bigint;
     },
   ): KernelBinding | number;
+  /**
+   * Install `endpoint` as a new slot with exact grant `grant` and bind it to a fresh owned
+   * `FileHandle`. Negative = -WASI errno.
+   */
+  installEndpoint(
+    endpoint: KernelEndpoint,
+    grant: WasiGrantRequest,
+    cloexec: boolean,
+  ): KernelBinding | number;
   /** Adopt an already-installed kernel fd into a fresh owned `FileHandle` (e.g. fork child mode). */
   adoptKernelFd?(kernelFd: number, nodeKind: FileStat["kind"]): KernelBinding;
   /** Forget a `FileHandle` locally without closing its kernel fd (used after fork child exit). */
@@ -432,6 +455,8 @@ export interface DescriptorControl {
     dstHandle: FileHandle,
     cloexec: boolean,
   ): KernelBinding | "stale-dst" | "held-dst" | number;
+  /** Kernel slot `kernelFd`'s seqlock generation, or `undefined` without a slot table. */
+  slotGeneration(kernelFd: number): number | undefined;
   /** Lock-free slot read: snapshot when open, `"closed"` when cleared on an active lane, `undefined` when unattached/revoked. */
   readSlot(handle: FileHandle): SlotCacheSnapshot | SlotClosed | undefined;
   /** Publish a direct-plane hazard-pointer pin for `handle`'s kernel fd on the active lane. */

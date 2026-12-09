@@ -6,7 +6,12 @@ import {
   BigInt64ArrayConstructor,
   reflectApply,
 } from "../proc/intrinsics/core.ts";
-import type { Stream, VirtualFileState } from "./descriptors.js";
+import {
+  DeviceEndpoint,
+  deviceEndpoint,
+  type Stream,
+  type VirtualFileState,
+} from "./descriptors.js";
 import { NodeKinds } from "./node-kinds.js";
 import { SyntheticName } from "./synthetic-names.js";
 
@@ -89,11 +94,15 @@ export function readVirtualFileBytes(
   return total;
 }
 
+const NULL_ENDPOINT = deviceEndpoint(DeviceEndpoint.NULL);
+const MACHINE_ID_ENDPOINT = deviceEndpoint(DeviceEndpoint.MACHINE_ID);
+
 /** Process-local character devices do not create nodes or retain filesystem payloads. */
 export function createNullDevice(fdflags = 0): Stream {
   return {
     kind: NodeKinds.DEVICE,
     device: SyntheticName.NULL,
+    kernelEndpoint: NULL_ENDPOINT,
     fdflags,
     read: () => 0,
     tryRead: () => 0,
@@ -236,6 +245,7 @@ export function createMachineIdFile(
   return {
     kind: NodeKinds.DEVICE,
     device: SyntheticName.MACHINE_ID,
+    kernelEndpoint: MACHINE_ID_ENDPOINT,
     virtualFile: state,
     fdflags,
     read,

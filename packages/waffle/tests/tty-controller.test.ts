@@ -309,9 +309,9 @@ describe("TtyController — table publication, slots, locks, and lifecycle", () 
 
     const m = controller.openPtmx(sibling, 0);
     expect(holderOf(sibling)).toBe(main.imageKey);
-    expect(
-      controller.ioctl(main, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0)),
-    ).toEqual({ kind: "done", result: 0 });
+    expect(controller.ioctl(main, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0))).toEqual(
+      { kind: "done", result: 0 },
+    );
     const s = controller.openPeerByMaster(main, m.endpointId, 0);
     expect(() => controller.openPeerByMaster(foreign, m.endpointId, 0)).toThrow(ProcessError);
 

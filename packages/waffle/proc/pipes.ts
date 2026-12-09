@@ -22,6 +22,8 @@ import {
   typedArraySubarray,
 } from "./intrinsics.ts";
 import type { Readiness, Stream } from "../core/descriptors.js";
+import type { KernelEndpoint } from "../core/filesystem.js";
+import { SlotKind } from "../core/slot-kind.js";
 import { ProcessError } from "./types.js";
 import {
   clearPipeReservation,
@@ -843,6 +845,8 @@ class PipeState {
 export class PipeEndpoint implements Stream {
   readonly kind = "pipe" as const;
   readonly notification: Int32Array;
+  /** The kernel allocates a pipe end's endpoint id when it installs the slot. */
+  readonly kernelEndpoint: KernelEndpoint;
   private readonly lifetime: Int32Array;
   private readonly flags: Int32Array;
   constructor(
@@ -855,6 +859,7 @@ export class PipeEndpoint implements Stream {
     fdflags: SharedArrayBuffer,
   ) {
     this.notification = state.wake;
+    this.kernelEndpoint = { slotKind: SlotKind.PIPE, endpointId: 0, secondary: mode === "write" };
     this.lifetime = new Int32ArrayConstructor(lifetime);
     this.flags = new Int32ArrayConstructor(fdflags, 0, 1);
   }

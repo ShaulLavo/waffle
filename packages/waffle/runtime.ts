@@ -153,8 +153,6 @@ export type RuntimeFilesystem = Omit<
   | "dispose"
   | "attachSocketScope"
   | "socketKernelBridge"
-  | "onLastFdClosed"
-  | "onLastRefDrop"
   | "onWatchWake"
   | "onOwnerLost"
   | "pidForLane"
@@ -1397,6 +1395,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       const checkNetworkOwner = () => {
         if (disposed) throw canceled;
       };
+      const socketBridge = filesystem.socketKernelBridge();
       const pending = import("./browser/net/runtime.js")
         .then(({ createRuntimeNetwork }) =>
           disposed
@@ -1405,7 +1404,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
                 checkNetworkOwner,
                 (guest, directory) => filesystem.attachSocketScope(guest, directory),
                 {
-                  fs: filesystem.socketKernelBridge(),
+                  fs: socketBridge,
                   allocatePinTable: (length) =>
                     reservations.buffer("control", {
                       kind: "fixed-buffer",
@@ -1421,11 +1420,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             void owner.dispose().catch(() => {});
             return undefined;
           }
-          const unsubClosed = filesystem.onLastFdClosed((drop) => {
-            if (!disposed) owner.sockets.onLastFdClosed(drop.endpointId);
+          const unsubClosed = socketBridge.onSocketLastFdClosed((endpointId) => {
+            if (!disposed) owner.sockets.onLastFdClosed(endpointId);
           });
-          const unsubRef = filesystem.onLastRefDrop((drop) => {
-            if (!disposed) owner.sockets.onLastRef(drop.endpointId);
+          const unsubRef = socketBridge.onSocketLastRefDrop((endpointId) => {
+            if (!disposed) owner.sockets.onLastRef(endpointId);
           });
           return {
             ...owner,

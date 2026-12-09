@@ -25,7 +25,6 @@ import { allocateSharedControl } from "../memory/control.js";
 import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
 import { REVOCATION_WORD, RevocationState } from "../core/shared-fs-cells.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
-import type { LastRefDrop } from "../vfs/kernel/ofd.js";
 import type {
   FilesystemRuntimeOptions,
   MountManager,
@@ -1898,16 +1897,6 @@ export class SharedFilesystem {
       directory,
       () => this.disposed,
     );
-  }
-
-  /** Subscribe to immediate `refs: 1 -> 0` descriptor close notifications from the fs kernel. */
-  onLastFdClosed(listener: (drop: LastRefDrop) => void): () => void {
-    return this.host.onLastFdClosed(listener);
-  }
-
-  /** Subscribe to post-unpin `onLastRef` teardown notifications from the fs kernel. */
-  onLastRefDrop(listener: (drop: LastRefDrop) => void): () => void {
-    return this.host.onLastRefDrop(listener);
   }
 
   /** Subscribe to mixed-poll watch-wake notifications for guest lanes. */

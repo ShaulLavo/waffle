@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./kernel-less-filesystem.js";
 import {
   bootstrap,
   preview1Executor,
@@ -141,6 +142,7 @@ function stubTestFs(
   },
   ttySlave?: { readonly slot: number; readonly generation: number },
 ): void {
+  detachKernelDescriptors(fs);
   fs.preopen = () => 1;
   fs.retain = (handle: number) => handle;
   fs.release = () => {};

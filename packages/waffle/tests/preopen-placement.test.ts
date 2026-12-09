@@ -148,12 +148,15 @@ test("moved preopens preserve names, rights and lifetime while inherited files s
     released = 0;
   const origRetain = fs.retain.bind(fs);
   const origRelease = fs.release.bind(fs);
+  // Stdio endpoint slot handles are released too; count only the handles this test retains.
+  const counted = new Set<unknown>();
   fs.retain = (handle) => {
     retained++;
+    counted.add(handle);
     return origRetain(handle);
   };
   fs.release = (handle) => {
-    released++;
+    if (counted.has(handle)) released++;
     origRelease(handle);
   };
   const parent = new Wasi(options(fs));

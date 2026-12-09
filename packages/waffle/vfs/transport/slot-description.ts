@@ -1,3 +1,4 @@
+import type { WasiGrantRequest } from "../../core/filesystem.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { SlotGrant } from "../kernel/grant.js";
@@ -5,7 +6,7 @@ import type { GenerationStep, SlotDescription } from "../kernel/ofd.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "./guest-client.js";
 import { encodeDupFlags, type GuestDupOptions } from "./guest-client-encoding.js";
-import { NarrowGrantFlag, OpenFlagBit, VfsOpcode } from "./lane-layout.js";
+import { EndpointInstallFlag, NarrowGrantFlag, OpenFlagBit, VfsOpcode } from "./lane-layout.js";
 
 /**
  * Fixed head of a slot description, the payload of `DESCRIBE_SLOT`, `NARROW_GRANT`, `DUP` and
@@ -27,6 +28,7 @@ const DescriptionLayout = {
 const DescriptionFlag = {
   CLOEXEC: 1,
   PREOPEN: 2,
+  RELAY: 4,
 } as const;
 
 /**
@@ -55,6 +57,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   let flags = 0;
   if (description.cloexec) flags |= DescriptionFlag.CLOEXEC;
   if (name) flags |= DescriptionFlag.PREOPEN;
+  if (description.relay) flags |= DescriptionFlag.RELAY;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true);
@@ -85,6 +88,7 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     cloexec: (flags & DescriptionFlag.CLOEXEC) !== 0,
     access: view.getUint32(DescriptionLayout.ACCESS, true),
     grant,
+    relay: (flags & DescriptionFlag.RELAY) !== 0,
   };
 }
 
@@ -231,6 +235,35 @@ export function dupSlot(
     BigInt(fd),
     BigInt(options.expectedSrcIncarnation ?? 0),
     options.attenuateWasiBase ?? 0n,
+  );
+  return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** What a lane asks `INSTALL_ENDPOINT` to install. */
+export interface EndpointInstallRequest {
+  readonly kind: SlotKindValue;
+  readonly endpointId: number;
+  readonly secondary: boolean;
+  readonly cloexec: boolean;
+  readonly relay: boolean;
+  readonly grant: WasiGrantRequest;
+}
+
+/** Install a pipe-end, terminal or device slot at the lowest free fd and describe it. */
+export function installEndpointSlot(
+  client: VfsGuestClient,
+  request: EndpointInstallRequest,
+): SlotDescription {
+  let flags = request.kind & EndpointInstallFlag.KIND_MASK;
+  if (request.cloexec) flags |= EndpointInstallFlag.CLOEXEC;
+  if (request.secondary) flags |= EndpointInstallFlag.SECONDARY;
+  if (request.relay) flags |= EndpointInstallFlag.RELAY;
+  const reply = client.invokeSync(
+    VfsOpcode.INSTALL_ENDPOINT,
+    flags,
+    BigInt(request.endpointId >>> 0),
+    BigInt.asUintN(64, request.grant.base),
+    BigInt.asUintN(64, request.grant.inheriting),
   );
   return decodeSlotReply(Number(reply.res), reply);
 }

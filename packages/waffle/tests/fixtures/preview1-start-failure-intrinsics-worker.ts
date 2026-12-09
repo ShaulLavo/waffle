@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./kernel-less-filesystem.js";
 import {
   bootstrap,
   type RuntimeWorkerMessage,
@@ -69,6 +70,7 @@ async function execute(request: StartFailureIntrinsicsRequest): Promise<void> {
     { ...request, module: preview1CommandModule },
     {
       setup({ fs }) {
+        detachKernelDescriptors(fs);
         fs.preopen = () => 1;
         fs.retain = (handle) => handle;
         fs.release = () => {};

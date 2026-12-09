@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { expect, test } from "bun:test";
 import { browserRuntimeDiagnostic } from "./child-diagnostic-browser.js";
@@ -45,6 +46,7 @@ test("generic child error writes the complete diagnostic before closing inherite
       },
       {
         setup({ fs }) {
+          detachKernelDescriptors(fs);
           fs.preopen = () => 1;
           fs.retain = (handle) => handle;
           fs.release = () => {};

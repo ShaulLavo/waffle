@@ -151,6 +151,8 @@ function stubFilesystemIdentity() {
 }
 
 function stubSetup<R extends RuntimeWorkerRequest>({ fs }: WorkerSetupContext<R>): void {
+  // No fs kernel serves this probe's lane, so keep descriptors guest-only instead of asking it for slots.
+  Object.defineProperty(fs, "descriptorControl", { value: undefined });
   fs.preopen = () => 1;
   fs.retain = (handle) => handle;
   fs.release = () => {};

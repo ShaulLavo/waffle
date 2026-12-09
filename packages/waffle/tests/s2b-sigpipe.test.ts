@@ -570,6 +570,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       getFileFlags: () => 0,
       descriptorControl: {
         inspectHandle: () => ({ kernelFd: 7, snapshot: { descId: 1, slotIncarnation: 1n } }),
+        slotGeneration: () => undefined,
         readSlot: () => ({ descId: 1, slotIncarnation: 1n }),
       },
       adoptKernelFd: () => 1 as never,

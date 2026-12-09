@@ -170,8 +170,12 @@ export async function createNetHarness(opts?: {
     allocatePinTable: (len) => new SharedArrayBuffer(len),
     releasePinTable: () => {},
   });
-  const unsubClosed = fs.onLastFdClosed((drop) => sockets.onLastFdClosed(drop.endpointId));
-  const unsubRef = fs.onLastRefDrop((drop) => sockets.onLastRef(drop.endpointId));
+  const unsubClosed = fs
+    .socketKernelBridge()
+    .onSocketLastFdClosed((endpointId) => sockets.onLastFdClosed(endpointId));
+  const unsubRef = fs
+    .socketKernelBridge()
+    .onSocketLastRefDrop((endpointId) => sockets.onLastRef(endpointId));
   const workers: SocketWorkerRig[] = [];
 
   const spawnWorker: NetTestHarness["spawnWorker"] = async (wOpts) => {

@@ -1,3 +1,4 @@
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { afterEach, expect, test } from "bun:test";
 import {
@@ -117,6 +118,7 @@ async function launch(
         ...preview1Executor,
         ...hooks,
         setup(context) {
+          detachKernelDescriptors(context.fs);
           context.fs.preopen = () => 1;
           context.fs.retain = (handle) => handle;
           context.fs.release = () => {};

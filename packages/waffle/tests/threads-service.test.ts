@@ -26,7 +26,9 @@ test("the thread service submits real file reads and advances the shared cursor 
 
 for (const mode of ["cold", "growth"] as const) {
   test(`${mode} filesystem preparation keeps a sibling pipe and close runnable`, async () => {
-    const value = await serviceFixture(mode);
+    // The held operation runs on thread 1's own lane, so the process lane stays free for the
+    // descriptor table, as in the service Worker.
+    const value = await serviceFixture(mode, undefined, { threadLane: true });
     try {
       new Uint8Array(value.memory.buffer, 64, 3).set([80, 81, 82]);
       if (mode === "growth") value.client.seek(value.resource.handle, 65536n, "set");

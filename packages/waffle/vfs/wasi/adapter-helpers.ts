@@ -27,12 +27,13 @@ import { ExecutionUnwind } from "../../core/unwind.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { EBADF } from "../../core/control/errno.js";
 import { FD_FLAG_CLOEXEC, type GenerationStep, type SlotDescription } from "../kernel/ofd.js";
-import type { SharedSlotSnapshot } from "../kernel/slot-table.js";
+import type { SharedSlotSnapshot, SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import type { GrantRequirement } from "../transport/grant-requirements.js";
 import {
   describeSlot,
   dupSlot,
+  installEndpointSlot,
   narrowSlotGrant,
   unpackGenerationStep,
 } from "../transport/slot-description.js";
@@ -357,6 +358,9 @@ export function createVfsLockAdapter(
   };
 }
 
+/** Node kind of an endpoint slot's handle; its stream serves I/O and stat, never this adapter. */
+const ENDPOINT_NODE_KIND = NodeKinds.FILE;
+
 function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
   return {
     generation: snapshot.generation,
@@ -484,6 +488,23 @@ export function createVfsDescriptorControl(
         throw err;
       }
     },
+    installEndpoint: (endpoint, grant, cloexec) => {
+      try {
+        const description = installEndpointSlot(client, {
+          kind: endpoint.slotKind as SlotKindValue,
+          endpointId: endpoint.endpointId,
+          secondary: endpoint.secondary,
+          cloexec,
+          relay: endpoint.relay === true,
+          grant,
+        });
+        const handle = host.adoptDuplicatedFd(description.fd, ENDPOINT_NODE_KIND);
+        return bindingFor(handle, description.fd, undefined, description);
+      } catch (err) {
+        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+        throw err;
+      }
+    },
     adoptKernelFd: (kernelFd, nodeKind) => {
       const handle = host.adoptDuplicatedFd(kernelFd, nodeKind);
       return bindingFor(handle, kernelFd);
@@ -512,6 +533,7 @@ export function createVfsDescriptorControl(
         throw err;
       }
     },
+    slotGeneration: (kernelFd) => client.slotGeneration(kernelFd),
     readSlot: (handle) => {
       const info = host.inspectOpenHandle(handle);
       if (!info) return SLOT_CLOSED;
