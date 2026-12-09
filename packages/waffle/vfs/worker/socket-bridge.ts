@@ -1,14 +1,5 @@
 import type { SocketKernelBridge } from "../../browser/net/socket-router.js";
-import type { LastRefDrop } from "../kernel/ofd.js";
-import { OfdResourceKind } from "../kernel/ofd-resource-kind.js";
 import type { VfsWorkerHostClient } from "./host-client.js";
-
-/** Forward only socket-end drops to `listener`, by endpoint id. */
-function socketDrops(listener: (endpointId: number) => void): (drop: LastRefDrop) => void {
-  return (drop) => {
-    if (drop.kind === OfdResourceKind.SOCKET_END) listener(drop.endpointId);
-  };
-}
 
 /** Wrap a `VfsWorkerHostClient` + readiness promise as the narrow `SocketKernelBridge`. */
 export function createSocketKernelBridge(
@@ -35,7 +26,8 @@ export function createSocketKernelBridge(
     registerPinTable: (tableId, sab) => afterReady(() => host.registerPinTable(tableId, sab)),
     unregisterPinTable: (tableId) => afterReady(() => host.unregisterPinTable(tableId)),
     onKernelStopped,
-    onSocketLastFdClosed: (listener) => host.onLastFdClosed(socketDrops(listener)),
-    onSocketLastRefDrop: (listener) => host.onLastRefDrop(socketDrops(listener)),
+    // The kernel posts drop events for socket ends only.
+    onSocketLastFdClosed: (listener) => host.onLastFdClosed((drop) => listener(drop.endpointId)),
+    onSocketLastRefDrop: (listener) => host.onLastRefDrop((drop) => listener(drop.endpointId)),
   };
 }

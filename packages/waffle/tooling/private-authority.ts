@@ -88,7 +88,7 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/tty/controller.ts":
     "Process-owner Worker TTY controller and slot authority; guests never import it.",
   "proc/tty/caller.ts":
-    "Process-owner Worker TTY caller identity and endpoint holder; guests never import it.",
+    "Process-owner Worker TTY caller identity; guests never import it.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/supervisor/authorization.ts":
