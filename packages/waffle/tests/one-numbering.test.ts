@@ -358,7 +358,7 @@ test("the kernel refuses chdir when A drops the root's path_filestat_get just be
 test("no binding of any kind may target the executor's host-call number", () => {
   const hostCallFd = 5;
   const file = { bindings: [{ fd: 3 }, { fd: hostCallFd }] };
-  const socket = { sockets: [{ fd: hostCallFd }] } as Parameters<typeof bindingTargets>[1];
+  const socket = { sockets: [{ fd: hostCallFd }] };
   expect(() => bindingTargets(file, undefined, hostCallFd)).toThrow(
     "descriptor collides with executor.hostCallFd",
   );

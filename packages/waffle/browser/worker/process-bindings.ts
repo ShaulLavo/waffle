@@ -219,7 +219,7 @@ export function adoptStdio(descriptors: Wasi["descriptors"], discarded: Stream[]
  */
 export function bindingTargets(
   transport: { readonly bindings: readonly { readonly fd: number }[] } | undefined,
-  network?: Pick<Preview1NetworkConnection, "sockets">,
+  network?: { readonly sockets: readonly { readonly fd: number }[] },
   hostCallFd?: number,
 ): number[] {
   const fds: number[] = [];
