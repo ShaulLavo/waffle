@@ -632,6 +632,53 @@ static size_t drain_socket_nonblock(int fd) {
   return total;
 }
 
+/* The child announces a blocking call before it enters it, and nothing the parent can
+ * observe says when it is really blocked. A SIGUSR1 sent in that gap runs its handler
+ * early, after which the call blocks with nothing left to interrupt it. So the parent
+ * re-signals until the child answers, waiting long enough between sends that a retry
+ * never races the child's reply. The child masks SIGUSR1 as soon as the call returns,
+ * so a late retry stays pending instead of interrupting its handshake, and asserts the
+ * dispatch properties on the run that interrupted the call (see mask_usr1_after_call).
+ * Returns how many signals were sent. */
+static unsigned char signal_until_reply(pid_t pid, int reply_fd) {
+  struct pollfd pfd = {.fd = reply_fd, .events = POLLIN, .revents = 0};
+  for (unsigned char sent = 1; sent <= 12; sent++) {
+    CHECK(kill(pid, SIGUSR1) == 0);
+    if (poll(&pfd, 1, 5000) == 1)
+      return sent;
+  }
+  CHECK(0 && "child never answered the signal");
+  return 0;
+}
+
+/* Masks SIGUSR1 right after the interrupted call, before any handler can run for a
+ * retry. Pass the state captured immediately after that call: if the interrupting
+ * signal's handler had been deferred to the next syscall, it runs here and moves the
+ * counter, which an earlier run's counts could otherwise hide. */
+static sigset_t mask_usr1_after_call(sig_atomic_t ran_at_return) {
+  sigset_t usr1, previous;
+  sigemptyset(&usr1);
+  sigaddset(&usr1, SIGUSR1);
+  CHECK(sigprocmask(SIG_BLOCK, &usr1, &previous) == 0);
+  CHECK(ran_at_return >= 1);
+  CHECK(sigusr1_caught == ran_at_return);
+  return previous;
+}
+
+/* Reads how many signals the parent sent for one step and unmasks SIGUSR1, which runs
+ * a retry that landed after the call returned. Between one and that many handler runs
+ * happened since `before` (a kill that lands while another is pending coalesces, but
+ * none runs twice). The step counts as one run, so the exact counts in the later steps
+ * stay absolute. */
+static void settle_signal_runs(int ctrl_fd, sig_atomic_t before, const sigset_t *previous) {
+  unsigned char sent = 0;
+  CHECK(recv(ctrl_fd, &sent, 1, 0) == 1);
+  CHECK(sigprocmask(SIG_SETMASK, previous, NULL) == 0);
+  sig_atomic_t ran = sigusr1_caught - before;
+  CHECK(ran >= 1 && ran <= sent);
+  sigusr1_caught = before + 1;
+}
+
 static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   int sv[2] = {-1, -1};
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -721,15 +768,17 @@ static void test_msg_nosignal_and_sigpipe(const char *self_path) {
   char sync = 0;
   // 1) Blocking recv() interrupted by SIGUSR1 -> EINTR + immediate handler.
   CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'G');
-  CHECK(kill(sig_pid, SIGUSR1) == 0);
+  unsigned char sent_signals = signal_until_reply(sig_pid, ctrl[0]);
   CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'A');
   CHECK(send(ctrl[0], "K", 1, MSG_NOSIGNAL) == 1);
+  CHECK(send(ctrl[0], &sent_signals, 1, MSG_NOSIGNAL) == 1);
 
   // 2) Heap-buffered >4 KiB recvmsg() interrupted by SIGUSR1 -> freed before handler.
   CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'M');
-  CHECK(kill(sig_pid, SIGUSR1) == 0);
+  sent_signals = signal_until_reply(sig_pid, ctrl[0]);
   CHECK(recv(ctrl[0], &sync, 1, 0) == 1 && sync == 'B');
   CHECK(send(ctrl[0], "Z", 1, MSG_NOSIGNAL) == 1);
+  CHECK(send(ctrl[0], &sent_signals, 1, MSG_NOSIGNAL) == 1);
 
   // 3) Partial MSG_WAITALL recv(): fill the entire 1 MiB dsv window until EAGAIN
   //    (POLLOUT==0), then tell child '1'. poll(dsv[0], POLLOUT) CANNOT wake until
@@ -965,10 +1014,14 @@ int main(int argc, char **argv) {
     CHECK(send(ctrl_fd, "G", 1, MSG_NOSIGNAL) == 1);
     char byte = 0;
     errno = 0;
-    CHECK(recv(ctrl_fd, &byte, 1, 0) == -1 && errno == EINTR);
-    CHECK(sigusr1_caught == 1);
+    ssize_t interrupted = recv(ctrl_fd, &byte, 1, 0);
+    int interrupted_errno = errno;
+    sig_atomic_t ran_at_return = sigusr1_caught;
+    sigset_t unmasked = mask_usr1_after_call(ran_at_return);
+    CHECK(interrupted == -1 && interrupted_errno == EINTR);
     CHECK(send(ctrl_fd, "A", 1, MSG_NOSIGNAL) == 1);
     CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'K');
+    settle_signal_runs(ctrl_fd, 0, &unmasked);
     CHECK(sigusr1_caught == 1);
 
     // 2) Heap-buffered >4 KiB recvmsg() EINTR: buffer freed before handler.
@@ -987,13 +1040,18 @@ int main(int argc, char **argv) {
     sigusr1_live_large_allocs = -1;
     CHECK(send(ctrl_fd, "M", 1, MSG_NOSIGNAL) == 1);
     errno = 0;
-    CHECK(recvmsg(ctrl_fd, &rx_msg, 0) == -1 && errno == EINTR);
-    CHECK(sigusr1_caught == 2);
+    interrupted = recvmsg(ctrl_fd, &rx_msg, 0);
+    interrupted_errno = errno;
+    ran_at_return = sigusr1_caught;
+    sig_atomic_t live_at_handler = sigusr1_live_large_allocs;
+    unmasked = mask_usr1_after_call(ran_at_return);
+    CHECK(interrupted == -1 && interrupted_errno == EINTR);
     CHECK(total_large_allocs == allocs_before + 1);
-    CHECK(sigusr1_live_large_allocs == 0);
+    CHECK(live_at_handler == 0);
     CHECK(live_large_allocs == 0);
     CHECK(send(ctrl_fd, "B", 1, MSG_NOSIGNAL) == 1);
     CHECK(recv(ctrl_fd, &byte, 1, 0) == 1 && byte == 'Z');
+    settle_signal_runs(ctrl_fd, 1, &unmasked);
     CHECK(sigusr1_caught == 2);
 
     // 3) Partial MSG_WAITALL recv() gated by parent's POLLOUT on filled dsv.
