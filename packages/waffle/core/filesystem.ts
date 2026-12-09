@@ -1,3 +1,5 @@
+import { NodeKinds } from "./node-kinds.js";
+import { SyntheticName } from "./synthetic-names.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -22,10 +24,10 @@ export interface FilePermissions {
 
 /** One virtual principal; regular-file execution belongs to the program registry. */
 export function permissionsFor(kind: FileStat["kind"], mode: number): FilePermissions {
-  const accessSupported = kind === "directory" ? 7 : 6;
+  const accessSupported = kind === NodeKinds.DIRECTORY ? 7 : 6;
   let modeSupported = 0o600;
-  if (kind === "file") modeSupported = 0o777;
-  if (kind === "directory") modeSupported = 0o1777;
+  if (kind === NodeKinds.FILE) modeSupported = 0o777;
+  if (kind === NodeKinds.DIRECTORY) modeSupported = 0o1777;
   return {
     mode,
     modeSupported,
@@ -173,7 +175,7 @@ export function isCooperativePath(value: unknown): value is CooperativePath {
       result.logical >= 0 &&
       result.logical <= 0xffff_ffff
     );
-  if (result.kind === "null" || result.kind === "machine-id") return true;
+  if (result.kind === SyntheticName.NULL || result.kind === SyntheticName.MACHINE_ID) return true;
   if (result.kind === "tty-device") {
     return (
       isTtyDeviceIdentity(result.device) &&

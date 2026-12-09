@@ -37,6 +37,7 @@ import {
 import { assertValidFileRange, nowNs, reclaimDetachedSubtreeIfDir } from "./public-ops.js";
 import type { DiskfsRoots } from "./root-record.js";
 import type { DiskfsStageHost } from "./stages.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 const WARM_METADATA_PREFETCH_LIMIT = 96;
@@ -202,7 +203,7 @@ export async function readDiskFileRange(
   offset: bigint,
   into: Uint8Array,
 ): Promise<number> {
-  if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
+  if (node.kind === NodeKinds.DIRECTORY) throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
   if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative read offset");
   if (into.byteLength === 0 || offset >= node.size) return 0;
   const available = node.size - offset;
@@ -363,7 +364,7 @@ async function attachDiskDirEntry(
     new Uint8Array(0),
   );
   touchDiskParent(host, parent, now);
-  if (child.kind === "directory") parent.nlink++;
+  if (child.kind === NodeKinds.DIRECTORY) parent.nlink++;
   await host.putInode(parent);
   return seq;
 }
@@ -385,7 +386,8 @@ async function detachDiskDirEntry(
     encodeReverseLinkKey(child.ino, parent.ino, name),
   );
   touchDiskParent(host, parent, now);
-  parent.nlink = child.kind === "directory" && parent.nlink > 0n ? parent.nlink - 1n : parent.nlink;
+  parent.nlink =
+    child.kind === NodeKinds.DIRECTORY && parent.nlink > 0n ? parent.nlink - 1n : parent.nlink;
   await host.putInode(parent);
   return releaseDiskEntryTarget(host, child, parent.ino, now);
 }
@@ -420,8 +422,8 @@ async function replaceDiskDirEntry(
     new Uint8Array(0),
   );
   touchDiskParent(host, parent, now);
-  if (old.kind === "directory" && parent.nlink > 0n) parent.nlink--;
-  if (child.kind === "directory") parent.nlink++;
+  if (old.kind === NodeKinds.DIRECTORY && parent.nlink > 0n) parent.nlink--;
+  if (child.kind === NodeKinds.DIRECTORY) parent.nlink++;
   await host.putInode(parent);
   return { entrySeq, replaced: await releaseDiskEntryTarget(host, old, parent.ino, now) };
 }
@@ -472,7 +474,7 @@ async function releaseDiskEntryTarget(
 }
 
 function decrementedChildLinkCount(child: DiskInode): bigint {
-  if (child.kind === "directory" || child.nlink <= 0n) return 0n;
+  if (child.kind === NodeKinds.DIRECTORY || child.nlink <= 0n) return 0n;
   return child.nlink - 1n;
 }
 

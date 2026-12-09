@@ -1,6 +1,7 @@
 import type { ServiceAccess } from "../display/service-readers.js";
 import type { CommandReadSource, CommandReadResult } from "./transport.js";
-import type { RecordRing, RingAcquireResult } from "./ring.js";
+import { RingResultKind, type RecordRing, type RingAcquireResult } from "./ring.js";
+import { GPU_TERMINAL } from "./protocol.js";
 
 /** Own the whole physical read, including both padding/record stores and exceptions. */
 export class FencedCommandReader implements CommandReadSource {
@@ -30,7 +31,7 @@ export class FencedCommandReader implements CommandReadSource {
       result = this.#ring.terminate(reason);
       return undefined;
     });
-    return result ?? { kind: "terminal" as const, reason };
+    return result ?? { kind: RingResultKind.terminal, reason };
   }
   sequence(): number {
     let seen = 0;
@@ -49,22 +50,28 @@ export class FencedCommandReader implements CommandReadSource {
     return wait;
   }
   tryAcquireWriter(): RingAcquireResult {
-    let acquired: RingAcquireResult = { kind: "terminal", reason: 5 };
+    let acquired: RingAcquireResult = {
+      kind: RingResultKind.terminal,
+      reason: GPU_TERMINAL.service,
+    };
     this.#access.run(() => {
       const result = this.#ring.tryAcquireWriter();
       acquired =
-        result.kind === "acquired"
-          ? { kind: "acquired", writer: this.#writer(result.writer) }
+        result.kind === RingResultKind.acquired
+          ? { kind: RingResultKind.acquired, writer: this.#writer(result.writer) }
           : result;
       return undefined;
     });
     return acquired;
   }
-  #writer(writer: Extract<RingAcquireResult, { kind: "acquired" }>["writer"]) {
+  #writer(writer: Extract<RingAcquireResult, { kind: typeof RingResultKind.acquired }>["writer"]) {
     const access = this.#access;
     return {
       tryWrite(record: Uint8Array) {
-        let result: ReturnType<typeof writer.tryWrite> = { kind: "terminal", reason: 5 };
+        let result: ReturnType<typeof writer.tryWrite> = {
+          kind: RingResultKind.terminal,
+          reason: GPU_TERMINAL.service,
+        };
         access.run(() => {
           result = writer.tryWrite(record);
           return undefined;
@@ -80,7 +87,7 @@ export class FencedCommandReader implements CommandReadSource {
     };
   }
   readInto(destination: Uint8Array): CommandReadResult {
-    let result: CommandReadResult = { kind: "reader-closed" };
+    let result: CommandReadResult = { kind: RingResultKind.readerClosed };
     this.#access.run(() => {
       result = this.#ring.readInto(destination);
       return undefined;

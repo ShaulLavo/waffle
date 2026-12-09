@@ -99,6 +99,8 @@ import {
   settleBefore,
   type MountedDiskHandle,
 } from "./workspace-takeover.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { OpenAccess } from "../../core/open-access.js";
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const MAX_WRITE_SYMLINK_HOPS = 40;
@@ -1121,12 +1123,12 @@ export class VfsKernelWorkerHost {
   private async readWholeFile(path: string, maxBytes = 16 * 1024 * 1024): Promise<Uint8Array> {
     const file = await this.engine.openPath(
       encodeBytePath(path),
-      { access: "read" },
+      { access: OpenAccess.READ },
       HOST_CREATE_CALLER,
     );
     try {
       const st = await file.stat();
-      if (st.kind === "directory") {
+      if (st.kind === NodeKinds.DIRECTORY) {
         throw new VfsErrnoError(Errno.EISDIR, `Cannot read directory: ${path}`);
       }
       if (Number(st.size) > maxBytes) {
@@ -1276,7 +1278,7 @@ export class VfsKernelWorkerHost {
   ): Promise<void> {
     const file = await this.engine.openPath(
       target,
-      { access: "write", create: true, exclusive, truncate: !exclusive, mode },
+      { access: OpenAccess.WRITE, create: true, exclusive, truncate: !exclusive, mode },
       HOST_CREATE_CALLER,
     );
     try {
@@ -1298,7 +1300,7 @@ export class VfsKernelWorkerHost {
     let target = encodeBytePath(path);
     if (exclusive) return target;
     for (let hops = 0; hops < MAX_WRITE_SYMLINK_HOPS; hops++) {
-      if ((await this.entryKind(target)) !== "symlink") return target;
+      if ((await this.entryKind(target)) !== NodeKinds.SYMLINK) return target;
       target = symlinkReferent(target, await this.engine.readlinkPath(target));
     }
     throw new VfsErrnoError(Errno.ELOOP, `Too many symlinks writing ${path}`);
@@ -1366,7 +1368,7 @@ export class VfsKernelWorkerHost {
   private async dirExistsAt(path: string): Promise<boolean> {
     try {
       const st = await this.engine.statPath(encodeBytePath(path), { follow: true });
-      if (st.kind !== "directory")
+      if (st.kind !== NodeKinds.DIRECTORY)
         throw new VfsErrnoError(Errno.ENOTDIR, `Not a directory: ${path}`);
       return true;
     } catch (err) {
@@ -1480,7 +1482,7 @@ export class VfsKernelWorkerHost {
       const entries = await this.readdirPath(dirPath);
       for (const entry of entries) {
         const child = dirPath === "/" ? `/${entry.name}` : `${dirPath}/${entry.name}`;
-        if (entry.kind === "directory") queue.push(child);
+        if (entry.kind === NodeKinds.DIRECTORY) queue.push(child);
         else out.push(child);
       }
     }
@@ -1521,7 +1523,7 @@ export class VfsKernelWorkerHost {
     } finally {
       await parent.parentRoot.close();
     }
-    if (kind !== "directory") {
+    if (kind !== NodeKinds.DIRECTORY) {
       if (trailingSlash) {
         throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
       }
@@ -1556,7 +1558,7 @@ export class VfsKernelWorkerHost {
     let root: Awaited<ReturnType<VfsEngine["openRoot"]>>;
     let watchRecursive = recursive;
     let filterFile: string | undefined;
-    if (st.kind === "directory") {
+    if (st.kind === NodeKinds.DIRECTORY) {
       root = await this.engine.openRoot(raw, {}, ROOT_CALLER);
     } else {
       const parent = await this.engine.openParentRootForPath(raw, ROOT_CALLER);

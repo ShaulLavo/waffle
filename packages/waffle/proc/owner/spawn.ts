@@ -76,6 +76,7 @@ import {
 } from "./sigchld.js";
 import type { OwnerTimerStore } from "./timers.js";
 import { checkedRequest } from "./spawn-validate.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 export { checkedRequest };
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
@@ -725,7 +726,7 @@ function retainResource(
   into: Retained,
   request: OwnerSpawnRequest,
 ): void {
-  if (resource.kind === "vfs" || resource.kind === "socket") {
+  if (resource.kind === "vfs" || resource.kind === NodeKinds.SOCKET) {
     // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
     if (resource.kernelFd > MAX_WIRE_FD)
       throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
@@ -736,20 +737,20 @@ function retainResource(
     into.kernelIncarnations.push(inc);
     into.kernelResources.push(index);
     into.resources.push(
-      resource.kind === "socket"
-        ? { kind: "socket", kernelFd: resource.kernelFd }
+      resource.kind === NodeKinds.SOCKET
+        ? { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd }
         : { kind: "vfs", resource: resource.resource, kernelFd: resource.kernelFd },
     );
     return;
   }
-  if (resource.kind === "pipe") {
+  if (resource.kind === NodeKinds.PIPE) {
     if (deferExact) {
       validatePipeHold(image, resource);
       into.resources.push({ kind: "deferred-pipe", end: resource });
       return;
     }
     into.resources.push({
-      kind: "pipe",
+      kind: NodeKinds.PIPE,
       reservation: reserveChildEnd(image, pid, resource, into),
     });
     return;
@@ -892,7 +893,7 @@ function commitExactResources(
     const resource = resources[index]!;
     if (resource.kind === "deferred-pipe") {
       committed.push({
-        kind: "pipe",
+        kind: NodeKinds.PIPE,
         reservation: reserveChildEnd(image, prepared.pid, resource.end, prepared),
       });
       continue;
@@ -998,7 +999,7 @@ function seedStagedBindingTable(
   for (let index = 0; index < prepared.bindings.length; index++) {
     const binding = prepared.bindings[index]!;
     const resource = originalResources[binding.reference];
-    if (resource?.kind === "vfs" || resource?.kind === "socket") {
+    if (resource?.kind === "vfs" || resource?.kind === NodeKinds.SOCKET) {
       const prev = kernelVfsRights.get(resource.kernelFd);
       const rights: InheritedWasiRights = prev
         ? {
@@ -1034,7 +1035,9 @@ function finalizeBindingEntry(
   const live = vfsByFd.get(state.kernelFd);
   if (
     !live ||
-    (live.resource !== "file" && live.resource !== "directory" && live.resource !== "socket")
+    (live.resource !== NodeKinds.FILE &&
+      live.resource !== NodeKinds.DIRECTORY &&
+      live.resource !== NodeKinds.SOCKET)
   )
     return undefined;
   const mask = kernelRightsToWasiMask(live.rights, live.resource);
@@ -1043,7 +1046,8 @@ function finalizeBindingEntry(
     return {
       ...state.existing,
       rightsBase: state.existing.rightsBase & mask,
-      rightsInheriting: live.resource === "directory" ? state.existing.rightsInheriting & mask : 0n,
+      rightsInheriting:
+        live.resource === NodeKinds.DIRECTORY ? state.existing.rightsInheriting & mask : 0n,
     };
   }
   const reference = resources.length;
@@ -1054,7 +1058,7 @@ function finalizeBindingEntry(
     fd,
     reference,
     rightsBase: baseCap & mask,
-    rightsInheriting: live.resource === "directory" ? inheritCap & mask : 0n,
+    rightsInheriting: live.resource === NodeKinds.DIRECTORY ? inheritCap & mask : 0n,
   };
 }
 
@@ -1095,7 +1099,8 @@ function buildStagedBindingsAndResources(
     const spec = stagePreopens[index]!;
     const preopenKernelFd = staged.preopenFds[index]!;
     const live = vfsByFd.get(preopenKernelFd);
-    if (!live || (live.resource !== "file" && live.resource !== "directory")) continue;
+    if (!live || (live.resource !== NodeKinds.FILE && live.resource !== NodeKinds.DIRECTORY))
+      continue;
     let guestFd = preopenKernelFd;
     while (finalByFd.has(guestFd)) guestFd++;
     if (guestFd > MAX_WIRE_FD) throw fail(ProcessErrno.TOOBIG, "descriptor table is full");
@@ -1106,7 +1111,7 @@ function buildStagedBindingsAndResources(
       fd: guestFd,
       reference,
       rightsBase: mask,
-      rightsInheriting: live.resource === "directory" ? mask : 0n,
+      rightsInheriting: live.resource === NodeKinds.DIRECTORY ? mask : 0n,
       preopen: spec.path,
     });
   }

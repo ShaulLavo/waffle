@@ -74,6 +74,7 @@ import {
   LaneState,
   MAX_FUSED_READ_BYTES,
   OpenFlagBit,
+  openAccessFlags,
   RenameFlagBit,
   StatFlagBit,
   VfsOpcode,
@@ -123,6 +124,7 @@ import {
   PIN_DESC_NONE,
   GUEST_FRAME_SEQ_START,
 } from "./lane-layout.js";
+import { OpenAccess } from "../../core/open-access.js";
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
@@ -742,7 +744,7 @@ export class VfsGuestClient {
 
   async readdir(path: BytePath, limit = 128): Promise<readonly DirectoryEntry[]> {
     const maxEntries = Math.max(1, Math.min(256, limit || 128));
-    const fd = await this.open(path, { access: "read", directory: true });
+    const fd = await this.open(path, { access: OpenAccess.READ, directory: true });
     try {
       const all: DirectoryEntry[] = [];
       let after: Uint8Array = EMPTY;
@@ -788,9 +790,7 @@ export class VfsGuestClient {
       readonly mode?: number;
     },
   ): Promise<number> {
-    let flags = 0;
-    if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
-    if (options.access === "write" || options.access === "readwrite") flags |= OpenFlagBit.WRITE;
+    let flags = openAccessFlags(options.access);
     if (options.create) flags |= OpenFlagBit.CREATE;
     if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
     if (options.append) flags |= OpenFlagBit.APPEND;

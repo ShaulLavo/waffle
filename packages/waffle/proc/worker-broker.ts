@@ -69,6 +69,7 @@ import {
   type RejectedCleanup,
   type SpawnRefusal,
 } from "./supervisor/worker-broker-helpers.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 export { attemptEach, throwFailures };
 
@@ -1045,7 +1046,10 @@ export class WorkerProcessBroker {
       const resource = descriptors.get(binding.fd)!.resource;
       if (resources.has(resource)) continue;
       resources.add(resource);
-      if ((resource.kind === "pipe" || resource.kind === "terminal") && resource.revoke)
+      if (
+        (resource.kind === NodeKinds.PIPE || resource.kind === NodeKinds.TERMINAL) &&
+        resource.revoke
+      )
         supervisor.registerCurrentImageRevocation(pid, () => resource.revoke!());
     }
   }
@@ -1464,7 +1468,7 @@ export class WorkerProcessBroker {
     // disposes the supervisor and clears its event listeners. Retain shared identity
     // only, never descriptor tokens, adapter payloads, or the broker itself.
     const identity: WorkerProcessTransport = {
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       generation: transport.generation,
       directory: transport.directory,
       lifetime: transport.lifetime,

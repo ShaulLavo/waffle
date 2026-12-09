@@ -22,3 +22,51 @@ export interface GraphicsOpen {
   readonly replies: SharedArrayBuffer;
   readonly arena: SharedArrayBuffer;
 }
+
+/** Int32 cells of `GraphicsConnection.revocation`; the page sets the flag once and never clears it. */
+export const GrantRevocation = Object.freeze({
+  flag: 0,
+  /** Value stored in `flag` once the grant is revoked. */
+  revoked: 1,
+});
+
+/** Int32 cells of `GraphicsOpen.control`. */
+export const OpenControl = Object.freeze({
+  /** 0 while opening, `OpenStatus.open` once serving, then a negative errno. */
+  status: 0,
+  /** Terminal reason selected by whichever side closes first. */
+  reason: 1,
+});
+export const OpenStatus = Object.freeze({ pending: 0, open: 1 });
+
+/** Int32 cells of a surface's published info; `version` is a seqlock (odd while writing). */
+export const SurfaceInfoCell = Object.freeze({
+  version: 0,
+  width: 1,
+  height: 2,
+  scale: 3,
+  flags: 4,
+});
+export const SURFACE_INFO_VERSION_STEP = 1;
+/** Bits of `SurfaceInfoCell.flags`. */
+export const SurfaceFlag = Object.freeze({ visible: 1, focused: 2 });
+
+/** Terminal reasons: one nonzero u32 selected once per connection, shared by the page and service. */
+export const GPU_TERMINAL = Object.freeze({
+  closed: 1,
+  protocol: 2,
+  resource: 3,
+  revoked: 4,
+  service: 5,
+});
+/** Negative errnos an open reports: resource exhaustion, a terminal reason, or an invalid request. */
+export const GPU_ERRNO = Object.freeze({
+  resource: -48,
+  terminal: -64,
+  /** Malformed or over-limit open request. */
+  invalid: -28,
+});
+
+/** Int32 cell indexes of a record ring header that the page owner must also write. */
+export const RING_PUBLICATION_WORD = 0;
+export const RING_WAKE_CELL = 4;

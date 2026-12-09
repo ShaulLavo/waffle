@@ -18,6 +18,8 @@ import {
   takeGrantOpenPayload,
   type GrantAuthority,
 } from "./slot-description.js";
+import { OpenAccess } from "../../core/open-access.js";
+import { OfdResourceKind } from "../kernel/ofd.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
@@ -49,8 +51,13 @@ function openRightsFor(access: OpenOptions["access"]): bigint {
 
 function requiredEmptyPathRights(options: OpenOptions): bigint {
   let required = FD_RIGHT_STAT;
-  if (options.access === "read" || options.access === "readwrite") required |= FD_RIGHT_READ;
-  if (options.access === "write" || options.access === "readwrite" || options.truncate) {
+  if (options.access === OpenAccess.READ || options.access === OpenAccess.READWRITE)
+    required |= FD_RIGHT_READ;
+  if (
+    options.access === OpenAccess.WRITE ||
+    options.access === OpenAccess.READWRITE ||
+    options.truncate
+  ) {
     required |= FD_RIGHT_WRITE;
   }
   return required;
@@ -121,7 +128,7 @@ async function handleOpenAt(
     return;
   }
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
-  if (dirEntry.ofd.resource.kind !== "vfs") {
+  if (dirEntry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(
       emptyPath ? Errno.EBADF : Errno.ENOTDIR,
       `Descriptor ${dirFd} is not a VFS handle`,
@@ -203,7 +210,8 @@ async function openAtTargetFile(
   options: OpenOptions,
   emptyPath: boolean,
 ) {
-  if (dirOfd.resource.kind !== "vfs") throw new VfsErrnoError(Errno.EBADF, "Not a VFS handle");
+  if (dirOfd.resource.kind !== OfdResourceKind.VFS)
+    throw new VfsErrnoError(Errno.EBADF, "Not a VFS handle");
   const dirFile = dirOfd.resource.file;
   if (emptyPath) {
     if (req.payload.byteLength !== 0) {
@@ -227,7 +235,7 @@ async function handleOpenAtVfsDir(
   emptyPath: boolean,
   authorize: (() => SlotGrant) | undefined,
 ): Promise<void> {
-  if (dirOfd.resource.kind !== "vfs") return;
+  if (dirOfd.resource.kind !== OfdResourceKind.VFS) return;
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   if (emptyPath) {
     const required = requiredEmptyPathRights(options);
@@ -305,7 +313,7 @@ async function readDirectoryPageForOfd(
   limit: number,
   caller: Phase2OpRequest["caller"],
 ) {
-  if (ofd.resource.kind === "vfs") {
+  if (ofd.resource.kind === OfdResourceKind.VFS) {
     return readdirOpenDir(
       host.engine,
       ofd.resource.file,

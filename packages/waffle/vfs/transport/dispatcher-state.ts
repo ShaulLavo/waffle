@@ -38,6 +38,7 @@ import {
   PIN_DESC_NONE,
 } from "./lane-layout.js";
 import { KickFlag } from "../../proc/intrinsics/host.js";
+import { OpenAccess } from "../../core/open-access.js";
 
 const EMPTY_PAYLOAD = new Uint8Array(0);
 
@@ -150,12 +151,12 @@ export function callersEqual(a: CallerContext, b: CallerContext): boolean {
 }
 
 function decodeOpenAccess(flags: number): OpenOptions["access"] {
-  if ((flags & OpenFlagBit.SEARCH) !== 0) return "search";
+  if ((flags & OpenFlagBit.SEARCH) !== 0) return OpenAccess.SEARCH;
   const r = (flags & OpenFlagBit.READ) !== 0;
   const w = (flags & OpenFlagBit.WRITE) !== 0;
-  if (r && w) return "readwrite";
-  if (w) return "write";
-  return "read";
+  if (r && w) return OpenAccess.READWRITE;
+  if (w) return OpenAccess.WRITE;
+  return OpenAccess.READ;
 }
 
 export function decodeOpenOptions(flags: number, mode: number): OpenOptions {

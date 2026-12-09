@@ -53,6 +53,8 @@ import {
 } from "./types.js";
 import { retryVanishedInode, useWalkedInode } from "./walk-retry.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { OpenAccess } from "../core/open-access.js";
 
 export interface VfsRootedFilesystem extends RootedCommonOperations {
   readonly mountId: MountId;
@@ -159,7 +161,7 @@ export async function followPublishFinalSymlinks<
   let hops = 0;
   while (true) {
     const found = await cur.driver.lookup(caller, cur.parent.ino, cur.leaf);
-    if (!found || found.inode.kind !== "symlink") {
+    if (!found || found.inode.kind !== NodeKinds.SYMLINK) {
       return { ...cur, linkChainTag: compactLinkChainTag(chain) };
     }
     if (absoluteSymlinks === "reject-all") {
@@ -335,8 +337,8 @@ export function createRootedHandle(
     open: async (path, options) => {
       await assertLive();
       const wantsWrite =
-        options.access === "write" ||
-        options.access === "readwrite" ||
+        options.access === OpenAccess.WRITE ||
+        options.access === OpenAccess.READWRITE ||
         Boolean(options.create) ||
         Boolean(options.truncate);
       const effectiveOptions: OpenOptions =
@@ -355,7 +357,7 @@ export function createRootedHandle(
       await assertLive();
       return retryVanishedInode(async () => {
         const target = await resolvePath(path, true);
-        if (target.inode.kind !== "file") {
+        if (target.inode.kind !== NodeKinds.FILE) {
           throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
         }
         checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
@@ -407,7 +409,7 @@ export function createRootedHandle(
         await srcReg.assertLive();
         const srcStat = await source.stat(existing, { follow: false });
         // A socket name is its listener's address, so it has exactly one (docs/unix-sockets.md).
-        if (srcStat.kind === "socket") {
+        if (srcStat.kind === NodeKinds.SOCKET) {
           throw new VfsErrnoError(Errno.ENOTSUP, "Hard links to sockets are not supported");
         }
         const { parent, leaf, trailingSlash } = await resolveParent(destination);
@@ -553,7 +555,7 @@ export function createRootedHandle(
       const pageEntries = clampDirPageLimit(requested);
       await assertLive();
       const target = await resolvePath(path, true);
-      if (target.inode.kind !== "directory") {
+      if (target.inode.kind !== NodeKinds.DIRECTORY) {
         throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
       }
       checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
@@ -716,7 +718,7 @@ export async function openFusedRevisionStream(
     mountReleased = true;
     await onReleaseMount();
   };
-  if (target.inode.kind !== "file") {
+  if (target.inode.kind !== NodeKinds.FILE) {
     await releaseMountOnce();
     throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
   }
@@ -768,7 +770,8 @@ async function readFileAtomically(
   maxBytes: number,
   caller: CallerContext,
 ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }> {
-  if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+  if (target.inode.kind !== NodeKinds.FILE)
+    throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
   checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
   try {
     return await readFileFromRevision(mount, target, maxBytes, caller);
@@ -799,7 +802,7 @@ async function applyMkdir(
     kind: MutationKind.CREATE,
     parent: parent.ino,
     name: leaf,
-    nodeKind: "directory",
+    nodeKind: NodeKinds.DIRECTORY,
     mode: attrs.mode,
     uid: attrs.uid,
     gid: attrs.gid,
@@ -903,7 +906,7 @@ async function applyReplaceSymlink(
   }
   checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
   const existing = await mount.driver.lookup(caller, parent.ino, leaf);
-  if (existing && existing.inode.kind === "directory") {
+  if (existing && existing.inode.kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
   }
   if (existing) checkStickyRemoval(caller, parent, existing.inode);
@@ -956,7 +959,7 @@ async function applyRename(
   checkInodeAccess(caller, dst.parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
   const srcLookup = await mount.driver.lookup(caller, src.parent.ino, src.leaf);
   if (!srcLookup) throw new VfsErrnoError(Errno.ENOENT, "Source entry does not exist");
-  if (src.trailingSlash && srcLookup.inode.kind !== "directory") {
+  if (src.trailingSlash && srcLookup.inode.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Rename source trailing slash requires directory");
   }
   if (mount.coveredBackingDirs.has(srcLookup.inode.ino)) {
@@ -1019,10 +1022,10 @@ function validateRenameDest(
   exchange: boolean,
   caller: CallerContext,
 ): void {
-  if (dst.trailingSlash && exchange && dstInode && dstInode.kind !== "directory") {
+  if (dst.trailingSlash && exchange && dstInode && dstInode.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Exchange destination trailing slash requires dir");
   }
-  if (dst.trailingSlash && !exchange && srcInode.kind !== "directory") {
+  if (dst.trailingSlash && !exchange && srcInode.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Rename destination trailing slash requires dir");
   }
   if (!dstInode) return;
@@ -1050,11 +1053,11 @@ async function applyUnlink(
   }
   if (trailingSlash) {
     throw new VfsErrnoError(
-      existing.inode.kind === "directory" ? Errno.EISDIR : Errno.ENOTDIR,
+      existing.inode.kind === NodeKinds.DIRECTORY ? Errno.EISDIR : Errno.ENOTDIR,
       "Cannot unlink path with trailing slash",
     );
   }
-  if (existing.inode.kind === "directory") {
+  if (existing.inode.kind === NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot unlink a directory");
   }
   checkStickyRemoval(caller, parent, existing.inode);
@@ -1128,10 +1131,11 @@ async function applyRemoveTree(
 ): Promise<boolean> {
   const existing = await mount.driver.lookup(caller, parent.ino, leaf);
   if (!existing) return false;
-  if (trailingSlash && existing.inode.kind !== "directory") {
+  if (trailingSlash && existing.inode.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
   }
-  if (existing.inode.kind === "directory") await assertNoMountWithin(mount, existing.inode.ino);
+  if (existing.inode.kind === NodeKinds.DIRECTORY)
+    await assertNoMountWithin(mount, existing.inode.ino);
   await removeTreeEntry(host, mount, parent, leaf, existing.inode, caller);
   return true;
 }
@@ -1164,7 +1168,7 @@ async function removeTreeEntry(
 ): Promise<void> {
   checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
   checkStickyRemoval(caller, parent, inode);
-  const isDirectory = inode.kind === "directory";
+  const isDirectory = inode.kind === NodeKinds.DIRECTORY;
   if (isDirectory) await removeTreeChildren(host, mount, inode, caller);
   const applied = await mount.driver.apply(caller, {
     kind: isDirectory ? MutationKind.RMDIR : MutationKind.UNLINK,
@@ -1355,7 +1359,7 @@ class BoundedReaddirIterator implements AsyncIterator<readonly DirectoryEntry[]>
   private async ensureOpened(): Promise<void> {
     if (this.dirInode !== undefined) return;
     const target = await this.resolveDir();
-    if (target.inode.kind !== "directory") {
+    if (target.inode.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
     }
     checkInodeAccess(this.caller, target.inode, ACCESS_READ, this.mount.flags);

@@ -31,6 +31,8 @@ import {
   type OpenOptions,
   type PathStat,
 } from "./types.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { OpenAccess } from "../core/open-access.js";
 
 const DOT_BYTES = new Uint8Array([0x2e]);
 
@@ -52,8 +54,8 @@ export async function reopenOpenFile(
   host.retainMountRef(mount.id);
   await retainReopenResources(mount, inode, () => host.releaseMountRef(mount.id));
   const file = host.createOfd(mount, inode, options, caller);
-  const wantsWrite = options.access === "write" || options.access === "readwrite";
-  if (!options.truncate || !wantsWrite || inode.kind !== "file") return file;
+  const wantsWrite = options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE;
+  if (!options.truncate || !wantsWrite || inode.kind !== NodeKinds.FILE) return file;
   try {
     await file.truncate(0n);
     return file;
@@ -134,12 +136,12 @@ export async function accessAt(
   if (target.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
   if (amode !== 0) {
     const effectiveFlags =
-      target.inode.kind === "device"
+      target.inode.kind === NodeKinds.DEVICE
         ? { ...target.mount.flags, readOnly: false }
         : target.mount.flags;
     checkInodeAccess(caller, target.inode, amode, effectiveFlags);
   }
-  return { isDirectory: target.inode.kind === "directory" };
+  return { isDirectory: target.inode.kind === NodeKinds.DIRECTORY };
 }
 
 export interface ProbeAtResult {
@@ -164,7 +166,7 @@ export async function probeAt(
   const statuses = new Uint8Array(paths.length);
   let allCacheable = true;
   let matched = -1;
-  const virtual = wanted === "file" && options.virtualMachineId === true;
+  const virtual = wanted === NodeKinds.FILE && options.virtualMachineId === true;
   for (let i = 0; i < paths.length; i++) {
     let res = await probeSinglePath(engine, paths[i]!, options);
     if (virtual && res.status === ProbeStatus.ENOENT)
@@ -172,8 +174,8 @@ export async function probeAt(
     if (!res.cacheable) allCacheable = false;
     statuses[i] = res.status;
     const isHit =
-      (wanted === "file" && res.status === ProbeStatus.FILE) ||
-      (wanted === "directory" && res.status === ProbeStatus.DIRECTORY);
+      (wanted === NodeKinds.FILE && res.status === ProbeStatus.FILE) ||
+      (wanted === NodeKinds.DIRECTORY && res.status === ProbeStatus.DIRECTORY);
     if (isHit) {
       matched = i;
       return { index: matched, statuses: statuses.subarray(0, i + 1), cacheable: allCacheable };
@@ -218,8 +220,9 @@ async function probeSinglePath(
     if (res.kind === "enoent") {
       return { status: ProbeStatus.ENOENT, cacheable: res.cacheable };
     }
-    if (res.stat.kind === "file") return { status: ProbeStatus.FILE, cacheable: res.cacheable };
-    if (res.stat.kind === "directory") {
+    if (res.stat.kind === NodeKinds.FILE)
+      return { status: ProbeStatus.FILE, cacheable: res.cacheable };
+    if (res.stat.kind === NodeKinds.DIRECTORY) {
       return { status: ProbeStatus.DIRECTORY, cacheable: res.cacheable };
     }
     return { status: ProbeStatus.OTHER, cacheable: res.cacheable };
@@ -402,7 +405,7 @@ export async function readdirOpenDir(
   const host = engine.wasiOpsHost();
   const mount = requireMount(host, file.mountId);
   const rec = await mount.driver.getattr(caller, file.inode);
-  if (rec.kind !== "directory") {
+  if (rec.kind !== NodeKinds.DIRECTORY) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
   }
   checkInodeAccess(caller, rec, ACCESS_READ, mount.flags);
@@ -458,7 +461,7 @@ async function resolveRealpathTarget(
   const policy = host.policyFor(caller, true, cwd, rooted);
   const direct = await host.resolve(rawPath, { ...policy, allowMissingLeaf: false });
   if (direct.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
-  if (direct.inode.kind === "directory") {
+  if (direct.inode.kind === NodeKinds.DIRECTORY) {
     return { mount: direct.mount, dirIno: direct.inode.ino };
   }
   return resolveLeafThroughSymlinks(host, rawPath, caller, cwd, rooted);
@@ -483,10 +486,10 @@ async function resolveLeafThroughSymlinks(
         parentInfo.leaf,
       );
       if (!found) throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
-      if (found.inode.kind === "directory") {
+      if (found.inode.kind === NodeKinds.DIRECTORY) {
         return { mount, dirIno: found.inode.ino };
       }
-      if (found.inode.kind !== "symlink") {
+      if (found.inode.kind !== NodeKinds.SYMLINK) {
         return { mount, dirIno: parentInfo.parentRoot.rootInode, leaf: parentInfo.leaf };
       }
       if (depth === SYMLOOP_MAX) {

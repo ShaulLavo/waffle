@@ -33,6 +33,7 @@ import {
   RIGHT_POLL_FD_READWRITE,
   RIGHT_SOCK_ACCEPT,
 } from "../../core/rights.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
   FD_RIGHT_IOCTL,
@@ -145,7 +146,11 @@ export function wasiBaseWithin(kernelRights: bigint, socket: boolean): bigint {
 }
 
 /** What a slot's kernel rights describe when they bound its grant. */
-export const GrantTarget = { FILE: "file", DIRECTORY: "directory", SOCKET: "socket" } as const;
+export const GrantTarget = {
+  FILE: NodeKinds.FILE,
+  DIRECTORY: NodeKinds.DIRECTORY,
+  SOCKET: NodeKinds.SOCKET,
+} as const;
 export type GrantTargetValue = (typeof GrantTarget)[keyof typeof GrantTarget];
 
 /**

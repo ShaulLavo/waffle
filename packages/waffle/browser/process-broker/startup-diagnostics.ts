@@ -4,6 +4,7 @@ import { drainDiagnostic } from "../diagnostic.js";
 import type { BrowserProcessBrokerOptions, ProcessController } from "./contracts.js";
 import type { ProcessImages } from "./process-images.js";
 import type { SenderAdmission } from "./sender-admission.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 /** Tracks only runtime-owned, cancellable startup diagnostics. */
 export class StartupDiagnostics {
@@ -39,7 +40,7 @@ export class StartupDiagnostics {
     if (controller?.startFailed) return controller.startFailed(error, active);
     if (runtimeChild) return;
     const stderr = this.images.diagnosticStderr(pid) ?? record?.image.descriptors.get(2)?.resource;
-    if (stderr?.kind !== "pipe" && stderr?.kind !== "terminal") return;
+    if (stderr?.kind !== NodeKinds.PIPE && stderr?.kind !== NodeKinds.TERMINAL) return;
     const bytes = new TextEncoder().encode(`runtime: process start failed: ${String(error)}\n`);
     const write = stderr.tryWrite;
     if (!write)

@@ -15,6 +15,7 @@ import {
   type DescriptorBinding,
   type SpawnRequest,
 } from "../types.js";
+import { OpenAccess } from "../../core/open-access.js";
 
 const POSIX_O_APPEND = 0x0001;
 const POSIX_O_DSYNC = 0x0002;
@@ -65,10 +66,10 @@ function isValidActionPath(value: unknown): value is string {
 
 function parsePosixAccess(oflags: number): OpenOptions["access"] {
   const acc = oflags & POSIX_O_ACCMODE;
-  if (acc === 0 || acc === POSIX_O_RDONLY) return "read";
-  if (acc === POSIX_O_WRONLY) return "write";
-  if (acc === POSIX_O_RDWR) return "readwrite";
-  if (acc === POSIX_O_SEARCH || acc === POSIX_O_EXEC) return "search";
+  if (acc === 0 || acc === POSIX_O_RDONLY) return OpenAccess.READ;
+  if (acc === POSIX_O_WRONLY) return OpenAccess.WRITE;
+  if (acc === POSIX_O_RDWR) return OpenAccess.READWRITE;
+  if (acc === POSIX_O_SEARCH || acc === POSIX_O_EXEC) return OpenAccess.SEARCH;
   throw new ProcessError(ProcessErrno.INVAL, "invalid open access flags");
 }
 

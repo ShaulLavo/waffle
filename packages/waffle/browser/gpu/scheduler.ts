@@ -3,7 +3,7 @@ import { FencedCommandReader } from "./command-reader.js";
 import { accessed } from "./access.js";
 import { CompletionOwner } from "./completions.js";
 import { GpuReplay, type ReplayTarget } from "./replay.js";
-import type { RecordRing } from "./ring.js";
+import { RingResultKind, type RecordRing } from "./ring.js";
 import { GPU_TERMINAL, ServiceCredit, type ConnectionState } from "./protocol.js";
 import { LogicalReader } from "./transport.js";
 
@@ -105,14 +105,14 @@ export class GpuConnection {
       return { kind: step.presented ? "await" : "yield", bytes: step.bytes };
     }
     const read = this.#reader.read();
-    if (read.kind === "reader-closed") return { kind: "terminal", bytes: 0 };
-    if (read.kind === "terminal") {
+    if (read.kind === RingResultKind.readerClosed) return { kind: "terminal", bytes: 0 };
+    if (read.kind === RingResultKind.terminal) {
       this.close(read.reason);
       return { kind: "terminal", bytes: 0 };
     }
-    if (read.kind === "empty")
+    if (read.kind === RingResultKind.empty)
       return { kind: this.completions.pendingCount ? "await" : "idle", bytes: 0 };
-    if (read.kind === "record") this.replay.accept(read.record);
+    if (read.kind === RingResultKind.record) this.replay.accept(read.record);
     return { kind: "yield", bytes: this.#reader.lastReadBytes };
   }
 }

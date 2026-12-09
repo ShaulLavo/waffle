@@ -25,9 +25,12 @@ import {
   type InodeRecord,
   type OpenOptions,
 } from "../types.js";
-import { CanonicalOfd, type LastRefDrop, type ProcessFdTable } from "./ofd.js";
+import { CanonicalOfd, type LastRefDrop, type ProcessFdTable, OfdResourceKind } from "./ofd.js";
 import type { PinWordRegistry } from "./slot-table.js";
 import { socketKernelRightsToWasiMask, socketWasiRightsToKernelMask } from "./socket-rights.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { OpenAccess } from "../../core/open-access.js";
+import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
 
 /** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
 export const StageGuestFdFlag = {
@@ -132,13 +135,6 @@ function stagedOpenFdflags(options: OpenOptions, nonBlock: boolean): number {
   return flags;
 }
 
-function stdioFd(part: string): number | undefined {
-  if (part === "stdin") return 0;
-  if (part === "stdout") return 1;
-  if (part === "stderr") return 2;
-  return undefined;
-}
-
 function sameDir(
   a: DirId | undefined,
   mount: MountNode | undefined,
@@ -163,7 +159,8 @@ async function resolvePhysicalReserved(
       encodePathBytes(path),
       host.policyFor(caller, true, undefined, true),
     );
-    if (resolved.kind !== "existing" || resolved.inode.kind !== "directory") return undefined;
+    if (resolved.kind !== "existing" || resolved.inode.kind !== NodeKinds.DIRECTORY)
+      return undefined;
     return { mount: resolved.mount, ino: resolved.inode.ino };
   } catch (err) {
     if (isVfsErrnoError(err)) return undefined;
@@ -197,7 +194,7 @@ class StagedNamespaceWalker {
     this.rootId = { mount: rootMount, ino: rootRecord.ino };
     this.root = {
       prefix: "",
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       mount: rootMount,
       ino: rootRecord.ino,
       record: rootRecord,
@@ -268,7 +265,7 @@ class StagedNamespaceWalker {
   }
 
   private checkCurrentSearch(): void {
-    if (this.current.kind !== "directory" && this.current.kind !== "synthetic-dir") {
+    if (this.current.kind !== NodeKinds.DIRECTORY && this.current.kind !== "synthetic-dir") {
       throw new VfsErrnoError(Errno.ENOTDIR, "Component is not a directory");
     }
     if (this.current.record && this.current.mount) {
@@ -278,7 +275,7 @@ class StagedNamespaceWalker {
 
   private async step(part: string): Promise<WalkOutcome | undefined> {
     this.checkCurrentSearch();
-    if (this.current.syntheticEtc && part !== "." && part !== "machine-id") {
+    if (this.current.syntheticEtc && part !== "." && part !== SyntheticName.MACHINE_ID) {
       throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
     }
     if (part === ".") return undefined;
@@ -294,11 +291,11 @@ class StagedNamespaceWalker {
 
   private async tryVirtualEntry(part: string): Promise<WalkOutcome | "consumed" | undefined> {
     if (await this.isDevDir()) {
-      if (part === "null") {
+      if (part === SyntheticName.NULL) {
         if (!this.isFinal()) throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
-        return { kind: "null-device", trailingSlash: this.hasTrailingSlash() };
+        return { kind: SyntheticKind.NULL_DEVICE, trailingSlash: this.hasTrailingSlash() };
       }
-      const stdio = stdioFd(part);
+      const stdio = stdioFdForName(part);
       if (stdio !== undefined) return this.enterFdAlias(stdio);
     }
     if ((await this.isFdDir()) && /^\d+$/.test(part)) {
@@ -317,21 +314,25 @@ class StagedNamespaceWalker {
       throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${guestFd} is not a directory`);
     }
     const kernelEntry = this.ctx.fds.get(spec.ref);
-    if (!kernelEntry || kernelEntry.ofd.isClosed || kernelEntry.ofd.resource.kind !== "vfs") {
+    if (
+      !kernelEntry ||
+      kernelEntry.ofd.isClosed ||
+      kernelEntry.ofd.resource.kind !== OfdResourceKind.VFS
+    ) {
       throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${guestFd} is not a directory`);
     }
     const file = kernelEntry.ofd.resource.file;
     const mount = this.host.getMount(file.mountId);
     if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Mount is no longer active");
     const record = await mount.driver.getattr(this.ctx.caller, file.inode);
-    if (record.kind !== "directory") {
+    if (record.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${guestFd} is not a directory`);
     }
     this.usedAliasDir = true;
     this.parents.length = 0;
     this.current = {
       prefix: undefined,
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       mount,
       ino: record.ino,
       record,
@@ -466,12 +467,12 @@ class StagedNamespaceWalker {
       this.current.ino,
       encodePathBytes(target),
     );
-    if (!pidFound || pidFound.inode.kind !== "directory") return false;
+    if (!pidFound || pidFound.inode.kind !== NodeKinds.DIRECTORY) return false;
     this.expansions++;
     this.parents.push(this.current);
     this.current = {
       prefix: "/proc/self",
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       mount,
       ino: pidFound.inode.ino,
       record: pidFound.inode,
@@ -483,9 +484,9 @@ class StagedNamespaceWalker {
     nextPrefix: string | undefined,
     part: string,
   ): Promise<WalkOutcome | undefined> {
-    if (this.ctx.hasMachineId && part === "machine-id" && (await this.isEtcDir())) {
+    if (this.ctx.hasMachineId && part === SyntheticName.MACHINE_ID && (await this.isEtcDir())) {
       if (!this.isFinal()) throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
-      return { kind: "machine-id", trailingSlash: this.hasTrailingSlash() };
+      return { kind: SyntheticKind.MACHINE_ID, trailingSlash: this.hasTrailingSlash() };
     }
     if (!this.isFinal() && this.isSyntheticDir(nextPrefix)) {
       this.parents.push(this.current);
@@ -517,7 +518,7 @@ class StagedNamespaceWalker {
     const trailingSlash = this.hasTrailingSlash();
     if (
       trailingSlash &&
-      this.current.kind !== "directory" &&
+      this.current.kind !== NodeKinds.DIRECTORY &&
       this.current.kind !== "synthetic-dir"
     ) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
@@ -543,7 +544,7 @@ function makeVirtualOfd(
   meta: StagedVirtualOfdMeta,
 ): CanonicalOfd {
   const ofd = new CanonicalOfd(
-    { kind: "device", deviceKind: 0 },
+    { kind: OfdResourceKind.DEVICE, deviceKind: 0 },
     { label, nonBlock, pinRegistry: ctx.pinRegistry, onLastRef: ctx.onLastRef },
   );
   ctx.virtualOfds.set(ofd.id, meta);
@@ -562,7 +563,7 @@ function openNullDevice(
     throw new VfsErrnoError(Errno.EEXIST, "/dev/null already exists");
   }
   return makeVirtualOfd(ctx, action.path, action.nonBlock, {
-    kind: "null-device",
+    kind: SyntheticKind.NULL_DEVICE,
     fdflags: stagedOpenFdflags(action.options, action.nonBlock),
   });
 }
@@ -578,12 +579,13 @@ function openMachineId(
   if (action.options.create && action.options.exclusive) {
     throw new VfsErrnoError(Errno.EEXIST, "/etc/machine-id already exists");
   }
-  const wantsWrite = action.options.access === "write" || action.options.access === "readwrite";
+  const wantsWrite =
+    action.options.access === OpenAccess.WRITE || action.options.access === OpenAccess.READWRITE;
   if (action.options.truncate || wantsWrite) {
     throw new VfsErrnoError(Errno.EACCES, "/etc/machine-id is read-only");
   }
   return makeVirtualOfd(ctx, action.path, action.nonBlock, {
-    kind: "machine-id",
+    kind: SyntheticKind.MACHINE_ID,
     fdflags: stagedOpenFdflags(action.options, action.nonBlock),
   });
 }
@@ -639,7 +641,7 @@ function reopenVirtualAlias(
   if (action.options.directory || trailingSlash) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
   }
-  if (meta.kind === "machine-id") {
+  if (meta.kind === SyntheticKind.MACHINE_ID) {
     return reopenMachineIdAlias(ctx, spec, action, trailingSlash);
   }
   const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
@@ -709,7 +711,7 @@ async function reopenStagedFdAlias(
       trailingSlash,
     );
   }
-  if (entry.ofd.resource.kind === "socket-end") {
+  if (entry.ofd.resource.kind === OfdResourceKind.SOCKET_END) {
     if (action.options.directory || trailingSlash) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
     }
@@ -728,14 +730,15 @@ async function reopenStagedFdAlias(
       wasiRightsInheriting: 0n,
     };
   }
-  if (entry.ofd.resource.kind !== "vfs") {
+  if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${guestFd} is not a VFS file`);
   }
   const sourceFile = entry.ofd.resource.file;
   const stat = await sourceFile.stat();
-  if (stat.kind === "directory") {
+  if (stat.kind === NodeKinds.DIRECTORY) {
     if (action.options.truncate) throw new VfsErrnoError(Errno.EISDIR, "Cannot truncate directory");
-    const wantsWrite = action.options.access === "write" || action.options.access === "readwrite";
+    const wantsWrite =
+      action.options.access === OpenAccess.WRITE || action.options.access === OpenAccess.READWRITE;
     if (wantsWrite) throw new VfsErrnoError(Errno.EACCES, "Cannot open directory for write");
     const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_WRITE);
     return {
@@ -797,7 +800,7 @@ export async function openInStagedNamespace(
   if (action.path.startsWith("/") || !ctx.cwd) {
     start = {
       prefix: "",
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       mount: rootMount,
       ino: rootRecord.ino,
       record: rootRecord,
@@ -824,7 +827,7 @@ export async function openInStagedNamespace(
     action.options,
   );
   const outcome = await walker.run(action.path);
-  if (outcome.kind === "null-device") {
+  if (outcome.kind === SyntheticKind.NULL_DEVICE) {
     return {
       ofd: openNullDevice(ctx, action, outcome.trailingSlash),
       rights: action.rights,
@@ -833,7 +836,7 @@ export async function openInStagedNamespace(
       wasiRightsInheriting: 0n,
     };
   }
-  if (outcome.kind === "machine-id") {
+  if (outcome.kind === SyntheticKind.MACHINE_ID) {
     return {
       ofd: openMachineId(ctx, action, outcome.trailingSlash),
       rights: action.rights,
@@ -853,7 +856,7 @@ export async function openInStagedNamespace(
   );
   let isDir = false;
   try {
-    isDir = (await file.stat()).kind === "directory";
+    isDir = (await file.stat()).kind === NodeKinds.DIRECTORY;
   } catch (err) {
     await file.close().catch(() => {});
     throw err;
@@ -942,7 +945,7 @@ export async function collectStagedVfsEntries(
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const wasiRights = wasiRightsFields(wasiRightsByKfd.get(entry.fd));
-    if (entry.ofd.resource.kind === "socket-end") {
+    if (entry.ofd.resource.kind === OfdResourceKind.SOCKET_END) {
       vfsEntries.push({
         fd: entry.fd,
         resource: "socket",
@@ -951,11 +954,11 @@ export async function collectStagedVfsEntries(
       });
       continue;
     }
-    if (entry.ofd.resource.kind === "vfs") {
+    if (entry.ofd.resource.kind === OfdResourceKind.VFS) {
       const st = await entry.ofd.resource.file.stat();
       vfsEntries.push({
         fd: entry.fd,
-        resource: st.kind === "directory" ? "directory" : "file",
+        resource: st.kind === NodeKinds.DIRECTORY ? NodeKinds.DIRECTORY : NodeKinds.FILE,
         rights: entry.rights,
         ...wasiRights,
       });
@@ -964,10 +967,10 @@ export async function collectStagedVfsEntries(
     const meta = virtualOfds.get(entry.ofd.id);
     if (!meta) continue;
     virtualFdsToClose.push(entry.fd);
-    if (meta.kind === "null-device") {
+    if (meta.kind === SyntheticKind.NULL_DEVICE) {
       vfsEntries.push({
         fd: entry.fd,
-        resource: "null-device",
+        resource: SyntheticKind.NULL_DEVICE,
         rights: entry.rights,
         fdflags: meta.fdflags,
         virtualGroup: groupFor(entry.ofd.id),
@@ -975,10 +978,10 @@ export async function collectStagedVfsEntries(
       });
       continue;
     }
-    if (meta.kind === "machine-id") {
+    if (meta.kind === SyntheticKind.MACHINE_ID) {
       vfsEntries.push({
         fd: entry.fd,
-        resource: "machine-id",
+        resource: SyntheticKind.MACHINE_ID,
         rights: entry.rights,
         fdflags: meta.fdflags,
         virtualGroup: groupFor(entry.ofd.id),

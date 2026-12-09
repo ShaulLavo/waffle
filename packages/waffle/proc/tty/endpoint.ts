@@ -23,6 +23,7 @@ import {
   Uint8ArrayConstructor,
 } from "../intrinsics.ts";
 import { TtyIoctl, TtyOpenFlag, TtyTableView, type TtyRole } from "./table.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 const TTY_FRAME_VERSION = 1;
 const TTY_FRAME_MAX_BYTES = 65_536;
@@ -304,7 +305,7 @@ export class TtyEndpoint implements Stream {
     const timeNs = this.transport.table.bootTimeNs;
     if (this.role === "master") {
       return {
-        kind: "file",
+        kind: NodeKinds.FILE,
         ino: DEVFS_PTMX_INO,
         ino64: BigInt(DEVFS_PTMX_INO),
         nlink: 1,
@@ -320,7 +321,7 @@ export class TtyEndpoint implements Stream {
     }
     if (this.viaCtty) {
       return {
-        kind: "file",
+        kind: NodeKinds.FILE,
         ino: DEVFS_TTY_INO,
         ino64: BigInt(DEVFS_TTY_INO),
         nlink: 1,
@@ -338,7 +339,7 @@ export class TtyEndpoint implements Stream {
     const matched = snap.live && snap.generation === this.generation;
     const ino64 = (BigInt(this.generation) << 32n) | BigInt(this.slot);
     return {
-      kind: "file",
+      kind: NodeKinds.FILE,
       ino: Number(ino64),
       ino64,
       nlink: 1,

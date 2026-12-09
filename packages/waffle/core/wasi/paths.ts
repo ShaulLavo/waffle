@@ -61,6 +61,9 @@ import {
   wasiWriteResult,
   type WasiState,
 } from "./constants.js";
+import { NodeKinds } from "../node-kinds.js";
+import { OpenAccess } from "../open-access.js";
+import { SyntheticName } from "../synthetic-names.js";
 
 /** Resolve a WASI directory descriptor, mapping reserved `WASI_AT_FDCWD` to the root preopen's
  * rights paired with the filesystem's kernel cwd handle (preserving preopen attenuation). */
@@ -73,12 +76,12 @@ export function resolvePathDir(
     const cwdHandle = state.opts.fs.cwdHandle;
     if (cwdHandle === undefined) return EBADF;
     const root = state.descriptors.rootPreopen();
-    if (!root || root.resource.kind !== "directory" || !wasiRooted(state)) return EBADF;
+    if (!root || root.resource.kind !== NodeKinds.DIRECTORY || !wasiRooted(state)) return EBADF;
     return { entry: root, handle: cwdHandle };
   }
   const entry = state.descriptors.get(ufd);
   if (!entry) return EBADF;
-  if (entry.resource.kind !== "directory") return ENOTDIR;
+  if (entry.resource.kind !== NodeKinds.DIRECTORY) return ENOTDIR;
   return { entry, handle: entry.resource.handle };
 }
 
@@ -108,11 +111,12 @@ export function resolveVirtualMachineId(
 function relativeVirtualMachineId(state: WasiState, handle: FileHandle): string {
   if (handle === state.literalRoot) return "etc/machine-id";
   const fs = state.opts.fs;
-  if (fs.isRootDirectory) return fs.isRootDirectory(handle) ? "etc/machine-id" : "machine-id";
+  if (fs.isRootDirectory)
+    return fs.isRootDirectory(handle) ? "etc/machine-id" : SyntheticName.MACHINE_ID;
   const rootHandle = fs.preopen("/");
   if (handle === rootHandle || fs.stat(handle).ino === fs.stat(rootHandle).ino)
     return "etc/machine-id";
-  return "machine-id";
+  return SyntheticName.MACHINE_ID;
 }
 
 const TTY_OPEN_NONBLOCK = 2;
@@ -301,7 +305,7 @@ export function pathRealpath(
   if (real === ENOENT) {
     const virtual = resolveVirtualMachineId(state, entry, path, true, handle);
     if (typeof virtual === "number") return virtual;
-    if (virtual === "machine-id")
+    if (virtual === SyntheticName.MACHINE_ID)
       real = rooted ? "/etc/machine-id" : relativeVirtualMachineId(state, handle);
   }
   if (typeof real === "number") return real;
@@ -374,7 +378,7 @@ export function pathPermissions(
     if (typeof resolved === "number" && resolved !== ENOENT) return resolved;
     const virtual = resolveVirtualMachineId(state, entry, path, follow, handle);
     if (typeof virtual === "number") return virtual;
-    if (virtual !== "machine-id") return ENOENT;
+    if (virtual !== SyntheticName.MACHINE_ID) return ENOENT;
     result = permissionsFor("file", 0o444);
   }
   if (!result) return ENOTSUP;
@@ -412,7 +416,7 @@ export function pathSetMode(
   const handle = resolved.node;
   if (handle === undefined) return ENOENT;
   const { kind } = fs.stat(handle);
-  if (kind !== "file" && kind !== "directory") return ENOTSUP;
+  if (kind !== NodeKinds.FILE && kind !== NodeKinds.DIRECTORY) return ENOTSUP;
   return fs.setMode?.(handle, mode >>> 0) ?? ENOTSUP;
 }
 
@@ -515,7 +519,7 @@ export function pathOpen(
     wasiMachineId(state) !== undefined,
     handle,
   );
-  const authority = dir.resource.kind === "directory" ? dir.resource.handle : undefined;
+  const authority = dir.resource.kind === NodeKinds.DIRECTORY ? dir.resource.handle : undefined;
   return openResolvedPath(
     state,
     handle,
@@ -560,9 +564,10 @@ function openCooperativePath(
       return SUCCESS;
     }
     if (result.kind === "alias") return ENOTCAPABLE;
-    let resolved: DescriptorPath = { device: "null" };
+    let resolved: DescriptorPath = { device: SyntheticName.NULL };
     if (result.kind === "inode") resolved = { resolved: result };
-    if (result.kind === "machine-id") resolved = { virtualFile: "machine-id" };
+    if (result.kind === SyntheticName.MACHINE_ID)
+      resolved = { virtualFile: SyntheticName.MACHINE_ID };
     if (result.kind === "tty-device") {
       resolved = {
         ttyDevice: result.device,
@@ -666,7 +671,11 @@ function openResolvedPath(
   }
   fdOut >>>= 0;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-  if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && (stat === undefined || stat.kind === "file")) {
+  if (
+    oflags & O_CREAT &&
+    !(oflags & O_DIRECTORY) &&
+    (stat === undefined || stat.kind === NodeKinds.FILE)
+  ) {
     return openCreatedFile(state, path, oflags, grant, fdflags, follow, mode, fdOut);
   }
   return wasiWriteResult(
@@ -675,7 +684,7 @@ function openResolvedPath(
       state.descriptors,
       state.opts.fs,
       node!,
-      stat!.kind === "directory" ? "directory" : "file",
+      stat!.kind === NodeKinds.DIRECTORY ? "directory" : "file",
       oflags,
       fdflags,
       grant,
@@ -691,8 +700,8 @@ function refusedOpen(path: ResolvedPath, stat: FileStat | undefined, oflags: num
     if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
     return oflags & O_DIRECTORY ? EINVAL : undefined;
   }
-  if (stat.kind === "symlink") return ELOOP;
-  if (stat.kind === "socket") return 60;
+  if (stat.kind === NodeKinds.SYMLINK) return ELOOP;
+  if (stat.kind === NodeKinds.SOCKET) return 60;
   return undefined;
 }
 
@@ -710,7 +719,7 @@ function openCreatedFile(
   const result = createFile(state, path, oflags, grant, fdflags, follow, mode);
   if (typeof result !== "number") return result.error;
   const createdStat = state.opts.fs.stat(result);
-  if (createdStat.kind === "directory") {
+  if (createdStat.kind === NodeKinds.DIRECTORY) {
     state.opts.fs.release(result);
     return EISDIR;
   }
@@ -742,7 +751,7 @@ function createFile(
   const retained = retainIntent(grant.base, fdflags, truncate);
   const intent = {
     ...retained,
-    access: retained?.access ?? ("readwrite" as const),
+    access: retained?.access ?? OpenAccess.READWRITE,
     truncate,
     follow,
     grant,

@@ -38,6 +38,9 @@ import {
   signalMask,
   STOP_SIGNALS,
   wakeParkWord,
+  SignalAction,
+  SignalDispositionOutcome,
+  type PublishedSignalAction,
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { TtyParkContext } from "../tty/controller.js";
@@ -213,20 +216,20 @@ function tryWithdrawUnconsumedPending(row: DirectoryProcess, signal: number): bo
   }
 }
 
-type PublishedSignalAction = Exclude<ReturnType<typeof publishSignal>, "sealed">;
+type CommittedSignalAction = Exclude<PublishedSignalAction, typeof SignalAction.SEALED>;
 
 function revalidateCommittedSignal(
   row: DirectoryProcess,
   signal: number,
-  action: PublishedSignalAction,
-): PublishedSignalAction | undefined {
+  action: CommittedSignalAction,
+): CommittedSignalAction | undefined {
   try {
     if (readOutcome(row.signals.outcome) === null) return action;
-    if (action !== "handled" && action !== "blocked") return undefined;
+    if (action !== SignalAction.HANDLED && action !== SignalAction.BLOCKED) return undefined;
     return tryWithdrawUnconsumedPending(row, signal) ? undefined : action;
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
-    return action === "handled" || action === "blocked" ? action : undefined;
+    return action === SignalAction.HANDLED || action === SignalAction.BLOCKED ? action : undefined;
   }
 }
 
@@ -242,7 +245,7 @@ function safePublishSignal(
     if (!isCollectedProcess(error)) throw error;
     return undefined;
   }
-  if (action === "sealed") return undefined;
+  if (action === SignalAction.SEALED) return undefined;
   return revalidateCommittedSignal(row, signal, action);
 }
 
@@ -535,7 +538,7 @@ function publishContinueFallback(root: OwnerRoot, members: readonly DirectoryPro
     const candidate = candidates[i]!;
     const action = safePublishSignal(candidate, Signal.SIGCONT);
     if (!action) continue;
-    if (action !== "handled") return false;
+    if (action !== SignalAction.HANDLED) return false;
     safeNotifyHandled(root, candidate, Signal.SIGCONT);
     return true;
   }
@@ -618,7 +621,7 @@ function deliverLogicalContinue(
     const action = safePublishSignal(row, Signal.SIGCONT);
     if (!action) continue;
     publishedToWaiter = true;
-    if (action !== "handled") continue;
+    if (action !== SignalAction.HANDLED) continue;
     handled = true;
     interruptedImageKeys.add(imageKey);
     safeNotifyHandled(root, row, Signal.SIGCONT);
@@ -656,10 +659,10 @@ export function deliverLogicalJobControlSignal(
     const targetRow = candidates[i]!;
     const action = safePublishSignal(targetRow, signal);
     if (!action) continue;
-    if (action === "ignore" || action === "blocked") {
+    if (action === SignalAction.IGNORE || action === SignalAction.BLOCKED) {
       return { delivered: true, stopped: false, handled: false, pids };
     }
-    if (action === "handled") {
+    if (action === SignalAction.HANDLED) {
       safeNotifyHandled(root, targetRow, signal);
       wakeDirectory(root.directory);
       return { delivered: true, stopped: false, handled: true, pids: [targetRow.pid] };
@@ -720,8 +723,8 @@ export function serveGuestSignalDisposition(
     selfRow.signals.interrupt,
   );
   applySigchldRowPolicy(selfRow, sig, baseMode, chldFlags);
-  let triggeredFatal = outcome === "fatal";
-  let triggeredStop = outcome === "stop";
+  let triggeredFatal = outcome === SignalDispositionOutcome.FATAL;
+  let triggeredStop = outcome === SignalDispositionOutcome.STOP;
   const logicalPid = selfRow.processIdentity.pid;
   const allRows = directoryLogicalMembers(image.root.directory, logicalPid);
   for (let i = 0; i < allRows.length; i++) {
@@ -735,14 +738,19 @@ export function serveGuestSignalDisposition(
         sibling.signals.interrupt,
       );
       applySigchldRowPolicy(sibling, sig, baseMode, chldFlags);
-      if (siblingOutcome === "fatal") triggeredFatal = true;
-      else if (siblingOutcome === "stop") triggeredStop = true;
+      if (siblingOutcome === SignalDispositionOutcome.FATAL) triggeredFatal = true;
+      else if (siblingOutcome === SignalDispositionOutcome.STOP) triggeredStop = true;
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }
   }
   if (triggeredFatal) {
-    image.root.timers?.onDispositionChanged(logicalPid, sig, baseMode, "fatal");
+    image.root.timers?.onDispositionChanged(
+      logicalPid,
+      sig,
+      baseMode,
+      SignalDispositionOutcome.FATAL,
+    );
     const fatalPids = Array.from(
       new Set(preSwept.concat(claimFatalForLogical(image.root, selfRow, allRows, sig))),
     );
@@ -753,7 +761,7 @@ export function serveGuestSignalDisposition(
     logicalPid,
     sig,
     baseMode,
-    triggeredStop ? "stop" : "none",
+    triggeredStop ? SignalDispositionOutcome.STOP : SignalDispositionOutcome.NONE,
   );
   if (triggeredStop) {
     if (image.root.timers) {

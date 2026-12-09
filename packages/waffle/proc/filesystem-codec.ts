@@ -26,6 +26,7 @@ import {
 } from "./intrinsics.ts";
 import { ProcessErrno, ProcessError } from "./types.js";
 import type { WorkerDescriptorCodec, WorkerProcessTransport } from "./worker-client.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 /**
  * A source's own kernel fd. Spawn's owner and exec's page clone it into the child's table and
@@ -57,7 +58,7 @@ export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKe
     "kind" in token &&
     token.kind === "filesystem" &&
     "resource" in token &&
-    (token.resource === "file" || token.resource === "directory") &&
+    (token.resource === NodeKinds.FILE || token.resource === NodeKinds.DIRECTORY) &&
     "kernelFd" in token &&
     Number.isSafeInteger(token.kernelFd) &&
     (token.kernelFd as number) >= 0 &&
@@ -76,7 +77,7 @@ export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdTo
     typeof token === "object" &&
     token !== null &&
     "kind" in token &&
-    token.kind === "socket" &&
+    token.kind === NodeKinds.SOCKET &&
     "kernelFd" in token &&
     Number.isSafeInteger(token.kernelFd) &&
     (token.kernelFd as number) >= 0 &&
@@ -90,7 +91,7 @@ export interface FilesystemDescriptorCodecOptions {
 
 function passiveKernelSocketStream(handle: number): Stream {
   return {
-    kind: "socket",
+    kind: NodeKinds.SOCKET,
     kernelHandle: handle,
     read: () => -58,
     write: () => -58,
@@ -114,22 +115,22 @@ export function createFilesystemDescriptorCodec(
   return {
     export(descriptor: Descriptor): FilesystemKernelFdToken | SocketKernelFdToken {
       const resource = descriptor.resource;
-      if (resource.kind === "socket" && resource.kernelHandle !== undefined) {
+      if (resource.kind === NodeKinds.SOCKET && resource.kernelHandle !== undefined) {
         if (!client) throw new TypeError("socket export requires a client");
         const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.kernelHandle);
         const slotIncarnation = descriptorSlotIncarnation(descriptor);
         return {
-          kind: "socket",
+          kind: NodeKinds.SOCKET,
           kernelFd,
           ...(slotIncarnation !== undefined && slotIncarnation > 0 ? { slotIncarnation } : {}),
         };
       }
-      if (resource.kind !== "file" && resource.kind !== "directory") {
+      if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) {
         throw new TypeError("not a filesystem descriptor");
       }
       if (!client) throw new TypeError("filesystem export requires a client");
       let fdflags: number | undefined;
-      if (resource.kind === "file") {
+      if (resource.kind === NodeKinds.FILE) {
         const live = client.getFileFlags(resource.handle);
         const base = resource.fdflags ?? 0;
         fdflags =
@@ -138,7 +139,9 @@ export function createFilesystemDescriptorCodec(
             : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
       }
       const dirOfd =
-        resource.kind === "directory" ? shareDirectoryOfd(resource, client.connection) : undefined;
+        resource.kind === NodeKinds.DIRECTORY
+          ? shareDirectoryOfd(resource, client.connection)
+          : undefined;
       const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.handle);
       const slotIncarnation = descriptorSlotIncarnation(descriptor);
       return {
@@ -192,12 +195,13 @@ function importedResource(
   identity: VfsIdentity,
   handle: number,
 ): Resource {
-  if (token.resource === "file") {
+  if (token.resource === NodeKinds.FILE) {
     const fdflags = token.fdflags ?? 0;
-    return { kind: "file", handle, append: (fdflags & 1) !== 0, fdflags };
+    return { kind: NodeKinds.FILE, handle, append: (fdflags & 1) !== 0, fdflags };
   }
-  if (token.resource !== "directory") throw new TypeError("filesystem resource kind is unknown");
-  const resource: Resource = { kind: "directory", handle };
+  if (token.resource !== NodeKinds.DIRECTORY)
+    throw new TypeError("filesystem resource kind is unknown");
+  const resource: Resource = { kind: NodeKinds.DIRECTORY, handle };
   if (isSharedArrayBuffer(token.ofd)) shareDirectoryOfd(resource, identity, token.ofd);
   return resource;
 }
@@ -286,7 +290,7 @@ export function installWorkerBindings(
     for (let index = 0; index < transport.bindings.length; index++) {
       const binding = transport.bindings[index]!;
       const source = mapGet(imported, binding.reference)!;
-      if (binding.preopen !== undefined && source.resource.kind !== "directory")
+      if (binding.preopen !== undefined && source.resource.kind !== NodeKinds.DIRECTORY)
         throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory");
       const target: Descriptor = {
         ...source,

@@ -82,6 +82,8 @@ import {
   type LaneView,
 } from "./lane-layout.js";
 import type { LaneSupervisor } from "./supervisor.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { OfdResourceKind } from "../kernel/ofd.js";
 
 export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
@@ -948,8 +950,9 @@ export class VfsKernelDispatcher {
 
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_STAT);
-    if (entry.ofd.resource.kind !== "vfs") {
-      const kind: PathStat["kind"] = entry.ofd.resource.kind === "socket-end" ? "socket" : "fifo";
+    if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
+      const kind: PathStat["kind"] =
+        entry.ofd.resource.kind === OfdResourceKind.SOCKET_END ? NodeKinds.SOCKET : NodeKinds.FIFO;
       const mode = 0o600;
       const now = BigInt(Date.now()) * 1_000_000n;
       const synth: PathStat = {
@@ -1030,7 +1033,7 @@ export class VfsKernelDispatcher {
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Read interrupted before admission");
 
     const ofd = entry.ofd;
-    if (ofd.resource.kind !== "vfs") {
+    if (ofd.resource.kind !== OfdResourceKind.VFS) {
       if (req.opcode === VfsOpcode.PREAD) {
         throw new VfsErrnoError(Errno.EINVAL, "pread is not supported on stream descriptors");
       }
@@ -1152,7 +1155,7 @@ export class VfsKernelDispatcher {
     }
     const ofd = entry.ofd;
     const append = req.opcode === VfsOpcode.APPEND_FD;
-    if (append && ofd.resource.kind !== "vfs") {
+    if (append && ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EINVAL, "append requires a VFS file descriptor");
     }
     if (totalExpected === 0 && !append) {
@@ -1161,7 +1164,7 @@ export class VfsKernelDispatcher {
     }
     if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "Write interrupted before admission");
 
-    if (ofd.resource.kind !== "vfs") {
+    if (ofd.resource.kind !== OfdResourceKind.VFS) {
       if (req.opcode === VfsOpcode.PWRITE) {
         throw new VfsErrnoError(Errno.EINVAL, "pwrite is not supported on stream descriptors");
       }
@@ -1241,7 +1244,7 @@ export class VfsKernelDispatcher {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_SEEK);
     const whence = (["start", "current", "end"] as const)[req.flags];
     if (!whence) throw new VfsErrnoError(Errno.EINVAL, "Invalid seek whence");
-    if (entry.ofd.resource.kind !== "vfs") {
+    if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EINVAL, "Descriptor does not support seek");
     }
     const ofd = entry.ofd;
@@ -1259,7 +1262,7 @@ export class VfsKernelDispatcher {
     if ((req.flags & ~FtruncateFlagBit.GROW_ONLY) !== 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid ftruncate flags");
     }
-    if (entry.ofd.resource.kind !== "vfs") {
+    if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EINVAL, "Descriptor does not support ftruncate");
     }
     const ofd = entry.ofd;
@@ -1296,7 +1299,7 @@ export class VfsKernelDispatcher {
     signal: AbortSignal,
   ): Promise<void> {
     const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_LOCK);
-    if (entry.ofd.resource.kind !== "vfs") {
+    if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EINVAL, "flock requires a VFS file descriptor");
     }
     const type = (["unlock", "shared", "exclusive"] as const)[Number(req.arg1)];
@@ -1610,7 +1613,7 @@ export class VfsKernelDispatcher {
     requiredRight?: bigint,
   ): { readonly ofd: CanonicalOfd; readonly file: VfsOpenFile } {
     const entry = this.requireFdEntry(pid, fd, requiredRight);
-    if (entry.ofd.resource.kind !== "vfs") {
+    if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EINVAL, `Descriptor ${fd} is not a VFS file`);
     }
     return { ofd: entry.ofd, file: entry.ofd.resource.file };

@@ -1,6 +1,10 @@
 import { RetainedDirCursorTable, bytesToKey, validateEntryName } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
-import { assertUnsealedDirectory, assertUnsealedForContent } from "./permissions.js";
+import {
+  assertUnsealedDirectory,
+  assertUnsealedForContent,
+  restoreInodeMetadata,
+} from "./permissions.js";
 import {
   TmpfsBudget,
   assertValidRange,
@@ -33,6 +37,7 @@ import {
   type SyncResult,
   type VolumeId,
 } from "./types.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 const INODE_OVERHEAD_BYTES = 128;
@@ -142,7 +147,7 @@ export class TmpfsDriver implements FilesystemDriver {
     this.budget.reserve(INODE_OVERHEAD_BYTES);
     const root: TmpInode = {
       ino: 1n,
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       fileIdentity: `${this.volumeId}:${this.incarnationPrefix}:1`,
       mode: (options.rootMode ?? 0o755) & 0o7777,
       uid: options.uid ?? 0,
@@ -191,7 +196,7 @@ export class TmpfsDriver implements FilesystemDriver {
 
   async readlink(_context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
     const node = this.requireInode(inode);
-    if (node.kind !== "symlink" || !node.symlinkTarget) {
+    if (node.kind !== NodeKinds.SYMLINK || !node.symlinkTarget) {
       throw new VfsErrnoError(Errno.EINVAL, "Not a symlink");
     }
     return { target: new Uint8Array(node.symlinkTarget), magicLink: false };
@@ -229,7 +234,7 @@ export class TmpfsDriver implements FilesystemDriver {
     into: Uint8Array,
   ): Promise<number> {
     const node = this.requireInode(inode);
-    if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
+    if (node.kind === NodeKinds.DIRECTORY) throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
     if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative read offset");
     if (into.byteLength === 0 || offset >= node.size) return 0;
     const available = node.size - offset;
@@ -333,7 +338,7 @@ export class TmpfsDriver implements FilesystemDriver {
 
   async captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
     const node = this.requireInode(inode);
-    if (node.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+    if (node.kind !== NodeKinds.FILE) throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
     let shared = node.sharedRevisionPages;
     if (!shared) {
       const pages = new Map<number, CowPage>();
@@ -454,17 +459,7 @@ export class TmpfsDriver implements FilesystemDriver {
     },
   ): void {
     const node = this.requireInode(inode);
-    if (meta.treeSeal && node.kind !== "directory") {
-      throw new VfsErrnoError(Errno.EINVAL, "treeSeal is only valid on directories");
-    }
-    node.mode = meta.mode & 0o7777;
-    node.uid = meta.uid >>> 0;
-    node.gid = meta.gid >>> 0;
-    node.atimeNs = meta.atimeNs;
-    node.mtimeNs = meta.mtimeNs;
-    node.ctimeNs = meta.ctimeNs;
-    node.inodeSealed = meta.inodeSeal;
-    node.treeSealed = meta.treeSeal;
+    restoreInodeMetadata(node, meta);
     node.metadataSeq++;
   }
 
@@ -472,7 +467,7 @@ export class TmpfsDriver implements FilesystemDriver {
   sealAllInodes(): void {
     for (const node of this.inodes.values()) {
       node.inodeSealed = true;
-      if (node.kind === "directory") node.treeSealed = true;
+      if (node.kind === NodeKinds.DIRECTORY) node.treeSealed = true;
       node.metadataSeq++;
     }
   }
@@ -507,7 +502,7 @@ export class TmpfsDriver implements FilesystemDriver {
     const key = bytesToKey(name);
     const existing = parent.entries.get(key);
     this.assertPublishPreconditions(parentIno, existing, options);
-    if (existing && existing.inode.kind === "directory") {
+    if (existing && existing.inode.kind === NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.EISDIR, "Cannot replace a directory with a regular file");
     }
 
@@ -563,7 +558,7 @@ export class TmpfsDriver implements FilesystemDriver {
     const parent = this.requireDirectory(parentIno);
     const existing = parent.entries.get(bytesToKey(name));
     if (!existing) throw new VfsErrnoError(Errno.ENOENT, "replaceContent target does not exist");
-    if (existing.inode.kind !== "file") {
+    if (existing.inode.kind !== NodeKinds.FILE) {
       throw new VfsErrnoError(Errno.EISDIR, "replaceContent requires a regular file");
     }
     this.assertPublishPreconditions(parentIno, existing, options);
@@ -774,7 +769,7 @@ export class TmpfsDriver implements FilesystemDriver {
       readonly target: TmpInode;
     }[],
   ): TmpInode {
-    if (srcNode.kind === "directory") {
+    if (srcNode.kind === NodeKinds.DIRECTORY) {
       return this.cloneSealedSubtreeFrom(
         source,
         srcNode.ino,
@@ -792,13 +787,13 @@ export class TmpfsDriver implements FilesystemDriver {
       if (!target || this.toRecord(target).fileIdentity !== ext.fileIdentity) {
         throw new VfsErrnoError(Errno.ESTALE, "Linked sealed store inode no longer exists");
       }
-      if (target.kind === "directory" || !target.inodeSealed) {
+      if (target.kind === NodeKinds.DIRECTORY || !target.inodeSealed) {
         throw new VfsErrnoError(Errno.EPERM, "TreeStage linkFrom requires an inode-sealed file");
       }
       clonedBySrcIno.set(srcNode.ino, target);
       return target;
     }
-    if (srcNode.kind === "symlink") {
+    if (srcNode.kind === NodeKinds.SYMLINK) {
       const targetCopy = new Uint8Array(srcNode.symlinkTarget ?? new Uint8Array(0));
       this.budget.reserve(INODE_OVERHEAD_BYTES + targetCopy.byteLength);
       const dst = this.createInode("symlink", srcNode.mode, srcNode.uid, srcNode.gid);
@@ -812,7 +807,7 @@ export class TmpfsDriver implements FilesystemDriver {
     this.budget.reserve(INODE_OVERHEAD_BYTES);
     const dst = this.createInode(srcNode.kind, srcNode.mode, srcNode.uid, srcNode.gid);
     allocated.push(dst);
-    if (srcNode.kind === "file") {
+    if (srcNode.kind === NodeKinds.FILE) {
       // Clone ONLY allocated sparse pages so sparse holes stay unallocated within tmpfs budget!
       const pages = new Map<number, CowPage>();
       try {
@@ -955,7 +950,7 @@ export class TmpfsDriver implements FilesystemDriver {
     }
     if (tx.exclusive && existing) throw new VfsErrnoError(Errno.EEXIST, "Entry already exists");
     if (tx.expectEntry) this.assertFullEntryVersion(tx.parent, existing, tx.expectEntry);
-    if (existing && existing.inode.kind === "directory") {
+    if (existing && existing.inode.kind === NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
     }
     const nameCopy = new Uint8Array(tx.name);
@@ -989,7 +984,7 @@ export class TmpfsDriver implements FilesystemDriver {
       throw new VfsErrnoError(Errno.ESTALE, "Parent directory changed concurrently");
     }
     const target = this.requireInode(tx.targetIno);
-    if (target.kind === "directory") {
+    if (target.kind === NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.EPERM, "Directory hardlinks are forbidden");
     }
     const key = bytesToKey(tx.name);
@@ -1043,7 +1038,7 @@ export class TmpfsDriver implements FilesystemDriver {
         return { mutationSeq: this.mutationSeq, removed: false, noMutation: true };
       },
       (entry) => {
-        if (entry.inode.kind === "directory") {
+        if (entry.inode.kind === NodeKinds.DIRECTORY) {
           throw new VfsErrnoError(Errno.EISDIR, "Cannot unlink a directory");
         }
         if (tx.expectEntry) this.assertFullEntryVersion(tx.parent, entry, tx.expectEntry);
@@ -1062,7 +1057,7 @@ export class TmpfsDriver implements FilesystemDriver {
         throw new VfsErrnoError(Errno.ENOENT, "Directory does not exist");
       },
       (entry) => {
-        if (entry.inode.kind !== "directory")
+        if (entry.inode.kind !== NodeKinds.DIRECTORY)
           throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
         if (entry.inode.entries.size > 0) {
           throw new VfsErrnoError(Errno.ENOTEMPTY, "Directory not empty");
@@ -1145,10 +1140,10 @@ export class TmpfsDriver implements FilesystemDriver {
     }
     const srcNode = srcEntry.inode;
     const dstNode = dstEntry.inode;
-    if (srcNode.kind === "directory" && this.isAncestor(srcNode.ino, toParent.ino)) {
+    if (srcNode.kind === NodeKinds.DIRECTORY && this.isAncestor(srcNode.ino, toParent.ino)) {
       throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into itself");
     }
-    if (dstNode.kind === "directory" && this.isAncestor(dstNode.ino, fromParent.ino)) {
+    if (dstNode.kind === NodeKinds.DIRECTORY && this.isAncestor(dstNode.ino, fromParent.ino)) {
       throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into itself");
     }
     const now = nowNs();
@@ -1189,17 +1184,19 @@ export class TmpfsDriver implements FilesystemDriver {
     });
 
     if (fromParent !== toParent) {
-      if (srcNode.kind === "directory") {
+      if (srcNode.kind === NodeKinds.DIRECTORY) {
         fromParent.nlink--;
         toParent.nlink++;
       }
-      if (dstNode.kind === "directory") {
+      if (dstNode.kind === NodeKinds.DIRECTORY) {
         toParent.nlink--;
         fromParent.nlink++;
       }
     }
-    if (srcNode.kind === "directory") srcNode.dirParent = { parent: toParent.ino, name: dstName };
-    if (dstNode.kind === "directory") dstNode.dirParent = { parent: fromParent.ino, name: srcName };
+    if (srcNode.kind === NodeKinds.DIRECTORY)
+      srcNode.dirParent = { parent: toParent.ino, name: dstName };
+    if (dstNode.kind === NodeKinds.DIRECTORY)
+      dstNode.dirParent = { parent: fromParent.ino, name: srcName };
 
     this.bumpDirectoryMeta(fromParent, now);
     if (toParent !== fromParent) this.bumpDirectoryMeta(toParent, now);
@@ -1220,17 +1217,17 @@ export class TmpfsDriver implements FilesystemDriver {
     toParent: TmpInode,
     dstNode: TmpInode | undefined,
   ): void {
-    if (srcNode.kind === "directory" && this.isAncestor(srcNode.ino, toParent.ino)) {
+    if (srcNode.kind === NodeKinds.DIRECTORY && this.isAncestor(srcNode.ino, toParent.ino)) {
       throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into its own descendant");
     }
     if (!dstNode) return;
-    if (srcNode.kind === "directory" && dstNode.kind !== "directory") {
+    if (srcNode.kind === NodeKinds.DIRECTORY && dstNode.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Cannot replace non-directory with directory");
     }
-    if (srcNode.kind !== "directory" && dstNode.kind === "directory") {
+    if (srcNode.kind !== NodeKinds.DIRECTORY && dstNode.kind === NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with non-directory");
     }
-    if (dstNode.kind === "directory" && dstNode.entries.size > 0) {
+    if (dstNode.kind === NodeKinds.DIRECTORY && dstNode.entries.size > 0) {
       throw new VfsErrnoError(Errno.ENOTEMPTY, "Destination directory is not empty");
     }
   }
@@ -1273,7 +1270,7 @@ export class TmpfsDriver implements FilesystemDriver {
       name: toName,
     });
 
-    if (node.kind === "directory") {
+    if (node.kind === NodeKinds.DIRECTORY) {
       node.dirParent = { parent: toParent.ino, name: toName };
       if (fromParent !== toParent) {
         fromParent.nlink--;
@@ -1290,7 +1287,7 @@ export class TmpfsDriver implements FilesystemDriver {
     tx: Extract<PreparedMutation, { kind: typeof MutationKind.WRITE }>,
   ): AppliedMutation {
     const node = this.requireInode(tx.inode);
-    if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
+    if (node.kind === NodeKinds.DIRECTORY) throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
     assertUnsealedForContent(this.toRecord(node));
     const startOffset = tx.append ? node.size : tx.offset;
     const len = tx.bytes.byteLength;
@@ -1333,7 +1330,7 @@ export class TmpfsDriver implements FilesystemDriver {
     tx: Extract<PreparedMutation, { kind: typeof MutationKind.TRUNCATE }>,
   ): AppliedMutation {
     const node = this.requireInode(tx.inode);
-    if (node.kind !== "file") throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
+    if (node.kind !== NodeKinds.FILE) throw new VfsErrnoError(Errno.EINVAL, "Not a regular file");
     assertUnsealedForContent(this.toRecord(node));
     assertValidRange(tx.size, 0n);
     this.invalidateSharedRevisionPages(node);
@@ -1442,7 +1439,7 @@ export class TmpfsDriver implements FilesystemDriver {
       mode: mode & 0o7777,
       uid,
       gid,
-      nlink: kind === "directory" ? 1n : 0n,
+      nlink: kind === NodeKinds.DIRECTORY ? 1n : 0n,
       size: 0n,
       atimeNs: now,
       mtimeNs: now,
@@ -1476,7 +1473,7 @@ export class TmpfsDriver implements FilesystemDriver {
     this.bumpDirectoryMeta(parent, now);
     child.nlink++;
     child.parentLinks.set(parentLinkKey(parent.ino, key), { parent: parent.ino, name });
-    if (child.kind === "directory") {
+    if (child.kind === NodeKinds.DIRECTORY) {
       child.dirParent = { parent: parent.ino, name };
       parent.nlink++;
     }
@@ -1491,7 +1488,7 @@ export class TmpfsDriver implements FilesystemDriver {
     this.bumpDirectoryMeta(parent, now);
     this.budget.release(ENTRY_OVERHEAD_BYTES + entry.name.byteLength);
     child.parentLinks.delete(parentLinkKey(parent.ino, entry.key));
-    if (child.kind === "directory") {
+    if (child.kind === NodeKinds.DIRECTORY) {
       child.dirParent = undefined;
       child.removedFrom = parent.ino;
       child.nlink = 0n;
@@ -1553,7 +1550,8 @@ export class TmpfsDriver implements FilesystemDriver {
 
   private requireDirectory(inode: InodeId): TmpInode {
     const node = this.requireInode(inode);
-    if (node.kind !== "directory") throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
+    if (node.kind !== NodeKinds.DIRECTORY)
+      throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
     return node;
   }
 

@@ -1,4 +1,4 @@
-import type { GraphicsConnection } from "./protocol.js";
+import { GPU_ERRNO, GrantRevocation, type GraphicsConnection } from "./protocol.js";
 import { readSurfaceInfo } from "./surface-info.js";
 import {
   atomicsLoad,
@@ -42,7 +42,7 @@ export function createDisplayImports(
   return {
     surfaces(ptr: number, capacity: number): number {
       live();
-      if (atomicsLoad(revocation, 0)) return -64;
+      if (atomicsLoad(revocation, GrantRevocation.flag)) return GPU_ERRNO.terminal;
       try {
         const output = guestOutput(memory, ptr, capacity >>> 0);
         if (capacity >>> 0 >= surfaces.length * 4)
@@ -55,7 +55,7 @@ export function createDisplayImports(
     },
     surface_info(id: number, ptr: number): number {
       live();
-      if (atomicsLoad(revocation, 0)) return -64;
+      if (atomicsLoad(revocation, GrantRevocation.flag)) return GPU_ERRNO.terminal;
       try {
         const output = guestOutput(memory, ptr, 16);
         for (let index = 0; index < surfaces.length; index++) {

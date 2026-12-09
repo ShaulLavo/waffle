@@ -24,6 +24,7 @@ import {
   type ThreadWaitEvent,
 } from "./lane.ts";
 import type { ThreadKey } from "./protocol.ts";
+import { NodeKinds } from "../core/node-kinds.js";
 
 const Instance = WebAssembly.Instance;
 const closePort = MessagePort.prototype.close;
@@ -140,7 +141,8 @@ function validate(request: GuestWorkerRequest): void {
     request.waits === memory ||
     request.signal === memory ||
     outcome === memory ||
-    (request.observation.kind === "directory" && request.observation.directory === memory) ||
+    (request.observation.kind === NodeKinds.DIRECTORY &&
+      request.observation.directory === memory) ||
     request.observation.lifetime === memory
   )
     throw new TypeError("thread controls must not be guest-writable");

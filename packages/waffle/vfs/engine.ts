@@ -106,6 +106,8 @@ import {
 } from "./types.js";
 import { VfsWatchManager } from "./watch.js";
 import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { OpenAccess } from "../core/open-access.js";
 
 export interface MountDriverOptions {
   readonly at: BytePath;
@@ -268,7 +270,7 @@ export class VfsEngine {
   }
 
   private assertMountPoint(target: ExistingTarget): void {
-    if (target.inode.kind !== "directory")
+    if (target.inode.kind !== NodeKinds.DIRECTORY)
       throw new VfsErrnoError(Errno.ENOTDIR, "Mount point must be a directory");
     if (target.mount.children.has(target.inode.ino))
       throw new VfsErrnoError(Errno.EBUSY, "Directory already has a child mount");
@@ -308,7 +310,7 @@ export class VfsEngine {
         ...this.unconfinedPolicy(root, caller, true),
         ...(options.createMountPoint ? { createMissingDirsMode: 0o755 } : {}),
       });
-      if (target.inode.kind !== "directory") {
+      if (target.inode.kind !== NodeKinds.DIRECTORY) {
         throw new VfsErrnoError(Errno.ENOTDIR, "Bind mount target must be a directory");
       }
       if (target.mount.children.has(target.inode.ino)) {
@@ -410,7 +412,7 @@ export class VfsEngine {
     options: RootOptions,
     caller: CallerContext,
   ): Promise<VfsRootedFilesystem> {
-    if (resolved.inode.kind !== "directory") {
+    if (resolved.inode.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory");
     }
     const anchors = await retainAndVerifyRootDirectory({
@@ -448,13 +450,13 @@ export class VfsEngine {
       this.unconfinedPolicy(this.requireRootMount(), caller, false),
     );
     const { inode, mount } = target;
-    if (inode.kind === "directory") {
+    if (inode.kind === NodeKinds.DIRECTORY) {
       const root = await this.bindRoot(target, { binding: "inode" }, caller);
-      return { kind: "directory", inode, mount, root } as const;
+      return { kind: NodeKinds.DIRECTORY, inode, mount, root } as const;
     }
-    if (inode.kind === "symlink") {
+    if (inode.kind === NodeKinds.SYMLINK) {
       const link = await this.readResolvedLink(target, caller);
-      return { kind: "symlink", inode, link } as const;
+      return { kind: NodeKinds.SYMLINK, inode, link } as const;
     }
     return { kind: "leaf", inode } as const;
   }
@@ -731,7 +733,7 @@ export class VfsEngine {
       rawPath,
       this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd),
     );
-    if (target.inode.kind !== "directory") {
+    if (target.inode.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
     }
     checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags);
@@ -1238,7 +1240,7 @@ export class VfsEngine {
         virtualDepth = walkVirtualDirectory(comp, virtualDepth);
         continue;
       }
-      if (curRecord.kind !== "directory") {
+      if (curRecord.kind !== NodeKinds.DIRECTORY) {
         throw new VfsErrnoError(Errno.ENOTDIR, "Path component parent is not a directory");
       }
       checkInodeAccess(policy.caller, curRecord, ACCESS_EXEC, curMount.flags);
@@ -1299,7 +1301,8 @@ export class VfsEngine {
       }
 
       const shouldFollow =
-        found.inode.kind === "symlink" && (!isLast || policy.followFinal || requireFinalDir);
+        found.inode.kind === NodeKinds.SYMLINK &&
+        (!isLast || policy.followFinal || requireFinalDir);
       if (shouldFollow) {
         symlinksFollowed++;
         if (symlinksFollowed > SYMLOOP_MAX) {
@@ -1333,7 +1336,7 @@ export class VfsEngine {
       );
       if (
         (policy.createMissingDirsMode !== undefined || policy.checkDirectoryComponents) &&
-        crossed.inode.kind !== "directory"
+        crossed.inode.kind !== NodeKinds.DIRECTORY
       ) {
         throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
       }
@@ -1345,7 +1348,7 @@ export class VfsEngine {
     }
 
     if (virtualDepth > 0) return missing!;
-    if (requireFinalDir && curRecord.kind !== "directory") {
+    if (requireFinalDir && curRecord.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
     }
     return {
@@ -1486,7 +1489,8 @@ export class VfsEngine {
   }> {
     // Revalidate rooted capability liveness inside the commit turn BEFORE any open or truncate.
     if (assertLive) await assertLive();
-    const wantsWrite = options.access === "write" || options.access === "readwrite";
+    const wantsWrite =
+      options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE;
     const resolved = options.create
       ? await this.resolveOrCreateTarget(rawPath, options, policy, assertLive)
       : {
@@ -1526,12 +1530,12 @@ export class VfsEngine {
       driver: target.mount.driver,
       flags: target.mount.flags,
       inode: target.inode.ino,
-      directory: target.inode.kind === "directory",
+      directory: target.inode.kind === NodeKinds.DIRECTORY,
       options,
     });
     const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller);
     const needsTruncate = Boolean(
-      options.truncate && wantsWrite && target.inode.kind === "file" && !createdNow,
+      options.truncate && wantsWrite && target.inode.kind === NodeKinds.FILE && !createdNow,
     );
     return needsTruncate
       ? {
@@ -1587,7 +1591,7 @@ export class VfsEngine {
             driver: mount.driver,
             flags: mount.flags,
             inode: inode.ino,
-            directory: inode.kind === "directory",
+            directory: inode.kind === NodeKinds.DIRECTORY,
             options,
           }),
           caller,

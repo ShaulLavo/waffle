@@ -7,6 +7,7 @@ import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { ROOT_CALLER, type DirectoryEntry, type InodeId, type PathStat } from "../types.js";
 import type { Entry, EntryMetadata, HostResolvedPath } from "./protocol.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 
 export async function lookupPath(engine: VfsEngine, path: string): Promise<Entry | undefined> {
   const raw = encodeBytePath(path);
@@ -20,10 +21,10 @@ export async function lookupPath(engine: VfsEngine, path: string): Promise<Entry
     throw err;
   }
   const { inode } = resolved;
-  if (resolved.kind === "symlink") {
+  if (resolved.kind === NodeKinds.SYMLINK) {
     return {
       ...entryTimes(inode),
-      kind: "symlink",
+      kind: NodeKinds.SYMLINK,
       target: decodePathBytes(resolved.link),
     };
   }
@@ -67,15 +68,19 @@ export async function resolvePath(
   }
   const canonical = async (raw: string) =>
     decodePathBytes(await realpathAt(engine, encodeBytePath(raw)));
-  if (stat.kind === "directory") return { path: await canonical(path), kind: "dir" };
+  if (stat.kind === NodeKinds.DIRECTORY) return { path: await canonical(path), kind: "dir" };
   // A non-directory leaf is a real name: no trailing slash, `.` or `..` survived the walk.
   const slash = path.lastIndexOf("/");
   const parent = await canonical(path.slice(0, slash) || "/");
   const resolved = `${parent === "/" ? "" : parent}/${path.slice(slash + 1)}`;
-  if (stat.kind === "symlink") {
-    return { path: resolved, kind: "symlink", target: await readlinkPath(engine, resolved) };
+  if (stat.kind === NodeKinds.SYMLINK) {
+    return {
+      path: resolved,
+      kind: NodeKinds.SYMLINK,
+      target: await readlinkPath(engine, resolved),
+    };
   }
-  return { path: resolved, kind: stat.kind === "socket" ? "socket" : "file" };
+  return { path: resolved, kind: stat.kind === NodeKinds.SOCKET ? "socket" : "file" };
 }
 
 function entryTimes(stat: Pick<PathStat, "ino" | "mtimeNs" | "ctimeNs">) {
@@ -88,7 +93,7 @@ function entryTimes(stat: Pick<PathStat, "ino" | "mtimeNs" | "ctimeNs">) {
 
 function leafMetadata(stat: Pick<PathStat, "kind" | "ino" | "mtimeNs" | "ctimeNs">) {
   const times = entryTimes(stat);
-  if (stat.kind === "socket") return { ...times, kind: "socket" as const };
+  if (stat.kind === NodeKinds.SOCKET) return { ...times, kind: "socket" as const };
   return { ...times, kind: "file" as const };
 }
 
@@ -122,10 +127,10 @@ async function listedChildMetadata(
       false,
     );
     const { inode } = target;
-    if (inode.kind === "directory") return { ...entryTimes(inode), kind: "dir" };
-    if (inode.kind !== "symlink") return leafMetadata(inode);
+    if (inode.kind === NodeKinds.DIRECTORY) return { ...entryTimes(inode), kind: "dir" };
+    if (inode.kind !== NodeKinds.SYMLINK) return leafMetadata(inode);
     const link = await target.mount.driver.readlink(ROOT_CALLER, inode.ino);
-    return { ...entryTimes(inode), kind: "symlink", target: decodePathBytes(link.target) };
+    return { ...entryTimes(inode), kind: NodeKinds.SYMLINK, target: decodePathBytes(link.target) };
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
     throw err;

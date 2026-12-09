@@ -38,6 +38,7 @@ import {
   processPollWait,
   socketImporter,
   workerSignalProbe,
+  OutputStream,
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
@@ -88,7 +89,13 @@ import {
   waitStatus,
 } from "../proc/outcome.js";
 // Process bootstrap shared by preview1 commands and injected guest executors.
-import { checkedSignal, ProcessErrno, ProcessError, type ProcessExit } from "../proc/types.js";
+import {
+  checkedSignal,
+  ProcessErrno,
+  ProcessError,
+  type ProcessExit,
+  ObservationSourceKind,
+} from "../proc/types.js";
 import { defaultSignalTerminates, stopsByDefault } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
@@ -179,6 +186,7 @@ import {
   type WorkerLifetimeReply,
 } from "../core/worker-exit-lock.js";
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 export interface RuntimeWorkerRequest {
   readonly controlGrant: SharedControlGrant;
@@ -516,9 +524,10 @@ function initialProcessOutcome<R extends RuntimeWorkerRequest>(
     return acquire(() => directoryState(request.runtimeProcess!)).signals.outcome;
   if (request.outcome !== undefined) return reviveOutcome(request.outcome);
   if (executor.outcome !== undefined) return executor.outcome;
-  if (request.observation?.kind === "standalone") return reviveOutcome(request.observation.source);
+  if (request.observation?.kind === ObservationSourceKind.STANDALONE)
+    return reviveOutcome(request.observation.source);
   const observation = request.observation;
-  if (observation?.kind === "directory")
+  if (observation?.kind === NodeKinds.DIRECTORY)
     return acquire(() => directoryState(observation)).signals.outcome;
   return undefined;
 }
@@ -1182,7 +1191,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     // the live fd would recurse, or send an inherited terminal into a redirected file.
     const output = (type: "stdout" | "stderr", data: Uint8Array, immediate = false): number => {
       checkIoActive();
-      const target = type === "stderr" ? 2 : 1;
+      const target = type === OutputStream.STDERR ? 2 : 1;
       if (hostOutput)
         return immediate ? hostOutput.tryWrite(target, [data]) : hostOutput.write(target, [data]);
       postToHost({ type, data }, [data.buffer as ArrayBuffer]);
@@ -1191,7 +1200,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const write = (type: "stdout" | "stderr", data: Uint8Array, immediate = false): number => {
       if (immediate) checkIoActive();
       else checkActive();
-      const fd = type === "stderr" ? 2 : 1;
+      const fd = type === OutputStream.STDERR ? 2 : 1;
       if (!wasi) {
         const stream = stdio?.[fd];
         if (stream) return immediate ? (stream.tryWrite?.([data]) ?? -58) : stream.write([data]);
@@ -1200,17 +1209,17 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       const descriptor = wasi.descriptors.get(fd);
       if (!descriptor || (descriptor.rightsBase & (1n << 6n)) === 0n) return -8;
       const resource = descriptor.resource;
-      if (resource.kind === "directory") return -31;
+      if (resource.kind === NodeKinds.DIRECTORY) return -31;
       // Like preview1, an empty write neither appends nor moves the shared file cursor.
       if (!data.length) return 0;
-      if (resource.kind !== "file")
+      if (resource.kind !== NodeKinds.FILE)
         return immediate ? (resource.tryWrite?.([data]) ?? -58) : resource.write([data]);
       return writeWorkerFile(fs, resource, data, immediate);
     };
     writeDiagnostic = (data) => {
       diagnosticWrite = true;
       try {
-        return write("stderr", data, true);
+        return write(OutputStream.STDERR, data, true);
       } finally {
         diagnosticWrite = false;
       }

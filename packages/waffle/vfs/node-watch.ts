@@ -2,6 +2,7 @@ import type { VfsEngine } from "./engine.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import { ACCESS_EXEC, ACCESS_READ, checkInodeAccess } from "./permissions.js";
 import type { CallerContext, InodeId, MountId, WatchBatch } from "./types.js";
+import { NodeKinds } from "../core/node-kinds.js";
 
 /**
  * Watch one node by identity, like `inotify_add_watch` on an open descriptor: the caller needs
@@ -24,7 +25,7 @@ export async function openNodeWatch(
   }
   const rec = await mount.driver.getattr(caller, inode);
   if (rec.nlink === 0n) throw new VfsErrnoError(Errno.ENOENT, "Watched node has been unlinked");
-  const directory = rec.kind === "directory";
+  const directory = rec.kind === NodeKinds.DIRECTORY;
   checkInodeAccess(caller, rec, directory ? ACCESS_READ | ACCESS_EXEC : ACCESS_READ, mount.flags);
   host.retainMountRef(mount.id);
   mount.driver.retainOpen(inode);

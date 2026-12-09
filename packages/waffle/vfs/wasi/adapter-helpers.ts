@@ -35,6 +35,7 @@ import {
   FcntlFdCmd,
   LaneState,
   OpenFlagBit,
+  openAccessFlags,
   VfsOpcode,
   WORD_OWNER_EPOCH,
   WORD_STATE,
@@ -42,13 +43,14 @@ import {
   WORD_WATCH_KICK_ARMED,
 } from "../transport/lane-layout.js";
 import { KickFlag } from "../../proc/intrinsics/host.js";
-import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
+import type { DirectoryEntry as VfsDirectoryEntry, OpenOptions } from "../types.js";
 import {
   posixToWasiErrno,
   toWasiDirent,
   wasiErrnoFromError,
   type WasiDirent,
 } from "./errno-map.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 export { wasiErrnoFromError as mapErrno };
 
 /**
@@ -162,7 +164,7 @@ export function pushDirent(
   ino: bigint,
   name: Uint8Array,
 ): number {
-  records.push({ cookie, ino, kind: "directory", nameBytes: name });
+  records.push({ cookie, ino, kind: NodeKinds.DIRECTORY, nameBytes: name });
   return 24 + name.byteLength;
 }
 
@@ -229,12 +231,10 @@ export class ScopedCache<V> {
 }
 
 export function encodeIntentOpenFlags(
-  access: "read" | "write" | "readwrite",
+  access: OpenOptions["access"],
   intent?: Pick<RetainIntent, "append" | "sync" | "nonblock">,
 ): number {
-  let flags = 0;
-  if (access !== "write") flags |= OpenFlagBit.READ;
-  if (access !== "read") flags |= OpenFlagBit.WRITE;
+  let flags = openAccessFlags(access);
   if (intent?.append) flags |= OpenFlagBit.APPEND;
   if (intent?.sync) flags |= OpenFlagBit.SYNC;
   if (intent?.nonblock) flags |= OpenFlagBit.NONBLOCK;
@@ -243,7 +243,7 @@ export function encodeIntentOpenFlags(
 
 /** An `OPENAT` relative to a directory descriptor, as the adapter's lazy opens issue it. */
 export interface RelativeOpenOptions {
-  readonly access: "read" | "write" | "readwrite" | "search";
+  readonly access: OpenOptions["access"];
   readonly directory?: boolean;
   readonly noFollow?: boolean;
   readonly rooted?: boolean;
@@ -262,10 +262,7 @@ export interface OpenedFd {
 }
 
 export function encodeRelativeOpenFlags(options: RelativeOpenOptions): number {
-  let flags =
-    options.access === "search"
-      ? OpenFlagBit.SEARCH
-      : encodeIntentOpenFlags(options.access, options);
+  let flags = encodeIntentOpenFlags(options.access, options);
   if (options.directory) flags |= OpenFlagBit.DIRECTORY;
   if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
   if (options.rooted) flags |= OpenFlagBit.ROOTED;

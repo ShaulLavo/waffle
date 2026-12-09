@@ -8,7 +8,7 @@ import {
   rowInfo,
   type CatalogRow,
 } from "../diskfs/workspace-catalog.js";
-import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
+import { IdbTxMode, workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { heldWorkspaceLocks, workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
@@ -191,7 +191,9 @@ function updateRow(
   change: (info: WorkspaceInfo) => WorkspaceInfo,
 ): Promise<WorkspaceInfo> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(WORKSPACE_CATALOG_STORE, "readwrite", { durability: "strict" });
+    const tx = db.transaction(WORKSPACE_CATALOG_STORE, IdbTxMode.READWRITE, {
+      durability: "strict",
+    });
     const store = tx.objectStore(WORKSPACE_CATALOG_STORE);
     const read = store.get(id) as IDBRequest<CatalogRow | undefined>;
     let next: WorkspaceInfo | undefined;
@@ -239,9 +241,9 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     }
   };
   const get = (id: WorkspaceId): Promise<CatalogRow | undefined> =>
-    transact("readonly", (store) => store.get(id) as IDBRequest<CatalogRow | undefined>);
+    transact(IdbTxMode.READONLY, (store) => store.get(id) as IDBRequest<CatalogRow | undefined>);
   const put = async (row: CatalogRow): Promise<void> => {
-    await transact("readwrite", (store) => store.put(row, row.info.id));
+    await transact(IdbTxMode.READWRITE, (store) => store.put(row, row.info.id));
   };
   /**
    * Delete a draft's storage, then its row, under the workspace lock and from a row read there,
@@ -257,7 +259,7 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
       if (!rowRemovalFinished(row)) {
         await deleteDatabaseBounded(workspaceDatabaseName(id), deleteTimeoutMs);
       }
-      await transact("readwrite", (store) => store.delete(id));
+      await transact(IdbTxMode.READWRITE, (store) => store.delete(id));
     } finally {
       await release();
     }
@@ -307,7 +309,7 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     },
     async listRecords() {
       const rows = await transact(
-        "readonly",
+        IdbTxMode.READONLY,
         (store) => store.getAll() as IDBRequest<CatalogRow[]>,
       );
       return {

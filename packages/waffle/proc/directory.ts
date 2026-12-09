@@ -152,6 +152,7 @@ import {
   SIGNAL_SEALED,
   signalMask,
   type SpawnSignalInit,
+  SignalAction,
 } from "./signals.js";
 import {
   arrayAppend,
@@ -167,6 +168,7 @@ import {
   mapForEach,
   typedArrayLength,
 } from "./intrinsics.ts";
+import { NodeKinds } from "../core/node-kinds.js";
 
 function helpProcessCollection(directory: SharedArrayBuffer, slot: number, token: bigint): void {
   if ((token & 0xffffffffn) === RowPhase.RETIRING)
@@ -463,7 +465,7 @@ export function reserveDirectoryProcess(
       processKind,
     );
     return {
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       directory: reserved.directory,
       slot: reserved.slot,
       pid: reserved.pid,
@@ -686,7 +688,7 @@ function reserveDirectoryProcessIntent(
     else if (existing)
       signalPublishedIfClosing(handle.directory, reserved.slot, pid, existing.lifetime);
     return {
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       directory: handle.directory,
       slot: reserved.slot,
       pid,
@@ -773,7 +775,7 @@ export function publishReservedDirectoryRow(
     if (mode.kind === "exec")
       signalPublishedIfClosing(parent.directory, slot, pid, existing.lifetime);
     return {
-      kind: "directory",
+      kind: NodeKinds.DIRECTORY,
       directory: parent.directory,
       slot,
       pid,
@@ -989,7 +991,7 @@ function signalDirectoryMember(
   try {
     const state = directoryState({ directory, slot, pid });
     if (state.job !== job) return false;
-    const chosen = requestSignal(state.signals, 9).action !== "settled";
+    const chosen = requestSignal(state.signals, 9).action !== SignalAction.SETTLED;
     if (chosen && signaled) arrayAppend(signaled, pid);
     return chosen;
   } catch (error) {
