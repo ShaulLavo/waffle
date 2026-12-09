@@ -15,6 +15,10 @@ import { DeviceEndpoint, PipeDirection, SlotKind } from "../core/slot-kind.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { ProcessFdTable } from "../vfs/kernel/index.js";
 import { pipeEndpointId } from "../vfs/kernel/ofd.js";
+import type { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import { dispatchPhase2Op, type Phase2DispatchHost } from "../vfs/transport/kernel-ops-p2.js";
+import { VfsOpcode } from "../vfs/transport/lane-layout.js";
+import { closeSlots, type SlotClose } from "../vfs/transport/slot-description.js";
 import { MAX_OPEN_FDS_PER_PROCESS } from "../vfs/kernel/slot-table.js";
 
 // The kernel bounds an endpoint slot's grant by what its kind can serve, whatever the lane asks.
@@ -163,4 +167,71 @@ test("CLOSE_MANY's kernel step skips slots already closed or reused", () => {
   expect(fds.closeIfCurrent(first.fd, first.slotIncarnation)).toBe(true);
   expect(fds.closeIfCurrent(first.fd)).toBe(false);
   expect(fds.listEntries().map((entry) => entry.fd)).toEqual([reused.fd]);
+});
+
+function closePayload(slots: readonly SlotClose[]): Uint8Array {
+  const payload = new Uint8Array(slots.length * 8);
+  const view = new DataView(payload.buffer);
+  slots.forEach((slot, index) => {
+    view.setUint32(index * 8, slot.fd, true);
+    view.setUint32(index * 8 + 4, slot.incarnation, true);
+  });
+  return payload;
+}
+
+test("CLOSE_MANY closes every other slot when one close fails, then reports that failure", async () => {
+  const fds = new ProcessFdTable(1);
+  const slots = Array.from({ length: 3 }, () => install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL));
+  const failing = slots[1]!.fd;
+  const closeIfCurrent = fds.closeIfCurrent.bind(fds);
+  fds.closeIfCurrent = (fd, incarnation) => {
+    if (fd === failing) throw new VfsErrnoError(Errno.EIO, "injected close failure");
+    return closeIfCurrent(fd, incarnation);
+  };
+  let finished = false;
+  const host = {
+    processTable: { requireProcess: () => ({ fds }) },
+    finishOk: () => {
+      finished = true;
+    },
+  } as unknown as Phase2DispatchHost;
+  const request = {
+    opcode: VfsOpcode.CLOSE_MANY,
+    flags: 0,
+    arg0: BigInt(slots.length),
+    arg1: 0n,
+    arg2: 0n,
+    payload: closePayload(
+      slots.map((slot) => ({ fd: slot.fd, incarnation: slot.slotIncarnation })),
+    ),
+  } as Parameters<typeof dispatchPhase2Op>[2];
+  const failure = await dispatchPhase2Op(host, 1, request, new AbortController().signal).catch(
+    (error: unknown) => error,
+  );
+  expect(failure).toBeInstanceOf(VfsErrnoError);
+  expect((failure as VfsErrnoError).errno).toBe(Errno.EIO);
+  expect(finished).toBe(false);
+  expect(fds.listEntries().map((entry) => entry.fd)).toEqual([failing]);
+});
+
+test("closeSlots sends every request and throws the first refusal", () => {
+  const counts: number[] = [];
+  const errnos = [0, Errno.EBADF, Errno.EIO];
+  const client = {
+    invokeSync: (opcode: number, _flags: number, count: bigint) => {
+      expect(opcode).toBe(VfsOpcode.CLOSE_MANY);
+      counts.push(Number(count));
+      return { errno: errnos[counts.length - 1]!, res: 0n, payload: new Uint8Array(0) };
+    },
+  } as unknown as VfsGuestClient;
+  const slots = Array.from({ length: 5 }, (_, fd) => ({ fd, incarnation: 0 }));
+  let errno: number | undefined;
+  try {
+    closeSlots(client, slots, 16);
+  } catch (error) {
+    expect(error).toBeInstanceOf(VfsErrnoError);
+    errno = (error as VfsErrnoError).errno;
+  }
+  expect(counts).toEqual([2, 2, 1]);
+  expect(errno).toBe(Errno.EBADF);
 });

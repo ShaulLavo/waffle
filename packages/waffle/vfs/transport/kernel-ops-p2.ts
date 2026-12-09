@@ -183,10 +183,18 @@ function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpReq
   const proc = host.processTable.requireProcess(pid);
   const slots = decodeSlotCloses(req.payload, Number(BigInt.asUintN(32, req.arg0)));
   let closed = 0;
+  let failure: unknown;
+  // Each slot closes on its own, as single closes do: one failure never strands the rest.
   for (let index = 0; index < slots.length; index++) {
     const slot = slots[index]!;
-    if (proc.fds.closeIfCurrent(slot.fd, expectedSlotIncarnation(slot.incarnation))) closed++;
+    try {
+      if (proc.fds.closeIfCurrent(slot.fd, expectedSlotIncarnation(slot.incarnation))) closed++;
+    } catch (error) {
+      failure ??= error;
+    }
   }
+  // The reply carries the first failure's errno.
+  if (failure !== undefined) throw failure;
   host.finishOk(BigInt(closed), 0);
 }
 

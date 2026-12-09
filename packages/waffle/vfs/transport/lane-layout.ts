@@ -263,7 +263,8 @@ export const VfsOpcode = {
   /**
    * Close `arg0` slots, best effort: the payload holds that many `(fd, expected slot
    * incarnation)` little-endian u32 pairs (`0` for any incarnation). A slot already closed or
-   * replaced is skipped. `res` is the number of slots closed.
+   * replaced is skipped. Each slot closes on its own; `res` is the number of slots closed, or the
+   * first slot's failure is the reply errno once the rest are closed.
    */
   CLOSE_MANY: 77,
 } as const;

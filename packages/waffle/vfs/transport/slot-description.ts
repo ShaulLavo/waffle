@@ -309,11 +309,12 @@ export interface SlotClose {
 const CLOSE_ENTRY_BYTES = 8;
 
 /**
- * Close `slots` best effort in as few `CLOSE_MANY` requests as the lane payload allows; a slot
- * already closed or replaced is skipped.
+ * Close `slots` in as few `CLOSE_MANY` requests as the lane payload allows; a slot already
+ * closed or replaced is skipped. Every request is sent, then the first refusal is thrown.
  */
 export function closeSlots(client: VfsGuestClient, slots: readonly SlotClose[], capacity: number) {
   const perRequest = Math.floor(capacity / CLOSE_ENTRY_BYTES);
+  let errno = 0;
   for (let start = 0; start < slots.length; start += perRequest) {
     const count = Math.min(perRequest, slots.length - start);
     const payload = new Uint8Array(count * CLOSE_ENTRY_BYTES);
@@ -323,8 +324,10 @@ export function closeSlots(client: VfsGuestClient, slots: readonly SlotClose[], 
       view.setUint32(index * CLOSE_ENTRY_BYTES, slot.fd, true);
       view.setUint32(index * CLOSE_ENTRY_BYTES + 4, slot.incarnation, true);
     }
-    client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload);
+    const reply = client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload);
+    if (errno === 0) errno = reply.errno;
   }
+  if (errno !== 0) throw new VfsErrnoError(errno as ErrnoCode, "Slot close failed");
 }
 
 /** Decode a `CLOSE_MANY` payload of `count` entries. */
