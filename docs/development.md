@@ -227,7 +227,8 @@ The libc suite builds guest binaries with a pinned wasi-sdk and runs them under 
 | `packages/waffle/proc/`      | Process ABI, supervisor, jobs, signals, pipes, worker transports.                          |
 | `packages/waffle/browser/`   | `SharedFilesystem`, process broker, worker bootstrap. `browser/net/` has the network code. |
 | `packages/waffle/interrupt/` | The WebAssembly rewriter that inserts interruption checkpoints.                            |
-| `packages/waffle/runtime.ts` | `createRuntime()` and the capability projections that guests receive.                      |
+| `packages/waffle/runtime.ts` | `createRuntime()`: page ownership, startup, process activation and disposal. |
+| `packages/waffle/runtime/` | The facade's parts: borrowed capability views, program definitions, the lazy network owner. |
 | `packages/waffle/tests/`     | Unit tests, browser runners and fixtures.                                                  |
 | `packages/waffle/testing/`   | The published `./testing/*` helpers and the files they need. `tests/` is never published.  |
 | `packages/waffle/tooling/`   | Size gate, quality probes, benchmark and storage tooling.                                  |

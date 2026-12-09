@@ -750,6 +750,7 @@ for (const name of ["browser", "libc"]) {
       "packages/waffle/browser/net/host.ts",
       "packages/waffle/index.ts",
       "packages/waffle/runtime.ts",
+      "packages/waffle/runtime/capabilities.ts",
       "package.json",
       "bun.lock",
       ".github/workflows/ci.yml",
