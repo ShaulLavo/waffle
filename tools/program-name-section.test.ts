@@ -13,6 +13,7 @@ import {
 import { dirname, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
+import { programToolSources } from "../packages/waffle/tooling/program-tools-package.ts";
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts";
 import { stageProgram, stripWasmNames } from "./program-build-tools.ts";
 
@@ -28,15 +29,7 @@ function sourceFixture(context: TestContext) {
   const root = mkdtempSync(resolve(parent, "program-staging-"));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const sources = [
-    "tools/tar-gz.ts",
-    "tools/ci-release-download.ts",
-    "tools/wasi-libc-install.ts",
-    "tools/program-build-tools.ts",
-    "tools/program-fork-verifier.ts",
-    "tools/program-fork-wasm.ts",
-    "tools/program-optimize.ts",
-    "tools/program-derivation.ts",
-    "tools/program-symbols.ts",
+    ...programToolSources.map((file) => `tools/${file}`),
     "tools/program-locales/prepare.ts",
     "tools/program-locales/selection.ts",
     "tools/program-locales/patch.ts",
