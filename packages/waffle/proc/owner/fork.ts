@@ -18,6 +18,9 @@ import {
 import { initializeForkExecSignals, type ForkExecSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
+  JobLifetime,
+  ProcessExitKind,
+  type ProcessCompletionKind,
   checkedCgroup,
   checkedProcessCwd,
   checkedProcessKind,
@@ -60,6 +63,7 @@ import type { TtyEndpointDescriptor } from "../tty/controller.js";
 import { TtyRoleWord } from "../tty/endpoint.js";
 import { TtyRole } from "../tty/table.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, requestLogicalStop } from "./stop.js";
+import { ResourceKind } from "./resource-kind.js";
 
 /** Encode a 16-byte TTY endpoint descriptor reply payload. */
 export function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Array {
@@ -380,15 +384,15 @@ export async function serveForkCancel(
 }
 
 function checkedForkExitOutcome(
-  kind: "exited" | "signaled",
+  kind: ProcessCompletionKind,
   code: number,
-): Extract<ProcessExit, { kind: "exited" | "signaled" }> {
-  if (kind === "exited") {
+): Extract<ProcessExit, { kind: ProcessCompletionKind }> {
+  if (kind === ProcessExitKind.EXITED) {
     const normalized = code & 0xff;
-    return { kind: "exited", code: normalized, status: normalized };
+    return { kind: ProcessExitKind.EXITED, code: normalized, status: normalized };
   }
   const signal = checkedSignal(code);
-  return { kind: "signaled", code: signal, status: 128 + signal };
+  return { kind: ProcessExitKind.SIGNALED, code: signal, status: 128 + signal };
 }
 
 /**
@@ -399,12 +403,12 @@ function checkedForkExitOutcome(
 export async function serveForkExit(
   image: OwnerImage,
   reservationPid: number,
-  outcomeKind: "exited" | "signaled",
+  outcomeKind: ProcessCompletionKind,
   outcomeCode: number,
   host: OwnerForkHost,
   source: OwnerRequestSource,
 ): Promise<number> {
-  let outcome: Extract<ProcessExit, { kind: "exited" | "signaled" }>;
+  let outcome: Extract<ProcessExit, { kind: ProcessCompletionKind }>;
   try {
     outcome = checkedForkExitOutcome(outcomeKind, outcomeCode);
   } catch (error) {
@@ -466,7 +470,9 @@ function prepareForkExec(image: OwnerImage, reservationPid: number, raw: unknown
   }
   const hasHostTerminal =
     request.hostTerminalMaster !== undefined ||
-    request.resources.some((resource) => resource.kind === "tty" && resource.hostTerminalSlave);
+    request.resources.some(
+      (resource) => resource.kind === ResourceKind.TTY && resource.hostTerminalSlave,
+    );
   if (hasHostTerminal) {
     throw fail(
       image.hostCommand ? ProcessErrno.INVAL : ProcessErrno.PERM,
@@ -481,7 +487,7 @@ function prepareForkExec(image: OwnerImage, reservationPid: number, raw: unknown
     image,
     reservationPid,
     parent.job,
-    "independent",
+    JobLifetime.INDEPENDENT,
     "process",
     cwd,
     cgroup,

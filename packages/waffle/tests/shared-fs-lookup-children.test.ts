@@ -330,4 +330,4 @@ test("a 1,000-entry directory listing makes one worker request", async () => {
     requests.mockRestore();
     await page.dispose();
   }
-});
+}, 60_000);

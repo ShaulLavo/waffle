@@ -91,6 +91,7 @@ import {
 } from "../proc/outcome.js";
 // Process bootstrap shared by preview1 commands and injected guest executors.
 import {
+  ProcessExitKind,
   checkedSignal,
   ProcessErrno,
   ProcessError,
@@ -144,7 +145,7 @@ function pollWasmFatal(
     return 0;
   }
   const settled = observedOutcome();
-  if (settled?.kind === "signaled") return settled.code;
+  if (settled?.kind === ProcessExitKind.SIGNALED) return settled.code;
   if (settled) throw new WasiExit(waitStatus(settled));
   if (isRetired()) throw new WasiExit(1);
   return 0;
@@ -286,8 +287,8 @@ function workerFinishResult(result: WorkerResult, started: boolean, generation =
   const startupFailure = "error" in result && !started;
   const exit: Pick<ProcessExit, "kind" | "code"> =
     ownSignal === undefined
-      ? { kind: "exited", code: ownCode }
-      : { kind: "signaled", code: ownSignal };
+      ? { kind: ProcessExitKind.EXITED, code: ownCode }
+      : { kind: ProcessExitKind.SIGNALED, code: ownSignal };
   const ownResult = startupFailure && !replacementFailure ? startFailure(result.error) : exit;
   const startupDiagnostic = startupFailure ? describeStartError(result.error) : undefined;
   return { ownCode, ownSignal, startupFailure, ownResult, startupDiagnostic, replacementFailure };
@@ -307,18 +308,18 @@ function workerCompletionMessage(
   },
 ): RuntimeWorkerMessage {
   const code = waitStatus(completed);
-  const signal = completed.kind === "signaled" ? completed.code : undefined;
+  const signal = completed.kind === ProcessExitKind.SIGNALED ? completed.code : undefined;
   const diagnostics = state.cleanupErrors.length ? { cleanupErrors: state.cleanupErrors } : {};
   if (
     "error" in result &&
     (state.replacementFailure ||
-      (!state.legacy && !state.settled && completed.kind !== "signaled") ||
-      (state.runtime && state.startupFailure && completed.kind === "start-failed"))
+      (!state.legacy && !state.settled && completed.kind !== ProcessExitKind.SIGNALED) ||
+      (state.runtime && state.startupFailure && completed.kind === ProcessExitKind.START_FAILED))
   ) {
     return {
       type: "error",
       code,
-      errno: completed.kind === "start-failed" ? completed.error : undefined,
+      errno: completed.kind === ProcessExitKind.START_FAILED ? completed.error : undefined,
       message: describeStartError(result.error, false),
       diagnostic: state.startupDiagnostic ?? describeStartError(result.error),
       sleep: state.sleep,
@@ -654,7 +655,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   const checkFatal = () => {
     const retired = revoked() || cancellation.signal.aborted;
     const winner = observedOutcome();
-    if (winner?.kind === "signaled") defaultSignal(winner.code);
+    if (winner?.kind === ProcessExitKind.SIGNALED) defaultSignal(winner.code);
     if (winner) throw new WasiExit(waitStatus(winner));
     if (retired) throw new WasiExit(1);
   };
@@ -714,8 +715,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         throw new ProcessError(ProcessErrno.NOTSUP, "stop signals require a process owner");
       return;
     }
-    const winner = settled ?? claim({ kind: "signaled", code: killed ? 9 : signal });
-    if (winner.kind !== "signaled") throw new WasiExit(waitStatus(winner));
+    const winner = settled ?? claim({ kind: ProcessExitKind.SIGNALED, code: killed ? 9 : signal });
+    if (winner.kind !== ProcessExitKind.SIGNALED) throw new WasiExit(waitStatus(winner));
     localOutcome = winner;
     if (runtimeProcess && !runtimeProcess.completeSelectedOutcome(winner)) {
       outcome = null;
@@ -725,7 +726,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     revokeFilesystem(fs.connection);
     // Logical death is not an acknowledgement that filesystem references were released.
-    if (!outcome && winner.kind === "signaled")
+    if (!outcome && winner.kind === ProcessExitKind.SIGNALED)
       postToHost({ type: "default-signal", signal: winner.code });
     if (executor.signalError) return executor.signalError(winner.code);
     throw new RuntimeWorkerSignal(winner.code);
@@ -859,7 +860,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     attempt(() => disposeKernelSockets(kernelSockets, releaseSocketLanePort));
     // Only a terminal authenticated before finish may authorize signaled graphics cleanup.
     attempt(() =>
-      graphics ? graphics.dispose(settled?.kind === "signaled") : releaseGraphicsPort(),
+      graphics
+        ? graphics.dispose(settled?.kind === ProcessExitKind.SIGNALED)
+        : releaseGraphicsPort(),
     );
     attempt(releaseNetworkPort);
     attempt(() => closeOptionalPort(req.processOwner?.kick));
@@ -905,7 +908,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       postToHost({
         type: "cleanup-error",
         code: winner ? waitStatus(winner) : 126,
-        signal: winner?.kind === "signaled" ? winner.code : undefined,
+        signal: winner?.kind === ProcessExitKind.SIGNALED ? winner.code : undefined,
         message: cleanupErrors.join("\n"),
         cleanupErrors,
         sleep: sleepMode,
@@ -967,7 +970,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         collect(error);
       }
     }
-    if (winner?.kind !== "start-failed") attempt(() => releaseStartupStderr?.());
+    if (winner?.kind !== ProcessExitKind.START_FAILED) attempt(() => releaseStartupStderr?.());
     attempt(() => executor.beforeFinish?.());
     attempt(() => forkController?.dispose());
     attempt(() => memorySampler?.sample());
@@ -977,7 +980,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       !replacementFailure &&
       executor.complete &&
       "error" in result &&
-      (startupFailure ? !req.runtimeProcess && winner?.kind === "start-failed" : !settled)
+      (startupFailure
+        ? !req.runtimeProcess && winner?.kind === ProcessExitKind.START_FAILED
+        : !settled)
     ) {
       attempt(() => executor.diagnostic?.(`${describeWorkerError(result.error)}\n`));
     }
@@ -1012,7 +1017,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       localOutcome = result;
       finish({
         code: waitStatus(result),
-        signal: result.kind === "signaled" ? result.code : undefined,
+        signal: result.kind === ProcessExitKind.SIGNALED ? result.code : undefined,
       });
     } else finish(terminalResult(error) ?? { error });
   };

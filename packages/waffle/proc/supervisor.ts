@@ -60,6 +60,7 @@ import {
   type SupervisorOptions,
 } from "./supervisor/helpers.js";
 import {
+  JobLifetimeState,
   ProcessTable,
   type ProcessJob,
   type ProcessRecord,
@@ -80,6 +81,7 @@ import {
   readStartDiagnostic,
 } from "./outcome.js";
 import {
+  ProcessExitKind,
   ProcessErrno,
   ProcessError,
   Signal,
@@ -93,7 +95,7 @@ import {
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type AdmittedSpawnReservation,
-  type JobLifetime,
+  JobLifetime,
   type ProcessKind,
   type ChildExitEvent,
   type ProcessLifecycle,
@@ -332,7 +334,10 @@ export class ProcessSupervisor {
   createRoot(options: RootProcessOptions = {}): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
     this.options.assertProgramsCoherent?.();
-    if (options.job !== undefined && this.table.job(options.job)?.jobLifetime === "caller-fatal")
+    if (
+      options.job !== undefined &&
+      this.table.job(options.job)?.jobLifetime === JobLifetime.CALLER_FATAL
+    )
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs");
     const initialCwd = options.cwd;
     const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd);
@@ -359,7 +364,7 @@ export class ProcessSupervisor {
                   foreground: options.foreground ?? true,
                 }
               : undefined,
-            "independent",
+            JobLifetime.INDEPENDENT,
             pid,
           );
     this.table.insert(
@@ -669,7 +674,7 @@ export class ProcessSupervisor {
   }
   private checkJobAdmission(job: number, admitted: boolean): void {
     if (admitted) return;
-    if (this.table.job(job)?.lifetimeState === "closing")
+    if (this.table.job(job)?.lifetimeState === JobLifetimeState.CLOSING)
       throw new ProcessError(ProcessErrno.CHILD, "owned job is closing");
   }
   spawn(parentPid: number, spec: SpawnRequest, reservation?: SpawnReservation): number {
@@ -696,7 +701,7 @@ export class ProcessSupervisor {
         terminateSignal(record, fatal);
         this.retirement.finish(
           pid,
-          readOutcome(record.outcome) ?? { kind: "signaled", code: fatal },
+          readOutcome(record.outcome) ?? { kind: ProcessExitKind.SIGNALED, code: fatal },
         );
         return Promise.resolve();
       }
@@ -835,13 +840,18 @@ export class ProcessSupervisor {
   private failImage(record: ProcessRecord, image: ProcessImage, error: unknown): void {
     if (!this.imageActive(record, image) || record.revoked) return;
     const selected = readOutcome(record.outcome);
-    if (selected?.kind === "signaled") {
+    if (selected?.kind === ProcessExitKind.SIGNALED) {
       this.retirement.finish(record.pid, selected);
       return;
     }
     if (image.generation > 1 || image.phase === "retiring")
       this.options.replacementFailed?.(record.pid, error);
-    this.retirement.finish(record.pid, { kind: "exited", code: 126 }, undefined, true);
+    this.retirement.finish(
+      record.pid,
+      { kind: ProcessExitKind.EXITED, code: 126 },
+      undefined,
+      true,
+    );
   }
   /**
    * Reserve the replacement of `pid`'s current image for one exec, before its staging first
@@ -1054,7 +1064,7 @@ export class ProcessSupervisor {
     } catch (error) {
       await replacement.cancel(error);
       this.options.replacementFailed?.(pid, error);
-      this.retirement.finish(pid, { kind: "exited", code: 126 }, undefined, true);
+      this.retirement.finish(pid, { kind: ProcessExitKind.EXITED, code: 126 }, undefined, true);
     }
   }
   private stopReplacementImage(
@@ -1182,7 +1192,7 @@ export class ProcessSupervisor {
   exit(pid: number, code: number): void {
     if (!Number.isInteger(code))
       throw new ProcessError(ProcessErrno.INVAL, "exit code must be an integer");
-    this.retirement.finish(pid, { kind: "exited", code });
+    this.retirement.finish(pid, { kind: ProcessExitKind.EXITED, code });
   }
   /** Default signals terminate immediately; registered handlers receive shared pending delivery. */
   kill(pid: number, signal: number): void {
@@ -1207,7 +1217,7 @@ export class ProcessSupervisor {
       return this.options.deliverSignal(pid, sig);
     this.recordSignal(record, sig);
     if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
-      this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
+      this.retirement.finish(pid, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL });
   }
   /** Observe a request already published by the owner or guest. Never redeliver a
    * catchable interrupt the guest may have consumed before this host notification arrived.
@@ -1220,7 +1230,7 @@ export class ProcessSupervisor {
       if (requested === Signal.SIGKILL) this.recordKill(record);
       else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
       if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
-        this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL });
+        this.retirement.finish(pid, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL });
     }
     if (record.revocationFailure && onRevocationFailure)
       onRevocationFailure(record.revocationFailure.error);
@@ -1277,7 +1287,10 @@ export class ProcessSupervisor {
         this.table.get(record.pid) === record &&
         (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
       ) {
-        this.retirement.finish(record.pid, { kind: "signaled", code: Signal.SIGKILL });
+        this.retirement.finish(record.pid, {
+          kind: ProcessExitKind.SIGNALED,
+          code: Signal.SIGKILL,
+        });
       }
     } catch (error) {
       if (!isMissingRecordError(error)) throw error;
@@ -1421,7 +1434,8 @@ export class ProcessSupervisor {
     disposeSupervisorTable(
       this.table,
       (record) => this.recordKill(record),
-      (pid) => this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL }),
+      (pid) =>
+        this.retirement.finish(pid, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL }),
       (error) => this.report(error),
     );
     this.retirement.clearLogicalListeners();

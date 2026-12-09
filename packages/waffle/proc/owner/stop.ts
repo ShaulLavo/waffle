@@ -42,7 +42,7 @@ import {
   SignalDispositionOutcome,
   type PublishedSignalAction,
 } from "../signals.js";
-import { ProcessErrno, ProcessError, Signal } from "../types.js";
+import { ProcessExitKind, ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { TtyParkContext } from "../tty/controller.js";
 import type { OwnerLaneView } from "./lane.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
@@ -895,8 +895,11 @@ function claimSiblingFatal(
   fatalPids: number[],
 ): void {
   try {
-    const siblingWinner = claimOutcome(sibling.signals.outcome, { kind: "signaled", code });
-    if (siblingWinner.kind !== "signaled") return;
+    const siblingWinner = claimOutcome(sibling.signals.outcome, {
+      kind: ProcessExitKind.SIGNALED,
+      code,
+    });
+    if (siblingWinner.kind !== ProcessExitKind.SIGNALED) return;
     root.pipes.revoke(sibling.pid);
     fatalPids.push(sibling.pid);
   } catch (error) {
@@ -910,8 +913,11 @@ export function claimFatalForLogical(
   allRows: readonly DirectoryProcess[],
   signal: number,
 ): number[] {
-  const winner = claimOutcome(selfRow.signals.outcome, { kind: "signaled", code: signal });
-  if (winner.kind !== "signaled") return [];
+  const winner = claimOutcome(selfRow.signals.outcome, {
+    kind: ProcessExitKind.SIGNALED,
+    code: signal,
+  });
+  if (winner.kind !== ProcessExitKind.SIGNALED) return [];
   const fatalPids = [selfRow.pid];
   root.pipes.revoke(selfRow.pid);
   for (let i = 0; i < allRows.length; i++) {

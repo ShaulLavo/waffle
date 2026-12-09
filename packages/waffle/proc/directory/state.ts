@@ -38,6 +38,8 @@ import {
 import { OutcomeCell, readOutcome } from "../outcome.js";
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts";
 import {
+  JobLifetime,
+  ProcessExitKind,
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type ProcessKind,
@@ -242,8 +244,8 @@ export function directoryJob(directory: SharedArrayBuffer, slot: number, expecte
     foreground: data.load(JobRow.FOREGROUND) !== 0,
     jobLifetime:
       data.load(JobRow.LIFETIME) === JobLifetimeWord.INDEPENDENT
-        ? ("independent" as const)
-        : ("caller-fatal" as const),
+        ? JobLifetime.INDEPENDENT
+        : JobLifetime.CALLER_FATAL,
     lifetime: liveCells(raw, id, JobRow.LIFETIME),
     retirement: liveCells(raw, id, JobRow.RETIREMENT),
     controlParent: liveCells(raw, id, JobRow.CONTROL_PARENT),
@@ -474,7 +476,7 @@ export function directoryGroupMembers(
  */
 export function directoryMembershipEligible(row: ReturnType<typeof directoryState>): boolean {
   try {
-    return readOutcome(row.signals.outcome)?.kind !== "start-failed";
+    return readOutcome(row.signals.outcome)?.kind !== ProcessExitKind.START_FAILED;
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
     return false;

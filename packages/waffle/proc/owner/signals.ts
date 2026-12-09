@@ -29,7 +29,7 @@ import {
   type SignalTransport,
   SignalAction,
 } from "../signals.js";
-import { ProcessErrno, ProcessError, Signal } from "../types.js";
+import { ProcessExitKind, ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
 import { clearParentStartReceipts, publishSigchld } from "./sigchld.js";
 import {
@@ -249,7 +249,7 @@ function terminateLogicalSiblings(
 
 function isFatalTarget(target: DirectoryProcess, collective: boolean): boolean {
   try {
-    return readOutcome(target.signals.outcome)?.kind === "signaled";
+    return readOutcome(target.signals.outcome)?.kind === ProcessExitKind.SIGNALED;
   } catch (error) {
     if (!collective || !isCollectedProcess(error)) throw error;
     return false;
@@ -351,7 +351,10 @@ function deliverLogicalTarget(
     const result = deliverOne(root, candidate, signal, true, false, senderLogicalPid);
     if (!result || result.action === SignalAction.SETTLED) continue;
     pids.push(candidate.pid);
-    if (result.action === SignalAction.DEFAULT && result.outcome?.kind === "signaled") {
+    if (
+      result.action === SignalAction.DEFAULT &&
+      result.outcome?.kind === ProcessExitKind.SIGNALED
+    ) {
       fatalSet.add(candidate.pid);
       root.timers?.cancelProcessTimers(target.primary.processIdentity.pid);
       terminateLogicalSiblings(
@@ -667,12 +670,12 @@ function failRejectedImage(image: OwnerImage): void {
     try {
       claimOutcome(
         outcome,
-        { kind: "start-failed", code: failures.EIO.code },
+        { kind: ProcessExitKind.START_FAILED, code: failures.EIO.code },
         undefined,
         "TTY transfer adoption failed",
       );
     } catch {
-      claimOutcome(outcome, { kind: "signaled", code: Signal.SIGKILL });
+      claimOutcome(outcome, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL });
     }
     wakeDirectory(image.handle.directory);
   } catch {

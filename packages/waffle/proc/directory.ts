@@ -139,12 +139,13 @@ export {
   returnDirectoryProcess,
 };
 import {
+  ProcessExitKind,
   checkedProcessKind,
   type ProcessKind,
   ProcessErrno,
   ProcessError,
   type ProcessExit,
-  type JobLifetime,
+  JobLifetime,
 } from "./types.js";
 import {
   initializeSpawnSignals,
@@ -318,7 +319,9 @@ function initializeDirectoryJob(
     JobRow.LIFETIME,
     packedControl(
       job,
-      jobLifetime === "caller-fatal" ? JobLifetimeWord.CALLER_FATAL : JobLifetimeWord.INDEPENDENT,
+      jobLifetime === JobLifetime.CALLER_FATAL
+        ? JobLifetimeWord.CALLER_FATAL
+        : JobLifetimeWord.INDEPENDENT,
     ),
   );
 }
@@ -444,7 +447,7 @@ export function reserveDirectoryProcess(
   ownerPid: number,
   jobSlot?: number,
   foreground = true,
-  jobLifetime: JobLifetime = "independent",
+  jobLifetime: JobLifetime = JobLifetime.INDEPENDENT,
   processKind: ProcessKind = "process",
 ): DirectoryHandle & { readonly kind: "directory"; readonly lifetime: SharedArrayBuffer } {
   // Root bootstrap starts with a fresh directory. Descendants must own a live caller row
@@ -603,7 +606,7 @@ function reserveDirectoryProcessIntent(
   ownerPid: number,
   jobSlot?: number,
   foreground = true,
-  jobLifetime: JobLifetime = "independent",
+  jobLifetime: JobLifetime = JobLifetime.INDEPENDENT,
   processKind: ProcessKind = "process",
   membership?: DirectoryMembership,
   options?: DirectorySpawnOptions,
@@ -678,7 +681,7 @@ function reserveDirectoryProcessIntent(
     // No fallible allocation remains once other workers can join the published job.
     if (created) atomicsStore(created.raw, 0, phaseToken(job, RowPhase.LIVE));
     atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE));
-    if (created && jobLifetime === "caller-fatal")
+    if (created && jobLifetime === JobLifetime.CALLER_FATAL)
       signalPublishedIfClosing(
         handle.directory,
         reserved.slot,
@@ -702,8 +705,8 @@ function reserveDirectoryProcessIntent(
 
 function encodePresetOutcome(outcome: Pick<ProcessExit, "kind" | "code">): bigint {
   let tag = 3n;
-  if (outcome.kind === "exited") tag = 1n;
-  else if (outcome.kind === "signaled") tag = 2n;
+  if (outcome.kind === ProcessExitKind.EXITED) tag = 1n;
+  else if (outcome.kind === ProcessExitKind.SIGNALED) tag = 2n;
   // Fork children already ran inside the parent Worker, so STARTED (4n) is set.
   return (BigInt(outcome.code) << 3n) | 4n | tag;
 }
@@ -829,7 +832,11 @@ export function confirmDirectoryProcessWithPolicy(
   if (state.pid === state.jobLeaderPid) claimOutcome(state.jobOutcome, outcome);
   const raw = row(handle.directory, handle.slot);
   sealDirectorySignals(raw, handle.pid);
-  if (options?.autoReap && outcome.kind !== "start-failed" && controlLoad(state.confirmed) === 0) {
+  if (
+    options?.autoReap &&
+    outcome.kind !== ProcessExitKind.START_FAILED &&
+    controlLoad(state.confirmed) === 0
+  ) {
     const jobNewlyConfirmed = controlCasCommitted(state.jobConfirmed, 0, 0, 1);
     if (jobNewlyConfirmed) releaseJobPending(state);
     const live = phaseToken(handle.pid, RowPhase.LIVE);
@@ -952,7 +959,9 @@ function settleJobLifetime(
     }
     if (!owner.outcome) return false;
     const next =
-      owner.outcome.kind === "signaled" ? JobLifetimeWord.CLOSING : JobLifetimeWord.SETTLED;
+      owner.outcome.kind === ProcessExitKind.SIGNALED
+        ? JobLifetimeWord.CLOSING
+        : JobLifetimeWord.SETTLED;
     if (
       controlCas(lifetimeCells, 0, JobLifetimeWord.CALLER_FATAL, next) !==
       JobLifetimeWord.CALLER_FATAL

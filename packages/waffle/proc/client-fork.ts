@@ -31,11 +31,13 @@ import { hasLiveDirectoryLeader } from "./owner/directory-siblings.js";
 import type { ProcessObservationTransfer } from "./observation.js";
 import type { ForkExecSignalInit, SignalTransport } from "./signals.js";
 import {
+  ProcessExitKind,
+  type ProcessCompletionKind,
   ProcessErrno,
   ProcessError,
   checkedProcessCwd,
   checkedSignal,
-  type JobLifetime,
+  JobLifetime,
   type ProcessExit,
   type ProcessKind,
   type SpawnRequest,
@@ -207,7 +209,7 @@ export function runForkCancel(ctx: ForkLaneContext, reservationPid: number): voi
 export function runForkExit(
   ctx: ForkLaneContext,
   reservationPid: number,
-  outcomeKind: "exited" | "signaled",
+  outcomeKind: ProcessCompletionKind,
   outcomeCode: number,
 ): number {
   ctx.lane.checkIdle(true);
@@ -381,7 +383,7 @@ export function createInitialWorkerProcessTransport(
     pid,
     undefined,
     options.foreground ?? true,
-    "independent",
+    JobLifetime.INDEPENDENT,
     cwd,
   );
 }
@@ -397,7 +399,7 @@ function reserveWorkerTransportRecord(
   jobOwner: number,
   jobSlot?: number,
   foreground = true,
-  jobLifetime: JobLifetime = "independent",
+  jobLifetime: JobLifetime = JobLifetime.INDEPENDENT,
   cwd = "/",
   processKind: ProcessKind = "process",
   cgroup?: string,
@@ -485,8 +487,8 @@ export function buildCompletionContext(
 
 export function checkedExitRequest(request: WorkerExitRequest): Pick<ProcessExit, "kind" | "code"> {
   const { kind, code } = request;
-  if (kind === "signaled") return { kind, code: checkedSignal(code) };
-  if (kind !== "exited" || !Number.isSafeInteger(code))
+  if (kind === ProcessExitKind.SIGNALED) return { kind, code: checkedSignal(code) };
+  if (kind !== ProcessExitKind.EXITED || !Number.isSafeInteger(code))
     throw new ProcessError(ProcessErrno.INVAL, "invalid exit request");
   return { kind, code };
 }

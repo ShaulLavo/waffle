@@ -18,6 +18,8 @@ import { dataViewSetInt32, objectFreeze } from "../intrinsics.ts";
 import { claimWaitEvent, peekWaitEvent } from "../outcome.js";
 import type { ProcessRecord } from "../table.js";
 import {
+  ProcessExitKind,
+  ProcessWaitStateKind,
   checkedWaitIdOptions,
   checkedWaitIdSelector,
   ProcessErrno,
@@ -43,7 +45,7 @@ const EMPTY_WAITID_RESULT: WaitIdResult = objectFreeze({
 });
 
 function waitIdResultFromExit(logicalPid: number, exit: ProcessExit): WaitIdResult {
-  if (exit.kind === "exited") {
+  if (exit.kind === ProcessExitKind.EXITED) {
     return objectFreeze({
       pid: logicalPid,
       code: SigchldCode.CLD_EXITED,
@@ -52,7 +54,7 @@ function waitIdResultFromExit(logicalPid: number, exit: ProcessExit): WaitIdResu
       signo: Signal.SIGCHLD,
     });
   }
-  if (exit.kind === "signaled") {
+  if (exit.kind === ProcessExitKind.SIGNALED) {
     return objectFreeze({
       pid: logicalPid,
       code: SigchldCode.CLD_KILLED,
@@ -64,7 +66,8 @@ function waitIdResultFromExit(logicalPid: number, exit: ProcessExit): WaitIdResu
   return objectFreeze({
     pid: logicalPid,
     code: SigchldCode.CLD_EXITED,
-    status: exit.kind === "start-failed" && exit.error === ErrnoName.ENOENT ? 127 : 126,
+    status:
+      exit.kind === ProcessExitKind.START_FAILED && exit.error === ErrnoName.ENOENT ? 127 : 126,
     uid: 0,
     signo: Signal.SIGCHLD,
   });
@@ -74,7 +77,7 @@ function waitIdResultFromStateEvent(
   logicalPid: number,
   event: ProcessWaitStateEvent,
 ): WaitIdResult {
-  if (event.kind === "stopped") {
+  if (event.kind === ProcessWaitStateKind.STOPPED) {
     return objectFreeze({
       pid: logicalPid,
       code: SigchldCode.CLD_STOPPED,

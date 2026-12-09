@@ -80,9 +80,34 @@ interface Owned {
   readonly group: boolean;
 }
 
+/** The process group of a live process, or `undefined` once it has exited. */
+function processGroup(pid: number): number | undefined {
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, "latin1");
+  } catch {
+    return undefined;
+  }
+  // The command name in parentheses may contain spaces; state, ppid and pgrp follow it.
+  const [, , pgrp] = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+  return Number(pgrp);
+}
+
+/** Whether the command's first signal (its group, or its leader alone) already reached `pid`. */
+function reachedByFirst(owned: Owned, pid: number): boolean {
+  if (!owned.group) return pid === owned.pid;
+  return processGroup(pid) === owned.pid;
+}
+
+/**
+ * Deliver `signal` once to every owned process. Many programs take a second TERM or INT as an
+ * order to skip their own cleanup, so a holder the group signal already reached is not signalled
+ * again.
+ */
 function signalCommand(owned: Owned, signal: NodeJS.Signals): void {
   signalOwned(owned.group ? -owned.pid : owned.pid, signal);
-  for (const holder of tokenHolders(owned)) signalOwned(holder, signal);
+  for (const holder of tokenHolders(owned))
+    if (!reachedByFirst(owned, holder)) signalOwned(holder, signal);
 }
 
 /** Settles with the work's value, or `undefined` after `ms`; the timer never outlives it. */

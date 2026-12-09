@@ -21,6 +21,7 @@ import {
   type RunRecord,
 } from "./analysis.ts";
 import type { Backend, BenchRequest, Session, WorkloadSample } from "./page.ts";
+import { StorageBackend } from "../../vfs/types.js";
 
 const PACKAGE = resolve(import.meta.dir, "../..");
 const BENCH = import.meta.dir;
@@ -40,7 +41,7 @@ function parseOptions(args: readonly string[]): Options {
   const options: Options = {
     runs: 5,
     warmup: 1,
-    backends: ["indexeddb", "opfs"],
+    backends: [StorageBackend.INDEXEDDB, StorageBackend.OPFS],
     browsers: ["chromium"],
     base: undefined,
     port: 0,
@@ -63,7 +64,7 @@ function parseOptions(args: readonly string[]): Options {
   if (!Number.isInteger(options.warmup) || options.warmup < 0)
     throw new Error("--warmup must be >= 0");
   for (const backend of options.backends) {
-    if (backend !== "indexeddb" && backend !== "opfs")
+    if (backend !== StorageBackend.INDEXEDDB && backend !== StorageBackend.OPFS)
       throw new Error(`Unknown backend ${backend}`);
   }
   for (const browser of options.browsers) {

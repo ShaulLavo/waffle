@@ -63,6 +63,7 @@ import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
+import { ResourceKind } from "./resource-kind.js";
 
 const KERNEL_MUTATE_RIGHTS = FD_RIGHT_WRITE | FD_RIGHT_STAT;
 const KERNEL_POLL_RIGHTS = FD_RIGHT_POLL | FD_RIGHT_STAT | FD_RIGHT_SEEK;
@@ -120,7 +121,7 @@ export function kernelRightsToWasiMask(
 }
 
 interface ExactVfsSlot {
-  readonly kind: "vfs";
+  readonly kind: typeof ResourceKind.VFS;
   readonly resource?: "file" | "directory" | "socket";
   readonly kernelFd: number;
   readonly originalIndex?: number;
@@ -147,7 +148,7 @@ interface ExactNonVfsSlot {
 }
 
 interface ExactUntransferableSlot {
-  readonly kind: "untransferable";
+  readonly kind: typeof ResourceKind.UNTRANSFERABLE;
   readonly reason: UntransferableReason;
   readonly preopen?: string;
   implicitPreopen: boolean;
@@ -196,9 +197,9 @@ function seedExactState(
     const binding = bindings[index]!;
     const resource = resources[binding.reference];
     const hasPreopen = binding.preopen !== undefined;
-    if (resource?.kind === "vfs" || resource?.kind === NodeKinds.SOCKET) {
+    if (resource?.kind === ResourceKind.VFS || resource?.kind === NodeKinds.SOCKET) {
       table.set(binding.fd, {
-        kind: "vfs",
+        kind: ResourceKind.VFS,
         resource: resource.kind === NodeKinds.SOCKET ? "socket" : resource.resource,
         kernelFd: resource.kernelFd,
         originalIndex: binding.reference,
@@ -215,9 +216,9 @@ function seedExactState(
       if (resource.kernelFd > maxKernelFd) maxKernelFd = resource.kernelFd;
       continue;
     }
-    if (resource?.kind === "untransferable") {
+    if (resource?.kind === ResourceKind.UNTRANSFERABLE) {
       table.set(binding.fd, {
-        kind: "untransferable",
+        kind: ResourceKind.UNTRANSFERABLE,
         reason: resource.reason,
         ...(hasPreopen ? { preopen: binding.preopen } : {}),
         implicitPreopen: hasPreopen,
@@ -267,7 +268,11 @@ function allocateKernelFd(state: ExactPlanState): number | ProcessError {
 function findLiveRootPreopen(state: ExactPlanState): ExactVfsSlot | undefined {
   let root: ExactVfsSlot | undefined;
   for (const slot of state.table.values()) {
-    if (slot.kind === "vfs" && slot.preopen === "/" && slot.resource === NodeKinds.DIRECTORY) {
+    if (
+      slot.kind === ResourceKind.VFS &&
+      slot.preopen === "/" &&
+      slot.resource === NodeKinds.DIRECTORY
+    ) {
       root = slot;
     }
   }
@@ -345,7 +350,7 @@ function openKernelRightsFor(access: OpenOptions["access"], rootInheriting: bigi
 }
 
 function canReuseTargetKernelFd(state: ExactPlanState, slot: ExactSlot | undefined): boolean {
-  return slot?.kind === "vfs" && state.kernelFdRefs.get(slot.kernelFd) === 1;
+  return slot?.kind === ResourceKind.VFS && state.kernelFdRefs.get(slot.kernelFd) === 1;
 }
 
 function releaseKernelFdRef(state: ExactPlanState, kernelFd: number): void {
@@ -377,7 +382,7 @@ function buildInitialGuestFds(
     let rightsBase = binding.rightsBase;
     const rightsInheriting = binding.rightsInheriting;
     let flags = 0;
-    if (resource?.kind === "vfs" || resource?.kind === NodeKinds.SOCKET) {
+    if (resource?.kind === ResourceKind.VFS || resource?.kind === NodeKinds.SOCKET) {
       specs.push({
         guestFd: binding.fd,
         flags: StageGuestFdFlag.IS_VFS,
@@ -392,7 +397,7 @@ function buildInitialGuestFds(
       rightsBase &= pipeMode === "read" ? ~RIGHT_FD_WRITE : ~RIGHT_FD_READ;
     } else if (resource?.kind === SyntheticKind.MACHINE_ID_FILE) {
       flags |= StageGuestFdFlag.IS_MACHINE_ID;
-    } else if (resource?.kind === "untransferable") {
+    } else if (resource?.kind === ResourceKind.UNTRANSFERABLE) {
       flags |= StageGuestFdFlag.IS_UNTRANSFERABLE;
     }
     specs.push({
@@ -433,12 +438,13 @@ function applyExactOpen(
     wasiRightsInheriting: requestedWasi.inheriting,
     ...(trackGuestFds ? { guestFd: action.targetFd } : {}),
   });
-  if (!reuseInPlace && existing?.kind === "vfs") releaseKernelFdRef(state, existing.kernelFd);
+  if (!reuseInPlace && existing?.kind === ResourceKind.VFS)
+    releaseKernelFdRef(state, existing.kernelFd);
   state.kernelFdRefs.set(targetKernelFd, 1);
   if (action.cloexec) state.kernelCloexecCleared.delete(targetKernelFd);
   else state.kernelCloexecCleared.add(targetKernelFd);
   state.table.set(action.targetFd, {
-    kind: "vfs",
+    kind: ResourceKind.VFS,
     kernelFd: targetKernelFd,
     actionRootCap: rootInheriting,
     implicitPreopen: false,
@@ -456,7 +462,7 @@ function applyExactClose(
   const existing = state.table.get(fd);
   if (!existing) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${fd}`);
   state.table.delete(fd);
-  if (existing.kind === "vfs") releaseKernelFdRef(state, existing.kernelFd);
+  if (existing.kind === ResourceKind.VFS) releaseKernelFdRef(state, existing.kernelFd);
   if (trackGuestFds) state.kernelActions.push({ kind: StageActionKind.GUEST_CLOSE, fd });
   return undefined;
 }
@@ -465,7 +471,7 @@ function applyExactCloseFrom(lowFd: number, state: ExactPlanState, trackGuestFds
   for (const [fd, slot] of Array.from(state.table.entries())) {
     if (fd < lowFd) continue;
     state.table.delete(fd);
-    if (slot.kind === "vfs") releaseKernelFdRef(state, slot.kernelFd);
+    if (slot.kind === ResourceKind.VFS) releaseKernelFdRef(state, slot.kernelFd);
   }
   if (trackGuestFds) state.kernelActions.push({ kind: StageActionKind.GUEST_CLOSE_FROM, lowFd });
 }
@@ -484,7 +490,7 @@ function applyExactDup2(
       source.implicitPreopen = false;
       source.namedPreopen = true;
     }
-    if (source.kind === "vfs" && !state.kernelCloexecCleared.has(source.kernelFd)) {
+    if (source.kind === ResourceKind.VFS && !state.kernelCloexecCleared.has(source.kernelFd)) {
       state.kernelCloexecCleared.add(source.kernelFd);
       state.kernelActions.push({
         kind: StageActionKind.DUP2,
@@ -495,8 +501,8 @@ function applyExactDup2(
     return undefined;
   }
   const replaced = state.table.get(newFd);
-  if (source.kind !== "vfs") {
-    if (replaced?.kind === "vfs") releaseKernelFdRef(state, replaced.kernelFd);
+  if (source.kind !== ResourceKind.VFS) {
+    if (replaced?.kind === ResourceKind.VFS) releaseKernelFdRef(state, replaced.kernelFd);
     state.table.set(newFd, {
       ...source,
       implicitPreopen: false,
@@ -517,11 +523,12 @@ function applyExactDup2(
     oldFd: source.kernelFd,
     newFd: targetKernelFd,
   });
-  if (!reuseInPlace && replaced?.kind === "vfs") releaseKernelFdRef(state, replaced.kernelFd);
+  if (!reuseInPlace && replaced?.kind === ResourceKind.VFS)
+    releaseKernelFdRef(state, replaced.kernelFd);
   state.kernelFdRefs.set(targetKernelFd, 1);
   state.kernelCloexecCleared.add(targetKernelFd);
   state.table.set(newFd, {
-    kind: "vfs",
+    kind: ResourceKind.VFS,
     ...(source.resource === undefined ? {} : { resource: source.resource }),
     kernelFd: targetKernelFd,
     ...(source.rightsBase === undefined ? {} : { rightsBase: source.rightsBase }),
@@ -558,7 +565,7 @@ function applyExactFchdir(fd: number, state: ExactPlanState): ProcessError | und
   const slot = state.table.get(fd);
   if (!slot) return new ProcessError(ProcessErrno.BADF, `bad file descriptor ${fd}`);
   if (
-    slot.kind !== "vfs" ||
+    slot.kind !== ResourceKind.VFS ||
     slot.resource === NodeKinds.FILE ||
     slot.resource === NodeKinds.SOCKET
   ) {
@@ -608,7 +615,7 @@ function survivingUntransferableError(
   table: ReadonlyMap<number, ExactSlot>,
 ): ProcessError | undefined {
   for (const slot of table.values()) {
-    if (slot.kind !== "untransferable") continue;
+    if (slot.kind !== ResourceKind.UNTRANSFERABLE) continue;
     if (slot.reason === UntransferableReason.SOCKET) {
       return new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
     }
@@ -655,7 +662,7 @@ export function planExactStage(
   for (const [fd, slot] of Array.from(state.table.entries())) {
     if (!slot.cloexec) continue;
     state.table.delete(fd);
-    if (slot.kind === "vfs") releaseKernelFdRef(state, slot.kernelFd);
+    if (slot.kind === ResourceKind.VFS) releaseKernelFdRef(state, slot.kernelFd);
   }
   const transferError = survivingUntransferableError(state.table);
   if (transferError) {
@@ -671,7 +678,7 @@ export function planExactStage(
     };
   }
   for (const slot of state.table.values()) {
-    if (slot.kind !== "vfs") continue;
+    if (slot.kind !== ResourceKind.VFS) continue;
     if (state.kernelCloexecCleared.has(slot.kernelFd)) continue;
     state.kernelCloexecCleared.add(slot.kernelFd);
     state.kernelActions.push({
@@ -732,7 +739,7 @@ function collectDroppedResources(
   const resources: ExactStageResource[] = [];
   for (let index = 0; index < originalResources.length; index++) {
     resources.push(
-      usedOriginalIndices.has(index) ? originalResources[index]! : { kind: "dropped" },
+      usedOriginalIndices.has(index) ? originalResources[index]! : { kind: ResourceKind.DROPPED },
     );
   }
   return resources;
@@ -757,7 +764,7 @@ function resolveVfsReference(
     const existingRef = ctx.virtualRefByGroup.get(live.virtualGroup);
     if (existingRef !== undefined) return existingRef;
     const reference = ctx.resources.length;
-    ctx.resources.push({ kind: "null-device-staged", fdflags: live.fdflags });
+    ctx.resources.push({ kind: ResourceKind.NULL_DEVICE_STAGED, fdflags: live.fdflags });
     ctx.virtualRefByGroup.set(live.virtualGroup, reference);
     return reference;
   }
@@ -769,7 +776,7 @@ function resolveVfsReference(
     if (existingRef !== undefined) return existingRef;
     const reference = ctx.resources.length;
     ctx.resources.push({
-      kind: "machine-id-staged",
+      kind: ResourceKind.MACHINE_ID_STAGED,
       machineId: ctx.rootMachineId,
       fdflags: live.fdflags,
     });
@@ -789,7 +796,7 @@ function resolveVfsReference(
       if (existingRef !== undefined) return existingRef;
       const reference = ctx.resources.length;
       ctx.resources.push({
-        kind: "machine-id-staged",
+        kind: ResourceKind.MACHINE_ID_STAGED,
         machineId: original.machineId,
         fdflags: live.fdflags,
       });
@@ -808,7 +815,7 @@ function resolveVfsReference(
   const existingRef = ctx.stagedRefByKfd.get(live.fd);
   if (existingRef !== undefined) return existingRef;
   const reference = ctx.resources.length;
-  ctx.resources.push({ kind: "vfs-staged", resource: live.resource, kernelFd: live.fd });
+  ctx.resources.push({ kind: ResourceKind.VFS_STAGED, resource: live.resource, kernelFd: live.fd });
   ctx.stagedRefByKfd.set(live.fd, reference);
   return reference;
 }
@@ -855,7 +862,7 @@ function buildExactBinding(
   slot: ExactSlot,
   ctx: ExactBindingContext,
 ): WorkerDescriptorBinding {
-  if (slot.kind === "untransferable") {
+  if (slot.kind === ResourceKind.UNTRANSFERABLE) {
     throw new ProcessError(
       slot.reason === UntransferableReason.SOCKET ? ProcessErrno.NOTSUP : ProcessErrno.INVAL,
       slot.reason === UntransferableReason.SOCKET
@@ -899,7 +906,7 @@ function checkReopenedNonVfs(
   if (!original) {
     throw new ProcessError(EIO, `staged reopened resource index ${live.sourceIndex} out of range`);
   }
-  if (original.kind === "untransferable") {
+  if (original.kind === ResourceKind.UNTRANSFERABLE) {
     throw new ProcessError(
       original.reason === UntransferableReason.SOCKET ? ProcessErrno.NOTSUP : ProcessErrno.INVAL,
       original.reason === UntransferableReason.SOCKET
@@ -939,7 +946,7 @@ export function finalizeExactStage(
       usedOriginalIndices.add(slot.originalIndex);
       continue;
     }
-    if (slot.kind !== "vfs") continue;
+    if (slot.kind !== ResourceKind.VFS) continue;
     const live = vfsByFd.get(slot.kernelFd);
     if (!live) {
       throw new ProcessError(

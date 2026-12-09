@@ -10,13 +10,14 @@ import type { ProcessAdmissionEvent } from "../admission.js";
 import type { SignalTransport } from "../signals.js";
 import type { SpawnFinalizer } from "./spawn-finalizer.js";
 import type { ProcessSupervisor } from "../supervisor.js";
-import { ProcessErrno, ProcessError, type ProcessExit } from "../types.js";
+import { ProcessExitKind, ProcessErrno, ProcessError, type ProcessExit } from "../types.js";
 import { ExecAccessBroker } from "../exec-access.js";
 import {
   confirmWorkerProcessJob,
   workerProcessDirectoryId,
   type WorkerProcessTransport,
 } from "../worker-client.js";
+import { JobLifetimeState } from "../table.js";
 
 export interface SpawnRefusal {
   readonly error: unknown;
@@ -57,8 +58,8 @@ export function closedError(reason: ProcessAdmissionEvent["reason"]): ProcessErr
 
 export function preselectedReason(outcome: ProcessExit | null): ProcessAdmissionEvent["reason"] {
   if (!outcome) return undefined;
-  if (outcome.kind === "exited") return "preselected-exit";
-  if (outcome.kind === "signaled") return "preselected-signal";
+  if (outcome.kind === ProcessExitKind.EXITED) return "preselected-exit";
+  if (outcome.kind === ProcessExitKind.SIGNALED) return "preselected-signal";
   return "preselected-start-failed";
 }
 
@@ -68,11 +69,11 @@ export function observeSharedOutcome(
   signals: SignalTransport,
 ): void {
   const outcome = readOutcome(signals.outcome);
-  if (outcome?.kind === "signaled") {
+  if (outcome?.kind === ProcessExitKind.SIGNALED) {
     supervisor.defaultSignal(pid, outcome.code);
     return;
   }
-  if (outcome?.kind === "start-failed") {
+  if (outcome?.kind === ProcessExitKind.START_FAILED) {
     supervisor.failStart(pid, { code: outcome.error });
     return;
   }
@@ -139,13 +140,11 @@ export function collectUnlessCollected(
   }
 }
 
-export function sharedLifetimeState(
-  value: number,
-): "independent" | "attached" | "disarmed" | "closing" {
-  if (value === 0) return "independent";
-  if (value === 1) return "attached";
-  if (value === 2) return "disarmed";
-  if (value === 3) return "closing";
+export function sharedLifetimeState(value: number): JobLifetimeState {
+  if (value === 0) return JobLifetimeState.INDEPENDENT;
+  if (value === 1) return JobLifetimeState.ATTACHED;
+  if (value === 2) return JobLifetimeState.DISARMED;
+  if (value === 3) return JobLifetimeState.CLOSING;
   throw new ProcessError(ProcessErrno.INVAL, "invalid shared job lifetime state");
 }
 
