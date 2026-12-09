@@ -1,7 +1,7 @@
 import { validGraphicsOpen } from "../display/open.js";
 import { OpenControl, OpenStatus, type GraphicsOpen } from "../display/protocol.js";
 import type { GpuServiceRequest, GpuServiceReply } from "../display/service-protocol.js";
-import type { ServiceAccess } from "../display/service-readers.js";
+import { ServiceRun, type ServiceAccess } from "../display/service-readers.js";
 import { ConnectionAccess, accessed } from "./access.js";
 import { GpuConnection, GpuScheduler } from "./scheduler.js";
 import { RecordRing } from "./ring.js";
@@ -220,10 +220,12 @@ export class GpuService {
     }
   }
   #acceptingSurfaces(): boolean {
-    return this.#live && !this.#disposing && this.options.access.run(() => undefined) === "ran";
+    return (
+      this.#live && !this.#disposing && this.options.access.run(() => undefined) === ServiceRun.ran
+    );
   }
   #surfaceIdle(): void {
-    if (this.#disposing && this.options.access.run(() => undefined) === "closed") {
+    if (this.#disposing && this.options.access.run(() => undefined) === ServiceRun.closed) {
       this.#finishDispose();
       return;
     }
@@ -434,7 +436,7 @@ export class GpuService {
       this.#schedule();
       return undefined;
     });
-    if (admitted === "closed") {
+    if (admitted === ServiceRun.closed) {
       // No transport access is allowed here, including effectful completion getters.
       for (const owner of this.#connections.values()) this.#abandonOwner(owner);
       this.#finishDispose();

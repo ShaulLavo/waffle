@@ -1,3 +1,4 @@
+import { WASM_MEMORY_NAME } from "../memory/wasm-format.js";
 import type { CompiledMember, LinkHost, PlanData } from "./plan.js";
 import { invalid } from "./metadata.js";
 
@@ -187,7 +188,7 @@ function sideImports(
     const value =
       core.exports[entry.name] ?? (shared instanceof WebAssembly.Global ? shared : undefined);
     const slot = member.self.targetSlots.get(entry.name);
-    if (entry.name === "memory") env[entry.name] = memory;
+    if (entry.name === WASM_MEMORY_NAME) env[entry.name] = memory;
     else if (entry.name === "__indirect_function_table") env[entry.name] = table;
     else if (entry.name === "__memory_base")
       env[entry.name] = new WebAssembly.Global({ value: "i32", mutable: false }, memoryBase);

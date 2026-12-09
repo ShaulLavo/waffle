@@ -104,6 +104,7 @@ import {
   type SocketForkResumeTarget,
   type SocketKernelBridge,
 } from "./socket-router-helpers.js";
+import { SLOT_CLOSED } from "../../core/slot-closed.js";
 
 export {
   PAGE_PIN_TABLE_BYTES,
@@ -629,7 +630,7 @@ export class KernelSocketRouter {
     requiredAccess: number,
   ): number {
     const status = readSharedSlotStatus(slotTable, kernelFd);
-    if (!status || status === "closed") return EBADF;
+    if (!status || status === SLOT_CLOSED) return EBADF;
     if (status.slotIncarnation !== expectedIncarnation) return EBADF;
     if (status.descId !== expectedDescId) return EBADF;
     if (status.kind !== SlotKind.SOCKET) return ENOTSOCK;

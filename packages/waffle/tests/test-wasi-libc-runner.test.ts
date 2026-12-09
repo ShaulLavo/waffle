@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -43,6 +43,10 @@ test("runLibcPhases rejects on abort at the setup-to-verification boundary witho
   expect(published).toBe(false);
 });
 
+// The kernel queues the signal; the runtime runs the JS handler on a later event-loop turn whose
+// distance from process.kill is unbounded under load. The child therefore waits for the handler's
+// abort before returning from the copy, so the test asserts the outcome of an observed SIGTERM
+// instead of racing the handler against the publish rename.
 test("publishFixtureCacheStaged observes real SIGTERM during staged copies and leaves no published or staging cache", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "waffle-libc-publish-sigterm-"));
   const sourceDir = join(scratch, "src");
@@ -71,7 +75,12 @@ test("publishFixtureCacheStaged observes real SIGTERM during staged copies and l
       "      signal: controller.signal,",
       "      copyEntry: async (src, dst) => {",
       "        await copyFile(src, dst);",
-      '        if (src.endsWith("b.wasm")) process.kill(process.pid, "SIGTERM");',
+      '        if (!src.endsWith("b.wasm")) return;',
+      "        const delivered = new Promise((resolveAbort) => {",
+      '          controller.signal.addEventListener("abort", resolveAbort, { once: true });',
+      "        });",
+      '        process.kill(process.pid, "SIGTERM");',
+      "        await delivered;",
       "      },",
       "    }),",
       "  });",
@@ -93,20 +102,23 @@ test("publishFixtureCacheStaged observes real SIGTERM during staged copies and l
   }
 });
 
-test("publishFixtureCacheStaged commits atomically on clean completion", async () => {
+test("publishFixtureCacheStaged commits atomically on clean completion, nested bundles included", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "waffle-libc-publish-ok-"));
   const cacheDir = join(scratch, "cache");
   try {
     writeFileSync(join(scratch, "fixture.wasm"), "payload");
+    mkdirSync(join(scratch, "bundle"));
+    writeFileSync(join(scratch, "bundle/receipt.json"), "{}");
     const controller = new AbortController();
     await publishFixtureCacheStaged({
       sourceDir: scratch,
       cacheDir,
-      files: ["fixture.wasm"],
+      files: ["fixture.wasm", "bundle/receipt.json"],
       signal: controller.signal,
       copyEntry: copyFile,
     });
     expect(existsSync(join(cacheDir, "fixture.wasm"))).toBe(true);
+    expect(existsSync(join(cacheDir, "bundle/receipt.json"))).toBe(true);
     expect(readdirSync(scratch).some((name) => name.includes(".staging."))).toBe(false);
   } finally {
     await rm(scratch, { recursive: true, force: true });

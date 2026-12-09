@@ -38,6 +38,7 @@ async function fixture(
     failActivation?: boolean;
     launchResult?: Promise<ProcessHandle>;
     attach?: () => Promise<void>;
+    onLaunching?: (broker: BrowserProcessBroker) => void;
   } = {},
 ) {
   const identities = new ProcessIdentityAllocator(),
@@ -91,6 +92,7 @@ async function fixture(
     },
     onProcessAdmission(event) {
       events.push(event);
+      if (event.stage === "launching") options.onLaunching?.(broker);
       if (options.observerFailure === "throw") throw new Error("observer refused");
       if (options.observerFailure === "reject")
         return Promise.reject(new Error("async observer refused"));
@@ -322,6 +324,24 @@ test("a receipt whose attach finishes after suspension launches nothing and clos
   await until(() => Number(child.released()) === 1);
   expect(f.launches).toBe(0);
   expect(f.events.some((event) => event.stage === "launched")).toBe(false);
+});
+
+test("disposal from the launching observer launches nothing and does not wait on the launcher", async () => {
+  const launcher = Promise.withResolvers<ProcessHandle>();
+  let disposal: Promise<void> | undefined;
+  const f = await fixture({
+    launchResult: launcher.promise,
+    onLaunching: (broker) => {
+      disposal ??= broker.dispose();
+    },
+  });
+  cleanups.push(() => launcher.resolve({ terminate() {} }));
+  const child = await f.spawn();
+  await until(() => disposal !== undefined);
+  expect(f.launches).toBe(0);
+  await disposal;
+  expect(f.errors).toEqual([]);
+  await until(() => Number(child.released()) === 1);
 });
 
 async function until(condition: () => boolean) {

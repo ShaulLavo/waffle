@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +10,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import {
+  assertExactImports,
+  digest,
+  pinnedFixtureSysroot,
+  pinnedSysrootIdentity,
+  rootInventory,
+  type FileDigest,
+  SYSROOT_SOURCE,
+  type FixtureSysroot,
+  type ReleaseSysrootIdentity,
+} from "./fixture-sysroot.ts";
 import { CommandCleanupError, startOwned } from "./owned-command.ts";
 
 const root = resolve(import.meta.dir, "../../..");
@@ -25,7 +35,56 @@ const initialPages = 17;
 const maximumPages = 16384;
 export const C_THREAD_FIXTURE_WASM = "c-threads.wasm";
 export const C_THREAD_FIXTURE_RECEIPT = "c-threads.receipt.json";
-const compileFlags = ["--target=wasm32-wasip1-threads", "-pthread", "-O2", "-g0"];
+/**
+ * The same source linked with the sysroot's Waffle command startup object. It is a link probe
+ * only: the current threaded route serves Preview 1 and `thread-spawn`, not the `runtime_proc`
+ * imports the startup object adds, so `c-threads.wasm` stays the runnable control until a
+ * thread route serves them.
+ */
+export const C_THREAD_CWD_PROBE_WASM = "c-threads-cwd.wasm";
+const sysrootPlaceholder = "$SYSROOT";
+const sysrootFlag = `--sysroot=${sysrootPlaceholder}`;
+const compileFlags = ["--target=wasm32-wasip1-threads", sysrootFlag, "-pthread", "-O2", "-g0"];
+const startupObject = `${sysrootPlaceholder}/lib/${target}/waffle-command-cwd.o`;
+/**
+ * The exact final imports of the runnable control, including what the Waffle threads sysroot's
+ * `crt1-command.o` startup pulls in (arguments, `proc_exit`).
+ */
+export const C_THREAD_FIXTURE_IMPORTS = [
+  "env.memory:memory",
+  "wasi_snapshot_preview1.args_get:function",
+  "wasi_snapshot_preview1.args_sizes_get:function",
+  "wasi_snapshot_preview1.clock_time_get:function",
+  "wasi_snapshot_preview1.fd_close:function",
+  "wasi_snapshot_preview1.fd_fdstat_get:function",
+  "wasi_snapshot_preview1.fd_seek:function",
+  "wasi_snapshot_preview1.fd_write:function",
+  "wasi_snapshot_preview1.proc_exit:function",
+  "wasi_snapshot_preview1.sched_yield:function",
+  "wasi.thread-spawn:function",
+] as const;
+/**
+ * The probe's exact final imports: the control's, plus the startup object's `runtime_proc.cwd`,
+ * the preopen scan it runs and the signal-mask calls its startup makes.
+ */
+export const C_THREAD_CWD_PROBE_IMPORTS = [
+  "env.memory:memory",
+  "runtime_proc.cwd:function",
+  "wasi_snapshot_preview1.args_get:function",
+  "wasi_snapshot_preview1.args_sizes_get:function",
+  "wasi_snapshot_preview1.clock_time_get:function",
+  "wasi_snapshot_preview1.fd_close:function",
+  "wasi_snapshot_preview1.fd_fdstat_get:function",
+  "wasi_snapshot_preview1.fd_prestat_get:function",
+  "wasi_snapshot_preview1.fd_prestat_dir_name:function",
+  "wasi_snapshot_preview1.fd_seek:function",
+  "wasi_snapshot_preview1.fd_write:function",
+  "wasi_snapshot_preview1.proc_exit:function",
+  "wasi_snapshot_preview1.sched_yield:function",
+  "wasi.thread-spawn:function",
+  "runtime_proc.signal:function",
+  "runtime_proc.signal_mask:function",
+] as const;
 const linkFlags = [
   "-Wl,--import-memory",
   "-Wl,--shared-memory",
@@ -34,32 +93,42 @@ const linkFlags = [
 ];
 
 type Hash = string;
-type ReceiptInput = Readonly<{ path: string; sha256: Hash }>;
-type CompilerFile = Readonly<{ path: string; sha256: Hash }>;
+type ReceiptInput = FileDigest;
+type CompilerFile = FileDigest;
+const RECEIPT_SCHEMA = 3 as const;
 
 type FixtureReceipt = Readonly<{
-  schema: 1;
+  schema: typeof RECEIPT_SCHEMA;
   contract: Readonly<{
     source: ReceiptInput;
     builder: ReceiptInput;
     target: string;
     sdkVersion: string;
     sdkLibcRevision: string;
+    sysroot: ReleaseSysrootIdentity;
     compileFlags: readonly string[];
     linkFlags: readonly string[];
+    imports: readonly string[];
+    probe: Readonly<{ linkObjects: readonly string[]; imports: readonly string[] }>;
   }>;
+  /** wasi-sdk files the build read, relative to `WASI_SDK_PATH`. */
   compiler: Readonly<{
     clangVersion: string;
     linkerVersion: string;
     files: readonly CompilerFile[];
     dependencies: readonly CompilerFile[];
   }>;
-  artifact: Readonly<{ path: string; size: number; sha256: Hash }>;
+  /** Pinned Waffle threads sysroot files the build read, relative to the sysroot. */
+  sysroot: Readonly<{ files: readonly CompilerFile[]; dependencies: readonly CompilerFile[] }>;
+  artifact: ArtifactRecord;
+  probe: ArtifactRecord;
   sha256: Hash;
 }>;
 
-const digest = (bytes: Uint8Array | string): Hash =>
-  createHash("sha256").update(bytes).digest("hex");
+type ArtifactRecord = Readonly<{ path: string; size: number; sha256: Hash }>;
+
+type Inventories = Pick<FixtureReceipt, "compiler" | "sysroot">;
+
 const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
 
 function record(value: unknown, label: string): Record<string, unknown> {
@@ -76,6 +145,23 @@ function stringValue(value: unknown, label: string): string {
 function stringArray(value: unknown, label: string): string[] {
   if (!Array.isArray(value)) throw new Error(`${label} must be an array`);
   return Array.from(value, (entry) => stringValue(entry, label));
+}
+
+function sysrootIdentityValue(value: unknown, label: string): ReleaseSysrootIdentity {
+  const entry = record(value, label);
+  const target = stringValue(entry.target, `${label}.target`);
+  if (target !== "wasm32-wasip1-threads") throw new Error(`${label}.target must be ${target}`);
+  if (entry.source !== SYSROOT_SOURCE.release)
+    throw new Error(`${label}.source must be ${SYSROOT_SOURCE.release}`);
+  return {
+    source: SYSROOT_SOURCE.release,
+    repository: stringValue(entry.repository, `${label}.repository`),
+    tag: stringValue(entry.tag, `${label}.tag`),
+    commit: stringValue(entry.commit, `${label}.commit`),
+    target,
+    asset: stringValue(entry.asset, `${label}.asset`),
+    sha256: stringValue(entry.sha256, `${label}.sha256`),
+  };
 }
 
 function inputValue(value: unknown, label: string): ReceiptInput {
@@ -137,9 +223,21 @@ function contract(): FixtureReceipt["contract"] {
     target,
     sdkVersion,
     sdkLibcRevision,
+    sysroot: pinnedSysrootIdentity(target),
     compileFlags,
     linkFlags,
+    imports: C_THREAD_FIXTURE_IMPORTS,
+    probe: { linkObjects: [startupObject], imports: C_THREAD_CWD_PROBE_IMPORTS },
   };
+}
+
+/** Flags with the receipt's `$SYSROOT` placeholder bound to the installed path. */
+function bindSysroot(flags: readonly string[], sysroot: FixtureSysroot): string[] {
+  return flags.map((flag) => flag.replaceAll(sysrootPlaceholder, sysroot.path));
+}
+
+function boundCompileFlags(sysroot: FixtureSysroot): string[] {
+  return bindSysroot(compileFlags, sysroot);
 }
 
 function compilerPath(sdk: string, name: string): string {
@@ -195,21 +293,17 @@ export function cThreadDependencyPaths(text: string, cwd: string): string[] {
   return tokens;
 }
 
-export function cThreadCompilerInventory(sdk: string, paths: readonly string[]): CompilerFile[] {
-  const boundary = realpathSync(sdk);
-  const unique = new Set<string>();
-  const files: CompilerFile[] = [];
-  for (const path of paths) {
-    const actual = realpathSync(path);
-    if (!statSync(actual).isFile()) throw new Error(`compiler input is not a file: ${path}`);
-    if (!actual.startsWith(`${boundary}/`))
-      throw new Error(`compiler input outside wasi-sdk: ${path}`);
-    if (unique.has(actual)) continue;
-    unique.add(actual);
-    files.push({ path: relative(boundary, actual), sha256: digest(readFileSync(actual)) });
-  }
-  files.sort((left, right) => left.path.localeCompare(right.path, "en"));
-  return files;
+/** Splits the traced build inputs between the wasi-sdk and the pinned sysroot that own them. */
+export function cThreadInputInventory(
+  sdk: string,
+  sysroot: string,
+  paths: readonly string[],
+): { readonly compiler: CompilerFile[]; readonly sysroot: CompilerFile[] } {
+  const sysrootBoundary = `${realpathSync(sysroot)}/`;
+  const actual = Array.from(new Set(paths), (path) => realpathSync(path));
+  const fromSysroot = actual.filter((path) => path.startsWith(sysrootBoundary));
+  const fromSdk = actual.filter((path) => !path.startsWith(sysrootBoundary));
+  return { compiler: rootInventory(sdk, fromSdk), sysroot: rootInventory(sysroot, fromSysroot) };
 }
 
 function tracedCompilerInputs(paths: readonly string[], output: string, depfile: string): string[] {
@@ -237,22 +331,24 @@ function tracedLibraries(args: readonly string[]): string[] {
     });
 }
 
-async function compiler(
+async function inventories(
   sdk: string,
+  sysroot: FixtureSysroot,
   scratch: string,
   signal: AbortSignal | undefined,
-): Promise<FixtureReceipt["compiler"]> {
+): Promise<Inventories> {
   const clang = compilerPath(sdk, "clang");
   const linker = compilerPath(sdk, "wasm-ld");
   const version = sdkVersionText(sdk);
+  const flags = boundCompileFlags(sysroot);
   const output = join(scratch, "probe.wasm");
   const depfile = join(scratch, "dependencies.d");
   if (!existsSync(depfile))
     await run(
-      [clang].concat(compileFlags, ["-MD", "-MF", depfile, "-fsyntax-only", sourceArgument]),
+      [clang].concat(flags, ["-MD", "-MF", depfile, "-fsyntax-only", sourceArgument]),
       signal,
     );
-  const command = [clang].concat(compileFlags, ["-MD", "-MF", depfile], linkFlags, [
+  const command = [clang].concat(flags, ["-MD", "-MF", depfile], linkFlags, [
     sourceArgument,
     "-o",
     output,
@@ -262,29 +358,35 @@ async function compiler(
   const tracedPaths = Array.from(trace.stderr.matchAll(/"([^"]+)"/g), (match) => match[1]).filter(
     (path): path is string => path !== undefined,
   );
-  const sysrootLib = join(sdk, "share/wasi-sysroot/lib/wasm32-wasip1-threads");
-  const sdkFiles = [
+  const sysrootLib = join(sysroot.path, "lib", target);
+  const linked = [
     join(sdk, "VERSION"),
     join(sdk, "bin", "clang.cfg"),
     join(sysrootLib, "crt1-command.o"),
+    join(sysrootLib, "waffle-command-cwd.o"),
     join(sysrootLib, "libpthread.a"),
     join(sysrootLib, "libc.a"),
     clang,
     linker,
   ].concat(tracedCompilerInputs(tracedPaths, output, depfile), tracedLibraries(tracedPaths));
+  const linkedInputs = cThreadInputInventory(sdk, sysroot.path, linked);
+  const depPaths = cThreadDependencyPaths(readFileSync(depfile, "utf8"), packageRoot).filter(
+    (path) => path !== source,
+  );
+  const dependencies = cThreadInputInventory(sdk, sysroot.path, depPaths);
   const clangVersion = (await run([clang, "--version"], signal)).replaceAll(
     `${sdk}/`,
     "$WASI_SDK_PATH/",
   );
   const linkerVersion = await run([linker, "--version"], signal);
-  const depPaths = cThreadDependencyPaths(readFileSync(depfile, "utf8"), packageRoot).filter(
-    (path) => path !== source,
-  );
   return {
-    clangVersion: `${version}\n${clangVersion}`,
-    linkerVersion,
-    files: cThreadCompilerInventory(sdk, sdkFiles),
-    dependencies: cThreadCompilerInventory(sdk, depPaths),
+    compiler: {
+      clangVersion: `${version}\n${clangVersion}`,
+      linkerVersion,
+      files: linkedInputs.compiler,
+      dependencies: dependencies.compiler,
+    },
+    sysroot: { files: linkedInputs.sysroot, dependencies: dependencies.sysroot },
   };
 }
 
@@ -318,24 +420,38 @@ export async function buildCThreadFixtureForTest(
 ): Promise<FixtureReceipt> {
   const output = await ensureExternalOutput(directory, signal);
   const sdk = sdkPath();
+  const sysroot = await pinnedFixtureSysroot(target, signal);
   const staged = mkdtempSync(join(dirname(output), ".c-threads-fixture-"));
   try {
     const depfile = join(staged, "dependencies.d");
     const wasmPath = join(staged, C_THREAD_FIXTURE_WASM);
     const command = [compilerPath(sdk, "clang")].concat(
-      compileFlags,
+      boundCompileFlags(sysroot),
       ["-MD", "-MF", depfile],
       linkFlags,
       [sourceArgument, "-o", wasmPath],
     );
     await run(command, signal);
-    const wasm = readFileSync(wasmPath);
-    const compilerInfo = await compiler(sdk, staged, signal);
+    const wasm = new Uint8Array(readFileSync(wasmPath));
+    assertExactImports("C thread fixture", wasm, C_THREAD_FIXTURE_IMPORTS);
+    const probePath = join(staged, C_THREAD_CWD_PROBE_WASM);
+    const probeCommand = [compilerPath(sdk, "clang")].concat(
+      boundCompileFlags(sysroot),
+      linkFlags,
+      [sourceArgument],
+      bindSysroot([startupObject], sysroot),
+      ["-o", probePath],
+    );
+    await run(probeCommand, signal);
+    const probe = new Uint8Array(readFileSync(probePath));
+    assertExactImports("C thread cwd probe", probe, C_THREAD_CWD_PROBE_IMPORTS);
+    const inputs = await inventories(sdk, sysroot, staged, signal);
     const receiptPayload = {
-      schema: 1 as const,
+      schema: RECEIPT_SCHEMA,
       contract: contract(),
-      compiler: compilerInfo,
+      ...inputs,
       artifact: { path: C_THREAD_FIXTURE_WASM, size: wasm.length, sha256: digest(wasm) },
+      probe: { path: C_THREAD_CWD_PROBE_WASM, size: probe.length, sha256: digest(probe) },
     };
     const receipt: FixtureReceipt = { ...receiptPayload, sha256: digest(json(receiptPayload)) };
     writeFileSync(join(staged, C_THREAD_FIXTURE_RECEIPT), json(receipt));
@@ -355,18 +471,18 @@ function readReceipt(directory: string): FixtureReceipt {
     "C thread fixture receipt",
   );
   const { sha256, ...payload } = value;
-  if (value.schema !== 1 || typeof sha256 !== "string" || sha256 !== digest(json(payload)))
+  if (
+    value.schema !== RECEIPT_SCHEMA ||
+    typeof sha256 !== "string" ||
+    sha256 !== digest(json(payload))
+  )
     throw new Error("C thread fixture receipt digest does not match");
   const contractValue = record(value.contract, "C thread fixture contract");
   const compilerValue = record(value.compiler, "C thread fixture compiler");
-  const artifactValue = record(value.artifact, "C thread fixture artifact");
-  const artifactSize = artifactValue.size;
-  if (typeof artifactSize !== "number" || !Number.isInteger(artifactSize) || artifactSize < 0)
-    throw new Error("invalid C thread fixture artifact size");
-  if (artifactValue.path !== C_THREAD_FIXTURE_WASM)
-    throw new Error("invalid C thread fixture artifact path");
+  const sysrootValue = record(value.sysroot, "C thread fixture sysroot");
+  const probeValue = record(contractValue.probe, "C thread fixture contract.probe");
   return {
-    schema: 1,
+    schema: RECEIPT_SCHEMA,
     contract: {
       source: inputValue(contractValue.source, "C thread fixture contract.source"),
       builder: inputValue(contractValue.builder, "C thread fixture contract.builder"),
@@ -376,11 +492,20 @@ function readReceipt(directory: string): FixtureReceipt {
         contractValue.sdkLibcRevision,
         "C thread fixture contract.sdkLibcRevision",
       ),
+      sysroot: sysrootIdentityValue(contractValue.sysroot, "C thread fixture contract.sysroot"),
       compileFlags: stringArray(
         contractValue.compileFlags,
         "C thread fixture contract.compileFlags",
       ),
       linkFlags: stringArray(contractValue.linkFlags, "C thread fixture contract.linkFlags"),
+      imports: stringArray(contractValue.imports, "C thread fixture contract.imports"),
+      probe: {
+        linkObjects: stringArray(
+          probeValue.linkObjects,
+          "C thread fixture contract.probe.linkObjects",
+        ),
+        imports: stringArray(probeValue.imports, "C thread fixture contract.probe.imports"),
+      },
     },
     compiler: {
       clangVersion: stringValue(
@@ -394,29 +519,65 @@ function readReceipt(directory: string): FixtureReceipt {
       files: fileArray(compilerValue.files, "C thread fixture compiler.files"),
       dependencies: fileArray(compilerValue.dependencies, "C thread fixture compiler.dependencies"),
     },
-    artifact: {
-      path: C_THREAD_FIXTURE_WASM,
-      size: artifactSize,
-      sha256: stringValue(artifactValue.sha256, "C thread fixture artifact.sha256"),
+    sysroot: {
+      files: fileArray(sysrootValue.files, "C thread fixture sysroot.files"),
+      dependencies: fileArray(sysrootValue.dependencies, "C thread fixture sysroot.dependencies"),
     },
+    artifact: artifactValue(value.artifact, C_THREAD_FIXTURE_WASM, "C thread fixture artifact"),
+    probe: artifactValue(value.probe, C_THREAD_CWD_PROBE_WASM, "C thread fixture probe"),
     sha256,
   };
 }
 
+function artifactValue(value: unknown, path: string, label: string): ArtifactRecord {
+  const entry = record(value, label);
+  const size = entry.size;
+  if (typeof size !== "number" || !Number.isInteger(size) || size < 0)
+    throw new Error(`invalid ${label} size`);
+  if (entry.path !== path) throw new Error(`invalid ${label} path`);
+  return { path, size, sha256: stringValue(entry.sha256, `${label}.sha256`) };
+}
+
+function verifiedArtifact(
+  output: string,
+  artifact: ArtifactRecord,
+  imports: readonly string[],
+  label: string,
+): Uint8Array<ArrayBuffer> {
+  const path = join(output, artifact.path);
+  if (!existsSync(path)) throw new Error(`${label} output is missing`);
+  const wasm = new Uint8Array(readFileSync(path));
+  if (artifact.size !== wasm.length || artifact.sha256 !== digest(wasm))
+    throw new Error(`${label} output changed or is missing`);
+  assertExactImports(label, wasm, imports);
+  return wasm;
+}
+
+/** The runnable control's verified bytes, after checking the whole receipted bundle. */
 export function verifiedCThreadFixture(directory: string): Uint8Array<ArrayBuffer> {
+  return verifiedCThreadBundle(directory).control;
+}
+
+function verifiedCThreadBundle(directory: string) {
   const output = existingOutput(directory);
   const receipt = readReceipt(output);
   const expectedContract = contract();
   if (json(receipt.contract) !== json(expectedContract))
     throw new Error("C thread fixture inputs changed; rebuild explicitly");
-  const wasm = readFileSync(join(output, C_THREAD_FIXTURE_WASM));
-  if (
-    receipt.artifact.path !== C_THREAD_FIXTURE_WASM ||
-    receipt.artifact.size !== wasm.length ||
-    receipt.artifact.sha256 !== digest(wasm)
-  )
-    throw new Error("C thread fixture output changed or is missing");
-  return new Uint8Array(wasm);
+  return {
+    control: verifiedArtifact(
+      output,
+      receipt.artifact,
+      C_THREAD_FIXTURE_IMPORTS,
+      "C thread fixture",
+    ),
+    probe: verifiedArtifact(
+      output,
+      receipt.probe,
+      C_THREAD_CWD_PROBE_IMPORTS,
+      "C thread cwd probe",
+    ),
+  };
 }
 
 export async function verifyCThreadCompiler(
@@ -425,17 +586,20 @@ export async function verifyCThreadCompiler(
 ): Promise<void> {
   const output = existingOutput(directory);
   const receipt = readReceipt(output);
+  const sysroot = await pinnedFixtureSysroot(target, signal);
   const scratch = mkdtempSync(join(dirname(output), ".c-threads-verify-"));
-  let actual: FixtureReceipt["compiler"];
+  let actual: Inventories;
   try {
-    actual = await compiler(sdkPath(), scratch, signal);
+    actual = await inventories(sdkPath(), sysroot, scratch, signal);
   } catch (error) {
     if (!(error instanceof CommandCleanupError)) rmSync(scratch, { recursive: true, force: true });
     throw error;
   }
   rmSync(scratch, { recursive: true, force: true });
-  if (json(receipt.compiler) !== json(actual))
+  if (json(receipt.compiler) !== json(actual.compiler))
     throw new Error("C thread fixture compiler inputs changed or are missing");
+  if (json(receipt.sysroot) !== json(actual.sysroot))
+    throw new Error("C thread fixture sysroot inputs changed or are missing");
 }
 
 if (import.meta.main) {
@@ -444,9 +608,10 @@ if (import.meta.main) {
   if (!directory)
     throw new Error("usage: build-c-thread-fixture.ts OUTDIR [--verify | --verify-toolchain]");
   if (!flag) console.log(json(await buildCThreadFixtureForTest(directory)));
-  else if (flag === "--verify")
-    console.log(json({ verified: true, size: verifiedCThreadFixture(directory).length }));
-  else if (flag === "--verify-toolchain") {
+  else if (flag === "--verify") {
+    const { control, probe } = verifiedCThreadBundle(directory);
+    console.log(json({ verified: true, size: control.length, probeSize: probe.length }));
+  } else if (flag === "--verify-toolchain") {
     await verifyCThreadCompiler(directory);
     console.log(json({ verifiedToolchain: true }));
   } else throw new Error("usage: build-c-thread-fixture.ts OUTDIR [--verify | --verify-toolchain]");

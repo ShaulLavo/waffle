@@ -50,14 +50,14 @@ export function createReceiptedWasiRecipe(options: ReceiptedWasiRecipeOptions = 
     env: { ...process.env, ...options.env, WASI_SDK_PATH: sdk },
   };
   const config = wasiBuildConfiguration(recipe, { commandCwd: true });
-  for (const rel of wasiSysrootOutputs) {
+  for (const rel of wasiSysrootOutputs(wasiTarget)) {
     const target = resolve(config.sysroot, rel);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, `fixture ${rel}`);
   }
   const outputsManifest = resolve(config.sysroot, "share", wasiTarget, "sysroot-outputs.txt");
   mkdirSync(dirname(outputsManifest), { recursive: true });
-  writeFileSync(outputsManifest, `${wasiSysrootOutputs.join("\n")}\n`);
+  writeFileSync(outputsManifest, `${wasiSysrootOutputs(wasiTarget).join("\n")}\n`);
   const libDir = resolve(config.sysroot, "lib", wasiTarget);
   mkdirSync(libDir, { recursive: true });
   for (const name of options.extraLibraries ?? []) {

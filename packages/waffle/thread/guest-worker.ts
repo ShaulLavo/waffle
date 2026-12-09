@@ -1,3 +1,4 @@
+import { WasmImportModule } from "../memory/wasm-format.ts";
 import {
   captureProcessObserver,
   validateObservationOutcome,
@@ -161,19 +162,19 @@ function validate(request: GuestWorkerRequest): void {
   const supervised =
     imports.some(
       (entry) =>
-        entry.module === "runtime_proc" &&
+        entry.module === WasmImportModule.RuntimeProc &&
         entry.name === "__waffle_wait32" &&
         entry.kind === "function",
     ) &&
     imports.some(
       (entry) =>
-        entry.module === "runtime_proc" &&
+        entry.module === WasmImportModule.RuntimeProc &&
         entry.name === "__waffle_wait64" &&
         entry.kind === "function",
     ) &&
     imports.some(
       (entry) =>
-        entry.module === "runtime_proc" &&
+        entry.module === WasmImportModule.RuntimeProc &&
         entry.name === "__waffle_fatal" &&
         entry.kind === "function",
     );

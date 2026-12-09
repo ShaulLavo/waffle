@@ -855,8 +855,8 @@ describe("content-addressed corresponding source archive", () => {
       repository: pin.repository,
       tag: pin.tag,
       commit: pin.commit,
-      sysrootAsset: pin.sysrootAsset,
-      sysrootSha256: pin.sysrootSha256,
+      sysrootAsset: pin.sysroots["wasm32-wasip1"].asset,
+      sysrootSha256: pin.sysroots["wasm32-wasip1"].sha256,
       sourceAsset: pin.sourceAsset,
       sourceSha256: pin.sourceSha256,
     });
@@ -870,7 +870,7 @@ describe("content-addressed corresponding source archive", () => {
       manifest.upstreamPayloads.some((item) => item.path === `upstream/${pin.sourceAsset}`),
     ).toBe(true);
     expect(
-      manifest.upstreamPayloads.some((item) => item.path === `upstream/${pin.sysrootAsset}`),
+      manifest.upstreamPayloads.some((item) => item.path === `upstream/${pin.sysroots["wasm32-wasip1"].asset}`),
     ).toBe(true);
 
     // Negative gate: omitting a root Cargo workspace member fails closed even with recomputed hashes.
@@ -2239,7 +2239,7 @@ describe("content-addressed corresponding source archive", () => {
       { download: false },
     );
     const pin = readWasiLibcPin(resolve(repository, "packages/waffle"));
-    const sysrootPayload = payloads.find((item) => item.expectedSha256 === pin.sysrootSha256);
+    const sysrootPayload = payloads.find((item) => item.expectedSha256 === pin.sysroots["wasm32-wasip1"].sha256);
     expect(sysrootPayload).toBeDefined();
 
     // Build the reference C guest against the pinned prebuilt sysroot.
