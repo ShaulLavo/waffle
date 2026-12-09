@@ -149,7 +149,7 @@ export const DoorbellState = objectFreeze({
   DRAINING: 2,
 } as const);
 
-export const VfsOpcode = objectFreeze({
+export const VfsOpcode = {
   // 1 (STAT) and 3 (OPEN) were retired in favor of STAT_AT and OPENAT with dirFd = -1.
   FSTAT: 2,
   CLOSE: 4,
@@ -245,13 +245,15 @@ export const VfsOpcode = objectFreeze({
    * non-empty payload names the slot's preopen, once. Replies as `DESCRIBE_SLOT` afterwards.
    */
   NARROW_GRANT: 74,
-} as const);
+} as const;
+// Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
+objectFreeze(VfsOpcode);
 
 /**
  * Authority-lane opcodes (disjoint from guest `VfsOpcode`, reserved at 0x100+ so new guest
  * opcodes cannot alias them). A guest lane sending any authority opcode is refused with EBADF.
  */
-export const AuthorityOpcode = objectFreeze({
+export const AuthorityOpcode = {
   /**
    * Authority lanes only. Clone the fds of live process `arg0` that the payload lists as int32
    * values into new record `arg1`, staged under the lane's id. The reply payload holds the
@@ -284,7 +286,9 @@ export const AuthorityOpcode = objectFreeze({
    * `slotTableSab` and rebinding `parentLaneId` iff still bound to `childContextKey`.
    */
   FORK_EXIT_CHILD: 0x105,
-} as const);
+} as const;
+// Frozen in place for the same reason as VfsOpcode.
+objectFreeze(AuthorityOpcode);
 
 export const StageContextFlagBit = objectFreeze({
   SAME_TASK: 1 << 0,
