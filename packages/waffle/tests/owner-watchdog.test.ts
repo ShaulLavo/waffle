@@ -363,12 +363,16 @@ test("the watchdog's fault reaches every guest of the harness, in every director
   const second = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   expect(second.directory).not.toBe(first.directory);
   const { owner, channel: open } = await started(first, { thread: true, hangCap: HANG_CAP });
-  // Both requests go to lanes the owner does not scan. The blocked guest's lane is registered
-  // first, so the watchdog's verdict names it; the parked async guest lives in the other
-  // directory.
+  // Both requests go to lanes the owner does not scan. Wait until the async guest in the other
+  // directory has published its request and parked before blocking the test thread, and attach
+  // its rejection handler immediately so a fault during the wake wait never goes unhandled.
   const blocked = parentClient(first, open(first, { lost: true }));
-  const parked = parentClient(second, open(second, { lost: true }));
-  const waiting = parked.spawnAsync(1, fixtureSpawnRequest());
+  const parkedChannel = open(second, { lost: true });
+  const parked = parentClient(second, parkedChannel);
+  const waiting = parked
+    .spawnAsync(1, fixtureSpawnRequest())
+    .catch((error: ProcessError) => error.errno);
+  while (requestOf(parkedChannel) === 0) await Promise.resolve();
   // The other directory's wake word: a guest parked there wakes only when it changes.
   const wake = new Int32Array(second.directory, 4, 1);
   const before = Atomics.load(wake, 0);
@@ -377,6 +381,6 @@ test("the watchdog's fault reaches every guest of the harness, in every director
   const capped = Date.now() + 10_000;
   while (Atomics.load(wake, 0) === before && Date.now() < capped) await Bun.sleep(20);
   expect(Atomics.load(wake, 0)).not.toBe(before);
-  expect(await waiting.catch((error: ProcessError) => error.errno)).toBe(29);
+  expect(await waiting).toBe(29);
   expect(() => owner.dispose()).toThrow("stayed PENDING");
 }, 30_000);
