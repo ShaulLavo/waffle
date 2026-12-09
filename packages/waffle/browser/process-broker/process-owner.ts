@@ -271,6 +271,12 @@ export class ProcessOwnerHost {
   >();
   /** One-shot witnesses fired once the owner drops an image's backing (e.g. `parkLane`), or fails exit proof (`false`). */
   private readonly imageSettledHooks = new Map<number, (proven: boolean) => void>();
+  /**
+   * Retirements the owner Worker was asked to acknowledge: each resolves on its `image-settled`,
+   * or once this owner can no longer reach the image (fault, disposal, exit), since a Worker
+   * stopped with the reply still queued never delivers it.
+   */
+  private readonly retireAcks = new Map<number, ReturnType<typeof Promise.withResolvers<void>>>();
   private readonly pendingHostTty = new Map<
     number,
     { resolve(value: unknown): void; reject(error: unknown): void }
@@ -764,7 +770,11 @@ export class ProcessOwnerHost {
     if (entry.guest === "unmapped") this.releaseArea(entry.area);
   }
 
-  retireImage(key: number): void {
+  /**
+   * Retire image `key`. Returns the owner's acknowledgement when the owner Worker was asked,
+   * undefined when this owner can no longer reach the image (see `retireAcks`).
+   */
+  retireImage(key: number): Promise<void> | undefined {
     this.liveCommands.delete(key);
     this.closePageAttachmentPorts(key);
     this.rejectHostWaiters(new ProcessError(ProcessErrno.SRCH, "command image has retired"), key);
@@ -773,8 +783,24 @@ export class ProcessOwnerHost {
     // its real stop, reported through `imageStopped`.
     if (!this.guestLanes.has(key)) this.joins.stopSettled(key);
     this.settleImageArea(key);
-    if (!unsent && !this.faulted && !this.disposed && this.ownerBackings.has(key))
-      this.post({ type: OwnerControlType.RETIRE_IMAGE, key });
+    if (unsent || this.faulted || this.disposed || !this.ownerBackings.has(key)) return undefined;
+    const pending = this.retireAcks.get(key);
+    if (pending) return pending.promise;
+    const ack = Promise.withResolvers<void>();
+    this.retireAcks.set(key, ack);
+    this.post({ type: OwnerControlType.RETIRE_IMAGE, key });
+    return ack.promise;
+  }
+
+  private acknowledgeRetire(key: number): void {
+    this.retireAcks.get(key)?.resolve();
+    this.retireAcks.delete(key);
+  }
+
+  /** This owner can no longer reach any image: every pending retirement is acknowledged. */
+  private releaseRetireAcks(): void {
+    for (const ack of this.retireAcks.values()) ack.resolve();
+    this.retireAcks.clear();
   }
 
   /** Remove an unsent image registration (and any queued notices for it) and settle it locally. */
@@ -914,6 +940,7 @@ export class ProcessOwnerHost {
     this.disposed = true;
     this.dropQueued();
     this.tryStopWorker();
+    this.releaseRetireAcks();
     const error = new ProcessError(29, "process owner is disposed");
     this.releaseJoins(error);
     this.rejectHostWaiters(error);
@@ -1411,6 +1438,7 @@ export class ProcessOwnerHost {
         this.options.onForkDisposed?.(message.key, message.pid);
         return;
       case OwnerPageType.IMAGE_SETTLED:
+        this.acknowledgeRetire(message.key);
         this.dropImageBacking(message.key);
         this.options.onImageSettled?.(message.key);
         return;
@@ -1616,6 +1644,7 @@ export class ProcessOwnerHost {
   private enterFault(error: unknown): void {
     if (this.faulted || this.disposed) return;
     this.faulted = error;
+    this.releaseRetireAcks();
     const directories = new Set<SharedArrayBuffer>();
     const parks = new Set<SharedArrayBuffer>();
     for (const held of this.ownerBackings.values()) {

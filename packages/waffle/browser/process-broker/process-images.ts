@@ -1073,24 +1073,12 @@ export class ProcessImages {
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
   ): OwnerRegistration | undefined {
-    const settled = Promise.withResolvers<void>();
     const owner = registerOwnerWithThreadPark(child.threadPark, (extra) =>
-      this.host.processOwnerImage(
-        transport,
-        filesystem,
-        extra && {
-          ...extra,
-          onSettled: (proven) => {
-            extra.onSettled(proven);
-            settled.resolve();
-          },
-        },
-      ),
+      this.host.processOwnerImage(transport, filesystem, extra),
     );
     if (!owner) return undefined;
-    if (!child.threadPark) settled.resolve();
     child.ownerImage = owner.key;
-    return { ...owner, settled: settled.promise };
+    return owner;
   }
   private childMessage<T extends RuntimeWorkerRequest>(
     child: RuntimeChild,
@@ -1273,19 +1261,26 @@ export class ProcessImages {
    * Revoke the main image's attachments (socket lane, filesystem lane, owner area, park wake).
    * Every call returns the one settlement, which the image fence and the physical stop join.
    */
+  /**
+   * The image fence's step of the revocation: its filesystem lane's quiescence. The owner's
+   * acknowledgement is joined by the stop, before terminate, never by the fence: an owner
+   * request still in flight may need the fence to finish.
+   */
+  private filesystemRevoked(child: RuntimeChild): void | Promise<void> {
+    void this.revokeAttachments(child);
+    return (
+      child.attachments?.revoked(AttachmentName.FS, MAIN_THREAD.tid) ?? this.quiesceChild(child)
+    );
+  }
   private revokeAttachments(child: RuntimeChild): Promise<void> | undefined {
     const attachments = child.attachments;
     if (child.revocation || !attachments) return child.revocation;
-    let settlement: Promise<void>;
-    try {
-      settlement = attachments.revoke(MAIN_THREAD);
-    } catch (error) {
-      this.host.report(error);
-      settlement = attachments.revoke(MAIN_THREAD);
-    }
-    return (child.revocation = settlement.then(() => {
+    const revocation = (child.revocation = attachments.revoke(MAIN_THREAD).then(() => {
       child.revoked = true;
     }));
+    // A failed step fails the fence and the stop that join it; a revocation hook only starts it.
+    revocation.catch(() => {});
+    return revocation;
   }
   private disposeNetwork(child: RuntimeChild): void {
     this.settlePorts(child);
@@ -1423,7 +1418,7 @@ export class ProcessImages {
     pending.push(
       child.threads
         ? child.threads.then((owner) => (owner ? owner.fence() : this.quiesceChild(child)))
-        : (this.revokeAttachments(child) ?? this.quiesceChild(child)),
+        : this.filesystemRevoked(child),
     );
     if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
       pending.push(this.options.filesystem.quiesce(controller.filesystem));

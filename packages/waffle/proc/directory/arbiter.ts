@@ -16,11 +16,13 @@ export const ArbiterState = objectFreeze({
   EXITING: 1 << 30,
 } as const);
 
+/** Bits below the state bits: `EXECING`'s thread id or `EXITING`'s selection. */
+const PAYLOAD_BITS = 29;
 /** Thread ids are positive and below `2^29` (the wasi-threads limit), so they fit the payload. */
-export const THREAD_ID_LIMIT = 1 << 29;
-const PAYLOAD_MASK = THREAD_ID_LIMIT - 1;
+export const THREAD_ID_LIMIT = 1 << PAYLOAD_BITS;
 /** Selections are nonzero and below `2^29`: `EXITING`'s payload. */
-export const SELECTION_LIMIT = THREAD_ID_LIMIT;
+export const SELECTION_LIMIT = 1 << PAYLOAD_BITS;
+const PAYLOAD_MASK = (1 << PAYLOAD_BITS) - 1;
 const KIND_MASK = ArbiterState.EXECING | ArbiterState.EXITING;
 /** The thread id of a process's initial thread; secondary threads count up from here. */
 export const MAIN_THREAD_ID = 1;

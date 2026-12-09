@@ -84,6 +84,8 @@ export const AttachmentName = Object.freeze({
 export class ThreadAttachmentEpoch {
   readonly #providers: ProviderState[];
   readonly #settlements = new Map<number, Promise<void>>();
+  /** Per thread, each revoked provider's own settlement. */
+  readonly #providerSettlements = new Map<number, Map<string, Promise<void>>>();
   #retired = false;
 
   constructor(
@@ -129,35 +131,47 @@ export class ThreadAttachmentEpoch {
   /**
    * Revoke every attachment of `thread` and settle them. Settlement never waits for anything
    * that needs the thread's own stop (pins drop on the stop witness, in `detach`). Every
-   * provider is revoked even when one throws; the first synchronous refusal is rethrown so the
-   * revoker reports it, and a later call returns the same settlement.
+   * provider is revoked even when one refuses; once all settled, the settlement rejects with
+   * the refusals, synchronous or not, so a fence that joins it fails as the failed step would.
+   * A later call returns the same settlement.
    */
   revoke(thread: AttachedThread): Promise<void> {
     const settled = this.#settlements.get(thread.tid);
     if (settled) return settled;
-    const pending: Promise<void>[] = [];
-    const errors: unknown[] = [];
+    const byProvider = new Map<string, Promise<void>>();
     for (const state of this.#providers) {
       const entry = state.threads.get(thread.tid);
       if (entry?.step !== AttachmentStep.ATTACHED) continue;
       entry.step = AttachmentStep.REVOKED;
+      let settled: Promise<void>;
       try {
-        pending.push(Promise.resolve(state.provider.revoke(thread)).catch(this.report));
+        settled = Promise.resolve(state.provider.revoke(thread));
       } catch (error) {
-        errors.push(error);
+        settled = Promise.reject(error);
       }
+      // The whole settlement carries the failure; a joined provider settlement rethrows it.
+      settled.catch(() => {});
+      byProvider.set(state.provider.name, settled);
     }
-    const settlement = Promise.all(pending).then(() => {});
+    const settlement = Promise.allSettled(byProvider.values()).then(rejectRevokeFailures);
     this.#settlements.set(thread.tid, settlement);
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, "thread attachment revoke failed");
+    this.#providerSettlements.set(thread.tid, byProvider);
     return settlement;
+  }
+
+  /**
+   * The settlement of `provider`'s revocation of `thread`, once `revoke` ran and the provider
+   * was attached: a fence that needs one step (the filesystem's quiescence) joins it alone.
+   */
+  revoked(provider: string, tid: number): Promise<void> | undefined {
+    return this.#providerSettlements.get(tid)?.get(provider);
   }
 
   /** The thread can no longer reach its attachments: each detaches; closes run when due. */
   detach(thread: AttachedThread, witness: DetachWitness): void {
     for (const state of this.#providers) this.#detachOne(state, thread.tid, witness);
     this.#settlements.delete(thread.tid);
+    this.#providerSettlements.delete(thread.tid);
   }
 
   /** No thread attaches after this; each provider closes once its last thread detached with proof. */
@@ -251,6 +265,14 @@ function yieldTurn(): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
   setTimeout(resolve, 0);
   return promise;
+}
+
+function rejectRevokeFailures(results: readonly PromiseSettledResult<void>[]): void {
+  const errors = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason as unknown] : [],
+  );
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "thread attachment revoke failed");
 }
 
 /** Whether a detach witness proves the thread's Worker can no longer map the resource. */
@@ -356,14 +378,17 @@ export function socketAttachment(
 export interface OwnerRegistration {
   readonly key: number;
   readonly channel: ProcessOwnerChannel;
-  /** Settles once the owner acknowledged the image's retirement (or the owner is gone). */
-  readonly settled: Promise<void>;
 }
 
 export interface OwnerAttachmentHost {
   /** Register the image's request area and doorbell key; undefined when the root has no owner. */
   register(): OwnerRegistration | undefined;
-  retire(key: number): void;
+  /**
+   * Close the image to new claims. Returns the owner's acknowledgement: it settles once the
+   * owner dropped the image's park and permit views and finished its accepted requests, or once
+   * the owner can no longer reach the image. Undefined when it already cannot.
+   */
+  retire(key: number): Promise<void> | undefined;
   stopped(key: number, proven: boolean): void;
 }
 
@@ -375,11 +400,7 @@ export function ownerAttachment(
     name: AttachmentName.OWNER,
     attach: () => (owner = host.register()),
     // Settles only after the owner closed the image to new claims and finished accepted ones.
-    revoke: () => {
-      if (!owner) return;
-      host.retire(owner.key);
-      return owner.settled;
-    },
+    revoke: () => (owner ? host.retire(owner.key) : undefined),
     detach: (_thread, witness) => {
       if (!owner) return;
       if (witness !== DetachWitness.UNPOSTED) {

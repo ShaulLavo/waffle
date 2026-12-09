@@ -689,7 +689,7 @@ describe("thread attachment lifecycle", () => {
           register: () => {
             throw new Error("owner refused");
           },
-          retire() {},
+          retire: () => false,
           stopped() {},
         }),
       ],
@@ -800,7 +800,7 @@ describe("thread attachment lifecycle", () => {
     expect(graphics.closes).toBe(1);
   });
 
-  test("a synchronous revoke refusal is rethrown after every provider was revoked", () => {
+  test("a synchronous revoke refusal rejects the settlement after every provider was revoked", async () => {
     const revoked: string[] = [];
     const provider = (name: string, refuse: boolean): ThreadAttachmentProvider => ({
       name,
@@ -817,8 +817,10 @@ describe("thread attachment lifecycle", () => {
       () => {},
     );
     epoch.attach({ tid: 1 });
-    expect(() => epoch.revoke({ tid: 1 })).toThrow("fs revoke failed");
+    const settlement = epoch.revoke({ tid: 1 });
     expect(revoked).toEqual(["fs", "owner"]);
+    expect(epoch.revoke({ tid: 1 })).toBe(settlement);
+    await expect(settlement).rejects.toThrow("fs revoke failed");
   });
 });
 

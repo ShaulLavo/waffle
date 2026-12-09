@@ -120,7 +120,8 @@ export interface ImageHost {
     filesystem: FilesystemIdentity,
     extra?: OwnerImageExtra,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
-  retireProcessOwnerImage(key: number): void;
+  /** The owner's acknowledgement of the retirement; see `OwnerAttachmentHost.retire`. */
+  retireProcessOwnerImage(key: number): Promise<void> | undefined;
   /** The launched image's Worker stop settled (terminate returned); close its attachment join. */
   processOwnerImageStopSettled(key: number): void;
   /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
