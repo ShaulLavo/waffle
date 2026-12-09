@@ -244,10 +244,19 @@ async function provenGroup(leader: BrowserLeader): Promise<ProcessHandle[] | und
   }
 }
 
-function unproven(leader: BrowserLeader, live: readonly number[]): Error {
-  return new Error(
-    `Browser leader ${leader.pid} is gone, so processes ${live.join(", ")} in its group cannot be proven to be the browser's; none was signalled`,
-  );
+/**
+ * The browser's leader is gone while processes remain in its group. They cannot be proven to be
+ * the browser's, so none was signalled.
+ */
+export class UnprovenGroupError extends Error {
+  constructor(
+    readonly leader: number,
+    readonly live: readonly number[],
+  ) {
+    super(
+      `Browser leader ${leader} is gone, so processes ${live.join(", ")} in its group cannot be proven to be the browser's; none was signalled`,
+    );
+  }
 }
 
 function sendAll(handles: readonly ProcessHandle[], signal: NodeJS.Signals): string[] {
@@ -272,7 +281,7 @@ export async function signalGroup(
   const handles = await provenGroup(leader);
   if (!handles) {
     const live = await liveInGroup(leader.pid);
-    if (live.length) throw unproven(leader, live);
+    if (live.length) throw new UnprovenGroupError(leader.pid, live);
     return new SignalledGroup(leader.pid, []);
   }
   const failures =

@@ -10,6 +10,7 @@ import {
   leaderAt,
   liveInGroup,
   signalGroup,
+  UnprovenGroupError,
   type BrowserLeader,
   type BrowserProcessTree,
   type Signalled,
@@ -337,9 +338,10 @@ describe("browser close escalation", () => {
         fake.leader.kill("SIGKILL");
         await fake.leader.exited;
         const owner = hungOwner(fake.tree);
-        const failures = await closeBrowserResources(noContexts(), new Set([owner]), 200);
+        const failures = await closeBrowserResources(noContexts(), new Set([owner]), 200, 200);
         expect(failures).toHaveLength(1);
         const failure = failures[0] as Error;
+        expect(failure.message).toContain("Process browser orphans did not exit within 200 ms");
         expect(failure.message).toContain(`cannot be proven to be the browser's`);
         expect(String(failure.cause)).toContain("did not settle during teardown");
         expect(owner.stopped).toBe(false);
@@ -544,6 +546,46 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
     expect(String((failure as Error).cause)).toContain("did not settle during teardown");
     expect(owner.stopped).toBe(false);
   }, 15_000);
+
+  /** A process table whose leader is gone and whose one orphan exits after `exitsAfter` reads. */
+  function orphanTree(exitsAfter: number) {
+    let reads = 0;
+    let signals = 0;
+    const orphan = 4242;
+    const tree: BrowserProcessTree = {
+      recorded: true,
+      members: async () => (reads++ < exitsAfter ? [orphan] : []),
+      kill: async () => {
+        signals++;
+        throw new UnprovenGroupError(4200, [orphan]);
+      },
+      describe: async (pids) =>
+        `    PID    PPID    PGID STAT WCHAN    ELAPSED COMMAND\n  ${pids.join(",")}       1    4200 ILl  do_exit       12 WPEWebProcess`,
+    };
+    return { tree, signals: () => signals };
+  }
+  test("an orphan that exits after its leader within the bound confirms teardown unsignalled", async () => {
+    const { tree, signals } = orphanTree(3);
+    const owner = hungOwner(tree);
+    await stopBrowserResource(new Set([owner]), owner, 50, 5000);
+    expect(owner.stopped).toBe(true);
+    expect(signals()).toBe(1);
+    expect(printed()).toContain("the leader had exited and 4242 exited without a signal");
+  });
+  test("an orphan still running past the bound fails teardown with its listing", async () => {
+    const { tree, signals } = orphanTree(Infinity);
+    const owner = hungOwner(tree);
+    const failure = await stopBrowserResource(new Set([owner]), owner, 50, 300).catch(
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    expect(message).toContain("Process browser orphans did not exit within 300 ms");
+    expect(message).toContain("Browser leader 4200 is gone, so processes 4242");
+    expect(message).toContain("4242       1    4200 ILl  do_exit");
+    expect(String((failure as Error).cause)).toContain("did not settle during teardown");
+    expect([owner.stopped, signals()]).toEqual([false, 1]);
+  });
 
   test("a failed signal fails teardown with the hang as its cause", async () => {
     const owner = hungOwner({
