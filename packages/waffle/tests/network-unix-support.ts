@@ -20,9 +20,9 @@ export class Guest {
   readonly requests: unknown[] = [];
   readonly replies: Promise<number[]>[] = [];
   private forward(request: NetRequest): void {
-    const { ...captured } = request;
+    const captured: { [field: string]: unknown; reply?: unknown } = { ...request };
     if ("reply" in request) {
-      Reflect.deleteProperty(captured, "reply");
+      delete captured.reply;
       const cells = new Int32Array(request.reply);
       this.replies.push(
         (async () => {

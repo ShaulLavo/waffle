@@ -1135,8 +1135,12 @@ stop cancel every active timer handle.
   `ITIMER_REAL` (`0`), writing/reading a 32-byte little-endian `waffle_raw_itimerval`
   (`interval_sec: i64`, `interval_usec: i64`, `value_sec: i64`, `value_usec: i64`). `ITIMER_VIRTUAL`
   (`1`) and `ITIMER_PROF` (`2`) return `-ENOTSUP`; other values return `-EINVAL`. `ITIMER_REAL`
-  expiry delivers ordinary `SIGALRM`. In Phase 1 fork child mode, `itimer_get` and disarming
-  `itimer_set` report zero without touching parent timers; arming returns `-ENOSYS`.
+  expiry delivers ordinary `SIGALRM`. Once the deadline passes, an armed timer reads 1 µs until
+  ProcessOwner processes the expiration, as on Linux. After that, a one-shot timer reads 0 and a
+  periodic one reads the time to its next deadline. Expiry follows ordinary signal rules: a blocked
+  `SIGALRM` stays pending even when ignored, and an unblocked ignored one is discarded. In Phase 1
+  fork child mode, `itimer_get` and disarming `itimer_set` report zero without touching parent
+  timers; arming returns `-ENOSYS`.
 - `runtime_proc.timer_create(clockid: i32, notify: i32, signo: i32, sival_lo: u32, sival_hi: u32, out_id_ptr: u32) -> i32`:
   creates a per-process POSIX timer (up to 64 active per logical process; `-EAGAIN` when full) on
   `CLOCK_REALTIME` (`0`) or `CLOCK_MONOTONIC` (`1`), writing a positive `i32` timer ID to
@@ -1149,7 +1153,9 @@ stop cancel every active timer handle.
   POSIX timer using a 32-byte `waffle_raw_itimerspec` (`interval_sec: i64`, `interval_nsec: i32`,
   4-byte pad, `value_sec: i64`, `value_nsec: i32`, 4-byte pad). Only `TIMER_ABSTIME` (`1`) is
   valid in `flags`. Relative arming uses ProcessOwner's clock; `TIMER_ABSTIME` on `CLOCK_MONOTONIC`
-  aligns the guest Worker's monotonic origin against ProcessOwner. Each timer queues at most one
+  aligns the guest Worker's monotonic origin against ProcessOwner. Past its deadline, a
+  `SIGEV_SIGNAL` timer reads 1 ns until ProcessOwner processes the expiration, and a periodic
+  `SIGEV_NONE` timer reads the time to its next period. Each timer queues at most one
   pending `SI_TIMER` notification; additional expirations before claim accumulate in the overrun
   counter (clamped to `DELAYTIMER_MAX`), while ignored or default-ignore dispositions reject
   notification without altering `overrunLast`. Timer-generated `SIGCONT` always resumes a stopped
@@ -1717,7 +1723,8 @@ the lowest free number. Socket targets 0, 1 and 2 replace default stdio. `inheri
 
 A socket is a `Stream` with `kind: "socket"`. `fd_kind` returns 5. Both `fd_fdstat_get` and
 `fd_filestat_get` report `SOCKET_STREAM`, filetype 6, or `SOCKET_DGRAM`, filetype 5, for a
-`runtime_net` datagram socket. An inherited descriptor asks the socket owner for its type once. Its rights allow read, write, setting fd
+`runtime_net` datagram socket, in every thread of the process. The kernel publishes the socket type in the
+descriptor's slot, so an inherited descriptor reads it without a request. Its rights allow read, write, setting fd
 flags, filestat, polling and shutdown. Listeners additionally carry `SOCK_ACCEPT`, right bit 29.
 Accepted descriptors receive the listener's current rights without `SOCK_ACCEPT`, with zero inheriting
 rights. Duplicate fds share flags, the handle and its final-close

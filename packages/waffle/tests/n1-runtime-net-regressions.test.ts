@@ -535,44 +535,51 @@ test("R2 P1 #4: router rejects fd-bearing requests with zero descId or zero slot
 // R2 P1 #5: Worker validates grant slotIncarnation on adoption
 // ---------------------------------------------------------------------------
 
+/** Install a new Unix stream socket into `pid`'s kernel descriptor table. */
+async function installUnixSocket(h: NetTestHarness, pid: number) {
+  const bridge = h.fs.socketKernelBridge();
+  const ctx = await bridge.getProcessContext(pid);
+  const endpoint = h.sockets.createSocket(NET_DOMAIN_UNIX, NET_TYPE_STREAM, 0);
+  if ("error" in endpoint) throw new Error("socket create failed");
+  const [installed] = await bridge.installSocketFds({
+    contextKey: ctx.contextKey,
+    contextIncarnation: ctx.contextIncarnation,
+    ownerToken: 1,
+    endpoints: [
+      {
+        endpointId: endpoint.id,
+        datagram: false,
+        cloexec: false,
+        nonBlock: false,
+        rights: 0xffffn,
+      },
+    ],
+  });
+  return { endpoint, installed: installed! };
+}
+
 test("R2 P1 #5: adoptKernelFd and runtime_net.socket reject stale slotIncarnation without touching replacement", async () => {
   const h = await createNetHarness();
   const identity = h.fs.createIdentity();
   const conn = h.fs.connect(identity);
   const vfs = new VfsRuntimeClient(conn);
   try {
-    const bridge = h.fs.socketKernelBridge();
-    const ctx = await bridge.getProcessContext(identity.pid);
-    const ep1 = h.sockets.createSocket(NET_DOMAIN_UNIX, NET_TYPE_STREAM, 0);
-    if ("error" in ep1) throw new Error("socket create failed");
-    const [inst1] = await bridge.installSocketFds({
-      contextKey: ctx.contextKey,
-      contextIncarnation: ctx.contextIncarnation,
-      ownerToken: 1,
-      endpoints: [{ endpointId: ep1.id, cloexec: false, nonBlock: false, rights: 0xffffn }],
-    });
+    const { installed: inst1 } = await installUnixSocket(h, identity.pid);
     expect(inst1).toBeDefined();
-    const staleFd = inst1!.fd;
-    const staleInc = inst1!.slotIncarnation;
+    const staleFd = inst1.fd;
+    const staleInc = inst1.slotIncarnation;
 
     // Sibling closes staleFd and installs a replacement socket into the same numeric fd slot.
     const h1 = vfs.adoptKernelFd(staleFd, "socket", staleInc);
     vfs.release(h1);
-    const ep2 = h.sockets.createSocket(NET_DOMAIN_UNIX, NET_TYPE_STREAM, 0);
-    if ("error" in ep2) throw new Error("socket create 2 failed");
-    const [inst2] = await bridge.installSocketFds({
-      contextKey: ctx.contextKey,
-      contextIncarnation: ctx.contextIncarnation,
-      ownerToken: 1,
-      endpoints: [{ endpointId: ep2.id, cloexec: false, nonBlock: false, rights: 0xffffn }],
-    });
-    expect(inst2!.fd).toBe(staleFd);
-    expect(inst2!.slotIncarnation).not.toBe(staleInc);
+    const { endpoint: ep2, installed: inst2 } = await installUnixSocket(h, identity.pid);
+    expect(inst2.fd).toBe(staleFd);
+    expect(inst2.slotIncarnation).not.toBe(staleInc);
 
     // Direct adoptKernelFd with staleInc MUST fail with EBADF and leave inst2 intact!
     expect(() => vfs.adoptKernelFd(staleFd, "socket", staleInc)).toThrow(FilesystemError);
     const liveSlot = readSharedSlot(new Int32Array(identity.slotTable!), staleFd)!;
-    expect(liveSlot.slotIncarnation).toBe(inst2!.slotIncarnation);
+    expect(liveSlot.slotIncarnation).toBe(inst2.slotIncarnation);
     expect(liveSlot.endpointId).toBe(ep2.id);
 
     // runtime_net.socket receiving stale (fd, inc) from client returns EBADF without closing inst2!
@@ -596,7 +603,7 @@ test("R2 P1 #5: adoptKernelFd and runtime_net.socket reject stale slotIncarnatio
     });
     expect(imports.socket!(NET_DOMAIN_UNIX, NET_TYPE_STREAM, 0, 0)).toBe(EBADF);
     expect(readSharedSlot(new Int32Array(identity.slotTable!), staleFd)!.slotIncarnation).toBe(
-      inst2!.slotIncarnation,
+      inst2.slotIncarnation,
     );
   } finally {
     vfs.dispose();
@@ -1017,18 +1024,9 @@ test("R3 P1 #5: sibling slot replacement after adoption is rejected by Descripto
   const conn = h.fs.connect(identity);
   const vfs = new VfsRuntimeClient(conn);
   try {
-    const bridge = h.fs.socketKernelBridge();
-    const ctx = await bridge.getProcessContext(identity.pid);
-    const ep1 = h.sockets.createSocket(NET_DOMAIN_UNIX, NET_TYPE_STREAM, 0);
-    if ("error" in ep1) throw new Error("socket create 1 failed");
-    const [inst1] = await bridge.installSocketFds({
-      contextKey: ctx.contextKey,
-      contextIncarnation: ctx.contextIncarnation,
-      ownerToken: 1,
-      endpoints: [{ endpointId: ep1.id, cloexec: false, nonBlock: false, rights: 0xffffn }],
-    });
-    const fd = inst1!.fd;
-    const inc1 = inst1!.slotIncarnation;
+    const { installed: inst1 } = await installUnixSocket(h, identity.pid);
+    const fd = inst1.fd;
+    const inc1 = inst1.slotIncarnation;
 
     // Adopt handle h1 while inc1 is live, and construct KernelSocketStream locking grant inc1.
     const h1 = vfs.adoptKernelFd(fd, "socket", inc1);
@@ -1054,16 +1052,9 @@ test("R3 P1 #5: sibling slot replacement after adoption is rejected by Descripto
     // Sibling closes fd (via its own handle) and installs ep2 (inc2) into the SAME numeric fd!
     const siblingHandle = vfs.adoptKernelFd(fd, "socket", inc1);
     vfs.release(siblingHandle);
-    const ep2 = h.sockets.createSocket(NET_DOMAIN_UNIX, NET_TYPE_STREAM, 0);
-    if ("error" in ep2) throw new Error("socket create 2 failed");
-    const [inst2] = await bridge.installSocketFds({
-      contextKey: ctx.contextKey,
-      contextIncarnation: ctx.contextIncarnation,
-      ownerToken: 1,
-      endpoints: [{ endpointId: ep2.id, cloexec: false, nonBlock: false, rights: 0xffffn }],
-    });
-    expect(inst2!.fd).toBe(fd);
-    expect(inst2!.slotIncarnation).not.toBe(inc1);
+    const { endpoint: ep2, installed: inst2 } = await installUnixSocket(h, identity.pid);
+    expect(inst2.fd).toBe(fd);
+    expect(inst2.slotIncarnation).not.toBe(inc1);
 
     // 1. inspectHandle and readSlot on h1 reject mismatched inc2!
     expect(vfs.descriptorControl.inspectHandle(h1)?.snapshot).toBeUndefined();
@@ -1088,7 +1079,7 @@ test("R3 P1 #5: sibling slot replacement after adoption is rejected by Descripto
     // 4. Releasing h1 leaves sibling's inc2 untouched and open!
     vfs.release(h1);
     const liveSlot = readSharedSlot(new Int32Array(identity.slotTable!), fd)!;
-    expect(liveSlot.slotIncarnation).toBe(inst2!.slotIncarnation);
+    expect(liveSlot.slotIncarnation).toBe(inst2.slotIncarnation);
     expect(liveSlot.endpointId).toBe(ep2.id);
   } finally {
     vfs.dispose();
