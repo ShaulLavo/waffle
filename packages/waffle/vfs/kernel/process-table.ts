@@ -150,6 +150,8 @@ export interface StageContextRequest {
   readonly preopens?: readonly StagePreopenSpec[];
   /** When set, clone ONLY these parent kernel fds at their original numbers (exact staging). */
   readonly sourceFds?: readonly number[];
+  /** `sourceFds` are fds to keep: any kind, and one the parent does not hold is skipped. */
+  readonly heldFds?: boolean;
   /** Initial staged guest-fd table for `/dev/fd/N` and `/dev/std*` open-action resolution. */
   readonly guestFds?: readonly StageGuestFdSpec[];
   /** Whether the filesystem exposes virtual `/etc/machine-id`. */
@@ -445,10 +447,7 @@ export class KernelProcessTable {
       }
     }
     const childTaskPid = req.sameTask ? parent.taskPid : (req.taskPid ?? req.childPid);
-    const childFds =
-      req.sourceFds !== undefined
-        ? parent.fds.cloneSelectedExact(req.childPid, req.sourceFds, { lockOwnerPid: childTaskPid })
-        : parent.fds.cloneForFork(req.childPid, { lockOwnerPid: childTaskPid });
+    const childFds = cloneStageFds(parent.fds, req, childTaskPid);
     childFds.setStaged(true);
     let childCwd: RetainedDirRef | undefined;
     let staged: KernelProcessState;
@@ -1516,4 +1515,16 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
     }
   }
+}
+
+/** The staged child's first descriptor table: the selected parent fds, or all of them for a fork. */
+function cloneStageFds(
+  parentFds: ProcessFdTable,
+  req: StageContextRequest,
+  childTaskPid: number,
+): ProcessFdTable {
+  const options = { lockOwnerPid: childTaskPid };
+  if (req.sourceFds === undefined) return parentFds.cloneForFork(req.childPid, options);
+  if (req.heldFds) return parentFds.cloneHeld(req.childPid, req.sourceFds, options);
+  return parentFds.cloneSelectedExact(req.childPid, req.sourceFds, options);
 }

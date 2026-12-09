@@ -62,7 +62,9 @@ import { memoryViews } from "./memory-views.js";
 import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
+import { DeviceEndpoint, SlotKind } from "./slot-kind.js";
 import {
+  createNullDevice,
   MACHINE_ID_FILE_SIZE,
   MACHINE_ID_INO,
   readVirtualFileBytes,
@@ -239,10 +241,20 @@ export class Wasi {
       reserved.add(fd);
     }
     this.descriptors.attachKernelControl(opts.fs.descriptorControl);
+    if (opts.endpoints) this.descriptors.shareEndpoints(opts.endpoints);
+    // A `/dev/null` slot another lane opened is the same device here.
+    this.descriptors.setSlotMaterializer(SlotKind.DEVICE, (slot) =>
+      slot.endpointId === DeviceEndpoint.NULL ? createNullDevice() : undefined,
+    );
+    // The kernel never allocates the host-call number, so no descriptor can collide with it.
+    if (opts.hostCallFd !== undefined) this.descriptors.reserve(opts.hostCallFd);
     this.args = opts.args.map((a) => encoder.encode(`${a}\0`));
     this.env = Object.entries(opts.env).map(([k, v]) => encoder.encode(`${k}=${v}\0`));
     for (const which of [0, 1, 2] as const) {
-      if (opts.stdio?.[which] === null) continue;
+      // A binding installs a reserved number, and a number the process already holds (a staged
+      // slot, or a sibling lane's) is that descriptor: the default terminal takes neither.
+      if (opts.stdio?.[which] === null || reserved.has(which)) continue;
+      if (this.descriptors.occupied(which)) continue;
       this.descriptors.openAt(
         which,
         opts.stdio?.[which] ?? {
@@ -276,7 +288,7 @@ export class Wasi {
     // bounded by the occupied prefix rather than by a sparse high descriptor.
     let fd = 3;
     for (const [name, path] of preopens) {
-      while (reserved.has(fd) || this.descriptors.get(fd)) {
+      while (reserved.has(fd) || this.descriptors.occupied(fd)) {
         if (fd === MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
         fd++;
       }
@@ -623,11 +635,10 @@ export class Wasi {
     try {
       const output = this.view();
       if (out + 4 > output.byteLength) return EFAULT;
-      next = this.descriptors.add(
-        new OpenDescription(accepted, release),
-        { rightsBase: entry.rightsBase & ~RIGHT_SOCK_ACCEPT, rightsInheriting: 0n },
-        this.opts.hostCallFd,
-      );
+      next = this.descriptors.add(new OpenDescription(accepted, release), {
+        rightsBase: entry.rightsBase & ~RIGHT_SOCK_ACCEPT,
+        rightsInheriting: 0n,
+      });
       output.setUint32(out, next, true);
       this.opts.signalDispatcher?.dispatchAfterEffect();
       return SUCCESS;

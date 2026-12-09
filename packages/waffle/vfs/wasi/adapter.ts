@@ -53,7 +53,6 @@ import type { SlotDescription } from "../kernel/ofd.js";
 import type { DirectoryEntry as VfsDirectoryEntry, PathStat } from "../types.js";
 import {
   canonical,
-  createVfsDescriptorControl,
   createVfsLockAdapter,
   createVfsWatchAdapter,
   encodeIntentOpenFlags,
@@ -69,6 +68,7 @@ import {
   type OpenedFd,
   type RelativeOpenOptions,
 } from "./adapter-helpers.js";
+import { createVfsDescriptorControl } from "./descriptor-control.js";
 import { resolveCooperativePath } from "./cooperative.js";
 import { bindSocketAt, connectSocketAt, unlinkSocketAt } from "./socket-paths.js";
 import { FileContentCache } from "./file-content-cache.js";
@@ -178,14 +178,19 @@ export class VfsWasiFileSystem implements FileSystem {
         if (rec?.kind === "open") this.dropIncarnationCaches(rec.fd);
         this.handles.delete(handle);
       },
-      adoptDuplicatedFd: (fd, nodeKind) => this.registerOpen(this.adoptFd(fd), nodeKind, 1),
-      replaceAfterDup2: (dstHandle, newFd, nodeKind) => {
-        const prev = this.handles.get(dstHandle);
-        if (prev?.kind === "open") {
-          this.dropIncarnationCaches(prev.fd);
-          this.handles.delete(dstHandle);
-        }
-        return this.registerOpen(this.adoptFd(newFd), nodeKind, 1);
+      adoptDuplicatedFd: (fd, nodeKind, description) =>
+        this.registerOpen(this.adoptFd(fd), nodeKind, 1, description?.slotIncarnation, description),
+      moveOpenHandle: (handle, fd, description) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind !== "open") return;
+        // The directory is the same one at a new number: its scoped caches move with it.
+        const scope = this.incarnations.get(rec.fd);
+        this.incarnations.delete(rec.fd);
+        if (scope !== undefined) this.incarnations.set(fd, scope);
+        rec.fd = fd;
+        rec.slotIncarnation = description.slotIncarnation;
+        rec.description = description;
+        rec.flagStep = undefined;
       },
     });
     this.watches = createVfsWatchAdapter(this.client, (handle) => this.requireOpenFd(handle));
@@ -230,7 +235,11 @@ export class VfsWasiFileSystem implements FileSystem {
     const cached = this.preopens.get(key);
     if (cached !== undefined && this.handles.has(cached)) return cached;
     const fd = this.adoptFd(
-      this.client.openSync(encodePathBytes(key), { access: OpenAccess.READ, directory: true }),
+      this.client.openSync(encodePathBytes(key), {
+        access: OpenAccess.READ,
+        directory: true,
+        runtime: true,
+      }),
     );
     const handle = this.registerOpen(fd, "directory");
     this.preopens.set(key, handle);
@@ -267,6 +276,7 @@ export class VfsWasiFileSystem implements FileSystem {
       create: true,
       truncate: true,
       mode: 0o644,
+      runtime: true,
     });
     try {
       if (bytes.byteLength > 0) this.client.writevSync(fd, [bytes], 0n);
@@ -1308,6 +1318,7 @@ export class VfsWasiFileSystem implements FileSystem {
       const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
         access: OpenAccess.READ,
         directory: true,
+        runtime: true,
         rooted: rec.rooted,
       }).fd;
       this.handles.set(handle, {
@@ -1324,6 +1335,7 @@ export class VfsWasiFileSystem implements FileSystem {
       const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
         access: OpenAccess.READ,
         directory: true,
+        runtime: true,
         noFollow: !rec.follow,
         rooted: rec.rooted,
       }).fd;

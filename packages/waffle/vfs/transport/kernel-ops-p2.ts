@@ -116,21 +116,34 @@ function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest)
   const proc = host.processTable.requireProcess(pid);
   const oldFd = Number(req.arg0);
   const newFd = Number(req.arg1);
+  const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
+  const installed =
+    (req.flags & Dup2Flag.PARK) !== 0
+      ? proc.fds.park(oldFd, expectedSrcIncarnation)
+      : dup2Into(proc, oldFd, newFd, req, expectedSrcIncarnation);
+  // The reply carries the new slot's exact grant, so the guest binds it without a second call.
+  const length = encodeSlotDescription(proc.fds.describe(installed), host.getPayloadView());
+  host.finishOk(BigInt(installed), length);
+}
+
+function dup2Into(
+  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
+  oldFd: number,
+  newFd: number,
+  req: Phase2OpRequest,
+  expectedSrcIncarnation: number | undefined,
+): number {
   const isDup3 = (req.flags & Dup2Flag.DUP3) !== 0;
   const move = (req.flags & Dup2Flag.MOVE) !== 0;
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const expectedDestIncarnation = Number(req.arg2 & 0xffff_ffffn) || undefined;
-  const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
-  const installed = proc.fds.dup2(oldFd, newFd, {
+  return proc.fds.dup2(oldFd, newFd, {
     cloexec,
     isDup3,
     move,
     ...(expectedSrcIncarnation !== undefined ? { expectedSrcIncarnation } : {}),
     ...(expectedDestIncarnation !== undefined ? { expectedDestIncarnation } : {}),
   });
-  // The reply carries the new slot's exact grant, so the guest binds it without a second call.
-  const length = encodeSlotDescription(proc.fds.describe(installed), host.getPayloadView());
-  host.finishOk(BigInt(installed), length);
 }
 
 /** A guest-supplied expected slot incarnation; `0` accepts any. */

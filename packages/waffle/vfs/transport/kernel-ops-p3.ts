@@ -19,7 +19,7 @@ import {
   type GrantAuthority,
 } from "./slot-description.js";
 import { OpenAccess } from "../../core/open-access.js";
-import { OfdResourceKind } from "../kernel/ofd.js";
+import { OfdResourceKind, type FdSlotReservation } from "../kernel/ofd.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
@@ -165,7 +165,7 @@ async function handleOpenAtCwd(
 ): Promise<void> {
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-  const slot = proc.fds.reserveSlot(0);
+  const slot = reserveOpenSlot(proc, req.flags);
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
   try {
@@ -244,7 +244,7 @@ async function handleOpenAtVfsDir(
     }
   }
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-  const slot = proc.fds.reserveSlot(0);
+  const slot = reserveOpenSlot(proc, req.flags);
   dirOfd.pinIo();
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
@@ -322,4 +322,10 @@ async function readDirectoryPageForOfd(
     );
   }
   throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
+}
+
+/** The slot an `OPENAT` commits into: the runtime band for `OpenFlagBit.RUNTIME`, else lowest free. */
+function reserveOpenSlot(proc: ProcessState, flags: number): FdSlotReservation {
+  if ((flags & OpenFlagBit.RUNTIME) !== 0) return proc.fds.reserveRuntimeSlot();
+  return proc.fds.reserveSlot(0);
 }

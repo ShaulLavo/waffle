@@ -1422,7 +1422,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       netImports,
       host: fs,
       descriptors: wasi.descriptors,
-      hostCallFd,
       getMemory: () => boundMemory,
       checkActive,
       checkFatal,

@@ -100,6 +100,7 @@ export type AuthorityRequest =
       readonly actions: readonly StageFileAction[];
       readonly preopens: readonly StagePreopenSpec[];
       readonly sourceFds?: readonly number[];
+      readonly heldFds?: boolean;
       readonly guestFds?: readonly StageGuestFdSpec[];
       readonly hasMachineId?: boolean;
       readonly includeCwd?: boolean;
@@ -780,6 +781,7 @@ export async function serveAuthorityFrame(
       const hasMachineId = (frame.flags & StageContextFlagBit.HAS_MACHINE_ID) !== 0;
       const hasGuestFds = (frame.flags & StageContextFlagBit.HAS_GUEST_FDS) !== 0;
       const includeCwd = (frame.flags & StageContextFlagBit.INCLUDE_CWD) !== 0;
+      const heldFds = (frame.flags & StageContextFlagBit.HELD_FDS) !== 0;
       const { actions, preopens, sourceFds, guestFds, expectedGrants } = decodeStageContextPayload(
         frame.payload,
         hasSelectedFds,
@@ -798,6 +800,7 @@ export async function serveAuthorityFrame(
         actions,
         preopens,
         ...(sourceFds !== undefined ? { sourceFds } : {}),
+        ...(heldFds ? { heldFds: true } : {}),
         ...(guestFds !== undefined ? { guestFds } : {}),
         ...(hasMachineId ? { hasMachineId: true } : {}),
         includeCwd,

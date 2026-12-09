@@ -312,7 +312,6 @@ export async function prepareKernelSockets(options: {
   readonly netImports: Record<string, (...args: number[]) => number>;
   readonly host: FilesystemClient;
   readonly descriptors: Wasi["descriptors"];
-  readonly hostCallFd: number | undefined;
   readonly getMemory: () => WebAssembly.Memory | undefined;
   readonly checkActive: () => void;
   readonly checkFatal?: () => void;
@@ -331,7 +330,6 @@ export async function prepareKernelSockets(options: {
     connection: options.socketLane,
     host: options.host,
     descriptors: options.descriptors,
-    hostCallFd: options.hostCallFd,
     netImports: options.netImports,
     memory: () => {
       options.checkActive();

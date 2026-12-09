@@ -283,6 +283,25 @@ export function dup2Slot(
   return decodeSlotReply(newFd, reply);
 }
 
+/**
+ * Move slot `fd` (still at `expectedIncarnation`, `0`: any) into the runtime band, freeing its
+ * number, and return the parked slot's description.
+ */
+export function parkSlot(
+  client: VfsGuestClient,
+  fd: number,
+  expectedIncarnation: number,
+): SlotDescription {
+  const reply = client.invokeSync(
+    VfsOpcode.DUP2,
+    Dup2Flag.PARK,
+    BigInt(fd),
+    0n,
+    BigInt(expectedIncarnation >>> 0) << 32n,
+  );
+  return decodeSlotReply(Number(reply.res), reply);
+}
+
 /** Reserve fd `fd` in the lane's process for its lifetime, so the kernel never allocates it. */
 export function reserveSlot(client: VfsGuestClient, fd: number): void {
   const reply = client.invokeSync(VfsOpcode.RESERVE_FD, 0, BigInt(fd), 0n, 0n);

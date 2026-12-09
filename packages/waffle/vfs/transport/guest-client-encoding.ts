@@ -6,6 +6,7 @@ import { decodePathStat } from "./codec.js";
 import {
   FcntlLockCmd,
   NAMESPACE_EPOCH_DISABLED,
+  Dup2Flag,
   OpenFlagBit,
   openOptionFlags,
   ReplyFlagBit,
@@ -71,6 +72,14 @@ export function encodeDupFlags(options?: GuestDupOptions): number {
   return (options?.cloexec ? 1 : 0) | (options?.attenuateWasiBase !== undefined ? 2 : 0);
 }
 
+/** `DUP2` request flags: dup3 semantics and close-on-exec on the new slot. */
+export function encodeDup2Flags(options?: {
+  readonly cloexec?: boolean;
+  readonly isDup3?: boolean;
+}): number {
+  return (options?.isDup3 ? Dup2Flag.DUP3 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+}
+
 export interface GuestOpenOptions {
   readonly access: "read" | "write" | "readwrite";
   readonly create?: boolean;
@@ -83,6 +92,8 @@ export interface GuestOpenOptions {
   readonly cloexec?: boolean;
   readonly nonBlock?: boolean;
   readonly noctty?: boolean;
+  /** Allocate in the runtime band (`OpenFlagBit.RUNTIME`): a runtime-held descriptor. */
+  readonly runtime?: boolean;
   readonly mode?: number;
 }
 
@@ -108,6 +119,7 @@ export function encodeOpenFlags(options: GuestOpenOptions): number {
   if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
   if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
   if (options.noctty) flags |= OpenFlagBit.NOCTTY;
+  if (options.runtime) flags |= OpenFlagBit.RUNTIME;
   return flags;
 }
 

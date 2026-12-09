@@ -1139,8 +1139,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           reap: (identity) => filesystem.reapProcess(identity),
           quiesce: (identity) => filesystem.quiesce(identity),
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
-          stageSuccessor: (source, keptFds, cwd, keptIncarnations, park) =>
-            filesystem.stageSuccessor(source, keptFds, cwd, keptIncarnations, park),
+          stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets) =>
+            filesystem.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets),
           initProcessCwd: (identity, cwd) => filesystem.initProcessCwd(identity, cwd),
           setTtyTable: (pid, buffer) => filesystem.setTtyTable(pid, buffer),
           attachSpawned: (template, child, park) => filesystem.attachSpawned(template, child, park),

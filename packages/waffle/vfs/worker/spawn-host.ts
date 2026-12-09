@@ -87,6 +87,7 @@ export class SpawnHost {
           actions: req.actions,
           preopens: req.preopens,
           ...(req.sourceFds !== undefined ? { sourceFds: req.sourceFds } : {}),
+          ...(req.heldFds ? { heldFds: true } : {}),
           ...(req.guestFds !== undefined ? { guestFds: req.guestFds } : {}),
           ...(req.hasMachineId ? { hasMachineId: true } : {}),
           ...(req.includeCwd !== undefined ? { includeCwd: req.includeCwd } : {}),

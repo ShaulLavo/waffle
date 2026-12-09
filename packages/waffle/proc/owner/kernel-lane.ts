@@ -106,6 +106,8 @@ export interface LaneStageContextOptions {
   readonly actions?: readonly StageFileAction[];
   readonly preopens?: readonly StagePreopenSpec[];
   readonly sourceFds?: readonly number[];
+  /** Clone only these parent fds, each one the parent holds (`StageContextFlagBit.HELD_FDS`). */
+  readonly heldFds?: readonly number[];
   readonly guestFds?: readonly StageGuestFdSpec[];
   readonly hasMachineId?: boolean;
   readonly includeCwd?: boolean;
@@ -206,13 +208,15 @@ export class LaneKernel {
   stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
     return this.turn(async () => {
       const byContextKey = options.parentContextKey !== undefined;
-      const hasSelectedFds = options.sourceFds !== undefined;
+      const selectedFds = options.sourceFds ?? options.heldFds;
+      const hasSelectedFds = selectedFds !== undefined;
       const hasGuestFds = options.guestFds !== undefined;
       let flags = 0;
       if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK;
       if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC;
       if (byContextKey) flags |= StageContextFlagBit.BY_CONTEXT_KEY;
       if (hasSelectedFds) flags |= StageContextFlagBit.SELECTED_FDS;
+      if (options.heldFds !== undefined) flags |= StageContextFlagBit.HELD_FDS;
       if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID;
       if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS;
       if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD;
@@ -233,7 +237,7 @@ export class LaneKernel {
       ) {
         const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
         const written = encodeStageContextPayload(actions, preopens, scratch, {
-          ...(hasSelectedFds ? { sourceFds: options.sourceFds } : {}),
+          ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
           ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
         });

@@ -334,6 +334,11 @@ export const StageContextFlagBit = objectFreeze({
   HAS_MACHINE_ID: 1 << 5,
   HAS_GUEST_FDS: 1 << 6,
   INCLUDE_CWD: 1 << 7,
+  /**
+   * With `SELECTED_FDS`: the selected fds are the parent's to keep, at their own numbers and of any
+   * kind, and one the parent does not hold is skipped (a spawn's file actions may name any fd).
+   */
+  HELD_FDS: 1 << 8,
 } as const);
 
 export const SpawnFdsFlagBit = objectFreeze({
@@ -375,6 +380,11 @@ export const OpenFlagBit = objectFreeze({
    * the new slot's grant. `res` is the new fd and the payload its `encodeSlotDescription`.
    */
   WASI_GRANT: 1 << 15,
+  /**
+   * Allocate the new slot in the runtime band (`RUNTIME_FD_BASE`) instead of the lowest free guest
+   * fd: the in-realm runtime's own cached directories, which no guest number may alias.
+   */
+  RUNTIME: 1 << 16,
 } as const);
 
 /** `INSTALL_ENDPOINT` and `INSTALL_PIPE` flag bits. */
@@ -394,6 +404,11 @@ export const Dup2Flag = objectFreeze({
   DUP3: 1,
   /** Close the source slot in the same kernel turn (`fd_renumber`, exact placement). */
   MOVE: 2,
+  /**
+   * Move the source slot to the lowest free runtime-band slot (`newFd` is ignored): its number is
+   * free at once while whatever still holds the slot, such as an operation in flight, keeps it.
+   */
+  PARK: 4,
 } as const);
 
 export const NarrowGrantFlag = objectFreeze({

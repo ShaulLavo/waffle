@@ -18,6 +18,7 @@ import {
   isInstance,
   isSharedArrayBuffer,
   MapConstructor,
+  mapForEach,
   mapGet,
   mapSet,
   SetConstructor,
@@ -277,21 +278,24 @@ export function installWorkerBindings(
         source = { description, resource: description.resource };
         mapSet(imported, binding.reference, source);
       }
+      // Checked before any descriptor changes: a kernel placement replaces the slot it lands on.
+      if (binding.preopen !== undefined && source.resource.kind !== NodeKinds.DIRECTORY)
+        throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory");
     }
 
+    vacateTargetedSources(transport, imported, descriptors);
     // Hold replaced bindings (descriptions and kernel handles) until the transaction commits.
     // This keeps rollback safe even when an inherited fd replaces an owned duplicate or preopen.
     for (let index = 0; index < transport.bindings.length; index++) {
       const binding = transport.bindings[index]!;
-      const entry = descriptors.get(binding.fd);
+      // A peek, not a lookup: the kernel slot a spawn staged at `binding.fd` is the one installed.
+      const entry = descriptors.peek(binding.fd);
       mapSet(previous, binding.fd, entry);
       if (entry) arrayAppend(held, descriptors.holdBinding(entry));
     }
     for (let index = 0; index < transport.bindings.length; index++) {
       const binding = transport.bindings[index]!;
       const source = mapGet(imported, binding.reference)!;
-      if (binding.preopen !== undefined && source.resource.kind !== NodeKinds.DIRECTORY)
-        throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory");
       const target: Descriptor = {
         ...source,
         rightsBase: binding.rightsBase,
@@ -329,4 +333,31 @@ function rollbackInstalledBindings(
     const entry = mapGet(previous, fd);
     cleanup(entry ? () => descriptors.restore(fd, entry) : () => void descriptors.close(fd));
   }
+}
+
+/**
+ * Park every imported source whose kernel slot sits on a number another binding takes, before
+ * any placement: a staged slot then never stands where an earlier binding lands.
+ */
+function vacateTargetedSources(
+  transport: WorkerProcessTransport,
+  imported: ReadonlyMap<number, { description: OpenDescription; resource: Resource }>,
+  descriptors: DescriptorTable,
+): void {
+  const taken = new SetConstructor<number>();
+  const own = new MapConstructor<number, Set<number>>();
+  for (let index = 0; index < transport.bindings.length; index++) {
+    const binding = transport.bindings[index]!;
+    setAdd(taken, binding.fd);
+    let fds = mapGet(own, binding.reference);
+    if (!fds) mapSet(own, binding.reference, (fds = new SetConstructor<number>()));
+    setAdd(fds, binding.fd);
+  }
+  mapForEach(imported, (source, reference) => {
+    const ownFds = mapGet(own, reference)!;
+    descriptors.vacateSlot(
+      { ...source, rightsBase: 0n, rightsInheriting: 0n },
+      (kernelFd) => setHas(taken, kernelFd) && !setHas(ownFds, kernelFd),
+    );
+  });
 }

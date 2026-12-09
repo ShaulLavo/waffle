@@ -43,6 +43,7 @@ import {
   SEEK_WHENCE_CODE,
   createSlotTableCells,
   decodeFcntlGetLockReply,
+  encodeDup2Flags,
   encodeDupFlags,
   encodeDupSource,
   encodeFcntlGetLockFlags,
@@ -82,7 +83,6 @@ import {
   LANE_PAYLOAD_BYTES,
   LaneState,
   MAX_FUSED_READ_BYTES,
-  Dup2Flag,
   OpenFlagBit,
   openAccessFlags,
   RenameFlagBit,
@@ -378,8 +378,7 @@ export class VfsGuestClient {
       readonly expectedDestIncarnation?: number;
     },
   ): number {
-    const flags =
-      (options?.isDup3 ? Dup2Flag.DUP3 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+    const flags = encodeDup2Flags(options);
     const packedInc =
       (BigInt((options?.expectedSrcIncarnation ?? 0) >>> 0) << 32n) |
       BigInt((options?.expectedDestIncarnation ?? 0) >>> 0);
@@ -829,8 +828,7 @@ export class VfsGuestClient {
     newFd: number,
     options?: { readonly cloexec?: boolean; readonly isDup3?: boolean },
   ): Promise<number> {
-    const flags =
-      (options?.isDup3 ? Dup2Flag.DUP3 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+    const flags = encodeDup2Flags(options);
     const res = this.unwrapSimple(
       await this.runSimpleAsync(VfsOpcode.DUP2, flags, BigInt(oldFd), BigInt(newFd), 0n, EMPTY),
     );
