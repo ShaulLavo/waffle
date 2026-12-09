@@ -509,7 +509,7 @@ describe("base closure", () => {
     for (const item of receipt.packages) {
       const packed = packedManifest(resolve(assets, item.filename));
       for (const [name, url] of Object.entries(item.closureDependencies)) {
-        expect(url).toBe(urls.get(name));
+        expect(urls.get(name)).toBe(url);
         expect(packed.dependencies[name]).toBe(url);
         edges += 1;
       }
