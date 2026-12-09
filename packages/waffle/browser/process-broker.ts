@@ -1548,6 +1548,7 @@ export class BrowserProcessBroker {
             this.controllerStops,
             this.launches,
             this.pendingLaunches,
+            this.images.unproven,
           ],
           {
             disposeForkPrecommit: () => this.forkPrecommit.dispose(),

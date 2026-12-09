@@ -39,6 +39,7 @@ import {
 } from "./staged-open.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { ForkExitMode } from "./fork-exit-mode.js";
+import { StageActionKind } from "./stage-action-kind.js";
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
 
 const utf8Encoder = new TextEncoder();
@@ -533,14 +534,14 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} is not active`);
     }
     switch (action.kind) {
-      case "open":
+      case StageActionKind.OPEN:
         await this.applyStageOpen(staged, action, runState);
         return;
-      case "close":
+      case StageActionKind.CLOSE:
         await staged.fds.close(action.fd);
         runState.wasiRightsByKfd.delete(action.fd);
         return;
-      case "dup2": {
+      case StageActionKind.DUP2: {
         await staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
         if (action.oldFd === action.newFd) return;
         const inherited = runState.wasiRightsByKfd.get(action.oldFd);
@@ -548,24 +549,24 @@ export class KernelProcessTable {
         else runState.wasiRightsByKfd.delete(action.newFd);
         return;
       }
-      case "chdir":
+      case StageActionKind.CHDIR:
         this.requireStageRootAuthority(staged, action.rootFd);
         await this.chdir(staged.pid, action.path);
         return;
-      case "fchdir":
+      case StageActionKind.FCHDIR:
         await this.applyStageFchdir(staged, action);
         return;
-      case "closefrom":
+      case StageActionKind.CLOSEFROM:
         await staged.fds.closeFrom(action.lowFd);
         deleteKfdRightsFrom(runState.wasiRightsByKfd, action.lowFd);
         return;
-      case "guestClose":
+      case StageActionKind.GUEST_CLOSE:
         runState.guestFds.delete(action.fd);
         return;
-      case "guestDup2":
+      case StageActionKind.GUEST_DUP2:
         applyGuestDup2(runState.guestFds, action.oldFd, action.newFd, action.kernelFd);
         return;
-      case "guestCloseFrom":
+      case StageActionKind.GUEST_CLOSE_FROM:
         applyGuestCloseFrom(runState.guestFds, action.lowFd);
         return;
     }
