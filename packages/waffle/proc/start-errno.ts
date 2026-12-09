@@ -2,11 +2,11 @@ import { ErrnoName } from "../core/control/errno-name.ts";
 import { objectKeys } from "./intrinsics.ts";
 /** Host outcomes retain Linux errno numbers; only the guest ABI uses WASI numbers. */
 export const failures = {
-  ENOENT: { code: 2, wasi: 44 },
-  EACCES: { code: 13, wasi: 2 },
-  ENOTDIR: { code: 20, wasi: 54 },
-  ELOOP: { code: 40, wasi: 32 },
-  ENOEXEC: { code: 8, wasi: 45 },
+  [ErrnoName.ENOENT]: { code: 2, wasi: 44 },
+  [ErrnoName.EACCES]: { code: 13, wasi: 2 },
+  [ErrnoName.ENOTDIR]: { code: 20, wasi: 54 },
+  [ErrnoName.ELOOP]: { code: 40, wasi: 32 },
+  [ErrnoName.ENOEXEC]: { code: 8, wasi: 45 },
   ENOMEM: { code: 12, wasi: 48 },
   EAGAIN: { code: 11, wasi: 6 },
   EIO: { code: 5, wasi: 29 },
