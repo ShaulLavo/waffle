@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
 import {
   connectRuntimeView,
@@ -20,6 +20,7 @@ import {
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { DurableWriteError, isVfsIdentityRevoked } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
+import { DriverKind } from "../vfs/types.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import {
@@ -32,6 +33,7 @@ import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import type { KernelWorkerInitConfig, KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "../vfs/worker/socket-scopes.js";
 import type { WorkspaceTakeover } from "../vfs/worker/workspace-takeover.js";
+import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { OwnerControlMessage } from "../proc/owner/service.js";
@@ -41,6 +43,7 @@ import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memor
 import { collectGarbage } from "./collect-garbage.ts";
 import { InProcessOwnerWorker, pipeFreeOwnerHost } from "./owner-page-helpers.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { FakeLocks, PAGE_CLIENT } from "./fixtures/fake-locks.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import {
   hookKernelRequests,
@@ -672,16 +675,17 @@ function kernelStopFailsOnce(fake: FakeWorker) {
 
 /** The kernel serves `type` but its reply never reaches the page. */
 function dropReplies(fake: FakeWorker, type: KernelWorkerRequest["type"]) {
-  const deliver = Reflect.get(fake, "deliver") as (data: unknown) => void;
+  const deliver = fake.deliver.bind(fake);
   const dropped = new Set<number>();
   const post = fake.postMessage.bind(fake);
   fake.postMessage = (message: KernelWorkerRequest) => {
     if (message.type === type) dropped.add(message.id);
     post(message);
   };
-  Reflect.set(fake, "deliver", (data: { id?: number }) => {
-    if (!dropped.has(data.id ?? 0)) deliver.call(fake, data);
-  });
+  fake.deliver = (data) => {
+    const id = (data as { id?: number }).id ?? 0;
+    if (!dropped.has(id)) deliver(data);
+  };
   return dropped;
 }
 
@@ -765,12 +769,12 @@ test("a refusal that arrives before the host is lost still reads as refused", as
   await until(() => laneCount(fake) === 1, "the first lane's admission");
   Atomics.store(new Int32Array(Reflect.get(fs, "allocator") as SharedArrayBuffer), 0, taken.laneId);
   // The host is lost right after the refusal arrives, before its continuation runs.
-  const deliver = Reflect.get(fake, "deliver") as (data: unknown) => void;
-  Reflect.set(fake, "deliver", (data: { ok?: boolean }) => {
-    deliver.call(fake, data);
-    if (data.ok === false)
+  const deliver = fake.deliver.bind(fake);
+  fake.deliver = (data) => {
+    deliver(data);
+    if ((data as { ok?: boolean }).ok === false)
       queueMicrotask(() => fake.onerror?.({ message: "kernel crashed" } as ErrorEvent));
-  });
+  };
   let told = 0;
   fs.openSpawnLane(() => told++);
   const lanes = Reflect.get(fs, "authorityLanes") as Map<number, { admission: Promise<string> }>;
@@ -2278,7 +2282,15 @@ test("once takeover begins, no guest lane or RuntimeView write reaches the commi
   withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "fenced" });
-  const fake = new (kernelWorkerClass())();
+  // Runs once, at the start of the kernel's next join of admitted work.
+  let beforeJoin: (() => Promise<void>) | undefined;
+  const joinAdmitted = async (join: () => Promise<void>) => {
+    const hook = beforeJoin;
+    beforeJoin = undefined;
+    await hook?.();
+    return join();
+  };
+  const fake = new (kernelWorkerClass({ host: { joinAdmitted } }))();
   const fs = new SharedFilesystem({
     mounts: [{ at: "/", type: "diskfs", workspace: workspace.id }],
     worker: () => fake as unknown as Worker,
@@ -2302,15 +2314,11 @@ test("once takeover begins, no guest lane or RuntimeView write reaches the commi
   );
   await view.filesystem!.mkdir("view-before");
   // Both writes arrive after takeover has started and before it joins admitted work.
-  const kernel = fake.kernel;
-  const join = Reflect.get(kernel, "joinAdmitted") as () => Promise<void>;
   let late: Promise<unknown>[] = [];
-  Reflect.set(kernel, "joinAdmitted", async () => {
-    Reflect.set(kernel, "joinAdmitted", join);
+  beforeJoin = async () => {
     late = [rejection(guest.mkdir("/guest-late")), rejection(view.filesystem!.mkdir("view-late"))];
     await Bun.sleep(20);
-    return join.call(kernel);
-  });
+  };
   expect(await workspaces.requestTakeover(workspace.id)).toMatchObject({ status: "released" });
   expect(fs.ownershipLost).toBe(true);
   expect(late).toHaveLength(2);
@@ -2934,21 +2942,31 @@ test("a detached volume released before takeover hands over its final commit", a
 
 // Takeover quiesce races during mount and disposal.
 
-type AttachDiskfs = (spec: unknown, driver: DiskfsDriver, parsed: unknown) => Promise<unknown>;
-
 /** Hold the kernel's next diskfs mount after it took its workspace lock, before it attaches. */
 function holdAttach(kernel: object, onAttach: (driver: DiskfsDriver) => void = () => {}) {
-  const attach = Reflect.get(kernel, "attachDiskfs") as AttachDiskfs;
+  const engine = Reflect.get(kernel, "engine") as VfsEngine;
+  const mount = engine.mount.bind(engine);
   const attaching = gate();
   const resume = gate();
-  Reflect.set(kernel, "attachDiskfs", async (...args: Parameters<AttachDiskfs>) => {
-    Reflect.deleteProperty(kernel, "attachDiskfs");
+  let held = true;
+  const spy = spyOn(engine, "mount");
+  const release = () => {
+    if (!held) return;
+    held = false;
+    spy.mockRestore();
+  };
+  spy.mockImplementation(async (...args) => {
+    if (args[0].type !== DriverKind.DISKFS) return mount(...args);
+    release();
     attaching.open();
     await resume.promise;
-    onAttach(args[1]);
-    return attach.apply(kernel, args);
+    onAttach(args[0].driver as DiskfsDriver);
+    return mount(...args);
   });
-  cleanup.push(() => resume.open());
+  cleanup.push(() => {
+    release();
+    resume.open();
+  });
   return { attaching: attaching.promise, resume: resume.open };
 }
 
@@ -3981,25 +3999,23 @@ test("the kernel's half of an authority lane waits for its exit proof, not its t
 });
 
 test("a kernel stop the page asked for keeps the kernel's lifetime watch for its exit proof", async () => {
-  const { fs } = inRealm();
-  await fs.ready();
-  const host = Reflect.get(fs, "host") as object;
-  let released = false;
-  // Bun has no Web Locks, so it never arms one: stand in for the browser's lifetime watch.
-  const watch = {
-    anchors: { release: () => (released = true) },
-    ready: Promise.withResolvers<void>(),
-    exited: Promise.withResolvers<void>(),
-  };
-  void watch.ready.promise.catch(() => {});
-  Reflect.set(host, "lifetimeWatch", watch);
-  try {
-    (Reflect.get(host, "stopped") as (error: Error) => void).call(host, new Error("stopped"));
-    expect(released).toBe(false);
-    expect(Reflect.get(host, "lifetimeWatch")).toBe(watch);
-  } finally {
-    Reflect.set(host, "lifetimeWatch", undefined);
-  }
+  // Bun has no Web Locks: hand the owned kernel's client a lock manager to arm its watch on.
+  const locks = new FakeLocks();
+  const worker = { postMessage() {}, terminate() {} } as unknown as Worker;
+  const { client, ready } = VfsWorkerHostClient.createForOwner(
+    { mounts: [] },
+    worker,
+    locks as unknown as LockManager,
+  );
+  void ready.catch(() => {});
+  cleanup.push(() => client.stopExitWatch());
+  await until(() => locks.entries(PAGE_CLIENT) > 0, "the lifetime anchors");
+  const anchors = locks.entries(PAGE_CLIENT);
+  const watch = Reflect.get(client, "lifetimeWatch") as object | undefined;
+  expect(watch).toBeDefined();
+  client.stopped(new Error("stopped"));
+  expect(locks.entries(PAGE_CLIENT)).toBe(anchors);
+  expect(Reflect.get(client, "lifetimeWatch")).toBe(watch);
 });
 
 for (const handOut of ["before", "after"] as const)

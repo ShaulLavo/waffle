@@ -246,7 +246,10 @@ async function positive(runtime: Runtime, session: Session) {
     // Reentrant reads and caller failure must leave the active snapshot intact.
     const callerError = new Error("snapshot consumer");
     try {
-      ok(Reflect.set(accepted.fsResolve!.active!, "phase", "submitted"), "mutable result copy");
+      // A frozen result would throw here, in place of the caller's own error.
+      const active: { phase: string } = accepted.fsResolve!.active!;
+      active.phase = "submitted";
+      equal(active.phase, "submitted", "mutable result copy");
       equal(recording(runtime)?.owned.length, 2, "reentrant snapshot");
       throw callerError;
     } catch (error) {

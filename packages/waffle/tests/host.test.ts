@@ -240,7 +240,8 @@ test("opaque handles distinguish separate nodes with the same serialized inode",
   fs.writeFile("/first", "first");
   fs.writeFile("/second", "other");
   // Worker snapshots can contain independently allocated nodes with colliding inode metadata.
-  Object.defineProperty(fs.lookup("/second")!, "ino", { value: fs.lookup("/first")!.ino });
+  const secondNode: { ino: number } = fs.lookup("/second")!;
+  secondNode.ino = fs.lookup("/first")!.ino;
   const h = host(fs);
   const first = h.open("first");
   const second = h.open("second");

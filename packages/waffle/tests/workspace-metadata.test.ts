@@ -194,7 +194,8 @@ test("metadata is read once from own data properties, never from accessors or it
       yield () => 2;
     },
   });
-  const hidden = Object.defineProperty({}, "secret", { value: 1, enumerable: false });
+  // A plain object whose only own key is not enumerable.
+  const hidden: object = Object.create(Object.prototype, { secret: { value: 1 } });
   const refused: unknown[] = [
     accessor,
     { list: iterated },
