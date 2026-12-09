@@ -206,6 +206,18 @@ interface ForkTableSnapshot {
 let nextTableId = 1;
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
+/**
+ * Whether the grant the creating operation reported is already this binding's grant, so binding
+ * needs no narrowing call. A stale report is safe: its generation no longer matches the slot.
+ */
+function grantMatches(binding: Binding, grant: SlotGrantView): boolean {
+  return (
+    grant.rightsBase === binding.rightsBase &&
+    grant.rightsInheriting === binding.rightsInheriting &&
+    (binding.preopen === undefined || grant.preopen === binding.preopen)
+  );
+}
+
 export class DescriptorTable {
   private entries = new MapConstructor<number, Binding>();
   private boundHandles = new MapConstructor<FileHandle, number>();
@@ -448,11 +460,6 @@ export class DescriptorTable {
   #hasSiblingInTable(description: OpenDescription): boolean {
     return (mapGet(this.boundDescriptions, description) ?? 0) > 0;
   }
-  #readLiveSlot(handle: FileHandle): SlotCacheSnapshot | undefined {
-    if (!this.#control) return undefined;
-    const status = this.#control.readSlot(handle);
-    return status === "closed" ? undefined : status;
-  }
   /** Record the slot identity a binding is bound to; its grant cache starts stale. */
   #syncSnapshot(binding: Binding, snapshot: SlotCacheSnapshot | undefined): void {
     if (!snapshot) {
@@ -495,6 +502,10 @@ export class DescriptorTable {
     binding.handleReleased = false;
     this.#syncSnapshot(binding, info.snapshot);
     if (!this.#control || !info.snapshot) return 0;
+    if (info.grant && grantMatches(binding, info.grant)) {
+      this.#applyGrant(binding, info.grant);
+      return 0;
+    }
     const preopen = binding.preopen;
     const grant = this.#control.narrowGrant(
       info.handle,

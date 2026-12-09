@@ -118,15 +118,6 @@ export function narrowGrant(grant: SlotGrant, base: bigint, inheriting: bigint):
   };
 }
 
-/** Whether two grants carry the same rights and preopen name. */
-export function sameGrant(left: SlotGrant, right: SlotGrant): boolean {
-  return (
-    left.base === right.base &&
-    left.inheriting === right.inheriting &&
-    left.preopen === right.preopen
-  );
-}
-
 /** What a WASI `path_open` asks of its directory slot and of the slot it creates. */
 export interface OpenGrantRequest {
   readonly base: bigint;

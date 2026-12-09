@@ -32,6 +32,7 @@ import {
   type RequestSnapshot,
 } from "./dispatcher-state.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
+import { encodeSlotDescription } from "./slot-description.js";
 import { dispatchPhase3Op } from "./kernel-ops-p3.js";
 import { dispatchWasiOp } from "./kernel-ops-wasi.js";
 import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
@@ -995,7 +996,12 @@ export class VfsKernelDispatcher {
       expectedSrcIncarnation,
       attenuateWasiBase,
     });
-    this.finishOk(state, BigInt(newFd), 0);
+    // The reply carries the new slot's exact grant, so the guest binds it without a second call.
+    this.finishOk(
+      state,
+      BigInt(newFd),
+      encodeSlotDescription(proc.fds.describe(newFd), state.view.payload),
+    );
   }
 
   /**

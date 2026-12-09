@@ -38,7 +38,8 @@ import {
   StatFlagBit,
   VfsOpcode,
 } from "../transport/lane-layout.js";
-import { grantOpenFlag, grantOpenPayload } from "../transport/slot-description.js";
+import { decodeSlotReply, grantOpenFlag, grantOpenPayload } from "../transport/slot-description.js";
+import type { SlotDescription } from "../kernel/ofd.js";
 import type { DirectoryEntry as VfsDirectoryEntry, PathStat } from "../types.js";
 import {
   canonical,
@@ -82,6 +83,8 @@ type HandleRecord =
       kind: "open";
       fd: number;
       slotIncarnation?: number;
+      /** The slot's description as the open that created it reported. */
+      description?: SlotDescription;
       refCount: number;
       nodeKind: FileStat["kind"];
       cachedStat?: PathStat;
@@ -129,6 +132,12 @@ export interface VfsWasiFileSystemOptions {
  * `runtime_fs.path_open_mode` and `path_create_directory_mode` ask another mode (docs/host-abi.md).
  */
 const PREVIEW1_FILE_MODE = 0o600;
+
+/** A kernel fd an `OPENAT` produced, with the slot description its reply carried, if any. */
+interface OpenedFd {
+  readonly fd: number;
+  readonly description?: SlotDescription;
+}
 const PREVIEW1_DIRECTORY_MODE = 0o700;
 
 export class VfsWasiFileSystem implements FileSystem {
@@ -180,6 +189,7 @@ export class VfsWasiFileSystem implements FileSystem {
           nodeKind: rec.nodeKind,
           refCount: rec.refCount,
           slotIncarnation: rec.slotIncarnation,
+          description: rec.description,
         };
       },
       retainOpenHandle: (handle) => {
@@ -388,7 +398,7 @@ export class VfsWasiFileSystem implements FileSystem {
         access: rec.forRead ? "read" : "search",
         directory: true,
         rooted: rec.rooted,
-      });
+      }).fd;
       this.handles.set(handle, {
         kind: "open",
         fd,
@@ -400,11 +410,19 @@ export class VfsWasiFileSystem implements FileSystem {
       return;
     }
     const isDir = rec.stat.kind === "directory";
-    const fd = this.openForRetain(rec.dirFd, rec.relPath, isDir, rec.follow, rec.rooted, intent);
+    const { fd, description } = this.openForRetain(
+      rec.dirFd,
+      rec.relPath,
+      isDir,
+      rec.follow,
+      rec.rooted,
+      intent,
+    );
     this.handles.set(handle, {
       kind: "open",
       fd,
       slotIncarnation: this.slotIncarnationFor(fd),
+      ...(description === undefined ? {} : { description }),
       refCount: 1,
       nodeKind: pathStatToFileStat(rec.stat).kind,
       cachedStat: rec.stat,
@@ -1089,8 +1107,10 @@ export class VfsWasiFileSystem implements FileSystem {
       grantOpenPayload(intent?.grant, encodePathBytes(loc.relPath)),
     );
     if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
+    const fd = this.adoptFd(Number(reply.res));
+    const description = intent?.grant === undefined ? undefined : decodeSlotReply(fd, reply);
     // Starts at refCount 0: openInode's retain() takes it to 1 and fd_close's release() closes it.
-    const handle = this.registerOpen(this.adoptFd(Number(reply.res)), "file", 0);
+    const handle = this.registerOpen(fd, "file", 0, undefined, description);
     this.transientQueue.push(handle);
     this.evictTransients();
     return handle;
@@ -1263,12 +1283,14 @@ export class VfsWasiFileSystem implements FileSystem {
     nodeKind: FileStat["kind"],
     refCount = 1,
     slotIncarnation?: number,
+    description?: SlotDescription,
   ): FileHandle {
     const handle = this.nextHandle++;
     this.handles.set(handle, {
       kind: "open",
       fd,
       slotIncarnation: slotIncarnation ?? this.slotIncarnationFor(fd),
+      ...(description === undefined ? {} : { description }),
       refCount,
       nodeKind,
       cachedEpoch: NAMESPACE_EPOCH_DISABLED,
@@ -1326,7 +1348,7 @@ export class VfsWasiFileSystem implements FileSystem {
         access: "read",
         directory: true,
         rooted: rec.rooted,
-      });
+      }).fd;
       this.handles.set(handle, {
         kind: "open",
         fd,
@@ -1343,7 +1365,7 @@ export class VfsWasiFileSystem implements FileSystem {
         directory: true,
         noFollow: !rec.follow,
         rooted: rec.rooted,
-      });
+      }).fd;
       this.handles.set(handle, {
         kind: "open",
         fd,
@@ -1395,7 +1417,7 @@ export class VfsWasiFileSystem implements FileSystem {
     follow: boolean,
     rooted: boolean,
     intent: RetainIntent | undefined,
-  ): number {
+  ): OpenedFd {
     const grant = intent?.grant;
     if (isDir) {
       return this.openRelativeFd(dirFd, relPath, {
@@ -1403,7 +1425,7 @@ export class VfsWasiFileSystem implements FileSystem {
         directory: true,
         noFollow: !follow,
         rooted,
-        ...(grant ? { grant } : {}),
+        grant,
       });
     }
     // Every open description that reopens this inode shares the handle, so take read-write when
@@ -1415,7 +1437,7 @@ export class VfsWasiFileSystem implements FileSystem {
       append: intent?.append === true,
       sync: intent?.sync === true,
       nonblock: intent?.nonblock === true,
-      ...(grant ? { grant } : {}),
+      grant,
     };
     try {
       return this.openRelativeFd(dirFd, relPath, { ...options, access: "readwrite" });
@@ -1436,9 +1458,9 @@ export class VfsWasiFileSystem implements FileSystem {
       readonly append?: boolean;
       readonly sync?: boolean;
       readonly nonblock?: boolean;
-      readonly grant?: WasiGrantRequest;
+      readonly grant?: WasiGrantRequest | undefined;
     },
-  ): number {
+  ): OpenedFd {
     let flags = 0;
     if (options.access === "search") flags |= OpenFlagBit.SEARCH;
     if (options.access === "read" || options.access === "readwrite") flags |= OpenFlagBit.READ;
@@ -1458,7 +1480,9 @@ export class VfsWasiFileSystem implements FileSystem {
       grantOpenPayload(options.grant, encodePathBytes(relPath)),
     );
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-    return this.adoptFd(Number(reply.res));
+    const fd = this.adoptFd(Number(reply.res));
+    if (options.grant === undefined) return { fd };
+    return { fd, description: decodeSlotReply(fd, reply) };
   }
 
   private slotIncarnationFor(fd: number): number | undefined {

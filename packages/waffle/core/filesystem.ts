@@ -366,6 +366,8 @@ export interface KernelBinding {
   readonly handle: FileHandle;
   readonly kernelFd: number;
   readonly snapshot: SlotCacheSnapshot | undefined;
+  /** The slot's exact grant as the operation that created it reported, when it did. */
+  readonly grant?: SlotGrantView;
 }
 
 /**

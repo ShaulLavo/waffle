@@ -47,6 +47,7 @@ import { WORD_PIN_DESC_ID } from "../vfs/transport/lane-layout.js";
 import type { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
 import { wasiBaseWithin } from "./grant-helpers.js";
+import { narrowSlotGrant } from "../vfs/transport/slot-description.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import {
   connectTestVfsIdentity,
@@ -61,7 +62,7 @@ const utf8Decode = new TextDecoder();
 
 /** Narrow slot `kfd` through the kernel so only `keep` kernel rights remain. */
 function narrowKernelRights(client: VfsGuestClient, kfd: number, keep: bigint): void {
-  client.narrowGrantSync(kfd, wasiBaseWithin(keep), WASI_GRANT_ALL, 0, { kernelRights: true });
+  narrowSlotGrant(client, kfd, wasiBaseWithin(keep), WASI_GRANT_ALL, 0, { kernelRights: true });
 }
 
 const ALL_KERNEL_RIGHTS =

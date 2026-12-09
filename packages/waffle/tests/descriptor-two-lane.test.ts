@@ -1,0 +1,426 @@
+import { expect, test } from "bun:test";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { descriptorKernelFd } from "../core/descriptors.js";
+import { encodePathBytes } from "../core/path-bytes.js";
+import {
+  RIGHTS_ALL,
+  RIGHT_FD_FILESTAT_GET,
+  RIGHT_FD_READ,
+  RIGHT_FD_WRITE,
+  RIGHT_PATH_OPEN,
+  RIGHT_POLL_FD_READWRITE,
+} from "../core/rights.js";
+import { Wasi } from "../core/wasi.js";
+import { VfsEngine } from "../vfs/engine.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import {
+  FD_RIGHT_POLL,
+  FD_RIGHT_READ,
+  FD_RIGHT_SOCK,
+  FD_RIGHT_STAT,
+  KernelProcessTable,
+  SlotAccess,
+  SlotKind,
+  type LastRefDrop,
+} from "../vfs/kernel/index.js";
+import {
+  VfsRuntimeClient,
+  createSiblingVfsIdentity,
+  type VfsConnection,
+} from "../vfs/runtime-bridge.js";
+import { TmpfsDriver } from "../vfs/tmpfs.js";
+import { LaneSupervisor, VfsKernelDispatcher } from "../vfs/transport/index.js";
+import { OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import {
+  describeSlot,
+  grantOpenFlag,
+  grantOpenPayload,
+} from "../vfs/transport/slot-description.js";
+import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import type { CallerContext } from "../vfs/types.js";
+import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
+
+// Two lanes of one process share one fs context: one kernel fd table, one shared slot table and
+// one grant per slot. Lane A and lane B are siblings (`createSiblingVfsIdentity`), as two threads
+// of one process are.
+
+const WASI_ENOTCAPABLE = 76;
+const FDSTAT_OUT = 64;
+const FDSTAT_BASE = FDSTAT_OUT + 8;
+const FDSTAT_INHERITING = FDSTAT_OUT + 16;
+const FILESTAT_OUT = 256;
+const PATH_PTR = 512;
+const FD_OUT = 1024;
+const PIN_TIMEOUT_MS = 10_000;
+const utf8 = new TextEncoder();
+
+const grantGuestModule = guestModule("wasi_snapshot_preview1", [
+  { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
+  { name: "fd_fdstat_set_rights", parameters: ["i32", "i64", "i64"] },
+  { name: "fd_filestat_get", parameters: ["i32", "i32"] },
+  {
+    name: "path_open",
+    parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
+  },
+  { name: "fd_close", parameters: ["i32"] },
+]);
+
+interface Lane {
+  readonly fs: VfsRuntimeClient;
+  readonly wasi: Wasi;
+  readonly memory: WebAssembly.Memory;
+  call(name: string, ...args: (number | bigint)[]): number;
+  fdstat(fd: number): {
+    readonly errno: number;
+    readonly base: bigint;
+    readonly inheriting: bigint;
+  };
+  pathOpen(dirFd: number, path: string, base: bigint, inheriting: bigint): number | { fd: number };
+  dispose(): void;
+}
+
+function createLane(connection: { readonly client: VfsConnection; dispose(): void }): Lane {
+  const fs = new VfsRuntimeClient(connection.client);
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  const wasi = new Wasi({
+    args: [],
+    env: {},
+    fs,
+    preopens: { "/": "/" },
+    namespaces: { env: { memory } },
+    stdout() {},
+    stderr() {},
+    sleep() {},
+  });
+  const instance = new WebAssembly.Instance(grantGuestModule, wasi.imports(grantGuestModule));
+  wasi.start(instance);
+  const call = (name: string, ...args: (number | bigint)[]) =>
+    guestFunction(instance, name)(...args);
+  return {
+    fs,
+    wasi,
+    memory,
+    call,
+    fdstat(fd) {
+      const errno = call("fd_fdstat_get", fd, FDSTAT_OUT);
+      const view = new DataView(memory.buffer);
+      return {
+        errno,
+        base: view.getBigUint64(FDSTAT_BASE, true),
+        inheriting: view.getBigUint64(FDSTAT_INHERITING, true),
+      };
+    },
+    pathOpen(dirFd, path, base, inheriting) {
+      const bytes = utf8.encode(path);
+      new Uint8Array(memory.buffer, PATH_PTR, bytes.byteLength).set(bytes);
+      const errno = call(
+        "path_open",
+        dirFd,
+        0,
+        PATH_PTR,
+        bytes.byteLength,
+        0,
+        base,
+        inheriting,
+        0,
+        FD_OUT,
+      );
+      if (errno !== 0) return errno;
+      return { fd: new DataView(memory.buffer).getUint32(FD_OUT, true) };
+    },
+    dispose() {
+      try {
+        wasi.descriptors.dispose();
+      } finally {
+        fs.dispose();
+        connection.dispose();
+      }
+    },
+  };
+}
+
+/** Lane A and its sibling lane B over one fs context, with `/file` present. */
+function withSiblingLanes(run: (a: Lane, b: Lane) => void): void {
+  const identity = createTestVfsIdentity();
+  const a = createLane(connectTestVfsIdentity(identity));
+  let b: Lane | undefined;
+  try {
+    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)));
+    a.fs.writeFile("/file", utf8.encode("two lanes"));
+    run(a, b);
+  } finally {
+    try {
+      b?.dispose();
+    } finally {
+      a.dispose();
+    }
+  }
+}
+
+/** Bind lane A's descriptor `fd` into lane B's table, as a second thread warming its cache. */
+function warmInB(a: Lane, b: Lane, fd: number, kind: "file" | "directory"): number {
+  const entry = a.wasi.descriptors.get(fd)!;
+  const kernelFd = descriptorKernelFd(entry)!;
+  const handle = b.fs.adoptKernelFd(kernelFd, kind);
+  const resource = kind === "file" ? { kind, handle, append: false } : { kind, handle };
+  return b.wasi.descriptors.open(
+    resource,
+    entry.rightsBase,
+    entry.rightsInheriting,
+    () => b.fs.release(handle),
+    entry.preopen,
+  );
+}
+
+test("B's cached preopen follows A's narrowing: fdstat, guest path_open and kernel path_open", () => {
+  withSiblingLanes((a, b) => {
+    const dirA = { fd: 3 };
+    expect(a.wasi.descriptors.get(dirA.fd)?.preopen).toBe("/");
+    const dirB = warmInB(a, b, dirA.fd, "directory");
+    expect(b.wasi.descriptors.get(dirB)?.preopen).toBe("/");
+    const initial = b.fdstat(dirB);
+    expect(initial).toEqual(a.fdstat(dirA.fd));
+    expect(initial.inheriting & RIGHT_FD_WRITE).toBe(RIGHT_FD_WRITE);
+    const before = b.pathOpen(dirB, "file", RIGHT_FD_WRITE, 0n);
+    if (typeof before === "number") throw new Error(`open before narrowing failed: ${before}`);
+    expect(b.call("fd_close", before.fd)).toBe(0);
+
+    // A removes the inheriting write right from the directory slot both lanes share.
+    const narrowed = initial.inheriting & ~RIGHT_FD_WRITE;
+    expect(a.call("fd_fdstat_set_rights", dirA.fd, initial.base, narrowed)).toBe(0);
+
+    // B's next look at its cached binding sees the kernel's exact grant.
+    expect(b.fdstat(dirB)).toEqual({ errno: 0, base: initial.base, inheriting: narrowed });
+    expect(b.pathOpen(dirB, "file", RIGHT_FD_WRITE, 0n)).toBe(WASI_ENOTCAPABLE);
+    const child = b.pathOpen(dirB, "file", RIGHT_FD_READ, 0n);
+    if (typeof child === "number") throw new Error(`child open failed: ${child}`);
+    expect(b.fdstat(child.fd)).toEqual({ errno: 0, base: RIGHT_FD_READ, inheriting: 0n });
+    const childKfd = descriptorKernelFd(b.wasi.descriptors.get(child.fd)!)!;
+    expect(describeSlot(b.fs.client, childKfd).grant).toEqual({
+      base: RIGHT_FD_READ,
+      inheriting: 0n,
+    });
+
+    // The kernel itself refuses a request outside the grant, whatever the guest cached.
+    const kernelDir = descriptorKernelFd(b.wasi.descriptors.get(dirB)!)!;
+    const request = { base: RIGHT_FD_WRITE, inheriting: 0n };
+    const refused = b.fs.client.invokeSync(
+      VfsOpcode.OPENAT,
+      OpenFlagBit.READ | grantOpenFlag(request),
+      BigInt(kernelDir),
+      0n,
+      0n,
+      grantOpenPayload(request, encodePathBytes("file")),
+    );
+    expect(refused.errno).toBe(Errno.ENOTCAPABLE);
+    const noPathOpen = initial.base & ~RIGHT_PATH_OPEN;
+    expect(a.call("fd_fdstat_set_rights", dirA.fd, noPathOpen, narrowed)).toBe(0);
+    const readOnly = { base: RIGHT_FD_READ, inheriting: 0n };
+    const refusedOpen = b.fs.client.invokeSync(
+      VfsOpcode.OPENAT,
+      OpenFlagBit.READ | grantOpenFlag(readOnly),
+      BigInt(kernelDir),
+      0n,
+      0n,
+      grantOpenPayload(readOnly, encodePathBytes("file")),
+    );
+    expect(refusedOpen.errno).toBe(Errno.ENOTCAPABLE);
+    expect(b.pathOpen(dirB, "file", RIGHT_FD_READ, 0n)).toBe(WASI_ENOTCAPABLE);
+  });
+});
+
+test("B's cached file grant loses fd_filestat_get when A keeps only read and poll rights", () => {
+  withSiblingLanes((a, b) => {
+    const fileA = a.pathOpen(3, "file", RIGHTS_ALL, 0n);
+    if (typeof fileA === "number") throw new Error(`open failed: ${fileA}`);
+    const fileB = warmInB(a, b, fileA.fd, "file");
+    expect(b.call("fd_filestat_get", fileB, FILESTAT_OUT)).toBe(0);
+
+    const kept = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE;
+    expect(a.call("fd_fdstat_set_rights", fileA.fd, kept, 0n)).toBe(0);
+
+    // Poll still needs the kernel's coarse stat access, so the slot keeps it, but the exact grant
+    // no longer holds RIGHT_FD_FILESTAT_GET.
+    const kernelFd = descriptorKernelFd(a.wasi.descriptors.get(fileA.fd)!)!;
+    expect((b.fs.client.readSlot(kernelFd)!.access & SlotAccess.STAT) !== 0).toBe(true);
+    expect(describeSlot(b.fs.client, kernelFd).grant.base & RIGHT_FD_FILESTAT_GET).toBe(0n);
+    expect(b.call("fd_filestat_get", fileB, FILESTAT_OUT)).toBe(WASI_ENOTCAPABLE);
+    expect(b.fdstat(fileB)).toEqual({ errno: 0, base: kept, inheriting: 0n });
+  });
+});
+
+test("simultaneous opens from two sibling lanes get distinct kernel slots", () => {
+  withSiblingLanes((a, b) => {
+    const kernelFds = new Set<number>();
+    for (let round = 0; round < 16; round++) {
+      const fromA = a.pathOpen(3, "file", RIGHT_FD_READ, 0n);
+      const fromB = b.pathOpen(3, "file", RIGHT_FD_READ, 0n);
+      if (typeof fromA === "number" || typeof fromB === "number") {
+        throw new Error(`open failed: ${String(fromA)} ${String(fromB)}`);
+      }
+      kernelFds.add(descriptorKernelFd(a.wasi.descriptors.get(fromA.fd)!)!);
+      kernelFds.add(descriptorKernelFd(b.wasi.descriptors.get(fromB.fd)!)!);
+    }
+    expect(kernelFds.size).toBe(32);
+  });
+});
+
+test("a sibling lane must attach with its context's caller", async () => {
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
+  const processTable = new KernelProcessTable(engine);
+  const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
+  const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
+  const ports: MessagePort[] = [];
+  const attach = (caller: CallerContext) => {
+    const lane = supervisor.admitLane();
+    const channel = new MessageChannel();
+    ports.push(channel.port1, channel.port2);
+    return dispatcher.attachLaneSettled(lane.view, channel.port1, { caller });
+  };
+  const caller: CallerContext = { pid: 300, uid: 1000, gid: 1000, umask: 0o022 };
+  try {
+    expect(await attach(caller)).toBe(true);
+    expect(await attach(caller)).toBe(true);
+    try {
+      await attach({ ...caller, uid: 0 });
+      throw new Error("expected EPERM");
+    } catch (err) {
+      expect(err).toBeInstanceOf(VfsErrnoError);
+      expect((err as VfsErrnoError).errno).toBe(Errno.EPERM);
+    }
+    expect(processTable.requireProcess(caller.pid).caller.uid).toBe(caller.uid);
+  } finally {
+    await dispatcher.close();
+    for (const port of ports) port.close();
+    supervisor.terminateOwner("test cleanup");
+  }
+});
+
+// ---- Direct-plane pins (I1) and settle-at-commit (T-I8) across sibling lanes ----
+
+const SOCKET_RIGHTS = FD_RIGHT_READ | FD_RIGHT_STAT | FD_RIGHT_POLL | FD_RIGHT_SOCK;
+
+interface SiblingContext {
+  readonly a: VfsRuntimeClient;
+  readonly b: VfsRuntimeClient;
+  readonly drops: LastRefDrop[];
+  install(endpointId: number): Promise<{ readonly fd: number; readonly incarnation: number }>;
+}
+
+async function withSharedSiblings(run: (ctx: SiblingContext) => Promise<void>): Promise<void> {
+  const sharedFs = new SharedFilesystem({ storage: "memory" });
+  const drops: LastRefDrop[] = [];
+  const clients: VfsRuntimeClient[] = [];
+  try {
+    await sharedFs.ready();
+    const unsubscribe = sharedFs.onLastRefDrop((drop) => drops.push(drop));
+    const identity = sharedFs.createIdentity();
+    const a = new VfsRuntimeClient(sharedFs.connect(identity));
+    clients.push(a);
+    a.getcwd();
+    const b = new VfsRuntimeClient(sharedFs.connectSibling(identity));
+    clients.push(b);
+    b.getcwd();
+    const context = await sharedFs.host.getProcessContext(identity.pid);
+    const install = async (endpointId: number) => {
+      const [installed] = await sharedFs.host.installSocketFds({
+        contextKey: context.contextKey,
+        contextIncarnation: context.contextIncarnation,
+        ownerToken: 1,
+        endpoints: [{ endpointId, cloexec: false, nonBlock: false, rights: SOCKET_RIGHTS }],
+      });
+      return { fd: installed!.fd, incarnation: installed!.slotIncarnation };
+    };
+    try {
+      await run({ a, b, drops, install });
+    } finally {
+      unsubscribe();
+    }
+  } finally {
+    for (const client of clients) client.dispose();
+    await sharedFs.dispose();
+  }
+}
+
+async function waitForDrop(drops: readonly LastRefDrop[], endpointId: number): Promise<void> {
+  const deadline = Date.now() + PIN_TIMEOUT_MS;
+  while (!drops.some((drop) => drop.endpointId === endpointId)) {
+    if (Date.now() >= deadline) throw new Error(`endpoint ${endpointId} was never reclaimed`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** Let in-flight kernel events reach this thread, so a drop that already happened is visible. */
+async function drainEvents(ctx: SiblingContext): Promise<void> {
+  await ctx.a.client.getcwd();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+test("T-I8: A's last-slot close and dup2 reply while B pins; reclamation waits for B's unpin", async () => {
+  await withSharedSiblings(async (ctx) => {
+    const closing = await ctx.install(801);
+    const pinned = ctx.b.client.pinSlot(
+      closing.fd,
+      SlotKind.SOCKET,
+      SlotAccess.READ,
+      closing.incarnation,
+    );
+    expect(pinned?.endpointId).toBe(801);
+    await ctx.a.client.closeFd(closing.fd, closing.incarnation);
+    expect(ctx.a.client.readSlot(closing.fd)).toBeUndefined();
+    expect(ctx.b.client.readSlot(closing.fd)).toBeUndefined();
+    await drainEvents(ctx);
+    expect(ctx.drops.some((drop) => drop.endpointId === 801)).toBe(false);
+    ctx.b.client.unpinSlot();
+    await waitForDrop(ctx.drops, 801);
+
+    const source = await ctx.install(802);
+    const target = await ctx.install(803);
+    expect(
+      ctx.b.client.pinSlot(target.fd, SlotKind.SOCKET, SlotAccess.READ, target.incarnation)
+        ?.endpointId,
+    ).toBe(803);
+    expect(await ctx.a.client.dup2(source.fd, target.fd)).toBe(target.fd);
+    expect(ctx.b.client.readSlot(target.fd)?.endpointId).toBe(802);
+    await drainEvents(ctx);
+    expect(ctx.drops.some((drop) => drop.endpointId === 803)).toBe(false);
+    ctx.b.client.unpinSlot();
+    await waitForDrop(ctx.drops, 803);
+    expect(ctx.drops.some((drop) => drop.endpointId === 802)).toBe(false);
+  });
+});
+
+test("I1: B's pins racing A's close and dup2 never outlive a reclaimed endpoint", async () => {
+  await withSharedSiblings(async (ctx) => {
+    let pinnedRounds = 0;
+    for (let round = 0; round < 24; round++) {
+      const victim = await ctx.install(900 + round * 2);
+      const replacement = round % 2 === 1 ? await ctx.install(901 + round * 2) : undefined;
+      const settled =
+        replacement === undefined
+          ? ctx.a.client.closeFd(victim.fd, victim.incarnation)
+          : ctx.a.client.dup2(replacement.fd, victim.fd);
+      // Pin attempts race the kernel's commit; `round` staggers where they land.
+      let pin: ReturnType<typeof ctx.b.client.pinSlot> = undefined;
+      for (let spin = 0; spin <= round * 64 && !pin; spin++) {
+        pin = ctx.b.client.pinSlot(victim.fd, SlotKind.SOCKET, SlotAccess.READ, victim.incarnation);
+      }
+      await settled;
+      if (pin) {
+        pinnedRounds++;
+        expect(pin.endpointId).toBe(900 + round * 2);
+        await drainEvents(ctx);
+        expect(ctx.drops.some((drop) => drop.endpointId === 900 + round * 2)).toBe(false);
+        ctx.b.client.unpinSlot();
+      }
+      await waitForDrop(ctx.drops, 900 + round * 2);
+      if (replacement === undefined) continue;
+      expect(ctx.b.client.readSlot(victim.fd)?.endpointId).toBe(901 + round * 2);
+      await ctx.a.client.closeFd(victim.fd);
+      await ctx.a.client.closeFd(replacement.fd);
+      await waitForDrop(ctx.drops, 901 + round * 2);
+    }
+    expect(pinnedRounds).toBeGreaterThan(0);
+  });
+});

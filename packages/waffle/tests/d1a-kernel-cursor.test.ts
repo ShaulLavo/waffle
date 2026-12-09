@@ -12,6 +12,7 @@ import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { FcntlLockCmd, OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { WASI_GRANT_ALL } from "../vfs/kernel/grant.js";
 import { wasiBaseWithin } from "./grant-helpers.js";
+import { narrowSlotGrant } from "../vfs/transport/slot-description.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import {
   connectTestVfsIdentity,
@@ -450,7 +451,8 @@ test("kernel OPENAT EMPTY_PATH bounds reopen access and rights to the source des
   expect(readText(pair.parentFs, pair.parentHandle, 16, 0)).toBe("keep-me");
 
   // Attenuate FD_RIGHT_SEEK off roFd, then reopen for reading: reopened fd keeps FD_RIGHT_SEEK stripped.
-  pair.parentFs.client.narrowGrantSync(
+  narrowSlotGrant(
+    pair.parentFs.client,
     roFd,
     wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT),
     WASI_GRANT_ALL,

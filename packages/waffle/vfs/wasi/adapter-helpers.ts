@@ -27,6 +27,7 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import { FD_FLAG_CLOEXEC, type SlotDescription } from "../kernel/ofd.js";
 import type { SharedSlotSnapshot } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
+import { describeSlot, dupSlot, narrowSlotGrant } from "../transport/slot-description.js";
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js";
 import {
   FcntlFdCmd,
@@ -357,6 +358,7 @@ interface OpenHandleInfo {
   readonly nodeKind: FileStat["kind"];
   readonly refCount: number;
   readonly slotIncarnation: number | undefined;
+  readonly description?: SlotDescription | undefined;
 }
 
 interface VfsDescriptorControlHost {
@@ -392,17 +394,18 @@ export function createVfsDescriptorControl(
   const bindingFor = (
     handle: FileHandle,
     fd: number,
-    nodeKind: FileStat["kind"],
     expectedIncarnation?: number,
+    description?: SlotDescription,
   ): KernelBinding => ({
     handle,
     kernelFd: fd,
     snapshot: liveSnapshot(client, fd, expectedIncarnation),
+    ...(description === undefined ? {} : { grant: toGrantView(description) }),
   });
   return {
     inspectHandle: (handle) => {
       const info = host.inspectOpenHandle(handle);
-      return info ? bindingFor(handle, info.fd, info.nodeKind, info.slotIncarnation) : undefined;
+      return info ? bindingFor(handle, info.fd, info.slotIncarnation, info.description) : undefined;
     },
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
@@ -412,13 +415,13 @@ export function createVfsDescriptorControl(
       try {
         const expectedSrcIncarnation = options?.expectedSrcIncarnation ?? src.slotIncarnation;
         const attenuateWasiBase = options?.attenuateWasiRights;
-        const newFd = client.dupSync(src.fd, {
+        const description = dupSlot(client, src.fd, {
           cloexec,
           expectedSrcIncarnation,
           attenuateWasiBase,
         });
-        const handle = host.adoptDuplicatedFd(newFd, src.nodeKind);
-        return bindingFor(handle, newFd, src.nodeKind);
+        const handle = host.adoptDuplicatedFd(description.fd, src.nodeKind);
+        return bindingFor(handle, description.fd, undefined, description);
       } catch (err) {
         if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
         throw err;
@@ -426,7 +429,7 @@ export function createVfsDescriptorControl(
     },
     adoptKernelFd: (kernelFd, nodeKind) => {
       const handle = host.adoptDuplicatedFd(kernelFd, nodeKind);
-      return bindingFor(handle, kernelFd, nodeKind);
+      return bindingFor(handle, kernelFd);
     },
     discardHandle: (handle) => host.discardOpenHandle(handle),
     dup2Handle: (srcHandle, dstHandle, cloexec) => {
@@ -443,7 +446,7 @@ export function createVfsDescriptorControl(
           expectedDestIncarnation: dst.slotIncarnation,
         });
         const handle = host.replaceAfterDup2(dstHandle, newFd, src.nodeKind);
-        return bindingFor(handle, newFd, src.nodeKind);
+        return bindingFor(handle, newFd);
       } catch (err) {
         if (err instanceof VfsErrnoError) {
           if (err.errno === Errno.ESTALE) return "stale-dst";
@@ -505,13 +508,13 @@ export function createVfsDescriptorControl(
     describeGrant: (handle) => {
       const info = host.inspectOpenHandle(handle);
       if (!info) return -8;
-      return grantCall(() => client.describeSlotSync(info.fd, info.slotIncarnation ?? 0));
+      return grantCall(() => describeSlot(client, info.fd, info.slotIncarnation ?? 0));
     },
     narrowGrant: (handle, base, inheriting, options) => {
       const info = host.inspectOpenHandle(handle);
       if (!info) return -8;
       return grantCall(() =>
-        client.narrowGrantSync(info.fd, base, inheriting, info.slotIncarnation ?? 0, options),
+        narrowSlotGrant(client, info.fd, base, inheriting, info.slotIncarnation ?? 0, options),
       );
     },
   };

@@ -1,10 +1,12 @@
 import type { WasiGrantRequest } from "../../core/filesystem.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
-import { Errno, VfsErrnoError } from "../errno.js";
+import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { SlotGrant } from "../kernel/grant.js";
 import type { SlotDescription } from "../kernel/ofd.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
-import { OpenFlagBit } from "./lane-layout.js";
+import type { VfsGuestClient } from "./guest-client.js";
+import { encodeDupFlags, type GuestDupOptions } from "./guest-client-encoding.js";
+import { NarrowGrantFlag, OpenFlagBit, VfsOpcode } from "./lane-layout.js";
 
 /** Fixed head of a `DESCRIBE_SLOT` / `NARROW_GRANT` reply payload; the preopen name follows. */
 const DescriptionLayout = {
@@ -47,7 +49,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
 }
 
 /** Decode a `DESCRIBE_SLOT` / `NARROW_GRANT` reply for slot `fd`. */
-export function decodeSlotDescription(
+function decodeSlotDescription(
   fd: number,
   generation: bigint,
   payload: Uint8Array,
@@ -118,4 +120,74 @@ export function takeGrantOpenPayload(payload: Uint8Array): {
     },
     path: payload.subarray(GrantRequestLayout.BYTES),
   };
+}
+
+/** The kernel's exact grant and identity for slot `fd` (`expectedIncarnation` `0`: any). */
+export function describeSlot(
+  client: VfsGuestClient,
+  fd: number,
+  expectedIncarnation = 0,
+): SlotDescription {
+  const reply = client.invokeSync(
+    VfsOpcode.DESCRIBE_SLOT,
+    0,
+    BigInt(fd),
+    BigInt(expectedIncarnation),
+    0n,
+  );
+  return decodeSlotReply(fd, reply);
+}
+
+/**
+ * Ask the kernel to narrow slot `fd`'s grant (never widens), naming its preopen once when
+ * `preopen` is given and narrowing its kernel rights too with `kernelRights`, and return the
+ * slot's resulting exact description.
+ */
+export function narrowSlotGrant(
+  client: VfsGuestClient,
+  fd: number,
+  base: bigint,
+  inheriting: bigint,
+  expectedIncarnation = 0,
+  options?: { readonly preopen?: string; readonly kernelRights?: boolean },
+): SlotDescription {
+  const preopen = options?.preopen;
+  const reply = client.invokeSync(
+    VfsOpcode.NARROW_GRANT,
+    options?.kernelRights ? NarrowGrantFlag.KERNEL_RIGHTS : 0,
+    BigInt(fd) | (BigInt(expectedIncarnation >>> 0) << 32n),
+    BigInt.asUintN(64, base),
+    BigInt.asUintN(64, inheriting),
+    preopen === undefined ? undefined : encodePathBytes(preopen),
+  );
+  return decodeSlotReply(fd, reply);
+}
+
+/**
+ * `dup` slot `fd` and return the new slot's exact description, which the kernel's reply carries.
+ */
+export function dupSlot(
+  client: VfsGuestClient,
+  fd: number,
+  options: GuestDupOptions,
+): SlotDescription {
+  const reply = client.invokeSync(
+    VfsOpcode.DUP,
+    encodeDupFlags(options),
+    BigInt(fd),
+    BigInt(options.expectedSrcIncarnation ?? 0),
+    options.attenuateWasiBase ?? 0n,
+  );
+  return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** The slot description an `OPENAT` reply carries when its request named WASI rights. */
+export function decodeSlotReply(
+  fd: number,
+  reply: { readonly errno: number; readonly res: bigint; readonly payload: Uint8Array },
+): SlotDescription {
+  if (reply.errno !== 0) {
+    throw new VfsErrnoError(reply.errno as ErrnoCode, `Slot ${fd} grant request failed`);
+  }
+  return decodeSlotDescription(fd, reply.res, reply.payload);
 }

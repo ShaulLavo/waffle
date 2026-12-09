@@ -13,7 +13,7 @@ import { encodeDirectoryEntries } from "./codec.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
 import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
-import { takeGrantOpenPayload } from "./slot-description.js";
+import { encodeSlotDescription, takeGrantOpenPayload } from "./slot-description.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
@@ -100,6 +100,15 @@ async function handleOpenAt(
   await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath, authorize);
 }
 
+/** Reply with the opened slot's exact grant, so the guest binds it without a second call. */
+function describeOpened(
+  host: Phase2DispatchHost,
+  proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
+  fd: number,
+): number {
+  return encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView());
+}
+
 /** The directory slot's grant when the open commits; the slot must still be the one opened at. */
 function directoryGrantAtCommit(
   proc: ReturnType<Phase2DispatchHost["processTable"]["requireProcess"]>,
@@ -149,7 +158,7 @@ async function handleOpenAtCwd(
       ...(grant ? { grant: { base: grant.base, inheriting: grant.inheriting } } : {}),
     });
     committed = true;
-    host.finishOk(BigInt(fd), 0);
+    host.finishOk(BigInt(fd), grant ? describeOpened(host, proc, fd) : 0);
   } catch (err) {
     slot.release();
     if (openedOfd && !committed) {
@@ -221,7 +230,7 @@ async function handleOpenAtVfsDir(
     const grant = authorize?.();
     const fd = slot.commit(openedOfd, { cloexec, rights, ...(grant ? { grant } : {}) });
     committed = true;
-    host.finishOk(BigInt(fd), 0);
+    host.finishOk(BigInt(fd), grant ? describeOpened(host, proc, fd) : 0);
   } catch (err) {
     slot.release();
     if (openedOfd && !committed) {
