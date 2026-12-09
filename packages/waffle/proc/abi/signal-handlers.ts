@@ -5,6 +5,7 @@ import {
   RuntimeSignalFlags,
   RuntimeSignalMode,
   SIGSET_BYTES,
+  SignalDispatchKind,
 } from "../../core/control/signal-restart.js";
 import { type ControlCells, controlLoad, controlWait } from "../control.js";
 import { unpackSigchldInfo } from "../directory/admission.js";
@@ -144,7 +145,7 @@ function runSigsuspendWait(ctx: SigsuspendWaitContext): void {
       if (!ctx.dispatcher) return;
       if (ctx.dispatcher.isInCriticalSection) return;
       const outcome = ctx.dispatcher.dispatchPendingSignals();
-      if (outcome.kind !== "dispatched" || outcome.handlersRun > 0) {
+      if (outcome.kind !== SignalDispatchKind.dispatched || outcome.handlersRun > 0) {
         return;
       }
       if (ctx.hasPendingLanding()) return;

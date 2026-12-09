@@ -81,7 +81,12 @@ interface PendingRequest {
  * got the request, so it holds nothing under the lane. `lost`: no answer can come, whatever the
  * kernel did with it.
  */
-export type LaneAdmission = "admitted" | "refused" | "lost";
+export const LaneAdmission = {
+  admitted: "admitted",
+  refused: "refused",
+  lost: "lost",
+} as const;
+export type LaneAdmission = (typeof LaneAdmission)[keyof typeof LaneAdmission];
 
 interface KernelExitWatch {
   readonly name: string;
@@ -646,11 +651,11 @@ export class VfsWorkerHostClient {
     };
     const transfer = doorbellPort ? [doorbellPort] : [];
     const accepting = this.accepting;
-    this.call(request, transfer, undefined, () => outcome.resolve("lost")).then(
-      () => outcome.resolve("admitted"),
+    this.call(request, transfer, undefined, () => outcome.resolve(LaneAdmission.lost)).then(
+      () => outcome.resolve(LaneAdmission.admitted),
       () => {
         if (!accepting) doorbellPort?.close();
-        outcome.resolve("refused");
+        outcome.resolve(LaneAdmission.refused);
       },
     );
     return outcome.promise;
