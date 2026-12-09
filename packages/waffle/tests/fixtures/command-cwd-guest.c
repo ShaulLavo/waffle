@@ -1,6 +1,9 @@
 // Final-link C proof for Waffle's shared Preview 1 command-cwd CRT startup.
 // Intentionally declares no runtime_proc.cwd import, calls no chdir(), and
-// never reads PWD to set the working directory.
+// never reads PWD to set the working directory. A constructor and main each run
+// a relative open and a relative rename; `--rename-cwd FROM TO` then renames
+// the working directory and repeats both through it. Its Rust twin is
+// command-cwd-rust.rs; both print the same report.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -14,6 +17,11 @@ static int ctor_cwd_ok;
 static char ctor_rel[64];
 static int ctor_rel_ok;
 static int ctor_rel_errno;
+static int ctor_rename_errno;
+
+static int rename_errno(const char *from, const char *to) {
+  return rename(from, to) == 0 ? 0 : errno;
+}
 
 static int read_relative_file(char *out, size_t capacity, int *err_out) {
   int fd = open("rel.txt", O_RDONLY);
@@ -37,6 +45,7 @@ __attribute__((constructor)) static void record_startup_cwd(void) {
     ctor_cwd_ok = 1;
   }
   ctor_rel_ok = read_relative_file(ctor_rel, sizeof(ctor_rel), &ctor_rel_errno);
+  ctor_rename_errno = rename_errno("ctor-from.txt", "ctor-to.txt");
 }
 
 #ifdef WAFFLE_TEST_PLAIN_MAIN
@@ -61,6 +70,12 @@ int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "--stdout-only") == 0) {
     if (ctor_rel_ok || ctor_rel_errno == 0) {
       return 30;
+    }
+    if (ctor_rename_errno == 0) {
+      return 34;
+    }
+    if (rename_errno("main-from.txt", "main-to.txt") == 0) {
+      return 35;
     }
     int rel_fd = open("rel.txt", O_RDONLY);
     if (rel_fd >= 0) {
@@ -90,8 +105,26 @@ int main(int argc, char **argv) {
   if (!read_relative_file(main_rel, sizeof(main_rel), &main_err)) {
     return 23;
   }
-  printf("ctor_cwd=%s\nctor_rel=%s\nmain_cwd=%s\nmain_rel=%s\npwd=%s\n",
-         ctor_cwd, ctor_rel, main_cwd, main_rel, pwd_text);
+  int main_rename = rename_errno("main-from.txt", "main-to.txt");
+  printf("ctor_cwd=%s\nctor_rel=%s\nctor_rename=%d\nmain_cwd=%s\nmain_rel=%s\n"
+         "main_rename=%d\npwd=%s\n",
+         ctor_cwd, ctor_rel, ctor_rename_errno, main_cwd, main_rel, main_rename,
+         pwd_text);
+  if (argc == 4 && strcmp(argv[1], "--rename-cwd") == 0) {
+    int cwd_rename = rename_errno(argv[2], argv[3]);
+    char moved_cwd[256];
+    if (getcwd(moved_cwd, sizeof(moved_cwd)) == NULL) {
+      return 24;
+    }
+    char moved_rel[64];
+    int moved_err = 0;
+    if (!read_relative_file(moved_rel, sizeof(moved_rel), &moved_err)) {
+      return 25;
+    }
+    int moved_rename = rename_errno("moved-from.txt", "moved-to.txt");
+    printf("cwd_rename=%d\nmoved_cwd=%s\nmoved_rel=%s\nmoved_rename=%d\n",
+           cwd_rename, moved_cwd, moved_rel, moved_rename);
+  }
   return 0;
 }
 

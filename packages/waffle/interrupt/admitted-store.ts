@@ -2,8 +2,8 @@ import {
   INTERRUPT_INTERVAL,
   INTERRUPT_POLICY,
   INTERRUPT_REWRITER_REVISION,
-  type InterruptRewriteProfile,
 } from "./rewriter-internal.js";
+import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js";
 
 export { INTERRUPT_INTERVAL, INTERRUPT_POLICY };
 export const ADMITTED_CACHE_PREFIX = "waffle-admitted:";
@@ -17,7 +17,7 @@ type StoreLimits = { readonly [Key in keyof typeof ADMITTED_STORE_LIMITS]: numbe
 
 export function interruptTransformId(
   limits: StoreLimits = ADMITTED_STORE_LIMITS,
-  profile: InterruptRewriteProfile = "ordinary",
+  profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
 ): string {
   return `interrupt-r${INTERRUPT_REWRITER_REVISION}-${INTERRUPT_POLICY}-${INTERRUPT_INTERVAL}-${profile}-e${limits.maxEntries}-b${limits.maxEntryBytes}-t${limits.maxTotalBytes}`;
 }
@@ -84,7 +84,7 @@ export function admittedKey(
   origin: string,
   sourceSha256: string,
   limits: StoreLimits = ADMITTED_STORE_LIMITS,
-  profile: InterruptRewriteProfile = "ordinary",
+  profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
 ): string {
   return `${origin}/__waffle/admitted/${interruptTransformId(limits, profile)}/${sourceSha256}.wasm`;
 }
@@ -130,8 +130,8 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
     for (const name of names) {
       if (
         name.startsWith(ADMITTED_CACHE_PREFIX) &&
-        name !== this.name("ordinary") &&
-        name !== this.name("supervised-thread")
+        name !== this.name(InterruptProfile.Ordinary) &&
+        name !== this.name(InterruptProfile.Supervised)
       )
         await this.storage.delete(name);
     }
@@ -139,7 +139,7 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
 
   async open(
     hash: string,
-    profile: InterruptRewriteProfile = "ordinary",
+    profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
   ): Promise<AdmittedEntry | undefined> {
     const start = programTime();
     try {
@@ -160,7 +160,7 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
   put(
     hash: string,
     admitted: Uint8Array<ArrayBuffer>,
-    profile: InterruptRewriteProfile = "ordinary",
+    profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
   ): Promise<void> {
     if (admitted.byteLength > this.limits.maxEntryBytes) return Promise.resolve();
     const pending = this.maintenance.then(() => this.write(hash, admitted, profile));
@@ -219,7 +219,7 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
     }
   }
 
-  evict(hash: string, profile: InterruptRewriteProfile = "ordinary"): Promise<void> {
+  evict(hash: string, profile: InterruptRewriteProfile = InterruptProfile.Ordinary): Promise<void> {
     const pending = this.maintenance.then(() => this.remove(hash, profile));
     this.maintenance = pending;
     return pending;

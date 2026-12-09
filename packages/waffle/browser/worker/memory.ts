@@ -1,3 +1,4 @@
+import { WasmJsKind } from "../../memory/wasm-format.js";
 import {
   BigInt64ArrayConstructor,
   BigIntConstructor,
@@ -138,7 +139,7 @@ export function bindImportedMemory(
   const entries = wasmModuleImports(module);
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index]!;
-    if (entry.kind !== "memory") continue;
+    if (entry.kind !== WasmJsKind.Memory) continue;
     const memory = imports[entry.module]?.[entry.name];
     if (memory instanceof WebAssembly.Memory) bind(memory);
   }

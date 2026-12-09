@@ -433,6 +433,34 @@ function runBadCwdStartupCase(
   }
 }
 
+/** Files a run renames relative to its working directory, seeded as `<step>-from.txt`. */
+const renameSteps = ["ctor", "main"] as const;
+
+function renameSeeds(directory: string, steps: readonly string[] = renameSteps) {
+  return Object.fromEntries(steps.map((step) => [`${directory}/${step}-from.txt`, step]));
+}
+
+function renamePaths(directory: string, steps: readonly string[] = renameSteps): string[] {
+  return steps.flatMap((step) => [`${directory}/${step}-from.txt`, `${directory}/${step}-to.txt`]);
+}
+
+/** Every relative rename landed inside `directory` and nowhere else. */
+function renamedIn(directory: string, steps: readonly string[] = renameSteps) {
+  return Object.fromEntries(
+    steps.flatMap((step) => [
+      [`${directory}/${step}-from.txt`, null],
+      [`${directory}/${step}-to.txt`, step],
+    ]),
+  );
+}
+
+function commandReport(cwd: string, rel: string, pwd: string): string {
+  return (
+    `ctor_cwd=${cwd}\nctor_rel=${rel}\nctor_rename=0\n` +
+    `main_cwd=${cwd}\nmain_rel=${rel}\nmain_rename=0\npwd=${pwd}\n`
+  );
+}
+
 async function assertSpawnCwdCase(row: CommandCwdMatrixRow): Promise<void> {
   const run = await runCommandCwdIntegration({
     mode: "spawn",
@@ -443,13 +471,14 @@ async function assertSpawnCwdCase(row: CommandCwdMatrixRow): Promise<void> {
       "/rel.txt": "root-decoy",
       "/forged/rel.txt": "forged-decoy",
       "/work/深/rel.txt": "deep-spawn",
+      ...renameSeeds("/work/深"),
     },
+    readBack: renamePaths("/work/深"),
   });
   expect(run.errors).toEqual([]);
   expect(run.result).toMatchObject({ kind: "exited", code: 0 });
-  expect(run.output).toBe(
-    `ctor_cwd=/work/深\nctor_rel=deep-spawn\nmain_cwd=/work/深\nmain_rel=deep-spawn\npwd=${row.expectedPwd}\n`,
-  );
+  expect(run.output).toBe(commandReport("/work/深", "deep-spawn", row.expectedPwd));
+  expect(run.files).toEqual(renamedIn("/work/深"));
 }
 
 async function assertExecCwdCase(row: CommandCwdMatrixRow): Promise<void> {
@@ -462,13 +491,14 @@ async function assertExecCwdCase(row: CommandCwdMatrixRow): Promise<void> {
       "/rel.txt": "root-decoy",
       "/forged/rel.txt": "forged-decoy",
       "/next/rel.txt": "after-exec",
+      ...renameSeeds("/next"),
     },
+    readBack: renamePaths("/next"),
   });
   expect(run.errors).toEqual([]);
   expect(run.result).toMatchObject({ kind: "exited", code: 0 });
-  expect(run.output).toBe(
-    `ctor_cwd=/next\nctor_rel=after-exec\nmain_cwd=/next\nmain_rel=after-exec\npwd=${row.expectedPwd}\n`,
-  );
+  expect(run.output).toBe(commandReport("/next", "after-exec", row.expectedPwd));
+  expect(run.files).toEqual(renamedIn("/next"));
 }
 
 async function assertStdoutOnlyExecCwdCase(row: CommandCwdMatrixRow): Promise<void> {
@@ -481,13 +511,70 @@ async function assertStdoutOnlyExecCwdCase(row: CommandCwdMatrixRow): Promise<vo
     files: {
       "/fixture": "fixture",
       "/next/rel.txt": "must-stay-unreachable",
+      ...renameSeeds("/next"),
     },
+    readBack: renamePaths("/next"),
   });
   expect(run.errors).toEqual([]);
   expect(run.result).toMatchObject({ kind: "exited", code: 0 });
   expect(run.output).toBe(
     `ctor_cwd=/next\nmain_cwd=/next\npwd=${row.expectedPwd}\nctor_fs_denied=1\nmain_fs_denied=1\n`,
   );
+  // A launch without a preopen gains no authority through the cwd operand: nothing moved.
+  expect(run.files).toEqual({
+    "/next/ctor-from.txt": "ctor",
+    "/next/ctor-to.txt": null,
+    "/next/main-from.txt": "main",
+    "/next/main-to.txt": null,
+  });
+}
+
+/** The guest renames its own working directory, then opens and renames through it. */
+async function assertExecRenamesItsCwd(entry: CommandCwdGuestSpec): Promise<void> {
+  const run = await runCommandCwdIntegration({
+    mode: "exec",
+    guestBytes: await loadLibcFixtureBytes(entry.file),
+    cwd: "/next",
+    env: {},
+    args: ["--rename-cwd", "/next", "/moved"],
+    files: {
+      "/rel.txt": "root-decoy",
+      "/next/rel.txt": "after-exec",
+      ...renameSeeds("/next", ["ctor", "main", "moved"]),
+    },
+    readBack: renamePaths("/moved", ["ctor", "main", "moved"]).concat("/next/rel.txt"),
+  });
+  expect(run.errors).toEqual([]);
+  expect(run.result).toMatchObject({ kind: "exited", code: 0 });
+  expect(run.output).toBe(
+    commandReport("/next", "after-exec", "<unset>") +
+      "cwd_rename=0\nmoved_cwd=/moved\nmoved_rel=after-exec\nmoved_rename=0\n",
+  );
+  expect(run.files).toEqual({
+    ...renamedIn("/moved", ["ctor", "main", "moved"]),
+    "/next/rel.txt": null,
+  });
+}
+
+/** The cwd is renamed from outside before the guest starts; constructors resolve through it. */
+async function assertSpawnAfterOutsideRename(entry: CommandCwdGuestSpec): Promise<void> {
+  const run = await runCommandCwdIntegration({
+    mode: "spawn",
+    guestBytes: await loadLibcFixtureBytes(entry.file),
+    cwd: "/work/深",
+    env: {},
+    renameBeforeStart: { from: "/work/深", to: "/work/moved" },
+    files: {
+      "/rel.txt": "root-decoy",
+      "/work/深/rel.txt": "deep-spawn",
+      ...renameSeeds("/work/深"),
+    },
+    readBack: renamePaths("/work/moved"),
+  });
+  expect(run.errors).toEqual([]);
+  expect(run.result).toMatchObject({ kind: "exited", code: 0 });
+  expect(run.output).toBe(commandReport("/work/moved", "deep-spawn", "<unset>"));
+  expect(run.files).toEqual(renamedIn("/work/moved"));
 }
 
 async function assertInvalidCwdExitsBeforeConstructors(entry: CommandCwdGuestSpec): Promise<void> {
@@ -525,6 +612,18 @@ describe.skipIf(!fixtures)(
     for (const entry of commandCwdGuests) {
       test(`${entry.label} startup exits EX_OSERR before constructors on invalid runtime_proc.cwd`, () =>
         assertInvalidCwdExitsBeforeConstructors(entry));
+
+      test(
+        `${entry.label} renames its cwd, then opens and renames through it`,
+        () => assertExecRenamesItsCwd(entry),
+        20_000,
+      );
+
+      test(
+        `${entry.label} constructors resolve through a cwd renamed before start`,
+        () => assertSpawnAfterOutsideRename(entry),
+        20_000,
+      );
     }
 
     test("patched reactor does not import runtime_proc.cwd", async () => {

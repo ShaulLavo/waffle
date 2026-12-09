@@ -1,8 +1,10 @@
+import { WasmImportModule } from "../memory/wasm-format.js";
 import { recordDefaultLauncherAbi } from "../core/preview1-abi.js";
 import { declareModuleMemory } from "../memory/declarations.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
 import { admittedModuleDiagnostics, recordAdmittedModuleDiagnostics } from "./diagnostics.js";
-import { type InterruptRewriteProfile, rewriteInterruptsOwned } from "./rewriter-internal.js";
+import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js";
+import { rewriteInterruptsOwned } from "./rewriter-internal.js";
 import {
   cacheStorageAdmittedStore,
   ADMITTED_STORE_LIMITS,
@@ -106,7 +108,7 @@ export class InterruptModuleCache {
 
   async compile(
     source: Uint8Array,
-    profile: InterruptRewriteProfile = "ordinary",
+    profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
     options?: InterruptCompileOptions,
   ): Promise<WebAssembly.Module> {
     const start = programTime();
@@ -564,12 +566,14 @@ function hasRequiredImports(module: WebAssembly.Module, profile: InterruptRewrit
   const has = (importName: string) =>
     imports.some(
       (entry) =>
-        entry.module === "runtime_proc" && entry.name === importName && entry.kind === "function",
+        entry.module === WasmImportModule.RuntimeProc &&
+        entry.name === importName &&
+        entry.kind === "function",
     );
   if (!has("__waffle_fatal")) return false;
   const wait32 = has("__waffle_wait32");
   const wait64 = has("__waffle_wait64");
-  return profile === "supervised-thread" ? wait32 && wait64 : !wait32 && !wait64;
+  return profile === InterruptProfile.Supervised ? wait32 && wait64 : !wait32 && !wait64;
 }
 
 function recordDiagnostics(
@@ -580,8 +584,8 @@ function recordDiagnostics(
   profile: InterruptRewriteProfile,
   nonce: string,
 ): boolean {
-  const addedImports = profile === "supervised-thread" ? 3 : 1;
-  const trailingWrappers = profile === "supervised-thread" ? 2 : 0;
+  const addedImports = profile === InterruptProfile.Supervised ? 3 : 1;
+  const trailingWrappers = profile === InterruptProfile.Supervised ? 2 : 0;
   const importedFunctions = WebAssembly.Module.imports(module).filter(
     (entry) => entry.kind === "function",
   ).length;
@@ -706,7 +710,7 @@ let modules: InterruptModuleCache | undefined;
 /** Called through the existing lazy loader import, not on the synchronous spawn path. */
 export function compileInterruptible(
   bytes: Uint8Array,
-  profile: InterruptRewriteProfile = "ordinary",
+  profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
   options?: InterruptCompileOptions,
 ): Promise<WebAssembly.Module> {
   modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore());
@@ -718,7 +722,7 @@ export function compileInterruptibleOwned(
   bytes: Uint8Array,
   profileOrResolver:
     | InterruptRewriteProfile
-    | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile) = "ordinary",
+    | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile) = InterruptProfile.Ordinary,
   options?: InterruptCompileOptions & { readonly alreadyOwned?: boolean },
 ): Promise<WebAssembly.Module> {
   modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore());

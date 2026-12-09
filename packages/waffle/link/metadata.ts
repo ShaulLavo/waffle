@@ -1,3 +1,9 @@
+import {
+  WASM_MEMORY_NAME,
+  WasmImportKind,
+  WasmImportModule,
+  WasmValType,
+} from "../memory/wasm-format.js";
 import { decodeWasmLimits } from "../memory/declarations.js";
 import { ExecutableFormatError } from "../proc/start-errno.js";
 import { decodeDylinkMemoryInfo, readDylinkSubsections, type MemoryInfo } from "./dylink.js";
@@ -19,7 +25,7 @@ interface FunctionImport extends FunctionSignature {
   readonly binding: "required" | "weak";
 }
 interface GlobalType {
-  readonly value: 0x7f;
+  readonly value: typeof WasmValType.I32;
   readonly mutable: boolean;
 }
 interface GlobalImport extends GlobalType {
@@ -114,7 +120,8 @@ function importGlobal(
   index: number,
 ): GlobalImport {
   if (!relocatable) invalid(reader.member, "core must own its globals");
-  if (reader.byte() !== 0x7f) invalid(reader.member, "only i32 global imports are supported");
+  if (reader.byte() !== WasmValType.I32)
+    invalid(reader.member, "only i32 global imports are supported");
   const mutable = reader.byte();
   if (mutable > 1) invalid(reader.member, "invalid global mutability");
   if (core && namespace === "GOT.mem" && !["__stack_low", "__stack_high"].includes(name))
@@ -130,7 +137,7 @@ function importGlobal(
       reader.member,
       `${core ? "core" : "side"} globals must import env, GOT.mem or GOT.func`,
     );
-  return { module: namespace, name, index, value: 0x7f, mutable: mutable === 1 };
+  return { module: namespace, name, index, value: WasmValType.I32, mutable: mutable === 1 };
 }
 
 function imports(
@@ -149,9 +156,9 @@ function imports(
       name = reader.name(),
       kind = reader.byte();
     const got = namespace === "GOT.mem" || namespace === "GOT.func";
-    if (namespace.startsWith("GOT.") && (!got || !relocatable || kind !== 3))
+    if (namespace.startsWith("GOT.") && (!got || !relocatable || kind !== WasmImportKind.Global))
       invalid(reader.member, `unsupported ${namespace}.${name}`);
-    if (kind === 0)
+    if (kind === WasmImportKind.Function)
       functions.push({
         ...functionType(reader, types),
         module: namespace,
@@ -159,8 +166,9 @@ function imports(
         index: functions.length,
         binding: "required",
       });
-    else if (kind === 1) {
-      if (reader.byte() !== 0x70) invalid(reader.member, "only funcref tables are supported");
+    else if (kind === WasmImportKind.Table) {
+      if (reader.byte() !== WasmValType.FuncRef)
+        invalid(reader.member, "only funcref tables are supported");
       limits(reader);
       tables++;
       if (relocatable && (namespace !== "env" || name !== "__indirect_function_table"))
@@ -168,12 +176,12 @@ function imports(
           reader.member,
           `${core ? "core" : "side"} table must import env.__indirect_function_table`,
         );
-    } else if (kind === 2) {
+    } else if (kind === WasmImportKind.Memory) {
       limits(reader, relocatable);
       memories++;
-      if (relocatable && (namespace !== "env" || name !== "memory"))
+      if (relocatable && (namespace !== WasmImportModule.Env || name !== WASM_MEMORY_NAME))
         invalid(reader.member, `${core ? "core" : "side"} memory must import env.memory`);
-    } else if (kind === 3) {
+    } else if (kind === WasmImportKind.Global) {
       globals.push(importGlobal(reader, relocatable, core, namespace, name, globals.length));
     } else invalid(reader.member, "tags and unknown import kinds are unsupported");
   }
@@ -426,7 +434,8 @@ function definedGlobals(
   for (let index = 0; index < count; index++) {
     const value = globals.byte(),
       mutable = globals.byte();
-    if (value !== 0x7f || mutable > 1) invalid(member, "only defined i32 globals are supported");
+    if (value !== WasmValType.I32 || mutable > 1)
+      invalid(member, "only defined i32 globals are supported");
     result.push({ value, mutable: mutable === 1 });
     const opcode = globals.byte();
     constant.push(opcode === 0x41);
@@ -444,7 +453,7 @@ function definedGlobals(
 function coreLayout(sections: Map<number, Reader>, member: string): void {
   const table = sections.get(4),
     memory = sections.get(5);
-  if (!table || table.u32() !== 1 || table.byte() !== 0x70)
+  if (!table || table.u32() !== 1 || table.byte() !== WasmValType.FuncRef)
     invalid(member, "core requires one defined funcref table");
   limits(table);
   table.done();

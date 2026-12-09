@@ -1,4 +1,10 @@
 import {
+  WASM_MEMORY_NAME,
+  WasmForkImport,
+  WasmImportModule,
+  WasmJsKind,
+} from "../memory/wasm-format.ts";
+import {
   arrayAppend,
   typedArrayLength,
   Uint8ArrayConstructor,
@@ -316,24 +322,28 @@ function importValue(
   wasi: Record<string, GuestFunction>,
   spawn: (startArg: number) => number,
 ): WebAssembly.ImportValue {
-  if (entry.kind === "memory" && entry.module === "env" && entry.name === "memory")
+  if (
+    entry.kind === WasmJsKind.Memory &&
+    entry.module === WasmImportModule.Env &&
+    entry.name === WASM_MEMORY_NAME
+  )
     return options.memory;
   if (entry.kind !== "function")
     throw new TypeError(`unsupported thread import ${entry.module}.${entry.name}`);
-  if (entry.module === "wasi_snapshot_preview1" && objectHasOwn(wasi, entry.name))
+  if (entry.module === WasmImportModule.WasiPreview1 && objectHasOwn(wasi, entry.name))
     return wasi[entry.name]!;
   if (entry.module === "wasi" && entry.name === "thread-spawn") return spawn;
-  if (entry.module === "runtime_proc" && entry.name === "exec") return () => -58;
+  if (entry.module === WasmImportModule.RuntimeProc && entry.name === "exec") return () => -58;
   if (
-    entry.module === "runtime_proc" &&
-    (entry.name === "fork_begin" || entry.name === "fork_exit")
+    entry.module === WasmImportModule.RuntimeProc &&
+    (entry.name === WasmForkImport.Begin || entry.name === WasmForkImport.Exit)
   )
     return () => -52;
-  if (entry.module === "runtime_proc" && entry.name === "fork_restore")
+  if (entry.module === WasmImportModule.RuntimeProc && entry.name === WasmForkImport.Restore)
     return () => {
       throw new Error("fork_restore is unsupported on the thread route");
     };
-  if (entry.module === "runtime_proc" && objectHasOwn(options.interrupt, entry.name))
+  if (entry.module === WasmImportModule.RuntimeProc && objectHasOwn(options.interrupt, entry.name))
     return options.interrupt[entry.name]!;
   throw new TypeError(`unsupported thread import ${entry.module}.${entry.name}`);
 }

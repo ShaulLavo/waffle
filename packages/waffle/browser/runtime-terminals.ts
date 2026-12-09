@@ -99,7 +99,11 @@ function machineIdFileToken(value: unknown): MachineIdFileToken | undefined {
 
 function terminalToken(value: unknown): TerminalToken | undefined {
   if (!hasTokenKind(value, "web-terminal")) return;
-  if (value.target !== 0 && value.target !== 1 && value.target !== 2)
+  if (
+    value.target !== HostTerminalTarget.STDIN &&
+    value.target !== HostTerminalTarget.STDOUT &&
+    value.target !== HostTerminalTarget.STDERR
+  )
     throw new TypeError("invalid browser terminal target");
   if ("pipe" in value && value.pipe !== true) throw new TypeError("invalid browser terminal kind");
   return value as unknown as TerminalToken;

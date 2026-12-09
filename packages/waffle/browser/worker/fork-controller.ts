@@ -1,3 +1,4 @@
+import { WasmImportModule } from "../../memory/wasm-format.js";
 import type { Wasi } from "../../core/index.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
 import type { ProcessABI } from "../../proc/abi.js";
@@ -37,10 +38,10 @@ const MAX_LANDING_FATAL_CHECKS = 16;
 
 function isAllowedForkModule(name: string): boolean {
   return (
-    name === "wasi_snapshot_preview1" ||
-    name === "runtime_proc" ||
-    name === "runtime_fs" ||
-    name === "runtime_net" ||
+    name === WasmImportModule.WasiPreview1 ||
+    name === WasmImportModule.RuntimeProc ||
+    name === WasmImportModule.RuntimeFs ||
+    name === WasmImportModule.RuntimeNet ||
     name === "runtime_tty"
   );
 }

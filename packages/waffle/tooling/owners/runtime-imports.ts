@@ -3,6 +3,7 @@
 // namespace linking so deleted keys, skipped bindings in `installProcessImports`, alias mutations,
 // broken guest namespaces and dynamic assignments are observed directly.
 import { join } from "node:path";
+import { WasmImportModule } from "../../memory/wasm-format.ts";
 import { pathToFileURL } from "node:url";
 import {
   bootstrap,
@@ -117,7 +118,10 @@ function runtimeFsSites(documented: readonly string[]): RuntimeImportSite[] {
   }
   const table = Reflect.get(wasi, "filesystem") as Readonly<Record<string, unknown>> | undefined;
   const candidates = Array.from(new Set(Object.keys(table ?? {}).concat(documented)));
-  return linkedNames(wasi, "runtime_fs", candidates).map((name) => ({ name, at: "core/wasi.ts" }));
+  return linkedNames(wasi, WasmImportModule.RuntimeFs, candidates).map((name) => ({
+    name,
+    at: "core/wasi.ts",
+  }));
 }
 
 function runtimeFsExtensionSites(): RuntimeImportSite[] {
@@ -132,7 +136,7 @@ function runtimeFsExtensionSites(): RuntimeImportSite[] {
   });
   installLibcProfile(wasi);
   const table = Reflect.get(wasi, "extension") as Readonly<Record<string, unknown>> | undefined;
-  return linkedNames(wasi, "runtime_fs", Object.keys(table ?? {})).map((name) => ({
+  return linkedNames(wasi, WasmImportModule.RuntimeFs, Object.keys(table ?? {})).map((name) => ({
     name,
     at: "core/wasi/libc-profile.ts",
   }));
@@ -194,15 +198,17 @@ export async function workerProcSnapshot(
       {
         setup: stubSetup,
         beforeBindings({ wasi }) {
-          const table = namespaceTable(wasi, "runtime_proc");
+          const table = namespaceTable(wasi, WasmImportModule.RuntimeProc);
           beforeBindings = new Map(Object.entries(table));
-          beforeLinked = new Set(linkedNames(wasi, "runtime_proc", Object.keys(table)));
+          beforeLinked = new Set(
+            linkedNames(wasi, WasmImportModule.RuntimeProc, Object.keys(table)),
+          );
         },
         instantiate(_imports, { wasi }) {
-          const table = namespaceTable(wasi, "runtime_proc");
+          const table = namespaceTable(wasi, WasmImportModule.RuntimeProc);
           afterBindings = new Map(Object.entries(table));
           const candidates = Array.from(new Set(Object.keys(table).concat(documented)));
-          afterLinked = new Set(linkedNames(wasi, "runtime_proc", candidates));
+          afterLinked = new Set(linkedNames(wasi, WasmImportModule.RuntimeProc, candidates));
           return new WebAssembly.Instance(emptyWasm);
         },
         run: stubRun,
@@ -317,9 +323,9 @@ async function runtimeNetSites(documented: readonly string[]): Promise<RuntimeIm
       {
         setup: stubSetup,
         beforeBindings({ wasi, finish }) {
-          const table = namespaceTable(wasi, "runtime_net");
+          const table = namespaceTable(wasi, WasmImportModule.RuntimeNet);
           const candidates = Array.from(new Set(Object.keys(table).concat(documented)));
-          observed = linkedNames(wasi, "runtime_net", candidates);
+          observed = linkedNames(wasi, WasmImportModule.RuntimeNet, candidates);
           finish({ code: 0 });
         },
         run: stubRun,
@@ -358,7 +364,7 @@ export async function runtimeImportHandlers(
   symbols: readonly string[],
   documented: readonly string[],
 ): Promise<RuntimeImportSite[]> {
-  if (moduleName === "runtime_proc" && handlers.includes("browser/worker.ts"))
+  if (moduleName === WasmImportModule.RuntimeProc && handlers.includes("browser/worker.ts"))
     return runtimeProcSites(documented);
   const sites: RuntimeImportSite[] = [];
   for (const path of handlers) {

@@ -18,6 +18,7 @@ import {
   type Headroom,
   type RuntimeReservations,
 } from "../memory/reservations.js";
+import { REVOCATION_WORD, RevocationState } from "../core/shared-fs-cells.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { LastRefDrop } from "../vfs/kernel/ofd.js";
 import type {
@@ -1382,7 +1383,7 @@ export class SharedFilesystem {
     this.cancelUnsentStartup();
     this.beginShutdown();
     this.sealed = true;
-    Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
+    Atomics.store(new Int32Array(this.rootRevocation), REVOCATION_WORD, RevocationState.REVOKED);
     this.stopWatches();
   }
 
@@ -1666,7 +1667,7 @@ export class SharedFilesystem {
     if (this.ownershipLost) return;
     this.ownershipLost = true;
     this.fatal ??= error;
-    Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
+    Atomics.store(new Int32Array(this.rootRevocation), REVOCATION_WORD, RevocationState.REVOKED);
     wakeVfsLaneLost(this.rootIdentity);
     for (const lane of this.lanes.values()) wakeVfsLaneLost(lane);
     this.siblingLanes.wakeAllLost();

@@ -1,6 +1,8 @@
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js";
 import { DescriptorTable } from "../../core/descriptors.js";
+import { ENOENT } from "../../core/control/errno.js";
+import type { ResolvedPath } from "../../core/filesystem.js";
 import {
   connectTestVfsIdentity,
   createTestVfsIdentity,
@@ -51,12 +53,17 @@ interface CommandCwdRunOptions {
   readonly env: Readonly<Record<string, string>>;
   readonly files: Readonly<Record<string, string>>;
   readonly args?: readonly string[];
+  /** Spawn only: rename a directory from outside after admission, before the guest starts. */
+  readonly renameBeforeStart?: Readonly<{ from: string; to: string }>;
+  /** Absolute paths whose contents (or `null` when absent) are read after the exit. */
+  readonly readBack?: readonly string[];
 }
 
 interface CommandCwdRunResult {
   readonly result: ProcessExit;
   readonly output: string;
   readonly errors: readonly unknown[];
+  readonly files: Readonly<Record<string, string | null>>;
 }
 
 function compileAdmittedGuest(bytes: Uint8Array): WebAssembly.Module {
@@ -134,6 +141,59 @@ function ensureSeedParents(client: VfsRuntimeClient, root: number, path: string)
     if (created.error !== 20) {
       throw new Error(`seed mkdir ${prefix} failed (${created.error})`);
     }
+  }
+}
+
+function resolveSeedPath(client: VfsRuntimeClient, root: number, path: string) {
+  const resolved = client.resolve(root, path.replace(/^\/+/, ""), false);
+  if (typeof resolved === "number") throw new Error(`resolve ${path} failed (${resolved})`);
+  return resolved;
+}
+
+function releaseResolved(client: VfsRuntimeClient, resolved: ResolvedPath): void {
+  if (resolved.node !== undefined) client.release(resolved.node);
+  if (resolved.parent !== undefined) client.release(resolved.parent);
+}
+
+function renameFromOutside(
+  client: VfsRuntimeClient,
+  rename: Readonly<{ from: string; to: string }>,
+): void {
+  const root = client.preopen("/");
+  try {
+    const from = resolveSeedPath(client, root, rename.from);
+    const to = resolveSeedPath(client, root, rename.to);
+    const error = client.rename(from, to);
+    releaseResolved(client, from);
+    releaseResolved(client, to);
+    if (error !== 0) throw new Error(`rename ${rename.from} -> ${rename.to} failed (${error})`);
+  } finally {
+    client.release(root);
+  }
+}
+
+function readBackFiles(
+  client: VfsRuntimeClient,
+  paths: readonly string[],
+): Record<string, string | null> {
+  const root = client.preopen("/");
+  try {
+    return Object.fromEntries(
+      paths.map((path) => {
+        const resolved = client.resolve(root, path.replace(/^\/+/, ""), false);
+        if (resolved === ENOENT) return [path, null];
+        if (typeof resolved === "number") throw new Error(`resolve ${path} failed (${resolved})`);
+        const buffer = new Uint8Array(4096);
+        if (resolved.node !== undefined) client.retain(resolved.node, { access: "read" });
+        const count = resolved.node === undefined ? null : client.read(resolved.node, [buffer], 0);
+        releaseResolved(client, resolved);
+        if (count === null) return [path, null];
+        if (count < 0) throw new Error(`read ${path} failed (${count})`);
+        return [path, decoder.decode(buffer.subarray(0, count))];
+      }),
+    );
+  } finally {
+    client.release(root);
   }
 }
 
@@ -319,11 +379,13 @@ export async function runCommandCwdIntegration(
     const pid = await client.spawnAsync(rootTransport.pid, initialRequest);
     while (notices.length > 0) await broker.runtimeMessage(notices.shift()!, rootTransport.pid);
     await broker.admitted(pid);
+    if (options.renameBeforeStart) renameFromOutside(seedClient, options.renameBeforeStart);
     await supervisor.start(pid);
     const record = table.require(pid);
     const result = await bounded(supervisor.waitForExit(rootTransport.pid, pid));
     await bounded(record.stopping!.complete);
-    return { result, output: chunks.join(""), errors };
+    const files = readBackFiles(seedClient, options.readBack ?? []);
+    return { result, output: chunks.join(""), errors, files };
   } finally {
     try {
       await broker.dispose();
