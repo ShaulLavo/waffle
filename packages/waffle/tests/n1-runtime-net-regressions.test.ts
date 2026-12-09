@@ -149,7 +149,7 @@ async function createRawLaneSession(connect?: NetConnect): Promise<RawLaneSessio
     slotTable: identity.slotTable!,
     lane: laneSab,
     port: ch.port1,
-    connect,
+    ...(connect ? { egress: { connect } } : {}),
   });
   let seqCounter = 1;
   let disposed = false;

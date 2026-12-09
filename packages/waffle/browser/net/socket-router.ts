@@ -30,7 +30,7 @@ import {
   type ConnectResult,
   type KernelSocketAddr,
 } from "./endpoints.js";
-import type { NetConnect } from "./outbound.js";
+import type { NetworkEgress } from "./outbound.js";
 import {
   BacklogOutcome,
   ConnectOutcome,
@@ -129,6 +129,8 @@ interface ActiveProcessContext {
   readonly contextKey: bigint;
   readonly contextIncarnation: bigint;
   readonly vfsPid: number;
+  /** Read at each operation that captures outbound authority (a TCP connect). */
+  readonly egress: NetworkEgress | undefined;
 }
 
 interface ActiveOpControl {
@@ -155,7 +157,6 @@ interface AttachedLane {
   readonly park: Int32Array;
   readonly pollNotify: Int32Array;
   readonly payload: Uint8Array;
-  readonly connect: NetConnect | undefined;
   readonly parentContext: ActiveProcessContext;
   activeContext: ActiveProcessContext;
   forkFenced: boolean;
@@ -288,6 +289,7 @@ export class KernelSocketRouter {
       contextKey: ctxRef.contextKey,
       contextIncarnation: ctxRef.contextIncarnation,
       vfsPid: options.vfsPid,
+      egress: options.egress,
     };
     const lanePark = new Int32Array(options.lane, NET_WORD_PARK * 4, 1);
     const lane: AttachedLane = {
@@ -302,7 +304,6 @@ export class KernelSocketRouter {
       park: options.park ? new Int32Array(options.park, 0, 1) : lanePark,
       pollNotify: new Int32Array(options.lane, NET_WORD_POLL_NOTIFY * 4, 1),
       payload: new Uint8Array(options.lane, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES),
-      connect: options.connect,
       parentContext,
       activeContext: parentContext,
       forkFenced: false,
@@ -407,7 +408,7 @@ export class KernelSocketRouter {
   async resumeForkContext(imageKey: number, target: SocketForkResumeTarget): Promise<void> {
     const lanes = this.lanesByImageKey.get(imageKey);
     if (!lanes || lanes.size === 0) return;
-    let childContext: ActiveProcessContext | undefined;
+    let child: Omit<ActiveProcessContext, "egress"> | undefined;
     if (target.kind === "child") {
       const ref = await this.fs.getProcessContext(target.vfsPid);
       if (ref.contextKey !== target.contextKey) {
@@ -415,7 +416,7 @@ export class KernelSocketRouter {
           `Fork context mismatch for pid ${target.vfsPid}: expected ${target.contextKey}, got ${ref.contextKey}`,
         );
       }
-      childContext = {
+      child = {
         contextKey: ref.contextKey,
         contextIncarnation: ref.contextIncarnation,
         vfsPid: target.vfsPid,
@@ -423,7 +424,10 @@ export class KernelSocketRouter {
     }
     for (const lane of Array.from(lanes)) {
       if (lane.detached || this.disposed) continue;
-      lane.activeContext = childContext ?? lane.parentContext;
+      // A fork child runs with its parent's outbound authority.
+      lane.activeContext = child
+        ? { ...child, egress: lane.parentContext.egress }
+        : lane.parentContext;
       lane.forkFenced = false;
     }
   }
@@ -818,7 +822,8 @@ export class KernelSocketRouter {
     const shouldAbort = nonBlock
       ? undefined
       : () => this.disposed || lane.detached || isOpCancelled(lane, control);
-    const result = this.sockets.connectTcp(endpoint, addr, lane.connect, shouldAbort);
+    const egress = lane.activeContext.egress;
+    const result = this.sockets.connectTcp(endpoint, addr, egress?.connect, shouldAbort);
     if (result.kind === SocketState.Connected) return doneReply(0);
     if (result.kind === SocketCallResult.Error) return doneReply(result.errno);
     if (result.kind !== ConnectOutcome.Pending) return doneReply(EAGAIN);
