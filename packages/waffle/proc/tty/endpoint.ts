@@ -32,6 +32,9 @@ export const TTY_WRITE_MAX_BYTES = TTY_FRAME_MAX_BYTES - TTY_WRITE_HEADER_BYTES;
 const DEVFS_PTMX_INO = 5;
 const DEVFS_TTY_INO = 7;
 
+/** Role word of an owner-lane TTY endpoint reply; `CONTROLLING` is a slave opened via `/dev/tty`. */
+export const TtyRoleWord = objectFreeze({ MASTER: 0, SLAVE: 1, CONTROLLING: 3 } as const);
+
 export const TtyOwnerRequestKind = objectFreeze({
   TTY_OPENPT: 7,
   TTY_OPEN_PEER: 8,
@@ -458,14 +461,18 @@ export function decodeTtyEndpointReply(payload: Uint8Array): DecodedTtyEndpoint 
   const generation = dataViewGetUint32(view, 4, true);
   const endpointId = dataViewGetUint32(view, 8, true);
   const roleWord = dataViewGetUint32(view, 12, true);
-  if (roleWord !== 0 && roleWord !== 1 && roleWord !== 3)
+  if (
+    roleWord !== TtyRoleWord.MASTER &&
+    roleWord !== TtyRoleWord.SLAVE &&
+    roleWord !== TtyRoleWord.CONTROLLING
+  )
     throw new ProcessError(EINVAL, "invalid TTY role reply");
   return {
     slot,
     generation,
     endpointId,
-    role: roleWord === 0 ? "master" : "slave",
-    ...(roleWord === 3 ? { viaCtty: true } : {}),
+    role: roleWord === TtyRoleWord.MASTER ? "master" : "slave",
+    ...(roleWord === TtyRoleWord.CONTROLLING ? { viaCtty: true } : {}),
   };
 }
 

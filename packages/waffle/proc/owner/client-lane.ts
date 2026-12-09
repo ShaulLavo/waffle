@@ -1,5 +1,5 @@
 import type { OwnerSpawnTicket } from "../abi.js";
-import { type ControlCells, controlLoad } from "../control.js";
+import { type ControlCells, controlLoad, isOwnerFaulted } from "../control.js";
 import {
   directoryLogicalMembers,
   directoryMembershipEligible,
@@ -9,7 +9,6 @@ import {
 import {
   atomicsLoad,
   atomicsWait,
-  Int32ArrayConstructor,
   WeakMapConstructor,
   weakMapGet,
   weakMapSet,
@@ -41,10 +40,6 @@ export function ownerLaneTurns(owner: WorkerProcessOwner): OwnerLaneTurns {
   };
   weakMapSet(ownerLanes, owner.lane, created);
   return created;
-}
-
-export function isOwnerFaulted(fault: SharedArrayBuffer): boolean {
-  return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
 }
 
 function checkOwnerImageReady(

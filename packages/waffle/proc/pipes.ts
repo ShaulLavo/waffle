@@ -31,7 +31,14 @@ import {
   type BootstrapClaimed,
 } from "../core/control/bootstrap-claim.ts";
 import {
+  NO_DEMAND,
+  NO_STAGED,
+  PIPE_CLOSED_GENERATION,
+  PipeControl,
   PipeErrno,
+  PipeFlag,
+  RING_UNOWNED,
+  RingRefs,
   defaultPipeWake,
   waitChanged,
   notify,
@@ -278,22 +285,30 @@ class PipeState {
     return freed;
   }
   get relay(): boolean {
-    return atomicsLoad(this.control, 0) !== 0;
+    return atomicsLoad(this.control, PipeControl.RELAY) !== PipeFlag.CLEAR;
   }
   get disposed(): boolean {
-    return atomicsLoad(this.control, 3) !== 0;
+    return atomicsLoad(this.control, PipeControl.DISPOSED) !== PipeFlag.CLEAR;
   }
   get closed(): boolean {
     for (;;) {
-      const generation = atomicsLoad(this.control, 5);
-      if (generation === -1) {
+      const generation = atomicsLoad(this.control, PipeControl.GENERATION);
+      if (generation === PIPE_CLOSED_GENERATION) {
         // The retiring realm may have stopped before releasing every cell: finish for it.
         if (this.registry && !this.readers[this.readers.length - 1]!.retired) this.retireCells();
         return true;
       }
       if (!this.disposed) return this.retireIdle(generation);
       // A disposed pipe admits nobody; retire it once, so its registry cells return.
-      if (atomicsCompareExchange(this.control, 5, generation, -1) !== generation) continue;
+      if (
+        atomicsCompareExchange(
+          this.control,
+          PipeControl.GENERATION,
+          generation,
+          PIPE_CLOSED_GENERATION,
+        ) !== generation
+      )
+        continue;
       this.retireCells();
       return true;
     }
@@ -324,7 +339,15 @@ class PipeState {
     if (alive) return false;
     // A new reservation changes the generation AFTER publishing its negative owner but
     // BEFORE publishing references. A scan that passed that slot cannot retire the pipe.
-    if (atomicsCompareExchange(this.control, 5, generation, -1) !== generation) return false;
+    if (
+      atomicsCompareExchange(
+        this.control,
+        PipeControl.GENERATION,
+        generation,
+        PIPE_CLOSED_GENERATION,
+      ) !== generation
+    )
+      return false;
     this.retireCells();
     return true;
   }
@@ -342,10 +365,15 @@ class PipeState {
   }
   private admit(): void {
     for (;;) {
-      const generation = atomicsLoad(this.control, 5);
-      if (generation === -1 || this.disposed) throw new Error("pipe endpoint is closed");
+      const generation = atomicsLoad(this.control, PipeControl.GENERATION);
+      if (generation === PIPE_CLOSED_GENERATION || this.disposed)
+        throw new Error("pipe endpoint is closed");
       const next = generation === -2 ? 1 : (generation + 1) | 0;
-      if (atomicsCompareExchange(this.control, 5, generation, next) === generation) return;
+      if (
+        atomicsCompareExchange(this.control, PipeControl.GENERATION, generation, next) ===
+        generation
+      )
+        return;
     }
   }
   signal(): void {
@@ -369,9 +397,12 @@ class PipeState {
   /** A reservation or reclaiming slot may still publish a reader after the last close. */
   readerHangup(): boolean {
     const changed = atomicsLoad(this.changed, 0);
-    const generation = atomicsLoad(this.control, 5);
+    const generation = atomicsLoad(this.control, PipeControl.GENERATION);
     if (ringSome(this.readers, (ring) => this.readerPending(ring))) return false;
-    if (atomicsLoad(this.control, 5) === generation && atomicsLoad(this.changed, 0) === changed)
+    if (
+      atomicsLoad(this.control, PipeControl.GENERATION) === generation &&
+      atomicsLoad(this.changed, 0) === changed
+    )
       return true;
     this.signal();
     return false;
@@ -383,12 +414,12 @@ class PipeState {
     return pid < 0 || ring.references > 0;
   }
   eof(): boolean {
-    const generation = atomicsLoad(this.control, 5);
+    const generation = atomicsLoad(this.control, PipeControl.GENERATION);
     if (!ringEvery(this.writers, (ring) => ring.owner === 0 || ring.closed)) return false;
     // A child can reserve or reopen an earlier, already-scanned slot
     // before its parent closes a later slot. Validate the admission epoch so those two
     // observations cannot manufacture EOF while a reserved writer is still alive.
-    if (atomicsLoad(this.control, 5) !== generation) {
+    if (atomicsLoad(this.control, PipeControl.GENERATION) !== generation) {
       // Return AGAIN instead of spinning. Wake the caller even when the overlapping
       // handoff already completed (and sent its last notification) inside this scan.
       this.signal();
@@ -408,7 +439,7 @@ class PipeState {
   relayTotal(): number {
     return (
       this.queued() +
-      Math.max(0, atomicsLoad(this.control, 4)) +
+      Math.max(0, atomicsLoad(this.control, PipeControl.STAGED)) +
       ringReduce(this.readers, 0, (total, ring) => total + (ring.owner !== 0 ? ring.available : 0))
     );
   }
@@ -499,7 +530,7 @@ class PipeState {
     // Revoke the old direct consumer's lease BEFORE publishing relay mode. A delayed direct
     // read cannot advance a ring's cursor after the supervisor takes over consumption.
     ringForEach(this.writers, (ring) => ring.freezeReader());
-    atomicsStore(this.control, 0, 1);
+    atomicsStore(this.control, PipeControl.RELAY, PipeFlag.SET);
     this.signal();
   }
   /** A reference for `pid`'s end with its lifetime cell: a reservation bound at once. */
@@ -683,7 +714,7 @@ class PipeState {
     const reservation = ring.beginReservation(this.reservationOwner, pid);
     if (reservation === undefined) return false;
     try {
-      if (atomicsCompareExchange(ring.pid, 0, 0, -pid) !== 0) return false;
+      if (atomicsCompareExchange(ring.pid, 0, RING_UNOWNED, -pid) !== RING_UNOWNED) return false;
       this.occupy(ring, pid, mode);
       return true;
     } catch (error) {
@@ -732,8 +763,8 @@ class PipeState {
       // The advanced incarnation fences every earlier producer and the new one is not
       // admitted yet, so pages a stopped writer or reader left behind can all go now.
       ring.sweep(true);
-      atomicsStore(ring.refs, 0, 0);
-      atomicsStore(ring.demand, 0, 0);
+      atomicsStore(ring.refs, 0, RingRefs.NONE);
+      atomicsStore(ring.demand, 0, NO_DEMAND);
       ring.reopen(pid, "published");
       if (mode === "read") ring.reopen(pid, "consumed");
       atomicsStore(ring.pid, 0, -pid);
@@ -754,14 +785,14 @@ class PipeState {
       if (reader) ring.bind(reader.owner, "consumed");
     }
     if (this.registry?.isRevoked(pid)) throw new Error("pipe process is revoked");
-    if (atomicsCompareExchange(ring.refs, 0, 0, 1) !== 0)
+    if (atomicsCompareExchange(ring.refs, 0, RingRefs.NONE, RingRefs.FIRST) !== RingRefs.NONE)
       throw new Error("pipe process is revoked");
     atomicsStore(ring.pid, 0, pid);
   }
   private abandon(ring: Ring, pid: number, mode: PipeMode): void {
     ring.freezeWriter();
     if (mode === "read") ring.freezeReader();
-    atomicsStore(ring.refs, 0, -1);
+    atomicsStore(ring.refs, 0, RingRefs.FROZEN);
     atomicsStore(ring.pid, 0, pid);
     this.signal();
   }
@@ -774,7 +805,7 @@ class PipeState {
         ring.freezeReader();
         if (!this.relay) ringForEach(this.writers, (source) => source.freezeReader());
       }
-      atomicsExchange(ring.refs, 0, -1);
+      atomicsExchange(ring.refs, 0, RingRefs.FROZEN);
     } finally {
       ring.leave();
     }
@@ -833,7 +864,7 @@ export class PipeEndpoint implements Stream {
   get live(): boolean {
     return (
       !this.state.disposed &&
-      atomicsLoad(this.lifetime, 0) === 0 &&
+      atomicsLoad(this.lifetime, 0) === PipeFlag.CLEAR &&
       this.ring.incarnation === this.incarnation &&
       this.ring.references > 0 &&
       !this.state.registry?.isRevoked(this.pid)
@@ -884,7 +915,8 @@ export class PipeEndpoint implements Stream {
     this.state.revoke(this.pid, this.mode);
   }
   close(): void {
-    if (atomicsCompareExchange(this.lifetime, 0, 0, 1) !== 0) return;
+    if (atomicsCompareExchange(this.lifetime, 0, PipeFlag.CLEAR, PipeFlag.SET) !== PipeFlag.CLEAR)
+      return;
     this.state.releaseSlot(this.mode, this.slot, this.incarnation);
   }
   tryWrite(chunks: readonly Uint8Array[]): number {
@@ -993,7 +1025,7 @@ export class PipeEndpoint implements Stream {
           this.mode === "read" &&
           this.state.relay &&
           !this.ring.available &&
-          atomicsLoad(this.ring.demand, 0) > 0 &&
+          atomicsLoad(this.ring.demand, 0) > NO_DEMAND &&
           !state.hangup
         ) {
           await new Promise<void>((resolve) => scheduleTimeout(resolve, 0));
@@ -1161,7 +1193,7 @@ export class PipeController {
       (candidate) =>
         candidate !== ring &&
         this.state.readerAlive(candidate) &&
-        atomicsLoad(candidate.demand, 0) > 0,
+        atomicsLoad(candidate.demand, 0) > NO_DEMAND,
     );
     if (alive && !otherDemand) return false;
     pipePause("relay.recover");
@@ -1194,7 +1226,7 @@ export class PipeController {
     this.pending = recovered;
     this.pendingAt = 0;
     this.pendingTicket = head.ticket;
-    atomicsStore(this.state.control, 4, typedArrayLength(recovered));
+    atomicsStore(this.state.control, PipeControl.STAGED, typedArrayLength(recovered));
     return count;
   }
   /** Run one move of bytes between the places `relayAvailable` sums as a handoff. Readers whose
@@ -1261,7 +1293,7 @@ export class PipeController {
     this.pending = typedArraySubarray(chunk, 0, count);
     this.pendingAt = 0;
     this.pendingTicket = source.record.ticket;
-    atomicsStore(this.state.control, 4, count);
+    atomicsStore(this.state.control, PipeControl.STAGED, count);
     return count;
   }
   private deliver(destination: { ring: Ring; incarnation: number; budget: number }): boolean {
@@ -1300,10 +1332,14 @@ export class PipeController {
     );
     // The outer section also fences demand and delivery bookkeeping after Ring.write leaves.
     // AGAIN means no shared page was free: keep the reader's demand and wait for a release.
-    atomicsStore(ring.demand, 0, delivered === -PipeErrno.AGAIN ? destination.budget : 0);
+    atomicsStore(ring.demand, 0, delivered === -PipeErrno.AGAIN ? destination.budget : NO_DEMAND);
     if (delivered <= 0) return delivered;
     this.pendingAt += delivered;
-    atomicsStore(this.state.control, 4, typedArrayLength(pending) - this.pendingAt);
+    atomicsStore(
+      this.state.control,
+      PipeControl.STAGED,
+      typedArrayLength(pending) - this.pendingAt,
+    );
     return delivered;
   }
   private endDelivery(ring: Ring): void {
@@ -1319,7 +1355,14 @@ export class PipeController {
 
   private claimRelay(): void {
     if (this.ownsRelay) return;
-    if (atomicsCompareExchange(this.state.control, 2, 0, 1) !== 0)
+    if (
+      atomicsCompareExchange(
+        this.state.control,
+        PipeControl.SUPERVISOR,
+        PipeFlag.CLEAR,
+        PipeFlag.SET,
+      ) !== PipeFlag.CLEAR
+    )
       throw new Error("pipe already has a relay supervisor");
     this.ownsRelay = true;
   }
@@ -1356,8 +1399,8 @@ export class PipeController {
     this.stopped = true;
     this.pending = undefined;
     this.delivery = undefined;
-    atomicsStore(this.state.control, 4, 0);
-    atomicsStore(this.state.control, 3, 1);
+    atomicsStore(this.state.control, PipeControl.STAGED, NO_STAGED);
+    atomicsStore(this.state.control, PipeControl.DISPOSED, PipeFlag.SET);
     // A reader may be waiting out a handoff this pipe's supervisor never finishes.
     atomicsNotify(this.state.handoff, 0);
     const rings = this.state.writers.length + this.state.readers.length;
