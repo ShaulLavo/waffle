@@ -1,6 +1,25 @@
 import assert from "node:assert/strict";
 import { networkGrowth, traceNetworkGrowth } from "../tooling/network-growth.js";
-import { instantiate } from "../browser/net/network.buffer.js";
+import { type BufferExports, instantiate } from "../browser/net/network.buffer.js";
+
+/**
+ * The translated module grows by copying its whole memory into a new ArrayBuffer. The trace runs
+ * synchronously, so Bun never collects between ticks and the dead copies pile up: about 3.7 GiB
+ * of them beside 554 MiB of live memory at the last slab. Collect each copy as soon as the
+ * module replaces it, so the control holds only the memory the trace proves.
+ */
+function collectingReplacedBuffers(memory: BufferExports["memory"]) {
+  let current = memory.buffer;
+  return {
+    get buffer() {
+      const buffer = memory.buffer;
+      if (buffer === current) return buffer;
+      current = buffer;
+      Bun.gc(true);
+      return buffer;
+    },
+  };
+}
 
 const form = process.argv[2];
 const trace =
@@ -12,7 +31,7 @@ const trace =
       )
     : (() => {
         const exports = instantiate({ waffle_tcp_host: { io: () => -10 } });
-        return traceNetworkGrowth(exports, exports.memory);
+        return traceNetworkGrowth(exports, collectingReplacedBuffers(exports.memory));
       })();
 assert.equal(trace.growthPages.length, 136);
 console.log(JSON.stringify({ form, ...trace }));
