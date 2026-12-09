@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { CommandCleanupError, OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
+import { CommandCleanupError, OWNED_CLEANUP_MS, startOwned } from "../scripts/owned-command.ts";
 import { generate } from "../tooling/gpu-stream.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 
@@ -131,6 +131,35 @@ test.skipIf(!linux)(
   },
   30_000,
 );
+
+test("a stopped command's leader receives one TERM, not one per way it is reached", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "owned-one-term-"));
+  const terms = join(scratch, "terms"),
+    ready = join(scratch, "ready");
+  try {
+    // The leader records each TERM, then lingers so a duplicate would run its trap again. A
+    // repeated TERM is how many programs are told to skip their own cleanup.
+    const command = startOwned(
+      [
+        "bash",
+        "-c",
+        `trap 'echo term >> "$TERMS"; sleep 0.3; exit 0' TERM; touch "$READY"; sleep 60 & wait`,
+      ],
+      {
+        env: { ...process.env, TERMS: terms, READY: ready },
+        timeoutMs: 100,
+        timeoutStartsAfter: (async () => {
+          while (!existsSync(ready)) await Bun.sleep(10);
+        })(),
+      },
+    );
+    const result = await command.result;
+    expect(result.timedOut).toBe(true);
+    expect(readFileSync(terms, "utf8")).toBe("term\n");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test("a group that could not be retired keeps its scratch and fails teardown", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "owned-retained-"));
