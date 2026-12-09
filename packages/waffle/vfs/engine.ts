@@ -103,6 +103,7 @@ import {
   type VfsExecutableLease,
   type VfsExecutableProbe,
   type VolumeId,
+  DriverKind,
 } from "./types.js";
 import { VfsWatchManager } from "./watch.js";
 import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js";
@@ -545,7 +546,7 @@ export class VfsEngine {
     const caller = options.caller ?? ROOT_CALLER;
     let cacheable = true;
     const onMountVisit = (kind: FilesystemDriver["kind"]): void => {
-      if (kind !== "tmpfs" && kind !== "diskfs") cacheable = false;
+      if (kind !== DriverKind.TMPFS && kind !== DriverKind.DISKFS) cacheable = false;
     };
     try {
       const target = await this.resolveExisting(encodeBytePath(path), {

@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "./errno.js";
-import type { InodeId, LockConflict, LockRequest } from "./types.js";
+import { type InodeId, type LockConflict, type LockRequest, LockStyle } from "./types.js";
 
 const DEFAULT_MAX_FLOCKS = 4096;
 const DEFAULT_MAX_RANGE_LOCKS = 4096;
@@ -60,7 +60,7 @@ function inodeKeyOf(target: LockIdentity): string {
 }
 
 function rangeOwnerKey(style: "posix" | "ofd", holder: LockHolder): string {
-  if (style === "posix") return `p:${holder.pid}`;
+  if (style === LockStyle.POSIX) return `p:${holder.pid}`;
   return `o:${holder.ofdId.toString(16)}`;
 }
 
@@ -118,7 +118,7 @@ export class VfsLockManager {
     holder: LockHolder,
     request: Pick<LockRequest, "style" | "type" | "start" | "length">,
   ): LockConflict | undefined {
-    if (request.style === "flock" || request.type === "unlock") {
+    if (request.style === LockStyle.FLOCK || request.type === "unlock") {
       throw new VfsErrnoError(Errno.EINVAL, "getRecordLock requires posix or ofd read/write lock");
     }
     const { start, end } = normalizeRange(request.start, request.length);
@@ -131,7 +131,7 @@ export class VfsLockManager {
       if (!modesConflict(request.type, entry.mode)) continue;
       return {
         type: entry.mode,
-        pid: entry.style === "ofd" ? -1 : entry.pid,
+        pid: entry.style === LockStyle.OFD ? -1 : entry.pid,
         start: entry.start,
         length: entry.end === MAX_OFFSET ? 0n : entry.end - entry.start + 1n,
       };
@@ -142,7 +142,7 @@ export class VfsLockManager {
   /** Apply flock, POSIX fcntl, or OFD fcntl lock with optional blocking wait and AbortSignal. */
   async lock(target: LockIdentity, holder: LockHolder, request: LockRequest): Promise<void> {
     if (request.signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Lock aborted");
-    if (request.style === "flock") {
+    if (request.style === LockStyle.FLOCK) {
       await this.applyFlock(target, holder, request);
       return;
     }
@@ -222,7 +222,9 @@ export class VfsLockManager {
     if (!state) return;
     this.cancelWaitersMatching(
       state,
-      (waiter) => waiter.ofdId === ofdId && (waiter.style === "flock" || waiter.style === "ofd"),
+      (waiter) =>
+        waiter.ofdId === ofdId &&
+        (waiter.style === LockStyle.FLOCK || waiter.style === LockStyle.OFD),
       new VfsErrnoError(Errno.EBADF, "OFD closed while waiting for lock"),
     );
     let changed = false;
@@ -310,7 +312,7 @@ export class VfsLockManager {
     await this.enqueueWait(
       key,
       state,
-      "flock",
+      LockStyle.FLOCK,
       `f:${holder.ofdId.toString(16)}`,
       holder,
       false,
@@ -351,7 +353,7 @@ export class VfsLockManager {
       throw new VfsErrnoError(Errno.EAGAIN, "Record lock conflict");
     }
 
-    const trackDeadlock = style === "posix";
+    const trackDeadlock = style === LockStyle.POSIX;
     if (trackDeadlock && this.wouldDeadlock(ownerKey, blockers)) {
       this.pruneIfEmpty(key, state);
       throw new VfsErrnoError(Errno.EDEADLK, "POSIX record lock deadlock detected");
@@ -565,7 +567,7 @@ export class VfsLockManager {
         ownerKey,
         style,
         pid: holder.pid,
-        ofdId: style === "ofd" ? holder.ofdId : undefined,
+        ofdId: style === LockStyle.OFD ? holder.ofdId : undefined,
         mode: action,
         start,
         end,

@@ -45,7 +45,7 @@ import {
   wakeWatchWaiters,
   IdentityCounter,
 } from "./transport/lane-layout.js";
-import { ROOT_CALLER, type CallerContext } from "./types.js";
+import { ROOT_CALLER, type CallerContext, StorageBackend } from "./types.js";
 import { VfsWasiFileSystem } from "./wasi/adapter.js";
 export { wasiErrnoFromError as fsErrno } from "./wasi/errno-map.js";
 import { UnsupportedFormatError } from "./worker/protocol.js";
@@ -454,7 +454,7 @@ export function getVfsDescriptor(
 ): VfsDescriptor {
   return Object.freeze({
     implementation: `waffle-vfs-${storage}`,
-    persistent: storage !== "memory",
+    persistent: storage !== StorageBackend.MEMORY,
     storage,
   });
 }

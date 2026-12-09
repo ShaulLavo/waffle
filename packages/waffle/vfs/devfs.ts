@@ -1,26 +1,28 @@
 import { ensureTtyTableBootTime, MAX_PTYS, TtyTableView } from "../proc/tty/table.js";
 import { RetainedDirCursorTable, bytesEqual } from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
-import type {
-  AppliedMutation,
-  CallerContext,
-  ContentRoot,
-  DirectoryCursor,
-  DirectoryEntry,
-  DirectoryPage,
-  FilesystemDriver,
-  InodeId,
-  InodeRecord,
-  LookupResult,
-  NodeKind,
-  ParentLink,
-  PreparedMutation,
-  ReadlinkResult,
-  SyncResult,
-  VolumeId,
+import {
+  type AppliedMutation,
+  type CallerContext,
+  type ContentRoot,
+  type DirectoryCursor,
+  type DirectoryEntry,
+  type DirectoryPage,
+  type FilesystemDriver,
+  type InodeId,
+  type InodeRecord,
+  type LookupResult,
+  type NodeKind,
+  type ParentLink,
+  type PreparedMutation,
+  type ReadlinkResult,
+  type SyncResult,
+  type VolumeId,
+  DriverKind,
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { SyntheticName } from "../core/synthetic-names.js";
+import { TtyDeviceKind } from "../core/filesystem.js";
 
 const utf8Encoder = new TextEncoder();
 const MAX_CRYPTO_CHUNK = 65_536;
@@ -59,7 +61,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
-    deviceId: "ptmx",
+    deviceId: TtyDeviceKind.PTMX,
     versionTag: "dev:ptmx",
   },
   {
@@ -77,7 +79,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
-    deviceId: "tty",
+    deviceId: TtyDeviceKind.TTY,
     versionTag: "dev:tty",
   },
   {
@@ -160,7 +162,7 @@ let nextDevfsId = 1;
 
 /** Virtual /dev filesystem: null, zero, urandom, static /dev/{ptmx,pts,tty}, and generation-bound /dev/pts/N lookup/stat. */
 export class DevfsDriver implements FilesystemDriver {
-  readonly kind = "devfs" as const;
+  readonly kind = DriverKind.DEVFS;
   readonly volumeId: VolumeId;
   readonly devId: bigint;
   readonly rootInode: InodeId = INO_ROOT;

@@ -89,7 +89,7 @@ import {
   WORD_WATCH_KICK_ARMED,
 } from "../transport/lane-layout.js";
 import { KickFlag } from "../../proc/intrinsics/host.js";
-import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
+import { type DirectoryEntry as VfsDirectoryEntry, LockStyle } from "../types.js";
 import {
   posixToWasiErrno,
   toWasiDirent,
@@ -314,7 +314,7 @@ export function createVfsLockAdapter(
       if (!type) return 28;
       try {
         client.fcntlLockSync(fd, {
-          style: ofdId ? "ofd" : "posix",
+          style: ofdId ? LockStyle.OFD : LockStyle.POSIX,
           type,
           ...(range.whence ? { whence: range.whence } : {}),
           start: BigInt(range.start),
@@ -334,7 +334,7 @@ export function createVfsLockAdapter(
       if (!type || type === "unlock") return 28;
       try {
         const conflict = client.fcntlGetLockSync(fd, {
-          style: ofdId ? "ofd" : "posix",
+          style: ofdId ? LockStyle.OFD : LockStyle.POSIX,
           type,
           ...(range.whence ? { whence: range.whence } : {}),
           start: BigInt(range.start),
@@ -360,7 +360,7 @@ export function createVfsLockAdapter(
       const fd = lookupOpenFd(handle);
       if (fd === null) return;
       try {
-        client.fcntlLockSync(fd, { style: "posix", type: "unlock" });
+        client.fcntlLockSync(fd, { style: LockStyle.POSIX, type: "unlock" });
       } catch {
         // A closed lane or exited process has already released them in the kernel.
       }

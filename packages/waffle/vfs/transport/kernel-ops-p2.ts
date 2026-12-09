@@ -9,7 +9,7 @@ import {
   type KernelProcessTable,
   type PollTarget,
 } from "../kernel/index.js";
-import type { CallerContext } from "../types.js";
+import { type CallerContext, LockStyle } from "../types.js";
 import {
   FcntlFdCmd,
   FcntlLockCmd,
@@ -174,7 +174,7 @@ async function handleFcntlLock(
   if (!isPosixCmd && !isOfdCmd) {
     throw new VfsErrnoError(Errno.EINVAL, `Unsupported fcntl lock cmd ${cmd}`);
   }
-  const style: "posix" | "ofd" = isOfdCmd ? "ofd" : "posix";
+  const style: "posix" | "ofd" = isOfdCmd ? LockStyle.OFD : LockStyle.POSIX;
   const start = BigInt.asIntN(64, req.arg1);
   const length = BigInt.asIntN(64, req.arg2);
   const file = entry.ofd.resource.file;

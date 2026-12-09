@@ -528,9 +528,13 @@ function declaredMessageMembers(
   return { members: messageVariantTypes(type, checker, decl), symbol };
 }
 
-function stringLiteralText(expr: ts.Expression): string | undefined {
+/** The literal a `case` label names: a string literal, or a member of an `as const` table. */
+function caseLabelText(expr: ts.Expression, checker: ts.TypeChecker): string | undefined {
   const node = unwrapExpr(expr);
-  return ts.isStringLiteralLike(node) ? node.text : undefined;
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (!ts.isPropertyAccessExpression(node)) return undefined;
+  const type = checker.getTypeAtLocation(node);
+  return type.isStringLiteral() ? type.value : undefined;
 }
 
 function isVoidReturnExpr(expr: ts.Expression | undefined): boolean {
@@ -596,12 +600,13 @@ function collectSwitchMessageCases(
   sw: ts.SwitchStatement,
   declared: ReadonlySet<string>,
   sites: Site[],
+  checker: ts.TypeChecker,
 ): void {
   const clauses = sw.caseBlock.clauses;
   for (let i = 0; i < clauses.length; i++) {
     const clause = clauses[i]!;
     if (!ts.isCaseClause(clause)) continue;
-    const text = stringLiteralText(clause.expression);
+    const text = caseLabelText(clause.expression, checker);
     if (text && declared.has(text) && caseHasAction(clauses, i))
       sites.push({ name: text, at: locationOf(file, clause.expression) });
   }
@@ -624,7 +629,7 @@ function messageHandlers(
     if (!paramSymbol) continue;
     walkTs(decl.body, (node) => {
       if (ts.isSwitchStatement(node) && isParamTypeAccess(node.expression, paramSymbol, checker))
-        collectSwitchMessageCases(file, node, declared, sites);
+        collectSwitchMessageCases(file, node, declared, sites, checker);
     });
   }
   return { sites, missingHandlers: missing };

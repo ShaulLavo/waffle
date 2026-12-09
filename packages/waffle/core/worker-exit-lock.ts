@@ -1,6 +1,13 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import { holdLifetimeArm, lifetimeLocks, type LifetimeArm } from "./lifetime.js";
 
 export const bunWorkers = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+
+/** The message types of the worker-lifetime handshake: the page asks, the Worker reports. */
+export const WorkerLifetimeMessage = objectFreeze({
+  HOLD: "holdLifetime",
+  REPLY: "worker-lifetime",
+} as const);
 
 export interface HoldWorkerLifetime {
   readonly type: "holdLifetime";
@@ -19,7 +26,7 @@ export function reportWorkerLifetime(
   send: (reply: WorkerLifetimeReply) => void,
 ): Promise<void> {
   const answer = (client?: string) =>
-    send({ type: "worker-lifetime", name: arm.exit, ...(client ? { client } : {}) });
+    send({ type: WorkerLifetimeMessage.REPLY, name: arm.exit, ...(client ? { client } : {}) });
   return holdLifetimeArm(arm, () => false).then(answer, () => answer());
 }
 
@@ -29,7 +36,7 @@ export function startWorkerLifetime(
   send: (reply: WorkerLifetimeReply) => void,
 ): Promise<void> | undefined {
   if (!arm) return undefined;
-  const ready = reportWorkerLifetime({ type: "holdLifetime", arm }, send);
+  const ready = reportWorkerLifetime({ type: WorkerLifetimeMessage.HOLD, arm }, send);
   ready.catch(() => {});
   return ready;
 }

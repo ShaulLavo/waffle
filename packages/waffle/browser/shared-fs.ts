@@ -12,12 +12,8 @@ import {
 } from "../vfs/worker/park-registry.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
 import { allocateSharedControl } from "../memory/control.js";
-import {
-  bytes,
-  type BufferCharge,
-  type Headroom,
-  type RuntimeReservations,
-} from "../memory/reservations.js";
+import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
+import type { ChargedLane, ChargedLanes } from "./shared-fs-lanes.js";
 import { REVOCATION_WORD, RevocationState } from "../core/shared-fs-cells.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { LastRefDrop } from "../vfs/kernel/ofd.js";
@@ -61,14 +57,15 @@ import {
   type VfsIdentity,
   type WriteFileOptions,
 } from "../vfs/runtime-bridge.js";
-import type {
-  BytePath,
-  ContentVersion,
-  ExecutableCwdContext,
-  FileIdentity,
-  RootOptions,
-  SyncResult,
-  VolumeId,
+import {
+  type BytePath,
+  type ContentVersion,
+  type ExecutableCwdContext,
+  type FileIdentity,
+  type RootOptions,
+  type SyncResult,
+  type VolumeId,
+  StorageBackend,
 } from "../vfs/types.js";
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
@@ -216,24 +213,6 @@ const defaultFilesystemWorker = (): Worker =>
  * finishes the cleanup, and a later `dispose()` joins it again with a fresh bound.
  */
 const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
-
-interface ChargedLane {
-  readonly charge: BufferCharge;
-  /** Strong pin while the kernel may still map this lane; avoids premature GC receipts. */
-  pinned?: SharedArrayBuffer;
-  /** Guest Worker may still map this backing until `releaseLanes` proves or abandons exit. */
-  deferred?: boolean;
-}
-
-/** A process's charged lanes, context slot table, and the kernel's release of its pid. */
-interface ChargedLanes {
-  readonly lanes: Map<number, ChargedLane>;
-  slotTable?: ChargedLane;
-  kernel?: Promise<void>;
-  kernelReleased?: boolean;
-  /** Survives disposal so a late positive exit proof still lifts the guest hold on exposed backings. */
-  exposed?: boolean;
-}
 
 // A kernel without exit proof may still map the runtime's lanes after native termination.
 const unprovenKernelStops = new Set<SharedFilesystem>();
@@ -429,7 +408,9 @@ export class SharedFilesystem {
     this.rootIdentity = this.mintIdentity();
     // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
     const opfsIo =
-      storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : undefined;
+      storage === StorageBackend.OPFS && !options.mounts
+        ? deriveOpfsWorker(options.worker)
+        : undefined;
     this.opfsIo = opfsIo;
     const mounts = kernelMounts(options.mounts, storage, workspace, opfsIo?.mount);
     let worker: Worker;
@@ -506,7 +487,7 @@ export class SharedFilesystem {
       throw mapped;
     };
     this.readyPromise = Promise.race([ready, abandoned.promise]).then(({ rootBackend }) => {
-      if (opfsIo && rootBackend !== "opfs") attemptStop(opfsIo.stop);
+      if (opfsIo && rootBackend !== StorageBackend.OPFS) attemptStop(opfsIo.stop);
       if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
       // An ownership signal that abandoned the startup just after the kernel answered still wins.
       if (this.abandonment) failed(this.abandonment.reason);

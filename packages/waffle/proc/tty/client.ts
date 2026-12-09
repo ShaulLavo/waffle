@@ -2,7 +2,7 @@ import {
   requireBootstrapClaim,
   type BootstrapClaimed,
 } from "../../core/control/bootstrap-claim.ts";
-import type { TtyDeviceIdentity } from "../../core/filesystem.js";
+import { type TtyDeviceIdentity, TtyDeviceKind } from "../../core/filesystem.js";
 import { EINTR } from "../../core/control/errno.ts";
 import { ProcessErrno, ProcessError } from "../../core/control/errors.ts";
 import { type ControlCells, controlLoad, isOwnerFaulted } from "../control.js";
@@ -296,7 +296,7 @@ export function openWorkerTtyDevice(
   device: TtyDeviceIdentity,
   flags: number,
 ) {
-  if (device.kind === "ptmx") return tty.openpt(flags);
-  if (device.kind === "tty") return tty.openCtty(flags);
+  if (device.kind === TtyDeviceKind.PTMX) return tty.openpt(flags);
+  if (device.kind === TtyDeviceKind.TTY) return tty.openCtty(flags);
   return tty.openSlave(device.slot, device.generation, flags);
 }

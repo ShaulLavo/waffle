@@ -868,6 +868,32 @@ async function messageProbes(): Promise<void> {
     messageOpts,
     "ProbeMessage.b is declared",
   );
+  const tableReceiver = (names: readonly string[]): string =>
+    [
+      'import type { ProbeMessage } from "./messages.ts";',
+      'const ProbeKind = { A: "a", B: "b", C: "c" } as const;',
+      "export class Receiver {",
+      "  private readonly known = new Set<number>([1]);",
+      "  handle(message: ProbeMessage): void {",
+      "    switch (message.type) {",
+    ]
+      .concat(
+        names.flatMap((name) => [
+          `      case ProbeKind.${name}:`,
+          "        this.known.add(2);",
+          "        return;",
+        ]),
+      )
+      .concat(["    }", "  }", "}", ""])
+      .join("\n");
+  await writeFile(receiveFile, tableReceiver(["A", "B", "C"]));
+  await ownersMustPass("switch cases named by members of an `as const` table", messageOpts);
+  await writeFile(receiveFile, tableReceiver(["A", "C"]));
+  await ownersMustFail(
+    "an `as const` table member case removed from the switch",
+    messageOpts,
+    "ProbeMessage.b is declared",
+  );
   await writeFile(receiveFile, fullReceiver);
   const badSenderMap = await minimalProbeMap(
     `| Probe messages | \`${seeded()}/messages.ts\` \`ProbeMessage\` | \`${seeded()}/post.ts\` \`Sender.sends\` | \`${seeded()}/receive.ts\` \`Receiver.handle\` |`,

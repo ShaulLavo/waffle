@@ -2,6 +2,7 @@ import {
   reportWorkerLifetime,
   type HoldWorkerLifetime,
   type WorkerLifetimeReply,
+  WorkerLifetimeMessage,
 } from "../../core/worker-exit-lock.js";
 import type { CallerContext } from "../../vfs/types.js";
 import { controlLoad } from "../control.js";
@@ -409,7 +410,7 @@ export class ProcessOwnerService {
   handle(message: OwnerControlMessage): void {
     if (this.faulted) return;
     switch (message.type) {
-      case "holdLifetime":
+      case WorkerLifetimeMessage.HOLD:
         reportWorkerLifetime(message, (reply) => this.page.postMessage(reply));
         return;
       case "doorbell":

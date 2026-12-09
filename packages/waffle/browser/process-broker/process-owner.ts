@@ -1,4 +1,8 @@
-import { bunWorkers, type WorkerLifetimeReply } from "../../core/worker-exit-lock.js";
+import {
+  bunWorkers,
+  type WorkerLifetimeReply,
+  WorkerLifetimeMessage,
+} from "../../core/worker-exit-lock.js";
 import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { wakeDirectory } from "../../proc/directory.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
@@ -1271,7 +1275,7 @@ export class ProcessOwnerHost {
       const lifetime = new LifetimeAnchors(locks, "waffle-process-owner");
       this.exitWatch = { lifetime, ready: false };
       try {
-        this.send(worker, { type: "holdLifetime", arm: lifetime.arm }, []);
+        this.send(worker, { type: WorkerLifetimeMessage.HOLD, arm: lifetime.arm }, []);
       } catch (error) {
         this.failStartup(error);
       }
@@ -1370,7 +1374,7 @@ export class ProcessOwnerHost {
 
   private message(message: OwnerPageMessage): void {
     switch (message.type) {
-      case "worker-lifetime":
+      case WorkerLifetimeMessage.REPLY:
         this.armExitWatch(message);
         return;
       case "pipe-retired":

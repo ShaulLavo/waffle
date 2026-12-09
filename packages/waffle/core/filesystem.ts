@@ -1,6 +1,7 @@
 import { NodeKinds } from "./node-kinds.js";
 import { SyntheticName } from "./synthetic-names.js";
 import type { SlotClosed } from "./slot-closed.js";
+import { objectFreeze } from "../proc/intrinsics/core.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -58,6 +59,12 @@ function msFileTime(ms: number): FileTime {
 export function fileTimeNow(): FileTime {
   return msFileTime(Date.now());
 }
+/** The device kinds a `TtyDeviceIdentity` names besides a pseudoterminal slave. */
+export const TtyDeviceKind = objectFreeze({
+  PTMX: "ptmx",
+  TTY: "tty",
+} as const);
+
 /** Checked devfs character-device identity routed through the unified TTY open boundary. */
 export type TtyDeviceIdentity =
   | { readonly kind: "ptmx" }
@@ -141,7 +148,7 @@ export interface CooperativePathLease {
 function isTtyDeviceIdentity(value: unknown): value is TtyDeviceIdentity {
   if (typeof value !== "object" || value === null) return false;
   const device = value as Record<string, unknown>;
-  if (device.kind === "ptmx" || device.kind === "tty") return true;
+  if (device.kind === TtyDeviceKind.PTMX || device.kind === TtyDeviceKind.TTY) return true;
   return (
     device.kind === "pts" &&
     typeof device.slot === "number" &&

@@ -33,6 +33,7 @@ import {
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { OpenAccess } from "../core/open-access.js";
+import { TtyDeviceKind } from "../core/filesystem.js";
 
 /** Minimal structural mount view used by pure mount-tree walk helpers. */
 export interface WalkableMountNode {
@@ -717,7 +718,11 @@ export function validateOpenTarget(params: {
 }
 
 function isTtyDeviceId(deviceId: string | undefined): boolean {
-  return deviceId === "ptmx" || deviceId === "tty" || (deviceId?.startsWith("pts:") ?? false);
+  return (
+    deviceId === TtyDeviceKind.PTMX ||
+    deviceId === TtyDeviceKind.TTY ||
+    (deviceId?.startsWith("pts:") ?? false)
+  );
 }
 
 /** Atomically retain an open directory pin for `openRoot`, verify liveness, and capture entry anchors. */

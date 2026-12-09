@@ -1,4 +1,4 @@
-import { BLOCK_SIZE, type CommitReceipt } from "../types.js";
+import { BLOCK_SIZE, type CommitReceipt, StorageBackend } from "../types.js";
 import { crc32 } from "./crc32.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import {
@@ -93,7 +93,10 @@ export async function writeDiskfsCommitData(
   pendingItems: readonly ExtentWriteBatchItem[],
   writeItems: (items: readonly ExtentWriteBatchItem[]) => Promise<void>,
 ): Promise<readonly ExtentWriteBatchItem[]> {
-  if (disk.backend === "indexeddb" && pendingItems.length <= INDEXEDDB_ATOMIC_PUBLISH_LIMIT) {
+  if (
+    disk.backend === StorageBackend.INDEXEDDB &&
+    pendingItems.length <= INDEXEDDB_ATOMIC_PUBLISH_LIMIT
+  ) {
     return pendingItems;
   }
   await writeItems(pendingItems);

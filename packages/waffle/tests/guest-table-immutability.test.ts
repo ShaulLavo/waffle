@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { NodeKinds } from "../core/node-kinds.js";
+import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
+import { WorkerLifetimeMessage } from "../core/worker-exit-lock.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
 import { ObservationSourceKind } from "../proc/types.js";
@@ -15,7 +17,13 @@ import {
   openAccessFlags,
   OpenFlagBit,
 } from "../vfs/transport/lane-layout.js";
-import { MutationKind, WatchChangeKind } from "../vfs/types.js";
+import {
+  DriverKind,
+  LockStyle,
+  MutationKind,
+  StorageBackend,
+  WatchChangeKind,
+} from "../vfs/types.js";
 import { CachedStatKind } from "../vfs/wasi/handle-records.js";
 import { KernelRequestType, RemoteMethod } from "../vfs/worker/protocol.js";
 
@@ -40,6 +48,11 @@ const TABLES: Readonly<Record<string, object>> = {
   IdentityCounter,
   LaneCancel,
   FrameEof,
+  WorkerLifetimeMessage,
+  DriverKind,
+  LockStyle,
+  StorageBackend,
+  TtyDeviceKind,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {

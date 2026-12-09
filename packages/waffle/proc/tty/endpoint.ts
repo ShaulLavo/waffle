@@ -1,5 +1,5 @@
 import type { Readiness, Stream } from "../../core/descriptors.js";
-import type { FileStat } from "../../core/filesystem.js";
+import { type FileStat, TtyDeviceKind } from "../../core/filesystem.js";
 import { FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { E2BIG, EBADF, EINVAL, EIO } from "../../core/control/errno.ts";
 import { ProcessError } from "../../core/control/errors.ts";
@@ -316,7 +316,7 @@ export class TtyEndpoint implements Stream {
         mode: 0o666,
         uid: 0,
         gid: 0,
-        ttyDevice: { kind: "ptmx" },
+        ttyDevice: { kind: TtyDeviceKind.PTMX },
       };
     }
     if (this.viaCtty) {
