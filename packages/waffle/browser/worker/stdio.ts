@@ -1,5 +1,11 @@
 import type { Stream, Wasi } from "../../core/index.js";
-import { SetConstructor, arrayAppend, setAdd, setHas } from "../../proc/intrinsics.ts";
+import {
+  SetConstructor,
+  arrayAppend,
+  objectFreeze,
+  setAdd,
+  setHas,
+} from "../../proc/intrinsics.ts";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import { guardedStream } from "../guarded-stream.js";
 import {
@@ -98,22 +104,31 @@ export function closeDiscardedStdio(
   if (errors.length) throw new AggregateError(errors, "stdio release failed");
 }
 
+/** Why a Worker tears down its POSIX descriptor state: the process exits, a thread member
+ * leaves, or exec replaces the image and keeps the descriptors it inherits. */
+export const PosixTeardownKind = objectFreeze({
+  PROCESS_EXIT: "process-exit",
+  THREAD_MEMBER: "thread-member",
+  EXEC: "exec",
+} as const);
+
 export type PosixTeardownMode =
-  | { readonly kind: "process-exit" }
-  | { readonly kind: "thread-member" }
-  | { readonly kind: "exec"; readonly keptFds: ReadonlySet<number> };
+  | { readonly kind: typeof PosixTeardownKind.PROCESS_EXIT }
+  | { readonly kind: typeof PosixTeardownKind.THREAD_MEMBER }
+  | { readonly kind: typeof PosixTeardownKind.EXEC; readonly keptFds: ReadonlySet<number> };
 
 export function disposeProcessDescriptors(
   wasi: Wasi,
   discarded: readonly Stream[],
-  posixMode: PosixTeardownMode = { kind: "process-exit" },
+  posixMode: PosixTeardownMode = { kind: PosixTeardownKind.PROCESS_EXIT },
 ): void {
   const tableOwned = tableOwnedStdio(wasi.descriptors, discarded);
   const errors: unknown[] = [];
   wasi.dropWatches();
   try {
-    if (posixMode.kind === "exec") wasi.releaseUninheritedPosixLocks(posixMode.keptFds);
-    else if (posixMode.kind === "thread-member") wasi.suppressPosixClose();
+    if (posixMode.kind === PosixTeardownKind.EXEC)
+      wasi.releaseUninheritedPosixLocks(posixMode.keptFds);
+    else if (posixMode.kind === PosixTeardownKind.THREAD_MEMBER) wasi.suppressPosixClose();
     else wasi.releasePosixLocks();
   } catch (error) {
     errors.push(error);

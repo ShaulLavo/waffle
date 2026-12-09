@@ -80,6 +80,7 @@ import {
   ProcessError,
 } from "../../proc/types.js";
 import { readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js";
+import { ProcOperation } from "../../proc/owner/proc-operation.js";
 import { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {
   workerProcessDirectoryId,
@@ -1188,7 +1189,7 @@ export class ProcessImages {
     name?: (executable: string) => string,
   ): WorkerProcessMessage {
     if (!name) return message;
-    if (message.operation === "exec")
+    if (message.operation === ProcOperation.EXEC)
       return {
         ...message,
         request: { ...message.request, executable: name(message.request.executable) },

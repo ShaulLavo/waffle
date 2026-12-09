@@ -168,6 +168,7 @@ import {
   mapHas,
   mapForEach,
   typedArrayLength,
+  objectFreeze,
 } from "./intrinsics.ts";
 import { NodeKinds } from "../core/node-kinds.js";
 
@@ -423,10 +424,20 @@ export interface DirectorySpawnOptions {
   readonly signalInit?: SpawnSignalInit;
 }
 
+/** How a reserved directory row is published: with an outcome already decided, or as the
+ * live image an exec installs. */
+export const RowPublishKind = objectFreeze({
+  PRESET_OUTCOME: "preset-outcome",
+  EXEC: "exec",
+} as const);
+
 export type ReservedRowPublishMode =
-  | { readonly kind: "preset-outcome"; readonly outcome: Pick<ProcessExit, "kind" | "code"> }
   | {
-      readonly kind: "exec";
+      readonly kind: typeof RowPublishKind.PRESET_OUTCOME;
+      readonly outcome: Pick<ProcessExit, "kind" | "code">;
+    }
+  | {
+      readonly kind: typeof RowPublishKind.EXEC;
       readonly initializeSignals: (signalCells: TaggedCells) => {
         readonly fatal: number;
         readonly stop: number;
@@ -758,7 +769,7 @@ export function publishReservedDirectoryRow(
       membership,
     );
     let pendingStop = 0;
-    if (mode.kind === "preset-outcome") {
+    if (mode.kind === RowPublishKind.PRESET_OUTCOME) {
       atomicsStore(raw, ProcessRow.OUTCOME, encodePresetOutcome(mode.outcome));
     } else {
       const initialized = mode.initializeSignals(
@@ -775,7 +786,7 @@ export function publishReservedDirectoryRow(
     joinDirectoryJob(parent.directory, existing, parentState);
     options?.beforePublish?.();
     atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE));
-    if (mode.kind === "exec")
+    if (mode.kind === RowPublishKind.EXEC)
       signalPublishedIfClosing(parent.directory, slot, pid, existing.lifetime);
     return {
       kind: NodeKinds.DIRECTORY,
