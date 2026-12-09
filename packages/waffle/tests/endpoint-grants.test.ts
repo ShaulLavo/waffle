@@ -90,8 +90,12 @@ test("INSTALL_PIPE installs both ends of one pipe at the two lowest free fds", (
   expect(pipeEndpointId(readSlot.endpointId / 2, "write")).toBe(writeSlot.endpointId);
 });
 
-test("INSTALL_PIPE installs neither end when only one fd is free", () => {
+test("INSTALL_PIPE installs neither end, and spends no pipe id, when only one fd is free", () => {
   const fds = new ProcessFdTable(1);
+  const pipeIdOf = (ends: readonly [number, number]) => fds.describe(ends[0]).endpointId / 2;
+  const first = fds.installPipe({ cloexec: false, readBase: 0n, writeBase: 0n });
+  const firstId = pipeIdOf(first);
+  for (const fd of first) fds.close(fd);
   for (let fd = 0; fd < MAX_OPEN_FDS_PER_PROCESS - 1; fd++) {
     install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
   }
@@ -106,6 +110,11 @@ test("INSTALL_PIPE installs neither end when only one fd is free", () => {
   expect(fds.listEntries()).toHaveLength(MAX_OPEN_FDS_PER_PROCESS - 1);
   // The free fd is still the lowest free one.
   expect(install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL).fd).toBe(MAX_OPEN_FDS_PER_PROCESS - 1);
+  fds.close(0);
+  fds.close(1);
+  expect(pipeIdOf(fds.installPipe({ cloexec: false, readBase: 0n, writeBase: 0n }))).toBe(
+    firstId + 1,
+  );
 });
 
 test("CLOSE_MANY's kernel step skips slots already closed or reused", () => {

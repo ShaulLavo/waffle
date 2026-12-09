@@ -890,13 +890,21 @@ export class ProcessFdTable {
    * slots are reserved before either commits.
    */
   installPipe(request: PipeSlotsRequest): readonly [number, number] {
-    const pipeId = allocatePipeId();
     const read = this.reserveSlot();
     let write: FdSlotReservation;
+    let pipeId: number;
     try {
       write = this.reserveSlot();
     } catch (error) {
       read.release();
+      throw error;
+    }
+    try {
+      // Taken once both slots are reserved, so a pipe() refused for EMFILE spends no id.
+      pipeId = allocatePipeId();
+    } catch (error) {
+      read.release();
+      write.release();
       throw error;
     }
     const readEnd = pipeEndResource(pipeId, "read");
