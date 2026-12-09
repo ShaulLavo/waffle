@@ -1,6 +1,10 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { allocateSharedControl } from "../memory/control.js";
-import { NotificationCell, NotificationFence } from "./notification-layout.js";
+import {
+  NotificationCell,
+  NotificationFence,
+  NotificationRelayType,
+} from "./notification-layout.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 const defaultNotificationWorker = () =>
@@ -20,15 +24,19 @@ export interface NotificationWord {
 }
 
 export type NotificationRelayRequest =
-  | { readonly type: "arm"; readonly words: readonly NotificationWord[] }
+  | { readonly type: typeof NotificationRelayType.Arm; readonly words: readonly NotificationWord[] }
   /** The guest is about to block having observed `values`, one per armed word. It stored `id`
    * in state[2] first and clears it when the blocking call returns. */
-  | { readonly type: "park"; readonly id: number; readonly values: readonly number[] }
-  | { readonly type: "dispose" };
+  | {
+      readonly type: typeof NotificationRelayType.Park;
+      readonly id: number;
+      readonly values: readonly number[];
+    }
+  | { readonly type: typeof NotificationRelayType.Dispose };
 
 export type NotificationRelayReply =
-  | { readonly type: "armed" }
-  | { readonly type: "error"; readonly message: string };
+  | { readonly type: typeof NotificationRelayType.Armed }
+  | { readonly type: typeof NotificationRelayType.Error; readonly message: string };
 
 /** Page to relay Worker: one message adds a guest connection, the other removes it. */
 export type NotificationRelayControl =

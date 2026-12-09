@@ -6,7 +6,7 @@ import { packageIdentity } from "./catalog.js";
 import { fetchWasm } from "./download.js";
 import type { HostCommandDefinition } from "../proc/command.js";
 import type { RegisteredCommand } from "../proc/registry.js";
-import type { ProcessHandle } from "../proc/types.js";
+import { ProgramLoadKind, type ProcessHandle } from "../proc/types.js";
 import {
   interpreterLaunchers,
   runtimeInterpreterLaunchers,
@@ -830,13 +830,13 @@ function observeLoad(
 ): (state: ProgramLoadState) => void {
   let leave: (() => void) | undefined;
   return (state) => {
-    if (state.kind === "preparing") leave ??= activity.enter();
-    if (state.kind === "loaded" || state.kind === "error") {
+    if (state.kind === ProgramLoadKind.PREPARING) leave ??= activity.enter();
+    if (state.kind === ProgramLoadKind.LOADED || state.kind === ProgramLoadKind.ERROR) {
       leave?.();
       leave = undefined;
     }
     observe?.(program, state);
-    if (state.kind === "loaded" && activity.closing)
+    if (state.kind === ProgramLoadKind.LOADED && activity.closing)
       throw new Error("Program is being uninstalled");
   };
 }

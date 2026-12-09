@@ -12,6 +12,7 @@ import type {
   RootOptions,
 } from "../types.js";
 import type { MountSpec } from "../public/types.js";
+import type { WorkspaceBusy } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { type WatchBatchKind } from "../../core/watch-batch-kind.js";
 import { objectFreeze } from "../../proc/intrinsics/core.js";
@@ -63,9 +64,9 @@ export interface KernelWorkerInitConfig {
   readonly mounts: readonly KernelWorkerMountConfig[];
   /** Shared devfs mount boot timestamp (ns) so page-stamped TTY tables match devfs. */
   readonly devfsBootTimeNs?: bigint;
-  readonly onBusy?: "error" | "wait";
+  readonly onBusy?: WorkspaceBusy;
   /**
-   * With `onBusy: "error"`, how long a busy workspace lock is awaited before failing, so a
+   * With `WorkspaceBusy.ERROR`, how long a busy workspace lock is awaited before failing, so a
    * reloading page's previous owner can finish releasing it.
    */
   readonly reloadGraceMs?: number;

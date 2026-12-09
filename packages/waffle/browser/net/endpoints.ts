@@ -63,6 +63,7 @@ import {
   BacklogOutcome,
   ConnectOutcome,
   IpFamily,
+  SocketCallResult,
   SocketState,
   type BacklogWake,
 } from "./net-constants.js";
@@ -148,13 +149,13 @@ export interface ConnectAttempt {
 export type ConnectResult =
   | { readonly kind: typeof SocketState.Connected }
   | { readonly kind: typeof ConnectOutcome.Pending; readonly attempt: ConnectAttempt }
-  | { readonly kind: "backlog-full"; readonly listener: PathListener }
-  | { readonly kind: "error"; readonly errno: number };
+  | { readonly kind: typeof SocketCallResult.BacklogFull; readonly listener: PathListener }
+  | { readonly kind: typeof SocketCallResult.Error; readonly errno: number };
 
 export type SendResult =
-  | { readonly kind: "sent"; readonly count: number }
-  | { readonly kind: "again" }
-  | { readonly kind: "error"; readonly errno: number };
+  | { readonly kind: typeof SocketCallResult.Sent; readonly count: number }
+  | { readonly kind: typeof SocketCallResult.Again }
+  | { readonly kind: typeof SocketCallResult.Error; readonly errno: number };
 
 type ActiveTransport =
   | { readonly kind: "loopback"; readonly socket: LoopbackSocket }
@@ -878,20 +879,21 @@ export class KernelSocketEndpoint {
 
   /** Write bytes to the underlying transport (synchronous non-blocking step). */
   writeBytes(bytes: Uint8Array): SendResult {
-    if (this.fdsClosed || this.state === SocketState.Closed) return { kind: "error", errno: EBADF };
+    if (this.fdsClosed || this.state === SocketState.Closed)
+      return { kind: SocketCallResult.Error, errno: EBADF };
     if (this.state !== SocketState.Connected || !this.transport)
-      return { kind: "error", errno: ENOTCONN };
-    if (this.shutWr) return { kind: "error", errno: EPIPE };
-    if (this.peerReset) return { kind: "error", errno: ECONNRESET };
+      return { kind: SocketCallResult.Error, errno: ENOTCONN };
+    if (this.shutWr) return { kind: SocketCallResult.Error, errno: EPIPE };
+    if (this.peerReset) return { kind: SocketCallResult.Error, errno: ECONNRESET };
     const written = this.transport.socket.write(bytes);
-    if (written === AGAIN) return { kind: "again" };
-    if (written === TCP_PIPE) return { kind: "error", errno: EPIPE };
+    if (written === AGAIN) return { kind: SocketCallResult.Again };
+    if (written === TCP_PIPE) return { kind: SocketCallResult.Error, errno: EPIPE };
     if (written === TCP_RESET) {
       this.peerReset = true;
-      return { kind: "error", errno: ECONNRESET };
+      return { kind: SocketCallResult.Error, errno: ECONNRESET };
     }
-    if (written < 0) return { kind: "error", errno: ECONNRESET };
-    return { kind: "sent", count: written };
+    if (written < 0) return { kind: SocketCallResult.Error, errno: ECONNRESET };
+    return { kind: SocketCallResult.Sent, count: written };
   }
 
   shutdown(how: number): number {
@@ -1188,22 +1190,25 @@ export class KernelSocketTable {
     outboundConnect?: NetConnect,
     shouldAbortConnect?: () => boolean,
   ): ConnectResult {
-    if (this.disposed || endpoint.fdsClosed) return { kind: "error", errno: EBADF };
+    if (this.disposed || endpoint.fdsClosed) return { kind: SocketCallResult.Error, errno: EBADF };
     if (endpoint.domain === NetDomain.UNIX || addr.domain !== endpoint.domain) {
-      return { kind: "error", errno: EINVAL };
+      return { kind: SocketCallResult.Error, errno: EINVAL };
     }
-    if (endpoint.state === SocketState.Connected) return { kind: "error", errno: EISCONN };
-    if (endpoint.state === SocketState.Connecting) return { kind: "error", errno: EALREADY };
-    if (endpoint.state === SocketState.Listening) return { kind: "error", errno: EINVAL };
+    if (endpoint.state === SocketState.Connected)
+      return { kind: SocketCallResult.Error, errno: EISCONN };
+    if (endpoint.state === SocketState.Connecting)
+      return { kind: SocketCallResult.Error, errno: EALREADY };
+    if (endpoint.state === SocketState.Listening)
+      return { kind: SocketCallResult.Error, errno: EINVAL };
     if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) {
-      return { kind: "error", errno: ECONNREFUSED };
+      return { kind: SocketCallResult.Error, errno: ECONNREFUSED };
     }
     if (
       endpoint.domain === NetDomain.INET6 &&
       endpoint.v6only &&
       isIpv4MappedAddress(addr.address)
     ) {
-      return { kind: "error", errno: ENETUNREACH };
+      return { kind: SocketCallResult.Error, errno: ENETUNREACH };
     }
     const boundReg = endpoint.getRegistration();
     const sourceLocal = boundReg?.kind === "tcp" ? boundReg.local : undefined;
@@ -1214,7 +1219,7 @@ export class KernelSocketTable {
         sourceLocal?.address === "::1" &&
         loopbackHost === "127.0.0.1"
       ) {
-        return { kind: "error", errno: EADDRNOTAVAIL };
+        return { kind: SocketCallResult.Error, errno: EADDRNOTAVAIL };
       }
       const connected = this.namespace.connect(
         addr.port,
@@ -1223,7 +1228,7 @@ export class KernelSocketTable {
         sourceLocal,
       );
       if (typeof connected === "number") {
-        return { kind: "error", errno: mapTcpConnectStatus(connected) };
+        return { kind: SocketCallResult.Error, errno: mapTcpConnectStatus(connected) };
       }
       endpoint.setTransport({ kind: "loopback", socket: connected.socket });
       endpoint.localAddr = peerAddrToKernel(endpoint.domain, connected.local);
@@ -1232,10 +1237,10 @@ export class KernelSocketTable {
       endpoint.notifyChange();
       return { kind: SocketState.Connected };
     }
-    if (!outboundConnect) return { kind: "error", errno: ENETUNREACH };
+    if (!outboundConnect) return { kind: SocketCallResult.Error, errno: ENETUNREACH };
     // External NetConnect has no source-bind contract; refuse bound outbound connects honestly
     // instead of reporting a local address/port the connector cannot honor.
-    if (sourceLocal) return { kind: "error", errno: EADDRNOTAVAIL };
+    if (sourceLocal) return { kind: SocketCallResult.Error, errno: EADDRNOTAVAIL };
     const { sink, attempt } = endpoint.createOutboundSink(shouldAbortConnect);
     const outbound = new OutboundSocket({ host: addr.address, port: addr.port }, sink, () => {});
     endpoint.setTransport({ kind: "outbound", socket: outbound });
@@ -1266,7 +1271,7 @@ export class KernelSocketTable {
     pathBytes?: Uint8Array,
   ): ConnectResult {
     const invalid = abstractInputError(name, pathBytes);
-    if (invalid !== 0) return { kind: "error", errno: invalid };
+    if (invalid !== 0) return { kind: SocketCallResult.Error, errno: invalid };
     return this.connectUnixTarget(
       endpoint,
       () => this.namespace.connectAbstract(name, endpoint.createLoopbackSink()),
@@ -1281,11 +1286,14 @@ export class KernelSocketTable {
     lookupListener: () => PathListener | undefined,
     peerAddr: KernelSocketAddr,
   ): ConnectResult {
-    if (this.disposed || endpoint.fdsClosed) return { kind: "error", errno: EBADF };
-    if (endpoint.domain !== NetDomain.UNIX) return { kind: "error", errno: EINVAL };
-    if (endpoint.state === SocketState.Connected) return { kind: "error", errno: EISCONN };
-    if (endpoint.state === SocketState.Connecting) return { kind: "error", errno: EALREADY };
-    if (endpoint.state === SocketState.Listening) return { kind: "error", errno: EINVAL };
+    if (this.disposed || endpoint.fdsClosed) return { kind: SocketCallResult.Error, errno: EBADF };
+    if (endpoint.domain !== NetDomain.UNIX) return { kind: SocketCallResult.Error, errno: EINVAL };
+    if (endpoint.state === SocketState.Connected)
+      return { kind: SocketCallResult.Error, errno: EISCONN };
+    if (endpoint.state === SocketState.Connecting)
+      return { kind: SocketCallResult.Error, errno: EALREADY };
+    if (endpoint.state === SocketState.Listening)
+      return { kind: SocketCallResult.Error, errno: EINVAL };
     const result = tryConnect();
     if (typeof result !== "number") {
       endpoint.setTransport({ kind: "loopback", socket: result });
@@ -1298,11 +1306,11 @@ export class KernelSocketTable {
     if (result === BACKLOG_FULL) {
       const pathListener = lookupListener();
       if (pathListener?.waitForBacklogSpace) {
-        return { kind: "backlog-full", listener: pathListener };
+        return { kind: SocketCallResult.BacklogFull, listener: pathListener };
       }
-      return { kind: "error", errno: EAGAIN };
+      return { kind: SocketCallResult.Error, errno: EAGAIN };
     }
-    return { kind: "error", errno: result };
+    return { kind: SocketCallResult.Error, errno: result };
   }
 
   /** Invoked when the fs-kernel closes the last open fd for `endpointId` (I1). */

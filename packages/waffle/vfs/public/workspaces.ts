@@ -1,4 +1,5 @@
 import type { ArchiveMetadata } from "../archive/format.js";
+import { WorkspaceBusy } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
   removeWorkspaceTombstoned,
@@ -292,7 +293,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     );
     const readOnly = options?.writable === false;
     const lease = await acquireWithSignal(info.id, {
-      tryOnly: options?.onBusy !== "wait",
+      tryOnly: options?.onBusy !== WorkspaceBusy.WAIT,
       readOnly,
       ...(signal ? { signal } : {}),
     });

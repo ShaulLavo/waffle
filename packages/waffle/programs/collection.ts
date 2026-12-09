@@ -1,4 +1,5 @@
 import type { GuestLauncher, ProgramLoadState, Runtime } from "../runtime.js";
+import { ProgramLoadKind } from "../proc/types.js";
 import {
   installPrograms,
   ProgramConflictError,
@@ -15,7 +16,7 @@ const ProgramOwnerKind = Object.freeze({ ACTIVE: "active", RETIRING: "retiring" 
 type ProgramOwnerKind = (typeof ProgramOwnerKind)[keyof typeof ProgramOwnerKind];
 
 export type ProgramMode = "onDemand" | "preload";
-export type ProgramState = ProgramLoadState | { readonly kind: "removed" };
+export type ProgramState = ProgramLoadState | { readonly kind: typeof ProgramLoadKind.REMOVED };
 export interface ProgramHandle {
   readonly name: string;
   readonly path: string;
@@ -339,7 +340,7 @@ export class ProgramCollection implements RuntimePrograms {
       package: pkg,
       program,
       mode: "onDemand",
-      state: { kind: "registered" },
+      state: { kind: ProgramLoadKind.REGISTERED },
       handle: Object.freeze({
         name: bareName(program.path),
         path: program.path,
@@ -387,7 +388,7 @@ export class ProgramCollection implements RuntimePrograms {
       await this.host.load(member.program.path);
       if (member.removal) throw new Error("Program was removed");
     } catch (error) {
-      if (!member.removal) member.state = Object.freeze({ kind: "error", error });
+      if (!member.removal) member.state = Object.freeze({ kind: ProgramLoadKind.ERROR, error });
       throw error;
     }
   }
@@ -395,7 +396,7 @@ export class ProgramCollection implements RuntimePrograms {
   private remove(member: Member): Promise<void> {
     if (member.removal) return member.removal;
     member.admission.abort();
-    member.state = Object.freeze({ kind: "removed" });
+    member.state = Object.freeze({ kind: ProgramLoadKind.REMOVED });
     member.removal = this.retire(member);
     return member.removal;
   }

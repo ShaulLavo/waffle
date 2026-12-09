@@ -1,5 +1,5 @@
 import { readCatalogRow } from "../diskfs/workspace-catalog.js";
-import { acquireWorkspaceLock, hasWebLocks } from "../diskfs/workspace-lock.js";
+import { acquireWorkspaceLock, hasWebLocks, WorkspaceBusy } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { raceAbort } from "./legacy-format.js";
 import type { KernelWorkerInitConfig, KernelWorkerMountConfig } from "./protocol.js";
@@ -94,12 +94,18 @@ async function acquireDiskLock(
   config: KernelWorkerInitConfig,
   cancelled: AbortSignal,
 ): Promise<() => void> {
-  if (config.onBusy === "wait") return acquireWorkspaceLock(workspace, "wait", cancelled);
+  if (config.onBusy === WorkspaceBusy.WAIT) {
+    return acquireWorkspaceLock(workspace, WorkspaceBusy.WAIT, cancelled);
+  }
   const grace = config.reloadGraceMs ?? 0;
-  if (grace <= 0) return acquireWorkspaceLock(workspace, "error", cancelled);
+  if (grace <= 0) return acquireWorkspaceLock(workspace, WorkspaceBusy.ERROR, cancelled);
   const expired = AbortSignal.timeout(grace);
   try {
-    return await acquireWorkspaceLock(workspace, "wait", AbortSignal.any([cancelled, expired]));
+    return await acquireWorkspaceLock(
+      workspace,
+      WorkspaceBusy.WAIT,
+      AbortSignal.any([cancelled, expired]),
+    );
   } catch (error) {
     if (cancelled.aborted || !expired.aborted) throw error;
     throw new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner");
