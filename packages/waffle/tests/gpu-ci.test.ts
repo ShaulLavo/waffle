@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
+import { GPU_FIXTURE_INPUTS } from "../tooling/build-gpu-fixture.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 const workflow = readFileSync(
   new URL("../../../.github/workflows/ci.yml", import.meta.url),
@@ -80,19 +81,15 @@ test("browser steps consume the verified producer fixture without recompiling", 
 });
 
 test("GPU cache inputs match the fixture receipt and all generator freshness inputs and outputs", () => {
-  const builder = readFileSync(new URL("../tooling/build-gpu-fixture.ts", import.meta.url), "utf8");
-  const inventory = builder.match(/const inputs = \[([\s\S]*?)\n\];/)?.[1];
   const generator = readFileSync(new URL("../tooling/gpu-stream.ts", import.meta.url), "utf8");
   const fixed = generator.match(/const fixedInputs = \[([\s\S]*?)\n\];/)?.[1];
   const outputs = generator.match(/const outputs:[\s\S]*?= \[([\s\S]*?)\n\];/)?.[1];
-  if (!inventory || !fixed || !outputs)
-    throw new Error("GPU fixture or generator inventory missing");
+  if (!fixed || !outputs) throw new Error("GPU fixture or generator inventory missing");
   const expected = Array.from(
     new Set(
-      Array.from(
-        (inventory + fixed + outputs).matchAll(/"([^"]+)"/g),
-        (match) => `packages/waffle/${match[1]}`,
-      ),
+      GPU_FIXTURE_INPUTS.concat(
+        Array.from((fixed + outputs).matchAll(/"([^"]+)"/g), (match) => match[1]!),
+      ).map((path) => `packages/waffle/${path}`),
     ),
   );
   const key = producer.match(/key: [^\n]*gpu-fixture-sdk34[^\n]*/)?.[0];
@@ -300,3 +297,26 @@ test("a report guard that never completes fails instead of passing as a rejectio
     await probe.removeScratch(root);
   }
 }, 30_000);
+
+/** Package-relative paths of the relative imports reachable from `entry`, `entry` included. */
+function importClosure(entry: string): Set<string> {
+  const root = resolve(import.meta.dir, "..");
+  const seen = new Set<string>();
+  const pending = [entry];
+  for (let path = pending.pop(); path !== undefined; path = pending.pop()) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    if (!path.endsWith(".ts")) continue;
+    const source = readFileSync(join(root, path), "utf8");
+    for (const match of source.matchAll(/\bfrom\s+"(\.[^"]+)"/g)) {
+      const target = join(dirname(path), match[1]!.replace(/\.js$/, ".ts"));
+      if (existsSync(join(root, target))) pending.push(target);
+    }
+  }
+  return seen;
+}
+test("the compiled fixture receipt covers every module the fixture build imports", () => {
+  const closure = importClosure("tooling/build-gpu-fixture.ts");
+  expect(closure.has("browser/gpu/wire-names.ts")).toBe(true);
+  expect(Array.from(closure).filter((path) => !GPU_FIXTURE_INPUTS.includes(path))).toEqual([]);
+});

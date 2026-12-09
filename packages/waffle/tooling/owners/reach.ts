@@ -12,15 +12,17 @@ import ts from "typescript-api";
 import { packageRoots, reachableGraph, type ReachableGraph } from "./graph.ts";
 import { isProduction, isTestFile, packageFiles, packageRoot } from "./map.ts";
 
-type DeclarationKind =
-  | "function"
-  | "class"
-  | "variable"
-  | "type"
-  | "interface"
-  | "enum"
-  | "method"
-  | "accessor";
+const DeclarationKind = {
+  function: "function",
+  class: "class",
+  variable: "variable",
+  type: "type",
+  interface: "interface",
+  enum: "enum",
+  method: "method",
+  accessor: "accessor",
+} as const;
+type DeclarationKind = (typeof DeclarationKind)[keyof typeof DeclarationKind];
 
 interface DeclarationFinding {
   readonly file: string;
@@ -176,10 +178,12 @@ function addDecl(
   return decl;
 }
 
-function memberKind(member: ts.ClassElement): "method" | "accessor" | undefined {
-  if (ts.isMethodDeclaration(member)) return member.body ? "method" : undefined;
+function memberKind(
+  member: ts.ClassElement,
+): typeof DeclarationKind.method | typeof DeclarationKind.accessor | undefined {
+  if (ts.isMethodDeclaration(member)) return member.body ? DeclarationKind.method : undefined;
   if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) {
-    return member.body ? "accessor" : undefined;
+    return member.body ? DeclarationKind.accessor : undefined;
   }
   return undefined;
 }
@@ -226,7 +230,7 @@ function collectClassMembers(
       { ownerClassId: classRecord.id, memberName, isStaticMember, isPrivateMember },
     );
     members.push(record);
-    if (kind === "method") methodImpls.set(key, record);
+    if (kind === DeclarationKind.method) methodImpls.set(key, record);
   }
 
   for (const { member, key } of overloadMethods) {
@@ -262,7 +266,7 @@ function collectFunctionOrClass(
       statement,
       statement.name,
       name,
-      "function",
+      DeclarationKind.function,
       exported,
     );
     if (statement.name) fnImpls.set(statement.name.text, record);
@@ -277,7 +281,7 @@ function collectFunctionOrClass(
     statement,
     statement.name,
     className,
-    "class",
+    DeclarationKind.class,
     exported,
   );
   collectClassMembers(index, file, sourceFile, statement, record);
@@ -306,7 +310,7 @@ function collectStatementDecls(
         declaration,
         declaration.name,
         declaration.name.text,
-        "variable",
+        DeclarationKind.variable,
         exported,
       );
     }
@@ -320,7 +324,7 @@ function collectStatementDecls(
       statement,
       statement.name,
       statement.name.text,
-      "interface",
+      DeclarationKind.interface,
       exported,
     );
     return;
@@ -333,7 +337,7 @@ function collectStatementDecls(
       statement,
       statement.name,
       statement.name.text,
-      "type",
+      DeclarationKind.type,
       exported,
     );
     return;
@@ -346,7 +350,7 @@ function collectStatementDecls(
       statement,
       statement.name,
       statement.name.text,
-      "enum",
+      DeclarationKind.enum,
       exported,
     );
   }
@@ -633,7 +637,7 @@ function isSkippedReferenceNode(node: ts.Identifier | ts.PrivateIdentifier): boo
 }
 
 function isTypeDecl(decl: TrackedDecl): boolean {
-  return decl.kind === "type" || decl.kind === "interface";
+  return decl.kind === DeclarationKind.type || decl.kind === DeclarationKind.interface;
 }
 
 function addSetEntry(map: Map<string, Set<string>>, key: string, value: string): void {
@@ -669,7 +673,7 @@ function seedPublicAndImplicitRoots(
   for (const decl of decls.list) {
     if (!publicNodes.has(decl.node)) continue;
     refs.liveRoots.add(decl.id);
-    if (decl.kind === "class") publicClassIds.add(decl.id);
+    if (decl.kind === DeclarationKind.class) publicClassIds.add(decl.id);
   }
   for (const decl of decls.list) {
     if (!decl.ownerClassId) continue;

@@ -3,6 +3,7 @@ import { gpuDictionaryMembers, gpuStream } from "./generated/tables.js";
 import { outputStruct, utf8CodePointLength, wireNumber, type WireObject } from "./codec.js";
 import { nativeCall, nativeObject, type Dictionary } from "./lowering.js";
 import type { CompletionOwner } from "./completions.js";
+import { GpuLoweringKind, GpuQueryAdapter, GpuWireType } from "./wire-names.js";
 import { GpuCallError, GpuResourceError, ServiceCredit } from "./protocol.js";
 
 const tables: WireTables = gpuStream;
@@ -16,22 +17,24 @@ export class NativeMetadata {
     this.#adapters.set(device, adapter);
   }
   query(call: CallLayout, receiver: object, fields: WireObject, owner: CompletionOwner): void {
-    if (!call.output || call.lowering.kind !== "query")
+    if (!call.output || call.lowering.kind !== GpuLoweringKind.query)
       throw new GpuCallError("Missing checked query output");
     const token = wireNumber(fields.token);
     try {
       const value: WireObject = {};
       if (call.cReturn === "enum.status") value.returned = cValue("enum.status", "success");
       const adapter = call.lowering.adapter;
-      if (adapter === "has-feature" || adapter === "has-wgsl-feature") {
+      if (adapter === GpuQueryAdapter.hasFeature || adapter === GpuQueryAdapter.hasWgslFeature) {
         const type =
-          adapter === "has-feature" ? "enum.feature_name" : "enum.WGSL_language_feature_name";
+          adapter === GpuQueryAdapter.hasFeature
+            ? "enum.feature_name"
+            : "enum.WGSL_language_feature_name";
         value.returned = features(
           receiver,
           type,
-          adapter === "has-feature" ? "features" : "wgslLanguageFeatures",
+          adapter === GpuQueryAdapter.hasFeature ? "features" : "wgslLanguageFeatures",
         ).includes(wireNumber(fields.feature));
-      } else if (adapter === "info") {
+      } else if (adapter === GpuQueryAdapter.info) {
         const native =
           call.receiver === "device"
             ? (Reflect.get(receiver, "adapterInfo") ??
@@ -40,14 +43,16 @@ export class NativeMetadata {
         const output = call.output.fields.find((field) => field.type === "struct.adapter_info");
         if (!output) throw new GpuCallError("Missing adapter-info output argument");
         value[output.name] = adapterInfo(nativeObject(native));
-      } else if (adapter === "limits")
+      } else if (adapter === GpuQueryAdapter.limits)
         value.limits = limits(nativeObject(Reflect.get(receiver, "limits")));
       else
         value.features = {
           features: features(
             receiver,
-            adapter === "features" ? "enum.feature_name" : "enum.WGSL_language_feature_name",
-            adapter === "features" ? "features" : "wgslLanguageFeatures",
+            adapter === GpuQueryAdapter.features
+              ? "enum.feature_name"
+              : "enum.WGSL_language_feature_name",
+            adapter === GpuQueryAdapter.features ? "features" : "wgslLanguageFeatures",
           ),
         };
       publishOutput(owner, token, call.opcode, call.output.payload, value);
@@ -82,14 +87,14 @@ function limits(native: object): WireObject {
     if (typeof member !== "string") throw new GpuCallError("Unclassified native limit");
     const value: unknown = Reflect.get(native, member);
     if (value === undefined) {
-      output[field.name] = field.type === "uint64" ? 0xffffffffffffffffn : uintMax;
+      output[field.name] = field.type === GpuWireType.uint64 ? 0xffffffffffffffffn : uintMax;
       continue;
     }
     const number = nativeInteger(
       value,
-      field.type === "uint64" ? Number.MAX_SAFE_INTEGER : uintMax,
+      field.type === GpuWireType.uint64 ? Number.MAX_SAFE_INTEGER : uintMax,
     );
-    output[field.name] = field.type === "uint64" ? BigInt(number) : number;
+    output[field.name] = field.type === GpuWireType.uint64 ? BigInt(number) : number;
   }
   return output;
 }

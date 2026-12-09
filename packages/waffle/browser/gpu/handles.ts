@@ -8,12 +8,19 @@ import {
 } from "./protocol.js";
 
 export type ObjectKind = keyof typeof gpuObjectKinds;
+/** Lifecycle state of one handle-table slot. */
+export const SlotKind = {
+  native: "native",
+  exception: "exception",
+  reserved: "reserved",
+  released: "released",
+} as const;
 export type ObjectValue =
-  | { readonly kind: "native"; readonly value: object }
-  | { readonly kind: "exception"; readonly message: string };
+  | { readonly kind: typeof SlotKind.native; readonly value: object }
+  | { readonly kind: typeof SlotKind.exception; readonly message: string };
 type Slot = { readonly generation: number; readonly objectKind: ObjectKind } & (
-  | { readonly kind: "reserved" }
-  | { readonly kind: "released" }
+  | { readonly kind: typeof SlotKind.reserved }
+  | { readonly kind: typeof SlotKind.released }
   | ObjectValue
 );
 
@@ -50,7 +57,7 @@ export class HandleTable {
     this.#slots[gpuStream.root.id] = {
       generation: gpuStream.root.generation,
       objectKind: "instance",
-      kind: "native",
+      kind: SlotKind.native,
       value: root,
     };
   }
@@ -60,18 +67,24 @@ export class HandleTable {
     if (handle.id > this.limit) throw new GpuResourceError("GPU handle slot limit");
     const prior = this.#slots[handle.id];
     const expected = prior ? prior.generation + 1 : 1;
-    if (prior && prior.kind !== "released") throw new GpuProtocolError("Result handle is occupied");
+    if (prior && prior.kind !== SlotKind.released)
+      throw new GpuProtocolError("Result handle is occupied");
     if (handle.generation !== expected || expected > 0xffffffff)
       throw new GpuProtocolError("Invalid result generation");
-    this.#slots[handle.id] = { kind: "reserved", generation: handle.generation, objectKind: kind };
+    this.#slots[handle.id] = {
+      kind: SlotKind.reserved,
+      generation: handle.generation,
+      objectKind: kind,
+    };
   }
   bind(handle: Handle, kind: ObjectKind, value: ObjectValue): boolean {
     if (!this.#live) return false;
     const slot = this.#slots[handle.id];
-    if (!slot || slot.generation !== handle.generation || slot.kind === "released") return false;
-    if (slot.objectKind !== kind || slot.kind !== "reserved")
+    if (!slot || slot.generation !== handle.generation || slot.kind === SlotKind.released)
+      return false;
+    if (slot.objectKind !== kind || slot.kind !== SlotKind.reserved)
       throw new GpuProtocolError("Invalid result binding");
-    if (value.kind === "native") {
+    if (value.kind === SlotKind.native) {
       const reference = this.#references.get(value.value);
       if (reference?.disposal.kind === "failed") throw reference.disposal.reason;
       if (reference?.disposal.kind === "active")
@@ -84,22 +97,27 @@ export class HandleTable {
   }
   get(handle: Handle, kind: ObjectKind): ObjectValue {
     const slot = this.#slot(handle, kind);
-    if (slot.kind === "reserved") throw new GpuProtocolError("Object result is still pending");
-    if (slot.kind === "released") throw new GpuProtocolError("Object was released");
+    if (slot.kind === SlotKind.reserved)
+      throw new GpuProtocolError("Object result is still pending");
+    if (slot.kind === SlotKind.released) throw new GpuProtocolError("Object was released");
     return slot;
   }
   native(handle: Handle, kind: ObjectKind): object {
     const value = this.get(handle, kind);
-    if (value.kind === "exception") throw new GpuCallError(value.message);
+    if (value.kind === SlotKind.exception) throw new GpuCallError(value.message);
     return value.value;
   }
   release(handle: Handle, kind: ObjectKind): void {
     if (handle.id === gpuStream.root.id)
       throw new GpuProtocolError("Reserved root cannot be released");
     const slot = this.#slot(handle, kind);
-    if (slot.kind === "released") throw new GpuProtocolError("Double release");
-    this.#slots[handle.id] = { kind: "released", generation: slot.generation, objectKind: kind };
-    if (slot.kind !== "native") return;
+    if (slot.kind === SlotKind.released) throw new GpuProtocolError("Double release");
+    this.#slots[handle.id] = {
+      kind: SlotKind.released,
+      generation: slot.generation,
+      objectKind: kind,
+    };
+    if (slot.kind !== SlotKind.native) return;
     const reference = this.#references.get(slot.value);
     if (!reference || --reference.count > 0) return;
     this.#disposeReference(slot.value, reference);
