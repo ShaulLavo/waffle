@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 
 const exports = {
   "@waffle-os/relay": ["RelayConnectError", "createRelayConnect"],
-  "@waffle-os/relay/node": ["createNodeWebSocket"],
+  "@waffle-os/relay/node": ["createNodeFetch", "createNodeWebSocket"],
   "@waffle-os/relay/token": ["mintRelayToken"],
 };
 

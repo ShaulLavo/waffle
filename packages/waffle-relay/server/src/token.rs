@@ -18,6 +18,10 @@ const MAC_PREFIX: &str = "waffle-relay-tcp-v1.";
 pub const MAX_TOKEN_LENGTH: usize = 8192;
 const MAX_LIFETIME_SECONDS: i64 = 86_400;
 pub const MAX_SCOPE: usize = 128;
+/// The TCP scope claim.
+const DST_CLAIM: &str = "dst";
+/// The UDP scope claim.
+const UDP_CLAIM: &str = "udp";
 
 /// Every token failure is reported only as `relay-auth`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +32,12 @@ pub struct Claims {
     pub exp: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
+    /// The TCP scope. Absent, it is the operator's TCP scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dst: Option<Vec<Target>>,
+    /// The UDP scope, with the same keys. Absent, it grants no UDP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp: Option<Vec<Target>>,
 }
 
 /// An HMAC key of at least 32 bytes.
@@ -108,7 +116,8 @@ fn claims_from(value: &Value, now: i64) -> Result<Claims, Rejected> {
     Ok(Claims {
         exp,
         sub: sub_from(object)?,
-        dst: dst_from(object)?,
+        dst: scope_from(object, DST_CLAIM)?,
+        udp: scope_from(object, UDP_CLAIM)?,
     })
 }
 
@@ -121,11 +130,12 @@ fn sub_from(object: &Map<String, Value>) -> Result<Option<String>, Rejected> {
     valid.then(|| Some(sub.to_owned())).ok_or(Rejected)
 }
 
-fn dst_from(object: &Map<String, Value>) -> Result<Option<Vec<Target>>, Rejected> {
-    let Some(dst) = object.get("dst") else {
+/// A scope claim: absent, or at most [`MAX_SCOPE`] canonical destination keys.
+fn scope_from(object: &Map<String, Value>, claim: &str) -> Result<Option<Vec<Target>>, Rejected> {
+    let Some(scope) = object.get(claim) else {
         return Ok(None);
     };
-    let entries = dst
+    let entries = scope
         .as_array()
         .filter(|a| a.len() <= MAX_SCOPE)
         .ok_or(Rejected)?;
@@ -188,6 +198,50 @@ mod tests {
         assert_eq!(
             json,
             r#"{"exp":101,"sub":"account","dst":[{"host":"db.example","port":5432}]}"#
+        );
+    }
+
+    #[test]
+    fn udp_scope_round_trips_beside_tcp_scope() {
+        let entry = json!({ "host": "DNS.Example.", "port": 53 });
+        let token = mint(
+            &key(),
+            &json!({ "exp": 101, "udp": [entry], "dst": [] }),
+            100,
+        )
+        .unwrap();
+        let claims = verify(&key(), &token, 100).unwrap();
+        let dns = Target {
+            host: "dns.example".into(),
+            port: 53,
+        };
+        assert_eq!((claims.dst, claims.udp), (Some(vec![]), Some(vec![dns])));
+        let payload = token.split('.').nth(1).unwrap();
+        let json = String::from_utf8(URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"exp":101,"dst":[],"udp":[{"host":"dns.example","port":53}]}"#
+        );
+        let only_tcp = verify(
+            &key(),
+            &mint(&key(), &json!({ "exp": 101 }), 100).unwrap(),
+            100,
+        );
+        assert_eq!(only_tcp.unwrap().udp, None);
+        for bad in [
+            json!(null),
+            json!({}),
+            json!([{ "host": "127.1", "port": 53 }]),
+        ] {
+            assert_eq!(
+                mint(&key(), &json!({ "exp": 101, "udp": bad }), 100),
+                Err(Rejected)
+            );
+        }
+        let over = Value::Array(vec![json!({ "host": "a.example", "port": 53 }); 129]);
+        assert_eq!(
+            mint(&key(), &json!({ "exp": 101, "udp": over }), 100),
+            Err(Rejected)
         );
     }
 
@@ -264,6 +318,7 @@ mod tests {
             exp: 1,
             sub: None,
             dst: None,
+            udp: None,
         };
         assert_eq!(
             subject(&claims, "abc"),
@@ -273,6 +328,7 @@ mod tests {
             exp: 1,
             sub: Some("account".into()),
             dst: None,
+            udp: None,
         };
         assert_eq!(subject(&named, "abc"), "account");
     }

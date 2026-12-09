@@ -1,5 +1,7 @@
-//! The compiled TCP policy: limits, the destination allowlist, Origins, the token key and the
-//! optional issuer, plus [`Policy::authorize`], the effective open policy both carriers share.
+//! The compiled relay policy: limits, the destination allowlist, Origins, the token key, the
+//! optional issuer and the DNS scope, plus [`Policy::grant`], the transport-qualified operator ∩
+//! token check every route shares, and [`Policy::authorize`], the TCP open policy both carriers
+//! share.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -11,7 +13,7 @@ use crate::admission::{Admissions, StreamAdmission, SubjectAdmission};
 use crate::destination::{Target, canonical_destination};
 use crate::error::TcpErrorCode;
 use crate::resolver::{Resolve, resolve_destination};
-use crate::token::{self, TokenKey};
+use crate::token::{self, Claims, TokenKey};
 
 pub const MAX_OPEN_BYTES: u32 = 8192;
 pub const MIN_WINDOW_BYTES: u32 = 16_384;
@@ -103,11 +105,31 @@ impl Limits {
     }
 }
 
-/// An allowed destination: the guest-visible key and an optional operator-only numeric override.
+/// The transport a grant names. Every operator entry and the token's `dst` claim grant TCP; an
+/// entry with `udp: true` and the token's `udp` claim grant UDP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+/// An allowed destination: the guest-visible key, an optional operator-only numeric override, and
+/// whether the entry also grants UDP.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
     pub target: Target,
     pub connect: Option<Target>,
+    pub udp: bool,
+}
+
+impl Destination {
+    /// Whether the operator grants this destination for `transport`.
+    pub fn carries(&self, transport: Transport) -> bool {
+        match transport {
+            Transport::Tcp => true,
+            Transport::Udp => self.udp,
+        }
+    }
 }
 
 /// A destination entry as configured, before policy checks.
@@ -116,13 +138,17 @@ pub struct DestinationEntry {
     pub target: Target,
     pub connect: Option<Target>,
     pub allow_mail: bool,
+    pub udp: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Issuer {
     pub credential: String,
     pub ttl_seconds: u32,
+    /// The TCP scope the issuer may grant.
     pub destinations: Vec<Target>,
+    /// The UDP scope the issuer may grant.
+    pub udp: Vec<Target>,
 }
 
 #[derive(Debug)]
@@ -132,6 +158,8 @@ pub struct Policy {
     pub key: TokenKey,
     pub issuer: Option<Issuer>,
     pub limits: Limits,
+    /// `dns.public`: the operator's DNS scope is every public name, not only its entries' names.
+    pub dns_public: bool,
 }
 
 impl Policy {
@@ -162,7 +190,32 @@ impl Policy {
             key,
             issuer,
             limits,
+            dns_public: false,
         })
+    }
+
+    /// Opens the operator's DNS scope to every public name (`dns.public: true`).
+    pub fn with_public_dns(self, dns_public: bool) -> Policy {
+        Policy { dns_public, ..self }
+    }
+
+    /// The grant check every route shares, for one transport: the token's scope first, then the
+    /// operator's allowlist. Outside the token's scope is `relay-auth`; outside the operator's is
+    /// `destination-denied`. An absent `dst` claim keeps the operator's TCP scope, an absent `udp`
+    /// claim grants no UDP, and an empty claim grants nothing for its transport.
+    pub fn grant(
+        &self,
+        claims: &Claims,
+        transport: Transport,
+        requested: &Target,
+    ) -> Result<&Destination, TcpErrorCode> {
+        if !token_grants(claims, transport, requested) {
+            return Err(TcpErrorCode::RelayAuth);
+        }
+        self.destinations
+            .get(requested)
+            .filter(|destination| destination.carries(transport))
+            .ok_or(TcpErrorCode::DestinationDenied)
     }
 
     /// The effective open policy, in the TypeScript server's order: token, subject admission,
@@ -204,17 +257,9 @@ impl Policy {
             subject: Some(subject.clone()),
             destination: Some(requested.clone()),
         };
-        let in_scope = claims
-            .dst
-            .as_ref()
-            .is_none_or(|scope| scope.contains(&requested));
-        if !in_scope {
-            return Err(deny(TcpErrorCode::RelayAuth));
-        }
         let entry = self
-            .destinations
-            .get(&requested)
-            .ok_or_else(|| deny(TcpErrorCode::DestinationDenied))?;
+            .grant(&claims, Transport::Tcp, &requested)
+            .map_err(deny)?;
         let resolved = resolve_destination(entry, resolver, deadline).await;
         // The deadline decides first: a lookup that ends at or after it is target-timeout whatever
         // it returned, the same outcome as when the timer is polled before the answers.
@@ -249,7 +294,21 @@ fn allowed(entry: DestinationEntry) -> Result<Destination, String> {
     Ok(Destination {
         target: entry.target,
         connect: entry.connect,
+        udp: entry.udp,
     })
+}
+
+fn token_grants(claims: &Claims, transport: Transport, requested: &Target) -> bool {
+    match transport {
+        Transport::Tcp => claims
+            .dst
+            .as_ref()
+            .is_none_or(|scope| scope.contains(requested)),
+        Transport::Udp => claims
+            .udp
+            .as_ref()
+            .is_some_and(|scope| scope.contains(requested)),
+    }
 }
 
 fn check_issuer(
@@ -273,6 +332,14 @@ fn check_issuer(
         .any(|target| !destinations.contains_key(target))
     {
         return Err("the issuer scope exceeds the TCP allowlist".into());
+    }
+    let carries_udp = |target| {
+        destinations
+            .get(target)
+            .is_some_and(|destination| destination.udp)
+    };
+    if !issuer.udp.iter().all(carries_udp) {
+        return Err("the issuer UDP scope exceeds the UDP allowlist".into());
     }
     Ok(())
 }
@@ -365,6 +432,7 @@ mod tests {
             target: target(host, port),
             connect: None,
             allow_mail: false,
+            udp: false,
         }
     }
 
@@ -577,6 +645,7 @@ mod tests {
             credential: credential.into(),
             ttl_seconds: 10,
             destinations,
+            udp: Vec::new(),
         };
         let entries = || vec![entry("db.example", 5432)];
         let wide = issuer(&"a".repeat(32), vec![target("other.example", 5432)]);
@@ -596,6 +665,101 @@ mod tests {
         assert!(Policy::new(&SECRET, entries(), Some(short), Limits::default(), vec![]).is_err());
         let good = issuer(&"a".repeat(32), vec![target("db.example", 5432)]);
         assert!(Policy::new(&SECRET, entries(), Some(good), Limits::default(), vec![]).is_ok());
+    }
+
+    #[test]
+    fn the_issuer_udp_scope_is_within_the_udp_allowlist() {
+        let entries = || {
+            vec![
+                entry("db.example", 5432),
+                DestinationEntry {
+                    udp: true,
+                    ..entry("dns.example", 53)
+                },
+            ]
+        };
+        let issuer = |udp| Issuer {
+            credential: "a".repeat(32),
+            ttl_seconds: 10,
+            destinations: Vec::new(),
+            udp,
+        };
+        let tcp_only = issuer(vec![target("db.example", 5432)]);
+        let result = Policy::new(
+            &SECRET,
+            entries(),
+            Some(tcp_only),
+            Limits::default(),
+            vec![],
+        );
+        assert!(result.is_err());
+        let carried = issuer(vec![target("dns.example", 53)]);
+        let result = Policy::new(&SECRET, entries(), Some(carried), Limits::default(), vec![]);
+        assert!(result.is_ok());
+    }
+
+    fn scope(targets: &[(&str, u16)]) -> Option<Vec<Target>> {
+        Some(
+            targets
+                .iter()
+                .map(|&(host, port)| target(host, port))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn grants_are_transport_qualified() {
+        let policy = policy(vec![
+            entry("db.example", 5432),
+            DestinationEntry {
+                udp: true,
+                ..entry("dns.example", 53)
+            },
+        ]);
+        let claims = |dst, udp| token::Claims {
+            exp: 200,
+            sub: None,
+            dst,
+            udp,
+        };
+        let db = target("db.example", 5432);
+        let dns = target("dns.example", 53);
+        let check = |claims: &token::Claims, transport, target: &Target| {
+            policy.grant(claims, transport, target).map(|_| ())
+        };
+        let (tcp, udp) = (Transport::Tcp, Transport::Udp);
+        let auth = Err(TcpErrorCode::RelayAuth);
+
+        // Both claims absent: the operator's TCP scope, and no UDP at all.
+        let neither = claims(None, None);
+        assert_eq!(check(&neither, tcp, &db), Ok(()));
+        assert_eq!(check(&neither, tcp, &dns), Ok(()));
+        assert_eq!(check(&neither, udp, &dns), auth);
+
+        // `udp` present, `dst` absent: the operator's TCP scope plus the UDP claim.
+        let udp_only_claim = claims(None, scope(&[("dns.example", 53)]));
+        assert_eq!(check(&udp_only_claim, tcp, &db), Ok(()));
+        assert_eq!(check(&udp_only_claim, udp, &dns), Ok(()));
+        assert_eq!(check(&udp_only_claim, udp, &db), auth);
+
+        // An issued UDP-only token carries `dst: []` and opens no TCP, even to its UDP entry.
+        let issued_udp = claims(Some(Vec::new()), scope(&[("dns.example", 53)]));
+        assert_eq!(check(&issued_udp, udp, &dns), Ok(()));
+        assert_eq!(check(&issued_udp, tcp, &dns), auth);
+        assert_eq!(check(&issued_udp, tcp, &db), auth);
+
+        // A TCP-only token never authorizes UDP, explicit or empty.
+        for udp_claim in [None, Some(Vec::new())] {
+            let tcp_only = claims(scope(&[("dns.example", 53)]), udp_claim);
+            assert_eq!(check(&tcp_only, tcp, &dns), Ok(()));
+            assert_eq!(check(&tcp_only, udp, &dns), auth);
+        }
+
+        // A token cannot widen the operator: UDP to a TCP-only entry, or to an unlisted key.
+        let wide = claims(None, scope(&[("db.example", 5432), ("other.example", 53)]));
+        let denied = Err(TcpErrorCode::DestinationDenied);
+        assert_eq!(check(&wide, udp, &db), denied);
+        assert_eq!(check(&wide, udp, &target("other.example", 53)), denied);
     }
 
     #[test]

@@ -35,12 +35,15 @@ use tokio_util::task::TaskTracker;
 
 use crate::admission::{Admissions, Lease, Leases};
 use crate::config::{DEV_TOKEN_SECONDS, ServeConfig};
+use crate::dns;
 use crate::flows::Flows;
 use crate::head;
 use crate::issuer;
 use crate::log::{Budget, Endpoint, Event, LOG_QUEUE, Logger};
 use crate::policy::Policy;
-use crate::protocol::{DRAIN, MAX_DATA_BYTES, MAX_OPEN_BYTES, SESSION_PATH, TCP_PATH, TOKEN_PATH};
+use crate::protocol::{
+    DNS_PATH, DRAIN, MAX_DATA_BYTES, MAX_OPEN_BYTES, SESSION_PATH, TCP_PATH, TOKEN_PATH,
+};
 use crate::resolver::SystemResolver;
 use crate::websocket;
 use crate::webtransport::{self, endpoint};
@@ -276,6 +279,10 @@ const SHUTDOWN_CODE: u32 = 4;
 /// - An admitted stream adds its upload store (one receive window), one target read and one
 ///   outbound frame.
 /// - Each opening stream runs at most two DNS lookups.
+/// - A `/v1/dns` request holds its lease, its head, a body of at most
+///   [`dns::MAX_MESSAGE_BYTES`] and the rebuilt reply, and runs one lookup. Every relay lease
+///   (not the diagnostics ones) can hold one, so a lease holds the larger of the WebSocket and DNS
+///   figures.
 /// - A WebTransport connection (one QUIC lease) holds its share of quinn's incoming queue, its
 ///   handshake and CONNECT request, the connection receive window (which also bounds what streams
 ///   opened before authentication can hold), the send window and both datagram buffers. A
@@ -285,17 +292,20 @@ pub fn budget(policy: &Policy, session_idle_timeout_ms: Option<u32>) -> Budget {
     let window = policy.limits.window_bytes;
     let streams = u64::from(policy.limits.max_connections);
     let leases = streams + (SPARE_LEASES + DIAGNOSTICS_LEASES) as u64;
-    let pre_auth_bytes = (MAX_HEAD_BYTES
+    let websocket_bytes = (MAX_HEAD_BYTES
         + websocket::INBOUND_BYTES
         + websocket::WRITE_BUFFER_BYTES
         + MAX_OPEN_BYTES) as u64;
+    let dns_request_bytes = (MAX_HEAD_BYTES + dns::MAX_MESSAGE_BYTES) as u64 + DNS_LOOKUP_BYTES;
+    let pre_auth_bytes = websocket_bytes.max(dns_request_bytes);
+    let relay_leases = streams + SPARE_LEASES as u64;
     let frame = (MAX_DATA_BYTES + webtransport::stream::DATA_PREFIX_BYTES) as u64;
     let read_buffer = match webtransport {
         true => webtransport::stream::READ_BUFFER_BYTES as u64,
         false => 0,
     };
     let stream_bytes = u64::from(window) + 2 * frame + read_buffer;
-    let dns_lookups = 2 * streams;
+    let dns_lookups = 2 * streams + relay_leases;
     let log_events = LOG_QUEUE as u64;
     let quic_leases = match webtransport {
         true => (endpoint::MAX_SESSIONS + endpoint::SPARE_LEASES) as u64,
@@ -544,6 +554,7 @@ async fn respond(
             let discovery = || relay.webtransport.discovery();
             issuer::respond(&relay.policy, request, path, &|| !relay.ready(), &discovery).await
         }
+        (Route::Relay, Some(DNS_PATH)) => dns::respond(relay, request).await,
         (Route::Diagnostics, Some("/diagnostics")) if request.method() == Method::GET => {
             json_response(StatusCode::OK, &relay.diagnostics())
         }
@@ -659,7 +670,7 @@ mod tests {
         let budget = budget(&policy, Some(2000));
         assert_eq!(budget.session_idle_timeout_ms, Some(2000));
         assert_eq!(budget.leases, 64 + 12);
-        assert_eq!(budget.dns_lookups, 128);
+        assert_eq!(budget.dns_lookups, 128 + 72);
         assert_eq!(budget.quic_leases, 72);
         assert_eq!(
             budget.total_bytes,

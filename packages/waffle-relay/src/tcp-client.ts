@@ -1,6 +1,11 @@
 import { canonicalDestination } from "./tcp-destination.js";
 import { cancellable } from "./tcp-async.js";
-import { RelayConnectError, type TcpStream, type TcpTarget } from "./tcp-protocol.js";
+import {
+  RelayConnectError,
+  type RelayFetch,
+  type TcpStream,
+  type TcpTarget,
+} from "./tcp-protocol.js";
 import type { ClientWebSocket } from "./tcp-websocket.js";
 import type { WebTransportCarrier, WebTransportFactory } from "./tcp-webtransport.js";
 
@@ -12,8 +17,11 @@ export interface RelayConnectOptions {
   readonly webSocket?: (url: string) => ClientWebSocket;
   readonly windowBytes?: number;
   readonly connectTimeoutMs?: number;
-  /** Trusted discovery transport. Browser credentials are never included implicitly. */
-  readonly fetch?: typeof fetch;
+  /**
+   * Trusted HTTP transport for discovery and `resolve`. Browser credentials are never included
+   * implicitly. Node and Bun pass `createNodeFetch(origin)` to supply the page Origin.
+   */
+  readonly fetch?: RelayFetch;
   readonly webTransport?: WebTransportFactory;
 }
 export function createRelayConnect(options: RelayConnectOptions) {
@@ -45,6 +53,7 @@ class RelayConnector {
         return currentCarrier();
       },
       connect: (target: TcpTarget, signal: AbortSignal) => this.connect(target, signal),
+      resolve: (query: Uint8Array, signal: AbortSignal) => this.resolve(query, signal),
       revoke: () => this.revoke(),
       close: () => this.close(),
     });
@@ -81,6 +90,41 @@ class RelayConnector {
       throw error instanceof RelayConnectError ? error : new RelayConnectError("ENETUNREACH");
     } finally {
       clearTimeout(timer);
+    }
+  }
+  /** One DNS query through `POST /v1/dns`, under the same token, deadline and revocation. */
+  private async resolve(query: Uint8Array, signal: AbortSignal): Promise<Uint8Array> {
+    if (this.revoked) throw new RelayConnectError("EACCES");
+    signal.throwIfAborted();
+    const abort = new AbortController();
+    const completion = Promise.withResolvers<void>();
+    const job = { abort, done: completion.promise };
+    this.jobs.add(job);
+    const cancel = () => abort.abort(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(() => abort.abort(new RelayConnectError("ETIMEDOUT")), this.deadline);
+    try {
+      const token = await cancellable(Promise.resolve().then(this.options.getToken), abort.signal);
+      const { exchangeDns } = await cancellable(import("./dns-exchange.js"), abort.signal);
+      const reply = await exchangeDns({
+        endpoint: this.endpoint,
+        token,
+        query,
+        fetch: this.options.fetch ?? globalThis.fetch,
+        signal: abort.signal,
+      });
+      // A read that settled before a cancellation can still win its race: never publish after it.
+      abort.signal.throwIfAborted();
+      return reply;
+    } catch (error) {
+      abort.abort(error);
+      if (signal.aborted) throw signal.reason;
+      throw error instanceof RelayConnectError ? error : new RelayConnectError("ENETUNREACH");
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      this.jobs.delete(job);
+      completion.resolve();
     }
   }
   private async open(target: TcpTarget, token: string, signal: AbortSignal) {

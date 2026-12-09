@@ -11,9 +11,8 @@
 //!   answers, are denied.
 //! - The dialer receives exactly one admitted numeric address, never a name.
 //!
-//! The relay does not audit the upstream's CNAME work: grants are exact names and every dialed
-//! address is classified, so a broken chain can only lead to an address the relay would accept
-//! anyway, or to a denial.
+//! A reply's CNAME chain is followed only once validated ([`crate::chain`]); an invalid chain
+//! fails closed as `dns-failed`. Grants are exact names and every dialed address is classified.
 //!
 //! The native resolver reads the hosts file, then asks the system nameservers (or `tcp.resolver`)
 //! in order, as [`Retry`] describes, following resolv.conf(5) for `timeout`, `attempts` and
@@ -35,13 +34,14 @@ use hickory_resolver::config::{
 use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle};
 use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::proto::op::{DnsRequestOptions, DnsResponse, Query, ResponseCode};
-use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+use hickory_resolver::proto::op::{DnsRequestOptions, Query, ResponseCode};
+use hickory_resolver::proto::rr::{DNSClass, Name, Record, RecordType};
 use hickory_resolver::system_conf::read_system_conf;
 use hickory_resolver::{ConnectionProvider, Hosts, NameServerPool, PoolContext, TlsConfig};
 use tokio::time::Instant;
 
 use crate::address::is_public;
+use crate::chain::{self, MAX_CHAIN};
 use crate::error::TcpErrorCode;
 use crate::policy::Destination;
 
@@ -150,9 +150,6 @@ pub struct SystemResolver {
     attempts: u32,
     hosts: Hosts,
 }
-
-/// The limit on CNAME hops within one reply and on follow-up questions per family.
-const MAX_CHAIN: usize = 8;
 
 impl SystemResolver {
     /// `nameservers` replaces the system list and its options when non-empty.
@@ -732,14 +729,89 @@ mod linux_udp {
     }
 }
 
-/// What one query to one nameserver decided.
+/// What one exchange learned: the first decisive reply's code and Answer section, or that every
+/// nameserver failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exchange {
+    /// A NOERROR or NXDOMAIN reply (or a hosts-file answer). The Answer section is the upstream's,
+    /// unfiltered; the caller rebuilds the reply it returns.
+    Answered {
+        code: ResponseCode,
+        answers: Vec<Record>,
+    },
+    /// No nameserver answered decisively within its budget.
+    Failed,
+}
+
+impl SystemResolver {
+    /// The one exchange loop: the hosts file, then each attempt asks each nameserver in order, one
+    /// `timeout` per query, until a reply decides. It returns the upstream Answer section as is.
+    /// [`Resolve::lookup`] follows CNAME targets with further exchanges, and `/v1/dns` rebuilds
+    /// its reply from one; each caller bounds the whole resolution with its own deadline.
+    pub async fn exchange(&self, query: &Query) -> Exchange {
+        if let Some(lookup) = self.hosts.lookup_static_host(query) {
+            return Exchange::Answered {
+                code: ResponseCode::NoError,
+                answers: lookup.answers().to_vec(),
+            };
+        }
+        for _ in 0..self.attempts {
+            for server in &self.servers {
+                if let Some(exchange) = self.exchange_once(server, query).await {
+                    return exchange;
+                }
+            }
+        }
+        Exchange::Failed
+    }
+
+    /// One query to one nameserver within `timeout`, whatever its exchange does: the UDP query, the
+    /// TCP retry after a truncated reply, a reconnect. A reply that is ready at the deadline is late,
+    /// because a timer and a ready result can be polled in either order. `None` sends the question
+    /// to the next nameserver.
+    async fn exchange_once(
+        &self,
+        server: &NameServerPool<OneQuery>,
+        query: &Query,
+    ) -> Option<Exchange> {
+        let deadline = Instant::now() + self.timeout;
+        let mut replies = server.lookup(query.clone(), self.request);
+        let reply = tokio::time::timeout_at(deadline, replies.next()).await;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match reply {
+            Ok(Some(Ok(response))) => {
+                exchanged(response.metadata.response_code, response.answers.clone())
+            }
+            Ok(Some(Err(NetError::Dns(DnsError::NoRecordsFound(records))))) => {
+                exchanged(records.response_code, Vec::new())
+            }
+            Ok(Some(Err(NetError::Dns(DnsError::ResponseCode(code))))) => {
+                exchanged(code, Vec::new())
+            }
+            Ok(Some(Err(_)) | None) | Err(_) => None,
+        }
+    }
+}
+
+/// A server failure (SERVFAIL, NOTIMP, REFUSED) tries the next nameserver, NOERROR and NXDOMAIN
+/// answer, and any other code fails the exchange.
+fn exchanged(code: ResponseCode, answers: Vec<Record>) -> Option<Exchange> {
+    match code {
+        ResponseCode::NoError | ResponseCode::NXDomain => {
+            Some(Exchange::Answered { code, answers })
+        }
+        ResponseCode::ServFail | ResponseCode::NotImp | ResponseCode::Refused => None,
+        _ => Some(Exchange::Failed),
+    }
+}
+
+/// What one answered question means for an address lookup.
 enum Step {
     Done(Answer),
     /// The reply holds only a CNAME chain for the question, ending at this name: ask it next.
     Alias(Name),
-    /// The nameserver failed (no reply in time, SERVFAIL, NOTIMP, REFUSED or a transport error):
-    /// try the next one.
-    Next,
 }
 
 impl Resolve for SystemResolver {
@@ -749,115 +821,50 @@ impl Resolve for SystemResolver {
             Family::V6 => RecordType::AAAA,
         };
         // A trailing dot makes the name fully qualified, so no search domain is appended.
-        let Ok(name) = Name::from_ascii(format!("{name}.")) else {
+        let Ok(mut question) = Name::from_ascii(format!("{name}.")) else {
             return Answer::Incomplete;
         };
-        let query = Query::query(name.clone(), record_type);
-        if let Some(lookup) = self.hosts.lookup_static_host(&query) {
-            return Answer::Complete(addresses(lookup.answers(), &name, record_type));
-        }
-        let mut question = name;
         for _ in 0..=MAX_CHAIN {
-            match self.ask(&question, record_type).await {
+            let query = Query::query(question.clone(), record_type);
+            let Exchange::Answered { code, answers } = self.exchange(&query).await else {
+                return Answer::Incomplete;
+            };
+            match decide(code, &answers, &question, record_type) {
                 Step::Alias(target) => question = target,
                 Step::Done(answer) => return answer,
-                Step::Next => return Answer::Incomplete,
             }
         }
-        // A longer chain, or a loop, fails closed.
+        // More follow-up questions than that fail closed.
         Answer::Incomplete
     }
 }
 
-impl SystemResolver {
-    /// One question: each attempt asks each nameserver in order until one answers.
-    async fn ask(&self, question: &Name, record_type: RecordType) -> Step {
-        for _ in 0..self.attempts {
-            for server in &self.servers {
-                let step = self.query(server, question, record_type).await;
-                if !matches!(step, Step::Next) {
-                    return step;
-                }
-            }
-        }
-        Step::Next
-    }
-
-    /// One query to one nameserver within `timeout`, whatever its exchange does: the UDP query,
-    /// the TCP retry after a truncated reply, a reconnect. A reply that is ready at the deadline
-    /// is late, because a timer and a ready result can be polled in either order.
-    async fn query(
-        &self,
-        server: &NameServerPool<OneQuery>,
-        question: &Name,
-        record_type: RecordType,
-    ) -> Step {
-        let deadline = Instant::now() + self.timeout;
-        let query = Query::query(question.clone(), record_type);
-        let mut replies = server.lookup(query, self.request);
-        let reply = tokio::time::timeout_at(deadline, replies.next()).await;
-        if Instant::now() >= deadline {
-            return Step::Next;
-        }
-        match reply {
-            Ok(Some(Ok(response))) => decide(&response, question, record_type),
-            Ok(Some(Err(error))) => failed(&error),
-            Ok(None) | Err(_) => Step::Next,
-        }
-    }
-}
-
-/// A NOERROR reply can answer for the final name, or send the resolver there for another question.
-fn decide(response: &DnsResponse, question: &Name, record_type: RecordType) -> Step {
-    let code = response.metadata.response_code;
+/// An answered exchange is NOERROR or NXDOMAIN. A NOERROR reply can answer for the end of its
+/// validated chain, or send the lookup there for another question. An invalid chain fails closed.
+fn decide(
+    code: ResponseCode,
+    answers: &[Record],
+    question: &Name,
+    record_type: RecordType,
+) -> Step {
     if code != ResponseCode::NoError {
-        return coded(code);
+        return Step::Done(Answer::Complete(Vec::new()));
     }
-    let Some(owner) = chain_end(&response.answers, question) else {
+    let Some(chain) = chain::follow(question, answers) else {
         return Step::Done(Answer::Incomplete);
     };
-    let found = addresses(&response.answers, owner, record_type);
-    if found.is_empty() && owner != question {
-        return Step::Alias(owner.clone());
+    let found = addresses(answers, chain.end, record_type);
+    if found.is_empty() && chain.end != question {
+        return Step::Alias(chain.end.clone());
     }
     Step::Done(Answer::Complete(found))
-}
-
-/// Returns the last name reached, or None if the reply requires more than MAX_CHAIN hops.
-fn chain_end<'a>(records: &'a [Record], mut name: &'a Name) -> Option<&'a Name> {
-    for _ in 0..=MAX_CHAIN {
-        let next = records.iter().find_map(|record| match &record.data {
-            RData::CNAME(target) if &record.name == name => Some(&target.0),
-            _ => None,
-        });
-        let Some(target) = next else {
-            return Some(name);
-        };
-        name = target;
-    }
-    None
-}
-
-fn failed(error: &NetError) -> Step {
-    match error {
-        NetError::Dns(DnsError::NoRecordsFound(records)) => coded(records.response_code),
-        NetError::Dns(DnsError::ResponseCode(code)) => coded(*code),
-        _ => Step::Next,
-    }
-}
-
-fn coded(code: ResponseCode) -> Step {
-    match code {
-        ResponseCode::NoError | ResponseCode::NXDomain => Step::Done(Answer::Complete(Vec::new())),
-        ResponseCode::ServFail | ResponseCode::NotImp | ResponseCode::Refused => Step::Next,
-        _ => Step::Done(Answer::Incomplete),
-    }
 }
 
 fn addresses(records: &[Record], owner: &Name, record_type: RecordType) -> Vec<IpAddr> {
     records
         .iter()
-        .filter(|record| &record.name == owner && record.record_type() == record_type)
+        .filter(|record| record.dns_class == DNSClass::IN && &record.name == owner)
+        .filter(|record| record.record_type() == record_type)
         .filter_map(|record| record.data.ip_addr())
         .collect()
 }
@@ -891,6 +898,7 @@ mod tests {
                 port: 5432,
             },
             connect: None,
+            udp: false,
         }
     }
 
@@ -1025,6 +1033,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 15432,
             }),
+            udp: false,
         };
         assert_eq!(
             run(&overridden, &unused).await,

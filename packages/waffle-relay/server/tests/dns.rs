@@ -16,7 +16,7 @@ use waffle_relay_server::admission::Admissions;
 use waffle_relay_server::destination::Target;
 use waffle_relay_server::error::TcpErrorCode;
 use waffle_relay_server::policy::{DestinationEntry, Limits, OpenRequest, Policy};
-use waffle_relay_server::resolver::{Retry, SystemResolver};
+use waffle_relay_server::resolver::{Exchange, Retry, SystemResolver};
 use waffle_relay_server::token::{self, TokenKey};
 
 const SECRET: [u8; 32] = [9; 32];
@@ -177,6 +177,7 @@ fn relay_on(resolver: SystemResolver, names: &[&str], connect_timeout_ms: u32) -
             },
             connect: None,
             allow_mail: false,
+            udp: false,
         })
         .collect();
     let limits = Limits {
@@ -489,6 +490,36 @@ async fn an_inline_cname_chain_is_limited_to_eight_hops() {
 }
 
 #[tokio::test]
+async fn an_invalid_inline_cname_chain_fails_closed() {
+    let host = "split.relay.test";
+    let name = |text: &str| Name::from_ascii(format!("{text}.")).unwrap();
+    let alias = |owner: &str, target: &str| {
+        Record::from_rdata(name(owner), 60, RData::CNAME(CNAME(name(target))))
+    };
+    let address = |owner: &str, ip: &str| {
+        Record::from_rdata(name(owner), 60, RData::A(A(ip.parse().unwrap())))
+    };
+    // Competing targets: whichever came first would decide the dialed address.
+    let competing = vec![
+        alias(host, "a.relay.test"),
+        alias(host, "b.relay.test"),
+        address("a.relay.test", "8.8.8.8"),
+        address("b.relay.test", "8.8.4.4"),
+    ];
+    let cycle = vec![
+        alias(host, "loop.relay.test"),
+        alias("loop.relay.test", host),
+    ];
+    for records in [competing, cycle] {
+        let fixture = fixture(zone(&[(host, Reply::Records(records), ips(&[]))])).await;
+        assert_eq!(
+            open(&relay(&fixture, &[host]), host).await,
+            Err(TcpErrorCode::DnsFailed)
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unrelated_address_in_an_alias_reply_is_ignored() {
     let host = "owner.relay.test";
     let target = "target.relay.test";
@@ -764,4 +795,94 @@ async fn a_truncated_reply_and_its_tcp_retry_share_one_query_budget() {
     assert_eq!(open(&relay, host).await, Ok("8.8.4.4:5432".into()));
     assert!(retried.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(count(&standby), 1);
+}
+
+fn question(name: &str, record_type: RecordType) -> hickory_proto::op::Query {
+    hickory_proto::op::Query::query(Name::from_ascii(name).unwrap(), record_type)
+}
+
+/// The raw exchange returns the first decisive reply's code and its whole Answer section; the
+/// route filters it. It asks the question once per nameserver, without chasing aliases.
+#[tokio::test]
+async fn the_raw_exchange_returns_the_upstream_answer_section() {
+    use hickory_proto::rr::rdata::TXT;
+    let name = Name::from_ascii("www.relay.test.").unwrap();
+    let records = vec![
+        Record::from_rdata(
+            name.clone(),
+            60,
+            RData::CNAME(CNAME(Name::from_ascii("edge.relay.test.").unwrap())),
+        ),
+        Record::from_rdata(
+            name.clone(),
+            60,
+            RData::TXT(TXT::try_new([b"v".to_vec()].into_iter()).unwrap()),
+        ),
+    ];
+    let mut entries = Zone::new();
+    entries.insert(
+        ("www.relay.test.".into(), RecordType::TXT),
+        Reply::Records(records.clone()),
+    );
+    entries.insert(
+        ("broken.relay.test.".into(), RecordType::A),
+        Reply::Code(ResponseCode::FormErr),
+    );
+    let upstream = fixture(entries).await;
+    let resolver = resolver(&[&upstream], 1);
+    assert_eq!(
+        resolver
+            .exchange(&question("www.relay.test.", RecordType::TXT))
+            .await,
+        Exchange::Answered {
+            code: ResponseCode::NoError,
+            answers: records,
+        }
+    );
+    assert_eq!(
+        resolver
+            .exchange(&question("missing.relay.test.", RecordType::A))
+            .await,
+        Exchange::Answered {
+            code: ResponseCode::NXDomain,
+            answers: Vec::new(),
+        }
+    );
+    assert_eq!(
+        resolver
+            .exchange(&question("broken.relay.test.", RecordType::A))
+            .await,
+        Exchange::Failed
+    );
+    assert_eq!(count(&upstream), 3);
+}
+
+#[tokio::test]
+async fn a_failed_raw_exchange_moves_to_the_next_nameserver() {
+    let (first, second) = pair(
+        "db.relay.test",
+        Reply::Code(ResponseCode::ServFail),
+        ips(&["8.8.8.8"]),
+    )
+    .await;
+    let failover = resolver(&[&first, &second], 1);
+    let exchange = failover
+        .exchange(&question("db.relay.test.", RecordType::A))
+        .await;
+    let Exchange::Answered { code, answers } = exchange else {
+        panic!("{exchange:?}");
+    };
+    assert_eq!(code, ResponseCode::NoError);
+    assert_eq!(answers[0].data.ip_addr(), Some("8.8.8.8".parse().unwrap()));
+    assert_eq!((count(&first), count(&second)), (1, 1));
+
+    let silent = fixture(zone(&[("db.relay.test", Reply::Silent, Reply::Silent)])).await;
+    let resolver = resolver(&[&silent], 2);
+    assert_eq!(
+        resolver
+            .exchange(&question("db.relay.test.", RecordType::A))
+            .await,
+        Exchange::Failed
+    );
+    assert_eq!(count(&silent), 2);
 }

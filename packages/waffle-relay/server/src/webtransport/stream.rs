@@ -619,6 +619,7 @@ mod tests {
                 target: target("db.example".into(), 5432),
                 connect: Some(target(connect.ip().to_string(), connect.port())),
                 allow_mail: false,
+                udp: false,
             };
             let limits = Limits {
                 connect_timeout_ms: 30_000,
