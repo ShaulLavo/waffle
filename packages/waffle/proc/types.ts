@@ -45,6 +45,19 @@ export const Signal = objectFreeze({
   SIGRTMIN: 34,
   SIGRTMAX: 64,
 });
+/**
+ * Guest programs a command tree may run:
+ * - `"byte-backed"`: interrupt-rewritten byte-backed guest Wasm (both registered source programs
+ *   and executable raw VFS `\0asm` files on the built-in Preview 1 guest launcher).
+ * - `"guest"`: also admits registered `cooperative: true` guest modules.
+ * Neither admits host commands, host adapters, scripts, or non-Wasm files.
+ */
+export const CommandPrograms = objectFreeze({ BYTE_BACKED: "byte-backed", GUEST: "guest" });
+export type CommandPrograms = (typeof CommandPrograms)[keyof typeof CommandPrograms];
+
+/** @public What happens to the rest of the tree when the command's first process ends. */
+export const CommandLeaderExit = objectFreeze({ JOIN: "join", STOP: "stop" });
+export type CommandLeaderExit = (typeof CommandLeaderExit)[keyof typeof CommandLeaderExit];
 export type ProcessSignal = number;
 export type Signal = ProcessSignal;
 /** How a process ended: it exited, a signal ended it, or it never started. */
@@ -198,7 +211,7 @@ export interface SpawnRequest {
   /** Host-only: attach this host-held PTY master as the child session's controlling terminal. */
   hostTerminalMaster?: number;
   /** Host-only: per-command program policy inherited by the child and its descendants. */
-  hostPrograms?: "byte-backed" | "guest";
+  hostPrograms?: CommandPrograms;
 }
 export type ExecRequest = Omit<
   SpawnRequest,

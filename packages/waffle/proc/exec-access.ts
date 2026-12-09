@@ -15,8 +15,8 @@ import {
 } from "./intrinsics.ts";
 import { readOutcome } from "./outcome.js";
 import { executableAccessResult } from "./supervisor/access.js";
-import type { CommandPrograms, ExecutableRegistry } from "./registry.js";
-import { ProcessErrno, ProcessError } from "./types.js";
+import type { ExecutableRegistry } from "./registry.js";
+import { CommandPrograms, ProcessErrno, ProcessError } from "./types.js";
 import {
   wakeWorkerProcess,
   workerProcessDirectoryId,

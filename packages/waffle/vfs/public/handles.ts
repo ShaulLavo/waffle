@@ -1,3 +1,4 @@
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import { encodeBytePath } from "../bytes.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import type { SealedExternalLinkRef } from "../diskfs/public-ops.js";
@@ -66,7 +67,7 @@ interface FileStageInternals {
   readonly mountId: MountId;
   readonly volume: VolumeId;
   readonly mode: number;
-  state: "writing" | "finished" | "sealed" | "consumed" | "aborted";
+  state: StageStateOf<"WRITING" | "FINISHED" | "SEALED" | "CONSUMED" | "ABORTED">;
   readonly diskfsHandle: FileStageHandle | undefined;
   readonly diskfsDriver: DiskfsDriver | undefined;
   readonly chunks: Uint8Array[];
@@ -99,7 +100,7 @@ interface TreeStageInternals {
   readonly retainedInodes: InodeId[];
   opChain: Promise<void>;
   pinsReleased: boolean;
-  state: "open" | "sealing" | "sealed" | "aborting" | "aborted";
+  state: StageStateOf<"OPEN" | "SEALING" | "SEALED" | "ABORTING" | "ABORTED">;
 }
 
 interface SealedTreeInternals {
@@ -113,8 +114,25 @@ interface SealedTreeInternals {
   readonly releasePins: () => void;
   inFlightPublishes: number;
   releaseRequested: boolean;
-  state: "sealed" | "consumed" | "released";
+  state: StageStateOf<"SEALED" | "CONSUMED" | "RELEASED">;
 }
+
+/**
+ * Lifecycle words of the staged file, staged tree and sealed tree state machines. Each machine
+ * uses its own subset; the table is frozen because guest code shares the Worker realm.
+ */
+const StageState = objectFreeze({
+  OPEN: "open",
+  WRITING: "writing",
+  FINISHED: "finished",
+  SEALING: "sealing",
+  SEALED: "sealed",
+  CONSUMED: "consumed",
+  RELEASED: "released",
+  ABORTING: "aborting",
+  ABORTED: "aborted",
+} as const);
+type StageStateOf<K extends keyof typeof StageState> = (typeof StageState)[K];
 
 const ROOTED_REGISTRY = new WeakMap<RootedFilesystem, PublicRootedInternals>();
 const FILE_STAGE_REGISTRY = new WeakMap<FileStage, FileStageInternals>();
@@ -452,7 +470,7 @@ export class PublicRootedHandle implements RootedFilesystem {
       mountId: this.internals.mountId,
       volume: this.volume,
       mode,
-      state: "writing",
+      state: StageState.WRITING,
       diskfsHandle,
       diskfsDriver,
       chunks: [],
@@ -461,7 +479,7 @@ export class PublicRootedHandle implements RootedFilesystem {
 
     const stage: FileStage = {
       async write(chunk: Uint8Array): Promise<void> {
-        if (state.state !== "writing") {
+        if (state.state !== StageState.WRITING) {
           throw new VfsErrnoError(
             Errno.EINVAL,
             `Cannot write to FileStage in state ${state.state}`,
@@ -477,23 +495,23 @@ export class PublicRootedHandle implements RootedFilesystem {
         state.totalBytes += chunk.byteLength;
       },
       async finish(): Promise<void> {
-        if (state.state !== "writing") {
+        if (state.state !== StageState.WRITING) {
           throw new VfsErrnoError(Errno.EINVAL, `Cannot finish FileStage in state ${state.state}`);
         }
-        state.state = "finished";
+        state.state = StageState.FINISHED;
       },
       async seal(): Promise<void> {
-        if (state.state !== "finished") {
+        if (state.state !== StageState.FINISHED) {
           throw new VfsErrnoError(
             Errno.EINVAL,
             `FileStage.seal() requires a finished stage (current: ${state.state})`,
           );
         }
-        state.state = "sealed";
+        state.state = StageState.SEALED;
       },
       async abort(): Promise<void> {
-        if (state.state === "consumed" || state.state === "aborted") return;
-        state.state = "aborted";
+        if (state.state === StageState.CONSUMED || state.state === StageState.ABORTED) return;
+        state.state = StageState.ABORTED;
         state.chunks.length = 0;
         if (state.diskfsDriver && state.diskfsHandle) {
           await state.diskfsDriver.abortFileStage(state.diskfsHandle);
@@ -531,13 +549,13 @@ export class PublicRootedHandle implements RootedFilesystem {
       retainedInodes,
       opChain: Promise.resolve(),
       pinsReleased: false,
-      state: "open",
+      state: StageState.OPEN,
     };
     // Serialize ALL stage reads, mutations, seal, and abort strictly FIFO:
     // admission is checked synchronously before enqueueing so ops admitted prior to seal()/abort()
     // always run to completion before waitForStageDrain() resolves.
     const runStageOp = <T>(fn: () => Promise<T>): Promise<T> => {
-      if (state.state !== "open") {
+      if (state.state !== StageState.OPEN) {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "TreeStage is no longer open"));
       }
       const next = state.opChain.then(fn);
@@ -583,17 +601,17 @@ export class PublicRootedHandle implements RootedFilesystem {
         return state.stagingRoot;
       },
       async seal(): Promise<SealedTree> {
-        if (state.state !== "open") {
+        if (state.state !== StageState.OPEN) {
           throw new VfsErrnoError(Errno.EINVAL, `TreeStage cannot seal in state ${state.state}`);
         }
-        state.state = "sealing";
+        state.state = StageState.SEALING;
         await waitForStageDrain();
         // Close all pre-opened FDs and directory cursors, seal every staging inode, and close the staging root
         await closeTrackedIterators(state.openIterators);
         await closeTrackedOpenFiles(state.openFiles);
         state.stagingDriver.sealAllInodes();
         await state.stagingRoot.close();
-        state.state = "sealed";
+        state.state = StageState.SEALED;
         const identity = `sealed-tree-${nextTreeIdentitySeq++}`;
         const sealedInternals: SealedTreeInternals = {
           ownerId: state.ownerId,
@@ -606,15 +624,16 @@ export class PublicRootedHandle implements RootedFilesystem {
           releasePins,
           inFlightPublishes: 0,
           releaseRequested: false,
-          state: "sealed",
+          state: StageState.SEALED,
         };
         const sealed: SealedTree = {
           identity,
           async release(): Promise<void> {
-            if (sealedInternals.state === "released") return;
+            if (sealedInternals.state === StageState.RELEASED) return;
             sealedInternals.releaseRequested = true;
             if (sealedInternals.inFlightPublishes > 0) return;
-            if (sealedInternals.state !== "consumed") sealedInternals.state = "released";
+            if (sealedInternals.state !== StageState.CONSUMED)
+              sealedInternals.state = StageState.RELEASED;
             sealedInternals.releasePins();
           },
         };
@@ -622,13 +641,13 @@ export class PublicRootedHandle implements RootedFilesystem {
         return sealed;
       },
       async abort(): Promise<void> {
-        if (state.state !== "open") return;
-        state.state = "aborting";
+        if (state.state !== StageState.OPEN) return;
+        state.state = StageState.ABORTING;
         await waitForStageDrain();
         await closeTrackedIterators(state.openIterators);
         await closeTrackedOpenFiles(state.openFiles);
         await state.stagingRoot.close();
-        state.state = "aborted";
+        state.state = StageState.ABORTED;
         releasePins();
       },
     };
@@ -653,14 +672,14 @@ export class PublicRootedHandle implements RootedFilesystem {
     assertValidEntryCondition(options);
     assertDurabilitySupported(this.internals.driver, options.durability);
     const stageState = this.assertOwnedFileStage(stage);
-    if (stageState.state !== "finished" && stageState.state !== "sealed") {
+    if (stageState.state !== StageState.FINISHED && stageState.state !== StageState.SEALED) {
       throw new VfsErrnoError(
         Errno.EINVAL,
         `replaceFile requires a finished or sealed FileStage (current: ${stageState.state})`,
       );
     }
 
-    const sealedStage = stageState.state === "sealed";
+    const sealedStage = stageState.state === StageState.SEALED;
     const followFinal = options.followFinalSymlink ?? false;
     let durableCommit: CommitReceipt | undefined;
 
@@ -673,7 +692,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           throw new VfsErrnoError(Errno.EINVAL, "replaceFile target cannot have trailing slash");
         }
         // Re-check stage state INSIDE the serialized mutation lock so concurrent replaceFile/replaceContent cannot double-consume!
-        if (stageState.state !== "finished" && stageState.state !== "sealed") {
+        if (stageState.state !== StageState.FINISHED && stageState.state !== StageState.SEALED) {
           throw new VfsErrnoError(
             Errno.EINVAL,
             `replaceFile requires a finished or sealed FileStage (current: ${stageState.state})`,
@@ -696,7 +715,7 @@ export class PublicRootedHandle implements RootedFilesystem {
               durable: options.durability === "durable",
             },
           );
-          stageState.state = "consumed";
+          stageState.state = StageState.CONSUMED;
           const version = committed.entryVersion;
           if (!committed.replayed) {
             await ctx.emitMutation(
@@ -731,7 +750,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           ...(options.ifSingleLink !== undefined ? { ifSingleLink: options.ifSingleLink } : {}),
           ...(sealedStage ? { sealed: true } : {}),
         });
-        stageState.state = "consumed";
+        stageState.state = StageState.CONSUMED;
         stageState.chunks.length = 0;
         const version = wrapEntryVersion(published.entryVersion, ctx.linkChainTag);
         await ctx.emitMutation(
@@ -778,10 +797,10 @@ export class PublicRootedHandle implements RootedFilesystem {
     }
     assertDurabilitySupported(this.internals.driver, options.durability);
     const stageState = this.assertOwnedFileStage(stage);
-    if (stageState.state === "sealed") {
+    if (stageState.state === StageState.SEALED) {
       throw new VfsErrnoError(Errno.EINVAL, "replaceContent rejects a sealed FileStage");
     }
-    if (stageState.state !== "finished") {
+    if (stageState.state !== StageState.FINISHED) {
       throw new VfsErrnoError(
         Errno.EINVAL,
         `replaceContent requires a finished FileStage (current: ${stageState.state})`,
@@ -800,7 +819,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           throw new VfsErrnoError(Errno.EINVAL, "replaceContent target cannot have trailing slash");
         }
         // Re-check stage state INSIDE the serialized mutation lock so concurrent publications cannot double-consume!
-        if (stageState.state !== "finished") {
+        if (stageState.state !== StageState.FINISHED) {
           throw new VfsErrnoError(
             Errno.EINVAL,
             `replaceContent requires a finished FileStage (current: ${stageState.state})`,
@@ -821,7 +840,7 @@ export class PublicRootedHandle implements RootedFilesystem {
               durable: options.durability === "durable",
             },
           );
-          stageState.state = "consumed";
+          stageState.state = StageState.CONSUMED;
           const version = updated.entryVersion;
           if (!updated.replayed) {
             await ctx.emitMutation(
@@ -858,7 +877,7 @@ export class PublicRootedHandle implements RootedFilesystem {
           ...(options.ifSize !== undefined ? { ifSize: options.ifSize } : {}),
           ...(options.ifSingleLink !== undefined ? { ifSingleLink: options.ifSingleLink } : {}),
         });
-        stageState.state = "consumed";
+        stageState.state = StageState.CONSUMED;
         stageState.chunks.length = 0;
         const version = wrapEntryVersion(updated.entryVersion, ctx.linkChainTag);
         await ctx.emitMutation(
@@ -1023,7 +1042,7 @@ export class PublicRootedHandle implements RootedFilesystem {
     ) {
       throw new VfsErrnoError(Errno.EXDEV, "SealedTree does not belong to this mount");
     }
-    if (sealed.state !== "sealed" || sealed.releaseRequested) {
+    if (sealed.state !== StageState.SEALED || sealed.releaseRequested) {
       throw new VfsErrnoError(Errno.EINVAL, `SealedTree cannot publish in state ${sealed.state}`);
     }
 
@@ -1056,7 +1075,7 @@ export class PublicRootedHandle implements RootedFilesystem {
     options: TreePublishOptions<D>,
     onDurableCommit: (commit: CommitReceipt | undefined) => void,
   ): Promise<Publication<D>> {
-    if (sealed.state !== "sealed") {
+    if (sealed.state !== StageState.SEALED) {
       throw new VfsErrnoError(Errno.EINVAL, `SealedTree cannot publish in state ${sealed.state}`);
     }
     if (ctx.driver instanceof DiskfsDriver) {
@@ -1067,7 +1086,7 @@ export class PublicRootedHandle implements RootedFilesystem {
         durable: options.durability === "durable",
         ...(sealed.externalLinks.size > 0 ? { externalLinks: sealed.externalLinks } : {}),
       });
-      sealed.state = "consumed";
+      sealed.state = StageState.CONSUMED;
       await ctx.emitMutation(
         WatchChangeKind.CREATE,
         "directory",
@@ -1097,7 +1116,7 @@ export class PublicRootedHandle implements RootedFilesystem {
       true,
       sealed.externalLinks.size > 0 ? sealed.externalLinks : undefined,
     );
-    sealed.state = "consumed";
+    sealed.state = StageState.CONSUMED;
     const version = wrapEntryVersion(pub.entryVersion, ctx.linkChainTag);
     await ctx.emitMutation(
       WatchChangeKind.CREATE,
@@ -1387,8 +1406,8 @@ async function closeTrackedIterators(
 function finishSealedTreePublish(sealed: SealedTreeInternals): void {
   sealed.inFlightPublishes--;
   if (sealed.inFlightPublishes > 0) return;
-  if (sealed.state !== "consumed" && !sealed.releaseRequested) return;
-  if (sealed.state !== "consumed") sealed.state = "released";
+  if (sealed.state !== StageState.CONSUMED && !sealed.releaseRequested) return;
+  if (sealed.state !== StageState.CONSUMED) sealed.state = StageState.RELEASED;
   sealed.releasePins();
 }
 
